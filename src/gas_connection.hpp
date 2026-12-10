@@ -27,6 +27,16 @@ public:
         }
         auto first = volume;
         auto second = other;
+        if (openingArea_m2 > T(0) && dischargeCoefficient > T(0)) {
+            const T firstPressure = first.getPressure_kPa();
+            const T secondPressure = second.getPressure_kPa();
+            if (std::abs(firstPressure - secondPressure)
+                > T(16) * std::numeric_limits<T>::epsilon() * std::max(firstPressure, secondPressure)) {
+                // Flow and blowdown must start from the same internally mixed state.
+                first.setTemperature(first.getTemperature_Kelvin());
+                second.setTemperature(second.getTemperature_Kelvin());
+            }
+        }
         T remaining = deltaTime;
         unsigned int iteration = 0;
         while (openingArea_m2 > T(0) && dischargeCoefficient > T(0) && remaining > T(0)) {
@@ -84,7 +94,7 @@ public:
             const auto transfer = [&](T mass, FuelComposition<T>& donor, FuelComposition<T>& receiver) {
                 donor = upstream;
                 receiver = downstream;
-                const T outgoingEnergy = donor.transferGasMass(-mass, downstream);
+                const T outgoingEnergy = donor.transferGasMass(-mass, downstream, T(0));
                 receiver.transferGasMass(mass, upstream, -outgoingEnergy);
             };
             FuelComposition<T> donor;

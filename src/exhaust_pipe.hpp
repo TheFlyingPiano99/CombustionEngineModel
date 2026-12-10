@@ -1,5 +1,6 @@
 #pragma once
 #include "gas_connection.hpp"
+#include "constants.hpp"
 
 /*
     Represents an exhaust pipe of a combustion engine.
@@ -9,7 +10,7 @@ template<class T>
 class ExhaustPipe {
 public:
     explicit ExhaustPipe(const FuelComposition<T>& initialComposition = {},
-                         T wallTemperature_Kelvin = T(298.15))
+                         T wallTemperature_Kelvin = T(Constants::roomTemperature_Kelvin))
         : pipeTemperature_Kelvin(wallTemperature_Kelvin), composition(initialComposition) {
         if (!std::isfinite(pipeTemperature_Kelvin) || pipeTemperature_Kelvin <= T(0)) {
             throw std::invalid_argument("Pipe wall temperature must be positive and finite");
@@ -31,7 +32,7 @@ public:
     }
 
 private:
-    T pipeTemperature_Kelvin = T(298.15);
+    T pipeTemperature_Kelvin = T(Constants::roomTemperature_Kelvin);
     FuelComposition<T> composition;
 
 public:

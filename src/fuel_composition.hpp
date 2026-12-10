@@ -6,6 +6,8 @@
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
+#include "constants.hpp"
+
 
 template<class T>
 class GasConnection;
@@ -20,13 +22,13 @@ public:
     T vaporisedFuelFraction = T(0);
     T gasFuelFraction = T(0);
     T exhaustGasFraction = T(0);
-    T liquidFuelTemperature_Kelvin = T(298.15);
-    T vaporisedFuelTemperature_Kelvin = T(298.15);
-    T gasFuelTemperature_Kelvin = T(298.15);
-    T exhaustGasTemperature_Kelvin = T(298.15);
+    T liquidFuelTemperature_Kelvin = T(Constants::roomTemperature_Kelvin);
+    T vaporisedFuelTemperature_Kelvin = T(Constants::roomTemperature_Kelvin);
+    T gasFuelTemperature_Kelvin = T(Constants::roomTemperature_Kelvin);
+    T exhaustGasTemperature_Kelvin = T(Constants::roomTemperature_Kelvin);
     T oxygenFraction = T(0);
     T inertGasFraction = T(0);
-    T oxidizerTemperature_Kelvin = T(298.15);
+    T oxidizerTemperature_Kelvin = T(Constants::roomTemperature_Kelvin);
     T autoignitionIntegral = T(0);
     bool flameIgnited = false;
     T mass_kg = T(0);
@@ -56,7 +58,7 @@ public:
         const auto kelvin = temperatures();
         T energy = (fractions[1] + fractions[2]) * p.latentHeat;
         for (std::size_t i = 0; i < fractions.size(); ++i) {
-            energy += fractions[i] * (p.cp[i] * (kelvin[i] - T(298.15))
+            energy += fractions[i] * (p.cp[i] * (kelvin[i] - T(Constants::roomTemperature_Kelvin))
                                       - p.gasConstants[i] * kelvin[i]);
         }
         energy *= mass_kg;
@@ -79,7 +81,7 @@ public:
             energy += cv * kelvin[i];
         }
         if (capacity == T(0)) {
-            return T(298.15);
+            return T(Constants::roomTemperature_Kelvin);
         }
         const T result = energy / capacity;
         if (!std::isfinite(result) || result <= T(0)) {
@@ -110,8 +112,8 @@ public:
 private:
     friend class GasConnection<T>;
 
-    T transferGasMass(T transferredMass_kg, const FuelComposition& reservoir,
-                      T incomingEnergy_J = T(0)) {
+    T transferGasMass(T transferredMass_kg, const FuelComposition& sourceVolume,
+                      T incomingEnergy_J) {
         validateParcel();
         if (!std::isfinite(transferredMass_kg)) {
             throw std::invalid_argument("Transferred gas mass must be finite");
@@ -125,9 +127,9 @@ private:
         const T initialEnergy = getInternalEnergy_J();
         T flowEnergy;
         if (transferredMass_kg > T(0)) {
-            reservoir.validateComposition();
-            const auto source = reservoir.massFractions();
-            if (reservoir.octaneRating != octaneRating
+            sourceVolume.validateComposition();
+            const auto source = sourceVolume.massFractions();
+            if (sourceVolume.octaneRating != octaneRating
                 && (source[1] + source[2] + source[3]) > T(0)) {
                 throw std::invalid_argument("Fuel/product gas exchange requires the same PRF octane rating");
             }
@@ -136,7 +138,7 @@ private:
                 sourceGas += source[i];
             }
             if (sourceGas == T(0)) {
-                throw std::invalid_argument("An incoming reservoir must contain gas");
+                throw std::invalid_argument("An incoming source volume must contain gas");
             }
             next.mass_kg += transferredMass_kg;
             if (!std::isfinite(next.mass_kg)) {
@@ -156,7 +158,7 @@ private:
                 cvTotal += next.mass_kg * fractions[i] * (p.cp[i] - p.gasConstants[i]);
             }
             const T latent = next.mass_kg * (fractions[1] + fractions[2]) * p.latentHeat;
-            next.setTemperature((initialEnergy + flowEnergy + cpTotal * T(298.15) - latent) / cvTotal);
+            next.setTemperature((initialEnergy + flowEnergy + cpTotal * T(Constants::roomTemperature_Kelvin) - latent) / cvTotal);
             next.autoignitionIntegral = T(0);
         } else {
             T gasFraction = T(0);
@@ -179,7 +181,7 @@ private:
             if (next.mass_kg == T(0)) {
                 fractions.fill(T(0));
                 next.setMassFractions(fractions);
-                next.setTemperature(T(298.15));
+                next.setTemperature(T(Constants::roomTemperature_Kelvin));
             } else {
                 fractions[0] *= mass_kg / next.mass_kg;
                 for (std::size_t i = 1; i < fractions.size(); ++i) {
@@ -246,7 +248,7 @@ private:
         const T productMolecularMass = p.productMolecularMass;
         const T latentHeat = p.latentHeat;
         const T heatingValue = p.heatingValue;
-        const T referenceTemperature = T(298.15);
+        const T referenceTemperature = T(Constants::roomTemperature_Kelvin);
         T energy = (mass[1] + mass[2]) * latentHeat;
         for (std::size_t i = 0; i < mass.size(); ++i) {
             energy += mass[i] * (cp[i] * (kelvinByPhase[i] - referenceTemperature)

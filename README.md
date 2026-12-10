@@ -82,47 +82,109 @@ for an empty parcel (vacuum). Defaults are zero mass and 0.001 m3.
 For future mechanics, pressure force is `(inside_kPa - outside_kPa) * 1000 * area_m2`
 in newtons. Its direction depends on the surface orientation; cylinder pressure
 often closes an inward-opening poppet valve. This API does **not** implement
-piston/valve motion, springs, cam timing, crankshaft geometry, or a valve flow law.
+piston/valve motion, springs, cam timing, or crankshaft geometry.
 
-### Gas exchange with a reservoir
+### Independent pressure-driven gas exchange
 
-`exchangeGas(transferredMass_kg, reservoir)` provides a prescribed-mass interface:
-positive mass enters the parcel; negative mass removes its own well-mixed gas.
-The reservoir supplies composition and component temperatures, not a finite mass
-inventory, and is not modified. Incoming gas fractions are normalized over gas
-only; liquid is never transferred. Fuel or exhaust-product inflow must have the
-same octane rating as the parcel; pure oxygen/nitrogen inflow can use any valid
-rating. Mixing PRF fuel ratings/product chemistries is not modeled.
+Connections are represented by `GasConnection<T>` in
+[gas_connection.hpp](src/gas_connection.hpp). Bind a connection to one component's
+`FuelComposition`, configuring its opening area in m2 and discharge coefficient
+(default 0.7). `connection.exchangeGas(deltaTime, otherVolume)` takes **time in
+seconds**, not a mass or flow rate. Both volumes must be valid finite parcels;
+an empty volume is a valid vacuum. The connection is non-owning: its bound
+volume must outlive it.
 
-Incoming energy is **flow enthalpy**, including flow work, not just the incoming
-gas's internal energy. Rigid adiabatic filling of an empty tank can therefore
-produce a temperature above the reservoir temperature. Outflow integrates
-adiabatic blowdown with frozen composition and accounts for cooling of the
-remaining gas and any retained liquid. Removing more than the available gas
-throws; complete gas evacuation produces a valid empty parcel.
-The return value is net flow energy entering the parcel, in joules.
-Inflow resets the unburned autoignition integral; it does not import the source's
-flame/ignition history. Phase change, burning, and wall heating occur in subsequent
-evolution, not during the instantaneous transfer.
+```cpp
+#include "gas_connection.hpp"
 
-Callers still determine mass-flow magnitude/direction from a future valve or
-pipe-flow model; reservoir pressure alone does not automatically transfer gas.
+FuelComposition<double> first;
+first.inertGasFraction = 1;
+first.mass_kg = 0.001;
+FuelComposition<double> second; // Initially empty, 0.001 m3.
+GasConnection<double> connection(first, 0.00001, 0.7);
+double dt = 0.0001;
+double massIntoFirst_kg = connection.exchangeGas(dt, second);
+
+// After processing every connection, evolve each component separately.
+first.evolveInVolume(dt, 298.15, first.volume_m3);
+second.evolveInVolume(dt, 298.15, second.volume_m3);
+```
+
+The higher-pressure volume supplies its well-mixed **gas** to the lower-pressure
+volume, updating both masses, compositions and internal energies. Liquid remains
+in its original component. As in the lumped thermodynamic model, an active
+pressure-driven connection first mixes each parcel's component temperatures
+internally at conserved energy. Flow direction is evaluated after that internal
+mixing, which can change pressure when the initial phase temperatures differ.
+The return value is exchanged mass in kg, **positive
+into the connection's bound volume**. `massFlowRate_kg_s` on each volume records
+the last connection call's average rate, positive inward, equal and opposite
+for the pair. Thermodynamic evolution does not reset that diagnostic.
+
+Flow uses a quasi-steady, compressible ideal-gas orifice model, with the upstream
+mixture's gas constant, temperature and heat-capacity ratio `gamma = cp/cv`.
+For `r = Pdown/Pup` above the critical pressure ratio,
+`mdot = Cd*A*Pup/sqrt(R*Tup) * sqrt(2*gamma/(gamma-1) *
+(r^(2/gamma) - r^((gamma+1)/gamma)))`, using Pa internally.
+At/below `rcrit = (2/(gamma+1))^(gamma/(gamma-1))`, the flow is choked and
+its factor becomes `sqrt(gamma)*(2/(gamma+1))^((gamma+1)/(2*(gamma-1)))`.
+Area must be finite and nonnegative; the discharge coefficient must be in [0,1].
+Zero area/coefficient closes a connection. Equal pressures cause no advective
+exchange, even at different temperatures; diffusion/conduction are not modeled.
+
+Adaptive substeps transfer at most 1% of the donor's available gas mass. An
+energy-conserving bisection limits a step that would reverse the pressure
+difference, so a long call cannot overdraw a parcel or overshoot equal pressure.
+Pressures within 16 floating-point epsilons relatively are treated as equal.
+Each donor undergoes adiabatic blowdown; **exactly the energy it loses** is added
+to the receiver, including flow work and latent-enthalpy offsets. The receiving
+gas mixes thermally with its existing contents. Both volumes keep their volumes.
+Calls are limited to 10 s and 100000 integration substeps; invalid inputs or
+unrepresentable/convergence failures throw without committing either volume.
+
+Exchange does **not** run combustion, autoignition accumulation, phase changes,
+wall heating, or boundary-volume work. Advection and thermal mixing necessarily
+change temperatures. Inflow resets the receiver's unburned autoignition integral
+but does not import flame history. Fuel/product gas transfer requires matching
+octane ratings; oxygen/nitrogen inflow can use any valid rating. Mixing distinct
+PRF fuel ratings/product chemistries is not modeled.
+
+The old public prescribed-mass exchange interface is removed. No infinite
+reservoir is implicit; an external tank or environment must be represented by
+another finite volume. Pressure waves, momentum, jet storage, frictional pipe
+losses, and automatic valve mechanics are outside this lumped orifice model.
 
 ### Engine/pipe integration
 
 `ExhaustPipe<T>(initialComposition, wallKelvin = 298.15)` uses the volume-based API
 and exposes the actual gas temperature/pressure, rather than a separate stale
-pressure field. `evolveState(dt, spark = false)` advances a sealed pipe.
-`evolveState(dt, massFlowRate_kg_s, reservoir, spark = false)` first exchanges
-`rate * dt` gas mass (positive into the pipe), then advances its fixed-volume
-contents. The getter reports the last applied rate. A failed pipe step leaves
-its composition and reported flow unchanged.
+pressure field. `evolveInVolume(dt, spark = false)` only advances its fixed-volume
+thermodynamics. `connectGas(area_m2, Cd = 0.7)` returns a connection bound to the
+pipe's contents; exchange with `otherPipe.getGasVolume()`. The old combined
+flow-and-thermodynamics pipe step is removed.
 
 `CombustionEngine<T>(initialComposition, wallKelvin = 298.15)` initializes its four
-existing pipes with copies of that parcel. `evolveState(dt, spark = false)` advances
-them, and `getExhaustPipe(index)` allows individual pipe gas-exchange calls.
-Default pipes contain vacuum. This wiring is a thermodynamic scaffold, not yet
-a cylinder/valve network or crankshaft simulation. The executable demonstrates
+existing pipes with copies of that parcel. Register actual connections with
+`connectExhaustPipes(firstIndex, secondIndex, area_m2, Cd = 0.7)`. There are **no
+implicit connections**. Then run the two engine-wide phases:
+
+```cpp
+engine.exchangeGas(dt);
+engine.evolveThermodynamics(dt, /*spark=*/false);
+```
+
+`evolveState(dt, spark = false)` is a convenience wrapper that runs these phases
+in that order: all configured exchanges, then every component's thermodynamics.
+Each phase commits atomically. During the engine exchange phase, flow diagnostics
+are aggregated as each component's **net** average inflow across all its links,
+including zero for unconnected components. `getExhaustPipe(index)` allows direct
+access when assembling a different component network.
+
+Links are advanced sequentially in registration order using updated parcel states;
+this is an operator-split lumped network, not a simultaneous flow solver. Use
+small common timesteps for a coupled network; finite openings need not equalize
+all component pressures in one step. Default pipes contain vacuum. No piston,
+valve-motion, or crankshaft dynamics have been added. The executable demonstrates
 fixed-volume ignition and reports the resulting pressure increase.
 
 ### Legacy prescribed-pressure API
@@ -204,5 +266,6 @@ Choose another CMake generator for a different compiler. The focused tests cover
 mass/enthalpy conservation, phase change and pressure response, heat exchange,
 explicit oxygen limits, spark persistence, octane-dependent autoignition,
 timestep subdivision, float integration, ideal-gas and combustion pressures,
-adiabatic work, reservoir filling/blowdown, engine/pipe integration, and invalid input.
+adiabatic work, pressure-driven/choked gas flow, conservation and equilibrium
+limits, exchange/evolution separation, engine/pipe integration, and invalid input.
 

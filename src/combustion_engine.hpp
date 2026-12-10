@@ -1,6 +1,7 @@
 #pragma once
 #include <vector>
 #include "exhaust_pipe.hpp"
+#include "constants.hpp"
 
 /*
     Represents a generic combustion engine with exhaust pipes and a crankshaft.
@@ -11,7 +12,7 @@ class CombustionEngine {
 
 public:
     explicit CombustionEngine(const FuelComposition<T>& initialComposition = {},
-                              T wallTemperature_Kelvin = T(298.15))
+                              T wallTemperature_Kelvin = T(Constants::roomTemperature_Kelvin))
         : exhaustPipes(4, ExhaustPipe<T>(initialComposition, wallTemperature_Kelvin)) {}
 
     T getExhaustTemperature() { return exhaustPipes[0].getTemperature_Kelvin(); }
@@ -51,8 +52,12 @@ public:
             port.exchangeGas(timeStep, next[connection.second].getGasVolume());
         }
         for (std::size_t i = 0; i < next.size(); ++i) {
-            next[i].getGasVolume().massFlowRate_kg_s =
+            const T rate =
                 (next[i].getGasVolume().mass_kg - exhaustPipes[i].getGasVolume().mass_kg) / timeStep;
+            if (!std::isfinite(rate)) {
+                throw std::runtime_error("Net component gas flow is not representable");
+            }
+            next[i].getGasVolume().massFlowRate_kg_s = rate;
         }
         exhaustPipes = next;
     }

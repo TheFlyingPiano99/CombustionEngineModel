@@ -1,6 +1,6 @@
 #include "fuel_composition.hpp"
 #include "combustion_engine.hpp"
-
+#include "constants.hpp"
 #include <iostream>
 
 namespace {
@@ -34,12 +34,12 @@ FuelComposition<double> gasMixture(double temperature) {
 }
 
 double isoOctaneEnthalpy(const FuelComposition<double>& fuel) {
-    return fuel.liquidFuelFraction * 2120 * (fuel.liquidFuelTemperature_Kelvin - 298.15)
-           + fuel.vaporisedFuelFraction * (1700 * (fuel.vaporisedFuelTemperature_Kelvin - 298.15) + 307000)
-           + fuel.gasFuelFraction * (1700 * (fuel.gasFuelTemperature_Kelvin - 298.15) + 307000)
-           + fuel.exhaustGasFraction * 1300 * (fuel.exhaustGasTemperature_Kelvin - 298.15)
+    return fuel.liquidFuelFraction * 2120 * (fuel.liquidFuelTemperature_Kelvin - Constants::roomTemperature_Kelvin)
+           + fuel.vaporisedFuelFraction * (1700 * (fuel.vaporisedFuelTemperature_Kelvin - Constants::roomTemperature_Kelvin) + 307000)
+           + fuel.gasFuelFraction * (1700 * (fuel.gasFuelTemperature_Kelvin - Constants::roomTemperature_Kelvin) + 307000)
+           + fuel.exhaustGasFraction * 1300 * (fuel.exhaustGasTemperature_Kelvin - Constants::roomTemperature_Kelvin)
            + (fuel.oxygenFraction * 918 + fuel.inertGasFraction * 1040)
-             * (fuel.oxidizerTemperature_Kelvin - 298.15);
+             * (fuel.oxidizerTemperature_Kelvin - Constants::roomTemperature_Kelvin);
 }
 
 void phaseChangeConservesEnergy() {
@@ -94,7 +94,7 @@ void heatExchangeAndMixing() {
     mixed.gasFuelTemperature_Kelvin = 400;
     mixed.oxidizerTemperature_Kelvin = 300;
     const double energy = isoOctaneEnthalpy(mixed);
-    const double equilibrium = 298.15 + (energy - 0.5 * 307000) / (0.5 * (1700 + 1040));
+    const double equilibrium = Constants::roomTemperature_Kelvin + (energy - 0.5 * 307000) / (0.5 * (1700 + 1040));
     mixed.evolveThermodynamics(0.0001, equilibrium, 101.325);
     near(isoOctaneEnthalpy(mixed), energy, 1e-8, "Internal thermal mixing must conserve energy");
     near(mixed.gasFuelTemperature_Kelvin, mixed.oxidizerTemperature_Kelvin, 0,
@@ -205,7 +205,7 @@ void timestepConsistencyAndFloat() {
     fuel.oxygenFraction = 0.22f;
     fuel.inertGasFraction = 0.73f;
     for (int step = 0; step < 100; ++step) {
-        fuel.evolveThermodynamics(0.001f, 298.15f, 101.325f, step == 0);
+        fuel.evolveThermodynamics(0.001f, Constants::roomTemperature_Kelvin, 101.325f, step == 0);
     }
     near(totalMass(fuel), 1, 64 * std::numeric_limits<float>::epsilon(),
          "Float integration must conserve mass over repeated calls");
@@ -304,7 +304,7 @@ void adiabaticWorkAndVolumePhaseChange() {
     const double initialEnergy = nitrogen.getInternalEnergy_J();
     const double initialPressure = nitrogen.getPressure_kPa();
     const double expectedTemperature = 500 * std::pow(0.5, gasConstant / cv);
-    const double work = nitrogen.evolveInVolume(0.002, 298.15, 0.001, false, 0);
+    const double work = nitrogen.evolveInVolume(0.002, Constants::roomTemperature_Kelvin, 0.001, false, 0);
     near(nitrogen.getTemperature_Kelvin(), expectedTemperature, 1e-10,
          "Adiabatic expansion must follow T*V^(gamma-1)=constant");
     near(nitrogen.getPressure_kPa(), initialPressure * std::pow(0.5, 1040 / cv), 1e-10,
@@ -314,7 +314,7 @@ void adiabaticWorkAndVolumePhaseChange() {
     near(nitrogen.getInternalEnergy_J() + work, initialEnergy, 1e-10,
          "The closed parcel must satisfy the first law");
     require(work > 0, "Expansion must produce positive work");
-    const double compressionWork = nitrogen.evolveInVolume(0.002, 298.15, 0.0005, false, 0);
+    const double compressionWork = nitrogen.evolveInVolume(0.002, Constants::roomTemperature_Kelvin, 0.0005, false, 0);
     near(nitrogen.getTemperature_Kelvin(), 500, 1e-10, "Reversible compression must restore temperature");
     near(work + compressionWork, 0, 1e-10, "A reversed adiabatic path must restore the work");
     require(compressionWork < 0, "Compression must require work");
@@ -398,6 +398,19 @@ void pressureDrivenExchangeConservesState() {
     require(vacuum.mass_kg > 0 && vacuum.liquidFuelFraction == 0,
             "A vacuum may fill with gas but must not receive liquid");
     near(totalMass(vacuum), 1, 1e-14, "A filled vacuum must have normalized composition");
+
+    liquid = {};
+    liquid.liquidFuelFraction = 0.9;
+    liquid.inertGasFraction = 0.1;
+    liquid.mass_kg = 0.001;
+    liquid.oxidizerTemperature_Kelvin = 1000;
+    auto gas = nitrogenVolume(0.00028, 300);
+    const double nonuniformEnergy = liquid.getInternalEnergy_J() + gas.getInternalEnergy_J();
+    GasConnection<double> nonuniform(liquid, 0.000001);
+    require(nonuniform.exchangeGas(0.001, gas) != 0,
+            "Different initial phase temperatures must not stall pressure-driven exchange");
+    near(liquid.getInternalEnergy_J() + gas.getInternalEnergy_J(), nonuniformEnergy, 1e-10,
+         "Initial internal thermal mixing must conserve the connected volumes' energy");
 }
 
 void connectionFlowLawAndDirection() {
@@ -439,6 +452,26 @@ void connectionFlowLawAndDirection() {
     near(upstream.mass_kg, source.mass_kg, 1e-18, "Call orientation must not change donor evolution");
     near(downstream.getInternalEnergy_J(), vacuum.getInternalEnergy_J(), 1e-12,
          "Call orientation must not change received flow energy");
+    upstream = initial;
+    downstream = {};
+    GasConnection<double> restricted(upstream, 0.000001, 0.35);
+    near(-restricted.exchangeGas(0.000001, downstream), chokedMass / 2, 1e-18,
+         "Discharge coefficient must scale the exchanged mass");
+
+    upstream = initial;
+    downstream = nitrogenVolume(0.0005, 300);
+    auto dividedUpstream = upstream;
+    auto dividedDownstream = downstream;
+    GasConnection<double> singleStep(upstream, 0.00001);
+    GasConnection<double> divided(dividedUpstream, 0.00001);
+    singleStep.exchangeGas(0.01, downstream);
+    for (int step = 0; step < 100; ++step) {
+        divided.exchangeGas(0.0001, dividedDownstream);
+    }
+    near(upstream.getPressure_kPa(), dividedUpstream.getPressure_kPa(), 0.05,
+         "Pressure-driven integration must remain accurate under timestep subdivision");
+    near(downstream.getPressure_kPa(), dividedDownstream.getPressure_kPa(), 0.05,
+         "Receiver pressure must remain accurate under timestep subdivision");
 }
 
 void exchangeIsIndependentOfThermodynamics() {
@@ -473,6 +506,23 @@ void exchangeIsIndependentOfThermodynamics() {
     near(closed.exchangeGas(1, second), 0, 0, "A closed connection must not transfer gas");
     GasConnection<double> zeroTime(first, 0.00001);
     near(zeroTime.exchangeGas(0, second), 0, 0, "A zero timestep must not transfer gas");
+
+    FuelComposition<float> floatDonor;
+    floatDonor.gasFuelFraction = 0.05f;
+    floatDonor.oxygenFraction = 0.22f;
+    floatDonor.inertGasFraction = 0.73f;
+    floatDonor.mass_kg = 0.002f;
+    auto floatReceiver = floatDonor;
+    floatReceiver.mass_kg = 0.0001f;
+    const double energy = floatDonor.getInternalEnergy_J() + floatReceiver.getInternalEnergy_J();
+    GasConnection<float> floatConnection(floatDonor, 0.0001f);
+    floatConnection.exchangeGas(1, floatReceiver);
+    near(floatDonor.mass_kg + floatReceiver.mass_kg, 0.0021, 5e-9,
+         "Float pressure equalization must conserve mass");
+    near(floatDonor.getInternalEnergy_J() + floatReceiver.getInternalEnergy_J(), energy, 0.001,
+         "Float pressure equalization must conserve energy");
+    near(floatDonor.getPressure_kPa(), floatReceiver.getPressure_kPa(), 0.002,
+         "Float pressure equalization must not oscillate around equilibrium");
 }
 
 void invalidParcelInputs() {
@@ -499,6 +549,8 @@ void invalidParcelInputs() {
     rejects([&] { connection.exchangeGas(-0.002, empty); });
     rejects([&] { connection.exchangeGas(std::numeric_limits<double>::infinity(), empty); });
     rejects([&] { connection.exchangeGas(0.001, fuel); });
+    empty.mass_kg = 0.001;
+    rejects([&] { connection.exchangeGas(0.001, empty); });
     rejects([&] { GasConnection<double> invalid(fuel, -1); });
     rejects([&] { GasConnection<double> invalid(fuel, 0.000001, 1.1); });
     rejects([&] { GasConnection<double> invalid(fuel, 0.000001, std::numeric_limits<double>::quiet_NaN()); });
@@ -515,7 +567,7 @@ void invalidParcelInputs() {
 }
 
 void pressureIntegrationAndFloat() {
-    auto charge = gasMixture<100>(298.15);
+    auto charge = gasMixture<100>(Constants::roomTemperature_Kelvin);
     charge.mass_kg = 0.0005;
     charge.volume_m3 = 0.0005;
     CombustionEngine<double> engine(charge);
@@ -558,7 +610,7 @@ void pressureIntegrationAndFloat() {
     fuel.mass_kg = 0.0005f;
     fuel.volume_m3 = 0.0005f;
     for (int step = 0; step < 100; ++step) {
-        fuel.evolveInVolume(0.0001f, 298.15f, fuel.volume_m3, step == 0, 0);
+        fuel.evolveInVolume(0.0001f, Constants::roomTemperature_Kelvin, fuel.volume_m3, step == 0, 0);
     }
 
     require(std::isfinite(fuel.getPressure_kPa()) && fuel.getPressure_kPa() > 500,
@@ -568,7 +620,7 @@ void pressureIntegrationAndFloat() {
 }
 
 void networkExchangePrecedesThermodynamics() {
-    auto charge = gasMixture<95>(298.15);
+    auto charge = gasMixture<95>(Constants::roomTemperature_Kelvin);
     charge.mass_kg = 0.001;
     CombustionEngine<double> engine(charge);
     engine.getExhaustPipe(1).getGasVolume().mass_kg = 0.0005;
@@ -590,6 +642,17 @@ void networkExchangePrecedesThermodynamics() {
          "All network component masses must remain fixed during thermodynamics");
     require(engine.getExhaustComposition().exhaustGasFraction > 0,
             "The separate thermodynamic phase must evolve combustion");
+    engine.connectExhaustPipes(1, 2, 0.000001);
+    engine.getExhaustPipe(2).getGasVolume().octaneRating = 101;
+    bool rejected = false;
+    try {
+        engine.exchangeGas(0.001);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected && engine.getExhaustPipe(0).getComposition().mass_kg == firstMass
+            && engine.getExhaustPipe(1).getComposition().mass_kg == secondMass,
+            "Failure at a later connection must not partially commit the engine exchange phase");
 }
 }
 
