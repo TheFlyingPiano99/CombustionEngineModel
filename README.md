@@ -117,9 +117,9 @@ pressure-driven connection first mixes each parcel's component temperatures
 internally at conserved energy. Flow direction is evaluated after that internal
 mixing, which can change pressure when the initial phase temperatures differ.
 The return value is exchanged mass in kg, **positive
-into the connection's bound volume**. `massFlowRate_kg_s` on each volume records
-the last connection call's average rate, positive inward, equal and opposite
-for the pair. Thermodynamic evolution does not reset that diagnostic.
+into the connection's bound volume**. The transfer operation does not store a
+flow-rate diagnostic on either volume; callers can derive the average rate from
+the returned mass and timestep.
 
 Flow uses a quasi-steady, compressible ideal-gas orifice model, with the upstream
 mixture's gas constant, temperature and heat-capacity ratio `gamma = cp/cv`.
@@ -175,10 +175,12 @@ engine.evolveThermodynamics(dt, /*spark=*/false);
 
 `evolveState(dt, spark = false)` is a convenience wrapper that runs these phases
 in that order: all configured exchanges, then every component's thermodynamics.
-Each phase commits atomically. During the engine exchange phase, flow diagnostics
-are aggregated as each component's **net** average inflow across all its links,
-including zero for unconnected components. `getExhaustPipe(index)` allows direct
-access when assembling a different component network.
+Each phase commits atomically. Each registered link stores its signed average
+mass flow rate, exposed by `getPipeConnectionFlowRate(index)`: positive means
+flow from the link's first pipe toward its second. `getExhaustFlowRate(index)`
+returns a component's **net** average inflow across its links, including zero
+for unconnected components. `getExhaustPipe(index)` allows direct access when
+assembling a different component network.
 
 Links are advanced sequentially in registration order using updated parcel states;
 this is an operator-split lumped network, not a simultaneous flow solver. Use

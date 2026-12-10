@@ -1,4 +1,5 @@
 #pragma once
+#include <utility>
 #include <vector>
 #include "exhaust_pipe.hpp"
 #include "constants.hpp"
@@ -19,7 +20,27 @@ public:
 
     T getExhaustPressure(int exhaustPipeId) { return exhaustPipes.at(exhaustPipeId).getPressure_kPa(); }
 
-    T getExhaustFlowRate(int exhaustPipeId) { return exhaustPipes.at(exhaustPipeId).getMassFlowRate_kg_s(); }
+    T getExhaustFlowRate(int exhaustPipeId) {
+        const auto pipeId = static_cast<std::size_t>(exhaustPipeId);
+        if (exhaustPipeId < 0) {
+            throw std::out_of_range("Exhaust pipe index is out of range");
+        }
+        static_cast<void>(exhaustPipes.at(pipeId));
+        T netInflow = T(0);
+        for (const auto& connection : connections) {
+            if (connection.first == pipeId) {
+                netInflow -= connection.massFlowRate_kg_s;
+            }
+            if (connection.second == pipeId) {
+                netInflow += connection.massFlowRate_kg_s;
+            }
+        }
+        return netInflow;
+    }
+
+    T getPipeConnectionFlowRate(std::size_t connectionId) const {
+        return connections.at(connectionId).massFlowRate_kg_s;
+    }
 
     FuelComposition<T> getExhaustComposition() { return exhaustPipes[0].getComposition(); }
 
@@ -34,49 +55,51 @@ public:
         if (first == second) {
             throw std::invalid_argument("A gas connection must join two different pipes");
         }
-        exhaustPipes.at(first).connectGas(openingArea_m2, dischargeCoefficient);
-        exhaustPipes.at(second);
+        static_cast<void>(exhaustPipes.at(first).connectGas(openingArea_m2, dischargeCoefficient));
+        static_cast<void>(exhaustPipes.at(second));
         connections.push_back({first, second, openingArea_m2, dischargeCoefficient});
     }
 
-    void exchangeGas(T timeStep) {
-        if (!std::isfinite(timeStep) || timeStep < T(0) || timeStep > T(10)) {
+    void exchangeGas(T timeStep_s) {
+        if (!std::isfinite(timeStep_s) || timeStep_s < T(0) || timeStep_s > T(10)) {
             throw std::invalid_argument("Invalid engine gas exchange timestep");
         }
-        if (timeStep == T(0)) {
+        if (timeStep_s == T(0)) {
             return;
         }
-        for (const auto& connection : connections) {
-            auto port = exhaustPipes[connection.first].connectGas(connection.area_m2, connection.dischargeCoefficient);
-            port.exchangeGas(timeStep, exhaustPipes[connection.second].getGasVolume());
-        }
-        for (std::size_t i = 0; i < exhaustPipes.size(); ++i) {
-            const T rate =
-                (exhaustPipes[i].getGasVolume().mass_kg - exhaustPipes[i].getGasVolume().mass_kg) / timeStep;
-            if (!std::isfinite(rate)) {
-                throw std::runtime_error("Net component gas flow is not representable");
+        auto updatedPipes = exhaustPipes;
+        auto updatedConnections = connections;
+        for (auto& connection : updatedConnections) {
+            auto port = updatedPipes[connection.first].connectGas(connection.area_m2, connection.dischargeCoefficient);
+            const T receivedByFirst =
+                port.exchangeGas(timeStep_s, updatedPipes[connection.second].getGasVolume());
+            connection.massFlowRate_kg_s = -receivedByFirst / timeStep_s;
+            if (!std::isfinite(connection.massFlowRate_kg_s)) {
+                throw std::runtime_error("Pipe connection flow is not representable");
             }
-            exhaustPipes[i].getGasVolume().massFlowRate_kg_s = rate;
         }
+        exhaustPipes = std::move(updatedPipes);
+        connections = std::move(updatedConnections);
     }
 
-    void evolveThermodynamics(T timeStep, bool spark = false) {
+    void evolveThermodynamics(T timeStep_s, bool spark = false) {
         for (auto& pipe : exhaustPipes) {
-            pipe.evolveInVolume(timeStep, spark);
+            pipe.evolveInVolume(timeStep_s, spark);
         }
     }
 
-    void evolveState(T timeStep, bool spark = false) {
-        exchangeGas(timeStep);
-        evolveThermodynamics(timeStep, spark);
+    void evolveState(T timeStep_s, bool spark = false) {
+        exchangeGas(timeStep_s);
+        evolveThermodynamics(timeStep_s, spark);
     }
 
     private:
     struct PipeConnection {
-        std::size_t first;
-        std::size_t second;
+        std::size_t first;  // Index of the first connected component
+        std::size_t second; // Index of the second connected component
         T area_m2;
         T dischargeCoefficient;
+        T massFlowRate_kg_s = T(0);
     };
     std::vector<ExhaustPipe<T>> exhaustPipes;
     std::vector<PipeConnection> connections;

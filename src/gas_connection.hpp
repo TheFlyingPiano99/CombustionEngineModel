@@ -127,8 +127,6 @@ public:
         if (!std::isfinite(rate)) {
             throw std::runtime_error("Average gas connection flow is not representable");
         }
-        first.massFlowRate_kg_s = rate;
-        second.massFlowRate_kg_s = -rate;
         volume = first;
         other = second;
         return exchangedMass;

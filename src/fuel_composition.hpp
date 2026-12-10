@@ -33,7 +33,6 @@ public:
     bool flameIgnited = false;
     T mass_kg = T(0);
     T volume_m3 = T(0.001);
-    T massFlowRate_kg_s = T(0);
 
     T getPressure_kPa() const {
         validateParcel();
@@ -139,13 +138,14 @@ private:
             if (sourceGas == T(0)) {
                 throw std::invalid_argument("An incoming source volume must contain gas");
             }
+            const T originalMass = mass_kg;
             this->mass_kg += transferredMass_kg;
             if (!std::isfinite(this->mass_kg)) {
                 throw std::invalid_argument("Resulting parcel mass is not representable");
             }
-            fractions[0] *= mass_kg / this->mass_kg;
+            fractions[0] *= originalMass / this->mass_kg;
             for (std::size_t i = 1; i < fractions.size(); ++i) {
-                fractions[i] = (mass_kg * fractions[i] + transferredMass_kg * source[i] / sourceGas)
+                fractions[i] = (originalMass * fractions[i] + transferredMass_kg * source[i] / sourceGas)
                               / this->mass_kg;
             }
             flowEnergy = incomingEnergy_J;
@@ -176,15 +176,16 @@ private:
             if (gasFraction == T(0) || removed > mass_kg * gasFraction) {
                 throw std::invalid_argument("Cannot remove more gas than the parcel contains");
             }
+            const T originalMass = mass_kg;
             this->mass_kg -= removed;
             if (this->mass_kg == T(0)) {
                 fractions.fill(T(0));
                 this->setMassFractions(fractions);
                 this->setTemperature(T(Constants::roomTemperature_Kelvin));
             } else {
-                fractions[0] *= mass_kg / this->mass_kg;
+                fractions[0] *= originalMass / this->mass_kg;
                 for (std::size_t i = 1; i < fractions.size(); ++i) {
-                    fractions[i] = std::max(T(0), mass_kg * fractions[i]
+                    fractions[i] = std::max(T(0), originalMass * fractions[i]
                                            - removed * fractions[i] / gasFraction) / this->mass_kg;
                 }
                 this->setMassFractions(fractions);

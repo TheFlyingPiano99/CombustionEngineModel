@@ -20,7 +20,6 @@ public:
 
     T getTemperature_Kelvin() const { return composition.getTemperature_Kelvin(); }
     T getPressure_kPa() const { return composition.getPressure_kPa(); }
-    T getMassFlowRate_kg_s() const { return composition.massFlowRate_kg_s; }
     T getVolume_m3() const { return composition.volume_m3; }
     FuelComposition<T> getComposition() const { return composition; }
 

@@ -16,7 +16,7 @@ int main() {
     CombustionEngine<float> engine(charge);
     printf("Initial Pressure (pipe 0, kPa): %f\n", engine.getExhaustPressure(0));
 
-    unsigned int stepCount = 100;
+    unsigned int stepCount = 1000000;
     auto workThread = std::thread([&engine, stepCount]() {
         for (unsigned int ti = 0; ti < stepCount; ti++) {
             engine.evolveState(0.0001f, ti == 0);

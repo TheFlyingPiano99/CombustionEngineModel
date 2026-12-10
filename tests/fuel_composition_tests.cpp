@@ -371,8 +371,6 @@ void pressureDrivenExchangeConservesState() {
     near(donor.getInternalEnergy_J() + receiver.getInternalEnergy_J(), totalEnergy, 1e-10,
          "Exchange must conserve total internal energy including flow work");
     near(transferred, donor.mass_kg - 0.002, 0, "Returned mass must be signed into the bound volume");
-    near(donor.massFlowRate_kg_s, transferred / 0.002, 0, "Flow rate must be calculated from exchanged mass");
-    near(receiver.massFlowRate_kg_s, -donor.massFlowRate_kg_s, 0, "Pair flow rates must be equal and opposite");
     require(donor.getTemperature_Kelvin() < 500 && receiver.getTemperature_Kelvin() > 300,
             "Blowdown must cool the donor and incoming enthalpy must heat the receiver");
     require(donor.getPressure_kPa() - receiver.getPressure_kPa() < initialDifference,
@@ -588,7 +586,6 @@ void pressureIntegrationAndFloat() {
     require(received > 0, "A higher-pressure connected volume must supply the pipe");
     near(pipe.getComposition().mass_kg, initialMass + received, 1e-18,
          "A pipe connection must update its actual gas volume");
-    near(pipe.getMassFlowRate_kg_s(), received / 0.001, 0, "Pipe must expose its calculated gas flow rate");
     const double filledMass = pipe.getComposition().mass_kg;
     bool rejected = false;
     try {
@@ -596,9 +593,8 @@ void pressureIntegrationAndFloat() {
     } catch (const std::invalid_argument&) {
         rejected = true;
     }
-    require(rejected && pipe.getComposition().mass_kg == filledMass
-            && pipe.getMassFlowRate_kg_s() == received / 0.001,
-            "A failed pipe step must not change composition or its reported flow");
+    require(rejected && pipe.getComposition().mass_kg == filledMass,
+            "A failed pipe step must not change its composition");
     CombustionEngine<double> vacuum;
     vacuum.evolveState(0.001);
     near(vacuum.getExhaustPressure(0), 0, 0, "Default engine pipes must be valid empty parcels");
@@ -630,18 +626,35 @@ void networkExchangePrecedesThermodynamics() {
     const double secondMass = engine.getExhaustPipe(1).getComposition().mass_kg;
     require(firstMass < 0.001 && secondMass > 0.0005,
             "The engine exchange phase must process configured connections");
+    const double forwardRate = engine.getPipeConnectionFlowRate(0);
+    require(forwardRate > 0, "A positive pipe connection rate must flow from its first pipe to its second");
+    near(forwardRate, (0.001 - firstMass) / 0.001, 1e-14,
+         "Pipe connection flow rate must be based on mass leaving its first pipe");
+    near(engine.getExhaustFlowRate(0), -forwardRate, 0,
+         "The first pipe's net inflow must oppose its outgoing connection rate");
+    near(engine.getExhaustFlowRate(1), forwardRate, 0,
+         "The second pipe's net inflow must equal its incoming connection rate");
     near(firstMass + secondMass, 0.0015, 1e-17, "The network exchange phase must conserve mass");
     near(engine.getExhaustPipe(2).getComposition().mass_kg, 0.001, 0,
          "Unconnected components must not exchange gas");
     require(engine.getExhaustComposition().exhaustGasFraction == 0,
             "The engine exchange phase must not evolve combustion");
+    engine.getExhaustPipe(0).getGasVolume().mass_kg = 0.0001;
+    engine.getExhaustPipe(1).getGasVolume().mass_kg = 0.0014;
+    engine.exchangeGas(0.001);
+    require(engine.getPipeConnectionFlowRate(0) < 0,
+            "A negative pipe connection rate must flow from the second pipe to the first");
+    const double firstMassAfterReverse = engine.getExhaustPipe(0).getComposition().mass_kg;
+    const double secondMassAfterReverse = engine.getExhaustPipe(1).getComposition().mass_kg;
     engine.evolveThermodynamics(0.001, true);
-    near(engine.getExhaustPipe(0).getComposition().mass_kg, firstMass, 0,
+    near(engine.getExhaustPipe(0).getComposition().mass_kg, firstMassAfterReverse, 0,
          "The engine thermodynamic phase must not exchange gas");
-    near(engine.getExhaustPipe(1).getComposition().mass_kg, secondMass, 0,
+    near(engine.getExhaustPipe(1).getComposition().mass_kg, secondMassAfterReverse, 0,
          "All network component masses must remain fixed during thermodynamics");
     require(engine.getExhaustComposition().exhaustGasFraction > 0,
             "The separate thermodynamic phase must evolve combustion");
+    const double firstMassBeforeFailure = engine.getExhaustPipe(0).getComposition().mass_kg;
+    const double secondMassBeforeFailure = engine.getExhaustPipe(1).getComposition().mass_kg;
     engine.connectExhaustPipes(1, 2, 0.000001);
     engine.getExhaustPipe(2).getGasVolume().octaneRating = 101;
     bool rejected = false;
@@ -650,8 +663,8 @@ void networkExchangePrecedesThermodynamics() {
     } catch (const std::invalid_argument&) {
         rejected = true;
     }
-    require(rejected && engine.getExhaustPipe(0).getComposition().mass_kg == firstMass
-            && engine.getExhaustPipe(1).getComposition().mass_kg == secondMass,
+    require(rejected && engine.getExhaustPipe(0).getComposition().mass_kg == firstMassBeforeFailure
+            && engine.getExhaustPipe(1).getComposition().mass_kg == secondMassBeforeFailure,
             "Failure at a later connection must not partially commit the engine exchange phase");
 }
 }
@@ -665,8 +678,13 @@ int main() {
         pressureDrivenExchangeConservesState, connectionFlowLawAndDirection,
         exchangeIsIndependentOfThermodynamics, invalidParcelInputs,
         pressureIntegrationAndFloat, networkExchangePrecedesThermodynamics};
-    for (const auto test : tests) {
-        test();
+    for (std::size_t testIndex = 0; testIndex < tests.size(); ++testIndex) {
+        try {
+            tests[testIndex]();
+        } catch (const std::exception& error) {
+            std::cerr << "Test group " << testIndex << ": " << error.what() << '\n';
+            return 1;
+        }
     }
     std::cout << tests.size() << " thermodynamics test groups passed\n";
 }
