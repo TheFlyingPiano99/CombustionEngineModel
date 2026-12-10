@@ -15,8 +15,6 @@ public:
         if (&firstComponent == &secondComponent) {
             throw std::invalid_argument("A gas connection must join two different components");
         }
-        firstComponent.getPressure_kPa();
-        secondComponent.getPressure_kPa();
         if (!std::isfinite(openingArea_m2) || openingArea_m2 < T(0)
             || !std::isfinite(dischargeCoefficient) || dischargeCoefficient < T(0)
             || dischargeCoefficient > T(1)) {
@@ -27,131 +25,101 @@ public:
     PipeComponent<T>& getFirstComponent() const { return *firstComponent; }
     PipeComponent<T>& getSecondComponent() const { return *secondComponent; }
     T getMassFlowRate_kg_s() const { return massFlowRate_kg_s; }
+    T getOpeningArea_m2() const { return openingArea_m2; }
 
+    // Ports and valves change the flow area as the mechanism moves.
+    void setOpeningArea_m2(T newOpeningArea_m2) {
+        if (!std::isfinite(newOpeningArea_m2) || newOpeningArea_m2 < T(0)) {
+            throw std::invalid_argument("Gas connection opening area must be nonnegative and finite");
+        }
+        openingArea_m2 = newOpeningArea_m2;
+    }
+
+    // One explicit step: the orifice flow evaluated at the current state is applied for deltaTime.
     // Return value is mass entering the first component; rate is positive toward the second.
     T exchangeGas(T deltaTime) {
         if (!std::isfinite(deltaTime) || deltaTime < T(0) || deltaTime > T(10)) {
             throw std::invalid_argument("Invalid gas exchange timestep");
         }
-        auto& volume = firstComponent->getGasVolume();
-        auto& other = secondComponent->getGasVolume();
-        const T availableVolume_m3 = firstComponent->getVolume_m3();
-        const T otherVolume_m3 = secondComponent->getVolume_m3();
-        volume.validateParcel();
-        other.validateParcel();
-        volume.getPressure_kPa(availableVolume_m3);
-        other.getPressure_kPa(otherVolume_m3);
         if (deltaTime == T(0)) {
             return T(0);
         }
-        auto first = volume;
-        auto second = other;
-        if (openingArea_m2 > T(0) && dischargeCoefficient > T(0)) {
-            const T firstPressure = first.getPressure_kPa(availableVolume_m3);
-            const T secondPressure = second.getPressure_kPa(otherVolume_m3);
-            if (std::abs(firstPressure - secondPressure)
-                > T(16) * std::numeric_limits<T>::epsilon() * std::max(firstPressure, secondPressure)) {
-                // Flow and blowdown must start from the same internally mixed state.
-                first.setTemperature(first.getTemperature_Kelvin());
-                second.setTemperature(second.getTemperature_Kelvin());
-            }
+        const T firstVolume_m3 = firstComponent->volume_m3;
+        const T secondVolume_m3 = secondComponent->volume_m3;
+        auto first = firstComponent->composition;
+        auto second = secondComponent->composition;
+        const auto pressuresEqual = [](T a, T b) {
+            return std::abs(a - b) <= T(16) * std::numeric_limits<T>::epsilon() * std::max(a, b);
+        };
+        if (openingArea_m2 == T(0) || dischargeCoefficient == T(0)
+            || pressuresEqual(firstComponent->pressure_kPa, secondComponent->pressure_kPa)) {
+            massFlowRate_kg_s = T(0);
+            return T(0);
         }
-        T remaining = deltaTime;
-        unsigned int iteration = 0;
-        while (openingArea_m2 > T(0) && dischargeCoefficient > T(0) && remaining > T(0)) {
-            if (++iteration > 100000) {
-                throw std::runtime_error("Gas exchange did not converge within its integration budget");
-            }
-            const T firstPressure = first.getPressure_kPa(availableVolume_m3);
-            const T secondPressure = second.getPressure_kPa(otherVolume_m3);
-            const T scale = std::max(firstPressure, secondPressure);
-            if (std::abs(firstPressure - secondPressure)
-                <= T(16) * std::numeric_limits<T>::epsilon() * scale) {
-                break;
-            }
-            auto& upstream = firstPressure > secondPressure ? first : second;
-            auto& downstream = firstPressure > secondPressure ? second : first;
-            const T upstreamVolume_m3 = firstPressure > secondPressure ? availableVolume_m3 : otherVolume_m3;
-            const T downstreamVolume_m3 = firstPressure > secondPressure ? otherVolume_m3 : availableVolume_m3;
-            const T upstreamPressure = std::max(firstPressure, secondPressure);
-            const T downstreamPressure = std::min(firstPressure, secondPressure);
-            const auto p = upstream.properties();
-            const auto fractions = upstream.massFractions();
-            T gasFraction = T(0);
-            T gasConstant = T(0);
-            T cp = T(0);
-            for (std::size_t i = 1; i < fractions.size(); ++i) {
-                gasFraction += fractions[i];
-                gasConstant += fractions[i] * p.gasConstants[i];
-                cp += fractions[i] * p.cp[i];
-            }
-            gasConstant /= gasFraction;
-            cp /= gasFraction;
-            const T gasMass = upstream.mass_kg * gasFraction;
-            const T temperature = upstreamPressure * T(1000) * upstreamVolume_m3 / gasMass / gasConstant;
-            const T gamma = cp / (cp - gasConstant);
-            const T ratio = downstreamPressure / upstreamPressure;
-            const T criticalRatio = std::pow(T(2) / (gamma + T(1)), gamma / (gamma - T(1)));
-            T flowFactor;
-            if (ratio <= criticalRatio) {
-                flowFactor = std::sqrt(gamma)
-                    * std::pow(T(2) / (gamma + T(1)), (gamma + T(1)) / (T(2) * (gamma - T(1))));
-            } else {
-                const T logRatio = std::log(ratio);
-                flowFactor = std::sqrt(T(2) * gamma / (gamma - T(1))
-                    * std::exp(T(2) / gamma * logRatio)
-                    * -std::expm1((gamma - T(1)) / gamma * logRatio));
-            }
-            const T rate = dischargeCoefficient * openingArea_m2 * upstreamPressure * T(1000)
-                           / std::sqrt(gasConstant * temperature) * flowFactor;
-            if (!std::isfinite(rate) || rate <= T(0)) {
-                throw std::runtime_error("Gas connection mass flow is not representable");
-            }
-            const T stepTime = std::min(remaining, T(0.01) * gasMass / rate);
-            const T proposedMass = rate * stepTime;
-            if (!std::isfinite(proposedMass) || proposedMass <= T(0) || stepTime <= T(0)) {
-                throw std::runtime_error("Gas connection integration step is not representable");
-            }
-            const auto transfer = [&](T mass, FuelComposition<T>& donor, FuelComposition<T>& receiver) {
-                donor = upstream;
-                receiver = downstream;
-                const T outgoingEnergy = donor.transferGasMass(-mass, downstream, T(0));
-                receiver.transferGasMass(mass, upstream, -outgoingEnergy);
-            };
-            FuelComposition<T> donor;
-            FuelComposition<T> receiver;
-            transfer(proposedMass, donor, receiver);
-            const bool reachesEquilibrium =
-                donor.getPressure_kPa(upstreamVolume_m3) < receiver.getPressure_kPa(downstreamVolume_m3);
-            if (reachesEquilibrium) {
-                T low = T(0);
-                T high = proposedMass;
-                for (int step = 0; step < std::numeric_limits<T>::digits; ++step) {
-                    const T middle = (low + high) / T(2);
-                    transfer(middle, donor, receiver);
-                    if (donor.getPressure_kPa(upstreamVolume_m3) < receiver.getPressure_kPa(downstreamVolume_m3)) {
-                        high = middle;
-                    } else {
-                        low = middle;
-                    }
-                }
-                transfer(low, donor, receiver);
-            }
-            upstream = donor;
-            downstream = receiver;
-            if (reachesEquilibrium || stepTime == remaining) {
-                break;
-            }
-            remaining -= stepTime;
+        // Flow and blowdown must start from the same internally mixed state.
+        first.setTemperature(first.getTemperature_Kelvin());
+        second.setTemperature(second.getTemperature_Kelvin());
+        const T firstPressure = first.getPressure_kPa(firstVolume_m3);
+        const T secondPressure = second.getPressure_kPa(secondVolume_m3);
+        if (pressuresEqual(firstPressure, secondPressure)) {
+            massFlowRate_kg_s = T(0);
+            return T(0);
         }
-        const T exchangedMass = first.mass_kg - volume.mass_kg;
-        const T rate = exchangedMass / deltaTime;
-        if (!std::isfinite(rate)) {
-            throw std::runtime_error("Average gas connection flow is not representable");
+        const bool firstIsUpstream = firstPressure > secondPressure;
+        auto& upstream = firstIsUpstream ? first : second;
+        auto& downstream = firstIsUpstream ? second : first;
+        const T upstreamVolume_m3 = firstIsUpstream ? firstVolume_m3 : secondVolume_m3;
+        const T upstreamPressure = std::max(firstPressure, secondPressure);
+        const T downstreamPressure = std::min(firstPressure, secondPressure);
+        const auto p = upstream.properties();
+        const auto fractions = upstream.massFractions();
+        T gasFraction = T(0);
+        T gasConstant = T(0);
+        T cp = T(0);
+        for (std::size_t i = 1; i < fractions.size(); ++i) {
+            gasFraction += fractions[i];
+            gasConstant += fractions[i] * p.gasConstants[i];
+            cp += fractions[i] * p.cp[i];
         }
-        volume = first;
-        other = second;
-        massFlowRate_kg_s = -rate;
+        gasConstant /= gasFraction;
+        cp /= gasFraction;
+        const T gasMass = upstream.mass_kg * gasFraction;
+        const T temperature = upstreamPressure * T(1000) * upstreamVolume_m3 / gasMass / gasConstant;
+        const T gamma = cp / (cp - gasConstant);
+        const T ratio = downstreamPressure / upstreamPressure;
+        const T criticalRatio = std::pow(T(2) / (gamma + T(1)), gamma / (gamma - T(1)));
+        T flowFactor;
+        if (ratio <= criticalRatio) {
+            flowFactor = std::sqrt(gamma)
+                * std::pow(T(2) / (gamma + T(1)), (gamma + T(1)) / (T(2) * (gamma - T(1))));
+        } else {
+            const T logRatio = std::log(ratio);
+            flowFactor = std::sqrt(T(2) * gamma / (gamma - T(1))
+                * std::exp(T(2) / gamma * logRatio)
+                * -std::expm1((gamma - T(1)) / gamma * logRatio));
+        }
+        const T rate = dischargeCoefficient * openingArea_m2 * upstreamPressure * T(1000)
+                       / std::sqrt(gasConstant * temperature) * flowFactor;
+        const T transferredMass = rate * deltaTime;
+        if (!std::isfinite(rate) || rate <= T(0) || !std::isfinite(transferredMass)) {
+            throw std::runtime_error("Gas connection mass flow is not representable");
+        }
+        if (transferredMass >= gasMass) {
+            throw std::invalid_argument("Gas exchange timestep would drain the upstream component; use a smaller timestep");
+        }
+        const auto source = upstream;
+        const T outgoingEnergy = upstream.transferGasMass(-transferredMass, downstream, T(0));
+        downstream.transferGasMass(transferredMass, source, -outgoingEnergy);
+        const T newFirstPressure = first.getPressure_kPa(firstVolume_m3);
+        const T newSecondPressure = second.getPressure_kPa(secondVolume_m3);
+        const T exchangedMass = first.mass_kg - firstComponent->composition.mass_kg;
+        firstComponent->composition = first;
+        secondComponent->composition = second;
+        firstComponent->pressure_kPa = newFirstPressure;
+        secondComponent->pressure_kPa = newSecondPressure;
+        firstComponent->restoreFixedState();
+        secondComponent->restoreFixedState();
+        massFlowRate_kg_s = -exchangedMass / deltaTime;
         return exchangedMass;
     }
 

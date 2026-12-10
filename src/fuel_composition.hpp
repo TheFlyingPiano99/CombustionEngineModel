@@ -90,24 +90,61 @@ public:
         return result;
     }
 
-    // Fractions are masses per unit total parcel mass; deltaTime is in seconds.
-    void evolveThermodynamics(T deltaTime, T ambientTemperature_Kelvin,
-                              T ambientPressure_kPa, bool spark = false) {
-        evolve(deltaTime, ambientTemperature_Kelvin, ambientPressure_kPa, spark,
-               false, T(1), T(1), T(10));
+    // Advances wall heat transfer, phase change and combustion in a rigid volume.
+    // Returns the absolute pressure at the end of the step in kPa.
+    T evolve(T deltaTime, T wallTemperature_Kelvin, T volume_m3, bool spark = false,
+             T heatTransferRate_per_s = T(10)) {
+        if (!std::isfinite(deltaTime) || deltaTime < T(0) || deltaTime > T(10)
+            || !std::isfinite(wallTemperature_Kelvin) || wallTemperature_Kelvin <= T(0)
+            || !std::isfinite(heatTransferRate_per_s) || heatTransferRate_per_s < T(0)
+            || !std::isfinite(autoignitionIntegral) || autoignitionIntegral < T(0)
+            || autoignitionIntegral > T(1)) {
+            throw std::invalid_argument("Invalid thermodynamic timestep, environment or ignition state");
+        }
+        const T initialPressure = getPressure_kPa(volume_m3);
+        if (deltaTime == T(0) || mass_kg == T(0)) {
+            return initialPressure;
+        }
+        return integrate(deltaTime, wallTemperature_Kelvin, volume_m3, spark, heatTransferRate_per_s);
     }
 
-    // Returns boundary work in joules, positive when the parcel expands.
-    T evolveInVolume(T deltaTime, T ambientTemperature_Kelvin, T volume_m3, T newVolume_m3,
-                     bool spark = false, T heatTransferRate_per_s = T(10)) {
-        validateParcel();
-        if (!std::isfinite(volume_m3) || volume_m3 <= T(0)
-            || !std::isfinite(newVolume_m3) || newVolume_m3 <= T(0)
-            || (deltaTime == T(0) && newVolume_m3 != volume_m3)) {
-            throw std::invalid_argument("A volume change requires a positive timestep and volume");
+    // Instantaneous reversible adiabatic compression or expansion of the gas.
+    // Returns the absolute pressure at the new volume in kPa.
+    T changeVolume_m3(T volume_m3, T newVolume_m3) {
+        getPressure_kPa(volume_m3);
+        if (!std::isfinite(newVolume_m3) || newVolume_m3 <= T(0)) {
+            throw std::invalid_argument("Available volume must be positive and finite");
         }
-        return evolve(deltaTime, ambientTemperature_Kelvin, T(101.325), spark,
-                      true, volume_m3, newVolume_m3, heatTransferRate_per_s);
+        if (mass_kg == T(0) || newVolume_m3 == volume_m3) {
+            return getPressure_kPa(newVolume_m3);
+        }
+        const auto p = properties();
+        const auto fractions = massFractions();
+        T capacity = T(0);
+        T gasConstant = T(0);
+        for (std::size_t i = 0; i < fractions.size(); ++i) {
+            capacity += fractions[i] * (p.cp[i] - p.gasConstants[i]);
+            gasConstant += fractions[i] * p.gasConstants[i];
+        }
+        const T kelvin = getTemperature_Kelvin()
+            * std::exp(-gasConstant / capacity * (std::log(newVolume_m3) - std::log(volume_m3)));
+        if (!std::isfinite(kelvin) || kelvin <= T(0)) {
+            throw std::runtime_error("Volume change produced an unrepresentable state");
+        }
+        auto result = *this;
+        result.setTemperature(kelvin);
+        const T pressure = result.getPressure_kPa(newVolume_m3);
+        *this = result;
+        return pressure;
+    }
+
+    static FuelComposition<T> createEnvironmentAir(T kelvin, T volume_m3) {
+        FuelComposition<T> environment;
+        environment.mass_kg = volume_m3 * T(1.225); // approximate density of air at room temperature in kg/m^3
+        environment.oxygenFraction = T(0.23);
+        environment.inertGasFraction = T(0.77);
+        environment.setTemperature(kelvin);
+        return environment;
     }
 
 private:
@@ -126,6 +163,16 @@ private:
         auto fractions = massFractions();
         const T initialEnergy = getInternalEnergy_J();
         T flowEnergy;
+        // Rounding must not accumulate across many explicit exchange steps.
+        const auto normalize = [&fractions] {
+            T sum = T(0);
+            for (const T fraction : fractions) {
+                sum += fraction;
+            }
+            for (T& fraction : fractions) {
+                fraction /= sum;
+            }
+        };
         if (transferredMass_kg > T(0)) {
             sourceVolume.validateComposition();
             const auto source = sourceVolume.massFractions();
@@ -151,6 +198,7 @@ private:
                               / this->mass_kg;
             }
             flowEnergy = incomingEnergy_J;
+            normalize();
             this->setMassFractions(fractions);
             T cpTotal = T(0);
             T cvTotal = T(0);
@@ -190,6 +238,7 @@ private:
                     fractions[i] = std::max(T(0), originalMass * fractions[i]
                                            - removed * fractions[i] / gasFraction) / this->mass_kg;
                 }
+                normalize();
                 this->setMassFractions(fractions);
                 T newCapacity = T(0);
                 for (std::size_t i = 0; i < fractions.size(); ++i) {
@@ -211,46 +260,24 @@ private:
         return flowEnergy;
     }
 
-    T evolve(T deltaTime, T ambientTemperature_Kelvin, T ambientPressure_kPa,
-             bool spark, bool volumeBased, T volume_m3, T newVolume_m3, T heatTransferRate_per_s) {
+    T integrate(T deltaTime, T ambientTemperature_Kelvin, T volume_m3, bool spark,
+                T heatTransferRate_per_s) {
         auto mass = massFractions();
         const auto kelvinByPhase = temperatures();
-        if (!std::isfinite(deltaTime) || deltaTime < T(0)
-            || !std::isfinite(ambientTemperature_Kelvin) || ambientTemperature_Kelvin <= T(0)
-            || !std::isfinite(ambientPressure_kPa) || ambientPressure_kPa <= T(0)
-            || !std::isfinite(heatTransferRate_per_s) || heatTransferRate_per_s < T(0)
-            || !std::isfinite(autoignitionIntegral) || autoignitionIntegral < T(0)
-            || autoignitionIntegral > T(1)) {
-            throw std::invalid_argument("Invalid thermodynamic timestep, environment or ignition state");
-        }
-        validateComposition();
-        T totalMass = T(0);
-        for (T fraction : mass) {
-            totalMass += fraction;
-        }
-        // Bound both integration cost and the explicit ignition/heat-release step.
-        if (deltaTime > T(10)) {
-            throw std::invalid_argument("Thermodynamic timestep must not exceed 10 seconds");
-        }
-        if (deltaTime == T(0) || totalMass == T(0)) {
-            return T(0);
-        }
         const auto steps = static_cast<unsigned int>(std::ceil(deltaTime / T(0.0001)));
         const T dt = deltaTime / T(steps);
         const auto p = properties();
         const auto& cp = p.cp;
         const auto& gasConstants = p.gasConstants;
-        const T molecularMass = p.molecularMass;
         const T isoMole = p.isoMole;
         const T oxygenPerFuel = p.oxygenPerFuel;
-        const T productMolecularMass = p.productMolecularMass;
         const T latentHeat = p.latentHeat;
         const T heatingValue = p.heatingValue;
         const T referenceTemperature = T(Constants::roomTemperature_Kelvin);
         T energy = (mass[1] + mass[2]) * latentHeat;
         for (std::size_t i = 0; i < mass.size(); ++i) {
             energy += mass[i] * (cp[i] * (kelvinByPhase[i] - referenceTemperature)
-                                - (volumeBased ? gasConstants[i] * kelvinByPhase[i] : T(0)));
+                                - gasConstants[i] * kelvinByPhase[i]);
         }
         const auto gasConstant = [&]() {
             T result = T(0);
@@ -262,14 +289,17 @@ private:
         const auto heatCapacity = [&]() {
             T result = T(0);
             for (std::size_t i = 0; i < mass.size(); ++i) {
-                result += mass[i] * (cp[i] - (volumeBased ? gasConstants[i] : T(0)));
+                result += mass[i] * (cp[i] - gasConstants[i]);
             }
             return result;
         };
         const auto temperature = [&]() {
             return referenceTemperature
                    + (energy - (mass[1] + mass[2]) * latentHeat
-                      + (volumeBased ? gasConstant() * referenceTemperature : T(0))) / heatCapacity();
+                      + gasConstant() * referenceTemperature) / heatCapacity();
+        };
+        const auto pressure = [&](T kelvin) {
+            return mass_kg * gasConstant() * kelvin / volume_m3 / T(1000);
         };
         const auto saturationPressure = [&](T kelvin) {
             if (kelvin <= T(0)) {
@@ -285,49 +315,26 @@ private:
         T induction = autoignitionIntegral;
         bool burning = flameIgnited;
         T kelvin = temperature();
-        T boundaryWork_J = T(0);
-        const T logVolumeChange = volumeBased ? std::log(newVolume_m3) - std::log(volume_m3) : T(0);
-        const T halfLogVolumeStep = logVolumeChange / T(steps) / T(2);
-        const auto volumeWork = [&]() {
-            if (volumeBased && halfLogVolumeStep != T(0)) {
-                const T capacity = heatCapacity();
-                const T nextTemperature = kelvin * std::exp(-gasConstant() / capacity * halfLogVolumeStep);
-                const T energyChange = capacity * (nextTemperature - kelvin);
-                energy += energyChange;
-                boundaryWork_J -= mass_kg * energyChange;
-                kelvin = nextTemperature;
-            }
-        };
         for (unsigned int step = 0; step < steps; ++step) {
-            volumeWork();
-            const T currentVolume = volumeBased
-                ? std::exp(std::log(volume_m3) + logVolumeChange * ((T(step) + T(0.5)) / T(steps)))
-                : volume_m3;
             const T capacity = heatCapacity();
             energy += capacity * (ambientTemperature_Kelvin - kelvin)
                       * -std::expm1(-dt * heatTransferRate_per_s);
 
             const T condensable = mass[0] + mass[1];
             if (condensable > T(0)) {
-                const T carrierMoles = mass[2] / molecularMass
-                                       + mass[3] / productMolecularMass
-                                       + mass[4] / T(31.998) + mass[5] / T(28.0134);
                 const auto phaseResidual = [&](T vapor) {
                     const T candidateCapacity = capacity + (vapor - mass[1])
-                        * (cp[1] - cp[0] - (volumeBased ? gasConstants[1] : T(0)));
+                        * (cp[1] - cp[0] - gasConstants[1]);
                     const T candidateGasConstant = gasConstant() + (vapor - mass[1]) * gasConstants[1];
                     const T candidateTemperature = referenceTemperature
                         + (energy - (vapor + mass[2]) * latentHeat
-                           + (volumeBased ? candidateGasConstant * referenceTemperature : T(0)))
+                           + candidateGasConstant * referenceTemperature)
                           / candidateCapacity;
                     if (candidateTemperature <= T(0)) {
                         return std::numeric_limits<T>::max();
                     }
-                    const T vaporMoles = vapor / molecularMass;
-                    const T partialPressure = volumeBased
-                        ? mass_kg * vapor * gasConstants[1] * candidateTemperature / currentVolume / T(1000)
-                        : (carrierMoles == T(0) ? ambientPressure_kPa
-                           : ambientPressure_kPa * vaporMoles / (vaporMoles + carrierMoles));
+                    const T partialPressure
+                        = mass_kg * vapor * gasConstants[1] * candidateTemperature / volume_m3 / T(1000);
                     return partialPressure - saturationPressure(candidateTemperature);
                 };
                 T equilibriumVapor;
@@ -364,9 +371,7 @@ private:
                         : std::pow(T(0.5), T(3.402))
                           * std::exp(T(3.402) * (T(octaneRating) - T(50)) / T(50));
                     const T logDelay = std::log(T(0.01768) * octaneFactor)
-                        - T(1.7) * std::log((volumeBased
-                            ? mass_kg * gasConstant() * kelvin / currentVolume / T(1000)
-                            : ambientPressure_kPa) / T(101.325))
+                        - T(1.7) * std::log(pressure(kelvin) / T(101.325))
                         + T(3800) / kelvin;
                     const T delay = std::exp(logDelay);
                     const T timeToIgnition = (T(1) - induction) * delay;
@@ -398,21 +403,18 @@ private:
                 induction = T(0);
             }
             kelvin = temperature();
-            volumeWork();
             if (!std::isfinite(kelvin) || kelvin <= T(0)) {
                 throw std::runtime_error("Thermodynamic integration produced an invalid temperature");
             }
         }
-        if (volumeBased
-            && (!std::isfinite(mass_kg * gasConstant() * kelvin / newVolume_m3 / T(1000))
-                || !std::isfinite(boundaryWork_J))) {
-            throw std::runtime_error("Parcel pressure or work is not representable");
-        }
-        setMassFractions(mass);
-        setTemperature(kelvin);
-        autoignitionIntegral = induction;
-        flameIgnited = burning;
-        return boundaryWork_J;
+        auto result = *this;
+        result.setMassFractions(mass);
+        result.setTemperature(kelvin);
+        result.autoignitionIntegral = induction;
+        result.flameIgnited = burning;
+        const T finalPressure = result.getPressure_kPa(volume_m3);
+        *this = result;
+        return finalPressure;
     }
 
     struct Properties {
