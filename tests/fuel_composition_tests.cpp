@@ -2,6 +2,8 @@
 #include "gas_connection.hpp"
 #include "combustion_engine.hpp"
 #include "constants.hpp"
+#include "engine_audio_synthesis.hpp"
+#include <algorithm>
 #include <iostream>
 #include <numbers>
 #include <cmath>
@@ -154,6 +156,12 @@ void combustionConservesMassAndEnergy() {
          "Oxygen-starved fuel must remain unburned");
     require(!starved.flameIgnited, "The flame must extinguish when oxygen is exhausted");
     near(totalMass(starved), 1, 1e-14, "Oxygen-limited combustion must conserve mass");
+
+    auto burnout = gasMixture<100>(400);
+    burnout.evolve(0.0001, 400, 0.0005, true, 0);
+    burnout.evolve(0.05, 400, 0.0005, false, 0);
+    require(!burnout.flameIgnited && burnout.gasFuelFraction > 0,
+            "The flame must go out below the lean limit, not linger until the last fuel trace burns");
 }
 
 void vaporAndGasBothBurn() {
@@ -223,7 +231,7 @@ void timestepConsistencyAndFloat() {
     const double volume = volumeFor(single, 3000.0);
     single.evolve(0.004, 900, volume, true);
     for (int step = 0; step < 40; ++step) {
-        divided.evolve(0.0001, 900, volume, step == 0);
+        divided.evolve(0.0001, 900, volume, true);
     }
     near(single.gasFuelFraction, divided.gasFuelFraction, 1e-8,
          "Subdividing a timestep must preserve fuel consumption");
@@ -593,7 +601,7 @@ void invalidParcelInputs() {
          "Setting a composition must store its pressure");
     const double energy = fuel.getInternalEnergy_J();
     const double pressure = fuelPipe.getPressure_kPa();
-    rejects([&] { fuelPipe.evolve(0.001, false, -1); });
+    rejects([&] { fuelPipe.evolve(0.001, -1); });
     rejects([&] { fuelPipe.evolve(-0.001); });
     rejects([&] { fuelPipe.changeVolume_m3(0); });
     PipeComponent<double> emptyPipe;
@@ -625,7 +633,8 @@ void pressureIntegrationAndFloat() {
     charge.mass_kg = 0.0005;
     CombustionEngine<double> engine(charge, Constants::roomTemperature_Kelvin, 0.0005);
     const double before = engine.getExhaustPressure(0);
-    engine.evolveState(0.001, true);
+    engine.getPipeComponent(0).setSpark(true);
+    engine.evolveState(0.001);
     require(engine.getExhaustPressure(0) > before,
             "Engine pressure must expose the evolved parcel pressure");
     require(engine.getExhaustComposition().octaneRating == 100,
@@ -672,7 +681,7 @@ void explicitVolumeChangesAndStoredPressure() {
     const double cv = 1040 - gasConstant;
     PipeComponent<double> otherPipe(charge, 500, 0.002);
     auto port = component.connectGas(otherPipe, 0.000001);
-    const double evolvedPressure = component.evolve(0.002, false, 0);
+    const double evolvedPressure = component.evolve(0.002, 0);
     near(component.getVolume_m3(), 0.001, 0, "Thermodynamic evolution must never change geometry");
     near(evolvedPressure, initialPressure, 1e-10,
          "Adiabatic rigid evolution of an inert gas must keep its pressure");
@@ -816,7 +825,8 @@ void networkExchangePrecedesThermodynamics() {
             "A negative pipe connection rate must flow from the second pipe to the first");
     const double firstMassAfterReverse = engine.getPipeComponent(0).getComposition().mass_kg;
     const double secondMassAfterReverse = engine.getPipeComponent(1).getComposition().mass_kg;
-    engine.evolveThermodynamics(0.001, true);
+    engine.getPipeComponent(0).setSpark(true);
+    engine.evolveThermodynamics(0.001);
     near(engine.getPipeComponent(0).getComposition().mass_kg, firstMassAfterReverse, 0,
          "The engine thermodynamic phase must not exchange gas");
     near(engine.getPipeComponent(1).getComposition().mass_kg, secondMassAfterReverse, 0,
@@ -843,7 +853,8 @@ void networkExchangePrecedesThermodynamics() {
 }
 
 void twoStrokeEngineRunsOnItsOwnCombustion() {
-    const TwoStrokeEngineParameters<double> params;
+    TwoStrokeEngineParameters<double> params;
+    params.initialSpeed_rad_s = 300;
     auto engine = createTwoStrokeEngine<double>(params);
     const double pi = std::numbers::pi;
     const double area = 0.25 * pi * params.bore_m * params.bore_m;
@@ -893,7 +904,8 @@ void fuelInjectorAlwaysHoldsFreshMixture() {
             && injector.getPressure_kPa() == freshPressure,
             "Backflow must not contaminate or pressurize the fuel injector");
 
-    injector.evolve(1e-3, true);
+    injector.setSpark(true);
+    injector.evolve(1e-3);
     near(injector.getTemperature_Kelvin(), fresh.getTemperature_Kelvin(), 0,
          "A fuel injector must not evolve away from its fresh state");
 
@@ -906,6 +918,148 @@ void fuelInjectorAlwaysHoldsFreshMixture() {
             "The engine's intake must keep supplying fresh mixture");
     near(intake.getPressure_kPa(), PipeFactory::ambientPressure_kPa<double>(), 1e-9,
          "The engine's intake must stay at ambient pressure");
+}
+
+// Peak of the steady-state output for a tone around an atmospheric mean pressure, fed in simulation-sized chunks.
+std::pair<std::size_t, double> synthesizeTone(double frequency_Hz, double amplitude_kPa, double& mean) {
+    EngineAudioSynthesis::Settings settings;
+    settings.enablePlayback = false;
+    EngineAudioSynthesis audio(settings);
+    const double dt = 1e-5;
+    std::vector<float> chunk;
+    std::vector<float> output;
+    for (int i = 0; i < 100'000; ++i) {
+        chunk.push_back(static_cast<float>(101.325 + amplitude_kPa * std::sin(2 * std::numbers::pi * frequency_Hz * i * dt)));
+        if (chunk.size() == 1'000) {
+            const auto& samples = audio.synthesizeSamples(chunk, dt);
+            output.insert(output.end(), samples.begin(), samples.end());
+            chunk.clear();
+        }
+    }
+    double peak = 0;
+    mean = 0;
+    const std::size_t settled = output.size() / 2;
+    for (std::size_t i = settled; i < output.size(); ++i) {
+        peak = std::max(peak, std::abs(static_cast<double>(output[i])));
+        mean += output[i];
+    }
+    mean /= static_cast<double>(output.size() - settled);
+    return {output.size(), peak};
+}
+
+void audioSynthesisResamplesExhaustPulses() {
+    double mean = 0;
+    const auto [count, peak] = synthesizeTone(200, 1, mean);
+    require(count >= 47'999 && count <= 48'001, "One simulated second must produce one second of 48 kHz audio");
+    near(peak, std::tanh(0.08), 0.002, "Audible exhaust pulses must pass with the configured gain");
+    near(mean, 0, 1e-3, "The mean exhaust pressure must be removed");
+
+    double ultrasonicMean = 0;
+    const auto [ultrasonicCount, ultrasonicPeak] = synthesizeTone(45'000, 1, ultrasonicMean);
+    require(ultrasonicPeak < 0.1 * std::tanh(0.08), "Pulses above the output Nyquist frequency must not alias");
+
+    const auto [loudCount, loudPeak] = synthesizeTone(200, 100, mean);
+    require(loudPeak < 1, "Very strong pulses must be soft-clipped");
+}
+
+void transmissionLocksDriveshaftToCrankshaft() {
+    CombustionEngine<double> engine;
+    engine.addCrankshaft(0.01).setSpeed_rad_s(300);
+    auto& driveshaft = engine.addDriveshaft(0.04, 0, 2);
+    engine.evolveState(1e-4);
+    require(engine.getCranckshaftSpeed_rad_s() == 300 && engine.getDriveshaftSpeed_rad_s() == 0,
+            "A disengaged clutch must leave both shafts independent");
+
+    engine.setClutchEngaged(true);
+    near(engine.getCranckshaftSpeed_rad_s(), 150, 1e-12,
+         "Engaging must conserve angular momentum with the driveshaft inertia reflected by ratio^2");
+    near(engine.getDriveshaftSpeed_rad_s(), 75, 1e-12, "The driveshaft must turn at crank speed / ratio");
+
+    engine.applyDriveshaftTorque_Nm(-1);
+    engine.evolveState(1e-4);
+    near(engine.getCranckshaftSpeed_rad_s(), 150 - 1e-4 * 0.5 / 0.02, 1e-12,
+         "A driveshaft load must reach the crankshaft divided by the ratio, against the combined inertia");
+
+    const double startAngle = driveshaft.getAngle_rad();
+    for (int i = 0; i < 1000; ++i) {
+        engine.evolveState(1e-4);
+    }
+    near(engine.getDriveshaftSpeed_rad_s(), engine.getCranckshaftSpeed_rad_s() / 2, 1e-12,
+         "The connected driveshaft must follow the crankshaft");
+    const double travelled = std::remainder(driveshaft.getAngle_rad() - startAngle, 2 * std::numbers::pi);
+    near(travelled, std::remainder(0.1 * engine.getDriveshaftSpeed_rad_s(), 2 * std::numbers::pi), 1e-6,
+         "The driveshaft angle must advance continuously across crank angle wraps");
+
+    engine.setClutchEngaged(false);
+    const double shaftSpeed = engine.getDriveshaftSpeed_rad_s();
+    engine.applyDriveshaftTorque_Nm(-1);
+    engine.evolveState(1e-4);
+    near(engine.getDriveshaftSpeed_rad_s(), shaftSpeed - 1e-4 / 0.04, 1e-12,
+         "A disengaged driveshaft must carry its own load");
+}
+
+void sparkplugWindowWrapsAroundFullTurn() {
+    const double degree = std::numbers::pi / 180;
+    Crankshaft<double> crankshaft;
+    SparkplugConnection<double> sparkplug(350 * degree, 30 * degree);
+    sparkplug.setCrankshaft(&crankshaft);
+    const auto firesAt = [&](double angle) {
+        sparkplug.applyCrankshaftAngle_rad(angle * degree);
+        return sparkplug.isFiring();
+    };
+    require(firesAt(355) && firesAt(5) && firesAt(-5) && firesAt(365),
+            "The firing window must continue across the 2*pi wrap");
+    require(!firesAt(340) && !firesAt(25) && !firesAt(-15),
+            "The spark plug must not fire outside its window");
+}
+
+void magnetoSuppliesOneSparkPerPulse() {
+    const double degree = std::numbers::pi / 180;
+    Crankshaft<double> crankshaft;
+    crankshaft.setSpeed_rad_s(300);
+    Magneto<double> magneto(350 * degree, 30 * degree, 20000, 36);
+    magneto.setCrankshaft(&crankshaft);
+    magneto.applyCrankshaftAngle_rad(340 * degree);
+    require(magneto.getVoltage() == 0, "The magneto must not supply voltage before the breaker opens");
+    magneto.applyCrankshaftAngle_rad(-5 * degree);
+    near(magneto.getVoltage(), 20000 * 300 / std::hypot(300.0, 36.0), 1e-9,
+         "The pulse voltage must follow the coil's speed response, also across the 2*pi wrap");
+
+    auto pipe = PipeFactory::createCylinder<double>(0.0001);
+    SparkplugConnection<double> sparkplug(350 * degree, 30 * degree);
+    sparkplug.setCylinderPipeComponent(&pipe);
+    sparkplug.setMagneto(&magneto);
+    sparkplug.applyCrankshaftAngle_rad(-5 * degree);
+    pipe.evolve(1e-4);
+    require(pipe.getComposition().exhaustGasFraction > 0 && magneto.getVoltage() == 0,
+            "A sufficient pulse must jump the gap, ignite the charge and discharge the magneto");
+    magneto.applyCrankshaftAngle_rad(5 * degree);
+    require(magneto.getVoltage() == 0, "A discharged magneto must stay empty for the rest of its pulse");
+    magneto.applyCrankshaftAngle_rad(90 * degree);
+    magneto.applyCrankshaftAngle_rad(355 * degree);
+    require(magneto.getVoltage() > 8000, "The magneto must recharge for the next revolution");
+
+    crankshaft.setSpeed_rad_s(10);
+    magneto.applyCrankshaftAngle_rad(90 * degree);
+    magneto.applyCrankshaftAngle_rad(355 * degree);
+    auto coldPipe = PipeFactory::createCylinder<double>(0.0001);
+    sparkplug.setCylinderPipeComponent(&coldPipe);
+    sparkplug.applyCrankshaftAngle_rad(355 * degree);
+    coldPipe.evolve(1e-4);
+    require(magneto.getVoltage() > 0 && magneto.getVoltage() < 8000
+            && coldPipe.getComposition().exhaustGasFraction == 0,
+            "Below the jump voltage at slow cranking the plug must not spark");
+
+    near(magneto.getDragTorque_Nm(36), -0.05, 1e-15, "The magneto drag must peak at the corner speed");
+    near(magneto.getDragTorque_Nm(-36), 0.05, 1e-15, "The magneto drag must oppose reverse rotation");
+    require(std::abs(magneto.getDragTorque_Nm(360)) < 0.05 && magneto.getDragTorque_Nm(0) == 0,
+            "The coil inductance must limit the drag at high speed");
+    CombustionEngine<double> engine;
+    engine.addCrankshaft(0.01).setSpeed_rad_s(36);
+    engine.addMagneto(0, 20 * degree).setEnabled(false);
+    engine.evolveState(1e-4);
+    near(engine.getCranckshaftSpeed_rad_s(), 36 - 0.05 * 1e-4 / 0.01, 1e-12,
+         "Even a disabled magneto must brake the crankshaft during the force phase");
 }
 
 void camValveFollowsFourStrokeCycle() {
@@ -954,7 +1108,9 @@ int main() {
         exchangeIsIndependentOfThermodynamics, invalidParcelInputs,
         pressureIntegrationAndFloat, explicitVolumeChangesAndStoredPressure,
         engineConnectionsSurviveMovesAndExchange, networkExchangePrecedesThermodynamics,
-        twoStrokeEngineRunsOnItsOwnCombustion, camValveFollowsFourStrokeCycle, fuelInjectorAlwaysHoldsFreshMixture};
+        twoStrokeEngineRunsOnItsOwnCombustion, camValveFollowsFourStrokeCycle, fuelInjectorAlwaysHoldsFreshMixture,
+        sparkplugWindowWrapsAroundFullTurn, magnetoSuppliesOneSparkPerPulse,
+        transmissionLocksDriveshaftToCrankshaft, audioSynthesisResamplesExhaustPulses};
     for (std::size_t testIndex = 0; testIndex < tests.size(); ++testIndex) {
         try {
             tests[testIndex]();

@@ -14,6 +14,9 @@
 #include "crankshaft.hpp"
 #include "crankshaft_connection.hpp"
 #include "valve_connection.hpp"
+#include "sparkplug_connection.hpp"
+#include "transmission.hpp"
+#include "driveshaft.hpp"
 #include "constants.hpp"
 
 /*
@@ -78,6 +81,14 @@ public:
     T getCranckshaftRPM() { return crankshaft ? crankshaft->getSpeed_rad_s() * 30.0 / std::numbers::pi : T(0); }
 
     Crankshaft<T>* getCrankshaft() const { return crankshaft; }
+
+    Driveshaft<T>* getDriveshaft() const { return driveshaft; }
+
+    Transmission<T>* getTransmission() const { return transmission.get(); }
+
+    T getDriveshaftSpeed_rad_s() const { return driveshaft ? driveshaft->getSpeed_rad_s() : T(0); }
+
+    T getDriveshaftRPM() const { return getDriveshaftSpeed_rad_s() * T(30) / std::numbers::pi_v<T>; }
 
     std::size_t getPipeComponentCount() const { return pipeComponents.size(); }
 
@@ -145,11 +156,35 @@ public:
         return *valveConnections.back();
     }
 
-    // Once set, sparks reach only this pipe; evolveState also fires it when the crank passes ignitionAngle_rad.
-    void setSparkPlug(std::size_t pipeId, T ignitionAngle_rad) {
-        pipeComponents.at(pipeId);
-        sparkPlugPipe = pipeId;
-        ignitionAngle = ignitionAngle_rad;
+    // Adds a magneto driven by the crankshaft; the voltage pulse starts when the breaker points open.
+    // Its electromagnetic drag brakes the crankshaft, peaking at peakDragTorque_Nm at the corner speed.
+    Magneto<T>& addMagneto(T breakerAngle_rad, T pulseDuration_rad, T maxVoltage_V = T(20000),
+                           T cornerSpeed_rad_s = T(36), T peakDragTorque_Nm = T(0.05)) {
+        if (!crankshaft) {
+            throw std::logic_error("Add a crankshaft before adding magnetos");
+        }
+        auto magneto = std::make_unique<Magneto<T>>(breakerAngle_rad, pulseDuration_rad, maxVoltage_V,
+                                                    cornerSpeed_rad_s, peakDragTorque_Nm);
+        crankshaft->addMagneto(magneto.get());
+        magnetos.push_back(std::move(magneto));
+        return *magnetos.back();
+    }
+
+    // Fires into the given pipe while the crank is within the window after firingAngle_rad and the magneto
+    // supplies at least the plug's jump voltage.
+    SparkplugConnection<T>& addSparkplug(std::size_t pipeId, T firingAngle_rad,
+                                         T firingAngleWindow_rad = std::numbers::pi_v<T> / T(3),
+                                         Magneto<T>* magneto = nullptr) {
+        if (!crankshaft) {
+            throw std::logic_error("Add a crankshaft before adding spark plugs");
+        }
+        auto& pipe = pipeComponents.at(pipeId);
+        auto sparkplug = std::make_unique<SparkplugConnection<T>>(firingAngle_rad, firingAngleWindow_rad);
+        sparkplug->setCylinderPipeComponent(&pipe);
+        sparkplug->setMagneto(magneto);
+        crankshaft->addSparkplugConnection(sparkplug.get());
+        sparkplugConnections.push_back(std::move(sparkplug));
+        return *sparkplugConnections.back();
     }
 
     void exchangeGas(T timeStep_s) {
@@ -158,15 +193,16 @@ public:
         }
     }
 
-    void evolveThermodynamics(T timeStep_s, bool spark = false) {
-        for (std::size_t i = 0; i < pipeComponents.size(); ++i) {
-            pipeComponents[i].evolve(timeStep_s, spark && (!sparkPlugPipe || *sparkPlugPipe == i));
+    // Each pipe uses its own spark state, which spark plugs set as the crankshaft turns.
+    void evolveThermodynamics(T timeStep_s) {
+        for (auto& pipe : pipeComponents) {
+            pipe.evolve(timeStep_s);
         }
     }
 
-    void evolveState(T timeStep_s, bool spark = false) {
+    void evolveState(T timeStep_s) {
         exchangeGas(timeStep_s);
-        evolveThermodynamics(timeStep_s, spark || ignitionDue(timeStep_s));
+        evolveThermodynamics(timeStep_s);
         for (auto& component : mechanicalComponents) {
             component->calculateForces();
         }
@@ -184,8 +220,58 @@ public:
         }
     }
 
+    // Adds the driveshaft behind a transmission; the clutch starts disengaged so the engine can be started.
+    Driveshaft<T>& addDriveshaft(T momentOfInertia_kgm2, T frictionCoefficient_Nms = T(0), T gearRatio = T(1)) {
+        if (!crankshaft) {
+            throw std::logic_error("Add a crankshaft before adding a driveshaft");
+        }
+        if (driveshaft) {
+            throw std::logic_error("The engine already has a driveshaft");
+        }
+        transmission = std::make_unique<Transmission<T>>(gearRatio);
+        driveshaft = &addMechanicalComponent<Driveshaft<T>>(momentOfInertia_kgm2, frictionCoefficient_Nms);
+        driveshaft->setTransmission(transmission.get());
+        transmission->setDriveshaft(driveshaft);
+        crankshaft->setTransmission(transmission.get());
+        return *driveshaft;
+    }
+
+    void setClutchEngaged(bool engaged) { requireTransmission().setConnected(engaged); }
+
+    bool isClutchEngaged() const { return transmission && transmission->isConnected(); }
+
+    void setGearRatio(T gearRatio) { requireTransmission().setGearRatio(gearRatio); }
+
+    // Load on the driveshaft; while the clutch is engaged it reaches the crankshaft through the gearing.
+    void applyDriveshaftTorque_Nm(T torque_Nm) {
+        if (!driveshaft) {
+            throw std::logic_error("No driveshaft to apply torque to!");
+        }
+        driveshaft->applyTorque_Nm(torque_Nm);
+    }
+
+    void setMagnetoEnabled(std::size_t magnetoId, bool enabled) {
+        if (magnetoId >= magnetos.size()) {
+            throw std::out_of_range("Invalid magneto ID");
+        }
+        magnetos[magnetoId]->setEnabled(enabled);
+    }
+    
+    bool getMagnetoEnabled(std::size_t magnetoId) const {
+        if (magnetoId >= magnetos.size()) {
+            throw std::out_of_range("Invalid magneto ID");
+        }
+        return magnetos[magnetoId]->getEnabled();
+    }
 
     private:
+    Transmission<T>& requireTransmission() {
+        if (!transmission) {
+            throw std::logic_error("The engine has no transmission");
+        }
+        return *transmission;
+    }
+
     template<class Component, class... Args>
     Component& addMechanicalComponent(Args&&... args) {
         auto component = std::make_unique<Component>(std::forward<Args>(args)...);
@@ -199,28 +285,18 @@ public:
         return result;
     }
 
-    // True when the crank passes the ignition angle during the coming step.
-    bool ignitionDue(T timeStep_s) const {
-        if (!sparkPlugPipe || !crankshaft || crankshaft->getSpeed_rad_s() <= T(0)) {
-            return false;
-        }
-        constexpr T fullTurn = T(2) * std::numbers::pi_v<T>;
-        T sinceIgnition = std::fmod(crankshaft->getAngle_rad() - ignitionAngle, fullTurn);
-        if (sinceIgnition < T(0)) {
-            sinceIgnition += fullTurn;
-        }
-        return sinceIgnition < crankshaft->getSpeed_rad_s() * timeStep_s;
-    }
-
     std::deque<PipeComponent<T>> pipeComponents;
     std::deque<GasConnection<T>> connections;
     std::vector<std::unique_ptr<MechanicalComponent<T>>> mechanicalComponents;
     std::vector<std::unique_ptr<CrankshaftConnection<T>>> crankshaftConnections;
     std::vector<std::unique_ptr<ValveConnection<T>>> valveConnections;
+    std::vector<std::unique_ptr<SparkplugConnection<T>>> sparkplugConnections;
+    std::vector<std::unique_ptr<Magneto<T>>> magnetos;
 
+    std::unique_ptr<Transmission<T>> transmission;
+    
     Crankshaft<T>* crankshaft = nullptr;
-    std::optional<std::size_t> sparkPlugPipe;
-    T ignitionAngle = T(0);
+    Driveshaft<T>* driveshaft = nullptr;
 };
 
 // Pipe indices of the engine built by createTwoStrokeEngine.
@@ -264,9 +340,16 @@ struct TwoStrokeEngineParameters {
     T tailpipeArea_m2 = T(0.0003);
     T cylinderWallTemperature_Kelvin = T(400);
     T flywheelInertia_kgm2 = T(0.005);
-    T frictionCoefficient_Nms = T(0.0005);
+    T frictionCoefficient_Nms = T(0.001);
     T ignitionAdvance_rad = T(25) * degree;
-    T initialSpeed_rad_s = T(300);                // starter speed, ~2900 rpm
+    T sparkDuration_rad = T(20) * degree;         // magneto pulse and spark plug window
+    T magnetoMaxVoltage_V = T(20000);
+    T magnetoCornerSpeed_rad_s = T(36);           // the 8 kV jump voltage is reached at ~150 rpm
+    T magnetoPeakDragTorque_Nm = T(0.05);         // electromagnetic drag at the corner speed
+    T driveshaftInertia_kgm2 = T(0.02);
+    T driveshaftFrictionCoefficient_Nms = T(0.0005);
+    T transmissionGearRatio = T(3);               // crankshaft speed / driveshaft speed
+    T initialSpeed_rad_s = T(0);                // starter speed, ~2900 rpm
 };
 
 /*
@@ -315,6 +398,10 @@ CombustionEngine<T> createTwoStrokeEngine(const TwoStrokeEngineParameters<T>& pa
     engine.addValve(TwoStrokeConnection::intakeValve, p.intakeValveDiameter_m, p.intakeValveMaxLift_m,
                     p.intakeValveOpening_rad, p.intakeValveDuration_rad, T(0), T(1));
 
-    engine.setSparkPlug(TwoStrokePipe::cylinder, T(2) * std::numbers::pi_v<T> - p.ignitionAdvance_rad);
+    const T ignitionAngle_rad = T(2) * std::numbers::pi_v<T> - p.ignitionAdvance_rad;
+    auto& magneto = engine.addMagneto(ignitionAngle_rad, p.sparkDuration_rad, p.magnetoMaxVoltage_V,
+                                      p.magnetoCornerSpeed_rad_s, p.magnetoPeakDragTorque_Nm);
+    engine.addSparkplug(TwoStrokePipe::cylinder, ignitionAngle_rad, p.sparkDuration_rad, &magneto);
+    engine.addDriveshaft(p.driveshaftInertia_kgm2, p.driveshaftFrictionCoefficient_Nms, p.transmissionGearRatio);
     return engine;
 }

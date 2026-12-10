@@ -52,12 +52,12 @@ public:
                                 T dischargeCoefficient = T(0.7));
 
     // Advances the gas at the current, unchanged volume and returns the new pressure.
-    T evolve(T timeStep, bool spark = false, T heatTransferRate_per_s = T(10)) {
+    T evolve(T timeStep, T heatTransferRate_per_s = T(10)) {
         if (fixedState) {
             restoreFixedState();
             return pressure_kPa;
         }
-        pressure_kPa = composition.evolve(timeStep, pipeTemperature_Kelvin, volume_m3, spark,
+        pressure_kPa = composition.evolve(timeStep, pipeTemperature_Kelvin, volume_m3, isSpark,
                                           heatTransferRate_per_s);
         return pressure_kPa;
     }
@@ -74,6 +74,10 @@ public:
         volume_m3 = newVolume_m3;
         pressure_kPa = composition.getPressure_kPa(volume_m3);
         restoreFixedState();
+    }
+
+    void setSpark(bool spark) {
+        isSpark = spark;
     }
 
 private:
@@ -94,6 +98,7 @@ private:
     T volume_m3;
     T pressure_kPa;
     bool fixedState = false;
+    bool isSpark = false;
     FuelComposition<T> fixedComposition;
     T fixedVolume_m3 = T(0);
 };

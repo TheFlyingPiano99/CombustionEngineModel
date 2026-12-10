@@ -393,7 +393,9 @@ private:
                     mass[4] = std::max(T(0), mass[4] - burned * oxygenPerFuel);
                     mass[3] += burned * (T(1) + oxygenPerFuel);
                     energy += burned * heatingValue;
-                    if (mass[4] == T(0) || mass[1] + mass[2] == T(0)) {
+                    // The flame goes out once the remaining mixture is below the lean flammability limit
+                    // (equivalence ratio 0.5); otherwise residual gas would ignite every incoming fresh charge.
+                    if (mass[4] == T(0) || (mass[1] + mass[2]) * oxygenPerFuel < T(0.5) * mass[4]) {
                         burning = false;
                         induction = T(0);
                     }
