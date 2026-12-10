@@ -1,0 +1,15 @@
+cmake_minimum_required(VERSION 3.20)
+project(CombustionEngineModel LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+add_executable(CombustionEngineModel src/main.cpp)
+target_include_directories(CombustionEngineModel PRIVATE src)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(fuel_composition_tests tests/fuel_composition_tests.cpp)
+    target_include_directories(fuel_composition_tests PRIVATE src)
+    add_test(NAME fuel_composition COMMAND fuel_composition_tests)
+endif()
+
