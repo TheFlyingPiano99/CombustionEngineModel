@@ -32,15 +32,15 @@ mixture.gasFuelFraction = 0.05;
 mixture.oxygenFraction = 0.22;
 mixture.inertGasFraction = 0.73;
 mixture.mass_kg = 0.0005;
-mixture.volume_m3 = 0.0005;
-// Seconds, ambient kelvin, final volume in m3, spark event.
-double work_J = mixture.evolveInVolume(0.001, 298.15, mixture.volume_m3, true);
-double pressure_kPa = mixture.getPressure_kPa();
+PipeComponent<double> chamber(mixture, 298.15, 0.0005);
+// Seconds, final component volume in m3, spark event.
+double work_J = chamber.evolveInVolume(0.001, 0.0005, true);
+double pressure_kPa = chamber.getPressure_kPa();
 // Pressure force on a 0.005 m2 surface against atmospheric pressure.
 double force_N = (pressure_kPa - 101.325) * 1000 * 0.005;
 ```
 
-The optional fourth argument requests spark ignition during this timestep.
+The optional spark argument requests ignition during this timestep.
 `flameIgnited` persists across calls while gaseous fuel and oxygen remain.
 `autoignitionIntegral` stores the unburned parcel's induction history; reset both
 when replacing the parcel with a fresh charge. Zero timesteps do not latch sparks.
@@ -50,11 +50,20 @@ existing parcel changes its surrogate properties, not just its ignition delay.
 
 ### Pressure, volume and future mechanics
 
-The pressure-capable API is `evolveInVolume(dt, ambientKelvin, finalVolume_m3,
-spark = false, heatTransferRate_per_s = 10)`. Set `mass_kg` and `volume_m3` before
-using it. Positive mass requires normalized nonempty composition; zero mass
+`PipeComponent` owns the available volume; `FuelComposition` owns only the
+mixture's mass and thermodynamic state. Construct a component with
+`PipeComponent(mixture, wallKelvin = 298.15, initialVolume_m3 = 0.001)`.
+Its pressure-capable API is `evolveInVolume(dt, finalVolume_m3,
+spark = false, heatTransferRate_per_s = 10)`, returning boundary work and
+committing the new volume only after successful evolution. Positive mass requires
+normalized nonempty composition; zero mass
 requires all fractions zero. Volume must always be finite and positive, including
-for an empty parcel (vacuum). Defaults are zero mass and 0.001 m3.
+for an empty component (vacuum). Defaults are zero mass and 0.001 m3.
+
+For standalone mixture calculations, pass geometry explicitly:
+`mixture.getPressure_kPa(availableVolume_m3)` and
+`mixture.evolveInVolume(dt, ambientKelvin, initialVolume_m3, finalVolume_m3,
+spark = false, heatTransferRate_per_s = 10)`. These do not store or change geometry.
 
 - `getPressure_kPa()` calculates **absolute** pressure from
   `P = mass * sum(fraction_i * R_i * temperature_i) / volume`, converting Pa
@@ -87,27 +96,30 @@ piston/valve motion, springs, cam timing, or crankshaft geometry.
 ### Independent pressure-driven gas exchange
 
 Connections are represented by `GasConnection<T>` in
-[gas_connection.hpp](src/gas_connection.hpp). Bind a connection to one component's
-`FuelComposition`, configuring its opening area in m2 and discharge coefficient
-(default 0.7). `connection.exchangeGas(deltaTime, otherVolume)` takes **time in
-seconds**, not a mass or flow rate. Both volumes must be valid finite parcels;
-an empty volume is a valid vacuum. The connection is non-owning: its bound
-volume must outlive it.
+[gas_connection.hpp](src/gas_connection.hpp). Construct
+`GasConnection(firstPipe, secondPipe, area_m2, Cd = 0.7)` to bind both components.
+`connection.exchangeGas(deltaTime)` takes **time in seconds**, not a mass or flow
+rate, and reads both components' current mixtures and volumes. Both mixtures must
+be valid finite parcels; an empty mixture is a valid vacuum. The connection is
+non-owning: both components must outlive it and stay at the same addresses.
+`getFirstComponent()` and `getSecondComponent()` expose its endpoints.
 
 ```cpp
-#include "gas_connection.hpp"
+#include "pipe_component.hpp"
 
 FuelComposition<double> first;
 first.inertGasFraction = 1;
 first.mass_kg = 0.001;
-FuelComposition<double> second; // Initially empty, 0.001 m3.
-GasConnection<double> connection(first, 0.00001, 0.7);
+PipeComponent<double> firstPipe(first, 298.15, 0.001);
+PipeComponent<double> secondPipe({}, 298.15, 0.002); // Initially empty.
+auto connection = firstPipe.connectGas(secondPipe, 0.00001, 0.7);
 double dt = 0.0001;
-double massIntoFirst_kg = connection.exchangeGas(dt, second);
+double massIntoFirst_kg = connection.exchangeGas(dt);
+double flowFirstToSecond_kg_s = connection.getMassFlowRate_kg_s();
 
 // After processing every connection, evolve each component separately.
-first.evolveInVolume(dt, 298.15, first.volume_m3);
-second.evolveInVolume(dt, 298.15, second.volume_m3);
+firstPipe.evolveInVolume(dt);
+secondPipe.evolveInVolume(dt);
 ```
 
 The higher-pressure volume supplies its well-mixed **gas** to the lower-pressure
@@ -117,9 +129,11 @@ pressure-driven connection first mixes each parcel's component temperatures
 internally at conserved energy. Flow direction is evaluated after that internal
 mixing, which can change pressure when the initial phase temperatures differ.
 The return value is exchanged mass in kg, **positive
-into the connection's bound volume**. The transfer operation does not store a
-flow-rate diagnostic on either volume; callers can derive the average rate from
-the returned mass and timestep.
+into the first component**. The connection stores the average rate in kg/s,
+exposed by `getMassFlowRate_kg_s()`: **positive from the first component toward
+the second**, negative for reverse flow. A zero timestep or failed exchange
+preserves the previous rate; a closed or equal-pressure link records zero after
+a positive timestep. Neither component stores a connection-specific rate.
 
 Flow uses a quasi-steady, compressible ideal-gas orifice model, with the upstream
 mixture's gas constant, temperature and heat-capacity ratio `gamma = cp/cv`.
@@ -156,15 +170,20 @@ losses, and automatic valve mechanics are outside this lumped orifice model.
 
 ### Engine/pipe integration
 
-`ExhaustPipe<T>(initialComposition, wallKelvin = 298.15)` uses the volume-based API
+`PipeComponent<T>(initialComposition, wallKelvin = 298.15, initialVolume_m3 = 0.001)`
+uses the volume-based API
 and exposes the actual gas temperature/pressure, rather than a separate stale
 pressure field. `evolveInVolume(dt, spark = false)` only advances its fixed-volume
-thermodynamics. `connectGas(area_m2, Cd = 0.7)` returns a connection bound to the
-pipe's contents; exchange with `otherPipe.getGasVolume()`. The old combined
+thermodynamics. `connectGas(otherPipe, area_m2, Cd = 0.7)` returns a connection
+bound to both pipes. To simulate compression or expansion, call
+`pipe.evolveInVolume(dt, finalVolume_m3, spark, heatTransferRate_per_s)`; this
+updates the mixture's energy through boundary work as well as the pipe's geometry.
+The old combined
 flow-and-thermodynamics pipe step is removed.
 
-`CombustionEngine<T>(initialComposition, wallKelvin = 298.15)` initializes its four
-existing pipes with copies of that parcel. Register actual connections with
+`CombustionEngine<T>(initialComposition, wallKelvin = 298.15, initialVolume_m3 = 0.001)`
+initializes its four existing pipes with copies of that parcel and the specified
+component volume. Register actual connections with
 `connectExhaustPipes(firstIndex, secondIndex, area_m2, Cd = 0.7)`. There are **no
 implicit connections**. Then run the two engine-wide phases:
 
@@ -175,12 +194,16 @@ engine.evolveThermodynamics(dt, /*spark=*/false);
 
 `evolveState(dt, spark = false)` is a convenience wrapper that runs these phases
 in that order: all configured exchanges, then every component's thermodynamics.
-Each phase commits atomically. Each registered link stores its signed average
+Each phase commits atomically. The engine stores `GasConnection` objects directly,
+not separate connection records. `getGasConnection(index)` exposes a registered
+connection and its endpoints. Each registered link stores its signed average
 mass flow rate, exposed by `getPipeConnectionFlowRate(index)`: positive means
 flow from the link's first pipe toward its second. `getExhaustFlowRate(index)`
 returns a component's **net** average inflow across its links, including zero
 for unconnected components. `getExhaustPipe(index)` allows direct access when
-assembling a different component network.
+assembling a different component network. Exchange preserves component addresses.
+Copying an engine rebinds its connections to the copied components; moving an
+engine transfers its components and connections together.
 
 Links are advanced sequentially in registration order using updated parcel states;
 this is an operator-split lumped network, not a simultaneous flow solver. Use
@@ -195,7 +218,7 @@ fixed-volume ignition and reports the resulting pressure increase.
 remains available with its original prescribed-pressure, specific-enthalpy
 behavior and does not require parcel mass. It does **not** evolve volume or maintain
 the parcel's mass/volume equation of state at that prescribed pressure.
-Use `evolveInVolume` and `getPressure_kPa()` for combustion-generated pressure and
+Use `PipeComponent::evolveInVolume` and `PipeComponent::getPressure_kPa()` for combustion-generated pressure and
 future mechanical-force calculations; do not treat the legacy pressure argument
 as a calculated cylinder pressure.
 

@@ -1,4 +1,5 @@
 #include "fuel_composition.hpp"
+#include "gas_connection.hpp"
 #include "combustion_engine.hpp"
 #include "constants.hpp"
 #include <iostream>
@@ -266,29 +267,26 @@ void pressureAndConstantVolumeCombustion() {
     nitrogen.inertGasFraction = 1;
     nitrogen.oxidizerTemperature_Kelvin = 300;
     nitrogen.mass_kg = 0.001;
-    nitrogen.volume_m3 = 0.001;
     const double gasConstant = 8314.462618 / 28.0134;
-    near(nitrogen.getPressure_kPa(), gasConstant * 300 / 1000, 1e-12,
+    near(nitrogen.getPressure_kPa(0.001), gasConstant * 300 / 1000, 1e-12,
          "Pressure must follow the ideal gas law with kPa units");
-    nitrogen.volume_m3 /= 2;
-    near(nitrogen.getPressure_kPa(), 2 * gasConstant * 300 / 1000, 1e-12,
+    near(nitrogen.getPressure_kPa(0.0005), 2 * gasConstant * 300 / 1000, 1e-12,
          "Halving volume at fixed temperature must double pressure");
     nitrogen.inertGasFraction = 0.9;
     nitrogen.liquidFuelFraction = 0.1;
-    near(nitrogen.getPressure_kPa(), 1.8 * gasConstant * 300 / 1000, 1e-12,
+    near(nitrogen.getPressure_kPa(0.0005), 1.8 * gasConstant * 300 / 1000, 1e-12,
          "Liquid fuel must not contribute ideal-gas pressure");
 
     auto fuel = gasMixture<100>(400);
     fuel.mass_kg = 0.0005;
-    fuel.volume_m3 = 0.0005;
     const double initialEnergy = fuel.getInternalEnergy_J();
-    const double initialPressure = fuel.getPressure_kPa();
-    const double work = fuel.evolveInVolume(0.0001, 400, fuel.volume_m3, true, 0);
+    const double initialPressure = fuel.getPressure_kPa(0.0005);
+    const double work = fuel.evolveInVolume(0.0001, 400, 0.0005, 0.0005, true, 0);
     const double burned = 0.05 - fuel.gasFuelFraction;
     near(work, 0, 0, "A rigid chamber must perform no boundary work");
     near(fuel.getInternalEnergy_J(), initialEnergy + fuel.mass_kg * burned * 44300000,
          1e-10, "Constant-volume combustion must conserve internal plus chemical energy");
-    require(fuel.getPressure_kPa() > initialPressure && fuel.getTemperature_Kelvin() > 400,
+    require(fuel.getPressure_kPa(0.0005) > initialPressure && fuel.getTemperature_Kelvin() > 400,
             "Combustion in a rigid chamber must raise temperature and pressure");
     near(totalMass(fuel), 1, 1e-14, "Volume-based combustion must conserve mass");
 }
@@ -298,36 +296,34 @@ void adiabaticWorkAndVolumePhaseChange() {
     nitrogen.inertGasFraction = 1;
     nitrogen.oxidizerTemperature_Kelvin = 500;
     nitrogen.mass_kg = 0.001;
-    nitrogen.volume_m3 = 0.0005;
     const double gasConstant = 8314.462618 / 28.0134;
     const double cv = 1040 - gasConstant;
     const double initialEnergy = nitrogen.getInternalEnergy_J();
-    const double initialPressure = nitrogen.getPressure_kPa();
+    const double initialPressure = nitrogen.getPressure_kPa(0.0005);
     const double expectedTemperature = 500 * std::pow(0.5, gasConstant / cv);
-    const double work = nitrogen.evolveInVolume(0.002, Constants::roomTemperature_Kelvin, 0.001, false, 0);
+    const double work = nitrogen.evolveInVolume(0.002, Constants::roomTemperature_Kelvin, 0.0005, 0.001, false, 0);
     near(nitrogen.getTemperature_Kelvin(), expectedTemperature, 1e-10,
          "Adiabatic expansion must follow T*V^(gamma-1)=constant");
-    near(nitrogen.getPressure_kPa(), initialPressure * std::pow(0.5, 1040 / cv), 1e-10,
+    near(nitrogen.getPressure_kPa(0.001), initialPressure * std::pow(0.5, 1040 / cv), 1e-10,
          "Adiabatic pressure must follow P*V^gamma=constant");
     near(work, nitrogen.mass_kg * cv * (500 - expectedTemperature), 1e-10,
          "Expansion work must equal the lost internal energy");
     near(nitrogen.getInternalEnergy_J() + work, initialEnergy, 1e-10,
          "The closed parcel must satisfy the first law");
     require(work > 0, "Expansion must produce positive work");
-    const double compressionWork = nitrogen.evolveInVolume(0.002, Constants::roomTemperature_Kelvin, 0.0005, false, 0);
+    const double compressionWork = nitrogen.evolveInVolume(0.002, Constants::roomTemperature_Kelvin, 0.001, 0.0005, false, 0);
     near(nitrogen.getTemperature_Kelvin(), 500, 1e-10, "Reversible compression must restore temperature");
     near(work + compressionWork, 0, 1e-10, "A reversed adiabatic path must restore the work");
     require(compressionWork < 0, "Compression must require work");
 
     auto burning = gasMixture<100>(400);
     burning.mass_kg = 0.0005;
-    burning.volume_m3 = 0.0005;
     const double combustionEnergy = burning.getInternalEnergy_J();
-    const double combustionWork = burning.evolveInVolume(0.001, 400, 0.00075, true, 0);
+    const double combustionWork = burning.evolveInVolume(0.001, 400, 0.0005, 0.00075, true, 0);
     const double chemicalHeat = burning.mass_kg * (0.05 - burning.gasFuelFraction) * 44300000;
     near(burning.getInternalEnergy_J() + combustionWork, combustionEnergy + chemicalHeat,
          1e-9, "Simultaneous combustion and expansion must satisfy the first law");
-    require(combustionWork > 0 && burning.getPressure_kPa() > 0,
+    require(combustionWork > 0 && burning.getPressure_kPa(0.00075) > 0,
             "An expanding burning charge must produce usable positive boundary work");
 
     FuelComposition<double> liquid;
@@ -335,10 +331,9 @@ void adiabaticWorkAndVolumePhaseChange() {
     liquid.liquidFuelFraction = 0.1;
     liquid.inertGasFraction = 0.9;
     liquid.mass_kg = 0.001;
-    liquid.volume_m3 = 0.001;
     liquid.liquidFuelTemperature_Kelvin = liquid.oxidizerTemperature_Kelvin = 350;
     const double energy = liquid.getInternalEnergy_J();
-    liquid.evolveInVolume(0.0001, 350, liquid.volume_m3, false, 0);
+    liquid.evolveInVolume(0.0001, 350, 0.001, 0.001, false, 0);
     require(liquid.vaporisedFuelFraction > 0 && liquid.getTemperature_Kelvin() < 350,
             "Evaporation into a chamber must cool the parcel");
     near(liquid.getInternalEnergy_J(), energy, 1e-10,
@@ -346,7 +341,7 @@ void adiabaticWorkAndVolumePhaseChange() {
     liquid.liquidFuelFraction = 1;
     liquid.vaporisedFuelFraction = liquid.inertGasFraction = 0;
     liquid.liquidFuelTemperature_Kelvin = 200;
-    liquid.evolveInVolume(0.0001, 200, liquid.volume_m3, false, 0);
+    liquid.evolveInVolume(0.0001, 200, 0.001, 0.001, false, 0);
     require(liquid.getTemperature_Kelvin() > 0, "Energy-limited vaporization must not produce negative temperature");
 }
 
@@ -359,38 +354,48 @@ FuelComposition<double> nitrogenVolume(double mass, double temperature) {
 }
 
 void pressureDrivenExchangeConservesState() {
-    auto donor = nitrogenVolume(0.002, 500);
-    auto receiver = nitrogenVolume(0.0005, 300);
+    PipeComponent<double> donorPipe(nitrogenVolume(0.002, 500));
+    PipeComponent<double> receiverPipe(nitrogenVolume(0.0005, 300));
+    auto& donor = donorPipe.getGasVolume();
+    auto& receiver = receiverPipe.getGasVolume();
     const double totalEnergy = donor.getInternalEnergy_J() + receiver.getInternalEnergy_J();
-    const double initialDifference = donor.getPressure_kPa() - receiver.getPressure_kPa();
-    GasConnection<double> connection(donor, 0.000002);
-    const double transferred = connection.exchangeGas(0.002, receiver);
+    const double initialDifference = donor.getPressure_kPa(0.001) - receiver.getPressure_kPa(0.001);
+    GasConnection<double> connection(donorPipe, receiverPipe, 0.000002);
+    const double transferred = connection.exchangeGas(0.002);
     require(transferred < 0 && donor.mass_kg < 0.002 && receiver.mass_kg > 0.0005,
             "Gas must flow from high pressure to low pressure and update both volumes");
+    near(connection.getMassFlowRate_kg_s(), -transferred / 0.002, 0,
+         "The connection must store a rate positive from its first component toward its second");
+    const double rateBeforeNoOp = connection.getMassFlowRate_kg_s();
+    connection.exchangeGas(0);
+    near(connection.getMassFlowRate_kg_s(), rateBeforeNoOp, 0,
+         "A zero timestep must preserve the last connection rate");
     near(donor.mass_kg + receiver.mass_kg, 0.0025, 1e-17, "Exchange must conserve total mass");
     near(donor.getInternalEnergy_J() + receiver.getInternalEnergy_J(), totalEnergy, 1e-10,
          "Exchange must conserve total internal energy including flow work");
     near(transferred, donor.mass_kg - 0.002, 0, "Returned mass must be signed into the bound volume");
     require(donor.getTemperature_Kelvin() < 500 && receiver.getTemperature_Kelvin() > 300,
             "Blowdown must cool the donor and incoming enthalpy must heat the receiver");
-    require(donor.getPressure_kPa() - receiver.getPressure_kPa() < initialDifference,
+    require(donor.getPressure_kPa(0.001) - receiver.getPressure_kPa(0.001) < initialDifference,
             "Exchange must reduce the pressure difference");
-    connection.exchangeGas(10, receiver);
-    near(donor.getPressure_kPa(), receiver.getPressure_kPa(), 1e-9,
+    connection.exchangeGas(10);
+    near(donor.getPressure_kPa(0.001), receiver.getPressure_kPa(0.001), 1e-9,
          "A long exchange must approach equal pressure without overshooting");
-    require(donor.getPressure_kPa() >= receiver.getPressure_kPa(),
+    require(donor.getPressure_kPa(0.001) >= receiver.getPressure_kPa(0.001),
             "The equilibrium limiter must not reverse the pressure difference");
     near(donor.getInternalEnergy_J() + receiver.getInternalEnergy_J(), totalEnergy, 1e-9,
          "Long pressure equalization must conserve energy");
     require(donor.mass_kg > 0 && receiver.mass_kg > 0, "Exchange cannot overdraw a gas volume");
 
-    FuelComposition<double> liquid;
+    PipeComponent<double> liquidPipe;
+    auto& liquid = liquidPipe.getGasVolume();
     liquid.liquidFuelFraction = 0.4;
     liquid.inertGasFraction = 0.6;
     liquid.mass_kg = 0.001;
-    FuelComposition<double> vacuum;
-    GasConnection<double> liquidConnection(liquid, 0.000001);
-    liquidConnection.exchangeGas(0.001, vacuum);
+    PipeComponent<double> vacuumPipe;
+    auto& vacuum = vacuumPipe.getGasVolume();
+    GasConnection<double> liquidConnection(liquidPipe, vacuumPipe, 0.000001);
+    liquidConnection.exchangeGas(0.001);
     near(liquid.mass_kg * liquid.liquidFuelFraction, 0.0004, 1e-18,
          "Pressure-driven gas exchange must retain liquid in its original volume");
     require(vacuum.mass_kg > 0 && vacuum.liquidFuelFraction == 0,
@@ -402,73 +407,80 @@ void pressureDrivenExchangeConservesState() {
     liquid.inertGasFraction = 0.1;
     liquid.mass_kg = 0.001;
     liquid.oxidizerTemperature_Kelvin = 1000;
-    auto gas = nitrogenVolume(0.00028, 300);
+    PipeComponent<double> gasPipe(nitrogenVolume(0.00028, 300));
+    auto& gas = gasPipe.getGasVolume();
     const double nonuniformEnergy = liquid.getInternalEnergy_J() + gas.getInternalEnergy_J();
-    GasConnection<double> nonuniform(liquid, 0.000001);
-    require(nonuniform.exchangeGas(0.001, gas) != 0,
+    GasConnection<double> nonuniform(liquidPipe, gasPipe, 0.000001);
+    require(nonuniform.exchangeGas(0.001) != 0,
             "Different initial phase temperatures must not stall pressure-driven exchange");
     near(liquid.getInternalEnergy_J() + gas.getInternalEnergy_J(), nonuniformEnergy, 1e-10,
          "Initial internal thermal mixing must conserve the connected volumes' energy");
 }
 
 void connectionFlowLawAndDirection() {
-    auto source = nitrogenVolume(0.002, 300);
-    auto vacuum = FuelComposition<double>{};
+    PipeComponent<double> sourcePipe(nitrogenVolume(0.002, 300));
+    PipeComponent<double> vacuumPipe;
+    auto& source = sourcePipe.getGasVolume();
+    auto& vacuum = vacuumPipe.getGasVolume();
     const auto initial = source;
     const double r = 8314.462618 / 28.0134;
     const double gamma = 1040 / (1040 - r);
-    const double expectedRate = 0.7 * 0.000001 * source.getPressure_kPa() * 1000
+    const double expectedRate = 0.7 * 0.000001 * source.getPressure_kPa(0.001) * 1000
         / std::sqrt(r * 300) * std::sqrt(gamma)
         * std::pow(2 / (gamma + 1), (gamma + 1) / (2 * (gamma - 1)));
-    GasConnection<double> connection(source, 0.000001);
-    const double chokedMass = -connection.exchangeGas(0.000001, vacuum);
+    GasConnection<double> connection(sourcePipe, vacuumPipe, 0.000001);
+    const double chokedMass = -connection.exchangeGas(0.000001);
     near(chokedMass, expectedRate * 0.000001, 1e-18,
          "Choked flow must follow the compressible-orifice law in SI units");
 
-    auto upstream = initial;
-    auto downstream = nitrogenVolume(0.0002, 300);
-    GasConnection<double> choked(upstream, 0.000001);
-    near(-choked.exchangeGas(0.000001, downstream), chokedMass, 1e-18,
+    PipeComponent<double> upstreamPipe(initial);
+    PipeComponent<double> downstreamPipe(nitrogenVolume(0.0002, 300));
+    auto& upstream = upstreamPipe.getGasVolume();
+    auto& downstream = downstreamPipe.getGasVolume();
+    GasConnection<double> choked(upstreamPipe, downstreamPipe, 0.000001);
+    near(-choked.exchangeGas(0.000001), chokedMass, 1e-18,
          "Choked flow must be insensitive to downstream pressure below the critical ratio");
     upstream = initial;
     downstream = nitrogenVolume(0.0018, 300);
-    GasConnection<double> subsonic(upstream, 0.000001);
-    const double subsonicMass = -subsonic.exchangeGas(0.000001, downstream);
+    GasConnection<double> subsonic(upstreamPipe, downstreamPipe, 0.000001);
+    const double subsonicMass = -subsonic.exchangeGas(0.000001);
     require(subsonicMass > 0 && subsonicMass < chokedMass,
             "Subsonic flow near equal pressure must be smaller than choked flow");
 
     upstream = initial;
     downstream = {};
-    GasConnection<double> larger(upstream, 0.000002);
-    near(-larger.exchangeGas(0.000001, downstream), 2 * chokedMass, 1e-18,
+    GasConnection<double> larger(upstreamPipe, downstreamPipe, 0.000002);
+    near(-larger.exchangeGas(0.000001), 2 * chokedMass, 1e-18,
          "Opening area must control exchanged mass");
     upstream = initial;
     downstream = {};
-    GasConnection<double> reverse(downstream, 0.000001);
-    near(reverse.exchangeGas(0.000001, upstream), chokedMass, 1e-18,
+    GasConnection<double> reverse(downstreamPipe, upstreamPipe, 0.000001);
+    near(reverse.exchangeGas(0.000001), chokedMass, 1e-18,
          "Flow must reverse automatically when the other volume has higher pressure");
     near(upstream.mass_kg, source.mass_kg, 1e-18, "Call orientation must not change donor evolution");
     near(downstream.getInternalEnergy_J(), vacuum.getInternalEnergy_J(), 1e-12,
          "Call orientation must not change received flow energy");
     upstream = initial;
     downstream = {};
-    GasConnection<double> restricted(upstream, 0.000001, 0.35);
-    near(-restricted.exchangeGas(0.000001, downstream), chokedMass / 2, 1e-18,
+    GasConnection<double> restricted(upstreamPipe, downstreamPipe, 0.000001, 0.35);
+    near(-restricted.exchangeGas(0.000001), chokedMass / 2, 1e-18,
          "Discharge coefficient must scale the exchanged mass");
 
     upstream = initial;
     downstream = nitrogenVolume(0.0005, 300);
-    auto dividedUpstream = upstream;
-    auto dividedDownstream = downstream;
-    GasConnection<double> singleStep(upstream, 0.00001);
-    GasConnection<double> divided(dividedUpstream, 0.00001);
-    singleStep.exchangeGas(0.01, downstream);
+    PipeComponent<double> dividedUpstreamPipe(upstream);
+    PipeComponent<double> dividedDownstreamPipe(downstream);
+    auto& dividedUpstream = dividedUpstreamPipe.getGasVolume();
+    auto& dividedDownstream = dividedDownstreamPipe.getGasVolume();
+    GasConnection<double> singleStep(upstreamPipe, downstreamPipe, 0.00001);
+    GasConnection<double> divided(dividedUpstreamPipe, dividedDownstreamPipe, 0.00001);
+    singleStep.exchangeGas(0.01);
     for (int step = 0; step < 100; ++step) {
-        divided.exchangeGas(0.0001, dividedDownstream);
+        divided.exchangeGas(0.0001);
     }
-    near(upstream.getPressure_kPa(), dividedUpstream.getPressure_kPa(), 0.05,
+    near(upstream.getPressure_kPa(0.001), dividedUpstream.getPressure_kPa(0.001), 0.05,
          "Pressure-driven integration must remain accurate under timestep subdivision");
-    near(downstream.getPressure_kPa(), dividedDownstream.getPressure_kPa(), 0.05,
+    near(downstream.getPressure_kPa(0.001), dividedDownstream.getPressure_kPa(0.001), 0.05,
          "Receiver pressure must remain accurate under timestep subdivision");
 }
 
@@ -478,10 +490,14 @@ void exchangeIsIndependentOfThermodynamics() {
     hot.flameIgnited = true;
     FuelComposition<double> vacuum;
     vacuum.octaneRating = 100;
-    GasConnection<double> connection(hot, 0.000001);
+    PipeComponent<double> hotPipe(hot);
+    PipeComponent<double> vacuumPipe(vacuum);
+    GasConnection<double> connection(hotPipe, vacuumPipe, 0.000001);
     const double initialFuel = hot.mass_kg * hot.gasFuelFraction;
     const double initialOxygen = hot.mass_kg * hot.oxygenFraction;
-    connection.exchangeGas(0.001, vacuum);
+    connection.exchangeGas(0.001);
+    hot = hotPipe.getComposition();
+    vacuum = vacuumPipe.getComposition();
     near(hot.mass_kg * hot.gasFuelFraction + vacuum.mass_kg * vacuum.gasFuelFraction,
          initialFuel, 1e-18, "Exchange must transfer fuel without burning it");
     near(hot.mass_kg * hot.oxygenFraction + vacuum.mass_kg * vacuum.oxygenFraction,
@@ -490,20 +506,22 @@ void exchangeIsIndependentOfThermodynamics() {
             && vacuum.autoignitionIntegral == 0 && !vacuum.flameIgnited,
             "Exchange must not run combustion or import flame history");
     const double mass = hot.mass_kg;
-    hot.evolveInVolume(0.0001, 900, hot.volume_m3, false, 0);
+    hot.evolveInVolume(0.0001, 900, 0.001, 0.001, false, 0);
     near(hot.mass_kg, mass, 0, "Thermodynamic evolution must not exchange gas");
     require(hot.exhaustGasFraction > 0, "Combustion must run only when thermodynamics are advanced");
 
-    auto first = nitrogenVolume(0.001, 600);
-    auto second = nitrogenVolume(0.002, 300);
-    GasConnection<double> equal(first, 0.00001);
-    near(equal.exchangeGas(1, second), 0, 0, "Equal-pressure volumes must not advect gas");
+    PipeComponent<double> firstPipe(nitrogenVolume(0.001, 600));
+    PipeComponent<double> secondPipe(nitrogenVolume(0.002, 300));
+    auto& first = firstPipe.getGasVolume();
+    auto& second = secondPipe.getGasVolume();
+    GasConnection<double> equal(firstPipe, secondPipe, 0.00001);
+    near(equal.exchangeGas(1), 0, 0, "Equal-pressure volumes must not advect gas");
     near(first.oxidizerTemperature_Kelvin, 600, 0, "Equal-pressure exchange must not conduct heat");
-    GasConnection<double> closed(first, 0);
+    GasConnection<double> closed(firstPipe, secondPipe, 0);
     second.mass_kg /= 2;
-    near(closed.exchangeGas(1, second), 0, 0, "A closed connection must not transfer gas");
-    GasConnection<double> zeroTime(first, 0.00001);
-    near(zeroTime.exchangeGas(0, second), 0, 0, "A zero timestep must not transfer gas");
+    near(closed.exchangeGas(1), 0, 0, "A closed connection must not transfer gas");
+    GasConnection<double> zeroTime(firstPipe, secondPipe, 0.00001);
+    near(zeroTime.exchangeGas(0), 0, 0, "A zero timestep must not transfer gas");
 
     FuelComposition<float> floatDonor;
     floatDonor.gasFuelFraction = 0.05f;
@@ -513,13 +531,17 @@ void exchangeIsIndependentOfThermodynamics() {
     auto floatReceiver = floatDonor;
     floatReceiver.mass_kg = 0.0001f;
     const double energy = floatDonor.getInternalEnergy_J() + floatReceiver.getInternalEnergy_J();
-    GasConnection<float> floatConnection(floatDonor, 0.0001f);
-    floatConnection.exchangeGas(1, floatReceiver);
+    PipeComponent<float> floatDonorPipe(floatDonor);
+    PipeComponent<float> floatReceiverPipe(floatReceiver);
+    GasConnection<float> floatConnection(floatDonorPipe, floatReceiverPipe, 0.0001f);
+    floatConnection.exchangeGas(1);
+    floatDonor = floatDonorPipe.getComposition();
+    floatReceiver = floatReceiverPipe.getComposition();
     near(floatDonor.mass_kg + floatReceiver.mass_kg, 0.0021, 5e-9,
          "Float pressure equalization must conserve mass");
     near(floatDonor.getInternalEnergy_J() + floatReceiver.getInternalEnergy_J(), energy, 0.001,
          "Float pressure equalization must conserve energy");
-    near(floatDonor.getPressure_kPa(), floatReceiver.getPressure_kPa(), 0.002,
+    near(floatDonor.getPressure_kPa(0.001f), floatReceiver.getPressure_kPa(0.001f), 0.002,
          "Float pressure equalization must not oscillate around equilibrium");
 }
 
@@ -533,42 +555,44 @@ void invalidParcelInputs() {
         }
         require(rejected, "Invalid parcel input must throw invalid_argument");
     };
-    FuelComposition<double> fuel;
-    require(fuel.getPressure_kPa() == 0, "An empty parcel must have zero pressure");
+    PipeComponent<double> fuelPipe;
+    auto& fuel = fuelPipe.getGasVolume();
+    require(fuel.getPressure_kPa(0.001) == 0, "An empty parcel must have zero pressure");
     fuel.inertGasFraction = 1;
-    rejects([&] { fuel.getPressure_kPa(); });
+    rejects([&] { fuel.getPressure_kPa(0.001); });
     fuel.mass_kg = 0.001;
     const double energy = fuel.getInternalEnergy_J();
-    rejects([&] { fuel.evolveInVolume(0.001, 300, 0); });
-    rejects([&] { fuel.evolveInVolume(0, 300, 0.002); });
-    rejects([&] { fuel.evolveInVolume(0.001, 300, 0.001, false, -1); });
-    FuelComposition<double> empty;
-    GasConnection<double> connection(fuel, 0.000001);
-    rejects([&] { connection.exchangeGas(-0.002, empty); });
-    rejects([&] { connection.exchangeGas(std::numeric_limits<double>::infinity(), empty); });
-    rejects([&] { connection.exchangeGas(0.001, fuel); });
+    rejects([&] { fuel.evolveInVolume(0.001, 300, 0.001, 0); });
+    rejects([&] { fuel.evolveInVolume(0, 300, 0.001, 0.002); });
+    rejects([&] { fuel.evolveInVolume(0.001, 300, 0.001, 0.001, false, -1); });
+    PipeComponent<double> emptyPipe;
+    auto& empty = emptyPipe.getGasVolume();
+    GasConnection<double> connection(fuelPipe, emptyPipe, 0.000001);
+    rejects([&] { connection.exchangeGas(-0.002); });
+    rejects([&] { connection.exchangeGas(std::numeric_limits<double>::infinity()); });
+    rejects([&] { GasConnection<double> invalid(fuelPipe, fuelPipe, 0.000001); });
     empty.mass_kg = 0.001;
-    rejects([&] { connection.exchangeGas(0.001, empty); });
-    rejects([&] { GasConnection<double> invalid(fuel, -1); });
-    rejects([&] { GasConnection<double> invalid(fuel, 0.000001, 1.1); });
-    rejects([&] { GasConnection<double> invalid(fuel, 0.000001, std::numeric_limits<double>::quiet_NaN()); });
+    rejects([&] { connection.exchangeGas(0.001); });
+    empty.mass_kg = 0;
+    rejects([&] { GasConnection<double> invalid(fuelPipe, emptyPipe, -1); });
+    rejects([&] { GasConnection<double> invalid(fuelPipe, emptyPipe, 0.000001, 1.1); });
+    rejects([&] { GasConnection<double> invalid(fuelPipe, emptyPipe, 0.000001, std::numeric_limits<double>::quiet_NaN()); });
     fuel.octaneRating = 101;
-    rejects([&] { fuel.getPressure_kPa(); });
+    rejects([&] { fuel.getPressure_kPa(0.001); });
     rejects([&] { fuel.evolveThermodynamics(0.001, 300, 101.325); });
     fuel.octaneRating = 95;
     auto differentFuel = gasMixture<100>(300);
     differentFuel.mass_kg = 0.002;
-    rejects([&] { connection.exchangeGas(0.001, differentFuel); });
+    empty = differentFuel;
+    rejects([&] { connection.exchangeGas(0.001); });
     near(fuel.mass_kg, 0.001, 0, "Rejected gas exchange must not change mass");
     near(fuel.getInternalEnergy_J(), energy, 0, "Rejected operations must not change energy");
-    require(fuel.volume_m3 == 0.001, "Rejected volume changes must not change volume");
 }
 
 void pressureIntegrationAndFloat() {
     auto charge = gasMixture<100>(Constants::roomTemperature_Kelvin);
     charge.mass_kg = 0.0005;
-    charge.volume_m3 = 0.0005;
-    CombustionEngine<double> engine(charge);
+    CombustionEngine<double> engine(charge, Constants::roomTemperature_Kelvin, 0.0005);
     const double before = engine.getExhaustPressure(0);
     engine.evolveState(0.001, true);
     require(engine.getExhaustPressure(0) > before,
@@ -579,17 +603,18 @@ void pressureIntegrationAndFloat() {
     air.oxygenFraction = 0.23;
     air.inertGasFraction = 0.77;
     air.mass_kg = 0.02;
+    PipeComponent<double> airPipe(air);
     auto& pipe = engine.getExhaustPipe(0);
     const double initialMass = pipe.getComposition().mass_kg;
-    auto inlet = pipe.connectGas(0.000001);
-    const double received = inlet.exchangeGas(0.001, air);
+    auto inlet = pipe.connectGas(airPipe, 0.000001);
+    const double received = inlet.exchangeGas(0.001);
     require(received > 0, "A higher-pressure connected volume must supply the pipe");
     near(pipe.getComposition().mass_kg, initialMass + received, 1e-18,
          "A pipe connection must update its actual gas volume");
     const double filledMass = pipe.getComposition().mass_kg;
     bool rejected = false;
     try {
-        inlet.exchangeGas(-0.001, air);
+        inlet.exchangeGas(-0.001);
     } catch (const std::invalid_argument&) {
         rejected = true;
     }
@@ -604,15 +629,145 @@ void pressureIntegrationAndFloat() {
     fuel.oxygenFraction = 0.22f;
     fuel.inertGasFraction = 0.73f;
     fuel.mass_kg = 0.0005f;
-    fuel.volume_m3 = 0.0005f;
     for (int step = 0; step < 100; ++step) {
-        fuel.evolveInVolume(0.0001f, Constants::roomTemperature_Kelvin, fuel.volume_m3, step == 0, 0);
+        fuel.evolveInVolume(0.0001f, Constants::roomTemperature_Kelvin, 0.0005f, 0.0005f, step == 0, 0);
     }
 
-    require(std::isfinite(fuel.getPressure_kPa()) && fuel.getPressure_kPa() > 500,
+    require(std::isfinite(fuel.getPressure_kPa(0.0005f)) && fuel.getPressure_kPa(0.0005f) > 500,
             "Float volume evolution must produce a finite combustion pressure rise");
     near(totalMass(fuel), 1, 64 * std::numeric_limits<float>::epsilon(),
          "Float volume evolution must conserve parcel mass");
+}
+
+void componentVolumeControlsPressureAndWork() {
+    const auto charge = nitrogenVolume(0.001, 500);
+    PipeComponent<double> component(charge, 500, 0.001);
+    PipeComponent<double> larger(charge, 500, 0.002);
+    near(component.getPressure_kPa(), 2 * larger.getPressure_kPa(), 1e-12,
+         "Identical mixtures must fill their component's available volume");
+    const double initialEnergy = component.getComposition().getInternalEnergy_J();
+    const double initialPressure = component.getPressure_kPa();
+    const double gasConstant = 8314.462618 / 28.0134;
+    const double cv = 1040 - gasConstant;
+    PipeComponent<double> otherPipe(charge, 500, 0.002);
+    auto port = component.connectGas(otherPipe, 0.000001);
+    const double expansionWork = component.evolveInVolume(0.002, 0.002, false, 0);
+    near(component.getPressure_kPa(), initialPressure * std::pow(0.5, 1040 / cv), 1e-10,
+         "Component expansion must update volume and adiabatic pressure together");
+    near(component.getComposition().getInternalEnergy_J() + expansionWork, initialEnergy, 1e-10,
+         "Component boundary work must conserve internal energy");
+    const double compressionWork = component.evolveInVolume(0.002, 0.001, false, 0);
+    near(expansionWork + compressionWork, 0, 1e-10,
+         "Compression must reverse expansion work");
+    near(component.getTemperature_Kelvin(), 500, 1e-10,
+         "Reversible component compression must restore temperature");
+
+    for (const double invalidVolume : {0.0, -0.001, std::numeric_limits<double>::infinity()}) {
+        bool rejected = false;
+        try {
+            PipeComponent<double> invalid(charge, 500, invalidVolume);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        require(rejected, "A component must reject invalid initial geometry");
+        rejected = false;
+        try {
+            component.evolveInVolume(0.001, invalidVolume);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        require(rejected && component.getVolume_m3() == 0.001,
+                "Invalid volume changes must leave component geometry unchanged");
+        near(component.getComposition().getInternalEnergy_J(), initialEnergy, 1e-10,
+             "Invalid volume changes must leave the mixture unchanged");
+    }
+    bool rejected = false;
+    try {
+        component.evolveInVolume(0, 0.002);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected && component.getVolume_m3() == 0.001,
+            "A zero timestep cannot change component volume");
+
+    component.evolveInVolume(0.002, 0.002, false, 0);
+    otherPipe.getGasVolume() = nitrogenVolume(0.001, component.getTemperature_Kelvin());
+    near(port.exchangeGas(0.001), 0, 1e-18,
+         "An existing connection must use the component's current volume");
+    otherPipe.evolveInVolume(0.001, 0.004, false, 0);
+    require(port.exchangeGas(0.001) < 0,
+            "Gas exchange must use the receiving component's distinct volume");
+    near(component.getVolume_m3(), 0.002, 0, "Gas transfer must not change component geometry");
+    near(component.getComposition().mass_kg + otherPipe.getComposition().mass_kg, 0.002, 1e-17,
+         "Unequal-volume exchange must conserve mass");
+
+    PipeComponent<double> vacuum;
+    near(vacuum.evolveInVolume(0.001, 0.002), 0, 0,
+         "Expanding a vacuum must perform no boundary work");
+    near(vacuum.getVolume_m3(), 0.002, 0, "An empty component must retain its updated volume");
+
+    CombustionEngine<double> engine(charge, 500, 0.001);
+    engine.getExhaustPipe(1).evolveInVolume(0.002, 0.002, false, 0);
+    engine.connectExhaustPipes(0, 1, 0.000001);
+    engine.exchangeGas(0.001);
+    require(engine.getPipeConnectionFlowRate(0) > 0,
+            "Engine exchange must use component geometry, not just mixture mass");
+    near(engine.getExhaustPipe(0).getVolume_m3(), 0.001, 0,
+         "Engine exchange must preserve the first component's volume");
+    near(engine.getExhaustPipe(1).getVolume_m3(), 0.002, 0,
+         "Engine exchange must preserve the second component's updated volume");
+}
+
+void engineConnectionsSurviveCopiesAndExchange() {
+    CombustionEngine<double> original(nitrogenVolume(0.001, 300));
+    original.getExhaustPipe(1).getGasVolume().mass_kg = 0.0005;
+    original.connectExhaustPipes(0, 1, 0.000001);
+    auto* first = &original.getExhaustPipe(0);
+    auto* second = &original.getExhaustPipe(1);
+    const auto* link = &original.getGasConnection(0);
+    original.exchangeGas(0.001);
+    require(&original.getGasConnection(0) == link
+            && &original.getGasConnection(0).getFirstComponent() == first
+            && &original.getGasConnection(0).getSecondComponent() == second,
+            "Engine exchange must preserve the connection's component identities");
+    const double originalMass = first->getComposition().mass_kg;
+    const double originalRate = original.getPipeConnectionFlowRate(0);
+
+    auto copied = original;
+    CombustionEngine<double> assigned;
+    assigned = original;
+    auto moved = std::move(copied);
+    CombustionEngine<double> moveAssigned;
+    moveAssigned = std::move(assigned);
+    for (auto* engine : {&moved, &moveAssigned}) {
+        require(&engine->getGasConnection(0).getFirstComponent() == &engine->getExhaustPipe(0)
+                && &engine->getGasConnection(0).getSecondComponent() == &engine->getExhaustPipe(1),
+                "Copied and moved connections must bind their own engine's components");
+        near(engine->getPipeConnectionFlowRate(0), originalRate, 0,
+             "Copying and moving an engine must preserve connection diagnostics");
+        engine->getExhaustPipe(1).getGasVolume().mass_kg = 0.002;
+        engine->exchangeGas(0.001);
+        require(engine->getPipeConnectionFlowRate(0) < 0,
+                "A copied engine must exchange using its own component state");
+    }
+    near(first->getComposition().mass_kg, originalMass, 0,
+         "Copy exchange must not modify the original engine's components");
+    near(original.getPipeConnectionFlowRate(0), originalRate, 0,
+         "Copy exchange must not modify the original engine's flow diagnostics");
+
+    original.connectExhaustPipes(1, 2, 0.000001);
+    original.getExhaustPipe(2).getGasVolume().octaneRating = 101;
+    bool rejected = false;
+    try {
+        original.exchangeGas(0.001);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected, "An invalid later link must reject the engine exchange");
+    near(first->getComposition().mass_kg, originalMass, 0,
+         "A failed engine exchange must leave component state unchanged");
+    near(original.getPipeConnectionFlowRate(0), originalRate, 0,
+         "A failed engine exchange must leave stored connection rates unchanged");
 }
 
 void networkExchangePrecedesThermodynamics() {
@@ -677,7 +832,8 @@ int main() {
         pressureAndConstantVolumeCombustion, adiabaticWorkAndVolumePhaseChange,
         pressureDrivenExchangeConservesState, connectionFlowLawAndDirection,
         exchangeIsIndependentOfThermodynamics, invalidParcelInputs,
-        pressureIntegrationAndFloat, networkExchangePrecedesThermodynamics};
+        pressureIntegrationAndFloat, componentVolumeControlsPressureAndWork,
+        engineConnectionsSurviveCopiesAndExchange, networkExchangePrecedesThermodynamics};
     for (std::size_t testIndex = 0; testIndex < tests.size(); ++testIndex) {
         try {
             tests[testIndex]();

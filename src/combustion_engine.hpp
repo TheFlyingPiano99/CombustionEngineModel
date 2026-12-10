@@ -1,7 +1,8 @@
 #pragma once
+#include <algorithm>
 #include <utility>
 #include <vector>
-#include "exhaust_pipe.hpp"
+#include "pipe_component.hpp"
 #include "constants.hpp"
 
 /*
@@ -13,8 +14,29 @@ class CombustionEngine {
 
 public:
     explicit CombustionEngine(const FuelComposition<T>& initialComposition = {},
-                              T wallTemperature_Kelvin = T(Constants::roomTemperature_Kelvin))
-        : exhaustPipes(4, ExhaustPipe<T>(initialComposition, wallTemperature_Kelvin)) {}
+                              T wallTemperature_Kelvin = T(Constants::roomTemperature_Kelvin),
+                              T initialVolume_m3 = T(0.001))
+        : exhaustPipes(4, PipeComponent<T>(initialComposition, wallTemperature_Kelvin, initialVolume_m3)) {}
+
+    CombustionEngine(const CombustionEngine& other)
+        : exhaustPipes(other.exhaustPipes), connections(other.connections),
+          cranckshaftSpeed_rad_s(other.cranckshaftSpeed_rad_s) {
+        for (auto& connection : connections) {
+            connection.firstComponent = &exhaustPipes[connection.firstComponent - other.exhaustPipes.data()];
+            connection.secondComponent = &exhaustPipes[connection.secondComponent - other.exhaustPipes.data()];
+        }
+    }
+
+    CombustionEngine& operator=(const CombustionEngine& other) {
+        CombustionEngine copy(other);
+        exhaustPipes.swap(copy.exhaustPipes);
+        connections.swap(copy.connections);
+        std::swap(cranckshaftSpeed_rad_s, copy.cranckshaftSpeed_rad_s);
+        return *this;
+    }
+
+    CombustionEngine(CombustionEngine&&) noexcept = default;
+    CombustionEngine& operator=(CombustionEngine&&) noexcept = default;
 
     T getExhaustTemperature() { return exhaustPipes[0].getTemperature_Kelvin(); }
 
@@ -25,28 +47,32 @@ public:
         if (exhaustPipeId < 0) {
             throw std::out_of_range("Exhaust pipe index is out of range");
         }
-        static_cast<void>(exhaustPipes.at(pipeId));
+        const auto& pipe = exhaustPipes.at(pipeId);
         T netInflow = T(0);
         for (const auto& connection : connections) {
-            if (connection.first == pipeId) {
-                netInflow -= connection.massFlowRate_kg_s;
+            if (&connection.getFirstComponent() == &pipe) {
+                netInflow -= connection.getMassFlowRate_kg_s();
             }
-            if (connection.second == pipeId) {
-                netInflow += connection.massFlowRate_kg_s;
+            if (&connection.getSecondComponent() == &pipe) {
+                netInflow += connection.getMassFlowRate_kg_s();
             }
         }
         return netInflow;
     }
 
     T getPipeConnectionFlowRate(std::size_t connectionId) const {
-        return connections.at(connectionId).massFlowRate_kg_s;
+        return connections.at(connectionId).getMassFlowRate_kg_s();
+    }
+
+    const GasConnection<T>& getGasConnection(std::size_t connectionId) const {
+        return connections.at(connectionId);
     }
 
     FuelComposition<T> getExhaustComposition() { return exhaustPipes[0].getComposition(); }
 
     T getCranckshaftSpeed_rad_s() { return cranckshaftSpeed_rad_s; }
 
-    ExhaustPipe<T>& getExhaustPipe(std::size_t exhaustPipeId) {
+    PipeComponent<T>& getExhaustPipe(std::size_t exhaustPipeId) {
         return exhaustPipes.at(exhaustPipeId);
     }
 
@@ -55,9 +81,8 @@ public:
         if (first == second) {
             throw std::invalid_argument("A gas connection must join two different pipes");
         }
-        static_cast<void>(exhaustPipes.at(first).connectGas(openingArea_m2, dischargeCoefficient));
-        static_cast<void>(exhaustPipes.at(second));
-        connections.push_back({first, second, openingArea_m2, dischargeCoefficient});
+        connections.emplace_back(exhaustPipes.at(first), exhaustPipes.at(second),
+                                 openingArea_m2, dischargeCoefficient);
     }
 
     void exchangeGas(T timeStep_s) {
@@ -70,16 +95,17 @@ public:
         auto updatedPipes = exhaustPipes;
         auto updatedConnections = connections;
         for (auto& connection : updatedConnections) {
-            auto port = updatedPipes[connection.first].connectGas(connection.area_m2, connection.dischargeCoefficient);
-            const T receivedByFirst =
-                port.exchangeGas(timeStep_s, updatedPipes[connection.second].getGasVolume());
-            connection.massFlowRate_kg_s = -receivedByFirst / timeStep_s;
-            if (!std::isfinite(connection.massFlowRate_kg_s)) {
-                throw std::runtime_error("Pipe connection flow is not representable");
-            }
+            auto* first = connection.firstComponent;
+            auto* second = connection.secondComponent;
+            connection.firstComponent = &updatedPipes[first - exhaustPipes.data()];
+            connection.secondComponent = &updatedPipes[second - exhaustPipes.data()];
+            connection.exchangeGas(timeStep_s);
+            connection.firstComponent = first;
+            connection.secondComponent = second;
         }
-        exhaustPipes = std::move(updatedPipes);
-        connections = std::move(updatedConnections);
+        // Preserve component addresses held by connections and callers.
+        std::copy(updatedPipes.begin(), updatedPipes.end(), exhaustPipes.begin());
+        std::copy(updatedConnections.begin(), updatedConnections.end(), connections.begin());
     }
 
     void evolveThermodynamics(T timeStep_s, bool spark = false) {
@@ -94,15 +120,8 @@ public:
     }
 
     private:
-    struct PipeConnection {
-        std::size_t first;  // Index of the first connected component
-        std::size_t second; // Index of the second connected component
-        T area_m2;
-        T dischargeCoefficient;
-        T massFlowRate_kg_s = T(0);
-    };
-    std::vector<ExhaustPipe<T>> exhaustPipes;
-    std::vector<PipeConnection> connections;
+    std::vector<PipeComponent<T>> exhaustPipes;
+    std::vector<GasConnection<T>> connections;
     T cranckshaftSpeed_rad_s = T();
 
 };

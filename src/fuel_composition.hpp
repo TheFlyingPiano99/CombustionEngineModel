@@ -32,9 +32,10 @@ public:
     T autoignitionIntegral = T(0);
     bool flameIgnited = false;
     T mass_kg = T(0);
-    T volume_m3 = T(0.001);
-
-    T getPressure_kPa() const {
+    T getPressure_kPa(T volume_m3) const {
+        if (!std::isfinite(volume_m3) || volume_m3 <= T(0)) {
+            throw std::invalid_argument("Available volume must be positive and finite");
+        }
         validateParcel();
         const auto p = properties();
         const auto fractions = massFractions();
@@ -93,19 +94,20 @@ public:
     void evolveThermodynamics(T deltaTime, T ambientTemperature_Kelvin,
                               T ambientPressure_kPa, bool spark = false) {
         evolve(deltaTime, ambientTemperature_Kelvin, ambientPressure_kPa, spark,
-               false, volume_m3, T(10));
+               false, T(1), T(1), T(10));
     }
 
     // Returns boundary work in joules, positive when the parcel expands.
-    T evolveInVolume(T deltaTime, T ambientTemperature_Kelvin, T newVolume_m3,
+    T evolveInVolume(T deltaTime, T ambientTemperature_Kelvin, T volume_m3, T newVolume_m3,
                      bool spark = false, T heatTransferRate_per_s = T(10)) {
         validateParcel();
-        if (!std::isfinite(newVolume_m3) || newVolume_m3 <= T(0)
+        if (!std::isfinite(volume_m3) || volume_m3 <= T(0)
+            || !std::isfinite(newVolume_m3) || newVolume_m3 <= T(0)
             || (deltaTime == T(0) && newVolume_m3 != volume_m3)) {
             throw std::invalid_argument("A volume change requires a positive timestep and volume");
         }
         return evolve(deltaTime, ambientTemperature_Kelvin, T(101.325), spark,
-                      true, newVolume_m3, heatTransferRate_per_s);
+                      true, volume_m3, newVolume_m3, heatTransferRate_per_s);
     }
 
 private:
@@ -202,7 +204,7 @@ private:
             this->flameIgnited = false;
             this->autoignitionIntegral = T(0);
         }
-        this->getPressure_kPa();
+        validateParcel();
         if (!std::isfinite(flowEnergy)) {
             throw std::runtime_error("Gas exchange energy is not representable");
         }
@@ -210,7 +212,7 @@ private:
     }
 
     T evolve(T deltaTime, T ambientTemperature_Kelvin, T ambientPressure_kPa,
-             bool spark, bool volumeBased, T newVolume_m3, T heatTransferRate_per_s) {
+             bool spark, bool volumeBased, T volume_m3, T newVolume_m3, T heatTransferRate_per_s) {
         auto mass = massFractions();
         const auto kelvinByPhase = temperatures();
         if (!std::isfinite(deltaTime) || deltaTime < T(0)
@@ -231,9 +233,6 @@ private:
             throw std::invalid_argument("Thermodynamic timestep must not exceed 10 seconds");
         }
         if (deltaTime == T(0) || totalMass == T(0)) {
-            if (volumeBased && deltaTime > T(0)) {
-                volume_m3 = newVolume_m3;
-            }
             return T(0);
         }
         const auto steps = static_cast<unsigned int>(std::ceil(deltaTime / T(0.0001)));
@@ -413,9 +412,6 @@ private:
         setTemperature(kelvin);
         autoignitionIntegral = induction;
         flameIgnited = burning;
-        if (volumeBased) {
-            volume_m3 = newVolume_m3;
-        }
         return boundaryWork_J;
     }
 
@@ -507,9 +503,8 @@ private:
         const auto fractions = massFractions();
         const bool empty = std::all_of(fractions.begin(), fractions.end(), [](T value) { return value == T(0); });
         if (!std::isfinite(mass_kg) || mass_kg < T(0)
-            || !std::isfinite(volume_m3) || volume_m3 <= T(0)
             || (empty != (mass_kg == T(0)))) {
-            throw std::invalid_argument("Parcel needs a positive volume and mass consistent with its composition");
+            throw std::invalid_argument("Parcel needs finite nonnegative mass consistent with its composition");
         }
     }
 };

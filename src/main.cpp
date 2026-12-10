@@ -12,11 +12,10 @@ int main() {
     charge.oxygenFraction = 0.22f;
     charge.inertGasFraction = 0.73f;
     charge.mass_kg = 0.0005f;
-    charge.volume_m3 = 0.0005f;
-    CombustionEngine<float> engine(charge);
+    CombustionEngine<float> engine(charge, Constants::roomTemperature_Kelvin, 0.0005f);
     printf("Initial Pressure (pipe 0, kPa): %f\n", engine.getExhaustPressure(0));
 
-    unsigned int stepCount = 1000000;
+    unsigned int stepCount = 1'000'000;
     auto workThread = std::thread([&engine, stepCount]() {
         for (unsigned int ti = 0; ti < stepCount; ti++) {
             engine.evolveState(0.0001f, ti == 0);
@@ -24,9 +23,9 @@ int main() {
     });
     workThread.join();
 
-    printf("Exhaust Temperature: %f\n", engine.getExhaustTemperature());
-    printf("Exhaust Pressure (pipe 0): %f\n", engine.getExhaustPressure(0));
-    printf("Exhaust Flow Rate (pipe 0): %f\n", engine.getExhaustFlowRate(0));
+    printf("Exhaust Temperature: %f K\n", engine.getExhaustTemperature());
+    printf("Exhaust Pressure (pipe 0): %f kPa\n", engine.getExhaustPressure(0));
+    printf("Exhaust Flow Rate (pipe 0): %f kg/s\n", engine.getExhaustFlowRate(0));
 
     return 0;
 }
