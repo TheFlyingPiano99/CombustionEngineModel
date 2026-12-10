@@ -122,7 +122,6 @@ private:
             return T(0);
         }
         const auto p = properties();
-        auto next = *this;
         auto fractions = massFractions();
         const T initialEnergy = getInternalEnergy_J();
         T flowEnergy;
@@ -140,26 +139,26 @@ private:
             if (sourceGas == T(0)) {
                 throw std::invalid_argument("An incoming source volume must contain gas");
             }
-            next.mass_kg += transferredMass_kg;
-            if (!std::isfinite(next.mass_kg)) {
+            this->mass_kg += transferredMass_kg;
+            if (!std::isfinite(this->mass_kg)) {
                 throw std::invalid_argument("Resulting parcel mass is not representable");
             }
-            fractions[0] *= mass_kg / next.mass_kg;
+            fractions[0] *= mass_kg / this->mass_kg;
             for (std::size_t i = 1; i < fractions.size(); ++i) {
                 fractions[i] = (mass_kg * fractions[i] + transferredMass_kg * source[i] / sourceGas)
-                              / next.mass_kg;
+                              / this->mass_kg;
             }
             flowEnergy = incomingEnergy_J;
-            next.setMassFractions(fractions);
+            this->setMassFractions(fractions);
             T cpTotal = T(0);
             T cvTotal = T(0);
             for (std::size_t i = 0; i < fractions.size(); ++i) {
-                cpTotal += next.mass_kg * fractions[i] * p.cp[i];
-                cvTotal += next.mass_kg * fractions[i] * (p.cp[i] - p.gasConstants[i]);
+                cpTotal += this->mass_kg * fractions[i] * p.cp[i];
+                cvTotal += this->mass_kg * fractions[i] * (p.cp[i] - p.gasConstants[i]);
             }
-            const T latent = next.mass_kg * (fractions[1] + fractions[2]) * p.latentHeat;
-            next.setTemperature((initialEnergy + flowEnergy + cpTotal * T(Constants::roomTemperature_Kelvin) - latent) / cvTotal);
-            next.autoignitionIntegral = T(0);
+            const T latent = this->mass_kg * (fractions[1] + fractions[2]) * p.latentHeat;
+            this->setTemperature((initialEnergy + flowEnergy + cpTotal * T(Constants::roomTemperature_Kelvin) - latent) / cvTotal);
+            this->autoignitionIntegral = T(0);
         } else {
             T gasFraction = T(0);
             T gasConstant = T(0);
@@ -177,36 +176,35 @@ private:
             if (gasFraction == T(0) || removed > mass_kg * gasFraction) {
                 throw std::invalid_argument("Cannot remove more gas than the parcel contains");
             }
-            next.mass_kg -= removed;
-            if (next.mass_kg == T(0)) {
+            this->mass_kg -= removed;
+            if (this->mass_kg == T(0)) {
                 fractions.fill(T(0));
-                next.setMassFractions(fractions);
-                next.setTemperature(T(Constants::roomTemperature_Kelvin));
+                this->setMassFractions(fractions);
+                this->setTemperature(T(Constants::roomTemperature_Kelvin));
             } else {
-                fractions[0] *= mass_kg / next.mass_kg;
+                fractions[0] *= mass_kg / this->mass_kg;
                 for (std::size_t i = 1; i < fractions.size(); ++i) {
                     fractions[i] = std::max(T(0), mass_kg * fractions[i]
-                                           - removed * fractions[i] / gasFraction) / next.mass_kg;
+                                           - removed * fractions[i] / gasFraction) / this->mass_kg;
                 }
-                next.setMassFractions(fractions);
+                this->setMassFractions(fractions);
                 T newCapacity = T(0);
                 for (std::size_t i = 0; i < fractions.size(); ++i) {
-                    newCapacity += next.mass_kg * fractions[i] * (p.cp[i] - p.gasConstants[i]);
+                    newCapacity += this->mass_kg * fractions[i] * (p.cp[i] - p.gasConstants[i]);
                 }
-                next.setTemperature(getTemperature_Kelvin()
+                this->setTemperature(getTemperature_Kelvin()
                     * std::pow(newCapacity / oldCapacity, gasConstant / gasCapacity));
             }
-            flowEnergy = next.getInternalEnergy_J() - initialEnergy;
+            flowEnergy = this->getInternalEnergy_J() - initialEnergy;
         }
-        if ((next.vaporisedFuelFraction + next.gasFuelFraction) == T(0) || next.oxygenFraction == T(0)) {
-            next.flameIgnited = false;
-            next.autoignitionIntegral = T(0);
+        if ((this->vaporisedFuelFraction + this->gasFuelFraction) == T(0) || this->oxygenFraction == T(0)) {
+            this->flameIgnited = false;
+            this->autoignitionIntegral = T(0);
         }
-        next.getPressure_kPa();
+        this->getPressure_kPa();
         if (!std::isfinite(flowEnergy)) {
             throw std::runtime_error("Gas exchange energy is not representable");
         }
-        *this = next;
         return flowEnergy;
     }
 

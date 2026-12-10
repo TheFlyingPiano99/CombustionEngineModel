@@ -37,8 +37,6 @@ private:
 
 public:
     void evolveInVolume(T timeStep, bool spark = false) {
-        auto next = composition;
-        next.evolveInVolume(timeStep, pipeTemperature_Kelvin, next.volume_m3, spark);
-        composition = next;
+        composition.evolveInVolume(timeStep, pipeTemperature_Kelvin, composition.volume_m3, spark);
     }
 };

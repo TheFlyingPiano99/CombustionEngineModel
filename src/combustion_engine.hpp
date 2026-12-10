@@ -46,28 +46,24 @@ public:
         if (timeStep == T(0)) {
             return;
         }
-        auto next = exhaustPipes;
         for (const auto& connection : connections) {
-            auto port = next[connection.first].connectGas(connection.area_m2, connection.dischargeCoefficient);
-            port.exchangeGas(timeStep, next[connection.second].getGasVolume());
+            auto port = exhaustPipes[connection.first].connectGas(connection.area_m2, connection.dischargeCoefficient);
+            port.exchangeGas(timeStep, exhaustPipes[connection.second].getGasVolume());
         }
-        for (std::size_t i = 0; i < next.size(); ++i) {
+        for (std::size_t i = 0; i < exhaustPipes.size(); ++i) {
             const T rate =
-                (next[i].getGasVolume().mass_kg - exhaustPipes[i].getGasVolume().mass_kg) / timeStep;
+                (exhaustPipes[i].getGasVolume().mass_kg - exhaustPipes[i].getGasVolume().mass_kg) / timeStep;
             if (!std::isfinite(rate)) {
                 throw std::runtime_error("Net component gas flow is not representable");
             }
-            next[i].getGasVolume().massFlowRate_kg_s = rate;
+            exhaustPipes[i].getGasVolume().massFlowRate_kg_s = rate;
         }
-        exhaustPipes = next;
     }
 
     void evolveThermodynamics(T timeStep, bool spark = false) {
-        auto next = exhaustPipes;
-        for (auto& pipe : next) {
+        for (auto& pipe : exhaustPipes) {
             pipe.evolveInVolume(timeStep, spark);
         }
-        exhaustPipes = next;
     }
 
     void evolveState(T timeStep, bool spark = false) {
