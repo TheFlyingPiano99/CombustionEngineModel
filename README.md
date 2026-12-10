@@ -277,6 +277,20 @@ Ignition correlation: Douaud and Eyzat, *Four-Octane-Number Method for Predictin
 the Anti-Knock Behavior of Fuels and Engines*, SAE 780080 (1978),
 [doi:10.4271/780080](https://doi.org/10.4271/780080).
 
+## Engine sound
+
+`EngineAudioSynthesis` in [engine_audio_synthesis.hpp](src/engine_audio_synthesis.hpp) turns the exhaust
+pressure into sound. Collect one pressure sample (kPa) per simulation step and pass chunks with
+`synthesizeAudio(exhaustPressureBuffer, dt)`. The mean pressure is removed (20 Hz high-pass), the pulses are
+anti-alias filtered, resampled from the simulation rate to 48 kHz, scaled by `gain_per_kPa` and soft-clipped.
+Playback blocks while about `bufferLatency_s` of audio is queued, so a faster-than-real-time simulation is
+paced to real time; a slower one (e.g. an unoptimized Debug build) produces gaps. Use a Release build for
+smooth sound. `synthesizeSamples` returns the samples without playing them.
+
+The device backends are in [engine_audio_output.cpp](src/engine_audio_output.cpp): WinMM on Windows
+(MSVC and MinGW, linked to `winmm`) and ALSA on Linux (install `libasound2-dev` or `alsa-lib-devel`; CMake
+warns and builds a silent version without it). If no audio device can be opened, the simulation runs silently.
+
 ## Build and tests
 
 With a C++23 compiler and CMake 3.20 or newer:

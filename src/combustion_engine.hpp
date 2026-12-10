@@ -240,7 +240,9 @@ public:
 
     bool isClutchEngaged() const { return transmission && transmission->isConnected(); }
 
-    void setGearRatio(T gearRatio) { requireTransmission().setGearRatio(gearRatio); }
+    void setTransmissionGearRatio(T gearRatio) { transmission->setGearRatio(gearRatio); }
+
+    T getTransmissionGearRatio() const { return transmission->getGearRatio(); }
 
     // Load on the driveshaft; while the clutch is engaged it reaches the crankshaft through the gearing.
     void applyDriveshaftTorque_Nm(T torque_Nm) {
@@ -346,7 +348,7 @@ struct TwoStrokeEngineParameters {
     T magnetoMaxVoltage_V = T(20000);
     T magnetoCornerSpeed_rad_s = T(36);           // the 8 kV jump voltage is reached at ~150 rpm
     T magnetoPeakDragTorque_Nm = T(0.05);         // electromagnetic drag at the corner speed
-    T driveshaftInertia_kgm2 = T(0.02);
+    T driveshaftInertia_kgm2 = T(0.1);
     T driveshaftFrictionCoefficient_Nms = T(0.0005);
     T transmissionGearRatio = T(3);               // crankshaft speed / driveshaft speed
     T initialSpeed_rad_s = T(0);                // starter speed, ~2900 rpm

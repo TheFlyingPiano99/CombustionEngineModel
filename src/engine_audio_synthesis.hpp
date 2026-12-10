@@ -66,6 +66,12 @@ public:
         }
     }
 
+    ~EngineAudioSynthesis() {
+        if (output && !pendingBlock.empty()) {
+            output->write(pendingBlock.data(), pendingBlock.size());
+        }
+    }
+
     EngineAudioSynthesis(const EngineAudioSynthesis&) = delete;
     EngineAudioSynthesis& operator=(const EngineAudioSynthesis&) = delete;
 
