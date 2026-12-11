@@ -20,6 +20,7 @@ namespace {
     constexpr std::size_t oscilloscopeSamples = 5000;      // 50 ms of exhaust pressure
     constexpr double flowAveragingTime_s = 0.25;
     constexpr float displaySmoothingTime_s = 0.3f;         // damping of the pulsating pressure/temperature readouts
+    constexpr float initialVolume = 0.8f;                  // volume lever position
 
     using Engine = CombustionEngine<float>;
 
@@ -41,6 +42,9 @@ namespace {
         ~ExhaustAudioPump() { stop(); }
 
         bool isPlaybackAvailable() const { return audio.isPlaybackAvailable(); }
+
+        // Thread-safe; takes effect smoothly while the pump is playing.
+        void setVolume(float amplitude) { audio.setVolume(amplitude); }
 
         void start(Engine& engine) {
             stop();
@@ -119,10 +123,14 @@ namespace {
     }
 
     void applyControls(Engine& engine, const EngineControlInput& input, bool& starterEngaged) {
-        if (input.throttleChange != 0) {
+        if (input.throttlePosition) {
+            engine.setThrottle(*input.throttlePosition);
+        } else if (input.throttleChange != 0) {
             engine.setThrottle(std::clamp(engine.getThrottle() + input.throttleChange, 0.0f, 1.0f));
         }
-        if (input.mixtureChange != 0) {
+        if (input.mixturePosition) {
+            engine.setMixture(*input.mixturePosition);
+        } else if (input.mixtureChange != 0) {
             engine.setMixture(std::clamp(engine.getMixture() + input.mixtureChange, 0.0f, 1.0f));
         }
         // The electric starter turns the crankshaft while its key is held
@@ -147,6 +155,17 @@ namespace {
             engine.setClutchEngaged(!engine.isClutchEngaged());
         }
     }
+
+    // Volume lever and mute switch. The lever is mapped to amplitude squared, which sounds about evenly spaced.
+    void applyVolume(ExhaustAudioPump& audio, const EngineControlInput& input, float& volume, bool& muted) {
+        const float previous = volume;
+        if (input.volumePosition) {
+            volume = *input.volumePosition;
+        }
+        volume = std::clamp(volume + input.volumeChange, 0.0f, 1.0f);
+        muted = input.toggleMute ? !muted : muted && volume <= previous;   // turning the volume up unmutes
+        audio.setVolume(muted ? 0.0f : volume * volume);
+    }
 }
 
 int main() {
@@ -162,6 +181,9 @@ int main() {
         bool paused = false;
         bool failed = false;
         bool starterEngaged = false;
+        float volume = initialVolume;
+        bool muted = false;
+        audio.setVolume(volume * volume);
         double flowStartTime_s = 0;
         double flowStartMass_kg = 0;
         float carburettorFlow_kg_s = 0;
@@ -202,6 +224,7 @@ int main() {
             } catch (const std::exception& error) {
                 status = error.what();
             }
+            applyVolume(audio, input, volume, muted);
             if (!paused && !failed && !engine.isWorkThreadRunning()) {
                 status = stopEngine(engine);
                 failed = true;
@@ -241,6 +264,9 @@ int main() {
             data.cylinderHeadTemperature_K = headTemperature_K / V8Pipe::cylinderCount;
             data.throttle = engine.getThrottle();
             data.mixture = engine.getMixture();
+            data.volume = volume;
+            data.muted = muted;
+            data.audioAvailable = audio.isPlaybackAvailable();
             data.starterEngaged = starterEngaged;
             data.clutchEngaged = engine.isClutchEngaged();
             data.paused = paused;

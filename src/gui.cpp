@@ -1,31 +1,54 @@
 #include "gui.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <initializer_list>
 #include <stdexcept>
+#include <string>
+#include <vector>
 #include <raylib.h>
 
 namespace {
     constexpr double historyWindow_s = 30.0;
+    constexpr float margin = 12;
+    constexpr float headerHeight = 40;
+    constexpr float footerHeight = 40;
+    constexpr float leftColumnWidth = 380;
+    constexpr float gaugeColumnWidth = 290;
+    constexpr float switchPlateHeight = 116;
+    constexpr float lampRadius = 7;
+    constexpr float starterRadius = 13;
 
-    constexpr Color background{18, 20, 26, 255};
-    constexpr Color panel{32, 36, 46, 255};
-    constexpr Color grid{58, 64, 80, 255};
-    constexpr Color text{220, 224, 232, 255};
-    constexpr Color dimText{140, 148, 164, 255};
-    constexpr Color rpmColor{90, 200, 250, 255};
-    constexpr Color propColor{250, 210, 90, 255};
-    constexpr Color pressureColor{150, 230, 120, 255};
-    constexpr Color powerColor{250, 150, 70, 255};
-    constexpr Color fuelColor{200, 130, 250, 255};
-    constexpr Color exhaustColor{250, 90, 80, 255};
-    constexpr Color headColor{250, 180, 140, 255};
-    constexpr Color good{80, 210, 110, 255};
-    constexpr Color off{110, 40, 40, 255};
-    constexpr Color warning{250, 190, 60, 255};
+    // Instrument panel: crackle black paint, brass, radium-painted markings
+    constexpr Color panelColor{40, 41, 37, 255};
+    constexpr Color plateColor{55, 56, 50, 255};
+    constexpr Color plateHighlight{92, 93, 84, 255};
+    constexpr Color plateShadow{20, 20, 18, 255};
+    constexpr Color engraving{14, 14, 12, 255};
+    constexpr Color cream{236, 226, 190, 255};
+    constexpr Color dimCream{158, 150, 122, 255};
+    constexpr Color brass{184, 150, 84, 255};
+    constexpr Color brassLight{232, 204, 130, 255};
+    constexpr Color brassDark{100, 76, 36, 255};
+    constexpr Color dialFace{17, 17, 15, 255};
+    constexpr Color rivetColor{118, 116, 104, 255};
+    constexpr Color redLine{205, 45, 32, 255};
+    constexpr Color greenArc{70, 160, 80, 255};
+    constexpr Color propNeedle{235, 130, 50, 255};
+    constexpr Color lampGreen{90, 230, 100, 255};
+    constexpr Color lampAmber{255, 170, 40, 255};
+    constexpr Color lampRed{240, 60, 40, 255};
+    // CRT screens
+    constexpr Color crtBackground{6, 20, 12, 255};
+    constexpr Color crtGrid{30, 84, 48, 255};
+    constexpr Color phosphor{120, 255, 150, 255};
+    constexpr Color dimPhosphor{70, 170, 100, 255};
+    constexpr Color amberPhosphor{255, 180, 70, 255};
 
     bool windowOpen = false;
+    Texture2D crackleTexture{};
+    Texture2D grainTexture{};
 
     template<class... Args>
     const char* format(const char* pattern, Args... args) {
@@ -39,8 +62,8 @@ namespace {
         return std::abs(value) < 0.5f ? 0.0f : value;
     }
 
-    void drawPanel(Rectangle area) {
-        DrawRectangleRounded(area, 0.04f, 6, panel);
+    Vector2 add(Vector2 a, Vector2 b) {
+        return {a.x + b.x, a.y + b.y};
     }
 
     Vector2 onCircle(Vector2 center, float radius, float angle_deg) {
@@ -49,49 +72,307 @@ namespace {
     }
 
     // 270 degree dial from the bottom left (minimum) clockwise to the bottom right (maximum).
-    float dialAngle(float value, float maximum) {
-        return 135.0f + 270.0f * std::clamp(value / maximum, 0.0f, 1.0f);
+    float dialAngle(float value, float minimum, float maximum) {
+        return 135.0f + 270.0f * std::clamp((value - minimum) / (maximum - minimum), 0.0f, 1.0f);
     }
 
-    void drawTachometer(Vector2 center, float radius, float rpm, float propellerRpm) {
-        constexpr float maximum = 2500;
-        constexpr float redLine = 2000;
-        DrawCircleV(center, radius, panel);
-        DrawRing(center, radius - 10, radius - 4, dialAngle(0, maximum), dialAngle(redLine, maximum), 64, grid);
-        DrawRing(center, radius - 10, radius - 4, dialAngle(redLine, maximum), dialAngle(maximum, maximum), 32,
-                 exhaustColor);
-        for (int tick = 0; tick <= 25; ++tick) {
-            const float angle = dialAngle(float(tick) * 100, maximum);
-            const bool major = tick % 5 == 0;
-            DrawLineEx(onCircle(center, radius - (major ? 26.0f : 18.0f), angle), onCircle(center, radius - 10, angle),
-                       major ? 3.0f : 1.5f, text);
-            if (major) {
-                const char* label = format("%d", tick / 5 * 5);
-                const Vector2 position = onCircle(center, radius - 44, angle);
-                DrawText(label, int(position.x) - MeasureText(label, 18) / 2, int(position.y) - 9, 18, text);
+    // Smallest 1, 2, 2.5, 4, 5, 8 x 10^n not below the value: round chart ranges.
+    float niceCeiling(float value) {
+        const float magnitude = std::pow(10.0f, std::floor(std::log10(value)));
+        for (float step : {1.0f, 2.0f, 2.5f, 4.0f, 5.0f, 8.0f}) {
+            if (value <= step * magnitude) {
+                return step * magnitude;
             }
         }
-        DrawText("x100 RPM", int(center.x) - MeasureText("x100 RPM", 14) / 2, int(center.y + radius * 0.35f), 14,
-                 dimText);
-        const char* value = format("%.0f", wholeForDisplay(rpm));
-        DrawText(value, int(center.x) - MeasureText(value, 28) / 2, int(center.y + radius * 0.55f), 28, rpmColor);
-        DrawLineEx(center, onCircle(center, radius - 30, dialAngle(propellerRpm, maximum)), 2.0f, propColor);
-        DrawLineEx(center, onCircle(center, radius - 22, dialAngle(rpm, maximum)), 4.0f, rpmColor);
-        DrawCircleV(center, 8, text);
+        return 10 * magnitude;
     }
 
-    void drawBar(float x, float y, float width, const char* label, float fraction, Color color) {
-        DrawText(label, int(x), int(y), 18, text);
-        const Rectangle bar{x + 90, y, width - 150, 18};
-        DrawRectangleRec(bar, grid);
-        DrawRectangleRec({bar.x, bar.y, bar.width * std::clamp(fraction, 0.0f, 1.0f), bar.height}, color);
-        DrawText(format("%3.0f %%", fraction * 100), int(bar.x + bar.width + 10), int(y), 18, text);
+    // ---- Lettering: the built-in pixel font at its native size (10) or doubled (20) stays crisp ----
+
+    enum class Align { left, center, right };
+
+    float textWidth(const char* text, float size) {
+        return MeasureTextEx(GetFontDefault(), text, size, size / 10).x;
     }
 
-    void drawIndicator(float x, float y, const char* label, bool active, Color activeColor) {
-        const int width = MeasureText(label, 16) + 16;
-        DrawRectangleRounded({x, y, float(width), 24}, 0.3f, 4, active ? activeColor : grid);
-        DrawText(label, int(x) + 8, int(y) + 4, 16, active ? background : dimText);
+    void drawText(const char* text, float x, float y, float size, Color color, Align align = Align::left) {
+        const float width = textWidth(text, size);
+        if (align == Align::center) {
+            x -= width / 2;
+        } else if (align == Align::right) {
+            x -= width;
+        }
+        DrawTextEx(GetFontDefault(), text, {std::round(x), std::round(y)}, size, size / 10, color);
+    }
+
+    // Letters cut into the paint: a dark lower-right edge under the fill.
+    void drawEngraved(const char* text, float x, float y, float size, Color color, Align align = Align::left) {
+        drawText(text, x + 1, y + 1, size, engraving, align);
+        drawText(text, x, y, size, color, align);
+    }
+
+    // Letters stamped into brass: dark with a bright lower edge.
+    void drawStamped(const char* text, float x, float y, float size, Align align = Align::left) {
+        drawText(text, x, y + 1, size, brassLight, align);
+        drawText(text, x, y, size, engraving, align);
+    }
+
+    // ---- Panel hardware ----
+
+    void drawTiled(const Texture2D& texture, Rectangle area, float alpha) {
+        DrawTexturePro(texture, {area.x, area.y, area.width, area.height}, area, {0, 0}, 0, Fade(WHITE, alpha));
+    }
+
+    void drawScrew(Vector2 position, float radius) {
+        DrawCircleV(add(position, {1, 1}), radius, plateShadow);
+        DrawCircleV(position, radius, rivetColor);
+        DrawLineEx(onCircle(position, radius * 0.8f, 225), onCircle(position, radius * 0.8f, 45), 1.5f, plateShadow);
+        DrawCircleV(add(position, {-radius * 0.35f, -radius * 0.35f}), radius * 0.3f, Fade(WHITE, 0.35f));
+    }
+
+    void drawPlate(Rectangle area) {
+        DrawRectangleRec({area.x + 3, area.y + 4, area.width, area.height}, Fade(BLACK, 0.35f));
+        DrawRectangleRec(area, plateColor);
+        drawTiled(crackleTexture, area, 0.10f);
+        drawTiled(grainTexture, area, 0.04f);
+        DrawRectangleRec({area.x, area.y, area.width, 2}, plateHighlight);
+        DrawRectangleRec({area.x, area.y, 2, area.height}, plateHighlight);
+        DrawRectangleRec({area.x, area.y + area.height - 2, area.width, 2}, plateShadow);
+        DrawRectangleRec({area.x + area.width - 2, area.y, 2, area.height}, plateShadow);
+        constexpr float inset = 8;
+        for (const Vector2 corner : {Vector2{area.x + inset, area.y + inset},
+                                     Vector2{area.x + area.width - inset, area.y + inset},
+                                     Vector2{area.x + inset, area.y + area.height - inset},
+                                     Vector2{area.x + area.width - inset, area.y + area.height - inset}}) {
+            drawScrew(corner, 3.5f);
+        }
+    }
+
+    // Jewel indicator lamp in a brass holder; lit lamps glow.
+    void drawLamp(Vector2 position, float radius, Color color, bool on) {
+        DrawCircleV(position, radius + 3, brassDark);
+        DrawCircleV(position, radius + 2, brass);
+        if (on) {
+            DrawCircleV(position, radius * 2.6f, Fade(color, 0.10f));
+            DrawCircleV(position, radius * 1.7f, Fade(color, 0.18f));
+            DrawCircleV(position, radius, color);
+        } else {
+            DrawCircleV(position, radius, ColorBrightness(color, -0.72f));
+        }
+        DrawCircleV(add(position, {-radius * 0.35f, -radius * 0.35f}), radius * 0.3f, Fade(WHITE, on ? 0.7f : 0.2f));
+    }
+
+    // Bat-handle toggle switch: up is on.
+    void drawToggle(Vector2 base, bool on) {
+        DrawCircleV(add(base, {1, 2}), 9, Fade(BLACK, 0.5f));
+        DrawPoly(base, 6, 9, 0, {150, 148, 136, 255});
+        DrawCircleV(base, 6, {84, 82, 74, 255});
+        const Vector2 tip{base.x, base.y + (on ? -16.0f : 16.0f)};
+        DrawLineEx(add(base, {2, 2}), add(tip, {2, 2}), 5, Fade(BLACK, 0.45f));
+        DrawLineEx(base, tip, 5, {200, 200, 190, 255});
+        DrawCircleV(tip, 4.5f, {226, 226, 216, 255});
+        DrawCircleV(add(tip, {-1.5f, -1.5f}), 1.5f, WHITE);
+    }
+
+    // Red push button inside a brass guard ring; sinks while pressed.
+    void drawStarterButton(Vector2 center, bool pressed) {
+        DrawCircleV(add(center, {2, 3}), starterRadius + 5, Fade(BLACK, 0.45f));
+        DrawCircleV(center, starterRadius + 5, brassDark);
+        DrawCircleV(center, starterRadius + 3, brass);
+        DrawCircleV(center, starterRadius + 1, engraving);
+        const float radius = pressed ? starterRadius - 2 : starterRadius;
+        DrawCircleV(center, radius, pressed ? Color{130, 28, 20, 255} : Color{190, 40, 30, 255});
+        DrawCircleV(add(center, {-radius * 0.3f, -radius * 0.3f}), radius * 0.35f, Fade(WHITE, pressed ? 0.1f : 0.3f));
+    }
+
+    // ---- Round instruments ----
+
+    struct Dial {
+        float minimum;
+        float maximum;
+        float majorStep;
+        int minorDivisions;
+        float labelDivisor = 1;
+        float greenFrom = 0;    // green (normal) arc; none when greenTo <= greenFrom
+        float greenTo = 0;
+        float redFrom = 0;      // red arc up to the maximum; none when redFrom <= minimum
+    };
+
+    void drawBezel(Vector2 center, float radius) {
+        DrawCircleV(add(center, {3, 5}), radius + 9, Fade(BLACK, 0.45f));
+        DrawCircleV(center, radius + 9, brassDark);
+        DrawCircleV(center, radius + 7, brass);
+        DrawRing(center, radius + 2, radius + 7, 190, 300, 24, brassLight);
+        DrawRing(center, radius + 2, radius + 7, 10, 120, 24, Fade(brassDark, 0.8f));
+        DrawCircleV(center, radius + 2, engraving);
+        DrawCircleV(center, radius, dialFace);
+    }
+
+    void drawGlass(Vector2 center, float radius) {
+        DrawCircleSector(center, radius, 195, 255, 24, Fade(WHITE, 0.05f));
+        DrawRing(center, radius * 0.84f, radius * 0.88f, 200, 250, 16, Fade(WHITE, 0.10f));
+    }
+
+    void drawDial(Vector2 center, float radius, const Dial& dial, float labelSize) {
+        const auto angle = [&](float value) { return dialAngle(value, dial.minimum, dial.maximum); };
+        if (dial.greenTo > dial.greenFrom) {
+            DrawRing(center, radius - 8, radius - 3, angle(dial.greenFrom), angle(dial.greenTo), 32, greenArc);
+        }
+        if (dial.redFrom > dial.minimum) {
+            DrawRing(center, radius - 8, radius - 3, angle(dial.redFrom), angle(dial.maximum), 16, redLine);
+        }
+        const int count = int(std::lround((dial.maximum - dial.minimum) / dial.majorStep)) * dial.minorDivisions;
+        for (int tick = 0; tick <= count; ++tick) {
+            const float value = dial.minimum + dial.majorStep * float(tick) / float(dial.minorDivisions);
+            const bool major = tick % dial.minorDivisions == 0;
+            const float a = angle(value);
+            DrawLineEx(onCircle(center, radius - 3 - radius * (major ? 0.2f : 0.1f), a), onCircle(center, radius - 3, a),
+                       major ? 2.5f : 1.2f, cream);
+            if (major) {
+                const Vector2 position = onCircle(center, radius * 0.63f, a);
+                drawText(format("%.0f", value / dial.labelDivisor), position.x, position.y - labelSize / 2, labelSize,
+                         cream, Align::center);
+            }
+        }
+    }
+
+    void drawNeedle(Vector2 center, float length, float angle_deg, float width, Color color) {
+        const Vector2 tip = onCircle(center, length, angle_deg);
+        const Vector2 tail = onCircle(center, length * 0.22f, angle_deg + 180);
+        DrawLineEx(add(tail, {2, 3}), add(tip, {2, 3}), width, Fade(BLACK, 0.5f));
+        DrawLineEx(tail, tip, width, color);
+    }
+
+    void drawHub(Vector2 center, float radius) {
+        DrawCircleV(center, radius, brass);
+        DrawCircleV(center, radius * 0.5f, brassDark);
+    }
+
+    // Small value window (black, framed) like the counters set into old instrument faces.
+    void drawReadoutWindow(Vector2 center, const char* text, float size, Color color) {
+        const float width = textWidth(text, size) + size * 0.8f;
+        const float height = size + 6;
+        const Rectangle box{center.x - width / 2, center.y - height / 2, width, height};
+        DrawRectangleRec({box.x - 1, box.y - 1, box.width + 2, box.height + 2}, brassDark);
+        DrawRectangleRec(box, {6, 6, 5, 255});
+        drawText(text, center.x, box.y + 3, size, color, Align::center);
+    }
+
+    void drawGauge(Vector2 center, float radius, const char* title, const char* unit, const Dial& dial, float needle,
+                   const std::string& value) {
+        drawBezel(center, radius);
+        drawDial(center, radius, dial, 10);
+        drawText(unit, center.x, center.y - radius * 0.36f - 5, 10, dimCream, Align::center);
+        drawEngraved(title, center.x, center.y + radius + 16, 20, cream, Align::center);   // name plate below the bezel
+        drawReadoutWindow({center.x, center.y + radius * 0.6f}, value.c_str(), 10, cream);
+        drawNeedle(center, radius * 0.8f, dialAngle(needle, dial.minimum, dial.maximum), 3, cream);
+        drawHub(center, radius * 0.1f);
+        drawGlass(center, radius);
+    }
+
+    void drawTachometer(Vector2 center, float radius, float crankRpm, float propRpm, float crankNeedle,
+                        float propNeedleValue) {
+        const Dial dial{.minimum = 0, .maximum = 2500, .majorStep = 500, .minorDivisions = 5, .labelDivisor = 100,
+                        .greenFrom = 900, .greenTo = 1700, .redFrom = 2000};
+        drawBezel(center, radius);
+        drawDial(center, radius, dial, 20);
+        drawText("R.P.M. x100", center.x, center.y - radius * 0.36f, 10, cream, Align::center);
+        drawText("ENGINE", center.x - 6, center.y + radius * 0.2f, 10, cream, Align::right);
+        drawText("PROP", center.x + 6, center.y + radius * 0.2f, 10, propNeedle, Align::left);
+        drawReadoutWindow({center.x, center.y + radius * 0.48f}, format("%4.0f", wholeForDisplay(crankRpm)), 20, cream);
+        drawText(format("PROP %4.0f", wholeForDisplay(propRpm)), center.x, center.y + radius * 0.64f, 10, propNeedle,
+                 Align::center);
+        drawNeedle(center, radius * 0.66f, dialAngle(propNeedleValue, dial.minimum, dial.maximum), 3, propNeedle);
+        drawNeedle(center, radius * 0.84f, dialAngle(crankNeedle, dial.minimum, dial.maximum), 4, cream);
+        drawHub(center, radius * 0.08f);
+        drawGlass(center, radius);
+    }
+
+    // ---- Lever quadrant ----
+
+    void drawLever(Rectangle slot, float value, Color knobColor, const char* title, const char* topLabel,
+                   const char* bottomLabel, const std::string& readout) {
+        const float cx = slot.x + slot.width / 2;
+        const float bottom = slot.y + slot.height;
+        drawEngraved(title, cx, slot.y - 44, 20, cream, Align::center);
+        drawEngraved(topLabel, cx, slot.y - 18, 10, dimCream, Align::center);
+        drawEngraved(bottomLabel, cx, bottom + 8, 10, dimCream, Align::center);
+        for (int tick = 0; tick <= 10; ++tick) {
+            const float y = slot.y + slot.height * float(tick) / 10;
+            const float length = tick % 5 == 0 ? 10.0f : 5.0f;
+            DrawLineEx({cx - 12 - length, y}, {cx - 12, y}, 1.5f, dimCream);
+            DrawLineEx({cx + 12, y}, {cx + 12 + length, y}, 1.5f, dimCream);
+        }
+        DrawRectangleRounded(slot, 1.0f, 6, engraving);
+        DrawRectangleRounded({slot.x + 2, slot.y + 2, slot.width - 4, slot.height - 4}, 1.0f, 6, {4, 4, 3, 255});
+
+        const float y = slot.y + slot.height * (1 - std::clamp(value, 0.0f, 1.0f));
+        const Rectangle knob{cx - 26, y - 11, 52, 22};
+        DrawRectangleRounded({knob.x + 3, knob.y + 4, knob.width, knob.height}, 0.5f, 6, Fade(BLACK, 0.5f));
+        DrawRectangleRounded(knob, 0.5f, 6, knobColor);
+        DrawRectangleRounded({knob.x + 2, knob.y + 1, knob.width - 4, 8}, 0.5f, 6, Fade(WHITE, 0.16f));
+        for (int grip = -1; grip <= 1; ++grip) {
+            DrawLineEx({cx + float(grip) * 9, knob.y + 6}, {cx + float(grip) * 9, knob.y + knob.height - 5}, 2,
+                       Fade(BLACK, 0.4f));
+        }
+        drawReadoutWindow({cx, bottom + 36}, readout.c_str(), 20, cream);
+    }
+
+    // ---- CRT screens ----
+
+    // Draws the bezel and the dark screen; returns the screen area.
+    Rectangle drawCrtBezel(Rectangle area) {
+        DrawRectangleRounded({area.x + 3, area.y + 4, area.width, area.height}, 0.12f, 8, Fade(BLACK, 0.4f));
+        DrawRectangleRounded(area, 0.12f, 8, {24, 24, 22, 255});
+        DrawRectangleRounded({area.x + 2, area.y + 2, area.width - 4, area.height - 4}, 0.12f, 8, {44, 44, 40, 255});
+        const Rectangle screen{area.x + 8, area.y + 8, area.width - 16, area.height - 16};
+        DrawRectangleRounded({screen.x - 2, screen.y - 2, screen.width + 4, screen.height + 4}, 0.08f, 8, engraving);
+        DrawRectangleRounded(screen, 0.08f, 8, crtBackground);
+        DrawEllipse(int(screen.x + screen.width / 2), int(screen.y + screen.height / 2), screen.width * 0.45f,
+                    screen.height * 0.45f, Fade(phosphor, 0.025f));
+        return screen;
+    }
+
+    // Scanlines, darkened edges and a reflection on the glass.
+    void drawCrtGlass(Rectangle screen) {
+        for (float y = screen.y + 1; y < screen.y + screen.height; y += 3) {
+            DrawRectangleRec({screen.x, y, screen.width, 1}, Fade(BLACK, 0.28f));
+        }
+        const int x = int(screen.x);
+        const int top = int(screen.y);
+        const int width = int(screen.width);
+        const int height = int(screen.height);
+        constexpr int edge = 12;
+        DrawRectangleGradientH(x, top, edge, height, Fade(BLACK, 0.5f), Fade(BLACK, 0));
+        DrawRectangleGradientH(x + width - edge, top, edge, height, Fade(BLACK, 0), Fade(BLACK, 0.5f));
+        DrawRectangleGradientV(x, top, width, edge, Fade(BLACK, 0.4f), Fade(BLACK, 0));
+        DrawRectangleGradientV(x, top + height - edge, width, edge, Fade(BLACK, 0), Fade(BLACK, 0.4f));
+        DrawRectangleGradientV(x, top, width, int(screen.height * 0.4f), Fade(WHITE, 0.05f), Fade(WHITE, 0));
+    }
+
+    void drawDashedLine(Vector2 from, Vector2 to, Color color) {
+        const float length = std::hypot(to.x - from.x, to.y - from.y);
+        if (length <= 0) {
+            return;
+        }
+        const Vector2 direction{(to.x - from.x) / length, (to.y - from.y) / length};
+        for (float s = 0; s < length; s += 7) {
+            const float e = std::min(length, s + 3);
+            DrawLineEx({from.x + direction.x * s, from.y + direction.y * s},
+                       {from.x + direction.x * e, from.y + direction.y * e}, 1, color);
+        }
+    }
+
+    // Phosphor trace with a soft glow, blended additively like light on the screen.
+    void drawTrace(const std::vector<Vector2>& points, Color color) {
+        if (points.size() < 2) {
+            return;
+        }
+        BeginBlendMode(BLEND_ADDITIVE);
+        DrawSplineLinear(points.data(), int(points.size()), 6, Fade(color, 0.10f));
+        DrawSplineLinear(points.data(), int(points.size()), 3, Fade(color, 0.22f));
+        DrawSplineLinear(points.data(), int(points.size()), 1.5f, color);
+        EndBlendMode();
     }
 
     struct Series {
@@ -100,75 +381,208 @@ namespace {
         const char* label;
     };
 
-    // Strip chart of the last historyWindow_s; the vertical range grows to fit the data.
+    // CRT strip chart of the last historyWindow_s; the vertical range grows to fit the data.
     void drawChart(Rectangle area, const char* title, double now_s, float minimum, float defaultMaximum,
                    std::initializer_list<const Series*> series) {
-        drawPanel(area);
-        const Rectangle plot{area.x + 56, area.y + 26, area.width - 70, area.height - 36};
-        float maximum = defaultMaximum;
+        const Rectangle screen = drawCrtBezel(area);
+        const Rectangle plot{screen.x + 42, screen.y + 24, screen.width - 52, screen.height - 32};
+        float peak = defaultMaximum;
         for (const auto* s : series) {
             for (const auto& point : s->values) {
-                maximum = std::max(maximum, point.y * 1.1f);
+                if (std::isfinite(point.y)) {
+                    peak = std::max(peak, point.y * 1.05f);
+                }
             }
         }
-        DrawText(title, int(area.x) + 10, int(area.y) + 6, 16, text);
-        float labelX = area.x + 20 + float(MeasureText(title, 16));
+        const float maximum = peak > defaultMaximum ? minimum + niceCeiling(peak - minimum) : defaultMaximum;
+
+        drawText(title, screen.x + 8, screen.y + 5, 10, phosphor);
+        float labelX = screen.x + 18 + textWidth(title, 10);
         for (const auto* s : series) {
-            DrawText(s->label, int(labelX), int(area.y) + 6, 16, s->color);
-            labelX += float(MeasureText(s->label, 16)) + 14;
+            DrawRectangleRec({labelX, screen.y + 9, 10, 2}, s->color);
+            drawText(s->label, labelX + 14, screen.y + 5, 10, s->color);
+            labelX += textWidth(s->label, 10) + 28;
         }
         for (int line = 0; line <= 4; ++line) {
             const float y = plot.y + plot.height * float(line) / 4;
-            DrawLineEx({plot.x, y}, {plot.x + plot.width, y}, 1, grid);
-            DrawText(format("%.0f", maximum - (maximum - minimum) * float(line) / 4), int(area.x) + 6, int(y) - 6, 12,
-                     dimText);
+            drawDashedLine({plot.x, y}, {plot.x + plot.width, y}, crtGrid);
+            drawText(format("%.4g", std::round(maximum - (maximum - minimum) * float(line) / 4)), plot.x - 6, y - 5, 10,
+                     dimPhosphor, Align::right);
         }
         const double start_s = now_s - historyWindow_s;
         for (double t = std::ceil(start_s / 5) * 5; t <= now_s; t += 5) {
             const float x = plot.x + plot.width * float((t - start_s) / historyWindow_s);
-            DrawLineEx({x, plot.y}, {x, plot.y + plot.height}, 1, grid);
+            drawDashedLine({x, plot.y}, {x, plot.y + plot.height}, crtGrid);
         }
         std::vector<Vector2> points;
         for (const auto* s : series) {
             points.clear();
             for (const auto& value : s->values) {
+                if (!std::isfinite(value.y)) {
+                    continue;
+                }
                 const float fx = value.x / float(historyWindow_s);
                 const float fy = std::clamp((value.y - minimum) / (maximum - minimum), 0.0f, 1.0f);
                 points.push_back({plot.x + plot.width * fx, plot.y + plot.height * (1 - fy)});
             }
-            if (points.size() >= 2) {
-                DrawLineStrip(points.data(), int(points.size()), s->color);
-            }
+            drawTrace(points, s->color);
         }
+        drawCrtGlass(screen);
     }
 
     // Min/max envelope per pixel column, so every pressure pulse stays visible at any zoom.
     void drawOscilloscope(Rectangle area, const std::vector<float>& wave, double samplePeriod_s) {
-        drawPanel(area);
+        const Rectangle screen = drawCrtBezel(area);
         const double window_ms = double(wave.size()) * samplePeriod_s * 1000;
-        DrawText(format("Exhaust pressure, last %.0f ms (what you hear)", window_ms), int(area.x) + 10,
-                 int(area.y) + 6, 16, text);
-        const Rectangle plot{area.x + 56, area.y + 26, area.width - 70, area.height - 36};
-        DrawRectangleLinesEx(plot, 1, grid);
-        if (wave.size() < 2) {
-            return;
+        drawText(format("EXHAUST PRESSURE - LAST %.0f MS - WHAT YOU HEAR", window_ms), screen.x + 8, screen.y + 5, 10,
+                 phosphor);
+        const Rectangle plot{screen.x + 42, screen.y + 24, screen.width - 52, screen.height - 32};
+        for (int line = 0; line <= 4; ++line) {
+            const float y = plot.y + plot.height * float(line) / 4;
+            drawDashedLine({plot.x, y}, {plot.x + plot.width, y}, crtGrid);
         }
-        const auto [low, high] = std::minmax_element(wave.begin(), wave.end());
-        const float span = std::max(*high - *low, 0.5f);
-        const float bottom = *low - span * 0.05f;
-        const float range = span * 1.1f;
-        DrawText(format("%.1f", bottom + range), int(area.x) + 6, int(plot.y) - 6, 12, dimText);
-        DrawText(format("%.1f", bottom), int(area.x) + 6, int(plot.y + plot.height) - 6, 12, dimText);
-        DrawText("kPa", int(area.x) + 6, int(plot.y + plot.height / 2) - 6, 12, dimText);
-        const int columns = std::max(1, int(plot.width));
-        for (int column = 0; column < columns; ++column) {
-            const std::size_t first = wave.size() * std::size_t(column) / std::size_t(columns);
-            const std::size_t last = std::max(first + 1, wave.size() * std::size_t(column + 1) / std::size_t(columns));
-            const auto [minimum, maximum] = std::minmax_element(wave.begin() + first,
-                                                                wave.begin() + std::min(last, wave.size()));
-            const float yLow = plot.y + plot.height * (1 - (*minimum - bottom) / range);
-            const float yHigh = plot.y + plot.height * (1 - (*maximum - bottom) / range);
-            DrawLineEx({plot.x + float(column), yLow}, {plot.x + float(column), yHigh - 1}, 1, pressureColor);
+        for (int line = 0; line <= 10; ++line) {
+            const float x = plot.x + plot.width * float(line) / 10;
+            drawDashedLine({x, plot.y}, {x, plot.y + plot.height}, crtGrid);
+        }
+        if (wave.size() >= 2) {
+            const auto [low, high] = std::minmax_element(wave.begin(), wave.end());
+            const float span = std::max(*high - *low, 0.5f);
+            const float bottom = *low - span * 0.05f;
+            const float range = span * 1.1f;
+            drawText(format("%.1f", bottom + range), plot.x - 6, plot.y - 5, 10, dimPhosphor, Align::right);
+            drawText("KPA", plot.x - 6, plot.y + plot.height / 2 - 5, 10, dimPhosphor, Align::right);
+            drawText(format("%.1f", bottom), plot.x - 6, plot.y + plot.height - 5, 10, dimPhosphor, Align::right);
+            const int columns = std::max(1, int(plot.width));
+            BeginBlendMode(BLEND_ADDITIVE);
+            for (int column = 0; column < columns; ++column) {
+                const std::size_t first = wave.size() * std::size_t(column) / std::size_t(columns);
+                const std::size_t last =
+                    std::max(first + 1, wave.size() * std::size_t(column + 1) / std::size_t(columns));
+                const auto [minimum, maximum] =
+                    std::minmax_element(wave.begin() + first, wave.begin() + std::min(last, wave.size()));
+                const float yLow = plot.y + plot.height * (1 - (*minimum - bottom) / range);
+                const float yHigh = plot.y + plot.height * (1 - (*maximum - bottom) / range);
+                const float x = plot.x + float(column);
+                DrawLineEx({x, yLow + 2}, {x, yHigh - 3}, 3, Fade(phosphor, 0.12f));
+                DrawLineEx({x, yLow}, {x, yHigh - 1}, 1, phosphor);
+            }
+            EndBlendMode();
+        }
+        drawCrtGlass(screen);
+    }
+
+    // ---- Header and footer ----
+
+    // Mechanical drum counter: the last (tenths) drum is painted the other way round.
+    void drawCounter(float right, float centerY, double time_s) {
+        constexpr int drums = 7;
+        constexpr float cellWidth = 16;
+        constexpr float cellHeight = 24;
+        const long long tenths = std::llround(std::max(0.0, time_s) * 10) % 10'000'000;
+        char digits[16];
+        std::snprintf(digits, sizeof(digits), "%07lld", tenths);
+        drawEngraved("SEC", right, centerY - 5, 10, dimCream, Align::right);
+        const float x = right - textWidth("SEC", 10) - 10 - drums * cellWidth;
+        const float y = centerY - cellHeight / 2;
+        DrawRectangleRec({x - 3, y - 3, drums * cellWidth + 6, cellHeight + 6}, brassDark);
+        for (int drum = 0; drum < drums; ++drum) {
+            const bool fraction = drum == drums - 1;
+            const Rectangle cell{x + float(drum) * cellWidth + 1, y, cellWidth - 2, cellHeight};
+            DrawRectangleRec(cell, fraction ? cream : Color{12, 12, 11, 255});
+            const char digit[2] = {digits[drum], 0};
+            drawText(digit, cell.x + cell.width / 2, cell.y + 2, 20, fraction ? engraving : cream, Align::center);
+            DrawRectangleGradientV(int(cell.x), int(cell.y), int(cell.width), int(cellHeight / 2), Fade(BLACK, 0.55f),
+                                   Fade(BLACK, 0));
+            DrawRectangleGradientV(int(cell.x), int(cell.y + cellHeight / 2), int(cell.width), int(cellHeight / 2),
+                                   Fade(BLACK, 0), Fade(BLACK, 0.55f));
+        }
+        drawEngraved("SIM TIME", x - 10, centerY - 5, 10, dimCream, Align::right);
+    }
+
+    // Text at size 20 when it fits, otherwise at the native size 10.
+    void drawFitted(const char* text, float x, float y, float maximumWidth, Color color, Align align) {
+        const float size = textWidth(text, 20) <= maximumWidth ? 20.0f : 10.0f;
+        drawText(text, x, y - size / 2, size, color, align);
+    }
+
+    // ---- Layout, shared by drawing and mouse input ----
+
+    struct Layout {
+        Rectangle header;
+        Rectangle footer;
+        Rectangle tachPlate;
+        Rectangle quadrantPlate;
+        Rectangle switchPlate;
+        Rectangle gaugePlate;
+        Rectangle chartPlate;
+        std::array<Rectangle, 3> leverSlots;   // throttle, mixture, volume
+        Vector2 muteLamp;
+        std::vector<Vector2> magnetoSwitches;
+        float magnetoSwitchWidth;
+        Vector2 starterButton;
+        Vector2 clutchLamp;
+        Vector2 pauseLamp;
+    };
+
+    Layout computeLayout(std::size_t magnetoCount) {
+        const float width = float(GetScreenWidth());
+        const float height = float(GetScreenHeight());
+        Layout layout;
+        layout.header = {margin, margin, width - 2 * margin, headerHeight};
+        layout.footer = {margin, height - margin - footerHeight, width - 2 * margin, footerHeight};
+        const float top = layout.header.y + headerHeight + margin;
+        const float bodyHeight = layout.footer.y - margin - top;
+        const float tachHeight = std::min(300.0f, bodyHeight * 0.42f);
+        layout.tachPlate = {margin, top, leftColumnWidth, tachHeight};
+        layout.switchPlate = {margin, top + bodyHeight - switchPlateHeight, leftColumnWidth, switchPlateHeight};
+        const float quadrantTop = top + tachHeight + margin;
+        layout.quadrantPlate = {margin, quadrantTop, leftColumnWidth, layout.switchPlate.y - margin - quadrantTop};
+        layout.gaugePlate = {2 * margin + leftColumnWidth, top, gaugeColumnWidth, bodyHeight};
+        const float chartX = layout.gaugePlate.x + gaugeColumnWidth + margin;
+        layout.chartPlate = {chartX, top, width - margin - chartX, bodyHeight};
+
+        const Rectangle& quadrant = layout.quadrantPlate;
+        for (std::size_t lever = 0; lever < layout.leverSlots.size(); ++lever) {
+            const float cx = quadrant.x + quadrant.width * float(1 + 2 * lever) / 6;
+            layout.leverSlots[lever] = {cx - 6, quadrant.y + 58, 12, std::max(30.0f, quadrant.height - 58 - 62)};
+        }
+        const Rectangle& volumeSlot = layout.leverSlots[2];
+        layout.muteLamp = {volumeSlot.x + 52, volumeSlot.y + volumeSlot.height - 4};
+
+        const Rectangle& switches = layout.switchPlate;
+        const float switchLeft = switches.x + 50;
+        const float switchRight = switches.x + switches.width - 14;
+        layout.magnetoSwitchWidth = (switchRight - switchLeft) / float(std::max<std::size_t>(magnetoCount, 1));
+        for (std::size_t magneto = 0; magneto < magnetoCount; ++magneto) {
+            layout.magnetoSwitches.push_back(
+                {switchLeft + layout.magnetoSwitchWidth * (float(magneto) + 0.5f), switches.y + 44});
+        }
+        const float bottomRow = switches.y + switches.height - 24;
+        layout.starterButton = {switches.x + 34, bottomRow};
+        layout.clutchLamp = {switches.x + 180, bottomRow};
+        layout.pauseLamp = {switches.x + 290, bottomRow};
+        return layout;
+    }
+
+    Rectangle leverHitArea(const Rectangle& slot) {
+        return {slot.x - 30, slot.y - 14, slot.width + 60, slot.height + 28};
+    }
+
+    Rectangle magnetoHitArea(const Layout& layout, std::size_t magneto) {
+        const Vector2 base = layout.magnetoSwitches[magneto];
+        return {base.x - layout.magnetoSwitchWidth / 2, base.y - 22, layout.magnetoSwitchWidth, 44};
+    }
+
+    void loadTextures() {
+        Image crackle = GenImageCellular(256, 256, 12);
+        crackleTexture = LoadTextureFromImage(crackle);
+        UnloadImage(crackle);
+        Image grain = GenImageWhiteNoise(256, 256, 0.5f);
+        grainTexture = LoadTextureFromImage(grain);
+        UnloadImage(grain);
+        for (const auto& texture : {crackleTexture, grainTexture}) {
+            SetTextureWrap(texture, TEXTURE_WRAP_REPEAT);
         }
     }
 }
@@ -183,12 +597,15 @@ GUI::GUI(int width, int height, const char* title) {
     if (!IsWindowReady()) {
         throw std::runtime_error("Could not open the GUI window");
     }
-    SetWindowMinSize(1000, 700);
+    SetWindowMinSize(1100, 720);
     SetTargetFPS(60);
+    loadTextures();
     windowOpen = true;
 }
 
 GUI::~GUI() {
+    UnloadTexture(crackleTexture);
+    UnloadTexture(grainTexture);
     CloseWindow();
     windowOpen = false;
 }
@@ -197,12 +614,13 @@ bool GUI::isOpen() const {
     return !WindowShouldClose();
 }
 
-EngineControlInput GUI::readInput(std::size_t magnetoCount) const {
+EngineControlInput GUI::readInput(std::size_t magnetoCount) {
     EngineControlInput input;
     const float frameTime_s = std::min(GetFrameTime(), 0.1f);
     const bool fine = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
     const float throttleRate = fine ? 0.1f : 0.5f;     // per second while the key is held
     const float mixtureRate = fine ? 0.05f : 0.25f;
+    constexpr float volumeStep = 0.05f;                // per key press (repeats while held)
     if (IsKeyDown(KEY_UP)) {
         input.throttleChange += throttleRate * frameTime_s;
     }
@@ -221,6 +639,15 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) const {
     if (IsKeyDown(KEY_LEFT)) {
         input.mixtureChange -= mixtureRate * frameTime_s;
     }
+    // Typed characters follow the keyboard layout, so + and - work wherever they are (and on the keypad).
+    for (int character = GetCharPressed(); character != 0; character = GetCharPressed()) {
+        if (character == '+' || character == '=') {
+            input.volumeChange += volumeStep;
+        } else if (character == '-' || character == '_') {
+            input.volumeChange -= volumeStep;
+        }
+    }
+    input.toggleMute = IsKeyPressed(KEY_V);
     input.starterHeld = IsKeyDown(KEY_S);
     for (std::size_t magneto = 0; magneto < std::min<std::size_t>(magnetoCount, 9); ++magneto) {
         if (IsKeyPressed(KeyboardKey(KEY_ONE + int(magneto)))) {
@@ -231,6 +658,46 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) const {
     input.toggleClutch = IsKeyPressed(KEY_C);
     input.togglePause = IsKeyPressed(KEY_P) || IsKeyPressed(KEY_SPACE);
     input.reset = IsKeyPressed(KEY_R);
+
+    // Mouse: drag the levers, click the switches and the mute lamp, hold the starter button.
+    const Layout layout = computeLayout(magnetoCount);
+    const Vector2 mouse = GetMousePosition();
+    const bool mouseDown = IsMouseButtonDown(MOUSE_BUTTON_LEFT);
+    const Rectangle muteArea{layout.muteLamp.x - 16, layout.muteLamp.y - 14, 32, 40};
+    const bool overStarter =
+        CheckCollisionPointCircle(mouse, layout.starterButton, starterRadius + 5);
+    bool hovering = overStarter || CheckCollisionPointRec(mouse, muteArea);
+    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        for (std::size_t lever = 0; lever < layout.leverSlots.size(); ++lever) {
+            if (CheckCollisionPointRec(mouse, leverHitArea(layout.leverSlots[lever]))) {
+                draggedLever = int(lever);
+            }
+        }
+        for (std::size_t magneto = 0; magneto < layout.magnetoSwitches.size(); ++magneto) {
+            if (CheckCollisionPointRec(mouse, magnetoHitArea(layout, magneto))) {
+                input.toggledMagnetos.push_back(magneto);
+            }
+        }
+        input.toggleMute = input.toggleMute != CheckCollisionPointRec(mouse, muteArea);
+    }
+    if (!mouseDown) {
+        draggedLever = -1;
+    }
+    if (draggedLever >= 0) {
+        const Rectangle& slot = layout.leverSlots[std::size_t(draggedLever)];
+        const float position = std::clamp(1 - (mouse.y - slot.y) / slot.height, 0.0f, 1.0f);
+        (draggedLever == 0 ? input.throttlePosition : draggedLever == 1 ? input.mixturePosition
+                                                                         : input.volumePosition) = position;
+    }
+    input.starterHeld = input.starterHeld || (mouseDown && overStarter);
+
+    for (const auto& slot : layout.leverSlots) {
+        hovering = hovering || CheckCollisionPointRec(mouse, leverHitArea(slot));
+    }
+    for (std::size_t magneto = 0; magneto < layout.magnetoSwitches.size(); ++magneto) {
+        hovering = hovering || CheckCollisionPointRec(mouse, magnetoHitArea(layout, magneto));
+    }
+    SetMouseCursor(hovering || draggedLever >= 0 ? MOUSE_CURSOR_POINTING_HAND : MOUSE_CURSOR_DEFAULT);
     return input;
 }
 
@@ -256,112 +723,177 @@ void GUI::draw(const EngineDashboardData& data) {
         return s;
     };
 
+    // Instrument needles have some inertia, like the real movements.
+    const std::array<float, 8> needleTargets{
+        data.crankshaftRPM, data.propellerRPM, data.manifoldPressure_kPa, data.power_kW, data.fuelFlow_kg_h,
+        data.airFuelRatio > 0 ? data.airFuelRatio : 20.0f, data.exhaustTemperature_K, data.cylinderHeadTemperature_K};
+    const float needleResponse = std::min(1.0f, GetFrameTime() * 10);
+    for (std::size_t needle = 0; needle < needles.size(); ++needle) {
+        const float target = std::isfinite(needleTargets[needle]) ? needleTargets[needle] : 0.0f;
+        needles[needle] = needlesPrimed ? needles[needle] + (target - needles[needle]) * needleResponse : target;
+    }
+    needlesPrimed = true;
+
+    const Layout layout = computeLayout(data.magnetosEnabled.size());
     const float width = float(GetScreenWidth());
     const float height = float(GetScreenHeight());
-    constexpr float margin = 14;
-    constexpr float headerHeight = 34;
-    constexpr float footerHeight = 62;
-    constexpr float leftWidth = 400;
 
     BeginDrawing();
-    ClearBackground(background);
+    ClearBackground(panelColor);
+    drawTiled(crackleTexture, {0, 0, width, height}, 0.08f);
+    drawTiled(grainTexture, {0, 0, width, height}, 0.03f);
 
-    // Header
-    DrawText("V8 aircraft engine", int(margin), 10, 22, text);
-    const char* timeText = format("Simulated time %.1f s", data.simulatedTime_s);
-    DrawText(timeText, int(width - margin) - MeasureText(timeText, 18), 12, 18, dimText);
-    if (data.skippedRealTime_s > 0.05) {
-        const char* lagText = format("Slower than real time: %.1f s skipped", data.skippedRealTime_s);
-        DrawText(lagText, int(width / 2) - MeasureText(lagText, 18) / 2, 12, 18, warning);
-    }
-
-    // Left column: tachometer, readouts and controls
-    const float top = headerHeight + margin;
-    const Rectangle left{margin, top, leftWidth, height - top - footerHeight - margin};
-    drawPanel(left);
-    const float radius = std::min(140.0f, left.height * 0.2f);
-    drawTachometer({left.x + leftWidth / 2, left.y + radius + 12}, radius, data.crankshaftRPM, data.propellerRPM);
-
-    float y = left.y + 2 * radius + 30;
-    const auto readout = [&](const char* label, const char* value, Color color) {
-        DrawText(label, int(left.x) + 16, int(y), 18, dimText);
-        DrawText(value, int(left.x + leftWidth) - 16 - MeasureText(value, 18), int(y), 18, color);
-        y += 23;
-    };
-    readout("Propeller", format("%.0f rpm", wholeForDisplay(data.propellerRPM)), propColor);
-    readout("Manifold pressure", format("%.1f kPa", data.manifoldPressure_kPa), pressureColor);
-    readout("Propeller power", format("%.1f kW  (%.0f hp)", data.power_kW, data.power_kW / 0.7457f), powerColor);
-    readout("Fuel flow", format("%.1f kg/h", data.fuelFlow_kg_h), fuelColor);
-    readout("Air-fuel ratio", data.airFuelRatio > 0 ? format("%.1f", data.airFuelRatio) : "cut-off", fuelColor);
-    readout("Exhaust gas temp.", format("%.0f K", data.exhaustTemperature_K), exhaustColor);
-    readout("Cylinder head temp.", format("%.0f K", data.cylinderHeadTemperature_K), headColor);
-
-    y += 8;
-    drawBar(left.x + 16, y, leftWidth - 32, "Throttle", data.throttle, rpmColor);
-    y += 28;
-    drawBar(left.x + 16, y, leftWidth - 32, "Mixture", data.mixture, fuelColor);
-    y += 34;
-
-    DrawText("Magnetos", int(left.x) + 16, int(y), 18, text);
-    for (std::size_t i = 0; i < data.magnetosEnabled.size(); ++i) {
-        const Vector2 lamp{left.x + 130 + float(i) * 30, y + 9};
-        DrawCircleV(lamp, 11, data.magnetosEnabled[i] ? good : off);
-        const char* number = format("%zu", i + 1);
-        DrawText(number, int(lamp.x) - MeasureText(number, 14) / 2, int(lamp.y) - 7, 14, background);
-    }
-    y += 32;
-
-    float x = left.x + 16;
-    const auto indicator = [&](const char* label, bool active, Color color) {
-        drawIndicator(x, y, label, active, color);
-        x += float(MeasureText(label, 16)) + 26;
-    };
-    indicator("STARTER", data.starterEngaged, warning);
-    indicator(data.clutchEngaged ? "CLUTCH IN" : "CLUTCH OUT", data.clutchEngaged, good);
-    indicator("PAUSED", data.paused, warning);
-
-    // Right column: strip charts and oscilloscope
-    const float rightX = left.x + leftWidth + margin;
-    const float rightWidth = width - rightX - margin;
-    const float available = height - top - footerHeight - margin;
-    const float chartHeight = (available - 4 * margin) * 0.19f;
-    const float scopeHeight = available - 4 * margin - 4 * chartHeight;
-    float chartY = top;
-    const auto nextArea = [&](float areaHeight) {
-        const Rectangle area{rightX, chartY, rightWidth, areaHeight};
-        chartY += areaHeight + margin;
-        return area;
-    };
-    const double now_s = data.simulatedTime_s;
+    // Header: brass name plate, status, drum counter
     {
-        const auto crank = series(&HistoryPoint::crankshaftRPM, rpmColor, "crankshaft");
-        const auto prop = series(&HistoryPoint::propellerRPM, propColor, "propeller");
-        drawChart(nextArea(chartHeight), "Speed [rpm]", now_s, 0, 2000, {&crank, &prop});
-    }
-    {
-        const auto pressure = series(&HistoryPoint::manifoldPressure_kPa, pressureColor, "manifold");
-        drawChart(nextArea(chartHeight), "Pressure [kPa]", now_s, 0, 120, {&pressure});
-    }
-    {
-        const auto power = series(&HistoryPoint::power_kW, powerColor, "power [kW]");
-        const auto fuel = series(&HistoryPoint::fuelFlow_kg_h, fuelColor, "fuel [kg/h]");
-        drawChart(nextArea(chartHeight), "Output", now_s, 0, 100, {&power, &fuel});
-    }
-    {
-        const auto exhaust = series(&HistoryPoint::exhaustTemperature_K, exhaustColor, "exhaust gas");
-        const auto head = series(&HistoryPoint::cylinderHeadTemperature_K, headColor, "cylinder head");
-        drawChart(nextArea(chartHeight), "Temperature [K]", now_s, 250, 1000, {&exhaust, &head});
-    }
-    drawOscilloscope(nextArea(scopeHeight), data.exhaustPressureWave_kPa, data.exhaustPressureSamplePeriod_s);
+        const Rectangle& header = layout.header;
+        drawPlate(header);
+        const Rectangle nameplate{header.x + 20, header.y + 6, 300, header.height - 12};
+        DrawRectangleRec({nameplate.x + 2, nameplate.y + 3, nameplate.width, nameplate.height}, Fade(BLACK, 0.4f));
+        DrawRectangleRec(nameplate, brass);
+        DrawRectangleRec({nameplate.x, nameplate.y, nameplate.width, 2}, brassLight);
+        DrawRectangleRec({nameplate.x, nameplate.y + nameplate.height - 2, nameplate.width, 2}, brassDark);
+        drawStamped("V8 AIRCRAFT ENGINE", nameplate.x + nameplate.width / 2, nameplate.y + nameplate.height / 2 - 10,
+                    20, Align::center);
+        drawScrew({nameplate.x + 8, nameplate.y + nameplate.height / 2}, 3);
+        drawScrew({nameplate.x + nameplate.width - 8, nameplate.y + nameplate.height / 2}, 3);
+        drawCounter(header.x + header.width - 20, header.y + header.height / 2, data.simulatedTime_s);
 
-    // Footer: status and key bindings
-    const float footerY = height - footerHeight;
-    if (!data.status.empty()) {
-        DrawText(data.status.c_str(), int(margin), int(footerY), 18, warning);
+        const char* message = data.status.c_str();
+        if (data.status.empty() && data.skippedRealTime_s > 0.05) {
+            message = format("SLOWER THAN REAL TIME: %.1f S SKIPPED", data.skippedRealTime_s);
+        }
+        if (message[0] != 0) {
+            const float left = nameplate.x + nameplate.width + 20;
+            const float right = header.x + header.width - 20 - 7 * 16 - 100;
+            drawFitted(message, (left + right) / 2, header.y + header.height / 2, right - left, lampAmber,
+                       Align::center);
+        }
     }
-    DrawText("[Up/Down] throttle  [PgUp/PgDn] full/idle  [Left/Right] mixture  (Shift: fine)  [S] starter (hold)",
-             int(margin), int(footerY) + 20, 16, dimText);
-    DrawText("[M] all magnetos  [1-9] single magneto  [C] clutch  [P/Space] pause  [R] reset  [Esc] quit",
-             int(margin), int(footerY) + 40, 16, dimText);
+
+    // Tachometer
+    {
+        const Rectangle& plate = layout.tachPlate;
+        drawPlate(plate);
+        const float radius = std::min(plate.width, plate.height) / 2 - 22;
+        drawTachometer({plate.x + plate.width / 2, plate.y + plate.height / 2}, radius, data.crankshaftRPM,
+                       data.propellerRPM, needles[0], needles[1]);
+    }
+
+    // Lever quadrant: throttle, mixture, volume
+    {
+        drawPlate(layout.quadrantPlate);
+        drawLever(layout.leverSlots[0], data.throttle, {32, 32, 30, 255}, "THROTTLE", "OPEN", "IDLE",
+                  format("%3.0f%%", data.throttle * 100));
+        drawLever(layout.leverSlots[1], data.mixture, {170, 38, 28, 255}, "MIXTURE", "RICH", "CUT-OFF",
+                  format("%3.0f%%", data.mixture * 100));
+        const char* volumeText = !data.audioAvailable ? "N/A" : format("%3.0f%%", data.volume * 100);
+        drawLever(layout.leverSlots[2], data.volume, brass, "VOLUME", "LOUD", "OFF", volumeText);
+        drawLamp(layout.muteLamp, lampRadius, lampRed, data.muted || !data.audioAvailable);
+        drawEngraved("MUTE", layout.muteLamp.x, layout.muteLamp.y + 13, 10, dimCream, Align::center);
+    }
+
+    // Magneto switches, starter, clutch and pause lamps
+    {
+        const Rectangle& plate = layout.switchPlate;
+        drawPlate(plate);
+        drawEngraved("MAGNETOS", plate.x + 18, plate.y + 8, 10, cream);
+        drawEngraved("ON", plate.x + 18, plate.y + 26, 10, dimCream);
+        drawEngraved("OFF", plate.x + 18, plate.y + 56, 10, dimCream);
+        for (std::size_t magneto = 0; magneto < layout.magnetoSwitches.size(); ++magneto) {
+            const Vector2 base = layout.magnetoSwitches[magneto];
+            drawToggle(base, data.magnetosEnabled[magneto]);
+            drawEngraved(format("%zu", magneto + 1), base.x, base.y + 20, 10, dimCream, Align::center);
+        }
+        drawStarterButton(layout.starterButton, data.starterEngaged);
+        drawEngraved("STARTER", layout.starterButton.x + 26, layout.starterButton.y - 5, 10, cream);
+        drawLamp(layout.clutchLamp, lampRadius, lampGreen, data.clutchEngaged);
+        drawEngraved("CLUTCH", layout.clutchLamp.x + 16, layout.clutchLamp.y - 5, 10, cream);
+        drawLamp(layout.pauseLamp, lampRadius, lampAmber, data.paused);
+        drawEngraved("PAUSED", layout.pauseLamp.x + 16, layout.pauseLamp.y - 5, 10, cream);
+    }
+
+    // Engine instruments
+    {
+        const Rectangle& plate = layout.gaugePlate;
+        drawPlate(plate);
+        const float cellWidth = plate.width / 2;
+        const float cellHeight = plate.height / 3;
+        const float radius = std::min(cellWidth, cellHeight) / 2 - 16;
+        const auto center = [&](int column, int row) {
+            return Vector2{plate.x + cellWidth * (float(column) + 0.5f), plate.y + cellHeight * (float(row) + 0.5f) - 14};
+        };
+        drawGauge(center(0, 0), radius, "MANIFOLD", "KPA",
+                  {.minimum = 0, .maximum = 120, .majorStep = 20, .minorDivisions = 2, .greenFrom = 50, .greenTo = 105},
+                  needles[2], format("%.1f", data.manifoldPressure_kPa));
+        drawGauge(center(1, 0), radius, "POWER", "KW", {.minimum = 0, .maximum = 200, .majorStep = 50, .minorDivisions = 5},
+                  needles[3], format("%.1f", data.power_kW));
+        drawGauge(center(0, 1), radius, "FUEL FLOW", "KG/H",
+                  {.minimum = 0, .maximum = 50, .majorStep = 10, .minorDivisions = 2}, needles[4],
+                  format("%.1f", data.fuelFlow_kg_h));
+        drawGauge(center(1, 1), radius, "AIR/FUEL", "RATIO",
+                  {.minimum = 8, .maximum = 20, .majorStep = 2, .minorDivisions = 2, .greenFrom = 12, .greenTo = 16},
+                  needles[5], data.airFuelRatio > 0 ? format("%.1f", data.airFuelRatio) : "CUT");
+        drawGauge(center(0, 2), radius, "EXH. GAS", "K x100",
+                  {.minimum = 200, .maximum = 1600, .majorStep = 200, .minorDivisions = 2, .labelDivisor = 100,
+                   .redFrom = 1400},
+                  needles[6], format("%.0f K", data.exhaustTemperature_K));
+        drawGauge(center(1, 2), radius, "CYL. HEAD", "K x100",
+                  {.minimum = 200, .maximum = 700, .majorStep = 100, .minorDivisions = 4, .labelDivisor = 100,
+                   .greenFrom = 300, .greenTo = 500, .redFrom = 550},
+                  needles[7], format("%.0f K", data.cylinderHeadTemperature_K));
+    }
+
+    // CRT screens: strip charts and the exhaust oscilloscope
+    {
+        const Rectangle& plate = layout.chartPlate;
+        drawPlate(plate);
+        constexpr float gap = 8;
+        constexpr float inset = 12;
+        const float screenHeight = (plate.height - 2 * inset - 4 * gap) / 5;
+        float y = plate.y + inset;
+        const auto nextArea = [&] {
+            const Rectangle area{plate.x + inset, y, plate.width - 2 * inset, screenHeight};
+            y += screenHeight + gap;
+            return area;
+        };
+        const double now_s = data.simulatedTime_s;
+        {
+            const auto crank = series(&HistoryPoint::crankshaftRPM, phosphor, "ENGINE");
+            const auto prop = series(&HistoryPoint::propellerRPM, amberPhosphor, "PROP");
+            drawChart(nextArea(), "SPEED RPM", now_s, 0, 2000, {&crank, &prop});
+        }
+        {
+            const auto pressure = series(&HistoryPoint::manifoldPressure_kPa, phosphor, "MANIFOLD");
+            drawChart(nextArea(), "PRESSURE KPA", now_s, 0, 120, {&pressure});
+        }
+        {
+            const auto power = series(&HistoryPoint::power_kW, phosphor, "POWER KW");
+            const auto fuel = series(&HistoryPoint::fuelFlow_kg_h, amberPhosphor, "FUEL KG/H");
+            drawChart(nextArea(), "OUTPUT", now_s, 0, 100, {&power, &fuel});
+        }
+        {
+            const auto exhaust = series(&HistoryPoint::exhaustTemperature_K, phosphor, "EXHAUST GAS");
+            const auto head = series(&HistoryPoint::cylinderHeadTemperature_K, amberPhosphor, "CYL. HEAD");
+            drawChart(nextArea(), "TEMPERATURE K", now_s, 200, 1000, {&exhaust, &head});
+        }
+        drawOscilloscope(nextArea(), data.exhaustPressureWave_kPa, data.exhaustPressureSamplePeriod_s);
+    }
+
+    // Footer: placard with the key bindings
+    {
+        const Rectangle& footer = layout.footer;
+        DrawRectangleRec({footer.x + 3, footer.y + 4, footer.width, footer.height}, Fade(BLACK, 0.4f));
+        DrawRectangleRec(footer, brassDark);
+        DrawRectangleRec({footer.x + 2, footer.y + 2, footer.width - 4, footer.height - 4}, {18, 18, 16, 255});
+        drawScrew({footer.x + 10, footer.y + footer.height / 2}, 3.5f);
+        drawScrew({footer.x + footer.width - 10, footer.y + footer.height / 2}, 3.5f);
+        const float textLeft = footer.x + 24;
+        drawText("[UP/DOWN] THROTTLE   [PGUP/PGDN] FULL/IDLE   [LEFT/RIGHT] MIXTURE   [SHIFT] FINE   [+/-] VOLUME   "
+                 "[V] MUTE",
+                 textLeft, footer.y + 8, 10, cream);
+        drawText("[S] STARTER (HOLD)   [M] ALL MAGNETOS   [1-9] ONE MAGNETO   [C] CLUTCH   [P/SPACE] PAUSE   [R] RESET   "
+                 "[ESC] QUIT   MOUSE: DRAG LEVERS, CLICK SWITCHES",
+                 textLeft, footer.y + 23, 10, cream);
+    }
     EndDrawing();
 }

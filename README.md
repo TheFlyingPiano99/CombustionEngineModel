@@ -377,10 +377,28 @@ the Anti-Knock Behavior of Fuels and Engines*, SAE 780080 (1978),
 `EngineAudioSynthesis` in [engine_audio_synthesis.hpp](src/engine_audio_synthesis.hpp) turns the exhaust
 pressure into sound. Collect one pressure sample (kPa) per simulation step and pass chunks with
 `synthesizeAudio(exhaustPressureBuffer, dt)`. The mean pressure is removed (20 Hz high-pass), the pulses are
-anti-alias filtered, resampled from the simulation rate to 48 kHz, scaled by `gain_per_kPa` and soft-clipped.
+anti-alias filtered and resampled from the simulation rate to 48 kHz. Then they pass through this chain:
+
+    pulse * gain_per_kPa -> reverb -> compressor -> peak limiter -> volume
+
+- **Reverb** (`reverbMix`, `reverbTime_s` = RT60, `reverbPreDelay_s`, `reverbDamping`): a Freeverb style
+  network (8 damped comb filters and 4 all-pass filters) that adds the reflections of natural surroundings.
+  `reverbMix` is the wet fraction of a dry/wet crossfade: the default 0.4 gives 60 % dry and 40 % reverberated
+  sound. `reverbMix = 0` turns it off.
+- **Compressor** (`enableCompressor`, `compressorThreshold_dBFS`, `compressorRatio`, `compressorKnee_dB`,
+  `compressorMakeup_dB`): a gentle soft-knee "glue" compressor. It measures the RMS level over
+  `compressorRms_s` (50 ms), with a slow attack (`compressorAttack_s` = 50 ms) and a slow release
+  (`compressorRelease_s` = 0.8 s). So it rides the overall loudness rather than squashing each exhaust pulse.
+  At full throttle it takes about 4 dB.
+- **Peak limiter** (`limiterCeiling_dBFS` = -1, `limiterRelease_s`): instant attack, so no sample exceeds the
+  ceiling whatever the engine does. The volume is applied after it. This caps the digital output only; how loud
+  that is in your ears still depends on the system volume and the headphones.
+
 Playback blocks while about `bufferLatency_s` of audio is queued, so a faster-than-real-time simulation is
 paced to real time; a slower one (e.g. an unoptimized Debug build) produces gaps. Use a Release build for
-smooth sound. `synthesizeSamples` returns the samples without playing them.
+smooth sound. `synthesizeSamples` returns the samples without playing them. `setVolume(amplitude)` (0 to 1)
+scales the output after the limiter; it may be called from any thread and is ramped over 20 ms so it
+does not click.
 
 The device backends are in [engine_audio_output.cpp](src/engine_audio_output.cpp): WinMM on Windows
 (MSVC and MinGW, linked to `winmm`) and ALSA on Linux (install `libasound2-dev` or `alsa-lib-devel`; CMake
@@ -390,16 +408,22 @@ warns and builds a silent version without it). If no audio device can be opened,
 
 `CombustionEngineModel` opens a dashboard ([gui.hpp](src/gui.hpp), [gui.cpp](src/gui.cpp), drawn with
 [raylib](https://www.raylib.com/) 5.5) while the V8 runs on its work thread and the exhaust sound plays on a
-separate audio thread. It shows a tachometer (crankshaft and propeller), manifold pressure, propeller power,
+separate audio thread. It is styled like a vintage aircraft panel: brass-rimmed gauges on riveted crackle-black
+plates, a lever quadrant, toggle switches, a guarded starter button and green-phosphor CRT screens. It shows a
+tachometer (crankshaft and propeller), manifold pressure, propeller power,
 fuel flow, air-fuel ratio, exhaust gas and cylinder head temperatures, throttle/mixture/magneto state, 30 s
 history charts and an oscilloscope of the exhaust pressure that drives the sound. The engine starts at 10 %
-throttle with the magnetos on; hold **S** to crank it.
+throttle with the magnetos on; hold **S** to crank it. The levers can also be dragged with the mouse, the
+magneto switches and the mute lamp clicked and the starter button held. The volume lever starts at 80 % and
+is mapped to amplitude squared so that equal lever steps sound about equally loud.
 
 | Key | Action |
 | --- | --- |
 | Up / Down | Open / close the throttle (hold Shift for fine steps) |
 | Page Up / Page Down | Full throttle / idle |
 | Right / Left | Richer / leaner mixture (hold Shift for fine steps) |
+| + / - | Louder / quieter |
+| V | Mute / unmute (raising the volume also unmutes) |
 | S (hold) | Starter motor |
 | M | Toggle all magnetos |
 | 1-9 | Toggle a single magneto |

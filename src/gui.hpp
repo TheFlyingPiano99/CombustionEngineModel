@@ -1,6 +1,8 @@
 #pragma once
+#include <array>
 #include <cstddef>
 #include <deque>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -18,6 +20,9 @@ struct EngineDashboardData {
     float cylinderHeadTemperature_K = 0;
     float throttle = 0;
     float mixture = 0;
+    float volume = 0;                             // volume lever position (0..1)
+    bool muted = false;
+    bool audioAvailable = true;
     bool starterEngaged = false;
     bool clutchEngaged = false;
     bool paused = false;
@@ -27,10 +32,15 @@ struct EngineDashboardData {
     std::string status;                           // message line, e.g. a simulation error
 };
 
-// Operator commands read from the keyboard in one frame.
+// Operator commands read from the keyboard and mouse in one frame.
 struct EngineControlInput {
     float throttleChange = 0;                     // change of the throttle position (0..1) this frame
     float mixtureChange = 0;                      // change of the mixture setting (0..1) this frame
+    float volumeChange = 0;                       // change of the volume lever (0..1) this frame
+    std::optional<float> throttlePosition;        // set while a lever is dragged with the mouse
+    std::optional<float> mixturePosition;
+    std::optional<float> volumePosition;
+    bool toggleMute = false;
     bool starterHeld = false;
     std::vector<std::size_t> toggledMagnetos;
     bool toggleAllMagnetos = false;
@@ -40,19 +50,22 @@ struct EngineControlInput {
 };
 
 /*
-    Dashboard window for the engine simulation (raylib, Windows and Linux): tachometer, readouts, control
-    positions, magneto lamps, strip charts of the last 30 s and an oscilloscope of the exhaust pressure.
-    Only one window can be open at a time; call every method from the thread that created the GUI.
+    Retro instrument panel for the engine simulation (raylib, Windows and Linux): brass-bezel gauges, a throttle /
+    mixture / volume lever quadrant, magneto toggle switches, jewel lamps and green phosphor CRT screens with strip
+    charts of the last 30 s and the exhaust pressure. Only one window can be open at a time; call every method
+    from the thread that created the GUI.
 
     Keyboard bindings:
         Up / Down          throttle open / close (hold; Shift for fine steps), PageUp / PageDown full / idle
         Right / Left       mixture richer / leaner (hold; Shift for fine steps)
+        + / -              volume up / down (also on the numeric keypad), V mute
         S                  starter (hold)
         M                  all magnetos on / off;  1-9 toggle a single magneto
         C                  clutch engage / disengage
         P or Space         pause / resume
         R                  reset the engine
         Esc                quit
+    Mouse: drag the levers, click the magneto switches and the mute lamp, hold the starter button.
 */
 class GUI {
 public:
@@ -64,7 +77,7 @@ public:
     // False once the user closed the window (close button or Esc).
     bool isOpen() const;
 
-    EngineControlInput readInput(std::size_t magnetoCount) const;
+    EngineControlInput readInput(std::size_t magnetoCount);
 
     // Draws one frame and records the readings in the strip chart history.
     void draw(const EngineDashboardData& data);
@@ -84,4 +97,7 @@ private:
     };
 
     std::deque<HistoryPoint> history;
+    int draggedLever = -1;                        // lever held by the mouse: throttle, mixture, volume
+    std::array<float, 8> needles{};               // damped instrument needle positions
+    bool needlesPrimed = false;
 };

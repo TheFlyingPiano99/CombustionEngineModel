@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -34,8 +35,16 @@ private:
     Turns the simulated exhaust pressure into sound and plays it on the default audio device.
 
     The exhaust pressure (kPa, one sample per simulation step) is DC-blocked so only the pressure pulses remain,
-    low-pass filtered against aliasing, resampled from the simulation rate to the output rate, scaled and
-    soft-clipped. Audio is timed in simulated time: playback blocks while the device queue is full, which keeps a
+    low-pass filtered against aliasing and resampled from the simulation rate to the output rate. The output rate
+    signal chain is:
+
+        pulse * gain_per_kPa -> reverb -> compressor -> peak limiter -> volume
+
+    The reverb places the engine in natural surroundings (reflections from the ground and nearby buildings that
+    die away over reverbTime_s). The compressor evens out the loudness, and the limiter guarantees that no sample
+    exceeds limiterCeiling_dBFS, whatever the engine does, before the volume (at most 1) scales it down.
+
+    Audio is timed in simulated time: playback blocks while the device queue is full, which keeps a
     faster-than-real-time simulation in sync with the sound. A slower simulation leaves gaps in the audio.
     When no audio device can be opened the samples are synthesized but discarded, so the simulation still runs.
 */
@@ -43,20 +52,53 @@ class EngineAudioSynthesis {
 public:
     struct Settings {
         unsigned sampleRate_Hz = 48000;
-        float gain_per_kPa = 0.08f;          // output amplitude per kPa of exhaust pressure pulse, before soft clipping
-        float highPassCutoff_Hz = 20.0f;     // removes the mean exhaust pressure
-        double bufferLatency_s = 0.1;        // audio queued on the device ahead of the playback position
-        bool enablePlayback = true;          // false: synthesize only (e.g. for tests or offline rendering)
+        float gain_per_kPa = 0.3f;              // drive: amplitude per kPa of exhaust pressure pulse into the effects
+        float highPassCutoff_Hz = 20.0f;        // removes the mean exhaust pressure
+
+        float reverbMix = 0.4f;                 // wet fraction: output = (1 - mix) dry + mix reverb; 0 disables it
+        float reverbTime_s = 1.2f;              // time for the reverberation to decay by 60 dB
+        float reverbPreDelay_s = 0.02f;         // delay of the first reflections behind the direct sound
+        float reverbDamping = 0.4f;             // high frequency absorption per reflection, in [0, 1)
+
+        bool enableCompressor = true;
+        // Slow "glue" compressor on the RMS level: it rides the overall loudness instead of every exhaust pulse.
+        float compressorThreshold_dBFS = -14;   // RMS level above which the gain is reduced
+        float compressorRatio = 2;              // input dB per output dB above the threshold
+        float compressorKnee_dB = 8;            // soft knee width around the threshold
+        float compressorRms_s = 0.05f;          // averaging time of the level detector
+        float compressorAttack_s = 0.05f;
+        float compressorRelease_s = 0.8f;
+        float compressorMakeup_dB = 3;          // gain after the compression
+
+        float limiterCeiling_dBFS = -1;         // no output sample exceeds this level (at full volume)
+        float limiterRelease_s = 0.05f;
+
+        double bufferLatency_s = 0.1;           // audio queued on the device ahead of the playback position
+        bool enablePlayback = true;             // false: synthesize only (e.g. for tests or offline rendering)
     };
 
     EngineAudioSynthesis() : EngineAudioSynthesis(Settings{}) {}
 
     explicit EngineAudioSynthesis(const Settings& settings) : settings(settings) {
-        if (settings.sampleRate_Hz == 0 || !(settings.bufferLatency_s > 0) || !(settings.highPassCutoff_Hz >= 0)) {
+        const auto positive = [](double value) { return std::isfinite(value) && value > 0; };
+        if (settings.sampleRate_Hz == 0 || !positive(settings.bufferLatency_s) || !(settings.highPassCutoff_Hz >= 0)
+            || !std::isfinite(settings.gain_per_kPa) || !(settings.reverbMix >= 0 && settings.reverbMix <= 1) || !positive(settings.reverbTime_s)
+            || !(settings.reverbPreDelay_s >= 0 && settings.reverbPreDelay_s <= 1)
+            || !(settings.reverbDamping >= 0 && settings.reverbDamping < 1) || !(settings.compressorRatio >= 1)
+            || !(settings.compressorKnee_dB >= 0) || !positive(settings.compressorAttack_s)
+            || !positive(settings.compressorRelease_s) || !positive(settings.compressorRms_s)
+            || !std::isfinite(settings.compressorThreshold_dBFS)
+            || !std::isfinite(settings.compressorMakeup_dB) || !(settings.limiterCeiling_dBFS <= 0)
+            || !positive(settings.limiterRelease_s)) {
             throw std::invalid_argument("Invalid audio synthesis settings");
         }
         blockSize = std::max<std::size_t>(
             64, static_cast<std::size_t>(settings.sampleRate_Hz * settings.bufferLatency_s / 4));
+        volumeRampPerSample = 1.0 - std::exp(-1.0 / (volumeRampTime_s * settings.sampleRate_Hz));
+        configureDynamics();
+        if (settings.reverbMix > 0) {
+            configureReverb();
+        }
         pendingBlock.reserve(blockSize);
         if (settings.enablePlayback) {
             output = std::make_unique<AudioOutput>(settings.sampleRate_Hz, settings.bufferLatency_s);
@@ -97,6 +139,11 @@ public:
             configureFilters(deltat);
         }
         const double outputInterval_s = 1.0 / settings.sampleRate_Hz;
+        const double targetVolume = volume.load(std::memory_order_relaxed);
+        if (!volumePrimed) {
+            appliedVolume = targetVolume;
+            volumePrimed = true;
+        }
         synthesized.clear();
         for (float pressure_kPa : exhaustPressureBuffer) {
             const double x = pressure_kPa;
@@ -118,7 +165,8 @@ public:
             while (timeUntilNextOutput_s <= deltat) {
                 const double fraction = timeUntilNextOutput_s / deltat;
                 const double value = previousFiltered + (filtered - previousFiltered) * fraction;
-                synthesized.push_back(static_cast<float>(std::tanh(settings.gain_per_kPa * value)));
+                appliedVolume += (targetVolume - appliedVolume) * volumeRampPerSample;
+                synthesized.push_back(static_cast<float>(appliedVolume * processOutputSample(value)));
                 timeUntilNextOutput_s += outputInterval_s;
             }
             timeUntilNextOutput_s -= deltat;
@@ -130,9 +178,155 @@ public:
     // True when samples are actually sent to an audio device.
     bool isPlaybackAvailable() const { return output != nullptr; }
 
+    /*
+        Output volume as a linear amplitude factor in [0, 1], applied after the limiter, so the output never exceeds
+        the limiter ceiling. May be called from any thread while another one synthesizes; changes are ramped over
+        about 20 ms so they do not click.
+    */
+    void setVolume(float newVolume) {
+        if (!(newVolume >= 0.0f && newVolume <= 1.0f)) {
+            throw std::invalid_argument("The volume must be in [0, 1]");
+        }
+        volume.store(newVolume, std::memory_order_relaxed);
+    }
+
+    float getVolume() const { return volume.load(std::memory_order_relaxed); }
+
+    // Current compressor gain reduction in dB (0 or negative); read it from the synthesizing thread.
+    double getCompressorGainReduction_dB() const { return compressorGainReduction_dB; }
+
     const Settings& getSettings() const { return settings; }
 
 private:
+    /*
+        Schroeder/Moorer reverberator (as in Freeverb): parallel feedback comb filters with a low-pass in their
+        loops (air and surfaces absorb high frequencies) followed by series all-pass diffusers.
+    */
+    struct DelayLine {
+        std::vector<double> buffer;
+        std::size_t position = 0;
+
+        DelayLine() : DelayLine(1) {}
+        explicit DelayLine(std::size_t length) : buffer(std::max<std::size_t>(length, 1), 0.0) {}
+
+        double read() const { return buffer[position]; }
+
+        void write(double value) {
+            buffer[position] = value;
+            position = position + 1 == buffer.size() ? 0 : position + 1;
+        }
+    };
+
+    struct CombFilter {
+        DelayLine delay;
+        double feedback = 0;
+        double damping = 0;
+        double lowPassState = 0;
+
+        double process(double input) {
+            const double output = delay.read();
+            lowPassState = output * (1 - damping) + lowPassState * damping;
+            delay.write(input + lowPassState * feedback);
+            return output;
+        }
+    };
+
+    struct AllPassFilter {
+        DelayLine delay;
+        static constexpr double feedback = 0.5;
+
+        double process(double input) {
+            const double delayed = delay.read();
+            delay.write(input + delayed * feedback);
+            return delayed - input;
+        }
+    };
+
+    void configureReverb() {
+        // Freeverb's mutually prime delays at 44.1 kHz, scaled to the output rate.
+        constexpr std::array<int, 8> combLengths{1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617};
+        constexpr std::array<int, 4> allPassLengths{556, 441, 341, 225};
+        const double rate = settings.sampleRate_Hz;
+        const auto scaled = [&](int length) { return static_cast<std::size_t>(std::lround(length * rate / 44100.0)); };
+        double combPowerGain = 0;
+        for (std::size_t i = 0; i < combs.size(); ++i) {
+            const std::size_t length = scaled(combLengths[i]);
+            combs[i].delay = DelayLine(length);
+            // Decays by 60 dB (a factor 1000) in reverbTime_s.
+            combs[i].feedback = std::pow(10.0, -3.0 * double(length) / (rate * settings.reverbTime_s));
+            combs[i].damping = settings.reverbDamping;
+            combPowerGain += 1 / (1 - combs[i].feedback * combs[i].feedback);
+        }
+        for (std::size_t i = 0; i < allPasses.size(); ++i) {
+            allPasses[i].delay = DelayLine(scaled(allPassLengths[i]));
+        }
+        // Normalized so that, for a noise-like input, the full reverberation is about as loud as the dry sound.
+        reverbGain = settings.reverbMix / std::sqrt(combPowerGain);
+        dryGain = 1.0 - settings.reverbMix;
+        preDelay = DelayLine(static_cast<std::size_t>(std::lround(settings.reverbPreDelay_s * rate)) + 1);
+        reverbEnabled = true;
+    }
+
+    double reverb(double input) {
+        preDelay.write(input);
+        const double delayed = preDelay.read();
+        double wet = 0;
+        for (auto& comb : combs) {
+            wet += comb.process(delayed);
+        }
+        for (auto& allPass : allPasses) {
+            wet = allPass.process(wet);
+        }
+        return wet * reverbGain;
+    }
+
+    void configureDynamics() {
+        const double rate = settings.sampleRate_Hz;
+        compressorAttack = 1 - std::exp(-1 / (settings.compressorAttack_s * rate));
+        compressorRelease = 1 - std::exp(-1 / (settings.compressorRelease_s * rate));
+        compressorRmsRate = 1 - std::exp(-1 / (settings.compressorRms_s * rate));
+        limiterReleaseFactor = std::exp(-1 / (settings.limiterRelease_s * rate));
+        limiterCeiling = std::pow(10.0, settings.limiterCeiling_dBFS / 20.0);
+        makeupGain = std::pow(10.0, settings.compressorMakeup_dB / 20.0);
+    }
+
+    // Static soft-knee compressor curve: gain change in dB (<= 0) for an input level in dBFS.
+    double compressorCurve_dB(double level_dBFS) const {
+        const double over = level_dBFS - settings.compressorThreshold_dBFS;
+        const double knee = settings.compressorKnee_dB;
+        const double slope = 1 / settings.compressorRatio - 1;
+        if (2 * over <= -knee) {
+            return 0;
+        }
+        if (2 * over < knee) {
+            return slope * (over + knee / 2) * (over + knee / 2) / (2 * knee);
+        }
+        return slope * over;
+    }
+
+    // One output rate sample through drive, reverb, compressor and peak limiter.
+    double processOutputSample(double pulse_kPa) {
+        double sample = std::isfinite(pulse_kPa) ? settings.gain_per_kPa * pulse_kPa : 0.0;
+        if (reverbEnabled) {
+            sample = dryGain * sample + reverb(sample);
+        }
+        if (settings.enableCompressor) {
+            compressorMeanSquare += (sample * sample - compressorMeanSquare) * compressorRmsRate;
+            const double level_dBFS = 10 * std::log10(std::max(compressorMeanSquare, 1e-18));
+            const double target_dB = compressorCurve_dB(level_dBFS);
+            const double rate = target_dB < compressorGainReduction_dB ? compressorAttack : compressorRelease;
+            compressorGainReduction_dB += (target_dB - compressorGainReduction_dB) * rate;
+            sample *= std::pow(10.0, compressorGainReduction_dB / 20) * makeupGain;
+        }
+        // Peak limiter with instant attack: the envelope is never below the current sample, so the output never
+        // exceeds the ceiling; the gain recovers over limiterRelease_s.
+        limiterEnvelope = std::max(std::abs(sample), limiterEnvelope * limiterReleaseFactor);
+        if (limiterEnvelope > limiterCeiling) {
+            sample *= limiterCeiling / limiterEnvelope;
+        }
+        return std::isfinite(sample) ? sample : 0.0;
+    }
+
     // Second order Butterworth low-pass section (bilinear transform), direct form II transposed.
     struct Biquad {
         double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0;
@@ -186,4 +380,27 @@ private:
     std::array<Biquad, 2> antiAliasStages{};
     double previousFiltered = 0;
     double timeUntilNextOutput_s = 0;
+
+    bool reverbEnabled = false;
+    std::array<CombFilter, 8> combs{};
+    std::array<AllPassFilter, 4> allPasses{};
+    DelayLine preDelay;
+    double reverbGain = 0;
+    double dryGain = 1;
+
+    double compressorAttack = 1;
+    double compressorRelease = 1;
+    double compressorRmsRate = 1;
+    double compressorMeanSquare = 0;
+    double compressorGainReduction_dB = 0;
+    double makeupGain = 1;
+    double limiterCeiling = 1;
+    double limiterReleaseFactor = 0;
+    double limiterEnvelope = 0;
+
+    static constexpr double volumeRampTime_s = 0.02;
+    std::atomic<float> volume{1.0f};
+    double appliedVolume = 1;
+    double volumeRampPerSample = 1;
+    bool volumePrimed = false;
 };

@@ -945,11 +945,22 @@ void fuelInjectorAlwaysHoldsFreshMixture() {
          "The engine's intake must stay at ambient pressure");
 }
 
-// Peak of the steady-state output for a tone around an atmospheric mean pressure, fed in simulation-sized chunks.
-std::pair<std::size_t, double> synthesizeTone(double frequency_Hz, double amplitude_kPa, double& mean) {
+// Audio settings without reverb and compressor, so the output is the filtered pulse times the gain.
+EngineAudioSynthesis::Settings dryAudioSettings() {
     EngineAudioSynthesis::Settings settings;
     settings.enablePlayback = false;
+    settings.gain_per_kPa = 0.08f;
+    settings.reverbMix = 0;
+    settings.enableCompressor = false;
+    return settings;
+}
+
+// Peak of the steady-state output for a tone around an atmospheric mean pressure, fed in simulation-sized chunks.
+std::pair<std::size_t, double> synthesizeTone(double frequency_Hz, double amplitude_kPa, double& mean,
+                                              float volume = 1,
+                                              const EngineAudioSynthesis::Settings& settings = dryAudioSettings()) {
     EngineAudioSynthesis audio(settings);
+    audio.setVolume(volume);
     const double dt = 1e-5;
     std::vector<float> chunk;
     std::vector<float> output;
@@ -976,15 +987,146 @@ void audioSynthesisResamplesExhaustPulses() {
     double mean = 0;
     const auto [count, peak] = synthesizeTone(200, 1, mean);
     require(count >= 47'999 && count <= 48'001, "One simulated second must produce one second of 48 kHz audio");
-    near(peak, std::tanh(0.08), 0.002, "Audible exhaust pulses must pass with the configured gain");
+    near(peak, 0.08, 0.002, "Audible exhaust pulses must pass with the configured gain");
     near(mean, 0, 1e-3, "The mean exhaust pressure must be removed");
 
     double ultrasonicMean = 0;
     const auto [ultrasonicCount, ultrasonicPeak] = synthesizeTone(45'000, 1, ultrasonicMean);
-    require(ultrasonicPeak < 0.1 * std::tanh(0.08), "Pulses above the output Nyquist frequency must not alias");
+    require(ultrasonicPeak < 0.1 * 0.08, "Pulses above the output Nyquist frequency must not alias");
 
-    const auto [loudCount, loudPeak] = synthesizeTone(200, 100, mean);
-    require(loudPeak < 1, "Very strong pulses must be soft-clipped");
+    EngineAudioSynthesis::Settings fullChain;
+    fullChain.enablePlayback = false;
+    const auto [loudCount, loudPeak] = synthesizeTone(200, 100, mean, 1, fullChain);
+    require(loudPeak <= std::pow(10.0, fullChain.limiterCeiling_dBFS / 20) + 1e-6,
+            "The limiter must keep very strong pulses below its ceiling");
+
+    const auto [quietCount, quietPeak] = synthesizeTone(200, 1, mean, 0.25f);
+    near(quietPeak, 0.25 * peak, 1e-6, "The volume must scale the output amplitude");
+
+    // A volume change during playback is ramped instead of stepping the waveform.
+    EngineAudioSynthesis audio(dryAudioSettings());
+    std::vector<float> chunk;
+    for (int i = 0; i < 10'000; ++i) {
+        chunk.push_back(static_cast<float>(101.325 + std::sin(2 * std::numbers::pi * 200 * i * 1e-5)));
+    }
+    std::vector<float> output = audio.synthesizeSamples(chunk, 1e-5);
+    const float lastLoud = output.back();
+    audio.setVolume(0);
+    for (int repeat = 0; repeat < 10; ++repeat) {
+        const auto& samples = audio.synthesizeSamples(chunk, 1e-5);
+        output.insert(output.end(), samples.begin(), samples.end());
+    }
+    const std::size_t changeIndex = output.size() / 11;
+    require(std::abs(output[changeIndex] - lastLoud) < 0.01 && std::abs(output.back()) < 1e-6,
+            "The volume must fade to the new level without a click");
+    bool rejected = false;
+    try {
+        audio.setVolume(1.5f);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected && audio.getVolume() == 0, "Volumes outside [0, 1] must be rejected");
+
+    rejected = false;
+    try {
+        EngineAudioSynthesis::Settings invalid = dryAudioSettings();
+        invalid.compressorRatio = 0.5f;
+        EngineAudioSynthesis invalidAudio(invalid);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected, "Invalid dynamics settings must be rejected");
+}
+
+// Feeds a phase-continuous 200 Hz tone of the given amplitude and returns the output samples.
+std::vector<float> feedTone(EngineAudioSynthesis& audio, double amplitude_kPa, double duration_s, std::size_t& step) {
+    const double dt = 1e-5;
+    std::vector<float> chunk;
+    std::vector<float> output;
+    for (std::size_t i = 0; i < static_cast<std::size_t>(duration_s / dt + 0.5); ++i, ++step) {
+        chunk.push_back(static_cast<float>(101.325 + amplitude_kPa * std::sin(2 * std::numbers::pi * 200 * step * dt)));
+        if (chunk.size() == 1'000) {
+            const auto& samples = audio.synthesizeSamples(chunk, dt);
+            output.insert(output.end(), samples.begin(), samples.end());
+            chunk.clear();
+        }
+    }
+    return output;
+}
+
+double rmsOfTail(const std::vector<float>& samples, std::size_t count) {
+    double energy = 0;
+    for (std::size_t i = samples.size() - count; i < samples.size(); ++i) {
+        energy += static_cast<double>(samples[i]) * samples[i];
+    }
+    return std::sqrt(energy / static_cast<double>(count));
+}
+
+void audioCompressorRidesTheLoudnessSlowly() {
+    EngineAudioSynthesis::Settings settings = dryAudioSettings();
+    settings.gain_per_kPa = 0.3f;
+    settings.enableCompressor = true;
+    settings.compressorThreshold_dBFS = -30;
+    settings.compressorRatio = 4;
+    settings.compressorKnee_dB = 0;
+    settings.compressorMakeup_dB = 0;
+    EngineAudioSynthesis audio(settings);
+    std::size_t step = 0;
+
+    const double quietRms = rmsOfTail(feedTone(audio, 0.1, 1, step), 24'000);
+    require(audio.getCompressorGainReduction_dB() == 0, "A level below the threshold must not be compressed");
+
+    feedTone(audio, 1, 0.01, step);
+    const double earlyReduction = audio.getCompressorGainReduction_dB();
+    const double loudRms = rmsOfTail(feedTone(audio, 1, 1, step), 24'000);
+    const double steadyReduction = audio.getCompressorGainReduction_dB();
+    // 20 dB louder input, about 16.5 dB over the threshold: 4:1 leaves about 4 dB of it.
+    near(steadyReduction, -16.5 * 0.75, 0.5, "The compressor must follow its ratio above the threshold");
+    require(loudRms / quietRms > 1 && loudRms / quietRms < 3.5, "The compressor must reduce the loudness step");
+    require(earlyReduction > 0.25 * steadyReduction, "A slow attack must let the first transient through");
+
+    feedTone(audio, 0.1, 0.2, step);
+    require(audio.getCompressorGainReduction_dB() < 0.5 * steadyReduction,
+            "A slow release must hold most of the gain reduction after the level drops");
+}
+
+void audioReverbLeavesDecayingTail() {
+    const auto impulseResponse = [](float reverbMix) {
+        EngineAudioSynthesis::Settings settings = dryAudioSettings();
+        settings.gain_per_kPa = 0.3f;
+        settings.reverbMix = reverbMix;
+        EngineAudioSynthesis audio(settings);
+        std::vector<float> pressure(150'000, 101.325f);
+        std::fill_n(pressure.begin(), 10, 102.325f);  // small enough to stay below the limiter
+        std::vector<float> output;
+        for (std::size_t i = 0; i < pressure.size(); i += 1'000) {
+            const std::vector<float> chunk(pressure.begin() + i, pressure.begin() + i + 1'000);
+            const auto& samples = audio.synthesizeSamples(chunk, 1e-5);
+            output.insert(output.end(), samples.begin(), samples.end());
+        }
+        return output;
+    };
+    const auto energy = [](const std::vector<float>& samples, double from_s, double to_s) {
+        double sum = 0;
+        for (std::size_t i = static_cast<std::size_t>(from_s * 48'000); i < static_cast<std::size_t>(to_s * 48'000); ++i) {
+            sum += static_cast<double>(samples[i]) * samples[i];
+        }
+        return sum;
+    };
+    const auto dry = impulseResponse(0);
+    const auto wet = impulseResponse(0.4f);
+    const auto directPeak = [](const std::vector<float>& samples) {
+        // The direct sound arrives before the 20 ms pre-delay lets any reverberation through.
+        double peak = 0;
+        for (std::size_t i = 0; i < 480; ++i) {
+            peak = std::max(peak, std::abs(static_cast<double>(samples[i])));
+        }
+        return peak;
+    };
+    near(directPeak(wet), 0.6 * directPeak(dry), 1e-6, "A 40 % wet mix must keep 60 % of the dry sound");
+    const double earlyTail = energy(wet, 0.1, 0.4);
+    require(earlyTail > 100 * energy(dry, 0.1, 0.4) + 1e-12, "The reverb must continue the sound after a pulse");
+    require(energy(wet, 1.0, 1.3) < 0.1 * earlyTail, "The reverb tail must die away");
 }
 
 void transmissionLocksDriveshaftToCrankshaft() {
@@ -1444,6 +1586,7 @@ int main() {
         twoStrokeEngineRunsOnItsOwnCombustion, camValveFollowsFourStrokeCycle, fuelInjectorAlwaysHoldsFreshMixture,
         sparkplugWindowWrapsAroundFullTurn, magnetoSuppliesOneSparkPerPulse,
         transmissionLocksDriveshaftToCrankshaft, audioSynthesisResamplesExhaustPulses,
+        audioCompressorRidesTheLoudnessSlowly, audioReverbLeavesDecayingTail,
         pipeWallExchangesHeatWithGasAndSurroundings, v12AircraftEngineFiresInMerlinOrder,
         v8AircraftEngineFiresInOrder, engineWorkThreadRunsInRealTimeAndStopsSafely,
         throttleAndMixtureControlTheV8Intake};
