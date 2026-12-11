@@ -72,4 +72,16 @@ public:
         return injector;
     }
 
+    // Air intake (scoop and air filter) that always holds fresh ambient air, e.g. upstream of a carburettor.
+    template<typename T>
+    static PipeComponent<T> createAirInlet(T volume_m3 = T(0.001)) {
+        PipeComponent<T> inlet(
+            FuelComposition<T>::createEnvironmentAir(T(Constants::roomTemperature_Kelvin), volume_m3),
+            Constants::roomTemperature_Kelvin,
+            volume_m3
+        );
+        inlet.setFixedState(true);
+        return inlet;
+    }
+
 };

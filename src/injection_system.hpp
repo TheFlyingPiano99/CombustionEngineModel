@@ -97,12 +97,7 @@ public:
         if (airFlow_kg_s <= T(0) || floatBowlFuel_kg <= 0) {
             return;
         }
-        const auto& air = throttleConnection->getFirstComponent().getComposition();
-        const T airDensity_kg_m3 = air.mass_kg * (T(1) - air.liquidFuelFraction)
-                                   / throttleConnection->getFirstComponent().getVolume_m3();
-        const T metered = std::min(T(floatBowlFuel_kg),
-                                   getJetFlowCoefficient() * std::sqrt(parameters.fuelDensity_kg_m3 / airDensity_kg_m3)
-                                       * airFlow_kg_s * deltaTime);
+        const T metered = std::min(T(floatBowlFuel_kg), getMeteredFuelAirRatio() * airFlow_kg_s * deltaTime);
         if (!std::isfinite(metered)) {
             throw std::runtime_error("Carburettor fuel flow is not representable");
         }
@@ -155,6 +150,15 @@ public:
     T getFuelFlowRate_kg_s() const { return fuelFlowRate_kg_s; }
     // Air drawn into the intake manifold; negative during reversion.
     T getAirFlowRate_kg_s() const { return throttleConnection->getMassFlowRate_kg_s(); }
+
+    // Fuel-air mass ratio the main jet meters at the current inlet air density and mixture setting
+    // (while the float bowl holds fuel).
+    T getMeteredFuelAirRatio() const {
+        const auto& inlet = throttleConnection->getFirstComponent();
+        const auto& air = inlet.getComposition();
+        const T airDensity_kg_m3 = air.mass_kg * (T(1) - air.liquidFuelFraction) / inlet.getVolume_m3();
+        return getJetFlowCoefficient() * std::sqrt(parameters.fuelDensity_kg_m3 / airDensity_kg_m3);
+    }
     const GasConnection<T>& getThrottleConnection() const { return *throttleConnection; }
     const InjectionSystemParameters<T>& getParameters() const { return parameters; }
 

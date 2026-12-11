@@ -8,7 +8,10 @@
 #include <memory>
 #include <numbers>
 #include <stdexcept>
+#include <optional>
 #include <vector>
+#include "atmospheric_propagation.hpp"
+#include "propeller_sound.hpp"
 
 /*
     Blocking 16-bit mono PCM output on the default audio device. The platform backends (WinMM on Windows, ALSA on
@@ -38,10 +41,12 @@ private:
     low-pass filtered against aliasing and resampled from the simulation rate to the output rate. The output rate
     signal chain is:
 
-        pulse * gain_per_kPa -> reverb -> compressor -> peak limiter -> volume
+        pulse * gain_per_kPa -> exhaust pipe resonance + propeller sound -> atmospheric propagation -> compressor
+            -> peak limiter -> volume
 
-    The reverb places the engine in natural surroundings (reflections from the ground and nearby buildings that
-    die away over reverbTime_s). The compressor evens out the loudness, and the limiter guarantees that no sample
+    The atmospheric propagation (AtmosphericPropagation) carries the sound outdoors to a listener on an airfield:
+    ground reflection, echoes from a hangar, buildings, a tree line and hills, a diffuse scattered tail, air
+    absorption and wind turbulence. The compressor evens out the loudness, and the limiter guarantees that no sample
     exceeds limiterCeiling_dBFS, whatever the engine does, before the volume (at most 1) scales it down.
 
     Audio is timed in simulated time: playback blocks while the device queue is full, which keeps a
@@ -52,13 +57,16 @@ class EngineAudioSynthesis {
 public:
     struct Settings {
         unsigned sampleRate_Hz = 48000;
-        float gain_per_kPa = 0.3f;              // drive: amplitude per kPa of exhaust pressure pulse into the effects
-        float highPassCutoff_Hz = 20.0f;        // removes the mean exhaust pressure
+        float gain_per_kPa = 0.4f;              // drive: amplitude per kPa of exhaust pressure pulse into the effects
+        float highPassCutoff_Hz = 40.0f;        // removes the mean exhaust pressure
 
-        float reverbMix = 0.4f;                 // wet fraction: output = (1 - mix) dry + mix reverb; 0 disables it
-        float reverbTime_s = 1.2f;              // time for the reverberation to decay by 60 dB
-        float reverbPreDelay_s = 0.02f;         // delay of the first reflections behind the direct sound
-        float reverbDamping = 0.4f;             // high frequency absorption per reflection, in [0, 1)
+        // Outdoor surroundings; atmosphere.wetMix is the RMS fraction of reflected sound (0.4: 60 % direct, 40 % reflected).
+        bool enableAtmosphere = true;
+        AtmosphericPropagation::Settings atmosphere{.listenerDistance_m = 2.5f};
+
+        // Propeller aeroacoustics; silent until setPropellerOperatingPoint reports a turning propeller.
+        bool enablePropeller = true;
+        PropellerSound::Settings propeller;
 
         bool enableCompressor = true;
         // Slow "glue" compressor on the RMS level: it rides the overall loudness instead of every exhaust pulse.
@@ -83,9 +91,8 @@ public:
     explicit EngineAudioSynthesis(const Settings& settings) : settings(settings) {
         const auto positive = [](double value) { return std::isfinite(value) && value > 0; };
         if (settings.sampleRate_Hz == 0 || !positive(settings.bufferLatency_s) || !(settings.highPassCutoff_Hz >= 0)
-            || !std::isfinite(settings.gain_per_kPa) || !(settings.reverbMix >= 0 && settings.reverbMix <= 1) || !positive(settings.reverbTime_s)
-            || !(settings.reverbPreDelay_s >= 0 && settings.reverbPreDelay_s <= 1)
-            || !(settings.reverbDamping >= 0 && settings.reverbDamping < 1) || !(settings.compressorRatio >= 1)
+            || !std::isfinite(settings.gain_per_kPa)
+            || !(settings.compressorRatio >= 1)
             || !(settings.compressorKnee_dB >= 0) || !positive(settings.compressorAttack_s)
             || !positive(settings.compressorRelease_s) || !positive(settings.compressorRms_s)
             || !std::isfinite(settings.compressorThreshold_dBFS)
@@ -98,8 +105,11 @@ public:
             64, static_cast<std::size_t>(settings.sampleRate_Hz * settings.bufferLatency_s / 4));
         volumeRampPerSample = 1.0 - std::exp(-1.0 / (volumeRampTime_s * settings.sampleRate_Hz));
         configureDynamics();
-        if (settings.reverbMix > 0) {
-            configureReverb();
+        if (settings.enableAtmosphere) {
+            atmosphere.emplace(settings.atmosphere, double(settings.sampleRate_Hz));
+        }
+        if (settings.enablePropeller) {
+            propeller.emplace(settings.propeller, double(settings.sampleRate_Hz));
         }
         pendingBlock.reserve(blockSize);
         if (settings.enablePlayback) {
@@ -147,6 +157,12 @@ public:
             volumePrimed = true;
         }
         synthesized.clear();
+        if (propeller) {
+            propeller->setOperatingPoint(propellerRPM.load(std::memory_order_relaxed),
+                                         propellerPower_W.load(std::memory_order_relaxed));
+            propeller->setTipVortexEnabled(tipVortexEnabled.load(std::memory_order_relaxed));
+            propeller->setPropwashEnabled(propwashEnabled.load(std::memory_order_relaxed));
+        }
         for (float pressure_kPa : exhaustPressureBuffer) {
             const double x = pressure_kPa;
             if (!filtersPrimed) {
@@ -194,94 +210,32 @@ public:
 
     float getVolume() const { return volume.load(std::memory_order_relaxed); }
 
+    /*
+        Propeller speed (rpm) and the shaft power it absorbs (W), which drive the propeller sound. May be called from
+        any thread; the next synthesized chunk picks them up and the sound glides to them.
+    */
+    void setPropellerOperatingPoint(float rpm, float absorbedPower_W) {
+        propellerRPM.store(rpm, std::memory_order_relaxed);
+        propellerPower_W.store(absorbedPower_W, std::memory_order_relaxed);
+    }
+
+    // Exhaust gas temperature in the pipes (K), which tunes their resonances. May be called from any thread.
+    void setExhaustGasTemperature(float temperature_Kelvin) {
+        exhaustGasTemperature_Kelvin.store(temperature_Kelvin, std::memory_order_relaxed);
+    }
+
+    // Switch the propeller sound sources on and off from any thread; they fade in and out over 50 ms.
+    void setTipVortexSoundEnabled(bool enabled) { tipVortexEnabled.store(enabled, std::memory_order_relaxed); }
+    bool isTipVortexSoundEnabled() const { return tipVortexEnabled.load(std::memory_order_relaxed); }
+    void setPropwashSoundEnabled(bool enabled) { propwashEnabled.store(enabled, std::memory_order_relaxed); }
+    bool isPropwashSoundEnabled() const { return propwashEnabled.load(std::memory_order_relaxed); }
+
     // Current compressor gain reduction in dB (0 or negative); read it from the synthesizing thread.
     double getCompressorGainReduction_dB() const { return compressorGainReduction_dB; }
 
     const Settings& getSettings() const { return settings; }
 
 private:
-    /*
-        Schroeder/Moorer reverberator (as in Freeverb): parallel feedback comb filters with a low-pass in their
-        loops (air and surfaces absorb high frequencies) followed by series all-pass diffusers.
-    */
-    struct DelayLine {
-        std::vector<double> buffer;
-        std::size_t position = 0;
-
-        DelayLine() : DelayLine(1) {}
-        explicit DelayLine(std::size_t length) : buffer(std::max<std::size_t>(length, 1), 0.0) {}
-
-        double read() const { return buffer[position]; }
-
-        void write(double value) {
-            buffer[position] = value;
-            position = position + 1 == buffer.size() ? 0 : position + 1;
-        }
-    };
-
-    struct CombFilter {
-        DelayLine delay;
-        double feedback = 0;
-        double damping = 0;
-        double lowPassState = 0;
-
-        double process(double input) {
-            const double output = delay.read();
-            lowPassState = output * (1 - damping) + lowPassState * damping;
-            delay.write(input + lowPassState * feedback);
-            return output;
-        }
-    };
-
-    struct AllPassFilter {
-        DelayLine delay;
-        static constexpr double feedback = 0.5;
-
-        double process(double input) {
-            const double delayed = delay.read();
-            delay.write(input + delayed * feedback);
-            return delayed - input;
-        }
-    };
-
-    void configureReverb() {
-        // Freeverb's mutually prime delays at 44.1 kHz, scaled to the output rate.
-        constexpr std::array<int, 8> combLengths{1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617};
-        constexpr std::array<int, 4> allPassLengths{556, 441, 341, 225};
-        const double rate = settings.sampleRate_Hz;
-        const auto scaled = [&](int length) { return static_cast<std::size_t>(std::lround(length * rate / 44100.0)); };
-        double combPowerGain = 0;
-        for (std::size_t i = 0; i < combs.size(); ++i) {
-            const std::size_t length = scaled(combLengths[i]);
-            combs[i].delay = DelayLine(length);
-            // Decays by 60 dB (a factor 1000) in reverbTime_s.
-            combs[i].feedback = std::pow(10.0, -3.0 * double(length) / (rate * settings.reverbTime_s));
-            combs[i].damping = settings.reverbDamping;
-            combPowerGain += 1 / (1 - combs[i].feedback * combs[i].feedback);
-        }
-        for (std::size_t i = 0; i < allPasses.size(); ++i) {
-            allPasses[i].delay = DelayLine(scaled(allPassLengths[i]));
-        }
-        // Normalized so that, for a noise-like input, the full reverberation is about as loud as the dry sound.
-        reverbGain = settings.reverbMix / std::sqrt(combPowerGain);
-        dryGain = 1.0 - settings.reverbMix;
-        preDelay = DelayLine(static_cast<std::size_t>(std::lround(settings.reverbPreDelay_s * rate)) + 1);
-        reverbEnabled = true;
-    }
-
-    double reverb(double input) {
-        preDelay.write(input);
-        const double delayed = preDelay.read();
-        double wet = 0;
-        for (auto& comb : combs) {
-            wet += comb.process(delayed);
-        }
-        for (auto& allPass : allPasses) {
-            wet = allPass.process(wet);
-        }
-        return wet * reverbGain;
-    }
-
     void configureDynamics() {
         const double rate = settings.sampleRate_Hz;
         compressorAttack = 1 - std::exp(-1 / (settings.compressorAttack_s * rate));
@@ -311,11 +265,17 @@ private:
         return slope * over;
     }
 
-    // One output rate sample through drive, reverb, compressor and peak limiter.
+    // One output rate sample through drive, exhaust resonance, propeller sound, atmospheric propagation, compressor
+    // and peak limiter.
     double processOutputSample(double pulse_kPa) {
         double sample = std::isfinite(pulse_kPa) ? settings.gain_per_kPa * pulse_kPa : 0.0;
-        if (reverbEnabled) {
-            sample = dryGain * sample + reverb(sample);
+        // Only the exhaust pulses ring in the pipes; the propeller is added after them, and the atmosphere
+        // carries both to the listener.
+        if (propeller) {
+            sample += propeller->process();
+        }
+        if (atmosphere) {
+            sample = atmosphere->process(sample);
         }
         if (settings.enableCompressor) {
             compressorMeanSquare += (sample * sample - compressorMeanSquare) * compressorRmsRate;
@@ -418,12 +378,13 @@ private:
     double previousFiltered = 0;
     double timeUntilNextOutput_s = 0;
 
-    bool reverbEnabled = false;
-    std::array<CombFilter, 8> combs{};
-    std::array<AllPassFilter, 4> allPasses{};
-    DelayLine preDelay;
-    double reverbGain = 0;
-    double dryGain = 1;
+    std::optional<AtmosphericPropagation> atmosphere;
+    std::optional<PropellerSound> propeller;
+    std::atomic<float> exhaustGasTemperature_Kelvin{288.15f};
+    std::atomic<float> propellerRPM{0.0f};
+    std::atomic<float> propellerPower_W{0.0f};
+    std::atomic<bool> tipVortexEnabled{true};
+    std::atomic<bool> propwashEnabled{true};
 
     double compressorAttack = 1;
     double compressorRelease = 1;

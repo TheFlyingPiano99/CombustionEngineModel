@@ -945,13 +945,15 @@ void fuelInjectorAlwaysHoldsFreshMixture() {
          "The engine's intake must stay at ambient pressure");
 }
 
-// Audio settings without reverb and compressor, so the output is the filtered pulse times the gain.
+// Audio settings without atmosphere, compressor, exhaust resonance and propeller, so the output is the filtered
+// pulse times the gain.
 EngineAudioSynthesis::Settings dryAudioSettings() {
     EngineAudioSynthesis::Settings settings;
     settings.enablePlayback = false;
     settings.gain_per_kPa = 0.08f;
-    settings.reverbMix = 0;
+    settings.enableAtmosphere = false;
     settings.enableCompressor = false;
+    settings.enablePropeller = false;
     return settings;
 }
 
@@ -1112,13 +1114,13 @@ void audioCompressorRidesTheLoudnessSlowly() {
             "A slow release must hold most of the gain reduction after the level drops");
 }
 
-void audioReverbLeavesDecayingTail() {
-    const auto impulseResponse = [](float reverbMix) {
+void audioAtmosphereLeavesDecayingTail() {
+    const auto impulseResponse = [](bool atmosphere) {
         EngineAudioSynthesis::Settings settings = dryAudioSettings();
         settings.gain_per_kPa = 0.3f;
-        settings.reverbMix = reverbMix;
+        settings.enableAtmosphere = atmosphere;
         EngineAudioSynthesis audio(settings);
-        std::vector<float> pressure(150'000, 101.325f);
+        std::vector<float> pressure(450'000, 101.325f);
         std::fill_n(pressure.begin(), 10, 102.325f);  // small enough to stay below the limiter
         std::vector<float> output;
         for (std::size_t i = 0; i < pressure.size(); i += 1'000) {
@@ -1135,20 +1137,158 @@ void audioReverbLeavesDecayingTail() {
         }
         return sum;
     };
-    const auto dry = impulseResponse(0);
-    const auto wet = impulseResponse(0.4f);
-    const auto directPeak = [](const std::vector<float>& samples) {
-        // The direct sound arrives before the 20 ms pre-delay lets any reverberation through.
-        double peak = 0;
-        for (std::size_t i = 0; i < 900; ++i) {
-            peak = std::max(peak, std::abs(static_cast<double>(samples[i])));
+    const auto dry = impulseResponse(false);
+    const auto outdoor = impulseResponse(true);
+    const double echoes = energy(outdoor, 0.1, 0.8);
+    require(echoes > 100 * energy(dry, 0.1, 0.8) + 1e-12, "The surroundings must return echoes of a pulse");
+    require(energy(outdoor, 4.0, 4.4) < 0.01 * echoes, "The echoes and the scattered tail must die away");
+}
+
+void propellerSoundFollowsBladesAndSlipstream() {
+    constexpr double rate = 48'000;
+    // RMS over `duration_s` after settling, and the amplitude of the blade passing tone in it.
+    const auto measure = [&](PropellerSound& sound, double rpm, double power_W, double duration_s) {
+        sound.setOperatingPoint(rpm, power_W);
+        for (int i = 0; i < 0.3 * rate; ++i) {
+            sound.process();
         }
-        return peak;
+        const double frequency_Hz = rpm / 60 * sound.getSettings().bladeCount;
+        double energy = 0, inPhase = 0, quadrature = 0;
+        const auto count = static_cast<std::size_t>(duration_s * rate);
+        for (std::size_t i = 0; i < count; ++i) {
+            const double sample = sound.process();
+            const double angle = 2 * std::numbers::pi * frequency_Hz * double(i) / rate;
+            energy += sample * sample;
+            inPhase += sample * std::cos(angle);
+            quadrature += sample * std::sin(angle);
+        }
+        const double n = double(count);
+        return std::pair{std::sqrt(energy / n), 2 * std::hypot(inPhase, quadrature) / n};
     };
-    near(directPeak(wet), 0.6 * directPeak(dry), 1e-6, "A 40 % wet mix must keep 60 % of the dry sound");
-    const double earlyTail = energy(wet, 0.1, 0.4);
-    require(earlyTail > 100 * energy(dry, 0.1, 0.4) + 1e-12, "The reverb must continue the sound after a pulse");
-    require(energy(wet, 1.0, 1.3) < 0.1 * earlyTail, "The reverb tail must die away");
+
+    PropellerSound tips({}, rate);
+    tips.setPropwashEnabled(false);
+    near(measure(tips, 0, 0, 0.2).first, 0, 1e-12, "A standing propeller must be silent");
+    const auto [slowRms, slowTone] = measure(tips, 1200, 0, 1);
+    const auto [fastRms, fastTone] = measure(tips, 2400, 0, 1);
+    near(tips.getBladePassingFrequency_Hz(), 80, 1e-3, "Two blades at 2400 rpm pass 80 times a second");
+    near(fastRms / slowRms, 8, 1.2, "The tip sound pressure must grow with the cube of the tip Mach number");
+    require(fastTone > 0.2 * fastRms, "The tip sound must carry the blade passing tone");
+
+    PropellerSound wash({}, rate);
+    wash.setTipVortexEnabled(false);
+    require(measure(wash, 2000, 0, 0.2).first < 1e-12, "An unloaded propeller must not blow a slipstream");
+    const double rms100 = measure(wash, 2000, 100e3, 2).first;
+    near(wash.getSlipstreamSpeed_m_s(), 24.33, 0.05, "Momentum theory: v = cbrt(P / (2 rho A))");
+    const double rms200 = measure(wash, 2000, 200e3, 2).first;
+    near(rms200 / rms100, std::pow(2.0, 4.0 / 3), 0.5, "The propwash pressure must grow with the fourth power of v");
+
+    // Switching off fades out without a click; then the propeller is silent.
+    wash.setPropwashEnabled(false);
+    double previous = wash.process();
+    double largestStep = 0;
+    for (int i = 0; i < 0.5 * rate; ++i) {
+        const double sample = wash.process();
+        largestStep = std::max(largestStep, std::abs(sample - previous));
+        previous = sample;
+    }
+    require(std::abs(previous) < 1e-9, "A switched off propeller sound must fall silent");
+    require(largestStep < 4 * rms200, "Switching the propeller sound off must fade instead of clicking");
+
+    // In the synthesizer the propeller is heard on top of the exhaust, and switches on any thread.
+    EngineAudioSynthesis::Settings settings = dryAudioSettings();
+    settings.enablePropeller = true;
+    EngineAudioSynthesis audio(settings);
+    audio.setPropellerOperatingPoint(2400, 100e3);
+    const std::vector<float> calm(20'000, 101.325f);
+    audio.synthesizeSamples(calm, 1e-5);
+    std::vector<float> heard = audio.synthesizeSamples(calm, 1e-5);
+    require(rmsOfTail(heard, heard.size()) > 0.01, "The synthesizer must play the propeller sound");
+    audio.setTipVortexSoundEnabled(false);
+    audio.setPropwashSoundEnabled(false);
+    audio.synthesizeSamples(calm, 1e-5);
+    heard = audio.synthesizeSamples(calm, 1e-5);
+    require(!audio.isTipVortexSoundEnabled() && !audio.isPropwashSoundEnabled()
+            && rmsOfTail(heard, heard.size()) < 1e-6, "Both propeller sounds must switch off");
+
+    bool rejected = false;
+    try {
+        PropellerSound invalid({.bladeCount = 0}, rate);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected, "A propeller without blades must be rejected");
+}
+
+void atmosphericPropagationModelsOutdoorPaths() {
+    near(1000 * AtmosphericPropagation::airAbsorption_dB_m(1000, 293.15, 70, 101.325), 4.98, 0.1,
+         "Air absorption at 1 kHz must match ISO 9613-1");
+    near(1000 * AtmosphericPropagation::airAbsorption_dB_m(4000, 293.15, 70, 101.325), 22.9, 0.5,
+         "Air absorption at 4 kHz must match ISO 9613-1");
+    near(AtmosphericPropagation::speedOfSound(293.15), 343.3, 0.5, "Speed of sound at 20 degrees Celsius");
+
+    constexpr double rate = 48'000;
+    const auto impulseResponse = [&](const AtmosphericPropagation::Settings& settings, std::size_t length) {
+        AtmosphericPropagation atmosphere(settings, rate);
+        std::vector<double> response(length);
+        for (std::size_t i = 0; i < length; ++i) {
+            response[i] = atmosphere.process(i == 0 ? 1.0 : 0.0);
+        }
+        return response;
+    };
+
+    // A single clean wall: its echo arrives at the extra path length over the speed of sound.
+    AtmosphericPropagation::Settings wall;
+    wall.turbulence = 0;
+    wall.scatteringLevel = 0;
+    wall.reflectors = {{-20, 35, 0.8f, 0, 0}};
+    const double echoDelay = AtmosphericPropagation(wall, rate).getEchoDelay_s(wall.reflectors[0]) * rate;
+    const auto response = impulseResponse(wall, static_cast<std::size_t>(echoDelay) + 2'000);
+    std::size_t peak = 1'000;
+    for (std::size_t i = 1'000; i < response.size(); ++i) {
+        if (std::abs(response[i]) > std::abs(response[peak])) {
+            peak = i;
+        }
+    }
+    require(std::abs(double(peak) - echoDelay) < 3, "The wall echo must arrive after its extra travel time");
+
+    // The ground reflection interferes with the direct sound shortly after it.
+    auto noGround = wall;
+    noGround.groundReflectivity = 0;
+    const auto withoutGround = impulseResponse(noGround, 200);
+    const std::size_t groundDelay =
+        static_cast<std::size_t>(std::lround(AtmosphericPropagation(wall, rate).getGroundReflectionDelay_s() * rate));
+    require(std::abs(response[groundDelay + 1]) > 0.05 * response[0]
+                && std::abs(withoutGround[groundDelay + 1]) < 1e-6 * withoutGround[0],
+            "The ground reflection must follow the direct sound");
+
+    // Default airfield with wind: the RMS level is the crossfade of direct and returned sound, and stays finite.
+    AtmosphericPropagation airfield({}, rate);
+    std::uint32_t seed = 12345;
+    double inputEnergy = 0;
+    double outputEnergy = 0;
+    for (std::size_t i = 0; i < 8 * std::size_t(rate); ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        const double noise = double(seed >> 8) / double(1u << 24) - 0.5;
+        const double output = airfield.process(noise);
+        require(std::isfinite(output), "Atmospheric propagation must stay finite");
+        if (i > 2 * std::size_t(rate)) {
+            inputEnergy += noise * noise;
+            outputEnergy += output * output;
+        }
+    }
+    near(std::sqrt(outputEnergy / inputEnergy), std::sqrt(0.6 * 0.6 + 0.4 * 0.4), 0.15,
+         "A 40 % wet mix must keep the loudness of uncorrelated direct and returned sound");
+
+    bool rejected = false;
+    try {
+        AtmosphericPropagation::Settings invalid;
+        invalid.relativeHumidity_percent = 120;
+        AtmosphericPropagation(invalid, rate);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected, "Invalid atmospheric settings must be rejected");
 }
 
 void transmissionLocksDriveshaftToCrankshaft() {
@@ -1549,29 +1689,35 @@ void throttleAndMixtureControlTheV8Intake() {
 
     V8AircraftEngineParameters<double> params;
     auto engine = createV8AircraftEngine<double>(params);
-    const double fullArea = 0.25 * std::numbers::pi * params.throttleBoreDiameter_m * params.throttleBoreDiameter_m;
+    require(engine.hasInjectionSystem() && engine.hasThrottle() && engine.hasMixtureControl(),
+            "The V8 must be fed by its carburettor");
+    const auto& carburettor = params.carburettor;
+    const double fullArea =
+        0.25 * std::numbers::pi * carburettor.throttleBoreDiameter_m * carburettor.throttleBoreDiameter_m;
     const auto throttleArea = [&] { return engine.getGasConnection(V8Connection::throttle).getOpeningArea_m2(); };
     near(throttleArea(), fullArea, fullArea * 1e-12, "Wide open throttle must open the full area");
     engine.setThrottle(0);
-    near(throttleArea(), params.idleThrottleOpening * fullArea, fullArea * 1e-12,
+    near(throttleArea(), carburettor.idleThrottleOpening * fullArea, fullArea * 1e-12,
          "A closed throttle must rest on the idle stop");
     engine.setThrottle(0.5);
-    const double butterfly = 1 - std::cos(0.25 * std::numbers::pi);
-    near(throttleArea(), fullArea * (params.idleThrottleOpening + (1 - params.idleThrottleOpening) * butterfly),
-         fullArea * 1e-12, "The throttle area must follow the butterfly plate angle");
+    near(throttleArea(), fullArea * (carburettor.idleThrottleOpening + (1 - carburettor.idleThrottleOpening) * 0.5),
+         fullArea * 1e-12, "The throttle area must grow linearly with the throttle position");
     require(throwsLogicError([&] { engine.setThrottle(1.5); }), "Throttle positions outside [0, 1] must be rejected");
+    require(throwsLogicError([&] { engine.configureThrottle(V8Connection::throttle, 0.002); }),
+            "A carburetted engine must not accept a second throttle");
 
-    const auto carburettorFuel = [&] {
-        const auto& composition = engine.getPipeComponent(V8Pipe::carburettor).getComposition();
-        return composition.liquidFuelFraction + composition.vaporisedFuelFraction + composition.gasFuelFraction;
+    // The main jet meters fuel in proportion to the mixture setting.
+    const auto fuelAirRatio = [&] {
+        const double fraction = engine.getMixtureFuelMassFraction();
+        return fraction / (1 - fraction);
     };
+    engine.setMixture(1);
+    const double fullRichRatio = fuelAirRatio();
+    require(fullRichRatio > 1 / 16.0 && fullRichRatio < 1 / 9.0, "Full rich must be a rich but burnable mixture");
     engine.setMixture(0.5);
-    near(carburettorFuel(), 0.5 * params.fullRichFuelMassFraction, 1e-12,
-         "The mixture setting must scale the carburettor fuel fraction");
-    near(engine.getMixtureFuelMassFraction(), 0.5 * params.fullRichFuelMassFraction, 1e-15,
-         "The reported fuel fraction must match the carburettor");
+    near(fuelAirRatio(), 0.5 * fullRichRatio, 1e-12, "The mixture setting must scale the metered fuel-air ratio");
     engine.setMixture(0);
-    near(carburettorFuel(), 0, 1e-15, "Idle cut-off must leave pure air in the carburettor");
+    near(engine.getMixtureFuelMassFraction(), 0, 1e-15, "Idle cut-off must meter no fuel");
     engine.setMixture(params.mixture);
 
     // Run with a wide open and then a closed throttle: closing it must starve the manifold.
@@ -1580,19 +1726,86 @@ void throttleAndMixtureControlTheV8Intake() {
             engine.evolveState(1e-5);
         }
     };
+    const double tankBefore = engine.getFuelTank_kg() + engine.getFloatBowlFuel_kg();
     engine.setThrottle(1);
-    engine.setCrankshaftExternalTorque_Nm(1500);
+    engine.setStarterEngaged(true);
     runFor(0.3);
-    engine.setCrankshaftExternalTorque_Nm(0);
+    engine.setStarterEngaged(false);
     const double massBefore = engine.getPipeConnectionTransferredMass_kg(V8Connection::throttle);
+    const double fuelBefore = engine.getTotalFuelConsumed_kg();
     runFor(0.2);
     const double openFlow = engine.getPipeConnectionTransferredMass_kg(V8Connection::throttle) - massBefore;
+    const double openFuel = engine.getTotalFuelConsumed_kg() - fuelBefore;
     const double openPressure = engine.getPipeComponent(V8Pipe::intake).getPressure_kPa();
+    require(openFlow > 0, "Air must flow through the throttle into the manifold");
+    near(openFuel / openFlow, fuelAirRatio(), 0.1 * fuelAirRatio(),
+         "The carburettor must meter fuel in proportion to the air drawn through the throttle");
+    near(engine.getFuelTank_kg() + engine.getFloatBowlFuel_kg(), tankBefore - engine.getTotalFuelConsumed_kg(), 1e-9,
+         "Metered fuel must come out of the tank and the float bowl");
     engine.setThrottle(0);
     runFor(0.3);
-    require(openFlow > 0, "Air must flow through the throttle into the manifold");
     require(engine.getPipeComponent(V8Pipe::intake).getPressure_kPa() < openPressure - 10,
             "Closing the throttle must lower the manifold pressure");
+}
+
+void injectedLiquidFuelJoinsTheCharge() {
+    auto air = FuelComposition<double>::createEnvironmentAir(300, 0.001);
+    const double mass = air.mass_kg;
+    auto charge = air;
+    charge.addLiquidFuel(1e-4, 300, 95);
+    near(charge.mass_kg, mass + 1e-4, 1e-15, "Injected fuel must add its mass");
+    near(charge.liquidFuelFraction * charge.mass_kg, 1e-4, 1e-15, "Injected fuel must arrive as liquid");
+    near(charge.getTemperature_Kelvin(), 300, 1e-9, "Fuel at the charge temperature must not change it (energy conservation)");
+    auto cooled = air;
+    cooled.addLiquidFuel(1e-4, 250, 95);
+    require(cooled.getTemperature_Kelvin() < 300 && cooled.getTemperature_Kelvin() > 250,
+            "Fuel and air must settle at a common temperature in between");
+
+    bool rejected = false;
+    try {
+        charge.addLiquidFuel(1e-5, 290, 87);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected, "Fuel with a different octane rating must not mix into a fuelled charge");
+
+    auto inlet = PipeFactory::createAirInlet<double>();
+    rejected = false;
+    try {
+        inlet.injectLiquidFuel(1e-5, 290, 95);
+    } catch (const std::logic_error&) {
+        rejected = true;
+    }
+    require(rejected, "Fuel must not be injected into a fixed-state pipe");
+}
+
+void starterCranksOnlyAtCrankingSpeed() {
+    // Magnetos off: the starter alone must settle at a slow cranking speed instead of spinning the engine up.
+    auto engine = createV8AircraftEngine<double>({.throttle = 0.1});
+    for (std::size_t magneto = 0; magneto < engine.getMagnetoCount(); ++magneto) {
+        engine.setMagnetoEnabled(magneto, false);
+    }
+    const double noLoad_rpm = engine.getStarterParameters().noLoadSpeed_rpm;
+    engine.setStarterEngaged(true);
+    double peak_rpm = 0;
+    for (double t = 0; t < 3; t += 1e-5) {
+        engine.evolveState(1e-5);
+        if (t > 1) {
+            peak_rpm = std::max(peak_rpm, engine.getCranckshaftRPM());
+        }
+    }
+    require(peak_rpm > 150 && peak_rpm < noLoad_rpm, "The starter must crank at a slow, magneto-sparking speed");
+
+    // A running engine overruns the starter clutch: no torque, no braking.
+    engine.setStarterEngaged(false);
+    engine.getCrankshaft()->setSpeed_rad_s(2 * noLoad_rpm * std::numbers::pi / 30);
+    engine.setStarterEngaged(true);
+    near(engine.getStarterTorque_Nm(), 0, 0, "The overrunning clutch must free the starter above its speed");
+    engine.getCrankshaft()->setSpeed_rad_s(0);
+    near(engine.getStarterTorque_Nm(), engine.getStarterParameters().stallTorque_Nm, 1e-9,
+         "At standstill the starter delivers its stall torque");
+    engine.setStarterEngaged(false);
+    near(engine.getStarterTorque_Nm(), 0, 0, "A released starter delivers no torque");
 }}
 
 int main() {
@@ -1608,10 +1821,11 @@ int main() {
         twoStrokeEngineRunsOnItsOwnCombustion, camValveFollowsFourStrokeCycle, fuelInjectorAlwaysHoldsFreshMixture,
         sparkplugWindowWrapsAroundFullTurn, magnetoSuppliesOneSparkPerPulse,
         transmissionLocksDriveshaftToCrankshaft, audioSynthesisResamplesExhaustPulses,
-        audioLimiterLowersGainAheadOfPeaks, audioCompressorRidesTheLoudnessSlowly, audioReverbLeavesDecayingTail,
+        audioLimiterLowersGainAheadOfPeaks, audioCompressorRidesTheLoudnessSlowly, audioAtmosphereLeavesDecayingTail,
+        atmosphericPropagationModelsOutdoorPaths, propellerSoundFollowsBladesAndSlipstream,
         pipeWallExchangesHeatWithGasAndSurroundings, v12AircraftEngineFiresInMerlinOrder,
         v8AircraftEngineFiresInOrder, engineWorkThreadRunsInRealTimeAndStopsSafely,
-        throttleAndMixtureControlTheV8Intake};
+        throttleAndMixtureControlTheV8Intake, injectedLiquidFuelJoinsTheCharge, starterCranksOnlyAtCrankingSpeed};
     for (std::size_t testIndex = 0; testIndex < tests.size(); ++testIndex) {
         try {
             tests[testIndex]();

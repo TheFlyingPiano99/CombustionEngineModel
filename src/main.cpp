@@ -16,7 +16,6 @@
 
 namespace {
     constexpr double audioSamplePeriod_s = 1e-5;
-    constexpr float starterTorque_Nm = 1500;
     constexpr std::size_t oscilloscopeSamples = 5000;      // 50 ms of exhaust pressure
     constexpr double flowAveragingTime_s = 0.25;
     constexpr float displaySmoothingTime_s = 0.3f;         // damping of the pulsating pressure/temperature readouts
@@ -47,6 +46,11 @@ namespace {
 
         // Thread-safe; takes effect smoothly while the pump is playing.
         void setVolume(float amplitude) { audio.setVolume(amplitude); }
+
+        void setTipVortexSoundEnabled(bool enabled) { audio.setTipVortexSoundEnabled(enabled); }
+        bool isTipVortexSoundEnabled() const { return audio.isTipVortexSoundEnabled(); }
+        void setPropwashSoundEnabled(bool enabled) { audio.setPropwashSoundEnabled(enabled); }
+        bool isPropwashSoundEnabled() const { return audio.isPropwashSoundEnabled(); }
 
         void start(Engine& engine) {
             stop();
@@ -90,6 +94,12 @@ namespace {
                             recentSamples.pop_front();
                         }
                     }
+                    // The propeller sound follows the propeller's speed and the power it turns into slipstream.
+                    audio.setPropellerOperatingPoint(engine.getDriveshaftRPM(), engine.getDriveshaftLoadPower_W());
+                    // The exhaust pipes resonate at the speed of sound in the gas they hold.
+                    audio.setExhaustGasTemperature(
+                        (engine.getPipeComponentState(V8Pipe::exhaustBankA).getTemperature_Kelvin()
+                         + engine.getPipeComponentState(V8Pipe::exhaustBankB).getTemperature_Kelvin()) / 2);
                     audio.synthesizeAudio(samples, audioSamplePeriod_s);
                 }
             } catch (const std::exception& exception) {
@@ -135,10 +145,10 @@ namespace {
         } else if (input.mixtureChange != 0) {
             engine.setMixture(std::clamp(engine.getMixture() + input.mixtureChange, 0.0f, 1.0f));
         }
-        // The electric starter turns the crankshaft while its key is held
+        // The electric starter cranks the crankshaft while its key is held; it cannot spin it past cranking speed
         if (input.starterHeld != starterEngaged) {
             starterEngaged = input.starterHeld;
-            engine.setCrankshaftExternalTorque_Nm(starterEngaged ? starterTorque_Nm : 0.0f);
+            engine.setStarterEngaged(starterEngaged);
         }
         const std::size_t magnetoCount = engine.getMagnetoCount();
         if (input.toggleAllMagnetos) {
@@ -163,7 +173,8 @@ namespace {
         }
     }
 
-    // Volume lever and mute switch. The lever is mapped to amplitude squared, which sounds about evenly spaced.
+    // Volume lever, mute switch and the propeller sound switches. The lever is mapped to amplitude squared, which
+    // sounds about evenly spaced.
     void applyVolume(ExhaustAudioPump& audio, const EngineControlInput& input, float& volume, bool& muted) {
         const float previous = volume;
         if (input.volumePosition) {
@@ -172,6 +183,12 @@ namespace {
         volume = std::clamp(volume + input.volumeChange, 0.0f, 1.0f);
         muted = input.toggleMute ? !muted : muted && volume <= previous;   // turning the volume up unmutes
         audio.setVolume(muted ? 0.0f : volume * volume);
+        if (input.toggleTipVortexSound) {
+            audio.setTipVortexSoundEnabled(!audio.isTipVortexSoundEnabled());
+        }
+        if (input.togglePropwashSound) {
+            audio.setPropwashSoundEnabled(!audio.isPropwashSoundEnabled());
+        }
     }
 }
 
@@ -193,7 +210,9 @@ int main() {
         audio.setVolume(volume * volume);
         double flowStartTime_s = 0;
         double flowStartMass_kg = 0;
+        double flowStartFuel_kg = 0;
         float carburettorFlow_kg_s = 0;
+        float fuelFlow_kg_s = 0;
         EngineDashboardData data;
         data.exhaustPressureSamplePeriod_s = audioSamplePeriod_s;
         data.manifoldPressure_kPa = data.exhaustTemperature_K = std::numeric_limits<float>::quiet_NaN();
@@ -212,8 +231,8 @@ int main() {
                 engine.startWorkThread();
                 audio.start(engine);
                 paused = failed = starterEngaged = false;
-                flowStartTime_s = flowStartMass_kg = 0;
-                carburettorFlow_kg_s = 0;
+                flowStartTime_s = flowStartMass_kg = flowStartFuel_kg = 0;
+                carburettorFlow_kg_s = fuelFlow_kg_s = 0;
                 data.manifoldPressure_kPa = data.exhaustTemperature_K = std::numeric_limits<float>::quiet_NaN();
                 status = "Engine reset";
             }
@@ -246,16 +265,27 @@ int main() {
             data.crankshaftRPM = engine.getCranckshaftRPM();
             data.propellerRPM = engine.getDriveshaftRPM();
             data.power_kW = engine.getDriveshaftLoadPower_W() / 1000;
+            // Air through the carburettor throat and fuel metered by the main jet, averaged over the same window
             const double carburettorMass_kg = engine.getPipeConnectionTransferredMass_kg(V8Connection::throttle);
+            const double fuelConsumed_kg = engine.getTotalFuelConsumed_kg();
             if (data.simulatedTime_s - flowStartTime_s >= flowAveragingTime_s) {
-                carburettorFlow_kg_s = float((carburettorMass_kg - flowStartMass_kg)
-                                             / (data.simulatedTime_s - flowStartTime_s));
+                const double interval_s = data.simulatedTime_s - flowStartTime_s;
+                carburettorFlow_kg_s = float((carburettorMass_kg - flowStartMass_kg) / interval_s);
+                fuelFlow_kg_s = float((fuelConsumed_kg - flowStartFuel_kg) / interval_s);
                 flowStartTime_s = data.simulatedTime_s;
                 flowStartMass_kg = carburettorMass_kg;
+                flowStartFuel_kg = fuelConsumed_kg;
             }
-            const float fuelFraction = engine.getMixtureFuelMassFraction();
-            data.fuelFlow_kg_h = std::max(0.0f, carburettorFlow_kg_s) * fuelFraction * 3600;
-            data.airFuelRatio = fuelFraction > 0 ? (1 - fuelFraction) / fuelFraction : 0;
+            data.fuelFlow_kg_h = std::max(0.0f, fuelFlow_kg_s) * 3600;
+            if (fuelFlow_kg_s > 1e-6f && carburettorFlow_kg_s > 0) {
+                data.airFuelRatio = carburettorFlow_kg_s / fuelFlow_kg_s;
+            } else {
+                // Engine stopped or no flow measured yet: the carburettor's metered ratio
+                const float fuelFraction = engine.getMixtureFuelMassFraction();
+                data.airFuelRatio = fuelFraction > 0 ? (1 - fuelFraction) / fuelFraction : 0;
+            }
+            data.fuelReserve_kg = engine.getFuelTank_kg() + engine.getFloatBowlFuel_kg();
+            data.fuelCapacity_kg = engine.getFuelTankCapacity_kg();
             const float frameDamping_s = paused ? 0.0f : frameTime_s;
             data.manifoldPressure_kPa = smooth(data.manifoldPressure_kPa,
                                                engine.getPipeComponentState(V8Pipe::intake).getPressure_kPa(),
@@ -273,6 +303,8 @@ int main() {
             data.mixture = engine.getMixture();
             data.volume = volume;
             data.muted = muted;
+            data.tipVortexSound = audio.isTipVortexSoundEnabled();
+            data.propwashSound = audio.isPropwashSoundEnabled();
             data.audioAvailable = audio.isPlaybackAvailable();
             data.starterEngaged = starterEngaged;
             data.clutchEngaged = engine.isClutchEngaged();

@@ -22,7 +22,11 @@ struct EngineDashboardData {
     float mixture = 0;
     float volume = 0;                             // volume lever position (0..1)
     float gearRatio = 1;                          // crankshaft speed / propeller speed
+    float fuelReserve_kg = 0;                     // fuel left in the tank
+    float fuelCapacity_kg = 0;                    // tank capacity; 0 hides the fuel reserve reading
     bool muted = false;
+    bool tipVortexSound = true;                   // propeller tip vortex sound switched on
+    bool propwashSound = true;                    // propwash sound switched on
     bool audioAvailable = true;
     bool starterEngaged = false;
     bool clutchEngaged = false;
@@ -43,6 +47,8 @@ struct EngineControlInput {
     std::optional<float> mixturePosition;
     std::optional<float> volumePosition;
     bool toggleMute = false;
+    bool toggleTipVortexSound = false;
+    bool togglePropwashSound = false;
     bool starterHeld = false;
     std::vector<std::size_t> toggledMagnetos;
     bool toggleAllMagnetos = false;
@@ -62,14 +68,15 @@ struct EngineControlInput {
         Right / Left       mixture richer / leaner (hold; Shift for fine steps)
         + / -              volume up / down (also on the numeric keypad), V mute
         G / Shift+G        propeller gear ratio up / down
+        T / W              propeller tip vortex / propwash sound on / off
         S                  starter (hold)
         M                  all magnetos on / off;  1-9 toggle a single magneto
         C                  clutch engage / disengage
         P or Space         pause / resume
         R                  reset the engine
         Esc                quit
-    Mouse: drag the levers, click the magneto switches and the mute lamp, hold the starter button, click the gear
-    ratio arrows or turn the mouse wheel over the gear ratio window.
+    Mouse: drag the levers, click the magneto switches, the mute lamp and the propeller sound lamps, hold the starter
+    button, click the gear ratio arrows or turn the mouse wheel over the gear ratio window.
 */
 class GUI {
 public:

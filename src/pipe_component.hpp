@@ -118,6 +118,16 @@ public:
         isSpark = spark;
     }
 
+    // Sprays liquid fuel into the mixture (see FuelComposition::addLiquidFuel). A fixed-state pipe would
+    // discard it at once, so it rejects the fuel.
+    void injectLiquidFuel(T fuelMass_kg, T fuelTemperature_Kelvin, unsigned int octaneRating) {
+        if (fixedState) {
+            throw std::logic_error("Fuel cannot be injected into a fixed-state pipe");
+        }
+        composition.addLiquidFuel(fuelMass_kg, fuelTemperature_Kelvin, octaneRating);
+        pressure_kPa = composition.getPressure_kPa(volume_m3);
+    }
+
 private:
     friend class GasConnection<T>;
 

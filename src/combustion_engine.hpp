@@ -25,7 +25,25 @@
 #include "sparkplug_connection.hpp"
 #include "transmission.hpp"
 #include "driveshaft.hpp"
+#include "injection_system.hpp"
 #include "constants.hpp"
+
+/*
+    Geared electric starter motor of a DC series/permanent-magnet type: its torque at the crankshaft falls
+    linearly from the stall torque at standstill to zero at the no-load cranking speed. An overrunning
+    (Bendix) clutch disconnects it once the engine turns faster, so it never drives the crankshaft beyond a
+    slow cranking speed and never brakes a running engine.
+*/
+template<class T>
+struct StarterMotorParameters {
+    T stallTorque_Nm = T(1500);
+    T noLoadSpeed_rpm = T(300);                   // aircraft starters crank at roughly 100..300 rpm
+
+    T torque_Nm(T crankshaftSpeed_rad_s) const {
+        const T noLoadSpeed_rad_s = noLoadSpeed_rpm * std::numbers::pi_v<T> / T(30);
+        return stallTorque_Nm * std::clamp(T(1) - crankshaftSpeed_rad_s / noLoadSpeed_rad_s, T(0), T(1));
+    }
+};
 
 /*
     Represents a generic combustion engine with exhaust pipes and a crankshaft.
@@ -389,6 +407,40 @@ public:
         return crankshaftExternalTorque_Nm;
     }
 
+    // Electric starter (see StarterMotorParameters); it acts at every step while engaged.
+    void configureStarter(const StarterMotorParameters<T>& parameters) {
+        if (!std::isfinite(parameters.stallTorque_Nm) || parameters.stallTorque_Nm < T(0)
+            || !std::isfinite(parameters.noLoadSpeed_rpm) || parameters.noLoadSpeed_rpm <= T(0)) {
+            throw std::invalid_argument("Starter needs a nonnegative stall torque and a positive no-load speed");
+        }
+        const auto lock = lockState();
+        starter = parameters;
+    }
+
+    StarterMotorParameters<T> getStarterParameters() const {
+        const auto lock = lockState();
+        return starter;
+    }
+
+    void setStarterEngaged(bool engaged) {
+        const auto lock = lockState();
+        if (engaged && !crankshaft) {
+            throw std::logic_error("No crankshaft for the starter to turn!");
+        }
+        starterEngaged = engaged;
+    }
+
+    bool isStarterEngaged() const {
+        const auto lock = lockState();
+        return starterEngaged;
+    }
+
+    // Torque the starter currently delivers to the crankshaft (0 when disengaged or overrun by the engine).
+    T getStarterTorque_Nm() const {
+        const auto lock = lockState();
+        return starterTorqueUnlocked();
+    }
+
     // Adds the driveshaft behind a transmission; the clutch starts disengaged so the engine can be started.
     Driveshaft<T>& addDriveshaft(T momentOfInertia_kgm2, T frictionCoefficient_Nms = T(0), T gearRatio = T(1)) {
         const auto lock = lockStopped("addDriveshaft");
@@ -475,9 +527,8 @@ public:
     }
 
     /*
-        Throttle: a butterfly valve in a gas connection (e.g. carburettor -> intake manifold). Its opening area
-        moves from the idle stop (idleOpening times the full area, throttle 0) to fullOpenArea_m2 (wide open,
-        throttle 1); the throttle position is the plate angle, 1 being 90 degrees.
+        Throttle: the opening area of a gas connection (e.g. carburettor -> intake manifold) moves from the idle
+        stop (idleOpening times the full area, throttle 0) to fullOpenArea_m2 (wide open, throttle 1).
     */
     void configureThrottle(std::size_t connectionId, T fullOpenArea_m2, T idleOpening = T(0.05),
                            T throttle = T(1)) {
@@ -486,6 +537,9 @@ public:
             throw std::invalid_argument("Throttle needs a positive area and idle opening and position in [0, 1]");
         }
         const auto lock = lockStopped("configureThrottle");
+        if (injectionSystem) {
+            throw std::logic_error("The injection system already controls the throttle");
+        }
         if (connectionId >= connections.size()) {
             throw std::out_of_range("Invalid gas connection ID for the throttle");
         }
@@ -495,7 +549,7 @@ public:
 
     bool hasThrottle() const {
         const auto lock = lockState();
-        return throttleControl.has_value();
+        return throttleControl.has_value() || injectionSystem != nullptr;
     }
 
     // Throttle position from 0 (closed against the idle stop) to 1 (wide open).
@@ -504,13 +558,17 @@ public:
             throw std::invalid_argument("Throttle position must be in [0, 1]");
         }
         const auto lock = lockState();
+        if (injectionSystem) {
+            injectionSystem->setThrottle(throttle);
+            return;
+        }
         requireThrottle().position = throttle;
         applyThrottle();
     }
 
     T getThrottle() const {
         const auto lock = lockState();
-        return requireThrottle().position;
+        return injectionSystem ? injectionSystem->getThrottle() : requireThrottle().position;
     }
 
     /*
@@ -524,6 +582,9 @@ public:
             throw std::invalid_argument("Mixture needs a full rich fuel mass fraction in (0, 1) and a setting in [0, 1]");
         }
         const auto lock = lockStopped("configureMixture");
+        if (injectionSystem) {
+            throw std::logic_error("The injection system already meters the mixture");
+        }
         if (carburettorPipeId >= pipeComponents.size()) {
             throw std::out_of_range("Invalid carburettor pipe ID");
         }
@@ -536,28 +597,107 @@ public:
 
     bool hasMixtureControl() const {
         const auto lock = lockState();
-        return mixtureControl.has_value();
+        return mixtureControl.has_value() || injectionSystem != nullptr;
     }
 
+    // 1 is full rich, 0 is idle cut-off.
     void setMixture(T mixture) {
         if (!isFraction(mixture)) {
             throw std::invalid_argument("Mixture setting must be in [0, 1]");
         }
         const auto lock = lockState();
+        if (injectionSystem) {
+            injectionSystem->setMixture(mixture);
+            return;
+        }
         requireMixture().setting = mixture;
         applyMixture();
     }
 
     T getMixture() const {
         const auto lock = lockState();
-        return requireMixture().setting;
+        return injectionSystem ? injectionSystem->getMixture() : requireMixture().setting;
     }
 
-    // Fuel mass fraction of the carburettor charge set by the mixture control.
+    // Fuel mass fraction of the charge the mixture control prepares: the premixed carburettor charge, or the
+    // fuel-air mixture the injection system's main jet meters at the current setting.
     T getMixtureFuelMassFraction() const {
         const auto lock = lockState();
+        if (injectionSystem) {
+            const T fuelPerAir = injectionSystem->getMeteredFuelAirRatio();
+            return fuelPerAir / (T(1) + fuelPerAir);
+        }
         const auto& control = requireMixture();
         return control.setting * control.fullRichFuelMassFraction;
+    }
+
+    /*
+        Carburetted fuel system (see InjectionSystem): the given gas connection, from an air inlet to the
+        intake manifold, becomes its throttle, and every step the main jet sprays the fuel metered for the air
+        that flowed through it into the manifold as liquid. It replaces the throttle and mixture controls.
+        The returned reference is for assembly: only while the work thread is stopped.
+    */
+    InjectionSystem<T>& configureInjectionSystem(std::size_t throttleConnectionId,
+                                                 const InjectionSystemParameters<T>& parameters = {}) {
+        const auto lock = lockStopped("configureInjectionSystem");
+        if (throttleConnectionId >= connections.size()) {
+            throw std::out_of_range("Invalid gas connection ID for the injection system");
+        }
+        if (connections[throttleConnectionId].getSecondComponent().hasFixedState()) {
+            throw std::invalid_argument("The injection system must feed a pipe that can hold the fuel");
+        }
+        injectionSystem = std::make_unique<InjectionSystem<T>>(connections[throttleConnectionId], parameters);
+        throttleControl.reset();
+        mixtureControl.reset();
+        return *injectionSystem;
+    }
+
+    bool hasInjectionSystem() const {
+        const auto lock = lockState();
+        return injectionSystem != nullptr;
+    }
+
+    // Reference into the engine: only while the work thread is stopped.
+    InjectionSystem<T>& getInjectionSystem() {
+        const auto lock = lockStopped("getInjectionSystem");
+        return requireInjectionSystem();
+    }
+
+    T getFuelTank_kg() const {
+        const auto lock = lockState();
+        return requireInjectionSystem().getTankFuel_kg();
+    }
+
+    T getFuelTankCapacity_kg() const {
+        const auto lock = lockState();
+        return requireInjectionSystem().getParameters().tankCapacity_kg;
+    }
+
+    T getFloatBowlFuel_kg() const {
+        const auto lock = lockState();
+        return requireInjectionSystem().getFloatBowlFuel_kg();
+    }
+
+    // Total fuel the main jet has sprayed; differences over an interval give the mean fuel flow.
+    T getTotalFuelConsumed_kg() const {
+        const auto lock = lockState();
+        return requireInjectionSystem().getTotalFuelConsumed_kg();
+    }
+
+    void setFuelPumpEnabled(bool enabled) {
+        const auto lock = lockState();
+        requireInjectionSystem().setFuelPumpEnabled(enabled);
+    }
+
+    bool isFuelPumpEnabled() const {
+        const auto lock = lockState();
+        return requireInjectionSystem().isFuelPumpEnabled();
+    }
+
+    // Adds fuel to the tank up to its capacity; returns the mass actually taken.
+    T refuel(T fuelMass_kg) {
+        const auto lock = lockState();
+        return requireInjectionSystem().refuel(fuelMass_kg);
     }
 
     // Total mass that has passed through a gas connection, positive toward its second component. Differences
@@ -697,12 +837,17 @@ public:
         return const_cast<CombustionEngine*>(this)->requireMixture();
     }
 
+    InjectionSystem<T>& requireInjectionSystem() const {
+        if (!injectionSystem) {
+            throw std::logic_error("The engine has no injection system");
+        }
+        return *injectionSystem;
+    }
+
     void applyThrottle() {
         const auto& t = *throttleControl;
-        // Butterfly valve: the open area grows as 1 - cos of the plate angle (0 to 90 degrees).
-        const T butterflyOpening = T(1) - std::cos(t.position * std::numbers::pi_v<T> / T(2));
         connections[t.connectionId].setOpeningArea_m2(
-            t.fullOpenArea_m2 * (t.idleOpening + (T(1) - t.idleOpening) * butterflyOpening));
+            t.fullOpenArea_m2 * (t.idleOpening + (T(1) - t.idleOpening) * t.position));
     }
 
     void applyMixture() {
@@ -781,6 +926,10 @@ public:
         }
     }
 
+    T starterTorqueUnlocked() const {
+        return starterEngaged && crankshaft ? starter.torque_Nm(crankshaft->getSpeed_rad_s()) : T(0);
+    }
+
     void evolveThermodynamicsUnlocked(T timeStep_s) {
         for (auto& pipe : pipeComponents) {
             pipe.evolve(timeStep_s);
@@ -792,10 +941,17 @@ public:
         if (crankshaft && crankshaftExternalTorque_Nm != T(0)) {
             crankshaft->applyTorque_Nm(crankshaftExternalTorque_Nm);
         }
+        if (const T starterTorque_Nm = starterTorqueUnlocked(); starterTorque_Nm != T(0)) {
+            crankshaft->applyTorque_Nm(starterTorque_Nm);
+        }
         if (driveshaft && driveshaftExternalTorque_Nm != T(0)) {
             driveshaft->applyTorque_Nm(driveshaftExternalTorque_Nm);
         }
         exchangeGasUnlocked(timeStep_s);
+        // The carburettor meters fuel for the air that just flowed through the throttle.
+        if (injectionSystem) {
+            injectionSystem->update(timeStep_s);
+        }
         evolveThermodynamicsUnlocked(timeStep_s);
         for (auto& component : mechanicalComponents) {
             component->calculateForces();
@@ -877,6 +1033,8 @@ public:
 
     T crankshaftExternalTorque_Nm = T(0);
     T driveshaftExternalTorque_Nm = T(0);
+    StarterMotorParameters<T> starter;
+    bool starterEngaged = false;
     // Long runs need more resolution than a float simulation time provides.
     double simulatedTime_s = 0;
     double skippedRealTime_s = 0;
@@ -885,6 +1043,8 @@ public:
     std::optional<PressureRecording> pressureRecording;
     std::optional<ThrottleControl> throttleControl;
     std::optional<MixtureControl> mixtureControl;
+    // Points into connections, whose elements never move.
+    std::unique_ptr<InjectionSystem<T>> injectionSystem;
 };
 
 // Pipe indices of the engine built by createTwoStrokeEngine.
@@ -1064,6 +1224,7 @@ struct V12AircraftEngineParameters {
     T exhaustCoolingConductance_W_K = T(15);      // in the slipstream
     T ambientTemperature_Kelvin = T(Constants::roomTemperature_Kelvin);
     T crankshaftInertia_kgm2 = T(1.5);            // crankshaft, rods and reduction gear pinion
+    StarterMotorParameters<T> starter{.stallTorque_Nm = T(2500)};
     T frictionCoefficient_Nms = T(1);
     T ignitionAdvance_rad = T(30) * degree;
     T sparkDuration_rad = T(20) * degree;
@@ -1131,6 +1292,7 @@ CombustionEngine<T> createV12AircraftEngine(const V12AircraftEngineParameters<T>
     auto& crankshaft = engine.addCrankshaft(p.crankshaftInertia_kgm2, p.frictionCoefficient_Nms);
     crankshaft.setAngle_rad(T(0));
     crankshaft.setSpeed_rad_s(p.initialSpeed_rad_s);
+    engine.configureStarter(p.starter);
 
     for (std::size_t i = 0; i < V12Pipe::cylinderCount; ++i) {
         const bool bankB = i >= V12Pipe::cylinderCount / 2;
@@ -1173,7 +1335,7 @@ namespace V8Pipe {
     constexpr std::size_t exhaust(std::size_t cylinderIndex) {
         return cylinderIndex < cylinderCount / 2 ? exhaustBankA : exhaustBankB;
     }
-    inline constexpr std::size_t carburettor = cylinder(cylinderCount);
+    inline constexpr std::size_t airInlet = cylinder(cylinderCount);   // air scoop ahead of the carburettor
 }
 
 // Gas connection indices of the engine built by createV8AircraftEngine.
@@ -1182,7 +1344,8 @@ namespace V8Connection {
     inline constexpr std::size_t tailpipeBankB = 1;
     constexpr std::size_t intakeValve(std::size_t cylinderIndex) { return 2 + 2 * cylinderIndex; }
     constexpr std::size_t exhaustValve(std::size_t cylinderIndex) { return 3 + 2 * cylinderIndex; }
-    inline constexpr std::size_t throttle = intakeValve(V8Pipe::cylinderCount);   // carburettor -> intake
+    // Carburettor venturi and throttle: air inlet -> intake manifold
+    inline constexpr std::size_t throttle = intakeValve(V8Pipe::cylinderCount);
 }
 
 /*
@@ -1207,12 +1370,10 @@ struct V8AircraftEngineParameters {
     T exhaustValveOpening_rad = T(120) * degree;
     T exhaustValveDuration_rad = T(265) * degree;
     T intakeManifoldVolume_m3 = T(0.004);
-    T throttleBoreDiameter_m = T(0.06);
-    T throttleDischargeCoefficient = T(0.8);
-    T idleThrottleOpening = T(0.05);              // throttle stop: fraction of the bore open at closed throttle
+    // Fuel tank, pump and carburettor; the main jet gives an air-fuel ratio of about 11.5 at full rich.
+    InjectionSystemParameters<T> carburettor{.mainJetDiameter_m = T(0.0031)};
     T throttle = T(1);                            // initial position, 1 is wide open
-    T fullRichFuelMassFraction = T(0.08);         // air-fuel ratio 11.5
-    T mixture = T(0.8);                           // initial setting: fuel mass fraction 0.064, about stoichiometric
+    T mixture = T(0.8);                           // initial setting: air-fuel ratio about 14.4, near stoichiometric
     T exhaustManifoldVolume_m3 = T(0.0025);       // per bank
     T exhaustOutletArea_m2 = T(0.006);
     T cylinderWallTemperature_Kelvin = T(360);
@@ -1223,6 +1384,7 @@ struct V8AircraftEngineParameters {
     T exhaustCoolingConductance_W_K = T(12);
     T ambientTemperature_Kelvin = T(Constants::roomTemperature_Kelvin);
     T crankshaftInertia_kgm2 = T(0.8);
+    StarterMotorParameters<T> starter{};          // 1500 N m stall torque, cranks at up to 300 rpm
     T frictionCoefficient_Nms = T(0.4);
     T ignitionAdvance_rad = T(30) * degree;
     T sparkDuration_rad = T(20) * degree;
@@ -1230,7 +1392,7 @@ struct V8AircraftEngineParameters {
     T magnetoCornerSpeed_rad_s = T(36);
     T magnetoPeakDragTorque_Nm = T(0.12);
     T propellerInertia_kgm2 = T(8);
-    T propellerLoadCoefficient_Nms = T(5);         // settles near 1600 rpm with this model's power curve
+    T propellerLoadCoefficient_Nms = T(5);         
     T reductionGearRatio = T(1);                  // direct drive
     T initialSpeed_rad_s = T(0);
 };
@@ -1239,8 +1401,9 @@ struct V8AircraftEngineParameters {
     The firing order is 1-8-4-3-6-5-7-2, with cylinders 1/3/5/7 on bank A and 2/4/6/8 on bank B.
     Throws are phased to fire evenly every 90 crank degrees. Each cylinder has its own magneto and therefore
     a wasted spark at the end of the exhaust stroke.
-    A carburettor (fixed-state premix reservoir with mixture control) feeds the intake manifold through the
-    throttle; the manifold feeds the intake valves.
+    A carburettor (InjectionSystem) draws ambient air from the air inlet through its venturi and throttle into
+    the intake manifold, spraying fuel from the tank, pump and float bowl into it in proportion to the air
+    flow; the manifold vaporises the fuel and feeds the intake valves.
     The propeller is directly driven and the clutch starts engaged. All cylinders start at ambient pressure.
 */
 template<class T>
@@ -1268,11 +1431,10 @@ CombustionEngine<T> createV8AircraftEngine(const V8AircraftEngineParameters<T>& 
         manifold.setWallThermalProperties(p.exhaustWallHeatCapacity_J_K, p.exhaustCoolingConductance_W_K,
                                           p.ambientTemperature_Kelvin);
     }
-    const T fuelMassFraction = p.mixture * p.fullRichFuelMassFraction;
     const T roomTemperature_Kelvin = T(Constants::roomTemperature_Kelvin);
+    // The manifold starts with the charge the carburettor meters; it is refilled once the jet is configured.
     engine.addPipeComponent(PipeComponent<T>(
-        PipeFactory::createPremixedCharge(roomTemperature_Kelvin, p.intakeManifoldVolume_m3,
-                                          PipeFactory::ambientPressure_kPa<T>(), fuelMassFraction),
+        FuelComposition<T>::createEnvironmentAir(roomTemperature_Kelvin, p.intakeManifoldVolume_m3),
         roomTemperature_Kelvin, p.intakeManifoldVolume_m3));
     engine.addPipeComponent(PipeFactory::createRoom<T>());
     for (std::size_t i = 0; i < V8Pipe::cylinderCount; ++i) {
@@ -1281,7 +1443,7 @@ CombustionEngine<T> createV8AircraftEngine(const V8AircraftEngineParameters<T>& 
         chamber.setWallThermalProperties(p.cylinderWallHeatCapacity_J_K, p.coolantConductance_W_K,
                                          p.coolantTemperature_Kelvin);
     }
-    engine.addPipeComponent(PipeFactory::createFuelInjector<T>());
+    engine.addPipeComponent(PipeFactory::createAirInlet<T>());
 
     engine.connecttPipeComponents(V8Pipe::exhaustBankA, V8Pipe::atmosphere, p.exhaustOutletArea_m2);
     engine.connecttPipeComponents(V8Pipe::exhaustBankB, V8Pipe::atmosphere, p.exhaustOutletArea_m2);
@@ -1289,15 +1451,22 @@ CombustionEngine<T> createV8AircraftEngine(const V8AircraftEngineParameters<T>& 
         engine.connecttPipeComponents(V8Pipe::intake, V8Pipe::cylinder(i), T(0));
         engine.connecttPipeComponents(V8Pipe::cylinder(i), V8Pipe::exhaust(i), T(0));
     }
-    const T throttleBoreArea_m2 = std::numbers::pi_v<T> * p.throttleBoreDiameter_m * p.throttleBoreDiameter_m / T(4);
-    engine.connecttPipeComponents(V8Pipe::carburettor, V8Pipe::intake, throttleBoreArea_m2,
-                                  p.throttleDischargeCoefficient);
-    engine.configureThrottle(V8Connection::throttle, throttleBoreArea_m2, p.idleThrottleOpening, p.throttle);
-    engine.configureMixture(V8Pipe::carburettor, p.fullRichFuelMassFraction, p.mixture);
+    const T throttleBoreArea_m2 = std::numbers::pi_v<T> * p.carburettor.throttleBoreDiameter_m
+                                  * p.carburettor.throttleBoreDiameter_m / T(4);
+    engine.connecttPipeComponents(V8Pipe::airInlet, V8Pipe::intake, throttleBoreArea_m2,
+                                  p.carburettor.throttleDischargeCoefficient);
+    auto& carburettor = engine.configureInjectionSystem(V8Connection::throttle, p.carburettor);
+    carburettor.setThrottle(p.throttle);
+    carburettor.setMixture(p.mixture);
+    const T fuelMassFraction = engine.getMixtureFuelMassFraction();
+    engine.getPipeComponent(V8Pipe::intake).setComposition(PipeFactory::createPremixedCharge(
+        roomTemperature_Kelvin, p.intakeManifoldVolume_m3, PipeFactory::ambientPressure_kPa<T>(), fuelMassFraction,
+        p.carburettor.octaneRating));
 
     auto& crankshaft = engine.addCrankshaft(p.crankshaftInertia_kgm2, p.frictionCoefficient_Nms);
     crankshaft.setAngle_rad(T(0));
     crankshaft.setSpeed_rad_s(p.initialSpeed_rad_s);
+    engine.configureStarter(p.starter);
 
     for (std::size_t i = 0; i < V8Pipe::cylinderCount; ++i) {
         const bool bankB = i >= V8Pipe::cylinderCount / 2;

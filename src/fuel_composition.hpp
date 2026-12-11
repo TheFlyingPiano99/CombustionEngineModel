@@ -150,6 +150,61 @@ public:
         return pressure;
     }
 
+    /*
+        Adds liquid fuel droplets (e.g. sprayed by a carburettor jet) at the given temperature. The mixture's
+        internal energy grows by exactly the droplets' sensible energy and the parcel settles at a common
+        temperature; the liquid only evaporates during evolve. A parcel holding fuel or combustion products
+        must have the same PRF octane rating; a parcel without them takes the rating of the injected fuel.
+    */
+    void addLiquidFuel(T fuelMass_kg, T fuelTemperature_Kelvin, unsigned int fuelOctaneRating) {
+        if (!std::isfinite(fuelMass_kg) || fuelMass_kg < T(0) || !std::isfinite(fuelTemperature_Kelvin)
+            || fuelTemperature_Kelvin <= T(0) || fuelOctaneRating > 100) {
+            throw std::invalid_argument("Injected fuel needs a nonnegative mass, a physical temperature and an octane rating up to 100");
+        }
+        validateParcel();
+        if (fuelMass_kg == T(0)) {
+            return;
+        }
+        auto fractions = massFractions();
+        auto result = *this;
+        if (fuelOctaneRating != octaneRating) {
+            if (fractions[0] + fractions[1] + fractions[2] + fractions[3] > T(0)) {
+                throw std::invalid_argument("Injected fuel requires the same PRF octane rating as the parcel");
+            }
+            // Without fuel or products the energy does not depend on the rating.
+            result.octaneRating = fuelOctaneRating;
+        }
+        const auto& p = result.properties();
+        const T referenceTemperature = T(Constants::roomTemperature_Kelvin);
+        const T energy = result.getInternalEnergy_J()
+                         + fuelMass_kg * p.cp[0] * (fuelTemperature_Kelvin - referenceTemperature);
+        const T originalMass = mass_kg;
+        const T newMass = originalMass + fuelMass_kg;
+        if (!std::isfinite(newMass)) {
+            throw std::invalid_argument("Resulting parcel mass is not representable");
+        }
+        T sum = T(0);
+        for (std::size_t i = 0; i < fractions.size(); ++i) {
+            fractions[i] = (fractions[i] * originalMass + (i == 0 ? fuelMass_kg : T(0))) / newMass;
+            sum += fractions[i];
+        }
+        T capacity = T(0);
+        T enthalpyOffset = T(0);
+        for (std::size_t i = 0; i < fractions.size(); ++i) {
+            fractions[i] /= sum;
+            capacity += fractions[i] * (p.cp[i] - p.gasConstants[i]);
+            enthalpyOffset += fractions[i] * p.cp[i];
+        }
+        // Inverts getInternalEnergy_J for a common temperature of every phase.
+        const T kelvin = (energy / newMass + enthalpyOffset * referenceTemperature
+                          - (fractions[1] + fractions[2]) * p.latentHeat) / capacity;
+        result.mass_kg = newMass;
+        result.setMassFractions(fractions);
+        result.setTemperature(kelvin);
+        result.validateParcel();
+        *this = result;
+    }
+
     static FuelComposition<T> createEnvironmentAir(T kelvin, T volume_m3) {
         FuelComposition<T> environment;
         environment.mass_kg = volume_m3 * T(1.225); // approximate density of air at room temperature in kg/m^3

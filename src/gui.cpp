@@ -526,6 +526,10 @@ namespace {
         Rectangle gearWindow;                  // propeller gear ratio readout in the tachometer plate corner
         Rectangle gearUpButton;
         Rectangle gearDownButton;
+        Rectangle fuelGauge;                   // fuel reserve sight glass in the opposite corner
+        Vector2 lowFuelLamp;
+        Vector2 tipVortexLamp;                 // propeller sound switches in the top right corner
+        Vector2 propwashLamp;
     };
 
     Layout computeLayout(std::size_t magnetoCount) {
@@ -572,7 +576,23 @@ namespace {
         const float buttonX = layout.gearWindow.x + layout.gearWindow.width + 4;
         layout.gearUpButton = {buttonX, layout.gearWindow.y - 2, 22, 11};
         layout.gearDownButton = {buttonX, layout.gearWindow.y + 11, 22, 11};
+        layout.fuelGauge = {tach.x + 14, layout.gearWindow.y, 78, 20};
+        layout.lowFuelLamp = {tach.x + 22, tach.y + 22};
+        layout.tipVortexLamp = {tach.x + tach.width - 22, tach.y + 22};
+        layout.propwashLamp = {tach.x + tach.width - 22, tach.y + 46};
         return layout;
+    }
+
+    // A propeller sound lamp with its label to the left; clicking anywhere on it switches the sound.
+    Rectangle soundLampHitArea(Vector2 lamp) {
+        return {lamp.x - 92, lamp.y - 11, 106, 22};
+    }
+
+    void drawPropellerSoundSwitches(const Layout& layout, bool tipVortex, bool propwash) {
+        drawLamp(layout.tipVortexLamp, lampRadius, lampGreen, tipVortex);
+        drawEngraved("TIP VORTEX", layout.tipVortexLamp.x - 14, layout.tipVortexLamp.y - 5, 10, cream, Align::right);
+        drawLamp(layout.propwashLamp, lampRadius, lampGreen, propwash);
+        drawEngraved("PROPWASH", layout.propwashLamp.x - 14, layout.propwashLamp.y - 5, 10, cream, Align::right);
     }
 
     Rectangle leverHitArea(const Rectangle& slot) {
@@ -613,6 +633,32 @@ namespace {
         drawArrowButton(layout.gearUpButton, true, mouseDown && CheckCollisionPointRec(mouse, layout.gearUpButton));
         drawArrowButton(layout.gearDownButton, false,
                         mouseDown && CheckCollisionPointRec(mouse, layout.gearDownButton));
+    }
+
+    /*
+        Fuel reserve: a sight glass showing the tank level against quarter marks (E, 1/2, F), the remaining mass,
+        and a LOW FUEL lamp below lowFuelFraction of the capacity.
+    */
+    void drawFuelGauge(const Layout& layout, float reserve_kg, float capacity_kg) {
+        constexpr float lowFuelFraction = 0.1f;
+        const Rectangle& glass = layout.fuelGauge;
+        drawEngraved("FUEL RESERVE", glass.x - 2, glass.y - 14, 10, cream);
+        DrawRectangleRec({glass.x - 1, glass.y - 1, glass.width + 2, glass.height + 2}, brassDark);
+        DrawRectangleRec(glass, {6, 6, 5, 255});
+        const bool known = capacity_kg > 0 && std::isfinite(reserve_kg);
+        const float level = known ? std::clamp(reserve_kg / capacity_kg, 0.0f, 1.0f) : 0.0f;
+        const bool low = known && level < lowFuelFraction;
+        DrawRectangleRec({glass.x, glass.y, glass.width * level, glass.height}, Fade(low ? lampRed : lampAmber, 0.55f));
+        for (int mark = 1; mark < 4; ++mark) {
+            const float x = glass.x + glass.width * float(mark) / 4;
+            DrawLineEx({x, glass.y}, {x, glass.y + (mark == 2 ? 7.0f : 4.0f)}, 1, cream);
+        }
+        drawText("E", glass.x - 8, glass.y + 5, 10, dimCream, Align::center);
+        drawText("F", glass.x + glass.width + 7, glass.y + 5, 10, dimCream, Align::center);
+        drawText(known ? format("%.1f KG", reserve_kg) : "N/A", glass.x + glass.width / 2, glass.y + 6, 10, cream,
+                 Align::center);
+        drawLamp(layout.lowFuelLamp, lampRadius, lampRed, low);
+        drawEngraved("LOW FUEL", layout.lowFuelLamp.x + 14, layout.lowFuelLamp.y - 5, 10, cream);
     }
 
     Rectangle magnetoHitArea(const Layout& layout, std::size_t magneto) {
@@ -694,6 +740,8 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
         }
     }
     input.toggleMute = IsKeyPressed(KEY_V);
+    input.toggleTipVortexSound = IsKeyPressed(KEY_T);
+    input.togglePropwashSound = IsKeyPressed(KEY_W);
     constexpr float gearRatioStep = 0.05f;             // per key press, button click or wheel notch
     if (IsKeyPressed(KEY_G) || IsKeyPressedRepeat(KEY_G)) {
         input.gearRatioChange += fine ? -gearRatioStep : gearRatioStep;
@@ -718,7 +766,9 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
         CheckCollisionPointCircle(mouse, layout.starterButton, starterRadius + 5);
     bool hovering = overStarter || CheckCollisionPointRec(mouse, muteArea)
                     || CheckCollisionPointRec(mouse, layout.gearUpButton)
-                    || CheckCollisionPointRec(mouse, layout.gearDownButton);
+                    || CheckCollisionPointRec(mouse, layout.gearDownButton)
+                    || CheckCollisionPointRec(mouse, soundLampHitArea(layout.tipVortexLamp))
+                    || CheckCollisionPointRec(mouse, soundLampHitArea(layout.propwashLamp));
     if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
         for (std::size_t lever = 0; lever < layout.leverSlots.size(); ++lever) {
             if (CheckCollisionPointRec(mouse, leverHitArea(layout.leverSlots[lever]))) {
@@ -731,6 +781,10 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
             }
         }
         input.toggleMute = input.toggleMute != CheckCollisionPointRec(mouse, muteArea);
+        input.toggleTipVortexSound = input.toggleTipVortexSound
+                                     != CheckCollisionPointRec(mouse, soundLampHitArea(layout.tipVortexLamp));
+        input.togglePropwashSound = input.togglePropwashSound
+                                    != CheckCollisionPointRec(mouse, soundLampHitArea(layout.propwashLamp));
         if (CheckCollisionPointRec(mouse, layout.gearUpButton)) {
             input.gearRatioChange += gearRatioStep;
         } else if (CheckCollisionPointRec(mouse, layout.gearDownButton)) {
@@ -838,6 +892,8 @@ void GUI::draw(const EngineDashboardData& data) {
         drawTachometer({plate.x + plate.width / 2, plate.y + plate.height / 2}, radius, data.crankshaftRPM,
                        data.propellerRPM, needles[0], needles[1]);
         drawGearSelector(layout, data.gearRatio);
+        drawFuelGauge(layout, data.fuelReserve_kg, data.fuelCapacity_kg);
+        drawPropellerSoundSwitches(layout, data.tipVortexSound, data.propwashSound);
     }
 
     // Lever quadrant: throttle, mixture, volume
@@ -950,7 +1006,7 @@ void GUI::draw(const EngineDashboardData& data) {
         drawScrew({footer.x + footer.width - 10, footer.y + footer.height / 2}, 3.5f);
         const float textLeft = footer.x + 24;
         drawText("[UP/DOWN] THROTTLE   [PGUP/PGDN] FULL/IDLE   [LEFT/RIGHT] MIXTURE   [SHIFT] FINE   [+/-] VOLUME   "
-                 "[V] MUTE   [G/SHIFT+G] GEAR RATIO",
+                 "[V] MUTE   [G/SHIFT+G] GEAR RATIO   [T/W] TIP VORTEX/PROPWASH SOUND",
                  textLeft, footer.y + 8, 10, cream);
         drawText("[S] STARTER (HOLD)   [M] ALL MAGNETOS   [1-9] ONE MAGNETO   [C] CLUTCH   [P/SPACE] PAUSE   [R] RESET   "
                  "[ESC] QUIT   MOUSE: DRAG LEVERS, CLICK SWITCHES",

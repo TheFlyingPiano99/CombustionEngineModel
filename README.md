@@ -267,12 +267,13 @@ are minutes, so the exhaust pipe warms by a few kelvin per second of running.
 liquid-cooled 90-degree V8 with 8.2 L displacement, using the Curtiss OX-5 as a size
 reference. Cylinders 0-3 are odd-numbered cylinders 1/3/5/7 on bank A; 4-7 are even-numbered
 cylinders 2/4/6/8 on bank B (`V8Pipe::cylinder(i)`). Both banks breathe from one 4 L intake
-manifold (`V8Pipe::intake`), fed by a fixed-state carburettor (`V8Pipe::carburettor`)
-through the throttle connection (`V8Connection::throttle`); the banks have separate exhaust
+manifold (`V8Pipe::intake`). Ambient air from `V8Pipe::airInlet` flows through the throttle
+connection (`V8Connection::throttle`), where an `InjectionSystem` carburettor
+(`p.carburettor`) meters liquid fuel into the charge; the banks have separate exhaust
 manifolds. The firing order is 1-8-4-3-6-5-7-2, evenly spaced every
 90 crank degrees. Each cylinder has its own magneto and modeled intake/exhaust valve pair.
 The propeller is directly driven with a linearized aerodynamic load; at full throttle the
-default load settles near 1600 propeller rpm in this model (about 570 rpm at idle).
+default load settles near 1700 propeller rpm in this model (about 1000 rpm at 10 % throttle).
 `main.cpp` runs this V8 model.
 
 #### Throttle and mixture
@@ -281,10 +282,28 @@ default load settles near 1600 propeller rpm in this model (about 570 rpm at idl
 connection into a butterfly throttle: `setThrottle(p)` with `p` in [0, 1] sets the opening
 area to `fullOpenArea * (idleOpening + (1 - idleOpening) * (1 - cos(p * 90°)))`, so a closed
 throttle rests on the idle stop. `configureMixture(carburettorPipeId, fullRichFuelMassFraction,
-mixture)` controls a fixed-state carburettor: `setMixture(m)` refills it with a premixed charge
-holding `m * fullRichFuelMassFraction` fuel (0 is idle cut-off: pure air). The V8 uses
-`throttleBoreDiameter_m`, `idleThrottleOpening`, `throttle`, `fullRichFuelMassFraction` (0.08)
-and `mixture` (0.8, i.e. 6.4 % fuel, the best power in this model) from its parameters.
+mixture)` controls a fixed-state premix supply (used by the V12): `setMixture(m)` refills it with
+a premixed charge holding `m * fullRichFuelMassFraction` fuel (0 is idle cut-off: pure air).
+
+The V8 instead uses `configureInjectionSystem(params)`. The `InjectionSystem`
+([injection_system.hpp](src/injection_system.hpp)) models a fuel tank, a pump, a float bowl and a
+main jet. Each step it meters fuel in proportion to the air mass that flowed through the throttle
+connection and injects it as liquid with `PipeComponent::injectLiquidFuel`. With an injection system
+configured, `setThrottle`/`setMixture` are forwarded to it. `getFuelTank_kg()`,
+`getFuelTankCapacity_kg()`, `getFloatBowlFuel_kg()`, `getTotalFuelConsumed_kg()`,
+`setFuelPumpEnabled(bool)` and `refuel(kg)` expose the fuel system. The V8 uses
+`throttleBoreDiameter_m`, `idleThrottleOpening`, `throttle`, `carburettor` and `mixture` (0.8)
+from its parameters.
+
+#### Starter motor
+
+`configureStarter(StarterMotorParameters<T>{})` sets up an electric starter with a linear
+torque/speed curve: it gives `stallTorque_Nm` (default 1500 N m at the crankshaft, through the
+starter gearing) at rest, falling to zero at `noLoadSpeed_rpm` (default 300 rpm). An overrunning
+clutch means it never brakes the engine above that speed. `setStarterEngaged(bool)` switches it
+on and off; `getStarterTorque_Nm()` returns the current torque. The starter only cranks the engine
+slowly; above cranking speed the engine accelerates on its own combustion. The V12 uses a
+2500 N m starter.
 `getPipeConnectionTransferredMass_kg(id)` returns the cumulative mass through a connection
 (useful for mean air/fuel flow), and `getDriveshaftLoadPower_W()` the power absorbed by the load.
 
@@ -379,12 +398,33 @@ pressure into sound. Collect one pressure sample (kPa) per simulation step and p
 `synthesizeAudio(exhaustPressureBuffer, dt)`. The mean pressure is removed (20 Hz high-pass), the pulses are
 anti-alias filtered and resampled from the simulation rate to 48 kHz. Then they pass through this chain:
 
-    pulse * gain_per_kPa -> reverb -> compressor -> peak limiter -> volume
+    pulse * gain_per_kPa -> propeller sound -> atmospheric propagation -> compressor
+        -> peak limiter -> volume
 
-- **Reverb** (`reverbMix`, `reverbTime_s` = RT60, `reverbPreDelay_s`, `reverbDamping`): a Freeverb style
-  network (8 damped comb filters and 4 all-pass filters) that adds the reflections of natural surroundings.
-  `reverbMix` is the wet fraction of a dry/wet crossfade: the default 0.4 gives 60 % dry and 40 % reverberated
-  sound. `reverbMix = 0` turns it off.
+  [propeller_sound.hpp](src/propeller_sound.hpp) is driven by the propeller speed and the power it absorbs,
+  which are set with `setPropellerOperatingPoint(rpm, power_W)`:
+  - **Tip vortex**: noise band-passed at the vortex-shedding frequency (Strouhal number times tip speed divided
+    by the vortex core size), modulated at the blade passing frequency, plus the rotational blade passing
+    tone and its harmonics. The level rises with the cube of the tip Mach number.
+  - **Propwash**: turbulent slipstream noise. The slipstream speed comes from momentum theory,
+    `v = cbrt(P / (2 rho A))`. The level rises with v^4, with slow gusts and a blade beat.
+
+  Each source can be switched with `setTipVortexSoundEnabled` / `setPropwashSoundEnabled` from any thread;
+  it fades over 50 ms.
+- **Atmospheric propagation** (`enableAtmosphere`, `atmosphere`): `AtmosphericPropagation` in
+  [atmospheric_propagation.hpp](src/atmospheric_propagation.hpp) simulates how the sound travels outdoors
+  from the engine to a listener `listenerDistance_m` (30 m) away. Every path is a fractional delay tap
+  with its own travel time:
+  - the direct sound;
+  - the ground reflection, from the image source below the ground (`groundReflectivity`, `groundCutoff_Hz`);
+  - echoes from distant `reflectors` (default: a hangar, a building, a tree line and hills; each has a position,
+    reflectivity, diffusion and cutoff).
+  
+  Each path is low-passed by air absorption from ISO 9613-1 (`temperature_Kelvin`, `relativeHumidity_percent`,
+  `pressure_kPa`), so distant echoes sound dull. `turbulence` makes delays and gains wander slowly, and
+  `scatteringLevel`/`scatteringDecay_s` add a quiet diffuse tail (a feedback delay network) that models
+  scattering by the atmosphere and the terrain. `wetMix` (0.4) is the RMS-normalized wet fraction:
+  60 % direct sound, 40 % reflected and scattered sound. Set `enableAtmosphere = false` to hear the dry pulses.
 - **Compressor** (`enableCompressor`, `compressorThreshold_dBFS`, `compressorRatio`, `compressorKnee_dB`,
   `compressorMakeup_dB`): a gentle soft-knee "glue" compressor. It measures the RMS level over
   `compressorRms_s` (50 ms), with a slow attack (`compressorAttack_s` = 50 ms) and a slow release
@@ -414,7 +454,8 @@ warns and builds a silent version without it). If no audio device can be opened,
 separate audio thread. It is styled like a vintage aircraft panel: brass-rimmed gauges on riveted crackle-black
 plates, a lever quadrant, toggle switches, a guarded starter button and green-phosphor CRT screens. It shows a
 tachometer (crankshaft and propeller), manifold pressure, propeller power,
-fuel flow, air-fuel ratio, exhaust gas and cylinder head temperatures, throttle/mixture/magneto state, 30 s
+fuel flow, air-fuel ratio, exhaust gas and cylinder head temperatures, a fuel reserve sight glass (tank plus
+float bowl, with a LOW FUEL lamp below 10 %), throttle/mixture/magneto state, 30 s
 history charts and an oscilloscope of the exhaust pressure that drives the sound. The engine starts at 10 %
 throttle with the magnetos on; hold **S** to crank it. The levers can also be dragged with the mouse, the
 magneto switches and the mute lamp clicked and the starter button held. The volume lever starts at 80 % and
@@ -423,7 +464,8 @@ is mapped to amplitude squared so that equal lever steps sound about equally lou
 tachometer plate. Change it with the keys, the brass arrow buttons or the mouse wheel over the readout.
 Shifting with the clutch engaged re-locks the shafts at the new ratio while conserving angular momentum. A
 higher ratio turns the propeller slower, so it loads the engine less and the engine revs higher. A reset
-restores the factory ratio.
+restores the factory ratio. The TIP VORTEX and PROPWASH lamps in the top-right corner of the tachometer plate
+switch the propeller sounds; click them or use the keys.
 
 | Key | Action |
 | --- | --- |
@@ -433,6 +475,8 @@ restores the factory ratio.
 | + / - | Louder / quieter |
 | V | Mute / unmute (raising the volume also unmutes) |
 | G / Shift+G | Propeller gear ratio up / down by 0.05 |
+| T | Propeller tip vortex sound on / off |
+| W | Propwash sound on / off |
 | S (hold) | Starter motor |
 | M | Toggle all magnetos |
 | 1-9 | Toggle a single magneto |
