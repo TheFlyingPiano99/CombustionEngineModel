@@ -20,8 +20,9 @@ int main() {
         std::printf("No audio output device available, running silently\n");
     }
     std::string message("");
-    std::printf("%8s %10s %10s %12s %12s %12s %12s\n",
-                "t [s]", "RPM", "shaft RPM", "p_cyl [kPa]", "T_cyl [K]", "p_case[kPa]", "T_exh [K]");
+    std::printf("%8s %10s %10s %12s %12s %12s %12s %12s %12s\n",
+                "t [s]", "RPM", "shaft RPM", "p_cyl [kPa]", "T_cyl [K]", "p_case[kPa]", "T_exh [K]",
+                "T_cylwall[K]", "T_exhwall[K]");
     try {
         for (int i = 0; i <= steps; ++i) {
             message = "";
@@ -53,12 +54,13 @@ int main() {
             // Print engine state every 2,500 steps
             if (i % 2'500 == 0) {
                 auto& cylinder = engine.getPipeComponent(TwoStrokePipe::cylinder);
-                std::printf("%8.4f %10.1f %10.1f %12.2f %12.1f %12.2f %12.1f %s\n", i * dt,
+                auto& exhaust = engine.getPipeComponent(TwoStrokePipe::exhaust);
+                std::printf("%8.4f %10.1f %10.1f %12.2f %12.1f %12.2f %12.1f %12.1f %12.1f %s\n", i * dt,
                             engine.getCranckshaftRPM(), engine.getDriveshaftRPM(),
                             cylinder.getPressure_kPa(), cylinder.getTemperature_Kelvin(),
                             engine.getPipeComponent(TwoStrokePipe::crankcase).getPressure_kPa(),
-                            engine.getPipeComponent(TwoStrokePipe::exhaust).getTemperature_Kelvin(),
-                            message.c_str());
+                            exhaust.getTemperature_Kelvin(), cylinder.getWallTemperature_Kelvin(),
+                            exhaust.getWallTemperature_Kelvin(), message.c_str());
             }
             engine.evolveState(dt);
 

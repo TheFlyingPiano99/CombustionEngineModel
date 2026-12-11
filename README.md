@@ -212,6 +212,28 @@ all component pressures in one step. Default pipes contain vacuum. No piston,
 valve-motion, or crankshaft dynamics have been added. The executable demonstrates
 fixed-volume ignition and reports the resulting pressure increase.
 
+### Pipe wall heat
+
+Every pipe has a wall that exchanges heat with the gas inside it
+(`heatTransferRate_per_s` relaxation, default 10/s). By default the wall is an
+ideal reservoir at constant temperature. Calling
+`pipe.setWallThermalProperties(heatCapacity_J_K, externalConductance_W_K, externalKelvin)`
+gives it a finite thermal mass:
+
+- gas and wall are integrated together: in every substep both relax exactly towards
+  their common temperature `(C_gas*T_gas + C_wall*T_wall) / (C_gas + C_wall)` at the rate
+  `heatTransferRate_per_s * (1 + C_gas / C_wall)`. The wall receives exactly the heat the
+  gas lost (`dT_wall = -Q_gas / C_wall`), so gas plus wall energy is conserved, and even a
+  wall much lighter than the gas cannot overshoot the gas temperature;
+- the wall then cools (or warms) towards the surroundings through `h*A`, integrated
+  exactly: `T_wall = T_ext + (T_wall - T_ext) * exp(-dt * hA / C_wall)`.
+
+`getWallTemperature_Kelvin()` and `setWallTemperature_Kelvin()` access the state.
+Fixed-state pipes (fuel injector) and the room keep their wall unchanged.
+`TwoStrokeEngineParameters` sets the cylinder (540 J/K, 4 W/K fins), crankcase
+(900 J/K, 2 W/K) and exhaust pipe (200 J/K, 1 W/K) walls. Their time constants
+are minutes, so the exhaust pipe warms by a few kelvin per second of running.
+
 ### Legacy prescribed-pressure API
 
 `evolveThermodynamics(dt, ambientKelvin, absolutePressure_kPa, spark = false)`

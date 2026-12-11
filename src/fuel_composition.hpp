@@ -91,21 +91,30 @@ public:
     }
 
     // Advances wall heat transfer, phase change and combustion in a rigid volume.
-    // Returns the absolute pressure at the end of the step in kPa.
+    // Returns the absolute pressure at the end of the step in kPa. The heat the gas received from the wall
+    // during the step (negative when the gas heats the wall) is stored in heatFromWall_J when it is given.
+    // A positive wall heat capacity couples the wall temperature into the integration: gas and wall relax
+    // together towards their common temperature, so the wall gains exactly the heat the gas loses and neither
+    // overshoots. Zero treats the wall as an ideal reservoir at a fixed temperature.
     T evolve(T deltaTime, T wallTemperature_Kelvin, T volume_m3, bool spark = false,
-             T heatTransferRate_per_s = T(10)) {
+             T heatTransferRate_per_s = T(10), T* heatFromWall_J = nullptr, T wallHeatCapacity_J_K = T(0)) {
         if (!std::isfinite(deltaTime) || deltaTime < T(0) || deltaTime > T(10)
             || !std::isfinite(wallTemperature_Kelvin) || wallTemperature_Kelvin <= T(0)
             || !std::isfinite(heatTransferRate_per_s) || heatTransferRate_per_s < T(0)
+            || !std::isfinite(wallHeatCapacity_J_K) || wallHeatCapacity_J_K < T(0)
             || !std::isfinite(autoignitionIntegral) || autoignitionIntegral < T(0)
             || autoignitionIntegral > T(1)) {
             throw std::invalid_argument("Invalid thermodynamic timestep, environment or ignition state");
         }
         const T initialPressure = getPressure_kPa(volume_m3);
+        if (heatFromWall_J) {
+            *heatFromWall_J = T(0);
+        }
         if (deltaTime == T(0) || mass_kg == T(0)) {
             return initialPressure;
         }
-        return integrate(deltaTime, wallTemperature_Kelvin, volume_m3, spark, heatTransferRate_per_s);
+        return integrate(deltaTime, wallTemperature_Kelvin, volume_m3, spark, heatTransferRate_per_s,
+                         heatFromWall_J, wallHeatCapacity_J_K);
     }
 
     // Instantaneous reversible adiabatic compression or expansion of the gas.
@@ -261,7 +270,7 @@ private:
     }
 
     T integrate(T deltaTime, T ambientTemperature_Kelvin, T volume_m3, bool spark,
-                T heatTransferRate_per_s) {
+                T heatTransferRate_per_s, T* heatFromWall_J, T wallHeatCapacity_J_K) {
         auto mass = massFractions();
         const auto kelvinByPhase = temperatures();
         const auto steps = static_cast<unsigned int>(std::ceil(deltaTime / T(0.0001)));
@@ -315,10 +324,26 @@ private:
         T induction = autoignitionIntegral;
         bool burning = flameIgnited;
         T kelvin = temperature();
+        T wallHeat_J = T(0);
+        T wallKelvin = ambientTemperature_Kelvin;
         for (unsigned int step = 0; step < steps; ++step) {
             const T capacity = heatCapacity();
-            energy += capacity * (ambientTemperature_Kelvin - kelvin)
-                      * -std::expm1(-dt * heatTransferRate_per_s);
+            T stepWallHeat_J;
+            if (wallHeatCapacity_J_K > T(0)) {
+                // Exact two-body relaxation: the temperature difference decays at rate*(1 + Cgas/Cwall).
+                const T gasCapacity_J_K = capacity * mass_kg;
+                const T equilibrium = (gasCapacity_J_K * kelvin + wallHeatCapacity_J_K * wallKelvin)
+                                      / (gasCapacity_J_K + wallHeatCapacity_J_K);
+                const T relaxation = -std::expm1(-dt * heatTransferRate_per_s
+                                                 * (T(1) + gasCapacity_J_K / wallHeatCapacity_J_K));
+                stepWallHeat_J = gasCapacity_J_K * (equilibrium - kelvin) * relaxation;
+                wallKelvin -= stepWallHeat_J / wallHeatCapacity_J_K;
+            } else {
+                stepWallHeat_J = capacity * mass_kg * (ambientTemperature_Kelvin - kelvin)
+                                 * -std::expm1(-dt * heatTransferRate_per_s);
+            }
+            energy += stepWallHeat_J / mass_kg;
+            wallHeat_J += stepWallHeat_J;
 
             const T condensable = mass[0] + mass[1];
             if (condensable > T(0)) {
@@ -416,6 +441,9 @@ private:
         result.flameIgnited = burning;
         const T finalPressure = result.getPressure_kPa(volume_m3);
         *this = result;
+        if (heatFromWall_J) {
+            *heatFromWall_J = wallHeat_J;
+        }
         return finalPressure;
     }
 

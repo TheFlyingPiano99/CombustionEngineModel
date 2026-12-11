@@ -340,7 +340,16 @@ struct TwoStrokeEngineParameters {
     T intakeValveDuration_rad = T(190) * degree;
     T exhaustPipeVolume_m3 = T(0.0005);
     T tailpipeArea_m2 = T(0.0003);
-    T cylinderWallTemperature_Kelvin = T(400);
+    T cylinderWallTemperature_Kelvin = T(400);   // initial temperature of the (warm) cylinder wall
+    // Wall thermal masses (mass * specific heat) and conductances (h*A) to the surrounding air.
+    // A zero heat capacity keeps that wall at a constant temperature.
+    T cylinderWallHeatCapacity_J_K = T(540);      // ~0.6 kg aluminium barrel and head
+    T cylinderCoolingConductance_W_K = T(4);      // cooling fins in the fan air flow
+    T crankcaseWallHeatCapacity_J_K = T(900);     // ~1 kg aluminium crankcase
+    T crankcaseCoolingConductance_W_K = T(2);
+    T exhaustWallHeatCapacity_J_K = T(200);       // ~0.4 kg steel exhaust pipe
+    T exhaustCoolingConductance_W_K = T(1);
+    T ambientTemperature_Kelvin = T(Constants::roomTemperature_Kelvin);
     T flywheelInertia_kgm2 = T(0.005);
     T frictionCoefficient_Nms = T(0.001);
     T ignitionAdvance_rad = T(25) * degree;
@@ -380,6 +389,12 @@ CombustionEngine<T> createTwoStrokeEngine(const TwoStrokeEngineParameters<T>& pa
     engine.addPipeComponent(PipeFactory::createCylinder<T>(crankcaseClearanceVolume_m3));
     engine.addPipeComponent(PipeFactory::createFuelInjector<T>());
     engine.addPipeComponent(PipeFactory::createRoom<T>());
+    engine.getPipeComponent(TwoStrokePipe::exhaust).setWallThermalProperties(
+        p.exhaustWallHeatCapacity_J_K, p.exhaustCoolingConductance_W_K, p.ambientTemperature_Kelvin);
+    engine.getPipeComponent(TwoStrokePipe::cylinder).setWallThermalProperties(
+        p.cylinderWallHeatCapacity_J_K, p.cylinderCoolingConductance_W_K, p.ambientTemperature_Kelvin);
+    engine.getPipeComponent(TwoStrokePipe::crankcase).setWallThermalProperties(
+        p.crankcaseWallHeatCapacity_J_K, p.crankcaseCoolingConductance_W_K, p.ambientTemperature_Kelvin);
 
     // Flow areas start closed; the piston opens the transfer ports and the crankshaft drives the valves.
     engine.connecttPipeComponents(TwoStrokePipe::cylinder, TwoStrokePipe::exhaust, T(0));

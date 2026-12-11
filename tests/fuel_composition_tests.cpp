@@ -1096,6 +1096,62 @@ void camValveFollowsFourStrokeCycle() {
     near(connection.getOpeningArea_m2(), pi * diameter * lift * s * s, 1e-12,
          "The crankshaft must drive the valve while the engine evolves");
 }
+
+void pipeWallExchangesHeatWithGasAndSurroundings() {
+    auto hotAir = gasMixture<95>(900);
+    hotAir.gasFuelFraction = 0;
+    hotAir.inertGasFraction = 0.78;
+
+    PipeComponent<double> fixedWall(hotAir, 300, 0.001);
+    fixedWall.evolve(1e-3);
+    require(fixedWall.getWallTemperature_Kelvin() == 300 && fixedWall.getTemperature_Kelvin() < 900,
+            "By default the wall is an ideal reservoir at constant temperature");
+
+    PipeComponent<double> pipe(hotAir, 300, 0.001);
+    pipe.setWallThermalProperties(2.0);
+    const double gasEnergy = pipe.getComposition().getInternalEnergy_J();
+    for (int step = 0; step < 100; ++step) {
+        pipe.evolve(1e-4, 50);
+    }
+    const double wallGain = 2.0 * (pipe.getWallTemperature_Kelvin() - 300);
+    require(wallGain > 0, "Hot gas must heat the wall");
+    near(pipe.getComposition().getInternalEnergy_J() + wallGain, gasEnergy, 1e-9,
+         "Without external cooling the gas and wall energy must be conserved");
+
+    // A wall much lighter than the gas with a very fast exchange: the coupled update must settle both at their
+    // common temperature without the wall overshooting the gas, and still conserve energy exactly.
+    PipeComponent<double> lightWall(hotAir, 300, 0.001);
+    const double lightWallCapacity = 1e-6;
+    lightWall.setWallThermalProperties(lightWallCapacity);
+    const double lightGasEnergy = lightWall.getComposition().getInternalEnergy_J();
+    lightWall.evolve(1e-2, 1000);
+    require(lightWall.getWallTemperature_Kelvin() <= lightWall.getTemperature_Kelvin() + 1e-6,
+            "A wall lighter than the gas must not overshoot the gas temperature");
+    near(lightWall.getComposition().getInternalEnergy_J()
+             + lightWallCapacity * (lightWall.getWallTemperature_Kelvin() - 300),
+         lightGasEnergy, 1e-9, "A light wall must not create or destroy energy");
+
+    PipeComponent<double> cooling(hotAir, 500, 0.001);
+    cooling.setWallThermalProperties(100, 40, 300);
+    cooling.evolve(1, 0);
+    near(cooling.getWallTemperature_Kelvin(), 300 + 200 * std::exp(-40 / 100.0), 1e-9,
+         "The wall must relax exactly towards the external temperature");
+    bool rejected = false;
+    try {
+        cooling.setWallThermalProperties(-1);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected, "A negative wall heat capacity must be rejected");
+
+    auto engine = createTwoStrokeEngine<double>({.initialSpeed_rad_s = 300});
+    for (int step = 0; step < 20'000; ++step) {
+        engine.evolveState(1e-5);
+    }
+    require(engine.getPipeComponent(TwoStrokePipe::exhaust).getWallTemperature_Kelvin()
+                > Constants::roomTemperature_Kelvin,
+            "Hot exhaust gas must warm the exhaust pipe of the running engine");
+}
 }
 
 int main() {
@@ -1110,7 +1166,8 @@ int main() {
         engineConnectionsSurviveMovesAndExchange, networkExchangePrecedesThermodynamics,
         twoStrokeEngineRunsOnItsOwnCombustion, camValveFollowsFourStrokeCycle, fuelInjectorAlwaysHoldsFreshMixture,
         sparkplugWindowWrapsAroundFullTurn, magnetoSuppliesOneSparkPerPulse,
-        transmissionLocksDriveshaftToCrankshaft, audioSynthesisResamplesExhaustPulses};
+        transmissionLocksDriveshaftToCrankshaft, audioSynthesisResamplesExhaustPulses,
+        pipeWallExchangesHeatWithGasAndSurroundings};
     for (std::size_t testIndex = 0; testIndex < tests.size(); ++testIndex) {
         try {
             tests[testIndex]();

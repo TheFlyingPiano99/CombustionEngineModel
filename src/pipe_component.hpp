@@ -1,4 +1,5 @@
 #pragma once
+#include <cmath>
 #include "fuel_composition.hpp"
 #include "constants.hpp"
 
@@ -51,14 +52,51 @@ public:
     GasConnection<T> connectGas(PipeComponent& other, T openingArea_m2,
                                 T dischargeCoefficient = T(0.7));
 
+    T getWallTemperature_Kelvin() const { return pipeTemperature_Kelvin; }
+    T getWallHeatCapacity_J_K() const { return wallHeatCapacity_J_K; }
+    T getExternalHeatTransfer_W_K() const { return externalHeatTransfer_W_K; }
+    T getExternalTemperature_Kelvin() const { return externalTemperature_Kelvin; }
+
+    void setWallTemperature_Kelvin(T wallTemperature_Kelvin) {
+        if (!std::isfinite(wallTemperature_Kelvin) || wallTemperature_Kelvin <= T(0)) {
+            throw std::invalid_argument("Pipe wall temperature must be positive and finite");
+        }
+        pipeTemperature_Kelvin = wallTemperature_Kelvin;
+    }
+
+    // Gives the wall a finite thermal mass, so it is heated or cooled by the gas inside and exchanges heat
+    // with the surroundings through the external conductance (h*A, e.g. cooling fins in the air flow).
+    // A heat capacity of zero makes the wall an ideal heat reservoir that stays at its current temperature.
+    void setWallThermalProperties(T heatCapacity_J_K, T externalHeatTransfer_W_K = T(0),
+                                  T externalTemperature_Kelvin = T(Constants::roomTemperature_Kelvin)) {
+        if (!std::isfinite(heatCapacity_J_K) || heatCapacity_J_K < T(0)
+            || !std::isfinite(externalHeatTransfer_W_K) || externalHeatTransfer_W_K < T(0)
+            || !std::isfinite(externalTemperature_Kelvin) || externalTemperature_Kelvin <= T(0)) {
+            throw std::invalid_argument("Invalid pipe wall thermal properties");
+        }
+        wallHeatCapacity_J_K = heatCapacity_J_K;
+        this->externalHeatTransfer_W_K = externalHeatTransfer_W_K;
+        this->externalTemperature_Kelvin = externalTemperature_Kelvin;
+    }
+
     // Advances the gas at the current, unchanged volume and returns the new pressure.
+    // The heat the gas exchanges with the wall is taken from (or given to) a wall with finite heat capacity,
+    // which in turn relaxes towards the external temperature.
     T evolve(T timeStep, T heatTransferRate_per_s = T(10)) {
         if (fixedState) {
             restoreFixedState();
             return pressure_kPa;
         }
+        T heatFromWall_J = T(0);
         pressure_kPa = composition.evolve(timeStep, pipeTemperature_Kelvin, volume_m3, isSpark,
-                                          heatTransferRate_per_s);
+                                          heatTransferRate_per_s, &heatFromWall_J, wallHeatCapacity_J_K);
+        if (wallHeatCapacity_J_K > T(0)) {
+            // The coupled integration never takes the wall past the gas temperature, so the wall receives
+            // exactly the heat the gas lost; the external loss is then integrated exactly over the step.
+            const T wall = pipeTemperature_Kelvin - heatFromWall_J / wallHeatCapacity_J_K;
+            pipeTemperature_Kelvin = externalTemperature_Kelvin + (wall - externalTemperature_Kelvin)
+                * std::exp(-timeStep * externalHeatTransfer_W_K / wallHeatCapacity_J_K);
+        }
         return pressure_kPa;
     }
 
@@ -94,6 +132,9 @@ private:
     }
 
     T pipeTemperature_Kelvin = T(Constants::roomTemperature_Kelvin);
+    T wallHeatCapacity_J_K = T(0);
+    T externalHeatTransfer_W_K = T(0);
+    T externalTemperature_Kelvin = T(Constants::roomTemperature_Kelvin);
     FuelComposition<T> composition;
     T volume_m3;
     T pressure_kPa;
