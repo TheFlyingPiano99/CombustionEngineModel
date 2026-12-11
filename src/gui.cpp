@@ -523,6 +523,9 @@ namespace {
         Vector2 starterButton;
         Vector2 clutchLamp;
         Vector2 pauseLamp;
+        Rectangle gearWindow;                  // propeller gear ratio readout in the tachometer plate corner
+        Rectangle gearUpButton;
+        Rectangle gearDownButton;
     };
 
     Layout computeLayout(std::size_t magnetoCount) {
@@ -562,11 +565,54 @@ namespace {
         layout.starterButton = {switches.x + 34, bottomRow};
         layout.clutchLamp = {switches.x + 180, bottomRow};
         layout.pauseLamp = {switches.x + 290, bottomRow};
+
+        // Bottom right corner of the tachometer plate, clear of the round dial
+        const Rectangle& tach = layout.tachPlate;
+        layout.gearWindow = {tach.x + tach.width - 92, tach.y + tach.height - 34, 54, 20};
+        const float buttonX = layout.gearWindow.x + layout.gearWindow.width + 4;
+        layout.gearUpButton = {buttonX, layout.gearWindow.y - 2, 22, 11};
+        layout.gearDownButton = {buttonX, layout.gearWindow.y + 11, 22, 11};
         return layout;
     }
 
     Rectangle leverHitArea(const Rectangle& slot) {
         return {slot.x - 30, slot.y - 14, slot.width + 60, slot.height + 28};
+    }
+
+    Rectangle gearSelectorArea(const Layout& layout) {
+        const Rectangle& window = layout.gearWindow;
+        return {window.x - 4, window.y - 18, window.width + 34, window.height + 22};
+    }
+
+    // Brass push button with an engraved arrow; sinks while pressed.
+    void drawArrowButton(Rectangle area, bool up, bool pressed) {
+        DrawRectangleRec({area.x + 1, area.y + 2, area.width, area.height}, Fade(BLACK, 0.45f));
+        DrawRectangleRec(area, pressed ? brassDark : brass);
+        DrawRectangleRec({area.x, area.y, area.width, 1}, pressed ? brassDark : brassLight);
+        const float cx = area.x + area.width / 2;
+        const float cy = area.y + area.height / 2 + (pressed ? 1.0f : 0.0f);
+        const Vector2 tip{cx, up ? cy - 3 : cy + 3};
+        const Vector2 left{cx - 4, up ? cy + 3 : cy - 3};
+        const Vector2 right{cx + 4, up ? cy + 3 : cy - 3};
+        // raylib fills counter-clockwise triangles only
+        if (up) {
+            DrawTriangle(tip, left, right, engraving);
+        } else {
+            DrawTriangle(tip, right, left, engraving);
+        }
+    }
+
+    void drawGearSelector(const Layout& layout, float gearRatio) {
+        const Rectangle& window = layout.gearWindow;
+        drawEngraved("GEAR RATIO", window.x - 2, window.y - 14, 10, cream);
+        DrawRectangleRec({window.x - 1, window.y - 1, window.width + 2, window.height + 2}, brassDark);
+        DrawRectangleRec(window, {6, 6, 5, 255});
+        drawText(format("%.2f:1", gearRatio), window.x + window.width / 2, window.y + 4, 12, propNeedle, Align::center);
+        const Vector2 mouse = GetMousePosition();
+        const bool mouseDown = IsMouseButtonDown(MOUSE_BUTTON_LEFT);
+        drawArrowButton(layout.gearUpButton, true, mouseDown && CheckCollisionPointRec(mouse, layout.gearUpButton));
+        drawArrowButton(layout.gearDownButton, false,
+                        mouseDown && CheckCollisionPointRec(mouse, layout.gearDownButton));
     }
 
     Rectangle magnetoHitArea(const Layout& layout, std::size_t magneto) {
@@ -648,6 +694,10 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
         }
     }
     input.toggleMute = IsKeyPressed(KEY_V);
+    constexpr float gearRatioStep = 0.05f;             // per key press, button click or wheel notch
+    if (IsKeyPressed(KEY_G) || IsKeyPressedRepeat(KEY_G)) {
+        input.gearRatioChange += fine ? -gearRatioStep : gearRatioStep;
+    }
     input.starterHeld = IsKeyDown(KEY_S);
     for (std::size_t magneto = 0; magneto < std::min<std::size_t>(magnetoCount, 9); ++magneto) {
         if (IsKeyPressed(KeyboardKey(KEY_ONE + int(magneto)))) {
@@ -666,7 +716,9 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
     const Rectangle muteArea{layout.muteLamp.x - 16, layout.muteLamp.y - 14, 32, 40};
     const bool overStarter =
         CheckCollisionPointCircle(mouse, layout.starterButton, starterRadius + 5);
-    bool hovering = overStarter || CheckCollisionPointRec(mouse, muteArea);
+    bool hovering = overStarter || CheckCollisionPointRec(mouse, muteArea)
+                    || CheckCollisionPointRec(mouse, layout.gearUpButton)
+                    || CheckCollisionPointRec(mouse, layout.gearDownButton);
     if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
         for (std::size_t lever = 0; lever < layout.leverSlots.size(); ++lever) {
             if (CheckCollisionPointRec(mouse, leverHitArea(layout.leverSlots[lever]))) {
@@ -679,6 +731,14 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
             }
         }
         input.toggleMute = input.toggleMute != CheckCollisionPointRec(mouse, muteArea);
+        if (CheckCollisionPointRec(mouse, layout.gearUpButton)) {
+            input.gearRatioChange += gearRatioStep;
+        } else if (CheckCollisionPointRec(mouse, layout.gearDownButton)) {
+            input.gearRatioChange -= gearRatioStep;
+        }
+    }
+    if (CheckCollisionPointRec(mouse, gearSelectorArea(layout))) {
+        input.gearRatioChange += gearRatioStep * std::round(GetMouseWheelMove());
     }
     if (!mouseDown) {
         draggedLever = -1;
@@ -777,6 +837,7 @@ void GUI::draw(const EngineDashboardData& data) {
         const float radius = std::min(plate.width, plate.height) / 2 - 22;
         drawTachometer({plate.x + plate.width / 2, plate.y + plate.height / 2}, radius, data.crankshaftRPM,
                        data.propellerRPM, needles[0], needles[1]);
+        drawGearSelector(layout, data.gearRatio);
     }
 
     // Lever quadrant: throttle, mixture, volume
@@ -889,7 +950,7 @@ void GUI::draw(const EngineDashboardData& data) {
         drawScrew({footer.x + footer.width - 10, footer.y + footer.height / 2}, 3.5f);
         const float textLeft = footer.x + 24;
         drawText("[UP/DOWN] THROTTLE   [PGUP/PGDN] FULL/IDLE   [LEFT/RIGHT] MIXTURE   [SHIFT] FINE   [+/-] VOLUME   "
-                 "[V] MUTE",
+                 "[V] MUTE   [G/SHIFT+G] GEAR RATIO",
                  textLeft, footer.y + 8, 10, cream);
         drawText("[S] STARTER (HOLD)   [M] ALL MAGNETOS   [1-9] ONE MAGNETO   [C] CLUTCH   [P/SPACE] PAUSE   [R] RESET   "
                  "[ESC] QUIT   MOUSE: DRAG LEVERS, CLICK SWITCHES",

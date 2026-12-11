@@ -68,9 +68,10 @@ public:
         float compressorRms_s = 0.05f;          // averaging time of the level detector
         float compressorAttack_s = 0.05f;
         float compressorRelease_s = 0.8f;
-        float compressorMakeup_dB = 3;          // gain after the compression
+        float compressorMakeup_dB = 0;          // gain after the compression; headroom against DAC distortion
 
         float limiterCeiling_dBFS = -1;         // no output sample exceeds this level (at full volume)
+        float limiterLookahead_s = 0.005f;      // the gain is lowered smoothly over this time before a peak
         float limiterRelease_s = 0.05f;
 
         double bufferLatency_s = 0.1;           // audio queued on the device ahead of the playback position
@@ -89,7 +90,8 @@ public:
             || !positive(settings.compressorRelease_s) || !positive(settings.compressorRms_s)
             || !std::isfinite(settings.compressorThreshold_dBFS)
             || !std::isfinite(settings.compressorMakeup_dB) || !(settings.limiterCeiling_dBFS <= 0)
-            || !positive(settings.limiterRelease_s)) {
+            || !positive(settings.limiterRelease_s) || !positive(settings.limiterLookahead_s)
+            || !(settings.limiterLookahead_s <= 0.1f)) {
             throw std::invalid_argument("Invalid audio synthesis settings");
         }
         blockSize = std::max<std::size_t>(
@@ -285,8 +287,13 @@ private:
         compressorAttack = 1 - std::exp(-1 / (settings.compressorAttack_s * rate));
         compressorRelease = 1 - std::exp(-1 / (settings.compressorRelease_s * rate));
         compressorRmsRate = 1 - std::exp(-1 / (settings.compressorRms_s * rate));
-        limiterReleaseFactor = std::exp(-1 / (settings.limiterRelease_s * rate));
+        limiterReleaseRate = 1 - std::exp(-1 / (settings.limiterRelease_s * rate));
         limiterCeiling = std::pow(10.0, settings.limiterCeiling_dBFS / 20.0);
+        const std::size_t window = static_cast<std::size_t>(std::lround(settings.limiterLookahead_s * rate)) + 1;
+        limiterSamples.assign(window, 0.0);
+        limiterRequiredGains.assign(window, 1.0);
+        limiterWindowMinimums.assign(window, 1.0);
+        limiterMinimumSum = double(window);
         makeupGain = std::pow(10.0, settings.compressorMakeup_dB / 20.0);
     }
 
@@ -318,13 +325,43 @@ private:
             compressorGainReduction_dB += (target_dB - compressorGainReduction_dB) * rate;
             sample *= std::pow(10.0, compressorGainReduction_dB / 20) * makeupGain;
         }
-        // Peak limiter with instant attack: the envelope is never below the current sample, so the output never
-        // exceeds the ceiling; the gain recovers over limiterRelease_s.
-        limiterEnvelope = std::max(std::abs(sample), limiterEnvelope * limiterReleaseFactor);
-        if (limiterEnvelope > limiterCeiling) {
-            sample *= limiterCeiling / limiterEnvelope;
-        }
+        sample = limit(sample);
         return std::isfinite(sample) ? sample : 0.0;
+    }
+
+    /*
+        Look-ahead peak limiter. The signal is delayed by the window (limiterLookahead_s). The gain is the moving
+        average, over the window, of the window minimum of the gain each sample requires. Every minimum in that
+        average already covers the delayed sample, so the gain never exceeds what that sample requires: no output
+        sample exceeds the ceiling. Unlike an instant-attack limiter, the gain falls smoothly before the peak
+        arrives instead of flattening its top, which sounds like clipping. It then recovers over limiterRelease_s.
+    */
+    double limit(double sample) {
+        const std::size_t window = limiterSamples.size();
+        const double magnitude = std::abs(sample);
+        const double required = magnitude > limiterCeiling ? limiterCeiling / magnitude : 1.0;
+        if (required < 1) {
+            limiterActiveSamples = window;
+        }
+        limiterSamples[limiterIndex] = sample;
+        limiterRequiredGains[limiterIndex] = required;
+        const double minimum = limiterActiveSamples > 0
+            ? *std::min_element(limiterRequiredGains.begin(), limiterRequiredGains.end()) : 1.0;
+        limiterActiveSamples -= limiterActiveSamples > 0 ? 1 : 0;
+        limiterMinimumSum += minimum - limiterWindowMinimums[limiterIndex];
+        limiterWindowMinimums[limiterIndex] = minimum;
+        limiterIndex = (limiterIndex + 1) % window;
+        if (limiterIndex == 0) {
+            // Resum once per window so rounding errors of the running sum cannot accumulate.
+            limiterMinimumSum = 0;
+            for (const double value : limiterWindowMinimums) {
+                limiterMinimumSum += value;
+            }
+        }
+        const double target = limiterMinimumSum / double(window);
+        limiterGain = target < limiterGain ? target : limiterGain + (target - limiterGain) * limiterReleaseRate;
+        // The oldest sample in the window is the delayed output; the min guards the running sum's rounding.
+        return limiterSamples[limiterIndex] * std::min(limiterGain, limiterRequiredGains[limiterIndex]);
     }
 
     // Second order Butterworth low-pass section (bilinear transform), direct form II transposed.
@@ -395,8 +432,14 @@ private:
     double compressorGainReduction_dB = 0;
     double makeupGain = 1;
     double limiterCeiling = 1;
-    double limiterReleaseFactor = 0;
-    double limiterEnvelope = 0;
+    double limiterReleaseRate = 1;
+    std::vector<double> limiterSamples{0.0};
+    std::vector<double> limiterRequiredGains{1.0};
+    std::vector<double> limiterWindowMinimums{1.0};
+    std::size_t limiterIndex = 0;
+    std::size_t limiterActiveSamples = 0;   // samples until the last gain below 1 leaves the window
+    double limiterMinimumSum = 1;
+    double limiterGain = 1;
 
     static constexpr double volumeRampTime_s = 0.02;
     std::atomic<float> volume{1.0f};

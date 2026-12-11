@@ -1062,6 +1062,28 @@ double rmsOfTail(const std::vector<float>& samples, std::size_t count) {
     return std::sqrt(energy / static_cast<double>(count));
 }
 
+void audioLimiterLowersGainAheadOfPeaks() {
+    EngineAudioSynthesis::Settings settings = dryAudioSettings();
+    const double ceiling = std::pow(10.0, settings.limiterCeiling_dBFS / 20);
+    EngineAudioSynthesis audio(settings);
+    std::size_t step = 0;
+    feedTone(audio, 1, 0.1, step);
+    // A sudden 100 times louder tone, far above the ceiling
+    const auto output = feedTone(audio, 100, 0.2, step);
+    double peak = 0;
+    std::size_t run = 0;
+    std::size_t longestRun = 0;
+    for (const float sample : output) {
+        const double magnitude = std::abs(static_cast<double>(sample));
+        peak = std::max(peak, magnitude);
+        run = magnitude >= ceiling - 1e-6 ? run + 1 : 0;
+        longestRun = std::max(longestRun, run);
+    }
+    require(peak <= ceiling + 1e-6, "The limiter must keep every sample below its ceiling");
+    require(peak > 0.9 * ceiling, "The limiter must not turn the level down far below its ceiling");
+    require(longestRun <= 2, "The limiter must lower the gain ahead of a peak instead of flattening it");
+}
+
 void audioCompressorRidesTheLoudnessSlowly() {
     EngineAudioSynthesis::Settings settings = dryAudioSettings();
     settings.gain_per_kPa = 0.3f;
@@ -1118,7 +1140,7 @@ void audioReverbLeavesDecayingTail() {
     const auto directPeak = [](const std::vector<float>& samples) {
         // The direct sound arrives before the 20 ms pre-delay lets any reverberation through.
         double peak = 0;
-        for (std::size_t i = 0; i < 480; ++i) {
+        for (std::size_t i = 0; i < 900; ++i) {
             peak = std::max(peak, std::abs(static_cast<double>(samples[i])));
         }
         return peak;
@@ -1586,7 +1608,7 @@ int main() {
         twoStrokeEngineRunsOnItsOwnCombustion, camValveFollowsFourStrokeCycle, fuelInjectorAlwaysHoldsFreshMixture,
         sparkplugWindowWrapsAroundFullTurn, magnetoSuppliesOneSparkPerPulse,
         transmissionLocksDriveshaftToCrankshaft, audioSynthesisResamplesExhaustPulses,
-        audioCompressorRidesTheLoudnessSlowly, audioReverbLeavesDecayingTail,
+        audioLimiterLowersGainAheadOfPeaks, audioCompressorRidesTheLoudnessSlowly, audioReverbLeavesDecayingTail,
         pipeWallExchangesHeatWithGasAndSurroundings, v12AircraftEngineFiresInMerlinOrder,
         v8AircraftEngineFiresInOrder, engineWorkThreadRunsInRealTimeAndStopsSafely,
         throttleAndMixtureControlTheV8Intake};

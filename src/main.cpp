@@ -21,6 +21,8 @@ namespace {
     constexpr double flowAveragingTime_s = 0.25;
     constexpr float displaySmoothingTime_s = 0.3f;         // damping of the pulsating pressure/temperature readouts
     constexpr float initialVolume = 0.8f;                  // volume lever position
+    constexpr float minimumGearRatio = 0.5f;               // propeller overdrive limit
+    constexpr float maximumGearRatio = 4.0f;               // propeller reduction limit
 
     using Engine = CombustionEngine<float>;
 
@@ -154,6 +156,11 @@ namespace {
         if (input.toggleClutch) {
             engine.setClutchEngaged(!engine.isClutchEngaged());
         }
+        // Shifting while the clutch is engaged re-locks the shafts at the new ratio, conserving angular momentum.
+        if (input.gearRatioChange != 0) {
+            const float ratio = std::round((engine.getTransmissionGearRatio() + input.gearRatioChange) * 100) / 100;
+            engine.setTransmissionGearRatio(std::clamp(ratio, minimumGearRatio, maximumGearRatio));
+        }
     }
 
     // Volume lever and mute switch. The lever is mapped to amplitude squared, which sounds about evenly spaced.
@@ -269,6 +276,7 @@ int main() {
             data.audioAvailable = audio.isPlaybackAvailable();
             data.starterEngaged = starterEngaged;
             data.clutchEngaged = engine.isClutchEngaged();
+            data.gearRatio = engine.getTransmissionGearRatio();
             data.paused = paused;
             data.magnetosEnabled.resize(engine.getMagnetoCount());
             for (std::size_t magneto = 0; magneto < data.magnetosEnabled.size(); ++magneto) {

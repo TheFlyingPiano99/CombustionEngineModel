@@ -389,10 +389,13 @@ anti-alias filtered and resampled from the simulation rate to 48 kHz. Then they 
   `compressorMakeup_dB`): a gentle soft-knee "glue" compressor. It measures the RMS level over
   `compressorRms_s` (50 ms), with a slow attack (`compressorAttack_s` = 50 ms) and a slow release
   (`compressorRelease_s` = 0.8 s). So it rides the overall loudness rather than squashing each exhaust pulse.
-  At full throttle it takes about 4 dB.
-- **Peak limiter** (`limiterCeiling_dBFS` = -1, `limiterRelease_s`): instant attack, so no sample exceeds the
-  ceiling whatever the engine does. The volume is applied after it. This caps the digital output only; how loud
-  that is in your ears still depends on the system volume and the headphones.
+  At full throttle it takes about 2 dB.
+- **Peak limiter** (`limiterCeiling_dBFS` = -1, `limiterLookahead_s` = 5 ms, `limiterRelease_s`): the signal
+  is delayed by the look-ahead time and the gain is lowered smoothly before a peak arrives. So no sample
+  exceeds the ceiling, and the peak tops are never flattened (an instant-attack limiter would clip them
+  audibly). The volume is applied after it. This caps the digital output only; how loud that is in your ears
+  still depends on the system volume and the headphones. The compressor makeup is 0 dB, so full-throttle peaks
+  stay around -5 dBFS and leave headroom for the system mixer and the headphone amplifier.
 
 Playback blocks while about `bufferLatency_s` of audio is queued, so a faster-than-real-time simulation is
 paced to real time; a slower one (e.g. an unoptimized Debug build) produces gaps. Use a Release build for
@@ -415,7 +418,12 @@ fuel flow, air-fuel ratio, exhaust gas and cylinder head temperatures, throttle/
 history charts and an oscilloscope of the exhaust pressure that drives the sound. The engine starts at 10 %
 throttle with the magnetos on; hold **S** to crank it. The levers can also be dragged with the mouse, the
 magneto switches and the mute lamp clicked and the starter button held. The volume lever starts at 80 % and
-is mapped to amplitude squared so that equal lever steps sound about equally loud.
+is mapped to amplitude squared so that equal lever steps sound about equally loud. The propeller gear ratio
+(crankshaft speed / propeller speed, 0.5 to 4.0, 1.00 for the direct-drive V8) is shown in the corner of the
+tachometer plate. Change it with the keys, the brass arrow buttons or the mouse wheel over the readout.
+Shifting with the clutch engaged re-locks the shafts at the new ratio while conserving angular momentum. A
+higher ratio turns the propeller slower, so it loads the engine less and the engine revs higher. A reset
+restores the factory ratio.
 
 | Key | Action |
 | --- | --- |
@@ -424,6 +432,7 @@ is mapped to amplitude squared so that equal lever steps sound about equally lou
 | Right / Left | Richer / leaner mixture (hold Shift for fine steps) |
 | + / - | Louder / quieter |
 | V | Mute / unmute (raising the volume also unmutes) |
+| G / Shift+G | Propeller gear ratio up / down by 0.05 |
 | S (hold) | Starter motor |
 | M | Toggle all magnetos |
 | 1-9 | Toggle a single magneto |

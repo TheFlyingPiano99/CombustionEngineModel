@@ -21,6 +21,7 @@ struct EngineDashboardData {
     float throttle = 0;
     float mixture = 0;
     float volume = 0;                             // volume lever position (0..1)
+    float gearRatio = 1;                          // crankshaft speed / propeller speed
     bool muted = false;
     bool audioAvailable = true;
     bool starterEngaged = false;
@@ -37,6 +38,7 @@ struct EngineControlInput {
     float throttleChange = 0;                     // change of the throttle position (0..1) this frame
     float mixtureChange = 0;                      // change of the mixture setting (0..1) this frame
     float volumeChange = 0;                       // change of the volume lever (0..1) this frame
+    float gearRatioChange = 0;                    // change of the propeller gear ratio this frame
     std::optional<float> throttlePosition;        // set while a lever is dragged with the mouse
     std::optional<float> mixturePosition;
     std::optional<float> volumePosition;
@@ -59,13 +61,15 @@ struct EngineControlInput {
         Up / Down          throttle open / close (hold; Shift for fine steps), PageUp / PageDown full / idle
         Right / Left       mixture richer / leaner (hold; Shift for fine steps)
         + / -              volume up / down (also on the numeric keypad), V mute
+        G / Shift+G        propeller gear ratio up / down
         S                  starter (hold)
         M                  all magnetos on / off;  1-9 toggle a single magneto
         C                  clutch engage / disengage
         P or Space         pause / resume
         R                  reset the engine
         Esc                quit
-    Mouse: drag the levers, click the magneto switches and the mute lamp, hold the starter button.
+    Mouse: drag the levers, click the magneto switches and the mute lamp, hold the starter button, click the gear
+    ratio arrows or turn the mouse wheel over the gear ratio window.
 */
 class GUI {
 public:
