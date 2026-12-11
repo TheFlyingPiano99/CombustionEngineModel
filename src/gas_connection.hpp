@@ -46,8 +46,6 @@ public:
         }
         const T firstVolume_m3 = firstComponent->volume_m3;
         const T secondVolume_m3 = secondComponent->volume_m3;
-        auto first = firstComponent->composition;
-        auto second = secondComponent->composition;
         const auto pressuresEqual = [](T a, T b) {
             return std::abs(a - b) <= T(16) * std::numeric_limits<T>::epsilon() * std::max(a, b);
         };
@@ -56,6 +54,8 @@ public:
             massFlowRate_kg_s = T(0);
             return T(0);
         }
+        auto first = firstComponent->composition;
+        auto second = secondComponent->composition;
         // Flow and blowdown must start from the same internally mixed state.
         first.setTemperature(first.getTemperature_Kelvin());
         second.setTemperature(second.getTemperature_Kelvin());
@@ -71,7 +71,7 @@ public:
         const T upstreamVolume_m3 = firstIsUpstream ? firstVolume_m3 : secondVolume_m3;
         const T upstreamPressure = std::max(firstPressure, secondPressure);
         const T downstreamPressure = std::min(firstPressure, secondPressure);
-        const auto p = upstream.properties();
+        const auto& p = upstream.properties();
         const auto fractions = upstream.massFractions();
         T gasFraction = T(0);
         T gasConstant = T(0);
@@ -112,7 +112,7 @@ public:
         downstream.transferGasMass(transferredMass, source, -outgoingEnergy);
         const T newFirstPressure = first.getPressure_kPa(firstVolume_m3);
         const T newSecondPressure = second.getPressure_kPa(secondVolume_m3);
-        const T exchangedMass = first.mass_kg - firstComponent->composition.mass_kg;
+        const T exchangedMass = firstIsUpstream ? -transferredMass : transferredMass;
         firstComponent->composition = first;
         secondComponent->composition = second;
         firstComponent->pressure_kPa = newFirstPressure;

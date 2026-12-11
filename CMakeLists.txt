@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(CombustionEngineModel LANGUAGES CXX)
+project(CombustionEngineModel LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -19,9 +19,26 @@ elseif(UNIX AND NOT APPLE)
     endif()
 endif()
 
+# Dashboard window (gui.cpp) drawn with raylib: an installed raylib 5.5 is used if found, otherwise it is
+# downloaded. On Linux raylib needs the X11/OpenGL development packages (libx11-dev libxrandr-dev
+# libxinerama-dev libxcursor-dev libxi-dev libgl1-mesa-dev).
+find_package(raylib 5.5 QUIET)
+if(NOT raylib_FOUND)
+    include(FetchContent)
+    set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(BUILD_GAMES OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(raylib
+        URL https://github.com/raysan5/raylib/archive/refs/tags/5.5.tar.gz
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+    FetchContent_MakeAvailable(raylib)
+endif()
+add_library(engine_gui STATIC src/gui.cpp)
+target_include_directories(engine_gui PUBLIC src)
+target_link_libraries(engine_gui PRIVATE raylib)
+
 add_executable(CombustionEngineModel src/main.cpp)
 target_include_directories(CombustionEngineModel PRIVATE src)
-target_link_libraries(CombustionEngineModel PRIVATE engine_audio)
+target_link_libraries(CombustionEngineModel PRIVATE engine_audio engine_gui)
 
 include(CTest)
 if(BUILD_TESTING)

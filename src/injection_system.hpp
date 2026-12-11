@@ -1,0 +1,185 @@
+#pragma once
+#include <algorithm>
+#include <cmath>
+#include <numbers>
+#include <stdexcept>
+#include <type_traits>
+#include "constants.hpp"
+#include "gas_connection.hpp"
+#include "pipe_component.hpp"
+
+/*
+    Carburetted fuel system: fuel tank -> fuel pump -> carburettor float bowl -> main jet -> intake manifold.
+
+    Environment air is drawn through the carburettor throttle, a gas connection from the air inlet (first
+    component) to the intake manifold (second component). The air accelerates in the venturi, and the venturi
+    depression dp = rho_air * v^2 / 2 pushes fuel from the float bowl through the main jet:
+        fuel flow = Cd_jet * A_jet * sqrt(2 * rho_fuel * dp) = Cd_jet * A_jet / A_venturi * sqrt(rho_fuel / rho_air) * air flow,
+    so the metered air-fuel ratio stays roughly constant over the speed range. The fuel is sprayed into the
+    manifold as liquid; the manifold's thermodynamics vaporise it, cooling the charge with its latent heat.
+    Reverse flow (reversion towards the air inlet) draws no fuel.
+
+    The fuel pump moves fuel from the tank to the float bowl at up to its rated flow; the float needle valve
+    stops it once the bowl is full. With the pump off or the tank dry, the engine runs on until the bowl is empty.
+*/
+template<class T>
+struct InjectionSystemParameters {
+    // Fuel tank
+    T tankCapacity_kg = T(150);
+    T initialTankFuel_kg = T(120);
+    T fuelTemperature_Kelvin = T(Constants::roomTemperature_Kelvin);
+    T fuelDensity_kg_m3 = T(720);
+    unsigned int octaneRating = 95;               // must match the PRF rating of the engine's charges
+    // Fuel pump and carburettor float bowl
+    T pumpMaxFlowRate_kg_s = T(0.05);
+    T floatBowlCapacity_kg = T(0.3);              // the bowl starts full
+    // Carburettor
+    T throttleBoreDiameter_m = T(0.06);
+    T throttleDischargeCoefficient = T(0.8);
+    T idleThrottleOpening = T(0.05);              // throttle stop: fraction of the bore open at closed throttle
+    T venturiDiameter_m = T(0.045);
+    T mainJetDiameter_m = T(0.003);               // ~12.5:1 air-fuel ratio with the default venturi
+    T jetDischargeCoefficient = T(0.75);
+};
+
+template<class T>
+class InjectionSystem {
+    // Per-step fuel flows are far below float resolution of a full tank, so the fuel inventory is kept in
+    // at least double precision.
+    using Inventory = std::common_type_t<T, double>;
+
+public:
+    InjectionSystem(GasConnection<T>& throttleConnection, const InjectionSystemParameters<T>& parameters = {})
+        : throttleConnection(&throttleConnection), parameters(parameters),
+          tankFuel_kg(parameters.initialTankFuel_kg), floatBowlFuel_kg(parameters.floatBowlCapacity_kg) {
+        const auto& p = parameters;
+        const auto positive = [](T value) { return std::isfinite(value) && value > T(0); };
+        if (!positive(p.tankCapacity_kg) || !std::isfinite(p.initialTankFuel_kg) || p.initialTankFuel_kg < T(0)
+            || p.initialTankFuel_kg > p.tankCapacity_kg || !positive(p.fuelTemperature_Kelvin)
+            || !positive(p.fuelDensity_kg_m3) || p.octaneRating > 100
+            || !std::isfinite(p.pumpMaxFlowRate_kg_s) || p.pumpMaxFlowRate_kg_s < T(0)
+            || !std::isfinite(p.floatBowlCapacity_kg) || p.floatBowlCapacity_kg < T(0)
+            || !positive(p.throttleBoreDiameter_m) || !positive(p.venturiDiameter_m)
+            || !std::isfinite(p.mainJetDiameter_m) || p.mainJetDiameter_m < T(0)
+            || !std::isfinite(p.jetDischargeCoefficient) || p.jetDischargeCoefficient < T(0)
+            || p.jetDischargeCoefficient > T(1)
+            || !std::isfinite(p.idleThrottleOpening) || p.idleThrottleOpening < T(0) || p.idleThrottleOpening > T(1)) {
+            throw std::invalid_argument("Invalid fuel tank, pump or carburettor parameters");
+        }
+        updateThrottleArea();
+    }
+
+    InjectionSystem(const InjectionSystem&) = delete;
+    InjectionSystem& operator=(const InjectionSystem&) = delete;
+
+    // Pumps fuel into the float bowl and meters fuel into the manifold for the air that flowed through the
+    // throttle during the last gas exchange.
+    void update(T deltaTime) {
+        if (!std::isfinite(deltaTime) || deltaTime < T(0)) {
+            throw std::invalid_argument("Invalid injection system timestep");
+        }
+        pumpFlowRate_kg_s = T(0);
+        fuelFlowRate_kg_s = T(0);
+        if (deltaTime == T(0)) {
+            return;
+        }
+        if (pumpEnabled) {
+            const Inventory pumped = std::min({Inventory(parameters.pumpMaxFlowRate_kg_s) * deltaTime,
+                                               Inventory(parameters.floatBowlCapacity_kg) - floatBowlFuel_kg,
+                                               tankFuel_kg});
+            if (pumped > 0) {
+                tankFuel_kg -= pumped;
+                floatBowlFuel_kg += pumped;
+                pumpFlowRate_kg_s = T(pumped / deltaTime);
+            }
+        }
+        const T airFlow_kg_s = getAirFlowRate_kg_s();
+        if (airFlow_kg_s <= T(0) || floatBowlFuel_kg <= 0) {
+            return;
+        }
+        const auto& air = throttleConnection->getFirstComponent().getComposition();
+        const T airDensity_kg_m3 = air.mass_kg * (T(1) - air.liquidFuelFraction)
+                                   / throttleConnection->getFirstComponent().getVolume_m3();
+        const T metered = std::min(T(floatBowlFuel_kg),
+                                   getJetFlowCoefficient() * std::sqrt(parameters.fuelDensity_kg_m3 / airDensity_kg_m3)
+                                       * airFlow_kg_s * deltaTime);
+        if (!std::isfinite(metered)) {
+            throw std::runtime_error("Carburettor fuel flow is not representable");
+        }
+        if (metered <= T(0)) {
+            return;
+        }
+        throttleConnection->getSecondComponent().injectLiquidFuel(metered, parameters.fuelTemperature_Kelvin,
+                                                                  parameters.octaneRating);
+        floatBowlFuel_kg -= metered;
+        totalFuelConsumed_kg += metered;
+        fuelFlowRate_kg_s = metered / deltaTime;
+    }
+
+    // Throttle position from 0 (closed against the idle stop) to 1 (wide open).
+    void setThrottle(T opening) {
+        if (!std::isfinite(opening) || opening < T(0) || opening > T(1)) {
+            throw std::invalid_argument("Throttle opening must be in [0, 1]");
+        }
+        throttle = opening;
+        updateThrottleArea();
+    }
+    T getThrottle() const { return throttle; }
+
+    // Mixture control: scales the main jet flow; 1 is full rich, 0 is idle cut-off.
+    void setMixture(T mixture) {
+        if (!std::isfinite(mixture) || mixture < T(0) || mixture > T(1)) {
+            throw std::invalid_argument("Mixture setting must be in [0, 1]");
+        }
+        this->mixture = mixture;
+    }
+    T getMixture() const { return mixture; }
+
+    void setFuelPumpEnabled(bool enabled) { pumpEnabled = enabled; }
+    bool isFuelPumpEnabled() const { return pumpEnabled; }
+
+    // Adds fuel to the tank up to its capacity; returns the mass actually taken.
+    T refuel(T fuelMass_kg) {
+        if (!std::isfinite(fuelMass_kg) || fuelMass_kg < T(0)) {
+            throw std::invalid_argument("Refuelled mass must be nonnegative and finite");
+        }
+        const Inventory taken = std::min(Inventory(fuelMass_kg), Inventory(parameters.tankCapacity_kg) - tankFuel_kg);
+        tankFuel_kg += taken;
+        return T(taken);
+    }
+
+    T getTankFuel_kg() const { return T(tankFuel_kg); }
+    T getFloatBowlFuel_kg() const { return T(floatBowlFuel_kg); }
+    T getTotalFuelConsumed_kg() const { return T(totalFuelConsumed_kg); }
+    T getPumpFlowRate_kg_s() const { return pumpFlowRate_kg_s; }
+    T getFuelFlowRate_kg_s() const { return fuelFlowRate_kg_s; }
+    // Air drawn into the intake manifold; negative during reversion.
+    T getAirFlowRate_kg_s() const { return throttleConnection->getMassFlowRate_kg_s(); }
+    const GasConnection<T>& getThrottleConnection() const { return *throttleConnection; }
+    const InjectionSystemParameters<T>& getParameters() const { return parameters; }
+
+private:
+    static T circleArea(T diameter) { return std::numbers::pi_v<T> * diameter * diameter / T(4); }
+
+    // Fuel mass per air mass at equal fuel and air density, including the mixture control.
+    T getJetFlowCoefficient() const {
+        return mixture * parameters.jetDischargeCoefficient * circleArea(parameters.mainJetDiameter_m)
+               / circleArea(parameters.venturiDiameter_m);
+    }
+
+    void updateThrottleArea() {
+        const T opening = parameters.idleThrottleOpening + (T(1) - parameters.idleThrottleOpening) * throttle;
+        throttleConnection->setOpeningArea_m2(circleArea(parameters.throttleBoreDiameter_m) * opening);
+    }
+
+    GasConnection<T>* throttleConnection;
+    InjectionSystemParameters<T> parameters;
+    Inventory tankFuel_kg;
+    Inventory floatBowlFuel_kg;
+    Inventory totalFuelConsumed_kg = 0;
+    T pumpFlowRate_kg_s = T(0);
+    T fuelFlowRate_kg_s = T(0);
+    T throttle = T(1);
+    T mixture = T(1);
+    bool pumpEnabled = true;
+};

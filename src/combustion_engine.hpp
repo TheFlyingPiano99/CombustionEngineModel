@@ -1,10 +1,18 @@
 #pragma once
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <deque>
+#include <exception>
 #include <memory>
+#include <mutex>
 #include <numbers>
 #include <optional>
+#include <stdexcept>
+#include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 #include "pipe_component.hpp"
@@ -24,6 +32,13 @@
     Provides methods to access exhaust properties and crankshaft speed.
     Components reference each other by address, so pipes and connections live in deques (stable on growth),
     mechanical parts are heap-owned, and the engine can be moved but not copied.
+
+    Threading: once assembled, the engine can run on its own work thread (startWorkThread), which advances it
+    in real time measured by the steady system clock. Every public getter and setter locks the engine state, so
+    it may be called from any thread while the work thread runs. Assembly methods, manual stepping and the
+    accessors returning references into the engine (getPipeComponent, getGasConnection, getCrankshaft, ...)
+    are only allowed while the work thread is stopped; use the snapshot getters (getPipeComponentState) instead.
+    A running engine cannot be moved.
 */
 template<class T>
 class CombustionEngine {
@@ -44,15 +59,24 @@ public:
     CombustionEngine(CombustionEngine&&) = default;
     CombustionEngine& operator=(CombustionEngine&&) = default;
 
-    T getExhaustTemperature() { return pipeComponents[0].getTemperature_Kelvin(); }
+    ~CombustionEngine() { stopWorkThreadNoThrow(); }
 
-    T getExhaustPressure(int exhaustPipeId) { return pipeComponents.at(exhaustPipeId).getPressure_kPa(); }
+    T getExhaustTemperature() const {
+        const auto lock = lockState();
+        return pipeComponents.at(0).getTemperature_Kelvin();
+    }
 
-    T getExhaustFlowRate(int exhaustPipeId) {
+    T getExhaustPressure(int exhaustPipeId) const {
+        const auto lock = lockState();
+        return pipeComponents.at(exhaustPipeId).getPressure_kPa();
+    }
+
+    T getExhaustFlowRate(int exhaustPipeId) const {
         const auto pipeId = static_cast<std::size_t>(exhaustPipeId);
         if (exhaustPipeId < 0) {
             throw std::out_of_range("Exhaust pipe index is out of range");
         }
+        const auto lock = lockState();
         const auto& pipe = pipeComponents.at(pipeId);
         T netInflow = T(0);
         for (const auto& connection : connections) {
@@ -67,51 +91,107 @@ public:
     }
 
     T getPipeConnectionFlowRate(std::size_t connectionId) const {
+        const auto lock = lockState();
         return connections.at(connectionId).getMassFlowRate_kg_s();
     }
 
+    T getPipeConnectionOpeningArea_m2(std::size_t connectionId) const {
+        const auto lock = lockState();
+        return connections.at(connectionId).getOpeningArea_m2();
+    }
+
+    std::size_t getGasConnectionCount() const {
+        const auto lock = lockState();
+        return connections.size();
+    }
+
+    // Reference into the engine: only while the work thread is stopped.
     const GasConnection<T>& getGasConnection(std::size_t connectionId) const {
+        const auto lock = lockStopped("getGasConnection");
         return connections.at(connectionId);
     }
 
-    FuelComposition<T> getExhaustComposition() { return pipeComponents[0].getComposition(); }
+    FuelComposition<T> getExhaustComposition() const {
+        const auto lock = lockState();
+        return pipeComponents.at(0).getComposition();
+    }
 
-    T getCranckshaftSpeed_rad_s() { return crankshaft ? crankshaft->getSpeed_rad_s() : T(0); }
+    T getCranckshaftSpeed_rad_s() const {
+        const auto lock = lockState();
+        return crankshaft ? crankshaft->getSpeed_rad_s() : T(0);
+    }
 
-    T getCranckshaftRPM() { return crankshaft ? crankshaft->getSpeed_rad_s() * 30.0 / std::numbers::pi : T(0); }
+    T getCranckshaftRPM() const {
+        const auto lock = lockState();
+        return crankshaft ? crankshaft->getSpeed_rad_s() * T(30) / std::numbers::pi_v<T> : T(0);
+    }
 
-    Crankshaft<T>* getCrankshaft() const { return crankshaft; }
+    T getCrankshaftAngle_rad() const {
+        const auto lock = lockState();
+        return crankshaft ? crankshaft->getAngle_rad() : T(0);
+    }
 
-    Driveshaft<T>* getDriveshaft() const { return driveshaft; }
+    // References into the engine: only while the work thread is stopped.
+    Crankshaft<T>* getCrankshaft() const {
+        const auto lock = lockStopped("getCrankshaft");
+        return crankshaft;
+    }
 
-    Transmission<T>* getTransmission() const { return transmission.get(); }
+    Driveshaft<T>* getDriveshaft() const {
+        const auto lock = lockStopped("getDriveshaft");
+        return driveshaft;
+    }
 
-    T getDriveshaftSpeed_rad_s() const { return driveshaft ? driveshaft->getSpeed_rad_s() : T(0); }
+    Transmission<T>* getTransmission() const {
+        const auto lock = lockStopped("getTransmission");
+        return transmission.get();
+    }
+
+    T getDriveshaftSpeed_rad_s() const {
+        const auto lock = lockState();
+        return driveshaft ? driveshaft->getSpeed_rad_s() : T(0);
+    }
 
     T getDriveshaftRPM() const { return getDriveshaftSpeed_rad_s() * T(30) / std::numbers::pi_v<T>; }
 
-    std::size_t getPipeComponentCount() const { return pipeComponents.size(); }
+    std::size_t getPipeComponentCount() const {
+        const auto lock = lockState();
+        return pipeComponents.size();
+    }
 
+    // Reference into the engine for assembly and offline use: only while the work thread is stopped.
     PipeComponent<T>& getPipeComponent(std::size_t exhaustPipeId) {
+        const auto lock = lockStopped("getPipeComponent");
         return pipeComponents.at(exhaustPipeId);
     }
 
+    // Consistent copy of a pipe's gas, wall and volume state; safe while the work thread runs.
+    PipeComponent<T> getPipeComponentState(std::size_t pipeId) const {
+        const auto lock = lockState();
+        return pipeComponents.at(pipeId);
+    }
+
     std::size_t addPipeComponent(const PipeComponent<T>& pipe) {
+        const auto lock = lockStopped("addPipeComponent");
         pipeComponents.push_back(pipe);
         return pipeComponents.size() - 1;
     }
 
     GasConnection<T>& connecttPipeComponents(std::size_t first, std::size_t second,
                              T openingArea_m2, T dischargeCoefficient = T(0.7)) {
+        const auto lock = lockStopped("connecttPipeComponents");
         if (first == second) {
             throw std::invalid_argument("A gas connection must join two different pipes");
         }
-        return connections.emplace_back(pipeComponents.at(first), pipeComponents.at(second),
-                                        openingArea_m2, dischargeCoefficient);
+        auto& connection = connections.emplace_back(pipeComponents.at(first), pipeComponents.at(second),
+                                                    openingArea_m2, dischargeCoefficient);
+        transferredMass_kg.push_back(0);
+        return connection;
     }
 
     // The engine has at most one crankshaft; it is updated after every other mechanical component's forces.
     Crankshaft<T>& addCrankshaft(T momentOfInertia_kgm2, T frictionCoefficient_Nms = T(0)) {
+        const auto lock = lockStopped("addCrankshaft");
         if (crankshaft) {
             throw std::logic_error("The engine already has a crankshaft");
         }
@@ -122,6 +202,7 @@ public:
     Cylinder<T>& addCylinder(std::size_t combustionChamberPipe, T cylinderHeight_m, T pistonArea_m2,
                              T clearanceVolume_m3, std::optional<std::size_t> crankcasePipe = std::nullopt,
                              T crankcaseClearanceVolume_m3 = T(0)) {
+        const auto lock = lockStopped("addCylinder");
         PipeComponent<T>* crankcase = crankcasePipe ? &pipeComponents.at(*crankcasePipe) : nullptr;
         return addMechanicalComponent<Cylinder<T>>(pipeComponents.at(combustionChamberPipe), cylinderHeight_m,
                                                    pistonArea_m2, clearanceVolume_m3, crankcase,
@@ -131,6 +212,7 @@ public:
     // Links a piston to the crankshaft; the piston moves to the position given by the current crank angle.
     CrankshaftConnection<T>& connectPiston(Cylinder<T>& cylinder, T crankShaftAngleOffset_rad = T(0),
                                       T normalizedConnetingRodLength = T(2)) {
+        const auto lock = lockStopped("connectPiston");
         if (!crankshaft) {
             throw std::logic_error("Add a crankshaft before connecting pistons");
         }
@@ -143,6 +225,7 @@ public:
     ValveConnection<T>& addValve(std::size_t connectionId, T valveDiameter_m, T maxLift_m, T openingAngle_rad,
                                  T openDuration_rad, T crankshaftAngleOffset_rad = T(0),
                                  T camToCrankRatio = T(0.5)) {
+        const auto lock = lockStopped("addValve");
         if (!crankshaft) {
             throw std::logic_error("Add a crankshaft before adding valves");
         }
@@ -160,6 +243,7 @@ public:
     // Its electromagnetic drag brakes the crankshaft, peaking at peakDragTorque_Nm at the corner speed.
     Magneto<T>& addMagneto(T breakerAngle_rad, T pulseDuration_rad, T maxVoltage_V = T(20000),
                            T cornerSpeed_rad_s = T(36), T peakDragTorque_Nm = T(0.05)) {
+        const auto lock = lockStopped("addMagneto");
         if (!crankshaft) {
             throw std::logic_error("Add a crankshaft before adding magnetos");
         }
@@ -175,6 +259,7 @@ public:
     SparkplugConnection<T>& addSparkplug(std::size_t pipeId, T firingAngle_rad,
                                          T firingAngleWindow_rad = std::numbers::pi_v<T> / T(3),
                                          Magneto<T>* magneto = nullptr) {
+        const auto lock = lockStopped("addSparkplug");
         if (!crankshaft) {
             throw std::logic_error("Add a crankshaft before adding spark plugs");
         }
@@ -187,31 +272,97 @@ public:
         return *sparkplugConnections.back();
     }
 
+    // Manual stepping (tests, offline runs): only while the work thread is stopped.
     void exchangeGas(T timeStep_s) {
-        for (auto& connection : connections) {
-            connection.exchangeGas(timeStep_s);
-        }
+        const auto lock = lockStopped("exchangeGas");
+        exchangeGasUnlocked(timeStep_s);
     }
 
     // Each pipe uses its own spark state, which spark plugs set as the crankshaft turns.
     void evolveThermodynamics(T timeStep_s) {
-        for (auto& pipe : pipeComponents) {
-            pipe.evolve(timeStep_s);
-        }
+        const auto lock = lockStopped("evolveThermodynamics");
+        evolveThermodynamicsUnlocked(timeStep_s);
     }
 
     void evolveState(T timeStep_s) {
-        exchangeGas(timeStep_s);
-        evolveThermodynamics(timeStep_s);
-        for (auto& component : mechanicalComponents) {
-            component->calculateForces();
+        const auto lock = lockStopped("evolveState");
+        evolveStateUnlocked(timeStep_s);
+    }
+
+    /*
+        Launches the work thread, which continuously calls evolveState with the real time elapsed since its
+        previous call (steady system clock). The explicit gas exchange needs short steps, so each elapsed
+        interval is split into equal substeps no longer than maxTimeStep_s. If the simulation falls behind (a
+        slow debug build, the OS pausing the thread) at most maxCatchUp_s of real time is simulated per
+        iteration; the rest is skipped and counted in getSkippedRealTime_s(), so the engine slows down instead
+        of the backlog growing without bound.
+        Assemble the engine completely first: the assembly methods are rejected while the thread runs.
+    */
+    void startWorkThread(T maxTimeStep_s = T(1e-5), T maxCatchUp_s = T(0.02)) {
+        if (!std::isfinite(maxTimeStep_s) || maxTimeStep_s <= T(0)
+            || !std::isfinite(maxCatchUp_s) || maxCatchUp_s < maxTimeStep_s) {
+            throw std::invalid_argument("Work thread needs a positive time step and a catch-up limit at least as long");
         }
-        for (auto& component : mechanicalComponents) {
-            component->updateConfiguration(timeStep_s);
+        std::scoped_lock lifecycle(control.lifecycleMutex);
+        if (control.thread.joinable()) {
+            throw std::logic_error("The work thread was already started; stop it before starting it again");
+        }
+        {
+            const auto lock = lockState();
+            if (!crankshaft || pipeComponents.empty()) {
+                throw std::logic_error("Assemble the engine (pipes and crankshaft) before starting its work thread");
+            }
+            maxWorkTimeStep_s = maxTimeStep_s;
+            maxWorkCatchUp_s = maxCatchUp_s;
+            control.error = nullptr;
+            control.stopRequested = false;
+            control.running = true;
+        }
+        try {
+            control.thread = std::thread(&CombustionEngine::workThreadLoop, this);
+        } catch (...) {
+            control.running = false;
+            throw;
         }
     }
 
+    // Requests the work thread to stop after its current step and waits for it. If the thread stopped because
+    // the simulation failed, that error is rethrown here (once). Safe to call when no thread runs.
+    void stopWorkThread() {
+        std::exception_ptr error;
+        {
+            std::scoped_lock lifecycle(control.lifecycleMutex);
+            control.stopRequested = true;
+            if (control.thread.joinable()) {
+                control.thread.join();
+            }
+            control.running = false;
+            const auto lock = lockState();
+            error = std::exchange(control.error, nullptr);
+        }
+        if (error) {
+            std::rethrow_exception(error);
+        }
+    }
+
+    // False once stopped, or when the simulation failed (stopWorkThread then rethrows the error).
+    bool isWorkThreadRunning() const { return control.running.load(); }
+
+    // Simulated time advanced by evolveState, in seconds.
+    double getSimulatedTime_s() const {
+        const auto lock = lockState();
+        return simulatedTime_s;
+    }
+
+    // Real time the work thread could not keep up with and skipped.
+    double getSkippedRealTime_s() const {
+        const auto lock = lockState();
+        return skippedRealTime_s;
+    }
+
+    // Applies the torque for the next step only.
     void applyCrankShaftTorque_Nm(T torque_Nm) {
+        const auto lock = lockState();
         if (crankshaft) {
             crankshaft->applyTorque_Nm(torque_Nm);
         }
@@ -220,8 +371,27 @@ public:
         }
     }
 
+    // External torque applied at every step until changed (e.g. the electric starter); with the work thread
+    // running, a one-step torque from applyCrankShaftTorque_Nm would only act for a few microseconds.
+    void setCrankshaftExternalTorque_Nm(T torque_Nm) {
+        if (!std::isfinite(torque_Nm)) {
+            throw std::invalid_argument("External torque must be finite");
+        }
+        const auto lock = lockState();
+        if (!crankshaft) {
+            throw std::logic_error("No crankshaft to apply torque to!");
+        }
+        crankshaftExternalTorque_Nm = torque_Nm;
+    }
+
+    T getCrankshaftExternalTorque_Nm() const {
+        const auto lock = lockState();
+        return crankshaftExternalTorque_Nm;
+    }
+
     // Adds the driveshaft behind a transmission; the clutch starts disengaged so the engine can be started.
     Driveshaft<T>& addDriveshaft(T momentOfInertia_kgm2, T frictionCoefficient_Nms = T(0), T gearRatio = T(1)) {
+        const auto lock = lockStopped("addDriveshaft");
         if (!crankshaft) {
             throw std::logic_error("Add a crankshaft before adding a driveshaft");
         }
@@ -236,38 +406,440 @@ public:
         return *driveshaft;
     }
 
-    void setClutchEngaged(bool engaged) { requireTransmission().setConnected(engaged); }
+    void setClutchEngaged(bool engaged) {
+        const auto lock = lockState();
+        requireTransmission().setConnected(engaged);
+    }
 
-    bool isClutchEngaged() const { return transmission && transmission->isConnected(); }
+    bool isClutchEngaged() const {
+        const auto lock = lockState();
+        return transmission && transmission->isConnected();
+    }
 
-    void setTransmissionGearRatio(T gearRatio) { transmission->setGearRatio(gearRatio); }
+    void setTransmissionGearRatio(T gearRatio) {
+        const auto lock = lockState();
+        requireTransmission().setGearRatio(gearRatio);
+    }
 
-    T getTransmissionGearRatio() const { return transmission->getGearRatio(); }
+    T getTransmissionGearRatio() const {
+        const auto lock = lockState();
+        return requireTransmission().getGearRatio();
+    }
 
-    // Load on the driveshaft; while the clutch is engaged it reaches the crankshaft through the gearing.
+    // Load on the driveshaft for the next step only; while the clutch is engaged it reaches the crankshaft
+    // through the gearing.
     void applyDriveshaftTorque_Nm(T torque_Nm) {
+        const auto lock = lockState();
         if (!driveshaft) {
             throw std::logic_error("No driveshaft to apply torque to!");
         }
         driveshaft->applyTorque_Nm(torque_Nm);
     }
 
+    // External driveshaft torque applied at every step until changed (e.g. a load or a brake).
+    void setDriveshaftExternalTorque_Nm(T torque_Nm) {
+        if (!std::isfinite(torque_Nm)) {
+            throw std::invalid_argument("External torque must be finite");
+        }
+        const auto lock = lockState();
+        if (!driveshaft) {
+            throw std::logic_error("No driveshaft to apply torque to!");
+        }
+        driveshaftExternalTorque_Nm = torque_Nm;
+    }
+
+    T getDriveshaftExternalTorque_Nm() const {
+        const auto lock = lockState();
+        return driveshaftExternalTorque_Nm;
+    }
+
     void setMagnetoEnabled(std::size_t magnetoId, bool enabled) {
+        const auto lock = lockState();
         if (magnetoId >= magnetos.size()) {
             throw std::out_of_range("Invalid magneto ID");
         }
         magnetos[magnetoId]->setEnabled(enabled);
     }
     
+    std::size_t getMagnetoCount() const {
+        const auto lock = lockState();
+        return magnetos.size();
+    }
+
     bool getMagnetoEnabled(std::size_t magnetoId) const {
+        const auto lock = lockState();
         if (magnetoId >= magnetos.size()) {
             throw std::out_of_range("Invalid magneto ID");
         }
         return magnetos[magnetoId]->getEnabled();
     }
 
+    /*
+        Throttle: a butterfly valve in a gas connection (e.g. carburettor -> intake manifold). Its opening area
+        moves from the idle stop (idleOpening times the full area, throttle 0) to fullOpenArea_m2 (wide open,
+        throttle 1); the throttle position is the plate angle, 1 being 90 degrees.
+    */
+    void configureThrottle(std::size_t connectionId, T fullOpenArea_m2, T idleOpening = T(0.05),
+                           T throttle = T(1)) {
+        if (!std::isfinite(fullOpenArea_m2) || fullOpenArea_m2 <= T(0) || !isFraction(idleOpening)
+            || !isFraction(throttle)) {
+            throw std::invalid_argument("Throttle needs a positive area and idle opening and position in [0, 1]");
+        }
+        const auto lock = lockStopped("configureThrottle");
+        if (connectionId >= connections.size()) {
+            throw std::out_of_range("Invalid gas connection ID for the throttle");
+        }
+        throttleControl = ThrottleControl{connectionId, fullOpenArea_m2, idleOpening, throttle};
+        applyThrottle();
+    }
+
+    bool hasThrottle() const {
+        const auto lock = lockState();
+        return throttleControl.has_value();
+    }
+
+    // Throttle position from 0 (closed against the idle stop) to 1 (wide open).
+    void setThrottle(T throttle) {
+        if (!isFraction(throttle)) {
+            throw std::invalid_argument("Throttle position must be in [0, 1]");
+        }
+        const auto lock = lockState();
+        requireThrottle().position = throttle;
+        applyThrottle();
+    }
+
+    T getThrottle() const {
+        const auto lock = lockState();
+        return requireThrottle().position;
+    }
+
+    /*
+        Mixture control of a fixed-state carburettor pipe: its premixed charge keeps its temperature, pressure
+        and octane rating, but holds mixture * fullRichFuelMassFraction fuel (1 is full rich, 0 is idle cut-off,
+        which leaves pure air).
+    */
+    void configureMixture(std::size_t carburettorPipeId, T fullRichFuelMassFraction, T mixture = T(1)) {
+        if (!std::isfinite(fullRichFuelMassFraction) || fullRichFuelMassFraction <= T(0)
+            || fullRichFuelMassFraction >= T(1) || !isFraction(mixture)) {
+            throw std::invalid_argument("Mixture needs a full rich fuel mass fraction in (0, 1) and a setting in [0, 1]");
+        }
+        const auto lock = lockStopped("configureMixture");
+        if (carburettorPipeId >= pipeComponents.size()) {
+            throw std::out_of_range("Invalid carburettor pipe ID");
+        }
+        if (!pipeComponents[carburettorPipeId].hasFixedState()) {
+            throw std::invalid_argument("The mixture control needs a fixed-state carburettor pipe");
+        }
+        mixtureControl = MixtureControl{carburettorPipeId, fullRichFuelMassFraction, mixture};
+        applyMixture();
+    }
+
+    bool hasMixtureControl() const {
+        const auto lock = lockState();
+        return mixtureControl.has_value();
+    }
+
+    void setMixture(T mixture) {
+        if (!isFraction(mixture)) {
+            throw std::invalid_argument("Mixture setting must be in [0, 1]");
+        }
+        const auto lock = lockState();
+        requireMixture().setting = mixture;
+        applyMixture();
+    }
+
+    T getMixture() const {
+        const auto lock = lockState();
+        return requireMixture().setting;
+    }
+
+    // Fuel mass fraction of the carburettor charge set by the mixture control.
+    T getMixtureFuelMassFraction() const {
+        const auto lock = lockState();
+        const auto& control = requireMixture();
+        return control.setting * control.fullRichFuelMassFraction;
+    }
+
+    // Total mass that has passed through a gas connection, positive toward its second component. Differences
+    // over an interval give the exact mean flow, free of aliasing of the pulsating instantaneous flow.
+    double getPipeConnectionTransferredMass_kg(std::size_t connectionId) const {
+        const auto lock = lockState();
+        return transferredMass_kg.at(connectionId);
+    }
+
+    // Power absorbed by the friction (driven load, e.g. a propeller) of the driveshaft.
+    T getDriveshaftLoadPower_W() const {
+        const auto lock = lockState();
+        if (!driveshaft) {
+            return T(0);
+        }
+        const T speed = driveshaft->getSpeed_rad_s();
+        return driveshaft->getFrictionCoefficient_Nms() * speed * speed;
+    }
+
+    /*
+        Records the mean pressure (kPa) of the given pipes every samplePeriod_s of simulated time, linearly
+        interpolated within each step, so variable real-time steps still give an evenly sampled signal (e.g. the
+        exhaust pressure for EngineAudioSynthesis). Collect the samples with takeRecordedPressureSamples; at
+        most maxBufferedSamples are kept, newer samples are dropped while the buffer is full.
+    */
+    void startPressureRecording(std::vector<std::size_t> pipeIds, double samplePeriod_s,
+                                std::size_t maxBufferedSamples = std::size_t(1) << 20) {
+        if (!std::isfinite(samplePeriod_s) || samplePeriod_s <= 0 || pipeIds.empty() || maxBufferedSamples == 0) {
+            throw std::invalid_argument("Pressure recording needs pipes, a positive sample period and buffer size");
+        }
+        const auto lock = lockState();
+        for (const auto pipeId : pipeIds) {
+            if (pipeId >= pipeComponents.size()) {
+                throw std::out_of_range("Invalid pipe ID for pressure recording");
+            }
+        }
+        PressureRecording recording{std::move(pipeIds), samplePeriod_s, simulatedTime_s, 0, maxBufferedSamples, 0, {}};
+        recording.samples.reserve(std::min<std::size_t>(maxBufferedSamples, 65536));
+        pressureRecording = std::move(recording);
+        recordPressureSamples(T(0), meanRecordedPressure(), T(0));
+    }
+
+    void stopPressureRecording() {
+        const auto lock = lockState();
+        pressureRecording.reset();
+    }
+
+    // Appends the samples recorded since the previous call to destination and returns how many were added.
+    std::size_t takeRecordedPressureSamples(std::vector<float>& destination) {
+        const auto lock = lockState();
+        if (!pressureRecording) {
+            return 0;
+        }
+        auto& samples = pressureRecording->samples;
+        destination.insert(destination.end(), samples.begin(), samples.end());
+        const std::size_t count = samples.size();
+        samples.clear();
+        return count;
+    }
+
+    std::size_t getDroppedPressureSampleCount() const {
+        const auto lock = lockState();
+        return pressureRecording ? pressureRecording->droppedSamples : 0;
+    }
+
     private:
-    Transmission<T>& requireTransmission() {
+    // Synchronisation of the work thread. It is the first member, so moving a running engine throws before
+    // any other member is touched. Moving creates fresh mutexes: only stopped engines can be moved.
+    struct WorkThreadControl {
+        mutable std::mutex stateMutex;
+        std::mutex lifecycleMutex;
+        mutable std::atomic<int> waitingCallers{0};
+        std::atomic<bool> stopRequested{false};
+        std::atomic<bool> running{false};
+        std::thread thread;
+        std::exception_ptr error;
+
+        WorkThreadControl() = default;
+        WorkThreadControl(WorkThreadControl&& other) { other.requireIdle(); }
+        WorkThreadControl& operator=(WorkThreadControl&& other) {
+            requireIdle();
+            other.requireIdle();
+            return *this;
+        }
+
+        void requireIdle() const {
+            if (thread.joinable()) {
+                throw std::logic_error("A started engine cannot be moved; stop its work thread first");
+            }
+        }
+    };
+
+    struct PressureRecording {
+        std::vector<std::size_t> pipeIds;
+        double samplePeriod_s;
+        double startTime_s;
+        std::size_t nextSampleIndex;
+        std::size_t maxBufferedSamples;
+        std::size_t droppedSamples = 0;
+        std::vector<float> samples;
+    };
+
+    struct ThrottleControl {
+        std::size_t connectionId;
+        T fullOpenArea_m2;
+        T idleOpening;
+        T position;
+    };
+
+    struct MixtureControl {
+        std::size_t carburettorPipeId;
+        T fullRichFuelMassFraction;
+        T setting;
+    };
+
+    static bool isFraction(T value) { return std::isfinite(value) && value >= T(0) && value <= T(1); }
+
+    ThrottleControl& requireThrottle() {
+        if (!throttleControl) {
+            throw std::logic_error("The engine has no throttle");
+        }
+        return *throttleControl;
+    }
+
+    const ThrottleControl& requireThrottle() const {
+        return const_cast<CombustionEngine*>(this)->requireThrottle();
+    }
+
+    MixtureControl& requireMixture() {
+        if (!mixtureControl) {
+            throw std::logic_error("The engine has no mixture control");
+        }
+        return *mixtureControl;
+    }
+
+    const MixtureControl& requireMixture() const {
+        return const_cast<CombustionEngine*>(this)->requireMixture();
+    }
+
+    void applyThrottle() {
+        const auto& t = *throttleControl;
+        // Butterfly valve: the open area grows as 1 - cos of the plate angle (0 to 90 degrees).
+        const T butterflyOpening = T(1) - std::cos(t.position * std::numbers::pi_v<T> / T(2));
+        connections[t.connectionId].setOpeningArea_m2(
+            t.fullOpenArea_m2 * (t.idleOpening + (T(1) - t.idleOpening) * butterflyOpening));
+    }
+
+    void applyMixture() {
+        const auto& m = *mixtureControl;
+        auto& carburettor = pipeComponents[m.carburettorPipeId];
+        const auto& charge = carburettor.getComposition();
+        carburettor.setComposition(PipeFactory::createPremixedCharge(
+            charge.getTemperature_Kelvin(), carburettor.getVolume_m3(), carburettor.getPressure_kPa(),
+            m.setting * m.fullRichFuelMassFraction, charge.octaneRating));
+    }
+
+    // Public accessors announce themselves, so the busy work thread lets them in between two steps.
+    std::unique_lock<std::mutex> lockState() const {
+        ++control.waitingCallers;
+        std::unique_lock lock(control.stateMutex);
+        --control.waitingCallers;
+        return lock;
+    }
+
+    std::unique_lock<std::mutex> lockStopped(const char* operation) const {
+        auto lock = lockState();
+        if (control.running) {
+            throw std::logic_error(std::string(operation)
+                                   + " is not allowed while the work thread runs; stop the work thread first");
+        }
+        return lock;
+    }
+
+    void stopWorkThreadNoThrow() noexcept {
+        try {
+            stopWorkThread();
+        } catch (...) {
+        }
+    }
+
+    void workThreadLoop() {
+        using Clock = std::chrono::steady_clock;
+        auto previous = Clock::now();
+        try {
+            while (!control.stopRequested) {
+                const auto now = Clock::now();
+                double elapsed_s = std::chrono::duration<double>(now - previous).count();
+                previous = now;
+                if (elapsed_s <= 0) {
+                    std::this_thread::yield();
+                    continue;
+                }
+                if (elapsed_s > double(maxWorkCatchUp_s)) {
+                    const auto lock = lockState();
+                    skippedRealTime_s += elapsed_s - double(maxWorkCatchUp_s);
+                    elapsed_s = double(maxWorkCatchUp_s);
+                }
+                const auto substeps = static_cast<std::size_t>(std::ceil(elapsed_s / double(maxWorkTimeStep_s)));
+                const T timeStep_s = T(elapsed_s / double(substeps));
+                for (std::size_t substep = 0; substep < substeps && !control.stopRequested; ++substep) {
+                    {
+                        std::scoped_lock lock(control.stateMutex);
+                        evolveStateUnlocked(timeStep_s);
+                    }
+                    while (control.waitingCallers > 0 && !control.stopRequested) {
+                        std::this_thread::yield();
+                    }
+                }
+            }
+        } catch (...) {
+            std::scoped_lock lock(control.stateMutex);
+            control.error = std::current_exception();
+        }
+        control.running = false;
+    }
+
+    void exchangeGasUnlocked(T timeStep_s) {
+        for (std::size_t i = 0; i < connections.size(); ++i) {
+            // exchangeGas returns the mass entering the first component
+            transferredMass_kg[i] -= double(connections[i].exchangeGas(timeStep_s));
+        }
+    }
+
+    void evolveThermodynamicsUnlocked(T timeStep_s) {
+        for (auto& pipe : pipeComponents) {
+            pipe.evolve(timeStep_s);
+        }
+    }
+
+    void evolveStateUnlocked(T timeStep_s) {
+        const T pressureBefore = pressureRecording ? meanRecordedPressure() : T(0);
+        if (crankshaft && crankshaftExternalTorque_Nm != T(0)) {
+            crankshaft->applyTorque_Nm(crankshaftExternalTorque_Nm);
+        }
+        if (driveshaft && driveshaftExternalTorque_Nm != T(0)) {
+            driveshaft->applyTorque_Nm(driveshaftExternalTorque_Nm);
+        }
+        exchangeGasUnlocked(timeStep_s);
+        evolveThermodynamicsUnlocked(timeStep_s);
+        for (auto& component : mechanicalComponents) {
+            component->calculateForces();
+        }
+        for (auto& component : mechanicalComponents) {
+            component->updateConfiguration(timeStep_s);
+        }
+        simulatedTime_s += double(timeStep_s);
+        if (pressureRecording) {
+            recordPressureSamples(pressureBefore, meanRecordedPressure(), timeStep_s);
+        }
+    }
+
+    T meanRecordedPressure() const {
+        T sum = T(0);
+        for (const auto pipeId : pressureRecording->pipeIds) {
+            sum += pipeComponents[pipeId].getPressure_kPa();
+        }
+        return sum / T(pressureRecording->pipeIds.size());
+    }
+
+    // Emits the samples falling into the step that just ended at simulatedTime_s.
+    void recordPressureSamples(T pressureBefore, T pressureAfter, T timeStep_s) {
+        auto& recording = *pressureRecording;
+        const double stepStart_s = simulatedTime_s - double(timeStep_s);
+        while (true) {
+            const double sampleTime_s = recording.startTime_s
+                                        + double(recording.nextSampleIndex) * recording.samplePeriod_s;
+            if (sampleTime_s > simulatedTime_s) {
+                break;
+            }
+            const double fraction = timeStep_s > T(0)
+                ? std::clamp((sampleTime_s - stepStart_s) / double(timeStep_s), 0.0, 1.0) : 1.0;
+            const double pressure = double(pressureBefore) + (double(pressureAfter) - double(pressureBefore)) * fraction;
+            if (recording.samples.size() < recording.maxBufferedSamples) {
+                recording.samples.push_back(static_cast<float>(pressure));
+            } else {
+                ++recording.droppedSamples;
+            }
+            ++recording.nextSampleIndex;
+        }
+    }
+
+    Transmission<T>& requireTransmission() const {
         if (!transmission) {
             throw std::logic_error("The engine has no transmission");
         }
@@ -287,8 +859,11 @@ public:
         return result;
     }
 
+    WorkThreadControl control;
+
     std::deque<PipeComponent<T>> pipeComponents;
     std::deque<GasConnection<T>> connections;
+    std::vector<double> transferredMass_kg;    // per connection, positive toward the second component
     std::vector<std::unique_ptr<MechanicalComponent<T>>> mechanicalComponents;
     std::vector<std::unique_ptr<CrankshaftConnection<T>>> crankshaftConnections;
     std::vector<std::unique_ptr<ValveConnection<T>>> valveConnections;
@@ -299,6 +874,17 @@ public:
     
     Crankshaft<T>* crankshaft = nullptr;
     Driveshaft<T>* driveshaft = nullptr;
+
+    T crankshaftExternalTorque_Nm = T(0);
+    T driveshaftExternalTorque_Nm = T(0);
+    // Long runs need more resolution than a float simulation time provides.
+    double simulatedTime_s = 0;
+    double skippedRealTime_s = 0;
+    T maxWorkTimeStep_s = T(1e-5);
+    T maxWorkCatchUp_s = T(0.02);
+    std::optional<PressureRecording> pressureRecording;
+    std::optional<ThrottleControl> throttleControl;
+    std::optional<MixtureControl> mixtureControl;
 };
 
 // Pipe indices of the engine built by createTwoStrokeEngine.
@@ -420,5 +1006,324 @@ CombustionEngine<T> createTwoStrokeEngine(const TwoStrokeEngineParameters<T>& pa
                                       p.magnetoCornerSpeed_rad_s, p.magnetoPeakDragTorque_Nm);
     engine.addSparkplug(TwoStrokePipe::cylinder, ignitionAngle_rad, p.sparkDuration_rad, &magneto);
     engine.addDriveshaft(p.driveshaftInertia_kgm2, p.driveshaftFrictionCoefficient_Nms, p.transmissionGearRatio);
+    return engine;
+}
+
+// Pipe indices of the engine built by createV12AircraftEngine. Cylinders 0-5 are A1-A6 (bank A),
+// cylinders 6-11 are B1-B6 (bank B); cylinder 1 of each bank sits at the propeller end.
+namespace V12Pipe {
+    inline constexpr std::size_t exhaustBankA = 0;
+    inline constexpr std::size_t exhaustBankB = 1;
+    inline constexpr std::size_t intake = 2;
+    inline constexpr std::size_t atmosphere = 3;
+    inline constexpr std::size_t cylinderCount = 12;
+    constexpr std::size_t cylinder(std::size_t cylinderIndex) { return 4 + cylinderIndex; }
+    constexpr std::size_t exhaust(std::size_t cylinderIndex) {
+        return cylinderIndex < cylinderCount / 2 ? exhaustBankA : exhaustBankB;
+    }
+}
+
+// Gas connection indices of the engine built by createV12AircraftEngine.
+namespace V12Connection {
+    inline constexpr std::size_t tailpipeBankA = 0;
+    inline constexpr std::size_t tailpipeBankB = 1;
+    constexpr std::size_t intakeValve(std::size_t cylinderIndex) { return 2 + 2 * cylinderIndex; }
+    constexpr std::size_t exhaustValve(std::size_t cylinderIndex) { return 3 + 2 * cylinderIndex; }
+}
+
+/*
+    Default geometry: a naturally aspirated 60-degree V12 four-stroke aircraft engine sized like the
+    Rolls-Royce Merlin (27 litres). Valve timing angles are measured in the 720-degree cycle of each cylinder,
+    from its firing top dead centre. Every cylinder has two intake and two exhaust valves, modelled as one
+    equivalent valve each: diameter and lift scaled by sqrt(2) keep both the throat and the curtain area.
+*/
+template<class T>
+struct V12AircraftEngineParameters {
+    static constexpr T degree = std::numbers::pi_v<T> / T(180);
+    T bore_m = T(0.1372);
+    T stroke_m = T(0.1524);
+    T compressionRatio = T(6);
+    T normalizedConnetingRodLength = T(1.7);      // rod length / stroke
+    T bankAngle_rad = T(60) * degree;
+    T intakeValveDiameter_m = T(0.05) * std::numbers::sqrt2_v<T>;
+    T intakeValveMaxLift_m = T(0.011) * std::numbers::sqrt2_v<T>;
+    T intakeValveOpening_rad = T(330) * degree;   // 30 degrees before the exhaust top dead centre
+    T intakeValveDuration_rad = T(270) * degree;  // closes 60 degrees after bottom dead centre
+    T exhaustValveDiameter_m = T(0.046) * std::numbers::sqrt2_v<T>;
+    T exhaustValveMaxLift_m = T(0.011) * std::numbers::sqrt2_v<T>;
+    T exhaustValveOpening_rad = T(120) * degree;  // 60 degrees before bottom dead centre
+    T exhaustValveDuration_rad = T(265) * degree; // closes 25 degrees after top dead centre
+    T exhaustManifoldVolume_m3 = T(0.004);        // per bank
+    T exhaustOutletArea_m2 = T(0.012);            // ejector stubs of one bank
+    T cylinderWallTemperature_Kelvin = T(360);    // initial temperature of the liquid-cooled cylinder walls
+    // Liquid cooling: each cylinder wall exchanges heat with the glycol coolant at a regulated temperature.
+    T cylinderWallHeatCapacity_J_K = T(4000);     // liner and head of one cylinder
+    T coolantTemperature_Kelvin = T(380);
+    T coolantConductance_W_K = T(150);
+    T exhaustWallHeatCapacity_J_K = T(3000);      // steel stubs and manifold of one bank
+    T exhaustCoolingConductance_W_K = T(15);      // in the slipstream
+    T ambientTemperature_Kelvin = T(Constants::roomTemperature_Kelvin);
+    T crankshaftInertia_kgm2 = T(1.5);            // crankshaft, rods and reduction gear pinion
+    T frictionCoefficient_Nms = T(1);
+    T ignitionAdvance_rad = T(30) * degree;
+    T sparkDuration_rad = T(20) * degree;
+    T magnetoMaxVoltage_V = T(20000);
+    T magnetoCornerSpeed_rad_s = T(36);           // the 8 kV jump voltage is reached at ~150 rpm
+    T magnetoPeakDragTorque_Nm = T(0.2);          // per cylinder's magneto
+    T propellerInertia_kgm2 = T(80);              // three-blade constant-speed propeller
+    T propellerLoadCoefficient_Nms = T(45);       // linearized aerodynamic load (~700 kW at ~2800 rpm)
+    T reductionGearRatio = T(1) / T(0.42);        // crankshaft speed / propeller speed
+    T initialSpeed_rad_s = T(0);
+};
+
+/*
+    Four-stroke cycle of each cylinder (720 degrees of crank rotation, the camshafts turn at half speed):
+    power stroke from the firing top dead centre, exhaust, intake from the shared carburettor, compression.
+    The crankshaft is a mirror-symmetric six-throw crank shared by both banks; bank B reaches top dead centre
+    one bank angle after bank A on the same throw. The firing order 1A-6B-4A-3B-2A-5B-6A-1B-3A-4B-5A-2B fires
+    one cylinder every 60 degrees. Each cylinder has its own crankshaft-speed magneto, so its plug also sparks
+    once at the end of the exhaust stroke (wasted spark), where only burnt gas fills the cylinder.
+    The propeller is bolted to the reduction gearbox, so the clutch starts engaged. The crankshaft starts
+    with A1 at firing top dead centre and every cylinder full of charge at ambient pressure.
+*/
+template<class T>
+CombustionEngine<T> createV12AircraftEngine(const V12AircraftEngineParameters<T>& parameters = {}) {
+    const auto& p = parameters;
+    if (!(p.compressionRatio > T(1))) {
+        throw std::invalid_argument("Compression ratio must exceed one");
+    }
+    constexpr T degree = V12AircraftEngineParameters<T>::degree;
+    constexpr T fullTurn = T(2) * std::numbers::pi_v<T>;
+    const T pistonArea_m2 = std::numbers::pi_v<T> * p.bore_m * p.bore_m / T(4);
+    const T sweptVolume_m3 = pistonArea_m2 * p.stroke_m;
+    const T clearanceVolume_m3 = sweptVolume_m3 / (p.compressionRatio - T(1));
+
+    // Firing top dead centre of each cylinder in the 720-degree cycle. Bank A follows the inline-six order
+    // 1-4-2-6-3-5 on throws 1/6 = 0, 3/4 = 120 and 2/5 = 240 degrees; bank B fires 60 degrees later.
+    constexpr std::array<T, V12Pipe::cylinderCount> firingCycleAngle_deg{
+        0, 240, 480, 120, 600, 360,      // A1-A6
+        420, 660, 180, 540, 300, 60};    // B1-B6
+    const T bankAngleShift_rad = p.bankAngle_rad - T(60) * degree;
+
+    CombustionEngine<T> engine(std::size_t(0));
+    for (std::size_t bank = 0; bank < 2; ++bank) {
+        auto& manifold = engine.getPipeComponent(
+            engine.addPipeComponent(PipeFactory::createExhaustPipe<T>(p.exhaustManifoldVolume_m3)));
+        manifold.setWallThermalProperties(p.exhaustWallHeatCapacity_J_K, p.exhaustCoolingConductance_W_K,
+                                          p.ambientTemperature_Kelvin);
+    }
+    engine.addPipeComponent(PipeFactory::createFuelInjector<T>());
+    engine.addPipeComponent(PipeFactory::createRoom<T>());
+    for (std::size_t i = 0; i < V12Pipe::cylinderCount; ++i) {
+        auto& chamber = engine.getPipeComponent(engine.addPipeComponent(
+            PipeFactory::createCylinder<T>(clearanceVolume_m3 + sweptVolume_m3, p.cylinderWallTemperature_Kelvin)));
+        chamber.setWallThermalProperties(p.cylinderWallHeatCapacity_J_K, p.coolantConductance_W_K,
+                                         p.coolantTemperature_Kelvin);
+    }
+
+    engine.connecttPipeComponents(V12Pipe::exhaustBankA, V12Pipe::atmosphere, p.exhaustOutletArea_m2);
+    engine.connecttPipeComponents(V12Pipe::exhaustBankB, V12Pipe::atmosphere, p.exhaustOutletArea_m2);
+    for (std::size_t i = 0; i < V12Pipe::cylinderCount; ++i) {
+        engine.connecttPipeComponents(V12Pipe::intake, V12Pipe::cylinder(i), T(0));
+        engine.connecttPipeComponents(V12Pipe::cylinder(i), V12Pipe::exhaust(i), T(0));
+    }
+
+    auto& crankshaft = engine.addCrankshaft(p.crankshaftInertia_kgm2, p.frictionCoefficient_Nms);
+    crankshaft.setAngle_rad(T(0));
+    crankshaft.setSpeed_rad_s(p.initialSpeed_rad_s);
+
+    for (std::size_t i = 0; i < V12Pipe::cylinderCount; ++i) {
+        const bool bankB = i >= V12Pipe::cylinderCount / 2;
+        const T firingAngle_rad = firingCycleAngle_deg[i] * degree + (bankB ? bankAngleShift_rad : T(0));
+        auto& cylinder = engine.addCylinder(V12Pipe::cylinder(i), p.stroke_m, pistonArea_m2, clearanceVolume_m3);
+        engine.connectPiston(cylinder, -firingAngle_rad, p.normalizedConnetingRodLength);
+        // Refill the chamber at its starting piston position, so every cylinder starts at ambient pressure.
+        auto& chamber = engine.getPipeComponent(V12Pipe::cylinder(i));
+        chamber.setComposition(PipeFactory::createPremixedCharge(
+            T(Constants::engineInitialTemperature_Kelvin), chamber.getVolume_m3(), PipeFactory::ambientPressure_kPa<T>()));
+
+        engine.addValve(V12Connection::intakeValve(i), p.intakeValveDiameter_m, p.intakeValveMaxLift_m,
+                        p.intakeValveOpening_rad, p.intakeValveDuration_rad, -firingAngle_rad, T(0.5));
+        engine.addValve(V12Connection::exhaustValve(i), p.exhaustValveDiameter_m, p.exhaustValveMaxLift_m,
+                        p.exhaustValveOpening_rad, p.exhaustValveDuration_rad, -firingAngle_rad, T(0.5));
+
+        T ignitionAngle_rad = std::fmod(firingAngle_rad - p.ignitionAdvance_rad, fullTurn);
+        if (ignitionAngle_rad < T(0)) {
+            ignitionAngle_rad += fullTurn;
+        }
+        auto& magneto = engine.addMagneto(ignitionAngle_rad, p.sparkDuration_rad, p.magnetoMaxVoltage_V,
+                                          p.magnetoCornerSpeed_rad_s, p.magnetoPeakDragTorque_Nm);
+        engine.addSparkplug(V12Pipe::cylinder(i), ignitionAngle_rad, p.sparkDuration_rad, &magneto);
+    }
+
+    engine.addDriveshaft(p.propellerInertia_kgm2, p.propellerLoadCoefficient_Nms, p.reductionGearRatio);
+    engine.setClutchEngaged(true);
+    return engine;
+}
+
+// Pipe indices of the engine built by createV8AircraftEngine. Cylinders 0-3 are odd-numbered bank A
+// cylinders 1/3/5/7; cylinders 4-7 are even-numbered bank B cylinders 2/4/6/8.
+namespace V8Pipe {
+    inline constexpr std::size_t exhaustBankA = 0;
+    inline constexpr std::size_t exhaustBankB = 1;
+    inline constexpr std::size_t intake = 2;          // intake manifold behind the throttle
+    inline constexpr std::size_t atmosphere = 3;
+    inline constexpr std::size_t cylinderCount = 8;
+    constexpr std::size_t cylinder(std::size_t cylinderIndex) { return 4 + cylinderIndex; }
+    constexpr std::size_t exhaust(std::size_t cylinderIndex) {
+        return cylinderIndex < cylinderCount / 2 ? exhaustBankA : exhaustBankB;
+    }
+    inline constexpr std::size_t carburettor = cylinder(cylinderCount);
+}
+
+// Gas connection indices of the engine built by createV8AircraftEngine.
+namespace V8Connection {
+    inline constexpr std::size_t tailpipeBankA = 0;
+    inline constexpr std::size_t tailpipeBankB = 1;
+    constexpr std::size_t intakeValve(std::size_t cylinderIndex) { return 2 + 2 * cylinderIndex; }
+    constexpr std::size_t exhaustValve(std::size_t cylinderIndex) { return 3 + 2 * cylinderIndex; }
+    inline constexpr std::size_t throttle = intakeValve(V8Pipe::cylinderCount);   // carburettor -> intake
+}
+
+/*
+    A naturally aspirated, liquid-cooled 90-degree V8 aircraft engine, using the 8.2 L Curtiss OX-5
+    displacement as a reference. Valve events are measured from each cylinder's firing TDC over its
+    720-degree four-stroke cycle. Each modeled intake/exhaust valve represents a pair of real valves.
+*/
+template<class T>
+struct V8AircraftEngineParameters {
+    static constexpr T degree = std::numbers::pi_v<T> / T(180);
+    T bore_m = T(0.1143);                         // 4.5 in
+    T stroke_m = T(0.127);                        // 5 in, approximately 8.2 L total displacement
+    T compressionRatio = T(4.5);
+    T normalizedConnetingRodLength = T(1.7);
+    T bankAngle_rad = T(90) * degree;
+    T intakeValveDiameter_m = T(0.04) * std::numbers::sqrt2_v<T>;
+    T intakeValveMaxLift_m = T(0.009) * std::numbers::sqrt2_v<T>;
+    T intakeValveOpening_rad = T(330) * degree;
+    T intakeValveDuration_rad = T(270) * degree;
+    T exhaustValveDiameter_m = T(0.037) * std::numbers::sqrt2_v<T>;
+    T exhaustValveMaxLift_m = T(0.009) * std::numbers::sqrt2_v<T>;
+    T exhaustValveOpening_rad = T(120) * degree;
+    T exhaustValveDuration_rad = T(265) * degree;
+    T intakeManifoldVolume_m3 = T(0.004);
+    T throttleBoreDiameter_m = T(0.06);
+    T throttleDischargeCoefficient = T(0.8);
+    T idleThrottleOpening = T(0.05);              // throttle stop: fraction of the bore open at closed throttle
+    T throttle = T(1);                            // initial position, 1 is wide open
+    T fullRichFuelMassFraction = T(0.08);         // air-fuel ratio 11.5
+    T mixture = T(0.8);                           // initial setting: fuel mass fraction 0.064, about stoichiometric
+    T exhaustManifoldVolume_m3 = T(0.0025);       // per bank
+    T exhaustOutletArea_m2 = T(0.006);
+    T cylinderWallTemperature_Kelvin = T(360);
+    T cylinderWallHeatCapacity_J_K = T(3000);     // liner and head of one cylinder
+    T coolantTemperature_Kelvin = T(380);
+    T coolantConductance_W_K = T(120);
+    T exhaustWallHeatCapacity_J_K = T(2000);      // one bank manifold
+    T exhaustCoolingConductance_W_K = T(12);
+    T ambientTemperature_Kelvin = T(Constants::roomTemperature_Kelvin);
+    T crankshaftInertia_kgm2 = T(0.8);
+    T frictionCoefficient_Nms = T(0.4);
+    T ignitionAdvance_rad = T(30) * degree;
+    T sparkDuration_rad = T(20) * degree;
+    T magnetoMaxVoltage_V = T(20000);
+    T magnetoCornerSpeed_rad_s = T(36);
+    T magnetoPeakDragTorque_Nm = T(0.12);
+    T propellerInertia_kgm2 = T(8);
+    T propellerLoadCoefficient_Nms = T(5);         // settles near 1600 rpm with this model's power curve
+    T reductionGearRatio = T(1);                  // direct drive
+    T initialSpeed_rad_s = T(0);
+};
+
+/*
+    The firing order is 1-8-4-3-6-5-7-2, with cylinders 1/3/5/7 on bank A and 2/4/6/8 on bank B.
+    Throws are phased to fire evenly every 90 crank degrees. Each cylinder has its own magneto and therefore
+    a wasted spark at the end of the exhaust stroke.
+    A carburettor (fixed-state premix reservoir with mixture control) feeds the intake manifold through the
+    throttle; the manifold feeds the intake valves.
+    The propeller is directly driven and the clutch starts engaged. All cylinders start at ambient pressure.
+*/
+template<class T>
+CombustionEngine<T> createV8AircraftEngine(const V8AircraftEngineParameters<T>& parameters = {}) {
+    const auto& p = parameters;
+    if (!(p.compressionRatio > T(1))) {
+        throw std::invalid_argument("Compression ratio must exceed one");
+    }
+    constexpr T degree = V8AircraftEngineParameters<T>::degree;
+    constexpr T fullTurn = T(2) * std::numbers::pi_v<T>;
+    const T pistonArea_m2 = std::numbers::pi_v<T> * p.bore_m * p.bore_m / T(4);
+    const T sweptVolume_m3 = pistonArea_m2 * p.stroke_m;
+    const T clearanceVolume_m3 = sweptVolume_m3 / (p.compressionRatio - T(1));
+
+    // Bank A indices are cylinders 1/3/5/7; bank B indices are 2/4/6/8.
+    // Firing order 1-8-4-3-6-5-7-2, evenly spaced over 720 crank degrees.
+    constexpr std::array<T, V8Pipe::cylinderCount> firingCycleAngle_deg{
+        0, 270, 450, 540, 630, 180, 360, 90};
+    const T bankAngleShift_rad = p.bankAngle_rad - T(90) * degree;
+
+    CombustionEngine<T> engine(std::size_t(0));
+    for (std::size_t bank = 0; bank < 2; ++bank) {
+        auto& manifold = engine.getPipeComponent(
+            engine.addPipeComponent(PipeFactory::createExhaustPipe<T>(p.exhaustManifoldVolume_m3)));
+        manifold.setWallThermalProperties(p.exhaustWallHeatCapacity_J_K, p.exhaustCoolingConductance_W_K,
+                                          p.ambientTemperature_Kelvin);
+    }
+    const T fuelMassFraction = p.mixture * p.fullRichFuelMassFraction;
+    const T roomTemperature_Kelvin = T(Constants::roomTemperature_Kelvin);
+    engine.addPipeComponent(PipeComponent<T>(
+        PipeFactory::createPremixedCharge(roomTemperature_Kelvin, p.intakeManifoldVolume_m3,
+                                          PipeFactory::ambientPressure_kPa<T>(), fuelMassFraction),
+        roomTemperature_Kelvin, p.intakeManifoldVolume_m3));
+    engine.addPipeComponent(PipeFactory::createRoom<T>());
+    for (std::size_t i = 0; i < V8Pipe::cylinderCount; ++i) {
+        auto& chamber = engine.getPipeComponent(engine.addPipeComponent(
+            PipeFactory::createCylinder<T>(clearanceVolume_m3 + sweptVolume_m3, p.cylinderWallTemperature_Kelvin)));
+        chamber.setWallThermalProperties(p.cylinderWallHeatCapacity_J_K, p.coolantConductance_W_K,
+                                         p.coolantTemperature_Kelvin);
+    }
+    engine.addPipeComponent(PipeFactory::createFuelInjector<T>());
+
+    engine.connecttPipeComponents(V8Pipe::exhaustBankA, V8Pipe::atmosphere, p.exhaustOutletArea_m2);
+    engine.connecttPipeComponents(V8Pipe::exhaustBankB, V8Pipe::atmosphere, p.exhaustOutletArea_m2);
+    for (std::size_t i = 0; i < V8Pipe::cylinderCount; ++i) {
+        engine.connecttPipeComponents(V8Pipe::intake, V8Pipe::cylinder(i), T(0));
+        engine.connecttPipeComponents(V8Pipe::cylinder(i), V8Pipe::exhaust(i), T(0));
+    }
+    const T throttleBoreArea_m2 = std::numbers::pi_v<T> * p.throttleBoreDiameter_m * p.throttleBoreDiameter_m / T(4);
+    engine.connecttPipeComponents(V8Pipe::carburettor, V8Pipe::intake, throttleBoreArea_m2,
+                                  p.throttleDischargeCoefficient);
+    engine.configureThrottle(V8Connection::throttle, throttleBoreArea_m2, p.idleThrottleOpening, p.throttle);
+    engine.configureMixture(V8Pipe::carburettor, p.fullRichFuelMassFraction, p.mixture);
+
+    auto& crankshaft = engine.addCrankshaft(p.crankshaftInertia_kgm2, p.frictionCoefficient_Nms);
+    crankshaft.setAngle_rad(T(0));
+    crankshaft.setSpeed_rad_s(p.initialSpeed_rad_s);
+
+    for (std::size_t i = 0; i < V8Pipe::cylinderCount; ++i) {
+        const bool bankB = i >= V8Pipe::cylinderCount / 2;
+        const T firingAngle_rad = firingCycleAngle_deg[i] * degree + (bankB ? bankAngleShift_rad : T(0));
+        auto& cylinder = engine.addCylinder(V8Pipe::cylinder(i), p.stroke_m, pistonArea_m2, clearanceVolume_m3);
+        engine.connectPiston(cylinder, -firingAngle_rad, p.normalizedConnetingRodLength);
+        auto& chamber = engine.getPipeComponent(V8Pipe::cylinder(i));
+        chamber.setComposition(PipeFactory::createPremixedCharge(
+            T(Constants::engineInitialTemperature_Kelvin), chamber.getVolume_m3(), PipeFactory::ambientPressure_kPa<T>(),
+            fuelMassFraction));
+
+        engine.addValve(V8Connection::intakeValve(i), p.intakeValveDiameter_m, p.intakeValveMaxLift_m,
+                        p.intakeValveOpening_rad, p.intakeValveDuration_rad, -firingAngle_rad, T(0.5));
+        engine.addValve(V8Connection::exhaustValve(i), p.exhaustValveDiameter_m, p.exhaustValveMaxLift_m,
+                        p.exhaustValveOpening_rad, p.exhaustValveDuration_rad, -firingAngle_rad, T(0.5));
+
+        T ignitionAngle_rad = std::fmod(firingAngle_rad - p.ignitionAdvance_rad, fullTurn);
+        if (ignitionAngle_rad < T(0)) {
+            ignitionAngle_rad += fullTurn;
+        }
+        auto& magneto = engine.addMagneto(ignitionAngle_rad, p.sparkDuration_rad, p.magnetoMaxVoltage_V,
+                                          p.magnetoCornerSpeed_rad_s, p.magnetoPeakDragTorque_Nm);
+        engine.addSparkplug(V8Pipe::cylinder(i), ignitionAngle_rad, p.sparkDuration_rad, &magneto);
+    }
+
+    engine.addDriveshaft(p.propellerInertia_kgm2, p.propellerLoadCoefficient_Nms, p.reductionGearRatio);
+    engine.setClutchEngaged(true);
     return engine;
 }

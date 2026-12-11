@@ -4,8 +4,14 @@
 #include "constants.hpp"
 #include "engine_audio_synthesis.hpp"
 #include <algorithm>
+#include <array>
+#include <numeric>
 #include <iostream>
 #include <numbers>
+#include <chrono>
+#include <limits>
+#include <thread>
+#include <vector>
 #include <cmath>
 
 namespace {
@@ -382,7 +388,7 @@ void pressureDrivenExchangeConservesState() {
     near(donor.mass_kg + receiver.mass_kg, 0.0025, 1e-17, "Exchange must conserve total mass");
     near(donor.getInternalEnergy_J() + receiver.getInternalEnergy_J(), totalEnergy, 1e-10,
          "Exchange must conserve total internal energy including flow work");
-    near(transferred, donor.mass_kg - 0.002, 0, "Returned mass must be signed into the bound volume");
+    near(transferred, donor.mass_kg - 0.002, 1e-18, "Returned mass must be signed into the bound volume");
     require(donor.getTemperature_Kelvin() < 500 && receiver.getTemperature_Kelvin() > 300,
             "Blowdown must cool the donor and incoming enthalpy must heat the receiver");
     require(donor.getPressure_kPa(0.001) - receiver.getPressure_kPa(0.001) < initialDifference,
@@ -510,6 +516,25 @@ void connectionFlowLawAndDirection() {
          "Pressure-driven integration must remain accurate under timestep subdivision");
     near(downstream.getPressure_kPa(0.001), dividedDownstream.getPressure_kPa(0.001), 0.05,
          "Receiver pressure must remain accurate under timestep subdivision");
+}
+
+void smallFloatOutflowFromLargeReservoir() {
+    const auto runExchange = []<class T>() {
+        constexpr T volume = T(1'000'000);
+        PipeComponent<T> reservoir(FuelComposition<T>::createEnvironmentAir(T(350), volume), T(350), volume);
+        auto gas = FuelComposition<T>::createEnvironmentAir(T(300), T(0.0025));
+        gas.mass_kg *= T(0.5);
+        PipeComponent<T> receiver(gas, T(300), T(0.0025));
+        GasConnection<T> connection(reservoir, receiver, T(0.006));
+        const T exchanged = connection.exchangeGas(T(1e-5));
+        require(exchanged < T(0) && connection.getMassFlowRate_kg_s() > T(0),
+                "Tiny reservoir outflows must report their mass and direction even below the donor's mass precision");
+        return receiver.getTemperature_Kelvin();
+    };
+    const float floatTemperature = runExchange.template operator()<float>();
+    const double doubleTemperature = runExchange.template operator()<double>();
+    near(floatTemperature, doubleTemperature, 1e-3,
+         "A tiny float outflow must transfer the same energy as the double-precision reference");
 }
 
 void exchangeIsIndependentOfThermodynamics() {
@@ -1152,7 +1177,259 @@ void pipeWallExchangesHeatWithGasAndSurroundings() {
                 > Constants::roomTemperature_Kelvin,
             "Hot exhaust gas must warm the exhaust pipe of the running engine");
 }
+void v12AircraftEngineFiresInMerlinOrder() {
+    V12AircraftEngineParameters<double> params;
+    params.initialSpeed_rad_s = 250;
+    auto engine = createV12AircraftEngine<double>(params);
+    const double pi = std::numbers::pi;
+    const double area = 0.25 * pi * params.bore_m * params.bore_m;
+    const double clearance = area * params.stroke_m / (params.compressionRatio - 1);
+    near(engine.getPipeComponent(V12Pipe::cylinder(0)).getVolume_m3(), clearance, 1e-12,
+         "Cylinder A1 must start at its firing top dead centre");
+    require(engine.getGasConnection(V12Connection::intakeValve(0)).getOpeningArea_m2() == 0
+                && engine.getGasConnection(V12Connection::exhaustValve(0)).getOpeningArea_m2() == 0,
+            "Both valves of A1 must be closed at its firing top dead centre");
+    for (std::size_t i = 0; i < V12Pipe::cylinderCount; ++i) {
+        near(engine.getPipeComponent(V12Pipe::cylinder(i)).getPressure_kPa(), PipeFactory::ambientPressure_kPa<double>(),
+             1e-9, "Every cylinder must start full of charge at ambient pressure");
+    }
+
+    const double dt = 1e-5;
+    for (int step = 0; step < 6'000; ++step) {
+        engine.evolveState(dt);
+    }
+    std::array<double, V12Pipe::cylinderCount> peakPressure{};
+    std::array<double, V12Pipe::cylinderCount> peakAngle{};
+    for (double angle = 0; angle < 4 * pi; angle += engine.getCranckshaftSpeed_rad_s() * dt) {
+        engine.evolveState(dt);
+        for (std::size_t i = 0; i < V12Pipe::cylinderCount; ++i) {
+            const double pressure = engine.getPipeComponent(V12Pipe::cylinder(i)).getPressure_kPa();
+            if (pressure > peakPressure[i]) {
+                peakPressure[i] = pressure;
+                peakAngle[i] = angle;
+            }
+        }
+    }
+    for (double pressure : peakPressure) {
+        require(pressure > 2000, "Every cylinder must fire once per 720 degrees");
+    }
+    // 1A 6B 4A 3B 2A 5B 6A 1B 3A 4B 5A 2B; cylinders 0-5 are A1-A6 and 6-11 are B1-B6.
+    const std::array<std::size_t, 12> firingOrder{0, 11, 3, 8, 1, 10, 5, 6, 2, 9, 4, 7};
+    std::array<std::size_t, 12> observed{};
+    std::iota(observed.begin(), observed.end(), std::size_t(0));
+    std::sort(observed.begin(), observed.end(), [&](auto a, auto b) { return peakAngle[a] < peakAngle[b]; });
+    const auto first = std::find(firingOrder.begin(), firingOrder.end(), observed[0]) - firingOrder.begin();
+    for (std::size_t k = 0; k < 12; ++k) {
+        require(observed[k] == firingOrder[(first + k) % 12], "The cylinders must fire in the Merlin firing order");
+        if (k > 0) {
+            near(peakAngle[observed[k]] - peakAngle[observed[k - 1]], pi / 3, pi / 18,
+                 "The V12 must fire evenly every 60 degrees");
+        }
+    }
+    require(engine.getPipeComponent(V12Pipe::exhaustBankA).getComposition().exhaustGasFraction > 0
+                && engine.getPipeComponent(V12Pipe::exhaustBankB).getComposition().exhaustGasFraction > 0,
+            "Both banks must exhaust burned gas");
+    require(engine.isClutchEngaged() && engine.getDriveshaftRPM() > 0,
+            "The propeller must turn through the reduction gear");
 }
+
+void v8AircraftEngineFiresInOrder() {
+    V8AircraftEngineParameters<double> params;
+    auto engine = createV8AircraftEngine<double>(params);
+    const double pi = std::numbers::pi;
+    const double area = 0.25 * pi * params.bore_m * params.bore_m;
+    const double swept = area * params.stroke_m;
+    const double clearance = swept / (params.compressionRatio - 1);
+    near(engine.getPipeComponent(V8Pipe::cylinder(0)).getVolume_m3(), clearance, 1e-12,
+         "Cylinder A1 must start at its firing top dead centre");
+    require(engine.getGasConnection(V8Connection::intakeValve(0)).getOpeningArea_m2() == 0
+                && engine.getGasConnection(V8Connection::exhaustValve(0)).getOpeningArea_m2() == 0,
+            "Both valves of A1 must be closed at its firing top dead centre");
+    for (std::size_t i = 0; i < V8Pipe::cylinderCount; ++i) {
+        near(engine.getPipeComponent(V8Pipe::cylinder(i)).getPressure_kPa(),
+             PipeFactory::ambientPressure_kPa<double>(), 1e-9,
+             "Every V8 cylinder must start full of charge at ambient pressure");
+    }
+
+    constexpr double dt = 1e-5;
+    double crankAngle = 0;
+    std::array<double, V8Pipe::cylinderCount> peakPressure{};
+    std::array<double, V8Pipe::cylinderCount> peakAngle{};
+    for (std::size_t step = 0; step < 100'000 && crankAngle < 4 * pi; ++step) {
+        if (step < 30'000) {
+            engine.applyCrankShaftTorque_Nm(1500);
+        }
+        engine.evolveState(dt);
+        crankAngle += engine.getCranckshaftSpeed_rad_s() * dt;
+        for (std::size_t i = 0; i < V8Pipe::cylinderCount; ++i) {
+            const double pressure = engine.getPipeComponent(V8Pipe::cylinder(i)).getPressure_kPa();
+            if (pressure > peakPressure[i]) {
+                peakPressure[i] = pressure;
+                peakAngle[i] = crankAngle;
+            }
+        }
+    }
+    for (double pressure : peakPressure) {
+        require(pressure > 2000, "Every V8 cylinder must fire during a 720-degree cycle");
+    }
+    const std::array<std::size_t, 8> firingOrder{0, 7, 5, 1, 6, 2, 3, 4};
+    std::array<std::size_t, 8> observed{};
+    std::iota(observed.begin(), observed.end(), std::size_t(0));
+    std::sort(observed.begin(), observed.end(), [&](auto a, auto b) { return peakAngle[a] < peakAngle[b]; });
+    const auto first = std::find(firingOrder.begin(), firingOrder.end(), observed[0]) - firingOrder.begin();
+    for (std::size_t k = 0; k < firingOrder.size(); ++k) {
+        require(observed[k] == firingOrder[(first + k) % firingOrder.size()],
+                "The V8 cylinders must fire in order 1-8-4-3-6-5-7-2");
+        if (k > 0) {
+            near(peakAngle[observed[k]] - peakAngle[observed[k - 1]], pi / 2, pi / 12,
+                 "The V8 must fire evenly every 90 degrees");
+        }
+    }
+    require(engine.getPipeComponent(V8Pipe::exhaustBankA).getComposition().exhaustGasFraction > 0
+                && engine.getPipeComponent(V8Pipe::exhaustBankB).getComposition().exhaustGasFraction > 0,
+            "Both V8 banks must exhaust burned gas");
+    require(engine.getMagnetoCount() == V8Pipe::cylinderCount && engine.isClutchEngaged()
+                && engine.getDriveshaftRPM() > 0,
+            "The V8 must have individual magnetos and a driven propeller");
+}
+
+void engineWorkThreadRunsInRealTimeAndStopsSafely() {
+    const auto throwsLogicError = [](auto&& operation) {
+        try {
+            operation();
+        } catch (const std::logic_error&) {
+            return true;
+        }
+        return false;
+    };
+
+    // Recorded pressure is resampled to a fixed simulated period across variable step lengths.
+    {
+        auto engine = createTwoStrokeEngine<double>();
+        engine.startPressureRecording({TwoStrokePipe::exhaust}, 1e-5);
+        engine.evolveState(2.5e-5);
+        engine.evolveState(0.5e-5);
+        engine.evolveState(1e-5);
+        std::vector<float> samples;
+        require(engine.takeRecordedPressureSamples(samples) == 5 && samples.size() == 5
+                    && engine.takeRecordedPressureSamples(samples) == 0,
+                "Pressure samples must be taken every sample period of simulated time, including t = 0");
+        near(engine.getSimulatedTime_s(), 4e-5, 1e-18, "Manual steps must advance the simulated time");
+        engine.stopWorkThread();
+    }
+
+    auto engine = createTwoStrokeEngine<double>({.initialSpeed_rad_s = 300});
+    require(!engine.isWorkThreadRunning(), "The work thread must only start on request");
+    engine.setCrankshaftExternalTorque_Nm(0.5);
+    engine.startWorkThread();
+    require(engine.isWorkThreadRunning(), "The work thread must run after it is started");
+    require(throwsLogicError([&] { engine.startWorkThread(); }), "A running work thread must not be started twice");
+    require(throwsLogicError([&] { engine.addPipeComponent(PipeComponent<double>{}); })
+                && throwsLogicError([&] { engine.getPipeComponent(TwoStrokePipe::cylinder); })
+                && throwsLogicError([&] { engine.evolveState(1e-5); })
+                && throwsLogicError([&] { auto moved = std::move(engine); }),
+            "Assembly, references, manual steps and moves must be rejected while the work thread runs");
+
+    // Getters from this thread must get through between the work thread's steps.
+    const auto start = std::chrono::steady_clock::now();
+    std::size_t reads = 0;
+    while (std::chrono::steady_clock::now() - start < std::chrono::milliseconds(300)) {
+        const auto cylinder = engine.getPipeComponentState(TwoStrokePipe::cylinder);
+        require(std::isfinite(engine.getCranckshaftRPM()) && cylinder.getPressure_kPa() > 0,
+                "Snapshots taken while running must be valid");
+        engine.setMagnetoEnabled(0, true);
+        ++reads;
+    }
+    engine.stopWorkThread();
+    const double realTime_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    const double simulated_s = engine.getSimulatedTime_s();
+    require(!engine.isWorkThreadRunning() && reads > 100,
+            "The work thread must stop on request and must not starve other threads");
+    require(simulated_s > 0.01 && simulated_s <= realTime_s + 0.05,
+            "The work thread must advance the engine by the measured real time");
+    require(engine.getPipeComponent(TwoStrokePipe::cylinder).getPressure_kPa() > 0,
+            "References must be available again after the work thread stopped");
+    auto moved = std::move(engine);
+    near(moved.getSimulatedTime_s(), simulated_s, 0, "A stopped engine must be movable");
+
+    // A failing simulation stops the thread and reports its error once to stopWorkThread.
+    moved.startWorkThread();
+    moved.setCrankshaftExternalTorque_Nm(std::numeric_limits<double>::max());
+    while (moved.isWorkThreadRunning()) {
+        std::this_thread::yield();
+    }
+    bool reported = false;
+    try {
+        moved.stopWorkThread();
+    } catch (const std::exception&) {
+        reported = true;
+    }
+    moved.stopWorkThread();
+    require(reported, "A simulation error must be rethrown by stopWorkThread exactly once");
+}
+
+void throttleAndMixtureControlTheV8Intake() {
+    const auto throwsLogicError = [](auto&& operation) {
+        try {
+            operation();
+        } catch (const std::logic_error&) {
+            return true;
+        }
+        return false;
+    };
+    auto twoStroke = createTwoStrokeEngine<double>();
+    require(!twoStroke.hasThrottle() && !twoStroke.hasMixtureControl()
+                && throwsLogicError([&] { twoStroke.setThrottle(0.5); })
+                && throwsLogicError([&] { (void)twoStroke.getMixture(); }),
+            "Engines without throttle or mixture control must reject these controls");
+
+    V8AircraftEngineParameters<double> params;
+    auto engine = createV8AircraftEngine<double>(params);
+    const double fullArea = 0.25 * std::numbers::pi * params.throttleBoreDiameter_m * params.throttleBoreDiameter_m;
+    const auto throttleArea = [&] { return engine.getGasConnection(V8Connection::throttle).getOpeningArea_m2(); };
+    near(throttleArea(), fullArea, fullArea * 1e-12, "Wide open throttle must open the full area");
+    engine.setThrottle(0);
+    near(throttleArea(), params.idleThrottleOpening * fullArea, fullArea * 1e-12,
+         "A closed throttle must rest on the idle stop");
+    engine.setThrottle(0.5);
+    const double butterfly = 1 - std::cos(0.25 * std::numbers::pi);
+    near(throttleArea(), fullArea * (params.idleThrottleOpening + (1 - params.idleThrottleOpening) * butterfly),
+         fullArea * 1e-12, "The throttle area must follow the butterfly plate angle");
+    require(throwsLogicError([&] { engine.setThrottle(1.5); }), "Throttle positions outside [0, 1] must be rejected");
+
+    const auto carburettorFuel = [&] {
+        const auto& composition = engine.getPipeComponent(V8Pipe::carburettor).getComposition();
+        return composition.liquidFuelFraction + composition.vaporisedFuelFraction + composition.gasFuelFraction;
+    };
+    engine.setMixture(0.5);
+    near(carburettorFuel(), 0.5 * params.fullRichFuelMassFraction, 1e-12,
+         "The mixture setting must scale the carburettor fuel fraction");
+    near(engine.getMixtureFuelMassFraction(), 0.5 * params.fullRichFuelMassFraction, 1e-15,
+         "The reported fuel fraction must match the carburettor");
+    engine.setMixture(0);
+    near(carburettorFuel(), 0, 1e-15, "Idle cut-off must leave pure air in the carburettor");
+    engine.setMixture(params.mixture);
+
+    // Run with a wide open and then a closed throttle: closing it must starve the manifold.
+    const auto runFor = [&](double duration_s) {
+        for (double t = 0; t < duration_s; t += 1e-5) {
+            engine.evolveState(1e-5);
+        }
+    };
+    engine.setThrottle(1);
+    engine.setCrankshaftExternalTorque_Nm(1500);
+    runFor(0.3);
+    engine.setCrankshaftExternalTorque_Nm(0);
+    const double massBefore = engine.getPipeConnectionTransferredMass_kg(V8Connection::throttle);
+    runFor(0.2);
+    const double openFlow = engine.getPipeConnectionTransferredMass_kg(V8Connection::throttle) - massBefore;
+    const double openPressure = engine.getPipeComponent(V8Pipe::intake).getPressure_kPa();
+    engine.setThrottle(0);
+    runFor(0.3);
+    require(openFlow > 0, "Air must flow through the throttle into the manifold");
+    require(engine.getPipeComponent(V8Pipe::intake).getPressure_kPa() < openPressure - 10,
+            "Closing the throttle must lower the manifold pressure");
+}}
 
 int main() {
     const std::array tests = {
@@ -1160,14 +1437,16 @@ int main() {
         vaporAndGasBothBurn, ignitionDependsOnOctanePressureAndTemperature,
         noUncommandedCombustion, timestepConsistencyAndFloat, invalidInputsAndNoOps,
         idealGasPressure, adiabaticVolumeChange,
-        pressureDrivenExchangeConservesState, connectionFlowLawAndDirection,
+        pressureDrivenExchangeConservesState, connectionFlowLawAndDirection, smallFloatOutflowFromLargeReservoir,
         exchangeIsIndependentOfThermodynamics, invalidParcelInputs,
         pressureIntegrationAndFloat, explicitVolumeChangesAndStoredPressure,
         engineConnectionsSurviveMovesAndExchange, networkExchangePrecedesThermodynamics,
         twoStrokeEngineRunsOnItsOwnCombustion, camValveFollowsFourStrokeCycle, fuelInjectorAlwaysHoldsFreshMixture,
         sparkplugWindowWrapsAroundFullTurn, magnetoSuppliesOneSparkPerPulse,
         transmissionLocksDriveshaftToCrankshaft, audioSynthesisResamplesExhaustPulses,
-        pipeWallExchangesHeatWithGasAndSurroundings};
+        pipeWallExchangesHeatWithGasAndSurroundings, v12AircraftEngineFiresInMerlinOrder,
+        v8AircraftEngineFiresInOrder, engineWorkThreadRunsInRealTimeAndStopsSafely,
+        throttleAndMixtureControlTheV8Intake};
     for (std::size_t testIndex = 0; testIndex < tests.size(); ++testIndex) {
         try {
             tests[testIndex]();

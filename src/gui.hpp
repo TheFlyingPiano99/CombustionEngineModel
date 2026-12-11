@@ -1,0 +1,87 @@
+#pragma once
+#include <cstddef>
+#include <deque>
+#include <string>
+#include <vector>
+
+// Engine readings shown on the dashboard in one frame.
+struct EngineDashboardData {
+    double simulatedTime_s = 0;
+    double skippedRealTime_s = 0;                 // real time the simulation could not keep up with
+    float crankshaftRPM = 0;
+    float propellerRPM = 0;
+    float manifoldPressure_kPa = 0;
+    float power_kW = 0;                           // power absorbed by the propeller
+    float fuelFlow_kg_h = 0;
+    float airFuelRatio = 0;                       // 0 at mixture cut-off
+    float exhaustTemperature_K = 0;
+    float cylinderHeadTemperature_K = 0;
+    float throttle = 0;
+    float mixture = 0;
+    bool starterEngaged = false;
+    bool clutchEngaged = false;
+    bool paused = false;
+    std::vector<bool> magnetosEnabled;
+    std::vector<float> exhaustPressureWave_kPa;   // most recent exhaust pressure samples, oldest first
+    double exhaustPressureSamplePeriod_s = 1e-5;
+    std::string status;                           // message line, e.g. a simulation error
+};
+
+// Operator commands read from the keyboard in one frame.
+struct EngineControlInput {
+    float throttleChange = 0;                     // change of the throttle position (0..1) this frame
+    float mixtureChange = 0;                      // change of the mixture setting (0..1) this frame
+    bool starterHeld = false;
+    std::vector<std::size_t> toggledMagnetos;
+    bool toggleAllMagnetos = false;
+    bool toggleClutch = false;
+    bool togglePause = false;
+    bool reset = false;
+};
+
+/*
+    Dashboard window for the engine simulation (raylib, Windows and Linux): tachometer, readouts, control
+    positions, magneto lamps, strip charts of the last 30 s and an oscilloscope of the exhaust pressure.
+    Only one window can be open at a time; call every method from the thread that created the GUI.
+
+    Keyboard bindings:
+        Up / Down          throttle open / close (hold; Shift for fine steps), PageUp / PageDown full / idle
+        Right / Left       mixture richer / leaner (hold; Shift for fine steps)
+        S                  starter (hold)
+        M                  all magnetos on / off;  1-9 toggle a single magneto
+        C                  clutch engage / disengage
+        P or Space         pause / resume
+        R                  reset the engine
+        Esc                quit
+*/
+class GUI {
+public:
+    explicit GUI(int width = 1280, int height = 800, const char* title = "Combustion Engine Model");
+    ~GUI();
+    GUI(const GUI&) = delete;
+    GUI& operator=(const GUI&) = delete;
+
+    // False once the user closed the window (close button or Esc).
+    bool isOpen() const;
+
+    EngineControlInput readInput(std::size_t magnetoCount) const;
+
+    // Draws one frame and records the readings in the strip chart history.
+    void draw(const EngineDashboardData& data);
+
+    void clearHistory() { history.clear(); }
+
+private:
+    struct HistoryPoint {
+        double time_s;
+        float crankshaftRPM;
+        float propellerRPM;
+        float manifoldPressure_kPa;
+        float power_kW;
+        float fuelFlow_kg_h;
+        float exhaustTemperature_K;
+        float cylinderHeadTemperature_K;
+    };
+
+    std::deque<HistoryPoint> history;
+};

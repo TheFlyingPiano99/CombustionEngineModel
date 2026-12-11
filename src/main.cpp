@@ -1,78 +1,265 @@
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <deque>
 #include <exception>
+#include <limits>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 #include "combustion_engine.hpp"
 #include "engine_audio_synthesis.hpp"
+#include "gui.hpp"
 
+namespace {
+    constexpr double audioSamplePeriod_s = 1e-5;
+    constexpr float starterTorque_Nm = 1500;
+    constexpr std::size_t oscilloscopeSamples = 5000;      // 50 ms of exhaust pressure
+    constexpr double flowAveragingTime_s = 0.25;
+    constexpr float displaySmoothingTime_s = 0.3f;         // damping of the pulsating pressure/temperature readouts
 
-int main() {
-    auto engine = createTwoStrokeEngine<double>();
-    const double dt = 1e-5;
-    const int steps = 100'000'000;
+    using Engine = CombustionEngine<float>;
 
-    // Exhaust pressure is collected every step and turned into sound every 10 ms of simulated time.
-    EngineAudioSynthesis audio;
-    const std::size_t audioChunkSteps = 1'000;
-    std::vector<float> exhaustPressureBuffer;
-    exhaustPressureBuffer.reserve(audioChunkSteps);
-    if (!audio.isPlaybackAvailable()) {
-        std::printf("No audio output device available, running silently\n");
+    // The throttle starts cracked open, as for a real start; mixture is about stoichiometric.
+    Engine createEngine() {
+        auto engine = createV8AircraftEngine<float>({.throttle = 0.1f});
+        // Both banks' exhaust stubs are heard together
+        engine.startPressureRecording({V8Pipe::exhaustBankA, V8Pipe::exhaustBankB}, audioSamplePeriod_s);
+        return engine;
     }
-    std::string message("");
-    std::printf("%8s %10s %10s %12s %12s %12s %12s %12s %12s\n",
-                "t [s]", "RPM", "shaft RPM", "p_cyl [kPa]", "T_cyl [K]", "p_case[kPa]", "T_exh [K]",
-                "T_cylwall[K]", "T_exhwall[K]");
-    try {
-        for (int i = 0; i <= steps; ++i) {
-            message = "";
 
-            // Apply a small torque to the crankshaft to start the engine
-            if (i > 20'000 && i < 50'000) {
-                engine.applyCrankShaftTorque_Nm(5.0); // Apply a small torque to start the engine
-                message = "Applying starting torque";
-            }
+    /*
+        Turns the exhaust pressure recorded by the engine's work thread into sound on its own thread: playback
+        blocks while the device queue is full, which must not stall the GUI. It keeps the latest samples for
+        the oscilloscope. Stop it before the engine it reads is replaced or destroyed.
+    */
+    class ExhaustAudioPump {
+    public:
+        ~ExhaustAudioPump() { stop(); }
 
-            // Engage the clutch once the engine runs on its own
-            if (i == 60'000) {
-                engine.setClutchEngaged(true);
-                message = "Clutch engaged";
-            }
-            
-            if (i % 100000 == 0) {   // Shift Gears
-                engine.setTransmissionGearRatio(engine.getTransmissionGearRatio() * 0.9);
-                message = "Gear shifted";
-            }
-            
+        bool isPlaybackAvailable() const { return audio.isPlaybackAvailable(); }
 
-            // Disable the magneto after 50,000 steps
-            if (i == 10'000'000) {
-                engine.setMagnetoEnabled(0, false);
-                message = "Magneto disabled";
-            }
+        void start(Engine& engine) {
+            stop();
+            stopRequested = false;
+            thread = std::thread([this, &engine] { run(engine); });
+        }
 
-            // Print engine state every 2,500 steps
-            if (i % 2'500 == 0) {
-                auto& cylinder = engine.getPipeComponent(TwoStrokePipe::cylinder);
-                auto& exhaust = engine.getPipeComponent(TwoStrokePipe::exhaust);
-                std::printf("%8.4f %10.1f %10.1f %12.2f %12.1f %12.2f %12.1f %12.1f %12.1f %s\n", i * dt,
-                            engine.getCranckshaftRPM(), engine.getDriveshaftRPM(),
-                            cylinder.getPressure_kPa(), cylinder.getTemperature_Kelvin(),
-                            engine.getPipeComponent(TwoStrokePipe::crankcase).getPressure_kPa(),
-                            exhaust.getTemperature_Kelvin(), cylinder.getWallTemperature_Kelvin(),
-                            exhaust.getWallTemperature_Kelvin(), message.c_str());
+        void stop() {
+            stopRequested = true;
+            if (thread.joinable()) {
+                thread.join();
             }
-            engine.evolveState(dt);
+            const std::scoped_lock lock(mutex);
+            recentSamples.clear();
+        }
 
-            exhaustPressureBuffer.push_back(
-                static_cast<float>(engine.getExhaustPressure(static_cast<int>(TwoStrokePipe::exhaust))));
-            if (exhaustPressureBuffer.size() == audioChunkSteps) {
-                audio.synthesizeAudio(exhaustPressureBuffer, dt);
-                exhaustPressureBuffer.clear();
+        std::vector<float> getRecentSamples() const {
+            const std::scoped_lock lock(mutex);
+            return {recentSamples.begin(), recentSamples.end()};
+        }
+
+        std::string getError() const {
+            const std::scoped_lock lock(mutex);
+            return error;
+        }
+
+    private:
+        void run(Engine& engine) {
+            std::vector<float> samples;
+            try {
+                while (!stopRequested) {
+                    samples.clear();
+                    if (engine.takeRecordedPressureSamples(samples) == 0) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        continue;
+                    }
+                    {
+                        const std::scoped_lock lock(mutex);
+                        recentSamples.insert(recentSamples.end(), samples.begin(), samples.end());
+                        while (recentSamples.size() > oscilloscopeSamples) {
+                            recentSamples.pop_front();
+                        }
+                    }
+                    audio.synthesizeAudio(samples, audioSamplePeriod_s);
+                }
+            } catch (const std::exception& exception) {
+                const std::scoped_lock lock(mutex);
+                error = std::string("Audio stopped: ") + exception.what();
             }
         }
+
+        EngineAudioSynthesis audio;
+        std::thread thread;
+        std::atomic<bool> stopRequested{false};
+        mutable std::mutex mutex;
+        std::deque<float> recentSamples;
+        std::string error;
+    };
+
+    // Exponential smoothing over real (frame) time.
+    float smooth(float previous, float value, float frameTime_s) {
+        if (!std::isfinite(previous)) {
+            return value;
+        }
+        return previous + (value - previous) * std::min(1.0f, frameTime_s / displaySmoothingTime_s);
+    }
+
+    // Stops the work thread; a simulation error it reports is returned as a message.
+    std::string stopEngine(Engine& engine) {
+        try {
+            engine.stopWorkThread();
+        } catch (const std::exception& error) {
+            return std::string("Simulation stopped: ") + error.what() + "  -  press R to reset";
+        }
+        return {};
+    }
+
+    void applyControls(Engine& engine, const EngineControlInput& input, bool& starterEngaged) {
+        if (input.throttleChange != 0) {
+            engine.setThrottle(std::clamp(engine.getThrottle() + input.throttleChange, 0.0f, 1.0f));
+        }
+        if (input.mixtureChange != 0) {
+            engine.setMixture(std::clamp(engine.getMixture() + input.mixtureChange, 0.0f, 1.0f));
+        }
+        // The electric starter turns the crankshaft while its key is held
+        if (input.starterHeld != starterEngaged) {
+            starterEngaged = input.starterHeld;
+            engine.setCrankshaftExternalTorque_Nm(starterEngaged ? starterTorque_Nm : 0.0f);
+        }
+        const std::size_t magnetoCount = engine.getMagnetoCount();
+        if (input.toggleAllMagnetos) {
+            bool anyEnabled = false;
+            for (std::size_t magneto = 0; magneto < magnetoCount; ++magneto) {
+                anyEnabled = anyEnabled || engine.getMagnetoEnabled(magneto);
+            }
+            for (std::size_t magneto = 0; magneto < magnetoCount; ++magneto) {
+                engine.setMagnetoEnabled(magneto, !anyEnabled);
+            }
+        }
+        for (const auto magneto : input.toggledMagnetos) {
+            engine.setMagnetoEnabled(magneto, !engine.getMagnetoEnabled(magneto));
+        }
+        if (input.toggleClutch) {
+            engine.setClutchEngaged(!engine.isClutchEngaged());
+        }
+    }
+}
+
+int main() {
+    try {
+        auto engine = createEngine();
+        GUI gui;
+        ExhaustAudioPump audio;
+        std::string status = audio.isPlaybackAvailable() ? "" : "No audio output device available, running silently";
+
+        // The engine is fully assembled: from here on it runs in real time on its own work thread.
+        engine.startWorkThread();
+        audio.start(engine);
+        bool paused = false;
+        bool failed = false;
+        bool starterEngaged = false;
+        double flowStartTime_s = 0;
+        double flowStartMass_kg = 0;
+        float carburettorFlow_kg_s = 0;
+        EngineDashboardData data;
+        data.exhaustPressureSamplePeriod_s = audioSamplePeriod_s;
+        data.manifoldPressure_kPa = data.exhaustTemperature_K = std::numeric_limits<float>::quiet_NaN();
+        auto previousFrame = std::chrono::steady_clock::now();
+
+        while (gui.isOpen()) {
+            const auto now = std::chrono::steady_clock::now();
+            const float frameTime_s = std::chrono::duration<float>(now - previousFrame).count();
+            previousFrame = now;
+            const auto input = gui.readInput(engine.getMagnetoCount());
+
+            if (input.reset) {
+                audio.stop();
+                stopEngine(engine);
+                engine = createEngine();
+                engine.startWorkThread();
+                audio.start(engine);
+                paused = failed = starterEngaged = false;
+                flowStartTime_s = flowStartMass_kg = 0;
+                carburettorFlow_kg_s = 0;
+                data.manifoldPressure_kPa = data.exhaustTemperature_K = std::numeric_limits<float>::quiet_NaN();
+                status = "Engine reset";
+            }
+            if (input.togglePause && !failed) {
+                if (paused) {
+                    engine.startWorkThread();
+                } else {
+                    status = stopEngine(engine);
+                    failed = !status.empty();
+                }
+                paused = !paused && !failed;
+            }
+            try {
+                applyControls(engine, input, starterEngaged);
+            } catch (const std::exception& error) {
+                status = error.what();
+            }
+            if (!paused && !failed && !engine.isWorkThreadRunning()) {
+                status = stopEngine(engine);
+                failed = true;
+            }
+            if (const auto audioError = audio.getError(); !audioError.empty()) {
+                status = audioError;
+            }
+
+            // Readings: consistent snapshots of the pipes, flows averaged over whole intake pulses
+            data.simulatedTime_s = engine.getSimulatedTime_s();
+            data.skippedRealTime_s = engine.getSkippedRealTime_s();
+            data.crankshaftRPM = engine.getCranckshaftRPM();
+            data.propellerRPM = engine.getDriveshaftRPM();
+            data.power_kW = engine.getDriveshaftLoadPower_W() / 1000;
+            const double carburettorMass_kg = engine.getPipeConnectionTransferredMass_kg(V8Connection::throttle);
+            if (data.simulatedTime_s - flowStartTime_s >= flowAveragingTime_s) {
+                carburettorFlow_kg_s = float((carburettorMass_kg - flowStartMass_kg)
+                                             / (data.simulatedTime_s - flowStartTime_s));
+                flowStartTime_s = data.simulatedTime_s;
+                flowStartMass_kg = carburettorMass_kg;
+            }
+            const float fuelFraction = engine.getMixtureFuelMassFraction();
+            data.fuelFlow_kg_h = std::max(0.0f, carburettorFlow_kg_s) * fuelFraction * 3600;
+            data.airFuelRatio = fuelFraction > 0 ? (1 - fuelFraction) / fuelFraction : 0;
+            const float frameDamping_s = paused ? 0.0f : frameTime_s;
+            data.manifoldPressure_kPa = smooth(data.manifoldPressure_kPa,
+                                               engine.getPipeComponentState(V8Pipe::intake).getPressure_kPa(),
+                                               frameDamping_s);
+            const float exhaustTemperature_K =
+                (engine.getPipeComponentState(V8Pipe::exhaustBankA).getTemperature_Kelvin()
+                 + engine.getPipeComponentState(V8Pipe::exhaustBankB).getTemperature_Kelvin()) / 2;
+            data.exhaustTemperature_K = smooth(data.exhaustTemperature_K, exhaustTemperature_K, frameDamping_s);
+            float headTemperature_K = 0;
+            for (std::size_t cylinder = 0; cylinder < V8Pipe::cylinderCount; ++cylinder) {
+                headTemperature_K += engine.getPipeComponentState(V8Pipe::cylinder(cylinder)).getWallTemperature_Kelvin();
+            }
+            data.cylinderHeadTemperature_K = headTemperature_K / V8Pipe::cylinderCount;
+            data.throttle = engine.getThrottle();
+            data.mixture = engine.getMixture();
+            data.starterEngaged = starterEngaged;
+            data.clutchEngaged = engine.isClutchEngaged();
+            data.paused = paused;
+            data.magnetosEnabled.resize(engine.getMagnetoCount());
+            for (std::size_t magneto = 0; magneto < data.magnetosEnabled.size(); ++magneto) {
+                data.magnetosEnabled[magneto] = engine.getMagnetoEnabled(magneto);
+            }
+            data.exhaustPressureWave_kPa = audio.getRecentSamples();
+            data.status = status;
+            gui.draw(data);
+        }
+
+        audio.stop();
+        if (const auto error = stopEngine(engine); !error.empty() && !failed) {
+            std::printf("%s\n", error.c_str());
+            return 1;
+        }
     } catch (const std::exception& error) {
-        std::printf("Simulation stopped: %s\n", error.what());
+        std::printf("Error: %s\n", error.what());
         return 1;
     }
     return 0;

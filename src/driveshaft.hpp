@@ -40,6 +40,7 @@ public:
     T getSpeed_rad_s() const { return speed_rad_s; }
     void setSpeed_rad_s(T speed) { speed_rad_s = speed; }
     T getMomentOfInertia_kgm2() const { return momentOfInertia_kgm2; }
+    T getFrictionCoefficient_Nms() const { return frictionCoefficient_Nms; }
 
     // External torque on the driveshaft (e.g. a load, which is negative while the shaft turns forward).
     void applyTorque_Nm(T torque_Nm) {

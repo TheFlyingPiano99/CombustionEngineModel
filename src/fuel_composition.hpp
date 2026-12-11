@@ -37,7 +37,7 @@ public:
             throw std::invalid_argument("Available volume must be positive and finite");
         }
         validateParcel();
-        const auto p = properties();
+        const auto& p = properties();
         const auto fractions = massFractions();
         const auto kelvin = temperatures();
         T pressure = T(0);
@@ -53,7 +53,7 @@ public:
 
     T getInternalEnergy_J() const {
         validateParcel();
-        const auto p = properties();
+        const auto& p = properties();
         const auto fractions = massFractions();
         const auto kelvin = temperatures();
         T energy = (fractions[1] + fractions[2]) * p.latentHeat;
@@ -70,7 +70,7 @@ public:
 
     T getTemperature_Kelvin() const {
         validateComposition();
-        const auto p = properties();
+        const auto& p = properties();
         const auto fractions = massFractions();
         const auto kelvin = temperatures();
         T capacity = T(0);
@@ -106,12 +106,15 @@ public:
             || autoignitionIntegral > T(1)) {
             throw std::invalid_argument("Invalid thermodynamic timestep, environment or ignition state");
         }
-        const T initialPressure = getPressure_kPa(volume_m3);
+        if (!std::isfinite(volume_m3) || volume_m3 <= T(0)) {
+            throw std::invalid_argument("Available volume must be positive and finite");
+        }
+        validateParcel();
         if (heatFromWall_J) {
             *heatFromWall_J = T(0);
         }
         if (deltaTime == T(0) || mass_kg == T(0)) {
-            return initialPressure;
+            return getPressure_kPa(volume_m3);
         }
         return integrate(deltaTime, wallTemperature_Kelvin, volume_m3, spark, heatTransferRate_per_s,
                          heatFromWall_J, wallHeatCapacity_J_K);
@@ -127,7 +130,7 @@ public:
         if (mass_kg == T(0) || newVolume_m3 == volume_m3) {
             return getPressure_kPa(newVolume_m3);
         }
-        const auto p = properties();
+        const auto& p = properties();
         const auto fractions = massFractions();
         T capacity = T(0);
         T gasConstant = T(0);
@@ -168,9 +171,8 @@ private:
         if (transferredMass_kg == T(0)) {
             return T(0);
         }
-        const auto p = properties();
+        const auto& p = properties();
         auto fractions = massFractions();
-        const T initialEnergy = getInternalEnergy_J();
         T flowEnergy;
         // Rounding must not accumulate across many explicit exchange steps.
         const auto normalize = [&fractions] {
@@ -183,6 +185,7 @@ private:
             }
         };
         if (transferredMass_kg > T(0)) {
+            const T initialEnergy = getInternalEnergy_J();
             sourceVolume.validateComposition();
             const auto source = sourceVolume.massFractions();
             if (sourceVolume.octaneRating != octaneRating
@@ -236,11 +239,23 @@ private:
                 throw std::invalid_argument("Cannot remove more gas than the parcel contains");
             }
             const T originalMass = mass_kg;
+            const T initialTemperature = getTemperature_Kelvin();
+            T gasInternalEnergy_per_kg = T(0);
+            for (std::size_t i = 1; i < fractions.size(); ++i) {
+                gasInternalEnergy_per_kg += fractions[i]
+                    * ((p.cp[i] - p.gasConstants[i]) * initialTemperature
+                       - p.cp[i] * T(Constants::roomTemperature_Kelvin)
+                       + (i <= 2 ? p.latentHeat : T(0)));
+            }
+            gasInternalEnergy_per_kg /= gasFraction;
+            // Only a fully drained parcel needs its total energy; partial outflows use the per-kg energy.
+            const T initialEnergy = removed == mass_kg ? getInternalEnergy_J() : T(0);
             this->mass_kg -= removed;
             if (this->mass_kg == T(0)) {
                 fractions.fill(T(0));
                 this->setMassFractions(fractions);
                 this->setTemperature(T(Constants::roomTemperature_Kelvin));
+                flowEnergy = -initialEnergy;
             } else {
                 fractions[0] *= originalMass / this->mass_kg;
                 for (std::size_t i = 1; i < fractions.size(); ++i) {
@@ -249,14 +264,15 @@ private:
                 }
                 normalize();
                 this->setMassFractions(fractions);
-                T newCapacity = T(0);
-                for (std::size_t i = 0; i < fractions.size(); ++i) {
-                    newCapacity += this->mass_kg * fractions[i] * (p.cp[i] - p.gasConstants[i]);
-                }
-                this->setTemperature(getTemperature_Kelvin()
-                    * std::pow(newCapacity / oldCapacity, gasConstant / gasCapacity));
+                const T removedCapacity = removed * gasCapacity / gasFraction;
+                const T newCapacity = oldCapacity - removedCapacity;
+                const T logTemperatureRatio = gasConstant / gasCapacity
+                    * std::log1p(-removedCapacity / oldCapacity);
+                this->setTemperature(initialTemperature * std::exp(logTemperatureRatio));
+                // Avoid subtracting the nearly equal total energies of a large reservoir for a tiny outflow.
+                flowEnergy = -removed * gasInternalEnergy_per_kg
+                    + newCapacity * initialTemperature * std::expm1(logTemperatureRatio);
             }
-            flowEnergy = this->getInternalEnergy_J() - initialEnergy;
         }
         if ((this->vaporisedFuelFraction + this->gasFuelFraction) == T(0) || this->oxygenFraction == T(0)) {
             this->flameIgnited = false;
@@ -275,7 +291,7 @@ private:
         const auto kelvinByPhase = temperatures();
         const auto steps = static_cast<unsigned int>(std::ceil(deltaTime / T(0.0001)));
         const T dt = deltaTime / T(steps);
-        const auto p = properties();
+        const auto& p = properties();
         const auto& cp = p.cp;
         const auto& gasConstants = p.gasConstants;
         const T isoMole = p.isoMole;
@@ -389,13 +405,8 @@ private:
                 burning = burning || spark || induction == T(1);
                 T burnTime = burning ? dt : T(0);
                 if (!burning && kelvin >= T(650)) {
-                    // Douaud-Eyzat delay, seconds and atmospheres. Below ON 50,
-                    // continue log(delay) with its ON-50 tangent, avoiding ON=0 singularity.
-                    const T octaneFactor = octaneRating >= 50
-                        ? std::pow(T(octaneRating) / T(100), T(3.402))
-                        : std::pow(T(0.5), T(3.402))
-                          * std::exp(T(3.402) * (T(octaneRating) - T(50)) / T(50));
-                    const T logDelay = std::log(T(0.01768) * octaneFactor)
+                    // Douaud-Eyzat delay, seconds and atmospheres (octane term precomputed in properties()).
+                    const T logDelay = p.logIgnitionDelayScale
                         - T(1.7) * std::log(pressure(kelvin) / T(101.325))
                         + T(3800) / kelvin;
                     const T delay = std::exp(logDelay);
@@ -456,12 +467,30 @@ private:
         T productMolecularMass;
         T latentHeat;
         T heatingValue;
+        T logIgnitionDelayScale;
     };
 
-    Properties properties() const {
+    // The properties only depend on the octane rating, so they are computed once per rating.
+    const Properties& properties() const {
         if (octaneRating > 100) {
             throw std::invalid_argument("The PRF surrogate supports octane numbers from 0 to 100");
         }
+        static const std::array<Properties, 101> table = [] {
+            std::array<Properties, 101> result{};
+            for (unsigned int rating = 0; rating < result.size(); ++rating) {
+                result[rating] = computeProperties(rating);
+            }
+            return result;
+        }();
+        return table[octaneRating];
+    }
+
+    static Properties computeProperties(unsigned int octaneRating) {
+        // Douaud-Eyzat delay, seconds and atmospheres. Below ON 50,
+        // continue log(delay) with its ON-50 tangent, avoiding ON=0 singularity.
+        const T octaneFactor = octaneRating >= 50
+            ? std::pow(T(octaneRating) / T(100), T(3.402))
+            : std::pow(T(0.5), T(3.402)) * std::exp(T(3.402) * (T(octaneRating) - T(50)) / T(50));
         const T isoVolume = T(octaneRating) / T(100);
         const T isoMass = isoVolume * T(692)
                          / (isoVolume * T(692) + (T(1) - isoVolume) * T(684));
@@ -479,7 +508,8 @@ private:
                 T(1) / fuelMoles, (isoMass / T(114.2285)) / fuelMoles,
                 oxygenPerFuel, productMolecularMass,
                 isoMass * T(307000) + heptaneMass * T(365000),
-                isoMass * T(44300000) + heptaneMass * T(44600000)};
+                isoMass * T(44300000) + heptaneMass * T(44600000),
+                std::log(T(0.01768) * octaneFactor)};
     }
 
     std::array<T, 6> massFractions() const {

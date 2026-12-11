@@ -103,6 +103,10 @@ rate, and reads both components' current mixtures and volumes. Both mixtures mus
 be valid finite parcels; an empty mixture is a valid vacuum. The connection is
 non-owning: both components must outlive it and stay at the same addresses.
 `getFirstComponent()` and `getSecondComponent()` expose its endpoints.
+Outflow energy is calculated directly from the removed gas and adiabatic cooling,
+without subtracting nearly equal reservoir energy totals. This keeps small flows from
+large atmosphere volumes stable with `float`; reported flow uses the transferred mass
+even when the donor's stored mass cannot resolve that tiny change.
 
 ```cpp
 #include "pipe_component.hpp"
@@ -234,6 +238,75 @@ Fixed-state pipes (fuel injector) and the room keep their wall unchanged.
 (900 J/K, 2 W/K) and exhaust pipe (200 J/K, 1 W/K) walls. Their time constants
 are minutes, so the exhaust pipe warms by a few kelvin per second of running.
 
+### V12 aircraft engine
+
+`createV12AircraftEngine(V12AircraftEngineParameters<T>{})` builds a naturally aspirated
+60-degree V12 four-stroke engine sized like the Rolls-Royce Merlin (137.2 mm bore,
+152.4 mm stroke, 27 litres, compression ratio 6). The executable runs this engine.
+
+- Cylinders 0-5 are A1-A6 and 6-11 are B1-B6 (`V12Pipe::cylinder(i)`). Both banks share
+  the carburettor (`V12Pipe::intake`) and have their own exhaust manifold
+  (`V12Pipe::exhaustBankA/B`) that vents to the atmosphere through the ejector stubs.
+- Each cylinder has an intake and an exhaust valve (`V12Connection::intakeValve(i)`,
+  `exhaustValve(i)`) on half-speed camshafts. Each valve stands for the cylinder's
+  two real valves, with diameter and lift scaled by sqrt(2). Timing: intake 30 degrees
+  before top dead centre to 60 degrees after bottom dead centre; exhaust 60 degrees
+  before bottom dead centre to 25 degrees after top dead centre.
+- The six-throw crankshaft fires 1A-6B-4A-3B-2A-5B-6A-1B-3A-4B-5A-2B, one cylinder every
+  60 degrees. Every cylinder has its own magneto (`getMagnetoCount()` magnetos), so its
+  plug also sparks harmlessly into burnt gas at the end of the exhaust stroke (wasted spark).
+- Liquid cooling: the cylinder walls exchange heat with 380 K coolant. The propeller is
+  the driveshaft behind the 0.42:1 reduction gear, with the clutch engaged from the start.
+  Its aerodynamic load is linearized as `torque = -k * propeller speed`. With the default
+  `k = 45 N m s` the engine settles at about 2800 rpm (propeller about 1180 rpm, roughly
+  700 kW).
+
+### V8 aircraft engine
+
+`createV8AircraftEngine(V8AircraftEngineParameters<T>{})` builds a naturally aspirated,
+liquid-cooled 90-degree V8 with 8.2 L displacement, using the Curtiss OX-5 as a size
+reference. Cylinders 0-3 are odd-numbered cylinders 1/3/5/7 on bank A; 4-7 are even-numbered
+cylinders 2/4/6/8 on bank B (`V8Pipe::cylinder(i)`). Both banks breathe from one 4 L intake
+manifold (`V8Pipe::intake`), fed by a fixed-state carburettor (`V8Pipe::carburettor`)
+through the throttle connection (`V8Connection::throttle`); the banks have separate exhaust
+manifolds. The firing order is 1-8-4-3-6-5-7-2, evenly spaced every
+90 crank degrees. Each cylinder has its own magneto and modeled intake/exhaust valve pair.
+The propeller is directly driven with a linearized aerodynamic load; at full throttle the
+default load settles near 1600 propeller rpm in this model (about 570 rpm at idle).
+`main.cpp` runs this V8 model.
+
+#### Throttle and mixture
+
+`configureThrottle(connectionId, fullOpenArea_m2, idleOpening, throttle)` turns a gas
+connection into a butterfly throttle: `setThrottle(p)` with `p` in [0, 1] sets the opening
+area to `fullOpenArea * (idleOpening + (1 - idleOpening) * (1 - cos(p * 90°)))`, so a closed
+throttle rests on the idle stop. `configureMixture(carburettorPipeId, fullRichFuelMassFraction,
+mixture)` controls a fixed-state carburettor: `setMixture(m)` refills it with a premixed charge
+holding `m * fullRichFuelMassFraction` fuel (0 is idle cut-off: pure air). The V8 uses
+`throttleBoreDiameter_m`, `idleThrottleOpening`, `throttle`, `fullRichFuelMassFraction` (0.08)
+and `mixture` (0.8, i.e. 6.4 % fuel, the best power in this model) from its parameters.
+`getPipeConnectionTransferredMass_kg(id)` returns the cumulative mass through a connection
+(useful for mean air/fuel flow), and `getDriveshaftLoadPower_W()` the power absorbed by the load.
+
+### Work thread
+
+After the engine is fully assembled, `engine.startWorkThread()` starts a worker owned by
+the `CombustionEngine` that repeatedly calls `evolveState` with real elapsed time measured
+by `std::chrono::steady_clock` (monotonic, unlike `system_clock`). Each elapsed interval is
+split into equal sub-steps of at most `maxTimeStep_s` (default 10 µs). Elapsed time above
+`maxCatchUp_s` (default 20 ms) is skipped instead of simulated, so a machine slower than
+real time runs in slow motion instead of falling ever further behind; the skipped amount is
+reported by `getSkippedRealTime_s()`. `stopWorkThread()` (also called by the destructor)
+stops and joins the worker and rethrows a simulation error from the worker once.
+
+While the thread runs, value getters/setters (`getCranckshaftRPM`, `getPipeComponentState`,
+`setMagnetoEnabled`, `setClutchEngaged`, `setCrankshaftExternalTorque_Nm`, ...) are
+mutex-protected and safe to call from other threads. Methods that return references, change
+the assembly, step the engine manually, or move the engine throw `std::logic_error` until the
+thread is stopped. Held external torques (`set...ExternalTorque_Nm`) are applied on every step.
+`startPressureRecording` resamples pipe pressures at a fixed simulated period for audio;
+fetch them with `takeRecordedPressureSamples`.
+
 ### Legacy prescribed-pressure API
 
 `evolveThermodynamics(dt, ambientKelvin, absolutePressure_kPa, spark = false)`
@@ -312,6 +385,34 @@ smooth sound. `synthesizeSamples` returns the samples without playing them.
 The device backends are in [engine_audio_output.cpp](src/engine_audio_output.cpp): WinMM on Windows
 (MSVC and MinGW, linked to `winmm`) and ALSA on Linux (install `libasound2-dev` or `alsa-lib-devel`; CMake
 warns and builds a silent version without it). If no audio device can be opened, the simulation runs silently.
+
+## Dashboard GUI
+
+`CombustionEngineModel` opens a dashboard ([gui.hpp](src/gui.hpp), [gui.cpp](src/gui.cpp), drawn with
+[raylib](https://www.raylib.com/) 5.5) while the V8 runs on its work thread and the exhaust sound plays on a
+separate audio thread. It shows a tachometer (crankshaft and propeller), manifold pressure, propeller power,
+fuel flow, air-fuel ratio, exhaust gas and cylinder head temperatures, throttle/mixture/magneto state, 30 s
+history charts and an oscilloscope of the exhaust pressure that drives the sound. The engine starts at 10 %
+throttle with the magnetos on; hold **S** to crank it.
+
+| Key | Action |
+| --- | --- |
+| Up / Down | Open / close the throttle (hold Shift for fine steps) |
+| Page Up / Page Down | Full throttle / idle |
+| Right / Left | Richer / leaner mixture (hold Shift for fine steps) |
+| S (hold) | Starter motor |
+| M | Toggle all magnetos |
+| 1-9 | Toggle a single magneto |
+| C | Engage / disengage the clutch |
+| P or Space | Pause / resume the simulation |
+| R | Reset the engine |
+| Esc | Quit |
+
+CMake uses an installed raylib 5.5 if `find_package` finds one and otherwise downloads it at configure time.
+On Linux, raylib needs the X11 and OpenGL development packages, e.g. `sudo apt install libx11-dev libxrandr-dev
+libxinerama-dev libxcursor-dev libxi-dev libgl1-mesa-dev` (or `libX11-devel libXrandr-devel libXinerama-devel
+libXcursor-devel libXi-devel mesa-libGL-devel`). raylib is only used by `gui.cpp`, so the engine headers stay
+free of it.
 
 ## Build and tests
 
