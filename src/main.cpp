@@ -6,6 +6,7 @@
 #include <deque>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -13,6 +14,10 @@
 #include "combustion_engine.hpp"
 #include "engine_audio_synthesis.hpp"
 #include "gui.hpp"
+#ifdef ENGINE_VULKAN_VIEW
+#include "vulkan_engine_view.hpp"
+#endif
+
 
 namespace {
     constexpr double audioSamplePeriod_s = 1e-5;
@@ -198,6 +203,18 @@ int main() {
         GUI gui;
         ExhaustAudioPump audio;
         std::string status = audio.isPlaybackAvailable() ? "" : "No audio output device available, running silently";
+#ifdef ENGINE_VULKAN_VIEW
+        std::unique_ptr<VulkanEngineView> engineView;
+        const auto reportViewError = [&](const std::exception& error) {
+            status = std::string("Vulkan view: ") + error.what();
+            std::fprintf(stderr, "%s\n", status.c_str());
+        };
+        try {
+            engineView = std::make_unique<VulkanEngineView>();
+        } catch (const std::exception& error) {
+            reportViewError(error);
+        }
+#endif
 
         // The engine is fully assembled: from here on it runs in real time on its own work thread.
         engine.startWorkThread();
@@ -263,6 +280,7 @@ int main() {
             data.simulatedTime_s = engine.getSimulatedTime_s();
             data.skippedRealTime_s = engine.getSkippedRealTime_s();
             data.crankshaftRPM = engine.getCranckshaftRPM();
+            data.engineBlockPose = engine.getEngineBlockPose();
             data.propellerRPM = engine.getDriveshaftRPM();
             data.power_kW = engine.getDriveshaftLoadPower_W() / 1000;
             // Air through the carburettor throat and fuel metered by the main jet, averaged over the same window
@@ -317,6 +335,21 @@ int main() {
             data.exhaustPressureWave_kPa = audio.getRecentSamples();
             data.status = status;
             gui.draw(data);
+#ifdef ENGINE_VULKAN_VIEW
+            if (engineView && !engineView->isOpen()) {
+                engineView.reset();
+            }
+            if (engineView) {
+                try {
+                    engineView->draw(engine.getEngineSceneState(
+                        {V8Pipe::exhaustBankA, V8Pipe::exhaustBankB},
+                        {V8Connection::tailpipeBankA, V8Connection::tailpipeBankB}));
+                } catch (const std::exception& error) {
+                    reportViewError(error);
+                    engineView.reset();
+                }
+            }
+#endif
         }
 
         audio.stop();

@@ -1291,6 +1291,115 @@ void atmosphericPropagationModelsOutdoorPaths() {
     require(rejected, "Invalid atmospheric settings must be rejected");
 }
 
+void pistonMassLoadsTheCrankshaftAndBlock() {
+    constexpr double dt = 1e-4;
+    constexpr double area_m2 = 0.01;
+    constexpr double stroke_m = 0.1;
+    constexpr double clearance_m3 = 0.001;
+    constexpr double shaftInertia = 0.1;
+    constexpr double slope = 0.05;       // crank radius at 90 degrees
+    const double curvature = -slope * slope / std::sqrt(0.2 * 0.2 - slope * slope);
+    for (const double pistonMass : {0.0, 2.0}) {
+        for (const double startSpeed : {0.0, 40.0}) {
+            CombustionEngine<double> engine(std::size_t(0));
+            const auto chamber = engine.addPipeComponent(PipeComponent<double>{});
+            auto& crankshaft = engine.addCrankshaft(shaftInertia);
+            crankshaft.setAngle_rad(std::numbers::pi / 2);
+            crankshaft.setSpeed_rad_s(startSpeed);
+            engine.addEngineBlock({20, {1, 2, 2}});
+            auto& cylinder = engine.addCylinder(chamber, stroke_m, area_m2, clearance_m3,
+                                                std::nullopt, 0, pistonMass);
+            engine.connectPiston(cylinder, 0, 2, std::numbers::pi / 4, 0.2);
+            if (startSpeed == 0) {
+                auto& pipe = engine.getPipeComponent(chamber);
+                pipe.setComposition(FuelComposition<double>::createEnvironmentAir(
+                    Constants::roomTemperature_Kelvin, pipe.getVolume_m3()));
+            }
+            engine.evolveState(dt);
+            const double acceleration = (crankshaft.getSpeed_rad_s() - startSpeed) / dt;
+            const double pistonAcceleration = slope * acceleration + curvature * startSpeed * startSpeed;
+            near(shaftInertia * acceleration,
+                 slope * (cylinder.getPistonForce_N() - pistonMass * pistonAcceleration), 1e-8,
+                 "Shaft torque must include pressure and the piston acceleration required by the linkage");
+            const auto pose = engine.getEngineBlockPose().value();
+            require(pose.orientation_rad[0] * acceleration < 0 || acceleration == 0,
+                    "The engine block must roll opposite to crankshaft acceleration");
+            if (pistonMass > 0) {
+                require(pose.position_m[1] * pistonAcceleration > 0 && pose.position_m[2] * pistonAcceleration > 0,
+                        "A banked piston must shake the mount laterally and vertically");
+                require(pose.orientation_rad[1] * pistonAcceleration < 0
+                            && pose.orientation_rad[2] * pistonAcceleration > 0,
+                        "An off-center piston must also rock the block in pitch and yaw");
+            } else {
+                require(pose.position_m == std::array<double, 3>{},
+                        "Pressure alone must not translate the assembly with a massless piston");
+            }
+        }
+    }
+}
+
+void engineSceneTracksIndependentExhaustBanks() {
+    CombustionEngine<double> engine(std::size_t(0));
+    auto gas = gasMixture<100>(400);
+    auto inert = gas;
+    inert.inertGasFraction += inert.gasFuelFraction;
+    inert.gasFuelFraction = 0;
+    const auto hotBank = engine.addPipeComponent(PipeComponent<double>(gas, 620, 0.0002));
+    const auto coldBank = engine.addPipeComponent(PipeComponent<double>(inert, 310, 0.0002));
+    FuelComposition<double> vacuum;
+    vacuum.octaneRating = gas.octaneRating;
+    const auto room = engine.addPipeComponent(PipeComponent<double>(vacuum));
+    engine.connecttPipeComponents(hotBank, room, 1e-6);
+    engine.connecttPipeComponents(coldBank, room, 0);
+    engine.addCrankshaft(1);
+    engine.addEngineBlock({20, {1, 2, 2}});
+    engine.addDriveshaft(1).setSpeed_rad_s(10);
+    engine.getPipeComponent(hotBank).setSpark(true);
+    constexpr double dt = 0.0001;
+    engine.evolveState(dt);
+    const auto state = engine.getEngineSceneState({hotBank, coldBank}, {0, 1});
+    const auto& hot = state.exhaust[0];
+    const auto& cold = state.exhaust[1];
+    near(state.propellerAngle_rad, 10 * dt, 1e-12, "The scene must read the real output shaft angle");
+    near(hot.wallTemperature_K, 620, 0, "Bank A must expose its own wall temperature");
+    near(cold.wallTemperature_K, 310, 0, "Bank B must expose its own wall temperature");
+    near(hot.burnedFuel_kg, (gas.mass_kg - hot.dischargedMass_kg) * 0.05 * -std::expm1(-dt / 0.002),
+         1e-12, "Exhaust combustion telemetry must count fuel burned, not fuel lost through the outlet");
+    require(hot.dischargedMass_kg > 0 && hot.exhaustFraction > 0,
+            "The burning bank must report exhaust products and outward flow");
+    require(cold.burnedFuel_kg == 0 && cold.dischargedMass_kg == 0 && cold.exhaustFraction == 0,
+            "The inert bank must not report a flame or a plume");
+}
+
+void engineBlockMountSettlesAndFactoryV8Moves() {
+    CombustionEngine<double> engine(std::size_t(0));
+    auto& crankshaft = engine.addCrankshaft(0.5);
+    engine.addEngineBlock({20, {1, 2, 2}});
+    crankshaft.applyTorque_Nm(400);
+    engine.evolveState(0.01);
+    const double initialRoll = engine.getEngineBlockPose().value().orientation_rad[0];
+    require(initialRoll < -0.01, "Accelerating the crankshaft must visibly deflect its mounts");
+    for (int step = 0; step < 1000; ++step) {
+        engine.evolveState(0.001);
+    }
+    near(engine.getEngineBlockPose().value().orientation_rad[0], 0, 1e-6,
+         "The damped mounts must settle after the acceleration ends");
+    crankshaft.applyTorque_Nm(-400);
+    engine.evolveState(0.01);
+    require(engine.getEngineBlockPose().value().orientation_rad[0] > 0.01,
+            "Braking the crankshaft must reverse the direction of engine roll");
+
+    auto v8 = createV8AircraftEngine<float>();
+    v8.setStarterEngaged(true);
+    for (int step = 0; step < 1000; ++step) {
+        v8.evolveState(1e-5f);
+    }
+    const auto pose = v8.getEngineBlockPose().value();
+    require(std::abs(pose.orientation_rad[0]) > 1e-4f
+                && (std::abs(pose.orientation_rad[1]) + std::abs(pose.orientation_rad[2])) > 1e-6f,
+            "The factory V8 must produce roll and a piston-induced rocking moment when cranked");
+}
+
 void transmissionLocksDriveshaftToCrankshaft() {
     CombustionEngine<double> engine;
     engine.addCrankshaft(0.01).setSpeed_rad_s(300);
@@ -1820,6 +1929,8 @@ int main() {
         engineConnectionsSurviveMovesAndExchange, networkExchangePrecedesThermodynamics,
         twoStrokeEngineRunsOnItsOwnCombustion, camValveFollowsFourStrokeCycle, fuelInjectorAlwaysHoldsFreshMixture,
         sparkplugWindowWrapsAroundFullTurn, magnetoSuppliesOneSparkPerPulse,
+        pistonMassLoadsTheCrankshaftAndBlock, engineBlockMountSettlesAndFactoryV8Moves,
+        engineSceneTracksIndependentExhaustBanks,
         transmissionLocksDriveshaftToCrankshaft, audioSynthesisResamplesExhaustPulses,
         audioLimiterLowersGainAheadOfPeaks, audioCompressorRidesTheLoudnessSlowly, audioAtmosphereLeavesDecayingTail,
         atmosphericPropagationModelsOutdoorPaths, propellerSoundFollowsBladesAndSlipstream,

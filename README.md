@@ -447,6 +447,23 @@ The device backends are in [engine_audio_output.cpp](src/engine_audio_output.cpp
 (MSVC and MinGW, linked to `winmm`) and ALSA on Linux (install `libasound2-dev` or `alsa-lib-devel`; CMake
 warns and builds a silent version without it). If no audio device can be opened, the simulation runs silently.
 
+## Piston inertia and engine mounts
+
+The slider-crank reflects each piston mass into the crankshaft as `m * x'²`,
+where `x` is piston drop and the derivative is with respect to crank angle.
+Cylinder pressure still drives the crankshaft through `F * x'`, but some of that
+force is needed to accelerate the piston. The crank feels this load even without
+combustion through the `m * x' * x'' * omega²` term. Clutch lockup uses the effective
+inertia at the current crank angle.
+
+The two-stroke, V8 and V12 factories supply estimated piston masses, mounted engine
+masses and inertias, and cylinder locations. Each moving piston shakes the block
+along its bore axis; cylinders away from its center also produce rocking moments.
+Crankshaft acceleration and braking produce opposite roll reactions. The block
+responds as a damped spring-mounted rigid body about its static rest pose. This is
+a small-motion model: block motion does not feed back into piston geometry, and
+propeller or counterweight imbalance and separate gearbox housing loads are not modeled.
+
 ## Dashboard GUI
 
 `CombustionEngineModel` opens a dashboard ([gui.hpp](src/gui.hpp), [gui.cpp](src/gui.cpp), drawn with
@@ -456,7 +473,9 @@ plates, a lever quadrant, toggle switches, a guarded starter button and green-ph
 tachometer (crankshaft and propeller), manifold pressure, propeller power,
 fuel flow, air-fuel ratio, exhaust gas and cylinder head temperatures, a fuel reserve sight glass (tank plus
 float bowl, with a LOW FUEL lamp below 10 %), throttle/mixture/magneto state, 30 s
-history charts and an oscilloscope of the exhaust pressure that drives the sound. The engine starts at 10 %
+history charts and an oscilloscope of the exhaust pressure that drives the sound. The engine block CRT overlays
+an exaggerated moving outline on its rest pose and gives actual XYZ displacement in millimeters and
+roll/pitch/yaw in degrees. X points along the crankshaft, Y is lateral and Z is up. The engine starts at 10 %
 throttle with the magnetos on; hold **S** to crank it. The levers can also be dragged with the mouse, the
 magneto switches and the mute lamp clicked and the starter button held. The volume lever starts at 80 % and
 is mapped to amplitude squared so that equal lever steps sound about equally loud. The propeller gear ratio
@@ -466,6 +485,13 @@ Shifting with the clutch engaged re-locks the shafts at the new ratio while cons
 higher ratio turns the propeller slower, so it loads the engine less and the engine revs higher. A reset
 restores the factory ratio. The TIP VORTEX and PROPWASH lamps in the top-right corner of the tachometer plate
 switch the propeller sounds; click them or use the keys.
+
+The separate **Vulkan Engine View** shows the V8, mounts, propeller, and both exhaust banks in toon shading.
+Drag with the left mouse button to orbit and scroll to zoom. Closing that view leaves the dashboard and
+simulation running. The propeller follows the simulated driveshaft angle, and mount movement is exaggerated
+for readability. Each set of headers and its collector use the corresponding simulated exhaust bank's
+wall temperature. Fumes follow that bank's outward exhaust flow; flame bursts require fuel actually burning
+in the bank with outward flow. The plumes are stylized rather than a fluid simulation.
 
 | Key | Action |
 | --- | --- |
@@ -488,8 +514,10 @@ switch the propeller sounds; click them or use the keys.
 CMake uses an installed raylib 5.5 if `find_package` finds one and otherwise downloads it at configure time.
 On Linux, raylib needs the X11 and OpenGL development packages, e.g. `sudo apt install libx11-dev libxrandr-dev
 libxinerama-dev libxcursor-dev libxi-dev libgl1-mesa-dev` (or `libX11-devel libXrandr-devel libXinerama-devel
-libXcursor-devel libXi-devel mesa-libGL-devel`). raylib is only used by `gui.cpp`, so the engine headers stay
-free of it.
+libXcursor-devel libXi-devel mesa-libGL-devel`). With the Vulkan view enabled, install the Vulkan SDK
+(including `glslc`) and use a Vulkan-capable driver. The view uses the bundled GLFW with raylib, or requires
+a GLFW 3.3+ CMake package if using an installed raylib without a GLFW target. To build just the original
+dashboard and simulation, configure with `-DENGINE_VULKAN_VIEW=OFF`.
 
 ## Build and tests
 

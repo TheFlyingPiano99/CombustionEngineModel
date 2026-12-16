@@ -5,7 +5,6 @@
 #include <vector>
 #include "mechanical_component.hpp"
 #include "pipe_component.hpp"
-#include "crankshaft_connection.hpp"
 
 /*
     Piston and cylinder. The gas above the piston lives in the combustion chamber pipe component; an
@@ -16,15 +15,18 @@ template<typename T>
 class Cylinder : public MechanicalComponent<T> {
 public:
     Cylinder(PipeComponent<T>& combustionChamber, T cylinderHeight_m, T pistonArea_m2, T clearanceVolume_m3,
-             PipeComponent<T>* crankcase = nullptr, T crankcaseClearanceVolume_m3 = T(0))
+             PipeComponent<T>* crankcase = nullptr, T crankcaseClearanceVolume_m3 = T(0), T pistonMass_kg = T(0))
         : combustionChamber(&combustionChamber), crankcase(crankcase), cylinderHeight_m(cylinderHeight_m),
           pistonArea_m2(pistonArea_m2), clearanceVolume_m3(clearanceVolume_m3),
-          crankcaseClearanceVolume_m3(crankcaseClearanceVolume_m3) {
+          crankcaseClearanceVolume_m3(crankcaseClearanceVolume_m3), pistonMass_kg(pistonMass_kg) {
         if (!std::isfinite(cylinderHeight_m) || cylinderHeight_m <= T(0)
             || !std::isfinite(pistonArea_m2) || pistonArea_m2 <= T(0)
             || !std::isfinite(clearanceVolume_m3) || clearanceVolume_m3 <= T(0)
             || (crankcase && (!std::isfinite(crankcaseClearanceVolume_m3) || crankcaseClearanceVolume_m3 <= T(0)))) {
             throw std::invalid_argument("Cylinder needs positive stroke, piston area and clearance volumes");
+        }
+        if (!std::isfinite(pistonMass_kg) || pistonMass_kg < T(0)) {
+            throw std::invalid_argument("Piston mass must be finite and nonnegative");
         }
         initializeNormalizedPistonDrop(T(0));
     }
@@ -44,9 +46,6 @@ public:
     void calculateForces() override {
         const T underside_kPa = crankcase ? crankcase->getPressure_kPa() : T(0);
         pistonForce_N = (combustionChamber->getPressure_kPa() - underside_kPa) * T(1000) * pistonArea_m2;
-        if (crankshaftConnection) {
-            crankshaftConnection->applyPistonForce(pistonForce_N);
-        }
     }
 
     void updateConfiguration(T) override {}
@@ -55,13 +54,10 @@ public:
     T getCylinderHeight_m() const { return cylinderHeight_m; }
     T getPistonArea_m2() const { return pistonArea_m2; }
     T getPistonForce_N() const { return pistonForce_N; }
+    T getPistonMass_kg() const { return pistonMass_kg; }
     T getChamberVolume_m3(T drop) const { return clearanceVolume_m3 + pistonArea_m2 * cylinderHeight_m * drop; }
     T getCrankcaseVolume_m3(T drop) const {
         return crankcaseClearanceVolume_m3 + pistonArea_m2 * cylinderHeight_m * (T(1) - drop);
-    }
-
-    void setCrankshaftConnection(CrankshaftConnection<T>* connection) {
-        crankshaftConnection = connection;
     }
 
     // Assigns the geometry without a thermodynamic process (used while assembling the engine).
@@ -102,7 +98,6 @@ private:
 
     PipeComponent<T>* combustionChamber;
     PipeComponent<T>* crankcase;
-    CrankshaftConnection<T>* crankshaftConnection = nullptr;
     std::vector<Port> ports;
     T cylinderHeight_m;
     T pistonArea_m2;
@@ -110,4 +105,5 @@ private:
     T crankcaseClearanceVolume_m3;
     T normalizedPistonDrop = T(0);
     T pistonForce_N = T(0);
+    T pistonMass_kg = T(0);
 };

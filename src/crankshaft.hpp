@@ -56,7 +56,32 @@ public:
 
     T getMomentOfInertia_kgm2() const { return momentOfInertia_kgm2; }
 
+    T getEffectiveMomentOfInertia_kgm2() const {
+        T inertia = momentOfInertia_kgm2;
+        for (const auto* connection : crankshaftConnections) {
+            const T slope = connection->getPistonMotion(angle_rad).drop_m_per_rad;
+            inertia += connection->getPistonMass_kg() * slope * slope;
+        }
+        return inertia;
+    }
+
+    void setEngineBlock(EngineBlock<T>& block) { engineBlock = &block; }
+
     void setSpeed_rad_s(T newSpeed_rad_s) { speed_rad_s = newSpeed_rad_s; }
+
+    void applyClutchSpeed_rad_s(T newSpeed_rad_s) {
+        if (engineBlock) {
+            const T change_rad_s = newSpeed_rad_s - speed_rad_s;
+            typename EngineBlock<T>::Load impulse;
+            impulse.torque[0] = -momentOfInertia_kgm2 * change_rad_s;
+            for (const auto* connection : crankshaftConnections) {
+                const T slope = connection->getPistonMotion(angle_rad).drop_m_per_rad;
+                connection->addBlockReaction(impulse, connection->getPistonMass_kg() * slope * change_rad_s);
+            }
+            engineBlock->applyImpulse(impulse);
+        }
+        setSpeed_rad_s(newSpeed_rad_s);
+    }
 
     // Only meant for assembly, before valve connections are attached; it does not move the pistons.
     void setAngle_rad(T newAngle_rad) { angle_rad = newAngle_rad; }
@@ -73,10 +98,33 @@ public:
 
     void updateConfiguration(T deltaTime_s) override {
         torque_Nm -= frictionCoefficient_Nms * speed_rad_s;
-        // A connected driveshaft turns with the crankshaft, so its reflected inertia is integrated here.
-        const T totalMomentOfInertia_kgm2
+        T totalMomentOfInertia_kgm2
             = momentOfInertia_kgm2 + (transmission ? transmission->getMomentOfInertia_kgm2() : T(0));
-        speed_rad_s += deltaTime_s * torque_Nm / totalMomentOfInertia_kgm2;
+        const T speedSquared = speed_rad_s * speed_rad_s;
+        typename EngineBlock<T>::Load accelerationLoad, speedLoad;
+        for (const auto* connection : crankshaftConnections) {
+            const auto [slope, curvature] = connection->getPistonMotion(angle_rad);
+            const T mass = connection->getPistonMass_kg();
+            const T speedReaction_N = mass * curvature * speedSquared;
+            // Virtual work: the rod transmits pressure minus m*x''*omega^2, with m*x'^2 reflected as inertia.
+            torque_Nm += slope * (connection->getPistonForce_N() - speedReaction_N);
+            totalMomentOfInertia_kgm2 += mass * slope * slope;
+            if (engineBlock) {
+                connection->addBlockReaction(accelerationLoad, mass * slope);
+                connection->addBlockReaction(speedLoad, speedReaction_N);
+            }
+        }
+        const T acceleration_rad_s2 = torque_Nm / totalMomentOfInertia_kgm2;
+        speed_rad_s += deltaTime_s * acceleration_rad_s2;
+
+        if (engineBlock) {
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                speedLoad.force[axis] += accelerationLoad.force[axis] * acceleration_rad_s2;
+                speedLoad.torque[axis] += accelerationLoad.torque[axis] * acceleration_rad_s2;
+            }
+            speedLoad.torque[0] = -momentOfInertia_kgm2 * acceleration_rad_s2;
+            engineBlock->updateConfiguration(deltaTime_s, speedLoad);
+        }
 
         angle_rad += speed_rad_s * deltaTime_s;
         angle_rad = std::fmod(angle_rad, T(2) * std::numbers::pi_v<T>);
@@ -110,6 +158,7 @@ private:
     std::vector<SparkplugConnection<T>*> sparkplugConnections;
     std::vector<Magneto<T>*> magnetos;
     Transmission<T>* transmission = nullptr;
+    EngineBlock<T>* engineBlock = nullptr;
     T angle_rad = T(0);
     T speed_rad_s = T(0);
     T momentOfInertia_kgm2 = T(1);

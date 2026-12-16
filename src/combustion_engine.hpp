@@ -25,6 +25,8 @@
 #include "sparkplug_connection.hpp"
 #include "transmission.hpp"
 #include "driveshaft.hpp"
+#include "engine_block.hpp"
+#include "engine_scene_state.hpp"
 #include "injection_system.hpp"
 #include "constants.hpp"
 
@@ -149,6 +151,27 @@ public:
         return crankshaft ? crankshaft->getAngle_rad() : T(0);
     }
 
+    std::optional<EngineBlockPose<T>> getEngineBlockPose() const {
+        const auto lock = lockState();
+        return engineBlock ? std::optional{engineBlock->getPose()} : std::nullopt;
+    }
+
+    EngineSceneState<T> getEngineSceneState(const std::array<std::size_t, 2>& exhaustPipes,
+                                           const std::array<std::size_t, 2>& outlets) const {
+        const auto lock = lockState();
+        if (!engineBlock || !driveshaft) {
+            throw std::logic_error("Engine view requires a block and output shaft");
+        }
+        EngineSceneState<T> state{simulatedTime_s, engineBlock->getPose(), driveshaft->getAngle_rad(), {}};
+        for (std::size_t bank = 0; bank < exhaustPipes.size(); ++bank) {
+            const auto& pipe = pipeComponents.at(exhaustPipes[bank]);
+            state.exhaust[bank] = {pipe.getWallTemperature_Kelvin(), pipe.getTemperature_Kelvin(),
+                                   pipe.getComposition().exhaustGasFraction,
+                                   transferredMass_kg.at(outlets[bank]), pipe.getTotalFuelBurned_kg()};
+        }
+        return state;
+    }
+
     // References into the engine: only while the work thread is stopped.
     Crankshaft<T>* getCrankshaft() const {
         const auto lock = lockStopped("getCrankshaft");
@@ -214,28 +237,44 @@ public:
             throw std::logic_error("The engine already has a crankshaft");
         }
         crankshaft = &addMechanicalComponent<Crankshaft<T>>(momentOfInertia_kgm2, frictionCoefficient_Nms);
+        if (engineBlock) {
+            crankshaft->setEngineBlock(*engineBlock);
+        }
         return *crankshaft;
+    }
+
+    void addEngineBlock(const EngineBlockParameters<T>& parameters) {
+        const auto lock = lockStopped("addEngineBlock");
+        if (engineBlock) {
+            throw std::logic_error("The engine already has an engine block");
+        }
+        engineBlock = std::make_unique<EngineBlock<T>>(parameters);
+        if (crankshaft) {
+            crankshaft->setEngineBlock(*engineBlock);
+        }
     }
 
     Cylinder<T>& addCylinder(std::size_t combustionChamberPipe, T cylinderHeight_m, T pistonArea_m2,
                              T clearanceVolume_m3, std::optional<std::size_t> crankcasePipe = std::nullopt,
-                             T crankcaseClearanceVolume_m3 = T(0)) {
+                             T crankcaseClearanceVolume_m3 = T(0), T pistonMass_kg = T(0)) {
         const auto lock = lockStopped("addCylinder");
         PipeComponent<T>* crankcase = crankcasePipe ? &pipeComponents.at(*crankcasePipe) : nullptr;
         return addMechanicalComponent<Cylinder<T>>(pipeComponents.at(combustionChamberPipe), cylinderHeight_m,
                                                    pistonArea_m2, clearanceVolume_m3, crankcase,
-                                                   crankcaseClearanceVolume_m3);
+                                                   crankcaseClearanceVolume_m3, pistonMass_kg);
     }
 
     // Links a piston to the crankshaft; the piston moves to the position given by the current crank angle.
     CrankshaftConnection<T>& connectPiston(Cylinder<T>& cylinder, T crankShaftAngleOffset_rad = T(0),
-                                      T normalizedConnetingRodLength = T(2)) {
+                                      T normalizedConnetingRodLength = T(2), T bankAngle_rad = T(0),
+                                      T axialPosition_m = T(0)) {
         const auto lock = lockStopped("connectPiston");
         if (!crankshaft) {
             throw std::logic_error("Add a crankshaft before connecting pistons");
         }
         crankshaftConnections.push_back(std::make_unique<CrankshaftConnection<T>>(
-            cylinder, *crankshaft, crankShaftAngleOffset_rad, normalizedConnetingRodLength));
+            cylinder, *crankshaft, crankShaftAngleOffset_rad, normalizedConnetingRodLength,
+            bankAngle_rad, axialPosition_m));
         return *crankshaftConnections.back();
     }
 
@@ -1027,6 +1066,7 @@ public:
     std::vector<std::unique_ptr<Magneto<T>>> magnetos;
 
     std::unique_ptr<Transmission<T>> transmission;
+    std::unique_ptr<EngineBlock<T>> engineBlock;
     
     Crankshaft<T>* crankshaft = nullptr;
     Driveshaft<T>* driveshaft = nullptr;
@@ -1107,6 +1147,8 @@ struct TwoStrokeEngineParameters {
     T driveshaftFrictionCoefficient_Nms = T(0.0005);
     T transmissionGearRatio = T(3);               // crankshaft speed / driveshaft speed
     T initialSpeed_rad_s = T(0);                // starter speed, ~2900 rpm
+    T pistonMass_kg = T(0.06);
+    EngineBlockParameters<T> block{T(4), {T(0.025), T(0.04), T(0.04)}};
 };
 
 /*
@@ -1149,11 +1191,12 @@ CombustionEngine<T> createTwoStrokeEngine(const TwoStrokeEngineParameters<T>& pa
     engine.connecttPipeComponents(TwoStrokePipe::exhaust, TwoStrokePipe::atmosphere, p.tailpipeArea_m2);
 
     auto& crankshaft = engine.addCrankshaft(p.flywheelInertia_kgm2, p.frictionCoefficient_Nms);
+    engine.addEngineBlock(p.block);
     crankshaft.setAngle_rad(std::numbers::pi_v<T>);
     crankshaft.setSpeed_rad_s(p.initialSpeed_rad_s);
 
     auto& cylinder = engine.addCylinder(TwoStrokePipe::cylinder, p.stroke_m, pistonArea_m2, clearanceVolume_m3,
-                                        TwoStrokePipe::crankcase, crankcaseClearanceVolume_m3);
+                                        TwoStrokePipe::crankcase, crankcaseClearanceVolume_m3, p.pistonMass_kg);
     cylinder.addPort(transferPort, p.transferPortWidth_m, p.transferPortEdgeDrop, true);
     engine.connectPiston(cylinder, T(0), p.normalizedConnetingRodLength);
     engine.addValve(TwoStrokeConnection::exhaustValve, p.exhaustValveDiameter_m, p.exhaustValveMaxLift_m,
@@ -1235,6 +1278,8 @@ struct V12AircraftEngineParameters {
     T propellerLoadCoefficient_Nms = T(45);       // linearized aerodynamic load (~700 kW at ~2800 rpm)
     T reductionGearRatio = T(1) / T(0.42);        // crankshaft speed / propeller speed
     T initialSpeed_rad_s = T(0);
+    T pistonMass_kg = T(1.0);
+    EngineBlockParameters<T> block{T(650), {T(45), T(140), T(150)}};
 };
 
 /*
@@ -1290,6 +1335,7 @@ CombustionEngine<T> createV12AircraftEngine(const V12AircraftEngineParameters<T>
     }
 
     auto& crankshaft = engine.addCrankshaft(p.crankshaftInertia_kgm2, p.frictionCoefficient_Nms);
+    engine.addEngineBlock(p.block);
     crankshaft.setAngle_rad(T(0));
     crankshaft.setSpeed_rad_s(p.initialSpeed_rad_s);
     engine.configureStarter(p.starter);
@@ -1297,8 +1343,11 @@ CombustionEngine<T> createV12AircraftEngine(const V12AircraftEngineParameters<T>
     for (std::size_t i = 0; i < V12Pipe::cylinderCount; ++i) {
         const bool bankB = i >= V12Pipe::cylinderCount / 2;
         const T firingAngle_rad = firingCycleAngle_deg[i] * degree + (bankB ? bankAngleShift_rad : T(0));
-        auto& cylinder = engine.addCylinder(V12Pipe::cylinder(i), p.stroke_m, pistonArea_m2, clearanceVolume_m3);
-        engine.connectPiston(cylinder, -firingAngle_rad, p.normalizedConnetingRodLength);
+        auto& cylinder = engine.addCylinder(V12Pipe::cylinder(i), p.stroke_m, pistonArea_m2, clearanceVolume_m3,
+                                            std::nullopt, T(0), p.pistonMass_kg);
+        const T axialPosition_m = (T(i % 6) - T(2.5)) * (p.bore_m + T(0.025));
+        engine.connectPiston(cylinder, -firingAngle_rad, p.normalizedConnetingRodLength,
+                             (bankB ? T(0.5) : T(-0.5)) * p.bankAngle_rad, axialPosition_m);
         // Refill the chamber at its starting piston position, so every cylinder starts at ambient pressure.
         auto& chamber = engine.getPipeComponent(V12Pipe::cylinder(i));
         chamber.setComposition(PipeFactory::createPremixedCharge(
@@ -1395,6 +1444,8 @@ struct V8AircraftEngineParameters {
     T propellerLoadCoefficient_Nms = T(5);         
     T reductionGearRatio = T(1);                  // direct drive
     T initialSpeed_rad_s = T(0);
+    T pistonMass_kg = T(0.65);
+    EngineBlockParameters<T> block{T(175), {T(11), T(22), T(24)}};
 };
 
 /*
@@ -1464,6 +1515,7 @@ CombustionEngine<T> createV8AircraftEngine(const V8AircraftEngineParameters<T>& 
         p.carburettor.octaneRating));
 
     auto& crankshaft = engine.addCrankshaft(p.crankshaftInertia_kgm2, p.frictionCoefficient_Nms);
+    engine.addEngineBlock(p.block);
     crankshaft.setAngle_rad(T(0));
     crankshaft.setSpeed_rad_s(p.initialSpeed_rad_s);
     engine.configureStarter(p.starter);
@@ -1471,8 +1523,11 @@ CombustionEngine<T> createV8AircraftEngine(const V8AircraftEngineParameters<T>& 
     for (std::size_t i = 0; i < V8Pipe::cylinderCount; ++i) {
         const bool bankB = i >= V8Pipe::cylinderCount / 2;
         const T firingAngle_rad = firingCycleAngle_deg[i] * degree + (bankB ? bankAngleShift_rad : T(0));
-        auto& cylinder = engine.addCylinder(V8Pipe::cylinder(i), p.stroke_m, pistonArea_m2, clearanceVolume_m3);
-        engine.connectPiston(cylinder, -firingAngle_rad, p.normalizedConnetingRodLength);
+        auto& cylinder = engine.addCylinder(V8Pipe::cylinder(i), p.stroke_m, pistonArea_m2, clearanceVolume_m3,
+                                            std::nullopt, T(0), p.pistonMass_kg);
+        const T axialPosition_m = (T(i % 4) - T(1.5)) * (p.bore_m + T(0.025));
+        engine.connectPiston(cylinder, -firingAngle_rad, p.normalizedConnetingRodLength,
+                             (bankB ? T(0.5) : T(-0.5)) * p.bankAngle_rad, axialPosition_m);
         auto& chamber = engine.getPipeComponent(V8Pipe::cylinder(i));
         chamber.setComposition(PipeFactory::createPremixedCharge(
             T(Constants::engineInitialTemperature_Kelvin), chamber.getVolume_m3(), PipeFactory::ambientPressure_kPa<T>(),

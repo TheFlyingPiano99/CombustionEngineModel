@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 #include <raylib.h>
+#include <raymath.h>
 
 namespace {
     constexpr double historyWindow_s = 30.0;
@@ -426,6 +427,54 @@ namespace {
                 points.push_back({plot.x + plot.width * fx, plot.y + plot.height * (1 - fy)});
             }
             drawTrace(points, s->color);
+        }
+        drawCrtGlass(screen);
+    }
+
+    void drawEngineBlock(Rectangle area, const std::optional<EngineBlockPose<float>>& pose) {
+        const Rectangle screen = drawCrtBezel(area);
+        drawText("ENGINE BLOCK - MOTION EXAGGERATED", screen.x + 8, screen.y + 5, 10, phosphor);
+        if (pose) {
+            const auto& [x, y, z] = pose->position_m;
+            const auto& [roll, pitch, yaw] = pose->orientation_rad;
+            const Vector2 center{screen.x + screen.width * 0.26f, screen.y + (screen.height + 16) / 2};
+            const float size = (screen.height - 18) * 0.30f;
+            const auto project = [](Vector3 point) {
+                return Vector2{point.y + 0.65f * point.x, -point.z - 0.32f * point.x};
+            };
+            const Vector2 translation = project({x, y, z});
+            const Vector3 rotation{roll, pitch, yaw};
+            const float angle = Vector3Length(rotation);
+            const auto wireframe = [&](bool moving, Color color) {
+                std::array<Vector2, 8> corners;
+                for (std::size_t corner = 0; corner < corners.size(); ++corner) {
+                    Vector3 point{corner & 1 ? 1.0f : -1.0f, corner & 2 ? 0.85f : -0.85f,
+                                  corner & 4 ? 0.55f : -0.55f};
+                    if (moving && angle > 0) {
+                        point = Vector3RotateByAxisAngle(point, rotation, std::min(12 * angle, 0.55f));
+                    }
+                    const Vector2 projected = project(point);
+                    corners[corner] = {
+                        center.x + size * (projected.x + (moving ? std::tanh(600 * translation.x) : 0)),
+                        center.y + size * (projected.y + (moving ? 0.48f * std::tanh(600 * translation.y) : 0))};
+                }
+                for (std::size_t corner = 0; corner < corners.size(); ++corner) {
+                    for (const std::size_t edge : {1u, 2u, 4u}) {
+                        if (!(corner & edge)) {
+                            DrawLineV(corners[corner], corners[corner | edge], color);
+                        }
+                    }
+                }
+            };
+            BeginScissorMode(int(screen.x), int(screen.y + 17), int(screen.width * 0.52f), int(screen.height - 19));
+            wireframe(false, dimPhosphor);
+            wireframe(true, amberPhosphor);
+            EndScissorMode();
+            const float readoutX = screen.x + screen.width * 0.53f;
+            drawText(format("XYZ MM: %+.2f %+.2f %+.2f", 1000 * x, 1000 * y, 1000 * z),
+                     readoutX, center.y - 12, 10, phosphor);
+            drawText(format("RPY DEG: %+.2f %+.2f %+.2f", RAD2DEG * roll, RAD2DEG * pitch, RAD2DEG * yaw),
+                     readoutX, center.y + 2, 10, phosphor);
         }
         drawCrtGlass(screen);
     }
@@ -966,7 +1015,8 @@ void GUI::draw(const EngineDashboardData& data) {
         drawPlate(plate);
         constexpr float gap = 8;
         constexpr float inset = 12;
-        const float screenHeight = (plate.height - 2 * inset - 4 * gap) / 5;
+        const int screenCount = data.engineBlockPose ? 6 : 5;
+        const float screenHeight = (plate.height - 2 * inset - float(screenCount - 1) * gap) / float(screenCount);
         float y = plate.y + inset;
         const auto nextArea = [&] {
             const Rectangle area{plate.x + inset, y, plate.width - 2 * inset, screenHeight};
@@ -994,6 +1044,9 @@ void GUI::draw(const EngineDashboardData& data) {
             drawChart(nextArea(), "TEMPERATURE K", now_s, 200, 1000, {&exhaust, &head});
         }
         drawOscilloscope(nextArea(), data.exhaustPressureWave_kPa, data.exhaustPressureSamplePeriod_s);
+        if (data.engineBlockPose) {
+            drawEngineBlock(nextArea(), data.engineBlockPose);
+        }
     }
 
     // Footer: placard with the key bindings

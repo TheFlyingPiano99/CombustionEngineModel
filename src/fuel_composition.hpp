@@ -97,7 +97,8 @@ public:
     // together towards their common temperature, so the wall gains exactly the heat the gas loses and neither
     // overshoots. Zero treats the wall as an ideal reservoir at a fixed temperature.
     T evolve(T deltaTime, T wallTemperature_Kelvin, T volume_m3, bool spark = false,
-             T heatTransferRate_per_s = T(10), T* heatFromWall_J = nullptr, T wallHeatCapacity_J_K = T(0)) {
+             T heatTransferRate_per_s = T(10), T* heatFromWall_J = nullptr, T wallHeatCapacity_J_K = T(0),
+             T* fuelBurned_kg = nullptr) {
         if (!std::isfinite(deltaTime) || deltaTime < T(0) || deltaTime > T(10)
             || !std::isfinite(wallTemperature_Kelvin) || wallTemperature_Kelvin <= T(0)
             || !std::isfinite(heatTransferRate_per_s) || heatTransferRate_per_s < T(0)
@@ -113,11 +114,14 @@ public:
         if (heatFromWall_J) {
             *heatFromWall_J = T(0);
         }
+        if (fuelBurned_kg) {
+            *fuelBurned_kg = T(0);
+        }
         if (deltaTime == T(0) || mass_kg == T(0)) {
             return getPressure_kPa(volume_m3);
         }
         return integrate(deltaTime, wallTemperature_Kelvin, volume_m3, spark, heatTransferRate_per_s,
-                         heatFromWall_J, wallHeatCapacity_J_K);
+                         heatFromWall_J, wallHeatCapacity_J_K, fuelBurned_kg);
     }
 
     // Instantaneous reversible adiabatic compression or expansion of the gas.
@@ -341,7 +345,7 @@ private:
     }
 
     T integrate(T deltaTime, T ambientTemperature_Kelvin, T volume_m3, bool spark,
-                T heatTransferRate_per_s, T* heatFromWall_J, T wallHeatCapacity_J_K) {
+                T heatTransferRate_per_s, T* heatFromWall_J, T wallHeatCapacity_J_K, T* fuelBurned_kg) {
         auto mass = massFractions();
         const auto kelvinByPhase = temperatures();
         const auto steps = static_cast<unsigned int>(std::ceil(deltaTime / T(0.0001)));
@@ -397,6 +401,7 @@ private:
         T kelvin = temperature();
         T wallHeat_J = T(0);
         T wallKelvin = ambientTemperature_Kelvin;
+        T fuelBurnedFraction = T(0);
         for (unsigned int step = 0; step < steps; ++step) {
             const T capacity = heatCapacity();
             T stepWallHeat_J;
@@ -477,6 +482,7 @@ private:
                 if (burning) {
                     const T burned = std::min(combustible * -std::expm1(-burnTime / T(0.002)),
                                               mass[4] / oxygenPerFuel);
+                    fuelBurnedFraction += burned;
                     const T vaporBurned = burned * (mass[1] / combustible);
                     const T gasBurned = burned - vaporBurned;
                     mass[1] = std::max(T(0), mass[1] - vaporBurned);
@@ -509,6 +515,9 @@ private:
         *this = result;
         if (heatFromWall_J) {
             *heatFromWall_J = wallHeat_J;
+        }
+        if (fuelBurned_kg) {
+            *fuelBurned_kg = mass_kg * fuelBurnedFraction;
         }
         return finalPressure;
     }

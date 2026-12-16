@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <vector>
+#include "engine_block.hpp"
 
 // Engine readings shown on the dashboard in one frame.
 struct EngineDashboardData {
@@ -18,6 +19,7 @@ struct EngineDashboardData {
     float airFuelRatio = 0;                       // 0 at mixture cut-off
     float exhaustTemperature_K = 0;
     float cylinderHeadTemperature_K = 0;
+    std::optional<EngineBlockPose<float>> engineBlockPose;
     float throttle = 0;
     float mixture = 0;
     float volume = 0;                             // volume lever position (0..1)

@@ -53,6 +53,7 @@ public:
                                 T dischargeCoefficient = T(0.7));
 
     T getWallTemperature_Kelvin() const { return pipeTemperature_Kelvin; }
+    double getTotalFuelBurned_kg() const { return totalFuelBurned_kg; }
     T getWallHeatCapacity_J_K() const { return wallHeatCapacity_J_K; }
     T getExternalHeatTransfer_W_K() const { return externalHeatTransfer_W_K; }
     T getExternalTemperature_Kelvin() const { return externalTemperature_Kelvin; }
@@ -88,8 +89,11 @@ public:
             return pressure_kPa;
         }
         T heatFromWall_J = T(0);
+        T fuelBurned_kg = T(0);
         pressure_kPa = composition.evolve(timeStep, pipeTemperature_Kelvin, volume_m3, isSpark,
-                                          heatTransferRate_per_s, &heatFromWall_J, wallHeatCapacity_J_K);
+                                          heatTransferRate_per_s, &heatFromWall_J, wallHeatCapacity_J_K,
+                                          &fuelBurned_kg);
+        totalFuelBurned_kg += double(fuelBurned_kg);
         if (wallHeatCapacity_J_K > T(0)) {
             // The coupled integration never takes the wall past the gas temperature, so the wall receives
             // exactly the heat the gas lost; the external loss is then integrated exactly over the step.
@@ -148,6 +152,7 @@ private:
     FuelComposition<T> composition;
     T volume_m3;
     T pressure_kPa;
+    double totalFuelBurned_kg = 0;
     bool fixedState = false;
     bool isSpark = false;
     FuelComposition<T> fixedComposition;

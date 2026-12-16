@@ -103,12 +103,12 @@ private:
         if (!crankshaft || !driveshaft) {
             return;
         }
-        const T crankInertia = crankshaft->getMomentOfInertia_kgm2();
+        const T crankInertia = crankshaft->getEffectiveMomentOfInertia_kgm2();
         const T shaftInertia = driveshaft->getMomentOfInertia_kgm2();
         const T momentum = crankInertia * crankshaft->getSpeed_rad_s()
                            + shaftInertia * driveshaft->getSpeed_rad_s() / gearRatio;
         const T crankSpeed = momentum / (crankInertia + shaftInertia / (gearRatio * gearRatio));
-        crankshaft->setSpeed_rad_s(crankSpeed);
+        crankshaft->applyClutchSpeed_rad_s(crankSpeed);
         driveshaft->setSpeed_rad_s(crankSpeed / gearRatio);
         previousCrankAngle_rad = crankshaft->getAngle_rad();
     }

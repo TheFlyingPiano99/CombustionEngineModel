@@ -1,6 +1,7 @@
 #pragma once
 #include <cmath>
 #include <stdexcept>
+#include "engine_block.hpp"
 
 template<typename T>
 class Cylinder;
@@ -17,10 +18,16 @@ template<typename T>
 class CrankshaftConnection {
 public:
     CrankshaftConnection(Cylinder<T>& cylinder, Crankshaft<T>& crankshaft,
-                    T crankShaftAngleOffset_rad = T(0), T normalizedConnetingRodLength = T(2))
+                    T crankShaftAngleOffset_rad = T(0), T normalizedConnetingRodLength = T(2),
+                    T bankAngle_rad = T(0), T axialPosition_m = T(0))
         : crankShaftAngleOffset_rad(crankShaftAngleOffset_rad), cylinder(&cylinder), crankshaft(&crankshaft) {
+        if (!std::isfinite(bankAngle_rad) || !std::isfinite(axialPosition_m)) {
+            throw std::invalid_argument("Piston mount geometry must be finite");
+        }
         setNormalizedConnetingRodLength(normalizedConnetingRodLength);
-        cylinder.setCrankshaftConnection(this);
+        lateralDirection = std::sin(bankAngle_rad);
+        verticalDirection = std::cos(bankAngle_rad);
+        this->axialPosition_m = axialPosition_m;
         cylinder.initializeNormalizedPistonDrop(getNormalizedPistonDrop());
         crankshaft.addCrankshaftConnection(this);
     }
@@ -30,13 +37,34 @@ public:
 
     T getNormalizedPistonDrop() const { return pistonDrop(cylinderAngle(crankshaft->getAngle_rad())); }
 
-    // Converts the net piston force into crankshaft torque using virtual work: torque = F * dx/dtheta.
-    void applyPistonForce(T force_N) {
-        const T angle_rad = cylinderAngle(crankshaft->getAngle_rad());
+    struct PistonMotion {
+        T drop_m_per_rad;
+        T drop_m_per_rad2;
+    };
+
+    PistonMotion getPistonMotion(T crankAngle_rad) const {
+        const T angle_rad = cylinderAngle(crankAngle_rad);
         const T sine = std::sin(angle_rad);
-        const T torque_Nm = force_N * cylinder->getCylinderHeight_m() * T(0.5) * sine
-            * (T(1) + T(0.5) * std::cos(angle_rad) / rodRoot(sine));
-        crankshaft->applyTorque_Nm(torque_Nm);
+        const T cosine = std::cos(angle_rad);
+        const T root = rodRoot(sine);
+        const T rodSlope = T(0.25) * sine * cosine / root;
+        const T stroke = cylinder->getCylinderHeight_m();
+        return {stroke * (T(0.5) * sine + rodSlope),
+                stroke * (T(0.5) * cosine + (T(0.25) * (cosine * cosine - sine * sine)
+                                             + rodSlope * rodSlope) / root)};
+    }
+
+    T getPistonMass_kg() const { return cylinder->getPistonMass_kg(); }
+    T getPistonForce_N() const { return cylinder->getPistonForce_N(); }
+
+    // Drop is toward the crankshaft; the block reaction is along the opposite (outward) direction.
+    void addBlockReaction(typename EngineBlock<T>::Load& load, T reaction) const {
+        const T lateral = reaction * lateralDirection;
+        const T vertical = reaction * verticalDirection;
+        load.force[1] += lateral;
+        load.force[2] += vertical;
+        load.torque[1] -= axialPosition_m * vertical;
+        load.torque[2] += axialPosition_m * lateral;
     }
 
     void applyCrankShaftAngle_rad(T angle_rad) {
@@ -62,6 +90,9 @@ private:
     }
 
     T crankShaftAngleOffset_rad;
+    T lateralDirection;
+    T verticalDirection;
+    T axialPosition_m;
     T normalizedConnetingRodLength = T(2);
     Cylinder<T>* cylinder;
     Crankshaft<T>* crankshaft;
