@@ -2,6 +2,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <string>
 #include "engine_scene_state.hpp"
 
 class CFD_simulation;
@@ -16,6 +17,10 @@ public:
     bool isOpen() const;
     // The airflow, if given, blows the engineer's clothes.
     void draw(const EngineSceneState<float>& state, CFD_simulation* airflow = nullptr);
+    // Swaps the engineer for the VRM avatar at path; returns the error, or empty when she was swapped.
+    std::string loadAvatar(const std::filesystem::path& path);
+    // The current avatar's title, or empty for the procedural engineer.
+    std::string getAvatarName() const;
 
 private:
     struct Impl;

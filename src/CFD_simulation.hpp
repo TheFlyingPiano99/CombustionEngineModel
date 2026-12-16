@@ -354,6 +354,18 @@ private:
         return {x - scale * mid[0], y - scale * mid[1], z - scale * mid[2]};
     }
 
+    // A departure point beyond an open face (every face but the floor with ground) lies in the still ambient air.
+    bool fromAmbientAir(const Vec3& p) const {
+        return p[0] < 0 || p[0] > float(nx) || p[1] < 0 || p[1] > float(ny) || p[2] > float(nz)
+               || (p[2] < 0 && !s.groundAtDomainFloor);
+    }
+
+    /*
+        Semi-Lagrangian advection. Air flowing in through an open face comes from the still atmosphere around
+        the domain, so it enters with no velocity of its own; only the pressure draws it in. Outflow carries the
+        inner velocity out (zero gradient). Clamping inflow to the boundary value instead would let the inflow
+        faces keep whatever speed they once had, so the propeller could keep accelerating the air it re-ingests.
+    */
     void advect(float dt) {
         u0.swap(u);
         v0.swap(v);
@@ -362,7 +374,8 @@ private:
             for (int j = 0; j < ny; ++j) {
                 for (int i = 0; i <= nx; ++i) {
                     const auto p = backtrace(float(i), float(j) + 0.5f, float(k) + 0.5f, dt);
-                    u[uIndex(i, j, k)] = sampleLattice(u0, nx + 1, ny, nz, p[0], p[1] - 0.5f, p[2] - 0.5f);
+                    u[uIndex(i, j, k)] = fromAmbientAir(p) ? 0.0f
+                        : sampleLattice(u0, nx + 1, ny, nz, p[0], p[1] - 0.5f, p[2] - 0.5f);
                 }
             }
         }
@@ -370,7 +383,8 @@ private:
             for (int j = 0; j <= ny; ++j) {
                 for (int i = 0; i < nx; ++i) {
                     const auto p = backtrace(float(i) + 0.5f, float(j), float(k) + 0.5f, dt);
-                    v[vIndex(i, j, k)] = sampleLattice(v0, nx, ny + 1, nz, p[0] - 0.5f, p[1], p[2] - 0.5f);
+                    v[vIndex(i, j, k)] = fromAmbientAir(p) ? 0.0f
+                        : sampleLattice(v0, nx, ny + 1, nz, p[0] - 0.5f, p[1], p[2] - 0.5f);
                 }
             }
         }
@@ -378,7 +392,8 @@ private:
             for (int j = 0; j < ny; ++j) {
                 for (int i = 0; i < nx; ++i) {
                     const auto p = backtrace(float(i) + 0.5f, float(j) + 0.5f, float(k), dt);
-                    w[wIndex(i, j, k)] = sampleLattice(w0, nx, ny, nz + 1, p[0] - 0.5f, p[1] - 0.5f, p[2]);
+                    w[wIndex(i, j, k)] = fromAmbientAir(p) ? 0.0f
+                        : sampleLattice(w0, nx, ny, nz + 1, p[0] - 0.5f, p[1] - 0.5f, p[2]);
                 }
             }
         }

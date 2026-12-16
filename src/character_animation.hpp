@@ -161,9 +161,10 @@ namespace character {
     /*
         The engineer's performance on the windy test stand, played on a Rig every frame: a living idle loop -
         breathing, weight shifting from leg to leg, glancing around, blinking - that turns into bracing against
-        the slipstream once the propeller's wind at her chest picks up: leaning into it, wider stance, one hand
-        holding her hair, the other pressing her skirt down, eyes narrowed. The pose is kept standing on the
-        ground, then the spring bones swing in the CFD wind.
+        the slipstream once the propeller's wind at her chest picks up: leaning into it, wider stance, eyes
+        narrowed. Only in a strong gale does she raise her hands - one holding her hair, the other pressing the
+        front of her skirt down with its palm on her lap. The pose is kept standing on the ground, then the spring
+        bones swing in the CFD wind.
     */
     class EngineerAnimator {
     public:
@@ -173,6 +174,8 @@ namespace character {
 
         // 0 when idle, 1 when fully braced against the wind.
         float brace() const { return braced; }
+        // 0 with her arms down, 1 with both hands holding her hair and skirt.
+        float reach() const { return reaching; }
         float time() const { return clock; }
 
     private:
@@ -188,6 +191,7 @@ namespace character {
         Rig& rig;
         float clock = 0;
         float braced = 0;
+        float reaching = 0;
         float nextBlink = 1.7f, blinkStart = -1;
         uint32_t random = 0x9E3779B9u;
         Vec3 windDirection{0, 0, -1};

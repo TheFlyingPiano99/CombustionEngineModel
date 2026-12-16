@@ -56,6 +56,28 @@ if(NOT EXISTS "${ENGINE_CHARACTER_MODEL}")
         message(WARNING "Could not download the engineer character model: ${engine_character_download}")
     endif()
 endif()
+# More freely usable VRM avatars to choose from (the A key / AVATAR plate cycles through them):
+#   Seed-san (VirtualCast, Inc., VRM Public License 1.0, credit required).
+# Each entry is "file|url|sha256"; add more freely licensed models the same way.
+set(ENGINE_AVATAR_DIR "${CMAKE_CURRENT_BINARY_DIR}/assets/avatars")
+set(engine_avatar_downloads
+    "Seed-san.vrm|https://raw.githubusercontent.com/vrm-c/vrm-specification/master/samples/Seed-san/vrm/Seed-san.vrm|624D0D554BC205BBDC33E22A68A2C3C20EDEBB3E573011EAD8878A65E5329B23")
+foreach(engine_avatar IN LISTS engine_avatar_downloads)
+    string(REPLACE "|" ";" engine_avatar "${engine_avatar}")
+    list(GET engine_avatar 0 engine_avatar_name)
+    list(GET engine_avatar 1 engine_avatar_url)
+    list(GET engine_avatar 2 engine_avatar_sha256)
+    set(engine_avatar_file "${ENGINE_AVATAR_DIR}/${engine_avatar_name}")
+    if(NOT EXISTS "${engine_avatar_file}")
+        file(DOWNLOAD "${engine_avatar_url}" "${engine_avatar_file}"
+            EXPECTED_HASH SHA256=${engine_avatar_sha256} STATUS engine_avatar_download)
+        list(GET engine_avatar_download 0 engine_avatar_download_code)
+        if(NOT engine_avatar_download_code EQUAL 0)
+            file(REMOVE "${engine_avatar_file}")
+            message(WARNING "Could not download the avatar ${engine_avatar_name}: ${engine_avatar_download}")
+        endif()
+    endif()
+endforeach()
 add_library(engine_character STATIC src/character_model.cpp src/character_animation.cpp)
 target_include_directories(engine_character PUBLIC src)
 target_link_libraries(engine_character PRIVATE nlohmann_json::nlohmann_json)
@@ -75,7 +97,7 @@ if(ENGINE_VULKAN_VIEW)
     set(engine_shader_dir "${CMAKE_CURRENT_BINARY_DIR}/engine_shaders")
     file(MAKE_DIRECTORY "${engine_shader_dir}")
     foreach(name IN ITEMS engine_scene.vert engine_scene.frag character.vert character.frag
-                          character_outline.vert character_outline.frag)
+                          character_outline.vert character_outline.frag dust.frag fullscreen.vert motion_blur.frag)
         set(source "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/${name}")
         set(shader "${engine_shader_dir}/${name}.spv")
         add_custom_command(OUTPUT "${shader}" COMMAND "${ENGINE_GLSLC}" "${source}" -o "${shader}"
@@ -87,7 +109,7 @@ if(ENGINE_VULKAN_VIEW)
     target_sources(CombustionEngineModel PRIVATE src/vulkan_engine_view.cpp src/engine_scene.cpp)
     target_link_libraries(CombustionEngineModel PRIVATE Vulkan::Vulkan glfw raylib engine_character)
     target_compile_definitions(CombustionEngineModel PRIVATE ENGINE_VULKAN_VIEW
-        ENGINE_CHARACTER_MODEL="${ENGINE_CHARACTER_MODEL}"
+        ENGINE_CHARACTER_MODEL="${ENGINE_CHARACTER_MODEL}" ENGINE_AVATAR_DIR="${ENGINE_AVATAR_DIR}"
         ENGINE_SHADER_DIR="${engine_shader_dir}" $<$<BOOL:${ENGINE_VIEW_POLL_GLFW}>:ENGINE_VIEW_POLL_GLFW>)
 endif()
 

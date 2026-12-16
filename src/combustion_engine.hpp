@@ -168,6 +168,7 @@ public:
         state.time_s = simulatedTime_s;
         state.block = engineBlock->getPose();
         state.propellerAngle_rad = driveshaft->getAngle_rad();
+        state.propellerSpeed_rad_s = driveshaft->getSpeed_rad_s();
         state.crankshaftAngle_rad = crankshaft ? crankshaft->getAngle_rad() : T(0);
         if (const auto* propeller = driveshaft->getPropeller()) {
             const auto& parameters = propeller->getParameters();
@@ -1264,8 +1265,9 @@ namespace TwoStrokePipe {
     inline constexpr std::size_t exhaust = 0;
     inline constexpr std::size_t cylinder = 1;
     inline constexpr std::size_t crankcase = 2;
-    inline constexpr std::size_t intake = 3;
+    inline constexpr std::size_t intake = 3;          // fuel injector, or the manifold behind the carburettor
     inline constexpr std::size_t atmosphere = 4;
+    inline constexpr std::size_t airInlet = 5;        // only with a carburettor
 }
 
 // Gas connection indices of the engine built by createTwoStrokeEngine.
@@ -1274,6 +1276,7 @@ namespace TwoStrokeConnection {
     inline constexpr std::size_t transferPort = 1;
     inline constexpr std::size_t intakeValve = 2;
     inline constexpr std::size_t tailpipe = 3;
+    inline constexpr std::size_t throttle = 4;        // only with a carburettor: air inlet -> intake
 }
 
 // Default geometry: a 50 cc, crankcase-scavenged single-cylinder engine with uniflow scavenging. Valve timings
@@ -1321,7 +1324,37 @@ struct TwoStrokeEngineParameters {
     T initialSpeed_rad_s = T(0);                // starter speed, ~2900 rpm
     T pistonMass_kg = T(0.06);
     EngineBlockParameters<T> block{T(4), {T(0.025), T(0.04), T(0.04)}};
+    // Optional parts, all off by default: the bare engine breathes from a fuel injector that always holds
+    // fresh premixed charge and drives a geared output shaft.
+    std::optional<InjectionSystemParameters<T>> carburettor;   // a slide carburettor feeding the intake manifold
+    T intakeManifoldVolume_m3 = T(0.0001);
+    T throttle = T(1);
+    T mixture = T(0.8);
+    std::optional<PropellerParameters<T>> propeller;           // driven through the transmission, clutch engaged
+    T propellerHubX_m = T(0.12);
+    std::optional<StarterMotorParameters<T>> starter;          // an electric starter on the crankshaft
 };
+
+/*
+    Test-stand fit of the 50 cc single: a model-aircraft slide carburettor with a small fuel tank, a direct
+    drive two-blade 22 x 9 inch wooden propeller and a small electric starter.
+*/
+template<class T>
+TwoStrokeEngineParameters<T> twoStrokePropellerEngineParameters() {
+    TwoStrokeEngineParameters<T> p;
+    // The jet to venturi ratio of the V8 carburettor, so the full-rich air-fuel ratio is about 11.5 as well.
+    p.carburettor = InjectionSystemParameters<T>{
+        .tankCapacity_kg = T(3), .initialTankFuel_kg = T(2.5), .pumpMaxFlowRate_kg_s = T(0.002),
+        .floatBowlCapacity_kg = T(0.02), .throttleBoreDiameter_m = T(0.016), .venturiDiameter_m = T(0.012),
+        .mainJetDiameter_m = T(0.00083)};
+    p.propeller = PropellerParameters<T>{.diameter_m = T(0.56), .bladeCount = 2, .pitchToDiameter = T(0.41)};
+    p.transmissionGearRatio = T(1);
+    p.driveshaftInertia_kgm2 = T(0.006);           // ~0.15 kg wooden blades
+    p.driveshaftFrictionCoefficient_Nms = T(0);
+    // Compression peaks near 20 N m on the crank, so the starter is a strong hobby starter.
+    p.starter = StarterMotorParameters<T>{.stallTorque_Nm = T(20), .noLoadSpeed_rpm = T(1500)};
+    return p;
+}
 
 /*
     Cycle: as the piston rises it compresses the charge above it while the crankcase volume grows and
@@ -1347,8 +1380,18 @@ CombustionEngine<T> createTwoStrokeEngine(const TwoStrokeEngineParameters<T>& pa
     engine.addPipeComponent(PipeFactory::createCylinder<T>(clearanceVolume_m3 + sweptVolume_m3,
                                                            p.cylinderWallTemperature_Kelvin));
     engine.addPipeComponent(PipeFactory::createCylinder<T>(crankcaseClearanceVolume_m3));
-    engine.addPipeComponent(PipeFactory::createFuelInjector<T>());
+    const T roomTemperature_Kelvin = T(Constants::roomTemperature_Kelvin);
+    if (p.carburettor) {
+        engine.addPipeComponent(PipeComponent<T>(
+            FuelComposition<T>::createEnvironmentAir(roomTemperature_Kelvin, p.intakeManifoldVolume_m3),
+            roomTemperature_Kelvin, p.intakeManifoldVolume_m3));
+    } else {
+        engine.addPipeComponent(PipeFactory::createFuelInjector<T>());
+    }
     engine.addPipeComponent(PipeFactory::createRoom<T>());
+    if (p.carburettor) {
+        engine.addPipeComponent(PipeFactory::createAirInlet<T>());
+    }
     engine.getPipeComponent(TwoStrokePipe::exhaust).setWallThermalProperties(
         p.exhaustWallHeatCapacity_J_K, p.exhaustCoolingConductance_W_K, p.ambientTemperature_Kelvin);
     engine.getPipeComponent(TwoStrokePipe::cylinder).setWallThermalProperties(
@@ -1361,6 +1404,25 @@ CombustionEngine<T> createTwoStrokeEngine(const TwoStrokeEngineParameters<T>& pa
     auto& transferPort = engine.connecttPipeComponents(TwoStrokePipe::crankcase, TwoStrokePipe::cylinder, T(0));
     engine.connecttPipeComponents(TwoStrokePipe::intake, TwoStrokePipe::crankcase, T(0));
     engine.connecttPipeComponents(TwoStrokePipe::exhaust, TwoStrokePipe::atmosphere, p.tailpipeArea_m2);
+    if (p.carburettor) {
+        const T throttleBoreArea_m2 = std::numbers::pi_v<T> * p.carburettor->throttleBoreDiameter_m
+                                      * p.carburettor->throttleBoreDiameter_m / T(4);
+        engine.connecttPipeComponents(TwoStrokePipe::airInlet, TwoStrokePipe::intake, throttleBoreArea_m2,
+                                      p.carburettor->throttleDischargeCoefficient);
+        auto& carburettor = engine.configureInjectionSystem(TwoStrokeConnection::throttle, *p.carburettor);
+        carburettor.setThrottle(p.throttle);
+        carburettor.setMixture(p.mixture);
+        const T fuelMassFraction = engine.getMixtureFuelMassFraction();
+        engine.getPipeComponent(TwoStrokePipe::intake).setComposition(PipeFactory::createPremixedCharge(
+            roomTemperature_Kelvin, p.intakeManifoldVolume_m3, PipeFactory::ambientPressure_kPa<T>(),
+            fuelMassFraction, p.carburettor->octaneRating));
+        for (const std::size_t pipe : {TwoStrokePipe::cylinder, TwoStrokePipe::crankcase}) {
+            auto& volume = engine.getPipeComponent(pipe);
+            volume.setComposition(PipeFactory::createPremixedCharge(
+                T(Constants::engineInitialTemperature_Kelvin), volume.getVolume_m3(),
+                PipeFactory::ambientPressure_kPa<T>(), fuelMassFraction, p.carburettor->octaneRating));
+        }
+    }
 
     auto& crankshaft = engine.addCrankshaft(p.flywheelInertia_kgm2, p.frictionCoefficient_Nms);
     engine.addEngineBlock(p.block);
@@ -1380,7 +1442,16 @@ CombustionEngine<T> createTwoStrokeEngine(const TwoStrokeEngineParameters<T>& pa
     auto& magneto = engine.addMagneto(ignitionAngle_rad, p.sparkDuration_rad, p.magnetoMaxVoltage_V,
                                       p.magnetoCornerSpeed_rad_s, p.magnetoPeakDragTorque_Nm);
     engine.addSparkplug(TwoStrokePipe::cylinder, ignitionAngle_rad, p.sparkDuration_rad, &magneto);
-    engine.addDriveshaft(p.driveshaftInertia_kgm2, p.driveshaftFrictionCoefficient_Nms, p.transmissionGearRatio);
+    auto& driveshaft = engine.addDriveshaft(p.driveshaftInertia_kgm2, p.driveshaftFrictionCoefficient_Nms,
+                                            p.transmissionGearRatio);
+    if (p.propeller) {
+        driveshaft.setPropeller(*p.propeller);
+        driveshaft.getPropeller()->setHubPosition_m(p.propellerHubX_m);
+        engine.setClutchEngaged(true);
+    }
+    if (p.starter) {
+        engine.configureStarter(*p.starter);
+    }
     return engine;
 }
 
@@ -1389,13 +1460,14 @@ CombustionEngine<T> createTwoStrokeEngine(const TwoStrokeEngineParameters<T>& pa
 namespace V12Pipe {
     inline constexpr std::size_t exhaustBankA = 0;
     inline constexpr std::size_t exhaustBankB = 1;
-    inline constexpr std::size_t intake = 2;
+    inline constexpr std::size_t intake = 2;          // intake manifold behind the throttle
     inline constexpr std::size_t atmosphere = 3;
     inline constexpr std::size_t cylinderCount = 12;
     constexpr std::size_t cylinder(std::size_t cylinderIndex) { return 4 + cylinderIndex; }
     constexpr std::size_t exhaust(std::size_t cylinderIndex) {
         return cylinderIndex < cylinderCount / 2 ? exhaustBankA : exhaustBankB;
     }
+    inline constexpr std::size_t airInlet = cylinder(cylinderCount);   // air scoop ahead of the carburettor
 }
 
 // Gas connection indices of the engine built by createV12AircraftEngine.
@@ -1404,6 +1476,8 @@ namespace V12Connection {
     inline constexpr std::size_t tailpipeBankB = 1;
     constexpr std::size_t intakeValve(std::size_t cylinderIndex) { return 2 + 2 * cylinderIndex; }
     constexpr std::size_t exhaustValve(std::size_t cylinderIndex) { return 3 + 2 * cylinderIndex; }
+    // Twin-choke updraught carburettor venturi and throttle: air inlet -> intake manifold
+    inline constexpr std::size_t throttle = intakeValve(V12Pipe::cylinderCount);
 }
 
 /*
@@ -1461,6 +1535,15 @@ struct V12AircraftEngineParameters {
     T exhaustValveMaxLift_m = T(0.011) * std::numbers::sqrt2_v<T>;
     T exhaustValveOpening_rad = T(120) * degree;  // 60 degrees before bottom dead centre
     T exhaustValveDuration_rad = T(265) * degree; // closes 25 degrees after top dead centre
+    T intakeManifoldVolume_m3 = T(0.012);
+    // Fuel tanks, pump and the twin-choke carburettor, scaled from the V8 by the swept volume: the jet to
+    // venturi ratio matches, so the full-rich air-fuel ratio is about 11.5 as well.
+    InjectionSystemParameters<T> carburettor{
+        .tankCapacity_kg = T(300), .initialTankFuel_kg = T(280), .pumpMaxFlowRate_kg_s = T(0.15),
+        .floatBowlCapacity_kg = T(0.6), .throttleBoreDiameter_m = T(0.11), .venturiDiameter_m = T(0.082),
+        .mainJetDiameter_m = T(0.00565)};
+    T throttle = T(1);                            // initial position, 1 is wide open
+    T mixture = T(0.8);                           // initial setting: air-fuel ratio about 14.4
     T exhaustManifoldVolume_m3 = T(0.004);        // per bank
     T exhaustOutletArea_m2 = T(0.012);            // ejector stubs of one bank
     T cylinderWallTemperature_Kelvin = T(360);    // initial temperature of the liquid-cooled cylinder walls
@@ -1551,7 +1634,11 @@ CombustionEngine<T> createV12AircraftEngine(const V12AircraftEngineParameters<T>
         manifold.setWallThermalProperties(p.exhaustWallHeatCapacity_J_K, p.exhaustCoolingConductance_W_K,
                                           p.ambientTemperature_Kelvin);
     }
-    engine.addPipeComponent(PipeFactory::createFuelInjector<T>());
+    const T roomTemperature_Kelvin = T(Constants::roomTemperature_Kelvin);
+    // The manifold starts with the charge the carburettor meters; it is refilled once the jet is configured.
+    engine.addPipeComponent(PipeComponent<T>(
+        FuelComposition<T>::createEnvironmentAir(roomTemperature_Kelvin, p.intakeManifoldVolume_m3),
+        roomTemperature_Kelvin, p.intakeManifoldVolume_m3));
     engine.addPipeComponent(PipeFactory::createRoom<T>());
     for (std::size_t i = 0; i < V12Pipe::cylinderCount; ++i) {
         auto& chamber = engine.getPipeComponent(engine.addPipeComponent(
@@ -1559,6 +1646,7 @@ CombustionEngine<T> createV12AircraftEngine(const V12AircraftEngineParameters<T>
         chamber.setWallThermalProperties(p.cylinderWallHeatCapacity_J_K, p.coolantConductance_W_K,
                                          p.coolantSystem.initialTemperature_K);
     }
+    engine.addPipeComponent(PipeFactory::createAirInlet<T>());
 
     engine.connecttPipeComponents(V12Pipe::exhaustBankA, V12Pipe::atmosphere, p.exhaustOutletArea_m2);
     engine.connecttPipeComponents(V12Pipe::exhaustBankB, V12Pipe::atmosphere, p.exhaustOutletArea_m2);
@@ -1566,6 +1654,17 @@ CombustionEngine<T> createV12AircraftEngine(const V12AircraftEngineParameters<T>
         engine.connecttPipeComponents(V12Pipe::intake, V12Pipe::cylinder(i), T(0));
         engine.connecttPipeComponents(V12Pipe::cylinder(i), V12Pipe::exhaust(i), T(0));
     }
+    const T throttleBoreArea_m2 = std::numbers::pi_v<T> * p.carburettor.throttleBoreDiameter_m
+                                  * p.carburettor.throttleBoreDiameter_m / T(4);
+    engine.connecttPipeComponents(V12Pipe::airInlet, V12Pipe::intake, throttleBoreArea_m2,
+                                  p.carburettor.throttleDischargeCoefficient);
+    auto& carburettor = engine.configureInjectionSystem(V12Connection::throttle, p.carburettor);
+    carburettor.setThrottle(p.throttle);
+    carburettor.setMixture(p.mixture);
+    const T fuelMassFraction = engine.getMixtureFuelMassFraction();
+    engine.getPipeComponent(V12Pipe::intake).setComposition(PipeFactory::createPremixedCharge(
+        roomTemperature_Kelvin, p.intakeManifoldVolume_m3, PipeFactory::ambientPressure_kPa<T>(), fuelMassFraction,
+        p.carburettor.octaneRating));
 
     auto& crankshaft = engine.addCrankshaft(p.crankshaftInertia_kgm2, p.frictionCoefficient_Nms);
     engine.addEngineBlock(p.block);
@@ -1585,7 +1684,8 @@ CombustionEngine<T> createV12AircraftEngine(const V12AircraftEngineParameters<T>
         // Refill the chamber at its starting piston position, so every cylinder starts at ambient pressure.
         auto& chamber = engine.getPipeComponent(V12Pipe::cylinder(i));
         chamber.setComposition(PipeFactory::createPremixedCharge(
-            T(Constants::engineInitialTemperature_Kelvin), chamber.getVolume_m3(), PipeFactory::ambientPressure_kPa<T>()));
+            T(Constants::engineInitialTemperature_Kelvin), chamber.getVolume_m3(), PipeFactory::ambientPressure_kPa<T>(),
+            fuelMassFraction));
 
         engine.addValve(V12Connection::intakeValve(i), p.intakeValveDiameter_m, p.intakeValveMaxLift_m,
                         p.intakeValveOpening_rad, p.intakeValveDuration_rad, -firingAngle_rad, T(0.5));

@@ -1960,6 +1960,48 @@ void cfdActuatorDiscDrivesMomentumTheorySlipstream() {
     require(std::abs(ahead[0]) < 0.5f * momentum, "Air outside the disc must stay slower than the slipstream");
 }
 
+// Fresh, still air surrounds the domain: under a steady thrust the slipstream settles instead of re-ingesting
+// its own momentum through the open faces.
+void cfdOpenBoundariesDrawInStillAir() {
+    auto settings = smallTestStandAirflow(20000);
+    CFD_simulation airflow(settings);
+    constexpr float thrust_N = 1500;
+    const float area = std::numbers::pi_v<float> * (1.05f * 1.05f - 0.1575f * 0.1575f);
+    const float momentum = std::sqrt(thrust_N / (2 * 1.225f * area));
+    const auto meanDiscInflow = [&] {
+        PropellerAirflowCoupling::DiscFlow flow;
+        std::uint64_t version = 0;
+        airflow.getCoupling()->readFlow(flow, version);
+        float mean = 0;
+        for (const float axial : flow.axial_m_s) {
+            mean += axial / float(flow.axial_m_s.size());
+        }
+        return mean;
+    };
+    double time_s = 0;
+    float settled = 0;
+    for (int step = 1; step <= 600; ++step) {
+        time_s += 0.02;
+        airflow.step(uniformDiscLoads(time_s, thrust_N), 0.02f);
+        if (step == 300) {
+            settled = meanDiscInflow();
+        }
+    }
+    const float late = meanDiscInflow();
+    require(late < -0.5f * momentum && late > -1.6f * momentum && std::abs(late - settled) < 0.15f * momentum,
+            "A steady disc load must settle at the momentum theory inflow");
+    // Air entering through the upstream and side faces comes in from rest.
+    const auto field = airflow.getField();
+    float fastestInflow = 0;
+    const float x = settings.domainMax_m[0] - 0.5f * field->cell_m;
+    for (float y = -1.5f; y <= 1.5f; y += 0.25f) {
+        for (float z = -1.0f; z <= 1.5f; z += 0.25f) {
+            fastestInflow = std::max(fastestInflow, std::abs(field->sampleVelocity({x, y, z})[0]));
+        }
+    }
+    require(fastestInflow < 0.4f * momentum, "The upstream boundary must draw in still ambient air");
+}
+
 void bladeElementPropellerCouplesWithCFD() {
     CFD_simulation airflow(smallTestStandAirflow(20000));
     Propeller<float> propeller(V8AircraftEngineParameters<float>{}.propeller);
@@ -2334,15 +2376,17 @@ void characterIdlesOnTheGroundAndBracesInTheWind() {
     if (!model) {
         return;
     }
-    character::Rig calmRig(*model), windyRig(*model);
-    character::EngineerAnimator calm(calmRig), windy(windyRig);
+    character::Rig calmRig(*model), windyRig(*model), breezyRig(*model);
+    character::EngineerAnimator calm(calmRig), windy(windyRig), breezy(breezyRig);
     const auto still = [](const character::Vec3&) { return character::Vec3{}; };
-    const auto gale = [](const character::Vec3&) { return character::Vec3{0, 0, -16}; };  // from her front
+    const auto gale = [](const character::Vec3&) { return character::Vec3{0, 0, -24}; };  // from her front
+    const auto breeze = [](const character::Vec3&) { return character::Vec3{0, 0, -11}; };
     const float restFoot = calmRig.restWorld(model->bone("leftFoot")).translation.y;
     std::vector<character::Rig::SkinnedVertex> skinned;
     for (int frame = 0; frame < 240; ++frame) {
         calm.update(1.0f / 60, still);
         windy.update(1.0f / 60, gale);
+        breezy.update(1.0f / 60, breeze);
         const float lowestFoot = std::min(calmRig.position("leftFoot").y, calmRig.position("rightFoot").y);
         require(std::abs(lowestFoot - restFoot) < 0.01f, "The idle animation must keep a foot on the ground");
         require(calmRig.position("leftHand").y < 1.05f && calmRig.position("rightHand").y < 1.05f,
@@ -2355,8 +2399,14 @@ void characterIdlesOnTheGroundAndBracesInTheWind() {
     }
     require(lowestVertex > -0.03f, "The idle pose must not sink through the deck");
     require(calm.brace() < 0.02f && windy.brace() > 0.9f, "The gale, and only the gale, must make her brace");
+    require(breezy.brace() > 0.5f && breezy.reach() < 0.02f && windy.reach() > 0.9f,
+            "She must lean into a stiff breeze but raise her hands only in the gale");
     require(windyRig.position("rightHand").y > windyRig.position("upperChest").y,
             "Braced, her right hand must hold her hair");
+    if (model->bone("leftMiddleProximal") >= 0) {
+        require(windyRig.position("leftMiddleProximal").y < windyRig.position("leftHand").y - 0.02f,
+                "Holding her skirt down, her left fingers must point down along her thigh");
+    }
     require(windyRig.position("head").z > calmRig.position("head").z + 0.02f, "Braced, she must lean into the wind");
 
     // The long hair streams downstream and loads the air.
@@ -2474,7 +2524,7 @@ int main() {
         v8AircraftEngineFiresInOrder, engineWorkThreadRunsInRealTimeAndStopsSafely,
         throttleAndMixtureControlTheV8Intake, injectedLiquidFuelJoinsTheCharge, starterCranksOnlyAtCrankingSpeed,
         oilAndCoolantCarryTheFrictionHeat,
-        cfdActuatorDiscDrivesMomentumTheorySlipstream, bladeElementPropellerCouplesWithCFD, propellerThrustPullsTheEngineBlockForward, cfdThreadFollowsTheEngineTime,
+        cfdActuatorDiscDrivesMomentumTheorySlipstream, cfdOpenBoundariesDrawInStillAir, bladeElementPropellerCouplesWithCFD, propellerThrustPullsTheEngineBlockForward, cfdThreadFollowsTheEngineTime,
         engineerSkirtAndHairBlowInTheSlipstream, characterRestPoseSkinsToTheBindPose,
         avatarOwnSkirtIsBlownGentlyByTheWind, airflowSampleOnABodyReadsTheAirAroundIt,
         characterIdlesOnTheGroundAndBracesInTheWind, characterOwnClothIsBlownGentlyByTheWind, characterGarmentsRuffleWithoutClipping,

@@ -1014,6 +1014,10 @@ namespace character {
         const float target = smoothstep(5, 14, speed);
         const float response = float(-std::expm1(-dt / (target > braced ? 0.35f : 1.5f)));
         braced += (target - braced) * response;
+        // Her hands only come up in a real gale, well after she has started leaning into the wind.
+        const float reachTarget = smoothstep(13, 21, speed);
+        const float reachResponse = float(-std::expm1(-dt / (reachTarget > reaching ? 0.35f : 1.5f)));
+        reaching += (reachTarget - reaching) * reachResponse;
 
         const Pose idle = idlePose();
         const Pose brace = bracePose(windDirection);
@@ -1030,7 +1034,7 @@ namespace character {
         rig.setHipsOffset(lerp(idle.hips, brace.hips, braced));
         ground();
 
-        if (braced > 0.01f) {
+        if (reaching > 0.01f) {
             // Two-bone reaches: her right hand holds her hair at the side of her head, her left presses the
             // front of her skirt down.
             const Quat headRotation = rig.normalizedWorld("head");
@@ -1068,10 +1072,34 @@ namespace character {
                 const Quat lowerWorld = normalize(
                     fromTo(upperWorld * normalize(restHand - restLower), normalize(handAt - elbow)) * upperWorld);
                 const Quat parent = rig.normalizedWorld(side + "Shoulder");
-                rig.setRotation(side + "UpperArm", slerp(reach.idleUpper, normalize(parent.conjugate() * upperWorld), braced));
-                rig.setRotation(side + "LowerArm", slerp(reach.idleLower, normalize(upperWorld.conjugate() * lowerWorld), braced));
+                rig.setRotation(side + "UpperArm", slerp(reach.idleUpper, normalize(parent.conjugate() * upperWorld), reaching));
+                rig.setRotation(side + "LowerArm", slerp(reach.idleLower, normalize(upperWorld.conjugate() * lowerWorld), reaching));
             }
             rig.solve();
+            // The left palm lies flat on the front of her skirt, facing her lap, fingers down along the thigh.
+            // In the VRM T-pose the palms face down and the fingers point out along the arm.
+            const int leftHand = rig.model().bone("leftHand"), leftLower = rig.model().bone("leftLowerArm");
+            if (leftHand >= 0 && leftLower >= 0) {
+                const int finger = rig.model().bone("leftMiddleProximal");
+                const Vec3 restHand = rig.restWorld(leftHand).translation;
+                const Vec3 restFingers = normalize(
+                    (finger >= 0 ? rig.restWorld(finger).translation : restHand * 2 - rig.restWorld(leftLower).translation)
+                    - restHand, {1, 0, 0});
+                const Vec3 restPalm = normalize(Vec3{0, -1, 0} - restFingers * dot(Vec3{0, -1, 0}, restFingers));
+                const Quat hipsRotation = rig.normalizedWorld("hips");
+                const Vec3 fingers = normalize(hipsRotation * Vec3{-0.30f, -1, 0.12f});
+                Vec3 palm = hipsRotation * Vec3{-0.15f, 0.25f, -1};
+                palm = normalize(palm - fingers * dot(palm, fingers));
+                const Quat aim = fromTo(restFingers, fingers);
+                const Vec3 turned = aim * restPalm;
+                const float roll = std::atan2(dot(cross(turned, palm), fingers), dot(turned, palm));
+                const Quat handWorld = normalize(axisAngle(fingers, roll) * aim);
+                const auto idleHand = idle.bones.find("leftHand");
+                const Quat idleLocal = idleHand == idle.bones.end() ? Quat{} : idleHand->second;
+                rig.setRotation("leftHand", slerp(idleLocal, normalize(rig.normalizedWorld("leftLowerArm").conjugate()
+                                                                       * handWorld), reaching));
+                rig.solve();
+            }
         }
 
         // Expressions: a soft smile and blinks when idle, narrowed eyes and gritted teeth in the gale.

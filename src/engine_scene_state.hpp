@@ -20,6 +20,7 @@ struct EngineSceneState {
     EngineBlockPose<T> block;
     T crankshaftAngle_rad{};
     T propellerAngle_rad{};
+    T propellerSpeed_rad_s{};               // for the view's motion blur between frames
     T propellerDiameter_m{}; // zero without a propeller
     unsigned propellerBladeCount = 3;
     T propellerPitchToDiameter = T(0.8);    // design pitch of the blade twist

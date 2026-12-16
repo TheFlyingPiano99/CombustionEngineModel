@@ -232,8 +232,8 @@ namespace {
                        major ? 2.5f : 1.2f, cream);
             if (major) {
                 const Vector2 position = onCircle(center, radius * 0.63f, a);
-                drawText(format("%.0f", value / dial.labelDivisor), position.x, position.y - labelSize / 2, labelSize,
-                         cream, Align::center);
+                drawText(format(dial.majorStep / dial.labelDivisor < 1 ? "%.1f" : "%.0f", value / dial.labelDivisor),
+                         position.x, position.y - labelSize / 2, labelSize, cream, Align::center);
             }
         }
     }
@@ -272,10 +272,11 @@ namespace {
         drawGlass(center, radius);
     }
 
-    void drawTachometer(Vector2 center, float radius, float crankRpm, float propRpm, float crankNeedle,
-                        float propNeedleValue) {
-        const Dial dial{.minimum = 0, .maximum = 2500, .majorStep = 500, .minorDivisions = 5, .labelDivisor = 100,
-                        .greenFrom = 900, .greenTo = 1700, .redFrom = 2000};
+    void drawTachometer(Vector2 center, float radius, const EngineGaugeRanges& ranges, float crankRpm, float propRpm,
+                        float crankNeedle, float propNeedleValue) {
+        const Dial dial{.minimum = 0, .maximum = ranges.tachometerMaximum_rpm, .majorStep = ranges.tachometerStep_rpm,
+                        .minorDivisions = 5, .labelDivisor = 100, .greenFrom = ranges.tachometerGreenFrom_rpm,
+                        .greenTo = ranges.tachometerGreenTo_rpm, .redFrom = ranges.tachometerRedFrom_rpm};
         drawBezel(center, radius);
         drawDial(center, radius, dial, 20);
         drawText("R.P.M. x100", center.x, center.y - radius * 0.36f, 10, cream, Align::center);
@@ -385,7 +386,7 @@ namespace {
 
     // CRT strip chart of the last historyWindow_s; the vertical range grows to fit the data.
     void drawChart(Rectangle area, const char* title, double now_s, float minimum, float defaultMaximum,
-                   std::initializer_list<const Series*> series) {
+                   const std::vector<const Series*>& series) {
         const Rectangle screen = drawCrtBezel(area);
         const Rectangle plot{screen.x + 42, screen.y + 24, screen.width - 52, screen.height - 32};
         float peak = defaultMaximum;
@@ -400,16 +401,30 @@ namespace {
 
         drawText(title, screen.x + 8, screen.y + 5, 10, phosphor);
         float labelX = screen.x + 18 + textWidth(title, 10);
+        // The legend tightens its spacing in narrow windows and leaves out entries that still do not fit.
+        float legendWidth = 0;
         for (const auto* s : series) {
+            legendWidth += 14 + textWidth(s->label, 10);
+        }
+        const float legendRight = screen.x + screen.width - 8;
+        const float spacing = series.size() < 2
+                                  ? 0
+                                  : std::clamp((legendRight - labelX - legendWidth) / float(series.size() - 1), 8.0f,
+                                               14.0f);
+        for (const auto* s : series) {
+            if (labelX + 14 + textWidth(s->label, 10) > legendRight) {
+                break;
+            }
             DrawRectangleRec({labelX, screen.y + 9, 10, 2}, s->color);
             drawText(s->label, labelX + 14, screen.y + 5, 10, s->color);
-            labelX += textWidth(s->label, 10) + 28;
+            labelX += 14 + textWidth(s->label, 10) + spacing;
         }
         for (int line = 0; line <= 4; ++line) {
             const float y = plot.y + plot.height * float(line) / 4;
+            const float value = maximum - (maximum - minimum) * float(line) / 4;
             drawDashedLine({plot.x, y}, {plot.x + plot.width, y}, crtGrid);
-            drawText(format("%.4g", std::round(maximum - (maximum - minimum) * float(line) / 4)), plot.x - 6, y - 5, 10,
-                     dimPhosphor, Align::right);
+            drawText(maximum - minimum >= 20 ? format("%.4g", std::round(value)) : format("%.3g", value), plot.x - 6,
+                     y - 5, 10, dimPhosphor, Align::right);
         }
         const double start_s = now_s - historyWindow_s;
         for (double t = std::ceil(start_s / 5) * 5; t <= now_s; t += 5) {
@@ -524,8 +539,8 @@ namespace {
 
     // ---- Header and footer ----
 
-    // Mechanical drum counter: the last (tenths) drum is painted the other way round.
-    void drawCounter(float right, float centerY, double time_s) {
+    // Mechanical drum counter: the last (tenths) drum is painted the other way round. Returns its left edge.
+    float drawCounter(float right, float centerY, double time_s) {
         constexpr int drums = 7;
         constexpr float cellWidth = 16;
         constexpr float cellHeight = 24;
@@ -548,12 +563,20 @@ namespace {
                                    Fade(BLACK, 0), Fade(BLACK, 0.55f));
         }
         drawEngraved("SIM TIME", x - 10, centerY - 5, 10, dimCream, Align::right);
+        return x - 10 - textWidth("SIM TIME", 10);
     }
 
-    // Text at size 20 when it fits, otherwise at the native size 10.
+    // Text at size 20 when it fits, otherwise at the native size 10, cut short with '~' if even that is too wide.
     void drawFitted(const char* text, float x, float y, float maximumWidth, Color color, Align align) {
         const float size = textWidth(text, 20) <= maximumWidth ? 20.0f : 10.0f;
-        drawText(text, x, y - size / 2, size, color, align);
+        std::string fitted = text;
+        if (textWidth(text, size) > maximumWidth) {
+            while (fitted.size() > 1 && textWidth((fitted + "~").c_str(), size) > maximumWidth) {
+                fitted.pop_back();
+            }
+            fitted += '~';
+        }
+        drawText(fitted.c_str(), x, y - size / 2, size, color, align);
     }
 
     // ---- Layout, shared by drawing and mouse input ----
@@ -580,6 +603,11 @@ namespace {
         Vector2 lowFuelLamp;
         Vector2 tipVortexLamp;                 // propeller sound switches in the top right corner
         Vector2 propwashLamp;
+        Rectangle nameplate;                   // engine name plate with the engine selector arrows
+        Rectangle previousEngineButton;
+        Rectangle nextEngineButton;
+        Rectangle avatarPlate;                 // engineer avatar selector next to the name plate
+        Rectangle nextAvatarButton;
     };
 
     Layout computeLayout(std::size_t magnetoCount) {
@@ -630,7 +658,35 @@ namespace {
         layout.lowFuelLamp = {tach.x + 22, tach.y + 22};
         layout.tipVortexLamp = {tach.x + tach.width - 22, tach.y + 22};
         layout.propwashLamp = {tach.x + tach.width - 22, tach.y + 46};
+
+        const Rectangle& header = layout.header;
+        layout.nameplate = {header.x + 20, header.y + 6, 340, header.height - 12};
+        const float plateMiddle = layout.nameplate.y + layout.nameplate.height / 2;
+        layout.previousEngineButton = {layout.nameplate.x + 16, plateMiddle - 8, 18, 16};
+        layout.nextEngineButton = {layout.nameplate.x + layout.nameplate.width - 34, plateMiddle - 8, 18, 16};
+        layout.avatarPlate = {layout.nameplate.x + layout.nameplate.width + 12, layout.nameplate.y, 250,
+                              layout.nameplate.height};
+        layout.nextAvatarButton = {layout.avatarPlate.x + layout.avatarPlate.width - 26, plateMiddle - 8, 18, 16};
         return layout;
+    }
+
+    // Brass push button with an engraved arrow pointing left or right; sinks while pressed.
+    void drawSideArrowButton(Rectangle area, bool right, bool pressed) {
+        DrawRectangleRec({area.x + 1, area.y + 2, area.width, area.height}, Fade(BLACK, 0.45f));
+        DrawRectangleRec(area, pressed ? brassDark : brassLight);
+        DrawRectangleLinesEx(area, 1, brassDark);
+        const float cx = area.x + area.width / 2;
+        const float cy = area.y + area.height / 2 + (pressed ? 1.0f : 0.0f);
+        // raylib fills counter-clockwise triangles only
+        if (right) {
+            DrawTriangle({cx + 4, cy}, {cx - 3, cy - 5}, {cx - 3, cy + 5}, engraving);
+        } else {
+            DrawTriangle({cx - 4, cy}, {cx + 3, cy + 5}, {cx + 3, cy - 5}, engraving);
+        }
+    }
+
+    bool isPressedOver(Rectangle area) {
+        return IsMouseButtonDown(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(GetMousePosition(), area);
     }
 
     // A propeller sound lamp with its label to the left; clicking anywhere on it switches the sound.
@@ -806,6 +862,10 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
     input.toggleClutch = IsKeyPressed(KEY_C);
     input.togglePause = IsKeyPressed(KEY_P) || IsKeyPressed(KEY_SPACE);
     input.reset = IsKeyPressed(KEY_R);
+    if (IsKeyPressed(KEY_E)) {
+        input.engineChange = fine ? -1 : 1;
+    }
+    input.nextAvatar = IsKeyPressed(KEY_A);
 
     // Mouse: drag the levers, click the switches and the mute lamp, hold the starter button.
     const Layout layout = computeLayout(magnetoCount);
@@ -818,8 +878,17 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
                     || CheckCollisionPointRec(mouse, layout.gearUpButton)
                     || CheckCollisionPointRec(mouse, layout.gearDownButton)
                     || CheckCollisionPointRec(mouse, soundLampHitArea(layout.tipVortexLamp))
-                    || CheckCollisionPointRec(mouse, soundLampHitArea(layout.propwashLamp));
+                    || CheckCollisionPointRec(mouse, soundLampHitArea(layout.propwashLamp))
+                    || CheckCollisionPointRec(mouse, layout.previousEngineButton)
+                    || CheckCollisionPointRec(mouse, layout.nextEngineButton)
+                    || CheckCollisionPointRec(mouse, layout.avatarPlate);
     if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        if (CheckCollisionPointRec(mouse, layout.previousEngineButton)) {
+            input.engineChange = -1;
+        } else if (CheckCollisionPointRec(mouse, layout.nextEngineButton)) {
+            input.engineChange = 1;
+        }
+        input.nextAvatar = input.nextAvatar || CheckCollisionPointRec(mouse, layout.avatarPlate);
         for (std::size_t lever = 0; lever < layout.leverSlots.size(); ++lever) {
             if (CheckCollisionPointRec(mouse, leverHitArea(layout.leverSlots[lever]))) {
                 draggedLever = int(lever);
@@ -908,28 +977,54 @@ void GUI::draw(const EngineDashboardData& data) {
     drawTiled(crackleTexture, {0, 0, width, height}, 0.08f);
     drawTiled(grainTexture, {0, 0, width, height}, 0.03f);
 
-    // Header: brass name plate, status, drum counter
+    // Header: brass name plate with the engine selector, avatar selector, status, drum counter
     {
         const Rectangle& header = layout.header;
         drawPlate(header);
-        const Rectangle nameplate{header.x + 20, header.y + 6, 300, header.height - 12};
+        const Rectangle& nameplate = layout.nameplate;
         DrawRectangleRec({nameplate.x + 2, nameplate.y + 3, nameplate.width, nameplate.height}, Fade(BLACK, 0.4f));
         DrawRectangleRec(nameplate, brass);
         DrawRectangleRec({nameplate.x, nameplate.y, nameplate.width, 2}, brassLight);
         DrawRectangleRec({nameplate.x, nameplate.y + nameplate.height - 2, nameplate.width, 2}, brassDark);
-        drawStamped("V8 AIRCRAFT ENGINE", nameplate.x + nameplate.width / 2, nameplate.y + nameplate.height / 2 - 10,
-                    20, Align::center);
+        const float nameWidth = layout.nextEngineButton.x - layout.previousEngineButton.x
+                                - layout.previousEngineButton.width - 8;
+        const float nameSize = textWidth(data.engineName.c_str(), 20) <= nameWidth ? 20.0f : 10.0f;
+        drawStamped(data.engineName.c_str(), nameplate.x + nameplate.width / 2,
+                    nameplate.y + nameplate.height / 2 - nameSize / 2, nameSize, Align::center);
         drawScrew({nameplate.x + 8, nameplate.y + nameplate.height / 2}, 3);
         drawScrew({nameplate.x + nameplate.width - 8, nameplate.y + nameplate.height / 2}, 3);
-        drawCounter(header.x + header.width - 20, header.y + header.height / 2, data.simulatedTime_s);
+        drawSideArrowButton(layout.previousEngineButton, false, isPressedOver(layout.previousEngineButton));
+        drawSideArrowButton(layout.nextEngineButton, true, isPressedOver(layout.nextEngineButton));
+        float messageLeft = nameplate.x + nameplate.width + 20;
+        if (!data.avatarName.empty()) {
+            const Rectangle& plate = layout.avatarPlate;
+            DrawRectangleRec({plate.x + 2, plate.y + 3, plate.width, plate.height}, Fade(BLACK, 0.4f));
+            DrawRectangleRec(plate, brassDark);
+            DrawRectangleRec({plate.x + 2, plate.y + 2, plate.width - 4, plate.height - 4}, {18, 18, 16, 255});
+            drawEngraved("AVATAR", plate.x + 10, plate.y + plate.height / 2 - 5, 10, dimCream);
+            const float nameLeft = plate.x + 62;
+            const float maximumWidth = layout.nextAvatarButton.x - 8 - nameLeft;
+            std::string name = data.avatarName;
+            while (name.size() > 1 && textWidth(name.c_str(), 10) > maximumWidth) {
+                name.pop_back();
+            }
+            if (name.size() < data.avatarName.size()) {
+                name.back() = '~';
+            }
+            drawText(name.c_str(), nameLeft, plate.y + plate.height / 2 - 5, 10, cream);
+            drawSideArrowButton(layout.nextAvatarButton, true, isPressedOver(layout.avatarPlate));
+            messageLeft = plate.x + plate.width + 20;
+        }
+        const float counterLeft = drawCounter(header.x + header.width - 20, header.y + header.height / 2,
+                                              data.simulatedTime_s);
 
         const char* message = data.status.c_str();
         if (data.status.empty() && data.skippedRealTime_s > 0.05) {
             message = format("SLOWER THAN REAL TIME: %.1f S SKIPPED", data.skippedRealTime_s);
         }
         if (message[0] != 0) {
-            const float left = nameplate.x + nameplate.width + 20;
-            const float right = header.x + header.width - 20 - 7 * 16 - 100;
+            const float left = messageLeft;
+            const float right = counterLeft - 16;
             drawFitted(message, (left + right) / 2, header.y + header.height / 2, right - left, lampAmber,
                        Align::center);
         }
@@ -940,8 +1035,8 @@ void GUI::draw(const EngineDashboardData& data) {
         const Rectangle& plate = layout.tachPlate;
         drawPlate(plate);
         const float radius = std::min(plate.width, plate.height) / 2 - 22;
-        drawTachometer({plate.x + plate.width / 2, plate.y + plate.height / 2}, radius, data.crankshaftRPM,
-                       data.propellerRPM, needles[0], needles[1]);
+        drawTachometer({plate.x + plate.width / 2, plate.y + plate.height / 2}, radius, data.ranges,
+                       data.crankshaftRPM, data.propellerRPM, needles[0], needles[1]);
         drawGearSelector(layout, data.gearRatio);
         drawFuelGauge(layout, data.fuelReserve_kg, data.fuelCapacity_kg);
         drawPropellerSoundSwitches(layout, data.tipVortexSound, data.propwashSound);
@@ -993,11 +1088,14 @@ void GUI::draw(const EngineDashboardData& data) {
         drawGauge(center(0, 0), radius, "MANIFOLD", "KPA",
                   {.minimum = 0, .maximum = 120, .majorStep = 20, .minorDivisions = 2, .greenFrom = 50, .greenTo = 105},
                   needles[2], format("%.1f", data.manifoldPressure_kPa));
-        drawGauge(center(1, 0), radius, "POWER", "KW", {.minimum = 0, .maximum = 200, .majorStep = 50, .minorDivisions = 5},
+        drawGauge(center(1, 0), radius, "POWER", "KW",
+                  {.minimum = 0, .maximum = data.ranges.powerMaximum_kW, .majorStep = data.ranges.powerStep_kW,
+                   .minorDivisions = 5},
                   needles[3], format("%.1f", data.power_kW));
         drawGauge(center(0, 1), radius, "FUEL FLOW", "KG/H",
-                  {.minimum = 0, .maximum = 50, .majorStep = 10, .minorDivisions = 2}, needles[4],
-                  format("%.1f", data.fuelFlow_kg_h));
+                  {.minimum = 0, .maximum = data.ranges.fuelFlowMaximum_kg_h, .majorStep = data.ranges.fuelFlowStep_kg_h,
+                   .minorDivisions = 2},
+                  needles[4], format("%.1f", data.fuelFlow_kg_h));
         drawGauge(center(1, 1), radius, "AIR/FUEL", "RATIO",
                   {.minimum = 8, .maximum = 20, .majorStep = 2, .minorDivisions = 2, .greenFrom = 12, .greenTo = 16},
                   needles[5], data.airFuelRatio > 0 ? format("%.1f", data.airFuelRatio) : "CUT");
@@ -1009,19 +1107,35 @@ void GUI::draw(const EngineDashboardData& data) {
                   {.minimum = 200, .maximum = 700, .majorStep = 100, .minorDivisions = 4, .labelDivisor = 100,
                    .greenFrom = 300, .greenTo = 500, .redFrom = 550},
                   needles[7], format("%.0f K", data.cylinderHeadTemperature_K));
-        drawGauge(center(0, 3), radius, "OIL TEMP", "K x100",
-                  {.minimum = 200, .maximum = 500, .majorStep = 100, .minorDivisions = 4, .labelDivisor = 100,
-                   .greenFrom = 340, .greenTo = 390, .redFrom = 400},
-                  needles[8], format("%.0f K", data.oilTemperature_K));
-        {
+        // An engine without the system gets a blanking plate instead of the gauge.
+        const auto drawBlank = [&](Vector2 position, const char* first, const char* second) {
+            const Rectangle blank{position.x - radius * 0.8f, position.y - 18, radius * 1.6f, 36};
+            DrawRectangleRec({blank.x + 2, blank.y + 3, blank.width, blank.height}, Fade(BLACK, 0.4f));
+            DrawRectangleRec(blank, brassDark);
+            drawScrew({blank.x + 7, blank.y + blank.height / 2}, 2.5f);
+            drawScrew({blank.x + blank.width - 7, blank.y + blank.height / 2}, 2.5f);
+            drawEngraved(first, position.x, blank.y + 6, 10, cream, Align::center);
+            drawEngraved(second, position.x, blank.y + 20, 10, dimCream, Align::center);
+        };
+        if (data.hasLubricationSystem) {
+            drawGauge(center(0, 3), radius, "OIL TEMP", "K x100",
+                      {.minimum = 200, .maximum = 500, .majorStep = 100, .minorDivisions = 4, .labelDivisor = 100,
+                       .greenFrom = 340, .greenTo = 390, .redFrom = 400},
+                      needles[8], format("%.0f K", data.oilTemperature_K));
             const Vector2 oil = center(0, 3);
             drawText(format("%.0f KPA", data.oilPressure_kPa), oil.x, oil.y + radius * 0.6f + 9, 10, dimCream,
                      Align::center);
+        } else {
+            drawBlank(center(0, 3), "OIL IN FUEL", "TOTAL-LOSS LUBRICATION");
         }
-        drawGauge(center(1, 3), radius, "COOLANT", "K x100",
-                  {.minimum = 200, .maximum = 500, .majorStep = 100, .minorDivisions = 4, .labelDivisor = 100,
-                   .greenFrom = 340, .greenTo = 380, .redFrom = 390},
-                  needles[9], format("%.0f K", data.coolantTemperature_K));
+        if (data.hasCoolingSystem) {
+            drawGauge(center(1, 3), radius, "COOLANT", "K x100",
+                      {.minimum = 200, .maximum = 500, .majorStep = 100, .minorDivisions = 4, .labelDivisor = 100,
+                       .greenFrom = 340, .greenTo = 380, .redFrom = 390},
+                      needles[9], format("%.0f K", data.coolantTemperature_K));
+        } else {
+            drawBlank(center(1, 3), "AIR COOLED", "NO COOLANT");
+        }
     }
 
     // CRT screens: strip charts and the exhaust oscilloscope
@@ -1042,7 +1156,7 @@ void GUI::draw(const EngineDashboardData& data) {
         {
             const auto crank = series(&HistoryPoint::crankshaftRPM, phosphor, "ENGINE");
             const auto prop = series(&HistoryPoint::propellerRPM, amberPhosphor, "PROP");
-            drawChart(nextArea(), "SPEED RPM", now_s, 0, 2000, {&crank, &prop});
+            drawChart(nextArea(), "SPEED RPM", now_s, 0, data.ranges.tachometerMaximum_rpm * 0.8f, {&crank, &prop});
         }
         {
             const auto pressure = series(&HistoryPoint::manifoldPressure_kPa, phosphor, "MANIFOLD");
@@ -1051,14 +1165,22 @@ void GUI::draw(const EngineDashboardData& data) {
         {
             const auto power = series(&HistoryPoint::power_kW, phosphor, "POWER KW");
             const auto fuel = series(&HistoryPoint::fuelFlow_kg_h, amberPhosphor, "FUEL KG/H");
-            drawChart(nextArea(), "OUTPUT", now_s, 0, 100, {&power, &fuel});
+            drawChart(nextArea(), "OUTPUT", now_s, 0,
+                      std::max(data.ranges.powerMaximum_kW, data.ranges.fuelFlowMaximum_kg_h) / 2, {&power, &fuel});
         }
         {
             const auto exhaust = series(&HistoryPoint::exhaustTemperature_K, phosphor, "EXHAUST GAS");
             const auto head = series(&HistoryPoint::cylinderHeadTemperature_K, amberPhosphor, "CYL. HEAD");
             const auto oil = series(&HistoryPoint::oilTemperature_K, cream, "OIL");
             const auto coolant = series(&HistoryPoint::coolantTemperature_K, coolantPhosphor, "COOLANT");
-            drawChart(nextArea(), "TEMPERATURE K", now_s, 200, 1000, {&exhaust, &head, &oil, &coolant});
+            std::vector<const Series*> temperatures{&exhaust, &head};
+            if (data.hasLubricationSystem) {
+                temperatures.push_back(&oil);
+            }
+            if (data.hasCoolingSystem) {
+                temperatures.push_back(&coolant);
+            }
+            drawChart(nextArea(), "TEMPERATURE K", now_s, 200, 1000, temperatures);
         }
         drawOscilloscope(nextArea(), data.exhaustPressureWave_kPa, data.exhaustPressureSamplePeriod_s);
         if (data.engineBlockPose) {
@@ -1079,7 +1201,7 @@ void GUI::draw(const EngineDashboardData& data) {
                  "[V] MUTE   [G/SHIFT+G] GEAR RATIO   [T/W] TIP VORTEX/PROPWASH SOUND",
                  textLeft, footer.y + 8, 10, cream);
         drawText("[S] STARTER (HOLD)   [M] ALL MAGNETOS   [1-9] ONE MAGNETO   [C] CLUTCH   [P/SPACE] PAUSE   [R] RESET   "
-                 "[ESC] QUIT   MOUSE: DRAG LEVERS, CLICK SWITCHES",
+                 "[E/SHIFT+E] ENGINE   [A] AVATAR   [ESC] QUIT   MOUSE: DRAG LEVERS, CLICK SWITCHES",
                  textLeft, footer.y + 23, 10, cream);
     }
     EndDrawing();

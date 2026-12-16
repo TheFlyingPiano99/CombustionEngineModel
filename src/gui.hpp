@@ -7,8 +7,26 @@
 #include <vector>
 #include "engine_block.hpp"
 
+// Scales of the engine-dependent instruments, so each engine's normal range fills the dials.
+struct EngineGaugeRanges {
+    float tachometerMaximum_rpm = 2500;
+    float tachometerStep_rpm = 500;
+    float tachometerGreenFrom_rpm = 900;
+    float tachometerGreenTo_rpm = 1700;
+    float tachometerRedFrom_rpm = 2000;
+    float powerMaximum_kW = 200;
+    float powerStep_kW = 50;
+    float fuelFlowMaximum_kg_h = 50;
+    float fuelFlowStep_kg_h = 10;
+};
+
 // Engine readings shown on the dashboard in one frame.
 struct EngineDashboardData {
+    std::string engineName = "V8 AIRCRAFT ENGINE";
+    std::string avatarName;                       // engineer avatar on the 3D test stand; empty hides the selector
+    EngineGaugeRanges ranges;
+    bool hasLubricationSystem = true;             // false hides the oil gauge (a two-stroke burns its oil)
+    bool hasCoolingSystem = true;                 // false hides the coolant gauge (air-cooled engines)
     double simulatedTime_s = 0;
     double skippedRealTime_s = 0;                 // real time the simulation could not keep up with
     float crankshaftRPM = 0;
@@ -60,6 +78,8 @@ struct EngineControlInput {
     bool toggleClutch = false;
     bool togglePause = false;
     bool reset = false;
+    int engineChange = 0;                         // +1 / -1: switch to the next / previous engine
+    bool nextAvatar = false;                      // swap the engineer for the next avatar
 };
 
 /*
@@ -79,9 +99,12 @@ struct EngineControlInput {
         C                  clutch engage / disengage
         P or Space         pause / resume
         R                  reset the engine
+        E / Shift+E        next / previous engine type
+        A                  next engineer avatar
         Esc                quit
     Mouse: drag the levers, click the magneto switches, the mute lamp and the propeller sound lamps, hold the starter
-    button, click the gear ratio arrows or turn the mouse wheel over the gear ratio window.
+    button, click the gear ratio arrows or turn the mouse wheel over the gear ratio window, click the arrows on the
+    engine name plate or the avatar plate.
 */
 class GUI {
 public:

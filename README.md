@@ -242,11 +242,13 @@ are minutes, so the exhaust pipe warms by a few kelvin per second of running.
 
 `createV12AircraftEngine(V12AircraftEngineParameters<T>{})` builds a naturally aspirated
 60-degree V12 four-stroke engine sized like the Rolls-Royce Merlin (137.2 mm bore,
-152.4 mm stroke, 27 litres, compression ratio 6). The executable runs this engine.
+152.4 mm stroke, 27 litres, compression ratio 6). The executable can run it alongside the V8 and the two-stroke.
 
 - Cylinders 0-5 are A1-A6 and 6-11 are B1-B6 (`V12Pipe::cylinder(i)`). Both banks share
-  the carburettor (`V12Pipe::intake`) and have their own exhaust manifold
+  the intake manifold (`V12Pipe::intake`) and have their own exhaust manifold
   (`V12Pipe::exhaustBankA/B`) that vents to the atmosphere through the ejector stubs.
+- A twin-choke updraught carburettor (`p.carburettor`, an `InjectionSystem` scaled from the V8 by swept
+  volume) draws air from `V12Pipe::airInlet` through `V12Connection::throttle` and meters liquid fuel into it.
 - Each cylinder has an intake and an exhaust valve (`V12Connection::intakeValve(i)`,
   `exhaustValve(i)`) on half-speed camshafts. Each valve stands for the cylinder's
   two real valves, with diameter and lift scaled by sqrt(2). Timing: intake 30 degrees
@@ -274,7 +276,17 @@ manifolds. The firing order is 1-8-4-3-6-5-7-2, evenly spaced every
 90 crank degrees. Each cylinder has its own magneto and modeled intake/exhaust valve pair.
 The propeller is directly driven with a linearized aerodynamic load; at full throttle the
 default load settles near 1700 propeller rpm in this model (about 1000 rpm at 10 % throttle).
-`main.cpp` runs this V8 model.
+`main.cpp` starts with this V8 model.
+
+### Two-stroke on the test stand
+
+`createTwoStrokeEngine()` builds a 50 cc single whose optional parts are all off by default: it then breathes
+from an always-fresh premix injector and drives a bare geared shaft. `twoStrokePropellerEngineParameters<T>()`
+fits it for the test stand: a slide carburettor with a 3 kg tank, a direct-drive two-blade 22 × 9 inch wooden
+propeller and a 20 N·m hobby starter (compression alone needs about 20 N·m on the crank). It has no oil
+circuit (the oil is mixed into the fuel) and no coolant, so the dashboard blanks those gauges. In this model it
+settles near 4900 rpm at full throttle and makes only about 1 kW, less than a real 50 cc engine, because its
+breathing is simplified.
 
 #### Throttle and mixture
 
@@ -282,10 +294,10 @@ default load settles near 1700 propeller rpm in this model (about 1000 rpm at 10
 connection into a butterfly throttle: `setThrottle(p)` with `p` in [0, 1] sets the opening
 area to `fullOpenArea * (idleOpening + (1 - idleOpening) * (1 - cos(p * 90°)))`, so a closed
 throttle rests on the idle stop. `configureMixture(carburettorPipeId, fullRichFuelMassFraction,
-mixture)` controls a fixed-state premix supply (used by the V12): `setMixture(m)` refills it with
+mixture)` controls a fixed-state premix supply: `setMixture(m)` refills it with
 a premixed charge holding `m * fullRichFuelMassFraction` fuel (0 is idle cut-off: pure air).
 
-The V8 instead uses `configureInjectionSystem(params)`. The `InjectionSystem`
+The V8, the V12 and the test-stand two-stroke instead use `configureInjectionSystem(params)`. The `InjectionSystem`
 ([injection_system.hpp](src/injection_system.hpp)) models a fuel tank, a pump, a float bowl and a
 main jet. Each step it meters fuel in proportion to the air mass that flowed through the throttle
 connection and injects it as liquid with `PipeComponent::injectLiquidFuel`. With an injection system
@@ -467,11 +479,16 @@ propeller or counterweight imbalance and separate gearbox housing loads are not 
 ## Dashboard GUI
 
 `CombustionEngineModel` opens a dashboard ([gui.hpp](src/gui.hpp), [gui.cpp](src/gui.cpp), drawn with
-[raylib](https://www.raylib.com/) 5.5) while the V8 runs on its work thread and the exhaust sound plays on a
-separate audio thread. It is styled like a vintage aircraft panel: brass-rimmed gauges on riveted crackle-black
+[raylib](https://www.raylib.com/) 5.5) while the engine runs on its work thread and the exhaust sound plays on a
+separate audio thread. The name plate at the top left picks the engine: click its brass arrows or press
+**E** / **Shift+E** to cycle through the V8, the V12 and the 50 cc two-stroke. Switching rebuilds the engine and
+the airflow from scratch and clears the charts. Each engine has its own tachometer, power and fuel-flow scales.
+Gauges for systems an engine does not have are replaced by blanking plates, for example the two-stroke's oil
+and coolant gauges. It is styled like a vintage aircraft panel: brass-rimmed gauges on riveted crackle-black
 plates, a lever quadrant, toggle switches, a guarded starter button and green-phosphor CRT screens. It shows a
 tachometer (crankshaft and propeller), manifold pressure, propeller power,
-fuel flow, air-fuel ratio, exhaust gas and cylinder head temperatures, a fuel reserve sight glass (tank plus
+fuel flow, air-fuel ratio, exhaust gas, cylinder head, oil (with oil pressure) and coolant temperatures, a fuel
+reserve sight glass (tank plus
 float bowl, with a LOW FUEL lamp below 10 %), throttle/mixture/magneto state, 30 s
 history charts and an oscilloscope of the exhaust pressure that drives the sound. The engine block CRT overlays
 an exaggerated moving outline on its rest pose and gives actual XYZ displacement in millimeters and
@@ -486,20 +503,38 @@ higher ratio turns the propeller slower, so it loads the engine less and the eng
 restores the factory ratio. The TIP VORTEX and PROPWASH lamps in the top-right corner of the tachometer plate
 switch the propeller sounds; click them or use the keys.
 
-The separate **Vulkan Engine View** shows the V8, mounts, propeller, and both exhaust banks in toon shading.
+The separate **Vulkan Engine View** shows the selected engine, its mounts, propeller and exhaust in toon
+shading. Each engine has its own model and stand: the V8 with its two header banks, the Merlin-style V12 with
+six ejector stubs per bank and a three-blade propeller, and the finned two-stroke with a single expansion pipe
+and a wooden two-blade propeller on a small stand. The camera frames whichever engine is shown.
 Drag with the left mouse button to orbit and scroll to zoom. Closing that view leaves the dashboard and
 simulation running. The propeller follows the simulated driveshaft angle, and mount movement is exaggerated
-for readability. Each set of headers and its collector use the corresponding simulated exhaust bank's
-wall temperature. Fumes follow that bank's outward exhaust flow; flame bursts require fuel actually burning
-in the bank with outward flow. The plumes are stylized rather than a fluid simulation.
+for readability. Each exhaust uses the wall temperature of the simulated pipe it is connected to. Fumes follow
+that pipe's outward exhaust flow; flame bursts require fuel actually burning
+in the pipe with outward flow. The plumes are stylized rather than a fluid simulation.
 
-An engineer stands on the deck behind the engine. She is pixiv's VRM 1.0 sample avatar
+The view has motion blur. Each frame is drawn as six sub-frames into floating-point images: the current
+moment and five earlier moments spread over roughly the last frame interval. The propeller angle is stepped back
+along the driveshaft speed, and the block pose is interpolated toward the previous frame. A full-screen pass
+averages them. The shutter length (80–115 % of the frame interval) and the sub-frame phase are jittered randomly
+every frame, so the blades do not lock into a "standing propeller" strobe. Press **M** to turn the blur off or on.
+
+The propeller wash comes from a coarse CFD grid around the stand. Its boundaries are open to still ambient air:
+air that leaves the box is gone, and air entering it is fresh and at rest. (A periodic boundary would feed the
+wash back in at the front, so the airflow, and with it the propeller's load, could not settle, and the engine
+kept speeding up.) Dust specks spawn at random, evenly throughout the open air of the whole CFD box (about one
+per two cubic metres, 12–80 at a time). The CFD flow carries them. Each mote fades in over 3 s, lives about
+15 s and fades out over 4 s before it is removed; a mote that leaves the box fades out early.
+
+An engineer stands on the deck behind the engine. For the V12 she stands behind the propeller in its big
+slipstream, a little off the crankshaft axis. She is pixiv's VRM 1.0 sample avatar
 (`VRM1_Constraint_Twist_Sample`, © pixiv Inc., [VRM Public License 1.0](https://vrm.dev/licenses/1.0/)),
 downloaded at configure time to `build/assets/engineer_girl.vrm` and checked by SHA-256. If the file cannot be
 downloaded or loaded, the view falls back to a simple procedural figure. The GLB/VRM loader drives the humanoid
 skeleton on the CPU: an animator blends a procedural idle (breathing, weight shifts, glances, blinks) with a wind brace
-whose strength follows the CFD airflow at her position. In the brace she leans into the wash, holds her hair,
-and holds her skirt down. VRM spring bones are pushed by the same wind. The avatar's own tags tell what they
+whose strength follows the CFD airflow at her position. From about 5 m/s she leans into the wash. Only in a gale
+(13–21 m/s) does she raise her right hand to hold her hair. Her left hand then rests on the front of her skirt,
+palm toward her lap, holding it down. VRM spring bones are pushed by the same wind. The avatar's own tags tell what they
 carry: the spring and bone names (`Hair`, `TopsUpperLeg`, `J_Sec_*`, Japanese names too) and the materials skinned to
 them (VRoid's `_CLOTH` / `_HAIR` suffixes). The bundled avatar has no skirt of her own: her clothes are a shirt
 (`Tops_01_CLOTH`, with hem and sleeve springs), shorts (`Bottoms_01_CLOTH`) and shoes. An avatar you load that does
@@ -519,10 +554,21 @@ run each frame. She is drawn with an MToon-style textured toon shader and an inv
 in the 3D view to move the orbit between the engine and the engineer.
 
 You can replace the engineer with any VRM avatar, either VRM 1.0 or VRM 0.x (`.vrm`, binary glTF with a
-humanoid skeleton):
-- start with `CombustionEngineModel --avatar path/to/model.vrm`, or just `CombustionEngineModel model.vrm`;
+humanoid skeleton). Configuring also downloads more freely licensed avatars to `build/assets/avatars` (checked by
+SHA-256; add more in the `engine_avatar_downloads` list in `CMakeLists.txt`):
+- **Seed-san** (© VirtualCast, Inc., [VRM Public License 1.0](https://vrm.dev/licenses/1.0/), credit required),
+  the VRM 1.0 specification sample.
+
+To add your own:
+- put `.vrm` files into the `avatars` folder next to the executable (created on first start, e.g.
+  `build/Release/avatars`; an `avatars` folder in the working directory is scanned too), then click the AVATAR
+  plate on the dashboard or press **A** to cycle through them, the bundled engineer, the downloaded avatars and any
+  command-line avatar;
+- start with `CombustionEngineModel --avatar path/to/model.vrm`, or just `CombustionEngineModel model.vrm`
+  (`--engine v8|v12|two-stroke` picks the engine to start with);
 - or drop a `.vrm` file onto the 3D view window to swap her while the simulation runs.
 
+The AVATAR plate shows the model's VRM title, or its file name when the title cannot be shown.
 A VRM 0.x model is turned to face the engine like a 1.0 model. Its blend shapes, MToon properties and spring
 bones are translated to their 1.0 equivalents. The idle, the wind brace and the skirt scale with her hip height,
 so taller or smaller avatars fit too. If a model cannot be loaded, the error is printed and the current avatar
@@ -534,6 +580,9 @@ model you choose (VRoid Hub and similar sites list each model's terms).
 | --- | --- |
 | F (3D view) | Orbit the engine / the engineer |
 | K (3D view) | Cloth skirt on / off |
+| M (3D view) | Motion blur on / off |
+| E / Shift+E | Next / previous engine (V8, V12, two-stroke) |
+| A | Next avatar from the `avatars` folder |
 | Up / Down | Open / close the throttle (hold Shift for fine steps) |
 | Page Up / Page Down | Full throttle / idle |
 | Right / Left | Richer / leaner mixture (hold Shift for fine steps) |
