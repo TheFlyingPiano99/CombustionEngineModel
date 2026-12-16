@@ -3,8 +3,15 @@
 #include "combustion_engine.hpp"
 #include "constants.hpp"
 #include "engine_audio_synthesis.hpp"
+#include "CFD_simulation.hpp"
+#include "engineer_girl.hpp"
+#include "test_stand.hpp"
+#include "character_animation.hpp"
 #include <algorithm>
 #include <array>
+#include <filesystem>
+#include <fstream>
+#include <optional>
 #include <numeric>
 #include <iostream>
 #include <numbers>
@@ -1171,7 +1178,8 @@ void propellerSoundFollowsBladesAndSlipstream() {
     near(measure(tips, 0, 0, 0.2).first, 0, 1e-12, "A standing propeller must be silent");
     const auto [slowRms, slowTone] = measure(tips, 1200, 0, 1);
     const auto [fastRms, fastTone] = measure(tips, 2400, 0, 1);
-    near(tips.getBladePassingFrequency_Hz(), 80, 1e-3, "Two blades at 2400 rpm pass 80 times a second");
+    near(tips.getBladePassingFrequency_Hz(), 2400.0 / 60 * tips.getSettings().bladeCount, 1e-3,
+         "The blades pass once per blade and revolution");
     near(fastRms / slowRms, 8, 1.2, "The tip sound pressure must grow with the cube of the tip Mach number");
     require(fastTone > 0.2 * fastRms, "The tip sound must carry the blade passing tone");
 
@@ -1664,6 +1672,8 @@ void v8AircraftEngineFiresInOrder() {
              "Every V8 cylinder must start full of charge at ambient pressure");
     }
 
+    // Dual ignition: the right magneto alone must fire every cylinder once per cycle.
+    engine.setMagnetoEnabled(0, false);
     constexpr double dt = 1e-5;
     double crankAngle = 0;
     std::array<double, V8Pipe::cylinderCount> peakPressure{};
@@ -1701,9 +1711,8 @@ void v8AircraftEngineFiresInOrder() {
     require(engine.getPipeComponent(V8Pipe::exhaustBankA).getComposition().exhaustGasFraction > 0
                 && engine.getPipeComponent(V8Pipe::exhaustBankB).getComposition().exhaustGasFraction > 0,
             "Both V8 banks must exhaust burned gas");
-    require(engine.getMagnetoCount() == V8Pipe::cylinderCount && engine.isClutchEngaged()
-                && engine.getDriveshaftRPM() > 0,
-            "The V8 must have individual magnetos and a driven propeller");
+    require(engine.getMagnetoCount() == 2 && engine.isClutchEngaged() && engine.getDriveshaftRPM() > 0,
+            "The V8 must have two distributor magnetos and a driven propeller");
 }
 
 void engineWorkThreadRunsInRealTimeAndStopsSafely() {
@@ -1888,6 +1897,486 @@ void injectedLiquidFuelJoinsTheCharge() {
     require(rejected, "Fuel must not be injected into a fixed-state pipe");
 }
 
+CFD_simulation::Settings smallTestStandAirflow(std::size_t cells) {
+    auto settings = test_stand::airflowSettings(2.1f, test_stand::makeEngineer(2.1f));
+    settings.targetCellCount = cells;
+    return settings;
+}
+
+PropellerAirflowCoupling::DiscLoads uniformDiscLoads(double time_s, float thrust_N) {
+    PropellerAirflowCoupling::DiscLoads loads;
+    loads.time_s = time_s;
+    loads.hubX_m = test_stand::propellerHubX_m;
+    loads.discRadius_m = 1.05f;
+    constexpr int annuli = 8;
+    float area = 0;
+    for (int i = 0; i < annuli; ++i) {
+        const float width = 0.85f * 1.05f / annuli;
+        loads.radius_m.push_back(0.15f * 1.05f + (float(i) + 0.5f) * width);
+        loads.width_m.push_back(width);
+        area += 2 * std::numbers::pi_v<float> * loads.radius_m.back() * width;
+    }
+    for (int i = 0; i < annuli; ++i) {
+        const float share = 2 * std::numbers::pi_v<float> * loads.radius_m[i] * loads.width_m[i] / area;
+        loads.axialForce_N.push_back(-thrust_N * share);
+        loads.tangentialForce_N.push_back(0.05f * thrust_N * share);
+    }
+    return loads;
+}
+
+void cfdActuatorDiscDrivesMomentumTheorySlipstream() {
+    CFD_simulation airflow(smallTestStandAirflow(30000));
+    constexpr float thrust_N = 1500;
+    double time_s = 0;
+    for (int step = 0; step < 150; ++step) {
+        time_s += 0.02;
+        airflow.step(uniformDiscLoads(time_s, thrust_N), 0.02f);
+    }
+    PropellerAirflowCoupling::DiscFlow flow;
+    std::uint64_t version = 0;
+    require(airflow.getCoupling()->readFlow(flow, version) && flow.axial_m_s.size() == 8,
+            "CFD must publish the flow through every annulus");
+    float meanAxial = 0;
+    for (const float axial : flow.axial_m_s) {
+        meanAxial += axial / 8;
+    }
+    // Momentum theory induced velocity at the disc: sqrt(T / (2 rho A)), about 11 m/s.
+    const float area = std::numbers::pi_v<float> * (1.05f * 1.05f - 0.1575f * 0.1575f);
+    const float momentum = std::sqrt(thrust_N / (2 * 1.225f * area));
+    require(meanAxial < -0.5f * momentum && meanAxial > -1.6f * momentum,
+            "CFD inflow through the disc must follow momentum theory");
+    float meanSwirl = 0;
+    for (const float swirl : flow.tangential_m_s) {
+        meanSwirl += swirl / 8;
+    }
+    require(meanSwirl > 0, "Tangential disc forces must swirl the air with the blades");
+    require(flow.blockForce_N[0] < 0, "The slipstream must push the engine block aft");
+    require(airflow.getMaxDivergence_m_s() < 0.15f * momentum, "Projection must keep the airflow divergence free");
+    const auto field = airflow.getField();
+    require(field && !field->empty(), "CFD must publish its field");
+    const auto wake = field->sampleVelocity({-0.6f, 0, 0.6f});
+    require(wake[0] < -0.4f * momentum, "The slipstream must reach past the engine block");
+    const auto ahead = field->sampleVelocity({test_stand::propellerHubX_m + 0.9f, 0, 2.0f});
+    require(std::abs(ahead[0]) < 0.5f * momentum, "Air outside the disc must stay slower than the slipstream");
+}
+
+void bladeElementPropellerCouplesWithCFD() {
+    CFD_simulation airflow(smallTestStandAirflow(20000));
+    Propeller<float> propeller(V8AircraftEngineParameters<float>{}.propeller);
+    propeller.setHubPosition_m(test_stand::propellerHubX_m);
+    propeller.setAirflowCoupling(airflow.getCoupling());
+    PropellerAirflowCoupling::DiscLoads loads;
+    std::uint64_t version = 0;
+    double solved_s = 0;
+    for (int step = 0; step < 1500; ++step) {
+        propeller.calculateLoads(180.0f);
+        propeller.advance(1e-3f);
+        if (step % 10 == 9 && airflow.getCoupling()->readLoads(loads, version)) {
+            airflow.step(loads, float(loads.time_s - solved_s));
+            solved_s = loads.time_s;
+        }
+    }
+    require(propeller.isAirflowCoupled(), "The propeller must take its inflow from the CFD");
+    require(propeller.getThrust_N() > 500 && propeller.getMeanInflow_m_s() > 3,
+            "The coupled propeller must pull and draw air through the disc");
+    require(propeller.getTorque_Nm() < 0, "The air must resist the turning propeller");
+    require(propeller.getBlockAirForce_N()[0] < 0, "The CFD slipstream force must reach the engine block");
+}
+
+void propellerThrustPullsTheEngineBlockForward() {
+    const V8AircraftEngineParameters<double> p;
+    EngineBlock<double> block(p.block);
+    Driveshaft<double> shaft(8);
+    shaft.setPropeller(p.propeller);
+    shaft.setEngineBlock(&block);
+    constexpr double dt = 1e-3;
+    for (int step = 0; step < 4000; ++step) {
+        shaft.setSpeed_rad_s(180);
+        shaft.calculateForces();
+        shaft.updateConfiguration(dt);
+        block.updateConfiguration(dt, {});
+    }
+    const double thrust_N = shaft.getThrust_N();
+    const double mountRate_N_m = p.block.mass_kg * std::pow(2 * std::numbers::pi * p.block.mountFrequency_Hz, 2);
+    require(thrust_N > 1000, "A turning propeller must pull");
+    near(block.getPose().position_m[0], thrust_N / mountRate_N_m, 0.05 * thrust_N / mountRate_N_m,
+         "The thrust must deflect the block forward against its mounts");
+}
+
+void cfdThreadFollowsTheEngineTime() {
+    CFD_simulation airflow(smallTestStandAirflow(8000));
+    airflow.start();
+    const auto begin = std::chrono::steady_clock::now();
+    double time_s = 0;
+    while (std::chrono::steady_clock::now() - begin < std::chrono::milliseconds(400)) {
+        time_s += 0.005;
+        airflow.getCoupling()->publishLoads(uniformDiscLoads(time_s, 800));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    airflow.stop();
+    require(!airflow.isRunning(), "The CFD thread must stop");
+    require(airflow.getSimulatedTime_s() > 0.5 * time_s, "The CFD thread must keep up with the loads' time");
+    require(airflow.getField() && !airflow.getField()->empty(), "The CFD thread must publish fields");
+}
+
+void engineerSkirtAndHairBlowInTheSlipstream() {
+    EngineerGirl still({}, 0);
+    EngineerGirl blown({}, 0);
+    for (int frame = 0; frame < 120; ++frame) {
+        still.advance(1.0f / 60, [](const EngineerGirl::Vec3&) { return EngineerGirl::Vec3{}; });
+        blown.advance(1.0f / 60, [](const EngineerGirl::Vec3&) { return EngineerGirl::Vec3{-14, 0, 0}; });
+    }
+    constexpr int hem = EngineerGirl::skirtRows - 1;
+    float stillX = 0, stillZ = 0, blownX = 0, blownZ = 0;
+    for (int column = 0; column < EngineerGirl::skirtColumns; ++column) {
+        const auto s = still.getSkirtNode(hem, column);
+        const auto b = blown.getSkirtNode(hem, column);
+        require(std::isfinite(b[0]) && std::isfinite(b[2]), "The skirt must stay finite in the wind");
+        require(s[2] < EngineerGirl::waistHeight_m - 0.25f, "In still air the skirt must hang down");
+        stillX += s[0];
+        stillZ += s[2];
+        blownX += b[0];
+        blownZ += b[2];
+    }
+    require(blownX < stillX - 0.3f, "The slipstream must blow the skirt downstream");
+    require(blownZ > stillZ, "The slipstream must lift the hem");
+    require(blown.getTail(0).back()[0] < still.getTail(0).back()[0] - 0.1f,
+            "The slipstream must blow the twin tails downstream");
+    require(blown.getTotalAirForce_N()[0] < -0.2f, "The air must push the cloth downstream");
+    require(std::abs(still.getTotalAirForce_N()[0]) < 0.05f, "Still air must leave the cloth almost unloaded");
+}
+
+// The engineer's VRM avatar, when CMake could download it.
+const character::Model* engineerAvatar() {
+    static const auto model = []() -> std::optional<character::Model> {
+        if (!std::filesystem::exists(ENGINE_CHARACTER_MODEL)) {
+            std::cout << "Character tests skipped: no avatar at " << ENGINE_CHARACTER_MODEL << '\n';
+            return std::nullopt;
+        }
+        return character::Model::load(ENGINE_CHARACTER_MODEL);
+    }();
+    return model ? &*model : nullptr;
+}
+
+// Loads a synthetic avatar written as a binary glTF from its JSON and float binary chunk.
+character::Model loadSyntheticVrm(const std::string& json, const std::vector<float>& data) {
+    std::string jsonChunk = json;
+    jsonChunk.resize((jsonChunk.size() + 3) & ~std::size_t(3), ' ');
+    const auto bytes = data.size() * sizeof(float);
+    const auto path = std::filesystem::temp_directory_path() / "combustion_engine_synthetic_test.vrm";
+    {
+        std::ofstream out(path, std::ios::binary);
+        const auto word = [&](uint32_t value) { out.write(reinterpret_cast<const char*>(&value), 4); };
+        word(0x46546C67u);
+        word(2);
+        word(uint32_t(12 + 8 + jsonChunk.size() + 8 + bytes));
+        word(uint32_t(jsonChunk.size()));
+        word(0x4E4F534Au);
+        out.write(jsonChunk.data(), std::streamsize(jsonChunk.size()));
+        word(uint32_t(bytes));
+        word(0x004E4942u);
+        out.write(reinterpret_cast<const char*>(data.data()), std::streamsize(bytes));
+    }
+    auto model = character::Model::load(path);
+    std::filesystem::remove(path);
+    return model;
+}
+
+// A user's VRM 0.x avatar faces -Z in Unity's convention; it must arrive turned to the VRM 1.0 frame with its
+// humanoid, expressions and spring bones translated.
+void vrm0AvatarLoadsIntoTheVrm1Frame() {
+    const std::string json = R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
+        "nodes":[{"name":"Hips","translation":[0,0.9,0.1],"children":[1,2]},
+                 {"name":"Hair","translation":[0.05,0.1,0]},{"name":"Body","mesh":0}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0},"targets":[{"POSITION":1}]}]}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+                     {"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}],
+        "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":36}],
+        "buffers":[{"byteLength":72}],
+        "extensions":{"VRM":{"meta":{"title":"Test"},"humanoid":{"humanBones":[{"bone":"hips","node":0}]},
+            "blendShapeMaster":{"blendShapeGroups":[{"name":"Joy","presetName":"joy",
+                "binds":[{"mesh":0,"index":0,"weight":50}]}]},
+            "secondaryAnimation":{"colliderGroups":[],"boneGroups":[{"comment":"Hair","stiffiness":0.8,
+                "gravityPower":0.2,"gravityDir":{"x":1,"y":0,"z":0},"dragForce":0.4,"hitRadius":0.02,
+                "bones":[1],"colliderGroups":[]}]}}}})";
+    const std::vector<float> data{0.1f, 1.0f, 0.2f, 0.2f, 1.0f, 0.2f, 0.1f, 1.1f, 0.2f,
+                                  0.01f, 0, 0.02f, 0.01f, 0, 0.02f, 0.01f, 0, 0.02f};
+    const auto model = loadSyntheticVrm(json, data);
+    const auto near = [](character::Vec3 a, character::Vec3 b) { return character::length(a - b) < 1e-5f; };
+    require(model.vrmVersion == 0 && model.title == "Test" && model.bone("hips") == 0, "VRM 0.x meta and humanoid");
+    require(near(model.vertices[0].position, {-0.1f, 1.0f, -0.2f}) && near(model.nodes[0].rest.translation, {0, 0.9f, -0.1f}),
+            "A VRM 0.x avatar must be turned around to face +Z");
+    const auto happy = model.expressions.find("happy");
+    require(happy != model.expressions.end() && happy->second.morphs.size() == 1
+                && std::abs(happy->second.morphs[0].second - 0.5f) < 1e-6f
+                && near(model.morphs[happy->second.morphs[0].first].positionDeltas[0], {-0.01f, 0, -0.02f}),
+            "The joy preset must become a half-weight 'happy' with turned morph deltas");
+    require(model.springs.size() == 1 && model.springs[0].joints.size() == 2 && model.springs[0].joints[0].node == 1
+                && model.nodes[model.springs[0].joints[1].node].parent == 1
+                && near(model.springs[0].joints[0].gravityDirection, {-1, 0, 0}),
+            "A VRM 0.x bone group must become a spring chain ending in a tail");
+    character::Rig rig(model);
+    std::vector<character::Rig::SkinnedVertex> skinned;
+    rig.skin(skinned);
+    require(near(skinned[0].position, {-0.1f, 1.9f, -0.3f}), "The turned mesh must ride on its turned node");
+}
+
+void characterRestPoseSkinsToTheBindPose() {
+    const auto* model = engineerAvatar();
+    if (!model) {
+        return;
+    }
+    require(model->vertices.size() > 10'000 && model->primitives.size() > 5, "The avatar must have its meshes");
+    for (const char* bone : {"hips", "head", "leftHand", "rightFoot", "leftLowerArm"}) {
+        require(model->bone(bone) >= 0, "The avatar must map its humanoid bones");
+    }
+    require(model->expressions.contains("blink") && !model->springs.empty() && !model->constraints.empty(),
+            "The avatar must bring expressions, spring bones and node constraints");
+    character::Rig rig(*model);
+    std::vector<character::Rig::SkinnedVertex> skinned;
+    rig.skin(skinned);
+    // Only clothes the avatar tucks under her skin (a collar rim) are lifted onto it; all else is the bind pose.
+    std::vector<bool> clothing(skinned.size(), false);
+    for (const auto& primitive : model->primitives) {
+        if (primitive.material >= 0 && model->materials[primitive.material].name.find("_CLOTH") != std::string::npos) {
+            for (uint32_t k = primitive.firstIndex; k < primitive.firstIndex + primitive.indexCount; ++k) {
+                clothing[model->indices[k]] = true;
+            }
+        }
+    }
+    float worst = 0, lifted = 0;
+    for (std::size_t i = 0; i < skinned.size(); ++i) {
+        const float moved = character::length(skinned[i].position - model->vertices[i].position);
+        (clothing[i] ? lifted : worst) = std::max(clothing[i] ? lifted : worst, moved);
+    }
+    require(lifted < 0.012f, "At rest the collider may only lift tucked-in cloth onto the skin");
+    require(worst < 3e-3f, "Skinning the rest pose must reproduce the bind pose");
+
+    // Lowering the arms must carry the twist helpers with them: no vertex is left out at T-pose reach.
+    rig.setRotation("leftUpperArm", character::rotateZ(-1.2f));
+    rig.setRotation("rightUpperArm", character::rotateZ(1.2f));
+    rig.solve();
+    rig.skin(skinned);
+    float reach = 0;
+    for (const auto& v : skinned) {
+        if (v.position.y > 1.1f) {
+            reach = std::max(reach, std::abs(v.position.x));
+        }
+    }
+    require(reach < 0.3f, "Lowered arms must leave nothing stretched out at shoulder height");
+}
+
+// The avatar's own clothes are found from its tags and loaded by the wind panel by panel, within their swing limit.
+void characterOwnClothIsBlownGentlyByTheWind() {
+    const auto* model = engineerAvatar();
+    if (!model) {
+        return;
+    }
+    character::Rig still(*model), windy(*model);
+    bool hair = false, cloth = false;
+    for (std::size_t k = 0; k < model->springs.size(); ++k) {
+        hair |= model->springs[k].name == "Hair" && still.springKind(k) == character::Rig::SpringKind::hair;
+        cloth |= model->springs[k].name == "TopsUpperLeg" && still.springKind(k) == character::Rig::SpringKind::cloth;
+    }
+    require(hair && cloth, "The spring tags must tell her hair from her shirt hem");
+    float area = 0;
+    for (const auto& panel : still.clothPanels()) {
+        require(panel.area_m2 > 0 && panel.flatness >= 0 && panel.flatness <= 1,
+                "Every cloth panel must have an area and a flatness");
+        area += panel.area_m2;
+    }
+    require(area > 0.02f && area < 1.0f, "The shirt hem and sleeves must cover a plausible area");
+
+    const auto calm = [](const character::Vec3&) { return character::Vec3{}; };
+    const auto gale = [](const character::Vec3&) { return character::Vec3{0, 0, -14}; };  // from her front
+    for (int frame = 0; frame < 180; ++frame) {
+        still.simulateSprings(1.0f / 60, calm);
+        windy.simulateSprings(1.0f / 60, gale);
+    }
+    float stillZ = 0, windyZ = 0, widest = 0;
+    for (const auto& spring : model->springs) {
+        if (spring.name != "TopsUpperLeg") {
+            continue;
+        }
+        const int head = spring.joints.front().node, tail = spring.joints.back().node;
+        const auto a = still.world(tail).translation - still.world(head).translation;
+        const auto b = windy.world(tail).translation - windy.world(head).translation;
+        stillZ += still.world(tail).translation.z;
+        windyZ += windy.world(tail).translation.z;
+        const float c = character::dot(a, b) / (character::length(a) * character::length(b));
+        widest = std::max(widest, std::acos(std::clamp(c, -1.0f, 1.0f)));
+    }
+    require(windyZ < stillZ - 0.01f, "The wind must blow the shirt hem downstream");
+    require(widest < character::Rig::maxClothSwing_rad + 0.1f, "The hem must ruffle, not lift beyond its swing limit");
+    character::Vec3 load;
+    for (const auto& force : windy.airForces()) {
+        load += force.force_N;
+    }
+    require(load.z < -0.05f, "The air must push her clothes and hair downstream");
+}
+
+// The air on a body's surface is read from the fluid around it, never from the obstacle's dead cells.
+void airflowSampleOnABodyReadsTheAirAroundIt() {
+    AirflowField field;
+    field.nx = field.ny = field.nz = 7;
+    field.cell_m = 0.1f;
+    field.velocity_m_s.assign(343, {3, 0, 0});
+    field.pressure_Pa.assign(343, 0);
+    field.solid.assign(343, 0);
+    for (int k = 2; k <= 4; ++k) {
+        for (int j = 2; j <= 4; ++j) {
+            for (int i = 2; i <= 4; ++i) {
+                field.solid[std::size_t(i + 7 * (j + 7 * k))] = 1;
+                field.velocity_m_s[std::size_t(i + 7 * (j + 7 * k))] = {0, 0, 0};
+            }
+        }
+    }
+    for (const AirflowField::Vec3 p : {AirflowField::Vec3{0.35f, 0.35f, 0.35f}, AirflowField::Vec3{0.3f, 0.4f, 0.33f}}) {
+        require(std::abs(field.sampleVelocity(p)[0]) < 0.5f, "Plain sampling inside the body reads its dead cells");
+        const auto air = field.sampleAirVelocity(p);
+        require(std::abs(air[0] - 3) < 1e-4f && std::abs(air[1]) < 1e-6f && std::abs(air[2]) < 1e-6f,
+                "Inside the body, the air sample must read the flow just outside it");
+    }
+    const auto edge = field.sampleAirVelocity({0.2f, 0.35f, 0.35f});
+    require(std::abs(edge[0] - 3) < 1e-4f, "On the body's edge, only the fluid cells count");
+
+    // A point on either leg is read just beside that leg's side of her body, not in her lee.
+    const EngineerGirl girl({}, 0);
+    for (const float side : {-1.0f, 1.0f}) {
+        const auto out = girl.outsideAirflowObstacles({0.01f, side * 0.06f, 0.5f}, 0.1f);
+        require(side * out[1] >= 0.2f && std::abs(out[2] - 0.5f) < 1e-5f,
+                "A leg's wind sample must sit outside her body on that leg's side");
+    }
+}
+
+// An avatar's own skirt, tagged the way VRoid exports it (a "Skirt" spring on J_Sec_*_Skirt bones), is told
+// from her tags and swings as BET cloth panels: gently downstream, within the swing limit.
+void avatarOwnSkirtIsBlownGentlyByTheWind() {
+    const std::string json = R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
+        "nodes":[{"name":"J_Bip_C_Hips","translation":[0,0.9,0],"children":[1,3]},
+                 {"name":"J_Sec_L_Skirt_01","translation":[0.1,-0.05,0],"children":[2]},
+                 {"name":"J_Sec_L_Skirt_02","translation":[0,-0.15,0]},{"name":"Body","mesh":0}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],
+        "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],"buffers":[{"byteLength":36}],
+        "extensions":{"VRM":{"meta":{"title":"Skirted"},"humanoid":{"humanBones":[{"bone":"hips","node":0}]},
+            "secondaryAnimation":{"colliderGroups":[],"boneGroups":[{"comment":"Skirt","stiffiness":1,
+                "gravityPower":0,"gravityDir":{"x":0,"y":-1,"z":0},"dragForce":0.4,"hitRadius":0.02,
+                "bones":[1],"colliderGroups":[]}]}}}})";
+    const auto model = loadSyntheticVrm(json, {0, 1.6f, 0, 0.05f, 1.6f, 0, 0, 1.65f, 0});
+    character::Rig still(model), windy(model);
+    require(model.springs.size() == 1 && still.springKind(0) == character::Rig::SpringKind::cloth
+                && !still.clothPanels().empty(),
+            "The avatar's own skirt must be told from her tags and loaded as cloth panels");
+    const auto calm = [](const character::Vec3&) { return character::Vec3{}; };
+    const auto gale = [](const character::Vec3&) { return character::Vec3{0, 0, -14}; };  // from her front
+    for (int frame = 0; frame < 180; ++frame) {
+        still.simulateSprings(1.0f / 60, calm);
+        windy.simulateSprings(1.0f / 60, gale);
+    }
+    const auto& joints = model.springs[0].joints;
+    const int head = joints.front().node, tail = joints[1].node;
+    const auto a = still.world(tail).translation - still.world(head).translation;
+    const auto b = windy.world(tail).translation - windy.world(head).translation;
+    const float swing = std::acos(std::clamp(character::dot(a, b) / (character::length(a) * character::length(b)), -1.0f, 1.0f));
+    require(windy.world(tail).translation.z < still.world(tail).translation.z - 0.01f,
+            "The wind must blow her skirt downstream");
+    require(swing < character::Rig::maxClothSwing_rad + 0.05f, "Her skirt must ruffle gently, not lift");
+}
+
+// Her shorts carry no spring bones but still ruffle in the wind, a little, and no pose sinks clothes into her body.
+void characterGarmentsRuffleWithoutClipping() {
+    const auto* model = engineerAvatar();
+    if (!model) {
+        return;
+    }
+    character::Rig still(*model), windy(*model);
+    require(windy.looseGarmentPointCount() > 100, "Her shorts and shirt must be loose garment fabric");
+    const auto gale = [](const character::Vec3&) { return character::Vec3{0, 0, -14}; };
+    for (int frame = 0; frame < 60; ++frame) {
+        windy.simulateGarments(1.0f / 60, gale);
+    }
+    std::vector<character::Rig::SkinnedVertex> rest, blown;
+    still.skin(rest);
+    windy.skin(blown);
+    const auto moved = [&](const char* material) {
+        float most = 0;
+        for (const auto& primitive : model->primitives) {
+            if (primitive.material < 0 || model->materials[primitive.material].name.find(material) == std::string::npos) {
+                continue;
+            }
+            for (uint32_t k = primitive.firstIndex; k < primitive.firstIndex + primitive.indexCount; ++k) {
+                const uint32_t v = model->indices[k];
+                most = std::max(most, character::length(blown[v].position - rest[v].position));
+            }
+        }
+        return most;
+    };
+    const float shorts = moved("Bottoms");
+    require(shorts > 0.002f && shorts < 0.03f, "The wind must ruffle her shorts gently");
+    require(moved("Shoes") < 1e-5f, "Her shoes must not flutter");
+    require(windy.clothPenetration_m(blown) < 1e-4f, "Blown clothes must stay out of her body");
+    require(still.clothPenetration_m(rest) < 1e-4f, "Her clothes must lie outside her skin at rest");
+
+    // A leg crossed over the other and arms pressed to her sides would sink the skinned fabric into her.
+    character::Rig posed(*model);
+    posed.setRotation("leftUpperLeg", character::axisAngle({0, 0, 1}, -0.45f));
+    posed.setRotation("rightUpperArm", character::axisAngle({0, 0, 1}, 1.5f));
+    posed.setRotation("leftUpperArm", character::axisAngle({0, 0, 1}, -1.5f));
+    posed.solve();
+    std::vector<character::Rig::SkinnedVertex> skinned;
+    posed.skin(skinned);
+    require(posed.clothPenetration_m(skinned) < 1e-4f, "No pose may sink her clothes into her body");
+}
+
+void characterIdlesOnTheGroundAndBracesInTheWind() {
+    const auto* model = engineerAvatar();
+    if (!model) {
+        return;
+    }
+    character::Rig calmRig(*model), windyRig(*model);
+    character::EngineerAnimator calm(calmRig), windy(windyRig);
+    const auto still = [](const character::Vec3&) { return character::Vec3{}; };
+    const auto gale = [](const character::Vec3&) { return character::Vec3{0, 0, -16}; };  // from her front
+    const float restFoot = calmRig.restWorld(model->bone("leftFoot")).translation.y;
+    std::vector<character::Rig::SkinnedVertex> skinned;
+    for (int frame = 0; frame < 240; ++frame) {
+        calm.update(1.0f / 60, still);
+        windy.update(1.0f / 60, gale);
+        const float lowestFoot = std::min(calmRig.position("leftFoot").y, calmRig.position("rightFoot").y);
+        require(std::abs(lowestFoot - restFoot) < 0.01f, "The idle animation must keep a foot on the ground");
+        require(calmRig.position("leftHand").y < 1.05f && calmRig.position("rightHand").y < 1.05f,
+                "Idle, her arms must hang down from the T-pose");
+    }
+    calmRig.skin(skinned);
+    float lowestVertex = 1e9f;
+    for (const auto& v : skinned) {
+        lowestVertex = std::min(lowestVertex, v.position.y);
+    }
+    require(lowestVertex > -0.03f, "The idle pose must not sink through the deck");
+    require(calm.brace() < 0.02f && windy.brace() > 0.9f, "The gale, and only the gale, must make her brace");
+    require(windyRig.position("rightHand").y > windyRig.position("upperChest").y,
+            "Braced, her right hand must hold her hair");
+    require(windyRig.position("head").z > calmRig.position("head").z + 0.02f, "Braced, she must lean into the wind");
+
+    // The long hair streams downstream and loads the air.
+    float calmTips = 0, windyTips = 0;
+    int tips = 0;
+    for (const auto& spring : model->springs) {
+        if (spring.name == "Hair" && spring.joints.size() >= 6) {
+            calmTips += calmRig.world(spring.joints.back().node).translation.z;
+            windyTips += windyRig.world(spring.joints.back().node).translation.z;
+            ++tips;
+        }
+    }
+    require(tips > 0 && windyTips / float(tips) < calmTips / float(tips) - 0.04f, "The gale must blow her hair back");
+    character::Vec3 load{};
+    for (const auto& force : windyRig.airForces()) {
+        load += force.force_N;
+    }
+    require(load.z < -0.05f, "The hair must drag on the air flowing past it");
+}
+
 void starterCranksOnlyAtCrankingSpeed() {
     // Magnetos off: the starter alone must settle at a slow cranking speed instead of spinning the engine up.
     auto engine = createV8AircraftEngine<double>({.throttle = 0.1});
@@ -1915,6 +2404,53 @@ void starterCranksOnlyAtCrankingSpeed() {
          "At standstill the starter delivers its stall torque");
     engine.setStarterEngaged(false);
     near(engine.getStarterTorque_Nm(), 0, 0, "A released starter delivers no torque");
+}
+
+void oilAndCoolantCarryTheFrictionHeat() {
+    // A float wall creeping towards its coolant changes by less than a float ulp per step; it must still move.
+    FuelComposition<float> air;
+    air.oxygenFraction = 0.22f;
+    air.inertGasFraction = 0.78f;
+    air.mass_kg = 0.001f;
+    PipeComponent<float> jacketed(air, 300, 0.001f);
+    jacketed.setWallThermalProperties(100, 1, 400);
+    for (int step = 0; step < 100'000; ++step) {
+        jacketed.evolve(1e-5f, 0);
+    }
+    near(jacketed.getWallTemperature_Kelvin(), 400 - 100 * std::exp(-0.01), 1e-3,
+         "A float wall must relax towards its coolant even when each step is below float resolution");
+    near(jacketed.takeExternalHeat_J(), -100 * (jacketed.getWallTemperature_Kelvin() - 300), 0.05,
+         "The heat the wall takes from its coolant must be accounted for");
+    near(jacketed.takeExternalHeat_J(), 0, 0, "Taking the external heat must reset it");
+
+    // The V8 motored at a fixed speed, magnetos off, after soaking at a uniform temperature.
+    const auto motor = [](double soak_K) {
+        auto engine = createV8AircraftEngine<double>({.throttle = 0.1});
+        engine.soakAtTemperature_K(soak_K);
+        for (std::size_t magneto = 0; magneto < engine.getMagnetoCount(); ++magneto) {
+            engine.setMagnetoEnabled(magneto, false);
+        }
+        for (int step = 0; step < 30'000; ++step) {
+            engine.getCrankshaft()->setSpeed_rad_s(150);
+            engine.evolveState(1e-5);
+        }
+        return std::pair{*engine.getLubricationState(), *engine.getCoolantState()};
+    };
+    const auto [coldOil, coldCoolant] = motor(Constants::roomTemperature_Kelvin);
+    const auto [warmOil, warmCoolant] = motor(360);
+    require(coldOil.oilViscosity_Pas > 10 * warmOil.oilViscosity_Pas, "Warm oil must be much thinner than cold oil");
+    require(coldOil.frictionPower_W > 1.5 * warmOil.frictionPower_W && warmOil.frictionPower_W > 0,
+            "Thick cold oil must cost more friction than warm oil");
+    require(warmOil.mainBearingTemperature_K > warmOil.oilTemperature_K + 0.01
+                && warmOil.hottestRodBearingTemperature_K > warmOil.oilTemperature_K + 0.01,
+            "Friction must heat the bearings above the oil that cools them");
+    require(warmOil.oilTemperature_K > 360, "The heat the bearings shed must warm the oil");
+
+    const auto [hotOil, hotCoolant] = motor(380);
+    require(coldCoolant.thermostatOpening < 0.01 && hotCoolant.thermostatOpening > 0.99,
+            "The thermostat must stay shut while cold and open fully above its range");
+    require(hotCoolant.radiatorHeat_W > 10 * std::max(coldCoolant.radiatorHeat_W, 1.0),
+            "An open thermostat must send the coolant through the radiator");
 }}
 
 int main() {
@@ -1936,7 +2472,13 @@ int main() {
         atmosphericPropagationModelsOutdoorPaths, propellerSoundFollowsBladesAndSlipstream,
         pipeWallExchangesHeatWithGasAndSurroundings, v12AircraftEngineFiresInMerlinOrder,
         v8AircraftEngineFiresInOrder, engineWorkThreadRunsInRealTimeAndStopsSafely,
-        throttleAndMixtureControlTheV8Intake, injectedLiquidFuelJoinsTheCharge, starterCranksOnlyAtCrankingSpeed};
+        throttleAndMixtureControlTheV8Intake, injectedLiquidFuelJoinsTheCharge, starterCranksOnlyAtCrankingSpeed,
+        oilAndCoolantCarryTheFrictionHeat,
+        cfdActuatorDiscDrivesMomentumTheorySlipstream, bladeElementPropellerCouplesWithCFD, propellerThrustPullsTheEngineBlockForward, cfdThreadFollowsTheEngineTime,
+        engineerSkirtAndHairBlowInTheSlipstream, characterRestPoseSkinsToTheBindPose,
+        avatarOwnSkirtIsBlownGentlyByTheWind, airflowSampleOnABodyReadsTheAirAroundIt,
+        characterIdlesOnTheGroundAndBracesInTheWind, characterOwnClothIsBlownGentlyByTheWind, characterGarmentsRuffleWithoutClipping,
+        vrm0AvatarLoadsIntoTheVrm1Frame};
     for (std::size_t testIndex = 0; testIndex < tests.size(); ++testIndex) {
         try {
             tests[testIndex]();

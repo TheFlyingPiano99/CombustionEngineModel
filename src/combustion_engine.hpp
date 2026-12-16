@@ -28,6 +28,8 @@
 #include "engine_block.hpp"
 #include "engine_scene_state.hpp"
 #include "injection_system.hpp"
+#include "lubrication.hpp"
+#include "coolant_system.hpp"
 #include "constants.hpp"
 
 /*
@@ -162,7 +164,19 @@ public:
         if (!engineBlock || !driveshaft) {
             throw std::logic_error("Engine view requires a block and output shaft");
         }
-        EngineSceneState<T> state{simulatedTime_s, engineBlock->getPose(), driveshaft->getAngle_rad(), {}};
+        EngineSceneState<T> state{};
+        state.time_s = simulatedTime_s;
+        state.block = engineBlock->getPose();
+        state.propellerAngle_rad = driveshaft->getAngle_rad();
+        state.crankshaftAngle_rad = crankshaft ? crankshaft->getAngle_rad() : T(0);
+        if (const auto* propeller = driveshaft->getPropeller()) {
+            const auto& parameters = propeller->getParameters();
+            state.propellerDiameter_m = parameters.diameter_m;
+            state.propellerBladeCount = parameters.bladeCount;
+            state.propellerPitchToDiameter = parameters.pitchToDiameter;
+            state.propellerChordScale = parameters.chordScale;
+            state.propellerPitchOffset_rad = propeller->getPitchOffset_rad();
+        }
         for (std::size_t bank = 0; bank < exhaustPipes.size(); ++bank) {
             const auto& pipe = pipeComponents.at(exhaustPipes[bank]);
             state.exhaust[bank] = {pipe.getWallTemperature_Kelvin(), pipe.getTemperature_Kelvin(),
@@ -252,6 +266,9 @@ public:
         if (crankshaft) {
             crankshaft->setEngineBlock(*engineBlock);
         }
+        if (driveshaft) {
+            driveshaft->setEngineBlock(engineBlock.get());
+        }
     }
 
     Cylinder<T>& addCylinder(std::size_t combustionChamberPipe, T cylinderHeight_m, T pistonArea_m2,
@@ -298,24 +315,27 @@ public:
 
     // Adds a magneto driven by the crankshaft; the voltage pulse starts when the breaker points open.
     // Its electromagnetic drag brakes the crankshaft, peaking at peakDragTorque_Nm at the corner speed.
+    // With a distributor it gives sparksPerCycle pulses per cycleLength_rad (see Magneto).
     Magneto<T>& addMagneto(T breakerAngle_rad, T pulseDuration_rad, T maxVoltage_V = T(20000),
-                           T cornerSpeed_rad_s = T(36), T peakDragTorque_Nm = T(0.05)) {
+                           T cornerSpeed_rad_s = T(36), T peakDragTorque_Nm = T(0.05),
+                           std::size_t sparksPerCycle = 1, T cycleLength_rad = T(2) * std::numbers::pi_v<T>) {
         const auto lock = lockStopped("addMagneto");
         if (!crankshaft) {
             throw std::logic_error("Add a crankshaft before adding magnetos");
         }
         auto magneto = std::make_unique<Magneto<T>>(breakerAngle_rad, pulseDuration_rad, maxVoltage_V,
-                                                    cornerSpeed_rad_s, peakDragTorque_Nm);
+                                                    cornerSpeed_rad_s, peakDragTorque_Nm, sparksPerCycle,
+                                                    cycleLength_rad);
         crankshaft->addMagneto(magneto.get());
         magnetos.push_back(std::move(magneto));
         return *magnetos.back();
     }
 
-    // Fires into the given pipe while the crank is within the window after firingAngle_rad and the magneto
-    // supplies at least the plug's jump voltage.
+    // Fires into the given pipe while the crank is within the window after firingAngle_rad and the magneto's
+    // distributor output supplies at least the plug's jump voltage.
     SparkplugConnection<T>& addSparkplug(std::size_t pipeId, T firingAngle_rad,
                                          T firingAngleWindow_rad = std::numbers::pi_v<T> / T(3),
-                                         Magneto<T>* magneto = nullptr) {
+                                         Magneto<T>* magneto = nullptr, std::size_t distributorOutput = 0) {
         const auto lock = lockStopped("addSparkplug");
         if (!crankshaft) {
             throw std::logic_error("Add a crankshaft before adding spark plugs");
@@ -323,7 +343,7 @@ public:
         auto& pipe = pipeComponents.at(pipeId);
         auto sparkplug = std::make_unique<SparkplugConnection<T>>(firingAngle_rad, firingAngleWindow_rad);
         sparkplug->setCylinderPipeComponent(&pipe);
-        sparkplug->setMagneto(magneto);
+        sparkplug->setMagneto(magneto, distributorOutput);
         crankshaft->addSparkplugConnection(sparkplug.get());
         sparkplugConnections.push_back(std::move(sparkplug));
         return *sparkplugConnections.back();
@@ -492,9 +512,82 @@ public:
         transmission = std::make_unique<Transmission<T>>(gearRatio);
         driveshaft = &addMechanicalComponent<Driveshaft<T>>(momentOfInertia_kgm2, frictionCoefficient_Nms);
         driveshaft->setTransmission(transmission.get());
+        driveshaft->setEngineBlock(engineBlock.get());
         transmission->setDriveshaft(driveshaft);
         crankshaft->setTransmission(transmission.get());
         return *driveshaft;
+    }
+
+    // Pressure lubrication of the pistons, bearings, valve train, reduction gear and propeller bearing (see
+    // LubricationSystem); its friction replaces a lumped shaft friction. Add it after the cylinders, valves and
+    // driveshaft it lubricates.
+    LubricationSystem<T>& addLubricationSystem(const OilSystemParameters<T>& parameters) {
+        const auto lock = lockStopped("addLubricationSystem");
+        if (!crankshaft) {
+            throw std::logic_error("Add a crankshaft before adding a lubrication system");
+        }
+        if (lubrication) {
+            throw std::logic_error("The engine already has a lubrication system");
+        }
+        if (coolant) {
+            throw std::logic_error("Add the lubrication system before the coolant system that cools its oil");
+        }
+        std::vector<CrankshaftConnection<T>*> pistons;
+        for (const auto& link : crankshaftConnections) {
+            pistons.push_back(link.get());
+        }
+        std::vector<ValveConnection<T>*> valves;
+        for (const auto& valve : valveConnections) {
+            valves.push_back(valve.get());
+        }
+        lubrication = &addMechanicalComponent<LubricationSystem<T>>(parameters, *crankshaft, pistons, valves,
+                                                                     driveshaft, transmission.get());
+        return *lubrication;
+    }
+
+    // Liquid cooling loop around the given cylinder pipes, whose walls give their external heat to the coolant
+    // (see CoolantSystem). It also takes the oil cooler's heat if the engine is lubricated.
+    CoolantSystem<T>& addCoolantSystem(const CoolantSystemParameters<T>& parameters,
+                                       const std::vector<std::size_t>& jacketPipeIds) {
+        const auto lock = lockStopped("addCoolantSystem");
+        if (!crankshaft) {
+            throw std::logic_error("Add a crankshaft before adding a coolant system");
+        }
+        if (coolant) {
+            throw std::logic_error("The engine already has a coolant system");
+        }
+        std::vector<PipeComponent<T>*> jackets;
+        for (const std::size_t id : jacketPipeIds) {
+            jackets.push_back(&pipeComponents.at(id));
+        }
+        coolant = &addMechanicalComponent<CoolantSystem<T>>(parameters, std::move(jackets), *crankshaft,
+                                                             driveshaft, lubrication);
+        return *coolant;
+    }
+
+    std::optional<LubricationState<T>> getLubricationState() const {
+        const auto lock = lockState();
+        return lubrication ? std::optional(lubrication->getState()) : std::nullopt;
+    }
+
+    std::optional<CoolantState<T>> getCoolantState() const {
+        const auto lock = lockState();
+        return coolant ? std::optional(coolant->getState()) : std::nullopt;
+    }
+
+    // Soaks the oil, the lubricated parts, the coolant and the cylinder jacket walls at one temperature,
+    // e.g. an engine that has just been run up to its operating temperature.
+    void soakAtTemperature_K(T kelvin) {
+        const auto lock = lockState();
+        if (lubrication) {
+            lubrication->setOilTemperature_K(kelvin);
+        }
+        if (coolant) {
+            coolant->setTemperature_K(kelvin);
+            for (const auto& link : crankshaftConnections) {
+                link->getCylinder().getCombustionChamber().setWallTemperature_Kelvin(kelvin);
+            }
+        }
     }
 
     void setClutchEngaged(bool engaged) {
@@ -746,14 +839,83 @@ public:
         return transferredMass_kg.at(connectionId);
     }
 
-    // Power absorbed by the friction (driven load, e.g. a propeller) of the driveshaft.
+    // Power absorbed by the driveshaft's load: the propeller and the shaft bearing friction.
     T getDriveshaftLoadPower_W() const {
         const auto lock = lockState();
-        if (!driveshaft) {
-            return T(0);
+        return driveshaft ? driveshaft->getLoadPower_W() : T(0);
+    }
+
+    // Static thrust of the driveshaft's propeller (N, along +X); zero without a propeller.
+    T getPropellerThrust_N() const {
+        const auto lock = lockState();
+        return driveshaft ? driveshaft->getThrust_N() : T(0);
+    }
+
+    bool hasPropeller() const {
+        const auto lock = lockState();
+        return driveshaft && driveshaft->getPropeller();
+    }
+
+    // Pitch control of the propeller (see Propeller); offsets are from the design blade angle.
+    struct PropellerPitchStatus {
+        PropellerPitchMode mode = PropellerPitchMode::manual;
+        T pitchOffset_rad{};
+        T commandedPitchOffset_rad{};
+        T bladeAngle75_rad{};
+        T effectivePitchToDiameter{};
+        T governorSpeed_rad_s{};
+        T fineStop_rad{};
+        T coarseStop_rad{};
+    };
+
+    std::optional<PropellerPitchStatus> getPropellerPitchStatus() const {
+        const auto lock = lockState();
+        const auto* propeller = driveshaft ? std::as_const(*driveshaft).getPropeller() : nullptr;
+        if (!propeller) {
+            return std::nullopt;
         }
-        const T speed = driveshaft->getSpeed_rad_s();
-        return driveshaft->getFrictionCoefficient_Nms() * speed * speed;
+        const auto& control = propeller->getParameters().pitchControl;
+        return PropellerPitchStatus{propeller->getPitchMode(), propeller->getPitchOffset_rad(),
+                                    propeller->getCommandedPitchOffset_rad(), propeller->getBladeAngle75_rad(),
+                                    propeller->getEffectivePitchToDiameter(), propeller->getGovernorSpeed_rad_s(),
+                                    control.fineStop_rad, control.coarseStop_rad};
+    }
+
+    void setPropellerPitchMode(PropellerPitchMode mode) {
+        const auto lock = lockState();
+        requirePropeller().setPitchMode(mode);
+    }
+
+    void setPropellerCommandedPitchOffset_rad(T offset) {
+        const auto lock = lockState();
+        requirePropeller().setCommandedPitchOffset_rad(offset);
+    }
+
+    void setPropellerPitchOffset_rad(T offset) {
+        const auto lock = lockState();
+        requirePropeller().setPitchOffset_rad(offset);
+    }
+
+    // Governor set speed in crankshaft rpm (the transmission ratio converts it to propeller speed).
+    void setPropellerGovernorEngineRPM(T rpm) {
+        const auto lock = lockState();
+        auto& propeller = requirePropeller();
+        const T ratio = transmission ? transmission->getGearRatio() : T(1);
+        propeller.setGovernorSpeed_rad_s(rpm * std::numbers::pi_v<T> / T(30) / ratio);
+    }
+
+    T getPropellerGovernorEngineRPM() const {
+        const auto lock = lockState();
+        const auto* propeller = driveshaft ? std::as_const(*driveshaft).getPropeller() : nullptr;
+        const T ratio = transmission ? transmission->getGearRatio() : T(1);
+        return propeller ? propeller->getGovernorSpeed_rad_s() * ratio * T(30) / std::numbers::pi_v<T> : T(0);
+    }
+
+    void setPropellerAirflowCoupling(std::shared_ptr<PropellerAirflowCoupling> coupling) {
+        const auto lock = lockStopped("setPropellerAirflowCoupling");
+        if (driveshaft) {
+            driveshaft->setAirflowCoupling(std::move(coupling));
+        }
     }
 
     /*
@@ -969,6 +1131,14 @@ public:
         return starterEngaged && crankshaft ? starter.torque_Nm(crankshaft->getSpeed_rad_s()) : T(0);
     }
 
+    Propeller<T>& requirePropeller() {
+        auto* propeller = driveshaft ? driveshaft->getPropeller() : nullptr;
+        if (!propeller) {
+            throw std::logic_error("The engine has no propeller");
+        }
+        return *propeller;
+    }
+
     void evolveThermodynamicsUnlocked(T timeStep_s) {
         for (auto& pipe : pipeComponents) {
             pipe.evolve(timeStep_s);
@@ -1070,6 +1240,8 @@ public:
     
     Crankshaft<T>* crankshaft = nullptr;
     Driveshaft<T>* driveshaft = nullptr;
+    LubricationSystem<T>* lubrication = nullptr;
+    CoolantSystem<T>* coolant = nullptr;
 
     T crankshaftExternalTorque_Nm = T(0);
     T driveshaftExternalTorque_Nm = T(0);
@@ -1235,6 +1407,39 @@ namespace V12Connection {
 }
 
 /*
+    Dual ignition of a four-stroke aircraft engine: two distributor magnetos (left and right), each with one
+    output per cylinder, and two spark plugs per cylinder, one on each magneto, timed at the same advance.
+    Either magneto alone keeps the engine running. ignitionCycleAngle_rad holds every cylinder's ignition angle
+    in the 720-degree cycle; the distributor cam is evenly spaced, so the firing must be even too.
+*/
+template<class T, class Parameters, std::size_t cylinderCount, class CylinderPipe>
+void addDualIgnition(CombustionEngine<T>& engine, const Parameters& p,
+                     const std::array<T, cylinderCount>& ignitionCycleAngle_rad, CylinderPipe cylinderPipe) {
+    constexpr T fullTurn = T(2) * std::numbers::pi_v<T>;
+    constexpr T cycle = T(2) * fullTurn;
+    const auto wrap = [](T angle, T length) {
+        const T wrapped = std::fmod(angle, length);
+        return wrapped < T(0) ? wrapped + length : wrapped;
+    };
+    const T interval = cycle / T(cylinderCount);
+    const T breakerAngle_rad = wrap(ignitionCycleAngle_rad[0], cycle);
+    for (const T angle : ignitionCycleAngle_rad) {
+        const T slots = wrap(angle - breakerAngle_rad, cycle) / interval;
+        if (std::abs(slots - std::round(slots)) * interval > T(1e-6)) {
+            throw std::invalid_argument("Distributor magnetos need evenly spaced firing");
+        }
+    }
+    for (std::size_t side = 0; side < 2; ++side) {
+        auto& magneto = engine.addMagneto(breakerAngle_rad, p.sparkDuration_rad, p.magnetoMaxVoltage_V,
+                                          p.magnetoCornerSpeed_rad_s, p.magnetoPeakDragTorque_Nm, cylinderCount,
+                                          cycle);
+        for (std::size_t i = 0; i < cylinderCount; ++i) {
+            engine.addSparkplug(cylinderPipe(i), wrap(ignitionCycleAngle_rad[i], fullTurn), p.sparkDuration_rad,
+                                &magneto, magneto.getDistributorOutput(ignitionCycleAngle_rad[i]));
+        }
+    }
+}
+/*
     Default geometry: a naturally aspirated 60-degree V12 four-stroke aircraft engine sized like the
     Rolls-Royce Merlin (27 litres). Valve timing angles are measured in the 720-degree cycle of each cylinder,
     from its firing top dead centre. Every cylinder has two intake and two exhaust valves, modelled as one
@@ -1259,23 +1464,52 @@ struct V12AircraftEngineParameters {
     T exhaustManifoldVolume_m3 = T(0.004);        // per bank
     T exhaustOutletArea_m2 = T(0.012);            // ejector stubs of one bank
     T cylinderWallTemperature_Kelvin = T(360);    // initial temperature of the liquid-cooled cylinder walls
-    // Liquid cooling: each cylinder wall exchanges heat with the glycol coolant at a regulated temperature.
+    // Liquid cooling: each cylinder wall gives heat through its jacket to the glycol coolant loop.
     T cylinderWallHeatCapacity_J_K = T(4000);     // liner and head of one cylinder
-    T coolantTemperature_Kelvin = T(380);
-    T coolantConductance_W_K = T(150);
+    T coolantConductance_W_K = T(150);            // wall to jacket coolant, per cylinder
+    // 70/30 water-glycol under pressure, header tank and two radiators in the slipstream; starts cold.
+    CoolantSystemParameters<T> coolantSystem{
+        .coolantMass_kg = T(55), .coolantSpecificHeat_J_kgK = T(3600), .blockHeatCapacity_J_K = T(90000),
+        .pumpDisplacement_m3_per_rad = T(2.2e-5), .thermostatOpening_K = T(360), .thermostatFullyOpen_K = T(373),
+        .radiatorFaceArea_m2 = T(0.6), .radiatorConductance_W_K = T(8000), .surfaceConductance_W_K = T(30),
+        .boilingTemperature_K = T(400)};
+    // Ground shells (about 0.4 um roughness) touch only below a film of about 3 roughnesses, near Sommerfeld 0.004.
+    static constexpr T journalTransition = T(0.004);
+    // Dry sump pressure lubrication with SAE 50 aviation oil; starts cold.
+    OilSystemParameters<T> oilSystem{
+        .oilMass_kg = T(25), .pumpDisplacement_m3_per_rad = T(5e-6), .galleryConductance_m3 = T(6e-11),
+        .reliefPressure_kPa = T(620), .coolerConductance_W_K = T(1600), .crankcaseConductance_W_K = T(20),
+        // Forged aero pistons in a 137 mm bore are fitted loose (about 0.5 mm diametral) so the hot skirt never touches.
+        .piston = {.ringTension_N = T(180), .skirtArea_m2 = T(0.006), .coldClearance_m = T(0.00026), .oilShare = T(0.02)},
+        .mainBearings = JournalBearingParameters<T>{.radius_m = T(0.044), .length_m = T(0.04),
+                                                    .clearance_m = T(5e-5), .count = T(7), .oilShare = T(0.3),
+                                                    .transition = journalTransition, .thermal = {T(600), T(5)}},
+        .rodBearing = JournalBearingParameters<T>{.radius_m = T(0.038), .length_m = T(0.05),
+                                                  .clearance_m = T(4e-5), .oilShare = T(0.05),
+                                                  .transition = journalTransition, .thermal = {T(350), T(3)}},
+        .valveTrain = ValveTrainParameters<T>{.oilShare = T(0.006)},
+        .propellerBearing = RollingBearingParameters<T>{.pitchDiameter_m = T(0.14), .oilShare = T(0.05),
+                                                        .thermal = {T(3000), T(8)}},
+        // Wide, ground and case-hardened spur pinion under jets: an elastohydrodynamic film at full power, near 1.5 % loss.
+        .reductionGear = GearMeshParameters<T>{.faceWidth_m = T(0.09), .transition = T(4e-7), .oilShare = T(0.3)}};
     T exhaustWallHeatCapacity_J_K = T(3000);      // steel stubs and manifold of one bank
     T exhaustCoolingConductance_W_K = T(15);      // in the slipstream
     T ambientTemperature_Kelvin = T(Constants::roomTemperature_Kelvin);
     T crankshaftInertia_kgm2 = T(1.5);            // crankshaft, rods and reduction gear pinion
     StarterMotorParameters<T> starter{.stallTorque_Nm = T(2500)};
-    T frictionCoefficient_Nms = T(1);
+    T frictionCoefficient_Nms = T(0.05);          // windage and seals; the oil system models the bearings
     T ignitionAdvance_rad = T(30) * degree;
     T sparkDuration_rad = T(20) * degree;
     T magnetoMaxVoltage_V = T(20000);
     T magnetoCornerSpeed_rad_s = T(36);           // the 8 kV jump voltage is reached at ~150 rpm
-    T magnetoPeakDragTorque_Nm = T(0.2);          // per cylinder's magneto
+    T magnetoPeakDragTorque_Nm = T(1.2);          // per magneto; the engine has two
     T propellerInertia_kgm2 = T(80);              // three-blade constant-speed propeller
-    T propellerLoadCoefficient_Nms = T(45);       // linearized aerodynamic load (~700 kW at ~2800 rpm)
+    T propellerBearingFriction_Nms = T(0);        // the oil system models the propeller thrust bearing
+    // Rotol three-blade, ~14 kN static thrust at full power (blade element theory).
+    PropellerParameters<T> propeller{.diameter_m = T(3.3), .pitchToDiameter = T(0.8), .chordScale = T(1)};
+    T propellerHubX_m = T(0.85);  // propeller disc ahead of the block centre, reduction gear nose included
+    PropellerPitchMode propellerPitchMode = PropellerPitchMode::manual;
+    T propellerGovernorEngineRPM = T(2850);
     T reductionGearRatio = T(1) / T(0.42);        // crankshaft speed / propeller speed
     T initialSpeed_rad_s = T(0);
     T pistonMass_kg = T(1.0);
@@ -1287,8 +1521,8 @@ struct V12AircraftEngineParameters {
     power stroke from the firing top dead centre, exhaust, intake from the shared carburettor, compression.
     The crankshaft is a mirror-symmetric six-throw crank shared by both banks; bank B reaches top dead centre
     one bank angle after bank A on the same throw. The firing order 1A-6B-4A-3B-2A-5B-6A-1B-3A-4B-5A-2B fires
-    one cylinder every 60 degrees. Each cylinder has its own crankshaft-speed magneto, so its plug also sparks
-    once at the end of the exhaust stroke (wasted spark), where only burnt gas fills the cylinder.
+    one cylinder every 60 degrees. Dual ignition: two distributor magnetos (left and right) each fire one of the
+    two plugs in every cylinder, so the engine keeps running on either magneto alone.
     The propeller is bolted to the reduction gearbox, so the clutch starts engaged. The crankshaft starts
     with A1 at firing top dead centre and every cylinder full of charge at ambient pressure.
 */
@@ -1299,7 +1533,6 @@ CombustionEngine<T> createV12AircraftEngine(const V12AircraftEngineParameters<T>
         throw std::invalid_argument("Compression ratio must exceed one");
     }
     constexpr T degree = V12AircraftEngineParameters<T>::degree;
-    constexpr T fullTurn = T(2) * std::numbers::pi_v<T>;
     const T pistonArea_m2 = std::numbers::pi_v<T> * p.bore_m * p.bore_m / T(4);
     const T sweptVolume_m3 = pistonArea_m2 * p.stroke_m;
     const T clearanceVolume_m3 = sweptVolume_m3 / (p.compressionRatio - T(1));
@@ -1324,7 +1557,7 @@ CombustionEngine<T> createV12AircraftEngine(const V12AircraftEngineParameters<T>
         auto& chamber = engine.getPipeComponent(engine.addPipeComponent(
             PipeFactory::createCylinder<T>(clearanceVolume_m3 + sweptVolume_m3, p.cylinderWallTemperature_Kelvin)));
         chamber.setWallThermalProperties(p.cylinderWallHeatCapacity_J_K, p.coolantConductance_W_K,
-                                         p.coolantTemperature_Kelvin);
+                                         p.coolantSystem.initialTemperature_K);
     }
 
     engine.connecttPipeComponents(V12Pipe::exhaustBankA, V12Pipe::atmosphere, p.exhaustOutletArea_m2);
@@ -1340,6 +1573,7 @@ CombustionEngine<T> createV12AircraftEngine(const V12AircraftEngineParameters<T>
     crankshaft.setSpeed_rad_s(p.initialSpeed_rad_s);
     engine.configureStarter(p.starter);
 
+    std::array<T, V12Pipe::cylinderCount> ignitionCycleAngle_rad{};
     for (std::size_t i = 0; i < V12Pipe::cylinderCount; ++i) {
         const bool bankB = i >= V12Pipe::cylinderCount / 2;
         const T firingAngle_rad = firingCycleAngle_deg[i] * degree + (bankB ? bankAngleShift_rad : T(0));
@@ -1358,17 +1592,23 @@ CombustionEngine<T> createV12AircraftEngine(const V12AircraftEngineParameters<T>
         engine.addValve(V12Connection::exhaustValve(i), p.exhaustValveDiameter_m, p.exhaustValveMaxLift_m,
                         p.exhaustValveOpening_rad, p.exhaustValveDuration_rad, -firingAngle_rad, T(0.5));
 
-        T ignitionAngle_rad = std::fmod(firingAngle_rad - p.ignitionAdvance_rad, fullTurn);
-        if (ignitionAngle_rad < T(0)) {
-            ignitionAngle_rad += fullTurn;
-        }
-        auto& magneto = engine.addMagneto(ignitionAngle_rad, p.sparkDuration_rad, p.magnetoMaxVoltage_V,
-                                          p.magnetoCornerSpeed_rad_s, p.magnetoPeakDragTorque_Nm);
-        engine.addSparkplug(V12Pipe::cylinder(i), ignitionAngle_rad, p.sparkDuration_rad, &magneto);
+        ignitionCycleAngle_rad[i] = firingAngle_rad - p.ignitionAdvance_rad;
     }
+    addDualIgnition(engine, p, ignitionCycleAngle_rad,
+                    [](std::size_t i) { return V12Pipe::cylinder(i); });
 
-    engine.addDriveshaft(p.propellerInertia_kgm2, p.propellerLoadCoefficient_Nms, p.reductionGearRatio);
+    auto& driveshaft = engine.addDriveshaft(p.propellerInertia_kgm2, p.propellerBearingFriction_Nms, p.reductionGearRatio);
+    driveshaft.setPropeller(p.propeller);
+    driveshaft.getPropeller()->setHubPosition_m(p.propellerHubX_m);
+    engine.setPropellerPitchMode(p.propellerPitchMode);
+    engine.setPropellerGovernorEngineRPM(p.propellerGovernorEngineRPM);
     engine.setClutchEngaged(true);
+    engine.addLubricationSystem(p.oilSystem);
+    std::vector<std::size_t> jackets;
+    for (std::size_t i = 0; i < V12Pipe::cylinderCount; ++i) {
+        jackets.push_back(V12Pipe::cylinder(i));
+    }
+    engine.addCoolantSystem(p.coolantSystem, jackets);
     return engine;
 }
 
@@ -1427,21 +1667,42 @@ struct V8AircraftEngineParameters {
     T exhaustOutletArea_m2 = T(0.006);
     T cylinderWallTemperature_Kelvin = T(360);
     T cylinderWallHeatCapacity_J_K = T(3000);     // liner and head of one cylinder
-    T coolantTemperature_Kelvin = T(380);
-    T coolantConductance_W_K = T(120);
+    T coolantConductance_W_K = T(120);            // wall to jacket coolant, per cylinder
+    // Water-glycol loop with a nose radiator in the propeller slipstream; starts cold.
+    CoolantSystemParameters<T> coolantSystem{
+        .coolantMass_kg = T(18), .blockHeatCapacity_J_K = T(35000), .pumpDisplacement_m3_per_rad = T(1.5e-5),
+        .radiatorFaceArea_m2 = T(0.3), .radiatorConductance_W_K = T(3000), .boilingTemperature_K = T(390)};
+    // Ground shells (about 0.4 um roughness) touch only below a film of about 3 roughnesses, near Sommerfeld 0.004.
+    static constexpr T journalTransition = T(0.004);
+    // Pressure lubrication with SAE 50 aviation oil; direct drive, so no reduction gear. Starts cold.
+    OilSystemParameters<T> oilSystem{
+        .oilMass_kg = T(10), .coolerConductance_W_K = T(250), .crankcaseConductance_W_K = T(10),
+        .piston = {.ringTension_N = T(130), .skirtArea_m2 = T(0.005)},
+        .mainBearings = JournalBearingParameters<T>{.radius_m = T(0.03), .length_m = T(0.035),
+                                                    .clearance_m = T(3.5e-5), .count = T(5), .oilShare = T(0.25),
+                                                    .transition = journalTransition},
+        .rodBearing = JournalBearingParameters<T>{.radius_m = T(0.027), .length_m = T(0.03),
+                                                  .clearance_m = T(3e-5), .oilShare = T(0.06),
+                                                  .transition = journalTransition, .thermal = {T(250), T(2.5)}},
+        .valveTrain = ValveTrainParameters<T>{.springPreload_N = T(250), .oilShare = T(0.009)},
+        .propellerBearing = RollingBearingParameters<T>{.pitchDiameter_m = T(0.09), .oilShare = T(0.05)}};
     T exhaustWallHeatCapacity_J_K = T(2000);      // one bank manifold
     T exhaustCoolingConductance_W_K = T(12);
     T ambientTemperature_Kelvin = T(Constants::roomTemperature_Kelvin);
     T crankshaftInertia_kgm2 = T(0.8);
     StarterMotorParameters<T> starter{};          // 1500 N m stall torque, cranks at up to 300 rpm
-    T frictionCoefficient_Nms = T(0.4);
+    T frictionCoefficient_Nms = T(0.02);          // windage and seals; the oil system models the bearings
     T ignitionAdvance_rad = T(30) * degree;
     T sparkDuration_rad = T(20) * degree;
     T magnetoMaxVoltage_V = T(20000);
     T magnetoCornerSpeed_rad_s = T(36);
-    T magnetoPeakDragTorque_Nm = T(0.12);
+    T magnetoPeakDragTorque_Nm = T(0.48);         // per magneto; the engine has two
     T propellerInertia_kgm2 = T(8);
-    T propellerLoadCoefficient_Nms = T(5);         
+    T propellerBearingFriction_Nms = T(0);        // the oil system models the propeller thrust bearing
+    PropellerParameters<T> propeller{.diameter_m = T(2.1), .pitchToDiameter = T(0.8), .chordScale = T(1)};
+    T propellerHubX_m = T(0.506); // propeller disc ahead of the block centre
+    PropellerPitchMode propellerPitchMode = PropellerPitchMode::manual;
+    T propellerGovernorEngineRPM = T(2400);
     T reductionGearRatio = T(1);                  // direct drive
     T initialSpeed_rad_s = T(0);
     T pistonMass_kg = T(0.65);
@@ -1450,8 +1711,8 @@ struct V8AircraftEngineParameters {
 
 /*
     The firing order is 1-8-4-3-6-5-7-2, with cylinders 1/3/5/7 on bank A and 2/4/6/8 on bank B.
-    Throws are phased to fire evenly every 90 crank degrees. Each cylinder has its own magneto and therefore
-    a wasted spark at the end of the exhaust stroke.
+    Throws are phased to fire evenly every 90 crank degrees. Dual ignition: two distributor magnetos (left and
+    right) each fire one of the two plugs in every cylinder.
     A carburettor (InjectionSystem) draws ambient air from the air inlet through its venturi and throttle into
     the intake manifold, spraying fuel from the tank, pump and float bowl into it in proportion to the air
     flow; the manifold vaporises the fuel and feeds the intake valves.
@@ -1464,7 +1725,6 @@ CombustionEngine<T> createV8AircraftEngine(const V8AircraftEngineParameters<T>& 
         throw std::invalid_argument("Compression ratio must exceed one");
     }
     constexpr T degree = V8AircraftEngineParameters<T>::degree;
-    constexpr T fullTurn = T(2) * std::numbers::pi_v<T>;
     const T pistonArea_m2 = std::numbers::pi_v<T> * p.bore_m * p.bore_m / T(4);
     const T sweptVolume_m3 = pistonArea_m2 * p.stroke_m;
     const T clearanceVolume_m3 = sweptVolume_m3 / (p.compressionRatio - T(1));
@@ -1492,7 +1752,7 @@ CombustionEngine<T> createV8AircraftEngine(const V8AircraftEngineParameters<T>& 
         auto& chamber = engine.getPipeComponent(engine.addPipeComponent(
             PipeFactory::createCylinder<T>(clearanceVolume_m3 + sweptVolume_m3, p.cylinderWallTemperature_Kelvin)));
         chamber.setWallThermalProperties(p.cylinderWallHeatCapacity_J_K, p.coolantConductance_W_K,
-                                         p.coolantTemperature_Kelvin);
+                                         p.coolantSystem.initialTemperature_K);
     }
     engine.addPipeComponent(PipeFactory::createAirInlet<T>());
 
@@ -1520,6 +1780,7 @@ CombustionEngine<T> createV8AircraftEngine(const V8AircraftEngineParameters<T>& 
     crankshaft.setSpeed_rad_s(p.initialSpeed_rad_s);
     engine.configureStarter(p.starter);
 
+    std::array<T, V8Pipe::cylinderCount> ignitionCycleAngle_rad{};
     for (std::size_t i = 0; i < V8Pipe::cylinderCount; ++i) {
         const bool bankB = i >= V8Pipe::cylinderCount / 2;
         const T firingAngle_rad = firingCycleAngle_deg[i] * degree + (bankB ? bankAngleShift_rad : T(0));
@@ -1538,16 +1799,22 @@ CombustionEngine<T> createV8AircraftEngine(const V8AircraftEngineParameters<T>& 
         engine.addValve(V8Connection::exhaustValve(i), p.exhaustValveDiameter_m, p.exhaustValveMaxLift_m,
                         p.exhaustValveOpening_rad, p.exhaustValveDuration_rad, -firingAngle_rad, T(0.5));
 
-        T ignitionAngle_rad = std::fmod(firingAngle_rad - p.ignitionAdvance_rad, fullTurn);
-        if (ignitionAngle_rad < T(0)) {
-            ignitionAngle_rad += fullTurn;
-        }
-        auto& magneto = engine.addMagneto(ignitionAngle_rad, p.sparkDuration_rad, p.magnetoMaxVoltage_V,
-                                          p.magnetoCornerSpeed_rad_s, p.magnetoPeakDragTorque_Nm);
-        engine.addSparkplug(V8Pipe::cylinder(i), ignitionAngle_rad, p.sparkDuration_rad, &magneto);
+        ignitionCycleAngle_rad[i] = firingAngle_rad - p.ignitionAdvance_rad;
     }
+    addDualIgnition(engine, p, ignitionCycleAngle_rad,
+                    [](std::size_t i) { return V8Pipe::cylinder(i); });
 
-    engine.addDriveshaft(p.propellerInertia_kgm2, p.propellerLoadCoefficient_Nms, p.reductionGearRatio);
+    auto& driveshaft = engine.addDriveshaft(p.propellerInertia_kgm2, p.propellerBearingFriction_Nms, p.reductionGearRatio);
+    driveshaft.setPropeller(p.propeller);
+    driveshaft.getPropeller()->setHubPosition_m(p.propellerHubX_m);
+    engine.setPropellerPitchMode(p.propellerPitchMode);
+    engine.setPropellerGovernorEngineRPM(p.propellerGovernorEngineRPM);
     engine.setClutchEngaged(true);
+    engine.addLubricationSystem(p.oilSystem);
+    std::vector<std::size_t> jackets;
+    for (std::size_t i = 0; i < V8Pipe::cylinderCount; ++i) {
+        jackets.push_back(V8Pipe::cylinder(i));
+    }
+    engine.addCoolantSystem(p.coolantSystem, jackets);
     return engine;
 }

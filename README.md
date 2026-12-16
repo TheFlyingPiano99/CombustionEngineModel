@@ -493,8 +493,47 @@ for readability. Each set of headers and its collector use the corresponding sim
 wall temperature. Fumes follow that bank's outward exhaust flow; flame bursts require fuel actually burning
 in the bank with outward flow. The plumes are stylized rather than a fluid simulation.
 
+An engineer stands on the deck behind the engine. She is pixiv's VRM 1.0 sample avatar
+(`VRM1_Constraint_Twist_Sample`, © pixiv Inc., [VRM Public License 1.0](https://vrm.dev/licenses/1.0/)),
+downloaded at configure time to `build/assets/engineer_girl.vrm` and checked by SHA-256. If the file cannot be
+downloaded or loaded, the view falls back to a simple procedural figure. The GLB/VRM loader drives the humanoid
+skeleton on the CPU: an animator blends a procedural idle (breathing, weight shifts, glances, blinks) with a wind brace
+whose strength follows the CFD airflow at her position. In the brace she leans into the wash, holds her hair,
+and holds her skirt down. VRM spring bones are pushed by the same wind. The avatar's own tags tell what they
+carry: the spring and bone names (`Hair`, `TopsUpperLeg`, `J_Sec_*`, Japanese names too) and the materials skinned to
+them (VRoid's `_CLOTH` / `_HAIR` suffixes). The bundled avatar has no skirt of her own: her clothes are a shirt
+(`Tops_01_CLOTH`, with hem and sleeve springs), shorts (`Bottoms_01_CLOTH`) and shoes. An avatar you load that does
+have one (VRoid's `Skirt` spring on `J_Sec_*_Skirt*` bones, or a `スカート` tag) has it found and blown the same way.
+Hair takes plain drag. Each cloth segment (skirt, shirt hem, sleeves) is a
+blade-element-style panel of the garment's own mesh: a flat plate (CN rising like 2π·sin α until it stalls, plus
+skin friction), blended with bluff-body drag for closed sleeves. Its swing settles where the air load balances the
+seams holding it and never exceeds 0.45 rad, so the clothes ruffle gently. Garments without spring bones (her
+shorts, the shirt body) flutter as well: each welded vertex is loaded the same way and moves along the load by at
+most its clearance from the body (at most 2 cm). No clothes clip into her: her own skin mesh is the collider. Each
+frame its triangles are skinned to the current pose and binned in a hash grid. Every welded cloth point lying under
+the skin, or within 2 mm of it, is pushed out along the skin's smooth normal to that 2 mm margin, in two passes for
+creases such as between the thighs or under the arms. This also lifts out the few spots where the avatar's own
+garments are tucked into the skin, such as her collar rim. The optional CFD cloth skirt is sewn to her animated hips and collides
+with capsules on her legs and hands. Linear-blend skinning and morph targets
+run each frame. She is drawn with an MToon-style textured toon shader and an inverted-hull outline. Press **F**
+in the 3D view to move the orbit between the engine and the engineer.
+
+You can replace the engineer with any VRM avatar, either VRM 1.0 or VRM 0.x (`.vrm`, binary glTF with a
+humanoid skeleton):
+- start with `CombustionEngineModel --avatar path/to/model.vrm`, or just `CombustionEngineModel model.vrm`;
+- or drop a `.vrm` file onto the 3D view window to swap her while the simulation runs.
+
+A VRM 0.x model is turned to face the engine like a 1.0 model. Its blend shapes, MToon properties and spring
+bones are translated to their 1.0 equivalents. The idle, the wind brace and the skirt scale with her hip height,
+so taller or smaller avatars fit too. If a model cannot be loaded, the error is printed and the current avatar
+stays. The extra CFD cloth skirt is off by default, since avatars bring their own clothes. Press **K**
+to put it on or take it off, or start with `--cloth-skirt` / `--no-cloth-skirt`. Check the licence of any
+model you choose (VRoid Hub and similar sites list each model's terms).
+
 | Key | Action |
 | --- | --- |
+| F (3D view) | Orbit the engine / the engineer |
+| K (3D view) | Cloth skirt on / off |
 | Up / Down | Open / close the throttle (hold Shift for fine steps) |
 | Page Up / Page Down | Full throttle / idle |
 | Right / Left | Richer / leaner mixture (hold Shift for fine steps) |

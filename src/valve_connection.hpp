@@ -68,6 +68,7 @@ public:
     }
 
     T getLift_m() const { return lift_m; }
+    T getCamToCrankRatio() const { return T(2) * std::numbers::pi_v<T> / cycleLength_rad; }
 
     // Angle within the valve cycle, in crankshaft radians in [0, cycle length).
     T getCycleAngle_rad() const { return cycleAngle_rad; }

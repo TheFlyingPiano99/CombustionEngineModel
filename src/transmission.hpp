@@ -108,8 +108,9 @@ private:
         const T momentum = crankInertia * crankshaft->getSpeed_rad_s()
                            + shaftInertia * driveshaft->getSpeed_rad_s() / gearRatio;
         const T crankSpeed = momentum / (crankInertia + shaftInertia / (gearRatio * gearRatio));
-        crankshaft->applyClutchSpeed_rad_s(crankSpeed);
-        driveshaft->setSpeed_rad_s(crankSpeed / gearRatio);
+        const T shaftSpeed = crankSpeed / gearRatio;
+        crankshaft->applyClutchSpeed_rad_s(crankSpeed, shaftInertia * (shaftSpeed - driveshaft->getSpeed_rad_s()));
+        driveshaft->setSpeed_rad_s(shaftSpeed);
         previousCrankAngle_rad = crankshaft->getAngle_rad();
     }
 

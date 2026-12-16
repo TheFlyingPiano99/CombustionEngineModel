@@ -1,14 +1,21 @@
 #pragma once
+#include <filesystem>
 #include <memory>
+#include <optional>
 #include "engine_scene_state.hpp"
+
+class CFD_simulation;
 
 // Create after the GLFW-backed dashboard, and destroy before it shuts GLFW down.
 class VulkanEngineView {
 public:
-    VulkanEngineView();
+    // The engineer is the VRM avatar at avatarPath (the bundled one when empty); see EngineScene. Dropping a
+    // .vrm file onto the window swaps her for that avatar.
+    explicit VulkanEngineView(const std::filesystem::path& avatarPath = {}, std::optional<bool> clothSkirt = {});
     ~VulkanEngineView();
     bool isOpen() const;
-    void draw(const EngineSceneState<float>& state);
+    // The airflow, if given, blows the engineer's clothes.
+    void draw(const EngineSceneState<float>& state, CFD_simulation* airflow = nullptr);
 
 private:
     struct Impl;

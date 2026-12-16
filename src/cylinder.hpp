@@ -55,6 +55,8 @@ public:
     T getPistonArea_m2() const { return pistonArea_m2; }
     T getPistonForce_N() const { return pistonForce_N; }
     T getPistonMass_kg() const { return pistonMass_kg; }
+    PipeComponent<T>& getCombustionChamber() { return *combustionChamber; }
+    const PipeComponent<T>& getCombustionChamber() const { return *combustionChamber; }
     T getChamberVolume_m3(T drop) const { return clearanceVolume_m3 + pistonArea_m2 * cylinderHeight_m * drop; }
     T getCrankcaseVolume_m3(T drop) const {
         return crankcaseClearanceVolume_m3 + pistonArea_m2 * cylinderHeight_m * (T(1) - drop);

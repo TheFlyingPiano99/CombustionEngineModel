@@ -1,5 +1,6 @@
 #pragma once
 #include <cmath>
+#include <cstddef>
 #include <numbers>
 #include "pipe_component.hpp"
 #include "magneto.hpp"
@@ -7,7 +8,12 @@
 template<class T>
 class Crankshaft;
 
-
+/*
+    Spark plug in a cylinder pipe, fed by one distributor output of a magneto. It sparks while the crank is
+    within firingAngleWindow_rad after firingAngle_rad (crank angle in one turn) and its magneto output carries
+    at least the jump voltage. A cylinder may hold several plugs (dual ignition): the crankshaft clears the
+    cylinders' spark state with clearSpark before applying the plugs, so any firing plug ignites the charge.
+*/
 template<class T>
 class SparkplugConnection {
 public:
@@ -22,12 +28,24 @@ public:
         this->crankshaft = crankshaft;
     }
 
-    void setMagneto(Magneto<T>* magneto) {
+    void setMagneto(Magneto<T>* magneto, std::size_t distributorOutput = 0) {
         this->magneto = magneto;
+        this->distributorOutput = distributorOutput;
     }
+
+    std::size_t getDistributorOutput() const { return distributorOutput; }
 
     bool isFiring() {
         return firing;
+    }
+
+    // True if the plug sparked at the last applied angle.
+    bool isSparking() const { return sparking; }
+
+    void clearSpark() {
+        if (pipeComponent) {
+            pipeComponent->setSpark(false);
+        }
     }
 
     void applyCrankshaftAngle_rad(T angle_rad) {
@@ -38,17 +56,11 @@ public:
             angleDifference += fullTurn;
         }
         firing = angleDifference <= firingAngleWindow_rad;
-        T voltage = T(0);
-        if (magneto) {
-            voltage = magneto->getVoltage();
-        }
-        if (pipeComponent) {
-            if (firing && voltage >= jumpVoltage) {   // Only create spark if the voltage exceeds the jump voltage
-                magneto->discharge();
-                pipeComponent->setSpark(true);
-                return;
-            }
-            pipeComponent->setSpark(false);
+        const T voltage = magneto ? magneto->getVoltage(distributorOutput) : T(0);
+        sparking = pipeComponent && firing && voltage >= jumpVoltage;
+        if (sparking) {
+            magneto->discharge();
+            pipeComponent->setSpark(true);
         }
     }
 
@@ -58,7 +70,9 @@ private:
     T firingAngle_rad;
     T firingAngleWindow_rad;
     bool firing = false;
+    bool sparking = false;
     Crankshaft<T>* crankshaft = nullptr;
     Magneto<T>* magneto = nullptr;
+    std::size_t distributorOutput = 0;
     T jumpVoltage = T(8000);
 };

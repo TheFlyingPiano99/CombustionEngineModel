@@ -1,5 +1,6 @@
 #pragma once
 #include <cmath>
+#include <utility>
 #include "fuel_composition.hpp"
 #include "constants.hpp"
 
@@ -52,7 +53,7 @@ public:
     GasConnection<T> connectGas(PipeComponent& other, T openingArea_m2,
                                 T dischargeCoefficient = T(0.7));
 
-    T getWallTemperature_Kelvin() const { return pipeTemperature_Kelvin; }
+    T getWallTemperature_Kelvin() const { return T(pipeTemperature_Kelvin); }
     double getTotalFuelBurned_kg() const { return totalFuelBurned_kg; }
     T getWallHeatCapacity_J_K() const { return wallHeatCapacity_J_K; }
     T getExternalHeatTransfer_W_K() const { return externalHeatTransfer_W_K; }
@@ -64,6 +65,31 @@ public:
         }
         pipeTemperature_Kelvin = wallTemperature_Kelvin;
     }
+
+    // Heat put into the wall from outside the gas (e.g. piston friction); ignored by an ideal reservoir wall.
+    void addWallHeat_J(T heat_J) {
+        if (wallHeatCapacity_J_K > T(0) && std::isfinite(heat_J)) {
+            pipeTemperature_Kelvin = std::max(1.0, pipeTemperature_Kelvin + double(heat_J) / double(wallHeatCapacity_J_K));
+        }
+    }
+
+    void setExternalHeatTransfer_W_K(T conductance_W_K) {
+        if (!std::isfinite(conductance_W_K) || conductance_W_K < T(0)) {
+            throw std::invalid_argument("External heat transfer must be finite and nonnegative");
+        }
+        externalHeatTransfer_W_K = conductance_W_K;
+    }
+
+    // Moves the surroundings, e.g. the coolant jacket following the coolant loop temperature.
+    void setExternalTemperature_Kelvin(T kelvin) {
+        if (!std::isfinite(kelvin) || kelvin <= T(0)) {
+            throw std::invalid_argument("External temperature must be positive and finite");
+        }
+        externalTemperature_Kelvin = kelvin;
+    }
+
+    // Heat the wall has given to its surroundings since the last call (negative if it took heat), then resets.
+    T takeExternalHeat_J() { return T(std::exchange(externalHeat_J, 0.0)); }
 
     // Gives the wall a finite thermal mass, so it is heated or cooled by the gas inside and exchanges heat
     // with the surroundings through the external conductance (h*A, e.g. cooling fins in the air flow).
@@ -90,16 +116,18 @@ public:
         }
         T heatFromWall_J = T(0);
         T fuelBurned_kg = T(0);
-        pressure_kPa = composition.evolve(timeStep, pipeTemperature_Kelvin, volume_m3, isSpark,
+        pressure_kPa = composition.evolve(timeStep, T(pipeTemperature_Kelvin), volume_m3, isSpark,
                                           heatTransferRate_per_s, &heatFromWall_J, wallHeatCapacity_J_K,
                                           &fuelBurned_kg);
         totalFuelBurned_kg += double(fuelBurned_kg);
         if (wallHeatCapacity_J_K > T(0)) {
             // The coupled integration never takes the wall past the gas temperature, so the wall receives
             // exactly the heat the gas lost; the external loss is then integrated exactly over the step.
-            const T wall = pipeTemperature_Kelvin - heatFromWall_J / wallHeatCapacity_J_K;
-            pipeTemperature_Kelvin = externalTemperature_Kelvin + (wall - externalTemperature_Kelvin)
-                * std::exp(-timeStep * externalHeatTransfer_W_K / wallHeatCapacity_J_K);
+            const double wall = pipeTemperature_Kelvin - double(heatFromWall_J) / double(wallHeatCapacity_J_K);
+            const double external = double(externalTemperature_Kelvin);
+            pipeTemperature_Kelvin = external + (wall - external)
+                * std::exp(-double(timeStep) * double(externalHeatTransfer_W_K) / double(wallHeatCapacity_J_K));
+            externalHeat_J += double(wallHeatCapacity_J_K) * (wall - pipeTemperature_Kelvin);
         }
         return pressure_kPa;
     }
@@ -145,7 +173,7 @@ private:
         composition = restored;
     }
 
-    T pipeTemperature_Kelvin = T(Constants::roomTemperature_Kelvin);
+    double pipeTemperature_Kelvin = Constants::roomTemperature_Kelvin;  // double: slow relaxation is below float resolution
     T wallHeatCapacity_J_K = T(0);
     T externalHeatTransfer_W_K = T(0);
     T externalTemperature_Kelvin = T(Constants::roomTemperature_Kelvin);
@@ -153,6 +181,7 @@ private:
     T volume_m3;
     T pressure_kPa;
     double totalFuelBurned_kg = 0;
+    double externalHeat_J = 0;
     bool fixedState = false;
     bool isSpark = false;
     FuelComposition<T> fixedComposition;

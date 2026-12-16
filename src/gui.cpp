@@ -46,6 +46,7 @@ namespace {
     constexpr Color phosphor{120, 255, 150, 255};
     constexpr Color dimPhosphor{70, 170, 100, 255};
     constexpr Color amberPhosphor{255, 180, 70, 255};
+    constexpr Color coolantPhosphor{110, 190, 255, 255};
 
     bool windowOpen = false;
     Texture2D crackleTexture{};
@@ -872,7 +873,7 @@ void GUI::draw(const EngineDashboardData& data) {
     if (history.empty() || data.simulatedTime_s > history.back().time_s) {
         history.push_back({data.simulatedTime_s, data.crankshaftRPM, data.propellerRPM, data.manifoldPressure_kPa,
                            data.power_kW, data.fuelFlow_kg_h, data.exhaustTemperature_K,
-                           data.cylinderHeadTemperature_K});
+                           data.cylinderHeadTemperature_K, data.oilTemperature_K, data.coolantTemperature_K});
     }
     while (!history.empty() && history.front().time_s < data.simulatedTime_s - historyWindow_s) {
         history.pop_front();
@@ -887,9 +888,10 @@ void GUI::draw(const EngineDashboardData& data) {
     };
 
     // Instrument needles have some inertia, like the real movements.
-    const std::array<float, 8> needleTargets{
+    const std::array<float, 10> needleTargets{
         data.crankshaftRPM, data.propellerRPM, data.manifoldPressure_kPa, data.power_kW, data.fuelFlow_kg_h,
-        data.airFuelRatio > 0 ? data.airFuelRatio : 20.0f, data.exhaustTemperature_K, data.cylinderHeadTemperature_K};
+        data.airFuelRatio > 0 ? data.airFuelRatio : 20.0f, data.exhaustTemperature_K, data.cylinderHeadTemperature_K,
+        data.oilTemperature_K, data.coolantTemperature_K};
     const float needleResponse = std::min(1.0f, GetFrameTime() * 10);
     for (std::size_t needle = 0; needle < needles.size(); ++needle) {
         const float target = std::isfinite(needleTargets[needle]) ? needleTargets[needle] : 0.0f;
@@ -983,7 +985,7 @@ void GUI::draw(const EngineDashboardData& data) {
         const Rectangle& plate = layout.gaugePlate;
         drawPlate(plate);
         const float cellWidth = plate.width / 2;
-        const float cellHeight = plate.height / 3;
+        const float cellHeight = plate.height / 4;
         const float radius = std::min(cellWidth, cellHeight) / 2 - 16;
         const auto center = [&](int column, int row) {
             return Vector2{plate.x + cellWidth * (float(column) + 0.5f), plate.y + cellHeight * (float(row) + 0.5f) - 14};
@@ -1007,6 +1009,19 @@ void GUI::draw(const EngineDashboardData& data) {
                   {.minimum = 200, .maximum = 700, .majorStep = 100, .minorDivisions = 4, .labelDivisor = 100,
                    .greenFrom = 300, .greenTo = 500, .redFrom = 550},
                   needles[7], format("%.0f K", data.cylinderHeadTemperature_K));
+        drawGauge(center(0, 3), radius, "OIL TEMP", "K x100",
+                  {.minimum = 200, .maximum = 500, .majorStep = 100, .minorDivisions = 4, .labelDivisor = 100,
+                   .greenFrom = 340, .greenTo = 390, .redFrom = 400},
+                  needles[8], format("%.0f K", data.oilTemperature_K));
+        {
+            const Vector2 oil = center(0, 3);
+            drawText(format("%.0f KPA", data.oilPressure_kPa), oil.x, oil.y + radius * 0.6f + 9, 10, dimCream,
+                     Align::center);
+        }
+        drawGauge(center(1, 3), radius, "COOLANT", "K x100",
+                  {.minimum = 200, .maximum = 500, .majorStep = 100, .minorDivisions = 4, .labelDivisor = 100,
+                   .greenFrom = 340, .greenTo = 380, .redFrom = 390},
+                  needles[9], format("%.0f K", data.coolantTemperature_K));
     }
 
     // CRT screens: strip charts and the exhaust oscilloscope
@@ -1041,7 +1056,9 @@ void GUI::draw(const EngineDashboardData& data) {
         {
             const auto exhaust = series(&HistoryPoint::exhaustTemperature_K, phosphor, "EXHAUST GAS");
             const auto head = series(&HistoryPoint::cylinderHeadTemperature_K, amberPhosphor, "CYL. HEAD");
-            drawChart(nextArea(), "TEMPERATURE K", now_s, 200, 1000, {&exhaust, &head});
+            const auto oil = series(&HistoryPoint::oilTemperature_K, cream, "OIL");
+            const auto coolant = series(&HistoryPoint::coolantTemperature_K, coolantPhosphor, "COOLANT");
+            drawChart(nextArea(), "TEMPERATURE K", now_s, 200, 1000, {&exhaust, &head, &oil, &coolant});
         }
         drawOscilloscope(nextArea(), data.exhaustPressureWave_kPa, data.exhaustPressureSamplePeriod_s);
         if (data.engineBlockPose) {

@@ -19,6 +19,9 @@ struct EngineDashboardData {
     float airFuelRatio = 0;                       // 0 at mixture cut-off
     float exhaustTemperature_K = 0;
     float cylinderHeadTemperature_K = 0;
+    float oilTemperature_K = 0;                   // oil sump temperature
+    float oilPressure_kPa = 0;                    // oil gallery gauge pressure
+    float coolantTemperature_K = 0;               // coolant jacket temperature
     std::optional<EngineBlockPose<float>> engineBlockPose;
     float throttle = 0;
     float mixture = 0;
@@ -107,10 +110,12 @@ private:
         float fuelFlow_kg_h;
         float exhaustTemperature_K;
         float cylinderHeadTemperature_K;
+        float oilTemperature_K;
+        float coolantTemperature_K;
     };
 
     std::deque<HistoryPoint> history;
     int draggedLever = -1;                        // lever held by the mouse: throttle, mixture, volume
-    std::array<float, 8> needles{};               // damped instrument needle positions
+    std::array<float, 10> needles{};               // damped instrument needle positions
     bool needlesPrimed = false;
 };

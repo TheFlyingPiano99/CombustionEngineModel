@@ -1,8 +1,14 @@
 #pragma once
 #include <array>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 #include <raymath.h>
+#include "character_animation.hpp"
 #include "engine_scene_state.hpp"
+#include "test_stand.hpp"
 
 struct EngineSceneVertex {
     Vector3 position;
@@ -10,9 +16,39 @@ struct EngineSceneVertex {
     Vector4 material;
 };
 
+// A skinned vertex of the engineer's avatar in scene units, with its texture coordinate.
+struct CharacterVertex {
+    Vector3 position;
+    Vector3 normal;
+    float u, v;
+};
+
 class EngineScene {
 public:
-    const std::vector<EngineSceneVertex>& build(const EngineSceneState<float>& state);
+    // Loads the engineer's VRM avatar - the given file, or the bundled one when empty; without an avatar a
+    // procedural engineer stands on the test stand. The avatar's own clothes are blown by the wind; the extra
+    // simulated cloth skirt is only sewn to her hips when clothSkirt asks for it.
+    explicit EngineScene(const std::filesystem::path& avatarPath = {}, std::optional<bool> clothSkirt = {});
+    ~EngineScene();
+
+    // Swaps in another VRM 0.x or 1.0 avatar; on failure keeps the current one and returns the error.
+    std::string loadAvatar(const std::filesystem::path& path, std::optional<bool> clothSkirt = {});
+    // The avatar's title (or file name), empty without an avatar.
+    const std::string& getAvatarName() const { return avatarName; }
+    // The extra CFD cloth skirt over the avatar, off unless asked for.
+    void setClothSkirt(bool enabled);
+    bool getClothSkirt() const { return clothSkirt; }
+
+    // With an airflow, the engineer's skirt and hair are blown by it and push back on it.
+    const std::vector<EngineSceneVertex>& build(const EngineSceneState<float>& state,
+                                                CFD_simulation* airflow = nullptr);
+
+    // The avatar, or null when it is unavailable; its vertices are skinned by the last build, in the order of
+    // the model's vertex array, so the model's indices, primitives and materials draw them.
+    const character::Model* getCharacterModel() const { return avatar.get(); }
+    const std::vector<CharacterVertex>& getCharacterVertices() const { return characterVertices; }
+    // The engineer's chest, in scene units, for a camera looking at her.
+    Vector3 getEngineerFocus() const;
 
 private:
     struct Plume {
@@ -20,9 +56,25 @@ private:
         float flame{};
     };
     void buildMesh(const EngineSceneState<float>& state);
+    void buildEngineer();
+    void buildSkirt();
+    void buildCharacter();
+    void resetEngineer(float propellerDiameter_m);
+    void dressSkirt();
+    void advanceAirflow(float dt, CFD_simulation* airflow);
 
     EngineSceneState<float> previous;
     bool sampled = false;
     std::array<Plume, 2> plumes{};
+    std::optional<EngineerGirl> engineer;
+    float engineerPropellerDiameter_m = 0;
     std::vector<EngineSceneVertex> vertices;
+
+    std::unique_ptr<character::Model> avatar;
+    std::string avatarName;
+    bool clothSkirt = false;
+    std::unique_ptr<character::Rig> rig;
+    std::unique_ptr<character::EngineerAnimator> animator;
+    std::vector<character::Rig::SkinnedVertex> skinned;
+    std::vector<CharacterVertex> characterVertices;
 };

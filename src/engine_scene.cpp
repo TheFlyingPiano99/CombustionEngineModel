@@ -1,7 +1,9 @@
 #include "engine_scene.hpp"
 #include <algorithm>
 #include <cmath>
+#include <iostream>
 #include <numbers>
+#include <string>
 
 namespace {
     constexpr float tau = 2 * std::numbers::pi_v<float>;
@@ -66,9 +68,112 @@ namespace {
         return {0.25f + 0.65f * warmth, 0.31f - 0.17f * warmth + 0.32f * glow,
                 0.39f - 0.33f * warmth, 0.8f * glow};
     }
+
+    constexpr float unitsPerMeter = test_stand::unitsPerMeter;
+    constexpr int bladeCount = 3;
+    constexpr float spinnerRadius = 0.56f;
+
+    // Faces of a closed surface wound so their normals point away from an interior point.
+    void outwardQuad(Mesh& mesh, Vector3 a, Vector3 b, Vector3 c, Vector3 d, Vector3 inside, Vector4 material) {
+        const auto n = Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(c, a));
+        if (Vector3DotProduct(n, Vector3Subtract(a, inside)) < 0) {
+            std::swap(b, d);
+        }
+        quad(mesh, a, b, c, d, material);
+    }
+
+    /*
+        A tractor blade along +Z of the hub frame, turning toward -Y and pulling toward +X. Stations give a
+        round shank, a planform widest at 60% radius and a rounded tip; the pitch angle follows a constant
+        geometric pitch of 0.8 diameters, and the sections are cambered airfoils thinning toward the tip.
+    */
+    void blade(Mesh& mesh, Vector3 hub, Matrix spin, float radius) {
+        struct Station {
+            float r, chord, thickness;
+        };
+        constexpr Station stations[] = {
+            {0.10f, 0.075f, 0.95f}, {0.18f, 0.085f, 0.70f}, {0.26f, 0.125f, 0.36f}, {0.36f, 0.160f, 0.22f},
+            {0.48f, 0.178f, 0.15f}, {0.60f, 0.182f, 0.12f}, {0.72f, 0.172f, 0.10f}, {0.82f, 0.152f, 0.085f},
+            {0.90f, 0.124f, 0.075f}, {0.95f, 0.096f, 0.07f}, {0.985f, 0.058f, 0.07f}, {1.0f, 0.020f, 0.07f}};
+        constexpr float profile[] = {0.0f, 0.02f, 0.07f, 0.16f, 0.30f, 0.48f, 0.66f, 0.84f, 1.0f};
+        constexpr int sides = std::size(profile);
+        constexpr float pitchPerRadius = 1.6f; // 0.8 diameters
+        const Vector4 paint{0.10f, 0.11f, 0.12f, 0};
+        const Vector4 tipPaint{0.95f, 0.78f, 0.10f, 0};
+        const auto section = [&](const Station& s) {
+            std::array<Vector3, 2 * sides - 2> ring;
+            const float beta = std::atan(pitchPerRadius / (tau * s.r));
+            const float chord = s.chord * radius;
+            const Vector3 alongChord{-std::sin(beta), std::cos(beta), 0}; // leading to trailing edge
+            const Vector3 suction{std::cos(beta), std::sin(beta), 0};     // faces forward
+            for (int i = 0; i < sides; ++i) {
+                const float x = profile[i];
+                const float half = 5 * s.thickness * (0.2969f * std::sqrt(x) - 0.126f * x - 0.3516f * x * x
+                                                      + 0.2843f * x * x * x - 0.1036f * x * x * x * x);
+                const float camber = 0.25f * s.thickness * 4 * x * (1 - x) * std::min(1.0f, 3 * (s.r - 0.1f));
+                const auto at = [&](float normal) {
+                    const Vector3 local = Vector3Add(Vector3Add({0, 0, s.r * radius},
+                        Vector3Scale(alongChord, (x - 0.35f) * chord)), Vector3Scale(suction, normal * chord));
+                    return Vector3Add(hub, Vector3Transform(local, spin));
+                };
+                ring[i] = at(camber + half);
+                if (i > 0 && i < sides - 1) {
+                    ring[2 * sides - 2 - i] = at(camber - half);
+                }
+            }
+            return std::pair{ring, Vector3Add(hub, Vector3Transform({0, 0, s.r * radius}, spin))};
+        };
+        auto [inner, innerCenter] = section(stations[0]);
+        for (std::size_t k = 1; k < std::size(stations); ++k) {
+            const auto [outer, outerCenter] = section(stations[k]);
+            const Vector4 material = stations[k].r > 0.93f ? tipPaint : paint;
+            const auto center = Vector3Lerp(innerCenter, outerCenter, 0.5f);
+            for (std::size_t i = 0; i < inner.size(); ++i) {
+                const std::size_t j = (i + 1) % inner.size();
+                outwardQuad(mesh, inner[i], inner[j], outer[j], outer[i], center, material);
+            }
+            inner = outer;
+            innerCenter = outerCenter;
+        }
+        for (std::size_t i = 0; i < inner.size(); ++i) {
+            const std::size_t j = (i + 1) % inner.size();
+            const auto n = Vector3CrossProduct(Vector3Subtract(inner[i], innerCenter),
+                                               Vector3Subtract(inner[j], innerCenter));
+            const auto radial = Vector3Subtract(innerCenter, hub);
+            if (Vector3DotProduct(n, radial) > 0) {
+                tri(mesh, innerCenter, inner[i], inner[j], tipPaint);
+            } else {
+                tri(mesh, innerCenter, inner[j], inner[i], tipPaint);
+            }
+        }
+    }
+
+    // Ogive spinner from the backplate at x0 to the point at x1.
+    void spinner(Mesh& mesh, float x0, float x1, float radius, Vector4 material) {
+        constexpr int segments = 7;
+        const auto profile = [&](int i) {
+            const float t = float(i) / segments;
+            return std::pair{x0 + (x1 - x0) * t, radius * std::sqrt(std::max(0.0f, 1 - t * t * t))};
+        };
+        for (int i = 0; i < segments; ++i) {
+            const auto [xa, ra] = profile(i);
+            const auto [xb, rb] = profile(i + 1);
+            tube(mesh, {xa, 0, 0}, {xb, 0, 0}, ra, i + 1 == segments ? 0 : rb, material, i == 0);
+        }
+    }
 }
 
-const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<float>& state) {
+const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<float>& state,
+                                                       CFD_simulation* airflow) {
+    const float propellerDiameter_m = state.propellerDiameter_m > 0 ? state.propellerDiameter_m : 2.1f;
+    if (!sampled || state.time_s < previous.time_s || !engineer
+        || propellerDiameter_m != engineerPropellerDiameter_m) {
+        // A new run: the engineer's clothes settle again from rest.
+        resetEngineer(propellerDiameter_m);
+    }
+    if (sampled && state.time_s > previous.time_s) {
+        advanceAirflow(float(state.time_s - previous.time_s), airflow);
+    }
     if (!sampled || state.time_s < previous.time_s) {
         plumes = {};
     } else if (state.time_s > previous.time_s) {
@@ -89,6 +194,14 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     previous = state;
     vertices.clear();
     buildMesh(state);
+    if (rig) {
+        if (clothSkirt) {
+            buildSkirt();
+        }
+        buildCharacter();
+    } else {
+        buildEngineer();
+    }
     return vertices;
 }
 
@@ -160,18 +273,22 @@ void EngineScene::buildMesh(const EngineSceneState<float>& state) {
         }
     }
 
-    const Vector3 hub{1.60f, 0, 0};
-    for (int blade = 0; blade < 3; ++blade) {
-        const float angle = state.propellerAngle_rad + tau * float(blade) / 3;
-        const auto spin = MatrixRotateX(angle);
-        const auto bladePoint = [&](float radius, float sweep) {
-            return Vector3Add(hub, Vector3Transform({0, sweep, radius}, spin));
-        };
-        box(mesh, bladePoint(0.59f, 0), {0.041f, 0.088f, 0.44f}, dark, spin);
-        box(mesh, bladePoint(1.08f, -0.021f), {0.035f, 0.062f, 0.085f}, brass, spin);
+    // Engine bearer lugs, moving with the block.
+    for (const float xMount : {-0.68f, 0.68f}) {
+        for (const float yMount : {-0.44f, 0.44f}) {
+            box(mesh, {xMount, yMount, -0.30f}, {0.10f, 0.07f, 0.05f}, dark);
+        }
     }
-    tube(mesh, {1.49f, 0, 0}, {1.77f, 0, 0}, 0.18f, 0.14f, steel);
-    tube(mesh, {1.77f, 0, 0}, {1.90f, 0, 0}, 0.14f, 0.025f, brass);
+
+    const float propellerDiameter_m = state.propellerDiameter_m > 0 ? state.propellerDiameter_m : 2.1f;
+    const float bladeRadius = 0.5f * propellerDiameter_m * unitsPerMeter;
+    const Vector3 hub{1.78f, 0, 0};
+    for (int index = 0; index < bladeCount; ++index) {
+        const float angle = state.propellerAngle_rad + tau * float(index) / bladeCount;
+        blade(mesh, hub, MatrixRotateX(angle), bladeRadius);
+    }
+    tube(mesh, {1.50f, 0, 0}, {1.60f, 0, 0}, spinnerRadius, spinnerRadius, steel);
+    spinner(mesh, 1.60f, 2.55f, spinnerRadius, {0.70f, 0.12f, 0.10f, 0});
 
     const auto& [roll, pitch, yaw] = state.block.orientation_rad;
     const auto& [x, y, z] = state.block.position_m;
@@ -182,13 +299,388 @@ void EngineScene::buildMesh(const EngineSceneState<float>& state) {
         vertex.position = Vector3Add(Vector3Transform(vertex.position, rotation), offset);
         vertex.normal = Vector3Transform(vertex.normal, rotation);
     }
-    box(mesh, {0, 0, -1.48f}, {2.30f, 1.65f, 0.08f}, {0.19f, 0.23f, 0.26f, 0});
+    // Fixed test stand: its deck sits a quarter metre below the propeller disc, worst-case block offset included.
+    const float deckTop = test_stand::deckHeight_m(propellerDiameter_m) * unitsPerMeter;
+    const Vector4 standPaint{0.30f, 0.34f, 0.30f, 0};
+    // Long enough aft for the engineer standing behind the engine.
+    box(mesh, {-1.40f, 0, deckTop - 0.08f}, {4.00f, 2.10f, 0.08f}, {0.19f, 0.23f, 0.26f, 0});
+    constexpr float bearerZ = -0.56f;
+    for (const float side : {-1.0f, 1.0f}) {
+        box(mesh, {0, 0.44f * side, bearerZ}, {0.95f, 0.06f, 0.06f}, standPaint);
+        for (const float xPost : {-0.85f, 0.85f}) {
+            const Vector3 top{xPost, 0.44f * side, bearerZ - 0.06f};
+            const Vector3 foot{xPost * 1.25f, 1.05f * side, deckTop};
+            tube(mesh, foot, top, 0.075f, 0.06f, standPaint);
+            box(mesh, foot, {0.18f, 0.15f, 0.025f}, dark);
+        }
+        tube(mesh, {-1.06f, 1.05f * side, deckTop + 0.1f}, {0.85f, 0.44f * side, bearerZ - 0.08f},
+             0.035f, 0.035f, standPaint);
+    }
     for (const float xMount : {-0.68f, 0.68f}) {
-        for (const float yMount : {-0.40f, 0.40f}) {
-            const Vector3 foot{xMount, 1.6f * yMount, -1.39f};
-            const Vector3 block = Vector3Add(Vector3Transform({xMount, yMount, -0.24f}, rotation), offset);
-            tube(mesh, foot, block, 0.052f, 0.052f, steel);
-            box(mesh, foot, {0.15f, 0.13f, 0.025f}, dark);
+        for (const float yMount : {-0.44f, 0.44f}) {
+            // Rubber isolators between the moving lugs and the fixed bearers.
+            const Vector3 lug = Vector3Add(Vector3Transform({xMount, yMount, -0.35f}, rotation), offset);
+            tube(mesh, {xMount, yMount, bearerZ + 0.06f}, lug, 0.06f, 0.05f, dark);
+        }
+    }
+}
+
+namespace {
+    Vector3 toScene(const std::array<float, 3>& world_m) {
+        return {world_m[0] * unitsPerMeter, world_m[1] * unitsPerMeter, world_m[2] * unitsPerMeter};
+    }
+
+    void outwardTri(Mesh& mesh, Vector3 a, Vector3 b, Vector3 c, Vector3 inside, Vector4 material) {
+        const auto n = Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(c, a));
+        if (Vector3LengthSqr(n) < 1e-14f) {
+            return;
+        }
+        if (Vector3DotProduct(n, Vector3Subtract(a, inside)) < 0) {
+            std::swap(b, c);
+        }
+        tri(mesh, a, b, c, material);
+    }
+
+    // Cloth seen from both sides.
+    void twoSidedQuad(Mesh& mesh, Vector3 a, Vector3 b, Vector3 c, Vector3 d, Vector4 material) {
+        if (Vector3LengthSqr(Vector3CrossProduct(Vector3Subtract(c, a), Vector3Subtract(d, b))) < 1e-14f) {
+            return;
+        }
+        quad(mesh, a, b, c, d, material);
+        quad(mesh, a, d, c, b, material);
+    }
+
+    // Placed through the engineer's local frame (metres, feet at the origin, facing +X).
+    struct Figure {
+        Mesh& mesh;
+        const EngineerGirl& girl;
+
+        Vector3 at(Vector3 local) const { return toScene(girl.toWorld({local.x, local.y, local.z})); }
+
+        void ellipsoid(Vector3 centre, Vector3 radii, Vector4 material, int slices = 12, int stacks = 7) const {
+            const auto point = [&](int stack, int slice) {
+                const float polar = std::numbers::pi_v<float> * float(stack) / float(stacks);
+                const float azimuth = tau * float(slice) / float(slices);
+                return at({centre.x + radii.x * std::sin(polar) * std::cos(azimuth),
+                           centre.y + radii.y * std::sin(polar) * std::sin(azimuth),
+                           centre.z + radii.z * std::cos(polar)});
+            };
+            const auto inside = at(centre);
+            for (int stack = 0; stack < stacks; ++stack) {
+                for (int slice = 0; slice < slices; ++slice) {
+                    const auto a = point(stack, slice), b = point(stack, slice + 1);
+                    const auto c = point(stack + 1, slice + 1), d = point(stack + 1, slice);
+                    if (stack == 0) {
+                        outwardTri(mesh, a, c, d, inside, material);
+                    } else if (stack + 1 == stacks) {
+                        outwardTri(mesh, a, b, c, inside, material);
+                    } else {
+                        outwardQuad(mesh, a, b, c, d, inside, material);
+                    }
+                }
+            }
+        }
+
+        void limb(Vector3 a, Vector3 b, float r0, float r1, Vector4 material) const {
+            tube(mesh, at(a), at(b), r0 * unitsPerMeter, r1 * unitsPerMeter, material);
+        }
+
+        void block(Vector3 centre, Vector3 half, Vector4 material) const {
+            const auto rotation = MatrixRotateZ(girl.getHeading_rad());
+            box(mesh, at(centre), Vector3Scale(half, unitsPerMeter), material, rotation);
+        }
+    };
+}
+
+namespace {
+    // The avatar's model space (Y up, facing +Z, her left +X) is the engineer's local frame (facing +X, left +Y,
+    // Z up) with its axes cycled.
+    std::array<float, 3> modelToWorld(const EngineerGirl& girl, const character::Vec3& p) {
+        return girl.toWorld({p.z, p.x, p.y});
+    }
+
+    std::array<float, 3> modelToWorldDirection(const EngineerGirl& girl, const character::Vec3& d) {
+        const float c = std::cos(girl.getHeading_rad()), s = std::sin(girl.getHeading_rad());
+        return {c * d.z - s * d.x, s * d.z + c * d.x, d.y};
+    }
+
+    character::Vec3 worldToModelDirection(const EngineerGirl& girl, const std::array<float, 3>& d) {
+        const float c = std::cos(girl.getHeading_rad()), s = std::sin(girl.getHeading_rad());
+        return {-s * d[0] + c * d[1], d[2], c * d[0] + s * d[1]};
+    }
+}
+
+namespace {
+#ifdef ENGINE_CHARACTER_MODEL
+    const std::filesystem::path bundledAvatar{ENGINE_CHARACTER_MODEL};
+#else
+    const std::filesystem::path bundledAvatar;
+#endif
+}
+
+EngineScene::EngineScene(const std::filesystem::path& avatarPath, std::optional<bool> clothSkirt) {
+    const std::filesystem::path path = avatarPath.empty() ? bundledAvatar : avatarPath;
+    if (path.empty()) {
+        return;
+    }
+    if (const std::string error = loadAvatar(path, clothSkirt); !error.empty()) {
+        std::cerr << "Engineer avatar unavailable (" << error << ")";
+        if (!avatarPath.empty() && !bundledAvatar.empty() && loadAvatar(bundledAvatar, clothSkirt).empty()) {
+            std::cerr << "; using the bundled avatar\n";
+        } else {
+            std::cerr << "; drawing the procedural engineer\n";
+        }
+    }
+}
+
+EngineScene::~EngineScene() = default;
+
+std::string EngineScene::loadAvatar(const std::filesystem::path& path, std::optional<bool> clothSkirtEnabled) {
+    std::unique_ptr<character::Model> next;
+    try {
+        next = std::make_unique<character::Model>(character::Model::load(path));
+    } catch (const std::exception& error) {
+        return error.what();
+    }
+    animator.reset();
+    rig.reset();
+    avatar = std::move(next);
+    avatarName = avatar->title.empty() ? path.stem().string() : avatar->title;
+    clothSkirt = clothSkirtEnabled.value_or(false);
+    characterVertices.clear();
+    if (engineer) {
+        resetEngineer(engineerPropellerDiameter_m);
+    }
+    return {};
+}
+
+void EngineScene::setClothSkirt(bool enabled) {
+    if (enabled == clothSkirt) {
+        return;
+    }
+    clothSkirt = enabled;
+    if (enabled && engineer && rig) {
+        // A fresh skirt is hung below her waist where she stands now.
+        engineer = test_stand::makeEngineer(engineerPropellerDiameter_m);
+        engineer->setTailsEnabled(false);
+        dressSkirt();
+    }
+}
+
+Vector3 EngineScene::getEngineerFocus() const {
+    if (engineer && rig) {
+        const character::Vec3 chest = character::lerp(rig->position("hips"), rig->position("head"), 0.55f);
+        return toScene(modelToWorld(*engineer, chest));
+    }
+    return engineer ? toScene(engineer->toWorld({0, 0, 1.1f})) : Vector3{};
+}
+
+void EngineScene::resetEngineer(float propellerDiameter_m) {
+    engineer = test_stand::makeEngineer(propellerDiameter_m);
+    engineerPropellerDiameter_m = propellerDiameter_m;
+    if (!avatar) {
+        return;
+    }
+    // The avatar's own long hair replaces the twin tails; the pleated skirt is sewn to her hips.
+    engineer->setTailsEnabled(false);
+    animator.reset();
+    rig = std::make_unique<character::Rig>(*avatar);
+    animator = std::make_unique<character::EngineerAnimator>(*rig);
+    animator->update(1.0f / 60, [](const character::Vec3&) { return character::Vec3{}; });
+    if (clothSkirt) {
+        dressSkirt();
+    }
+}
+
+/*
+    The skirt's waistband follows her hips, just below the hem of her oversized shirt, over her shorts. Her hips,
+    thighs, shins and forearms are tapered capsules the cloth cannot pass through, so a hand pressing the skirt
+    down holds it. The sizes were fitted to the bundled avatar and scale with the avatar's body.
+*/
+void EngineScene::dressSkirt() {
+    const float s = rig->bodyScale();
+    const EngineerGirl& girl = *engineer;
+    const auto& model = rig->model();
+    const int hips = model.bone("hips");
+    const character::Quat turn = rig->normalizedWorld("hips");
+    const character::Vec3 belowHips = character::Vec3{0, -0.028f, 0.0014f} * s;
+    const character::Vec3 centre = rig->world(hips).translation + turn * belowHips;
+    engineer->attachWaist({modelToWorld(girl, centre), modelToWorldDirection(girl, turn * character::Vec3{0, 0, 1}),
+                           modelToWorldDirection(girl, turn * character::Vec3{1, 0, 0}),
+                           modelToWorldDirection(girl, turn * character::Vec3{0, 1, 0}), 0.118f * s, 0.158f * s},
+                          0.30f * s);
+    std::vector<EngineerGirl::Capsule> body;
+    const auto capsule = [&](const std::string& a, const std::string& b, float radiusA, float radiusB) {
+        if (model.bone(a) >= 0 && model.bone(b) >= 0) {
+            body.push_back({modelToWorld(girl, rig->position(a)), modelToWorld(girl, rig->position(b)), radiusA * s,
+                            radiusB * s});
+        }
+    };
+    capsule("leftUpperLeg", "rightUpperLeg", 0.10f, 0.10f);
+    for (const std::string side : {"left", "right"}) {
+        capsule(side + "UpperLeg", side + "LowerLeg", 0.085f, 0.065f);
+        capsule(side + "LowerLeg", side + "Foot", 0.06f, 0.05f);
+        capsule(side + "LowerArm", side + "Hand", 0.04f, 0.035f);
+    }
+    engineer->setBodyCapsules(std::move(body));
+}
+
+void EngineScene::advanceAirflow(float dt, CFD_simulation* airflow) {
+    const auto field = airflow ? airflow->getField() : nullptr;
+    const auto wind = [&](const std::array<float, 3>& position) {
+        return field ? field->sampleVelocity(position) : std::array<float, 3>{};
+    };
+    if (animator) {
+        // Her pose, hair and clothes answer the wind she stands in, read just outside her voxelised body (her
+        // clothes lie on its surface); the skirt then follows her hips.
+        const EngineerGirl& girl = *engineer;
+        animator->update(std::min(dt, 0.1f), [&](const character::Vec3& point) {
+            const auto at = girl.outsideAirflowObstacles(modelToWorld(girl, point), field ? 1.5f * field->cell_m : 0.0f);
+            return worldToModelDirection(girl, field ? field->sampleAirVelocity(at) : std::array<float, 3>{});
+        });
+    }
+    std::vector<CFD_simulation::BodyForce> forces;
+    if (!rig || clothSkirt) {
+        if (rig) {
+            dressSkirt();
+        }
+        engineer->advance(dt, wind);
+        forces = engineer->getAirForces();
+    }
+    if (airflow) {
+        if (rig) {
+            for (const auto& force : rig->airForces()) {
+                forces.push_back({modelToWorld(*engineer, force.point), modelToWorldDirection(*engineer, force.force_N)});
+            }
+        }
+        airflow->setBodyForces(std::move(forces));
+    }
+}
+
+void EngineScene::buildCharacter() {
+    rig->skin(skinned);
+    const EngineerGirl& girl = *engineer;
+    const auto& model = rig->model();
+    characterVertices.resize(skinned.size());
+    for (std::size_t i = 0; i < skinned.size(); ++i) {
+        const auto n = modelToWorldDirection(girl, skinned[i].normal);
+        characterVertices[i] = {toScene(modelToWorld(girl, skinned[i].position)), Vector3Normalize({n[0], n[1], n[2]}),
+                                model.vertices[i].u, model.vertices[i].v};
+    }
+}
+
+/*
+    The toon engineer: lace-up boots, black thigh-high stockings, bike shorts under a pleated navy skirt, an
+    orange mechanic's top with a tool belt, a wrench in her right hand, brass goggles pushed up on her rosy
+    pink hair and twin tails. The skirt and the tails are her cloth and hair simulation.
+*/
+void EngineScene::buildEngineer() {
+    const EngineerGirl& girl = *engineer;
+    const Figure figure{vertices, girl};
+    constexpr Vector4 skin{0.98f, 0.82f, 0.72f, 0};
+    constexpr Vector4 hair{0.97f, 0.52f, 0.68f, 0};
+    constexpr Vector4 boots{0.30f, 0.18f, 0.10f, 0};
+    constexpr Vector4 stockings{0.06f, 0.06f, 0.08f, 0};
+    constexpr Vector4 shorts{0.10f, 0.10f, 0.16f, 0};
+    constexpr Vector4 top{0.96f, 0.50f, 0.12f, 0};
+    constexpr Vector4 leather{0.40f, 0.24f, 0.12f, 0};
+    constexpr Vector4 white{0.97f, 0.97f, 1.0f, 0};
+    constexpr Vector4 iris{0.24f, 0.36f, 0.82f, 0};
+    constexpr Vector4 highlight{1, 1, 1, 0.9f};
+    constexpr Vector4 blush{0.98f, 0.58f, 0.62f, 0};
+    constexpr Vector4 lens{0.25f, 0.90f, 0.95f, 0.6f};
+
+    for (const float side : {-1.0f, 1.0f}) {
+        const float y = 0.085f * side;
+        figure.block({0.035f, y, 0.045f}, {0.105f, 0.048f, 0.045f}, boots);
+        figure.limb({0, y, 0.06f}, {0, y, 0.33f}, 0.056f, 0.052f, boots);
+        figure.limb({0.051f, y, 0.20f}, {0.053f, y, 0.30f}, 0.008f, 0.008f, white);  // laces
+        figure.limb({0, y, 0.32f}, {0, y, 0.63f}, 0.050f, 0.064f, stockings);
+        figure.limb({0, y, 0.61f}, {0, y, 0.645f}, 0.067f, 0.067f, white);           // stocking band
+        figure.limb({0, y, 0.64f}, {0, y * 0.95f, 0.81f}, 0.066f, 0.072f, skin);
+    }
+    figure.ellipsoid({0, 0, 0.85f}, {0.105f, 0.155f, 0.085f}, shorts);
+    figure.ellipsoid({0, 0, 1.00f}, {0.088f, 0.118f, 0.10f}, top);
+    figure.ellipsoid({0.005f, 0, 1.16f}, {0.098f, 0.145f, 0.13f}, top);
+    figure.limb({0, 0, 0.915f}, {0, 0, 0.955f}, 0.142f, 0.142f, leather);              // tool belt
+    figure.block({0.05f, -0.11f, 0.90f}, {0.035f, 0.025f, 0.045f}, leather);           // pouch
+    figure.block({0.14f, 0, 0.935f}, {0.004f, 0.022f, 0.016f}, {0.80f, 0.70f, 0.30f, 0}); // buckle
+    figure.limb({0, 0, 1.26f}, {0, 0, 1.37f}, 0.036f, 0.034f, skin);
+
+    // Arms: the right one holding a wrench, the left on her hip.
+    figure.ellipsoid({0, -0.155f, 1.235f}, {0.05f, 0.05f, 0.05f}, top, 8, 5);
+    figure.ellipsoid({0, 0.155f, 1.235f}, {0.05f, 0.05f, 0.05f}, top, 8, 5);
+    figure.limb({0, -0.16f, 1.24f}, {0.03f, -0.20f, 1.03f}, 0.042f, 0.036f, top);
+    figure.limb({0.03f, -0.20f, 1.03f}, {0.12f, -0.19f, 0.90f}, 0.034f, 0.028f, skin);
+    figure.ellipsoid({0.135f, -0.19f, 0.88f}, {0.03f, 0.025f, 0.035f}, skin, 8, 5);
+    figure.limb({0.14f, -0.19f, 0.92f}, {0.17f, -0.19f, 0.66f}, 0.012f, 0.012f, {0.62f, 0.68f, 0.70f, 0});
+    figure.block({0.172f, -0.19f, 0.645f}, {0.012f, 0.032f, 0.022f}, {0.62f, 0.68f, 0.70f, 0});
+    figure.limb({0, 0.16f, 1.24f}, {-0.02f, 0.235f, 1.06f}, 0.042f, 0.036f, top);
+    figure.limb({-0.02f, 0.235f, 1.06f}, {0.03f, 0.15f, 0.96f}, 0.034f, 0.028f, skin);
+    figure.ellipsoid({0.04f, 0.14f, 0.955f}, {0.03f, 0.025f, 0.035f}, skin, 8, 5);
+
+    // Head: big anime eyes, blush, small smile, hair cap and bangs, goggles.
+    constexpr float h = EngineerGirl::headHeight_m;
+    figure.ellipsoid({0, 0, h}, {0.10f, 0.094f, 0.112f}, skin, 14, 8);
+    for (const float side : {-1.0f, 1.0f}) {
+        figure.ellipsoid({0.080f, 0.036f * side, h - 0.008f}, {0.016f, 0.024f, 0.031f}, white, 10, 6);
+        figure.ellipsoid({0.090f, 0.035f * side, h - 0.010f}, {0.010f, 0.018f, 0.025f}, iris, 10, 6);
+        figure.ellipsoid({0.097f, 0.030f * side, h - 0.001f}, {0.004f, 0.006f, 0.008f}, highlight, 6, 4);
+        figure.ellipsoid({0.084f, 0.055f * side, h - 0.040f}, {0.008f, 0.016f, 0.007f}, blush, 8, 4);
+        figure.limb({0.087f, 0.020f * side, h + 0.035f}, {0.086f, 0.052f * side, h + 0.030f}, 0.004f, 0.004f, hair);
+    }
+    figure.ellipsoid({0.090f, 0, h - 0.060f}, {0.006f, 0.014f, 0.004f}, {0.75f, 0.25f, 0.30f, 0}, 8, 4);
+    figure.ellipsoid({-0.022f, 0, h + 0.018f}, {0.103f, 0.104f, 0.113f}, hair, 14, 8);
+    for (int strand = 0; strand < 7; ++strand) {
+        const float y = (float(strand) - 3) * 0.024f;
+        const float length = 0.045f + 0.012f * float((strand * 5) % 3);
+        const Vector3 root{0.065f, y * 1.1f, h + 0.085f};
+        const Vector3 tip{0.098f, y * 1.25f, h + 0.085f - length};
+        figure.limb(root, tip, 0.016f, 0.002f, hair);
+    }
+    figure.ellipsoid({-0.005f, 0, h + 0.075f}, {0.112f, 0.108f, 0.014f}, leather, 14, 3);  // goggle strap
+    for (const float side : {-1.0f, 1.0f}) {
+        figure.limb({0.078f, 0.040f * side, h + 0.075f}, {0.105f, 0.040f * side, h + 0.080f}, 0.026f, 0.026f,
+                    brass);
+        figure.limb({0.104f, 0.040f * side, h + 0.080f}, {0.108f, 0.040f * side, h + 0.081f}, 0.020f, 0.020f,
+                    lens);
+    }
+
+    // Twin tails, from their hair ties down the simulated chains.
+    for (int side = 0; side < 2; ++side) {
+        const auto& tail = girl.getTail(side);
+        const auto tie = toScene(tail[1]);
+        tube(vertices, Vector3Subtract(tie, {0, 0, 0.02f * unitsPerMeter}), Vector3Add(tie, {0, 0, 0.02f * unitsPerMeter}),
+             0.028f * unitsPerMeter, 0.028f * unitsPerMeter, {0.30f, 0.80f, 0.85f, 0});
+        for (std::size_t i = 0; i + 1 < tail.size(); ++i) {
+            const float t0 = float(i) / float(tail.size() - 1), t1 = float(i + 1) / float(tail.size() - 1);
+            const float r0 = 0.032f - 0.026f * t0, r1 = 0.032f - 0.026f * t1;
+            tube(vertices, toScene(tail[i]), toScene(tail[i + 1]), r0 * unitsPerMeter, r1 * unitsPerMeter, hair);
+        }
+    }
+    buildSkirt();
+}
+
+// The pleated skirt: alternating pleat shades, a white hem stripe.
+void EngineScene::buildSkirt() {
+    const EngineerGirl& girl = *engineer;
+    constexpr Vector4 white{0.97f, 0.97f, 1.0f, 0};
+    constexpr Vector4 pleats[] = {{0.12f, 0.16f, 0.38f, 0}, {0.08f, 0.11f, 0.29f, 0}};
+    constexpr int rows = EngineerGirl::skirtRows;
+    for (int row = 0; row + 1 < rows; ++row) {
+        for (int column = 0; column < EngineerGirl::skirtColumns; ++column) {
+            const auto a = toScene(girl.getSkirtNode(row, column));
+            const auto b = toScene(girl.getSkirtNode(row, column + 1));
+            const auto c = toScene(girl.getSkirtNode(row + 1, column + 1));
+            const auto d = toScene(girl.getSkirtNode(row + 1, column));
+            const auto& material = pleats[column % 2];
+            if (row + 2 < rows) {
+                twoSidedQuad(vertices, a, b, c, d, material);
+            } else {
+                const auto e = Vector3Lerp(b, c, 0.82f), f = Vector3Lerp(a, d, 0.82f);
+                twoSidedQuad(vertices, a, b, e, f, material);
+                twoSidedQuad(vertices, f, e, c, d, white);
+            }
         }
     }
 }

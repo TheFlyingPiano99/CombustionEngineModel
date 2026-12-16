@@ -35,6 +35,7 @@ public:
     void addSparkplugConnection(SparkplugConnection<T>* sparkplugConnection) {
         sparkplugConnections.push_back(sparkplugConnection);
         sparkplugConnection->setCrankshaft(this);
+        sparkplugConnection->clearSpark();
         sparkplugConnection->applyCrankshaftAngle_rad(angle_rad);
     }
 
@@ -69,11 +70,12 @@ public:
 
     void setSpeed_rad_s(T newSpeed_rad_s) { speed_rad_s = newSpeed_rad_s; }
 
-    void applyClutchSpeed_rad_s(T newSpeed_rad_s) {
+    // coupledMomentumChange_Nms: angular momentum the other shaft gains in the same event (e.g. the clutch).
+    void applyClutchSpeed_rad_s(T newSpeed_rad_s, T coupledMomentumChange_Nms = T(0)) {
         if (engineBlock) {
             const T change_rad_s = newSpeed_rad_s - speed_rad_s;
             typename EngineBlock<T>::Load impulse;
-            impulse.torque[0] = -momentOfInertia_kgm2 * change_rad_s;
+            impulse.torque[0] = -(momentOfInertia_kgm2 * change_rad_s + coupledMomentumChange_Nms);
             for (const auto* connection : crankshaftConnections) {
                 const T slope = connection->getPistonMotion(angle_rad).drop_m_per_rad;
                 connection->addBlockReaction(impulse, connection->getPistonMass_kg() * slope * change_rad_s);
@@ -122,7 +124,11 @@ public:
                 speedLoad.force[axis] += accelerationLoad.force[axis] * acceleration_rad_s2;
                 speedLoad.torque[axis] += accelerationLoad.torque[axis] * acceleration_rad_s2;
             }
-            speedLoad.torque[0] = -momentOfInertia_kgm2 * acceleration_rad_s2;
+            // Mounts carry every reaction except the load torque on the air, which the driveshaft adds:
+            // roll = -(dL/dt of the crankshaft and the locked driveshaft, which turns at 1/ratio).
+            const T driveshaftMomentumInertia_kgm2
+                = transmission ? transmission->getMomentOfInertia_kgm2() * transmission->getGearRatio() : T(0);
+            speedLoad.torque[0] = -(momentOfInertia_kgm2 + driveshaftMomentumInertia_kgm2) * acceleration_rad_s2;
             engineBlock->updateConfiguration(deltaTime_s, speedLoad);
         }
 
@@ -136,6 +142,9 @@ public:
         }
         for (auto* magneto : magnetos) {
             magneto->applyCrankshaftAngle_rad(angle_rad);
+        }
+        for (auto* sparkplugConnection : sparkplugConnections) {
+            sparkplugConnection->clearSpark();
         }
         for (auto* sparkplugConnection : sparkplugConnections) {
             sparkplugConnection->applyCrankshaftAngle_rad(angle_rad);

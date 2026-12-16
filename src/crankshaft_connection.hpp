@@ -56,6 +56,7 @@ public:
 
     T getPistonMass_kg() const { return cylinder->getPistonMass_kg(); }
     T getPistonForce_N() const { return cylinder->getPistonForce_N(); }
+    Cylinder<T>& getCylinder() const { return *cylinder; }
 
     // Drop is toward the crankshaft; the block reaction is along the opposite (outward) direction.
     void addBlockReaction(typename EngineBlock<T>::Load& load, T reaction) const {

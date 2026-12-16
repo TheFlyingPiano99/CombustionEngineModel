@@ -43,7 +43,20 @@ public:
 
     EngineBlockPose<T> getPose() const { return pose; }
 
-    void updateConfiguration(T dt, const Load& load) {
+    // External load (e.g. propeller thrust) added to the next updateConfiguration only.
+    void addLoad(const Load& load) {
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            pendingLoad.force[axis] += load.force[axis];
+            pendingLoad.torque[axis] += load.torque[axis];
+        }
+    }
+
+    void updateConfiguration(T dt, Load load) {
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            load.force[axis] += pendingLoad.force[axis];
+            load.torque[axis] += pendingLoad.torque[axis];
+        }
+        pendingLoad = {};
         // Implicit Euler for the spring-damper, measured from the static (gravity-loaded) rest pose.
         const T springRate_per_s2 = frequency_rad_s * frequency_rad_s;
         const T denominator = T(1) + dt * (dampingRate_per_s + dt * springRate_per_s2);
@@ -73,6 +86,7 @@ private:
     T frequency_rad_s;
     T dampingRate_per_s;
     EngineBlockPose<T> pose;
+    Load pendingLoad;
     std::array<T, 3> linearSpeed_m_s{};
     std::array<T, 3> angularSpeed_rad_s{};
 };

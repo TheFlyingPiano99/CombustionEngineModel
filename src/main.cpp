@@ -5,15 +5,19 @@
 #include <cstdio>
 #include <deque>
 #include <exception>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 #include "combustion_engine.hpp"
+#include "CFD_simulation.hpp"
 #include "engine_audio_synthesis.hpp"
 #include "gui.hpp"
+#include "test_stand.hpp"
 #ifdef ENGINE_VULKAN_VIEW
 #include "vulkan_engine_view.hpp"
 #endif
@@ -31,8 +35,10 @@ namespace {
     using Engine = CombustionEngine<float>;
 
     // The throttle starts cracked open, as for a real start; mixture is about stoichiometric.
-    Engine createEngine() {
+    // The propeller's blade element model takes its inflow from the CFD airflow and drives it in turn.
+    Engine createEngine(CFD_simulation& airflow) {
         auto engine = createV8AircraftEngine<float>({.throttle = 0.1f});
+        engine.setPropellerAirflowCoupling(airflow.getCoupling());
         // Both banks' exhaust stubs are heard together
         engine.startPressureRecording({V8Pipe::exhaustBankA, V8Pipe::exhaustBankB}, audioSamplePeriod_s);
         return engine;
@@ -197,9 +203,45 @@ namespace {
     }
 }
 
-int main() {
+namespace {
+// The command line picks the engineer: "--avatar file.vrm" or just a .vrm path (so a model dropped onto the
+// executable is used), and "--cloth-skirt" / "--no-cloth-skirt" to override whether she wears the simulated skirt.
+struct AvatarOptions {
+    std::filesystem::path avatar;
+    std::optional<bool> clothSkirt;
+};
+
+AvatarOptions parseAvatarOptions(int argc, char** argv) {
+    AvatarOptions options;
+    for (int i = 1; i < argc; ++i) {
+        const std::string argument = argv[i];
+        if (argument == "--avatar" && i + 1 < argc) {
+            options.avatar = std::filesystem::u8path(argv[++i]);
+        } else if (argument == "--cloth-skirt") {
+            options.clothSkirt = true;
+        } else if (argument == "--no-cloth-skirt") {
+            options.clothSkirt = false;
+        } else if (!argument.starts_with("--")) {
+            options.avatar = std::filesystem::u8path(argument);
+        } else {
+            std::fprintf(stderr, "Unknown option %s (use --avatar <file.vrm>, --cloth-skirt, --no-cloth-skirt)\n",
+                         argument.c_str());
+        }
+    }
+    return options;
+}
+}  // namespace
+
+int main(int argc, char** argv) {
     try {
-        auto engine = createEngine();
+        [[maybe_unused]] const auto avatarOptions = parseAvatarOptions(argc, argv);
+        // The airflow runs on its own thread, following the engine's simulated time; a reset engine restarts
+        // it from still air.
+        const float propellerDiameter_m = V8AircraftEngineParameters<float>{}.propeller.diameter_m;
+        CFD_simulation airflow(test_stand::airflowSettings(propellerDiameter_m,
+                                                           test_stand::makeEngineer(propellerDiameter_m)));
+        auto engine = createEngine(airflow);
+        airflow.start();
         GUI gui;
         ExhaustAudioPump audio;
         std::string status = audio.isPlaybackAvailable() ? "" : "No audio output device available, running silently";
@@ -210,7 +252,7 @@ int main() {
             std::fprintf(stderr, "%s\n", status.c_str());
         };
         try {
-            engineView = std::make_unique<VulkanEngineView>();
+            engineView = std::make_unique<VulkanEngineView>(avatarOptions.avatar, avatarOptions.clothSkirt);
         } catch (const std::exception& error) {
             reportViewError(error);
         }
@@ -244,7 +286,7 @@ int main() {
             if (input.reset) {
                 audio.stop();
                 stopEngine(engine);
-                engine = createEngine();
+                engine = createEngine(airflow);
                 engine.startWorkThread();
                 audio.start(engine);
                 paused = failed = starterEngaged = false;
@@ -317,6 +359,13 @@ int main() {
                 headTemperature_K += engine.getPipeComponentState(V8Pipe::cylinder(cylinder)).getWallTemperature_Kelvin();
             }
             data.cylinderHeadTemperature_K = headTemperature_K / V8Pipe::cylinderCount;
+            if (const auto oil = engine.getLubricationState()) {
+                data.oilTemperature_K = oil->oilTemperature_K;
+                data.oilPressure_kPa = oil->oilPressure_kPa;
+            }
+            if (const auto coolant = engine.getCoolantState()) {
+                data.coolantTemperature_K = coolant->temperature_K;
+            }
             data.throttle = engine.getThrottle();
             data.mixture = engine.getMixture();
             data.volume = volume;
@@ -343,7 +392,7 @@ int main() {
                 try {
                     engineView->draw(engine.getEngineSceneState(
                         {V8Pipe::exhaustBankA, V8Pipe::exhaustBankB},
-                        {V8Connection::tailpipeBankA, V8Connection::tailpipeBankB}));
+                        {V8Connection::tailpipeBankA, V8Connection::tailpipeBankB}), &airflow);
                 } catch (const std::exception& error) {
                     reportViewError(error);
                     engineView.reset();
@@ -353,6 +402,7 @@ int main() {
         }
 
         audio.stop();
+        airflow.stop();
         if (const auto error = stopEngine(engine); !error.empty() && !failed) {
             std::printf("%s\n", error.c_str());
             return 1;

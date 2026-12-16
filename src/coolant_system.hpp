@@ -1,0 +1,185 @@
+#pragma once
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+#include "constants.hpp"
+#include "crankshaft.hpp"
+#include "driveshaft.hpp"
+#include "lubrication.hpp"
+#include "mechanical_component.hpp"
+#include "pipe_component.hpp"
+
+/*
+    Liquid cooling loop: water-glycol in the cylinder jackets, a crank-driven pump, a wax thermostat and a
+    radiator in the propeller slipstream.
+    The coolant and the block metal wetted by it form one thermal mass. It takes exactly the heat the cylinder
+    walls give to their jackets (each jacket is the wall's external side, held at the coolant temperature) and
+    the oil cooler's heat, and gives heat to the air through the radiator and the block surface.
+    The thermostat keeps the radiator shut (only a leak passes) until the coolant reaches its opening
+    temperature, so a cold engine warms up quickly; fully open, the pump flow goes through the radiator.
+    The radiator is a crossflow exchanger (epsilon-NTU, both fluids unmixed) whose air flow is the propeller
+    slipstream; its conductance grows with the air speed (Re^0.8). Above the boiling point at the pressure cap the
+    jackets blanket with vapour and pass less heat, so an overheated engine runs away instead of recovering.
+*/
+template<class T>
+struct CoolantSystemParameters {
+    T coolantMass_kg = T(20);
+    T coolantSpecificHeat_J_kgK = T(3600);     // 30 % ethylene glycol in water
+    T coolantDensity_kg_m3 = T(1040);
+    T blockHeatCapacity_J_K = T(40000);        // jackets, heads and hoses wetted by the coolant
+    T initialTemperature_K = T(Constants::roomTemperature_Kelvin);
+    T pumpDisplacement_m3_per_rad = T(1.5e-5); // per crankshaft radian
+    T thermostatOpening_K = T(355);
+    T thermostatFullyOpen_K = T(368);
+    T thermostatLeak = T(0.03);                // radiator share of the pump flow while shut
+    T radiatorFaceArea_m2 = T(0.3);
+    T radiatorConductance_W_K = T(3000);       // UA at the reference air speed
+    T referenceAirSpeed_m_s = T(25);
+    T slipstreamFactor = T(1.5);               // radiator air speed / mean propeller disc inflow
+    T minimumAirSpeed_m_s = T(1.5);            // breeze and natural convection
+    T airDensity_kg_m3 = T(1.2);
+    T airSpecificHeat_J_kgK = T(1005);
+    T ambientTemperature_K = T(Constants::roomTemperature_Kelvin);
+    T surfaceConductance_W_K = T(15);          // block and hoses to the air around them
+    T boilingTemperature_K = T(390);           // at the pressure cap
+    T boilingJacketConductance = T(0.3);       // share of the jacket conductance left under a vapour blanket
+};
+
+template<class T>
+struct CoolantState {
+    T temperature_K;
+    T cylinderHeat_W;          // from the cylinder walls, smoothed (~0.2 s)
+    T oilCoolerHeat_W;         // from the oil, smoothed
+    T radiatorHeat_W;          // to the air, smoothed
+    T thermostatOpening;       // 0 shut .. 1 fully open
+    T radiatorAirSpeed_m_s;
+    T radiatorFlow_m3_s;
+    bool boiling;
+};
+
+template<class T>
+class CoolantSystem : public MechanicalComponent<T> {
+public:
+    CoolantSystem(const CoolantSystemParameters<T>& parameters, std::vector<PipeComponent<T>*> jackets,
+                  const Crankshaft<T>& crankshaft, const Driveshaft<T>* driveshaft,
+                  LubricationSystem<T>* lubrication)
+        : p(parameters), jackets(std::move(jackets)), crankshaft(&crankshaft), driveshaft(driveshaft),
+          lubrication(lubrication), temperature_K(parameters.initialTemperature_K) {
+        validate();
+        for (auto* jacket : this->jackets) {
+            if (!jacket) {
+                throw std::invalid_argument("A coolant jacket needs a cylinder pipe");
+            }
+            jacketConductance_W_K.push_back(jacket->getExternalHeatTransfer_W_K());
+        }
+        applyTemperature();
+    }
+
+    void calculateForces() override {}
+
+    void updateConfiguration(T dt) override {
+        T cylinderHeat_J = T(0);
+        for (auto* jacket : jackets) {
+            cylinderHeat_J += jacket->takeExternalHeat_J();
+        }
+        const T oilHeat_J = lubrication ? lubrication->takeCoolerHeat_J() : T(0);
+
+        const T coolant = T(temperature_K);
+        opening = smoothStep((coolant - p.thermostatOpening_K) / (p.thermostatFullyOpen_K - p.thermostatOpening_K));
+        const T pumpFlow = p.pumpDisplacement_m3_per_rad * std::abs(crankshaft->getSpeed_rad_s());
+        radiatorFlow_m3_s = pumpFlow * (p.thermostatLeak + (T(1) - p.thermostatLeak) * opening);
+        const auto* propeller = driveshaft ? driveshaft->getPropeller() : nullptr;
+        airSpeed_m_s = std::max(p.minimumAirSpeed_m_s,
+                                propeller ? p.slipstreamFactor * std::abs(propeller->getMeanInflow_m_s()) : T(0));
+        const T airCapacity = p.airDensity_kg_m3 * p.radiatorFaceArea_m2 * airSpeed_m_s * p.airSpecificHeat_J_kgK;
+        const T coolantCapacity = radiatorFlow_m3_s * p.coolantDensity_kg_m3 * p.coolantSpecificHeat_J_kgK;
+        T radiator_W = T(0);
+        const T minimum = std::min(airCapacity, coolantCapacity);
+        if (minimum > T(0)) {
+            const T ratio = minimum / std::max(airCapacity, coolantCapacity);
+            const T ntu = p.radiatorConductance_W_K * std::pow(airSpeed_m_s / p.referenceAirSpeed_m_s, T(0.8)) / minimum;
+            const T effectiveness = T(1) - std::exp(std::pow(ntu, T(0.22)) / ratio * std::expm1(-ratio * std::pow(ntu, T(0.78))));
+            radiator_W = effectiveness * minimum * (coolant - p.ambientTemperature_K);
+        }
+        const T surface_W = p.surfaceConductance_W_K * (coolant - p.ambientTemperature_K);
+        temperature_K += (double(cylinderHeat_J) + double(oilHeat_J) - double(radiator_W + surface_W) * double(dt))
+                         / double(heatCapacity_J_K());
+        temperature_K = std::max(temperature_K, 1.0);
+        applyTemperature();
+
+        const T smoothing = -std::expm1(-dt / smoothingTime_s);
+        meanCylinderHeat_W += smoothing * (cylinderHeat_J / dt - meanCylinderHeat_W);
+        meanOilHeat_W += smoothing * (oilHeat_J / dt - meanOilHeat_W);
+        meanRadiatorHeat_W += smoothing * (radiator_W - meanRadiatorHeat_W);
+    }
+
+    CoolantState<T> getState() const {
+        return {T(temperature_K), meanCylinderHeat_W, meanOilHeat_W, meanRadiatorHeat_W, opening, airSpeed_m_s,
+                radiatorFlow_m3_s, T(temperature_K) >= p.boilingTemperature_K};
+    }
+
+    T getTemperature_K() const { return T(temperature_K); }
+    // Soaks the coolant (and the jackets' outer side) at this temperature, e.g. a pre-warmed engine.
+    void setTemperature_K(T kelvin) {
+        if (!(std::isfinite(kelvin) && kelvin > T(0))) {
+            throw std::invalid_argument("Coolant temperature must be positive and finite");
+        }
+        temperature_K = kelvin;
+        applyTemperature();
+    }
+
+    T heatCapacity_J_K() const { return p.coolantMass_kg * p.coolantSpecificHeat_J_kgK + p.blockHeatCapacity_J_K; }
+
+private:
+    static constexpr T smoothingTime_s = T(0.2);
+    static constexpr T vapourBlanketRange_K = T(10);
+
+    static T smoothStep(T x) {
+        x = std::clamp(x, T(0), T(1));
+        return x * x * (T(3) - T(2) * x);
+    }
+
+    void applyTemperature() {
+        const T coolant = T(temperature_K);
+        const T blanket = smoothStep((coolant - p.boilingTemperature_K) / vapourBlanketRange_K);
+        const T share = T(1) - (T(1) - p.boilingJacketConductance) * blanket;
+        for (std::size_t i = 0; i < jackets.size(); ++i) {
+            jackets[i]->setExternalTemperature_Kelvin(coolant);
+            jackets[i]->setExternalHeatTransfer_W_K(jacketConductance_W_K[i] * share);
+        }
+        if (lubrication) {
+            lubrication->setCoolerTemperature_K(coolant);
+        }
+    }
+
+    void validate() const {
+        const auto positive = [](T value) { return std::isfinite(value) && value > T(0); };
+        if (!positive(p.coolantMass_kg) || !positive(p.coolantSpecificHeat_J_kgK) || !positive(p.coolantDensity_kg_m3)
+            || !(p.blockHeatCapacity_J_K >= T(0)) || !positive(p.initialTemperature_K)
+            || !(p.pumpDisplacement_m3_per_rad >= T(0)) || !positive(p.thermostatOpening_K)
+            || !(p.thermostatFullyOpen_K > p.thermostatOpening_K) || !(p.thermostatLeak >= T(0) && p.thermostatLeak <= T(1))
+            || !(p.radiatorFaceArea_m2 >= T(0)) || !(p.radiatorConductance_W_K >= T(0))
+            || !positive(p.referenceAirSpeed_m_s) || !(p.slipstreamFactor >= T(0)) || !positive(p.minimumAirSpeed_m_s)
+            || !positive(p.airDensity_kg_m3) || !positive(p.airSpecificHeat_J_kgK) || !positive(p.ambientTemperature_K)
+            || !(p.surfaceConductance_W_K >= T(0)) || !positive(p.boilingTemperature_K)
+            || !(p.boilingJacketConductance >= T(0) && p.boilingJacketConductance <= T(1))) {
+            throw std::invalid_argument("Invalid coolant system parameters");
+        }
+    }
+
+    CoolantSystemParameters<T> p;
+    std::vector<PipeComponent<T>*> jackets;
+    std::vector<T> jacketConductance_W_K;
+    const Crankshaft<T>* crankshaft;
+    const Driveshaft<T>* driveshaft;
+    LubricationSystem<T>* lubrication;
+    double temperature_K;  // double: per-step changes are below float resolution
+    T opening = T(0);
+    T radiatorFlow_m3_s = T(0);
+    T airSpeed_m_s = T(0);
+    T meanCylinderHeat_W = T(0);
+    T meanOilHeat_W = T(0);
+    T meanRadiatorHeat_W = T(0);
+};

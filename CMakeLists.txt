@@ -36,6 +36,30 @@ add_library(engine_gui STATIC src/gui.cpp)
 target_include_directories(engine_gui PUBLIC src)
 target_link_libraries(engine_gui PRIVATE raylib)
 
+# The engineer on the test stand: a VRM 1.0 anime character (pixiv's VRM1_Constraint_Twist_Sample, VRM Public
+# License 1.0, redistribution and modification allowed) downloaded at configure time, with her skeleton, spring
+# bones and expressions animated on the CPU. Without the file the 3D view falls back to a procedural engineer.
+include(FetchContent)
+FetchContent_Declare(nlohmann_json
+    URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+FetchContent_MakeAvailable(nlohmann_json)
+set(ENGINE_CHARACTER_MODEL "${CMAKE_CURRENT_BINARY_DIR}/assets/engineer_girl.vrm")
+set(engine_character_sha256 12C2B97E95E700783A6A550DC0EEE2D7880AEEDCCEF9AE67BC4C5A2F0F2631A2)
+if(NOT EXISTS "${ENGINE_CHARACTER_MODEL}")
+    file(DOWNLOAD
+        https://raw.githubusercontent.com/vrm-c/vrm-specification/master/samples/VRM1_Constraint_Twist_Sample/vrm/VRM1_Constraint_Twist_Sample.vrm
+        "${ENGINE_CHARACTER_MODEL}" EXPECTED_HASH SHA256=${engine_character_sha256} STATUS engine_character_download)
+    list(GET engine_character_download 0 engine_character_download_code)
+    if(NOT engine_character_download_code EQUAL 0)
+        file(REMOVE "${ENGINE_CHARACTER_MODEL}")
+        message(WARNING "Could not download the engineer character model: ${engine_character_download}")
+    endif()
+endif()
+add_library(engine_character STATIC src/character_model.cpp src/character_animation.cpp)
+target_include_directories(engine_character PUBLIC src)
+target_link_libraries(engine_character PRIVATE nlohmann_json::nlohmann_json)
+
 add_executable(CombustionEngineModel src/main.cpp)
 target_include_directories(CombustionEngineModel PRIVATE src)
 target_link_libraries(CombustionEngineModel PRIVATE engine_audio engine_gui)
@@ -50,9 +74,10 @@ if(ENGINE_VULKAN_VIEW)
     endif()
     set(engine_shader_dir "${CMAKE_CURRENT_BINARY_DIR}/engine_shaders")
     file(MAKE_DIRECTORY "${engine_shader_dir}")
-    foreach(stage IN ITEMS vert frag)
-        set(source "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/engine_scene.${stage}")
-        set(shader "${engine_shader_dir}/engine_scene.${stage}.spv")
+    foreach(name IN ITEMS engine_scene.vert engine_scene.frag character.vert character.frag
+                          character_outline.vert character_outline.frag)
+        set(source "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/${name}")
+        set(shader "${engine_shader_dir}/${name}.spv")
         add_custom_command(OUTPUT "${shader}" COMMAND "${ENGINE_GLSLC}" "${source}" -o "${shader}"
                            DEPENDS "${source}" VERBATIM)
         list(APPEND engine_shaders "${shader}")
@@ -60,8 +85,9 @@ if(ENGINE_VULKAN_VIEW)
     add_custom_target(engine_view_shaders DEPENDS ${engine_shaders})
     add_dependencies(CombustionEngineModel engine_view_shaders)
     target_sources(CombustionEngineModel PRIVATE src/vulkan_engine_view.cpp src/engine_scene.cpp)
-    target_link_libraries(CombustionEngineModel PRIVATE Vulkan::Vulkan glfw raylib)
+    target_link_libraries(CombustionEngineModel PRIVATE Vulkan::Vulkan glfw raylib engine_character)
     target_compile_definitions(CombustionEngineModel PRIVATE ENGINE_VULKAN_VIEW
+        ENGINE_CHARACTER_MODEL="${ENGINE_CHARACTER_MODEL}"
         ENGINE_SHADER_DIR="${engine_shader_dir}" $<$<BOOL:${ENGINE_VIEW_POLL_GLFW}>:ENGINE_VIEW_POLL_GLFW>)
 endif()
 
@@ -69,6 +95,7 @@ include(CTest)
 if(BUILD_TESTING)
     add_executable(fuel_composition_tests tests/fuel_composition_tests.cpp)
     target_include_directories(fuel_composition_tests PRIVATE src)
-    target_link_libraries(fuel_composition_tests PRIVATE engine_audio)
+    target_link_libraries(fuel_composition_tests PRIVATE engine_audio engine_character)
+    target_compile_definitions(fuel_composition_tests PRIVATE ENGINE_CHARACTER_MODEL="${ENGINE_CHARACTER_MODEL}")
     add_test(NAME fuel_composition COMMAND fuel_composition_tests)
 endif()
