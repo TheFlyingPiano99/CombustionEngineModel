@@ -2223,13 +2223,15 @@ EngineLayout<T> v12EngineLayout(const std::vector<CylinderLayout<T>>& cylinders,
 
     // Crankshaft, main bearings, reduction gear and propeller shaft.
     const T gearX = T(0.62);
-    const T crankRear = rear - T(0.11);
+    const T timingGearWidth = T(0.022);
     const T pitch = throws.size() > 1 ? (front - rear) / T(throws.size() - 1) : bore;
-    layout.shafts.push_back({ShaftRole::crankshaft, P{crankRear, T(0), T(0)}, P{gearX, T(0), T(0)}, T(0.04)});
     if (p.oilSystem.mainBearings) {
         layout.bearings = mainBearingLayout(throws, T(0.5) * pitch, p.oilSystem.mainBearings->radius_m,
                                             p.oilSystem.mainBearings->length_m);
     }
+    // Far enough aft to carry the timing train behind the rear main bearing.
+    const T crankRear = std::min(rear - T(0.11), timingTrainTail_m(cylinders, layout.bearings, timingGearWidth));
+    layout.shafts.push_back({ShaftRole::crankshaft, P{crankRear, T(0), T(0)}, P{gearX, T(0), T(0)}, T(0.04)});
     const T ring = T(0.16);
     layout.reductionGear = ReductionGearLayout<T>{gearX, ring / (p.reductionGearRatio - T(1)), ring, T(0.06)};
     layout.shafts.push_back({ShaftRole::propeller, P{gearX, T(0), T(0)}, P{p.propellerHubX_m, T(0), T(0)}, T(0.05)});
@@ -2239,7 +2241,7 @@ EngineLayout<T> v12EngineLayout(const std::vector<CylinderLayout<T>>& cylinders,
                                    T(0.05)});
     }
     addBankCamshafts(layout, cylinders, head + T(0.10), T(0.08), T(0.015), T(0.5));
-    addTimingGears(layout, cylinders, T(0.022));
+    addTimingGears(layout, cylinders, timingGearWidth);
 
     // Exhaust: a short ejector stub from every exhaust port, blowing aft into the slipstream.
     for (std::size_t i = 0; i < cylinders.size(); ++i) {
@@ -2295,9 +2297,9 @@ EngineLayout<T> v12EngineLayout(const std::vector<CylinderLayout<T>>& cylinders,
                                 {pump, P{T(0.48), T(0.12) * s, T(-0.10)}, at(c, T(0.16), jacket, front + T(0.08)),
                                  at(c, T(0.16), jacket, rear - T(0.08))},
                                 T(0.035)});
-        // The brass return pipe along the outside of the head, up to the header tank.
+        // The brass return pipe from the timing case along the outside of the head, up to the header tank.
         layout.pipes.push_back({PipeRole::coolantReturn, std::nullopt,
-                                {at(c, head + T(0.05), T(-0.10), rear - T(0.09)),
+                                {at(c, head + T(0.05), T(-0.10), timingTrainX_m(cylinders, layout.bearings, timingGearWidth)),
                                  at(c, head + T(0.05), T(-0.10), front + T(0.14)),
                                  P{headerTank[0], T(0.10) * s, headerTank[2]}},
                                 T(0.036), {}, true});
@@ -2435,6 +2437,7 @@ EngineLayout<T> v12EngineLayout(const std::vector<CylinderLayout<T>>& cylinders,
                                  P{generatorAt[0] - T(0.11), generatorAt[1], generatorAt[2]}, T(0.012),
                                  p.electrical->generatorDriveRatio});
         layout.shell.push_back(S::box(P{T(-0.60), T(-0.235), generatorAt[2]}, P{T(0.035), T(0.04), T(0.05)}));
+        layout.shell.back().mount = ShellMount::generatorDrive;
     }
     // Effective density of the V12's aluminium crankcase, blocks and nose case over the shell's space: with the fittings, the dry mass.
     layout.castingDensity_kg_m3 = T(880);
@@ -2689,12 +2692,15 @@ EngineLayout<T> v8EngineLayout(const std::vector<CylinderLayout<T>>& cylinders, 
     const auto sideOf = [](const CylinderLayout<T>& c) { return c.bankAngle_rad < T(0) ? T(-1) : T(1); };
 
     const T pitch = throws.size() > 1 ? (front - rear) / T(throws.size() - 1) : bore;
-    const T crankRear = rear - T(0.08), crankFront = front + T(0.09);
-    layout.shafts.push_back({ShaftRole::crankshaft, P{crankRear, T(0), T(0)}, P{crankFront, T(0), T(0)}, T(0.026)});
+    const T timingGearWidth = T(0.016);
     if (p.oilSystem.mainBearings) {
         layout.bearings = mainBearingLayout(throws, T(0.5) * pitch, p.oilSystem.mainBearings->radius_m,
                                             p.oilSystem.mainBearings->length_m);
     }
+    // Far enough aft to carry the timing train behind the rear main bearing.
+    const T crankRear = std::min(rear - T(0.08), timingTrainTail_m(cylinders, layout.bearings, timingGearWidth));
+    const T crankFront = front + T(0.09);
+    layout.shafts.push_back({ShaftRole::crankshaft, P{crankRear, T(0), T(0)}, P{crankFront, T(0), T(0)}, T(0.026)});
     layout.shafts.push_back({ShaftRole::propeller, P{crankFront, T(0), T(0)}, P{p.propellerHubX_m, T(0), T(0)}, T(0.032)});
     const T propellerBearingX = T(0.40);
     if (p.oilSystem.propellerBearing) {
@@ -2702,7 +2708,7 @@ EngineLayout<T> v8EngineLayout(const std::vector<CylinderLayout<T>>& cylinders, 
                                    T(0.05)});
     }
     addBankCamshafts(layout, cylinders, head + T(0.085), T(0.06), T(0.012), T(0.5));
-    addTimingGears(layout, cylinders, T(0.016));
+    addTimingGears(layout, cylinders, timingGearWidth);
 
     // Exhaust: a bent stub from every port into its bank's collector, which runs aft to the tailpipe.
     const T stubOut = T(0.5) * bore;
@@ -2888,6 +2894,7 @@ EngineLayout<T> v8EngineLayout(const std::vector<CylinderLayout<T>>& cylinders, 
         layout.shell.push_back(S::cylinder(P{crankRear + T(0.005), generatorAt[1], generatorAt[2]},
                                            P{generatorAt[0] + T(0.05), generatorAt[1], generatorAt[2]}, T(0.022),
                                            T(0.022)));
+        layout.shell.back().mount = ShellMount::generatorDrive;
     }
     // Effective density of the V8's aluminium crankcase and blocks over the shell's space: with the fittings, the dry mass.
     layout.castingDensity_kg_m3 = T(720);

@@ -121,6 +121,9 @@ namespace engine_editor {
             reading.title = part ? partName(layout, *part) : "ENGINE BLOCK";
             if (part) {
                 partRows(engine, layout, *part, state);
+                if (const char* note = placementNote(layout, *part)) {
+                    readout("PLACEMENT", note);
+                }
                 for (const auto adjustment : adjustments(layout, *part)) {
                     adjustmentRow(layout, *part, adjustment);
                 }
@@ -295,10 +298,9 @@ namespace engine_editor {
         }
 
         void adjustmentRow(const EngineLayout<float>& layout, PartRef part, Adjustment adjustment) {
-            const auto centre = [&]() -> LayoutPoint<float> {
-                return part.kind == PartKind::vessel ? layout.vessels[part.index].centre_m
-                                                     : layout.electricDevices[part.index].centre_m;
-            };
+            const auto centre = [&]() -> LayoutPoint<float> { return placement(layout, part).value_or(LayoutPoint<float>{}); };
+            const bool onAxis = part.kind == PartKind::bearing || part.kind == PartKind::gear
+                                || part.kind == PartKind::reductionGear;
             const auto halfSize = [&]() -> LayoutPoint<float> {
                 return part.kind == PartKind::vessel ? layout.vessels[part.index].halfSize_m
                                                      : layout.electricDevices[part.index].halfSize_m;
@@ -307,7 +309,12 @@ namespace engine_editor {
                 row(std::move(label), std::move(value), EditorRow::Kind::stepper, adjustment);
             };
             switch (adjustment) {
-            case Adjustment::moveX: stepper("MOVE FORE / AFT", std::format("X {:+.0f} MM", centre()[0] * 1000)); break;
+            case Adjustment::moveX:
+                stepper(part.kind == PartKind::gear ? "SLIDE TRAIN FORE / AFT"
+                        : onAxis                    ? "SLIDE FORE / AFT"
+                                                    : "MOVE FORE / AFT",
+                        std::format("X {:+.0f} MM", centre()[0] * 1000));
+                break;
             case Adjustment::moveY: stepper("MOVE LEFT / RIGHT", std::format("Y {:+.0f} MM", centre()[1] * 1000)); break;
             case Adjustment::moveZ: stepper("MOVE UP / DOWN", std::format("Z {:+.0f} MM", centre()[2] * 1000)); break;
             case Adjustment::size: {
@@ -315,7 +322,14 @@ namespace engine_editor {
                 stepper("SIZE", std::format("{:.0f} L", 8000 * h[0] * h[1] * h[2]));
                 break;
             }
-            case Adjustment::turn: stepper("TURN", "QUARTER TURNS"); break;
+            case Adjustment::turn:
+                if (part.kind == PartKind::starter) {
+                    const auto c = centre();
+                    stepper("SWING ROUND CRANK", std::format("{:+.0f} DEG FROM TOP", std::atan2(c[1], c[2]) / degree));
+                } else {
+                    stepper("TURN", "QUARTER TURNS");
+                }
+                break;
             case Adjustment::diameter:
                 stepper("BORE", std::format("{:.1f} MM", layout.pipes[part.index].diameter_m * 1000));
                 break;

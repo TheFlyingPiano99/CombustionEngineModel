@@ -3112,6 +3112,177 @@ void engineEditorPicksAndAdjustsParts() {
             "A single cylinder has no vee angle");
 }
 
+// The parts on the crank axis slide along it, the starter flywheel moves and swings round it and the generator
+// carries its drive; every change keeps the drive train turning freely and the plumbing joined, or is refused.
+void engineEditorPlacesTheDriveTrain() {
+    using namespace engine_editor;
+    const auto refused = [](EngineLayout<double> layout, const LayoutEdit& edit) {
+        try {
+            apply(layout, edit);
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    const auto check = [&](auto engine, const std::string& name) {
+        const auto layout = *engine.getEngineLayout();
+        const auto say = [&](const std::string& what) { return name + ": " + what; };
+        // Every bearing slides a step one way or the other with its oil feeds still joined.
+        for (std::size_t i = 0; i < layout.bearings.size(); ++i) {
+            const PartRef bearing{PartKind::bearing, i};
+            const auto key = keyOf(layout, bearing);
+            bool slid = false;
+            for (const int steps : {1, -1}) {
+                auto moved = layout;
+                try {
+                    apply(moved, LayoutEdit{key, Adjustment::moveX, steps});
+                } catch (const std::invalid_argument&) {
+                    continue;
+                }
+                near(moved.bearings[i].centre_m[0], layout.bearings[i].centre_m[0] + 0.002 * steps, 1e-12,
+                     say("a bearing must slide 2 mm a step").c_str());
+                engine.setLayout(moved);
+                engine.setLayout(layout);
+                slid = true;
+                break;
+            }
+            require(slid, say(partName(layout, bearing) + " must slide a step").c_str());
+        }
+        const auto inner = keyOf(layout, PartRef{PartKind::bearing, 1});
+        require(refused(layout, LayoutEdit{inner, Adjustment::moveX, 60})
+                    && refused(layout, LayoutEdit{inner, Adjustment::moveX, -60}),
+                say("a main bearing slid 12 cm must run into a throw").c_str());
+
+        // The timing train slides as one, its cases and camshaft tails with it, but not into the rear main bearing
+        // nor off the crankshaft's tail (on the V8 the starter's jaw closes it, so the train may only go forward).
+        const auto gearKey = keyOf(layout, PartRef{PartKind::gear, 2});
+        auto slid = layout;
+        int way = -1;
+        if (refused(layout, LayoutEdit{gearKey, Adjustment::moveX, way})) {
+            way = 1;
+        }
+        apply(slid, LayoutEdit{gearKey, Adjustment::moveX, way});
+        const double dx = 0.002 * way;
+        for (std::size_t i = 0; i < layout.gears.size(); ++i) {
+            near(slid.gears[i].centre_m[0], layout.gears[i].centre_m[0] + dx, 1e-12,
+                 say("every timing gear must slide with the train").c_str());
+        }
+        for (std::size_t i = 0; i < layout.shell.size(); ++i) {
+            if (layout.shell[i].mount == ShellMount::timingGears) {
+                near(slid.shell[i].a_m[0], layout.shell[i].a_m[0] + dx, 1e-12,
+                     say("the timing cases must slide with the train").c_str());
+            }
+        }
+        for (std::size_t i = 0; i < layout.shafts.size(); ++i) {
+            if (layout.shafts[i].role == ShaftRole::camshaft) {
+                near(std::min(slid.shafts[i].from_m[0], slid.shafts[i].to_m[0]),
+                     std::min(layout.shafts[i].from_m[0], layout.shafts[i].to_m[0]) + dx, 1e-12,
+                     say("a camshaft's tail must follow its gear").c_str());
+            }
+        }
+        engine.setLayout(slid);
+        engine.setLayout(layout);
+        require(refused(layout, LayoutEdit{gearKey, Adjustment::moveX, 5}),
+                say("the timing train must not slide into the rear main bearing").c_str());
+        require(refused(layout, LayoutEdit{gearKey, Adjustment::moveX, -30}),
+                say("the timing train must not slide off the crankshaft's tail").c_str());
+
+        // The reduction gear slides with the shafts meeting it, but not into the crank.
+        if (layout.reductionGear) {
+            const auto key = keyOf(layout, PartRef{PartKind::reductionGear, 0});
+            auto moved = layout;
+            apply(moved, LayoutEdit{key, Adjustment::moveX, 2});
+            const double x = layout.reductionGear->x_m + 0.004;
+            near(moved.reductionGear->x_m, x, 1e-12, say("the reduction gear must slide 4 mm").c_str());
+            for (const auto role : {ShaftRole::crankshaft, ShaftRole::propeller}) {
+                require(std::ranges::any_of(moved.shafts, [&](const ShaftLayout<double>& shaft) {
+                            return shaft.role == role
+                                   && (std::abs(shaft.from_m[0] - x) < 1e-9 || std::abs(shaft.to_m[0] - x) < 1e-9);
+                        }), say("the crankshaft and propeller shaft must still meet the reduction gear").c_str());
+            }
+            engine.setLayout(moved);
+            engine.setLayout(layout);
+            require(refused(layout, LayoutEdit{key, Adjustment::moveX, -200}),
+                    say("the reduction gear must not slide into the crank").c_str());
+        }
+
+        // The starter flywheel swings round the crank axis; its housing is rebuilt round it and its motor follows.
+        const auto starterKey = keyOf(layout, PartRef{PartKind::starter, 0});
+        auto starter = layout;
+        if (std::hypot(layout.starter->flywheelCentre_m[1], layout.starter->flywheelCentre_m[2]) < 1e-6) {
+            require(refused(layout, LayoutEdit{starterKey, Adjustment::moveX, 3}),
+                    say("a flywheel moved into the crankshaft's tail must be refused").c_str());
+            apply(starter, LayoutEdit{starterKey, Adjustment::moveZ, -2});
+        }
+        const auto before = starter;
+        apply(starter, LayoutEdit{starterKey, Adjustment::turn, 1});
+        const auto& from = before.starter->flywheelCentre_m;
+        const auto& to = starter.starter->flywheelCentre_m;
+        near(std::hypot(to[1], to[2]), std::hypot(from[1], from[2]), 1e-12,
+             say("a swung flywheel must keep its distance from the crank axis").c_str());
+        const auto swing = [](const auto& a, const auto& b) {
+            return std::abs(std::remainder(std::atan2(b[1], b[2]) - std::atan2(a[1], a[2]), 2 * std::numbers::pi));
+        };
+        near(swing(from, to), std::numbers::pi / 12, 1e-9, say("a swing step must be 15 degrees").c_str());
+        require(std::ranges::any_of(starter.shell, [&](const ShellPart<double>& casting) {
+                    return casting.mount == ShellMount::starter && casting.contains(to);
+                }), say("the starter's drum must be rebuilt round the swung flywheel").c_str());
+        const auto starterCastings = [](const EngineLayout<double>& l) {
+            return std::ranges::count(l.shell, ShellMount::starter, &ShellPart<double>::mount);
+        };
+        require(starterCastings(starter) == starterCastings(before), say("the starter's old drum must go").c_str());
+        const auto motor = std::ranges::find(starter.electricDevices, ElectricDeviceRole::starterMotor,
+                                             &ElectricDeviceLayout<double>::role);
+        if (motor != starter.electricDevices.end()) {
+            const std::size_t m = std::size_t(motor - starter.electricDevices.begin());
+            near(swing(before.electricDevices[m].centre_m, motor->centre_m), std::numbers::pi / 12, 1e-9,
+                 say("the winding motor must swing with its flywheel").c_str());
+            require(adjustments(starter, PartRef{PartKind::electricDevice, m}).empty(),
+                    say("the winding motor moves only with its flywheel").c_str());
+        }
+        engine.setLayout(starter);
+        engine.setLayout(layout);
+        require(refused(layout, LayoutEdit{starterKey, Adjustment::moveY, 100}),
+                say("a flywheel moved 1 m aside must be refused").c_str());
+
+        // The generator carries its drive shaft and pad; it may not turn off its drive or leave the castings.
+        const auto generator = std::ranges::find(layout.electricDevices, ElectricDeviceRole::generator,
+                                                 &ElectricDeviceLayout<double>::role);
+        require(generator != layout.electricDevices.end(), say("the engine must have a generator").c_str());
+        const PartRef generatorPart{PartKind::electricDevice, std::size_t(generator - layout.electricDevices.begin())};
+        const auto generatorKey = keyOf(layout, generatorPart);
+        require(std::ranges::count(adjustments(layout, generatorPart), Adjustment::turn) == 0,
+                say("a generator must not turn off its drive").c_str());
+        const auto drive = std::ranges::find(layout.shafts, ShaftRole::accessory, &ShaftLayout<double>::role);
+        require(drive != layout.shafts.end(), say("the generator must have a drive shaft").c_str());
+        const std::size_t d = std::size_t(drive - layout.shafts.begin());
+        auto lowered = layout;
+        apply(lowered, LayoutEdit{generatorKey, Adjustment::moveZ, -1});
+        near(lowered.shafts[d].from_m[2], drive->from_m[2] - 0.01, 1e-12, say("the drive must follow its generator").c_str());
+        near(lowered.shafts[d].to_m[2], drive->to_m[2] - 0.01, 1e-12, say("the drive must follow its generator").c_str());
+        for (std::size_t i = 0; i < layout.shell.size(); ++i) {
+            if (layout.shell[i].mount == ShellMount::generatorDrive) {
+                near(lowered.shell[i].a_m[2], layout.shell[i].a_m[2] - 0.01, 1e-12,
+                     say("the drive pad must follow its generator").c_str());
+            }
+        }
+        engine.setLayout(lowered);
+        engine.setLayout(layout);
+        auto rearward = layout;
+        apply(rearward, LayoutEdit{generatorKey, Adjustment::moveX, -1});
+        near(std::max(rearward.shafts[d].from_m[0], rearward.shafts[d].to_m[0]),
+             std::max(drive->from_m[0], drive->to_m[0]), 1e-12, say("the drive pad must stay put").c_str());
+        near(std::min(rearward.shafts[d].from_m[0], rearward.shafts[d].to_m[0]),
+             std::min(drive->from_m[0], drive->to_m[0]) - 0.01, 1e-12,
+             say("the drive shaft must stretch to its generator").c_str());
+        const int outward = generator->centre_m[1] < 0 ? -1 : 1;
+        require(refused(layout, LayoutEdit{generatorKey, Adjustment::moveY, 20 * outward}),
+                say("a generator moved 20 cm out must leave its drive pad off the castings").c_str());
+    };
+    check(createV8AircraftEngine<double>(), "V8");
+    check(createV12AircraftEngine<double>(), "V12");
+}
+
 // The engine shell must hide every part drawn only in X-ray mode, wherever the crank stands.
 void engineShellEnclosesTheMovingParts() {
     const auto check = [](auto engine, double spinnerStart_m, const char* name) {
@@ -3333,7 +3504,8 @@ int main() {    const std::array tests = {
         avatarOwnSkirtIsBlownGentlyByTheWind, airflowSampleOnABodyReadsTheAirAroundIt,
         characterIdlesOnTheGroundAndBracesInTheWind, characterOwnClothIsBlownGentlyByTheWind, characterGarmentsRuffleWithoutClipping,
         vrm0AvatarLoadsIntoTheVrm1Frame, engineLayoutMatchesTheCrankPhysics, engineShellEnclosesTheMovingParts, fluidCircuitsArePlumbedSoundly, blockMassFollowsTheLayout, shellGrowsRoundTheInterior, engineEditorPicksAndAdjustsParts,
-        cfdEngineBodyAndRadiatorsComeFromTheLayout, valveTrainAndTimingGearsFollowTheCrank};
+        cfdEngineBodyAndRadiatorsComeFromTheLayout, valveTrainAndTimingGearsFollowTheCrank,
+        engineEditorPlacesTheDriveTrain};
     for (std::size_t testIndex = 0; testIndex < tests.size(); ++testIndex) {
         try {
             tests[testIndex]();

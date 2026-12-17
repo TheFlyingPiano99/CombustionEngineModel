@@ -11,11 +11,13 @@
 #include <vector>
 #include "engine_layout.hpp"
 #include "fluid_circuit.hpp"
+#include "layout_design.hpp"
 
 /*
     The engine editor: picking a part of an EngineLayout, naming it, finding it again after the layout was rebuilt,
     and the few changes a designer may reasonably make to it. Layout changes (moving a vessel or an electric device,
-    resizing or turning a vessel, a pipe's bore, a wire's gauge, the castings' density) go back through
+    resizing or turning a vessel, sliding a bearing, the timing train or the reduction gear along the crank axis,
+    moving or swinging the starter flywheel round it, a pipe's bore, a wire's gauge, the castings' density) go back through
     CombustionEngine::setLayout, which checks the plumbing and re-derives the block's mass, inertia and shell. Design
     changes (bore, stroke, rod, vee angle, compression, piston mass) rebuild the engine from its factory, so the
     physics and the layout follow them together.
@@ -396,6 +398,8 @@ namespace engine_editor {
     };
 
     constexpr double moveStep_m = 0.01;
+    constexpr double interiorStep_m = 0.002;      // bearings and gears inside the castings move by millimetres
+    constexpr double swingStep_rad = std::numbers::pi / 12;   // the starter swings 15 degrees round the crank axis
     constexpr double sizeStep = 1.05;
     constexpr double diameterStep_m = 0.001;
     constexpr double crossSectionStep = 1.25;
@@ -405,8 +409,13 @@ namespace engine_editor {
     constexpr double minimumCrossSection_m2 = 0.5e-6, maximumCrossSection_m2 = 70e-6;
     constexpr double minimumCastingDensity = 400, maximumCastingDensity = 3000;
     constexpr double placementReach_m = 0.3;      // how far beyond the shell a vessel or device may stand
+    constexpr double runningClearance_m = 0.002;  // between a turning drum and its neighbours or the crank's sweep
+    constexpr double driveReach_m = 0.06;         // how far from the castings a generator's drive pad may stand
+    constexpr double minimumShaftLength_m = 0.02;
 
-    // What may be changed on a part; for none, on the whole block.
+    // What may be changed on a part; for none, on the whole block. Parts on the crank axis (bearings, the timing
+    // train, the reduction gear) only slide along it; the starter flywheel moves and swings round it; the
+    // starter motor is geared to the flywheel and the generator to its drive, so neither turns on its own.
     template<class T>
     std::vector<Adjustment> adjustments(const EngineLayout<T>& layout, PartRef part) {
         if (!exists(layout, part)) {
@@ -420,7 +429,22 @@ namespace engine_editor {
             }
             return {Adjustment::moveX, Adjustment::moveY, Adjustment::moveZ, Adjustment::size, Adjustment::turn};
         case PartKind::electricDevice:
-            return {Adjustment::moveX, Adjustment::moveY, Adjustment::moveZ, Adjustment::turn};
+            switch (layout.electricDevices[part.index].role) {
+            case ElectricDeviceRole::starterMotor: return {};
+            case ElectricDeviceRole::generator: return {Adjustment::moveX, Adjustment::moveY, Adjustment::moveZ};
+            default: return {Adjustment::moveX, Adjustment::moveY, Adjustment::moveZ, Adjustment::turn};
+            }
+        case PartKind::bearing:
+        case PartKind::gear:
+        case PartKind::reductionGear:
+            return {Adjustment::moveX};
+        case PartKind::starter: {
+            const auto& c = layout.starter->flywheelCentre_m;
+            if (std::hypot(c[1], c[2]) > T(1e-6)) {
+                return {Adjustment::moveX, Adjustment::moveY, Adjustment::moveZ, Adjustment::turn};
+            }
+            return {Adjustment::moveX, Adjustment::moveY, Adjustment::moveZ};
+        }
         case PartKind::pipe:
             if (!isGasPipe(layout.pipes[part.index].role)) {
                 return {Adjustment::diameter};   // a gas pipe's bore is its gas volume's, set by the design
@@ -430,6 +454,57 @@ namespace engine_editor {
             return {Adjustment::crossSection};
         default:
             return {};
+        }
+    }
+
+    // Where a placed part stands: a box's centre or a drum's centre on its axis; none for the parts the design
+    // or their ends place (cylinders, shafts, pipes, wires).
+    template<class T>
+    std::optional<LayoutPoint<T>> placement(const EngineLayout<T>& layout, PartRef part) {
+        if (!exists(layout, part)) {
+            return std::nullopt;
+        }
+        switch (part.kind) {
+        case PartKind::vessel: return layout.vessels[part.index].centre_m;
+        case PartKind::electricDevice: return layout.electricDevices[part.index].centre_m;
+        case PartKind::bearing: return layout.bearings[part.index].centre_m;
+        case PartKind::gear: return layout.gears[part.index].centre_m;
+        case PartKind::reductionGear: return LayoutPoint<T>{layout.reductionGear->x_m, T(0), T(0)};
+        case PartKind::starter: return layout.starter->flywheelCentre_m;
+        default: return std::nullopt;
+        }
+    }
+
+    // How a part is placed, for the dialog: what fixes it, or how it may move.
+    template<class T>
+    const char* placementNote(const EngineLayout<T>& layout, PartRef part) {
+        if (!exists(layout, part)) {
+            return nullptr;
+        }
+        switch (part.kind) {
+        case PartKind::cylinder: return "SET BY THE DESIGN";
+        case PartKind::pipe: return isGasPipe(layout.pipes[part.index].role) ? "FOLLOWS ITS PORTS" : "FOLLOWS ITS ENDS";
+        case PartKind::shaft:
+            switch (layout.shafts[part.index].role) {
+            case ShaftRole::crankshaft: return "ON THE CYLINDERS' THROWS";
+            case ShaftRole::camshaft: return "OVER THE VALVES";
+            case ShaftRole::propeller: return "FROM ITS GEAR TO THE HUB";
+            case ShaftRole::starter: return "TO THE STARTER JAW";
+            case ShaftRole::accessory: return "FOLLOWS ITS GENERATOR";
+            }
+            return nullptr;
+        case PartKind::bearing: return "SLIDES ALONG ITS SHAFT";
+        case PartKind::gear: return "THE TRAIN SLIDES AS ONE";
+        case PartKind::reductionGear: return "SLIDES ON THE CRANK AXIS";
+        case PartKind::starter: return "MOVES, SWINGS ROUND THE CRANK";
+        case PartKind::electricDevice:
+            switch (layout.electricDevices[part.index].role) {
+            case ElectricDeviceRole::starterMotor: return "GEARED TO THE FLYWHEEL";
+            case ElectricDeviceRole::generator: return "CARRIES ITS DRIVE SHAFT";
+            default: return nullptr;
+            }
+        case PartKind::wire: return "FOLLOWS ITS DEVICES";
+        default: return nullptr;
         }
     }
 
@@ -463,6 +538,105 @@ namespace engine_editor {
     }
 
     namespace detail {
+        // A turning drum along x: a bearing, a gear, the reduction gear or the starter's flywheel.
+        template<class T>
+        struct Drum {
+            LayoutPoint<T> centre{};
+            T halfLength{};
+            T radius{};
+            bool contains(const LayoutPoint<T>& p, T margin) const {
+                return std::abs(p[0] - centre[0]) <= halfLength + margin
+                       && std::hypot(p[1] - centre[1], p[2] - centre[2]) <= radius + margin;
+            }
+            // Closer than the margin; a gap of exactly the margin (to rounding) is clear.
+            bool overlaps(const Drum& other, T margin) const {
+                const T fit = margin - T(1e-9);
+                return std::abs(centre[0] - other.centre[0]) < halfLength + other.halfLength + fit
+                       && std::hypot(centre[1] - other.centre[1], centre[2] - other.centre[2])
+                              < radius + other.radius + fit;
+            }
+        };
+
+        enum class DrumGroup { bearing, timingGears, reductionGear, starter };
+
+        template<class T>
+        struct PlacedDrum {
+            DrumGroup group;
+            std::size_t index;
+            Drum<T> drum;
+        };
+
+        template<class T>
+        Drum<T> bearingDrum(const BearingLayout<T>& b) { return {b.centre_m, T(0.5) * b.length_m, T(1.18) * b.radius_m}; }
+        template<class T>
+        Drum<T> gearDrum(const GearLayout<T>& g) { return {g.centre_m, T(0.5) * g.width_m, layout_design::gearTip_m(g)}; }
+        template<class T>
+        Drum<T> reductionDrum(const ReductionGearLayout<T>& g) {
+            return {{g.x_m, T(0), T(0)}, T(0.5) * g.width_m, T(1.12) * g.ringRadius_m};
+        }
+        template<class T>
+        Drum<T> starterDrum(const StarterLayout<T>& s) {
+            return {s.flywheelCentre_m, T(0.5) * s.flywheelWidth_m, s.flywheelRadius_m};
+        }
+
+        template<class T>
+        std::vector<PlacedDrum<T>> drums(const EngineLayout<T>& layout) {
+            std::vector<PlacedDrum<T>> result;
+            for (std::size_t i = 0; i < layout.bearings.size(); ++i) {
+                result.push_back({DrumGroup::bearing, i, bearingDrum(layout.bearings[i])});
+            }
+            for (std::size_t i = 0; i < layout.gears.size(); ++i) {
+                result.push_back({DrumGroup::timingGears, i, gearDrum(layout.gears[i])});
+            }
+            if (layout.reductionGear) {
+                result.push_back({DrumGroup::reductionGear, 0, reductionDrum(*layout.reductionGear)});
+            }
+            if (layout.starter) {
+                result.push_back({DrumGroup::starter, 0, starterDrum(*layout.starter)});
+            }
+            return result;
+        }
+
+        /*
+            Throws unless the drum keeps the running clearance from the crank's, rods' and pistons' sweep, from
+            the other drums (all of its own group, or only itself when `index` is given) and, for a part off
+            the shafts (the starter flywheel), from the crankshaft and camshafts.
+        */
+        template<class T>
+        void requireClear(const EngineLayout<T>& layout, const Drum<T>& drum, DrumGroup group,
+                          std::optional<std::size_t> index, bool offTheShafts, const std::string& what) {
+            const T margin = T(runningClearance_m);
+            bool hit = false;
+            const layout_design::Visit<T> visit = [&](const LayoutPoint<T>& p) { hit = hit || drum.contains(p, margin); };
+            for (const auto& cylinder : layout.cylinders) {
+                layout_design::cylinderSamples(cylinder, visit);
+            }
+            if (hit) {
+                throw std::invalid_argument(what + " would foul the crank, a rod or a piston");
+            }
+            if (offTheShafts) {
+                for (const auto& shaft : layout.shafts) {
+                    if (shaft.role == ShaftRole::crankshaft || shaft.role == ShaftRole::camshaft) {
+                        layout_design::shaftSamples(shaft, visit);
+                    }
+                }
+                if (hit) {
+                    throw std::invalid_argument(what + " would foul a shaft");
+                }
+            }
+            for (const auto& other : drums(layout)) {
+                const bool own = other.group == group && (!index || other.index == *index);
+                if (!own && drum.overlaps(other.drum, margin)) {
+                    throw std::invalid_argument(what + " would foul a bearing or gear beside it");
+                }
+            }
+        }
+
+        template<class T>
+        bool onAxisOf(const LayoutPoint<T>& p, const LayoutPoint<T>& axisPoint) {
+            return std::abs(p[1] - axisPoint[1]) < T(1e-6) && std::abs(p[2] - axisPoint[2]) < T(1e-6);
+        }
+
         // Moves (and turns a quarter turn per step about z) the ends of whatever is attached to a box.
         template<class T>
         void carryAttached(EngineLayout<T>& layout, PartRef part, const LayoutPoint<T>& centre,
@@ -501,11 +675,202 @@ namespace engine_editor {
             }
         }
 
+        /*
+            A generator is driven along x by its accessory shaft from a pad on the castings: moving it across
+            carries the shaft and pad along, moving it fore or aft stretches the shaft. The pad must stay on the
+            castings and the shaft must keep some length.
+        */
+        template<class T>
+        void carryGeneratorDrive(EngineLayout<T>& layout, const LayoutPoint<T>& centre, const LayoutPoint<T>& half,
+                                 const LayoutPoint<T>& shift) {
+            constexpr T tolerance = T(0.005);
+            const auto carry = [&](LayoutPoint<T>& p) {
+                const bool atGenerator = fluid_circuit::detail::insideBox(p, centre, half, tolerance);
+                p[0] += atGenerator ? shift[0] : T(0);
+                p[1] += shift[1];
+                p[2] += shift[2];
+            };
+            for (auto& shaft : layout.shafts) {
+                if (shaft.role != ShaftRole::accessory) {
+                    continue;
+                }
+                const bool fromAt = fluid_circuit::detail::insideBox(shaft.from_m, centre, half, tolerance);
+                const bool toAt = fluid_circuit::detail::insideBox(shaft.to_m, centre, half, tolerance);
+                if (fromAt == toAt) {
+                    continue;
+                }
+                carry(shaft.from_m);
+                carry(shaft.to_m);
+                if (std::sqrt(dot(sub(shaft.to_m, shaft.from_m), sub(shaft.to_m, shaft.from_m)))
+                    < T(minimumShaftLength_m)) {
+                    throw std::invalid_argument("The generator would leave no room for its drive shaft");
+                }
+                const auto& pad = fromAt ? shaft.to_m : shaft.from_m;
+                const bool onCastings = std::ranges::any_of(layout.shell, [&](const ShellPart<T>& casting) {
+                    return casting.mount == ShellMount::block && casting.contains(pad, T(driveReach_m));
+                });
+                if (!onCastings) {
+                    throw std::invalid_argument("The generator's drive pad would leave the castings");
+                }
+            }
+            for (auto& casting : layout.shell) {
+                if (casting.mount == ShellMount::generatorDrive) {
+                    carry(casting.a_m);
+                    if (casting.shape == ShellShape::cylinder) {
+                        carry(casting.b_m);
+                    }
+                }
+            }
+        }
+
         template<class T>
         void requireWithin(T value, double low, double high, const char* what) {
             if (!(value >= T(low) * T(0.9999) && value <= T(high) * T(1.0001))) {
                 throw std::invalid_argument(std::string(what) + " out of the reasonable range");
             }
+        }
+
+        template<class T>
+        void requireNearTheEngine(const EngineLayout<T>& layout, const LayoutPoint<T>& centre, const std::string& what) {
+            const auto [low, high] = shellBounds(layout, T(placementReach_m));
+            for (int k = 0; k < 3; ++k) {
+                if (!layout.shell.empty() && (centre[k] < low[k] || centre[k] > high[k])) {
+                    throw std::invalid_argument(what + " would stand too far from the engine");
+                }
+            }
+        }
+
+        // A main or propeller bearing slides along its shaft, its oil feeds with it.
+        template<class T>
+        void slideBearing(EngineLayout<T>& layout, std::size_t index, int steps, const std::string& what) {
+            auto& bearing = layout.bearings[index];
+            const auto old = bearing;
+            const T dx = T(interiorStep_m) * T(steps);
+            bearing.centre_m[0] += dx;
+            const auto carried = [&](T x) {
+                return std::ranges::any_of(layout.shafts, [&](const ShaftLayout<T>& shaft) {
+                    return (shaft.role == ShaftRole::crankshaft || shaft.role == ShaftRole::propeller)
+                           && onAxisOf(shaft.from_m, bearing.centre_m) && onAxisOf(shaft.to_m, bearing.centre_m)
+                           && x >= std::min(shaft.from_m[0], shaft.to_m[0]) - T(1e-9)
+                           && x <= std::max(shaft.from_m[0], shaft.to_m[0]) + T(1e-9);
+                });
+            };
+            if (!carried(bearing.centre_m[0] - T(0.5) * bearing.length_m)
+                || !carried(bearing.centre_m[0] + T(0.5) * bearing.length_m)) {
+                throw std::invalid_argument(what + " would run off its shaft");
+            }
+            requireClear(layout, bearingDrum(bearing), DrumGroup::bearing, index, false, what);
+            for (auto& pipe : layout.pipes) {
+                if (isGasPipe(pipe.role) || pipe.path_m.size() < 2) {
+                    continue;
+                }
+                const T tolerance = fluid_circuit::joinTolerance_m(pipe);
+                for (auto* end : {&pipe.path_m.front(), &pipe.path_m.back()}) {
+                    const auto& p = *end;
+                    if (std::hypot(p[1] - old.centre_m[1], p[2] - old.centre_m[2]) <= old.radius_m + tolerance
+                        && std::abs(p[0] - old.centre_m[0]) <= T(0.5) * old.length_m + tolerance) {
+                        (*end)[0] += dx;
+                    }
+                }
+            }
+        }
+
+        /*
+            The timing train slides along x as one, its cases and the camshafts' tails with it; the crankshaft
+            must still reach back to carry its gear.
+        */
+        template<class T>
+        void slideTimingTrain(EngineLayout<T>& layout, int steps) {
+            const T dx = T(interiorStep_m) * T(steps);
+            const auto& first = layout.gears.front();
+            const T oldTail = first.centre_m[0] - T(0.5) * first.width_m - T(timingTrainGap_m);
+            for (auto& gear : layout.gears) {
+                gear.centre_m[0] += dx;
+            }
+            for (auto& casting : layout.shell) {
+                if (casting.mount == ShellMount::timingGears) {
+                    casting.a_m[0] += dx;
+                    casting.b_m[0] += dx;
+                }
+            }
+            for (auto& shaft : layout.shafts) {
+                auto& tail = shaft.from_m[0] < shaft.to_m[0] ? shaft.from_m : shaft.to_m;
+                if (shaft.role == ShaftRole::camshaft && std::abs(tail[0] - oldTail) < T(1e-6)) {
+                    tail[0] += dx;
+                } else if (shaft.role == ShaftRole::crankshaft && tail[0] > oldTail + dx + T(1e-9)) {
+                    throw std::invalid_argument("The crankshaft would not reach the crank gear there");
+                }
+            }
+            for (std::size_t i = 0; i < layout.gears.size(); ++i) {
+                requireClear(layout, gearDrum(layout.gears[i]), DrumGroup::timingGears, std::nullopt, false,
+                             std::string("The timing train"));
+            }
+        }
+
+        // The reduction gear slides along the crank axis; the crankshaft and propeller shaft meet it there.
+        template<class T>
+        void slideReductionGear(EngineLayout<T>& layout, int steps) {
+            auto& gear = *layout.reductionGear;
+            const T old = gear.x_m;
+            const T dx = T(interiorStep_m) * T(steps);
+            gear.x_m += dx;
+            const LayoutPoint<T> axis{};
+            for (auto& shaft : layout.shafts) {
+                if (!onAxisOf(shaft.from_m, axis) || !onAxisOf(shaft.to_m, axis)) {
+                    continue;
+                }
+                bool moved = false;
+                for (auto* end : {&shaft.from_m, &shaft.to_m}) {
+                    if (std::abs((*end)[0] - old) < T(1e-6)) {
+                        (*end)[0] += dx;
+                        moved = true;
+                    }
+                }
+                if (moved && std::abs(shaft.to_m[0] - shaft.from_m[0]) < T(minimumShaftLength_m)) {
+                    throw std::invalid_argument("The reduction gear would leave no shaft beside it");
+                }
+            }
+            requireClear(layout, reductionDrum(gear), DrumGroup::reductionGear, std::nullopt, false,
+                         std::string("The reduction gear"));
+        }
+
+        /*
+            The inertia starter's flywheel moves, or swings round the crank axis; its drum and the drive casing
+            to the jaw on the crankshaft are rebuilt round it, and the winding motor behind it and its cable
+            follow it.
+        */
+        template<class T>
+        void moveStarter(EngineLayout<T>& layout, Adjustment adjustment, int steps) {
+            auto& starter = *layout.starter;
+            const T angle = adjustment == Adjustment::turn ? T(swingStep_rad) * T(steps) : T(0);
+            const T c = std::cos(angle), s = std::sin(angle);
+            LayoutPoint<T> shift{};
+            if (adjustment == Adjustment::moveX || adjustment == Adjustment::moveY || adjustment == Adjustment::moveZ) {
+                shift[adjustment == Adjustment::moveX ? 0 : adjustment == Adjustment::moveY ? 1 : 2] =
+                    T(moveStep_m) * T(steps);
+            }
+            const auto carry = [&](LayoutPoint<T>& p) {
+                p = {p[0] + shift[0], c * p[1] - s * p[2] + shift[1], s * p[1] + c * p[2] + shift[2]};
+            };
+            carry(starter.flywheelCentre_m);
+            std::erase_if(layout.shell, [](const ShellPart<T>& casting) { return casting.mount == ShellMount::starter; });
+            addStarterHousing(layout);
+            for (std::size_t i = 0; i < layout.electricDevices.size(); ++i) {
+                if (layout.electricDevices[i].role != ElectricDeviceRole::starterMotor) {
+                    continue;
+                }
+                carry(layout.electricDevices[i].centre_m);
+                for (auto& wire : layout.wires) {
+                    if (!wire.path_m.empty() && wire.from == i) {
+                        carry(wire.path_m.front());
+                    }
+                    if (!wire.path_m.empty() && wire.to == i) {
+                        carry(wire.path_m.back());
+                    }
+                }
+            }
+            requireClear(layout, starterDrum(starter), DrumGroup::starter, std::nullopt, true,
+                         std::string("The starter flywheel"));
         }
     }
 
@@ -545,6 +910,15 @@ namespace engine_editor {
             wire.crossSection_m2 *= T(std::pow(crossSectionStep, edit.steps));
             detail::requireWithin(wire.crossSection_m2, minimumCrossSection_m2, maximumCrossSection_m2,
                                   "The wire gauge is");
+        } else if (part.kind == PartKind::bearing) {
+            detail::slideBearing(edited, part.index, edit.steps, partName(layout, part));
+        } else if (part.kind == PartKind::gear) {
+            detail::slideTimingTrain(edited, edit.steps);
+        } else if (part.kind == PartKind::reductionGear) {
+            detail::slideReductionGear(edited, edit.steps);
+        } else if (part.kind == PartKind::starter) {
+            detail::moveStarter(edited, edit.adjustment, edit.steps);
+            detail::requireNearTheEngine(layout, edited.starter->flywheelCentre_m, partName(layout, part));
         } else {
             const bool vessel = part.kind == PartKind::vessel;
             auto& centre = vessel ? edited.vessels[part.index].centre_m : edited.electricDevices[part.index].centre_m;
@@ -587,14 +961,12 @@ namespace engine_editor {
             for (int k = 0; k < 3; ++k) {
                 centre[k] += shift[k];
             }
-            const auto [low, high] = shellBounds(layout, T(placementReach_m));
-            for (int k = 0; k < 3; ++k) {
-                if (!layout.shell.empty() && (centre[k] < low[k] || centre[k] > high[k])) {
-                    throw std::invalid_argument(partName(layout, part) + " would stand too far from the engine");
-                }
-            }
+            detail::requireNearTheEngine(layout, centre, partName(layout, part));
             if (edit.adjustment != Adjustment::size) {
                 detail::carryAttached(edited, part, oldCentre, oldHalf, shift, quarterTurns);
+            }
+            if (!vessel && edited.electricDevices[part.index].role == ElectricDeviceRole::generator) {
+                detail::carryGeneratorDrive(edited, oldCentre, oldHalf, shift);
             }
         }
         layout = std::move(edited);

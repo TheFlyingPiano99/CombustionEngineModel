@@ -220,6 +220,9 @@ T radiatorFaceArea_m2(const VesselLayout<T>& radiator) {
 */
 enum class ShellShape { box, cylinder };
 enum class ShellFinish { casting, dark, steel, brass, fins };
+// What a shell part houses, so it moves with it: most of the shell is the block's own; a timing case goes with the
+// timing gears, the starter's drum and drive casing with its flywheel, a drive pad with the generator.
+enum class ShellMount { block, timingGears, starter, generatorDrive };
 
 template<class T>
 struct ShellPart {
@@ -230,14 +233,15 @@ struct ShellPart {
     T radiusB_m{};            // cylinder: radius at b
     T roll_rad{};             // box: turned about x like a cylinder bank, its z leaning toward +y
     ShellFinish finish = ShellFinish::casting;
+    ShellMount mount = ShellMount::block;
 
     static ShellPart box(LayoutPoint<T> centre, LayoutPoint<T> half, ShellFinish finish = ShellFinish::casting,
                          T roll = T(0)) {
-        return {ShellShape::box, centre, half, T(0), T(0), roll, finish};
+        return {ShellShape::box, centre, half, T(0), T(0), roll, finish, ShellMount::block};
     }
     static ShellPart cylinder(LayoutPoint<T> from, LayoutPoint<T> to, T radiusFrom, T radiusTo,
                               ShellFinish finish = ShellFinish::casting) {
-        return {ShellShape::cylinder, from, to, radiusFrom, radiusTo, T(0), finish};
+        return {ShellShape::cylinder, from, to, radiusFrom, radiusTo, T(0), finish, ShellMount::block};
     }
 
     // Whether p lies inside, grown by margin_m all round.
@@ -370,6 +374,7 @@ void addStarterHousing(EngineLayout<T>& layout) {
     const auto& s = layout.starter.value();
     const P& c = s.flywheelCentre_m;
     const T half = T(0.5) * s.flywheelWidth_m;
+    const std::size_t first = layout.shell.size();
     const T clearance = std::max(T(0.004), T(0.15) * s.flywheelRadius_m);
     layout.shell.push_back(ShellPart<T>::cylinder(P{c[0] - half - clearance, c[1], c[2]},
                                                   P{c[0] + half + clearance, c[1], c[2]},
@@ -387,6 +392,9 @@ void addStarterHousing(EngineLayout<T>& layout) {
     layout.shell.push_back(ShellPart<T>::cylinder(P{s.jaw_m[0] - T(2) * half - clearance, s.jaw_m[1], s.jaw_m[2]},
                                                   P{s.jaw_m[0] + clearance, s.jaw_m[1], s.jaw_m[2]}, casing, casing,
                                                   ShellFinish::dark));
+    for (std::size_t i = first; i < layout.shell.size(); ++i) {
+        layout.shell[i].mount = ShellMount::starter;
+    }
 }
 
 // Places an electric device and returns its index for wiring.
@@ -503,6 +511,31 @@ void addBankCamshafts(EngineLayout<T>& layout, const std::vector<CylinderLayout<
     ratio in the crankshaft's direction. Pitch radii follow from the crank-to-camshaft distance; the teeth share
     one module. A cast timing case around each gear joins the shell. Call after the crankshaft and camshafts.
 */
+constexpr double timingTrainGap_m = 0.004;
+
+// The timing train's station: behind the rearmost bore and the rearmost main bearing on the crank axis.
+template<class T>
+T timingTrainX_m(const std::vector<CylinderLayout<T>>& cylinders, const std::vector<BearingLayout<T>>& bearings,
+                 T width_m) {
+    T x = std::numeric_limits<T>::infinity();
+    for (const auto& cylinder : cylinders) {
+        x = std::min(x, cylinder.axialPosition_m - T(0.5) * cylinder.bore_m);
+    }
+    for (const auto& bearing : bearings) {
+        if (std::hypot(bearing.centre_m[1], bearing.centre_m[2]) < T(1e-6)) {
+            x = std::min(x, bearing.centre_m[0] - T(0.5) * bearing.length_m);
+        }
+    }
+    return x - T(0.5) * width_m - T(timingTrainGap_m);
+}
+
+// How far aft the crankshaft must reach to carry the timing train's gear.
+template<class T>
+T timingTrainTail_m(const std::vector<CylinderLayout<T>>& cylinders, const std::vector<BearingLayout<T>>& bearings,
+                    T width_m) {
+    return timingTrainX_m(cylinders, bearings, width_m) - T(0.5) * width_m - T(timingTrainGap_m);
+}
+
 template<class T>
 void addTimingGears(EngineLayout<T>& layout, const std::vector<CylinderLayout<T>>& cylinders, T width_m) {
     using P = LayoutPoint<T>;
@@ -518,12 +551,9 @@ void addTimingGears(EngineLayout<T>& layout, const std::vector<CylinderLayout<T>
     if (!crank || cams.empty() || cylinders.empty()) {
         return;
     }
-    // Behind the rearmost bore, so the idlers clear the cylinders; the shafts reach back to their gears.
-    T x = std::numeric_limits<T>::infinity();
-    for (const auto& cylinder : cylinders) {
-        x = std::min(x, cylinder.axialPosition_m - T(0.5) * cylinder.bore_m);
-    }
-    x -= T(0.5) * width_m + T(0.004);
+    // Behind the rearmost bore and main bearing, so the idlers clear the cylinders; the shafts reach back to their gears.
+    const T x = timingTrainX_m(cylinders, layout.bearings, width_m);
+    const T tail = timingTrainTail_m(cylinders, layout.bearings, width_m);
     T crankRadius = std::numeric_limits<T>::infinity();
     for (auto* shaft : cams) {
         const T distance = std::hypot(shaft->from_m[1], shaft->from_m[2]);
@@ -532,7 +562,7 @@ void addTimingGears(EngineLayout<T>& layout, const std::vector<CylinderLayout<T>
     cams.push_back(crank);
     for (auto* shaft : cams) {
         auto& rear = shaft->from_m[0] < shaft->to_m[0] ? shaft->from_m : shaft->to_m;
-        rear[0] = std::min(rear[0], x - T(0.5) * width_m - T(0.004));
+        rear[0] = std::min(rear[0], tail);
     }
     cams.pop_back();
     constexpr unsigned crankTeeth = 20;
@@ -560,5 +590,6 @@ void addTimingGears(EngineLayout<T>& layout, const std::vector<CylinderLayout<T>
         layout.shell.push_back(ShellPart<T>::cylinder(P{x - T(0.5) * width_m - clearance, gear.centre_m[1], gear.centre_m[2]},
                                                       P{x + T(0.5) * width_m + clearance, gear.centre_m[1], gear.centre_m[2]},
                                                       radius, radius));
+        layout.shell.back().mount = ShellMount::timingGears;
     }
 }

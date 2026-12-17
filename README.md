@@ -747,7 +747,17 @@ and what can be changed about it:
 Its steppers make reasonable changes only:
 - vessels and electric devices move fore/aft, left/right and up/down (only near the engine), and turn in quarter
   turns (radiators stay square to the slipstream); vessels can be resized. The pipe and wire ends attached to them
-  move with them;
+  move with them. A generator moves but does not turn (it stays aligned with its drive); its accessory shaft and
+  drive pad follow it, and the pad must stay on the castings;
+- a main bearing slides fore/aft along its shaft in 2 mm steps, with its oil feeds; it must stay on the crankshaft
+  or propeller shaft and clear of the throws, rods, pistons and its neighbours;
+- the timing train slides fore/aft as one (gears, cases and camshaft tails), as far as the rear main bearing and
+  the crankshaft's tail allow; the factories place it just behind the rear main bearing;
+- the reduction gear slides along the crank axis, the crankshaft and propeller shaft still meeting it;
+- the starter flywheel moves fore/aft, left/right and up/down and swings round the crank axis in 15° steps; its drum
+  and drive casing are rebuilt round it and the winding motor and its cable follow it;
+- the crankshaft, camshafts, propeller shaft, accessory shaft and winding motor are fixed by what drives them, and
+  the dialog's PLACEMENT line says so;
 - an oil or coolant pipe's bore and a wire's gauge can be changed (a gas pipe's bore belongs to its gas volume);
 - the block's casting density can be changed;
 - with a cylinder or nothing selected, the design steppers change the bore, stroke, rod/stroke ratio, bank angle
