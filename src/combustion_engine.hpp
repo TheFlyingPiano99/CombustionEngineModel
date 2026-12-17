@@ -2477,7 +2477,7 @@ EngineLayout<T> v12EngineLayout(const std::vector<CylinderLayout<T>>& cylinders,
         const auto& c = cylinders[i];
         const T s = sideOf(c);
         layout.pipes.push_back({PipeRole::intake, V12Pipe::intake,
-                                {P{c.axialPosition_m, T(0.05) * s, T(0.30)},
+                                {P{c.axialPosition_m, T(0), T(0.30)}, P{c.axialPosition_m, T(0.05) * s, T(0.30)},
                                  c.point(head + T(0.02), -(T(0.5) * bore + T(0.006)))},
                                 T(0.04), {}, true});
     }
@@ -2503,7 +2503,8 @@ EngineLayout<T> v12EngineLayout(const std::vector<CylinderLayout<T>>& cylinders,
     for (const T s : {T(-1), T(1)}) {
         layout.pipes.push_back({PipeRole::intake, V12Pipe::intake,
                                 {P{T(-0.70), T(0.10) * s, T(0.12)}, P{T(-0.70), T(0.10) * s, T(0.25)},
-                                 P{T(-0.62), T(0.10) * s, T(0.25)}, P{T(-0.55), T(0.05) * s, T(0.30)}},
+                                 P{T(-0.62), T(0.10) * s, T(0.25)}, P{T(-0.55), T(0.05) * s, T(0.30)},
+                                 P{T(-0.55), T(0), T(0.30)}},
                                 T(0.09), {}, true});
     }
     layout.pipes.push_back({PipeRole::airInlet, V12Pipe::airInlet,
@@ -3010,7 +3011,8 @@ EngineLayout<T> v8EngineLayout(const std::vector<CylinderLayout<T>>& cylinders, 
     for (std::size_t i = 0; i < cylinders.size(); ++i) {
         const auto& c = cylinders[i];
         layout.pipes.push_back({PipeRole::intake, V8Pipe::intake,
-                                {P{c.axialPosition_m, T(0.05) * sideOf(c), T(0.21)},
+                                {P{c.axialPosition_m, T(0), T(0.20)},
+                                 P{c.axialPosition_m, T(0.05) * sideOf(c), T(0.21)},
                                  c.point(head + T(0.02), -(T(0.5) * bore + T(0.006)))},
                                 T(0.032), {}, true});
     }

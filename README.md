@@ -640,7 +640,8 @@ The CAMERA button in the dashboard header opens the camera dialog:
 - **X-RAY** (or the X key in the view) shows the engine's insides.
 
 In X-ray mode, the engine casing is always hidden. Cylinder liners and gas pipes use faint, smooth alpha
-blending instead of stippling. Their gas contents
+blending instead of stippling. Pipe routes are drawn as continuous tubes with rounded elbows in both views,
+and flow markers follow the same bends. Their gas contents
 add a slight tint, and opaque parts stay visible through the glass. With motion blur, the nearest glass depth
 keeps the tint from painting over foreground moving parts. In **CAMERA**, use **HIDE ALL X-RAY GROUPS** and
 switch on just the groups you want to inspect. **SHOW ALL X-RAY GROUPS** restores the full cutaway. These controls don't change

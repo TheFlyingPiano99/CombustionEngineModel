@@ -3070,6 +3070,23 @@ void engineLayoutMatchesTheCrankPhysics() {
             require(route.path_m.size() >= 2, std::string(label + ": every route needs a path").c_str());
         }
         require(outlets == outletCount, std::string(label + ": the exhaust outlets drawn must match the engine's").c_str());
+        if (layout.cylinders.size() > 1) {
+            const auto manifold = std::ranges::find_if(layout.pipes, [](const auto& route) {
+                return route.role == PipeRole::intake && !route.exterior;
+            });
+            require(manifold != layout.pipes.end(), "Aircraft intake must include a manifold");
+            const auto& a = manifold->path_m.front();
+            const auto& b = manifold->path_m.back();
+            const auto onManifold = [&](const auto& p) {
+                return p[0] >= a[0] && p[0] <= b[0] && p[1] == a[1] && p[2] == a[2];
+            };
+            for (const auto& route : layout.pipes) {
+                if (route.exterior && route.pipeId == manifold->pipeId) {
+                    require(onManifold(route.path_m.front()) || onManifold(route.path_m.back()),
+                            "Intake runners and deliveries must reach the manifold centreline");
+                }
+            }
+        }
         require(layout.starter && layout.starter->flywheelRadius_m > 0, std::string(label + ": the inertia starter must be placed").c_str());
     };
     check(createV8AircraftEngine<double>({.throttle = 0.1}), 2, "V8");

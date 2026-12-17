@@ -297,35 +297,148 @@ namespace {
         return Vector3Lerp(at(a), at(b), t);
     }
 
-    // A pipe along its route, its bore scaled by `scale`.
+    constexpr int pipeSides = 10;
+    struct PipeRing {
+        Vector3 centre;
+        Vector3 tangent;
+        float radius;
+        Vector3 inward{};
+        float innerScale = 1;
+    };
+
+    std::vector<PipeRing> roundedPipe(const PipeRoute<float>& route) {
+        std::vector<Vector3> points;
+        std::vector<float> radii;
+        for (std::size_t i = 0; i < route.path_m.size(); ++i) {
+            const auto point = at(route.path_m[i]);
+            if (points.empty() || Vector3DistanceSqr(points.back(), point) > 1e-10f) {
+                points.push_back(point);
+                radii.push_back(0.5f * route.diameterAt_m(i) * unitsPerMeter);
+            }
+        }
+        if (points.size() < 2) {
+            return {};
+        }
+        std::vector<PipeRing> rings;
+        rings.push_back({points.front(), Vector3Normalize(Vector3Subtract(points[1], points[0])), radii.front()});
+        for (std::size_t i = 1; i + 1 < points.size(); ++i) {
+            const auto corner = points[i];
+            const auto incoming = Vector3Subtract(corner, points[i - 1]);
+            const auto outgoing = Vector3Subtract(points[i + 1], corner);
+            const float before = Vector3Length(incoming), after = Vector3Length(outgoing);
+            const auto in = Vector3Scale(incoming, 1 / before), out = Vector3Scale(outgoing, 1 / after);
+            const float cosine = std::clamp(Vector3DotProduct(in, out), -1.0f, 1.0f);
+            if (cosine > 0.9999f || cosine < -0.9999f) {
+                rings.push_back({corner, in, radii[i]});
+                continue;
+            }
+            const float angle = std::acos(cosine);
+            const float halfTurn = std::tan(0.5f * angle);
+            // Trim less than half of either span so successive elbows cannot overlap along the route.
+            const float trim = std::min(2.0f * radii[i] * halfTurn, 0.45f * std::min(before, after));
+            const float bendRadius = trim / halfTurn;
+            const auto entry = Vector3Subtract(corner, Vector3Scale(in, trim));
+            const auto normal = Vector3Normalize(Vector3Subtract(out, Vector3Scale(in, cosine)));
+            const int steps = int(std::ceil(angle / (tau / 48)));
+            const float entryRadius = std::lerp(radii[i], radii[i - 1], trim / before);
+            const float exitRadius = std::lerp(radii[i], radii[i + 1], trim / after);
+            for (int step = 0; step <= steps; ++step) {
+                const float f = float(step) / float(steps);
+                const float s = std::sin(angle * f), c = std::cos(angle * f);
+                const auto centre = Vector3Add(entry, Vector3Scale(
+                    Vector3Add(Vector3Scale(in, s), Vector3Scale(normal, 1 - c)), bendRadius));
+                const auto tangent = Vector3Add(Vector3Scale(in, c), Vector3Scale(normal, s));
+                const float radius = std::lerp(entryRadius, exitRadius, f);
+                const auto inward = Vector3Subtract(Vector3Scale(normal, c), Vector3Scale(in, s));
+                // Tight elbows flatten on the inside rather than folding through their centre of curvature.
+                const float innerScale = radius > 0 ? std::min(1.0f, 0.85f * bendRadius / radius) : 1.0f;
+                rings.push_back({centre, tangent, radius, inward, innerScale});
+            }
+        }
+        rings.push_back({points.back(), Vector3Normalize(Vector3Subtract(points.back(), points[points.size() - 2])),
+                         radii.back()});
+        return rings;
+    }
+
+    using PipeLoop = std::array<Vector3, pipeSides>;
+
+    PipeLoop pipeLoop(const PipeRing& ring, Vector3& radial, float scale) {
+        const auto axis = ring.tangent;
+        radial = Vector3Subtract(radial, Vector3Scale(axis, Vector3DotProduct(axis, radial)));
+        radial = Vector3Normalize(Vector3LengthSqr(radial) > 1e-6f ? radial : Vector3Perpendicular(axis));
+        const auto across = Vector3CrossProduct(axis, radial);
+        PipeLoop loop;
+        for (int i = 0; i < pipeSides; ++i) {
+            const float a = tau * float(i) / pipeSides;
+            const auto spoke = Vector3Add(Vector3Scale(radial, std::cos(a)), Vector3Scale(across, std::sin(a)));
+            const float inside = std::max(0.0f, Vector3DotProduct(spoke, ring.inward));
+            const auto shape = Vector3Add(spoke, Vector3Scale(ring.inward, (ring.innerScale - 1) * inside));
+            loop[i] = Vector3Add(ring.centre, Vector3Scale(shape, ring.radius * scale));
+        }
+        return loop;
+    }
+
+    void pipeSpan(Mesh& mesh, const PipeLoop& a, const PipeLoop& b, Vector4 material, float from = 0, float to = 1) {
+        for (int i = 0; i < pipeSides; ++i) {
+            const int next = (i + 1) % pipeSides;
+            quad(mesh, Vector3Lerp(a[i], b[i], from), Vector3Lerp(a[next], b[next], from),
+                 Vector3Lerp(a[next], b[next], to), Vector3Lerp(a[i], b[i], to), material);
+        }
+    }
+
     void routeTube(Mesh& mesh, const PipeRoute<float>& route, float scale, Vector4 material) {
-        for (std::size_t i = 0; i + 1 < route.path_m.size(); ++i) {
-            tube(mesh, at(route.path_m[i]), at(route.path_m[i + 1]),
-                 0.5f * scale * route.diameterAt_m(i) * unitsPerMeter,
-                 0.5f * scale * route.diameterAt_m(i + 1) * unitsPerMeter, material);
+        const auto rings = roundedPipe(route);
+        if (rings.empty()) {
+            return;
+        }
+        auto radial = Vector3Perpendicular(rings.front().tangent);
+        auto previous = pipeLoop(rings.front(), radial, scale);
+        for (int i = 0; i < pipeSides; ++i) {
+            tri(mesh, rings.front().centre, previous[(i + 1) % pipeSides], previous[i], material);
+        }
+        for (std::size_t i = 1; i < rings.size(); ++i) {
+            const auto next = pipeLoop(rings[i], radial, scale);
+            pipeSpan(mesh, previous, next, material);
+            previous = next;
+        }
+        if (!route.outlet) {
+            for (int i = 0; i < pipeSides; ++i) {
+                tri(mesh, rings.back().centre, previous[i], previous[(i + 1) % pipeSides], material);
+            }
         }
     }
 
     // Short slugs riding along a route, showing which way and how fast the liquid moves.
     void flowDashesAtDistance(Mesh& mesh, const PipeRoute<float>& route, double distance_m, Vector4 material,
                               float spacing_m = 0.045f) {
-        const float shift = float(std::fmod(distance_m, spacing_m));
+        const auto rings = roundedPipe(route);
+        if (rings.empty()) {
+            return;
+        }
+        float dash = float(std::fmod(distance_m, spacing_m));
+        const float dashLength = 0.4f * spacing_m;
+        if (dash > 0) {
+            dash -= spacing_m;
+        }
+        auto radial = Vector3Perpendicular(rings.front().tangent);
+        auto previous = pipeLoop(rings.front(), radial, 1.1f);
         float start = 0;
-        for (std::size_t i = 0; i + 1 < route.path_m.size(); ++i) {
-            const auto& a = route.path_m[i];
-            const auto& b = route.path_m[i + 1];
-            const float length = std::hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
-            if (length <= 0) {
-                continue;
+        for (std::size_t i = 1; i < rings.size(); ++i) {
+            const auto next = pipeLoop(rings[i], radial, 1.1f);
+            const float length = Vector3Distance(rings[i - 1].centre, rings[i].centre) / unitsPerMeter;
+            const float end = start + length;
+            while (end > start && dash < end) {
+                if (dash + dashLength > start) {
+                    pipeSpan(mesh, previous, next, material, std::max(0.0f, (dash - start) / length),
+                             std::min(1.0f, (dash + dashLength - start) / length));
+                }
+                if (dash + dashLength > end) {
+                    break;
+                }
+                dash += spacing_m;
             }
-            const float radius = 0.5f * 1.1f * route.diameterAt_m(i) * unitsPerMeter;
-            float s = std::fmod(spacing_m - std::fmod(start, spacing_m) + shift, spacing_m);
-            for (; s < length; s += spacing_m) {
-                const float t0 = s / length;
-                const float t1 = std::min(1.0f, (s + 0.4f * spacing_m) / length);
-                tube(mesh, lerpPoint(a, b, t0), lerpPoint(a, b, t1), radius, radius, material);
-            }
-            start += length;
+            previous = next;
+            start = end;
         }
     }
 
