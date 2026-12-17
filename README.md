@@ -336,7 +336,10 @@ below about 75 % of the simulated time, up to `maxStepStretch * maxTimeStep_s`. 
 become cheap again; `getWorkTimeStepLimit_s()` reports the current limit. The simulator passes 3: a V12
 step costs about 11-14 µs on one core, so a fixed 10 µs step ran at only about 0.6x real time next to the
 CFD and the renderers, and the exhaust sound kept running dry. Up to 30 µs, the V12 and V8 stay within
-about 0.5 % of the 10 µs RPM and power.
+about 0.5 % of the 10 µs RPM and power. The simulator's base step is the audio sample period (see the RATE
+plate under [Engine sound](#engine-sound)): 10 µs at 100 kHz, 40 µs at the default 25 kHz, up to 100 µs at 10 kHz. At 40 µs the V12 and V8 turn
+within about 0.5 % of their 10 µs RPM, with about 1-2 % more power; the two-stroke turns about 3 % slower.
+At 100 µs the V12 and V8 are still within about 1 % of RPM and 4 % of power, but the two-stroke turns about 9 % slower.
 
 While the thread runs, value getters/setters (`getCranckshaftRPM`, `getPipeComponentState`,
 `setMagnetoEnabled`, `setClutchEngaged`, `setCrankshaftExternalTorque_Nm`, ...) are
@@ -471,6 +474,18 @@ longer buffer rides out playback stutter (e.g. when the 3D view or the OS steals
 of more lag between the controls and the sound. In the dashboard, B / Shift+B, the arrows on the BUFFER
 plate or the mouse wheel over it step through 20 ms to 1 s (default 100 ms).
 
+The RATE plate sets the audio sample rate: 100, 67, 50, 33, 25 (default), 20, 16, 12.5 or 10 kHz (K / Shift+K, its arrows or the mouse
+wheel). The engine records the exhaust pressure at that rate, and its work thread steps one sample period, so a
+lower rate costs less CPU per simulated second. The sound gets duller, since the anti-alias filter follows the
+rate. The chosen rate is a ceiling: when the sound is about to stutter, the simulator lowers the rate
+automatically, one step at a time, and the plate shows it in amber as AUTO. It watches
+`EngineAudioSynthesis::takeLowestQueueFill()`; below 30 % of the primed level, the device is about a block from
+running dry. It also lowers the rate when the work thread had to skip real time. After 15 s without trouble the
+rate climbs one step back; if that step soon stutters again, the next attempt waits twice as long (up to 4 min).
+After each change, a reset, a resume or a new buffer size, it waits 2 s for the queue to refill. A rate change
+restarts the pressure recording, the work thread and the audio thread with the new period, without resetting the
+engine.
+
 The device backends are in [engine_audio_output.cpp](src/engine_audio_output.cpp): WinMM on Windows
 (MSVC and MinGW, linked to `winmm`) and ALSA on Linux (install `libasound2-dev` or `alsa-lib-devel`; CMake
 warns and builds a silent version without it). If no audio device can be opened, the simulation runs silently.
@@ -554,15 +569,23 @@ averages into a soft smear.
 The propeller wash comes from a coarse CFD grid around the stand. Its boundaries are open to still ambient air:
 air that leaves the box is gone, and air entering it is fresh and at rest. (A periodic boundary would feed the
 wash back in at the front, so the airflow, and with it the propeller's load, could not settle, and the engine
-kept speeding up.) Dust specks spawn at random, evenly throughout the open air of the whole CFD box (about one
+kept speeding up.) The box reaches one propeller radius behind the stand, 2.5 radii in front of the hub and
+2.6 radii to the sides and up, so that the waves the open boundaries reflect do not break up the smooth stream
+around the engine. It holds up to 300,000 cells. The solver splits each pass into z-slices and runs them on
+the standard parallel algorithms' thread pool. At most 4 fewer tasks than hardware threads run at once, which
+leaves cores for the engine, the audio, the dashboard and the 3D view; the solver is memory-bound, so 8 of 12
+threads are within about 5 % of all 12. Dust specks spawn at random, evenly throughout the open air of the whole CFD box (about one
 per two cubic metres, 12–80 at a time). The CFD flow carries them. Each mote fades in over 3 s, lives about
 15 s and fades out over 4 s before it is removed; a mote that leaves the box fades out early.
 
 As in a smoke tunnel, a vertical rake of 15 nozzles stands in front of the propeller. The nozzles release smoke
 puffs a fraction of a CFD cell apart, and the CFD flow carries them through the propeller and past the engine as
 streaklines. Where the air stretches a line, new puffs are filled in between neighbours, so turbulent stretches
-stay connected. A puff that runs into an obstacle or leaves the box breaks its line there. The lines thicken and
-fade out over 6 s. Behind the engine, on the side away from the engineer, a cutaway wing section stands on a
+stay connected. A puff that runs into an obstacle or leaves the box breaks its line there. Each unbroken line
+is drawn as one seamless tube, thinner where the air is fast. The lines thicken and fade out over 3 s in still air, and sooner the faster the air carries them: twice as fast at 6 m/s, so the slipstream's smoke fades in well under a second. Drag
+the SMOKE slider on the dashboard, or turn the mouse wheel over it, to move the rake continuously across the
+stand, up to 2.5 propeller radii to either side, just inside the CFD box, where the propeller's pull is weak: from beside the engineer (left in the default view), past the
+propeller hub, to the wing's side. Behind the engine, on the side away from the engineer, a cutaway wing section stands on a
 post: a NACA 4415 profile at 0.1 rad incidence, with red cut faces and its spars showing. Its leading edge is
 0.75 m behind the back of the V8, 1.0 m behind the V12 and 0.25 m behind the two-stroke. The wing is a real obstacle in the
 CFD grid, so the smoke flows over and under it. Press **W** to take it out of the flow and the scene, or put it
@@ -639,6 +662,7 @@ model you choose (VRoid Hub and similar sites list each model's terms).
 | V | Mute / unmute (raising the volume also unmutes) |
 | G / Shift+G | Propeller gear ratio up / down by 0.05 |
 | B / Shift+B | Audio buffer longer / shorter (less stutter vs. less lag) |
+| K / Shift+K | Highest audio sample rate up / down (lowered automatically while the sound would stutter) |
 | T | Propeller tip vortex sound on / off |
 | W | Propwash sound on / off |
 | S (hold) | Starter motor |

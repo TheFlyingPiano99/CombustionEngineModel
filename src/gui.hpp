@@ -52,6 +52,9 @@ struct EngineDashboardData {
     bool propwashSound = true;                    // propwash sound switched on
     bool audioAvailable = true;
     float audioBuffer_ms = 100;                   // audio queued ahead of playback; longer rides out stutter
+    float audioSampleRate_kHz = 25;               // exhaust pressure sampling rate = simulation step rate
+    bool audioSampleRateReduced = false;          // lowered automatically below the chosen rate against stutter
+    std::optional<float> smokeRakePosition;       // smoke rake across the stand (-1 left .. 1 right); empty hides it
     bool starterEngaged = false;
     bool clutchEngaged = false;
     bool paused = false;
@@ -68,6 +71,9 @@ struct EngineControlInput {
     float volumeChange = 0;                       // change of the volume lever (0..1) this frame
     float gearRatioChange = 0;                    // change of the propeller gear ratio this frame
     int audioBufferChange = 0;                    // steps up / down the audio buffer sizes this frame
+    int audioSampleRateChange = 0;                // steps up / down the audio sample rates this frame
+    float smokeRakeChange = 0;                    // nudge of the smoke rake position (-1..1) this frame
+    std::optional<float> smokeRakePosition;       // set while the smoke rake slider is dragged
     std::optional<float> throttlePosition;        // set while a lever is dragged with the mouse
     std::optional<float> mixturePosition;
     std::optional<float> volumePosition;
@@ -96,6 +102,9 @@ struct EngineControlInput {
         + / -              volume up / down (also on the numeric keypad), V mute
         G / Shift+G        propeller gear ratio up / down
         B / Shift+B        audio buffer longer / shorter (against playback stutter)
+        K / Shift+K        audio sample rate higher / lower; a lower rate also lengthens the simulation step, so a
+                           busy CPU keeps up with real time. The rate drops below the chosen one automatically
+                           while the sound would stutter (shown in amber as AUTO) and climbs back once it is smooth
         T / W              propeller tip vortex / propwash sound on / off
         S                  starter (hold)
         M                  all magnetos on / off;  1-9 toggle a single magneto
@@ -107,7 +116,8 @@ struct EngineControlInput {
         Esc                quit
     Mouse: drag the levers, click the magneto switches, the mute lamp and the propeller sound lamps, hold the starter
     button, click the gear ratio arrows or turn the mouse wheel over the gear ratio window, click the arrows on the
-    engine name plate, the avatar plate or the audio buffer plate (or turn the mouse wheel over the latter).
+    engine name plate, the avatar plate, the audio buffer and sample rate plates (or turn the mouse wheel over
+    them), drag the smoke rake slider or turn the mouse wheel over it.
 */
 class GUI {
 public:
@@ -142,6 +152,8 @@ private:
 
     std::deque<HistoryPoint> history;
     int draggedLever = -1;                        // lever held by the mouse: throttle, mixture, volume
+    bool draggingSmokeRake = false;               // smoke rake slider knob held by the mouse
+    bool smokeRakeShown = false;                  // the last frame drew the smoke rake slider
     std::array<float, 10> needles{};               // damped instrument needle positions
     bool needlesPrimed = false;
 };

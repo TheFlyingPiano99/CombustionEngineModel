@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <numbers>
 #include <stdexcept>
@@ -135,6 +136,7 @@ public:
         }
         // Linear interpolation at a step of (almost) one sample: the stream is read slightly faster while the
         // queue is above its target and slightly slower below it.
+        recordQueueFill();
         const double step = playbackStep(samples.size());
         pcmChunk.clear();
         for (float sample : samples) {
@@ -255,12 +257,29 @@ public:
     void setPropwashSoundEnabled(bool enabled) { propwashEnabled.store(enabled, std::memory_order_relaxed); }
     bool isPropwashSoundEnabled() const { return propwashEnabled.load(std::memory_order_relaxed); }
 
+    /*
+        Lowest fill of the device queue (queued samples / the primed level) seen since the previous call, from
+        any thread; infinity when nothing was played meanwhile. Near 0 the device is about to run dry and the sound
+        stutters: the samples arrive slower than they play, the simulation cannot keep up with real time.
+    */
+    float takeLowestQueueFill() {
+        return lowestQueueFill.exchange(std::numeric_limits<float>::infinity(), std::memory_order_relaxed);
+    }
+
     // Current compressor gain reduction in dB (0 or negative); read it from the synthesizing thread.
     double getCompressorGainReduction_dB() const { return compressorGainReduction_dB; }
 
     const Settings& getSettings() const { return settings; }
 
 private:
+    void recordQueueFill() {
+        const float fill = float(output->getQueuedSamples())
+                           / float(std::max<std::size_t>(output->getTargetQueuedSamples(), 1));
+        float lowest = lowestQueueFill.load(std::memory_order_relaxed);
+        while (fill < lowest && !lowestQueueFill.compare_exchange_weak(lowest, fill, std::memory_order_relaxed)) {
+        }
+    }
+
     // Input samples per output sample for the next chunk, from the smoothed relative error of the queue level.
     double playbackStep(std::size_t chunkSamples) {
         constexpr double gain = 0.02;            // speed change per relative queue error
@@ -419,6 +438,7 @@ private:
 
     Settings settings;
     std::atomic<double> requestedBufferLatency_s{0.1};
+    std::atomic<float> lowestQueueFill{std::numeric_limits<float>::infinity()};
     std::unique_ptr<AudioOutput> output;
     std::vector<std::int16_t> pcmChunk;
     double resamplePosition = 0;   // of the next output sample after resamplePrevious, in input samples

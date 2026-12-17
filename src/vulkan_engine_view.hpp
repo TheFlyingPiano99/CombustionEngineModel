@@ -21,6 +21,9 @@ public:
     std::string loadAvatar(const std::filesystem::path& path);
     // The current avatar's title, or empty for the procedural engineer.
     std::string getAvatarName() const;
+    // Moves the smoke rake across the front of the propeller: -1 left, 0 centre, +1 right (seen from the front).
+    void setSmokeRakePosition(float position);
+    float getSmokeRakePosition() const;
 
 private:
     struct Impl;

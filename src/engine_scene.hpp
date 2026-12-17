@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <memory>
@@ -45,6 +46,9 @@ public:
     // The smoke lines blown from the rake ahead of the propeller and carried by the airflow; on unless switched off.
     void setSmokeLines(bool enabled);
     bool getSmokeLines() const { return smokeLines; }
+    // Where the smoke rake stands across the front of the propeller: -1 left, 0 centre, +1 right (from the front).
+    void setSmokeRakePosition(float position) { smokeRakePosition = std::clamp(position, -1.0f, 1.0f); }
+    float getSmokeRakePosition() const { return smokeRakePosition; }
 
     // With an airflow, the engineer's skirt and hair are blown by it and push back on it, and the wing is put into
     // it or taken out. The vertices are the engine and stand, then the engineer's extras (procedural engineer,
@@ -101,13 +105,16 @@ private:
         float age_s;
         bool joinedToOlder;
         float speed_m_s = 0;   // the air's, which stretches and so thins the line
+        float fade_s = 0;      // age weighted by speed: fast air spreads the smoke thin, and it fades sooner
     };
     struct SmokeLine {
         std::array<float, 3> nozzle_m;
         std::vector<SmokePuff> puffs;
         float travel_m = 0;
     };
-    static constexpr float smokeLife_s = 6;
+    static constexpr float smokeLife_s = 3;          // in still air
+    static constexpr float smokeFastFade_m_s = 6;    // at this air speed, smoke fades twice as fast
+    static float smokeFadeRate(float speed_m_s) { return 1 + std::max(speed_m_s, 0.0f) / smokeFastFade_m_s; }
 
     EngineSceneState<float> previous;
     bool sampled = false;
@@ -125,6 +132,7 @@ private:
     float smokeCell_m = 0.085f;
     bool wing = true;
     bool smokeLines = true;
+    float smokeRakePosition = test_stand::defaultSmokeRakePosition;
 
     std::unique_ptr<character::Model> avatar;
     std::string avatarName;

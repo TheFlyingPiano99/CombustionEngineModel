@@ -13,7 +13,7 @@
 namespace {
     constexpr double historyWindow_s = 30.0;
     constexpr float margin = 12;
-    constexpr float headerHeight = 40;
+    constexpr float headerHeight = 72;             // two rows: name plate and status, then the selector plates
     constexpr float footerHeight = 40;
     constexpr float leftColumnWidth = 380;
     constexpr float gaugeColumnWidth = 290;
@@ -606,11 +606,16 @@ namespace {
         Rectangle nameplate;                   // engine name plate with the engine selector arrows
         Rectangle previousEngineButton;
         Rectangle nextEngineButton;
-        Rectangle avatarPlate;                 // engineer avatar selector next to the name plate
+        Rectangle avatarPlate;                 // second header row: engineer avatar selector
         Rectangle nextAvatarButton;
         Rectangle audioBufferPlate;            // audio buffer size selector after the avatar plate
         Rectangle audioBufferUpButton;
         Rectangle audioBufferDownButton;
+        Rectangle audioRatePlate;              // audio sample rate selector
+        Rectangle audioRateUpButton;
+        Rectangle audioRateDownButton;
+        Rectangle smokePlate;                  // smoke rake position slider
+        Rectangle smokeSlot;
     };
 
     Layout computeLayout(std::size_t magnetoCount) {
@@ -663,18 +668,25 @@ namespace {
         layout.propwashLamp = {tach.x + tach.width - 22, tach.y + 46};
 
         const Rectangle& header = layout.header;
-        layout.nameplate = {header.x + 20, header.y + 6, 340, header.height - 12};
+        constexpr float rowHeight = 28;
+        layout.nameplate = {header.x + 20, header.y + 6, 340, rowHeight};
         const float plateMiddle = layout.nameplate.y + layout.nameplate.height / 2;
         layout.previousEngineButton = {layout.nameplate.x + 16, plateMiddle - 8, 18, 16};
         layout.nextEngineButton = {layout.nameplate.x + layout.nameplate.width - 34, plateMiddle - 8, 18, 16};
-        layout.avatarPlate = {layout.nameplate.x + layout.nameplate.width + 12, layout.nameplate.y, 250,
-                              layout.nameplate.height};
-        layout.nextAvatarButton = {layout.avatarPlate.x + layout.avatarPlate.width - 26, plateMiddle - 8, 18, 16};
-        layout.audioBufferPlate = {layout.avatarPlate.x + layout.avatarPlate.width + 12, layout.nameplate.y, 160,
-                                   layout.nameplate.height};
+        const float rowY = layout.nameplate.y + rowHeight + 4;
+        const float rowMiddle = rowY + rowHeight / 2;
+        layout.avatarPlate = {layout.nameplate.x, rowY, 250, rowHeight};
+        layout.nextAvatarButton = {layout.avatarPlate.x + layout.avatarPlate.width - 26, rowMiddle - 8, 18, 16};
+        layout.audioBufferPlate = {layout.avatarPlate.x + layout.avatarPlate.width + 12, rowY, 160, rowHeight};
         const float bufferButtonX = layout.audioBufferPlate.x + layout.audioBufferPlate.width - 28;
-        layout.audioBufferUpButton = {bufferButtonX, plateMiddle - 12, 22, 11};
-        layout.audioBufferDownButton = {bufferButtonX, plateMiddle + 1, 22, 11};
+        layout.audioBufferUpButton = {bufferButtonX, rowMiddle - 12, 22, 11};
+        layout.audioBufferDownButton = {bufferButtonX, rowMiddle + 1, 22, 11};
+        layout.audioRatePlate = {layout.audioBufferPlate.x + layout.audioBufferPlate.width + 12, rowY, 160, rowHeight};
+        const float rateButtonX = layout.audioRatePlate.x + layout.audioRatePlate.width - 28;
+        layout.audioRateUpButton = {rateButtonX, rowMiddle - 12, 22, 11};
+        layout.audioRateDownButton = {rateButtonX, rowMiddle + 1, 22, 11};
+        layout.smokePlate = {layout.audioRatePlate.x + layout.audioRatePlate.width + 12, rowY, 260, rowHeight};
+        layout.smokeSlot = {layout.smokePlate.x + 64, rowMiddle - 2, layout.smokePlate.width - 64 - 20, 4};
         return layout;
     }
 
@@ -863,6 +875,9 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
     if (IsKeyPressed(KEY_B)) {
         input.audioBufferChange += fine ? -1 : 1;
     }
+    if (IsKeyPressed(KEY_K)) {
+        input.audioSampleRateChange += fine ? -1 : 1;
+    }
     input.starterHeld = IsKeyDown(KEY_S);
     for (std::size_t magneto = 0; magneto < std::min<std::size_t>(magnetoCount, 9); ++magneto) {
         if (IsKeyPressed(KeyboardKey(KEY_ONE + int(magneto)))) {
@@ -894,7 +909,13 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
                     || CheckCollisionPointRec(mouse, layout.nextEngineButton)
                     || CheckCollisionPointRec(mouse, layout.avatarPlate)
                     || CheckCollisionPointRec(mouse, layout.audioBufferUpButton)
-                    || CheckCollisionPointRec(mouse, layout.audioBufferDownButton);
+                    || CheckCollisionPointRec(mouse, layout.audioBufferDownButton)
+                    || CheckCollisionPointRec(mouse, layout.audioRateUpButton)
+                    || CheckCollisionPointRec(mouse, layout.audioRateDownButton);
+    const Rectangle smokeHitArea{layout.smokeSlot.x - 8, layout.smokePlate.y, layout.smokeSlot.width + 16,
+                                 layout.smokePlate.height};
+    const bool overSmoke = smokeRakeShown && CheckCollisionPointRec(mouse, smokeHitArea);
+    hovering = hovering || overSmoke;
     if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
         if (CheckCollisionPointRec(mouse, layout.previousEngineButton)) {
             input.engineChange = -1;
@@ -927,9 +948,28 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
         } else if (CheckCollisionPointRec(mouse, layout.audioBufferDownButton)) {
             input.audioBufferChange -= 1;
         }
+        if (CheckCollisionPointRec(mouse, layout.audioRateUpButton)) {
+            input.audioSampleRateChange += 1;
+        } else if (CheckCollisionPointRec(mouse, layout.audioRateDownButton)) {
+            input.audioSampleRateChange -= 1;
+        }
+        draggingSmokeRake = overSmoke;
     }
     if (CheckCollisionPointRec(mouse, layout.audioBufferPlate)) {
         input.audioBufferChange += int(std::round(GetMouseWheelMove()));
+    }
+    if (CheckCollisionPointRec(mouse, layout.audioRatePlate)) {
+        input.audioSampleRateChange += int(std::round(GetMouseWheelMove()));
+    }
+    if (smokeRakeShown && CheckCollisionPointRec(mouse, layout.smokePlate)) {
+        input.smokeRakeChange += 0.1f * GetMouseWheelMove();
+    }
+    if (!mouseDown || !smokeRakeShown) {
+        draggingSmokeRake = false;
+    }
+    if (draggingSmokeRake) {
+        const Rectangle& slot = layout.smokeSlot;
+        input.smokeRakePosition = std::clamp(2 * (mouse.x - slot.x) / slot.width - 1, -1.0f, 1.0f);
     }
     if (CheckCollisionPointRec(mouse, gearSelectorArea(layout))) {
         input.gearRatioChange += gearRatioStep * std::round(GetMouseWheelMove());
@@ -951,7 +991,8 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
     for (std::size_t magneto = 0; magneto < layout.magnetoSwitches.size(); ++magneto) {
         hovering = hovering || CheckCollisionPointRec(mouse, magnetoHitArea(layout, magneto));
     }
-    SetMouseCursor(hovering || draggedLever >= 0 ? MOUSE_CURSOR_POINTING_HAND : MOUSE_CURSOR_DEFAULT);
+    SetMouseCursor(hovering || draggedLever >= 0 || draggingSmokeRake ? MOUSE_CURSOR_POINTING_HAND
+                                                                      : MOUSE_CURSOR_DEFAULT);
     return input;
 }
 
@@ -1017,12 +1058,17 @@ void GUI::draw(const EngineDashboardData& data) {
         drawSideArrowButton(layout.previousEngineButton, false, isPressedOver(layout.previousEngineButton));
         drawSideArrowButton(layout.nextEngineButton, true, isPressedOver(layout.nextEngineButton));
         float messageLeft = nameplate.x + nameplate.width + 20;
-        if (!data.avatarName.empty()) {
-            const Rectangle& plate = layout.avatarPlate;
+        const float rowMiddle = layout.avatarPlate.y + layout.avatarPlate.height / 2;
+        // Dark inset plate with an engraved label, like the selectors on a radio set
+        const auto drawInsetPlate = [&](const Rectangle& plate, const char* label) {
             DrawRectangleRec({plate.x + 2, plate.y + 3, plate.width, plate.height}, Fade(BLACK, 0.4f));
             DrawRectangleRec(plate, brassDark);
             DrawRectangleRec({plate.x + 2, plate.y + 2, plate.width - 4, plate.height - 4}, {18, 18, 16, 255});
-            drawEngraved("AVATAR", plate.x + 10, plate.y + plate.height / 2 - 5, 10, dimCream);
+            drawEngraved(label, plate.x + 10, rowMiddle - 5, 10, dimCream);
+        };
+        if (!data.avatarName.empty()) {
+            const Rectangle& plate = layout.avatarPlate;
+            drawInsetPlate(plate, "AVATAR");
             const float nameLeft = plate.x + 62;
             const float maximumWidth = layout.nextAvatarButton.x - 8 - nameLeft;
             std::string name = data.avatarName;
@@ -1037,18 +1083,42 @@ void GUI::draw(const EngineDashboardData& data) {
         }
         {
             const Rectangle& plate = layout.audioBufferPlate;
-            DrawRectangleRec({plate.x + 2, plate.y + 3, plate.width, plate.height}, Fade(BLACK, 0.4f));
-            DrawRectangleRec(plate, brassDark);
-            DrawRectangleRec({plate.x + 2, plate.y + 2, plate.width - 4, plate.height - 4}, {18, 18, 16, 255});
-            drawEngraved("BUFFER", plate.x + 10, plate.y + plate.height / 2 - 5, 10, dimCream);
+            drawInsetPlate(plate, "BUFFER");
             const char* bufferText = !data.audioAvailable ? "N/A" : format("%.0f MS", data.audioBuffer_ms);
-            drawText(bufferText, layout.audioBufferUpButton.x - 8, plate.y + plate.height / 2 - 5, 10, cream,
-                     Align::right);
+            drawText(bufferText, layout.audioBufferUpButton.x - 8, rowMiddle - 5, 10, cream, Align::right);
             drawArrowButton(layout.audioBufferUpButton, true, isPressedOver(layout.audioBufferUpButton));
             drawArrowButton(layout.audioBufferDownButton, false, isPressedOver(layout.audioBufferDownButton));
-            messageLeft = plate.x + plate.width + 20;
         }
-        const float counterLeft = drawCounter(header.x + header.width - 20, header.y + header.height / 2,
+        {
+            const Rectangle& plate = layout.audioRatePlate;
+            drawInsetPlate(plate, "RATE");
+            // Amber while the rate is lowered automatically below the chosen one
+            drawText(format(data.audioSampleRateReduced ? "AUTO %.3g KHZ" : "%.3g KHZ", data.audioSampleRate_kHz),
+                     layout.audioRateUpButton.x - 8, rowMiddle - 5, 10,
+                     data.audioSampleRateReduced ? lampAmber : cream, Align::right);
+            drawArrowButton(layout.audioRateUpButton, true, isPressedOver(layout.audioRateUpButton));
+            drawArrowButton(layout.audioRateDownButton, false, isPressedOver(layout.audioRateDownButton));
+        }
+        smokeRakeShown = data.smokeRakePosition.has_value();
+        if (smokeRakeShown) {
+            // Slot with the left / centre / right marks and a brass knob at the rake's place across the stand
+            drawInsetPlate(layout.smokePlate, "SMOKE");
+            const Rectangle& slot = layout.smokeSlot;
+            DrawRectangleRec(slot, {6, 6, 5, 255});
+            DrawRectangleLinesEx({slot.x - 1, slot.y - 1, slot.width + 2, slot.height + 2}, 1, brassDark);
+            for (const float mark : {0.0f, 0.5f, 1.0f}) {
+                const float x = slot.x + slot.width * mark;
+                DrawLineEx({x, slot.y - 7}, {x, slot.y - 3}, 1, dimCream);
+                DrawLineEx({x, slot.y + slot.height + 3}, {x, slot.y + slot.height + 7}, 1, dimCream);
+            }
+            const float knobX = slot.x + slot.width * (std::clamp(*data.smokeRakePosition, -1.0f, 1.0f) + 1) / 2;
+            const Rectangle knob{knobX - 5, rowMiddle - 9, 10, 18};
+            DrawRectangleRec({knob.x + 1, knob.y + 2, knob.width, knob.height}, Fade(BLACK, 0.5f));
+            DrawRectangleRec(knob, draggingSmokeRake ? brassDark : brass);
+            DrawRectangleRec({knob.x, knob.y, knob.width, 2}, brassLight);
+            DrawLineEx({knobX, knob.y + 4}, {knobX, knob.y + knob.height - 4}, 1, engraving);
+        }
+        const float counterLeft = drawCounter(header.x + header.width - 20, nameplate.y + nameplate.height / 2,
                                               data.simulatedTime_s);
 
         const char* message = data.status.c_str();
@@ -1058,7 +1128,7 @@ void GUI::draw(const EngineDashboardData& data) {
         if (message[0] != 0) {
             const float left = messageLeft;
             const float right = counterLeft - 16;
-            drawFitted(message, (left + right) / 2, header.y + header.height / 2, right - left, lampAmber,
+            drawFitted(message, (left + right) / 2, nameplate.y + nameplate.height / 2, right - left, lampAmber,
                        Align::center);
         }
     }
@@ -1230,11 +1300,11 @@ void GUI::draw(const EngineDashboardData& data) {
         drawScrew({footer.x + 10, footer.y + footer.height / 2}, 3.5f);
         drawScrew({footer.x + footer.width - 10, footer.y + footer.height / 2}, 3.5f);
         const float textLeft = footer.x + 24;
-        drawText("[UP/DOWN] THROTTLE   [PGUP/PGDN] FULL/IDLE   [LEFT/RIGHT] MIXTURE   [SHIFT] FINE   [+/-] VOLUME   "
-                 "[V] MUTE   [G/SHIFT+G] GEAR RATIO   [T/W] TIP VORTEX/PROPWASH SOUND   [B/SHIFT+B] AUDIO BUFFER",
+        drawText("[UP/DOWN] THROTTLE   [PGUP/PGDN] FULL/IDLE   [LEFT/RIGHT] MIXTURE   [SHIFT] FINE/DOWN   [+/-] VOLUME   "
+                 "[V] MUTE   [T/W] TIP VORTEX/PROPWASH SOUND   [G] GEAR RATIO   [B] AUDIO BUFFER",
                  textLeft, footer.y + 8, 10, cream);
-        drawText("[S] STARTER (HOLD)   [M] ALL MAGNETOS   [1-9] ONE MAGNETO   [C] CLUTCH   [P/SPACE] PAUSE   [R] RESET   "
-                 "[E/SHIFT+E] ENGINE   [A] AVATAR   [ESC] QUIT   MOUSE: DRAG LEVERS, CLICK SWITCHES",
+        drawText("[K] AUDIO RATE   [S] STARTER (HOLD)   [M] ALL MAGNETOS   [1-9] ONE MAGNETO   [C] CLUTCH   "
+                 "[P/SPACE] PAUSE   [R] RESET   [E] ENGINE   [A] AVATAR   [ESC] QUIT   MOUSE: DRAG LEVERS, CLICK SWITCHES",
                  textLeft, footer.y + 23, 10, cream);
     }
     EndDrawing();

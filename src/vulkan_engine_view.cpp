@@ -1108,3 +1108,5 @@ std::string VulkanEngineView::loadAvatar(const std::filesystem::path& path) {
     return impl->avatarError;
 }
 std::string VulkanEngineView::getAvatarName() const { return impl->scene.getAvatarName(); }
+void VulkanEngineView::setSmokeRakePosition(float position) { impl->scene.setSmokeRakePosition(position); }
+float VulkanEngineView::getSmokeRakePosition() const { return impl->scene.getSmokeRakePosition(); }

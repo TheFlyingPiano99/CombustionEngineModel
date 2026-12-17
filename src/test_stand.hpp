@@ -21,7 +21,7 @@ namespace test_stand {
         std::array<float, 3> mount_m;     // the +X, +Y engine bearer lug; the others are mirrored
         std::array<float, 2> engineer_m;  // where she stands on the deck
         float engineerHeading_rad;
-        float domainAftX_m;               // aft end of the CFD domain, behind the engineer
+        float domainAftX_m;               // behind the engineer; the CFD domain reaches a propeller radius further
         std::array<float, 2> deckX_m;     // deck extent along X; it is symmetric across
         float deckHalfWidth_m;
         std::array<float, 3> cameraTarget_m;
@@ -105,11 +105,20 @@ namespace test_stand {
         int count;
     };
 
-    inline SmokeRake smokeRake(EngineSceneModel model, float propellerDiameter_m) {
+    // Reach of the rake to either side, in propeller radii: out where the propeller's pull is weak and the smoke
+    // drifts past instead of into the disc, about a cell inside the CFD box's side faces (2.6 radii).
+    constexpr float smokeRakeReach = 2.5f;
+
+    // The default rake position: half a propeller radius toward the wing, ahead of the middle of its span.
+    constexpr float defaultSmokeRakePosition = 0.5f / smokeRakeReach;
+
+    // position runs from -1, left of the propeller as seen from the front (-Y), through 0 on the crankshaft axis
+    // to +1 on the right (+Y), smokeRakeReach propeller radii out to either side.
+    inline SmokeRake smokeRake(EngineSceneModel model, float propellerDiameter_m,
+                               float position = defaultSmokeRakePosition) {
         const float radius = 0.5f * propellerDiameter_m;
         const auto stand = layout(model);
-        const auto span = wing(model, propellerDiameter_m).spanY_m;
-        return {stand.propellerHubX_m + 0.9f * radius, std::min(0.5f * radius, 0.5f * (span[0] + span[1])),
+        return {stand.propellerHubX_m + 0.9f * radius, smokeRakeReach * radius * std::clamp(position, -1.0f, 1.0f),
                 {-0.65f * radius, 0.65f * radius}, 15};
     }
 
@@ -119,13 +128,22 @@ namespace test_stand {
         const auto stand = layout(model);
         const float radius = 0.5f * propellerDiameter_m;
         const float deck = deckHeight_m(model, propellerDiameter_m);
-        // Wide and tall enough for the engineer as well as the slipstream.
-        const float halfWidth = std::max(1.8f * radius, std::abs(stand.engineer_m[1]) + 0.5f);
+        // Wide, tall and long enough for the engineer and the wing as well as the slipstream, with room around
+        // them all. The open faces hold the ambient pressure: too close, they press back on the jet and on the
+        // wing's pressure field, and the reflected disturbances break up the laminar stream.
+        const float halfWidth = std::max(2.6f * radius, std::abs(stand.engineer_m[1]) + 0.5f);
         CFD_simulation::Settings settings;
-        settings.domainMin_m = {stand.domainAftX_m, -halfWidth, deck};
-        settings.domainMax_m = {stand.propellerHubX_m + 1.5f * radius, halfWidth,
-                                std::max(1.8f * radius, deck + 1.9f)};
-        settings.targetCellCount = 100000;
+        settings.domainMin_m = {stand.domainAftX_m - radius, -halfWidth, deck};
+        settings.domainMax_m = {stand.propellerHubX_m + 2.5f * radius, halfWidth,
+                                std::max(2.6f * radius, deck + 1.9f)};
+        // The cells keep the size 100 000 of them had in the original, tighter box around the stand.
+        const float coreHalfWidth = std::max(1.8f * radius, std::abs(stand.engineer_m[1]) + 0.5f);
+        const float coreVolume = (stand.propellerHubX_m + 1.5f * radius - stand.domainAftX_m) * 2 * coreHalfWidth
+                                 * (std::max(1.8f * radius, deck + 1.9f) - deck);
+        const float volume = (settings.domainMax_m[0] - settings.domainMin_m[0])
+                             * (settings.domainMax_m[1] - settings.domainMin_m[1])
+                             * (settings.domainMax_m[2] - settings.domainMin_m[2]);
+        settings.targetCellCount = std::min<std::size_t>(std::size_t(100000 * volume / coreVolume), 300000);
         settings.blockCentre_m = {};
         const auto block = [&](CFD_simulation::Vec3 centre, CFD_simulation::Vec3 half) {
             settings.obstacles.push_back(Obstacle{Obstacle::Shape::box, centre, half, 0, true});

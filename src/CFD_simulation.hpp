@@ -5,8 +5,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <execution>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -274,6 +276,7 @@ public:
         nz = std::max(8, int(std::lround(size[2] / dx)));
         origin = s.domainMin_m;
         const std::size_t cells = std::size_t(nx) * ny * nz;
+        lanes.resize(solverLaneCount());
         voxelise();
         u.assign(std::size_t(nx + 1) * ny * nz, 0);
         v.assign(std::size_t(nx) * (ny + 1) * nz, 0);
@@ -359,6 +362,33 @@ public:
 
 private:
     std::size_t cell(int i, int j, int k) const { return std::size_t(i + nx * (j + ny * k)); }
+
+    /*
+        Runs body(k) for k in [first, last) on the standard parallel algorithms' worker threads. Only lanes
+        tasks run at once, each pulling the next z-slice from a shared counter: the solver leaves CPU cores free
+        for the engine's work thread and the audio, which must keep up with real time (an all-core solver
+        starves them and the sound stutters).
+    */
+    template <class Body>
+    void forSlices(int first, int last, Body&& body) const {
+        if (last <= first) {
+            return;
+        }
+        std::atomic<int> next{first};
+        const auto laneCount = std::min<std::size_t>(lanes.size(), std::size_t(last - first));
+        std::for_each(std::execution::par, lanes.begin(), lanes.begin() + std::ptrdiff_t(laneCount), [&](int) {
+            for (int k = next++; k < last; k = next++) {
+                body(k);
+            }
+        });
+    }
+
+    // Parallel lanes of the solver: the hardware threads minus about four for the engine, the audio, the GUI
+    // and the 3D view, at least one.
+    static std::size_t solverLaneCount() {
+        const unsigned hardware = std::thread::hardware_concurrency();
+        return hardware > 5 ? std::size_t(hardware - 4) : std::size_t(std::max(1u, hardware / 2));
+    }
     std::size_t uIndex(int i, int j, int k) const { return std::size_t(i + (nx + 1) * (j + ny * k)); }
     std::size_t vIndex(int i, int j, int k) const { return std::size_t(i + nx * (j + (ny + 1) * k)); }
     std::size_t wIndex(int i, int j, int k) const { return std::size_t(i + nx * (j + ny * k)); }
@@ -440,7 +470,7 @@ private:
         u0.swap(u);
         v0.swap(v);
         w0.swap(w);
-        for (int k = 0; k < nz; ++k) {
+        forSlices(0, nz, [&](int k) {
             for (int j = 0; j < ny; ++j) {
                 for (int i = 0; i <= nx; ++i) {
                     const auto p = backtrace(float(i), float(j) + 0.5f, float(k) + 0.5f, dt);
@@ -448,8 +478,8 @@ private:
                         : sampleLattice(u0, nx + 1, ny, nz, p[0], p[1] - 0.5f, p[2] - 0.5f);
                 }
             }
-        }
-        for (int k = 0; k < nz; ++k) {
+        });
+        forSlices(0, nz, [&](int k) {
             for (int j = 0; j <= ny; ++j) {
                 for (int i = 0; i < nx; ++i) {
                     const auto p = backtrace(float(i) + 0.5f, float(j), float(k) + 0.5f, dt);
@@ -457,8 +487,8 @@ private:
                         : sampleLattice(v0, nx, ny + 1, nz, p[0] - 0.5f, p[1], p[2] - 0.5f);
                 }
             }
-        }
-        for (int k = 0; k <= nz; ++k) {
+        });
+        forSlices(0, nz + 1, [&](int k) {
             for (int j = 0; j < ny; ++j) {
                 for (int i = 0; i < nx; ++i) {
                     const auto p = backtrace(float(i) + 0.5f, float(j) + 0.5f, float(k), dt);
@@ -466,11 +496,11 @@ private:
                         : sampleLattice(w0, nx, ny, nz + 1, p[0] - 0.5f, p[1] - 0.5f, p[2]);
                 }
             }
-        }
+        });
     }
 
     void updateCentreVelocity() {
-        for (int k = 0; k < nz; ++k) {
+        forSlices(0, nz, [&](int k) {
             for (int j = 0; j < ny; ++j) {
                 for (int i = 0; i < nx; ++i) {
                     centre[cell(i, j, k)] = {0.5f * (u[uIndex(i, j, k)] + u[uIndex(i + 1, j, k)]),
@@ -478,7 +508,7 @@ private:
                                              0.5f * (w[wIndex(i, j, k)] + w[wIndex(i, j, k + 1)])};
                 }
             }
-        }
+        });
     }
 
     // Fedkiw's vorticity confinement: pushes the flow around the vortex cores the advection smears out.
@@ -489,7 +519,7 @@ private:
         updateCentreVelocity();
         const float inverse = 0.5f / dx;
         std::fill(vorticityMagnitude.begin(), vorticityMagnitude.end(), 0.0f);
-        for (int k = 1; k < nz - 1; ++k) {
+        forSlices(1, std::max(nz - 1, 1), [&](int k) {
             for (int j = 1; j < ny - 1; ++j) {
                 for (int i = 1; i < nx - 1; ++i) {
                     const auto& xp = centre[cell(i + 1, j, k)];
@@ -506,8 +536,8 @@ private:
                                                                   + omega[2] * omega[2]);
                 }
             }
-        }
-        for (int k = 2; k < nz - 2; ++k) {
+        });
+        forSlices(2, std::max(nz - 2, 2), [&](int k) {
             for (int j = 2; j < ny - 2; ++j) {
                 for (int i = 2; i < nx - 2; ++i) {
                     const std::size_t c = cell(i, j, k);
@@ -530,7 +560,7 @@ private:
                     accel[c][2] += strength * (n[0] * o[1] - n[1] * o[0]);
                 }
             }
-        }
+        });
     }
 
     // Disc cells and the tent weights that tie them to the propeller's annuli.
@@ -628,22 +658,29 @@ private:
         }
     }
 
-    // Each cell's acceleration goes half to each of its two faces per axis.
+    // Each cell's acceleration goes half to each of its two faces per axis; each face gathers from its two cells,
+    // so the slices never write to the same face.
     void applyAccelerations(float dt) {
         const float h = 0.5f * dt;
-        for (int k = 0; k < nz; ++k) {
-            for (int j = 0; j < ny; ++j) {
-                for (int i = 0; i < nx; ++i) {
-                    const auto& a = accel[cell(i, j, k)];
-                    u[uIndex(i, j, k)] += h * a[0];
-                    u[uIndex(i + 1, j, k)] += h * a[0];
-                    v[vIndex(i, j, k)] += h * a[1];
-                    v[vIndex(i, j + 1, k)] += h * a[1];
-                    w[wIndex(i, j, k)] += h * a[2];
-                    w[wIndex(i, j, k + 1)] += h * a[2];
+        forSlices(0, nz + 1, [&](int k) {
+            for (int j = 0; j <= ny; ++j) {
+                for (int i = 0; i <= nx; ++i) {
+                    const bool inX = i < nx, inY = j < ny, inZ = k < nz;
+                    if (inY && inZ) {
+                        u[uIndex(i, j, k)] += h * ((i > 0 ? accel[cell(i - 1, j, k)][0] : 0.0f)
+                                                   + (inX ? accel[cell(i, j, k)][0] : 0.0f));
+                    }
+                    if (inX && inZ) {
+                        v[vIndex(i, j, k)] += h * ((j > 0 ? accel[cell(i, j - 1, k)][1] : 0.0f)
+                                                   + (inY ? accel[cell(i, j, k)][1] : 0.0f));
+                    }
+                    if (inX && inY) {
+                        w[wIndex(i, j, k)] += h * ((k > 0 ? accel[cell(i, j, k - 1)][2] : 0.0f)
+                                                   + (inZ ? accel[cell(i, j, k)][2] : 0.0f));
+                    }
                 }
             }
-        }
+        });
     }
 
     // Faces touching a solid cell, and the floor, carry no flow.
@@ -680,13 +717,13 @@ private:
         closed. Then subtracts the pressure gradient from every open face.
     */
     void project(float dt) {
-        for (int k = 0; k < nz; ++k) {
+        forSlices(0, nz, [&](int k) {
             for (int j = 0; j < ny; ++j) {
                 for (int i = 0; i < nx; ++i) {
                     divergence[cell(i, j, k)] = isSolid(i, j, k) ? 0.0f : cellDivergence(i, j, k);
                 }
             }
-        }
+        });
         if (previousStep_s > 0) {
             const float scale = dt / previousStep_s;
             for (auto& p : pressure) {
@@ -695,9 +732,10 @@ private:
         }
         const float dx2 = dx * dx;
         constexpr float overRelaxation = 1.8f;
+        // Red-black: a cell's neighbours all have the other colour, so one colour's slices update independently.
         for (unsigned iteration = 0; iteration < s.pressureIterations; ++iteration) {
             for (int colour = 0; colour < 2; ++colour) {
-                for (int k = 0; k < nz; ++k) {
+                forSlices(0, nz, [&](int k) {
                     for (int j = 0; j < ny; ++j) {
                         for (int i = (j + k + colour) & 1; i < nx; i += 2) {
                             const std::size_t c = cell(i, j, k);
@@ -730,11 +768,11 @@ private:
                             }
                         }
                     }
-                }
+                });
             }
         }
         const auto p = [&](int i, int j, int k) { return pressure[cell(i, j, k)]; };
-        for (int k = 0; k < nz; ++k) {
+        forSlices(0, nz, [&](int k) {
             for (int j = 0; j < ny; ++j) {
                 for (int i = 0; i <= nx; ++i) {
                     if ((i > 0 && isSolid(i - 1, j, k)) || (i < nx && isSolid(i, j, k))) {
@@ -743,8 +781,8 @@ private:
                     u[uIndex(i, j, k)] -= ((i < nx ? p(i, j, k) : 0.0f) - (i > 0 ? p(i - 1, j, k) : 0.0f)) / dx;
                 }
             }
-        }
-        for (int k = 0; k < nz; ++k) {
+        });
+        forSlices(0, nz, [&](int k) {
             for (int j = 0; j <= ny; ++j) {
                 for (int i = 0; i < nx; ++i) {
                     if ((j > 0 && isSolid(i, j - 1, k)) || (j < ny && isSolid(i, j, k))) {
@@ -753,8 +791,8 @@ private:
                     v[vIndex(i, j, k)] -= ((j < ny ? p(i, j, k) : 0.0f) - (j > 0 ? p(i, j - 1, k) : 0.0f)) / dx;
                 }
             }
-        }
-        for (int k = 0; k <= nz; ++k) {
+        });
+        forSlices(0, nz + 1, [&](int k) {
             for (int j = 0; j < ny; ++j) {
                 for (int i = 0; i < nx; ++i) {
                     if ((k == 0 && s.groundAtDomainFloor) || (k > 0 && isSolid(i, j, k - 1))
@@ -764,7 +802,7 @@ private:
                     w[wIndex(i, j, k)] -= ((k < nz ? p(i, j, k) : 0.0f) - (k > 0 ? p(i, j, k - 1) : 0.0f)) / dx;
                 }
             }
-        }
+        });
         previousStep_s = dt;
     }
 
@@ -957,6 +995,7 @@ private:
     std::atomic<bool> switchableRequested{true};
     bool switchableApplied = true;
     std::thread worker;
+    std::vector<int> lanes;           // one element per parallel task of forSlices
 
     mutable std::mutex fieldMutex;
     std::shared_ptr<const AirflowField> field;

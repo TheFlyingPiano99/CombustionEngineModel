@@ -654,7 +654,8 @@ void EngineScene::buildMesh(const EngineSceneState<float>& state, std::vector<En
         cutawayWing(mesh, test_stand::wing(state.model, propellerDiameter_m), deckTop, stand.deckHalfWidth_m);
     }
     if (smokeLines) {
-        smokeRakeMesh(mesh, test_stand::smokeRake(state.model, propellerDiameter_m), smokeNozzleLength_m, deckTop,
+        smokeRakeMesh(mesh, test_stand::smokeRake(state.model, propellerDiameter_m, smokeRakePosition),
+                      smokeNozzleLength_m, deckTop,
                       propellerDiameter_m);
     }
 }
@@ -802,14 +803,16 @@ void EngineScene::advanceSmoke(float dt, const EngineSceneState<float>& state, C
     }
     dt = std::min(dt, 0.1f);
     const float propellerDiameter_m = state.propellerDiameter_m > 0 ? state.propellerDiameter_m : 2.1f;
-    const auto rake = test_stand::smokeRake(state.model, propellerDiameter_m);
+    const auto rake = test_stand::smokeRake(state.model, propellerDiameter_m, smokeRakePosition);
     if (smoke.size() != std::size_t(rake.count)) {
         smoke.clear();
-        for (int i = 0; i < rake.count; ++i) {
-            const float t = rake.count > 1 ? float(i) / float(rake.count - 1) : 0.5f;
-            smoke.push_back({{rake.x_m - smokeNozzleLength_m, rake.y_m, rake.z_m[0] + (rake.z_m[1] - rake.z_m[0]) * t},
-                             {}, 0});
-        }
+        smoke.resize(std::size_t(rake.count));
+    }
+    // The nozzles follow the rake as it is moved; the smoke already released drifts on with the air.
+    for (int i = 0; i < rake.count; ++i) {
+        const float t = rake.count > 1 ? float(i) / float(rake.count - 1) : 0.5f;
+        smoke[std::size_t(i)].nozzle_m = {rake.x_m - smokeNozzleLength_m, rake.y_m,
+                                          rake.z_m[0] + (rake.z_m[1] - rake.z_m[0]) * t};
     }
     smokeCell_m = field->cell_m;
     const float spacing_m = 0.6f * field->cell_m;
@@ -831,11 +834,13 @@ void EngineScene::advanceSmoke(float dt, const EngineSceneState<float>& state, C
             SmokePuff puff{line.nozzle_m, dt * float(j) / float(releases), true};
             carry(*field, puff.position_m, puff.age_s);
             puff.speed_m_s = speedAt(puff.position_m);
+            puff.fade_s = puff.age_s * smokeFadeRate(puff.speed_m_s);
             next.push_back(puff);
         }
         for (auto puff : line.puffs) {
             puff.age_s += dt;
-            if (puff.age_s >= smokeLife_s || next.size() >= maxPuffs) {
+            puff.fade_s += dt * smokeFadeRate(puff.speed_m_s);
+            if (puff.fade_s >= smokeLife_s || next.size() >= maxPuffs) {
                 break;
             }
             carry(*field, puff.position_m, dt);
@@ -867,7 +872,8 @@ void EngineScene::advanceSmoke(float dt, const EngineSceneState<float>& state, C
                                              a[2] + (b[2] - a[2]) * t};
                 if (isOpenAir(*field, p)) {
                     refined.push_back({p, next[i].age_s + (next[i + 1].age_s - next[i].age_s) * t, true,
-                                       next[i].speed_m_s + (next[i + 1].speed_m_s - next[i].speed_m_s) * t});
+                                       next[i].speed_m_s + (next[i + 1].speed_m_s - next[i].speed_m_s) * t,
+                                       next[i].fade_s + (next[i + 1].fade_s - next[i].fade_s) * t});
                 } else {
                     refined.back().joinedToOlder = false;
                     break;
@@ -889,8 +895,8 @@ void EngineScene::buildSmoke() {
         const float stretch = std::sqrt(calm_m_s / (calm_m_s + std::max(speed_m_s, 0.0f)));
         return 0.09f * smokeCell_m * (1 + 0.45f * age_s) * stretch * unitsPerMeter;
     };
-    const auto material = [&](float age_s) {
-        const float left = std::max(1 - age_s / smokeLife_s, 0.0f);
+    const auto material = [&](float fade_s) {
+        const float left = std::max(1 - fade_s / smokeLife_s, 0.0f);
         return Vector4{0.93f, 0.93f, 0.90f, 0.72f * left * left};
     };
     std::vector<SmokeNode> run;
@@ -916,7 +922,7 @@ void EngineScene::buildSmoke() {
             const float after = i + 1 < line.puffs.size() ? line.puffs[i + 1].speed_m_s : puff.speed_m_s;
             const float speed = 0.25f * before + 0.5f * puff.speed_m_s + 0.25f * after;
             run.push_back({meters(puff.position_m[0], puff.position_m[1], puff.position_m[2]),
-                           radius(puff.age_s, speed), material(puff.age_s)});
+                           radius(puff.age_s, speed), material(puff.fade_s)});
             from = puff.position_m;
             joined = puff.joinedToOlder;
         }
