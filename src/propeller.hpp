@@ -6,6 +6,7 @@
 #include <memory>
 #include <mutex>
 #include <numbers>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -37,6 +38,7 @@ public:
         std::vector<float> tangential_m_s;     // along e_theta
         std::array<float, 3> blockForce_N{};   // pressure force of the airflow on the engine block
         std::array<float, 3> blockTorque_Nm{}; // about the block's centre
+        float radiatorAirSpeed_m_s = -1;       // mean speed through the radiator cores; negative without any
     };
 
     void publishLoads(const DiscLoads& loads) {
@@ -332,6 +334,10 @@ public:
 
     std::array<T, 3> getBlockAirForce_N() const { return airflowActive ? blockForce_N : std::array<T, 3>{}; }
     std::array<T, 3> getBlockAirTorque_Nm() const { return airflowActive ? blockTorque_Nm : std::array<T, 3>{}; }
+    // The mean air speed through the radiator cores in the airflow simulation, while one is running with radiators.
+    std::optional<T> getRadiatorAirSpeed_m_s() const {
+        return airflowActive && radiatorAirSpeed_m_s >= T(0) ? std::optional<T>(radiatorAirSpeed_m_s) : std::nullopt;
+    }
 
     void setHubPosition_m(T hubX_m) { this->hubX_m = hubX_m; }
 
@@ -470,6 +476,7 @@ private:
                 blockForce_N[k] = T(flow.blockForce_N[k]);
                 blockTorque_Nm[k] = T(flow.blockTorque_Nm[k]);
             }
+            radiatorAirSpeed_m_s = T(flow.radiatorAirSpeed_m_s);
         }
         airflowActive = flow.time_s >= 0 && std::abs(time_s - flow.time_s) < airflowTimeout_s
                         && flow.axial_m_s.size() == stations.size();
@@ -493,4 +500,5 @@ private:
     T torque_Nm = T(0);
     std::array<T, 3> blockForce_N{};
     std::array<T, 3> blockTorque_Nm{};
+    T radiatorAirSpeed_m_s = T(-1);
 };

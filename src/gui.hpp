@@ -40,6 +40,46 @@ struct InertiaStarterReading {
     bool slipping = false;                        // the slip clutch slips
 };
 
+// One device of the DC electrical system: its terminal voltage and the current it delivers (negative: draws).
+struct ElectricDeviceReading {
+    std::string name;
+    float voltage_V = 0;
+    float current_A = 0;
+    bool energised = false;
+};
+
+// The DC electrical system: battery, ground power, generator and the bus they feed.
+struct ElectricsReading {
+    float nominalVoltage_V = 24;
+    float busVoltage_V = 0;
+    float batteryCharge = 0;                      // state of charge (0..1)
+    float batteryCurrent_A = 0;                   // discharging positive
+    bool hasGenerator = false;
+    float generatorRPM = 0;
+    float generatorCurrent_A = 0;
+    bool generatorOnline = false;                 // the cut-out has closed
+    bool currentLimited = false;                  // the generator runs at its current limit
+    bool batteryMaster = true;
+    bool groundPower = false;
+    bool generatorField = true;
+    std::vector<ElectricDeviceReading> devices;
+};
+
+// One row of the engine editor dialog: a reading, a value stepped with its arrows, or a button.
+struct EditorRow {
+    enum class Kind { readout, stepper, button };
+    std::string label;
+    std::string value;                            // the reading, the stepped value or the button caption
+    Kind kind = Kind::readout;
+    int state = 0;                                // a readout's colour: > 0 amber (a warning), < 0 dim
+};
+
+// The engine editor: the selected part (or the whole engine block) and what can be changed about it.
+struct EditorReading {
+    std::string title;
+    std::vector<EditorRow> rows;
+};
+
 // Engine readings shown on the dashboard in one frame.
 struct EngineDashboardData {
     std::string engineName = "V8 AIRCRAFT ENGINE";
@@ -80,6 +120,8 @@ struct EngineDashboardData {
     int starterSwitch = 0;                        // starter switch held up (+1, engage) / down (-1, wind) / 0
     std::optional<InertiaStarterReading> inertiaStarter;   // empty for an electric starter
     bool overspeed = false;                       // over the red line: the ignition has been switched off
+    std::optional<ElectricsReading> electrics;    // empty without an electrical system
+    std::optional<EditorReading> editor;          // the editor dialog's rows; empty while the editor is closed
     bool clutchEngaged = false;
     bool paused = false;
     std::vector<bool> magnetosEnabled;
@@ -108,10 +150,14 @@ struct EngineControlInput {
     bool toggleAllMagnetos = false;
     bool toggleClutch = false;
     bool togglePause = false;
+    bool toggleBatteryMaster = false;             // electrics dialog switches
+    bool toggleGroundPower = false;
+    bool toggleGeneratorField = false;
     bool reset = false;
     int engineChange = 0;                         // +1 / -1: switch to the next / previous engine
     int avatarChange = 0;                         // +1 / -1: swap the engineer for the next / previous avatar
     std::optional<view_settings::Settings> viewSettings;   // set when a dialog changed the 3D view's settings
+    std::optional<std::pair<std::size_t, int>> editorStep;  // an editor row (index) stepped -1 / +1, or its button
 };
 
 /*
@@ -150,7 +196,10 @@ struct EngineControlInput {
 
     The CAMERA, SMOKE, AVATAR and OBSTACLE buttons in the header open floating dialogs for the 3D view: drag them by
     their title bars, close them with their X. Their sliders are dragged (or turned with the mouse wheel), their
-    lamps and buttons clicked. Several can be open at once; the one clicked last is on top.
+    lamps and buttons clicked. Several can be open at once; the one clicked last is on top. ELECTRIC shows the
+    electrical system and its switches. EDITOR opens the engine editor: while it is open the 3D view shows the
+    engine's insides, a click there selects a part, and the dialog lists its readings and steps what may be
+    changed about it (its place, size, bore or gauge, or with nothing selected the engine's design).
 */
 class GUI {
 public:
@@ -184,8 +233,8 @@ private:
     };
 
     // The floating configuration dialogs of the 3D view.
-    enum class Dialog { camera, smoke, avatar, obstacle };
-    static constexpr std::size_t dialogCount = 4;
+    enum class Dialog { camera, smoke, avatar, obstacle, electrics, editor };
+    static constexpr std::size_t dialogCount = 6;
     struct DialogState {
         bool open = false;
         bool placed = false;
@@ -206,6 +255,8 @@ private:
     std::optional<view_settings::Settings> shownSettings;   // as the last frame drew them
     view_settings::Ranges shownRanges;
     std::string shownAvatarName;
+    std::optional<ElectricsReading> shownElectrics;
+    std::optional<EditorReading> shownEditor;
     bool pitchShown = false;                      // the last frame drew the propeller pitch plate
     std::array<float, 10> needles{};               // damped instrument needle positions
     bool needlesPrimed = false;

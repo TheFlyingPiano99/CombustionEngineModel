@@ -432,9 +432,10 @@ public:
         // Exact relaxation toward the cooler and ambient temperatures plus the steady rise of the heat input.
         const double heatCapacity = double(p.oilMass_kg) * double(p.oil.specificHeat_J_kgK);
         const double before = oilTemperature_K;
-        const double conductance = double(p.coolerConductance_W_K) + double(p.crankcaseConductance_W_K);
+        const double cooler = coolerConnected ? double(p.coolerConductance_W_K) : 0.0;
+        const double conductance = cooler + double(p.crankcaseConductance_W_K);
         if (conductance > 0) {
-            const double target = (double(p.coolerConductance_W_K) * coolerTemperature_K
+            const double target = (cooler * coolerTemperature_K
                                    + double(p.crankcaseConductance_W_K) * double(p.ambientTemperature_K)
                                    + double(oilHeat_W)) / conductance;
             oilTemperature_K = target + (oilTemperature_K - target) * std::exp(-double(dt) * conductance / heatCapacity);
@@ -442,7 +443,7 @@ public:
             oilTemperature_K += double(dt) * double(oilHeat_W) / heatCapacity;
         }
         oilTemperature_K = std::max(oilTemperature_K, 1.0);
-        const T coolerHeat_J = T(double(p.coolerConductance_W_K)
+        const T coolerHeat_J = T(cooler
                                  * (0.5 * (before + oilTemperature_K) - coolerTemperature_K) * double(dt));
         coolerHeatPending_J += coolerHeat_J;
         meanCoolerHeat_W += smoothing * (coolerHeat_J / dt - meanCoolerHeat_W);
@@ -495,6 +496,10 @@ public:
         coolerTemperature_K = kelvin;
     }
 
+    // Whether the oil flows through its cooler (the layout's oil circuit, see fluid_circuit); off, it rejects no heat.
+    void setCoolerConnected(bool connected) { coolerConnected = connected; }
+    bool isCoolerConnected() const { return coolerConnected; }
+
     // Heat the oil has given to the cooler since the last call (negative if the cooler warmed it), then resets.
     T takeCoolerHeat_J() { return std::exchange(coolerHeatPending_J, T(0)); }
 
@@ -530,6 +535,8 @@ private:
         ValveConnection<T>* valve;
         Feed feed;
     };
+
+    bool coolerConnected = true;
 
     static constexpr T referenceTemperature_K = T(293.15);
     static constexpr T pistonStictionSpeed_m_s = T(0.02);

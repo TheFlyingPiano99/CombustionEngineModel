@@ -20,13 +20,17 @@ namespace view_settings {
     // The smoke rake ahead of the propeller: upright and moved from side to side (-1 left to +1 right, seen from
     // the front) or turned level and moved up and down (-1 down near the deck, +1 up). diffusion spreads the
     // smoke as it leaves the nozzles: at 0 it comes out as thin crisp lines, at 1 as wide soft ones that fade
-    // soon.
+    // soon. spacing scales the gap between the nozzles: below 1 the lines run closer together, above 1 further
+    // apart.
     struct SmokeRake {
         bool enabled = true;
         float position = 0;
         bool horizontal = false;
         float diffusion = 0;
+        float spacing = 1;
     };
+    constexpr float minSmokeSpacing = 0.25f;   // test_stand::minSmokeNozzleSpacing
+    constexpr float maxSmokeSpacing = 2.5f;
 
     // Where the engineer stands on the deck (metres) and the way she faces (radians about the vertical, 0 along
     // +X toward the propeller).
@@ -52,6 +56,10 @@ namespace view_settings {
         SmokeRake smoke;
         Engineer engineer;
         FlowObstacle obstacle;
+        // The engine's outer shell drawn see-through, its moving parts, pipes and their contents inside.
+        bool xray = false;
+        // Editor mode: the insides always shown, parts picked by clicking them in the 3D view.
+        bool editor = false;
     };
 
     // What the current test stand allows.

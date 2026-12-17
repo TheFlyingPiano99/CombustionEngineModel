@@ -3,6 +3,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include "engine_editor.hpp"
 #include "engine_scene_state.hpp"
 #include "view_settings.hpp"
 
@@ -27,6 +28,10 @@ public:
     view_settings::Settings getSettings() const;
     void setSettings(const view_settings::Settings& settings);
     view_settings::Ranges getRanges() const;
+    // In editor mode (Settings::editor) a click on the engine selects one of its layout parts; leaving it clears
+    // the selection.
+    std::optional<engine_editor::PartRef> getSelection() const;
+    void setSelection(std::optional<engine_editor::PartRef> part);
 
 private:
     struct Impl;

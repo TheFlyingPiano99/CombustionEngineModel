@@ -1,6 +1,10 @@
 #pragma once
 #include <array>
+#include <memory>
+#include <optional>
+#include <vector>
 #include "engine_block.hpp"
+#include "engine_layout.hpp"
 
 // 3D model the engine view draws for the engine.
 enum class EngineSceneModel { v8, v12, singleTwoStroke };
@@ -15,10 +19,54 @@ struct EngineSceneState {
         double burnedFuel_kg{};
     };
 
+    // What fills a gas volume, as mass fractions: fuel (liquid, vapour and gas), burnt exhaust gas and air (the
+    // rest); burning while a flame front runs through it.
+    struct Gas {
+        T fuelFraction{};
+        T exhaustFraction{};
+        T temperature_K = T(293);
+        T wallTemperature_K = T(293);
+        bool burning = false;
+    };
+
+    struct Lubrication {
+        T temperature_K{};
+        T pressure_kPa{};
+        T flow_m3_s{};
+    };
+
+    struct Coolant {
+        T temperature_K{};
+        T flow_m3_s{};           // through the radiator
+        T thermostatOpening{};
+        bool boiling = false;
+    };
+
+    // Per layout electric device and wire (EngineLayout::electricDevices, wires).
+    struct Electrics {
+        std::vector<T> deviceVoltage_V;
+        std::vector<bool> deviceEnergised;
+        std::vector<T> wireCurrent_A;
+        T nominalVoltage_V{};
+        bool generatorOnline = false;
+    };
+
+    struct Starter {
+        T flywheelAngle_rad{};
+        T flywheelSpeed_rad_s{};
+        T engagement{};          // clutch pressure while the jaw is meshed
+        bool meshed = false;
+        bool winding = false;
+    };
+
     EngineSceneModel model = EngineSceneModel::v8;
     double time_s{};
     EngineBlockPose<T> block;
     T crankshaftAngle_rad{};
+    // The crank angle within the valve cycle: crankshaftAngle_rad plus whole turns, over two turns for a four-stroke,
+    // so the camshafts and valves (EngineLayout::valves) stand where the physics has them.
+    T crankCycleAngle_rad{};
+    T crankshaftSpeed_rad_s{};              // for the view's motion blur of the moving parts
     T propellerAngle_rad{};
     T propellerSpeed_rad_s{};               // for the view's motion blur between frames
     T propellerDiameter_m{}; // zero without a propeller
@@ -27,4 +75,15 @@ struct EngineSceneState {
     T propellerChordScale = T(1);
     T propellerPitchOffset_rad{};           // pitch control angle, added to every blade section
     std::array<Exhaust, 2> exhaust;
+    std::array<std::size_t, 2> exhaustPipes{};   // the gas volumes of the two exhaust banks
+    // The engine's inner arrangement (null if unknown) and what is in it now, for the X-ray view.
+    std::shared_ptr<const EngineLayout<T>> layout;
+    std::vector<T> pistonDrop;              // per layout cylinder: 0 at top dead centre, 1 at bottom
+    std::vector<Gas> cylinderGas;           // per layout cylinder
+    std::vector<Gas> pipeGas;               // per layout pipe; unused for oil and coolant pipes
+    std::vector<T> valveLift_m;             // per layout valve, the physics' lift (EngineLayout::valves)
+    std::optional<Lubrication> lubrication;
+    std::optional<Coolant> coolant;
+    std::optional<Starter> starter;
+    std::optional<Electrics> electrics;
 };

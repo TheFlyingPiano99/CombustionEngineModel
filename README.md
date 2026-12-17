@@ -605,9 +605,15 @@ Drag with the left mouse button to orbit and scroll to zoom. Closing that view l
 simulation running. The propeller follows the simulated driveshaft angle, and mount movement is exaggerated
 for readability. Each exhaust uses the wall temperature of the simulated pipe it is connected to. Fumes follow
 that pipe's outward exhaust flow; flame bursts require fuel actually burning
-in the pipe with outward flow. The plumes are stylized rather than a fluid simulation.
+in the pipe with outward flow. Each outlet has its own flame, lit only while the gas in the simulated pipe
+behind it is burning, so a single misfiring stub flames on its own. With the CFD running, the exhaust smoke is
+released as streaklines like the smoke rake's (below), grey instead of white and short-lived, carried away by the
+propeller wash; without a CFD field, stylized puffs are drawn instead.
 
-The view has motion blur on the propeller, the only fast mover. The rest of the scene is drawn once per frame
+The view has motion blur on the fast movers only: the propeller and, in X-ray mode, the engine's moving insides
+(pistons, rods, crankshaft, camshafts, valves, gears and the starter flywheel). Everything else, including the
+shell, stays sharp. The interior is blurred the same way as the propeller described here, into its own
+accumulation layer that is laid under the translucent shell. The rest of the scene is drawn once per frame
 into a floating-point image and a depth image. The propeller is then drawn 256 times: at the current moment and
 at 255 earlier moments spread over roughly the last frame interval. Its angle is stepped back along the
 driveshaft speed, and the block pose is interpolated toward the previous frame. The propeller mesh is built once
@@ -634,7 +640,124 @@ The CAMERA button in the dashboard header opens the camera dialog:
   frequency it makes (GLOBAL at 0: every row is exposed at the same moment). A longer readout bends the blades more;
 - **DEFINITION** sets how crisp the bands are: at 100 % every pixel's exposure window holds still and the bent
   blades show sharp; toward 0 % the windows wander at random over a wider range and smear the blades into a haze;
-- **DEFAULTS** brings back 4 ms, 10 ms and 50 %.
+- **DEFAULTS** brings back 4 ms, 10 ms and 50 %;
+- **X-RAY** (or the X key in the view) shows the engine's insides.
+
+In X-ray mode the outer shell is drawn 75 % transparent, and the engine's working parts show through it. You can see:
+- the pistons with their rings, wrist pins and connecting rods;
+- the crankshaft with its throws, webs and counterweights, and the main bearings;
+- the camshafts, glass cylinder liners and spark plugs;
+- the propeller shaft, the reduction gear's sun, planets and ring, and the inertia starter's flywheel and jaw;
+- the intake, transfer and exhaust pipes as glass with their contents, and the oil and coolant pipes inside the shell.
+
+The oil tank, oil cooler, pumps, radiators and the oil and coolant pipes outside the shell are always drawn, so nothing
+appears or sticks out only in X-ray mode.
+
+All of it comes from the engine's `EngineLayout` ([engine_layout.hpp](src/engine_layout.hpp)):
+- **Cylinders** are taken straight from the physics. Each piston link's axial position, bank angle and crank offset come from it, and so do each cylinder's bore, stroke, rod length and clearance. Each piston is drawn at the drop the slider-crank physics gives it. Its rod runs to the crank pin, and vee partners share one pin.
+- **Pipes, shafts, bearings, vessels, gear and starter** are placed by each factory with `setLayout`. Each pipe route names the simulated gas volume it carries.
+- **The shell** is a list of rolled boxes and frustums with a finish (casting, dark, steel, brass, cooling fins):
+  crankcase, sump, cylinder blocks, heads and cam covers per bank, the nose and reduction gear casing, magnetos,
+  fuel pump, supercharger, the inertia starter's housing and the radiator struts. The factory builds it with
+  `setLayout`, which hands it to the `EngineBlock` that owns it; a test checks that it encloses every moving part
+  at every crank angle.
+- **Radiators** are vessels handed to the `CoolantSystem`, which sizes their face area from them.
+
+The same layout is the single source for everything that needs the engine's shape:
+- the 3D view draws the shell, vessels and pipes from it;
+- the CFD builds the engine body from it (`test_stand::airflowSettings`): every shell part and every vessel outside
+  the shell becomes an engine block obstacle, so the air's pressure on all of them pushes and twists the block, and
+  the spinner, sized like the drawn one, blocks the air in front of it;
+- the radiators are porous cores in the CFD, not walls. The slipstream flows through them and loses about four
+  dynamic pressures across the core, which slows it and pushes the block aft. The cooling system takes the CFD's
+  mean speed through the cores instead of estimating it from the propeller inflow.
+
+The contents are colour-coded:
+- **Gas:** pale blue for air, grey for exhaust smoke, amber for fuel mixture. It turns red when hot, and a bright flickering core shows where a flame is burning.
+- **Oil:** shows its temperature.
+- **Coolant:** turns white when it boils.
+- **Flow:** dashes move along the oil and coolant pipes with the flow.
+
+The exterior headers, ejector stubs and expansion chamber also follow the layout routes.
+
+The crankshaft turns right-handed about +x, the same way as the propeller. A cylinder's crank pin is on its axis at
+top dead centre and then swings toward −y. Partner cylinders share each throw:
+- **V12:** bank A is on +y;
+- **V8:** the rods of each pair are staggered ±15 mm along the crank.
+
+### Electric system
+
+Every engine with a layout has a 24 V DC system ([electrical_system.hpp](src/electrical_system.hpp)): a battery,
+a ground power socket, an engine-driven generator (V8 and V12), the inertia starter's winding motor, the
+instruments and a bus bar. Each is a device in the layout, joined by routed copper wires; the engine's metal is
+the return. Each step the node voltages are solved from Kirchhoff's current law, using each wire's resistance
+from its length and gauge, so what is wired to what, and how long and thin the wires are, decides the voltages:
+- the battery's open-circuit voltage falls with its charge behind an internal resistance that grows as it empties;
+- the generator's EMF grows with its speed up to the regulated 28.5 V, it is current-limited, and a reverse-current
+  cut-out connects it only once it out-pulls the bus. The power it delivers loads the crankshaft;
+- the starter's winding motor draws less as the flywheel's back EMF grows, so a flat battery winds slowly.
+
+The ELECTRIC dialog switches the battery master, the ground power cart and the generator field. It shows the bus
+voltage, the battery's charge and current, the generator's speed, current and state (ONLINE, CUT-OUT, LIMIT),
+and every device's voltage and current. In X-ray mode the wires are coloured by voltage, glow with their current
+density, and dashes move along them in the direction of the current.
+
+### Oil and coolant circuits
+
+The oil and coolant systems are plumbing, not just numbers ([fluid_circuit.hpp](src/fluid_circuit.hpp)). Each end
+of an oil or coolant pipe must land in one of its circuit's vessels (pump, tank, cooler, radiator, header tank),
+on another pipe of the same circuit (a tee), at a journal bearing, or inside the shell, where the block's
+drillings and jackets carry it on. An end in mid-air is a leak, and `setLayout` refuses a layout with leaks or
+with a pump that is not on a closed loop through the engine. A radiator or oil cooler that is not on a closed
+loop, because it is a dead end or not piped at all, carries no flow: the coolant system counts only the radiator
+face area on the loop, and a bypassed oil cooler rejects no heat.
+
+### Mass from the layout and the procedural shell
+
+`setLayout` also weighs the engine ([layout_mass.hpp](src/layout_mass.hpp)). The shell is voxelised as one
+casting of the layout's casting density. Shafts, gears, the reduction gear, the starter flywheel, vessels,
+electric devices, pipes with their oil or coolant, wires and cylinder liners are added with their own densities.
+The pistons are left out, since the slider-crank physics carries them. The result (mass, centre of mass and
+moments of inertia about the block's axes) replaces the factory's `EngineBlockParameters`, so moving a heavy part
+or changing the casting changes how the block rocks on its mounts. Each factory's casting density is calibrated
+so that the derived dry mass matches the engine (V12 about 650 kg, V8 about 175 kg, two-stroke about 4 kg).
+
+Before weighing, `layout_design::encloseInterior` ([layout_design.hpp](src/layout_design.hpp)) checks that the
+shell encloses every moving part at every crank angle: the pistons' sweep, the crank throws, the camshafts,
+bearings and gears. Wherever something sticks out, it adds a casting round it (a box over the bore, a drum round
+a gear, a tube round a shaft). The radiators, exhausts, the oil tank and cooler, the electric devices and the
+outside pipes are not enclosed. The factory layouts need no additions; a moved camshaft makes the shell grow
+round it, in the 3D view, the CFD and the mass alike.
+
+### Engine editor
+
+The EDITOR button in the header opens the engine editor. While it is open, the 3D view is permanently in X-ray
+mode, and clicking a part in the view (a click without dragging) selects it; it pulses yellow, and clicking empty
+space selects the engine block. Every cylinder carries its own unique number (as stamped on the block, set by the
+factory with `setCylinderNumbers`), shown in the editor's title. The dialog shows the selected part's live state
+and what can be changed about it:
+- **cylinder:** bore and stroke, bank, and the chamber's contents (air, fuel charge, exhaust or burning);
+- **pipe:** bore and length, pressure and contents of its gas volume, and whether an oil or coolant pipe's
+  circuit is sound and the part is on its loop;
+- **shaft, bearing, timing gear, reduction gear, starter flywheel:** dimensions, speed ratios, flywheel speed;
+- **vessel and electric device:** size, live voltage, radiator face area in the CFD, oil cooler connection;
+- **wire:** length, resistance, current and voltage drop;
+- **engine block:** mass, centre of mass, moments of inertia, the circuits' status and the number of changes.
+
+Its steppers make reasonable changes only:
+- vessels and electric devices move fore/aft, left/right and up/down (only near the engine), and turn in quarter
+  turns (radiators stay square to the slipstream); vessels can be resized. The pipe and wire ends attached to them
+  move with them;
+- an oil or coolant pipe's bore and a wire's gauge can be changed (a gas pipe's bore belongs to its gas volume);
+- the block's casting density can be changed;
+- with a cylinder or nothing selected, the design steppers change the bore, stroke, rod/stroke ratio, bank angle
+  (vee engines), compression ratio and piston mass. These rebuild the engine from its factory with the new
+  design, and replay the layout changes on top.
+
+A layout change stops the simulation, applies it with `setLayout` (which validates the plumbing, re-encloses the
+shell and re-weighs the block), rebuilds the CFD body and restarts. A change that would break the plumbing or
+leave a part out of reach is refused, and the reason is shown in the status line. RESET DESIGN returns to the
+factory engine.
 
 The header's CAMERA, SMOKE, AVATAR and OBSTACLE buttons each open a floating dialog over the dashboard. Drag a
 dialog by its title bar and close it with its X (or the button again). Drag the sliders, or turn the mouse wheel
@@ -667,7 +790,8 @@ The SMOKE dialog configures the rake:
 - **ROTATE 90 DEG** turns the rake between upright and level. Level, it lies across the stand between two posts
   and the slider (now **HEIGHT**) moves it from near the deck up to the top of the propeller disc and above;
 - **DIFFUSION** makes the smoke less defined where it leaves the nozzles: up to 2.6 times thicker, fainter, and
-  fading out up to five times sooner.
+  fading out up to five times sooner;
+- **NOZZLE GAP** spaces the nozzles 25–250 % of their normal pitch, for tighter or more spread out trails.
 
 Behind the engine, on the side away from the engineer, a flow obstacle stands on a post. By default it is a
 cutaway wing section: a NACA 4415 profile at 0.1 rad incidence, with red cut faces and its spars showing. Its

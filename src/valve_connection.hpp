@@ -69,6 +69,14 @@ public:
 
     T getLift_m() const { return lift_m; }
     T getCamToCrankRatio() const { return T(2) * std::numbers::pi_v<T> / cycleLength_rad; }
+    // The timing it was made with (see the constructor), for drawing its cam lobe and valve.
+    T getValveDiameter_m() const { return valveDiameter_m; }
+    T getMaxLift_m() const { return maxLift_m; }
+    T getOpeningAngle_rad() const { return openingAngle_rad; }
+    T getOpenDuration_rad() const { return openDuration_rad; }
+    T getCrankshaftAngleOffset_rad() const { return crankshaftAngleOffset_rad; }
+    T getCycleLength_rad() const { return cycleLength_rad; }
+    const GasConnection<T>* getGasConnection() const { return gasConnection; }
 
     // Angle within the valve cycle, in crankshaft radians in [0, cycle length).
     T getCycleAngle_rad() const { return cycleAngle_rad; }

@@ -1,6 +1,7 @@
 #include "fuel_composition.hpp"
 #include "gas_connection.hpp"
 #include "combustion_engine.hpp"
+#include "engine_editor.hpp"
 #include "constants.hpp"
 #include "engine_audio_synthesis.hpp"
 #include "CFD_simulation.hpp"
@@ -1898,7 +1899,8 @@ void injectedLiquidFuelJoinsTheCharge() {
 }
 
 CFD_simulation::Settings smallTestStandAirflow(std::size_t cells) {
-    auto settings = test_stand::airflowSettings(2.1f, test_stand::makeEngineer(2.1f));
+    static const auto v8 = createV8AircraftEngine<double>({.throttle = 0.1}).getEngineLayout();
+    auto settings = test_stand::airflowSettings(EngineSceneModel::v8, 2.1f, test_stand::makeEngineer(2.1f), *v8);
     settings.targetCellCount = cells;
     return settings;
 }
@@ -2074,6 +2076,55 @@ void cfdObstacleGroupMovesTheFlowObstacle() {
     require(!solidAt(oldSpot) && solidAt(newSpot), "A moved obstacle group must leave air behind and fill its new place");
 }
 
+/*
+    The air meets the engine's own shell: its parts are engine block cells, the radiators open cores the
+    slipstream flows through. Their pressure loss slows the air through them, and the propeller hands the speed
+    through the core on to the cooling system.
+*/
+void cfdEngineBodyAndRadiatorsComeFromTheLayout() {
+    const auto layout = createV8AircraftEngine<double>({.throttle = 0.1}).getEngineLayout();
+    const auto settings = smallTestStandAirflow(30000);
+    require(settings.radiators.size() == 1, "The V8's radiator must be a porous CFD core");
+    const auto throughFlow = [&](float lossCoefficient) {
+        auto modified = settings;
+        modified.radiators[0].lossCoefficient = lossCoefficient;
+        CFD_simulation airflow(modified);
+        airflow.setSwitchableObstaclesEnabled(false);
+        double time_s = 0;
+        for (int step = 0; step < 150; ++step) {
+            time_s += 0.02;
+            airflow.step(uniformDiscLoads(time_s, 1500), 0.02f);
+        }
+        const auto field = airflow.getField();
+        const auto flag = [&](const std::array<double, 3>& p) {
+            int cell[3];
+            const int n[3] = {field->nx, field->ny, field->nz};
+            for (int axis = 0; axis < 3; ++axis) {
+                cell[axis] = std::clamp(int((float(p[axis]) - field->origin_m[axis]) / field->cell_m), 0, n[axis] - 1);
+            }
+            return field->solid[std::size_t(cell[0] + field->nx * (cell[1] + field->ny * cell[2]))];
+        };
+        for (const auto& part : layout->shell) {
+            if (part.shape == ShellShape::box && part.b_m[0] > 0.1 && part.b_m[1] > 0.05 && part.b_m[2] > 0.05) {
+                require(flag(part.a_m) == 2, "The engine's big shell parts must be engine block cells in the CFD");
+            }
+        }
+        for (const auto& vessel : layout->vessels) {
+            if (vessel.role == VesselRole::radiator) {
+                require(flag(vessel.centre_m) == 0, "The air must flow through the radiator core");
+            }
+        }
+        PropellerAirflowCoupling::DiscFlow flow;
+        std::uint64_t version = 0;
+        require(airflow.getCoupling()->readFlow(flow, version), "The CFD must publish its flow");
+        return flow.radiatorAirSpeed_m_s;
+    };
+    const float open = throughFlow(0);
+    const float core = throughFlow(settings.radiators[0].lossCoefficient);
+    require(open > 2 && core > 0.5f, "The slipstream must blow through the radiator");
+    require(core < 0.9f * open, "The radiator core's pressure loss must slow the air through it");
+}
+
 void bladeElementPropellerCouplesWithCFD() {
     CFD_simulation airflow(smallTestStandAirflow(20000));
     // The net air force on the block is a few newtons; the wing's pressure field behind it would mask its sign.
@@ -2097,6 +2148,8 @@ void bladeElementPropellerCouplesWithCFD() {
             "The coupled propeller must pull and draw air through the disc");
     require(propeller.getTorque_Nm() < 0, "The air must resist the turning propeller");
     require(propeller.getBlockAirForce_N()[0] < 0, "The CFD slipstream force must reach the engine block");
+    require(propeller.getRadiatorAirSpeed_m_s().value_or(0) > 0.5f,
+            "The propeller must hand the CFD's radiator through-flow on to the cooling system");
 }
 
 void propellerThrustPullsTheEngineBlockForward() {
@@ -2530,9 +2583,103 @@ void starterCranksOnlyAtCrankingSpeed() {
     near(engine.getStarterTorque_Nm(), 0, 0, "A released starter delivers no torque");
 }
 
+void electricalSystemPowersTheStarterAndCharges() {
+    // A wire's resistance follows its routed length: a load at the end of a long thin wire sees less voltage.
+    {
+        ElectricalSystem<double> electrics({});
+        const auto wired = [&](double length_m) {
+            std::vector<ElectricDeviceLayout<double>> devices{{ElectricDeviceRole::battery, {0, 0, 0}, {0.1, 0.1, 0.1}},
+                                                              {ElectricDeviceRole::instruments, {length_m, 0, 0}, {0.1, 0.1, 0.1}}};
+            electrics.setLayout(devices, {{0, 1, {{0, 0, 0}, {length_m, 0, 0}}, 1e-6}});
+            electrics.step(1e-3, 0, false, 0);
+            return electrics.getStatus().devices[1].voltage_V;
+        };
+        const double nearVoltage = wired(0.5);
+        near(electrics.wireResistance_Ohm(0), 1.72e-8 * 0.5 / 1e-6, 1e-12, "A wire's resistance is rho L / A");
+        const double farVoltage = wired(20);
+        require(farVoltage < nearVoltage - 0.1, "A longer wire must drop more voltage");
+        bool threw = false;
+        try {
+            electrics.setLayout({{ElectricDeviceRole::bus, {}, {}}}, {{0, 3, {}, 1e-6}});
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require(threw, "A wire to a missing device must be rejected");
+    }
+
+    const auto run = [](auto& engine, double duration_s) {
+        for (double t = 0; t < duration_s; t += 1e-5) {
+            engine.evolveState(1e-5);
+        }
+    };
+    const auto withoutSparks = [] {
+        auto engine = createV12AircraftEngine<double>();
+        for (std::size_t magneto = 0; magneto < engine.getMagnetoCount(); ++magneto) {
+            engine.setMagnetoEnabled(magneto, false);
+        }
+        return engine;
+    };
+
+    // The battery drives the winding motor: a heavy current that sags the bus and drains the charge.
+    auto engine = withoutSparks();
+    const auto layout = engine.getEngineLayout();
+    require(layout->electricDevices.size() == 6 && layout->wires.size() == 5, "The V12 must have its devices wired");
+    run(engine, 0.01);
+    const auto resting = engine.getElectricalStatus().value();
+    require(resting.busVoltage_V > 24 && resting.busVoltage_V < 26, "The resting bus must sit at the battery's voltage");
+    engine.setInertiaStarterSwitch(InertiaStarterSwitch::wind);
+    run(engine, 0.3);
+    const auto winding = engine.getElectricalStatus().value();
+    require(winding.starterCurrent_A > 50 && winding.batteryCurrent_A > 50, "Winding must draw a heavy battery current");
+    require(winding.busVoltage_V < resting.busVoltage_V - 1, "The starter's current must sag the bus");
+    require(winding.batteryCharge < resting.batteryCharge, "Winding must drain the battery");
+    const double batteryWound_rpm = engine.getInertiaStarterStatus()->flywheelSpeed_rpm;
+    require(batteryWound_rpm > 100, "The battery must wind the flywheel");
+
+    // Nothing switched on: the motor gets no voltage and the flywheel does not wind.
+    auto dead = withoutSparks();
+    dead.setBatteryMaster(false);
+    dead.setInertiaStarterSwitch(InertiaStarterSwitch::wind);
+    run(dead, 0.3);
+    const auto unpowered = dead.getElectricalStatus().value();
+    require(std::abs(unpowered.busVoltage_V) < 0.01 && dead.getInertiaStarterStatus()->flywheelSpeed_rpm < 1,
+            "Without a battery or ground power the starter must not wind");
+    require(std::none_of(unpowered.devices.begin(), unpowered.devices.end(), [](const auto& d) { return d.energised; }),
+            "Nothing may be energised with every source off");
+
+    // The ground power cart alone holds the bus near its 28 V and winds faster than the battery.
+    dead.setInertiaStarterSwitch(InertiaStarterSwitch::neutral);
+    dead.setGroundPower(true);
+    run(dead, 0.01);
+    require(dead.getElectricalStatus()->busVoltage_V > 27, "Ground power must hold the bus near 28 V");
+    dead.setInertiaStarterSwitch(InertiaStarterSwitch::wind);
+    run(dead, 0.3);
+    require(dead.getInertiaStarterStatus()->flywheelSpeed_rpm > batteryWound_rpm,
+            "Ground power's stiffer 28 V must wind the flywheel faster than the battery");
+
+    // The generator cuts in above its speed, charges the battery and loads the crankshaft.
+    auto spinning = withoutSparks();
+    spinning.getCrankshaft()->setSpeed_rad_s(2400 * std::numbers::pi / 30);
+    run(spinning, 0.02);
+    const auto charging = spinning.getElectricalStatus().value();
+    require(charging.generatorOnline && charging.generatorCurrent_A > 5, "Above its speed the generator must cut in");
+    require(charging.batteryCurrent_A < 0, "The generator must charge the battery");
+    require(charging.generatorLoadTorque_Nm < 0, "The generator's load must brake the crankshaft");
+    require(charging.generatorCurrent_A <= spinning.getElectricalParameters().generatorMaxCurrent_A + 1e-6,
+            "The generator's current must be limited");
+    spinning.setGeneratorField(false);
+    run(spinning, 0.001);
+    require(!spinning.getElectricalStatus()->generatorOnline, "Without its field the generator must drop off line");
+
+    auto slow = withoutSparks();
+    slow.getCrankshaft()->setSpeed_rad_s(400 * std::numbers::pi / 30);
+    run(slow, 0.02);
+    require(!slow.getElectricalStatus()->generatorOnline, "At low speed the cut-out must keep the generator off line");
+}
 void inertiaStarterWindsUpAndCranks() {
-    // Magnetos off; a strong winding motor so the flywheel is wound up within a short test.
-    auto engine = createV8AircraftEngine<double>({.throttle = 0.1});
+    // Magnetos off; a strong winding motor at its full voltage (no electrical system) so the flywheel is wound
+    // up within a short test.
+    auto engine = createV8AircraftEngine<double>({.throttle = 0.1, .electrical = std::nullopt});
     for (std::size_t magneto = 0; magneto < engine.getMagnetoCount(); ++magneto) {
         engine.setMagnetoEnabled(magneto, false);
     }
@@ -2636,8 +2783,531 @@ void oilAndCoolantCarryTheFrictionHeat() {
             "An open thermostat must send the coolant through the radiator");
 }}
 
-int main() {
-    const std::array tests = {
+void engineLayoutMatchesTheCrankPhysics() {
+    const auto check = [](auto engine, std::size_t outletCount, const char* name) {
+        const std::string label = name;
+        for (int step = 0; step < 2'000; ++step) {
+            engine.getCrankshaft()->setSpeed_rad_s(150);
+            engine.evolveState(1e-5);
+        }
+        const auto state = engine.getEngineSceneState({0, 0}, {0, 0});
+        const auto& layout = *state.layout;
+        require(layout.cylinders.size() == state.pistonDrop.size(), std::string(label + ": one layout cylinder per piston").c_str());
+        const double theta = state.crankshaftAngle_rad;
+        for (std::size_t i = 0; i < layout.cylinders.size(); ++i) {
+            const auto& c = layout.cylinders[i];
+            const double area_m2 = std::numbers::pi * c.bore_m * c.bore_m / 4;
+            near(engine.getPipeComponent(c.chamberPipe).getVolume_m3(),
+                 area_m2 * (c.clearanceHeight_m + c.stroke_m * state.pistonDrop[i]), 1e-9,
+                 std::string(label + ": a layout cylinder must name its own combustion chamber").c_str());
+            // The drawn piston follows the physics slider-crank, and its rod spans pin to crank pin.
+            near(state.pistonDrop[i], (c.rodLength_m + c.crankRadius_m() - c.pistonPinDistance_m(theta)) / c.stroke_m, 1e-9,
+                 std::string(label + ": the drawn piston must sit where the physics puts it").c_str());
+            for (const double angle : {0.0, 0.7, 2.1, 4.0}) {
+                const auto pin = c.crankPin(angle);
+                const auto wrist = c.point(c.pistonPinDistance_m(angle));
+                near(std::hypot(wrist[1] - pin[1], wrist[2] - pin[2]), c.rodLength_m, 1e-9,
+                     std::string(label + ": the connecting rod must keep its length around the turn").c_str());
+            }
+            // Vee partners on one throw must share its crank pin.
+            for (std::size_t j = 0; j < layout.cylinders.size(); ++j) {
+                const auto& other = layout.cylinders[j];
+                if (j == i || std::abs(other.bankAngle_rad - c.bankAngle_rad) < 1e-6
+                    || std::abs(other.axialPosition_m - c.axialPosition_m) > 0.05) {
+                    continue;
+                }
+                for (const double angle : {0.0, 1.3, 3.5}) {
+                    near(c.crankPin(angle)[1], other.crankPin(angle)[1], 1e-9, std::string(label + ": vee partners share a crank pin").c_str());
+                    near(c.crankPin(angle)[2], other.crankPin(angle)[2], 1e-9, std::string(label + ": vee partners share a crank pin").c_str());
+                }
+            }
+        }
+        std::size_t outlets = 0;
+        for (const auto& route : layout.pipes) {
+            outlets += route.outlet ? 1 : 0;
+            require(route.path_m.size() >= 2, std::string(label + ": every route needs a path").c_str());
+        }
+        require(outlets == outletCount, std::string(label + ": the exhaust outlets drawn must match the engine's").c_str());
+        require(layout.starter && layout.starter->flywheelRadius_m > 0, std::string(label + ": the inertia starter must be placed").c_str());
+    };
+    check(createV8AircraftEngine<double>({.throttle = 0.1}), 2, "V8");
+    check(createV12AircraftEngine<double>(), 12, "V12");
+    check(createTwoStrokeEngine<double>(twoStrokePropellerEngineParameters<double>()), 1, "two-stroke");
+}
+
+// Every oil and coolant pipe must end in a part, a tee or the block, and only heat exchangers on a loop cool.
+void fluidCircuitsArePlumbedSoundly() {
+    using fluid_circuit::Circuit;
+    const auto describe = [](const fluid_circuit::Report& report) {
+        std::string text;
+        for (const auto& problem : report.problems) {
+            text += "\n  " + problem;
+        }
+        return text;
+    };
+    const auto check = [&](auto engine, const char* name) {
+        const std::string label = name;
+        for (const Circuit circuit : {Circuit::oil, Circuit::coolant}) {
+            const auto report = engine.getFluidCircuit(circuit);
+            require(!report.empty(), (label + " must have oil and coolant plumbing").c_str());
+            require(report.sound(), (label + "'s plumbing is unsound:" + describe(report)).c_str());
+            require(report.engineOnLoop, (label + "'s fluid must flow through the block").c_str());
+            for (std::size_t v = 0; v < report.vessels.size(); ++v) {
+                require(report.vesselOnLoop[v], (label + ": every factory oil/coolant part must be on its loop").c_str());
+            }
+        }
+        require(engine.isOilCoolerConnected(), (label + "'s oil cooler must be on the oil loop").c_str());
+        const double area_m2 = engine.getRadiatorFaceArea_m2();
+        require(area_m2 > 0.05, (label + "'s radiators must cool the coolant").c_str());
+
+        // A pipe end left in mid-air is a leak: the layout is refused and nothing changes.
+        auto leaking = *engine.getEngineLayout();
+        const auto oil = engine.getFluidCircuit(Circuit::oil);
+        leaking.pipes[oil.pipes.front()].path_m.back() = {0.0, 3.0, 3.0};
+        require(!fluid_circuit::analyse(leaking, Circuit::oil).sound(), (label + ": a mid-air pipe end must be a leak").c_str());
+        bool refused = false;
+        try {
+            engine.setLayout(leaking);
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        require(refused, (label + ": setLayout must refuse a leaking circuit").c_str());
+        require(engine.getEngineLayout()->pipes.size() == leaking.pipes.size()
+                    && engine.getFluidCircuit(Circuit::oil).sound(),
+                (label + ": a refused layout must leave the engine's plumbing untouched").c_str());
+
+        // Leaving a radiator only one of its pipes (cutting the others, none teed into) makes it a dead end: it
+        // stays in the layout but no longer cools.
+        const auto base = *engine.getEngineLayout();
+        const auto coolant = engine.getFluidCircuit(Circuit::coolant);
+        const auto radiator = *std::ranges::find_if(coolant.vessels, [&](std::size_t v) {
+            return base.vessels[v].role == VesselRole::radiator;
+        });
+        std::vector<std::size_t> radiatorPipes;
+        for (std::size_t n = 0; n < coolant.pipes.size(); ++n) {
+            const bool toRadiator = std::ranges::any_of(coolant.ports[n], [&](const fluid_circuit::Port& port) {
+                return port.kind == fluid_circuit::Port::Kind::vessel && port.index == radiator;
+            });
+            const bool teed = std::ranges::any_of(coolant.ports, [&](const auto& other) {
+                return std::ranges::any_of(other, [&](const fluid_circuit::Port& port) {
+                    return port.kind == fluid_circuit::Port::Kind::pipe && port.index == coolant.pipes[n];
+                });
+            });
+            if (toRadiator && !teed) {
+                radiatorPipes.push_back(coolant.pipes[n]);
+            }
+        }
+        std::optional<EngineLayout<double>> deadEnd;
+        for (const std::size_t keep : radiatorPipes) {
+            if (deadEnd) {
+                break;
+            }
+            auto candidate = base;
+            for (auto n = std::ptrdiff_t(base.pipes.size()) - 1; n >= 0; --n) {
+                if (std::size_t(n) != keep && std::ranges::contains(radiatorPipes, std::size_t(n))) {
+                    candidate.pipes.erase(candidate.pipes.begin() + n);
+                }
+            }
+            const auto report = fluid_circuit::analyse(candidate, Circuit::coolant);
+            if (report.sound() && !report.flowsThrough(radiator)) {
+                deadEnd = std::move(candidate);
+            }
+        }
+        require(deadEnd.has_value(), (label + ": a radiator left on one pipe must be a sound dead end").c_str());
+        const auto& layout = *deadEnd;
+        engine.setLayout(layout);
+        require(engine.getRadiatorFaceArea_m2() < area_m2 - 1e-6,
+                (label + ": a radiator off the loop must not cool the coolant").c_str());
+        const auto after = engine.getEngineLayout();
+        require(std::ranges::count(after->vessels, VesselRole::radiator, &VesselLayout<double>::role)
+                    == std::ranges::count(layout.vessels, VesselRole::radiator, &VesselLayout<double>::role),
+                (label + ": a bypassed radiator must stay in the layout").c_str());
+    };
+    check(createV12AircraftEngine<double>(), "V12");
+    check(createV8AircraftEngine<double>(), "V8");
+    const auto twoStroke = createTwoStrokeEngine<double>();
+    require(twoStroke.getFluidCircuit(Circuit::oil).empty() && twoStroke.getFluidCircuit(Circuit::coolant).empty(),
+            "The air-cooled two-stroke has no oil or coolant circuit");
+}
+
+// The block's mass and moments follow from what the layout places on it.
+void blockMassFollowsTheLayout() {
+    const auto check = [](auto engine, double dryMass_kg, const char* name) {
+        const std::string label = name;
+        const auto mass = *engine.getBlockMassProperties();
+        near(mass.mass_kg, dryMass_kg, 0.03 * dryMass_kg, (label + ": the factory layout must weigh the dry mass").c_str());
+        for (const double inertia : mass.momentOfInertia_kgm2) {
+            require(inertia > 0.003 * dryMass_kg && inertia < 0.5 * dryMass_kg,
+                    (label + ": the moments must suit an engine of this size").c_str());
+        }
+        // Moving a heavy part outward raises the moments about the axes it moves away from.
+        auto layout = *engine.getEngineLayout();
+        const auto heaviest = std::ranges::max_element(layout.electricDevices, {}, [](const auto& device) {
+            return device.halfSize_m[0] * device.halfSize_m[1] * device.halfSize_m[2];
+        });
+        require(heaviest != layout.electricDevices.end(), (label + " must have electric devices").c_str());
+        heaviest->centre_m[1] += heaviest->centre_m[1] < 0 ? -0.4 : 0.4;
+        for (auto& wire : layout.wires) {
+            for (auto* end : {&wire.path_m.front(), &wire.path_m.back()}) {
+                if (std::abs((*end)[0] - heaviest->centre_m[0]) < 1e-9 && std::abs((*end)[2] - heaviest->centre_m[2]) < 1e-9) {
+                    (*end)[1] = heaviest->centre_m[1];
+                }
+            }
+        }
+        engine.setLayout(layout);
+        const auto moved = *engine.getBlockMassProperties();
+        near(moved.mass_kg, mass.mass_kg, 0.02 * mass.mass_kg, (label + ": moving a part keeps the mass").c_str());
+        require(moved.momentOfInertia_kgm2[0] > 1.005 * mass.momentOfInertia_kgm2[0]
+                    && moved.momentOfInertia_kgm2[2] > 1.005 * mass.momentOfInertia_kgm2[2]
+                    && std::abs(moved.momentOfInertia_kgm2[1] / mass.momentOfInertia_kgm2[1] - 1) < 0.01,
+                (label + ": a part moved sideways must raise only the roll and yaw moments: "
+                 + std::to_string(mass.momentOfInertia_kgm2[0]) + "->" + std::to_string(moved.momentOfInertia_kgm2[0]) + ", "
+                 + std::to_string(mass.momentOfInertia_kgm2[1]) + "->" + std::to_string(moved.momentOfInertia_kgm2[1]) + ", "
+                 + std::to_string(mass.momentOfInertia_kgm2[2]) + "->" + std::to_string(moved.momentOfInertia_kgm2[2])).c_str());
+        // A heavier casting makes a heavier block.
+        layout.castingDensity_kg_m3 *= 1.5;
+        engine.setLayout(layout);
+        require(engine.getBlockMassProperties()->mass_kg > 1.1 * moved.mass_kg,
+                (label + ": the castings' density must weigh in").c_str());
+    };
+    check(createV12AircraftEngine<double>(), 650, "V12");
+    check(createV8AircraftEngine<double>(), 175, "V8");
+    check(createTwoStrokeEngine<double>(), 4, "two-stroke");
+}
+
+// The shell grows round any interior part moved out of it, and the extra casting weighs in.
+void shellGrowsRoundTheInterior() {
+    const auto check = [](auto engine, const char* name) {
+        const std::string label = name;
+        auto layout = *engine.getEngineLayout();
+        auto copy = layout;
+        require(layout_design::encloseInterior(copy) == 0, (label + ": the factory shell must already enclose the interior").c_str());
+        const auto cam = std::ranges::find(layout.shafts, ShaftRole::camshaft, &ShaftLayout<double>::role);
+        require(cam != layout.shafts.end(), (label + " must have a camshaft").c_str());
+        for (auto* end : {&cam->from_m, &cam->to_m}) {
+            (*end)[2] += 0.12;
+        }
+        const auto moved = *cam;
+        const auto before = *engine.getBlockMassProperties();
+        engine.setLayout(layout);
+        const auto grown = engine.getEngineLayout();
+        require(grown->shell.size() > layout.shell.size(), (label + ": a raised camshaft must get a cover").c_str());
+        bool covered = true;
+        layout_design::shaftSamples<double>(moved, [&](const std::array<double, 3>& p) {
+            covered = covered && shellContains(grown->shell, p, 1e-4);
+        });
+        require(covered, (label + ": the new cover must enclose the camshaft").c_str());
+        require(engine.getBlockMassProperties()->mass_kg > before.mass_kg,
+                (label + ": the new casting must weigh in").c_str());
+    };
+    check(createV12AircraftEngine<double>(), "V12");
+    check(createV8AircraftEngine<double>(), "V8");
+    auto twoStroke = *createTwoStrokeEngine<double>().getEngineLayout();
+    require(layout_design::encloseInterior(twoStroke) == 0, "The two-stroke's shell must already enclose its interior");
+}
+
+// The editor picks parts by ray, finds them again after a rebuild and makes only reasonable changes, which the
+// engine takes through setLayout or a rebuild from its factory.
+void engineEditorPicksAndAdjustsParts() {
+    using namespace engine_editor;
+    auto engine = createV8AircraftEngine<double>();
+    const auto layout = *engine.getEngineLayout();
+    // Every vessel can be picked by a ray shot at it from above.
+    for (std::size_t i = 0; i < layout.vessels.size(); ++i) {
+        const auto& centre = layout.vessels[i].centre_m;
+        const auto hit = pick(layout, LayoutPoint<double>{centre[0], centre[1], centre[2] + 3}, {0.0, 0.0, -1.0});
+        require(hit.has_value(), "A ray at a vessel must hit a part");
+        const PartRef part = hit->part;
+        const auto key = keyOf(layout, part);
+        require(resolve(layout, key) == part, "A part's key must lead back to it");
+    }
+    // A cylinder is picked from inside its barrel, below the camshaft that covers its head.
+    const auto& cylinder = layout.cylinders[2];
+    const auto inside = cylinder.point(cylinder.headDistance_m() - 0.5 * cylinder.stroke_m);
+    const auto axis = cylinder.axis();
+    const auto cylinderHit = pick(layout, inside, {-axis[0], -axis[1], -axis[2]});
+    require(cylinderHit && cylinderHit->part.kind == PartKind::cylinder,
+            ("A ray down a cylinder's axis must pick a cylinder, not " +
+             (cylinderHit ? partName(layout, cylinderHit->part) : std::string("nothing"))).c_str());
+    require(partName(layout, cylinderHit->part).starts_with("CYLINDER "), "A cylinder is named by its number");
+
+    // The radiator moves 3 cm down with its pipes still joined, and the block's balance follows it.
+    const auto radiator = std::ranges::find(layout.vessels, VesselRole::radiator, &VesselLayout<double>::role);
+    require(radiator != layout.vessels.end(), "The V8 must have a radiator");
+    const PartRef radiatorPart{PartKind::vessel, std::size_t(radiator - layout.vessels.begin())};
+    const auto radiatorKey = keyOf(layout, radiatorPart);
+    auto moved = layout;
+    apply(moved, LayoutEdit{radiatorKey, Adjustment::moveZ, -3});
+    near(moved.vessels[radiatorPart.index].centre_m[2], radiator->centre_m[2] - 0.03, 1e-9,
+         "The radiator must move 3 cm down");
+    const double areaBefore = engine.getRadiatorFaceArea_m2();
+    engine.setLayout(moved);
+    near(engine.getRadiatorFaceArea_m2(), areaBefore, 1e-9, "The moved radiator must stay in the coolant loop");
+    const auto afterMove = *engine.getEngineLayout();
+    const auto found = resolve(afterMove, radiatorKey);
+    require(found && std::abs(afterMove.vessels[found->index].centre_m[2] - (radiator->centre_m[2] - 0.03)) < 1e-9,
+            "The radiator must be found again where it was moved to");
+    // Growing it widens its face.
+    auto grown = afterMove;
+    apply(grown, LayoutEdit{radiatorKey, Adjustment::size, 2});
+    engine.setLayout(grown);
+    near(engine.getRadiatorFaceArea_m2(), areaBefore * 1.05 * 1.05 * 1.05 * 1.05, 1e-6,
+         "A radiator grown two steps must have a 1.05^4 larger face");
+    // Unreasonable changes are refused and leave the layout alone.
+    auto far = grown;
+    bool refused = false;
+    try {
+        apply(far, LayoutEdit{radiatorKey, Adjustment::moveY, 200});
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    require(refused, "A radiator moved 2 m aside must be refused");
+    const std::size_t grownIndex = resolve(grown, radiatorKey)->index;
+    require(far.vessels[grownIndex].centre_m == grown.vessels[grownIndex].centre_m,
+            "A refused change must leave the layout alone");
+    refused = false;
+    try {
+        apply(far, LayoutEdit{radiatorKey, Adjustment::turn, 1});
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    require(refused, "A radiator must stay square to the slipstream");
+    // A thicker wire to the starter motor weighs more; the casting density scales the block's mass.
+    const auto massBefore = engine.getBlockMassProperties()->mass_kg;
+    auto wired = *engine.getEngineLayout();
+    require(!wired.wires.empty(), "The V8 must have wiring");
+    apply(wired, LayoutEdit{keyOf(wired, PartRef{PartKind::wire, 0}), Adjustment::crossSection, 3});
+    near(wired.wires[0].crossSection_m2, engine.getEngineLayout()->wires[0].crossSection_m2 * 1.953125, 1e-12,
+         "Three gauge steps must thicken the wire 1.25^3 times");
+    apply(wired, LayoutEdit{{}, Adjustment::castingDensity, 5});
+    engine.setLayout(wired);
+    require(engine.getBlockMassProperties()->mass_kg > massBefore + 1,
+            "A denser casting must make the block heavier");
+
+    // A bigger bore rebuilds the engine with bigger cylinders, heavier pistons and a heavier block, and the
+    // layout changes replay onto it.
+    V8AircraftEngineParameters<double> parameters;
+    const auto reference = designOf(parameters);
+    auto design = reference;
+    step(design, reference, DesignParameter::bore, 5);
+    near(design.bore_m, reference.bore_m * 1.1, 1e-12, "Five bore steps must widen it by 10 %");
+    near(design.pistonMass_kg, reference.pistonMass_kg * 1.331, 1e-9, "The piston must grow with the bore cubed");
+    applyDesign(parameters, design);
+    auto rebuilt = createV8AircraftEngine<double>(parameters);
+    auto rebuiltLayout = *rebuilt.getEngineLayout();
+    near(rebuiltLayout.cylinders[0].bore_m, design.bore_m, 1e-12, "The rebuilt cylinders must have the new bore");
+    std::vector<LayoutEdit> edits{{radiatorKey, Adjustment::moveZ, -3}};
+    require(replay(rebuiltLayout, edits) == 0, "The radiator move must replay onto the rebuilt engine");
+    rebuilt.setLayout(rebuiltLayout);
+    require(rebuilt.getBlockMassProperties()->mass_kg > createV8AircraftEngine<double>().getBlockMassProperties()->mass_kg,
+            "Bigger cylinders must make a heavier block");
+    refused = false;
+    try {
+        step(design, reference, DesignParameter::bore, 20);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    require(refused, "A bore 50 % over the design must be refused");
+    require(!designOf(twoStrokePropellerEngineParameters<double>()).bankAngle_rad,
+            "A single cylinder has no vee angle");
+}
+
+// The engine shell must hide every part drawn only in X-ray mode, wherever the crank stands.
+void engineShellEnclosesTheMovingParts() {
+    const auto check = [](auto engine, double spinnerStart_m, const char* name) {
+        const auto layout = engine.getEngineLayout();
+        const std::string label = name;
+        require(!layout->shell.empty() && !shellContains(layout->shell, std::array<double, 3>{0, 0, 3.0}),
+                std::string(label + ": the engine needs a shell, and only round the engine").c_str());
+        std::string missing;
+        int misses = 0;
+        const auto inside = [&](std::array<double, 3> p, const char* part) {
+            // A generator's housing encloses its drive shaft like the shell does.
+            const bool inDevice = std::any_of(layout->electricDevices.begin(), layout->electricDevices.end(), [&](const auto& d) {
+                return std::abs(p[0] - d.centre_m[0]) <= d.halfSize_m[0] + 1e-4 && std::abs(p[1] - d.centre_m[1]) <= d.halfSize_m[1] + 1e-4
+                       && std::abs(p[2] - d.centre_m[2]) <= d.halfSize_m[2] + 1e-4;
+            });
+            if (p[0] > spinnerStart_m || inDevice || shellContains(layout->shell, p, 1e-4)) {
+                return;
+            }
+            if (++misses <= 12) {
+                missing += std::string(" ") + part + "(" + std::to_string(p[0]) + "," + std::to_string(p[1]) + ","
+                           + std::to_string(p[2]) + ")";
+            }
+        };
+        const auto around = [&](std::array<double, 3> centre, double radius, const char* part, bool alongX = true,
+                                std::array<double, 3> axis = {1, 0, 0}) {
+            for (int k = 0; k < 8; ++k) {
+                const double a = 2 * std::numbers::pi * k / 8;
+                std::array<double, 3> p = centre;
+                if (alongX) {
+                    p[1] += radius * std::sin(a);
+                    p[2] += radius * std::cos(a);
+                } else {
+                    // Across a cylinder axis (0, ay, az): along x and along the outward direction.
+                    p[0] += radius * std::sin(a);
+                    p[1] += radius * std::cos(a) * axis[2];
+                    p[2] -= radius * std::cos(a) * axis[1];
+                }
+                inside(p, part);
+            }
+        };
+        for (const auto& c : layout->cylinders) {
+            const double bore = c.bore_m;
+            const auto axis = c.axis();
+            for (int step = 0; step < 12; ++step) {
+                const double theta = 2 * std::numbers::pi * step / 12;
+                const auto pin = c.crankPin(theta);
+                around(pin, 0.27 * bore, "big end");
+                for (const double side : {-1.0, 1.0}) {
+                    around({pin[0] + side * 0.2 * bore, pin[1], pin[2]}, 0.23 * bore, "crank pin");
+                }
+                const double angle = std::atan2(pin[1], pin[2]);
+                const double r = c.crankRadius_m();
+                for (const double across : {-0.48 * bore, 0.48 * bore}) {
+                    inside({pin[0], -0.93 * r * std::sin(angle) + across * std::cos(angle),
+                            -0.93 * r * std::cos(angle) - across * std::sin(angle)}, "counterweight");
+                }
+                const double wrist = c.pistonPinDistance_m(theta);
+                const auto wristPoint = c.point(wrist);
+                inside({pin[0], 0.5 * (pin[1] + wristPoint[1]), 0.5 * (pin[2] + wristPoint[2])}, "rod");
+                around(c.point(wrist + c.crownHeight_m()), 0.49 * bore, "piston crown", false, axis);
+                around(c.point(wrist + c.crownHeight_m() - c.skirtLength_m()), 0.49 * bore, "piston skirt", false, axis);
+            }
+            around(c.point(c.headDistance_m()), 0.503 * bore, "liner top", false, axis);
+        }
+        for (const auto& shaft : layout->shafts) {
+            const double reach = shaft.role == ShaftRole::camshaft ? 2.2 * shaft.radius_m : shaft.radius_m;
+            if (shaft.role == ShaftRole::camshaft) {
+                for (int k = 0; k <= 4; ++k) {
+                    const double t = k / 4.0;
+                    std::array<double, 3> p;
+                    for (int j = 0; j < 3; ++j) {
+                        p[j] = shaft.from_m[j] + t * (shaft.to_m[j] - shaft.from_m[j]);
+                    }
+                    around(p, reach, "camshaft");
+                }
+            } else {
+                for (int k = 0; k <= 4; ++k) {
+                    const double t = k / 4.0;
+                    around({shaft.from_m[0] + t * (shaft.to_m[0] - shaft.from_m[0]), shaft.from_m[1], shaft.from_m[2]},
+                           reach, "shaft");
+                }
+            }
+        }
+        for (const auto& bearing : layout->bearings) {
+            for (const double side : {-0.5, 0.5}) {
+                around({bearing.centre_m[0] + side * bearing.length_m, bearing.centre_m[1], bearing.centre_m[2]},
+                       1.18 * bearing.radius_m, "bearing");
+            }
+        }
+        if (const auto& gear = layout->reductionGear) {
+            for (const double side : {-0.5, 0.5}) {
+                around({gear->x_m + side * gear->width_m, 0, 0}, 1.12 * gear->ringRadius_m, "reduction gear");
+            }
+        }
+        for (const auto& gear : layout->gears) {
+            const double tip = gear.radius_m * (1 + 2.0 / gear.teeth);
+            for (const double side : {-0.5, 0.5}) {
+                around({gear.centre_m[0] + side * gear.width_m, gear.centre_m[1], gear.centre_m[2]}, tip, "timing gear");
+            }
+        }
+        if (const auto& starter = layout->starter) {            const auto& c = starter->flywheelCentre_m;
+            for (const double side : {-0.5, 0.5}) {
+                around({c[0] + side * starter->flywheelWidth_m, c[1], c[2]}, starter->flywheelRadius_m, "starter flywheel");
+            }
+            around(starter->jaw_m, 0.01, "starter jaw");
+        }
+        for (const auto& route : layout->pipes) {
+            if (!isGasPipe(route.role) || route.exterior) {
+                continue;
+            }
+            for (std::size_t i = 0; i < route.path_m.size(); ++i) {
+                around(route.path_m[i], 0.5 * route.diameterAt_m(i), "inner gas pipe");
+            }
+        }
+        require(misses == 0, std::string(label + ": " + std::to_string(misses) + " points outside the shell:" + missing).c_str());
+    };
+    // The spinner covers the propeller shaft's end: its backplate is 0.28 x (diameter / 2.1) scene units ahead.
+    const auto spinner = [](double hubX_m, double diameter_m) { return hubX_m - 0.28 * diameter_m / 2.1 / test_stand::unitsPerMeter; };
+    check(createV8AircraftEngine<double>({.throttle = 0.1}), spinner(test_stand::layout(EngineSceneModel::v8).propellerHubX_m, 2.1), "V8");
+    check(createV12AircraftEngine<double>(), spinner(test_stand::layout(EngineSceneModel::v12).propellerHubX_m, 3.3), "V12");
+    check(createTwoStrokeEngine<double>(twoStrokePropellerEngineParameters<double>()),
+          spinner(test_stand::layout(EngineSceneModel::singleTwoStroke).propellerHubX_m, 0.56), "two-stroke");
+}
+
+// The drawn valve train follows the physics: every valve lifts as its ValveConnection does through the whole
+// cycle, and the timing gears mesh from the crankshaft up to each camshaft at its speed ratio, behind the bores.
+void valveTrainAndTimingGearsFollowTheCrank() {
+    const auto check = [](auto engine, const char* name) {
+        const std::string label = name;
+        const auto fail = [&](const char* what) { return std::string(label + ": " + what); };
+        bool opened = false;
+        for (int step = 0; step < 4'000; ++step) {
+            engine.getCrankshaft()->setSpeed_rad_s(400);
+            engine.evolveState(1e-5);
+            if (step % 250 != 0) {
+                continue;
+            }
+            const auto state = engine.getEngineSceneState({0, 0}, {0, 0});
+            const auto& valves = state.layout->valves;
+            require(!valves.empty() && state.valveLift_m.size() == valves.size(), fail("every valve must be laid out").c_str());
+            for (std::size_t v = 0; v < valves.size(); ++v) {
+                near(valves[v].lift_m(state.crankCycleAngle_rad), state.valveLift_m[v], 1e-9,
+                     fail("a drawn valve must lift as the physics has it").c_str());
+                opened = opened || state.valveLift_m[v] > 0.5 * valves[v].maxLift_m;
+            }
+        }
+        require(opened, fail("the valves must open during the run").c_str());
+        const auto layout = engine.getEngineLayout();
+        for (std::size_t c = 0; c < layout->cylinders.size(); ++c) {
+            const auto count = [&](bool exhaust) {
+                return std::count_if(layout->valves.begin(), layout->valves.end(),
+                                     [&](const auto& v) { return v.cylinder == c && v.exhaust == exhaust; });
+            };
+            require(count(false) >= 1 && count(true) >= 1, fail("every cylinder needs an intake and an exhaust valve").c_str());
+        }
+        const auto& gears = layout->gears;
+        require(gears.size() >= 5 && gears[0].speedRatio == 1 && std::hypot(gears[0].centre_m[1], gears[0].centre_m[2]) < 1e-12,
+                fail("the timing train starts at a crank gear on the crankshaft").c_str());
+        std::size_t cams = 0;
+        for (const auto& shaft : layout->shafts) {
+            if (shaft.role != ShaftRole::camshaft) {
+                continue;
+            }
+            ++cams;
+            const auto drive = std::find_if(gears.begin(), gears.end(), [&](const auto& g) {
+                return std::abs(g.centre_m[1] - shaft.from_m[1]) < 1e-9 && std::abs(g.centre_m[2] - shaft.from_m[2]) < 1e-9;
+            });
+            require(drive != gears.end(), fail("every camshaft needs its gear").c_str());
+            near(drive->speedRatio, shaft.speedRatio, 1e-12, fail("the cam gear turns the camshaft at its ratio").c_str());
+            require(std::min(shaft.from_m[0], shaft.to_m[0]) <= drive->centre_m[0] - 0.5 * drive->width_m,
+                    fail("the camshaft must reach through its gear").c_str());
+        }
+        require(gears.size() == 1 + 4 * cams, fail("three idlers and a cam gear per camshaft").c_str());
+        for (std::size_t chain = 0; chain < cams; ++chain) {
+            const auto* previous = &gears[0];
+            for (std::size_t k = 0; k < 4; ++k) {
+                const auto& gear = gears[1 + 4 * chain + k];
+                near(std::hypot(gear.centre_m[1] - previous->centre_m[1], gear.centre_m[2] - previous->centre_m[2]),
+                     gear.radius_m + previous->radius_m, 1e-9, fail("meshing gears touch at their pitch circles").c_str());
+                near(gear.speedRatio, -previous->speedRatio * previous->radius_m / gear.radius_m, 1e-9,
+                     fail("each mesh reverses the turn at the radius ratio").c_str());
+                previous = &gear;
+            }
+        }
+        for (const auto& gear : gears) {
+            for (const auto& c : layout->cylinders) {
+                require(gear.centre_m[0] + 0.5 * gear.width_m < c.axialPosition_m - 0.5 * c.bore_m,
+                        fail("the timing gears stand behind the bores").c_str());
+            }
+        }
+    };
+    check(createV8AircraftEngine<double>({.throttle = 0.1}), "V8");
+    check(createV12AircraftEngine<double>(), "V12");
+}
+
+int main() {    const std::array tests = {
         phaseChangeConservesEnergy, heatExchangeAndMixing, combustionConservesMassAndEnergy,
         vaporAndGasBothBurn, ignitionDependsOnOctanePressureAndTemperature,
         noUncommandedCombustion, timestepConsistencyAndFloat, invalidInputsAndNoOps,
@@ -2656,12 +3326,14 @@ int main() {
         pipeWallExchangesHeatWithGasAndSurroundings, v12AircraftEngineFiresInMerlinOrder,
         v8AircraftEngineFiresInOrder, engineWorkThreadRunsInRealTimeAndStopsSafely,
         throttleAndMixtureControlTheV8Intake, injectedLiquidFuelJoinsTheCharge, starterCranksOnlyAtCrankingSpeed, inertiaStarterWindsUpAndCranks,
+        electricalSystemPowersTheStarterAndCharges,
         oilAndCoolantCarryTheFrictionHeat,
         cfdActuatorDiscDrivesMomentumTheorySlipstream, cfdOpenBoundariesDrawInStillAir, cfdWingSwitchesInAndOutOfTheSlipstream, cfdObstacleGroupMovesTheFlowObstacle, bladeElementPropellerCouplesWithCFD, propellerThrustPullsTheEngineBlockForward, cfdThreadFollowsTheEngineTime,
         engineerSkirtAndHairBlowInTheSlipstream, characterRestPoseSkinsToTheBindPose,
         avatarOwnSkirtIsBlownGentlyByTheWind, airflowSampleOnABodyReadsTheAirAroundIt,
         characterIdlesOnTheGroundAndBracesInTheWind, characterOwnClothIsBlownGentlyByTheWind, characterGarmentsRuffleWithoutClipping,
-        vrm0AvatarLoadsIntoTheVrm1Frame};
+        vrm0AvatarLoadsIntoTheVrm1Frame, engineLayoutMatchesTheCrankPhysics, engineShellEnclosesTheMovingParts, fluidCircuitsArePlumbedSoundly, blockMassFollowsTheLayout, shellGrowsRoundTheInterior, engineEditorPicksAndAdjustsParts,
+        cfdEngineBodyAndRadiatorsComeFromTheLayout, valveTrainAndTimingGearsFollowTheCrank};
     for (std::size_t testIndex = 0; testIndex < tests.size(); ++testIndex) {
         try {
             tests[testIndex]();

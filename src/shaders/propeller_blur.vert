@@ -1,8 +1,10 @@
 #version 450
-// One motion-blur sub-frame of the propeller: its angle-zero mesh, turned and placed by that moment's transform.
+// One motion-blur sub-frame of the moving parts (the propeller, or the engine's insides in X-ray mode): each
+// vertex's part at rest, moved and placed by that part's transform at the sub-frame's moment.
 layout(location = 0) in vec3 position;
 layout(location = 1) in vec3 normal;
 layout(location = 2) in vec4 material;
+layout(location = 3) in uint part;
 layout(push_constant) uniform Shot {
     mat4 viewProjection;
     vec4 eye;
@@ -12,6 +14,7 @@ layout(push_constant) uniform Shot {
     float halfWidth;
     float jitter;
     uint seed;
+    uint partCount;     // moments hold partCount transforms per sub-frame
 } shot;
 struct Moment {
     mat4 model;
@@ -28,12 +31,13 @@ layout(location = 2) flat out vec4 surfaceColor;
 layout(location = 3) flat out float time;
 
 void main() {
-    mat4 model = moments[shot.index].model;
+    uint moment = shot.index * shot.partCount + part;
+    mat4 model = moments[moment].model;
     vec4 world = model * vec4(position, 1.0);
     vec4 clip = shot.viewProjection * world;
     gl_Position = vec4(clip.x, -clip.y, (clip.z + clip.w) * 0.5, clip.w);
     worldPosition = world.xyz;
     worldNormal = mat3(model) * normal;
     surfaceColor = material;
-    time = moments[shot.index].time.x;
+    time = moments[moment].time.x;
 }

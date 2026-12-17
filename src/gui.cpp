@@ -635,7 +635,7 @@ namespace {
         Rectangle nameplate;                   // engine name plate with the engine selector arrows
         Rectangle previousEngineButton;
         Rectangle nextEngineButton;
-        std::array<Rectangle, 4> dialogButtons;   // second header row: camera, smoke, avatar and obstacle dialogs
+        std::array<Rectangle, 6> dialogButtons;   // second header row: camera, smoke, avatar, obstacle, electrics, editor
         Rectangle audioBufferPlate;            // audio buffer size selector after the dialog buttons
         Rectangle audioBufferUpButton;
         Rectangle audioBufferDownButton;
@@ -706,7 +706,7 @@ namespace {
         layout.nextEngineButton = {layout.nameplate.x + layout.nameplate.width - 34, plateMiddle - 8, 18, 16};
         const float rowY = layout.nameplate.y + rowHeight + 4;
         const float rowMiddle = rowY + rowHeight / 2;
-        constexpr float dialogButtonWidth = 80;
+        constexpr float dialogButtonWidth = 70;
         for (std::size_t button = 0; button < layout.dialogButtons.size(); ++button) {
             layout.dialogButtons[button] = {layout.nameplate.x + float(button) * (dialogButtonWidth + 6), rowY + 2,
                                             dialogButtonWidth, rowHeight - 4};
@@ -896,10 +896,12 @@ namespace {
     constexpr float dialogSliderLeft = 122;            // from the dialog's left edge
     constexpr float dialogValueWidth = 86;             // right of the slider slot
 
-    constexpr std::array<const char*, 4> dialogTitles{"CAMERA", "SMOKE RAKE", "ENGINEER", "FLOW OBSTACLE"};
+    constexpr std::array<const char*, 6> dialogTitles{"CAMERA", "SMOKE RAKE", "ENGINEER", "FLOW OBSTACLE",
+                                                      "ELECTRICAL SYSTEM", "ENGINE EDITOR"};
 
     struct DialogControl {
-        enum class Kind { slider, toggle, button, cycle };
+        // A readout only shows its text: amber when its value is not 0, dim below 0.
+        enum class Kind { slider, toggle, button, cycle, readout };
         Kind kind;
         const char* label;
         std::string text;                              // value, lamp state, button caption or the cycled choice
@@ -927,8 +929,85 @@ namespace {
         return {DialogKind::slider, label, format("%+.2f M", value_m), value_m, range[0], range[1], {}};
     }
 
+    std::vector<DialogControl> electricsControls(const std::optional<ElectricsReading>& electrics) {
+        std::vector<DialogControl> controls;
+        const auto readout = [&](const char* label, std::string text, float state = 0) {
+            controls.push_back({DialogKind::readout, label, std::move(text), state, 0, 1, {}});
+        };
+        const auto toggle = [&](const char* label, bool on, bool EngineControlInput::* flag) {
+            controls.push_back({DialogKind::toggle, label, on ? "ON" : "OFF", on ? 1.0f : 0.0f, 0, 1,
+                                [flag](Settings&, EngineControlInput& input, float) { input.*flag = true; }});
+        };
+        if (!electrics) {
+            readout("", "NO ELECTRICAL SYSTEM", -1);
+            return controls;
+        }
+        const auto& e = *electrics;
+        toggle("BATTERY MASTER", e.batteryMaster, &EngineControlInput::toggleBatteryMaster);
+        toggle("GROUND POWER", e.groundPower, &EngineControlInput::toggleGroundPower);
+        if (e.hasGenerator) {
+            toggle("GEN FIELD", e.generatorField, &EngineControlInput::toggleGeneratorField);
+        }
+        // Amber when the bus sags 15 % below its nominal voltage
+        readout("BUS", format("%.1f V  (%.0f V NOM)", e.busVoltage_V, e.nominalVoltage_V),
+                e.busVoltage_V < 0.85f * e.nominalVoltage_V ? 1.0f : 0.0f);
+        const float batteryCurrent = std::abs(e.batteryCurrent_A) < 0.05f ? 0.0f : e.batteryCurrent_A;
+        readout("BATTERY",
+                format("%.0f %%  %s %.1f A", e.batteryCharge * 100,
+                       batteryCurrent > 0 ? "DISCHG" : batteryCurrent < 0 ? "CHARGE" : "IDLE", std::abs(batteryCurrent)),
+                e.batteryCharge < 0.3f ? 1.0f : 0.0f);
+        if (e.hasGenerator) {
+            readout("GENERATOR",
+                    format("%.0f RPM  %.1f A  %s", e.generatorRPM, e.generatorCurrent_A,
+                           e.currentLimited ? "LIMIT" : e.generatorOnline ? "ONLINE" : "CUT-OUT"),
+                    e.currentLimited ? 1.0f : e.generatorOnline ? 0.0f : -1.0f);
+        }
+        for (const auto& device : e.devices) {
+            readout(device.name.c_str(),
+                    device.energised ? format("%.1f V  %+.1f A", device.voltage_V, device.current_A) : "DEAD",
+                    device.energised ? 0.0f : -1.0f);
+        }
+        return controls;
+    }
+
+    // The labels point into the reading, which must outlive the controls.
+    std::vector<DialogControl> editorControls(const std::optional<EditorReading>& editor) {
+        std::vector<DialogControl> controls;
+        if (!editor) {
+            controls.push_back({DialogKind::readout, "", "OPENING THE EDITOR", -1, 0, 1, {}});
+            return controls;
+        }
+        controls.push_back({DialogKind::readout, "", editor->title, 1, 0, 1, {}});
+        for (std::size_t i = 0; i < editor->rows.size(); ++i) {
+            const auto& row = editor->rows[i];
+            const auto step = [i](Settings&, EngineControlInput& input, float value) {
+                input.editorStep = std::pair{i, value < 0 ? -1 : 1};
+            };
+            switch (row.kind) {
+            case EditorRow::Kind::readout:
+                controls.push_back({DialogKind::readout, row.label.c_str(), row.value, float(row.state), 0, 1, {}});
+                break;
+            case EditorRow::Kind::stepper:
+                controls.push_back({DialogKind::cycle, row.label.c_str(), row.value, 0, 0, 1, step});
+                break;
+            case EditorRow::Kind::button:
+                controls.push_back({DialogKind::button, row.label.c_str(), row.value, 0, 0, 1, step});
+                break;
+            }
+        }
+        return controls;
+    }
+
     std::vector<DialogControl> dialogControls(std::size_t dialog, const Settings& settings,
-                                              const view_settings::Ranges& ranges, const std::string& avatarName) {
+                                              const view_settings::Ranges& ranges, const std::string& avatarName,
+                                              const std::optional<ElectricsReading>& electrics,
+                                              const std::optional<EditorReading>& editor) {
+        if (dialog == 4) {
+            return electricsControls(electrics);
+        }
+        if (dialog == 5) {
+            return editorControls(editor);
+        }
         std::vector<DialogControl> controls;
         const auto toggle = [&](const char* label, bool on, auto set) {
             controls.push_back({DialogKind::toggle, label, on ? "ON" : "OFF", on ? 1.0f : 0.0f, 0, 1,
@@ -959,6 +1038,7 @@ namespace {
                     camera.definition * 100, 0, 100, {}},
                    [](Settings& s, float value) { s.camera.definition = value / 100; });
             button("", "DEFAULTS", [](Settings& s) { s.camera = {}; });
+            toggle("X-RAY", settings.xray, [](Settings& s) { s.xray = !s.xray; });
             break;
         }
         case 1: {
@@ -975,6 +1055,10 @@ namespace {
             slider({DialogKind::slider, "DIFFUSION", format("%.0f %%", smoke.diffusion * 100), smoke.diffusion * 100,
                     0, 100, {}},
                    [](Settings& s, float value) { s.smoke.diffusion = value / 100; });
+            slider({DialogKind::slider, "NOZZLE GAP",
+                    std::abs(smoke.spacing - 1) < 0.005f ? "NORMAL" : format("%.0f %%", smoke.spacing * 100),
+                    smoke.spacing * 100, view_settings::minSmokeSpacing * 100, view_settings::maxSmokeSpacing * 100, {}},
+                   [](Settings& s, float value) { s.smoke.spacing = value / 100; });
             break;
         }
         case 2: {
@@ -1050,6 +1134,9 @@ namespace {
     // Where a control answers the mouse: the slider's slot, the lamp with its state, the button, or the whole
     // choice of a cycle (its left half steps back, its right half forward).
     Rectangle dialogHitArea(const Rectangle& row, const DialogControl& control) {
+        if (control.kind == DialogKind::readout) {
+            return {};
+        }
         if (control.kind == DialogKind::slider) {
             const Rectangle slot = dialogSliderSlot(row);
             return {slot.x - 8, row.y, slot.width + 16, row.height};
@@ -1182,6 +1269,13 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
                 }
             }
         }
+    }
+    // The 3D view is in editor mode exactly while the editor dialog is open.
+    if (dialogsShown && dialogs[std::size_t(Dialog::editor)].open != shownSettings->editor) {
+        auto settings = input.viewSettings.value_or(*shownSettings);
+        settings.editor = dialogs[std::size_t(Dialog::editor)].open;
+        input.viewSettings = settings;
+        shownSettings = settings;
     }
     const Vector2 mouse = dialogsTookMouse ? Vector2{-1e6f, -1e6f} : GetMousePosition();
     const bool mouseDown = !dialogsTookMouse && IsMouseButtonDown(MOUSE_BUTTON_LEFT);
@@ -1356,8 +1450,11 @@ void GUI::draw(const EngineDashboardData& data) {
         shownSettings = data.viewSettings;
         shownRanges = data.viewRanges;
         shownAvatarName = data.avatarName;
+        shownElectrics = data.electrics;
+        shownEditor = data.editor;
         if (shownSettings) {
-            constexpr std::array<const char*, dialogCount> captions{"CAMERA", "SMOKE", "AVATAR", "OBSTACLE"};
+            constexpr std::array<const char*, dialogCount> captions{"CAMERA", "SMOKE", "AVATAR", "OBSTACLE",
+                                                                    "ELECTRIC", "EDITOR"};
             for (std::size_t dialog = 0; dialog < dialogCount; ++dialog) {
                 drawDialogButton(layout.dialogButtons[dialog], captions[dialog], dialogs[dialog].open,
                                  isPressedOver(layout.dialogButtons[dialog]));
@@ -1649,7 +1746,9 @@ bool GUI::readDialogInput(EngineControlInput& input) {
     }
     if (activeControl >= 0) {
         const auto& state = dialogs[std::size_t(activeDialog)];
-        const auto controls = dialogControls(std::size_t(activeDialog), settings, shownRanges, shownAvatarName);
+        const auto controls =
+            dialogControls(std::size_t(activeDialog), settings, shownRanges, shownAvatarName, shownElectrics,
+                           shownEditor);
         if (state.open && std::size_t(activeControl) < controls.size()) {
             const auto& control = controls[std::size_t(activeControl)];
             const Rectangle row = dialogRow(dialogArea(state.x, state.y, controls.size()), std::size_t(activeControl));
@@ -1663,7 +1762,8 @@ bool GUI::readDialogInput(EngineControlInput& input) {
     for (auto it = dialogOrder.rbegin(); it != dialogOrder.rend(); ++it) {
         const std::size_t dialog = std::size_t(*it);
         const auto& state = dialogs[dialog];
-        const auto controls = dialogControls(dialog, settings, shownRanges, shownAvatarName);
+        const auto controls =
+            dialogControls(dialog, settings, shownRanges, shownAvatarName, shownElectrics, shownEditor);
         const Rectangle area = dialogArea(state.x, state.y, controls.size());
         if (!state.open || !CheckCollisionPointRec(mouse, area)) {
             continue;
@@ -1733,7 +1833,8 @@ void GUI::drawDialogs(const EngineDashboardData& data) {
             continue;
         }
         const bool topmost = dialog == dialogOrder.back();
-        const auto controls = dialogControls(index, *data.viewSettings, data.viewRanges, data.avatarName);
+        const auto controls =
+            dialogControls(index, *data.viewSettings, data.viewRanges, data.avatarName, data.electrics, data.editor);
         const Rectangle area = dialogArea(state.x, state.y, controls.size());
         DrawRectangleRec({area.x + 6, area.y + 8, area.width, area.height}, Fade(BLACK, 0.35f));
         drawPlate(area);
@@ -1797,6 +1898,17 @@ void GUI::drawDialogs(const EngineDashboardData& data) {
             case DialogKind::button:
                 drawDialogButton(hit, item.text.c_str(), false, pressed);
                 break;
+            case DialogKind::readout: {
+                const Color color = item.value > 0 ? lampAmber : item.value < 0 ? dimCream : cream;
+                if (item.label[0] != 0) {
+                    drawTextFitted10(item.text, row.x + row.width - 16, rowMiddle - 5,
+                                     row.width - dialogSliderLeft - 16, color, Align::right);
+                } else {
+                    drawTextFitted10(item.text, row.x + row.width / 2, rowMiddle - 5, row.width - 32, color,
+                                     Align::center);
+                }
+                break;
+            }
             case DialogKind::cycle: {
                 const Rectangle previous{hit.x, rowMiddle - 8, 18, 16};
                 const Rectangle next{hit.x + hit.width - 18, rowMiddle - 8, 18, 16};

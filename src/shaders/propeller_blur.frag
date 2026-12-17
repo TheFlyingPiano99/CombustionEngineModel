@@ -15,6 +15,7 @@ layout(push_constant) uniform Shot {
     float halfWidth;
     float jitter;
     uint seed;
+    uint partCount;
 } shot;
 layout(set = 0, binding = 1) uniform sampler2D sceneDepth;
 layout(location = 0) out vec4 pixel;

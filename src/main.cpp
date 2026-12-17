@@ -20,6 +20,7 @@
 #include "combustion_engine.hpp"
 #include "CFD_simulation.hpp"
 #include "engine_audio_synthesis.hpp"
+#include "engine_editor_panel.hpp"
 #include "gui.hpp"
 #include "test_stand.hpp"
 #ifdef ENGINE_VULKAN_VIEW
@@ -59,7 +60,8 @@ namespace {
         const char* name;
         EngineSceneModel model;
         float propellerDiameter_m;
-        Engine (*create)();
+        Engine (*create)(const engine_editor::Design<float>&);   // built to a design (see design)
+        engine_editor::Design<float> (*design)();                // the factory's design
         std::array<std::size_t, 2> exhaustPipes;      // the two-stroke lists its single exhaust twice
         std::array<std::size_t, 2> tailpipes;
         std::size_t intake;
@@ -72,15 +74,22 @@ namespace {
     // The throttle starts cracked open, as for a real start; mixture is about stoichiometric.
     const std::array<EngineProfile, 3> engineProfiles{{
         {"V8 AIRCRAFT ENGINE", EngineSceneModel::v8, V8AircraftEngineParameters<float>{}.propeller.diameter_m,
-         [] { return createV8AircraftEngine<float>({.throttle = 0.1f}); },
+         [](const engine_editor::Design<float>& design) {
+             V8AircraftEngineParameters<float> parameters{.throttle = 0.1f};
+             engine_editor::applyDesign(parameters, design);
+             return createV8AircraftEngine<float>(parameters);
+         },
+         [] { return engine_editor::designOf(V8AircraftEngineParameters<float>{}); },
          {V8Pipe::exhaustBankA, V8Pipe::exhaustBankB}, {V8Connection::tailpipeBankA, V8Connection::tailpipeBankB},
          V8Pipe::intake, V8Connection::throttle, V8Pipe::cylinder(0), V8Pipe::cylinderCount, {}},
         {"V12 AIRCRAFT ENGINE", EngineSceneModel::v12, V12AircraftEngineParameters<float>{}.propeller.diameter_m,
-         [] {
+         [](const engine_editor::Design<float>& design) {
              V12AircraftEngineParameters<float> parameters;
              parameters.throttle = 0.1f;
+             engine_editor::applyDesign(parameters, design);
              return createV12AircraftEngine<float>(parameters);
          },
+         [] { return engine_editor::designOf(V12AircraftEngineParameters<float>{}); },
          {V12Pipe::exhaustBankA, V12Pipe::exhaustBankB}, {V12Connection::tailpipeBankA, V12Connection::tailpipeBankB},
          V12Pipe::intake, V12Connection::throttle, V12Pipe::cylinder(0), V12Pipe::cylinderCount,
          {.tachometerMaximum_rpm = 4500, .tachometerStep_rpm = 500, .tachometerGreenFrom_rpm = 1800,
@@ -89,11 +98,13 @@ namespace {
           .fuelFlowMaximum_kg_h = 250, .fuelFlowStep_kg_h = 50}},
         {"50 CC TWO-STROKE", EngineSceneModel::singleTwoStroke,
          twoStrokePropellerEngineParameters<float>().propeller->diameter_m,
-         [] {
+         [](const engine_editor::Design<float>& design) {
              auto parameters = twoStrokePropellerEngineParameters<float>();
              parameters.throttle = 0.1f;
+             engine_editor::applyDesign(parameters, design);
              return createTwoStrokeEngine<float>(parameters);
          },
+         [] { return engine_editor::designOf(twoStrokePropellerEngineParameters<float>()); },
          {TwoStrokePipe::exhaust, TwoStrokePipe::exhaust}, {TwoStrokeConnection::tailpipe, TwoStrokeConnection::tailpipe},
          TwoStrokePipe::intake, TwoStrokeConnection::throttle, TwoStrokePipe::cylinder, 1,
          {.tachometerMaximum_rpm = 8000, .tachometerStep_rpm = 1000, .tachometerGreenFrom_rpm = 3000,
@@ -112,11 +123,18 @@ namespace {
         engine.startPressureRecording(exhaust, samplePeriod_s);
     }
 
-    Engine createEngine(const EngineProfile& profile, CFD_simulation& airflow, double samplePeriod_s) {
-        auto engine = profile.create();
-        engine.setPropellerAirflowCoupling(airflow.getCoupling());
+    /*
+        The engine built to the editor's design with its layout changes, recording its exhaust for the sound.
+        createAirflow couples its propeller to the air. Changes that no longer fit are dropped and reported.
+    */
+    Engine createEngine(const EngineProfile& profile, engine_editor::Panel& editor, double samplePeriod_s,
+                        std::string* status = nullptr) {
+        auto [engine, dropped] = editor.build<Engine>(profile.create);
+        if (dropped > 0 && status) {
+            *status = std::format("{} layout change(s) no longer fit and were dropped", dropped);
+        }
         startExhaustRecording(engine, profile, samplePeriod_s);
-        return engine;
+        return std::move(engine);
     }
 
     // Runs the engine in real time, stepping one audio sample period (stretched while the CPU is too busy).
@@ -125,11 +143,16 @@ namespace {
         engine.startWorkThread(step_s, workCatchUp_s, std::max(1.0f, workMaxStretchedStep_s / step_s));
     }
 
-    // The test stand's air for an engine: its propeller, its stand and the engineer standing beside it.
-    std::unique_ptr<CFD_simulation> createAirflow(const EngineProfile& profile) {
-        return std::make_unique<CFD_simulation>(test_stand::airflowSettings(
+    /*
+        The test stand's air for an engine: its propeller, its stand, the engineer standing beside it and the
+        engine's own shell and radiators. Couples the engine's propeller to it.
+    */
+    std::unique_ptr<CFD_simulation> createAirflow(const EngineProfile& profile, Engine& engine) {
+        auto airflow = std::make_unique<CFD_simulation>(test_stand::airflowSettings(
             profile.model, profile.propellerDiameter_m,
-            test_stand::makeEngineer(profile.model, profile.propellerDiameter_m)));
+            test_stand::makeEngineer(profile.model, profile.propellerDiameter_m), *engine.getEngineLayout()));
+        engine.setPropellerAirflowCoupling(airflow->getCoupling());
+        return airflow;
     }
 
     float meanExhaustTemperature_K(const Engine& engine, const std::array<std::size_t, 2>& pipes) {
@@ -335,6 +358,18 @@ namespace {
         return {};
     }
 
+    const char* electricDeviceName(ElectricDeviceRole role) {
+        switch (role) {
+        case ElectricDeviceRole::battery: return "BATTERY";
+        case ElectricDeviceRole::groundPower: return "GROUND PWR";
+        case ElectricDeviceRole::generator: return "GENERATOR";
+        case ElectricDeviceRole::bus: return "BUS BAR";
+        case ElectricDeviceRole::starterMotor: return "STARTER MTR";
+        case ElectricDeviceRole::instruments: return "INSTRUMENTS";
+        }
+        return "DEVICE";
+    }
+
     void applyControls(Engine& engine, const EngineControlInput& input, int& starterSwitch) {
         if (input.throttlePosition) {
             engine.setThrottle(*input.throttlePosition);
@@ -374,6 +409,17 @@ namespace {
         }
         if (input.toggleClutch) {
             engine.setClutchEngaged(!engine.isClutchEngaged());
+        }
+        if (const auto electrics = engine.getElectricalStatus()) {
+            if (input.toggleBatteryMaster) {
+                engine.setBatteryMaster(!electrics->batteryMaster);
+            }
+            if (input.toggleGroundPower) {
+                engine.setGroundPower(!electrics->groundPower);
+            }
+            if (input.toggleGeneratorField) {
+                engine.setGeneratorField(!electrics->generatorField);
+            }
         }
         // Shifting while the clutch is engaged re-locks the shafts at the new ratio, conserving angular momentum.
         if (input.gearRatioChange != 0) {
@@ -542,10 +588,11 @@ int main(int argc, char** argv) {
         const EngineProfile* profile = &engineProfiles[engineIndex];
         // The airflow runs on its own thread, following the engine's simulated time; a reset engine restarts
         // it from still air.
-        auto airflow = createAirflow(*profile);
         AudioRateGovernor audioRate;
         double samplePeriod_s = 1 / audioSampleRates_Hz[audioRate.getLevel()];
-        auto engine = createEngine(*profile, *airflow, samplePeriod_s);
+        engine_editor::Panel editor(profile->design());
+        auto engine = createEngine(*profile, editor, samplePeriod_s);
+        auto airflow = createAirflow(*profile, engine);
         airflow->start();
         GUI gui;
         ExhaustAudioPump audio;
@@ -604,7 +651,27 @@ int main(int argc, char** argv) {
             previousFrame = now;
             const auto input = gui.readInput(engine.getMagnetoCount());
 
-            if (input.reset || input.engineChange != 0) {
+            // The editor dialog's arrows: a layout change goes into the running engine, a design change rebuilds it.
+            bool rebuild = false;
+            std::optional<engine_editor::LayoutEdit> layoutEdit;
+            if (input.editorStep) {
+                const auto [row, step] = *input.editorStep;
+                const auto action = editor.action(row);
+                try {
+                    if (const auto* adjustment = std::get_if<engine_editor::Adjustment>(&action)) {
+                        layoutEdit = editor.edit(*adjustment, step);
+                    } else if (const auto* parameter = std::get_if<engine_editor::DesignParameter>(&action)) {
+                        editor.stepDesign(*parameter, step);
+                        rebuild = true;
+                    } else if (std::holds_alternative<engine_editor::Panel::ResetDesign>(action)) {
+                        editor.resetDesign();
+                        rebuild = true;
+                    }
+                } catch (const std::exception& error) {
+                    status = error.what();
+                }
+            }
+            if (input.reset || input.engineChange != 0 || rebuild) {
                 audio.stop();
                 stopEngine(engine);
                 if (input.engineChange != 0) {
@@ -612,16 +679,24 @@ int main(int argc, char** argv) {
                     const auto count = std::ptrdiff_t(engineProfiles.size());
                     engineIndex = std::size_t(((std::ptrdiff_t(engineIndex) + input.engineChange) % count + count) % count);
                     profile = &engineProfiles[engineIndex];
+                    editor.reset(profile->design());
                     airflow->stop();
-                    auto freshAirflow = createAirflow(*profile);
-                    engine = createEngine(*profile, *freshAirflow, samplePeriod_s);
-                    airflow = std::move(freshAirflow);
+                    status = std::string(profile->name) + " on the test stand";
+                    engine = createEngine(*profile, editor, samplePeriod_s, &status);
+                    airflow = createAirflow(*profile, engine);
                     airflow->start();
                     gui.clearHistory();
-                    status = std::string(profile->name) + " on the test stand";
+                } else if (rebuild) {
+                    // A new design changes the shell and radiators the air flows round.
+                    airflow->stop();
+                    status = "Engine rebuilt to the new design";
+                    engine = createEngine(*profile, editor, samplePeriod_s, &status);
+                    airflow = createAirflow(*profile, engine);
+                    airflow->start();
                 } else {
-                    engine = createEngine(*profile, *airflow, samplePeriod_s);
                     status = "Engine reset";
+                    engine = createEngine(*profile, editor, samplePeriod_s, &status);
+                    engine.setPropellerAirflowCoupling(airflow->getCoupling());
                 }
                 startEngine(engine, samplePeriod_s);
                 audio.start(engine, profile->exhaustPipes, samplePeriod_s);
@@ -634,7 +709,38 @@ int main(int argc, char** argv) {
                 carburettorFlow_kg_s = fuelFlow_kg_s = 0;
                 data.manifoldPressure_kPa = data.exhaustTemperature_K = std::numeric_limits<float>::quiet_NaN();
             }
+            if (layoutEdit) {
+                // Moved, resized or re-gauged in the running engine; the air is rebuilt round its new shell.
+                audio.stop();
+                const bool running = !paused && !failed;
+                if (running) {
+                    if (auto error = stopEngine(engine); !error.empty()) {
+                        status = std::move(error);
+                        failed = true;
+                    }
+                }
+                try {
+                    auto layout = *engine.getEngineLayout();
+                    engine_editor::apply(layout, *layoutEdit);
+                    engine.setLayout(layout);
+                    editor.record(*layoutEdit);
+                    airflow->stop();
+                    airflow = createAirflow(*profile, engine);
+                    airflow->start();
+                    status = std::format("Layout changed ({} change(s) to the design)", editor.getEdits().size());
+                } catch (const std::exception& error) {
+                    status = error.what();
+                }
+                if (running && !failed) {
+                    startEngine(engine, samplePeriod_s);
+                }
+                audio.start(engine, profile->exhaustPipes, samplePeriod_s);
+                audioRate.settle();
+            }
 #ifdef ENGINE_VULKAN_VIEW
+            if (engineView && (layoutEdit || rebuild || input.reset || input.engineChange != 0)) {
+                engineView->setSelection(editor.relocate(*engine.getEngineLayout()));
+            }
             if (input.avatarChange != 0 && engineView) {
                 const auto avatars = findAvatars(executableDirectory, avatarOptions.avatar);
                 if (avatars.empty()) {
@@ -822,6 +928,27 @@ int main(int argc, char** argv) {
                     .meshed = starter->phase == InertiaStarterPhase::meshed,
                     .slipping = starter->slipPower_W > 1};
             }
+            data.electrics.reset();
+            if (const auto electrics = engine.getElectricalStatus()) {
+                const auto parameters = engine.getElectricalParameters();
+                ElectricsReading reading{.nominalVoltage_V = parameters.nominalVoltage_V,
+                                         .busVoltage_V = electrics->busVoltage_V,
+                                         .batteryCharge = electrics->batteryCharge,
+                                         .batteryCurrent_A = electrics->batteryCurrent_A,
+                                         .generatorRPM = electrics->generatorSpeed_rpm,
+                                         .generatorCurrent_A = electrics->generatorCurrent_A,
+                                         .generatorOnline = electrics->generatorOnline,
+                                         .currentLimited = electrics->currentLimited,
+                                         .batteryMaster = electrics->batteryMaster,
+                                         .groundPower = electrics->groundPower,
+                                         .generatorField = electrics->generatorField};
+                for (const auto& device : electrics->devices) {
+                    reading.hasGenerator = reading.hasGenerator || device.role == ElectricDeviceRole::generator;
+                    reading.devices.push_back({electricDeviceName(device.role), device.voltage_V, device.current_A,
+                                               device.energised});
+                }
+                data.electrics = std::move(reading);
+            }
             data.clutchEngaged = engine.isClutchEngaged();
             data.gearRatio = engine.getTransmissionGearRatio();
             data.propellerPitch.reset();
@@ -848,6 +975,14 @@ int main(int argc, char** argv) {
                 }
                 data.viewSettings = engineView->getSettings();
                 data.viewRanges = engineView->getRanges();
+            }
+            data.editor.reset();
+            if (engineView) {
+                editor.follow(*engine.getEngineLayout(), engineView->getSelection());
+                if (data.viewSettings->editor) {
+                    const auto scene = engine.getEngineSceneState(profile->exhaustPipes, profile->tailpipes);
+                    data.editor = editor.read(engine, &scene);
+                }
             }
             data.avatarName = !engineView ? std::string{}
                               : engineView->getAvatarName().empty()

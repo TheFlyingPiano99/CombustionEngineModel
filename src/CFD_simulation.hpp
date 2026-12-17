@@ -182,11 +182,11 @@ public:
     };
 
     struct Obstacle {
-        enum class Shape { box, capsule, wing, orientedBox };
+        enum class Shape { box, capsule, wing, orientedBox, cylinder };
         Shape shape = Shape::box;
         Vec3 a{};                     // box: centre; capsule: one end of the axis; wing: leading edge at one end
-        Vec3 b{};                     // box: half extents; capsule: other end; wing: leading edge at the other end
-        float radius_m = 0;           // capsule
+        Vec3 b{};                     // box: half extents; capsule, cylinder: other end; wing: leading edge at the other end
+        float radius_m = 0;           // capsule; cylinder: the radius at a
         bool partOfEngineBlock = false;
         // Wing: the chord lies in the plane of forward and the up direction (forward x span), the leading edge
         // facing forward into the flow; a positive incidence raises the leading edge.
@@ -201,9 +201,28 @@ public:
         // (unit, square to each other); a is its centre and b its half extents along them.
         Vec3 forward{1, 0, 0};
         Vec3 side{0, 1, 0};
+        float radiusB_m = 0;          // cylinder: the radius at b (a frustum with flat ends)
+        // Growth all round in cells; negative: half a cell for wings and oriented boxes, none for the rest.
+        float margin_cells = -1;
 
         // Wings and oriented boxes grow by margin_m all round, so a part thinner than a cell still blocks the flow.
         bool contains(const Vec3& p, float margin_m = 0) const {
+            if (shape == Shape::cylinder) {
+                const Vec3 axis{b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+                const float length = std::sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
+                if (!(length > 0)) {
+                    return false;
+                }
+                const Vec3 r{p[0] - a[0], p[1] - a[1], p[2] - a[2]};
+                const float along = (r[0] * axis[0] + r[1] * axis[1] + r[2] * axis[2]) / length;
+                if (along < -margin_m || along > length + margin_m) {
+                    return false;
+                }
+                const float t = std::clamp(along / length, 0.0f, 1.0f);
+                const float r2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2] - along * along;
+                const float reach = radius_m + (radiusB_m - radius_m) * t + margin_m;
+                return r2 <= reach * reach;
+            }
             if (shape == Shape::orientedBox) {
                 const Vec3 r{p[0] - a[0], p[1] - a[1], p[2] - a[2]};
                 const Vec3 up{forward[1] * side[2] - forward[2] * side[1], forward[2] * side[0] - forward[0] * side[2],
@@ -267,6 +286,14 @@ public:
         bool groundAtDomainFloor = true;
         Vec3 blockCentre_m{};         // reference point of the block torque
         std::vector<Obstacle> obstacles;
+        // Radiator cores the air passes through, losing lossCoefficient dynamic pressures of the through-flow
+        // speed across the core; their drag goes on the block like the pressure on its walls.
+        struct Radiator {
+            Vec3 centre_m{};
+            Vec3 half_m{};            // x: half the core depth along the flow
+            float lossCoefficient = 4;
+        };
+        std::vector<Radiator> radiators;
         float vorticityConfinement_per_s = 2.0f;
         float maxCourant = 4.0f;      // semi-Lagrangian advection stays stable beyond 1
         float maxStep_s = 1.0f / 30;
@@ -450,7 +477,9 @@ private:
                         }
                         const bool thin = obstacle.shape == Obstacle::Shape::wing
                                           || obstacle.shape == Obstacle::Shape::orientedBox;
-                        if (obstacle.contains(centre, thin ? 0.5f * dx : 0.0f)) {
+                        const float margin = obstacle.margin_cells >= 0 ? obstacle.margin_cells
+                                                                        : thin ? 0.5f : 0.0f;
+                        if (obstacle.contains(centre, margin * dx)) {
                             auto& flag = solid[cell(i, j, k)];
                             flag = std::max<std::uint8_t>(flag, obstacle.partOfEngineBlock ? 2 : 1);
                         }
@@ -458,6 +487,92 @@ private:
                 }
             }
         });
+        collectRadiatorFaces();
+    }
+
+    /*
+        The faces inside each radiator core, at least one layer of u faces deep however thin the core. Its cells
+        stay open to the air whatever obstacle overlaps them.
+    */
+    void collectRadiatorFaces() {
+        radiatorFaces.clear();
+        for (const auto& radiator : s.radiators) {
+            RadiatorFaces faces;
+            faces.depth_m = std::max(2 * radiator.half_m[0], dx);
+            faces.lossCoefficient = radiator.lossCoefficient;
+            const float reachX = std::max(radiator.half_m[0], 0.5f * dx);
+            const auto inside = [&](float x, float y, float z) {
+                return std::abs(x - radiator.centre_m[0]) <= reachX
+                       && std::abs(y - radiator.centre_m[1]) <= radiator.half_m[1]
+                       && std::abs(z - radiator.centre_m[2]) <= radiator.half_m[2];
+            };
+            for (int k = 0; k <= nz; ++k) {
+                for (int j = 0; j <= ny; ++j) {
+                    for (int i = 0; i <= nx; ++i) {
+                        const float x = origin[0] + float(i) * dx, y = origin[1] + float(j) * dx;
+                        const float z = origin[2] + float(k) * dx;
+                        const float xc = x + 0.5f * dx, yc = y + 0.5f * dx, zc = z + 0.5f * dx;
+                        if (i < nx && j < ny && k < nz && inside(xc, yc, zc)) {
+                            solid[cell(i, j, k)] = 0;
+                        }
+                        if (j < ny && k < nz && inside(x, yc, zc)) {
+                            faces.u.push_back(uIndex(i, j, k));
+                            faces.uPosition.push_back({x, yc, zc});
+                        }
+                        if (i < nx && k < nz && inside(xc, y, zc)) {
+                            faces.v.push_back(vIndex(i, j, k));
+                        }
+                        if (i < nx && j < ny && inside(xc, yc, z)) {
+                            faces.w.push_back(wIndex(i, j, k));
+                        }
+                    }
+                }
+            }
+            radiatorFaces.push_back(std::move(faces));
+        }
+    }
+
+    /*
+        The pressure loss of the radiator cores, implicit so it stays stable at any step: K dynamic pressures
+        over the core depth D slow the air through it as du/dt = -K u |u| / (2 D). The fins also straighten the
+        flow, damping the cross components harder. The momentum the air loses pushes on the block.
+    */
+    void applyRadiatorLoss(float dt) {
+        radiatorForce = {};
+        radiatorTorque = {};
+        const float cellMass = s.airDensity_kg_m3 * dx * dx * dx;
+        for (const auto& faces : radiatorFaces) {
+            const float gain = dt * faces.lossCoefficient / (2 * faces.depth_m);
+            for (std::size_t n = 0; n < faces.u.size(); ++n) {
+                float& value = u[faces.u[n]];
+                const float before = value;
+                value /= 1 + gain * std::abs(value);
+                const float force = cellMass * (before - value) / dt;
+                const Vec3& p = faces.uPosition[n];
+                radiatorForce[0] += force;
+                radiatorTorque[1] += (p[2] - s.blockCentre_m[2]) * force;
+                radiatorTorque[2] -= (p[1] - s.blockCentre_m[1]) * force;
+            }
+            for (const auto index : faces.v) {
+                v[index] /= 1 + 4 * gain * (std::abs(v[index]) + 1);
+            }
+            for (const auto index : faces.w) {
+                w[index] /= 1 + 4 * gain * (std::abs(w[index]) + 1);
+            }
+        }
+    }
+
+    // Mean air speed through the radiator cores (m/s), or -1 without radiators.
+    float radiatorAirSpeed() const {
+        double sum = 0;
+        std::size_t count = 0;
+        for (const auto& faces : radiatorFaces) {
+            for (const auto index : faces.u) {
+                sum += u[index];
+            }
+            count += faces.u.size();
+        }
+        return count > 0 ? float(std::abs(sum) / double(count)) : -1.0f;
     }
 
     // Trilinear sample of a staggered component on its lattice of sx * sy * sz nodes, in node coordinates.
@@ -913,6 +1028,11 @@ private:
                 }
             }
         }
+        for (int axis = 0; axis < 3; ++axis) {
+            flow.blockForce_N[axis] += radiatorForce[axis];
+            flow.blockTorque_Nm[axis] += radiatorTorque[axis];
+        }
+        flow.radiatorAirSpeed_m_s = radiatorAirSpeed();
         if (count > 0 && loads.time_s >= 0) {
             coupling->publishFlow(flow);
         }
@@ -967,6 +1087,7 @@ private:
         addDiscForces(loads);
         addBodyForces();
         applyAccelerations(dt);
+        applyRadiatorLoss(dt);
         enforceWalls();
         project(dt);
         if (!std::isfinite(maxFaceSpeed())) {
@@ -1037,6 +1158,15 @@ private:
     std::vector<Vec3> vorticity;
     std::vector<float> vorticityMagnitude;
     float previousStep_s = 0;
+
+    struct RadiatorFaces {
+        std::vector<std::size_t> u, v, w;
+        std::vector<Vec3> uPosition;
+        float depth_m = 0;
+        float lossCoefficient = 0;
+    };
+    std::vector<RadiatorFaces> radiatorFaces;
+    Vec3 radiatorForce{}, radiatorTorque{};
 
     std::vector<float> discRadii;
     float discHubX_m = 0;

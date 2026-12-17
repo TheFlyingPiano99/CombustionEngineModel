@@ -55,6 +55,9 @@ public:
     T getPistonArea_m2() const { return pistonArea_m2; }
     T getPistonForce_N() const { return pistonForce_N; }
     T getPistonMass_kg() const { return pistonMass_kg; }
+    // The cylinder's identification number, as stamped on the block (1 up; unique within an engine).
+    unsigned getNumber() const { return number; }
+    void setNumber(unsigned value) { number = value; }
     PipeComponent<T>& getCombustionChamber() { return *combustionChamber; }
     const PipeComponent<T>& getCombustionChamber() const { return *combustionChamber; }
     T getChamberVolume_m3(T drop) const { return clearanceVolume_m3 + pistonArea_m2 * cylinderHeight_m * drop; }
@@ -108,4 +111,5 @@ private:
     T normalizedPistonDrop = T(0);
     T pistonForce_N = T(0);
     T pistonMass_kg = T(0);
+    unsigned number = 0;
 };

@@ -15,6 +15,7 @@ layout(push_constant) uniform Blend {
     float halfWidth;    // half the base of each row's tent window
     float jitter;       // range of each pixel's random shift of its window, as a fraction of the span
     uint seed;          // new every frame, so the dither averages out over time instead of standing still
+    uint overlay;       // 0: copy the static scene; 1: blend one moving layer's sum over what is drawn
 } blend;
 layout(location = 0) out vec4 pixel;
 
@@ -32,7 +33,7 @@ float hash(uvec3 v) {
 void main() {
     ivec2 p = ivec2(gl_FragCoord.xy);
     vec3 background = texelFetch(scene, p, 0).rgb;
-    if (blend.count < 2u) {
+    if (blend.overlay == 0u || blend.count < 2u) {
         pixel = vec4(background, 1.0);
         return;
     }
@@ -48,9 +49,9 @@ void main() {
         total += max(0.0, 1.0 - abs(time - centre) / halfWidth);
     }
     vec4 blades = texelFetch(propeller, p, 0);
-    if (total <= 0.0) {
-        pixel = vec4(background, 1.0);
-        return;
+    if (total <= 0.0 || blades.a <= 0.0) {
+        discard;
     }
-    pixel = vec4((blades.rgb + max(total - blades.a, 0.0) * background) / max(total, blades.a), 1.0);
+    // Blended as alpha over what is drawn: (blades.rgb + max(total - blades.a, 0) * behind) / max(total, blades.a).
+    pixel = vec4(blades.rgb / blades.a, min(blades.a / total, 1.0));
 }

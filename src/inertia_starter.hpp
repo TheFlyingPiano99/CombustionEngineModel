@@ -64,6 +64,7 @@ struct InertiaStarterStatus {
     T loadFraction = T(0);                    // clutch torque over the kinetic slip torque
     T slipSpeed_rad_s = T(0);                 // jaw speed over crankshaft speed while the clutch slips
     T slipPower_W = T(0);                     // heat generated in the clutch plates
+    T flywheelAngle_rad = T(0);               // 0..2 pi, for drawing the turning flywheel
 };
 
 template<class T>
@@ -128,13 +129,16 @@ public:
         T flywheelTorque_Nm = -clutchTorque_Nm / G - parameters.flywheelDrag_Nms * flywheelSpeed_rad_s;
         if (phase == InertiaStarterPhase::winding) {
             const T noLoad_rad_s = rpmToRad(parameters.motorNoLoadSpeed_rpm);
+            // A DC motor's torque line moves with its supply: T = T_stall * (V / V_nominal - w / w_noLoad).
             flywheelTorque_Nm += parameters.motorStallTorque_Nm
-                                 * std::clamp(T(1) - flywheelSpeed_rad_s / noLoad_rad_s, T(0), T(1));
+                                 * std::clamp(motorSupply - flywheelSpeed_rad_s / noLoad_rad_s, T(0), T(1.5));
         }
         // Coulomb friction stops the flywheel but never turns it backwards.
         const T frictionChange_rad_s = parameters.flywheelFriction_Nm / Jf * timeStep_s;
         T speed_rad_s = flywheelSpeed_rad_s + flywheelTorque_Nm / Jf * timeStep_s;
         speed_rad_s = speed_rad_s > frictionChange_rad_s ? speed_rad_s - frictionChange_rad_s : T(0);
+        flywheelAngle_rad = std::fmod(flywheelAngle_rad + T(0.5) * (flywheelSpeed_rad_s + speed_rad_s) * timeStep_s,
+                                      T(2) * std::numbers::pi_v<T>);
         flywheelSpeed_rad_s = speed_rad_s;
         return clutchTorque_Nm;
     }
@@ -142,6 +146,10 @@ public:
     InertiaStarterPhase getPhase() const { return phase; }
     T getFlywheelSpeed_rad_s() const { return flywheelSpeed_rad_s; }
     T getClutchTorque_Nm() const { return clutchTorque_Nm; }
+
+    // The winding motor's supply voltage over its nominal one (1 without an electrical system).
+    void setMotorSupply(T fractionOfNominal) { motorSupply = std::max(T(0), fractionOfNominal); }
+    T getMotorSupply() const { return motorSupply; }
 
     InertiaStarterStatus<T> getStatus() const {
         return {.phase = phase,
@@ -152,7 +160,8 @@ public:
                 .loadFraction = parameters.clutchSlipTorque_Nm > T(0)
                     ? clutchTorque_Nm / parameters.clutchSlipTorque_Nm : T(0),
                 .slipSpeed_rad_s = slipSpeed_rad_s,
-                .slipPower_W = clutchTorque_Nm * slipSpeed_rad_s};
+                .slipPower_W = clutchTorque_Nm * slipSpeed_rad_s,
+                .flywheelAngle_rad = flywheelAngle_rad};
     }
 
 private:
@@ -161,8 +170,10 @@ private:
     InertiaStarterParameters<T> parameters;
     InertiaStarterPhase phase = InertiaStarterPhase::idle;
     T flywheelSpeed_rad_s = T(0);
+    T flywheelAngle_rad = T(0);
     T meshTime_s = T(0);
     T engagement = T(0);
     T clutchTorque_Nm = T(0);
     T slipSpeed_rad_s = T(0);
+    T motorSupply = T(1);
 };

@@ -31,6 +31,10 @@
 #include "inertia_starter.hpp"
 #include "lubrication.hpp"
 #include "coolant_system.hpp"
+#include "electrical_system.hpp"
+#include "fluid_circuit.hpp"
+#include "layout_mass.hpp"
+#include "layout_design.hpp"
 #include "constants.hpp"
 
 /*
@@ -171,6 +175,15 @@ public:
         state.propellerAngle_rad = driveshaft->getAngle_rad();
         state.propellerSpeed_rad_s = driveshaft->getSpeed_rad_s();
         state.crankshaftAngle_rad = crankshaft ? crankshaft->getAngle_rad() : T(0);
+        state.crankshaftSpeed_rad_s = crankshaft ? crankshaft->getSpeed_rad_s() : T(0);
+        state.crankCycleAngle_rad = state.crankshaftAngle_rad;
+        if (!valveConnections.empty()) {
+            // The crank angle wraps every turn; a valve's cycle angle runs over its whole cycle.
+            const auto& valve = *valveConnections.front();
+            const T period = valve.getCycleLength_rad();
+            T angle = std::fmod(valve.getCycleAngle_rad() - valve.getCrankshaftAngleOffset_rad(), period);
+            state.crankCycleAngle_rad = angle < T(0) ? angle + period : angle;
+        }
         if (const auto* propeller = driveshaft->getPropeller()) {
             const auto& parameters = propeller->getParameters();
             state.propellerDiameter_m = parameters.diameter_m;
@@ -185,7 +198,141 @@ public:
                                    pipe.getComposition().exhaustGasFraction,
                                    transferredMass_kg.at(outlets[bank]), pipe.getTotalFuelBurned_kg()};
         }
+        state.layout = layoutUnlocked();
+        state.exhaustPipes = exhaustPipes;
+        const auto gasIn = [](const PipeComponent<T>& pipe) {
+            const auto& composition = pipe.getComposition();
+            return typename EngineSceneState<T>::Gas{
+                composition.liquidFuelFraction + composition.vaporisedFuelFraction + composition.gasFuelFraction,
+                composition.exhaustGasFraction, pipe.getTemperature_Kelvin(), pipe.getWallTemperature_Kelvin(),
+                composition.flameIgnited};
+        };
+        for (const auto& link : crankshaftConnections) {
+            const auto& cylinder = link->getCylinder();
+            state.pistonDrop.push_back(cylinder.getNormalizedPistonDrop());
+            state.cylinderGas.push_back(gasIn(cylinder.getCombustionChamber()));
+        }
+        for (const auto& route : state.layout->pipes) {
+            state.pipeGas.push_back(route.pipeId && *route.pipeId < pipeComponents.size()
+                                        ? gasIn(pipeComponents[*route.pipeId])
+                                        : typename EngineSceneState<T>::Gas{});
+        }
+        for (const std::size_t source : layoutValveSources) {
+            state.valveLift_m.push_back(valveConnections[source]->getLift_m());
+        }
+        if (lubrication) {
+            const auto oil = lubrication->getState();
+            state.lubrication = {oil.oilTemperature_K, oil.oilPressure_kPa, oil.oilFlow_m3_s};
+        }
+        if (coolant) {
+            const auto water = coolant->getState();
+            state.coolant = {water.temperature_K, water.radiatorFlow_m3_s, water.thermostatOpening, water.boiling};
+        }
+        if (inertiaStarter) {
+            const auto status = inertiaStarter->getStatus();
+            state.starter = {status.flywheelAngle_rad, status.flywheelSpeed_rpm * std::numbers::pi_v<T> / T(30),
+                             status.engagement, status.phase == InertiaStarterPhase::meshed,
+                             status.phase == InertiaStarterPhase::winding};
+        }
+        if (electrics) {
+            const auto status = electrics->getStatus();
+            typename EngineSceneState<T>::Electrics drawn;
+            for (const auto& device : status.devices) {
+                drawn.deviceVoltage_V.push_back(device.voltage_V);
+                drawn.deviceEnergised.push_back(device.energised);
+            }
+            drawn.wireCurrent_A = status.wireCurrents_A;
+            drawn.nominalVoltage_V = electrics->getParameters().nominalVoltage_V;
+            drawn.generatorOnline = status.generatorOnline;
+            state.electrics = std::move(drawn);
+        }
         return state;
+    }
+
+    /*
+        The engine's 3D arrangement (see EngineLayout). The cylinders come from the piston links that drive the
+        physics; everything else is what the factory placed with setLayout.
+    */
+    std::shared_ptr<const EngineLayout<T>> getEngineLayout() const {
+        const auto lock = lockState();
+        return layoutUnlocked();
+    }
+
+    /*
+        Places the pipes, shafts, bearings, vessels, gears, starter and shell; its cylinders and valves are ignored. The shell
+        goes to the engine block and the radiator vessels to the coolant system (fixing its radiator face area),
+        so add those first.
+    */
+    void setLayout(EngineLayout<T> layout) {
+        const auto lock = lockStopped("setLayout");
+        for (const auto& route : layout.pipes) {
+            if (route.pipeId && *route.pipeId >= pipeComponents.size()) {
+                throw std::out_of_range("A pipe route's gas volume does not exist");
+            }
+            if (route.path_m.size() < 2) {
+                throw std::invalid_argument("A pipe route needs at least two points");
+            }
+        }
+        // The engine's own cylinders, and a shell grown to enclose whatever the interior now needs.
+        layout.cylinders = layoutUnlocked()->cylinders;
+        if (engineBlock && !layout.shell.empty()) {
+            layout_design::encloseInterior(layout);
+        }
+        // The oil and coolant must be plumbed soundly; only the radiators and the oil cooler the fluid flows
+        // through cool it.
+        const auto oilCircuit = fluid_circuit::analyse(layout, fluid_circuit::Circuit::oil);
+        const auto coolantCircuit = fluid_circuit::analyse(layout, fluid_circuit::Circuit::coolant);
+        fluid_circuit::require(oilCircuit);
+        fluid_circuit::require(coolantCircuit);
+        // The block weighs what is placed on it.
+        MassProperties<T> mass;
+        if (engineBlock && !layout.shell.empty()) {
+            mass = layout_mass::of(layout);
+        }
+        std::vector<VesselLayout<T>> radiators;
+        std::vector<VesselLayout<T>> kept;
+        bool oilCooled = false;
+        for (std::size_t i = 0; i < layout.vessels.size(); ++i) {
+            const auto& vessel = layout.vessels[i];
+            oilCooled = oilCooled || (vessel.role == VesselRole::oilCooler && oilCircuit.flowsThrough(i));
+            if (vessel.role == VesselRole::radiator && coolantCircuit.flowsThrough(i)) {
+                radiators.push_back(vessel);
+            } else {
+                kept.push_back(vessel);
+            }
+        }
+        layout.vessels = std::move(kept);
+        if (!layout.shell.empty() && !engineBlock) {
+            throw std::logic_error("An engine shell needs an engine block");
+        }
+        if (!radiators.empty() && !coolant) {
+            throw std::logic_error("Radiators need a coolant system");
+        }
+        if (engineBlock) {
+            engineBlock->setShell(std::move(layout.shell));
+        }
+        if (coolant) {
+            coolant->setRadiators(std::move(radiators));
+        }
+        if (!layout.electricDevices.empty() && !electrics) {
+            throw std::logic_error("Electric devices need an electrical system");
+        }
+        if (lubrication && !oilCircuit.empty()) {
+            lubrication->setCoolerConnected(oilCooled);
+        }
+        if (mass.mass_kg > T(0)) {
+            engineBlock->setMassProperties(mass.mass_kg, mass.momentOfInertia_kgm2, mass.centre_m);
+        }
+        if (electrics) {
+            electrics->setLayout(std::move(layout.electricDevices), std::move(layout.wires));
+        }
+        layout.electricDevices.clear();
+        layout.wires.clear();
+        layout.shell.clear();
+        layout.cylinders.clear();
+        layout.valves.clear();
+        layoutParts = std::move(layout);
+        layoutCache.reset();
     }
 
     // References into the engine: only while the work thread is stopped.
@@ -294,7 +441,37 @@ public:
         crankshaftConnections.push_back(std::make_unique<CrankshaftConnection<T>>(
             cylinder, *crankshaft, crankShaftAngleOffset_rad, normalizedConnetingRodLength,
             bankAngle_rad, axialPosition_m));
+        // Numbered in the order linked unless set otherwise (setCylinderNumbers).
+        if (cylinder.getNumber() == 0) {
+            unsigned number = 1;
+            while (std::any_of(crankshaftConnections.begin(), crankshaftConnections.end(),
+                               [&](const auto& link) { return link->getCylinder().getNumber() == number; })) {
+                ++number;
+            }
+            cylinder.setNumber(number);
+        }
+        layoutCache.reset();
         return *crankshaftConnections.back();
+    }
+
+    /*
+        Renumbers the cylinders as stamped on the block, in the order their pistons were linked (e.g. a V8's
+        bank A as 1/3/5/7 and bank B as 2/4/6/8). The numbers must be unique and start from 1.
+    */
+    void setCylinderNumbers(const std::vector<unsigned>& numbers) {
+        const auto lock = lockStopped("setCylinderNumbers");
+        if (numbers.size() != crankshaftConnections.size()) {
+            throw std::invalid_argument("Give every linked cylinder a number");
+        }
+        for (std::size_t i = 0; i < numbers.size(); ++i) {
+            if (numbers[i] == 0 || std::count(numbers.begin(), numbers.end(), numbers[i]) != 1) {
+                throw std::invalid_argument("Cylinder numbers must be unique and start from 1");
+            }
+        }
+        for (std::size_t i = 0; i < numbers.size(); ++i) {
+            crankshaftConnections[i]->getCylinder().setNumber(numbers[i]);
+        }
+        layoutCache.reset();
     }
 
     // Drives an existing gas connection with a cam-actuated valve; timing angles are in crankshaft radians.
@@ -312,6 +489,7 @@ public:
         valve->setGasConnection(&connection);
         crankshaft->addValveConnection(valve.get());
         valveConnections.push_back(std::move(valve));
+        layoutCache.reset();
         return *valveConnections.back();
     }
 
@@ -552,6 +730,48 @@ public:
         return inertiaStarter->getParameters();
     }
 
+    // The DC electrical system (see ElectricalSystem); setLayout places and wires its devices.
+    void addElectricalSystem(const ElectricalParameters<T>& parameters) {
+        const auto lock = lockStopped("addElectricalSystem");
+        electrics.emplace(parameters);
+        layoutCache.reset();
+    }
+
+    bool hasElectricalSystem() const {
+        const auto lock = lockState();
+        return electrics.has_value();
+    }
+
+    std::optional<ElectricalStatus<T>> getElectricalStatus() const {
+        const auto lock = lockState();
+        return electrics ? std::optional(electrics->getStatus()) : std::nullopt;
+    }
+
+    ElectricalParameters<T> getElectricalParameters() const {
+        const auto lock = lockState();
+        return requireElectrics().getParameters();
+    }
+
+    void setBatteryMaster(bool on) {
+        const auto lock = lockState();
+        requireElectrics().setBatteryMaster(on);
+    }
+
+    void setGroundPower(bool connected) {
+        const auto lock = lockState();
+        requireElectrics().setGroundPower(connected);
+    }
+
+    void setGeneratorField(bool on) {
+        const auto lock = lockState();
+        requireElectrics().setGeneratorField(on);
+    }
+
+    void setBatteryCharge(T fraction) {
+        const auto lock = lockState();
+        requireElectrics().setBatteryCharge(fraction);
+    }
+
     // Adds the driveshaft behind a transmission; the clutch starts disengaged so the engine can be started.
     Driveshaft<T>& addDriveshaft(T momentOfInertia_kgm2, T frictionCoefficient_Nms = T(0), T gearRatio = T(1)) {
         const auto lock = lockStopped("addDriveshaft");
@@ -625,6 +845,32 @@ public:
     std::optional<CoolantState<T>> getCoolantState() const {
         const auto lock = lockState();
         return coolant ? std::optional(coolant->getState()) : std::nullopt;
+    }
+
+    // How the current layout's oil or coolant is plumbed (indices refer to getEngineLayout()).
+    fluid_circuit::Report getFluidCircuit(fluid_circuit::Circuit circuit) const {
+        return fluid_circuit::analyse(*getEngineLayout(), circuit);
+    }
+
+    // The face area of the radiators the coolant flows through (0 without a coolant system).
+    T getRadiatorFaceArea_m2() const {
+        const auto lock = lockState();
+        return coolant ? coolant->getRadiatorFaceArea_m2() : T(0);
+    }
+
+    bool isOilCoolerConnected() const {
+        const auto lock = lockState();
+        return lubrication && lubrication->isCoolerConnected();
+    }
+
+    // What the engine block moves with (see layout_mass); empty without a block.
+    std::optional<MassProperties<T>> getBlockMassProperties() const {
+        const auto lock = lockState();
+        if (!engineBlock) {
+            return std::nullopt;
+        }
+        return MassProperties<T>{engineBlock->getMass_kg(), engineBlock->getCentreOfMass_m(),
+                                 engineBlock->getMomentOfInertia_kgm2()};
     }
 
     // Soaks the oil, the lubricated parts, the coolant and the cylinder jacket walls at one temperature,
@@ -1225,8 +1471,105 @@ public:
         }
     }
 
+    /*
+        The generator's load brakes the crankshaft (its stator reacts on the block through the crankshaft's own
+        reaction); the bus voltage at the winding motor sets the inertia starter's torque line.
+    */
+    void stepElectricsUnlocked(T timeStep_s) {
+        const bool winding = inertiaStarter && inertiaStarter->getPhase() == InertiaStarterPhase::winding;
+        if (inertiaStarter) {
+            const auto& starterParameters = inertiaStarter->getParameters();
+            electrics->setStarterMotor(starterParameters.motorStallTorque_Nm, starterParameters.motorNoLoadSpeed_rpm);
+        }
+        const T torque_Nm = electrics->step(timeStep_s, crankshaft->getSpeed_rad_s(), winding,
+                                            inertiaStarter ? inertiaStarter->getFlywheelSpeed_rad_s() : T(0));
+        if (torque_Nm != T(0)) {
+            crankshaft->applyTorque_Nm(torque_Nm);
+        }
+        if (inertiaStarter && electrics->hasStarterMotor()) {
+            inertiaStarter->setMotorSupply(electrics->starterSupplyFraction());
+        }
+    }
+
     T starterTorqueUnlocked() const {
         return starterEngaged && crankshaft ? starter.torque_Nm(crankshaft->getSpeed_rad_s()) : T(0);
+    }
+
+    std::shared_ptr<const EngineLayout<T>> layoutUnlocked() const {
+        if (!layoutCache) {
+            auto layout = std::make_shared<EngineLayout<T>>(layoutParts);
+            if (engineBlock) {
+                layout->shell = engineBlock->getShell();
+            }
+            if (coolant) {
+                const auto& radiators = coolant->getRadiators();
+                layout->vessels.insert(layout->vessels.end(), radiators.begin(), radiators.end());
+            }
+            if (electrics) {
+                layout->electricDevices = electrics->getDevices();
+                layout->wires = electrics->getWires();
+            }
+            for (const auto& link : crankshaftConnections) {
+                const auto& cylinder = link->getCylinder();
+                CylinderLayout<T> placed;
+                for (std::size_t id = 0; id < pipeComponents.size(); ++id) {
+                    if (&pipeComponents[id] == &cylinder.getCombustionChamber()) {
+                        placed.chamberPipe = id;
+                    }
+                }
+                const T area_m2 = cylinder.getPistonArea_m2();
+                placed.axialPosition_m = link->getAxialPosition_m();
+                placed.bankAngle_rad = link->getBankAngle_rad();
+                placed.bore_m = std::sqrt(T(4) * area_m2 / std::numbers::pi_v<T>);
+                placed.stroke_m = cylinder.getCylinderHeight_m();
+                placed.rodLength_m = link->getNormalizedConnetingRodLength() * placed.stroke_m;
+                placed.crankOffset_rad = link->getCrankShaftAngleOffset_rad();
+                placed.clearanceHeight_m = cylinder.getChamberVolume_m3(T(0)) / area_m2;
+                placed.number = cylinder.getNumber();
+                layout->cylinders.push_back(placed);
+            }
+            const auto pipeIdOf = [&](const PipeComponent<T>* pipe) -> std::optional<std::size_t> {
+                for (std::size_t id = 0; id < pipeComponents.size(); ++id) {
+                    if (&pipeComponents[id] == pipe) {
+                        return id;
+                    }
+                }
+                return std::nullopt;
+            };
+            layoutValveSources.clear();
+            for (std::size_t source = 0; source < valveConnections.size(); ++source) {
+                const auto& valve = valveConnections[source];
+                const auto* connection = valve->getGasConnection();
+                if (!connection) {
+                    continue;
+                }
+                const auto first = pipeIdOf(&connection->getFirstComponent());
+                const auto second = pipeIdOf(&connection->getSecondComponent());
+                for (std::size_t c = 0; c < layout->cylinders.size(); ++c) {
+                    const auto chamber = layout->cylinders[c].chamberPipe;
+                    if (first != chamber && second != chamber) {
+                        continue;
+                    }
+                    const auto other = first == chamber ? second : first;
+                    ValveLayout<T> placed;
+                    placed.cylinder = c;
+                    placed.exhaust = std::any_of(layout->pipes.begin(), layout->pipes.end(), [&](const auto& route) {
+                        return route.role == PipeRole::exhaust && route.pipeId && route.pipeId == other;
+                    });
+                    placed.diameter_m = valve->getValveDiameter_m();
+                    placed.maxLift_m = valve->getMaxLift_m();
+                    placed.opening_rad = valve->getOpeningAngle_rad();
+                    placed.duration_rad = valve->getOpenDuration_rad();
+                    placed.crankOffset_rad = valve->getCrankshaftAngleOffset_rad();
+                    placed.camToCrankRatio = valve->getCamToCrankRatio();
+                    layout->valves.push_back(placed);
+                    layoutValveSources.push_back(source);
+                    break;
+                }
+            }
+            layoutCache = std::move(layout);
+        }
+        return layoutCache;
     }
 
     Propeller<T>& requirePropeller() {
@@ -1250,6 +1593,9 @@ public:
         }
         if (const T starterTorque_Nm = starterTorqueUnlocked(); starterTorque_Nm != T(0)) {
             crankshaft->applyTorque_Nm(starterTorque_Nm);
+        }
+        if (electrics && crankshaft) {
+            stepElectricsUnlocked(timeStep_s);
         }
         if (inertiaStarter && crankshaft) {
             stepInertiaStarterUnlocked(timeStep_s);
@@ -1305,6 +1651,20 @@ public:
         }
     }
 
+    ElectricalSystem<T>& requireElectrics() {
+        if (!electrics) {
+            throw std::logic_error("The engine has no electrical system");
+        }
+        return *electrics;
+    }
+
+    const ElectricalSystem<T>& requireElectrics() const {
+        if (!electrics) {
+            throw std::logic_error("The engine has no electrical system");
+        }
+        return *electrics;
+    }
+
     Transmission<T>& requireTransmission() const {
         if (!transmission) {
             throw std::logic_error("The engine has no transmission");
@@ -1349,6 +1709,10 @@ public:
     StarterMotorParameters<T> starter;
     bool starterEngaged = false;
     std::optional<InertiaStarter<T>> inertiaStarter;
+    std::optional<ElectricalSystem<T>> electrics;
+    EngineLayout<T> layoutParts;               // without the cylinders, which come from crankshaftConnections
+    mutable std::shared_ptr<const EngineLayout<T>> layoutCache;
+    mutable std::vector<std::size_t> layoutValveSources;   // per layout valve, its index in valveConnections
     // Long runs need more resolution than a float simulation time provides.
     double simulatedTime_s = 0;
     double skippedRealTime_s = 0;
@@ -1426,7 +1790,11 @@ struct TwoStrokeEngineParameters {
     T transmissionGearRatio = T(3);               // crankshaft speed / driveshaft speed
     T initialSpeed_rad_s = T(0);                // starter speed, ~2900 rpm
     T pistonMass_kg = T(0.06);
-    EngineBlockParameters<T> block{T(4), {T(0.025), T(0.04), T(0.04)}};
+    EngineBlockParameters<T> block{T(4), {T(0.02), T(0.03), T(0.03)}};
+    // 12 V: a small 2 Ah battery and a ground power socket for the starter's winding motor; no generator.
+    std::optional<ElectricalParameters<T>> electrical = ElectricalParameters<T>{
+        .nominalVoltage_V = T(12), .batteryCells = 6, .batteryCapacity_Ah = T(2), .batteryInternalResistance_Ohm = T(0.05),
+        .groundPowerVoltage_V = T(13.8), .groundPowerResistance_Ohm = T(0.05), .instrumentsLoad_W = T(2)};
     // Optional parts, all off by default: the bare engine breathes from a fuel injector that always holds
     // fresh premixed charge and drives a geared output shaft.
     std::optional<InjectionSystemParameters<T>> carburettor;   // a slide carburettor feeding the intake manifold
@@ -1465,6 +1833,117 @@ TwoStrokeEngineParameters<T> twoStrokePropellerEngineParameters() {
         .motorNoLoadSpeed_rpm = T(16000), .flywheelDrag_Nms = T(0.00001), .flywheelFriction_Nm = T(0.0005),
         .clutchSlipTorque_Nm = T(25), .clutchStribeckSpeed_rad_s = T(10), .engageTime_s = T(0.05)};
     return p;
+}
+
+/*
+    The single's 3D layout around its upright cylinder: the head exhaust valve feeding the expansion chamber that
+    curls aft along the left side, the reed intake and the slide carburettor on the right, the transfer duct up
+    the barrel, the head camshaft, the output shaft (through the reduction gear when it is geared) and the inertia
+    starter's flywheel behind the crankcase.
+*/
+template<class T>
+EngineLayout<T> twoStrokeEngineLayout(const std::vector<CylinderLayout<T>>& cylinders,
+                                      const TwoStrokeEngineParameters<T>& p) {
+    using P = LayoutPoint<T>;
+    EngineLayout<T> layout;
+    const auto& c = cylinders.at(0);
+    const T head = c.headDistance_m();
+    const T bore = c.bore_m;
+    // Expansion chamber: header, diffuser cone, belly, baffle cone and stinger (diameters at every point).
+    layout.pipes.push_back({PipeRole::exhaust, TwoStrokePipe::exhaust,
+                            {P{T(0), T(-0.008), head + T(0.006)}, P{T(0), -(T(0.5) * bore + T(0.004)), head - T(0.01)},
+                             P{T(0), T(-0.062), T(0.062)}, P{T(-0.022), T(-0.078), T(0.030)},
+                             P{T(-0.045), T(-0.082), T(0)}, P{T(-0.13), T(-0.085), T(-0.025)},
+                             P{T(-0.21), T(-0.085), T(-0.030)}, P{T(-0.27), T(-0.085), T(-0.034)},
+                             P{T(-0.31), T(-0.085), T(-0.036)}},
+                            T(0.022),
+                            {T(0.016), T(0.022), T(0.024), T(0.026), T(0.028), T(0.068), T(0.068), T(0.024), T(0.014)},
+                            true, true});
+    layout.pipes.push_back({PipeRole::intake, TwoStrokePipe::intake,
+                            {P{T(0), T(0.09), T(-0.005)}, P{T(0), T(0.045), T(-0.005)}}, T(0.024), {}, true});
+    if (p.carburettor) {
+        layout.pipes.push_back({PipeRole::airInlet, TwoStrokePipe::airInlet,
+                                {P{T(0), T(0.125), T(-0.005)}, P{T(0), T(0.09), T(-0.005)}}, T(0.03), {}, true});
+        layout.vessels.push_back({VesselRole::carburettor, P{T(0), T(0.09), T(-0.005)},
+                                  P{T(0.015), T(0.015), T(0.02)}});
+    }
+    // The transfer duct leaves the crankcase and enters the cylinder at the top edge of the transfer ports.
+    const T portTop = c.stroke_m * (T(0.5) + c.rodLength_m / c.stroke_m - p.transferPortEdgeDrop) + c.crownHeight_m();
+    const T duct = T(0.5) * bore + T(0.006);
+    layout.pipes.push_back({PipeRole::transfer, TwoStrokePipe::crankcase,
+                            {P{T(0.6) * duct, T(0), T(0.01)}, P{duct, T(0), T(0.03)}, P{duct, T(0), portTop - T(0.004)},
+                             P{T(0.5) * bore, T(0), portTop}},
+                            T(0.009)});
+    layout.shafts.push_back({ShaftRole::camshaft, P{T(-0.02), T(0), head + T(0.008)}, P{T(0.02), T(0), head + T(0.008)},
+                             T(0.004), T(1)});
+    const T crankEnd = T(0.035);
+    layout.shafts.push_back({ShaftRole::crankshaft, P{-crankEnd, T(0), T(0)}, P{crankEnd, T(0), T(0)}, T(0.008)});
+    layout.bearings = mainBearingLayout(crankThrowStations(cylinders), T(0.026), T(0.011), T(0.01));
+    const T shaftEnd = p.propeller ? p.propellerHubX_m - T(0.02) : T(0.10);
+    if (std::abs(p.transmissionGearRatio - T(1)) > T(1e-6) && p.transmissionGearRatio > T(1)) {
+        const T ring = T(0.02);
+        layout.reductionGear = ReductionGearLayout<T>{T(0.055), ring / (p.transmissionGearRatio - T(1)), ring, T(0.01)};
+        layout.shafts.push_back({ShaftRole::crankshaft, P{crankEnd, T(0), T(0)}, P{T(0.055), T(0), T(0)}, T(0.006)});
+        layout.shafts.push_back({ShaftRole::propeller, P{T(0.055), T(0), T(0)}, P{shaftEnd, T(0), T(0)}, T(0.008)});
+    } else {
+        layout.shafts.push_back({ShaftRole::propeller, P{crankEnd, T(0), T(0)}, P{shaftEnd, T(0), T(0)}, T(0.008)});
+    }
+    layout.bearings.push_back({P{T(0.07), T(0), T(0)}, T(0.012), T(0.01)});
+    if (p.inertiaStarter) {
+        const T width = T(0.01);
+        layout.starter = StarterLayout<T>{P{T(-0.043), T(0), T(0)},
+                                          steelDiscRadius_m(p.inertiaStarter->flywheelInertia_kgm2, width), width,
+                                          P{-crankEnd, T(0), T(0)}};
+    }
+
+    /*
+        The shell: the round crankcase with its mounting feet, the finned barrel (its fins reach well beyond the
+        bore, so the transfer duct runs inside them) and the head, the spark plug, the drive nose round the
+        output shaft and bearing with the propeller driver, the ignition module and the starter housing.
+    */
+    using S = ShellPart<T>;
+    const T caseRadius = c.crankRadius_m() + T(0.035);
+    layout.shell.push_back(S::cylinder(P{-crankEnd - T(0.002), T(0), T(0)}, P{crankEnd + T(0.002), T(0), T(0)},
+                                       caseRadius, caseRadius));
+    layout.shell.push_back(S::box(P{T(0), T(0), T(0.03)}, P{T(0.035), T(0.04), T(0.03)}));
+    layout.shell.push_back(S::box(P{T(0), T(0), -caseRadius}, P{T(0.03), T(0.06), T(0.006)}, ShellFinish::dark));
+    layout.shell.push_back(S::cylinder(P{T(0), T(0), T(0.04)}, P{T(0), T(0), head}, T(0.05), T(0.05),
+                                       ShellFinish::fins));
+    layout.shell.push_back(S::cylinder(P{T(0), T(0), head}, P{T(0), T(0), head + T(0.019)}, T(0.042), T(0.036),
+                                       ShellFinish::steel));
+    layout.shell.push_back(S::cylinder(P{T(0), T(0), head + T(0.019)}, P{T(0), T(0), head + T(0.036)}, T(0.007),
+                                       T(0.007), ShellFinish::steel));
+    layout.shell.push_back(S::cylinder(P{T(0), T(0), head + T(0.034)}, P{T(0), T(0), head + T(0.054)}, T(0.010),
+                                       T(0.009), ShellFinish::dark));
+    layout.shell.push_back(S::cylinder(P{crankEnd, T(0), T(0)}, P{T(0.08), T(0), T(0)}, T(0.026), T(0.017)));
+    layout.shell.push_back(S::cylinder(P{T(0.08), T(0), T(0)}, P{shaftEnd, T(0), T(0)}, T(0.011), T(0.011),
+                                       ShellFinish::steel));
+    layout.shell.push_back(S::cylinder(P{shaftEnd - T(0.01), T(0), T(0)}, P{shaftEnd, T(0), T(0)}, T(0.022), T(0.022),
+                                       ShellFinish::steel));
+    layout.shell.push_back(S::box(P{T(-0.045), T(0.045), T(0.045)}, P{T(0.01), T(0.015), T(0.02)}, ShellFinish::dark));
+    addStarterHousing(layout);
+    // Electrics on the stand behind the carburettor side: battery, ground socket, junction and tacho sender.
+    if (p.electrical) {
+        using R = ElectricDeviceRole;
+        const auto bus = addElectricDevice(layout, R::bus, P{T(-0.075), T(0.06), T(-0.03)}, P{T(0.01), T(0.008), T(0.01)});
+        const auto battery = addElectricDevice(layout, R::battery, P{T(-0.06), T(0.09), T(-0.05)},
+                                               P{T(0.03), T(0.015), T(0.015)});
+        const auto socket = addElectricDevice(layout, R::groundPower, P{T(-0.06), T(0.111), T(-0.05)},
+                                              P{T(0.006), T(0.006), T(0.006)});
+        const auto instruments = addElectricDevice(layout, R::instruments, P{T(-0.075), T(0.06), T(0.02)},
+                                                   P{T(0.008), T(0.008), T(0.008)});
+        addWire(layout, battery, bus, T(2.5));
+        addWire(layout, socket, bus, T(2.5));
+        addWire(layout, instruments, bus, T(0.5));
+        if (p.inertiaStarter) {
+            const auto motor = addElectricDevice(layout, R::starterMotor, P{T(-0.07), T(0), T(0)},
+                                                 P{T(0.012), T(0.014), T(0.014)});
+            addWire(layout, motor, bus, T(1.5));
+        }
+    }
+    // Effective density of the two-stroke's die-cast aluminium case and finned cylinder over the shell's space: with the fittings, the dry mass.
+    layout.castingDensity_kg_m3 = T(1700);
+    return layout;
 }
 
 /*
@@ -1566,6 +2045,10 @@ CombustionEngine<T> createTwoStrokeEngine(const TwoStrokeEngineParameters<T>& pa
     if (p.inertiaStarter) {
         engine.configureInertiaStarter(*p.inertiaStarter);
     }
+    if (p.electrical) {
+        engine.addElectricalSystem(*p.electrical);
+    }
+    engine.setLayout(twoStrokeEngineLayout(engine.getEngineLayout()->cylinders, p));
     return engine;
 }
 
@@ -1715,8 +2198,248 @@ struct V12AircraftEngineParameters {
     T reductionGearRatio = T(1) / T(0.42);        // crankshaft speed / propeller speed
     T initialSpeed_rad_s = T(0);
     T pistonMass_kg = T(1.0);
-    EngineBlockParameters<T> block{T(650), {T(45), T(140), T(150)}};
+    EngineBlockParameters<T> block{T(650), {T(80), T(160), T(140)}};
+    // 24 V: a 12-cell 25 Ah battery, a 28 V ground power socket and a 60 A generator on the wheelcase.
+    std::optional<ElectricalParameters<T>> electrical = ElectricalParameters<T>{};
 };
+
+/*
+    The V12's 3D layout: two banks of six under overhead camshafts, an ejector stub per cylinder, the intake
+    manifold in the vee fed by the supercharger's two delivery pipes behind the block and the updraught
+    carburettor's air trunk under it, the epicyclic reduction gear in the nose, the dry-sump oil circuit
+    (pump, cooler, tank, gallery and bearing feeds), the pressurised glycol loop to the header tank and the
+    belly radiator, and the inertia starter under the supercharger.
+*/
+template<class T>
+EngineLayout<T> v12EngineLayout(const std::vector<CylinderLayout<T>>& cylinders, const V12AircraftEngineParameters<T>& p) {
+    using P = LayoutPoint<T>;
+    EngineLayout<T> layout;
+    const T head = cylinders.at(0).headDistance_m();
+    const T bore = cylinders.at(0).bore_m;
+    const auto throws = crankThrowStations(cylinders);
+    const T rear = throws.front(), front = throws.back();
+    const auto at = [](const CylinderLayout<T>& c, T along, T out, T x) { return c.point(along, out, x - c.axialPosition_m); };
+    const auto sideOf = [](const CylinderLayout<T>& c) { return c.bankAngle_rad < T(0) ? T(-1) : T(1); };
+
+    // Crankshaft, main bearings, reduction gear and propeller shaft.
+    const T gearX = T(0.62);
+    const T crankRear = rear - T(0.11);
+    const T pitch = throws.size() > 1 ? (front - rear) / T(throws.size() - 1) : bore;
+    layout.shafts.push_back({ShaftRole::crankshaft, P{crankRear, T(0), T(0)}, P{gearX, T(0), T(0)}, T(0.04)});
+    if (p.oilSystem.mainBearings) {
+        layout.bearings = mainBearingLayout(throws, T(0.5) * pitch, p.oilSystem.mainBearings->radius_m,
+                                            p.oilSystem.mainBearings->length_m);
+    }
+    const T ring = T(0.16);
+    layout.reductionGear = ReductionGearLayout<T>{gearX, ring / (p.reductionGearRatio - T(1)), ring, T(0.06)};
+    layout.shafts.push_back({ShaftRole::propeller, P{gearX, T(0), T(0)}, P{p.propellerHubX_m, T(0), T(0)}, T(0.05)});
+    const T propellerBearingX = T(0.76);
+    if (p.oilSystem.propellerBearing) {
+        layout.bearings.push_back({P{propellerBearingX, T(0), T(0)}, T(0.5) * p.oilSystem.propellerBearing->pitchDiameter_m,
+                                   T(0.05)});
+    }
+    addBankCamshafts(layout, cylinders, head + T(0.10), T(0.08), T(0.015), T(0.5));
+    addTimingGears(layout, cylinders, T(0.022));
+
+    // Exhaust: a short ejector stub from every exhaust port, blowing aft into the slipstream.
+    for (std::size_t i = 0; i < cylinders.size(); ++i) {
+        const auto& c = cylinders[i];
+        layout.pipes.push_back({PipeRole::exhaust, V12Pipe::exhaust(i),
+                                {c.point(head - T(0.005), T(0.5) * bore + T(0.005)), c.point(head + T(0.02), T(0.10)),
+                                 c.point(head, T(0.20), T(-0.06))},
+                                T(0.055), {T(0.05), T(0.052), T(0.062)}, true, true});
+    }
+    // Intake: the manifold in the vee, a runner to every intake port, fed by the supercharger's deliveries.
+    layout.pipes.push_back({PipeRole::intake, V12Pipe::intake, {P{T(-0.55), T(0), T(0.30)}, P{T(0.45), T(0), T(0.30)}},
+                            T(0.09)});
+    for (std::size_t i = 0; i < cylinders.size(); ++i) {
+        const auto& c = cylinders[i];
+        const T s = sideOf(c);
+        layout.pipes.push_back({PipeRole::intake, V12Pipe::intake,
+                                {P{c.axialPosition_m, T(0.05) * s, T(0.30)},
+                                 c.point(head + T(0.02), -(T(0.5) * bore + T(0.006)))},
+                                T(0.04), {}, true});
+    }
+    for (const T s : {T(-1), T(1)}) {
+        layout.pipes.push_back({PipeRole::intake, V12Pipe::intake,
+                                {P{T(-0.74), T(0), T(-0.20)}, P{T(-0.75), T(0.12) * s, T(0.05)},
+                                 P{T(-0.75), T(0.12) * s, T(0.25)}, P{T(-0.62), T(0.12) * s, T(0.25)},
+                                 P{T(-0.55), T(0.05) * s, T(0.30)}},
+                                T(0.09), {}, true});
+    }
+    layout.pipes.push_back({PipeRole::airInlet, V12Pipe::airInlet,
+                            {P{T(0.30), T(0), T(-0.37)}, P{T(-0.72), T(0), T(-0.33)}, P{T(-0.80), T(0), T(-0.29)}},
+                            T(0.12), {T(0.11), T(0.13), T(0.13)}, true});
+    layout.vessels.push_back({VesselRole::carburettor, P{T(-0.80), T(0), T(-0.29)}, P{T(0.08), T(0.10), T(0.07)}});
+
+    // Glycol loop: pump -> block jackets -> heads -> header tank -> radiators -> pump. A radiator hangs on either
+    // side under the banks in the slipstream, each with half the face area.
+    const P pump{T(0.50), T(0), T(-0.20)};
+    const P headerTank{T(0.60), T(0), T(0.36)};
+    const T radiatorHalfHeight = T(0.30);
+    const P radiatorHalf{T(0.06), radiatorHalfWidth_m(p.coolantSystem.radiatorFaceArea_m2, 2, radiatorHalfHeight),
+                         radiatorHalfHeight};
+    const T radiatorX = T(-0.30), radiatorInner = T(0.30), radiatorZ = T(-0.45);
+    const T radiatorY = radiatorInner + radiatorHalf[1];
+    const T radiatorTop = radiatorZ + radiatorHalf[2], radiatorBottom = radiatorZ - radiatorHalf[2];
+    layout.vessels.push_back({VesselRole::coolantPump, pump, P{T(0.04), T(0.04), T(0.04)}});
+    layout.vessels.push_back({VesselRole::headerTank, headerTank, P{T(0.07), T(0.20), T(0.07)}});
+    for (const T s : {T(-1), T(1)}) {
+        layout.vessels.push_back({VesselRole::radiator, P{radiatorX, radiatorY * s, radiatorZ}, radiatorHalf});
+    }
+    for (std::size_t bank = 0; bank < 2; ++bank) {
+        const auto& c = cylinders.at(bank * cylinders.size() / 2);
+        const T s = sideOf(c);
+        const T jacket = T(0.5) * bore + T(0.015);
+        layout.pipes.push_back({PipeRole::coolantSupply, std::nullopt,
+                                {pump, P{T(0.48), T(0.12) * s, T(-0.10)}, at(c, T(0.16), jacket, front + T(0.08)),
+                                 at(c, T(0.16), jacket, rear - T(0.08))},
+                                T(0.035)});
+        // The brass return pipe along the outside of the head, up to the header tank.
+        layout.pipes.push_back({PipeRole::coolantReturn, std::nullopt,
+                                {at(c, head + T(0.05), T(-0.10), rear - T(0.09)),
+                                 at(c, head + T(0.05), T(-0.10), front + T(0.14)),
+                                 P{headerTank[0], T(0.10) * s, headerTank[2]}},
+                                T(0.036), {}, true});
+    }
+    for (const T s : {T(-1), T(1)}) {
+        layout.pipes.push_back({PipeRole::coolantReturn, std::nullopt,
+                                {P{T(0.55), T(0.18) * s, T(0.33)}, P{T(0.52), T(0.30) * s, T(0.05)},
+                                 P{T(0.45), radiatorY * s, radiatorTop + T(0.05)},
+                                 P{radiatorX, radiatorY * s, radiatorTop + T(0.05)}, P{radiatorX, radiatorY * s, radiatorTop}},
+                                T(0.035)});
+        layout.pipes.push_back({PipeRole::coolantSupply, std::nullopt,
+                                {P{radiatorX, radiatorY * s, radiatorBottom}, P{radiatorX, radiatorY * s, radiatorBottom - T(0.04)},
+                                 P{T(0.48), T(0.26) * s, radiatorBottom - T(0.04)}, P{T(0.48), T(0.26) * s, T(-0.20)},
+                                 pump},
+                                T(0.035)});
+    }
+
+    // Dry-sump oil: tank -> pressure pump -> cooler -> gallery -> bearings, gears and camshafts; the scavenge
+    // returns it from the sump to the tank.
+    const P oilTank{T(0.35), T(0), T(-0.52)};
+    const P oilPump{T(-0.45), T(0), T(-0.30)};
+    const P oilCooler{T(0.05), T(0), T(-0.56)};
+    layout.vessels.push_back({VesselRole::oilTank, oilTank, P{T(0.10), T(0.14), T(0.08)}});
+    layout.vessels.push_back({VesselRole::oilPump, oilPump, P{T(0.03), T(0.03), T(0.03)}});
+    layout.vessels.push_back({VesselRole::oilCooler, oilCooler, P{T(0.04), T(0.14), T(0.08)}});
+    layout.pipes.push_back({PipeRole::oilFeed, std::nullopt,
+                            {P{T(0.30), T(-0.10), T(-0.44)}, P{T(-0.45), T(-0.10), T(-0.44)}, oilPump}, T(0.02)});
+    layout.pipes.push_back({PipeRole::oilFeed, std::nullopt,
+                            {oilPump, P{T(-0.45), T(0.10), T(-0.44)}, P{T(0.05), T(0.10), T(-0.47)}}, T(0.018)});
+    const T galleryY = T(-0.08), galleryZ = T(-0.14);
+    layout.pipes.push_back({PipeRole::oilFeed, std::nullopt,
+                            {P{T(0.05), T(-0.16), T(-0.56)}, P{T(0.05), T(-0.16), T(-0.20)},
+                             P{T(0.0), galleryY, galleryZ}},
+                            T(0.018)});
+    layout.pipes.push_back({PipeRole::oilFeed, std::nullopt,
+                            {P{crankRear, galleryY, galleryZ}, P{front + T(0.15), galleryY, galleryZ}}, T(0.02)});
+    for (const auto& bearing : layout.bearings) {
+        if (bearing.centre_m[0] < front + T(0.15)) {
+            layout.pipes.push_back({PipeRole::oilFeed, std::nullopt,
+                                    {P{bearing.centre_m[0], galleryY, galleryZ},
+                                     P{bearing.centre_m[0], T(0), -bearing.radius_m}},
+                                    T(0.01)});
+        }
+    }
+    layout.pipes.push_back({PipeRole::oilFeed, std::nullopt,
+                            {P{front + T(0.15), galleryY, galleryZ}, P{gearX - T(0.04), T(0), -ring - T(0.01)}}, T(0.01)});
+    layout.pipes.push_back({PipeRole::oilFeed, std::nullopt,
+                            {P{front + T(0.15), galleryY, galleryZ}, P{propellerBearingX, T(0), T(-0.08)}}, T(0.01)});
+    for (const auto& shaft : layout.shafts) {
+        if (shaft.role == ShaftRole::camshaft) {
+            const T s = shaft.from_m[1] < T(0) ? T(-1) : T(1);
+            layout.pipes.push_back({PipeRole::oilFeed, std::nullopt,
+                                    {P{crankRear, galleryY, galleryZ}, P{crankRear - T(0.02), T(0.12) * s, T(0.10)},
+                                     shaft.from_m},
+                                    T(0.01)});
+            layout.pipes.push_back({PipeRole::oilReturn, std::nullopt,
+                                    {shaft.to_m, P{front + T(0.08), T(0.10) * s, T(0)}, P{T(0.30), T(0.05) * s, T(-0.22)}},
+                                    T(0.016)});
+        }
+    }
+    layout.pipes.push_back({PipeRole::oilReturn, std::nullopt, {P{T(0.30), T(0), T(-0.22)}, P{T(0.35), T(0), T(-0.44)}},
+                            T(0.02)});
+
+    if (p.inertiaStarter) {
+        const T width = T(0.04);
+        layout.starter = StarterLayout<T>{P{T(-0.60), T(0), T(-0.24)},
+                                          steelDiscRadius_m(p.inertiaStarter->flywheelInertia_kgm2, width), width,
+                                          P{crankRear, T(0), T(0)}};
+    }
+
+    /*
+        The shell: the crankcase round the crank's sweep and the sump under it, each bank's cylinder block, head,
+        twin-cam cover and its ridge on its cylinders' axes, the intake manifold in the vee, the reduction gear
+        casing tapering into the nose, the wheelcase behind with the supercharger, the two magnetos and the
+        starter housing, and the radiators' struts.
+    */
+    using S = ShellPart<T>;
+    const T sweep = cylinders.at(0).crankRadius_m() + T(0.26) * bore + T(0.012);
+    const T caseFront = front + T(0.15);
+    layout.shell.push_back(S::box(P{T(0.5) * (crankRear + caseFront), T(0), T(-0.02)},
+                                  P{T(0.5) * (caseFront - crankRear) + T(0.006), sweep + T(0.03), sweep + T(0.03)}));
+    layout.shell.push_back(S::box(P{T(0), T(0), T(-0.20)}, P{T(0.46), T(0.13), T(0.05)}, ShellFinish::dark));
+    addBankShell(layout.shell, cylinders, T(0.10), head, T(0.5) * bore + T(0.03), T(0.5) * bore + T(0.02));
+    addBankShell(layout.shell, cylinders, head, head + T(0.07), T(0.12), T(0.5) * bore + T(0.02), ShellFinish::steel);
+    addBankShell(layout.shell, cylinders, head + T(0.07), head + T(0.138), T(0.085), T(0.096));
+    addBankShell(layout.shell, cylinders, head + T(0.138), head + T(0.152), T(0.02), T(0.08), ShellFinish::steel);
+    layout.shell.push_back(S::box(P{T(-0.05), T(0), T(0.30)}, P{T(0.52), T(0.06), T(0.055)}, ShellFinish::dark));
+    layout.shell.push_back(S::cylinder(P{front + T(0.10), T(0), T(0)}, P{T(0.74), T(0), T(0)}, ring + T(0.07),
+                                       ring + T(0.01)));
+    layout.shell.push_back(S::cylinder(P{T(0.74), T(0), T(0)}, P{p.propellerHubX_m - T(0.10), T(0), T(0)}, T(0.10),
+                                       T(0.09), ShellFinish::dark));
+    layout.shell.push_back(S::box(P{T(-0.60), T(0), T(0.02)}, P{T(0.06), T(0.22), T(0.20)}));
+    layout.shell.push_back(S::cylinder(P{T(-0.66), T(0), T(-0.02)}, P{T(-0.87), T(0), T(-0.02)}, T(0.20), T(0.18),
+                                       ShellFinish::steel));
+    for (const T s : {T(-1), T(1)}) {
+        layout.shell.push_back(S::cylinder(P{T(-0.62), T(0.20) * s, T(0.16)}, P{T(-0.74), T(0.20) * s, T(0.16)},
+                                           T(0.04), T(0.04), ShellFinish::dark));
+        layout.shell.push_back(S::cylinder(P{T(-0.74), T(0.20) * s, T(0.16)}, P{T(-0.77), T(0.20) * s, T(0.16)},
+                                           T(0.028), T(0.02), ShellFinish::brass));
+        // Radiator struts from the crankcase and the sump.
+        layout.shell.push_back(S::cylinder(P{radiatorX, (sweep + T(0.02)) * s, T(-0.06)},
+                                           P{radiatorX, (radiatorInner + T(0.04)) * s, radiatorTop},
+                                           T(0.012), T(0.012), ShellFinish::steel));
+        layout.shell.push_back(S::cylinder(P{radiatorX, T(0.12) * s, T(-0.22)},
+                                           P{radiatorX, radiatorInner * s, radiatorZ - T(0.10)},
+                                           T(0.012), T(0.012), ShellFinish::steel));
+    }
+    addStarterHousing(layout);
+    /*
+        24 V electrics: the generator on a pad on the wheelcase's left side, driven by an accessory shaft; the
+        battery and ground power socket under the left of the crankcase; the junction box on the crankcase side;
+        the instruments' senders on the right; the winding motor behind the starter flywheel.
+    */
+    if (p.electrical) {
+        using R = ElectricDeviceRole;
+        const P generatorAt{T(-0.73), T(-0.26), T(-0.12)};
+        const auto bus = addElectricDevice(layout, R::bus, P{T(-0.10), T(-0.24), T(-0.22)}, P{T(0.06), T(0.03), T(0.05)});
+        const auto battery = addElectricDevice(layout, R::battery, P{T(0.15), T(-0.32), T(-0.50)},
+                                               P{T(0.11), T(0.07), T(0.09)});
+        const auto socket = addElectricDevice(layout, R::groundPower, P{T(0.15), T(-0.405), T(-0.45)},
+                                              P{T(0.03), T(0.015), T(0.03)});
+        const auto generator = addElectricDevice(layout, R::generator, generatorAt, P{T(0.11), T(0.065), T(0.065)});
+        const auto instruments = addElectricDevice(layout, R::instruments, P{T(0.30), T(0.22), T(-0.26)},
+                                                   P{T(0.05), T(0.02), T(0.04)});
+        addWire(layout, battery, bus, T(35));
+        addWire(layout, socket, bus, T(35));
+        addWire(layout, generator, bus, T(16));
+        addWire(layout, instruments, bus, T(1.5));
+        if (p.inertiaStarter) {
+            const auto motor = addElectricDevice(layout, R::starterMotor, P{T(-0.675), T(0), T(-0.24)},
+                                                 P{T(0.04), T(0.045), T(0.045)});
+            addWire(layout, motor, bus, T(25));
+        }
+        layout.shafts.push_back({ShaftRole::accessory, P{T(-0.57), generatorAt[1], generatorAt[2]},
+                                 P{generatorAt[0] - T(0.11), generatorAt[1], generatorAt[2]}, T(0.012),
+                                 p.electrical->generatorDriveRatio});
+        layout.shell.push_back(S::box(P{T(-0.60), T(-0.235), generatorAt[2]}, P{T(0.035), T(0.04), T(0.05)}));
+    }
+    // Effective density of the V12's aluminium crankcase, blocks and nose case over the shell's space: with the fittings, the dry mass.
+    layout.castingDensity_kg_m3 = T(880);
+    return layout;
+}
 
 /*
     Four-stroke cycle of each cylinder (720 degrees of crank rotation, the camshafts turn at half speed):
@@ -1801,8 +2524,10 @@ CombustionEngine<T> createV12AircraftEngine(const V12AircraftEngineParameters<T>
         auto& cylinder = engine.addCylinder(V12Pipe::cylinder(i), p.stroke_m, pistonArea_m2, clearanceVolume_m3,
                                             std::nullopt, T(0), p.pistonMass_kg);
         const T axialPosition_m = (T(i % 6) - T(2.5)) * (p.bore_m + T(0.025));
+        // The crankshaft turns right-handed about +x (from +z toward -y): with bank A on the +y side, each bank B
+        // cylinder on the same crank pin reaches top dead centre one bank angle after its bank A partner.
         engine.connectPiston(cylinder, -firingAngle_rad, p.normalizedConnetingRodLength,
-                             (bankB ? T(0.5) : T(-0.5)) * p.bankAngle_rad, axialPosition_m);
+                             (bankB ? T(-0.5) : T(0.5)) * p.bankAngle_rad, axialPosition_m);
         // Refill the chamber at its starting piston position, so every cylinder starts at ambient pressure.
         auto& chamber = engine.getPipeComponent(V12Pipe::cylinder(i));
         chamber.setComposition(PipeFactory::createPremixedCharge(
@@ -1831,6 +2556,10 @@ CombustionEngine<T> createV12AircraftEngine(const V12AircraftEngineParameters<T>
         jackets.push_back(V12Pipe::cylinder(i));
     }
     engine.addCoolantSystem(p.coolantSystem, jackets);
+    if (p.electrical) {
+        engine.addElectricalSystem(*p.electrical);
+    }
+    engine.setLayout(v12EngineLayout(engine.getEngineLayout()->cylinders, p));
     return engine;
 }
 
@@ -1872,6 +2601,7 @@ struct V8AircraftEngineParameters {
     T compressionRatio = T(4.5);
     T normalizedConnetingRodLength = T(1.7);
     T bankAngle_rad = T(90) * degree;
+    T bankStagger_m = T(0.015);                   // half a big-end width: side-by-side rods on shared pins
     T intakeValveDiameter_m = T(0.04) * std::numbers::sqrt2_v<T>;
     T intakeValveMaxLift_m = T(0.009) * std::numbers::sqrt2_v<T>;
     T intakeValveOpening_rad = T(330) * degree;
@@ -1932,8 +2662,237 @@ struct V8AircraftEngineParameters {
     T reductionGearRatio = T(1);                  // direct drive
     T initialSpeed_rad_s = T(0);
     T pistonMass_kg = T(0.65);
-    EngineBlockParameters<T> block{T(175), {T(11), T(22), T(24)}};
+    EngineBlockParameters<T> block{T(175), {T(14), T(16), T(14)}};
+    // 12 V: a 6-cell 30 Ah battery, a 14 V ground power socket and a 35 A dynamo behind the accessory case.
+    std::optional<ElectricalParameters<T>> electrical = ElectricalParameters<T>{
+        .nominalVoltage_V = T(12), .batteryCells = 6, .batteryCapacity_Ah = T(30),
+        .batteryInternalResistance_Ohm = T(0.012), .groundPowerVoltage_V = T(14), .groundPowerResistance_Ohm = T(0.008),
+        .generatorRegulatedVoltage_V = T(14.2), .generatorRegulationSpeed_rpm = T(2400), .generatorMaxCurrent_A = T(35),
+        .generatorArmatureResistance_Ohm = T(0.03), .generatorDriveRatio = T(1.6), .instrumentsLoad_W = T(40)};
 };
+
+/*
+    The V8's 3D layout: two banks of four, an overhead camshaft each, every bank's stubs gathered into one
+    collector running aft to its tailpipe, the intake manifold and carburettor in the vee, the direct-drive
+    propeller shaft, the wet-sump oil circuit, the water loop to the nose radiator and the inertia starter's
+    flywheel in the rear housing.
+*/
+template<class T>
+EngineLayout<T> v8EngineLayout(const std::vector<CylinderLayout<T>>& cylinders, const V8AircraftEngineParameters<T>& p) {
+    using P = LayoutPoint<T>;
+    EngineLayout<T> layout;
+    const T head = cylinders.at(0).headDistance_m();
+    const T bore = cylinders.at(0).bore_m;
+    const auto throws = crankThrowStations(cylinders);
+    const T rear = throws.front(), front = throws.back();
+    const auto at = [](const CylinderLayout<T>& c, T along, T out, T x) { return c.point(along, out, x - c.axialPosition_m); };
+    const auto sideOf = [](const CylinderLayout<T>& c) { return c.bankAngle_rad < T(0) ? T(-1) : T(1); };
+
+    const T pitch = throws.size() > 1 ? (front - rear) / T(throws.size() - 1) : bore;
+    const T crankRear = rear - T(0.08), crankFront = front + T(0.09);
+    layout.shafts.push_back({ShaftRole::crankshaft, P{crankRear, T(0), T(0)}, P{crankFront, T(0), T(0)}, T(0.026)});
+    if (p.oilSystem.mainBearings) {
+        layout.bearings = mainBearingLayout(throws, T(0.5) * pitch, p.oilSystem.mainBearings->radius_m,
+                                            p.oilSystem.mainBearings->length_m);
+    }
+    layout.shafts.push_back({ShaftRole::propeller, P{crankFront, T(0), T(0)}, P{p.propellerHubX_m, T(0), T(0)}, T(0.032)});
+    const T propellerBearingX = T(0.40);
+    if (p.oilSystem.propellerBearing) {
+        layout.bearings.push_back({P{propellerBearingX, T(0), T(0)}, T(0.5) * p.oilSystem.propellerBearing->pitchDiameter_m,
+                                   T(0.05)});
+    }
+    addBankCamshafts(layout, cylinders, head + T(0.085), T(0.06), T(0.012), T(0.5));
+    addTimingGears(layout, cylinders, T(0.016));
+
+    // Exhaust: a bent stub from every port into its bank's collector, which runs aft to the tailpipe.
+    const T stubOut = T(0.5) * bore;
+    for (std::size_t i = 0; i < cylinders.size(); ++i) {
+        const auto& c = cylinders[i];
+        layout.pipes.push_back({PipeRole::exhaust, V8Pipe::exhaust(i),
+                                {c.point(head + T(0.005), stubOut), c.point(head + T(0.02), stubOut + T(0.02)),
+                                 c.point(head - T(0.03), stubOut + T(0.065), T(-0.017)),
+                                 c.point(head - T(0.09), stubOut + T(0.123), T(-0.04))},
+                                T(0.039), {T(0.036), T(0.039), T(0.039), T(0.043)}, true});
+    }
+    for (std::size_t bank = 0; bank < 2; ++bank) {
+        const auto& c = cylinders.at(bank * cylinders.size() / 2);
+        const auto collector = c.point(head - T(0.09), stubOut + T(0.123));
+        const T s = sideOf(c);
+        layout.pipes.push_back({PipeRole::exhaust, bank == 0 ? V8Pipe::exhaustBankA : V8Pipe::exhaustBankB,
+                                {P{front + T(0.07), collector[1], collector[2]}, P{T(-0.313), collector[1], collector[2]},
+                                 P{T(-0.424), collector[1] + T(0.025) * s, collector[2] - T(0.025)}},
+                                T(0.06), {T(0.042), T(0.062), T(0.06)}, true, true});
+    }
+    // Intake: the manifold and carburettor in the vee, a runner to every intake port.
+    layout.pipes.push_back({PipeRole::intake, V8Pipe::intake, {P{T(-0.24), T(0), T(0.20)}, P{T(0.24), T(0), T(0.20)}},
+                            T(0.07)});
+    for (std::size_t i = 0; i < cylinders.size(); ++i) {
+        const auto& c = cylinders[i];
+        layout.pipes.push_back({PipeRole::intake, V8Pipe::intake,
+                                {P{c.axialPosition_m, T(0.05) * sideOf(c), T(0.21)},
+                                 c.point(head + T(0.02), -(T(0.5) * bore + T(0.006)))},
+                                T(0.032), {}, true});
+    }
+    layout.pipes.push_back({PipeRole::airInlet, V8Pipe::airInlet, {P{T(0), T(0), T(0.34)}, P{T(0), T(0), T(0.28)}},
+                            T(0.05), {T(0.06), T(0.05)}, true});
+    layout.vessels.push_back({VesselRole::carburettor, P{T(0), T(0), T(0.276)}, P{T(0.09), T(0.057), T(0.031)}});
+
+    // Water loop: radiator -> pump -> block jackets -> heads -> radiator. The radiator stands above the nose in
+    // the slipstream, as wide as its face area needs.
+    const P pump{T(0.31), T(0), T(-0.06)};
+    const T radiatorHalfHeight = T(0.20);
+    const P radiatorHalf{T(0.035), radiatorHalfWidth_m(p.coolantSystem.radiatorFaceArea_m2, 1, radiatorHalfHeight),
+                         radiatorHalfHeight};
+    const P radiator{T(0.36), T(0), T(0.40)};
+    const T radiatorBottom = radiator[2] - radiatorHalf[2], radiatorTop = radiator[2] + radiatorHalf[2];
+    layout.vessels.push_back({VesselRole::coolantPump, pump, P{T(0.03), T(0.03), T(0.03)}});
+    layout.vessels.push_back({VesselRole::radiator, radiator, radiatorHalf});
+    layout.pipes.push_back({PipeRole::coolantSupply, std::nullopt,
+                            {P{radiator[0], T(0.12), radiatorBottom}, P{radiator[0], T(0.12), T(-0.06)}, pump}, T(0.03)});
+    for (std::size_t bank = 0; bank < 2; ++bank) {
+        const auto& c = cylinders.at(bank * cylinders.size() / 2);
+        const T s = sideOf(c);
+        const T jacket = T(0.5) * bore + T(0.012);
+        layout.pipes.push_back({PipeRole::coolantSupply, std::nullopt,
+                                {pump, P{T(0.27), T(0.10) * s, T(0.02)}, at(c, T(0.10), jacket, front + T(0.05)),
+                                 at(c, T(0.10), jacket, rear - T(0.05))},
+                                T(0.028)});
+        layout.pipes.push_back({PipeRole::coolantReturn, std::nullopt,
+                                {at(c, head + T(0.05), T(0.5) * bore - T(0.01), rear - T(0.04)),
+                                 at(c, head + T(0.05), T(0.5) * bore - T(0.01), front + T(0.04)),
+                                 P{radiator[0], T(0.10) * s, radiatorTop - T(0.02)}},
+                                T(0.03)});
+    }
+
+    // Wet-sump oil: sump -> pump -> cooler -> gallery -> bearings and camshafts, which drain back to the sump.
+    const P sump{T(0), T(0), T(-0.105)};
+    const P oilPump{T(-0.235), T(0), T(-0.10)};
+    const P oilCooler{T(0.33), T(0), T(-0.14)};
+    layout.vessels.push_back({VesselRole::oilTank, sump, P{T(0.20), T(0.07), T(0.03)}});
+    layout.vessels.push_back({VesselRole::oilPump, oilPump, P{T(0.025), T(0.025), T(0.025)}});
+    layout.vessels.push_back({VesselRole::oilCooler, oilCooler, P{T(0.03), T(0.10), T(0.035)}});
+    layout.pipes.push_back({PipeRole::oilReturn, std::nullopt,
+                            {P{T(-0.17), T(0), T(-0.12)}, P{oilPump[0], T(0), T(-0.12)}, oilPump}, T(0.016)});
+    layout.pipes.push_back({PipeRole::oilFeed, std::nullopt,
+                            {oilPump, P{oilPump[0], T(0), T(-0.15)}, P{T(0.30), T(0), T(-0.15)}}, T(0.014)});
+    const T galleryY = T(-0.06), galleryZ = T(-0.08);
+    layout.pipes.push_back({PipeRole::oilFeed, std::nullopt,
+                            {P{T(0.33), galleryY, T(-0.105)}, P{crankFront - T(0.02), galleryY, galleryZ},
+                             P{crankRear, galleryY, galleryZ}},
+                            T(0.016)});
+    for (const auto& bearing : layout.bearings) {
+        if (bearing.centre_m[0] < crankFront) {
+            layout.pipes.push_back({PipeRole::oilFeed, std::nullopt,
+                                    {P{bearing.centre_m[0], galleryY, galleryZ},
+                                     P{bearing.centre_m[0], T(0), -bearing.radius_m}},
+                                    T(0.009)});
+        }
+    }
+    layout.pipes.push_back({PipeRole::oilFeed, std::nullopt,
+                            {P{crankFront - T(0.02), galleryY, galleryZ}, P{propellerBearingX, T(0), T(-0.045)}},
+                            T(0.009)});
+    for (const auto& shaft : layout.shafts) {
+        if (shaft.role == ShaftRole::camshaft) {
+            const T s = shaft.from_m[1] < T(0) ? T(-1) : T(1);
+            layout.pipes.push_back({PipeRole::oilFeed, std::nullopt,
+                                    {P{crankRear, galleryY, galleryZ}, P{crankRear - T(0.02), T(0.10) * s, T(0)},
+                                     shaft.from_m},
+                                    T(0.009)});
+            layout.pipes.push_back({PipeRole::oilReturn, std::nullopt,
+                                    {shaft.to_m, P{T(0.24), T(0.08) * s, T(0)}, P{T(0.18), T(0.04) * s, T(-0.09)}},
+                                    T(0.014)});
+        }
+    }
+
+    if (p.inertiaStarter) {
+        const T width = T(0.024);
+        layout.starter = StarterLayout<T>{P{crankRear - T(0.022), T(0), T(0)},
+                                          steelDiscRadius_m(p.inertiaStarter->flywheelInertia_kgm2, width), width,
+                                          P{crankRear, T(0), T(0)}};
+    }
+
+    /*
+        The shell: the crankcase round the crank's sweep, the wet sump under it, each bank's cylinder block,
+        head and rocker cover on its cylinders' axes, the intake manifold housing in the vee, the nose round the
+        propeller shaft and its bearing, the accessory case behind with the two magnetos and the fuel pump, the
+        oil filler, the starter housing and the radiator's struts.
+    */
+    using S = ShellPart<T>;
+    const T sweep = cylinders.at(0).crankRadius_m() + T(0.26) * bore + T(0.012);
+    layout.shell.push_back(S::box(P{T(0.5) * (crankRear + crankFront), T(0), T(0)},
+                                  P{T(0.5) * (crankFront - crankRear) + T(0.006), sweep + T(0.012), sweep}));
+    layout.shell.push_back(S::box(P{sump[0], T(0), sump[2] - T(0.008)}, P{T(0.215), T(0.085), T(0.045)},
+                                  ShellFinish::dark));
+    addBankShell(layout.shell, cylinders, T(0.07), head, T(0.5) * bore + T(0.018), T(0.5) * bore + T(0.012));
+    addBankShell(layout.shell, cylinders, head, head + T(0.06), T(0.5) * bore + T(0.012), T(0.5) * bore + T(0.008),
+                 ShellFinish::steel);
+    addBankShell(layout.shell, cylinders, head + T(0.06), head + T(0.122), T(0.048), T(0.078), ShellFinish::dark);
+    layout.shell.push_back(S::box(P{T(0), T(0), T(0.20)}, P{T(0.265), T(0.05), T(0.048)}));
+    const T noseEnd = p.propellerHubX_m - T(0.07);
+    layout.shell.push_back(S::cylinder(P{crankFront - T(0.02), T(0), T(0)}, P{noseEnd, T(0), T(0)}, sweep + T(0.01),
+                                       T(0.06), ShellFinish::steel));
+    layout.shell.push_back(S::cylinder(P{crankRear - T(0.055), T(0), T(0)}, P{crankRear + T(0.01), T(0), T(0)},
+                                       sweep, sweep + T(0.01)));
+    for (const T s : {T(-1), T(1)}) {
+        layout.shell.push_back(S::cylinder(P{crankRear - T(0.01), T(0.075) * s, T(0.095)},
+                                           P{crankRear - T(0.10), T(0.075) * s, T(0.095)}, T(0.034), T(0.034),
+                                           ShellFinish::dark));
+        layout.shell.push_back(S::cylinder(P{crankRear - T(0.10), T(0.075) * s, T(0.095)},
+                                           P{crankRear - T(0.12), T(0.075) * s, T(0.095)}, T(0.024), T(0.018),
+                                           ShellFinish::brass));
+    }
+    layout.shell.push_back(S::cylinder(P{crankRear - T(0.01), T(-0.06), T(-0.065)},
+                                       P{crankRear - T(0.075), T(-0.06), T(-0.065)}, T(0.024), T(0.024),
+                                       ShellFinish::dark));
+    layout.shell.push_back(S::cylinder(P{T(-0.16), T(-0.10), T(-0.02)}, P{T(-0.16), T(-0.15), T(0.03)}, T(0.016),
+                                       T(0.016), ShellFinish::brass));
+    addStarterHousing(layout);
+    // Struts from the rocker covers' front ends and the vee to the radiator's foot.
+    for (std::size_t bank = 0; bank < 2; ++bank) {
+        const auto& c = cylinders.at(bank * cylinders.size() / 2 + cylinders.size() / 2 - 1);
+        const T s = sideOf(c);
+        layout.shell.push_back(S::cylinder(at(c, head + T(0.09), T(0), c.axialPosition_m + T(0.06)),
+                                           P{radiator[0], T(0.6) * radiatorHalf[1] * s, radiatorBottom}, T(0.008),
+                                           T(0.008), ShellFinish::steel));
+    }
+    layout.shell.push_back(S::cylinder(P{T(0.25), T(0), T(0.22)}, P{radiator[0], T(0), radiatorBottom}, T(0.01),
+                                       T(0.01), ShellFinish::steel));
+    /*
+        12 V electrics: the dynamo behind the accessory case on the right, opposite the fuel pump, on its own
+        drive; the battery and ground socket beside the sump on the left; the junction box on the crankcase
+        side; the instruments' senders on the right; the winding motor behind the starter flywheel.
+    */
+    if (p.electrical) {
+        using R = ElectricDeviceRole;
+        const P generatorAt{crankRear - T(0.10), T(0.09), T(-0.07)};
+        const auto bus = addElectricDevice(layout, R::bus, P{T(-0.12), T(-0.14), T(-0.08)}, P{T(0.04), T(0.025), T(0.035)});
+        const auto battery = addElectricDevice(layout, R::battery, P{T(0.05), T(-0.20), T(-0.20)},
+                                               P{T(0.09), T(0.06), T(0.07)});
+        const auto socket = addElectricDevice(layout, R::groundPower, P{T(0.05), T(-0.272), T(-0.16)},
+                                              P{T(0.02), T(0.012), T(0.02)});
+        const auto generator = addElectricDevice(layout, R::generator, generatorAt, P{T(0.05), T(0.035), T(0.035)});
+        const auto instruments = addElectricDevice(layout, R::instruments, P{T(0.12), T(0.15), T(-0.10)},
+                                                   P{T(0.03), T(0.02), T(0.025)});
+        addWire(layout, battery, bus, T(25));
+        addWire(layout, socket, bus, T(25));
+        addWire(layout, generator, bus, T(10));
+        addWire(layout, instruments, bus, T(1.5));
+        if (p.inertiaStarter) {
+            const auto motor = addElectricDevice(layout, R::starterMotor, P{crankRear - T(0.07), T(0), T(0)},
+                                                 P{T(0.025), T(0.03), T(0.03)});
+            addWire(layout, motor, bus, T(16));
+        }
+        layout.shafts.push_back({ShaftRole::accessory, P{crankRear - T(0.01), generatorAt[1], generatorAt[2]},
+                                 P{generatorAt[0] - T(0.05), generatorAt[1], generatorAt[2]}, T(0.008),
+                                 p.electrical->generatorDriveRatio});
+        layout.shell.push_back(S::cylinder(P{crankRear + T(0.005), generatorAt[1], generatorAt[2]},
+                                           P{generatorAt[0] + T(0.05), generatorAt[1], generatorAt[2]}, T(0.022),
+                                           T(0.022)));
+    }
+    // Effective density of the V8's aluminium crankcase and blocks over the shell's space: with the fittings, the dry mass.
+    layout.castingDensity_kg_m3 = T(720);
+    return layout;
+}
 
 /*
     The firing order is 1-8-4-3-6-5-7-2, with cylinders 1/3/5/7 on bank A and 2/4/6/8 on bank B.
@@ -1956,10 +2915,13 @@ CombustionEngine<T> createV8AircraftEngine(const V8AircraftEngineParameters<T>& 
     const T clearanceVolume_m3 = sweptVolume_m3 / (p.compressionRatio - T(1));
 
     // Bank A indices are cylinders 1/3/5/7; bank B indices are 2/4/6/8.
-    // Firing order 1-8-4-3-6-5-7-2, evenly spaced over 720 crank degrees.
+    // Firing order 1-8-4-3-6-5-7-2, evenly spaced over 720 crank degrees. The crankshaft turns right-handed
+    // about +x (from +z toward -y), bank A leans to -y and each bank B cylinder reaches top dead centre one bank
+    // angle before its bank A partner on the same crank pin (1-2, 3-4, 5-6, 7-8): a cross-plane crankshaft with
+    // four throws.
     constexpr std::array<T, V8Pipe::cylinderCount> firingCycleAngle_deg{
         0, 270, 450, 540, 630, 180, 360, 90};
-    const T bankAngleShift_rad = p.bankAngle_rad - T(90) * degree;
+    const T bankAngleShift_rad = T(90) * degree - p.bankAngle_rad;
 
     CombustionEngine<T> engine(std::size_t(0));
     for (std::size_t bank = 0; bank < 2; ++bank) {
@@ -2015,7 +2977,9 @@ CombustionEngine<T> createV8AircraftEngine(const V8AircraftEngineParameters<T>& 
         const T firingAngle_rad = firingCycleAngle_deg[i] * degree + (bankB ? bankAngleShift_rad : T(0));
         auto& cylinder = engine.addCylinder(V8Pipe::cylinder(i), p.stroke_m, pistonArea_m2, clearanceVolume_m3,
                                             std::nullopt, T(0), p.pistonMass_kg);
-        const T axialPosition_m = (T(i % 4) - T(1.5)) * (p.bore_m + T(0.025));
+        // Side-by-side rods: bank A's big end runs ahead of its bank B partner's on the shared crank pin.
+        const T axialPosition_m = (T(i % 4) - T(1.5)) * (p.bore_m + T(0.025))
+                                  + (bankB ? -p.bankStagger_m : p.bankStagger_m);
         engine.connectPiston(cylinder, -firingAngle_rad, p.normalizedConnetingRodLength,
                              (bankB ? T(0.5) : T(-0.5)) * p.bankAngle_rad, axialPosition_m);
         auto& chamber = engine.getPipeComponent(V8Pipe::cylinder(i));
@@ -2032,6 +2996,7 @@ CombustionEngine<T> createV8AircraftEngine(const V8AircraftEngineParameters<T>& 
     }
     addDualIgnition(engine, p, ignitionCycleAngle_rad,
                     [](std::size_t i) { return V8Pipe::cylinder(i); });
+    engine.setCylinderNumbers({1, 3, 5, 7, 2, 4, 6, 8});
 
     auto& driveshaft = engine.addDriveshaft(p.propellerInertia_kgm2, p.propellerBearingFriction_Nms, p.reductionGearRatio);
     driveshaft.setPropeller(p.propeller);
@@ -2045,5 +3010,9 @@ CombustionEngine<T> createV8AircraftEngine(const V8AircraftEngineParameters<T>& 
         jackets.push_back(V8Pipe::cylinder(i));
     }
     engine.addCoolantSystem(p.coolantSystem, jackets);
+    if (p.electrical) {
+        engine.addElectricalSystem(*p.electrical);
+    }
+    engine.setLayout(v8EngineLayout(engine.getEngineLayout()->cylinders, p));
     return engine;
 }

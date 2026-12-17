@@ -25,6 +25,7 @@ public:
             throw std::invalid_argument("Piston mount geometry must be finite");
         }
         setNormalizedConnetingRodLength(normalizedConnetingRodLength);
+        this->bankAngle_rad = bankAngle_rad;
         lateralDirection = std::sin(bankAngle_rad);
         verticalDirection = std::cos(bankAngle_rad);
         this->axialPosition_m = axialPosition_m;
@@ -57,6 +58,10 @@ public:
     T getPistonMass_kg() const { return cylinder->getPistonMass_kg(); }
     T getPistonForce_N() const { return cylinder->getPistonForce_N(); }
     Cylinder<T>& getCylinder() const { return *cylinder; }
+    T getBankAngle_rad() const { return bankAngle_rad; }
+    T getAxialPosition_m() const { return axialPosition_m; }
+    T getCrankShaftAngleOffset_rad() const { return crankShaftAngleOffset_rad; }
+    T getNormalizedConnetingRodLength() const { return normalizedConnetingRodLength; }
 
     // Drop is toward the crankshaft; the block reaction is along the opposite (outward) direction.
     void addBlockReaction(typename EngineBlock<T>::Load& load, T reaction) const {
@@ -91,6 +96,7 @@ private:
     }
 
     T crankShaftAngleOffset_rad;
+    T bankAngle_rad;
     T lateralDirection;
     T verticalDirection;
     T axialPosition_m;

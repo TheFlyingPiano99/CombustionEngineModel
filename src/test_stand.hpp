@@ -325,28 +325,60 @@ namespace test_stand {
     // position runs from -1, left of the propeller as seen from the front (-Y), through 0 on the crankshaft axis
     // to +1 on the right (+Y), smokeRakeReach propeller radii out to either side. A level rake moves from just
     // above the deck (-1) through the crankshaft axis (0) up to smokeRakeReach radii, below the domain's top.
+    // spacing scales the gap between the nozzles (1: 0.65 propeller radii to either side of the rake's middle);
+    // the nozzles always stay inside the airflow's box.
+    constexpr float minSmokeNozzleSpacing = 0.25f;
+    constexpr float maxSmokeNozzleSpacing = 2.5f;
     inline SmokeRake smokeRake(EngineSceneModel model, float propellerDiameter_m,
-                               float position = defaultSmokeRakePosition, bool horizontal = false) {
+                               float position = defaultSmokeRakePosition, bool horizontal = false,
+                               float spacing = 1) {
         const float radius = 0.5f * propellerDiameter_m;
         const auto stand = layout(model);
+        const auto domain = airflowDomain(model, propellerDiameter_m);
         position = std::clamp(position, -1.0f, 1.0f);
+        spacing = std::clamp(spacing, minSmokeNozzleSpacing, maxSmokeNozzleSpacing);
         const float x = stand.propellerHubX_m + 0.9f * radius;
-        const float half = 0.65f * radius;
+        const float margin = 0.1f * radius;
         if (!horizontal) {
             const float y = smokeRakeReach * radius * position;
+            const float half = std::min(0.65f * radius * spacing,
+                                        std::max(0.05f * radius, std::min(-domain.min_m[2], domain.max_m[2]) - margin));
             return {x, {y, -half}, {y, half}, 15, false};
         }
-        const auto domain = airflowDomain(model, propellerDiameter_m);
         const float low = domain.min_m[2] + 0.2f * radius;
         const float high = std::min(smokeRakeReach * radius, domain.max_m[2] - 0.2f * radius);
         const float z = position < 0 ? -position * low : position * high;
+        const float half = std::min(0.65f * radius * spacing,
+                                    std::min(-domain.min_m[1], domain.max_m[1]) - margin);
         return {x, {-half, z}, {half, z}, 15, true};
     }
 
-    inline CFD_simulation::Settings airflowSettings(EngineSceneModel model, float propellerDiameter_m,
-                                                    const EngineerGirl& engineer,
-                                                    const FlowObstaclePose& obstaclePose = {}) {
+    /*
+        The propeller spinner and its backplate, sized on the V8's 2.1 m propeller: x of the backplate's rear face,
+        of the cone's base and of its tip, and the radius, in the block frame (m).
+    */
+    struct Spinner {
+        float backplateX_m, baseX_m, tipX_m, radius_m;
+    };
+
+    inline Spinner spinner(EngineSceneModel model, float propellerDiameter_m) {
+        const float hub = layout(model).propellerHubX_m;
+        const float k = propellerDiameter_m / 2.1f / unitsPerMeter;
+        return {hub - 0.28f * k, hub - 0.18f * k, hub + 0.77f * k, 0.56f * k};
+    }
+
+    /*
+        The air of the test stand. The engine's CFD body is its layout: every shell part, and the vessels hanging
+        outside it (oil tank and cooler, carburettor, header tank, the electric devices) as engine block obstacles the air presses on.
+        The radiators are porous cores the air flows through, losing pressure on the way. The spinner turns
+        with the propeller but blocks the air like a part of the block.
+    */
+    template <class T>
+    CFD_simulation::Settings airflowSettings(EngineSceneModel model, float propellerDiameter_m,
+                                             const EngineerGirl& engineer, const EngineLayout<T>& engine,
+                                             const FlowObstaclePose& obstaclePose = {}) {
         using Obstacle = CFD_simulation::Obstacle;
+        using Vec3 = CFD_simulation::Vec3;
         const auto stand = layout(model);
         const float radius = 0.5f * propellerDiameter_m;
         const float deck = deckHeight_m(model, propellerDiameter_m);
@@ -363,40 +395,55 @@ namespace test_stand {
                              * (settings.domainMax_m[2] - settings.domainMin_m[2]);
         settings.targetCellCount = std::min<std::size_t>(std::size_t(100000 * volume / coreVolume), 300000);
         settings.blockCentre_m = {};
-        const auto block = [&](CFD_simulation::Vec3 centre, CFD_simulation::Vec3 half) {
-            settings.obstacles.push_back(Obstacle{Obstacle::Shape::box, centre, half, 0, true});
-        };
-        const auto nose = [&](float from_m, float radius_m) {
-            settings.obstacles.push_back(Obstacle{Obstacle::Shape::capsule, {from_m, 0, 0},
-                                                  {stand.propellerHubX_m + 0.15f * stand.size, 0, 0}, radius_m,
-                                                  true});
-        };
-        switch (model) {
-        case EngineSceneModel::v12:
-            block({0, 0, -0.06f}, {0.56f, 0.21f, 0.16f});
-            block({0, 0, -0.27f}, {0.46f, 0.15f, 0.06f});
-            block({0, 0.17f, 0.30f}, {0.52f, 0.13f, 0.15f});
-            block({0, -0.17f, 0.30f}, {0.52f, 0.13f, 0.15f});
-            block({-0.74f, 0, -0.05f}, {0.13f, 0.20f, 0.22f});
-            nose(0.56f, 0.21f);
-            break;
-        case EngineSceneModel::singleTwoStroke:
-            block({0, 0, 0}, {0.04f, 0.055f, 0.055f});
-            block({0, 0, 0.085f}, {0.048f, 0.048f, 0.05f});
-            block({-0.17f, -0.085f, -0.02f}, {0.13f, 0.03f, 0.03f});
-            nose(0.04f, 0.03f);
-            break;
-        case EngineSceneModel::v8:
-        default:
-            block({0, 0, -0.02f}, {0.29f, 0.114f, 0.077f});
-            block({0, 0, -0.102f}, {0.23f, 0.085f, 0.04f});
-            block({0, 0.171f, 0.128f}, {0.27f, 0.08f, 0.071f});
-            block({0, -0.171f, 0.128f}, {0.27f, 0.08f, 0.071f});
-            block({0, 0, 0.122f}, {0.242f, 0.06f, 0.045f});
-            settings.obstacles.push_back(Obstacle{Obstacle::Shape::capsule, {0.28f, 0, 0},
-                                                  {std::min(0.66f, propellerHubX_m + 0.15f), 0, 0}, 0.15f, true});
-            break;
+        const auto vec = [](const LayoutPoint<T>& p) { return Vec3{float(p[0]), float(p[1]), float(p[2])}; };
+        // A quarter cell of growth keeps parts thinner than a cell in the flow without fattening the block.
+        constexpr float margin_cells = 0.25f;
+        for (const auto& part : engine.shell) {
+            Obstacle obstacle;
+            obstacle.partOfEngineBlock = true;
+            obstacle.margin_cells = margin_cells;
+            obstacle.a = vec(part.a_m);
+            obstacle.b = vec(part.b_m);
+            if (part.shape == ShellShape::box) {
+                const float roll = float(part.roll_rad);
+                obstacle.shape = Obstacle::Shape::orientedBox;
+                obstacle.forward = {1, 0, 0};
+                obstacle.side = {0, std::cos(roll), -std::sin(roll)};
+            } else {
+                obstacle.shape = Obstacle::Shape::cylinder;
+                obstacle.radius_m = float(part.radiusA_m);
+                obstacle.radiusB_m = float(part.radiusB_m);
+            }
+            settings.obstacles.push_back(obstacle);
         }
+        for (const auto& vessel : engine.vessels) {
+            const bool outside = !shellContains(engine.shell, vessel.centre_m);
+            if (vessel.role == VesselRole::radiator) {
+                settings.radiators.push_back({vec(vessel.centre_m), vec(vessel.halfSize_m)});
+            } else if (outside) {
+                Obstacle obstacle{Obstacle::Shape::box, vec(vessel.centre_m), vec(vessel.halfSize_m), 0, true};
+                obstacle.margin_cells = margin_cells;
+                settings.obstacles.push_back(obstacle);
+            }
+        }
+        for (const auto& device : engine.electricDevices) {
+            if (!shellContains(engine.shell, device.centre_m)) {
+                Obstacle obstacle{Obstacle::Shape::box, vec(device.centre_m), vec(device.halfSize_m), 0, true};
+                obstacle.margin_cells = margin_cells;
+                settings.obstacles.push_back(obstacle);
+            }
+        }
+        const auto cone = spinner(model, propellerDiameter_m);
+        const auto spinnerPart = [&](float from, float to, float r0, float r1) {
+            Obstacle obstacle{Obstacle::Shape::cylinder, {from, 0, 0}, {to, 0, 0}, r0, true};
+            obstacle.radiusB_m = r1;
+            obstacle.margin_cells = margin_cells;
+            settings.obstacles.push_back(obstacle);
+        };
+        // The cone's profile r = R sqrt(1 - t^3) in two frustums.
+        const float mid = cone.baseX_m + 0.6f * (cone.tipX_m - cone.baseX_m);
+        spinnerPart(cone.backplateX_m, mid, cone.radius_m, cone.radius_m * std::sqrt(1 - 0.216f));
+        spinnerPart(mid, cone.tipX_m, cone.radius_m * std::sqrt(1 - 0.216f), 0.0f);
         for (auto part : engineer.airflowObstacles()) {
             part.group = engineerObstacleGroup;
             settings.obstacles.push_back(part);
@@ -405,7 +452,4 @@ namespace test_stand {
         return settings;
     }
 
-    inline CFD_simulation::Settings airflowSettings(float propellerDiameter_m, const EngineerGirl& engineer) {
-        return airflowSettings(EngineSceneModel::v8, propellerDiameter_m, engineer);
-    }
 }

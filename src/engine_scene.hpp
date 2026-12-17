@@ -9,6 +9,7 @@
 #include <vector>
 #include <raymath.h>
 #include "character_animation.hpp"
+#include "engine_editor.hpp"
 #include "engine_scene_state.hpp"
 #include "test_stand.hpp"
 
@@ -16,6 +17,29 @@ struct EngineSceneVertex {
     Vector3 position;
     Vector3 normal;
     Vector4 material;
+    uint32_t part = 0;      // the moving part it belongs to (see MovingPart); 0 for the propeller and fixed parts
+};
+
+/*
+    A rigid moving part, built once per frame at rest - every angle zero, in the engine block's frame - and moved
+    by EngineScene::getMovingPartTransforms to any moment, so the motion blur can draw it at many moments of
+    one frame.
+*/
+struct MovingPart {
+    enum class Motion {
+        propeller,        // the propeller, turned and placed by EngineScene::getPropellerTransform
+        crank,            // turns about x through centre at ratio times the crankshaft's angle
+        propellerShaft,   // turns about x through centre with the propeller
+        starter,          // turns about x through centre with the inertia starter's flywheel
+        piston,           // slides up its cylinder's axis (index: the layout cylinder)
+        rod,              // the connecting rod between the piston pin and the crank pin (index: the cylinder)
+        valve,            // lifted down its cylinder's axis by the cam (index: the layout valve)
+        planet,           // a reduction gear planet orbiting with the carrier; ratio: sun over planet radius
+    };
+    Motion motion = Motion::propeller;
+    Vector3 centre{};
+    float ratio = 1;
+    std::size_t index = 0;
 };
 
 // A skinned vertex of the engineer's avatar in scene units, with its texture coordinate.
@@ -49,6 +73,18 @@ public:
     // The smoke lines blown from the rake ahead of the propeller and carried by the airflow; on unless switched off.
     void setSmokeLines(bool enabled);
     bool getSmokeLines() const { return smokeLines; }
+    // X-ray: the engine's shell turns 75 % transparent and its insides are drawn from the engine's layout - the
+    // crankshaft, rods and pistons in their liners, camshafts, gears, the inertia starter, and every gas, oil and
+    // coolant pipe coloured by what flows in it (air, fuel charge, exhaust smoke, burning gas). Off by default.
+    void setXRay(bool enabled) { xray = enabled; }
+    bool getXRay() const { return xray; }
+    // Editor mode: the insides are always drawn, as in X-ray mode, and the selected part glows yellow.
+    void setEditor(bool enabled) { editor = enabled; }
+    bool getEditor() const { return editor; }
+    void setSelection(std::optional<engine_editor::PartRef> part) { selection = part; }
+    std::optional<engine_editor::PartRef> getSelection() const { return selection; }
+    // The nearest layout part a scene-space ray from eye along dir meets, with the block where state shakes it.
+    std::optional<engine_editor::PartRef> pick(const EngineSceneState<float>& state, Vector3 eye, Vector3 dir) const;
     // Where the smoke rake stands: upright, -1 left, 0 centre, +1 right (from the front); level, -1 near the
     // deck, 0 on the crankshaft axis, +1 high above it.
     void setSmokeRakePosition(float position) { smokeRakePosition = std::clamp(position, -1.0f, 1.0f); }
@@ -59,6 +95,11 @@ public:
     // 0: thin crisp lines; 1: wide soft smoke that fades soon.
     void setSmokeDiffusion(float diffusion) { smokeDiffusion = std::clamp(diffusion, 0.0f, 1.0f); }
     float getSmokeDiffusion() const { return smokeDiffusion; }
+    // The gap between the rake's nozzles, scaled from the default (see test_stand::smokeRake).
+    void setSmokeNozzleSpacing(float spacing) {
+        smokeNozzleSpacing = std::clamp(spacing, test_stand::minSmokeNozzleSpacing, test_stand::maxSmokeNozzleSpacing);
+    }
+    float getSmokeNozzleSpacing() const { return smokeNozzleSpacing; }
     // The engineer on the deck, drawn and put into the airflow; on unless switched off.
     void setEngineerEnabled(bool enabled);
     bool getEngineerEnabled() const { return engineerEnabled; }
@@ -74,15 +115,23 @@ public:
     // With an airflow, the engineer's skirt and hair are blown by it and push back on it, and the wing is put into
     // it or taken out. The vertices are the engine and stand, then the engineer's extras (procedural engineer,
     // cloth skirt), then the translucent dust and smoke lines, whose alpha is their material's w. The engine and
-    // stand's vertices end with the propeller's, from getPropellerVertexStart() to getMeshVertexCount().
+    // stand's vertices end with the moving parts' (the propeller and, in X-ray mode, the engine's insides), from
+    // getPropellerVertexStart() to getMeshVertexCount().
     const std::vector<EngineSceneVertex>& build(const EngineSceneState<float>& state,
                                                 CFD_simulation* airflow = nullptr);
     std::size_t getMeshVertexCount() const { return meshVertexCount; }
     std::size_t getDustVertexStart() const { return dustVertexStart; }
     std::size_t getPropellerVertexStart() const { return propellerVertexStart; }
-    // The last build's propeller at angle zero in the engine block's frame, and the transform that turns it to
-    // a state's angle and places it with that state's block pose - for motion-blur sub-frames between builds.
+    // The engine's translucent glass and X-ray shell open the dust range, from getDustVertexStart().
+    std::size_t getTranslucentEngineVertexCount() const { return translucentEngine.size(); }
+    // The last build's moving parts at rest in the engine block's frame - the propeller (part 0) first - and the
+    // transforms that move each part (by EngineSceneVertex::part) to a state's moment and place it with that
+    // state's block pose: for motion-blur sub-frames between builds.
     const std::vector<EngineSceneVertex>& getPropellerVertices() const { return propellerVertices; }
+    // How many of those are the propeller's (part 0); the engine's insides follow.
+    std::size_t getPropellerPartVertexCount() const { return propellerPartVertexCount; }
+    std::size_t getMovingPartCount() const { return movingParts.size(); }
+    void getMovingPartTransforms(const EngineSceneState<float>& state, std::vector<Matrix>& transforms) const;
     Matrix getPropellerTransform(const EngineSceneState<float>& state) const;
 
     // The avatar, or null when it is unavailable; its vertices are skinned by the last build, in the order of
@@ -97,7 +146,9 @@ private:
         float smoke{};
         float flame{};
     };
-    void buildMesh(const EngineSceneState<float>& state, std::vector<EngineSceneVertex>& mesh) const;
+    void buildMesh(const EngineSceneState<float>& state, std::vector<EngineSceneVertex>& mesh,
+                   std::vector<EngineSceneVertex>& translucent, std::vector<EngineSceneVertex>& moving,
+                   std::vector<MovingPart>& parts) const;
     void buildPropeller(const EngineSceneState<float>& state, std::vector<EngineSceneVertex>& mesh) const;
     void buildDust(const EngineSceneState<float>& state);
     void buildEngineer();
@@ -109,6 +160,8 @@ private:
     void advanceDust(float dt, CFD_simulation* airflow);
     void buildSmoke();
     void advanceSmoke(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow);
+    void advanceExhaust(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow);
+    void buildExhaust();
 
     struct Dust {
         std::array<float, 3> position_m;
@@ -127,26 +180,37 @@ private:
         bool joinedToOlder;
         float speed_m_s = 0;   // the air's, which stretches and so thins the line
         float fade_s = 0;      // age weighted by speed: fast air spreads the smoke thin, and it fades sooner
+        float density = 1;     // how much smoke it carries (exhaust smoke: the outlet's at release)
     };
     struct SmokeLine {
         std::array<float, 3> nozzle_m;
         std::vector<SmokePuff> puffs;
         float travel_m = 0;
+        std::array<float, 3> jet_m_s{};   // an exhaust outlet's gas leaving it, slowed by the air it mixes into
+        float radius_m = 0;               // an exhaust outlet's bore
     };
     static constexpr float smokeLife_s = 3;          // in still air
     static constexpr float smokeFastFade_m_s = 6;    // at this air speed, smoke fades twice as fast
     static float smokeFadeRate(float speed_m_s) { return 1 + std::max(speed_m_s, 0.0f) / smokeFastFade_m_s; }
     float smokeLife() const { return smokeLife_s * (1 - 0.8f * smokeDiffusion); }
+    static constexpr float exhaustLife_s = 0.8f;
+    static constexpr float exhaustJet_m_s = 14;
+    static constexpr float exhaustJetDecay_s = 0.035f;
     float propellerDiameter() const { return engineerPropellerDiameter_m > 0 ? engineerPropellerDiameter_m : 2.1f; }
 
     EngineSceneState<float> previous;
     bool sampled = false;
     std::array<Plume, 2> plumes{};
+    std::vector<Plume> outletPlumes;     // per layout pipe route; only exhaust outlets'
+    std::vector<SmokeLine> exhaustLines; // per exhaust outlet, while an airflow carries them
     std::optional<EngineerGirl> engineer;
     EngineSceneModel engineerModel = EngineSceneModel::v8;
     float engineerPropellerDiameter_m = 0;
     std::vector<EngineSceneVertex> vertices;
-    std::vector<EngineSceneVertex> propellerVertices;
+    std::vector<EngineSceneVertex> propellerVertices;   // every moving part at rest, the propeller first
+    std::vector<MovingPart> movingParts;
+    std::size_t propellerPartVertexCount = 0;
+    std::vector<Matrix> partTransforms;
     std::size_t propellerVertexStart = 0, meshVertexCount = 0, dustVertexStart = 0;
     std::vector<Dust> dust;
     float dustSpawnClock = 0;
@@ -156,9 +220,14 @@ private:
     bool wing = true;
     test_stand::FlowObstaclePose flowObstaclePose;
     bool smokeLines = true;
+    bool xray = false;
+    bool editor = false;
+    std::optional<engine_editor::PartRef> selection;
+    std::vector<EngineSceneVertex> translucentEngine;   // the X-ray shell and gas columns, drawn with the dust
     float smokeRakePosition = test_stand::defaultSmokeRakePosition;
     bool smokeRakeHorizontal = false;
     float smokeDiffusion = 0;
+    float smokeNozzleSpacing = 1;
     bool engineerEnabled = true;
     std::optional<std::array<float, 2>> engineerFeet_m;   // her default spot unless placed
     std::optional<float> engineerHeading_rad;

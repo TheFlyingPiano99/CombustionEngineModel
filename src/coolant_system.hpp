@@ -1,12 +1,14 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 #include "constants.hpp"
 #include "crankshaft.hpp"
 #include "driveshaft.hpp"
+#include "engine_layout.hpp"
 #include "lubrication.hpp"
 #include "mechanical_component.hpp"
 #include "pipe_component.hpp"
@@ -19,9 +21,11 @@
     the oil cooler's heat, and gives heat to the air through the radiator and the block surface.
     The thermostat keeps the radiator shut (only a leak passes) until the coolant reaches its opening
     temperature, so a cold engine warms up quickly; fully open, the pump flow goes through the radiator.
-    The radiator is a crossflow exchanger (epsilon-NTU, both fluids unmixed) whose air flow is the propeller
-    slipstream; its conductance grows with the air speed (Re^0.8). Above the boiling point at the pressure cap the
+    The radiator is a crossflow exchanger (epsilon-NTU, both fluids unmixed). Its air speed is the mean speed
+    through the radiator cores in the airflow simulation when one runs around the engine, otherwise an estimate
+    from the propeller slipstream; its conductance grows with the air speed (Re^0.8). Above the boiling point at the pressure cap the
     jackets blanket with vapour and pass less heat, so an overheated engine runs away instead of recovering.
+    The radiator cores' geometry (setRadiators) fixes their face area.
 */
 template<class T>
 struct CoolantSystemParameters {
@@ -38,6 +42,9 @@ struct CoolantSystemParameters {
     T radiatorConductance_W_K = T(3000);       // UA at the reference air speed
     T referenceAirSpeed_m_s = T(25);
     T slipstreamFactor = T(1.5);               // radiator air speed / mean propeller disc inflow
+    // The CFD's speed through a radiator core over the free slipstream speed the radiator is rated in: the core's
+    // pressure loss (CFD_simulation::Settings::Radiator) slows the air through it to about this share.
+    T coreSpeedRatio = T(0.45);
     T minimumAirSpeed_m_s = T(1.5);            // breeze and natural convection
     T airDensity_kg_m3 = T(1.2);
     T airSpecificHeat_J_kgK = T(1005);
@@ -91,8 +98,10 @@ public:
         const T pumpFlow = p.pumpDisplacement_m3_per_rad * std::abs(crankshaft->getSpeed_rad_s());
         radiatorFlow_m3_s = pumpFlow * (p.thermostatLeak + (T(1) - p.thermostatLeak) * opening);
         const auto* propeller = driveshaft ? driveshaft->getPropeller() : nullptr;
+        const auto simulated = propeller ? propeller->getRadiatorAirSpeed_m_s() : std::optional<T>{};
         airSpeed_m_s = std::max(p.minimumAirSpeed_m_s,
-                                propeller ? p.slipstreamFactor * std::abs(propeller->getMeanInflow_m_s()) : T(0));
+                                simulated ? std::abs(*simulated) / p.coreSpeedRatio
+                                : propeller ? p.slipstreamFactor * std::abs(propeller->getMeanInflow_m_s()) : T(0));
         const T airCapacity = p.airDensity_kg_m3 * p.radiatorFaceArea_m2 * airSpeed_m_s * p.airSpecificHeat_J_kgK;
         const T coolantCapacity = radiatorFlow_m3_s * p.coolantDensity_kg_m3 * p.coolantSpecificHeat_J_kgK;
         T radiator_W = T(0);
@@ -132,6 +141,22 @@ public:
 
     T heatCapacity_J_K() const { return p.coolantMass_kg * p.coolantSpecificHeat_J_kgK + p.blockHeatCapacity_J_K; }
 
+    // The radiator cores, in the block frame, the air flowing along x through them; they set the face area.
+    void setRadiators(std::vector<VesselLayout<T>> cores) {
+        T area = T(0);
+        for (const auto& core : cores) {
+            if (core.role != VesselRole::radiator || !(core.halfSize_m[0] > T(0) && core.halfSize_m[1] > T(0)
+                                                       && core.halfSize_m[2] > T(0))) {
+                throw std::invalid_argument("Radiator cores need the radiator role and positive sizes");
+            }
+            area += radiatorFaceArea_m2(core);
+        }
+        radiators = std::move(cores);
+        p.radiatorFaceArea_m2 = area;
+    }
+    const std::vector<VesselLayout<T>>& getRadiators() const { return radiators; }
+    T getRadiatorFaceArea_m2() const { return p.radiatorFaceArea_m2; }
+
 private:
     static constexpr T smoothingTime_s = T(0.2);
     static constexpr T vapourBlanketRange_K = T(10);
@@ -161,7 +186,8 @@ private:
             || !(p.pumpDisplacement_m3_per_rad >= T(0)) || !positive(p.thermostatOpening_K)
             || !(p.thermostatFullyOpen_K > p.thermostatOpening_K) || !(p.thermostatLeak >= T(0) && p.thermostatLeak <= T(1))
             || !(p.radiatorFaceArea_m2 >= T(0)) || !(p.radiatorConductance_W_K >= T(0))
-            || !positive(p.referenceAirSpeed_m_s) || !(p.slipstreamFactor >= T(0)) || !positive(p.minimumAirSpeed_m_s)
+            || !positive(p.referenceAirSpeed_m_s) || !(p.slipstreamFactor >= T(0)) || !positive(p.coreSpeedRatio)
+            || !positive(p.minimumAirSpeed_m_s)
             || !positive(p.airDensity_kg_m3) || !positive(p.airSpecificHeat_J_kgK) || !positive(p.ambientTemperature_K)
             || !(p.surfaceConductance_W_K >= T(0)) || !positive(p.boilingTemperature_K)
             || !(p.boilingJacketConductance >= T(0) && p.boilingJacketConductance <= T(1))) {
@@ -175,6 +201,7 @@ private:
     const Crankshaft<T>* crankshaft;
     const Driveshaft<T>* driveshaft;
     LubricationSystem<T>* lubrication;
+    std::vector<VesselLayout<T>> radiators;
     double temperature_K;  // double: per-step changes are below float resolution
     T opening = T(0);
     T radiatorFlow_m3_s = T(0);
