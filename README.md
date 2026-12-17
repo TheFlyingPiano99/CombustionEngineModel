@@ -568,21 +568,21 @@ float bowl, with a LOW FUEL lamp below 10 %), an OVERSPEED lamp, throttle/mixtur
 history charts and an oscilloscope of the exhaust pressure that drives the sound. The engine block CRT overlays
 an exaggerated moving outline on its rest pose and gives actual XYZ displacement in millimeters and
 roll/pitch/yaw in degrees. X points along the crankshaft, Y is lateral and Z is up. The engine starts at 10 %
-throttle with the magnetos on. The inertia starter has a spring-loaded three-position switch: hold it down (**S**,
+throttle with the magnetos off. The inertia starter has a spring-loaded three-position switch: hold it down (**S**,
 or the mouse on the switch's lower half, WIND) to wind the flywheel up, then hold it up (**D**, or the upper half,
 ENG) to mesh the jaw and crank the engine. Released, it springs back to the middle, where the flywheel is
 disengaged and coasts. The flywheel bar beside the switch shows the flywheel speed: amber while winding or
 coasting, green while meshed and red while the clutch slips. When the crank speed, averaged over 0.25 s of
 simulated time, gets well into the tachometer's red arc (2300 rpm on the V8, 4300 rpm on the V12 and 7600 rpm on
-the two-stroke), the overspeed protection switches every magneto off and lights the OVERSPEED lamp. The lamp stays lit until the engine is
-back below the top of the green arc; the magnetos must then be switched on again by hand. The levers can also be
-dragged with the mouse, the magneto switches and the mute lamp clicked and the starter button held. The volume lever starts at 80 % and
+the two-stroke), the OVERSPEED warning lights and stays lit until the engine is back below the top of the green
+arc. It does not cut the ignition. The levers can also be dragged with the mouse, the magneto and mute
+switches clicked, and the starter control held. The volume lever starts at 80 % and
 is mapped to amplitude squared so that equal lever steps sound about equally loud. The propeller gear ratio
 (crankshaft speed / propeller speed, 0.5 to 4.0, 1.00 for the direct-drive V8) is shown in the corner of the
 tachometer plate. Change it with the keys, the brass arrow buttons or the mouse wheel over the readout.
 Shifting with the clutch engaged re-locks the shafts at the new ratio while conserving angular momentum. A
 higher ratio turns the propeller slower, so it loads the engine less and the engine revs higher. A reset
-restores the factory ratio. The TIP VORTEX and PROPWASH lamps in the top-right corner of the tachometer plate
+restores the factory ratio. The TIP VORTEX and PROPWASH switches in the top-right corner of the tachometer plate
 switch the propeller sounds; click them or use the keys.
 
 The V8 and V12 propellers have variable pitch. The PITCH plate on the second header row shows the blade
@@ -608,22 +608,17 @@ that pipe's outward exhaust flow; flame bursts require fuel actually burning
 in the pipe with outward flow. Each outlet has its own flame, lit only while the gas in the simulated pipe
 behind it is burning, so a single misfiring stub flames on its own. With the CFD running, the exhaust smoke is
 released as streaklines like the smoke rake's (below), grey instead of white and short-lived (about a third of a second), carried away by the
-propeller wash. Both kinds of smoke tube narrow to a point as they fade out. Without a CFD field, stylized puffs
+propeller wash. The exhaust tubes narrow and fade to fully transparent at their tips. Without a CFD field, fading puffs
 are drawn instead.
 
 The view has motion blur on the fast movers only: the propeller and, in X-ray mode, the engine's moving insides
 (pistons, rods, crankshaft, camshafts, valves, gears and the starter flywheel). Everything else, including the
-shell, stays sharp. The interior is blurred the same way as the propeller described here, into its own
-accumulation layer that is laid under the translucent shell. The rest of the scene is drawn once per frame
-into a floating-point image and a depth image. The propeller is then drawn 256 times: at the current moment and
-at 255 earlier moments spread over roughly the last frame interval. Its angle is stepped back along the
-driveshaft speed, and the block pose is interpolated toward the previous frame. The propeller mesh is built once
-per frame, and each sub-frame only gets its own transform. Each sub-frame adds its colour, times that pixel's
-shutter weight, into one accumulation image, and is hidden wherever the static scene's depth is nearer. A depth
-pre-pass per sub-frame keeps overlapping parts from counting twice. A full-screen pass then lays the propeller
-over the static scene: the share of a pixel's total shutter weight that the propeller did not cover shows the
-scene behind it. No per-sub-frame images are stored, so the sub-frame count costs propeller draws only. The shutter length (80–115 % of the frame interval) and the sub-frame phase are jittered randomly
-every frame, so the blades do not lock into a "standing propeller" strobe.
+shell, stays sharp. The static scene, including the X-ray cutaway, is drawn once into colour and depth images.
+The propeller and moving internals then share one accumulation pass. At each shutter sample a depth pre-pass
+finds the nearest moving surface, and the static depth hides that surface wherever the static scene is closer.
+The visible moving surfaces contribute their shutter-weighted colour. The full-screen resolve mixes in the
+static scene for the uncovered part of the exposure. Only the moving meshes are drawn repeatedly, up to 256
+samples, and their sub-frame timing is jittered so the blades do not lock into a standing-propeller strobe.
 
 By default the mix simulates a rolling shutter, like a phone camera's CMOS sensor read out line by line. Each
 sub-frame's weight is a function of the pixel row: every row sees a tent-shaped exposure window about a third as
@@ -644,15 +639,20 @@ The CAMERA button in the dashboard header opens the camera dialog:
 - **DEFAULTS** brings back 4 ms, 10 ms and 50 %;
 - **X-RAY** (or the X key in the view) shows the engine's insides.
 
-In X-ray mode the outer shell is drawn 75 % transparent, and the engine's working parts show through it. You can see:
+In X-ray mode, the casing faces turned toward the camera disappear; grazing faces stay opaque to show the
+outline. Cylinder liners and gas pipes use faint, smooth alpha blending instead of stippling. Their gas contents
+add a slight tint, and opaque parts stay visible through the glass. With motion blur, the nearest glass depth
+keeps the tint from painting over foreground moving parts. In **CAMERA**, use **HIDE ALL X-RAY GROUPS** and
+switch on just the groups you want to inspect. **SHOW ALL X-RAY GROUPS** restores the full cutaway. These controls don't change
+the simulation or the editor's complete view. You can see:
 - the pistons with their rings, wrist pins and connecting rods;
 - the crankshaft with its throws, webs and counterweights, and the main bearings;
-- the camshafts, glass cylinder liners and spark plugs;
+- the camshafts, glass cylinder liners, spark plugs and poppet valves, whose heads and stems move away from
+  their fixed seats and guides by the simulated valve lift;
 - the propeller shaft, the reduction gear's sun, planets and ring, and the inertia starter's flywheel and jaw;
 - the intake, transfer and exhaust pipes as glass with their contents, and the oil and coolant pipes inside the shell.
 
-The oil tank, oil cooler, pumps, radiators and the oil and coolant pipes outside the shell are always drawn, so nothing
-appears or sticks out only in X-ray mode.
+The oil tank, oil cooler, pumps, radiators and exterior oil and coolant pipes remain visible in normal view.
 
 All of it comes from the engine's `EngineLayout` ([engine_layout.hpp](src/engine_layout.hpp)):
 - **Cylinders** are taken straight from the physics. Each piston link's axial position, bank angle and crank offset come from it, and so do each cylinder's bore, stroke, rod length and clearance. Each piston is drawn at the drop the slider-crank physics gives it. Its rod runs to the crank pin, and vee partners share one pin.
@@ -677,7 +677,8 @@ The contents are colour-coded:
 - **Gas:** pale blue for air, grey for exhaust smoke, amber for fuel mixture. It turns red when hot, and a bright flickering core shows where a flame is burning.
 - **Oil:** shows its temperature.
 - **Coolant:** turns white when it boils.
-- **Flow:** dashes move along the oil and coolant pipes with the flow.
+- **Flow:** dashes move along the oil and coolant pipes with the flow. Coolant dashes are absent with no
+  radiator flow, even if the thermostat is open.
 
 The exterior headers, ejector stubs and expansion chamber also follow the layout routes.
 
@@ -702,6 +703,10 @@ The ELECTRIC dialog switches the battery master, the ground power cart and the g
 voltage, the battery's charge and current, the generator's speed, current and state (ONLINE, CUT-OUT, LIMIT),
 and every device's voltage and current. In X-ray mode the wires are coloured by voltage, glow with their current
 density, and dashes move along them in the direction of the current.
+
+The **INSTRUMENTS** switch supplies the electrical gauges: power, fuel flow, air/fuel ratio and blower RPM.
+Without that supply, their readouts show zero and their needles return to the bottom of the scale. The
+tachometer, pressure and temperature gauges, warning lamps and diagnostic plots remain available.
 
 The simulator starts cold and dark, including after a reset or engine change. The battery, ground power,
 generator field, electrical loads and ignition magnetos start off. To use the inertia starter, enable the
@@ -833,7 +838,7 @@ factory engine.
 
 The header's CAMERA, SMOKE, AVATAR and OBSTACLE buttons each open a floating dialog over the dashboard. Drag a
 dialog by its title bar and close it with its X (or the button again). Drag the sliders, or turn the mouse wheel
-over them; click the lamps, the buttons and the arrows. Several dialogs can be open at once; the one clicked last
+over them; click the toggle switches, buttons and arrows. Several dialogs can be open at once; the one clicked last
 is on top.
 
 The propeller wash comes from a coarse CFD grid around the stand. Its boundaries are open to still ambient air:

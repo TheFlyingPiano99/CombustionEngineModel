@@ -15,7 +15,7 @@ struct EngineGaugeRanges {
     float tachometerGreenFrom_rpm = 900;
     float tachometerGreenTo_rpm = 1700;
     float tachometerRedFrom_rpm = 2000;
-    float overspeedTrip_rpm = 2300;               // well into the red arc: the ignition is cut here
+    float overspeedWarning_rpm = 2300;            // well into the red arc
     float powerMaximum_kW = 200;
     float powerStep_kW = 50;
     float fuelFlowMaximum_kg_h = 50;
@@ -134,7 +134,8 @@ struct EngineDashboardData {
     std::optional<PropellerPitchReading> propellerPitch;   // empty for a fixed-pitch propeller: no pitch plate
     int starterSwitch = 0;                        // starter switch held up (+1, engage) / down (-1, wind) / 0
     std::optional<InertiaStarterReading> inertiaStarter;   // empty for an electric starter
-    bool overspeed = false;                       // over the red line: the ignition has been switched off
+    bool overspeed = false;
+    bool instrumentBusPowered = true;            // the feed for electrically driven gauges
     std::optional<ElectricsReading> electrics;    // empty without an electrical system
     std::optional<EditorReading> editor;          // the editor dialog's rows; empty while the editor is closed
     std::optional<SuperchargerReading> supercharger;   // empty without a supercharger: no boost gauges

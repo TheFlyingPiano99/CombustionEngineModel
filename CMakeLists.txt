@@ -101,7 +101,7 @@ if(ENGINE_VULKAN_VIEW)
     endif()
     set(engine_shader_dir "${CMAKE_CURRENT_BINARY_DIR}/engine_shaders")
     file(MAKE_DIRECTORY "${engine_shader_dir}")
-    foreach(name IN ITEMS engine_scene.vert engine_scene.frag character.vert character.frag
+    foreach(name IN ITEMS engine_scene.vert engine_scene.frag xray_glass.frag character.vert character.frag
                           character_outline.vert character_outline.frag dust.frag fullscreen.vert motion_blur.frag
                           propeller_blur.vert propeller_blur.frag)
         set(source "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/${name}")

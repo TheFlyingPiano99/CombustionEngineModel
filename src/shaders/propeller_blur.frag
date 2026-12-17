@@ -17,8 +17,11 @@ layout(push_constant) uniform Shot {
     float jitter;
     uint seed;
     uint partCount;
+    uint hasGlass;
 } shot;
 layout(set = 0, binding = 1) uniform sampler2D sceneDepth;
+layout(set = 0, binding = 2) uniform sampler2D glassLayer;
+layout(set = 0, binding = 3) uniform sampler2D glassDepth;
 #define LIGHTING_SET 1
 #include "lighting.glsl"
 layout(location = 0) out vec4 pixel;
@@ -54,5 +57,10 @@ void main() {
     float silhouette = dot(n, view) < 0.20 ? 0.42 : 1.0;
     vec3 light = (skyLight(worldPosition, n) + localLight(worldPosition, n, false)) * silhouette;
     vec3 color = surfaceColor.rgb * mix(light, vec3(1.0), surfaceColor.a);
+    // Use the nearest visible glass depth for the faint, blended layer. Foreground movers stay untinted.
+    if (shot.hasGlass != 0u && gl_FragCoord.z > texelFetch(glassDepth, p, 0).r) {
+        vec4 glass = texelFetch(glassLayer, p, 0);
+        color = glass.rgb + (1.0 - glass.a) * color;
+    }
     pixel = vec4(color * weight, weight);
 }

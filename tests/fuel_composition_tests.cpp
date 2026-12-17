@@ -2837,6 +2837,32 @@ void electricPumpsLoadTheBusAndDimTheHangarLamp() {
     require(running.getElectricalStatus()->generatorOnline, "The generator must be on line");
     require(brightest - darkest > 0.02, "Generator and cart in parallel must make the hangar lamp flicker");
 }
+void radiatorFlowRequiresADrivenCoolantPump() {
+    auto engine = createV8AircraftEngine<double>();
+    engine.switchOffElectricalSystems();
+    engine.soakAtTemperature_K(380);
+    const auto radiatorFlow = [&] {
+        return engine.getEngineSceneState({0, 0}, {0, 0}).coolant->flow_m3_s;
+    };
+    const auto step = [&](double crankSpeed) {
+        engine.getCrankshaft()->setSpeed_rad_s(crankSpeed);
+        engine.evolveState(1e-5);
+    };
+    step(0);
+    require(engine.getCoolantState()->thermostatOpening > 0.99, "The hot coolant has an open path through the radiator");
+    near(radiatorFlow(), 0, 0, "An open thermostat cannot circulate coolant when both pumps are stopped");
+    step(150);
+    require(radiatorFlow() > 0, "The mechanical pump circulates coolant with the electrics off");
+    engine.setElectricLoadSwitch(ElectricDeviceRole::coolantPump, true);
+    step(0);
+    near(radiatorFlow(), 0, 0, "An unpowered auxiliary pump cannot circulate coolant");
+    engine.setBatteryMaster(true);
+    for (int i = 0; i < 5000; ++i) {
+        step(0);
+    }
+    require(radiatorFlow() > 0, "The powered auxiliary pump circulates coolant with the crank stopped");
+}
+
 void fuelSupplyFollowsItsPumpsFromAColdStart() {
     auto engine = createV12AircraftEngine<double>();
     engine.switchOffElectricalSystems();
@@ -3897,6 +3923,7 @@ int main() {    const std::array tests = {
         throttleAndMixtureControlTheV8Intake, injectedLiquidFuelJoinsTheCharge, starterCranksOnlyAtCrankingSpeed, inertiaStarterWindsUpAndCranks,
         electricalSystemPowersTheStarterAndCharges,
         electricPumpsLoadTheBusAndDimTheHangarLamp,
+        radiatorFlowRequiresADrivenCoolantPump,
         fuelSupplyFollowsItsPumpsFromAColdStart,
         impellerPassagePumpsAgainstPressure,
         v12SuperchargerBoostsTheManifold,

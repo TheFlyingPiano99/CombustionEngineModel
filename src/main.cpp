@@ -94,7 +94,7 @@ namespace {
          V12Pipe::intake, V12Connection::throttle, V12Pipe::cylinder(0), V12Pipe::cylinderCount,
          {.tachometerMaximum_rpm = 4500, .tachometerStep_rpm = 500, .tachometerGreenFrom_rpm = 1800,
           .tachometerGreenTo_rpm = 3600, .tachometerRedFrom_rpm = 4000,
-          .overspeedTrip_rpm = 4300, .powerMaximum_kW = 1000, .powerStep_kW = 200,
+          .overspeedWarning_rpm = 4300, .powerMaximum_kW = 1000, .powerStep_kW = 200,
           .fuelFlowMaximum_kg_h = 250, .fuelFlowStep_kg_h = 50}},
         {"50 CC TWO-STROKE", EngineSceneModel::singleTwoStroke,
          twoStrokePropellerEngineParameters<float>().propeller->diameter_m,
@@ -109,7 +109,7 @@ namespace {
          TwoStrokePipe::intake, TwoStrokeConnection::throttle, TwoStrokePipe::cylinder, 1,
          {.tachometerMaximum_rpm = 8000, .tachometerStep_rpm = 1000, .tachometerGreenFrom_rpm = 3000,
           .tachometerGreenTo_rpm = 6500, .tachometerRedFrom_rpm = 7000,
-          .overspeedTrip_rpm = 7600, .powerMaximum_kW = 2, .powerStep_kW = 0.5f,
+          .overspeedWarning_rpm = 7600, .powerMaximum_kW = 2, .powerStep_kW = 0.5f,
           .fuelFlowMaximum_kg_h = 2, .fuelFlowStep_kg_h = 0.5f}},
     }};
 
@@ -815,9 +815,7 @@ int main(int argc, char** argv) {
             } catch (const std::exception& error) {
                 status = error.what();
             }
-            // Overspeed protection: once the averaged crank speed is well into the red arc, the ignition is cut
-            // (the magnetos switched off) and the OVERSPEED lamp stays lit until the engine is back below the top
-            // of the green arc. The averaging, over simulated time, keeps brief firing-pulse peaks from tripping it.
+            // Average over firing pulses; the warning stays lit until the engine is back below the green arc's top.
             try {
                 const double simulatedTime_s = engine.getSimulatedTime_s();
                 const float sampleInterval_s = float(std::max(0.0, simulatedTime_s - overspeedSampleTime_s));
@@ -825,16 +823,8 @@ int main(int argc, char** argv) {
                 overspeedRPM += (engine.getCranckshaftRPM() - overspeedRPM)
                               * std::min(1.0f, sampleInterval_s / overspeedAveragingTime_s);
                 const float crankRPM = overspeedRPM;
-                if (crankRPM > profile->ranges.overspeedTrip_rpm) {
-                    if (!overspeed) {
-                        status = "OVERSPEED - ignition switched off";
-                    }
+                if (crankRPM > profile->ranges.overspeedWarning_rpm) {
                     overspeed = true;
-                    for (std::size_t magneto = 0; magneto < engine.getMagnetoCount(); ++magneto) {
-                        if (engine.getMagnetoEnabled(magneto)) {
-                            engine.setMagnetoEnabled(magneto, false);
-                        }
-                    }
                 } else if (crankRPM < profile->ranges.tachometerGreenTo_rpm) {
                     overspeed = false;
                 }
@@ -978,6 +968,7 @@ int main(int argc, char** argv) {
                     .slipping = starter->slipPower_W > 1};
             }
             data.electrics.reset();
+            data.instrumentBusPowered = true;
             if (const auto electrics = engine.getElectricalStatus()) {
                 const auto parameters = engine.getElectricalParameters();
                 ElectricsReading reading{.nominalVoltage_V = parameters.nominalVoltage_V,
@@ -993,6 +984,9 @@ int main(int argc, char** argv) {
                                          .generatorField = electrics->generatorField};
                 for (const auto& device : electrics->devices) {
                     reading.hasGenerator = reading.hasGenerator || device.role == ElectricDeviceRole::generator;
+                    if (device.role == ElectricDeviceRole::instruments) {
+                        data.instrumentBusPowered = device.switchedOn && device.energised && device.voltage_V > 0;
+                    }
                     const bool pump = device.role == ElectricDeviceRole::fuelPump
                                       || device.role == ElectricDeviceRole::primingPump
                                       || device.role == ElectricDeviceRole::coolantPump;

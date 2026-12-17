@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -51,13 +52,23 @@ namespace view_settings {
         float roll_rad = 0;
     };
 
+    enum class XRayGroup { casing, crank, valves, drive, gas, fuel, oil, coolant, electrics, count };
+    struct XRayGroups {
+        std::array<bool, std::size_t(XRayGroup::count)> visible{
+            true, true, true, true, true, true, true, true, true};
+
+        bool operator[](XRayGroup group) const { return visible[std::size_t(group)]; }
+        bool& operator[](XRayGroup group) { return visible[std::size_t(group)]; }
+    };
+
     struct Settings {
         Camera camera;
         SmokeRake smoke;
         Engineer engineer;
         FlowObstacle obstacle;
-        // The engine's outer shell drawn see-through, its moving parts, pipes and their contents inside.
+        // The engine as a view-dependent cutaway, with optional component groups.
         bool xray = false;
+        XRayGroups xrayGroups;
         // Editor mode: the insides always shown, parts picked by clicking them in the 3D view.
         bool editor = false;
     };

@@ -166,15 +166,16 @@ namespace {
     }
 
     // Bat-handle toggle switch: up is on.
-    void drawToggle(Vector2 base, bool on) {
-        DrawCircleV(add(base, {1, 2}), 9, Fade(BLACK, 0.5f));
-        DrawPoly(base, 6, 9, 0, {150, 148, 136, 255});
-        DrawCircleV(base, 6, {84, 82, 74, 255});
-        const Vector2 tip{base.x, base.y + (on ? -16.0f : 16.0f)};
-        DrawLineEx(add(base, {2, 2}), add(tip, {2, 2}), 5, Fade(BLACK, 0.45f));
-        DrawLineEx(base, tip, 5, {200, 200, 190, 255});
-        DrawCircleV(tip, 4.5f, {226, 226, 216, 255});
-        DrawCircleV(add(tip, {-1.5f, -1.5f}), 1.5f, WHITE);
+    void drawToggle(Vector2 base, bool on, float scale = 1) {
+        DrawCircleV(add(base, {scale, 2 * scale}), 9 * scale, Fade(BLACK, 0.5f));
+        DrawPoly(base, 6, 9 * scale, 0, {150, 148, 136, 255});
+        DrawCircleV(base, 6 * scale, {84, 82, 74, 255});
+        const Vector2 tip{base.x, base.y + (on ? -16.0f : 16.0f) * scale};
+        const Vector2 shadow{2 * scale, 2 * scale};
+        DrawLineEx(add(base, shadow), add(tip, shadow), 5 * scale, Fade(BLACK, 0.45f));
+        DrawLineEx(base, tip, 5 * scale, {200, 200, 190, 255});
+        DrawCircleV(tip, 4.5f * scale, {226, 226, 216, 255});
+        DrawCircleV(add(tip, {-1.5f * scale, -1.5f * scale}), 1.5f * scale, WHITE);
     }
 
     /*
@@ -757,19 +758,19 @@ namespace {
         return IsMouseButtonDown(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(GetMousePosition(), area);
     }
 
-    // A propeller sound lamp with its label to the left; clicking anywhere on it switches the sound.
+    // The sound switch and its label share a click target.
     Rectangle soundLampHitArea(Vector2 lamp) {
         return {lamp.x - 92, lamp.y - 11, 106, 22};
     }
 
     void drawPropellerSoundSwitches(const Layout& layout, bool tipVortex, bool propwash) {
-        drawLamp(layout.tipVortexLamp, lampRadius, lampGreen, tipVortex);
+        drawToggle(layout.tipVortexLamp, tipVortex, 0.5f);
         drawEngraved("TIP VORTEX", layout.tipVortexLamp.x - 14, layout.tipVortexLamp.y - 5, 10, cream, Align::right);
-        drawLamp(layout.propwashLamp, lampRadius, lampGreen, propwash);
+        drawToggle(layout.propwashLamp, propwash, 0.5f);
         drawEngraved("PROPWASH", layout.propwashLamp.x - 14, layout.propwashLamp.y - 5, 10, cream, Align::right);
     }
 
-    // A lamp and its engraved label to the right, clicked as one switch
+    // A toggle and its engraved label to the right, clicked as one switch.
     Rectangle labelledLampHitArea(Vector2 lamp) {
         return {lamp.x - 11, lamp.y - 11, 128, 22};
     }
@@ -1082,6 +1083,20 @@ namespace {
                    [](Settings& s, float value) { s.camera.definition = value / 100; });
             button("", "DEFAULTS", [](Settings& s) { s.camera = {}; });
             toggle("X-RAY", settings.xray, [](Settings& s) { s.xray = !s.xray; });
+            if (settings.xray) {
+                using G = view_settings::XRayGroup;
+                button("", "SHOW ALL X-RAY GROUPS", [](Settings& s) { s.xrayGroups.visible.fill(true); });
+                button("", "HIDE ALL X-RAY GROUPS", [](Settings& s) { s.xrayGroups.visible.fill(false); });
+                constexpr std::pair<G, const char*> groups[] = {
+                    {G::casing, "CASING"}, {G::crank, "PISTONS / CRANK"}, {G::valves, "VALVE TRAIN"},
+                    {G::drive, "DRIVE / STARTER"}, {G::gas, "INTAKE / EXHAUST"}, {G::fuel, "FUEL SUPPLY"},
+                    {G::oil, "LUBRICATION"}, {G::coolant, "COOLING"}, {G::electrics, "ELECTRICS"}};
+                for (const auto& [group, label] : groups) {
+                    toggle(label, settings.xrayGroups[group], [group](Settings& s) {
+                        s.xrayGroups[group] = !s.xrayGroups[group];
+                    });
+                }
+            }
             break;
         }
         case 1: {
@@ -1451,13 +1466,19 @@ void GUI::draw(const EngineDashboardData& data) {
         history.pop_front();
     }
 
-    // Instrument needles have some inertia, like the real movements.
+    const bool powered = data.instrumentBusPowered;
+    const float power_kW = powered ? data.power_kW : 0.0f;
+    const float fuelFlow_kg_h = powered ? data.fuelFlow_kg_h : 0.0f;
+    const float airFuelRatio = powered ? data.airFuelRatio : 0.0f;
+    const bool mixtureCut = powered && !(airFuelRatio > 0);
+    const float blowerRPM = powered && data.supercharger ? data.supercharger->impellerRPM : 0.0f;
+
+    // Instrument needles have some inertia, including when a powered gauge falls back to its stop.
     const std::array<float, 12> needleTargets{
-        data.crankshaftRPM, data.propellerRPM, data.manifoldPressure_kPa, data.power_kW, data.fuelFlow_kg_h,
-        data.airFuelRatio > 0 ? data.airFuelRatio : 20.0f, data.exhaustTemperature_K, data.cylinderHeadTemperature_K,
+        data.crankshaftRPM, data.propellerRPM, data.manifoldPressure_kPa, power_kW, fuelFlow_kg_h,
+        mixtureCut ? 20.0f : airFuelRatio, data.exhaustTemperature_K, data.cylinderHeadTemperature_K,
         data.oilTemperature_K, data.coolantTemperature_K,
-        data.supercharger ? data.supercharger->interstagePressure_kPa : 0.0f,
-        data.supercharger ? data.supercharger->impellerRPM : 0.0f};
+        data.supercharger ? data.supercharger->interstagePressure_kPa : 0.0f, blowerRPM};
     const float needleResponse = std::min(1.0f, GetFrameTime() * 10);
     for (std::size_t needle = 0; needle < needles.size(); ++needle) {
         const float target = std::isfinite(needleTargets[needle]) ? needleTargets[needle] : 0.0f;
@@ -1599,7 +1620,7 @@ void GUI::draw(const EngineDashboardData& data) {
                   format("%3.0f%%", data.mixture * 100));
         const char* volumeText = !data.audioAvailable ? "N/A" : format("%3.0f%%", data.volume * 100);
         drawLever(layout.leverSlots[2], data.volume, brass, "VOLUME", "LOUD", "OFF", volumeText);
-        drawLamp(layout.muteLamp, lampRadius, lampRed, data.muted || !data.audioAvailable);
+        drawToggle(layout.muteLamp, data.muted || !data.audioAvailable, 0.55f);
         drawEngraved("MUTE", layout.muteLamp.x, layout.muteLamp.y + 13, 10, dimCream, Align::center);
     }
 
@@ -1628,7 +1649,7 @@ void GUI::draw(const EngineDashboardData& data) {
         drawEngraved("PAUSED", layout.pauseLamp.x + 16, layout.pauseLamp.y - 5, 10, cream);
     }
 
-    // Engine instruments: as many columns as give the dials the largest size
+    // Engine instruments: as many columns as give the dials the largest size.
     {
         const Rectangle& plate = layout.gaugePlate;
         drawPlate(plate);
@@ -1655,19 +1676,19 @@ void GUI::draw(const EngineDashboardData& data) {
             drawGauge(c, r, "POWER", "KW",
                       {.minimum = 0, .maximum = data.ranges.powerMaximum_kW, .majorStep = data.ranges.powerStep_kW,
                        .minorDivisions = 5},
-                      needles[3], format("%.1f", data.power_kW));
+                      needles[3], format("%.1f", power_kW));
         });
         gauges.push_back([&](Vector2 c, float r) {
             drawGauge(c, r, "FUEL FLOW", "KG/H",
                       {.minimum = 0, .maximum = data.ranges.fuelFlowMaximum_kg_h,
                        .majorStep = data.ranges.fuelFlowStep_kg_h, .minorDivisions = 2},
-                      needles[4], format("%.1f", data.fuelFlow_kg_h));
+                      needles[4], format("%.1f", fuelFlow_kg_h));
         });
         gauges.push_back([&](Vector2 c, float r) {
             drawGauge(c, r, "AIR/FUEL", "RATIO",
                       {.minimum = 8, .maximum = 20, .majorStep = 2, .minorDivisions = 2, .greenFrom = 12,
                        .greenTo = 16},
-                      needles[5], data.airFuelRatio > 0 ? format("%.1f", data.airFuelRatio) : "CUT");
+                      needles[5], mixtureCut ? "CUT" : format("%.1f", airFuelRatio));
         });
         gauges.push_back([&](Vector2 c, float r) {
             drawGauge(c, r, "EXH. GAS", "K x100",
@@ -1703,17 +1724,16 @@ void GUI::draw(const EngineDashboardData& data) {
                       needles[9], format("%.0f K", data.coolantTemperature_K));
         });
         if (boosted) {
-            const auto& blower = *data.supercharger;
             gauges.push_back([&](Vector2 c, float r) {
                 drawGauge(c, r, "INTERSTAGE", "KPA",
                           {.minimum = 0, .maximum = 200, .majorStep = 40, .minorDivisions = 2},
-                          needles[10], format("%.1f", blower.interstagePressure_kPa));
+                          needles[10], format("%.1f", data.supercharger->interstagePressure_kPa));
             });
             gauges.push_back([&](Vector2 c, float r) {
                 drawGauge(c, r, "BLOWER", "RPM x1000",
                           {.minimum = 0, .maximum = 30000, .majorStep = 5000, .minorDivisions = 5,
                            .labelDivisor = 1000, .redFrom = 26000},
-                          needles[11], format("%.0f", blower.impellerRPM));
+                          needles[11], format("%.0f", blowerRPM));
             });
         }
         const std::size_t count = gauges.size();
@@ -1748,11 +1768,15 @@ void GUI::draw(const EngineDashboardData& data) {
             drawLamp(position, lampRadius, color, on);
             drawEngraved(label, position.x + 14, position.y - 5, 10, cream);
         };
-        lamp(layout.slowCrankLamp, lampGreen, data.slowCrank, "SLOW CRANK");
+        const auto toggle = [&](Vector2 position, bool on, const char* label) {
+            drawToggle(position, on, 0.5f);
+            drawEngraved(label, position.x + 14, position.y - 5, 10, cream);
+        };
+        toggle(layout.slowCrankLamp, data.slowCrank, "SLOW CRANK");
         if (superchargerShown) {
             const auto& blower = *data.supercharger;
-            lamp(layout.superchargerLamp, lampGreen, blower.engaged, "BLOWER CLUTCH");
-            lamp(layout.superchargerGearLamp, lampAmber, blower.highGear, blower.highGear ? "F.S. GEAR" : "M.S. GEAR");
+            toggle(layout.superchargerLamp, blower.engaged, "BLOWER CLUTCH");
+            toggle(layout.superchargerGearLamp, blower.highGear, blower.highGear ? "F.S. GEAR" : "M.S. GEAR");
             lamp(layout.superchargerSlipLamp, lampRed, blower.slipping, "CLUTCH SLIP");
             const float textLeft = layout.superchargerSlipLamp.x + 120;
             drawFitted(format("EYE %.0f  INTER %.0f  DELIVERY %.0f KPA  %.0f KW", blower.inletPressure_kPa,
@@ -2040,9 +2064,9 @@ void GUI::drawDialogs(const EngineDashboardData& data) {
             }
             case DialogKind::toggle: {
                 const bool on = item.value != 0;
-                const Vector2 lamp{hit.x + 14, rowMiddle};
-                drawLamp(lamp, lampRadius, lampGreen, on);
-                drawText(item.text.c_str(), lamp.x + 16, rowMiddle - 5, 10, on ? cream : dimCream);
+                const Vector2 base{hit.x + 14, rowMiddle};
+                drawToggle(base, on, 0.55f);
+                drawText(item.text.c_str(), base.x + 16, rowMiddle - 5, 10, on ? cream : dimCream);
                 break;
             }
             case DialogKind::button:
