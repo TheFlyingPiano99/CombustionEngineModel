@@ -320,6 +320,32 @@ clutch means it never brakes the engine above that speed. `setStarterEngaged(boo
 on and off; `getStarterTorque_Nm()` returns the current torque. The starter only cranks the engine
 slowly; above cranking speed the engine accelerates on its own combustion. The V12 uses a
 2500 N m starter.
+
+#### Inertia starter
+
+[inertia_starter.hpp](src/inertia_starter.hpp) models an Eclipse-type inertia starter, set up with
+`configureInertiaStarter(InertiaStarterParameters<T>{})`. All three factory engines have one (the
+dashboard uses it instead of the electric starter):
+
+- **Winding**: while `setInertiaStarterWinding(true)` is held, a small motor with a linear torque/speed
+  curve winds a light flywheel up against viscous windage and Coulomb bearing drag. The V12 and V8
+  flywheels reach about 12,700 rpm (35 kJ and 18 kJ) in about ten seconds.
+- **Meshing**: on release, the starter jaw meshes with the crankshaft if the flywheel spins at least
+  `minimumMeshSpeed_rpm`. The flywheel drives the jaw through a reduction gear (`reductionRatio`, 50
+  on the V12, 45 on the V8) and a multi-disc slip clutch.
+- **Clutch**: the clutch pressure builds up over `engageTime_s`. Then the clutch transmits at most
+  `clutchSlipTorque_Nm` at the jaw, with a Stribeck breakaway peak of `clutchBreakawayFactor` at low
+  slip. Below that torque it sticks: the jaw torque matches the jaw and crank speeds within one step,
+  using the reduced inertia of the flywheel (G^2 J) and everything the crank turns.
+- **One way**: the jaw is thrown out once the firing engine overruns it by `overrunMargin` plus
+  `overrunSpeed_rad_s`, or once the flywheel has run down. Holding the button again throws the jaw out
+  and winds again.
+- **Block reaction**: the flywheel's change of angular momentum, from both the motor and the clutch,
+  reacts on the engine block. The reduction gear housing therefore takes the torque difference.
+
+The V12 and V8 jaws crank at about 200 rpm, fast enough for the magnetos to spark. The two-stroke has a
+scaled-down starter whose jaw turns at up to about 2000 rpm. `getInertiaStarterStatus()` returns the
+phase (idle / winding / meshed), flywheel speed and energy, clutch torque, slip speed and slip power.
 `getPipeConnectionTransferredMass_kg(id)` returns the cumulative mass through a connection
 (useful for mean air/fuel flow), and `getDriveshaftLoadPower_W()` the power absorbed by the load.
 
@@ -425,7 +451,7 @@ pressure into sound. Collect one pressure sample (kPa) per simulation step and p
 `synthesizeAudio(exhaustPressureBuffer, dt)`. The mean pressure is removed (20 Hz high-pass), the pulses are
 anti-alias filtered and resampled from the simulation rate to 48 kHz. Then they pass through this chain:
 
-    pulse * gain_per_kPa -> propeller sound -> atmospheric propagation -> compressor
+    pulse * gain_per_kPa -> propeller and starter sound -> atmospheric propagation -> compressor
         -> peak limiter -> volume
 
   [propeller_sound.hpp](src/propeller_sound.hpp) is driven by the propeller speed and the power it absorbs,
@@ -438,6 +464,17 @@ anti-alias filtered and resampled from the simulation rate to 48 kHz. Then they 
 
   Each source can be switched with `setTipVortexSoundEnabled` / `setPropwashSoundEnabled` from any thread;
   it fades over 50 ms.
+
+  [starter_sound.hpp](src/starter_sound.hpp) is driven by the inertia starter's state, which is set with
+  `setStarterOperatingPoint`:
+  - **Wind-up whine**: the flywheel's first gear stage whines at the tooth count times the flywheel speed,
+    rising to a few kHz like a siren. It comes with a once-per-turn unbalance hum, bearing hiss and, while
+    the motor runs, a commutator buzz. The level rises with the square of the flywheel speed, and the whine
+    grows louder while the gears carry the cranking load.
+  - **Clutch slip**: grinding noise whose brightness follows the slip speed, and a stick-slip screech.
+    The screech is a plate resonance struck at a chatter rate that rises with the slip speed. Both grow
+    with the square root of the friction power.
+  - **Jaw knock**: a short thump when the jaw meshes and when it is thrown out.
 - **Atmospheric propagation** (`enableAtmosphere`, `atmosphere`): `AtmosphericPropagation` in
   [atmospheric_propagation.hpp](src/atmospheric_propagation.hpp) simulates how the sound travels outdoors
   from the engine to a listener `listenerDistance_m` (30 m) away. Every path is a fractional delay tap
@@ -524,12 +561,17 @@ plates, a lever quadrant, toggle switches, a guarded starter button and green-ph
 tachometer (crankshaft and propeller), manifold pressure, propeller power,
 fuel flow, air-fuel ratio, exhaust gas, cylinder head, oil (with oil pressure) and coolant temperatures, a fuel
 reserve sight glass (tank plus
-float bowl, with a LOW FUEL lamp below 10 %), throttle/mixture/magneto state, 30 s
+float bowl, with a LOW FUEL lamp below 10 %), an OVERSPEED lamp, throttle/mixture/magneto state, 30 s
 history charts and an oscilloscope of the exhaust pressure that drives the sound. The engine block CRT overlays
 an exaggerated moving outline on its rest pose and gives actual XYZ displacement in millimeters and
 roll/pitch/yaw in degrees. X points along the crankshaft, Y is lateral and Z is up. The engine starts at 10 %
-throttle with the magnetos on; hold **S** to crank it. The levers can also be dragged with the mouse, the
-magneto switches and the mute lamp clicked and the starter button held. The volume lever starts at 80 % and
+throttle with the magnetos on. Hold **S** (or the starter button) to wind the inertia starter up, then release
+it to mesh the jaw and crank the engine. The flywheel bar beside the button shows the flywheel speed: amber while
+winding, green while meshed and red while the clutch slips. When the crank speed, averaged over 0.25 s of
+simulated time, gets well into the tachometer's red arc (2300 rpm on the V8, 4300 rpm on the V12 and 7600 rpm on
+the two-stroke), the overspeed protection switches every magneto off and lights the OVERSPEED lamp. The lamp stays lit until the engine is
+back below the top of the green arc; the magnetos must then be switched on again by hand. The levers can also be
+dragged with the mouse, the magneto switches and the mute lamp clicked and the starter button held. The volume lever starts at 80 % and
 is mapped to amplitude squared so that equal lever steps sound about equally loud. The propeller gear ratio
 (crankshaft speed / propeller speed, 0.5 to 4.0, 1.00 for the direct-drive V8) is shown in the corner of the
 tachometer plate. Change it with the keys, the brass arrow buttons or the mouse wheel over the readout.
@@ -682,7 +724,7 @@ model you choose (VRoid Hub and similar sites list each model's terms).
 | K / Shift+K | Highest audio sample rate up / down (lowered automatically while the sound would stutter) |
 | T | Propeller tip vortex sound on / off |
 | W | Propwash sound on / off |
-| S (hold) | Starter motor |
+| S (hold) | Wind the inertia starter; release to mesh and crank |
 | M | Toggle all magnetos |
 | 1-9 | Toggle a single magneto |
 | C | Engage / disengage the clutch |

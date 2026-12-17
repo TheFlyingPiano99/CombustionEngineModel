@@ -14,6 +14,7 @@ struct EngineGaugeRanges {
     float tachometerGreenFrom_rpm = 900;
     float tachometerGreenTo_rpm = 1700;
     float tachometerRedFrom_rpm = 2000;
+    float overspeedTrip_rpm = 2300;               // well into the red arc: the ignition is cut here
     float powerMaximum_kW = 200;
     float powerStep_kW = 50;
     float fuelFlowMaximum_kg_h = 50;

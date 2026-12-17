@@ -44,6 +44,7 @@ namespace {
     constexpr double oscilloscopeTime_s = 0.05;            // 50 ms of exhaust pressure
     constexpr double flowAveragingTime_s = 0.25;
     constexpr float displaySmoothingTime_s = 0.3f;         // damping of the pulsating pressure/temperature readouts
+    constexpr float overspeedAveragingTime_s = 0.25f;       // of simulated time
     constexpr float initialVolume = 0.8f;                  // volume lever position
     constexpr float minimumGearRatio = 0.5f;               // propeller overdrive limit
     constexpr float maximumGearRatio = 4.0f;               // propeller reduction limit
@@ -83,7 +84,8 @@ namespace {
          {V12Pipe::exhaustBankA, V12Pipe::exhaustBankB}, {V12Connection::tailpipeBankA, V12Connection::tailpipeBankB},
          V12Pipe::intake, V12Connection::throttle, V12Pipe::cylinder(0), V12Pipe::cylinderCount,
          {.tachometerMaximum_rpm = 4500, .tachometerStep_rpm = 500, .tachometerGreenFrom_rpm = 1800,
-          .tachometerGreenTo_rpm = 3600, .tachometerRedFrom_rpm = 4000, .powerMaximum_kW = 1000, .powerStep_kW = 200,
+          .tachometerGreenTo_rpm = 3600, .tachometerRedFrom_rpm = 4000,
+          .overspeedTrip_rpm = 4300, .powerMaximum_kW = 1000, .powerStep_kW = 200,
           .fuelFlowMaximum_kg_h = 250, .fuelFlowStep_kg_h = 50}},
         {"50 CC TWO-STROKE", EngineSceneModel::singleTwoStroke,
          twoStrokePropellerEngineParameters<float>().propeller->diameter_m,
@@ -95,7 +97,8 @@ namespace {
          {TwoStrokePipe::exhaust, TwoStrokePipe::exhaust}, {TwoStrokeConnection::tailpipe, TwoStrokeConnection::tailpipe},
          TwoStrokePipe::intake, TwoStrokeConnection::throttle, TwoStrokePipe::cylinder, 1,
          {.tachometerMaximum_rpm = 8000, .tachometerStep_rpm = 1000, .tachometerGreenFrom_rpm = 3000,
-          .tachometerGreenTo_rpm = 6500, .tachometerRedFrom_rpm = 7000, .powerMaximum_kW = 2, .powerStep_kW = 0.5f,
+          .tachometerGreenTo_rpm = 6500, .tachometerRedFrom_rpm = 7000,
+          .overspeedTrip_rpm = 7600, .powerMaximum_kW = 2, .powerStep_kW = 0.5f,
           .fuelFlowMaximum_kg_h = 2, .fuelFlowStep_kg_h = 0.5f}},
     }};
 
@@ -577,6 +580,8 @@ int main(int argc, char** argv) {
         bool failed = false;
         bool starterEngaged = false;
         bool overspeed = false;
+        float overspeedRPM = 0;                       // crank speed averaged over the firing pulses
+        double overspeedSampleTime_s = 0;
         float volume = initialVolume;
         bool muted = false;
         audio.setVolume(volume * volume);
@@ -619,6 +624,8 @@ int main(int argc, char** argv) {
                 audio.start(engine, profile->exhaustPipes, samplePeriod_s);
                 audioRate.settle();
                 paused = failed = starterEngaged = overspeed = false;
+                overspeedRPM = 0;
+                overspeedSampleTime_s = 0;
                 flowStartTime_s = flowStartMass_kg = flowStartFuel_kg = 0;
                 carburettorFlow_kg_s = fuelFlow_kg_s = 0;
                 data.manifoldPressure_kPa = data.exhaustTemperature_K = std::numeric_limits<float>::quiet_NaN();
@@ -656,11 +663,17 @@ int main(int argc, char** argv) {
             } catch (const std::exception& error) {
                 status = error.what();
             }
-            // Overspeed protection: above the red line the ignition is cut (the magnetos switched off) and the
-            // OVERSPEED lamp stays lit until the engine is back below the top of the green arc.
+            // Overspeed protection: once the averaged crank speed is well into the red arc, the ignition is cut
+            // (the magnetos switched off) and the OVERSPEED lamp stays lit until the engine is back below the top
+            // of the green arc. The averaging, over simulated time, keeps brief firing-pulse peaks from tripping it.
             try {
-                const float crankRPM = engine.getCranckshaftRPM();
-                if (crankRPM > profile->ranges.tachometerRedFrom_rpm) {
+                const double simulatedTime_s = engine.getSimulatedTime_s();
+                const float sampleInterval_s = float(std::max(0.0, simulatedTime_s - overspeedSampleTime_s));
+                overspeedSampleTime_s = simulatedTime_s;
+                overspeedRPM += (engine.getCranckshaftRPM() - overspeedRPM)
+                              * std::min(1.0f, sampleInterval_s / overspeedAveragingTime_s);
+                const float crankRPM = overspeedRPM;
+                if (crankRPM > profile->ranges.overspeedTrip_rpm) {
                     if (!overspeed) {
                         status = "OVERSPEED - ignition switched off";
                     }
