@@ -155,6 +155,18 @@ struct StarterLayout {
     LayoutPoint<T> jaw_m{};
 };
 
+/*
+    The two-stage supercharger (see Supercharger): both impellers on one shaft along x, each the shrouded disc
+    of a centrifugal stage with its radial vanes, in the casing on the wheelcase.
+*/
+template<class T>
+struct SuperchargerLayout {
+    std::array<LayoutPoint<T>, 2> impellerCentre_m{};   // first and second stage
+    std::array<T, 2> impellerRadius_m{};
+    T impellerWidth_m{};
+    unsigned bladeCount = 16;
+};
+
 // A spur gear of the timing train, its axis along x; its pitch circle meshes with its neighbours'.
 template<class T>
 struct GearLayout {
@@ -278,7 +290,12 @@ bool shellContains(const std::vector<ShellPart<T>>& shell, const LayoutPoint<T>&
     other pole is the engine's metal); the wires join the nodes, and their resistance follows from their
     routed length and copper cross-section, so where things sit decides how much voltage reaches them.
 */
-enum class ElectricDeviceRole { battery, groundPower, generator, bus, starterMotor, instruments };
+// The pumps are electric auxiliaries: a fuel boost pump beside the engine-driven one, an oil priming pump that
+// builds pressure before a start and an auxiliary coolant pump that circulates the glycol while the engine stands.
+enum class ElectricDeviceRole {
+    battery, groundPower, generator, bus, starterMotor, instruments, fuelPump, primingPump, coolantPump
+};
+inline constexpr std::size_t electricDeviceRoleCount = 9;
 
 template<class T>
 struct ElectricDeviceLayout {
@@ -320,6 +337,7 @@ struct EngineLayout {
     std::vector<VesselLayout<T>> vessels;
     std::optional<ReductionGearLayout<T>> reductionGear;
     std::optional<StarterLayout<T>> starter;
+    std::optional<SuperchargerLayout<T>> supercharger;
     std::vector<GearLayout<T>> gears;          // the timing train from the crankshaft to the camshafts
     std::vector<ValveLayout<T>> valves;        // derived from the simulated valves, like the cylinders
     std::vector<ShellPart<T>> shell;

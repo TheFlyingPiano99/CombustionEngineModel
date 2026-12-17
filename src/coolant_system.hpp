@@ -35,6 +35,7 @@ struct CoolantSystemParameters {
     T blockHeatCapacity_J_K = T(40000);        // jackets, heads and hoses wetted by the coolant
     T initialTemperature_K = T(Constants::roomTemperature_Kelvin);
     T pumpDisplacement_m3_per_rad = T(1.5e-5); // per crankshaft radian
+    T auxiliaryPumpFlow_m3_s = T(1.2e-3);      // the electric auxiliary pump's at its rated speed, if fitted
     T thermostatOpening_K = T(355);
     T thermostatFullyOpen_K = T(368);
     T thermostatLeak = T(0.03);                // radiator share of the pump flow while shut
@@ -95,7 +96,7 @@ public:
 
         const T coolant = T(temperature_K);
         opening = smoothStep((coolant - p.thermostatOpening_K) / (p.thermostatFullyOpen_K - p.thermostatOpening_K));
-        const T pumpFlow = p.pumpDisplacement_m3_per_rad * std::abs(crankshaft->getSpeed_rad_s());
+        const T pumpFlow = p.pumpDisplacement_m3_per_rad * std::abs(crankshaft->getSpeed_rad_s()) + auxiliaryFlow_m3_s;
         radiatorFlow_m3_s = pumpFlow * (p.thermostatLeak + (T(1) - p.thermostatLeak) * opening);
         const auto* propeller = driveshaft ? driveshaft->getPropeller() : nullptr;
         const auto simulated = propeller ? propeller->getRadiatorAirSpeed_m_s() : std::optional<T>{};
@@ -122,6 +123,11 @@ public:
         meanCylinderHeat_W += smoothing * (cylinderHeat_J / dt - meanCylinderHeat_W);
         meanOilHeat_W += smoothing * (oilHeat_J / dt - meanOilHeat_W);
         meanRadiatorHeat_W += smoothing * (radiator_W - meanRadiatorHeat_W);
+    }
+
+    // The electric auxiliary pump's share of its rated flow, in parallel with the engine-driven pump.
+    void setAuxiliaryPumpSpeed(T speed) {
+        auxiliaryFlow_m3_s = p.auxiliaryPumpFlow_m3_s * std::clamp(speed, T(0), T(1.5));
     }
 
     CoolantState<T> getState() const {
@@ -205,6 +211,7 @@ private:
     double temperature_K;  // double: per-step changes are below float resolution
     T opening = T(0);
     T radiatorFlow_m3_s = T(0);
+    T auxiliaryFlow_m3_s = T(0);
     T airSpeed_m_s = T(0);
     T meanCylinderHeat_W = T(0);
     T meanOilHeat_W = T(0);

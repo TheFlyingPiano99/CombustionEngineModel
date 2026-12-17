@@ -702,6 +702,42 @@ voltage, the battery's charge and current, the generator's speed, current and st
 and every device's voltage and current. In X-ray mode the wires are coloured by voltage, glow with their current
 density, and dashes move along them in the direction of the current.
 
+### The hangar
+
+The 3D view stands the engine in an interwar seaplane hangar on a quay ([hangar.hpp](src/hangar.hpp)). It is a
+riveted iron hall, 42 m long, 30 m wide and 13 m to the crown of its arched roof, big enough for a whole aeroplane.
+It has bowstring trusses, purlins, skylights and a crane runway, and corrugated iron walls. Both ends are open,
+with the doors slid back, so the slipstream leaves the hall freely. Outside are the quay, the slipway, the sea and
+hills. Inside are a ground power cart, an instrument desk, a workbench and tool board, a toolbox with spanners,
+oil drums, crates, a ladder and a spare propeller. Inside the hall the camera stays between the walls and under
+the roof.
+
+**Lighting.** The scene keeps its toon look, with stepped light bands. It is lit by the daylight through the open
+ends and skylights, dimmer under the roof, and by two kinds of point light:
+- **The hanging lamp** is a warm bulb under an enamel shade, on a cable from the roof. It casts shadows (a
+  2048x2048 shadow map rendered from the bulb each frame). The lamp is a pendulum: the CFD's air speed at the
+  shade drags it, so a strong slipstream sets it swinging, and its light and shadows swing with it.
+- **The exhaust flames**, up to eight at a time, light the engine and the floor around them. They are blue at the
+  core and pink at the edge, and so is their light.
+
+**The lamp is on the ground power loop.** The cart is modelled as an EMF behind its internal resistance, with the
+200 W lamp in parallel with the engine's ground power socket. Whatever the engine draws through the socket
+(pumps, the starter's winding motor, charging the battery) drops the cart's voltage, and the lamp's light follows
+the voltage to the power 3.4, like a tungsten filament, smoothed by the filament's thermal lag. The lamp dims while
+the starter winds. With the generator online and the cart still plugged in, the generator's regulator switching
+and the changing loads move the bus voltage, and the lamp flickers.
+
+**Wall plates.** Each wall plate hangs from its top edge and is held at the bottom by a nail. The air pushes on it,
+and once the push beats the nail, the plate works loose. It then swings inward or outward against a light damping,
+rattles, and opens visible gaps to the sky. The walls lie outside the CFD domain, so a plate's load is
+approximate: the CFD's velocity at the nearest edge of the domain, weakened with distance, plus a random buffeting
+that grows with the propeller's slipstream pressure and with how close the plate is to the slipstream's axis.
+
+**Cables.** Three cables hang from the engine to the floor: the ground power lead from its socket to the cart,
+and the instrument and generator leads to the instrument desk. They lie along the floor with friction. Each is a rope of 44 nodes that falls,
+keeps its length and is blown by the CFD's air. Its engine end follows the block, so when the block rocks and
+shakes on its mounts it drags the cables along. The twisted strands show the cable rolling.
+
 ### Oil and coolant circuits
 
 The oil and coolant systems are plumbing, not just numbers ([fluid_circuit.hpp](src/fluid_circuit.hpp)). Each end

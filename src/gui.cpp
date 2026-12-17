@@ -17,7 +17,7 @@ namespace {
     constexpr float headerHeight = 72;             // two rows: name plate and status, then the selector plates
     constexpr float footerHeight = 40;
     constexpr float leftColumnWidth = 380;
-    constexpr float gaugeColumnWidth = 290;
+    constexpr float drivePlateHeight = 44;          // slow-crank and supercharger switches under the gauges
     constexpr float switchPlateHeight = 116;
     constexpr float lampRadius = 7;
     constexpr float starterRadius = 13;
@@ -616,7 +616,11 @@ namespace {
         Rectangle quadrantPlate;
         Rectangle switchPlate;
         Rectangle gaugePlate;
-        Rectangle chartPlate;
+        Rectangle drivePlate;                  // under the gauges: slow cranking and the supercharger
+        Vector2 slowCrankLamp;
+        Vector2 superchargerLamp;
+        Vector2 superchargerGearLamp;
+        Vector2 superchargerSlipLamp;
         std::array<Rectangle, 3> leverSlots;   // throttle, mixture, volume
         Vector2 muteLamp;
         std::vector<Vector2> magnetoSwitches;
@@ -635,7 +639,8 @@ namespace {
         Rectangle nameplate;                   // engine name plate with the engine selector arrows
         Rectangle previousEngineButton;
         Rectangle nextEngineButton;
-        std::array<Rectangle, 6> dialogButtons;   // second header row: camera, smoke, avatar, obstacle, electrics, editor
+        std::array<Rectangle, 7> dialogButtons;   // second header row: camera, smoke, avatar, obstacle, electrics,
+                                                  // editor, plots
         Rectangle audioBufferPlate;            // audio buffer size selector after the dialog buttons
         Rectangle audioBufferUpButton;
         Rectangle audioBufferDownButton;
@@ -661,9 +666,14 @@ namespace {
         layout.switchPlate = {margin, top + bodyHeight - switchPlateHeight, leftColumnWidth, switchPlateHeight};
         const float quadrantTop = top + tachHeight + margin;
         layout.quadrantPlate = {margin, quadrantTop, leftColumnWidth, layout.switchPlate.y - margin - quadrantTop};
-        layout.gaugePlate = {2 * margin + leftColumnWidth, top, gaugeColumnWidth, bodyHeight};
-        const float chartX = layout.gaugePlate.x + gaugeColumnWidth + margin;
-        layout.chartPlate = {chartX, top, width - margin - chartX, bodyHeight};
+        const float gaugeX = 2 * margin + leftColumnWidth;
+        layout.gaugePlate = {gaugeX, top, width - margin - gaugeX, bodyHeight - drivePlateHeight - margin};
+        layout.drivePlate = {gaugeX, top + bodyHeight - drivePlateHeight, layout.gaugePlate.width, drivePlateHeight};
+        const float driveMiddle = layout.drivePlate.y + drivePlateHeight / 2;
+        layout.slowCrankLamp = {gaugeX + 24, driveMiddle};
+        layout.superchargerLamp = {gaugeX + 170, driveMiddle};
+        layout.superchargerGearLamp = {gaugeX + 316, driveMiddle};
+        layout.superchargerSlipLamp = {gaugeX + 462, driveMiddle};
 
         const Rectangle& quadrant = layout.quadrantPlate;
         for (std::size_t lever = 0; lever < layout.leverSlots.size(); ++lever) {
@@ -757,6 +767,11 @@ namespace {
         drawEngraved("TIP VORTEX", layout.tipVortexLamp.x - 14, layout.tipVortexLamp.y - 5, 10, cream, Align::right);
         drawLamp(layout.propwashLamp, lampRadius, lampGreen, propwash);
         drawEngraved("PROPWASH", layout.propwashLamp.x - 14, layout.propwashLamp.y - 5, 10, cream, Align::right);
+    }
+
+    // A lamp and its engraved label to the right, clicked as one switch
+    Rectangle labelledLampHitArea(Vector2 lamp) {
+        return {lamp.x - 11, lamp.y - 11, 128, 22};
     }
 
     Rectangle leverHitArea(const Rectangle& slot) {
@@ -896,8 +911,21 @@ namespace {
     constexpr float dialogSliderLeft = 122;            // from the dialog's left edge
     constexpr float dialogValueWidth = 86;             // right of the slider slot
 
-    constexpr std::array<const char*, 6> dialogTitles{"CAMERA", "SMOKE RAKE", "ENGINEER", "FLOW OBSTACLE",
-                                                      "ELECTRICAL SYSTEM", "ENGINE EDITOR"};
+    constexpr std::array<const char*, 7> dialogTitles{"CAMERA", "SMOKE RAKE", "ENGINEER", "FLOW OBSTACLE",
+                                                      "ELECTRICAL SYSTEM", "ENGINE EDITOR", "ENGINE PLOTS"};
+    constexpr std::array<const char*, 7> dialogCaptions{"CAMERA", "SMOKE", "AVATAR", "OBSTACLE", "ELECTRIC", "EDITOR",
+                                                        "PLOTS"};
+
+    // The plots window has no controls: its body is a stack of small CRT screens.
+    constexpr std::size_t plotsDialog = 6;
+    constexpr float plotsDialogWidth = 560;
+    constexpr float plotScreenHeight = 86;
+    constexpr float plotScreenGap = 6;
+    constexpr int plotScreenCount = 6;
+
+    float dialogWidthOf(std::size_t dialog) {
+        return dialog == plotsDialog ? plotsDialogWidth : dialogWidth;
+    }
 
     struct DialogControl {
         // A readout only shows its text: amber when its value is not 0, dim below 0.
@@ -962,10 +990,22 @@ namespace {
                            e.currentLimited ? "LIMIT" : e.generatorOnline ? "ONLINE" : "CUT-OUT"),
                     e.currentLimited ? 1.0f : e.generatorOnline ? 0.0f : -1.0f);
         }
-        for (const auto& device : e.devices) {
-            readout(device.name.c_str(),
-                    device.energised ? format("%.1f V  %+.1f A", device.voltage_V, device.current_A) : "DEAD",
-                    device.energised ? 0.0f : -1.0f);
+        for (std::size_t index = 0; index < e.devices.size(); ++index) {
+            const auto& device = e.devices[index];
+            std::string text = device.energised ? format("%.1f V  %+.1f A", device.voltage_V, device.current_A) : "DEAD";
+            if (device.motorSpeed >= 0) {
+                text += format("  %.0f %%", device.motorSpeed * 100);
+            }
+            if (device.switchable) {
+                // The load's switch: its lamp shows the switch, the text what the load gets
+                controls.push_back({DialogKind::toggle, device.name.c_str(),
+                                    device.switchedOn ? text : std::string("OFF"), device.switchedOn ? 1.0f : 0.0f, 0,
+                                    1, [index](Settings&, EngineControlInput& input, float) {
+                                        input.toggleElectricDevice = index;
+                                    }});
+            } else {
+                readout(device.name.c_str(), std::move(text), device.energised ? 0.0f : -1.0f);
+            }
         }
         return controls;
     }
@@ -1007,6 +1047,9 @@ namespace {
         }
         if (dialog == 5) {
             return editorControls(editor);
+        }
+        if (dialog == plotsDialog) {
+            return {};
         }
         std::vector<DialogControl> controls;
         const auto toggle = [&](const char* label, bool on, auto set) {
@@ -1113,7 +1156,12 @@ namespace {
         return controls;
     }
 
-    Rectangle dialogArea(float x, float y, std::size_t controlCount) {
+    Rectangle dialogArea(std::size_t dialog, float x, float y, std::size_t controlCount) {
+        if (dialog == plotsDialog) {
+            return {x, y, plotsDialogWidth,
+                    dialogTitleHeight + 6 + plotScreenCount * plotScreenHeight + (plotScreenCount - 1) * plotScreenGap
+                        + 10};
+        }
         return {x, y, dialogWidth, dialogTitleHeight + 6 + float(controlCount) * dialogRowHeight + 10};
     }
 
@@ -1241,6 +1289,9 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
     }
     input.toggleAllMagnetos = IsKeyPressed(KEY_M);
     input.toggleClutch = IsKeyPressed(KEY_C);
+    input.toggleSupercharger = IsKeyPressed(KEY_U);
+    input.toggleSuperchargerGear = IsKeyPressed(KEY_H);
+    input.toggleSlowCrank = IsKeyPressed(KEY_N);
     input.togglePause = IsKeyPressed(KEY_P) || IsKeyPressed(KEY_SPACE);
     input.reset = IsKeyPressed(KEY_R);
     if (IsKeyPressed(KEY_E)) {
@@ -1255,9 +1306,9 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
     const bool dialogsTookMouse = readDialogInput(input);
     const bool dialogsShown = shownSettings.has_value();
     bool overDialogButton = false;
-    if (!dialogsTookMouse && dialogsShown) {
+    if (!dialogsTookMouse) {
         for (std::size_t dialog = 0; dialog < dialogCount; ++dialog) {
-            if (CheckCollisionPointRec(GetMousePosition(), layout.dialogButtons[dialog])) {
+            if (dialogAvailable(dialog) && CheckCollisionPointRec(GetMousePosition(), layout.dialogButtons[dialog])) {
                 overDialogButton = true;
                 if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                     auto& state = dialogs[dialog];
@@ -1283,7 +1334,13 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
     const float wheel = dialogsTookMouse ? 0.0f : GetMouseWheelMove();
     const Rectangle muteArea{layout.muteLamp.x - 16, layout.muteLamp.y - 14, 32, 40};
     const bool overStarter = CheckCollisionPointRec(mouse, starterSwitchHitArea(layout.starterButton));
-    bool hovering = overStarter || CheckCollisionPointRec(mouse, muteArea)
+    const bool overSlowCrank = CheckCollisionPointRec(mouse, labelledLampHitArea(layout.slowCrankLamp));
+    const bool overSupercharger =
+        superchargerShown && CheckCollisionPointRec(mouse, labelledLampHitArea(layout.superchargerLamp));
+    const bool overSuperchargerGear =
+        superchargerShown && CheckCollisionPointRec(mouse, labelledLampHitArea(layout.superchargerGearLamp));
+    bool hovering = overStarter || overSlowCrank || overSupercharger || overSuperchargerGear
+                    || CheckCollisionPointRec(mouse, muteArea)
                     || CheckCollisionPointRec(mouse, layout.gearUpButton)
                     || CheckCollisionPointRec(mouse, layout.gearDownButton)
                     || CheckCollisionPointRec(mouse, soundLampHitArea(layout.tipVortexLamp))
@@ -1314,6 +1371,9 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
             }
         }
         input.toggleMute = input.toggleMute != CheckCollisionPointRec(mouse, muteArea);
+        input.toggleSlowCrank = input.toggleSlowCrank != overSlowCrank;
+        input.toggleSupercharger = input.toggleSupercharger != overSupercharger;
+        input.toggleSuperchargerGear = input.toggleSuperchargerGear != overSuperchargerGear;
         input.toggleTipVortexSound = input.toggleTipVortexSound
                                      != CheckCollisionPointRec(mouse, soundLampHitArea(layout.tipVortexLamp));
         input.togglePropwashSound = input.togglePropwashSound
@@ -1390,20 +1450,14 @@ void GUI::draw(const EngineDashboardData& data) {
     while (!history.empty() && history.front().time_s < data.simulatedTime_s - historyWindow_s) {
         history.pop_front();
     }
-    const auto series = [&](float HistoryPoint::*member, Color color, const char* label) {
-        Series s{{}, color, label};
-        s.values.reserve(history.size());
-        for (const auto& point : history) {
-            s.values.push_back({float(point.time_s - (data.simulatedTime_s - historyWindow_s)), point.*member});
-        }
-        return s;
-    };
 
     // Instrument needles have some inertia, like the real movements.
-    const std::array<float, 10> needleTargets{
+    const std::array<float, 12> needleTargets{
         data.crankshaftRPM, data.propellerRPM, data.manifoldPressure_kPa, data.power_kW, data.fuelFlow_kg_h,
         data.airFuelRatio > 0 ? data.airFuelRatio : 20.0f, data.exhaustTemperature_K, data.cylinderHeadTemperature_K,
-        data.oilTemperature_K, data.coolantTemperature_K};
+        data.oilTemperature_K, data.coolantTemperature_K,
+        data.supercharger ? data.supercharger->interstagePressure_kPa : 0.0f,
+        data.supercharger ? data.supercharger->impellerRPM : 0.0f};
     const float needleResponse = std::min(1.0f, GetFrameTime() * 10);
     for (std::size_t needle = 0; needle < needles.size(); ++needle) {
         const float target = std::isfinite(needleTargets[needle]) ? needleTargets[needle] : 0.0f;
@@ -1452,11 +1506,9 @@ void GUI::draw(const EngineDashboardData& data) {
         shownAvatarName = data.avatarName;
         shownElectrics = data.electrics;
         shownEditor = data.editor;
-        if (shownSettings) {
-            constexpr std::array<const char*, dialogCount> captions{"CAMERA", "SMOKE", "AVATAR", "OBSTACLE",
-                                                                    "ELECTRIC", "EDITOR"};
-            for (std::size_t dialog = 0; dialog < dialogCount; ++dialog) {
-                drawDialogButton(layout.dialogButtons[dialog], captions[dialog], dialogs[dialog].open,
+        for (std::size_t dialog = 0; dialog < dialogCount; ++dialog) {
+            if (dialogAvailable(dialog)) {
+                drawDialogButton(layout.dialogButtons[dialog], dialogCaptions[dialog], dialogs[dialog].open,
                                  isPressedOver(layout.dialogButtons[dialog]));
             }
         }
@@ -1576,40 +1628,12 @@ void GUI::draw(const EngineDashboardData& data) {
         drawEngraved("PAUSED", layout.pauseLamp.x + 16, layout.pauseLamp.y - 5, 10, cream);
     }
 
-    // Engine instruments
+    // Engine instruments: as many columns as give the dials the largest size
     {
         const Rectangle& plate = layout.gaugePlate;
         drawPlate(plate);
-        const float cellWidth = plate.width / 2;
-        const float cellHeight = plate.height / 4;
-        const float radius = std::min(cellWidth, cellHeight) / 2 - 16;
-        const auto center = [&](int column, int row) {
-            return Vector2{plate.x + cellWidth * (float(column) + 0.5f), plate.y + cellHeight * (float(row) + 0.5f) - 14};
-        };
-        drawGauge(center(0, 0), radius, "MANIFOLD", "KPA",
-                  {.minimum = 0, .maximum = 120, .majorStep = 20, .minorDivisions = 2, .greenFrom = 50, .greenTo = 105},
-                  needles[2], format("%.1f", data.manifoldPressure_kPa));
-        drawGauge(center(1, 0), radius, "POWER", "KW",
-                  {.minimum = 0, .maximum = data.ranges.powerMaximum_kW, .majorStep = data.ranges.powerStep_kW,
-                   .minorDivisions = 5},
-                  needles[3], format("%.1f", data.power_kW));
-        drawGauge(center(0, 1), radius, "FUEL FLOW", "KG/H",
-                  {.minimum = 0, .maximum = data.ranges.fuelFlowMaximum_kg_h, .majorStep = data.ranges.fuelFlowStep_kg_h,
-                   .minorDivisions = 2},
-                  needles[4], format("%.1f", data.fuelFlow_kg_h));
-        drawGauge(center(1, 1), radius, "AIR/FUEL", "RATIO",
-                  {.minimum = 8, .maximum = 20, .majorStep = 2, .minorDivisions = 2, .greenFrom = 12, .greenTo = 16},
-                  needles[5], data.airFuelRatio > 0 ? format("%.1f", data.airFuelRatio) : "CUT");
-        drawGauge(center(0, 2), radius, "EXH. GAS", "K x100",
-                  {.minimum = 200, .maximum = 1600, .majorStep = 200, .minorDivisions = 2, .labelDivisor = 100,
-                   .redFrom = 1400},
-                  needles[6], format("%.0f K", data.exhaustTemperature_K));
-        drawGauge(center(1, 2), radius, "CYL. HEAD", "K x100",
-                  {.minimum = 200, .maximum = 700, .majorStep = 100, .minorDivisions = 4, .labelDivisor = 100,
-                   .greenFrom = 300, .greenTo = 500, .redFrom = 550},
-                  needles[7], format("%.0f K", data.cylinderHeadTemperature_K));
         // An engine without the system gets a blanking plate instead of the gauge.
-        const auto drawBlank = [&](Vector2 position, const char* first, const char* second) {
+        const auto drawBlank = [&](Vector2 position, float radius, const char* first, const char* second) {
             const Rectangle blank{position.x - radius * 0.8f, position.y - 18, radius * 1.6f, 36};
             DrawRectangleRec({blank.x + 2, blank.y + 3, blank.width, blank.height}, Fade(BLACK, 0.4f));
             DrawRectangleRec(blank, brassDark);
@@ -1618,74 +1642,126 @@ void GUI::draw(const EngineDashboardData& data) {
             drawEngraved(first, position.x, blank.y + 6, 10, cream, Align::center);
             drawEngraved(second, position.x, blank.y + 20, 10, dimCream, Align::center);
         };
-        if (data.hasLubricationSystem) {
-            drawGauge(center(0, 3), radius, "OIL TEMP", "K x100",
+        const bool boosted = data.supercharger.has_value();
+        std::vector<std::function<void(Vector2, float)>> gauges;
+        gauges.push_back([&](Vector2 c, float r) {
+            drawGauge(c, r, "MANIFOLD", "KPA",
+                      {.minimum = 0, .maximum = boosted ? 240.0f : 120.0f, .majorStep = boosted ? 40.0f : 20.0f,
+                       .minorDivisions = 2, .greenFrom = 50, .greenTo = boosted ? 200.0f : 105.0f,
+                       .redFrom = boosted ? 220.0f : 0.0f},
+                      needles[2], format("%.1f", data.manifoldPressure_kPa));
+        });
+        gauges.push_back([&](Vector2 c, float r) {
+            drawGauge(c, r, "POWER", "KW",
+                      {.minimum = 0, .maximum = data.ranges.powerMaximum_kW, .majorStep = data.ranges.powerStep_kW,
+                       .minorDivisions = 5},
+                      needles[3], format("%.1f", data.power_kW));
+        });
+        gauges.push_back([&](Vector2 c, float r) {
+            drawGauge(c, r, "FUEL FLOW", "KG/H",
+                      {.minimum = 0, .maximum = data.ranges.fuelFlowMaximum_kg_h,
+                       .majorStep = data.ranges.fuelFlowStep_kg_h, .minorDivisions = 2},
+                      needles[4], format("%.1f", data.fuelFlow_kg_h));
+        });
+        gauges.push_back([&](Vector2 c, float r) {
+            drawGauge(c, r, "AIR/FUEL", "RATIO",
+                      {.minimum = 8, .maximum = 20, .majorStep = 2, .minorDivisions = 2, .greenFrom = 12,
+                       .greenTo = 16},
+                      needles[5], data.airFuelRatio > 0 ? format("%.1f", data.airFuelRatio) : "CUT");
+        });
+        gauges.push_back([&](Vector2 c, float r) {
+            drawGauge(c, r, "EXH. GAS", "K x100",
+                      {.minimum = 200, .maximum = 1600, .majorStep = 200, .minorDivisions = 2, .labelDivisor = 100,
+                       .redFrom = 1400},
+                      needles[6], format("%.0f K", data.exhaustTemperature_K));
+        });
+        gauges.push_back([&](Vector2 c, float r) {
+            drawGauge(c, r, "CYL. HEAD", "K x100",
+                      {.minimum = 200, .maximum = 700, .majorStep = 100, .minorDivisions = 4, .labelDivisor = 100,
+                       .greenFrom = 300, .greenTo = 500, .redFrom = 550},
+                      needles[7], format("%.0f K", data.cylinderHeadTemperature_K));
+        });
+        gauges.push_back([&](Vector2 c, float r) {
+            if (!data.hasLubricationSystem) {
+                drawBlank(c, r, "OIL IN FUEL", "TOTAL-LOSS LUBRICATION");
+                return;
+            }
+            drawGauge(c, r, "OIL TEMP", "K x100",
                       {.minimum = 200, .maximum = 500, .majorStep = 100, .minorDivisions = 4, .labelDivisor = 100,
                        .greenFrom = 340, .greenTo = 390, .redFrom = 400},
                       needles[8], format("%.0f K", data.oilTemperature_K));
-            const Vector2 oil = center(0, 3);
-            drawText(format("%.0f KPA", data.oilPressure_kPa), oil.x, oil.y + radius * 0.6f + 9, 10, dimCream,
-                     Align::center);
-        } else {
-            drawBlank(center(0, 3), "OIL IN FUEL", "TOTAL-LOSS LUBRICATION");
-        }
-        if (data.hasCoolingSystem) {
-            drawGauge(center(1, 3), radius, "COOLANT", "K x100",
+            drawText(format("%.0f KPA", data.oilPressure_kPa), c.x, c.y + r * 0.6f + 9, 10, dimCream, Align::center);
+        });
+        gauges.push_back([&](Vector2 c, float r) {
+            if (!data.hasCoolingSystem) {
+                drawBlank(c, r, "AIR COOLED", "NO COOLANT");
+                return;
+            }
+            drawGauge(c, r, "COOLANT", "K x100",
                       {.minimum = 200, .maximum = 500, .majorStep = 100, .minorDivisions = 4, .labelDivisor = 100,
                        .greenFrom = 340, .greenTo = 380, .redFrom = 390},
                       needles[9], format("%.0f K", data.coolantTemperature_K));
-        } else {
-            drawBlank(center(1, 3), "AIR COOLED", "NO COOLANT");
+        });
+        if (boosted) {
+            const auto& blower = *data.supercharger;
+            gauges.push_back([&](Vector2 c, float r) {
+                drawGauge(c, r, "INTERSTAGE", "KPA",
+                          {.minimum = 0, .maximum = 200, .majorStep = 40, .minorDivisions = 2},
+                          needles[10], format("%.1f", blower.interstagePressure_kPa));
+            });
+            gauges.push_back([&](Vector2 c, float r) {
+                drawGauge(c, r, "BLOWER", "RPM x1000",
+                          {.minimum = 0, .maximum = 30000, .majorStep = 5000, .minorDivisions = 5,
+                           .labelDivisor = 1000, .redFrom = 26000},
+                          needles[11], format("%.0f", blower.impellerRPM));
+            });
+        }
+        const std::size_t count = gauges.size();
+        // The dial's title sits under it, so a cell is taller than its dial.
+        const auto dialRadius = [&](std::size_t columns) {
+            const std::size_t rows = (count + columns - 1) / columns;
+            return std::min(plate.width / float(columns) / 2 - 16, plate.height / float(rows) / 2 - 30);
+        };
+        std::size_t columns = 1;
+        for (std::size_t candidate = 2; candidate <= count; ++candidate) {
+            if (dialRadius(candidate) > dialRadius(columns)) {
+                columns = candidate;
+            }
+        }
+        const std::size_t rows = (count + columns - 1) / columns;
+        const float cellWidth = plate.width / float(columns);
+        const float cellHeight = plate.height / float(rows);
+        const float radius = dialRadius(columns);
+        for (std::size_t gauge = 0; gauge < count; ++gauge) {
+            const float column = float(gauge % columns);
+            const float row = float(gauge / columns);
+            gauges[gauge]({plate.x + cellWidth * (column + 0.5f), plate.y + cellHeight * (row + 0.5f) - 14}, radius);
         }
     }
 
-    // CRT screens: strip charts and the exhaust oscilloscope
+    // Drive switches: slow cranking and the supercharger's clutch and gear
+    superchargerShown = data.supercharger.has_value();
     {
-        const Rectangle& plate = layout.chartPlate;
+        const Rectangle& plate = layout.drivePlate;
         drawPlate(plate);
-        constexpr float gap = 8;
-        constexpr float inset = 12;
-        const int screenCount = data.engineBlockPose ? 6 : 5;
-        const float screenHeight = (plate.height - 2 * inset - float(screenCount - 1) * gap) / float(screenCount);
-        float y = plate.y + inset;
-        const auto nextArea = [&] {
-            const Rectangle area{plate.x + inset, y, plate.width - 2 * inset, screenHeight};
-            y += screenHeight + gap;
-            return area;
+        const auto lamp = [&](Vector2 position, Color color, bool on, const char* label) {
+            drawLamp(position, lampRadius, color, on);
+            drawEngraved(label, position.x + 14, position.y - 5, 10, cream);
         };
-        const double now_s = data.simulatedTime_s;
-        {
-            const auto crank = series(&HistoryPoint::crankshaftRPM, phosphor, "ENGINE");
-            const auto prop = series(&HistoryPoint::propellerRPM, amberPhosphor, "PROP");
-            drawChart(nextArea(), "SPEED RPM", now_s, 0, data.ranges.tachometerMaximum_rpm * 0.8f, {&crank, &prop});
-        }
-        {
-            const auto pressure = series(&HistoryPoint::manifoldPressure_kPa, phosphor, "MANIFOLD");
-            drawChart(nextArea(), "PRESSURE KPA", now_s, 0, 120, {&pressure});
-        }
-        {
-            const auto power = series(&HistoryPoint::power_kW, phosphor, "POWER KW");
-            const auto fuel = series(&HistoryPoint::fuelFlow_kg_h, amberPhosphor, "FUEL KG/H");
-            drawChart(nextArea(), "OUTPUT", now_s, 0,
-                      std::max(data.ranges.powerMaximum_kW, data.ranges.fuelFlowMaximum_kg_h) / 2, {&power, &fuel});
-        }
-        {
-            const auto exhaust = series(&HistoryPoint::exhaustTemperature_K, phosphor, "EXHAUST GAS");
-            const auto head = series(&HistoryPoint::cylinderHeadTemperature_K, amberPhosphor, "CYL. HEAD");
-            const auto oil = series(&HistoryPoint::oilTemperature_K, cream, "OIL");
-            const auto coolant = series(&HistoryPoint::coolantTemperature_K, coolantPhosphor, "COOLANT");
-            std::vector<const Series*> temperatures{&exhaust, &head};
-            if (data.hasLubricationSystem) {
-                temperatures.push_back(&oil);
-            }
-            if (data.hasCoolingSystem) {
-                temperatures.push_back(&coolant);
-            }
-            drawChart(nextArea(), "TEMPERATURE K", now_s, 200, 1000, temperatures);
-        }
-        drawOscilloscope(nextArea(), data.exhaustPressureWave_kPa, data.exhaustPressureSamplePeriod_s);
-        if (data.engineBlockPose) {
-            drawEngineBlock(nextArea(), data.engineBlockPose);
+        lamp(layout.slowCrankLamp, lampGreen, data.slowCrank, "SLOW CRANK");
+        if (superchargerShown) {
+            const auto& blower = *data.supercharger;
+            lamp(layout.superchargerLamp, lampGreen, blower.engaged, "BLOWER CLUTCH");
+            lamp(layout.superchargerGearLamp, lampAmber, blower.highGear, blower.highGear ? "F.S. GEAR" : "M.S. GEAR");
+            lamp(layout.superchargerSlipLamp, lampRed, blower.slipping, "CLUTCH SLIP");
+            const float textLeft = layout.superchargerSlipLamp.x + 120;
+            drawFitted(format("EYE %.0f  INTER %.0f  DELIVERY %.0f KPA  %.0f KW", blower.inletPressure_kPa,
+                              blower.interstagePressure_kPa, blower.deliveryPressure_kPa, blower.power_kW),
+                       textLeft, layout.superchargerSlipLamp.y, plate.x + plate.width - 16 - textLeft, dimCream,
+                       Align::left);
+        } else {
+            drawEngraved("NO SUPERCHARGER", layout.superchargerLamp.x - 8, layout.superchargerLamp.y - 5, 10,
+                         dimCream);
         }
     }
 
@@ -1701,7 +1777,7 @@ void GUI::draw(const EngineDashboardData& data) {
         drawText("[UP/DOWN] THROTTLE   [PGUP/PGDN] FULL/IDLE   [LEFT/RIGHT] MIXTURE   [SHIFT] FINE/DOWN   [+/-] VOLUME   "
                  "[V] MUTE   [T/W] TIP VORTEX/PROPWASH SOUND   [G] GEAR RATIO   [B] AUDIO BUFFER",
                  textLeft, footer.y + 8, 10, cream);
-        drawText("[K] AUDIO RATE   [ [ / ] ] PROP PITCH   [S/D] STARTER WIND/ENG   [M] ALL MAGNETOS   [1-9] ONE MAGNETO   [C] CLUTCH   "
+        drawText("[K] AUDIO RATE   [ [ / ] ] PROP PITCH   [S/D] STARTER WIND/ENG   [M] ALL MAGNETOS   [1-9] ONE MAGNETO   [C] CLUTCH   [U/H] BLOWER/GEAR   [N] SLOW CRANK   "
                  "[P/SPACE] PAUSE   [R] RESET   [E] ENGINE   [A] AVATAR   [ESC] QUIT   MOUSE: DRAG LEVERS, CLICK SWITCHES",
                  textLeft, footer.y + 23, 10, cream);
     }
@@ -1709,8 +1785,71 @@ void GUI::draw(const EngineDashboardData& data) {
     EndDrawing();
 }
 
+void GUI::drawPlots(float x, float y, float width, float height, const EngineDashboardData& data) const {
+    const auto series = [&](float HistoryPoint::*member, Color color, const char* label) {
+        Series s{{}, color, label};
+        s.values.reserve(history.size());
+        for (const auto& point : history) {
+            s.values.push_back({float(point.time_s - (data.simulatedTime_s - historyWindow_s)), point.*member});
+        }
+        return s;
+    };
+    const int screenCount = data.engineBlockPose ? plotScreenCount : plotScreenCount - 1;
+    const float screenHeight = (height - float(screenCount - 1) * plotScreenGap) / float(screenCount);
+    float top = y;
+    const auto nextArea = [&] {
+        const Rectangle area{x, top, width, screenHeight};
+        top += screenHeight + plotScreenGap;
+        return area;
+    };
+    const double now_s = data.simulatedTime_s;
+    {
+        const auto crank = series(&HistoryPoint::crankshaftRPM, phosphor, "ENGINE");
+        const auto prop = series(&HistoryPoint::propellerRPM, amberPhosphor, "PROP");
+        drawChart(nextArea(), "SPEED RPM", now_s, 0, data.ranges.tachometerMaximum_rpm * 0.8f, {&crank, &prop});
+    }
+    {
+        const auto pressure = series(&HistoryPoint::manifoldPressure_kPa, phosphor, "MANIFOLD");
+        drawChart(nextArea(), "PRESSURE KPA", now_s, 0, 120, {&pressure});
+    }
+    {
+        const auto power = series(&HistoryPoint::power_kW, phosphor, "POWER KW");
+        const auto fuel = series(&HistoryPoint::fuelFlow_kg_h, amberPhosphor, "FUEL KG/H");
+        drawChart(nextArea(), "OUTPUT", now_s, 0,
+                  std::max(data.ranges.powerMaximum_kW, data.ranges.fuelFlowMaximum_kg_h) / 2, {&power, &fuel});
+    }
+    {
+        const auto exhaust = series(&HistoryPoint::exhaustTemperature_K, phosphor, "EXHAUST GAS");
+        const auto head = series(&HistoryPoint::cylinderHeadTemperature_K, amberPhosphor, "CYL. HEAD");
+        const auto oil = series(&HistoryPoint::oilTemperature_K, cream, "OIL");
+        const auto coolant = series(&HistoryPoint::coolantTemperature_K, coolantPhosphor, "COOLANT");
+        std::vector<const Series*> temperatures{&exhaust, &head};
+        if (data.hasLubricationSystem) {
+            temperatures.push_back(&oil);
+        }
+        if (data.hasCoolingSystem) {
+            temperatures.push_back(&coolant);
+        }
+        drawChart(nextArea(), "TEMPERATURE K", now_s, 200, 1000, temperatures);
+    }
+    drawOscilloscope(nextArea(), data.exhaustPressureWave_kPa, data.exhaustPressureSamplePeriod_s);
+    if (data.engineBlockPose) {
+        drawEngineBlock(nextArea(), data.engineBlockPose);
+    }
+}
+
+bool GUI::dialogAvailable(std::size_t dialog) const {
+    // The 3D view's dialogs need its settings; the plots window is always there.
+    return dialog == plotsDialog || shownSettings.has_value();
+}
+
 bool GUI::readDialogInput(EngineControlInput& input) {
-    if (!shownSettings) {
+    for (std::size_t dialog = 0; dialog < dialogCount; ++dialog) {
+        if (!dialogAvailable(dialog)) {
+            std::erase(dialogOrder, Dialog(dialog));
+        }
+    }
+    if (dialogOrder.empty()) {
         draggedDialog = activeDialog = activeControl = -1;
         return false;
     }
@@ -1718,13 +1857,14 @@ bool GUI::readDialogInput(EngineControlInput& input) {
     const float height = float(GetScreenHeight());
     for (std::size_t dialog = 0; dialog < dialogCount; ++dialog) {
         auto& state = dialogs[dialog];
+        const float stateWidth = dialogWidthOf(dialog);
         if (state.open && !state.placed) {
             // Cascaded along the right side, below the header
-            state.x = width - dialogWidth - 30 - 30 * float(dialog);
-            state.y = margin + headerHeight + margin + 20 + 30 * float(dialog);
+            state.x = width - stateWidth - 30 - 30 * float(dialog);
+            state.y = margin + headerHeight + margin + 20 + 30 * float(dialog % 6);
             state.placed = true;
         }
-        state.x = std::clamp(state.x, 0.0f, std::max(0.0f, width - dialogWidth));
+        state.x = std::clamp(state.x, 0.0f, std::max(0.0f, width - stateWidth));
         state.y = std::clamp(state.y, 0.0f, std::max(0.0f, height - dialogTitleHeight));
     }
 
@@ -1732,15 +1872,18 @@ bool GUI::readDialogInput(EngineControlInput& input) {
     if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
         draggedDialog = activeDialog = activeControl = -1;
     }
-    Settings settings = *shownSettings;
+    Settings settings = shownSettings.value_or(Settings{});
     const auto apply = [&](const DialogControl& control, float value) {
         control.set(settings, input, value);
-        input.viewSettings = settings;
-        shownSettings = settings;
+        if (shownSettings) {
+            input.viewSettings = settings;
+            shownSettings = settings;
+        }
     };
     if (draggedDialog >= 0) {
         auto& state = dialogs[std::size_t(draggedDialog)];
-        state.x = std::clamp(mouse.x - dragOffsetX, 0.0f, std::max(0.0f, width - dialogWidth));
+        state.x = std::clamp(mouse.x - dragOffsetX, 0.0f,
+                             std::max(0.0f, width - dialogWidthOf(std::size_t(draggedDialog))));
         state.y = std::clamp(mouse.y - dragOffsetY, 0.0f, std::max(0.0f, height - dialogTitleHeight));
         return true;
     }
@@ -1751,7 +1894,9 @@ bool GUI::readDialogInput(EngineControlInput& input) {
                            shownEditor);
         if (state.open && std::size_t(activeControl) < controls.size()) {
             const auto& control = controls[std::size_t(activeControl)];
-            const Rectangle row = dialogRow(dialogArea(state.x, state.y, controls.size()), std::size_t(activeControl));
+            const Rectangle row =
+                dialogRow(dialogArea(std::size_t(activeDialog), state.x, state.y, controls.size()),
+                          std::size_t(activeControl));
             apply(control, sliderValue(row, control, mouse.x));
             return true;
         }
@@ -1764,7 +1909,7 @@ bool GUI::readDialogInput(EngineControlInput& input) {
         const auto& state = dialogs[dialog];
         const auto controls =
             dialogControls(dialog, settings, shownRanges, shownAvatarName, shownElectrics, shownEditor);
-        const Rectangle area = dialogArea(state.x, state.y, controls.size());
+        const Rectangle area = dialogArea(dialog, state.x, state.y, controls.size());
         if (!state.open || !CheckCollisionPointRec(mouse, area)) {
             continue;
         }
@@ -1821,9 +1966,6 @@ bool GUI::readDialogInput(EngineControlInput& input) {
 }
 
 void GUI::drawDialogs(const EngineDashboardData& data) {
-    if (!data.viewSettings) {
-        return;
-    }
     const Vector2 mouse = GetMousePosition();
     const bool mouseDown = IsMouseButtonDown(MOUSE_BUTTON_LEFT);
     for (const Dialog dialog : dialogOrder) {
@@ -1832,10 +1974,13 @@ void GUI::drawDialogs(const EngineDashboardData& data) {
         if (!state.open || !state.placed) {
             continue;
         }
+        if (!dialogAvailable(index)) {
+            continue;
+        }
         const bool topmost = dialog == dialogOrder.back();
-        const auto controls =
-            dialogControls(index, *data.viewSettings, data.viewRanges, data.avatarName, data.electrics, data.editor);
-        const Rectangle area = dialogArea(state.x, state.y, controls.size());
+        const auto controls = dialogControls(index, data.viewSettings.value_or(Settings{}), data.viewRanges,
+                                             data.avatarName, data.electrics, data.editor);
+        const Rectangle area = dialogArea(index, state.x, state.y, controls.size());
         DrawRectangleRec({area.x + 6, area.y + 8, area.width, area.height}, Fade(BLACK, 0.35f));
         drawPlate(area);
         // Title strip and the close button
@@ -1851,6 +1996,11 @@ void GUI::drawDialogs(const EngineDashboardData& data) {
         const Vector2 middle{close.x + close.width / 2, close.y + close.height / 2 + (closePressed ? 1.0f : 0.0f)};
         DrawLineEx({middle.x - 4, middle.y - 4}, {middle.x + 4, middle.y + 4}, 2, engraving);
         DrawLineEx({middle.x - 4, middle.y + 4}, {middle.x + 4, middle.y - 4}, 2, engraving);
+        if (index == plotsDialog) {
+            const float top = area.y + dialogTitleHeight + 6;
+            drawPlots(area.x + 12, top, area.width - 24, area.y + area.height - 10 - top, data);
+            continue;
+        }
 
         for (std::size_t control = 0; control < controls.size(); ++control) {
             const auto& item = controls[control];

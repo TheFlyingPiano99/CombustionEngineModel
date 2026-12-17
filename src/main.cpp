@@ -241,6 +241,13 @@ namespace {
                                                         .slipSpeed_rad_s = starter->slipSpeed_rad_s,
                                                         .slipPower_W = starter->slipPower_W});
                     }
+                    if (const auto blower = engine.getSuperchargerStatus()) {
+                        audio.setSuperchargerOperatingPoint({.impellerRPM = blower->impellerSpeed_rpm,
+                                                             .gasPower_W = blower->gasPower_W,
+                                                             .slipPower_W = blower->clutchSlipPower_W});
+                    } else {
+                        audio.setSuperchargerOperatingPoint({});
+                    }
                     // The exhaust pipes resonate at the speed of sound in the gas they hold.
                     audio.setExhaustGasTemperature(meanExhaustTemperature_K(engine, exhaustPipes));
                     audio.synthesizeAudio(samples, samplePeriod_s);
@@ -366,9 +373,15 @@ namespace {
         case ElectricDeviceRole::bus: return "BUS BAR";
         case ElectricDeviceRole::starterMotor: return "STARTER MTR";
         case ElectricDeviceRole::instruments: return "INSTRUMENTS";
+        case ElectricDeviceRole::fuelPump: return "FUEL BOOST";
+        case ElectricDeviceRole::primingPump: return "OIL PRIMING";
+        case ElectricDeviceRole::coolantPump: return "AUX COOLANT";
         }
         return "DEVICE";
     }
+
+    constexpr float slowCrankSpeed_rpm = 10;
+    constexpr float slowCrankTorque_Nm = 4000;
 
     void applyControls(Engine& engine, const EngineControlInput& input, int& starterSwitch) {
         if (input.throttlePosition) {
@@ -410,6 +423,23 @@ namespace {
         if (input.toggleClutch) {
             engine.setClutchEngaged(!engine.isClutchEngaged());
         }
+        if (const auto blower = engine.getSuperchargerStatus()) {
+            if (input.toggleSupercharger) {
+                engine.setSuperchargerEngaged(!blower->engaged);
+            }
+            if (input.toggleSuperchargerGear) {
+                engine.setSuperchargerHighGear(!blower->highGear);
+            }
+        }
+        // Slow cranking: a strong one-way drive holds the crankshaft at a few rpm, so the moving parts can be
+        // watched. It only drives, so an engine that fires simply overruns it.
+        if (input.toggleSlowCrank) {
+            if (engine.isCrankingDriveEngaged()) {
+                engine.releaseCrankingDrive();
+            } else {
+                engine.setCrankingDrive(slowCrankSpeed_rpm * 2 * std::numbers::pi_v<float> / 60, slowCrankTorque_Nm);
+            }
+        }
         if (const auto electrics = engine.getElectricalStatus()) {
             if (input.toggleBatteryMaster) {
                 engine.setBatteryMaster(!electrics->batteryMaster);
@@ -419,6 +449,12 @@ namespace {
             }
             if (input.toggleGeneratorField) {
                 engine.setGeneratorField(!electrics->generatorField);
+            }
+            if (input.toggleElectricDevice && *input.toggleElectricDevice < electrics->devices.size()) {
+                const auto& device = electrics->devices[*input.toggleElectricDevice];
+                if (device.switchable) {
+                    engine.setElectricLoadSwitch(device.role, !device.switchedOn);
+                }
             }
         }
         // Shifting while the clutch is engaged re-locks the shafts at the new ratio, conserving angular momentum.
@@ -918,6 +954,18 @@ int main(int argc, char** argv) {
             data.audioSampleRateReduced = audioRate.isReduced();
             data.starterSwitch = starterSwitch;
             data.overspeed = overspeed;
+            data.slowCrank = engine.isCrankingDriveEngaged();
+            data.supercharger.reset();
+            if (const auto blower = engine.getSuperchargerStatus()) {
+                data.supercharger = SuperchargerReading{.engaged = blower->engaged,
+                                                        .highGear = blower->highGear,
+                                                        .slipping = blower->slipping,
+                                                        .impellerRPM = blower->impellerSpeed_rpm,
+                                                        .inletPressure_kPa = blower->inletPressure_kPa,
+                                                        .interstagePressure_kPa = blower->interstagePressure_kPa,
+                                                        .deliveryPressure_kPa = blower->deliveryPressure_kPa,
+                                                        .power_kW = blower->gasPower_W / 1000};
+            }
             data.inertiaStarter.reset();
             if (const auto starter = engine.getInertiaStarterStatus()) {
                 const auto parameters = engine.getInertiaStarterParameters();
@@ -944,8 +992,12 @@ int main(int argc, char** argv) {
                                          .generatorField = electrics->generatorField};
                 for (const auto& device : electrics->devices) {
                     reading.hasGenerator = reading.hasGenerator || device.role == ElectricDeviceRole::generator;
+                    const bool pump = device.role == ElectricDeviceRole::fuelPump
+                                      || device.role == ElectricDeviceRole::primingPump
+                                      || device.role == ElectricDeviceRole::coolantPump;
                     reading.devices.push_back({electricDeviceName(device.role), device.voltage_V, device.current_A,
-                                               device.energised});
+                                               device.energised, device.switchable, device.switchedOn,
+                                               pump ? device.motorSpeed : -1.0f});
                 }
                 data.electrics = std::move(reading);
             }

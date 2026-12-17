@@ -29,6 +29,7 @@
 #include "engine_scene_state.hpp"
 #include "injection_system.hpp"
 #include "inertia_starter.hpp"
+#include "supercharger.hpp"
 #include "lubrication.hpp"
 #include "coolant_system.hpp"
 #include "electrical_system.hpp"
@@ -234,17 +235,24 @@ public:
                              status.engagement, status.phase == InertiaStarterPhase::meshed,
                              status.phase == InertiaStarterPhase::winding};
         }
+        if (supercharger) {
+            const auto status = supercharger->getStatus();
+            state.supercharger = {status.impellerAngle_rad, supercharger->getImpellerSpeed_rad_s(), status.engaged,
+                                  status.highGear, status.slipping};
+        }
         if (electrics) {
             const auto status = electrics->getStatus();
             typename EngineSceneState<T>::Electrics drawn;
             for (const auto& device : status.devices) {
                 drawn.deviceVoltage_V.push_back(device.voltage_V);
                 drawn.deviceEnergised.push_back(device.energised);
+                drawn.deviceMotorSpeed.push_back(device.motorSpeed);
             }
             drawn.wireCurrent_A = status.wireCurrents_A;
             drawn.nominalVoltage_V = electrics->getParameters().nominalVoltage_V;
             drawn.generatorOnline = status.generatorOnline;
             state.electrics = std::move(drawn);
+            state.hangarLampLight = status.hangarLampLight;
         }
         return state;
     }
@@ -660,6 +668,39 @@ public:
         return crankshaftExternalTorque_Nm;
     }
 
+    /*
+        A barring drive (the ground crew's turning motor on the propeller hub) for slow cranking: it holds the
+        crankshaft at least at the target speed, up to its torque, so the mechanism can be watched turning.
+        It only ever drives: a firing engine overruns it. Its reaction goes to the ground, not the block.
+    */
+    void setCrankingDrive(T targetSpeed_rad_s, T maxTorque_Nm) {
+        if (!std::isfinite(targetSpeed_rad_s) || targetSpeed_rad_s < T(0) || !std::isfinite(maxTorque_Nm)
+            || maxTorque_Nm < T(0)) {
+            throw std::invalid_argument("A cranking drive needs a nonnegative speed and torque");
+        }
+        const auto lock = lockState();
+        if (!crankshaft) {
+            throw std::logic_error("No crankshaft for the cranking drive to turn!");
+        }
+        crankingDrive = CrankingDrive{targetSpeed_rad_s, maxTorque_Nm, T(0)};
+    }
+
+    void releaseCrankingDrive() {
+        const auto lock = lockState();
+        crankingDrive.reset();
+    }
+
+    bool isCrankingDriveEngaged() const {
+        const auto lock = lockState();
+        return crankingDrive.has_value();
+    }
+
+    // The torque the cranking drive delivered in the last step (0 when released or overrun).
+    T getCrankingDriveTorque_Nm() const {
+        const auto lock = lockState();
+        return crankingDrive ? crankingDrive->torque_Nm : T(0);
+    }
+
     // Electric starter (see StarterMotorParameters); it acts at every step while engaged.
     void configureStarter(const StarterMotorParameters<T>& parameters) {
         if (!std::isfinite(parameters.stallTorque_Nm) || parameters.stallTorque_Nm < T(0)
@@ -730,6 +771,70 @@ public:
         return inertiaStarter->getParameters();
     }
 
+    /*
+        A two-stage supercharger (see Supercharger) whose impellers pump in the given gas connections: the first
+        stage from the throttle's downstream volume into the interstage volume, the second from there into the
+        induction manifold. It starts disengaged, in low gear.
+    */
+    void configureSupercharger(const SuperchargerParameters<T>& parameters, std::size_t firstStageConnection,
+                               std::size_t secondStageConnection) {
+        const auto lock = lockStopped("configureSupercharger");
+        const std::array<std::size_t, 2> stages{firstStageConnection, secondStageConnection};
+        for (const std::size_t stage : stages) {
+            if (stage >= connections.size()) {
+                throw std::out_of_range("No such gas connection for a supercharger stage");
+            }
+        }
+        if (stages[0] == stages[1]) {
+            throw std::invalid_argument("The supercharger's stages need their own connections");
+        }
+        supercharger.emplace(parameters);
+        superchargerStages = stages;
+        for (const std::size_t stage : stages) {
+            connections[stage].setImpeller(parameters.workCoefficient, parameters.efficiency);
+            connections[stage].setImpellerTipSpeed_m_s(T(0));
+        }
+    }
+
+    bool hasSupercharger() const {
+        const auto lock = lockState();
+        return supercharger.has_value();
+    }
+
+    // Engages or releases the supercharger's drive clutch (released, the impellers coast down).
+    void setSuperchargerEngaged(bool engaged) {
+        const auto lock = lockState();
+        requireSupercharger().setEngaged(engaged);
+    }
+
+    // Low (moderate supercharge) or high (full supercharge) gear; the clutch slips until the impellers match it.
+    void setSuperchargerHighGear(bool high) {
+        const auto lock = lockState();
+        requireSupercharger().setHighGear(high);
+    }
+
+    std::optional<SuperchargerStatus<T>> getSuperchargerStatus() const {
+        const auto lock = lockState();
+        if (!supercharger) {
+            return std::nullopt;
+        }
+        auto status = supercharger->getStatus();
+        const auto& first = connections[superchargerStages[0]];
+        const auto& second = connections[superchargerStages[1]];
+        status.inletPressure_kPa = first.getFirstComponent().getPressure_kPa();
+        status.interstagePressure_kPa = second.getFirstComponent().getPressure_kPa();
+        status.deliveryPressure_kPa = second.getSecondComponent().getPressure_kPa();
+        return status;
+    }
+
+    SuperchargerParameters<T> getSuperchargerParameters() const {
+        const auto lock = lockState();
+        if (!supercharger) {
+            throw std::logic_error("The engine has no supercharger");
+        }
+        return supercharger->getParameters();
+    }
+
     // The DC electrical system (see ElectricalSystem); setLayout places and wires its devices.
     void addElectricalSystem(const ElectricalParameters<T>& parameters) {
         const auto lock = lockStopped("addElectricalSystem");
@@ -770,6 +875,17 @@ public:
     void setBatteryCharge(T fraction) {
         const auto lock = lockState();
         requireElectrics().setBatteryCharge(fraction);
+    }
+
+    // A load's own switch: the winding motor, the instruments or one of the electric pumps.
+    void setElectricLoadSwitch(ElectricDeviceRole role, bool on) {
+        const auto lock = lockState();
+        requireElectrics().setLoadSwitch(role, on);
+    }
+
+    bool getElectricLoadSwitch(ElectricDeviceRole role) const {
+        const auto lock = lockState();
+        return requireElectrics().getLoadSwitch(role);
     }
 
     // Adds the driveshaft behind a transmission; the clutch starts disengaged so the engine can be started.
@@ -1472,6 +1588,41 @@ public:
     }
 
     /*
+        The impeller shaft takes the work its stages did on the gas in the last exchange; its drive's torque
+        brakes (or, coasting faster than the gear, pushes) the crankshaft and its change of momentum reacts on the
+        casing. The stages then pump at the new tip speeds.
+    */
+    void stepSuperchargerUnlocked(T timeStep_s) {
+        const T speedBefore_rad_s = supercharger->getImpellerSpeed_rad_s();
+        const T crankInertia_kgm2 = crankshaft->getEffectiveMomentOfInertia_kgm2()
+                                    + (transmission ? transmission->getMomentOfInertia_kgm2() : T(0));
+        const T gasPower_W = connections[superchargerStages[0]].getImpellerPower_W()
+                             + connections[superchargerStages[1]].getImpellerPower_W();
+        const T torque_Nm = supercharger->step(timeStep_s, crankshaft->getSpeed_rad_s(), crankInertia_kgm2, gasPower_W);
+        if (torque_Nm != T(0)) {
+            crankshaft->applyTorque_Nm(torque_Nm);
+        }
+        if (engineBlock) {
+            typename EngineBlock<T>::Load impulse;
+            impulse.torque[0] = -supercharger->getParameters().impellerInertia_kgm2
+                                * (supercharger->getImpellerSpeed_rad_s() - speedBefore_rad_s);
+            if (impulse.torque[0] != T(0)) {
+                engineBlock->applyImpulse(impulse);
+            }
+        }
+        for (std::size_t stage = 0; stage < 2; ++stage) {
+            connections[superchargerStages[stage]].setImpellerTipSpeed_m_s(supercharger->tipSpeed_m_s(stage));
+        }
+    }
+
+    Supercharger<T>& requireSupercharger() {
+        if (!supercharger) {
+            throw std::logic_error("The engine has no supercharger");
+        }
+        return *supercharger;
+    }
+
+    /*
         The generator's load brakes the crankshaft (its stator reacts on the block through the crankshaft's own
         reaction); the bus voltage at the winding motor sets the inertia starter's torque line.
     */
@@ -1489,7 +1640,21 @@ public:
         if (inertiaStarter && electrics->hasStarterMotor()) {
             inertiaStarter->setMotorSupply(electrics->starterSupplyFraction());
         }
+        // The electric pumps deliver by their speed: the fuel boost pump beside the engine-driven pump (which
+        // reaches its rated delivery at engineFuelPumpRatedSpeed), the priming pump into the oil gallery and the
+        // auxiliary coolant pump in parallel with the engine's.
+        if (const auto boost = electrics->pumpSpeed(ElectricDeviceRole::fuelPump); boost && injectionSystem) {
+            const T engineDriven = std::abs(crankshaft->getSpeed_rad_s()) / engineFuelPumpRatedSpeed_rad_s;
+            injectionSystem->setFuelPumpDelivery(engineDriven + *boost);
+        }
+        if (lubrication) {
+            lubrication->setPrimingPumpSpeed(electrics->pumpSpeed(ElectricDeviceRole::primingPump).value_or(T(0)));
+        }
+        if (coolant) {
+            coolant->setAuxiliaryPumpSpeed(electrics->pumpSpeed(ElectricDeviceRole::coolantPump).value_or(T(0)));
+        }
     }
+    static constexpr T engineFuelPumpRatedSpeed_rad_s = T(1200) * std::numbers::pi_v<T> / T(30);
 
     T starterTorqueUnlocked() const {
         return starterEngaged && crankshaft ? starter.torque_Nm(crankshaft->getSpeed_rad_s()) : T(0);
@@ -1594,11 +1759,25 @@ public:
         if (const T starterTorque_Nm = starterTorqueUnlocked(); starterTorque_Nm != T(0)) {
             crankshaft->applyTorque_Nm(starterTorque_Nm);
         }
+        if (crankingDrive && crankshaft) {
+            // The torque that brings the crank (and what it drives) to the target speed within this step.
+            const T inertia_kgm2 = crankshaft->getEffectiveMomentOfInertia_kgm2()
+                                   + (transmission ? transmission->getMomentOfInertia_kgm2() : T(0));
+            const T needed_Nm = timeStep_s > T(0)
+                ? (crankingDrive->targetSpeed_rad_s - crankshaft->getSpeed_rad_s()) * inertia_kgm2 / timeStep_s : T(0);
+            crankingDrive->torque_Nm = std::clamp(needed_Nm, T(0), crankingDrive->maxTorque_Nm);
+            if (crankingDrive->torque_Nm > T(0)) {
+                crankshaft->applyTorque_Nm(crankingDrive->torque_Nm);
+            }
+        }
         if (electrics && crankshaft) {
             stepElectricsUnlocked(timeStep_s);
         }
         if (inertiaStarter && crankshaft) {
             stepInertiaStarterUnlocked(timeStep_s);
+        }
+        if (supercharger && crankshaft) {
+            stepSuperchargerUnlocked(timeStep_s);
         }
         if (driveshaft && driveshaftExternalTorque_Nm != T(0)) {
             driveshaft->applyTorque_Nm(driveshaftExternalTorque_Nm);
@@ -1709,6 +1888,14 @@ public:
     StarterMotorParameters<T> starter;
     bool starterEngaged = false;
     std::optional<InertiaStarter<T>> inertiaStarter;
+    std::optional<Supercharger<T>> supercharger;
+    struct CrankingDrive {
+        T targetSpeed_rad_s;
+        T maxTorque_Nm;
+        T torque_Nm;
+    };
+    std::optional<CrankingDrive> crankingDrive;
+    std::array<std::size_t, 2> superchargerStages{};
     std::optional<ElectricalSystem<T>> electrics;
     EngineLayout<T> layoutParts;               // without the cylinders, which come from crankshaftConnections
     mutable std::shared_ptr<const EngineLayout<T>> layoutCache;
@@ -2065,6 +2252,9 @@ namespace V12Pipe {
         return cylinderIndex < cylinderCount / 2 ? exhaustBankA : exhaustBankB;
     }
     inline constexpr std::size_t airInlet = cylinder(cylinderCount);   // air scoop ahead of the carburettor
+    // The supercharger's first stage eye behind the carburettor's throttle and the passage between its stages.
+    inline constexpr std::size_t blowerEye = airInlet + 1;
+    inline constexpr std::size_t interstage = airInlet + 2;
 }
 
 // Gas connection indices of the engine built by createV12AircraftEngine.
@@ -2073,8 +2263,11 @@ namespace V12Connection {
     inline constexpr std::size_t tailpipeBankB = 1;
     constexpr std::size_t intakeValve(std::size_t cylinderIndex) { return 2 + 2 * cylinderIndex; }
     constexpr std::size_t exhaustValve(std::size_t cylinderIndex) { return 3 + 2 * cylinderIndex; }
-    // Twin-choke updraught carburettor venturi and throttle: air inlet -> intake manifold
+    // Twin-choke updraught carburettor venturi and throttle: air inlet -> supercharger eye
     inline constexpr std::size_t throttle = intakeValve(V12Pipe::cylinderCount);
+    // The supercharger's stages: eye -> interstage -> intake manifold, plain passages while it is disengaged.
+    inline constexpr std::size_t firstStage = throttle + 1;
+    inline constexpr std::size_t secondStage = throttle + 2;
 }
 
 /*
@@ -2133,6 +2326,16 @@ struct V12AircraftEngineParameters {
     T exhaustValveOpening_rad = T(120) * degree;  // 60 degrees before bottom dead centre
     T exhaustValveDuration_rad = T(265) * degree; // closes 25 degrees after top dead centre
     T intakeManifoldVolume_m3 = T(0.012);
+    /*
+        Two-speed two-stage supercharger (Merlin 61): 11.5 in and 10.1 in impellers geared 6.39 (MS) or 8.03 (FS)
+        to the crankshaft, about 2.7 times atmospheric pressure at full throttle and 3000 rpm in MS. The
+        eye and interstage passages are its volumes; each stage passage is plain while the drive is released.
+    */
+    SuperchargerParameters<T> supercharger{};
+    T blowerEyeVolume_m3 = T(0.006);
+    T interstageVolume_m3 = T(0.005);
+    T superchargerPassageArea_m2 = T(0.02);
+    T superchargerPassageDischargeCoefficient = T(0.9);
     // Fuel tanks, pump and the twin-choke carburettor, scaled from the V8 by the swept volume: the jet to
     // venturi ratio matches, so the full-rich air-fuel ratio is about 11.5 as well.
     InjectionSystemParameters<T> carburettor{
@@ -2262,11 +2465,29 @@ EngineLayout<T> v12EngineLayout(const std::vector<CylinderLayout<T>>& cylinders,
                                  c.point(head + T(0.02), -(T(0.5) * bore + T(0.006)))},
                                 T(0.04), {}, true});
     }
+    /*
+        The two-stage supercharger behind the wheelcase on the crankshaft's axis: the carburettor's throat turns
+        up into the first stage's eye at the back, the interstage duct crosses over the top from the first
+        stage's volute to the second's eye, and the second's volute delivers up both sides to the manifold.
+    */
+    const auto& blower = p.supercharger;
+    const T blowerZ = T(-0.02);
+    const T impellerWidth = T(0.05);
+    layout.supercharger = SuperchargerLayout<T>{{P{T(-0.82), T(0), blowerZ}, P{T(-0.715), T(0), blowerZ}},
+                                                {blower.tipRadius_m[0], blower.tipRadius_m[1]}, impellerWidth,
+                                                blower.bladeCount};
+    layout.pipes.push_back({PipeRole::intake, V12Pipe::blowerEye,
+                            {P{T(-0.80), T(0), T(-0.22)}, P{T(-0.93), T(0), T(-0.20)}, P{T(-0.93), T(0), blowerZ},
+                             P{T(-0.86), T(0), blowerZ}},
+                            T(0.10), {}, true});
+    layout.pipes.push_back({PipeRole::intake, V12Pipe::interstage,
+                            {P{T(-0.82), T(0), T(0.17)}, P{T(-0.82), T(0), T(0.24)}, P{T(-0.715), T(0), T(0.24)},
+                             P{T(-0.715), T(0), T(0.15)}},
+                            T(0.08), {}, true});
     for (const T s : {T(-1), T(1)}) {
         layout.pipes.push_back({PipeRole::intake, V12Pipe::intake,
-                                {P{T(-0.74), T(0), T(-0.20)}, P{T(-0.75), T(0.12) * s, T(0.05)},
-                                 P{T(-0.75), T(0.12) * s, T(0.25)}, P{T(-0.62), T(0.12) * s, T(0.25)},
-                                 P{T(-0.55), T(0.05) * s, T(0.30)}},
+                                {P{T(-0.70), T(0.10) * s, T(0.12)}, P{T(-0.70), T(0.10) * s, T(0.25)},
+                                 P{T(-0.62), T(0.10) * s, T(0.25)}, P{T(-0.55), T(0.05) * s, T(0.30)}},
                                 T(0.09), {}, true});
     }
     layout.pipes.push_back({PipeRole::airInlet, V12Pipe::airInlet,
@@ -2392,8 +2613,22 @@ EngineLayout<T> v12EngineLayout(const std::vector<CylinderLayout<T>>& cylinders,
     layout.shell.push_back(S::cylinder(P{T(0.74), T(0), T(0)}, P{p.propellerHubX_m - T(0.10), T(0), T(0)}, T(0.10),
                                        T(0.09), ShellFinish::dark));
     layout.shell.push_back(S::box(P{T(-0.60), T(0), T(0.02)}, P{T(0.06), T(0.22), T(0.20)}));
-    layout.shell.push_back(S::cylinder(P{T(-0.66), T(0), T(-0.02)}, P{T(-0.87), T(0), T(-0.02)}, T(0.20), T(0.18),
-                                       ShellFinish::steel));
+    // The supercharger's casing: each stage's volute round its impeller, the diffuser ring between them.
+    for (std::size_t stage = 0; stage < 2; ++stage) {
+        const auto& c = layout.supercharger->impellerCentre_m[stage];
+        const T r = layout.supercharger->impellerRadius_m[stage];
+        const T half = T(0.5) * impellerWidth + T(0.012);
+        layout.shell.push_back(S::cylinder(P{c[0] - half, c[1], c[2]}, P{c[0] + half, c[1], c[2]}, r + T(0.045),
+                                           r + T(0.045), ShellFinish::steel));
+        // The volute's scroll swelling toward its outlet.
+        layout.shell.push_back(S::cylinder(P{c[0] - half + T(0.006), c[1], c[2] + T(0.02)},
+                                           P{c[0] + half - T(0.006), c[1], c[2] + T(0.02)}, r + T(0.055),
+                                           r + T(0.055), ShellFinish::steel));
+    }
+    layout.shell.push_back(S::cylinder(P{T(-0.79), T(0), blowerZ}, P{T(-0.745), T(0), blowerZ}, T(0.12), T(0.12),
+                                       ShellFinish::dark));
+    layout.shell.push_back(S::cylinder(P{T(-0.69), T(0), blowerZ}, P{T(-0.62), T(0), blowerZ}, T(0.10), T(0.12),
+                                       ShellFinish::dark));
     for (const T s : {T(-1), T(1)}) {
         layout.shell.push_back(S::cylinder(P{T(-0.62), T(0.20) * s, T(0.16)}, P{T(-0.74), T(0.20) * s, T(0.16)},
                                            T(0.04), T(0.04), ShellFinish::dark));
@@ -2428,6 +2663,14 @@ EngineLayout<T> v12EngineLayout(const std::vector<CylinderLayout<T>>& cylinders,
         addWire(layout, socket, bus, T(35));
         addWire(layout, generator, bus, T(16));
         addWire(layout, instruments, bus, T(1.5));
+        // The electric pumps: the fuel boost pump beside the carburettor, the oil priming pump beside the oil
+        // tank and the auxiliary coolant pump beside the engine's own.
+        addWire(layout, addElectricDevice(layout, R::fuelPump, P{T(-0.80), T(0.18), T(-0.33)},
+                                          P{T(0.035), T(0.03), T(0.03)}), bus, T(2.5));
+        addWire(layout, addElectricDevice(layout, R::primingPump, P{T(0.35), T(0.20), T(-0.52)},
+                                          P{T(0.04), T(0.035), T(0.035)}), bus, T(6));
+        addWire(layout, addElectricDevice(layout, R::coolantPump, P{T(0.50), T(-0.12), T(-0.30)},
+                                          P{T(0.035), T(0.03), T(0.03)}), bus, T(4));
         if (p.inertiaStarter) {
             const auto motor = addElectricDevice(layout, R::starterMotor, P{T(-0.675), T(0), T(-0.24)},
                                                  P{T(0.04), T(0.045), T(0.045)});
@@ -2492,6 +2735,11 @@ CombustionEngine<T> createV12AircraftEngine(const V12AircraftEngineParameters<T>
                                          p.coolantSystem.initialTemperature_K);
     }
     engine.addPipeComponent(PipeFactory::createAirInlet<T>());
+    for (const T volume_m3 : {p.blowerEyeVolume_m3, p.interstageVolume_m3}) {
+        engine.addPipeComponent(PipeComponent<T>(
+            FuelComposition<T>::createEnvironmentAir(roomTemperature_Kelvin, volume_m3), roomTemperature_Kelvin,
+            volume_m3));
+    }
 
     engine.connecttPipeComponents(V12Pipe::exhaustBankA, V12Pipe::atmosphere, p.exhaustOutletArea_m2);
     engine.connecttPipeComponents(V12Pipe::exhaustBankB, V12Pipe::atmosphere, p.exhaustOutletArea_m2);
@@ -2501,15 +2749,24 @@ CombustionEngine<T> createV12AircraftEngine(const V12AircraftEngineParameters<T>
     }
     const T throttleBoreArea_m2 = std::numbers::pi_v<T> * p.carburettor.throttleBoreDiameter_m
                                   * p.carburettor.throttleBoreDiameter_m / T(4);
-    engine.connecttPipeComponents(V12Pipe::airInlet, V12Pipe::intake, throttleBoreArea_m2,
+    engine.connecttPipeComponents(V12Pipe::airInlet, V12Pipe::blowerEye, throttleBoreArea_m2,
                                   p.carburettor.throttleDischargeCoefficient);
+    engine.connecttPipeComponents(V12Pipe::blowerEye, V12Pipe::interstage, p.superchargerPassageArea_m2,
+                                  p.superchargerPassageDischargeCoefficient);
+    engine.connecttPipeComponents(V12Pipe::interstage, V12Pipe::intake, p.superchargerPassageArea_m2,
+                                  p.superchargerPassageDischargeCoefficient);
     auto& carburettor = engine.configureInjectionSystem(V12Connection::throttle, p.carburettor);
     carburettor.setThrottle(p.throttle);
     carburettor.setMixture(p.mixture);
     const T fuelMassFraction = engine.getMixtureFuelMassFraction();
-    engine.getPipeComponent(V12Pipe::intake).setComposition(PipeFactory::createPremixedCharge(
-        roomTemperature_Kelvin, p.intakeManifoldVolume_m3, PipeFactory::ambientPressure_kPa<T>(), fuelMassFraction,
-        p.carburettor.octaneRating));
+    for (const auto& [pipe, volume_m3] : {std::pair{V12Pipe::intake, p.intakeManifoldVolume_m3},
+                                          std::pair{V12Pipe::blowerEye, p.blowerEyeVolume_m3},
+                                          std::pair{V12Pipe::interstage, p.interstageVolume_m3}}) {
+        engine.getPipeComponent(pipe).setComposition(PipeFactory::createPremixedCharge(
+            roomTemperature_Kelvin, volume_m3, PipeFactory::ambientPressure_kPa<T>(), fuelMassFraction,
+            p.carburettor.octaneRating));
+    }
+    engine.configureSupercharger(p.supercharger, V12Connection::firstStage, V12Connection::secondStage);
 
     auto& crankshaft = engine.addCrankshaft(p.crankshaftInertia_kgm2, p.frictionCoefficient_Nms);
     engine.addEngineBlock(p.block);
@@ -2883,6 +3140,14 @@ EngineLayout<T> v8EngineLayout(const std::vector<CylinderLayout<T>>& cylinders, 
         addWire(layout, socket, bus, T(25));
         addWire(layout, generator, bus, T(10));
         addWire(layout, instruments, bus, T(1.5));
+        // The electric pumps: the fuel boost pump under the battery's end, the oil priming pump beside the oil
+        // pump and the auxiliary coolant pump behind the water pump.
+        addWire(layout, addElectricDevice(layout, R::fuelPump, P{T(-0.10), T(-0.22), T(-0.20)},
+                                          P{T(0.03), T(0.025), T(0.025)}), bus, T(4));
+        addWire(layout, addElectricDevice(layout, R::primingPump, P{T(-0.235), T(0.07), T(-0.13)},
+                                          P{T(0.03), T(0.025), T(0.025)}), bus, T(10));
+        addWire(layout, addElectricDevice(layout, R::coolantPump, P{T(0.26), T(-0.12), T(-0.10)},
+                                          P{T(0.025), T(0.02), T(0.02)}), bus, T(6));
         if (p.inertiaStarter) {
             const auto motor = addElectricDevice(layout, R::starterMotor, P{crankRear - T(0.07), T(0), T(0)},
                                                  P{T(0.025), T(0.03), T(0.03)});

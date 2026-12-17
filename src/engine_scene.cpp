@@ -215,10 +215,11 @@ namespace {
         if (flame > 0.012f) {
             const Vector3 tip = Vector3Add(rim, Vector3Scale(axis, flameLength));
             const Vector3 root = Vector3Add(rim, Vector3Scale(axis, 0.015f * s));
-            tube(mesh, root, tip, 0.082f * s * std::sqrt(flame), 0, {1, 0.25f, 0.025f, 1});
+            // A lean, hot flame: pink at its edges, blue in its core.
+            tube(mesh, root, tip, 0.082f * s * std::sqrt(flame), 0, {0.96f, 0.38f, 0.84f, 1});
             tube(mesh, Vector3Add(root, {0, 0, 0.035f * s}),
                  Vector3Add(Vector3Lerp(root, tip, 0.62f), {0, 0, 0.035f * s}),
-                 0.037f * s * std::sqrt(flame), 0, {1, 0.80f, 0.22f, 1});
+                 0.037f * s * std::sqrt(flame), 0, {0.55f, 0.74f, 1.0f, 1});
         }
     }
 
@@ -816,6 +817,46 @@ namespace {
     }
 
     /*
+        The supercharger's impellers: each a backing disc with its radial vanes and the eye's inducer hub,
+        turning on the common shaft; the clutch's drive shaft to the wheelcase stands still. The vanes glow
+        warm while the clutch slips.
+    */
+    void superchargerParts(Mesh& solid, Parts& parts, const EngineSceneState<float>& state) {
+        const auto& blower = state.layout->supercharger;
+        if (!blower) {
+            return;
+        }
+        const float u = unitsPerMeter;
+        const bool slipping = state.supercharger && state.supercharger->slipping;
+        const Vector4 vane = slipping ? Vector4{0.95f, 0.62f, 0.30f, 0} : steel;
+        const auto& c0 = blower->impellerCentre_m[0];
+        const auto& c1 = blower->impellerCentre_m[1];
+        const float half = 0.5f * blower->impellerWidth_m;
+        auto& impellers = parts.begin({Motion::supercharger, at(c0)});
+        // The shaft through both, from the first eye to the drive gear.
+        tube(impellers, meters(c0[0] - half - 0.01f, c0[1], c0[2]), meters(c1[0] + half + 0.06f, c1[1], c1[2]),
+             0.018f * u, 0.018f * u, dark);
+        for (std::size_t stage = 0; stage < 2; ++stage) {
+            const auto& c = blower->impellerCentre_m[stage];
+            const float r = blower->impellerRadius_m[stage];
+            // The vanes rise from the backing disc on the delivery (front) side toward the eye at the back.
+            tube(impellers, meters(c[0] + 0.7f * half, c[1], c[2]), meters(c[0] + half, c[1], c[2]), r * u, 0.96f * r * u,
+                 steel);
+            tube(impellers, meters(c[0] - half, c[1], c[2]), meters(c[0] + 0.7f * half, c[1], c[2]), 0.30f * r * u,
+                 0.38f * r * u, brass);
+            for (unsigned k = 0; k < blower->bladeCount; ++k) {
+                const float a = tau * float(k) / float(blower->bladeCount);
+                const auto d = radial(a);
+                box(impellers, Vector3Add(meters(c[0] + 0.05f * half, c[1], c[2]), Vector3Scale(d, 0.62f * r * u)),
+                    {0.65f * half * u, 0.012f * r * u, 0.36f * r * u}, vane, bankTilt(a));
+            }
+        }
+        // The two-speed drive's gear on the shaft's front end.
+        tube(impellers, meters(c1[0] + half + 0.03f, c1[1], c1[2]), meters(c1[0] + half + 0.05f, c1[1], c1[2]),
+             0.045f * u, 0.045f * u, brass);
+    }
+
+    /*
         The cylinders' still parts: each liner see-through, the gas in it coloured by what it holds and lit while
         it burns, up from the piston crown where the physics has it, and the spark plug firing.
     */
@@ -955,9 +996,11 @@ namespace {
                             {0.20f, 0.21f, 0.20f, 0});
                     }
                     for (const float s : {-1.0f, 1.0f}) {
-                        box(solid, Vector3Add(c, {0, 0, s * (half.z - tank)}), {half.x, half.y, tank}, brass);
-                        box(solid, Vector3Add(c, {0, s * (half.y - 0.5f * tank), 0}), {1.02f * half.x, 0.5f * tank, half.z},
-                            dark);
+                        // The tanks end inside the side frames, which stand proud of them on every face, so no
+                        // brass and frame faces share a plane.
+                        box(solid, Vector3Add(c, {0, 0, s * (half.z - tank)}), {half.x, half.y - tank, tank}, brass);
+                        box(solid, Vector3Add(c, {0, s * (half.y - 0.5f * tank), 0}),
+                            {1.02f * half.x, 0.5f * tank, half.z + 0.15f * tank}, dark);
                     }
                     // Filler neck and cap on the top tank.
                     tube(solid, Vector3Add(c, {0, 0.6f * half.y, half.z}), Vector3Add(c, {0, 0.6f * half.y, half.z + 1.2f * tank}),
@@ -1104,6 +1147,27 @@ namespace {
                      live ? Vector4{1.0f, 0.72f, 0.25f, 0.9f} : Vector4{0.25f, 0.2f, 0.12f, 0});
                 break;
             }
+            case ElectricDeviceRole::fuelPump:
+            case ElectricDeviceRole::primingPump:
+            case ElectricDeviceRole::coolantPump: {
+                // An enamelled motor drum along x on a cast pump body with its two ports; a green tell-tale
+                // glows while the pump turns.
+                const float r = 0.9f * std::min(half.y, half.z);
+                const Vector3 axis{half.x, 0, 0};
+                tube(solid, Vector3Subtract(c, axis), Vector3Add(c, Vector3Scale(axis, 0.2f)), r, r, enamel);
+                tube(solid, Vector3Subtract(c, axis), Vector3Subtract(c, Vector3Scale(axis, 1.1f)), 0.8f * r, 0.5f * r,
+                     steel);
+                const Vector3 body = Vector3Add(c, Vector3Scale(axis, 0.6f));
+                box(solid, body, {0.4f * half.x, 1.05f * r, 1.05f * r}, {0.62f, 0.64f, 0.66f, 0});
+                for (const float s : {-1.0f, 1.0f}) {
+                    tube(solid, Vector3Add(body, {0, s * r, 0}), Vector3Add(body, {0, s * 1.35f * r, 0}), 0.35f * r,
+                         0.35f * r, steel);
+                }
+                const float speed = electrics && d < electrics->deviceMotorSpeed.size() ? electrics->deviceMotorSpeed[d] : 0.0f;
+                box(solid, Vector3Add(c, {-0.3f * half.x, 0, r}), {0.12f * half.x, 0.18f * r, 0.08f * r},
+                    speed > 0.2f ? Vector4{0.35f, 1.0f, 0.35f, 0.9f} : Vector4{0.2f, 0.25f, 0.2f, 0});
+                break;
+            }
             }
         }
 
@@ -1178,6 +1242,7 @@ namespace {
         valvetrainParts(parts, layout);
         driveParts(solid, parts, layout);
         starterParts(solid, parts, state);
+        superchargerParts(solid, parts, state);
         gasPipeParts(solid, glass, state, time);
     }
 
@@ -1240,6 +1305,9 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         dust.clear();
         smoke.clear();
     }
+    if (!hangarReady || state.model != hangarModel || propellerDiameter_m != hangarDiameter_m) {
+        resetHangar(state, propellerDiameter_m);
+    }
     if (airflow) {
         airflow->setSwitchableObstaclesEnabled(wing);
         if (airflow->getInstanceId() != syncedAirflow || obstacleVersion != syncedObstacleVersion) {
@@ -1261,6 +1329,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         }
         advanceDust(float(state.time_s - previous.time_s), airflow);
         advanceSmoke(float(state.time_s - previous.time_s), state, airflow);
+        advanceHangar(float(state.time_s - previous.time_s), state, airflow);
     }
     if (!sampled || state.time_s < previous.time_s || previous.model != state.model) {
         plumes = {};
@@ -1301,7 +1370,11 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     movingParts.assign(1, MovingPart{});
     buildPropeller(state, propellerVertices);
     propellerPartVertexCount = propellerVertices.size();
+    // The lamp first: it casts no shadow of its own light.
+    buildLamp(vertices, state);
+    shadowCasterStart = vertices.size();
     buildMesh(state, vertices, translucentEngine, propellerVertices, movingParts);
+    buildHangar(vertices, state);
     propellerVertexStart = vertices.size();
     getMovingPartTransforms(state, partTransforms);
     for (auto vertex : propellerVertices) {
@@ -1328,6 +1401,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     buildDust(state);
     buildSmoke();
     buildExhaust();
+    updateLighting(state);
     return vertices;
 }
 
@@ -1595,6 +1669,10 @@ void EngineScene::getMovingPartTransforms(const EngineSceneState<float>& state, 
             break;
         case Motion::starter:
             local = about(part.centre, MatrixRotateX(state.starter ? state.starter->flywheelAngle_rad : 0.0f));
+            break;
+        case Motion::supercharger:
+            local = about(part.centre,
+                          MatrixRotateX(state.supercharger ? state.supercharger->impellerAngle_rad : 0.0f));
             break;
         case Motion::piston:
             if (const auto* c = cylinder(part.index)) {
@@ -2535,4 +2613,659 @@ std::optional<engine_editor::PartRef> EngineScene::pick(const EngineSceneState<f
         return std::nullopt;
     }
     return hit->part;
+}
+/*
+    The hangar around the stand (see hangar.hpp): an interwar seaplane works' dock, open fore and aft. Its frame,
+    roof, floor, the tools lying about and the world outside are built once per stand; the wall plates, the lamp
+    and the cables are simulated and rebuilt every frame.
+*/
+namespace {
+    float hash01(std::uint32_t n) {
+        n = (n ^ 61u) ^ (n >> 16);
+        n *= 9u;
+        n ^= n >> 4;
+        n *= 0x27d4eb2du;
+        n ^= n >> 15;
+        return float(n & 0xFFFFFFu) / float(0x1000000);
+    }
+
+    Vector4 paint(Vector3 c, float emissive = 0) { return {c.x, c.y, c.z, emissive}; }
+
+    // A quad facing towards a direction, whatever its corners' order.
+    void face(Mesh& mesh, Vector3 a, Vector3 b, Vector3 c, Vector3 d, Vector3 towards, Vector4 material) {
+        const Vector3 centre = Vector3Scale(Vector3Add(Vector3Add(a, b), Vector3Add(c, d)), 0.25f);
+        outwardQuad(mesh, a, b, c, d, Vector3Subtract(centre, towards), material);
+    }
+
+    // A level quad facing up, in metres.
+    void ground(Mesh& mesh, float x0, float y0, float x1, float y1, float z, Vector4 material) {
+        face(mesh, meters(x0, y0, z), meters(x1, y0, z), meters(x1, y1, z), meters(x0, y1, z), {0, 0, 1}, material);
+    }
+
+    // A member of rectangular section from a to b (metres), its depth kept upright where it can be.
+    void beam(Mesh& mesh, std::array<float, 3> a_m, std::array<float, 3> b_m, float halfWidth_m, float halfDepth_m,
+              Vector4 material) {
+        const Vector3 a = toScene(a_m), b = toScene(b_m);
+        const Vector3 run = Vector3Subtract(b, a);
+        const float length = Vector3Length(run);
+        if (length < 1e-5f) {
+            return;
+        }
+        const Vector3 x = Vector3Scale(run, 1 / length);
+        Vector3 y = Vector3CrossProduct({0, 0, 1}, x);
+        y = Vector3LengthSqr(y) < 1e-6f ? Vector3{0, 1, 0} : Vector3Normalize(y);
+        const Vector3 z = Vector3CrossProduct(x, y);
+        Matrix m = MatrixIdentity();
+        m.m0 = x.x; m.m1 = x.y; m.m2 = x.z;
+        m.m4 = y.x; m.m5 = y.y; m.m6 = y.z;
+        m.m8 = z.x; m.m9 = z.y; m.m10 = z.z;
+        box(mesh, Vector3Lerp(a, b, 0.5f), {0.5f * length, halfWidth_m * unitsPerMeter, halfDepth_m * unitsPerMeter},
+            material, m);
+    }
+
+    // A box in metres, turned about the vertical.
+    void block(Mesh& mesh, std::array<float, 3> centre_m, std::array<float, 3> half_m, Vector4 material,
+               float yaw = 0) {
+        box(mesh, toScene(centre_m), toScene(half_m), material, MatrixRotateZ(yaw));
+    }
+
+    // A round bar or drum in metres.
+    void rod(Mesh& mesh, std::array<float, 3> a_m, std::array<float, 3> b_m, float radius_m, Vector4 material) {
+        tube(mesh, toScene(a_m), toScene(b_m), radius_m * unitsPerMeter, radius_m * unitsPerMeter, material);
+    }
+
+    // A lamp shade: a cone frustum from a (radius r0) to b (radius r1), enamelled outside and inside.
+    void shade(Mesh& mesh, Vector3 a, Vector3 b, float r0, float r1, Vector4 outside, Vector4 inside) {
+        const auto axis = Vector3Normalize(Vector3Subtract(b, a));
+        const auto radial = Vector3Normalize(Vector3Perpendicular(axis));
+        const auto tangent = Vector3CrossProduct(axis, radial);
+        constexpr int sides = 18;
+        const auto ring = [&](int i, Vector3 c, float r) {
+            const float angle = tau * float(i) / sides;
+            return Vector3Add(c, Vector3Scale(Vector3Add(Vector3Scale(radial, std::cos(angle)),
+                                                        Vector3Scale(tangent, std::sin(angle))), r));
+        };
+        const Vector3 middle = Vector3Lerp(a, b, 0.5f);
+        for (int i = 0; i < sides; ++i) {
+            const auto p = ring(i, a, r0), q = ring(i + 1, a, r0), s = ring(i, b, r1), t = ring(i + 1, b, r1);
+            outwardQuad(mesh, p, q, t, s, middle, outside);
+            const Vector3 centre = Vector3Scale(Vector3Add(Vector3Add(p, q), Vector3Add(s, t)), 0.25f);
+            outwardQuad(mesh, p, s, t, q, Vector3Add(centre, Vector3Subtract(centre, middle)), inside);
+        }
+    }
+
+    // A round strand swept through points (scene units), its rings oriented by the given normals.
+    void strand(Mesh& mesh, const std::vector<Vector3>& points, const std::vector<Vector3>& normals, float radius,
+                Vector4 material) {
+        constexpr int sides = 6;
+        std::vector<Vector3> previous;
+        for (std::size_t i = 0; i < points.size(); ++i) {
+            const Vector3 forward = Vector3Normalize(Vector3Subtract(points[std::min(i + 1, points.size() - 1)],
+                                                                     points[i > 0 ? i - 1 : 0]));
+            const Vector3 n = normals[i];
+            const Vector3 b = Vector3CrossProduct(forward, n);
+            std::vector<Vector3> ring(sides + 1);
+            for (int k = 0; k <= sides; ++k) {
+                const float angle = tau * float(k) / sides;
+                ring[std::size_t(k)] = Vector3Add(points[i], Vector3Scale(Vector3Add(Vector3Scale(n, std::cos(angle)),
+                                                                                     Vector3Scale(b, std::sin(angle))),
+                                                                          radius));
+            }
+            if (!previous.empty()) {
+                for (int k = 0; k < sides; ++k) {
+                    outwardQuad(mesh, previous[std::size_t(k)], previous[std::size_t(k) + 1], ring[std::size_t(k) + 1],
+                                ring[std::size_t(k)], Vector3Lerp(points[i - 1], points[i], 0.5f), material);
+                }
+            }
+            previous = std::move(ring);
+        }
+    }
+
+    /*
+        A cable of two strands twisted round each other along the rope's nodes (metres). A frame is carried along
+        the cable from its engine end, where it starts from the block's own up; where it arrives turned against the
+        fixed far end's frame, the difference is spread along the cable, so the block's rolling and yawing visibly
+        wind and unwind the lay.
+    */
+    void twistedCable(Mesh& mesh, const std::vector<hangar::Vec3>& nodes, float radius_m, Vector3 engineUp,
+                      Vector4 strandA, Vector4 strandB) {
+        if (nodes.size() < 2) {
+            return;
+        }
+        const std::size_t count = nodes.size();
+        std::vector<Vector3> centre(count), normal(count), tangent(count);
+        std::vector<float> along(count, 0);
+        for (std::size_t i = 0; i < count; ++i) {
+            centre[i] = toScene(nodes[i]);
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            tangent[i] = Vector3Normalize(Vector3Subtract(centre[std::min(i + 1, count - 1)], centre[i > 0 ? i - 1 : 0]));
+            if (i > 0) {
+                along[i] = along[i - 1] + Vector3Distance(centre[i], centre[i - 1]);
+            }
+        }
+        const auto carried = [](Vector3 n, Vector3 t) {
+            const Vector3 projected = Vector3Subtract(n, Vector3Scale(t, Vector3DotProduct(n, t)));
+            return Vector3LengthSqr(projected) > 1e-10f ? Vector3Normalize(projected)
+                                                         : Vector3Normalize(Vector3Perpendicular(t));
+        };
+        normal[0] = carried(engineUp, tangent[0]);
+        for (std::size_t i = 1; i < count; ++i) {
+            normal[i] = carried(normal[i - 1], tangent[i]);
+        }
+        const Vector3 farUp = carried({0, 0, 1}, tangent.back());
+        const float mismatch = std::atan2(Vector3DotProduct(Vector3CrossProduct(normal.back(), farUp), tangent.back()),
+                                          Vector3DotProduct(normal.back(), farUp));
+        const float total = std::max(along.back(), 1e-4f);
+        const float lay = tau / (0.09f * unitsPerMeter);   // a turn every 9 cm
+        const float r = radius_m * unitsPerMeter;
+        std::vector<Vector3> path(count), frame(count);
+        for (int side = 0; side < 2; ++side) {
+            for (std::size_t i = 0; i < count; ++i) {
+                const float phase = lay * along[i] + mismatch * along[i] / total + float(side) * 0.5f * tau;
+                const Vector3 b = Vector3CrossProduct(tangent[i], normal[i]);
+                const Vector3 offset = Vector3Add(Vector3Scale(normal[i], std::cos(phase)), Vector3Scale(b, std::sin(phase)));
+                path[i] = Vector3Add(centre[i], Vector3Scale(offset, 0.5f * r));
+                frame[i] = offset;
+            }
+            strand(mesh, path, frame, 0.55f * r, side == 0 ? strandA : strandB);
+        }
+    }
+
+    // Plates of corrugated iron, hanging from their nailed top edges and swung by the simulation.
+    void wallPlateMesh(Mesh& mesh, const std::vector<hangar::WallPlate>& plates) {
+        const std::array<Vector3, 5> irons{Vector3{0.52f, 0.54f, 0.52f}, Vector3{0.45f, 0.44f, 0.40f},
+                                           Vector3{0.50f, 0.36f, 0.25f}, Vector3{0.40f, 0.42f, 0.40f},
+                                           Vector3{0.33f, 0.42f, 0.35f}};
+        for (std::size_t index = 0; index < plates.size(); ++index) {
+            const auto& p = plates[index];
+            const float c = std::cos(p.angle_rad), s = std::sin(p.angle_rad);
+            const Vector3 along{p.along[0], p.along[1], p.along[2]};
+            const Vector3 inward{p.inward[0], p.inward[1], p.inward[2]};
+            const Vector3 down = Vector3Add(Vector3Scale(inward, s), {0, 0, -c});
+            const Vector3 out = Vector3Add(Vector3Scale(inward, c), {0, 0, s});
+            const Vector3 hinge = toScene(p.hinge_m);
+            const float tone = hash01(std::uint32_t(index) * 7919u + 17u);
+            const Vector3 color = Vector3Scale(irons[std::size_t(hash01(std::uint32_t(index) * 104729u + 3u) * 4.99f)],
+                                               0.85f + 0.3f * tone);
+            const Vector4 material = paint(color);
+            constexpr int strips = 16;
+            const float w = p.width_m * unitsPerMeter, h = p.height_m * unitsPerMeter;
+            const float depth = 0.018f * unitsPerMeter;
+            for (int i = 0; i < strips; ++i) {
+                const float u0 = -0.5f * w + w * float(i) / strips, u1 = -0.5f * w + w * float(i + 1) / strips;
+                const float o0 = (i % 2 ? depth : -depth), o1 = -o0;
+                const Vector3 t0 = Vector3Add(hinge, Vector3Add(Vector3Scale(along, u0), Vector3Scale(out, o0)));
+                const Vector3 t1 = Vector3Add(hinge, Vector3Add(Vector3Scale(along, u1), Vector3Scale(out, o1)));
+                twoSidedQuad(mesh, t0, t1, Vector3Add(t1, Vector3Scale(down, h)), Vector3Add(t0, Vector3Scale(down, h)),
+                             material);
+            }
+        }
+    }
+
+    // Where the ground power cart and the instrument desk stand beside the stand's deck (metres, x and y).
+    std::array<float, 2> cartSpot(const test_stand::Layout& stand) {
+        return {stand.deckX_m[0] - 1.0f, -(stand.deckHalfWidth_m + 1.3f)};
+    }
+    std::array<float, 2> deskSpot(const test_stand::Layout& stand) {
+        return {stand.deckX_m[0] - 0.4f, stand.deckHalfWidth_m + 1.5f};
+    }
+}
+
+std::array<float, 3> EngineScene::cableEngineEnd(const EngineSceneState<float>& state,
+                                                 const std::array<float, 3>& local_m) const {
+    const auto [rotation, offset] = blockPose(state);
+    const Vector3 p = Vector3Add(Vector3Transform(toScene(local_m), rotation), offset);
+    return {p.x / unitsPerMeter, p.y / unitsPerMeter, p.z / unitsPerMeter};
+}
+
+void EngineScene::resetHangar(const EngineSceneState<float>& state, float propellerDiameter_m) {
+    hangarReady = true;
+    hangarModel = state.model;
+    hangarDiameter_m = propellerDiameter_m;
+    hall = hangar::hall(state.model, propellerDiameter_m);
+    plates = hangar::wallPlates(hall);
+    const auto stand = test_stand::layout(state.model);
+    const float r = 0.5f * propellerDiameter_m;
+    // The lamp hangs from the crane runway, ahead of the propeller and off to its side, above the engine.
+    const float bulbZ = std::max(1.7f * r, hall.floor_m + 1.9f);
+    const float anchorZ = hall.floor_m + hall.eaves_m - 0.45f;
+    lamp.reset({stand.propellerHubX_m + 0.6f * r, 0.9f * r, anchorZ}, anchorZ - bulbZ);
+
+    // The cables from the engine: the ground power lead to its cart, the instrument harness and the generator's
+    // lead to the desk.
+    cables.clear();
+    const auto ground = [model = state.model, propellerDiameter_m](float x, float y) {
+        return hangar::groundHeight_m(model, propellerDiameter_m, x, y);
+    };
+    const auto deviceEnd = [&](std::initializer_list<ElectricDeviceRole> roles,
+                               std::array<float, 3> fallback) -> std::array<float, 3> {
+        if (state.layout) {
+            for (const auto role : roles) {
+                for (const auto& device : state.layout->electricDevices) {
+                    if (device.role == role) {
+                        return {device.centre_m[0], device.centre_m[1], device.centre_m[2] - device.halfSize_m[2]};
+                    }
+                }
+            }
+        }
+        return fallback;
+    };
+    const auto& mount = stand.mount_m;
+    const auto cart = cartSpot(stand);
+    const auto desk = deskSpot(stand);
+    const float floor = hall.floor_m;
+    const auto add = [&](std::array<float, 3> anchor, std::array<float, 3> far, float radius, Vector4 a, Vector4 b) {
+        Cable cable{{}, anchor, far, a, b};
+        const auto end = cableEngineEnd(state, anchor);
+        const float drop = std::max(end[2] - floor, 0.0f);
+        const float reach = std::hypot(far[0] - end[0], far[1] - end[1]);
+        cable.rope.reset(end, far, 1.25f * (drop + reach) + 0.4f, ground, radius);
+        cables.push_back(std::move(cable));
+    };
+    constexpr Vector4 rubber{0.05f, 0.05f, 0.055f, 0};
+    add(deviceEnd({ElectricDeviceRole::groundPower, ElectricDeviceRole::battery}, {-mount[0], -mount[1], mount[2]}),
+        {cart[0], cart[1] + 0.36f, floor + 0.55f}, 0.012f, rubber, {0.55f, 0.08f, 0.06f, 0});
+    add(deviceEnd({ElectricDeviceRole::instruments, ElectricDeviceRole::bus}, {-mount[0], mount[1], mount[2]}),
+        {desk[0] - 0.3f, desk[1] - 0.36f, floor + 0.62f}, 0.009f, {0.55f, 0.45f, 0.30f, 0}, {0.24f, 0.19f, 0.14f, 0});
+    add(deviceEnd({ElectricDeviceRole::generator}, {mount[0], mount[1], mount[2]}),
+        {desk[0] + 0.3f, desk[1] - 0.36f, floor + 0.62f}, 0.008f, rubber, {0.70f, 0.58f, 0.12f, 0});
+    buildHangarStatic(state);
+}
+
+void EngineScene::advanceHangar(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow) {
+    dt = std::min(dt, 0.1f);
+    if (!(dt > 0)) {
+        return;
+    }
+    const auto field = airflow ? airflow->getField() : nullptr;
+    const AirflowField* air = field && !field->empty() ? field.get() : nullptr;
+    const auto stand = test_stand::layout(state.model);
+    const float r = 0.5f * hangarDiameter_m;
+    const float slipstream = air ? hangar::slipstreamPressure_Pa(*air, stand.propellerHubX_m, r) : 0.0f;
+    for (auto& plate : plates) {
+        plate.nextGust(dt);
+        plate.step(dt, hangar::plateLoad_Pa(plate, air, slipstream, stand.propellerHubX_m, r));
+    }
+    lamp.step(dt, air ? air->sampleVelocity(lamp.getBulb_m()) : hangar::Vec3{});
+    const auto ground = [model = state.model, diameter = hangarDiameter_m](float x, float y) {
+        return hangar::groundHeight_m(model, diameter, x, y);
+    };
+    std::function<hangar::Vec3(hangar::Vec3)> wind;
+    if (air) {
+        wind = [air](hangar::Vec3 p) { return air->sampleVelocity(p); };
+    }
+    for (auto& cable : cables) {
+        cable.rope.step(dt, cableEngineEnd(state, cable.anchor_m), cable.far_m, ground, wind);
+    }
+}
+
+void EngineScene::buildLamp(std::vector<EngineSceneVertex>& mesh, const EngineSceneState<float>& state) const {
+    const float light = std::clamp(float(state.hangarLampLight), 0.0f, 1.5f);
+    const Vector3 anchor = toScene(lamp.getAnchor_m());
+    const Vector3 bulb = toScene(lamp.getBulb_m());
+    const auto axisArray = lamp.getAxis();
+    const Vector3 axis{axisArray[0], axisArray[1], axisArray[2]};
+    const float u = unitsPerMeter;
+    const Vector3 top = Vector3Subtract(bulb, Vector3Scale(axis, 0.13f * u));
+    const Vector3 rim = Vector3Add(bulb, Vector3Scale(axis, 0.05f * u));
+    // The flex from its hook on the runway, the shade's crown, the shade and the brass lamp holder.
+    tube(mesh, Vector3Add(anchor, {0, 0, 0.05f * u}), top, 0.005f * u, 0.005f * u, {0.06f, 0.05f, 0.05f, 0});
+    tube(mesh, Vector3Subtract(top, Vector3Scale(axis, 0.03f * u)), Vector3Add(top, Vector3Scale(axis, 0.02f * u)),
+         0.022f * u, 0.028f * u, {0.30f, 0.27f, 0.22f, 0});
+    const float lit = 0.45f + 0.55f * std::min(light, 1.0f);
+    shade(mesh, top, rim, 0.03f * u, 0.22f * u, {0.13f, 0.27f, 0.20f, 0},
+          {0.92f * lit, 0.90f * lit, 0.82f * lit, 0.25f + 0.6f * std::min(light, 1.0f)});
+    tube(mesh, Vector3Add(top, Vector3Scale(axis, 0.02f * u)), Vector3Add(top, Vector3Scale(axis, 0.07f * u)),
+         0.018f * u, 0.018f * u, {0.70f, 0.55f, 0.28f, 0});
+    const float glow = std::clamp(0.15f + 0.85f * light, 0.0f, 1.0f);
+    sphere(mesh, Vector3Add(bulb, Vector3Scale(axis, 0.01f * u)), 0.045f * u,
+           {glow, 0.86f * glow + 0.04f, 0.58f * glow + 0.04f, 1}, 12, 8);
+}
+
+void EngineScene::buildHangar(std::vector<EngineSceneVertex>& mesh, const EngineSceneState<float>& state) const {
+    mesh.insert(mesh.end(), hangarStatic.begin(), hangarStatic.end());
+    wallPlateMesh(mesh, plates);
+    const auto [rotation, offset] = blockPose(state);
+    const Vector3 engineUp = Vector3Transform({0, 0, 1}, rotation);
+    for (const auto& cable : cables) {
+        twistedCable(mesh, cable.rope.getNodes(), cable.rope.getRadius_m(), engineUp, cable.strandA, cable.strandB);
+    }
+}
+
+void EngineScene::updateLighting(const EngineSceneState<float>& state) {
+    const float light = std::clamp(float(state.hangarLampLight), 0.0f, 1.5f);
+    const auto axis = lamp.getAxis();
+    lighting.lamp = {toScene(lamp.getBulb_m()), Vector3Scale({1.0f, 0.78f, 0.52f}, 1.05f * light), 6.5f * unitsPerMeter};
+    lighting.lampAxis = {axis[0], axis[1], axis[2]};
+    // The flames light their surroundings blue and pink, flickering with them.
+    lighting.flames.clear();
+    const auto [rotation, offset] = blockPose(state);
+    const float time = float(std::fmod(state.time_s, 1000.0));
+    std::vector<std::pair<float, PointLight>> flames;
+    for (const auto& outlet : exhaustOutlets(state)) {
+        const float flame = outlet.route < outletPlumes.size() ? outletPlumes[outlet.route].flame : 0.0f;
+        if (flame < 0.02f) {
+            continue;
+        }
+        const float flicker = 0.75f + 0.25f * std::sin(time * 83 + 3.1f * outlet.seed) * std::sin(time * 37 + outlet.seed);
+        const Vector3 local = Vector3Add(outlet.rim, Vector3Scale(outlet.axis, 0.25f * outlet.size));
+        const Vector3 at = Vector3Add(Vector3Transform(local, rotation), offset);
+        flames.push_back({flame, {at, Vector3Scale({0.78f, 0.50f, 1.0f}, 1.4f * std::sqrt(flame) * flicker),
+                                  (0.5f + 1.5f * std::sqrt(flame)) * unitsPerMeter}});
+    }
+    std::sort(flames.begin(), flames.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (std::size_t i = 0; i < flames.size() && i < maxFlameLights; ++i) {
+        lighting.flames.push_back(flames[i].second);
+    }
+    lighting.hallMin = meters(hall.aft_m, -hall.halfWidth_m, hall.floor_m);
+    lighting.hallMax = meters(hall.fore_m, hall.halfWidth_m, hall.floor_m + hall.eaves_m);
+}
+
+/*
+    The hall and its surroundings: a plank floor, timber posts and bowstring trusses under an arched roof of
+    corrugated iron with skylights, the crane runway the lamp hangs from, the slid-back doors, a slipway into the
+    sea in front, the yard round it and hills beyond; and the clutter of a works - a bench with its vice and tools,
+    a toolbox and spanners, oil drums, crates, a ladder, a spare propeller, the ground power cart and the
+    instrument desk the cables run to.
+*/
+void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
+    hangarStatic.clear();
+    Mesh& mesh = hangarStatic;
+    const auto& h = hall;
+    const float F = h.floor_m;
+    const float hw = h.halfWidth_m;
+    const auto stand = test_stand::layout(state.model);
+    const Vector4 timber{0.36f, 0.25f, 0.16f, 0};
+    const Vector4 darkTimber{0.26f, 0.18f, 0.12f, 0};
+    const Vector4 ironwork{0.22f, 0.23f, 0.24f, 0};
+    const Vector4 bright{0.60f, 0.63f, 0.66f, 0};
+
+    // The floor: planks along the hall in three weathered tones, worn darker down the middle.
+    const std::array<Vector3, 3> woods{Vector3{0.50f, 0.38f, 0.26f}, Vector3{0.45f, 0.33f, 0.22f},
+                                       Vector3{0.54f, 0.42f, 0.29f}};
+    const int planks = int(2 * hw / 0.3f);
+    for (int i = 0; i < planks; ++i) {
+        const float y0 = -hw + 2 * hw * float(i) / float(planks), y1 = -hw + 2 * hw * float(i + 1) / float(planks);
+        const float mid = 0.5f * (y0 + y1) / 4.0f;
+        const float worn = 1 - 0.18f * std::exp(-mid * mid);
+        float x = h.aft_m;
+        int run = 0;
+        while (x < h.fore_m - 1e-3f) {
+            const float length = std::min(3.0f + 2.5f * hash01(std::uint32_t(i * 131 + run)), h.fore_m - x);
+            const auto tone = woods[std::size_t(hash01(std::uint32_t(i * 977 + run * 13)) * 2.99f)];
+            ground(mesh, x, y0, x + length, y1, F, paint(Vector3Scale(tone, worn)));
+            x += length;
+            ++run;
+        }
+    }
+
+    // Outside: the yard round the hall, a quay with the sea beyond, and the slipway down into it.
+    const float quay = h.fore_m + 2;
+    const float sea = F - 1.2f;
+    const float yard = F - 0.03f;
+    constexpr float far = 300;
+    const Vector4 gravel{0.55f, 0.52f, 0.45f, 0.1f};
+    ground(mesh, -far, -far, h.aft_m, far, yard, gravel);
+    ground(mesh, h.aft_m, hw, quay, far, yard, gravel);
+    ground(mesh, h.aft_m, -far, quay, -hw, yard, gravel);
+    ground(mesh, h.fore_m, 5, quay, hw, yard, gravel);
+    ground(mesh, h.fore_m, -hw, quay, -5, yard, gravel);
+    ground(mesh, quay, -far, far, far, sea, {0.14f, 0.38f, 0.44f, 0.25f});
+    const Vector4 stone{0.46f, 0.44f, 0.40f, 0};
+    const float slope = 2.6f / 16;
+    for (const float side : {-1.0f, 1.0f}) {
+        face(mesh, meters(quay, side * 5, sea), meters(quay, side * far, sea), meters(quay, side * far, yard),
+             meters(quay, side * 5, yard), {1, 0, 0}, stone);
+        face(mesh, meters(h.fore_m, side * 5, F), meters(quay, side * 5, F), meters(quay, side * 5, sea),
+             meters(h.fore_m, side * 5, sea), {0, -side, 0}, stone);
+    }
+    for (int i = 0; i < 32; ++i) {
+        const float x0 = h.fore_m + 0.5f * float(i), x1 = x0 + 0.5f;
+        face(mesh, meters(x0, -5, F - slope * (x0 - h.fore_m)), meters(x1, -5, F - slope * (x1 - h.fore_m)),
+             meters(x1, 5, F - slope * (x1 - h.fore_m)), meters(x0, 5, F - slope * (x0 - h.fore_m)), {0, 0, 1},
+             paint(Vector3Scale({0.42f, 0.33f, 0.24f}, i % 2 ? 0.92f : 1.0f)));
+    }
+    for (const float y : {-1.6f, 1.6f}) {
+        beam(mesh, {h.fore_m - 3, y, F + 0.05f}, {h.fore_m, y, F + 0.05f}, 0.08f, 0.05f, ironwork);
+        beam(mesh, {h.fore_m, y, F + 0.05f}, {h.fore_m + 16, y, F + 0.05f - 2.6f}, 0.08f, 0.05f, ironwork);
+    }
+    // Hills round the bay, low islands out to sea, hazy with distance.
+    constexpr int hills = 64;
+    const auto hillRadius = [](int k) { return 230 + 40 * hash01(std::uint32_t(k % hills) * 7u + 1u); };
+    const auto hillHeight = [](int k) {
+        const float angle = tau * float(k) / hills;
+        const float seaward = std::clamp(std::cos(angle) * 1.4f - 0.2f, 0.0f, 1.0f);
+        return (14 + 34 * hash01(std::uint32_t(k % hills) * 31u + 5u)) * (1 - 0.8f * seaward);
+    };
+    for (int i = 0; i < hills; ++i) {
+        const float a0 = tau * float(i) / hills, a1 = tau * float(i + 1) / hills;
+        const float r0 = hillRadius(i), r1 = hillRadius(i + 1);
+        const Vector3 base0 = meters(r0 * std::cos(a0), r0 * std::sin(a0), sea);
+        const Vector3 base1 = meters(r1 * std::cos(a1), r1 * std::sin(a1), sea);
+        const Vector3 top0 = meters(1.05f * r0 * std::cos(a0), 1.05f * r0 * std::sin(a0), sea + hillHeight(i));
+        const Vector3 top1 = meters(1.05f * r1 * std::cos(a1), 1.05f * r1 * std::sin(a1), sea + hillHeight(i + 1));
+        const float haze = 0.15f * hash01(std::uint32_t(i) * 3u);
+        face(mesh, base0, base1, top1, top0, Vector3Negate(base0), {0.42f + haze, 0.55f + haze, 0.52f + haze, 0.6f});
+    }
+
+    // The frame: posts and knee braces along the walls, a bowstring truss on every bay line, purlins between.
+    const int bays = std::max(1, int(std::round((h.fore_m - h.aft_m) / h.bay_m)));
+    constexpr int segments = 16;
+    for (int k = 0; k <= bays; ++k) {
+        const float x = h.aft_m + (h.fore_m - h.aft_m) * float(k) / float(bays);
+        for (const float side : {-1.0f, 1.0f}) {
+            const float y = side * (hw - 0.16f);
+            beam(mesh, {x, y, F}, {x, y, F + h.eaves_m}, 0.14f, 0.14f, timber);
+            beam(mesh, {x, y, F + h.eaves_m - 1.7f}, {x, side * (hw - 1.7f), F + h.eaves_m - 0.12f}, 0.07f, 0.06f,
+                 darkTimber);
+        }
+        beam(mesh, {x, -hw, F + h.eaves_m}, {x, hw, F + h.eaves_m}, 0.11f, 0.14f, timber);
+        std::array<std::array<float, 2>, segments + 1> chord{};
+        for (int j = 0; j <= segments; ++j) {
+            const float y = -hw + 2 * hw * float(j) / segments;
+            chord[std::size_t(j)] = {y, F + h.roofHeight_m(y) - 0.18f};
+        }
+        for (int j = 0; j < segments; ++j) {
+            const auto& c0 = chord[std::size_t(j)];
+            const auto& c1 = chord[std::size_t(j) + 1];
+            beam(mesh, {x, c0[0], c0[1]}, {x, c1[0], c1[1]}, 0.11f, 0.13f, timber);
+            // Verticals at every second joint, diagonals between them sloping down towards the middle.
+            if (j > 0 && j % 2 == 0 && c0[1] - (F + h.eaves_m) > 0.3f) {
+                beam(mesh, {x, c0[0], F + h.eaves_m}, {x, c0[0], c0[1]}, 0.06f, 0.07f, darkTimber);
+            }
+            if (j % 2 == 1) {
+                const auto& low = chord[std::size_t(j < segments / 2 ? j + 1 : j - 1)];
+                if (c0[1] - (F + h.eaves_m) > 0.3f) {
+                    beam(mesh, {x, c0[0], c0[1]}, {x, low[0], F + h.eaves_m}, 0.05f, 0.06f, darkTimber);
+                }
+            }
+        }
+    }
+    for (int j = 1; j < 2 * segments; j += 3) {
+        const float y = -hw + 2 * hw * float(j) / float(2 * segments);
+        const float z = F + h.roofHeight_m(y) - 0.03f;
+        beam(mesh, {h.aft_m - 0.3f, y, z}, {h.fore_m + 0.3f, y, z}, 0.07f, 0.09f, darkTimber);
+    }
+    // Girts along the walls behind each row of plates.
+    for (const float side : {-1.0f, 1.0f}) {
+        for (int row = 1; row <= 3; ++row) {
+            const float z = F + h.eaves_m * float(row) / 3 - 0.1f;
+            beam(mesh, {h.aft_m, side * (hw + 0.1f), z}, {h.fore_m, side * (hw + 0.1f), z}, 0.05f, 0.08f, darkTimber);
+        }
+    }
+    // The roof: sheets of corrugated iron over every bay, with skylights of wired glass in alternate bays.
+    constexpr int sheets = 28;
+    for (int b = 0; b < bays; ++b) {
+        const float x0 = h.aft_m + (h.fore_m - h.aft_m) * float(b) / float(bays) - (b == 0 ? 0.4f : 0.0f);
+        const float x1 = h.aft_m + (h.fore_m - h.aft_m) * float(b + 1) / float(bays) + (b + 1 == bays ? 0.4f : 0.0f);
+        for (int m = 0; m < sheets; ++m) {
+            const float y0 = -hw - 0.3f + (2 * hw + 0.6f) * float(m) / sheets;
+            const float y1 = -hw - 0.3f + (2 * hw + 0.6f) * float(m + 1) / sheets;
+            const float z0 = F + h.roofHeight_m(y0) + 0.09f, z1 = F + h.roofHeight_m(y1) + 0.09f;
+            const bool skylight = b % 2 == 1 && (m == 7 || m == 8 || m == 19 || m == 20);
+            const float tone = hash01(std::uint32_t(b * 97 + m));
+            const Vector4 material = skylight ? Vector4{0.86f, 0.91f, 0.95f, 0.85f}
+                                              : paint(Vector3Lerp({0.36f, 0.35f, 0.33f}, {0.44f, 0.31f, 0.22f}, tone * tone));
+            twoSidedQuad(mesh, meters(x0, y0, z0), meters(x1, y0, z0), meters(x1, y1, z1), meters(x0, y1, z1), material);
+        }
+    }
+    // The gables' boarding above the plates, up under the arch.
+    const int gableColumns = int(std::round(2 * hw / 2.5f));
+    const float gableWidth = 2 * hw / float(gableColumns);
+    for (const float end : {h.aft_m, h.fore_m}) {
+        for (int column = 0; column < gableColumns; ++column) {
+            const float y0 = -hw + float(column) * gableWidth, y1 = y0 + gableWidth;
+            float top = std::min(h.roofHeight_m(y0), h.roofHeight_m(y1));
+            if (top - h.eaves_m < 0.3f) {
+                top = h.eaves_m;
+            }
+            if (h.roofHeight_m(y0) - top > 0.01f || h.roofHeight_m(y1) - top > 0.01f) {
+                twoSidedQuad(mesh, meters(end, y0, F + top - 0.02f), meters(end, y1, F + top - 0.02f),
+                             meters(end, y1, F + h.roofHeight_m(y1) + 0.1f), meters(end, y0, F + h.roofHeight_m(y0) + 0.1f),
+                             darkTimber);
+            }
+        }
+    }
+    // The doors, slid back outside the walls on their overhead tracks.
+    for (const float end : {-1.0f, 1.0f}) {
+        const float x = (end > 0 ? h.fore_m : h.aft_m) + end * 0.5f;
+        beam(mesh, {x, -hw - 8, F + h.eaves_m + 0.25f}, {x, hw + 8, F + h.eaves_m + 0.25f}, 0.08f, 0.1f, ironwork);
+        for (const float side : {-1.0f, 1.0f}) {
+            beam(mesh, {x, side * (hw + 8), F}, {x, side * (hw + 8), F + h.eaves_m + 0.35f}, 0.12f, 0.12f, timber);
+            for (int leaf = 0; leaf < 2; ++leaf) {
+                const float y = side * (hw + 0.35f + 3.6f + 0.15f * float(leaf));
+                block(mesh, {x + end * 0.14f * float(leaf), y, F + 0.5f * h.eaves_m},
+                      {0.05f, 3.5f, 0.5f * h.eaves_m - 0.05f},
+                      leaf ? Vector4{0.40f, 0.42f, 0.40f, 0} : Vector4{0.38f, 0.29f, 0.20f, 0});
+            }
+        }
+    }
+    // The crane runway the lamp hangs from: an I-beam under the tie beams, with a hanger down to the hook.
+    const auto anchor = lamp.getAnchor_m();
+    const float runwayZ = F + h.eaves_m - 0.27f;
+    beam(mesh, {h.aft_m, anchor[1], runwayZ}, {h.fore_m, anchor[1], runwayZ}, 0.012f, 0.13f, ironwork);
+    beam(mesh, {h.aft_m, anchor[1], runwayZ + 0.12f}, {h.fore_m, anchor[1], runwayZ + 0.12f}, 0.09f, 0.012f, ironwork);
+    beam(mesh, {h.aft_m, anchor[1], runwayZ - 0.12f}, {h.fore_m, anchor[1], runwayZ - 0.12f}, 0.09f, 0.012f, ironwork);
+    rod(mesh, {anchor[0], anchor[1], runwayZ - 0.13f}, {anchor[0], anchor[1], anchor[2] + 0.05f}, 0.012f, ironwork);
+    // The lamp's feed: along the runway to the nearest truss, across it to the wall, down a post, and over the
+    // floor to the ground power cart whose loop it shares.
+    const auto cart = cartSpot(stand);
+    const float trussX = h.aft_m + h.bay_m * std::round((cart[0] - h.aft_m) / h.bay_m);
+    const Vector4 flex{0.08f, 0.07f, 0.06f, 0};
+    const std::array<std::array<float, 3>, 6> feed{{{anchor[0], anchor[1] - 0.06f, runwayZ - 0.1f},
+                                                    {trussX + 0.15f, anchor[1] - 0.06f, runwayZ - 0.1f},
+                                                    {trussX + 0.15f, anchor[1] - 0.06f, F + h.eaves_m - 0.16f},
+                                                    {trussX + 0.15f, -(hw - 0.33f), F + h.eaves_m - 0.16f},
+                                                    {trussX + 0.15f, -(hw - 0.33f), F + 0.02f},
+                                                    {cart[0] - 1.4f, cart[1], F + 0.02f}}};
+    for (std::size_t i = 0; i + 1 < feed.size(); ++i) {
+        rod(mesh, feed[i], feed[i + 1], 0.007f, flex);
+    }
+    rod(mesh, feed.back(), {cart[0] - 0.6f, cart[1] - 0.2f, F + 0.5f}, 0.007f, flex);
+
+    // The ground power cart: an olive box of accumulators on four wheels, with its tow bar, dial and socket.
+    const Vector4 olive{0.30f, 0.34f, 0.22f, 0};
+    block(mesh, {cart[0], cart[1], F + 0.55f}, {0.6f, 0.35f, 0.3f}, olive);
+    block(mesh, {cart[0], cart[1], F + 0.87f}, {0.62f, 0.37f, 0.02f}, darkTimber);
+    for (const float wx : {-0.42f, 0.42f}) {
+        for (const float wy : {-0.4f, 0.4f}) {
+            rod(mesh, {cart[0] + wx, cart[1] + wy - 0.04f, F + 0.2f}, {cart[0] + wx, cart[1] + wy + 0.04f, F + 0.2f},
+                0.2f, {0.08f, 0.08f, 0.08f, 0});
+        }
+    }
+    rod(mesh, {cart[0] - 0.6f, cart[1], F + 0.5f}, {cart[0] - 1.3f, cart[1], F + 0.3f}, 0.02f, ironwork);
+    rod(mesh, {cart[0] + 0.2f, cart[1] + 0.35f, F + 0.65f}, {cart[0] + 0.2f, cart[1] + 0.37f, F + 0.65f}, 0.07f,
+        {0.92f, 0.90f, 0.82f, 0.3f});
+    rod(mesh, {cart[0], cart[1] + 0.34f, F + 0.55f}, {cart[0], cart[1] + 0.39f, F + 0.55f}, 0.035f, {0.1f, 0.1f, 0.1f, 0});
+
+    // The instrument desk: a table with a sloping panel of dials, and a stool.
+    const auto desk = deskSpot(stand);
+    block(mesh, {desk[0], desk[1], F + 0.76f}, {0.7f, 0.36f, 0.025f}, timber);
+    for (const float lx : {-0.64f, 0.64f}) {
+        for (const float ly : {-0.3f, 0.3f}) {
+            block(mesh, {desk[0] + lx, desk[1] + ly, F + 0.37f}, {0.03f, 0.03f, 0.37f}, darkTimber);
+        }
+    }
+    const Vector3 panelCentre = meters(desk[0], desk[1] + 0.12f, F + 1.0f);
+    const Matrix tilt = MatrixRotateX(-0.45f);
+    box(mesh, panelCentre, toScene({0.6f, 0.04f, 0.22f}), {0.12f, 0.12f, 0.12f, 0}, tilt);
+    const Vector3 panelNormal = Vector3Transform({0, -1, 0}, tilt);
+    for (int i = 0; i < 4; ++i) {
+        const Vector3 dial = Vector3Add(panelCentre, Vector3Transform(toScene({-0.42f + 0.28f * float(i), -0.045f,
+                                                                               i % 2 ? 0.05f : -0.05f}), tilt));
+        tube(mesh, dial, Vector3Add(dial, Vector3Scale(panelNormal, 0.01f * unitsPerMeter)), 0.075f * unitsPerMeter,
+             0.075f * unitsPerMeter, {0.93f, 0.90f, 0.80f, 0.35f});
+    }
+    block(mesh, {desk[0] + 0.1f, desk[1] + 0.75f, F + 0.25f}, {0.03f, 0.03f, 0.25f}, darkTimber);
+    block(mesh, {desk[0] + 0.1f, desk[1] + 0.75f, F + 0.51f}, {0.18f, 0.18f, 0.02f}, timber);
+
+    // The workbench against the left wall, its vice, and spanners hung on a board behind it.
+    const float benchX = -8, benchY = -(hw - 0.7f);
+    block(mesh, {benchX, benchY, F + 0.9f}, {1.3f, 0.42f, 0.04f}, timber);
+    block(mesh, {benchX, benchY, F + 0.25f}, {1.2f, 0.38f, 0.02f}, darkTimber);
+    for (const float lx : {-1.2f, 1.2f}) {
+        for (const float ly : {-0.35f, 0.35f}) {
+            block(mesh, {benchX + lx, benchY + ly, F + 0.43f}, {0.05f, 0.05f, 0.43f}, darkTimber);
+        }
+    }
+    block(mesh, {benchX + 0.9f, benchY + 0.25f, F + 1.0f}, {0.12f, 0.08f, 0.07f}, {0.20f, 0.30f, 0.45f, 0});
+    rod(mesh, {benchX + 0.9f, benchY + 0.33f, F + 1.05f}, {benchX + 0.9f, benchY + 0.52f, F + 1.05f}, 0.012f, ironwork);
+    block(mesh, {benchX, -(hw - 0.22f), F + 1.55f}, {1.25f, 0.02f, 0.5f}, {0.55f, 0.48f, 0.36f, 0});
+    for (int i = 0; i < 8; ++i) {
+        const float length = 0.16f + 0.035f * float(i);
+        block(mesh, {benchX - 1.0f + 0.27f * float(i), -(hw - 0.25f), F + 1.75f - 0.5f * length},
+              {0.016f, 0.008f, 0.5f * length}, bright);
+    }
+    block(mesh, {benchX - 0.5f, benchY - 0.1f, F + 0.97f}, {0.18f, 0.03f, 0.03f}, {0.55f, 0.32f, 0.16f, 0}, 0.4f);
+    block(mesh, {benchX - 0.3f, benchY + 0.05f, F + 0.95f}, {0.12f, 0.015f, 0.008f}, bright, -0.3f);
+
+    // A red toolbox beside the deck, its lid open, and spanners dropped by it.
+    const float boxX = stand.deckX_m[0] + 0.6f, boxY = -(stand.deckHalfWidth_m + 0.55f);
+    const float boxFloor = hangar::groundHeight_m(state.model, hangarDiameter_m, boxX, boxY);
+    const Vector4 red{0.62f, 0.10f, 0.07f, 0};
+    block(mesh, {boxX, boxY, boxFloor + 0.13f}, {0.28f, 0.13f, 0.13f}, red);
+    box(mesh, meters(boxX, boxY + 0.2f, boxFloor + 0.32f), toScene({0.28f, 0.008f, 0.12f}), red, MatrixRotateX(0.35f));
+    rod(mesh, {boxX - 0.12f, boxY, boxFloor + 0.27f}, {boxX + 0.12f, boxY, boxFloor + 0.27f}, 0.012f, ironwork);
+    for (int i = 0; i < 3; ++i) {
+        block(mesh, {boxX + 0.5f + 0.15f * float(i), boxY - 0.25f + 0.1f * float(i), boxFloor + 0.008f},
+              {0.11f + 0.03f * float(i), 0.014f, 0.007f}, bright, 0.7f * float(i) - 0.5f);
+    }
+    // Oil drums: three standing, one on its side.
+    const std::array<Vector4, 4> drums{Vector4{0.55f, 0.12f, 0.08f, 0}, Vector4{0.18f, 0.30f, 0.20f, 0},
+                                       Vector4{0.25f, 0.33f, 0.48f, 0}, Vector4{0.55f, 0.45f, 0.15f, 0}};
+    const float drumX = -14, drumY = hw - 1.2f;
+    for (int i = 0; i < 3; ++i) {
+        const float x = drumX + 0.62f * float(i), y = drumY + (i == 1 ? -0.45f : 0.0f);
+        rod(mesh, {x, y, F}, {x, y, F + 0.88f}, 0.29f, drums[std::size_t(i)]);
+        rod(mesh, {x, y, F + 0.3f}, {x, y, F + 0.33f}, 0.3f, drums[std::size_t(i)]);
+        rod(mesh, {x, y, F + 0.58f}, {x, y, F + 0.61f}, 0.3f, drums[std::size_t(i)]);
+    }
+    rod(mesh, {drumX - 1.5f, drumY - 1.3f, F + 0.29f}, {drumX - 0.62f, drumY - 1.6f, F + 0.29f}, 0.29f, drums[3]);
+    // Crates stacked at the back of the hall.
+    const Vector4 crate{0.55f, 0.43f, 0.28f, 0};
+    block(mesh, {-19, -(hw - 1.4f), F + 0.5f}, {0.6f, 0.6f, 0.5f}, crate);
+    block(mesh, {-17.7f, -(hw - 1.2f), F + 0.4f}, {0.5f, 0.45f, 0.4f}, crate, 0.2f);
+    block(mesh, {-18.9f, -(hw - 1.4f), F + 1.3f}, {0.45f, 0.4f, 0.3f}, Vector4{0.50f, 0.39f, 0.25f, 0}, -0.15f);
+    for (const float z : {0.12f, 0.88f}) {
+        block(mesh, {-19, -(hw - 1.4f), F + z}, {0.62f, 0.62f, 0.05f}, darkTimber);
+    }
+    // A ladder leaning on the right wall.
+    for (const float dx : {-0.24f, 0.24f}) {
+        rod(mesh, {4 + dx, hw - 1.5f, F}, {4 + dx, hw - 0.3f, F + 4.6f}, 0.03f, timber);
+    }
+    for (int i = 1; i < 15; ++i) {
+        const float t = float(i) / 15;
+        rod(mesh, {3.76f, hw - 1.5f + 1.2f * t, F + 4.6f * t}, {4.24f, hw - 1.5f + 1.2f * t, F + 4.6f * t}, 0.018f, timber);
+    }
+    // A spare wooden propeller standing against the wall, one blade up.
+    const float propX = -4, propY = hw - 0.35f;
+    for (int i = 0; i < 10; ++i) {
+        const float t0 = float(i) / 10, t1 = float(i + 1) / 10;
+        const float s = 1 - std::abs(t0 + 0.05f - 0.5f) * 1.6f;
+        const float chord = 0.06f + 0.1f * std::sqrt(std::max(s, 0.0f));
+        block(mesh, {propX, propY, F + 0.05f + 2.9f * 0.5f * (t0 + t1)}, {chord, 0.03f, 1.45f * (t1 - t0) + 0.005f},
+              {0.58f, 0.36f, 0.17f, 0}, (t0 - 0.5f) * 1.2f);
+    }
+    rod(mesh, {propX, propY - 0.09f, F + 1.5f}, {propX, propY + 0.09f, F + 1.5f}, 0.1f, {0.40f, 0.26f, 0.12f, 0});
 }

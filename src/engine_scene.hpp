@@ -11,6 +11,7 @@
 #include "character_animation.hpp"
 #include "engine_editor.hpp"
 #include "engine_scene_state.hpp"
+#include "hangar.hpp"
 #include "test_stand.hpp"
 
 struct EngineSceneVertex {
@@ -31,6 +32,7 @@ struct MovingPart {
         crank,            // turns about x through centre at ratio times the crankshaft's angle
         propellerShaft,   // turns about x through centre with the propeller
         starter,          // turns about x through centre with the inertia starter's flywheel
+        supercharger,     // turns about x through centre with the supercharger's impellers
         piston,           // slides up its cylinder's axis (index: the layout cylinder)
         rod,              // the connecting rod between the piston pin and the crank pin (index: the cylinder)
         valve,            // lifted down its cylinder's axis by the cam (index: the layout valve)
@@ -141,6 +143,31 @@ public:
     // The engineer's chest, in scene units, for a camera looking at her.
     Vector3 getEngineerFocus() const;
 
+    // A light in scene units: its colour is its brightness, range the distance where it has fallen to half.
+    struct PointLight {
+        Vector3 position{};
+        Vector3 color{};
+        float range = 1;
+    };
+    /*
+        The light of the last build, in scene units: the hangar's hanging lamp (a spotlight down its shade, its
+        brightness the ground power loop's - see EngineSceneState::hangarLampLight), the flames at the exhaust
+        outlets, and the hall's inside, which the camera stays within.
+    */
+    struct Lighting {
+        PointLight lamp;
+        Vector3 lampAxis{0, 0, -1};
+        std::vector<PointLight> flames;   // the brightest, at most maxFlameLights
+        Vector3 hallMin{}, hallMax{};
+    };
+    static constexpr std::size_t maxFlameLights = 8;
+    const Lighting& getLighting() const { return lighting; }
+    // The vertices from here on cast the lamp's shadow; those before are the lamp itself.
+    std::size_t getShadowCasterStart() const { return shadowCasterStart; }
+    // The hangar's simulated wall plates, lamp and cables (see hangar.hpp), for inspection.
+    const std::vector<hangar::WallPlate>& getWallPlates() const { return plates; }
+    const hangar::Lamp& getLamp() const { return lamp; }
+
 private:
     struct Plume {
         float smoke{};
@@ -162,6 +189,13 @@ private:
     void advanceSmoke(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow);
     void advanceExhaust(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow);
     void buildExhaust();
+    void resetHangar(const EngineSceneState<float>& state, float propellerDiameter_m);
+    void advanceHangar(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow);
+    void buildHangarStatic(const EngineSceneState<float>& state);
+    void buildHangar(std::vector<EngineSceneVertex>& mesh, const EngineSceneState<float>& state) const;
+    void buildLamp(std::vector<EngineSceneVertex>& mesh, const EngineSceneState<float>& state) const;
+    void updateLighting(const EngineSceneState<float>& state);
+    std::array<float, 3> cableEngineEnd(const EngineSceneState<float>& state, const std::array<float, 3>& local_m) const;
 
     struct Dust {
         std::array<float, 3> position_m;
@@ -243,4 +277,23 @@ private:
     std::unique_ptr<character::EngineerAnimator> animator;
     std::vector<character::Rig::SkinnedVertex> skinned;
     std::vector<CharacterVertex> characterVertices;
+
+    // The hangar: its frame, roof, floor, tools and the world outside are built once per stand; the wall
+    // plates, the lamp and the cables move.
+    struct Cable {
+        hangar::Rope rope;
+        std::array<float, 3> anchor_m;   // on the engine, in its own frame
+        std::array<float, 3> far_m;      // where it is led away to
+        Vector4 strandA, strandB;
+    };
+    bool hangarReady = false;
+    EngineSceneModel hangarModel = EngineSceneModel::v8;
+    float hangarDiameter_m = 0;
+    hangar::Hall hall{};
+    std::vector<hangar::WallPlate> plates;
+    hangar::Lamp lamp;
+    std::vector<Cable> cables;
+    std::vector<EngineSceneVertex> hangarStatic;
+    Lighting lighting;
+    std::size_t shadowCasterStart = 0;
 };

@@ -83,8 +83,8 @@ public:
         if (deltaTime == T(0)) {
             return;
         }
-        if (pumpEnabled) {
-            const Inventory pumped = std::min({Inventory(parameters.pumpMaxFlowRate_kg_s) * deltaTime,
+        if (pumpEnabled && delivery > T(0)) {
+            const Inventory pumped = std::min({Inventory(parameters.pumpMaxFlowRate_kg_s * delivery) * deltaTime,
                                                Inventory(parameters.floatBowlCapacity_kg) - floatBowlFuel_kg,
                                                tankFuel_kg});
             if (pumped > 0) {
@@ -132,6 +132,10 @@ public:
 
     void setFuelPumpEnabled(bool enabled) { pumpEnabled = enabled; }
     bool isFuelPumpEnabled() const { return pumpEnabled; }
+    // The pumps' delivery over the rated flow: the engine-driven pump's and an electric boost pump's together
+    // (1 when the engine does not model them).
+    void setFuelPumpDelivery(T fraction) { delivery = std::clamp(fraction, T(0), T(1)); }
+    T getFuelPumpDelivery() const { return delivery; }
 
     // Adds fuel to the tank up to its capacity; returns the mass actually taken.
     T refuel(T fuelMass_kg) {
@@ -186,4 +190,5 @@ private:
     T throttle = T(1);
     T mixture = T(1);
     bool pumpEnabled = true;
+    T delivery = T(1);
 };

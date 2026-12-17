@@ -168,6 +168,23 @@ std::size_t encloseInterior(EngineLayout<T>& layout) {
                                                P{gear->x_m + gear->width_m, T(0), T(0)}, radius, radius));
         }
     }
+    if (const auto& blower = layout.supercharger) {
+        for (std::size_t stage = 0; stage < 2; ++stage) {
+            const auto& c = blower->impellerCentre_m[stage];
+            const T r = blower->impellerRadius_m[stage];
+            const auto sampler = [&](const Visit<T>& visit) {
+                for (const T side : {T(-0.5), T(0.5)}) {
+                    ring(P{c[0] + side * blower->impellerWidth_m, c[1], c[2]}, T(1.05) * r, visit);
+                }
+            };
+            if (exposed(sampler)) {
+                const T radius = T(1.3) * r;
+                layout.shell.push_back(S::cylinder(P{c[0] - blower->impellerWidth_m, c[1], c[2]},
+                                                   P{c[0] + blower->impellerWidth_m, c[1], c[2]}, radius, radius,
+                                                   ShellFinish::steel));
+            }
+        }
+    }
     for (const auto& gear : layout.gears) {
         const T tip = gearTip_m(gear);
         const auto sampler = [&](const Visit<T>& visit) {

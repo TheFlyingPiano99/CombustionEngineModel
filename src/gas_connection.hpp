@@ -27,6 +27,31 @@ public:
     T getMassFlowRate_kg_s() const { return massFlowRate_kg_s; }
     T getOpeningArea_m2() const { return openingArea_m2; }
 
+    /*
+        A centrifugal impeller in the passage pumping from the first component toward the second (a supercharger
+        stage). At tip speed U it gives the gas passing forward the Euler work psi U^2 per kg (psi: slip and
+        power input factor) and delivers it at the stagnation state
+            T0 = T1 + psi U^2 / cp,   p0 = p1 (1 + eta psi U^2 / (cp T1))^(gamma / (gamma - 1)),
+        eta the stage's isentropic efficiency, through the passage's orifice into the second. Against a higher
+        pressure than p0 the gas surges back through the passage. The work it did in the last step is
+        getImpellerPower_W; a stopped impeller is a plain orifice.
+    */
+    void setImpeller(T workCoefficient, T efficiency) {
+        if (!(workCoefficient > T(0)) || !(efficiency > T(0)) || !(efficiency <= T(1))) {
+            throw std::invalid_argument("An impeller needs a positive work coefficient and an efficiency in (0, 1]");
+        }
+        impellerWorkCoefficient = workCoefficient;
+        impellerEfficiency = efficiency;
+    }
+    void setImpellerTipSpeed_m_s(T tipSpeed_m_s) {
+        if (!std::isfinite(tipSpeed_m_s)) {
+            throw std::invalid_argument("Impeller tip speed must be finite");
+        }
+        impellerTipSpeed_m_s = impellerWorkCoefficient > T(0) ? std::abs(tipSpeed_m_s) : T(0);
+    }
+    T getImpellerTipSpeed_m_s() const { return impellerTipSpeed_m_s; }
+    T getImpellerPower_W() const { return impellerPower_W; }
+
     // Ports and valves change the flow area as the mechanism moves.
     void setOpeningArea_m2(T newOpeningArea_m2) {
         if (!std::isfinite(newOpeningArea_m2) || newOpeningArea_m2 < T(0)) {
@@ -41,16 +66,18 @@ public:
         if (!std::isfinite(deltaTime) || deltaTime < T(0) || deltaTime > T(10)) {
             throw std::invalid_argument("Invalid gas exchange timestep");
         }
+        impellerPower_W = T(0);
         if (deltaTime == T(0)) {
             return T(0);
         }
+        const bool pumping = impellerTipSpeed_m_s > T(0);
         const T firstVolume_m3 = firstComponent->volume_m3;
         const T secondVolume_m3 = secondComponent->volume_m3;
         const auto pressuresEqual = [](T a, T b) {
             return std::abs(a - b) <= T(16) * std::numeric_limits<T>::epsilon() * std::max(a, b);
         };
         if (openingArea_m2 == T(0) || dischargeCoefficient == T(0)
-            || pressuresEqual(firstComponent->pressure_kPa, secondComponent->pressure_kPa)) {
+            || (!pumping && pressuresEqual(firstComponent->pressure_kPa, secondComponent->pressure_kPa))) {
             massFlowRate_kg_s = T(0);
             return T(0);
         }
@@ -61,31 +88,51 @@ public:
         second.setTemperature(second.getTemperature_Kelvin());
         const T firstPressure = first.getPressure_kPa(firstVolume_m3);
         const T secondPressure = second.getPressure_kPa(secondVolume_m3);
-        if (pressuresEqual(firstPressure, secondPressure)) {
+        struct Gas {
+            T mass_kg, gasConstant, cp, temperature;
+        };
+        const auto gasOf = [](const FuelComposition<T>& composition, T volume_m3, T pressure_kPa) {
+            const auto& p = composition.properties();
+            const auto fractions = composition.massFractions();
+            T gasFraction = T(0);
+            T gasConstant = T(0);
+            T cp = T(0);
+            for (std::size_t i = 1; i < fractions.size(); ++i) {
+                gasFraction += fractions[i];
+                gasConstant += fractions[i] * p.gasConstants[i];
+                cp += fractions[i] * p.cp[i];
+            }
+            gasConstant /= gasFraction;
+            cp /= gasFraction;
+            const T gasMass = composition.mass_kg * gasFraction;
+            return Gas{gasMass, gasConstant, cp, pressure_kPa * T(1000) * volume_m3 / gasMass / gasConstant};
+        };
+        // The impeller delivers the first component's gas at its stagnation state.
+        Gas delivered = gasOf(first, firstVolume_m3, firstPressure);
+        T deliveredPressure = firstPressure;
+        T work_J_kg = T(0);
+        if (pumping) {
+            work_J_kg = impellerWorkCoefficient * impellerTipSpeed_m_s * impellerTipSpeed_m_s;
+            const T gamma = delivered.cp / (delivered.cp - delivered.gasConstant);
+            deliveredPressure = firstPressure * std::pow(T(1) + impellerEfficiency * work_J_kg
+                                                                    / (delivered.cp * delivered.temperature),
+                                                         gamma / (gamma - T(1)));
+            delivered.temperature += work_J_kg / delivered.cp;
+        }
+        if (pressuresEqual(deliveredPressure, secondPressure)) {
             massFlowRate_kg_s = T(0);
             return T(0);
         }
-        const bool firstIsUpstream = firstPressure > secondPressure;
+        const bool firstIsUpstream = deliveredPressure > secondPressure;
         auto& upstream = firstIsUpstream ? first : second;
         auto& downstream = firstIsUpstream ? second : first;
-        const T upstreamVolume_m3 = firstIsUpstream ? firstVolume_m3 : secondVolume_m3;
-        const T upstreamPressure = std::max(firstPressure, secondPressure);
-        const T downstreamPressure = std::min(firstPressure, secondPressure);
-        const auto& p = upstream.properties();
-        const auto fractions = upstream.massFractions();
-        T gasFraction = T(0);
-        T gasConstant = T(0);
-        T cp = T(0);
-        for (std::size_t i = 1; i < fractions.size(); ++i) {
-            gasFraction += fractions[i];
-            gasConstant += fractions[i] * p.gasConstants[i];
-            cp += fractions[i] * p.cp[i];
-        }
-        gasConstant /= gasFraction;
-        cp /= gasFraction;
-        const T gasMass = upstream.mass_kg * gasFraction;
-        const T temperature = upstreamPressure * T(1000) * upstreamVolume_m3 / gasMass / gasConstant;
-        const T gamma = cp / (cp - gasConstant);
+        const T upstreamPressure = firstIsUpstream ? deliveredPressure : secondPressure;
+        const T downstreamPressure = firstIsUpstream ? secondPressure : deliveredPressure;
+        const Gas upstreamGas = firstIsUpstream ? delivered : gasOf(second, secondVolume_m3, secondPressure);
+        const T gasConstant = upstreamGas.gasConstant;
+        const T gasMass = upstreamGas.mass_kg;
+        const T temperature = upstreamGas.temperature;
+        const T gamma = upstreamGas.cp / (upstreamGas.cp - gasConstant);
         const T ratio = downstreamPressure / upstreamPressure;
         const T criticalRatio = std::pow(T(2) / (gamma + T(1)), gamma / (gamma - T(1)));
         T flowFactor;
@@ -109,7 +156,9 @@ public:
         }
         const auto source = upstream;
         const T outgoingEnergy = upstream.transferGasMass(-transferredMass, downstream, T(0));
-        downstream.transferGasMass(transferredMass, source, -outgoingEnergy);
+        const T work_J = firstIsUpstream ? transferredMass * work_J_kg : T(0);
+        downstream.transferGasMass(transferredMass, source, -outgoingEnergy + work_J);
+        impellerPower_W = work_J / deltaTime;
         const T newFirstPressure = first.getPressure_kPa(firstVolume_m3);
         const T newSecondPressure = second.getPressure_kPa(secondVolume_m3);
         const T exchangedMass = firstIsUpstream ? -transferredMass : transferredMass;
@@ -130,4 +179,8 @@ private:
     T openingArea_m2;
     T dischargeCoefficient;
     T massFlowRate_kg_s = T(0);
+    T impellerWorkCoefficient = T(0);              // 0: no impeller
+    T impellerEfficiency = T(1);
+    T impellerTipSpeed_m_s = T(0);
+    T impellerPower_W = T(0);
 };

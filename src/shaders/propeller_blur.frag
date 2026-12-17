@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 // One propeller sub-frame, added into the accumulation image: the toon-shaded colour times this pixel's
 // shutter weight for the sub-frame's moment, and the weight itself in alpha. motion_blur.frag lays the sum
 // over the static scene. Where the static scene is nearer, the propeller is hidden.
@@ -18,6 +19,8 @@ layout(push_constant) uniform Shot {
     uint partCount;
 } shot;
 layout(set = 0, binding = 1) uniform sampler2D sceneDepth;
+#define LIGHTING_SET 1
+#include "lighting.glsl"
 layout(location = 0) out vec4 pixel;
 
 // The rolling shutter's exposure window of this pixel (shared with motion_blur.frag): the window's centre
@@ -48,9 +51,8 @@ void main() {
     // The same toon shading as engine_scene.frag.
     vec3 n = normalize(worldNormal);
     vec3 view = normalize(shot.eye.xyz - worldPosition);
-    float light = dot(n, normalize(vec3(0.35, -0.55, 0.8)));
-    float band = light > 0.62 ? 1.0 : light > 0.12 ? 0.67 : 0.36;
     float silhouette = dot(n, view) < 0.20 ? 0.42 : 1.0;
-    vec3 color = surfaceColor.rgb * mix(band * silhouette, 1.0, surfaceColor.a);
+    vec3 light = (skyLight(worldPosition, n) + localLight(worldPosition, n, false)) * silhouette;
+    vec3 color = surfaceColor.rgb * mix(light, vec3(1.0), surfaceColor.a);
     pixel = vec4(color * weight, weight);
 }

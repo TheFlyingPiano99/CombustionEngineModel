@@ -40,12 +40,27 @@ struct InertiaStarterReading {
     bool slipping = false;                        // the slip clutch slips
 };
 
+// Two-stage supercharger: its clutch, gear and the pressures through both stages.
+struct SuperchargerReading {
+    bool engaged = false;                         // the clutch couples the impellers to the crankshaft
+    bool highGear = false;                        // full-supercharge (high) gear instead of moderate (low)
+    bool slipping = false;                        // the clutch slips while the impellers catch up
+    float impellerRPM = 0;
+    float inletPressure_kPa = 0;                  // the first stage's eye, behind the throttle
+    float interstagePressure_kPa = 0;
+    float deliveryPressure_kPa = 0;               // in the induction manifold
+    float power_kW = 0;                           // work both stages do on the charge
+};
+
 // One device of the DC electrical system: its terminal voltage and the current it delivers (negative: draws).
 struct ElectricDeviceReading {
     std::string name;
     float voltage_V = 0;
     float current_A = 0;
     bool energised = false;
+    bool switchable = false;                      // a load with its own switch in the electrics dialog
+    bool switchedOn = false;
+    float motorSpeed = -1;                        // a pump motor's speed over its rated speed; < 0 for other devices
 };
 
 // The DC electrical system: battery, ground power, generator and the bus they feed.
@@ -122,6 +137,8 @@ struct EngineDashboardData {
     bool overspeed = false;                       // over the red line: the ignition has been switched off
     std::optional<ElectricsReading> electrics;    // empty without an electrical system
     std::optional<EditorReading> editor;          // the editor dialog's rows; empty while the editor is closed
+    std::optional<SuperchargerReading> supercharger;   // empty without a supercharger: no boost gauges
+    bool slowCrank = false;                       // the slow-cranking drive turns the propeller
     bool clutchEngaged = false;
     bool paused = false;
     std::vector<bool> magnetosEnabled;
@@ -153,6 +170,10 @@ struct EngineControlInput {
     bool toggleBatteryMaster = false;             // electrics dialog switches
     bool toggleGroundPower = false;
     bool toggleGeneratorField = false;
+    std::optional<std::size_t> toggleElectricDevice;   // a load switch of the electrics dialog (device index)
+    bool toggleSupercharger = false;              // supercharger clutch in / out
+    bool toggleSuperchargerGear = false;          // supercharger low / high gear
+    bool toggleSlowCrank = false;                 // slow-cranking drive on / off
     bool reset = false;
     int engineChange = 0;                         // +1 / -1: switch to the next / previous engine
     int avatarChange = 0;                         // +1 / -1: swap the engineer for the next / previous avatar
@@ -183,6 +204,9 @@ struct EngineControlInput {
                            cranks the engine with it; released, the switch springs back to neutral and the
                            flywheel coasts. Either key cranks an electric starter while held
         M                  all magnetos on / off;  1-9 toggle a single magneto
+        U / H              supercharger clutch in / out, supercharger low / high gear (engines with one)
+        N                  slow cranking on / off: a drive turns the propeller at a few rpm, to watch the
+                           engine's insides move
         C                  clutch engage / disengage
         P or Space         pause / resume
         R                  reset the engine
@@ -194,6 +218,8 @@ struct EngineControlInput {
     gear ratio window, click the arrows on the engine name plate, the audio buffer and sample rate plates (or turn
     the mouse wheel over them), hold the pitch plate's arrows (or turn the mouse wheel over it).
 
+    The PLOTS button opens the strip charts, the exhaust oscilloscope and the engine block pose in a floating
+    window (also without the 3D view).
     The CAMERA, SMOKE, AVATAR and OBSTACLE buttons in the header open floating dialogs for the 3D view: drag them by
     their title bars, close them with their X. Their sliders are dragged (or turned with the mouse wheel), their
     lamps and buttons clicked. Several can be open at once; the one clicked last is on top. ELECTRIC shows the
@@ -233,8 +259,8 @@ private:
     };
 
     // The floating configuration dialogs of the 3D view.
-    enum class Dialog { camera, smoke, avatar, obstacle, electrics, editor };
-    static constexpr std::size_t dialogCount = 6;
+    enum class Dialog { camera, smoke, avatar, obstacle, electrics, editor, plots };
+    static constexpr std::size_t dialogCount = 7;
     struct DialogState {
         bool open = false;
         bool placed = false;
@@ -244,6 +270,8 @@ private:
     // Handles the mouse over the open dialogs; true when they took it, so the panel underneath ignores it.
     bool readDialogInput(EngineControlInput& input);
     void drawDialogs(const EngineDashboardData& data);
+    bool dialogAvailable(std::size_t dialog) const;
+    void drawPlots(float x, float y, float width, float height, const EngineDashboardData& data) const;
 
     std::deque<HistoryPoint> history;
     int draggedLever = -1;                        // lever held by the mouse: throttle, mixture, volume
@@ -258,6 +286,7 @@ private:
     std::optional<ElectricsReading> shownElectrics;
     std::optional<EditorReading> shownEditor;
     bool pitchShown = false;                      // the last frame drew the propeller pitch plate
-    std::array<float, 10> needles{};               // damped instrument needle positions
+    bool superchargerShown = false;               // the last frame drew the supercharger switches
+    std::array<float, 12> needles{};               // damped instrument needle positions
     bool needlesPrimed = false;
 };

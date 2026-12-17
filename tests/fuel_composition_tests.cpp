@@ -8,6 +8,7 @@
 #include "engineer_girl.hpp"
 #include "test_stand.hpp"
 #include "character_animation.hpp"
+#include "hangar.hpp"
 #include <algorithm>
 #include <array>
 #include <filesystem>
@@ -2623,7 +2624,7 @@ void electricalSystemPowersTheStarterAndCharges() {
     // The battery drives the winding motor: a heavy current that sags the bus and drains the charge.
     auto engine = withoutSparks();
     const auto layout = engine.getEngineLayout();
-    require(layout->electricDevices.size() == 6 && layout->wires.size() == 5, "The V12 must have its devices wired");
+    require(layout->electricDevices.size() == 9 && layout->wires.size() == 8, "The V12 must have its devices wired");
     run(engine, 0.01);
     const auto resting = engine.getElectricalStatus().value();
     require(resting.busVoltage_V > 24 && resting.busVoltage_V < 26, "The resting bus must sit at the battery's voltage");
@@ -2650,7 +2651,7 @@ void electricalSystemPowersTheStarterAndCharges() {
     // The ground power cart alone holds the bus near its 28 V and winds faster than the battery.
     dead.setInertiaStarterSwitch(InertiaStarterSwitch::neutral);
     dead.setGroundPower(true);
-    run(dead, 0.01);
+    run(dead, 0.5);   // past the fuel boost pump's starting current
     require(dead.getElectricalStatus()->busVoltage_V > 27, "Ground power must hold the bus near 28 V");
     dead.setInertiaStarterSwitch(InertiaStarterSwitch::wind);
     run(dead, 0.3);
@@ -2675,6 +2676,166 @@ void electricalSystemPowersTheStarterAndCharges() {
     slow.getCrankshaft()->setSpeed_rad_s(400 * std::numbers::pi / 30);
     run(slow, 0.02);
     require(!slow.getElectricalStatus()->generatorOnline, "At low speed the cut-out must keep the generator off line");
+}
+void impellerPassagePumpsAgainstPressure() {
+    const double volume = 0.005;
+    const auto pipe = [&](double pressure_kPa) {
+        PipeComponent<double> component(FuelComposition<double>::createEnvironmentAir(293, volume), 293, volume);
+        component.setComposition(PipeFactory::createPremixedCharge(293.0, volume, pressure_kPa, 0.0));
+        return component;
+    };
+    auto inlet = pipe(100);
+    auto outlet = pipe(150);
+    GasConnection<double> stage(inlet, outlet, 0.01, 0.9);
+    stage.setImpeller(0.9, 0.72);
+    require(stage.exchangeGas(1e-5) > 0, "A stopped impeller must let the higher pressure flow back");
+    near(stage.getImpellerPower_W(), 0, 1e-12, "A stopped impeller does no work");
+    inlet = pipe(100);
+    outlet = pipe(150);
+    stage.setImpellerTipSpeed_m_s(300);
+    const double outletEnergy = outlet.getPressure_kPa();
+    require(stage.exchangeGas(1e-5) < 0, "A fast impeller must pump against a higher pressure");
+    require(stage.getImpellerPower_W() > 0, "The impeller must do work on the gas it pumps");
+    require(outlet.getPressure_kPa() > outletEnergy, "The pumped gas must raise the delivery pressure");
+}
+
+void v12SuperchargerBoostsTheManifold() {
+    V12AircraftEngineParameters<double> params;
+    params.initialSpeed_rad_s = 250;
+    const auto run = [&](bool engaged, bool high, double* impellerRpm) {
+        auto engine = createV12AircraftEngine<double>(params);
+        require(engine.hasSupercharger(), "The V12 must have its supercharger");
+        engine.setSuperchargerEngaged(engaged);
+        engine.setSuperchargerHighGear(high);
+        engine.setCrankingDrive(250, 1e5);
+        double pressure = 0, power = 0;
+        int samples = 0;
+        for (int step = 0; step < 60'000; ++step) {
+            engine.evolveState(1e-5);
+            if (step >= 40'000) {
+                const auto status = *engine.getSuperchargerStatus();
+                pressure += status.deliveryPressure_kPa;
+                power += status.gasPower_W;
+                ++samples;
+            }
+        }
+        const auto status = *engine.getSuperchargerStatus();
+        if (impellerRpm) {
+            *impellerRpm = status.impellerSpeed_rpm;
+        }
+        require(!engaged || (power > 0 && !status.slipping), "The engaged impellers must work the charge in step");
+        return pressure / samples;
+    };
+    double low = 0, high = 0;
+    const double plain = run(false, false, nullptr);
+    const double boosted = run(true, false, &low);
+    const double full = run(true, true, &high);
+    require(plain < PipeFactory::ambientPressure_kPa<double>() * 1.05, "Disengaged, the stages must be plain passages");
+    require(boosted > plain * 1.6, "The engaged supercharger must boost the manifold");
+    require(full > boosted && high > low, "High gear must spin the impellers faster and boost more");
+}
+
+void crankingDriveTurnsTheEngineSlowly() {
+    auto engine = createV12AircraftEngine<double>();
+    const double target = 10 * std::numbers::pi / 30;
+    engine.setCrankingDrive(target, 5000);
+    for (int step = 0; step < 30'000; ++step) {
+        engine.evolveState(1e-5);
+    }
+    near(engine.getCranckshaftSpeed_rad_s(), target, 0.02, "The cranking drive must hold its slow speed");
+    require(engine.getCrankingDriveTorque_Nm() > 0, "Turning the engine over takes torque");
+    engine.releaseCrankingDrive();
+    for (int step = 0; step < 30'000; ++step) {
+        engine.evolveState(1e-5);
+    }
+    require(engine.getCranckshaftSpeed_rad_s() < 0.5 * target, "Released, the engine must stop");
+}
+
+void superchargerSingsAtTheBladePassingFrequency() {
+    constexpr double sampleRate_Hz = 44100;
+    SuperchargerSound sound(SuperchargerSound::Settings{}, sampleRate_Hz);
+    std::vector<double> samples(8192);
+    for (auto& sample : samples) {
+        sample = sound.process();
+    }
+    require(std::ranges::all_of(samples, [](double sample) { return sample == 0; }), "Stopped impellers are silent");
+    sound.setOperatingPoint(18000, 100000, 0);
+    for (int sample = 0; sample < 22050; ++sample) {
+        sound.process();   // the smoothing settles
+    }
+    for (auto& sample : samples) {
+        sample = sound.process();
+    }
+    const auto amplitude = [&](double frequency_Hz) {
+        // Goertzel: the magnitude of one DFT bin
+        const double coefficient = 2 * std::cos(2 * std::numbers::pi * frequency_Hz / sampleRate_Hz);
+        double previous = 0, beforePrevious = 0;
+        for (const double sample : samples) {
+            const double value = sample + coefficient * previous - beforePrevious;
+            beforePrevious = previous;
+            previous = value;
+        }
+        return std::sqrt(previous * previous + beforePrevious * beforePrevious - coefficient * previous * beforePrevious);
+    };
+    const double bladePassing_Hz = sound.getBladePassingFrequency_Hz();
+    near(bladePassing_Hz, 18000.0 / 60 * 16, 1.0, "16 vanes at 18000 rpm pass 4800 times a second");
+    require(amplitude(bladePassing_Hz) > 5 * amplitude(0.83 * bladePassing_Hz),
+            "The whine must stand out at the blade-passing frequency");
+}
+
+void electricPumpsLoadTheBusAndDimTheHangarLamp() {
+    const auto run = [](auto& engine, double duration_s, auto&& probe) {
+        for (double t = 0; t < duration_s; t += 1e-5) {
+            engine.evolveState(1e-5);
+            probe();
+        }
+    };
+    const auto withoutSparks = [] {
+        auto engine = createV12AircraftEngine<double>();
+        for (std::size_t magneto = 0; magneto < engine.getMagnetoCount(); ++magneto) {
+            engine.setMagnetoEnabled(magneto, false);
+        }
+        return engine;
+    };
+    const auto device = [](const auto& status, ElectricDeviceRole role) {
+        return *std::find_if(status.devices.begin(), status.devices.end(),
+                             [role](const auto& d) { return d.role == role; });
+    };
+
+    // On the ground power cart the hangar lamp shares the cart's cable with the engine: the pumps dim it.
+    auto engine = withoutSparks();
+    engine.setGroundPower(true);
+    run(engine, 0.3, [] {});
+    const auto idle = engine.getElectricalStatus().value();
+    const double idleOil_kPa = engine.getLubricationState()->oilPressure_kPa;
+    require(!device(idle, ElectricDeviceRole::primingPump).switchedOn, "The priming pump must start switched off");
+    require(std::abs(device(idle, ElectricDeviceRole::primingPump).current_A) < 0.01, "A switched off pump draws nothing");
+    engine.setElectricLoadSwitch(ElectricDeviceRole::primingPump, true);
+    engine.setElectricLoadSwitch(ElectricDeviceRole::coolantPump, true);
+    run(engine, 1.0, [] {});
+    const auto pumping = engine.getElectricalStatus().value();
+    const auto priming = device(pumping, ElectricDeviceRole::primingPump);
+    require(priming.current_A < -5 && priming.motorSpeed > 0.8, "A switched on pump must spin up and draw current");
+    require(engine.getLubricationState()->oilPressure_kPa > idleOil_kPa + 20,
+            "The priming pump must raise the oil pressure of a standing engine");
+    require(pumping.hangarLampLight < idle.hangarLampLight - 0.02, "The pumps' current must dim the hangar lamp");
+
+    // The generator on line in parallel with the cart: the regulator hunts and the lamp flickers.
+    auto running = withoutSparks();
+    running.setGroundPower(true);
+    running.setElectricLoadSwitch(ElectricDeviceRole::primingPump, true);
+    running.setElectricLoadSwitch(ElectricDeviceRole::coolantPump, true);
+    running.getCrankshaft()->setSpeed_rad_s(2400 * std::numbers::pi / 30);
+    run(running, 0.2, [] {});
+    double darkest = 1e9, brightest = 0;
+    run(running, 0.3, [&] {
+        running.getCrankshaft()->setSpeed_rad_s(2400 * std::numbers::pi / 30);
+        const double light = running.getElectricalStatus()->hangarLampLight;
+        darkest = std::min(darkest, light);
+        brightest = std::max(brightest, light);
+    });
+    require(running.getElectricalStatus()->generatorOnline, "The generator must be on line");
+    require(brightest - darkest > 0.02, "Generator and cart in parallel must make the hangar lamp flicker");
 }
 void inertiaStarterWindsUpAndCranks() {
     // Magnetos off; a strong winding motor at its full voltage (no electrical system) so the flywheel is wound
@@ -3478,6 +3639,98 @@ void valveTrainAndTimingGearsFollowTheCrank() {
     check(createV12AircraftEngine<double>(), "V12");
 }
 
+void hangarLampSwingsInTheDraughtAndSettles() {
+    hangar::Lamp lamp;
+    lamp.reset({0, 0, 8}, 3);
+    // Pushed aside, the pendulum swings at sqrt(g/L) and its swing slowly dies away.
+    lamp.step(1e-3f, {});
+    for (int i = 0; i < 400; ++i) {
+        lamp.step(0.005f, {6, 0, 0});
+    }
+    float steady = 0;
+    for (int i = 0; i < 6000; ++i) {
+        lamp.step(0.005f, {6, 0, 0});
+    }
+    steady = lamp.getSwing_rad();
+    // In a steady draught it leans to where the drag balances the weight.
+    const float drag = 0.5f * hangar::airDensity_kg_m3 * hangar::Lamp::dragArea_m2 * 36;
+    near(steady, std::atan(drag / (hangar::Lamp::mass_kg * hangar::gravity_m_s2)), 0.03,
+         "the lamp leans where its drag balances its weight");
+    require(lamp.getBulb_m()[0] > 0, "the draught blows the lamp downwind");
+    near(hangar::length(hangar::sub(lamp.getBulb_m(), lamp.getAnchor_m())), 3, 1e-4, "the cable keeps its length");
+    float peak = 0;
+    for (int i = 0; i < 6000; ++i) {
+        lamp.step(0.005f, {});
+        if (i > 5000) {
+            peak = std::max(peak, lamp.getSwing_rad());
+        }
+    }
+    require(peak < 0.8f * steady, "in still air the swing dies away");
+    require(peak > 0.01f, "but only slowly: the lamp keeps swinging a while");
+}
+
+void hangarWallPlatesHoldUntilTheWindPullsTheirNails() {
+    hangar::WallPlate plate;
+    plate.hinge_m = {0, -15, 3};
+    plate.along = {1, 0, 0};
+    plate.inward = {0, 1, 0};
+    plate.width_m = 2.1f;
+    plate.height_m = 2.7f;
+    for (int i = 0; i < 2000; ++i) {
+        plate.step(0.005f, 4);
+    }
+    require(std::abs(plate.angle_rad) < 0.01f, "a light breeze leaves the nailed plate in place");
+    float widest = 0;
+    for (int i = 0; i < 2000; ++i) {
+        plate.step(0.005f, 60);
+        widest = std::max(widest, plate.angle_rad);
+    }
+    require(widest > 0.1f, "a strong wind pulls the nail and swings the plate open");
+    require(widest <= hangar::WallPlate::maxSwing_rad + 1e-6f, "the girt stops it");
+    for (int i = 0; i < 4000; ++i) {
+        plate.step(0.005f, 0);
+    }
+    require(std::abs(plate.angle_rad) < 0.01f, "when the wind drops it hangs back in place");
+
+    const auto hall = hangar::hall(EngineSceneModel::v12, 3.4f);
+    const auto plates = hangar::wallPlates(hall);
+    require(plates.size() > 100, "the walls are clad in many plates");
+    for (const auto& p : plates) {
+        require(p.hinge_m[2] > hall.floor_m && p.hinge_m[2] <= hall.floor_m + hall.ridge_m + 1e-3f,
+                "the plates hang between the floor and the roof");
+        require(hangar::dot(p.inward, p.hinge_m) < 0, "their normals point into the hall");
+    }
+    require(hall.roofHeight_m(0) > hall.roofHeight_m(10) && std::abs(hall.roofHeight_m(hall.halfWidth_m) - hall.eaves_m) < 1e-3f,
+            "the roof arches from the eaves up to the ridge");
+}
+
+void hangarCablesLieOnTheFloorAndFollowTheEngine() {
+    const auto model = EngineSceneModel::v12;
+    const float diameter = 3.4f;
+    const auto ground = [&](float x, float y) { return hangar::groundHeight_m(model, diameter, x, y); };
+    const hangar::Vec3 engineEnd{-0.8f, 0.4f, -0.2f};
+    const hangar::Vec3 farEnd{-4.5f, 4.5f, hangar::hall(model, diameter).floor_m + 0.02f};
+    hangar::Rope rope;
+    rope.reset(engineEnd, farEnd, 9, ground, 0.012f);
+    for (int i = 0; i < 600; ++i) {
+        rope.step(1.0f / 60, engineEnd, farEnd, ground);
+    }
+    near(rope.getLength_m(), rope.getRestLength_m(), 0.03 * rope.getRestLength_m(), "the cable keeps its length");
+    for (const auto& node : rope.getNodes()) {
+        require(node[2] >= ground(node[0], node[1]) + 0.012f - 1e-3f, "the cable lies on the floor, not through it");
+    }
+    const auto lowest = std::ranges::min(rope.getNodes(), {}, [](const auto& n) { return n[2]; });
+    require(lowest[2] < engineEnd[2] - 0.5f, "the cable hangs down from the engine to the floor");
+    // The block lurches: the cable's hanging part is dragged along.
+    const hangar::Vec3 moved = hangar::add(engineEnd, {0, 0.3f, 0});
+    const auto before = rope.getNodes()[3];
+    for (int i = 0; i < 60; ++i) {
+        rope.step(1.0f / 60, moved, farEnd, ground);
+    }
+    require(rope.getNodes()[3][1] > before[1] + 0.1f, "the cable follows its engine end");
+    require(rope.getNodes().front() == moved && rope.getNodes().back() == farEnd, "its ends stay pinned");
+}
+
 int main() {    const std::array tests = {
         phaseChangeConservesEnergy, heatExchangeAndMixing, combustionConservesMassAndEnergy,
         vaporAndGasBothBurn, ignitionDependsOnOctanePressureAndTemperature,
@@ -3498,6 +3751,11 @@ int main() {    const std::array tests = {
         v8AircraftEngineFiresInOrder, engineWorkThreadRunsInRealTimeAndStopsSafely,
         throttleAndMixtureControlTheV8Intake, injectedLiquidFuelJoinsTheCharge, starterCranksOnlyAtCrankingSpeed, inertiaStarterWindsUpAndCranks,
         electricalSystemPowersTheStarterAndCharges,
+        electricPumpsLoadTheBusAndDimTheHangarLamp,
+        impellerPassagePumpsAgainstPressure,
+        v12SuperchargerBoostsTheManifold,
+        crankingDriveTurnsTheEngineSlowly,
+        superchargerSingsAtTheBladePassingFrequency,
         oilAndCoolantCarryTheFrictionHeat,
         cfdActuatorDiscDrivesMomentumTheorySlipstream, cfdOpenBoundariesDrawInStillAir, cfdWingSwitchesInAndOutOfTheSlipstream, cfdObstacleGroupMovesTheFlowObstacle, bladeElementPropellerCouplesWithCFD, propellerThrustPullsTheEngineBlockForward, cfdThreadFollowsTheEngineTime,
         engineerSkirtAndHairBlowInTheSlipstream, characterRestPoseSkinsToTheBindPose,
@@ -3505,7 +3763,8 @@ int main() {    const std::array tests = {
         characterIdlesOnTheGroundAndBracesInTheWind, characterOwnClothIsBlownGentlyByTheWind, characterGarmentsRuffleWithoutClipping,
         vrm0AvatarLoadsIntoTheVrm1Frame, engineLayoutMatchesTheCrankPhysics, engineShellEnclosesTheMovingParts, fluidCircuitsArePlumbedSoundly, blockMassFollowsTheLayout, shellGrowsRoundTheInterior, engineEditorPicksAndAdjustsParts,
         cfdEngineBodyAndRadiatorsComeFromTheLayout, valveTrainAndTimingGearsFollowTheCrank,
-        engineEditorPlacesTheDriveTrain};
+        engineEditorPlacesTheDriveTrain, hangarLampSwingsInTheDraughtAndSettles,
+        hangarWallPlatesHoldUntilTheWindPullsTheirNails, hangarCablesLieOnTheFloorAndFollowTheEngine};
     for (std::size_t testIndex = 0; testIndex < tests.size(); ++testIndex) {
         try {
             tests[testIndex]();

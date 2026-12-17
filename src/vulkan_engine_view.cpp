@@ -102,6 +102,26 @@ namespace {
     };
     static_assert(sizeof(PropellerMoment) == 80);
 
+    // The hangar's light as lighting.glsl reads it (std140).
+    constexpr uint32_t maxFlameLights = 8;
+    constexpr uint32_t shadowMapSize = 2048;
+    struct LightingUniform {
+        float16 lampViewProjection;
+        Vector4 lampPosition;    // w: range
+        Vector4 lampColor;       // w: a shadow map texel
+        Vector4 lampAxis;
+        Vector4 skyDirection;
+        Vector4 skyColor;
+        Vector4 ambient;
+        Vector4 hallMin;
+        Vector4 hallMax;         // w: how much of the sky reaches under the roof
+        int32_t counts[4];
+        Vector4 flamePosition[maxFlameLights];
+        Vector4 flameColor[maxFlameLights];
+    };
+    static_assert(sizeof(LightingUniform) == 464);
+    static_assert(EngineScene::maxFlameLights == maxFlameLights);
+
     struct GpuTexture {
         vk::UniqueImage image;
         vk::UniqueDeviceMemory memory;
@@ -181,6 +201,17 @@ struct VulkanEngineView::Impl {
     std::vector<vk::DescriptorSet> characterSets;  // per material, then the default material's
     std::vector<GpuTexture> characterTextures;
     bool characterReady = false;
+    // The hangar's lighting: its uniforms and the lamp's shadow map, shared by every toon-shaded pass.
+    vk::UniqueDescriptorSetLayout lightingSetLayout;
+    vk::UniqueDescriptorPool lightingPool;
+    vk::DescriptorSet lightingSet;
+    vk::UniqueBuffer lightingBuffer;
+    vk::UniqueDeviceMemory lightingMemory;
+    GpuTexture shadowMap;
+    vk::UniqueSampler shadowSampler;
+    vk::UniqueRenderPass shadowRenderPass;
+    vk::UniqueFramebuffer shadowFramebuffer;
+    vk::UniquePipeline shadowPipeline, characterShadowPipeline;
     std::unique_ptr<Swapchain> frame;
     EngineScene scene;
     int framebufferWidth{}, framebufferHeight{};
@@ -297,7 +328,14 @@ struct VulkanEngineView::Impl {
         ensureVertexCapacity(400'000 * sizeof(EngineSceneVertex));
         const vk::PushConstantRange camera(vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
                                            0, sizeof(CameraPush));
-        pipelineLayout = device->createPipelineLayoutUnique({{}, 0, nullptr, 1, &camera});
+        const std::array lightingBindings{
+            vk::DescriptorSetLayoutBinding(0, vk::DescriptorType::eUniformBuffer, 1,
+                                           vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment),
+            vk::DescriptorSetLayoutBinding(1, vk::DescriptorType::eCombinedImageSampler, 1,
+                                           vk::ShaderStageFlagBits::eFragment)};
+        lightingSetLayout = device->createDescriptorSetLayoutUnique(
+            {{}, uint32_t(lightingBindings.size()), lightingBindings.data()});
+        pipelineLayout = device->createPipelineLayoutUnique({{}, 1, &*lightingSetLayout, 1, &camera});
         const auto load = [&](const char* path) {
             const auto code = readShader(path);
             return device->createShaderModuleUnique({{}, code.size() * sizeof(uint32_t), code.data()});
@@ -315,6 +353,7 @@ struct VulkanEngineView::Impl {
         outlineFragmentShader = load("character_outline.frag.spv");
         createBlurLayout();
         createCharacterLayout();
+        createLighting();
         if (const auto* model = scene.getCharacterModel()) {
             uploadCharacter(*model);
         }
@@ -490,7 +529,9 @@ struct VulkanEngineView::Impl {
             {{}, uint32_t(propellerBindings.size()), propellerBindings.data()});
         const vk::PushConstantRange shot(vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0,
                                          sizeof(PropellerPush));
-        propellerPipelineLayout = device->createPipelineLayoutUnique({{}, 1, &*propellerSetLayout, 1, &shot});
+        const std::array propellerLayouts{*propellerSetLayout, *lightingSetLayout};
+        propellerPipelineLayout = device->createPipelineLayoutUnique(
+            {{}, uint32_t(propellerLayouts.size()), propellerLayouts.data(), 1, &shot});
 
         blurSampler = device->createSamplerUnique(
             {{}, vk::Filter::eNearest, vk::Filter::eNearest, vk::SamplerMipmapMode::eNearest,
@@ -532,11 +573,148 @@ struct VulkanEngineView::Impl {
         characterSetLayout = device->createDescriptorSetLayoutUnique({{}, uint32_t(bindings.size()), bindings.data()});
         const vk::PushConstantRange push(vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0,
                                          sizeof(CharacterPush));
-        characterPipelineLayout = device->createPipelineLayoutUnique({{}, 1, &*characterSetLayout, 1, &push});
+        const std::array characterLayouts{*characterSetLayout, *lightingSetLayout};
+        characterPipelineLayout = device->createPipelineLayoutUnique(
+            {{}, uint32_t(characterLayouts.size()), characterLayouts.data(), 1, &push});
         characterSampler = device->createSamplerUnique(
             {{}, vk::Filter::eLinear, vk::Filter::eLinear, vk::SamplerMipmapMode::eLinear, vk::SamplerAddressMode::eRepeat,
              vk::SamplerAddressMode::eRepeat, vk::SamplerAddressMode::eRepeat, 0, VK_FALSE, 1, VK_FALSE,
              vk::CompareOp::eAlways, 0, VK_LOD_CLAMP_NONE});
+    }
+
+    /*
+        The hangar's lighting: a uniform buffer rewritten every frame, and the lamp's shadow map - a depth image
+        rendered from the bulb down its shade's axis before the scene, then sampled with depth comparison.
+    */
+    void createLighting() {
+        std::tie(lightingBuffer, lightingMemory) = hostBuffer(sizeof(LightingUniform), vk::BufferUsageFlagBits::eUniformBuffer);
+        using Usage = vk::ImageUsageFlagBits;
+        using Layout = vk::ImageLayout;
+        using Stage = vk::PipelineStageFlagBits;
+        using Access = vk::AccessFlagBits;
+        shadowMap.image = device->createImageUnique(
+            {{}, vk::ImageType::e2D, depthFormat, {shadowMapSize, shadowMapSize, 1}, 1, 1, vk::SampleCountFlagBits::e1,
+             vk::ImageTiling::eOptimal, Usage::eDepthStencilAttachment | Usage::eSampled});
+        shadowMap.memory = allocate(device->getImageMemoryRequirements(*shadowMap.image), vk::MemoryPropertyFlagBits::eDeviceLocal);
+        device->bindImageMemory(*shadowMap.image, *shadowMap.memory, 0);
+        shadowMap.view = imageView(*shadowMap.image, depthFormat, vk::ImageAspectFlagBits::eDepth);
+        const bool linear = bool(adapter.getFormatProperties(depthFormat).optimalTilingFeatures
+                                 & vk::FormatFeatureFlagBits::eSampledImageFilterLinear);
+        const auto filter = linear ? vk::Filter::eLinear : vk::Filter::eNearest;
+        shadowSampler = device->createSamplerUnique(
+            {{}, filter, filter, vk::SamplerMipmapMode::eNearest, vk::SamplerAddressMode::eClampToEdge,
+             vk::SamplerAddressMode::eClampToEdge, vk::SamplerAddressMode::eClampToEdge, 0, VK_FALSE, 1, VK_TRUE,
+             vk::CompareOp::eLessOrEqual, 0, 0, vk::BorderColor::eFloatOpaqueWhite});
+
+        const vk::AttachmentDescription depth({}, depthFormat, vk::SampleCountFlagBits::e1, vk::AttachmentLoadOp::eClear,
+                                              vk::AttachmentStoreOp::eStore, vk::AttachmentLoadOp::eDontCare,
+                                              vk::AttachmentStoreOp::eDontCare, Layout::eUndefined,
+                                              Layout::eDepthStencilReadOnlyOptimal);
+        const vk::AttachmentReference depthRef(0, Layout::eDepthStencilAttachmentOptimal);
+        const vk::SubpassDescription subpass({}, vk::PipelineBindPoint::eGraphics, 0, nullptr, 0, nullptr, nullptr, &depthRef);
+        const std::array dependencies{
+            vk::SubpassDependency(VK_SUBPASS_EXTERNAL, 0, Stage::eFragmentShader,
+                                  Stage::eEarlyFragmentTests | Stage::eLateFragmentTests, {},
+                                  Access::eDepthStencilAttachmentRead | Access::eDepthStencilAttachmentWrite),
+            vk::SubpassDependency(0, VK_SUBPASS_EXTERNAL, Stage::eLateFragmentTests, Stage::eFragmentShader,
+                                  Access::eDepthStencilAttachmentWrite, Access::eShaderRead)};
+        shadowRenderPass = device->createRenderPassUnique(
+            {{}, 1, &depth, 1, &subpass, uint32_t(dependencies.size()), dependencies.data()});
+        shadowFramebuffer = device->createFramebufferUnique(
+            {{}, *shadowRenderPass, 1, &*shadowMap.view, shadowMapSize, shadowMapSize, 1});
+
+        const vk::VertexInputBindingDescription sceneBinding(0, sizeof(EngineSceneVertex), vk::VertexInputRate::eVertex);
+        const std::array sceneAttributes{
+            vk::VertexInputAttributeDescription(0, 0, vk::Format::eR32G32B32Sfloat, offsetof(EngineSceneVertex, position)),
+            vk::VertexInputAttributeDescription(1, 0, vk::Format::eR32G32B32Sfloat, offsetof(EngineSceneVertex, normal)),
+            vk::VertexInputAttributeDescription(2, 0, vk::Format::eR32G32B32A32Sfloat, offsetof(EngineSceneVertex, material))};
+        shadowPipeline = createShadowPipeline(
+            *vertexShader, *pipelineLayout,
+            {{}, 1, &sceneBinding, uint32_t(sceneAttributes.size()), sceneAttributes.data()});
+        const vk::VertexInputBindingDescription characterBinding(0, sizeof(CharacterVertex), vk::VertexInputRate::eVertex);
+        const std::array characterAttributes{
+            vk::VertexInputAttributeDescription(0, 0, vk::Format::eR32G32B32Sfloat, offsetof(CharacterVertex, position)),
+            vk::VertexInputAttributeDescription(1, 0, vk::Format::eR32G32B32Sfloat, offsetof(CharacterVertex, normal)),
+            vk::VertexInputAttributeDescription(2, 0, vk::Format::eR32G32Sfloat, offsetof(CharacterVertex, u))};
+        characterShadowPipeline = createShadowPipeline(
+            *characterVertexShader, *characterPipelineLayout,
+            {{}, 1, &characterBinding, uint32_t(characterAttributes.size()), characterAttributes.data()});
+
+        const std::array poolSizes{vk::DescriptorPoolSize(vk::DescriptorType::eUniformBuffer, 1),
+                                   vk::DescriptorPoolSize(vk::DescriptorType::eCombinedImageSampler, 1)};
+        lightingPool = device->createDescriptorPoolUnique({{}, 1, uint32_t(poolSizes.size()), poolSizes.data()});
+        lightingSet = device->allocateDescriptorSets({*lightingPool, 1, &*lightingSetLayout}).front();
+        const vk::DescriptorBufferInfo uniforms(*lightingBuffer, 0, sizeof(LightingUniform));
+        const vk::DescriptorImageInfo shadow(*shadowSampler, *shadowMap.view, Layout::eDepthStencilReadOnlyOptimal);
+        const std::array writes{
+            vk::WriteDescriptorSet(lightingSet, 0, 0, 1, vk::DescriptorType::eUniformBuffer, nullptr, &uniforms),
+            vk::WriteDescriptorSet(lightingSet, 1, 0, 1, vk::DescriptorType::eCombinedImageSampler, &shadow)};
+        device->updateDescriptorSets(writes, {});
+
+        // Until the first shadow pass, the shadow map must already be in its sampled layout.
+        auto commands = device->allocateCommandBuffersUnique({*commandPool, vk::CommandBufferLevel::ePrimary, 1});
+        const auto& setup = *commands.front();
+        setup.begin({vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+        const vk::ImageMemoryBarrier readable({}, Access::eShaderRead, Layout::eUndefined,
+                                              Layout::eDepthStencilReadOnlyOptimal, VK_QUEUE_FAMILY_IGNORED,
+                                              VK_QUEUE_FAMILY_IGNORED, *shadowMap.image,
+                                              {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1});
+        setup.pipelineBarrier(Stage::eTopOfPipe, Stage::eFragmentShader, {}, {}, {}, readable);
+        setup.end();
+        queue.submit(vk::SubmitInfo(0, nullptr, nullptr, 1, &setup));
+        queue.waitIdle();
+    }
+
+    // Depth only, from the lamp: both faces cast (thin sheets have one), biased against acne.
+    vk::UniquePipeline createShadowPipeline(vk::ShaderModule vertex, vk::PipelineLayout layout,
+                                            const vk::PipelineVertexInputStateCreateInfo& inputs) const {
+        const vk::PipelineShaderStageCreateInfo stage({}, vk::ShaderStageFlagBits::eVertex, vertex, "main");
+        const vk::PipelineInputAssemblyStateCreateInfo triangles({}, vk::PrimitiveTopology::eTriangleList);
+        const vk::Viewport viewport(0, 0, float(shadowMapSize), float(shadowMapSize), 0, 1);
+        const vk::Rect2D scissor({0, 0}, {shadowMapSize, shadowMapSize});
+        const vk::PipelineViewportStateCreateInfo region({}, 1, &viewport, 1, &scissor);
+        const vk::PipelineRasterizationStateCreateInfo raster({}, VK_FALSE, VK_FALSE, vk::PolygonMode::eFill,
+                                                              vk::CullModeFlagBits::eNone,
+                                                              vk::FrontFace::eCounterClockwise, VK_TRUE, 1.25f, 0, 1.75f, 1);
+        const vk::PipelineMultisampleStateCreateInfo samples({}, vk::SampleCountFlagBits::e1);
+        const vk::PipelineDepthStencilStateCreateInfo depth({}, VK_TRUE, VK_TRUE, vk::CompareOp::eLess);
+        const vk::PipelineColorBlendStateCreateInfo blend({}, VK_FALSE, vk::LogicOp::eCopy, 0, nullptr);
+        auto result = device->createGraphicsPipelineUnique({},
+            {{}, 1, &stage, &inputs, &triangles, nullptr, &region, &raster, &samples, &depth, &blend, nullptr, layout,
+             *shadowRenderPass});
+        check(result.result, "Create lamp shadow pipeline");
+        return std::move(result.value);
+    }
+
+    // The frame's light: the lamp where the scene swung it, its shadow camera looking down the shade, the flames.
+    float16 writeLighting() {
+        const auto& light = scene.getLighting();
+        LightingUniform u{};
+        const Vector3 bulb = light.lamp.position;
+        const Vector3 axis = Vector3Normalize(light.lampAxis);
+        const Vector3 up = std::abs(axis.x) > 0.9f ? Vector3{0, 1, 0} : Vector3{1, 0, 0};
+        const auto lampView = MatrixLookAt(bulb, Vector3Add(bulb, axis), up);
+        const auto lampProjection = MatrixPerspective(140.0 * DEG2RAD, 1.0, 0.3, 120.0);
+        u.lampViewProjection = MatrixToFloatV(MatrixMultiply(lampView, lampProjection));
+        u.lampPosition = {bulb.x, bulb.y, bulb.z, light.lamp.range};
+        u.lampColor = {light.lamp.color.x, light.lamp.color.y, light.lamp.color.z, 1.0f / float(shadowMapSize)};
+        u.lampAxis = {axis.x, axis.y, axis.z, 0};
+        const Vector3 sky = Vector3Normalize({0.35f, -0.55f, 0.8f});
+        u.skyDirection = {sky.x, sky.y, sky.z, 0};
+        u.skyColor = {0.62f, 0.62f, 0.60f, 0};
+        u.ambient = {0.30f, 0.32f, 0.36f, 0};
+        u.hallMin = {light.hallMin.x, light.hallMin.y, light.hallMin.z - 1, 0};
+        u.hallMax = {light.hallMax.x, light.hallMax.y, light.hallMax.z + 20, 0.62f};
+        const auto flames = uint32_t(std::min<std::size_t>(light.flames.size(), maxFlameLights));
+        u.counts[0] = int32_t(flames);
+        for (uint32_t i = 0; i < flames; ++i) {
+            const auto& f = light.flames[i];
+            u.flamePosition[i] = {f.position.x, f.position.y, f.position.z, f.range};
+            u.flameColor[i] = {f.color.x, f.color.y, f.color.z, 0};
+        }
+        std::memcpy(device->mapMemory(*lightingMemory, 0, sizeof(u)), &u, sizeof(u));
+        device->unmapMemory(*lightingMemory);
+        return u.lampViewProjection;
     }
 
     // Uploads the avatar's geometry and textures and gives every material its descriptor set, replacing the
@@ -911,9 +1089,31 @@ struct VulkanEngineView::Impl {
         target = Vector3Lerp(target, goal, 0.15f);
         const double aspect = double(frame->extent.width) / frame->extent.height;
         const float distance = zoom / float(std::min(1.0, aspect));
-        const Vector3 eye = Vector3Add(target, {distance * std::cos(elevation) * std::cos(azimuth),
-                                                distance * std::cos(elevation) * std::sin(azimuth),
-                                                distance * std::sin(elevation)});
+        Vector3 eye = Vector3Add(target, {distance * std::cos(elevation) * std::cos(azimuth),
+                                          distance * std::cos(elevation) * std::sin(azimuth),
+                                          distance * std::sin(elevation)});
+        // The camera stays under the hangar's roof and inside its walls: it slides in towards the target.
+        if (havePreviousState) {
+            const auto& light = scene.getLighting();
+            const float margin = 0.5f * test_stand::unitsPerMeter;
+            const std::array<float, 3> low{light.hallMin.x + margin, light.hallMin.y + margin,
+                                           light.hallMin.z + 0.3f * test_stand::unitsPerMeter};
+            const std::array<float, 3> high{light.hallMax.x - margin, light.hallMax.y - margin,
+                                            light.hallMax.z - 0.3f * test_stand::unitsPerMeter};
+            const std::array<float, 3> from{target.x, target.y, target.z}, to{eye.x, eye.y, eye.z};
+            float reach = 1;
+            for (int a = 0; a < 3; ++a) {
+                const float run = to[a] - from[a];
+                if (high[a] > low[a] && from[a] > low[a] && from[a] < high[a]) {
+                    if (to[a] > high[a] && run > 0) {
+                        reach = std::min(reach, (high[a] - from[a]) / run);
+                    } else if (to[a] < low[a] && run < 0) {
+                        reach = std::min(reach, (low[a] - from[a]) / run);
+                    }
+                }
+            }
+            eye = Vector3Lerp(target, eye, std::max(reach, 0.05f));
+        }
         if (clicked && scene.getEditor() && havePreviousState) {
             // A click without a drag in editor mode selects the part under the cursor, or nothing.
             int width = 0, height = 0;
@@ -931,7 +1131,8 @@ struct VulkanEngineView::Impl {
             }
         }
         const auto view = MatrixLookAt(eye, target, {0, 0, 1});
-        const auto projection = MatrixPerspective(0.65, aspect, 0.10, distance + 40);
+        // Far enough for the hills round the bay.
+        const auto projection = MatrixPerspective(0.65, aspect, 0.10, distance + 1400);
         return {MatrixToFloatV(MatrixMultiply(view, projection)), {eye.x, eye.y, eye.z, 1}};
     }
 
@@ -946,6 +1147,7 @@ struct VulkanEngineView::Impl {
                        ? model.materials[primitive.material] : fallback;
         };
         command->bindPipeline(vk::PipelineBindPoint::eGraphics, *frame->characterPipeline);
+        command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *characterPipelineLayout, 1, lightingSet, {});
         for (const auto& primitive : model.primitives) {
             const auto& material = materialOf(primitive);
             const std::size_t set = &material == &fallback ? model.materials.size() : std::size_t(primitive.material);
@@ -1043,6 +1245,11 @@ struct VulkanEngineView::Impl {
                                                  previousState.propellerSpeed_rad_s, seconds, f);
                 moment.crankCycleAngle_rad = back(state.crankCycleAngle_rad, state.crankshaftSpeed_rad_s,
                                                   previousState.crankshaftSpeed_rad_s, seconds, f);
+                if (moment.supercharger && previousState.supercharger) {
+                    moment.supercharger->impellerAngle_rad =
+                        back(state.supercharger->impellerAngle_rad, state.supercharger->impellerSpeed_rad_s,
+                             previousState.supercharger->impellerSpeed_rad_s, seconds, f);
+                }
                 if (moment.starter && previousState.starter) {
                     moment.starter->flywheelAngle_rad =
                         back(state.starter->flywheelAngle_rad, state.starter->flywheelSpeed_rad_s,
@@ -1103,13 +1310,37 @@ struct VulkanEngineView::Impl {
         }
         const auto camera = cameraPush();
         const auto cameraStages = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment;
+        const CameraPush lampCamera{writeLighting(), camera.eye};
         command->reset();
         command->begin({vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
-        const std::array clears{vk::ClearValue(vk::ClearColorValue(std::array{0.12f, 0.17f, 0.24f, 1.0f})),
+        // The lamp's shadow map: everything opaque but the lamp itself, posed as it is now, and the engineer.
+        const vk::ClearValue shadowClear(vk::ClearDepthStencilValue(1, 0));
+        command->beginRenderPass({*shadowRenderPass, *shadowFramebuffer, {{0, 0}, {shadowMapSize, shadowMapSize}}, 1,
+                                  &shadowClear},
+                                 vk::SubpassContents::eInline);
+        command->bindPipeline(vk::PipelineBindPoint::eGraphics, *shadowPipeline);
+        command->bindVertexBuffers(0, *vertexBuffer, vk::DeviceSize(0));
+        command->pushConstants(*pipelineLayout, cameraStages, 0, sizeof(lampCamera), &lampCamera);
+        const auto casterStart = uint32_t(std::min<std::size_t>(scene.getShadowCasterStart(), meshCount));
+        command->draw(dustStart - casterStart, 1, casterStart, 0);
+        if (drawCharacter) {
+            command->bindPipeline(vk::PipelineBindPoint::eGraphics, *characterShadowPipeline);
+            command->bindVertexBuffers(0, *characterVertexBuffer, vk::DeviceSize(0));
+            command->bindIndexBuffer(*characterIndexBuffer, 0, vk::IndexType::eUint32);
+            const CharacterPush push{lampCamera.viewProjection, camera.eye, {}, {}, {}};
+            command->pushConstants(*characterPipelineLayout, cameraStages, 0, sizeof(push), &push);
+            for (const auto& primitive : model->primitives) {
+                command->drawIndexed(primitive.indexCount, 1, primitive.firstIndex, 0, 0);
+            }
+        }
+        command->endRenderPass();
+        // A pale sky over the bay, seen through the open ends.
+        const std::array clears{vk::ClearValue(vk::ClearColorValue(std::array{0.55f, 0.70f, 0.85f, 1.0f})),
                                 vk::ClearValue(vk::ClearDepthStencilValue(1, 0))};
         command->beginRenderPass({*frame->sceneRenderPass, *frame->sceneFramebuffer, {{0, 0}, frame->extent}, clears},
                                  vk::SubpassContents::eInline);
         command->bindPipeline(vk::PipelineBindPoint::eGraphics, *frame->pipeline);
+        command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipelineLayout, 0, lightingSet, {});
         command->bindVertexBuffers(0, *vertexBuffer, vk::DeviceSize(0));
         command->pushConstants(*pipelineLayout, cameraStages, 0, sizeof(camera), &camera);
         command->draw(blurring ? propellerStart : meshCount, 1, 0, 0);
@@ -1148,7 +1379,8 @@ struct VulkanEngineView::Impl {
                 const auto shotStages = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment;
                 const PropellerPush shot{camera.viewProjection, camera.eye, 0, blur.centreTop, blur.centreBottom,
                                          blur.halfWidth, blur.jitter, blur.seed, partCount};
-                command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *propellerPipelineLayout, 0, propellerSet, {});
+                const std::array shotSets{propellerSet, lightingSet};
+                command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *propellerPipelineLayout, 0, shotSets, {});
                 command->bindVertexBuffers(0, *vertexBuffer, vk::DeviceSize(0));
                 command->pushConstants(*propellerPipelineLayout, shotStages, 0, sizeof(shot), &shot);
                 const vk::ClearAttachment depthClear(vk::ImageAspectFlagBits::eDepth, 0, vk::ClearDepthStencilValue(1, 0));
@@ -1186,6 +1418,7 @@ struct VulkanEngineView::Impl {
         const auto translucent = [&](uint32_t first, uint32_t end) {
             if (end > first) {
                 command->bindPipeline(vk::PipelineBindPoint::eGraphics, *frame->presentDustPipeline);
+                command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipelineLayout, 0, lightingSet, {});
                 command->bindVertexBuffers(0, *vertexBuffer, vk::DeviceSize(0));
                 command->pushConstants(*pipelineLayout, cameraStages, 0, sizeof(camera), &camera);
                 command->draw(end - first, 1, first, 0);

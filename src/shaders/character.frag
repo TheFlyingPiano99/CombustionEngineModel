@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 // MToon-style toon shading: a hard step between the lit base colour and the shade colour, shifted and
 // softened by the material, under the scene's sun, with alpha-tested overlays (eyes, brows, lashes).
 layout(location = 0) in vec3 worldPosition;
@@ -14,6 +15,8 @@ layout(push_constant) uniform Material {
     vec4 shade;
     vec4 emissive;
 } material;
+#define LIGHTING_SET 1
+#include "lighting.glsl"
 layout(location = 0) out vec4 pixel;
 
 void main() {
@@ -30,6 +33,9 @@ void main() {
     vec3 color = mix(shade * 0.82, base.rgb, lit);
     // A faint rim light keeps her silhouette readable against the dark deck.
     float rim = pow(1.0 - clamp(dot(n, view), 0.0, 1.0), 4.0) * 0.18;
+    // Under the roof the sky is dimmer; the lamp and the flames add their light, the lamp's shadowed.
+    color *= mix(1.0, lighting.hallMax.w + 0.15, shelter(worldPosition));
+    color += base.rgb * localLight(worldPosition, n, true);
     color += rim * base.rgb + texture(emissiveMap, texcoord).rgb * material.emissive.rgb;
     pixel = vec4(color, 1.0);
 }

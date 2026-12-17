@@ -119,6 +119,9 @@ T deviceDensity_kg_m3(ElectricDeviceRole role) {
     case ElectricDeviceRole::bus: return T(700);
     case ElectricDeviceRole::starterMotor: return T(3600);
     case ElectricDeviceRole::instruments: return T(600);
+    case ElectricDeviceRole::fuelPump:
+    case ElectricDeviceRole::primingPump:
+    case ElectricDeviceRole::coolantPump: return T(2600);     // a motor on an aluminium pump body
     }
     return T(1000);
 }
@@ -212,6 +215,14 @@ MassProperties<T> fittings(const EngineLayout<T>& layout) {
     if (layout.starter) {
         const auto& s = *layout.starter;
         addDisc(total, steel, s.flywheelCentre_m, s.flywheelRadius_m, s.flywheelWidth_m);
+    }
+    if (layout.supercharger) {
+        // Forged aluminium impellers: the backing disc and vanes fill about a third of their envelope.
+        const auto& s = *layout.supercharger;
+        for (std::size_t stage = 0; stage < 2; ++stage) {
+            addDisc(total, T(aluminium_kg_m3) * T(0.35), s.impellerCentre_m[stage], s.impellerRadius_m[stage],
+                    s.impellerWidth_m);
+        }
     }
     for (const auto& vessel : layout.vessels) {
         addBox(total, vesselDensity_kg_m3<T>(vessel.role), vessel.centre_m, vessel.halfSize_m);

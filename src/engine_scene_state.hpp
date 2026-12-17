@@ -47,6 +47,7 @@ struct EngineSceneState {
         std::vector<T> deviceVoltage_V;
         std::vector<bool> deviceEnergised;
         std::vector<T> wireCurrent_A;
+        std::vector<T> deviceMotorSpeed;    // a pump's speed over its rated speed
         T nominalVoltage_V{};
         bool generatorOnline = false;
     };
@@ -57,6 +58,14 @@ struct EngineSceneState {
         T engagement{};          // clutch pressure while the jaw is meshed
         bool meshed = false;
         bool winding = false;
+    };
+
+    struct Supercharger {
+        T impellerAngle_rad{};
+        T impellerSpeed_rad_s{};
+        bool engaged = false;
+        bool highGear = false;
+        bool slipping = false;
     };
 
     EngineSceneModel model = EngineSceneModel::v8;
@@ -85,5 +94,9 @@ struct EngineSceneState {
     std::optional<Lubrication> lubrication;
     std::optional<Coolant> coolant;
     std::optional<Starter> starter;
+    std::optional<Supercharger> supercharger;
     std::optional<Electrics> electrics;
+    // The hangar lamp's light over its rated light: it hangs on the ground power cart, which the engine's loads
+    // pull down (see ElectricalSystem).
+    T hangarLampLight = T(1);
 };

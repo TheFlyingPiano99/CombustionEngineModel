@@ -107,7 +107,7 @@ if(ENGINE_VULKAN_VIEW)
         set(source "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/${name}")
         set(shader "${engine_shader_dir}/${name}.spv")
         add_custom_command(OUTPUT "${shader}" COMMAND "${ENGINE_GLSLC}" "${source}" -o "${shader}"
-                           DEPENDS "${source}" VERBATIM)
+                           DEPENDS "${source}" "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/lighting.glsl" VERBATIM)
         list(APPEND engine_shaders "${shader}")
     endforeach()
     add_custom_target(engine_view_shaders DEPENDS ${engine_shaders})

@@ -347,6 +347,9 @@ namespace engine_editor {
         case ElectricDeviceRole::bus: return "BUS BAR";
         case ElectricDeviceRole::starterMotor: return "STARTER MOTOR";
         case ElectricDeviceRole::instruments: return "INSTRUMENTS";
+        case ElectricDeviceRole::fuelPump: return "FUEL BOOST PUMP";
+        case ElectricDeviceRole::primingPump: return "OIL PRIMING PUMP";
+        case ElectricDeviceRole::coolantPump: return "AUX COOLANT PUMP";
         }
         return "DEVICE";
     }

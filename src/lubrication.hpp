@@ -168,6 +168,7 @@ struct OilSystemParameters {
     T oilMass_kg = T(10);
     T initialTemperature_K = T(Constants::roomTemperature_Kelvin);
     T pumpDisplacement_m3_per_rad = T(2.65e-6);  // per crankshaft radian
+    T primingPumpFlow_m3_s = T(1.5e-4);          // the electric priming pump's at its rated speed, if fitted
     T galleryConductance_m3 = T(3.9e-11);        // all oil ways together
     T reliefPressure_kPa = T(550);
     T coolerConductance_W_K = T(200);
@@ -262,7 +263,7 @@ public:
         const T omega = crankshaft->getSpeed_rad_s();
         const T angle = crankshaft->getAngle_rad();
         const T galleryViscosity = p.oil.viscosity_Pas(T(oilTemperature_K));
-        const T pumpFlow = p.pumpDisplacement_m3_per_rad * std::abs(omega);
+        const T pumpFlow = p.pumpDisplacement_m3_per_rad * std::abs(omega) + auxiliaryFlow_m3_s;
         pressure_Pa = std::min(pumpFlow * galleryViscosity / p.galleryConductance_m3, p.reliefPressure_kPa * T(1000));
         // Flow through an oil way per unit share of the gallery conductance.
         flowPerShare_m3_s = p.galleryConductance_m3 / totalShare * pressure_Pa / galleryViscosity;
@@ -371,6 +372,11 @@ public:
             frictionPowerNow_W += propellerFeed.power_W;
         }
         stepSpeed_rad_s = omega;
+    }
+
+    // The electric priming pump's share of its rated flow, added to the engine-driven pump's into the gallery.
+    void setPrimingPumpSpeed(T speed) {
+        auxiliaryFlow_m3_s = p.primingPumpFlow_m3_s * std::clamp(speed, T(0), T(1.5));
     }
 
     void updateConfiguration(T dt) override {
@@ -635,6 +641,7 @@ private:
     double oilTemperature_K;  // double: per-step changes are below float resolution
     T pressure_Pa = T(0);
     T flowPerShare_m3_s = T(0);
+    T auxiliaryFlow_m3_s = T(0);
     T frictionPowerNow_W = T(0);
     T meanFrictionPower_W = T(0);
     T oilHeat_W = T(0);

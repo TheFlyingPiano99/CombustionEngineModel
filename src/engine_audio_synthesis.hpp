@@ -14,6 +14,7 @@
 #include "atmospheric_propagation.hpp"
 #include "propeller_sound.hpp"
 #include "starter_sound.hpp"
+#include "supercharger_sound.hpp"
 
 /*
     Blocking 16-bit mono PCM output on the default audio device. The platform backends (WinMM on Windows, ALSA on
@@ -82,6 +83,10 @@ public:
         bool enableStarter = true;
         StarterSound::Settings starter;
 
+        // Supercharger whine and clutch slip; silent until setSuperchargerOperatingPoint reports turning impellers.
+        bool enableSupercharger = true;
+        SuperchargerSound::Settings supercharger;
+
         bool enableCompressor = true;
         // Slow "glue" compressor on the RMS level: it rides the overall loudness instead of every exhaust pulse.
         float compressorThreshold_dBFS = -14;   // RMS level above which the gain is reduced
@@ -125,6 +130,9 @@ public:
         }
         if (settings.enableStarter) {
             starter.emplace(settings.starter, double(settings.sampleRate_Hz));
+        }
+        if (settings.enableSupercharger) {
+            supercharger.emplace(settings.supercharger, double(settings.sampleRate_Hz));
         }
         requestedBufferLatency_s.store(settings.bufferLatency_s, std::memory_order_relaxed);
         openOutput();
@@ -184,6 +192,10 @@ public:
             const auto point = starterPoint.load(std::memory_order_relaxed);
             starter->setOperatingPoint(point.flywheelRPM, point.motorRunning, point.meshed, point.loadFraction,
                                        point.slipSpeed_rad_s, point.slipPower_W);
+        }
+        if (supercharger) {
+            const auto point = superchargerPoint.load(std::memory_order_relaxed);
+            supercharger->setOperatingPoint(point.impellerRPM, point.gasPower_W, point.slipPower_W);
         }
         for (float pressure_kPa : exhaustPressureBuffer) {
             const double x = pressure_kPa;
@@ -273,6 +285,18 @@ public:
     // May be called from any thread; the next synthesized chunk picks it up and the sound glides to it.
     void setStarterOperatingPoint(const StarterOperatingPoint& point) {
         starterPoint.store(point, std::memory_order_relaxed);
+    }
+
+    // Supercharger state driving its sound (see SuperchargerSound::setOperatingPoint).
+    struct SuperchargerOperatingPoint {
+        float impellerRPM = 0;
+        float gasPower_W = 0;
+        float slipPower_W = 0;
+    };
+
+    // May be called from any thread; the next synthesized chunk picks it up and the sound glides to it.
+    void setSuperchargerOperatingPoint(const SuperchargerOperatingPoint& point) {
+        superchargerPoint.store(point, std::memory_order_relaxed);
     }
 
     // Exhaust gas temperature in the pipes (K), which tunes their resonances. May be called from any thread.
@@ -378,6 +402,9 @@ private:
         }
         if (starter) {
             sample += starter->process();
+        }
+        if (supercharger) {
+            sample += supercharger->process();
         }
         if (atmosphere) {
             sample = atmosphere->process(sample);
@@ -491,6 +518,8 @@ private:
     std::optional<PropellerSound> propeller;
     std::optional<StarterSound> starter;
     std::atomic<StarterOperatingPoint> starterPoint{};
+    std::optional<SuperchargerSound> supercharger;
+    std::atomic<SuperchargerOperatingPoint> superchargerPoint{};
     std::atomic<float> exhaustGasTemperature_Kelvin{288.15f};
     std::atomic<float> propellerRPM{0.0f};
     std::atomic<float> propellerPower_W{0.0f};
