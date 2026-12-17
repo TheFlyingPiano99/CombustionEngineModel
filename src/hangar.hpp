@@ -217,10 +217,12 @@ namespace hangar {
         float angle_rad = 0;    // its bottom edge swung into the hall (+) or out (-)
         float rate_rad_s = 0;
         float holdScale = 1;    // how firmly its nail is driven: the loose plates go first
+        float gustLag_s = 0;    // response time of this sheet and its fasteners
+        float gustTorque_Nm = 0;
 
         static constexpr float massPerArea_kg_m2 = 3.9f;   // 0.5 mm corrugated iron
         static constexpr float dragCoefficient = 1.2f;     // a flat plate square to the flow
-        static constexpr float nailStiffness_Nm_rad = 40000;
+        static constexpr float nailStiffness_Nm_rad = 12000;
         static constexpr float nailHold_Nm_per_m2 = 60;    // the torque a firm nail holds, per square metre of plate
         static constexpr float maxSwing_rad = 0.5f;        // where it strikes the girt or the plate beside it
         static constexpr int elementsAcross = 2, elementsDown = 3;
@@ -281,18 +283,24 @@ namespace hangar {
             const Vec3 n = normal();
             const float open = std::min(std::abs(angle_rad) / maxSwing_rad, 1.0f);
             std::array<float, elementCount> airNormal{};
+            float pressureTorque = 0;
             for (int e = 0; e < elementCount; ++e) {
-                airNormal[std::size_t(e)] = open * dot(air[std::size_t(e)].air_m_s, n);
+                const auto& element = air[std::size_t(e)];
+                const float down = (float(e / elementsAcross) + 0.5f) / elementsDown * height_m;
+                pressureTorque += element.inwardPressure_Pa * elementArea * down;
+                airNormal[std::size_t(e)] = open * dot(element.air_m_s, n);
             }
             const int substeps = std::max(1, int(std::ceil(dt / 0.001f)));
             const float h = dt / float(substeps);
+            const float gustResponse = gustLag_s > 0 ? -std::expm1(-h / gustLag_s) : 1.0f;
             for (int i = 0; i < substeps; ++i) {
-                float load = 0;
+                gustTorque_Nm = std::lerp(gustTorque_Nm, pressureTorque, gustResponse);
+                float load = gustTorque_Nm;
                 for (int e = 0; e < elementCount; ++e) {
                     const float down = (float(e / elementsAcross) + 0.5f) / elementsDown * height_m;
                     const float relative = airNormal[std::size_t(e)] - rate_rad_s * down;
-                    const float force = elementArea * (air[std::size_t(e)].inwardPressure_Pa
-                                                       + 0.5f * airDensity_kg_m3 * dragCoefficient * relative * std::abs(relative));
+                    const float force = elementArea * 0.5f * airDensity_kg_m3 * dragCoefficient
+                                      * relative * std::abs(relative);
                     load += force * down;
                 }
                 const float nail = std::clamp(nailStiffness_Nm_rad * angle_rad, -hold, hold);
@@ -316,6 +324,9 @@ namespace hangar {
             seed = seed * 69069u + 1u;
             const float u = float(seed >> 8) / float(1u << 24);
             plate.holdScale = 0.35f + 1.25f * (1 - u * u * u);
+            // An odd stride permutes the slots, giving adjacent sheets distinct, non-sequential response times.
+            const auto slot = (977u + 40503u * std::uint32_t(plates.size())) & 0xffffu;
+            plate.gustLag_s = 0.025f + 0.20f * (float(slot) / 65536.0f);
             plates.push_back(plate);
         };
         const int columns = int(std::round((hall.fore_m - hall.aft_m) / 2.1f));

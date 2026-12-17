@@ -608,7 +608,8 @@ that pipe's outward exhaust flow; flame bursts require fuel actually burning
 in the pipe with outward flow. Each outlet has its own flame, lit only while the gas in the simulated pipe
 behind it is burning, so a single misfiring stub flames on its own. With the CFD running, the exhaust smoke is
 released as streaklines like the smoke rake's (below), grey instead of white and short-lived (about a third of a second), carried away by the
-propeller wash. The exhaust tubes narrow and fade to fully transparent at their tips. Without a CFD field, fading puffs
+propeller wash. The exhaust tubes narrow and fade over distance, reaching full transparency before their tips
+even when the wash stretches the trail. Without a CFD field, fading puffs
 are drawn instead.
 
 The view has motion blur on the fast movers only: the propeller and, in X-ray mode, the engine's moving insides
@@ -760,8 +761,9 @@ fan. The lamp and cables sample the fine field near the stand, blended into the 
 **Wall plates.** Each wall plate hangs from its top edge and is held at the bottom by a nail. Its load comes from
 six blade elements (2 across, 3 down): each takes the hall CFD's pressure difference across the plate (outside
 minus inside) plus drag from the air moving through the opening. Once the moment beats the nail, the plate works
-loose, swings against a light damping, rattles on the girt, and opens visible gaps to the sky. The nails differ
-from plate to plate, so a few are loose. The hall is calm up to about 10 kN of static thrust; only near full power
+loose, swings against a light damping, rattles on the girt, and opens visible gaps to the sky. Each sheet responds
+to gusts with its own short lag, and some nails hold more firmly than others. The hall is calm up to about 10 kN
+of static thrust; only near full power
 (about 14 kN on the V12) does the slipstream get turbulent enough to work plates loose.
 
 **Cables.** Three cables hang from the engine to the floor: the ground power lead from its socket to the cart,
@@ -857,8 +859,12 @@ per two cubic metres, 12–80 at a time). The CFD flow carries them. Each mote f
 As in a smoke tunnel, a vertical rake of 15 nozzles stands in front of the propeller. The nozzles release smoke
 puffs a fraction of a CFD cell apart, and the CFD flow carries them through the propeller and past the engine as
 streaklines. Where the air stretches a line, new puffs are filled in between neighbours, so turbulent stretches
-stay connected. A puff that runs into an obstacle or leaves the box breaks its line there. Each unbroken line
-is drawn as one seamless tube, thinner where the air is fast. The lines thicken and fade out over 3 s in still air, and sooner the faster the air carries them: twice as fast at 6 m/s, so the slipstream's smoke fades in well under a second.
+stay connected. Long spans and tight turns in the rake and exhaust trails are drawn with bounded cubic splines
+through the simulated points, using up to seven extra samples per span without adding CFD particles. Adjacent
+spans share a tangent through a turn, and the tube narrows locally where it would otherwise fold into a tight coil.
+A puff that runs into an obstacle or leaves the box still breaks its line there. Each unbroken line is
+drawn as one seamless tube, thinner where the air is fast. The lines thicken and fade out over 3 s in still air,
+and sooner the faster the air carries them: twice as fast at 6 m/s, so the slipstream's smoke fades in well under a second.
 
 The SMOKE dialog configures the rake:
 - **SMOKE LINES** switches the smoke on or off (also **L** in the 3D view);

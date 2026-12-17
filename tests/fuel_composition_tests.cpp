@@ -3783,8 +3783,8 @@ void hangarWallPlatesHoldUntilTheWindPullsTheirNails() {
     for (int i = 0; i < 2000; ++i) {
         plate.step(0.005f, hangar::WallPlate::uniform(15));
     }
-    // Held, it gives only as far as the nail's spring.
-    require(std::abs(plate.angle_rad) < 0.04f, "a moderate pressure leaves the nailed plate in place");
+    require(plate.angle_rad > 0.007f && plate.angle_rad < 0.04f,
+            "a moderate pressure visibly flexes the plate without pulling it open");
     float widest = 0;
     for (int i = 0; i < 2000; ++i) {
         plate.step(0.005f, hangar::WallPlate::uniform(150));
@@ -3814,13 +3814,26 @@ void hangarWallPlatesHoldUntilTheWindPullsTheirNails() {
     const auto plates = hangar::wallPlates(hall);
     require(plates.size() > 100, "the walls are clad in many plates");
     float loosest = 10, firmest = 0;
+    std::vector<float> gustLags;
     for (const auto& p : plates) {
         require(p.hinge_m[2] > hall.floor_m && p.hinge_m[2] <= hall.floor_m + hall.ridge_m + 1e-3f,
                 "the plates hang between the floor and the roof");
         require(hangar::dot(p.inward, p.hinge_m) < 0, "their normals point into the hall");
         loosest = std::min(loosest, p.holdScale);
         firmest = std::max(firmest, p.holdScale);
+        gustLags.push_back(p.gustLag_s);
     }
+    std::ranges::sort(gustLags);
+    require(std::ranges::adjacent_find(gustLags) == gustLags.end(), "every sheet has a distinct gust response time");
+    auto quick = plates.front(), slow = quick;
+    quick.gustLag_s = gustLags.front();
+    slow.gustLag_s = gustLags.back();
+    for (int i = 0; i < 10; ++i) {
+        quick.step(0.005f, hangar::WallPlate::uniform(80));
+        slow.step(0.005f, hangar::WallPlate::uniform(80));
+    }
+    require(quick.angle_rad > 2 * slow.angle_rad && slow.angle_rad > 0,
+            "identical sheets with different response times do not swing together in the same gust");
     require(loosest < 0.5f && firmest > 1, "some nails hold far less than others");
     require(hall.roofHeight_m(0) > hall.roofHeight_m(10) && std::abs(hall.roofHeight_m(hall.halfWidth_m) - hall.eaves_m) < 1e-3f,
             "the roof arches from the eaves up to the ridge");

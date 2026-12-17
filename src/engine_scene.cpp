@@ -1797,7 +1797,56 @@ namespace {
         float radius;
         Vector4 material;
     };
-    void smokeTube(Mesh& mesh, const std::vector<SmokeNode>& nodes, bool fadeTip = false) {
+
+    struct SmokeSpan {
+        const SmokeNode& a;
+        const SmokeNode& b;
+        int subdivisions = 1;
+        Vector3 startTangent{}, endTangent{};
+
+        SmokeSpan(const std::vector<SmokeNode>& run, std::size_t end, float spacing)
+            : a(run[end - 1]), b(run[end]) {
+            const auto chord = Vector3Subtract(b.position, a.position);
+            const float length = Vector3Length(chord);
+            if (length <= 1e-6f) {
+                return;
+            }
+            const auto axis = Vector3Scale(chord, 1 / length);
+            float turn = 0;
+            const auto knot = [&](Vector3 adjacent) {
+                const float neighbour = Vector3Length(adjacent);
+                if (neighbour <= 1e-6f) {
+                    return Vector3{};
+                }
+                const auto direction = Vector3Scale(adjacent, 1 / neighbour);
+                turn = std::max(turn, 1 - Vector3DotProduct(axis, direction));
+                // Both spans use the same tangent at a knot. Shrink it on uneven spacing or a reversal
+                // rather than overshooting the sampled path or inventing a loop.
+                return Vector3Scale(Vector3Add(axis, direction), 0.5f * std::min({length, neighbour, 2 * spacing}));
+            };
+            startTangent = end > 1 ? knot(Vector3Subtract(a.position, run[end - 2].position)) : chord;
+            endTangent = end + 1 < run.size() ? knot(Vector3Subtract(run[end + 1].position, b.position)) : chord;
+            const float lengthSteps = std::ceil(length / spacing);
+            const float turnSteps = 1 + std::ceil(std::max(0.0f, turn - 0.05f) * 3);
+            subdivisions = int(std::clamp(std::max(lengthSteps, turnSteps), 1.0f, 8.0f));
+        }
+
+        SmokeNode sample(float t, float opacity = 1) const {
+            auto position = Vector3Lerp(a.position, b.position, t);
+            if (subdivisions > 1 && t < 1) {
+                // Cubic Hermite with one-sided tangents at the ends of each unbroken run.
+                const auto chord = Vector3Subtract(b.position, a.position);
+                const auto offset = Vector3Subtract(Vector3Scale(Vector3Subtract(startTangent, chord), 1 - t),
+                                                    Vector3Scale(Vector3Subtract(endTangent, chord), t));
+                position = Vector3Add(position, Vector3Scale(offset, t * (1 - t)));
+            }
+            return {position, std::lerp(a.radius, b.radius, t),
+                    {std::lerp(a.material.x, b.material.x, t), std::lerp(a.material.y, b.material.y, t),
+                     std::lerp(a.material.z, b.material.z, t), std::lerp(a.material.w, b.material.w, t) * opacity}};
+        }
+    };
+
+    void smokeTube(Mesh& mesh, const std::vector<SmokeNode>& nodes) {
         if (nodes.size() < 2) {
             return;
         }
@@ -1814,18 +1863,29 @@ namespace {
         }
         std::array<Vector3, sides + 1> previousRing{}, previousNormal{};
         Vector3 radial{};
+        Vector3 previousDirection{};
         Vector4 previousMaterial{};
         for (std::size_t i = 0; i < nodes.size(); ++i) {
             const auto ahead = nodes[std::min(i + 1, nodes.size() - 1)].position;
             const auto behind = nodes[i == 0 ? 0 : i - 1].position;
-            auto direction = Vector3Subtract(ahead, behind);
-            direction = Vector3LengthSqr(direction) > 1e-12f ? Vector3Normalize(direction) : Vector3{1, 0, 0};
+            const auto incoming = Vector3Subtract(nodes[i].position, behind);
+            const auto outgoing = Vector3Subtract(ahead, nodes[i].position);
+            const auto in = Vector3Normalize(incoming);
+            const auto out = Vector3Normalize(outgoing);
+            const auto bisector = Vector3Add(in, out);
+            const auto direction = Vector3LengthSqr(bisector) > 1e-6f ? Vector3Normalize(bisector)
+                                 : i > 0 ? previousDirection : Vector3{1, 0, 0};
             if (i == 0) {
                 radial = Vector3CrossProduct(direction, {0, 0, 1});
                 if (Vector3LengthSqr(radial) < 1e-4f) {
                     radial = Vector3CrossProduct(direction, {0, 1, 0});
                 }
             } else {
+                const float alignment = 1 + Vector3DotProduct(previousDirection, direction);
+                if (alignment > 1e-4f) {
+                    radial = Vector3Subtract(radial, Vector3Scale(Vector3Add(previousDirection, direction),
+                        Vector3DotProduct(radial, direction) / alignment));
+                }
                 radial = Vector3Subtract(radial, Vector3Scale(direction, Vector3DotProduct(radial, direction)));
                 if (Vector3LengthSqr(radial) < 1e-8f) {
                     radial = Vector3CrossProduct(direction, {0, 0, 1});
@@ -1837,11 +1897,16 @@ namespace {
             radial = Vector3Normalize(radial);
             const auto tangent = Vector3CrossProduct(direction, radial);
             std::array<Vector3, sides + 1> ring, normal;
-            const float radius = nodes[i].radius * std::sqrt(taper[i]);
-            auto material = nodes[i].material;
-            if (fadeTip) {
-                material.w *= taper[i] * taper[i] * (3 - 2 * taper[i]);
+            float radius = nodes[i].radius * std::sqrt(taper[i]);
+            if (i > 0 && i + 1 < nodes.size()) {
+                const float turn = Vector3Distance(in, out);
+                const float localSpan = 0.5f * (Vector3Length(incoming) + Vector3Length(outgoing));
+                if (turn > 1e-4f && localSpan > 1e-6f) {
+                    // Keep the inside of a tight coil from folding through its centre of curvature.
+                    radius = std::min(radius, 0.8f * localSpan / turn);
+                }
             }
+            const auto material = nodes[i].material;
             for (int k = 0; k <= sides; ++k) {
                 const float angle = tau * float(k) / sides;
                 normal[k] = Vector3Add(Vector3Scale(radial, std::cos(angle)), Vector3Scale(tangent, std::sin(angle)));
@@ -1862,7 +1927,81 @@ namespace {
             previousRing = ring;
             previousNormal = normal;
             previousMaterial = material;
+            previousDirection = direction;
         }
+    }
+
+    void rakeSmokeTube(Mesh& mesh, const std::vector<SmokeNode>& run, float spacing, std::vector<SmokeNode>& samples) {
+        if (run.size() < 2) {
+            return;
+        }
+        samples.assign(1, run.front());
+        for (std::size_t i = 1; i < run.size(); ++i) {
+            const SmokeSpan curve(run, i, spacing);
+            for (int j = 1; j < curve.subdivisions; ++j) {
+                samples.push_back(curve.sample(float(j) / float(curve.subdivisions)));
+            }
+            samples.push_back(run[i]);
+        }
+        smokeTube(mesh, samples);
+    }
+
+    void exhaustSmokeTube(Mesh& mesh, const std::vector<SmokeNode>& run, bool atNozzle, float spacing,
+                          std::vector<SmokeNode>& samples) {
+        if (run.size() < 2) {
+            return;
+        }
+        float length = 0;
+        float radius = 0;
+        for (std::size_t i = 0; i < run.size(); ++i) {
+            if (i > 0) {
+                length += Vector3Distance(run[i - 1].position, run[i].position);
+            }
+            radius = std::max(radius, run[i].radius);
+        }
+        if (length <= 1e-5f) {
+            return;
+        }
+        const float tail = std::min(length, std::max(0.8f * unitsPerMeter, 16 * radius));
+        const float head = std::min(0.3f * length, tail);
+        const auto smooth = [](float t) {
+            t = std::clamp(t, 0.0f, 1.0f);
+            return t * t * (3 - 2 * t);
+        };
+        const float transparentFrom = length - 0.15f * tail;
+        const auto opacity = [&](float distance) {
+            // Finish fading before the last ring, even if a run ends at a gap or hits the puff limit.
+            const float tip = smooth((transparentFrom - distance) / (0.85f * tail));
+            return tip * (atNozzle ? 1.0f : smooth(distance / head));
+        };
+        samples.clear();
+        samples.push_back(run.front());
+        samples.back().material.w *= opacity(0);
+        float distance = 0;
+        for (std::size_t i = 1; i < run.size(); ++i) {
+            const auto& a = run[i - 1];
+            const auto& b = run[i];
+            const float span = Vector3Distance(a.position, b.position);
+            if (span <= 0) {
+                continue;
+            }
+            // Subdivide stretched segments in the fade zones so the smooth profile doesn't become a single ramp.
+            const bool fading = distance + span >= length - tail || (!atNozzle && distance < head);
+            const float step = (atNozzle ? tail : head) / 8;
+            const SmokeSpan curve(run, i, spacing);
+            const int segments = fading ? std::max(curve.subdivisions, int(std::clamp(std::ceil(span / step), 1.0f, 32.0f)))
+                                        : curve.subdivisions;
+            const float cutoff = (transparentFrom - distance) / span;
+            for (int j = 1; j <= segments; ++j) {
+                const float f = float(j) / float(segments);
+                if (cutoff > float(j - 1) / float(segments) && cutoff < f) {
+                    samples.push_back(curve.sample(cutoff, 0));
+                }
+                samples.push_back(curve.sample(f, opacity(distance + span * f)));
+            }
+            distance += span;
+        }
+        smokeTube(mesh, samples);
     }
 
     constexpr float smokeNozzleLength_m = 0.06f;
@@ -2296,6 +2435,8 @@ void EngineScene::buildSmoke() {
         return Vector4{0.93f, 0.93f, 0.90f, 0.72f * density * left * left};
     };
     std::vector<SmokeNode> run;
+    std::vector<SmokeNode> samples;
+    const float spacing = smokeCell_m * unitsPerMeter;
     for (const auto& line : smoke) {
         const float nozzleSpeed = line.puffs.empty() ? 0 : line.puffs.front().speed_m_s;
         run.assign(1, {meters(line.nozzle_m[0], line.nozzle_m[1], line.nozzle_m[2]), radius(0, nozzleSpeed, 0),
@@ -2307,7 +2448,7 @@ void EngineScene::buildSmoke() {
             const float gap = std::hypot(puff.position_m[0] - from[0], puff.position_m[1] - from[1],
                                          puff.position_m[2] - from[2]);
             if (!joined || gap >= breakLength) {
-                smokeTube(vertices, run);
+                rakeSmokeTube(vertices, run, spacing, samples);
                 run.clear();
             } else if (gap < minStep && !run.empty()) {
                 joined = puff.joinedToOlder;
@@ -2322,7 +2463,7 @@ void EngineScene::buildSmoke() {
             from = puff.position_m;
             joined = puff.joinedToOlder;
         }
-        smokeTube(vertices, run);
+        rakeSmokeTube(vertices, run, spacing, samples);
     }
 }
 
@@ -2408,7 +2549,9 @@ void EngineScene::advanceExhaust(float dt, const EngineSceneState<float>& state,
 // paling and fading as it thins.
 void EngineScene::buildExhaust() {
     const float breakLength = 24 * smokeCell_m;
+    const float spacing = smokeCell_m * unitsPerMeter;
     std::vector<SmokeNode> run;
+    std::vector<SmokeNode> samples;
     for (const auto& line : exhaustLines) {
         const auto radius = [&](float age_s, float fade_s) {
             const float left = std::clamp(1 - fade_s / exhaustLife_s, 0.0f, 1.0f);
@@ -2423,6 +2566,7 @@ void EngineScene::buildExhaust() {
         run.clear();
         std::array<float, 3> from = line.nozzle_m;
         bool joined = !line.puffs.empty() && line.puffs.front().age_s < 0.1f;
+        bool atNozzle = joined;
         if (joined) {
             run.push_back({meters(from[0], from[1], from[2]), radius(0, 0), material(line.puffs.front())});
         }
@@ -2430,15 +2574,16 @@ void EngineScene::buildExhaust() {
             const float gap = std::hypot(puff.position_m[0] - from[0], puff.position_m[1] - from[1],
                                          puff.position_m[2] - from[2]);
             if (!joined || gap >= breakLength) {
-                smokeTube(vertices, run, true);
+                exhaustSmokeTube(vertices, run, atNozzle, spacing, samples);
                 run.clear();
+                atNozzle = false;
             }
             run.push_back({meters(puff.position_m[0], puff.position_m[1], puff.position_m[2]), radius(puff.age_s, puff.fade_s),
                            material(puff)});
             from = puff.position_m;
             joined = puff.joinedToOlder;
         }
-        smokeTube(vertices, run, true);
+        exhaustSmokeTube(vertices, run, atNozzle, spacing, samples);
     }
 }
 
