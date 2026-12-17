@@ -325,26 +325,29 @@ slowly; above cranking speed the engine accelerates on its own combustion. The V
 
 [inertia_starter.hpp](src/inertia_starter.hpp) models an Eclipse-type inertia starter, set up with
 `configureInertiaStarter(InertiaStarterParameters<T>{})`. All three factory engines have one (the
-dashboard uses it instead of the electric starter):
+dashboard uses it instead of the electric starter). It is worked by a spring-loaded three-position
+switch, `setInertiaStarterSwitch(InertiaStarterSwitch::wind / neutral / engage)`:
 
-- **Winding**: while `setInertiaStarterWinding(true)` is held, a small motor with a linear torque/speed
-  curve winds a light flywheel up against viscous windage and Coulomb bearing drag. The V12 and V8
-  flywheels reach about 12,700 rpm (35 kJ and 18 kJ) in about ten seconds.
-- **Meshing**: on release, the starter jaw meshes with the crankshaft if the flywheel spins at least
-  `minimumMeshSpeed_rpm`. The flywheel drives the jaw through a reduction gear (`reductionRatio`, 50
-  on the V12, 45 on the V8) and a multi-disc slip clutch.
+- **Winding** (switch held down): a small motor with a linear torque/speed curve winds a light flywheel
+  up against viscous windage and Coulomb bearing drag. The V12 and V8 flywheels reach about 11,600 rpm
+  (30 kJ and 15 kJ), 90 % of that in about 19 s.
+- **Neutral** (switch released): the motor is off, the jaw is out and the flywheel coasts down slowly.
+- **Meshing** (switch held up): the starter jaw meshes with the crankshaft for as long as the switch is
+  held. The flywheel drives the jaw through a reduction gear (`reductionRatio`, 50 on the V12, 45 on the
+  V8) and a multi-disc slip clutch.
 - **Clutch**: the clutch pressure builds up over `engageTime_s`. Then the clutch transmits at most
   `clutchSlipTorque_Nm` at the jaw, with a Stribeck breakaway peak of `clutchBreakawayFactor` at low
   slip. Below that torque it sticks: the jaw torque matches the jaw and crank speeds within one step,
   using the reduced inertia of the flywheel (G^2 J) and everything the crank turns.
-- **One way**: the jaw is thrown out once the firing engine overruns it by `overrunMargin` plus
-  `overrunSpeed_rad_s`, or once the flywheel has run down. Holding the button again throws the jaw out
-  and winds again.
+- **One way**: the jaw teeth are ramped, so the jaw never brakes the crankshaft. Once the firing engine
+  overruns it by `overrunMargin` plus `overrunSpeed_rad_s`, the jaw is kicked back; while the switch is
+  still held up, it slides in again, with the clutch pressure building up anew, when the crank has
+  slowed to the jaw speed.
 - **Block reaction**: the flywheel's change of angular momentum, from both the motor and the clutch,
   reacts on the engine block. The reduction gear housing therefore takes the torque difference.
 
 The V12 and V8 jaws crank at about 200 rpm, fast enough for the magnetos to spark. The two-stroke has a
-scaled-down starter whose jaw turns at up to about 2000 rpm. `getInertiaStarterStatus()` returns the
+scaled-down starter whose jaw turns at up to about 1400 rpm. `getInertiaStarterStatus()` returns the
 phase (idle / winding / meshed), flywheel speed and energy, clutch torque, slip speed and slip power.
 `getPipeConnectionTransferredMass_kg(id)` returns the cumulative mass through a connection
 (useful for mean air/fuel flow), and `getDriveshaftLoadPower_W()` the power absorbed by the load.
@@ -565,9 +568,11 @@ float bowl, with a LOW FUEL lamp below 10 %), an OVERSPEED lamp, throttle/mixtur
 history charts and an oscilloscope of the exhaust pressure that drives the sound. The engine block CRT overlays
 an exaggerated moving outline on its rest pose and gives actual XYZ displacement in millimeters and
 roll/pitch/yaw in degrees. X points along the crankshaft, Y is lateral and Z is up. The engine starts at 10 %
-throttle with the magnetos on. Hold **S** (or the starter button) to wind the inertia starter up, then release
-it to mesh the jaw and crank the engine. The flywheel bar beside the button shows the flywheel speed: amber while
-winding, green while meshed and red while the clutch slips. When the crank speed, averaged over 0.25 s of
+throttle with the magnetos on. The inertia starter has a spring-loaded three-position switch: hold it down (**S**,
+or the mouse on the switch's lower half, WIND) to wind the flywheel up, then hold it up (**D**, or the upper half,
+ENG) to mesh the jaw and crank the engine. Released, it springs back to the middle, where the flywheel is
+disengaged and coasts. The flywheel bar beside the switch shows the flywheel speed: amber while winding or
+coasting, green while meshed and red while the clutch slips. When the crank speed, averaged over 0.25 s of
 simulated time, gets well into the tachometer's red arc (2300 rpm on the V8, 4300 rpm on the V12 and 7600 rpm on
 the two-stroke), the overspeed protection switches every magneto off and lights the OVERSPEED lamp. The lamp stays lit until the engine is
 back below the top of the green arc; the magnetos must then be switched on again by hand. The levers can also be
@@ -611,18 +616,30 @@ shutter weight, into one accumulation image, and is hidden wherever the static s
 pre-pass per sub-frame keeps overlapping parts from counting twice. A full-screen pass then lays the propeller
 over the static scene: the share of a pixel's total shutter weight that the propeller did not cover shows the
 scene behind it. No per-sub-frame images are stored, so the sub-frame count costs propeller draws only. The shutter length (80–115 % of the frame interval) and the sub-frame phase are jittered randomly
-every frame, so the blades do not lock into a "standing propeller" strobe. Press **M** to turn the blur off or on.
+every frame, so the blades do not lock into a "standing propeller" strobe.
 
 By default the mix simulates a rolling shutter, like a phone camera's CMOS sensor read out line by line. Each
 sub-frame's weight is a function of the pixel row: every row sees a tent-shaped exposure window about a third as
 wide as the global shutter's. The window's centre slides over most of the span, from further back in time at the
 top of the image to more recent at the bottom, and each row's weights are normalised to sum to one. The blades
-therefore stay blurred but visibly skew and bend between the top and bottom of the image. Press **R** to switch to
-a global shutter, where every row uses the same wide window over the whole span.
+therefore stay blurred but visibly skew and bend between the top and bottom of the image.
 
-To smooth the ghost copies of the blades, every pixel shifts and stretches its exposure window by a random amount
-in both modes, with a new pattern every frame. In a still screenshot this shows as fine grain; in motion it
-averages into a soft smear.
+To smooth the ghost copies of the blades, every pixel shifts and stretches its exposure window by a random amount,
+with a new pattern every frame. In a still screenshot this shows as fine grain; in motion it averages into a soft
+smear.
+
+The CAMERA button in the dashboard header opens the camera dialog:
+- **MOTION BLUR** sets each row's exposure time, 0–30 ms (OFF at 0 freezes the propeller);
+- **ROLLING SHUTTER** sets the time to read the rows out from top to bottom, 0–50 ms, shown with the scan
+  frequency it makes (GLOBAL at 0: every row is exposed at the same moment). A longer readout bends the blades more;
+- **DEFINITION** sets how crisp the bands are: at 100 % every pixel's exposure window holds still and the bent
+  blades show sharp; toward 0 % the windows wander at random over a wider range and smear the blades into a haze;
+- **DEFAULTS** brings back 4 ms, 10 ms and 50 %.
+
+The header's CAMERA, SMOKE, AVATAR and OBSTACLE buttons each open a floating dialog over the dashboard. Drag a
+dialog by its title bar and close it with its X (or the button again). Drag the sliders, or turn the mouse wheel
+over them; click the lamps, the buttons and the arrows. Several dialogs can be open at once; the one clicked last
+is on top.
 
 The propeller wash comes from a coarse CFD grid around the stand. Its boundaries are open to still ambient air:
 air that leaves the box is gone, and air entering it is fresh and at rest. (A periodic boundary would feed the
@@ -640,14 +657,34 @@ As in a smoke tunnel, a vertical rake of 15 nozzles stands in front of the prope
 puffs a fraction of a CFD cell apart, and the CFD flow carries them through the propeller and past the engine as
 streaklines. Where the air stretches a line, new puffs are filled in between neighbours, so turbulent stretches
 stay connected. A puff that runs into an obstacle or leaves the box breaks its line there. Each unbroken line
-is drawn as one seamless tube, thinner where the air is fast. The lines thicken and fade out over 3 s in still air, and sooner the faster the air carries them: twice as fast at 6 m/s, so the slipstream's smoke fades in well under a second. Drag
-the SMOKE slider on the dashboard, or turn the mouse wheel over it, to move the rake continuously across the
-stand, up to 2.5 propeller radii to either side, just inside the CFD box, where the propeller's pull is weak: from beside the engineer (left in the default view), past the
-propeller hub, to the wing's side. Behind the engine, on the side away from the engineer, a cutaway wing section stands on a
-post: a NACA 4415 profile at 0.1 rad incidence, with red cut faces and its spars showing. Its leading edge is
-0.75 m behind the back of the V8, 1.0 m behind the V12 and 0.25 m behind the two-stroke. The wing is a real obstacle in the
-CFD grid, so the smoke flows over and under it. Press **W** to take it out of the flow and the scene, or put it
-back. Press **L** to switch the smoke lines off or on.
+is drawn as one seamless tube, thinner where the air is fast. The lines thicken and fade out over 3 s in still air, and sooner the faster the air carries them: twice as fast at 6 m/s, so the slipstream's smoke fades in well under a second.
+
+The SMOKE dialog configures the rake:
+- **SMOKE LINES** switches the smoke on or off (also **L** in the 3D view);
+- **POSITION** moves the upright rake continuously across the stand, up to 2.5 propeller radii to either side,
+  just inside the CFD box, where the propeller's pull is weak: from beside the engineer (left in the default
+  view), past the propeller hub, to the obstacle's side;
+- **ROTATE 90 DEG** turns the rake between upright and level. Level, it lies across the stand between two posts
+  and the slider (now **HEIGHT**) moves it from near the deck up to the top of the propeller disc and above;
+- **DIFFUSION** makes the smoke less defined where it leaves the nozzles: up to 2.6 times thicker, fainter, and
+  fading out up to five times sooner.
+
+Behind the engine, on the side away from the engineer, a flow obstacle stands on a post. By default it is a
+cutaway wing section: a NACA 4415 profile at 0.1 rad incidence, with red cut faces and its spars showing. Its
+leading edge is 0.75 m behind the back of the V8, 1.0 m behind the V12 and 0.25 m behind the two-stroke. The
+obstacle is a real obstacle in the CFD grid, so the smoke flows over, under and round it. The OBSTACLE dialog
+configures it:
+- **IN FLOW** takes it out of the flow and the scene, or puts it back (also **W** in the 3D view);
+- **TYPE** cycles through a cambered wing (NACA 4415), a symmetric wing (NACA 0012), a flat plate, a cylinder, a
+  sphere and a cube;
+- **FORE / AFT**, **LEFT / RIGHT** and **UP / DOWN** move it anywhere in the CFD box, at least half a chord from
+  its faces;
+- **YAW**, **PITCH** and **ROLL** turn it about its centre: yaw about the vertical, pitch raising its front (a
+  wing's angle of attack, on top of its incidence) and roll about the flow direction;
+- **RESET POSE** puts it back in its default place and attitude.
+
+Changes are voxelised into the CFD grid on the solver's next step: the old cells turn back to air and the new
+ones solid, without restarting the flow.
 
 An engineer stands on the deck behind the engine. For the V12 she stands behind the propeller in its big
 slipstream, a little off the crankshaft axis. She is pixiv's VRM 1.0 sample avatar
@@ -655,7 +692,10 @@ slipstream, a little off the crankshaft axis. She is pixiv's VRM 1.0 sample avat
 downloaded at configure time to `build/assets/engineer_girl.vrm` and checked by SHA-256. If the file cannot be
 downloaded or loaded, the view falls back to a simple procedural figure. The GLB/VRM loader drives the humanoid
 skeleton on the CPU: an animator blends a procedural idle (breathing, weight shifts, glances, blinks) with a wind brace
-whose strength follows the CFD airflow at her position. From about 5 m/s she leans into the wash. Only in a gale
+whose strength follows the CFD airflow at her position. The AVATAR dialog moves her: **ENGINEER** takes her off
+the stand (out of the scene and the CFD flow) or puts her back, **AVATAR** cycles the models (see below), **FORE /
+AFT** and **LEFT / RIGHT** walk her anywhere on the deck behind the propeller disc, **HEADING** turns
+her, and **DEFAULT SPOT** puts her back. Her body moves through the CFD grid with her. From about 5 m/s she leans into the wash. Only in a gale
 (13–21 m/s) does she raise her right hand to hold her hair. Her left hand then rests on the front of her skirt,
 palm toward her lap, holding it down. VRM spring bones are pushed by the same wind. The avatar's own tags tell what they
 carry: the spring and bone names (`Hair`, `TopsUpperLeg`, `J_Sec_*`, Japanese names too) and the materials skinned to
@@ -688,14 +728,14 @@ SHA-256; add more in the `engine_avatar_downloads` list in `CMakeLists.txt`):
 
 To add your own:
 - put `.vrm` files into the `avatars` folder next to the executable (created on first start, e.g.
-  `build/Release/avatars`; an `avatars` folder in the working directory is scanned too), then click the AVATAR
-  plate on the dashboard or press **A** to cycle through them, the bundled engineer, the downloaded avatars and any
+  `build/Release/avatars`; an `avatars` folder in the working directory is scanned too), then click the
+  arrows of AVATAR in the AVATAR dialog or press **A** / **Shift+A** to cycle through them, the bundled engineer, the downloaded avatars and any
   command-line avatar;
 - start with `CombustionEngineModel --avatar path/to/model.vrm`, or just `CombustionEngineModel model.vrm`
   (`--engine v8|v12|two-stroke` picks the engine to start with);
 - or drop a `.vrm` file onto the 3D view window to swap her while the simulation runs.
 
-The AVATAR plate shows the model's VRM title, or its file name when the title cannot be shown.
+The AVATAR dialog shows the model's VRM title, or its file name when the title cannot be shown.
 A VRM 0.x model is turned to face the engine like a 1.0 model. Its blend shapes, MToon properties and spring
 bones are translated to their 1.0 equivalents. The idle, the wind brace and the skirt scale with her hip height,
 so taller or smaller avatars fit too. If a model cannot be loaded, the error is printed and the current avatar
@@ -707,12 +747,10 @@ model you choose (VRoid Hub and similar sites list each model's terms).
 | --- | --- |
 | F (3D view) | Orbit the engine / the engineer |
 | K (3D view) | Cloth skirt on / off |
-| M (3D view) | Motion blur on / off |
-| R (3D view) | Rolling shutter / global shutter for the motion blur |
-| W (3D view) | Cutaway wing in / out of the airflow |
+| W (3D view) | Flow obstacle in / out of the airflow |
 | L (3D view) | Smoke lines on / off |
 | E / Shift+E | Next / previous engine (V8, V12, two-stroke) |
-| A | Next avatar from the `avatars` folder |
+| A / Shift+A | Next / previous avatar from the `avatars` folder |
 | Up / Down | Open / close the throttle (hold Shift for fine steps) |
 | Page Up / Page Down | Full throttle / idle |
 | Right / Left | Richer / leaner mixture (hold Shift for fine steps) |
@@ -724,7 +762,8 @@ model you choose (VRoid Hub and similar sites list each model's terms).
 | K / Shift+K | Highest audio sample rate up / down (lowered automatically while the sound would stutter) |
 | T | Propeller tip vortex sound on / off |
 | W | Propwash sound on / off |
-| S (hold) | Wind the inertia starter; release to mesh and crank |
+| S (hold) | Inertia starter switch down: wind the flywheel (cranks an electric starter) |
+| D (hold) | Inertia starter switch up: mesh the jaw and crank (cranks an electric starter) |
 | M | Toggle all magnetos |
 | 1-9 | Toggle a single magneto |
 | C | Engage / disengage the clutch |

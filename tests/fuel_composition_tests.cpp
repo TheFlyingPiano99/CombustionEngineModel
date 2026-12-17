@@ -2006,13 +2006,8 @@ void cfdOpenBoundariesDrawInStillAir() {
 // switched out of the flow, its cells are air again.
 void cfdWingSwitchesInAndOutOfTheSlipstream() {
     CFD_simulation airflow(smallTestStandAirflow(30000));
-    const auto wing = test_stand::wing(EngineSceneModel::v8, 2.1f);
-    const float span_m = 0.5f * (wing.spanY_m[0] + wing.spanY_m[1]);
-    const float c = std::cos(wing.incidence_rad), s = std::sin(wing.incidence_rad);
-    const auto chordPoint = [&](float x, float above_m) {
-        return std::array<float, 3>{wing.leadingEdgeX_m - c * x * wing.chord_m - s * above_m, span_m,
-                                    wing.z_m - s * x * wing.chord_m + c * above_m};
-    };
+    const auto wing = test_stand::flowObstacle(EngineSceneModel::v8, 2.1f);
+    const auto chordPoint = [&](float x, float above_m) { return wing.wingPoint(x, above_m / wing.chord_m, 0.5f); };
     const auto solidAt = [&](const std::array<float, 3>& p) {
         const auto field = airflow.getField();
         int cell[3];
@@ -2051,6 +2046,32 @@ void cfdWingSwitchesInAndOutOfTheSlipstream() {
     airflow.setSwitchableObstaclesEnabled(true);
     run(1);
     require(solidAt(chordPoint(0.3f, 0)), "The wing must return to the airflow when switched back in");
+}
+
+// Replacing an obstacle group (moving the flow obstacle from its dialog) turns its old cells back to air and
+// voxelises it at its new place.
+void cfdObstacleGroupMovesTheFlowObstacle() {
+    CFD_simulation airflow(smallTestStandAirflow(30000));
+    const auto solidAt = [&](const std::array<float, 3>& p) {
+        const auto field = airflow.getField();
+        int cell[3];
+        const int n[3] = {field->nx, field->ny, field->nz};
+        for (int axis = 0; axis < 3; ++axis) {
+            cell[axis] = std::clamp(int((p[axis] - field->origin_m[axis]) / field->cell_m), 0, n[axis] - 1);
+        }
+        return field->solid[std::size_t(cell[0] + field->nx * (cell[1] + field->ny * cell[2]))] != 0;
+    };
+    const auto before = test_stand::flowObstacle(EngineSceneModel::v8, 2.1f);
+    test_stand::FlowObstaclePose pose;
+    pose.offset_m = {0, 0, 0.5f};
+    const auto after = test_stand::flowObstacle(EngineSceneModel::v8, 2.1f, pose);
+    const auto oldSpot = before.wingPoint(0.3f, 0, 0.5f);
+    const auto newSpot = after.wingPoint(0.3f, 0, 0.5f);
+    airflow.step(uniformDiscLoads(0.02, 0), 0.02f);
+    require(solidAt(oldSpot) && !solidAt(newSpot), "The flow obstacle must start at its default place");
+    airflow.setObstacleGroup(test_stand::flowObstacleGroup, {after.airflowObstacle()});
+    airflow.step(uniformDiscLoads(0.04, 0), 0.02f);
+    require(!solidAt(oldSpot) && solidAt(newSpot), "A moved obstacle group must leave air behind and fill its new place");
 }
 
 void bladeElementPropellerCouplesWithCFD() {
@@ -2524,14 +2545,23 @@ void inertiaStarterWindsUpAndCranks() {
             probe();
         }
     };
-    engine.setInertiaStarterWinding(true);
+    engine.setInertiaStarterSwitch(InertiaStarterSwitch::wind);
     run(0.5, [] {});
     const auto wound = engine.getInertiaStarterStatus().value();
     require(wound.phase == InertiaStarterPhase::winding && wound.flywheelSpeed_rpm > 8000,
-            "Holding the starter must wind the flywheel up");
+            "Holding the switch down must wind the flywheel up");
     require(std::abs(engine.getCranckshaftRPM()) < 5, "Winding must not turn the crankshaft");
 
-    engine.setInertiaStarterWinding(false);
+    // Released, the switch springs to neutral: the flywheel coasts and the crankshaft stays still.
+    engine.setInertiaStarterSwitch(InertiaStarterSwitch::neutral);
+    run(0.05, [] {});
+    const auto coasting = engine.getInertiaStarterStatus().value();
+    require(coasting.phase == InertiaStarterPhase::idle && coasting.flywheelSpeed_rpm > 0.95 * wound.flywheelSpeed_rpm
+                && coasting.flywheelSpeed_rpm < wound.flywheelSpeed_rpm && coasting.clutchTorque_Nm == 0,
+            "In neutral the flywheel must coast freely, disengaged");
+    require(std::abs(engine.getCranckshaftRPM()) < 5, "A coasting flywheel must not turn the crankshaft");
+
+    engine.setInertiaStarterSwitch(InertiaStarterSwitch::engage);
     const double capacity_Nm = parameters.clutchSlipTorque_Nm * parameters.clutchBreakawayFactor;
     double peakTorque_Nm = 0, peak_rpm = 0;
     bool slipped = false;
@@ -2542,17 +2572,21 @@ void inertiaStarterWindsUpAndCranks() {
         peak_rpm = std::max(peak_rpm, engine.getCranckshaftRPM());
     });
     const auto cranking = engine.getInertiaStarterStatus().value();
-    require(cranking.phase == InertiaStarterPhase::meshed, "Releasing a wound starter must mesh the jaw");
+    require(cranking.phase == InertiaStarterPhase::meshed, "Holding the switch up must keep the jaw meshed");
     require(slipped && peakTorque_Nm <= capacity_Nm * (1 + 1e-9), "The slip clutch must limit the cranking torque");
     require(cranking.flywheelEnergy_J < wound.flywheelEnergy_J, "Cranking must draw on the flywheel's energy");
     require(peak_rpm > 50 && peak_rpm < wound.flywheelSpeed_rpm / parameters.reductionRatio * 1.3,
             "The jaw must crank the engine at about the flywheel speed over the reduction ratio");
 
-    // A firing engine overruns the jaw, which is thrown out.
+    // A firing engine overruns the ramped jaw, which never brakes it; neutral then throws the jaw out.
     engine.getCrankshaft()->setSpeed_rad_s(1000 * std::numbers::pi / 30);
+    run(0.01, [&] {
+        require(engine.getInertiaStarterStatus()->clutchTorque_Nm == 0, "An overrunning engine must not be braked");
+    });
+    engine.setInertiaStarterSwitch(InertiaStarterSwitch::neutral);
     engine.evolveState(1e-5);
     require(engine.getInertiaStarterStatus()->phase == InertiaStarterPhase::idle,
-            "An overrunning engine must throw the starter jaw out");
+            "Releasing the switch must throw the starter jaw out");
 }
 
 void oilAndCoolantCarryTheFrictionHeat() {
@@ -2623,7 +2657,7 @@ int main() {
         v8AircraftEngineFiresInOrder, engineWorkThreadRunsInRealTimeAndStopsSafely,
         throttleAndMixtureControlTheV8Intake, injectedLiquidFuelJoinsTheCharge, starterCranksOnlyAtCrankingSpeed, inertiaStarterWindsUpAndCranks,
         oilAndCoolantCarryTheFrictionHeat,
-        cfdActuatorDiscDrivesMomentumTheorySlipstream, cfdOpenBoundariesDrawInStillAir, cfdWingSwitchesInAndOutOfTheSlipstream, bladeElementPropellerCouplesWithCFD, propellerThrustPullsTheEngineBlockForward, cfdThreadFollowsTheEngineTime,
+        cfdActuatorDiscDrivesMomentumTheorySlipstream, cfdOpenBoundariesDrawInStillAir, cfdWingSwitchesInAndOutOfTheSlipstream, cfdObstacleGroupMovesTheFlowObstacle, bladeElementPropellerCouplesWithCFD, propellerThrustPullsTheEngineBlockForward, cfdThreadFollowsTheEngineTime,
         engineerSkirtAndHairBlowInTheSlipstream, characterRestPoseSkinsToTheBindPose,
         avatarOwnSkirtIsBlownGentlyByTheWind, airflowSampleOnABodyReadsTheAirAroundIt,
         characterIdlesOnTheGroundAndBracesInTheWind, characterOwnClothIsBlownGentlyByTheWind, characterGarmentsRuffleWithoutClipping,

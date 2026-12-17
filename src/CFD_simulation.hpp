@@ -182,22 +182,36 @@ public:
     };
 
     struct Obstacle {
-        enum class Shape { box, capsule, wing };
+        enum class Shape { box, capsule, wing, orientedBox };
         Shape shape = Shape::box;
         Vec3 a{};                     // box: centre; capsule: one end of the axis; wing: leading edge at one end
         Vec3 b{};                     // box: half extents; capsule: other end; wing: leading edge at the other end
         float radius_m = 0;           // capsule
         bool partOfEngineBlock = false;
-        // Wing: the chord lies in the X-Z plane, the leading edge facing +X into the flow; a positive incidence
-        // raises the leading edge.
+        // Wing: the chord lies in the plane of forward and the up direction (forward x span), the leading edge
+        // facing forward into the flow; a positive incidence raises the leading edge.
         float chord_m = 0;
         float incidence_rad = 0;
         Airfoil airfoil{};
         // Switched in and out of the flow together while the solver runs.
         bool switchable = false;
+        // Obstacles of a nonzero group are replaced together while the solver runs (see setObstacleGroup).
+        int group = 0;
+        // Wing: the direction the leading edge faces (square to the span). Oriented box: its local x and y axes
+        // (unit, square to each other); a is its centre and b its half extents along them.
+        Vec3 forward{1, 0, 0};
+        Vec3 side{0, 1, 0};
 
-        // A wing grows by margin_m all round, so a section thinner than a cell still blocks the flow.
+        // Wings and oriented boxes grow by margin_m all round, so a part thinner than a cell still blocks the flow.
         bool contains(const Vec3& p, float margin_m = 0) const {
+            if (shape == Shape::orientedBox) {
+                const Vec3 r{p[0] - a[0], p[1] - a[1], p[2] - a[2]};
+                const Vec3 up{forward[1] * side[2] - forward[2] * side[1], forward[2] * side[0] - forward[0] * side[2],
+                              forward[0] * side[1] - forward[1] * side[0]};
+                const auto along = [&](const Vec3& axis) { return r[0] * axis[0] + r[1] * axis[1] + r[2] * axis[2]; };
+                return std::abs(along(forward)) <= b[0] + margin_m && std::abs(along(side)) <= b[1] + margin_m
+                       && std::abs(along(up)) <= b[2] + margin_m;
+            }
             if (shape == Shape::wing) {
                 const Vec3 axis{b[0] - a[0], b[1] - a[1], b[2] - a[2]};
                 const float length = std::sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
@@ -210,7 +224,12 @@ public:
                     return false;
                 }
                 const float t = std::clamp(along / length, 0.0f, 1.0f);
-                const float rx = p[0] - (a[0] + t * axis[0]), rz = p[2] - (a[2] + t * axis[2]);
+                const Vec3 r{p[0] - (a[0] + t * axis[0]), p[1] - (a[1] + t * axis[1]), p[2] - (a[2] + t * axis[2])};
+                const Vec3 span{axis[0] / length, axis[1] / length, axis[2] / length};
+                const Vec3 up{forward[1] * span[2] - forward[2] * span[1], forward[2] * span[0] - forward[0] * span[2],
+                              forward[0] * span[1] - forward[1] * span[0]};
+                const float rx = r[0] * forward[0] + r[1] * forward[1] + r[2] * forward[2];
+                const float rz = r[0] * up[0] + r[1] * up[1] + r[2] * up[2];
                 const float c = std::cos(incidence_rad), s = std::sin(incidence_rad);
                 const float x = (-c * rx - s * rz) / chord_m;   // toward the trailing edge
                 const float y = (-s * rx + c * rz) / chord_m;   // toward the upper surface
@@ -324,6 +343,25 @@ public:
     void setSwitchableObstaclesEnabled(bool enabled) { switchableRequested = enabled; }
     bool areSwitchableObstaclesEnabled() const { return switchableRequested; }
 
+    // Thread-safe; before its next step the solver replaces every obstacle of the (nonzero) group with these and
+    // voxelises the domain again. The air in the cells a moved obstacle now fills stops; the cells it left open
+    // start from rest.
+    void setObstacleGroup(int group, std::vector<Obstacle> obstacles) {
+        if (group == 0) {
+            throw std::invalid_argument("Group 0 holds the fixed obstacles");
+        }
+        for (auto& obstacle : obstacles) {
+            obstacle.group = group;
+        }
+        const std::scoped_lock lock(obstacleMutex);
+        std::erase_if(pendingGroups, [&](const auto& pending) { return pending.first == group; });
+        pendingGroups.emplace_back(group, std::move(obstacles));
+        groupsPending = true;
+    }
+
+    // Unique to this solver among all made in the process, unlike its address.
+    std::uint64_t getInstanceId() const { return instanceId; }
+
     // Thread-safe; the forces stay applied until replaced.
     void setBodyForces(std::vector<BodyForce> forces) {
         const std::scoped_lock lock(bodyMutex);
@@ -402,7 +440,7 @@ private:
 
     void voxelise() {
         solid.assign(std::size_t(nx) * ny * nz, 0);
-        for (int k = 0; k < nz; ++k) {
+        forSlices(0, nz, [&](int k) {
             for (int j = 0; j < ny; ++j) {
                 for (int i = 0; i < nx; ++i) {
                     const Vec3 centre = cellCentre(i, j, k);
@@ -410,15 +448,16 @@ private:
                         if (obstacle.switchable && !switchableApplied) {
                             continue;
                         }
-                        const float margin = obstacle.shape == Obstacle::Shape::wing ? 0.5f * dx : 0.0f;
-                        if (obstacle.contains(centre, margin)) {
+                        const bool thin = obstacle.shape == Obstacle::Shape::wing
+                                          || obstacle.shape == Obstacle::Shape::orientedBox;
+                        if (obstacle.contains(centre, thin ? 0.5f * dx : 0.0f)) {
                             auto& flag = solid[cell(i, j, k)];
                             flag = std::max<std::uint8_t>(flag, obstacle.partOfEngineBlock ? 2 : 1);
                         }
                     }
                 }
             }
-        }
+        });
     }
 
     // Trilinear sample of a staggered component on its lattice of sx * sy * sz nodes, in node coordinates.
@@ -899,9 +938,26 @@ private:
     }
 
     void advance(const PropellerAirflowCoupling::DiscLoads& loads, float dt, double flowTime_s) {
+        bool revoxelise = false;
         if (const bool requested = switchableRequested; requested != switchableApplied) {
             // The walls enforced below stop the air in the cells the wing now fills.
             switchableApplied = requested;
+            revoxelise = true;
+        }
+        if (groupsPending) {
+            std::vector<std::pair<int, std::vector<Obstacle>>> groups;
+            {
+                const std::scoped_lock lock(obstacleMutex);
+                groups = std::exchange(pendingGroups, {});
+                groupsPending = false;
+            }
+            for (auto& [group, obstacles] : groups) {
+                std::erase_if(s.obstacles, [group](const Obstacle& obstacle) { return obstacle.group == group; });
+                s.obstacles.insert(s.obstacles.end(), obstacles.begin(), obstacles.end());
+            }
+            revoxelise = true;
+        }
+        if (revoxelise) {
             voxelise();
         }
         prepareDisc(loads);
@@ -994,6 +1050,13 @@ private:
     std::atomic<bool> stopRequested{false};
     std::atomic<bool> switchableRequested{true};
     bool switchableApplied = true;
+    std::atomic<bool> groupsPending{false};
+    std::vector<std::pair<int, std::vector<Obstacle>>> pendingGroups;
+    mutable std::mutex obstacleMutex;
+    const std::uint64_t instanceId = [] {
+        static std::atomic<std::uint64_t> made{0};
+        return ++made;
+    }();
     std::thread worker;
     std::vector<int> lanes;           // one element per parallel task of forSlices
 

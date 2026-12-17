@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <initializer_list>
 #include <stdexcept>
 #include <string>
@@ -175,6 +176,33 @@ namespace {
         DrawCircleV(tip, 4.5f, {226, 226, 216, 255});
         DrawCircleV(add(tip, {-1.5f, -1.5f}), 1.5f, WHITE);
     }
+
+    /*
+        Spring-loaded three-position bat-handle switch of the inertia starter, in a red guard plate engraved ENG
+        (up) and WIND (down): +1 held up, -1 held down, 0 the neutral middle (the handle points at the viewer).
+    */
+    void drawStarterSwitch(Vector2 base, int position) {
+        DrawRectangleRounded({base.x - 10, base.y - 19, 22, 40}, 0.4f, 6, Fade(BLACK, 0.4f));
+        DrawRectangleRounded({base.x - 11, base.y - 20, 22, 40}, 0.4f, 6, {120, 30, 22, 255});
+        drawEngraved("ENG", base.x - 14, base.y - 19, 10, cream, Align::right);
+        drawEngraved("WIND", base.x - 14, base.y + 9, 10, cream, Align::right);
+        DrawCircleV(add(base, {1, 2}), 8, Fade(BLACK, 0.5f));
+        DrawPoly(base, 6, 8, 0, {150, 148, 136, 255});
+        DrawCircleV(base, 5, {84, 82, 74, 255});
+        if (position == 0) {
+            DrawCircleV(add(base, {2, 2}), 5, Fade(BLACK, 0.45f));
+            DrawCircleV(base, 5, {226, 226, 216, 255});
+            DrawCircleV(add(base, {-1.5f, -1.5f}), 1.8f, WHITE);
+            return;
+        }
+        const Vector2 tip{base.x, base.y + (position > 0 ? -15.0f : 15.0f)};
+        DrawLineEx(add(base, {2, 2}), add(tip, {2, 2}), 5, Fade(BLACK, 0.45f));
+        DrawLineEx(base, tip, 5, {200, 200, 190, 255});
+        DrawCircleV(tip, 4.5f, {226, 226, 216, 255});
+        DrawCircleV(add(tip, {-1.5f, -1.5f}), 1.5f, WHITE);
+    }
+
+    Rectangle starterSwitchHitArea(Vector2 base) { return {base.x - 14, base.y - 22, 28, 44}; }
 
     // Red push button inside a brass guard ring; sinks while pressed.
     void drawStarterButton(Vector2 center, bool pressed) {
@@ -607,16 +635,13 @@ namespace {
         Rectangle nameplate;                   // engine name plate with the engine selector arrows
         Rectangle previousEngineButton;
         Rectangle nextEngineButton;
-        Rectangle avatarPlate;                 // second header row: engineer avatar selector
-        Rectangle nextAvatarButton;
-        Rectangle audioBufferPlate;            // audio buffer size selector after the avatar plate
+        std::array<Rectangle, 4> dialogButtons;   // second header row: camera, smoke, avatar and obstacle dialogs
+        Rectangle audioBufferPlate;            // audio buffer size selector after the dialog buttons
         Rectangle audioBufferUpButton;
         Rectangle audioBufferDownButton;
         Rectangle audioRatePlate;              // audio sample rate selector
         Rectangle audioRateUpButton;
         Rectangle audioRateDownButton;
-        Rectangle smokePlate;                  // smoke rake position slider
-        Rectangle smokeSlot;
         Rectangle pitchPlate;                  // propeller pitch: blade angle scale and the coarse / fine arrows
         Rectangle pitchScale;
         Rectangle pitchCoarseButton;
@@ -657,9 +682,9 @@ namespace {
                 {switchLeft + layout.magnetoSwitchWidth * (float(magneto) + 0.5f), switches.y + 44});
         }
         const float bottomRow = switches.y + switches.height - 24;
-        layout.starterButton = {switches.x + 34, bottomRow};
-        layout.clutchLamp = {switches.x + 180, bottomRow};
-        layout.pauseLamp = {switches.x + 290, bottomRow};
+        layout.starterButton = {switches.x + 52, bottomRow};
+        layout.clutchLamp = {switches.x + 206, bottomRow};
+        layout.pauseLamp = {switches.x + 300, bottomRow};
 
         // Bottom right corner of the tachometer plate, clear of the round dial
         const Rectangle& tach = layout.tachPlate;
@@ -681,9 +706,13 @@ namespace {
         layout.nextEngineButton = {layout.nameplate.x + layout.nameplate.width - 34, plateMiddle - 8, 18, 16};
         const float rowY = layout.nameplate.y + rowHeight + 4;
         const float rowMiddle = rowY + rowHeight / 2;
-        layout.avatarPlate = {layout.nameplate.x, rowY, 250, rowHeight};
-        layout.nextAvatarButton = {layout.avatarPlate.x + layout.avatarPlate.width - 26, rowMiddle - 8, 18, 16};
-        layout.audioBufferPlate = {layout.avatarPlate.x + layout.avatarPlate.width + 12, rowY, 160, rowHeight};
+        constexpr float dialogButtonWidth = 80;
+        for (std::size_t button = 0; button < layout.dialogButtons.size(); ++button) {
+            layout.dialogButtons[button] = {layout.nameplate.x + float(button) * (dialogButtonWidth + 6), rowY + 2,
+                                            dialogButtonWidth, rowHeight - 4};
+        }
+        const Rectangle& lastButton = layout.dialogButtons.back();
+        layout.audioBufferPlate = {lastButton.x + lastButton.width + 12, rowY, 160, rowHeight};
         const float bufferButtonX = layout.audioBufferPlate.x + layout.audioBufferPlate.width - 28;
         layout.audioBufferUpButton = {bufferButtonX, rowMiddle - 12, 22, 11};
         layout.audioBufferDownButton = {bufferButtonX, rowMiddle + 1, 22, 11};
@@ -691,9 +720,7 @@ namespace {
         const float rateButtonX = layout.audioRatePlate.x + layout.audioRatePlate.width - 28;
         layout.audioRateUpButton = {rateButtonX, rowMiddle - 12, 22, 11};
         layout.audioRateDownButton = {rateButtonX, rowMiddle + 1, 22, 11};
-        layout.smokePlate = {layout.audioRatePlate.x + layout.audioRatePlate.width + 12, rowY, 260, rowHeight};
-        layout.smokeSlot = {layout.smokePlate.x + 64, rowMiddle - 2, layout.smokePlate.width - 64 - 20, 4};
-        layout.pitchPlate = {layout.smokePlate.x + layout.smokePlate.width + 12, rowY, 240, rowHeight};
+        layout.pitchPlate = {layout.audioRatePlate.x + layout.audioRatePlate.width + 12, rowY, 240, rowHeight};
         layout.pitchScale = {layout.pitchPlate.x + 64, rowMiddle - 2, 60, 4};
         const float pitchButtonX = layout.pitchPlate.x + layout.pitchPlate.width - 28;
         layout.pitchCoarseButton = {pitchButtonX, rowMiddle - 12, 22, 11};
@@ -803,7 +830,8 @@ namespace {
         the jaw cranks the engine, red while the slip clutch slips) and in thousands of rpm.
     */
     void drawInertiaStarter(Vector2 button, const InertiaStarterReading& starter) {
-        const char* state = starter.meshed ? "STARTER  MESHED" : starter.winding ? "STARTER  WINDING" : "STARTER";
+        const char* state = starter.meshed ? "STARTER  MESHED" : starter.winding ? "STARTER  WINDING"
+                          : starter.flywheelRPM > 50 ? "STARTER  COASTING" : "STARTER";
         drawEngraved(state, button.x + 26, button.y - 14, 10, cream);
         const Rectangle bar{button.x + 26, button.y + 1, 68, 7};
         DrawRectangleRec({bar.x - 1, bar.y - 1, bar.width + 2, bar.height + 2}, brassDark);
@@ -859,6 +887,212 @@ bool GUI::isOpen() const {
     return !WindowShouldClose();
 }
 
+namespace {
+    // ---- Floating configuration dialogs of the 3D view ----
+
+    constexpr float dialogWidth = 340;
+    constexpr float dialogTitleHeight = 24;
+    constexpr float dialogRowHeight = 28;
+    constexpr float dialogSliderLeft = 122;            // from the dialog's left edge
+    constexpr float dialogValueWidth = 86;             // right of the slider slot
+
+    constexpr std::array<const char*, 4> dialogTitles{"CAMERA", "SMOKE RAKE", "ENGINEER", "FLOW OBSTACLE"};
+
+    struct DialogControl {
+        enum class Kind { slider, toggle, button, cycle };
+        Kind kind;
+        const char* label;
+        std::string text;                              // value, lamp state, button caption or the cycled choice
+        float value = 0;                               // the slider's; a toggle is on when not 0
+        float minimum = 0;
+        float maximum = 1;
+        // A slider's new value, a cycle's step (+1 / -1); toggles and buttons ignore it.
+        std::function<void(view_settings::Settings&, EngineControlInput&, float)> set;
+    };
+
+    using DialogKind = DialogControl::Kind;
+    using view_settings::Settings;
+
+    float wrapAngle_deg(float angle_deg) {
+        return angle_deg - 360.0f * std::round(angle_deg / 360.0f);
+    }
+
+    DialogControl angleSlider(const char* label, float angle_rad, float limit_deg) {
+        const float angle_deg = wrapAngle_deg(angle_rad * RAD2DEG);
+        return {DialogKind::slider, label, format("%+.0f DEG", wholeForDisplay(angle_deg)), angle_deg, -limit_deg,
+                limit_deg, {}};
+    }
+
+    DialogControl lengthSlider(const char* label, float value_m, const std::array<float, 2>& range) {
+        return {DialogKind::slider, label, format("%+.2f M", value_m), value_m, range[0], range[1], {}};
+    }
+
+    std::vector<DialogControl> dialogControls(std::size_t dialog, const Settings& settings,
+                                              const view_settings::Ranges& ranges, const std::string& avatarName) {
+        std::vector<DialogControl> controls;
+        const auto toggle = [&](const char* label, bool on, auto set) {
+            controls.push_back({DialogKind::toggle, label, on ? "ON" : "OFF", on ? 1.0f : 0.0f, 0, 1,
+                                [set](Settings& s, EngineControlInput&, float) { set(s); }});
+        };
+        const auto button = [&](const char* label, std::string caption, auto set) {
+            controls.push_back({DialogKind::button, label, std::move(caption), 0, 0, 1,
+                                [set](Settings& s, EngineControlInput&, float) { set(s); }});
+        };
+        const auto slider = [&](DialogControl control, auto set) {
+            control.set = [set](Settings& s, EngineControlInput&, float value) { set(s, value); };
+            controls.push_back(std::move(control));
+        };
+        switch (dialog) {
+        case 0: {
+            const auto& camera = settings.camera;
+            const float exposure_ms = camera.exposure_s * 1000;
+            slider({DialogKind::slider, "MOTION BLUR", exposure_ms < 0.05f ? "OFF" : format("%.1f MS", exposure_ms),
+                    exposure_ms, 0, view_settings::maxExposure_s * 1000, {}},
+                   [](Settings& s, float value) { s.camera.exposure_s = value < 0.05f ? 0.0f : value / 1000; });
+            // The readout time and the scan frequency it makes
+            const float readout_ms = camera.readout_s * 1000;
+            slider({DialogKind::slider, "ROLLING SHUTTER",
+                    readout_ms < 0.05f ? "GLOBAL" : format("%.0f HZ %.0f MS", 1000 / readout_ms, readout_ms),
+                    readout_ms, 0, view_settings::maxReadout_s * 1000, {}},
+                   [](Settings& s, float value) { s.camera.readout_s = value < 0.05f ? 0.0f : value / 1000; });
+            slider({DialogKind::slider, "DEFINITION", format("%.0f %%", camera.definition * 100),
+                    camera.definition * 100, 0, 100, {}},
+                   [](Settings& s, float value) { s.camera.definition = value / 100; });
+            button("", "DEFAULTS", [](Settings& s) { s.camera = {}; });
+            break;
+        }
+        case 1: {
+            const auto& smoke = settings.smoke;
+            toggle("SMOKE LINES", smoke.enabled, [](Settings& s) { s.smoke.enabled = !s.smoke.enabled; });
+            const float percent = std::abs(smoke.position) * 100;
+            const char* direction = smoke.horizontal ? (smoke.position < 0 ? "DOWN" : "UP")
+                                                     : (smoke.position < 0 ? "LEFT" : "RIGHT");
+            slider({DialogKind::slider, smoke.horizontal ? "HEIGHT" : "POSITION",
+                    percent < 0.5f ? "MIDDLE" : format("%s %.0f %%", direction, percent), smoke.position, -1, 1, {}},
+                   [](Settings& s, float value) { s.smoke.position = value; });
+            button("RAKE", format("ROTATE 90 DEG  (%s)", smoke.horizontal ? "LEVEL" : "UPRIGHT"),
+                   [](Settings& s) { s.smoke.horizontal = !s.smoke.horizontal; });
+            slider({DialogKind::slider, "DIFFUSION", format("%.0f %%", smoke.diffusion * 100), smoke.diffusion * 100,
+                    0, 100, {}},
+                   [](Settings& s, float value) { s.smoke.diffusion = value / 100; });
+            break;
+        }
+        case 2: {
+            const auto& engineer = settings.engineer;
+            toggle("ENGINEER", engineer.enabled, [](Settings& s) { s.engineer.enabled = !s.engineer.enabled; });
+            controls.push_back({DialogKind::cycle, "AVATAR", avatarName.empty() ? "PROCEDURAL" : avatarName, 0, 0, 1,
+                                [](Settings&, EngineControlInput& input, float step) {
+                                    input.avatarChange += step < 0 ? -1 : 1;
+                                }});
+            slider(lengthSlider("FORE / AFT", engineer.feet_m[0], ranges.engineerArea_m[0]),
+                   [](Settings& s, float value) { s.engineer.feet_m[0] = value; });
+            slider(lengthSlider("LEFT / RIGHT", engineer.feet_m[1], ranges.engineerArea_m[1]),
+                   [](Settings& s, float value) { s.engineer.feet_m[1] = value; });
+            slider(angleSlider("HEADING", engineer.heading_rad, 180),
+                   [](Settings& s, float value) { s.engineer.heading_rad = value * DEG2RAD; });
+            button("", "DEFAULT SPOT", [feet = ranges.engineerDefaultFeet_m,
+                                        heading = ranges.engineerDefaultHeading_rad](Settings& s) {
+                s.engineer.feet_m = feet;
+                s.engineer.heading_rad = heading;
+            });
+            break;
+        }
+        default: {
+            const auto& obstacle = settings.obstacle;
+            toggle("IN FLOW", obstacle.enabled, [](Settings& s) { s.obstacle.enabled = !s.obstacle.enabled; });
+            const int typeCount = std::max(1, int(ranges.obstacleNames.size()));
+            const int type = ((obstacle.type % typeCount) + typeCount) % typeCount;
+            controls.push_back({DialogKind::cycle, "TYPE",
+                                std::size_t(type) < ranges.obstacleNames.size() ? ranges.obstacleNames[type] : "-", 0,
+                                0, 1, [typeCount](Settings& s, EngineControlInput&, float step) {
+                                    s.obstacle.type = ((s.obstacle.type + (step < 0 ? -1 : 1)) % typeCount + typeCount)
+                                                      % typeCount;
+                                }});
+            constexpr std::array<const char*, 3> axes{"FORE / AFT", "LEFT / RIGHT", "UP / DOWN"};
+            for (std::size_t axis = 0; axis < axes.size(); ++axis) {
+                slider(lengthSlider(axes[axis], obstacle.offset_m[axis], ranges.obstacleOffset_m[axis]),
+                       [axis](Settings& s, float value) { s.obstacle.offset_m[axis] = value; });
+            }
+            slider(angleSlider("YAW", obstacle.yaw_rad, 180),
+                   [](Settings& s, float value) { s.obstacle.yaw_rad = value * DEG2RAD; });
+            slider(angleSlider("PITCH", obstacle.pitch_rad, 90),
+                   [](Settings& s, float value) { s.obstacle.pitch_rad = value * DEG2RAD; });
+            slider(angleSlider("ROLL", obstacle.roll_rad, 180),
+                   [](Settings& s, float value) { s.obstacle.roll_rad = value * DEG2RAD; });
+            button("", "RESET POSE", [](Settings& s) {
+                s.obstacle.offset_m = {};
+                s.obstacle.yaw_rad = s.obstacle.pitch_rad = s.obstacle.roll_rad = 0;
+            });
+            break;
+        }
+        }
+        return controls;
+    }
+
+    Rectangle dialogArea(float x, float y, std::size_t controlCount) {
+        return {x, y, dialogWidth, dialogTitleHeight + 6 + float(controlCount) * dialogRowHeight + 10};
+    }
+
+    Rectangle dialogCloseBox(const Rectangle& dialog) {
+        return {dialog.x + dialog.width - 34, dialog.y + 5, 16, 15};
+    }
+
+    Rectangle dialogRow(const Rectangle& dialog, std::size_t control) {
+        return {dialog.x, dialog.y + dialogTitleHeight + 6 + float(control) * dialogRowHeight, dialog.width,
+                dialogRowHeight};
+    }
+
+    Rectangle dialogSliderSlot(const Rectangle& row) {
+        return {row.x + dialogSliderLeft, row.y + row.height / 2 - 2,
+                row.width - dialogSliderLeft - dialogValueWidth - 14, 4};
+    }
+
+    // Where a control answers the mouse: the slider's slot, the lamp with its state, the button, or the whole
+    // choice of a cycle (its left half steps back, its right half forward).
+    Rectangle dialogHitArea(const Rectangle& row, const DialogControl& control) {
+        if (control.kind == DialogKind::slider) {
+            const Rectangle slot = dialogSliderSlot(row);
+            return {slot.x - 8, row.y, slot.width + 16, row.height};
+        }
+        const float left = control.label[0] == 0 ? row.x + 16 : row.x + dialogSliderLeft - 6;
+        return {left, row.y + 4, row.x + row.width - 16 - left, row.height - 8};
+    }
+
+    float sliderValue(const Rectangle& row, const DialogControl& control, float mouseX) {
+        const Rectangle slot = dialogSliderSlot(row);
+        const float fraction = std::clamp((mouseX - slot.x) / slot.width, 0.0f, 1.0f);
+        return control.minimum + fraction * (control.maximum - control.minimum);
+    }
+
+    void drawTextFitted10(const std::string& text, float x, float y, float maximumWidth, Color color, Align align) {
+        std::string fitted = text;
+        if (textWidth(fitted.c_str(), 10) > maximumWidth) {
+            while (fitted.size() > 1 && textWidth((fitted + "~").c_str(), 10) > maximumWidth) {
+                fitted.pop_back();
+            }
+            fitted += '~';
+        }
+        drawText(fitted.c_str(), x, y, 10, color, align);
+    }
+
+    // Raised brass push button with a stamped caption; lit (amber caption) while its dialog is open.
+    void drawDialogButton(Rectangle area, const char* caption, bool lit, bool pressed) {
+        DrawRectangleRec({area.x + 2, area.y + 3, area.width, area.height}, Fade(BLACK, 0.45f));
+        const Rectangle face{area.x, area.y + (pressed ? 1.0f : 0.0f), area.width, area.height};
+        DrawRectangleRec(face, pressed ? brassDark : brass);
+        DrawRectangleRec({face.x, face.y, face.width, 2}, pressed ? brassDark : brassLight);
+        DrawRectangleRec({face.x, face.y + face.height - 2, face.width, 2}, brassDark);
+        DrawRectangleLinesEx(face, 1, brassDark);
+        const float textY = face.y + face.height / 2 - 5;
+        if (lit) {
+            DrawRectangleRec({face.x + 4, face.y + 4, face.width - 8, face.height - 8}, {18, 18, 16, 255});
+            drawText(caption, face.x + face.width / 2, textY, 10, lampAmber, Align::center);
+        } else {
+            drawStamped(caption, face.x + face.width / 2, textY, 10, Align::center);
+        }
+    }
+}
+
 EngineControlInput GUI::readInput(std::size_t magnetoCount) {
     EngineControlInput input;
     const float frameTime_s = std::min(GetFrameTime(), 0.1f);
@@ -912,7 +1146,7 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
     if (IsKeyPressed(KEY_K)) {
         input.audioSampleRateChange += fine ? -1 : 1;
     }
-    input.starterHeld = IsKeyDown(KEY_S);
+    input.starterSwitch = IsKeyDown(KEY_D) ? 1 : IsKeyDown(KEY_S) ? -1 : 0;
     for (std::size_t magneto = 0; magneto < std::min<std::size_t>(magnetoCount, 9); ++magneto) {
         if (IsKeyPressed(KeyboardKey(KEY_ONE + int(magneto)))) {
             input.toggledMagnetos.push_back(magneto);
@@ -925,15 +1159,36 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
     if (IsKeyPressed(KEY_E)) {
         input.engineChange = fine ? -1 : 1;
     }
-    input.nextAvatar = IsKeyPressed(KEY_A);
+    if (IsKeyPressed(KEY_A)) {
+        input.avatarChange = fine ? -1 : 1;
+    }
 
-    // Mouse: drag the levers, click the switches and the mute lamp, hold the starter button.
+    // The floating dialogs sit above the panel: when they take the mouse the panel sees it nowhere, not pressed.
     const Layout layout = computeLayout(magnetoCount);
-    const Vector2 mouse = GetMousePosition();
-    const bool mouseDown = IsMouseButtonDown(MOUSE_BUTTON_LEFT);
+    const bool dialogsTookMouse = readDialogInput(input);
+    const bool dialogsShown = shownSettings.has_value();
+    bool overDialogButton = false;
+    if (!dialogsTookMouse && dialogsShown) {
+        for (std::size_t dialog = 0; dialog < dialogCount; ++dialog) {
+            if (CheckCollisionPointRec(GetMousePosition(), layout.dialogButtons[dialog])) {
+                overDialogButton = true;
+                if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                    auto& state = dialogs[dialog];
+                    state.open = !state.open;
+                    std::erase(dialogOrder, Dialog(dialog));
+                    if (state.open) {
+                        dialogOrder.push_back(Dialog(dialog));
+                    }
+                }
+            }
+        }
+    }
+    const Vector2 mouse = dialogsTookMouse ? Vector2{-1e6f, -1e6f} : GetMousePosition();
+    const bool mouseDown = !dialogsTookMouse && IsMouseButtonDown(MOUSE_BUTTON_LEFT);
+    const bool mousePressed = !dialogsTookMouse && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+    const float wheel = dialogsTookMouse ? 0.0f : GetMouseWheelMove();
     const Rectangle muteArea{layout.muteLamp.x - 16, layout.muteLamp.y - 14, 32, 40};
-    const bool overStarter =
-        CheckCollisionPointCircle(mouse, layout.starterButton, starterRadius + 5);
+    const bool overStarter = CheckCollisionPointRec(mouse, starterSwitchHitArea(layout.starterButton));
     bool hovering = overStarter || CheckCollisionPointRec(mouse, muteArea)
                     || CheckCollisionPointRec(mouse, layout.gearUpButton)
                     || CheckCollisionPointRec(mouse, layout.gearDownButton)
@@ -941,24 +1196,19 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
                     || CheckCollisionPointRec(mouse, soundLampHitArea(layout.propwashLamp))
                     || CheckCollisionPointRec(mouse, layout.previousEngineButton)
                     || CheckCollisionPointRec(mouse, layout.nextEngineButton)
-                    || CheckCollisionPointRec(mouse, layout.avatarPlate)
                     || CheckCollisionPointRec(mouse, layout.audioBufferUpButton)
                     || CheckCollisionPointRec(mouse, layout.audioBufferDownButton)
                     || CheckCollisionPointRec(mouse, layout.audioRateUpButton)
                     || CheckCollisionPointRec(mouse, layout.audioRateDownButton);
-    const Rectangle smokeHitArea{layout.smokeSlot.x - 8, layout.smokePlate.y, layout.smokeSlot.width + 16,
-                                 layout.smokePlate.height};
-    const bool overSmoke = smokeRakeShown && CheckCollisionPointRec(mouse, smokeHitArea);
-    hovering = hovering || overSmoke
+    hovering = hovering || overDialogButton
                || (pitchShown && (CheckCollisionPointRec(mouse, layout.pitchCoarseButton)
                                   || CheckCollisionPointRec(mouse, layout.pitchFineButton)));
-    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+    if (mousePressed) {
         if (CheckCollisionPointRec(mouse, layout.previousEngineButton)) {
             input.engineChange = -1;
         } else if (CheckCollisionPointRec(mouse, layout.nextEngineButton)) {
             input.engineChange = 1;
         }
-        input.nextAvatar = input.nextAvatar || CheckCollisionPointRec(mouse, layout.avatarPlate);
         for (std::size_t lever = 0; lever < layout.leverSlots.size(); ++lever) {
             if (CheckCollisionPointRec(mouse, leverHitArea(layout.leverSlots[lever]))) {
                 draggedLever = int(lever);
@@ -989,13 +1239,12 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
         } else if (CheckCollisionPointRec(mouse, layout.audioRateDownButton)) {
             input.audioSampleRateChange -= 1;
         }
-        draggingSmokeRake = overSmoke;
     }
     if (CheckCollisionPointRec(mouse, layout.audioBufferPlate)) {
-        input.audioBufferChange += int(std::round(GetMouseWheelMove()));
+        input.audioBufferChange += int(std::round(wheel));
     }
     if (CheckCollisionPointRec(mouse, layout.audioRatePlate)) {
-        input.audioSampleRateChange += int(std::round(GetMouseWheelMove()));
+        input.audioSampleRateChange += int(std::round(wheel));
     }
     if (pitchShown) {
         if (mouseDown && CheckCollisionPointRec(mouse, layout.pitchCoarseButton)) {
@@ -1004,21 +1253,11 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
             input.pitchChange_deg -= pitchRate_deg_s * frameTime_s;
         }
         if (CheckCollisionPointRec(mouse, layout.pitchPlate)) {
-            input.pitchChange_deg += GetMouseWheelMove();
+            input.pitchChange_deg += wheel;
         }
     }
-    if (smokeRakeShown && CheckCollisionPointRec(mouse, layout.smokePlate)) {
-        input.smokeRakeChange += 0.1f * GetMouseWheelMove();
-    }
-    if (!mouseDown || !smokeRakeShown) {
-        draggingSmokeRake = false;
-    }
-    if (draggingSmokeRake) {
-        const Rectangle& slot = layout.smokeSlot;
-        input.smokeRakePosition = std::clamp(2 * (mouse.x - slot.x) / slot.width - 1, -1.0f, 1.0f);
-    }
     if (CheckCollisionPointRec(mouse, gearSelectorArea(layout))) {
-        input.gearRatioChange += gearRatioStep * std::round(GetMouseWheelMove());
+        input.gearRatioChange += gearRatioStep * std::round(wheel);
     }
     if (!mouseDown) {
         draggedLever = -1;
@@ -1029,7 +1268,9 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
         (draggedLever == 0 ? input.throttlePosition : draggedLever == 1 ? input.mixturePosition
                                                                          : input.volumePosition) = position;
     }
-    input.starterHeld = input.starterHeld || (mouseDown && overStarter);
+    if (input.starterSwitch == 0 && mouseDown && overStarter) {
+        input.starterSwitch = mouse.y < layout.starterButton.y ? 1 : -1;   // the upper / lower half of the switch
+    }
 
     for (const auto& slot : layout.leverSlots) {
         hovering = hovering || CheckCollisionPointRec(mouse, leverHitArea(slot));
@@ -1037,8 +1278,8 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
     for (std::size_t magneto = 0; magneto < layout.magnetoSwitches.size(); ++magneto) {
         hovering = hovering || CheckCollisionPointRec(mouse, magnetoHitArea(layout, magneto));
     }
-    SetMouseCursor(hovering || draggedLever >= 0 || draggingSmokeRake ? MOUSE_CURSOR_POINTING_HAND
-                                                                      : MOUSE_CURSOR_DEFAULT);
+    hovering = hovering || (dialogsTookMouse && (activeControl >= 0 || draggedDialog >= 0));
+    SetMouseCursor(hovering || draggedLever >= 0 ? MOUSE_CURSOR_POINTING_HAND : MOUSE_CURSOR_DEFAULT);
     return input;
 }
 
@@ -1104,7 +1345,7 @@ void GUI::draw(const EngineDashboardData& data) {
         drawSideArrowButton(layout.previousEngineButton, false, isPressedOver(layout.previousEngineButton));
         drawSideArrowButton(layout.nextEngineButton, true, isPressedOver(layout.nextEngineButton));
         float messageLeft = nameplate.x + nameplate.width + 20;
-        const float rowMiddle = layout.avatarPlate.y + layout.avatarPlate.height / 2;
+        const float rowMiddle = layout.audioBufferPlate.y + layout.audioBufferPlate.height / 2;
         // Dark inset plate with an engraved label, like the selectors on a radio set
         const auto drawInsetPlate = [&](const Rectangle& plate, const char* label) {
             DrawRectangleRec({plate.x + 2, plate.y + 3, plate.width, plate.height}, Fade(BLACK, 0.4f));
@@ -1112,20 +1353,15 @@ void GUI::draw(const EngineDashboardData& data) {
             DrawRectangleRec({plate.x + 2, plate.y + 2, plate.width - 4, plate.height - 4}, {18, 18, 16, 255});
             drawEngraved(label, plate.x + 10, rowMiddle - 5, 10, dimCream);
         };
-        if (!data.avatarName.empty()) {
-            const Rectangle& plate = layout.avatarPlate;
-            drawInsetPlate(plate, "AVATAR");
-            const float nameLeft = plate.x + 62;
-            const float maximumWidth = layout.nextAvatarButton.x - 8 - nameLeft;
-            std::string name = data.avatarName;
-            while (name.size() > 1 && textWidth(name.c_str(), 10) > maximumWidth) {
-                name.pop_back();
+        shownSettings = data.viewSettings;
+        shownRanges = data.viewRanges;
+        shownAvatarName = data.avatarName;
+        if (shownSettings) {
+            constexpr std::array<const char*, dialogCount> captions{"CAMERA", "SMOKE", "AVATAR", "OBSTACLE"};
+            for (std::size_t dialog = 0; dialog < dialogCount; ++dialog) {
+                drawDialogButton(layout.dialogButtons[dialog], captions[dialog], dialogs[dialog].open,
+                                 isPressedOver(layout.dialogButtons[dialog]));
             }
-            if (name.size() < data.avatarName.size()) {
-                name.back() = '~';
-            }
-            drawText(name.c_str(), nameLeft, plate.y + plate.height / 2 - 5, 10, cream);
-            drawSideArrowButton(layout.nextAvatarButton, true, isPressedOver(layout.avatarPlate));
         }
         {
             const Rectangle& plate = layout.audioBufferPlate;
@@ -1144,25 +1380,6 @@ void GUI::draw(const EngineDashboardData& data) {
                      data.audioSampleRateReduced ? lampAmber : cream, Align::right);
             drawArrowButton(layout.audioRateUpButton, true, isPressedOver(layout.audioRateUpButton));
             drawArrowButton(layout.audioRateDownButton, false, isPressedOver(layout.audioRateDownButton));
-        }
-        smokeRakeShown = data.smokeRakePosition.has_value();
-        if (smokeRakeShown) {
-            // Slot with the left / centre / right marks and a brass knob at the rake's place across the stand
-            drawInsetPlate(layout.smokePlate, "SMOKE");
-            const Rectangle& slot = layout.smokeSlot;
-            DrawRectangleRec(slot, {6, 6, 5, 255});
-            DrawRectangleLinesEx({slot.x - 1, slot.y - 1, slot.width + 2, slot.height + 2}, 1, brassDark);
-            for (const float mark : {0.0f, 0.5f, 1.0f}) {
-                const float x = slot.x + slot.width * mark;
-                DrawLineEx({x, slot.y - 7}, {x, slot.y - 3}, 1, dimCream);
-                DrawLineEx({x, slot.y + slot.height + 3}, {x, slot.y + slot.height + 7}, 1, dimCream);
-            }
-            const float knobX = slot.x + slot.width * (std::clamp(*data.smokeRakePosition, -1.0f, 1.0f) + 1) / 2;
-            const Rectangle knob{knobX - 5, rowMiddle - 9, 10, 18};
-            DrawRectangleRec({knob.x + 1, knob.y + 2, knob.width, knob.height}, Fade(BLACK, 0.5f));
-            DrawRectangleRec(knob, draggingSmokeRake ? brassDark : brass);
-            DrawRectangleRec({knob.x, knob.y, knob.width, 2}, brassLight);
-            DrawLineEx({knobX, knob.y + 4}, {knobX, knob.y + knob.height - 4}, 1, engraving);
         }
         pitchShown = data.propellerPitch.has_value();
         if (pitchShown) {
@@ -1249,10 +1466,11 @@ void GUI::draw(const EngineDashboardData& data) {
             drawToggle(base, data.magnetosEnabled[magneto]);
             drawEngraved(format("%zu", magneto + 1), base.x, base.y + 20, 10, dimCream, Align::center);
         }
-        drawStarterButton(layout.starterButton, data.starterEngaged);
         if (data.inertiaStarter) {
+            drawStarterSwitch(layout.starterButton, data.starterSwitch);
             drawInertiaStarter(layout.starterButton, *data.inertiaStarter);
         } else {
+            drawStarterButton(layout.starterButton, data.starterSwitch != 0);
             drawEngraved("STARTER", layout.starterButton.x + 26, layout.starterButton.y - 5, 10, cream);
         }
         drawLamp(layout.clutchLamp, lampRadius, lampGreen, data.clutchEngaged);
@@ -1386,9 +1604,209 @@ void GUI::draw(const EngineDashboardData& data) {
         drawText("[UP/DOWN] THROTTLE   [PGUP/PGDN] FULL/IDLE   [LEFT/RIGHT] MIXTURE   [SHIFT] FINE/DOWN   [+/-] VOLUME   "
                  "[V] MUTE   [T/W] TIP VORTEX/PROPWASH SOUND   [G] GEAR RATIO   [B] AUDIO BUFFER",
                  textLeft, footer.y + 8, 10, cream);
-        drawText("[K] AUDIO RATE   [ [ / ] ] PROP PITCH   [S] STARTER (HOLD)   [M] ALL MAGNETOS   [1-9] ONE MAGNETO   [C] CLUTCH   "
+        drawText("[K] AUDIO RATE   [ [ / ] ] PROP PITCH   [S/D] STARTER WIND/ENG   [M] ALL MAGNETOS   [1-9] ONE MAGNETO   [C] CLUTCH   "
                  "[P/SPACE] PAUSE   [R] RESET   [E] ENGINE   [A] AVATAR   [ESC] QUIT   MOUSE: DRAG LEVERS, CLICK SWITCHES",
                  textLeft, footer.y + 23, 10, cream);
     }
+    drawDialogs(data);
     EndDrawing();
+}
+
+bool GUI::readDialogInput(EngineControlInput& input) {
+    if (!shownSettings) {
+        draggedDialog = activeDialog = activeControl = -1;
+        return false;
+    }
+    const float width = float(GetScreenWidth());
+    const float height = float(GetScreenHeight());
+    for (std::size_t dialog = 0; dialog < dialogCount; ++dialog) {
+        auto& state = dialogs[dialog];
+        if (state.open && !state.placed) {
+            // Cascaded along the right side, below the header
+            state.x = width - dialogWidth - 30 - 30 * float(dialog);
+            state.y = margin + headerHeight + margin + 20 + 30 * float(dialog);
+            state.placed = true;
+        }
+        state.x = std::clamp(state.x, 0.0f, std::max(0.0f, width - dialogWidth));
+        state.y = std::clamp(state.y, 0.0f, std::max(0.0f, height - dialogTitleHeight));
+    }
+
+    const Vector2 mouse = GetMousePosition();
+    if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+        draggedDialog = activeDialog = activeControl = -1;
+    }
+    Settings settings = *shownSettings;
+    const auto apply = [&](const DialogControl& control, float value) {
+        control.set(settings, input, value);
+        input.viewSettings = settings;
+        shownSettings = settings;
+    };
+    if (draggedDialog >= 0) {
+        auto& state = dialogs[std::size_t(draggedDialog)];
+        state.x = std::clamp(mouse.x - dragOffsetX, 0.0f, std::max(0.0f, width - dialogWidth));
+        state.y = std::clamp(mouse.y - dragOffsetY, 0.0f, std::max(0.0f, height - dialogTitleHeight));
+        return true;
+    }
+    if (activeControl >= 0) {
+        const auto& state = dialogs[std::size_t(activeDialog)];
+        const auto controls = dialogControls(std::size_t(activeDialog), settings, shownRanges, shownAvatarName);
+        if (state.open && std::size_t(activeControl) < controls.size()) {
+            const auto& control = controls[std::size_t(activeControl)];
+            const Rectangle row = dialogRow(dialogArea(state.x, state.y, controls.size()), std::size_t(activeControl));
+            apply(control, sliderValue(row, control, mouse.x));
+            return true;
+        }
+        activeDialog = activeControl = -1;
+    }
+
+    // The topmost open dialog under the mouse takes it.
+    for (auto it = dialogOrder.rbegin(); it != dialogOrder.rend(); ++it) {
+        const std::size_t dialog = std::size_t(*it);
+        const auto& state = dialogs[dialog];
+        const auto controls = dialogControls(dialog, settings, shownRanges, shownAvatarName);
+        const Rectangle area = dialogArea(state.x, state.y, controls.size());
+        if (!state.open || !CheckCollisionPointRec(mouse, area)) {
+            continue;
+        }
+        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+            std::erase(dialogOrder, Dialog(dialog));
+            if (CheckCollisionPointRec(mouse, dialogCloseBox(area))) {
+                dialogs[dialog].open = false;
+                return true;
+            }
+            dialogOrder.push_back(Dialog(dialog));
+            if (mouse.y < area.y + dialogTitleHeight) {
+                draggedDialog = int(dialog);
+                dragOffsetX = mouse.x - area.x;
+                dragOffsetY = mouse.y - area.y;
+                return true;
+            }
+            for (std::size_t index = 0; index < controls.size(); ++index) {
+                const auto& control = controls[index];
+                const Rectangle row = dialogRow(area, index);
+                const Rectangle hit = dialogHitArea(row, control);
+                if (!CheckCollisionPointRec(mouse, hit)) {
+                    continue;
+                }
+                if (control.kind == DialogKind::slider) {
+                    activeDialog = int(dialog);
+                    activeControl = int(index);
+                    apply(control, sliderValue(row, control, mouse.x));
+                } else {
+                    apply(control, mouse.x < hit.x + hit.width / 2 ? -1.0f : 1.0f);
+                }
+                break;
+            }
+            return true;
+        }
+        // The mouse wheel turns a slider by 2 % of its range a notch, or steps a cycle.
+        const float wheel = GetMouseWheelMove();
+        if (wheel != 0) {
+            for (std::size_t index = 0; index < controls.size(); ++index) {
+                const auto& control = controls[index];
+                if (!CheckCollisionPointRec(mouse, dialogRow(area, index))) {
+                    continue;
+                }
+                if (control.kind == DialogKind::slider) {
+                    const float step = 0.02f * (control.maximum - control.minimum);
+                    apply(control, std::clamp(control.value + wheel * step, control.minimum, control.maximum));
+                } else if (control.kind == DialogKind::cycle) {
+                    apply(control, wheel < 0 ? -1.0f : 1.0f);
+                }
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+void GUI::drawDialogs(const EngineDashboardData& data) {
+    if (!data.viewSettings) {
+        return;
+    }
+    const Vector2 mouse = GetMousePosition();
+    const bool mouseDown = IsMouseButtonDown(MOUSE_BUTTON_LEFT);
+    for (const Dialog dialog : dialogOrder) {
+        const std::size_t index = std::size_t(dialog);
+        const auto& state = dialogs[index];
+        if (!state.open || !state.placed) {
+            continue;
+        }
+        const bool topmost = dialog == dialogOrder.back();
+        const auto controls = dialogControls(index, *data.viewSettings, data.viewRanges, data.avatarName);
+        const Rectangle area = dialogArea(state.x, state.y, controls.size());
+        DrawRectangleRec({area.x + 6, area.y + 8, area.width, area.height}, Fade(BLACK, 0.35f));
+        drawPlate(area);
+        // Title strip and the close button
+        const Rectangle title{area.x + 16, area.y + 4, area.width - 32, dialogTitleHeight - 6};
+        DrawRectangleRec(title, {18, 18, 16, 255});
+        DrawRectangleLinesEx(title, 1, brassDark);
+        drawEngraved(dialogTitles[index], title.x + 8, title.y + title.height / 2 - 5, 10,
+                     topmost ? cream : dimCream);
+        const Rectangle close = dialogCloseBox(area);
+        const bool closePressed = topmost && mouseDown && CheckCollisionPointRec(mouse, close);
+        DrawRectangleRec(close, closePressed ? brassDark : brass);
+        DrawRectangleLinesEx(close, 1, brassDark);
+        const Vector2 middle{close.x + close.width / 2, close.y + close.height / 2 + (closePressed ? 1.0f : 0.0f)};
+        DrawLineEx({middle.x - 4, middle.y - 4}, {middle.x + 4, middle.y + 4}, 2, engraving);
+        DrawLineEx({middle.x - 4, middle.y + 4}, {middle.x + 4, middle.y - 4}, 2, engraving);
+
+        for (std::size_t control = 0; control < controls.size(); ++control) {
+            const auto& item = controls[control];
+            const Rectangle row = dialogRow(area, control);
+            const float rowMiddle = row.y + row.height / 2;
+            if (item.label[0] != 0) {
+                drawEngraved(item.label, row.x + 16, rowMiddle - 5, 10, cream);
+            }
+            const Rectangle hit = dialogHitArea(row, item);
+            const bool pressed = topmost && mouseDown && CheckCollisionPointRec(mouse, hit);
+            switch (item.kind) {
+            case DialogKind::slider: {
+                const Rectangle slot = dialogSliderSlot(row);
+                DrawRectangleRec(slot, {6, 6, 5, 255});
+                DrawRectangleLinesEx({slot.x - 1, slot.y - 1, slot.width + 2, slot.height + 2}, 1, brassDark);
+                const float span = item.maximum - item.minimum;
+                // End marks, and a middle mark on the ranges about zero
+                for (const float mark : {0.0f, 0.5f, 1.0f}) {
+                    if (mark == 0.5f && !(item.minimum < 0 && item.maximum > 0)) {
+                        continue;
+                    }
+                    const float x = slot.x + slot.width * mark;
+                    DrawLineEx({x, slot.y - 6}, {x, slot.y - 3}, 1, dimCream);
+                    DrawLineEx({x, slot.y + slot.height + 3}, {x, slot.y + slot.height + 6}, 1, dimCream);
+                }
+                const float fraction = span > 0 ? std::clamp((item.value - item.minimum) / span, 0.0f, 1.0f) : 0;
+                const float knobX = slot.x + slot.width * fraction;
+                const bool held = activeDialog == int(index) && activeControl == int(control);
+                const Rectangle knob{knobX - 5, rowMiddle - 9, 10, 18};
+                DrawRectangleRec({knob.x + 1, knob.y + 2, knob.width, knob.height}, Fade(BLACK, 0.5f));
+                DrawRectangleRec(knob, held ? brassDark : brass);
+                DrawRectangleRec({knob.x, knob.y, knob.width, 2}, brassLight);
+                DrawLineEx({knobX, knob.y + 4}, {knobX, knob.y + knob.height - 4}, 1, engraving);
+                drawTextFitted10(item.text, row.x + row.width - 14, rowMiddle - 5, dialogValueWidth - 4, cream,
+                                 Align::right);
+                break;
+            }
+            case DialogKind::toggle: {
+                const bool on = item.value != 0;
+                const Vector2 lamp{hit.x + 14, rowMiddle};
+                drawLamp(lamp, lampRadius, lampGreen, on);
+                drawText(item.text.c_str(), lamp.x + 16, rowMiddle - 5, 10, on ? cream : dimCream);
+                break;
+            }
+            case DialogKind::button:
+                drawDialogButton(hit, item.text.c_str(), false, pressed);
+                break;
+            case DialogKind::cycle: {
+                const Rectangle previous{hit.x, rowMiddle - 8, 18, 16};
+                const Rectangle next{hit.x + hit.width - 18, rowMiddle - 8, 18, 16};
+                drawSideArrowButton(previous, false, pressed && mouse.x < hit.x + hit.width / 2);
+                drawSideArrowButton(next, true, pressed && mouse.x >= hit.x + hit.width / 2);
+                drawTextFitted10(item.text, hit.x + hit.width / 2, rowMiddle - 5, hit.width - 48, cream,
+                                 Align::center);
+                break;
+            }
+            }
+        }
+    }
 }

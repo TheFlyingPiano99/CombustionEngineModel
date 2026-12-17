@@ -527,16 +527,16 @@ public:
         return inertiaStarter.has_value();
     }
 
-    // Held: wind the flywheel up (throws the jaw out if meshed); released: mesh the jaw and crank the engine.
-    void setInertiaStarterWinding(bool winding) {
+    // Spring-loaded starter switch: wind the flywheel up, mesh the jaw to crank, or (neutral) let it coast.
+    void setInertiaStarterSwitch(InertiaStarterSwitch position) {
         const auto lock = lockState();
         if (!inertiaStarter) {
             throw std::logic_error("The engine has no inertia starter");
         }
-        if (winding && !crankshaft) {
+        if (position != InertiaStarterSwitch::neutral && !crankshaft) {
             throw std::logic_error("No crankshaft for the starter to turn!");
         }
-        inertiaStarter->setWinding(winding);
+        inertiaStarter->setSwitch(position);
     }
 
     std::optional<InertiaStarterStatus<T>> getInertiaStarterStatus() const {
@@ -1459,9 +1459,9 @@ TwoStrokeEngineParameters<T> twoStrokePropellerEngineParameters() {
     p.driveshaftFrictionCoefficient_Nms = T(0);
     // Compression peaks near 20 N m on the crank, so the starter is a strong hobby starter.
     p.starter = StarterMotorParameters<T>{.stallTorque_Nm = T(20), .noLoadSpeed_rpm = T(1500)};
-    // A scaled-down inertia starter for the dashboard: the jaw turns at up to ~1600 rpm, ~290 J stored.
+    // A scaled-down inertia starter for the dashboard: the jaw turns at up to ~1400 rpm, ~200 J stored.
     p.inertiaStarter = InertiaStarterParameters<T>{
-        .flywheelInertia_kgm2 = T(0.0003), .reductionRatio = T(8), .motorStallTorque_Nm = T(0.08),
+        .flywheelInertia_kgm2 = T(0.0003), .reductionRatio = T(8), .motorStallTorque_Nm = T(0.04),
         .motorNoLoadSpeed_rpm = T(16000), .flywheelDrag_Nms = T(0.00001), .flywheelFriction_Nm = T(0.0005),
         .clutchSlipTorque_Nm = T(25), .clutchStribeckSpeed_rad_s = T(10), .engageTime_s = T(0.05)};
     return p;
@@ -1694,10 +1694,10 @@ struct V12AircraftEngineParameters {
     T ambientTemperature_Kelvin = T(Constants::roomTemperature_Kelvin);
     T crankshaftInertia_kgm2 = T(1.5);            // crankshaft, rods and reduction gear pinion
     StarterMotorParameters<T> starter{.stallTorque_Nm = T(2500)};
-    // Eclipse-type inertia starter: ~12,700 rpm flywheel (~35 kJ); the jaw cranks at ~200 rpm, enough for the
+    // Eclipse-type inertia starter: ~11,600 rpm flywheel (~30 kJ); the jaw cranks at ~200 rpm, enough for the
     // magnetos to spark.
     std::optional<InertiaStarterParameters<T>> inertiaStarter = InertiaStarterParameters<T>{
-        .flywheelInertia_kgm2 = T(0.04), .reductionRatio = T(50), .motorStallTorque_Nm = T(12),
+        .flywheelInertia_kgm2 = T(0.04), .reductionRatio = T(50), .motorStallTorque_Nm = T(6),
         .flywheelDrag_Nms = T(0.0008), .flywheelFriction_Nm = T(0.04), .clutchSlipTorque_Nm = T(3000)};
     T frictionCoefficient_Nms = T(0.05);          // windage and seals; the oil system models the bearings
     T ignitionAdvance_rad = T(30) * degree;
@@ -1913,9 +1913,9 @@ struct V8AircraftEngineParameters {
     T ambientTemperature_Kelvin = T(Constants::roomTemperature_Kelvin);
     T crankshaftInertia_kgm2 = T(0.8);
     StarterMotorParameters<T> starter{};          // 1500 N m stall torque, cranks at up to 300 rpm
-    // ~12,700 rpm flywheel (~18 kJ); the jaw cranks at ~200 rpm, enough for the magnetos to spark.
+    // ~11,600 rpm flywheel (~15 kJ); the jaw cranks at ~200 rpm, enough for the magnetos to spark.
     std::optional<InertiaStarterParameters<T>> inertiaStarter = InertiaStarterParameters<T>{
-        .flywheelInertia_kgm2 = T(0.02), .reductionRatio = T(45), .motorStallTorque_Nm = T(6),
+        .flywheelInertia_kgm2 = T(0.02), .reductionRatio = T(45), .motorStallTorque_Nm = T(3),
         .flywheelDrag_Nms = T(0.0004), .flywheelFriction_Nm = T(0.02), .clutchSlipTorque_Nm = T(1800)};
     T frictionCoefficient_Nms = T(0.02);          // windage and seals; the oil system models the bearings
     T ignitionAdvance_rad = T(30) * degree;

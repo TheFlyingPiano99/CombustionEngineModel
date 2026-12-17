@@ -335,7 +335,7 @@ namespace {
         return {};
     }
 
-    void applyControls(Engine& engine, const EngineControlInput& input, bool& starterEngaged) {
+    void applyControls(Engine& engine, const EngineControlInput& input, int& starterSwitch) {
         if (input.throttlePosition) {
             engine.setThrottle(*input.throttlePosition);
         } else if (input.throttleChange != 0) {
@@ -346,14 +346,17 @@ namespace {
         } else if (input.mixtureChange != 0) {
             engine.setMixture(std::clamp(engine.getMixture() + input.mixtureChange, 0.0f, 1.0f));
         }
-        // An inertia starter winds its flywheel up while the button is held and meshes on release; an electric
-        // starter cranks the crankshaft while it is held. Neither can spin the engine past cranking speed.
-        if (input.starterHeld != starterEngaged) {
-            starterEngaged = input.starterHeld;
+        // The inertia starter's spring-loaded switch winds the flywheel while held down, meshes the jaw while held
+        // up and lets the flywheel coast in the middle; an electric starter cranks while either is held. Neither
+        // can spin the engine past cranking speed.
+        if (input.starterSwitch != starterSwitch) {
+            starterSwitch = input.starterSwitch;
             if (engine.hasInertiaStarter()) {
-                engine.setInertiaStarterWinding(starterEngaged);
+                engine.setInertiaStarterSwitch(starterSwitch > 0 ? InertiaStarterSwitch::engage
+                                               : starterSwitch < 0 ? InertiaStarterSwitch::wind
+                                                                   : InertiaStarterSwitch::neutral);
             } else {
-                engine.setStarterEngaged(starterEngaged);
+                engine.setStarterEngaged(starterSwitch != 0);
             }
         }
         const std::size_t magnetoCount = engine.getMagnetoCount();
@@ -578,7 +581,7 @@ int main(int argc, char** argv) {
         audio.start(engine, profile->exhaustPipes, samplePeriod_s);
         bool paused = false;
         bool failed = false;
-        bool starterEngaged = false;
+        int starterSwitch = 0;
         bool overspeed = false;
         float overspeedRPM = 0;                       // crank speed averaged over the firing pulses
         double overspeedSampleTime_s = 0;
@@ -623,7 +626,8 @@ int main(int argc, char** argv) {
                 startEngine(engine, samplePeriod_s);
                 audio.start(engine, profile->exhaustPipes, samplePeriod_s);
                 audioRate.settle();
-                paused = failed = starterEngaged = overspeed = false;
+                paused = failed = overspeed = false;
+                starterSwitch = 0;
                 overspeedRPM = 0;
                 overspeedSampleTime_s = 0;
                 flowStartTime_s = flowStartMass_kg = flowStartFuel_kg = 0;
@@ -631,14 +635,19 @@ int main(int argc, char** argv) {
                 data.manifoldPressure_kPa = data.exhaustTemperature_K = std::numeric_limits<float>::quiet_NaN();
             }
 #ifdef ENGINE_VULKAN_VIEW
-            if (input.nextAvatar && engineView) {
+            if (input.avatarChange != 0 && engineView) {
                 const auto avatars = findAvatars(executableDirectory, avatarOptions.avatar);
                 if (avatars.empty()) {
                     status = "No .vrm avatars found - put some into " + (executableDirectory / "avatars").string();
                 } else {
+                    // The one after (or before) the current avatar, wrapping round
                     const auto current = std::ranges::find(avatars, currentAvatar);
-                    const auto next = current == avatars.end() || current + 1 == avatars.end() ? avatars.begin()
-                                                                                               : current + 1;
+                    const auto count = std::ptrdiff_t(avatars.size());
+                    const std::ptrdiff_t index = current == avatars.end()
+                                                     ? (input.avatarChange > 0 ? 0 : count - 1)
+                                                     : ((current - avatars.begin() + input.avatarChange) % count
+                                                        + count) % count;
+                    const auto next = avatars.begin() + index;
                     currentAvatar = *next;   // a model that fails to load is skipped next time
                     if (const auto error = engineView->loadAvatar(*next); error.empty()) {
                         status = "Avatar: " + displayName(engineView->getAvatarName(), *next);
@@ -659,7 +668,7 @@ int main(int argc, char** argv) {
                 paused = !paused && !failed;
             }
             try {
-                applyControls(engine, input, starterEngaged);
+                applyControls(engine, input, starterSwitch);
             } catch (const std::exception& error) {
                 status = error.what();
             }
@@ -801,7 +810,7 @@ int main(int argc, char** argv) {
             data.audioBuffer_ms = float(audio.getBufferLatency_s() * 1000);
             data.audioSampleRate_kHz = float(audioSampleRates_Hz[audioRate.getLevel()] / 1000);
             data.audioSampleRateReduced = audioRate.isReduced();
-            data.starterEngaged = starterEngaged;
+            data.starterSwitch = starterSwitch;
             data.overspeed = overspeed;
             data.inertiaStarter.reset();
             if (const auto starter = engine.getInertiaStarterStatus()) {
@@ -832,14 +841,13 @@ int main(int argc, char** argv) {
             data.exhaustPressureWave_kPa = audio.getRecentSamples();
             data.status = status;
 #ifdef ENGINE_VULKAN_VIEW
-            data.smokeRakePosition.reset();
+            data.viewSettings.reset();
             if (engineView) {
-                if (input.smokeRakePosition) {
-                    engineView->setSmokeRakePosition(*input.smokeRakePosition);
-                } else if (input.smokeRakeChange != 0) {
-                    engineView->setSmokeRakePosition(engineView->getSmokeRakePosition() + input.smokeRakeChange);
+                if (input.viewSettings) {
+                    engineView->setSettings(*input.viewSettings);
                 }
-                data.smokeRakePosition = engineView->getSmokeRakePosition();
+                data.viewSettings = engineView->getSettings();
+                data.viewRanges = engineView->getRanges();
             }
             data.avatarName = !engineView ? std::string{}
                               : engineView->getAvatarName().empty()

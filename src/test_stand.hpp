@@ -1,5 +1,7 @@
 #pragma once
 #include <algorithm>
+#include <cmath>
+#include <optional>
 #include "CFD_simulation.hpp"
 #include "engine_scene_state.hpp"
 #include "engineer_girl.hpp"
@@ -43,7 +45,7 @@ namespace test_stand {
         case EngineSceneModel::v8:
         default:
             return {propellerHubX_m, 1.0f, {0.68f / u, 0.44f / u, -0.30f / u}, {-1.05f, -0.28f}, -0.52f, -2.9f,
-                    {-5.4f / u, 2.6f / u}, 2.1f / u, {0.3f / u, 0, -1.2f / u}, 13.0f / u};
+                    {-5.4f / u, 2.6f / u}, 1.3f, {0.3f / u, 0, -1.2f / u}, 13.0f / u};
         }
     }
 
@@ -56,11 +58,52 @@ namespace test_stand {
         return deckHeight_m(propellerDiameter_m, layout(model).size);
     }
 
-    // The engineer stands behind the engine in (or beside) its slipstream, turned toward the default camera.
-    inline EngineerGirl makeEngineer(EngineSceneModel model, float propellerDiameter_m) {
+    // Obstacle groups the 3D view moves (or takes out of the flow) while the CFD runs.
+    constexpr int engineerObstacleGroup = 1;
+    constexpr int flowObstacleGroup = 2;
+
+    // The CFD domain around the stand: wide, tall and long enough for the engineer and the flow obstacle as well
+    // as the slipstream, with room around them all. The open faces hold the ambient pressure: too close, they
+    // press back on the jet and on the obstacle's pressure field, and the reflected disturbances break up the
+    // laminar stream.
+    struct Domain {
+        std::array<float, 3> min_m, max_m;
+    };
+
+    inline Domain airflowDomain(EngineSceneModel model, float propellerDiameter_m) {
         const auto stand = layout(model);
-        return EngineerGirl({stand.engineer_m[0], stand.engineer_m[1], deckHeight_m(model, propellerDiameter_m)},
-                            stand.engineerHeading_rad);
+        const float radius = 0.5f * propellerDiameter_m;
+        const float deck = deckHeight_m(model, propellerDiameter_m);
+        const float halfWidth = std::max(2.6f * radius, std::abs(stand.engineer_m[1]) + 0.5f);
+        return {{stand.domainAftX_m - radius, -halfWidth, deck},
+                {stand.propellerHubX_m + 2.5f * radius, halfWidth, std::max(2.6f * radius, deck + 1.9f)}};
+    }
+
+    // Where the engineer may stand: on the deck, a little in from its edges and inside the CFD domain, and
+    // behind the propeller disc.
+    struct Area {
+        std::array<float, 2> x_m, y_m;
+    };
+
+    inline Area engineerArea(EngineSceneModel model, float propellerDiameter_m) {
+        const auto stand = layout(model);
+        const auto domain = airflowDomain(model, propellerDiameter_m);
+        constexpr float margin = 0.25f;
+        const float halfWidth = std::min(stand.deckHalfWidth_m, domain.max_m[1]) - margin;
+        const float front = std::min(stand.deckX_m[1] - margin, stand.propellerHubX_m - 0.4f * std::max(stand.size, 0.5f));
+        return {{std::max(stand.deckX_m[0], domain.min_m[0]) + margin, std::max(front, stand.deckX_m[0] + 2 * margin)},
+                {-halfWidth, halfWidth}};
+    }
+
+    // The engineer stands behind the engine in (or beside) its slipstream, turned toward the default camera;
+    // feet_m and heading_rad place her elsewhere on the deck.
+    inline EngineerGirl makeEngineer(EngineSceneModel model, float propellerDiameter_m,
+                                     std::optional<std::array<float, 2>> feet_m = {},
+                                     std::optional<float> heading_rad = {}) {
+        const auto stand = layout(model);
+        const auto spot = feet_m.value_or(stand.engineer_m);
+        return EngineerGirl({spot[0], spot[1], deckHeight_m(model, propellerDiameter_m)},
+                            heading_rad.value_or(stand.engineerHeading_rad));
     }
 
     inline EngineerGirl makeEngineer(float propellerDiameter_m) {
@@ -68,41 +111,208 @@ namespace test_stand {
     }
 
     /*
-        A cutaway wing section in the slipstream behind the engine, on the side away from the engineer: its span
-        runs along +Y from near the crankshaft axis, its leading edge faces the propeller and it sits at a few
-        degrees of incidence, so the smoke lines part over and under it. The CFD voxelises the same section.
+        The flow obstacle behind the engine, on the side away from the engineer. By default it is a cutaway wing
+        section: its span runs along +Y from near the crankshaft axis, its leading edge faces the propeller and it
+        sits at a few degrees of incidence, so the smoke lines part over and under it. It can be swapped for other
+        shapes, moved and turned; the CFD voxelises the same body the 3D view draws.
     */
-    struct Wing {
-        float leadingEdgeX_m;
-        float z_m;                        // leading edge height
-        std::array<float, 2> spanY_m;
-        float chord_m;
-        float incidence_rad;
-        CFD_simulation::Airfoil airfoil;
-    };
+    enum class FlowObstacleType { camberedWing, symmetricWing, flatPlate, cylinder, sphere, cube };
+    constexpr int flowObstacleTypeCount = 6;
 
-    inline Wing wing(EngineSceneModel model, float propellerDiameter_m) {
-        const float radius = 0.5f * propellerDiameter_m;
-        // Behind the aft end of the engine's airflow obstacles, well clear of its wake, so the smoke lines settle
-        // before they reach it; a chord of at least seven CFD cells. It may reach past the engineer since it spans
-        // the other side of the slipstream, and its post stays on the deck.
-        float engineAftX_m, gap_m, chord_m;
-        switch (model) {
-        case EngineSceneModel::v12: engineAftX_m = -0.87f; gap_m = 1.0f; chord_m = 1.0f; break;
-        case EngineSceneModel::singleTwoStroke: engineAftX_m = -0.30f; gap_m = 0.25f; chord_m = 0.32f; break;
-        case EngineSceneModel::v8:
-        default: engineAftX_m = -0.29f; gap_m = 0.75f; chord_m = 0.65f; break;
+    inline const char* flowObstacleName(FlowObstacleType type) {
+        switch (type) {
+        case FlowObstacleType::camberedWing: return "CAMBERED WING";
+        case FlowObstacleType::symmetricWing: return "SYMMETRIC WING";
+        case FlowObstacleType::flatPlate: return "FLAT PLATE";
+        case FlowObstacleType::cylinder: return "CYLINDER";
+        case FlowObstacleType::sphere: return "SPHERE";
+        case FlowObstacleType::cube: return "CUBE";
         }
-        const float root = 0.1f * radius;
-        return {engineAftX_m - gap_m, 0.04f * chord_m, {root, root + std::max(0.9f * radius, 2 * chord_m)},
-                chord_m, 0.10f, {0.04f, 0.4f, 0.15f}};
+        return "";
     }
 
-    // A vertical rake of smoke nozzles upstream of the propeller, blowing aft through the disc toward the wing.
+    inline bool isWing(FlowObstacleType type) {
+        return type == FlowObstacleType::camberedWing || type == FlowObstacleType::symmetricWing;
+    }
+
+    // Where the user put the obstacle: its type, a shift from its default place and turns about its centre -
+    // yaw about the vertical, pitch raising its front (a wing's incidence) and roll about the flow direction.
+    struct FlowObstaclePose {
+        FlowObstacleType type = FlowObstacleType::camberedWing;
+        std::array<float, 3> offset_m{};
+        float yaw_rad = 0;
+        float pitch_rad = 0;
+        float roll_rad = 0;
+    };
+
+    struct FlowObstacle {
+        using Vec3 = std::array<float, 3>;
+        FlowObstacleType type;
+        Vec3 centre_m;
+        // Its frame: forward faces the propeller (along a wing's chord line, toward the leading edge), span runs
+        // along its length and up is forward x span.
+        Vec3 forward, span, up;
+        float chord_m;      // along forward
+        float span_m;       // along span
+        float thickness_m;  // along up: plate and cube; the diameter of the cylinder and the sphere
+        CFD_simulation::Airfoil airfoil;   // wings
+
+        Vec3 at(float alongForward_m, float alongSpan_m, float alongUp_m) const {
+            Vec3 p;
+            for (int k = 0; k < 3; ++k) {
+                p[k] = centre_m[k] + alongForward_m * forward[k] + alongSpan_m * span[k] + alongUp_m * up[k];
+            }
+            return p;
+        }
+
+        // A point of a wing x chords back from the leading edge and y chords above the chord line, at a fraction
+        // of the span.
+        Vec3 wingPoint(float x, float y, float spanFraction) const {
+            return at(chord_m * (0.5f - x), span_m * (spanFraction - 0.5f), chord_m * y);
+        }
+
+        CFD_simulation::Obstacle airflowObstacle() const {
+            using Obstacle = CFD_simulation::Obstacle;
+            Obstacle obstacle;
+            obstacle.switchable = true;
+            obstacle.group = flowObstacleGroup;
+            switch (type) {
+            case FlowObstacleType::camberedWing:
+            case FlowObstacleType::symmetricWing:
+                obstacle.shape = Obstacle::Shape::wing;
+                obstacle.a = wingPoint(0, 0, 0);
+                obstacle.b = wingPoint(0, 0, 1);
+                obstacle.chord_m = chord_m;
+                obstacle.airfoil = airfoil;
+                obstacle.forward = forward;
+                break;
+            case FlowObstacleType::cylinder:
+            case FlowObstacleType::sphere: {
+                obstacle.shape = Obstacle::Shape::capsule;
+                obstacle.radius_m = 0.5f * thickness_m;
+                const float half = type == FlowObstacleType::sphere ? 0 : std::max(0.5f * span_m - obstacle.radius_m, 0.0f);
+                obstacle.a = at(0, -half, 0);
+                obstacle.b = at(0, half, 0);
+                break;
+            }
+            case FlowObstacleType::flatPlate:
+            case FlowObstacleType::cube:
+                obstacle.shape = Obstacle::Shape::orientedBox;
+                obstacle.a = centre_m;
+                obstacle.b = {0.5f * chord_m, 0.5f * span_m, 0.5f * thickness_m};
+                obstacle.forward = forward;
+                obstacle.side = span;
+                break;
+            }
+            return obstacle;
+        }
+    };
+
+    namespace detail {
+        struct DefaultObstacle {
+            float leadingEdgeX_m, z_m, root_m, span_m, chord_m;
+        };
+
+        inline DefaultObstacle defaultObstacle(EngineSceneModel model, float propellerDiameter_m) {
+            const float radius = 0.5f * propellerDiameter_m;
+            // Behind the aft end of the engine's airflow obstacles, well clear of its wake, so the smoke lines
+            // settle before they reach it; a chord of at least seven CFD cells. It may reach past the engineer since
+            // it spans the other side of the slipstream, and its post stays on the deck.
+            float engineAftX_m, gap_m, chord_m;
+            switch (model) {
+            case EngineSceneModel::v12: engineAftX_m = -0.87f; gap_m = 1.0f; chord_m = 1.0f; break;
+            case EngineSceneModel::singleTwoStroke: engineAftX_m = -0.30f; gap_m = 0.25f; chord_m = 0.32f; break;
+            case EngineSceneModel::v8:
+            default: engineAftX_m = -0.29f; gap_m = 0.75f; chord_m = 0.65f; break;
+            }
+            return {engineAftX_m - gap_m, 0.04f * chord_m, 0.1f * radius, std::max(0.9f * radius, 2 * chord_m), chord_m};
+        }
+
+        inline std::array<float, 3> rotateY(std::array<float, 3> v, float angle) {
+            const float c = std::cos(angle), s = std::sin(angle);
+            return {c * v[0] + s * v[2], v[1], -s * v[0] + c * v[2]};
+        }
+
+        inline std::array<float, 3> rotateX(std::array<float, 3> v, float angle) {
+            const float c = std::cos(angle), s = std::sin(angle);
+            return {v[0], c * v[1] - s * v[2], s * v[1] + c * v[2]};
+        }
+
+        inline std::array<float, 3> rotateZ(std::array<float, 3> v, float angle) {
+            const float c = std::cos(angle), s = std::sin(angle);
+            return {c * v[0] - s * v[1], s * v[0] + c * v[1], v[2]};
+        }
+    }
+
+    // The wings and the plate meet the slipstream at a few degrees of incidence unless pitched.
+    constexpr float defaultIncidence_rad = 0.10f;
+
+    inline float baseIncidence_rad(FlowObstacleType type) {
+        return type == FlowObstacleType::camberedWing || type == FlowObstacleType::symmetricWing
+                       || type == FlowObstacleType::flatPlate
+                   ? defaultIncidence_rad : 0.0f;
+    }
+
+    // The centre of the default wing's chord line at mid-span: every obstacle's default centre.
+    inline std::array<float, 3> defaultObstacleCentre(EngineSceneModel model, float propellerDiameter_m) {
+        const auto d = detail::defaultObstacle(model, propellerDiameter_m);
+        return {d.leadingEdgeX_m - 0.5f * d.chord_m * std::cos(defaultIncidence_rad), d.root_m + 0.5f * d.span_m,
+                d.z_m - 0.5f * d.chord_m * std::sin(defaultIncidence_rad)};
+    }
+
+    inline FlowObstacle flowObstacle(EngineSceneModel model, float propellerDiameter_m,
+                                     const FlowObstaclePose& pose = {}) {
+        const auto d = detail::defaultObstacle(model, propellerDiameter_m);
+        const auto centre = defaultObstacleCentre(model, propellerDiameter_m);
+        const auto turn = [&](std::array<float, 3> axis) {
+            axis = detail::rotateY(axis, -(baseIncidence_rad(pose.type) + pose.pitch_rad));
+            return detail::rotateZ(detail::rotateX(axis, pose.roll_rad), pose.yaw_rad);
+        };
+        FlowObstacle obstacle{pose.type,
+                              {centre[0] + pose.offset_m[0], centre[1] + pose.offset_m[1], centre[2] + pose.offset_m[2]},
+                              turn({1, 0, 0}), turn({0, 1, 0}), turn({0, 0, 1}), d.chord_m, d.span_m, 0, {}};
+        switch (pose.type) {
+        case FlowObstacleType::camberedWing: obstacle.airfoil = {0.04f, 0.4f, 0.15f}; break;
+        case FlowObstacleType::symmetricWing: obstacle.airfoil = {0, 0.4f, 0.12f}; break;
+        case FlowObstacleType::flatPlate: obstacle.thickness_m = 0.03f * d.chord_m; break;
+        case FlowObstacleType::cylinder: obstacle.thickness_m = 0.45f * d.chord_m; break;
+        case FlowObstacleType::sphere:
+            obstacle.thickness_m = obstacle.span_m = obstacle.chord_m = d.chord_m;
+            break;
+        case FlowObstacleType::cube:
+            obstacle.thickness_m = obstacle.span_m = obstacle.chord_m = 0.8f * d.chord_m;
+            break;
+        }
+        return obstacle;
+    }
+
+    // How far the obstacle's centre may be shifted from its default place along X, Y and Z: anywhere in the CFD
+    // domain, at least half a chord from its faces.
+    inline std::array<std::array<float, 2>, 3> flowObstacleOffsetRange(EngineSceneModel model,
+                                                                       float propellerDiameter_m) {
+        const auto domain = airflowDomain(model, propellerDiameter_m);
+        const auto centre = defaultObstacleCentre(model, propellerDiameter_m);
+        const float margin = 0.5f * detail::defaultObstacle(model, propellerDiameter_m).chord_m;
+        std::array<std::array<float, 2>, 3> range;
+        for (int k = 0; k < 3; ++k) {
+            range[k] = {std::min(domain.min_m[k] + margin - centre[k], 0.0f),
+                        std::max(domain.max_m[k] - margin - centre[k], 0.0f)};
+        }
+        return range;
+    }
+
+    // A rake of smoke nozzles upstream of the propeller, blowing aft through the disc toward the flow obstacle:
+    // upright, moved from side to side, or turned through 90 degrees to lie level, moved up and down.
     struct SmokeRake {
-        float x_m, y_m;
-        std::array<float, 2> z_m;
+        float x_m;
+        std::array<float, 2> first_m, last_m;   // (y, z) of the nozzles at the ends
         int count;
+        bool horizontal;
+
+        std::array<float, 2> nozzle(int i) const {
+            const float t = count > 1 ? float(i) / float(count - 1) : 0.5f;
+            return {first_m[0] + (last_m[0] - first_m[0]) * t, first_m[1] + (last_m[1] - first_m[1]) * t};
+        }
     };
 
     // Reach of the rake to either side, in propeller radii: out where the propeller's pull is weak and the smoke
@@ -113,29 +323,37 @@ namespace test_stand {
     constexpr float defaultSmokeRakePosition = 0.5f / smokeRakeReach;
 
     // position runs from -1, left of the propeller as seen from the front (-Y), through 0 on the crankshaft axis
-    // to +1 on the right (+Y), smokeRakeReach propeller radii out to either side.
+    // to +1 on the right (+Y), smokeRakeReach propeller radii out to either side. A level rake moves from just
+    // above the deck (-1) through the crankshaft axis (0) up to smokeRakeReach radii, below the domain's top.
     inline SmokeRake smokeRake(EngineSceneModel model, float propellerDiameter_m,
-                               float position = defaultSmokeRakePosition) {
+                               float position = defaultSmokeRakePosition, bool horizontal = false) {
         const float radius = 0.5f * propellerDiameter_m;
         const auto stand = layout(model);
-        return {stand.propellerHubX_m + 0.9f * radius, smokeRakeReach * radius * std::clamp(position, -1.0f, 1.0f),
-                {-0.65f * radius, 0.65f * radius}, 15};
+        position = std::clamp(position, -1.0f, 1.0f);
+        const float x = stand.propellerHubX_m + 0.9f * radius;
+        const float half = 0.65f * radius;
+        if (!horizontal) {
+            const float y = smokeRakeReach * radius * position;
+            return {x, {y, -half}, {y, half}, 15, false};
+        }
+        const auto domain = airflowDomain(model, propellerDiameter_m);
+        const float low = domain.min_m[2] + 0.2f * radius;
+        const float high = std::min(smokeRakeReach * radius, domain.max_m[2] - 0.2f * radius);
+        const float z = position < 0 ? -position * low : position * high;
+        return {x, {-half, z}, {half, z}, 15, true};
     }
 
     inline CFD_simulation::Settings airflowSettings(EngineSceneModel model, float propellerDiameter_m,
-                                                    const EngineerGirl& engineer) {
+                                                    const EngineerGirl& engineer,
+                                                    const FlowObstaclePose& obstaclePose = {}) {
         using Obstacle = CFD_simulation::Obstacle;
         const auto stand = layout(model);
         const float radius = 0.5f * propellerDiameter_m;
         const float deck = deckHeight_m(model, propellerDiameter_m);
-        // Wide, tall and long enough for the engineer and the wing as well as the slipstream, with room around
-        // them all. The open faces hold the ambient pressure: too close, they press back on the jet and on the
-        // wing's pressure field, and the reflected disturbances break up the laminar stream.
-        const float halfWidth = std::max(2.6f * radius, std::abs(stand.engineer_m[1]) + 0.5f);
+        const auto domain = airflowDomain(model, propellerDiameter_m);
         CFD_simulation::Settings settings;
-        settings.domainMin_m = {stand.domainAftX_m - radius, -halfWidth, deck};
-        settings.domainMax_m = {stand.propellerHubX_m + 2.5f * radius, halfWidth,
-                                std::max(2.6f * radius, deck + 1.9f)};
+        settings.domainMin_m = domain.min_m;
+        settings.domainMax_m = domain.max_m;
         // The cells keep the size 100 000 of them had in the original, tighter box around the stand.
         const float coreHalfWidth = std::max(1.8f * radius, std::abs(stand.engineer_m[1]) + 0.5f);
         const float coreVolume = (stand.propellerHubX_m + 1.5f * radius - stand.domainAftX_m) * 2 * coreHalfWidth
@@ -179,17 +397,11 @@ namespace test_stand {
                                                   {std::min(0.66f, propellerHubX_m + 0.15f), 0, 0}, 0.15f, true});
             break;
         }
-        for (const auto& part : engineer.airflowObstacles()) {
+        for (auto part : engineer.airflowObstacles()) {
+            part.group = engineerObstacleGroup;
             settings.obstacles.push_back(part);
         }
-        const auto section = wing(model, propellerDiameter_m);
-        Obstacle wingObstacle{Obstacle::Shape::wing, {section.leadingEdgeX_m, section.spanY_m[0], section.z_m},
-                              {section.leadingEdgeX_m, section.spanY_m[1], section.z_m}};
-        wingObstacle.chord_m = section.chord_m;
-        wingObstacle.incidence_rad = section.incidence_rad;
-        wingObstacle.airfoil = section.airfoil;
-        wingObstacle.switchable = true;
-        settings.obstacles.push_back(wingObstacle);
+        settings.obstacles.push_back(flowObstacle(model, propellerDiameter_m, obstaclePose).airflowObstacle());
         return settings;
     }
 

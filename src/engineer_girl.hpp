@@ -184,6 +184,46 @@ public:
     Vec3 getFeet_m() const { return feet; }
     float getHeading_rad() const { return heading; }
 
+    // Carries her with her cloth, hair and body capsules rigidly to stand at feet_m facing heading_rad; they keep
+    // swinging as they were.
+    void moveTo(const Vec3& feet_m, float heading_rad) {
+        const float c = std::cos(heading_rad - heading), s = std::sin(heading_rad - heading);
+        const Vec3 from = feet;
+        const auto direction = [&](const Vec3& d) { return Vec3{c * d[0] - s * d[1], s * d[0] + c * d[1], d[2]}; };
+        const auto place = [&](const Vec3& p) {
+            const Vec3 turned = direction(sub(p, from));
+            return add(feet_m, turned);
+        };
+        for (auto* nodes : {&skirt, &previousSkirt}) {
+            for (auto& p : *nodes) {
+                p = place(p);
+            }
+        }
+        for (auto* chains : {&tails, &previousTails}) {
+            for (auto& chain : *chains) {
+                for (auto& p : chain) {
+                    p = place(p);
+                }
+            }
+        }
+        const auto moveBand = [&](Waist& band) {
+            band.centre = place(band.centre);
+            band.forward = direction(band.forward);
+            band.left = direction(band.left);
+            band.up = direction(band.up);
+        };
+        if (waist) {
+            moveBand(*waist);
+        }
+        moveBand(targetWaist);
+        for (auto& capsule : body) {
+            capsule.a = place(capsule.a);
+            capsule.b = place(capsule.b);
+        }
+        feet = feet_m;
+        heading = heading_rad;
+    }
+
     Vec3 toWorld(const Vec3& local) const {
         const float c = std::cos(heading), s = std::sin(heading);
         return {feet[0] + c * local[0] - s * local[1], feet[1] + s * local[0] + c * local[1], feet[2] + local[2]};

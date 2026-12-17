@@ -40,15 +40,36 @@ public:
     // The extra CFD cloth skirt over the avatar, off unless asked for.
     void setClothSkirt(bool enabled);
     bool getClothSkirt() const { return clothSkirt; }
-    // The cutaway wing behind the engine, drawn and put into the airflow; on unless switched off.
+    // The flow obstacle behind the engine, drawn and put into the airflow; on unless switched off.
     void setWing(bool enabled) { wing = enabled; }
     bool getWing() const { return wing; }
+    // Its type and where it is moved and turned to; the offsets are kept inside the stand's range.
+    void setFlowObstaclePose(const test_stand::FlowObstaclePose& pose);
+    const test_stand::FlowObstaclePose& getFlowObstaclePose() const { return flowObstaclePose; }
     // The smoke lines blown from the rake ahead of the propeller and carried by the airflow; on unless switched off.
     void setSmokeLines(bool enabled);
     bool getSmokeLines() const { return smokeLines; }
-    // Where the smoke rake stands across the front of the propeller: -1 left, 0 centre, +1 right (from the front).
+    // Where the smoke rake stands: upright, -1 left, 0 centre, +1 right (from the front); level, -1 near the
+    // deck, 0 on the crankshaft axis, +1 high above it.
     void setSmokeRakePosition(float position) { smokeRakePosition = std::clamp(position, -1.0f, 1.0f); }
     float getSmokeRakePosition() const { return smokeRakePosition; }
+    // The rake upright or turned through 90 degrees to lie level; turning it clears the smoke lines.
+    void setSmokeRakeHorizontal(bool horizontal);
+    bool getSmokeRakeHorizontal() const { return smokeRakeHorizontal; }
+    // 0: thin crisp lines; 1: wide soft smoke that fades soon.
+    void setSmokeDiffusion(float diffusion) { smokeDiffusion = std::clamp(diffusion, 0.0f, 1.0f); }
+    float getSmokeDiffusion() const { return smokeDiffusion; }
+    // The engineer on the deck, drawn and put into the airflow; on unless switched off.
+    void setEngineerEnabled(bool enabled);
+    bool getEngineerEnabled() const { return engineerEnabled; }
+    // Carries her (with her cloth and hair) to feet_m (x, y), kept inside getEngineerArea(), facing heading_rad.
+    // A new engine's stand puts her back on her default spot.
+    void placeEngineer(std::array<float, 2> feet_m, float heading_rad);
+    std::array<float, 2> getEngineerFeet_m() const;
+    float getEngineerHeading_rad() const;
+    // The current stand's area for the engineer and range of the flow obstacle's offsets.
+    test_stand::Area getEngineerArea() const;
+    std::array<std::array<float, 2>, 3> getFlowObstacleOffsetRange() const;
 
     // With an airflow, the engineer's skirt and hair are blown by it and push back on it, and the wing is put into
     // it or taken out. The vertices are the engine and stand, then the engineer's extras (procedural engineer,
@@ -115,6 +136,8 @@ private:
     static constexpr float smokeLife_s = 3;          // in still air
     static constexpr float smokeFastFade_m_s = 6;    // at this air speed, smoke fades twice as fast
     static float smokeFadeRate(float speed_m_s) { return 1 + std::max(speed_m_s, 0.0f) / smokeFastFade_m_s; }
+    float smokeLife() const { return smokeLife_s * (1 - 0.8f * smokeDiffusion); }
+    float propellerDiameter() const { return engineerPropellerDiameter_m > 0 ? engineerPropellerDiameter_m : 2.1f; }
 
     EngineSceneState<float> previous;
     bool sampled = false;
@@ -131,8 +154,18 @@ private:
     std::vector<SmokeLine> smoke;
     float smokeCell_m = 0.085f;
     bool wing = true;
+    test_stand::FlowObstaclePose flowObstaclePose;
     bool smokeLines = true;
     float smokeRakePosition = test_stand::defaultSmokeRakePosition;
+    bool smokeRakeHorizontal = false;
+    float smokeDiffusion = 0;
+    bool engineerEnabled = true;
+    std::optional<std::array<float, 2>> engineerFeet_m;   // her default spot unless placed
+    std::optional<float> engineerHeading_rad;
+    // The airflow is told where the engineer and the flow obstacle are whenever they change, and when it is
+    // a new solver.
+    unsigned obstacleVersion = 0, syncedObstacleVersion = 0;
+    std::uint64_t syncedAirflow = 0;
 
     std::unique_ptr<character::Model> avatar;
     std::string avatarName;

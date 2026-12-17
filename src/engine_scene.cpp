@@ -398,16 +398,35 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     const float propellerDiameter_m = state.propellerDiameter_m > 0 ? state.propellerDiameter_m : 2.1f;
     if (!sampled || state.time_s < previous.time_s || !engineer
         || propellerDiameter_m != engineerPropellerDiameter_m || state.model != engineerModel) {
-        // A new run: the engineer's clothes settle again from rest.
+        // A new run: the engineer's clothes settle again from rest. A new stand puts her back on her spot.
+        if (engineer && state.model != engineerModel) {
+            engineerFeet_m.reset();
+            engineerHeading_rad.reset();
+        }
         resetEngineer(state.model, propellerDiameter_m);
+        setFlowObstaclePose(flowObstaclePose);
         dust.clear();
         smoke.clear();
     }
     if (airflow) {
         airflow->setSwitchableObstaclesEnabled(wing);
+        if (airflow->getInstanceId() != syncedAirflow || obstacleVersion != syncedObstacleVersion) {
+            syncedAirflow = airflow->getInstanceId();
+            syncedObstacleVersion = obstacleVersion;
+            airflow->setObstacleGroup(test_stand::engineerObstacleGroup,
+                                      engineerEnabled ? engineer->airflowObstacles()
+                                                      : std::vector<CFD_simulation::Obstacle>{});
+            airflow->setObstacleGroup(test_stand::flowObstacleGroup,
+                                      {test_stand::flowObstacle(state.model, propellerDiameter_m, flowObstaclePose)
+                                           .airflowObstacle()});
+        }
     }
     if (sampled && state.time_s > previous.time_s) {
-        advanceAirflow(float(state.time_s - previous.time_s), airflow);
+        if (engineerEnabled) {
+            advanceAirflow(float(state.time_s - previous.time_s), airflow);
+        } else if (airflow) {
+            airflow->setBodyForces({});
+        }
         advanceDust(float(state.time_s - previous.time_s), airflow);
         advanceSmoke(float(state.time_s - previous.time_s), state, airflow);
     }
@@ -445,7 +464,9 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         vertices.push_back(vertex);
     }
     meshVertexCount = vertices.size();
-    if (rig) {
+    if (!engineerEnabled) {
+        characterVertices.clear();
+    } else if (rig) {
         if (clothSkirt) {
             buildSkirt();
         }
@@ -473,42 +494,72 @@ namespace {
                 {std::tanh(45 * x) * reach, std::tanh(45 * y) * reach, std::tanh(45 * z) * reach}};
     }
 
+    // A matrix turning a box's local axes onto an obstacle's frame: x along forward, y along the span, z up.
+    Matrix frameMatrix(const test_stand::FlowObstacle& o) {
+        Matrix m = MatrixIdentity();
+        m.m0 = o.forward[0]; m.m1 = o.forward[1]; m.m2 = o.forward[2];
+        m.m4 = o.span[0]; m.m5 = o.span[1]; m.m6 = o.span[2];
+        m.m8 = o.up[0]; m.m9 = o.up[1]; m.m10 = o.up[2];
+        return m;
+    }
+
+    Vector3 toScene(const std::array<float, 3>& world_m) {
+        return {world_m[0] * unitsPerMeter, world_m[1] * unitsPerMeter, world_m[2] * unitsPerMeter};
+    }
+
+    void sphere(Mesh& mesh, Vector3 centre, float radius, Vector4 material, int slices = 18, int stacks = 10) {
+        const auto point = [&](int stack, int slice) {
+            const float polar = std::numbers::pi_v<float> * float(stack) / float(stacks);
+            const float azimuth = tau * float(slice) / float(slices);
+            return Vector3Add(centre, Vector3Scale({std::sin(polar) * std::cos(azimuth),
+                                                    std::sin(polar) * std::sin(azimuth), std::cos(polar)}, radius));
+        };
+        for (int stack = 0; stack < stacks; ++stack) {
+            for (int slice = 0; slice < slices; ++slice) {
+                const auto a = point(stack, slice), b = point(stack + 1, slice), c = point(stack + 1, slice + 1),
+                           d = point(stack, slice + 1);
+                if (stack == 0) {
+                    outwardTri(mesh, a, b, c, centre, material);
+                } else if (stack + 1 == stacks) {
+                    outwardTri(mesh, a, b, d, centre, material);
+                } else {
+                    outwardQuad(mesh, a, b, c, d, centre, material);
+                }
+            }
+        }
+    }
+
     /*
-        The wing section behind the engine as on a cutaway drawing: an aluminium skin over the cambered airfoil,
-        sawn off square at both ends where the red cut faces show the front and rear spars. A post holds it
-        from the deck. The airfoil, chord and incidence are those the CFD voxelises.
+        A wing section as on a cutaway drawing: an aluminium skin over the airfoil, sawn off square at both ends
+        where the red cut faces show the front and rear spars. The airfoil, chord and frame are those the CFD
+        voxelises.
     */
-    void cutawayWing(Mesh& mesh, const test_stand::Wing& wing, float deckTop, float deckHalfWidth) {
+    void cutawayWing(Mesh& mesh, const test_stand::FlowObstacle& wing) {
         constexpr Vector4 skin{0.80f, 0.82f, 0.85f, 0};
         constexpr Vector4 cut{0.82f, 0.20f, 0.13f, 0};
         constexpr Vector4 spar{0.30f, 0.32f, 0.36f, 0};
-        const float c = std::cos(wing.incidence_rad), s = std::sin(wing.incidence_rad);
-        // Chord fraction x and height y, in chords, at a spanwise position.
-        const auto point = [&](float x, float y, float span_m) {
-            return meters(wing.leadingEdgeX_m + wing.chord_m * (-c * x - s * y), span_m,
-                          wing.z_m + wing.chord_m * (-s * x + c * y));
-        };
+        // Chord fraction x and height y, in chords, at a fraction of the span.
+        const auto point = [&](float x, float y, float spanFraction) { return toScene(wing.wingPoint(x, y, spanFraction)); };
         constexpr int stations = 28;
         std::array<float, stations + 1> x;
         for (int i = 0; i <= stations; ++i) {
             x[i] = 0.5f * (1 - std::cos(std::numbers::pi_v<float> * float(i) / stations));
         }
-        const auto upper = [&](int i, float span_m) {
-            return point(x[i], wing.airfoil.camberLine(x[i]) + wing.airfoil.halfThickness(x[i]), span_m);
+        const auto upper = [&](int i, float end) {
+            return point(x[i], wing.airfoil.camberLine(x[i]) + wing.airfoil.halfThickness(x[i]), end);
         };
-        const auto lower = [&](int i, float span_m) {
-            return point(x[i], wing.airfoil.camberLine(x[i]) - wing.airfoil.halfThickness(x[i]), span_m);
+        const auto lower = [&](int i, float end) {
+            return point(x[i], wing.airfoil.camberLine(x[i]) - wing.airfoil.halfThickness(x[i]), end);
         };
-        const auto [y0, y1] = wing.spanY_m;
-        const float middle = 0.5f * (y0 + y1);
+        const Vector3 spanDirection{wing.span[0], wing.span[1], wing.span[2]};
         for (int i = 0; i < stations; ++i) {
             const float xm = 0.5f * (x[i] + x[i + 1]);
-            const auto inside = point(xm, wing.airfoil.camberLine(xm), middle);
-            outwardQuad(mesh, upper(i, y0), upper(i + 1, y0), upper(i + 1, y1), upper(i, y1), inside, skin);
-            outwardQuad(mesh, lower(i, y0), lower(i + 1, y0), lower(i + 1, y1), lower(i, y1), inside, skin);
+            const auto inside = point(xm, wing.airfoil.camberLine(xm), 0.5f);
+            outwardQuad(mesh, upper(i, 0), upper(i + 1, 0), upper(i + 1, 1), upper(i, 1), inside, skin);
+            outwardQuad(mesh, lower(i, 0), lower(i + 1, 0), lower(i + 1, 1), lower(i, 1), inside, skin);
             // The cut faces, strip by strip between the surfaces.
-            for (const float end : {y0, y1}) {
-                const Vector3 into{0, end == y0 ? 1.0f : -1.0f, 0};
+            for (const float end : {0.0f, 1.0f}) {
+                const Vector3 into = Vector3Scale(spanDirection, end == 0 ? 1.0f : -1.0f);
                 const auto a = upper(i, end), b = upper(i + 1, end), d = lower(i + 1, end), e = lower(i, end);
                 if (i == 0) {
                     outwardTri(mesh, a, b, d, Vector3Add(b, into), cut);
@@ -518,33 +569,76 @@ namespace {
             }
         }
         // Spars standing just proud of the cut faces.
-        const float spanHalf = 0.5f * (y1 - y0) * unitsPerMeter + 0.006f * unitsPerMeter;
+        const float spanHalf = (0.5f * wing.span_m + 0.006f) * unitsPerMeter;
         for (const float xs : {0.25f, 0.68f}) {
             const float height = 0.86f * wing.airfoil.halfThickness(xs) * wing.chord_m * unitsPerMeter;
-            box(mesh, point(xs, wing.airfoil.camberLine(xs), middle),
-                {0.018f * wing.chord_m * unitsPerMeter, spanHalf, height}, spar, MatrixRotateY(-wing.incidence_rad));
+            box(mesh, point(xs, wing.airfoil.camberLine(xs), 0.5f),
+                {0.018f * wing.chord_m * unitsPerMeter, spanHalf, height}, spar, frameMatrix(wing));
         }
-        // The post, inboard of the deck's edge.
-        const float postY = std::max(y0 + 0.1f * (y1 - y0), std::min(middle, 0.8f * deckHalfWidth));
-        const auto underside = lower(stations / 2, postY);
-        const float post = 0.035f * wing.chord_m * unitsPerMeter;
-        tube(mesh, {underside.x, underside.y, deckTop}, Vector3Add(underside, {0, 0, post}), post, post, spar);
-        box(mesh, {underside.x, underside.y, deckTop + 0.4f * post}, {3 * post, 3 * post, 0.4f * post}, spar);
     }
 
-    // The smoke rake: an upright pipe ahead of the propeller with one nozzle per smoke line pointing aft.
+    // The flow obstacle behind the engine on a post from the deck: a wing section, a flat plate, a cylinder
+    // (rounded at its ends like the CFD's capsule), a sphere or a cube.
+    void flowObstacleMesh(Mesh& mesh, const test_stand::FlowObstacle& obstacle, float deckTop) {
+        using Type = test_stand::FlowObstacleType;
+        constexpr Vector4 skin{0.80f, 0.82f, 0.85f, 0};
+        constexpr Vector4 spar{0.30f, 0.32f, 0.36f, 0};
+        const Vector3 centre = toScene(obstacle.centre_m);
+        switch (obstacle.type) {
+        case Type::camberedWing:
+        case Type::symmetricWing:
+            cutawayWing(mesh, obstacle);
+            break;
+        case Type::flatPlate:
+        case Type::cube:
+            box(mesh, centre, Vector3Scale({0.5f * obstacle.chord_m, 0.5f * obstacle.span_m, 0.5f * obstacle.thickness_m},
+                                           unitsPerMeter), skin, frameMatrix(obstacle));
+            break;
+        case Type::cylinder: {
+            const float radius = 0.5f * obstacle.thickness_m;
+            const float half = std::max(0.5f * obstacle.span_m - radius, 0.0f);
+            const auto a = toScene(obstacle.at(0, -half, 0)), b = toScene(obstacle.at(0, half, 0));
+            tube(mesh, a, b, radius * unitsPerMeter, radius * unitsPerMeter, skin, false);
+            sphere(mesh, a, radius * unitsPerMeter, skin);
+            sphere(mesh, b, radius * unitsPerMeter, skin);
+            break;
+        }
+        case Type::sphere:
+            sphere(mesh, centre, 0.5f * obstacle.thickness_m * unitsPerMeter, skin);
+            break;
+        }
+        // The post up into its middle from the deck.
+        const float post = 0.035f * obstacle.chord_m * unitsPerMeter;
+        if (centre.z > deckTop + post) {
+            tube(mesh, {centre.x, centre.y, deckTop}, centre, post, post, spar);
+            box(mesh, {centre.x, centre.y, deckTop + 0.4f * post}, {3 * post, 3 * post, 0.4f * post}, spar);
+        }
+    }
+
+    // The smoke rake ahead of the propeller with one nozzle per smoke line pointing aft: an upright pipe, or a
+    // level one between two posts.
     void smokeRakeMesh(Mesh& mesh, const test_stand::SmokeRake& rake, float nozzleLength_m, float deckTop,
                        float propellerDiameter_m) {
         constexpr Vector4 pipe{0.55f, 0.57f, 0.58f, 0};
         const float radius = 0.011f * propellerDiameter_m * unitsPerMeter;
-        const Vector3 foot = meters(rake.x_m, rake.y_m, 0);
-        const float top = (rake.z_m[1] + 0.03f * propellerDiameter_m) * unitsPerMeter;
-        tube(mesh, {foot.x, foot.y, deckTop}, {foot.x, foot.y, top}, radius, radius, pipe);
-        box(mesh, {foot.x, foot.y, deckTop + 0.5f * radius}, {4 * radius, 4 * radius, 0.5f * radius}, dark);
+        const float overhang = 0.03f * propellerDiameter_m;
+        const auto post = [&](float y_m, float top_m) {
+            const Vector3 foot = meters(rake.x_m, y_m, 0);
+            tube(mesh, {foot.x, foot.y, deckTop}, {foot.x, foot.y, top_m * unitsPerMeter}, radius, radius, pipe);
+            box(mesh, {foot.x, foot.y, deckTop + 0.5f * radius}, {4 * radius, 4 * radius, 0.5f * radius}, dark);
+        };
+        if (rake.horizontal) {
+            const float z = rake.first_m[1];
+            const float y0 = rake.first_m[0] - overhang, y1 = rake.last_m[0] + overhang;
+            post(y0, z + 0.5f * overhang);
+            post(y1, z + 0.5f * overhang);
+            tube(mesh, meters(rake.x_m, y0, z), meters(rake.x_m, y1, z), radius, radius, pipe);
+        } else {
+            post(rake.first_m[0], rake.last_m[1] + overhang);
+        }
         for (int i = 0; i < rake.count; ++i) {
-            const float t = rake.count > 1 ? float(i) / float(rake.count - 1) : 0.5f;
-            const float z = rake.z_m[0] + (rake.z_m[1] - rake.z_m[0]) * t;
-            tube(mesh, meters(rake.x_m, rake.y_m, z), meters(rake.x_m - nozzleLength_m, rake.y_m, z), 0.4f * radius,
+            const auto [y, z] = rake.nozzle(i);
+            tube(mesh, meters(rake.x_m, y, z), meters(rake.x_m - nozzleLength_m, y, z), 0.4f * radius,
                  0.3f * radius, brass);
         }
     }
@@ -650,14 +744,13 @@ void EngineScene::buildMesh(const EngineSceneState<float>& state, std::vector<En
     const float propellerDiameter_m = state.propellerDiameter_m > 0 ? state.propellerDiameter_m : 2.1f;
     const float deckTop = test_stand::deckHeight_m(state.model, propellerDiameter_m) * unitsPerMeter;
     testStand(mesh, stand, deckTop, rotation, offset);
-    // The wing and the smoke rake stand on the deck, clear of the shaking block.
+    // The flow obstacle and the smoke rake stand on the deck, clear of the shaking block.
     if (wing) {
-        cutawayWing(mesh, test_stand::wing(state.model, propellerDiameter_m), deckTop, stand.deckHalfWidth_m);
+        flowObstacleMesh(mesh, test_stand::flowObstacle(state.model, propellerDiameter_m, flowObstaclePose), deckTop);
     }
     if (smokeLines) {
-        smokeRakeMesh(mesh, test_stand::smokeRake(state.model, propellerDiameter_m, smokeRakePosition),
-                      smokeNozzleLength_m, deckTop,
-                      propellerDiameter_m);
+        smokeRakeMesh(mesh, test_stand::smokeRake(state.model, propellerDiameter_m, smokeRakePosition, smokeRakeHorizontal),
+                      smokeNozzleLength_m, deckTop, propellerDiameter_m);
     }
 }
 
@@ -805,17 +898,17 @@ void EngineScene::advanceSmoke(float dt, const EngineSceneState<float>& state, C
     }
     dt = std::min(dt, 0.1f);
     const float propellerDiameter_m = state.propellerDiameter_m > 0 ? state.propellerDiameter_m : 2.1f;
-    const auto rake = test_stand::smokeRake(state.model, propellerDiameter_m, smokeRakePosition);
+    const auto rake = test_stand::smokeRake(state.model, propellerDiameter_m, smokeRakePosition, smokeRakeHorizontal);
     if (smoke.size() != std::size_t(rake.count)) {
         smoke.clear();
         smoke.resize(std::size_t(rake.count));
     }
     // The nozzles follow the rake as it is moved; the smoke already released drifts on with the air.
     for (int i = 0; i < rake.count; ++i) {
-        const float t = rake.count > 1 ? float(i) / float(rake.count - 1) : 0.5f;
-        smoke[std::size_t(i)].nozzle_m = {rake.x_m - smokeNozzleLength_m, rake.y_m,
-                                          rake.z_m[0] + (rake.z_m[1] - rake.z_m[0]) * t};
+        const auto [y, z] = rake.nozzle(i);
+        smoke[std::size_t(i)].nozzle_m = {rake.x_m - smokeNozzleLength_m, y, z};
     }
+    const float life_s = smokeLife();
     smokeCell_m = field->cell_m;
     const float spacing_m = 0.6f * field->cell_m;
     constexpr std::size_t maxPuffs = 700;
@@ -842,7 +935,7 @@ void EngineScene::advanceSmoke(float dt, const EngineSceneState<float>& state, C
         for (auto puff : line.puffs) {
             puff.age_s += dt;
             puff.fade_s += dt * smokeFadeRate(puff.speed_m_s);
-            if (puff.fade_s >= smokeLife_s || next.size() >= maxPuffs) {
+            if (puff.fade_s >= life_s || next.size() >= maxPuffs) {
                 break;
             }
             carry(*field, puff.position_m, dt);
@@ -887,19 +980,23 @@ void EngineScene::advanceSmoke(float dt, const EngineSceneState<float>& state, C
 }
 
 // Each streakline as smooth translucent tubes from its nozzle through its puffs, one per unbroken run. They widen
-// and fade with age. Like a stream tube, a line is thinner where the air is faster and stretches it.
+// and fade with age. Like a stream tube, a line is thinner where the air is faster and stretches it. Diffused
+// smoke leaves the nozzles wide and faint and is gone sooner.
 void EngineScene::buildSmoke() {
     // Refinement keeps neighbouring puffs close; only a puff flung far within one frame breaks its line.
     const float breakLength = 24 * smokeCell_m;
     const float minStep = 0.05f * smokeCell_m;
+    const float life_s = smokeLife();
+    const float spread = 1 + 1.6f * smokeDiffusion;
+    const float density = 1 - 0.55f * smokeDiffusion;
     const auto radius = [&](float age_s, float speed_m_s) {
         constexpr float calm_m_s = 4;
         const float stretch = std::sqrt(calm_m_s / (calm_m_s + std::max(speed_m_s, 0.0f)));
-        return 0.09f * smokeCell_m * (1 + 0.45f * age_s) * stretch * unitsPerMeter;
+        return 0.09f * smokeCell_m * spread * (1 + 0.45f * age_s) * stretch * unitsPerMeter;
     };
     const auto material = [&](float fade_s) {
-        const float left = std::max(1 - fade_s / smokeLife_s, 0.0f);
-        return Vector4{0.93f, 0.93f, 0.90f, 0.72f * left * left};
+        const float left = std::max(1 - fade_s / life_s, 0.0f);
+        return Vector4{0.93f, 0.93f, 0.90f, 0.72f * density * left * left};
     };
     std::vector<SmokeNode> run;
     for (const auto& line : smoke) {
@@ -933,10 +1030,6 @@ void EngineScene::buildSmoke() {
 }
 
 namespace {
-    Vector3 toScene(const std::array<float, 3>& world_m) {
-        return {world_m[0] * unitsPerMeter, world_m[1] * unitsPerMeter, world_m[2] * unitsPerMeter};
-    }
-
     // Cloth seen from both sides.
     void twoSidedQuad(Mesh& mesh, Vector3 a, Vector3 b, Vector3 c, Vector3 d, Vector4 material) {
         if (Vector3LengthSqr(Vector3CrossProduct(Vector3Subtract(c, a), Vector3Subtract(d, b))) < 1e-14f) {
@@ -1057,10 +1150,66 @@ void EngineScene::setClothSkirt(bool enabled) {
     clothSkirt = enabled;
     if (enabled && engineer && rig) {
         // A fresh skirt is hung below her waist where she stands now.
-        engineer = test_stand::makeEngineer(engineerModel, engineerPropellerDiameter_m);
+        engineer = test_stand::makeEngineer(engineerModel, engineerPropellerDiameter_m, getEngineerFeet_m(),
+                                            getEngineerHeading_rad());
         engineer->setTailsEnabled(false);
         dressSkirt();
     }
+}
+
+void EngineScene::setFlowObstaclePose(const test_stand::FlowObstaclePose& pose) {
+    flowObstaclePose = pose;
+    const auto range = getFlowObstacleOffsetRange();
+    for (int k = 0; k < 3; ++k) {
+        flowObstaclePose.offset_m[k] = std::clamp(pose.offset_m[k], range[k][0], range[k][1]);
+    }
+    ++obstacleVersion;
+}
+
+void EngineScene::setSmokeRakeHorizontal(bool horizontal) {
+    if (horizontal != smokeRakeHorizontal) {
+        smokeRakeHorizontal = horizontal;
+        smoke.clear();
+    }
+}
+
+void EngineScene::setEngineerEnabled(bool enabled) {
+    if (enabled != engineerEnabled) {
+        engineerEnabled = enabled;
+        ++obstacleVersion;
+    }
+}
+
+test_stand::Area EngineScene::getEngineerArea() const {
+    return test_stand::engineerArea(engineerModel, propellerDiameter());
+}
+
+std::array<std::array<float, 2>, 3> EngineScene::getFlowObstacleOffsetRange() const {
+    return test_stand::flowObstacleOffsetRange(engineerModel, propellerDiameter());
+}
+
+std::array<float, 2> EngineScene::getEngineerFeet_m() const {
+    if (engineer) {
+        const auto feet = engineer->getFeet_m();
+        return {feet[0], feet[1]};
+    }
+    return engineerFeet_m.value_or(test_stand::layout(engineerModel).engineer_m);
+}
+
+float EngineScene::getEngineerHeading_rad() const {
+    return engineer ? engineer->getHeading_rad()
+                    : engineerHeading_rad.value_or(test_stand::layout(engineerModel).engineerHeading_rad);
+}
+
+void EngineScene::placeEngineer(std::array<float, 2> feet_m, float heading_rad) {
+    const auto area = getEngineerArea();
+    feet_m = {std::clamp(feet_m[0], area.x_m[0], area.x_m[1]), std::clamp(feet_m[1], area.y_m[0], area.y_m[1])};
+    engineerFeet_m = feet_m;
+    engineerHeading_rad = heading_rad;
+    if (engineer) {
+        engineer->moveTo({feet_m[0], feet_m[1], engineer->getFeet_m()[2]}, heading_rad);
+    }
+    ++obstacleVersion;
 }
 
 Vector3 EngineScene::getEngineerFocus() const {
@@ -1072,9 +1221,16 @@ Vector3 EngineScene::getEngineerFocus() const {
 }
 
 void EngineScene::resetEngineer(EngineSceneModel model, float propellerDiameter_m) {
-    engineer = test_stand::makeEngineer(model, propellerDiameter_m);
     engineerModel = model;
     engineerPropellerDiameter_m = propellerDiameter_m;
+    std::optional<std::array<float, 2>> feet;
+    if (engineerFeet_m) {
+        const auto area = getEngineerArea();
+        feet = {std::clamp((*engineerFeet_m)[0], area.x_m[0], area.x_m[1]),
+                std::clamp((*engineerFeet_m)[1], area.y_m[0], area.y_m[1])};
+    }
+    engineer = test_stand::makeEngineer(model, propellerDiameter_m, feet, engineerHeading_rad);
+    ++obstacleVersion;
     if (!avatar) {
         return;
     }

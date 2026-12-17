@@ -155,8 +155,7 @@ struct VulkanEngineView::Impl {
     std::array<PropellerMoment, propellerSubframes> moments{};
     vk::Format depthFormat = vk::Format::eD16Unorm;      // sampled by the propeller's sub-frames
     vk::Format propellerSumFormat = vk::Format::eR16G16B16A16Sfloat;
-    bool motionBlur = true;
-    bool rollingShutter = true;
+    view_settings::Camera camera;
     EngineSceneState<float> previousState;
     bool havePreviousState = false;
     std::minstd_rand shutterJitter{0x5EED};
@@ -205,20 +204,14 @@ struct VulkanEngineView::Impl {
             view.zoom = std::clamp(view.zoom * std::exp(float(-0.09 * delta)), 2.5f, 2.3f * std::max(13.0f, view.standZoom));
         });
         // F swaps the orbit between the engine and the engineer (the target glides over); K puts the cloth
-        // skirt on the avatar or takes it off; M switches the motion blur and R its rolling shutter; W puts the
-        // wing into the airflow or takes it out and L switches the smoke lines.
+        // skirt on the avatar or takes it off; W puts the flow obstacle into the airflow or takes it out and L
+        // switches the smoke lines. The dashboard's dialogs set the camera's shutter and the rest.
         glfwSetKeyCallback(window.get(), [](GLFWwindow* handle, int key, int, int action, int) {
             if (action != GLFW_PRESS) return;
             auto& view = *static_cast<Impl*>(glfwGetWindowUserPointer(handle));
             if (key == GLFW_KEY_F) {
                 view.focusEngineer = !view.focusEngineer;
                 view.zoom = view.focusEngineer ? 6.0f : view.standZoom;
-            } else if (key == GLFW_KEY_M) {
-                view.motionBlur = !view.motionBlur;
-                view.updateTitle();
-            } else if (key == GLFW_KEY_R) {
-                view.rollingShutter = !view.rollingShutter;
-                view.updateTitle();
             } else if (key == GLFW_KEY_W) {
                 view.scene.setWing(!view.scene.getWing());
                 view.updateTitle();
@@ -321,9 +314,7 @@ struct VulkanEngineView::Impl {
     }
 
     void updateTitle() {
-        std::string title = "Vulkan Engine View - drag to orbit, scroll to zoom, F: engine/engineer, M: motion blur "
-                            + std::string(motionBlur ? "off" : "on") + ", R: rolling shutter "
-                            + std::string(rollingShutter ? "off" : "on") + ", W: wing "
+        std::string title = "Vulkan Engine View - drag to orbit, scroll to zoom, F: engine/engineer, W: flow obstacle "
                             + std::string(scene.getWing() ? "off" : "on") + ", L: smoke lines "
                             + std::string(scene.getSmokeLines() ? "off" : "on") + ", drop a .vrm file to change the engineer";
         if (scene.getCharacterModel()) {
@@ -927,20 +918,30 @@ struct VulkanEngineView::Impl {
         const auto& propeller = scene.getPropellerVertices();
         frameVertices.assign(vertices.begin(), vertices.end());
         frameVertices.insert(frameVertices.end(), propeller.begin(), propeller.end());
-        // Sub-frame 0 is now; the others look back over a jittered shutter so the blades never strobe into place.
-        // Without motion blur the propeller is drawn with the static scene.
+        // Sub-frame 0 is now; the others look back over the camera's shutter span, at a jittered phase so the
+        // blades never strobe into place. With neither motion blur nor a rolling shutter the propeller is drawn
+        // with the static scene.
+        // The shutter in seconds: each row's tent window has a half-width h (stretched by 0.8 to 1.6 per pixel,
+        // about the exposure on average); the rows' windows lie the readout apart from the top row (furthest
+        // back) to the bottom; each pixel shifts its window at random by up to half the jitter.
+        const float readout_s = std::max(camera.readout_s, 0.0f);
+        const float softness = 2.5f * (1 - std::clamp(camera.definition, 0.0f, 1.0f));
+        float window_s = std::max(camera.exposure_s, 0.0f) / 1.2f;
+        // A rolling shutter without motion blur still spreads each window over a couple of sub-frames.
+        window_s = std::max(window_s, 1.5f * readout_s / (float(propellerSubframes - 1) - 1.5f * (3.2f + softness)));
+        const float jitter_s = softness * window_s;
+        const float span_s = readout_s + 3.2f * window_s + jitter_s;
         uint32_t subframeCount = 0;
         float subframePhase = 0;
         const double interval = havePreviousState ? state.time_s - previousState.time_s : 0.0;
-        if (motionBlur && interval > 0 && interval < 0.5 && previousState.model == state.model && !propeller.empty()) {
+        if (span_s > 0 && interval > 0 && interval < 0.5 && previousState.model == state.model && !propeller.empty()) {
             std::uniform_real_distribution<float> unit(0, 1);
-            const double shutter = interval * (0.8 + 0.35 * unit(shutterJitter));
             const float u = unit(shutterJitter);
             subframeCount = propellerSubframes;
             subframePhase = u;
             for (uint32_t k = 0; k < subframeCount; ++k) {
                 const double fraction = k == 0 ? 0.0 : (k - 1 + u) / double(subframeCount - 1);
-                const double back = shutter * fraction;
+                const double back = span_s * fraction;
                 const float f = float(std::min(1.0, back / interval));
                 auto moment = state;
                 const float speed = state.propellerSpeed_rad_s
@@ -1021,26 +1022,19 @@ struct VulkanEngineView::Impl {
             command->draw(total - dustStart, 1, dustStart, 0);
         }
         command->endRenderPass();
-        // The rolling shutter keeps a fairly long exposure, about a third of the global shutter's, so the blades
-        // still blur. The window's centre slides over most of the span from the top row (further back)
-        // to the bottom row (more recent), which visibly skews and bends the blades without making them crisp.
-        // Each pixel also shifts and stretches its window at random, a new pattern every frame, which dissolves
-        // the ghost copies of the blades into fine grain.
+        // Each row's exposure window slides from the top row (further back) to the bottom row (more recent),
+        // which skews and bends the blades; a global shutter (no readout) exposes every row alike. Each pixel
+        // also shifts and stretches its window at random, a new pattern every frame, which dissolves the ghost
+        // copies of the blades into fine grain; the less defined, the wider the shift.
         BlurPush blur{};
         blur.count = blurring ? subframeCount : 0;
         blur.phase = subframePhase;
         blur.seed = uint32_t(shutterJitter());
-        if (rollingShutter && subframeCount > 1) {
-            blur.halfWidth = 0.2f;
-            blur.jitter = 0.25f;
-            blur.centreTop = 0.8f;
-            blur.centreBottom = 0.2f;
-        } else {
-            // The global shutter dithers too: each pixel weighs a random, wide part of the whole span, which
-            // averages to an even mix over frames but breaks the ghost copies into the same soft grain.
-            blur.centreTop = blur.centreBottom = 0.5f;
-            blur.halfWidth = 0.6f;
-            blur.jitter = 0.6f;
+        if (blurring) {
+            blur.halfWidth = window_s / span_s;
+            blur.jitter = jitter_s / span_s;
+            blur.centreBottom = (1.6f * window_s + 0.5f * jitter_s) / span_s;
+            blur.centreTop = blur.centreBottom + readout_s / span_s;
         }
         if (blurring) {
             // Each sub-frame's propeller adds its weighted colour into one image; its own depth buffer is
@@ -1108,5 +1102,58 @@ std::string VulkanEngineView::loadAvatar(const std::filesystem::path& path) {
     return impl->avatarError;
 }
 std::string VulkanEngineView::getAvatarName() const { return impl->scene.getAvatarName(); }
-void VulkanEngineView::setSmokeRakePosition(float position) { impl->scene.setSmokeRakePosition(position); }
-float VulkanEngineView::getSmokeRakePosition() const { return impl->scene.getSmokeRakePosition(); }
+
+view_settings::Settings VulkanEngineView::getSettings() const {
+    const auto& scene = impl->scene;
+    view_settings::Settings settings;
+    settings.camera = impl->camera;
+    settings.smoke = {scene.getSmokeLines(), scene.getSmokeRakePosition(), scene.getSmokeRakeHorizontal(),
+                      scene.getSmokeDiffusion()};
+    settings.engineer = {scene.getEngineerEnabled(), scene.getEngineerFeet_m(), scene.getEngineerHeading_rad()};
+    const auto& pose = scene.getFlowObstaclePose();
+    settings.obstacle = {scene.getWing(), int(pose.type), pose.offset_m, pose.yaw_rad, pose.pitch_rad, pose.roll_rad};
+    return settings;
+}
+
+void VulkanEngineView::setSettings(const view_settings::Settings& settings) {
+    auto& scene = impl->scene;
+    const auto before = getSettings();
+    impl->camera = {std::clamp(settings.camera.exposure_s, 0.0f, view_settings::maxExposure_s),
+                    std::clamp(settings.camera.readout_s, 0.0f, view_settings::maxReadout_s),
+                    std::clamp(settings.camera.definition, 0.0f, 1.0f)};
+    scene.setSmokeLines(settings.smoke.enabled);
+    scene.setSmokeRakePosition(settings.smoke.position);
+    scene.setSmokeRakeHorizontal(settings.smoke.horizontal);
+    scene.setSmokeDiffusion(settings.smoke.diffusion);
+    scene.setEngineerEnabled(settings.engineer.enabled);
+    if (settings.engineer.feet_m != before.engineer.feet_m || settings.engineer.heading_rad != before.engineer.heading_rad) {
+        scene.placeEngineer(settings.engineer.feet_m, settings.engineer.heading_rad);
+    }
+    scene.setWing(settings.obstacle.enabled);
+    const auto& o = settings.obstacle;
+    const auto& b = before.obstacle;
+    if (o.type != b.type || o.offset_m != b.offset_m || o.yaw_rad != b.yaw_rad || o.pitch_rad != b.pitch_rad
+        || o.roll_rad != b.roll_rad) {
+        const int type = ((o.type % test_stand::flowObstacleTypeCount) + test_stand::flowObstacleTypeCount)
+                         % test_stand::flowObstacleTypeCount;
+        scene.setFlowObstaclePose({test_stand::FlowObstacleType(type), o.offset_m, o.yaw_rad, o.pitch_rad, o.roll_rad});
+    }
+    if (settings.smoke.enabled != before.smoke.enabled || settings.obstacle.enabled != before.obstacle.enabled) {
+        impl->updateTitle();
+    }
+}
+
+view_settings::Ranges VulkanEngineView::getRanges() const {
+    const auto& scene = impl->scene;
+    view_settings::Ranges ranges;
+    const auto area = scene.getEngineerArea();
+    ranges.engineerArea_m = {area.x_m, area.y_m};
+    ranges.obstacleOffset_m = scene.getFlowObstacleOffsetRange();
+    for (int i = 0; i < test_stand::flowObstacleTypeCount; ++i) {
+        ranges.obstacleNames.emplace_back(test_stand::flowObstacleName(test_stand::FlowObstacleType(i)));
+    }
+    const auto stand = test_stand::layout(impl->viewModel);
+    ranges.engineerDefaultFeet_m = stand.engineer_m;
+    ranges.engineerDefaultHeading_rad = stand.engineerHeading_rad;
+    return ranges;
+}

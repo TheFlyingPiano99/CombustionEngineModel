@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 #include "engine_block.hpp"
+#include "view_settings.hpp"
 
 // Scales of the engine-dependent instruments, so each engine's normal range fills the dials.
 struct EngineGaugeRanges {
@@ -42,7 +43,7 @@ struct InertiaStarterReading {
 // Engine readings shown on the dashboard in one frame.
 struct EngineDashboardData {
     std::string engineName = "V8 AIRCRAFT ENGINE";
-    std::string avatarName;                       // engineer avatar on the 3D test stand; empty hides the selector
+    std::string avatarName;                       // engineer avatar on the 3D test stand, shown in the avatar dialog
     EngineGaugeRanges ranges;
     bool hasLubricationSystem = true;             // false hides the oil gauge (a two-stroke burns its oil)
     bool hasCoolingSystem = true;                 // false hides the coolant gauge (air-cooled engines)
@@ -73,9 +74,10 @@ struct EngineDashboardData {
     float audioBuffer_ms = 100;                   // audio queued ahead of playback; longer rides out stutter
     float audioSampleRate_kHz = 25;               // exhaust pressure sampling rate = simulation step rate
     bool audioSampleRateReduced = false;          // lowered automatically below the chosen rate against stutter
-    std::optional<float> smokeRakePosition;       // smoke rake across the stand (-1 left .. 1 right); empty hides it
+    std::optional<view_settings::Settings> viewSettings;   // the 3D view's; empty hides its dialog buttons
+    view_settings::Ranges viewRanges;
     std::optional<PropellerPitchReading> propellerPitch;   // empty for a fixed-pitch propeller: no pitch plate
-    bool starterEngaged = false;                  // the starter button is held
+    int starterSwitch = 0;                        // starter switch held up (+1, engage) / down (-1, wind) / 0
     std::optional<InertiaStarterReading> inertiaStarter;   // empty for an electric starter
     bool overspeed = false;                       // over the red line: the ignition has been switched off
     bool clutchEngaged = false;
@@ -94,8 +96,6 @@ struct EngineControlInput {
     float gearRatioChange = 0;                    // change of the propeller gear ratio this frame
     int audioBufferChange = 0;                    // steps up / down the audio buffer sizes this frame
     int audioSampleRateChange = 0;                // steps up / down the audio sample rates this frame
-    float smokeRakeChange = 0;                    // nudge of the smoke rake position (-1..1) this frame
-    std::optional<float> smokeRakePosition;       // set while the smoke rake slider is dragged
     float pitchChange_deg = 0;                    // change of the commanded propeller blade angle this frame
     std::optional<float> throttlePosition;        // set while a lever is dragged with the mouse
     std::optional<float> mixturePosition;
@@ -103,14 +103,15 @@ struct EngineControlInput {
     bool toggleMute = false;
     bool toggleTipVortexSound = false;
     bool togglePropwashSound = false;
-    bool starterHeld = false;
+    int starterSwitch = 0;                        // +1 held up (engage / crank), -1 held down (wind), 0 released
     std::vector<std::size_t> toggledMagnetos;
     bool toggleAllMagnetos = false;
     bool toggleClutch = false;
     bool togglePause = false;
     bool reset = false;
     int engineChange = 0;                         // +1 / -1: switch to the next / previous engine
-    bool nextAvatar = false;                      // swap the engineer for the next avatar
+    int avatarChange = 0;                         // +1 / -1: swap the engineer for the next / previous avatar
+    std::optional<view_settings::Settings> viewSettings;   // set when a dialog changed the 3D view's settings
 };
 
 /*
@@ -132,20 +133,24 @@ struct EngineControlInput {
                            busy CPU keeps up with real time. The rate drops below the chosen one automatically
                            while the sound would stutter (shown in amber as AUTO) and climbs back once it is smooth
         T / W              propeller tip vortex / propwash sound on / off
-        S                  starter (hold); an inertia starter winds its flywheel up while held and cranks the
-                           engine with it when released
+        S / D              inertia starter switch held down / up: S winds the flywheel up, D meshes the jaw and
+                           cranks the engine with it; released, the switch springs back to neutral and the
+                           flywheel coasts. Either key cranks an electric starter while held
         M                  all magnetos on / off;  1-9 toggle a single magneto
         C                  clutch engage / disengage
         P or Space         pause / resume
         R                  reset the engine
         E / Shift+E        next / previous engine type
-        A                  next engineer avatar
+        A / Shift+A        next / previous engineer avatar
         Esc                quit
     Mouse: drag the levers, click the magneto switches, the mute lamp and the propeller sound lamps, hold the starter
-    button, click the gear ratio arrows or turn the mouse wheel over the gear ratio window, click the arrows on the
-    engine name plate, the avatar plate, the audio buffer and sample rate plates (or turn the mouse wheel over
-    them), drag the smoke rake slider or turn the mouse wheel over it, hold the pitch plate's arrows (or turn the
-    mouse wheel over it).
+    switch up or down (or the electric starter button), click the gear ratio arrows or turn the mouse wheel over the
+    gear ratio window, click the arrows on the engine name plate, the audio buffer and sample rate plates (or turn
+    the mouse wheel over them), hold the pitch plate's arrows (or turn the mouse wheel over it).
+
+    The CAMERA, SMOKE, AVATAR and OBSTACLE buttons in the header open floating dialogs for the 3D view: drag them by
+    their title bars, close them with their X. Their sliders are dragged (or turned with the mouse wheel), their
+    lamps and buttons clicked. Several can be open at once; the one clicked last is on top.
 */
 class GUI {
 public:
@@ -178,10 +183,29 @@ private:
         float coolantTemperature_K;
     };
 
+    // The floating configuration dialogs of the 3D view.
+    enum class Dialog { camera, smoke, avatar, obstacle };
+    static constexpr std::size_t dialogCount = 4;
+    struct DialogState {
+        bool open = false;
+        bool placed = false;
+        float x = 0, y = 0;
+    };
+
+    // Handles the mouse over the open dialogs; true when they took it, so the panel underneath ignores it.
+    bool readDialogInput(EngineControlInput& input);
+    void drawDialogs(const EngineDashboardData& data);
+
     std::deque<HistoryPoint> history;
     int draggedLever = -1;                        // lever held by the mouse: throttle, mixture, volume
-    bool draggingSmokeRake = false;               // smoke rake slider knob held by the mouse
-    bool smokeRakeShown = false;                  // the last frame drew the smoke rake slider
+    std::array<DialogState, dialogCount> dialogs{};
+    std::vector<Dialog> dialogOrder;              // open dialogs, the topmost last
+    int draggedDialog = -1;                       // dialog dragged by its title bar
+    float dragOffsetX = 0, dragOffsetY = 0;
+    int activeDialog = -1, activeControl = -1;    // slider held by the mouse
+    std::optional<view_settings::Settings> shownSettings;   // as the last frame drew them
+    view_settings::Ranges shownRanges;
+    std::string shownAvatarName;
     bool pitchShown = false;                      // the last frame drew the propeller pitch plate
     std::array<float, 10> needles{};               // damped instrument needle positions
     bool needlesPrimed = false;
