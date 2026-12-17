@@ -2509,6 +2509,52 @@ void starterCranksOnlyAtCrankingSpeed() {
     near(engine.getStarterTorque_Nm(), 0, 0, "A released starter delivers no torque");
 }
 
+void inertiaStarterWindsUpAndCranks() {
+    // Magnetos off; a strong winding motor so the flywheel is wound up within a short test.
+    auto engine = createV8AircraftEngine<double>({.throttle = 0.1});
+    for (std::size_t magneto = 0; magneto < engine.getMagnetoCount(); ++magneto) {
+        engine.setMagnetoEnabled(magneto, false);
+    }
+    auto parameters = engine.getInertiaStarterParameters();
+    parameters.motorStallTorque_Nm = 60;
+    engine.configureInertiaStarter(parameters);
+    const auto run = [&](double duration_s, auto&& probe) {
+        for (double t = 0; t < duration_s; t += 1e-5) {
+            engine.evolveState(1e-5);
+            probe();
+        }
+    };
+    engine.setInertiaStarterWinding(true);
+    run(0.5, [] {});
+    const auto wound = engine.getInertiaStarterStatus().value();
+    require(wound.phase == InertiaStarterPhase::winding && wound.flywheelSpeed_rpm > 8000,
+            "Holding the starter must wind the flywheel up");
+    require(std::abs(engine.getCranckshaftRPM()) < 5, "Winding must not turn the crankshaft");
+
+    engine.setInertiaStarterWinding(false);
+    const double capacity_Nm = parameters.clutchSlipTorque_Nm * parameters.clutchBreakawayFactor;
+    double peakTorque_Nm = 0, peak_rpm = 0;
+    bool slipped = false;
+    run(1.0, [&] {
+        const auto status = engine.getInertiaStarterStatus().value();
+        peakTorque_Nm = std::max(peakTorque_Nm, status.clutchTorque_Nm);
+        slipped = slipped || status.slipPower_W > 0;
+        peak_rpm = std::max(peak_rpm, engine.getCranckshaftRPM());
+    });
+    const auto cranking = engine.getInertiaStarterStatus().value();
+    require(cranking.phase == InertiaStarterPhase::meshed, "Releasing a wound starter must mesh the jaw");
+    require(slipped && peakTorque_Nm <= capacity_Nm * (1 + 1e-9), "The slip clutch must limit the cranking torque");
+    require(cranking.flywheelEnergy_J < wound.flywheelEnergy_J, "Cranking must draw on the flywheel's energy");
+    require(peak_rpm > 50 && peak_rpm < wound.flywheelSpeed_rpm / parameters.reductionRatio * 1.3,
+            "The jaw must crank the engine at about the flywheel speed over the reduction ratio");
+
+    // A firing engine overruns the jaw, which is thrown out.
+    engine.getCrankshaft()->setSpeed_rad_s(1000 * std::numbers::pi / 30);
+    engine.evolveState(1e-5);
+    require(engine.getInertiaStarterStatus()->phase == InertiaStarterPhase::idle,
+            "An overrunning engine must throw the starter jaw out");
+}
+
 void oilAndCoolantCarryTheFrictionHeat() {
     // A float wall creeping towards its coolant changes by less than a float ulp per step; it must still move.
     FuelComposition<float> air;
@@ -2575,7 +2621,7 @@ int main() {
         atmosphericPropagationModelsOutdoorPaths, propellerSoundFollowsBladesAndSlipstream,
         pipeWallExchangesHeatWithGasAndSurroundings, v12AircraftEngineFiresInMerlinOrder,
         v8AircraftEngineFiresInOrder, engineWorkThreadRunsInRealTimeAndStopsSafely,
-        throttleAndMixtureControlTheV8Intake, injectedLiquidFuelJoinsTheCharge, starterCranksOnlyAtCrankingSpeed,
+        throttleAndMixtureControlTheV8Intake, injectedLiquidFuelJoinsTheCharge, starterCranksOnlyAtCrankingSpeed, inertiaStarterWindsUpAndCranks,
         oilAndCoolantCarryTheFrictionHeat,
         cfdActuatorDiscDrivesMomentumTheorySlipstream, cfdOpenBoundariesDrawInStillAir, cfdWingSwitchesInAndOutOfTheSlipstream, bladeElementPropellerCouplesWithCFD, propellerThrustPullsTheEngineBlockForward, cfdThreadFollowsTheEngineTime,
         engineerSkirtAndHairBlowInTheSlipstream, characterRestPoseSkinsToTheBindPose,

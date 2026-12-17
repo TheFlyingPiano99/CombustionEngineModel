@@ -491,8 +491,13 @@ private:
                     mass[3] += burned * (T(1) + oxygenPerFuel);
                     energy += burned * heatingValue;
                     // The flame goes out once the remaining mixture is below the lean flammability limit
-                    // (equivalence ratio 0.5); otherwise residual gas would ignite every incoming fresh charge.
-                    if (mass[4] == T(0) || (mass[1] + mass[2]) * oxygenPerFuel < T(0.5) * mass[4]) {
+                    // (equivalence ratio 0.5), or once the fuel that can still burn is diluted by the burnt gas
+                    // to a twentieth of a stoichiometric charge's; otherwise residual gas would ignite every incoming
+                    // fresh charge. Near stoichiometric, fuel and oxygen burn down together, and only the
+                    // dilution limit ends the flame.
+                    const T burnable = std::min(mass[1] + mass[2], mass[4] / oxygenPerFuel);
+                    if (mass[4] == T(0) || (mass[1] + mass[2]) * oxygenPerFuel < T(0.5) * mass[4]
+                        || burnable * oxygenPerFuel < T(0.05) * T(0.23)) {   // air is 23 % oxygen
                         burning = false;
                         induction = T(0);
                     }

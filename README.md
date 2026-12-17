@@ -41,7 +41,9 @@ double force_N = (pressure_kPa - 101.325) * 1000 * 0.005;
 ```
 
 The optional spark argument requests ignition during this timestep.
-`flameIgnited` persists across calls while gaseous fuel and oxygen remain.
+`flameIgnited` persists across calls while gaseous fuel and oxygen remain. The flame goes out once the
+burnable mixture (the fuel the oxygen can still burn) has fallen to 5 % of a stoichiometric charge, so a
+burned-out cylinder does not carry its flame into the next fresh charge.
 `autoignitionIntegral` stores the unburned parcel's induction history; reset both
 when replacing the parcel with a fresh charge. Zero timesteps do not latch sparks.
 Burning consumes vapor and gas proportionally, never liquid directly.
@@ -283,7 +285,9 @@ default load settles near 1700 propeller rpm in this model (about 1000 rpm at 10
 `createTwoStrokeEngine()` builds a 50 cc single whose optional parts are all off by default: it then breathes
 from an always-fresh premix injector and drives a bare geared shaft. `twoStrokePropellerEngineParameters<T>()`
 fits it for the test stand: a slide carburettor with a 3 kg tank, a direct-drive two-blade 22 × 9 inch wooden
-propeller and a 20 N·m hobby starter (compression alone needs about 20 N·m on the crank). It has no oil
+propeller and a 20 N·m hobby starter (compression alone needs about 20 N·m on the crank). The one-piece
+wooden propeller has fixed pitch (`PropellerParameters::variablePitch = false`). The throttle's idle stop
+leaves 2 % of the 16 mm bore open, so the closed throttle really throttles the engine. It has no oil
 circuit (the oil is mixed into the fuel) and no coolant, so the dashboard blanks those gauges. In this model it
 settles near 4900 rpm at full throttle and makes only about 1 kW, less than a real 50 cc engine, because its
 breathing is simplified.
@@ -534,6 +538,18 @@ higher ratio turns the propeller slower, so it loads the engine less and the eng
 restores the factory ratio. The TIP VORTEX and PROPWASH lamps in the top-right corner of the tachometer plate
 switch the propeller sounds; click them or use the keys.
 
+The V8 and V12 propellers have variable pitch. The PITCH plate on the second header row shows the blade
+angle at 0.75 radius, with a scale from the fine stop (F) to the coarse stop (C). A brass pointer marks where
+the blades are, an amber tick where they are commanded, and a mark under the scale the design pitch (18.8°
+for both propellers). Hold the brass arrows or **]** / **[** to turn the blades coarser or finer by 8°/s
+(2°/s with Shift), or turn the mouse wheel over the plate for 1° steps. The hub's actuator follows at 12°/s,
+so the blades and the load swing smoothly. The blade element model and the 3D blades turn every section by
+the same offset from the design angle. The stops (`PropellerPitchControlParameters`) run from −21° to +24°
+around the design pitch, about −2° to 43° at 0.75 radius. At the fine stop the blades sit near zero lift and
+absorb only about a tenth of the design power, so the propeller barely loads the engine. At the coarse stop
+they are stalled and absorb roughly twice the design power. The two-stroke's fixed wooden propeller has no
+pitch plate.
+
 The separate **Vulkan Engine View** shows the selected engine, its mounts, propeller and exhaust in toon
 shading. Each engine has its own model and stand: the V8 with its two header banks, the Merlin-style V12 with
 six ejector stubs per bank and a three-blade propeller, and the finned two-stroke with a single expansion pipe
@@ -661,6 +677,7 @@ model you choose (VRoid Hub and similar sites list each model's terms).
 | + / - | Louder / quieter |
 | V | Mute / unmute (raising the volume also unmutes) |
 | G / Shift+G | Propeller gear ratio up / down by 0.05 |
+| ] / [ (hold) | Propeller pitch coarser / finer (V8 and V12; hold Shift for slow) |
 | B / Shift+B | Audio buffer longer / shorter (less stutter vs. less lag) |
 | K / Shift+K | Highest audio sample rate up / down (lowered automatically while the sound would stutter) |
 | T | Propeller tip vortex sound on / off |

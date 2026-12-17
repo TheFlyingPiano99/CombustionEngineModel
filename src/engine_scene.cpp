@@ -94,10 +94,11 @@ namespace {
     /*
         A tractor blade along +Z of the hub frame, turning toward -Y and pulling toward +X. Stations give a
         round shank, a planform widest at 60% radius and a rounded tip; the pitch angle follows the constant
-        geometric pitch of the propeller's design, and the sections are cambered airfoils thinning toward the tip.
+        geometric pitch of the propeller's design, every section turned by the pitch control's offset as the hub
+        turns the blade about its span, and the sections are cambered airfoils thinning toward the tip.
     */
-    void blade(Mesh& mesh, Vector3 hub, Matrix spin, float radius, float pitchToDiameter, Vector4 paint,
-               Vector4 tipPaint) {
+    void blade(Mesh& mesh, Vector3 hub, Matrix spin, float radius, float pitchToDiameter, float pitchOffset_rad,
+               Vector4 paint, Vector4 tipPaint) {
         struct Station {
             float r, chord, thickness;
         };
@@ -110,7 +111,7 @@ namespace {
         const float pitchPerRadius = 2 * pitchToDiameter;
         const auto section = [&](const Station& s) {
             std::array<Vector3, 2 * sides - 2> ring;
-            const float beta = std::atan(pitchPerRadius / (tau * s.r));
+            const float beta = std::atan(pitchPerRadius / (tau * s.r)) + pitchOffset_rad;
             const float chord = s.chord * radius;
             const Vector3 alongChord{-std::sin(beta), std::cos(beta), 0}; // leading to trailing edge
             const Vector3 suction{std::cos(beta), std::sin(beta), 0};     // faces forward
@@ -673,7 +674,8 @@ void EngineScene::buildPropeller(const EngineSceneState<float>& state, std::vect
     const unsigned bladeCount = std::max(1u, state.propellerBladeCount);
     for (unsigned index = 0; index < bladeCount; ++index) {
         const float angle = tau * float(index) / float(bladeCount);
-        blade(mesh, hub, MatrixRotateX(angle), bladeRadius, state.propellerPitchToDiameter, paint, tipPaint);
+        blade(mesh, hub, MatrixRotateX(angle), bladeRadius, state.propellerPitchToDiameter,
+              state.propellerPitchOffset_rad, paint, tipPaint);
     }
     // The spinner is sized on the V8's 2.1 m propeller.
     const float k = propellerDiameter_m / 2.1f;

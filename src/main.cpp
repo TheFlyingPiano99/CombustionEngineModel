@@ -12,6 +12,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numbers>
 #include <optional>
 #include <string>
 #include <thread>
@@ -206,6 +207,14 @@ namespace {
                     }
                     // The propeller sound follows the propeller's speed and the power it turns into slipstream.
                     audio.setPropellerOperatingPoint(engine.getDriveshaftRPM(), engine.getDriveshaftLoadPower_W());
+                    if (const auto starter = engine.getInertiaStarterStatus()) {
+                        audio.setStarterOperatingPoint({.flywheelRPM = starter->flywheelSpeed_rpm,
+                                                        .motorRunning = starter->phase == InertiaStarterPhase::winding,
+                                                        .meshed = starter->phase == InertiaStarterPhase::meshed,
+                                                        .loadFraction = starter->loadFraction,
+                                                        .slipSpeed_rad_s = starter->slipSpeed_rad_s,
+                                                        .slipPower_W = starter->slipPower_W});
+                    }
                     // The exhaust pipes resonate at the speed of sound in the gas they hold.
                     audio.setExhaustGasTemperature(meanExhaustTemperature_K(engine, exhaustPipes));
                     audio.synthesizeAudio(samples, samplePeriod_s);
@@ -334,10 +343,15 @@ namespace {
         } else if (input.mixtureChange != 0) {
             engine.setMixture(std::clamp(engine.getMixture() + input.mixtureChange, 0.0f, 1.0f));
         }
-        // The electric starter cranks the crankshaft while its key is held; it cannot spin it past cranking speed
+        // An inertia starter winds its flywheel up while the button is held and meshes on release; an electric
+        // starter cranks the crankshaft while it is held. Neither can spin the engine past cranking speed.
         if (input.starterHeld != starterEngaged) {
             starterEngaged = input.starterHeld;
-            engine.setStarterEngaged(starterEngaged);
+            if (engine.hasInertiaStarter()) {
+                engine.setInertiaStarterWinding(starterEngaged);
+            } else {
+                engine.setStarterEngaged(starterEngaged);
+            }
         }
         const std::size_t magnetoCount = engine.getMagnetoCount();
         if (input.toggleAllMagnetos) {
@@ -359,6 +373,15 @@ namespace {
         if (input.gearRatioChange != 0) {
             const float ratio = std::round((engine.getTransmissionGearRatio() + input.gearRatioChange) * 100) / 100;
             engine.setTransmissionGearRatio(std::clamp(ratio, minimumGearRatio, maximumGearRatio));
+        }
+        // The pitch buttons move the commanded blade angle (clamped to the stops); the hub's actuator follows at
+        // its own rate, so the blades and the load swing smoothly.
+        if (input.pitchChange_deg != 0) {
+            const auto pitch = engine.getPropellerPitchStatus();
+            if (pitch && pitch->variablePitch && pitch->mode == PropellerPitchMode::manual) {
+                engine.setPropellerCommandedPitchOffset_rad(pitch->commandedPitchOffset_rad
+                                                            + input.pitchChange_deg * std::numbers::pi_v<float> / 180);
+            }
         }
     }
 
@@ -553,6 +576,7 @@ int main(int argc, char** argv) {
         bool paused = false;
         bool failed = false;
         bool starterEngaged = false;
+        bool overspeed = false;
         float volume = initialVolume;
         bool muted = false;
         audio.setVolume(volume * volume);
@@ -594,7 +618,7 @@ int main(int argc, char** argv) {
                 startEngine(engine, samplePeriod_s);
                 audio.start(engine, profile->exhaustPipes, samplePeriod_s);
                 audioRate.settle();
-                paused = failed = starterEngaged = false;
+                paused = failed = starterEngaged = overspeed = false;
                 flowStartTime_s = flowStartMass_kg = flowStartFuel_kg = 0;
                 carburettorFlow_kg_s = fuelFlow_kg_s = 0;
                 data.manifoldPressure_kPa = data.exhaustTemperature_K = std::numeric_limits<float>::quiet_NaN();
@@ -629,6 +653,26 @@ int main(int argc, char** argv) {
             }
             try {
                 applyControls(engine, input, starterEngaged);
+            } catch (const std::exception& error) {
+                status = error.what();
+            }
+            // Overspeed protection: above the red line the ignition is cut (the magnetos switched off) and the
+            // OVERSPEED lamp stays lit until the engine is back below the top of the green arc.
+            try {
+                const float crankRPM = engine.getCranckshaftRPM();
+                if (crankRPM > profile->ranges.tachometerRedFrom_rpm) {
+                    if (!overspeed) {
+                        status = "OVERSPEED - ignition switched off";
+                    }
+                    overspeed = true;
+                    for (std::size_t magneto = 0; magneto < engine.getMagnetoCount(); ++magneto) {
+                        if (engine.getMagnetoEnabled(magneto)) {
+                            engine.setMagnetoEnabled(magneto, false);
+                        }
+                    }
+                } else if (crankRPM < profile->ranges.tachometerGreenTo_rpm) {
+                    overspeed = false;
+                }
             } catch (const std::exception& error) {
                 status = error.what();
             }
@@ -745,8 +789,28 @@ int main(int argc, char** argv) {
             data.audioSampleRate_kHz = float(audioSampleRates_Hz[audioRate.getLevel()] / 1000);
             data.audioSampleRateReduced = audioRate.isReduced();
             data.starterEngaged = starterEngaged;
+            data.overspeed = overspeed;
+            data.inertiaStarter.reset();
+            if (const auto starter = engine.getInertiaStarterStatus()) {
+                const auto parameters = engine.getInertiaStarterParameters();
+                data.inertiaStarter = InertiaStarterReading{
+                    .flywheelRPM = starter->flywheelSpeed_rpm,
+                    .flywheelFraction = starter->flywheelSpeed_rpm / parameters.motorNoLoadSpeed_rpm,
+                    .winding = starter->phase == InertiaStarterPhase::winding,
+                    .meshed = starter->phase == InertiaStarterPhase::meshed,
+                    .slipping = starter->slipPower_W > 1};
+            }
             data.clutchEngaged = engine.isClutchEngaged();
             data.gearRatio = engine.getTransmissionGearRatio();
+            data.propellerPitch.reset();
+            if (const auto pitch = engine.getPropellerPitchStatus(); pitch && pitch->variablePitch) {
+                constexpr float degree = std::numbers::pi_v<float> / 180;
+                const float design_rad = pitch->bladeAngle75_rad - pitch->pitchOffset_rad;
+                data.propellerPitch = PropellerPitchReading{
+                    pitch->bladeAngle75_rad / degree, (design_rad + pitch->commandedPitchOffset_rad) / degree,
+                    (design_rad + pitch->fineStop_rad) / degree, (design_rad + pitch->coarseStop_rad) / degree,
+                    design_rad / degree};
+            }
             data.paused = paused;
             data.magnetosEnabled.resize(engine.getMagnetoCount());
             for (std::size_t magneto = 0; magneto < data.magnetosEnabled.size(); ++magneto) {

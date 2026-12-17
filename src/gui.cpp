@@ -601,6 +601,7 @@ namespace {
         Rectangle gearDownButton;
         Rectangle fuelGauge;                   // fuel reserve sight glass in the opposite corner
         Vector2 lowFuelLamp;
+        Vector2 overspeedLamp;                 // below the LOW FUEL lamp
         Vector2 tipVortexLamp;                 // propeller sound switches in the top right corner
         Vector2 propwashLamp;
         Rectangle nameplate;                   // engine name plate with the engine selector arrows
@@ -616,6 +617,10 @@ namespace {
         Rectangle audioRateDownButton;
         Rectangle smokePlate;                  // smoke rake position slider
         Rectangle smokeSlot;
+        Rectangle pitchPlate;                  // propeller pitch: blade angle scale and the coarse / fine arrows
+        Rectangle pitchScale;
+        Rectangle pitchCoarseButton;
+        Rectangle pitchFineButton;
     };
 
     Layout computeLayout(std::size_t magnetoCount) {
@@ -664,6 +669,7 @@ namespace {
         layout.gearDownButton = {buttonX, layout.gearWindow.y + 11, 22, 11};
         layout.fuelGauge = {tach.x + 14, layout.gearWindow.y, 78, 20};
         layout.lowFuelLamp = {tach.x + 22, tach.y + 22};
+        layout.overspeedLamp = {tach.x + 22, tach.y + 46};
         layout.tipVortexLamp = {tach.x + tach.width - 22, tach.y + 22};
         layout.propwashLamp = {tach.x + tach.width - 22, tach.y + 46};
 
@@ -687,6 +693,11 @@ namespace {
         layout.audioRateDownButton = {rateButtonX, rowMiddle + 1, 22, 11};
         layout.smokePlate = {layout.audioRatePlate.x + layout.audioRatePlate.width + 12, rowY, 260, rowHeight};
         layout.smokeSlot = {layout.smokePlate.x + 64, rowMiddle - 2, layout.smokePlate.width - 64 - 20, 4};
+        layout.pitchPlate = {layout.smokePlate.x + layout.smokePlate.width + 12, rowY, 240, rowHeight};
+        layout.pitchScale = {layout.pitchPlate.x + 64, rowMiddle - 2, 60, 4};
+        const float pitchButtonX = layout.pitchPlate.x + layout.pitchPlate.width - 28;
+        layout.pitchCoarseButton = {pitchButtonX, rowMiddle - 12, 22, 11};
+        layout.pitchFineButton = {pitchButtonX, rowMiddle + 1, 22, 11};
         return layout;
     }
 
@@ -787,6 +798,22 @@ namespace {
         drawEngraved("LOW FUEL", layout.lowFuelLamp.x + 14, layout.lowFuelLamp.y - 5, 10, cream);
     }
 
+    /*
+        Inertia starter beside its button: the flywheel speed as a bar (amber while the motor winds it, green while
+        the jaw cranks the engine, red while the slip clutch slips) and in thousands of rpm.
+    */
+    void drawInertiaStarter(Vector2 button, const InertiaStarterReading& starter) {
+        const char* state = starter.meshed ? "STARTER  MESHED" : starter.winding ? "STARTER  WINDING" : "STARTER";
+        drawEngraved(state, button.x + 26, button.y - 14, 10, cream);
+        const Rectangle bar{button.x + 26, button.y + 1, 68, 7};
+        DrawRectangleRec({bar.x - 1, bar.y - 1, bar.width + 2, bar.height + 2}, brassDark);
+        DrawRectangleRec(bar, {6, 6, 5, 255});
+        const Color fill = starter.slipping ? lampRed : starter.meshed ? lampGreen : lampAmber;
+        DrawRectangleRec({bar.x, bar.y, bar.width * std::clamp(starter.flywheelFraction, 0.0f, 1.0f), bar.height},
+                         Fade(fill, 0.75f));
+        drawText(format("%4.1fK", starter.flywheelRPM / 1000), bar.x + bar.width + 4, bar.y - 1, 10, cream);
+    }
+
     Rectangle magnetoHitArea(const Layout& layout, std::size_t magneto) {
         const Vector2 base = layout.magnetoSwitches[magneto];
         return {base.x - layout.magnetoSwitchWidth / 2, base.y - 22, layout.magnetoSwitchWidth, 44};
@@ -872,6 +899,13 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
     if (IsKeyPressed(KEY_G) || IsKeyPressedRepeat(KEY_G)) {
         input.gearRatioChange += fine ? -gearRatioStep : gearRatioStep;
     }
+    const float pitchRate_deg_s = fine ? 2.0f : 8.0f;  // while a pitch key or button is held
+    if (IsKeyDown(KEY_RIGHT_BRACKET)) {
+        input.pitchChange_deg += pitchRate_deg_s * frameTime_s;
+    }
+    if (IsKeyDown(KEY_LEFT_BRACKET)) {
+        input.pitchChange_deg -= pitchRate_deg_s * frameTime_s;
+    }
     if (IsKeyPressed(KEY_B)) {
         input.audioBufferChange += fine ? -1 : 1;
     }
@@ -915,7 +949,9 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
     const Rectangle smokeHitArea{layout.smokeSlot.x - 8, layout.smokePlate.y, layout.smokeSlot.width + 16,
                                  layout.smokePlate.height};
     const bool overSmoke = smokeRakeShown && CheckCollisionPointRec(mouse, smokeHitArea);
-    hovering = hovering || overSmoke;
+    hovering = hovering || overSmoke
+               || (pitchShown && (CheckCollisionPointRec(mouse, layout.pitchCoarseButton)
+                                  || CheckCollisionPointRec(mouse, layout.pitchFineButton)));
     if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
         if (CheckCollisionPointRec(mouse, layout.previousEngineButton)) {
             input.engineChange = -1;
@@ -960,6 +996,16 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
     }
     if (CheckCollisionPointRec(mouse, layout.audioRatePlate)) {
         input.audioSampleRateChange += int(std::round(GetMouseWheelMove()));
+    }
+    if (pitchShown) {
+        if (mouseDown && CheckCollisionPointRec(mouse, layout.pitchCoarseButton)) {
+            input.pitchChange_deg += pitchRate_deg_s * frameTime_s;
+        } else if (mouseDown && CheckCollisionPointRec(mouse, layout.pitchFineButton)) {
+            input.pitchChange_deg -= pitchRate_deg_s * frameTime_s;
+        }
+        if (CheckCollisionPointRec(mouse, layout.pitchPlate)) {
+            input.pitchChange_deg += GetMouseWheelMove();
+        }
     }
     if (smokeRakeShown && CheckCollisionPointRec(mouse, layout.smokePlate)) {
         input.smokeRakeChange += 0.1f * GetMouseWheelMove();
@@ -1118,6 +1164,37 @@ void GUI::draw(const EngineDashboardData& data) {
             DrawRectangleRec({knob.x, knob.y, knob.width, 2}, brassLight);
             DrawLineEx({knobX, knob.y + 4}, {knobX, knob.y + knob.height - 4}, 1, engraving);
         }
+        pitchShown = data.propellerPitch.has_value();
+        if (pitchShown) {
+            /*
+                Scale from the fine stop (left) to the coarse stop (right): a mark at the design pitch, an amber
+                tick where the buttons have commanded the blades and a brass pointer where the blades are.
+            */
+            const auto& pitch = *data.propellerPitch;
+            drawInsetPlate(layout.pitchPlate, "PITCH");
+            const Rectangle& scale = layout.pitchScale;
+            const float span_deg = std::max(1e-3f, pitch.coarseStop_deg - pitch.fineStop_deg);
+            const auto scaleX = [&](float angle_deg) {
+                return scale.x + scale.width * std::clamp((angle_deg - pitch.fineStop_deg) / span_deg, 0.0f, 1.0f);
+            };
+            DrawRectangleRec(scale, {6, 6, 5, 255});
+            DrawRectangleLinesEx({scale.x - 1, scale.y - 1, scale.width + 2, scale.height + 2}, 1, brassDark);
+            drawText("F", scale.x - 8, rowMiddle - 4, 8, dimCream, Align::center);
+            drawText("C", scale.x + scale.width + 8, rowMiddle - 4, 8, dimCream, Align::center);
+            const float designX = scaleX(pitch.design_deg);
+            DrawLineEx({designX, scale.y + scale.height + 3}, {designX, scale.y + scale.height + 7}, 1, dimCream);
+            const float commandedX = scaleX(pitch.commanded_deg);
+            DrawLineEx({commandedX, scale.y - 7}, {commandedX, scale.y - 2}, 2, lampAmber);
+            const float bladeX = scaleX(pitch.bladeAngle_deg);
+            const Rectangle pointer{bladeX - 3, rowMiddle - 8, 6, 16};
+            DrawRectangleRec({pointer.x + 1, pointer.y + 2, pointer.width, pointer.height}, Fade(BLACK, 0.5f));
+            DrawRectangleRec(pointer, brass);
+            DrawRectangleRec({pointer.x, pointer.y, pointer.width, 2}, brassLight);
+            drawText(format("%.1f DEG", pitch.bladeAngle_deg), layout.pitchCoarseButton.x - 8, rowMiddle - 5, 10,
+                     cream, Align::right);
+            drawArrowButton(layout.pitchCoarseButton, true, isPressedOver(layout.pitchCoarseButton));
+            drawArrowButton(layout.pitchFineButton, false, isPressedOver(layout.pitchFineButton));
+        }
         const float counterLeft = drawCounter(header.x + header.width - 20, nameplate.y + nameplate.height / 2,
                                               data.simulatedTime_s);
 
@@ -1143,6 +1220,8 @@ void GUI::draw(const EngineDashboardData& data) {
         drawGearSelector(layout, data.gearRatio);
         drawFuelGauge(layout, data.fuelReserve_kg, data.fuelCapacity_kg);
         drawPropellerSoundSwitches(layout, data.tipVortexSound, data.propwashSound);
+        drawLamp(layout.overspeedLamp, lampRadius, lampRed, data.overspeed);
+        drawEngraved("OVERSPEED", layout.overspeedLamp.x + 14, layout.overspeedLamp.y - 5, 10, cream);
     }
 
     // Lever quadrant: throttle, mixture, volume
@@ -1171,7 +1250,11 @@ void GUI::draw(const EngineDashboardData& data) {
             drawEngraved(format("%zu", magneto + 1), base.x, base.y + 20, 10, dimCream, Align::center);
         }
         drawStarterButton(layout.starterButton, data.starterEngaged);
-        drawEngraved("STARTER", layout.starterButton.x + 26, layout.starterButton.y - 5, 10, cream);
+        if (data.inertiaStarter) {
+            drawInertiaStarter(layout.starterButton, *data.inertiaStarter);
+        } else {
+            drawEngraved("STARTER", layout.starterButton.x + 26, layout.starterButton.y - 5, 10, cream);
+        }
         drawLamp(layout.clutchLamp, lampRadius, lampGreen, data.clutchEngaged);
         drawEngraved("CLUTCH", layout.clutchLamp.x + 16, layout.clutchLamp.y - 5, 10, cream);
         drawLamp(layout.pauseLamp, lampRadius, lampAmber, data.paused);
@@ -1303,7 +1386,7 @@ void GUI::draw(const EngineDashboardData& data) {
         drawText("[UP/DOWN] THROTTLE   [PGUP/PGDN] FULL/IDLE   [LEFT/RIGHT] MIXTURE   [SHIFT] FINE/DOWN   [+/-] VOLUME   "
                  "[V] MUTE   [T/W] TIP VORTEX/PROPWASH SOUND   [G] GEAR RATIO   [B] AUDIO BUFFER",
                  textLeft, footer.y + 8, 10, cream);
-        drawText("[K] AUDIO RATE   [S] STARTER (HOLD)   [M] ALL MAGNETOS   [1-9] ONE MAGNETO   [C] CLUTCH   "
+        drawText("[K] AUDIO RATE   [ [ / ] ] PROP PITCH   [S] STARTER (HOLD)   [M] ALL MAGNETOS   [1-9] ONE MAGNETO   [C] CLUTCH   "
                  "[P/SPACE] PAUSE   [R] RESET   [E] ENGINE   [A] AVATAR   [ESC] QUIT   MOUSE: DRAG LEVERS, CLICK SWITCHES",
                  textLeft, footer.y + 23, 10, cream);
     }

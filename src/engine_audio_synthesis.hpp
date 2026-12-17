@@ -13,6 +13,7 @@
 #include <vector>
 #include "atmospheric_propagation.hpp"
 #include "propeller_sound.hpp"
+#include "starter_sound.hpp"
 
 /*
     Blocking 16-bit mono PCM output on the default audio device. The platform backends (WinMM on Windows, ALSA on
@@ -47,7 +48,8 @@ private:
     low-pass filtered against aliasing and resampled from the simulation rate to the output rate. The output rate
     signal chain is:
 
-        pulse * gain_per_kPa -> exhaust pipe resonance + propeller sound -> atmospheric propagation -> compressor
+        pulse * gain_per_kPa -> exhaust pipe resonance + propeller and starter sound -> atmospheric propagation
+            -> compressor
             -> peak limiter -> volume
 
     The atmospheric propagation (AtmosphericPropagation) carries the sound outdoors to a listener on an airfield:
@@ -75,6 +77,10 @@ public:
         // Propeller aeroacoustics; silent until setPropellerOperatingPoint reports a turning propeller.
         bool enablePropeller = true;
         PropellerSound::Settings propeller;
+
+        // Inertia starter whine and clutch slip; silent until setStarterOperatingPoint reports a spinning flywheel.
+        bool enableStarter = true;
+        StarterSound::Settings starter;
 
         bool enableCompressor = true;
         // Slow "glue" compressor on the RMS level: it rides the overall loudness instead of every exhaust pulse.
@@ -116,6 +122,9 @@ public:
         }
         if (settings.enablePropeller) {
             propeller.emplace(settings.propeller, double(settings.sampleRate_Hz));
+        }
+        if (settings.enableStarter) {
+            starter.emplace(settings.starter, double(settings.sampleRate_Hz));
         }
         requestedBufferLatency_s.store(settings.bufferLatency_s, std::memory_order_relaxed);
         openOutput();
@@ -170,6 +179,11 @@ public:
                                          propellerPower_W.load(std::memory_order_relaxed));
             propeller->setTipVortexEnabled(tipVortexEnabled.load(std::memory_order_relaxed));
             propeller->setPropwashEnabled(propwashEnabled.load(std::memory_order_relaxed));
+        }
+        if (starter) {
+            const auto point = starterPoint.load(std::memory_order_relaxed);
+            starter->setOperatingPoint(point.flywheelRPM, point.motorRunning, point.meshed, point.loadFraction,
+                                       point.slipSpeed_rad_s, point.slipPower_W);
         }
         for (float pressure_kPa : exhaustPressureBuffer) {
             const double x = pressure_kPa;
@@ -244,6 +258,21 @@ public:
     void setPropellerOperatingPoint(float rpm, float absorbedPower_W) {
         propellerRPM.store(rpm, std::memory_order_relaxed);
         propellerPower_W.store(absorbedPower_W, std::memory_order_relaxed);
+    }
+
+    // Inertia starter state driving its sound (see StarterSound::setOperatingPoint).
+    struct StarterOperatingPoint {
+        float flywheelRPM = 0;
+        bool motorRunning = false;
+        bool meshed = false;
+        float loadFraction = 0;
+        float slipSpeed_rad_s = 0;
+        float slipPower_W = 0;
+    };
+
+    // May be called from any thread; the next synthesized chunk picks it up and the sound glides to it.
+    void setStarterOperatingPoint(const StarterOperatingPoint& point) {
+        starterPoint.store(point, std::memory_order_relaxed);
     }
 
     // Exhaust gas temperature in the pipes (K), which tunes their resonances. May be called from any thread.
@@ -346,6 +375,9 @@ private:
         // carries both to the listener.
         if (propeller) {
             sample += propeller->process();
+        }
+        if (starter) {
+            sample += starter->process();
         }
         if (atmosphere) {
             sample = atmosphere->process(sample);
@@ -457,6 +489,8 @@ private:
 
     std::optional<AtmosphericPropagation> atmosphere;
     std::optional<PropellerSound> propeller;
+    std::optional<StarterSound> starter;
+    std::atomic<StarterOperatingPoint> starterPoint{};
     std::atomic<float> exhaustGasTemperature_Kelvin{288.15f};
     std::atomic<float> propellerRPM{0.0f};
     std::atomic<float> propellerPower_W{0.0f};

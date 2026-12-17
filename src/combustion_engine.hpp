@@ -28,6 +28,7 @@
 #include "engine_block.hpp"
 #include "engine_scene_state.hpp"
 #include "injection_system.hpp"
+#include "inertia_starter.hpp"
 #include "lubrication.hpp"
 #include "coolant_system.hpp"
 #include "constants.hpp"
@@ -515,6 +516,42 @@ public:
         return starterTorqueUnlocked();
     }
 
+    // Inertia starter (see InertiaStarterParameters), an alternative to the electric starter.
+    void configureInertiaStarter(const InertiaStarterParameters<T>& parameters) {
+        const auto lock = lockState();
+        inertiaStarter.emplace(parameters);
+    }
+
+    bool hasInertiaStarter() const {
+        const auto lock = lockState();
+        return inertiaStarter.has_value();
+    }
+
+    // Held: wind the flywheel up (throws the jaw out if meshed); released: mesh the jaw and crank the engine.
+    void setInertiaStarterWinding(bool winding) {
+        const auto lock = lockState();
+        if (!inertiaStarter) {
+            throw std::logic_error("The engine has no inertia starter");
+        }
+        if (winding && !crankshaft) {
+            throw std::logic_error("No crankshaft for the starter to turn!");
+        }
+        inertiaStarter->setWinding(winding);
+    }
+
+    std::optional<InertiaStarterStatus<T>> getInertiaStarterStatus() const {
+        const auto lock = lockState();
+        return inertiaStarter ? std::optional(inertiaStarter->getStatus()) : std::nullopt;
+    }
+
+    InertiaStarterParameters<T> getInertiaStarterParameters() const {
+        const auto lock = lockState();
+        if (!inertiaStarter) {
+            throw std::logic_error("The engine has no inertia starter");
+        }
+        return inertiaStarter->getParameters();
+    }
+
     // Adds the driveshaft behind a transmission; the clutch starts disengaged so the engine can be started.
     Driveshaft<T>& addDriveshaft(T momentOfInertia_kgm2, T frictionCoefficient_Nms = T(0), T gearRatio = T(1)) {
         const auto lock = lockStopped("addDriveshaft");
@@ -881,6 +918,7 @@ public:
         T governorSpeed_rad_s{};
         T fineStop_rad{};
         T coarseStop_rad{};
+        bool variablePitch = true;      // false: a fixed-pitch propeller, the rest stays at the design angle
     };
 
     std::optional<PropellerPitchStatus> getPropellerPitchStatus() const {
@@ -893,7 +931,7 @@ public:
         return PropellerPitchStatus{propeller->getPitchMode(), propeller->getPitchOffset_rad(),
                                     propeller->getCommandedPitchOffset_rad(), propeller->getBladeAngle75_rad(),
                                     propeller->getEffectivePitchToDiameter(), propeller->getGovernorSpeed_rad_s(),
-                                    control.fineStop_rad, control.coarseStop_rad};
+                                    control.fineStop_rad, control.coarseStop_rad, propeller->hasVariablePitch()};
     }
 
     void setPropellerPitchMode(PropellerPitchMode mode) {
@@ -1168,6 +1206,25 @@ public:
         }
     }
 
+    // The jaw torque drives the crankshaft; the flywheel's change of momentum reacts on the starter housing.
+    void stepInertiaStarterUnlocked(T timeStep_s) {
+        const T flywheelSpeedBefore_rad_s = inertiaStarter->getFlywheelSpeed_rad_s();
+        const T crankInertia_kgm2 = crankshaft->getEffectiveMomentOfInertia_kgm2()
+                                    + (transmission ? transmission->getMomentOfInertia_kgm2() : T(0));
+        const T torque_Nm = inertiaStarter->step(timeStep_s, crankshaft->getSpeed_rad_s(), crankInertia_kgm2);
+        if (torque_Nm != T(0)) {
+            crankshaft->applyTorque_Nm(torque_Nm);
+        }
+        if (engineBlock) {
+            typename EngineBlock<T>::Load impulse;
+            impulse.torque[0] = -inertiaStarter->getParameters().flywheelInertia_kgm2
+                                * (inertiaStarter->getFlywheelSpeed_rad_s() - flywheelSpeedBefore_rad_s);
+            if (impulse.torque[0] != T(0)) {
+                engineBlock->applyImpulse(impulse);
+            }
+        }
+    }
+
     T starterTorqueUnlocked() const {
         return starterEngaged && crankshaft ? starter.torque_Nm(crankshaft->getSpeed_rad_s()) : T(0);
     }
@@ -1193,6 +1250,9 @@ public:
         }
         if (const T starterTorque_Nm = starterTorqueUnlocked(); starterTorque_Nm != T(0)) {
             crankshaft->applyTorque_Nm(starterTorque_Nm);
+        }
+        if (inertiaStarter && crankshaft) {
+            stepInertiaStarterUnlocked(timeStep_s);
         }
         if (driveshaft && driveshaftExternalTorque_Nm != T(0)) {
             driveshaft->applyTorque_Nm(driveshaftExternalTorque_Nm);
@@ -1288,6 +1348,7 @@ public:
     T driveshaftExternalTorque_Nm = T(0);
     StarterMotorParameters<T> starter;
     bool starterEngaged = false;
+    std::optional<InertiaStarter<T>> inertiaStarter;
     // Long runs need more resolution than a float simulation time provides.
     double simulatedTime_s = 0;
     double skippedRealTime_s = 0;
@@ -1375,6 +1436,7 @@ struct TwoStrokeEngineParameters {
     std::optional<PropellerParameters<T>> propeller;           // driven through the transmission, clutch engaged
     T propellerHubX_m = T(0.12);
     std::optional<StarterMotorParameters<T>> starter;          // an electric starter on the crankshaft
+    std::optional<InertiaStarterParameters<T>> inertiaStarter; // a flywheel starter on the crankshaft
 };
 
 /*
@@ -1387,14 +1449,21 @@ TwoStrokeEngineParameters<T> twoStrokePropellerEngineParameters() {
     // The jet to venturi ratio of the V8 carburettor, so the full-rich air-fuel ratio is about 11.5 as well.
     p.carburettor = InjectionSystemParameters<T>{
         .tankCapacity_kg = T(3), .initialTankFuel_kg = T(2.5), .pumpMaxFlowRate_kg_s = T(0.002),
-        .floatBowlCapacity_kg = T(0.02), .throttleBoreDiameter_m = T(0.016), .venturiDiameter_m = T(0.012),
-        .mainJetDiameter_m = T(0.00083)};
-    p.propeller = PropellerParameters<T>{.diameter_m = T(0.56), .bladeCount = 2, .pitchToDiameter = T(0.41)};
+        .floatBowlCapacity_kg = T(0.02), .throttleBoreDiameter_m = T(0.016),
+        // The bore is generous for 50 cc: a narrow idle stop, so the closed throttle really throttles.
+        .idleThrottleOpening = T(0.02), .venturiDiameter_m = T(0.012), .mainJetDiameter_m = T(0.00083)};
+    p.propeller = PropellerParameters<T>{.diameter_m = T(0.56), .bladeCount = 2, .pitchToDiameter = T(0.41),
+                                         .variablePitch = false};   // one-piece wooden propeller
     p.transmissionGearRatio = T(1);
     p.driveshaftInertia_kgm2 = T(0.006);           // ~0.15 kg wooden blades
     p.driveshaftFrictionCoefficient_Nms = T(0);
     // Compression peaks near 20 N m on the crank, so the starter is a strong hobby starter.
     p.starter = StarterMotorParameters<T>{.stallTorque_Nm = T(20), .noLoadSpeed_rpm = T(1500)};
+    // A scaled-down inertia starter for the dashboard: the jaw turns at up to ~1600 rpm, ~290 J stored.
+    p.inertiaStarter = InertiaStarterParameters<T>{
+        .flywheelInertia_kgm2 = T(0.0003), .reductionRatio = T(8), .motorStallTorque_Nm = T(0.08),
+        .motorNoLoadSpeed_rpm = T(16000), .flywheelDrag_Nms = T(0.00001), .flywheelFriction_Nm = T(0.0005),
+        .clutchSlipTorque_Nm = T(25), .clutchStribeckSpeed_rad_s = T(10), .engageTime_s = T(0.05)};
     return p;
 }
 
@@ -1493,6 +1562,9 @@ CombustionEngine<T> createTwoStrokeEngine(const TwoStrokeEngineParameters<T>& pa
     }
     if (p.starter) {
         engine.configureStarter(*p.starter);
+    }
+    if (p.inertiaStarter) {
+        engine.configureInertiaStarter(*p.inertiaStarter);
     }
     return engine;
 }
@@ -1622,6 +1694,11 @@ struct V12AircraftEngineParameters {
     T ambientTemperature_Kelvin = T(Constants::roomTemperature_Kelvin);
     T crankshaftInertia_kgm2 = T(1.5);            // crankshaft, rods and reduction gear pinion
     StarterMotorParameters<T> starter{.stallTorque_Nm = T(2500)};
+    // Eclipse-type inertia starter: ~12,700 rpm flywheel (~35 kJ); the jaw cranks at ~200 rpm, enough for the
+    // magnetos to spark.
+    std::optional<InertiaStarterParameters<T>> inertiaStarter = InertiaStarterParameters<T>{
+        .flywheelInertia_kgm2 = T(0.04), .reductionRatio = T(50), .motorStallTorque_Nm = T(12),
+        .flywheelDrag_Nms = T(0.0008), .flywheelFriction_Nm = T(0.04), .clutchSlipTorque_Nm = T(3000)};
     T frictionCoefficient_Nms = T(0.05);          // windage and seals; the oil system models the bearings
     T ignitionAdvance_rad = T(30) * degree;
     T sparkDuration_rad = T(20) * degree;
@@ -1713,6 +1790,9 @@ CombustionEngine<T> createV12AircraftEngine(const V12AircraftEngineParameters<T>
     crankshaft.setAngle_rad(T(0));
     crankshaft.setSpeed_rad_s(p.initialSpeed_rad_s);
     engine.configureStarter(p.starter);
+    if (p.inertiaStarter) {
+        engine.configureInertiaStarter(*p.inertiaStarter);
+    }
 
     std::array<T, V12Pipe::cylinderCount> ignitionCycleAngle_rad{};
     for (std::size_t i = 0; i < V12Pipe::cylinderCount; ++i) {
@@ -1833,6 +1913,10 @@ struct V8AircraftEngineParameters {
     T ambientTemperature_Kelvin = T(Constants::roomTemperature_Kelvin);
     T crankshaftInertia_kgm2 = T(0.8);
     StarterMotorParameters<T> starter{};          // 1500 N m stall torque, cranks at up to 300 rpm
+    // ~12,700 rpm flywheel (~18 kJ); the jaw cranks at ~200 rpm, enough for the magnetos to spark.
+    std::optional<InertiaStarterParameters<T>> inertiaStarter = InertiaStarterParameters<T>{
+        .flywheelInertia_kgm2 = T(0.02), .reductionRatio = T(45), .motorStallTorque_Nm = T(6),
+        .flywheelDrag_Nms = T(0.0004), .flywheelFriction_Nm = T(0.02), .clutchSlipTorque_Nm = T(1800)};
     T frictionCoefficient_Nms = T(0.02);          // windage and seals; the oil system models the bearings
     T ignitionAdvance_rad = T(30) * degree;
     T sparkDuration_rad = T(20) * degree;
@@ -1921,6 +2005,9 @@ CombustionEngine<T> createV8AircraftEngine(const V8AircraftEngineParameters<T>& 
     crankshaft.setAngle_rad(T(0));
     crankshaft.setSpeed_rad_s(p.initialSpeed_rad_s);
     engine.configureStarter(p.starter);
+    if (p.inertiaStarter) {
+        engine.configureInertiaStarter(*p.inertiaStarter);
+    }
 
     std::array<T, V8Pipe::cylinderCount> ignitionCycleAngle_rad{};
     for (std::size_t i = 0; i < V8Pipe::cylinderCount; ++i) {

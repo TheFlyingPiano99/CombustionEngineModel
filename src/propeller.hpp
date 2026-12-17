@@ -163,8 +163,11 @@ enum class PropellerPitchMode { manual, constantSpeed, feathered };
 template<class T>
 struct PropellerPitchControlParameters {
     static constexpr T degree = std::numbers::pi_v<T> / T(180);
-    T fineStop_rad = T(-10) * degree;       // relative to the design blade angle
-    T coarseStop_rad = T(18) * degree;
+    // Relative to the design blade angle. For the usual 0.8 pitch to diameter (18.8 degrees at 0.75 R) the fine
+    // stop leaves the blades near zero lift on the test stand, absorbing about a tenth of the design power, and
+    // the coarse stop takes about twice the design power, the blades well into the stall.
+    T fineStop_rad = T(-21) * degree;
+    T coarseStop_rad = T(24) * degree;
     T featheredAngle_rad = T(86) * degree;  // absolute blade angle at 0.75 R
     T actuatorRate_rad_s = T(12) * degree;
     T governorGain = T(0.02);               // pitch rate (rad/s) per propeller speed error (rad/s)
@@ -196,6 +199,7 @@ struct PropellerParameters {
     T speedOfSound_m_s = T(340);
     T flightSpeed_m_s = T(0);           // the test stand holds the engine still
     PropellerPitchControlParameters<T> pitchControl{};
+    bool variablePitch = true;          // false: a one-piece propeller, the blades fixed at the design angle
 
     void validate() const {
         pitchControl.validate();
@@ -331,13 +335,23 @@ public:
 
     void setHubPosition_m(T hubX_m) { this->hubX_m = hubX_m; }
 
-    // Pitch control. Angles are offsets from the design blade angle unless named absolute.
-    void setPitchMode(PropellerPitchMode mode) { pitchMode = mode; }
+    // Pitch control. Angles are offsets from the design blade angle unless named absolute. A fixed-pitch
+    // propeller has no pitch control: it stays in manual mode at the design angle.
+    bool hasVariablePitch() const { return p.variablePitch; }
+    void setPitchMode(PropellerPitchMode mode) {
+        if (!p.variablePitch && mode != PropellerPitchMode::manual) {
+            throw std::logic_error("A fixed-pitch propeller has no pitch control");
+        }
+        pitchMode = mode;
+    }
     PropellerPitchMode getPitchMode() const { return pitchMode; }
     // Manual target, clamped to the stops.
     void setCommandedPitchOffset_rad(T offset) {
         if (!std::isfinite(offset)) {
             throw std::invalid_argument("Commanded pitch must be finite");
+        }
+        if (!p.variablePitch) {
+            throw std::logic_error("A fixed-pitch propeller has no pitch control");
         }
         commandedPitchOffset_rad = std::clamp(offset, p.pitchControl.fineStop_rad, p.pitchControl.coarseStop_rad);
     }
@@ -354,6 +368,9 @@ public:
     void setPitchOffset_rad(T offset) {
         if (!std::isfinite(offset)) {
             throw std::invalid_argument("Pitch must be finite");
+        }
+        if (!p.variablePitch) {
+            throw std::logic_error("A fixed-pitch propeller has no pitch control");
         }
         pitchOffset_rad = std::clamp(offset, p.pitchControl.fineStop_rad, featheredOffset_rad());
     }
@@ -375,6 +392,9 @@ private:
 
     // Hydraulic actuator: rate limited, toward the target of the current mode.
     void updatePitch(T dt) {
+        if (!p.variablePitch) {
+            return;
+        }
         const auto& c = p.pitchControl;
         const T maxStep = c.actuatorRate_rad_s * dt;
         T step = T(0);
