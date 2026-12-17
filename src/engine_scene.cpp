@@ -1475,7 +1475,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     // The lamp first: it casts no shadow of its own light.
     buildLamp(vertices, state);
     shadowCasterStart = vertices.size();
-    buildMesh(state, vertices, translucentEngine, xrayGlassMesh, cutawayMesh, propellerVertices, movingParts);
+    buildMesh(state, vertices, translucentEngine, xrayGlassMesh, propellerVertices, movingParts);
     buildHangar(vertices, state);
     propellerVertexStart = vertices.size();
     getMovingPartTransforms(state, partTransforms);
@@ -1507,8 +1507,6 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     }
     glassVertexStart = vertices.size();
     vertices.insert(vertices.end(), xrayGlassMesh.begin(), xrayGlassMesh.end());
-    cutawayVertexStart = vertices.size();
-    vertices.insert(vertices.end(), cutawayMesh.begin(), cutawayMesh.end());
     updateLighting(state);
     return vertices;
 }
@@ -1840,22 +1838,20 @@ void EngineScene::getMovingPartTransforms(const EngineSceneState<float>& state, 
 
 void EngineScene::buildMesh(const EngineSceneState<float>& state, std::vector<EngineSceneVertex>& mesh,
                             std::vector<EngineSceneVertex>& translucent, std::vector<EngineSceneVertex>& glass,
-                            std::vector<EngineSceneVertex>& cutaway, std::vector<EngineSceneVertex>& moving,
+                            std::vector<EngineSceneVertex>& moving,
                             std::vector<MovingPart>& parts) const {
     const auto stand = test_stand::layout(state.model);
     const float time = float(std::fmod(state.time_s, 1000.0));
     const bool inside = xray || editor;
     const auto groups = xray && !editor ? xrayGroups : Groups{};
-    Mesh shell;
     const auto outlets = exhaustOutlets(state);
-    if (state.layout && groups[Group::casing]) {
-        shellParts(shell, *state.layout);
-    }
-    exteriorParts(shell, state, outlets, groups, inside);
     const std::size_t interiorStart = mesh.size();
+    if (state.layout && !inside) {
+        shellParts(mesh, *state.layout);
+    }
+    exteriorParts(mesh, state, outlets, groups, inside);
     translucent.clear();
     glass.clear();
-    cutaway.clear();
     serviceParts(mesh, state, time, coolantDashDistance_m, inside, groups);
     if (groups[Group::fuel] && fuelRoutes && state.fuelSupply) {
         if (inside) {
@@ -1921,17 +1917,7 @@ void EngineScene::buildMesh(const EngineSceneState<float>& state, std::vector<En
     };
     std::for_each(mesh.begin() + std::ptrdiff_t(interiorStart), mesh.end(), place);
     std::for_each(translucent.begin(), translucent.end(), place);
-    if (inside) {
-        std::for_each(glass.begin(), glass.end(), place);
-        for (auto& vertex : shell) {
-            vertex.material.w = -1;
-        }
-        cutaway.insert(cutaway.end(), shell.begin(), shell.end());
-        std::for_each(cutaway.begin(), cutaway.end(), place);
-    } else {
-        std::for_each(shell.begin(), shell.end(), place);
-        mesh.insert(mesh.end(), shell.begin(), shell.end());
-    }
+    std::for_each(glass.begin(), glass.end(), place);
     // Fixed test stand: its deck sits a quarter metre below the propeller disc, worst-case block offset included.
     const float propellerDiameter_m = state.propellerDiameter_m > 0 ? state.propellerDiameter_m : 2.1f;
     const float deckTop = test_stand::deckHeight_m(state.model, propellerDiameter_m) * unitsPerMeter;

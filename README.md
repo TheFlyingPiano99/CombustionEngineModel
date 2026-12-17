@@ -576,7 +576,7 @@ coasting, green while meshed and red while the clutch slips. When the crank spee
 simulated time, gets well into the tachometer's red arc (2300 rpm on the V8, 4300 rpm on the V12 and 7600 rpm on
 the two-stroke), the OVERSPEED warning lights and stays lit until the engine is back below the top of the green
 arc. It does not cut the ignition. The levers can also be dragged with the mouse, the magneto and mute
-switches clicked, and the starter control held. The volume lever starts at 80 % and
+switches clicked, and the starter control held. The volume slider in the header starts at 80 % and
 is mapped to amplitude squared so that equal lever steps sound about equally loud. The propeller gear ratio
 (crankshaft speed / propeller speed, 0.5 to 4.0, 1.00 for the direct-drive V8) is shown in the corner of the
 tachometer plate. Change it with the keys, the brass arrow buttons or the mouse wheel over the readout.
@@ -585,7 +585,7 @@ higher ratio turns the propeller slower, so it loads the engine less and the eng
 restores the factory ratio. The TIP VORTEX and PROPWASH switches in the top-right corner of the tachometer plate
 switch the propeller sounds; click them or use the keys.
 
-The V8 and V12 propellers have variable pitch. The PITCH plate on the second header row shows the blade
+The V8 and V12 propellers have variable pitch. The PITCH plate below the throttle and mixture shows the blade
 angle at 0.75 radius, with a scale from the fine stop (F) to the coarse stop (C). A brass pointer marks where
 the blades are, an amber tick where they are commanded, and a mark under the scale the design pitch (18.8°
 for both propellers). Hold the brass arrows or **]** / **[** to turn the blades coarser or finer by 8°/s
@@ -639,8 +639,8 @@ The CAMERA button in the dashboard header opens the camera dialog:
 - **DEFAULTS** brings back 4 ms, 10 ms and 50 %;
 - **X-RAY** (or the X key in the view) shows the engine's insides.
 
-In X-ray mode, the casing faces turned toward the camera disappear; grazing faces stay opaque to show the
-outline. Cylinder liners and gas pipes use faint, smooth alpha blending instead of stippling. Their gas contents
+In X-ray mode, the engine casing is always hidden. Cylinder liners and gas pipes use faint, smooth alpha
+blending instead of stippling. Their gas contents
 add a slight tint, and opaque parts stay visible through the glass. With motion blur, the nearest glass depth
 keeps the tint from painting over foreground moving parts. In **CAMERA**, use **HIDE ALL X-RAY GROUPS** and
 switch on just the groups you want to inspect. **SHOW ALL X-RAY GROUPS** restores the full cutaway. These controls don't change

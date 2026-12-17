@@ -18,7 +18,7 @@
 struct EngineSceneVertex {
     Vector3 position;
     Vector3 normal;
-    Vector4 material;       // w: emissivity (opaque), opacity (blended), or -1 for the X-ray casing
+    Vector4 material;       // w: emissivity (opaque) or opacity (blended)
     uint32_t part = 0;      // the moving part it belongs to (see MovingPart); 0 for the propeller and fixed parts
 };
 
@@ -76,7 +76,7 @@ public:
     // The smoke lines blown from the rake ahead of the propeller and carried by the airflow; on unless switched off.
     void setSmokeLines(bool enabled);
     bool getSmokeLines() const { return smokeLines; }
-    // X-ray: the shell is cut away at faces toward the camera, and the insides are drawn from the layout - the
+    // X-ray: hide the casing and draw the insides from the layout - the
     // crankshaft, rods and pistons in their liners, camshafts, gears, the inertia starter, and every gas, oil and
     // coolant pipe coloured by what flows in it (air, fuel charge, exhaust smoke, burning gas). Off by default.
     void setXRay(bool enabled) { xray = enabled; }
@@ -119,7 +119,7 @@ public:
 
     // With an airflow, the engineer's skirt and hair are blown by it and push back on it, and the wing is put into
     // it or taken out. The vertices are the engine and stand, then the engineer's extras (procedural engineer,
-    // cloth skirt), then the alpha-blended effects, the X-ray glass and the cutaway casing. The engine and stand
+    // cloth skirt), then the alpha-blended effects and the X-ray glass. The engine and stand
     // end with the moving parts (getPropellerVertexStart() to getMeshVertexCount()).
     const std::vector<EngineSceneVertex>& build(const EngineSceneState<float>& state,
                                                 CFD_simulation* airflow = nullptr);
@@ -127,7 +127,6 @@ public:
     std::size_t getDustVertexStart() const { return dustVertexStart; }
     std::size_t getPropellerVertexStart() const { return propellerVertexStart; }
     std::size_t getGlassVertexStart() const { return glassVertexStart; }
-    std::size_t getCutawayVertexStart() const { return cutawayVertexStart; }
     // The last build's moving parts at rest in the engine block's frame - the propeller (part 0) first - and the
     // transforms that move each part (by EngineSceneVertex::part) to a state's moment and place it with that
     // state's block pose: for motion-blur sub-frames between builds.
@@ -180,7 +179,7 @@ private:
     };
     void buildMesh(const EngineSceneState<float>& state, std::vector<EngineSceneVertex>& mesh,
                    std::vector<EngineSceneVertex>& translucent, std::vector<EngineSceneVertex>& glass,
-                   std::vector<EngineSceneVertex>& cutaway, std::vector<EngineSceneVertex>& moving,
+                   std::vector<EngineSceneVertex>& moving,
                    std::vector<MovingPart>& parts) const;
     void buildPropeller(const EngineSceneState<float>& state, std::vector<EngineSceneVertex>& mesh) const;
     void buildDust(const EngineSceneState<float>& state);
@@ -265,8 +264,8 @@ private:
     bool editor = false;
     std::optional<engine_editor::PartRef> selection;
     std::vector<EngineSceneVertex> translucentEngine;   // editor highlight and fallback smoke, drawn with the dust
-    std::vector<EngineSceneVertex> xrayGlassMesh, cutawayMesh;
-    std::size_t glassVertexStart = 0, cutawayVertexStart = 0;
+    std::vector<EngineSceneVertex> xrayGlassMesh;
+    std::size_t glassVertexStart = 0;
     float smokeRakePosition = test_stand::defaultSmokeRakePosition;
     bool smokeRakeHorizontal = false;
     float smokeDiffusion = 0;

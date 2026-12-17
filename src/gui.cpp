@@ -622,7 +622,9 @@ namespace {
         Vector2 superchargerLamp;
         Vector2 superchargerGearLamp;
         Vector2 superchargerSlipLamp;
-        std::array<Rectangle, 3> leverSlots;   // throttle, mixture, volume
+        std::array<Rectangle, 2> leverSlots;   // throttle, mixture
+        Rectangle volumePlate;
+        Rectangle volumeTrack;
         Vector2 muteLamp;
         std::vector<Vector2> magnetoSwitches;
         float magnetoSwitchWidth;
@@ -678,11 +680,9 @@ namespace {
 
         const Rectangle& quadrant = layout.quadrantPlate;
         for (std::size_t lever = 0; lever < layout.leverSlots.size(); ++lever) {
-            const float cx = quadrant.x + quadrant.width * float(1 + 2 * lever) / 6;
-            layout.leverSlots[lever] = {cx - 6, quadrant.y + 58, 12, std::max(30.0f, quadrant.height - 58 - 62)};
+            const float cx = quadrant.x + quadrant.width * float(1 + 2 * lever) / 4;
+            layout.leverSlots[lever] = {cx - 6, quadrant.y + 58, 12, std::max(20.0f, quadrant.height - 58 - 88)};
         }
-        const Rectangle& volumeSlot = layout.leverSlots[2];
-        layout.muteLamp = {volumeSlot.x + 52, volumeSlot.y + volumeSlot.height - 4};
 
         const Rectangle& switches = layout.switchPlate;
         const float switchLeft = switches.x + 50;
@@ -731,11 +731,19 @@ namespace {
         const float rateButtonX = layout.audioRatePlate.x + layout.audioRatePlate.width - 28;
         layout.audioRateUpButton = {rateButtonX, rowMiddle - 12, 22, 11};
         layout.audioRateDownButton = {rateButtonX, rowMiddle + 1, 22, 11};
-        layout.pitchPlate = {layout.audioRatePlate.x + layout.audioRatePlate.width + 12, rowY, 240, rowHeight};
-        layout.pitchScale = {layout.pitchPlate.x + 64, rowMiddle - 2, 60, 4};
+        const float volumeX = layout.audioRatePlate.x + layout.audioRatePlate.width + 12;
+        const float volumeWidth = std::min(210.0f, header.x + header.width - 12 - volumeX);
+        const float volumeRight = volumeX + volumeWidth;
+        layout.volumePlate = {volumeX, rowY, volumeWidth, rowHeight};
+        layout.volumeTrack = {volumeX + 40, rowMiddle - 2, volumeWidth - 102, 4};
+        layout.muteLamp = {volumeRight - 15, rowMiddle};
+
+        layout.pitchPlate = {quadrant.x + (quadrant.width - 240) / 2, quadrant.y + quadrant.height - 36, 240, rowHeight};
+        const float pitchMiddle = layout.pitchPlate.y + rowHeight / 2;
+        layout.pitchScale = {layout.pitchPlate.x + 64, pitchMiddle - 2, 60, 4};
         const float pitchButtonX = layout.pitchPlate.x + layout.pitchPlate.width - 28;
-        layout.pitchCoarseButton = {pitchButtonX, rowMiddle - 12, 22, 11};
-        layout.pitchFineButton = {pitchButtonX, rowMiddle + 1, 22, 11};
+        layout.pitchCoarseButton = {pitchButtonX, pitchMiddle - 12, 22, 11};
+        layout.pitchFineButton = {pitchButtonX, pitchMiddle + 1, 22, 11};
         return layout;
     }
 
@@ -1088,7 +1096,7 @@ namespace {
                 button("", "SHOW ALL X-RAY GROUPS", [](Settings& s) { s.xrayGroups.visible.fill(true); });
                 button("", "HIDE ALL X-RAY GROUPS", [](Settings& s) { s.xrayGroups.visible.fill(false); });
                 constexpr std::pair<G, const char*> groups[] = {
-                    {G::casing, "CASING"}, {G::crank, "PISTONS / CRANK"}, {G::valves, "VALVE TRAIN"},
+                    {G::crank, "PISTONS / CRANK"}, {G::valves, "VALVE TRAIN"},
                     {G::drive, "DRIVE / STARTER"}, {G::gas, "INTAKE / EXHAUST"}, {G::fuel, "FUEL SUPPLY"},
                     {G::oil, "LUBRICATION"}, {G::coolant, "COOLING"}, {G::electrics, "ELECTRICS"}};
                 for (const auto& [group, label] : groups) {
@@ -1347,7 +1355,10 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
     const bool mouseDown = !dialogsTookMouse && IsMouseButtonDown(MOUSE_BUTTON_LEFT);
     const bool mousePressed = !dialogsTookMouse && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
     const float wheel = dialogsTookMouse ? 0.0f : GetMouseWheelMove();
-    const Rectangle muteArea{layout.muteLamp.x - 16, layout.muteLamp.y - 14, 32, 40};
+    const Rectangle muteArea{layout.muteLamp.x - 11, layout.muteLamp.y - 12, 22, 24};
+    const Rectangle& volumeTrack = layout.volumeTrack;
+    const Rectangle volumeHit{volumeTrack.x - 5, volumeTrack.y - 9, volumeTrack.width + 10, 22};
+    const bool overVolume = CheckCollisionPointRec(mouse, volumeHit);
     const bool overStarter = CheckCollisionPointRec(mouse, starterSwitchHitArea(layout.starterButton));
     const bool overSlowCrank = CheckCollisionPointRec(mouse, labelledLampHitArea(layout.slowCrankLamp));
     const bool overSupercharger =
@@ -1355,7 +1366,7 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
     const bool overSuperchargerGear =
         superchargerShown && CheckCollisionPointRec(mouse, labelledLampHitArea(layout.superchargerGearLamp));
     bool hovering = overStarter || overSlowCrank || overSupercharger || overSuperchargerGear
-                    || CheckCollisionPointRec(mouse, muteArea)
+                    || overVolume || CheckCollisionPointRec(mouse, muteArea)
                     || CheckCollisionPointRec(mouse, layout.gearUpButton)
                     || CheckCollisionPointRec(mouse, layout.gearDownButton)
                     || CheckCollisionPointRec(mouse, soundLampHitArea(layout.tipVortexLamp))
@@ -1370,6 +1381,7 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
                || (pitchShown && (CheckCollisionPointRec(mouse, layout.pitchCoarseButton)
                                   || CheckCollisionPointRec(mouse, layout.pitchFineButton)));
     if (mousePressed) {
+        draggingVolume = overVolume;
         if (CheckCollisionPointRec(mouse, layout.previousEngineButton)) {
             input.engineChange = -1;
         } else if (CheckCollisionPointRec(mouse, layout.nextEngineButton)) {
@@ -1430,12 +1442,15 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
     }
     if (!mouseDown) {
         draggedLever = -1;
+        draggingVolume = false;
     }
     if (draggedLever >= 0) {
         const Rectangle& slot = layout.leverSlots[std::size_t(draggedLever)];
         const float position = std::clamp(1 - (mouse.y - slot.y) / slot.height, 0.0f, 1.0f);
-        (draggedLever == 0 ? input.throttlePosition : draggedLever == 1 ? input.mixturePosition
-                                                                         : input.volumePosition) = position;
+        (draggedLever == 0 ? input.throttlePosition : input.mixturePosition) = position;
+    }
+    if (draggingVolume) {
+        input.volumePosition = std::clamp((mouse.x - volumeTrack.x) / volumeTrack.width, 0.0f, 1.0f);
     }
     if (input.starterSwitch == 0 && mouseDown && overStarter) {
         input.starterSwitch = mouse.y < layout.starterButton.y ? 1 : -1;   // the upper / lower half of the switch
@@ -1448,7 +1463,7 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
         hovering = hovering || CheckCollisionPointRec(mouse, magnetoHitArea(layout, magneto));
     }
     hovering = hovering || (dialogsTookMouse && (activeControl >= 0 || draggedDialog >= 0));
-    SetMouseCursor(hovering || draggedLever >= 0 ? MOUSE_CURSOR_POINTING_HAND : MOUSE_CURSOR_DEFAULT);
+    SetMouseCursor(hovering || draggedLever >= 0 || draggingVolume ? MOUSE_CURSOR_POINTING_HAND : MOUSE_CURSOR_DEFAULT);
     return input;
 }
 
@@ -1495,7 +1510,13 @@ void GUI::draw(const EngineDashboardData& data) {
     drawTiled(crackleTexture, {0, 0, width, height}, 0.08f);
     drawTiled(grainTexture, {0, 0, width, height}, 0.03f);
 
-    // Header: brass name plate with the engine selector, avatar selector, status, drum counter
+    const auto drawInsetPlate = [](const Rectangle& plate, const char* label) {
+        DrawRectangleRec({plate.x + 2, plate.y + 3, plate.width, plate.height}, Fade(BLACK, 0.4f));
+        DrawRectangleRec(plate, brassDark);
+        DrawRectangleRec({plate.x + 2, plate.y + 2, plate.width - 4, plate.height - 4}, {18, 18, 16, 255});
+        drawEngraved(label, plate.x + 10, plate.y + plate.height / 2 - 5, 10, dimCream);
+    };
+    // Header: engine selector, status, drum counter and audio controls
     {
         const Rectangle& header = layout.header;
         drawPlate(header);
@@ -1515,13 +1536,6 @@ void GUI::draw(const EngineDashboardData& data) {
         drawSideArrowButton(layout.nextEngineButton, true, isPressedOver(layout.nextEngineButton));
         float messageLeft = nameplate.x + nameplate.width + 20;
         const float rowMiddle = layout.audioBufferPlate.y + layout.audioBufferPlate.height / 2;
-        // Dark inset plate with an engraved label, like the selectors on a radio set
-        const auto drawInsetPlate = [&](const Rectangle& plate, const char* label) {
-            DrawRectangleRec({plate.x + 2, plate.y + 3, plate.width, plate.height}, Fade(BLACK, 0.4f));
-            DrawRectangleRec(plate, brassDark);
-            DrawRectangleRec({plate.x + 2, plate.y + 2, plate.width - 4, plate.height - 4}, {18, 18, 16, 255});
-            drawEngraved(label, plate.x + 10, rowMiddle - 5, 10, dimCream);
-        };
         shownSettings = data.viewSettings;
         shownRanges = data.viewRanges;
         shownAvatarName = data.avatarName;
@@ -1551,6 +1565,36 @@ void GUI::draw(const EngineDashboardData& data) {
             drawArrowButton(layout.audioRateUpButton, true, isPressedOver(layout.audioRateUpButton));
             drawArrowButton(layout.audioRateDownButton, false, isPressedOver(layout.audioRateDownButton));
         }
+        drawInsetPlate(layout.volumePlate, "VOL");
+        const Rectangle& track = layout.volumeTrack;
+        DrawRectangleRec(track, engraving);
+        const float knobX = track.x + track.width * std::clamp(data.volume, 0.0f, 1.0f);
+        DrawRectangleRec({knobX - 3, rowMiddle - 7, 6, 14}, brass);
+        drawText(!data.audioAvailable ? "N/A" : format("%.0f%%", data.volume * 100),
+                 layout.muteLamp.x - 12, rowMiddle - 5, 10, cream, Align::right);
+        drawToggle(layout.muteLamp, data.muted || !data.audioAvailable, 0.55f);
+
+        const float counterLeft = drawCounter(header.x + header.width - 20, nameplate.y + nameplate.height / 2,
+                                              data.simulatedTime_s);
+        const char* message = data.status.c_str();
+        if (data.status.empty() && data.skippedRealTime_s > 0.05) {
+            message = format("SLOWER THAN REAL TIME: %.1f S SKIPPED", data.skippedRealTime_s);
+        }
+        if (message[0] != 0) {
+            const float left = messageLeft;
+            const float right = counterLeft - 16;
+            drawFitted(message, (left + right) / 2, nameplate.y + nameplate.height / 2, right - left, lampAmber,
+                       Align::center);
+        }
+    }
+
+    // Lever quadrant: throttle, mixture and propeller pitch
+    {
+        drawPlate(layout.quadrantPlate);
+        drawLever(layout.leverSlots[0], data.throttle, {32, 32, 30, 255}, "THROTTLE", "OPEN", "IDLE",
+                  format("%3.0f%%", data.throttle * 100));
+        drawLever(layout.leverSlots[1], data.mixture, {170, 38, 28, 255}, "MIXTURE", "RICH", "CUT-OFF",
+                  format("%3.0f%%", data.mixture * 100));
         pitchShown = data.propellerPitch.has_value();
         if (pitchShown) {
             /*
@@ -1560,6 +1604,7 @@ void GUI::draw(const EngineDashboardData& data) {
             const auto& pitch = *data.propellerPitch;
             drawInsetPlate(layout.pitchPlate, "PITCH");
             const Rectangle& scale = layout.pitchScale;
+            const float rowMiddle = scale.y + scale.height / 2;
             const float span_deg = std::max(1e-3f, pitch.coarseStop_deg - pitch.fineStop_deg);
             const auto scaleX = [&](float angle_deg) {
                 return scale.x + scale.width * std::clamp((angle_deg - pitch.fineStop_deg) / span_deg, 0.0f, 1.0f);
@@ -1582,19 +1627,6 @@ void GUI::draw(const EngineDashboardData& data) {
             drawArrowButton(layout.pitchCoarseButton, true, isPressedOver(layout.pitchCoarseButton));
             drawArrowButton(layout.pitchFineButton, false, isPressedOver(layout.pitchFineButton));
         }
-        const float counterLeft = drawCounter(header.x + header.width - 20, nameplate.y + nameplate.height / 2,
-                                              data.simulatedTime_s);
-
-        const char* message = data.status.c_str();
-        if (data.status.empty() && data.skippedRealTime_s > 0.05) {
-            message = format("SLOWER THAN REAL TIME: %.1f S SKIPPED", data.skippedRealTime_s);
-        }
-        if (message[0] != 0) {
-            const float left = messageLeft;
-            const float right = counterLeft - 16;
-            drawFitted(message, (left + right) / 2, nameplate.y + nameplate.height / 2, right - left, lampAmber,
-                       Align::center);
-        }
     }
 
     // Tachometer
@@ -1609,19 +1641,6 @@ void GUI::draw(const EngineDashboardData& data) {
         drawPropellerSoundSwitches(layout, data.tipVortexSound, data.propwashSound);
         drawLamp(layout.overspeedLamp, lampRadius, lampRed, data.overspeed);
         drawEngraved("OVERSPEED", layout.overspeedLamp.x + 14, layout.overspeedLamp.y - 5, 10, cream);
-    }
-
-    // Lever quadrant: throttle, mixture, volume
-    {
-        drawPlate(layout.quadrantPlate);
-        drawLever(layout.leverSlots[0], data.throttle, {32, 32, 30, 255}, "THROTTLE", "OPEN", "IDLE",
-                  format("%3.0f%%", data.throttle * 100));
-        drawLever(layout.leverSlots[1], data.mixture, {170, 38, 28, 255}, "MIXTURE", "RICH", "CUT-OFF",
-                  format("%3.0f%%", data.mixture * 100));
-        const char* volumeText = !data.audioAvailable ? "N/A" : format("%3.0f%%", data.volume * 100);
-        drawLever(layout.leverSlots[2], data.volume, brass, "VOLUME", "LOUD", "OFF", volumeText);
-        drawToggle(layout.muteLamp, data.muted || !data.audioAvailable, 0.55f);
-        drawEngraved("MUTE", layout.muteLamp.x, layout.muteLamp.y + 13, 10, dimCream, Align::center);
     }
 
     // Magneto switches, starter, clutch and pause lamps

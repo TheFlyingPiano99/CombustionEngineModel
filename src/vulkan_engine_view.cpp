@@ -1264,8 +1264,7 @@ struct VulkanEngineView::Impl {
         const auto& moving = scene.getPropellerVertices();
         const auto partCount = uint32_t(std::max<std::size_t>(scene.getMovingPartCount(), 1));
         const auto glassStart = uint32_t(scene.getGlassVertexStart());
-        const auto cutawayStart = uint32_t(scene.getCutawayVertexStart());
-        const auto glassCount = cutawayStart - glassStart;
+        const auto glassCount = total - glassStart;
         frameVertices.assign(vertices.begin(), vertices.end());
         frameVertices.insert(frameVertices.end(), moving.begin(), moving.end());
         // Sub-frame 0 is now; the others look back over the camera's shutter span, at a jittered phase so the
@@ -1358,7 +1357,7 @@ struct VulkanEngineView::Impl {
             glassDrawOrder.clear();
             const auto& vp = camera.viewProjection.v;
             const Vector3 forward{vp[3], vp[7], vp[11]};  // clip-space w is camera depth
-            for (uint32_t i = glassStart; i < cutawayStart; i += 3) {
+            for (uint32_t i = glassStart; i < total; i += 3) {
                 const Vector3 sum = Vector3Add(Vector3Add(vertices[i].position, vertices[i + 1].position),
                                                vertices[i + 2].position);
                 glassDrawOrder.emplace_back(Vector3DotProduct(sum, forward), i);
@@ -1424,9 +1423,6 @@ struct VulkanEngineView::Impl {
         command->draw(blurring ? propellerStart : meshCount, 1, 0, 0);
         if (dustStart > meshCount) {
             command->draw(dustStart - meshCount, 1, meshCount, 0);
-        }
-        if (total > cutawayStart) {
-            command->draw(total - cutawayStart, 1, cutawayStart, 0);
         }
         if (drawCharacter) {
             drawCharacterPasses(*model, camera);

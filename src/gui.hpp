@@ -275,7 +275,8 @@ private:
     void drawPlots(float x, float y, float width, float height, const EngineDashboardData& data) const;
 
     std::deque<HistoryPoint> history;
-    int draggedLever = -1;                        // lever held by the mouse: throttle, mixture, volume
+    int draggedLever = -1;                        // lever held by the mouse: throttle or mixture
+    bool draggingVolume = false;
     std::array<DialogState, dialogCount> dialogs{};
     std::vector<Dialog> dialogOrder;              // open dialogs, the topmost last
     int draggedDialog = -1;                       // dialog dragged by its title bar
