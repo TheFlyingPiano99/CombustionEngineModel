@@ -548,28 +548,63 @@ namespace {
         }
     }
 
-    // A six-sided translucent smoke tube without caps.
-    void smokeTube(Mesh& mesh, Vector3 a, Vector3 b, float ra, float rb, Vector4 material) {
-        const auto axis = Vector3Subtract(b, a);
-        const float length = Vector3Length(axis);
-        if (length < 1e-5f) {
+    // One unbroken streakline as a single smooth translucent tube without caps. Neighbouring segments share their
+    // rings, so nothing overlaps or gaps at the joints. Each ring faces along the line's averaged direction, and
+    // its frame is carried along the line so it does not twist. Normals point radially and colour varies per
+    // vertex, so the shading and the fade run smoothly from end to end.
+    struct SmokeNode {
+        Vector3 position;
+        float radius;
+        Vector4 material;
+    };
+    void smokeTube(Mesh& mesh, const std::vector<SmokeNode>& nodes) {
+        if (nodes.size() < 2) {
             return;
         }
-        const auto direction = Vector3Scale(axis, 1 / length);
-        auto radial = Vector3CrossProduct(direction, {0, 0, 1});
-        if (Vector3LengthSqr(radial) < 1e-4f) {
-            radial = Vector3CrossProduct(direction, {0, 1, 0});
-        }
-        radial = Vector3Normalize(radial);
-        const auto tangent = Vector3CrossProduct(direction, radial);
-        constexpr int sides = 6;
-        const auto ring = [&](int i, Vector3 centre, float r) {
-            const float angle = tau * float(i) / sides;
-            return Vector3Add(centre, Vector3Scale(Vector3Add(Vector3Scale(radial, std::cos(angle)),
-                                                              Vector3Scale(tangent, std::sin(angle))), r));
-        };
-        for (int i = 0; i < sides; ++i) {
-            quad(mesh, ring(i, a, ra), ring(i + 1, a, ra), ring(i + 1, b, rb), ring(i, b, rb), material);
+        constexpr int sides = 8;
+        std::array<Vector3, sides + 1> previousRing{}, previousNormal{};
+        Vector3 radial{};
+        for (std::size_t i = 0; i < nodes.size(); ++i) {
+            const auto ahead = nodes[std::min(i + 1, nodes.size() - 1)].position;
+            const auto behind = nodes[i == 0 ? 0 : i - 1].position;
+            auto direction = Vector3Subtract(ahead, behind);
+            direction = Vector3LengthSqr(direction) > 1e-12f ? Vector3Normalize(direction) : Vector3{1, 0, 0};
+            if (i == 0) {
+                radial = Vector3CrossProduct(direction, {0, 0, 1});
+                if (Vector3LengthSqr(radial) < 1e-4f) {
+                    radial = Vector3CrossProduct(direction, {0, 1, 0});
+                }
+            } else {
+                radial = Vector3Subtract(radial, Vector3Scale(direction, Vector3DotProduct(radial, direction)));
+                if (Vector3LengthSqr(radial) < 1e-8f) {
+                    radial = Vector3CrossProduct(direction, {0, 0, 1});
+                    if (Vector3LengthSqr(radial) < 1e-4f) {
+                        radial = Vector3CrossProduct(direction, {0, 1, 0});
+                    }
+                }
+            }
+            radial = Vector3Normalize(radial);
+            const auto tangent = Vector3CrossProduct(direction, radial);
+            std::array<Vector3, sides + 1> ring, normal;
+            for (int k = 0; k <= sides; ++k) {
+                const float angle = tau * float(k) / sides;
+                normal[k] = Vector3Add(Vector3Scale(radial, std::cos(angle)), Vector3Scale(tangent, std::sin(angle)));
+                ring[k] = Vector3Add(nodes[i].position, Vector3Scale(normal[k], nodes[i].radius));
+            }
+            if (i > 0) {
+                const auto& ma = nodes[i - 1].material;
+                const auto& mb = nodes[i].material;
+                for (int k = 0; k < sides; ++k) {
+                    mesh.insert(mesh.end(), {{previousRing[k], previousNormal[k], ma},
+                                             {previousRing[k + 1], previousNormal[k + 1], ma},
+                                             {ring[k + 1], normal[k + 1], mb},
+                                             {previousRing[k], previousNormal[k], ma},
+                                             {ring[k + 1], normal[k + 1], mb},
+                                             {ring[k], normal[k], mb}});
+                }
+            }
+            previousRing = ring;
+            previousNormal = normal;
         }
     }
 
@@ -755,8 +790,9 @@ void EngineScene::setSmokeLines(bool enabled) {
 /*
     Streaklines as in a smoke tunnel: every nozzle of the rake releases puffs at a spacing of a fraction of a CFD
     cell along the air leaving it, each released at its moment within the frame, and the CFD air carries them
-    through the propeller, past the engine and over and under the wing. A puff that runs into an obstacle or out
-    of the domain is lost and breaks its line there; the rest thin out and vanish with age.
+    through the propeller, past the engine and over and under the wing. Where the air stretches a line, puffs are
+    filled in between their neighbours. A puff that runs into an obstacle or out of the domain is lost and breaks
+    its line there; the rest thin out and vanish with age.
 */
 void EngineScene::advanceSmoke(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow) {
     const auto field = airflow ? airflow->getField() : nullptr;
@@ -777,8 +813,12 @@ void EngineScene::advanceSmoke(float dt, const EngineSceneState<float>& state, C
     }
     smokeCell_m = field->cell_m;
     const float spacing_m = 0.6f * field->cell_m;
-    constexpr std::size_t maxPuffs = 500;
+    constexpr std::size_t maxPuffs = 700;
     constexpr int maxReleases = 48;
+    const auto speedAt = [&](const std::array<float, 3>& p) {
+        const auto v = field->sampleAirVelocity(p);
+        return std::hypot(v[0], v[1], v[2]);
+    };
     for (auto& line : smoke) {
         std::vector<SmokePuff> next;
         next.reserve(std::min(maxPuffs, line.puffs.size() + maxReleases));
@@ -790,6 +830,7 @@ void EngineScene::advanceSmoke(float dt, const EngineSceneState<float>& state, C
         for (int j = 0; j < releases; ++j) {
             SmokePuff puff{line.nozzle_m, dt * float(j) / float(releases), true};
             carry(*field, puff.position_m, puff.age_s);
+            puff.speed_m_s = speedAt(puff.position_m);
             next.push_back(puff);
         }
         for (auto puff : line.puffs) {
@@ -804,37 +845,82 @@ void EngineScene::advanceSmoke(float dt, const EngineSceneState<float>& state, C
                 }
                 continue;
             }
+            puff.speed_m_s = speedAt(puff.position_m);
             next.push_back(puff);
         }
-        line.puffs = std::move(next);
+        // Where the air stretches the line, new puffs fill in between their neighbours, so the tube stays whole
+        // through the swirl of the propeller and the eddies behind the engine.
+        std::vector<SmokePuff> refined;
+        refined.reserve(std::min(maxPuffs, 2 * next.size()));
+        for (std::size_t i = 0; i < next.size() && refined.size() < maxPuffs; ++i) {
+            refined.push_back(next[i]);
+            if (i + 1 == next.size() || !next[i].joinedToOlder) {
+                continue;
+            }
+            const auto& a = next[i].position_m;
+            const auto& b = next[i + 1].position_m;
+            const float gap = std::hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+            const int fill = std::min(int(gap / (2 * spacing_m)), 6);
+            for (int k = 1; k <= fill && refined.size() < maxPuffs; ++k) {
+                const float t = float(k) / float(fill + 1);
+                const std::array<float, 3> p{a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t,
+                                             a[2] + (b[2] - a[2]) * t};
+                if (isOpenAir(*field, p)) {
+                    refined.push_back({p, next[i].age_s + (next[i + 1].age_s - next[i].age_s) * t, true,
+                                       next[i].speed_m_s + (next[i + 1].speed_m_s - next[i].speed_m_s) * t});
+                } else {
+                    refined.back().joinedToOlder = false;
+                    break;
+                }
+            }
+        }
+        line.puffs = std::move(refined);
     }
 }
 
-// Each streakline as a translucent tube from its nozzle through its puffs, widening and fading with age.
+// Each streakline as smooth translucent tubes from its nozzle through its puffs, one per unbroken run. They widen
+// and fade with age. Like a stream tube, a line is thinner where the air is faster and stretches it.
 void EngineScene::buildSmoke() {
-    // A line breaks where the air has torn two neighbouring puffs far apart.
-    const float breakLength = 8 * smokeCell_m;
+    // Refinement keeps neighbouring puffs close; only a puff flung far within one frame breaks its line.
+    const float breakLength = 24 * smokeCell_m;
+    const float minStep = 0.05f * smokeCell_m;
+    const auto radius = [&](float age_s, float speed_m_s) {
+        constexpr float calm_m_s = 4;
+        const float stretch = std::sqrt(calm_m_s / (calm_m_s + std::max(speed_m_s, 0.0f)));
+        return 0.09f * smokeCell_m * (1 + 0.45f * age_s) * stretch * unitsPerMeter;
+    };
+    const auto material = [&](float age_s) {
+        const float left = std::max(1 - age_s / smokeLife_s, 0.0f);
+        return Vector4{0.93f, 0.93f, 0.90f, 0.72f * left * left};
+    };
+    std::vector<SmokeNode> run;
     for (const auto& line : smoke) {
-        const auto radius = [&](float age_s) { return 0.18f * smokeCell_m * (1 + 0.45f * age_s) * unitsPerMeter; };
-        const auto material = [&](float age_s) {
-            const float left = 1 - age_s / smokeLife_s;
-            return Vector4{0.93f, 0.93f, 0.90f, 0.72f * left * left};
-        };
+        const float nozzleSpeed = line.puffs.empty() ? 0 : line.puffs.front().speed_m_s;
+        run.assign(1, {meters(line.nozzle_m[0], line.nozzle_m[1], line.nozzle_m[2]), radius(0, nozzleSpeed),
+                       material(0)});
         std::array<float, 3> from = line.nozzle_m;
-        float fromAge = 0;
         bool joined = true;
-        for (const auto& puff : line.puffs) {
+        for (std::size_t i = 0; i < line.puffs.size(); ++i) {
+            const auto& puff = line.puffs[i];
             const float gap = std::hypot(puff.position_m[0] - from[0], puff.position_m[1] - from[1],
                                          puff.position_m[2] - from[2]);
-            if (joined && gap < breakLength) {
-                smokeTube(vertices, meters(from[0], from[1], from[2]),
-                          meters(puff.position_m[0], puff.position_m[1], puff.position_m[2]), radius(fromAge),
-                          radius(puff.age_s), material(puff.age_s));
+            if (!joined || gap >= breakLength) {
+                smokeTube(vertices, run);
+                run.clear();
+            } else if (gap < minStep && !run.empty()) {
+                joined = puff.joinedToOlder;
+                continue;
             }
+            // Speed averaged with the neighbours, so the thickness follows the flow without flickering.
+            const float before = i > 0 ? line.puffs[i - 1].speed_m_s : puff.speed_m_s;
+            const float after = i + 1 < line.puffs.size() ? line.puffs[i + 1].speed_m_s : puff.speed_m_s;
+            const float speed = 0.25f * before + 0.5f * puff.speed_m_s + 0.25f * after;
+            run.push_back({meters(puff.position_m[0], puff.position_m[1], puff.position_m[2]),
+                           radius(puff.age_s, speed), material(puff.age_s)});
             from = puff.position_m;
-            fromAge = puff.age_s;
             joined = puff.joinedToOlder;
         }
+        smokeTube(vertices, run);
     }
 }
 

@@ -558,6 +558,16 @@ kept speeding up.) Dust specks spawn at random, evenly throughout the open air o
 per two cubic metres, 12–80 at a time). The CFD flow carries them. Each mote fades in over 3 s, lives about
 15 s and fades out over 4 s before it is removed; a mote that leaves the box fades out early.
 
+As in a smoke tunnel, a vertical rake of 15 nozzles stands in front of the propeller. The nozzles release smoke
+puffs a fraction of a CFD cell apart, and the CFD flow carries them through the propeller and past the engine as
+streaklines. Where the air stretches a line, new puffs are filled in between neighbours, so turbulent stretches
+stay connected. A puff that runs into an obstacle or leaves the box breaks its line there. The lines thicken and
+fade out over 6 s. Behind the engine, on the side away from the engineer, a cutaway wing section stands on a
+post: a NACA 4415 profile at 0.1 rad incidence, with red cut faces and its spars showing. Its leading edge is
+0.75 m behind the back of the V8, 1.0 m behind the V12 and 0.25 m behind the two-stroke. The wing is a real obstacle in the
+CFD grid, so the smoke flows over and under it. Press **W** to take it out of the flow and the scene, or put it
+back. Press **L** to switch the smoke lines off or on.
+
 An engineer stands on the deck behind the engine. For the V12 she stands behind the propeller in its big
 slipstream, a little off the crankshaft axis. She is pixiv's VRM 1.0 sample avatar
 (`VRM1_Constraint_Twist_Sample`, © pixiv Inc., [VRM Public License 1.0](https://vrm.dev/licenses/1.0/)),
@@ -618,6 +628,8 @@ model you choose (VRoid Hub and similar sites list each model's terms).
 | K (3D view) | Cloth skirt on / off |
 | M (3D view) | Motion blur on / off |
 | R (3D view) | Rolling shutter / global shutter for the motion blur |
+| W (3D view) | Cutaway wing in / out of the airflow |
+| L (3D view) | Smoke lines on / off |
 | E / Shift+E | Next / previous engine (V8, V12, two-stroke) |
 | A | Next avatar from the `avatars` folder |
 | Up / Down | Open / close the throttle (hold Shift for fine steps) |

@@ -94,12 +94,13 @@ private:
     static constexpr float dustFadeIn_s = 3;
     static constexpr float dustFadeOut_s = 4;
 
-    // A streakline: the puffs from one nozzle, newest first, each joined by a smoke tube to the next older one
-    // unless the puff between them was lost in an obstacle.
+    // A streakline: the puffs from one nozzle, newest first. A smooth tube runs through them, broken where a puff
+    // was lost in an obstacle.
     struct SmokePuff {
         std::array<float, 3> position_m;
         float age_s;
         bool joinedToOlder;
+        float speed_m_s = 0;   // the air's, which stretches and so thins the line
     };
     struct SmokeLine {
         std::array<float, 3> nozzle_m;

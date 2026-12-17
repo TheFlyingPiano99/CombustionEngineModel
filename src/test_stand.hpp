@@ -83,16 +83,18 @@ namespace test_stand {
 
     inline Wing wing(EngineSceneModel model, float propellerDiameter_m) {
         const float radius = 0.5f * propellerDiameter_m;
-        // Behind the aft end of the engine's airflow obstacles; a chord of at least seven CFD cells.
-        float engineAftX_m, chord_m;
+        // Behind the aft end of the engine's airflow obstacles, well clear of its wake, so the smoke lines settle
+        // before they reach it; a chord of at least seven CFD cells. It may reach past the engineer since it spans
+        // the other side of the slipstream, and its post stays on the deck.
+        float engineAftX_m, gap_m, chord_m;
         switch (model) {
-        case EngineSceneModel::v12: engineAftX_m = -0.87f; chord_m = 1.0f; break;
-        case EngineSceneModel::singleTwoStroke: engineAftX_m = -0.30f; chord_m = 0.32f; break;
+        case EngineSceneModel::v12: engineAftX_m = -0.87f; gap_m = 1.0f; chord_m = 1.0f; break;
+        case EngineSceneModel::singleTwoStroke: engineAftX_m = -0.30f; gap_m = 0.25f; chord_m = 0.32f; break;
         case EngineSceneModel::v8:
-        default: engineAftX_m = -0.29f; chord_m = 0.65f; break;
+        default: engineAftX_m = -0.29f; gap_m = 0.75f; chord_m = 0.65f; break;
         }
         const float root = 0.1f * radius;
-        return {engineAftX_m - 0.1f * radius, 0.04f * chord_m, {root, root + std::max(0.9f * radius, 2 * chord_m)},
+        return {engineAftX_m - gap_m, 0.04f * chord_m, {root, root + std::max(0.9f * radius, 2 * chord_m)},
                 chord_m, 0.10f, {0.04f, 0.4f, 0.15f}};
     }
 

@@ -2055,6 +2055,8 @@ void cfdWingSwitchesInAndOutOfTheSlipstream() {
 
 void bladeElementPropellerCouplesWithCFD() {
     CFD_simulation airflow(smallTestStandAirflow(20000));
+    // The net air force on the block is a few newtons; the wing's pressure field behind it would mask its sign.
+    airflow.setSwitchableObstaclesEnabled(false);
     Propeller<float> propeller(V8AircraftEngineParameters<float>{}.propeller);
     propeller.setHubPosition_m(test_stand::propellerHubX_m);
     propeller.setAirflowCoupling(airflow.getCoupling());
