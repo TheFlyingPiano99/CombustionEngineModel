@@ -3,16 +3,18 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <numbers>
 #include <optional>
 #include <stdexcept>
 #include <vector>
+#include "circuit_network.hpp"
 #include "engine_layout.hpp"
 
 /*
-    The engine's DC electrical system. Every device of the layout is one node of an earth-return circuit: the
-    engine's metal is the return conductor, so a device only needs a wire to its live pole. Wires join the
-    nodes with the resistance of their routed copper. Each step the node voltages are solved from Kirchhoff's
+    The engine's DC electrical system. Every device has a positive and a return terminal; the engine's
+    metal is not part of the circuit. Wires join terminals with the resistance of their routed copper.
+    Each step the terminal voltages are solved from Kirchhoff's
     current law, so what is wired to what, and how far apart they sit, decides who gets how much voltage:
     - the battery: an open-circuit voltage that falls with its charge behind an internal resistance that rises
       as it empties, switched by the master relay;
@@ -83,7 +85,7 @@ struct ElectricDeviceStatus {
     ElectricDeviceRole role = ElectricDeviceRole::bus;
     T voltage_V = T(0);
     T current_A = T(0);       // out of the device into the wiring (sources positive, loads negative)
-    bool energised = false;   // wired to a switched-on source
+    bool energised = false;   // terminals supplied by a source, or this device supplies voltage itself
     bool switchable = false;  // a load behind its own switch
     bool switchedOn = true;
     T motorSpeed = T(0);      // a pump's speed over its rated speed
@@ -93,6 +95,8 @@ template<class T>
 struct ElectricalStatus {
     std::vector<ElectricDeviceStatus<T>> devices;   // in layout order
     std::vector<T> wireCurrents_A;                  // per wire, from its first device to its second
+    std::vector<T> wireVoltageFrom_V;              // endpoint potentials relative to this wire's component
+    std::vector<T> wireVoltageTo_V;
     T busVoltage_V = T(0);
     T batteryCharge = T(0);                         // 0..1
     T batteryCurrent_A = T(0);                      // discharging positive
@@ -116,7 +120,6 @@ template<class T>
 class ElectricalSystem {
 public:
     static constexpr T copperResistivity_Ohm_m = T(1.72e-8);
-    static constexpr T minimumWireLength_m = T(0.05);
     // A running pump's back EMF over its supply: the rest of the supply drives the running current through the
     // armature, so standing it draws 1 / (1 - pumpBackEmf) times its running current.
     static constexpr T pumpBackEmf = T(0.85);
@@ -132,38 +135,54 @@ public:
 
     const ElectricalParameters<T>& getParameters() const { return parameters; }
 
-    // At most one device of each role; the wires must join existing, different devices.
+    // At most one device of each role; every wire joins two distinct existing terminals.
     void setLayout(std::vector<ElectricDeviceLayout<T>> newDevices, std::vector<WireLayout<T>> newWires) {
         for (std::size_t i = 0; i < newDevices.size(); ++i) {
+            if (std::size_t(newDevices[i].role) >= electricDeviceRoleCount) {
+                throw std::invalid_argument("Invalid electrical device role");
+            }
             for (std::size_t j = 0; j < i; ++j) {
                 if (newDevices[i].role == newDevices[j].role) {
                     throw std::invalid_argument("The electrical system has two devices of the same role");
                 }
             }
         }
+        std::vector<CircuitBranch<T>> wireBranches;
+        wireBranches.reserve(newWires.size());
         for (const auto& wire : newWires) {
-            if (wire.from >= newDevices.size() || wire.to >= newDevices.size() || wire.from == wire.to) {
-                throw std::invalid_argument("A wire must join two different existing devices");
+            if (wire.from >= newDevices.size() || wire.to >= newDevices.size() ||
+                !validTerminal(wire.fromTerminal) || !validTerminal(wire.toTerminal) ||
+                (wire.from == wire.to && wire.fromTerminal == wire.toTerminal)) {
+                throw std::invalid_argument("A wire must join two different existing terminals");
             }
-            if (!(wire.crossSection_m2 > T(0))) {
-                throw std::invalid_argument("A wire needs a positive cross-section");
+            const T resistance = copperResistivity_Ohm_m * (wire.length_m() / wire.crossSection_m2);
+            if (!std::isfinite(wire.crossSection_m2) || !(wire.crossSection_m2 > T(0)) ||
+                !std::isfinite(resistance) || !(resistance > T(0))) {
+                throw std::invalid_argument("A wire needs a positive finite length and cross-section");
             }
+            wireBranches.push_back({node(wire.from, wire.fromTerminal), node(wire.to, wire.toTerminal),
+                                    resistance, T(0)});
         }
         devices = std::move(newDevices);
         wires = std::move(newWires);
+        physicalWires = std::move(wireBranches);
         voltages.assign(devices.size(), T(0));
+        energised.assign(devices.size(), false);
+        terminalVoltages.assign(devices.size() * 2, T(0));
         deviceCurrents.assign(devices.size(), T(0));
         motorSpeeds.assign(devices.size(), T(0));
         wireCurrents.assign(wires.size(), T(0));
         generatorOnline = false;
+        currentLimited = false;
+        generatorTorque_Nm = T(0);
+        cartCurrent_A = T(0);
     }
 
     const std::vector<ElectricDeviceLayout<T>>& getDevices() const { return devices; }
     const std::vector<WireLayout<T>>& getWires() const { return wires; }
 
     T wireResistance_Ohm(std::size_t wire) const {
-        const auto& w = wires.at(wire);
-        return copperResistivity_Ohm_m * std::max(w.length_m(), minimumWireLength_m) / w.crossSection_m2;
+        return physicalWires.at(wire).resistance;
     }
 
     void setBatteryMaster(bool on) { batteryMaster = on; }
@@ -244,35 +263,32 @@ public:
             generatorOnline = true;
         }
 
-        bool limited = false;
         cartBlocked = false;
         std::vector<bool> motorOpen(n, false);
-        for (int attempt = 0; attempt < 8; ++attempt) {
-            solve(limited, motorOpen);
-            bool changed = false;
-            if (generator && generatorOnline) {
-                const T current_A = (emf_V - voltages[*generator]) / parameters.generatorArmatureResistance_Ohm;
-                if (!limited && current_A > parameters.generatorMaxCurrent_A) {
-                    limited = changed = true;
-                } else if (!limited && current_A < -parameters.cutOutReverseCurrent_A) {
-                    generatorOnline = false;
-                    changed = true;
-                }
-            }
-            if (socket && groundPower && !cartBlocked && deviceCurrents[*socket] < T(0)) {
-                cartBlocked = changed = true;   // the cart's rectifier blocks a current back into it
-            }
+        // Each pass can open a motor, the rectifier, or the generator cut-out. Open the motors first:
+        // their back EMF must not decide whether the cart or generator has a reverse current.
+        for (;;) {
+            solve(motorOpen, generator);
+            bool openedMotor = false;
             for (std::size_t i = 0; i < n; ++i) {
                 // A motor would generate: a pump's or the winding motor's brushes lift off its commutator.
                 if (!motorOpen[i] && isMotor(i) && deviceCurrents[i] > T(0)) {
-                    motorOpen[i] = changed = true;
+                    motorOpen[i] = openedMotor = true;
                 }
             }
-            if (!changed) {
-                break;
+            if (openedMotor) {
+                continue;
             }
+            if (socket && groundPower && !cartBlocked && deviceCurrents[*socket] < T(0)) {
+                cartBlocked = true;   // the cart's rectifier blocks a current back into it
+                continue;
+            }
+            if (generator && generatorOnline && deviceCurrents[*generator] < -parameters.cutOutReverseCurrent_A) {
+                generatorOnline = false;
+                continue;
+            }
+            break;
         }
-        currentLimited = limited;
 
         if (battery) {
             const T current_A = deviceCurrents[*battery];
@@ -290,7 +306,7 @@ public:
         const T spin = -std::expm1(-timeStep_s / parameters.pumpSpinUpTime_s);
         for (std::size_t i = 0; i < n; ++i) {
             if (isPump(devices[i].role)) {
-                const T target = getLoadSwitch(devices[i].role)
+                const T target = getLoadSwitch(devices[i].role) && energised[i]
                     ? std::clamp(voltages[i] / parameters.nominalVoltage_V, T(0), T(1.25)) : T(0);
                 motorSpeeds[i] += spin * (target - motorSpeeds[i]);
             }
@@ -303,7 +319,7 @@ public:
     // The winding motor's supply over the nominal voltage, for InertiaStarter::setMotorSupply.
     T starterSupplyFraction() const {
         const auto starter = find(ElectricDeviceRole::starterMotor);
-        return starter && getLoadSwitch(ElectricDeviceRole::starterMotor)
+        return starter && energised[*starter] && getLoadSwitch(ElectricDeviceRole::starterMotor)
             ? std::max(T(0), voltages[*starter]) / parameters.nominalVoltage_V : T(0);
     }
 
@@ -314,39 +330,23 @@ public:
     T getHangarLampVoltage_V() const { return lampVoltage_V(); }
     T getHangarLampLight() const { return lampLight; }
 
-    // Devices with a wire path to a switched-on source (whatever the source's voltage).
+    // Sources and devices with voltage supplied across their two terminals.
     std::vector<bool> energisedDevices() const {
-        std::vector<bool> reached(devices.size(), false);
-        std::vector<std::size_t> stack;
-        for (std::size_t i = 0; i < devices.size(); ++i) {
-            if (sourceOn(i)) {
-                reached[i] = true;
-                stack.push_back(i);
-            }
-        }
-        while (!stack.empty()) {
-            const std::size_t at = stack.back();
-            stack.pop_back();
-            for (const auto& wire : wires) {
-                const std::size_t other = wire.from == at ? wire.to : wire.to == at ? wire.from : devices.size();
-                if (other < devices.size() && !reached[other]) {
-                    reached[other] = true;
-                    stack.push_back(other);
-                }
-            }
-        }
-        return reached;
+        return energised;
     }
 
     ElectricalStatus<T> getStatus() const {
         ElectricalStatus<T> status;
-        const auto energised = energisedDevices();
         for (std::size_t i = 0; i < devices.size(); ++i) {
             const auto role = devices[i].role;
             status.devices.push_back({role, voltages[i], deviceCurrents[i], energised[i], isSwitchable(role),
                                       getLoadSwitch(role), motorSpeeds[i]});
         }
         status.wireCurrents_A = wireCurrents;
+        for (const auto& branch : physicalWires) {
+            status.wireVoltageFrom_V.push_back(terminalVoltages[branch.from]);
+            status.wireVoltageTo_V.push_back(terminalVoltages[branch.to]);
+        }
         if (const auto bus = find(ElectricDeviceRole::bus)) {
             status.busVoltage_V = voltages[*bus];
         }
@@ -364,7 +364,7 @@ public:
         }
         status.batteryMaster = batteryMaster;
         status.groundPower = groundPower;
-        status.generatorField = generatorField;
+        status.generatorFieldFraction = field;
         status.generatorOnline = generatorOnline;
         status.currentLimited = currentLimited;
         status.generatorField = generatorField;
@@ -445,69 +445,59 @@ private:
         lampLight += -std::expm1(-timeStep_s / parameters.lampFilamentTime_s) * (lampTarget(voltage_V) - lampLight);
     }
 
-    bool sourceOn(std::size_t i) const {
-        switch (devices[i].role) {
-        case ElectricDeviceRole::battery: return batteryMaster;
-        case ElectricDeviceRole::groundPower: return groundPower;
-        case ElectricDeviceRole::generator: return generatorOnline;
-        default: return false;
-        }
+    static bool validTerminal(WireTerminal terminal) {
+        return terminal == WireTerminal::positive || terminal == WireTerminal::returnTerminal;
     }
 
-    /*
-        Every device is a Norton equivalent to earth, a conductance G and an injected current J (the current it
-        drives into its node is J - G V); the wires are conductances between nodes. A tiny leak to earth keeps
-        unpowered islands solvable at 0 V.
-    */
-    void solve(bool generatorLimited, const std::vector<bool>& motorOpen) {
+    static std::size_t node(std::size_t device, WireTerminal terminal) {
+        return 2 * device + (terminal == WireTerminal::returnTerminal ? 1 : 0);
+    }
+
+    void solve(const std::vector<bool>& motorOpen, const std::optional<std::size_t> generator) {
         const std::size_t n = devices.size();
-        std::vector<T> a(n * n, T(0));
-        std::vector<T> g(n, T(0));
-        std::vector<T> j(n, T(0));
+        auto branches = physicalWires;
+        std::vector<std::size_t> deviceBranches(n, std::size_t(-1));
+        const auto addDevice = [&](std::size_t i, T resistance, T emf = T(0)) {
+            deviceBranches[i] = branches.size();
+            // Device branch follows discharge: internal current goes from return to positive.
+            branches.push_back({node(i, WireTerminal::returnTerminal), node(i, WireTerminal::positive),
+                                resistance, emf});
+        };
         const T nominal = parameters.nominalVoltage_V;
         const auto pump = [&](std::size_t i, T power_W) {
             if (getLoadSwitch(devices[i].role) && !motorOpen[i] && power_W > T(0)) {
-                g[i] = power_W / ((T(1) - pumpBackEmf) * nominal * nominal);
-                j[i] = pumpBackEmf * nominal * motorSpeeds[i] * g[i];
+                addDevice(i, (T(1) - pumpBackEmf) * nominal * nominal / power_W,
+                          pumpBackEmf * nominal * motorSpeeds[i]);
             }
         };
         for (std::size_t i = 0; i < n; ++i) {
             switch (devices[i].role) {
             case ElectricDeviceRole::battery:
                 if (batteryMaster) {
-                    g[i] = T(1) / batteryResistance_Ohm();
-                    j[i] = batteryEmf_V() * g[i];
+                    addDevice(i, batteryResistance_Ohm(), batteryEmf_V());
                 }
                 break;
             case ElectricDeviceRole::groundPower:
                 if (groundPower && !cartBlocked) {
-                    g[i] = T(1) / (cartResistance_Ohm() + parameters.groundPowerCableResistance_Ohm);
-                    j[i] = openCartVoltage_V() * g[i];
+                    addDevice(i, cartResistance_Ohm() + parameters.groundPowerCableResistance_Ohm, openCartVoltage_V());
                 }
                 break;
             case ElectricDeviceRole::generator:
                 if (generatorOnline) {
-                    if (generatorLimited) {
-                        j[i] = parameters.generatorMaxCurrent_A;
-                    } else {
-                        g[i] = T(1) / parameters.generatorArmatureResistance_Ohm;
-                        j[i] = generatorEmf_V() * g[i];
-                    }
+                    addDevice(i, parameters.generatorArmatureResistance_Ohm, generatorEmf_V());
                 }
                 break;
             case ElectricDeviceRole::starterMotor:
-                if (winding && !motorOpen[i] && starterStallTorque_Nm > T(0)) {
+                if (winding && !motorOpen[i] && starterStallTorque_Nm > T(0) && starterNoLoad_rad_s > T(0)) {
                     // T = k I with k = V_nom / w_noLoad and R = k V_nom / T_stall: at V_nom the torque line is
                     // T_stall (1 - w / w_noLoad), the inertia starter's own.
                     const T k = nominal / starterNoLoad_rad_s;
-                    const T resistance = k * nominal / starterStallTorque_Nm;
-                    g[i] = T(1) / resistance;
-                    j[i] = k * flywheelSpeed * g[i];
+                    addDevice(i, k * nominal / starterStallTorque_Nm, k * flywheelSpeed);
                 }
                 break;
             case ElectricDeviceRole::instruments:
-                if (getLoadSwitch(ElectricDeviceRole::instruments)) {
-                    g[i] = parameters.instrumentsLoad_W / (nominal * nominal);
+                if (getLoadSwitch(ElectricDeviceRole::instruments) && parameters.instrumentsLoad_W > T(0)) {
+                    addDevice(i, nominal * nominal / parameters.instrumentsLoad_W);
                 }
                 break;
             case ElectricDeviceRole::fuelPump: pump(i, parameters.fuelPumpPower_W); break;
@@ -516,60 +506,68 @@ private:
             case ElectricDeviceRole::bus:
                 break;
             }
-            a[i * n + i] = g[i] + T(1e-6);
         }
-        std::vector<T> conductance(wires.size());
-        for (std::size_t w = 0; w < wires.size(); ++w) {
-            conductance[w] = T(1) / wireResistance_Ohm(w);
-            const std::size_t p = wires[w].from, q = wires[w].to;
-            a[p * n + p] += conductance[w];
-            a[q * n + q] += conductance[w];
-            a[p * n + q] -= conductance[w];
-            a[q * n + p] -= conductance[w];
+        auto reference = find(ElectricDeviceRole::bus);
+        if (!reference) {
+            reference = find(ElectricDeviceRole::battery);
         }
-        std::vector<T> v = j;
-        // Gaussian elimination with partial pivoting; the matrix is symmetric positive definite.
-        for (std::size_t col = 0; col < n; ++col) {
-            std::size_t pivot = col;
-            for (std::size_t row = col + 1; row < n; ++row) {
-                if (std::abs(a[row * n + col]) > std::abs(a[pivot * n + col])) {
-                    pivot = row;
-                }
-            }
-            if (pivot != col) {
-                for (std::size_t k = 0; k < n; ++k) {
-                    std::swap(a[col * n + k], a[pivot * n + k]);
-                }
-                std::swap(v[col], v[pivot]);
-            }
-            for (std::size_t row = col + 1; row < n; ++row) {
-                const T factor = a[row * n + col] / a[col * n + col];
-                for (std::size_t k = col; k < n; ++k) {
-                    a[row * n + k] -= factor * a[col * n + k];
-                }
-                v[row] -= factor * v[col];
+        if (reference) {
+            *reference = node(*reference, WireTerminal::returnTerminal);
+        }
+        auto solution = solveCircuitNetwork<T>(2 * n, branches, reference);
+        currentLimited = false;
+        if (generator && generatorOnline) {
+            const auto idx = deviceBranches[*generator];
+            const T fullCurrent = solution.flows[idx];
+            if (fullCurrent > parameters.generatorMaxCurrent_A) {
+                // Current is affine in the effective EMF. Reduce that EMF, leaving the armature
+                // resistance in the network, so even a limited generator cannot drive an open circuit.
+                const T fullEmf = branches[idx].emf;
+                branches[idx].emf = T(0);
+                const auto zeroEmf = solveCircuitNetwork<T>(2 * n, branches, reference);
+                const T zeroCurrent = zeroEmf.flows[idx];
+                const T fraction = (parameters.generatorMaxCurrent_A - zeroCurrent) / (fullCurrent - zeroCurrent);
+                branches[idx].emf = fullEmf * std::clamp(fraction, T(0), T(1));
+                solution = solveCircuitNetwork<T>(2 * n, branches, reference);
+                currentLimited = true;
             }
         }
-        for (std::size_t col = n; col-- > 0;) {
-            T sum = v[col];
-            for (std::size_t k = col + 1; k < n; ++k) {
-                sum -= a[col * n + k] * v[k];
-            }
-            v[col] = sum / a[col * n + col];
-        }
-        voltages = v;
+
+        const auto noBranch = std::size_t(-1);
+        std::vector<bool> powered(2 * n, false);
+        const auto source = [&](std::size_t i) {
+            return deviceBranches[i] != noBranch &&
+                (devices[i].role == ElectricDeviceRole::battery || devices[i].role == ElectricDeviceRole::groundPower ||
+                 devices[i].role == ElectricDeviceRole::generator);
+        };
         for (std::size_t i = 0; i < n; ++i) {
-            deviceCurrents[i] = j[i] - g[i] * v[i];
+            if (source(i)) {
+                powered[solution.components[node(i, WireTerminal::positive)]] = true;
+            }
         }
-        for (std::size_t w = 0; w < wires.size(); ++w) {
-            wireCurrents[w] = (v[wires[w].from] - v[wires[w].to]) * conductance[w];
+        const T displayFloor = T(16) * std::numeric_limits<T>::epsilon() * nominal;
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto positive = node(i, WireTerminal::positive);
+            const auto negative = node(i, WireTerminal::returnTerminal);
+            const auto idx = deviceBranches[i];
+            const auto component = solution.components[positive];
+            const bool comparable = component == solution.components[negative];
+            voltages[i] = comparable ? solution.potentials[positive] - solution.potentials[negative] : T(0);
+            deviceCurrents[i] = idx == noBranch ? T(0) : solution.flows[idx];
+            energised[i] = source(i) || (comparable && powered[component] &&
+                       (idx == noBranch || !solution.bridges[idx]) && std::abs(voltages[i]) > displayFloor);
         }
+        terminalVoltages = std::move(solution.potentials);
+        wireCurrents.assign(solution.flows.begin(), solution.flows.begin() + wires.size());
     }
 
     ElectricalParameters<T> parameters;
     std::vector<ElectricDeviceLayout<T>> devices;
     std::vector<WireLayout<T>> wires;
+    std::vector<CircuitBranch<T>> physicalWires;
     std::vector<T> voltages;
+    std::vector<bool> energised;
+    std::vector<T> terminalVoltages;
     std::vector<T> deviceCurrents;
     std::vector<T> motorSpeeds;
     std::vector<T> wireCurrents;

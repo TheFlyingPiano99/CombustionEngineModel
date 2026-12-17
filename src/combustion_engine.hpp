@@ -34,6 +34,7 @@
 #include "coolant_system.hpp"
 #include "electrical_system.hpp"
 #include "fluid_circuit.hpp"
+#include "hydraulic_network.hpp"
 #include "layout_mass.hpp"
 #include "layout_design.hpp"
 #include "constants.hpp"
@@ -218,6 +219,22 @@ public:
                                         ? gasIn(pipeComponents[*route.pipeId])
                                         : typename EngineSceneState<T>::Gas{});
         }
+        state.liquidSpans.resize(state.layout->pipes.size());
+        const auto appendLiquid = [&](const HydraulicLayout& network) {
+            for (std::size_t i = 0; i < network.solution.segments.size(); ++i) {
+                const auto& segment = network.solution.segments[i];
+                T volume_m3 = T(0);
+                for (const auto& bore : network.topology.segments[i].bores) {
+                    const T a = bore.fromDiameter_m, b = bore.toDiameter_m;
+                    volume_m3 += bore.length_m * std::numbers::pi_v<T> / T(12) * (a * a + a * b + b * b);
+                }
+                state.liquidSpans[segment.pipe].push_back({segment.from_m, segment.to_m, segment.fromPressure_Pa,
+                    segment.toPressure_Pa, segment.flow_m3_s,
+                    segment.flow_m3_s * (segment.to_m - segment.from_m) / volume_m3});
+            }
+        };
+        appendLiquid(oilNetwork);
+        appendLiquid(coolantNetwork);
         for (const std::size_t source : layoutValveSources) {
             state.valveLift_m.push_back(valveConnections[source]->getLift_m());
         }
@@ -255,6 +272,8 @@ public:
                 drawn.deviceMotorSpeed.push_back(device.motorSpeed);
             }
             drawn.wireCurrent_A = status.wireCurrents_A;
+            drawn.wireVoltageFrom_V = status.wireVoltageFrom_V;
+            drawn.wireVoltageTo_V = status.wireVoltageTo_V;
             drawn.nominalVoltage_V = electrics->getParameters().nominalVoltage_V;
             drawn.generatorOnline = status.generatorOnline;
             state.electrics = std::move(drawn);
@@ -298,6 +317,8 @@ public:
         const auto coolantCircuit = fluid_circuit::analyse(layout, fluid_circuit::Circuit::coolant);
         fluid_circuit::require(oilCircuit);
         fluid_circuit::require(coolantCircuit);
+        auto oilTopology = hydraulic_network::build(layout, oilCircuit);
+        auto coolantTopology = hydraulic_network::build(layout, coolantCircuit);
         // The block weighs what is placed on it.
         MassProperties<T> mass;
         if (engineBlock && !layout.shell.empty()) {
@@ -337,6 +358,9 @@ public:
         if (mass.mass_kg > T(0)) {
             engineBlock->setMassProperties(mass.mass_kg, mass.momentOfInertia_kgm2, mass.centre_m);
         }
+        if (injectionSystem) {
+            configureFuelFeed(layout);
+        }
         if (electrics) {
             electrics->setLayout(std::move(layout.electricDevices), std::move(layout.wires));
         }
@@ -346,6 +370,14 @@ public:
         layout.cylinders.clear();
         layout.valves.clear();
         layoutParts = std::move(layout);
+        oilNetwork = {std::move(oilTopology)};
+        coolantNetwork = {std::move(coolantTopology)};
+        if (lubrication) {
+            lubrication->setNetworkSupply(std::nullopt);
+        }
+        if (coolant) {
+            coolant->setNetworkRadiatorFlow(std::nullopt);
+        }
         layoutCache.reset();
     }
 
@@ -1019,6 +1051,7 @@ public:
                 link->getCylinder().getCombustionChamber().setWallTemperature_Kelvin(kelvin);
             }
         }
+        oilNetwork.nextUpdate_s = coolantNetwork.nextUpdate_s = simulatedTime_s;
     }
 
     void setClutchEngaged(bool engaged) {
@@ -1667,6 +1700,81 @@ public:
     }
     static constexpr T engineFuelPumpRatedSpeed_rad_s = T(1200) * std::numbers::pi_v<T> / T(30);
 
+    struct HydraulicLayout {
+        hydraulic_network::Topology<T> topology;
+        hydraulic_network::Solution<T> solution;
+        double nextUpdate_s = 0;
+        bool pumping = false;
+    };
+
+    void stepLiquidNetworksUnlocked() {
+        const auto solve = [&](HydraulicLayout& network, T flow_m3_s, hydraulic_network::Parameters<T> p) {
+            const bool pumping = flow_m3_s > T(0);
+            if (simulatedTime_s < network.nextUpdate_s && pumping == network.pumping) {
+                return false;
+            }
+            p.referenceFlow_m3_s = flow_m3_s;
+            if (pumping) {
+                p.pumpResistance_Pa_s_m3 = std::max(p.pumpResistance_Pa_s_m3, p.pumpPressureRise_Pa / flow_m3_s);
+            } else {
+                p.pumpPressureRise_Pa = T(0);
+            }
+            network.solution = hydraulic_network::solve(network.topology, p);
+            network.nextUpdate_s = simulatedTime_s + 0.002;
+            network.pumping = pumping;
+            return true;
+        };
+        if (lubrication && oilNetwork.topology.nodeCount != 0) {
+            hydraulic_network::Parameters<T> p;
+            p.viscosity_Pas = lubrication->oilViscosity_Pas();
+            p.density_kg_m3 = lubrication->oilDensity_kg_m3();
+            p.pumpPressureRise_Pa = lubrication->reliefPressure_Pa();
+            p.oilGalleryConductance_m3 = p.viscosity_Pas / lubrication->galleryResistance_Pa_s_m3();
+            p.exchangerResistance_Pa_s_m3 = T(1e7) * p.viscosity_Pas / T(0.03);
+            if (solve(oilNetwork, lubrication->mechanicalPumpFlow_m3_s() + lubrication->auxiliaryPumpFlow_m3_s(), p)) {
+                const auto& result = oilNetwork.solution;
+                lubrication->setNetworkSupply(typename LubricationSystem<T>::NetworkSupply{
+                    result.enginePressure_Pa, result.engineFlow_m3_s, result.exchangerFlow_m3_s});
+            }
+        }
+        if (coolant && coolantNetwork.topology.nodeCount != 0) {
+            hydraulic_network::Parameters<T> p;
+            p.viscosity_Pas = coolant->viscosity_Pas();
+            p.density_kg_m3 = coolant->density_kg_m3();
+            p.pumpPressureRise_Pa = T(120000);
+            p.jacketResistance_Pa_s_m3 = T(3e6);
+            p.exchangerResistance_Pa_s_m3 = T(6e6);
+            const T share = coolant->radiatorShare();
+            p.exchangerResistanceMultiplier = share > T(0) ? std::optional(T(1) / share) : std::nullopt;
+            if (share < T(1)) {
+                p.coolantBypassResistance_Pa_s_m3 = T(6e6) / (T(1) - share);
+            }
+            if (solve(coolantNetwork, coolant->mechanicalPumpFlow_m3_s() + coolant->auxiliaryPumpFlow_m3_s(), p)) {
+                coolant->setNetworkRadiatorFlow(coolantNetwork.solution.exchangerFlow_m3_s);
+            }
+        }
+    }
+
+    void configureFuelFeed(const EngineLayout<T>& layout) {
+        const auto routes = fuelSupplyRoutes(layout);
+        if (!routes) {
+            injectionSystem->setFeedPlumbing(T(0), T(0), T(0), T(0));
+            return;
+        }
+        const auto& p = injectionSystem->getParameters();
+        const auto resistancePerMetre = [&](T diameter) {
+            return hydraulic_network::circularPipeResistancePerMetre(
+                diameter, T(0.00055), p.pumpMaxFlowRate_kg_s / p.fuelDensity_kg_m3, p.fuelDensity_kg_m3);
+        };
+        const auto resistance = [&](const PipeRoute<T>& route) {
+            return route.length_m() * resistancePerMetre(route.diameter_m);
+        };
+        injectionSystem->setFeedPlumbing(
+            resistance(routes->mechanical), routes->boost ? resistance(*routes->boost) : T(0),
+            resistance(routes->delivery) + p.tankHoseLength_m * resistancePerMetre(routes->mechanical.diameter_m),
+            p.tankToCrankLift_m + routes->delivery.path_m.back()[2]);
+    }
+
     T starterTorqueUnlocked() const {
         return starterEngaged && crankshaft ? starter.torque_Nm(crankshaft->getSpeed_rad_s()) : T(0);
     }
@@ -1802,6 +1910,7 @@ public:
             injectionSystem->update(timeStep_s);
         }
         evolveThermodynamicsUnlocked(timeStep_s);
+        stepLiquidNetworksUnlocked();
         for (auto& component : mechanicalComponents) {
             component->calculateForces();
         }
@@ -1896,6 +2005,7 @@ public:
     Driveshaft<T>* driveshaft = nullptr;
     LubricationSystem<T>* lubrication = nullptr;
     CoolantSystem<T>* coolant = nullptr;
+    HydraulicLayout oilNetwork, coolantNetwork;
 
     T crankshaftExternalTorque_Nm = T(0);
     T driveshaftExternalTorque_Nm = T(0);
@@ -2135,13 +2245,13 @@ EngineLayout<T> twoStrokeEngineLayout(const std::vector<CylinderLayout<T>>& cyli
                                               P{T(0.006), T(0.006), T(0.006)});
         const auto instruments = addElectricDevice(layout, R::instruments, P{T(-0.075), T(0.06), T(0.02)},
                                                    P{T(0.008), T(0.008), T(0.008)});
-        addWire(layout, battery, bus, T(2.5));
-        addWire(layout, socket, bus, T(2.5));
-        addWire(layout, instruments, bus, T(0.5));
+        addWirePair(layout, battery, bus, T(2.5));
+        addWirePair(layout, socket, bus, T(2.5));
+        addWirePair(layout, instruments, bus, T(0.5));
         if (p.inertiaStarter) {
             const auto motor = addElectricDevice(layout, R::starterMotor, P{T(-0.07), T(0), T(0)},
                                                  P{T(0.012), T(0.014), T(0.014)});
-            addWire(layout, motor, bus, T(1.5));
+            addWirePair(layout, motor, bus, T(1.5));
         }
     }
     // Effective density of the two-stroke's die-cast aluminium case and finned cylinder over the shell's space: with the fittings, the dry mass.
@@ -2678,22 +2788,22 @@ EngineLayout<T> v12EngineLayout(const std::vector<CylinderLayout<T>>& cylinders,
         const auto generator = addElectricDevice(layout, R::generator, generatorAt, P{T(0.11), T(0.065), T(0.065)});
         const auto instruments = addElectricDevice(layout, R::instruments, P{T(0.30), T(0.22), T(-0.26)},
                                                    P{T(0.05), T(0.02), T(0.04)});
-        addWire(layout, battery, bus, T(35));
-        addWire(layout, socket, bus, T(35));
-        addWire(layout, generator, bus, T(16));
-        addWire(layout, instruments, bus, T(1.5));
+        addWirePair(layout, battery, bus, T(35));
+        addWirePair(layout, socket, bus, T(35));
+        addWirePair(layout, generator, bus, T(16));
+        addWirePair(layout, instruments, bus, T(1.5));
         // The electric pumps: the fuel boost pump beside the carburettor, the oil priming pump beside the oil
         // tank and the auxiliary coolant pump beside the engine's own.
-        addWire(layout, addElectricDevice(layout, R::fuelPump, P{T(-0.80), T(0.18), T(-0.33)},
+        addWirePair(layout, addElectricDevice(layout, R::fuelPump, P{T(-0.80), T(0.18), T(-0.33)},
                                           P{T(0.035), T(0.03), T(0.03)}), bus, T(2.5));
-        addWire(layout, addElectricDevice(layout, R::primingPump, P{T(0.35), T(0.20), T(-0.52)},
+        addWirePair(layout, addElectricDevice(layout, R::primingPump, P{T(0.35), T(0.20), T(-0.52)},
                                           P{T(0.04), T(0.035), T(0.035)}), bus, T(6));
-        addWire(layout, addElectricDevice(layout, R::coolantPump, P{T(0.50), T(-0.12), T(-0.30)},
+        addWirePair(layout, addElectricDevice(layout, R::coolantPump, P{T(0.50), T(-0.12), T(-0.30)},
                                           P{T(0.035), T(0.03), T(0.03)}), bus, T(4));
         if (p.inertiaStarter) {
             const auto motor = addElectricDevice(layout, R::starterMotor, P{T(-0.675), T(0), T(-0.24)},
                                                  P{T(0.04), T(0.045), T(0.045)});
-            addWire(layout, motor, bus, T(25));
+            addWirePair(layout, motor, bus, T(25));
         }
         layout.shafts.push_back({ShaftRole::accessory, P{T(-0.57), generatorAt[1], generatorAt[2]},
                                  P{generatorAt[0] - T(0.11), generatorAt[1], generatorAt[2]}, T(0.012),
@@ -3158,22 +3268,22 @@ EngineLayout<T> v8EngineLayout(const std::vector<CylinderLayout<T>>& cylinders, 
         const auto generator = addElectricDevice(layout, R::generator, generatorAt, P{T(0.05), T(0.035), T(0.035)});
         const auto instruments = addElectricDevice(layout, R::instruments, P{T(0.12), T(0.15), T(-0.10)},
                                                    P{T(0.03), T(0.02), T(0.025)});
-        addWire(layout, battery, bus, T(25));
-        addWire(layout, socket, bus, T(25));
-        addWire(layout, generator, bus, T(10));
-        addWire(layout, instruments, bus, T(1.5));
+        addWirePair(layout, battery, bus, T(25));
+        addWirePair(layout, socket, bus, T(25));
+        addWirePair(layout, generator, bus, T(10));
+        addWirePair(layout, instruments, bus, T(1.5));
         // The electric pumps: the fuel boost pump under the battery's end, the oil priming pump beside the oil
         // pump and the auxiliary coolant pump behind the water pump.
-        addWire(layout, addElectricDevice(layout, R::fuelPump, P{T(-0.10), T(-0.22), T(-0.20)},
+        addWirePair(layout, addElectricDevice(layout, R::fuelPump, P{T(-0.10), T(-0.22), T(-0.20)},
                                           P{T(0.03), T(0.025), T(0.025)}), bus, T(4));
-        addWire(layout, addElectricDevice(layout, R::primingPump, P{T(-0.235), T(0.07), T(-0.13)},
+        addWirePair(layout, addElectricDevice(layout, R::primingPump, P{T(-0.235), T(0.07), T(-0.13)},
                                           P{T(0.03), T(0.025), T(0.025)}), bus, T(10));
-        addWire(layout, addElectricDevice(layout, R::coolantPump, P{T(0.26), T(-0.12), T(-0.10)},
+        addWirePair(layout, addElectricDevice(layout, R::coolantPump, P{T(0.26), T(-0.12), T(-0.10)},
                                           P{T(0.025), T(0.02), T(0.02)}), bus, T(6));
         if (p.inertiaStarter) {
             const auto motor = addElectricDevice(layout, R::starterMotor, P{crankRear - T(0.07), T(0), T(0)},
                                                  P{T(0.025), T(0.03), T(0.03)});
-            addWire(layout, motor, bus, T(16));
+            addWirePair(layout, motor, bus, T(16));
         }
         layout.shafts.push_back({ShaftRole::accessory, P{crankRear - T(0.01), generatorAt[1], generatorAt[2]},
                                  P{generatorAt[0] - T(0.05), generatorAt[1], generatorAt[2]}, T(0.008),
@@ -3184,7 +3294,7 @@ EngineLayout<T> v8EngineLayout(const std::vector<CylinderLayout<T>>& cylinders, 
         layout.shell.back().mount = ShellMount::generatorDrive;
     }
     // Effective density of the V8's aluminium crankcase and blocks over the shell's space: with the fittings, the dry mass.
-    layout.castingDensity_kg_m3 = T(720);
+    layout.castingDensity_kg_m3 = T(710);
     return layout;
 }
 

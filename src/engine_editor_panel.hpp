@@ -220,6 +220,14 @@ namespace engine_editor {
                 } else if (fluid_circuit::inCircuit(pipe.role, fluid_circuit::Circuit::coolant)) {
                     circuitRow(coolantReport, "COOLANT CIRCUIT");
                 }
+                if (state && part.index < state->liquidSpans.size() && !state->liquidSpans[part.index].empty()) {
+                    const auto& spans = state->liquidSpans[part.index];
+                    readout("ENDS", std::format("{:+.1f} / {:+.1f} KPA",
+                        spans.front().fromPressure_Pa * 0.001f, spans.back().toPressure_Pa * 0.001f));
+                    const auto [low, high] = std::ranges::minmax_element(spans, {}, &EngineSceneState<float>::LiquidSpan::flow_m3_s);
+                    readout("FLOW", low == high ? std::format("{:+.2f} L/MIN", low->flow_m3_s * 60000)
+                        : std::format("{:+.2f} TO {:+.2f} L/MIN", low->flow_m3_s * 60000, high->flow_m3_s * 60000));
+                }
                 break;
             }
             case PartKind::shaft: {
@@ -283,13 +291,14 @@ namespace engine_editor {
             case PartKind::wire: {
                 const auto& wire = layout.wires[part.index];
                 const float resistance = ElectricalSystem<float>::copperResistivity_Ohm_m
-                                         * std::max(wire.length_m(), ElectricalSystem<float>::minimumWireLength_m)
-                                         / wire.crossSection_m2;
+                                         * wire.length_m() / wire.crossSection_m2;
                 readout("LENGTH", std::format("{:.0f} MM", wire.length_m() * 1000));
                 readout("RESISTANCE", std::format("{:.2f} MILLIOHM", resistance * 1000));
                 if (state && state->electrics && part.index < state->electrics->wireCurrent_A.size()) {
                     const float current = state->electrics->wireCurrent_A[part.index];
-                    readout("CURRENT", std::format("{:+.1f} A  DROP {:.2f} V", current, std::abs(current) * resistance));
+                    readout("CURRENT", std::format("{:+.1f} A", current));
+                    readout("ENDS", std::format("{:+.2f} / {:+.2f} V", state->electrics->wireVoltageFrom_V[part.index],
+                                                state->electrics->wireVoltageTo_V[part.index]));
                 }
                 break;
             }

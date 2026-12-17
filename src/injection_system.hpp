@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <numbers>
 #include <stdexcept>
@@ -33,6 +34,10 @@ struct InjectionSystemParameters {
     // Fuel pump and carburettor float bowl
     T pumpMaxFlowRate_kg_s = T(0.05);
     T floatBowlCapacity_kg = T(0.3);              // the bowl starts full
+    T mechanicalShutoffHead_Pa = T(35000);
+    T boostShutoffHead_Pa = T(45000);
+    T tankHoseLength_m = T(2);
+    T tankToCrankLift_m = T(0.9);
     // Carburettor
     T throttleBoreDiameter_m = T(0.06);
     T throttleDischargeCoefficient = T(0.8);
@@ -58,6 +63,9 @@ public:
             || p.initialTankFuel_kg > p.tankCapacity_kg || !positive(p.fuelTemperature_Kelvin)
             || !positive(p.fuelDensity_kg_m3) || p.octaneRating > 100
             || !std::isfinite(p.pumpMaxFlowRate_kg_s) || p.pumpMaxFlowRate_kg_s < T(0)
+            || !positive(p.mechanicalShutoffHead_Pa) || !positive(p.boostShutoffHead_Pa)
+            || !positive(p.tankHoseLength_m)
+            || !std::isfinite(p.tankToCrankLift_m)
             || !std::isfinite(p.floatBowlCapacity_kg) || p.floatBowlCapacity_kg < T(0)
             || !positive(p.throttleBoreDiameter_m) || !positive(p.venturiDiameter_m)
             || !std::isfinite(p.mainJetDiameter_m) || p.mainJetDiameter_m < T(0)
@@ -83,17 +91,19 @@ public:
         if (deltaTime == T(0)) {
             return;
         }
-        if (pumpEnabled && delivery > T(0)) {
-            const Inventory pumped = std::min({Inventory(parameters.pumpMaxFlowRate_kg_s * delivery) * deltaTime,
-                                               Inventory(parameters.floatBowlCapacity_kg) - floatBowlFuel_kg,
-                                               tankFuel_kg});
+        const Inventory bowlRoom_kg = Inventory(parameters.floatBowlCapacity_kg) - floatBowlFuel_kg;
+        if (pumpEnabled && tankFuel_kg > 0 && bowlRoom_kg > 0) {
+            const auto feed = solveFeed();
+            const T requested_m3_s = feed[0] + feed[1];
+            const Inventory pumped = std::min({Inventory(requested_m3_s * parameters.fuelDensity_kg_m3) * deltaTime,
+                                               bowlRoom_kg, tankFuel_kg});
             if (pumped > 0) {
                 tankFuel_kg -= pumped;
                 floatBowlFuel_kg += pumped;
                 pumpFlowRate_kg_s = T(pumped / deltaTime);
                 const Inventory volume = pumped / parameters.fuelDensity_kg_m3;
                 pumpedVolume_m3 += volume;
-                boostVolume_m3 += volume * boostShare;
+                boostVolume_m3 += volume * (feed[1] / requested_m3_s);
             }
         }
         const T airFlow_kg_s = getAirFlowRate_kg_s();
@@ -135,17 +145,26 @@ public:
 
     void setFuelPumpEnabled(bool enabled) { pumpEnabled = enabled; }
     bool isFuelPumpEnabled() const { return pumpEnabled; }
-    // The pumps' delivery over the rated flow: the engine-driven pump's and an electric boost pump's together
-    // (1 when the engine does not model them).
+    // Pump speeds relative to their rated speeds.
     void setFuelPumpDelivery(T fraction) { setFuelPumpDelivery(fraction, T(0)); }
     void setFuelPumpDelivery(T mechanical, T boost) {
-        mechanical = std::clamp(mechanical, T(0), T(1));
-        boost = std::clamp(boost, T(0), T(1));
-        const T combined = mechanical + boost;
-        delivery = std::min(combined, T(1));
-        boostShare = combined > T(0) ? boost / combined : T(0);
+        mechanicalSpeed = std::clamp(mechanical, T(0), T(1));
+        boostSpeed = std::clamp(boost, T(0), T(1));
     }
-    T getFuelPumpDelivery() const { return delivery; }
+    T getFuelPumpDelivery() const {
+        const auto flow = solveFeed();
+        return parameters.pumpMaxFlowRate_kg_s > T(0)
+            ? (flow[0] + flow[1]) * parameters.fuelDensity_kg_m3 / parameters.pumpMaxFlowRate_kg_s : T(0);
+    }
+
+    void setFeedPlumbing(T mechanicalResistance, T boostResistance, T sharedResistance, T lift_m) {
+        const auto valid = [](T v) { return std::isfinite(v) && v >= T(0); };
+        if (!valid(mechanicalResistance) || !valid(boostResistance) || !valid(sharedResistance) || !std::isfinite(lift_m)) {
+            throw std::invalid_argument("Invalid fuel feed resistance or lift");
+        }
+        feedResistance = {mechanicalResistance, boostResistance, sharedResistance};
+        lift_Pa = parameters.fuelDensity_kg_m3 * T(9.81) * lift_m;
+    }
 
     // Adds fuel to the tank up to its capacity; returns the mass actually taken.
     T refuel(T fuelMass_kg) {
@@ -179,6 +198,35 @@ public:
     const InjectionSystemParameters<T>& getParameters() const { return parameters; }
 
 private:
+    std::array<T, 2> solveFeed() const {
+        if (parameters.pumpMaxFlowRate_kg_s <= T(0)) {
+            return {};
+        }
+        const T rated = parameters.pumpMaxFlowRate_kg_s / parameters.fuelDensity_kg_m3;
+        const std::array head{parameters.mechanicalShutoffHead_Pa, parameters.boostShutoffHead_Pa};
+        const std::array speed{mechanicalSpeed, boostSpeed};
+        std::array<T, 2> g{};
+        for (std::size_t i = 0; i < g.size(); ++i) {
+            if (speed[i] > T(0) && head[i] > lift_Pa) {
+                g[i] = T(1) / (feedResistance[i] + head[i] / (rated * speed[i]));
+            }
+        }
+        // Eliminate the two junction pressures: the common line drop is R * (Qmechanical + Qboost).
+        // A non-return valve removes a branch if the other pump holds the outlet above its shutoff head.
+        for (int pass = 0; pass < 2; ++pass) {
+            const T drop = (lift_Pa + feedResistance[2] * (g[0] * head[0] + g[1] * head[1]))
+                         / (T(1) + feedResistance[2] * (g[0] + g[1]));
+            if (g[0] > T(0) && head[0] < drop) {
+                g[0] = T(0);
+            } else if (g[1] > T(0) && head[1] < drop) {
+                g[1] = T(0);
+            } else {
+                return {g[0] * (head[0] - drop), g[1] * (head[1] - drop)};
+            }
+        }
+        throw std::logic_error("Fuel feed check valves did not converge");
+    }
+
     static T circleArea(T diameter) { return std::numbers::pi_v<T> * diameter * diameter / T(4); }
 
     // Fuel mass per air mass at equal fuel and air density, including the mixture control.
@@ -204,6 +252,7 @@ private:
     T throttle = T(1);
     T mixture = T(1);
     bool pumpEnabled = true;
-    T delivery = T(1);
-    T boostShare = T(0);
+    T mechanicalSpeed = T(1), boostSpeed = T(0);
+    std::array<T, 3> feedResistance{};
+    T lift_Pa = T(0);
 };

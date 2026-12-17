@@ -304,6 +304,7 @@ namespace {
         float radius;
         Vector3 inward{};
         float innerScale = 1;
+        float station_m = 0;
     };
 
     std::vector<PipeRing> roundedPipe(const PipeRoute<float>& route) {
@@ -321,15 +322,17 @@ namespace {
         }
         std::vector<PipeRing> rings;
         rings.push_back({points.front(), Vector3Normalize(Vector3Subtract(points[1], points[0])), radii.front()});
+        float station_m = 0;
         for (std::size_t i = 1; i + 1 < points.size(); ++i) {
             const auto corner = points[i];
             const auto incoming = Vector3Subtract(corner, points[i - 1]);
             const auto outgoing = Vector3Subtract(points[i + 1], corner);
             const float before = Vector3Length(incoming), after = Vector3Length(outgoing);
+            station_m += before / unitsPerMeter;
             const auto in = Vector3Scale(incoming, 1 / before), out = Vector3Scale(outgoing, 1 / after);
             const float cosine = std::clamp(Vector3DotProduct(in, out), -1.0f, 1.0f);
             if (cosine > 0.9999f || cosine < -0.9999f) {
-                rings.push_back({corner, in, radii[i]});
+                rings.push_back({corner, in, radii[i], {}, 1, station_m});
                 continue;
             }
             const float angle = std::acos(cosine);
@@ -352,11 +355,13 @@ namespace {
                 const auto inward = Vector3Subtract(Vector3Scale(normal, c), Vector3Scale(in, s));
                 // Tight elbows flatten on the inside rather than folding through their centre of curvature.
                 const float innerScale = radius > 0 ? std::min(1.0f, 0.85f * bendRadius / radius) : 1.0f;
-                rings.push_back({centre, tangent, radius, inward, innerScale});
+                rings.push_back({centre, tangent, radius, inward, innerScale,
+                                 station_m + (2 * f - 1) * trim / unitsPerMeter});
             }
         }
         rings.push_back({points.back(), Vector3Normalize(Vector3Subtract(points.back(), points[points.size() - 2])),
-                         radii.back()});
+                         radii.back(), {}, 1,
+                         station_m + Vector3Distance(points.back(), points[points.size() - 2]) / unitsPerMeter});
         return rings;
     }
 
@@ -409,41 +414,39 @@ namespace {
     }
 
     // Short slugs riding along a route, showing which way and how fast the liquid moves.
-    void flowDashesAtDistance(Mesh& mesh, const PipeRoute<float>& route, double distance_m, Vector4 material,
-                              float spacing_m = 0.045f) {
-        const auto rings = roundedPipe(route);
+    void flowDashesAtDistance(Mesh& mesh, const std::vector<PipeRing>& rings, double distance_m, Vector4 material,
+                              float spacing_m, float from_m, float to_m) {
         if (rings.empty()) {
             return;
         }
-        float dash = float(std::fmod(distance_m, spacing_m));
+        float phase = float(std::fmod(distance_m - from_m, spacing_m));
         const float dashLength = 0.4f * spacing_m;
-        if (dash > 0) {
-            dash -= spacing_m;
+        if (phase > 0) {
+            phase -= spacing_m;
         }
+        float dash = from_m + phase;
         auto radial = Vector3Perpendicular(rings.front().tangent);
         auto previous = pipeLoop(rings.front(), radial, 1.1f);
-        float start = 0;
         for (std::size_t i = 1; i < rings.size(); ++i) {
             const auto next = pipeLoop(rings[i], radial, 1.1f);
-            const float length = Vector3Distance(rings[i - 1].centre, rings[i].centre) / unitsPerMeter;
-            const float end = start + length;
+            const float start = rings[i - 1].station_m, end = rings[i].station_m;
+            const float length = end - start;
+            if (start >= to_m) {
+                break;
+            }
             while (end > start && dash < end) {
-                if (dash + dashLength > start) {
-                    pipeSpan(mesh, previous, next, material, std::max(0.0f, (dash - start) / length),
-                             std::min(1.0f, (dash + dashLength - start) / length));
+                const float lo = std::max({start, dash, from_m});
+                const float hi = std::min({end, dash + dashLength, to_m});
+                if (hi > lo) {
+                    pipeSpan(mesh, previous, next, material, (lo - start) / length, (hi - start) / length);
                 }
-                if (dash + dashLength > end) {
+                if (dash + dashLength > end || dash >= to_m) {
                     break;
                 }
                 dash += spacing_m;
             }
             previous = next;
-            start = end;
         }
-    }
-
-    void flowDashes(Mesh& mesh, const PipeRoute<float>& route, float time, float speed_m_s, Vector4 material) {
-        flowDashesAtDistance(mesh, route, time * speed_m_s, material);
     }
 
     constexpr Vector4 fuelGreen{0.12f, 0.41f, 0.20f, 0};
@@ -453,7 +456,11 @@ namespace {
         routeTube(mesh, route, 1, fuelGreen);
         if (rate_m3_s > 1e-10) {
             const double area_m2 = std::numbers::pi * 0.25 * route.diameter_m * route.diameter_m;
-            flowDashesAtDistance(mesh, route, volume_m3 / area_m2, {0.52f, 1.0f, 0.38f, 0.5f}, spacing_m);
+            const auto rings = roundedPipe(route);
+            if (!rings.empty()) {
+                flowDashesAtDistance(mesh, rings, volume_m3 / area_m2, {0.52f, 1.0f, 0.38f, 0.5f}, spacing_m,
+                                     0, rings.back().station_m);
+            }
         }
     }
 
@@ -1090,15 +1097,13 @@ namespace {
         radiator core between brass header tanks. What runs inside the shell shows only through the X-ray view;
         the tanks, coolers and radiators hang outside it in the air stream.
     */
-    void serviceParts(Mesh& solid, const EngineSceneState<float>& state, float time, double coolantDistance_m,
+    void serviceParts(Mesh& solid, const EngineSceneState<float>& state,
+                      const std::vector<std::vector<double>>& dashDistance_m,
                       bool xray, const Groups& groups) {
         if (!state.layout) {
             return;
         }
         const auto& layout = *state.layout;
-        const float oilSpeed = state.lubrication
-            ? 0.5f * state.lubrication->flow_m3_s / (state.lubrication->flow_m3_s + 2e-4f) : 0.0f;
-        const float coolantFlow = state.coolant ? state.coolant->flow_m3_s : 0.0f;
         constexpr Vector4 rubber{0.05f, 0.05f, 0.055f, 0};
         constexpr Vector4 oilLine{0.52f, 0.55f, 0.56f, 0};
         constexpr Vector4 aluminium{0.66f, 0.68f, 0.70f, 0};
@@ -1131,13 +1136,17 @@ namespace {
             if (xray) {
                 if (oil) {
                     routeTube(solid, route, 1, oilColor(state.lubrication, 0.75f));
-                    flowDashes(solid, route, time, oilSpeed, oilColor(state.lubrication, 1.35f));
-                } else {
-                    if (!route.exterior) {
-                        routeTube(solid, route, 1, coolantColor(state.coolant, 0.75f));
-                    }
-                    if (coolantFlow > 0) {
-                        flowDashesAtDistance(solid, route, coolantDistance_m, coolantColor(state.coolant, 1.35f));
+                } else if (!route.exterior) {
+                    routeTube(solid, route, 1, coolantColor(state.coolant, 0.75f));
+                }
+                if (i < state.liquidSpans.size() && i < dashDistance_m.size() && !dashDistance_m[i].empty()) {
+                    const auto rings = roundedPipe(route);
+                    const auto color = oil ? oilColor(state.lubrication, 1.35f) : coolantColor(state.coolant, 1.35f);
+                    for (std::size_t j = 0; j < std::min(state.liquidSpans[i].size(), dashDistance_m[i].size()); ++j) {
+                        const auto& span = state.liquidSpans[i][j];
+                        if (std::abs(span.flow_m3_s) > 1e-10f) {
+                            flowDashesAtDistance(solid, rings, dashDistance_m[i][j], color, 0.045f, span.from_m, span.to_m);
+                        }
                     }
                 }
             } else if (!route.exterior) {
@@ -1377,8 +1386,11 @@ namespace {
             float current = 0;
             if (xray) {
                 current = electrics && w < electrics->wireCurrent_A.size() ? electrics->wireCurrent_A[w] : 0.0f;
-                const float v = std::max(voltage(wire.from), voltage(wire.to));
-                if (v < 0.05f * nominal) {
+                const float v = electrics && w < electrics->wireVoltageFrom_V.size()
+                    ? std::max(electrics->wireVoltageFrom_V[w], electrics->wireVoltageTo_V[w]) : 0.0f;
+                if (wire.fromTerminal == WireTerminal::returnTerminal && wire.toTerminal == WireTerminal::returnTerminal) {
+                    material = {0.24f, 0.30f, 0.38f, 0};
+                } else if (v < 0.05f * nominal) {
                     material = {0.18f, 0.18f, 0.20f, 0};
                 } else {
                     const float level = std::clamp(v / nominal, 0.0f, 1.25f) / 1.25f;
@@ -1514,12 +1526,25 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     }
     if (newHangar || !sampled || state.layout != previous.layout || state.time_s < previous.time_s) {
         resetFuelSupply(state);
+        liquidDashDistance_m.clear();
     } else if (state.fuelSupply && previous.fuelSupply && state.time_s > previous.time_s) {
         const double dt = state.time_s - previous.time_s;
         const double response = -std::expm1(-dt / 0.08);
         const auto& fuel = *state.fuelSupply;
         fuelFlow_m3_s += response * ((fuel.pumpedVolume_m3 - previous.fuelSupply->pumpedVolume_m3) / dt - fuelFlow_m3_s);
         boostFlow_m3_s += response * ((fuel.boostVolume_m3 - previous.fuelSupply->boostVolume_m3) / dt - boostFlow_m3_s);
+    }
+    liquidDashDistance_m.resize(state.liquidSpans.size());
+    const double liquidDt = sampled && state.layout == previous.layout && state.time_s > previous.time_s
+        ? state.time_s - previous.time_s : 0;
+    for (std::size_t i = 0; i < state.liquidSpans.size(); ++i) {
+        const auto& spans = state.liquidSpans[i];
+        auto& distances = liquidDashDistance_m[i];
+        distances.resize(spans.size());
+        for (std::size_t j = 0; j < spans.size(); ++j) {
+            const double speed = spans[j].speed_m_s;
+            distances[j] += liquidDt * 0.75 * speed / (0.75 + std::abs(speed));
+        }
     }
     if (airflow) {
         airflow->setSwitchableObstaclesEnabled(wing);
@@ -1545,14 +1570,11 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         advanceHangar(float(state.time_s - previous.time_s), state, airflow);
     }
     if (!sampled || state.time_s < previous.time_s || previous.model != state.model) {
-        coolantDashDistance_m = 0;
         plumes = {};
         outletPlumes.clear();
         exhaustLines.clear();
     } else if (state.time_s > previous.time_s) {
         const double dt = state.time_s - previous.time_s;
-        const double coolantFlow = state.coolant ? state.coolant->flow_m3_s : 0.0;
-        coolantDashDistance_m += dt * 0.60 * coolantFlow / (coolantFlow + 1e-3);
         const float response = float(-std::expm1(-dt / 0.075));
         const double scale = exhaustFlowScale(state.model);
         for (std::size_t bank = 0; bank < plumes.size(); ++bank) {
@@ -2104,7 +2126,7 @@ void EngineScene::buildMesh(const EngineSceneState<float>& state, std::vector<En
     exteriorParts(mesh, state, outlets, groups, inside);
     translucent.clear();
     glass.clear();
-    serviceParts(mesh, state, time, coolantDashDistance_m, inside, groups);
+    serviceParts(mesh, state, liquidDashDistance_m, inside, groups);
     if (groups[Group::fuel] && fuelRoutes && state.fuelSupply) {
         if (inside) {
             const auto& fuel = *state.fuelSupply;

@@ -42,11 +42,19 @@ struct EngineSceneState {
         bool boiling = false;
     };
 
+    struct LiquidSpan {
+        T from_m{}, to_m{};        // stations along the layout polyline
+        T fromPressure_Pa{}, toPressure_Pa{};
+        T flow_m3_s{};             // positive along the route
+        T speed_m_s{};
+    };
+
     // Per layout electric device and wire (EngineLayout::electricDevices, wires).
     struct Electrics {
         std::vector<T> deviceVoltage_V;
         std::vector<bool> deviceEnergised;
         std::vector<T> wireCurrent_A;
+        std::vector<T> wireVoltageFrom_V, wireVoltageTo_V;
         std::vector<T> deviceMotorSpeed;    // a pump's speed over its rated speed
         T nominalVoltage_V{};
         bool generatorOnline = false;
@@ -97,6 +105,7 @@ struct EngineSceneState {
     std::vector<T> pistonDrop;              // per layout cylinder: 0 at top dead centre, 1 at bottom
     std::vector<Gas> cylinderGas;           // per layout cylinder
     std::vector<Gas> pipeGas;               // per layout pipe; unused for oil and coolant pipes
+    std::vector<std::vector<LiquidSpan>> liquidSpans; // per layout pipe, split at junctions
     std::vector<T> valveLift_m;             // per layout valve, the physics' lift (EngineLayout::valves)
     std::optional<Lubrication> lubrication;
     std::optional<Coolant> coolant;

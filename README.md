@@ -691,11 +691,12 @@ top dead centre and then swings toward −y. Partner cylinders share each throw:
 
 ### Electric system
 
-Every engine with a layout has a 24 V DC system ([electrical_system.hpp](src/electrical_system.hpp)): a battery,
+Every engine with a layout has a 12 V or 24 V DC system ([electrical_system.hpp](src/electrical_system.hpp)): a battery,
 a ground power socket, an engine-driven generator (V8 and V12), the inertia starter's winding motor, the
-instruments and a bus bar. Each is a device in the layout, joined by routed copper wires; the engine's metal is
-the return. Each step the node voltages are solved from Kirchhoff's current law, using each wire's resistance
-from its length and gauge, so what is wired to what, and how long and thin the wires are, decides the voltages:
+instruments and a bus bar. Each device has explicit supply and return terminals joined by routed copper wires.
+The [nodal solver](src/circuit_network.hpp) conserves current at each joint and uses each wire's resistance from
+its length and gauge. Opening either conductor stops current through that load; a floating or open-ended wire
+can have voltage without carrying current. Sources and loads have finite internal resistance:
 - the battery's open-circuit voltage falls with its charge behind an internal resistance that grows as it empties;
 - the generator's EMF grows with its speed up to the regulated 28.5 V, it is current-limited, and a reverse-current
   cut-out connects it only once it out-pulls the bus. The power it delivers loads the crankshaft;
@@ -721,7 +722,9 @@ The nearby floor tank is the carburettor's simulated fuel reserve. Its flexible 
 the engine. X-ray shows the tank level, the liquid fuel lines in green, and brighter green dashes moving toward
 the carburettor as the pumps refill its float bowl. The crank-driven pump works without electrical power;
 the V8 and V12 can also draw through the parallel **FUEL BOOST** branch when its electric pump is switched on
-and powered. Dash movement follows the volume actually transferred in each branch, not merely pump speed.
+and powered. This is a vented tank-to-bowl feed, not a recirculating loop. The pumps supply pressure across
+the feed resistance and static lift; check valves prevent reverse flow through either pump. The float needle
+stops delivery when the bowl is full. Dash movement follows volume actually transferred, not commanded pump speed.
 The float bowl can still meter its stored fuel with the pumps stopped. Downstream of the carburettor, the
 intake pipes show the resulting air-fuel mixture as before.
 
@@ -781,6 +784,15 @@ drillings and jackets carry it on. An end in mid-air is a leak, and `setLayout` 
 with a pump that is not on a closed loop through the engine. A radiator or oil cooler that is not on a closed
 loop, because it is a dead end or not piped at all, carries no flow: the coolant system counts only the radiator
 face area on the loop, and a bypassed oil cooler rejects no heat.
+
+The [hydraulic solver](src/hydraulic_network.hpp) splits pipes at their tees and solves conservation of volume
+at each joint and pressure balance around each loop. Bore, length and viscosity set line resistance, with
+turbulent losses linearized at a reference flow. Mechanical and electric pump delivery contribute pressure
+head, limited by pump capacity and the oil relief setting. The coolant thermostat restricts the radiator
+route and opens an internal return bypass while cold. The solved radiator flow determines heat rejection,
+and solved gallery flow supplies the oil film and cooling model. X-ray dashes follow the signed flow of
+each individual pipe section; an unpowered passive loop or a dead end has no moving dashes. The layout editor
+shows endpoint pressures and signed flow for a selected oil or coolant pipe.
 
 ### Mass from the layout and the procedural shell
 

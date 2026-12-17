@@ -95,9 +95,9 @@ public:
         const T oilHeat_J = lubrication ? lubrication->takeCoolerHeat_J() : T(0);
 
         const T coolant = T(temperature_K);
-        opening = smoothStep((coolant - p.thermostatOpening_K) / (p.thermostatFullyOpen_K - p.thermostatOpening_K));
-        const T pumpFlow = p.pumpDisplacement_m3_per_rad * std::abs(crankshaft->getSpeed_rad_s()) + auxiliaryFlow_m3_s;
-        radiatorFlow_m3_s = pumpFlow * (p.thermostatLeak + (T(1) - p.thermostatLeak) * opening);
+        opening = thermostatOpening();
+        radiatorFlow_m3_s = networkRadiatorFlow_m3_s.value_or(
+            (mechanicalPumpFlow_m3_s() + auxiliaryFlow_m3_s) * radiatorShare());
         const auto* propeller = driveshaft ? driveshaft->getPropeller() : nullptr;
         const auto simulated = propeller ? propeller->getRadiatorAirSpeed_m_s() : std::optional<T>{};
         airSpeed_m_s = std::max(p.minimumAirSpeed_m_s,
@@ -129,6 +129,13 @@ public:
     void setAuxiliaryPumpSpeed(T speed) {
         auxiliaryFlow_m3_s = p.auxiliaryPumpFlow_m3_s * std::clamp(speed, T(0), T(1.5));
     }
+
+    T mechanicalPumpFlow_m3_s() const { return p.pumpDisplacement_m3_per_rad * std::abs(crankshaft->getSpeed_rad_s()); }
+    T auxiliaryPumpFlow_m3_s() const { return auxiliaryFlow_m3_s; }
+    T density_kg_m3() const { return p.coolantDensity_kg_m3; }
+    T viscosity_Pas() const { return T(0.002) * std::exp(T(-0.02) * std::clamp(T(temperature_K) - T(293), T(-40), T(85))); }
+    T radiatorShare() const { return p.thermostatLeak + (T(1) - p.thermostatLeak) * thermostatOpening(); }
+    void setNetworkRadiatorFlow(std::optional<T> flow_m3_s) { networkRadiatorFlow_m3_s = flow_m3_s; }
 
     CoolantState<T> getState() const {
         return {T(temperature_K), meanCylinderHeat_W, meanOilHeat_W, meanRadiatorHeat_W, opening, airSpeed_m_s,
@@ -164,6 +171,11 @@ public:
     T getRadiatorFaceArea_m2() const { return p.radiatorFaceArea_m2; }
 
 private:
+    T thermostatOpening() const {
+        return smoothStep((T(temperature_K) - p.thermostatOpening_K) / (p.thermostatFullyOpen_K - p.thermostatOpening_K));
+    }
+
+    std::optional<T> networkRadiatorFlow_m3_s;
     static constexpr T smoothingTime_s = T(0.2);
     static constexpr T vapourBlanketRange_K = T(10);
 

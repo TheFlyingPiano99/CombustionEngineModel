@@ -2591,7 +2591,9 @@ void electricalSystemPowersTheStarterAndCharges() {
         const auto wired = [&](double length_m) {
             std::vector<ElectricDeviceLayout<double>> devices{{ElectricDeviceRole::battery, {0, 0, 0}, {0.1, 0.1, 0.1}},
                                                               {ElectricDeviceRole::instruments, {length_m, 0, 0}, {0.1, 0.1, 0.1}}};
-            electrics.setLayout(devices, {{0, 1, {{0, 0, 0}, {length_m, 0, 0}}, 1e-6}});
+            const std::vector<LayoutPoint<double>> path{{0, 0, 0}, {length_m, 0, 0}};
+            const auto back = WireTerminal::returnTerminal;
+            electrics.setLayout(devices, {{0, 1, path, 1e-6}, {0, 1, path, 1e-6, back, back}});
             electrics.step(1e-3, 0, false, 0);
             return electrics.getStatus().devices[1].voltage_V;
         };
@@ -2624,7 +2626,8 @@ void electricalSystemPowersTheStarterAndCharges() {
     // The battery drives the winding motor: a heavy current that sags the bus and drains the charge.
     auto engine = withoutSparks();
     const auto layout = engine.getEngineLayout();
-    require(layout->electricDevices.size() == 9 && layout->wires.size() == 8, "The V12 must have its devices wired");
+    require(layout->electricDevices.size() == 9 && layout->wires.size() == 16,
+            "The V12 must have supply and return conductors");
     run(engine, 0.01);
     const auto resting = engine.getElectricalStatus().value();
     require(resting.busVoltage_V > 24 && resting.busVoltage_V < 26, "The resting bus must sit at the battery's voltage");
@@ -2697,6 +2700,38 @@ void impellerPassagePumpsAgainstPressure() {
     require(stage.exchangeGas(1e-5) < 0, "A fast impeller must pump against a higher pressure");
     require(stage.getImpellerPower_W() > 0, "The impeller must do work on the gas it pumps");
     require(outlet.getPressure_kPa() > outletEnergy, "The pumped gas must raise the delivery pressure");
+}
+
+void circuitNetworksRespectJunctionsAndOpenReturns() {
+    const auto solved = solveCircuitNetwork<double>(6, {
+        {0, 1, 2, 12}, {1, 2, 3, 0}, {2, 0, 3, 0}, {1, 0, 6, 0}, {2, 3, 1, 0}, {4, 5, 1, 7}
+    });
+    near(solved.flows[0], 2.4, 1e-12, "Source current must equal the sum of both load currents");
+    near(solved.flows[1], 1.2, 1e-12, "Equal loop resistances split the current equally");
+    near(solved.flows[2], solved.flows[1], 1e-12, "Current is conserved at an intermediate joint");
+    near(solved.potentials[1] - solved.potentials[0], 7.2, 1e-12, "Loop drops balance the source EMF");
+    near(solved.flows[4], 0, 0, "A dead end has potential but no through-current");
+    near(solved.flows[5], 0, 0, "A floating isolated source does not leak current");
+    near(solved.potentials[5] - solved.potentials[4], 7, 1e-12, "A floating source retains its terminal voltage");
+
+    ElectricalSystem<double> electrics({});
+    const std::vector<ElectricDeviceLayout<double>> devices{
+        {ElectricDeviceRole::battery, {0, 0, 0}, {0.1, 0.1, 0.1}},
+        {ElectricDeviceRole::instruments, {1, 0, 0}, {0.1, 0.1, 0.1}}
+    };
+    const WireLayout<double> supply{0, 1, {{0, 0, 0}, {1, 0, 0}}, 1e-6};
+    auto returned = supply;
+    returned.fromTerminal = returned.toTerminal = WireTerminal::returnTerminal;
+    electrics.setLayout(devices, {supply, returned});
+    electrics.step(0.01, 0, false, 0);
+    const auto closed = electrics.getStatus();
+    require(closed.wireCurrents_A[0] > 0, "Connecting both wires powers the instruments");
+    near(closed.wireCurrents_A[0], -closed.wireCurrents_A[1], 1e-12, "The return carries the entire load current");
+    electrics.setLayout(devices, {supply});
+    electrics.step(0.01, 0, false, 0);
+    const auto open = electrics.getStatus();
+    near(open.wireCurrents_A[0], 0, 0, "Removing just the return opens the load");
+    near(open.devices[1].voltage_V, 0, 1e-12, "An open return cannot supply voltage across the load");
 }
 
 void v12SuperchargerBoostsTheManifold() {
@@ -2851,8 +2886,20 @@ void radiatorFlowRequiresADrivenCoolantPump() {
     step(0);
     require(engine.getCoolantState()->thermostatOpening > 0.99, "The hot coolant has an open path through the radiator");
     near(radiatorFlow(), 0, 0, "An open thermostat cannot circulate coolant when both pumps are stopped");
+    const auto hasMovingCoolant = [&] {
+        const auto scene = engine.getEngineSceneState({0, 0}, {0, 0});
+        for (std::size_t i = 0; i < scene.liquidSpans.size(); ++i) {
+            if (fluid_circuit::inCircuit(scene.layout->pipes[i].role, fluid_circuit::Circuit::coolant)
+                && std::ranges::any_of(scene.liquidSpans[i], [](const auto& span) { return span.flow_m3_s != 0; })) {
+                return true;
+            }
+        }
+        return false;
+    };
+    require(!hasMovingCoolant(), "X-ray cannot show moving coolant with both pumps stopped");
     step(150);
     require(radiatorFlow() > 0, "The mechanical pump circulates coolant with the electrics off");
+    require(hasMovingCoolant(), "X-ray receives signed flow on the driven coolant branches");
     engine.setElectricLoadSwitch(ElectricDeviceRole::coolantPump, true);
     step(0);
     near(radiatorFlow(), 0, 0, "An unpowered auxiliary pump cannot circulate coolant");
@@ -2884,6 +2931,11 @@ void fuelSupplyFollowsItsPumpsFromAColdStart() {
         }
     };
     const double fullTank = engine.getFuelTank_kg();
+    const double mixture = engine.getMixture();
+    engine.setMixture(0);
+    run(150, 0.01);
+    near(fuel().pumpedVolume_m3, 0, 0, "A driven pump cannot transfer fuel against the closed float needle");
+    engine.setMixture(mixture);
     engine.setFuelPumpEnabled(false);
     run(150, 0.1);
     engine.setFuelPumpEnabled(true);
@@ -3119,6 +3171,26 @@ void fluidCircuitsArePlumbedSoundly() {
         const double area_m2 = engine.getRadiatorFaceArea_m2();
         require(area_m2 > 0.05, (label + "'s radiators must cool the coolant").c_str());
 
+        const auto initialLayout = engine.getEngineLayout();
+        const auto oilTopology = hydraulic_network::build(*initialLayout, engine.getFluidCircuit(Circuit::oil));
+        hydraulic_network::Parameters<double> operating;
+        const auto parked = hydraulic_network::solve(oilTopology, operating);
+        for (const auto& segment : parked.segments) {
+            near(segment.flow_m3_s, 0, 0, "A closed passive oil loop cannot circulate");
+        }
+        operating.pumpPressureRise_Pa = 300000;
+        const auto running = hydraulic_network::solve(oilTopology, operating);
+        require(running.engineFlow_m3_s > 0, "The pressure source must deliver oil through the engine");
+        near(running.pumpFlow_m3_s, running.engineFlow_m3_s, 1e-12, "All the pumped oil must return from the engine");
+        require(oilTopology.segments.size() > engine.getFluidCircuit(Circuit::oil).pipes.size(),
+                "The galleries are split at the tee takeoffs");
+        const auto coolantTopology = hydraulic_network::build(*initialLayout, engine.getFluidCircuit(Circuit::coolant));
+        operating.exchangerResistanceMultiplier = std::nullopt;
+        operating.coolantBypassResistance_Pa_s_m3 = 6e6;
+        const auto bypassed = hydraulic_network::solve(coolantTopology, operating);
+        require(bypassed.engineFlow_m3_s > 0, "A cold thermostat can circulate coolant internally");
+        near(bypassed.exchangerFlow_m3_s, 0, 0, "No flow crosses closed radiator cores");
+
         // A pipe end left in mid-air is a leak: the layout is refused and nothing changes.
         auto leaking = *engine.getEngineLayout();
         const auto oil = engine.getFluidCircuit(Circuit::oil);
@@ -3181,6 +3253,14 @@ void fluidCircuitsArePlumbedSoundly() {
         require(std::ranges::count(after->vessels, VesselRole::radiator, &VesselLayout<double>::role)
                     == std::ranges::count(layout.vessels, VesselRole::radiator, &VesselLayout<double>::role),
                 (label + ": a bypassed radiator must stay in the layout").c_str());
+        const auto editedReport = fluid_circuit::analyse(layout, Circuit::coolant);
+        const auto editedTopology = hydraulic_network::build(layout, editedReport);
+        operating.exchangerResistanceMultiplier = 1;
+        operating.coolantBypassResistance_Pa_s_m3 = std::nullopt;
+        const auto editedFlow = hydraulic_network::solve(editedTopology, operating);
+        const auto core = std::ranges::find(editedFlow.vessels, radiator, &hydraulic_network::Solution<double>::Vessel::vessel);
+        require(core != editedFlow.vessels.end(), "The disconnected core still has hydraulic ports");
+        near(core->flow_m3_s, 0, 0, "A radiator dead end cannot carry flow when other branches circulate");
     };
     check(createV12AircraftEngine<double>(), "V12");
     check(createV8AircraftEngine<double>(), "V8");
@@ -3955,6 +4035,7 @@ int main() {    const std::array tests = {
         electricPumpsLoadTheBusAndDimTheHangarLamp,
         radiatorFlowRequiresADrivenCoolantPump,
         fuelSupplyFollowsItsPumpsFromAColdStart,
+        circuitNetworksRespectJunctionsAndOpenReturns,
         impellerPassagePumpsAgainstPressure,
         v12SuperchargerBoostsTheManifold,
         crankingDriveTurnsTheEngineSlowly,

@@ -287,9 +287,8 @@ bool shellContains(const std::vector<ShellPart<T>>& shell, const LayoutPoint<T>&
 }
 
 /*
-    The electrical system (see ElectricalSystem): every device is one node of an earth-return circuit (its
-    other pole is the engine's metal); the wires join the nodes, and their resistance follows from their
-    routed length and copper cross-section, so where things sit decides how much voltage reaches them.
+    Electrical devices have separate positive and return terminals. The wires join those terminals,
+    and their resistance follows from routed length and copper cross-section.
 */
 // The pumps are electric auxiliaries: a fuel boost pump beside the engine-driven one, an oil priming pump that
 // builds pressure before a start and an auxiliary coolant pump that circulates the glycol while the engine stands.
@@ -305,12 +304,16 @@ struct ElectricDeviceLayout {
     LayoutPoint<T> halfSize_m{};
 };
 
+enum class WireTerminal { positive, returnTerminal };
+
 template<class T>
 struct WireLayout {
     std::size_t from = 0;                       // indices into EngineLayout::electricDevices
     std::size_t to = 0;
-    std::vector<LayoutPoint<T>> path_m;         // from the first device to the second
+    std::vector<LayoutPoint<T>> path_m;         // from the first terminal to the second
     T crossSection_m2 = T(10e-6);
+    WireTerminal fromTerminal = WireTerminal::positive;
+    WireTerminal toTerminal = WireTerminal::positive;
 
     T length_m() const {
         T length = T(0);
@@ -475,17 +478,31 @@ std::size_t addElectricDevice(EngineLayout<T>& layout, ElectricDeviceRole role, 
 
 // A cable between two devices, clipped along x first, then across in y, then up or down in z, like a loom.
 template<class T>
-void addWire(EngineLayout<T>& layout, std::size_t from, std::size_t to, T crossSection_mm2) {
-    const auto& a = layout.electricDevices.at(from).centre_m;
-    const auto& b = layout.electricDevices.at(to).centre_m;
+void addWire(EngineLayout<T>& layout, std::size_t from, std::size_t to, T crossSection_mm2,
+             WireTerminal terminal = WireTerminal::positive) {
+    const auto pin = [terminal](const ElectricDeviceLayout<T>& device) {
+        auto point = device.centre_m;
+        point[2] += (terminal == WireTerminal::positive ? T(0.6) : T(-0.6)) * device.halfSize_m[2];
+        return point;
+    };
+    const auto a = pin(layout.electricDevices.at(from));
+    const auto b = pin(layout.electricDevices.at(to));
     std::vector<LayoutPoint<T>> path{a};
-    for (const LayoutPoint<T>& corner : {LayoutPoint<T>{b[0], a[1], a[2]}, LayoutPoint<T>{b[0], b[1], a[2]}, b}) {
+    const T lane = terminal == WireTerminal::positive ? a[2] : std::min(a[2], b[2]);
+    for (const LayoutPoint<T>& corner : {LayoutPoint<T>{a[0], a[1], lane}, LayoutPoint<T>{b[0], a[1], lane},
+                                        LayoutPoint<T>{b[0], b[1], lane}, b}) {
         const auto& last = path.back();
         if (corner[0] != last[0] || corner[1] != last[1] || corner[2] != last[2]) {
             path.push_back(corner);
         }
     }
-    layout.wires.push_back({from, to, std::move(path), crossSection_mm2 * T(1e-6)});
+    layout.wires.push_back({from, to, std::move(path), crossSection_mm2 * T(1e-6), terminal, terminal});
+}
+
+template<class T>
+void addWirePair(EngineLayout<T>& layout, std::size_t from, std::size_t to, T crossSection_mm2) {
+    addWire(layout, from, to, crossSection_mm2);
+    addWire(layout, from, to, crossSection_mm2, WireTerminal::returnTerminal);
 }
 
 // Half the width of each of `count` radiator cores of this half height sharing a total face area.

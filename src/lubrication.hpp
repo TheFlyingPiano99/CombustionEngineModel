@@ -262,11 +262,13 @@ public:
     void calculateForces() override {
         const T omega = crankshaft->getSpeed_rad_s();
         const T angle = crankshaft->getAngle_rad();
-        const T galleryViscosity = p.oil.viscosity_Pas(T(oilTemperature_K));
-        const T pumpFlow = p.pumpDisplacement_m3_per_rad * std::abs(omega) + auxiliaryFlow_m3_s;
-        pressure_Pa = std::min(pumpFlow * galleryViscosity / p.galleryConductance_m3, p.reliefPressure_kPa * T(1000));
+        const T galleryViscosity = oilViscosity_Pas();
+        const T pumpFlow = mechanicalPumpFlow_m3_s() + auxiliaryFlow_m3_s;
+        pressure_Pa = networkSupply ? networkSupply->pressure_Pa
+            : std::min(pumpFlow * galleryViscosity / p.galleryConductance_m3, reliefPressure_Pa());
         // Flow through an oil way per unit share of the gallery conductance.
-        flowPerShare_m3_s = p.galleryConductance_m3 / totalShare * pressure_Pa / galleryViscosity;
+        flowPerShare_m3_s = (networkSupply ? networkSupply->galleryFlow_m3_s
+                                          : p.galleryConductance_m3 * pressure_Pa / galleryViscosity) / totalShare;
         frictionPowerNow_W = T(0);
         oilHeat_W = T(0);
 
@@ -438,7 +440,12 @@ public:
         // Exact relaxation toward the cooler and ambient temperatures plus the steady rise of the heat input.
         const double heatCapacity = double(p.oilMass_kg) * double(p.oil.specificHeat_J_kgK);
         const double before = oilTemperature_K;
-        const double cooler = coolerConnected ? double(p.coolerConductance_W_K) : 0.0;
+        const double cooler = coolerConnected
+            ? (networkSupply ? std::min(double(p.coolerConductance_W_K),
+                                        double(p.oil.density_kg_m3) * double(p.oil.specificHeat_J_kgK)
+                                            * networkSupply->coolerFlow_m3_s)
+                             : double(p.coolerConductance_W_K))
+            : 0.0;
         const double conductance = cooler + double(p.crankcaseConductance_W_K);
         if (conductance > 0) {
             const double target = (cooler * coolerTemperature_K
@@ -506,6 +513,17 @@ public:
     void setCoolerConnected(bool connected) { coolerConnected = connected; }
     bool isCoolerConnected() const { return coolerConnected; }
 
+    struct NetworkSupply {
+        T pressure_Pa, galleryFlow_m3_s, coolerFlow_m3_s;
+    };
+    T mechanicalPumpFlow_m3_s() const { return p.pumpDisplacement_m3_per_rad * std::abs(crankshaft->getSpeed_rad_s()); }
+    T auxiliaryPumpFlow_m3_s() const { return auxiliaryFlow_m3_s; }
+    T oilViscosity_Pas() const { return p.oil.viscosity_Pas(T(oilTemperature_K)); }
+    T oilDensity_kg_m3() const { return p.oil.density_kg_m3; }
+    T galleryResistance_Pa_s_m3() const { return oilViscosity_Pas() / p.galleryConductance_m3; }
+    T reliefPressure_Pa() const { return p.reliefPressure_kPa * T(1000); }
+    void setNetworkSupply(std::optional<NetworkSupply> supply) { networkSupply = supply; }
+
     // Heat the oil has given to the cooler since the last call (negative if the cooler warmed it), then resets.
     T takeCoolerHeat_J() { return std::exchange(coolerHeatPending_J, T(0)); }
 
@@ -543,6 +561,7 @@ private:
     };
 
     bool coolerConnected = true;
+    std::optional<NetworkSupply> networkSupply;
 
     static constexpr T referenceTemperature_K = T(293.15);
     static constexpr T pistonStictionSpeed_m_s = T(0.02);
