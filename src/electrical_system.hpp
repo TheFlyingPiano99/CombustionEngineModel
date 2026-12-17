@@ -172,6 +172,11 @@ public:
     bool getBatteryMaster() const { return batteryMaster; }
     bool getGroundPower() const { return groundPower; }
     bool getGeneratorField() const { return generatorField; }
+    void switchOff() {
+        batteryMaster = groundPower = generatorField = false;
+        field = T(0);
+        roleSwitch.fill(false);
+    }
     T getBatteryCharge() const { return charge; }
     void setBatteryCharge(T fraction) { charge = std::clamp(fraction, T(0), T(1)); }
 

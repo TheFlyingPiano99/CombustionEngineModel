@@ -53,6 +53,36 @@ struct AirflowField {
     }
 
     /*
+        The pressure (Pa, against the open boundaries' ambient) at a point: trilinear between the centres of the
+        fluid cells around it only, as the cells inside an obstacle hold none; clamped to the domain.
+    */
+    float samplePressure(const Vec3& position_m) const {
+        if (empty() || pressure_Pa.size() != velocity_m_s.size()) {
+            return 0;
+        }
+        int i0[3];
+        float f[3];
+        const int n[3] = {nx, ny, nz};
+        for (int a = 0; a < 3; ++a) {
+            const float g = std::clamp((position_m[a] - origin_m[a]) / cell_m - 0.5f, 0.0f, float(n[a] - 1));
+            i0[a] = std::min(int(g), n[a] - 2);
+            f[a] = g - float(i0[a]);
+        }
+        float result = 0, total = 0;
+        for (int corner = 0; corner < 8; ++corner) {
+            const int dx = corner & 1, dy = (corner >> 1) & 1, dz = (corner >> 2) & 1;
+            const auto index = std::size_t(i0[0] + dx + nx * (i0[1] + dy + ny * (i0[2] + dz)));
+            if (solid.size() == pressure_Pa.size() && solid[index]) {
+                continue;
+            }
+            const float weight = (dx ? f[0] : 1 - f[0]) * (dy ? f[1] : 1 - f[1]) * (dz ? f[2] : 1 - f[2]);
+            result += weight * pressure_Pa[index];
+            total += weight;
+        }
+        return total > 1e-4f ? result / total : 0.0f;
+    }
+
+    /*
         The air flowing past a point on a body's surface. The fluid cells touching a voxelised obstacle are its
         near-stagnant boundary layer, a whole cell thick (about 10 cm here, wider than the gap between her legs),
         so the sample is the trilinear blend of only the open cells around the point (fluid, with no solid
@@ -299,6 +329,10 @@ public:
         float maxStep_s = 1.0f / 30;
         unsigned pressureIterations = 36;
         double maxLag_s = 0.15;       // behind the engine by more than this, the solver skips ahead
+        // Whether it sends the flow through the disc back to the propeller: only one solver of a coupling may.
+        bool publishesDiscFlow = true;
+        // At most this many parallel lanes (0: as many as solverLaneCount allows).
+        std::size_t maxLanes = 0;
     };
 
     // Force of the air on a body at a point; the air receives the reaction.
@@ -308,7 +342,14 @@ public:
     };
 
     explicit CFD_simulation(Settings settings)
-        : s(std::move(settings)), coupling(std::make_shared<PropellerAirflowCoupling>()) {
+        : CFD_simulation(std::move(settings), std::make_shared<PropellerAirflowCoupling>()) {}
+
+    // A solver driven by another one's propeller loads (a coarser one around it, say); it shares its coupling.
+    CFD_simulation(Settings settings, std::shared_ptr<PropellerAirflowCoupling> sharedCoupling)
+        : s(std::move(settings)), coupling(std::move(sharedCoupling)) {
+        if (!coupling) {
+            throw std::invalid_argument("CFD needs a propeller coupling");
+        }
         const Vec3 size{s.domainMax_m[0] - s.domainMin_m[0], s.domainMax_m[1] - s.domainMin_m[1],
                         s.domainMax_m[2] - s.domainMin_m[2]};
         if (!(size[0] > 0 && size[1] > 0 && size[2] > 0) || s.targetCellCount < 512
@@ -322,7 +363,7 @@ public:
         nz = std::max(8, int(std::lround(size[2] / dx)));
         origin = s.domainMin_m;
         const std::size_t cells = std::size_t(nx) * ny * nz;
-        lanes.resize(solverLaneCount());
+        lanes.resize(s.maxLanes > 0 ? std::min(s.maxLanes, solverLaneCount()) : solverLaneCount());
         voxelise();
         u.assign(std::size_t(nx + 1) * ny * nz, 0);
         v.assign(std::size_t(nx) * (ny + 1) * nz, 0);
@@ -769,6 +810,20 @@ private:
                 }
             }
         }
+        // On a coarse grid some annuli hold no cell centre: their loads go to the nearest annulus that does.
+        stationTarget.assign(count, 0);
+        for (std::size_t station = 0; station < count; ++station) {
+            std::size_t best = station;
+            float nearest = 1e30f;
+            for (std::size_t other = 0; other < count; ++other) {
+                const float d = std::abs(discRadii[other] - discRadii[station]);
+                if (stationWeight[other] > 0 && d < nearest) {
+                    nearest = d;
+                    best = other;
+                }
+            }
+            stationTarget[station] = best;
+        }
     }
 
     void addDiscForces(const PropellerAirflowCoupling::DiscLoads& loads) {
@@ -776,14 +831,20 @@ private:
             return;
         }
         const float cellMass = s.airDensity_kg_m3 * dx * dx * dx;
+        std::vector<float> axialForce(discRadii.size(), 0.0f), tangentialForce(discRadii.size(), 0.0f);
+        for (std::size_t station = 0; station < discRadii.size(); ++station) {
+            const std::size_t target = station < stationTarget.size() ? stationTarget[station] : station;
+            axialForce[target] += loads.axialForce_N[station];
+            tangentialForce[target] += loads.tangentialForce_N[station];
+        }
         for (const auto& entry : disc) {
             const float total = stationWeight[entry.station];
             if (total <= 0) {
                 continue;
             }
             const float share = entry.weight / total / cellMass;
-            const float axial = loads.axialForce_N[entry.station] * share;
-            const float tangential = loads.tangentialForce_N[entry.station] * share;
+            const float axial = axialForce[entry.station] * share;
+            const float tangential = tangentialForce[entry.station] * share;
             auto& a = accel[entry.cell];
             a[0] += axial;
             a[1] += tangential * entry.tangentY;
@@ -1033,7 +1094,7 @@ private:
             flow.blockTorque_Nm[axis] += radiatorTorque[axis];
         }
         flow.radiatorAirSpeed_m_s = radiatorAirSpeed();
-        if (count > 0 && loads.time_s >= 0) {
+        if (count > 0 && loads.time_s >= 0 && s.publishesDiscFlow) {
             coupling->publishFlow(flow);
         }
 
@@ -1172,6 +1233,7 @@ private:
     float discHubX_m = 0;
     std::vector<DiscEntry> disc;
     std::vector<float> stationWeight;
+    std::vector<std::size_t> stationTarget;
 
     double time_s = -1;
     std::atomic<double> publishedTime_s{-1};

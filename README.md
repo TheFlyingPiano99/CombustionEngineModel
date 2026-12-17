@@ -607,8 +607,9 @@ for readability. Each exhaust uses the wall temperature of the simulated pipe it
 that pipe's outward exhaust flow; flame bursts require fuel actually burning
 in the pipe with outward flow. Each outlet has its own flame, lit only while the gas in the simulated pipe
 behind it is burning, so a single misfiring stub flames on its own. With the CFD running, the exhaust smoke is
-released as streaklines like the smoke rake's (below), grey instead of white and short-lived, carried away by the
-propeller wash; without a CFD field, stylized puffs are drawn instead.
+released as streaklines like the smoke rake's (below), grey instead of white and short-lived (about a third of a second), carried away by the
+propeller wash. Both kinds of smoke tube narrow to a point as they fade out. Without a CFD field, stylized puffs
+are drawn instead.
 
 The view has motion blur on the fast movers only: the propeller and, in X-ray mode, the engine's moving insides
 (pistons, rods, crankshaft, camshafts, valves, gears and the starter flywheel). Everything else, including the
@@ -702,6 +703,21 @@ voltage, the battery's charge and current, the generator's speed, current and st
 and every device's voltage and current. In X-ray mode the wires are coloured by voltage, glow with their current
 density, and dashes move along them in the direction of the current.
 
+The simulator starts cold and dark, including after a reset or engine change. The battery, ground power,
+generator field, electrical loads and ignition magnetos start off. To use the inertia starter, enable the
+battery or ground power and the starter motor in **ELECTRIC**, then turn on the magnetos before engaging the
+wound flywheel. The hangar lamp remains on its separate cart-side supply.
+
+### Liquid fuel supply
+
+The nearby floor tank is the carburettor's simulated fuel reserve. Its flexible hose follows the movement of
+the engine. X-ray shows the tank level, the liquid fuel lines in green, and brighter green dashes moving toward
+the carburettor as the pumps refill its float bowl. The crank-driven pump works without electrical power;
+the V8 and V12 can also draw through the parallel **FUEL BOOST** branch when its electric pump is switched on
+and powered. Dash movement follows the volume actually transferred in each branch, not merely pump speed.
+The float bowl can still meter its stored fuel with the pumps stopped. Downstream of the carburettor, the
+intake pipes show the resulting air-fuel mixture as before.
+
 ### The hangar
 
 The 3D view stands the engine in an interwar seaplane hangar on a quay ([hangar.hpp](src/hangar.hpp)). It is a
@@ -710,13 +726,16 @@ It has bowstring trusses, purlins, skylights and a crane runway, and corrugated 
 with the doors slid back, so the slipstream leaves the hall freely. Outside are the quay, the slipway, the sea and
 hills. Inside are a ground power cart, an instrument desk, a workbench and tool board, a toolbox with spanners,
 oil drums, crates, a ladder and a spare propeller. Inside the hall the camera stays between the walls and under
-the roof.
+the roof. **F** cycles the camera's focus between the engine, the engineer and the flow obstacle, skipping any that
+is hidden; if the focused one is hidden, the camera moves on to the next.
 
 **Lighting.** The scene keeps its toon look, with stepped light bands. It is lit by the daylight through the open
 ends and skylights, dimmer under the roof, and by two kinds of point light:
 - **The hanging lamp** is a warm bulb under an enamel shade, on a cable from the roof. It casts shadows (a
-  2048x2048 shadow map rendered from the bulb each frame). The lamp is a pendulum: the CFD's air speed at the
-  shade drags it, so a strong slipstream sets it swinging, and its light and shadows swing with it.
+  2048x2048 shadow map rendered from the bulb each frame). The lamp is a rigid pendulum loaded by blade elements:
+  six cable segments (cross-flow drag), eight conical shade panels (normal force, with a weaker leeward side) and
+  the bulb each sample the CFD's air at their own position, so a strong slipstream sets it swinging, and its
+  light and shadows swing with it.
 - **The exhaust flames**, up to eight at a time, light the engine and the floor around them. They are blue at the
   core and pink at the edge, and so is their light.
 
@@ -727,15 +746,22 @@ the voltage to the power 3.4, like a tungsten filament, smoothed by the filament
 the starter winds. With the generator online and the cart still plugged in, the generator's regulator switching
 and the changing loads move the bus voltage, and the lamp flickers.
 
-**Wall plates.** Each wall plate hangs from its top edge and is held at the bottom by a nail. The air pushes on it,
-and once the push beats the nail, the plate works loose. It then swings inward or outward against a light damping,
-rattles, and opens visible gaps to the sky. The walls lie outside the CFD domain, so a plate's load is
-approximate: the CFD's velocity at the nearest edge of the domain, weakened with distance, plus a random buffeting
-that grows with the propeller's slipstream pressure and with how close the plate is to the slipstream's axis.
+**Hall airflow.** Besides the fine CFD box around the stand, the whole hall has its own coarse CFD (about
+0.85 m cells), with the side walls, the arched roof and the gables as solid obstacles and both ends open. It
+reads the same propeller disc loads as the fine solver, so the propeller pumps air through the hall like a ducted
+fan. The lamp and cables sample the fine field near the stand, blended into the hall field further out.
+
+**Wall plates.** Each wall plate hangs from its top edge and is held at the bottom by a nail. Its load comes from
+six blade elements (2 across, 3 down): each takes the hall CFD's pressure difference across the plate (outside
+minus inside) plus drag from the air moving through the opening. Once the moment beats the nail, the plate works
+loose, swings against a light damping, rattles on the girt, and opens visible gaps to the sky. The nails differ
+from plate to plate, so a few are loose. The hall is calm up to about 10 kN of static thrust; only near full power
+(about 14 kN on the V12) does the slipstream get turbulent enough to work plates loose.
 
 **Cables.** Three cables hang from the engine to the floor: the ground power lead from its socket to the cart,
 and the instrument and generator leads to the instrument desk. They lie along the floor with friction. Each is a rope of 44 nodes that falls,
-keeps its length and is blown by the CFD's air. Its engine end follows the block, so when the block rocks and
+keeps its length and is blown by the CFD's air (cross-flow drag only). Neighbour velocity smoothing, damping and a
+speed limit keep them from jumping. Its engine end follows the block, so when the block rocks and
 shakes on its mounts it drags the cables along. The twisted strands show the cable rolling.
 
 ### Oil and coolant circuits

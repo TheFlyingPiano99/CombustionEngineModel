@@ -6,6 +6,7 @@
 #include <limits>
 #include <numbers>
 #include <optional>
+#include <utility>
 #include <vector>
 
 /*
@@ -68,7 +69,7 @@ struct CylinderLayout {
     }
 };
 
-enum class PipeRole { intake, airInlet, exhaust, transfer, oilFeed, oilReturn, coolantSupply, coolantReturn };
+enum class PipeRole { intake, airInlet, exhaust, transfer, oilFeed, oilReturn, coolantSupply, coolantReturn, fuelSupply };
 
 constexpr bool isGasPipe(PipeRole role) {
     return role == PipeRole::intake || role == PipeRole::airInlet || role == PipeRole::exhaust
@@ -137,7 +138,7 @@ struct ReductionGearLayout {
     T ratio() const { return T(1) + ringRadius_m / sunRadius_m; }
 };
 
-enum class VesselRole { oilTank, oilPump, oilCooler, coolantPump, radiator, headerTank, carburettor };
+enum class VesselRole { oilTank, oilPump, oilCooler, coolantPump, radiator, headerTank, carburettor, fuelPump };
 
 template<class T>
 struct VesselLayout {
@@ -346,6 +347,55 @@ struct EngineLayout {
     // The castings' mass over the space the shell encloses: walls, webs and passages averaged (see layout_mass).
     T castingDensity_kg_m3 = T(900);
 };
+
+// The liquid feed is a fixed topology: the pumps share an inlet and discharge into the same float bowl.
+// Route endpoints follow their hardware when the editor moves it.
+template<class T>
+struct FuelSupplyRoutes {
+    PipeRoute<T> mechanical;
+    std::optional<PipeRoute<T>> boost;
+    PipeRoute<T> delivery;
+};
+
+template<class T>
+std::optional<FuelSupplyRoutes<T>> fuelSupplyRoutes(const EngineLayout<T>& layout) {
+    const auto pump = std::ranges::find(layout.vessels, VesselRole::fuelPump, &VesselLayout<T>::role);
+    const auto bowl = std::ranges::find(layout.vessels, VesselRole::carburettor, &VesselLayout<T>::role);
+    if (pump == layout.vessels.end() || bowl == layout.vessels.end()) {
+        return std::nullopt;
+    }
+    const auto boost = std::ranges::find(layout.electricDevices, ElectricDeviceRole::fuelPump,
+                                         &ElectricDeviceLayout<T>::role);
+    const T d = boost == layout.electricDevices.end() ? T(0.005) : T(0.012);
+    auto inlet = pump->centre_m;
+    auto outlet = pump->centre_m;
+    inlet[0] -= pump->halfSize_m[0];
+    outlet[0] += pump->halfSize_m[0];
+    auto feed = inlet;
+    auto merge = outlet;
+    auto bowlPort = bowl->centre_m;
+    feed[0] -= T(3) * d;
+    merge[0] += T(3) * d;
+    bowlPort[2] -= bowl->halfSize_m[2];
+    auto elbow = bowlPort;
+    elbow[2] = merge[2];
+    const auto route = [d](std::vector<LayoutPoint<T>> path) {
+        return PipeRoute<T>{PipeRole::fuelSupply, std::nullopt, std::move(path), d};
+    };
+    FuelSupplyRoutes<T> routes{route({feed, inlet, outlet, merge}), std::nullopt, route({merge, elbow, bowlPort})};
+    if (boost != layout.electricDevices.end()) {
+        auto in = boost->centre_m;
+        auto out = boost->centre_m;
+        in[0] -= boost->halfSize_m[0];
+        out[0] += boost->halfSize_m[0];
+        auto inBend = in;
+        auto outBend = out;
+        inBend[2] -= boost->halfSize_m[2] + d;
+        outBend[2] = inBend[2];
+        routes.boost = route({feed, inBend, in, out, outBend, merge});
+    }
+    return routes;
+}
 
 /*
     A box over every bank of cylinders (those sharing a bank angle), rolled onto their axes: from `from_m` up the

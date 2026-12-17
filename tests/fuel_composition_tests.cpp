@@ -2837,6 +2837,61 @@ void electricPumpsLoadTheBusAndDimTheHangarLamp() {
     require(running.getElectricalStatus()->generatorOnline, "The generator must be on line");
     require(brightest - darkest > 0.02, "Generator and cart in parallel must make the hangar lamp flicker");
 }
+void fuelSupplyFollowsItsPumpsFromAColdStart() {
+    auto engine = createV12AircraftEngine<double>();
+    engine.switchOffElectricalSystems();
+    const auto electrics = engine.getElectricalStatus().value();
+    require(!electrics.batteryMaster && !electrics.groundPower && !electrics.generatorField,
+            "The cold start isolates all engine power sources");
+    for (const auto& device : electrics.devices) {
+        require(!device.switchable || !device.switchedOn, "The cold start switches off every electrical load");
+    }
+    for (std::size_t i = 0; i < engine.getMagnetoCount(); ++i) {
+        require(!engine.getMagnetoEnabled(i), "The cold start switches off the magnetos");
+    }
+
+    const auto fuel = [&] { return engine.getEngineSceneState({0, 0}, {0, 0}).fuelSupply.value(); };
+    const auto run = [&](double crankSpeed, double duration) {
+        for (double t = 0; t < duration; t += 1e-5) {
+            engine.getCrankshaft()->setSpeed_rad_s(crankSpeed);
+            engine.evolveState(1e-5);
+        }
+    };
+    const double fullTank = engine.getFuelTank_kg();
+    engine.setFuelPumpEnabled(false);
+    run(150, 0.1);
+    engine.setFuelPumpEnabled(true);
+    run(0, 0.02);
+    near(engine.getFuelTank_kg(), fullTank, 1e-12, "Without a driven pump the bowl cannot take fuel from the tank");
+
+    engine.setElectricLoadSwitch(ElectricDeviceRole::fuelPump, true);
+    run(0, 0.02);
+    near(fuel().pumpedVolume_m3, 0, 1e-15, "A switched-on but unpowered boost pump cannot move fuel");
+    engine.setBatteryMaster(true);
+    run(0, 0.15);
+    const auto boosted = fuel();
+    require(boosted.pumpedVolume_m3 > 0, "The powered boost pump refills the bowl without crankshaft rotation");
+    near(boosted.boostVolume_m3, boosted.pumpedVolume_m3, 1e-12, "Only the boost branch flows with a stopped crankshaft");
+    near((fullTank - engine.getFuelTank_kg()) / 720.0, boosted.pumpedVolume_m3, 1e-12,
+         "The X-ray reports actual fuel volume transferred out of the tank");
+
+    engine.setBatteryMaster(false);
+    engine.setElectricLoadSwitch(ElectricDeviceRole::fuelPump, false);
+    run(150, 0.15);
+    const auto running = fuel();
+    require(running.pumpedVolume_m3 - running.boostVolume_m3 > 0,
+            "The crank-driven branch supplies fuel independently of electrical power");
+
+    const auto routes = fuelSupplyRoutes(*engine.getEngineLayout()).value();
+    require(routes.boost && routes.mechanical.path_m.front() == routes.boost->path_m.front()
+                && routes.mechanical.path_m.back() == routes.boost->path_m.back()
+                && routes.mechanical.path_m.back() == routes.delivery.path_m.front(),
+            "Both pump branches share tank and carburettor junctions");
+    const auto smallEngine = createTwoStrokeEngine<double>(twoStrokePropellerEngineParameters<double>());
+    require(!fuelSupplyRoutes(*smallEngine.getEngineLayout()).value().boost,
+            "The two-stroke has a mechanical feed without an electric boost branch");
+}
+
 void inertiaStarterWindsUpAndCranks() {
     // Magnetos off; a strong winding motor at its full voltage (no electrical system) so the flywheel is wound
     // up within a short test.
@@ -3640,33 +3695,39 @@ void valveTrainAndTimingGearsFollowTheCrank() {
 }
 
 void hangarLampSwingsInTheDraughtAndSettles() {
-    hangar::Lamp lamp;
-    lamp.reset({0, 0, 8}, 3);
-    // Pushed aside, the pendulum swings at sqrt(g/L) and its swing slowly dies away.
-    lamp.step(1e-3f, {});
-    for (int i = 0; i < 400; ++i) {
-        lamp.step(0.005f, {6, 0, 0});
-    }
-    float steady = 0;
-    for (int i = 0; i < 6000; ++i) {
-        lamp.step(0.005f, {6, 0, 0});
-    }
-    steady = lamp.getSwing_rad();
-    // In a steady draught it leans to where the drag balances the weight.
-    const float drag = 0.5f * hangar::airDensity_kg_m3 * hangar::Lamp::dragArea_m2 * 36;
-    near(steady, std::atan(drag / (hangar::Lamp::mass_kg * hangar::gravity_m_s2)), 0.03,
-         "the lamp leans where its drag balances its weight");
-    require(lamp.getBulb_m()[0] > 0, "the draught blows the lamp downwind");
-    near(hangar::length(hangar::sub(lamp.getBulb_m(), lamp.getAnchor_m())), 3, 1e-4, "the cable keeps its length");
+    // Its mean lean over the last ten seconds in a steady draught.
+    const auto lean = [](const std::function<hangar::Vec3(hangar::Vec3)>& air, hangar::Lamp& lamp) {
+        lamp.reset({0, 0, 8}, 3);
+        float sum = 0;
+        for (int i = 0; i < 12000; ++i) {
+            lamp.step(0.005f, air);
+            if (i >= 10000) {
+                sum += lamp.getSwing_rad() / 2000;
+            }
+        }
+        return sum;
+    };
+    hangar::Lamp gentle, strong, flexOnly;
+    const float gentleLean = lean([](hangar::Vec3) { return hangar::Vec3{3, 0, 0}; }, gentle);
+    const float strongLean = lean([](hangar::Vec3) { return hangar::Vec3{6, 0, 0}; }, strong);
+    require(strong.getBulb_m()[0] > 0, "the draught blows the lamp downwind");
+    require(strongLean > 0.03f, "a brisk draught leans the lamp visibly");
+    // Small leans: the element loads grow with the wind speed squared.
+    const float ratio = strongLean / gentleLean;
+    require(ratio > 3 && ratio < 5, "its drag grows with the square of the wind");
+    near(hangar::length(hangar::sub(strong.getBulb_m(), strong.getAnchor_m())), 3, 1e-4, "the flex keeps its length");
+    // Blade element loads: air moving only past the upper flex still leans it.
+    lean([](hangar::Vec3 p) { return p[2] > 6.5f ? hangar::Vec3{8, 0, 0} : hangar::Vec3{}; }, flexOnly);
+    require(flexOnly.getBulb_m()[0] > 0.01f, "the flex's own drag leans the lamp");
     float peak = 0;
     for (int i = 0; i < 6000; ++i) {
-        lamp.step(0.005f, {});
+        strong.step(0.005f, {});
         if (i > 5000) {
-            peak = std::max(peak, lamp.getSwing_rad());
+            peak = std::max(peak, strong.getSwing_rad());
         }
     }
-    require(peak < 0.8f * steady, "in still air the swing dies away");
-    require(peak > 0.01f, "but only slowly: the lamp keeps swinging a while");
+    require(peak < 0.8f * strongLean, "in still air the swing dies away");
+    require(peak > 0.005f, "but only slowly: the lamp keeps swinging a while");
 }
 
 void hangarWallPlatesHoldUntilTheWindPullsTheirNails() {
@@ -3677,31 +3738,115 @@ void hangarWallPlatesHoldUntilTheWindPullsTheirNails() {
     plate.width_m = 2.1f;
     plate.height_m = 2.7f;
     for (int i = 0; i < 2000; ++i) {
-        plate.step(0.005f, 4);
+        plate.step(0.005f, hangar::WallPlate::uniform(15));
     }
-    require(std::abs(plate.angle_rad) < 0.01f, "a light breeze leaves the nailed plate in place");
+    // Held, it gives only as far as the nail's spring.
+    require(std::abs(plate.angle_rad) < 0.04f, "a moderate pressure leaves the nailed plate in place");
     float widest = 0;
     for (int i = 0; i < 2000; ++i) {
-        plate.step(0.005f, 60);
+        plate.step(0.005f, hangar::WallPlate::uniform(150));
         widest = std::max(widest, plate.angle_rad);
     }
-    require(widest > 0.1f, "a strong wind pulls the nail and swings the plate open");
+    require(widest > 0.1f, "a strong pressure pulls the nail and swings the plate open");
     require(widest <= hangar::WallPlate::maxSwing_rad + 1e-6f, "the girt stops it");
     for (int i = 0; i < 4000; ++i) {
-        plate.step(0.005f, 0);
+        plate.step(0.005f, hangar::WallPlate::uniform(0));
     }
     require(std::abs(plate.angle_rad) < 0.01f, "when the wind drops it hangs back in place");
+    // The load is the elements': a pressure on its lowest row alone turns it further than one on its top row.
+    hangar::WallPlate low = plate, high = plate;
+    low.holdScale = high.holdScale = 0.05f;
+    auto bottom = hangar::WallPlate::uniform(0), top = hangar::WallPlate::uniform(0);
+    for (int e = 0; e < hangar::WallPlate::elementsAcross; ++e) {
+        bottom[std::size_t(hangar::WallPlate::elementCount - 1 - e)].inwardPressure_Pa = 60;
+        top[std::size_t(e)].inwardPressure_Pa = 60;
+    }
+    for (int i = 0; i < 2000; ++i) {
+        low.step(0.005f, bottom);
+        high.step(0.005f, top);
+    }
+    require(low.angle_rad > high.angle_rad + 0.02f, "a load far from the hinge turns the plate further");
 
     const auto hall = hangar::hall(EngineSceneModel::v12, 3.4f);
     const auto plates = hangar::wallPlates(hall);
     require(plates.size() > 100, "the walls are clad in many plates");
+    float loosest = 10, firmest = 0;
     for (const auto& p : plates) {
         require(p.hinge_m[2] > hall.floor_m && p.hinge_m[2] <= hall.floor_m + hall.ridge_m + 1e-3f,
                 "the plates hang between the floor and the roof");
         require(hangar::dot(p.inward, p.hinge_m) < 0, "their normals point into the hall");
+        loosest = std::min(loosest, p.holdScale);
+        firmest = std::max(firmest, p.holdScale);
     }
+    require(loosest < 0.5f && firmest > 1, "some nails hold far less than others");
     require(hall.roofHeight_m(0) > hall.roofHeight_m(10) && std::abs(hall.roofHeight_m(hall.halfWidth_m) - hall.eaves_m) < 1e-3f,
             "the roof arches from the eaves up to the ridge");
+}
+
+// The hall's coarse CFD under a propeller's uniform disc loads; returns the largest mean pressure difference
+// across a wall plate, the air leaving through the aft door and how many plates it swings open.
+std::tuple<float, float, int> hallAirflowUnderThrust(float thrust_N, bool print) {
+    const auto model = EngineSceneModel::v12;
+    constexpr float diameter = 3.4f;
+    const auto hall = hangar::hall(model, diameter);
+    CFD_simulation airflow(hangar::hallAirflowSettings(hall), std::make_shared<PropellerAirflowCoupling>());
+    PropellerAirflowCoupling::DiscLoads loads;
+    loads.hubX_m = test_stand::layout(model).propellerHubX_m;
+    loads.discRadius_m = 0.5f * diameter;
+    constexpr int annuli = 10;
+    float area = 0;
+    for (int i = 0; i < annuli; ++i) {
+        const float width = 0.85f * loads.discRadius_m / annuli;
+        loads.radius_m.push_back(0.15f * loads.discRadius_m + (float(i) + 0.5f) * width);
+        loads.width_m.push_back(width);
+        area += loads.radius_m.back() * width;
+    }
+    for (int i = 0; i < annuli; ++i) {
+        loads.axialForce_N.push_back(-thrust_N * loads.radius_m[i] * loads.width_m[i] / area);
+        loads.tangentialForce_N.push_back(0.05f * loads.axialForce_N.back());
+    }
+    auto plates = hangar::wallPlates(hall);
+    float largest = 0, mean = 0;
+    int samples = 0;
+    std::vector<bool> pulled(plates.size(), false);
+    for (int step = 1; step <= 160; ++step) {
+        loads.time_s = 0.05 * step;
+        airflow.step(loads, 0.05f);
+        if (step > 80) {
+            const auto field = airflow.getField();
+            for (std::size_t i = 0; i < plates.size(); ++i) {
+                auto& plate = plates[i];
+                const auto air = hangar::plateAir(plate, *field);
+                float p = 0;
+                for (const auto& e : air) {
+                    p += e.inwardPressure_Pa / hangar::WallPlate::elementCount;
+                }
+                plate.step(0.05f, air);
+                pulled[i] = pulled[i] || std::abs(plate.angle_rad) > 0.1f;
+                largest = std::max(largest, std::abs(p));
+                mean += std::abs(p);
+                ++samples;
+            }
+        }
+    }
+    const auto field = airflow.getField();
+    const float door = field->sampleVelocity({hall.aft_m + 1, 0, 0})[0];
+    const int pulledCount = int(std::ranges::count(pulled, true));
+    if (print) {
+        std::printf("hall CFD at %.0f N: largest plate dp %.2f Pa, mean %.2f Pa, aft door %.2f m/s, %d of %zu plates open\n",
+                    thrust_N, largest, mean / float(std::max(samples, 1)), door, pulledCount, plates.size());
+    }
+    return {largest, door, pulledCount};
+}
+
+void hangarHallAirflowLoadsTheWallsOnlyInAStrongSlipstream() {
+    // The V12's propeller pulls about 14 kN at full power.
+    const auto [cruise, cruiseDoor, cruiseOpen] = hallAirflowUnderThrust(8000, false);
+    const auto [full, fullDoor, fullOpen] = hallAirflowUnderThrust(14000, false);
+    require(cruiseDoor < -1 && fullDoor < -1, "the slipstream leaves through the aft door");
+    require(full > cruise, "a stronger slipstream loads the walls harder");
+    require(cruiseOpen == 0, "below full power the plates stay nailed in place");
+    require(fullOpen > 3 && fullOpen < 60, "at full power the slipstream's buffeting swings only the looser plates open");
 }
 
 void hangarCablesLieOnTheFloorAndFollowTheEngine() {
@@ -3752,6 +3897,7 @@ int main() {    const std::array tests = {
         throttleAndMixtureControlTheV8Intake, injectedLiquidFuelJoinsTheCharge, starterCranksOnlyAtCrankingSpeed, inertiaStarterWindsUpAndCranks,
         electricalSystemPowersTheStarterAndCharges,
         electricPumpsLoadTheBusAndDimTheHangarLamp,
+        fuelSupplyFollowsItsPumpsFromAColdStart,
         impellerPassagePumpsAgainstPressure,
         v12SuperchargerBoostsTheManifold,
         crankingDriveTurnsTheEngineSlowly,
@@ -3764,7 +3910,8 @@ int main() {    const std::array tests = {
         vrm0AvatarLoadsIntoTheVrm1Frame, engineLayoutMatchesTheCrankPhysics, engineShellEnclosesTheMovingParts, fluidCircuitsArePlumbedSoundly, blockMassFollowsTheLayout, shellGrowsRoundTheInterior, engineEditorPicksAndAdjustsParts,
         cfdEngineBodyAndRadiatorsComeFromTheLayout, valveTrainAndTimingGearsFollowTheCrank,
         engineEditorPlacesTheDriveTrain, hangarLampSwingsInTheDraughtAndSettles,
-        hangarWallPlatesHoldUntilTheWindPullsTheirNails, hangarCablesLieOnTheFloorAndFollowTheEngine};
+        hangarWallPlatesHoldUntilTheWindPullsTheirNails, hangarCablesLieOnTheFloorAndFollowTheEngine,
+        hangarHallAirflowLoadsTheWallsOnlyInAStrongSlipstream};
     for (std::size_t testIndex = 0; testIndex < tests.size(); ++testIndex) {
         try {
             tests[testIndex]();

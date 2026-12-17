@@ -229,6 +229,12 @@ public:
             const auto water = coolant->getState();
             state.coolant = {water.temperature_K, water.radiatorFlow_m3_s, water.thermostatOpening, water.boiling};
         }
+        if (injectionSystem) {
+            const auto& p = injectionSystem->getParameters();
+            state.fuelSupply = {p.tankCapacity_kg / p.fuelDensity_kg_m3,
+                                injectionSystem->getTankFuel_kg() / p.tankCapacity_kg,
+                                injectionSystem->getPumpedVolume_m3(), injectionSystem->getBoostVolume_m3()};
+        }
         if (inertiaStarter) {
             const auto status = inertiaStarter->getStatus();
             state.starter = {status.flywheelAngle_rad, status.flywheelSpeed_rpm * std::numbers::pi_v<T> / T(30),
@@ -886,6 +892,17 @@ public:
     bool getElectricLoadSwitch(ElectricDeviceRole role) const {
         const auto lock = lockState();
         return requireElectrics().getLoadSwitch(role);
+    }
+
+    // Cold-and-dark simulator start, before stepping the engine.
+    void switchOffElectricalSystems() {
+        const auto lock = lockStopped("switchOffElectricalSystems");
+        if (electrics) {
+            electrics->switchOff();
+        }
+        for (auto& magneto : magnetos) {
+            magneto->setEnabled(false);
+        }
     }
 
     // Adds the driveshaft behind a transmission; the clutch starts disengaged so the engine can be started.
@@ -1640,13 +1657,7 @@ public:
         if (inertiaStarter && electrics->hasStarterMotor()) {
             inertiaStarter->setMotorSupply(electrics->starterSupplyFraction());
         }
-        // The electric pumps deliver by their speed: the fuel boost pump beside the engine-driven pump (which
-        // reaches its rated delivery at engineFuelPumpRatedSpeed), the priming pump into the oil gallery and the
-        // auxiliary coolant pump in parallel with the engine's.
-        if (const auto boost = electrics->pumpSpeed(ElectricDeviceRole::fuelPump); boost && injectionSystem) {
-            const T engineDriven = std::abs(crankshaft->getSpeed_rad_s()) / engineFuelPumpRatedSpeed_rad_s;
-            injectionSystem->setFuelPumpDelivery(engineDriven + *boost);
-        }
+        // The electric priming and auxiliary coolant pumps deliver according to their speed.
         if (lubrication) {
             lubrication->setPrimingPumpSpeed(electrics->pumpSpeed(ElectricDeviceRole::primingPump).value_or(T(0)));
         }
@@ -1785,6 +1796,9 @@ public:
         exchangeGasUnlocked(timeStep_s);
         // The carburettor meters fuel for the air that just flowed through the throttle.
         if (injectionSystem) {
+            const T mechanical = crankshaft ? std::abs(crankshaft->getSpeed_rad_s()) / engineFuelPumpRatedSpeed_rad_s : T(0);
+            const T boost = electrics ? electrics->pumpSpeed(ElectricDeviceRole::fuelPump).value_or(T(0)) : T(0);
+            injectionSystem->setFuelPumpDelivery(mechanical, boost);
             injectionSystem->update(timeStep_s);
         }
         evolveThermodynamicsUnlocked(timeStep_s);
@@ -2053,6 +2067,8 @@ EngineLayout<T> twoStrokeEngineLayout(const std::vector<CylinderLayout<T>>& cyli
                                 {P{T(0), T(0.125), T(-0.005)}, P{T(0), T(0.09), T(-0.005)}}, T(0.03), {}, true});
         layout.vessels.push_back({VesselRole::carburettor, P{T(0), T(0.09), T(-0.005)},
                                   P{T(0.015), T(0.015), T(0.02)}});
+        layout.vessels.push_back({VesselRole::fuelPump, P{T(-0.045), T(0.073), T(-0.041)},
+                                  P{T(0.012), T(0.008), T(0.008)}});
     }
     // The transfer duct leaves the crankcase and enters the cylinder at the top edge of the transfer ports.
     const T portTop = c.stroke_m * (T(0.5) + c.rodLength_m / c.stroke_m - p.transferPortEdgeDrop) + c.crownHeight_m();
@@ -2494,6 +2510,8 @@ EngineLayout<T> v12EngineLayout(const std::vector<CylinderLayout<T>>& cylinders,
                             {P{T(0.30), T(0), T(-0.37)}, P{T(-0.72), T(0), T(-0.33)}, P{T(-0.80), T(0), T(-0.29)}},
                             T(0.12), {T(0.11), T(0.13), T(0.13)}, true});
     layout.vessels.push_back({VesselRole::carburettor, P{T(-0.80), T(0), T(-0.29)}, P{T(0.08), T(0.10), T(0.07)}});
+    layout.vessels.push_back({VesselRole::fuelPump, P{T(-0.64), T(0.17), T(-0.43)},
+                              P{T(0.032), T(0.025), T(0.026)}});
 
     // Glycol loop: pump -> block jackets -> heads -> header tank -> radiators -> pump. A radiator hangs on either
     // side under the banks in the slipstream, each with half the face area.
@@ -2999,6 +3017,8 @@ EngineLayout<T> v8EngineLayout(const std::vector<CylinderLayout<T>>& cylinders, 
     layout.pipes.push_back({PipeRole::airInlet, V8Pipe::airInlet, {P{T(0), T(0), T(0.34)}, P{T(0), T(0), T(0.28)}},
                             T(0.05), {T(0.06), T(0.05)}, true});
     layout.vessels.push_back({VesselRole::carburettor, P{T(0), T(0), T(0.276)}, P{T(0.09), T(0.057), T(0.031)}});
+    layout.vessels.push_back({VesselRole::fuelPump, P{T(-0.25), T(-0.18), T(0.08)},
+                              P{T(0.025), T(0.022), T(0.022)}});
 
     // Water loop: radiator -> pump -> block jackets -> heads -> radiator. The radiator stands above the nose in
     // the slipstream, as wide as its face area needs.

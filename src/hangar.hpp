@@ -13,9 +13,11 @@
     leaves freely, big enough for a whole flying boat - corrugated iron walls on a timber frame under bowstring
     roof trusses, a slipway into the sea in front. Its moving things are simulated here, in the engine block
     frame (metres, x forward along the thrust, z up), so the 3D view and the tests share them:
-    - a lamp on a long cable from the crane runway, a damped spherical pendulum the CFD's air blows about;
+    - a lamp on a long flex from the crane runway, a rigid pendulum the CFD's air blows about, its load summed
+      over the flex's, the shade's and the bulb's elements;
     - the wall plates, each hung by its top edge and held by a nail that pulls out under a strong enough
-      load, buffeted by the airflow so they swing and open gaps in a strong wind;
+      load, loaded element by element by the pressure across the wall in the hall's own coarse CFD, so in a
+      strong slipstream the loose ones swing and open gaps;
     - cables from the engine lying across the floor, verlet ropes whose engine ends the shaking block drags.
 */
 namespace hangar {
@@ -62,59 +64,150 @@ namespace hangar {
         return hall(model, propellerDiameter_m).floor_m;
     }
 
+    inline Vec3 cross(Vec3 a, Vec3 b) {
+        return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+    }
+    inline Vec3 normalised(Vec3 a) { return scale(a, 1 / std::max(length(a), 1e-9f)); }
+
     // ---------------------------------------------------------------------------------------------------------
-    // The hanging lamp: an enamel shade and a bulb on the end of a cable.
+    /*
+        The hanging lamp: an enamel shade and a bulb on the end of a flex, swinging as a rigid pendulum about its
+        hook. The air's load on it is summed element by element (blade element style): the flex in short
+        segments with cross-flow drag, the conical shade as panels each pushed along its normal by the air
+        crossing it (the leeward ones partly sheltered by the windward ones), and the bulb inside it.
+    */
     class Lamp {
     public:
-        static constexpr float mass_kg = 1.6f;
-        static constexpr float dragArea_m2 = 0.13f;     // drag coefficient times the shade's frontal area
-        static constexpr float damping_1_s = 0.03f;     // the cable's and its hook's friction
+        static constexpr float mass_kg = 0.75f;          // the shade, the brass holder and the bulb
+        static constexpr float flexMass_kg_m = 0.04f;
+        static constexpr float flexDiameter_m = 0.008f;
+        static constexpr float flexDrag = 1.1f;          // a cylinder across the flow
+        static constexpr float shadeDrag = 2.0f;         // a concave shell panel, square to the flow
+        static constexpr float shelteredShare = 0.6f;    // of a leeward panel's load
+        static constexpr float bulbDrag = 0.47f;
+        static constexpr float damping_1_s = 0.03f;      // the flex's and its hook's friction
+        // Along the axis from the bulb: the shade's crown above it, its rim below; their radii.
+        static constexpr float shadeTop_m = 0.13f, shadeRim_m = 0.05f;
+        static constexpr float shadeTopRadius_m = 0.03f, shadeRimRadius_m = 0.22f;
+        static constexpr int flexSegments = 6, shadePanels = 8;
+        static constexpr int elementCount = flexSegments + shadePanels + 1;
 
         void reset(Vec3 anchor_m, float length_m) {
             anchor = anchor_m;
-            cable_m = std::max(length_m, 0.2f);
-            bulb = sub(anchor, {0, 0, cable_m});
-            velocity = {};
+            cable_m = std::max(length_m, 0.4f);
+            axis = {0, 0, -1};
+            omega = {};
         }
 
-        // Moves on by dt in the air blowing past the shade (its velocity at the bulb).
-        void step(float dt, Vec3 air_m_s) {
+        // The air's velocity at every element's place (flex segments, shade panels, bulb), for step.
+        std::array<Vec3, elementCount> elementPositions() const {
+            std::array<Vec3, elementCount> p{};
+            for (int i = 0; i < elementCount; ++i) {
+                p[std::size_t(i)] = element(i).position;
+            }
+            return p;
+        }
+
+        // Moves on by dt in the air whose velocity air gives (sampled once, at the elements' places).
+        void step(float dt, const std::function<Vec3(Vec3)>& air) {
+            std::array<Vec3, elementCount> wind{};
+            if (air) {
+                for (int i = 0; i < elementCount; ++i) {
+                    wind[std::size_t(i)] = air(element(i).position);
+                }
+            }
+            const float lamp = cable_m - 0.03f;
+            const float inertia = mass_kg * lamp * lamp + flexMass_kg_m * cable_m * cable_m * cable_m / 3
+                                  + 0.5f * mass_kg * 0.12f * 0.12f;
             const int substeps = std::max(1, int(std::ceil(dt / 0.002f)));
             const float h = dt / float(substeps);
-            for (int i = 0; i < substeps; ++i) {
-                const Vec3 relative = sub(air_m_s, velocity);
-                const Vec3 drag = scale(relative, 0.5f * airDensity_kg_m3 * dragArea_m2 * length(relative) / mass_kg);
-                Vec3 acceleration = sub(drag, scale(velocity, damping_1_s));
-                acceleration[2] -= gravity_m_s2;
-                velocity = add(velocity, scale(acceleration, h));
-                bulb = add(bulb, scale(velocity, h));
-                // The cable is taut: back onto its sphere, and no speed along it.
-                const Vec3 hang = sub(bulb, anchor);
-                const float reach = std::max(length(hang), 1e-6f);
-                const Vec3 along = scale(hang, 1 / reach);
-                bulb = add(anchor, scale(along, cable_m));
-                velocity = sub(velocity, scale(along, dot(velocity, along)));
+            for (int k = 0; k < substeps; ++k) {
+                Vec3 torque = cross(scale(axis, mass_kg * lamp + 0.5f * flexMass_kg_m * cable_m * cable_m),
+                                    {0, 0, -gravity_m_s2});
+                for (int i = 0; i < elementCount; ++i) {
+                    const auto e = element(i);
+                    const Vec3 arm = sub(e.position, anchor);
+                    const Vec3 relative = sub(wind[std::size_t(i)], cross(omega, arm));
+                    torque = add(torque, cross(arm, load(e, relative)));
+                }
+                torque = sub(torque, scale(axis, dot(torque, axis)));
+                omega = add(omega, scale(torque, h / inertia));
+                omega = scale(omega, 1 - std::min(damping_1_s * h, 1.0f));
+                omega = sub(omega, scale(axis, dot(omega, axis)));
+                axis = normalised(add(axis, scale(cross(omega, axis), h)));
             }
         }
 
         Vec3 getAnchor_m() const { return anchor; }
-        Vec3 getBulb_m() const { return bulb; }
-        Vec3 getVelocity_m_s() const { return velocity; }
+        Vec3 getBulb_m() const { return add(anchor, scale(axis, cable_m)); }
+        Vec3 getVelocity_m_s() const { return cross(omega, scale(axis, cable_m)); }
         float getCableLength_m() const { return cable_m; }
-        // Down the cable, the way the shade faces.
-        Vec3 getAxis() const { return scale(sub(bulb, anchor), 1 / cable_m); }
-        // How far the cable leans from the vertical.
-        float getSwing_rad() const { return std::acos(std::clamp(-getAxis()[2], -1.0f, 1.0f)); }
+        // Down the flex, the way the shade faces.
+        Vec3 getAxis() const { return axis; }
+        // How far the flex leans from the vertical.
+        float getSwing_rad() const { return std::acos(std::clamp(-axis[2], -1.0f, 1.0f)); }
 
     private:
+        enum class Kind { flex, panel, bulb };
+        struct Element {
+            Kind kind;
+            Vec3 position;
+            Vec3 normal;      // a panel's, out of the shade
+            float area_m2;
+        };
+
+        Element element(int i) const {
+            const float top = cable_m - shadeTop_m;
+            if (i < flexSegments) {
+                const float segment = (top - 0.05f) / flexSegments;
+                return {Kind::flex, add(anchor, scale(axis, 0.05f + (float(i) + 0.5f) * segment)), {},
+                        flexDiameter_m * segment};
+            }
+            if (i < flexSegments + shadePanels) {
+                const Vec3 e1 = normalised(std::abs(axis[0]) < 0.9f ? cross(axis, {1, 0, 0}) : cross(axis, {0, 1, 0}));
+                const Vec3 e2 = cross(axis, e1);
+                const float angle = 6.2831853f * float(i - flexSegments) / shadePanels;
+                const Vec3 radial = add(scale(e1, std::cos(angle)), scale(e2, std::sin(angle)));
+                const float depth = shadeTop_m + shadeRim_m;
+                const float flare = shadeRimRadius_m - shadeTopRadius_m;
+                const float slant = std::hypot(depth, flare);
+                const float meanRadius = 0.5f * (shadeTopRadius_m + shadeRimRadius_m);
+                const Vec3 centre = add(add(anchor, scale(axis, top + 0.5f * depth)), scale(radial, meanRadius));
+                const Vec3 normal = sub(scale(radial, depth / slant), scale(axis, flare / slant));
+                return {Kind::panel, centre, normal, 6.2831853f * meanRadius * slant / shadePanels};
+            }
+            constexpr float bulbRadius = 0.045f;
+            return {Kind::bulb, add(anchor, scale(axis, cable_m + 0.01f)), {}, 3.1415927f * bulbRadius * bulbRadius};
+        }
+
+        Vec3 load(const Element& e, Vec3 relative) const {
+            const float q = 0.5f * airDensity_kg_m3 * e.area_m2;
+            if (e.kind == Kind::flex) {
+                const Vec3 across = sub(relative, scale(axis, dot(relative, axis)));
+                return scale(across, q * flexDrag * length(across));
+            }
+            if (e.kind == Kind::panel) {
+                const float normal = dot(relative, e.normal);
+                // Air flowing in against its outside (normal < 0) meets it square; the leeward panels lie in the
+                // windward ones' wake.
+                const float share = normal < 0 ? 1.0f : shelteredShare;
+                return scale(e.normal, q * shadeDrag * share * normal * std::abs(normal));
+            }
+            return scale(relative, q * bulbDrag * 0.5f * length(relative));
+        }
+
         Vec3 anchor{};
-        Vec3 bulb{};
-        Vec3 velocity{};
+        Vec3 axis{0, 0, -1};
+        Vec3 omega{};
         float cable_m = 1;
     };
 
     // ---------------------------------------------------------------------------------------------------------
-    // A corrugated iron wall plate hung by its top edge on the girt, its bottom held by a nail that gives way.
+    /*
+        A corrugated iron wall plate hung by its top edge on the girt, its bottom held by a nail that gives way.
+        The air loads it element by element: each element feels the hall CFD's pressure difference across the
+        wall at its place and drags on the air crossing it as it swings.
+    */
     struct WallPlate {
         Vec3 hinge_m{};         // the middle of its top edge
         Vec3 along{};           // the hinge's axis
@@ -123,41 +216,87 @@ namespace hangar {
         float height_m = 2.7f;
         float angle_rad = 0;    // its bottom edge swung into the hall (+) or out (-)
         float rate_rad_s = 0;
-        float gust = 0;         // the slipstream's buffeting here, a filtered random load
-        std::uint32_t noise = 1;
+        float holdScale = 1;    // how firmly its nail is driven: the loose plates go first
 
         static constexpr float massPerArea_kg_m2 = 3.9f;   // 0.5 mm corrugated iron
-        static constexpr float dragCoefficient = 1.2f;
-        static constexpr float nailStiffness_Nm_rad = 4000;
-        static constexpr float nailHold_Nm_per_m2 = 12;     // the torque a nail holds, per square metre of plate
+        static constexpr float dragCoefficient = 1.2f;     // a flat plate square to the flow
+        static constexpr float nailStiffness_Nm_rad = 40000;
+        static constexpr float nailHold_Nm_per_m2 = 60;    // the torque a firm nail holds, per square metre of plate
         static constexpr float maxSwing_rad = 0.5f;        // where it strikes the girt or the plate beside it
+        static constexpr int elementsAcross = 2, elementsDown = 3;
+        static constexpr int elementCount = elementsAcross * elementsDown;
 
-        Vec3 centre_m() const {
-            const float c = std::cos(angle_rad), s = std::sin(angle_rad);
-            return add(hinge_m, add(scale(inward, 0.5f * height_m * s), {0, 0, -0.5f * height_m * c}));
+        // The air at an element: the pressure outside the wall less that inside (pushing it in) - the air's
+        // stagnation against the wall is in it - and the air's velocity beside it.
+        struct ElementAir {
+            float inwardPressure_Pa = 0;
+            Vec3 air_m_s{};
+        };
+        using Air = std::array<ElementAir, elementCount>;
+
+        static Air uniform(float inwardPressure_Pa) {
+            Air air{};
+            for (auto& e : air) {
+                e.inwardPressure_Pa = inwardPressure_Pa;
+            }
+            return air;
         }
+
+        // Its normal into the hall as it swings.
+        Vec3 normal() const { return add(scale(inward, std::cos(angle_rad)), {0, 0, std::sin(angle_rad)}); }
+
+        // A point on it: across from -0.5 to 0.5 of its width, down from its top edge (metres).
+        Vec3 point_m(float across, float down_m) const {
+            return add(add(hinge_m, scale(along, across * width_m)),
+                       add(scale(inward, down_m * std::sin(angle_rad)), {0, 0, -down_m * std::cos(angle_rad)}));
+        }
+
+        // Element e's centre on the plate (its row from the top: e / elementsAcross).
+        Vec3 elementCentre_m(int e) const {
+            const float across = (float(e % elementsAcross) + 0.5f) / elementsAcross - 0.5f;
+            const float down = (float(e / elementsAcross) + 0.5f) / elementsDown * height_m;
+            return point_m(across, down);
+        }
+
+        Vec3 centre_m() const { return point_m(0, 0.5f * height_m); }
 
         float mass_kg() const { return massPerArea_kg_m2 * width_m * height_m; }
 
         /*
-            Moves on by dt under a pressure difference (Pa, pushing it into the hall when positive): the load
-            acts at mid-height, its weight swings it back below the hinge, and the nail holds it until the
-            torque on it passes its hold - beyond that the plate swings loose and only the girt stops it.
+            Moves on by dt in the air at its elements: their normal loads turn it about the hinge, its weight
+            swings it back below it, and the nail holds it until the torque on it passes the nail's hold - beyond
+            that the plate swings loose and only the girt stops it.
         */
-        void step(float dt, float inwardPressure_Pa) {
+        void step(float dt, const Air& air) {
             const float area = width_m * height_m;
+            const float elementArea = area / elementCount;
             const float arm = 0.5f * height_m;
             const float inertia = mass_kg() * height_m * height_m / 3;
             const float weight = mass_kg() * gravity_m_s2 * arm;
-            const float hold = nailHold_Nm_per_m2 * area;
+            const float hold = nailHold_Nm_per_m2 * holdScale * area;
             // Lightly damped: a loose plate rattles.
             const float damping = 0.3f * inertia * std::sqrt(weight / inertia);
+            // Shut, the wall's air cannot cross it; swung open, the air beside it flows through the gap and
+            // drags on it.
+            const Vec3 n = normal();
+            const float open = std::min(std::abs(angle_rad) / maxSwing_rad, 1.0f);
+            std::array<float, elementCount> airNormal{};
+            for (int e = 0; e < elementCount; ++e) {
+                airNormal[std::size_t(e)] = open * dot(air[std::size_t(e)].air_m_s, n);
+            }
             const int substeps = std::max(1, int(std::ceil(dt / 0.001f)));
             const float h = dt / float(substeps);
             for (int i = 0; i < substeps; ++i) {
+                float load = 0;
+                for (int e = 0; e < elementCount; ++e) {
+                    const float down = (float(e / elementsAcross) + 0.5f) / elementsDown * height_m;
+                    const float relative = airNormal[std::size_t(e)] - rate_rad_s * down;
+                    const float force = elementArea * (air[std::size_t(e)].inwardPressure_Pa
+                                                       + 0.5f * airDensity_kg_m3 * dragCoefficient * relative * std::abs(relative));
+                    load += force * down;
+                }
                 const float nail = std::clamp(nailStiffness_Nm_rad * angle_rad, -hold, hold);
-                const float torque = inwardPressure_Pa * area * arm * std::cos(angle_rad)
-                                     - weight * std::sin(angle_rad) - nail - damping * rate_rad_s;
+                const float torque = load - weight * std::sin(angle_rad) - nail - damping * rate_rad_s;
                 rate_rad_s += torque / inertia * h;
                 angle_rad += rate_rad_s * h;
                 if (std::abs(angle_rad) > maxSwing_rad) {
@@ -166,16 +305,6 @@ namespace hangar {
                 }
             }
         }
-
-        // A unit random load filtered to about 0.3 s, standing for the slipstream's eddies.
-        float nextGust(float dt) {
-            noise = noise * 1664525u + 1013904223u;
-            const float white = float(noise >> 8) / float(1u << 24) * 2 - 1;
-            const float keep = std::exp(-dt / 0.3f);
-            // White noise of unit variance in [-1, 1] has a variance of 1/3; the filter keeps the gust's at 1.
-            gust = keep * gust + std::sqrt(3 * (1 - keep * keep)) * white;
-            return gust;
-        }
     };
 
     // The hall's wall plates: three rows along each side wall, and the gables above the open ends.
@@ -183,7 +312,10 @@ namespace hangar {
         std::vector<WallPlate> plates;
         std::uint32_t seed = 977;
         const auto add = [&](WallPlate plate) {
-            plate.noise = seed = seed * 69069u + 1u;
+            // Most nails are driven home; a few plates hang on a loose one.
+            seed = seed * 69069u + 1u;
+            const float u = float(seed >> 8) / float(1u << 24);
+            plate.holdScale = 0.35f + 1.25f * (1 - u * u * u);
             plates.push_back(plate);
         };
         const int columns = int(std::round((hall.fore_m - hall.aft_m) / 2.1f));
@@ -228,62 +360,114 @@ namespace hangar {
     }
 
     /*
-        The slipstream's dynamic pressure behind the propeller in the CFD's airflow: the mean of the axial speed
-        squared over the disc, a propeller radius and a half behind it.
+        The hall's own coarse airflow: the stand's fine CFD covers only the air around the engine, so a second
+        solver, driven by the same propeller loads, takes in the whole hall and the open air around it - its
+        clad side walls, its arched roof and its gables as thin solid sheets, its ends open below the door
+        headers. The walls' pressure differences and the lamp's flex come from it.
     */
-    inline float slipstreamPressure_Pa(const AirflowField& field, float propellerHubX_m, float radius_m) {
-        if (field.empty()) {
-            return 0;
+    inline CFD_simulation::Settings hallAirflowSettings(const Hall& hall, std::size_t cells = 48'000) {
+        CFD_simulation::Settings s;
+        constexpr float beyondEnds = 6, beyondSides = 2.5f, aboveRoof = 2.5f;
+        s.domainMin_m = {hall.aft_m - beyondEnds, -hall.halfWidth_m - beyondSides, hall.floor_m};
+        s.domainMax_m = {hall.fore_m + beyondEnds, hall.halfWidth_m + beyondSides, hall.floor_m + hall.ridge_m + aboveRoof};
+        s.targetCellCount = cells;
+        s.groundAtDomainFloor = true;
+        s.maxStep_s = 1.0f / 20;
+        s.pressureIterations = 30;
+        s.maxLag_s = 0.3;
+        s.publishesDiscFlow = false;
+        s.maxLanes = 2;
+        s.vorticityConfinement_per_s = 1.0f;
+        constexpr float sheet = 0.05f;
+        const float halfLength = 0.5f * (hall.fore_m - hall.aft_m);
+        const float midX = 0.5f * (hall.aft_m + hall.fore_m);
+        const auto sheetBox = [&](Vec3 centre, Vec3 forward, Vec3 side, Vec3 half) {
+            CFD_simulation::Obstacle o;
+            o.shape = CFD_simulation::Obstacle::Shape::orientedBox;
+            o.a = centre;
+            o.b = half;
+            o.forward = forward;
+            o.side = side;
+            s.obstacles.push_back(o);
+        };
+        for (const float side : {-1.0f, 1.0f}) {
+            sheetBox({midX, side * hall.halfWidth_m, hall.floor_m + 0.5f * hall.eaves_m}, {1, 0, 0}, {0, 1, 0},
+                     {halfLength, sheet, 0.5f * hall.eaves_m});
         }
-        float sum = 0;
-        int count = 0;
-        const float x = propellerHubX_m - 1.5f * radius_m;
-        for (int ring = 0; ring <= 2; ++ring) {
-            const int spokes = ring == 0 ? 1 : 6 * ring;
-            for (int spoke = 0; spoke < spokes; ++spoke) {
-                const float r = 0.4f * radius_m * float(ring);
-                const float angle = 6.2831853f * float(spoke) / float(spokes);
-                const auto v = field.sampleVelocity({x, r * std::cos(angle), r * std::sin(angle)});
-                sum += v[0] * v[0];
-                ++count;
+        constexpr int roofSegments = 14;
+        const float segment = 2 * hall.halfWidth_m / roofSegments;
+        for (int i = 0; i < roofSegments; ++i) {
+            const float y0 = -hall.halfWidth_m + float(i) * segment, y1 = y0 + segment;
+            const Vec3 a{midX, y0, hall.floor_m + hall.roofHeight_m(y0)};
+            const Vec3 b{midX, y1, hall.floor_m + hall.roofHeight_m(y1)};
+            const Vec3 tangent = normalised(sub(b, a));
+            sheetBox(scale(add(a, b), 0.5f), {1, 0, 0}, tangent, {halfLength, 0.5f * length(sub(b, a)) + 0.1f, sheet});
+        }
+        for (const float x : {hall.aft_m, hall.fore_m}) {
+            for (int i = 0; i < roofSegments; ++i) {
+                const float y0 = -hall.halfWidth_m + float(i) * segment, y1 = y0 + segment;
+                const float top = std::max(hall.roofHeight_m(y0), hall.roofHeight_m(y1));
+                sheetBox({x, 0.5f * (y0 + y1), hall.floor_m + 0.5f * (hall.eaves_m + top)}, {0, 1, 0}, {0, 0, 1},
+                         {0.5f * segment, 0.5f * (top - hall.eaves_m), sheet});
             }
         }
-        return 0.5f * airDensity_kg_m3 * sum / float(count);
+        return s;
     }
 
     /*
-        The load on a wall plate from the airflow: the CFD's air at the nearest point of its domain, carried
-        out to the wall and spread over the distance, pushing on the plate's face; and the slipstream's eddies
-        (its dynamic pressure, spread over the distance to the jet behind the propeller), which on average suck
-        the walls in as the jet draws the hall's air along with it.
+        The air at a point for the hangar's moving things: the stand's fine field inside its domain, blending
+        over a couple of its cells at its open faces into the hall's coarse one, which holds the rest.
     */
-    inline float plateLoad_Pa(const WallPlate& plate, const AirflowField* field, float slipstream_Pa,
-                              float propellerHubX_m, float radius_m) {
-        const Vec3 centre = plate.centre_m();
-        float load = 0;
-        if (field && !field->empty()) {
-            Vec3 inside = centre;
-            float distance2 = 0;
-            for (int a = 0; a < 3; ++a) {
-                const float low = field->origin_m[a] + field->cell_m;
-                const float high = field->origin_m[a] + float(a == 0 ? field->nx : a == 1 ? field->ny : field->nz) * field->cell_m
-                                   - field->cell_m;
-                inside[a] = std::clamp(centre[a], low, high);
-                distance2 += (centre[a] - inside[a]) * (centre[a] - inside[a]);
-            }
-            const float spread = 2 * radius_m / (2 * radius_m + std::sqrt(distance2));
-            const float normal = dot(field->sampleVelocity(inside), plate.inward) * spread;
-            load += 0.5f * airDensity_kg_m3 * WallPlate::dragCoefficient * normal * std::abs(normal);
-        }
-        // The distance to the jet's axis behind the propeller.
-        const float jetStart = propellerHubX_m - 1.5f * radius_m;
-        const float dx = std::max(centre[0] - jetStart, 0.0f);
-        const float distance = std::sqrt(dx * dx + centre[1] * centre[1] + centre[2] * centre[2]);
-        const float reach = 2 * radius_m / (2 * radius_m + distance);
-        load += slipstream_Pa * reach * reach * (0.35f + 0.9f * plate.gust);
-        return load;
-    }
+    struct AirSampler {
+        const AirflowField* stand = nullptr;
+        const AirflowField* hall = nullptr;
 
+        Vec3 velocity(Vec3 p) const {
+            const bool haveStand = stand && !stand->empty();
+            const bool haveHall = hall && !hall->empty();
+            if (!haveHall) {
+                return haveStand ? stand->sampleVelocity(p) : Vec3{};
+            }
+            if (!haveStand) {
+                return hall->sampleVelocity(p);
+            }
+            const int n[3] = {stand->nx, stand->ny, stand->nz};
+            float inside = 1e30f;
+            for (int a = 0; a < 3; ++a) {
+                const float low = stand->origin_m[a], high = low + float(n[a]) * stand->cell_m;
+                // The stand's floor is the hall's: only its open faces hand over.
+                if (a != 2) {
+                    inside = std::min(inside, p[a] - low);
+                }
+                inside = std::min(inside, high - p[a]);
+            }
+            const float w = std::clamp(inside / (2 * stand->cell_m) - 0.5f, 0.0f, 1.0f);
+            if (w <= 0) {
+                return hall->sampleVelocity(p);
+            }
+            const Vec3 fine = stand->sampleVelocity(p);
+            return w >= 1 ? fine : add(scale(fine, w), scale(hall->sampleVelocity(p), 1 - w));
+        }
+    };
+
+    // The hall's air at a wall plate's elements, just outside and just inside the wall.
+    inline WallPlate::Air plateAir(const WallPlate& plate, const AirflowField& hall) {
+        WallPlate::Air air{};
+        if (hall.empty()) {
+            return air;
+        }
+        const float reach = 1.2f * hall.cell_m;
+        WallPlate rest = plate;
+        rest.angle_rad = 0;
+        for (int e = 0; e < WallPlate::elementCount; ++e) {
+            const Vec3 c = rest.elementCentre_m(e);
+            const Vec3 outside = sub(c, scale(plate.inward, reach));
+            const Vec3 inside = add(c, scale(plate.inward, reach));
+            air[std::size_t(e)].inwardPressure_Pa = hall.samplePressure(outside) - hall.samplePressure(inside);
+            air[std::size_t(e)].air_m_s = hall.sampleVelocity(inside);
+        }
+        return air;
+    }
     // ---------------------------------------------------------------------------------------------------------
     // A cable as a verlet rope: its nodes fall, lie on the floor with friction, and keep their spacing; its
     // ends are pinned to the engine and to where it is led away.
@@ -309,6 +493,8 @@ namespace hangar {
                 }
                 nodes[std::size_t(i)] = p;
             }
+            nodes.front() = engineEnd_m;
+            nodes.back() = farEnd_m;
             previous = nodes;
         }
 
@@ -328,15 +514,31 @@ namespace hangar {
                 const float f = float(k) / float(substeps);
                 const Vec3 start = add(scale(startFrom, 1 - f), scale(engineEnd_m, f));
                 const Vec3 end = add(scale(endFrom, 1 - f), scale(farEnd_m, f));
+                velocities.resize(nodes.size());
+                for (std::size_t i = 0; i < nodes.size(); ++i) {
+                    velocities[i] = scale(sub(nodes[i], previous[i]), 1 / h);
+                }
+                // A heavy rubber cable's own drag per unit mass, across it, in its relative wind.
+                const float massPerLength = 0.5f * (radius / 0.012f) * (radius / 0.012f);
+                const float dragPerMass = 0.5f * airDensity_kg_m3 * 1.1f * 2 * radius / massPerLength;
                 for (std::size_t i = 1; i + 1 < nodes.size(); ++i) {
-                    Vec3 velocity = scale(sub(nodes[i], previous[i]), 1 / h);
+                    // Its sheath's internal friction evens out its nodes' speeds, and the air and the floor's
+                    // dust damp it, so a sudden pull does not whip it about.
+                    Vec3 velocity = add(velocities[i],
+                                        scale(sub(scale(add(velocities[i - 1], velocities[i + 1]), 0.5f), velocities[i]),
+                                              0.25f));
+                    velocity = scale(velocity, 1 - std::min(2.5f * h, 1.0f));
+                    const float speed = length(velocity);
+                    if (speed > maxSpeed_m_s) {
+                        velocity = scale(velocity, maxSpeed_m_s / speed);
+                    }
                     Vec3 acceleration{0, 0, -gravity_m_s2};
                     if (air) {
-                        // A thin cable's drag per unit mass, in its relative wind.
-                        const Vec3 relative = sub(air(nodes[i]), velocity);
-                        acceleration = add(acceleration, scale(relative, 0.06f * length(relative)));
+                        const Vec3 tangent = normalised(sub(nodes[i + 1], nodes[i - 1]));
+                        Vec3 relative = sub(air(nodes[i]), velocity);
+                        relative = sub(relative, scale(tangent, dot(relative, tangent)));
+                        acceleration = add(acceleration, scale(relative, dragPerMass * length(relative)));
                     }
-                    velocity = scale(velocity, 1 - std::min(0.6f * h, 1.0f));
                     previous[i] = nodes[i];
                     nodes[i] = add(nodes[i], add(scale(velocity, h), scale(acceleration, h * h)));
                 }
@@ -388,7 +590,8 @@ namespace hangar {
         float getRadius_m() const { return radius; }
 
     private:
-        std::vector<Vec3> nodes, previous;
+        static constexpr float maxSpeed_m_s = 8;
+        std::vector<Vec3> nodes, previous, velocities;
         float segment_m = 0.1f;
         float radius = 0.01f;
     };

@@ -142,6 +142,8 @@ public:
     const std::vector<CharacterVertex>& getCharacterVertices() const { return characterVertices; }
     // The engineer's chest, in scene units, for a camera looking at her.
     Vector3 getEngineerFocus() const;
+    // The flow obstacle's centre in scene units, or nothing while it is out of the flow.
+    std::optional<Vector3> getFlowObstacleFocus() const;
 
     // A light in scene units: its colour is its brightness, range the distance where it has fallen to half.
     struct PointLight {
@@ -167,6 +169,8 @@ public:
     // The hangar's simulated wall plates, lamp and cables (see hangar.hpp), for inspection.
     const std::vector<hangar::WallPlate>& getWallPlates() const { return plates; }
     const hangar::Lamp& getLamp() const { return lamp; }
+    // The hall's own coarse CFD (see hangar::hallAirflowSettings), running while the stand's airflow drives it.
+    const CFD_simulation* getHallAirflow() const { return hallAir.get(); }
 
 private:
     struct Plume {
@@ -193,6 +197,7 @@ private:
     void advanceHangar(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow);
     void buildHangarStatic(const EngineSceneState<float>& state);
     void buildHangar(std::vector<EngineSceneVertex>& mesh, const EngineSceneState<float>& state) const;
+    void resetFuelSupply(const EngineSceneState<float>& state);
     void buildLamp(std::vector<EngineSceneVertex>& mesh, const EngineSceneState<float>& state) const;
     void updateLighting(const EngineSceneState<float>& state);
     std::array<float, 3> cableEngineEnd(const EngineSceneState<float>& state, const std::array<float, 3>& local_m) const;
@@ -227,7 +232,7 @@ private:
     static constexpr float smokeFastFade_m_s = 6;    // at this air speed, smoke fades twice as fast
     static float smokeFadeRate(float speed_m_s) { return 1 + std::max(speed_m_s, 0.0f) / smokeFastFade_m_s; }
     float smokeLife() const { return smokeLife_s * (1 - 0.8f * smokeDiffusion); }
-    static constexpr float exhaustLife_s = 0.8f;
+    static constexpr float exhaustLife_s = 0.35f;
     static constexpr float exhaustJet_m_s = 14;
     static constexpr float exhaustJetDecay_s = 0.035f;
     float propellerDiameter() const { return engineerPropellerDiameter_m > 0 ? engineerPropellerDiameter_m : 2.1f; }
@@ -293,6 +298,12 @@ private:
     std::vector<hangar::WallPlate> plates;
     hangar::Lamp lamp;
     std::vector<Cable> cables;
+    std::optional<FuelSupplyRoutes<float>> fuelRoutes;
+    hangar::Rope fuelHose;
+    LayoutPoint<float> fuelTankCentre_m{}, fuelTankHalf_m{}, fuelTankOutlet_m{};
+    double fuelFlow_m3_s = 0, boostFlow_m3_s = 0;
+    std::unique_ptr<CFD_simulation> hallAir;
+    std::uint64_t hallAirFollows = 0;    // the instance of the stand's airflow whose propeller loads drive it
     std::vector<EngineSceneVertex> hangarStatic;
     Lighting lighting;
     std::size_t shadowCasterStart = 0;

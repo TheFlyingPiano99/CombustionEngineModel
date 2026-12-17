@@ -133,6 +133,7 @@ namespace {
         if (dropped > 0 && status) {
             *status = std::format("{} layout change(s) no longer fit and were dropped", dropped);
         }
+        engine.switchOffElectricalSystems();
         startExhaustRecording(engine, profile, samplePeriod_s);
         return std::move(engine);
     }

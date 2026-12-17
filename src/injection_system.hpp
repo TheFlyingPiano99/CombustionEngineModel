@@ -91,6 +91,9 @@ public:
                 tankFuel_kg -= pumped;
                 floatBowlFuel_kg += pumped;
                 pumpFlowRate_kg_s = T(pumped / deltaTime);
+                const Inventory volume = pumped / parameters.fuelDensity_kg_m3;
+                pumpedVolume_m3 += volume;
+                boostVolume_m3 += volume * boostShare;
             }
         }
         const T airFlow_kg_s = getAirFlowRate_kg_s();
@@ -134,7 +137,14 @@ public:
     bool isFuelPumpEnabled() const { return pumpEnabled; }
     // The pumps' delivery over the rated flow: the engine-driven pump's and an electric boost pump's together
     // (1 when the engine does not model them).
-    void setFuelPumpDelivery(T fraction) { delivery = std::clamp(fraction, T(0), T(1)); }
+    void setFuelPumpDelivery(T fraction) { setFuelPumpDelivery(fraction, T(0)); }
+    void setFuelPumpDelivery(T mechanical, T boost) {
+        mechanical = std::clamp(mechanical, T(0), T(1));
+        boost = std::clamp(boost, T(0), T(1));
+        const T combined = mechanical + boost;
+        delivery = std::min(combined, T(1));
+        boostShare = combined > T(0) ? boost / combined : T(0);
+    }
     T getFuelPumpDelivery() const { return delivery; }
 
     // Adds fuel to the tank up to its capacity; returns the mass actually taken.
@@ -151,6 +161,8 @@ public:
     T getFloatBowlFuel_kg() const { return T(floatBowlFuel_kg); }
     T getTotalFuelConsumed_kg() const { return T(totalFuelConsumed_kg); }
     T getPumpFlowRate_kg_s() const { return pumpFlowRate_kg_s; }
+    double getPumpedVolume_m3() const { return pumpedVolume_m3; }
+    double getBoostVolume_m3() const { return boostVolume_m3; }
     T getFuelFlowRate_kg_s() const { return fuelFlowRate_kg_s; }
     // Air drawn into the intake manifold; negative during reversion.
     T getAirFlowRate_kg_s() const { return throttleConnection->getMassFlowRate_kg_s(); }
@@ -185,10 +197,13 @@ private:
     Inventory tankFuel_kg;
     Inventory floatBowlFuel_kg;
     Inventory totalFuelConsumed_kg = 0;
+    double pumpedVolume_m3 = 0;
+    double boostVolume_m3 = 0;
     T pumpFlowRate_kg_s = T(0);
     T fuelFlowRate_kg_s = T(0);
     T throttle = T(1);
     T mixture = T(1);
     bool pumpEnabled = true;
     T delivery = T(1);
+    T boostShare = T(0);
 };

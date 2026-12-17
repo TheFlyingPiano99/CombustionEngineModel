@@ -311,6 +311,7 @@ namespace engine_editor {
         case PipeRole::oilReturn: return "OIL RETURN";
         case PipeRole::coolantSupply: return "COOLANT SUPPLY";
         case PipeRole::coolantReturn: return "COOLANT RETURN";
+        case PipeRole::fuelSupply: return "FUEL SUPPLY";
         }
         return "PIPE";
     }
@@ -335,6 +336,7 @@ namespace engine_editor {
         case VesselRole::radiator: return "RADIATOR";
         case VesselRole::headerTank: return "HEADER TANK";
         case VesselRole::carburettor: return "CARBURETTOR";
+        case VesselRole::fuelPump: return "ENGINE FUEL PUMP";
         }
         return "VESSEL";
     }

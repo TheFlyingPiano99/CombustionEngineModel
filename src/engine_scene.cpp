@@ -303,10 +303,10 @@ namespace {
         }
     }
 
-    // Short slugs riding along a route at speed_m_s, showing which way and how fast the liquid moves.
-    void flowDashes(Mesh& mesh, const PipeRoute<float>& route, float time, float speed_m_s, Vector4 material) {
-        constexpr float spacing_m = 0.045f;
-        const float shift = std::fmod(time * speed_m_s, spacing_m);
+    // Short slugs riding along a route, showing which way and how fast the liquid moves.
+    void flowDashesAtDistance(Mesh& mesh, const PipeRoute<float>& route, double distance_m, Vector4 material,
+                              float spacing_m = 0.045f) {
+        const float shift = float(std::fmod(distance_m, spacing_m));
         float start = 0;
         for (std::size_t i = 0; i + 1 < route.path_m.size(); ++i) {
             const auto& a = route.path_m[i];
@@ -323,6 +323,21 @@ namespace {
                 tube(mesh, lerpPoint(a, b, t0), lerpPoint(a, b, t1), radius, radius, material);
             }
             start += length;
+        }
+    }
+
+    void flowDashes(Mesh& mesh, const PipeRoute<float>& route, float time, float speed_m_s, Vector4 material) {
+        flowDashesAtDistance(mesh, route, time * speed_m_s, material);
+    }
+
+    constexpr Vector4 fuelGreen{0.12f, 0.41f, 0.20f, 0};
+    constexpr Vector4 fuelHoseRubber{0.10f, 0.13f, 0.105f, 0};
+
+    void fuelLine(Mesh& mesh, const PipeRoute<float>& route, double volume_m3, double rate_m3_s, float spacing_m) {
+        routeTube(mesh, route, 1, fuelGreen);
+        if (rate_m3_s > 1e-10) {
+            const double area_m2 = std::numbers::pi * 0.25 * route.diameter_m * route.diameter_m;
+            flowDashesAtDistance(mesh, route, volume_m3 / area_m2, {0.52f, 1.0f, 0.38f, 0.5f}, spacing_m);
         }
     }
 
@@ -945,7 +960,7 @@ namespace {
         };
         for (std::size_t i = 0; i < layout.pipes.size(); ++i) {
             const auto& route = layout.pipes[i];
-            if (isGasPipe(route.role)) {
+            if (isGasPipe(route.role) || route.role == PipeRole::fuelSupply) {
                 continue;
             }
             const bool oil = route.role == PipeRole::oilFeed || route.role == PipeRole::oilReturn;
@@ -1016,6 +1031,11 @@ namespace {
                      std::max(half.y, half.z), dark);
                 shaftKey(solid, Vector3Add(c, Vector3Scale(axis, 1.05f)), 0.6f * std::max(half.y, half.z), 0.1f * half.x,
                          -state.crankshaftAngle_rad * (vessel.role == VesselRole::oilPump ? 1.0f : 1.5f), steel);
+                break;
+            }
+            case VesselRole::fuelPump: {
+                const Vector3 axis{half.x, 0, 0};
+                tube(solid, Vector3Subtract(c, axis), Vector3Add(c, axis), half.y, half.y, fuelHoseRubber);
                 break;
             }
             default: break;
@@ -1305,8 +1325,18 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         dust.clear();
         smoke.clear();
     }
-    if (!hangarReady || state.model != hangarModel || propellerDiameter_m != hangarDiameter_m) {
+    const bool newHangar = !hangarReady || state.model != hangarModel || propellerDiameter_m != hangarDiameter_m;
+    if (newHangar) {
         resetHangar(state, propellerDiameter_m);
+    }
+    if (newHangar || !sampled || state.layout != previous.layout || state.time_s < previous.time_s) {
+        resetFuelSupply(state);
+    } else if (state.fuelSupply && previous.fuelSupply && state.time_s > previous.time_s) {
+        const double dt = state.time_s - previous.time_s;
+        const double response = -std::expm1(-dt / 0.08);
+        const auto& fuel = *state.fuelSupply;
+        fuelFlow_m3_s += response * ((fuel.pumpedVolume_m3 - previous.fuelSupply->pumpedVolume_m3) / dt - fuelFlow_m3_s);
+        boostFlow_m3_s += response * ((fuel.boostVolume_m3 - previous.fuelSupply->boostVolume_m3) / dt - boostFlow_m3_s);
     }
     if (airflow) {
         airflow->setSwitchableObstaclesEnabled(wing);
@@ -1571,7 +1601,8 @@ namespace {
     // One unbroken streakline as a single smooth translucent tube without caps. Neighbouring segments share their
     // rings, so nothing overlaps or gaps at the joints. Each ring faces along the line's averaged direction, and
     // its frame is carried along the line so it does not twist. Normals point radially and colour varies per
-    // vertex, so the shading and the fade run smoothly from end to end.
+    // vertex, so the shading and the fade run smoothly from end to end. The oldest end narrows to a rounded point
+    // over a few of its radii, so a line dissolves into a wisp instead of ending in an open cut.
     struct SmokeNode {
         Vector3 position;
         float radius;
@@ -1582,6 +1613,16 @@ namespace {
             return;
         }
         constexpr int sides = 8;
+        constexpr float taperRadii = 5;
+        std::vector<float> radii(nodes.size());
+        float fromEnd = 0;
+        for (std::size_t i = nodes.size(); i-- > 0;) {
+            if (i + 1 < nodes.size()) {
+                fromEnd += Vector3Distance(nodes[i].position, nodes[i + 1].position);
+            }
+            const float reach = taperRadii * nodes[i].radius;
+            radii[i] = nodes[i].radius * (reach > 0 ? std::sqrt(std::clamp(fromEnd / reach, 0.0f, 1.0f)) : 1.0f);
+        }
         std::array<Vector3, sides + 1> previousRing{}, previousNormal{};
         Vector3 radial{};
         for (std::size_t i = 0; i < nodes.size(); ++i) {
@@ -1609,7 +1650,7 @@ namespace {
             for (int k = 0; k <= sides; ++k) {
                 const float angle = tau * float(k) / sides;
                 normal[k] = Vector3Add(Vector3Scale(radial, std::cos(angle)), Vector3Scale(tangent, std::sin(angle)));
-                ring[k] = Vector3Add(nodes[i].position, Vector3Scale(normal[k], nodes[i].radius));
+                ring[k] = Vector3Add(nodes[i].position, Vector3Scale(normal[k], radii[i]));
             }
             if (i > 0) {
                 const auto& ma = nodes[i - 1].material;
@@ -1729,6 +1770,22 @@ void EngineScene::buildMesh(const EngineSceneState<float>& state, std::vector<En
     translucent.clear();
     const bool inside = xray || editor;
     serviceParts(mesh, state, time, inside);
+    if (fuelRoutes && state.fuelSupply) {
+        if (inside) {
+            const auto& fuel = *state.fuelSupply;
+            constexpr float spacing_m = 0.055f;
+            fuelLine(mesh, fuelRoutes->mechanical, fuel.pumpedVolume_m3 - fuel.boostVolume_m3,
+                     fuelFlow_m3_s - boostFlow_m3_s, spacing_m);
+            if (fuelRoutes->boost) {
+                fuelLine(mesh, *fuelRoutes->boost, fuel.boostVolume_m3, boostFlow_m3_s, spacing_m);
+            }
+            fuelLine(mesh, fuelRoutes->delivery, fuel.pumpedVolume_m3, fuelFlow_m3_s, spacing_m);
+        } else {
+            const auto& feed = fuelRoutes->mechanical;
+            const float radius = 0.65f * feed.diameter_m * unitsPerMeter;
+            tube(mesh, at(feed.path_m[0]), at(feed.path_m[1]), radius, radius, steel);
+        }
+    }
     electricParts(mesh, state, time, inside);
     if (inside) {
         Parts movers(moving, parts);
@@ -2035,10 +2092,13 @@ void EngineScene::buildSmoke() {
     const float life_s = smokeLife();
     const float spread = 1 + 1.6f * smokeDiffusion;
     const float density = 1 - 0.55f * smokeDiffusion;
-    const auto radius = [&](float age_s, float speed_m_s) {
+    // Smoke about to vanish has diffused into the air: the line narrows as well as fading.
+    const auto radius = [&](float age_s, float speed_m_s, float fade_s) {
         constexpr float calm_m_s = 4;
         const float stretch = std::sqrt(calm_m_s / (calm_m_s + std::max(speed_m_s, 0.0f)));
-        return 0.09f * smokeCell_m * spread * (1 + 0.45f * age_s) * stretch * unitsPerMeter;
+        const float left = std::clamp(1 - fade_s / life_s, 0.0f, 1.0f);
+        return 0.09f * smokeCell_m * spread * (1 + 0.45f * age_s) * stretch * std::sqrt(std::min(left / 0.3f, 1.0f))
+               * unitsPerMeter;
     };
     const auto material = [&](float fade_s) {
         const float left = std::max(1 - fade_s / life_s, 0.0f);
@@ -2047,7 +2107,7 @@ void EngineScene::buildSmoke() {
     std::vector<SmokeNode> run;
     for (const auto& line : smoke) {
         const float nozzleSpeed = line.puffs.empty() ? 0 : line.puffs.front().speed_m_s;
-        run.assign(1, {meters(line.nozzle_m[0], line.nozzle_m[1], line.nozzle_m[2]), radius(0, nozzleSpeed),
+        run.assign(1, {meters(line.nozzle_m[0], line.nozzle_m[1], line.nozzle_m[2]), radius(0, nozzleSpeed, 0),
                        material(0)});
         std::array<float, 3> from = line.nozzle_m;
         bool joined = true;
@@ -2067,7 +2127,7 @@ void EngineScene::buildSmoke() {
             const float after = i + 1 < line.puffs.size() ? line.puffs[i + 1].speed_m_s : puff.speed_m_s;
             const float speed = 0.25f * before + 0.5f * puff.speed_m_s + 0.25f * after;
             run.push_back({meters(puff.position_m[0], puff.position_m[1], puff.position_m[2]),
-                           radius(puff.age_s, speed), material(puff.fade_s)});
+                           radius(puff.age_s, speed, puff.fade_s), material(puff.fade_s)});
             from = puff.position_m;
             joined = puff.joinedToOlder;
         }
@@ -2159,8 +2219,10 @@ void EngineScene::buildExhaust() {
     const float breakLength = 24 * smokeCell_m;
     std::vector<SmokeNode> run;
     for (const auto& line : exhaustLines) {
-        const auto radius = [&](float age_s) {
-            return std::min(line.radius_m * (0.8f + 9 * age_s), 0.12f) * unitsPerMeter;
+        const auto radius = [&](float age_s, float fade_s) {
+            const float left = std::clamp(1 - fade_s / exhaustLife_s, 0.0f, 1.0f);
+            return std::min(line.radius_m * (0.8f + 9 * age_s), 0.12f) * std::sqrt(std::min(left / 0.4f, 1.0f))
+                   * unitsPerMeter;
         };
         const auto material = [&](const SmokePuff& puff) {
             const float left = std::max(1 - puff.fade_s / exhaustLife_s, 0.0f);
@@ -2171,7 +2233,7 @@ void EngineScene::buildExhaust() {
         std::array<float, 3> from = line.nozzle_m;
         bool joined = !line.puffs.empty() && line.puffs.front().age_s < 0.1f;
         if (joined) {
-            run.push_back({meters(from[0], from[1], from[2]), radius(0), material(line.puffs.front())});
+            run.push_back({meters(from[0], from[1], from[2]), radius(0, 0), material(line.puffs.front())});
         }
         for (const auto& puff : line.puffs) {
             const float gap = std::hypot(puff.position_m[0] - from[0], puff.position_m[1] - from[1],
@@ -2180,7 +2242,7 @@ void EngineScene::buildExhaust() {
                 smokeTube(vertices, run);
                 run.clear();
             }
-            run.push_back({meters(puff.position_m[0], puff.position_m[1], puff.position_m[2]), radius(puff.age_s),
+            run.push_back({meters(puff.position_m[0], puff.position_m[1], puff.position_m[2]), radius(puff.age_s, puff.fade_s),
                            material(puff)});
             from = puff.position_m;
             joined = puff.joinedToOlder;
@@ -2378,6 +2440,13 @@ Vector3 EngineScene::getEngineerFocus() const {
         return toScene(modelToWorld(*engineer, chest));
     }
     return engineer ? toScene(engineer->toWorld({0, 0, 1.1f})) : Vector3{};
+}
+
+std::optional<Vector3> EngineScene::getFlowObstacleFocus() const {
+    if (!wing || !engineer) {
+        return std::nullopt;
+    }
+    return toScene(test_stand::flowObstacle(engineerModel, propellerDiameter(), flowObstaclePose).centre_m);
 }
 
 void EngineScene::resetEngineer(EngineSceneModel model, float propellerDiameter_m) {
@@ -2825,6 +2894,8 @@ void EngineScene::resetHangar(const EngineSceneState<float>& state, float propel
     hangarDiameter_m = propellerDiameter_m;
     hall = hangar::hall(state.model, propellerDiameter_m);
     plates = hangar::wallPlates(hall);
+    hallAir.reset();
+    hallAirFollows = 0;
     const auto stand = test_stand::layout(state.model);
     const float r = 0.5f * propellerDiameter_m;
     // The lamp hangs from the crane runway, ahead of the propeller and off to its side, above the engine.
@@ -2873,30 +2944,65 @@ void EngineScene::resetHangar(const EngineSceneState<float>& state, float propel
     buildHangarStatic(state);
 }
 
+void EngineScene::resetFuelSupply(const EngineSceneState<float>& state) {
+    fuelFlow_m3_s = boostFlow_m3_s = 0;
+    fuelRoutes = state.layout && state.fuelSupply ? fuelSupplyRoutes(*state.layout) : std::nullopt;
+    if (!fuelRoutes) {
+        return;
+    }
+    const auto stand = test_stand::layout(state.model);
+    const float size = std::cbrt(state.fuelSupply->tankCapacity_m3);
+    fuelTankHalf_m = {0.8f * size, 0.5f * size, 0.3125f * size};
+    fuelTankCentre_m = {0, -stand.deckHalfWidth_m - fuelTankHalf_m[1] - 0.38f,
+                        hall.floor_m + fuelTankHalf_m[2] + 0.10f};
+    fuelTankOutlet_m = fuelTankCentre_m;
+    fuelTankOutlet_m[1] += fuelTankHalf_m[1];
+    fuelTankOutlet_m[2] -= 0.55f * fuelTankHalf_m[2];
+    const auto ground = [&](float x, float y) {
+        return hangar::groundHeight_m(state.model, hangarDiameter_m, x, y);
+    };
+    const auto engineEnd = cableEngineEnd(state, fuelRoutes->mechanical.path_m.front());
+    const float drop = std::abs(engineEnd[2] - hall.floor_m) + fuelTankOutlet_m[2] - hall.floor_m;
+    const float reach = std::hypot(engineEnd[0] - fuelTankOutlet_m[0], engineEnd[1] - fuelTankOutlet_m[1]);
+    const float radius = 0.5f * fuelRoutes->mechanical.diameter_m;
+    fuelHose.reset(engineEnd, fuelTankOutlet_m, 1.08f * (drop + reach), ground, radius);
+}
+
 void EngineScene::advanceHangar(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow) {
     dt = std::min(dt, 0.1f);
     if (!(dt > 0)) {
         return;
     }
-    const auto field = airflow ? airflow->getField() : nullptr;
-    const AirflowField* air = field && !field->empty() ? field.get() : nullptr;
-    const auto stand = test_stand::layout(state.model);
-    const float r = 0.5f * hangarDiameter_m;
-    const float slipstream = air ? hangar::slipstreamPressure_Pa(*air, stand.propellerHubX_m, r) : 0.0f;
-    for (auto& plate : plates) {
-        plate.nextGust(dt);
-        plate.step(dt, hangar::plateLoad_Pa(plate, air, slipstream, stand.propellerHubX_m, r));
+    // The hall's coarse solver follows the stand's: the same propeller's loads drive both.
+    if (!airflow) {
+        hallAir.reset();
+        hallAirFollows = 0;
+    } else if (!hallAir || hallAirFollows != airflow->getInstanceId()) {
+        hallAir.reset();
+        hallAir = std::make_unique<CFD_simulation>(hangar::hallAirflowSettings(hall), airflow->getCoupling());
+        hallAir->start();
+        hallAirFollows = airflow->getInstanceId();
     }
-    lamp.step(dt, air ? air->sampleVelocity(lamp.getBulb_m()) : hangar::Vec3{});
+    const auto field = airflow ? airflow->getField() : nullptr;
+    const auto hallField = hallAir ? hallAir->getField() : nullptr;
+    const hangar::AirSampler sampler{field && !field->empty() ? field.get() : nullptr,
+                                     hallField && !hallField->empty() ? hallField.get() : nullptr};
+    for (auto& plate : plates) {
+        plate.step(dt, sampler.hall ? hangar::plateAir(plate, *sampler.hall) : hangar::WallPlate::Air{});
+    }
+    std::function<hangar::Vec3(hangar::Vec3)> wind;
+    if (sampler.stand || sampler.hall) {
+        wind = [&sampler](hangar::Vec3 p) { return sampler.velocity(p); };
+    }
+    lamp.step(dt, wind);
     const auto ground = [model = state.model, diameter = hangarDiameter_m](float x, float y) {
         return hangar::groundHeight_m(model, diameter, x, y);
     };
-    std::function<hangar::Vec3(hangar::Vec3)> wind;
-    if (air) {
-        wind = [air](hangar::Vec3 p) { return air->sampleVelocity(p); };
-    }
     for (auto& cable : cables) {
         cable.rope.step(dt, cableEngineEnd(state, cable.anchor_m), cable.far_m, ground, wind);
+    }
+    if (fuelRoutes) {
+        fuelHose.step(dt, cableEngineEnd(state, fuelRoutes->mechanical.path_m.front()), fuelTankOutlet_m, ground, wind);
     }
 }
 
@@ -2930,6 +3036,41 @@ void EngineScene::buildHangar(std::vector<EngineSceneVertex>& mesh, const Engine
     const Vector3 engineUp = Vector3Transform({0, 0, 1}, rotation);
     for (const auto& cable : cables) {
         twistedCable(mesh, cable.rope.getNodes(), cable.rope.getRadius_m(), engineUp, cable.strandA, cable.strandB);
+    }
+    if (fuelRoutes && state.fuelSupply) {
+        const auto half = toScene(fuelTankHalf_m);
+        const auto centre = toScene(fuelTankCentre_m);
+        const bool inside = xray || editor;
+        const Vector4 paint = inside ? fuelGreen : Vector4{0.30f, 0.37f, 0.24f, 0};
+        box(mesh, centre, half, paint);
+        for (const float side : {-0.65f, 0.65f}) {
+            const float floor = hall.floor_m * unitsPerMeter;
+            const float legHeight = 0.05f * unitsPerMeter;
+            box(mesh, {centre.x + side * half.x, centre.y, floor + legHeight},
+                {0.16f * half.x, 0.92f * half.y, legHeight}, fuelHoseRubber);
+        }
+        const auto cap = Vector3Add(centre, {-0.55f * half.x, 0, half.z});
+        tube(mesh, cap, Vector3Add(cap, {0, 0, 0.17f * half.z}), 0.24f * half.y, 0.22f * half.y, steel);
+        const auto outlet = toScene(fuelTankOutlet_m);
+        const float radius = fuelHose.getRadius_m() * unitsPerMeter;
+        tube(mesh, Vector3Add(outlet, {0, -radius, 0}), Vector3Add(outlet, {0, radius, 0}),
+             1.6f * radius, 1.4f * radius, steel);
+        const auto& nodes = fuelHose.getNodes();
+        const PipeRoute<float> hose{PipeRole::fuelSupply, std::nullopt, {nodes.rbegin(), nodes.rend()},
+                                    2 * fuelHose.getRadius_m()};
+        if (inside) {
+            const auto fuel = *state.fuelSupply;
+            fuelLine(mesh, hose, fuel.pumpedVolume_m3, fuelFlow_m3_s, 0.16f);
+            const Vector3 gauge{centre.x + 0.62f * half.x, centre.y - 1.02f * half.y, centre.z};
+            box(mesh, gauge, {0.045f * half.x, 0.025f * half.y, 0.81f * half.z}, fuelHoseRubber);
+            const float level = 0.78f * half.z * fuel.tankFill;
+            if (level > 0) {
+                box(mesh, {gauge.x, gauge.y - 0.02f * half.y, gauge.z - 0.78f * half.z + level},
+                    {0.032f * half.x, 0.015f * half.y, level}, {0.52f, 1.0f, 0.38f, 0.5f});
+            }
+        } else {
+            routeTube(mesh, hose, 1, fuelHoseRubber);
+        }
     }
 }
 

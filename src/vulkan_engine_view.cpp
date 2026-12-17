@@ -224,7 +224,9 @@ struct VulkanEngineView::Impl {
     float zoom = 13.0f;
     float standZoom = 13.0f;     // the default distance for the current engine's stand
     EngineSceneModel viewModel = EngineSceneModel::v8;
-    bool focusEngineer = false;
+    // What the camera orbits; F steps to the next one that is in the scene.
+    enum class Anchor { engine, engineer, obstacle };
+    Anchor anchor = Anchor::engine;
     Vector3 target{0.3f, 0, -1.2f};
     std::filesystem::path pendingAvatar;  // dropped onto the window, loaded before the next frame
     std::string avatarError;
@@ -245,7 +247,8 @@ struct VulkanEngineView::Impl {
             auto& view = *static_cast<Impl*>(glfwGetWindowUserPointer(handle));
             view.zoom = std::clamp(view.zoom * std::exp(float(-0.09 * delta)), 2.5f, 2.3f * std::max(13.0f, view.standZoom));
         });
-        // F swaps the orbit between the engine and the engineer (the target glides over); K puts the cloth
+        // F moves the orbit on to the next of the engine, the engineer and the flow obstacle that is in the scene
+        // (the target glides over); K puts the cloth
         // skirt on the avatar or takes it off; W puts the flow obstacle into the airflow or takes it out, L
         // switches the smoke lines and X the X-ray view of the engine's insides. The dashboard's dialogs set the
         // camera's shutter and the rest.
@@ -253,8 +256,7 @@ struct VulkanEngineView::Impl {
             if (action != GLFW_PRESS) return;
             auto& view = *static_cast<Impl*>(glfwGetWindowUserPointer(handle));
             if (key == GLFW_KEY_F) {
-                view.focusEngineer = !view.focusEngineer;
-                view.zoom = view.focusEngineer ? 6.0f : view.standZoom;
+                view.setAnchor(view.nextAnchor(view.anchor));
             } else if (key == GLFW_KEY_W) {
                 view.scene.setWing(!view.scene.getWing());
                 view.updateTitle();
@@ -367,8 +369,44 @@ struct VulkanEngineView::Impl {
         }
     }
 
+    bool anchorAvailable(Anchor candidate) const {
+        switch (candidate) {
+        case Anchor::engineer: return scene.getEngineerEnabled();
+        case Anchor::obstacle: return scene.getFlowObstacleFocus().has_value();
+        case Anchor::engine:
+        default: return true;
+        }
+    }
+
+    // The anchor after from in the cycle that is in the scene; the engine always is.
+    Anchor nextAnchor(Anchor from) const {
+        constexpr std::array cycle{Anchor::engine, Anchor::engineer, Anchor::obstacle};
+        const auto at = std::size_t(std::find(cycle.begin(), cycle.end(), from) - cycle.begin());
+        for (std::size_t step = 1; step <= cycle.size(); ++step) {
+            const Anchor candidate = cycle[(at + step) % cycle.size()];
+            if (anchorAvailable(candidate)) {
+                return candidate;
+            }
+        }
+        return Anchor::engine;
+    }
+
+    float anchorZoom(Anchor which) const {
+        switch (which) {
+        case Anchor::engineer: return 6.0f;
+        case Anchor::obstacle: return 0.7f * standZoom;
+        case Anchor::engine:
+        default: return standZoom;
+        }
+    }
+
+    void setAnchor(Anchor next) {
+        anchor = next;
+        zoom = anchorZoom(anchor);
+    }
+
     void updateTitle() {
-        std::string title = "Vulkan Engine View - drag to orbit, scroll to zoom, F: engine/engineer, W: flow obstacle "
+        std::string title = "Vulkan Engine View - drag to orbit, scroll to zoom, F: camera on engine/engineer/obstacle, W: flow obstacle "
                             + std::string(scene.getWing() ? "off" : "on") + ", L: smoke lines "
                             + std::string(scene.getSmokeLines() ? "off" : "on") + ", X: X-ray "
                             + std::string(scene.getXRay() ? "off" : "on") + ", drop a .vrm file to change the engineer";
@@ -1083,9 +1121,16 @@ struct VulkanEngineView::Impl {
         previousMouseX = x;
         previousMouseY = y;
         const auto standTarget = test_stand::layout(viewModel).cameraTarget_m;
-        const Vector3 goal = focusEngineer ? scene.getEngineerFocus()
-                                           : Vector3Scale({standTarget[0], standTarget[1], standTarget[2]},
-                                                          test_stand::unitsPerMeter);
+        if (!anchorAvailable(anchor)) {
+            // What the camera looked at has left the scene: on to the next thing that is there.
+            setAnchor(nextAnchor(anchor));
+        }
+        Vector3 goal = Vector3Scale({standTarget[0], standTarget[1], standTarget[2]}, test_stand::unitsPerMeter);
+        if (anchor == Anchor::engineer) {
+            goal = scene.getEngineerFocus();
+        } else if (anchor == Anchor::obstacle) {
+            goal = scene.getFlowObstacleFocus().value_or(goal);
+        }
         target = Vector3Lerp(target, goal, 0.15f);
         const double aspect = double(frame->extent.width) / frame->extent.height;
         const float distance = zoom / float(std::min(1.0, aspect));
@@ -1192,7 +1237,7 @@ struct VulkanEngineView::Impl {
             viewModel = state.model;
             const auto stand = test_stand::layout(viewModel);
             standZoom = stand.cameraDistance_m * test_stand::unitsPerMeter;
-            zoom = focusEngineer ? 6.0f : standZoom;
+            zoom = anchorZoom(anchor);
         }
         const auto& vertices = scene.build(state, airflow);
         const auto propellerStart = uint32_t(scene.getPropellerVertexStart());

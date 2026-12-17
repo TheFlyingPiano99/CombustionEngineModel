@@ -52,6 +52,13 @@ struct EngineSceneState {
         bool generatorOnline = false;
     };
 
+    struct FuelSupply {
+        T tankCapacity_m3{};
+        T tankFill{};
+        double pumpedVolume_m3{};
+        double boostVolume_m3{};
+    };
+
     struct Starter {
         T flywheelAngle_rad{};
         T flywheelSpeed_rad_s{};
@@ -93,6 +100,7 @@ struct EngineSceneState {
     std::vector<T> valveLift_m;             // per layout valve, the physics' lift (EngineLayout::valves)
     std::optional<Lubrication> lubrication;
     std::optional<Coolant> coolant;
+    std::optional<FuelSupply> fuelSupply;
     std::optional<Starter> starter;
     std::optional<Supercharger> supercharger;
     std::optional<Electrics> electrics;
