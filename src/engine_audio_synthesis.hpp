@@ -26,8 +26,13 @@ public:
     AudioOutput& operator=(const AudioOutput&) = delete;
 
     bool isOpen() const;
-    // Queues the samples; blocks while the device already holds about bufferLatency_s of audio.
+    // Queues the samples; blocks while the device already holds about bufferLatency_s of audio. Playback waits
+    // until getTargetQueuedSamples are queued, and again after the device ran dry, so it does not stutter.
     void write(const std::int16_t* samples, std::size_t count);
+
+    // Samples queued but not yet played, and the level the queue is primed to (a jitter buffer around 60 % full).
+    std::size_t getQueuedSamples() const;
+    std::size_t getTargetQueuedSamples() const;
 
 private:
     struct Implementation;
@@ -50,7 +55,9 @@ private:
     exceeds limiterCeiling_dBFS, whatever the engine does, before the volume (at most 1) scales it down.
 
     Audio is timed in simulated time: playback blocks while the device queue is full, which keeps a
-    faster-than-real-time simulation in sync with the sound. A slower simulation leaves gaps in the audio.
+    faster-than-real-time simulation in sync with the sound. The device queue is a jitter buffer; the playback
+    speed is nudged by at most maximumRateCorrection to keep it at its target level, which absorbs the drift
+    between the simulation clock and the sound card clock. A simulation that falls further behind leaves gaps.
     When no audio device can be opened the samples are synthesized but discarded, so the simulation still runs.
 */
 class EngineAudioSynthesis {
@@ -101,8 +108,6 @@ public:
             || !(settings.limiterLookahead_s <= 0.1f)) {
             throw std::invalid_argument("Invalid audio synthesis settings");
         }
-        blockSize = std::max<std::size_t>(
-            64, static_cast<std::size_t>(settings.sampleRate_Hz * settings.bufferLatency_s / 4));
         volumeRampPerSample = 1.0 - std::exp(-1.0 / (volumeRampTime_s * settings.sampleRate_Hz));
         configureDynamics();
         if (settings.enableAtmosphere) {
@@ -111,19 +116,8 @@ public:
         if (settings.enablePropeller) {
             propeller.emplace(settings.propeller, double(settings.sampleRate_Hz));
         }
-        pendingBlock.reserve(blockSize);
-        if (settings.enablePlayback) {
-            output = std::make_unique<AudioOutput>(settings.sampleRate_Hz, settings.bufferLatency_s);
-            if (!output->isOpen()) {
-                output.reset();
-            }
-        }
-    }
-
-    ~EngineAudioSynthesis() {
-        if (output && !pendingBlock.empty()) {
-            output->write(pendingBlock.data(), pendingBlock.size());
-        }
+        requestedBufferLatency_s.store(settings.bufferLatency_s, std::memory_order_relaxed);
+        openOutput();
     }
 
     EngineAudioSynthesis(const EngineAudioSynthesis&) = delete;
@@ -131,15 +125,27 @@ public:
 
     // Converts one chunk of exhaust pressure samples (kPa, sampled every deltat seconds) to sound and plays it.
     void synthesizeAudio(const std::vector<float>& exhaustPressureBuffer, double deltat) {
-        for (float sample : synthesizeSamples(exhaustPressureBuffer, deltat)) {
-            pendingBlock.push_back(toPcm(sample));
-            if (pendingBlock.size() == blockSize) {
-                if (output) {
-                    output->write(pendingBlock.data(), pendingBlock.size());
-                }
-                pendingBlock.clear();
-            }
+        const double requestedLatency_s = requestedBufferLatency_s.load(std::memory_order_relaxed);
+        if (requestedLatency_s != settings.bufferLatency_s) {
+            changeBufferLatency(requestedLatency_s);
         }
+        const auto& samples = synthesizeSamples(exhaustPressureBuffer, deltat);
+        if (!output || samples.empty()) {
+            return;
+        }
+        // Linear interpolation at a step of (almost) one sample: the stream is read slightly faster while the
+        // queue is above its target and slightly slower below it.
+        const double step = playbackStep(samples.size());
+        pcmChunk.clear();
+        for (float sample : samples) {
+            while (resamplePosition < 1.0) {
+                pcmChunk.push_back(toPcm(resamplePrevious + (sample - resamplePrevious) * float(resamplePosition)));
+                resamplePosition += step;
+            }
+            resamplePosition -= 1.0;
+            resamplePrevious = sample;
+        }
+        output->write(pcmChunk.data(), pcmChunk.size());
     }
 
     // Signal processing only: returns the output-rate samples (in [-1, 1]) produced by this chunk without playing them.
@@ -211,6 +217,25 @@ public:
     float getVolume() const { return volume.load(std::memory_order_relaxed); }
 
     /*
+        Audio queued on the device ahead of the playback position (s). A longer buffer rides out hiccups of the
+        simulation and of the operating system without stuttering, at the cost of the sound lagging the controls.
+        May be called from any thread; the synthesizing thread reopens the device with the new buffer before its
+        next chunk (a short gap while the old queue plays out and the new one is primed).
+    */
+    void setBufferLatency(double latency_s) {
+        if (!(std::isfinite(latency_s) && latency_s >= minimumBufferLatency_s && latency_s <= maximumBufferLatency_s)) {
+            throw std::invalid_argument("The audio buffer latency must be between 10 ms and 2 s");
+        }
+        requestedBufferLatency_s.store(latency_s, std::memory_order_relaxed);
+    }
+
+    double getBufferLatency_s() const { return requestedBufferLatency_s.load(std::memory_order_relaxed); }
+
+    static constexpr double minimumBufferLatency_s = 0.01;
+    static constexpr double maximumBufferLatency_s = 2.0;
+    static constexpr double maximumRateCorrection = 0.01;   // playback speed deviation, about 17 cents at most
+
+    /*
         Propeller speed (rpm) and the shaft power it absorbs (W), which drive the propeller sound. May be called from
         any thread; the next synthesized chunk picks them up and the sound glides to them.
     */
@@ -236,6 +261,35 @@ public:
     const Settings& getSettings() const { return settings; }
 
 private:
+    // Input samples per output sample for the next chunk, from the smoothed relative error of the queue level.
+    double playbackStep(std::size_t chunkSamples) {
+        constexpr double gain = 0.02;            // speed change per relative queue error
+        constexpr double smoothingTime_s = 0.5;  // the queue level saw-tooths with every device block
+        const double target = double(output->getTargetQueuedSamples());
+        const double error = (double(output->getQueuedSamples()) - target) / target;
+        queueError += (error - queueError)
+                      * (1.0 - std::exp(-double(chunkSamples) / (smoothingTime_s * settings.sampleRate_Hz)));
+        return 1.0 + std::clamp(gain * queueError, -maximumRateCorrection, maximumRateCorrection);
+    }
+
+    void openOutput() {
+        if (!settings.enablePlayback) {
+            return;
+        }
+        output = std::make_unique<AudioOutput>(settings.sampleRate_Hz, settings.bufferLatency_s);
+        if (!output->isOpen()) {
+            output.reset();
+        }
+    }
+
+    // Plays out the queue and reopens the device with the new buffer.
+    void changeBufferLatency(double latency_s) {
+        output.reset();
+        settings.bufferLatency_s = latency_s;
+        queueError = 0;
+        openOutput();
+    }
+
     void configureDynamics() {
         const double rate = settings.sampleRate_Hz;
         compressorAttack = 1 - std::exp(-1 / (settings.compressorAttack_s * rate));
@@ -364,9 +418,12 @@ private:
     }
 
     Settings settings;
+    std::atomic<double> requestedBufferLatency_s{0.1};
     std::unique_ptr<AudioOutput> output;
-    std::size_t blockSize = 0;
-    std::vector<std::int16_t> pendingBlock;
+    std::vector<std::int16_t> pcmChunk;
+    double resamplePosition = 0;   // of the next output sample after resamplePrevious, in input samples
+    float resamplePrevious = 0;
+    double queueError = 0;
     std::vector<float> synthesized;
 
     double inputInterval_s = 0;

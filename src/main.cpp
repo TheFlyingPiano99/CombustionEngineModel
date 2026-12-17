@@ -27,6 +27,11 @@
 
 namespace {
     constexpr double audioSamplePeriod_s = 1e-5;
+    // The work thread steps 10 us, stretched up to 30 us when the machine cannot keep up in real time
+    // (the V12 on a busy CPU); a simulation slower than real time would starve the exhaust sound.
+    constexpr float workTimeStep_s = 1e-5f;
+    constexpr float workCatchUp_s = 0.02f;
+    constexpr float workStepStretch = 3.0f;
     constexpr std::size_t oscilloscopeSamples = 5000;      // 50 ms of exhaust pressure
     constexpr double flowAveragingTime_s = 0.25;
     constexpr float displaySmoothingTime_s = 0.3f;         // damping of the pulsating pressure/temperature readouts
@@ -123,6 +128,10 @@ namespace {
 
         // Thread-safe; takes effect smoothly while the pump is playing.
         void setVolume(float amplitude) { audio.setVolume(amplitude); }
+
+        // Thread-safe; the audio thread reopens the device with the new buffer before its next chunk.
+        void setBufferLatency(double latency_s) { audio.setBufferLatency(latency_s); }
+        double getBufferLatency_s() const { return audio.getBufferLatency_s(); }
 
         void setTipVortexSoundEnabled(bool enabled) { audio.setTipVortexSoundEnabled(enabled); }
         bool isTipVortexSoundEnabled() const { return audio.isTipVortexSoundEnabled(); }
@@ -263,6 +272,15 @@ namespace {
         }
         if (input.togglePropwashSound) {
             audio.setPropwashSoundEnabled(!audio.isPropwashSoundEnabled());
+        }
+        // The audio buffer steps through preset sizes; a longer one rides out playback stutter but lags more.
+        if (input.audioBufferChange != 0) {
+            constexpr std::array bufferSizes_s{0.02, 0.03, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.5, 0.75, 1.0};
+            const auto current = std::lower_bound(bufferSizes_s.begin(), bufferSizes_s.end(),
+                                                  audio.getBufferLatency_s() - 1e-9);
+            const auto index = std::clamp<std::ptrdiff_t>(current - bufferSizes_s.begin() + input.audioBufferChange,
+                                                          0, std::ptrdiff_t(bufferSizes_s.size()) - 1);
+            audio.setBufferLatency(bufferSizes_s[std::size_t(index)]);
         }
     }
 }
@@ -423,7 +441,7 @@ int main(int argc, char** argv) {
 #endif
 
         // The engine is fully assembled: from here on it runs in real time on its own work thread.
-        engine.startWorkThread();
+        engine.startWorkThread(workTimeStep_s, workCatchUp_s, workStepStretch);
         audio.start(engine, profile->exhaustPipes);
         bool paused = false;
         bool failed = false;
@@ -466,7 +484,7 @@ int main(int argc, char** argv) {
                     engine = createEngine(*profile, *airflow);
                     status = "Engine reset";
                 }
-                engine.startWorkThread();
+                engine.startWorkThread(workTimeStep_s, workCatchUp_s, workStepStretch);
                 audio.start(engine, profile->exhaustPipes);
                 paused = failed = starterEngaged = false;
                 flowStartTime_s = flowStartMass_kg = flowStartFuel_kg = 0;
@@ -493,7 +511,7 @@ int main(int argc, char** argv) {
 #endif
             if (input.togglePause && !failed) {
                 if (paused) {
-                    engine.startWorkThread();
+                    engine.startWorkThread(workTimeStep_s, workCatchUp_s, workStepStretch);
                 } else {
                     status = stopEngine(engine);
                     failed = !status.empty();
@@ -574,6 +592,7 @@ int main(int argc, char** argv) {
             data.tipVortexSound = audio.isTipVortexSoundEnabled();
             data.propwashSound = audio.isPropwashSoundEnabled();
             data.audioAvailable = audio.isPlaybackAvailable();
+            data.audioBuffer_ms = float(audio.getBufferLatency_s() * 1000);
             data.starterEngaged = starterEngaged;
             data.clutchEngaged = engine.isClutchEngaged();
             data.gearRatio = engine.getTransmissionGearRatio();

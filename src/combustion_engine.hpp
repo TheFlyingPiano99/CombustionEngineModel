@@ -374,12 +374,18 @@ public:
         slow debug build, the OS pausing the thread) at most maxCatchUp_s of real time is simulated per
         iteration; the rest is skipped and counted in getSkippedRealTime_s(), so the engine slows down instead
         of the backlog growing without bound.
+        With maxStepStretch > 1 the step adapts to the machine: when one step costs more than about 75 % of the
+        real time it simulates (a heavy engine, other threads competing for the CPU), the step limit grows up to
+        maxStepStretch * maxTimeStep_s, so the simulation keeps up with real time (and the exhaust sound does
+        not run dry) at slightly lower accuracy; it shrinks back once the steps become cheap again.
         Assemble the engine completely first: the assembly methods are rejected while the thread runs.
     */
-    void startWorkThread(T maxTimeStep_s = T(1e-5), T maxCatchUp_s = T(0.02)) {
-        if (!std::isfinite(maxTimeStep_s) || maxTimeStep_s <= T(0)
-            || !std::isfinite(maxCatchUp_s) || maxCatchUp_s < maxTimeStep_s) {
-            throw std::invalid_argument("Work thread needs a positive time step and a catch-up limit at least as long");
+    void startWorkThread(T maxTimeStep_s = T(1e-5), T maxCatchUp_s = T(0.02), T maxStepStretch = T(1)) {
+        if (!std::isfinite(maxTimeStep_s) || maxTimeStep_s <= T(0) || !std::isfinite(maxStepStretch)
+            || maxStepStretch < T(1) || !std::isfinite(maxCatchUp_s)
+            || maxCatchUp_s < maxTimeStep_s * maxStepStretch) {
+            throw std::invalid_argument("Work thread needs a positive time step, a stretch of at least 1 and a "
+                                        "catch-up limit at least as long as the longest step");
         }
         std::scoped_lock lifecycle(control.lifecycleMutex);
         if (control.thread.joinable()) {
@@ -392,6 +398,8 @@ public:
             }
             maxWorkTimeStep_s = maxTimeStep_s;
             maxWorkCatchUp_s = maxCatchUp_s;
+            maxWorkStepStretch = maxStepStretch;
+            workTimeStepLimit_s = double(maxTimeStep_s);
             control.error = nullptr;
             control.stopRequested = false;
             control.running = true;
@@ -430,6 +438,12 @@ public:
     double getSimulatedTime_s() const {
         const auto lock = lockState();
         return simulatedTime_s;
+    }
+
+    // Current step limit of the work thread (s); above maxTimeStep_s while the adaptive step is stretched.
+    double getWorkTimeStepLimit_s() const {
+        const auto lock = lockState();
+        return workTimeStepLimit_s;
     }
 
     // Real time the work thread could not keep up with and skipped.
@@ -1088,6 +1102,13 @@ public:
     void workThreadLoop() {
         using Clock = std::chrono::steady_clock;
         auto previous = Clock::now();
+        // Adaptive step: wall time per step, averaged over about adaptationSteps steps.
+        constexpr double targetLoad = 0.75;
+        constexpr std::size_t adaptationSteps = 2000;
+        const double baseStep_s = double(maxWorkTimeStep_s);
+        double stepLimit_s = baseStep_s;
+        double measuredWall_s = 0;
+        std::size_t measuredSteps = 0;
         try {
             while (!control.stopRequested) {
                 const auto now = Clock::now();
@@ -1102,15 +1123,34 @@ public:
                     skippedRealTime_s += elapsed_s - double(maxWorkCatchUp_s);
                     elapsed_s = double(maxWorkCatchUp_s);
                 }
-                const auto substeps = static_cast<std::size_t>(std::ceil(elapsed_s / double(maxWorkTimeStep_s)));
+                const auto substeps = static_cast<std::size_t>(std::ceil(elapsed_s / stepLimit_s));
                 const T timeStep_s = T(elapsed_s / double(substeps));
+                const auto batchStart = Clock::now();
+                std::size_t stepsTaken = 0;
                 for (std::size_t substep = 0; substep < substeps && !control.stopRequested; ++substep) {
                     {
                         std::scoped_lock lock(control.stateMutex);
                         evolveStateUnlocked(timeStep_s);
                     }
+                    ++stepsTaken;
                     while (control.waitingCallers > 0 && !control.stopRequested) {
                         std::this_thread::yield();
+                    }
+                }
+                if (maxWorkStepStretch > T(1)) {
+                    // The waits for other threads count too: they take real time from the simulation as well.
+                    measuredWall_s += std::chrono::duration<double>(Clock::now() - batchStart).count();
+                    measuredSteps += stepsTaken;
+                    if (measuredSteps >= adaptationSteps) {
+                        const double stepCost_s = measuredWall_s / double(measuredSteps);
+                        stepLimit_s = std::clamp(stepCost_s / targetLoad, baseStep_s,
+                                                 baseStep_s * double(maxWorkStepStretch));
+                        {
+                            const auto lock = lockState();
+                            workTimeStepLimit_s = stepLimit_s;
+                        }
+                        measuredWall_s = 0;
+                        measuredSteps = 0;
                     }
                 }
             }
@@ -1253,6 +1293,8 @@ public:
     double skippedRealTime_s = 0;
     T maxWorkTimeStep_s = T(1e-5);
     T maxWorkCatchUp_s = T(0.02);
+    T maxWorkStepStretch = T(1);
+    double workTimeStepLimit_s = 1e-5;
     std::optional<PressureRecording> pressureRecording;
     std::optional<ThrottleControl> throttleControl;
     std::optional<MixtureControl> mixtureControl;

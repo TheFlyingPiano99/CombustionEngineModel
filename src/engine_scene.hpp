@@ -39,17 +39,26 @@ public:
     // The extra CFD cloth skirt over the avatar, off unless asked for.
     void setClothSkirt(bool enabled);
     bool getClothSkirt() const { return clothSkirt; }
+    // The cutaway wing behind the engine, drawn and put into the airflow; on unless switched off.
+    void setWing(bool enabled) { wing = enabled; }
+    bool getWing() const { return wing; }
+    // The smoke lines blown from the rake ahead of the propeller and carried by the airflow; on unless switched off.
+    void setSmokeLines(bool enabled);
+    bool getSmokeLines() const { return smokeLines; }
 
-    // With an airflow, the engineer's skirt and hair are blown by it and push back on it. The vertices are the
-    // engine and stand, then the engineer's extras (procedural engineer, cloth skirt), then the translucent dust,
-    // whose alpha is its material's w.
+    // With an airflow, the engineer's skirt and hair are blown by it and push back on it, and the wing is put into
+    // it or taken out. The vertices are the engine and stand, then the engineer's extras (procedural engineer,
+    // cloth skirt), then the translucent dust and smoke lines, whose alpha is their material's w. The engine and
+    // stand's vertices end with the propeller's, from getPropellerVertexStart() to getMeshVertexCount().
     const std::vector<EngineSceneVertex>& build(const EngineSceneState<float>& state,
                                                 CFD_simulation* airflow = nullptr);
     std::size_t getMeshVertexCount() const { return meshVertexCount; }
     std::size_t getDustVertexStart() const { return dustVertexStart; }
-    // Only the engine and stand (the first getMeshVertexCount() vertices of build) for another moment between
-    // two builds - the propeller angle and block pose of a motion-blur sub-frame - without advancing anything.
-    const std::vector<EngineSceneVertex>& buildSubframe(const EngineSceneState<float>& state);
+    std::size_t getPropellerVertexStart() const { return propellerVertexStart; }
+    // The last build's propeller at angle zero in the engine block's frame, and the transform that turns it to
+    // a state's angle and places it with that state's block pose - for motion-blur sub-frames between builds.
+    const std::vector<EngineSceneVertex>& getPropellerVertices() const { return propellerVertices; }
+    Matrix getPropellerTransform(const EngineSceneState<float>& state) const;
 
     // The avatar, or null when it is unavailable; its vertices are skinned by the last build, in the order of
     // the model's vertex array, so the model's indices, primitives and materials draw them.
@@ -64,6 +73,7 @@ private:
         float flame{};
     };
     void buildMesh(const EngineSceneState<float>& state, std::vector<EngineSceneVertex>& mesh) const;
+    void buildPropeller(const EngineSceneState<float>& state, std::vector<EngineSceneVertex>& mesh) const;
     void buildDust(const EngineSceneState<float>& state);
     void buildEngineer();
     void buildSkirt();
@@ -72,6 +82,8 @@ private:
     void dressSkirt();
     void advanceAirflow(float dt, CFD_simulation* airflow);
     void advanceDust(float dt, CFD_simulation* airflow);
+    void buildSmoke();
+    void advanceSmoke(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow);
 
     struct Dust {
         std::array<float, 3> position_m;
@@ -82,6 +94,20 @@ private:
     static constexpr float dustFadeIn_s = 3;
     static constexpr float dustFadeOut_s = 4;
 
+    // A streakline: the puffs from one nozzle, newest first, each joined by a smoke tube to the next older one
+    // unless the puff between them was lost in an obstacle.
+    struct SmokePuff {
+        std::array<float, 3> position_m;
+        float age_s;
+        bool joinedToOlder;
+    };
+    struct SmokeLine {
+        std::array<float, 3> nozzle_m;
+        std::vector<SmokePuff> puffs;
+        float travel_m = 0;
+    };
+    static constexpr float smokeLife_s = 6;
+
     EngineSceneState<float> previous;
     bool sampled = false;
     std::array<Plume, 2> plumes{};
@@ -89,11 +115,15 @@ private:
     EngineSceneModel engineerModel = EngineSceneModel::v8;
     float engineerPropellerDiameter_m = 0;
     std::vector<EngineSceneVertex> vertices;
-    std::vector<EngineSceneVertex> subframeVertices;
-    std::size_t meshVertexCount = 0, dustVertexStart = 0;
+    std::vector<EngineSceneVertex> propellerVertices;
+    std::size_t propellerVertexStart = 0, meshVertexCount = 0, dustVertexStart = 0;
     std::vector<Dust> dust;
     float dustSpawnClock = 0;
     std::minstd_rand dustRandom{20250601};
+    std::vector<SmokeLine> smoke;
+    float smokeCell_m = 0.085f;
+    bool wing = true;
+    bool smokeLines = true;
 
     std::unique_ptr<character::Model> avatar;
     std::string avatarName;

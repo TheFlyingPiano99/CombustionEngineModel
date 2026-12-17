@@ -67,6 +67,50 @@ namespace test_stand {
         return makeEngineer(EngineSceneModel::v8, propellerDiameter_m);
     }
 
+    /*
+        A cutaway wing section in the slipstream behind the engine, on the side away from the engineer: its span
+        runs along +Y from near the crankshaft axis, its leading edge faces the propeller and it sits at a few
+        degrees of incidence, so the smoke lines part over and under it. The CFD voxelises the same section.
+    */
+    struct Wing {
+        float leadingEdgeX_m;
+        float z_m;                        // leading edge height
+        std::array<float, 2> spanY_m;
+        float chord_m;
+        float incidence_rad;
+        CFD_simulation::Airfoil airfoil;
+    };
+
+    inline Wing wing(EngineSceneModel model, float propellerDiameter_m) {
+        const float radius = 0.5f * propellerDiameter_m;
+        // Behind the aft end of the engine's airflow obstacles; a chord of at least seven CFD cells.
+        float engineAftX_m, chord_m;
+        switch (model) {
+        case EngineSceneModel::v12: engineAftX_m = -0.87f; chord_m = 1.0f; break;
+        case EngineSceneModel::singleTwoStroke: engineAftX_m = -0.30f; chord_m = 0.32f; break;
+        case EngineSceneModel::v8:
+        default: engineAftX_m = -0.29f; chord_m = 0.65f; break;
+        }
+        const float root = 0.1f * radius;
+        return {engineAftX_m - 0.1f * radius, 0.04f * chord_m, {root, root + std::max(0.9f * radius, 2 * chord_m)},
+                chord_m, 0.10f, {0.04f, 0.4f, 0.15f}};
+    }
+
+    // A vertical rake of smoke nozzles upstream of the propeller, blowing aft through the disc toward the wing.
+    struct SmokeRake {
+        float x_m, y_m;
+        std::array<float, 2> z_m;
+        int count;
+    };
+
+    inline SmokeRake smokeRake(EngineSceneModel model, float propellerDiameter_m) {
+        const float radius = 0.5f * propellerDiameter_m;
+        const auto stand = layout(model);
+        const auto span = wing(model, propellerDiameter_m).spanY_m;
+        return {stand.propellerHubX_m + 0.9f * radius, std::min(0.5f * radius, 0.5f * (span[0] + span[1])),
+                {-0.65f * radius, 0.65f * radius}, 15};
+    }
+
     inline CFD_simulation::Settings airflowSettings(EngineSceneModel model, float propellerDiameter_m,
                                                     const EngineerGirl& engineer) {
         using Obstacle = CFD_simulation::Obstacle;
@@ -118,6 +162,14 @@ namespace test_stand {
         for (const auto& part : engineer.airflowObstacles()) {
             settings.obstacles.push_back(part);
         }
+        const auto section = wing(model, propellerDiameter_m);
+        Obstacle wingObstacle{Obstacle::Shape::wing, {section.leadingEdgeX_m, section.spanY_m[0], section.z_m},
+                              {section.leadingEdgeX_m, section.spanY_m[1], section.z_m}};
+        wingObstacle.chord_m = section.chord_m;
+        wingObstacle.incidence_rad = section.incidence_rad;
+        wingObstacle.airfoil = section.airfoil;
+        wingObstacle.switchable = true;
+        settings.obstacles.push_back(wingObstacle);
         return settings;
     }
 

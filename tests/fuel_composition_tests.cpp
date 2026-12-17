@@ -2002,6 +2002,57 @@ void cfdOpenBoundariesDrawInStillAir() {
     require(fastestInflow < 0.4f * momentum, "The upstream boundary must draw in still ambient air");
 }
 
+// The cambered wing behind the engine stands in the slipstream and turns it down behind its trailing edge;
+// switched out of the flow, its cells are air again.
+void cfdWingSwitchesInAndOutOfTheSlipstream() {
+    CFD_simulation airflow(smallTestStandAirflow(30000));
+    const auto wing = test_stand::wing(EngineSceneModel::v8, 2.1f);
+    const float span_m = 0.5f * (wing.spanY_m[0] + wing.spanY_m[1]);
+    const float c = std::cos(wing.incidence_rad), s = std::sin(wing.incidence_rad);
+    const auto chordPoint = [&](float x, float above_m) {
+        return std::array<float, 3>{wing.leadingEdgeX_m - c * x * wing.chord_m - s * above_m, span_m,
+                                    wing.z_m - s * x * wing.chord_m + c * above_m};
+    };
+    const auto solidAt = [&](const std::array<float, 3>& p) {
+        const auto field = airflow.getField();
+        int cell[3];
+        const int n[3] = {field->nx, field->ny, field->nz};
+        for (int axis = 0; axis < 3; ++axis) {
+            cell[axis] = std::clamp(int((p[axis] - field->origin_m[axis]) / field->cell_m), 0, n[axis] - 1);
+        }
+        return field->solid[std::size_t(cell[0] + field->nx * (cell[1] + field->ny * cell[2]))] != 0;
+    };
+    const auto downwash = [&] {
+        const auto field = airflow.getField();
+        float mean = 0;
+        for (int i = 0; i < 5; ++i) {
+            mean += field->sampleVelocity(chordPoint(1.3f, (float(i) - 2) * 0.05f))[2] / 5;
+        }
+        return mean;
+    };
+    constexpr float thrust_N = 1500;
+    double time_s = 0;
+    const auto run = [&](int steps) {
+        for (int step = 0; step < steps; ++step) {
+            time_s += 0.02;
+            airflow.step(uniformDiscLoads(time_s, thrust_N), 0.02f);
+        }
+    };
+    run(200);
+    require(airflow.areSwitchableObstaclesEnabled(), "The wing must start in the airflow");
+    require(solidAt(chordPoint(0.3f, 0)) && solidAt(chordPoint(0.7f, 0)), "The wing section must be voxelised");
+    const float withWing = downwash();
+    airflow.setSwitchableObstaclesEnabled(false);
+    run(200);
+    require(!solidAt(chordPoint(0.3f, 0)) && !solidAt(chordPoint(0.7f, 0)),
+            "A wing switched out of the airflow must leave open air");
+    const float withoutWing = downwash();
+    require(withWing < withoutWing - 0.3f, "The cambered wing must turn the slipstream down behind it");
+    airflow.setSwitchableObstaclesEnabled(true);
+    run(1);
+    require(solidAt(chordPoint(0.3f, 0)), "The wing must return to the airflow when switched back in");
+}
+
 void bladeElementPropellerCouplesWithCFD() {
     CFD_simulation airflow(smallTestStandAirflow(20000));
     Propeller<float> propeller(V8AircraftEngineParameters<float>{}.propeller);
@@ -2524,7 +2575,7 @@ int main() {
         v8AircraftEngineFiresInOrder, engineWorkThreadRunsInRealTimeAndStopsSafely,
         throttleAndMixtureControlTheV8Intake, injectedLiquidFuelJoinsTheCharge, starterCranksOnlyAtCrankingSpeed,
         oilAndCoolantCarryTheFrictionHeat,
-        cfdActuatorDiscDrivesMomentumTheorySlipstream, cfdOpenBoundariesDrawInStillAir, bladeElementPropellerCouplesWithCFD, propellerThrustPullsTheEngineBlockForward, cfdThreadFollowsTheEngineTime,
+        cfdActuatorDiscDrivesMomentumTheorySlipstream, cfdOpenBoundariesDrawInStillAir, cfdWingSwitchesInAndOutOfTheSlipstream, bladeElementPropellerCouplesWithCFD, propellerThrustPullsTheEngineBlockForward, cfdThreadFollowsTheEngineTime,
         engineerSkirtAndHairBlowInTheSlipstream, characterRestPoseSkinsToTheBindPose,
         avatarOwnSkirtIsBlownGentlyByTheWind, airflowSampleOnABodyReadsTheAirAroundIt,
         characterIdlesOnTheGroundAndBracesInTheWind, characterOwnClothIsBlownGentlyByTheWind, characterGarmentsRuffleWithoutClipping,

@@ -22,9 +22,9 @@
 
 namespace {
     constexpr auto forever = std::numeric_limits<uint64_t>::max();
-    // Motion blur: every displayed frame is the mean of this many sub-frames (motion_blur.frag reads six).
-    constexpr uint32_t maxSubframes = 6;
-    constexpr auto subframeFormat = vk::Format::eR16G16B16A16Sfloat;
+    // Motion blur: the propeller, the only fast mover, is drawn at this many moments of every displayed frame.
+    constexpr uint32_t propellerSubframes = 256;
+    constexpr auto sceneFormat = vk::Format::eR16G16B16A16Sfloat;
 
     void check(vk::Result result, const char* operation) {
         if (result != vk::Result::eSuccess) {
@@ -62,9 +62,39 @@ namespace {
     };
     static_assert(sizeof(CharacterPush) <= 128, "Vulkan guarantees 128 bytes of push constants");
 
+    // Sub-frame 0 is now and sub-frame k > 0 lies (k - 1 + phase) / (count - 1) of the span back (matches
+    // motion_blur.frag, which sums every sub-frame's weight from the spacing).
     struct BlurPush {
-        std::array<float, 8> weights;
+        uint32_t count;
+        float phase;
+        float centreTop;
+        float centreBottom;
+        float halfWidth;
+        float jitter;
+        uint32_t seed;
     };
+    static_assert(sizeof(BlurPush) <= 128, "Vulkan guarantees 128 bytes of push constants");
+
+    // One propeller sub-frame for propeller_blur.vert/.frag: the camera, which moment, and the shutter.
+    struct PropellerPush {
+        float16 viewProjection;
+        Vector4 eye;
+        uint32_t index;
+        float centreTop;
+        float centreBottom;
+        float halfWidth;
+        float jitter;
+        uint32_t seed;
+    };
+    static_assert(sizeof(PropellerPush) <= 128, "Vulkan guarantees 128 bytes of push constants");
+
+    // A propeller sub-frame's transform and time, as propeller_blur.vert reads them (std430).
+    struct PropellerMoment {
+        float16 model;
+        float time;
+        float padding[3];
+    };
+    static_assert(sizeof(PropellerMoment) == 80);
 
     struct GpuTexture {
         vk::UniqueImage image;
@@ -73,22 +103,22 @@ namespace {
     };
 
     /*
-        The scene is drawn into one floating point image per motion-blur sub-frame (with a shared depth buffer),
-        then the blur pass averages them into the swapchain image.
+        Everything but the propeller is drawn once into a floating point image and a depth image. With motion
+        blur the propeller is then drawn at every sub-frame's moment into one accumulation image - each
+        sub-frame weighted per pixel by the shutter, hidden behind the static scene's depth - and the blur pass
+        lays that over the static scene into the swapchain image.
     */
     struct Swapchain {
         vk::Extent2D extent;
         vk::UniqueSwapchainKHR swapchain;
         std::vector<vk::UniqueImageView> colors;
-        vk::UniqueDeviceMemory depthMemory;
-        vk::UniqueImage depth;
-        vk::UniqueImageView depthView;
-        std::array<GpuTexture, maxSubframes> subframes;
-        vk::UniqueRenderPass sceneRenderPass, presentRenderPass;
+        GpuTexture sceneColor, sceneDepth, propellerSum, propellerDepth;
+        vk::UniqueRenderPass sceneRenderPass, propellerRenderPass, presentRenderPass;
         vk::UniquePipeline pipeline, dustPipeline;
         vk::UniquePipeline characterPipeline, outlinePipeline;
+        vk::UniquePipeline propellerDepthPipeline, propellerPipeline;
         vk::UniquePipeline blurPipeline;
-        std::vector<vk::UniqueFramebuffer> sceneFramebuffers;   // per sub-frame
+        vk::UniqueFramebuffer sceneFramebuffer, propellerFramebuffer;
         std::vector<vk::UniqueFramebuffer> framebuffers;        // per swapchain image
         // A present wait can outlive the submission fence. Reuse its semaphore only after reacquiring that image.
         std::vector<vk::UniqueSemaphore> rendered;
@@ -112,18 +142,25 @@ struct VulkanEngineView::Impl {
     vk::DeviceSize vertexCapacity{};
     vk::UniquePipelineLayout pipelineLayout;
     vk::UniqueShaderModule vertexShader, fragmentShader, dustFragmentShader;
-    // The motion blur pass: the sub-frame images in one descriptor set.
-    vk::UniqueShaderModule fullscreenShader, blurShader;
-    vk::UniqueDescriptorSetLayout blurSetLayout;
-    vk::UniquePipelineLayout blurPipelineLayout;
+    // The motion blur pass reads the static scene and the propeller's sum; the propeller's sub-frames read
+    // their moments and the static scene's depth.
+    vk::UniqueShaderModule fullscreenShader, blurShader, propellerVertexShader, propellerFragmentShader;
+    vk::UniqueDescriptorSetLayout blurSetLayout, propellerSetLayout;
+    vk::UniquePipelineLayout blurPipelineLayout, propellerPipelineLayout;
     vk::UniqueSampler blurSampler;
     vk::UniqueDescriptorPool blurPool;
-    vk::DescriptorSet blurSet;
+    vk::DescriptorSet blurSet, propellerSet;
+    vk::UniqueBuffer momentBuffer;
+    vk::UniqueDeviceMemory momentMemory;
+    std::array<PropellerMoment, propellerSubframes> moments{};
+    vk::Format depthFormat = vk::Format::eD16Unorm;      // sampled by the propeller's sub-frames
+    vk::Format propellerSumFormat = vk::Format::eR16G16B16A16Sfloat;
     bool motionBlur = true;
+    bool rollingShutter = true;
     EngineSceneState<float> previousState;
     bool havePreviousState = false;
     std::minstd_rand shutterJitter{0x5EED};
-    std::vector<EngineSceneVertex> frameVertices;  // the frame's mesh, then each further sub-frame's engine
+    std::vector<EngineSceneVertex> frameVertices;  // the frame's scene, then the propeller at angle zero
     // The engineer's avatar: skinned vertices streamed every frame, static indices, one texture set per material.
     vk::UniqueDeviceMemory characterVertexMemory, characterIndexMemory;
     vk::UniqueBuffer characterVertexBuffer, characterIndexBuffer;
@@ -168,7 +205,8 @@ struct VulkanEngineView::Impl {
             view.zoom = std::clamp(view.zoom * std::exp(float(-0.09 * delta)), 2.5f, 2.3f * std::max(13.0f, view.standZoom));
         });
         // F swaps the orbit between the engine and the engineer (the target glides over); K puts the cloth
-        // skirt on the avatar or takes it off; M switches the motion blur.
+        // skirt on the avatar or takes it off; M switches the motion blur and R its rolling shutter; W puts the
+        // wing into the airflow or takes it out and L switches the smoke lines.
         glfwSetKeyCallback(window.get(), [](GLFWwindow* handle, int key, int, int action, int) {
             if (action != GLFW_PRESS) return;
             auto& view = *static_cast<Impl*>(glfwGetWindowUserPointer(handle));
@@ -177,6 +215,15 @@ struct VulkanEngineView::Impl {
                 view.zoom = view.focusEngineer ? 6.0f : view.standZoom;
             } else if (key == GLFW_KEY_M) {
                 view.motionBlur = !view.motionBlur;
+                view.updateTitle();
+            } else if (key == GLFW_KEY_R) {
+                view.rollingShutter = !view.rollingShutter;
+                view.updateTitle();
+            } else if (key == GLFW_KEY_W) {
+                view.scene.setWing(!view.scene.getWing());
+                view.updateTitle();
+            } else if (key == GLFW_KEY_L) {
+                view.scene.setSmokeLines(!view.scene.getSmokeLines());
                 view.updateTitle();
             } else if (key == GLFW_KEY_K && view.scene.getCharacterModel()) {
                 view.scene.setClothSkirt(!view.scene.getClothSkirt());
@@ -252,6 +299,8 @@ struct VulkanEngineView::Impl {
         dustFragmentShader = load("dust.frag.spv");
         fullscreenShader = load("fullscreen.vert.spv");
         blurShader = load("motion_blur.frag.spv");
+        propellerVertexShader = load("propeller_blur.vert.spv");
+        propellerFragmentShader = load("propeller_blur.frag.spv");
         characterVertexShader = load("character.vert.spv");
         characterFragmentShader = load("character.frag.spv");
         outlineVertexShader = load("character_outline.vert.spv");
@@ -273,7 +322,10 @@ struct VulkanEngineView::Impl {
 
     void updateTitle() {
         std::string title = "Vulkan Engine View - drag to orbit, scroll to zoom, F: engine/engineer, M: motion blur "
-                            + std::string(motionBlur ? "off" : "on") + ", drop a .vrm file to change the engineer";
+                            + std::string(motionBlur ? "off" : "on") + ", R: rolling shutter "
+                            + std::string(rollingShutter ? "off" : "on") + ", W: wing "
+                            + std::string(scene.getWing() ? "off" : "on") + ", L: smoke lines "
+                            + std::string(scene.getSmokeLines() ? "off" : "on") + ", drop a .vrm file to change the engineer";
         if (scene.getCharacterModel()) {
             title += ", K: cloth skirt " + std::string(scene.getClothSkirt() ? "off" : "on") + " - "
                      + scene.getAvatarName();
@@ -400,18 +452,52 @@ struct VulkanEngineView::Impl {
     }
 
     void createBlurLayout() {
-        const vk::DescriptorSetLayoutBinding binding(0, vk::DescriptorType::eCombinedImageSampler, maxSubframes,
-                                                     vk::ShaderStageFlagBits::eFragment);
-        blurSetLayout = device->createDescriptorSetLayoutUnique({{}, 1, &binding});
+        // The depth must be sampled; the propeller's sum is blended, and 32-bit floats keep 256 small weighted
+        // additions accurate.
+        const auto supports = [&](vk::Format format, vk::FormatFeatureFlags needed) {
+            return (adapter.getFormatProperties(format).optimalTilingFeatures & needed) == needed;
+        };
+        if (supports(vk::Format::eD32Sfloat,
+                     vk::FormatFeatureFlagBits::eDepthStencilAttachment | vk::FormatFeatureFlagBits::eSampledImage)) {
+            depthFormat = vk::Format::eD32Sfloat;
+        }
+        if (supports(vk::Format::eR32G32B32A32Sfloat, vk::FormatFeatureFlagBits::eColorAttachmentBlend
+                                                          | vk::FormatFeatureFlagBits::eSampledImage)) {
+            propellerSumFormat = vk::Format::eR32G32B32A32Sfloat;
+        }
+
+        const std::array blurBindings{
+            vk::DescriptorSetLayoutBinding(0, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eFragment),
+            vk::DescriptorSetLayoutBinding(1, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eFragment)};
+        blurSetLayout = device->createDescriptorSetLayoutUnique({{}, uint32_t(blurBindings.size()), blurBindings.data()});
         const vk::PushConstantRange push(vk::ShaderStageFlagBits::eFragment, 0, sizeof(BlurPush));
         blurPipelineLayout = device->createPipelineLayoutUnique({{}, 1, &*blurSetLayout, 1, &push});
+
+        const std::array propellerBindings{
+            vk::DescriptorSetLayoutBinding(0, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eVertex),
+            vk::DescriptorSetLayoutBinding(1, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eFragment)};
+        propellerSetLayout = device->createDescriptorSetLayoutUnique(
+            {{}, uint32_t(propellerBindings.size()), propellerBindings.data()});
+        const vk::PushConstantRange shot(vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0,
+                                         sizeof(PropellerPush));
+        propellerPipelineLayout = device->createPipelineLayoutUnique({{}, 1, &*propellerSetLayout, 1, &shot});
+
         blurSampler = device->createSamplerUnique(
             {{}, vk::Filter::eNearest, vk::Filter::eNearest, vk::SamplerMipmapMode::eNearest,
              vk::SamplerAddressMode::eClampToEdge, vk::SamplerAddressMode::eClampToEdge,
              vk::SamplerAddressMode::eClampToEdge, 0, VK_FALSE, 1, VK_FALSE, vk::CompareOp::eAlways, 0, 0});
-        const vk::DescriptorPoolSize poolSize(vk::DescriptorType::eCombinedImageSampler, maxSubframes);
-        blurPool = device->createDescriptorPoolUnique({{}, 1, 1, &poolSize});
-        blurSet = device->allocateDescriptorSets({*blurPool, 1, &*blurSetLayout}).front();
+        const std::array poolSizes{vk::DescriptorPoolSize(vk::DescriptorType::eCombinedImageSampler, 3),
+                                   vk::DescriptorPoolSize(vk::DescriptorType::eStorageBuffer, 1)};
+        blurPool = device->createDescriptorPoolUnique({{}, 2, uint32_t(poolSizes.size()), poolSizes.data()});
+        const std::array setLayouts{*blurSetLayout, *propellerSetLayout};
+        const auto sets = device->allocateDescriptorSets({*blurPool, uint32_t(setLayouts.size()), setLayouts.data()});
+        blurSet = sets[0];
+        propellerSet = sets[1];
+
+        std::tie(momentBuffer, momentMemory) = hostBuffer(sizeof(moments), vk::BufferUsageFlagBits::eStorageBuffer);
+        const vk::DescriptorBufferInfo momentInfo(*momentBuffer, 0, sizeof(moments));
+        const vk::WriteDescriptorSet write(propellerSet, 0, 0, 1, vk::DescriptorType::eStorageBuffer, nullptr, &momentInfo);
+        device->updateDescriptorSets(write, {});
     }
 
     // The descriptor layout, pipeline layout and sampler every avatar's materials share.
@@ -547,48 +633,58 @@ struct VulkanEngineView::Impl {
             {{}, *surface, imageCount, color.format, color.colorSpace, next->extent, 1,
              vk::ImageUsageFlagBits::eColorAttachment, vk::SharingMode::eExclusive, 0, nullptr,
              capabilities.currentTransform, alpha, vk::PresentModeKHR::eFifo, VK_TRUE});
-        constexpr auto depthFormat = vk::Format::eD16Unorm;
-        next->depth = device->createImageUnique(
-            {{}, vk::ImageType::e2D, depthFormat, {next->extent.width, next->extent.height, 1},
-             1, 1, vk::SampleCountFlagBits::e1, vk::ImageTiling::eOptimal, vk::ImageUsageFlagBits::eDepthStencilAttachment});
-        next->depthMemory = allocate(device->getImageMemoryRequirements(*next->depth), vk::MemoryPropertyFlagBits::eDeviceLocal);
-        device->bindImageMemory(*next->depth, *next->depthMemory, 0);
-        next->depthView = imageView(*next->depth, depthFormat, vk::ImageAspectFlagBits::eDepth);
-        for (auto& subframe : next->subframes) {
-            subframe.image = device->createImageUnique(
-                {{}, vk::ImageType::e2D, subframeFormat, {next->extent.width, next->extent.height, 1}, 1, 1,
-                 vk::SampleCountFlagBits::e1, vk::ImageTiling::eOptimal,
-                 vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled});
-            subframe.memory = allocate(device->getImageMemoryRequirements(*subframe.image),
-                                       vk::MemoryPropertyFlagBits::eDeviceLocal);
-            device->bindImageMemory(*subframe.image, *subframe.memory, 0);
-            subframe.view = imageView(*subframe.image, subframeFormat, vk::ImageAspectFlagBits::eColor);
-        }
+        const auto image = [&](vk::Format format, vk::ImageUsageFlags usage, vk::ImageAspectFlagBits aspect) {
+            GpuTexture result;
+            result.image = device->createImageUnique(
+                {{}, vk::ImageType::e2D, format, {next->extent.width, next->extent.height, 1}, 1, 1,
+                 vk::SampleCountFlagBits::e1, vk::ImageTiling::eOptimal, usage});
+            result.memory = allocate(device->getImageMemoryRequirements(*result.image),
+                                     vk::MemoryPropertyFlagBits::eDeviceLocal);
+            device->bindImageMemory(*result.image, *result.memory, 0);
+            result.view = imageView(*result.image, format, aspect);
+            return result;
+        };
+        using Usage = vk::ImageUsageFlagBits;
+        next->sceneColor = image(sceneFormat, Usage::eColorAttachment | Usage::eSampled, vk::ImageAspectFlagBits::eColor);
+        next->sceneDepth = image(depthFormat, Usage::eDepthStencilAttachment | Usage::eSampled,
+                                 vk::ImageAspectFlagBits::eDepth);
+        next->propellerSum = image(propellerSumFormat, Usage::eColorAttachment | Usage::eSampled,
+                                   vk::ImageAspectFlagBits::eColor);
+        next->propellerDepth = image(depthFormat, Usage::eDepthStencilAttachment, vk::ImageAspectFlagBits::eDepth);
 
         using Stage = vk::PipelineStageFlagBits;
         using Access = vk::AccessFlagBits;
-        // The scene pass renders one sub-frame, leaving it for the blur pass to read.
-        const std::array sceneAttachments{
-            vk::AttachmentDescription({}, subframeFormat, vk::SampleCountFlagBits::e1, vk::AttachmentLoadOp::eClear,
-                vk::AttachmentStoreOp::eStore, vk::AttachmentLoadOp::eDontCare, vk::AttachmentStoreOp::eDontCare,
-                vk::ImageLayout::eUndefined, vk::ImageLayout::eShaderReadOnlyOptimal),
-            vk::AttachmentDescription({}, depthFormat, vk::SampleCountFlagBits::e1, vk::AttachmentLoadOp::eClear,
-                vk::AttachmentStoreOp::eDontCare, vk::AttachmentLoadOp::eDontCare, vk::AttachmentStoreOp::eDontCare,
-                vk::ImageLayout::eUndefined, vk::ImageLayout::eDepthStencilAttachmentOptimal)};
-        const vk::AttachmentReference colorRef(0, vk::ImageLayout::eColorAttachmentOptimal);
-        const vk::AttachmentReference depthRef(1, vk::ImageLayout::eDepthStencilAttachmentOptimal);
-        const vk::SubpassDescription subpass({}, vk::PipelineBindPoint::eGraphics, 0, nullptr, 1, &colorRef, nullptr, &depthRef);
+        using Layout = vk::ImageLayout;
         const auto attachmentStages = Stage::eColorAttachmentOutput | Stage::eEarlyFragmentTests | Stage::eLateFragmentTests;
-        const std::array sceneDependencies{
-            // The previous sub-frame's depth writes finish before this one clears the shared depth buffer.
-            vk::SubpassDependency(VK_SUBPASS_EXTERNAL, 0, attachmentStages, attachmentStages,
-                Access::eDepthStencilAttachmentWrite,
-                Access::eColorAttachmentWrite | Access::eDepthStencilAttachmentRead | Access::eDepthStencilAttachmentWrite),
-            vk::SubpassDependency(0, VK_SUBPASS_EXTERNAL, Stage::eColorAttachmentOutput, Stage::eFragmentShader,
-                Access::eColorAttachmentWrite, Access::eShaderRead)};
-        next->sceneRenderPass = device->createRenderPassUnique(
-            {{}, uint32_t(sceneAttachments.size()), sceneAttachments.data(), 1, &subpass,
-             uint32_t(sceneDependencies.size()), sceneDependencies.data()});
+        const auto attachmentWrites = Access::eColorAttachmentWrite | Access::eDepthStencilAttachmentRead
+                                      | Access::eDepthStencilAttachmentWrite;
+        const vk::AttachmentReference colorRef(0, Layout::eColorAttachmentOptimal);
+        const vk::AttachmentReference depthRef(1, Layout::eDepthStencilAttachmentOptimal);
+        const vk::SubpassDescription subpass({}, vk::PipelineBindPoint::eGraphics, 0, nullptr, 1, &colorRef, nullptr, &depthRef);
+        // A pass of a colour and a depth attachment, cleared, whose colour (and depth, if kept) the later passes
+        // read in their fragment shaders.
+        const auto renderPass = [&](vk::Format colorFormat, bool keepDepth) {
+            const std::array attachments{
+                vk::AttachmentDescription({}, colorFormat, vk::SampleCountFlagBits::e1, vk::AttachmentLoadOp::eClear,
+                    vk::AttachmentStoreOp::eStore, vk::AttachmentLoadOp::eDontCare, vk::AttachmentStoreOp::eDontCare,
+                    Layout::eUndefined, Layout::eShaderReadOnlyOptimal),
+                vk::AttachmentDescription({}, depthFormat, vk::SampleCountFlagBits::e1, vk::AttachmentLoadOp::eClear,
+                    keepDepth ? vk::AttachmentStoreOp::eStore : vk::AttachmentStoreOp::eDontCare,
+                    vk::AttachmentLoadOp::eDontCare, vk::AttachmentStoreOp::eDontCare, Layout::eUndefined,
+                    keepDepth ? Layout::eDepthStencilReadOnlyOptimal : Layout::eDepthStencilAttachmentOptimal)};
+            const std::array dependencies{
+                // The last frame's reads of these images finish before they are cleared.
+                vk::SubpassDependency(VK_SUBPASS_EXTERNAL, 0, attachmentStages | Stage::eFragmentShader,
+                                      attachmentStages, {}, attachmentWrites),
+                vk::SubpassDependency(0, VK_SUBPASS_EXTERNAL, Stage::eColorAttachmentOutput | Stage::eLateFragmentTests,
+                                      Stage::eFragmentShader,
+                                      Access::eColorAttachmentWrite | Access::eDepthStencilAttachmentWrite,
+                                      Access::eShaderRead)};
+            return device->createRenderPassUnique({{}, uint32_t(attachments.size()), attachments.data(), 1, &subpass,
+                                                   uint32_t(dependencies.size()), dependencies.data()});
+        };
+        next->sceneRenderPass = renderPass(sceneFormat, true);
+        next->propellerRenderPass = renderPass(propellerSumFormat, false);
         // The blur pass covers the whole swapchain image.
         const vk::AttachmentDescription presentAttachment(
             {}, color.format, vk::SampleCountFlagBits::e1, vk::AttachmentLoadOp::eDontCare, vk::AttachmentStoreOp::eStore,
@@ -606,15 +702,18 @@ struct VulkanEngineView::Impl {
                                                           vk::CullModeFlagBits::eNone);
         next->outlinePipeline = createCharacterPipeline(*next, *outlineVertexShader, *outlineFragmentShader,
                                                         vk::CullModeFlagBits::eFront);
+        next->propellerDepthPipeline = createPropellerPipeline(*next, false);
+        next->propellerPipeline = createPropellerPipeline(*next, true);
         const vk::PipelineVertexInputStateCreateInfo noInputs;
         next->blurPipeline = createPipeline(*next, *next->presentRenderPass, *fullscreenShader, *blurShader,
                                             *blurPipelineLayout, noInputs, vk::CullModeFlagBits::eNone, false, false);
-        for (const auto& subframe : next->subframes) {
-            const std::array views{*subframe.view, *next->depthView};
-            next->sceneFramebuffers.push_back(device->createFramebufferUnique(
-                {{}, *next->sceneRenderPass, uint32_t(views.size()), views.data(), next->extent.width,
-                 next->extent.height, 1}));
-        }
+        const auto framebuffer = [&](vk::RenderPass pass, const GpuTexture& color, const GpuTexture& depth) {
+            const std::array views{*color.view, *depth.view};
+            return device->createFramebufferUnique({{}, pass, uint32_t(views.size()), views.data(), next->extent.width,
+                                                    next->extent.height, 1});
+        };
+        next->sceneFramebuffer = framebuffer(*next->sceneRenderPass, next->sceneColor, next->sceneDepth);
+        next->propellerFramebuffer = framebuffer(*next->propellerRenderPass, next->propellerSum, next->propellerDepth);
         for (const auto image : device->getSwapchainImagesKHR(*next->swapchain)) {
             next->colors.push_back(imageView(image, color.format, vk::ImageAspectFlagBits::eColor));
             next->framebuffers.push_back(device->createFramebufferUnique(
@@ -622,26 +721,27 @@ struct VulkanEngineView::Impl {
             next->rendered.push_back(device->createSemaphoreUnique({}));
         }
 
-        // Sub-frames a frame does not render are still read (with no weight): give them all a readable layout.
+        // Frames without motion blur skip the propeller pass, yet the blur pass's descriptor still names its
+        // sum: give it a readable layout from the start.
         auto commands = device->allocateCommandBuffersUnique({*commandPool, vk::CommandBufferLevel::ePrimary, 1});
         const auto& setup = *commands.front();
         setup.begin({vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
-        std::array<vk::ImageMemoryBarrier, maxSubframes> transitions;
-        std::array<vk::DescriptorImageInfo, maxSubframes> images;
-        for (uint32_t k = 0; k < maxSubframes; ++k) {
-            transitions[k] = vk::ImageMemoryBarrier({}, Access::eShaderRead, vk::ImageLayout::eUndefined,
-                                                    vk::ImageLayout::eShaderReadOnlyOptimal, VK_QUEUE_FAMILY_IGNORED,
-                                                    VK_QUEUE_FAMILY_IGNORED, *next->subframes[k].image,
-                                                    {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1});
-            images[k] = {*blurSampler, *next->subframes[k].view, vk::ImageLayout::eShaderReadOnlyOptimal};
-        }
-        setup.pipelineBarrier(Stage::eTopOfPipe, Stage::eFragmentShader, {}, {}, {}, transitions);
+        const vk::ImageMemoryBarrier transition({}, Access::eShaderRead, Layout::eUndefined, Layout::eShaderReadOnlyOptimal,
+                                                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, *next->propellerSum.image,
+                                                {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1});
+        setup.pipelineBarrier(Stage::eTopOfPipe, Stage::eFragmentShader, {}, {}, {}, transition);
         setup.end();
         queue.submit(vk::SubmitInfo(0, nullptr, nullptr, 1, &setup));
         queue.waitIdle();
-        const vk::WriteDescriptorSet write(blurSet, 0, 0, maxSubframes, vk::DescriptorType::eCombinedImageSampler,
-                                           images.data());
-        device->updateDescriptorSets(write, {});
+        const std::array images{
+            vk::DescriptorImageInfo(*blurSampler, *next->sceneColor.view, Layout::eShaderReadOnlyOptimal),
+            vk::DescriptorImageInfo(*blurSampler, *next->propellerSum.view, Layout::eShaderReadOnlyOptimal),
+            vk::DescriptorImageInfo(*blurSampler, *next->sceneDepth.view, Layout::eDepthStencilReadOnlyOptimal)};
+        const std::array writes{
+            vk::WriteDescriptorSet(blurSet, 0, 0, 1, vk::DescriptorType::eCombinedImageSampler, &images[0]),
+            vk::WriteDescriptorSet(blurSet, 1, 0, 1, vk::DescriptorType::eCombinedImageSampler, &images[1]),
+            vk::WriteDescriptorSet(propellerSet, 1, 0, 1, vk::DescriptorType::eCombinedImageSampler, &images[2])};
+        device->updateDescriptorSets(writes, {});
         frame = std::move(next);
     }
 
@@ -687,6 +787,42 @@ struct VulkanEngineView::Impl {
         const vk::PipelineVertexInputStateCreateInfo inputs({}, 1, &binding, uint32_t(attribute.size()), attribute.data());
         return createPipeline(target, *target.sceneRenderPass, *vertexShader, fragment, *pipelineLayout, inputs,
                               vk::CullModeFlagBits::eBack, true, translucent);
+    }
+
+    // The propeller's sub-frames: a depth pre-pass keeps only each pixel's nearest propeller surface, then the
+    // colour pass adds exactly that surface's weighted colour (EQUAL depth), so overlapping parts never count
+    // twice within one sub-frame.
+    vk::UniquePipeline createPropellerPipeline(const Swapchain& target, bool colorPass) const {
+        const std::array shaderStages{
+            vk::PipelineShaderStageCreateInfo({}, vk::ShaderStageFlagBits::eVertex, *propellerVertexShader, "main"),
+            vk::PipelineShaderStageCreateInfo({}, vk::ShaderStageFlagBits::eFragment, *propellerFragmentShader, "main")};
+        const vk::VertexInputBindingDescription binding(0, sizeof(EngineSceneVertex), vk::VertexInputRate::eVertex);
+        const std::array attribute{
+            vk::VertexInputAttributeDescription(0, 0, vk::Format::eR32G32B32Sfloat, offsetof(EngineSceneVertex, position)),
+            vk::VertexInputAttributeDescription(1, 0, vk::Format::eR32G32B32Sfloat, offsetof(EngineSceneVertex, normal)),
+            vk::VertexInputAttributeDescription(2, 0, vk::Format::eR32G32B32A32Sfloat, offsetof(EngineSceneVertex, material))};
+        const vk::PipelineVertexInputStateCreateInfo inputs({}, 1, &binding, uint32_t(attribute.size()), attribute.data());
+        const vk::PipelineInputAssemblyStateCreateInfo triangles({}, vk::PrimitiveTopology::eTriangleList);
+        const vk::Viewport viewport(0, 0, float(target.extent.width), float(target.extent.height), 0, 1);
+        const vk::Rect2D scissor({0, 0}, target.extent);
+        const vk::PipelineViewportStateCreateInfo region({}, 1, &viewport, 1, &scissor);
+        const vk::PipelineRasterizationStateCreateInfo raster({}, VK_FALSE, VK_FALSE, vk::PolygonMode::eFill,
+                                                              vk::CullModeFlagBits::eBack,
+                                                              vk::FrontFace::eCounterClockwise, VK_FALSE, 0, 0, 0, 1);
+        const vk::PipelineMultisampleStateCreateInfo samples({}, vk::SampleCountFlagBits::e1);
+        const vk::PipelineDepthStencilStateCreateInfo depth({}, VK_TRUE, colorPass ? VK_FALSE : VK_TRUE,
+                                                            colorPass ? vk::CompareOp::eEqual : vk::CompareOp::eLess);
+        const auto channels = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG
+                              | vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA;
+        const vk::PipelineColorBlendAttachmentState attachment(
+            VK_TRUE, vk::BlendFactor::eOne, vk::BlendFactor::eOne, vk::BlendOp::eAdd, vk::BlendFactor::eOne,
+            vk::BlendFactor::eOne, vk::BlendOp::eAdd, colorPass ? channels : vk::ColorComponentFlags{});
+        const vk::PipelineColorBlendStateCreateInfo blend({}, VK_FALSE, vk::LogicOp::eCopy, 1, &attachment);
+        auto result = device->createGraphicsPipelineUnique({},
+            {{}, uint32_t(shaderStages.size()), shaderStages.data(), &inputs, &triangles, nullptr, &region, &raster,
+             &samples, &depth, &blend, nullptr, *propellerPipelineLayout, *target.propellerRenderPass});
+        check(result.result, "Create propeller motion blur pipeline");
+        return std::move(result.value);
     }
 
     vk::UniquePipeline createCharacterPipeline(const Swapchain& target, vk::ShaderModule vertex,
@@ -784,25 +920,29 @@ struct VulkanEngineView::Impl {
             zoom = focusEngineer ? 6.0f : standZoom;
         }
         const auto& vertices = scene.build(state, airflow);
+        const auto propellerStart = uint32_t(scene.getPropellerVertexStart());
         const auto meshCount = uint32_t(scene.getMeshVertexCount());
         const auto dustStart = uint32_t(scene.getDustVertexStart());
         const auto total = uint32_t(vertices.size());
-        // Sub-frame 0 is now; the others look back over a jittered shutter so the blades never strobe into place.
+        const auto& propeller = scene.getPropellerVertices();
         frameVertices.assign(vertices.begin(), vertices.end());
-        std::array<uint32_t, maxSubframes> meshFirst{};
-        std::array<uint32_t, maxSubframes> meshSize{meshCount};
-        uint32_t subframeCount = 1;
+        frameVertices.insert(frameVertices.end(), propeller.begin(), propeller.end());
+        // Sub-frame 0 is now; the others look back over a jittered shutter so the blades never strobe into place.
+        // Without motion blur the propeller is drawn with the static scene.
+        uint32_t subframeCount = 0;
+        float subframePhase = 0;
         const double interval = havePreviousState ? state.time_s - previousState.time_s : 0.0;
-        if (motionBlur && interval > 0 && interval < 0.5 && previousState.model == state.model) {
+        if (motionBlur && interval > 0 && interval < 0.5 && previousState.model == state.model && !propeller.empty()) {
             std::uniform_real_distribution<float> unit(0, 1);
             const double shutter = interval * (0.8 + 0.35 * unit(shutterJitter));
             const float u = unit(shutterJitter);
-            subframeCount = maxSubframes;
-            for (uint32_t k = 1; k < subframeCount; ++k) {
-                const double back = shutter * (k - 1 + u) / (subframeCount - 1);
+            subframeCount = propellerSubframes;
+            subframePhase = u;
+            for (uint32_t k = 0; k < subframeCount; ++k) {
+                const double fraction = k == 0 ? 0.0 : (k - 1 + u) / double(subframeCount - 1);
+                const double back = shutter * fraction;
                 const float f = float(std::min(1.0, back / interval));
                 auto moment = state;
-                moment.time_s -= back;
                 const float speed = state.propellerSpeed_rad_s
                                     + 0.5f * (previousState.propellerSpeed_rad_s - state.propellerSpeed_rad_s) * f;
                 moment.propellerAngle_rad = state.propellerAngle_rad - float(back) * speed;
@@ -811,12 +951,10 @@ struct VulkanEngineView::Impl {
                     moment.block.orientation_rad[axis] +=
                         (previousState.block.orientation_rad[axis] - state.block.orientation_rad[axis]) * f;
                 }
-                const auto& mesh = scene.buildSubframe(moment);
-                meshFirst[k] = uint32_t(frameVertices.size());
-                meshSize[k] = uint32_t(mesh.size());
-                frameVertices.insert(frameVertices.end(), mesh.begin(), mesh.end());
+                moments[k] = {MatrixToFloatV(scene.getPropellerTransform(moment)), float(fraction), {}};
             }
         }
+        const bool blurring = subframeCount > 1;
         previousState = state;
         havePreviousState = true;
         int width, height;
@@ -845,6 +983,11 @@ struct VulkanEngineView::Impl {
         ensureVertexCapacity(bytes);
         std::memcpy(device->mapMemory(*vertexMemory, 0, bytes), frameVertices.data(), bytes);
         device->unmapMemory(*vertexMemory);
+        if (blurring) {
+            const auto momentBytes = subframeCount * sizeof(PropellerMoment);
+            std::memcpy(device->mapMemory(*momentMemory, 0, momentBytes), moments.data(), momentBytes);
+            device->unmapMemory(*momentMemory);
+        }
         const auto& characterVertices = scene.getCharacterVertices();
         const auto* model = scene.getCharacterModel();
         const bool drawCharacter = characterReady && model && characterVertices.size() == model->vertices.size();
@@ -859,31 +1002,75 @@ struct VulkanEngineView::Impl {
         command->begin({vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
         const std::array clears{vk::ClearValue(vk::ClearColorValue(std::array{0.12f, 0.17f, 0.24f, 1.0f})),
                                 vk::ClearValue(vk::ClearDepthStencilValue(1, 0))};
-        for (uint32_t k = 0; k < subframeCount; ++k) {
-            command->beginRenderPass(
-                {*frame->sceneRenderPass, *frame->sceneFramebuffers[k], {{0, 0}, frame->extent}, clears},
-                vk::SubpassContents::eInline);
-            command->bindPipeline(vk::PipelineBindPoint::eGraphics, *frame->pipeline);
+        command->beginRenderPass({*frame->sceneRenderPass, *frame->sceneFramebuffer, {{0, 0}, frame->extent}, clears},
+                                 vk::SubpassContents::eInline);
+        command->bindPipeline(vk::PipelineBindPoint::eGraphics, *frame->pipeline);
+        command->bindVertexBuffers(0, *vertexBuffer, vk::DeviceSize(0));
+        command->pushConstants(*pipelineLayout, cameraStages, 0, sizeof(camera), &camera);
+        command->draw(blurring ? propellerStart : meshCount, 1, 0, 0);
+        if (dustStart > meshCount) {
+            command->draw(dustStart - meshCount, 1, meshCount, 0);
+        }
+        if (drawCharacter) {
+            drawCharacterPasses(*model, camera);
+        }
+        if (total > dustStart) {
+            command->bindPipeline(vk::PipelineBindPoint::eGraphics, *frame->dustPipeline);
             command->bindVertexBuffers(0, *vertexBuffer, vk::DeviceSize(0));
             command->pushConstants(*pipelineLayout, cameraStages, 0, sizeof(camera), &camera);
-            command->draw(meshSize[k], 1, meshFirst[k], 0);
-            if (dustStart > meshCount) {
-                command->draw(dustStart - meshCount, 1, meshCount, 0);
-            }
-            if (drawCharacter) {
-                drawCharacterPasses(*model, camera);
-            }
-            if (total > dustStart) {
-                command->bindPipeline(vk::PipelineBindPoint::eGraphics, *frame->dustPipeline);
-                command->bindVertexBuffers(0, *vertexBuffer, vk::DeviceSize(0));
-                command->pushConstants(*pipelineLayout, cameraStages, 0, sizeof(camera), &camera);
-                command->draw(total - dustStart, 1, dustStart, 0);
+            command->draw(total - dustStart, 1, dustStart, 0);
+        }
+        command->endRenderPass();
+        // The rolling shutter keeps a fairly long exposure, about a third of the global shutter's, so the blades
+        // still blur. The window's centre slides over most of the span from the top row (further back)
+        // to the bottom row (more recent), which visibly skews and bends the blades without making them crisp.
+        // Each pixel also shifts and stretches its window at random, a new pattern every frame, which dissolves
+        // the ghost copies of the blades into fine grain.
+        BlurPush blur{};
+        blur.count = blurring ? subframeCount : 0;
+        blur.phase = subframePhase;
+        blur.seed = uint32_t(shutterJitter());
+        if (rollingShutter && subframeCount > 1) {
+            blur.halfWidth = 0.2f;
+            blur.jitter = 0.25f;
+            blur.centreTop = 0.8f;
+            blur.centreBottom = 0.2f;
+        } else {
+            // The global shutter dithers too: each pixel weighs a random, wide part of the whole span, which
+            // averages to an even mix over frames but breaks the ghost copies into the same soft grain.
+            blur.centreTop = blur.centreBottom = 0.5f;
+            blur.halfWidth = 0.6f;
+            blur.jitter = 0.6f;
+        }
+        if (blurring) {
+            // Each sub-frame's propeller adds its weighted colour into one image; its own depth buffer is
+            // cleared between sub-frames, so only the static scene's depth hides earlier moments' blades.
+            const std::array sums{vk::ClearValue(vk::ClearColorValue(std::array{0.0f, 0.0f, 0.0f, 0.0f})),
+                                  vk::ClearValue(vk::ClearDepthStencilValue(1, 0))};
+            command->beginRenderPass(
+                {*frame->propellerRenderPass, *frame->propellerFramebuffer, {{0, 0}, frame->extent}, sums},
+                vk::SubpassContents::eInline);
+            const auto shotStages = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment;
+            const PropellerPush shot{camera.viewProjection, camera.eye, 0, blur.centreTop, blur.centreBottom,
+                                     blur.halfWidth, blur.jitter, blur.seed};
+            command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *propellerPipelineLayout, 0, propellerSet, {});
+            command->bindVertexBuffers(0, *vertexBuffer, vk::DeviceSize(0));
+            command->pushConstants(*propellerPipelineLayout, shotStages, 0, sizeof(shot), &shot);
+            const auto propellerSize = uint32_t(propeller.size());
+            const vk::ClearAttachment depthClear(vk::ImageAspectFlagBits::eDepth, 0, vk::ClearDepthStencilValue(1, 0));
+            const vk::ClearRect everywhere({{0, 0}, frame->extent}, 0, 1);
+            for (uint32_t k = 0; k < subframeCount; ++k) {
+                if (k > 0) {
+                    command->clearAttachments(depthClear, everywhere);
+                }
+                command->pushConstants(*propellerPipelineLayout, shotStages, offsetof(PropellerPush, index),
+                                       sizeof(uint32_t), &k);
+                command->bindPipeline(vk::PipelineBindPoint::eGraphics, *frame->propellerDepthPipeline);
+                command->draw(propellerSize, 1, total, 0);
+                command->bindPipeline(vk::PipelineBindPoint::eGraphics, *frame->propellerPipeline);
+                command->draw(propellerSize, 1, total, 0);
             }
             command->endRenderPass();
-        }
-        BlurPush blur{};
-        for (uint32_t k = 0; k < subframeCount; ++k) {
-            blur.weights[k] = 1.0f / float(subframeCount);
         }
         command->beginRenderPass({*frame->presentRenderPass, *frame->framebuffers[index], {{0, 0}, frame->extent}},
                                  vk::SubpassContents::eInline);

@@ -608,6 +608,9 @@ namespace {
         Rectangle nextEngineButton;
         Rectangle avatarPlate;                 // engineer avatar selector next to the name plate
         Rectangle nextAvatarButton;
+        Rectangle audioBufferPlate;            // audio buffer size selector after the avatar plate
+        Rectangle audioBufferUpButton;
+        Rectangle audioBufferDownButton;
     };
 
     Layout computeLayout(std::size_t magnetoCount) {
@@ -667,6 +670,11 @@ namespace {
         layout.avatarPlate = {layout.nameplate.x + layout.nameplate.width + 12, layout.nameplate.y, 250,
                               layout.nameplate.height};
         layout.nextAvatarButton = {layout.avatarPlate.x + layout.avatarPlate.width - 26, plateMiddle - 8, 18, 16};
+        layout.audioBufferPlate = {layout.avatarPlate.x + layout.avatarPlate.width + 12, layout.nameplate.y, 160,
+                                   layout.nameplate.height};
+        const float bufferButtonX = layout.audioBufferPlate.x + layout.audioBufferPlate.width - 28;
+        layout.audioBufferUpButton = {bufferButtonX, plateMiddle - 12, 22, 11};
+        layout.audioBufferDownButton = {bufferButtonX, plateMiddle + 1, 22, 11};
         return layout;
     }
 
@@ -852,6 +860,9 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
     if (IsKeyPressed(KEY_G) || IsKeyPressedRepeat(KEY_G)) {
         input.gearRatioChange += fine ? -gearRatioStep : gearRatioStep;
     }
+    if (IsKeyPressed(KEY_B)) {
+        input.audioBufferChange += fine ? -1 : 1;
+    }
     input.starterHeld = IsKeyDown(KEY_S);
     for (std::size_t magneto = 0; magneto < std::min<std::size_t>(magnetoCount, 9); ++magneto) {
         if (IsKeyPressed(KeyboardKey(KEY_ONE + int(magneto)))) {
@@ -881,7 +892,9 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
                     || CheckCollisionPointRec(mouse, soundLampHitArea(layout.propwashLamp))
                     || CheckCollisionPointRec(mouse, layout.previousEngineButton)
                     || CheckCollisionPointRec(mouse, layout.nextEngineButton)
-                    || CheckCollisionPointRec(mouse, layout.avatarPlate);
+                    || CheckCollisionPointRec(mouse, layout.avatarPlate)
+                    || CheckCollisionPointRec(mouse, layout.audioBufferUpButton)
+                    || CheckCollisionPointRec(mouse, layout.audioBufferDownButton);
     if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
         if (CheckCollisionPointRec(mouse, layout.previousEngineButton)) {
             input.engineChange = -1;
@@ -909,6 +922,14 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
         } else if (CheckCollisionPointRec(mouse, layout.gearDownButton)) {
             input.gearRatioChange -= gearRatioStep;
         }
+        if (CheckCollisionPointRec(mouse, layout.audioBufferUpButton)) {
+            input.audioBufferChange += 1;
+        } else if (CheckCollisionPointRec(mouse, layout.audioBufferDownButton)) {
+            input.audioBufferChange -= 1;
+        }
+    }
+    if (CheckCollisionPointRec(mouse, layout.audioBufferPlate)) {
+        input.audioBufferChange += int(std::round(GetMouseWheelMove()));
     }
     if (CheckCollisionPointRec(mouse, gearSelectorArea(layout))) {
         input.gearRatioChange += gearRatioStep * std::round(GetMouseWheelMove());
@@ -1013,6 +1034,18 @@ void GUI::draw(const EngineDashboardData& data) {
             }
             drawText(name.c_str(), nameLeft, plate.y + plate.height / 2 - 5, 10, cream);
             drawSideArrowButton(layout.nextAvatarButton, true, isPressedOver(layout.avatarPlate));
+        }
+        {
+            const Rectangle& plate = layout.audioBufferPlate;
+            DrawRectangleRec({plate.x + 2, plate.y + 3, plate.width, plate.height}, Fade(BLACK, 0.4f));
+            DrawRectangleRec(plate, brassDark);
+            DrawRectangleRec({plate.x + 2, plate.y + 2, plate.width - 4, plate.height - 4}, {18, 18, 16, 255});
+            drawEngraved("BUFFER", plate.x + 10, plate.y + plate.height / 2 - 5, 10, dimCream);
+            const char* bufferText = !data.audioAvailable ? "N/A" : format("%.0f MS", data.audioBuffer_ms);
+            drawText(bufferText, layout.audioBufferUpButton.x - 8, plate.y + plate.height / 2 - 5, 10, cream,
+                     Align::right);
+            drawArrowButton(layout.audioBufferUpButton, true, isPressedOver(layout.audioBufferUpButton));
+            drawArrowButton(layout.audioBufferDownButton, false, isPressedOver(layout.audioBufferDownButton));
             messageLeft = plate.x + plate.width + 20;
         }
         const float counterLeft = drawCounter(header.x + header.width - 20, header.y + header.height / 2,
@@ -1198,7 +1231,7 @@ void GUI::draw(const EngineDashboardData& data) {
         drawScrew({footer.x + footer.width - 10, footer.y + footer.height / 2}, 3.5f);
         const float textLeft = footer.x + 24;
         drawText("[UP/DOWN] THROTTLE   [PGUP/PGDN] FULL/IDLE   [LEFT/RIGHT] MIXTURE   [SHIFT] FINE   [+/-] VOLUME   "
-                 "[V] MUTE   [G/SHIFT+G] GEAR RATIO   [T/W] TIP VORTEX/PROPWASH SOUND",
+                 "[V] MUTE   [G/SHIFT+G] GEAR RATIO   [T/W] TIP VORTEX/PROPWASH SOUND   [B/SHIFT+B] AUDIO BUFFER",
                  textLeft, footer.y + 8, 10, cream);
         drawText("[S] STARTER (HOLD)   [M] ALL MAGNETOS   [1-9] ONE MAGNETO   [C] CLUTCH   [P/SPACE] PAUSE   [R] RESET   "
                  "[E/SHIFT+E] ENGINE   [A] AVATAR   [ESC] QUIT   MOUSE: DRAG LEVERS, CLICK SWITCHES",

@@ -143,8 +143,9 @@ struct AirflowField {
     engine's simulated time. Staggered (MAC) grid of uniform cubic cells: semi-Lagrangian advection (second order
     backtrace), vorticity confinement against the numerical dissipation of the scheme, and a pressure projection
     by red-black successive over-relaxation, warm started from the previous step. Solid obstacles (engine block,
-    spinner, the engineer girl's body) are voxelised; the domain floor is the stand's deck (free-slip wall) and
-    the other faces are open to the atmosphere (zero pressure, zero-gradient velocity).
+    spinner, the engineer girl's body, the switchable wing behind the engine) are voxelised; the domain floor is
+    the stand's deck (free-slip wall) and the other faces are open to the atmosphere (zero pressure,
+    zero-gradient velocity).
     The blade element propeller is coupled as an actuator disc: the annulus forces it publishes through the
     PropellerAirflowCoupling are spread over the cells of the disc, and the air velocity averaged over the same
     cells comes back as each annulus' inflow and swirl. The pressure on the engine block's surface gives the
@@ -155,15 +156,71 @@ class CFD_simulation {
 public:
     using Vec3 = std::array<float, 3>;
 
+    // A NACA four-digit section; lengths in chords.
+    struct Airfoil {
+        float camber = 0.04f;
+        float camberPosition = 0.4f;
+        float thickness = 0.15f;
+
+        float camberLine(float x) const {
+            if (camber <= 0 || camberPosition <= 0 || camberPosition >= 1) {
+                return 0;
+            }
+            const float p = camberPosition;
+            return x < p ? camber / (p * p) * (2 * p * x - x * x)
+                         : camber / ((1 - p) * (1 - p)) * (1 - 2 * p + 2 * p * x - x * x);
+        }
+
+        // Closed trailing edge.
+        float halfThickness(float x) const {
+            x = std::clamp(x, 0.0f, 1.0f);
+            return 5 * thickness * (0.2969f * std::sqrt(x) - 0.126f * x - 0.3516f * x * x + 0.2843f * x * x * x
+                                    - 0.1036f * x * x * x * x);
+        }
+    };
+
     struct Obstacle {
-        enum class Shape { box, capsule };
+        enum class Shape { box, capsule, wing };
         Shape shape = Shape::box;
-        Vec3 a{};                     // box: centre; capsule: one end of the axis
-        Vec3 b{};                     // box: half extents; capsule: other end
+        Vec3 a{};                     // box: centre; capsule: one end of the axis; wing: leading edge at one end
+        Vec3 b{};                     // box: half extents; capsule: other end; wing: leading edge at the other end
         float radius_m = 0;           // capsule
         bool partOfEngineBlock = false;
+        // Wing: the chord lies in the X-Z plane, the leading edge facing +X into the flow; a positive incidence
+        // raises the leading edge.
+        float chord_m = 0;
+        float incidence_rad = 0;
+        Airfoil airfoil{};
+        // Switched in and out of the flow together while the solver runs.
+        bool switchable = false;
 
-        bool contains(const Vec3& p) const {
+        // A wing grows by margin_m all round, so a section thinner than a cell still blocks the flow.
+        bool contains(const Vec3& p, float margin_m = 0) const {
+            if (shape == Shape::wing) {
+                const Vec3 axis{b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+                const float length = std::sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
+                if (!(length > 0) || !(chord_m > 0)) {
+                    return false;
+                }
+                const float along = ((p[0] - a[0]) * axis[0] + (p[1] - a[1]) * axis[1] + (p[2] - a[2]) * axis[2])
+                                    / length;
+                if (along < -margin_m || along > length + margin_m) {
+                    return false;
+                }
+                const float t = std::clamp(along / length, 0.0f, 1.0f);
+                const float rx = p[0] - (a[0] + t * axis[0]), rz = p[2] - (a[2] + t * axis[2]);
+                const float c = std::cos(incidence_rad), s = std::sin(incidence_rad);
+                const float x = (-c * rx - s * rz) / chord_m;   // toward the trailing edge
+                const float y = (-s * rx + c * rz) / chord_m;   // toward the upper surface
+                const float margin = margin_m / chord_m;
+                if (x < -margin || x > 1 + margin) {
+                    return false;
+                }
+                const float xc = std::clamp(x, 0.0f, 1.0f);
+                const float outside = std::max(0.0f, std::abs(y - airfoil.camberLine(xc)) - airfoil.halfThickness(xc));
+                const float beyond = x - xc;
+                return outside * outside + beyond * beyond <= margin * margin;
+            }
             if (shape == Shape::box) {
                 return std::abs(p[0] - a[0]) <= b[0] && std::abs(p[1] - a[1]) <= b[1] && std::abs(p[2] - a[2]) <= b[2];
             }
@@ -217,20 +274,7 @@ public:
         nz = std::max(8, int(std::lround(size[2] / dx)));
         origin = s.domainMin_m;
         const std::size_t cells = std::size_t(nx) * ny * nz;
-        solid.assign(cells, 0);
-        for (int k = 0; k < nz; ++k) {
-            for (int j = 0; j < ny; ++j) {
-                for (int i = 0; i < nx; ++i) {
-                    const Vec3 centre = cellCentre(i, j, k);
-                    for (const auto& obstacle : s.obstacles) {
-                        if (obstacle.contains(centre)) {
-                            auto& flag = solid[cell(i, j, k)];
-                            flag = std::max<std::uint8_t>(flag, obstacle.partOfEngineBlock ? 2 : 1);
-                        }
-                    }
-                }
-            }
-        }
+        voxelise();
         u.assign(std::size_t(nx + 1) * ny * nz, 0);
         v.assign(std::size_t(nx) * (ny + 1) * nz, 0);
         w.assign(std::size_t(nx) * ny * (nz + 1), 0);
@@ -271,6 +315,11 @@ public:
         const std::scoped_lock lock(fieldMutex);
         return field;
     }
+
+    // Thread-safe; the solver puts the switchable obstacles (the wing) into the flow or takes them out before its
+    // next step. They start in the flow.
+    void setSwitchableObstaclesEnabled(bool enabled) { switchableRequested = enabled; }
+    bool areSwitchableObstaclesEnabled() const { return switchableRequested; }
 
     // Thread-safe; the forces stay applied until replaced.
     void setBodyForces(std::vector<BodyForce> forces) {
@@ -320,6 +369,27 @@ private:
     }
 
     bool isSolid(int i, int j, int k) const { return solid[cell(i, j, k)] != 0; }
+
+    void voxelise() {
+        solid.assign(std::size_t(nx) * ny * nz, 0);
+        for (int k = 0; k < nz; ++k) {
+            for (int j = 0; j < ny; ++j) {
+                for (int i = 0; i < nx; ++i) {
+                    const Vec3 centre = cellCentre(i, j, k);
+                    for (const auto& obstacle : s.obstacles) {
+                        if (obstacle.switchable && !switchableApplied) {
+                            continue;
+                        }
+                        const float margin = obstacle.shape == Obstacle::Shape::wing ? 0.5f * dx : 0.0f;
+                        if (obstacle.contains(centre, margin)) {
+                            auto& flag = solid[cell(i, j, k)];
+                            flag = std::max<std::uint8_t>(flag, obstacle.partOfEngineBlock ? 2 : 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // Trilinear sample of a staggered component on its lattice of sx * sy * sz nodes, in node coordinates.
     static float sampleLattice(const std::vector<float>& f, int sx, int sy, int sz, float gx, float gy, float gz) {
@@ -791,6 +861,11 @@ private:
     }
 
     void advance(const PropellerAirflowCoupling::DiscLoads& loads, float dt, double flowTime_s) {
+        if (const bool requested = switchableRequested; requested != switchableApplied) {
+            // The walls enforced below stop the air in the cells the wing now fills.
+            switchableApplied = requested;
+            voxelise();
+        }
         prepareDisc(loads);
         advect(dt);
         std::fill(accel.begin(), accel.end(), Vec3{});
@@ -879,6 +954,8 @@ private:
     std::atomic<float> stepRate_Hz{0};
     std::atomic<double> skippedTime_s{0};
     std::atomic<bool> stopRequested{false};
+    std::atomic<bool> switchableRequested{true};
+    bool switchableApplied = true;
     std::thread worker;
 
     mutable std::mutex fieldMutex;

@@ -51,6 +51,7 @@ struct EngineDashboardData {
     bool tipVortexSound = true;                   // propeller tip vortex sound switched on
     bool propwashSound = true;                    // propwash sound switched on
     bool audioAvailable = true;
+    float audioBuffer_ms = 100;                   // audio queued ahead of playback; longer rides out stutter
     bool starterEngaged = false;
     bool clutchEngaged = false;
     bool paused = false;
@@ -66,6 +67,7 @@ struct EngineControlInput {
     float mixtureChange = 0;                      // change of the mixture setting (0..1) this frame
     float volumeChange = 0;                       // change of the volume lever (0..1) this frame
     float gearRatioChange = 0;                    // change of the propeller gear ratio this frame
+    int audioBufferChange = 0;                    // steps up / down the audio buffer sizes this frame
     std::optional<float> throttlePosition;        // set while a lever is dragged with the mouse
     std::optional<float> mixturePosition;
     std::optional<float> volumePosition;
@@ -93,6 +95,7 @@ struct EngineControlInput {
         Right / Left       mixture richer / leaner (hold; Shift for fine steps)
         + / -              volume up / down (also on the numeric keypad), V mute
         G / Shift+G        propeller gear ratio up / down
+        B / Shift+B        audio buffer longer / shorter (against playback stutter)
         T / W              propeller tip vortex / propwash sound on / off
         S                  starter (hold)
         M                  all magnetos on / off;  1-9 toggle a single magneto
@@ -104,7 +107,7 @@ struct EngineControlInput {
         Esc                quit
     Mouse: drag the levers, click the magneto switches, the mute lamp and the propeller sound lamps, hold the starter
     button, click the gear ratio arrows or turn the mouse wheel over the gear ratio window, click the arrows on the
-    engine name plate or the avatar plate.
+    engine name plate, the avatar plate or the audio buffer plate (or turn the mouse wheel over the latter).
 */
 class GUI {
 public:

@@ -330,6 +330,14 @@ real time runs in slow motion instead of falling ever further behind; the skippe
 reported by `getSkippedRealTime_s()`. `stopWorkThread()` (also called by the destructor)
 stops and joins the worker and rethrows a simulation error from the worker once.
 
+The optional third argument, `maxStepStretch` (default 1), makes the step adaptive. The worker measures
+its wall time per step, including waits for other threads, and lengthens the step limit to keep that cost
+below about 75 % of the simulated time, up to `maxStepStretch * maxTimeStep_s`. It shrinks back when steps
+become cheap again; `getWorkTimeStepLimit_s()` reports the current limit. The simulator passes 3: a V12
+step costs about 11-14 µs on one core, so a fixed 10 µs step ran at only about 0.6x real time next to the
+CFD and the renderers, and the exhaust sound kept running dry. Up to 30 µs, the V12 and V8 stay within
+about 0.5 % of the 10 µs RPM and power.
+
 While the thread runs, value getters/setters (`getCranckshaftRPM`, `getPipeComponentState`,
 `setMagnetoEnabled`, `setClutchEngaged`, `setCrankshaftExternalTorque_Nm`, ...) are
 mutex-protected and safe to call from other threads. Methods that return references, change
@@ -451,9 +459,17 @@ anti-alias filtered and resampled from the simulation rate to 48 kHz. Then they 
 
 Playback blocks while about `bufferLatency_s` of audio is queued, so a faster-than-real-time simulation is
 paced to real time; a slower one (e.g. an unoptimized Debug build) produces gaps. Use a Release build for
-smooth sound. `synthesizeSamples` returns the samples without playing them. `setVolume(amplitude)` (0 to 1)
+smooth sound. The device queue is a jitter buffer: playback waits until about 60 % of it is filled, and
+pauses to refill whenever it runs dry, so a late chunk causes one gap instead of a stutter on every block. The
+playback speed is nudged by at most 1 % (`maximumRateCorrection`) to hold the queue at that level, which
+absorbs the drift between the simulation clock and the sound card clock. `synthesizeSamples` returns the samples without playing them. `setVolume(amplitude)` (0 to 1)
 scales the output after the limiter; it may be called from any thread and is ramped over 20 ms so it
 does not click.
+`setBufferLatency(seconds)` (10 ms to 2 s) changes the queue length at run time from any thread: the
+audio thread reopens the device with the new size before its next chunk, which leaves a brief gap. A
+longer buffer rides out playback stutter (e.g. when the 3D view or the OS steals CPU time) at the cost
+of more lag between the controls and the sound. In the dashboard, B / Shift+B, the arrows on the BUFFER
+plate or the mouse wheel over it step through 20 ms to 1 s (default 100 ms).
 
 The device backends are in [engine_audio_output.cpp](src/engine_audio_output.cpp): WinMM on Windows
 (MSVC and MinGW, linked to `winmm`) and ALSA on Linux (install `libasound2-dev` or `alsa-lib-devel`; CMake
@@ -513,11 +529,27 @@ for readability. Each exhaust uses the wall temperature of the simulated pipe it
 that pipe's outward exhaust flow; flame bursts require fuel actually burning
 in the pipe with outward flow. The plumes are stylized rather than a fluid simulation.
 
-The view has motion blur. Each frame is drawn as six sub-frames into floating-point images: the current
-moment and five earlier moments spread over roughly the last frame interval. The propeller angle is stepped back
-along the driveshaft speed, and the block pose is interpolated toward the previous frame. A full-screen pass
-averages them. The shutter length (80–115 % of the frame interval) and the sub-frame phase are jittered randomly
+The view has motion blur on the propeller, the only fast mover. The rest of the scene is drawn once per frame
+into a floating-point image and a depth image. The propeller is then drawn 256 times: at the current moment and
+at 255 earlier moments spread over roughly the last frame interval. Its angle is stepped back along the
+driveshaft speed, and the block pose is interpolated toward the previous frame. The propeller mesh is built once
+per frame, and each sub-frame only gets its own transform. Each sub-frame adds its colour, times that pixel's
+shutter weight, into one accumulation image, and is hidden wherever the static scene's depth is nearer. A depth
+pre-pass per sub-frame keeps overlapping parts from counting twice. A full-screen pass then lays the propeller
+over the static scene: the share of a pixel's total shutter weight that the propeller did not cover shows the
+scene behind it. No per-sub-frame images are stored, so the sub-frame count costs propeller draws only. The shutter length (80–115 % of the frame interval) and the sub-frame phase are jittered randomly
 every frame, so the blades do not lock into a "standing propeller" strobe. Press **M** to turn the blur off or on.
+
+By default the mix simulates a rolling shutter, like a phone camera's CMOS sensor read out line by line. Each
+sub-frame's weight is a function of the pixel row: every row sees a tent-shaped exposure window about a third as
+wide as the global shutter's. The window's centre slides over most of the span, from further back in time at the
+top of the image to more recent at the bottom, and each row's weights are normalised to sum to one. The blades
+therefore stay blurred but visibly skew and bend between the top and bottom of the image. Press **R** to switch to
+a global shutter, where every row uses the same wide window over the whole span.
+
+To smooth the ghost copies of the blades, every pixel shifts and stretches its exposure window by a random amount
+in both modes, with a new pattern every frame. In a still screenshot this shows as fine grain; in motion it
+averages into a soft smear.
 
 The propeller wash comes from a coarse CFD grid around the stand. Its boundaries are open to still ambient air:
 air that leaves the box is gone, and air entering it is fresh and at rest. (A periodic boundary would feed the
@@ -557,7 +589,11 @@ You can replace the engineer with any VRM avatar, either VRM 1.0 or VRM 0.x (`.v
 humanoid skeleton). Configuring also downloads more freely licensed avatars to `build/assets/avatars` (checked by
 SHA-256; add more in the `engine_avatar_downloads` list in `CMakeLists.txt`):
 - **Seed-san** (© VirtualCast, Inc., [VRM Public License 1.0](https://vrm.dev/licenses/1.0/), credit required),
-  the VRM 1.0 specification sample.
+  the VRM 1.0 specification sample;
+- **AvatarSample_A** (hoodie T-shirt and shorts) and **AvatarSample_C** (long coat and trousers), VRoid Studio's
+  VRM 0.x sample models (© pixiv Inc., free to use, alter and redistribute under
+  [pixiv's conditions of use](https://vroid.pixiv.help/hc/en-us/articles/4402394424089)), fetched from the
+  [madjin/vrm-samples](https://github.com/madjin/vrm-samples) mirror pinned to one commit.
 
 To add your own:
 - put `.vrm` files into the `avatars` folder next to the executable (created on first start, e.g.
@@ -581,6 +617,7 @@ model you choose (VRoid Hub and similar sites list each model's terms).
 | F (3D view) | Orbit the engine / the engineer |
 | K (3D view) | Cloth skirt on / off |
 | M (3D view) | Motion blur on / off |
+| R (3D view) | Rolling shutter / global shutter for the motion blur |
 | E / Shift+E | Next / previous engine (V8, V12, two-stroke) |
 | A | Next avatar from the `avatars` folder |
 | Up / Down | Open / close the throttle (hold Shift for fine steps) |
@@ -589,6 +626,7 @@ model you choose (VRoid Hub and similar sites list each model's terms).
 | + / - | Louder / quieter |
 | V | Mute / unmute (raising the volume also unmutes) |
 | G / Shift+G | Propeller gear ratio up / down by 0.05 |
+| B / Shift+B | Audio buffer longer / shorter (less stutter vs. less lag) |
 | T | Propeller tip vortex sound on / off |
 | W | Propwash sound on / off |
 | S (hold) | Starter motor |

@@ -11,9 +11,14 @@
 #include <windows.h>
 #include <mmsystem.h>
 
-// WinMM waveOut: a ring of blocks; writing waits until the device has finished playing the oldest one.
+/*
+    WinMM waveOut: a ring of blocks; writing waits until the device has finished playing the oldest one. The device
+    is a jitter buffer: it stays paused until primeBlocks blocks are queued, and pauses again to refill whenever it
+    runs dry, so a late chunk causes one gap instead of a stutter on every block.
+*/
 struct AudioOutput::Implementation {
-    static constexpr std::size_t blockCount = 4;
+    static constexpr std::size_t blockCount = 8;
+    static constexpr std::size_t primeBlocks = 5;   // about 60 % of the buffer is queued before playback starts
 
     HWAVEOUT device = nullptr;
     HANDLE blockDone = nullptr;
@@ -21,10 +26,12 @@ struct AudioOutput::Implementation {
     std::array<std::vector<std::int16_t>, blockCount> blocks;
     std::size_t current = 0;
     std::size_t fill = 0;
+    std::size_t blockSize = 0;
+    bool paused = false;
     bool open = false;
 
     Implementation(unsigned sampleRate_Hz, double bufferLatency_s) {
-        const auto blockSize = std::max<std::size_t>(
+        blockSize = std::max<std::size_t>(
             64, static_cast<std::size_t>(sampleRate_Hz * bufferLatency_s / blockCount));
         WAVEFORMATEX format{};
         format.wFormatTag = WAVE_FORMAT_PCM;
@@ -51,6 +58,8 @@ struct AudioOutput::Implementation {
             waveOutPrepareHeader(device, &headers[i], sizeof(WAVEHDR));
             headers[i].dwFlags |= WHDR_DONE; // free until first queued
         }
+        waveOutPause(device);
+        paused = true;
         open = true;
     }
 
@@ -60,6 +69,9 @@ struct AudioOutput::Implementation {
         }
         if (fill > 0) {
             submit();
+        }
+        if (paused) {
+            waveOutRestart(device);   // play out what is still being primed
         }
         for (auto& header : headers) {
             while (!(header.dwFlags & WHDR_DONE)) {
@@ -81,14 +93,41 @@ struct AudioOutput::Implementation {
         }
     }
 
+    std::size_t blocksInFlight() const {
+        return static_cast<std::size_t>(std::count_if(headers.begin(), headers.end(), [](const WAVEHDR& header) {
+            return !(header.dwFlags & WHDR_DONE);
+        }));
+    }
+
     void submit() {
+        if (!paused && blocksInFlight() == 0) {
+            // The device ran dry: hold the new audio back until the buffer is primed again.
+            waveOutPause(device);
+            paused = true;
+        }
         WAVEHDR& header = headers[current];
         header.dwBufferLength = static_cast<DWORD>(fill * sizeof(std::int16_t));
         header.dwFlags &= ~static_cast<DWORD>(WHDR_DONE);
         waveOutWrite(device, &header, sizeof(WAVEHDR));
         current = (current + 1) % blockCount;
         fill = 0;
+        if (paused && blocksInFlight() >= primeBlocks) {
+            waveOutRestart(device);
+            paused = false;
+        }
     }
+
+    std::size_t queuedSamples() const {
+        std::size_t queued = fill;
+        for (const auto& header : headers) {
+            if (!(header.dwFlags & WHDR_DONE)) {
+                queued += header.dwBufferLength / sizeof(std::int16_t);
+            }
+        }
+        return queued;
+    }
+
+    std::size_t targetQueuedSamples() const { return primeBlocks * blockSize; }
 
     void write(const std::int16_t* samples, std::size_t count) {
         while (count > 0) {
@@ -111,9 +150,11 @@ struct AudioOutput::Implementation {
 #elif defined(ENGINE_AUDIO_USE_ALSA)
 #include <alsa/asoundlib.h>
 
-// ALSA: snd_pcm_writei blocks once the configured latency worth of audio is queued.
+// ALSA: snd_pcm_writei blocks once the configured latency worth of audio is queued; playback starts (and restarts
+// after an underrun) once the buffer is full.
 struct AudioOutput::Implementation {
     snd_pcm_t* device = nullptr;
+    snd_pcm_uframes_t bufferSize = 0;
     bool open = false;
 
     Implementation(unsigned sampleRate_Hz, double bufferLatency_s) {
@@ -128,8 +169,22 @@ struct AudioOutput::Implementation {
             device = nullptr;
             return;
         }
+        snd_pcm_uframes_t periodSize = 0;
+        if (snd_pcm_get_params(device, &bufferSize, &periodSize) < 0) {
+            bufferSize = static_cast<snd_pcm_uframes_t>(sampleRate_Hz * bufferLatency_s);
+        }
         open = true;
     }
+
+    std::size_t queuedSamples() const {
+        const snd_pcm_sframes_t available = snd_pcm_avail_update(device);
+        if (available < 0 || static_cast<snd_pcm_uframes_t>(available) >= bufferSize) {
+            return 0;
+        }
+        return static_cast<std::size_t>(bufferSize - static_cast<snd_pcm_uframes_t>(available));
+    }
+
+    std::size_t targetQueuedSamples() const { return std::max<std::size_t>(1, bufferSize * 6 / 10); }
 
     ~Implementation() {
         if (open) {
@@ -161,6 +216,8 @@ struct AudioOutput::Implementation {
     bool open = false;
     Implementation(unsigned, double) {}
     void write(const std::int16_t*, std::size_t) {}
+    std::size_t queuedSamples() const { return 0; }
+    std::size_t targetQueuedSamples() const { return 1; }
 };
 
 #endif
@@ -176,4 +233,12 @@ void AudioOutput::write(const std::int16_t* samples, std::size_t count) {
     if (implementation->open) {
         implementation->write(samples, count);
     }
+}
+
+std::size_t AudioOutput::getQueuedSamples() const {
+    return implementation->open ? implementation->queuedSamples() : 0;
+}
+
+std::size_t AudioOutput::getTargetQueuedSamples() const {
+    return std::max<std::size_t>(1, implementation->targetQueuedSamples());
 }

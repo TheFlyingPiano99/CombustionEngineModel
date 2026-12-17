@@ -57,11 +57,16 @@ if(NOT EXISTS "${ENGINE_CHARACTER_MODEL}")
     endif()
 endif()
 # More freely usable VRM avatars to choose from (the A key / AVATAR plate cycles through them):
-#   Seed-san (VirtualCast, Inc., VRM Public License 1.0, credit required).
+#   Seed-san (VirtualCast, Inc., VRM Public License 1.0, credit required);
+#   VRoid Studio sample models AvatarSample_A (hoodie) and AvatarSample_C (long coat) (pixiv Inc., free to use,
+#   alter and redistribute under pixiv's sample model conditions of use), from a mirror pinned to one commit.
 # Each entry is "file|url|sha256"; add more freely licensed models the same way.
 set(ENGINE_AVATAR_DIR "${CMAKE_CURRENT_BINARY_DIR}/assets/avatars")
+set(engine_vroid_samples https://raw.githubusercontent.com/madjin/vrm-samples/e16eb187100149a315ad92c3c9968f1d5baa6c7d/vroid/stable)
 set(engine_avatar_downloads
-    "Seed-san.vrm|https://raw.githubusercontent.com/vrm-c/vrm-specification/master/samples/Seed-san/vrm/Seed-san.vrm|624D0D554BC205BBDC33E22A68A2C3C20EDEBB3E573011EAD8878A65E5329B23")
+    "Seed-san.vrm|https://raw.githubusercontent.com/vrm-c/vrm-specification/master/samples/Seed-san/vrm/Seed-san.vrm|624D0D554BC205BBDC33E22A68A2C3C20EDEBB3E573011EAD8878A65E5329B23"
+    "AvatarSample_A.vrm|${engine_vroid_samples}/AvatarSample_A.vrm|B86B0B8A66D48911431D6F920A5211A974226F83AA672ECA3F3DFADE58AC346E"
+    "AvatarSample_C.vrm|${engine_vroid_samples}/AvatarSample_C.vrm|395D5B04696E888F07BC856AE01BF72A974B7E773132C7443DC59D1688045B8A")
 foreach(engine_avatar IN LISTS engine_avatar_downloads)
     string(REPLACE "|" ";" engine_avatar "${engine_avatar}")
     list(GET engine_avatar 0 engine_avatar_name)
@@ -97,7 +102,8 @@ if(ENGINE_VULKAN_VIEW)
     set(engine_shader_dir "${CMAKE_CURRENT_BINARY_DIR}/engine_shaders")
     file(MAKE_DIRECTORY "${engine_shader_dir}")
     foreach(name IN ITEMS engine_scene.vert engine_scene.frag character.vert character.frag
-                          character_outline.vert character_outline.frag dust.frag fullscreen.vert motion_blur.frag)
+                          character_outline.vert character_outline.frag dust.frag fullscreen.vert motion_blur.frag
+                          propeller_blur.vert propeller_blur.frag)
         set(source "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/${name}")
         set(shader "${engine_shader_dir}/${name}.spv")
         add_custom_command(OUTPUT "${shader}" COMMAND "${ENGINE_GLSLC}" "${source}" -o "${shader}"
