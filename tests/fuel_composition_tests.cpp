@@ -2876,6 +2876,7 @@ void radiatorFlowRequiresADrivenCoolantPump() {
     auto engine = createV8AircraftEngine<double>();
     engine.switchOffElectricalSystems();
     engine.soakAtTemperature_K(380);
+    engine.setRadiatorOpening(1);
     const auto radiatorFlow = [&] {
         return engine.getEngineSceneState({0, 0}, {0, 0}).coolant->flow_m3_s;
     };
@@ -2884,8 +2885,7 @@ void radiatorFlowRequiresADrivenCoolantPump() {
         engine.evolveState(1e-5);
     };
     step(0);
-    require(engine.getCoolantState()->thermostatOpening > 0.99, "The hot coolant has an open path through the radiator");
-    near(radiatorFlow(), 0, 0, "An open thermostat cannot circulate coolant when both pumps are stopped");
+    near(radiatorFlow(), 0, 0, "Open radiator valves cannot circulate coolant when both pumps are stopped");
     const auto hasMovingCoolant = [&] {
         const auto scene = engine.getEngineSceneState({0, 0}, {0, 0});
         for (std::size_t i = 0; i < scene.liquidSpans.size(); ++i) {
@@ -2908,6 +2908,50 @@ void radiatorFlowRequiresADrivenCoolantPump() {
         step(0);
     }
     require(radiatorFlow() > 0, "The powered auxiliary pump circulates coolant with the crank stopped");
+
+    auto v12 = createV12AircraftEngine<double>();
+    v12.switchOffElectricalSystems();
+    const auto stepV12 = [&](double speed) {
+        v12.getCrankshaft()->setSpeed_rad_s(speed);
+        v12.evolveState(1e-5);
+    };
+    const auto checkCores = [&](bool flowing) {
+        const auto scene = v12.getEngineSceneState({0, 0}, {0, 0});
+        std::size_t coreCount = 0;
+        double total = 0;
+        for (std::size_t i = 0; i < scene.layout->vessels.size(); ++i) {
+            if (scene.layout->vessels[i].role == VesselRole::radiator) {
+                const double flow = scene.radiatorFlow_m3_s.at(i);
+                if (flowing) {
+                    require(flow > 0, "Each warm V12 radiator must flow from top to bottom with the pump driven");
+                } else {
+                    near(flow, 0, 0, "Neither V12 radiator can flow without both pump head and an open valve");
+                }
+                total += flow;
+                ++coreCount;
+            }
+        }
+        require(coreCount == 2, "Both V12 radiator cores report flow separately to X-ray");
+        require(scene.radiatorValves && scene.radiatorValves->size() == coreCount,
+                "Each V12 radiator inlet has a valve in X-ray");
+        near(total, v12.getCoolantState()->radiatorFlow_m3_s, 1e-12, "The gauge reports the sum of both cores");
+    };
+    v12.soakAtTemperature_K(405);
+    stepV12(150);
+    checkCores(false);
+    require(v12.getCoolantState()->boiling, "The V12 can boil without automatically opening the valves");
+    v12.soakAtTemperature_K(300);
+    v12.setRadiatorOpening(0.5);
+    stepV12(150);
+    const double partialFlow = v12.getCoolantState()->radiatorFlow_m3_s;
+    require(partialFlow > 0, "Manual valves work even when the coolant is cold");
+    v12.setRadiatorOpening(1);
+    stepV12(150);
+    require(v12.getCoolantState()->radiatorFlow_m3_s > partialFlow, "Opening the valves farther increases core flow");
+    require(v12.getCoolantState()->radiatorHeat_W > 0, "Flow through both cores rejects heat to the air");
+    checkCores(true);
+    stepV12(0);
+    checkCores(false);
 }
 
 void fuelSupplyFollowsItsPumpsFromAColdStart() {
@@ -3051,6 +3095,7 @@ void oilAndCoolantCarryTheFrictionHeat() {
     const auto motor = [](double soak_K) {
         auto engine = createV8AircraftEngine<double>({.throttle = 0.1});
         engine.soakAtTemperature_K(soak_K);
+        engine.setRadiatorOpening(soak_K >= 380 ? 1 : 0);
         for (std::size_t magneto = 0; magneto < engine.getMagnetoCount(); ++magneto) {
             engine.setMagnetoEnabled(magneto, false);
         }
@@ -3071,10 +3116,8 @@ void oilAndCoolantCarryTheFrictionHeat() {
     require(warmOil.oilTemperature_K > 360, "The heat the bearings shed must warm the oil");
 
     const auto [hotOil, hotCoolant] = motor(380);
-    require(coldCoolant.thermostatOpening < 0.01 && hotCoolant.thermostatOpening > 0.99,
-            "The thermostat must stay shut while cold and open fully above its range");
     require(hotCoolant.radiatorHeat_W > 10 * std::max(coldCoolant.radiatorHeat_W, 1.0),
-            "An open thermostat must send the coolant through the radiator");
+            "Opening the radiator valves must send coolant through the radiator");
 }}
 
 void engineLayoutMatchesTheCrankPhysics() {
@@ -3186,10 +3229,48 @@ void fluidCircuitsArePlumbedSoundly() {
                 "The galleries are split at the tee takeoffs");
         const auto coolantTopology = hydraulic_network::build(*initialLayout, engine.getFluidCircuit(Circuit::coolant));
         operating.exchangerResistanceMultiplier = std::nullopt;
-        operating.coolantBypassResistance_Pa_s_m3 = 6e6;
+        operating.coolantBypassResistancePerMetre_Pa_s_m4 = 6e6;
         const auto bypassed = hydraulic_network::solve(coolantTopology, operating);
-        require(bypassed.engineFlow_m3_s > 0, "A cold thermostat can circulate coolant internally");
+        require(bypassed.engineFlow_m3_s > 0, "Closing the radiator valves lets coolant circulate internally");
         near(bypassed.exchangerFlow_m3_s, 0, 0, "No flow crosses closed radiator cores");
+        near(bypassed.engineFlow_m3_s, bypassed.pumpFlow_m3_s, 1e-12,
+             "The bypass must not route coolant around the cylinder jackets");
+
+        // The actual X-ray snapshot at the manual crank speed uses only the routed cold loop.
+        engine.switchOffElectricalSystems();
+        engine.soakAtTemperature_K(293);
+        engine.getCrankshaft()->setSpeed_rad_s(10 * std::numbers::pi / 30);
+        engine.evolveState(1e-5);
+        const auto coldScene = engine.getEngineSceneState({0, 0}, {0, 0});
+        require(coldScene.pipeFittings && std::ranges::any_of(*coldScene.pipeFittings, [&](const auto& fitting) {
+                    return isCoolantPipe(fitting.route.role) && fitting.route.path_m.size() >= 3
+                        && fitting.layoutPipe && *fitting.layoutPipe < coldScene.layout->pipes.size()
+                        && isCoolantPipe(coldScene.layout->pipes[*fitting.layoutPipe].role);
+                }), "Connected coolant pipes generate elbow fittings in the scene");
+        const auto coolantReport = engine.getFluidCircuit(Circuit::coolant);
+        for (std::size_t n = 0; n < coolantReport.pipes.size(); ++n) {
+            const auto pipe = coolantReport.pipes[n];
+            const auto role = coldScene.layout->pipes[pipe].role;
+            const bool atRadiator = std::ranges::any_of(coolantReport.ports[n], [&](const auto& port) {
+                return port.kind == fluid_circuit::Port::Kind::vessel
+                    && coldScene.layout->vessels[port.index].role == VesselRole::radiator;
+            });
+            require(!coldScene.liquidSpans[pipe].empty(), "X-ray receives every coolant route");
+            for (const auto& span : coldScene.liquidSpans[pipe]) {
+                if (atRadiator) {
+                    near(span.flow_m3_s, 0, 0, "Cold hand cranking cannot animate a blind radiator leg");
+                } else if (role == PipeRole::coolantJacket || role == PipeRole::coolantBypass) {
+                    require(span.flow_m3_s > 0, "Cold hand cranking circulates through the visible jackets and bypass");
+                }
+            }
+        }
+
+        auto missingJacket = *initialLayout;
+        const auto jacket = std::ranges::find(missingJacket.pipes, PipeRole::coolantJacket, &PipeRoute<double>::role);
+        require(jacket != missingJacket.pipes.end(), "The factory routes the water jacket explicitly");
+        missingJacket.pipes.erase(jacket);
+        require(!fluid_circuit::analyse(missingJacket, Circuit::coolant).sound(),
+                "An end inside the casting does not substitute for a connected coolant jacket");
 
         // A pipe end left in mid-air is a leak: the layout is refused and nothing changes.
         auto leaking = *engine.getEngineLayout();
@@ -3256,7 +3337,15 @@ void fluidCircuitsArePlumbedSoundly() {
         const auto editedReport = fluid_circuit::analyse(layout, Circuit::coolant);
         const auto editedTopology = hydraulic_network::build(layout, editedReport);
         operating.exchangerResistanceMultiplier = 1;
-        operating.coolantBypassResistance_Pa_s_m3 = std::nullopt;
+        operating.coolantBypassResistancePerMetre_Pa_s_m4 = std::nullopt;
+        const auto hot = hydraulic_network::solve(coolantTopology, operating);
+        for (const auto& segment : hot.segments) {
+            if (initialLayout->pipes[segment.pipe].role == PipeRole::coolantBypass) {
+                near(segment.flow_m3_s, 0, 0, "Fully open radiator valves close the routed bypass");
+            } else {
+                require(segment.flow_m3_s > 0, "All factory jacket and radiator lines flow once hot");
+            }
+        }
         const auto editedFlow = hydraulic_network::solve(editedTopology, operating);
         const auto core = std::ranges::find(editedFlow.vessels, radiator, &hydraulic_network::Solution<double>::Vessel::vessel);
         require(core != editedFlow.vessels.end(), "The disconnected core still has hydraulic ports");

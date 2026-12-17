@@ -115,6 +115,9 @@ struct EngineDashboardData {
     float oilTemperature_K = 0;                   // oil sump temperature
     float oilPressure_kPa = 0;                    // oil gallery gauge pressure
     float coolantTemperature_K = 0;               // coolant jacket temperature
+    float radiatorFlow_m3_s = 0;
+    float radiatorOpening = 0;
+    bool coolantBoiling = false;
     std::optional<EngineBlockPose<float>> engineBlockPose;
     float throttle = 0;
     float mixture = 0;
@@ -159,6 +162,7 @@ struct EngineControlInput {
     float pitchChange_deg = 0;                    // change of the commanded propeller blade angle this frame
     std::optional<float> throttlePosition;        // set while a lever is dragged with the mouse
     std::optional<float> mixturePosition;
+    std::optional<float> radiatorPosition;
     std::optional<float> volumePosition;
     bool toggleMute = false;
     bool toggleTipVortexSound = false;
@@ -238,7 +242,7 @@ public:
     // False once the user closed the window (close button or Esc).
     bool isOpen() const;
 
-    EngineControlInput readInput(std::size_t magnetoCount);
+    EngineControlInput readInput(std::size_t magnetoCount, bool hasCoolingSystem);
 
     // Draws one frame and records the readings in the strip chart history.
     void draw(const EngineDashboardData& data);
@@ -275,7 +279,7 @@ private:
     void drawPlots(float x, float y, float width, float height, const EngineDashboardData& data) const;
 
     std::deque<HistoryPoint> history;
-    int draggedLever = -1;                        // lever held by the mouse: throttle or mixture
+    int draggedLever = -1;
     bool draggingVolume = false;
     std::array<DialogState, dialogCount> dialogs{};
     std::vector<Dialog> dialogOrder;              // open dialogs, the topmost last

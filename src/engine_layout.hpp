@@ -69,7 +69,15 @@ struct CylinderLayout {
     }
 };
 
-enum class PipeRole { intake, airInlet, exhaust, transfer, oilFeed, oilReturn, coolantSupply, coolantReturn, fuelSupply };
+enum class PipeRole {
+    intake, airInlet, exhaust, transfer, oilFeed, oilReturn, coolantSupply, coolantReturn, fuelSupply,
+    coolantJacket, coolantBypass
+};
+
+constexpr bool isCoolantPipe(PipeRole role) {
+    return role == PipeRole::coolantSupply || role == PipeRole::coolantReturn
+        || role == PipeRole::coolantJacket || role == PipeRole::coolantBypass;
+}
 
 constexpr bool isGasPipe(PipeRole role) {
     return role == PipeRole::intake || role == PipeRole::airInlet || role == PipeRole::exhaust
@@ -98,6 +106,19 @@ struct PipeRoute {
             length += std::sqrt(dx * dx + dy * dy + dz * dz);
         }
         return length;
+    }
+    LayoutPoint<T> pointAt_m(T distance) const {
+        for (std::size_t i = 1; i < path_m.size(); ++i) {
+            const auto& a = path_m[i - 1];
+            const auto& b = path_m[i];
+            const T length = std::hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+            if (length > T(0) && distance <= length) {
+                const T f = std::max(T(0), distance) / length;
+                return {std::lerp(a[0], b[0], f), std::lerp(a[1], b[1], f), std::lerp(a[2], b[2], f)};
+            }
+            distance -= length;
+        }
+        return path_m.back();
     }
 };
 

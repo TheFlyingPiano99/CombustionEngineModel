@@ -680,7 +680,7 @@ The contents are colour-coded:
 - **Oil:** shows its temperature.
 - **Coolant:** turns white when it boils.
 - **Flow:** dashes move along the oil and coolant pipes with the flow. Coolant dashes are absent with no
-  radiator flow, even if the thermostat is open.
+  radiator flow, even if the coolant lever is open.
 
 The exterior headers, ejector stubs and expansion chamber also follow the layout routes.
 
@@ -778,9 +778,10 @@ shakes on its mounts it drags the cables along. The twisted strands show the cab
 ### Oil and coolant circuits
 
 The oil and coolant systems are plumbing, not just numbers ([fluid_circuit.hpp](src/fluid_circuit.hpp)). Each end
-of an oil or coolant pipe must land in one of its circuit's vessels (pump, tank, cooler, radiator, header tank),
-on another pipe of the same circuit (a tee), at a journal bearing, or inside the shell, where the block's
-drillings and jackets carry it on. An end in mid-air is a leak, and `setLayout` refuses a layout with leaks or
+of an oil or coolant pipe must land in one of its circuit's vessels (pump, tank, cooler, radiator, header tank)
+or join another pipe of the same circuit. Only oil pipes may terminate at a journal bearing or in the shell.
+Coolant jackets and the radiator bypass are explicit routes, visible in X-ray. An unconnected end is a leak,
+and `setLayout` refuses a layout with leaks or
 with a pump that is not on a closed loop through the engine. A radiator or oil cooler that is not on a closed
 loop, because it is a dead end or not piped at all, carries no flow: the coolant system counts only the radiator
 face area on the loop, and a bypassed oil cooler rejects no heat.
@@ -788,11 +789,24 @@ face area on the loop, and a bypassed oil cooler rejects no heat.
 The [hydraulic solver](src/hydraulic_network.hpp) splits pipes at their tees and solves conservation of volume
 at each joint and pressure balance around each loop. Bore, length and viscosity set line resistance, with
 turbulent losses linearized at a reference flow. Mechanical and electric pump delivery contribute pressure
-head, limited by pump capacity and the oil relief setting. The coolant thermostat restricts the radiator
-route and opens an internal return bypass while cold. The solved radiator flow determines heat rejection,
+head, limited by pump capacity and the oil relief setting. The radiator valves start shut, so hand cranking
+circulates coolant through the jackets and bypass only until the operator opens them. The solved radiator flow determines heat rejection,
 and solved gallery flow supplies the oil film and cooling model. X-ray dashes follow the signed flow of
-each individual pipe section; an unpowered passive loop or a dead end has no moving dashes. The layout editor
+each individual pipe section. Oil, coolant, and fuel flow rings remain visible in X-ray and hold their position
+when flow stops, including in unpowered passive loops and dead ends. Pipe elbows share their parent pipe's
+material, including heat tint and faint X-ray transparency for the exhaust. The layout editor
 shows endpoint pressures and signed flow for a selected oil or coolant pipe.
+
+The **COOLANT** lever beside **MIXTURE** sets the radiator valves on the V8 and V12. Opening it also closes
+the bypass progressively. Temperature never moves the valves. The coolant gauge shows total radiator flow
+in L/min and marks **BOIL** when the coolant reaches its modeled boiling point (390 K on the V8, 400 K on
+the V12). X-ray shows the moving valve plates and each core's solved flow. Above the boiling point, vapor
+blanketing progressively reduces jacket heat transfer. Hot oil loses film strength, and thermal expansion
+can push the pistons into liner contact, raising friction sharply. This can pull RPM down without a scripted
+temperature-triggered power cut.
+
+Pipe elbows within a route follow its centerline. Separate joined routes get rounded fittings from the
+hydraulic junctions, the fuel feed tees, or contacting gas routes that share a volume or a gas connection.
 
 ### Mass from the layout and the procedural shell
 

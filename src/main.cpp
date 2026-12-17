@@ -395,6 +395,9 @@ namespace {
         } else if (input.mixtureChange != 0) {
             engine.setMixture(std::clamp(engine.getMixture() + input.mixtureChange, 0.0f, 1.0f));
         }
+        if (input.radiatorPosition) {
+            engine.setRadiatorOpening(*input.radiatorPosition);
+        }
         // The inertia starter's spring-loaded switch winds the flywheel while held down, meshes the jaw while held
         // up and lets the flywheel coast in the middle; an electric starter cranks while either is held. Neither
         // can spin the engine past cranking speed.
@@ -686,7 +689,7 @@ int main(int argc, char** argv) {
             const auto now = std::chrono::steady_clock::now();
             const float frameTime_s = std::chrono::duration<float>(now - previousFrame).count();
             previousFrame = now;
-            const auto input = gui.readInput(engine.getMagnetoCount());
+            const auto input = gui.readInput(engine.getMagnetoCount(), engine.getCoolantState().has_value());
 
             // The editor dialog's arrows: a layout change goes into the running engine, a design change rebuilds it.
             bool rebuild = false;
@@ -932,6 +935,9 @@ int main(int argc, char** argv) {
             }
             const auto coolant = engine.getCoolantState();
             data.hasCoolingSystem = coolant.has_value();
+            data.radiatorFlow_m3_s = coolant ? coolant->radiatorFlow_m3_s : 0.0f;
+            data.radiatorOpening = coolant ? coolant->radiatorOpening : 0.0f;
+            data.coolantBoiling = coolant && coolant->boiling;
             data.coolantTemperature_K = coolant ? coolant->temperature_K : std::numeric_limits<float>::quiet_NaN();
             data.throttle = engine.getThrottle();
             data.mixture = engine.getMixture();

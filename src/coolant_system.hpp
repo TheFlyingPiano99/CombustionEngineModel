@@ -14,13 +14,12 @@
 #include "pipe_component.hpp"
 
 /*
-    Liquid cooling loop: water-glycol in the cylinder jackets, a crank-driven pump, a wax thermostat and a
+    Liquid cooling loop: water-glycol in the cylinder jackets, a crank-driven pump, manual radiator valves and a
     radiator in the propeller slipstream.
     The coolant and the block metal wetted by it form one thermal mass. It takes exactly the heat the cylinder
     walls give to their jackets (each jacket is the wall's external side, held at the coolant temperature) and
     the oil cooler's heat, and gives heat to the air through the radiator and the block surface.
-    The thermostat keeps the radiator shut (only a leak passes) until the coolant reaches its opening
-    temperature, so a cold engine warms up quickly; fully open, the pump flow goes through the radiator.
+    The operator sets the radiator opening. Closing it opens the bypass; fully open, the pump feeds the radiator.
     The radiator is a crossflow exchanger (epsilon-NTU, both fluids unmixed). Its air speed is the mean speed
     through the radiator cores in the airflow simulation when one runs around the engine, otherwise an estimate
     from the propeller slipstream; its conductance grows with the air speed (Re^0.8). Above the boiling point at the pressure cap the
@@ -36,9 +35,6 @@ struct CoolantSystemParameters {
     T initialTemperature_K = T(Constants::roomTemperature_Kelvin);
     T pumpDisplacement_m3_per_rad = T(1.5e-5); // per crankshaft radian
     T auxiliaryPumpFlow_m3_s = T(1.2e-3);      // the electric auxiliary pump's at its rated speed, if fitted
-    T thermostatOpening_K = T(355);
-    T thermostatFullyOpen_K = T(368);
-    T thermostatLeak = T(0.03);                // radiator share of the pump flow while shut
     T radiatorFaceArea_m2 = T(0.3);
     T radiatorConductance_W_K = T(3000);       // UA at the reference air speed
     T referenceAirSpeed_m_s = T(25);
@@ -61,7 +57,7 @@ struct CoolantState {
     T cylinderHeat_W;          // from the cylinder walls, smoothed (~0.2 s)
     T oilCoolerHeat_W;         // from the oil, smoothed
     T radiatorHeat_W;          // to the air, smoothed
-    T thermostatOpening;       // 0 shut .. 1 fully open
+    T radiatorOpening;         // 0 shut .. 1 fully open
     T radiatorAirSpeed_m_s;
     T radiatorFlow_m3_s;
     bool boiling;
@@ -95,9 +91,8 @@ public:
         const T oilHeat_J = lubrication ? lubrication->takeCoolerHeat_J() : T(0);
 
         const T coolant = T(temperature_K);
-        opening = thermostatOpening();
         radiatorFlow_m3_s = networkRadiatorFlow_m3_s.value_or(
-            (mechanicalPumpFlow_m3_s() + auxiliaryFlow_m3_s) * radiatorShare());
+            (mechanicalPumpFlow_m3_s() + auxiliaryFlow_m3_s) * radiatorOpening);
         const auto* propeller = driveshaft ? driveshaft->getPropeller() : nullptr;
         const auto simulated = propeller ? propeller->getRadiatorAirSpeed_m_s() : std::optional<T>{};
         airSpeed_m_s = std::max(p.minimumAirSpeed_m_s,
@@ -134,11 +129,17 @@ public:
     T auxiliaryPumpFlow_m3_s() const { return auxiliaryFlow_m3_s; }
     T density_kg_m3() const { return p.coolantDensity_kg_m3; }
     T viscosity_Pas() const { return T(0.002) * std::exp(T(-0.02) * std::clamp(T(temperature_K) - T(293), T(-40), T(85))); }
-    T radiatorShare() const { return p.thermostatLeak + (T(1) - p.thermostatLeak) * thermostatOpening(); }
+    T getRadiatorOpening() const { return radiatorOpening; }
+    void setRadiatorOpening(T opening) {
+        if (!(opening >= T(0) && opening <= T(1))) {
+            throw std::invalid_argument("Radiator opening must be between 0 and 1");
+        }
+        radiatorOpening = opening;
+    }
     void setNetworkRadiatorFlow(std::optional<T> flow_m3_s) { networkRadiatorFlow_m3_s = flow_m3_s; }
 
     CoolantState<T> getState() const {
-        return {T(temperature_K), meanCylinderHeat_W, meanOilHeat_W, meanRadiatorHeat_W, opening, airSpeed_m_s,
+        return {T(temperature_K), meanCylinderHeat_W, meanOilHeat_W, meanRadiatorHeat_W, radiatorOpening, airSpeed_m_s,
                 radiatorFlow_m3_s, T(temperature_K) >= p.boilingTemperature_K};
     }
 
@@ -171,10 +172,6 @@ public:
     T getRadiatorFaceArea_m2() const { return p.radiatorFaceArea_m2; }
 
 private:
-    T thermostatOpening() const {
-        return smoothStep((T(temperature_K) - p.thermostatOpening_K) / (p.thermostatFullyOpen_K - p.thermostatOpening_K));
-    }
-
     std::optional<T> networkRadiatorFlow_m3_s;
     static constexpr T smoothingTime_s = T(0.2);
     static constexpr T vapourBlanketRange_K = T(10);
@@ -201,8 +198,7 @@ private:
         const auto positive = [](T value) { return std::isfinite(value) && value > T(0); };
         if (!positive(p.coolantMass_kg) || !positive(p.coolantSpecificHeat_J_kgK) || !positive(p.coolantDensity_kg_m3)
             || !(p.blockHeatCapacity_J_K >= T(0)) || !positive(p.initialTemperature_K)
-            || !(p.pumpDisplacement_m3_per_rad >= T(0)) || !positive(p.thermostatOpening_K)
-            || !(p.thermostatFullyOpen_K > p.thermostatOpening_K) || !(p.thermostatLeak >= T(0) && p.thermostatLeak <= T(1))
+            || !(p.pumpDisplacement_m3_per_rad >= T(0))
             || !(p.radiatorFaceArea_m2 >= T(0)) || !(p.radiatorConductance_W_K >= T(0))
             || !positive(p.referenceAirSpeed_m_s) || !(p.slipstreamFactor >= T(0)) || !positive(p.coreSpeedRatio)
             || !positive(p.minimumAirSpeed_m_s)
@@ -221,7 +217,7 @@ private:
     LubricationSystem<T>* lubrication;
     std::vector<VesselLayout<T>> radiators;
     double temperature_K;  // double: per-step changes are below float resolution
-    T opening = T(0);
+    T radiatorOpening = T(0);
     T radiatorFlow_m3_s = T(0);
     T auxiliaryFlow_m3_s = T(0);
     T airSpeed_m_s = T(0);

@@ -47,8 +47,8 @@ struct Parameters {
     T oilGalleryConductance_m3 = T(3.9e-11);  // all modeled feed clearances in parallel; zero omits the loss
     T exchangerResistance_Pa_s_m3 = T(1e6);  // nominal core loss; coolant cores scale inversely with face area
     std::optional<T> exchangerResistanceMultiplier = T(1);  // nullopt physically closes all core passages
-    T jacketResistance_Pa_s_m3 = T(1e6);
-    std::optional<T> coolantBypassResistance_Pa_s_m3;         // thermostat return inside the engine
+    T jacketResistancePerMetre_Pa_s_m4 = T(1e6);
+    std::optional<T> coolantBypassResistancePerMetre_Pa_s_m4; // nullopt closes the routed bypass
 };
 
 template<class T>
@@ -63,6 +63,7 @@ struct Topology {
         std::size_t from, to;
         T from_m, to_m;                      // arclength along PipeRoute::path_m
         std::vector<Bore> bores;
+        PipeRole role;
     };
     struct Vessel {
         std::size_t vessel;
@@ -83,9 +84,10 @@ struct Topology {
 
     fluid_circuit::Circuit circuit{};
     std::size_t nodeCount{};
-    std::size_t engineFeed{}, engineDrain{};
+    std::size_t engineDrain{};
     std::optional<std::size_t> reference;
     std::vector<Segment> segments;
+    std::vector<std::size_t> pipeJunctions;    // nodes created by pipe-to-pipe connections
     std::vector<Vessel> vessels;
     std::vector<EnginePort> enginePorts;
 };
@@ -119,7 +121,7 @@ struct Solution {
     std::vector<std::size_t> components;
     T pumpFlow_m3_s{};
     T engineFlow_m3_s{};
-    T enginePressure_Pa{};                  // drop across jacket or mean pressure above the oil case at its feeds
+    T enginePressure_Pa{};                  // mean pressure above the oil case at its feeds
     T exchangerFlow_m3_s{};                 // sum of flow magnitudes across all exchanger cores
 };
 
@@ -233,7 +235,6 @@ Topology<T> build(const EngineLayout<T>& layout, const fluid_circuit::Report& re
     const bool oil = report.circuit == Circuit::oil;
     detail::Junctions nodes;
     topology.engineDrain = nodes.add();
-    topology.engineFeed = oil ? topology.engineDrain : nodes.add();
     for (const std::size_t index : report.vessels) {
         const auto& vessel = layout.vessels.at(index);
         const auto role = vessel.role;
@@ -355,12 +356,14 @@ Topology<T> build(const EngineLayout<T>& layout, const fluid_circuit::Report& re
                     }
                 }
                 if (!exact.empty()) {
+                    topology.pipeJunctions.push_back(node);
                     for (const auto& [m, p] : exact) {
                         routes[m].cuts.push_back({p.along_m, node});
                     }
                     continue;
                 }
                 if (closest) {
+                    topology.pipeJunctions.push_back(node);
                     routes[closest->first].cuts.push_back({closest->second.along_m, node});
                     continue;
                 }
@@ -390,8 +393,8 @@ Topology<T> build(const EngineLayout<T>& layout, const fluid_circuit::Report& re
                     }
                 }
                 topology.enginePorts.push_back({report.pipes[n], end, node, feed, bearing, camshaft, drain});
-                if (!(oil && feed)) {
-                    nodes.join(node, feed ? topology.engineFeed : drain);
+                if (!feed) {
+                    nodes.join(node, drain);
                 }
             }
         }
@@ -411,7 +414,7 @@ Topology<T> build(const EngineLayout<T>& layout, const fluid_circuit::Report& re
                 continue;
             }
             typename Topology<T>::Segment segment{report.pipes[n], previous.node, cut.node,
-                                                  previous.along_m, cut.along_m, {}};
+                                                  previous.along_m, cut.along_m, {}, pipe.role};
             for (std::size_t i = 1; i < route.lengths.size(); ++i) {
                 const T a = std::max(previous.along_m, route.lengths[i - 1]);
                 const T b = std::min(cut.along_m, route.lengths[i]);
@@ -443,7 +446,6 @@ Topology<T> build(const EngineLayout<T>& layout, const fluid_circuit::Report& re
         }
         return id;
     };
-    topology.engineFeed = compact(topology.engineFeed);
     topology.engineDrain = compact(topology.engineDrain);
     if (topology.reference) {
         topology.reference = compact(*topology.reference);
@@ -452,6 +454,12 @@ Topology<T> build(const EngineLayout<T>& layout, const fluid_circuit::Report& re
         segment.from = compact(segment.from);
         segment.to = compact(segment.to);
     }
+    for (auto& junction : topology.pipeJunctions) {
+        junction = compact(junction);
+    }
+    std::ranges::sort(topology.pipeJunctions);
+    const auto duplicates = std::ranges::unique(topology.pipeJunctions);
+    topology.pipeJunctions.erase(duplicates.begin(), duplicates.end());
     for (auto& vessel : topology.vessels) {
         vessel.inlet = compact(vessel.inlet);
         vessel.outlet = compact(vessel.outlet);
@@ -471,11 +479,11 @@ Solution<T> solve(const Topology<T>& topology, const Parameters<T>& p) {
     }
     const auto positive = [](T x) { return std::isfinite(x) && x > T(0); };
     if (!positive(p.viscosity_Pas) || !positive(p.pumpResistance_Pa_s_m3)
-        || !positive(p.exchangerResistance_Pa_s_m3) || !positive(p.jacketResistance_Pa_s_m3)
+        || !positive(p.exchangerResistance_Pa_s_m3) || !positive(p.jacketResistancePerMetre_Pa_s_m4)
         || !std::isfinite(p.pumpPressureRise_Pa) || !std::isfinite(p.oilGalleryConductance_m3)
         || p.oilGalleryConductance_m3 < T(0)
         || (p.exchangerResistanceMultiplier && !positive(*p.exchangerResistanceMultiplier))
-        || (p.coolantBypassResistance_Pa_s_m3 && !positive(*p.coolantBypassResistance_Pa_s_m3))) {
+        || (p.coolantBypassResistancePerMetre_Pa_s_m4 && !positive(*p.coolantBypassResistancePerMetre_Pa_s_m4))) {
         throw std::invalid_argument("Invalid hydraulic network operating parameters");
     }
     const bool oil = topology.circuit == fluid_circuit::Circuit::oil;
@@ -497,21 +505,29 @@ Solution<T> solve(const Topology<T>& topology, const Parameters<T>& p) {
         branches.push_back({node(from), node(to), r, rise});
         return i;
     };
+    std::vector<std::optional<std::size_t>> pipeBranches;
     for (const auto& segment : topology.segments) {
+        if (segment.role == PipeRole::coolantBypass && !p.coolantBypassResistancePerMetre_Pa_s_m4) {
+            pipeBranches.emplace_back(std::nullopt);
+            continue;
+        }
         T r{};
         for (const auto& bore : segment.bores) {
             r += detail::boreResistance<T>(bore, p);
         }
-        add(segment.from, segment.to, r);
+        if (segment.role == PipeRole::coolantJacket || segment.role == PipeRole::coolantBypass) {
+            const T length = segment.to_m - segment.from_m;
+            const T restriction = segment.role == PipeRole::coolantJacket
+                ? p.jacketResistancePerMetre_Pa_s_m4 : *p.coolantBypassResistancePerMetre_Pa_s_m4;
+            r += restriction * length;
+        }
+        pipeBranches.emplace_back(add(segment.from, segment.to, r));
     }
     std::vector<std::optional<std::size_t>> vesselBranches;
     for (const auto& vessel : topology.vessels) {
         if (detail::pump(vessel.role)) {
             vesselBranches.emplace_back(add(vessel.inlet, vessel.outlet, p.pumpResistance_Pa_s_m3,
                                             p.pumpPressureRise_Pa));
-            if (!oil && p.coolantBypassResistance_Pa_s_m3) {
-                add(topology.engineDrain, vessel.inlet, *p.coolantBypassResistance_Pa_s_m3);
-            }
         } else if (detail::exchanger(vessel.role) && p.exchangerResistanceMultiplier) {
             const T areaFactor = vessel.faceArea_m2 > T(0) ? T(0.15) / vessel.faceArea_m2 : T(1);
             vesselBranches.emplace_back(add(vessel.inlet, vessel.outlet,
@@ -520,7 +536,6 @@ Solution<T> solve(const Topology<T>& topology, const Parameters<T>& p) {
             vesselBranches.emplace_back(std::nullopt);
         }
     }
-    std::optional<std::size_t> jacket;
     std::vector<std::optional<std::size_t>> clearances(topology.enginePorts.size());
     if (oil && p.oilGalleryConductance_m3 > T(0)) {
         const T r = p.viscosity_Pas * T(feeds) / p.oilGalleryConductance_m3;
@@ -530,15 +545,18 @@ Solution<T> solve(const Topology<T>& topology, const Parameters<T>& p) {
                 clearances[i] = add(port.node, port.drain, r);
             }
         }
-    } else if (!oil) {
-        jacket = add(topology.engineFeed, topology.engineDrain, p.jacketResistance_Pa_s_m3);
     }
     auto solved = solveCircuitNetwork<T>(topology.nodeCount, branches, topology.reference);
     const auto pressure = [&](std::size_t index) { return solved.potentials[node(index)]; };
     for (std::size_t i = 0; i < topology.segments.size(); ++i) {
         const auto& seg = topology.segments[i];
-        result.segments.push_back({seg.pipe, seg.from_m, seg.to_m, solved.flows[i], pressure(seg.from),
-                                   pressure(seg.to), branches[i].resistance});
+        const auto branch = pipeBranches[i];
+        const T q = branch ? solved.flows[*branch] : T(0);
+        result.segments.push_back({seg.pipe, seg.from_m, seg.to_m, q, pressure(seg.from),
+                                   pressure(seg.to), branch ? branches[*branch].resistance : T(0)});
+        if (seg.role == PipeRole::coolantJacket && (i == 0 || topology.segments[i - 1].pipe != seg.pipe)) {
+            result.engineFlow_m3_s += q;
+        }
     }
     for (std::size_t i = 0; i < topology.vessels.size(); ++i) {
         const auto& vessel = topology.vessels[i];
@@ -556,7 +574,7 @@ Solution<T> solve(const Topology<T>& topology, const Parameters<T>& p) {
         if (clearances[i]) {
             q = solved.flows[*clearances[i]];
         } else {
-            q = (port.end == 0 ? -T(1) : T(1)) * solved.flows[port.segment];
+            q = (port.end == 0 ? -T(1) : T(1)) * solved.flows[*pipeBranches[port.segment]];
         }
         const T pressure_Pa = pressure(port.node);
         result.enginePorts.push_back({port.pipe, port.end, port.feed, port.bearing, q, pressure_Pa, port.camshaft});
@@ -567,9 +585,6 @@ Solution<T> solve(const Topology<T>& topology, const Parameters<T>& p) {
     }
     if (oil && feeds > 0) {
         result.enginePressure_Pa /= T(feeds);
-    } else if (jacket) {
-        result.engineFlow_m3_s = solved.flows[*jacket];
-        result.enginePressure_Pa = pressure(topology.engineFeed) - pressure(topology.engineDrain);
     }
     result.nodePressures_Pa = std::move(solved.potentials);
     result.components = std::move(solved.components);

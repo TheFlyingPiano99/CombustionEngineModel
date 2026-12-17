@@ -311,6 +311,8 @@ namespace engine_editor {
         case PipeRole::oilReturn: return "OIL RETURN";
         case PipeRole::coolantSupply: return "COOLANT SUPPLY";
         case PipeRole::coolantReturn: return "COOLANT RETURN";
+        case PipeRole::coolantJacket: return "COOLANT JACKET";
+        case PipeRole::coolantBypass: return "COOLANT BYPASS";
         case PipeRole::fuelSupply: return "FUEL SUPPLY";
         }
         return "PIPE";

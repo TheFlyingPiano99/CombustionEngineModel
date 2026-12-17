@@ -622,7 +622,7 @@ namespace {
         Vector2 superchargerLamp;
         Vector2 superchargerGearLamp;
         Vector2 superchargerSlipLamp;
-        std::array<Rectangle, 2> leverSlots;   // throttle, mixture
+        std::array<Rectangle, 3> leverSlots;   // throttle, mixture, coolant
         Rectangle volumePlate;
         Rectangle volumeTrack;
         Vector2 muteLamp;
@@ -656,7 +656,7 @@ namespace {
         Rectangle pitchFineButton;
     };
 
-    Layout computeLayout(std::size_t magnetoCount) {
+    Layout computeLayout(std::size_t magnetoCount, bool hasCoolingSystem) {
         const float width = float(GetScreenWidth());
         const float height = float(GetScreenHeight());
         Layout layout;
@@ -679,8 +679,9 @@ namespace {
         layout.superchargerSlipLamp = {gaugeX + 462, driveMiddle};
 
         const Rectangle& quadrant = layout.quadrantPlate;
-        for (std::size_t lever = 0; lever < layout.leverSlots.size(); ++lever) {
-            const float cx = quadrant.x + quadrant.width * float(1 + 2 * lever) / 4;
+        const std::size_t leverCount = hasCoolingSystem ? 3 : 2;
+        for (std::size_t lever = 0; lever < leverCount; ++lever) {
+            const float cx = quadrant.x + quadrant.width * (float(lever) + 0.5f) / float(leverCount);
             layout.leverSlots[lever] = {cx - 6, quadrant.y + 58, 12, std::max(20.0f, quadrant.height - 58 - 88)};
         }
 
@@ -1251,7 +1252,7 @@ namespace {
     }
 }
 
-EngineControlInput GUI::readInput(std::size_t magnetoCount) {
+EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSystem) {
     EngineControlInput input;
     const float frameTime_s = std::min(GetFrameTime(), 0.1f);
     const bool fine = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
@@ -1325,7 +1326,10 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
     }
 
     // The floating dialogs sit above the panel: when they take the mouse the panel sees it nowhere, not pressed.
-    const Layout layout = computeLayout(magnetoCount);
+    const Layout layout = computeLayout(magnetoCount, hasCoolingSystem);
+    if (!hasCoolingSystem && draggedLever == 2) {
+        draggedLever = -1;
+    }
     const bool dialogsTookMouse = readDialogInput(input);
     const bool dialogsShown = shownSettings.has_value();
     bool overDialogButton = false;
@@ -1387,7 +1391,7 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
         } else if (CheckCollisionPointRec(mouse, layout.nextEngineButton)) {
             input.engineChange = 1;
         }
-        for (std::size_t lever = 0; lever < layout.leverSlots.size(); ++lever) {
+        for (std::size_t lever = 0; lever < (hasCoolingSystem ? 3u : 2u); ++lever) {
             if (CheckCollisionPointRec(mouse, leverHitArea(layout.leverSlots[lever]))) {
                 draggedLever = int(lever);
             }
@@ -1447,7 +1451,8 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
     if (draggedLever >= 0) {
         const Rectangle& slot = layout.leverSlots[std::size_t(draggedLever)];
         const float position = std::clamp(1 - (mouse.y - slot.y) / slot.height, 0.0f, 1.0f);
-        (draggedLever == 0 ? input.throttlePosition : input.mixturePosition) = position;
+        (draggedLever == 0 ? input.throttlePosition : draggedLever == 1 ? input.mixturePosition
+                                                                       : input.radiatorPosition) = position;
     }
     if (draggingVolume) {
         input.volumePosition = std::clamp((mouse.x - volumeTrack.x) / volumeTrack.width, 0.0f, 1.0f);
@@ -1456,7 +1461,8 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount) {
         input.starterSwitch = mouse.y < layout.starterButton.y ? 1 : -1;   // the upper / lower half of the switch
     }
 
-    for (const auto& slot : layout.leverSlots) {
+    for (std::size_t i = 0; i < (hasCoolingSystem ? 3u : 2u); ++i) {
+        const auto& slot = layout.leverSlots[i];
         hovering = hovering || CheckCollisionPointRec(mouse, leverHitArea(slot));
     }
     for (std::size_t magneto = 0; magneto < layout.magnetoSwitches.size(); ++magneto) {
@@ -1501,7 +1507,7 @@ void GUI::draw(const EngineDashboardData& data) {
     }
     needlesPrimed = true;
 
-    const Layout layout = computeLayout(data.magnetosEnabled.size());
+    const Layout layout = computeLayout(data.magnetosEnabled.size(), data.hasCoolingSystem);
     const float width = float(GetScreenWidth());
     const float height = float(GetScreenHeight());
 
@@ -1595,6 +1601,10 @@ void GUI::draw(const EngineDashboardData& data) {
                   format("%3.0f%%", data.throttle * 100));
         drawLever(layout.leverSlots[1], data.mixture, {170, 38, 28, 255}, "MIXTURE", "RICH", "CUT-OFF",
                   format("%3.0f%%", data.mixture * 100));
+        if (data.hasCoolingSystem) {
+            drawLever(layout.leverSlots[2], data.radiatorOpening, {37, 97, 154, 255}, "COOLANT", "OPEN", "SHUT",
+                      format("%3.0f%%", data.radiatorOpening * 100));
+        }
         pitchShown = data.propellerPitch.has_value();
         if (pitchShown) {
             /*
@@ -1741,6 +1751,8 @@ void GUI::draw(const EngineDashboardData& data) {
                       {.minimum = 200, .maximum = 500, .majorStep = 100, .minorDivisions = 4, .labelDivisor = 100,
                        .greenFrom = 340, .greenTo = 380, .redFrom = 390},
                       needles[9], format("%.0f K", data.coolantTemperature_K));
+            drawText(format(data.coolantBoiling ? "BOIL %.1f L/MIN" : "RAD %.1f L/MIN", data.radiatorFlow_m3_s * 60000),
+                     c.x, c.y + r * 0.6f + 9, 10, data.coolantBoiling ? RED : dimCream, Align::center);
         });
         if (boosted) {
             gauges.push_back([&](Vector2 c, float r) {

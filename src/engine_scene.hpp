@@ -304,8 +304,8 @@ private:
     std::optional<FuelSupplyRoutes<float>> fuelRoutes;
     hangar::Rope fuelHose;
     LayoutPoint<float> fuelTankCentre_m{}, fuelTankHalf_m{}, fuelTankOutlet_m{};
-    double fuelFlow_m3_s = 0, boostFlow_m3_s = 0;
     std::vector<std::vector<double>> liquidDashDistance_m;
+    std::vector<double> radiatorDashDistance_m;
     std::unique_ptr<CFD_simulation> hallAir;
     std::uint64_t hallAirFollows = 0;    // the instance of the stand's airflow whose propeller loads drive it
     std::vector<EngineSceneVertex> hangarStatic;

@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -26,7 +27,7 @@ enum class Circuit { oil, coolant };
 
 constexpr bool inCircuit(PipeRole role, Circuit circuit) {
     return circuit == Circuit::oil ? role == PipeRole::oilFeed || role == PipeRole::oilReturn
-                                   : role == PipeRole::coolantSupply || role == PipeRole::coolantReturn;
+                                   : isCoolantPipe(role);
 }
 
 constexpr bool inCircuit(VesselRole role, Circuit circuit) {
@@ -167,7 +168,9 @@ Report analyse(const EngineLayout<T>& layout, Circuit circuit) {
                 if (m == n) {
                     continue;
                 }
-                const T reach = std::max(T(0.5) * other.diameter_m, T(0.5) * pipe.diameter_m) + T(0.002);
+                const T reach = circuit == Circuit::coolant
+                    ? T(32) * std::numeric_limits<T>::epsilon() * std::max(T(1), std::hypot(p[0], p[1], p[2]))
+                    : std::max(T(0.5) * other.diameter_m, T(0.5) * pipe.diameter_m) + T(0.002);
                 for (std::size_t s = 0; s + 1 < other.path_m.size(); ++s) {
                     if (detail::distanceToSegment(p, other.path_m[s], other.path_m[s + 1]) <= reach) {
                         port = {Port::Kind::pipe, report.pipes[m]};
@@ -176,18 +179,20 @@ Report analyse(const EngineLayout<T>& layout, Circuit circuit) {
                     }
                 }
             }
-            // A feed may end at a journal bearing (along x): it drains into the case.
-            for (const auto& bearing : layout.bearings) {
-                const T radial = std::hypot(p[1] - bearing.centre_m[1], p[2] - bearing.centre_m[2]);
-                if (port.kind == Port::Kind::none && radial <= bearing.radius_m + tolerance
-                    && std::abs(p[0] - bearing.centre_m[0]) <= T(0.5) * bearing.length_m + tolerance) {
+            if (circuit == Circuit::oil) {
+                // An oil feed may end at a journal bearing; it drains into the case.
+                for (const auto& bearing : layout.bearings) {
+                    const T radial = std::hypot(p[1] - bearing.centre_m[1], p[2] - bearing.centre_m[2]);
+                    if (port.kind == Port::Kind::none && radial <= bearing.radius_m + tolerance
+                        && std::abs(p[0] - bearing.centre_m[0]) <= T(0.5) * bearing.length_m + tolerance) {
+                        port = {Port::Kind::engine, 0};
+                        join(n, engineNode);
+                    }
+                }
+                if (port.kind == Port::Kind::none && shellContains(layout.shell, p)) {
                     port = {Port::Kind::engine, 0};
                     join(n, engineNode);
                 }
-            }
-            if (port.kind == Port::Kind::none && shellContains(layout.shell, p)) {
-                port = {Port::Kind::engine, 0};
-                join(n, engineNode);
             }
             if (port.kind == Port::Kind::none) {
                 std::snprintf(text, sizeof text, "%s pipe %zu ends in mid-air at (%.3f, %.3f, %.3f) m", circuitName,
@@ -225,12 +230,22 @@ Report analyse(const EngineLayout<T>& layout, Circuit circuit) {
     for (std::size_t v = 0; v < report.vessels.size(); ++v) {
         report.vesselOnLoop[v] = onLoop(vesselBase + v);
     }
-    report.engineOnLoop = onLoop(engineNode);
+    std::size_t engineSeed = engineNode;
+    report.engineOnLoop = circuit == Circuit::oil && onLoop(engineNode);
+    if (circuit == Circuit::coolant) {
+        for (std::size_t n = 0; n < pipeCount; ++n) {
+            if (layout.pipes[report.pipes[n]].role == PipeRole::coolantJacket && onLoop(n)) {
+                engineSeed = n;
+                report.engineOnLoop = true;
+                break;
+            }
+        }
+    }
 
     // Everything the pump moves must reach it: one connected circuit.
     std::vector<bool> reached(edges.size(), false);
-    std::vector<std::size_t> stack{engineNode};
-    reached[engineNode] = true;
+    std::vector<std::size_t> stack{engineSeed};
+    reached[engineSeed] = true;
     while (!stack.empty()) {
         const std::size_t at = stack.back();
         stack.pop_back();

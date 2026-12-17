@@ -38,7 +38,7 @@ struct EngineSceneState {
     struct Coolant {
         T temperature_K{};
         T flow_m3_s{};           // through the radiator
-        T thermostatOpening{};
+        T radiatorOpening{};
         bool boiling = false;
     };
 
@@ -47,6 +47,16 @@ struct EngineSceneState {
         T fromPressure_Pa{}, toPressure_Pa{};
         T flow_m3_s{};             // positive along the route
         T speed_m_s{};
+    };
+
+    struct PipeFitting {
+        PipeRoute<T> route;
+        std::optional<std::size_t> layoutPipe; // parent route, absent for generated fuel lines
+    };
+
+    struct RadiatorValve {
+        LayoutPoint<T> inlet_m, upstream_m;
+        T diameter_m;
     };
 
     // Per layout electric device and wire (EngineLayout::electricDevices, wires).
@@ -106,6 +116,9 @@ struct EngineSceneState {
     std::vector<Gas> cylinderGas;           // per layout cylinder
     std::vector<Gas> pipeGas;               // per layout pipe; unused for oil and coolant pipes
     std::vector<std::vector<LiquidSpan>> liquidSpans; // per layout pipe, split at junctions
+    std::vector<T> radiatorFlow_m3_s;       // signed core flow, indexed by layout vessel
+    std::shared_ptr<const std::vector<PipeFitting>> pipeFittings;
+    std::shared_ptr<const std::vector<RadiatorValve>> radiatorValves;
     std::vector<T> valveLift_m;             // per layout valve, the physics' lift (EngineLayout::valves)
     std::optional<Lubrication> lubrication;
     std::optional<Coolant> coolant;

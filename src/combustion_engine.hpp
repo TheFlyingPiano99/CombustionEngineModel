@@ -201,6 +201,8 @@ public:
                                    transferredMass_kg.at(outlets[bank]), pipe.getTotalFuelBurned_kg()};
         }
         state.layout = layoutUnlocked();
+        state.pipeFittings = pipeFittings;
+        state.radiatorValves = radiatorValves;
         state.exhaustPipes = exhaustPipes;
         const auto gasIn = [](const PipeComponent<T>& pipe) {
             const auto& composition = pipe.getComposition();
@@ -244,7 +246,13 @@ public:
         }
         if (coolant) {
             const auto water = coolant->getState();
-            state.coolant = {water.temperature_K, water.radiatorFlow_m3_s, water.thermostatOpening, water.boiling};
+            state.coolant = {water.temperature_K, water.radiatorFlow_m3_s, water.radiatorOpening, water.boiling};
+            state.radiatorFlow_m3_s.resize(state.layout->vessels.size());
+            for (const auto& core : coolantNetwork.solution.vessels) {
+                if (state.layout->vessels[core.vessel].role == VesselRole::radiator) {
+                    state.radiatorFlow_m3_s[core.vessel] = core.flow_m3_s;
+                }
+            }
         }
         if (injectionSystem) {
             const auto& p = injectionSystem->getParameters();
@@ -319,6 +327,32 @@ public:
         fluid_circuit::require(coolantCircuit);
         auto oilTopology = hydraulic_network::build(layout, oilCircuit);
         auto coolantTopology = hydraulic_network::build(layout, coolantCircuit);
+        auto fittings = std::make_shared<std::vector<PipeFitting>>();
+        appendLiquidFittings(layout, oilTopology, *fittings);
+        appendLiquidFittings(layout, coolantTopology, *fittings);
+        appendGasFittings(layout, *fittings);
+        if (const auto fuel = fuelSupplyRoutes(layout)) {
+            appendContactFitting(fuel->mechanical, true, fuel->delivery, *fittings);
+            if (fuel->boost) {
+                appendContactFitting(*fuel->boost, true, fuel->delivery, *fittings);
+                appendContactFitting(*fuel->boost, false, fuel->mechanical, *fittings);
+            }
+        }
+        auto valves = std::make_shared<std::vector<typename EngineSceneState<T>::RadiatorValve>>();
+        for (const auto& vessel : coolantTopology.vessels) {
+            if (vessel.role == VesselRole::radiator) {
+                for (const auto& segment : coolantTopology.segments) {
+                    if (segment.to == vessel.inlet || segment.from == vessel.inlet) {
+                        const auto& pipe = layout.pipes[segment.pipe];
+                        const bool back = segment.to == vessel.inlet;
+                        const T d = back ? segment.bores.back().toDiameter_m : segment.bores.front().fromDiameter_m;
+                        const T station = back ? segment.to_m : segment.from_m;
+                        const T reach = std::min(T(1.5) * d, segment.to_m - segment.from_m);
+                        valves->push_back({pipe.pointAt_m(station), pipe.pointAt_m(station + (back ? -reach : reach)), d});
+                    }
+                }
+            }
+        }
         // The block weighs what is placed on it.
         MassProperties<T> mass;
         if (engineBlock && !layout.shell.empty()) {
@@ -326,15 +360,23 @@ public:
         }
         std::vector<VesselLayout<T>> radiators;
         std::vector<VesselLayout<T>> kept;
+        std::vector<std::size_t> vesselInSnapshot(layout.vessels.size());
         bool oilCooled = false;
         for (std::size_t i = 0; i < layout.vessels.size(); ++i) {
             const auto& vessel = layout.vessels[i];
             oilCooled = oilCooled || (vessel.role == VesselRole::oilCooler && oilCircuit.flowsThrough(i));
             if (vessel.role == VesselRole::radiator && coolantCircuit.flowsThrough(i)) {
+                vesselInSnapshot[i] = radiators.size();
                 radiators.push_back(vessel);
             } else {
+                vesselInSnapshot[i] = kept.size();
                 kept.push_back(vessel);
             }
+        }
+        for (auto& vessel : coolantTopology.vessels) {
+            const auto i = vessel.vessel;
+            const bool appended = layout.vessels[i].role == VesselRole::radiator && coolantCircuit.flowsThrough(i);
+            vessel.vessel = vesselInSnapshot[i] + (appended ? kept.size() : 0);
         }
         layout.vessels = std::move(kept);
         if (!layout.shell.empty() && !engineBlock) {
@@ -370,6 +412,8 @@ public:
         layout.cylinders.clear();
         layout.valves.clear();
         layoutParts = std::move(layout);
+        pipeFittings = std::move(fittings);
+        radiatorValves = std::move(valves);
         oilNetwork = {std::move(oilTopology)};
         coolantNetwork = {std::move(coolantTopology)};
         if (lubrication) {
@@ -1010,6 +1054,17 @@ public:
     std::optional<CoolantState<T>> getCoolantState() const {
         const auto lock = lockState();
         return coolant ? std::optional(coolant->getState()) : std::nullopt;
+    }
+
+    void setRadiatorOpening(T opening) {
+        const auto lock = lockState();
+        if (!coolant) {
+            throw std::logic_error("This engine has no radiator valves");
+        }
+        if (opening != coolant->getRadiatorOpening()) {
+            coolant->setRadiatorOpening(opening);
+            coolantNetwork.nextUpdate_s = simulatedTime_s;
+        }
     }
 
     // How the current layout's oil or coolant is plumbed (indices refer to getEngineLayout()).
@@ -1707,6 +1762,116 @@ public:
         bool pumping = false;
     };
 
+    using PipeFitting = typename EngineSceneState<T>::PipeFitting;
+
+    static bool appendContactFitting(const PipeRoute<T>& branch, bool back, const PipeRoute<T>& host,
+                                     std::vector<PipeFitting>& fittings,
+                                     std::optional<std::size_t> layoutPipe = std::nullopt) {
+        const T length = branch.length_m();
+        const auto& joint = back ? branch.path_m.back() : branch.path_m.front();
+        const T d = branch.diameterAt_m(back ? branch.path_m.size() - 1 : 0);
+        const T reach = std::min(T(1.5) * d, length / T(2));
+        const auto upstream = branch.pointAt_m(back ? length - reach : reach);
+        std::vector<T> stations{T(0)};
+        for (std::size_t i = 1; i < host.path_m.size(); ++i) {
+            stations.push_back(stations.back() + hydraulic_network::detail::norm(
+                hydraulic_network::detail::difference(host.path_m[i], host.path_m[i - 1])));
+        }
+        const auto tap = hydraulic_network::detail::project(joint, host, stations);
+        if (tap.distance_m > d / T(2) + tap.radius_m || reach <= T(0)) {
+            return false;
+        }
+        const T half = stations.back() / T(2);
+        const T side = tap.along_m <= half ? T(1) : T(-1);
+        const auto centre = host.pointAt_m(tap.along_m);
+        const auto downstream = host.pointAt_m(tap.along_m + side * std::min(reach, half));
+        std::vector<LayoutPoint<T>> path{upstream, joint, centre, downstream};
+        fittings.push_back({{branch.role, branch.pipeId, std::move(path), T(1.12) * d, {},
+                             branch.exterior || host.exterior}, layoutPipe});
+        return true;
+    }
+
+    void appendGasFittings(const EngineLayout<T>& layout, std::vector<PipeFitting>& fittings) const {
+        const auto connected = [&](std::size_t a, std::size_t b) {
+            if (a == b) {
+                return true;
+            }
+            return std::ranges::any_of(connections, [&](const auto& link) {
+                const auto* from = &link.getFirstComponent();
+                const auto* to = &link.getSecondComponent();
+                return (from == &pipeComponents[a] && to == &pipeComponents[b])
+                    || (from == &pipeComponents[b] && to == &pipeComponents[a]);
+            });
+        };
+        for (std::size_t i = 0; i < layout.pipes.size(); ++i) {
+            const auto& a = layout.pipes[i];
+            if (!isGasPipe(a.role) || !a.pipeId) {
+                continue;
+            }
+            for (std::size_t j = i + 1; j < layout.pipes.size(); ++j) {
+                const auto& b = layout.pipes[j];
+                if (!isGasPipe(b.role) || !b.pipeId || !connected(*a.pipeId, *b.pipeId)) {
+                    continue;
+                }
+                const auto bMaterial = b.exterior || !a.exterior ? j : i;
+                const bool front = appendContactFitting(b, false, a, fittings, bMaterial);
+                const bool back = !b.outlet && appendContactFitting(b, true, a, fittings, bMaterial);
+                if (!front && !back) {
+                    const auto aMaterial = a.exterior || !b.exterior ? i : j;
+                    appendContactFitting(a, false, b, fittings, aMaterial);
+                    if (!a.outlet) {
+                        appendContactFitting(a, true, b, fittings, aMaterial);
+                    }
+                }
+            }
+        }
+    }
+
+    static void appendLiquidFittings(const EngineLayout<T>& layout, const hydraulic_network::Topology<T>& network,
+                                     std::vector<PipeFitting>& fittings) {
+        struct Leg { LayoutPoint<T> joint, away; T diameter; PipeRole role; bool exterior; std::size_t pipe; };
+        for (const auto node : network.pipeJunctions) {
+            std::vector<Leg> legs;
+            for (const auto& span : network.segments) {
+                const auto& pipe = layout.pipes[span.pipe];
+                for (const bool forward : {true, false}) {
+                    if ((forward ? span.from : span.to) != node) {
+                        continue;
+                    }
+                    const T d = forward ? span.bores.front().fromDiameter_m : span.bores.back().toDiameter_m;
+                    const T station = forward ? span.from_m : span.to_m;
+                    const T length = std::min(T(1.8) * d, (span.to_m - span.from_m) / T(2));
+                    legs.push_back({pipe.pointAt_m(station), pipe.pointAt_m(station + (forward ? length : -length)),
+                                    d, pipe.role, pipe.exterior, span.pipe});
+                }
+            }
+            if (legs.size() < 2) {
+                continue;
+            }
+            // A tee uses the centreline of its through pipe, even when a branch was snapped onto its wall.
+            const auto host = std::ranges::find_if(legs, [&](const Leg& leg) {
+                return std::ranges::count(legs, leg.pipe, &Leg::pipe) > 1;
+            });
+            const auto& hub = host == legs.end() ? legs.front() : *host;
+            for (const auto& leg : legs) {
+                if (&leg == &hub || leg.pipe == hub.pipe) {
+                    continue;
+                }
+                std::vector<LayoutPoint<T>> path{leg.away, leg.joint};
+                if (leg.joint != hub.joint) {
+                    path.push_back(hub.joint);
+                }
+                path.push_back(hub.away);
+                fittings.push_back({{leg.role, std::nullopt, std::move(path), T(1.12) * leg.diameter,
+                                     {T(1.12) * leg.diameter}, leg.exterior || hub.exterior},
+                                    leg.exterior || !hub.exterior ? leg.pipe : hub.pipe});
+                auto& fitting = fittings.back().route;
+                fitting.diameters_m.resize(fitting.path_m.size(), T(1.12) * std::max(leg.diameter, hub.diameter));
+                fitting.diameters_m.back() = T(1.12) * hub.diameter;
+            }
+        }
+    }
+
     void stepLiquidNetworksUnlocked() {
         const auto solve = [&](HydraulicLayout& network, T flow_m3_s, hydraulic_network::Parameters<T> p) {
             const bool pumping = flow_m3_s > T(0);
@@ -1742,12 +1907,12 @@ public:
             p.viscosity_Pas = coolant->viscosity_Pas();
             p.density_kg_m3 = coolant->density_kg_m3();
             p.pumpPressureRise_Pa = T(120000);
-            p.jacketResistance_Pa_s_m3 = T(3e6);
+            p.jacketResistancePerMetre_Pa_s_m4 = T(3e6);
             p.exchangerResistance_Pa_s_m3 = T(6e6);
-            const T share = coolant->radiatorShare();
+            const T share = coolant->getRadiatorOpening();
             p.exchangerResistanceMultiplier = share > T(0) ? std::optional(T(1) / share) : std::nullopt;
             if (share < T(1)) {
-                p.coolantBypassResistance_Pa_s_m3 = T(6e6) / (T(1) - share);
+                p.coolantBypassResistancePerMetre_Pa_s_m4 = T(6e6) / (T(1) - share);
             }
             if (solve(coolantNetwork, coolant->mechanicalPumpFlow_m3_s() + coolant->auxiliaryPumpFlow_m3_s(), p)) {
                 coolant->setNetworkRadiatorFlow(coolantNetwork.solution.exchangerFlow_m3_s);
@@ -2006,6 +2171,8 @@ public:
     LubricationSystem<T>* lubrication = nullptr;
     CoolantSystem<T>* coolant = nullptr;
     HydraulicLayout oilNetwork, coolantNetwork;
+    std::shared_ptr<const std::vector<PipeFitting>> pipeFittings;
+    std::shared_ptr<const std::vector<typename EngineSceneState<T>::RadiatorValve>> radiatorValves;
 
     T crankshaftExternalTorque_Nm = T(0);
     T driveshaftExternalTorque_Nm = T(0);
@@ -2479,7 +2646,7 @@ struct V12AircraftEngineParameters {
     // 70/30 water-glycol under pressure, header tank and two radiators in the slipstream; starts cold.
     CoolantSystemParameters<T> coolantSystem{
         .coolantMass_kg = T(55), .coolantSpecificHeat_J_kgK = T(3600), .blockHeatCapacity_J_K = T(90000),
-        .pumpDisplacement_m3_per_rad = T(2.2e-5), .thermostatOpening_K = T(360), .thermostatFullyOpen_K = T(373),
+        .pumpDisplacement_m3_per_rad = T(2.2e-5),
         .radiatorFaceArea_m2 = T(0.6), .radiatorConductance_W_K = T(8000), .surfaceConductance_W_K = T(30),
         .boilingTemperature_K = T(400)};
     // Ground shells (about 0.4 um roughness) touch only below a film of about 3 roughnesses, near Sommerfeld 0.004.
@@ -2627,7 +2794,9 @@ EngineLayout<T> v12EngineLayout(const std::vector<CylinderLayout<T>>& cylinders,
     // Glycol loop: pump -> block jackets -> heads -> header tank -> radiators -> pump. A radiator hangs on either
     // side under the banks in the slipstream, each with half the face area.
     const P pump{T(0.50), T(0), T(-0.20)};
+    const P pumpInlet{pump[0], pump[1], pump[2] - T(0.04)};
     const P headerTank{T(0.60), T(0), T(0.36)};
+    const P headerOutlet{headerTank[0], T(0), headerTank[2] - T(0.07)};
     const T radiatorHalfHeight = T(0.30);
     const P radiatorHalf{T(0.06), radiatorHalfWidth_m(p.coolantSystem.radiatorFaceArea_m2, 2, radiatorHalfHeight),
                          radiatorHalfHeight};
@@ -2643,13 +2812,19 @@ EngineLayout<T> v12EngineLayout(const std::vector<CylinderLayout<T>>& cylinders,
         const auto& c = cylinders.at(bank * cylinders.size() / 2);
         const T s = sideOf(c);
         const T jacket = T(0.5) * bore + T(0.015);
+        const P jacketInlet = at(c, T(0.16), jacket, rear - T(0.08));
+        const T headReturnX = timingTrainX_m(cylinders, layout.bearings, timingGearWidth);
+        const P jacketOutlet = at(c, head + T(0.05), T(-0.10), headReturnX);
         layout.pipes.push_back({PipeRole::coolantSupply, std::nullopt,
                                 {pump, P{T(0.48), T(0.12) * s, T(-0.10)}, at(c, T(0.16), jacket, front + T(0.08)),
-                                 at(c, T(0.16), jacket, rear - T(0.08))},
+                                 jacketInlet},
                                 T(0.035)});
+        layout.pipes.push_back({PipeRole::coolantJacket, std::nullopt,
+                                {jacketInlet, at(c, head - T(0.04), jacket, jacketInlet[0]),
+                                 at(c, head - T(0.04), T(-0.10), headReturnX), jacketOutlet}, T(0.035)});
         // The brass return pipe from the timing case along the outside of the head, up to the header tank.
         layout.pipes.push_back({PipeRole::coolantReturn, std::nullopt,
-                                {at(c, head + T(0.05), T(-0.10), timingTrainX_m(cylinders, layout.bearings, timingGearWidth)),
+                                {jacketOutlet,
                                  at(c, head + T(0.05), T(-0.10), front + T(0.14)),
                                  P{headerTank[0], T(0.10) * s, headerTank[2]}},
                                 T(0.036), {}, true});
@@ -2663,9 +2838,12 @@ EngineLayout<T> v12EngineLayout(const std::vector<CylinderLayout<T>>& cylinders,
         layout.pipes.push_back({PipeRole::coolantSupply, std::nullopt,
                                 {P{radiatorX, radiatorY * s, radiatorBottom}, P{radiatorX, radiatorY * s, radiatorBottom - T(0.04)},
                                  P{T(0.48), T(0.26) * s, radiatorBottom - T(0.04)}, P{T(0.48), T(0.26) * s, T(-0.20)},
-                                 pump},
+                                 pumpInlet},
                                 T(0.035)});
     }
+    layout.pipes.push_back({PipeRole::coolantBypass, std::nullopt,
+                            {headerOutlet, P{T(0.60), T(0), T(-0.26)}, P{pumpInlet[0], T(0), T(-0.26)}, pumpInlet},
+                            T(0.030)});
 
     // Dry-sump oil: tank -> pressure pump -> cooler -> gallery -> bearings, gears and camshafts; the scavenge
     // returns it from the sump to the tank.
@@ -3135,6 +3313,8 @@ EngineLayout<T> v8EngineLayout(const std::vector<CylinderLayout<T>>& cylinders, 
     // Water loop: radiator -> pump -> block jackets -> heads -> radiator. The radiator stands above the nose in
     // the slipstream, as wide as its face area needs.
     const P pump{T(0.31), T(0), T(-0.06)};
+    const P pumpInlet{pump[0], pump[1], pump[2] - T(0.03)};
+    const P hotTee{T(0.36), T(0), T(0.14)};
     const T radiatorHalfHeight = T(0.20);
     const P radiatorHalf{T(0.035), radiatorHalfWidth_m(p.coolantSystem.radiatorFaceArea_m2, 1, radiatorHalfHeight),
                          radiatorHalfHeight};
@@ -3143,21 +3323,30 @@ EngineLayout<T> v8EngineLayout(const std::vector<CylinderLayout<T>>& cylinders, 
     layout.vessels.push_back({VesselRole::coolantPump, pump, P{T(0.03), T(0.03), T(0.03)}});
     layout.vessels.push_back({VesselRole::radiator, radiator, radiatorHalf});
     layout.pipes.push_back({PipeRole::coolantSupply, std::nullopt,
-                            {P{radiator[0], T(0.12), radiatorBottom}, P{radiator[0], T(0.12), T(-0.06)}, pump}, T(0.03)});
+                            {P{radiator[0], T(0.12), radiatorBottom}, P{radiator[0], T(0.12), T(-0.09)}, pumpInlet}, T(0.03)});
     for (std::size_t bank = 0; bank < 2; ++bank) {
         const auto& c = cylinders.at(bank * cylinders.size() / 2);
         const T s = sideOf(c);
         const T jacket = T(0.5) * bore + T(0.012);
+        const P jacketInlet = at(c, T(0.10), jacket, rear - T(0.05));
+        const P jacketOutlet = at(c, head + T(0.05), T(0.5) * bore - T(0.01), rear - T(0.04));
         layout.pipes.push_back({PipeRole::coolantSupply, std::nullopt,
                                 {pump, P{T(0.27), T(0.10) * s, T(0.02)}, at(c, T(0.10), jacket, front + T(0.05)),
-                                 at(c, T(0.10), jacket, rear - T(0.05))},
+                                 jacketInlet},
                                 T(0.028)});
+        layout.pipes.push_back({PipeRole::coolantJacket, std::nullopt,
+                                {jacketInlet, jacketOutlet}, T(0.028)});
         layout.pipes.push_back({PipeRole::coolantReturn, std::nullopt,
-                                {at(c, head + T(0.05), T(0.5) * bore - T(0.01), rear - T(0.04)),
+                                {jacketOutlet,
                                  at(c, head + T(0.05), T(0.5) * bore - T(0.01), front + T(0.04)),
-                                 P{radiator[0], T(0.10) * s, radiatorTop - T(0.02)}},
+                                 P{T(0.26), T(0.10) * s, hotTee[2]}, hotTee},
                                 T(0.03)});
     }
+    layout.pipes.push_back({PipeRole::coolantReturn, std::nullopt,
+                            {hotTee, P{T(0.44), T(0), hotTee[2]}, P{T(0.44), T(0), radiatorTop},
+                             P{radiator[0], T(0), radiatorTop}}, T(0.03)});
+    layout.pipes.push_back({PipeRole::coolantBypass, std::nullopt,
+                            {hotTee, P{T(0.36), T(0), T(-0.09)}, pumpInlet}, T(0.024)});
 
     // Wet-sump oil: sump -> pump -> cooler -> gallery -> bearings and camshafts, which drain back to the sump.
     const P sump{T(0), T(0), T(-0.105)};
@@ -3294,7 +3483,7 @@ EngineLayout<T> v8EngineLayout(const std::vector<CylinderLayout<T>>& cylinders, 
         layout.shell.back().mount = ShellMount::generatorDrive;
     }
     // Effective density of the V8's aluminium crankcase and blocks over the shell's space: with the fittings, the dry mass.
-    layout.castingDensity_kg_m3 = T(710);
+    layout.castingDensity_kg_m3 = T(700);
     return layout;
 }
 
