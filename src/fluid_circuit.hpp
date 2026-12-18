@@ -26,7 +26,7 @@ namespace fluid_circuit {
 enum class Circuit { oil, coolant };
 
 constexpr bool inCircuit(PipeRole role, Circuit circuit) {
-    return circuit == Circuit::oil ? role == PipeRole::oilFeed || role == PipeRole::oilReturn
+    return circuit == Circuit::oil ? isOilPipe(role)
                                    : isCoolantPipe(role);
 }
 

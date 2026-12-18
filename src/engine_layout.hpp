@@ -71,13 +71,31 @@ struct CylinderLayout {
 };
 
 enum class PipeRole {
-    intake, airInlet, exhaust, transfer, oilFeed, oilReturn, coolantSupply, coolantReturn, fuelSupply,
-    coolantJacket, coolantBypass
+    intake, airInlet, exhaust, transfer, fuelSupply,
+    coolantJacket, coolantBypass, oil, coolant
 };
+enum class OilCasePort { gallery, drain };
+
+constexpr engine_components::Symbol symbolOf(PipeRole role) {
+    using enum engine_components::Symbol;
+    switch (role) {
+    case PipeRole::intake: case PipeRole::airInlet: return intake;
+    case PipeRole::exhaust: return exhaust;
+    case PipeRole::transfer: return passage;
+    case PipeRole::oil: return oilPipe;
+    case PipeRole::coolant:
+    case PipeRole::coolantJacket: case PipeRole::coolantBypass: return coolantPipe;
+    case PipeRole::fuelSupply: return fuelLine;
+    }
+    return none;
+}
 
 constexpr bool isCoolantPipe(PipeRole role) {
-    return role == PipeRole::coolantSupply || role == PipeRole::coolantReturn
-        || role == PipeRole::coolantJacket || role == PipeRole::coolantBypass;
+    return role == PipeRole::coolantJacket || role == PipeRole::coolantBypass || role == PipeRole::coolant;
+}
+
+constexpr bool isOilPipe(PipeRole role) {
+    return role == PipeRole::oil;
 }
 
 constexpr bool isGasPipe(PipeRole role) {
@@ -94,9 +112,22 @@ struct PipeRoute {
     std::vector<T> diameters_m;          // per path point where the bore changes, else empty
     bool exterior = false;               // part of the engine's outside (drawn with the shell)
     bool outlet = false;                 // its last point is open to the air (exhaust stubs and tailpipes)
+    std::array<OilCasePort, 2> oilCasePorts{}; // which case socket each end lands on, if it touches the case
 
     T diameterAt_m(std::size_t point) const {
         return point < diameters_m.size() ? diameters_m[point] : diameter_m;
+    }
+    T diameterAtStation_m(T distance) const {
+        for (std::size_t i = 1; i < path_m.size(); ++i) {
+            const auto& a = path_m[i - 1];
+            const auto& b = path_m[i];
+            const T length = std::hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+            if (length > T(0) && distance <= length) {
+                return std::lerp(diameterAt_m(i - 1), diameterAt_m(i), std::max(T(0), distance) / length);
+            }
+            distance -= length;
+        }
+        return path_m.empty() ? diameter_m : diameterAt_m(path_m.size() - 1);
     }
     T length_m() const {
         T length = T(0);
@@ -126,6 +157,17 @@ struct PipeRoute {
 // What turns a shaft: the crankshaft itself, a camshaft at half its speed, the propeller (reduction) shaft,
 // the inertia starter's jaw shaft or an accessory drive.
 enum class ShaftRole { crankshaft, camshaft, propeller, starter, accessory };
+
+constexpr engine_components::Symbol symbolOf(ShaftRole role) {
+    using enum engine_components::Symbol;
+    switch (role) {
+    case ShaftRole::crankshaft: return crankshaft;
+    case ShaftRole::camshaft: return camshaft;
+    case ShaftRole::propeller: return propeller;
+    case ShaftRole::starter: case ShaftRole::accessory: return shaft;
+    }
+    return none;
+}
 
 template<class T>
 struct ShaftLayout {
@@ -170,7 +212,7 @@ inline engine_components::Hardware hardwareOf(VesselRole role) {
     case VesselRole::fuelPump: return Pump{Pump::Drive::shaft, Pump::Fluid::fuel};
     case VesselRole::oilTank: case VesselRole::headerTank: return Symbol::reservoir;
     case VesselRole::oilCooler: case VesselRole::radiator: return Symbol::exchanger;
-    case VesselRole::carburettor: return Symbol::none;
+    case VesselRole::carburettor: return Symbol::carburettor;
     }
     return Symbol::none;
 }
@@ -329,7 +371,7 @@ bool shellContains(const std::vector<ShellPart<T>>& shell, const LayoutPoint<T>&
 // The pumps are electric auxiliaries: a fuel boost pump beside the engine-driven one, an oil priming pump that
 // builds pressure before a start and an auxiliary coolant pump that circulates the glycol while the engine stands.
 enum class ElectricDeviceRole {
-    battery, groundPower, generator, bus, starterMotor, instruments, fuelPump, primingPump, coolantPump
+    battery, groundPower, generator, bus, starterMotor, instruments, fuelPump, primingPump, coolantPump, accessoryLoad
 };
 inline engine_components::Hardware hardwareOf(ElectricDeviceRole role) {
     using namespace engine_components;
@@ -341,11 +383,13 @@ inline engine_components::Hardware hardwareOf(ElectricDeviceRole role) {
     case ElectricDeviceRole::fuelPump: return Pump{Pump::Drive::electric, Pump::Fluid::fuel};
     case ElectricDeviceRole::primingPump: return Pump{Pump::Drive::electric, Pump::Fluid::oil};
     case ElectricDeviceRole::coolantPump: return Pump{Pump::Drive::electric, Pump::Fluid::coolant};
-    case ElectricDeviceRole::bus: case ElectricDeviceRole::instruments: return Symbol::none;
+    case ElectricDeviceRole::bus: return Symbol::bus;
+    case ElectricDeviceRole::instruments: return Symbol::instruments;
+    case ElectricDeviceRole::accessoryLoad: return Symbol::resistor;
     }
     return Symbol::none;
 }
-inline constexpr std::size_t electricDeviceRoleCount = 9;
+inline constexpr std::size_t electricDeviceRoleCount = std::size_t(ElectricDeviceRole::accessoryLoad) + 1;
 
 template<class T>
 struct ElectricDeviceLayout {
@@ -354,7 +398,7 @@ struct ElectricDeviceLayout {
     LayoutPoint<T> halfSize_m{};
 };
 
-enum class WireTerminal { positive, returnTerminal };
+enum class DevicePin { a, b };
 
 template<class T>
 struct WireLayout {
@@ -362,8 +406,8 @@ struct WireLayout {
     std::size_t to = 0;
     std::vector<LayoutPoint<T>> path_m;         // from the first terminal to the second
     T crossSection_m2 = T(10e-6);
-    WireTerminal fromTerminal = WireTerminal::positive;
-    WireTerminal toTerminal = WireTerminal::positive;
+    DevicePin fromPin = DevicePin::a;
+    DevicePin toPin = DevicePin::a;
 
     T length_m() const {
         T length = T(0);
@@ -554,16 +598,16 @@ std::size_t addElectricDevice(EngineLayout<T>& layout, ElectricDeviceRole role, 
 // A cable between two devices, clipped along x first, then across in y, then up or down in z, like a loom.
 template<class T>
 void addWire(EngineLayout<T>& layout, std::size_t from, std::size_t to, T crossSection_mm2,
-             WireTerminal terminal = WireTerminal::positive) {
-    const auto pin = [terminal](const ElectricDeviceLayout<T>& device) {
+             DevicePin fromPin = DevicePin::a, DevicePin toPin = DevicePin::a) {
+    const auto pin = [](const ElectricDeviceLayout<T>& device, DevicePin pin) {
         auto point = device.centre_m;
-        point[2] += (terminal == WireTerminal::positive ? T(0.6) : T(-0.6)) * device.halfSize_m[2];
+        point[2] += (pin == DevicePin::a ? T(0.6) : T(-0.6)) * device.halfSize_m[2];
         return point;
     };
-    const auto a = pin(layout.electricDevices.at(from));
-    const auto b = pin(layout.electricDevices.at(to));
+    const auto a = pin(layout.electricDevices.at(from), fromPin);
+    const auto b = pin(layout.electricDevices.at(to), toPin);
     std::vector<LayoutPoint<T>> path{a};
-    const T lane = terminal == WireTerminal::positive ? a[2] : std::min(a[2], b[2]);
+    const T lane = a[2];
     for (const LayoutPoint<T>& corner : {LayoutPoint<T>{a[0], a[1], lane}, LayoutPoint<T>{b[0], a[1], lane},
                                         LayoutPoint<T>{b[0], b[1], lane}, b}) {
         const auto& last = path.back();
@@ -571,13 +615,13 @@ void addWire(EngineLayout<T>& layout, std::size_t from, std::size_t to, T crossS
             path.push_back(corner);
         }
     }
-    layout.wires.push_back({from, to, std::move(path), crossSection_mm2 * T(1e-6), terminal, terminal});
+    layout.wires.push_back({from, to, std::move(path), crossSection_mm2 * T(1e-6), fromPin, toPin});
 }
 
 template<class T>
 void addWirePair(EngineLayout<T>& layout, std::size_t from, std::size_t to, T crossSection_mm2) {
     addWire(layout, from, to, crossSection_mm2);
-    addWire(layout, from, to, crossSection_mm2, WireTerminal::returnTerminal);
+    addWire(layout, from, to, crossSection_mm2, DevicePin::b, DevicePin::b);
 }
 
 // Half the width of each of `count` radiator cores of this half height sharing a total face area.

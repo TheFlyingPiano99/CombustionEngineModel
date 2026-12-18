@@ -134,10 +134,6 @@ inline bool exchanger(VesselRole role) {
     return role == VesselRole::oilCooler || role == VesselRole::radiator;
 }
 
-inline bool feed(PipeRole role) {
-    return role == PipeRole::oilFeed || role == PipeRole::coolantSupply;
-}
-
 struct Junctions {
     std::vector<std::size_t> parent;
 
@@ -274,6 +270,9 @@ Topology<T> build(const EngineLayout<T>& layout, const fluid_circuit::Report& re
     // The matching ends of a camshaft identify its own drain rather than an unrelated engine return.
     std::vector<std::array<std::optional<std::size_t>, 2>> camPorts(routes.size());
     std::vector<std::optional<std::size_t>> camNodes(layout.shafts.size());
+    const auto caseSocket = [&](std::size_t route, std::size_t end) {
+        return layout.pipes[report.pipes[route]].oilCasePorts[end];
+    };
     if (oil) {
         for (std::size_t shaft = 0; shaft < layout.shafts.size(); ++shaft) {
             const auto& cam = layout.shafts[shaft];
@@ -283,15 +282,13 @@ Topology<T> build(const EngineLayout<T>& layout, const fluid_circuit::Report& re
             std::vector<std::array<std::size_t, 2>> in, out;
             for (std::size_t n = 0; n < routes.size(); ++n) {
                 const auto& pipe = layout.pipes[report.pipes[n]];
-                const bool feed = detail::feed(pipe.role);
                 for (std::size_t end = 0; end < 2; ++end) {
                     if (report.ports[n][end].kind != Kind::engine) {
                         continue;
                     }
                     const auto& p = end == 0 ? pipe.path_m.front() : pipe.path_m.back();
-                    if (p == (feed ? cam.from_m : cam.to_m)) {
-                        (feed ? in : out).push_back({n, end});
-                    }
+                    if (p == cam.from_m) in.push_back({n, end});
+                    if (p == cam.to_m) out.push_back({n, end});
                 }
             }
             if (!in.empty() && !out.empty()) {
@@ -311,13 +308,10 @@ Topology<T> build(const EngineLayout<T>& layout, const fluid_circuit::Report& re
             && shellContains(layout.shell, layout.vessels[sump->vessel].centre_m)) {
             bool separateReturn = false;
             for (std::size_t n = 0; n < routes.size(); ++n) {
-                if (layout.pipes[report.pipes[n]].role != PipeRole::oilReturn) {
-                    continue;
-                }
                 for (std::size_t end = 0; end < 2; ++end) {
                     const auto& a = report.ports[n][end];
                     const auto& b = report.ports[n][1 - end];
-                    separateReturn |= a.kind == Kind::engine && !camPorts[n][end]
+                    separateReturn |= a.kind == Kind::engine && caseSocket(n, end) == OilCasePort::drain && !camPorts[n][end]
                                       && b.kind == Kind::vessel && b.index == sump->vessel;
                 }
             }
@@ -337,7 +331,7 @@ Topology<T> build(const EngineLayout<T>& layout, const fluid_circuit::Report& re
             // A wet sump's bounding box may cover separate pressurized gallery pipes. An exact gallery
             // contact takes precedence over that bounding box, but never over an actual pump/core port.
             if (!camPorts[n][end]
-                && (!atVessel || (vessel->role == VesselRole::oilTank && pipe.role == PipeRole::oilFeed))) {
+                && (!atVessel || (vessel->role == VesselRole::oilTank && caseSocket(n, end) != OilCasePort::drain))) {
                 using Match = std::pair<std::size_t, detail::Projection<T>>;
                 std::vector<Match> exact;
                 std::optional<Match> closest;
@@ -369,14 +363,14 @@ Topology<T> build(const EngineLayout<T>& layout, const fluid_circuit::Report& re
                 }
             }
             if (atVessel) {
-                // In the factories the last point enters a pump/core and the first leaves it. Oil drains
-                // at an oil pump are suction even if the editor reverses the polyline.
-                const bool into = end == 1 || (vessel->role == VesselRole::oilPump && pipe.role == PipeRole::oilReturn);
-                nodes.join(node, into ? vessel->inlet : vessel->outlet);
+                // Factory routes attach their first end to port A and last end to port B.
+                // This selects the vessel pin; signed flow through the pipe is still solved.
+                nodes.join(node, end == 1 ? vessel->inlet : vessel->outlet);
             } else if (port.kind == Kind::engine) {
-                const bool feed = detail::feed(pipe.role);
                 const auto camshaft = camPorts[n][end];
                 const auto drain = camshaft ? *camNodes[*camshaft] : topology.engineDrain;
+                const bool feed = oil && (camshaft ? point == layout.shafts[*camshaft].from_m
+                                                   : caseSocket(n, end) == OilCasePort::gallery);
                 std::optional<std::size_t> bearing;
                 T nearest = std::numeric_limits<T>::infinity();
                 if (oil && feed && !camshaft) {

@@ -303,6 +303,7 @@ private:
     hangar::Lamp lamp;
     std::vector<Cable> cables;
     double groundPowerDashDistance_m = 0;
+    std::vector<double> wireDashDistance_m;
     std::optional<FuelSupplyRoutes<float>> fuelRoutes;
     hangar::Rope fuelHose;
     LayoutPoint<float> fuelTankCentre_m{}, fuelTankHalf_m{}, fuelTankOutlet_m{};

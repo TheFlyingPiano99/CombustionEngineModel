@@ -177,6 +177,27 @@ namespace engine_schematic {
         return result;
     }
 
+    inline engine_components::Symbol pictogram(const EngineLayout<float>& layout, PartRef part) {
+        using namespace engine_components;
+        using enum Symbol;
+        switch (part.kind) {
+        case PartKind::cylinder: return cylinder;
+        case PartKind::pipe: return symbolOf(layout.pipes[part.index].role);
+        case PartKind::shaft: return symbolOf(layout.shafts[part.index].role);
+        case PartKind::bearing: return bearing;
+        case PartKind::vessel: return symbol(hardwareOf(layout.vessels[part.index].role));
+        case PartKind::gear: return gear;
+        case PartKind::starter: return flywheel;
+        case PartKind::reductionGear: return reductionGear;
+        case PartKind::electricDevice: return symbol(hardwareOf(layout.electricDevices[part.index].role));
+        case PartKind::wire: return wire;
+        case PartKind::valve: return ValveLayout<float>::hardware.pictogram();
+        case PartKind::supercharger: return supercharger;
+        case PartKind::none: return none;
+        }
+        return none;
+    }
+
     inline Graph makeGraph(const Scene& state) {
         const auto& layout = *state.layout;
         Graph graph;
@@ -187,21 +208,16 @@ namespace engine_schematic {
                 const PartRef part{kind, i};
                 auto label = engine_editor::partName(layout, part);
                 if (part.kind == PartKind::wire) {
-                    const auto& wire = layout.wires[i];
-                    label = (wire.fromTerminal == WireTerminal::returnTerminal ? "RETURN WIRE " : "SUPPLY WIRE ")
-                          + std::to_string(i + 1);
+                    label = "WIRE " + std::to_string(i + 1);
                 }
-                using engine_components::symbol;
-                const auto pictogram = kind == PartKind::vessel ? symbol(hardwareOf(layout.vessels[i].role))
-                    : kind == PartKind::electricDevice ? symbol(hardwareOf(layout.electricDevices[i].role))
-                    : kind == PartKind::valve ? ValveLayout<float>::hardware.symbol : engine_components::Symbol::none;
-                graph.nodes.push_back({part, engine_editor::groupOf(layout, part), std::move(label), pictogram});
+                graph.nodes.push_back({part, engine_editor::groupOf(layout, part), std::move(label), pictogram(layout, part)});
             }
         }
         const auto id = [&starts](PartKind kind, std::size_t i) {
             return starts[std::size_t(kind)] + i;
         };
-        const auto node = [&](Group group, std::string label, engine_components::Symbol symbol = engine_components::Symbol::none,
+        using enum engine_components::Symbol;
+        const auto node = [&](Group group, std::string label, engine_components::Symbol symbol,
                               std::size_t instance = 0) {
             graph.nodes.push_back({std::nullopt, group, std::move(label), symbol, instance});
             return graph.nodes.size() - 1;
@@ -226,7 +242,7 @@ namespace engine_schematic {
         const auto gasNode = [&](std::size_t volume) {
             const auto existing = std::ranges::find(gasVolumes, volume, &std::pair<std::size_t, std::size_t>::first);
             if (existing != gasVolumes.end()) return existing->second;
-            const auto added = node(Group::gas, "GAS VOLUME " + std::to_string(volume + 1));
+            const auto added = node(Group::gas, "GAS VOLUME " + std::to_string(volume + 1), gasVolume);
             gasVolumes.emplace_back(volume, added);
             return added;
         };
@@ -253,7 +269,7 @@ namespace engine_schematic {
                 if (port.kind == Kind::vessel) return id(PartKind::vessel, port.index);
                 if (port.kind == Kind::pipe) return id(PartKind::pipe, port.index);
                 if (port.kind != Kind::engine) return std::nullopt;
-                if (!gallery) gallery = node(group, "ENGINE GALLERY");
+                if (!gallery) gallery = node(group, "ENGINE GALLERY", engine_components::Symbol::gallery);
                 return gallery;
             };
             for (std::size_t p = 0; p < report.pipes.size(); ++p) {
@@ -270,7 +286,7 @@ namespace engine_schematic {
                         && std::ranges::any_of(*state.radiatorValves, [&](const auto& valve) {
                             return valve.pipe == pipe && valve.atBack == back && valve.vessel == port.index;
                         })) {
-                        const auto valve = node(group, "RADIATOR VALVE", Scene::RadiatorValve::hardware.symbol, 2 * pipe + back);
+                        const auto valve = node(group, "RADIATOR VALVE", Scene::RadiatorValve::hardware.pictogram(), 2 * pipe + back);
                         link(from, valve, group, signal, pipe);
                         link(valve, to, group, signal, pipe);
                     } else {
@@ -289,7 +305,7 @@ namespace engine_schematic {
         }
         if (const auto routes = fuelSupplyRoutes(layout)) {
             const auto tank = node(Group::fuel, "VENTED TANK", engine_components::Symbol::reservoir);
-            const auto tee = node(Group::fuel, "PUMP OUTLET TEE");
+            const auto tee = node(Group::fuel, "PUMP OUTLET TEE", junction);
             const auto vessel = [&](VesselRole role) {
                 return id(PartKind::vessel, std::size_t(std::ranges::find(layout.vessels, role, &VesselLayout<float>::role)
                                                         - layout.vessels.begin()));
@@ -354,18 +370,11 @@ namespace engine_schematic {
             if (state.electrics && part) {
                 const auto& electric = *state.electrics;
                 const float nominal = std::max(electric.nominalVoltage_V, 1.0f);
-                if (part->kind == PartKind::wire && part->index < electric.wireVoltageFrom_V.size()
-                    && part->index < electric.wireVoltageTo_V.size()) {
-                    const auto& wire = state.layout->wires[part->index];
-                    return xray_colors::wire(wire.fromTerminal == WireTerminal::returnTerminal
-                        && wire.toTerminal == WireTerminal::returnTerminal,
-                        std::max(electric.wireVoltageFrom_V[part->index], electric.wireVoltageTo_V[part->index]), nominal);
-                }
                 if (part->kind == PartKind::electricDevice && part->index < electric.deviceVoltage_V.size()) {
-                    return xray_colors::wire(false, electric.deviceVoltage_V[part->index], nominal);
+                    return xray_colors::electricalDevice(electric.deviceVoltage_V[part->index], nominal);
                 }
             }
-            return xray_colors::wire(false, 0, 1);
+            return xray_colors::wire;
         default: break;
         }
         return {0.57f, 0.59f, 0.61f};

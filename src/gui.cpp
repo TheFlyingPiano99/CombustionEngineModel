@@ -1891,6 +1891,12 @@ void GUI::draw(const EngineDashboardData& data) {
 
 namespace {
     constexpr float schematicLeft = 14;
+    constexpr std::array toolboxButtons{
+        std::pair{engine_editor::Tool::load, "ADD 60 W LOAD"},
+        std::pair{engine_editor::Tool::wire, "CONNECT WIRE"},
+        std::pair{engine_editor::Tool::oilCooler, "ADD OIL COOLER"},
+        std::pair{engine_editor::Tool::radiator, "ADD RADIATOR"}
+    };
 
     Rectangle schematicToggle(float top, std::size_t group) {
         const int columns = GetScreenWidth() >= 1100 ? 8 : 4;
@@ -1898,8 +1904,13 @@ namespace {
         return {schematicLeft + (group % columns) * pitch, top + 8 + (group / columns) * 25, pitch - 5, 22};
     }
 
+    Rectangle toolboxButton(float top, std::size_t i) {
+        return {schematicLeft + float(i) * 137, schematicToggle(top, view_settings::xrayGroupNames.size() - 1).y + 28,
+                132, 22};
+    }
+
     Rectangle schematicViewport(float top) {
-        const float y = schematicToggle(top, view_settings::xrayGroupNames.size() - 1).y + 45;
+        const float y = toolboxButton(top, 0).y + 45;
         return {schematicLeft, y, GetScreenWidth() - 3 * schematicLeft - dialogWidth,
                 std::max(1.0f, GetScreenHeight() - y - 14)};
     }
@@ -1922,6 +1933,14 @@ namespace {
             DrawLineEx(at(x, y), at(toX, toY), 1.2f, color);
         };
         const auto circle = [&] { DrawCircleLines(int(centre.x), int(centre.y), 7, color); };
+        const auto box = [&](float x, float y, float w, float h) {
+            DrawRectangleLinesEx({centre.x + x, centre.y + y, w, h}, 1, color);
+        };
+        const auto dot = [&](float x, float y) { DrawCircleV(at(x, y), 1.5f, color); };
+        const auto arrow = [&](float x, float y, float direction) {
+            line(x - 3 * direction, y - 3, x, y);
+            line(x, y, x - 3 * direction, y + 3);
+        };
         switch (symbol) {
         case pump:
             circle();
@@ -1931,6 +1950,9 @@ namespace {
             DrawTriangleLines(at(-7, -5), at(0, 0), at(-7, 5), color);
             DrawTriangleLines(at(7, -5), at(0, 0), at(7, 5), color);
             line(0, 0, 0, -7);
+            break;
+        case butterfly:
+            circle(); line(-5, 4, 5, -4); dot(0, 0);
             break;
         case generator: case motor:
             circle();
@@ -1950,8 +1972,79 @@ namespace {
             line(-5, 0, 5, 0);
             break;
         case exchanger:
-            DrawRectangleLinesEx({centre.x - 7, centre.y - 6, 14, 12}, 1, color);
-            line(-5, 3, -2, -3); line(-2, -3, 2, 3); line(2, 3, 5, -3);
+            box(-7, -6, 14, 12);
+            for (float x : {-4.f, 0.f, 4.f}) line(x, -4, x, 4);
+            break;
+        case cylinder:
+            box(-5, -7, 10, 10); box(-4, -2, 8, 3); line(0, 1, 2, 7);
+            break;
+        case intake: case exhaust: {
+            const float direction = symbol == intake ? 1 : -1;
+            line(-7, -5, 7, -2); line(-7, 5, 7, 2);
+            arrow(3 * direction, 0, direction);
+            break;
+        }
+        case passage:
+            line(-7, -2, 0, -2); line(0, -2, 0, 5); line(0, 5, 7, 5);
+            line(-7, -6, 4, -6); line(4, -6, 4, 1); line(4, 1, 7, 1);
+            break;
+        case oilPipe: case coolantPipe: case fuelLine:
+            line(-7, -4, 7, -4); line(-7, 4, 7, 4);
+            drawText(symbol == oilPipe ? "O" : symbol == coolantPipe ? "C" : "F",
+                     centre.x, centre.y - 5, 10, color, Align::center);
+            break;
+        case crankshaft:
+            line(-7, 4, -3, 4); line(-3, 4, -3, -4); line(-3, -4, 3, -4);
+            line(3, -4, 3, 4); line(3, 4, 7, 4);
+            break;
+        case camshaft:
+            line(-7, 2, 7, 2); DrawEllipseLines(int(centre.x), int(centre.y), 3, 6, color); dot(0, 2);
+            break;
+        case propeller:
+            line(-6, 6, 6, -6); line(-7, 2, -6, 6); line(7, -2, 6, -6); dot(0, 0);
+            break;
+        case shaft:
+            box(-7, -2, 14, 4); line(-5, -5, -5, 5); line(5, -5, 5, 5);
+            break;
+        case bearing: case flywheel: case gear: case reductionGear:
+            circle();
+            DrawCircleLines(int(centre.x), int(centre.y), symbol == flywheel ? 5 : 2, color);
+            if (symbol == bearing || symbol == reductionGear) { dot(0, -4); dot(-4, 3); dot(4, 3); }
+            if (symbol == gear || symbol == reductionGear) {
+                for (int tooth = 0; tooth < 8; ++tooth) {
+                    const float a = float(tooth) * PI / 4;
+                    line(6 * std::cos(a), 6 * std::sin(a), 8 * std::cos(a), 8 * std::sin(a));
+                }
+            }
+            break;
+        case supercharger:
+            circle(); line(0, -7, 8, -7); line(0, 0, 4, -2); line(0, 0, -4, -2); line(0, 0, 0, 4);
+            break;
+        case carburettor:
+            box(-7, -6, 14, 12);
+            line(-6, -4, 0, -2); line(0, -2, 6, -4); line(-6, 4, 0, 2); line(0, 2, 6, 4);
+            break;
+        case bus: case junction: case gallery:
+            line(-7, 3, 7, 3); line(0, -6, 0, 3); dot(0, 3);
+            if (symbol != junction) {
+                line(-5, -4, -5, 3); line(5, -4, 5, 3);
+                if (symbol == bus) { dot(-5, 3); dot(5, 3); }
+                else line(-7, 6, 7, 6);
+            }
+            break;
+        case instruments:
+            circle(); line(0, 2, 4, -3); dot(0, 2);
+            break;
+        case resistor:
+            line(-8, 0, -5, 0); line(-5, 0, -3, -4); line(-3, -4, -1, 4);
+            line(-1, 4, 1, -4); line(1, -4, 3, 4); line(3, 4, 5, 0); line(5, 0, 8, 0);
+            break;
+        case wire:
+            line(-6, 0, 6, 0); dot(-6, 0); dot(6, 0);
+            break;
+        case gasVolume:
+            DrawEllipseLines(int(centre.x), int(centre.y), 7, 5, color);
+            dot(-3, 0); dot(0, -2); dot(3, 1);
             break;
         case none: break;
         }
@@ -1962,6 +2055,8 @@ void GUI::resetSchematic() {
     schematicEdits.erase(schematicEngine);
     schematicDragged.reset();
     schematicRenamed.reset();
+    schematicTool.reset();
+    toolStart.reset();
     SetExitKey(KEY_ESCAPE);
     schematicScrollX = schematicScrollY = 0;
     schematicWidth = 0;
@@ -2004,6 +2099,20 @@ void GUI::readSchematicInput(EngineControlInput& input) {
         return;
     }
     if (clicked) {
+        for (std::size_t i = 0; i < toolboxButtons.size(); ++i) {
+            if (!CheckCollisionPointRec(mouse, toolboxButton(schematicTop, i))) continue;
+            const auto tool = toolboxButtons[i].first;
+            toolStart.reset();
+            if (tool == engine_editor::Tool::load) {
+                input.toolboxEdit = engine_editor::ToolboxEdit{tool};
+                schematicTool.reset();
+            } else if (tool == schematicTool) {
+                schematicTool.reset();
+            } else {
+                schematicTool = tool;
+            }
+            return;
+        }
         for (std::size_t g = 0; g < view_settings::xrayGroupNames.size(); ++g) {
             if (CheckCollisionPointRec(mouse, schematicToggle(schematicTop, g))) {
                 auto settings = input.viewSettings.value_or(*shownSettings);
@@ -2030,6 +2139,25 @@ void GUI::readSchematicInput(EngineControlInput& input) {
         if (!CheckCollisionPointRec(mouse, card)) continue;
         const auto& node = schematicGraph.nodes[i];
         SetMouseCursor(MOUSE_CURSOR_POINTING_HAND);
+        if (clicked && schematicTool) {
+            using enum engine_editor::Tool;
+            const bool wireMode = *schematicTool == wire;
+            const auto group = *schematicTool == radiator ? Group::coolant : Group::oil;
+            if (node.part && (wireMode ? node.part->kind == PartKind::electricDevice
+                                   : node.part->kind == PartKind::pipe && node.group == group)) {
+                const auto key = engine_editor::keyOf(*schematicLayout, *node.part);
+                const auto pin = mouse.x < card.x + 0.5f * card.width ? DevicePin::a : DevicePin::b;
+                if (!toolStart) {
+                    toolStart = key;
+                    toolStartPin = pin;
+                } else if (*toolStart != key) {
+                    input.toolboxEdit = engine_editor::ToolboxEdit{*schematicTool, *toolStart, key, toolStartPin, pin};
+                    schematicTool.reset();
+                    toolStart.reset();
+                }
+            }
+            return;
+        }
         if (clicked) {
             schematicDragged = i;
             schematicGrab = {mouse.x - card.x, mouse.y - card.y};
@@ -2044,7 +2172,7 @@ void GUI::readSchematicInput(EngineControlInput& input) {
         return;
     }
     SetMouseCursor(MOUSE_CURSOR_DEFAULT);
-    if (clicked) input.schematicSelection = engine_editor::PartRef{};
+    if (clicked && !schematicTool) input.schematicSelection = engine_editor::PartRef{};
 }
 
 void GUI::drawSchematic(const EngineDashboardData& data, float top) {
@@ -2063,7 +2191,11 @@ void GUI::drawSchematic(const EngineDashboardData& data, float top) {
         schematicGraph = makeGraph(scene);
         schematicLayout = scene.layout;
         schematicEngine = data.engineName;
-        if (engineChanged) schematicScrollX = schematicScrollY = 0;
+        if (engineChanged) {
+            schematicScrollX = schematicScrollY = 0;
+            schematicTool.reset();
+            toolStart.reset();
+        }
     }
     if (rebuilt || scene.time_s < schematicTime) {
         schematicPhase.assign(schematicGraph.links.size(), 0);
@@ -2082,8 +2214,15 @@ void GUI::drawSchematic(const EngineDashboardData& data, float top) {
         const auto rect = schematicToggle(top, g);
         drawDialogButton(rect, view_settings::xrayGroupNames[g], groups[Group(g)], false);
     }
+    for (std::size_t i = 0; i < toolboxButtons.size(); ++i) {
+        drawDialogButton(toolboxButton(top, i), toolboxButtons[i].second, schematicTool == toolboxButtons[i].first, false);
+    }
     const auto viewport = schematicViewport(top);
+    const bool wireTool = schematicTool == engine_editor::Tool::wire;
     drawText(schematicRenamed ? "RENAME  |  ENTER TO SAVE  |  ESC TO CANCEL  |  BLANK RESTORES DEFAULT"
+             : schematicTool ? (wireTool ? (toolStart ? "SECOND DEVICE: LEFT SIDE = PIN A, RIGHT SIDE = PIN B"
+                                                       : "FIRST DEVICE: LEFT SIDE = PIN A, RIGHT SIDE = PIN B")
+                                        : (toolStart ? "SELECT THE SECOND PIPE TAP" : "SELECT THE FIRST PIPE TAP"))
                              : "DRAG TO MOVE  |  RIGHT-CLICK TO RENAME  |  MIDDLE-DRAG OR SCROLL TO PAN",
              viewport.x + 4, viewport.y - 17, 10, dimCream);
     DrawRectangleRec(viewport, {17, 20, 23, 255});
@@ -2154,6 +2293,7 @@ void GUI::drawSchematic(const EngineDashboardData& data, float top) {
     const auto selected = [&](std::size_t id) {
         return data.editorSelection && schematicGraph.nodes[id].part == data.editorSelection;
     };
+    const auto toolSource = toolStart ? engine_editor::resolve(*schematicLayout, *toolStart) : std::nullopt;
     const Vector2 origin{viewport.x - schematicScrollX, viewport.y - schematicScrollY};
     for (int pass = 0; pass < 2; ++pass) {
         for (std::size_t i = 0; i < schematicGraph.links.size(); ++i) {
@@ -2217,8 +2357,18 @@ void GUI::drawSchematic(const EngineDashboardData& data, float top) {
         const auto tint = color(scene, n.group, n.part);
         DrawRectangleRec(card, schematicColor(xray_colors::mix({0.10f, 0.12f, 0.14f}, tint, 0.20f)));
         const bool editing = schematicRenamed == i;
-        DrawRectangleLinesEx(card, selected(i) || editing ? 2.0f : 1.0f,
-                             selected(i) || editing ? lampAmber : schematicColor(tint));
+        const bool highlighted = selected(i) || editing || (toolSource && n.part == toolSource);
+        DrawRectangleLinesEx(card, highlighted ? 2.0f : 1.0f, highlighted ? lampAmber : schematicColor(tint));
+        if (wireTool && n.part && n.part->kind == PartKind::electricDevice && !editing) {
+            DrawLine(int(card.x + card.width / 2), int(card.y + 3), int(card.x + card.width / 2),
+                     int(card.y + card.height - 3), schematicColor(tint));
+            const auto& label = overrides[i] && !overrides[i]->label.empty() ? overrides[i]->label : n.label;
+            drawTextFitted10(label, card.x + card.width / 2, card.y + 3, card.width - 8, cream, Align::center);
+            drawText("A", card.x + 24, card.y + 15, 10, highlighted && toolStartPin == DevicePin::a ? lampAmber : cream);
+            drawText("B", card.x + card.width - 24, card.y + 15, 10,
+                     highlighted && toolStartPin == DevicePin::b ? lampAmber : cream);
+            continue;
+        }
         const bool hasSymbol = n.symbol != engine_components::Symbol::none;
         if (hasSymbol) drawComponentSymbol(n.symbol, {card.x + 13, card.y + card.height / 2}, cream,
             scene.electrics ? scene.electrics->groundPower : engine_components::Switch{});

@@ -23,9 +23,11 @@ In the 3D view, drag to orbit, scroll to zoom, and press **X** for a cutaway. Is
 
 In **EDITOR**, the dashboard dials give way to a force-directed schematic and a component inspector. Connected hardware clusters together instead of occupying fixed rows. Left-drag a card to move it, or right-click it and type a new label. **Enter** saves the label, **Esc** cancels, and saving a blank label restores the original. Positions and labels are kept separately for each engine until you close the app; they do not change the simulated hardware. Scroll or middle-drag to pan; use **Shift + scroll** to move sideways. Select a component in either view to highlight it in both. The subsystem buttons filter both views and rearrange the cards you haven't moved.
 
-**Reset Design** also clears the current engine's custom labels and positions. Cards such as the engine gallery and pump outlet tee show circuit connections but have no separately selectable 3D part. You can still move and rename them in the schematic.
+**Reset Design** also clears the current engine's custom labels and positions. The oil gallery appears as faint passages in X-ray, joining the oil lines to their modeled drains and, on wet-sump engines, to the sump. It has no separate 3D selection target, but you can move and rename its schematic card.
 
-Pumps, generators, valves, and switches use shared hardware models across engines, with each engine retaining its own dimensions and operating parameters. The schematic identifies these families with standard pictograms and uses the cutaway's colors. Bands follow gas, fuel, oil, coolant, and electrical current along right-angle connectors; stationary bands indicate no net movement. Unmarked links show mechanical or shared-volume connections.
+The editor toolbox adds simulated hardware. **Add 60 W Load** places a resistive accessory; use **Connect Wire** and choose pin A or B on each electrical card. **Add Oil Cooler** and **Add Radiator** ask for two pipe cards and add the exchanger and both connecting pipes together, so an incomplete branch never reaches the running simulation. A wire or pipe has no fixed flow direction; its inspector lists the connected endpoints. **Reset Design** removes toolbox additions.
+
+Every schematic card has a pictogram for its component type, including circuit junctions. Shared hardware such as pumps, generators, valves, and switches uses the same pictograms and 3D models across engines, with each engine retaining its own dimensions and operating parameters. Bands follow gas, fuel, oil, coolant, and electrical current along right-angle connectors; stationary bands indicate no net movement. Unmarked links show mechanical or shared-volume connections.
 
 ## Engine and systems
 
@@ -84,7 +86,7 @@ flowchart LR
     Return --> Gen
 ```
 
-The lamp draws from the cart, so it can dim when the connected engine winds the starter. Moving bands on the cart cable show current flowing to the engine. Magnetos supply ignition separately from the instrument bus.
+The lamp draws from the cart, so it can dim when the connected engine winds the starter. In X-ray, all wires use the same neutral color, including both strands of the cart cable. Moving bands show the direction and strength of the solved current. Oil, coolant, and fuel lines keep distinct colors regardless of flow direction. Magnetos supply ignition separately from the instrument bus.
 
 ### Drivetrain, mounts, and sound
 

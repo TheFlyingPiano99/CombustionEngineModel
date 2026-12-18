@@ -372,6 +372,7 @@ namespace {
         case ElectricDeviceRole::groundPower: return "GROUND PWR";
         case ElectricDeviceRole::generator: return "GENERATOR";
         case ElectricDeviceRole::bus: return "BUS BAR";
+        case ElectricDeviceRole::accessoryLoad: return "ACCESSORY LOAD";
         case ElectricDeviceRole::starterMotor: return "STARTER MTR";
         case ElectricDeviceRole::instruments: return "INSTRUMENTS";
         case ElectricDeviceRole::fuelPump: return "FUEL BOOST";
@@ -750,7 +751,7 @@ int main(int argc, char** argv) {
                 carburettorFlow_kg_s = fuelFlow_kg_s = 0;
                 data.manifoldPressure_kPa = data.exhaustTemperature_K = std::numeric_limits<float>::quiet_NaN();
             }
-            if (layoutEdit) {
+            if (layoutEdit || input.toolboxEdit) {
                 // Moved, resized or re-gauged in the running engine; the air is rebuilt round its new shell.
                 audio.stop();
                 const bool running = !paused && !failed;
@@ -762,13 +763,16 @@ int main(int argc, char** argv) {
                 }
                 try {
                     auto layout = *engine.getEngineLayout();
-                    engine_editor::apply(layout, *layoutEdit);
+                    if (layoutEdit) engine_editor::apply(layout, *layoutEdit);
+                    if (input.toolboxEdit) engine_editor::apply(layout, *input.toolboxEdit);
                     engine.setLayout(layout);
-                    editor.record(*layoutEdit);
+                    if (layoutEdit) editor.record(*layoutEdit);
+                    if (input.toolboxEdit) editor.record(*input.toolboxEdit);
                     airflow->stop();
                     airflow = createAirflow(*profile, engine);
                     airflow->start();
-                    status = std::format("Layout changed ({} change(s) to the design)", editor.getEdits().size());
+                    status = input.toolboxEdit ? "Toolbox component or connection added"
+                        : std::format("Layout changed ({} change(s) to the design)", editor.editCount());
                 } catch (const std::exception& error) {
                     status = error.what();
                 }
@@ -779,7 +783,7 @@ int main(int argc, char** argv) {
                 audioRate.settle();
             }
 #ifdef ENGINE_VULKAN_VIEW
-            if (engineView && (layoutEdit || rebuild || input.reset || input.engineChange != 0)) {
+            if (engineView && (layoutEdit || input.toolboxEdit || rebuild || input.reset || input.engineChange != 0)) {
                 engineView->setSelection(editor.relocate(*engine.getEngineLayout()));
             }
             if (input.avatarChange != 0 && engineView) {

@@ -56,8 +56,13 @@ struct EngineSceneState {
     };
 
     struct PipeFitting {
+        struct LiquidFlow {
+            std::size_t pipe;
+            T start_m, junction_m;
+        };
         PipeRoute<T> route;
         std::optional<std::size_t> layoutPipe; // parent route, absent for generated fuel lines
+        std::optional<LiquidFlow> liquidFlow;
     };
 
     struct RadiatorValve {
@@ -130,6 +135,7 @@ struct EngineSceneState {
     std::vector<std::vector<LiquidSpan>> liquidSpans; // per layout pipe, split at junctions
     std::vector<T> radiatorFlow_m3_s;       // signed core flow, indexed by layout vessel
     std::shared_ptr<const std::vector<PipeFitting>> pipeFittings;
+    std::shared_ptr<const std::vector<PipeRoute<T>>> oilGallery;
     std::shared_ptr<const std::vector<RadiatorValve>> radiatorValves;
     std::vector<T> valveLift_m;             // per layout valve, the physics' lift (EngineLayout::valves)
     std::optional<Lubrication> lubrication;

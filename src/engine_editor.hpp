@@ -363,10 +363,8 @@ namespace engine_editor {
         case PipeRole::airInlet: return "AIR INLET";
         case PipeRole::exhaust: return "EXHAUST PIPE";
         case PipeRole::transfer: return "TRANSFER PORT";
-        case PipeRole::oilFeed: return "OIL FEED";
-        case PipeRole::oilReturn: return "OIL RETURN";
-        case PipeRole::coolantSupply: return "COOLANT SUPPLY";
-        case PipeRole::coolantReturn: return "COOLANT RETURN";
+        case PipeRole::oil: return "OIL PIPE";
+        case PipeRole::coolant: return "COOLANT PIPE";
         case PipeRole::coolantJacket: return "COOLANT JACKET";
         case PipeRole::coolantBypass: return "COOLANT BYPASS";
         case PipeRole::fuelSupply: return "FUEL SUPPLY";
@@ -407,6 +405,7 @@ namespace engine_editor {
         case ElectricDeviceRole::bus: return "BUS BAR";
         case ElectricDeviceRole::starterMotor: return "STARTER MOTOR";
         case ElectricDeviceRole::instruments: return "INSTRUMENTS";
+        case ElectricDeviceRole::accessoryLoad: return "ACCESSORY LOAD";
         case ElectricDeviceRole::fuelPump: return "FUEL BOOST PUMP";
         case ElectricDeviceRole::primingPump: return "OIL PRIMING PUMP";
         case ElectricDeviceRole::coolantPump: return "AUX COOLANT PUMP";

@@ -3,6 +3,7 @@
 #include "combustion_engine.hpp"
 #include "engine_editor.hpp"
 #include "engine_schematic.hpp"
+#include "engine_toolbox.hpp"
 #include "constants.hpp"
 #include "engine_audio_synthesis.hpp"
 #include "CFD_simulation.hpp"
@@ -2593,7 +2594,7 @@ void electricalSystemPowersTheStarterAndCharges() {
             std::vector<ElectricDeviceLayout<double>> devices{{ElectricDeviceRole::battery, {0, 0, 0}, {0.1, 0.1, 0.1}},
                                                               {ElectricDeviceRole::instruments, {length_m, 0, 0}, {0.1, 0.1, 0.1}}};
             const std::vector<LayoutPoint<double>> path{{0, 0, 0}, {length_m, 0, 0}};
-            const auto back = WireTerminal::returnTerminal;
+            const auto back = DevicePin::b;
             electrics.setLayout(devices, {{0, 1, path, 1e-6}, {0, 1, path, 1e-6, back, back}});
             electrics.step(1e-3, 0, false, 0);
             return electrics.getStatus().devices[1].voltage_V;
@@ -2727,7 +2728,7 @@ void circuitNetworksRespectJunctionsAndOpenReturns() {
     };
     const WireLayout<double> supply{0, 1, {{0, 0, 0}, {1, 0, 0}}, 1e-6};
     auto returned = supply;
-    returned.fromTerminal = returned.toTerminal = WireTerminal::returnTerminal;
+    returned.fromPin = returned.toPin = DevicePin::b;
     electrics.setLayout(devices, {supply, returned});
     electrics.step(0.01, 0, false, 0);
     const auto closed = electrics.getStatus();
@@ -3248,6 +3249,21 @@ void fluidCircuitsArePlumbedSoundly() {
         engine.getCrankshaft()->setSpeed_rad_s(10 * std::numbers::pi / 30);
         engine.evolveState(1e-5);
         const auto coldScene = engine.getEngineSceneState({0, 0}, {0, 0});
+        require(coldScene.oilGallery && !coldScene.oilGallery->empty(),
+                "A plumbed oil circuit must expose internal gallery passages to the cutaway");
+        for (const auto& port : oilTopology.enginePorts) {
+            const auto& pipe = initialLayout->pipes[port.pipe];
+            const auto& end = port.end == 0 ? pipe.path_m.front() : pipe.path_m.back();
+            require(std::ranges::any_of(*coldScene.oilGallery, [&](const auto& route) {
+                return std::ranges::find(route.path_m, end) != route.path_m.end();
+            }), "Every engine oil port must meet a gallery passage");
+        }
+        for (const auto& tank : oilTopology.vessels) {
+            if (tank.role != VesselRole::oilTank || tank.inlet != oilTopology.engineDrain) continue;
+            require(std::ranges::any_of(*coldScene.oilGallery, [&](const auto& route) {
+                return std::ranges::find(route.path_m, initialLayout->vessels[tank.vessel].centre_m) != route.path_m.end();
+            }), "A shared wet sump must close the visible gallery loop");
+        }
         require(coldScene.pipeFittings && std::ranges::any_of(*coldScene.pipeFittings, [&](const auto& fitting) {
                     return isCoolantPipe(fitting.route.role) && fitting.route.path_m.size() >= 3
                         && fitting.layoutPipe && *fitting.layoutPipe < coldScene.layout->pipes.size()
@@ -4113,6 +4129,17 @@ void engineSchematicTracksTopologyAndFlow() {
     auto scene = engine.getEngineSceneState({V12Pipe::exhaustBankA, V12Pipe::exhaustBankB},
         {V12Connection::tailpipeBankA, V12Connection::tailpipeBankB}, true);
     const auto graph = makeGraph(scene);
+    require(std::ranges::none_of(graph.nodes, [](const Node& node) {
+        return node.symbol == engine_components::Symbol::none;
+    }), "Every schematic component and virtual junction must have a pictogram");
+    const auto v8 = createV8AircraftEngine<float>().getEngineSceneState({0, 0}, {0, 0}, true);
+    const auto otherGraph = makeGraph(v8);
+    for (const auto symbol : {engine_components::Symbol::pump, engine_components::Symbol::generator,
+                              engine_components::Symbol::valve, engine_components::Symbol::butterfly}) {
+        require(std::ranges::find(graph.nodes, symbol, &Node::symbol) != graph.nodes.end()
+                && std::ranges::find(otherGraph.nodes, symbol, &Node::symbol) != otherGraph.nodes.end(),
+                "Equivalent hardware across engine designs must use the same pictogram");
+    }
     require(std::ranges::count_if(graph.nodes, [](const Node& node) {
         return node.part && node.part->kind == PartKind::valve;
     }) == std::ptrdiff_t(scene.layout->valves.size()), "Every simulated valve must be selectable in the schematic");
@@ -4197,8 +4224,90 @@ void schematicConnectorsFollowCardEdges() {
             "Offset cards must have an orthogonal connector from source edge to target edge in flow order");
 }
 
+void enlargedCoolantFittingsMatchTheirBranch() {
+    auto engine = createV12AircraftEngine<float>();
+    auto layout = *engine.getEngineLayout();
+    for (auto& pipe : layout.pipes) {
+        if (!isCoolantPipe(pipe.role)) continue;
+        pipe.diameter_m *= 1.5f;
+        for (auto& diameter : pipe.diameters_m) diameter *= 1.5f;
+    }
+    engine.setLayout(std::move(layout));
+    engine.evolveState(1e-5);
+    const auto scene = engine.getEngineSceneState({0, 0}, {0, 0});
+    bool found = false;
+    for (const auto& fitting : *scene.pipeFittings) {
+        if (!isCoolantPipe(fitting.route.role) || !fitting.liquidFlow) continue;
+        found = true;
+        const auto& branch = *fitting.liquidFlow;
+        near(fitting.route.diameterAt_m(0), scene.layout->pipes[branch.pipe].diameterAtStation_m(branch.start_m),
+             1e-6, "An enlarged fitting must meet the pipe's local bore without an oversized collar");
+        const auto& spans = scene.liquidSpans[branch.pipe];
+        require(std::ranges::any_of(spans, [&](const auto& span) {
+            return span.from_m <= std::min(branch.start_m, branch.junction_m) + 1e-6f
+                && span.to_m >= std::max(branch.start_m, branch.junction_m) - 1e-6f;
+        }), "An elbow's flow bands must be driven by its adjoining hydraulic span");
+    }
+    require(found, "Enlarged coolant circuits must retain their generated fittings");
+}
+
+void toolboxEditsReachCircuitSolvers() {
+    using namespace engine_editor;
+    auto engine = createV12AircraftEngine<float>();
+    auto layout = *engine.getEngineLayout();
+    const auto originalDevices = layout.electricDevices.size();
+    const auto originalWires = layout.wires.size();
+    apply(layout, ToolboxEdit{Tool::load});
+    const auto battery = std::ranges::find(layout.electricDevices, ElectricDeviceRole::battery,
+                                           &ElectricDeviceLayout<float>::role);
+    const auto source = keyOf(layout, {PartKind::electricDevice, std::size_t(battery - layout.electricDevices.begin())});
+    const auto load = keyOf(layout, {PartKind::electricDevice, originalDevices});
+    apply(layout, ToolboxEdit{Tool::wire, source, load});
+    ElectricalSystem<float> electrical(engine.getElectricalParameters());
+    electrical.setLayout(layout.electricDevices, layout.wires);
+    electrical.setBatteryMaster(true);
+    electrical.step(0.001f, 0, false, 0);
+    near(electrical.getStatus().wireCurrents_A[originalWires], 0, 1e-5, "An accessory needs a return wire");
+    apply(layout, ToolboxEdit{Tool::wire, source, load, DevicePin::b, DevicePin::b});
+    electrical.setLayout(layout.electricDevices, layout.wires);
+    electrical.step(0.001f, 0, false, 0);
+    const auto currents = electrical.getStatus().wireCurrents_A;
+    require(currents[originalWires] > 0.5f, "A fully wired accessory must draw power from the battery");
+    near(currents[originalWires], -currents[originalWires + 1], 1e-4, "Accessory terminal currents must balance");
+
+    for (const auto [circuit, tool, pumpRole] : {
+        std::tuple{fluid_circuit::Circuit::oil, Tool::oilCooler, VesselRole::oilPump},
+        std::tuple{fluid_circuit::Circuit::coolant, Tool::radiator, VesselRole::coolantPump}}) {
+        const auto base = fluid_circuit::analyse(layout, circuit);
+        const auto tap = [&](std::size_t end) {
+            for (std::size_t i = 0; i < base.ports.size(); ++i) {
+                const auto port = base.ports[i][end];
+                if (port.kind == fluid_circuit::Port::Kind::vessel && layout.vessels[port.index].role == pumpRole) {
+                    return keyOf(layout, {PartKind::pipe, base.pipes[i]});
+                }
+            }
+            throw std::logic_error("Factory pump needs two routed ports");
+        };
+        const auto vessel = layout.vessels.size();
+        const auto firstPipe = layout.pipes.size();
+        apply(layout, ToolboxEdit{tool, tap(0), tap(1)});
+        const auto report = fluid_circuit::analyse(layout, circuit);
+        require(report.sound() && report.flowsThrough(vessel), "A toolbox exchanger must join a closed hydraulic loop");
+        require(layout.pipes[firstPipe].role == layout.pipes[firstPipe + 1].role,
+                "Both branches use the same fluid pipe type regardless of flow direction");
+        hydraulic_network::Parameters<float> parameters;
+        parameters.pumpPressureRise_Pa = 200000;
+        const auto result = hydraulic_network::solve(hydraulic_network::build(layout, report), parameters);
+        require(std::ranges::any_of(result.segments, [&](const auto& span) {
+            return span.pipe == firstPipe && std::abs(span.flow_m3_s) > 1e-8f;
+        }), "The added exchanger must carry solved flow, not just appear in the schematic");
+    }
+    engine.setLayout(std::move(layout));
+}
+
 int main() {    const std::array tests = {
         engineSchematicTracksTopologyAndFlow, forceDirectedSchematicFollowsConnectivity, schematicConnectorsFollowCardEdges,
+        enlargedCoolantFittingsMatchTheirBranch, toolboxEditsReachCircuitSolvers,
         phaseChangeConservesEnergy, heatExchangeAndMixing, combustionConservesMassAndEnergy,
         vaporAndGasBothBurn, ignitionDependsOnOctanePressureAndTemperature,
         noUncommandedCombustion, timestepConsistencyAndFloat, invalidInputsAndNoOps,

@@ -31,10 +31,11 @@ namespace xray_colors {
                    coolant ? std::clamp((coolant->temperature_K - 300) / 90, 0.0f, 1.0f) : 0.0f);
     }
 
-    inline RGB wire(bool isReturn, float voltage, float nominal) {
-        if (isReturn) return {0.24f, 0.30f, 0.38f};
+    inline RGB electricalDevice(float voltage, float nominal) {
         if (voltage < 0.05f * nominal) return {0.18f, 0.18f, 0.20f};
         return mix({0.15f, 0.35f, 0.95f}, {1.0f, 0.70f, 0.15f},
                    std::clamp(voltage / nominal, 0.0f, 1.25f) / 1.25f);
     }
+
+    inline constexpr RGB wire{0.58f, 0.65f, 0.73f};
 }

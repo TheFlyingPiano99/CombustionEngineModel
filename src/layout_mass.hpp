@@ -120,6 +120,7 @@ T deviceDensity_kg_m3(ElectricDeviceRole role) {
     case ElectricDeviceRole::bus: return T(700);
     case ElectricDeviceRole::starterMotor: return T(3600);
     case ElectricDeviceRole::instruments: return T(600);
+    case ElectricDeviceRole::accessoryLoad: return T(800);
     case ElectricDeviceRole::fuelPump:
     case ElectricDeviceRole::primingPump:
     case ElectricDeviceRole::coolantPump: return T(2600);     // a motor on an aluminium pump body
@@ -236,7 +237,7 @@ MassProperties<T> fittings(const EngineLayout<T>& layout) {
         const bool liquid = !isGasPipe(pipe.role);
         const T wall = pipe.role == PipeRole::exhaust ? T(0.0015) : T(0.001);
         const T wallDensity = pipe.role == PipeRole::exhaust ? steel : T(aluminium_kg_m3);
-        const T fluid = pipe.role == PipeRole::oilFeed || pipe.role == PipeRole::oilReturn ? T(oil_kg_m3)
+        const T fluid = isOilPipe(pipe.role) ? T(oil_kg_m3)
                       : liquid ? T(coolant_kg_m3) : T(0);
         for (std::size_t i = 1; i < pipe.path_m.size(); ++i) {
             const T d = pipe.diameters_m.size() == pipe.path_m.size()

@@ -142,7 +142,7 @@ public:
                 throw std::invalid_argument("Invalid electrical device role");
             }
             for (std::size_t j = 0; j < i; ++j) {
-                if (newDevices[i].role == newDevices[j].role) {
+                if (newDevices[i].role == newDevices[j].role && newDevices[i].role != ElectricDeviceRole::accessoryLoad) {
                     throw std::invalid_argument("The electrical system has two devices of the same role");
                 }
             }
@@ -151,8 +151,8 @@ public:
         wireBranches.reserve(newWires.size());
         for (const auto& wire : newWires) {
             if (wire.from >= newDevices.size() || wire.to >= newDevices.size() ||
-                !validTerminal(wire.fromTerminal) || !validTerminal(wire.toTerminal) ||
-                (wire.from == wire.to && wire.fromTerminal == wire.toTerminal)) {
+                !validTerminal(wire.fromPin) || !validTerminal(wire.toPin) ||
+                (wire.from == wire.to && wire.fromPin == wire.toPin)) {
                 throw std::invalid_argument("A wire must join two different existing terminals");
             }
             const T resistance = copperResistivity_Ohm_m * (wire.length_m() / wire.crossSection_m2);
@@ -160,7 +160,7 @@ public:
                 !std::isfinite(resistance) || !(resistance > T(0))) {
                 throw std::invalid_argument("A wire needs a positive finite length and cross-section");
             }
-            wireBranches.push_back({node(wire.from, wire.fromTerminal), node(wire.to, wire.toTerminal),
+            wireBranches.push_back({node(wire.from, wire.fromPin), node(wire.to, wire.toPin),
                                     resistance, T(0)});
         }
         devices = std::move(newDevices);
@@ -424,12 +424,12 @@ private:
         lampLight += -std::expm1(-timeStep_s / parameters.lampFilamentTime_s) * (lampTarget(voltage_V) - lampLight);
     }
 
-    static bool validTerminal(WireTerminal terminal) {
-        return terminal == WireTerminal::positive || terminal == WireTerminal::returnTerminal;
+    static bool validTerminal(DevicePin terminal) {
+        return terminal == DevicePin::a || terminal == DevicePin::b;
     }
 
-    static std::size_t node(std::size_t device, WireTerminal terminal) {
-        return 2 * device + (terminal == WireTerminal::returnTerminal ? 1 : 0);
+    static std::size_t node(std::size_t device, DevicePin terminal) {
+        return 2 * device + (terminal == DevicePin::b ? 1 : 0);
     }
 
     void solve(const std::vector<bool>& motorOpen, const std::optional<std::size_t> generator) {
@@ -439,7 +439,7 @@ private:
         const auto addDevice = [&](std::size_t i, T resistance, T emf = T(0)) {
             deviceBranches[i] = branches.size();
             // Device branch follows discharge: internal current goes from return to positive.
-            branches.push_back({node(i, WireTerminal::returnTerminal), node(i, WireTerminal::positive),
+            branches.push_back({node(i, DevicePin::b), node(i, DevicePin::a),
                                 resistance, emf});
         };
         const T nominal = parameters.nominalVoltage_V;
@@ -491,6 +491,9 @@ private:
             }
             case ElectricDeviceRole::bus:
                 break;
+            case ElectricDeviceRole::accessoryLoad:
+                addDevice(i, nominal * nominal / T(60));
+                break;
             }
         }
         auto reference = find(ElectricDeviceRole::bus);
@@ -498,7 +501,7 @@ private:
             reference = find(ElectricDeviceRole::battery);
         }
         if (reference) {
-            *reference = node(*reference, WireTerminal::returnTerminal);
+            *reference = node(*reference, DevicePin::b);
         }
         auto solution = solveCircuitNetwork<T>(2 * n, branches, reference);
         currentLimited = false;
@@ -528,13 +531,13 @@ private:
         };
         for (std::size_t i = 0; i < n; ++i) {
             if (source(i)) {
-                powered[solution.components[node(i, WireTerminal::positive)]] = true;
+                powered[solution.components[node(i, DevicePin::a)]] = true;
             }
         }
         const T displayFloor = T(16) * std::numeric_limits<T>::epsilon() * nominal;
         for (std::size_t i = 0; i < n; ++i) {
-            const auto positive = node(i, WireTerminal::positive);
-            const auto negative = node(i, WireTerminal::returnTerminal);
+            const auto positive = node(i, DevicePin::a);
+            const auto negative = node(i, DevicePin::b);
             const auto idx = deviceBranches[i];
             const auto component = solution.components[positive];
             const bool comparable = component == solution.components[negative];

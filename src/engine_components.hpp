@@ -5,7 +5,12 @@
 // Hardware descriptions shared by the engine layouts and both views. Operating state and equations
 // remain in the gas, hydraulic and electrical solvers.
 namespace engine_components {
-    enum class Symbol { none, pump, generator, motor, valve, switchContact, battery, reservoir, exchanger };
+    enum class Symbol {
+        none, pump, generator, motor, valve, butterfly, switchContact, battery, reservoir, exchanger,
+        cylinder, intake, exhaust, passage, oilPipe, coolantPipe, fuelLine,
+        crankshaft, camshaft, propeller, shaft, bearing, gear, reductionGear, flywheel, supercharger,
+        carburettor, bus, instruments, resistor, wire, junction, gallery, gasVolume
+    };
 
     struct Pump {
         enum class Drive { shaft, electric };
@@ -35,8 +40,8 @@ namespace engine_components {
     };
     struct Valve {
         enum class Motion { poppet, butterfly };
-        static constexpr auto symbol = Symbol::valve;
         Motion motion;
+        constexpr Symbol pictogram() const { return motion == Motion::butterfly ? Symbol::butterfly : Symbol::valve; }
     };
     class Switch {
     public:
@@ -55,7 +60,8 @@ namespace engine_components {
 
     inline Symbol symbol(const Hardware& hardware) {
         return std::visit([](const auto& part) {
-            if constexpr (requires { part.symbol; }) return part.symbol;
+            if constexpr (requires { part.pictogram(); }) return part.pictogram();
+            else if constexpr (requires { part.symbol; }) return part.symbol;
             else return part;
         }, hardware);
     }

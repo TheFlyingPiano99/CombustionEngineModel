@@ -327,14 +327,21 @@ namespace {
             }
             const float angle = std::acos(cosine);
             const float halfTurn = std::tan(0.5f * angle);
-            // Trim less than half of either span so successive elbows cannot overlap along the route.
-            const float trim = std::min(2.0f * radii[i] * halfTurn, 0.45f * std::min(before, after));
+            // Leave room on both straight runs for the flattened inner wall to recover.
+            const float trim = std::min(2.0f * radii[i] * halfTurn, 0.38f * std::min(before, after));
             const float bendRadius = trim / halfTurn;
             const auto entry = Vector3Subtract(corner, Vector3Scale(in, trim));
             const auto normal = Vector3Normalize(Vector3Subtract(out, Vector3Scale(in, cosine)));
             const int steps = int(std::ceil(angle / (tau / 48)));
             const float entryRadius = std::lerp(radii[i], radii[i - 1], trim / before);
             const float exitRadius = std::lerp(radii[i], radii[i + 1], trim / after);
+            const float shoulder = std::min(std::max(entryRadius, exitRadius), 0.48f * std::min(before, after) - trim);
+            const bool tight = 0.85f * bendRadius < std::max(entryRadius, exitRadius);
+            if (tight && shoulder > 0) {
+                rings.push_back({Vector3Subtract(entry, Vector3Scale(in, shoulder)), in,
+                    std::lerp(radii[i], radii[i - 1], (trim + shoulder) / before), {}, 1,
+                    station_m - (trim + shoulder) / unitsPerMeter});
+            }
             for (int step = 0; step <= steps; ++step) {
                 const float f = float(step) / float(steps);
                 const float s = std::sin(angle * f), c = std::cos(angle * f);
@@ -347,6 +354,11 @@ namespace {
                 const float innerScale = radius > 0 ? std::min(1.0f, 0.85f * bendRadius / radius) : 1.0f;
                 rings.push_back({centre, tangent, radius, inward, innerScale,
                                  station_m + (2 * f - 1) * trim / unitsPerMeter});
+            }
+            if (tight && shoulder > 0) {
+                rings.push_back({Vector3Add(corner, Vector3Scale(out, trim + shoulder)), out,
+                    std::lerp(radii[i], radii[i + 1], (trim + shoulder) / after), {}, 1,
+                    station_m + (trim + shoulder) / unitsPerMeter});
             }
         }
         rings.push_back({points.back(), Vector3Normalize(Vector3Subtract(points.back(), points[points.size() - 2])),
@@ -413,15 +425,15 @@ namespace {
         }
         spacing_m = std::min(spacing_m, to_m - from_m);
         float phase = float(std::fmod(distance_m - from_m, spacing_m));
-        const float dashLength = 0.4f * spacing_m;
+        const float dashLength = 0.30f * spacing_m;
         if (phase > 0) {
             phase -= spacing_m;
         }
         float dash = from_m + phase;
         auto radial = Vector3Perpendicular(rings.front().tangent);
-        auto previous = pipeLoop(rings.front(), radial, 1.1f);
+        auto previous = pipeLoop(rings.front(), radial, 1.035f);
         for (std::size_t i = 1; i < rings.size(); ++i) {
-            const auto next = pipeLoop(rings[i], radial, 1.1f);
+            const auto next = pipeLoop(rings[i], radial, 1.035f);
             const float start = rings[i - 1].station_m, end = rings[i].station_m;
             const float length = end - start;
             if (start >= to_m) {
@@ -524,10 +536,10 @@ namespace {
         for (std::size_t i = 0; i < pipes.size(); ++i) {
             const auto& route = pipes[i];
             const auto group = isGasPipe(route.role) ? Group::gas
-                              : route.role == PipeRole::oilFeed || route.role == PipeRole::oilReturn ? Group::oil
+                              : isOilPipe(route.role) ? Group::oil
                               : route.role == PipeRole::fuelSupply                                  ? Group::fuel
                                                                                                      : Group::coolant;
-            if (!route.exterior || !groups[group] || (inside && group == Group::gas)) {
+            if (!route.exterior || !groups[group] || inside) {
                 continue;
             }
             const auto& gas = i < state.pipeGas.size() ? state.pipeGas[i] : EngineSceneState<float>::Gas{};
@@ -1111,7 +1123,7 @@ namespace {
         constexpr Vector4 tankPaint{0.16f, 0.20f, 0.17f, 0};
         constexpr Vector4 core{0.11f, 0.12f, 0.12f, 0};
         const auto liquidMaterial = [&](const PipeRoute<float>& route, bool oil) {
-            if (route.exterior && (!xray || !oil)) {
+            if (route.exterior && !xray) {
                 return exteriorPipeMaterial(route.role, 0);
             }
             if (xray) {
@@ -1139,14 +1151,12 @@ namespace {
             if (isGasPipe(route.role) || route.role == PipeRole::fuelSupply) {
                 continue;
             }
-            const bool oil = route.role == PipeRole::oilFeed || route.role == PipeRole::oilReturn;
+            const bool oil = isOilPipe(route.role);
             if (!groups[oil ? Group::oil : Group::coolant]) {
                 continue;
             }
             if (xray) {
-                if (oil || !route.exterior) {
-                    routeTube(solid, route, 1, liquidMaterial(route, oil));
-                }
+                routeTube(solid, route, 1, liquidMaterial(route, oil));
                 const auto rings = roundedPipe(route);
                 const auto color = oil ? oilColor(state.lubrication, 1.35f) : coolantColor(state.coolant, 1.35f);
                 if (i < state.liquidSpans.size() && i < dashDistance_m.size() && !dashDistance_m[i].empty()) {
@@ -1164,7 +1174,16 @@ namespace {
                 }
             }
         }
+        if (xray && groups[Group::oil] && state.oilGallery) {
+            auto material = oilColor(state.lubrication, 1.65f);
+            material.w = 0.23f;
+            for (const auto& passage : *state.oilGallery) {
+                routeTube(glass, passage, 1, material, false);
+            }
+        }
         if (state.pipeFittings) {
+            // A slight surface offset keeps the uncapped fittings from sharing faces with their parent pipes.
+            constexpr float fittingScale = 1.015f;
             for (const auto& entry : *state.pipeFittings) {
                 const auto& fitting = entry.route;
                 const auto& parent = entry.layoutPipe ? layout.pipes[*entry.layoutPipe] : fitting;
@@ -1178,12 +1197,35 @@ namespace {
                         const auto sample = entry.layoutPipe && *entry.layoutPipe < state.pipeGas.size()
                             ? state.pipeGas[*entry.layoutPipe] : EngineSceneState<float>::Gas{};
                         if (xray) {
-                            routeTube(glass, fitting, 1, xrayPipeWall(parent, sample.wallTemperature_K), false);
+                            routeTube(glass, fitting, fittingScale, xrayPipeWall(parent, sample.wallTemperature_K), false);
                         } else {
-                            routeTube(solid, fitting, 1, exteriorPipeMaterial(parent.role, sample.wallTemperature_K), false);
+                            routeTube(solid, fitting, fittingScale, exteriorPipeMaterial(parent.role, sample.wallTemperature_K), false);
                         }
                     } else {
-                        routeTube(solid, fitting, 1, fuel ? (xray ? fuelGreen : steel) : liquidMaterial(parent, oil), false);
+                        routeTube(solid, fitting, fittingScale,
+                                  fuel ? (xray ? fuelGreen : steel) : liquidMaterial(parent, oil), false);
+                        if (xray && entry.liquidFlow) {
+                            const auto& flow = *entry.liquidFlow;
+                            const auto& spans = state.liquidSpans[flow.pipe];
+                            const float middle = std::midpoint(flow.start_m, flow.junction_m);
+                            const auto span = std::ranges::find_if(spans, [&](const auto& s) {
+                                return s.from_m <= middle && middle <= s.to_m;
+                            });
+                            const auto rings = roundedPipe(fitting);
+                            if (!rings.empty() && span != spans.end() && flow.pipe < dashDistance_m.size()) {
+                                const auto j = std::size_t(span - spans.begin());
+                                if (j < dashDistance_m[flow.pipe].size()) {
+                                    const double distance = dashDistance_m[flow.pipe][j] - flow.start_m;
+                                    const auto bendEnd = std::find_if(rings.rbegin(), rings.rend(), [](const PipeRing& ring) {
+                                        return Vector3LengthSqr(ring.inward) > 0;
+                                    });
+                                    const float end = bendEnd != rings.rend() ? bendEnd->station_m : rings.back().station_m;
+                                    flowDashesAtDistance(solid, rings, flow.start_m < flow.junction_m ? distance : -distance,
+                                        oil ? oilColor(state.lubrication, 1.35f) : coolantColor(state.coolant, 1.35f),
+                                        0.045f, 0, end);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1218,10 +1260,10 @@ namespace {
             const auto c = at(vessel.centre_m);
             const auto half = at(vessel.halfSize_m);
             const auto hardware = hardwareOf(vessel.role);
-            if (const auto* pump = std::get_if<engine_components::Pump>(&hardware); xray && pump) {
+            if (const auto* pump = std::get_if<engine_components::Pump>(&hardware); pump) {
                 const auto material = pump->fluid == engine_components::Pump::Fluid::fuel ? fuelGreen
                     : oil ? oilColor(state.lubrication, 1.0f) : coolantColor(state.coolant, 1.0f);
-                pumpHardware(solid, *pump, c, half, material,
+                pumpHardware(solid, *pump, c, half, xray ? material : dark,
                              -state.crankshaftAngle_rad * (oil ? 1.0f : 1.5f), false);
                 continue;
             }
@@ -1285,20 +1327,6 @@ namespace {
                          Vector3Add(c, {0, 0.6f * half.y, half.z + 1.6f * tank}), 1.2f * tank, 1.0f * tank, steel);
                 }
                 break;
-            case VesselRole::oilPump:
-            case VesselRole::coolantPump: {
-                const Vector3 axis{half.x, 0, 0};
-                tube(solid, Vector3Subtract(c, axis), Vector3Add(c, axis), std::max(half.y, half.z),
-                     std::max(half.y, half.z), dark);
-                shaftKey(solid, Vector3Add(c, Vector3Scale(axis, 1.05f)), 0.6f * std::max(half.y, half.z), 0.1f * half.x,
-                         -state.crankshaftAngle_rad * (vessel.role == VesselRole::oilPump ? 1.0f : 1.5f), steel);
-                break;
-            }
-            case VesselRole::fuelPump: {
-                const Vector3 axis{half.x, 0, 0};
-                tube(solid, Vector3Subtract(c, axis), Vector3Add(c, axis), half.y, half.y, fuelHoseRubber);
-                break;
-            }
             default: break;
             }
         }
@@ -1307,19 +1335,57 @@ namespace {
     /*
         The electrical system, always drawn: battery, ground power socket, generator, bus junction box, starter
         motor and instrument sender where the layout puts them, wired by cables along their routes. Normally the
-        cables are black insulation; in X-ray mode each glows by the current density in it, blue to amber with
-        the voltage its source holds, with dashes running the way the current flows. Dead cables go grey.
+        cables are black insulation; in X-ray mode all wires share a neutral finish and bands follow signed current.
     */
     void sphere(Mesh& mesh, Vector3 centre, float radius, Vector4 material, int slices = 18, int stacks = 10);
 
-    void electricParts(Mesh& solid, const EngineSceneState<float>& state, float time, bool xray) {
+    constexpr float groundCableCrossSection_m2 = 16e-6f;
+    constexpr float wireFlowThreshold_A = 0.05f;
+
+    float wireDensity(float current, float crossSection_m2) {
+        return std::abs(current) / std::max(crossSection_m2 * 1e6f, 1e-3f);
+    }
+
+    float wireFlowSpeed(float current, float crossSection_m2) {
+        return std::abs(current) > wireFlowThreshold_A
+            ? std::copysign(0.05f + std::min(0.5f, 0.05f * wireDensity(current, crossSection_m2)), current) : 0;
+    }
+
+    constexpr Vector4 wireMaterial{xray_colors::wire[0], xray_colors::wire[1], xray_colors::wire[2], 0};
+
+    void wireBands(Mesh& mesh, const std::vector<Vector3>& points, float radius, Vector4 material, double distance_m) {
+        constexpr float spacing = 0.06f * unitsPerMeter, dash = 0.015f * unitsPerMeter;
+        const Vector4 bright{std::min(1.0f, material.x + 0.3f), std::min(1.0f, material.y + 0.3f),
+                             std::min(1.0f, material.z + 0.3f), 1.0f};
+        double band = std::fmod(distance_m * unitsPerMeter, spacing);
+        if (band > 0) band -= spacing;
+        double start = 0;
+        for (std::size_t i = 1; i < points.size(); ++i) {
+            const float run = Vector3Distance(points[i - 1], points[i]);
+            if (run <= 0) continue;
+            const double end = start + run;
+            while (band < end) {
+                const double lo = std::max(start, band), hi = std::min(end, band + dash);
+                if (hi > lo) {
+                    tube(mesh, Vector3Lerp(points[i - 1], points[i], float((lo - start) / run)),
+                         Vector3Lerp(points[i - 1], points[i], float((hi - start) / run)), 1.3f * radius, 1.3f * radius,
+                         bright, false);
+                }
+                if (band + dash > end) break;
+                band += spacing;
+            }
+            start = end;
+        }
+    }
+
+    void electricParts(Mesh& solid, const EngineSceneState<float>& state, const std::vector<double>& wireDistances_m,
+                       bool xray) {
         if (!state.layout || state.layout->electricDevices.empty()) {
             return;
         }
         const auto& layout = *state.layout;
         const auto* electrics = state.electrics ? &*state.electrics : nullptr;
         const float u = unitsPerMeter;
-        const float nominal = electrics && electrics->nominalVoltage_V > 0 ? electrics->nominalVoltage_V : 24.0f;
         const auto energised = [&](std::size_t device) {
             return electrics && device < electrics->deviceEnergised.size() && electrics->deviceEnergised[device];
         };
@@ -1353,12 +1419,12 @@ namespace {
                      r * 0.65f, steel);
                 continue;
             }
-            if (const auto* pump = std::get_if<engine_components::Pump>(&hardware); xray && pump) {
+            if (const auto* pump = std::get_if<engine_components::Pump>(&hardware); pump) {
                 using Fluid = engine_components::Pump::Fluid;
                 const auto material = pump->fluid == Fluid::fuel ? fuelGreen
                     : pump->fluid == Fluid::oil ? oilColor(state.lubrication, 1.0f) : coolantColor(state.coolant, 1.0f);
                 const float speed = electrics && d < electrics->deviceMotorSpeed.size() ? electrics->deviceMotorSpeed[d] : 0.0f;
-                pumpHardware(solid, *pump, c, half, material, 0, speed > 0.2f);
+                pumpHardware(solid, *pump, c, half, xray ? material : enamel, 0, speed > 0.2f);
                 continue;
             }
             switch (device.role) {
@@ -1441,25 +1507,14 @@ namespace {
             }
             case ElectricDeviceRole::fuelPump:
             case ElectricDeviceRole::primingPump:
-            case ElectricDeviceRole::coolantPump: {
-                // An enamelled motor drum along x on a cast pump body with its two ports; a green tell-tale
-                // glows while the pump turns.
-                const float r = 0.9f * std::min(half.y, half.z);
-                const Vector3 axis{half.x, 0, 0};
-                tube(solid, Vector3Subtract(c, axis), Vector3Add(c, Vector3Scale(axis, 0.2f)), r, r, enamel);
-                tube(solid, Vector3Subtract(c, axis), Vector3Subtract(c, Vector3Scale(axis, 1.1f)), 0.8f * r, 0.5f * r,
-                     steel);
-                const Vector3 body = Vector3Add(c, Vector3Scale(axis, 0.6f));
-                box(solid, body, {0.4f * half.x, 1.05f * r, 1.05f * r}, {0.62f, 0.64f, 0.66f, 0});
-                for (const float s : {-1.0f, 1.0f}) {
-                    tube(solid, Vector3Add(body, {0, s * r, 0}), Vector3Add(body, {0, s * 1.35f * r, 0}), 0.35f * r,
-                         0.35f * r, steel);
+            case ElectricDeviceRole::coolantPump: break; // drawn by pumpHardware above
+            case ElectricDeviceRole::accessoryLoad:
+                box(solid, c, half, live ? Vector4{0.65f, 0.31f, 0.12f, 0.15f} : enamel);
+                for (float x : {-0.65f, 0.65f}) {
+                    const auto end = Vector3Add(c, {x * half.x, 0, half.z});
+                    tube(solid, end, Vector3Add(end, {0, 0, 0.45f * half.z}), 0.22f * half.y, 0.22f * half.y, brass);
                 }
-                const float speed = electrics && d < electrics->deviceMotorSpeed.size() ? electrics->deviceMotorSpeed[d] : 0.0f;
-                box(solid, Vector3Add(c, {-0.3f * half.x, 0, r}), {0.12f * half.x, 0.18f * r, 0.08f * r},
-                    speed > 0.2f ? Vector4{0.35f, 1.0f, 0.35f, 0.9f} : Vector4{0.2f, 0.25f, 0.2f, 0});
                 break;
-            }
             }
         }
 
@@ -1471,53 +1526,16 @@ namespace {
             }
             const float conductor = std::sqrt(wire.crossSection_m2 / std::numbers::pi_v<float>);
             const float r = std::max(1.6f * conductor, 0.0025f) * u;
-            Vector4 material = insulation;
-            float current = 0;
-            if (xray) {
-                current = electrics && w < electrics->wireCurrent_A.size() ? electrics->wireCurrent_A[w] : 0.0f;
-                const float v = electrics && w < electrics->wireVoltageFrom_V.size()
-                    ? std::max(electrics->wireVoltageFrom_V[w], electrics->wireVoltageTo_V[w]) : 0.0f;
-                if (wire.fromTerminal == WireTerminal::returnTerminal && wire.toTerminal == WireTerminal::returnTerminal) {
-                    material = {0.24f, 0.30f, 0.38f, 0};
-                } else if (v < 0.05f * nominal) {
-                    material = {0.18f, 0.18f, 0.20f, 0};
-                } else {
-                    const float density = std::abs(current) / std::max(wire.crossSection_m2 * 1e6f, 1e-3f);   // A/mm²
-                    const auto [red, green, blue] = xray_colors::wire(false, v, nominal);
-                    material = {red, green, blue, std::clamp(0.15f + 0.12f * density, 0.15f, 0.9f)};
-                }
-            }
+            const auto material = xray ? wireMaterial : insulation;
+            const float current = electrics && w < electrics->wireCurrent_A.size() ? electrics->wireCurrent_A[w] : 0;
             for (std::size_t i = 0; i + 1 < path.size(); ++i) {
                 tube(solid, at(path[i]), at(path[i + 1]), r, r, material, false);
             }
-            if (xray && std::abs(current) > 0.05f) {
-                // Dashes riding the current from `from` to `to` (or back), faster the denser the current
-                float length = 0;
-                for (std::size_t i = 0; i + 1 < path.size(); ++i) {
-                    length += Vector3Distance(at(path[i]), at(path[i + 1]));
-                }
-                const float density = std::abs(current) / std::max(wire.crossSection_m2 * 1e6f, 1e-3f);
-                const float speed = (0.05f + std::min(0.5f, 0.05f * density)) * u * (current > 0 ? 1.0f : -1.0f);
-                const float spacing = 0.06f * u, dash = 0.015f * u;
-                const float phase = std::fmod(time * speed, spacing) + (time * speed < 0 ? spacing : 0.0f);
-                const Vector4 bright{std::min(1.0f, material.x + 0.3f), std::min(1.0f, material.y + 0.3f),
-                                     std::min(1.0f, material.z + 0.3f), 1.0f};
-                for (float s = phase; s < length; s += spacing) {
-                    float along = s;
-                    for (std::size_t i = 0; i + 1 < path.size(); ++i) {
-                        const Vector3 a = at(path[i]), b = at(path[i + 1]);
-                        const float segment = Vector3Distance(a, b);
-                        if (along <= segment) {
-                            if (segment > 0) {
-                                const float t0 = along / segment, t1 = std::min(1.0f, (along + dash) / segment);
-                                tube(solid, Vector3Lerp(a, b, t0), Vector3Lerp(a, b, t1), 1.3f * r, 1.3f * r, bright,
-                                     false);
-                            }
-                            break;
-                        }
-                        along -= segment;
-                    }
-                }
+            if (xray && std::abs(current) > wireFlowThreshold_A && w < wireDistances_m.size()) {
+                std::vector<Vector3> points;
+                points.reserve(path.size());
+                for (const auto& point : path) points.push_back(at(point));
+                wireBands(solid, points, r, material, wireDistances_m[w]);
             }
         }
     }
@@ -1616,6 +1634,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         liquidDashDistance_m.clear();
         radiatorDashDistance_m.clear();
         groundPowerDashDistance_m = 0;
+        wireDashDistance_m.clear();
     }
     liquidDashDistance_m.resize(state.liquidSpans.size());
     const double flowDt = sampled && state.layout == previous.layout && state.time_s > previous.time_s
@@ -1623,7 +1642,14 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     if (state.electrics) {
         const double current = state.electrics->groundPowerCurrent_A;
         // Rope nodes run from the engine to the cart; positive solver current goes the other way.
-        groundPowerDashDistance_m -= flowDt * 0.65 * current / (5.0 + std::abs(current));
+        groundPowerDashDistance_m -= flowDt * wireFlowSpeed(float(current), groundCableCrossSection_m2);
+        if (state.layout) {
+            wireDashDistance_m.resize(std::min(state.layout->wires.size(), state.electrics->wireCurrent_A.size()));
+            for (std::size_t i = 0; i < wireDashDistance_m.size(); ++i) {
+                wireDashDistance_m[i] += flowDt * wireFlowSpeed(state.electrics->wireCurrent_A[i],
+                    state.layout->wires[i].crossSection_m2);
+            }
+        }
     }
     radiatorDashDistance_m.resize(state.radiatorFlow_m3_s.size());
     for (std::size_t i = 0; i < radiatorDashDistance_m.size(); ++i) {
@@ -2236,7 +2262,7 @@ void EngineScene::buildMesh(const EngineSceneState<float>& state, std::vector<En
         }
     }
     if (groups[Group::electrics]) {
-        electricParts(mesh, state, time, inside);
+        electricParts(mesh, state, wireDashDistance_m, inside);
     }
     if (inside) {
         Parts movers(moving, parts);
@@ -3289,24 +3315,9 @@ namespace {
                 frame[i] = offset;
             }
             strand(mesh, path, frame, 0.55f * r, side == 0 ? strandA : strandB);
-        }
-        if (dashDistance_m) {
-            constexpr float spacing = 0.13f * unitsPerMeter, dash = 0.022f * unitsPerMeter;
-            constexpr Vector4 glow{1.0f, 0.70f, 0.26f, 0.95f};
-            float phase = float(std::fmod(*dashDistance_m * unitsPerMeter, spacing));
-            if (phase < 0) phase += spacing;
-            for (std::size_t i = 1; i < count; ++i) {
-                const float run = along[i] - along[i - 1];
-                if (run <= 0) continue;
-                const float first = phase + std::floor((along[i - 1] - phase) / spacing) * spacing;
-                for (float s = first; s < along[i]; s += spacing) {
-                    const float a = std::max(along[i - 1], s), b = std::min(along[i], s + dash);
-                    if (b > a) {
-                        tube(mesh, Vector3Lerp(centre[i - 1], centre[i], (a - along[i - 1]) / run),
-                             Vector3Lerp(centre[i - 1], centre[i], (b - along[i - 1]) / run), 1.15f * r, 1.15f * r,
-                             glow, false);
-                    }
-                }
+            if (dashDistance_m) {
+                wireBands(mesh, path, 0.55f * r, side == 0 ? strandA : strandB,
+                          side == 0 ? *dashDistance_m : -*dashDistance_m);
             }
         }
     }
@@ -3506,9 +3517,12 @@ void EngineScene::buildHangar(std::vector<EngineSceneVertex>& mesh, const Engine
     const Vector3 engineUp = Vector3Transform({0, 0, 1}, rotation);
     if ((!xray && !editor) || xrayGroups[Group::electrics]) {
         for (const auto& cable : cables) {
-            const bool flowing = cable.groundPower && state.electrics && state.electrics->groundPower.closed()
-                && std::abs(state.electrics->groundPowerCurrent_A) > 0.05f;
-            twistedCable(mesh, cable.rope.getNodes(), cable.rope.getRadius_m(), engineUp, cable.strandA, cable.strandB,
+            const bool cutaway = cable.groundPower && (xray || editor);
+            const float current = state.electrics ? state.electrics->groundPowerCurrent_A : 0;
+            const bool connected = state.electrics && state.electrics->groundPower.closed();
+            const bool flowing = cutaway && connected && std::abs(current) > wireFlowThreshold_A;
+            twistedCable(mesh, cable.rope.getNodes(), cable.rope.getRadius_m(), engineUp,
+                         cutaway ? wireMaterial : cable.strandA, cutaway ? wireMaterial : cable.strandB,
                          flowing ? std::optional{groundPowerDashDistance_m} : std::nullopt);
         }
     }

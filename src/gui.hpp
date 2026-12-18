@@ -9,6 +9,7 @@
 #include "engine_block.hpp"
 #include "view_settings.hpp"
 #include "engine_schematic.hpp"
+#include "engine_toolbox.hpp"
 
 // Scales of the engine-dependent instruments, so each engine's normal range fills the dials.
 struct EngineGaugeRanges {
@@ -189,6 +190,7 @@ struct EngineControlInput {
     std::optional<view_settings::Settings> viewSettings;   // set when a dialog changed the 3D view's settings
     std::optional<std::pair<std::size_t, int>> editorStep;  // an editor row (index) stepped -1 / +1, or its button
     std::optional<engine_editor::PartRef> schematicSelection; // PartKind::none clears selection
+    std::optional<engine_editor::ToolboxEdit> toolboxEdit;
 };
 
 /*
@@ -297,6 +299,9 @@ private:
     std::optional<std::size_t> schematicDragged, schematicRenamed;
     std::array<float, 2> schematicGrab{};
     std::string schematicNameDraft;
+    std::optional<engine_editor::Tool> schematicTool;
+    std::optional<engine_editor::PartKey> toolStart;
+    DevicePin toolStartPin = DevicePin::a;
     bool schematicNameSelected = false;
     std::shared_ptr<const EngineLayout<float>> schematicLayout;
     engine_schematic::Graph schematicGraph;

@@ -11,6 +11,7 @@
 #include <vector>
 #include "combustion_engine.hpp"
 #include "engine_editor.hpp"
+#include "engine_toolbox.hpp"
 #include "gui.hpp"
 
 /*
@@ -36,7 +37,7 @@ namespace engine_editor {
             shown.reset();
         }
         const Design<float>& getDesign() const { return design; }
-        const std::vector<LayoutEdit>& getEdits() const { return edits; }
+        std::size_t editCount() const { return edits.size(); }
 
         // A factory engine for the current design with the layout changes replayed onto it; changes that no
         // longer fit are dropped (and returned as a count).
@@ -46,7 +47,15 @@ namespace engine_editor {
             std::size_t dropped = 0;
             if (!edits.empty()) {
                 auto layout = *engine.getEngineLayout();
-                dropped = replay(layout, edits);
+                std::erase_if(edits, [&](const auto& edit) {
+                    try {
+                        std::visit([&](const auto& change) { apply(layout, change); }, edit);
+                        return false;
+                    } catch (const std::invalid_argument&) {
+                        ++dropped;
+                        return true;
+                    }
+                });
                 try {
                     engine.setLayout(layout);
                 } catch (const std::exception&) {
@@ -87,9 +96,10 @@ namespace engine_editor {
         }
         // Remembers a change the engine took, merged with the one before when it continues it.
         void record(const LayoutEdit& change) {
-            if (!edits.empty() && edits.back().part == change.part && edits.back().adjustment == change.adjustment) {
-                edits.back().steps += change.steps;
-                if (edits.back().steps == 0) {
+            auto* previous = edits.empty() ? nullptr : std::get_if<LayoutEdit>(&edits.back());
+            if (previous && previous->part == change.part && previous->adjustment == change.adjustment) {
+                previous->steps += change.steps;
+                if (previous->steps == 0) {
                     edits.pop_back();
                 }
             } else {
@@ -102,6 +112,7 @@ namespace engine_editor {
             design = reference;
             edits.clear();
         }
+        void record(const ToolboxEdit& edit) { edits.push_back(edit); }
 
         // The dialog's rows for the selected part, or for the whole block with nothing selected. The state gives
         // live readings and may be empty.
@@ -148,7 +159,7 @@ namespace engine_editor {
 
     private:
         Design<float> reference, design;
-        std::vector<LayoutEdit> edits;
+        std::vector<std::variant<LayoutEdit, ToolboxEdit>> edits;
         std::optional<PartKey> key;
         std::optional<PartRef> shown;
         std::vector<EditorRow> rows;
@@ -209,6 +220,23 @@ namespace engine_editor {
             case PartKind::pipe: {
                 const auto& pipe = layout.pipes[part.index];
                 readout("BORE X LENGTH", std::format("{:.1f} X {:.0f} MM", pipe.diameter_m * 1000, pipe.length_m() * 1000));
+                const auto endpoints = [&](const fluid_circuit::Report& report) {
+                    const auto found = std::ranges::find(report.pipes, part.index);
+                    if (found == report.pipes.end()) return;
+                    const auto describe = [&](fluid_circuit::Port port) -> std::string {
+                        using Kind = fluid_circuit::Port::Kind;
+                        switch (port.kind) {
+                        case Kind::vessel: return partName(layout, {PartKind::vessel, port.index});
+                        case Kind::pipe: return partName(layout, {PartKind::pipe, port.index});
+                        case Kind::engine: return "ENGINE GALLERY";
+                        case Kind::none: return "NOT CONNECTED";
+                        }
+                        return "NOT CONNECTED";
+                    };
+                    const auto& ends = report.ports[std::size_t(found - report.pipes.begin())];
+                    readout("ROUTE START", describe(ends.front()));
+                    readout("ROUTE END", describe(ends.back()));
+                };
                 if (pipe.pipeId) {
                     readout("PRESSURE", std::format("{:.1f} KPA", engine.getPipeComponentState(*pipe.pipeId).getPressure_kPa()));
                     if (state && part.index < state->pipeGas.size()) {
@@ -216,8 +244,10 @@ namespace engine_editor {
                     }
                 }
                 if (fluid_circuit::inCircuit(pipe.role, fluid_circuit::Circuit::oil)) {
+                    endpoints(oilReport);
                     circuitRow(oilReport, "OIL CIRCUIT");
                 } else if (fluid_circuit::inCircuit(pipe.role, fluid_circuit::Circuit::coolant)) {
+                    endpoints(coolantReport);
                     circuitRow(coolantReport, "COOLANT CIRCUIT");
                 }
                 if (state && part.index < state->liquidSpans.size() && !state->liquidSpans[part.index].empty()) {
@@ -290,6 +320,12 @@ namespace engine_editor {
             }
             case PartKind::wire: {
                 const auto& wire = layout.wires[part.index];
+                const auto describe = [&](std::size_t device, DevicePin terminal) {
+                    return partName(layout, {PartKind::electricDevice, device})
+                        + (terminal == DevicePin::a ? " (PIN A)" : " (PIN B)");
+                };
+                readout("TERMINAL A", describe(wire.from, wire.fromPin));
+                readout("TERMINAL B", describe(wire.to, wire.toPin));
                 const float resistance = ElectricalSystem<float>::copperResistivity_Ohm_m
                                          * wire.length_m() / wire.crossSection_m2;
                 readout("LENGTH", std::format("{:.0f} MM", wire.length_m() * 1000));
