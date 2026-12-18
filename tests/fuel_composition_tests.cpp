@@ -3253,10 +3253,20 @@ void fluidCircuitsArePlumbedSoundly() {
                 "A plumbed oil circuit must expose internal gallery passages to the cutaway");
         for (const auto& port : oilTopology.enginePorts) {
             const auto& pipe = initialLayout->pipes[port.pipe];
-            const auto& end = port.end == 0 ? pipe.path_m.front() : pipe.path_m.back();
+            const auto index = port.end == 0 ? 0 : pipe.path_m.size() - 1;
+            const auto& end = pipe.path_m[index];
+            auto bore = pipe.diameterAt_m(index);
+            for (const auto& other : oilTopology.enginePorts) {
+                if (other.drain != port.drain) continue;
+                const auto& route = initialLayout->pipes[other.pipe];
+                const auto i = other.end == 0 ? 0 : route.path_m.size() - 1;
+                if (route.path_m[i] == end) bore = std::max(bore, route.diameterAt_m(i));
+            }
             require(std::ranges::any_of(*coldScene.oilGallery, [&](const auto& route) {
-                return std::ranges::find(route.path_m, end) != route.path_m.end();
-            }), "Every engine oil port must meet a gallery passage");
+                const auto found = std::ranges::find(route.path_m, end);
+                return found != route.path_m.end()
+                    && route.diameterAt_m(std::size_t(found - route.path_m.begin())) == bore;
+            }), "Every engine oil port must meet a gallery passage sized to the local bore");
         }
         for (const auto& tank : oilTopology.vessels) {
             if (tank.role != VesselRole::oilTank || tank.inlet != oilTopology.engineDrain) continue;

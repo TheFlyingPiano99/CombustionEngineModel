@@ -1793,50 +1793,68 @@ public:
     static std::shared_ptr<const std::vector<PipeRoute<T>>> makeOilGallery(
         const EngineLayout<T>& layout, const hydraulic_network::Topology<T>& network) {
         using Point = LayoutPoint<T>;
+        struct Connection {
+            Point point;
+            T bore;
+        };
         struct Junction {
             std::size_t node;
-            std::vector<Point> ends;
+            std::vector<Connection> ends;
         };
         std::vector<Junction> junctions;
-        const auto add = [&](std::size_t node, Point point) {
+        const auto addEnd = [](std::vector<Connection>& ends, Point point, T bore) {
+            const auto end = std::ranges::find(ends, point, &Connection::point);
+            if (end == ends.end()) ends.push_back({point, bore});
+            else end->bore = std::max(end->bore, bore);
+        };
+        const auto add = [&](std::size_t node, Point point, T bore) {
             auto group = std::ranges::find(junctions, node, &Junction::node);
             if (group == junctions.end()) {
-                junctions.push_back({node, {point}});
-            } else if (std::ranges::find(group->ends, point) == group->ends.end()) {
-                group->ends.push_back(point);
+                junctions.push_back({node, {{point, bore}}});
+            } else {
+                addEnd(group->ends, point, bore);
             }
         };
         for (const auto& port : network.enginePorts) {
-            const auto& path = layout.pipes[port.pipe].path_m;
-            add(port.drain, port.end == 0 ? path.front() : path.back());
-        }
-        if (std::ranges::find(junctions, network.engineDrain, &Junction::node) != junctions.end()) {
-            for (const auto& tank : network.vessels) {
-                if (tank.role == VesselRole::oilTank && tank.inlet == network.engineDrain) {
-                    add(network.engineDrain, layout.vessels[tank.vessel].centre_m);
-                }
-            }
+            const auto& pipe = layout.pipes[port.pipe];
+            const auto point = port.end == 0 ? 0 : pipe.path_m.size() - 1;
+            add(port.drain, pipe.path_m[point], pipe.diameterAt_m(point));
         }
         auto routes = std::make_shared<std::vector<PipeRoute<T>>>();
         for (auto& group : junctions) {
             auto& ends = group.ends;
+            const T bore = std::ranges::max(ends, {}, &Connection::bore).bore;
+            if (group.node == network.engineDrain) {
+                for (const auto& tank : network.vessels) {
+                    if (tank.role != VesselRole::oilTank || tank.inlet != group.node) continue;
+                    const auto& vessel = layout.vessels[tank.vessel];
+                    const T tankBore = std::min(bore, T(2) * std::ranges::min(vessel.halfSize_m));
+                    addEnd(ends, vessel.centre_m, tankBore);
+                }
+            }
             if (ends.size() < 2) continue;
+            std::ranges::sort(ends, {}, &Connection::point);
             if (group.node != network.engineDrain) {
-                std::ranges::sort(ends);
-                routes->push_back({PipeRole::oil, std::nullopt, std::move(ends), T(0.009)});
+                PipeRoute<T> passage{PipeRole::oil, std::nullopt, {}, bore};
+                for (const auto& end : ends) {
+                    passage.path_m.push_back(end.point);
+                    passage.diameters_m.push_back(end.bore);
+                }
+                routes->push_back(std::move(passage));
                 continue;
             }
-            // Show the common case drain as a narrow longitudinal manifold below the takeoffs.
-            const auto [first, last] = std::ranges::minmax_element(ends, {}, [](const Point& p) { return p[0]; });
-            const auto lowest = std::ranges::min_element(ends, {}, [](const Point& p) { return p[2]; });
-            const T z = (*lowest)[2] - T(0.012);
-            const T y = 0;
-            if ((*first)[0] < (*last)[0]) {
-                routes->push_back({PipeRole::oil, std::nullopt, {{(*first)[0], y, z}, {(*last)[0], y, z}}, T(0.014)});
-            }
+            // Centre the manifold between the ports and put its crown at the lowest port's lower edge.
+            const auto [left, right] = std::ranges::minmax_element(ends, {}, [](const Connection& c) { return c.point[1]; });
+            const T y = std::midpoint(left->point[1], right->point[1]);
+            const auto lowerEdge = [](const Connection& c) { return c.point[2] - c.bore / T(2); };
+            const T z = lowerEdge(*std::ranges::min_element(ends, {}, lowerEdge)) - bore / T(2);
+            PipeRoute<T> manifold{PipeRole::oil, std::nullopt, {}, bore};
             for (const auto& end : ends) {
-                routes->push_back({PipeRole::oil, std::nullopt, {end, {end[0], y, z}}, T(0.009)});
+                const Point tap{end.point[0], y, z};
+                if (manifold.path_m.empty() || tap != manifold.path_m.back()) manifold.path_m.push_back(tap);
+                routes->push_back({PipeRole::oil, std::nullopt, {end.point, tap}, end.bore});
             }
+            if (manifold.path_m.size() > 1) routes->push_back(std::move(manifold));
         }
         return routes;
     }
