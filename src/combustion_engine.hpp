@@ -965,11 +965,6 @@ public:
         requireElectrics().setLoadSwitch(role, on);
     }
 
-    bool getElectricLoadSwitch(ElectricDeviceRole role) const {
-        const auto lock = lockState();
-        return requireElectrics().getLoadSwitch(role);
-    }
-
     // Cold-and-dark simulator start, before stepping the engine.
     void switchOffElectricalSystems() {
         const auto lock = lockStopped("switchOffElectricalSystems");

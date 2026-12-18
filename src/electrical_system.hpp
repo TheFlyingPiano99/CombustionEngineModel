@@ -188,15 +188,11 @@ public:
     void setBatteryMaster(bool on) { batteryMaster = on; }
     void setGroundPower(bool connected) { groundPower = connected; }
     void setGeneratorField(bool on) { generatorField = on; }
-    bool getBatteryMaster() const { return batteryMaster; }
-    bool getGroundPower() const { return groundPower; }
-    bool getGeneratorField() const { return generatorField; }
     void switchOff() {
         batteryMaster = groundPower = generatorField = false;
         field = T(0);
         roleSwitch.fill(false);
     }
-    T getBatteryCharge() const { return charge; }
     void setBatteryCharge(T fraction) { charge = std::clamp(fraction, T(0), T(1)); }
 
     // The loads' own switches: the winding motor, the instruments and the pumps. The fuel boost pump, starter and
@@ -223,7 +219,6 @@ public:
         roleSwitch[std::size_t(role)] = on;
     }
     bool getLoadSwitch(ElectricDeviceRole role) const { return !isSwitchable(role) || roleSwitch[std::size_t(role)]; }
-    bool hasDevice(ElectricDeviceRole role) const { return find(role).has_value(); }
 
     // A pump's speed over its rated speed (its delivery share), or nothing if the engine has no such pump.
     std::optional<T> pumpSpeed(ElectricDeviceRole role) const {
@@ -325,16 +320,6 @@ public:
 
     bool hasStarterMotor() const { return find(ElectricDeviceRole::starterMotor).has_value(); }
 
-    // The hangar's lamp, on the ground power cart's terminals: its voltage and its filament's light over its
-    // rated light (which lags the voltage by the tungsten's heat).
-    T getHangarLampVoltage_V() const { return lampVoltage_V(); }
-    T getHangarLampLight() const { return lampLight; }
-
-    // Sources and devices with voltage supplied across their two terminals.
-    std::vector<bool> energisedDevices() const {
-        return energised;
-    }
-
     ElectricalStatus<T> getStatus() const {
         ElectricalStatus<T> status;
         for (std::size_t i = 0; i < devices.size(); ++i) {
@@ -374,9 +359,6 @@ public:
         status.hangarLampLight = lampLight;
         return status;
     }
-
-    // The field current over its full value.
-    T getGeneratorFieldFraction() const { return field; }
 
 private:
     std::optional<std::size_t> find(ElectricDeviceRole role) const {

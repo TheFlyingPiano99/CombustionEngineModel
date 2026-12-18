@@ -274,15 +274,4 @@ MassProperties<T> of(const EngineLayout<T>& layout) {
     return total;
 }
 
-// The effective casting density that makes the layout weigh `mass_kg` (at least a tenth of solid aluminium).
-template<class T>
-T castingDensityFor(const EngineLayout<T>& layout, T mass_kg) {
-    const auto unit = castings(layout.shell, T(1));
-    const T rest = fittings(layout).mass_kg;
-    if (!(unit.mass_kg > T(0))) {
-        return layout.castingDensity_kg_m3;
-    }
-    return std::max(T(0.1 * aluminium_kg_m3), (mass_kg - rest) / unit.mass_kg);
-}
-
 }   // namespace layout_mass

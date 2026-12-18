@@ -86,8 +86,6 @@ public:
         if (!std::isfinite(deltaTime) || deltaTime < T(0)) {
             throw std::invalid_argument("Invalid injection system timestep");
         }
-        pumpFlowRate_kg_s = T(0);
-        fuelFlowRate_kg_s = T(0);
         if (deltaTime == T(0)) {
             return;
         }
@@ -100,7 +98,6 @@ public:
             if (pumped > 0) {
                 tankFuel_kg -= pumped;
                 floatBowlFuel_kg += pumped;
-                pumpFlowRate_kg_s = T(pumped / deltaTime);
                 const Inventory volume = pumped / parameters.fuelDensity_kg_m3;
                 pumpedVolume_m3 += volume;
                 boostVolume_m3 += volume * (feed[1] / requested_m3_s);
@@ -121,7 +118,6 @@ public:
                                                                   parameters.octaneRating);
         floatBowlFuel_kg -= metered;
         totalFuelConsumed_kg += metered;
-        fuelFlowRate_kg_s = metered / deltaTime;
     }
 
     // Throttle position from 0 (closed against the idle stop) to 1 (wide open).
@@ -151,12 +147,6 @@ public:
         mechanicalSpeed = std::clamp(mechanical, T(0), T(1));
         boostSpeed = std::clamp(boost, T(0), T(1));
     }
-    T getFuelPumpDelivery() const {
-        const auto flow = solveFeed();
-        return parameters.pumpMaxFlowRate_kg_s > T(0)
-            ? (flow[0] + flow[1]) * parameters.fuelDensity_kg_m3 / parameters.pumpMaxFlowRate_kg_s : T(0);
-    }
-
     void setFeedPlumbing(T mechanicalResistance, T boostResistance, T sharedResistance, T lift_m) {
         const auto valid = [](T v) { return std::isfinite(v) && v >= T(0); };
         if (!valid(mechanicalResistance) || !valid(boostResistance) || !valid(sharedResistance) || !std::isfinite(lift_m)) {
@@ -179,10 +169,8 @@ public:
     T getTankFuel_kg() const { return T(tankFuel_kg); }
     T getFloatBowlFuel_kg() const { return T(floatBowlFuel_kg); }
     T getTotalFuelConsumed_kg() const { return T(totalFuelConsumed_kg); }
-    T getPumpFlowRate_kg_s() const { return pumpFlowRate_kg_s; }
     double getPumpedVolume_m3() const { return pumpedVolume_m3; }
     double getBoostVolume_m3() const { return boostVolume_m3; }
-    T getFuelFlowRate_kg_s() const { return fuelFlowRate_kg_s; }
     // Air drawn into the intake manifold; negative during reversion.
     T getAirFlowRate_kg_s() const { return throttleConnection->getMassFlowRate_kg_s(); }
 
@@ -247,8 +235,6 @@ private:
     Inventory totalFuelConsumed_kg = 0;
     double pumpedVolume_m3 = 0;
     double boostVolume_m3 = 0;
-    T pumpFlowRate_kg_s = T(0);
-    T fuelFlowRate_kg_s = T(0);
     T throttle = T(1);
     T mixture = T(1);
     bool pumpEnabled = true;
