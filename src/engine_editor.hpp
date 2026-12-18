@@ -12,6 +12,7 @@
 #include "engine_layout.hpp"
 #include "fluid_circuit.hpp"
 #include "layout_design.hpp"
+#include "view_settings.hpp"
 
 /*
     The engine editor: picking a part of an EngineLayout, naming it, finding it again after the layout was rebuilt,
@@ -23,13 +24,48 @@
     physics and the layout follow them together.
 */
 namespace engine_editor {
-    enum class PartKind { none, cylinder, pipe, shaft, bearing, vessel, gear, starter, reductionGear, electricDevice, wire };
+    enum class PartKind { none, cylinder, pipe, shaft, bearing, vessel, gear, starter, reductionGear, electricDevice, wire,
+                          valve, supercharger };
 
     struct PartRef {
         PartKind kind = PartKind::none;
         std::size_t index = 0;
         bool operator==(const PartRef&) const = default;
     };
+
+    inline constexpr std::array partKinds{PartKind::cylinder, PartKind::pipe, PartKind::shaft, PartKind::bearing,
+        PartKind::vessel, PartKind::gear, PartKind::starter, PartKind::reductionGear, PartKind::electricDevice,
+        PartKind::wire, PartKind::valve, PartKind::supercharger};
+
+    template<class T>
+    view_settings::XRayGroup groupOf(const EngineLayout<T>& layout, PartRef part) {
+        using G = view_settings::XRayGroup;
+        switch (part.kind) {
+        case PartKind::cylinder: case PartKind::bearing: return G::crank;
+        case PartKind::gear: case PartKind::valve: return G::valves;
+        case PartKind::supercharger: return G::gas;
+        case PartKind::shaft:
+            switch (layout.shafts[part.index].role) {
+            case ShaftRole::crankshaft: return G::crank;
+            case ShaftRole::camshaft: case ShaftRole::accessory: return G::valves;
+            default: return G::drive;
+            }
+        case PartKind::pipe: {
+            const auto role = layout.pipes[part.index].role;
+            if (isGasPipe(role)) return G::gas;
+            if (isCoolantPipe(role)) return G::coolant;
+            return role == PipeRole::fuelSupply ? G::fuel : G::oil;
+        }
+        case PartKind::vessel: {
+            const auto role = layout.vessels[part.index].role;
+            if (fluid_circuit::inCircuit(role, fluid_circuit::Circuit::oil)) return G::oil;
+            if (fluid_circuit::inCircuit(role, fluid_circuit::Circuit::coolant)) return G::coolant;
+            return G::fuel;
+        }
+        case PartKind::electricDevice: case PartKind::wire: return G::electrics;
+        default: return G::drive;
+        }
+    }
 
     // A part's identity that survives a rebuilt layout: its kind, its role and which of that role it is.
     struct PartKey {
@@ -150,6 +186,8 @@ namespace engine_editor {
         case PartKind::reductionGear: return layout.reductionGear ? 1 : 0;
         case PartKind::electricDevice: return layout.electricDevices.size();
         case PartKind::wire: return layout.wires.size();
+        case PartKind::valve: return layout.valves.size();
+        case PartKind::supercharger: return layout.supercharger ? 1 : 0;
         case PartKind::none: return 0;
         }
         return 0;
@@ -224,6 +262,23 @@ namespace engine_editor {
             }
             break;
         }
+        case PartKind::valve: {
+            const auto& valve = layout.valves[i];
+            const auto& cylinder = layout.cylinders[valve.cylinder];
+            const auto [x, d] = valveSpot(layout, i);
+            const auto head = cylinder.headDistance_m();
+            result.push_back(detail::capsule(cylinder.point(head, T(0), x),
+                cylinder.point(head + T(2) * d, T(0), x), T(0.45) * d));
+            break;
+        }
+        case PartKind::supercharger: {
+            const auto& blower = *layout.supercharger;
+            for (std::size_t stage = 0; stage < blower.impellerCentre_m.size(); ++stage) {
+                result.push_back(detail::axialDrum(blower.impellerCentre_m[stage],
+                    T(0.5) * blower.impellerWidth_m, blower.impellerRadius_m[stage]));
+            }
+            break;
+        }
         case PartKind::none:
             break;
         }
@@ -237,7 +292,8 @@ namespace engine_editor {
 
     // The part a ray from origin along direction (both in the block's frame, metres) meets first.
     template<class T>
-    std::optional<Pick> pick(const EngineLayout<T>& layout, const LayoutPoint<T>& origin, LayoutPoint<T> direction) {
+    std::optional<Pick> pick(const EngineLayout<T>& layout, const LayoutPoint<T>& origin, LayoutPoint<T> direction,
+                             const view_settings::XRayGroups& groups = {}) {
         const T length = std::sqrt(detail::dot(direction, direction));
         if (!(length > T(0))) {
             return std::nullopt;
@@ -246,11 +302,11 @@ namespace engine_editor {
             k /= length;
         }
         std::optional<Pick> best;
-        constexpr std::array kinds{PartKind::cylinder, PartKind::pipe, PartKind::shaft, PartKind::bearing,
-                                   PartKind::vessel, PartKind::gear, PartKind::starter, PartKind::reductionGear,
-                                   PartKind::electricDevice, PartKind::wire};
-        for (const auto kind : kinds) {
+        for (const auto kind : partKinds) {
             for (std::size_t i = 0; i < count(layout, kind); ++i) {
+                if (!groups[groupOf(layout, {kind, i})]) {
+                    continue;
+                }
                 for (const auto& shape : shapes(layout, PartRef{kind, i})) {
                     const auto t = shape.box ? detail::hitBox(origin, direction, shape)
                                              : detail::hitCapsule(origin, direction, shape);
@@ -381,6 +437,9 @@ namespace engine_editor {
         case PartKind::gear: return numbered("TIMING GEAR");
         case PartKind::starter: return "STARTER FLYWHEEL";
         case PartKind::reductionGear: return "REDUCTION GEAR";
+        case PartKind::supercharger: return "SUPERCHARGER";
+        case PartKind::valve:
+            return numbered(layout.valves[part.index].exhaust ? "EXHAUST VALVE" : "INTAKE VALVE");
         case PartKind::electricDevice: return numbered(name(layout.electricDevices[part.index].role));
         case PartKind::wire: {
             const auto& wire = layout.wires[part.index];

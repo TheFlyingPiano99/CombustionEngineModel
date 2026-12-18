@@ -7,6 +7,7 @@
 #include <initializer_list>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 #include <raylib.h>
 #include <raymath.h>
@@ -1092,16 +1093,13 @@ namespace {
                    [](Settings& s, float value) { s.camera.definition = value / 100; });
             button("", "DEFAULTS", [](Settings& s) { s.camera = {}; });
             toggle("X-RAY", settings.xray, [](Settings& s) { s.xray = !s.xray; });
-            if (settings.xray) {
+            if (settings.xray || settings.editor) {
                 using G = view_settings::XRayGroup;
                 button("", "SHOW ALL X-RAY GROUPS", [](Settings& s) { s.xrayGroups.visible.fill(true); });
                 button("", "HIDE ALL X-RAY GROUPS", [](Settings& s) { s.xrayGroups.visible.fill(false); });
-                constexpr std::pair<G, const char*> groups[] = {
-                    {G::crank, "PISTONS / CRANK"}, {G::valves, "VALVE TRAIN"},
-                    {G::drive, "DRIVE / STARTER"}, {G::gas, "INTAKE / EXHAUST"}, {G::fuel, "FUEL SUPPLY"},
-                    {G::oil, "LUBRICATION"}, {G::coolant, "COOLING"}, {G::electrics, "ELECTRICS"}};
-                for (const auto& [group, label] : groups) {
-                    toggle(label, settings.xrayGroups[group], [group](Settings& s) {
+                for (std::size_t g = 0; g < view_settings::xrayGroupNames.size(); ++g) {
+                    const auto group = G(g);
+                    toggle(view_settings::xrayGroupNames[g], settings.xrayGroups[group], [group](Settings& s) {
                         s.xrayGroups[group] = !s.xrayGroups[group];
                     });
                 }
@@ -1254,6 +1252,40 @@ namespace {
 
 EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSystem) {
     EngineControlInput input;
+    if (schematicRenamed) {
+        auto& draft = schematicNameDraft;
+        if ((IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL)) && IsKeyPressed(KEY_A)) {
+            schematicNameSelected = true;
+        }
+        for (int ch = GetCharPressed(); ch != 0; ch = GetCharPressed()) {
+            if (ch < 32 || ch > 126) continue;
+            if (std::exchange(schematicNameSelected, false)) draft.clear();
+            if (draft.size() < 64) draft += static_cast<char>(ch);
+        }
+        if (IsKeyPressed(KEY_BACKSPACE) || IsKeyPressedRepeat(KEY_BACKSPACE)) {
+            if (std::exchange(schematicNameSelected, false)) draft.clear();
+            else if (!draft.empty()) draft.pop_back();
+        }
+        const bool confirm = IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER);
+        if (confirm) {
+            const auto first = draft.find_first_not_of(' ');
+            auto& edit = schematicEditFor(schematicGraph.nodes[*schematicRenamed]);
+            edit.label = first == std::string::npos ? std::string{} : draft.substr(first, draft.find_last_not_of(' ') - first + 1);
+        }
+        if (confirm || IsKeyPressed(KEY_ESCAPE) || IsMouseButtonPressed(MOUSE_BUTTON_LEFT)
+            || IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) {
+            schematicRenamed.reset();
+            SetExitKey(KEY_ESCAPE);
+        }
+        return input;
+    }
+    if (schematicDragged) {
+        if (IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+            readSchematicInput(input);
+            return input;
+        }
+        schematicDragged.reset();
+    }
     const float frameTime_s = std::min(GetFrameTime(), 0.1f);
     const bool fine = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
     const float throttleRate = fine ? 0.1f : 0.5f;     // per second while the key is held
@@ -1354,6 +1386,16 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSyste
         settings.editor = dialogs[std::size_t(Dialog::editor)].open;
         input.viewSettings = settings;
         shownSettings = settings;
+    }
+    if (shownSettings && shownSettings->editor) {
+        if (!dialogsTookMouse && !overDialogButton) {
+            readSchematicInput(input);
+        }
+        draggedLever = -1;
+        if (dialogsTookMouse || overDialogButton || !CheckCollisionPointRec(GetMousePosition(), layout.header)) {
+            draggingVolume = false;
+            return input;
+        }
     }
     const Vector2 mouse = dialogsTookMouse ? Vector2{-1e6f, -1e6f} : GetMousePosition();
     const bool mouseDown = !dialogsTookMouse && IsMouseButtonDown(MOUSE_BUTTON_LEFT);
@@ -1592,6 +1634,13 @@ void GUI::draw(const EngineDashboardData& data) {
             drawFitted(message, (left + right) / 2, nameplate.y + nameplate.height / 2, right - left, lampAmber,
                        Align::center);
         }
+    }
+
+    if (data.schematicScene && data.viewSettings && data.viewSettings->editor) {
+        drawSchematic(data, layout.header.y + layout.header.height + 8);
+        drawDialogs(data);
+        EndDrawing();
+        return;
     }
 
     // Lever quadrant: throttle, mixture and propeller pitch
@@ -1840,6 +1889,367 @@ void GUI::draw(const EngineDashboardData& data) {
     EndDrawing();
 }
 
+namespace {
+    constexpr float schematicLeft = 14;
+
+    Rectangle schematicToggle(float top, std::size_t group) {
+        const int columns = GetScreenWidth() >= 1100 ? 8 : 4;
+        const float pitch = (GetScreenWidth() - 2 * schematicLeft) / columns;
+        return {schematicLeft + (group % columns) * pitch, top + 8 + (group / columns) * 25, pitch - 5, 22};
+    }
+
+    Rectangle schematicViewport(float top) {
+        const float y = schematicToggle(top, view_settings::xrayGroupNames.size() - 1).y + 45;
+        return {schematicLeft, y, GetScreenWidth() - 3 * schematicLeft - dialogWidth,
+                std::max(1.0f, GetScreenHeight() - y - 14)};
+    }
+
+    Rectangle schematicCard(std::array<int, 2> cell, Rectangle viewport, float scrollX, float scrollY) {
+        return {viewport.x + cell[0] - scrollX, viewport.y + cell[1] - scrollY,
+                engine_schematic::cardWidth, engine_schematic::cardHeight};
+    }
+
+    Color schematicColor(xray_colors::RGB rgb) {
+        return {static_cast<unsigned char>(255 * rgb[0]), static_cast<unsigned char>(255 * rgb[1]),
+                static_cast<unsigned char>(255 * rgb[2]), 255};
+    }
+
+    void drawComponentSymbol(engine_components::Symbol symbol, Vector2 centre, Color color,
+                             engine_components::Switch contact) {
+        using enum engine_components::Symbol;
+        const auto at = [&](float x, float y) -> Vector2 { return {centre.x + x, centre.y + y}; };
+        const auto line = [&](float x, float y, float toX, float toY) {
+            DrawLineEx(at(x, y), at(toX, toY), 1.2f, color);
+        };
+        const auto circle = [&] { DrawCircleLines(int(centre.x), int(centre.y), 7, color); };
+        switch (symbol) {
+        case pump:
+            circle();
+            DrawTriangleLines(at(-3, -4), at(4, 0), at(-3, 4), color);
+            break;
+        case valve:
+            DrawTriangleLines(at(-7, -5), at(0, 0), at(-7, 5), color);
+            DrawTriangleLines(at(7, -5), at(0, 0), at(7, 5), color);
+            line(0, 0, 0, -7);
+            break;
+        case generator: case motor:
+            circle();
+            drawText(symbol == generator ? "G" : "M", centre.x, centre.y - 5, 10, color, Align::center);
+            break;
+        case switchContact:
+            DrawCircleV(at(-6, 3), 1.5f, color);
+            DrawCircleV(at(6, 3), 1.5f, color);
+            line(-6, 3, 6, 3 - 7 * contact.contactLift());
+            break;
+        case battery:
+            line(-5, -6, -5, 6); line(-1, -4, -1, 4);
+            line(2, -6, 2, 6); line(6, -4, 6, 4);
+            break;
+        case reservoir:
+            line(-7, -5, -7, 6); line(-7, 6, 7, 6); line(7, 6, 7, -5);
+            line(-5, 0, 5, 0);
+            break;
+        case exchanger:
+            DrawRectangleLinesEx({centre.x - 7, centre.y - 6, 14, 12}, 1, color);
+            line(-5, 3, -2, -3); line(-2, -3, 2, 3); line(2, 3, 5, -3);
+            break;
+        case none: break;
+        }
+    }
+}
+
+void GUI::resetSchematic() {
+    schematicEdits.erase(schematicEngine);
+    schematicDragged.reset();
+    schematicRenamed.reset();
+    SetExitKey(KEY_ESCAPE);
+    schematicScrollX = schematicScrollY = 0;
+    schematicWidth = 0;
+}
+
+GUI::SchematicEdit& GUI::schematicEditFor(const engine_schematic::Node& component) {
+    auto& edits = schematicEdits[schematicEngine];
+    const auto edit = std::ranges::find_if(edits, [&](const auto& entry) {
+        return entry.component.sameComponent(component);
+    });
+    return edit != edits.end() ? *edit : edits.emplace_back(SchematicEdit{component, std::nullopt, {}});
+}
+
+void GUI::readSchematicInput(EngineControlInput& input) {
+    if (!schematicLayout) return;
+    using namespace engine_schematic;
+    const auto mouse = GetMousePosition();
+    const bool clicked = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+    const bool rightClicked = IsMouseButtonPressed(MOUSE_BUTTON_RIGHT);
+    const auto viewport = schematicViewport(schematicTop);
+    if (schematicDragged) {
+        const auto i = *schematicDragged;
+        const Point position{
+            std::max(0, int(std::round(std::clamp(mouse.x, viewport.x, viewport.x + viewport.width)
+                                      - viewport.x + schematicScrollX - schematicGrab[0]))),
+            std::max(0, int(std::round(std::clamp(mouse.y, viewport.y, viewport.y + viewport.height)
+                                      - viewport.y + schematicScrollY - schematicGrab[1])))};
+        auto& cards = schematicPlacement.cards;
+        const auto& node = schematicGraph.nodes[i];
+        if (position != cards[i] && std::ranges::none_of(cards, [&](const auto& other) {
+                return &other != &cards[i] && other && cardsOverlap(position, *other);
+            }) && std::ranges::none_of(schematicEdits[schematicEngine], [&](const auto& edit) {
+                return edit.position && !edit.component.sameComponent(node) && cardsOverlap(position, *edit.position);
+            })) {
+            cards[i] = position;
+            schematicPlacement.include(position);
+            schematicEditFor(node).position = position;
+        }
+        SetMouseCursor(MOUSE_CURSOR_RESIZE_ALL);
+        return;
+    }
+    if (clicked) {
+        for (std::size_t g = 0; g < view_settings::xrayGroupNames.size(); ++g) {
+            if (CheckCollisionPointRec(mouse, schematicToggle(schematicTop, g))) {
+                auto settings = input.viewSettings.value_or(*shownSettings);
+                auto& visible = settings.xrayGroups[view_settings::XRayGroup(g)];
+                visible = !visible;
+                input.viewSettings = settings;
+                SetMouseCursor(MOUSE_CURSOR_POINTING_HAND);
+                return;
+            }
+        }
+    }
+    if (!CheckCollisionPointRec(mouse, viewport)) return;
+    const float wheel = GetMouseWheelMove();
+    const bool sideways = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+    const auto drag = IsMouseButtonDown(MOUSE_BUTTON_MIDDLE) ? GetMouseDelta() : Vector2{};
+    schematicScrollX = std::clamp(schematicScrollX - drag.x - (sideways ? 70 * wheel : 0), 0.0f,
+                                  std::max(0.0f, schematicPlacement.width - viewport.width));
+    schematicScrollY = std::clamp(schematicScrollY - drag.y - (!sideways ? 70 * wheel : 0), 0.0f,
+                                  std::max(0.0f, schematicPlacement.height - viewport.height));
+    for (std::size_t i = schematicPlacement.cards.size(); i-- > 0;) {
+        const auto& cell = schematicPlacement.cards[i];
+        if (!cell) continue;
+        const auto card = schematicCard(*cell, viewport, schematicScrollX, schematicScrollY);
+        if (!CheckCollisionPointRec(mouse, card)) continue;
+        const auto& node = schematicGraph.nodes[i];
+        SetMouseCursor(MOUSE_CURSOR_POINTING_HAND);
+        if (clicked) {
+            schematicDragged = i;
+            schematicGrab = {mouse.x - card.x, mouse.y - card.y};
+        } else if (rightClicked) {
+            const auto& label = schematicEditFor(node).label;
+            schematicNameDraft = label.empty() ? node.label : label;
+            schematicNameSelected = true;
+            schematicRenamed = i;
+            SetExitKey(KEY_NULL);
+        }
+        if (clicked || rightClicked) input.schematicSelection = node.part.value_or(PartRef{});
+        return;
+    }
+    SetMouseCursor(MOUSE_CURSOR_DEFAULT);
+    if (clicked) input.schematicSelection = engine_editor::PartRef{};
+}
+
+void GUI::drawSchematic(const EngineDashboardData& data, float top) {
+    using namespace engine_schematic;
+    const auto& scene = *data.schematicScene;
+    const auto& groups = data.viewSettings->xrayGroups;
+    schematicTop = top;
+    const bool engineChanged = data.engineName != schematicEngine;
+    const bool rebuilt = engineChanged || scene.layout != schematicLayout;
+    if (rebuilt) {
+        schematicDragged.reset();
+        if (schematicRenamed) {
+            schematicRenamed.reset();
+            SetExitKey(KEY_ESCAPE);
+        }
+        schematicGraph = makeGraph(scene);
+        schematicLayout = scene.layout;
+        schematicEngine = data.engineName;
+        if (engineChanged) schematicScrollX = schematicScrollY = 0;
+    }
+    if (rebuilt || scene.time_s < schematicTime) {
+        schematicPhase.assign(schematicGraph.links.size(), 0);
+        schematicTime = scene.time_s;
+    }
+    const double dt = scene.time_s - schematicTime;
+    schematicTime = scene.time_s;
+    for (std::size_t i = 0; i < schematicGraph.links.size(); ++i) {
+        const auto& link = schematicGraph.links[i];
+        const double distance = displacement(scene, link, dt);
+        const bool integrated = link.signal == Signal::liquidFirst || link.signal == Signal::liquidLast
+                             || link.signal == Signal::wire;
+        schematicPhase[i] = std::fmod((integrated ? schematicPhase[i] : 0) + distance, 1.0);
+    }
+    for (std::size_t g = 0; g < view_settings::xrayGroupNames.size(); ++g) {
+        const auto rect = schematicToggle(top, g);
+        drawDialogButton(rect, view_settings::xrayGroupNames[g], groups[Group(g)], false);
+    }
+    const auto viewport = schematicViewport(top);
+    drawText(schematicRenamed ? "RENAME  |  ENTER TO SAVE  |  ESC TO CANCEL  |  BLANK RESTORES DEFAULT"
+                             : "DRAG TO MOVE  |  RIGHT-CLICK TO RENAME  |  MIDDLE-DRAG OR SCROLL TO PAN",
+             viewport.x + 4, viewport.y - 17, 10, dimCream);
+    DrawRectangleRec(viewport, {17, 20, 23, 255});
+    const bool rearranged = rebuilt || schematicGroups.visible != groups.visible || schematicWidth != int(viewport.width);
+    const auto& edits = schematicEdits[schematicEngine];
+    std::vector<const SchematicEdit*> overrides;
+    overrides.reserve(schematicGraph.nodes.size());
+    for (const auto& node : schematicGraph.nodes) {
+        const auto edit = std::ranges::find_if(edits, [&](const auto& entry) { return entry.component.sameComponent(node); });
+        overrides.push_back(edit == edits.end() ? nullptr : &*edit);
+    }
+    if (rearranged) {
+        schematicGroups = groups;
+        schematicWidth = int(viewport.width);
+        schematicPlacement = place(schematicGraph, groups, schematicWidth);
+        auto& cards = schematicPlacement.cards;
+        std::vector<Point> pinned;
+        for (std::size_t i = 0; i < cards.size(); ++i) {
+            if (cards[i] && overrides[i] && overrides[i]->position) {
+                cards[i] = overrides[i]->position;
+                pinned.push_back(*cards[i]);
+                schematicPlacement.include(*cards[i]);
+            }
+        }
+        if (schematicDragged && !cards[*schematicDragged]) schematicDragged.reset();
+        for (std::size_t i = 0; i < cards.size(); ++i) {
+            if (!cards[i] || (overrides[i] && overrides[i]->position)) continue;
+            auto& card = *cards[i];
+            if (std::ranges::any_of(pinned, [&](Point other) { return cardsOverlap(card, other); })) {
+                // Stay clear of the settled force layout as well as previously shifted cards.
+                for (;;) {
+                    const auto blocker = std::ranges::find_if(cards, [&](const auto& other) {
+                        return &other != &cards[i] && other && cardsOverlap(card, *other);
+                    });
+                    if (blocker == cards.end()) break;
+                    card[1] = (**blocker)[1] + cardHeight + 8;
+                }
+                schematicPlacement.include(card);
+            }
+        }
+    }
+    if (!schematicDragged && (rearranged || data.editorSelection != schematicShownSelection) && data.editorSelection) {
+        for (std::size_t i = 0; i < schematicGraph.nodes.size(); ++i) {
+            const auto& cell = schematicPlacement.cards[i];
+            if (cell && schematicGraph.nodes[i].part == data.editorSelection) {
+                const auto y = float((*cell)[1]);
+                const auto x = float((*cell)[0]);
+                if (y < schematicScrollY || y + cardHeight > schematicScrollY + viewport.height) {
+                    schematicScrollY = y - (viewport.height - cardHeight) * 0.5f;
+                }
+                if (x < schematicScrollX || x + cardWidth > schematicScrollX + viewport.width) {
+                    schematicScrollX = x - (viewport.width - cardWidth) * 0.5f;
+                }
+                break;
+            }
+        }
+    }
+    schematicShownSelection = data.editorSelection;
+    const float maxScroll = std::max(0.0f, schematicPlacement.height - viewport.height);
+    const float maxSide = std::max(0.0f, schematicPlacement.width - viewport.width);
+    schematicScrollY = std::clamp(schematicScrollY, 0.0f, maxScroll);
+    schematicScrollX = std::clamp(schematicScrollX, 0.0f, maxSide);
+    const auto& cards = schematicPlacement.cards;
+    BeginScissorMode(int(viewport.x), int(viewport.y), int(viewport.width), int(viewport.height));
+    if (schematicPlacement.height == 0) {
+        drawText("NO SUBSYSTEMS VISIBLE", viewport.x + 14, viewport.y + 16, 12, dimCream);
+    }
+    const auto selected = [&](std::size_t id) {
+        return data.editorSelection && schematicGraph.nodes[id].part == data.editorSelection;
+    };
+    const Vector2 origin{viewport.x - schematicScrollX, viewport.y - schematicScrollY};
+    for (int pass = 0; pass < 2; ++pass) {
+        for (std::size_t i = 0; i < schematicGraph.links.size(); ++i) {
+            const auto& link = schematicGraph.links[i];
+            if (!visible(link, schematicGraph, groups)) continue;
+            const bool highlighted = selected(link.from) || selected(link.to);
+            if (highlighted != (pass == 1)) continue;
+            const auto route = connectorRoute(*cards[link.from], *cards[link.to]);
+            const auto screen = [&](Point p) -> Vector2 { return {origin.x + p[0], origin.y + p[1]}; };
+            const auto from = screen(route.front()), to = screen(route.back());
+            constexpr float pad = 5;
+            if (std::min(from.x, to.x) > viewport.x + viewport.width + pad || std::max(from.x, to.x) < viewport.x - pad
+                || std::min(from.y, to.y) > viewport.y + viewport.height + pad || std::max(from.y, to.y) < viewport.y - pad) continue;
+            const auto& source = schematicGraph.nodes[link.from];
+            const auto& target = schematicGraph.nodes[link.to];
+            const auto part = link.signal == Signal::wire ? std::optional{PartRef{PartKind::wire, link.index}}
+                : source.group == link.group || (source.part && source.part->kind == PartKind::cylinder)
+                    ? source.part : target.part;
+            const auto tint = color(scene, link.group, part);
+            const auto line = highlighted ? lampAmber : schematicColor(tint);
+            const auto marker = schematicColor(link.group == Group::fuel ? xray_colors::fuelMarker
+                : xray_colors::mix(tint, {1, 1, 1}, 0.53f));
+            const float thickness = highlighted ? 6.0f : 4.0f;
+            const auto lengthOf = [&](std::size_t s) {
+                return float(std::abs(route[s + 1][0] - route[s][0]) + std::abs(route[s + 1][1] - route[s][1]));
+            };
+            const float length = lengthOf(0) + lengthOf(1) + lengthOf(2);
+            if (length <= 0) continue;
+            const float spacing = length / std::max(1.0f, std::ceil(length / 78));
+            const float phase = float(schematicPhase[i] - std::floor(schematicPhase[i]));
+            for (std::size_t s = 1; s + 1 < route.size(); ++s) {
+                if (route[s] != route[s - 1] && route[s] != route[s + 1]) {
+                    DrawCircleV(screen(route[s]), thickness / 2, line);
+                }
+            }
+            float start = 0;
+            for (std::size_t s = 0; s + 1 < route.size(); ++s) {
+                const float run = lengthOf(s);
+                if (run == 0) continue;
+                const auto a = screen(route[s]), b = screen(route[s + 1]);
+                DrawLineEx(a, b, thickness, line);
+                if (link.signal != Signal::none) {
+                    const float halfBand = std::min(1.75f, spacing * 0.18f);
+                    const float first = (std::ceil((start - halfBand) / spacing - phase) + phase) * spacing - start;
+                    for (float d = first; d - halfBand < run; d += spacing) {
+                        const float lo = std::max(0.0f, d - halfBand), hi = std::min(run, d + halfBand);
+                        if (hi > lo) {
+                            DrawLineEx(Vector2Lerp(a, b, lo / run), Vector2Lerp(a, b, hi / run), thickness + 3, marker);
+                        }
+                    }
+                }
+                start += run;
+            }
+        }
+    }
+    for (std::size_t i = 0; i < cards.size(); ++i) {
+        if (!cards[i]) continue;
+        const auto card = schematicCard(*cards[i], viewport, schematicScrollX, schematicScrollY);
+        if (!CheckCollisionRecs(card, viewport)) continue;
+        const auto& n = schematicGraph.nodes[i];
+        const auto tint = color(scene, n.group, n.part);
+        DrawRectangleRec(card, schematicColor(xray_colors::mix({0.10f, 0.12f, 0.14f}, tint, 0.20f)));
+        const bool editing = schematicRenamed == i;
+        DrawRectangleLinesEx(card, selected(i) || editing ? 2.0f : 1.0f,
+                             selected(i) || editing ? lampAmber : schematicColor(tint));
+        const bool hasSymbol = n.symbol != engine_components::Symbol::none;
+        if (hasSymbol) drawComponentSymbol(n.symbol, {card.x + 13, card.y + card.height / 2}, cream,
+            scene.electrics ? scene.electrics->groundPower : engine_components::Switch{});
+        const float inset = hasSymbol ? 23.0f : 4.0f;
+        if (editing) {
+            auto tail = schematicNameSelected ? schematicNameDraft : schematicNameDraft + "|";
+            while (textWidth(tail.c_str(), 10) > card.width - inset - 4 && tail.size() > 1) tail.erase(0, 1);
+            const float y = card.y + (card.height - 10) / 2;
+            if (schematicNameSelected) {
+                DrawRectangleRec({card.x + inset, y - 1, textWidth(tail.c_str(), 10), 12}, lampAmber);
+            }
+            drawText(tail.c_str(), card.x + inset, y, 10, schematicNameSelected ? BLACK : lampAmber);
+        } else {
+            const auto& label = overrides[i] && !overrides[i]->label.empty() ? overrides[i]->label : n.label;
+            drawFitted(label.c_str(), card.x + (inset + card.width - 4) / 2, card.y + card.height / 2,
+                       card.width - inset - 4, n.part ? cream : dimCream, Align::center);
+        }
+    }
+    EndScissorMode();
+    if (maxScroll > 0) {
+        const float thumb = std::max(10.0f, viewport.height * viewport.height / schematicPlacement.height);
+        DrawRectangleRec({viewport.x + viewport.width - 4, viewport.y + (viewport.height - thumb) * schematicScrollY / maxScroll,
+                          3, thumb}, brassDark);
+    }
+    if (maxSide > 0) {
+        const float thumb = std::max(10.0f, viewport.width * viewport.width / schematicPlacement.width);
+        DrawRectangleRec({viewport.x + (viewport.width - thumb) * schematicScrollX / maxSide,
+                          viewport.y + viewport.height - 4, thumb, 3}, brassDark);
+    }
+}
+
 void GUI::drawPlots(float x, float y, float width, float height, const EngineDashboardData& data) const {
     const auto series = [&](float HistoryPoint::*member, Color color, const char* label) {
         Series s{{}, color, label};
@@ -1919,6 +2329,11 @@ bool GUI::readDialogInput(EngineControlInput& input) {
             state.y = margin + headerHeight + margin + 20 + 30 * float(dialog % 6);
             state.placed = true;
         }
+        if (dialog == std::size_t(Dialog::editor) && state.open && shownSettings && shownSettings->editor) {
+            const auto graph = schematicViewport(schematicTop);
+            state.x = graph.x + graph.width + schematicLeft;
+            state.y = graph.y;
+        }
         state.x = std::clamp(state.x, 0.0f, std::max(0.0f, width - stateWidth));
         state.y = std::clamp(state.y, 0.0f, std::max(0.0f, height - dialogTitleHeight));
     }
@@ -1975,7 +2390,7 @@ bool GUI::readDialogInput(EngineControlInput& input) {
                 return true;
             }
             dialogOrder.push_back(Dialog(dialog));
-            if (mouse.y < area.y + dialogTitleHeight) {
+            if (mouse.y < area.y + dialogTitleHeight && dialog != std::size_t(Dialog::editor)) {
                 draggedDialog = int(dialog);
                 dragOffsetX = mouse.x - area.x;
                 dragOffsetY = mouse.y - area.y;

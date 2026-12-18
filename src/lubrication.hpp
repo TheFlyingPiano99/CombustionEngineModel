@@ -10,6 +10,7 @@
 #include "constants.hpp"
 #include "crankshaft.hpp"
 #include "driveshaft.hpp"
+#include "engine_components.hpp"
 #include "transmission.hpp"
 #include "valve_connection.hpp"
 
@@ -516,7 +517,9 @@ public:
     struct NetworkSupply {
         T pressure_Pa, galleryFlow_m3_s, coolerFlow_m3_s;
     };
-    T mechanicalPumpFlow_m3_s() const { return p.pumpDisplacement_m3_per_rad * std::abs(crankshaft->getSpeed_rad_s()); }
+    T mechanicalPumpFlow_m3_s() const {
+        return engine_components::Pump::displacementFlow(p.pumpDisplacement_m3_per_rad, crankshaft->getSpeed_rad_s());
+    }
     T auxiliaryPumpFlow_m3_s() const { return auxiliaryFlow_m3_s; }
     T oilViscosity_Pas() const { return p.oil.viscosity_Pas(T(oilTemperature_K)); }
     T oilDensity_kg_m3() const { return p.oil.density_kg_m3; }

@@ -125,7 +125,9 @@ public:
         auxiliaryFlow_m3_s = p.auxiliaryPumpFlow_m3_s * std::clamp(speed, T(0), T(1.5));
     }
 
-    T mechanicalPumpFlow_m3_s() const { return p.pumpDisplacement_m3_per_rad * std::abs(crankshaft->getSpeed_rad_s()); }
+    T mechanicalPumpFlow_m3_s() const {
+        return engine_components::Pump::displacementFlow(p.pumpDisplacement_m3_per_rad, crankshaft->getSpeed_rad_s());
+    }
     T auxiliaryPumpFlow_m3_s() const { return auxiliaryFlow_m3_s; }
     T density_kg_m3() const { return p.coolantDensity_kg_m3; }
     T viscosity_Pas() const { return T(0.002) * std::exp(T(-0.02) * std::clamp(T(temperature_K) - T(293), T(-40), T(85))); }

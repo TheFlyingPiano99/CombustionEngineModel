@@ -49,14 +49,23 @@ struct EngineSceneState {
         T speed_m_s{};
     };
 
+    struct GasLink {
+        std::size_t fromPipe{}, toPipe{}; // simulated gas volumes, not layout routes
+        double transferredMass_kg{};    // signed, positive from first to second
+        std::optional<std::size_t> valve;
+    };
+
     struct PipeFitting {
         PipeRoute<T> route;
         std::optional<std::size_t> layoutPipe; // parent route, absent for generated fuel lines
     };
 
     struct RadiatorValve {
+        static constexpr engine_components::Valve hardware{engine_components::Valve::Motion::butterfly};
         LayoutPoint<T> inlet_m, upstream_m;
         T diameter_m;
+        std::size_t pipe, vessel;
+        bool atBack;
     };
 
     // Per layout electric device and wire (EngineLayout::electricDevices, wires).
@@ -67,7 +76,9 @@ struct EngineSceneState {
         std::vector<T> wireVoltageFrom_V, wireVoltageTo_V;
         std::vector<T> deviceMotorSpeed;    // a pump's speed over its rated speed
         T nominalVoltage_V{};
+        T groundPowerCurrent_A{};
         bool generatorOnline = false;
+        engine_components::Switch groundPower;
     };
 
     struct FuelSupply {
@@ -115,6 +126,7 @@ struct EngineSceneState {
     std::vector<T> pistonDrop;              // per layout cylinder: 0 at top dead centre, 1 at bottom
     std::vector<Gas> cylinderGas;           // per layout cylinder
     std::vector<Gas> pipeGas;               // per layout pipe; unused for oil and coolant pipes
+    std::vector<GasLink> gasLinks;          // populated on request for the schematic
     std::vector<std::vector<LiquidSpan>> liquidSpans; // per layout pipe, split at junctions
     std::vector<T> radiatorFlow_m3_s;       // signed core flow, indexed by layout vessel
     std::shared_ptr<const std::vector<PipeFitting>> pipeFittings;

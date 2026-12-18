@@ -705,6 +705,7 @@ int main(int argc, char** argv) {
                         rebuild = true;
                     } else if (std::holds_alternative<engine_editor::Panel::ResetDesign>(action)) {
                         editor.resetDesign();
+                        gui.resetSchematic();
                         rebuild = true;
                     }
                 } catch (const std::exception& error) {
@@ -1021,7 +1022,10 @@ int main(int argc, char** argv) {
             data.exhaustPressureWave_kPa = audio.getRecentSamples();
             data.status = status;
 #ifdef ENGINE_VULKAN_VIEW
+            std::optional<EngineSceneState<float>> viewScene;
             data.viewSettings.reset();
+            data.schematicScene = nullptr;
+            data.editorSelection.reset();
             if (engineView) {
                 if (input.viewSettings) {
                     engineView->setSettings(*input.viewSettings);
@@ -1031,10 +1035,25 @@ int main(int argc, char** argv) {
             }
             data.editor.reset();
             if (engineView) {
-                editor.follow(*engine.getEngineLayout(), engineView->getSelection());
-                if (data.viewSettings->editor) {
-                    const auto scene = engine.getEngineSceneState(profile->exhaustPipes, profile->tailpipes);
-                    data.editor = editor.read(engine, &scene);
+                try {
+                    const bool editing = data.viewSettings->editor;
+                    viewScene = engine.getEngineSceneState(profile->exhaustPipes, profile->tailpipes, editing);
+                    viewScene->model = profile->model;
+                    if (editing && input.schematicSelection && !input.engineChange && !input.reset) {
+                        const auto part = *input.schematicSelection;
+                        engineView->setSelection(engine_editor::exists(*viewScene->layout, part)
+                            ? std::optional{part} : std::nullopt);
+                    }
+                    editor.follow(*viewScene->layout, engineView->getSelection());
+                    if (editing) {
+                        data.editor = editor.read(engine, &*viewScene);
+                        data.schematicScene = &*viewScene;
+                        data.editorSelection = engineView->getSelection();
+                    }
+                } catch (const std::exception& error) {
+                    reportViewError(error);
+                    engineView.reset();
+                    data.viewSettings.reset();
                 }
             }
             data.avatarName = !engineView ? std::string{}
@@ -1049,9 +1068,7 @@ int main(int argc, char** argv) {
             }
             if (engineView) {
                 try {
-                    auto scene = engine.getEngineSceneState(profile->exhaustPipes, profile->tailpipes);
-                    scene.model = profile->model;
-                    engineView->draw(scene, airflow.get());
+                    engineView->draw(*viewScene, airflow.get());
                 } catch (const std::exception& error) {
                     reportViewError(error);
                     engineView.reset();

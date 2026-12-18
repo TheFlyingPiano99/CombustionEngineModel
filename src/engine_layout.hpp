@@ -8,6 +8,7 @@
 #include <optional>
 #include <utility>
 #include <vector>
+#include "engine_components.hpp"
 
 /*
     The 3D arrangement of an engine's parts, in metres in the engine block's frame: x along the crankshaft toward
@@ -161,6 +162,19 @@ struct ReductionGearLayout {
 
 enum class VesselRole { oilTank, oilPump, oilCooler, coolantPump, radiator, headerTank, carburettor, fuelPump };
 
+inline engine_components::Hardware hardwareOf(VesselRole role) {
+    using namespace engine_components;
+    switch (role) {
+    case VesselRole::oilPump: return Pump{Pump::Drive::shaft, Pump::Fluid::oil};
+    case VesselRole::coolantPump: return Pump{Pump::Drive::shaft, Pump::Fluid::coolant};
+    case VesselRole::fuelPump: return Pump{Pump::Drive::shaft, Pump::Fluid::fuel};
+    case VesselRole::oilTank: case VesselRole::headerTank: return Symbol::reservoir;
+    case VesselRole::oilCooler: case VesselRole::radiator: return Symbol::exchanger;
+    case VesselRole::carburettor: return Symbol::none;
+    }
+    return Symbol::none;
+}
+
 template<class T>
 struct VesselLayout {
     VesselRole role = VesselRole::oilTank;
@@ -205,6 +219,7 @@ struct GearLayout {
 */
 template<class T>
 struct ValveLayout {
+    static constexpr engine_components::Valve hardware{engine_components::Valve::Motion::poppet};
     std::size_t cylinder = 0;            // index into EngineLayout::cylinders
     bool exhaust = false;
     T diameter_m{};
@@ -316,6 +331,20 @@ bool shellContains(const std::vector<ShellPart<T>>& shell, const LayoutPoint<T>&
 enum class ElectricDeviceRole {
     battery, groundPower, generator, bus, starterMotor, instruments, fuelPump, primingPump, coolantPump
 };
+inline engine_components::Hardware hardwareOf(ElectricDeviceRole role) {
+    using namespace engine_components;
+    switch (role) {
+    case ElectricDeviceRole::generator: return Generator{};
+    case ElectricDeviceRole::starterMotor: return Symbol::motor;
+    case ElectricDeviceRole::battery: return Symbol::battery;
+    case ElectricDeviceRole::groundPower: return Switch{};
+    case ElectricDeviceRole::fuelPump: return Pump{Pump::Drive::electric, Pump::Fluid::fuel};
+    case ElectricDeviceRole::primingPump: return Pump{Pump::Drive::electric, Pump::Fluid::oil};
+    case ElectricDeviceRole::coolantPump: return Pump{Pump::Drive::electric, Pump::Fluid::coolant};
+    case ElectricDeviceRole::bus: case ElectricDeviceRole::instruments: return Symbol::none;
+    }
+    return Symbol::none;
+}
 inline constexpr std::size_t electricDeviceRoleCount = 9;
 
 template<class T>
@@ -371,6 +400,31 @@ struct EngineLayout {
     // The castings' mass over the space the shell encloses: walls, webs and passages averaged (see layout_mass).
     T castingDensity_kg_m3 = T(900);
 };
+
+template<class T>
+bool camDrivesValve(const EngineLayout<T>& layout, const ShaftLayout<T>& shaft, const ValveLayout<T>& valve) {
+    return shaft.role == ShaftRole::camshaft && valve.cylinder < layout.cylinders.size()
+        && std::abs(layout.cylinders[valve.cylinder].bankAngle_rad - std::atan2(shaft.from_m[1], shaft.from_m[2])) < T(0.05);
+}
+
+// Axial offset and drawn head diameter; intake valves come before exhaust valves on each bore.
+template<class T>
+std::pair<T, T> valveSpot(const EngineLayout<T>& layout, std::size_t index) {
+    const auto& valve = layout.valves[index];
+    const T bore = layout.cylinders[valve.cylinder].bore_m;
+    std::size_t before = 0, count = 0;
+    for (std::size_t j = 0; j < layout.valves.size(); ++j) {
+        const auto& other = layout.valves[j];
+        if (other.cylinder == valve.cylinder) {
+            before += other.exhaust < valve.exhaust || (other.exhaust == valve.exhaust && j < index);
+            ++count;
+        }
+    }
+    const T spacing = T(0.88) * bore / T(count);
+    const T diameter = valve.diameter_m > 0 ? valve.diameter_m : T(0.4) * bore;
+    return {spacing * (T(before) + T(0.5)) - T(0.44) * bore,
+            std::min({diameter, T(0.9) * spacing, T(0.42) * bore})};
+}
 
 // The liquid feed is a fixed topology: the pumps share an inlet and discharge into the same float bowl.
 // Route endpoints follow their hardware when the editor moves it.

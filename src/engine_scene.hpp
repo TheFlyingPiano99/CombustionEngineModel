@@ -293,6 +293,7 @@ private:
         std::array<float, 3> anchor_m;   // on the engine, in its own frame
         std::array<float, 3> far_m;      // where it is led away to
         Vector4 strandA, strandB;
+        bool groundPower = false;
     };
     bool hangarReady = false;
     EngineSceneModel hangarModel = EngineSceneModel::v8;
@@ -301,6 +302,7 @@ private:
     std::vector<hangar::WallPlate> plates;
     hangar::Lamp lamp;
     std::vector<Cable> cables;
+    double groundPowerDashDistance_m = 0;
     std::optional<FuelSupplyRoutes<float>> fuelRoutes;
     hangar::Rope fuelHose;
     LayoutPoint<float> fuelTankCentre_m{}, fuelTankHalf_m{}, fuelTankOutlet_m{};

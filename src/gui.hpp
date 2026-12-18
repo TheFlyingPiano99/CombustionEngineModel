@@ -2,11 +2,13 @@
 #include <array>
 #include <cstddef>
 #include <deque>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
 #include "engine_block.hpp"
 #include "view_settings.hpp"
+#include "engine_schematic.hpp"
 
 // Scales of the engine-dependent instruments, so each engine's normal range fills the dials.
 struct EngineGaugeRanges {
@@ -141,6 +143,8 @@ struct EngineDashboardData {
     bool instrumentBusPowered = true;            // the feed for electrically driven gauges
     std::optional<ElectricsReading> electrics;    // empty without an electrical system
     std::optional<EditorReading> editor;          // the editor dialog's rows; empty while the editor is closed
+    const EngineSceneState<float>* schematicScene = nullptr; // borrowed for draw()
+    std::optional<engine_editor::PartRef> editorSelection;
     std::optional<SuperchargerReading> supercharger;   // empty without a supercharger: no boost gauges
     bool slowCrank = false;                       // the slow-cranking drive turns the propeller
     bool clutchEngaged = false;
@@ -184,6 +188,7 @@ struct EngineControlInput {
     int avatarChange = 0;                         // +1 / -1: swap the engineer for the next / previous avatar
     std::optional<view_settings::Settings> viewSettings;   // set when a dialog changed the 3D view's settings
     std::optional<std::pair<std::size_t, int>> editorStep;  // an editor row (index) stepped -1 / +1, or its button
+    std::optional<engine_editor::PartRef> schematicSelection; // PartKind::none clears selection
 };
 
 /*
@@ -248,6 +253,7 @@ public:
     void draw(const EngineDashboardData& data);
 
     void clearHistory() { history.clear(); }
+    void resetSchematic();
 
 private:
     struct HistoryPoint {
@@ -277,6 +283,30 @@ private:
     void drawDialogs(const EngineDashboardData& data);
     bool dialogAvailable(std::size_t dialog) const;
     void drawPlots(float x, float y, float width, float height, const EngineDashboardData& data) const;
+    void drawSchematic(const EngineDashboardData& data, float top);
+    void readSchematicInput(EngineControlInput& input);
+
+    struct SchematicEdit {
+        engine_schematic::Node component;
+        std::optional<engine_schematic::Point> position;
+        std::string label;
+    };
+    SchematicEdit& schematicEditFor(const engine_schematic::Node& component);
+    std::map<std::string, std::vector<SchematicEdit>> schematicEdits;
+    std::string schematicEngine;
+    std::optional<std::size_t> schematicDragged, schematicRenamed;
+    std::array<float, 2> schematicGrab{};
+    std::string schematicNameDraft;
+    bool schematicNameSelected = false;
+    std::shared_ptr<const EngineLayout<float>> schematicLayout;
+    engine_schematic::Graph schematicGraph;
+    engine_schematic::Placement schematicPlacement;
+    std::vector<double> schematicPhase;
+    double schematicTime = 0;
+    float schematicTop = 0, schematicScrollX = 0, schematicScrollY = 0;
+    int schematicWidth = 0;
+    view_settings::XRayGroups schematicGroups;
+    std::optional<engine_editor::PartRef> schematicShownSelection;
 
     std::deque<HistoryPoint> history;
     int draggedLever = -1;

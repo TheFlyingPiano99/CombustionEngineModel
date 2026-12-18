@@ -166,7 +166,8 @@ public:
     }
 
     EngineSceneState<T> getEngineSceneState(const std::array<std::size_t, 2>& exhaustPipes,
-                                           const std::array<std::size_t, 2>& outlets) const {
+                                           const std::array<std::size_t, 2>& outlets,
+                                           bool includeGasLinks = false) const {
         const auto lock = lockState();
         if (!engineBlock || !driveshaft) {
             throw std::logic_error("Engine view requires a block and output shaft");
@@ -201,6 +202,26 @@ public:
                                    transferredMass_kg.at(outlets[bank]), pipe.getTotalFuelBurned_kg()};
         }
         state.layout = layoutUnlocked();
+        if (includeGasLinks) {
+            const auto pipeId = [&](const auto& pipe) {
+                return std::size_t(std::ranges::find_if(pipeComponents, [&](const auto& candidate) {
+                    return &candidate == &pipe;
+                }) - pipeComponents.begin());
+            };
+            state.gasLinks.reserve(connections.size());
+            for (std::size_t i = 0; i < connections.size(); ++i) {
+                const auto& connection = connections[i];
+                std::optional<std::size_t> valve;
+                for (std::size_t v = 0; v < layoutValveSources.size(); ++v) {
+                    if (valveConnections[layoutValveSources[v]]->getGasConnection() == &connection) {
+                        valve = v;
+                        break;
+                    }
+                }
+                state.gasLinks.push_back({pipeId(connection.getFirstComponent()),
+                    pipeId(connection.getSecondComponent()), transferredMass_kg[i], valve});
+            }
+        }
         state.pipeFittings = pipeFittings;
         state.radiatorValves = radiatorValves;
         state.exhaustPipes = exhaustPipes;
@@ -284,6 +305,8 @@ public:
             drawn.wireVoltageTo_V = status.wireVoltageTo_V;
             drawn.nominalVoltage_V = electrics->getParameters().nominalVoltage_V;
             drawn.generatorOnline = status.generatorOnline;
+            drawn.groundPowerCurrent_A = status.groundPowerCurrent_A;
+            drawn.groundPower.set(status.groundPower);
             state.electrics = std::move(drawn);
             state.hangarLampLight = status.hangarLampLight;
         }
@@ -348,7 +371,8 @@ public:
                         const T d = back ? segment.bores.back().toDiameter_m : segment.bores.front().fromDiameter_m;
                         const T station = back ? segment.to_m : segment.from_m;
                         const T reach = std::min(T(1.5) * d, segment.to_m - segment.from_m);
-                        valves->push_back({pipe.pointAt_m(station), pipe.pointAt_m(station + (back ? -reach : reach)), d});
+                        valves->push_back({pipe.pointAt_m(station), pipe.pointAt_m(station + (back ? -reach : reach)),
+                                           d, segment.pipe, vessel.vessel, back});
                     }
                 }
             }
@@ -377,6 +401,10 @@ public:
             const auto i = vessel.vessel;
             const bool appended = layout.vessels[i].role == VesselRole::radiator && coolantCircuit.flowsThrough(i);
             vessel.vessel = vesselInSnapshot[i] + (appended ? kept.size() : 0);
+        }
+        for (auto& valve : *valves) {
+            const auto i = valve.vessel;
+            valve.vessel = vesselInSnapshot[i] + (coolantCircuit.flowsThrough(i) ? kept.size() : 0);
         }
         layout.vessels = std::move(kept);
         if (!layout.shell.empty() && !engineBlock) {
@@ -2064,7 +2092,8 @@ public:
         exchangeGasUnlocked(timeStep_s);
         // The carburettor meters fuel for the air that just flowed through the throttle.
         if (injectionSystem) {
-            const T mechanical = crankshaft ? std::abs(crankshaft->getSpeed_rad_s()) / engineFuelPumpRatedSpeed_rad_s : T(0);
+            const T mechanical = crankshaft
+                ? engine_components::Pump::speedFraction(crankshaft->getSpeed_rad_s(), engineFuelPumpRatedSpeed_rad_s) : T(0);
             const T boost = electrics ? electrics->pumpSpeed(ElectricDeviceRole::fuelPump).value_or(T(0)) : T(0);
             injectionSystem->setFuelPumpDelivery(mechanical, boost);
             injectionSystem->update(timeStep_s);

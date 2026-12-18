@@ -131,7 +131,7 @@ namespace engine_editor {
                     designRows();
                 }
             } else {
-                readout("", "CLICK A PART IN THE 3D VIEW", -1);
+                readout("", "SELECT A PART IN EITHER VIEW", -1);
                 blockRows(engine, layout);
                 designRows();
                 readout("CHANGES", std::format("{} LAYOUT, DESIGN {}", edits.size(),
@@ -302,6 +302,21 @@ namespace engine_editor {
                 }
                 break;
             }
+            case PartKind::valve: {
+                const auto& valve = layout.valves[part.index];
+                readout("CYLINDER", std::to_string(layout.cylinders[valve.cylinder].number));
+                if (state && part.index < state->valveLift_m.size()) {
+                    readout("LIFT", std::format("{:.1f} / {:.1f} MM", 1000 * state->valveLift_m[part.index],
+                                               1000 * valve.maxLift_m));
+                }
+                break;
+            }
+            case PartKind::supercharger:
+                if (state && state->supercharger) {
+                    readout("IMPELLER SPEED", std::format("{:.0f} RPM",
+                        state->supercharger->impellerSpeed_rad_s * (30 / std::numbers::pi_v<float>)));
+                }
+                break;
             case PartKind::none: break;
             }
         }

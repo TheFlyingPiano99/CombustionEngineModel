@@ -2,6 +2,7 @@
 #include "gas_connection.hpp"
 #include "combustion_engine.hpp"
 #include "engine_editor.hpp"
+#include "engine_schematic.hpp"
 #include "constants.hpp"
 #include "engine_audio_synthesis.hpp"
 #include "CFD_simulation.hpp"
@@ -2650,6 +2651,8 @@ void electricalSystemPowersTheStarterAndCharges() {
             "Without a battery or ground power the starter must not wind");
     require(std::none_of(unpowered.devices.begin(), unpowered.devices.end(), [](const auto& d) { return d.energised; }),
             "Nothing may be energised with every source off");
+    require(dead.getEngineSceneState({0, 0}, {0, 0}).electrics->groundPowerCurrent_A == 0,
+            "The disconnected cart cable must show no current");
 
     // The ground power cart alone holds the bus near its 28 V and winds faster than the battery.
     dead.setInertiaStarterSwitch(InertiaStarterSwitch::neutral);
@@ -2660,6 +2663,9 @@ void electricalSystemPowersTheStarterAndCharges() {
     run(dead, 0.3);
     require(dead.getInertiaStarterStatus()->flywheelSpeed_rpm > batteryWound_rpm,
             "Ground power's stiffer 28 V must wind the flywheel faster than the battery");
+    const auto cartCurrent = dead.getElectricalStatus()->groundPowerCurrent_A;
+    require(cartCurrent > 0.05 && dead.getEngineSceneState({0, 0}, {0, 0}).electrics->groundPowerCurrent_A == cartCurrent,
+            "The cart cable visualization must receive the solved current while powering the starter");
 
     // The generator cuts in above its speed, charges the battery and loads the crankshaft.
     auto spinning = withoutSparks();
@@ -4101,7 +4107,98 @@ void hangarCablesLieOnTheFloorAndFollowTheEngine() {
     require(rope.getNodes().front() == moved && rope.getNodes().back() == farEnd, "its ends stay pinned");
 }
 
+void engineSchematicTracksTopologyAndFlow() {
+    using namespace engine_schematic;
+    auto engine = createV12AircraftEngine<float>();
+    auto scene = engine.getEngineSceneState({V12Pipe::exhaustBankA, V12Pipe::exhaustBankB},
+        {V12Connection::tailpipeBankA, V12Connection::tailpipeBankB}, true);
+    const auto graph = makeGraph(scene);
+    require(std::ranges::count_if(graph.nodes, [](const Node& node) {
+        return node.part && node.part->kind == PartKind::valve;
+    }) == std::ptrdiff_t(scene.layout->valves.size()), "Every simulated valve must be selectable in the schematic");
+    const auto gas = std::ranges::find(graph.links, Signal::gas, &Link::signal);
+    require(gas != graph.links.end() && scene.gasLinks[gas->index].fromPipe != scene.gasLinks[gas->index].toPipe,
+            "Gas edges must represent real simulation connections");
+    const auto wire = std::ranges::find(graph.links, Signal::wire, &Link::signal);
+    require(wire != graph.links.end() && scene.electrics, "The factory V12 must expose its electrical branches");
+    scene.electrics->wireCurrent_A[wire->index] = -3;
+    require(displacement(scene, *wire, 0.1) < 0 && displacement(scene, *wire, 0) == 0,
+            "Reverse current must move markers backwards, and paused time must not move them");
+    scene.electrics->wireCurrent_A[wire->index] = 0;
+    require(displacement(scene, *wire, 0.1) == 0, "Zero current must hold the marker phase");
+
+    view_settings::XRayGroups groups;
+    const auto positions = place(graph, groups, 700);
+    for (std::size_t a = 0; a < positions.cards.size(); ++a) {
+        require(positions.cards[a].has_value(), "Every visible node needs a position");
+        for (std::size_t b = a + 1; b < positions.cards.size(); ++b) {
+            require(std::abs((*positions.cards[a])[0] - (*positions.cards[b])[0]) >= cardWidth
+                 || std::abs((*positions.cards[a])[1] - (*positions.cards[b])[1]) >= cardHeight,
+                    "Schematic component cards must never overlap");
+        }
+    }
+    groups[Group::electrics] = false;
+    const auto filtered = place(graph, groups, 700);
+    require(std::ranges::count_if(filtered.cards, [](const auto& card) { return card.has_value(); })
+                < std::ptrdiff_t(positions.cards.size()) && !filtered.cards[wire->to],
+            "Hiding electrics must remove its wire cards and compact the schematic");
+    require(std::ranges::any_of(graph.nodes, [](const auto& node) {
+        return node.group == Group::coolant && node.label == "RADIATOR VALVE";
+    }), "Radiator valves must be derived from the actual radiator inlet topology");
+}
+
+void forceDirectedSchematicFollowsConnectivity() {
+    using namespace engine_schematic;
+    Graph graph;
+    graph.nodes.resize(8, {std::nullopt, Group::gas, "TEST NODE"});
+    for (const auto [a, b] : {std::pair{0u, 7u}, {7u, 2u}, {2u, 0u}, {1u, 6u}, {6u, 3u}, {3u, 1u}}) {
+        graph.links.push_back({a, b, Group::gas, Signal::none, 0, std::nullopt});
+    }
+    const auto graphPosition = place(graph, {}, 720);
+    const auto distance = [&](std::size_t a, std::size_t b) {
+        const auto p = *graphPosition.cards[a], q = *graphPosition.cards[b];
+        return std::hypot(float(p[0] - q[0]) / cardWidth, float(p[1] - q[1]) / cardHeight);
+    };
+    require(std::max({distance(0, 7), distance(2, 7), distance(0, 2)}) < distance(0, 1),
+            "Connected components must cluster together even when their IDs are far apart");
+    require(graphPosition.cards == place(graph, {}, 720).cards, "Unchanged topology must produce a stable layout");
+
+    graph.links.clear();
+    constexpr std::array path{0u, 7u, 2u, 5u, 1u, 6u, 3u, 4u};
+    for (std::size_t i = 1; i < path.size(); ++i) {
+        graph.links.push_back({path[i - 1], path[i], Group::gas, Signal::none, 0, std::nullopt});
+    }
+    const auto chain = place(graph, {}, 720);
+    const auto separation = [&](std::size_t a, std::size_t b) {
+        const auto p = *chain.cards[path[a]], q = *chain.cards[path[b]];
+        return std::hypot(float(p[0] - q[0]) / cardWidth, float(p[1] - q[1]) / cardHeight);
+    };
+    float neighborDistance = 0, distantDistance = 0;
+    for (std::size_t i = 1; i < path.size(); ++i) {
+        neighborDistance += separation(i - 1, i);
+    }
+    for (std::size_t i = 0; i < 4; ++i) {
+        distantDistance += separation(i, i + 4);
+    }
+    require(neighborDistance / 7 < distantDistance / 4,
+            "Neighbors within a connected graph must be closer on average than distant nodes");
+}
+
+void schematicConnectorsFollowCardEdges() {
+    using namespace engine_schematic;
+    const auto horizontal = connectorRoute({10, 20}, {210, 20});
+    require(horizontal.front() == Point{152, 34} && horizontal.back() == Point{210, 34}
+            && std::ranges::all_of(horizontal, [](Point p) { return p[1] == 34; }),
+            "Aligned cards must be joined by a straight connector between their facing edges");
+    const auto vertical = connectorRoute({50, 140}, {20, 30});
+    require(vertical.front() == Point{121, 140} && vertical.back() == Point{91, 58}
+            && vertical[0][0] == vertical[1][0] && vertical[1][1] == vertical[2][1]
+            && vertical[2][0] == vertical[3][0],
+            "Offset cards must have an orthogonal connector from source edge to target edge in flow order");
+}
+
 int main() {    const std::array tests = {
+        engineSchematicTracksTopologyAndFlow, forceDirectedSchematicFollowsConnectivity, schematicConnectorsFollowCardEdges,
         phaseChangeConservesEnergy, heatExchangeAndMixing, combustionConservesMassAndEnergy,
         vaporAndGasBothBurn, ignitionDependsOnOctanePressureAndTemperature,
         noUncommandedCombustion, timestepConsistencyAndFloat, invalidInputsAndNoOps,

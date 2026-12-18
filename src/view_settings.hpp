@@ -53,6 +53,9 @@ namespace view_settings {
     };
 
     enum class XRayGroup { crank, valves, drive, gas, fuel, oil, coolant, electrics, count };
+    inline constexpr std::array xrayGroupNames{
+        "PISTONS / CRANK", "VALVE TRAIN", "DRIVE / STARTER", "INTAKE / EXHAUST",
+        "FUEL SUPPLY", "LUBRICATION", "COOLING", "ELECTRICS"};
     struct XRayGroups {
         std::array<bool, std::size_t(XRayGroup::count)> visible{
             true, true, true, true, true, true, true, true};

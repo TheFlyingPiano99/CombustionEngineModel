@@ -21,6 +21,12 @@ The dashboard shows crankshaft and propeller RPM, manifold pressure, propeller p
 
 In the 3D view, drag to orbit, scroll to zoom, and press **X** for a cutaway. Isolate groups to follow a circuit or watch the pistons, valves, shafts, and gears. Exhaust metal changes color as it heats, and flame bursts require combustion in gas flowing out of the exhaust. The **EDITOR** can inspect and change the layout; invalid plumbing arrangements are rejected.
 
+In **EDITOR**, the dashboard dials give way to a force-directed schematic and a component inspector. Connected hardware clusters together instead of occupying fixed rows. Left-drag a card to move it, or right-click it and type a new label. **Enter** saves the label, **Esc** cancels, and saving a blank label restores the original. Positions and labels are kept separately for each engine until you close the app; they do not change the simulated hardware. Scroll or middle-drag to pan; use **Shift + scroll** to move sideways. Select a component in either view to highlight it in both. The subsystem buttons filter both views and rearrange the cards you haven't moved.
+
+**Reset Design** also clears the current engine's custom labels and positions. Cards such as the engine gallery and pump outlet tee show circuit connections but have no separately selectable 3D part. You can still move and rename them in the schematic.
+
+Pumps, generators, valves, and switches use shared hardware models across engines, with each engine retaining its own dimensions and operating parameters. The schematic identifies these families with standard pictograms and uses the cutaway's colors. Bands follow gas, fuel, oil, coolant, and electrical current along right-angle connectors; stationary bands indicate no net movement. Unmarked links show mechanical or shared-volume connections.
+
 ## Engine and systems
 
 ### Air, fuel, and combustion
@@ -78,7 +84,7 @@ flowchart LR
     Return --> Gen
 ```
 
-The lamp draws from the cart, so it can dim when the connected engine winds the starter. Magnetos supply ignition separately from the instrument bus.
+The lamp draws from the cart, so it can dim when the connected engine winds the starter. Moving bands on the cart cable show current flowing to the engine. Magnetos supply ignition separately from the instrument bus.
 
 ### Drivetrain, mounts, and sound
 

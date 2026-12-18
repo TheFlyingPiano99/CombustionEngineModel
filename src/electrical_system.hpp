@@ -127,9 +127,9 @@ public:
     explicit ElectricalSystem(const ElectricalParameters<T>& parameters)
         : parameters(parameters), charge(parameters.batteryInitialCharge) {
         parameters.validate();
-        roleSwitch.fill(true);
-        roleSwitch[std::size_t(ElectricDeviceRole::primingPump)] = false;
-        roleSwitch[std::size_t(ElectricDeviceRole::coolantPump)] = false;
+        roleSwitch.fill(engine_components::Switch{true});
+        roleSwitch[std::size_t(ElectricDeviceRole::primingPump)].set(false);
+        roleSwitch[std::size_t(ElectricDeviceRole::coolantPump)].set(false);
         lampLight = lampTarget(openCartVoltage_V());
     }
 
@@ -186,12 +186,13 @@ public:
     }
 
     void setBatteryMaster(bool on) { batteryMaster = on; }
-    void setGroundPower(bool connected) { groundPower = connected; }
+    void setGroundPower(bool connected) { groundPower.set(connected); }
     void setGeneratorField(bool on) { generatorField = on; }
     void switchOff() {
-        batteryMaster = groundPower = generatorField = false;
+        batteryMaster = generatorField = false;
+        groundPower.set(false);
         field = T(0);
-        roleSwitch.fill(false);
+        roleSwitch.fill(engine_components::Switch{false});
     }
     void setBatteryCharge(T fraction) { charge = std::clamp(fraction, T(0), T(1)); }
 
@@ -209,16 +210,15 @@ public:
         }
     }
     static bool isPump(ElectricDeviceRole role) {
-        return role == ElectricDeviceRole::fuelPump || role == ElectricDeviceRole::primingPump
-               || role == ElectricDeviceRole::coolantPump;
+        return std::holds_alternative<engine_components::Pump>(hardwareOf(role));
     }
     void setLoadSwitch(ElectricDeviceRole role, bool on) {
         if (!isSwitchable(role)) {
             throw std::invalid_argument("Only a load has its own switch");
         }
-        roleSwitch[std::size_t(role)] = on;
+        roleSwitch[std::size_t(role)].set(on);
     }
-    bool getLoadSwitch(ElectricDeviceRole role) const { return !isSwitchable(role) || roleSwitch[std::size_t(role)]; }
+    bool getLoadSwitch(ElectricDeviceRole role) const { return !isSwitchable(role) || roleSwitch[std::size_t(role)].closed(); }
 
     // A pump's speed over its rated speed (its delivery share), or nothing if the engine has no such pump.
     std::optional<T> pumpSpeed(ElectricDeviceRole role) const {
@@ -274,7 +274,7 @@ public:
             if (openedMotor) {
                 continue;
             }
-            if (socket && groundPower && !cartBlocked && deviceCurrents[*socket] < T(0)) {
+            if (socket && groundPower.closed() && !cartBlocked && deviceCurrents[*socket] < T(0)) {
                 cartBlocked = true;   // the cart's rectifier blocks a current back into it
                 continue;
             }
@@ -291,11 +291,8 @@ public:
         }
         generatorTorque_Nm = T(0);
         if (generator && generatorOnline && generatorSpeed_rad_s > T(1)) {
-            const T power_W = emf_V * deviceCurrents[*generator];
-            const T shaft_W = power_W > T(0) ? power_W / parameters.generatorEfficiency
-                                             : power_W * parameters.generatorEfficiency;
-            generatorTorque_Nm = -shaft_W / generatorSpeed_rad_s * parameters.generatorDriveRatio
-                                 * (crankSpeed_rad_s < T(0) ? T(-1) : T(1));
+            generatorTorque_Nm = engine_components::Generator::crankTorque(emf_V * deviceCurrents[*generator],
+                generatorSpeed_rad_s, parameters.generatorDriveRatio, parameters.generatorEfficiency, crankSpeed_rad_s);
         }
         // A pump runs up toward the speed its voltage supports and coasts down when switched off or dead.
         const T spin = -std::expm1(-timeStep_s / parameters.pumpSpinUpTime_s);
@@ -306,7 +303,7 @@ public:
                 motorSpeeds[i] += spin * (target - motorSpeeds[i]);
             }
         }
-        cartCurrent_A = socket && groundPower ? deviceCurrents[*socket] : T(0);
+        cartCurrent_A = socket && groundPower.closed() ? deviceCurrents[*socket] : T(0);
         stepLamp(timeStep_s, lampVoltage_V());
         return generatorTorque_Nm;
     }
@@ -348,7 +345,7 @@ public:
             status.starterCurrent_A = -deviceCurrents[*starter];
         }
         status.batteryMaster = batteryMaster;
-        status.groundPower = groundPower;
+        status.groundPower = groundPower.closed();
         status.generatorFieldFraction = field;
         status.generatorOnline = generatorOnline;
         status.currentLimited = currentLimited;
@@ -460,7 +457,7 @@ private:
                 }
                 break;
             case ElectricDeviceRole::groundPower:
-                if (groundPower && !cartBlocked) {
+                if (groundPower.closed() && !cartBlocked) {
                     addDevice(i, cartResistance_Ohm() + parameters.groundPowerCableResistance_Ohm, openCartVoltage_V());
                 }
                 break;
@@ -482,9 +479,16 @@ private:
                     addDevice(i, nominal * nominal / parameters.instrumentsLoad_W);
                 }
                 break;
-            case ElectricDeviceRole::fuelPump: pump(i, parameters.fuelPumpPower_W); break;
-            case ElectricDeviceRole::primingPump: pump(i, parameters.primingPumpPower_W); break;
-            case ElectricDeviceRole::coolantPump: pump(i, parameters.coolantPumpPower_W); break;
+            case ElectricDeviceRole::fuelPump:
+            case ElectricDeviceRole::primingPump:
+            case ElectricDeviceRole::coolantPump: {
+                using Fluid = engine_components::Pump::Fluid;
+                const auto model = std::get<engine_components::Pump>(hardwareOf(devices[i].role));
+                const T power = model.fluid == Fluid::fuel ? parameters.fuelPumpPower_W
+                    : model.fluid == Fluid::oil ? parameters.primingPumpPower_W : parameters.coolantPumpPower_W;
+                pump(i, power);
+                break;
+            }
             case ElectricDeviceRole::bus:
                 break;
             }
@@ -553,7 +557,7 @@ private:
     std::vector<T> deviceCurrents;
     std::vector<T> motorSpeeds;
     std::vector<T> wireCurrents;
-    std::array<bool, electricDeviceRoleCount> roleSwitch{};
+    std::array<engine_components::Switch, electricDeviceRoleCount> roleSwitch{};
     T charge;
     T starterStallTorque_Nm = T(0);
     T starterNoLoad_rad_s = T(1);
@@ -567,7 +571,7 @@ private:
     bool cartBlocked = false;
     bool winding = false;
     bool batteryMaster = true;
-    bool groundPower = false;
+    engine_components::Switch groundPower;
     bool generatorField = true;
     bool generatorOnline = false;
     bool currentLimited = false;
