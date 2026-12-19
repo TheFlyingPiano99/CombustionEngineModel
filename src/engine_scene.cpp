@@ -1,4 +1,5 @@
 #include "engine_scene.hpp"
+#include "workshop_layout.hpp"
 #include "xray_colors.hpp"
 #include <algorithm>
 #include <cmath>
@@ -3143,8 +3144,8 @@ void EngineScene::buildSkirt() {
         }
     }
 }
-std::optional<engine_editor::PartRef> EngineScene::pick(const EngineSceneState<float>& state, Vector3 eye,
-                                                        Vector3 dir) const {
+std::optional<engine_editor::Pick> EngineScene::pick(const EngineSceneState<float>& state, Vector3 eye,
+                                                    Vector3 dir) const {
     if (!state.layout) {
         return std::nullopt;
     }
@@ -3153,12 +3154,8 @@ std::optional<engine_editor::PartRef> EngineScene::pick(const EngineSceneState<f
     const Matrix back = MatrixTranspose(rotation);
     const Vector3 origin = Vector3Scale(Vector3Transform(Vector3Subtract(eye, offset), back), 1 / unitsPerMeter);
     const Vector3 direction = Vector3Transform(dir, back);
-    const auto hit = engine_editor::pick(*state.layout, LayoutPoint<float>{origin.x, origin.y, origin.z},
-                                         LayoutPoint<float>{direction.x, direction.y, direction.z}, xrayGroups);
-    if (!hit) {
-        return std::nullopt;
-    }
-    return hit->part;
+    return engine_editor::pick(*state.layout, LayoutPoint<float>{origin.x, origin.y, origin.z},
+                               LayoutPoint<float>{direction.x, direction.y, direction.z}, xrayGroups);
 }
 /*
     The hangar around the stand (see hangar.hpp): an interwar seaplane works' dock, open fore and aft. Its frame,
@@ -3357,9 +3354,6 @@ namespace {
     std::array<float, 2> cartSpot(const test_stand::Layout& stand) {
         return {stand.deckX_m[0] - 1.0f, -(stand.deckHalfWidth_m + 1.3f)};
     }
-    std::array<float, 2> deskSpot(const test_stand::Layout& stand) {
-        return {stand.deckX_m[0] - 0.4f, stand.deckHalfWidth_m + 1.5f};
-    }
 }
 
 std::array<float, 3> EngineScene::cableEngineEnd(const EngineSceneState<float>& state,
@@ -3405,7 +3399,7 @@ void EngineScene::resetHangar(const EngineSceneState<float>& state, float propel
     };
     const auto& mount = stand.mount_m;
     const auto cart = cartSpot(stand);
-    const auto desk = deskSpot(stand);
+    const auto desk = workshop::consoleSpot(stand);
     const float floor = hall.floor_m;
     const auto add = [&](std::array<float, 3> anchor, std::array<float, 3> far, float radius, Vector4 a, Vector4 b,
                          bool groundPower = false) {
@@ -3812,26 +3806,27 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
         {0.92f, 0.90f, 0.82f, 0.3f});
     rod(mesh, {cart[0], cart[1] + 0.34f, F + 0.55f}, {cart[0], cart[1] + 0.39f, F + 0.55f}, 0.035f, {0.1f, 0.1f, 0.1f, 0});
 
-    // The instrument desk: a table with a sloping panel of dials, and a stool.
-    const auto desk = deskSpot(stand);
-    block(mesh, {desk[0], desk[1], F + 0.76f}, {0.7f, 0.36f, 0.025f}, timber);
-    for (const float lx : {-0.64f, 0.64f}) {
-        for (const float ly : {-0.3f, 0.3f}) {
-            block(mesh, {desk[0] + lx, desk[1] + ly, F + 0.37f}, {0.03f, 0.03f, 0.37f}, darkTimber);
+    // The console and the tilting drawing board carry the Vulkan panel surfaces.
+    for (const auto station : {workshop::Station::console, workshop::Station::desk}) {
+        const auto panel = workshop::surface(station, stand, F);
+        const bool drawing = station == workshop::Station::desk;
+        const float x = panel.center.x / unitsPerMeter, y = panel.center.y / unitsPerMeter;
+        const float halfWidth = panel.width / (2 * unitsPerMeter);
+        box(mesh, panel.boardCenter(), {panel.width * 0.5f + workshop::boardSide, panel.boardHalfDepth,
+                                       panel.height * 0.5f + workshop::boardEnd},
+            drawing ? timber : ironwork, panel.rotation);
+        box(mesh, panel.tableCenter(), {panel.width * 0.5f + workshop::tableOverhang,
+                                       workshop::tableHalfDepth, workshop::tableHalfThickness},
+            drawing ? timber : ironwork);
+        for (const float lx : {-halfWidth + 0.06f, halfWidth - 0.06f}) {
+            for (const float ly : {-0.2f, 0.48f}) {
+                block(mesh, {x + lx, y + ly, F + 0.36f}, {0.047f, 0.047f, 0.36f}, drawing ? darkTimber : ironwork);
+            }
+            block(mesh, {x + lx, y + 0.37f, F + 0.94f}, {0.055f, 0.08f, 0.2f}, drawing ? darkTimber : ironwork);
         }
+        block(mesh, {x, y - 0.86f, F + 0.24f}, {0.045f, 0.045f, 0.24f}, darkTimber);
+        block(mesh, {x, y - 0.86f, F + 0.50f}, {0.19f, 0.19f, 0.03f}, timber);
     }
-    const Vector3 panelCentre = meters(desk[0], desk[1] + 0.12f, F + 1.0f);
-    const Matrix tilt = MatrixRotateX(-0.45f);
-    box(mesh, panelCentre, toScene({0.6f, 0.04f, 0.22f}), {0.12f, 0.12f, 0.12f, 0}, tilt);
-    const Vector3 panelNormal = Vector3Transform({0, -1, 0}, tilt);
-    for (int i = 0; i < 4; ++i) {
-        const Vector3 dial = Vector3Add(panelCentre, Vector3Transform(toScene({-0.42f + 0.28f * float(i), -0.045f,
-                                                                               i % 2 ? 0.05f : -0.05f}), tilt));
-        tube(mesh, dial, Vector3Add(dial, Vector3Scale(panelNormal, 0.01f * unitsPerMeter)), 0.075f * unitsPerMeter,
-             0.075f * unitsPerMeter, {0.93f, 0.90f, 0.80f, 0.35f});
-    }
-    block(mesh, {desk[0] + 0.1f, desk[1] + 0.75f, F + 0.25f}, {0.03f, 0.03f, 0.25f}, darkTimber);
-    block(mesh, {desk[0] + 0.1f, desk[1] + 0.75f, F + 0.51f}, {0.18f, 0.18f, 0.02f}, timber);
 
     // The workbench against the left wall, its vice, and spanners hung on a board behind it.
     const float benchX = -8, benchY = -(hw - 0.7f);

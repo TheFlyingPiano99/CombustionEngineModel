@@ -89,7 +89,7 @@ public:
     void setSelection(std::optional<engine_editor::PartRef> part) { selection = part; }
     std::optional<engine_editor::PartRef> getSelection() const { return selection; }
     // The nearest layout part a scene-space ray from eye along dir meets, with the block where state shakes it.
-    std::optional<engine_editor::PartRef> pick(const EngineSceneState<float>& state, Vector3 eye, Vector3 dir) const;
+    std::optional<engine_editor::Pick> pick(const EngineSceneState<float>& state, Vector3 eye, Vector3 dir) const;
     // Where the smoke rake stands: upright, -1 left, 0 centre, +1 right (from the front); level, -1 near the
     // deck, 0 on the crankshaft axis, +1 high above it.
     void setSmokeRakePosition(float position) { smokeRakePosition = std::clamp(position, -1.0f, 1.0f); }

@@ -25,6 +25,7 @@ layout(set = 0, binding = 3) uniform sampler2D glassDepth;
 #define LIGHTING_SET 1
 #include "lighting.glsl"
 layout(location = 0) out vec4 pixel;
+layout(early_fragment_tests) in;
 
 // The rolling shutter's exposure window of this pixel (shared with motion_blur.frag): the window's centre
 // slides from the top row to the bottom row, and every pixel shifts and stretches it at random, a new pattern

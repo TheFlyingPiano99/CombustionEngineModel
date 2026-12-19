@@ -8,8 +8,11 @@
 #include "view_settings.hpp"
 
 class CFD_simulation;
+class GUI;
+struct EngineControlInput;
+struct EngineDashboardData;
 
-// Create after the GLFW-backed dashboard, and destroy before it shuts GLFW down.
+// Owns the fullscreen window and routes input between the scene and its workshop stations.
 class VulkanEngineView {
 public:
     // The engineer is the VRM avatar at avatarPath (the bundled one when empty); see EngineScene. Dropping a
@@ -17,8 +20,11 @@ public:
     explicit VulkanEngineView(const std::filesystem::path& avatarPath = {}, std::optional<bool> clothSkirt = {});
     ~VulkanEngineView();
     bool isOpen() const;
+    bool inMainMenu() const;
+    EngineControlInput readControls(GUI& gui, std::size_t magnetos, bool hasCooling, float frameTime);
     // The airflow, if given, blows the engineer's clothes.
-    void draw(const EngineSceneState<float>& state, CFD_simulation* airflow = nullptr);
+    void draw(const EngineSceneState<float>& state, GUI& gui, const EngineDashboardData& data,
+              CFD_simulation* airflow = nullptr);
     // Swaps the engineer for the VRM avatar at path; returns the error, or empty when she was swapped.
     std::string loadAvatar(const std::filesystem::path& path);
     // The current avatar's title, or empty for the procedural engineer.
