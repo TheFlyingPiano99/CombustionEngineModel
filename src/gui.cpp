@@ -21,8 +21,9 @@ namespace {
     constexpr float headerHeight = 72;             // two rows: name plate and status, then the selector plates
     constexpr float footerHeight = 40;
     constexpr std::size_t editorDialog = 5;
-    constexpr std::size_t electricDialog = 4;
-    constexpr bool isWorkshopDialog(std::size_t index) { return index < electricDialog; }
+    constexpr std::size_t audioDialog = 4;
+    constexpr std::size_t electricButton = 6;
+    constexpr bool isWorkshopDialog(std::size_t index) { return index < editorDialog; }
     constexpr float leftColumnWidth = 380;
     constexpr float drivePlateHeight = 44;          // slow-crank and supercharger switches under the gauges
     constexpr float switchPlateHeight = 116;
@@ -50,14 +51,6 @@ namespace {
     constexpr Color lampGreen{90, 230, 100, 255};
     constexpr Color lampAmber{255, 170, 40, 255};
     constexpr Color lampRed{240, 60, 40, 255};
-    // CRT screens
-    constexpr Color crtBackground{6, 20, 12, 255};
-    constexpr Color crtGrid{30, 84, 48, 255};
-    constexpr Color phosphor{120, 255, 150, 255};
-    constexpr Color dimPhosphor{70, 170, 100, 255};
-    constexpr Color amberPhosphor{255, 180, 70, 255};
-    constexpr Color coolantPhosphor{110, 190, 255, 255};
-
 #ifndef ENGINE_VULKAN_VIEW
     bool windowOpen = false;
     Texture2D crackleTexture{};
@@ -373,140 +366,143 @@ namespace {
         drawReadoutWindow({cx, bottom + 36}, readout.c_str(), 20, cream);
     }
 
-    // ---- CRT screens ----
-
-    // Draws the bezel and the dark screen; returns the screen area.
-    Rectangle drawCrtBezel(Rectangle area) {
-        DrawRectangleRounded({area.x + 3, area.y + 4, area.width, area.height}, 0.12f, 8, Fade(BLACK, 0.4f));
-        DrawRectangleRounded(area, 0.12f, 8, {24, 24, 22, 255});
-        DrawRectangleRounded({area.x + 2, area.y + 2, area.width - 4, area.height - 4}, 0.12f, 8, {44, 44, 40, 255});
-        const Rectangle screen{area.x + 8, area.y + 8, area.width - 16, area.height - 16};
-        DrawRectangleRounded({screen.x - 2, screen.y - 2, screen.width + 4, screen.height + 4}, 0.08f, 8, engraving);
-        DrawRectangleRounded(screen, 0.08f, 8, crtBackground);
-        DrawEllipse(int(screen.x + screen.width / 2), int(screen.y + screen.height / 2), screen.width * 0.45f,
-                    screen.height * 0.45f, Fade(phosphor, 0.025f));
-        return screen;
-    }
-
-    // Scanlines, darkened edges and a reflection on the glass.
-    void drawCrtGlass(Rectangle screen) {
-        for (float y = screen.y + 1; y < screen.y + screen.height; y += 3) {
-            DrawRectangleRec({screen.x, y, screen.width, 1}, Fade(BLACK, 0.28f));
-        }
-        const int x = int(screen.x);
-        const int top = int(screen.y);
-        const int width = int(screen.width);
-        const int height = int(screen.height);
-        constexpr int edge = 12;
-        DrawRectangleGradientH(x, top, edge, height, Fade(BLACK, 0.5f), Fade(BLACK, 0));
-        DrawRectangleGradientH(x + width - edge, top, edge, height, Fade(BLACK, 0), Fade(BLACK, 0.5f));
-        DrawRectangleGradientV(x, top, width, edge, Fade(BLACK, 0.4f), Fade(BLACK, 0));
-        DrawRectangleGradientV(x, top + height - edge, width, edge, Fade(BLACK, 0), Fade(BLACK, 0.4f));
-        DrawRectangleGradientV(x, top, width, int(screen.height * 0.4f), Fade(WHITE, 0.05f), Fade(WHITE, 0));
-    }
-
-    void drawDashedLine(Vector2 from, Vector2 to, Color color) {
-        const float length = std::hypot(to.x - from.x, to.y - from.y);
-        if (length <= 0) {
-            return;
-        }
-        const Vector2 direction{(to.x - from.x) / length, (to.y - from.y) / length};
-        for (float s = 0; s < length; s += 7) {
-            const float e = std::min(length, s + 3);
-            DrawLineEx({from.x + direction.x * s, from.y + direction.y * s},
-                       {from.x + direction.x * e, from.y + direction.y * e}, 1, color);
-        }
-    }
-
-    // Phosphor trace with a soft glow, blended additively like light on the screen.
-    void drawTrace(const std::vector<Vector2>& points, Color color) {
-        if (points.size() < 2) {
-            return;
-        }
-        BeginBlendMode(BLEND_ADDITIVE);
-        DrawSplineLinear(points.data(), int(points.size()), 6, Fade(color, 0.10f));
-        DrawSplineLinear(points.data(), int(points.size()), 3, Fade(color, 0.22f));
-        DrawSplineLinear(points.data(), int(points.size()), 1.5f, color);
-        EndBlendMode();
-    }
+    // ---- Strip chart recorder ----
+    constexpr Color blueInk{25, 60, 109, 255}, redInk{166, 42, 33, 255};
+    constexpr Color greenInk{17, 103, 77, 255}, violetInk{100, 54, 127, 255};
+    constexpr Color paper{249, 240, 212, 255}, rule{188, 120, 103, 255};
 
     struct Series {
-        std::vector<Vector2> values;   // (time since the start of the chart window, value)
+        std::vector<Vector2> values;   // seconds from the left edge, reading
         Color color;
         const char* label;
     };
 
-    // CRT strip chart of the last historyWindow_s; the vertical range grows to fit the data.
-    void drawChart(Rectangle area, const char* title, double now_s, float minimum, float defaultMaximum,
-                   const std::vector<const Series*>& series) {
-        const Rectangle screen = drawCrtBezel(area);
-        const Rectangle plot{screen.x + 42, screen.y + 24, screen.width - 52, screen.height - 32};
-        float peak = defaultMaximum;
-        for (const auto* s : series) {
-            for (const auto& point : s->values) {
-                if (std::isfinite(point.y)) {
-                    peak = std::max(peak, point.y * 1.05f);
+    void drawPen(Vector2 pivot, Vector2 tip, Color ink) {
+        const Vector2 collar{tip.x + 0.26f * (pivot.x - tip.x), tip.y + 0.26f * (pivot.y - tip.y)};
+        DrawLineEx({pivot.x + 2, pivot.y + 3}, {tip.x + 2, tip.y + 3}, 7, Fade(BLACK, 0.18f));
+        DrawLineEx(pivot, tip, 3, {50, 45, 37, 255});
+        DrawLineEx(pivot, collar, 7, {61, 58, 52, 255});
+        DrawLineEx(pivot, collar, 5, {175, 169, 148, 255});
+        DrawLineEx({pivot.x, pivot.y - 1}, {collar.x, collar.y - 1}, 1, WHITE);
+        DrawCircleV(collar, 4, ink);
+        DrawCircleV(tip, 2.8f, ink);
+        DrawCircleV(pivot, 7, {26, 25, 23, 255});
+        drawScrew(pivot, 5);
+    }
+
+    void drawChart(Rectangle area, const char* title, double now, float minimum, float maximum,
+                   const std::vector<const Series*>& channels, double duration = historyWindow_s) {
+        const float left = area.x + 200, right = area.x + area.width - 90;
+        const float top = area.y + 15, bottom = area.y + area.height - 15;
+        const float mid = (top + bottom) / 2;
+        const double speed = (right - left) / duration;
+        const double division = duration == historyWindow_s ? 5.0 : 0.01;
+        float peak = maximum;
+        for (auto channel : channels) {
+            for (auto p : channel->values) {
+                if (std::isfinite(p.y)) peak = std::max(peak, p.y);
+            }
+        }
+        if (peak > maximum) maximum = minimum + niceCeiling((peak - minimum) * 1.05f);
+
+        DrawRectangleRounded(area, 0.08f, 6, {32, 31, 28, 255});
+        const Rectangle sheet{left - 40, area.y + 3, right - left + 106, area.height - 6};
+        DrawRectangleRec(sheet, paper);
+        DrawRectangleGradientV(int(sheet.x), int(sheet.y), int(sheet.width), 7, Fade(BLACK, .24f), Fade(BLACK, 0));
+        DrawRectangleGradientV(int(sheet.x), int(sheet.y + sheet.height - 7), int(sheet.width), 7, Fade(BLACK, 0), Fade(BLACK, .24f));
+        const Color fine{228, 198, 171, 255};
+        for (int i = 0; i <= 8; ++i) {
+            const float y = top + (bottom - top) * i / 8;
+            DrawLineV({left, y}, {right + 65, y}, i % 4 ? fine : rule);
+        }
+        // The tractor holes and rulings travel with the ink, including across time rollovers.
+        const double minor = division / 10;
+        const double phase = std::fmod(now, division);
+        for (int i = -10; i <= int(duration / minor) + 1; ++i) {
+            const float x = right - float((phase + i * minor) * speed);
+            if (x < left || x > right + 65) continue;
+            DrawLineV({x, top}, {x, bottom}, i % 10 ? fine : rule);
+            if (i % 2 == 0) {
+                for (float y : {top - 6, bottom + 6}) {
+                    DrawCircleV({x, y + 1}, 2.4f, WHITE);
+                    DrawCircleV({x, y}, 2.2f, {72, 63, 49, 255});
                 }
             }
         }
-        const float maximum = peak > defaultMaximum ? minimum + niceCeiling(peak - minimum) : defaultMaximum;
+        for (float t : {0.f, .5f, 1.f}) {
+            const float value = maximum + (minimum - maximum) * t;
+            drawText(format(maximum - minimum < 10 ? "%.2f" : "%.0f", value),
+                     left - 4, top + (bottom - top) * t - 5, 10, blueInk, Align::right);
+        }
 
-        drawText(title, screen.x + 8, screen.y + 5, 10, phosphor);
-        float labelX = screen.x + 18 + textWidth(title, 10);
-        // The legend tightens its spacing in narrow windows and leaves out entries that still do not fit.
-        float legendWidth = 0;
-        for (const auto* s : series) {
-            legendWidth += 14 + textWidth(s->label, 10);
-        }
-        const float legendRight = screen.x + screen.width - 8;
-        const float spacing = series.size() < 2
-                                  ? 0
-                                  : std::clamp((legendRight - labelX - legendWidth) / float(series.size() - 1), 8.0f,
-                                               14.0f);
-        for (const auto* s : series) {
-            if (labelX + 14 + textWidth(s->label, 10) > legendRight) {
-                break;
-            }
-            DrawRectangleRec({labelX, screen.y + 9, 10, 2}, s->color);
-            drawText(s->label, labelX + 14, screen.y + 5, 10, s->color);
-            labelX += 14 + textWidth(s->label, 10) + spacing;
-        }
-        for (int line = 0; line <= 4; ++line) {
-            const float y = plot.y + plot.height * float(line) / 4;
-            const float value = maximum - (maximum - minimum) * float(line) / 4;
-            drawDashedLine({plot.x, y}, {plot.x + plot.width, y}, crtGrid);
-            drawText(maximum - minimum >= 20 ? format("%.4g", std::round(value)) : format("%.3g", value), plot.x - 6,
-                     y - 5, 10, dimPhosphor, Align::right);
-        }
-        const double start_s = now_s - historyWindow_s;
-        for (double t = std::ceil(start_s / 5) * 5; t <= now_s; t += 5) {
-            const float x = plot.x + plot.width * float((t - start_s) / historyWindow_s);
-            drawDashedLine({x, plot.y}, {x, plot.y + plot.height}, crtGrid);
-        }
-        std::vector<Vector2> points;
-        for (const auto* s : series) {
-            points.clear();
-            for (const auto& value : s->values) {
-                if (!std::isfinite(value.y)) {
+        drawText(title, area.x + 12, area.y + 10, 12, cream);
+        drawText(division == 5 ? "5 S / DIV" : "10 MS / DIV", area.x + 12, area.y + area.height - 18, 10, dimCream);
+        const float spacing = std::min(17.f, (area.height - 46) / float(channels.size()));
+        for (std::size_t i = 0; i < channels.size(); ++i) {
+            const auto& channel = *channels[i];
+            const float row = mid + (float(i) - (float(channels.size()) - 1) / 2) * spacing;
+            DrawRectangleRec({area.x + 11, row - 5, 12, 10}, paper);
+            DrawLineEx({area.x + 12, row}, {area.x + 22, row}, 3, channel.color);
+            drawText(channel.label, area.x + 29, row - 5, 10, cream);
+            if (channel.values.empty()) continue;
+            const float last = channel.values.back().y;
+            drawText(format(std::abs(last) < 10 ? "%.2f" : "%.1f", last), left - 49, row - 5, 10, cream, Align::right);
+
+            Vector2 previous{};
+            bool connected = false;
+            for (auto p : channel.values) {
+                if (!std::isfinite(p.y)) {
+                    connected = false;
                     continue;
                 }
-                const float fx = value.x / float(historyWindow_s);
-                const float fy = std::clamp((value.y - minimum) / (maximum - minimum), 0.0f, 1.0f);
-                points.push_back({plot.x + plot.width * fx, plot.y + plot.height * (1 - fy)});
+                const float fraction = std::clamp((p.y - minimum) / (maximum - minimum), 0.f, 1.f);
+                const Vector2 point{left + float(p.x * speed), bottom - fraction * (bottom - top)};
+                if (connected) DrawLineEx(previous, point, 1.65f, channel.color);
+                previous = point;
+                connected = true;
             }
-            drawTrace(points, s->color);
+            if (connected) drawPen({right + 77, row}, previous, channel.color);
         }
-        drawCrtGlass(screen);
+    }
+
+    void drawExhaustStrip(Rectangle area, const EngineDashboardData& data) {
+        constexpr double duration = 0.05;
+        const auto& wave = data.exhaustPressureWave_kPa;
+        const double dt = data.exhaustPressureSamplePeriod_s;
+        Series trace{{}, blueInk, "PIPE KPA"};
+        float low = 100, high = 101;
+        if (!wave.empty() && dt > 0) {
+            // Keep both extrema in chronological order per pixel, and always end on the newest sample.
+            const auto stride = std::max<std::size_t>(1, std::size_t(duration / (dt * std::max(1.f, area.width - 290))));
+            const auto append = [&](std::size_t index) {
+                trace.values.push_back({float(duration - (wave.size() - 1 - index) * dt), wave[index]});
+            };
+            const auto count = std::min(wave.size(), std::size_t(duration / dt) + 1);
+            const auto start = wave.size() - count;
+            for (auto i = start; i < wave.size(); i += stride) {
+                auto [a, b] = std::minmax_element(wave.begin() + i, wave.begin() + std::min(wave.size(), i + stride));
+                if (a > b) std::swap(a, b);
+                append(a - wave.begin());
+                if (b != a) append(b - wave.begin());
+            }
+            if (trace.values.back().x < float(duration)) append(wave.size() - 1);
+            const auto [a, b] = std::minmax_element(wave.begin() + start, wave.end());
+            const float span = std::max(0.5f, *b - *a);
+            low = (*a + *b) / 2 - span * .55f;
+            high = low + span * 1.1f;
+        }
+        drawChart(area, "EXHAUST", data.simulatedTime_s, low, high, {&trace}, duration);
     }
 
     void drawEngineBlock(Rectangle area, const std::optional<EngineBlockPose<float>>& pose) {
-        const Rectangle screen = drawCrtBezel(area);
-        drawText("ENGINE BLOCK - MOTION EXAGGERATED", screen.x + 8, screen.y + 5, 10, phosphor);
+        const Rectangle screen = area;
+        DrawRectangleRec(screen, {32, 31, 28, 255});
+        drawText("BLOCK  /  MAGNIFIED", screen.x + 8, screen.y + 6, 10, cream);
         if (pose) {
             const auto& [x, y, z] = pose->position_m;
             const auto& [roll, pitch, yaw] = pose->orientation_rad;
-            const Vector2 center{screen.x + screen.width * 0.26f, screen.y + (screen.height + 16) / 2};
-            const float size = (screen.height - 18) * 0.30f;
+            const Vector2 center{screen.x + screen.width * 0.5f, screen.y + (screen.height - 4) / 2};
+            const float size = (screen.height - 36) * 0.28f;
             const auto project = [](Vector3 point) {
                 return Vector2{point.y + 0.65f * point.x, -point.z - 0.32f * point.x};
             };
@@ -534,59 +530,13 @@ namespace {
                     }
                 }
             };
-            BeginScissorMode(int(screen.x), int(screen.y + 17), int(screen.width * 0.52f), int(screen.height - 19));
-            wireframe(false, dimPhosphor);
-            wireframe(true, amberPhosphor);
+            BeginScissorMode(int(screen.x), int(screen.y + 17), int(screen.width), int(screen.height - 19));
+            wireframe(false, GRAY);
+            wireframe(true, lampAmber);
             EndScissorMode();
-            const float readoutX = screen.x + screen.width * 0.53f;
-            drawText(format("XYZ MM: %+.2f %+.2f %+.2f", 1000 * x, 1000 * y, 1000 * z),
-                     readoutX, center.y - 12, 10, phosphor);
-            drawText(format("RPY DEG: %+.2f %+.2f %+.2f", RAD2DEG * roll, RAD2DEG * pitch, RAD2DEG * yaw),
-                     readoutX, center.y + 2, 10, phosphor);
+            drawText(format("RPY DEG %+.2f %+.2f %+.2f", RAD2DEG * roll, RAD2DEG * pitch, RAD2DEG * yaw),
+                     screen.x + 8, screen.y + screen.height - 16, 10, cream);
         }
-        drawCrtGlass(screen);
-    }
-
-    // Min/max envelope per pixel column, so every pressure pulse stays visible at any zoom.
-    void drawOscilloscope(Rectangle area, const std::vector<float>& wave, double samplePeriod_s) {
-        const Rectangle screen = drawCrtBezel(area);
-        const double window_ms = double(wave.size()) * samplePeriod_s * 1000;
-        drawText(format("EXHAUST PRESSURE - LAST %.0f MS - WHAT YOU HEAR", window_ms), screen.x + 8, screen.y + 5, 10,
-                 phosphor);
-        const Rectangle plot{screen.x + 42, screen.y + 24, screen.width - 52, screen.height - 32};
-        for (int line = 0; line <= 4; ++line) {
-            const float y = plot.y + plot.height * float(line) / 4;
-            drawDashedLine({plot.x, y}, {plot.x + plot.width, y}, crtGrid);
-        }
-        for (int line = 0; line <= 10; ++line) {
-            const float x = plot.x + plot.width * float(line) / 10;
-            drawDashedLine({x, plot.y}, {x, plot.y + plot.height}, crtGrid);
-        }
-        if (wave.size() >= 2) {
-            const auto [low, high] = std::minmax_element(wave.begin(), wave.end());
-            const float span = std::max(*high - *low, 0.5f);
-            const float bottom = *low - span * 0.05f;
-            const float range = span * 1.1f;
-            drawText(format("%.1f", bottom + range), plot.x - 6, plot.y - 5, 10, dimPhosphor, Align::right);
-            drawText("KPA", plot.x - 6, plot.y + plot.height / 2 - 5, 10, dimPhosphor, Align::right);
-            drawText(format("%.1f", bottom), plot.x - 6, plot.y + plot.height - 5, 10, dimPhosphor, Align::right);
-            const int columns = std::max(1, int(plot.width));
-            BeginBlendMode(BLEND_ADDITIVE);
-            for (int column = 0; column < columns; ++column) {
-                const std::size_t first = wave.size() * std::size_t(column) / std::size_t(columns);
-                const std::size_t last =
-                    std::max(first + 1, wave.size() * std::size_t(column + 1) / std::size_t(columns));
-                const auto [minimum, maximum] =
-                    std::minmax_element(wave.begin() + first, wave.begin() + std::min(last, wave.size()));
-                const float yLow = plot.y + plot.height * (1 - (*minimum - bottom) / range);
-                const float yHigh = plot.y + plot.height * (1 - (*maximum - bottom) / range);
-                const float x = plot.x + float(column);
-                DrawLineEx({x, yLow + 2}, {x, yHigh - 3}, 3, Fade(phosphor, 0.12f));
-                DrawLineEx({x, yLow}, {x, yHigh - 1}, 1, phosphor);
-            }
-            EndBlendMode();
-        }
-        drawCrtGlass(screen);
     }
 
     // ---- Header and footer ----
@@ -646,9 +596,6 @@ namespace {
         Vector2 superchargerGearLamp;
         Vector2 superchargerSlipLamp;
         std::array<Rectangle, 3> leverSlots;   // throttle, mixture, coolant
-        Rectangle volumePlate;
-        Rectangle volumeTrack;
-        Vector2 muteLamp;
         std::vector<Vector2> magnetoSwitches;
         float magnetoSwitchWidth;
         Vector2 starterButton;
@@ -660,19 +607,10 @@ namespace {
         Rectangle fuelGauge;                   // fuel reserve sight glass in the opposite corner
         Vector2 lowFuelLamp;
         Vector2 overspeedLamp;                 // below the LOW FUEL lamp
-        Vector2 tipVortexLamp;                 // propeller sound switches in the top right corner
-        Vector2 propwashLamp;
         Rectangle nameplate;                   // engine name plate with the engine selector arrows
         Rectangle previousEngineButton;
         Rectangle nextEngineButton;
-        std::array<Rectangle, 7> dialogButtons;   // second header row: camera, smoke, avatar, obstacle, electrics,
-                                                  // editor, plots
-        Rectangle audioBufferPlate;            // audio buffer size selector after the dialog buttons
-        Rectangle audioBufferUpButton;
-        Rectangle audioBufferDownButton;
-        Rectangle audioRatePlate;              // audio sample rate selector
-        Rectangle audioRateUpButton;
-        Rectangle audioRateDownButton;
+        std::array<Rectangle, 8> dialogButtons{}; // workshop menus, inspector, Electric and Plots
         Rectangle pitchPlate;                  // propeller pitch: blade angle scale and the coarse / fine arrows
         Rectangle pitchScale;
         Rectangle pitchCoarseButton;
@@ -730,8 +668,6 @@ namespace {
         layout.fuelGauge = {tach.x + 14, layout.gearWindow.y, 78, 20};
         layout.lowFuelLamp = {tach.x + 22, tach.y + 22};
         layout.overspeedLamp = {tach.x + 22, tach.y + 46};
-        layout.tipVortexLamp = {tach.x + tach.width - 22, tach.y + 22};
-        layout.propwashLamp = {tach.x + tach.width - 22, tach.y + 46};
 
         const Rectangle& header = layout.header;
         constexpr float rowHeight = 28;
@@ -740,7 +676,6 @@ namespace {
         layout.previousEngineButton = {layout.nameplate.x + 16, plateMiddle - 8, 18, 16};
         layout.nextEngineButton = {layout.nameplate.x + layout.nameplate.width - 34, plateMiddle - 8, 18, 16};
         const float rowY = layout.nameplate.y + rowHeight + 4;
-        const float rowMiddle = rowY + rowHeight / 2;
         constexpr float dialogButtonWidth = 70;
         for (std::size_t button = 0, slot = 0; button < layout.dialogButtons.size(); ++button) {
             if (button == editorDialog) continue;
@@ -750,22 +685,6 @@ namespace {
             layout.dialogButtons[button] = {layout.nameplate.x + float(slot++) * (dialogButtonWidth + 6), rowY + 2,
                                             dialogButtonWidth, rowHeight - 4};
         }
-        const Rectangle& lastButton = layout.dialogButtons.back();
-        layout.audioBufferPlate = {lastButton.x + lastButton.width + 12, rowY, 160, rowHeight};
-        const float bufferButtonX = layout.audioBufferPlate.x + layout.audioBufferPlate.width - 28;
-        layout.audioBufferUpButton = {bufferButtonX, rowMiddle - 12, 22, 11};
-        layout.audioBufferDownButton = {bufferButtonX, rowMiddle + 1, 22, 11};
-        layout.audioRatePlate = {layout.audioBufferPlate.x + layout.audioBufferPlate.width + 12, rowY, 160, rowHeight};
-        const float rateButtonX = layout.audioRatePlate.x + layout.audioRatePlate.width - 28;
-        layout.audioRateUpButton = {rateButtonX, rowMiddle - 12, 22, 11};
-        layout.audioRateDownButton = {rateButtonX, rowMiddle + 1, 22, 11};
-        const float volumeX = layout.audioRatePlate.x + layout.audioRatePlate.width + 12;
-        const float volumeWidth = std::min(210.0f, header.x + header.width - 12 - volumeX);
-        const float volumeRight = volumeX + volumeWidth;
-        layout.volumePlate = {volumeX, rowY, volumeWidth, rowHeight};
-        layout.volumeTrack = {volumeX + 40, rowMiddle - 2, volumeWidth - 102, 4};
-        layout.muteLamp = {volumeRight - 15, rowMiddle};
-
         layout.pitchPlate = {quadrant.x + (quadrant.width - 240) / 2, quadrant.y + quadrant.height - 36, 240, rowHeight};
         const float pitchMiddle = layout.pitchPlate.y + rowHeight / 2;
         layout.pitchScale = {layout.pitchPlate.x + 64, pitchMiddle - 2, 60, 4};
@@ -792,18 +711,6 @@ namespace {
 
     bool isPressedOver(Rectangle area) {
         return IsMouseButtonDown(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(GetMousePosition(), area);
-    }
-
-    // The sound switch and its label share a click target.
-    Rectangle soundLampHitArea(Vector2 lamp) {
-        return {lamp.x - 92, lamp.y - 11, 106, 22};
-    }
-
-    void drawPropellerSoundSwitches(const Layout& layout, bool tipVortex, bool propwash) {
-        drawToggle(layout.tipVortexLamp, tipVortex, 0.5f);
-        drawEngraved("TIP VORTEX", layout.tipVortexLamp.x - 14, layout.tipVortexLamp.y - 5, 10, cream, Align::right);
-        drawToggle(layout.propwashLamp, propwash, 0.5f);
-        drawEngraved("PROPWASH", layout.propwashLamp.x - 14, layout.propwashLamp.y - 5, 10, cream, Align::right);
     }
 
     // A toggle and its engraved label to the right, clicked as one switch.
@@ -953,7 +860,6 @@ void GUI::setEditorOpen(bool open) {
 
 void GUI::cancelInteraction() {
     draggedLever = draggedDialog = activeDialog = activeControl = -1;
-    draggingVolume = false;
     schematicDragged.reset();
     schematicRenamed.reset();
     SetExitKey(KEY_ESCAPE);
@@ -968,21 +874,13 @@ namespace {
     constexpr float dialogSliderLeft = 122;            // from the dialog's left edge
     constexpr float dialogValueWidth = 86;             // right of the slider slot
 
-    constexpr std::array<const char*, 7> dialogTitles{"CAMERA", "SMOKE RAKE", "ENGINEER", "FLOW OBSTACLE",
-                                                      "ELECTRICAL SYSTEM", "ENGINE EDITOR", "ENGINE PLOTS"};
-    constexpr std::array<const char*, 7> dialogCaptions{"CAMERA", "SMOKE", "AVATAR", "OBSTACLE", "ELECTRIC", "",
-                                                        "PLOTS"};
+    constexpr std::array<const char*, 6> dialogTitles{"CAMERA", "SMOKE RAKE", "ENGINEER", "FLOW OBSTACLE",
+                                                      "ENGINE AUDIO", "ENGINE EDITOR"};
+    constexpr std::array<const char*, 5> dialogCaptions{"CAMERA", "SMOKE", "AVATAR", "OBSTACLE", "AUDIO"};
 
-    // The plots window has no controls: its body is a stack of small CRT screens.
-    constexpr std::size_t plotsDialog = 6;
-    constexpr float plotsDialogWidth = 560;
-    constexpr float plotScreenHeight = 86;
+    constexpr std::size_t plotsButton = 7;
     constexpr float plotScreenGap = 6;
     constexpr int plotScreenCount = 6;
-
-    float dialogWidthOf(std::size_t dialog) {
-        return dialog == plotsDialog ? plotsDialogWidth : dialogWidth;
-    }
 
     struct DialogControl {
         // A readout only shows its text: amber when its value is not 0, dim below 0.
@@ -1081,8 +979,23 @@ namespace {
         return {32 + columnWidth * float(cell % breakerColumns), breakerTop + breakerRowHeight * float(cell / breakerColumns),
                 columnWidth - 12, breakerRowHeight - 10};
     }
+#ifdef ENGINE_VULKAN_VIEW
+    constexpr float supplyHeight = 144;
+    using Supply = EngineControlInput::SupplyControl;
+    constexpr std::array supplyControls{Supply::lamp, Supply::tap, Supply::diode, Supply::regulator};
+    constexpr std::array supplyLabels{"CEILING LAMP", "TRANSFORMER TAP", "DIODE DROP", "REGULATOR"};
+    Rectangle supplyTile(std::size_t index) {
+        const float pitch = (GetScreenWidth() - 64.f) / supplyControls.size();
+        return {32 + pitch * float(index), GetScreenHeight() - supplyHeight + 8, pitch - 12, 72};
+    }
+    Rectangle supplyArrow(Rectangle tile, bool increase) {
+        return {tile.x + (increase ? tile.width - 42 : 8), tile.y + 30, 34, 32};
+    }
+#else
+    constexpr float supplyHeight = 0;
+#endif
     std::size_t breakerVisibleRows(float height) {
-        return std::size_t(std::max(1.0f, std::floor((height - breakerTop - 30) / breakerRowHeight)));
+        return std::size_t(std::max(1.0f, std::floor((height - supplyHeight - breakerTop - 30) / breakerRowHeight)));
     }
 
     // The labels point into the reading, which must outlive the controls.
@@ -1115,16 +1028,30 @@ namespace {
 
     std::vector<DialogControl> dialogControls(std::size_t dialog, const Settings& settings,
                                               const view_settings::Ranges& ranges, const std::string& avatarName,
-                                              const std::optional<ElectricsReading>& electrics,
+                                              const AudioReading& audio,
                                               const std::optional<EditorReading>& editor) {
-        if (dialog == 4) {
-            return electricsControls(electrics);
+        if (dialog == audioDialog) {
+            std::vector<DialogControl> controls;
+            const auto toggle = [&](const char* label, bool on, bool EngineControlInput::*member) {
+                controls.push_back({DialogKind::toggle, label, on ? "ON" : "OFF", on ? 1.f : 0.f, 0, 1,
+                    [member](Settings&, EngineControlInput& input, float) { input.*member = true; }});
+            };
+            controls.push_back({DialogKind::slider, "VOLUME", format("%.0f %%", audio.volume * 100), audio.volume, 0, 1,
+                [](Settings&, EngineControlInput& input, float value) { input.volumePosition = value; }});
+            toggle("MUTE", audio.muted, &EngineControlInput::toggleMute);
+            toggle("TIP VORTEX", audio.tipVortexSound, &EngineControlInput::toggleTipVortexSound);
+            toggle("PROPWASH", audio.propwashSound, &EngineControlInput::togglePropwashSound);
+            controls.push_back({DialogKind::cycle, "BUFFER", format("%.0f MS", audio.buffer_ms), 0, 0, 1,
+                [](Settings&, EngineControlInput& input, float step) { input.audioBufferChange = int(step); }});
+            controls.push_back({DialogKind::cycle, "SAMPLE RATE",
+                format(audio.sampleRateReduced ? "AUTO %.3g KHZ" : "%.3g KHZ", audio.sampleRate_kHz),
+                0, 0, 1, [](Settings&, EngineControlInput& input, float step) { input.audioSampleRateChange = int(step); }});
+            if (!audio.available)
+                controls.push_back({DialogKind::readout, "", "PLAYBACK UNAVAILABLE", -1, 0, 1, {}});
+            return controls;
         }
-        if (dialog == 5) {
+        if (dialog == editorDialog) {
             return editorControls(editor);
-        }
-        if (dialog == plotsDialog) {
-            return {};
         }
         std::vector<DialogControl> controls;
         const auto toggle = [&](const char* label, bool on, auto set) {
@@ -1157,7 +1084,7 @@ namespace {
                    [](Settings& s, float value) { s.camera.definition = value / 100; });
             button("", "DEFAULTS", [](Settings& s) { s.camera = {}; });
             toggle("X-RAY", settings.xray, [](Settings& s) { s.xray = !s.xray; });
-            if (settings.xray || settings.editor) {
+            if (settings.xray) {
                 using G = view_settings::XRayGroup;
                 button("", "SHOW ALL X-RAY GROUPS", [](Settings& s) { s.xrayGroups.visible.fill(true); });
                 button("", "HIDE ALL X-RAY GROUPS", [](Settings& s) { s.xrayGroups.visible.fill(false); });
@@ -1242,12 +1169,7 @@ namespace {
         return controls;
     }
 
-    Rectangle dialogArea(std::size_t dialog, float x, float y, std::size_t controlCount) {
-        if (dialog == plotsDialog) {
-            return {x, y, plotsDialogWidth,
-                    dialogTitleHeight + 6 + plotScreenCount * plotScreenHeight + (plotScreenCount - 1) * plotScreenGap
-                        + 10};
-        }
+    Rectangle dialogArea(std::size_t, float x, float y, std::size_t controlCount) {
         return {x, y, dialogWidth, dialogTitleHeight + 6 + float(controlCount) * dialogRowHeight + 10};
     }
 
@@ -1422,17 +1344,49 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSyste
         input.avatarChange = fine ? -1 : 1;
     }
 
-    // The floating dialogs sit above the panel: when they take the mouse the panel sees it nowhere, not pressed.
+    // The active console page owns pointer input before the instrument controls.
     const Layout layout = computeLayout(magnetoCount, hasCoolingSystem);
     const auto pointer = GetMousePosition();
-    if (console && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) &&
-            CheckCollisionPointRec(pointer, layout.dialogButtons[electricDialog])) {
-        breakerPanel = !breakerPanel;
-        breakerFirstRow = 0;
+#ifndef ENGINE_VULKAN_VIEW
+    console = true;
+#endif
+    const bool clicked = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+    const auto pageButton = [&](std::size_t index) {
+        if (!CheckCollisionPointRec(pointer, layout.dialogButtons[index])) return false;
+        SetMouseCursor(MOUSE_CURSOR_POINTING_HAND);
+        return clicked;
+    };
+    if (console && consolePage != ConsolePage::instruments && pageButton(electricButton)) {
+        consolePage = ConsolePage::instruments;
         cancelInteraction();
         return input;
     }
-    if (console && breakerPanel) {
+    if (console && consolePage == ConsolePage::plots) return input;
+    if (console && consolePage == ConsolePage::instruments) {
+        const bool electric = pageButton(electricButton);
+        if (electric || pageButton(plotsButton)) {
+            consolePage = electric ? ConsolePage::electric : ConsolePage::plots;
+            breakerFirstRow = 0;
+            cancelInteraction();
+            return input;
+        }
+    }
+    if (console && consolePage == ConsolePage::electric) {
+#ifdef ENGINE_VULKAN_VIEW
+        for (std::size_t i = 0; i < supplyControls.size(); ++i) {
+            const auto tile = supplyTile(i);
+            if (!CheckCollisionPointRec(pointer, tile)) continue;
+            const bool down = CheckCollisionPointRec(pointer, supplyArrow(tile, false));
+            if (i == 0 || down || CheckCollisionPointRec(pointer, supplyArrow(tile, true))) {
+                SetMouseCursor(MOUSE_CURSOR_POINTING_HAND);
+                if (clicked) {
+                    input.supplyControl = supplyControls[i];
+                    input.decreaseSupply = down;
+                }
+            }
+            return input;
+        }
+#endif
         const auto controls = breakerControls(shownElectrics);
         const auto rows = breakerVisibleRows(float(GetScreenHeight()));
         const auto totalRows = (controls.size() + breakerColumns - 1) / breakerColumns;
@@ -1463,12 +1417,10 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSyste
     }
     const bool dialogsTookMouse = readDialogInput(input, desk);
     bool overDialogButton = false;
+#ifndef ENGINE_VULKAN_VIEW
     if (!dialogsTookMouse) {
-        for (std::size_t dialog = 0; dialog < dialogCount; ++dialog) {
-#ifdef ENGINE_VULKAN_VIEW
-            if (isWorkshopDialog(dialog) || dialog == electricDialog) continue;
-#endif
-            if (dialog != editorDialog && dialogAvailable(dialog)
+        for (std::size_t dialog = 0; dialog < dialogCaptions.size(); ++dialog) {
+            if (dialogAvailable(dialog)
                 && CheckCollisionPointRec(GetMousePosition(), layout.dialogButtons[dialog])) {
                 overDialogButton = true;
                 if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
@@ -1482,13 +1434,13 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSyste
             }
         }
     }
-    if (desk && shownSettings && shownSettings->editor) {
+#endif
+    if (desk && shownEditor.has_value()) {
         if (!dialogsTookMouse && !overDialogButton) {
             readSchematicInput(input);
         }
         draggedLever = -1;
         if (dialogsTookMouse || overDialogButton || !CheckCollisionPointRec(GetMousePosition(), layout.header)) {
-            draggingVolume = false;
             return input;
         }
     }
@@ -1496,10 +1448,6 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSyste
     const bool mouseDown = !dialogsTookMouse && IsMouseButtonDown(MOUSE_BUTTON_LEFT);
     const bool mousePressed = !dialogsTookMouse && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
     const float wheel = dialogsTookMouse ? 0.0f : GetMouseWheelMove();
-    const Rectangle muteArea{layout.muteLamp.x - 11, layout.muteLamp.y - 12, 22, 24};
-    const Rectangle& volumeTrack = layout.volumeTrack;
-    const Rectangle volumeHit{volumeTrack.x - 5, volumeTrack.y - 9, volumeTrack.width + 10, 22};
-    const bool overVolume = CheckCollisionPointRec(mouse, volumeHit);
     const bool overStarter = CheckCollisionPointRec(mouse, starterSwitchHitArea(layout.starterButton));
     const bool overSlowCrank = CheckCollisionPointRec(mouse, labelledLampHitArea(layout.slowCrankLamp));
     const bool overSupercharger =
@@ -1507,22 +1455,14 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSyste
     const bool overSuperchargerGear =
         superchargerShown && CheckCollisionPointRec(mouse, labelledLampHitArea(layout.superchargerGearLamp));
     bool hovering = overStarter || overSlowCrank || overSupercharger || overSuperchargerGear
-                    || overVolume || CheckCollisionPointRec(mouse, muteArea)
                     || CheckCollisionPointRec(mouse, layout.gearUpButton)
                     || CheckCollisionPointRec(mouse, layout.gearDownButton)
-                    || CheckCollisionPointRec(mouse, soundLampHitArea(layout.tipVortexLamp))
-                    || CheckCollisionPointRec(mouse, soundLampHitArea(layout.propwashLamp))
                     || CheckCollisionPointRec(mouse, layout.previousEngineButton)
-                    || CheckCollisionPointRec(mouse, layout.nextEngineButton)
-                    || CheckCollisionPointRec(mouse, layout.audioBufferUpButton)
-                    || CheckCollisionPointRec(mouse, layout.audioBufferDownButton)
-                    || CheckCollisionPointRec(mouse, layout.audioRateUpButton)
-                    || CheckCollisionPointRec(mouse, layout.audioRateDownButton);
+                    || CheckCollisionPointRec(mouse, layout.nextEngineButton);
     hovering = hovering || overDialogButton
                || (pitchShown && (CheckCollisionPointRec(mouse, layout.pitchCoarseButton)
                                   || CheckCollisionPointRec(mouse, layout.pitchFineButton)));
     if (mousePressed) {
-        draggingVolume = overVolume;
         if (CheckCollisionPointRec(mouse, layout.previousEngineButton)) {
             input.engineChange = -1;
         } else if (CheckCollisionPointRec(mouse, layout.nextEngineButton)) {
@@ -1538,35 +1478,14 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSyste
                 input.toggledMagnetos.push_back(magneto);
             }
         }
-        input.toggleMute = input.toggleMute != CheckCollisionPointRec(mouse, muteArea);
         input.toggleSlowCrank = input.toggleSlowCrank != overSlowCrank;
         input.toggleSupercharger = input.toggleSupercharger != overSupercharger;
         input.toggleSuperchargerGear = input.toggleSuperchargerGear != overSuperchargerGear;
-        input.toggleTipVortexSound = input.toggleTipVortexSound
-                                     != CheckCollisionPointRec(mouse, soundLampHitArea(layout.tipVortexLamp));
-        input.togglePropwashSound = input.togglePropwashSound
-                                    != CheckCollisionPointRec(mouse, soundLampHitArea(layout.propwashLamp));
         if (CheckCollisionPointRec(mouse, layout.gearUpButton)) {
             input.gearRatioChange += gearRatioStep;
         } else if (CheckCollisionPointRec(mouse, layout.gearDownButton)) {
             input.gearRatioChange -= gearRatioStep;
         }
-        if (CheckCollisionPointRec(mouse, layout.audioBufferUpButton)) {
-            input.audioBufferChange += 1;
-        } else if (CheckCollisionPointRec(mouse, layout.audioBufferDownButton)) {
-            input.audioBufferChange -= 1;
-        }
-        if (CheckCollisionPointRec(mouse, layout.audioRateUpButton)) {
-            input.audioSampleRateChange += 1;
-        } else if (CheckCollisionPointRec(mouse, layout.audioRateDownButton)) {
-            input.audioSampleRateChange -= 1;
-        }
-    }
-    if (CheckCollisionPointRec(mouse, layout.audioBufferPlate)) {
-        input.audioBufferChange += int(std::round(wheel));
-    }
-    if (CheckCollisionPointRec(mouse, layout.audioRatePlate)) {
-        input.audioSampleRateChange += int(std::round(wheel));
     }
     if (pitchShown) {
         if (mouseDown && CheckCollisionPointRec(mouse, layout.pitchCoarseButton)) {
@@ -1583,16 +1502,12 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSyste
     }
     if (!mouseDown) {
         draggedLever = -1;
-        draggingVolume = false;
     }
     if (draggedLever >= 0) {
         const Rectangle& slot = layout.leverSlots[std::size_t(draggedLever)];
         const float position = std::clamp(1 - (mouse.y - slot.y) / slot.height, 0.0f, 1.0f);
         (draggedLever == 0 ? input.throttlePosition : draggedLever == 1 ? input.mixturePosition
                                                                        : input.radiatorPosition) = position;
-    }
-    if (draggingVolume) {
-        input.volumePosition = std::clamp((mouse.x - volumeTrack.x) / volumeTrack.width, 0.0f, 1.0f);
     }
     if (input.starterSwitch == 0 && mouseDown && overStarter) {
         input.starterSwitch = mouse.y < layout.starterButton.y ? 1 : -1;   // the upper / lower half of the switch
@@ -1606,15 +1521,16 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSyste
         hovering = hovering || CheckCollisionPointRec(mouse, magnetoHitArea(layout, magneto));
     }
     hovering = hovering || (dialogsTookMouse && (activeControl >= 0 || draggedDialog >= 0));
-    SetMouseCursor(hovering || draggedLever >= 0 || draggingVolume ? MOUSE_CURSOR_POINTING_HAND : MOUSE_CURSOR_DEFAULT);
+    SetMouseCursor(hovering || draggedLever >= 0 ? MOUSE_CURSOR_POINTING_HAND : MOUSE_CURSOR_DEFAULT);
     return input;
 }
 
 void GUI::update(const EngineDashboardData& data, float seconds) {
     shownSettings = data.viewSettings;
-    setEditorOpen(shownSettings && shownSettings->editor);
+    setEditorOpen(data.editor.has_value());
     shownRanges = data.viewRanges;
     shownAvatarName = data.avatarName;
+    shownAudio = data.audio;
     shownElectrics = data.electrics;
     shownEditor = data.editor;
     pitchShown = data.propellerPitch.has_value();
@@ -1628,6 +1544,12 @@ void GUI::update(const EngineDashboardData& data, float seconds) {
         history.push_back({data.simulatedTime_s, data.crankshaftRPM, data.propellerRPM, data.manifoldPressure_kPa,
                            data.power_kW, data.fuelFlow_kg_h, data.exhaustTemperature_K,
                            data.cylinderHeadTemperature_K, data.oilTemperature_K, data.coolantTemperature_K});
+        if (data.engineBlockPose) {
+            const auto& [x, y, z] = data.engineBlockPose->position_m;
+            history.back().x_mm = 1000 * x;
+            history.back().y_mm = 1000 * y;
+            history.back().z_mm = 1000 * z;
+        }
     }
     while (!history.empty() && history.front().time_s < data.simulatedTime_s - historyWindow_s) {
         history.pop_front();
@@ -1664,11 +1586,18 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
     ClearBackground(panelColor);
     drawTiled(crackleTexture, {0, 0, width, height}, 0.08f);
     drawTiled(grainTexture, {0, 0, width, height}, 0.03f);
+    const bool console = true;
 #else
-    if (!desk && breakerPanel) {
-        drawBreakerPanel(data);
+    const bool console = !desk;
+#endif
+    if (console && consolePage != ConsolePage::instruments) {
+        drawConsolePage(data);
+#ifndef ENGINE_VULKAN_VIEW
+        EndDrawing();
+#endif
         return;
     }
+#ifdef ENGINE_VULKAN_VIEW
     ClearBackground(desk ? blueprintPaper : panelColor);
     if (desk) {
         for (int x = 0; x < int(width); x += 24) DrawLine(x, 0, x, int(height), Fade(blueprintInk, x % 120 ? 0.20f : 0.40f));
@@ -1677,7 +1606,6 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
         drawText("DRAWING 01 / POWERPLANT & SYSTEMS", width - 20, height - 25, 14, blueprintInk, Align::right);
         if (!data.schematicScene) {
             drawText("DESIGN OFFICE", width / 2, height / 2 - 24, 44, blueprintInk, Align::center);
-            drawText("ENABLE EDITOR TO OPEN THE ENGINE BLUEPRINT", width / 2, height / 2 + 28, 18, blueprintInk, Align::center);
             return;
         }
     }
@@ -1689,7 +1617,7 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
         DrawRectangleRec({plate.x + 2, plate.y + 2, plate.width - 4, plate.height - 4}, {18, 18, 16, 255});
         drawEngraved(label, plate.x + 10, plate.y + plate.height / 2 - 5, 10, dimCream);
     };
-    // Header: engine selector, status, drum counter and audio controls
+    // Header: engine selector, status, drum counter and console pages
     {
         const Rectangle& header = layout.header;
         drawPlate(header);
@@ -1707,44 +1635,21 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
         drawScrew({nameplate.x + nameplate.width - 8, nameplate.y + nameplate.height / 2}, 3);
         drawSideArrowButton(layout.previousEngineButton, false, isPressedOver(layout.previousEngineButton));
         drawSideArrowButton(layout.nextEngineButton, true, isPressedOver(layout.nextEngineButton));
+        if (console) {
+            const auto electric = layout.dialogButtons[electricButton];
+            drawDialogButton(electric, "ELECTRIC", false, isPressedOver(electric));
+            const auto plots = layout.dialogButtons[plotsButton];
+            drawDialogButton(plots, "PLOTS", false, isPressedOver(plots));
+        }
         float messageLeft = nameplate.x + nameplate.width + 20;
-        const float rowMiddle = layout.audioBufferPlate.y + layout.audioBufferPlate.height / 2;
-        for (std::size_t dialog = 0; dialog < dialogCount; ++dialog) {
-#ifdef ENGINE_VULKAN_VIEW
-            if (isWorkshopDialog(dialog) || (desk && dialog == electricDialog)) continue;
-#endif
-            if (dialog != editorDialog && dialogAvailable(dialog)) {
+#ifndef ENGINE_VULKAN_VIEW
+        for (std::size_t dialog = 0; dialog < dialogCaptions.size(); ++dialog) {
+            if (dialogAvailable(dialog)) {
                 drawDialogButton(layout.dialogButtons[dialog], dialogCaptions[dialog], dialogs[dialog].open,
                                  isPressedOver(layout.dialogButtons[dialog]));
             }
         }
-        {
-            const Rectangle& plate = layout.audioBufferPlate;
-            drawInsetPlate(plate, "BUFFER");
-            const char* bufferText = !data.audioAvailable ? "N/A" : format("%.0f MS", data.audioBuffer_ms);
-            drawText(bufferText, layout.audioBufferUpButton.x - 8, rowMiddle - 5, 10, cream, Align::right);
-            drawArrowButton(layout.audioBufferUpButton, true, isPressedOver(layout.audioBufferUpButton));
-            drawArrowButton(layout.audioBufferDownButton, false, isPressedOver(layout.audioBufferDownButton));
-        }
-        {
-            const Rectangle& plate = layout.audioRatePlate;
-            drawInsetPlate(plate, "RATE");
-            // Amber while the rate is lowered automatically below the chosen one
-            drawText(format(data.audioSampleRateReduced ? "AUTO %.3g KHZ" : "%.3g KHZ", data.audioSampleRate_kHz),
-                     layout.audioRateUpButton.x - 8, rowMiddle - 5, 10,
-                     data.audioSampleRateReduced ? lampAmber : cream, Align::right);
-            drawArrowButton(layout.audioRateUpButton, true, isPressedOver(layout.audioRateUpButton));
-            drawArrowButton(layout.audioRateDownButton, false, isPressedOver(layout.audioRateDownButton));
-        }
-        drawInsetPlate(layout.volumePlate, "VOL");
-        const Rectangle& track = layout.volumeTrack;
-        DrawRectangleRec(track, engraving);
-        const float knobX = track.x + track.width * std::clamp(data.volume, 0.0f, 1.0f);
-        DrawRectangleRec({knobX - 3, rowMiddle - 7, 6, 14}, brass);
-        drawText(!data.audioAvailable ? "N/A" : format("%.0f%%", data.volume * 100),
-                 layout.muteLamp.x - 12, rowMiddle - 5, 10, cream, Align::right);
-        drawToggle(layout.muteLamp, data.muted || !data.audioAvailable, 0.55f);
-
+#endif
         const float counterLeft = drawCounter(header.x + header.width - 20, nameplate.y + nameplate.height / 2,
                                               data.simulatedTime_s);
         const char* message = data.status.c_str();
@@ -1759,7 +1664,7 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
         }
     }
 
-    if (desk && data.schematicScene && data.viewSettings && data.viewSettings->editor) {
+    if (desk && data.schematicScene && data.viewSettings) {
         drawSchematic(data, layout.header.y + layout.header.height + 8);
         if (active) drawDialogs(data, desk);
 #ifndef ENGINE_VULKAN_VIEW
@@ -1827,7 +1732,6 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
                        data.crankshaftRPM, data.propellerRPM, needles[0], needles[1]);
         drawGearSelector(layout, data.gearRatio);
         drawFuelGauge(layout, data.fuelReserve_kg, data.fuelCapacity_kg);
-        drawPropellerSoundSwitches(layout, data.tipVortexSound, data.propwashSound);
         drawLamp(layout.overspeedLamp, lampRadius, lampRed, data.overspeed);
         drawEngraved("OVERSPEED", layout.overspeedLamp.x + 14, layout.overspeedLamp.y - 5, 10, cream);
     }
@@ -2042,8 +1946,14 @@ namespace {
 
     Rectangle schematicViewport(float top) {
         const float y = toolboxButton(top, 0).y + 45;
-        return {schematicLeft, y, GetScreenWidth() - 3 * schematicLeft - dialogWidth,
+        return {schematicLeft, y, GetScreenWidth() - 2 * schematicLeft,
                 std::max(1.0f, GetScreenHeight() - y - 14)};
+    }
+
+    // The properties plate overlays the drawing. Leave enough pan range to
+    // bring even the rightmost card clear of the plate.
+    float schematicPanWidth(Rectangle viewport) {
+        return std::max(1.0f, viewport.width - dialogWidth - schematicLeft);
     }
 
     Rectangle schematicCard(std::array<int, 2> cell, Rectangle viewport, float scrollX, float scrollY) {
@@ -2281,7 +2191,7 @@ void GUI::readSchematicInput(EngineControlInput& input) {
     const bool sideways = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
     const auto drag = IsMouseButtonDown(MOUSE_BUTTON_MIDDLE) ? GetMouseDelta() : Vector2{};
     schematicScrollX = std::clamp(schematicScrollX - drag.x - (sideways ? 70 * wheel : 0), 0.0f,
-                                  std::max(0.0f, schematicPlacement.width - viewport.width));
+                                  std::max(0.0f, schematicPlacement.width - schematicPanWidth(viewport)));
     schematicScrollY = std::clamp(schematicScrollY - drag.y - (!sideways ? 70 * wheel : 0), 0.0f,
                                   std::max(0.0f, schematicPlacement.height - viewport.height));
     for (std::size_t i = schematicPlacement.cards.size(); i-- > 0;) {
@@ -2424,8 +2334,8 @@ void GUI::drawSchematic(const EngineDashboardData& data, float top) {
                 if (y < schematicScrollY || y + cardHeight > schematicScrollY + viewport.height) {
                     schematicScrollY = y - (viewport.height - cardHeight) * 0.5f;
                 }
-                if (x < schematicScrollX || x + cardWidth > schematicScrollX + viewport.width) {
-                    schematicScrollX = x - (viewport.width - cardWidth) * 0.5f;
+                if (x < schematicScrollX || x + cardWidth > schematicScrollX + schematicPanWidth(viewport)) {
+                    schematicScrollX = x - (schematicPanWidth(viewport) - cardWidth) * 0.5f;
                 }
                 break;
             }
@@ -2433,7 +2343,7 @@ void GUI::drawSchematic(const EngineDashboardData& data, float top) {
     }
     schematicShownSelection = data.editorSelection;
     const float maxScroll = std::max(0.0f, schematicPlacement.height - viewport.height);
-    const float maxSide = std::max(0.0f, schematicPlacement.width - viewport.width);
+    const float maxSide = std::max(0.0f, schematicPlacement.width - schematicPanWidth(viewport));
     schematicScrollY = std::clamp(schematicScrollY, 0.0f, maxScroll);
     schematicScrollX = std::clamp(schematicScrollX, 0.0f, maxSide);
     const auto& cards = schematicPlacement.cards;
@@ -2545,7 +2455,7 @@ void GUI::drawSchematic(const EngineDashboardData& data, float top) {
                           3, thumb}, brassDark);
     }
     if (maxSide > 0) {
-        const float thumb = std::max(10.0f, viewport.width * viewport.width / schematicPlacement.width);
+        const float thumb = std::max(10.0f, viewport.width * schematicPanWidth(viewport) / schematicPlacement.width);
         DrawRectangleRec({viewport.x + (viewport.width - thumb) * schematicScrollX / maxSide,
                           viewport.y + viewport.height - 4, thumb, 3}, brassDark);
     }
@@ -2570,25 +2480,25 @@ void GUI::drawPlots(float x, float y, float width, float height, const EngineDas
     };
     const double now_s = data.simulatedTime_s;
     {
-        const auto crank = series(&HistoryPoint::crankshaftRPM, phosphor, "ENGINE");
-        const auto prop = series(&HistoryPoint::propellerRPM, amberPhosphor, "PROP");
+        const auto crank = series(&HistoryPoint::crankshaftRPM, blueInk, "ENGINE");
+        const auto prop = series(&HistoryPoint::propellerRPM, redInk, "PROP");
         drawChart(nextArea(), "SPEED RPM", now_s, 0, data.ranges.tachometerMaximum_rpm * 0.8f, {&crank, &prop});
     }
     {
-        const auto pressure = series(&HistoryPoint::manifoldPressure_kPa, phosphor, "MANIFOLD");
+        const auto pressure = series(&HistoryPoint::manifoldPressure_kPa, blueInk, "MANIFOLD");
         drawChart(nextArea(), "PRESSURE KPA", now_s, 0, 120, {&pressure});
     }
     {
-        const auto power = series(&HistoryPoint::power_kW, phosphor, "POWER KW");
-        const auto fuel = series(&HistoryPoint::fuelFlow_kg_h, amberPhosphor, "FUEL KG/H");
+        const auto power = series(&HistoryPoint::power_kW, blueInk, "POWER KW");
+        const auto fuel = series(&HistoryPoint::fuelFlow_kg_h, redInk, "FUEL KG/H");
         drawChart(nextArea(), "OUTPUT", now_s, 0,
                   std::max(data.ranges.powerMaximum_kW, data.ranges.fuelFlowMaximum_kg_h) / 2, {&power, &fuel});
     }
     {
-        const auto exhaust = series(&HistoryPoint::exhaustTemperature_K, phosphor, "EXHAUST GAS");
-        const auto head = series(&HistoryPoint::cylinderHeadTemperature_K, amberPhosphor, "CYL. HEAD");
-        const auto oil = series(&HistoryPoint::oilTemperature_K, cream, "OIL");
-        const auto coolant = series(&HistoryPoint::coolantTemperature_K, coolantPhosphor, "COOLANT");
+        const auto exhaust = series(&HistoryPoint::exhaustTemperature_K, blueInk, "EXHAUST");
+        const auto head = series(&HistoryPoint::cylinderHeadTemperature_K, redInk, "CYL. HEAD");
+        const auto oil = series(&HistoryPoint::oilTemperature_K, greenInk, "OIL");
+        const auto coolant = series(&HistoryPoint::coolantTemperature_K, violetInk, "COOLANT");
         std::vector<const Series*> temperatures{&exhaust, &head};
         if (data.hasLubricationSystem) {
             temperatures.push_back(&oil);
@@ -2598,27 +2508,53 @@ void GUI::drawPlots(float x, float y, float width, float height, const EngineDas
         }
         drawChart(nextArea(), "TEMPERATURE K", now_s, 200, 1000, temperatures);
     }
-    drawOscilloscope(nextArea(), data.exhaustPressureWave_kPa, data.exhaustPressureSamplePeriod_s);
+    drawExhaustStrip(nextArea(), data);
     if (data.engineBlockPose) {
-        drawEngineBlock(nextArea(), data.engineBlockPose);
+        const auto dx = series(&HistoryPoint::x_mm, blueInk, "X");
+        const auto dy = series(&HistoryPoint::y_mm, redInk, "Y");
+        const auto dz = series(&HistoryPoint::z_mm, greenInk, "Z");
+        float limit = .1f;
+        for (auto channel : {&dx, &dy, &dz}) {
+            for (auto point : channel->values) limit = std::max(limit, std::abs(point.y));
+        }
+        limit = niceCeiling(limit);
+        auto area = nextArea();
+        drawEngineBlock({area.x, area.y, 192, area.height}, data.engineBlockPose);
+        area.x += 194;
+        area.width -= 194;
+        drawChart(area, "DISPLACEMENT MM", now_s, -limit, limit, {&dx, &dy, &dz});
     }
 }
 
 bool GUI::dialogAvailable(std::size_t dialog) const {
-    // The 3D view's dialogs need its settings; the plots window is always there.
-    return dialog == plotsDialog || shownSettings.has_value();
+    return dialog == audioDialog || shownSettings.has_value();
 }
 
-void GUI::drawBreakerPanel(const EngineDashboardData& data) {
+void GUI::drawConsolePage(const EngineDashboardData& data) {
     const float width = float(GetScreenWidth()), height = float(GetScreenHeight());
     ClearBackground(panelColor);
     drawPlate({10, 10, width - 20, height - 20});
     const auto layout = computeLayout(data.magnetosEnabled.size(), data.hasCoolingSystem);
-    const auto back = layout.dialogButtons[electricDialog];
+    const auto back = layout.dialogButtons[electricButton];
     drawDialogButton(back, "RETURN", true, IsMouseButtonDown(MOUSE_BUTTON_LEFT) &&
                                           CheckCollisionPointRec(GetMousePosition(), back));
+    if (consolePage == ConsolePage::plots) {
+        drawText("ENGINE RECORDER", width / 2, 42, 28, cream, Align::center);
+        drawLamp({width - 277, 56}, 7, data.paused ? lampAmber : lampRed, true);
+        drawText(data.paused ? "HOLD" : "REC", width - 260, 49, 14, cream);
+        drawCounter(width - 42, 56, data.simulatedTime_s);
+        drawPlots(32, 90, width - 64, height - 122, data);
+        return;
+    }
     drawText("ELECTRICAL SWITCHBOARD", width / 2, 74, 29, cream, Align::center);
     drawText("CIRCUIT BREAKERS / LOADS AND SUPPLY", width / 2, 113, 15, dimCream, Align::center);
+    const float gridWatts = data.electrics ? data.electrics->gridPower_W : 0.f;
+    const float range = gridWatts <= 1000 ? 1.f : gridWatts <= 5000 ? 5.f : gridWatts <= 20000 ? 20.f : 50.f;
+    drawGauge({width - 126, 68}, 45, "GRID POWER", range == 1 ? "W" : "KW",
+              {.minimum = 0, .maximum = range == 1 ? 1000.f : range,
+               .majorStep = range == 1 ? 250.f : range / 5, .minorDivisions = 5},
+              range == 1 ? gridWatts : gridWatts / 1000,
+              range == 1 ? format("%.0f", gridWatts) : format("%.2f", gridWatts / 1000));
     const auto controls = breakerControls(data.electrics);
     const auto rows = breakerVisibleRows(height);
     const auto totalRows = (controls.size() + breakerColumns - 1) / breakerColumns;
@@ -2636,7 +2572,34 @@ void GUI::drawBreakerPanel(const EngineDashboardData& data) {
         drawTextFitted10(item.text, tile.x + (toggle ? 55 : 15), tile.y + 38, tile.width - 70,
                          item.value < 0 ? dimCream : !toggle && item.value > 0 ? lampAmber : cream, Align::left);
     }
-    if (totalRows > rows) drawText("SCROLL FOR MORE CIRCUITS", width / 2, height - 27, 12, dimCream, Align::center);
+    if (totalRows > rows)
+        drawText("SCROLL FOR MORE CIRCUITS", width / 2, height - supplyHeight - 27, 12, dimCream, Align::center);
+#ifdef ENGINE_VULKAN_VIEW
+    const auto& power = data.workshopPower;
+    const std::array<std::string, supplyControls.size()> values{power.lamp ? "ON" : "OFF",
+        format("%.1f %%", power.tap * 100), format("%.2f V", power.diode), format("%.0f %%", power.trim * 100)};
+    for (std::size_t i = 0; i < supplyControls.size(); ++i) {
+        const auto tile = supplyTile(i);
+        DrawRectangleRec(tile, {28, 29, 27, 255});
+        DrawRectangleLinesEx(tile, 1, brassDark);
+        drawEngraved(supplyLabels[i], tile.x + 12, tile.y + 10, 12, cream);
+        if (i == 0) {
+            drawToggle({tile.x + 30, tile.y + 46}, power.lamp, .8f);
+        } else {
+            for (bool increase : {false, true}) {
+                const auto arrow = supplyArrow(tile, increase);
+                drawSideArrowButton(arrow, increase, isPressedOver(arrow));
+            }
+        }
+        drawText(values[i].c_str(), tile.x + tile.width / 2, tile.y + 38, 16, lampAmber, Align::center);
+    }
+    if (data.electrics) {
+        const auto& e = *data.electrics;
+        drawText(format("GRID %.2f A    SECONDARY %.2f A    BRIDGE %.1f V    REG %.1f V    CART %.1f V    RADIO %.1f W",
+                        e.mains_A, e.winding_A, e.bridge_V, e.target_V, e.cart_V, e.radio_W),
+                 width / 2, height - 49, 14, cream, Align::center);
+    }
+#endif
 }
 
 #ifdef ENGINE_VULKAN_VIEW
@@ -2644,7 +2607,7 @@ void GUI::toggleWorkshopMenu(WorkshopMenu menu) {
     cancelInteraction();
     auto& state = dialogs[std::size_t(menu)];
     const bool opening = !state.open;
-    for (std::size_t i = 0; i < electricDialog; ++i) {
+    for (std::size_t i = 0; i < editorDialog; ++i) {
         dialogs[i].open = false;
         std::erase(dialogOrder, Dialog(i));
     }
@@ -2680,16 +2643,16 @@ bool GUI::readDialogInput(EngineControlInput& input, bool desk, bool workshop) {
         if (!inLayer(dialog)) continue;
         if (!desk && dialog == std::size_t(Dialog::editor)) continue;
         auto& state = dialogs[dialog];
-        const float stateWidth = dialogWidthOf(dialog);
+        const float stateWidth = dialogWidth;
         if (state.open && !state.placed) {
             // Cascaded along the right side, below the header
             state.x = width - stateWidth - 30 - 30 * float(dialog);
             state.y = margin + headerHeight + margin + 20 + 30 * float(dialog % 6);
             state.placed = true;
         }
-        if (dialog == std::size_t(Dialog::editor) && state.open && shownSettings && shownSettings->editor) {
+        if (dialog == std::size_t(Dialog::editor) && state.open && shownEditor.has_value()) {
             const auto graph = schematicViewport(schematicTop);
-            state.x = graph.x + graph.width + schematicLeft;
+            state.x = graph.x + graph.width - dialogWidth;
             state.y = graph.y;
         }
         state.x = std::clamp(state.x, 0.0f, std::max(0.0f, width - stateWidth));
@@ -2711,14 +2674,14 @@ bool GUI::readDialogInput(EngineControlInput& input, bool desk, bool workshop) {
     if (draggedDialog >= 0 && inLayer(std::size_t(draggedDialog))) {
         auto& state = dialogs[std::size_t(draggedDialog)];
         state.x = std::clamp(mouse.x - dragOffsetX, 0.0f,
-                             std::max(0.0f, width - dialogWidthOf(std::size_t(draggedDialog))));
+                             std::max(0.0f, width - dialogWidth));
         state.y = std::clamp(mouse.y - dragOffsetY, 0.0f, std::max(0.0f, height - dialogTitleHeight));
         return true;
     }
     if (activeControl >= 0 && inLayer(std::size_t(activeDialog))) {
         const auto& state = dialogs[std::size_t(activeDialog)];
         const auto controls =
-            dialogControls(std::size_t(activeDialog), settings, shownRanges, shownAvatarName, shownElectrics,
+            dialogControls(std::size_t(activeDialog), settings, shownRanges, shownAvatarName, shownAudio,
                            shownEditor);
         if (state.open && std::size_t(activeControl) < controls.size()) {
             const auto& control = controls[std::size_t(activeControl)];
@@ -2738,7 +2701,7 @@ bool GUI::readDialogInput(EngineControlInput& input, bool desk, bool workshop) {
         if (!desk && dialog == std::size_t(Dialog::editor)) continue;
         const auto& state = dialogs[dialog];
         const auto controls =
-            dialogControls(dialog, settings, shownRanges, shownAvatarName, shownElectrics, shownEditor);
+            dialogControls(dialog, settings, shownRanges, shownAvatarName, shownAudio, shownEditor);
         const Rectangle area = dialogArea(dialog, state.x, state.y, controls.size());
         if (!state.open || !CheckCollisionPointRec(mouse, area)) {
             continue;
@@ -2815,7 +2778,7 @@ void GUI::drawDialogs(const EngineDashboardData& data, bool desk, bool workshop)
         }
         const bool topmost = workshop || dialog == dialogOrder.back() || isWorkshopDialog(std::size_t(dialogOrder.back()));
         const auto controls = dialogControls(index, data.viewSettings.value_or(Settings{}), data.viewRanges,
-                                             data.avatarName, data.electrics, data.editor);
+                                             data.avatarName, data.audio, data.editor);
         const Rectangle area = dialogArea(index, state.x, state.y, controls.size());
         DrawRectangleRec({area.x + 6, area.y + 8, area.width, area.height}, Fade(BLACK, 0.35f));
         drawPlate(area);
@@ -2834,12 +2797,6 @@ void GUI::drawDialogs(const EngineDashboardData& data, bool desk, bool workshop)
             DrawLineEx({middle.x - 4, middle.y - 4}, {middle.x + 4, middle.y + 4}, 2, engraving);
             DrawLineEx({middle.x - 4, middle.y + 4}, {middle.x + 4, middle.y - 4}, 2, engraving);
         }
-        if (index == plotsDialog) {
-            const float top = area.y + dialogTitleHeight + 6;
-            drawPlots(area.x + 12, top, area.width - 24, area.y + area.height - 10 - top, data);
-            continue;
-        }
-
         for (std::size_t control = 0; control < controls.size(); ++control) {
             const auto& item = controls[control];
             const Rectangle row = dialogRow(area, control);

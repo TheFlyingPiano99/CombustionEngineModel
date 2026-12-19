@@ -255,6 +255,8 @@ struct VulkanEngineView::Impl {
     };
     std::optional<FloorDrag> floorDrag;
     bool radioOn = false, tuningRadio = false;
+    WorkshopPower powerSettings;
+    bool adjustingVolume = false;
     float radioFrequency_kHz = 950;
     float radioSupply = 0;
     std::string radioMessage;
@@ -450,7 +452,7 @@ struct VulkanEngineView::Impl {
         panelCapture = false;
         dragging = clickCandidate = false;
         floorDrag.reset();
-        tuningRadio = false;
+        tuningRadio = adjustingVolume = false;
     }
 
     std::optional<std::size_t> station() const {
@@ -471,19 +473,19 @@ struct VulkanEngineView::Impl {
                  {chromeWidth / 2 - 139, chromeHeight * 0.54f + 60, 278, 40}}};
     }
 
-    enum class Toolbar { engine, console, desk, radio, editor, visibility };
+    enum class Toolbar { engine, console, desk, radio, visibility };
     static constexpr std::array workshopMenus{GUI::WorkshopMenu::camera, GUI::WorkshopMenu::smoke,
-                                              GUI::WorkshopMenu::avatar, GUI::WorkshopMenu::obstacle};
-    static constexpr std::array workshopCaptions{"CAMERA", "SMOKE", "AVATAR", "OBSTACLE"};
+                                              GUI::WorkshopMenu::avatar, GUI::WorkshopMenu::obstacle, GUI::WorkshopMenu::audio};
+    static constexpr std::array workshopCaptions{"CAMERA", "SMOKE", "AVATAR", "OBSTACLE", "AUDIO"};
 
-    std::array<Rectangle, 6> navigation() const {
-        const float x = chromeWidth - 582;
+    std::array<Rectangle, 5> navigation() const {
+        const float x = chromeWidth - 487;
         return {{{x, 18, 86, 34}, {x + 94, 18, 91, 34}, {x + 193, 18, 82, 34},
-                 {x + 283, 18, 74, 34}, {x + 365, 18, 87, 34}, {x + 460, 18, 104, 34}}};
+                 {x + 283, 18, 74, 34}, {x + 365, 18, 104, 34}}};
     }
 
     std::array<Rectangle, workshopMenus.size()> workshopMenuButtons() const {
-        return {{{18, 60, 87, 30}, {113, 60, 76, 30}, {197, 60, 82, 30}, {287, 60, 104, 30}}};
+        return {{{18, 60, 87, 30}, {113, 60, 76, 30}, {197, 60, 82, 30}, {287, 60, 104, 30}, {399, 60, 76, 30}}};
     }
 
     Vector2 chromeMouse() const {
@@ -527,9 +529,10 @@ struct VulkanEngineView::Impl {
             }
         };
         const auto post = [&](FloorObject object, Vector2 start, Vector2 position, float top, float radius) {
-            if (top > deck) {
-                test(object, start, {position.x, position.y, (top + deck) / 2},
-                     {radius, radius, (top - deck) / 2});
+            const float bottom = test_stand::groundHeight_m(previousState.model, diameter, position.x / unit, position.y / unit) * unit;
+            if (top > bottom) {
+                test(object, start, {position.x, position.y, (top + bottom) / 2},
+                     {radius, radius, (top - bottom) / 2});
             }
         };
         if (scene.getEngineerEnabled()) {
@@ -554,9 +557,9 @@ struct VulkanEngineView::Impl {
         if (scene.getSmokeLines()) {
             const auto rake = scene.getSmokeRake();
             const Vector2 start{rake.x_m, (rake.first_m[0] + rake.last_m[0]) / 2};
-            const float radius = std::max(0.045f, 0.025f * diameter) * unit;
+            const float radius = (test_stand::rakeRadius_m + .03f) * unit;
             const float x = rake.x_m * unit, z = rake.last_m[1] * unit;
-            const float overhang = 0.03f * diameter * unit;
+            const float overhang = test_stand::rakeOverhang_m * unit;
             if (rake.horizontal) {
                 const float y0 = rake.first_m[0] * unit - overhang, y1 = rake.last_m[0] * unit + overhang;
                 test(FloorObject::rake, start, {x, (y0 + y1) / 2, z}, {radius, (y1 - y0) / 2, radius});
@@ -606,13 +609,13 @@ struct VulkanEngineView::Impl {
                 }
             }
         }
-        const auto part = scene.getEditor() || stationAnchor != Anchor::engine
+        const auto part = scene.getXRay() || stationAnchor != Anchor::engine
             ? scene.pick(previousState, ray.position, ray.direction) : std::nullopt;
         if (stationAnchor != Anchor::engine && (anchor == Anchor::engine || stationAnchor == Anchor::radio) &&
             (!part || stationDistance < part->distance_m * test_stand::unitsPerMeter)) {
             setAnchor(stationAnchor);
             gui.cancelInteraction();
-        } else if (scene.getEditor()) {
+        } else if (scene.getXRay()) {
             scene.setSelection(part ? std::optional{part->part} : std::nullopt);
         }
     }
@@ -633,7 +636,6 @@ struct VulkanEngineView::Impl {
         settings.obstacle = {scene.getWing(), int(pose.type), pose.offset_m, pose.yaw_rad, pose.pitch_rad, pose.roll_rad};
         settings.xray = scene.getXRay();
         settings.xrayGroups = scene.getXRayGroups();
-        settings.editor = scene.getEditor();
         return settings;
     }
 
@@ -655,7 +657,7 @@ struct VulkanEngineView::Impl {
             gui.cancelInteraction();
             chromeCapture = panelCapture = dragging = clickCandidate = false;
             floorDrag.reset();
-            tuningRadio = false;
+            tuningRadio = adjustingVolume = false;
             return {};
         }
         chromeHeight = std::max(float(workshop_ui::height), 500.0f * windowHeight / windowWidth);
@@ -694,7 +696,7 @@ struct VulkanEngineView::Impl {
             mainMenu = true;
             chromeCapture = panelCapture = dragging = clickCandidate = false;
             floorDrag.reset();
-            tuningRadio = false;
+            tuningRadio = adjustingVolume = false;
             gui.cancelInteraction();
             return {};
         }
@@ -703,23 +705,22 @@ struct VulkanEngineView::Impl {
             if (uiInput.pressed[GLFW_KEY_F]) newAnchor = nextAnchor(anchor);
             if (uiInput.pressed[GLFW_KEY_O]) scene.setWing(!scene.getWing());
             if (uiInput.pressed[GLFW_KEY_L]) scene.setSmokeLines(!scene.getSmokeLines());
-            if (uiInput.pressed[GLFW_KEY_X]) scene.setXRay(!scene.getXRay());
+            if (uiInput.pressed[GLFW_KEY_X]) {
+                scene.setXRay(!scene.getXRay());
+                updateTitle();
+            }
             if (uiInput.pressed[GLFW_KEY_J] && scene.getCharacterModel()) scene.setClothSkirt(!scene.getClothSkirt());
         }
         bool overChrome = false;
-        bool toggleEditor = false;
         const auto nav = navigation();
         for (std::size_t i = 0; i < nav.size(); ++i) {
             const auto button = Toolbar(i);
-            if ((!guiVisible && button < Toolbar::editor) || !CheckCollisionPointRec(mouse, nav[i])) continue;
+            if ((!guiVisible && button != Toolbar::visibility) || !CheckCollisionPointRec(mouse, nav[i])) continue;
             overChrome = true;
             if (leftClick && !panelCapture) {
                 chromeCapture = true;
                 if (button == Toolbar::visibility) {
                     guiVisible = !guiVisible;
-                    gui.cancelInteraction();
-                } else if (button == Toolbar::editor) {
-                    toggleEditor = true;
                     gui.cancelInteraction();
                 } else {
                     constexpr std::array stations{Anchor::engine, Anchor::console, Anchor::desk, Anchor::radio};
@@ -803,23 +804,34 @@ struct VulkanEngineView::Impl {
             }
         }
         if (anchor == Anchor::radio) {
-            if (!leftHeld) tuningRadio = false;
+            if (!leftHeld) tuningRadio = adjustingVolume = false;
             const bool power = CheckCollisionPointCircle(uiInput.mouse, {255, 589}, 90);
             const bool knob = CheckCollisionPointCircle(uiInput.mouse, {1025, 589}, 115);
             if (power && leftClick) radioOn = !radioOn;
             if (knob && leftClick) tuningRadio = leftHeld;
-            if (power || knob || tuningRadio) uiInput.cursor = MOUSE_CURSOR_POINTING_HAND;
+            const bool volume = CheckCollisionPointCircle(uiInput.mouse, {467, 589}, 85);
+            if (volume && leftClick) adjustingVolume = leftHeld;
+            const float change = (adjustingVolume && !leftClick ? (windowMouse.x - lastWindowMouse.x +
+                lastWindowMouse.y - windowMouse.y) / 220.f : 0) + (volume ? .05f * uiInput.wheel : 0);
+            powerSettings.volume = std::clamp(powerSettings.volume + change, 0.f, 1.f);
+            if (power || knob || tuningRadio || volume || adjustingVolume) uiInput.cursor = MOUSE_CURSOR_POINTING_HAND;
             const float movement = (tuningRadio && !leftClick ? windowMouse.x - lastWindowMouse.x +
                 lastWindowMouse.y - windowMouse.y : 0) + (knob ? 9 * uiInput.wheel : 0);
             radioFrequency_kHz = std::clamp(radioFrequency_kHz + movement,
                                             workshop_radio::minFrequency_kHz, workshop_radio::maxFrequency_kHz);
         }
-        auto result = gui.readInput(magnetos, hasCooling, anchor == Anchor::desk, scene.getEditor() && !toggleEditor,
+        auto result = gui.readInput(magnetos, hasCooling, anchor == Anchor::desk, (guiVisible && anchor == Anchor::desk) || scene.getXRay(),
                                     anchor == Anchor::console);
-        if (toggleEditor) {
-            auto settings = result.viewSettings.value_or(captureSettings());
-            settings.editor = !scene.getEditor();
-            result.viewSettings = settings;
+        using Supply = EngineControlInput::SupplyControl;
+        const auto adjust = [&](float& value, float step, float low, float high) {
+            value = std::clamp(value + (result.decreaseSupply ? -step : step), low, high);
+        };
+        switch (result.supplyControl) {
+        case Supply::lamp: powerSettings.lamp = !powerSettings.lamp; break;
+        case Supply::tap: adjust(powerSettings.tap, .025f, .85f, 1.15f); break;
+        case Supply::diode: adjust(powerSettings.diode, .05f, .4f, 1.2f); break;
+        case Supply::regulator: adjust(powerSettings.trim, .01f, .9f, 1.05f); break;
+        case Supply::none: break;
         }
         if (overChrome) uiInput.cursor = MOUSE_CURSOR_POINTING_HAND;
         applyCursor();
@@ -864,9 +876,11 @@ struct VulkanEngineView::Impl {
         text(radioOn ? "ON" : "OFF", {229, 685}, 30, dial);
         text("TUNING", {966, 701}, 33, dial);
         const auto frequency = std::to_string(int(std::lround(radioFrequency_kHz))) + " kHz";
-        text("WORKSHOP RECEIVER", {431, 554}, 33, dial);
-        text(frequency.c_str(), {567, 609}, 28, dial);
-        circle({640, 695}, 12, radioOn && radioSupply > 0.35f ? Color{222, 139, 54, 255} : bakelite);
+        knob({467, 589}, 65, (powerSettings.volume - .5f) * 5);
+        text("VOLUME", {401, 685}, 30, dial);
+        text("AM RECEIVER", {605, 554}, 30, dial);
+        text(frequency.c_str(), {644, 609}, 28, dial);
+        circle({710, 695}, 12, radioOn && radioSupply > 0.35f ? Color{222, 139, 54, 255} : bakelite);
     }
 
     void createUi(const EngineDashboardData& data, GUI& gui) {
@@ -942,16 +956,15 @@ struct VulkanEngineView::Impl {
                 button(nav[3], "RADIO", anchor == Anchor::radio, 15);
                 const char* tip = anchor == Anchor::desk ? "DESK / ENGINE SYSTEMS DRAWING"
                                 : anchor == Anchor::console ? "CONSOLE / LIVE ENGINE INSTRUMENTS"
-                                : anchor == Anchor::engine && scene.getEditor()
+                                : anchor == Anchor::engine && scene.getXRay()
                                     ? "ENGINE / CLICK A PART TO INSPECT IT AT THE DESK"
-                                : anchor == Anchor::radio ? "RADIO / CLICK POWER - DRAG OR SCROLL TUNING"
+                                : anchor == Anchor::radio ? "RADIO / CLICK POWER - DRAG OR SCROLL VOLUME / TUNING"
                                 : anchor == Anchor::engine ? "ENGINE / CLICK A STATION OR DRAG WORKSHOP EQUIPMENT"
                                 : "WORKSHOP / DRAG TO ORBIT  -  SCROLL TO ZOOM";
                 const float tipWidth = textWidth(tip, 14);
                 rectangle({18, chromeHeight - 43, tipWidth + 20, 27}, {29, 36, 38, 222});
                 text(tip, {28, chromeHeight - 36}, 14, ivory);
             }
-            button(nav[std::size_t(Toolbar::editor)], "EDITOR", scene.getEditor(), 15);
             button(nav[std::size_t(Toolbar::visibility)], guiVisible ? "HIDE GUI" : "SHOW GUI", guiVisible, 15);
             if (anchor == Anchor::radio && radioOn && !radioMessage.empty()) {
                 text(radioMessage.c_str(), {28, chromeHeight - 68}, 14, ivory);
@@ -964,9 +977,6 @@ struct VulkanEngineView::Impl {
                             + std::string(scene.getWing() ? "off" : "on") + ", L: smoke lines "
                             + std::string(scene.getSmokeLines() ? "off" : "on") + ", X: X-ray "
                             + std::string(scene.getXRay() ? "off" : "on") + ", drop a .vrm file to change the engineer";
-        if (scene.getEditor()) {
-            title = "Combustion Engine Model - Engine editor";
-        }
         if (scene.getCharacterModel()) {
             title += ", J: cloth skirt " + std::string(scene.getClothSkirt() ? "off" : "on") + " - "
                      + scene.getAvatarName();
@@ -2123,7 +2133,9 @@ VulkanEngineView::VulkanEngineView(const std::filesystem::path& avatarPath, std:
     : impl(std::make_unique<Impl>(avatarPath, clothSkirt)) {}
 VulkanEngineView::~VulkanEngineView() = default;
 bool VulkanEngineView::isOpen() const { return glfwWindowShouldClose(impl->window.get()) == GLFW_FALSE; }
+bool VulkanEngineView::guiVisible() const { return impl->guiVisible; }
 bool VulkanEngineView::inMainMenu() const { return impl->mainMenu; }
+const WorkshopPower& VulkanEngineView::workshopPower() const { return impl->powerSettings; }
 bool VulkanEngineView::isRadioOn() const { return impl->radioOn; }
 float VulkanEngineView::getRadioFrequency_kHz() const { return impl->radioFrequency_kHz; }
 void VulkanEngineView::setRadioReception(float supply, std::string message) {
@@ -2166,10 +2178,6 @@ void VulkanEngineView::setSettings(const view_settings::Settings& settings) {
     scene.setWing(settings.obstacle.enabled);
     scene.setXRay(settings.xray);
     scene.setXRayGroups(settings.xrayGroups);
-    scene.setEditor(settings.editor);
-    if (!settings.editor) {
-        scene.setSelection(std::nullopt);
-    }
     const auto& o = settings.obstacle;
     const auto& b = before.obstacle;
     if (o.type != b.type || o.offset_m != b.offset_m || o.yaw_rad != b.yaw_rad || o.pitch_rad != b.pitch_rad
@@ -2179,7 +2187,7 @@ void VulkanEngineView::setSettings(const view_settings::Settings& settings) {
         scene.setFlowObstaclePose({test_stand::FlowObstacleType(type), o.offset_m, o.yaw_rad, o.pitch_rad, o.roll_rad});
     }
     if (settings.smoke.enabled != before.smoke.enabled || settings.obstacle.enabled != before.obstacle.enabled
-        || settings.xray != before.xray || settings.editor != before.editor) {
+        || settings.xray != before.xray) {
         impl->updateTitle();
     }
 }

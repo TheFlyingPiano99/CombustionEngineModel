@@ -16,6 +16,33 @@
 #include "starter_sound.hpp"
 #include "supercharger_sound.hpp"
 
+// Compact acoustic monopole at 1 m: p = d(mass flow)/dt / (4 pi r).
+// Smooth the solver's step changes before differentiating. Two low-pass poles
+// leave a falling high-frequency response, rather than amplifying step noise.
+class ExhaustRadiation {
+public:
+    explicit ExhaustRadiation(double dt)
+        : alpha(-std::expm1(-2 * std::numbers::pi * 1200 * dt)),
+          scale(1 / (4 * std::numbers::pi * 1000 * dt)) {
+        if (!(dt > 0) || !std::isfinite(dt)) throw std::invalid_argument("Invalid exhaust sample period");
+    }
+
+    float pressure_kPa(double flow_kg_s) {
+        if (!primed) {
+            first = second = flow_kg_s;
+            primed = true;
+        }
+        first += alpha * (flow_kg_s - first);
+        const double change = alpha * (first - second);
+        second += change;
+        return float(change * scale);
+    }
+
+private:
+    double alpha, scale, first = 0, second = 0;
+    bool primed = false;
+};
+
 /*
     Blocking 16-bit mono PCM output on the default audio device. The platform backends (WinMM on Windows, ALSA on
     Linux, silent elsewhere) live in engine_audio_output.cpp, so no system audio header (windows.h,
@@ -268,6 +295,14 @@ public:
     static constexpr double minimumBufferLatency_s = 0.01;
     static constexpr double maximumBufferLatency_s = 2.0;
     static constexpr double maximumRateCorrection = 0.01;   // playback speed deviation, about 17 cents at most
+
+    // Called with the synthesis worker stopped, when installing an engine.
+    void configurePropeller(float diameter_m, unsigned blades) {
+        if (!propeller || (settings.propeller.diameter_m == diameter_m && settings.propeller.bladeCount == blades)) return;
+        settings.propeller.diameter_m = diameter_m;
+        settings.propeller.bladeCount = blades;
+        propeller.emplace(settings.propeller, double(settings.sampleRate_Hz));
+    }
 
     /*
         Propeller speed (rpm) and the shaft power it absorbs (W), which drive the propeller sound. May be called from

@@ -83,15 +83,13 @@ public:
     bool getXRay() const { return xray; }
     void setXRayGroups(const view_settings::XRayGroups& groups) { xrayGroups = groups; }
     const view_settings::XRayGroups& getXRayGroups() const { return xrayGroups; }
-    // Editor mode: the insides are always drawn, as in X-ray mode, and the selected part glows yellow.
-    void setEditor(bool enabled) { editor = enabled; }
-    bool getEditor() const { return editor; }
+    // X-ray highlights the part selected at the desk or in the scene.
     void setSelection(std::optional<engine_editor::PartRef> part) { selection = part; }
     std::optional<engine_editor::PartRef> getSelection() const { return selection; }
     // The nearest layout part a scene-space ray from eye along dir meets, with the block where state shakes it.
     std::optional<engine_editor::Pick> pick(const EngineSceneState<float>& state, Vector3 eye, Vector3 dir) const;
     // Where the smoke rake stands: upright, -1 left, 0 centre, +1 right (from the front); level, -1 near the
-    // deck, 0 on the crankshaft axis, +1 high above it.
+    // floor, 0 at mid travel, +1 at full height.
     void setSmokeRakePosition(float position) { smokeRakePosition = std::clamp(position, -1.0f, 1.0f); }
     float getSmokeRakePosition() const { return smokeRakePosition; }
     // The rake upright or turned through 90 degrees to lie level; turning it clears the smoke lines.
@@ -107,7 +105,7 @@ public:
         smokeNozzleSpacing = std::clamp(spacing, test_stand::minSmokeNozzleSpacing, test_stand::maxSmokeNozzleSpacing);
     }
     float getSmokeNozzleSpacing() const { return smokeNozzleSpacing; }
-    // The engineer on the deck, drawn and put into the airflow; on unless switched off.
+    // The engineer on the deck or hangar floor, drawn and put into the airflow; on unless switched off.
     void setEngineerEnabled(bool enabled);
     bool getEngineerEnabled() const { return engineerEnabled; }
     // Carries her (with her cloth and hair) to feet_m (x, y), kept inside getEngineerArea(), facing heading_rad.
@@ -263,11 +261,11 @@ private:
     bool smokeLines = true;
     bool xray = false;
     view_settings::XRayGroups xrayGroups;
-    bool editor = false;
     std::optional<engine_editor::PartRef> selection;
     std::vector<EngineSceneVertex> translucentEngine;   // editor highlight and fallback smoke, drawn with the dust
     std::vector<EngineSceneVertex> xrayGlassMesh;
     std::size_t glassVertexStart = 0;
+    float rakeHeight = 0;
     float smokeRakePosition = test_stand::defaultSmokeRakePosition;
     std::array<float, 2> smokeRakeOffset_m{};
     bool smokeRakeHorizontal = false;
@@ -307,7 +305,9 @@ private:
     std::vector<Cable> cables;
     double groundPowerDashDistance_m = 0;
     double lampDashDistance_m = 0, radioDashDistance_m = 0;
-    std::vector<Vector3> lampFeed, radioFeed;
+    std::vector<hangar::Vec3> lampFeed, radioFeed;  // load to cart, metres
+    std::vector<Vector3> mainsFeed, windingFeed, bridgeFeed, regulatorFeed;
+    double supplyDash_m = 0;
     std::vector<double> wireDashDistance_m;
     std::optional<FuelSupplyRoutes<float>> fuelRoutes;
     hangar::Rope fuelHose;

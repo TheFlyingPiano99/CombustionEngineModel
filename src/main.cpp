@@ -121,7 +121,7 @@ namespace {
         if (profile.exhaustPipes[1] != profile.exhaustPipes[0]) {
             exhaust.push_back(profile.exhaustPipes[1]);
         }
-        engine.startPressureRecording(exhaust, samplePeriod_s);
+        engine.startExhaustRecording(exhaust, {profile.tailpipes[0], profile.tailpipes[1]}, samplePeriod_s);
     }
 
     /*
@@ -188,6 +188,9 @@ namespace {
         // Plays the pressure the engine records every samplePeriod seconds.
         void start(Engine& engine, const std::array<std::size_t, 2>& exhaustPipes, double samplePeriod) {
             stop();
+            if (const auto prop = engine.getPropellerParameters()) {
+                audio.configurePropeller(float(prop->diameter_m), prop->bladeCount);
+            }
             stopRequested = false;
             samplePeriod_s = samplePeriod;
             thread = std::thread([this, &engine, exhaustPipes] { run(engine, exhaustPipes); });
@@ -217,12 +220,14 @@ namespace {
 
     private:
         void run(Engine& engine, const std::array<std::size_t, 2> exhaustPipes) {
-            std::vector<float> samples;
+            ExhaustRadiation radiation(samplePeriod_s);
+            std::vector<float> samples, flow;
             const auto oscilloscopeSamples = std::size_t(oscilloscopeTime_s / samplePeriod_s);
             try {
                 while (!stopRequested) {
                     samples.clear();
-                    if (engine.takeRecordedPressureSamples(samples) == 0) {
+                    flow.clear();
+                    if (engine.takeRecordedPressureSamples(samples, &flow) == 0) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(5));
                         continue;
                     }
@@ -254,7 +259,8 @@ namespace {
                     }
                     // The exhaust pipes resonate at the speed of sound in the gas they hold.
                     audio.setExhaustGasTemperature(meanExhaustTemperature_K(engine, exhaustPipes));
-                    audio.synthesizeAudio(samples, samplePeriod_s, engine.getCranckshaftRPM());
+                    for (float& value : flow) value = radiation.pressure_kPa(value);
+                    audio.synthesizeAudio(flow, samplePeriod_s, engine.getCranckshaftRPM());
                 }
             } catch (const std::exception& exception) {
                 const std::scoped_lock lock(mutex);
@@ -262,7 +268,8 @@ namespace {
             }
         }
 
-        EngineAudioSynthesis audio;
+        // Common microphone reference for all engines: 10 Pa at 1 m drives unity before dynamics.
+        EngineAudioSynthesis audio{EngineAudioSynthesis::Settings{.gain_per_kPa = 100.f}};
         std::thread thread;
         std::atomic<bool> stopRequested{false};
         double samplePeriod_s = 1e-5;   // set before the thread starts
@@ -676,6 +683,7 @@ int main(int argc, char** argv) {
         bool failed = false;
 #ifdef ENGINE_VULKAN_VIEW
         bool resumeAfterMenu = false;
+        WorkshopPower workshopPower;
         bool radioOn = false;
 #endif
         int starterSwitch = 0;
@@ -769,6 +777,7 @@ int main(int argc, char** argv) {
                 }
 #ifdef ENGINE_VULKAN_VIEW
                 engine.setWorkshopRadio(radioOn);
+                engine.setWorkshopPower(workshopPower);
 #endif
                 startEngine(engine, samplePeriod_s);
                 audio.start(engine, profile->exhaustPipes, samplePeriod_s);
@@ -992,14 +1001,14 @@ int main(int argc, char** argv) {
             data.coolantTemperature_K = coolant ? coolant->temperature_K : std::numeric_limits<float>::quiet_NaN();
             data.throttle = engine.getThrottle();
             data.mixture = engine.getMixture();
-            data.volume = volume;
-            data.muted = muted;
-            data.tipVortexSound = audio.isTipVortexSoundEnabled();
-            data.propwashSound = audio.isPropwashSoundEnabled();
-            data.audioAvailable = audio.isPlaybackAvailable();
-            data.audioBuffer_ms = float(audio.getBufferLatency_s() * 1000);
-            data.audioSampleRate_kHz = float(audioSampleRates_Hz[audioRate.getLevel()] / 1000);
-            data.audioSampleRateReduced = audioRate.isReduced();
+            data.audio.volume = volume;
+            data.audio.muted = muted;
+            data.audio.tipVortexSound = audio.isTipVortexSoundEnabled();
+            data.audio.propwashSound = audio.isPropwashSoundEnabled();
+            data.audio.available = audio.isPlaybackAvailable();
+            data.audio.buffer_ms = float(audio.getBufferLatency_s() * 1000);
+            data.audio.sampleRate_kHz = float(audioSampleRates_Hz[audioRate.getLevel()] / 1000);
+            data.audio.sampleRateReduced = audioRate.isReduced();
             data.starterSwitch = starterSwitch;
             data.overspeed = overspeed;
             data.slowCrank = engine.isCrankingDriveEngaged();
@@ -1027,10 +1036,13 @@ int main(int argc, char** argv) {
             data.electrics.reset();
             data.instrumentBusPowered = true;
 #ifdef ENGINE_VULKAN_VIEW
-            if (radioOn != engineView->isRadioOn()) {
+            if (radioOn != engineView->isRadioOn() || workshopPower != engineView->workshopPower()) {
+                workshopPower = engineView->workshopPower();
                 radioOn = engineView->isRadioOn();
                 engine.setWorkshopRadio(radioOn);
+                engine.setWorkshopPower(workshopPower);
             }
+            data.workshopPower = workshopPower;
             float radioSupply = 0;
 #endif
             if (const auto electrics = engine.getElectricalStatus()) {
@@ -1038,7 +1050,14 @@ int main(int argc, char** argv) {
 #ifdef ENGINE_VULKAN_VIEW
                 radioSupply = electrics->radioVoltage_V / parameters.groundPowerVoltage_V;
 #endif
-                ElectricsReading reading{.nominalVoltage_V = parameters.nominalVoltage_V,
+                ElectricsReading reading{.gridPower_W = electrics->gridPower_W,
+                                         .mains_A = electrics->primary_A,
+                                         .winding_A = electrics->secondary_A,
+                                         .bridge_V = electrics->rectified_V,
+                                         .target_V = electrics->regulated_V,
+                                         .cart_V = electrics->hangarLampVoltage_V,
+                                         .radio_W = electrics->radioCurrent_A * electrics->radioVoltage_V,
+                                         .nominalVoltage_V = parameters.nominalVoltage_V,
                                          .busVoltage_V = electrics->busVoltage_V,
                                          .batteryCharge = electrics->batteryCharge,
                                          .batteryCurrent_A = electrics->batteryCurrent_A,
@@ -1082,7 +1101,7 @@ int main(int argc, char** argv) {
             data.exhaustPressureWave_kPa = audio.getRecentSamples();
             data.status = status;
 #ifdef ENGINE_VULKAN_VIEW
-            radio.update(radioOn, !engineView->inMainMenu(), engineView->getRadioFrequency_kHz(), radioSupply);
+            radio.update(radioOn, !engineView->inMainMenu(), engineView->getRadioFrequency_kHz(), radioSupply, workshopPower.volume);
             engineView->setRadioReception(radioSupply, radio.message());
             if (input.viewSettings) engineView->setSettings(*input.viewSettings);
             data.viewSettings = engineView->getSettings();
@@ -1090,15 +1109,15 @@ int main(int argc, char** argv) {
             data.schematicScene = nullptr;
             data.editorSelection.reset();
             data.editor.reset();
-            const bool editing = data.viewSettings->editor;
-            auto viewScene = engine.getEngineSceneState(profile->exhaustPipes, profile->tailpipes, editing);
+            const bool showDesk = engineView->guiVisible();
+            auto viewScene = engine.getEngineSceneState(profile->exhaustPipes, profile->tailpipes, showDesk);
             viewScene.model = profile->model;
-            if (editing && input.schematicSelection && !input.engineChange && !input.reset) {
+            if (showDesk && input.schematicSelection && !input.engineChange && !input.reset) {
                 const auto part = *input.schematicSelection;
                 engineView->setSelection(engine_editor::exists(*viewScene.layout, part) ? std::optional{part} : std::nullopt);
             }
             editor.follow(*viewScene.layout, engineView->getSelection());
-            if (editing) {
+            if (showDesk) {
                 data.editor = editor.read(engine, &viewScene);
                 data.schematicScene = &viewScene;
                 data.editorSelection = engineView->getSelection();

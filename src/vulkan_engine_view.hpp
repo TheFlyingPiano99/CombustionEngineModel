@@ -1,4 +1,5 @@
 #pragma once
+#include "workshop_power.hpp"
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -20,7 +21,9 @@ public:
     explicit VulkanEngineView(const std::filesystem::path& avatarPath = {}, std::optional<bool> clothSkirt = {});
     ~VulkanEngineView();
     bool isOpen() const;
+    bool guiVisible() const;
     bool inMainMenu() const;
+    const WorkshopPower& workshopPower() const;
     bool isRadioOn() const;
     float getRadioFrequency_kHz() const;
     void setRadioReception(float supply, std::string message);

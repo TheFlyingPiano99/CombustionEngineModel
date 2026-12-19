@@ -2858,6 +2858,24 @@ void electricPumpsLoadTheBusAndDimTheHangarLamp() {
     const auto cartListening = engine.getElectricalStatus().value();
     require(cartListening.radioCurrent_A > 0 && cartListening.hangarLampVoltage_V < cartIdle.hangarLampVoltage_V,
             "Turning on the radio must load the cart and lower voltage at the lamp");
+    WorkshopPower settings;
+    settings.volume = 0;
+    engine.setWorkshopPower(settings);
+    const auto quiet = engine.getElectricalStatus().value();
+    require(quiet.radioCurrent_A > 0 && quiet.radioCurrent_A < cartListening.radioCurrent_A,
+            "Muted receiver still draws heater current");
+    settings.lamp = false;
+    settings.diode = 1.2f;
+    settings.tap = .85f;
+    engine.setWorkshopPower(settings);
+    const auto dim = engine.getElectricalStatus().value();
+    require(dim.hangarLampCurrent_A == 0 && dim.primary_A > 0 && dim.secondary_A == dim.radioCurrent_A &&
+            dim.regulated_V < cartParameters.groundPowerVoltage_V, "Low transformer tap must cause regulator dropout");
+    engine.setWorkshopPower({});
+    near(cartListening.gridPower_W, 230.0 * cartListening.primary_A * 0.900316316, 1e-8,
+         "Meter must show real line power rather than apparent power");
+    require(cartListening.gridPower_W > quiet.gridPower_W && quiet.gridPower_W > dim.gridPower_W,
+            "The grid meter must include the receiver and ceiling lamp");
     near(cartListening.radioVoltage_V, cartListening.hangarLampVoltage_V, 1e-10, "The radio shares the lamp's supply node");
     engine.setGroundPower(true);
     run(engine, 0.3, [] {});
@@ -4402,6 +4420,31 @@ void deletingComponentsUpdatesLiveCircuits() {
             "Reset must replay both removals without selecting a surviving neighbor");
 }
 
+void exhaustRadiationTracksOutletPulses() {
+    constexpr double dt = 1.0 / 50000;
+    ExhaustRadiation single(dt), twin(dt);
+    require(single.pressure_kPa(0.1) == 0 && single.pressure_kPa(0.1) == 0, "Steady flow must be silent");
+    double peak = 0;
+    for (int i = 0; i < 2000; ++i) {
+        const double flow = 0.1 + 0.02 * std::sin(2 * std::numbers::pi * 100 * i * dt);
+        const double p = single.pressure_kPa(flow);
+        require(std::abs(twin.pressure_kPa(2 * flow) - 2 * p) < 1e-8, "Coherent outlets must add");
+        if (i > 500) peak = std::max(peak, std::abs(p));
+    }
+    require(peak > 0.00098 && peak < 0.00101, "100 Hz, 0.02 kg/s pulse should radiate about 1 Pa at 1 m");
+
+    auto engine = createV8AircraftEngine<float>();
+    const auto a = V8Connection::tailpipeBankA, b = V8Connection::tailpipeBankB;
+    engine.startExhaustRecording({V8Pipe::exhaustBankA}, {a, b, a}, dt, 3);
+    engine.evolveState(0.00005f);
+    std::vector<float> p, flow;
+    engine.takeRecordedPressureSamples(p, &flow);
+    const auto total = engine.getPipeConnectionFlowRate(a) + engine.getPipeConnectionFlowRate(b);
+    require(p.size() == 3 && flow.size() == p.size() &&
+            std::abs(flow.back() - (0.2 * flow.front() + 0.8 * total)) < 1e-6,
+            "Distinct outlets must be summed once and interpolated on the pressure clock");
+}
+
 void stationaryExhaustDoesNotProduceStartupHiss() {
     constexpr float dt = 1.0f / 25000;
     auto engine = createV8AircraftEngine<float>();
@@ -4440,6 +4483,7 @@ void stationaryExhaustDoesNotProduceStartupHiss() {
 int main() {    const std::array tests = {
         engineSchematicTracksTopologyAndFlow, forceDirectedSchematicFollowsConnectivity, schematicConnectorsFollowCardEdges,
         enlargedCoolantFittingsMatchTheirBranch, toolboxEditsReachCircuitSolvers, deletingComponentsUpdatesLiveCircuits,
+        exhaustRadiationTracksOutletPulses,
         stationaryExhaustDoesNotProduceStartupHiss,
         phaseChangeConservesEnergy, heatExchangeAndMixing, combustionConservesMassAndEnergy,
         vaporAndGasBothBurn, ignitionDependsOnOctanePressureAndTemperature,

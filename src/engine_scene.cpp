@@ -1,3 +1,4 @@
+#include "workshop_power.hpp"
 #include "engine_scene.hpp"
 #include "workshop_layout.hpp"
 #include "xray_colors.hpp"
@@ -1646,6 +1647,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         // Rope nodes run from the engine to the cart; positive solver current goes the other way.
         groundPowerDashDistance_m -= flowDt * wireFlowSpeed(float(current), groundCableCrossSection_m2);
         lampDashDistance_m -= flowDt * wireFlowSpeed(state.hangarLampCurrent_A, 1.5e-6f);
+        supplyDash_m += flowDt * wireFlowSpeed(state.secondary_A, 16e-6f);
         radioDashDistance_m -= flowDt * wireFlowSpeed(state.radioCurrent_A, 0.75e-6f);
         if (state.layout) {
             wireDashDistance_m.resize(std::min(state.layout->wires.size(), state.electrics->wireCurrent_A.size()));
@@ -1669,24 +1671,39 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
             distances[j] += flowDt * 0.75 * speed / (0.75 + std::abs(speed));
         }
     }
+    // The hall's coarse solver follows the stand's: the same propeller's loads drive both.
+    if (!airflow) {
+        hallAir.reset();
+        hallAirFollows = 0;
+    } else if (!hallAir || hallAirFollows != airflow->getInstanceId()) {
+        hallAir.reset();
+        hallAir = std::make_unique<CFD_simulation>(hangar::hallAirflowSettings(hall), airflow->getCoupling());
+        hallAir->start();
+        syncedAirflow = 0;
+        hallAirFollows = airflow->getInstanceId();
+    }
     if (airflow) {
-        airflow->setSwitchableObstaclesEnabled(wing);
-        if (airflow->getInstanceId() != syncedAirflow || obstacleVersion != syncedObstacleVersion) {
-            syncedAirflow = airflow->getInstanceId();
-            syncedObstacleVersion = obstacleVersion;
-            airflow->setObstacleGroup(test_stand::engineerObstacleGroup,
-                                      engineerEnabled ? engineer->airflowObstacles()
-                                                      : std::vector<CFD_simulation::Obstacle>{});
-            airflow->setObstacleGroup(test_stand::flowObstacleGroup,
-                                      {test_stand::flowObstacle(state.model, propellerDiameter_m, flowObstaclePose)
-                                           .airflowObstacle()});
+        const bool changed = airflow->getInstanceId() != syncedAirflow || obstacleVersion != syncedObstacleVersion;
+        // The same physical objects can straddle the fine grid or leave it entirely.
+        for (auto* solver : {airflow, hallAir.get()}) {
+            solver->setSwitchableObstaclesEnabled(wing);
+            if (!changed) continue;
+            solver->setObstacleGroup(test_stand::engineerObstacleGroup,
+                                     engineerEnabled ? engineer->airflowObstacles()
+                                                     : std::vector<CFD_simulation::Obstacle>{});
+            solver->setObstacleGroup(test_stand::flowObstacleGroup,
+                                     {test_stand::flowObstacle(state.model, propellerDiameter_m, flowObstaclePose)
+                                          .airflowObstacle()});
         }
+        syncedAirflow = airflow->getInstanceId();
+        syncedObstacleVersion = obstacleVersion;
     }
     if (sampled && state.time_s > previous.time_s) {
         if (engineerEnabled) {
             advanceAirflow(float(state.time_s - previous.time_s), airflow);
         } else if (airflow) {
             airflow->setBodyForces({});
+            hallAir->setBodyForces({});
         }
         advanceDust(float(state.time_s - previous.time_s), airflow);
         advanceSmoke(float(state.time_s - previous.time_s), state, airflow);
@@ -1760,7 +1777,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     vertices.insert(vertices.end(), translucentEngine.begin(), translucentEngine.end());
     buildDust(state);
     buildSmoke();
-    if ((!xray && !editor) || xrayGroups[Group::gas]) {
+    if (!xray || xrayGroups[Group::gas]) {
         buildExhaust();
     }
     glassVertexStart = vertices.size();
@@ -1906,15 +1923,16 @@ namespace {
 
     // The smoke rake ahead of the propeller with one nozzle per smoke line pointing aft: an upright pipe, or a
     // level one between two posts.
-    void smokeRakeMesh(Mesh& mesh, const test_stand::SmokeRake& rake, float nozzleLength_m, float deckTop,
-                       float propellerDiameter_m) {
+    void smokeRakeMesh(Mesh& mesh, const test_stand::SmokeRake& rake, float nozzleLength_m, const test_stand::Layout& stand, float deckTop, float floorZ) {
         constexpr Vector4 pipe{0.55f, 0.57f, 0.58f, 0};
-        const float radius = 0.011f * propellerDiameter_m * unitsPerMeter;
-        const float overhang = 0.03f * propellerDiameter_m;
+        const float radius = test_stand::rakeRadius_m * unitsPerMeter;
+        const float overhang = test_stand::rakeOverhang_m;
         const auto post = [&](float y_m, float top_m) {
+            const float bottom = rake.x_m >= stand.deckX_m[0] && rake.x_m <= stand.deckX_m[1] &&
+                                 std::abs(y_m) <= stand.deckHalfWidth_m ? deckTop : floorZ;
             const Vector3 foot = meters(rake.x_m, y_m, 0);
-            tube(mesh, {foot.x, foot.y, deckTop}, {foot.x, foot.y, top_m * unitsPerMeter}, radius, radius, pipe);
-            box(mesh, {foot.x, foot.y, deckTop + 0.5f * radius}, {4 * radius, 4 * radius, 0.5f * radius}, dark);
+            tube(mesh, {foot.x, foot.y, bottom}, {foot.x, foot.y, top_m * unitsPerMeter}, radius, radius, pipe);
+            box(mesh, {foot.x, foot.y, bottom + 0.5f * radius}, {4 * radius, 4 * radius, 0.5f * radius}, dark);
         };
         if (rake.horizontal) {
             const float z = rake.first_m[1];
@@ -2239,7 +2257,7 @@ void EngineScene::buildMesh(const EngineSceneState<float>& state, std::vector<En
                             std::vector<MovingPart>& parts) const {
     const auto stand = test_stand::layout(state.model);
     const float time = float(std::fmod(state.time_s, 1000.0));
-    const bool inside = xray || editor;
+    const bool inside = xray;
     const auto groups = inside ? xrayGroups : Groups{};
     const auto outlets = exhaustOutlets(state);
     const std::size_t interiorStart = mesh.size();
@@ -2280,7 +2298,7 @@ void EngineScene::buildMesh(const EngineSceneState<float>& state, std::vector<En
             plume(mesh, translucent, outlet, exhaustLines.empty() ? own.smoke : 0.0f, own.flame, time, puffs);
         }
     }
-    if (editor && selection && state.layout && engine_editor::exists(*state.layout, *selection)
+    if (xray && selection && state.layout && engine_editor::exists(*state.layout, *selection)
         && groups[engine_editor::groupOf(*state.layout, *selection)]) {
         // The selected part wrapped in a pulsing yellow glow a little larger than it.
         const Vector4 glow{1.0f, 0.86f, 0.18f, 0.30f + 0.15f * std::sin(6.0f * time)};
@@ -2319,14 +2337,16 @@ void EngineScene::buildMesh(const EngineSceneState<float>& state, std::vector<En
     const float propellerDiameter_m = state.propellerDiameter_m > 0 ? state.propellerDiameter_m : 2.1f;
     const float deckTop = test_stand::deckHeight_m(state.model, propellerDiameter_m) * unitsPerMeter;
     testStand(mesh, stand, deckTop, rotation, offset);
-    // The flow obstacle and the smoke rake stand on the deck, clear of the shaking block.
+    // The movable supports sit on the deck or on the surrounding floor.
     if (wing) {
-        flowObstacleMesh(mesh, test_stand::flowObstacle(state.model, propellerDiameter_m, flowObstaclePose), deckTop);
+        const auto obstacle = test_stand::flowObstacle(state.model, propellerDiameter_m, flowObstaclePose);
+        flowObstacleMesh(mesh, obstacle, test_stand::groundHeight_m(state.model, propellerDiameter_m,
+                         obstacle.centre_m[0], obstacle.centre_m[1]) * unitsPerMeter);
     }
     if (smokeLines) {
         smokeRakeMesh(mesh, test_stand::smokeRake(state.model, propellerDiameter_m, smokeRakePosition, smokeRakeHorizontal,
                                           smokeNozzleSpacing, smokeRakeOffset_m),
-                      smokeNozzleLength_m, deckTop, propellerDiameter_m);
+                      smokeNozzleLength_m, stand, deckTop, test_stand::floorHeight_m(state.model, propellerDiameter_m) * unitsPerMeter);
     }
 }
 
@@ -2373,6 +2393,19 @@ void EngineScene::buildDust(const EngineSceneState<float>& state) {
 }
 
 namespace {
+    // Outside the stand grid, use the hall solver instead of clamping to
+    // the nearest stand cell. A solid cell inside the stand must stay solid.
+    const AirflowField& fieldAt(const AirflowField& stand, const AirflowField* hall, const hangar::Vec3& p) {
+        if (hall && !hall->empty() && hall->solid.size() == hall->velocity_m_s.size()) {
+            const int count[] = {stand.nx, stand.ny, stand.nz};
+            for (int i = 0; i < 3; ++i) {
+                const float d = p[i] - stand.origin_m[i];
+                if (d <= 0 || d >= count[i] * stand.cell_m) return *hall;
+            }
+        }
+        return stand;
+    }
+
     bool isOpenAir(const AirflowField& field, const std::array<float, 3>& p) {
         int cell[3];
         const int n[3] = {field.nx, field.ny, field.nz};
@@ -2389,17 +2422,18 @@ namespace {
 
     // Carries a point with the air for dt while it sinks; substeps keep each move within half a cell, so it
     // threads the propeller disc, the slipstream and the gaps around the wing.
-    void carry(const AirflowField& field, std::array<float, 3>& p, float dt, float sinking_m_s = 0) {
+    void carry(const AirflowField& field, std::array<float, 3>& p, float dt, float sinking_m_s = 0,
+               const AirflowField* hall = nullptr) {
         if (!(dt > 0)) {
             return;
         }
-        auto velocity = field.sampleAirVelocity(p);
+        auto velocity = fieldAt(field, hall, p).sampleAirVelocity(p);
         const float speed = std::hypot(velocity[0], velocity[1], velocity[2]);
         const int steps = std::clamp(int(std::ceil(speed * dt / (0.5f * field.cell_m))), 1, 16);
         const float h = dt / float(steps);
         for (int step = 0; step < steps; ++step) {
             if (step > 0) {
-                velocity = field.sampleAirVelocity(p);
+                velocity = fieldAt(field, hall, p).sampleAirVelocity(p);
             }
             p[0] += velocity[0] * h;
             p[1] += velocity[1] * h;
@@ -2491,21 +2525,22 @@ void EngineScene::advanceSmoke(float dt, const EngineSceneState<float>& state, C
     const float spacing_m = 0.6f * field->cell_m;
     constexpr std::size_t maxPuffs = 700;
     constexpr int maxReleases = 48;
+    const auto coarse = hallAir ? hallAir->getField() : nullptr;
     const auto speedAt = [&](const std::array<float, 3>& p) {
-        const auto v = field->sampleAirVelocity(p);
+        const auto v = fieldAt(*field, coarse.get(), p).sampleAirVelocity(p);
         return std::hypot(v[0], v[1], v[2]);
     };
     for (auto& line : smoke) {
         std::vector<SmokePuff> next;
         next.reserve(std::min(maxPuffs, line.puffs.size() + maxReleases));
-        const auto velocity = field->sampleAirVelocity(line.nozzle_m);
+        const auto velocity = fieldAt(*field, coarse.get(), line.nozzle_m).sampleAirVelocity(line.nozzle_m);
         line.travel_m += std::max(std::hypot(velocity[0], velocity[1], velocity[2]), 0.05f) * dt;
         const int releases = std::min(int(line.travel_m / spacing_m), maxReleases);
         line.travel_m = releases == maxReleases ? 0 : line.travel_m - float(releases) * spacing_m;
         // This frame's puffs, newest first: the earlier in the frame, the further the air has carried them.
         for (int j = 0; j < releases; ++j) {
             SmokePuff puff{line.nozzle_m, dt * float(j) / float(releases), true};
-            carry(*field, puff.position_m, puff.age_s);
+            carry(*field, puff.position_m, puff.age_s, 0, coarse.get());
             puff.speed_m_s = speedAt(puff.position_m);
             puff.fade_s = puff.age_s * smokeFadeRate(puff.speed_m_s);
             next.push_back(puff);
@@ -2516,8 +2551,8 @@ void EngineScene::advanceSmoke(float dt, const EngineSceneState<float>& state, C
             if (puff.fade_s >= life_s || next.size() >= maxPuffs) {
                 break;
             }
-            carry(*field, puff.position_m, dt);
-            if (!isOpenAir(*field, puff.position_m)) {
+            carry(*field, puff.position_m, dt, 0, coarse.get());
+            if (!isOpenAir(fieldAt(*field, coarse.get(), puff.position_m), puff.position_m)) {
                 if (!next.empty()) {
                     next.back().joinedToOlder = false;
                 }
@@ -2543,7 +2578,7 @@ void EngineScene::advanceSmoke(float dt, const EngineSceneState<float>& state, C
                 const float t = float(k) / float(fill + 1);
                 const std::array<float, 3> p{a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t,
                                              a[2] + (b[2] - a[2]) * t};
-                if (isOpenAir(*field, p)) {
+                if (isOpenAir(fieldAt(*field, coarse.get(), p), p)) {
                     refined.push_back({p, next[i].age_s + (next[i + 1].age_s - next[i].age_s) * t, true,
                                        next[i].speed_m_s + (next[i + 1].speed_m_s - next[i].speed_m_s) * t,
                                        next[i].fade_s + (next[i + 1].fade_s - next[i].fade_s) * t});
@@ -2871,6 +2906,15 @@ void EngineScene::setFlowObstaclePose(const test_stand::FlowObstaclePose& pose) 
 
 void EngineScene::setSmokeRakeHorizontal(bool horizontal) {
     if (horizontal != smokeRakeHorizontal) {
+        // Rotation changes the slider from lateral travel to height. Keep the
+        // footprint and remember the previous height across rotations.
+        if (horizontal) {
+            smokeRakeOffset_m[1] = smokeRakePosition * test_stand::rakeTravel_m;
+            smokeRakePosition = rakeHeight;
+        } else {
+            rakeHeight = smokeRakePosition;
+            smokeRakePosition = smokeRakeOffset_m[1] / test_stand::rakeTravel_m;
+        }
         smokeRakeHorizontal = horizontal;
         smoke.clear();
     }
@@ -2882,15 +2926,9 @@ test_stand::SmokeRake EngineScene::getSmokeRake() const {
 }
 
 void EngineScene::placeSmokeRake(std::array<float, 2> center_m) {
-    const auto base = test_stand::smokeRake(engineerModel, propellerDiameter(), smokeRakePosition,
-                                          smokeRakeHorizontal, smokeNozzleSpacing);
-    smokeRakeOffset_m = {center_m[0] - base.x_m, smokeRakeHorizontal ? center_m[1] : 0};
-    const auto placed = getSmokeRake();
-    smokeRakeOffset_m = {placed.x_m - base.x_m, (placed.first_m[0] + placed.last_m[0]
-                                             - base.first_m[0] - base.last_m[0]) * 0.5f};
-    if (!smokeRakeHorizontal) {
-        setSmokeRakePosition(center_m[1] / (0.5f * propellerDiameter() * test_stand::smokeRakeReach));
-    }
+    const auto [x, y] = test_stand::clampToWorkshop(center_m);
+    smokeRakeOffset_m = {x - test_stand::rakeHomeX_m, y};
+    if (!smokeRakeHorizontal) setSmokeRakePosition(y / test_stand::rakeTravel_m);
 }
 
 void EngineScene::setEngineerEnabled(bool enabled) {
@@ -2901,7 +2939,7 @@ void EngineScene::setEngineerEnabled(bool enabled) {
 }
 
 test_stand::Area EngineScene::getEngineerArea() const {
-    return test_stand::engineerArea(engineerModel, propellerDiameter());
+    return test_stand::movementArea;
 }
 
 std::array<std::array<float, 2>, 3> EngineScene::getFlowObstacleOffsetRange() const {
@@ -2922,12 +2960,11 @@ float EngineScene::getEngineerHeading_rad() const {
 }
 
 void EngineScene::placeEngineer(std::array<float, 2> feet_m, float heading_rad) {
-    const auto area = getEngineerArea();
-    feet_m = {std::clamp(feet_m[0], area.x_m[0], area.x_m[1]), std::clamp(feet_m[1], area.y_m[0], area.y_m[1])};
+    feet_m = test_stand::clampToWorkshop(feet_m);
     engineerFeet_m = feet_m;
     engineerHeading_rad = heading_rad;
     if (engineer) {
-        engineer->moveTo({feet_m[0], feet_m[1], engineer->getFeet_m()[2]}, heading_rad);
+        engineer->moveTo({feet_m[0], feet_m[1], test_stand::groundHeight_m(engineerModel, propellerDiameter(), feet_m[0], feet_m[1])}, heading_rad);
     }
     ++obstacleVersion;
 }
@@ -2952,9 +2989,7 @@ void EngineScene::resetEngineer(EngineSceneModel model, float propellerDiameter_
     engineerPropellerDiameter_m = propellerDiameter_m;
     std::optional<std::array<float, 2>> feet;
     if (engineerFeet_m) {
-        const auto area = getEngineerArea();
-        feet = {std::clamp((*engineerFeet_m)[0], area.x_m[0], area.x_m[1]),
-                std::clamp((*engineerFeet_m)[1], area.y_m[0], area.y_m[1])};
+        feet = test_stand::clampToWorkshop(*engineerFeet_m);
     }
     engineer = test_stand::makeEngineer(model, propellerDiameter_m, feet, engineerHeading_rad);
     ++obstacleVersion;
@@ -3007,16 +3042,16 @@ void EngineScene::dressSkirt() {
 
 void EngineScene::advanceAirflow(float dt, CFD_simulation* airflow) {
     const auto field = airflow ? airflow->getField() : nullptr;
-    const auto wind = [&](const std::array<float, 3>& position) {
-        return field ? field->sampleVelocity(position) : std::array<float, 3>{};
-    };
+    const auto coarse = hallAir ? hallAir->getField() : nullptr;
+    const hangar::AirSampler sampler{field.get(), coarse.get()};
+    const auto wind = [&](const std::array<float, 3>& position) { return sampler.velocity(position); };
     if (animator) {
         // Her pose, hair and clothes answer the wind she stands in, read just outside her voxelised body (her
         // clothes lie on its surface); the skirt then follows her hips.
         const EngineerGirl& girl = *engineer;
         animator->update(std::min(dt, 0.1f), [&](const character::Vec3& point) {
             const auto at = girl.outsideAirflowObstacles(modelToWorld(girl, point), field ? 1.5f * field->cell_m : 0.0f);
-            return worldToModelDirection(girl, field ? field->sampleAirVelocity(at) : std::array<float, 3>{});
+            return worldToModelDirection(girl, field ? fieldAt(*field, coarse.get(), at).sampleAirVelocity(at) : wind(at));
         });
     }
     std::vector<CFD_simulation::BodyForce> forces;
@@ -3033,6 +3068,7 @@ void EngineScene::advanceAirflow(float dt, CFD_simulation* airflow) {
                 forces.push_back({modelToWorld(*engineer, force.point), modelToWorldDirection(*engineer, force.force_N)});
             }
         }
+        if (hallAir) hallAir->setBodyForces(forces);
         airflow->setBodyForces(std::move(forces));
     }
 }
@@ -3261,26 +3297,26 @@ namespace {
     void strand(Mesh& mesh, const std::vector<Vector3>& points, const std::vector<Vector3>& normals, float radius,
                 Vector4 material) {
         constexpr int sides = 6;
-        std::vector<Vector3> previous;
+        std::array<Vector3, sides + 1> previous{};
         for (std::size_t i = 0; i < points.size(); ++i) {
             const Vector3 forward = Vector3Normalize(Vector3Subtract(points[std::min(i + 1, points.size() - 1)],
                                                                      points[i > 0 ? i - 1 : 0]));
             const Vector3 n = normals[i];
             const Vector3 b = Vector3CrossProduct(forward, n);
-            std::vector<Vector3> ring(sides + 1);
+            std::array<Vector3, sides + 1> ring;
             for (int k = 0; k <= sides; ++k) {
                 const float angle = tau * float(k) / sides;
                 ring[std::size_t(k)] = Vector3Add(points[i], Vector3Scale(Vector3Add(Vector3Scale(n, std::cos(angle)),
                                                                                      Vector3Scale(b, std::sin(angle))),
                                                                           radius));
             }
-            if (!previous.empty()) {
+            if (i > 0) {
                 for (int k = 0; k < sides; ++k) {
                     outwardQuad(mesh, previous[std::size_t(k)], previous[std::size_t(k) + 1], ring[std::size_t(k) + 1],
                                 ring[std::size_t(k)], Vector3Lerp(points[i - 1], points[i], 0.5f), material);
                 }
             }
-            previous = std::move(ring);
+            previous = ring;
         }
     }
 
@@ -3291,7 +3327,8 @@ namespace {
         wind and unwind the lay.
     */
     void twistedCable(Mesh& mesh, const std::vector<hangar::Vec3>& nodes, float radius_m, Vector3 engineUp,
-                      Vector4 strandA, Vector4 strandB, std::optional<double> dashDistance_m) {
+                      Vector4 strandA, Vector4 strandB, std::optional<double> dashDistance_m,
+                      float pitch_m = 0.09f) {
         if (nodes.size() < 2) {
             return;
         }
@@ -3320,7 +3357,7 @@ namespace {
         const float mismatch = std::atan2(Vector3DotProduct(Vector3CrossProduct(normal.back(), farUp), tangent.back()),
                                           Vector3DotProduct(normal.back(), farUp));
         const float total = std::max(along.back(), 1e-4f);
-        const float lay = tau / (0.09f * unitsPerMeter);   // a turn every 9 cm
+        const float lay = tau / (pitch_m * unitsPerMeter);
         const float r = radius_m * unitsPerMeter;
         std::vector<Vector3> path(count), frame(count);
         for (int side = 0; side < 2; ++side) {
@@ -3337,6 +3374,26 @@ namespace {
                           side == 0 ? *dashDistance_m : -*dashDistance_m);
             }
         }
+    }
+
+    // Fixed runs have only bend points. Sample the lay between them so both
+    // conductors remain distinct even on the long runs along the floor and roof.
+    void workshopCable(Mesh& mesh, const std::vector<hangar::Vec3>& route, float radius_m,
+                       bool xray, float current_A, double distance_m) {
+        if (route.size() < 2) return;
+        constexpr float pitch_m = 0.36f;
+        std::vector<hangar::Vec3> nodes{route.front()};
+        for (std::size_t i = 1; i < route.size(); ++i) {
+            const auto delta = hangar::sub(route[i], route[i - 1]);
+            const int steps = int(std::ceil(hangar::length(delta) * 8 / pitch_m));
+            for (int j = 1; j <= steps; ++j) {
+                nodes.push_back(hangar::add(route[i - 1], hangar::scale(delta, float(j) / steps)));
+            }
+        }
+        constexpr Vector4 red{0.55f, 0.08f, 0.06f, 0}, rubber{0.05f, 0.05f, 0.055f, 0};
+        const bool flowing = xray && std::abs(current_A) > wireFlowThreshold_A;
+        twistedCable(mesh, nodes, radius_m, {1, 0, 0}, xray ? wireMaterial : rubber,
+                     xray ? wireMaterial : red, flowing ? std::optional{distance_m} : std::nullopt, pitch_m);
     }
 
     // Plates of corrugated iron, hanging from their nailed top edges and swung by the simulation.
@@ -3368,11 +3425,6 @@ namespace {
                              material);
             }
         }
-    }
-
-    // Where the ground power cart and the instrument desk stand beside the stand's deck (metres, x and y).
-    std::array<float, 2> cartSpot(const test_stand::Layout& stand) {
-        return {stand.deckX_m[0] - 1.0f, -(stand.deckHalfWidth_m + 1.3f)};
     }
 }
 
@@ -3418,7 +3470,7 @@ void EngineScene::resetHangar(const EngineSceneState<float>& state, float propel
         return fallback;
     };
     const auto& mount = stand.mount_m;
-    const auto cart = cartSpot(stand);
+    const auto cart = workshop::cartSpot(stand);
     const auto desk = workshop::consoleSpot(stand);
     const float floor = hall.floor_m;
     const auto add = [&](std::array<float, 3> anchor, std::array<float, 3> far, float radius, Vector4 a, Vector4 b,
@@ -3468,16 +3520,6 @@ void EngineScene::advanceHangar(float dt, const EngineSceneState<float>& state, 
     if (!(dt > 0)) {
         return;
     }
-    // The hall's coarse solver follows the stand's: the same propeller's loads drive both.
-    if (!airflow) {
-        hallAir.reset();
-        hallAirFollows = 0;
-    } else if (!hallAir || hallAirFollows != airflow->getInstanceId()) {
-        hallAir.reset();
-        hallAir = std::make_unique<CFD_simulation>(hangar::hallAirflowSettings(hall), airflow->getCoupling());
-        hallAir->start();
-        hallAirFollows = airflow->getInstanceId();
-    }
     const auto field = airflow ? airflow->getField() : nullptr;
     const auto hallField = hallAir ? hallAir->getField() : nullptr;
     const hangar::AirSampler sampler{field && !field->empty() ? field.get() : nullptr,
@@ -3503,7 +3545,6 @@ void EngineScene::advanceHangar(float dt, const EngineSceneState<float>& state, 
 
 void EngineScene::buildLamp(std::vector<EngineSceneVertex>& mesh, const EngineSceneState<float>& state) const {
     const float light = std::clamp(float(state.hangarLampLight), 0.0f, 1.5f);
-    const Vector3 anchor = toScene(lamp.getAnchor_m());
     const Vector3 bulb = toScene(lamp.getBulb_m());
     const auto axisArray = lamp.getAxis();
     const Vector3 axis{axisArray[0], axisArray[1], axisArray[2]};
@@ -3511,13 +3552,11 @@ void EngineScene::buildLamp(std::vector<EngineSceneVertex>& mesh, const EngineSc
     const Vector3 top = Vector3Subtract(bulb, Vector3Scale(axis, 0.13f * u));
     const Vector3 rim = Vector3Add(bulb, Vector3Scale(axis, 0.05f * u));
     // The flex from its hook on the runway, the shade's crown, the shade and the brass lamp holder.
-    if ((!xray && !editor) || xrayGroups[Group::electrics]) {
-        const auto hook = Vector3Add(anchor, {0, 0, 0.05f * u});
-        const bool cutaway = xray || editor;
-        tube(mesh, hook, top, 0.005f * u, 0.005f * u, cutaway ? wireMaterial : Vector4{0.06f, 0.05f, 0.05f, 0});
-        if (cutaway && state.hangarLampCurrent_A > wireFlowThreshold_A) {
-            wireBands(mesh, {top, hook}, 0.005f * u, wireMaterial, lampDashDistance_m);
-        }
+    if (!xray || xrayGroups[Group::electrics]) {
+        // A single continuous pair from the swinging holder through the hook to the cart.
+        auto route = lampFeed;
+        route.insert(route.begin(), hangar::sub(lamp.getBulb_m(), hangar::scale(axisArray, 0.13f)));
+        workshopCable(mesh, route, 0.009f, xray, state.hangarLampCurrent_A, lampDashDistance_m);
     }
     tube(mesh, Vector3Subtract(top, Vector3Scale(axis, 0.03f * u)), Vector3Add(top, Vector3Scale(axis, 0.02f * u)),
          0.022f * u, 0.028f * u, {0.30f, 0.27f, 0.22f, 0});
@@ -3536,8 +3575,8 @@ void EngineScene::buildHangar(std::vector<EngineSceneVertex>& mesh, const Engine
     wallPlateMesh(mesh, plates);
     const auto [rotation, offset] = blockPose(state);
     const Vector3 engineUp = Vector3Transform({0, 0, 1}, rotation);
-    if ((!xray && !editor) || xrayGroups[Group::electrics]) {
-        const bool cutawayFeed = xray || editor;
+    if (!xray || xrayGroups[Group::electrics]) {
+        const bool cutawayFeed = xray;
         const auto drawFeed = [&](const std::vector<Vector3>& points, float radius_m, Vector4 insulation,
                                   float current, double phase) {
             const float radius = radius_m * unitsPerMeter;
@@ -3547,11 +3586,19 @@ void EngineScene::buildHangar(std::vector<EngineSceneVertex>& mesh, const Engine
             }
             if (cutawayFeed && current > wireFlowThreshold_A) wireBands(mesh, points, radius, material, phase);
         };
-        drawFeed(lampFeed, 0.007f, {0.08f, 0.07f, 0.06f, 0}, state.hangarLampCurrent_A,
-                 lampDashDistance_m - Vector3Distance(toScene(lamp.getAnchor_m()), toScene(lamp.getBulb_m())) / unitsPerMeter);
-        drawFeed(radioFeed, 0.011f, dark, state.radioCurrent_A, radioDashDistance_m);
+        // Slow the AC reversal for visibility; DC bands keep moving towards the cart.
+        constexpr double slowMotion = 230.0;
+        const double cycles = state.time_s * WorkshopPower::gridFrequency_Hz / slowMotion;
+        const float reversal = std::sin(float(std::fmod(cycles, 1.0)) * 2 * PI);
+        drawFeed(mainsFeed, .012f, dark, state.primary_A,
+                 reversal * wireFlowSpeed(state.primary_A, 6e-6f) * .15f);
+        drawFeed(windingFeed, .014f, dark, state.secondary_A,
+                 reversal * wireFlowSpeed(state.secondary_A, 16e-6f) * .15f);
+        drawFeed(bridgeFeed, .014f, {.5f,.08f,.04f,0}, state.secondary_A, supplyDash_m);
+        drawFeed(regulatorFeed, .014f, {.5f,.08f,.04f,0}, state.secondary_A, supplyDash_m);
+        workshopCable(mesh, radioFeed, 0.011f, xray, state.radioCurrent_A, radioDashDistance_m);
         for (const auto& cable : cables) {
-            const bool cutaway = cable.groundPower && (xray || editor);
+            const bool cutaway = cable.groundPower && xray;
             const float current = state.electrics ? state.electrics->groundPowerCurrent_A : 0;
             const bool connected = state.electrics && state.electrics->groundPower.closed();
             const bool flowing = cutaway && connected && std::abs(current) > wireFlowThreshold_A;
@@ -3560,10 +3607,10 @@ void EngineScene::buildHangar(std::vector<EngineSceneVertex>& mesh, const Engine
                          flowing ? std::optional{groundPowerDashDistance_m} : std::nullopt);
         }
     }
-    if (((!xray && !editor) || xrayGroups[Group::fuel]) && fuelRoutes && state.fuelSupply) {
+    if ((!xray || xrayGroups[Group::fuel]) && fuelRoutes && state.fuelSupply) {
         const auto half = toScene(fuelTankHalf_m);
         const auto centre = toScene(fuelTankCentre_m);
-        const bool inside = xray || editor;
+        const bool inside = xray;
         const Vector4 paint = inside ? fuelGreen : Vector4{0.30f, 0.37f, 0.24f, 0};
         box(mesh, centre, half, paint);
         for (const float side : {-0.65f, 0.65f}) {
@@ -3604,7 +3651,7 @@ void EngineScene::updateLighting(const EngineSceneState<float>& state) {
     lighting.lampAxis = {axis[0], axis[1], axis[2]};
     // The flames light their surroundings blue and pink, flickering with them.
     lighting.flames.clear();
-    if ((xray || editor) && !xrayGroups[Group::gas]) {
+    if ((xray) && !xrayGroups[Group::gas]) {
         return;
     }
     const auto [rotation, offset] = blockPose(state);
@@ -3817,7 +3864,7 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
     rod(mesh, {anchor[0], anchor[1], runwayZ - 0.13f}, {anchor[0], anchor[1], anchor[2] + 0.05f}, 0.012f, ironwork);
     // The lamp's feed: along the runway to the nearest truss, across it to the wall, down a post, and over the
     // floor to the ground power cart whose loop it shares.
-    const auto cart = cartSpot(stand);
+    const auto cart = workshop::cartSpot(stand);
     const float trussX = h.aft_m + h.bay_m * std::round((cart[0] - h.aft_m) / h.bay_m);
     const std::array<std::array<float, 3>, 8> feed{{{anchor[0], anchor[1], anchor[2] + 0.05f},
                                                     {anchor[0], anchor[1] - 0.06f, runwayZ - 0.1f},
@@ -3827,13 +3874,39 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
                                                     {trussX + 0.15f, -(hw - 0.33f), F + 0.02f},
                                                     {cart[0] - 1.4f, cart[1], F + 0.02f},
                                                     {cart[0] - 0.6f, cart[1] - 0.2f, F + 0.5f}}};
-    lampFeed.clear();
-    for (const auto& point : feed) lampFeed.push_back(toScene(point));
+    lampFeed.assign(feed.begin(), feed.end());
 
-    // The ground power cart: an olive box of accumulators on four wheels, with its tow bar, dial and socket.
+    // The ground power cart: an olive converter cabinet on four wheels, with its tow bar, dial and socket.
     const Vector4 olive{0.30f, 0.34f, 0.22f, 0};
     block(mesh, {cart[0], cart[1], F + 0.55f}, {0.6f, 0.35f, 0.3f}, olive);
     block(mesh, {cart[0], cart[1], F + 0.87f}, {0.62f, 0.37f, 0.02f}, darkTimber);
+    // Cart-top isolation transformer, four stud diodes and finned regulator.
+    const float cx = cart[0], cy = cart[1], deck = F + .89f;
+    const Vector4 steel{.24f,.27f,.29f,0}, copper{.68f,.29f,.08f,0};
+    block(mesh, {cx-.37f,cy,deck+.16f}, {.18f,.09f,.16f}, steel);
+    for (float x : {cx-.46f,cx-.28f}) {
+        for (int i=0; i<10; ++i) {
+            block(mesh, {x,cy,deck+.062f+i*.022f}, {.078f,.115f,.009f}, copper);
+        }
+    }
+    block(mesh, {cx,cy,deck+.04f}, {.13f,.13f,.04f}, steel);
+    for (float x : {cx-.065f,cx+.065f}) {
+        for (float y : {cy-.065f,cy+.065f})
+            rod(mesh, {x,y,deck+.08f}, {x,y,deck+.15f}, .036f, copper);
+    }
+    block(mesh, {cx+.37f,cy,deck+.09f}, {.16f,.12f,.09f}, olive);
+    for (int i=0; i<10; ++i)
+        block(mesh, {cx+.235f+.03f*i,cy,deck+.21f}, {.007f,.12f,.04f}, steel);
+    block(mesh, {cx,-hw+.06f,F+.95f}, {.12f,.06f,.16f}, steel);
+    mainsFeed = {meters(cx,-hw+.12f,F+.95f), meters(cx,-hw+.22f,F+.025f),
+                 meters(cx-.69f,cy-.46f,F+.025f), meters(cx-.69f,cy,deck+.13f),
+                 meters(cx-.52f,cy,deck+.16f)};
+    windingFeed = {meters(cx-.28f,cy+.115f,deck+.16f), meters(cx-.21f,cy+.24f,deck+.16f),
+                   meters(cx-.065f,cy+.065f,deck+.15f)};
+    bridgeFeed = {meters(cx+.065f,cy+.065f,deck+.15f), meters(cx+.17f,cy+.22f,deck+.16f),
+                  meters(cx+.29f,cy+.12f,deck+.13f)};
+    regulatorFeed = {meters(cx+.44f,cy+.12f,deck+.13f), meters(cx+.44f,cy+.42f,deck+.09f),
+                     meters(cx+.44f,cy+.42f,F+.55f), meters(cx,cy+.39f,F+.55f)};
     for (const float wx : {-0.42f, 0.42f}) {
         for (const float wy : {-0.4f, 0.4f}) {
             rod(mesh, {cart[0] + wx, cart[1] + wy - 0.04f, F + 0.2f}, {cart[0] + wx, cart[1] + wy + 0.04f, F + 0.2f},
@@ -3884,8 +3957,8 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
         tube(mesh, Vector3Add(back, {0.40f * unitsPerMeter, 0, radio.height / 2}),
              Vector3Add(back, {0.55f * unitsPerMeter, 0, radio.height / 2 + 0.52f * unitsPerMeter}),
              0.008f * unitsPerMeter, 0.004f * unitsPerMeter, bright);
-        radioFeed = {meters(x, y + 0.27f, F + 0.84f), meters(x, y + 0.48f, F + 0.06f),
-                     meters(cart[0], cart[1], F + 0.06f), meters(cart[0] - 0.6f, cart[1] - 0.2f, F + 0.5f)};
+        const auto route = workshop::radioCableRoute(stand, F);
+        radioFeed.assign(route.begin(), route.end());
     }
 
     // The workbench against the left wall, its vice, and spanners hung on a board behind it.

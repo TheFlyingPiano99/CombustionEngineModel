@@ -8,6 +8,7 @@
 #include <vector>
 #include "engine_block.hpp"
 #include "view_settings.hpp"
+#include "workshop_power.hpp"
 #include "engine_schematic.hpp"
 #include "engine_toolbox.hpp"
 
@@ -68,6 +69,7 @@ struct ElectricDeviceReading {
 
 // The DC electrical system: battery, ground power, generator and the bus they feed.
 struct ElectricsReading {
+    float gridPower_W{}, mains_A{}, winding_A{}, bridge_V{}, target_V{}, cart_V{}, radio_W{};
     float nominalVoltage_V = 24;
     float busVoltage_V = 0;
     float batteryCharge = 0;                      // state of charge (0..1)
@@ -98,8 +100,20 @@ struct EditorReading {
     std::vector<EditorRow> rows;
 };
 
+struct AudioReading {
+    float volume = 0;                             // volume lever position (0..1)
+    bool muted = false;
+    bool tipVortexSound = true;                   // propeller tip vortex sound switched on
+    bool propwashSound = true;                    // propwash sound switched on
+    bool available = true;
+    float buffer_ms = 100;                   // audio queued ahead of playback; longer rides out stutter
+    float sampleRate_kHz = 25;               // exhaust pressure sampling rate = simulation step rate
+    bool sampleRateReduced = false;          // lowered automatically below the chosen rate against stutter
+};
+
 // Engine readings shown on the dashboard in one frame.
 struct EngineDashboardData {
+    WorkshopPower workshopPower;
     std::string engineName = "V8 AIRCRAFT ENGINE";
     std::string avatarName;                       // engineer avatar on the 3D test stand, shown in the avatar dialog
     EngineGaugeRanges ranges;
@@ -124,17 +138,10 @@ struct EngineDashboardData {
     std::optional<EngineBlockPose<float>> engineBlockPose;
     float throttle = 0;
     float mixture = 0;
-    float volume = 0;                             // volume lever position (0..1)
     float gearRatio = 1;                          // crankshaft speed / propeller speed
     float fuelReserve_kg = 0;                     // fuel left in the tank
     float fuelCapacity_kg = 0;                    // tank capacity; 0 hides the fuel reserve reading
-    bool muted = false;
-    bool tipVortexSound = true;                   // propeller tip vortex sound switched on
-    bool propwashSound = true;                    // propwash sound switched on
-    bool audioAvailable = true;
-    float audioBuffer_ms = 100;                   // audio queued ahead of playback; longer rides out stutter
-    float audioSampleRate_kHz = 25;               // exhaust pressure sampling rate = simulation step rate
-    bool audioSampleRateReduced = false;          // lowered automatically below the chosen rate against stutter
+    AudioReading audio;
     std::optional<view_settings::Settings> viewSettings;   // the 3D view's; empty hides its dialog buttons
     view_settings::Ranges viewRanges;
     std::optional<PropellerPitchReading> propellerPitch;   // empty for a fixed-pitch propeller: no pitch plate
@@ -177,6 +184,9 @@ struct EngineControlInput {
     bool toggleAllMagnetos = false;
     bool toggleClutch = false;
     bool togglePause = false;
+    enum class SupplyControl { none, lamp, tap, diode, regulator };
+    SupplyControl supplyControl = SupplyControl::none;
+    bool decreaseSupply = false;
     bool toggleBatteryMaster = false;             // electrics dialog switches
     bool toggleGroundPower = false;
     bool toggleGeneratorField = false;
@@ -224,18 +234,16 @@ struct EngineControlInput {
         E / Shift+E        next / previous engine type
         A / Shift+A        next / previous engineer avatar
         Esc                open the pause menu in the workshop; quit the standalone dashboard
-    Mouse: drag the levers, click the magneto switches, the mute lamp and the propeller sound lamps, hold the starter
+    Mouse: drag the levers, click the magneto switches, hold the starter
     switch up or down (or the electric starter button), click the gear ratio arrows or turn the mouse wheel over the
-    gear ratio window, click the arrows on the engine name plate, the audio buffer and sample rate plates (or turn
+    gear ratio window, click the arrows on the engine name plate, the AUDIO menu buffer and sample rate controls (or turn
     the mouse wheel over them), hold the pitch plate's arrows (or turn the mouse wheel over it).
 
-    The PLOTS button opens the strip charts, the exhaust oscilloscope and the engine block pose in a floating
-    window (also without the 3D view).
-    The CAMERA, SMOKE, AVATAR and OBSTACLE buttons in the header open floating dialogs for the 3D view: drag them by
+    PLOTS and ELECTRIC replace the instrument face. RETURN restores the instruments.
+    The CAMERA, SMOKE, AVATAR, OBSTACLE and AUDIO buttons in the header open floating dialogs for the 3D view: drag them by
     their title bars, close them with their X. Their sliders are dragged (or turned with the mouse wheel), their
     lamps and buttons clicked. Several can be open at once; the one clicked last is on top. ELECTRIC shows the
-    electrical system and its switches. The on-screen EDITOR toggle enables the desk's engine blueprint and
-    inspector, and lets you select engine parts from the engine camera.
+    electrical system and its switches. The desk shows the blueprint and inspector. X-ray lets you select parts in 3D.
 */
 class GUI {
 public:
@@ -257,7 +265,7 @@ public:
     void draw(const EngineDashboardData& data, bool desk = true, bool active = true);
     void cancelInteraction();
 #ifdef ENGINE_VULKAN_VIEW
-    enum class WorkshopMenu { camera, smoke, avatar, obstacle };
+    enum class WorkshopMenu { camera, smoke, avatar, obstacle, audio };
     void toggleWorkshopMenu(WorkshopMenu menu);
     bool workshopMenuOpen(WorkshopMenu menu) const;
     bool readWorkshopMenus(EngineControlInput& input);
@@ -281,11 +289,12 @@ private:
         float cylinderHeadTemperature_K;
         float oilTemperature_K;
         float coolantTemperature_K;
+        float x_mm = 0, y_mm = 0, z_mm = 0;
     };
 
     // The floating configuration dialogs of the 3D view.
-    enum class Dialog { camera, smoke, avatar, obstacle, electrics, editor, plots };
-    static constexpr std::size_t dialogCount = 7;
+    enum class Dialog { camera, smoke, avatar, obstacle, audio, editor };
+    static constexpr std::size_t dialogCount = 6;
     struct DialogState {
         bool open = false;
         bool placed = false;
@@ -295,8 +304,9 @@ private:
     // Handles the mouse over the open dialogs; true when they took it, so the panel underneath ignores it.
     bool readDialogInput(EngineControlInput& input, bool desk, bool workshop = false);
     void drawDialogs(const EngineDashboardData& data, bool desk, bool workshop = false);
-    void drawBreakerPanel(const EngineDashboardData& data);
-    bool breakerPanel = false;
+    void drawConsolePage(const EngineDashboardData& data);
+    enum class ConsolePage { instruments, electric, plots };
+    ConsolePage consolePage = ConsolePage::instruments;
     std::size_t breakerFirstRow = 0;
     bool dialogAvailable(std::size_t dialog) const;
     void setEditorOpen(bool open);
@@ -331,7 +341,7 @@ private:
 
     std::deque<HistoryPoint> history;
     int draggedLever = -1;
-    bool draggingVolume = false;
+    AudioReading shownAudio;
     std::array<DialogState, dialogCount> dialogs{};
     std::vector<Dialog> dialogOrder;              // open dialogs, the topmost last
     int draggedDialog = -1;                       // dialog dragged by its title bar

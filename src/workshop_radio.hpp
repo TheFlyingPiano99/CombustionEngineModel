@@ -59,7 +59,7 @@ namespace workshop_radio {
     public:
         explicit Player(std::filesystem::path directory);
         ~Player();
-        void update(bool on, bool audible, float frequency_kHz, float supply);
+        void update(bool on, bool audible, float frequency_kHz, float supply, float volume = 1);
         std::string message() const;
     private:
         struct Impl;

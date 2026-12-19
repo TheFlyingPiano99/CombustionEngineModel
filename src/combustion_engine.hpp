@@ -299,6 +299,8 @@ public:
             state.hangarLampLight = status.hangarLampLight;
             state.hangarLampCurrent_A = status.hangarLampCurrent_A;
             state.radioCurrent_A = status.radioCurrent_A;
+            state.primary_A = status.primary_A;
+            state.secondary_A = status.secondary_A;
         }
         return state;
     }
@@ -972,6 +974,11 @@ public:
         requireElectrics().setGroundPower(connected);
     }
 
+    void setWorkshopPower(const WorkshopPower& settings) {
+        const auto lock = lockState();
+        if (electrics) electrics->setWorkshopPower(settings);
+    }
+
     void setWorkshopRadio(bool on) {
         const auto lock = lockState();
         if (electrics) electrics->setWorkshopRadio(on);
@@ -1411,6 +1418,13 @@ public:
         bool variablePitch = true;      // false: a fixed-pitch propeller, the rest stays at the design angle
     };
 
+    std::optional<PropellerParameters<T>> getPropellerParameters() const {
+        const auto lock = lockState();
+        const auto* propeller = driveshaft ? std::as_const(*driveshaft).getPropeller() : nullptr;
+        if (!propeller) return std::nullopt;
+        return propeller->getParameters();
+    }
+
     std::optional<PropellerPitchStatus> getPropellerPitchStatus() const {
         const auto lock = lockState();
         const auto* propeller = driveshaft ? std::as_const(*driveshaft).getPropeller() : nullptr;
@@ -1469,6 +1483,13 @@ public:
     */
     void startPressureRecording(std::vector<std::size_t> pipeIds, double samplePeriod_s,
                                 std::size_t maxBufferedSamples = std::size_t(1) << 20) {
+        startExhaustRecording(std::move(pipeIds), {}, samplePeriod_s, maxBufferedSamples);
+    }
+
+    // Sample internal pressure and the signed sum of distinct outward flows on the same clock.
+    void startExhaustRecording(std::vector<std::size_t> pipeIds, std::vector<std::size_t> outlets,
+                                double samplePeriod_s,
+                                std::size_t maxBufferedSamples = std::size_t(1) << 20) {
         if (!std::isfinite(samplePeriod_s) || samplePeriod_s <= 0 || pipeIds.empty() || maxBufferedSamples == 0) {
             throw std::invalid_argument("Pressure recording needs pipes, a positive sample period and buffer size");
         }
@@ -1478,7 +1499,13 @@ public:
                 throw std::out_of_range("Invalid pipe ID for pressure recording");
             }
         }
-        PressureRecording recording{std::move(pipeIds), samplePeriod_s, simulatedTime_s, 0, maxBufferedSamples, 0, {}};
+        PressureRecording recording{std::move(pipeIds), samplePeriod_s, simulatedTime_s, 0, maxBufferedSamples};
+        for (auto id : outlets) {
+            if (id >= connections.size()) throw std::out_of_range("Invalid exhaust outlet");
+            auto& ids = recording.outlets;
+            if (std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
+        }
+        if (!outlets.empty()) recording.flow.reserve(std::min<std::size_t>(maxBufferedSamples, 65536));
         recording.samples.reserve(std::min<std::size_t>(maxBufferedSamples, 65536));
         pressureRecording = std::move(recording);
         recordPressureSamples(T(0), meanRecordedPressure(), T(0));
@@ -1490,7 +1517,8 @@ public:
     }
 
     // Appends the samples recorded since the previous call to destination and returns how many were added.
-    std::size_t takeRecordedPressureSamples(std::vector<float>& destination) {
+    std::size_t takeRecordedPressureSamples(std::vector<float>& destination,
+                                            std::vector<float>* outletFlow_kg_s = nullptr) {
         const auto lock = lockState();
         if (!pressureRecording) {
             return 0;
@@ -1499,6 +1527,9 @@ public:
         destination.insert(destination.end(), samples.begin(), samples.end());
         const std::size_t count = samples.size();
         samples.clear();
+        auto& flow = pressureRecording->flow;
+        if (outletFlow_kg_s) outletFlow_kg_s->insert(outletFlow_kg_s->end(), flow.begin(), flow.end());
+        flow.clear();
         return count;
     }
 
@@ -1542,6 +1573,8 @@ public:
         std::size_t maxBufferedSamples;
         std::size_t droppedSamples = 0;
         std::vector<float> samples;
+        std::vector<std::size_t> outlets;
+        std::vector<float> flow;
     };
 
     struct ThrottleControl {
@@ -2155,6 +2188,7 @@ public:
     }
 
     void evolveStateUnlocked(T timeStep_s) {
+        const T flowBefore = pressureRecording ? recordedFlow() : T(0);
         const T pressureBefore = pressureRecording ? meanRecordedPressure() : T(0);
         if (crankshaft && crankshaftExternalTorque_Nm != T(0)) {
             crankshaft->applyTorque_Nm(crankshaftExternalTorque_Nm);
@@ -2204,7 +2238,7 @@ public:
         }
         simulatedTime_s += double(timeStep_s);
         if (pressureRecording) {
-            recordPressureSamples(pressureBefore, meanRecordedPressure(), timeStep_s);
+            recordPressureSamples(pressureBefore, meanRecordedPressure(), timeStep_s, flowBefore);
         }
     }
 
@@ -2216,8 +2250,15 @@ public:
         return sum / T(pressureRecording->pipeIds.size());
     }
 
+    T recordedFlow() const {
+        T sum = 0;
+        for (auto id : pressureRecording->outlets) sum += connections[id].getMassFlowRate_kg_s();
+        return sum;
+    }
+
     // Emits the samples falling into the step that just ended at simulatedTime_s.
-    void recordPressureSamples(T pressureBefore, T pressureAfter, T timeStep_s) {
+    void recordPressureSamples(T pressureBefore, T pressureAfter, T timeStep_s, T flowBefore = T(0)) {
+        const T flowAfter = recordedFlow();
         auto& recording = *pressureRecording;
         const double stepStart_s = simulatedTime_s - double(timeStep_s);
         while (true) {
@@ -2231,6 +2272,9 @@ public:
             const double pressure = double(pressureBefore) + (double(pressureAfter) - double(pressureBefore)) * fraction;
             if (recording.samples.size() < recording.maxBufferedSamples) {
                 recording.samples.push_back(static_cast<float>(pressure));
+                if (!recording.outlets.empty()) {
+                    recording.flow.push_back(float(flowBefore + (flowAfter - flowBefore) * fraction));
+                }
             } else {
                 ++recording.droppedSamples;
             }

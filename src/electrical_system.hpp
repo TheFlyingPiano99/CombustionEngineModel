@@ -1,4 +1,5 @@
 #pragma once
+#include "workshop_power.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -117,6 +118,7 @@ struct ElectricalStatus {
     T hangarLampLight = T(0);                       // light output over the lamp's rated output
     T radioVoltage_V = T(0);
     T radioCurrent_A = T(0);
+    T primary_A{}, secondary_A{}, rectified_V{}, regulated_V{}, gridPower_W{};
 };
 
 template<class T>
@@ -191,6 +193,7 @@ public:
     void setBatteryMaster(bool on) { batteryMaster = on; }
     void setGroundPower(bool connected) { groundPower.set(connected); }
     void setWorkshopRadio(bool on) { workshopRadio = on; }
+    void setWorkshopPower(const WorkshopPower& settings) { workshop = settings; }
     void setGeneratorField(bool on) { generatorField = on; }
     void switchOff() {
         batteryMaster = generatorField = false;
@@ -362,6 +365,11 @@ public:
         status.hangarLampLight = lampLight;
         status.radioVoltage_V = workshopRadio ? std::max(T(0), lampVoltage_V()) : T(0);
         status.radioCurrent_A = status.radioVoltage_V * radioConductance_S();
+        status.rectified_V = bridgeVoltage();
+        status.regulated_V = regulatedVoltage();
+        status.secondary_A = std::max(T(0), cartCurrent_A) + status.hangarLampCurrent_A + status.radioCurrent_A;
+        status.primary_A = status.secondary_A * turnsRatio() / T(0.95); // transformer efficiency
+        status.gridPower_W = WorkshopPower::gridVoltage_V * status.primary_A * bridgeFactor;
         return status;
     }
 
@@ -414,17 +422,32 @@ private:
     // The cart's EMF with its lamp: a Thevenin source behind the cart's resistance in parallel with the lamp.
     T lampConductance_S() const {
         const T v = parameters.groundPowerVoltage_V;
-        return parameters.hangarLampPower_W / (v * v);
+        return !workshop.lamp ? T(0) : parameters.hangarLampPower_W / (v * v);
     }
     T radioConductance_S() const {
         const T v = parameters.groundPowerVoltage_V;
-        return workshopRadio ? T(35) / (v * v) : T(0);
+        // Heater and receiver idle draw plus estimated amplifier power at nominal programme level.
+        return workshopRadio ? (T(15) + T(20) * workshop.volume * workshop.volume) / (v * v) : T(0);
     }
     T cartLoadFactor() const {
         return T(1) + parameters.groundPowerResistance_Ohm * (lampConductance_S() + radioConductance_S());
     }
+    // Choke-input full-wave bridge, continuous conduction. The low-voltage
+    // winding is tapped for the engine profile. Two diodes conduct at a time.
+    T turnsRatio() const {
+        return (parameters.groundPowerVoltage_V > T(20) ? T(36) : T(20)) * workshop.tap / T(230);
+    }
+    // Continuous choke current gives a square line current in phase with
+    // the sinusoidal voltage. Its true power factor is 2 sqrt(2) / pi.
+    static constexpr T bridgeFactor = T(0.900316316);
+    T bridgeVoltage() const {
+        return std::max(T(0), bridgeFactor * WorkshopPower::gridVoltage_V * turnsRatio() - T(2) * workshop.diode);
+    }
+    T regulatedVoltage() const {
+        return std::clamp(bridgeVoltage() - T(1), T(0), parameters.groundPowerVoltage_V * T(workshop.trim));
+    }
     T openCartVoltage_V() const {
-        return parameters.groundPowerVoltage_V / cartLoadFactor();
+        return regulatedVoltage() / cartLoadFactor();
     }
     T cartResistance_Ohm() const {
         return parameters.groundPowerResistance_Ohm / cartLoadFactor();
@@ -433,7 +456,7 @@ private:
         return openCartVoltage_V() - cartCurrent_A * cartResistance_Ohm();
     }
     T lampTarget(T voltage_V) const {
-        return std::pow(std::max(T(0), voltage_V) / parameters.groundPowerVoltage_V, T(3.4));   // tungsten
+        return !workshop.lamp ? T(0) : std::pow(std::max(T(0), voltage_V) / parameters.groundPowerVoltage_V, T(3.4));   // tungsten
     }
     void stepLamp(T timeStep_s, T voltage_V) {
         lampLight += -std::expm1(-timeStep_s / parameters.lampFilamentTime_s) * (lampTarget(voltage_V) - lampLight);
@@ -590,6 +613,7 @@ private:
     bool winding = false;
     bool batteryMaster = true;
     engine_components::Switch groundPower;
+    WorkshopPower workshop;
     bool workshopRadio = false;
     bool generatorField = true;
     bool generatorOnline = false;

@@ -70,6 +70,29 @@ namespace workshop {
                 floor_m * unit};
     }
 
+    inline std::array<float, 2> cartSpot(const test_stand::Layout& stand) {
+        return {stand.deckX_m[0] - 1.0f, -(stand.deckHalfWidth_m + 1.3f)};
+    }
+
+    // From the back of the receiver, clear the tabletop before dropping to
+    // the floor. Pass behind both benches and around the aft edge of the deck.
+    inline std::array<std::array<float, 3>, 9> radioCableRoute(const test_stand::Layout& stand, float floor_m) {
+        const auto radio = surface(Station::radio, stand, floor_m);
+        const auto [cx, cy] = cartSpot(stand);
+        const float x = radio.center.x / unit, y = radio.center.y / unit;
+        const float behind = y + (tableOffset.y + tableHalfDepth) / unit + 0.22f;
+        const float aft = cx - 0.95f, z = floor_m + 0.016f;
+        return {{{x, y + 2 * radio.boardHalfDepth / unit, floor_m + 0.94f},
+                 {x, behind - 0.12f, floor_m + 0.84f},
+                 {x, behind, floor_m + 0.69f},
+                 {x, behind, z + 0.10f},
+                 {x - 0.10f, behind, z},
+                 {aft + 0.15f, behind, z},
+                 {aft, behind - 0.15f, z},
+                 {aft, cy + 0.28f, z},
+                 {cx - 0.60f, cy + 0.18f, floor_m + 0.50f}}};
+    }
+
     inline std::optional<float> boxHit(Vector3 origin, Vector3 ray, Vector3 half) {
         float first = 0, last = std::numeric_limits<float>::infinity();
         const std::array o{origin.x, origin.y, origin.z}, d{ray.x, ray.y, ray.z}, h{half.x, half.y, half.z};

@@ -86,7 +86,7 @@ namespace {
         }
     }
 
-    void floorDraggingProjectsAndKeepsTheRakeInItsDomain() {
+    void floorDraggingUsesSharedWorkshopArea() {
         const auto hit = workshop::floorPoint({1, 2, 4}, {0.5f, -0.5f, -1}, 0);
         require(hit && hit->x == 3 && hit->y == 0, "Dragging must project the pointer onto the deck");
         require(!workshop::floorPoint({0, 0, 4}, {1, 0, 0}, 0) &&
@@ -97,10 +97,72 @@ namespace {
         require(std::abs(moved.x_m - base.x_m - 0.3f) < 1e-5f &&
                 std::abs(moved.first_m[0] - base.first_m[0] - 0.5f) < 1e-5f &&
                 moved.first_m[1] == base.first_m[1], "Dragging a horizontal rake must not change nozzle height");
-        const auto edge = test_stand::smokeRake(model, 2.1f, 0, true, 1, {100, 100});
-        const auto domain = test_stand::airflowDomain(model, 2.1f);
-        require(edge.x_m < domain.max_m[0] && edge.last_m[0] < domain.max_m[1],
-                "Dragged nozzles must stay inside the airflow domain");
+        using namespace test_stand;
+        for (auto engine : {EngineSceneModel::v8, EngineSceneModel::v12, EngineSceneModel::singleTwoStroke}) {
+            const float diameter = engine == EngineSceneModel::v12 ? 3.4f : engine == model ? 2.1f : .45f;
+            const auto limits = flowObstacleOffsetRange(engine, diameter);
+            for (int i : {0, 1}) {
+                const float far = i ? 100.f : -100.f;
+                const auto feet = clampToWorkshop({far, far});
+                const auto rake = smokeRake(engine, diameter, 0, true, 2.5f, {far, far});
+                const auto post = smokeRake(engine, diameter, far, false, 1, {far, 0});
+                FlowObstaclePose pose;
+                pose.offset_m = {limits[0][i], limits[1][i], 0};
+                const auto centre = flowObstacle(engine, diameter, pose).centre_m;
+                require(std::abs(centre[0] - feet[0]) < 1e-5f && std::abs(centre[1] - feet[1]) < 1e-5f &&
+                        post.x_m == feet[0] && post.first_m[0] == feet[1] && rake.x_m == feet[0] &&
+                        std::abs((rake.first_m[0] + rake.last_m[0]) / 2 - feet[1]) < 1e-5f,
+                        "Engineer, obstacle and both rake orientations must share the same floor limits");
+                require(i ? feet[0] > layout(engine).propellerHubX_m : feet[0] < layout(engine).deckX_m[0],
+                        "Shared travel must reach ahead of the propeller and behind the stand");
+            }
+        }
+    }
+
+    void radioCableClearsStand() {
+        for (auto model : {EngineSceneModel::v8, EngineSceneModel::v12, EngineSceneModel::singleTwoStroke}) {
+            const auto stand = test_stand::layout(model);
+            const auto route = workshop::radioCableRoute(stand, -2.f);
+            const auto cart = workshop::cartSpot(stand);
+            require(route.front()[0] == workshop::surface(workshop::Station::radio, stand, -2.f).center.x /
+                                            workshop::unit &&
+                    route.back()[0] == cart[0] - .60f, "Radio pair must run from receiver to cart");
+            // Both ends of every straight run must clear the same edge, including the insulation.
+            constexpr float gap = .02f;
+            for (std::size_t i = 1; i < route.size(); ++i) {
+                const auto& a = route[i - 1];
+                const auto& b = route[i];
+                require(std::min(a[1], b[1]) > stand.deckHalfWidth_m + gap ||
+                        std::max(a[0], b[0]) < stand.deckX_m[0] - gap,
+                        "Radio cable must pass behind the benches and around the engine deck");
+            }
+        }
+    }
+
+    void workshopEquipmentAcrossEngines() {
+        using namespace test_stand;
+        for (const auto model : {EngineSceneModel::v8, EngineSceneModel::v12, EngineSceneModel::singleTwoStroke}) {
+            const float diameter = model == EngineSceneModel::v12 ? 3.4f :
+                model == EngineSceneModel::v8 ? 2.1f : .45f;
+            for (const bool level : {false, true}) {
+                const auto reference = smokeRake(EngineSceneModel::v8, 2.1f, .4f, level, 1.5f, {.3f, .45f});
+                const auto rake = smokeRake(model, diameter, .4f, level, 1.5f, {.3f, .45f});
+                require(rake.x_m == reference.x_m && rake.count == reference.count, "Rake must keep its position");
+                for (int i = 0; i < rake.count; ++i) {
+                    const auto a = rake.nozzle(i), b = reference.nozzle(i);
+                    require(a[0] == b[0] && std::abs((a[1] - floorHeight_m(model, diameter)) -
+                            (b[1] - floorHeight_m(EngineSceneModel::v8, 2.1f))) < 1e-5f,
+                            "Nozzles must retain their spacing and height above the workshop floor");
+                }
+            }
+            const auto stand = layout(model);
+            const auto area = movementArea;
+            require(area.x_m[0] < stand.deckX_m[0] && area.y_m[1] > stand.deckHalfWidth_m &&
+                    area.y_m[0] < -stand.deckHalfWidth_m, "Engineer must be able to leave the stand");
+            auto engineer = makeEngineer(model, diameter, std::array<float, 2>{-3.f, 4.f});
+            require(engineer.getFeet_m()[2] == floorHeight_m(model, diameter),
+                    "Engineer must stand on the hangar floor beyond the deck");
+        }
     }
 
     void switchboardOwnsConsoleInputOnlyWhenOpen() {
@@ -122,10 +184,124 @@ namespace {
         click(electricButton, false);
         require(!click(batteryTile, true).toggleBatteryMaster, "The desk cannot open the console switchboard");
         click(electricButton, true);
+        data.electrics->gridPower_W = 630.f;
+        gui.draw(data, false);
+        using Supply = EngineControlInput::SupplyControl;
+        const Vector2 tapUp{600, 710};
+        require(click({95, 710}, true).supplyControl == Supply::lamp, "Lamp belongs to the electric page");
+        const auto up = click(tapUp, true);
+        const auto down = click({360, 710}, true);
+        require(up.supplyControl == Supply::tap && !up.decreaseSupply &&
+                down.supplyControl == Supply::tap && down.decreaseSupply, "Tap arrows must adjust in opposite directions");
+        require(click({900, 710}, true).supplyControl == Supply::diode &&
+                click({1210, 710}, true).supplyControl == Supply::regulator, "Converter controls must be reachable");
         require(click(batteryTile, true).toggleBatteryMaster, "The open switchboard must route breaker clicks to the engine");
         require(!click(batteryTile, false).toggleBatteryMaster, "A console breaker is not active on the desk");
         click(electricButton, true);
         require(!click(batteryTile, true).toggleBatteryMaster, "Return must restore the instrument face and its input");
+        require(click(tapUp, true).supplyControl == Supply::none, "Hidden supply controls cannot be clicked");
+        click({143, 64}, true);
+        gui.draw(data, false);
+        click(electricButton, true);
+        require(!click(batteryTile, true).toggleBatteryMaster, "Return from plots must restore the instruments");
+        click(electricButton, true);
+        require(click(batteryTile, true).toggleBatteryMaster, "Electric must reopen after leaving plots");
+    }
+
+    void recorderFollowsSimulationTime() {
+        using namespace workshop_ui;
+        Canvas canvas;
+        canvas.start(width, height);
+        Input input;
+        Frame frame(canvas, input);
+        GUI gui;
+        EngineDashboardData data;
+        data.engineBlockPose.emplace();
+        data.exhaustPressureWave_kPa.assign(5000, 100.f);
+        data.exhaustPressureWave_kPa[321] = 120.f;
+        gui.update(data, 0);
+        input.mouse = {143, 64};
+        input.clicked[MOUSE_BUTTON_LEFT] = input.buttons[MOUSE_BUTTON_LEFT] = true;
+        gui.readInput(0, false, false, false, true);
+        const auto record = [&] {
+            canvas.start(width, height);
+            gui.update(data, .02f);
+            gui.draw(data, false);
+            std::vector<float> positions;
+            for (const auto& vertex : canvas.vertices) {
+                const auto p = vertex.position;
+                require(std::isfinite(p.x) && std::isfinite(p.y), "Recorder geometry must be finite");
+                if (p.y > 90) {
+                    positions.push_back(p.x);
+                    positions.push_back(p.y);
+                }
+            }
+            return positions;
+        };
+        data.simulatedTime_s = 1;
+        data.crankshaftRPM = 1200;
+        const auto moving = record();
+        data.paused = true;
+        require(!moving.empty() && record() == moving, "Paper and pens must freeze with simulation time");
+        data.paused = false;
+        data.simulatedTime_s += .021;
+        require(record() != moving, "Advancing time must feed paper even at constant speed");
+        data.simulatedTime_s = 0;
+        require(record().size() < moving.size(), "Reset must discard the previous ink history");
+    }
+
+    void audioMenuOwnsPlaybackControls() {
+        using namespace workshop_ui;
+        Canvas canvas;
+        Input pointer;
+        canvas.start(width, height);
+        Frame frame(canvas, pointer);
+        GUI gui;
+        EngineDashboardData data;
+        data.viewSettings.emplace();
+        data.editor.emplace();
+        gui.update(data, 0);
+        gui.toggleWorkshopMenu(GUI::WorkshopMenu::audio);
+        const auto click = [&](int row, float x) {
+            pointer.mouse = {x, 280.f + 28 * row};
+            pointer.buttons[MOUSE_BUTTON_LEFT] = pointer.clicked[MOUSE_BUTTON_LEFT] = true;
+            EngineControlInput input;
+            require(gui.readWorkshopMenus(input), "Audio controls must capture the pointer above the stations");
+            pointer.buttons[MOUSE_BUTTON_LEFT] = pointer.clicked[MOUSE_BUTTON_LEFT] = false;
+            EngineControlInput released;
+            gui.readWorkshopMenus(released);
+            return input;
+        };
+        const auto volume = click(0, 971).volumePosition;
+        require(volume && std::abs(*volume - .5f) < .02f, "Audio slider must set engine volume");
+        require(click(1, 960).toggleMute && click(2, 960).toggleTipVortexSound && click(3, 960).togglePropwashSound,
+                "The Audio window must own the mute and propeller switches");
+        require(click(4, 930).audioBufferChange == -1 && click(5, 1090).audioSampleRateChange == 1,
+                "Audio steppers must route buffer and sample-rate changes");
+        gui.drawWorkshopMenus(data);
+        gui.toggleWorkshopMenu(GUI::WorkshopMenu::camera);
+        require(!gui.workshopMenuOpen(GUI::WorkshopMenu::audio), "Another menu must close Audio");
+    }
+
+    void draftingDeskUsesSpaceBelowProperties() {
+        using namespace workshop_ui;
+        Canvas canvas;
+        Input pointer;
+        canvas.start(width, height);
+        Frame frame(canvas, pointer);
+        GUI gui;
+        EngineSceneState<float> scene;
+        scene.layout = std::make_shared<EngineLayout<float>>();
+        EngineDashboardData data;
+        data.viewSettings.emplace();
+        data.editor.emplace();
+        data.schematicScene = &scene;
+        gui.update(data, 0);
+        gui.draw(data, true);
+        pointer.buttons[MOUSE_BUTTON_LEFT] = pointer.clicked[MOUSE_BUTTON_LEFT] = true;
+        pointer.mouse = {1140, 720};
+        require(gui.readInput(0, false, true, true).schematicSelection.has_value(),
+                "The exposed right side must accept drawing clicks");
     }
 
     void radioReceptionRespondsToTuningAndSupply() {
@@ -173,9 +349,14 @@ int main() {
         pickingMatchesMountedDrawing();
         schematicScissorClipsGeometry();
         stationSelectionUsesPhysicalFurniture();
-        floorDraggingProjectsAndKeepsTheRakeInItsDomain();
+        floorDraggingUsesSharedWorkshopArea();
         radioReceptionRespondsToTuningAndSupply();
+        radioCableClearsStand();
+        workshopEquipmentAcrossEngines();
         switchboardOwnsConsoleInputOnlyWhenOpen();
+        recorderFollowsSimulationTime();
+        audioMenuOwnsPlaybackControls();
+        draftingDeskUsesSpaceBelowProperties();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;
