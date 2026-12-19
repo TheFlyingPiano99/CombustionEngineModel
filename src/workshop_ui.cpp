@@ -141,8 +141,16 @@ namespace workshop_ui {
         bounds = clip = {0, 0, w, h};
         additive = false;
     }
-    Frame::Frame(Canvas& c, Input& i) { canvas = &c; input = &i; }
-    Frame::~Frame() { canvas = nullptr; input = nullptr; }
+    Frame::Frame(Canvas& c, Input& i) : previousCanvas(canvas), previousInput(input) {
+        canvas = &c;
+        input = &i;
+    }
+
+    Frame::~Frame() {
+        canvas = previousCanvas;
+        input = previousInput;
+    }
+
     int screenWidth() { return int(canvas->bounds.width); }
     int screenHeight() { return int(canvas->bounds.height); }
     float frameTime() { return input->seconds; }

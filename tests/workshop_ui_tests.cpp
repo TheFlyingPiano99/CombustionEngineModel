@@ -11,6 +11,23 @@ namespace {
         if (!condition) throw std::runtime_error(message);
     }
 
+    void nestedFrameRestoresConsole() {
+        using namespace workshop_ui;
+        Canvas console, menu;
+        console.start(width, height);
+        menu.start(500, 300);
+        Input controls, pointer;
+        controls.seconds = 0.02f;
+        pointer.seconds = 0.01f;
+        Frame outer(console, controls);
+        {
+            Frame inner(menu, pointer);
+            require(screenWidth() == 500 && frameTime() == pointer.seconds, "Menu must use its own frame");
+        }
+        require(screenWidth() == width && frameTime() == controls.seconds,
+                "Leaving the menu must restore the console canvas and input");
+    }
+
     void pickingMatchesMountedDrawing() {
         using namespace workshop_ui;
         const auto stand = test_stand::layout(EngineSceneModel::v8);
@@ -86,6 +103,31 @@ namespace {
                 "Dragged nozzles must stay inside the airflow domain");
     }
 
+    void switchboardOwnsConsoleInputOnlyWhenOpen() {
+        using namespace workshop_ui;
+        Canvas canvas;
+        canvas.start(width, height);
+        Input pointer;
+        pointer.buttons[MOUSE_BUTTON_LEFT] = pointer.clicked[MOUSE_BUTTON_LEFT] = true;
+        Frame frame(canvas, pointer);
+        GUI gui;
+        EngineDashboardData data;
+        data.electrics.emplace();
+        gui.update(data, 0);
+        const Vector2 electricButton{67, 64}, batteryTile{66, 193};
+        const auto click = [&](Vector2 at, bool console) {
+            pointer.mouse = at;
+            return gui.readInput(0, false, !console, false, console);
+        };
+        click(electricButton, false);
+        require(!click(batteryTile, true).toggleBatteryMaster, "The desk cannot open the console switchboard");
+        click(electricButton, true);
+        require(click(batteryTile, true).toggleBatteryMaster, "The open switchboard must route breaker clicks to the engine");
+        require(!click(batteryTile, false).toggleBatteryMaster, "A console breaker is not active on the desk");
+        click(electricButton, true);
+        require(!click(batteryTile, true).toggleBatteryMaster, "Return must restore the instrument face and its input");
+    }
+
     void radioReceptionRespondsToTuningAndSupply() {
         using namespace workshop_radio;
         const auto tuned = reception(950);
@@ -98,31 +140,6 @@ namespace {
             for (unsigned i = 0; i < Receiver::sampleRate; ++i) {
                 const auto signal = receiver.process(0, strength, supply);
                 if (i >= Receiver::sampleRate / 2) sum += signal * signal;
-            }
-
-            void switchboardOwnsConsoleInputOnlyWhenOpen() {
-                using namespace workshop_ui;
-                Canvas canvas;
-                canvas.start(width, height);
-                Input pointer;
-                pointer.buttons[MOUSE_BUTTON_LEFT] = pointer.clicked[MOUSE_BUTTON_LEFT] = true;
-                Frame frame(canvas, pointer);
-                GUI gui;
-                EngineDashboardData data;
-                data.electrics.emplace();
-                gui.update(data, 0);
-                const Vector2 electricButton{67, 64}, batteryTile{66, 193};
-                const auto click = [&](Vector2 at, bool console) {
-                    pointer.mouse = at;
-                    return gui.readInput(0, false, !console, false, console);
-                };
-                click(electricButton, false);
-                require(!click(batteryTile, true).toggleBatteryMaster, "The desk cannot open the console switchboard");
-                click(electricButton, true);
-                require(click(batteryTile, true).toggleBatteryMaster, "The open switchboard must route breaker clicks to the engine");
-                require(!click(batteryTile, false).toggleBatteryMaster, "A console breaker is not active on the desk");
-                click(electricButton, true);
-                require(!click(batteryTile, true).toggleBatteryMaster, "Return must restore the instrument face and its input");
             }
             return std::sqrt(sum / (Receiver::sampleRate / 2));
         };
@@ -152,6 +169,7 @@ namespace {
 
 int main() {
     try {
+        nestedFrameRestoresConsole();
         pickingMatchesMountedDrawing();
         schematicScissorClipsGeometry();
         stationSelectionUsesPhysicalFurniture();
