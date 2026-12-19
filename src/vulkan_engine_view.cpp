@@ -1,6 +1,10 @@
 #include <raylib.h>  // ahead of raymath, for its image decoders
 #include "vulkan_engine_view.hpp"
 #include "engine_scene.hpp"
+#include "gui.hpp"
+#include "workshop_layout.hpp"
+#include "workshop_radio.hpp"
+#include "workshop_ui.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -21,6 +25,13 @@
 #include <GLFW/glfw3.h>
 
 namespace {
+    struct GlfwSession {
+        GlfwSession() {
+            if (!glfwInit()) throw std::runtime_error("Could not initialize GLFW");
+        }
+        ~GlfwSession() { glfwTerminate(); }
+    };
+
     constexpr auto forever = std::numeric_limits<uint64_t>::max();
     // Motion blur: the fast movers - the propeller and, in X-ray mode, the engine's insides - are drawn at up to
     // this many moments of every displayed frame, fewer when their vertices would exceed the budget per frame.
@@ -129,7 +140,7 @@ namespace {
         vk::UniqueImageView view;
     };
 
-    enum class SceneBlend { opaque, translucent, alphaLayer, depthOnly };
+    enum class SceneBlend { opaque, translucent, alphaLayer, depthOnly, premultiplied };
 
     struct Swapchain {
         vk::Extent2D extent;
@@ -142,7 +153,7 @@ namespace {
         vk::UniquePipeline characterPipeline, outlinePipeline;
         vk::UniquePipeline glassPipeline, glassDepthPipeline;
         vk::UniquePipeline propellerDepthPipeline, propellerPipeline;
-        vk::UniquePipeline blurPipeline, presentDustPipeline;
+        vk::UniquePipeline blurPipeline, presentDustPipeline, panelPipeline, chromePipeline;
         vk::UniqueFramebuffer sceneFramebuffer, glassFramebuffer, propellerFramebuffer;
         std::vector<vk::UniqueFramebuffer> framebuffers;        // per swapchain image
         // A present wait can outlive the submission fence. Reuse its semaphore only after reacquiring that image.
@@ -151,6 +162,7 @@ namespace {
 }
 
 struct VulkanEngineView::Impl {
+    GlfwSession glfw;
     std::unique_ptr<GLFWwindow, decltype(&glfwDestroyWindow)> window{nullptr, glfwDestroyWindow};
     vk::UniqueInstance instance;
     vk::UniqueSurfaceKHR surface;
@@ -186,7 +198,7 @@ struct VulkanEngineView::Impl {
     EngineSceneState<float> previousState;
     bool havePreviousState = false;
     std::minstd_rand shutterJitter{0x5EED};
-    std::vector<EngineSceneVertex> frameVertices;  // the frame's scene, then the moving geometry at rest
+  // the frame's scene, then the moving geometry at rest
     std::vector<std::pair<float, uint32_t>> glassDrawOrder;  // back to front by triangle centre in camera space
     // The engineer's avatar: skinned vertices streamed every frame, static indices, one texture set per material.
     vk::UniqueDeviceMemory characterVertexMemory, characterIndexMemory;
@@ -216,59 +228,84 @@ struct VulkanEngineView::Impl {
     int framebufferWidth{}, framebufferHeight{};
     bool dragging = false;
     bool clickCandidate = false;
-    double pressX = 0, pressY = 0;
-    double previousMouseX{}, previousMouseY{};
+    Vector2 scenePress{};
     float azimuth = -0.83f;
     float elevation = 0.44f;
     float zoom = 13.0f;
     float standZoom = 13.0f;     // the default distance for the current engine's stand
     EngineSceneModel viewModel = EngineSceneModel::v8;
     // What the camera orbits; F steps to the next one that is in the scene.
-    enum class Anchor { engine, engineer, obstacle };
+    enum class Anchor { engine, engineer, obstacle, console, desk, radio };
     Anchor anchor = Anchor::engine;
     Vector3 target{0.3f, 0, -1.2f};
     std::filesystem::path pendingAvatar;  // dropped onto the window, loaded before the next frame
     std::string avatarError;
+    workshop_ui::Input uiInput;
+    workshop_ui::Canvas consoleCanvas, deskCanvas, radioCanvas, chromeCanvas;
+    vk::UniquePipelineLayout uiLayout;
+    vk::UniqueShaderModule uiVertexShader, uiFragmentShader;
+    vk::UniqueDeviceMemory uiMemory;
+    vk::UniqueBuffer uiBuffer;
+    vk::DeviceSize uiCapacity = 0;
+    std::array<workshop::Surface, 3> surfaces{};
+    enum class FloorObject { engineer, obstacle, rake };
+    struct FloorDrag {
+        FloorObject object;
+        Vector2 pointer_m, start_m;
+    };
+    std::optional<FloorDrag> floorDrag;
+    bool radioOn = false, tuningRadio = false;
+    float radioFrequency_kHz = 950;
+    float radioSupply = 0;
+    std::string radioMessage;
+    bool mainMenu = true, enteredWorkshop = false, guiVisible = true, chromeCapture = false;
+    bool panelCapture = false;
+    bool cameraReady = false;
+    Vector2 lastWindowMouse{}, windowMouse{};
+    Vector3 rayEye{}, rayForward{}, rayRight{}, rayUp{};
+    float rayAspect = 1;
+    int windowWidth = 0, windowHeight = 0;
+    float chromeWidth = workshop_ui::width, chromeHeight = workshop_ui::height;
+    std::unique_ptr<GLFWcursor, decltype(&glfwDestroyCursor)> hand{nullptr, glfwDestroyCursor};
+    int shownCursor = MOUSE_CURSOR_DEFAULT;
 
     Impl(const std::filesystem::path& avatarPath, std::optional<bool> clothSkirt) : scene(avatarPath, clothSkirt) {
-        if (glfwInit() == GLFW_FALSE || glfwVulkanSupported() == GLFW_FALSE) {
+        if (glfwVulkanSupported() == GLFW_FALSE) {
             throw std::runtime_error("GLFW could not find a Vulkan loader and display backend");
         }
         glfwDefaultWindowHints();
         glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-        window.reset(glfwCreateWindow(850, 620, "Vulkan Engine View", nullptr, nullptr));
+        auto* monitor = glfwGetPrimaryMonitor();
+        const auto* mode = monitor ? glfwGetVideoMode(monitor) : nullptr;
+        if (!mode) throw std::runtime_error("Could not query the primary display for fullscreen");
+        glfwWindowHint(GLFW_RED_BITS, mode->redBits);
+        glfwWindowHint(GLFW_GREEN_BITS, mode->greenBits);
+        glfwWindowHint(GLFW_BLUE_BITS, mode->blueBits);
+        glfwWindowHint(GLFW_REFRESH_RATE, mode->refreshRate);
+        window.reset(glfwCreateWindow(mode->width, mode->height, "Combustion Engine Model", monitor, nullptr));
         if (!window) {
             throw std::runtime_error("Could not open the Vulkan engine window");
         }
-        glfwSetWindowSizeLimits(window.get(), 400, 300, GLFW_DONT_CARE, GLFW_DONT_CARE);
+        hand.reset(glfwCreateStandardCursor(GLFW_HAND_CURSOR));
         glfwSetWindowUserPointer(window.get(), this);
         glfwSetScrollCallback(window.get(), [](GLFWwindow* handle, double, double delta) {
-            auto& view = *static_cast<Impl*>(glfwGetWindowUserPointer(handle));
-            view.zoom = std::clamp(view.zoom * std::exp(float(-0.09 * delta)), 2.5f, 2.3f * std::max(13.0f, view.standZoom));
+            static_cast<Impl*>(glfwGetWindowUserPointer(handle))->uiInput.wheel += float(delta);
         });
-        // F moves the orbit on to the next of the engine, the engineer and the flow obstacle that is in the scene
-        // (the target glides over); K puts the cloth
-        // skirt on the avatar or takes it off; W puts the flow obstacle into the airflow or takes it out, L
-        // switches the smoke lines and X the X-ray view of the engine's insides. The dashboard's dialogs set the
-        // camera's shutter and the rest.
         glfwSetKeyCallback(window.get(), [](GLFWwindow* handle, int key, int, int action, int) {
-            if (action != GLFW_PRESS) return;
-            auto& view = *static_cast<Impl*>(glfwGetWindowUserPointer(handle));
-            if (key == GLFW_KEY_F) {
-                view.setAnchor(view.nextAnchor(view.anchor));
-            } else if (key == GLFW_KEY_W) {
-                view.scene.setWing(!view.scene.getWing());
-                view.updateTitle();
-            } else if (key == GLFW_KEY_L) {
-                view.scene.setSmokeLines(!view.scene.getSmokeLines());
-                view.updateTitle();
-            } else if (key == GLFW_KEY_X) {
-                view.scene.setXRay(!view.scene.getXRay());
-                view.updateTitle();
-            } else if (key == GLFW_KEY_K && view.scene.getCharacterModel()) {
-                view.scene.setClothSkirt(!view.scene.getClothSkirt());
-                view.updateTitle();
-            }
+            auto& input = static_cast<Impl*>(glfwGetWindowUserPointer(handle))->uiInput;
+            if (key < 0 || std::size_t(key) >= input.keys.size()) return;
+            input.keys[key] = action != GLFW_RELEASE;
+            if (action == GLFW_PRESS) input.pressed[key] = true;
+            if (action == GLFW_REPEAT) input.repeated[key] = true;
+        });
+        glfwSetCharCallback(window.get(), [](GLFWwindow* handle, unsigned int codepoint) {
+            static_cast<Impl*>(glfwGetWindowUserPointer(handle))->uiInput.characters.push_back(int(codepoint));
+        });
+        glfwSetMouseButtonCallback(window.get(), [](GLFWwindow* handle, int button, int action, int) {
+            auto& input = static_cast<Impl*>(glfwGetWindowUserPointer(handle))->uiInput;
+            if (button < 0 || std::size_t(button) >= input.buttons.size()) return;
+            input.buttons[button] = action == GLFW_PRESS;
+            if (action == GLFW_PRESS) input.clicked[button] = true;
         });
         // A VRM file dropped onto the window becomes the engineer.
         glfwSetDropCallback(window.get(), [](GLFWwindow* handle, int count, const char** paths) {
@@ -353,6 +390,10 @@ struct VulkanEngineView::Impl {
         characterFragmentShader = load("character.frag.spv");
         outlineVertexShader = load("character_outline.vert.spv");
         outlineFragmentShader = load("character_outline.frag.spv");
+        uiVertexShader = load("workshop_ui.vert.spv");
+        uiFragmentShader = load("workshop_ui.frag.spv");
+        const vk::PushConstantRange uiTransform(vk::ShaderStageFlagBits::eVertex, 0, sizeof(float16));
+        uiLayout = device->createPipelineLayoutUnique({{}, 0, nullptr, 1, &uiTransform});
         createBlurLayout();
         createCharacterLayout();
         createLighting();
@@ -380,7 +421,8 @@ struct VulkanEngineView::Impl {
 
     // The anchor after from in the cycle that is in the scene; the engine always is.
     Anchor nextAnchor(Anchor from) const {
-        constexpr std::array cycle{Anchor::engine, Anchor::engineer, Anchor::obstacle};
+        constexpr std::array cycle{Anchor::engine, Anchor::console, Anchor::desk, Anchor::radio, Anchor::engineer,
+                                   Anchor::obstacle};
         const auto at = std::size_t(std::find(cycle.begin(), cycle.end(), from) - cycle.begin());
         for (std::size_t step = 1; step <= cycle.size(); ++step) {
             const Anchor candidate = cycle[(at + step) % cycle.size()];
@@ -401,20 +443,532 @@ struct VulkanEngineView::Impl {
     }
 
     void setAnchor(Anchor next) {
+        if (anchor == next) return;
         anchor = next;
         zoom = anchorZoom(anchor);
+        cameraReady = false;
+        panelCapture = false;
+        dragging = clickCandidate = false;
+        floorDrag.reset();
+        tuningRadio = false;
+    }
+
+    std::optional<std::size_t> station() const {
+        if (anchor == Anchor::console) return 0;
+        if (anchor == Anchor::desk) return 1;
+        if (anchor == Anchor::radio) return 2;
+        return std::nullopt;
+    }
+
+    static constexpr Vector2 outsidePanel{-1000000, -1000000};
+    static constexpr Color ivory{240, 232, 210, 255};
+    static constexpr Color mutedIvory{187, 189, 175, 255};
+    static constexpr Color copper{198, 157, 106, 255};
+    static constexpr float halfFov = 0.325f;
+
+    std::array<Rectangle, 2> menuButtons() const {
+        return {{{chromeWidth / 2 - 139, chromeHeight * 0.54f, 278, 46},
+                 {chromeWidth / 2 - 139, chromeHeight * 0.54f + 60, 278, 40}}};
+    }
+
+    enum class Toolbar { engine, console, desk, radio, editor, visibility };
+    static constexpr std::array workshopMenus{GUI::WorkshopMenu::camera, GUI::WorkshopMenu::smoke,
+                                              GUI::WorkshopMenu::avatar, GUI::WorkshopMenu::obstacle};
+    static constexpr std::array workshopCaptions{"CAMERA", "SMOKE", "AVATAR", "OBSTACLE"};
+
+    std::array<Rectangle, 6> navigation() const {
+        const float x = chromeWidth - 582;
+        return {{{x, 18, 86, 34}, {x + 94, 18, 91, 34}, {x + 193, 18, 82, 34},
+                 {x + 283, 18, 74, 34}, {x + 365, 18, 87, 34}, {x + 460, 18, 104, 34}}};
+    }
+
+    std::array<Rectangle, workshopMenus.size()> workshopMenuButtons() const {
+        return {{{18, 60, 87, 30}, {113, 60, 76, 30}, {197, 60, 82, 30}, {287, 60, 104, 30}}};
+    }
+
+    Vector2 chromeMouse() const {
+        const float scale = chromeHeight / std::max(1, windowHeight);
+        return {windowMouse.x * scale, windowMouse.y * scale};
+    }
+
+    Ray pointerRay(Vector2 cursor) const {
+        const float half = std::tan(halfFov);
+        const float x = (2 * cursor.x / windowWidth - 1) * half * rayAspect;
+        const float y = (1 - 2 * cursor.y / windowHeight) * half;
+        return {rayEye, Vector3Normalize(Vector3Add(rayForward, Vector3Add(Vector3Scale(rayRight, x),
+                                                                           Vector3Scale(rayUp, y))))};
+    }
+
+    Vector2 panelMouse(const workshop::Surface& surface, Vector2 cursor) const {
+        const auto ray = pointerRay(cursor);
+        return surface.intersect(ray.position, ray.direction, workshop_ui::width, workshop_ui::height).value_or(outsidePanel);
+    }
+
+    std::optional<FloorDrag> pickFloorObject(const Ray& ray) const {
+        constexpr float unit = test_stand::unitsPerMeter;
+        const float diameter = previousState.propellerDiameter_m > 0 ? previousState.propellerDiameter_m : 2.1f;
+        const float deck = test_stand::deckHeight_m(previousState.model, diameter) * unit;
+        const auto cursor = workshop::floorPoint(ray.position, ray.direction, deck);
+        if (!cursor) return std::nullopt;
+        const auto part = scene.pick(previousState, ray.position, ray.direction);
+        float nearest = part ? float(part->distance_m) * unit : std::numeric_limits<float>::infinity();
+        for (const auto& surface : surfaces) {
+            if (const auto hit = workshop::stationHit(surface, ray.position, ray.direction)) nearest = std::min(nearest, *hit);
+        }
+        std::optional<FloorDrag> target;
+        const auto test = [&](FloorObject object, Vector2 start, Vector3 center, Vector3 half,
+                              Matrix orientation = MatrixIdentity()) {
+            const auto inv = MatrixTranspose(orientation);
+            const auto hit = workshop::boxHit(Vector3Transform(Vector3Subtract(ray.position, center), inv),
+                                              Vector3Transform(ray.direction, inv), half);
+            if (hit && *hit < nearest) {
+                nearest = *hit;
+                target = FloorDrag{object, Vector2Scale(*cursor, 1 / unit), start};
+            }
+        };
+        const auto post = [&](FloorObject object, Vector2 start, Vector2 position, float top, float radius) {
+            if (top > deck) {
+                test(object, start, {position.x, position.y, (top + deck) / 2},
+                     {radius, radius, (top - deck) / 2});
+            }
+        };
+        if (scene.getEngineerEnabled()) {
+            const auto feet = scene.getEngineerFeet_m();
+            const auto focus = scene.getEngineerFocus();
+            post(FloorObject::engineer, {feet[0], feet[1]}, {feet[0] * unit, feet[1] * unit},
+                 std::max(focus.z + 0.42f * unit, deck + 1.65f * unit), 0.28f * unit);
+        }
+        if (scene.getFlowObstacleFocus()) {
+            const auto& pose = scene.getFlowObstaclePose();
+            const auto shape = test_stand::flowObstacle(previousState.model, diameter, pose);
+            const auto vector = [](const auto& v) { return Vector3{v[0], v[1], v[2]}; };
+            const auto forward = vector(shape.forward), span = vector(shape.span), up = vector(shape.up);
+            const Matrix axes{forward.x, span.x, up.x, 0, forward.y, span.y, up.y, 0, forward.z, span.z, up.z, 0,
+                              0, 0, 0, 1};
+            const Vector2 start{pose.offset_m[0], pose.offset_m[1]};
+            const auto center = Vector3Scale(vector(shape.centre_m), unit);
+            test(FloorObject::obstacle, start, center, Vector3Scale(
+                {shape.chord_m / 2, shape.span_m / 2, std::max(0.035f, shape.thickness_m / 2)}, unit), axes);
+            post(FloorObject::obstacle, start, {center.x, center.y}, center.z, 0.08f * unit);
+        }
+        if (scene.getSmokeLines()) {
+            const auto rake = scene.getSmokeRake();
+            const Vector2 start{rake.x_m, (rake.first_m[0] + rake.last_m[0]) / 2};
+            const float radius = std::max(0.045f, 0.025f * diameter) * unit;
+            const float x = rake.x_m * unit, z = rake.last_m[1] * unit;
+            const float overhang = 0.03f * diameter * unit;
+            if (rake.horizontal) {
+                const float y0 = rake.first_m[0] * unit - overhang, y1 = rake.last_m[0] * unit + overhang;
+                test(FloorObject::rake, start, {x, (y0 + y1) / 2, z}, {radius, (y1 - y0) / 2, radius});
+                post(FloorObject::rake, start, {x, y0}, z + overhang / 2, radius);
+                post(FloorObject::rake, start, {x, y1}, z + overhang / 2, radius);
+            } else {
+                post(FloorObject::rake, start, {x, start.y * unit}, z + overhang, radius);
+            }
+        }
+        return target;
+    }
+
+    void moveFloorObject(const Ray& ray) {
+        constexpr float unit = test_stand::unitsPerMeter;
+        const float diameter = previousState.propellerDiameter_m > 0 ? previousState.propellerDiameter_m : 2.1f;
+        const float deck = test_stand::deckHeight_m(previousState.model, diameter) * unit;
+        const auto cursor = workshop::floorPoint(ray.position, ray.direction, deck);
+        if (!cursor) return;
+        const auto& drag = *floorDrag;
+        const auto delta = Vector2Subtract(Vector2Scale(*cursor, 1 / unit), drag.pointer_m);
+        const auto at = Vector2Add(drag.start_m, delta);
+        switch (drag.object) {
+        case FloorObject::engineer: scene.placeEngineer({at.x, at.y}, scene.getEngineerHeading_rad()); break;
+        case FloorObject::obstacle: {
+            auto pose = scene.getFlowObstaclePose();
+            pose.offset_m[0] = at.x;
+            pose.offset_m[1] = at.y;
+            scene.setFlowObstaclePose(pose);
+            break;
+        }
+        case FloorObject::rake: scene.placeSmokeRake({at.x, at.y}); break;
+        }
+    }
+
+    void selectScene(GUI& gui) {
+        if (!cameraReady || !havePreviousState) return;
+        const auto ray = pointerRay(windowMouse);
+        Anchor stationAnchor = Anchor::engine;
+        float stationDistance = std::numeric_limits<float>::infinity();
+        if (!station()) {
+            constexpr std::array anchors{Anchor::console, Anchor::desk, Anchor::radio};
+            for (std::size_t i = 0; i < surfaces.size(); ++i) {
+                if (const auto hit = workshop::stationHit(surfaces[i], ray.position, ray.direction);
+                    hit && *hit < stationDistance) {
+                    stationAnchor = anchors[i];
+                    stationDistance = *hit;
+                }
+            }
+        }
+        const auto part = scene.getEditor() || stationAnchor != Anchor::engine
+            ? scene.pick(previousState, ray.position, ray.direction) : std::nullopt;
+        if (stationAnchor != Anchor::engine && (anchor == Anchor::engine || stationAnchor == Anchor::radio) &&
+            (!part || stationDistance < part->distance_m * test_stand::unitsPerMeter)) {
+            setAnchor(stationAnchor);
+            gui.cancelInteraction();
+        } else if (scene.getEditor()) {
+            scene.setSelection(part ? std::optional{part->part} : std::nullopt);
+        }
+    }
+
+    void applyCursor() {
+        if (shownCursor == uiInput.cursor) return;
+        shownCursor = uiInput.cursor;
+        glfwSetCursor(window.get(), shownCursor == MOUSE_CURSOR_POINTING_HAND ? hand.get() : nullptr);
+    }
+
+    view_settings::Settings captureSettings() const {
+        view_settings::Settings settings;
+        settings.camera = camera;
+        settings.smoke = {scene.getSmokeLines(), scene.getSmokeRakePosition(), scene.getSmokeRakeHorizontal(),
+                          scene.getSmokeDiffusion(), scene.getSmokeNozzleSpacing()};
+        settings.engineer = {scene.getEngineerEnabled(), scene.getEngineerFeet_m(), scene.getEngineerHeading_rad()};
+        const auto& pose = scene.getFlowObstaclePose();
+        settings.obstacle = {scene.getWing(), int(pose.type), pose.offset_m, pose.yaw_rad, pose.pitch_rad, pose.roll_rad};
+        settings.xray = scene.getXRay();
+        settings.xrayGroups = scene.getXRayGroups();
+        settings.editor = scene.getEditor();
+        return settings;
+    }
+
+    EngineControlInput readControls(GUI& gui, std::size_t magnetos, bool hasCooling, float seconds) {
+        static_assert(int(KEY_ESCAPE) == GLFW_KEY_ESCAPE && int(KEY_KP_ENTER) == GLFW_KEY_KP_ENTER &&
+                      int(MOUSE_BUTTON_LEFT) == GLFW_MOUSE_BUTTON_LEFT && int(MOUSE_BUTTON_MIDDLE) == GLFW_MOUSE_BUTTON_MIDDLE);
+        uiInput.pressed.fill(false);
+        uiInput.repeated.fill(false);
+        uiInput.clicked.fill(false);
+        uiInput.characters.clear();
+        uiInput.nextCharacter = 0;
+        uiInput.wheel = 0;
+        uiInput.seconds = seconds;
+        uiInput.cursor = MOUSE_CURSOR_DEFAULT;
+        glfwPollEvents();
+        glfwGetWindowSize(window.get(), &windowWidth, &windowHeight);
+        if (windowWidth <= 0 || windowHeight <= 0 || !glfwGetWindowAttrib(window.get(), GLFW_FOCUSED)) {
+            workshop_ui::Frame scope(consoleCanvas, uiInput);
+            gui.cancelInteraction();
+            chromeCapture = panelCapture = dragging = clickCandidate = false;
+            floorDrag.reset();
+            tuningRadio = false;
+            return {};
+        }
+        chromeHeight = std::max(float(workshop_ui::height), 500.0f * windowHeight / windowWidth);
+        chromeWidth = chromeHeight * float(windowWidth) / windowHeight;
+        double x, y;
+        glfwGetCursorPos(window.get(), &x, &y);
+        lastWindowMouse = windowMouse;
+        windowMouse = {float(x), float(y)};
+        const auto mouse = chromeMouse();
+        const bool leftClick = uiInput.clicked[GLFW_MOUSE_BUTTON_LEFT];
+        const bool leftHeld = uiInput.buttons[GLFW_MOUSE_BUTTON_LEFT];
+        const bool middleHeld = uiInput.buttons[GLFW_MOUSE_BUTTON_MIDDLE];
+        const bool escape = uiInput.pressed[GLFW_KEY_ESCAPE];
+        if (!leftHeld) chromeCapture = false;
+        if (!leftHeld && !middleHeld) panelCapture = false;
+        if (mainMenu) {
+            const auto buttons = menuButtons();
+            const bool start = CheckCollisionPointRec(mouse, buttons[0]);
+            const bool quit = CheckCollisionPointRec(mouse, buttons[1]);
+            if (start || quit) uiInput.cursor = MOUSE_CURSOR_POINTING_HAND;
+            if (quit && leftClick) glfwSetWindowShouldClose(window.get(), GLFW_TRUE);
+            if (start && leftClick) chromeCapture = true;
+            if ((start && leftClick) || uiInput.pressed[GLFW_KEY_ENTER] || uiInput.pressed[GLFW_KEY_KP_ENTER]) {
+                mainMenu = false;
+                if (!enteredWorkshop) {
+                    enteredWorkshop = true;
+                    setAnchor(Anchor::console);
+                }
+            }
+            applyCursor();
+            return {};
+        }
+
+        workshop_ui::Frame scope(consoleCanvas, uiInput);
+        if (escape) {
+            mainMenu = true;
+            chromeCapture = panelCapture = dragging = clickCandidate = false;
+            floorDrag.reset();
+            tuningRadio = false;
+            gui.cancelInteraction();
+            return {};
+        }
+        auto newAnchor = anchor;
+        if (!uiInput.escapeReserved) {
+            if (uiInput.pressed[GLFW_KEY_F]) newAnchor = nextAnchor(anchor);
+            if (uiInput.pressed[GLFW_KEY_O]) scene.setWing(!scene.getWing());
+            if (uiInput.pressed[GLFW_KEY_L]) scene.setSmokeLines(!scene.getSmokeLines());
+            if (uiInput.pressed[GLFW_KEY_X]) scene.setXRay(!scene.getXRay());
+            if (uiInput.pressed[GLFW_KEY_J] && scene.getCharacterModel()) scene.setClothSkirt(!scene.getClothSkirt());
+        }
+        bool overChrome = false;
+        bool toggleEditor = false;
+        const auto nav = navigation();
+        for (std::size_t i = 0; i < nav.size(); ++i) {
+            const auto button = Toolbar(i);
+            if ((!guiVisible && button < Toolbar::editor) || !CheckCollisionPointRec(mouse, nav[i])) continue;
+            overChrome = true;
+            if (leftClick && !panelCapture) {
+                chromeCapture = true;
+                if (button == Toolbar::visibility) {
+                    guiVisible = !guiVisible;
+                    gui.cancelInteraction();
+                } else if (button == Toolbar::editor) {
+                    toggleEditor = true;
+                    gui.cancelInteraction();
+                } else {
+                    constexpr std::array stations{Anchor::engine, Anchor::console, Anchor::desk, Anchor::radio};
+                    newAnchor = stations[i];
+                }
+            }
+        }
+        if (newAnchor != anchor) {
+            setAnchor(newAnchor);
+            gui.cancelInteraction();
+        }
+        if (guiVisible && !panelCapture && !dragging && !floorDrag) {
+            const auto menus = workshopMenuButtons();
+            for (std::size_t i = 0; i < menus.size(); ++i) {
+                if (!CheckCollisionPointRec(mouse, menus[i])) continue;
+                overChrome = true;
+                if (leftClick) {
+                    chromeCapture = true;
+                    gui.toggleWorkshopMenu(workshopMenus[i]);
+                }
+                break;
+            }
+            if (!overChrome && !chromeCapture) {
+                EngineControlInput input;
+                chromeCanvas.bounds = {0, 0, chromeWidth, chromeHeight};
+                workshop_ui::Frame chromeFrame(chromeCanvas, uiInput);
+                uiInput.mouse = mouse;
+                if (gui.readWorkshopMenus(input)) {
+                    applyCursor();
+                    return input;
+                }
+            }
+        }
+        if (!leftHeld) floorDrag.reset();
+        const bool overScene = !station() && !chromeCapture && (!overChrome || dragging || floorDrag);
+        if (overScene && leftClick && cameraReady && havePreviousState) {
+            floorDrag = pickFloorObject(pointerRay(windowMouse));
+            if (floorDrag) {
+                gui.cancelInteraction();
+                dragging = clickCandidate = false;
+            }
+        }
+        if (floorDrag) {
+            if (leftHeld && !leftClick && Vector2Distance(windowMouse, lastWindowMouse) > 0) {
+                moveFloorObject(pointerRay(windowMouse));
+            }
+            uiInput.cursor = MOUSE_CURSOR_POINTING_HAND;
+            if (!leftHeld) floorDrag.reset();
+            applyCursor();
+            return {};
+        }
+        if (overScene && leftClick) {
+            scenePress = windowMouse;
+            clickCandidate = true;
+        }
+        if (overScene && (dragging || leftClick)) {
+            if (Vector2Distance(windowMouse, scenePress) > 4) clickCandidate = false;
+            if (leftHeld && !leftClick && !clickCandidate) {
+                const auto delta = Vector2Subtract(windowMouse, lastWindowMouse);
+                azimuth -= delta.x * 0.008f;
+                elevation = std::clamp(elevation + delta.y * 0.008f, -0.22f, 1.30f);
+            }
+            if (!leftHeld && clickCandidate && !overChrome) selectScene(gui);
+        }
+        dragging = overScene && leftHeld && (dragging || leftClick) && !station();
+        if (overScene && !station() && uiInput.wheel) {
+            zoom = std::clamp(zoom * std::exp(-0.09f * uiInput.wheel), 2.5f, 2.3f * std::max(13.0f, standZoom));
+        }
+        const auto active = station();
+        uiInput.mouse = outsidePanel;
+        uiInput.delta = {};
+        consoleCanvas.bounds = {0, 0, workshop_ui::width, workshop_ui::height};
+        if (active && (guiVisible || anchor == Anchor::radio) && cameraReady && !chromeCapture &&
+                (!overChrome || panelCapture)) {
+            const auto p = panelMouse(surfaces[*active], windowMouse);
+            if (panelCapture || CheckCollisionPointRec(p, consoleCanvas.bounds)) {
+                const auto old = panelMouse(surfaces[*active], lastWindowMouse);
+                uiInput.mouse = p;
+                uiInput.delta = Vector2Subtract(p, old);
+                if (leftClick || uiInput.clicked[GLFW_MOUSE_BUTTON_MIDDLE]) panelCapture = true;
+            }
+        }
+        if (anchor == Anchor::radio) {
+            if (!leftHeld) tuningRadio = false;
+            const bool power = CheckCollisionPointCircle(uiInput.mouse, {255, 589}, 90);
+            const bool knob = CheckCollisionPointCircle(uiInput.mouse, {1025, 589}, 115);
+            if (power && leftClick) radioOn = !radioOn;
+            if (knob && leftClick) tuningRadio = leftHeld;
+            if (power || knob || tuningRadio) uiInput.cursor = MOUSE_CURSOR_POINTING_HAND;
+            const float movement = (tuningRadio && !leftClick ? windowMouse.x - lastWindowMouse.x +
+                lastWindowMouse.y - windowMouse.y : 0) + (knob ? 9 * uiInput.wheel : 0);
+            radioFrequency_kHz = std::clamp(radioFrequency_kHz + movement,
+                                            workshop_radio::minFrequency_kHz, workshop_radio::maxFrequency_kHz);
+        }
+        auto result = gui.readInput(magnetos, hasCooling, anchor == Anchor::desk, scene.getEditor() && !toggleEditor,
+                                    anchor == Anchor::console);
+        if (toggleEditor) {
+            auto settings = result.viewSettings.value_or(captureSettings());
+            settings.editor = !scene.getEditor();
+            result.viewSettings = settings;
+        }
+        if (overChrome) uiInput.cursor = MOUSE_CURSOR_POINTING_HAND;
+        applyCursor();
+        return result;
+    }
+
+    void drawRadio() {
+        using namespace workshop_ui;
+        const Color walnut{73, 40, 28, 255}, bakelite{42, 29, 23, 255}, dial{227, 204, 149, 255};
+        const Color grille{111, 90, 64, 255}, brass{171, 125, 61, 255};
+        gradientV(0, 0, width, height, {129, 79, 51, 255}, walnut);
+        border({24, 24, width - 48.0f, height - 48.0f}, 4, brass);
+        rounded({130, 90, 1020, 260}, 0.23f, 12, bakelite);
+        for (int y = 122; y < 333; y += 18) {
+            line({190, float(y)}, {1090, float(y)}, 7, grille);
+        }
+        gradientV(139, 372, 1002, 125, radioOn && radioSupply > 0.35f ? dial : Color{161, 150, 121, 255},
+                  {169, 140, 87, 255});
+        border({139, 372, 1002, 125}, 5, bakelite);
+        const auto at = [](float frequency) {
+            return 178 + 924 * (frequency - workshop_radio::minFrequency_kHz) /
+                               (workshop_radio::maxFrequency_kHz - workshop_radio::minFrequency_kHz);
+        };
+        for (int f = 550; f <= 1500; f += 25) {
+            const float x = at(float(f));
+            line({x, 406}, {x, f % 100 == 0 ? 440.0f : 424.0f}, 3, bakelite);
+        }
+        for (const int f : workshop_radio::stationFrequencies_kHz) {
+            const auto caption = std::to_string(f);
+            text(caption.c_str(), {at(float(f)) - textWidth(caption.c_str(), 28) / 2, 448}, 28, bakelite);
+        }
+        line({at(radioFrequency_kHz), 386}, {at(radioFrequency_kHz), 484}, 5, {150, 45, 26, 255});
+        const auto knob = [&](Vector2 center, float radius, float angle) {
+            circle(center, radius + 10, brass);
+            circle(center, radius, bakelite);
+            ring(center, radius * 0.72f, radius * 0.78f, 0, 360, 40, grille);
+            line(center, Vector2Add(center, {radius * 0.71f * std::sin(angle), -radius * 0.71f * std::cos(angle)}),
+                 6, dial);
+        };
+        knob({255, 589}, 65, radioOn ? 0.63f : -0.63f);
+        knob({1025, 589}, 86, (at(radioFrequency_kHz) - 640) * 0.0055f);
+        text(radioOn ? "ON" : "OFF", {229, 685}, 30, dial);
+        text("TUNING", {966, 701}, 33, dial);
+        const auto frequency = std::to_string(int(std::lround(radioFrequency_kHz))) + " kHz";
+        text("WORKSHOP RECEIVER", {431, 554}, 33, dial);
+        text(frequency.c_str(), {567, 609}, 28, dial);
+        circle({640, 695}, 12, radioOn && radioSupply > 0.35f ? Color{222, 139, 54, 255} : bakelite);
+    }
+
+    void createUi(const EngineDashboardData& data, GUI& gui) {
+        const auto active = station();
+        if (!mainMenu) {
+            consoleCanvas.start(workshop_ui::width, workshop_ui::height);
+            deskCanvas.start(workshop_ui::width, workshop_ui::height);
+            radioCanvas.start(workshop_ui::width, workshop_ui::height);
+            {
+                workshop_ui::Frame scope(radioCanvas, uiInput);
+                drawRadio();
+            }
+            if (guiVisible) {
+                workshop_ui::Input passive;
+                {
+                    workshop_ui::Frame scope(consoleCanvas, active == 0 ? uiInput : passive);
+                    gui.draw(data, false, active == 0);
+                }
+                {
+                    workshop_ui::Frame scope(deskCanvas, active == 1 ? uiInput : passive);
+                    gui.draw(data, true, active == 1);
+                }
+            }
+        }
+        chromeCanvas.start(chromeWidth, chromeHeight);
+        workshop_ui::Frame scope(chromeCanvas, uiInput);
+        using namespace workshop_ui;
+        const auto centered = [](const char* label, float x, float y, float size, Color color) {
+            text(label, {x - textWidth(label, size) / 2, y}, size, color);
+        };
+        const auto button = [&](Rectangle r, const char* label, bool selected, float size) {
+            const bool hovered = CheckCollisionPointRec(chromeMouse(), r);
+            rectangle({r.x + 2, r.y + 3, r.width, r.height}, {10, 17, 21, 178});
+            gradientV(int(r.x), int(r.y), int(r.width), int(r.height),
+                      hovered ? Color{115, 118, 112, 255} : selected ? Color{86, 99, 103, 255} : Color{65, 72, 73, 255},
+                      {39, 47, 49, 255});
+            border(r, selected ? 2 : 1, selected ? copper : mutedIvory);
+            centered(label, r.x + r.width / 2, r.y + (r.height - size) / 2, size, ivory);
+        };
+        if (mainMenu) {
+            gradientV(0, 0, int(std::ceil(chromeWidth)), int(std::ceil(chromeHeight)),
+                      {24, 42, 48, 240}, {24, 30, 29, 248});
+            border({21, 21, chromeWidth - 42, chromeHeight - 42}, 1, copper);
+            const float cx = chromeWidth / 2, titleSize = std::min(44.0f, chromeWidth / 18);
+            const float top = chromeHeight * 0.23f;
+            const float divider = std::min(270.0f, chromeWidth * 0.42f);
+            const Vector2 mark{cx, top - 41};
+            ring(mark, 17, 18.5f, 0, 360, 40, copper);
+            line({mark.x - 32, mark.y}, {mark.x + 32, mark.y}, 2, copper);
+            line(mark, {mark.x + 10, mark.y - 12}, 2, ivory);
+            centered("COMBUSTION ENGINE", cx, top, titleSize, ivory);
+            centered("MODEL", cx, top + titleSize + 3, titleSize, ivory);
+            line({cx - divider, top + 2 * titleSize + 28}, {cx + divider, top + 2 * titleSize + 28}, 1, copper);
+            centered("AVIATION WORKSHOP / ENGINE TEST STAND", cx, top + 2 * titleSize + 47, 17, mutedIvory);
+            const auto buttons = menuButtons();
+            button(buttons[0], enteredWorkshop ? "RESUME WORKSHOP" : "ENTER WORKSHOP", true, 18);
+            button(buttons[1], "EXIT", false, 16);
+            centered(enteredWorkshop ? "PAUSED  /  ENTER TO RESUME" : "ENTER TO START",
+                     cx, chromeHeight - 76, 13, mutedIvory);
+        } else {
+            const auto nav = navigation();
+            if (guiVisible) {
+                const auto previousMouse = std::exchange(uiInput.mouse, chromeMouse());
+                gui.drawWorkshopMenus(data);
+                uiInput.mouse = previousMouse;
+                const auto menus = workshopMenuButtons();
+                for (std::size_t i = 0; i < menus.size(); ++i) {
+                    button(menus[i], workshopCaptions[i], gui.workshopMenuOpen(workshopMenus[i]), 14);
+                }
+                button(nav[0], "ENGINE", anchor == Anchor::engine, 15);
+                button(nav[1], "CONSOLE", anchor == Anchor::console, 15);
+                button(nav[2], "DESK", anchor == Anchor::desk, 15);
+                button(nav[3], "RADIO", anchor == Anchor::radio, 15);
+                const char* tip = anchor == Anchor::desk ? "DESK / ENGINE SYSTEMS DRAWING"
+                                : anchor == Anchor::console ? "CONSOLE / LIVE ENGINE INSTRUMENTS"
+                                : anchor == Anchor::engine && scene.getEditor()
+                                    ? "ENGINE / CLICK A PART TO INSPECT IT AT THE DESK"
+                                : anchor == Anchor::radio ? "RADIO / CLICK POWER - DRAG OR SCROLL TUNING"
+                                : anchor == Anchor::engine ? "ENGINE / CLICK A STATION OR DRAG WORKSHOP EQUIPMENT"
+                                : "WORKSHOP / DRAG TO ORBIT  -  SCROLL TO ZOOM";
+                const float tipWidth = textWidth(tip, 14);
+                rectangle({18, chromeHeight - 43, tipWidth + 20, 27}, {29, 36, 38, 222});
+                text(tip, {28, chromeHeight - 36}, 14, ivory);
+            }
+            button(nav[std::size_t(Toolbar::editor)], "EDITOR", scene.getEditor(), 15);
+            button(nav[std::size_t(Toolbar::visibility)], guiVisible ? "HIDE GUI" : "SHOW GUI", guiVisible, 15);
+            if (anchor == Anchor::radio && radioOn && !radioMessage.empty()) {
+                text(radioMessage.c_str(), {28, chromeHeight - 68}, 14, ivory);
+            }
+        }
     }
 
     void updateTitle() {
-        std::string title = "Vulkan Engine View - drag to orbit, scroll to zoom, F: camera on engine/engineer/obstacle, W: flow obstacle "
+        std::string title = "Combustion Engine Model - F: camera stations, O: flow obstacle "
                             + std::string(scene.getWing() ? "off" : "on") + ", L: smoke lines "
                             + std::string(scene.getSmokeLines() ? "off" : "on") + ", X: X-ray "
                             + std::string(scene.getXRay() ? "off" : "on") + ", drop a .vrm file to change the engineer";
         if (scene.getEditor()) {
-            title = "Vulkan Engine View - ENGINE EDITOR: click a part to select it, drag to orbit, scroll to zoom";
+            title = "Combustion Engine Model - Engine editor";
         }
         if (scene.getCharacterModel()) {
-            title += ", K: cloth skirt " + std::string(scene.getClothSkirt() ? "off" : "on") + " - "
+            title += ", J: cloth skirt " + std::string(scene.getClothSkirt() ? "off" : "on") + " - "
                      + scene.getAvatarName();
         }
         if (!avatarError.empty()) {
@@ -966,6 +1520,8 @@ struct VulkanEngineView::Impl {
                                             *blurPipelineLayout, noInputs, vk::CullModeFlagBits::eNone, false);
         next->presentDustPipeline = createScenePipeline(*next, *dustFragmentShader, SceneBlend::translucent,
                                                         *next->presentRenderPass, *pipelineLayout);
+        next->panelPipeline = createUiPipeline(*next, *next->sceneRenderPass, true);
+        next->chromePipeline = createUiPipeline(*next, *next->presentRenderPass, false);
         next->glassPipeline = createScenePipeline(*next, *glassFragmentShader, SceneBlend::alphaLayer,
                                                   *next->sceneRenderPass, *glassPipelineLayout);
         next->glassDepthPipeline = createScenePipeline(*next, *glassFragmentShader, SceneBlend::depthOnly,
@@ -1036,15 +1592,17 @@ struct VulkanEngineView::Impl {
             {}, VK_FALSE, VK_FALSE, vk::PolygonMode::eFill, cull,
             vk::FrontFace::eCounterClockwise, VK_FALSE, 0, 0, 0, 1);
         const vk::PipelineMultisampleStateCreateInfo samples({}, vk::SampleCountFlagBits::e1);
-        const bool blended = mode == SceneBlend::translucent || mode == SceneBlend::alphaLayer;
-        const bool alphaLayer = mode == SceneBlend::alphaLayer;
+        const bool premultiplied = mode == SceneBlend::premultiplied;
+        const bool alphaLayer = mode == SceneBlend::alphaLayer || premultiplied;
+        const bool blended = mode == SceneBlend::translucent || alphaLayer;
         const vk::PipelineDepthStencilStateCreateInfo depth({}, depthTested, depthTested && !blended,
                                                             vk::CompareOp::eLess);
         const auto channels = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG
                               | vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA;
         const vk::PipelineColorBlendAttachmentState attachment =
             blended ? vk::PipelineColorBlendAttachmentState(
-                          VK_TRUE, vk::BlendFactor::eSrcAlpha, vk::BlendFactor::eOneMinusSrcAlpha, vk::BlendOp::eAdd,
+                          VK_TRUE, premultiplied ? vk::BlendFactor::eOne : vk::BlendFactor::eSrcAlpha,
+                          vk::BlendFactor::eOneMinusSrcAlpha, vk::BlendOp::eAdd,
                           alphaLayer ? vk::BlendFactor::eOne : vk::BlendFactor::eZero,
                           alphaLayer ? vk::BlendFactor::eOneMinusSrcAlpha : vk::BlendFactor::eOne,
                           vk::BlendOp::eAdd, channels)
@@ -1056,6 +1614,45 @@ struct VulkanEngineView::Impl {
              &samples, &depth, &blend, nullptr, layout, renderPass});
         check(result.result, "Create engine graphics pipeline");
         return std::move(result.value);
+    }
+
+    vk::UniquePipeline createUiPipeline(const Swapchain& target, vk::RenderPass pass, bool depth) const {
+        using workshop_ui::Vertex;
+        const vk::VertexInputBindingDescription binding(0, sizeof(Vertex), vk::VertexInputRate::eVertex);
+        const std::array attributes{
+            vk::VertexInputAttributeDescription(0, 0, vk::Format::eR32G32B32Sfloat, offsetof(Vertex, position)),
+            vk::VertexInputAttributeDescription(1, 0, vk::Format::eR8G8B8A8Unorm, offsetof(Vertex, color))};
+        const vk::PipelineVertexInputStateCreateInfo inputs({}, 1, &binding, uint32_t(attributes.size()), attributes.data());
+        return createPipeline(target, pass, *uiVertexShader, *uiFragmentShader, *uiLayout, inputs,
+                              vk::CullModeFlagBits::eNone, depth, SceneBlend::premultiplied);
+    }
+
+    void uploadUi() {
+        const auto bytes = (consoleCanvas.vertices.size() + deskCanvas.vertices.size() + radioCanvas.vertices.size()
+                            + chromeCanvas.vertices.size())
+                           * sizeof(workshop_ui::Vertex);
+        if (bytes > uiCapacity) {
+            auto [buffer, memory] = hostBuffer(bytes * 2, vk::BufferUsageFlagBits::eVertexBuffer);
+            uiBuffer = std::move(buffer);
+            uiMemory = std::move(memory);
+            uiCapacity = bytes * 2;
+        }
+        auto* destination = static_cast<workshop_ui::Vertex*>(device->mapMemory(*uiMemory, 0, bytes));
+        for (const auto* canvas : {&consoleCanvas, &deskCanvas, &radioCanvas, &chromeCanvas}) {
+            if (canvas->vertices.empty()) continue;
+            std::memcpy(destination, canvas->vertices.data(), canvas->vertices.size() * sizeof(*destination));
+            destination += canvas->vertices.size();
+        }
+        device->unmapMemory(*uiMemory);
+    }
+
+    void drawUi(vk::Pipeline pipeline, Matrix transform, std::size_t first, std::size_t count) {
+        if (!count) return;
+        const auto matrix = MatrixToFloatV(transform);
+        command->bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
+        command->bindVertexBuffers(0, *uiBuffer, vk::DeviceSize(0));
+        command->pushConstants(*uiLayout, vk::ShaderStageFlagBits::eVertex, 0, sizeof(matrix), &matrix);
+        command->draw(uint32_t(count), 1, uint32_t(first), 0);
     }
 
     vk::UniquePipeline createScenePipeline(const Swapchain& target, vk::ShaderModule fragment, SceneBlend mode,
@@ -1070,9 +1667,8 @@ struct VulkanEngineView::Impl {
                               mode != SceneBlend::alphaLayer, mode);
     }
 
-    // The propeller's sub-frames: a depth pre-pass keeps only each pixel's nearest propeller surface, then the
-    // colour pass adds exactly that surface's weighted colour (EQUAL depth), so overlapping parts never count
-    // twice within one sub-frame.
+    // The depth pre-pass only needs the nearest moving surface: shutter weight is shared by the whole
+    // sub-frame at each pixel, and if static geometry hides the nearest mover then it also hides the rest.
     vk::UniquePipeline createPropellerPipeline(const Swapchain& target, bool colorPass) const {
         const std::array shaderStages{
             vk::PipelineShaderStageCreateInfo({}, vk::ShaderStageFlagBits::eVertex, *propellerVertexShader, "main"),
@@ -1101,7 +1697,7 @@ struct VulkanEngineView::Impl {
             vk::BlendFactor::eOne, vk::BlendOp::eAdd, colorPass ? channels : vk::ColorComponentFlags{});
         const vk::PipelineColorBlendStateCreateInfo blend({}, VK_FALSE, vk::LogicOp::eCopy, 1, &attachment);
         auto result = device->createGraphicsPipelineUnique({},
-            {{}, uint32_t(shaderStages.size()), shaderStages.data(), &inputs, &triangles, nullptr, &region, &raster,
+            {{}, colorPass ? 2u : 1u, shaderStages.data(), &inputs, &triangles, nullptr, &region, &raster,
              &samples, &depth, &blend, nullptr, *propellerPipelineLayout, *target.propellerRenderPass});
         check(result.result, "Create propeller motion blur pipeline");
         return std::move(result.value);
@@ -1118,25 +1714,7 @@ struct VulkanEngineView::Impl {
         return createPipeline(target, *target.sceneRenderPass, vertex, fragment, *characterPipelineLayout, inputs, cull);
     }
 
-    CameraPush cameraPush() {
-        double x, y;
-        glfwGetCursorPos(window.get(), &x, &y);
-        const bool held = glfwGetMouseButton(window.get(), GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
-        if (dragging && held) {
-            azimuth -= float(x - previousMouseX) * 0.008f;
-            elevation = std::clamp(elevation + float(y - previousMouseY) * 0.008f, -0.22f, 1.30f);
-            if (std::hypot(x - pressX, y - pressY) > 4) {
-                clickCandidate = false;
-            }
-        } else if (held) {
-            pressX = x;
-            pressY = y;
-            clickCandidate = true;
-        }
-        const bool clicked = dragging && !held && clickCandidate;
-        dragging = held;
-        previousMouseX = x;
-        previousMouseY = y;
+    CameraPush cameraPush(Matrix& viewProjection) {
         const auto standTarget = test_stand::layout(viewModel).cameraTarget_m;
         if (!anchorAvailable(anchor)) {
             // What the camera looked at has left the scene: on to the next thing that is there.
@@ -1148,12 +1726,23 @@ struct VulkanEngineView::Impl {
         } else if (anchor == Anchor::obstacle) {
             goal = scene.getFlowObstacleFocus().value_or(goal);
         }
-        target = Vector3Lerp(target, goal, 0.15f);
         const double aspect = double(frame->extent.width) / frame->extent.height;
-        const float distance = zoom / float(std::min(1.0, aspect));
-        Vector3 eye = Vector3Add(target, {distance * std::cos(elevation) * std::cos(azimuth),
-                                          distance * std::cos(elevation) * std::sin(azimuth),
-                                          distance * std::sin(elevation)});
+        float distance = zoom / float(std::min(1.0, aspect));
+        Vector3 eye;
+        if (const auto active = station()) {
+            const auto& surface = surfaces[*active];
+            target = surface.center;
+            const auto normal = surface.normal();
+            const float fit = std::max(surface.height, surface.width / float(aspect));
+            distance = fit / (2 * std::tan(halfFov) * 0.83f);
+            const Vector3 direction = Vector3Normalize(Vector3Add(normal, {0, -0.07f, 0.10f}));
+            eye = Vector3Add(target, Vector3Scale(direction, distance));
+        } else {
+            if (!floorDrag) target = cameraReady ? Vector3Lerp(target, goal, 0.15f) : goal;
+            eye = Vector3Add(target, {distance * std::cos(elevation) * std::cos(azimuth),
+                                      distance * std::cos(elevation) * std::sin(azimuth),
+                                      distance * std::sin(elevation)});
+        }
         // The camera stays under the hangar's roof and inside its walls: it slides in towards the target.
         if (havePreviousState) {
             const auto& light = scene.getLighting();
@@ -1176,26 +1765,17 @@ struct VulkanEngineView::Impl {
             }
             eye = Vector3Lerp(target, eye, std::max(reach, 0.05f));
         }
-        if (clicked && scene.getEditor() && havePreviousState) {
-            // A click without a drag in editor mode selects the part under the cursor, or nothing.
-            int width = 0, height = 0;
-            glfwGetWindowSize(window.get(), &width, &height);
-            if (width > 0 && height > 0) {
-                const Vector3 forward = Vector3Normalize(Vector3Subtract(target, eye));
-                const Vector3 right = Vector3Normalize(Vector3CrossProduct(forward, {0, 0, 1}));
-                const Vector3 up = Vector3CrossProduct(right, forward);
-                const float halfHeight = std::tan(0.325f);
-                const float sx = float(2 * x / width - 1) * halfHeight * float(aspect);
-                const float sy = float(1 - 2 * y / height) * halfHeight;
-                const Vector3 dir = Vector3Normalize(Vector3Add(forward, Vector3Add(Vector3Scale(right, sx),
-                                                                                    Vector3Scale(up, sy))));
-                scene.setSelection(scene.pick(previousState, eye, dir));
-            }
-        }
+        rayEye = eye;
+        rayForward = Vector3Normalize(Vector3Subtract(target, eye));
+        rayRight = Vector3Normalize(Vector3CrossProduct(rayForward, {0, 0, 1}));
+        rayUp = Vector3CrossProduct(rayRight, rayForward);
+        rayAspect = float(aspect);
+        cameraReady = true;
         const auto view = MatrixLookAt(eye, target, {0, 0, 1});
         // Far enough for the hills round the bay.
-        const auto projection = MatrixPerspective(0.65, aspect, 0.10, distance + 1400);
-        return {MatrixToFloatV(MatrixMultiply(view, projection)), {eye.x, eye.y, eye.z, 1}};
+        const auto projection = MatrixPerspective(2 * halfFov, aspect, 0.10, distance + 1400);
+        viewProjection = MatrixMultiply(view, projection);
+        return {MatrixToFloatV(viewProjection), {eye.x, eye.y, eye.z, 1}};
     }
 
     // The toon-shaded avatar, then its outlines as inverted hulls.
@@ -1238,14 +1818,7 @@ struct VulkanEngineView::Impl {
         }
     }
 
-    void draw(const EngineSceneState<float>& state, CFD_simulation* airflow) {
-#ifdef ENGINE_VIEW_POLL_GLFW
-        glfwPollEvents();
-#endif
-        if (glfwGetKey(window.get(), GLFW_KEY_ESCAPE) == GLFW_PRESS) {
-            glfwSetWindowShouldClose(window.get(), GLFW_TRUE);
-            return;
-        }
+    void draw(const EngineSceneState<float>& state, GUI& gui, const EngineDashboardData& data, CFD_simulation* airflow) {
         if (!pendingAvatar.empty()) {
             loadPendingAvatar();
         }
@@ -1256,6 +1829,12 @@ struct VulkanEngineView::Impl {
             standZoom = stand.cameraDistance_m * test_stand::unitsPerMeter;
             zoom = anchorZoom(anchor);
         }
+        const float diameter = state.propellerDiameter_m > 0 ? state.propellerDiameter_m : 2.1f;
+        const float floor = hangar::hall(state.model, diameter).floor_m;
+        const auto stand = test_stand::layout(state.model);
+        surfaces = {workshop::surface(workshop::Station::console, stand, floor),
+                    workshop::surface(workshop::Station::desk, stand, floor),
+                    workshop::surface(workshop::Station::radio, stand, floor)};
         const auto& vertices = scene.build(state, airflow);
         const auto propellerStart = uint32_t(scene.getPropellerVertexStart());
         const auto meshCount = uint32_t(scene.getMeshVertexCount());
@@ -1265,8 +1844,6 @@ struct VulkanEngineView::Impl {
         const auto partCount = uint32_t(std::max<std::size_t>(scene.getMovingPartCount(), 1));
         const auto glassStart = uint32_t(scene.getGlassVertexStart());
         const auto glassCount = total - glassStart;
-        frameVertices.assign(vertices.begin(), vertices.end());
-        frameVertices.insert(frameVertices.end(), moving.begin(), moving.end());
         // Sub-frame 0 is now; the others look back over the camera's shutter span, at a jittered phase so the
         // moving parts never strobe into place. With neither motion blur nor a rolling shutter they are drawn
         // with the static scene. Each sub-frame draws every moving vertex twice (depth, then colour): many
@@ -1297,11 +1874,17 @@ struct VulkanEngineView::Impl {
             const auto back = [&](float angle, float speed, float previousSpeed, double seconds, float f) {
                 return angle - float(seconds) * (speed + 0.5f * (previousSpeed - speed) * f);
             };
+            // Only the kinematic inputs are needed; the editor's graph and fluid snapshots are not sampled.
+            EngineSceneState<float> moment;
+            moment.model = state.model;
+            moment.layout = state.layout;
+            moment.supercharger = state.supercharger;
+            moment.starter = state.starter;
             for (uint32_t k = 0; k < subframeCount; ++k) {
                 const double fraction = k == 0 ? 0.0 : (k - 1 + u) / double(subframeCount - 1);
                 const double seconds = span_s * fraction;
                 const float f = float(std::min(1.0, seconds / interval));
-                auto moment = state;
+                moment.block = state.block;
                 moment.propellerAngle_rad = back(state.propellerAngle_rad, state.propellerSpeed_rad_s,
                                                  previousState.propellerSpeed_rad_s, seconds, f);
                 moment.crankCycleAngle_rad = back(state.crankCycleAngle_rad, state.crankshaftSpeed_rad_s,
@@ -1352,9 +1935,12 @@ struct VulkanEngineView::Impl {
             check(acquisition, "Acquire Vulkan swapchain image");
         }
 
-        const auto camera = cameraPush();
+        Matrix viewProjection;
+        const auto camera = cameraPush(viewProjection);
+        createUi(data, gui);
+        uploadUi();
+        glassDrawOrder.clear();
         if (glassCount > 0) {
-            glassDrawOrder.clear();
             const auto& vp = camera.viewProjection.v;
             const Vector3 forward{vp[3], vp[7], vp[11]};  // clip-space w is camera depth
             for (uint32_t i = glassStart; i < total; i += 3) {
@@ -1363,14 +1949,18 @@ struct VulkanEngineView::Impl {
                 glassDrawOrder.emplace_back(Vector3DotProduct(sum, forward), i);
             }
             std::ranges::sort(glassDrawOrder, std::ranges::greater{});
-            auto out = frameVertices.begin() + glassStart;
-            for (const auto& entry : glassDrawOrder) {
-                out = std::copy_n(vertices.begin() + entry.second, 3, out);
-            }
         }
-        const auto bytes = frameVertices.size() * sizeof(EngineSceneVertex);
+        constexpr auto stride = sizeof(EngineSceneVertex);
+        const auto bytes = (vertices.size() + moving.size()) * stride;
         ensureVertexCapacity(bytes);
-        std::memcpy(device->mapMemory(*vertexMemory, 0, bytes), frameVertices.data(), bytes);
+        auto* vertexData = static_cast<std::byte*>(device->mapMemory(*vertexMemory, 0, bytes));
+        std::memcpy(vertexData, vertices.data(), glassStart * stride);
+        auto* glassData = vertexData + glassStart * stride;
+        for (const auto& entry : glassDrawOrder) {
+            std::memcpy(glassData, vertices.data() + entry.second, 3 * stride);
+            glassData += 3 * stride;
+        }
+        if (!moving.empty()) std::memcpy(vertexData + vertices.size() * stride, moving.data(), moving.size() * stride);
         device->unmapMemory(*vertexMemory);
         if (blurring) {
             const auto momentBytes = moments.size() * sizeof(PropellerMoment);
@@ -1427,6 +2017,13 @@ struct VulkanEngineView::Impl {
         if (drawCharacter) {
             drawCharacterPasses(*model, camera);
         }
+        std::size_t uiFirst = 0;
+        const std::array canvasCounts{consoleCanvas.vertices.size(), deskCanvas.vertices.size(), radioCanvas.vertices.size()};
+        for (std::size_t i = 0; i < surfaces.size(); ++i) {
+            const auto local = surfaces[i].canvasToWorld(workshop_ui::width, workshop_ui::height);
+            drawUi(*frame->panelPipeline, MatrixMultiply(local, viewProjection), uiFirst, canvasCounts[i]);
+            uiFirst += canvasCounts[i];
+        }
         command->endRenderPass();
         const std::array transparentClear{
             vk::ClearValue(vk::ClearColorValue(std::array{0.0f, 0.0f, 0.0f, 0.0f})),
@@ -1444,7 +2041,7 @@ struct VulkanEngineView::Impl {
                 command->bindPipeline(vk::PipelineBindPoint::eGraphics, *frame->glassDepthPipeline);
                 command->draw(glassCount, 1, glassStart, 0);
             }
-            command->endRenderPass();
+                command->endRenderPass();
         }
         // Each row's exposure window slides from the top row (further back) to the bottom row (more recent),
         // which skews and bends the blades; a global shutter (no readout) exposes every row alike. Each pixel
@@ -1502,6 +2099,9 @@ struct VulkanEngineView::Impl {
             command->pushConstants(*pipelineLayout, cameraStages, 0, sizeof(camera), &camera);
             command->draw(glassStart - dustStart, 1, dustStart, 0);
         }
+        const Matrix chromeTransform{2 / chromeWidth, 0, 0, -1, 0, -2 / chromeHeight, 0, 1,
+                                     0, 0, 0, 0, 0, 0, 0, 1};
+        drawUi(*frame->chromePipeline, chromeTransform, uiFirst, chromeCanvas.vertices.size());
         command->endRenderPass();
         command->end();
         device->resetFences(*finished);
@@ -1523,8 +2123,19 @@ VulkanEngineView::VulkanEngineView(const std::filesystem::path& avatarPath, std:
     : impl(std::make_unique<Impl>(avatarPath, clothSkirt)) {}
 VulkanEngineView::~VulkanEngineView() = default;
 bool VulkanEngineView::isOpen() const { return glfwWindowShouldClose(impl->window.get()) == GLFW_FALSE; }
-void VulkanEngineView::draw(const EngineSceneState<float>& state, CFD_simulation* airflow) {
-    impl->draw(state, airflow);
+bool VulkanEngineView::inMainMenu() const { return impl->mainMenu; }
+bool VulkanEngineView::isRadioOn() const { return impl->radioOn; }
+float VulkanEngineView::getRadioFrequency_kHz() const { return impl->radioFrequency_kHz; }
+void VulkanEngineView::setRadioReception(float supply, std::string message) {
+    impl->radioSupply = supply;
+    impl->radioMessage = std::move(message);
+}
+EngineControlInput VulkanEngineView::readControls(GUI& gui, std::size_t magnetos, bool hasCooling, float frameTime) {
+    return impl->readControls(gui, magnetos, hasCooling, frameTime);
+}
+void VulkanEngineView::draw(const EngineSceneState<float>& state, GUI& gui, const EngineDashboardData& data,
+                            CFD_simulation* airflow) {
+    impl->draw(state, gui, data, airflow);
 }
 std::string VulkanEngineView::loadAvatar(const std::filesystem::path& path) {
     impl->pendingAvatar = path;
@@ -1534,18 +2145,7 @@ std::string VulkanEngineView::loadAvatar(const std::filesystem::path& path) {
 std::string VulkanEngineView::getAvatarName() const { return impl->scene.getAvatarName(); }
 
 view_settings::Settings VulkanEngineView::getSettings() const {
-    const auto& scene = impl->scene;
-    view_settings::Settings settings;
-    settings.camera = impl->camera;
-    settings.smoke = {scene.getSmokeLines(), scene.getSmokeRakePosition(), scene.getSmokeRakeHorizontal(),
-                      scene.getSmokeDiffusion(), scene.getSmokeNozzleSpacing()};
-    settings.engineer = {scene.getEngineerEnabled(), scene.getEngineerFeet_m(), scene.getEngineerHeading_rad()};
-    const auto& pose = scene.getFlowObstaclePose();
-    settings.obstacle = {scene.getWing(), int(pose.type), pose.offset_m, pose.yaw_rad, pose.pitch_rad, pose.roll_rad};
-    settings.xray = scene.getXRay();
-    settings.xrayGroups = scene.getXRayGroups();
-    settings.editor = scene.getEditor();
-    return settings;
+    return impl->captureSettings();
 }
 
 void VulkanEngineView::setSettings(const view_settings::Settings& settings) {

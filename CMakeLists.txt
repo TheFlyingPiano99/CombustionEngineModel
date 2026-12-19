@@ -111,13 +111,19 @@ if(ENGINE_VULKAN_VIEW)
     endforeach()
     add_custom_target(engine_view_shaders DEPENDS ${engine_shaders})
     add_dependencies(CombustionEngineModel engine_view_shaders)
-    target_sources(CombustionEngineModel PRIVATE src/vulkan_engine_view.cpp src/engine_scene.cpp)
+    target_sources(CombustionEngineModel PRIVATE src/vulkan_engine_view.cpp src/engine_scene.cpp src/workshop_radio.cpp)
     target_sources(engine_gui PRIVATE src/workshop_ui.cpp)
     target_compile_definitions(engine_gui PUBLIC ENGINE_VULKAN_VIEW)
     target_link_libraries(CombustionEngineModel PRIVATE Vulkan::Vulkan glfw raylib engine_character)
     target_compile_definitions(CombustionEngineModel PRIVATE ENGINE_VULKAN_VIEW
         ENGINE_CHARACTER_MODEL="${ENGINE_CHARACTER_MODEL}" ENGINE_AVATAR_DIR="${ENGINE_AVATAR_DIR}"
         ENGINE_SHADER_DIR="${engine_shader_dir}")
+    add_custom_command(TARGET CombustionEngineModel POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E make_directory
+            "$<TARGET_FILE_DIR:CombustionEngineModel>/music/650"
+            "$<TARGET_FILE_DIR:CombustionEngineModel>/music/950"
+            "$<TARGET_FILE_DIR:CombustionEngineModel>/music/1250"
+        VERBATIM)
 endif()
 
 include(CTest)

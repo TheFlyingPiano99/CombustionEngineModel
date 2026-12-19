@@ -1635,6 +1635,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         liquidDashDistance_m.clear();
         radiatorDashDistance_m.clear();
         groundPowerDashDistance_m = 0;
+        lampDashDistance_m = radioDashDistance_m = 0;
         wireDashDistance_m.clear();
     }
     liquidDashDistance_m.resize(state.liquidSpans.size());
@@ -1644,6 +1645,8 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         const double current = state.electrics->groundPowerCurrent_A;
         // Rope nodes run from the engine to the cart; positive solver current goes the other way.
         groundPowerDashDistance_m -= flowDt * wireFlowSpeed(float(current), groundCableCrossSection_m2);
+        lampDashDistance_m -= flowDt * wireFlowSpeed(state.hangarLampCurrent_A, 1.5e-6f);
+        radioDashDistance_m -= flowDt * wireFlowSpeed(state.radioCurrent_A, 0.75e-6f);
         if (state.layout) {
             wireDashDistance_m.resize(std::min(state.layout->wires.size(), state.electrics->wireCurrent_A.size()));
             for (std::size_t i = 0; i < wireDashDistance_m.size(); ++i) {
@@ -2322,7 +2325,7 @@ void EngineScene::buildMesh(const EngineSceneState<float>& state, std::vector<En
     }
     if (smokeLines) {
         smokeRakeMesh(mesh, test_stand::smokeRake(state.model, propellerDiameter_m, smokeRakePosition, smokeRakeHorizontal,
-                                          smokeNozzleSpacing),
+                                          smokeNozzleSpacing, smokeRakeOffset_m),
                       smokeNozzleLength_m, deckTop, propellerDiameter_m);
     }
 }
@@ -2473,7 +2476,7 @@ void EngineScene::advanceSmoke(float dt, const EngineSceneState<float>& state, C
     dt = std::min(dt, 0.1f);
     const float propellerDiameter_m = state.propellerDiameter_m > 0 ? state.propellerDiameter_m : 2.1f;
     const auto rake = test_stand::smokeRake(state.model, propellerDiameter_m, smokeRakePosition, smokeRakeHorizontal,
-                                          smokeNozzleSpacing);
+                                          smokeNozzleSpacing, smokeRakeOffset_m);
     if (smoke.size() != std::size_t(rake.count)) {
         smoke.clear();
         smoke.resize(std::size_t(rake.count));
@@ -2870,6 +2873,23 @@ void EngineScene::setSmokeRakeHorizontal(bool horizontal) {
     if (horizontal != smokeRakeHorizontal) {
         smokeRakeHorizontal = horizontal;
         smoke.clear();
+    }
+}
+
+test_stand::SmokeRake EngineScene::getSmokeRake() const {
+    return test_stand::smokeRake(engineerModel, propellerDiameter(), smokeRakePosition, smokeRakeHorizontal,
+                                smokeNozzleSpacing, smokeRakeOffset_m);
+}
+
+void EngineScene::placeSmokeRake(std::array<float, 2> center_m) {
+    const auto base = test_stand::smokeRake(engineerModel, propellerDiameter(), smokeRakePosition,
+                                          smokeRakeHorizontal, smokeNozzleSpacing);
+    smokeRakeOffset_m = {center_m[0] - base.x_m, smokeRakeHorizontal ? center_m[1] : 0};
+    const auto placed = getSmokeRake();
+    smokeRakeOffset_m = {placed.x_m - base.x_m, (placed.first_m[0] + placed.last_m[0]
+                                             - base.first_m[0] - base.last_m[0]) * 0.5f};
+    if (!smokeRakeHorizontal) {
+        setSmokeRakePosition(center_m[1] / (0.5f * propellerDiameter() * test_stand::smokeRakeReach));
     }
 }
 
@@ -3491,7 +3511,14 @@ void EngineScene::buildLamp(std::vector<EngineSceneVertex>& mesh, const EngineSc
     const Vector3 top = Vector3Subtract(bulb, Vector3Scale(axis, 0.13f * u));
     const Vector3 rim = Vector3Add(bulb, Vector3Scale(axis, 0.05f * u));
     // The flex from its hook on the runway, the shade's crown, the shade and the brass lamp holder.
-    tube(mesh, Vector3Add(anchor, {0, 0, 0.05f * u}), top, 0.005f * u, 0.005f * u, {0.06f, 0.05f, 0.05f, 0});
+    if ((!xray && !editor) || xrayGroups[Group::electrics]) {
+        const auto hook = Vector3Add(anchor, {0, 0, 0.05f * u});
+        const bool cutaway = xray || editor;
+        tube(mesh, hook, top, 0.005f * u, 0.005f * u, cutaway ? wireMaterial : Vector4{0.06f, 0.05f, 0.05f, 0});
+        if (cutaway && state.hangarLampCurrent_A > wireFlowThreshold_A) {
+            wireBands(mesh, {top, hook}, 0.005f * u, wireMaterial, lampDashDistance_m);
+        }
+    }
     tube(mesh, Vector3Subtract(top, Vector3Scale(axis, 0.03f * u)), Vector3Add(top, Vector3Scale(axis, 0.02f * u)),
          0.022f * u, 0.028f * u, {0.30f, 0.27f, 0.22f, 0});
     const float lit = 0.45f + 0.55f * std::min(light, 1.0f);
@@ -3510,6 +3537,19 @@ void EngineScene::buildHangar(std::vector<EngineSceneVertex>& mesh, const Engine
     const auto [rotation, offset] = blockPose(state);
     const Vector3 engineUp = Vector3Transform({0, 0, 1}, rotation);
     if ((!xray && !editor) || xrayGroups[Group::electrics]) {
+        const bool cutawayFeed = xray || editor;
+        const auto drawFeed = [&](const std::vector<Vector3>& points, float radius_m, Vector4 insulation,
+                                  float current, double phase) {
+            const float radius = radius_m * unitsPerMeter;
+            const auto material = cutawayFeed ? wireMaterial : insulation;
+            for (std::size_t i = 1; i < points.size(); ++i) {
+                tube(mesh, points[i - 1], points[i], radius, radius, material);
+            }
+            if (cutawayFeed && current > wireFlowThreshold_A) wireBands(mesh, points, radius, material, phase);
+        };
+        drawFeed(lampFeed, 0.007f, {0.08f, 0.07f, 0.06f, 0}, state.hangarLampCurrent_A,
+                 lampDashDistance_m - Vector3Distance(toScene(lamp.getAnchor_m()), toScene(lamp.getBulb_m())) / unitsPerMeter);
+        drawFeed(radioFeed, 0.011f, dark, state.radioCurrent_A, radioDashDistance_m);
         for (const auto& cable : cables) {
             const bool cutaway = cable.groundPower && (xray || editor);
             const float current = state.electrics ? state.electrics->groundPowerCurrent_A : 0;
@@ -3779,17 +3819,16 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
     // floor to the ground power cart whose loop it shares.
     const auto cart = cartSpot(stand);
     const float trussX = h.aft_m + h.bay_m * std::round((cart[0] - h.aft_m) / h.bay_m);
-    const Vector4 flex{0.08f, 0.07f, 0.06f, 0};
-    const std::array<std::array<float, 3>, 6> feed{{{anchor[0], anchor[1] - 0.06f, runwayZ - 0.1f},
+    const std::array<std::array<float, 3>, 8> feed{{{anchor[0], anchor[1], anchor[2] + 0.05f},
+                                                    {anchor[0], anchor[1] - 0.06f, runwayZ - 0.1f},
                                                     {trussX + 0.15f, anchor[1] - 0.06f, runwayZ - 0.1f},
                                                     {trussX + 0.15f, anchor[1] - 0.06f, F + h.eaves_m - 0.16f},
                                                     {trussX + 0.15f, -(hw - 0.33f), F + h.eaves_m - 0.16f},
                                                     {trussX + 0.15f, -(hw - 0.33f), F + 0.02f},
-                                                    {cart[0] - 1.4f, cart[1], F + 0.02f}}};
-    for (std::size_t i = 0; i + 1 < feed.size(); ++i) {
-        rod(mesh, feed[i], feed[i + 1], 0.007f, flex);
-    }
-    rod(mesh, feed.back(), {cart[0] - 0.6f, cart[1] - 0.2f, F + 0.5f}, 0.007f, flex);
+                                                    {cart[0] - 1.4f, cart[1], F + 0.02f},
+                                                    {cart[0] - 0.6f, cart[1] - 0.2f, F + 0.5f}}};
+    lampFeed.clear();
+    for (const auto& point : feed) lampFeed.push_back(toScene(point));
 
     // The ground power cart: an olive box of accumulators on four wheels, with its tow bar, dial and socket.
     const Vector4 olive{0.30f, 0.34f, 0.22f, 0};
@@ -3826,6 +3865,27 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
         }
         block(mesh, {x, y - 0.86f, F + 0.24f}, {0.045f, 0.045f, 0.24f}, darkTimber);
         block(mesh, {x, y - 0.86f, F + 0.50f}, {0.19f, 0.19f, 0.03f}, timber);
+    }
+
+    {
+        const auto radio = workshop::surface(workshop::Station::radio, stand, F);
+        const Vector4 cabinet{0.28f, 0.15f, 0.09f, 0};
+        box(mesh, radio.boardCenter(), {radio.width / 2 + workshop::boardSide, radio.boardHalfDepth,
+                                       radio.height / 2 + workshop::boardEnd}, cabinet);
+        box(mesh, radio.tableCenter(), {radio.width / 2 + workshop::tableOverhang, workshop::tableHalfDepth,
+                                       workshop::tableHalfThickness}, timber);
+        const float x = radio.tableCenter().x / unitsPerMeter, y = radio.tableCenter().y / unitsPerMeter;
+        for (const float lx : {-0.50f, 0.50f}) {
+            for (const float ly : {-0.34f, 0.34f}) {
+                block(mesh, {x + lx, y + ly, F + 0.35f}, {0.048f, 0.048f, 0.35f}, darkTimber);
+            }
+        }
+        const auto back = radio.boardCenter();
+        tube(mesh, Vector3Add(back, {0.40f * unitsPerMeter, 0, radio.height / 2}),
+             Vector3Add(back, {0.55f * unitsPerMeter, 0, radio.height / 2 + 0.52f * unitsPerMeter}),
+             0.008f * unitsPerMeter, 0.004f * unitsPerMeter, bright);
+        radioFeed = {meters(x, y + 0.27f, F + 0.84f), meters(x, y + 0.48f, F + 0.06f),
+                     meters(cart[0], cart[1], F + 0.06f), meters(cart[0] - 0.6f, cart[1] - 0.2f, F + 0.5f)};
     }
 
     // The workbench against the left wall, its vice, and spanners hung on a board behind it.

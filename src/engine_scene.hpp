@@ -97,6 +97,8 @@ public:
     // The rake upright or turned through 90 degrees to lie level; turning it clears the smoke lines.
     void setSmokeRakeHorizontal(bool horizontal);
     bool getSmokeRakeHorizontal() const { return smokeRakeHorizontal; }
+    test_stand::SmokeRake getSmokeRake() const;
+    void placeSmokeRake(std::array<float, 2> center_m);
     // 0: thin crisp lines; 1: wide soft smoke that fades soon.
     void setSmokeDiffusion(float diffusion) { smokeDiffusion = std::clamp(diffusion, 0.0f, 1.0f); }
     float getSmokeDiffusion() const { return smokeDiffusion; }
@@ -267,6 +269,7 @@ private:
     std::vector<EngineSceneVertex> xrayGlassMesh;
     std::size_t glassVertexStart = 0;
     float smokeRakePosition = test_stand::defaultSmokeRakePosition;
+    std::array<float, 2> smokeRakeOffset_m{};
     bool smokeRakeHorizontal = false;
     float smokeDiffusion = 0;
     float smokeNozzleSpacing = 1;
@@ -303,6 +306,8 @@ private:
     hangar::Lamp lamp;
     std::vector<Cable> cables;
     double groundPowerDashDistance_m = 0;
+    double lampDashDistance_m = 0, radioDashDistance_m = 0;
+    std::vector<Vector3> lampFeed, radioFeed;
     std::vector<double> wireDashDistance_m;
     std::optional<FuelSupplyRoutes<float>> fuelRoutes;
     hangar::Rope fuelHose;

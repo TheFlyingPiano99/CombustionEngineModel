@@ -21,6 +21,9 @@ public:
     ~VulkanEngineView();
     bool isOpen() const;
     bool inMainMenu() const;
+    bool isRadioOn() const;
+    float getRadioFrequency_kHz() const;
+    void setRadioReception(float supply, std::string message);
     EngineControlInput readControls(GUI& gui, std::size_t magnetos, bool hasCooling, float frameTime);
     // The airflow, if given, blows the engineer's clothes.
     void draw(const EngineSceneState<float>& state, GUI& gui, const EngineDashboardData& data,

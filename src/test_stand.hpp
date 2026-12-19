@@ -331,13 +331,14 @@ namespace test_stand {
     constexpr float maxSmokeNozzleSpacing = 2.5f;
     inline SmokeRake smokeRake(EngineSceneModel model, float propellerDiameter_m,
                                float position = defaultSmokeRakePosition, bool horizontal = false,
-                               float spacing = 1) {
+                               float spacing = 1, std::array<float, 2> offset_m = {}) {
         const float radius = 0.5f * propellerDiameter_m;
         const auto stand = layout(model);
         const auto domain = airflowDomain(model, propellerDiameter_m);
         position = std::clamp(position, -1.0f, 1.0f);
         spacing = std::clamp(spacing, minSmokeNozzleSpacing, maxSmokeNozzleSpacing);
-        const float x = stand.propellerHubX_m + 0.9f * radius;
+        const float x = std::clamp(stand.propellerHubX_m + 0.9f * radius + offset_m[0],
+                                   stand.propellerHubX_m + 0.2f * radius, domain.max_m[0] - 0.15f * radius);
         const float margin = 0.1f * radius;
         if (!horizontal) {
             const float y = smokeRakeReach * radius * position;
@@ -350,7 +351,9 @@ namespace test_stand {
         const float z = position < 0 ? -position * low : position * high;
         const float half = std::min(0.65f * radius * spacing,
                                     std::min(-domain.min_m[1], domain.max_m[1]) - margin);
-        return {x, {-half, z}, {half, z}, 15, true};
+        const float side = domain.max_m[1] - margin - half;
+        const float y = std::clamp(offset_m[1], -side, side);
+        return {x, {y - half, z}, {y + half, z}, 15, true};
     }
 
     /*

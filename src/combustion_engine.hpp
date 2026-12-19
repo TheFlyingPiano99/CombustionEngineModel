@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include "pipe_component.hpp"
@@ -203,23 +204,9 @@ public:
         }
         state.layout = layoutUnlocked();
         if (includeGasLinks) {
-            const auto pipeId = [&](const auto& pipe) {
-                return std::size_t(std::ranges::find_if(pipeComponents, [&](const auto& candidate) {
-                    return &candidate == &pipe;
-                }) - pipeComponents.begin());
-            };
-            state.gasLinks.reserve(connections.size());
-            for (std::size_t i = 0; i < connections.size(); ++i) {
-                const auto& connection = connections[i];
-                std::optional<std::size_t> valve;
-                for (std::size_t v = 0; v < layoutValveSources.size(); ++v) {
-                    if (valveConnections[layoutValveSources[v]]->getGasConnection() == &connection) {
-                        valve = v;
-                        break;
-                    }
-                }
-                state.gasLinks.push_back({pipeId(connection.getFirstComponent()),
-                    pipeId(connection.getSecondComponent()), transferredMass_kg[i], valve});
+            state.gasLinks = gasTopologyUnlocked();
+            for (std::size_t i = 0; i < state.gasLinks.size(); ++i) {
+                state.gasLinks[i].transferredMass_kg = transferredMass_kg[i];
             }
         }
         state.pipeFittings = pipeFittings;
@@ -310,6 +297,8 @@ public:
             drawn.groundPower.set(status.groundPower);
             state.electrics = std::move(drawn);
             state.hangarLampLight = status.hangarLampLight;
+            state.hangarLampCurrent_A = status.hangarLampCurrent_A;
+            state.radioCurrent_A = status.radioCurrent_A;
         }
         return state;
     }
@@ -326,9 +315,9 @@ public:
     /*
         Places the pipes, shafts, bearings, vessels, gears, starter and shell; its cylinders and valves are ignored. The shell
         goes to the engine block and the radiator vessels to the coolant system (fixing its radiator face area),
-        so add those first.
+        so add those first. Returns the mapping from input vessel indices to their positions in the new snapshot.
     */
-    void setLayout(EngineLayout<T> layout) {
+    std::vector<std::size_t> setLayout(EngineLayout<T> layout) {
         const auto lock = lockStopped("setLayout");
         for (const auto& route : layout.pipes) {
             if (route.pipeId && *route.pipeId >= pipeComponents.size()) {
@@ -399,14 +388,16 @@ public:
                 kept.push_back(vessel);
             }
         }
+        for (std::size_t i = 0; i < layout.vessels.size(); ++i) {
+            if (layout.vessels[i].role == VesselRole::radiator && coolantCircuit.flowsThrough(i)) {
+                vesselInSnapshot[i] += kept.size();
+            }
+        }
         for (auto& vessel : coolantTopology.vessels) {
-            const auto i = vessel.vessel;
-            const bool appended = layout.vessels[i].role == VesselRole::radiator && coolantCircuit.flowsThrough(i);
-            vessel.vessel = vesselInSnapshot[i] + (appended ? kept.size() : 0);
+            vessel.vessel = vesselInSnapshot[vessel.vessel];
         }
         for (auto& valve : *valves) {
-            const auto i = valve.vessel;
-            valve.vessel = vesselInSnapshot[i] + (coolantCircuit.flowsThrough(i) ? kept.size() : 0);
+            valve.vessel = vesselInSnapshot[valve.vessel];
         }
         layout.vessels = std::move(kept);
         if (!layout.shell.empty() && !engineBlock) {
@@ -454,6 +445,7 @@ public:
             coolant->setNetworkRadiatorFlow(std::nullopt);
         }
         layoutCache.reset();
+        return vesselInSnapshot;
     }
 
     // References into the engine: only while the work thread is stopped.
@@ -978,6 +970,11 @@ public:
     void setGroundPower(bool connected) {
         const auto lock = lockState();
         requireElectrics().setGroundPower(connected);
+    }
+
+    void setWorkshopRadio(bool on) {
+        const auto lock = lockState();
+        if (electrics) electrics->setWorkshopRadio(on);
     }
 
     void setGeneratorField(bool on) {
@@ -2043,6 +2040,28 @@ public:
         return starterEngaged && crankshaft ? starter.torque_Nm(crankshaft->getSpeed_rad_s()) : T(0);
     }
 
+    const std::vector<typename EngineSceneState<T>::GasLink>& gasTopologyUnlocked() const {
+        if (gasLinkTopology.size() != connections.size()) {
+            std::unordered_map<const PipeComponent<T>*, std::size_t> pipes;
+            pipes.reserve(pipeComponents.size());
+            for (std::size_t i = 0; i < pipeComponents.size(); ++i) pipes.emplace(&pipeComponents[i], i);
+            std::unordered_map<const GasConnection<T>*, std::size_t> valves;
+            valves.reserve(layoutValveSources.size());
+            for (std::size_t i = 0; i < layoutValveSources.size(); ++i) {
+                valves.try_emplace(valveConnections[layoutValveSources[i]]->getGasConnection(), i);
+            }
+            std::vector<typename EngineSceneState<T>::GasLink> links;
+            links.reserve(connections.size());
+            for (const auto& connection : connections) {
+                const auto valve = valves.find(&connection);
+                links.push_back({pipes.at(&connection.getFirstComponent()), pipes.at(&connection.getSecondComponent()), 0,
+                                 valve == valves.end() ? std::nullopt : std::optional{valve->second}});
+            }
+            gasLinkTopology.swap(links);
+        }
+        return gasLinkTopology;
+    }
+
     std::shared_ptr<const EngineLayout<T>> layoutUnlocked() const {
         if (!layoutCache) {
             auto layout = std::make_shared<EngineLayout<T>>(layoutParts);
@@ -2085,6 +2104,7 @@ public:
                 return std::nullopt;
             };
             layoutValveSources.clear();
+            gasLinkTopology.clear();
             for (std::size_t source = 0; source < valveConnections.size(); ++source) {
                 const auto& valve = valveConnections[source];
                 const auto* connection = valve->getGasConnection();
@@ -2292,6 +2312,7 @@ public:
     EngineLayout<T> layoutParts;               // without the cylinders, which come from crankshaftConnections
     mutable std::shared_ptr<const EngineLayout<T>> layoutCache;
     mutable std::vector<std::size_t> layoutValveSources;   // per layout valve, its index in valveConnections
+    mutable std::vector<typename EngineSceneState<T>::GasLink> gasLinkTopology;
     // Long runs need more resolution than a float simulation time provides.
     double simulatedTime_s = 0;
     double skippedRealTime_s = 0;

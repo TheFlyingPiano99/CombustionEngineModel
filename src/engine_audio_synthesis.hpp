@@ -142,12 +142,13 @@ public:
     EngineAudioSynthesis& operator=(const EngineAudioSynthesis&) = delete;
 
     // Converts one chunk of exhaust pressure samples (kPa, sampled every deltat seconds) to sound and plays it.
-    void synthesizeAudio(const std::vector<float>& exhaustPressureBuffer, double deltat) {
+    void synthesizeAudio(const std::vector<float>& exhaustPressureBuffer, double deltat,
+                         std::optional<double> crankshaftRPM = std::nullopt) {
         const double requestedLatency_s = requestedBufferLatency_s.load(std::memory_order_relaxed);
         if (requestedLatency_s != settings.bufferLatency_s) {
             changeBufferLatency(requestedLatency_s);
         }
-        const auto& samples = synthesizeSamples(exhaustPressureBuffer, deltat);
+        const auto& samples = synthesizeSamples(exhaustPressureBuffer, deltat, crankshaftRPM);
         if (!output || samples.empty()) {
             return;
         }
@@ -168,7 +169,8 @@ public:
     }
 
     // Signal processing only: returns the output-rate samples (in [-1, 1]) produced by this chunk without playing them.
-    const std::vector<float>& synthesizeSamples(const std::vector<float>& exhaustPressureBuffer, double deltat) {
+    const std::vector<float>& synthesizeSamples(const std::vector<float>& exhaustPressureBuffer, double deltat,
+                                               std::optional<double> crankshaftRPM = std::nullopt) {
         if (!(deltat > 0)) {
             throw std::invalid_argument("The sample interval must be positive");
         }
@@ -197,6 +199,9 @@ public:
             const auto point = superchargerPoint.load(std::memory_order_relaxed);
             supercharger->setOperatingPoint(point.impellerRPM, point.gasPower_W, point.slipPower_W);
         }
+        // The stationary gas solver still fluctuates. Track its pressure without driving the exhaust filter,
+        // so real cranking starts without a step and any existing filter tail can decay normally.
+        const bool exhaustActive = !crankshaftRPM || std::abs(*crankshaftRPM) >= 1.0;
         for (float pressure_kPa : exhaustPressureBuffer) {
             const double x = pressure_kPa;
             if (!filtersPrimed) {
@@ -204,7 +209,8 @@ public:
                 highPassPreviousInput = x;
                 filtersPrimed = true;
             }
-            const double pulse = highPassCoefficient * (highPassOutput + x - highPassPreviousInput);
+            const double pulse = highPassCoefficient *
+                (exhaustActive ? highPassOutput + x - highPassPreviousInput : highPassOutput);
             highPassPreviousInput = x;
             highPassOutput = pulse;
 

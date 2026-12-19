@@ -10,18 +10,26 @@ An interactive engine test stand with a vintage instrument panel, a Vulkan cutaw
 
 ## Running the stand
 
-The simulator opens with the V8 cold, ignition and electrics off, and the throttle slightly open. Use the dashboard's nameplate arrows or **E / Shift+E** to change engines, or launch with `--engine v8`, `--engine v12`, or `--engine two-stroke`.
+The fullscreen Vulkan build starts at the main menu. Choose **Enter Workshop** to start the simulation and take your place at the engine console. In the workshop, **Esc** pauses and opens the menu; choose **Resume Workshop** or press **Enter** to return. An engine already paused with **Space** stays paused. Use **Exit** in the menu to quit. **Hide GUI** hides the station surfaces and camera shortcuts; **Editor** and **Show GUI** stay on screen.
 
-1. Open **ELECTRIC**, connect the battery or ground power, and enable the starter and instruments.
+The V8 starts cold, with ignition and electrics off and the throttle slightly open. Use the console's nameplate arrows or **E / Shift+E** to change engines, or launch with `--engine v8`, `--engine v12`, or `--engine two-stroke`.
+
+1. On the console, open **ELECTRIC** to replace the instrument face with the electrical switchboard. Connect the battery or ground power and enable the starter and instruments. Select **RETURN** to bring the instruments back.
 2. Turn on the magnetos (**M**). Hold **S** to wind the starter flywheel, then hold **D** to engage it and crank.
 3. Adjust **THROTTLE** and **MIXTURE** as the engine catches. On liquid-cooled engines, use **COOLANT** to send flow through the radiators as the engine warms. Watch the oil pressure, cylinder-head temperature, and coolant flow.
 4. Use **PLOTS** to watch trends, **Space** to pause, and **R** to reset. **OVERSPEED** warns without cutting ignition.
 
 The dashboard shows crankshaft and propeller RPM, manifold pressure, propeller power, fuel flow, air/fuel ratio, temperatures, and fuel reserve. Switching **INSTRUMENTS** off zeroes only the powered gauges; the tachometer and pressure and temperature gauges remain available. The pitch and gear controls change the propeller load, not just how fast it appears to turn.
 
-In the 3D view, drag to orbit, scroll to zoom, and press **X** for a cutaway. Isolate groups to follow a circuit or watch the pistons, valves, shafts, and gears. Exhaust metal changes color as it heats, and flame bursts require combustion in gas flowing out of the exhaust. The **EDITOR** can inspect and change the layout; invalid plumbing arrangements are rejected.
+Use **Engine**, **Console**, **Desk**, and **Radio** to move between camera positions. From the engine view, you can also click the console, drafting bench, or radio in the scene. **F** cycles through camera positions, including the engineer and flow obstacle when present. Left-click and hold the avatar, flow obstacle, or smoke rake to drag it along the deck, within the stand's working area. Drag empty space to orbit, scroll to zoom, and press **X** for a cutaway. **L** toggles smoke lines, **O** toggles the flow obstacle, and **J** toggles the avatar's cloth skirt when available.
 
-In **EDITOR**, the dashboard dials give way to a force-directed schematic and a component inspector. Connected hardware clusters together instead of occupying fixed rows. Left-drag a card to move it, or right-click it and type a new label. **Enter** saves the label, **Esc** cancels, and saving a blank label restores the original. Positions and labels are kept separately for each engine until you close the app; they do not change the simulated hardware. Scroll or middle-drag to pan; use **Shift + scroll** to move sideways. Select a component in either view to highlight it in both. The subsystem buttons filter both views and rearrange the cards you haven't moved.
+The workshop radio starts off. Click the left knob to switch it on, then drag or scroll over the right knob to tune. Put your own `.wav`, `.ogg`, or `.mp3` files in the `music` folder next to the executable for **950 kHz**, or in `music/650`, `music/950`, and `music/1250` for those stations. Tracks play in filename order within each folder and loop; turn the radio off and back on to rescan. Empty frequencies carry static, and stations get noisier as you tune away. The receiver still sounds like a narrow-band mono radio when tuned. It draws power from the same cart terminals as the tungsten lamp; heavy loads on a connected engine dim the lamp and add hum and noise to the radio.
+
+The build creates the three station folders but does not download recordings. Use files you have permission to use; the recording and the composition can have separate rights. **Camera**, **Smoke**, **Avatar**, and **Obstacle** open their settings from the top strip regardless of the current station. In X-ray or Editor mode, the electrical group shows animated current along the engine ground-power cable, the ceiling lamp feed, and the radio cable. The switched-off radio has no moving bands.
+
+The on-screen **Editor** button toggles editing without changing cameras. When enabled, the drafting desk displays the engine blueprint and component inspector. The desk is reserved for future airframe design; today it edits engine systems only. Left-drag a card to move it, or right-click it and type a new label. **Enter** saves the label; click away to cancel, or save a blank label to restore the original. Positions and labels are kept separately for each engine until you close the app; they do not change the simulated hardware. Scroll or middle-drag to pan; use **Shift + scroll** to move sideways. While editing, switch to **Engine** to select a part in 3D and inspect it at the desk. The subsystem buttons filter both views and rearrange the cards you haven't moved.
+
+Press **Delete** with a component selected in the editor to remove it from the running simulation and the blueprint. Removing an electrical device also removes its attached wires. Radiators, oil coolers, header tanks, and oil or coolant pipes can be removed if the remaining plumbing still works; removing a vessel also takes out the pipes attached directly to it. Factory-owned parts such as cylinders, valves, and gas pipes cannot be deleted. A refused removal leaves the part selected and reports why. Successful removals are kept when you reset or rebuild the current design.
 
 **Reset Design** also clears the current engine's custom labels and positions. The oil gallery appears as faint passages in X-ray, joining the oil lines to their modeled drains and, on wet-sump engines, to the sump. Its position, span, and bore follow the connected pipe ends and sump geometry when the layout changes. It has no separate 3D selection target, but you can move and rename its schematic card.
 
@@ -156,7 +164,7 @@ cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-Set `-DENGINE_VULKAN_VIEW=OFF` to build without the separate Vulkan view. Tests cover thermodynamics, gas exchange, engine dynamics, circuit behavior, and scene data.
+Set `-DENGINE_VULKAN_VIEW=OFF` to build the standalone raylib dashboard instead of the fullscreen workshop. Tests cover thermodynamics, gas exchange, engine dynamics, circuit behavior, and scene data.
 
 ## Avatar credits
 

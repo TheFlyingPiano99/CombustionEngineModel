@@ -454,6 +454,71 @@ namespace engine_editor {
 
     // ---- Layout changes ----
 
+    struct DeleteEdit { PartKey part; };
+
+    // Returns every removed part in the old layout's index space.
+    template<class T>
+    std::vector<PartRef> apply(EngineLayout<T>& layout, const DeleteEdit& edit) {
+        const auto part = resolve(layout, edit.part);
+        if (!part) {
+            throw std::invalid_argument("The selected component no longer exists");
+        }
+        std::vector<PartRef> removed{*part};
+        if (part->kind == PartKind::wire) {
+            layout.wires.erase(layout.wires.begin() + part->index);
+        } else if (part->kind == PartKind::electricDevice) {
+            for (std::size_t i = 0; i < layout.wires.size(); ++i) {
+                auto& wire = layout.wires[i];
+                if (wire.from == part->index || wire.to == part->index) {
+                    removed.push_back({PartKind::wire, i});
+                } else {
+                    if (wire.from > part->index) --wire.from;
+                    if (wire.to > part->index) --wire.to;
+                }
+            }
+            for (std::size_t i = removed.size(); i-- > 1;) {
+                layout.wires.erase(layout.wires.begin() + removed[i].index);
+            }
+            layout.electricDevices.erase(layout.electricDevices.begin() + part->index);
+        } else {
+            using fluid_circuit::Circuit;
+            using fluid_circuit::Port;
+            std::optional<Circuit> circuit;
+            if (part->kind == PartKind::vessel) {
+                switch (layout.vessels[part->index].role) {
+                case VesselRole::oilCooler: circuit = Circuit::oil; break;
+                case VesselRole::radiator: case VesselRole::headerTank: circuit = Circuit::coolant; break;
+                default: break;
+                }
+            } else if (part->kind == PartKind::pipe) {
+                const auto& pipe = layout.pipes[part->index];
+                if (!pipe.pipeId && isOilPipe(pipe.role)) circuit = Circuit::oil;
+                if (!pipe.pipeId && isCoolantPipe(pipe.role)) circuit = Circuit::coolant;
+            }
+            if (!circuit) {
+                throw std::invalid_argument(partName(layout, *part) + " is fixed by the engine design and cannot be deleted");
+            }
+            auto candidate = layout;
+            if (part->kind == PartKind::vessel) {
+                const auto report = fluid_circuit::analyse(layout, *circuit);
+                for (std::size_t i = report.pipes.size(); i-- > 0;) {
+                    if (std::ranges::any_of(report.ports[i], [&](const Port& port) {
+                        return port.kind == Port::Kind::vessel && port.index == part->index;
+                    })) {
+                        removed.push_back({PartKind::pipe, report.pipes[i]});
+                        candidate.pipes.erase(candidate.pipes.begin() + report.pipes[i]);
+                    }
+                }
+                candidate.vessels.erase(candidate.vessels.begin() + part->index);
+            } else {
+                candidate.pipes.erase(candidate.pipes.begin() + part->index);
+            }
+            fluid_circuit::require(fluid_circuit::analyse(candidate, *circuit));
+            layout = std::move(candidate);
+        }
+        return removed;
+    }
+
     enum class Adjustment { moveX, moveY, moveZ, size, turn, diameter, crossSection, castingDensity };
 
     struct LayoutEdit {

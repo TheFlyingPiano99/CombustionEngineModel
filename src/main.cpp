@@ -25,6 +25,7 @@
 #include "test_stand.hpp"
 #ifdef ENGINE_VULKAN_VIEW
 #include "vulkan_engine_view.hpp"
+#include "workshop_radio.hpp"
 #endif
 
 
@@ -241,6 +242,8 @@ namespace {
                                                         .loadFraction = starter->loadFraction,
                                                         .slipSpeed_rad_s = starter->slipSpeed_rad_s,
                                                         .slipPower_W = starter->slipPower_W});
+                    } else {
+                        audio.setStarterOperatingPoint({});
                     }
                     if (const auto blower = engine.getSuperchargerStatus()) {
                         audio.setSuperchargerOperatingPoint({.impellerRPM = blower->impellerSpeed_rpm,
@@ -251,7 +254,7 @@ namespace {
                     }
                     // The exhaust pipes resonate at the speed of sound in the gas they hold.
                     audio.setExhaustGasTemperature(meanExhaustTemperature_K(engine, exhaustPipes));
-                    audio.synthesizeAudio(samples, samplePeriod_s);
+                    audio.synthesizeAudio(samples, samplePeriod_s, engine.getCranckshaftRPM());
                 }
             } catch (const std::exception& exception) {
                 const std::scoped_lock lock(mutex);
@@ -634,20 +637,21 @@ int main(int argc, char** argv) {
         engine_editor::Panel editor(profile->design());
         auto engine = createEngine(*profile, editor, samplePeriod_s);
         auto airflow = createAirflow(*profile, engine);
-        airflow->start();
         GUI gui;
         ExhaustAudioPump audio;
         std::string status = audio.isPlaybackAvailable() ? "" : "No audio output device available, running silently";
 #ifdef ENGINE_VULKAN_VIEW
-        std::unique_ptr<VulkanEngineView> engineView;
-        const auto reportViewError = [&](const std::exception& error) {
-            status = std::string("Vulkan view: ") + error.what();
-            std::fprintf(stderr, "%s\n", status.c_str());
-        };
-        try {
-            engineView = std::make_unique<VulkanEngineView>(avatarOptions.avatar, avatarOptions.clothSkirt);
-        } catch (const std::exception& error) {
-            reportViewError(error);
+        workshop_radio::Player radio(executableDirectory / "music");
+        auto engineView = std::make_unique<VulkanEngineView>(avatarOptions.avatar, avatarOptions.clothSkirt);
+        {
+            auto preview = engine.getEngineSceneState(profile->exhaustPipes, profile->tailpipes, false);
+            preview.model = profile->model;
+            const EngineDashboardData menu;
+            while (engineView->inMainMenu() && engineView->isOpen()) {
+                engineView->readControls(gui, 0, false, 0);
+                if (engineView->inMainMenu() && engineView->isOpen()) engineView->draw(preview, gui, menu);
+            }
+            if (!engineView->isOpen()) return 0;
         }
         std::filesystem::path currentAvatar;
         {
@@ -665,10 +669,15 @@ int main(int argc, char** argv) {
 #endif
 
         // The engine is fully assembled: from here on it runs in real time on its own work thread.
+        airflow->start();
         startEngine(engine, samplePeriod_s);
         audio.start(engine, profile->exhaustPipes, samplePeriod_s);
         bool paused = false;
         bool failed = false;
+#ifdef ENGINE_VULKAN_VIEW
+        bool resumeAfterMenu = false;
+        bool radioOn = false;
+#endif
         int starterSwitch = 0;
         bool overspeed = false;
         float overspeedRPM = 0;                       // crank speed averaged over the firing pulses
@@ -686,11 +695,29 @@ int main(int argc, char** argv) {
         data.manifoldPressure_kPa = data.exhaustTemperature_K = std::numeric_limits<float>::quiet_NaN();
         auto previousFrame = std::chrono::steady_clock::now();
 
+#ifdef ENGINE_VULKAN_VIEW
+        while (engineView->isOpen()) {
+#else
         while (gui.isOpen()) {
+#endif
             const auto now = std::chrono::steady_clock::now();
             const float frameTime_s = std::chrono::duration<float>(now - previousFrame).count();
             previousFrame = now;
+#ifdef ENGINE_VULKAN_VIEW
+            const bool wasInMenu = engineView->inMainMenu();
+            auto input = engineView->readControls(gui, engine.getMagnetoCount(),
+                                                  engine.getCoolantState().has_value(), frameTime_s);
+            if (!engineView->isOpen()) break;
+            const bool inMenu = engineView->inMainMenu();
+            if (!wasInMenu && inMenu) {
+                resumeAfterMenu = !paused && !failed;
+                input.togglePause = resumeAfterMenu;
+            } else if (wasInMenu && !inMenu) {
+                input.togglePause = std::exchange(resumeAfterMenu, false);
+            }
+#else
             const auto input = gui.readInput(engine.getMagnetoCount(), engine.getCoolantState().has_value());
+#endif
 
             // The editor dialog's arrows: a layout change goes into the running engine, a design change rebuilds it.
             bool rebuild = false;
@@ -740,6 +767,9 @@ int main(int argc, char** argv) {
                     engine = createEngine(*profile, editor, samplePeriod_s, &status);
                     engine.setPropellerAirflowCoupling(airflow->getCoupling());
                 }
+#ifdef ENGINE_VULKAN_VIEW
+                engine.setWorkshopRadio(radioOn);
+#endif
                 startEngine(engine, samplePeriod_s);
                 audio.start(engine, profile->exhaustPipes, samplePeriod_s);
                 audioRate.settle();
@@ -751,8 +781,17 @@ int main(int argc, char** argv) {
                 carburettorFlow_kg_s = fuelFlow_kg_s = 0;
                 data.manifoldPressure_kPa = data.exhaustTemperature_K = std::numeric_limits<float>::quiet_NaN();
             }
-            if (layoutEdit || input.toolboxEdit) {
-                // Moved, resized or re-gauged in the running engine; the air is rebuilt round its new shell.
+            std::optional<engine_editor::DeleteEdit> deletion;
+#ifdef ENGINE_VULKAN_VIEW
+            if (input.deleteSelection && !input.schematicSelection && !input.toolboxEdit && !input.editorStep
+                    && !input.reset && !input.engineChange) {
+                editor.follow(*engine.getEngineLayout(), engineView->getSelection());
+                deletion = editor.deletion();
+                if (!deletion) status = "Select a component to delete";
+            }
+#endif
+            if (layoutEdit || input.toolboxEdit || deletion) {
+                // Apply the new layout to both the engine and the test stand's airflow.
                 audio.stop();
                 const bool running = !paused && !failed;
                 if (running) {
@@ -765,13 +804,20 @@ int main(int argc, char** argv) {
                     auto layout = *engine.getEngineLayout();
                     if (layoutEdit) engine_editor::apply(layout, *layoutEdit);
                     if (input.toolboxEdit) engine_editor::apply(layout, *input.toolboxEdit);
-                    engine.setLayout(layout);
+                    const auto removed = deletion ? engine_editor::apply(layout, *deletion)
+                                                  : std::vector<engine_editor::PartRef>{};
+                    const auto vessels = engine.setLayout(std::move(layout));
                     if (layoutEdit) editor.record(*layoutEdit);
                     if (input.toolboxEdit) editor.record(*input.toolboxEdit);
+                    if (deletion) {
+                        editor.record(*deletion);
+                        gui.removeSchematicParts(removed, vessels);
+                    }
                     airflow->stop();
                     airflow = createAirflow(*profile, engine);
                     airflow->start();
-                    status = input.toolboxEdit ? "Toolbox component or connection added"
+                    status = deletion ? "Component deleted from the simulation"
+                        : input.toolboxEdit ? "Toolbox component or connection added"
                         : std::format("Layout changed ({} change(s) to the design)", editor.editCount());
                 } catch (const std::exception& error) {
                     status = error.what();
@@ -783,10 +829,10 @@ int main(int argc, char** argv) {
                 audioRate.settle();
             }
 #ifdef ENGINE_VULKAN_VIEW
-            if (engineView && (layoutEdit || input.toolboxEdit || rebuild || input.reset || input.engineChange != 0)) {
+            if (layoutEdit || input.toolboxEdit || deletion || rebuild || input.reset || input.engineChange != 0) {
                 engineView->setSelection(editor.relocate(*engine.getEngineLayout()));
             }
-            if (input.avatarChange != 0 && engineView) {
+            if (input.avatarChange != 0) {
                 const auto avatars = findAvatars(executableDirectory, avatarOptions.avatar);
                 if (avatars.empty()) {
                     status = "No .vrm avatars found - put some into " + (executableDirectory / "avatars").string();
@@ -980,8 +1026,18 @@ int main(int argc, char** argv) {
             }
             data.electrics.reset();
             data.instrumentBusPowered = true;
+#ifdef ENGINE_VULKAN_VIEW
+            if (radioOn != engineView->isRadioOn()) {
+                radioOn = engineView->isRadioOn();
+                engine.setWorkshopRadio(radioOn);
+            }
+            float radioSupply = 0;
+#endif
             if (const auto electrics = engine.getElectricalStatus()) {
                 const auto parameters = engine.getElectricalParameters();
+#ifdef ENGINE_VULKAN_VIEW
+                radioSupply = electrics->radioVoltage_V / parameters.groundPowerVoltage_V;
+#endif
                 ElectricsReading reading{.nominalVoltage_V = parameters.nominalVoltage_V,
                                          .busVoltage_V = electrics->busVoltage_V,
                                          .batteryCharge = electrics->batteryCharge,
@@ -1026,58 +1082,35 @@ int main(int argc, char** argv) {
             data.exhaustPressureWave_kPa = audio.getRecentSamples();
             data.status = status;
 #ifdef ENGINE_VULKAN_VIEW
-            std::optional<EngineSceneState<float>> viewScene;
-            data.viewSettings.reset();
+            radio.update(radioOn, !engineView->inMainMenu(), engineView->getRadioFrequency_kHz(), radioSupply);
+            engineView->setRadioReception(radioSupply, radio.message());
+            if (input.viewSettings) engineView->setSettings(*input.viewSettings);
+            data.viewSettings = engineView->getSettings();
+            data.viewRanges = engineView->getRanges();
             data.schematicScene = nullptr;
             data.editorSelection.reset();
-            if (engineView) {
-                if (input.viewSettings) {
-                    engineView->setSettings(*input.viewSettings);
-                }
-                data.viewSettings = engineView->getSettings();
-                data.viewRanges = engineView->getRanges();
-            }
             data.editor.reset();
-            if (engineView) {
-                try {
-                    const bool editing = data.viewSettings->editor;
-                    viewScene = engine.getEngineSceneState(profile->exhaustPipes, profile->tailpipes, editing);
-                    viewScene->model = profile->model;
-                    if (editing && input.schematicSelection && !input.engineChange && !input.reset) {
-                        const auto part = *input.schematicSelection;
-                        engineView->setSelection(engine_editor::exists(*viewScene->layout, part)
-                            ? std::optional{part} : std::nullopt);
-                    }
-                    editor.follow(*viewScene->layout, engineView->getSelection());
-                    if (editing) {
-                        data.editor = editor.read(engine, &*viewScene);
-                        data.schematicScene = &*viewScene;
-                        data.editorSelection = engineView->getSelection();
-                    }
-                } catch (const std::exception& error) {
-                    reportViewError(error);
-                    engineView.reset();
-                    data.viewSettings.reset();
-                }
+            const bool editing = data.viewSettings->editor;
+            auto viewScene = engine.getEngineSceneState(profile->exhaustPipes, profile->tailpipes, editing);
+            viewScene.model = profile->model;
+            if (editing && input.schematicSelection && !input.engineChange && !input.reset) {
+                const auto part = *input.schematicSelection;
+                engineView->setSelection(engine_editor::exists(*viewScene.layout, part) ? std::optional{part} : std::nullopt);
             }
-            data.avatarName = !engineView ? std::string{}
-                              : engineView->getAvatarName().empty()
-                                  ? std::string("PROCEDURAL ENGINEER")
-                                  : displayName(engineView->getAvatarName(), currentAvatar);
-#endif
+            editor.follow(*viewScene.layout, engineView->getSelection());
+            if (editing) {
+                data.editor = editor.read(engine, &viewScene);
+                data.schematicScene = &viewScene;
+                data.editorSelection = engineView->getSelection();
+            }
+            data.avatarName = engineView->getAvatarName().empty() ? std::string("PROCEDURAL ENGINEER")
+                              : displayName(engineView->getAvatarName(), currentAvatar);
+            gui.update(data, frameTime_s);
+            engineView->draw(viewScene, gui, data, airflow.get());
+            data.schematicScene = nullptr;
+#else
+            gui.update(data, frameTime_s);
             gui.draw(data);
-#ifdef ENGINE_VULKAN_VIEW
-            if (engineView && !engineView->isOpen()) {
-                engineView.reset();
-            }
-            if (engineView) {
-                try {
-                    engineView->draw(*viewScene, airflow.get());
-                } catch (const std::exception& error) {
-                    reportViewError(error);
-                    engineView.reset();
-                }
-            }
 #endif
         }
 
@@ -1088,7 +1121,7 @@ int main(int argc, char** argv) {
             return 1;
         }
     } catch (const std::exception& error) {
-        std::printf("Error: %s\n", error.what());
+        std::fprintf(stderr, "Error: %s\n", error.what());
         return 1;
     }
     return 0;

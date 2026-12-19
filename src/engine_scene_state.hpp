@@ -147,4 +147,6 @@ struct EngineSceneState {
     // The hangar lamp's light over its rated light: it hangs on the ground power cart, which the engine's loads
     // pull down (see ElectricalSystem).
     T hangarLampLight = T(1);
+    T hangarLampCurrent_A = T(0);
+    T radioCurrent_A = T(0);
 };

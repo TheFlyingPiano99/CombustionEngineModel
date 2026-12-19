@@ -4,6 +4,7 @@
 #include "engine_editor.hpp"
 #include "engine_schematic.hpp"
 #include "engine_toolbox.hpp"
+#include "engine_editor_panel.hpp"
 #include "constants.hpp"
 #include "engine_audio_synthesis.hpp"
 #include "CFD_simulation.hpp"
@@ -2846,6 +2847,18 @@ void electricPumpsLoadTheBusAndDimTheHangarLamp() {
 
     // On the ground power cart the hangar lamp shares the cart's cable with the engine: the pumps dim it.
     auto engine = withoutSparks();
+    engine.setGroundPower(false);
+    const auto cartIdle = engine.getElectricalStatus().value();
+    const auto cartParameters = engine.getElectricalParameters();
+    near(cartIdle.hangarLampCurrent_A, cartIdle.hangarLampVoltage_V * cartParameters.hangarLampPower_W /
+         (cartParameters.groundPowerVoltage_V * cartParameters.groundPowerVoltage_V), 1e-10,
+         "The lamp cable must carry the solved current at the cart voltage");
+    near(cartIdle.radioCurrent_A, 0, 0, "The workshop radio must not draw any current by default");
+    engine.setWorkshopRadio(true);
+    const auto cartListening = engine.getElectricalStatus().value();
+    require(cartListening.radioCurrent_A > 0 && cartListening.hangarLampVoltage_V < cartIdle.hangarLampVoltage_V,
+            "Turning on the radio must load the cart and lower voltage at the lamp");
+    near(cartListening.radioVoltage_V, cartListening.hangarLampVoltage_V, 1e-10, "The radio shares the lamp's supply node");
     engine.setGroundPower(true);
     run(engine, 0.3, [] {});
     const auto idle = engine.getElectricalStatus().value();
@@ -2861,6 +2874,10 @@ void electricPumpsLoadTheBusAndDimTheHangarLamp() {
     require(engine.getLubricationState()->oilPressure_kPa > idleOil_kPa + 20,
             "The priming pump must raise the oil pressure of a standing engine");
     require(pumping.hangarLampLight < idle.hangarLampLight - 0.02, "The pumps' current must dim the hangar lamp");
+    require(pumping.radioVoltage_V < idle.radioVoltage_V - 0.1,
+            "Engine loads must also pull down the radio supply voltage");
+    require(pumping.hangarLampCurrent_A < idle.hangarLampCurrent_A && pumping.radioCurrent_A < idle.radioCurrent_A,
+            "Load-induced sag must lower the current shown on both workshop feeds");
 
     // The generator on line in parallel with the cart: the regulator hunts and the lamp flickers.
     auto running = withoutSparks();
@@ -4156,6 +4173,14 @@ void engineSchematicTracksTopologyAndFlow() {
     const auto gas = std::ranges::find(graph.links, Signal::gas, &Link::signal);
     require(gas != graph.links.end() && scene.gasLinks[gas->index].fromPipe != scene.gasLinks[gas->index].toPipe,
             "Gas edges must represent real simulation connections");
+    const auto linkCount = scene.gasLinks.size();
+    engine.connecttPipeComponents(V12Pipe::exhaustBankA, V12Pipe::exhaustBankB, 0.001f);
+    const auto refreshed = engine.getEngineSceneState({0, 0}, {0, 0}, true);
+    require(refreshed.gasLinks.size() == linkCount + 1 &&
+            refreshed.gasLinks.back().fromPipe == V12Pipe::exhaustBankA &&
+            refreshed.gasLinks.back().toPipe == V12Pipe::exhaustBankB && !refreshed.gasLinks.back().valve &&
+            refreshed.gasLinks[gas->index].valve == scene.gasLinks[gas->index].valve,
+            "Adding a connection must refresh gas topology without changing the existing valve associations");
     const auto wire = std::ranges::find(graph.links, Signal::wire, &Link::signal);
     require(wire != graph.links.end() && scene.electrics, "The factory V12 must expose its electrical branches");
     scene.electrics->wireCurrent_A[wire->index] = -3;
@@ -4315,9 +4340,107 @@ void toolboxEditsReachCircuitSolvers() {
     engine.setLayout(std::move(layout));
 }
 
+void deletingComponentsUpdatesLiveCircuits() {
+    using namespace engine_editor;
+    auto engine = createV12AircraftEngine<float>();
+    auto layout = *engine.getEngineLayout();
+    Panel panel;
+    const auto battery = std::ranges::find(layout.electricDevices, ElectricDeviceRole::battery,
+                                           &ElectricDeviceLayout<float>::role);
+    require(battery != layout.electricDevices.end(), "The factory circuit needs a battery");
+    const auto index = std::size_t(battery - layout.electricDevices.begin());
+    const auto originalWires = layout.wires;
+    panel.follow(layout, PartRef{PartKind::electricDevice, index});
+    const auto deleteBattery = panel.deletion();
+    require(deleteBattery.has_value(), "Delete must target the selected component");
+    apply(layout, *deleteBattery);
+    engine.setLayout(layout);
+    panel.record(*deleteBattery);
+    const auto updated = engine.getEngineLayout();
+    require(!std::ranges::contains(updated->electricDevices, ElectricDeviceRole::battery,
+                                  &ElectricDeviceLayout<float>::role), "The live electrical system must lose the battery");
+    std::size_t kept = 0;
+    for (const auto& old : originalWires) {
+        if (old.from == index || old.to == index) continue;
+        const auto& wire = updated->wires.at(kept++);
+        require(wire.from == old.from - (old.from > index) && wire.to == old.to - (old.to > index)
+                && wire.fromPin == old.fromPin && wire.toPin == old.toPin,
+                "Surviving wires must keep their original device and pin at each end");
+    }
+    engine.setBatteryMaster(true);
+    engine.evolveState(1e-5f);
+    const auto electrical = engine.getElectricalStatus();
+    require(kept < originalWires.size() && electrical->wireCurrents_A.size() == kept,
+            "The solver must lose every wire attached to the removed battery");
+
+    const auto radiator = std::ranges::find(layout.vessels, VesselRole::radiator, &VesselLayout<float>::role);
+    require(radiator != layout.vessels.end(), "The V12 needs a radiator for this test");
+    const float area = engine.getRadiatorFaceArea_m2();
+    panel.follow(layout, PartRef{PartKind::vessel, std::size_t(radiator - layout.vessels.begin())});
+    const auto deleteRadiator = panel.deletion();
+    require(deleteRadiator.has_value(), "The selected radiator must be a deletion target");
+    const auto removed = apply(layout, *deleteRadiator);
+    engine.setLayout(layout);
+    panel.record(*deleteRadiator);
+    require(removed.size() > 1 && engine.getRadiatorFaceArea_m2() < area
+            && engine.getFluidCircuit(fluid_circuit::Circuit::coolant).sound(),
+            "Removing a radiator and its routes must reduce cooling area without leaving broken plumbing");
+    bool rejected = false;
+    try {
+        apply(layout, DeleteEdit{keyOf(layout, {PartKind::cylinder, 0})});
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected && exists(layout, {PartKind::cylinder, 0}),
+            "A factory-owned cylinder cannot disappear from the editor while remaining in the engine");
+    auto [rebuilt, dropped] = panel.build<decltype(engine)>([](const Design<float>&) {
+        return createV12AircraftEngine<float>();
+    });
+    require(dropped == 0 && !panel.relocate(*rebuilt.getEngineLayout()) &&
+            rebuilt.getElectricalStatus()->wireCurrents_A.size() == kept &&
+            rebuilt.getRadiatorFaceArea_m2() == engine.getRadiatorFaceArea_m2(),
+            "Reset must replay both removals without selecting a surviving neighbor");
+}
+
+void stationaryExhaustDoesNotProduceStartupHiss() {
+    constexpr float dt = 1.0f / 25000;
+    auto engine = createV8AircraftEngine<float>();
+    engine.switchOffElectricalSystems();
+    engine.startPressureRecording({V8Pipe::exhaustBankA, V8Pipe::exhaustBankB}, dt);
+    EngineAudioSynthesis::Settings settings;
+    settings.enablePlayback = false;
+    EngineAudioSynthesis raw(settings), live(settings);
+    bool reproduced = false;
+    for (int chunk = 0; chunk < 4; ++chunk) {
+        for (int i = 0; i < 250; ++i) engine.evolveState(dt);
+        std::vector<float> pressures;
+        engine.takeRecordedPressureSamples(pressures);
+        const auto& audible = raw.synthesizeSamples(pressures, dt);
+        reproduced |= std::ranges::any_of(audible, [](float sample) { return std::abs(sample) > 0.001f; });
+        const auto& quiet = live.synthesizeSamples(pressures, dt, engine.getCranckshaftRPM());
+        require(!quiet.empty() && std::ranges::all_of(quiet, [](float sample) { return sample == 0; }),
+                "Stationary exhaust fluctuations must not become an audible signal");
+    }
+    require(reproduced, "The cold engine must reproduce the exhaust fluctuation without the stationary filter");
+    const std::vector<float> steadyPressure(2500, 105.3f);
+    live.setStarterOperatingPoint({.flywheelRPM = 4000, .motorRunning = true});
+    const auto& winding = live.synthesizeSamples(steadyPressure, dt, 0);
+    require(std::ranges::any_of(winding, [](float sample) { return std::abs(sample) > 0.001f; }),
+            "The starter must remain audible while the crankshaft is still stopped");
+
+    EngineAudioSynthesis cranking(settings);
+    cranking.synthesizeSamples(steadyPressure, dt, 0);
+    auto pulses = steadyPressure;
+    for (std::size_t i = 500; i < 1000; ++i) pulses[i] += 2;
+    const auto& moving = cranking.synthesizeSamples(pulses, dt, 120);
+    require(std::ranges::any_of(moving, [](float sample) { return std::abs(sample) > 0.01f; }),
+            "Exhaust pulses must become audible again during cranking");
+}
+
 int main() {    const std::array tests = {
         engineSchematicTracksTopologyAndFlow, forceDirectedSchematicFollowsConnectivity, schematicConnectorsFollowCardEdges,
-        enlargedCoolantFittingsMatchTheirBranch, toolboxEditsReachCircuitSolvers,
+        enlargedCoolantFittingsMatchTheirBranch, toolboxEditsReachCircuitSolvers, deletingComponentsUpdatesLiveCircuits,
+        stationaryExhaustDoesNotProduceStartupHiss,
         phaseChangeConservesEnergy, heatExchangeAndMixing, combustionConservesMassAndEnergy,
         vaporAndGasBothBurn, ignitionDependsOnOctanePressureAndTemperature,
         noUncommandedCombustion, timestepConsistencyAndFloat, invalidInputsAndNoOps,

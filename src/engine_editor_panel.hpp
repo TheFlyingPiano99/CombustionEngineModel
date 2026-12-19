@@ -45,24 +45,25 @@ namespace engine_editor {
         std::pair<Engine, std::size_t> build(Create&& create) {
             auto engine = create(design);
             std::size_t dropped = 0;
-            if (!edits.empty()) {
-                auto layout = *engine.getEngineLayout();
-                std::erase_if(edits, [&](const auto& edit) {
-                    try {
-                        std::visit([&](const auto& change) { apply(layout, change); }, edit);
-                        return false;
-                    } catch (const std::invalid_argument&) {
-                        ++dropped;
-                        return true;
-                    }
-                });
+            std::erase_if(edits, [&](const auto& edit) {
+                const auto previous = engine.getEngineLayout();
+                auto layout = *previous;
                 try {
-                    engine.setLayout(layout);
-                } catch (const std::exception&) {
-                    dropped += edits.size();
-                    edits.clear();
+                    std::visit([&](const auto& change) { apply(layout, change); }, edit);
+                } catch (const std::invalid_argument&) {
+                    ++dropped;
+                    return true;
                 }
-            }
+                // Subsequent PartKeys refer to the solver's rebuilt layout, including its radiator ordering.
+                try {
+                    engine.setLayout(std::move(layout));
+                } catch (const std::invalid_argument&) {
+                    engine.setLayout(*previous);
+                    ++dropped;
+                    return true;
+                }
+                return false;
+            });
             return {std::move(engine), dropped};
         }
 
@@ -113,6 +114,14 @@ namespace engine_editor {
             edits.clear();
         }
         void record(const ToolboxEdit& edit) { edits.push_back(edit); }
+        std::optional<DeleteEdit> deletion() const {
+            return key ? std::optional{DeleteEdit{*key}} : std::nullopt;
+        }
+        void record(const DeleteEdit& edit) {
+            edits.push_back(edit);
+            key.reset();
+            shown.reset();
+        }
 
         // The dialog's rows for the selected part, or for the whole block with nothing selected. The state gives
         // live readings and may be empty.
@@ -159,7 +168,7 @@ namespace engine_editor {
 
     private:
         Design<float> reference, design;
-        std::vector<std::variant<LayoutEdit, ToolboxEdit>> edits;
+        std::vector<std::variant<LayoutEdit, ToolboxEdit, DeleteEdit>> edits;
         std::optional<PartKey> key;
         std::optional<PartRef> shown;
         std::vector<EditorRow> rows;

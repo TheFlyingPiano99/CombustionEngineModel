@@ -113,7 +113,10 @@ struct ElectricalStatus {
     bool regulatorContactsClosed = true;
     T groundPowerCurrent_A = T(0);                  // out of the cart
     T hangarLampVoltage_V = T(0);
+    T hangarLampCurrent_A = T(0);
     T hangarLampLight = T(0);                       // light output over the lamp's rated output
+    T radioVoltage_V = T(0);
+    T radioCurrent_A = T(0);
 };
 
 template<class T>
@@ -187,6 +190,7 @@ public:
 
     void setBatteryMaster(bool on) { batteryMaster = on; }
     void setGroundPower(bool connected) { groundPower.set(connected); }
+    void setWorkshopRadio(bool on) { workshopRadio = on; }
     void setGeneratorField(bool on) { generatorField = on; }
     void switchOff() {
         batteryMaster = generatorField = false;
@@ -248,6 +252,7 @@ public:
         const auto socket = find(ElectricDeviceRole::groundPower);
         stepRegulator(timeStep_s, generator);
         if (n == 0) {
+            cartCurrent_A = T(0);
             stepLamp(timeStep_s, openCartVoltage_V());
             return T(0);
         }
@@ -353,7 +358,10 @@ public:
         status.regulatorContactsClosed = contactsClosed;
         status.groundPowerCurrent_A = cartCurrent_A;
         status.hangarLampVoltage_V = lampVoltage_V();
+        status.hangarLampCurrent_A = std::max(T(0), status.hangarLampVoltage_V) * lampConductance_S();
         status.hangarLampLight = lampLight;
+        status.radioVoltage_V = workshopRadio ? std::max(T(0), lampVoltage_V()) : T(0);
+        status.radioCurrent_A = status.radioVoltage_V * radioConductance_S();
         return status;
     }
 
@@ -408,11 +416,18 @@ private:
         const T v = parameters.groundPowerVoltage_V;
         return parameters.hangarLampPower_W / (v * v);
     }
+    T radioConductance_S() const {
+        const T v = parameters.groundPowerVoltage_V;
+        return workshopRadio ? T(35) / (v * v) : T(0);
+    }
+    T cartLoadFactor() const {
+        return T(1) + parameters.groundPowerResistance_Ohm * (lampConductance_S() + radioConductance_S());
+    }
     T openCartVoltage_V() const {
-        return parameters.groundPowerVoltage_V / (T(1) + parameters.groundPowerResistance_Ohm * lampConductance_S());
+        return parameters.groundPowerVoltage_V / cartLoadFactor();
     }
     T cartResistance_Ohm() const {
-        return parameters.groundPowerResistance_Ohm / (T(1) + parameters.groundPowerResistance_Ohm * lampConductance_S());
+        return parameters.groundPowerResistance_Ohm / cartLoadFactor();
     }
     T lampVoltage_V() const {
         return openCartVoltage_V() - cartCurrent_A * cartResistance_Ohm();
@@ -575,6 +590,7 @@ private:
     bool winding = false;
     bool batteryMaster = true;
     engine_components::Switch groundPower;
+    bool workshopRadio = false;
     bool generatorField = true;
     bool generatorOnline = false;
     bool currentLimited = false;

@@ -11,30 +11,38 @@
 #include <vector>
 #include <raylib.h>
 #include <raymath.h>
+#ifdef ENGINE_VULKAN_VIEW
+#include "workshop_ui_bindings.hpp"
+#endif
 
 namespace {
     constexpr double historyWindow_s = 30.0;
     constexpr float margin = 12;
     constexpr float headerHeight = 72;             // two rows: name plate and status, then the selector plates
     constexpr float footerHeight = 40;
+    constexpr std::size_t editorDialog = 5;
+    constexpr std::size_t electricDialog = 4;
+    constexpr bool isWorkshopDialog(std::size_t index) { return index < electricDialog; }
     constexpr float leftColumnWidth = 380;
     constexpr float drivePlateHeight = 44;          // slow-crank and supercharger switches under the gauges
     constexpr float switchPlateHeight = 116;
     constexpr float lampRadius = 7;
     constexpr float starterRadius = 13;
 
-    // Instrument panel: crackle black paint, brass, radium-painted markings
-    constexpr Color panelColor{40, 41, 37, 255};
-    constexpr Color plateColor{55, 56, 50, 255};
-    constexpr Color plateHighlight{92, 93, 84, 255};
-    constexpr Color plateShadow{20, 20, 18, 255};
+    constexpr Color panelColor{66, 69, 70, 255};
+    constexpr Color plateColor{84, 88, 89, 255};
+    constexpr Color plateHighlight{137, 141, 141, 255};
+    constexpr Color plateShadow{38, 40, 41, 255};
     constexpr Color engraving{14, 14, 12, 255};
     constexpr Color cream{236, 226, 190, 255};
     constexpr Color dimCream{158, 150, 122, 255};
-    constexpr Color brass{184, 150, 84, 255};
-    constexpr Color brassLight{232, 204, 130, 255};
-    constexpr Color brassDark{100, 76, 36, 255};
-    constexpr Color dialFace{17, 17, 15, 255};
+    constexpr Color brass{163, 164, 157, 255};
+    constexpr Color brassLight{205, 205, 194, 255};
+    constexpr Color brassDark{62, 65, 65, 255};
+    constexpr Color dialFace{240, 232, 210, 255};
+    constexpr Color dialInk{37, 39, 37, 255};
+    constexpr Color blueprintPaper{24, 62, 108, 255};
+    constexpr Color blueprintInk{239, 248, 254, 255};
     constexpr Color rivetColor{118, 116, 104, 255};
     constexpr Color redLine{205, 45, 32, 255};
     constexpr Color greenArc{70, 160, 80, 255};
@@ -50,9 +58,11 @@ namespace {
     constexpr Color amberPhosphor{255, 180, 70, 255};
     constexpr Color coolantPhosphor{110, 190, 255, 255};
 
+#ifndef ENGINE_VULKAN_VIEW
     bool windowOpen = false;
     Texture2D crackleTexture{};
     Texture2D grainTexture{};
+#endif
 
     template<class... Args>
     const char* format(const char* pattern, Args... args) {
@@ -96,7 +106,11 @@ namespace {
     enum class Align { left, center, right };
 
     float textWidth(const char* text, float size) {
+#ifdef ENGINE_VULKAN_VIEW
+        return workshop_ui::textWidth(text, size);
+#else
         return MeasureTextEx(GetFontDefault(), text, size, size / 10).x;
+#endif
     }
 
     void drawText(const char* text, float x, float y, float size, Color color, Align align = Align::left) {
@@ -106,7 +120,11 @@ namespace {
         } else if (align == Align::right) {
             x -= width;
         }
+#ifdef ENGINE_VULKAN_VIEW
+        workshop_ui::text(text, {std::round(x), std::round(y)}, size, color);
+#else
         DrawTextEx(GetFontDefault(), text, {std::round(x), std::round(y)}, size, size / 10, color);
+#endif
     }
 
     // Letters cut into the paint: a dark lower-right edge under the fill.
@@ -123,9 +141,11 @@ namespace {
 
     // ---- Panel hardware ----
 
+#ifndef ENGINE_VULKAN_VIEW
     void drawTiled(const Texture2D& texture, Rectangle area, float alpha) {
         DrawTexturePro(texture, {area.x, area.y, area.width, area.height}, area, {0, 0}, 0, Fade(WHITE, alpha));
     }
+#endif
 
     void drawScrew(Vector2 position, float radius) {
         DrawCircleV(add(position, {1, 1}), radius, plateShadow);
@@ -137,8 +157,10 @@ namespace {
     void drawPlate(Rectangle area) {
         DrawRectangleRec({area.x + 3, area.y + 4, area.width, area.height}, Fade(BLACK, 0.35f));
         DrawRectangleRec(area, plateColor);
+#ifndef ENGINE_VULKAN_VIEW
         drawTiled(crackleTexture, area, 0.10f);
         drawTiled(grainTexture, area, 0.04f);
+#endif
         DrawRectangleRec({area.x, area.y, area.width, 2}, plateHighlight);
         DrawRectangleRec({area.x, area.y, 2, area.height}, plateHighlight);
         DrawRectangleRec({area.x, area.y + area.height - 2, area.width, 2}, plateShadow);
@@ -259,11 +281,11 @@ namespace {
             const bool major = tick % dial.minorDivisions == 0;
             const float a = angle(value);
             DrawLineEx(onCircle(center, radius - 3 - radius * (major ? 0.2f : 0.1f), a), onCircle(center, radius - 3, a),
-                       major ? 2.5f : 1.2f, cream);
+                       major ? 2.5f : 1.2f, dialInk);
             if (major) {
                 const Vector2 position = onCircle(center, radius * 0.63f, a);
                 drawText(format(dial.majorStep / dial.labelDivisor < 1 ? "%.1f" : "%.0f", value / dial.labelDivisor),
-                         position.x, position.y - labelSize / 2, labelSize, cream, Align::center);
+                         position.x, position.y - labelSize / 2, labelSize, dialInk, Align::center);
             }
         }
     }
@@ -294,10 +316,10 @@ namespace {
                    const std::string& value) {
         drawBezel(center, radius);
         drawDial(center, radius, dial, 10);
-        drawText(unit, center.x, center.y - radius * 0.36f - 5, 10, dimCream, Align::center);
+        drawText(unit, center.x, center.y - radius * 0.36f - 5, 10, dialInk, Align::center);
         drawEngraved(title, center.x, center.y + radius + 16, 20, cream, Align::center);   // name plate below the bezel
         drawReadoutWindow({center.x, center.y + radius * 0.6f}, value.c_str(), 10, cream);
-        drawNeedle(center, radius * 0.8f, dialAngle(needle, dial.minimum, dial.maximum), 3, cream);
+        drawNeedle(center, radius * 0.8f, dialAngle(needle, dial.minimum, dial.maximum), 3, dialInk);
         drawHub(center, radius * 0.1f);
         drawGlass(center, radius);
     }
@@ -309,14 +331,14 @@ namespace {
                         .greenTo = ranges.tachometerGreenTo_rpm, .redFrom = ranges.tachometerRedFrom_rpm};
         drawBezel(center, radius);
         drawDial(center, radius, dial, 20);
-        drawText("R.P.M. x100", center.x, center.y - radius * 0.36f, 10, cream, Align::center);
-        drawText("ENGINE", center.x - 6, center.y + radius * 0.2f, 10, cream, Align::right);
+        drawText("R.P.M. x100", center.x, center.y - radius * 0.36f, 10, dialInk, Align::center);
+        drawText("ENGINE", center.x - 6, center.y + radius * 0.2f, 10, dialInk, Align::right);
         drawText("PROP", center.x + 6, center.y + radius * 0.2f, 10, propNeedle, Align::left);
         drawReadoutWindow({center.x, center.y + radius * 0.48f}, format("%4.0f", wholeForDisplay(crankRpm)), 20, cream);
         drawText(format("PROP %4.0f", wholeForDisplay(propRpm)), center.x, center.y + radius * 0.64f, 10, propNeedle,
                  Align::center);
         drawNeedle(center, radius * 0.66f, dialAngle(propNeedleValue, dial.minimum, dial.maximum), 3, propNeedle);
-        drawNeedle(center, radius * 0.84f, dialAngle(crankNeedle, dial.minimum, dial.maximum), 4, cream);
+        drawNeedle(center, radius * 0.84f, dialAngle(crankNeedle, dial.minimum, dial.maximum), 4, dialInk);
         drawHub(center, radius * 0.08f);
         drawGlass(center, radius);
     }
@@ -720,8 +742,12 @@ namespace {
         const float rowY = layout.nameplate.y + rowHeight + 4;
         const float rowMiddle = rowY + rowHeight / 2;
         constexpr float dialogButtonWidth = 70;
-        for (std::size_t button = 0; button < layout.dialogButtons.size(); ++button) {
-            layout.dialogButtons[button] = {layout.nameplate.x + float(button) * (dialogButtonWidth + 6), rowY + 2,
+        for (std::size_t button = 0, slot = 0; button < layout.dialogButtons.size(); ++button) {
+            if (button == editorDialog) continue;
+#ifdef ENGINE_VULKAN_VIEW
+            if (isWorkshopDialog(button)) continue;
+#endif
+            layout.dialogButtons[button] = {layout.nameplate.x + float(slot++) * (dialogButtonWidth + 6), rowY + 2,
                                             dialogButtonWidth, rowHeight - 4};
         }
         const Rectangle& lastButton = layout.dialogButtons.back();
@@ -873,6 +899,7 @@ namespace {
         return {base.x - layout.magnetoSwitchWidth / 2, base.y - 22, layout.magnetoSwitchWidth, 44};
     }
 
+#ifndef ENGINE_VULKAN_VIEW
     void loadTextures() {
         Image crackle = GenImageCellular(256, 256, 12);
         crackleTexture = LoadTextureFromImage(crackle);
@@ -884,8 +911,10 @@ namespace {
             SetTextureWrap(texture, TEXTURE_WRAP_REPEAT);
         }
     }
+#endif
 }
 
+#ifndef ENGINE_VULKAN_VIEW
 GUI::GUI(int width, int height, const char* title) {
     if (windowOpen) {
         throw std::logic_error("Only one GUI window can be open at a time");
@@ -912,6 +941,23 @@ GUI::~GUI() {
 bool GUI::isOpen() const {
     return !WindowShouldClose();
 }
+#endif
+
+void GUI::setEditorOpen(bool open) {
+    auto& editor = dialogs[std::size_t(Dialog::editor)];
+    if (editor.open == open) return;
+    editor.open = open;
+    std::erase(dialogOrder, Dialog::editor);
+    if (open) dialogOrder.push_back(Dialog::editor);
+}
+
+void GUI::cancelInteraction() {
+    draggedLever = draggedDialog = activeDialog = activeControl = -1;
+    draggingVolume = false;
+    schematicDragged.reset();
+    schematicRenamed.reset();
+    SetExitKey(KEY_ESCAPE);
+}
 
 namespace {
     // ---- Floating configuration dialogs of the 3D view ----
@@ -924,7 +970,7 @@ namespace {
 
     constexpr std::array<const char*, 7> dialogTitles{"CAMERA", "SMOKE RAKE", "ENGINEER", "FLOW OBSTACLE",
                                                       "ELECTRICAL SYSTEM", "ENGINE EDITOR", "ENGINE PLOTS"};
-    constexpr std::array<const char*, 7> dialogCaptions{"CAMERA", "SMOKE", "AVATAR", "OBSTACLE", "ELECTRIC", "EDITOR",
+    constexpr std::array<const char*, 7> dialogCaptions{"CAMERA", "SMOKE", "AVATAR", "OBSTACLE", "ELECTRIC", "",
                                                         "PLOTS"};
 
     // The plots window has no controls: its body is a stack of small CRT screens.
@@ -1019,6 +1065,24 @@ namespace {
             }
         }
         return controls;
+    }
+
+    std::vector<DialogControl> breakerControls(const std::optional<ElectricsReading>& electrics) {
+        auto controls = electricsControls(electrics);
+        std::stable_partition(controls.begin(), controls.end(),
+                              [](const DialogControl& item) { return item.kind == DialogKind::toggle; });
+        return controls;
+    }
+
+    constexpr std::size_t breakerColumns = 3;
+    constexpr float breakerTop = 150, breakerRowHeight = 76;
+    Rectangle breakerTile(std::size_t cell, float width) {
+        const float columnWidth = (width - 64) / breakerColumns;
+        return {32 + columnWidth * float(cell % breakerColumns), breakerTop + breakerRowHeight * float(cell / breakerColumns),
+                columnWidth - 12, breakerRowHeight - 10};
+    }
+    std::size_t breakerVisibleRows(float height) {
+        return std::size_t(std::max(1.0f, std::floor((height - breakerTop - 30) / breakerRowHeight)));
     }
 
     // The labels point into the reading, which must outlive the controls.
@@ -1250,7 +1314,7 @@ namespace {
     }
 }
 
-EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSystem) {
+EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSystem, bool desk, bool editing, bool console) {
     EngineControlInput input;
     if (schematicRenamed) {
         auto& draft = schematicNameDraft;
@@ -1286,6 +1350,7 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSyste
         }
         schematicDragged.reset();
     }
+    input.deleteSelection = editing && IsKeyPressed(KEY_DELETE);
     const float frameTime_s = std::min(GetFrameTime(), 0.1f);
     const bool fine = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
     const float throttleRate = fine ? 0.1f : 0.5f;     // per second while the key is held
@@ -1359,15 +1424,52 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSyste
 
     // The floating dialogs sit above the panel: when they take the mouse the panel sees it nowhere, not pressed.
     const Layout layout = computeLayout(magnetoCount, hasCoolingSystem);
+    const auto pointer = GetMousePosition();
+    if (console && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) &&
+            CheckCollisionPointRec(pointer, layout.dialogButtons[electricDialog])) {
+        breakerPanel = !breakerPanel;
+        breakerFirstRow = 0;
+        cancelInteraction();
+        return input;
+    }
+    if (console && breakerPanel) {
+        const auto controls = breakerControls(shownElectrics);
+        const auto rows = breakerVisibleRows(float(GetScreenHeight()));
+        const auto totalRows = (controls.size() + breakerColumns - 1) / breakerColumns;
+        const auto maxRow = totalRows > rows ? totalRows - rows : 0;
+        breakerFirstRow = std::min(breakerFirstRow, maxRow);
+        if (CheckCollisionPointRec(pointer, {0, 0, float(GetScreenWidth()), float(GetScreenHeight())})) {
+            const auto wheel = GetMouseWheelMove();
+            if (wheel > 0 && breakerFirstRow > 0) --breakerFirstRow;
+            if (wheel < 0 && breakerFirstRow < maxRow) ++breakerFirstRow;
+            for (std::size_t cell = 0; cell < rows * breakerColumns; ++cell) {
+                const auto index = breakerFirstRow * breakerColumns + cell;
+                if (index >= controls.size()) break;
+                const auto& control = controls[index];
+                if (control.kind != DialogKind::toggle ||
+                        !CheckCollisionPointRec(pointer, breakerTile(cell, float(GetScreenWidth())))) continue;
+                SetMouseCursor(MOUSE_CURSOR_POINTING_HAND);
+                if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                    auto settings = shownSettings.value_or(Settings{});
+                    control.set(settings, input, 0);
+                }
+                break;
+            }
+        }
+        return input;
+    }
     if (!hasCoolingSystem && draggedLever == 2) {
         draggedLever = -1;
     }
-    const bool dialogsTookMouse = readDialogInput(input);
-    const bool dialogsShown = shownSettings.has_value();
+    const bool dialogsTookMouse = readDialogInput(input, desk);
     bool overDialogButton = false;
     if (!dialogsTookMouse) {
         for (std::size_t dialog = 0; dialog < dialogCount; ++dialog) {
-            if (dialogAvailable(dialog) && CheckCollisionPointRec(GetMousePosition(), layout.dialogButtons[dialog])) {
+#ifdef ENGINE_VULKAN_VIEW
+            if (isWorkshopDialog(dialog) || dialog == electricDialog) continue;
+#endif
+            if (dialog != editorDialog && dialogAvailable(dialog)
+                && CheckCollisionPointRec(GetMousePosition(), layout.dialogButtons[dialog])) {
                 overDialogButton = true;
                 if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                     auto& state = dialogs[dialog];
@@ -1380,14 +1482,7 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSyste
             }
         }
     }
-    // The 3D view is in editor mode exactly while the editor dialog is open.
-    if (dialogsShown && dialogs[std::size_t(Dialog::editor)].open != shownSettings->editor) {
-        auto settings = input.viewSettings.value_or(*shownSettings);
-        settings.editor = dialogs[std::size_t(Dialog::editor)].open;
-        input.viewSettings = settings;
-        shownSettings = settings;
-    }
-    if (shownSettings && shownSettings->editor) {
+    if (desk && shownSettings && shownSettings->editor) {
         if (!dialogsTookMouse && !overDialogButton) {
             readSchematicInput(input);
         }
@@ -1515,7 +1610,16 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSyste
     return input;
 }
 
-void GUI::draw(const EngineDashboardData& data) {
+void GUI::update(const EngineDashboardData& data, float seconds) {
+    shownSettings = data.viewSettings;
+    setEditorOpen(shownSettings && shownSettings->editor);
+    shownRanges = data.viewRanges;
+    shownAvatarName = data.avatarName;
+    shownElectrics = data.electrics;
+    shownEditor = data.editor;
+    pitchShown = data.propellerPitch.has_value();
+    superchargerShown = data.supercharger.has_value();
+
     // History of the strip charts; a jump back in time means the engine was reset.
     if (!history.empty() && data.simulatedTime_s < history.back().time_s) {
         history.clear();
@@ -1542,21 +1646,42 @@ void GUI::draw(const EngineDashboardData& data) {
         mixtureCut ? 20.0f : airFuelRatio, data.exhaustTemperature_K, data.cylinderHeadTemperature_K,
         data.oilTemperature_K, data.coolantTemperature_K,
         data.supercharger ? data.supercharger->interstagePressure_kPa : 0.0f, blowerRPM};
-    const float needleResponse = std::min(1.0f, GetFrameTime() * 10);
+    const float needleResponse = std::min(1.0f, seconds * 10);
     for (std::size_t needle = 0; needle < needles.size(); ++needle) {
         const float target = std::isfinite(needleTargets[needle]) ? needleTargets[needle] : 0.0f;
         needles[needle] = needlesPrimed ? needles[needle] + (target - needles[needle]) * needleResponse : target;
     }
     needlesPrimed = true;
+}
 
+void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
     const Layout layout = computeLayout(data.magnetosEnabled.size(), data.hasCoolingSystem);
     const float width = float(GetScreenWidth());
     const float height = float(GetScreenHeight());
 
+#ifndef ENGINE_VULKAN_VIEW
     BeginDrawing();
     ClearBackground(panelColor);
     drawTiled(crackleTexture, {0, 0, width, height}, 0.08f);
     drawTiled(grainTexture, {0, 0, width, height}, 0.03f);
+#else
+    if (!desk && breakerPanel) {
+        drawBreakerPanel(data);
+        return;
+    }
+    ClearBackground(desk ? blueprintPaper : panelColor);
+    if (desk) {
+        for (int x = 0; x < int(width); x += 24) DrawLine(x, 0, x, int(height), Fade(blueprintInk, x % 120 ? 0.20f : 0.40f));
+        for (int y = 0; y < int(height); y += 24) DrawLine(0, y, int(width), y, Fade(blueprintInk, y % 120 ? 0.20f : 0.40f));
+        DrawRectangleLinesEx({8, 8, width - 16, height - 16}, 2, blueprintInk);
+        drawText("DRAWING 01 / POWERPLANT & SYSTEMS", width - 20, height - 25, 14, blueprintInk, Align::right);
+        if (!data.schematicScene) {
+            drawText("DESIGN OFFICE", width / 2, height / 2 - 24, 44, blueprintInk, Align::center);
+            drawText("ENABLE EDITOR TO OPEN THE ENGINE BLUEPRINT", width / 2, height / 2 + 28, 18, blueprintInk, Align::center);
+            return;
+        }
+    }
+#endif
 
     const auto drawInsetPlate = [](const Rectangle& plate, const char* label) {
         DrawRectangleRec({plate.x + 2, plate.y + 3, plate.width, plate.height}, Fade(BLACK, 0.4f));
@@ -1584,13 +1709,11 @@ void GUI::draw(const EngineDashboardData& data) {
         drawSideArrowButton(layout.nextEngineButton, true, isPressedOver(layout.nextEngineButton));
         float messageLeft = nameplate.x + nameplate.width + 20;
         const float rowMiddle = layout.audioBufferPlate.y + layout.audioBufferPlate.height / 2;
-        shownSettings = data.viewSettings;
-        shownRanges = data.viewRanges;
-        shownAvatarName = data.avatarName;
-        shownElectrics = data.electrics;
-        shownEditor = data.editor;
         for (std::size_t dialog = 0; dialog < dialogCount; ++dialog) {
-            if (dialogAvailable(dialog)) {
+#ifdef ENGINE_VULKAN_VIEW
+            if (isWorkshopDialog(dialog) || (desk && dialog == electricDialog)) continue;
+#endif
+            if (dialog != editorDialog && dialogAvailable(dialog)) {
                 drawDialogButton(layout.dialogButtons[dialog], dialogCaptions[dialog], dialogs[dialog].open,
                                  isPressedOver(layout.dialogButtons[dialog]));
             }
@@ -1636,14 +1759,22 @@ void GUI::draw(const EngineDashboardData& data) {
         }
     }
 
-    if (data.schematicScene && data.viewSettings && data.viewSettings->editor) {
+    if (desk && data.schematicScene && data.viewSettings && data.viewSettings->editor) {
         drawSchematic(data, layout.header.y + layout.header.height + 8);
-        drawDialogs(data);
+        if (active) drawDialogs(data, desk);
+#ifndef ENGINE_VULKAN_VIEW
         EndDrawing();
+#endif
         return;
     }
 
     // Lever quadrant: throttle, mixture and propeller pitch
+    const bool powered = data.instrumentBusPowered;
+    const float power_kW = powered ? data.power_kW : 0.0f;
+    const float fuelFlow_kg_h = powered ? data.fuelFlow_kg_h : 0.0f;
+    const float airFuelRatio = powered ? data.airFuelRatio : 0.0f;
+    const bool mixtureCut = powered && !(airFuelRatio > 0);
+    const float blowerRPM = powered && data.supercharger ? data.supercharger->impellerRPM : 0.0f;
     {
         drawPlate(layout.quadrantPlate);
         drawLever(layout.leverSlots[0], data.throttle, {32, 32, 30, 255}, "THROTTLE", "OPEN", "IDLE",
@@ -1654,7 +1785,6 @@ void GUI::draw(const EngineDashboardData& data) {
             drawLever(layout.leverSlots[2], data.radiatorOpening, {37, 97, 154, 255}, "COOLANT", "OPEN", "SHUT",
                       format("%3.0f%%", data.radiatorOpening * 100));
         }
-        pitchShown = data.propellerPitch.has_value();
         if (pitchShown) {
             /*
                 Scale from the fine stop (left) to the coarse stop (right): a mark at the design pitch, an amber
@@ -1840,7 +1970,6 @@ void GUI::draw(const EngineDashboardData& data) {
     }
 
     // Drive switches: slow cranking and the supercharger's clutch and gear
-    superchargerShown = data.supercharger.has_value();
     {
         const Rectangle& plate = layout.drivePlate;
         drawPlate(plate);
@@ -1885,8 +2014,10 @@ void GUI::draw(const EngineDashboardData& data) {
                  "[P/SPACE] PAUSE   [R] RESET   [E] ENGINE   [A] AVATAR   [ESC] QUIT   MOUSE: DRAG LEVERS, CLICK SWITCHES",
                  textLeft, footer.y + 23, 10, cream);
     }
-    drawDialogs(data);
+    if (active) drawDialogs(data, desk);
+#ifndef ENGINE_VULKAN_VIEW
     EndDrawing();
+#endif
 }
 
 namespace {
@@ -2062,6 +2193,27 @@ void GUI::resetSchematic() {
     schematicWidth = 0;
 }
 
+void GUI::removeSchematicParts(const std::vector<engine_editor::PartRef>& removed,
+                               const std::vector<std::size_t>& vesselInSnapshot) {
+    toolStart.reset();
+    const auto edits = schematicEdits.find(schematicEngine);
+    if (edits == schematicEdits.end()) return;
+    auto& entries = edits->second;
+    std::erase_if(entries, [&](const auto& edit) {
+        return edit.component.part && std::ranges::find(removed, *edit.component.part) != removed.end();
+    });
+    for (auto& edit : entries) {
+        if (auto& part = edit.component.part) {
+            part->index -= std::ranges::count_if(removed, [&](auto old) {
+                return old.kind == part->kind && old.index < part->index;
+            });
+            if (part->kind == engine_editor::PartKind::vessel && part->index < vesselInSnapshot.size()) {
+                part->index = vesselInSnapshot[part->index];
+            }
+        }
+    }
+}
+
 GUI::SchematicEdit& GUI::schematicEditFor(const engine_schematic::Node& component) {
     auto& edits = schematicEdits[schematicEngine];
     const auto edit = std::ranges::find_if(edits, [&](const auto& entry) {
@@ -2225,7 +2377,6 @@ void GUI::drawSchematic(const EngineDashboardData& data, float top) {
                                         : (toolStart ? "SELECT THE SECOND PIPE TAP" : "SELECT THE FIRST PIPE TAP"))
                              : "DRAG TO MOVE  |  RIGHT-CLICK TO RENAME  |  MIDDLE-DRAG OR SCROLL TO PAN",
              viewport.x + 4, viewport.y - 17, 10, dimCream);
-    DrawRectangleRec(viewport, {17, 20, 23, 255});
     const bool rearranged = rebuilt || schematicGroups.visible != groups.visible || schematicWidth != int(viewport.width);
     const auto& edits = schematicEdits[schematicEngine];
     std::vector<const SchematicEdit*> overrides;
@@ -2313,7 +2464,7 @@ void GUI::drawSchematic(const EngineDashboardData& data, float top) {
                 : source.group == link.group || (source.part && source.part->kind == PartKind::cylinder)
                     ? source.part : target.part;
             const auto tint = color(scene, link.group, part);
-            const auto line = highlighted ? lampAmber : schematicColor(tint);
+            const auto line = highlighted ? lampAmber : blueprintInk;
             const auto marker = schematicColor(link.group == Group::fuel ? xray_colors::fuelMarker
                 : xray_colors::mix(tint, {1, 1, 1}, 0.53f));
             const float thickness = highlighted ? 6.0f : 4.0f;
@@ -2355,10 +2506,10 @@ void GUI::drawSchematic(const EngineDashboardData& data, float top) {
         if (!CheckCollisionRecs(card, viewport)) continue;
         const auto& n = schematicGraph.nodes[i];
         const auto tint = color(scene, n.group, n.part);
-        DrawRectangleRec(card, schematicColor(xray_colors::mix({0.10f, 0.12f, 0.14f}, tint, 0.20f)));
+        DrawRectangleRec(card, schematicColor(xray_colors::mix({0.09f, 0.22f, 0.40f}, tint, 0.14f)));
         const bool editing = schematicRenamed == i;
         const bool highlighted = selected(i) || editing || (toolSource && n.part == toolSource);
-        DrawRectangleLinesEx(card, highlighted ? 2.0f : 1.0f, highlighted ? lampAmber : schematicColor(tint));
+        DrawRectangleLinesEx(card, highlighted ? 2.0f : 1.0f, highlighted ? lampAmber : blueprintInk);
         if (wireTool && n.part && n.part->kind == PartKind::electricDevice && !editing) {
             DrawLine(int(card.x + card.width / 2), int(card.y + 3), int(card.x + card.width / 2),
                      int(card.y + card.height - 3), schematicColor(tint));
@@ -2458,7 +2609,62 @@ bool GUI::dialogAvailable(std::size_t dialog) const {
     return dialog == plotsDialog || shownSettings.has_value();
 }
 
-bool GUI::readDialogInput(EngineControlInput& input) {
+void GUI::drawBreakerPanel(const EngineDashboardData& data) {
+    const float width = float(GetScreenWidth()), height = float(GetScreenHeight());
+    ClearBackground(panelColor);
+    drawPlate({10, 10, width - 20, height - 20});
+    const auto layout = computeLayout(data.magnetosEnabled.size(), data.hasCoolingSystem);
+    const auto back = layout.dialogButtons[electricDialog];
+    drawDialogButton(back, "RETURN", true, IsMouseButtonDown(MOUSE_BUTTON_LEFT) &&
+                                          CheckCollisionPointRec(GetMousePosition(), back));
+    drawText("ELECTRICAL SWITCHBOARD", width / 2, 74, 29, cream, Align::center);
+    drawText("CIRCUIT BREAKERS / LOADS AND SUPPLY", width / 2, 113, 15, dimCream, Align::center);
+    const auto controls = breakerControls(data.electrics);
+    const auto rows = breakerVisibleRows(height);
+    const auto totalRows = (controls.size() + breakerColumns - 1) / breakerColumns;
+    const auto first = std::min(breakerFirstRow, totalRows > rows ? totalRows - rows : 0);
+    for (std::size_t cell = 0; cell < rows * breakerColumns; ++cell) {
+        const auto index = first * breakerColumns + cell;
+        if (index >= controls.size()) break;
+        const auto& item = controls[index];
+        const auto tile = breakerTile(cell, width);
+        DrawRectangleRec(tile, {28, 29, 27, 255});
+        DrawRectangleLinesEx(tile, 1, brassDark);
+        drawEngraved(item.label, tile.x + 15, tile.y + 9, 12, cream);
+        const bool toggle = item.kind == DialogKind::toggle;
+        if (toggle) drawToggle({tile.x + 29, tile.y + 43}, item.value > 0, 0.8f);
+        drawTextFitted10(item.text, tile.x + (toggle ? 55 : 15), tile.y + 38, tile.width - 70,
+                         item.value < 0 ? dimCream : !toggle && item.value > 0 ? lampAmber : cream, Align::left);
+    }
+    if (totalRows > rows) drawText("SCROLL FOR MORE CIRCUITS", width / 2, height - 27, 12, dimCream, Align::center);
+}
+
+#ifdef ENGINE_VULKAN_VIEW
+void GUI::toggleWorkshopMenu(WorkshopMenu menu) {
+    cancelInteraction();
+    auto& state = dialogs[std::size_t(menu)];
+    const bool opening = !state.open;
+    for (std::size_t i = 0; i < electricDialog; ++i) {
+        dialogs[i].open = false;
+        std::erase(dialogOrder, Dialog(i));
+    }
+    state.open = opening;
+    if (opening) dialogOrder.push_back(Dialog(menu));
+}
+
+bool GUI::workshopMenuOpen(WorkshopMenu menu) const { return dialogs[std::size_t(menu)].open; }
+bool GUI::readWorkshopMenus(EngineControlInput& input) { return readDialogInput(input, false, true); }
+void GUI::drawWorkshopMenus(const EngineDashboardData& data) { drawDialogs(data, false, true); }
+#endif
+
+bool GUI::readDialogInput(EngineControlInput& input, bool desk, bool workshop) {
+    [[maybe_unused]] const auto inLayer = [&](std::size_t index) {
+#ifdef ENGINE_VULKAN_VIEW
+        return isWorkshopDialog(index) == workshop;
+#else
+        return !workshop;
+#endif
+    };
     for (std::size_t dialog = 0; dialog < dialogCount; ++dialog) {
         if (!dialogAvailable(dialog)) {
             std::erase(dialogOrder, Dialog(dialog));
@@ -2471,6 +2677,8 @@ bool GUI::readDialogInput(EngineControlInput& input) {
     const float width = float(GetScreenWidth());
     const float height = float(GetScreenHeight());
     for (std::size_t dialog = 0; dialog < dialogCount; ++dialog) {
+        if (!inLayer(dialog)) continue;
+        if (!desk && dialog == std::size_t(Dialog::editor)) continue;
         auto& state = dialogs[dialog];
         const float stateWidth = dialogWidthOf(dialog);
         if (state.open && !state.placed) {
@@ -2500,14 +2708,14 @@ bool GUI::readDialogInput(EngineControlInput& input) {
             shownSettings = settings;
         }
     };
-    if (draggedDialog >= 0) {
+    if (draggedDialog >= 0 && inLayer(std::size_t(draggedDialog))) {
         auto& state = dialogs[std::size_t(draggedDialog)];
         state.x = std::clamp(mouse.x - dragOffsetX, 0.0f,
                              std::max(0.0f, width - dialogWidthOf(std::size_t(draggedDialog))));
         state.y = std::clamp(mouse.y - dragOffsetY, 0.0f, std::max(0.0f, height - dialogTitleHeight));
         return true;
     }
-    if (activeControl >= 0) {
+    if (activeControl >= 0 && inLayer(std::size_t(activeDialog))) {
         const auto& state = dialogs[std::size_t(activeDialog)];
         const auto controls =
             dialogControls(std::size_t(activeDialog), settings, shownRanges, shownAvatarName, shownElectrics,
@@ -2526,6 +2734,8 @@ bool GUI::readDialogInput(EngineControlInput& input) {
     // The topmost open dialog under the mouse takes it.
     for (auto it = dialogOrder.rbegin(); it != dialogOrder.rend(); ++it) {
         const std::size_t dialog = std::size_t(*it);
+        if (!inLayer(dialog)) continue;
+        if (!desk && dialog == std::size_t(Dialog::editor)) continue;
         const auto& state = dialogs[dialog];
         const auto controls =
             dialogControls(dialog, settings, shownRanges, shownAvatarName, shownElectrics, shownEditor);
@@ -2535,7 +2745,7 @@ bool GUI::readDialogInput(EngineControlInput& input) {
         }
         if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
             std::erase(dialogOrder, Dialog(dialog));
-            if (CheckCollisionPointRec(mouse, dialogCloseBox(area))) {
+            if (dialog != editorDialog && CheckCollisionPointRec(mouse, dialogCloseBox(area))) {
                 dialogs[dialog].open = false;
                 return true;
             }
@@ -2585,11 +2795,17 @@ bool GUI::readDialogInput(EngineControlInput& input) {
     return false;
 }
 
-void GUI::drawDialogs(const EngineDashboardData& data) {
+void GUI::drawDialogs(const EngineDashboardData& data, bool desk, bool workshop) {
     const Vector2 mouse = GetMousePosition();
     const bool mouseDown = IsMouseButtonDown(MOUSE_BUTTON_LEFT);
     for (const Dialog dialog : dialogOrder) {
         const std::size_t index = std::size_t(dialog);
+#ifdef ENGINE_VULKAN_VIEW
+        if (isWorkshopDialog(index) != workshop) continue;
+#else
+        if (workshop) continue;
+#endif
+        if (!desk && dialog == Dialog::editor) continue;
         const auto& state = dialogs[index];
         if (!state.open || !state.placed) {
             continue;
@@ -2597,7 +2813,7 @@ void GUI::drawDialogs(const EngineDashboardData& data) {
         if (!dialogAvailable(index)) {
             continue;
         }
-        const bool topmost = dialog == dialogOrder.back();
+        const bool topmost = workshop || dialog == dialogOrder.back() || isWorkshopDialog(std::size_t(dialogOrder.back()));
         const auto controls = dialogControls(index, data.viewSettings.value_or(Settings{}), data.viewRanges,
                                              data.avatarName, data.electrics, data.editor);
         const Rectangle area = dialogArea(index, state.x, state.y, controls.size());
@@ -2609,13 +2825,15 @@ void GUI::drawDialogs(const EngineDashboardData& data) {
         DrawRectangleLinesEx(title, 1, brassDark);
         drawEngraved(dialogTitles[index], title.x + 8, title.y + title.height / 2 - 5, 10,
                      topmost ? cream : dimCream);
-        const Rectangle close = dialogCloseBox(area);
-        const bool closePressed = topmost && mouseDown && CheckCollisionPointRec(mouse, close);
-        DrawRectangleRec(close, closePressed ? brassDark : brass);
-        DrawRectangleLinesEx(close, 1, brassDark);
-        const Vector2 middle{close.x + close.width / 2, close.y + close.height / 2 + (closePressed ? 1.0f : 0.0f)};
-        DrawLineEx({middle.x - 4, middle.y - 4}, {middle.x + 4, middle.y + 4}, 2, engraving);
-        DrawLineEx({middle.x - 4, middle.y + 4}, {middle.x + 4, middle.y - 4}, 2, engraving);
+        if (dialog != Dialog::editor) {
+            const Rectangle close = dialogCloseBox(area);
+            const bool closePressed = topmost && mouseDown && CheckCollisionPointRec(mouse, close);
+            DrawRectangleRec(close, closePressed ? brassDark : brass);
+            DrawRectangleLinesEx(close, 1, brassDark);
+            const Vector2 middle{close.x + close.width / 2, close.y + close.height / 2 + (closePressed ? 1.0f : 0.0f)};
+            DrawLineEx({middle.x - 4, middle.y - 4}, {middle.x + 4, middle.y + 4}, 2, engraving);
+            DrawLineEx({middle.x - 4, middle.y + 4}, {middle.x + 4, middle.y - 4}, 2, engraving);
+        }
         if (index == plotsDialog) {
             const float top = area.y + dialogTitleHeight + 6;
             drawPlots(area.x + 12, top, area.width - 24, area.y + area.height - 10 - top, data);

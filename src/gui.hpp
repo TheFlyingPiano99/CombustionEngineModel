@@ -191,13 +191,12 @@ struct EngineControlInput {
     std::optional<std::pair<std::size_t, int>> editorStep;  // an editor row (index) stepped -1 / +1, or its button
     std::optional<engine_editor::PartRef> schematicSelection; // PartKind::none clears selection
     std::optional<engine_editor::ToolboxEdit> toolboxEdit;
+    bool deleteSelection = false;
 };
 
 /*
-    Retro instrument panel for the engine simulation (raylib, Windows and Linux): brass-bezel gauges, a throttle /
-    mixture / volume lever quadrant, magneto toggle switches, jewel lamps and green phosphor CRT screens with strip
-    charts of the last 30 s and the exhaust pressure. Only one window can be open at a time; call every method
-    from the thread that created the GUI.
+    Instrument console and engine blueprint for the fullscreen Vulkan workshop, or a standalone raylib
+    dashboard in a non-Vulkan build. Call every method from the UI thread.
 
     Keyboard bindings:
         Up / Down          throttle open / close (hold; Shift for fine steps), PageUp / PageDown full / idle
@@ -224,7 +223,7 @@ struct EngineControlInput {
         R                  reset the engine
         E / Shift+E        next / previous engine type
         A / Shift+A        next / previous engineer avatar
-        Esc                quit
+        Esc                open the pause menu in the workshop; quit the standalone dashboard
     Mouse: drag the levers, click the magneto switches, the mute lamp and the propeller sound lamps, hold the starter
     switch up or down (or the electric starter button), click the gear ratio arrows or turn the mouse wheel over the
     gear ratio window, click the arrows on the engine name plate, the audio buffer and sample rate plates (or turn
@@ -235,27 +234,40 @@ struct EngineControlInput {
     The CAMERA, SMOKE, AVATAR and OBSTACLE buttons in the header open floating dialogs for the 3D view: drag them by
     their title bars, close them with their X. Their sliders are dragged (or turned with the mouse wheel), their
     lamps and buttons clicked. Several can be open at once; the one clicked last is on top. ELECTRIC shows the
-    electrical system and its switches. EDITOR opens the engine editor: while it is open the 3D view shows the
-    engine's insides, a click there selects a part, and the dialog lists its readings and steps what may be
-    changed about it (its place, size, bore or gauge, or with nothing selected the engine's design).
+    electrical system and its switches. The on-screen EDITOR toggle enables the desk's engine blueprint and
+    inspector, and lets you select engine parts from the engine camera.
 */
 class GUI {
 public:
+#ifdef ENGINE_VULKAN_VIEW
+    GUI() = default;
+#else
     explicit GUI(int width = 1280, int height = 800, const char* title = "Combustion Engine Model");
     ~GUI();
+    bool isOpen() const;
+#endif
     GUI(const GUI&) = delete;
     GUI& operator=(const GUI&) = delete;
 
-    // False once the user closed the window (close button or Esc).
-    bool isOpen() const;
+    EngineControlInput readInput(std::size_t magnetoCount, bool hasCoolingSystem, bool desk = true,
+                                 bool editing = false, bool console = false);
 
-    EngineControlInput readInput(std::size_t magnetoCount, bool hasCoolingSystem);
-
-    // Draws one frame and records the readings in the strip chart history.
-    void draw(const EngineDashboardData& data);
+    // Record the readings once, then draw whichever surfaces are visible.
+    void update(const EngineDashboardData& data, float seconds);
+    void draw(const EngineDashboardData& data, bool desk = true, bool active = true);
+    void cancelInteraction();
+#ifdef ENGINE_VULKAN_VIEW
+    enum class WorkshopMenu { camera, smoke, avatar, obstacle };
+    void toggleWorkshopMenu(WorkshopMenu menu);
+    bool workshopMenuOpen(WorkshopMenu menu) const;
+    bool readWorkshopMenus(EngineControlInput& input);
+    void drawWorkshopMenus(const EngineDashboardData& data);
+#endif
 
     void clearHistory() { history.clear(); }
     void resetSchematic();
+    void removeSchematicParts(const std::vector<engine_editor::PartRef>& removed,
+                              const std::vector<std::size_t>& vesselInSnapshot);
 
 private:
     struct HistoryPoint {
@@ -281,9 +293,13 @@ private:
     };
 
     // Handles the mouse over the open dialogs; true when they took it, so the panel underneath ignores it.
-    bool readDialogInput(EngineControlInput& input);
-    void drawDialogs(const EngineDashboardData& data);
+    bool readDialogInput(EngineControlInput& input, bool desk, bool workshop = false);
+    void drawDialogs(const EngineDashboardData& data, bool desk, bool workshop = false);
+    void drawBreakerPanel(const EngineDashboardData& data);
+    bool breakerPanel = false;
+    std::size_t breakerFirstRow = 0;
     bool dialogAvailable(std::size_t dialog) const;
+    void setEditorOpen(bool open);
     void drawPlots(float x, float y, float width, float height, const EngineDashboardData& data) const;
     void drawSchematic(const EngineDashboardData& data, float top);
     void readSchematicInput(EngineControlInput& input);
