@@ -1,17 +1,18 @@
-#include "fuel_composition.hpp"
-#include "gas_connection.hpp"
-#include "combustion_engine.hpp"
-#include "engine_editor.hpp"
-#include "engine_schematic.hpp"
-#include "engine_toolbox.hpp"
-#include "engine_editor_panel.hpp"
-#include "constants.hpp"
-#include "engine_audio_synthesis.hpp"
-#include "CFD_simulation.hpp"
-#include "engineer_girl.hpp"
-#include "test_stand.hpp"
-#include "character_animation.hpp"
-#include "hangar.hpp"
+#include "gas/fuel_composition.hpp"
+#include "gas/gas_connection.hpp"
+#include "engine/combustion_engine.hpp"
+#include "editor/engine_editor.hpp"
+#include "editor/engine_schematic.hpp"
+#include "editor/engine_toolbox.hpp"
+#include "editor/engine_editor_panel.hpp"
+#include "common/constants.hpp"
+#include "audio/engine_audio_synthesis.hpp"
+#include "audio/exhaust_audio_pump.hpp"
+#include "airflow/CFD_simulation.hpp"
+#include "character/engineer_girl.hpp"
+#include "workshop/test_stand.hpp"
+#include "character/character_animation.hpp"
+#include "workshop/hangar.hpp"
 #include <algorithm>
 #include <array>
 #include <filesystem>
@@ -997,6 +998,56 @@ std::pair<std::size_t, double> synthesizeTone(double frequency_Hz, double amplit
     return {output.size(), peak};
 }
 
+void audioRejectsImagesAcrossSolverRates() {
+    // At 10 kHz linear upsampling made a 1.5 kHz tone produce a second
+    // audible tone at 8.5 kHz. At 100 kHz check just above output Nyquist.
+    const auto render = [](double rate, double frequency, std::size_t chunkSize) {
+        EngineAudioSynthesis audio(dryAudioSettings());
+        std::vector<float> signal, result;
+        const auto count = std::size_t(rate / 4);
+        for (std::size_t i = 0; i < count; ++i) {
+            signal.push_back(float(std::sin(2 * std::numbers::pi * frequency * i / rate)));
+            if (signal.size() == chunkSize || i + 1 == count) {
+                const auto& samples = audio.synthesizeSamples(signal, 1 / rate);
+                result.insert(result.end(), samples.begin(), samples.end());
+                signal.clear();
+            }
+        }
+        require(result.size() >= 11995 && result.size() <= 12001, "Rate conversion must preserve duration");
+        return result;
+    };
+    const auto amplitude = [](const std::vector<float>& audio, double hz) {
+        double x = 0, y = 0;
+        constexpr int count = 4800;
+        for (int i = 0; i < count; ++i) {
+            const double phase = 2 * std::numbers::pi * hz * i / 48000;
+            const double sample = audio[audio.size() - count + i];
+            x += sample * std::cos(phase);
+            y += sample * std::sin(phase);
+        }
+        return 2 * std::hypot(x, y) / count;
+    };
+    for (double rate : audioSampleRates_Hz) {
+        const auto audible = render(rate, 1500, 137);
+        near(amplitude(audible, 1500), .08, .003, "Do not muffle the original exhaust harmonic");
+        if (rate <= 25000) {
+            require(amplitude(audible, rate - 1500) < .000008, "Upsampling must reject audible spectral images");
+        }
+        if (rate > 48000) {
+            require(amplitude(render(rate, 24500, 137), 23500) < .00008, "Reject near-Nyquist foldback");
+        }
+    }
+    require(render(25000, 1500, 1) == render(25000, 1500, 8192),
+            "Filter phase and history must be independent of chunk boundaries");
+
+    AudioRateGovernor governor;
+    require(governor.update(.016f, 0, .01) == 0 && governor.update(.016f, 0, .01) == 0,
+            "An isolated stall while priming must not reduce quality");
+    governor.update(.016f, 0, .02);
+    governor.update(.016f, 0, .03);
+    require(governor.update(.016f, 0, .04) == -1, "Do not wait through repeated overruns while priming");
+}
+
 void audioSynthesisResamplesExhaustPulses() {
     double mean = 0;
     const auto [count, peak] = synthesizeTone(200, 1, mean);
@@ -1153,6 +1204,8 @@ void audioAtmosphereLeavesDecayingTail() {
     const auto outdoor = impulseResponse(true);
     const double echoes = energy(outdoor, 0.1, 0.8);
     require(echoes > 100 * energy(dry, 0.1, 0.8) + 1e-12, "The surroundings must return echoes of a pulse");
+    require(echoes < 0.005 * energy(outdoor, 0, 0.09),
+            "A close listener must not hear a distant wall as a second engine");
     require(energy(outdoor, 4.0, 4.4) < 0.01 * echoes, "The echoes and the scattered tail must die away");
 }
 
@@ -1770,6 +1823,8 @@ void engineWorkThreadRunsInRealTimeAndStopsSafely() {
     engine.stopWorkThread();
     const double realTime_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     const double simulated_s = engine.getSimulatedTime_s();
+    near(simulated_s, std::round(simulated_s / 1e-5) * 1e-5, 1e-9,
+         "Scheduling delays must not change the fixed simulation step");
     require(!engine.isWorkThreadRunning() && reads > 100,
             "The work thread must stop on request and must not starve other threads");
     require(simulated_s > 0.01 && simulated_s <= realTime_s + 0.05,
@@ -2858,6 +2913,24 @@ void electricPumpsLoadTheBusAndDimTheHangarLamp() {
     const auto cartListening = engine.getElectricalStatus().value();
     require(cartListening.radioCurrent_A > 0 && cartListening.hangarLampVoltage_V < cartIdle.hangarLampVoltage_V,
             "Turning on the radio must load the cart and lower voltage at the lamp");
+    WorkshopPower settings;
+    settings.volume = 0;
+    engine.setWorkshopPower(settings);
+    const auto quiet = engine.getElectricalStatus().value();
+    require(quiet.radioCurrent_A > 0 && quiet.radioCurrent_A < cartListening.radioCurrent_A,
+            "Muted receiver still draws heater current");
+    settings.lamp = false;
+    settings.diode = 1.2f;
+    settings.tap = .85f;
+    engine.setWorkshopPower(settings);
+    const auto dim = engine.getElectricalStatus().value();
+    require(dim.hangarLampCurrent_A == 0 && dim.primary_A > 0 && dim.secondary_A == dim.radioCurrent_A &&
+            dim.regulated_V < cartParameters.groundPowerVoltage_V, "Low transformer tap must cause regulator dropout");
+    engine.setWorkshopPower({});
+    near(cartListening.gridPower_W, 230.0 * cartListening.primary_A * 0.900316316, 1e-8,
+         "Meter must show real line power rather than apparent power");
+    require(cartListening.gridPower_W > quiet.gridPower_W && quiet.gridPower_W > dim.gridPower_W,
+            "The grid meter must include the receiver and ceiling lamp");
     near(cartListening.radioVoltage_V, cartListening.hangarLampVoltage_V, 1e-10, "The radio shares the lamp's supply node");
     engine.setGroundPower(true);
     run(engine, 0.3, [] {});
@@ -4402,6 +4475,81 @@ void deletingComponentsUpdatesLiveCircuits() {
             "Reset must replay both removals without selecting a surviving neighbor");
 }
 
+void smokeBlendsAcrossStandFaces() {
+    AirflowField fine, hall;
+    for (auto* field : {&fine, &hall}) {
+        field->nx = field->ny = field->nz = 8;
+        field->cell_m = field == &fine ? 1.f : 3.f;
+        field->velocity_m_s.assign(512, {field == &fine ? -5.f : -1.f, 0, 0});
+    }
+    const hangar::AirSampler air{&fine, &hall};
+    near(air.velocity({8.1f, 4, 4})[0], -1, 1e-5, "Outside the stand smoke follows hall air");
+    near(air.velocity({6, 4, 4})[0], -3, 1e-5, "Smoke crosses a blended overlap");
+    near(air.velocity({4, 4, .1f})[0], -5, 1e-5, "The common floor is not an open boundary");
+    auto p = hangar::Vec3{8.2f, 4, 4};
+    float speed = 0;
+    const auto open = [](const hangar::Vec3& position) { return position[0] > 4; };
+    require(air.advect(p, 1.f, speed, open) && p[0] < 8, "Smoke enters the stand from the hall");
+    near(speed, 1, 1e-5, "The first stand cell still carries the hall velocity");
+    require(air.advect(p, .5f, speed, open) && speed > 1, "Smoke accelerates through the overlap");
+    near(p[1], 4, 1e-6, "Straight flow must not acquire lateral turbulence");
+    near(p[2], 4, 1e-6, "Straight flow must not acquire vertical turbulence");
+    require(!air.advect(p, 2.f, speed, open), "A solid must break the trace");
+    float last = -1;
+    for (float x = 8.5f; x > 4; x -= .01f) {
+        const float v = air.velocity({x, 4, 4})[0];
+        require(v <= last + 1e-5f && last - v < .031f, "No velocity jump across grid faces");
+        last = v;
+    }
+}
+
+void passiveOutletSettlesWithoutChatter() {
+    // Large V8-scale port, tiny pressure difference. A full explicit 40 us
+    // step used to overshoot equilibrium and reverse on every subsequent step.
+    auto charge = FuelComposition<float>::createEnvironmentAir(300, .0025f);
+    charge.mass_kg *= 1.0001f;
+    PipeComponent<float> pipe(charge, 300, .0025f);
+    auto room = PipeFactory::createRoom<float>();
+    GasConnection<float> outlet(pipe, room, .006f);
+    for (int i = 0; i < 50; ++i) {
+        outlet.exchangeGas(4e-5f);
+        require(outlet.getMassFlowRate_kg_s() >= 0, "Passive blowdown must not reverse on alternate steps");
+    }
+    near(pipe.getPressure_kPa(), room.getPressure_kPa(), .0003, "Outlet should settle at ambient pressure");
+    for (double rate : {10000., 25000., 50000.}) {
+        ExhaustRadiation mic(1 / rate);
+        for (int i = 0; i < 1000; ++i) {
+            const float p = mic.pressure_kPa(i % 2 ? .101 : .099);
+            if (i > 500) require(std::abs(p) < 1e-8, "Alternating solver residue must cancel at every rate");
+        }
+    }
+}
+
+void exhaustRadiationTracksOutletPulses() {
+    constexpr double dt = 1.0 / 50000;
+    ExhaustRadiation single(dt), twin(dt);
+    require(single.pressure_kPa(0.1) == 0 && single.pressure_kPa(0.1) == 0, "Steady flow must be silent");
+    double peak = 0;
+    for (int i = 0; i < 2000; ++i) {
+        const double flow = 0.1 + 0.02 * std::sin(2 * std::numbers::pi * 100 * i * dt);
+        const double p = single.pressure_kPa(flow);
+        require(std::abs(twin.pressure_kPa(2 * flow) - 2 * p) < 1e-8, "Coherent outlets must add");
+        if (i > 500) peak = std::max(peak, std::abs(p));
+    }
+    require(peak > 0.00098 && peak < 0.00101, "100 Hz, 0.02 kg/s pulse should radiate about 1 Pa at 1 m");
+
+    auto engine = createV8AircraftEngine<float>();
+    const auto a = V8Connection::tailpipeBankA, b = V8Connection::tailpipeBankB;
+    engine.startExhaustRecording({V8Pipe::exhaustBankA}, {a, b, a}, dt, 3);
+    engine.evolveState(0.00005f);
+    std::vector<float> p, flow;
+    engine.takeRecordedPressureSamples(p, &flow);
+    const auto total = engine.getPipeConnectionFlowRate(a) + engine.getPipeConnectionFlowRate(b);
+    require(p.size() == 3 && flow.size() == p.size() &&
+            std::abs(flow.back() - (0.2 * flow.front() + 0.8 * total)) < 1e-6,
+            "Distinct outlets must be summed once and interpolated on the pressure clock");
+}
+
 void stationaryExhaustDoesNotProduceStartupHiss() {
     constexpr float dt = 1.0f / 25000;
     auto engine = createV8AircraftEngine<float>();
@@ -4440,6 +4588,9 @@ void stationaryExhaustDoesNotProduceStartupHiss() {
 int main() {    const std::array tests = {
         engineSchematicTracksTopologyAndFlow, forceDirectedSchematicFollowsConnectivity, schematicConnectorsFollowCardEdges,
         enlargedCoolantFittingsMatchTheirBranch, toolboxEditsReachCircuitSolvers, deletingComponentsUpdatesLiveCircuits,
+        smokeBlendsAcrossStandFaces,
+        passiveOutletSettlesWithoutChatter,
+        exhaustRadiationTracksOutletPulses,
         stationaryExhaustDoesNotProduceStartupHiss,
         phaseChangeConservesEnergy, heatExchangeAndMixing, combustionConservesMassAndEnergy,
         vaporAndGasBothBurn, ignitionDependsOnOctanePressureAndTemperature,
@@ -4453,7 +4604,7 @@ int main() {    const std::array tests = {
         sparkplugWindowWrapsAroundFullTurn, magnetoSuppliesOneSparkPerPulse,
         pistonMassLoadsTheCrankshaftAndBlock, engineBlockMountSettlesAndFactoryV8Moves,
         engineSceneTracksIndependentExhaustBanks,
-        transmissionLocksDriveshaftToCrankshaft, audioSynthesisResamplesExhaustPulses,
+        transmissionLocksDriveshaftToCrankshaft, audioSynthesisResamplesExhaustPulses, audioRejectsImagesAcrossSolverRates,
         audioLimiterLowersGainAheadOfPeaks, audioCompressorRidesTheLoudnessSlowly, audioAtmosphereLeavesDecayingTail,
         atmosphericPropagationModelsOutdoorPaths, propellerSoundFollowsBladesAndSlipstream,
         pipeWallExchangesHeatWithGasAndSurroundings, v12AircraftEngineFiresInMerlinOrder,

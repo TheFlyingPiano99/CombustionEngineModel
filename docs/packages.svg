@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1680" height="1412" viewBox="0 0 1680 1412" role="img" aria-labelledby="title description">
+<title id="title">Combustion Engine Model — UML package dependencies</title>
+<desc id="description">Fifteen subsystem boxes list principal C++ classes. Dashed arrows point from a client to the package it uses. See architecture.md for class ownership.</desc>
+<defs><marker id="arrow" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1L11 6 1 11" fill="none" stroke="#516878" stroke-width="1.7"/></marker></defs>
+<style>
+text { font-family: 'Segoe UI', sans-serif; fill:#152f40 }
+.heading {font-size:35px;font-weight:700}
+.sub {font-size:20px;fill:#526878}
+.label {font-size:17px;font-weight:600;fill:#435e70;text-anchor:middle}
+.tab {font-size:18px;font-weight:bold;fill:white;font-family:monospace}
+.name {font-size:24px;font-weight:bold}
+.type {font-size:18px;font-family:Consolas,monospace}
+.edge {fill:none;stroke:#516878;stroke-width:2.4;stroke-dasharray:8 5;marker-end:url(#arrow)}
+</style>
+<rect width="1680" height="1412" fill="#f3f6f7"/>
+<text class="heading" x="46" y="58">Combustion Engine Model</text>
+<text class="sub" x="46" y="93">UML package view   /   Principal types by source folder</text>
+<path class="edge" d="M1065 70h78"/><text class="sub" x="1160" y="77">depends on  ·  selected dependencies</text>
+<path class="edge" d="M611 238h-106"/><text class="label" x="557" y="226">edits</text>
+<path class="edge" d="M1069 238h106"/><text class="label" x="1123" y="226">playback</text>
+<path class="edge" d="M611 496h-106"/><text class="label" x="571" y="484">panels</text>
+<path class="edge" d="M1069 496h106"/><text class="label" x="1111" y="484">pose</text>
+<path class="edge" d="M611 754h-106"/><text class="label" x="557" y="742">layout</text>
+<path class="edge" d="M611 1012h-106"/><text class="label" x="557" y="1000">pressure</text>
+<path class="edge" d="M1177 1012h-106"/><text class="label" x="1123" y="1000">disc loads</text>
+<path class="edge" d="M503 1270h106"/><text class="label" x="557" y="1258">current</text>
+<path class="edge" d="M1177 1270h-106"/><text class="label" x="1123" y="1258">flow</text>
+<path class="edge" d="M266 419v-102"/><text class="label" x="348" y="357">schematic</text>
+<path class="edge" d="M832 315v102"/><text class="label" x="914" y="357">draw</text>
+<path class="edge" d="M832 573v102"/><text class="label" x="914" y="615">snapshot</text>
+<path class="edge" d="M832 831v102"/><text class="label" x="914" y="873">torque</text>
+<path class="edge" d="M1398 831v102"/><text class="label" x="1480" y="873">sample</text>
+<path class="edge" d="M266 1193v-102"/><text class="label" x="348" y="1131">spark</text>
+<path class="edge" d="M699 314v38H521v452h88"/><text class="label" x="610" y="341">simulation</text>
+<path class="edge" d="M1268 314v38h-110v390h-87"/><text class="label" x="1186" y="341">records</text>
+<path class="edge" d="M1068 536h28v72h257v67"/><text class="label" x="1260" y="597">hangar</text>
+<path class="edge" d="M720 830v38H255v65"/><text class="label" x="470" y="857">gas network</text>
+<path class="edge" d="M1356 1164v-41H947v-32"/><text class="label" x="1150" y="1113">shaft load</text>
+<g transform="translate(46 132)"><rect y="30" width="456" height="152" rx="5" fill="#fff" stroke="#336488" stroke-width="2"/><path fill="#336488" d="M0 32V5Q0 0 5 0H108L120 14V32Z"/><text class="tab" x="16" y="22">editor/</text><text class="name" x="18" y="64">Drafting &amp; selection</text>
+<text class="type" x="18" y="96">Panel · Design · PartRef · PartKey</text>
+<text class="type" x="18" y="127">LayoutEdit · ToolboxEdit</text>
+<text class="type" x="18" y="158">Graph · Node · Link · Placement</text>
+</g>
+<g transform="translate(612 132)"><rect y="30" width="456" height="152" rx="5" fill="#fff" stroke="#336488" stroke-width="2"/><path fill="#336488" d="M0 32V5Q0 0 5 0H72L84 14V32Z"/><text class="tab" x="16" y="22">app/</text><text class="name" x="18" y="64">Application loop</text>
+<text class="type" x="18" y="96">EngineProfile · AvatarOptions</text>
+<text class="type" x="18" y="127">main() coordinates the workers</text>
+<text class="type" x="18" y="158">and applies operator input.</text>
+</g>
+<g transform="translate(1178 132)"><rect y="30" width="456" height="152" rx="5" fill="#fff" stroke="#336488" stroke-width="2"/><path fill="#336488" d="M0 32V5Q0 0 5 0H96L108 14V32Z"/><text class="tab" x="16" y="22">audio/</text><text class="name" x="18" y="64">Sound &amp; radio</text>
+<text class="type" x="18" y="96">ExhaustAudioPump · AudioRateGovernor</text>
+<text class="type" x="18" y="127">ExhaustRadiation · EngineAudioSynthesis</text>
+<text class="type" x="18" y="158">AudioOutput · Player · Receiver</text>
+</g>
+<g transform="translate(46 390)"><rect y="30" width="456" height="152" rx="5" fill="#fff" stroke="#336488" stroke-width="2"/><path fill="#336488" d="M0 32V5Q0 0 5 0H60L72 14V32Z"/><text class="tab" x="16" y="22">ui/</text><text class="name" x="18" y="64">Console &amp; desk</text>
+<text class="type" x="18" y="96">GUI · EngineDashboardData</text>
+<text class="type" x="18" y="127">EngineControlInput · EditorReading</text>
+<text class="type" x="18" y="158">Canvas · Frame · Input</text>
+</g>
+<g transform="translate(612 390)"><rect y="30" width="456" height="152" rx="5" fill="#fff" stroke="#336488" stroke-width="2"/><path fill="#336488" d="M0 32V5Q0 0 5 0H108L120 14V32Z"/><text class="tab" x="16" y="22">render/</text><text class="name" x="18" y="64">Vulkan workshop</text>
+<text class="type" x="18" y="96">VulkanEngineView · EngineScene</text>
+<text class="type" x="18" y="127">EngineSceneVertex · MovingPart</text>
+<text class="type" x="18" y="158">CharacterVertex · Swapchain</text>
+</g>
+<g transform="translate(1178 390)"><rect y="30" width="456" height="152" rx="5" fill="#fff" stroke="#336488" stroke-width="2"/><path fill="#336488" d="M0 32V5Q0 0 5 0H144L156 14V32Z"/><text class="tab" x="16" y="22">character/</text><text class="name" x="18" y="64">Engineer &amp; animation</text>
+<text class="type" x="18" y="96">EngineerGirl · Model · Rig</text>
+<text class="type" x="18" y="127">EngineerAnimator · Spring · Joint</text>
+<text class="type" x="18" y="158">Primitive · Material · MorphTarget</text>
+</g>
+<g transform="translate(46 648)"><rect y="30" width="456" height="152" rx="5" fill="#fff" stroke="#267363" stroke-width="2"/><path fill="#267363" d="M0 32V5Q0 0 5 0H108L120 14V32Z"/><text class="tab" x="16" y="22">layout/</text><text class="name" x="18" y="64">Hardware geometry</text>
+<text class="type" x="18" y="96">EngineLayout · PipeRoute · WireLayout</text>
+<text class="type" x="18" y="127">CylinderLayout · ElectricDeviceLayout</text>
+<text class="type" x="18" y="158">BearingLayout · VesselLayout</text>
+</g>
+<g transform="translate(612 648)"><rect y="30" width="456" height="152" rx="5" fill="#fff" stroke="#155348" stroke-width="2"/><path fill="#155348" d="M0 32V5Q0 0 5 0H108L120 14V32Z"/><text class="tab" x="16" y="22">engine/</text><text class="name" x="18" y="64">Engine assembly</text>
+<text class="type" x="18" y="96">CombustionEngine · EngineSceneState</text>
+<text class="type" x="18" y="127">V8AircraftEngineParameters</text>
+<text class="type" x="18" y="158">V12AircraftEngineParameters</text>
+</g>
+<g transform="translate(1178 648)"><rect y="30" width="456" height="152" rx="5" fill="#fff" stroke="#267363" stroke-width="2"/><path fill="#267363" d="M0 32V5Q0 0 5 0H132L144 14V32Z"/><text class="tab" x="16" y="22">workshop/</text><text class="name" x="18" y="64">Stand &amp; hangar</text>
+<text class="type" x="18" y="96">Layout · SmokeRake · FlowObstacle</text>
+<text class="type" x="18" y="127">Hall · AirSampler · Lamp · WallPlate</text>
+<text class="type" x="18" y="158">Rope · Camera · XRayGroups</text>
+</g>
+<g transform="translate(46 906)"><rect y="30" width="456" height="152" rx="5" fill="#fff" stroke="#267363" stroke-width="2"/><path fill="#267363" d="M0 32V5Q0 0 5 0H72L84 14V32Z"/><text class="tab" x="16" y="22">gas/</text><text class="name" x="18" y="64">Gas exchange &amp; combustion</text>
+<text class="type" x="18" y="96">FuelComposition · PipeComponent</text>
+<text class="type" x="18" y="127">GasConnection · ValveConnection</text>
+<text class="type" x="18" y="158">InjectionSystem · Supercharger</text>
+</g>
+<g transform="translate(612 906)"><rect y="30" width="456" height="152" rx="5" fill="#fff" stroke="#267363" stroke-width="2"/><path fill="#267363" d="M0 32V5Q0 0 5 0H144L156 14V32Z"/><text class="tab" x="16" y="22">mechanics/</text><text class="name" x="18" y="64">Power transmission</text>
+<text class="type" x="18" y="96">MechanicalComponent · Cylinder</text>
+<text class="type" x="18" y="127">Crankshaft · Transmission · Driveshaft</text>
+<text class="type" x="18" y="158">EngineBlock · Propeller · InertiaStarter</text>
+</g>
+<g transform="translate(1178 906)"><rect y="30" width="456" height="152" rx="5" fill="#fff" stroke="#267363" stroke-width="2"/><path fill="#267363" d="M0 32V5Q0 0 5 0H120L132 14V32Z"/><text class="tab" x="16" y="22">airflow/</text><text class="name" x="18" y="64">Airflow solver</text>
+<text class="type" x="18" y="96">CFD_simulation · AirflowField</text>
+<text class="type" x="18" y="127">Two grids publish velocity, pressure</text>
+<text class="type" x="18" y="158">and solid cells at different scales.</text>
+</g>
+<g transform="translate(46 1164)"><rect y="30" width="456" height="152" rx="5" fill="#fff" stroke="#935125" stroke-width="2"/><path fill="#935125" d="M0 32V5Q0 0 5 0H156L168 14V32Z"/><text class="tab" x="16" y="22">electrical/</text><text class="name" x="18" y="64">Supply &amp; ignition</text>
+<text class="type" x="18" y="96">ElectricalSystem · ElectricalStatus</text>
+<text class="type" x="18" y="127">WorkshopPower · ElectricDeviceStatus</text>
+<text class="type" x="18" y="158">Magneto · SparkplugConnection</text>
+</g>
+<g transform="translate(612 1164)"><rect y="30" width="456" height="152" rx="5" fill="#fff" stroke="#935125" stroke-width="2"/><path fill="#935125" d="M0 32V5Q0 0 5 0H108L120 14V32Z"/><text class="tab" x="16" y="22">common/</text><text class="name" x="18" y="64">Shared numerics</text>
+<text class="type" x="18" y="96">CircuitBranch · CircuitSolution</text>
+<text class="type" x="18" y="127">solveCircuitNetwork() solves the</text>
+<text class="type" x="18" y="158">branch equations for both domains.</text>
+</g>
+<g transform="translate(1178 1164)"><rect y="30" width="456" height="152" rx="5" fill="#fff" stroke="#935125" stroke-width="2"/><path fill="#935125" d="M0 32V5Q0 0 5 0H156L168 14V32Z"/><text class="tab" x="16" y="22">hydraulics/</text><text class="name" x="18" y="64">Oil &amp; coolant</text>
+<text class="type" x="18" y="96">LubricationSystem · CoolantSystem</text>
+<text class="type" x="18" y="127">Topology · Solution · Parameters</text>
+<text class="type" x="18" y="158">Port · Report · EngineOil</text>
+</g>
+<text class="sub" x="46" y="1392">Template arguments and namespaces omitted. Shader programs are assets of the Vulkan renderer.</text></svg>
