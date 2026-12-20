@@ -51,17 +51,12 @@ namespace hangar {
 
     // The same hall for every engine, its floor under the stand's deck.
     inline Hall hall(EngineSceneModel model, float propellerDiameter_m) {
-        const float deck = test_stand::deckHeight_m(model, propellerDiameter_m);
-        return {deck - 0.16f / test_stand::unitsPerMeter, -26, 16, 15, 8, 13, 6};
+        return {test_stand::floorHeight_m(model, propellerDiameter_m), -26, 16, 15, 8, 13, 6};
     }
 
     // The floor under a point: the stand's deck where it lies, else the hall's floor.
     inline float groundHeight_m(EngineSceneModel model, float propellerDiameter_m, float x, float y) {
-        const auto stand = test_stand::layout(model);
-        if (x >= stand.deckX_m[0] && x <= stand.deckX_m[1] && std::abs(y) <= stand.deckHalfWidth_m) {
-            return test_stand::deckHeight_m(model, propellerDiameter_m);
-        }
-        return hall(model, propellerDiameter_m).floor_m;
+        return test_stand::groundHeight_m(model, propellerDiameter_m, x, y);
     }
 
     inline Vec3 cross(Vec3 a, Vec3 b) {

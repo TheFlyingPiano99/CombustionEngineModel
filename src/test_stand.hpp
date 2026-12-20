@@ -79,20 +79,26 @@ namespace test_stand {
                 {stand.propellerHubX_m + 2.5f * radius, halfWidth, std::max(2.6f * radius, deck + 1.9f)}};
     }
 
-    // Where the engineer may stand: on the deck, a little in from its edges and inside the CFD domain, and
-    // behind the propeller disc.
+    // Shared floor limits for the engineer's feet and equipment centres, in metres.
     struct Area {
         std::array<float, 2> x_m, y_m;
     };
 
-    inline Area engineerArea(EngineSceneModel model, float propellerDiameter_m) {
+    inline constexpr Area movementArea{{-8.f, 8.f}, {-6.f, 6.f}};
+
+    inline std::array<float, 2> clampToWorkshop(std::array<float, 2> point) {
+        return {std::clamp(point[0], movementArea.x_m[0], movementArea.x_m[1]),
+                std::clamp(point[1], movementArea.y_m[0], movementArea.y_m[1])};
+    }
+
+    inline float floorHeight_m(EngineSceneModel model, float diameter) {
+        return deckHeight_m(model, diameter) - 0.16f / unitsPerMeter;
+    }
+
+    inline float groundHeight_m(EngineSceneModel model, float diameter, float x, float y) {
         const auto stand = layout(model);
-        const auto domain = airflowDomain(model, propellerDiameter_m);
-        constexpr float margin = 0.25f;
-        const float halfWidth = std::min(stand.deckHalfWidth_m, domain.max_m[1]) - margin;
-        const float front = std::min(stand.deckX_m[1] - margin, stand.propellerHubX_m - 0.4f * std::max(stand.size, 0.5f));
-        return {{std::max(stand.deckX_m[0], domain.min_m[0]) + margin, std::max(front, stand.deckX_m[0] + 2 * margin)},
-                {-halfWidth, halfWidth}};
+        return x >= stand.deckX_m[0] && x <= stand.deckX_m[1] && std::abs(y) <= stand.deckHalfWidth_m
+            ? deckHeight_m(model, diameter) : floorHeight_m(model, diameter);
     }
 
     // The engineer stands behind the engine in (or beside) its slipstream, turned toward the default camera;
@@ -102,7 +108,7 @@ namespace test_stand {
                                      std::optional<float> heading_rad = {}) {
         const auto stand = layout(model);
         const auto spot = feet_m.value_or(stand.engineer_m);
-        return EngineerGirl({spot[0], spot[1], deckHeight_m(model, propellerDiameter_m)},
+        return EngineerGirl({spot[0], spot[1], groundHeight_m(model, propellerDiameter_m, spot[0], spot[1])},
                             heading_rad.value_or(stand.engineerHeading_rad));
     }
 
@@ -286,19 +292,17 @@ namespace test_stand {
         return obstacle;
     }
 
-    // How far the obstacle's centre may be shifted from its default place along X, Y and Z: anywhere in the CFD
-    // domain, at least half a chord from its faces.
+    // Convert shared floor coordinates to offsets from this stand's default obstacle.
+    // Vertical travel still respects the local airflow domain.
     inline std::array<std::array<float, 2>, 3> flowObstacleOffsetRange(EngineSceneModel model,
                                                                        float propellerDiameter_m) {
         const auto domain = airflowDomain(model, propellerDiameter_m);
         const auto centre = defaultObstacleCentre(model, propellerDiameter_m);
         const float margin = 0.5f * detail::defaultObstacle(model, propellerDiameter_m).chord_m;
-        std::array<std::array<float, 2>, 3> range;
-        for (int k = 0; k < 3; ++k) {
-            range[k] = {std::min(domain.min_m[k] + margin - centre[k], 0.0f),
-                        std::max(domain.max_m[k] - margin - centre[k], 0.0f)};
-        }
-        return range;
+        return {{{movementArea.x_m[0] - centre[0], movementArea.x_m[1] - centre[0]},
+                 {movementArea.y_m[0] - centre[1], movementArea.y_m[1] - centre[1]},
+                 {std::min(domain.min_m[2] + margin - centre[2], 0.f),
+                  std::max(domain.max_m[2] - margin - centre[2], 0.f)}}};
     }
 
     // A rake of smoke nozzles upstream of the propeller, blowing aft through the disc toward the flow obstacle:
@@ -315,44 +319,28 @@ namespace test_stand {
         }
     };
 
-    // Reach of the rake to either side, in propeller radii: out where the propeller's pull is weak and the smoke
-    // drifts past instead of into the disc, about a cell inside the CFD box's side faces (2.6 radii).
-    constexpr float smokeRakeReach = 2.5f;
+    // A single workshop fixture. Only the conversion from floor height to
+    // crankshaft coordinates changes when another engine is installed.
+    constexpr float rakeRadius_m = .023f, rakeOverhang_m = .063f;
+    constexpr float rakeTravel_m = movementArea.y_m[1];
+    constexpr float rakeHomeX_m = 1.85f;
+    constexpr float defaultSmokeRakePosition = .52f / rakeTravel_m;
+    constexpr float minSmokeNozzleSpacing = .25f, maxSmokeNozzleSpacing = 2.5f;
 
-    // The default rake position: half a propeller radius toward the wing, ahead of the middle of its span.
-    constexpr float defaultSmokeRakePosition = 0.5f / smokeRakeReach;
-
-    // position runs from -1, left of the propeller as seen from the front (-Y), through 0 on the crankshaft axis
-    // to +1 on the right (+Y), smokeRakeReach propeller radii out to either side. A level rake moves from just
-    // above the deck (-1) through the crankshaft axis (0) up to smokeRakeReach radii, below the domain's top.
-    // spacing scales the gap between the nozzles (1: 0.65 propeller radii to either side of the rake's middle);
-    // the nozzles always stay inside the airflow's box.
-    constexpr float minSmokeNozzleSpacing = 0.25f;
-    constexpr float maxSmokeNozzleSpacing = 2.5f;
-    inline SmokeRake smokeRake(EngineSceneModel model, float propellerDiameter_m,
+    inline SmokeRake smokeRake(EngineSceneModel model, float diameter,
                                float position = defaultSmokeRakePosition, bool horizontal = false,
                                float spacing = 1, std::array<float, 2> offset_m = {}) {
-        const float radius = 0.5f * propellerDiameter_m;
-        const auto stand = layout(model);
-        const auto domain = airflowDomain(model, propellerDiameter_m);
-        position = std::clamp(position, -1.0f, 1.0f);
-        spacing = std::clamp(spacing, minSmokeNozzleSpacing, maxSmokeNozzleSpacing);
-        const float x = std::clamp(stand.propellerHubX_m + 0.9f * radius + offset_m[0],
-                                   stand.propellerHubX_m + 0.2f * radius, domain.max_m[0] - 0.15f * radius);
-        const float margin = 0.1f * radius;
+        const float floor = floorHeight_m(model, diameter);
+        const auto [x, side] = clampToWorkshop({rakeHomeX_m + offset_m[0], offset_m[1]});
+        const float half = .68f * std::clamp(spacing, minSmokeNozzleSpacing, maxSmokeNozzleSpacing);
+        position = std::clamp(position, -1.f, 1.f);
         if (!horizontal) {
-            const float y = smokeRakeReach * radius * position;
-            const float half = std::min(0.65f * radius * spacing,
-                                        std::max(0.05f * radius, std::min(-domain.min_m[2], domain.max_m[2]) - margin));
-            return {x, {y, -half}, {y, half}, 15, false};
+            const float y = rakeTravel_m * position;
+            const float middle = floor + std::max(1.35f, half + .12f);
+            return {x, {y, middle - half}, {y, middle + half}, 15, false};
         }
-        const float low = domain.min_m[2] + 0.2f * radius;
-        const float high = std::min(smokeRakeReach * radius, domain.max_m[2] - 0.2f * radius);
-        const float z = position < 0 ? -position * low : position * high;
-        const float half = std::min(0.65f * radius * spacing,
-                                    std::min(-domain.min_m[1], domain.max_m[1]) - margin);
-        const float side = domain.max_m[1] - margin - half;
-        const float y = std::clamp(offset_m[1], -side, side);
+        const float z = floor + 1.55f + 1.4f * position;
+        const float y = side;
         return {x, {y - half, z}, {y + half, z}, 15, true};
     }
 

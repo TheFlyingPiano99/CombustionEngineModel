@@ -148,5 +148,5 @@ struct EngineSceneState {
     // pull down (see ElectricalSystem).
     T hangarLampLight = T(1);
     T hangarLampCurrent_A = T(0);
-    T radioCurrent_A = T(0);
+    T radioCurrent_A = T(0), primary_A{}, secondary_A{};
 };

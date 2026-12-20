@@ -57,7 +57,7 @@ namespace workshop_radio {
     struct Player::Impl {
         struct Controls {
             bool on = false, audible = false;
-            float frequency = 950, supply = 0;
+            float frequency = 950, supply = 0, volume = 1;
         };
 
         explicit Impl(std::filesystem::path path) : directory(std::move(path)), worker([this](std::stop_token stop) {
@@ -146,7 +146,7 @@ namespace workshop_radio {
                 for (auto& sample : block) {
                     const bool hasMusic = cursor < track.size();
                     const float music = hasMusic ? track[cursor++] / 32768.0f : 0.0f;
-                    sample = static_cast<std::int16_t>(32767 * receiver.process(
+                    sample = static_cast<std::int16_t>(32767 * current.volume * receiver.process(
                         music, hasMusic ? signal.strength : 0.0f, current.supply));
                 }
                 output->write(block.data(), block.size());
@@ -166,9 +166,9 @@ namespace workshop_radio {
         if (error) impl->report("Radio music folder: " + error.message());
     }
     Player::~Player() = default;
-    void Player::update(bool on, bool audible, float frequency_kHz, float supply) {
+    void Player::update(bool on, bool audible, float frequency_kHz, float supply, float volume) {
         const std::scoped_lock lock(impl->mutex);
-        impl->controls = {on, audible, frequency_kHz, supply};
+        impl->controls = {on, audible, frequency_kHz, supply, volume};
     }
     std::string Player::message() const {
         const std::scoped_lock lock(impl->mutex);

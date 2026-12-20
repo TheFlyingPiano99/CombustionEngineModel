@@ -148,7 +148,7 @@ Cylinder pressure drives the crank through the connecting rods. Piston mass matt
 
 ### What you hear
 
-The recorder shows pressure **inside** the exhaust. The sound instead depends on how quickly the **combined mass flow** through the distinct outlets changes. A steady flow produces no exhaust pulses. All engines use the same gain and limiter. The propeller sound uses the fitted diameter and blade count, shaft speed and load. The starter and supercharger contribute separately.
+The recorder shows pressure **inside** the exhaust. For sound, the model sums the signed mass flow through each distinct tailpipe, so reverse flow counts against outward flow. It treats the outlets as one compact acoustic source: exhaust pulses depend on how quickly the **combined mass flow** changes. Steady flow produces no pulses. All engines use the same gain and limiter. The propeller sound uses the fitted diameter and blade count, shaft speed and load. The starter and supercharger contribute separately.
 
 **Microphone position.** There are no physical microphones attached to the tailpipes or the camera. The two banks of the V8 and V12 are summed into one source; the single two-stroke outlet is counted once. The exhaust calculation uses a one-metre pressure reference. The acoustic model places a single mono listener 2.5 m horizontally from the source, 1.7 m above ground. The source is 2.5 m high, so the direct path is about 2.62 m. These positions set path lengths and reflections, not calibrated loudness. Distant echoes keep their distance loss instead of being boosted to a fixed share of the mix. Moving the camera does not move the listener.
 

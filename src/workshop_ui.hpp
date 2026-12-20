@@ -41,6 +41,10 @@ namespace workshop_ui {
         ~Frame();
         Frame(const Frame&) = delete;
         Frame& operator=(const Frame&) = delete;
+
+    private:
+        Canvas* previousCanvas;
+        Input* previousInput;
     };
 
     int screenWidth();

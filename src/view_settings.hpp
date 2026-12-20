@@ -33,7 +33,7 @@ namespace view_settings {
     constexpr float minSmokeSpacing = 0.25f;   // test_stand::minSmokeNozzleSpacing
     constexpr float maxSmokeSpacing = 2.5f;
 
-    // Where the engineer stands on the deck (metres) and the way she faces (radians about the vertical, 0 along
+    // Where the engineer stands in the workshop (metres) and the way she faces (radians about the vertical, 0 along
     // +X toward the propeller).
     struct Engineer {
         bool enabled = true;
@@ -72,9 +72,7 @@ namespace view_settings {
         // The engine internals without the casing, with optional component groups.
         bool xray = false;
         XRayGroups xrayGroups;
-        // Editor mode: the insides always shown, parts picked by clicking them in the 3D view.
-        bool editor = false;
-    };
+        };
 
     // What the current test stand allows.
     struct Ranges {
