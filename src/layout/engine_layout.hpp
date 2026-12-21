@@ -443,6 +443,10 @@ struct EngineLayout {
     std::vector<WireLayout<T>> wires;
     // The castings' mass over the space the shell encloses: walls, webs and passages averaged (see layout_mass).
     T castingDensity_kg_m3 = T(900);
+    // Outlet presentation is part of the assembly, independent of the test stand.
+    T plumeSize = T(1);
+    T exhaustFlowScale = T(1);
+    bool separateEjectors = false;
 };
 
 template<class T>

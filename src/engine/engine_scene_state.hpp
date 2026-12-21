@@ -1,4 +1,5 @@
 #pragma once
+#include "layout/propeller_geometry.hpp"
 #include <array>
 #include <memory>
 #include <optional>
@@ -123,6 +124,9 @@ struct EngineSceneState {
     unsigned propellerBladeCount = 3;
     T propellerPitchToDiameter = T(0.8);    // design pitch of the blade twist
     T propellerChordScale = T(1);
+    BladeType bladeType = BladeType::standard;
+    SpinnerShape spinner = SpinnerShape::ogive;
+    T propellerHubX_m{};
     T propellerPitchOffset_rad{};           // pitch control angle, added to every blade section
     std::array<Exhaust, 2> exhaust;
     std::array<std::size_t, 2> exhaustPipes{};   // the gas volumes of the two exhaust banks

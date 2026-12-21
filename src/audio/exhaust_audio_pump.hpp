@@ -25,57 +25,39 @@ inline constexpr std::array<double, 9> audioSampleRates_Hz{
 constexpr std::size_t defaultAudioSampleRate = 4;     // 25 kHz: a 40 us step, light enough for a busy CPU
 constexpr double pressureHistoryTime_s = 0.05;            // 50 ms of exhaust pressure
 
-// Two banks of open ejector stubs, each represented by its acoustic centre.
-// Only the relative path is needed: the shared atmosphere handles the centre path.
-// Keep the delay line on the audio thread, continuous across playback chunks.
-class EjectorBankMix {
-public:
-    EjectorBankMix(const EngineLayout<float>& layout, double dt, const AtmosphericPropagation::Settings& air) {
-        std::array<double, 2> y{};
-        std::array<int, 2> count{};
+// Routes sharing a recorded flow (e.g. the six ejectors of one V12 bank)
+// radiate at their acoustic centre. Recompute whenever the layout changes.
+inline spatial::Positions soundPositions(const EngineLayout<float>& layout,
+                                         std::array<std::size_t, 2> exhaustPipes, float hubX) {
+    spatial::Positions positions{};
+    for (int bank = 0; bank < 2; ++bank) {
+        int count = 0;
+        auto& centre = positions[bank];
         for (const auto& pipe : layout.pipes) {
-            if (!pipe.outlet || pipe.role != PipeRole::exhaust || pipe.path_m.empty()) continue;
-            if (pipe.pipeId != V12Pipe::exhaustBankA && pipe.pipeId != V12Pipe::exhaustBankB) continue;
-            const int bank = pipe.pipeId == V12Pipe::exhaustBankA ? 0 : 1;
-            y[bank] += pipe.path_m.back()[1];
-            ++count[bank];
+            if (!pipe.outlet || pipe.role != PipeRole::exhaust || pipe.path_m.empty()
+                || pipe.pipeId != exhaustPipes[bank]) continue;
+            for (int j = 0; j < 3; ++j) centre[j] += pipe.path_m.back()[j];
+            ++count;
         }
-        if (!count[0] || !count[1]) return;
-        // Fixed listener 30 degrees off the aft centreline, not camera mounted.
-        const double r = air.listenerDistance_m, h = air.sourceHeight_m - air.listenerHeight_m;
-        const double centre = std::hypot(r, h);
-        const auto path = [&](double offset) {
-            return std::sqrt(centre * centre + offset * offset - r * offset);
-        };
-        const double a = path(y[0] / count[0]), b = path(y[1] / count[1]);
-        firstNear = a <= b;
-        nearGain = float(centre / std::min(a, b));
-        farGain = float(centre / std::max(a, b));
-        const double delay = std::abs(a - b) / (AtmosphericPropagation::speedOfSound(air.temperature_Kelvin) * dt);
-        fraction = float(delay - std::floor(delay));
-        history.resize(std::size_t(delay) + 2);
+        if (count) for (auto& x : centre) x /= count;
     }
-
-    float process(float total, float first) {
-        if (history.empty()) return total;
-        const float nearFlow = firstNear ? first : total - first;
-        const float farFlow = firstNear ? total - first : first;
-        if (!primed) {
-            std::fill(history.begin(), history.end(), farFlow);
-            primed = true;
-        }
-        history[write] = farFlow;
-        if (++write == history.size()) write = 0;
-        const auto next = write + 1 == history.size() ? 0 : write + 1;
-        return nearGain * nearFlow + farGain * std::lerp(history[next], history[write], fraction);
+    positions[spatial::propeller] = {hubX, 0, 0};
+    if (layout.starter) positions[spatial::starter] = layout.starter->flywheelCentre_m;
+    if (layout.supercharger) positions[spatial::blower] = layout.supercharger->impellerCentre_m[0];
+    for (const auto& d : layout.electricDevices) {
+        using enum ElectricDeviceRole;
+        if (d.role == fuelPump) positions[spatial::boost] = d.centre_m;
+        if (d.role == primingPump) positions[spatial::primer] = d.centre_m;
+        if (d.role == coolantPump) positions[spatial::auxiliary] = d.centre_m;
+        if (d.role == starterMotor && !layout.starter) positions[spatial::starter] = d.centre_m;
     }
-
-private:
-    std::vector<float> history;
-    std::size_t write = 0;
-    float nearGain = 1, farGain = 1, fraction = 0;
-    bool firstNear = true, primed = false;
-};
+    for (const auto& v : layout.vessels) {
+        if (v.role == VesselRole::fuelPump) positions[spatial::fuel] = v.centre_m;
+        if (v.role == VesselRole::oilPump) positions[spatial::oil] = v.centre_m;
+        if (v.role == VesselRole::coolantPump) positions[spatial::water] = v.centre_m;
+    }
+    return positions;
+}
 
 /*
     Turns the tailpipe flow recorded by the engine's work thread into sound on its own thread: playback
@@ -87,10 +69,13 @@ class ExhaustAudioPump {
 public:
     ~ExhaustAudioPump() { stop(); }
 
+    void setListener(spatial::Listener pose) {
+        const std::scoped_lock lock(mutex);
+        listener = pose;
+    }
+    void setBladeCount(unsigned count) { pendingBlades = count; }
+    void switchClick(bool paused) { audio.switchClick(); pausedClick = paused; }
     bool isPlaybackAvailable() const { return audio.isPlaybackAvailable(); }
-
-    // Thread-safe; takes effect smoothly while the pump is playing.
-    void setVolume(float amplitude) { audio.setVolume(amplitude); }
 
     // Thread-safe; the audio thread reopens the device with the new buffer before its next chunk.
     void setBufferLatency(double latency_s) { audio.setBufferLatency(latency_s); }
@@ -102,16 +87,14 @@ public:
     bool isPropwashSoundEnabled() const { return audio.isPropwashSoundEnabled(); }
 
     // Render the outlet flow while retaining internal pressure for the recorder.
-    void start(Engine& engine, double samplePeriod, EngineSceneModel model) {
+    void start(Engine& engine, double samplePeriod, std::array<std::size_t, 2> exhaustPipes, float hubX) {
         stop();
         audio.restartExhaust();
         if (const auto prop = engine.getPropellerParameters()) {
+            pendingBlades = 0;
             audio.configurePropeller(float(prop->diameter_m), prop->bladeCount);
         }
-        banks.reset();
-        if (model == EngineSceneModel::v12) {
-            banks.emplace(*engine.getEngineLayout(), samplePeriod, settings.atmosphere);
-        }
+        positions = soundPositions(*engine.getEngineLayout(), exhaustPipes, hubX);
         stopRequested = false;
         samplePeriod_s = samplePeriod;
         thread = std::thread([this, &engine] { run(engine); });
@@ -141,7 +124,7 @@ public:
 
 private:
     void run(Engine& engine) {
-        ExhaustRadiation radiation(samplePeriod_s);
+        ExhaustRadiation radiation(samplePeriod_s), other(samplePeriod_s);
         std::vector<float> samples, flow, firstBank;
         const auto pressureHistorySamples = std::size_t(pressureHistoryTime_s / samplePeriod_s);
         try {
@@ -149,7 +132,14 @@ private:
                 samples.clear();
                 flow.clear();
                 firstBank.clear();
-                if (engine.takeRecordedPressureSamples(samples, &flow, banks ? &firstBank : nullptr) == 0) {
+                spatial::Listener pose;
+                {
+                    const std::scoped_lock lock(mutex);
+                    pose = listener;
+                }
+                audio.placeSources(pose, positions);
+                if (engine.takeRecordedPressureSamples(samples, &flow, &firstBank) == 0) {
+                    if (pausedClick.exchange(false)) audio.playPausedClick();
                     std::this_thread::sleep_for(std::chrono::milliseconds(5));
                     continue;
                 }
@@ -161,7 +151,10 @@ private:
                     }
                 }
                 // The propeller sound follows the propeller's speed and the power it turns into slipstream.
+                audio.setPumpSpeeds(engine.pumpSoundSpeeds());
                 audio.setPropellerOperatingPoint(engine.getDriveshaftRPM(), engine.getDriveshaftLoadPower_W());
+                if (const auto blades = pendingBlades.exchange(0))
+                    audio.configurePropeller(engine.getPropellerParameters()->diameter_m, blades);
                 if (const auto starter = engine.getInertiaStarterStatus()) {
                     audio.setStarterOperatingPoint({.flywheelRPM = starter->flywheelSpeed_rpm,
                                                     .motorRunning = starter->phase == InertiaStarterPhase::winding,
@@ -179,11 +172,23 @@ private:
                 } else {
                     audio.setSuperchargerOperatingPoint({});
                 }
-                if (banks && firstBank.size() == flow.size()) {
-                    for (std::size_t i = 0; i < flow.size(); ++i) flow[i] = banks->process(flow[i], firstBank[i]);
+                if (firstBank.empty()) {
+                    for (float& value : flow) value = radiation.pressure_kPa(value);
+                } else {
+                    for (std::size_t i = 0; i < flow.size(); ++i) {
+                        const float first = firstBank[i];
+                        flow[i] = other.pressure_kPa(flow[i] - first);
+                        firstBank[i] = radiation.pressure_kPa(first);
+                    }
                 }
-                for (float& value : flow) value = radiation.pressure_kPa(value);
-                audio.synthesizeAudio(flow, samplePeriod_s, engine.getCranckshaftRPM());
+                const float rpm = engine.getCranckshaftRPM();
+                const auto magnetos = engine.getMagnetoCount();
+                bool ignition = magnetos == 0;
+                for (std::size_t i = 0; i < magnetos && !ignition; ++i)
+                    ignition = engine.getMagnetoEnabled(i);
+                audio.setCoasting(!ignition && std::abs(rpm) > 100);
+                if (firstBank.empty()) audio.synthesizeAudio(flow, samplePeriod_s, rpm);
+                else audio.synthesizeAudio(firstBank, samplePeriod_s, rpm, flow);
             }
         } catch (const std::exception& exception) {
             const std::scoped_lock lock(mutex);
@@ -194,8 +199,11 @@ private:
     // Common microphone reference for all engines: 10 Pa at 1 m drives unity before dynamics.
     const EngineAudioSynthesis::Settings settings{.gain_per_kPa = 100.f};
     EngineAudioSynthesis audio{settings};
-    std::optional<EjectorBankMix> banks;
+    spatial::Positions positions{};
+    spatial::Listener listener;
     std::thread thread;
+    std::atomic<unsigned> pendingBlades{0};
+    std::atomic<bool> pausedClick{false};
     std::atomic<bool> stopRequested{false};
     double samplePeriod_s = 1e-5;   // set before the thread starts
     mutable std::mutex mutex;

@@ -87,7 +87,36 @@ add_library(engine_character STATIC src/character/character_model.cpp src/charac
 target_include_directories(engine_character PUBLIC src)
 target_link_libraries(engine_character PRIVATE nlohmann_json::nlohmann_json)
 
+include(FetchContent)
+# Only consume the headers/sources, without adding the dependencies' examples or test targets.
+function(engine_dependency name repo version hash)
+    FetchContent_Declare(${name} URL https://codeload.github.com/${repo}/tar.gz/refs/tags/${version}
+        URL_HASH SHA256=${hash} DOWNLOAD_EXTRACT_TIMESTAMP TRUE SOURCE_SUBDIR engine_unused)
+    FetchContent_MakeAvailable(${name})
+    set(${name}_SOURCE_DIR "${${name}_SOURCE_DIR}" PARENT_SCOPE)
+endfunction()
+engine_dependency(pfr boostorg/pfr boost-1.88.0 56104541553DDDB94079F66376A38B965CB2D9FC3E3B15FC0EA0FBFDFC56A6E6)
+engine_dependency(magic_enum Neargye/magic_enum v0.9.7 B403D3DAD4EF542FDC3024FA37D3A6CEDB4AD33C72E31B6D9BAB89DCAF69EDF7)
+engine_dependency(pugixml zeux/pugixml v1.15 B39647064D9E28297A34278BFB897092BF33B7C487906DDFC094C9E8868BDDCB)
+if(NOT WIN32)
+    engine_dependency(pfd samhocevar/portable-file-dialogs 0.1.0 DB57F02A45B169613C41D1FB94EDAB5F03020CC5CDC5033F538C08B4982CD5D4)
+endif()
+add_library(engine_document STATIC src/editor/engine_xml.cpp src/editor/engine_document.cpp
+    src/editor/engine_dialog.cpp "${pugixml_SOURCE_DIR}/src/pugixml.cpp")
+target_include_directories(engine_document PUBLIC src PRIVATE "${pfr_SOURCE_DIR}/include"
+    "${magic_enum_SOURCE_DIR}/include" "${pugixml_SOURCE_DIR}/src" "${pfd_SOURCE_DIR}")
+if(MSVC)
+    target_compile_options(engine_document PRIVATE /bigobj)
+endif()
+if(WIN32)
+    target_link_libraries(engine_document PRIVATE comdlg32 ole32 shell32)
+endif()
+
 add_executable(CombustionEngineModel src/app/main.cpp)
+target_link_libraries(CombustionEngineModel PRIVATE engine_document)
+add_custom_command(TARGET CombustionEngineModel POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/engines"
+            "$<TARGET_FILE_DIR:CombustionEngineModel>/engines" VERBATIM)
 target_include_directories(CombustionEngineModel PRIVATE src)
 target_link_libraries(CombustionEngineModel PRIVATE engine_audio engine_gui)
 
@@ -119,6 +148,11 @@ if(ENGINE_VULKAN_VIEW)
         ENGINE_CHARACTER_MODEL="${ENGINE_CHARACTER_MODEL}" ENGINE_AVATAR_DIR="${ENGINE_AVATAR_DIR}"
         ENGINE_SHADER_DIR="${engine_shader_dir}")
     add_custom_command(TARGET CombustionEngineModel POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:CombustionEngineModel>/ambience"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/ambience/harbor.mp3"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/ambience/metalshop.mp3"
+            "$<TARGET_FILE_DIR:CombustionEngineModel>/ambience"
         COMMAND "${CMAKE_COMMAND}" -E make_directory
             "$<TARGET_FILE_DIR:CombustionEngineModel>/music/650"
             "$<TARGET_FILE_DIR:CombustionEngineModel>/music/950"
@@ -128,6 +162,9 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(engine_document_tests tests/engine_document_tests.cpp)
+    target_link_libraries(engine_document_tests PRIVATE engine_document engine_audio)
+    add_test(NAME engine_document COMMAND engine_document_tests "${CMAKE_CURRENT_SOURCE_DIR}/engines")
     add_executable(fuel_composition_tests tests/fuel_composition_tests.cpp)
     if(MSVC)
         target_compile_options(fuel_composition_tests PRIVATE /bigobj)

@@ -1,0 +1,139 @@
+#include "editor/engine_document.hpp"
+#include <boost/pfr/core_name.hpp>
+#include <magic_enum/magic_enum.hpp>
+#include <pugixml.hpp>
+#include <charconv>
+#include <fstream>
+#include <type_traits>
+
+namespace engine_document {
+namespace {
+    // One visitor for both directions: new component fields cannot silently
+    // disappear on save or get their C++ initializer on load.
+    template<class T> constexpr bool scalar = std::is_arithmetic_v<T> || std::is_enum_v<T>
+                                          || std::is_same_v<T, std::string>;
+
+    template<bool reading, class Value>
+    void field(pugi::xml_node parent, const char* name, Value& value) {
+        using T = std::remove_const_t<Value>;
+        const auto invalid = [&] { throw std::invalid_argument(std::string("Invalid engine XML: ") + name); };
+        if constexpr (scalar<T>) {
+            if constexpr (reading) {
+                const auto attribute = parent.attribute(name);
+                if (!attribute) invalid();
+                const std::string_view text = attribute.value();
+                if constexpr (std::is_same_v<T, std::string>) {
+                    if (text.size() > 256) invalid();
+                    value = text;
+                } else if constexpr (std::is_enum_v<T>) {
+                    const auto id = magic_enum::enum_cast<T>(text);
+                    if (!id) invalid();
+                    value = *id;
+                } else if constexpr (std::is_same_v<T, bool>) {
+                    if (text != "true" && text != "false") invalid();
+                    value = text == "true";
+                } else {
+                    const auto end = text.data() + text.size();
+                    const auto result = std::from_chars(text.data(), end, value);
+                    if (result.ec != std::errc{} || result.ptr != end || !std::isfinite(double(value))) invalid();
+                }
+            } else {
+                auto attribute = parent.append_attribute(name);
+                if constexpr (std::is_same_v<T, std::string>) attribute = value.c_str();
+                else if constexpr (std::is_enum_v<T>) attribute = std::string(magic_enum::enum_name(value)).c_str();
+                else if constexpr (std::is_same_v<T, bool>) attribute = value;
+                else {
+                    char buffer[64];
+                    const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value);
+                    if (result.ec != std::errc{}) invalid();
+                    attribute.set_value(buffer, std::size_t(result.ptr - buffer));
+                }
+            }
+        } else {
+            auto node = reading ? parent.child(name) : parent.append_child(name);
+            if (!node || (reading && node.next_sibling(name))) invalid();
+            if constexpr (requires(T v) { v.has_value(); }) {
+                if constexpr (reading) {
+                    if (node.attribute("absent")) {
+                        if (std::string_view(node.attribute("absent").value()) != "true" || node.first_child()) invalid();
+                        value.reset();
+                    } else field<true>(node, "value", value.emplace());
+                } else if (value) field<false>(node, "value", *value);
+                else node.append_attribute("absent") = true;
+            } else if constexpr (requires(T v) { v.begin(); v.end(); }) {
+                if constexpr (reading) {
+                    std::size_t i = 0;
+                    for (auto item : node.children()) {
+                        if (std::string_view(item.name()) != "item" || i >= 4096) invalid();
+                        if constexpr (requires { value.emplace_back(); }) value.emplace_back();
+                        if (i >= value.size()) invalid();
+                        field<true>(item, "value", value[i++]);
+                    }
+                    if (i != value.size()) invalid();
+                } else {
+                    for (auto& entry : value) field<false>(node.append_child("item"), "value", entry);
+                }
+            } else {
+                boost::pfr::for_each_field_with_name(value, [&](std::string_view key, auto& member) {
+                    // Valve layout is a projection of the fitted cams, not a second source of timings.
+                    if constexpr (std::is_same_v<T, EngineLayout<float>>) if (key == "valves") return;
+                    field<reading>(node, key.data(), member);
+                });
+            }
+        }
+    }
+}
+
+Document load(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    if (!input || input.tellg() > 8 * 1024 * 1024) throw std::runtime_error("Cannot read engine or file exceeds 8 MiB");
+    input.seekg(0);
+    pugi::xml_document xml;
+    const auto parsed = xml.load(input);
+    if (!parsed) throw std::invalid_argument(parsed.description());
+    const auto root = xml.document_element();
+    if (std::string_view(root.name()) != "engine" || std::string_view(root.attribute("version").value()) != "1"
+        || root.next_sibling()) throw std::invalid_argument("Expected engine XML version 1");
+    // Older drawings used the red arc as the governor stop, or explicitly stored
+    // the old V8 factory limit. Preserve custom limits, setpoints and warnings.
+    auto assembly = root.child("assembly");
+    auto ranges = assembly.child("ranges");
+    const std::string_view model = assembly.attribute("model").value();
+    const auto legacyStops = assembly.child("propeller").child("pitchControl").attribute("fineStop_rad");
+    auto limit = ranges.attribute("governorMaximum_rpm");
+    if (ranges && (!limit || (model == "v8" && legacyStops && limit.as_float() == 2000))) {
+        if (!limit) limit = ranges.append_attribute("governorMaximum_rpm");
+        const bool aircraft = model == "v8" || model == "v12";
+        limit = aircraft ? 5000.f : ranges.attribute("tachometerRedFrom_rpm").as_float();
+        auto maximum = ranges.attribute("tachometerMaximum_rpm");
+        if (aircraft && maximum.as_float() > 0 && maximum.as_float() < 5000) maximum = 5500;
+    }
+    Document result{};
+    field<true>(root, "assembly", result);
+    return result;
+}
+
+void save(const Document& document, const std::filesystem::path& path) {
+    pugi::xml_document xml;
+    auto root = xml.append_child("engine");
+    root.append_attribute("version") = 1;
+    field<false>(root, "assembly", document);
+    // Finish writing beside the destination before replacing a previous design.
+    auto temporary = path;
+    temporary += ".writing";
+    std::ofstream output(temporary, std::ios::binary | std::ios::noreplace);
+    if (!output) throw std::runtime_error("Cannot create temporary engine file");
+    try {
+        output.exceptions(std::ios::badbit | std::ios::failbit);
+        xml.save(output, "  ");
+        output.close();
+        std::filesystem::rename(temporary, path);
+    } catch (...) {
+        output.exceptions(std::ios::goodbit);
+        output.close();
+        std::error_code ignored;
+        std::filesystem::remove(temporary, ignored);
+        throw;
+    }
+}
+}

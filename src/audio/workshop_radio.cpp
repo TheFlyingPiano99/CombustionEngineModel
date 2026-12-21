@@ -52,12 +52,43 @@ namespace workshop_radio {
             const auto* pcm = static_cast<const std::int16_t*>(wave.data);
             return {pcm, pcm + wave.frameCount};
         }
+
+        // Overlap the last second with the first. Different loop lengths keep
+        // the waterfront and workshop from repeating together.
+        class Ambience {
+            std::vector<std::int16_t> pcm;
+            std::size_t cursor = 0, overlap = 0;
+            float gain = 0;
+            spatial::Voice voice{Receiver::sampleRate};
+        public:
+            Ambience(const std::filesystem::path& path, float rms) : pcm(decode(path)) {
+                if (pcm.size() < 2 * Receiver::sampleRate) { pcm.clear(); return; }
+                overlap = Receiver::sampleRate;
+                double energy = 0;
+                for (double sample : pcm) energy += sample * sample;
+                gain = rms / float(std::max(1., std::sqrt(energy / pcm.size())));
+            }
+            void place(const spatial::Listener& l, spatial::Point p) { voice.place(l, p); }
+            spatial::Stereo process(float level) {
+                if (pcm.empty()) return {};
+                float sample = pcm[cursor];
+                const auto join = pcm.size() - overlap;
+                if (cursor >= join) {
+                    const auto i = cursor - join;
+                    sample = std::lerp(sample, float(pcm[i]), float(i) / overlap);
+                }
+                if (++cursor == pcm.size()) cursor = overlap;
+                return voice.process(level * gain * sample);
+            }
+        };
     }
 
     struct Player::Impl {
         struct Controls {
             bool on = false, audible = false;
             float frequency = 950, supply = 0, volume = 1;
+            spatial::Listener listener;
+            float ambience = 0;
         };
 
         explicit Impl(std::filesystem::path path) : directory(std::move(path)), worker([this](std::stop_token stop) {
@@ -83,7 +114,26 @@ namespace workshop_radio {
             std::vector<std::int16_t> track;
             std::size_t cursor = 0;
             bool wasOn = false, playing = false;
-            std::array<std::int16_t, Receiver::sampleRate / 100> block{};
+            const auto ambient = directory.parent_path() / "ambience";
+            Ambience harbor(ambient / "harbor.mp3", .058f), shop(ambient / "metalshop.mp3", .032f);
+            float ambientGain = 0, targetGain = 0;
+            spatial::Voice speaker(Receiver::sampleRate);
+            spatial::Room room(Receiver::sampleRate);
+            std::array<float, Receiver::sampleRate / 100> block{};
+            std::array<std::int16_t, 2 * block.size()> stereo{};
+            const auto playBlock = [&] {
+                std::size_t index = 0;
+                for (float value : block) {
+                    ambientGain += .001f * (targetGain - ambientGain);
+                    auto mix = speaker.process(value);
+                    mix += harbor.process(ambientGain);
+                    mix += shop.process(ambientGain);
+                    const auto ears = room.process(mix);
+                    for (float ear : {ears.left, ears.right})
+                        stereo[index++] = static_cast<std::int16_t>(32767 * std::clamp(ear, -1.f, 1.f));
+                }
+                output->write(stereo.data(), block.size());
+            };
             while (!stop.stop_requested()) {
                 Controls current;
                 {
@@ -105,10 +155,14 @@ namespace workshop_radio {
                     wasOn = true;
                     report({});
                 }
-                if (!current.audible || !current.on) {
+                speaker.place(current.listener, current.listener.radio);
+                harbor.place(current.listener, current.listener.quay);
+                shop.place(current.listener, current.listener.bench);
+                targetGain = current.audible ? current.ambience : 0;
+                if (!current.audible) {
                     if (playing) {
-                        for (auto& sample : block) sample = static_cast<std::int16_t>(32767 * receiver.process(0, 0, 0));
-                        if (output) output->write(block.data(), block.size());
+                        for (auto& sample : block) sample = current.volume * receiver.process(0, 0, 0);
+                        if (output) playBlock();
                         output.reset();
                         receiver = {};
                         playing = false;
@@ -121,6 +175,11 @@ namespace workshop_radio {
                     if (!output->isOpen()) throw std::runtime_error("no audio output device is available");
                 }
                 playing = true;
+                if (!current.on) {
+                    for (auto& sample : block) sample = current.volume * receiver.process(0, 0, 0);
+                    playBlock();
+                    continue;
+                }
                 const auto signal = reception(current.frequency);
                 const auto tuned = signal.strength > 0 ? std::optional{signal.station} : std::nullopt;
                 if (tuned != station) {
@@ -146,10 +205,10 @@ namespace workshop_radio {
                 for (auto& sample : block) {
                     const bool hasMusic = cursor < track.size();
                     const float music = hasMusic ? track[cursor++] / 32768.0f : 0.0f;
-                    sample = static_cast<std::int16_t>(32767 * current.volume * receiver.process(
-                        music, hasMusic ? signal.strength : 0.0f, current.supply));
+                    sample = current.volume * receiver.process(
+                        music, hasMusic ? signal.strength : 0.0f, current.supply);
                 }
-                output->write(block.data(), block.size());
+                playBlock();
             }
         }
 
@@ -166,9 +225,10 @@ namespace workshop_radio {
         if (error) impl->report("Radio music folder: " + error.message());
     }
     Player::~Player() = default;
-    void Player::update(bool on, bool audible, float frequency_kHz, float supply, float volume) {
+    void Player::update(bool on, bool audible, float frequency_kHz, float supply, float volume,
+                        spatial::Listener listener, float ambience) {
         const std::scoped_lock lock(impl->mutex);
-        impl->controls = {on, audible, frequency_kHz, supply, volume};
+        impl->controls = {on, audible, frequency_kHz, supply, volume, listener, ambience};
     }
     std::string Player::message() const {
         const std::scoped_lock lock(impl->mutex);

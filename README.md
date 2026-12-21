@@ -12,16 +12,16 @@ An interactive engine test stand with a vintage instrument panel, a Vulkan cutaw
 
 ## Running the stand
 
-The fullscreen Vulkan build starts at the main menu. Choose **Enter Workshop** to start the simulation and take your place at the engine console. In the workshop, **Esc** pauses and opens the menu; choose **Resume Workshop** or press **Enter** to return. An engine already paused with **Space** stays paused. Use **Exit** in the menu to quit. **Hide GUI** hides the station surfaces and camera shortcuts. Use **Show GUI** to restore them.
+The fullscreen Vulkan build starts at the main menu. Choose **Enter Workshop** to start the simulation facing the engine. Resuming preserves the selected camera. In the workshop, **Esc** pauses and opens the menu; choose **Resume Workshop** or press **Enter** to return. An engine already paused with **Space** stays paused. Use **Exit** in the menu to quit. **Hide GUI** hides the toolbar, floating windows and hints. The physical console, drafting desk and radio stay visible and interactive. Use **F** to switch stations or **Show GUI** to restore the overlays.
 
-The V8 starts cold, with ignition and electrics off and the throttle slightly open. Use the console's nameplate arrows or **E / Shift+E** to change engines, or launch with `--engine v8`, `--engine v12`, or `--engine two-stroke`.
+The V8 starts cold, with ignition and electrics off and the throttle slightly open. Only the **Desk** lets you cycle through designs: use its nameplate arrows or **E / Shift+E**. The console nameplate just identifies the engine. You can also launch with `--engine v8`, `--engine v12`, or `--engine two-stroke`.
 
 1. On the console, open **ELECTRIC** to replace the instrument face with the electrical switchboard. Connect the battery or ground power and enable the starter and instruments. Select **RETURN** to bring the instruments back.
 2. Turn on the magnetos (**M**). Hold **S** to wind the starter flywheel, then hold **D** to engage it and crank.
 3. Adjust **THROTTLE** and **MIXTURE** as the engine catches. On liquid-cooled engines, use **COOLANT** to send flow through the radiators as the engine warms. Watch the oil pressure, cylinder-head temperature, and coolant flow.
 4. Open **PLOTS** for a scrolling strip-chart recorder. The pens trace 30 seconds of simulated time, except for the fast exhaust strip showing the last 50 ms of pipe pressure. Pausing stops the paper and resetting clears the traces. Select **RETURN** to restore the instruments. Use **Space** to pause, and **R** to reset. **OVERSPEED** warns without cutting ignition.
 
-The dashboard shows crankshaft and propeller RPM, manifold pressure, propeller power, fuel flow, air/fuel ratio, temperatures, and fuel reserve. Switching **INSTRUMENTS** off zeroes only the powered gauges; the tachometer and pressure and temperature gauges remain available. The pitch and gear controls change the propeller load, not just how fast it appears to turn.
+The dashboard shows crankshaft RPM, manifold pressure, propeller power, fuel flow, air/fuel ratio, temperatures, and fuel reserve. Switching **INSTRUMENTS** off zeroes only the powered gauges; the tachometer and pressure and temperature gauges remain available. The tachometer has one crankshaft needle and a fixed crank-to-propeller ratio inscription. There is no cockpit gear selector or propeller clutch switch.
 
 Use **Engine**, **Console**, **Desk**, and **Radio** to move between camera positions. From the engine view, you can also click the console, drafting bench, or radio in the scene. **F** cycles through camera positions, including the engineer and flow obstacle when present. Drag the engineer, flow obstacle or smoke rake anywhere in the same 16 m by 12 m area, including ahead of the propeller and behind the engine. Their centres can move 8 m fore or aft and 6 m to either side. Beyond the detailed airflow grid, they use the coarser hangar simulation. The rake keeps the same dimensions and position above the floor across engine changes. Drag empty space to orbit, scroll to zoom, and press **X** for a cutaway. **L** toggles smoke lines, **O** toggles the flow obstacle, and **J** toggles the avatar's cloth skirt when available.
 
@@ -31,15 +31,21 @@ The workshop radio starts off. Click the left knob to switch it on, then drag or
 
 The wall feed supplies a 36 V secondary (20 V for low-voltage engines), full-wave bridge and linear regulator on top of the cart. The simulated supply is fixed at 230 V and 230 Hz. The model averages each cycle with continuous choke current, two conducting diodes, 95% transformer efficiency and 1 V regulator headroom. It retains the cart and cable resistances and blocks reverse current from the engine. AC bands reverse in slow motion. Individual ripple cycles, thermal limits and breaker trips are omitted.
 
-The build creates the three station folders but does not download recordings. Use files you have permission to use; the recording and the composition can have separate rights. **Camera**, **Smoke**, **Avatar**, **Obstacle** and **Audio** open floating windows from the top strip at any station. **Audio** controls engine volume, mute, tip vortex and propwash sounds, playback buffer and sample rate. The radio has its own volume knob. In X-ray mode, the electrical group shows animated current along the engine ground-power cable, the ceiling lamp feed, and the radio cable. The radio cable runs behind the benches and around the rear of the stand. Both the radio and lamp have paired wires. In X-ray, bands travel in opposite directions on the supply and return wires and stop when the load is switched off.
+The build creates the three station folders but does not download recordings. Use files you have permission to use; the recording and the composition can have separate rights. **Camera**, **Smoke**, **Avatar**, **Obstacle** and **Audio** open floating windows from the top strip at any station. **Audio → Master** and **Mute** control all sound, including the radio, engine, pumps, switches and room reflections. **Ambience** adjusts the harbor and workshop recordings together. The radio knob sets the receiver level independently before the master. Audio also controls tip vortex and propwash sounds, playback buffer and sample rate. In X-ray mode, the electrical group shows animated current along the engine ground-power cable, the ceiling lamp feed, and the radio cable. The radio cable runs behind the benches and around the rear of the stand. Both the radio and lamp have paired wires. In X-ray, bands travel in opposite directions on the supply and return wires and stop when the load is switched off.
 
-With the GUI visible, **Desk** always shows the engine blueprint and component inspector. Opening the desk leaves X-ray unchanged. The drawing extends across the desk behind the grey inspector. Pan to bring covered components into view. Left-drag a card to move it, or right-click it and type a new label. **Enter** saves the label; click away to cancel, or save a blank label to restore the original. Positions and labels are kept separately for each engine until you close the app; they do not change the simulated hardware. Scroll or middle-drag to pan; use **Shift + scroll** to move sideways. In **Engine**, press **X** to enable X-ray, then click a component to select it in the desk inspector. The subsystem buttons filter both views and rearrange the cards you haven't moved.
+### Drafting desk and engine files
+
+**Desk** always shows the engine blueprint and component inspector. Opening the desk leaves X-ray unchanged. The drawing extends across the desk behind the grey inspector. Pan to bring covered components into view. Left-drag a card to move it, or double-left-click it and type a new label. **Enter** saves the label; click away to cancel, or save a blank label to restore the original. Positions and labels are part of the drawing; they do not change the simulated hardware. Scroll or right-drag to pan; use **Shift + scroll** to move sideways. In **Engine**, press **X** to enable X-ray, then click a component to select it in the desk inspector. The subsystem buttons filter both views and rearrange the cards you haven't moved.
+
+**Save Engine** writes the complete design to an XML file. **Load Engine** opens a file picker and builds a new engine before replacing the one on the stand. A cancelled dialog or invalid file leaves the current engine alone. The file is a cold-start configuration, not a recording of a running engine: it keeps the hardware, wiring, plumbing, drawing edits, propeller, gear ratio and control settings, not live RPM, temperatures or switch states. The loaded design becomes the new reset point.
+
+**Propeller** opens a separate drawing with a front elevation, spinner profile and blade section at 75% radius. Set 2–8 blades, select standard, paddle, tapered or wooden blades, adjust the geometric pitch, choose a fixed or variable hub and select an ogive, rounded or pointed spinner. Set the fixed **Reduction / Crank : Prop** ratio here, not on the console. The V8 and 50 cc engine start at 1:1, the V12 at 2.381:1. For variable hubs, **Governor Max** sets the crankshaft RPM ceiling in 100 RPM steps (Shift-click for 10). Lowering it below the current target also lowers that target. **Apply & Return** updates the governor, blades, airflow obstacles, gearing and sound without restarting the engine or losing its operating state. **Cancel / Back** discards the draft.
 
 Press **Delete** with a component selected in the editor to remove it from the running simulation and the blueprint. Removing an electrical device also removes its attached wires. Radiators, oil coolers, header tanks, and oil or coolant pipes can be removed if the remaining plumbing still works; removing a vessel also takes out the pipes attached directly to it. Factory-owned parts such as cylinders, valves, and gas pipes cannot be deleted. A refused removal leaves the part selected and reports why. Successful removals are kept when you reset or rebuild the current design.
 
-**Reset Design** also clears the current engine's custom labels and positions. The oil gallery appears as faint passages in X-ray, joining the oil lines to their modeled drains and, on wet-sump engines, to the sump. Its position, span, and bore follow the connected pipe ends and sump geometry when the layout changes. It has no separate 3D selection target, but you can move and rename its schematic card.
+**Reset Design** restores the original or loaded labels and positions. The oil gallery appears as faint passages in X-ray, joining the oil lines to their modeled drains and, on wet-sump engines, to the sump. Its position, span, and bore follow the connected pipe ends and sump geometry when the layout changes. It has no separate 3D selection target, but you can move and rename its schematic card.
 
-The editor toolbox adds simulated hardware. **Add 60 W Load** places a resistive accessory; use **Connect Wire** and choose pin A or B on each electrical card. **Add Oil Cooler** and **Add Radiator** ask for two pipe cards and add the exchanger and both connecting pipes together, so an incomplete branch never reaches the running simulation. A wire or pipe has no fixed flow direction; its inspector lists the connected endpoints. **Reset Design** removes toolbox additions.
+The editor toolbox adds simulated hardware. **Add 60 W Load** places a resistive accessory; use **Connect Wire** and choose pin A or B on each electrical card. **Add Oil Cooler** and **Add Radiator** ask for two pipe cards and add the exchanger and both connecting pipes together, so an incomplete branch never reaches the running simulation. A wire or pipe has no fixed flow direction; its inspector lists the connected endpoints. **Reset Design** removes additions made since loading.
 
 Every schematic card has a pictogram for its component type, including circuit junctions. Shared hardware such as pumps, generators, valves, and switches uses the same pictograms and 3D models across engines, with each engine retaining its own dimensions and operating parameters. Bands follow gas, fuel, oil, coolant, and electrical current along right-angle connectors; stationary bands indicate no net movement. Unmarked links show mechanical or shared-volume connections.
 
@@ -47,15 +53,25 @@ Every schematic card has a pictogram for its component type, including circuit j
 
 [![V12 in the Vulkan workshop, showing the rocker covers, six near-bank exhaust stubs and inspection doors](docs/screenshots/v12-workshop.png)](docs/screenshots/v12-workshop.png)
 
-The V12 above is a capture from the workshop renderer. Both static and spinning parts use interpolated normals, with hard edges on machined faces. The final pass uses scene depth to draw outlines and shade recesses before blending motion blur.
+The V12 above is a capture from the workshop renderer. Slowly turning blades block smoke behind them without hiding smoke in front. The renderer switches to motion blur as the blades sweep across the camera exposure. The spinner and backplate block smoke at every speed. Both static and spinning parts use interpolated normals, with hard edges on machined faces. The final pass uses scene depth to draw outlines and shade recesses before blending motion blur.
 
-The four panel images below are offscreen captures from the same V8 run. The recorder shows a throttle increase followed by a reduction. Select an image for the full-size view.
+The console, recorder and switchboard are offscreen captures from one V8 run. Both desk pages show the V12 assembled from XML. The recorder shows a throttle increase followed by a reduction. Select an image for the full-size view.
 
 | Engine console | Strip-chart recorder |
 | :---: | :---: |
 | [![V8 instruments at 1,883 rpm and 126.5 kW](docs/screenshots/instruments.png)](docs/screenshots/instruments.png) | [![Moving pens recording the speed, manifold pressure, output, temperatures, exhaust pulses and block motion](docs/screenshots/recorder.png)](docs/screenshots/recorder.png) |
 | **Electrical switchboard** | **Drafting desk** |
-| [![Live bus readings, grid wattmeter and converter controls](docs/screenshots/electrical.png)](docs/screenshots/electrical.png) | [![A section of the V8 schematic with exhaust valves and pipe connections](docs/screenshots/desk.png)](docs/screenshots/desk.png) |
+| [![Live bus readings, grid wattmeter and converter controls](docs/screenshots/electrical.png)](docs/screenshots/electrical.png) | [![V12 schematic with component inspector and file controls](docs/screenshots/desk.png)](docs/screenshots/desk.png) |
+
+[![V12 propeller design page with the front elevation, spinner profile and 75% blade section](docs/screenshots/propeller.png)](docs/screenshots/propeller.png)
+
+[![Flat painted canal ripples and the opposite wharf, viewed from the slipway in a Vulkan test frame](docs/screenshots/canal.png)](docs/screenshots/canal.png)
+
+## XML format
+
+The [V8](engines/v8.xml), [V12](engines/v12.xml) and [50 cc two-stroke](engines/two-stroke.xml) use the same loader as your own files. Each version-1 `<engine>` has a self-contained `<assembly>`. The model name selects the workshop stand, not an engine constructor. Gas volumes include their starting charge and wall properties. Passages, cams and instrument connections use zero-based indices. The layout lists cylinder positions, shafts, shell primitives and finishes, pipe routes, devices and wires. Component roles select shared symbols and 3D geometry. The drawing holds card positions and label overrides.
+
+Scalar fields are attributes, lists use ordered `<item>` elements, and missing optional hardware is explicitly marked `absent="true"`. Units are indicated in field names. The [document model](src/editor/engine_document.hpp) and [assembly code](src/editor/engine_document.cpp) define the required fields and their interpretation.
 
 ## System overview
 
@@ -64,7 +80,10 @@ The controls and the drafting desk act on the same engine. The gauges, recorder,
 ```mermaid
 flowchart TB
     Controls[Console controls] --> Engine
-    Desk[Drafting desk and X-ray selection] --> Layout[Engine layout]
+    XML[Stock or saved XML] --> Assembly[Engine assembly]
+    Assembly --> Layout[Engine layout]
+    Desk[Drafting desk and X-ray selection] --> Layout
+    Desk -->|Save| XML
     Layout --> Engine
     subgraph Model[Simulation]
         Engine[Engine assembly and clock] --> Gas[Fuel, ignition and gas exchange]
@@ -150,7 +169,16 @@ The lamp draws from the cart, so it can dim when the connected engine winds the 
 
 Cylinder pressure drives the crank through the connecting rods. Piston mass matters in both directions: the gas accelerates the pistons, and the crank must move and reverse them. The crank and propeller exchange torque through the clutch and gearing. Their changing reaction torque and the reciprocating forces rock the block on damped mounts. The block's mass and moments of inertia reflect its layout.
 
-The V12 uses a four-blade propeller with a 0.42 propeller-to-crank speed ratio. On the console, **GOV** sets crankshaft RPM: use the arrows, wheel or `[` (finer, higher RPM) and `]` (coarser, lower RPM). The hub changes blade angle between approximately 30° and 65° at 75% radius. The default 2,850 RPM corresponds to about 1,197 propeller RPM. This is a load governor, **not** a rev limiter. If the engine cannot supply enough power even at fine pitch, RPM falls below the setting. With the clutch open or at the coarse stop it can overspeed. The V8 retains direct pitch control.
+On a variable-pitch hub, toggle **GOV** on the console. With the governor on, the round **RPM −/+** buttons adjust target crankshaft RPM. Click for 10 RPM, Shift-click for 1 RPM, or hold to adjust continuously. With it off, **PITCH −/+** or `[` and `]` change the blade angle. Only the active pair works. Switching to manual starts from the current blade angle. The stored RPM stays visible, dimmed, ready for re-engagement. Save Engine retains the governor ceiling, mode, target RPM and manual pitch; Reset Design restores the settings from the loaded drawing. Fixed-pitch hubs have neither control.
+
+Every propeller uses **0°–65° at 75% radius**. The desk sets the design angle in 0.5° steps and shows the corresponding geometric pitch in millimetres. A fixed hub stays at the design angle. With a variable hub, manual control and the governor use the same stops, regardless of the initial twist. At 0° the reference section is flat, but other sections can still have twist, so the propeller can still produce thrust and drag.
+
+| Engine | Initial mode and target | Default governor range (crankshaft) | Red arc / overspeed lamp |
+| --- | --- | --- | --- |
+| V8 | Manual, 1,700 RPM stored | 900–5,000 RPM | 2,000 / 2,300 RPM |
+| V12 | Governed, 2,850 RPM | 1,700–5,000 RPM | 3,000 / 3,050 RPM |
+
+The upper stop is a selectable target, not a higher engine rating. At 5,000 crankshaft RPM the stock V8 drives the propeller directly at 5,000 RPM, while the V12 reduction targets 2,100 propeller RPM. The governor changes load, not ignition: the engine can fall below target at the fine stop or overspeed at the coarse stop.
 
 The [Merlin 61 operating limits](https://airpages.ru/eng/mt/merlin01.shtml) give 2,850 RPM for climb and 3,000 RPM for short periods. The [Spitfire IX trials](https://wwiiaircraftperformance.com/org/spitcom/mk9/spitFMkIX_BS428.html) describe the four-blade installation and pitch range. The blade planform, hub response and simulated boost are approximations, not a reconstruction of that installation.
 
@@ -158,13 +186,17 @@ The [Merlin 61 operating limits](https://airpages.ru/eng/mt/merlin01.shtml) give
 
 The recorder shows pressure **inside** the exhaust. Sound depends on changes in signed mass flow out of the tailpipes. Steady flow produces no exhaust pulses. All engines share the same gain and limiter. The propeller sound uses the fitted diameter and blade count, shaft speed and load. The supercharger’s blade tone follows impeller speed, but fades faster at low RPM. Air rush follows the work done on the charge.
 
-**Microphone position.** A fixed mono listener sits 2.5 m horizontally from the source at a height of 1.7 m. The reference source is 2.5 m high, giving a centre path of about 2.62 m. Moving the camera does not move the listener. The exhaust calculation uses a one-metre pressure reference; playback is not calibrated in SPL.
+**Listening position.** Use stereo headphones for binaural surround. The listener follows the camera, including its direction and elevation. The two-stroke has one exhaust source. The V8 collectors and V12 banks radiate separately at their outlet centres. Each V12 bank shares one flow signal across six ejectors. The propeller, starter, blower, six pumps, switches and radio are placed independently. The simulation uses a one-metre pressure reference, not calibrated sound pressure levels.
 
-The two-stroke has one outlet. The V8 sums its two collectors as one compact source. The V12 has twelve visible ejector stubs but the gas model still groups them into two banks. Each bank fires three times per crank revolution. Summing both at identical distances cancels much of that lower note. For the V12, the listener is 30° off the aft centreline. The audio thread uses each bank’s mean lateral outlet position to apply relative travel time and distance loss before combining the flows. No synthetic firing jitter is added.
+Each source has a distance-dependent delay, attenuation and treble loss. The mixer interpolates measured ear responses and crossfades direction and travel-time changes. A sparse stereo room impulse and damped late reflections add a little hangar ambience. The ear measurements are from Bill Gardner and Keith Martin, [HRTF Measurements of a KEMAR Dummy-Head Microphone](https://sound.media.mit.edu/resources/KEMAR.html), copyright 1994 MIT Media Laboratory. The [import script](src/audio/import_kemar.py) reproduces the bundled table from the compact archive.
+
+**Waterfront.** The canal is a flat surface with moving bands of painted colour. Water, rigging and dock sounds come from the quay; quieter industrial machinery comes from the workbench. The [two CC0 recordings](assets/ambience/README.md) loop independently of the radio. **Audio → Ambience** adjusts both recordings together before the master volume.
 
 **Signal path.** The gas solver limits passive flow near equal pressure to prevent a false reversal on the next step. The audio thread averages adjacent flow samples, smooths them and differentiates the result to estimate radiated pressure. A 40 Hz high-pass removes drift. A windowed-sinc filter converts the exhaust to 48 kHz, keeping its history between chunks. The default 25 kHz simulation rate requires *upsampling*; settings above 48 kHz require *downsampling*. The displayed rate is the simulation rate, not the sound card rate.
 
-The propeller, starter and blower are generated at the output rate. The mono mix passes through air absorption, ground reflection, echoes and a diffuse tail, then a compressor, peak limiter and volume ramp. A small timing correction tracks the playback queue during conversion instead of resampling the finished mix. Sustained CPU overload can lower the simulation rate. The workshop radio plays independently.
+Switches make a short spring-and-contact click. The fuel boost, oil priming and auxiliary coolant motors each have a separate hum that follows actual motor speed, including spin-up and coast-down. Shaft-driven pump tones follow crank speed. These effects use the engine volume and mute controls.
+
+The propeller, starter and blower are generated at the output rate. The compressor and look-ahead limiter share their gain across both ears to preserve direction. Normal release times are 2.2 s and 0.4 s respectively. With all magnetos off above 100 RPM, compression cannot release and amplify the windmilling engine. A small timing correction tracks the playback queue during conversion rather than resampling the finished mix. Sustained CPU overload can lower the simulation rate.
 
 ## Aerodynamic simulation
 
@@ -240,7 +272,7 @@ CMake uses [src/](src/) as the include root. Include project headers by subsyste
 
 ## Build and test
 
-Use a C++23 compiler and CMake 3.20 or newer. The 3D view requires the Vulkan SDK (`glslc`) and a Vulkan-capable driver. CMake uses installed raylib 5.5 or downloads it. If that raylib package does not provide GLFW, install a GLFW 3.3+ CMake package. On Linux, raylib needs the X11 and OpenGL development packages; install ALSA development headers for audio.
+Use a C++23 compiler and CMake 3.20 or newer. The 3D view requires the Vulkan SDK (`glslc`) and a Vulkan-capable driver. CMake uses installed raylib 5.5 or downloads it. It also fetches pinned versions of pugixml, Boost.PFR and magic_enum. Windows uses native file dialogs; other platforms use portable-file-dialogs. On Linux, install Zenity or KDialog for the file picker. Keep the copied `engines` directory beside the executable when moving the build. If that raylib package does not provide GLFW, install a GLFW 3.3+ CMake package. On Linux, raylib needs the X11 and OpenGL development packages; install ALSA development headers for audio.
 
 ```text
 cmake -S . -B build

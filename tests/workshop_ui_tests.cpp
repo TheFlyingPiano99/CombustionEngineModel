@@ -2,6 +2,8 @@
 #include "workshop/workshop_layout.hpp"
 #include "audio/workshop_radio.hpp"
 #include "ui/gui.hpp"
+#include "layout/propeller_geometry.hpp"
+#include "workshop/view_settings.hpp"
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
@@ -252,6 +254,18 @@ namespace {
         require(record() == initial, "Reset must discard the previous ink history");
     }
 
+    void slowBladesOccludeSmoke() {
+        view_settings::Camera shutter;
+        const float width = bladeSection(BladeType::standard, .75f).chordFraction / .75f;
+        require(shutter.resolvesBlade(0, width) && shutter.resolvesBlade(10, width) && shutter.resolvesBlade(-10, width),
+                "Stationary and slowly turning blades must write scene depth in either direction");
+        require(!shutter.resolvesBlade(150, width), "Fast blades must retain motion blur");
+        shutter.exposure_s = 0;
+        require(!shutter.resolvesBlade(150, width), "Rolling shutter alone can still bend fast blades");
+        shutter.readout_s = 0;
+        require(shutter.resolvesBlade(150, width), "An instantaneous shutter must always draw solid blades");
+    }
+
     void audioMenuOwnsPlaybackControls() {
         using namespace workshop_ui;
         Canvas canvas;
@@ -275,10 +289,13 @@ namespace {
             return input;
         };
         const auto volume = click(0, 971).volumePosition;
-        require(volume && std::abs(*volume - .5f) < .02f, "Audio slider must set engine volume");
-        require(click(1, 960).toggleMute && click(2, 960).toggleTipVortexSound && click(3, 960).togglePropwashSound,
+        require(volume && std::abs(*volume - .5f) < .02f, "Audio slider must set master volume");
+        const auto ambient = click(1, 971);
+        require(ambient.ambiencePosition && std::abs(*ambient.ambiencePosition - .5f) < .02f && !ambient.volumePosition,
+                "Ambience must adjust the workshop and harbor without changing master volume");
+        require(click(2, 960).toggleMute && click(3, 960).toggleTipVortexSound && click(4, 960).togglePropwashSound,
                 "The Audio window must own the mute and propeller switches");
-        require(click(4, 930).audioBufferChange == -1 && click(5, 1090).audioSampleRateChange == 1,
+        require(click(5, 930).audioBufferChange == -1 && click(6, 1090).audioSampleRateChange == 1,
                 "Audio steppers must route buffer and sample-rate changes");
         gui.drawWorkshopMenus(data);
         gui.toggleWorkshopMenu(GUI::WorkshopMenu::camera);
@@ -304,6 +321,121 @@ namespace {
         pointer.mouse = {1140, 720};
         require(gui.readInput(0, false, true, true).schematicSelection.has_value(),
                 "The exposed right side must accept drawing clicks");
+    }
+
+    void governorInterlocks() {
+        using namespace workshop_ui;
+        Canvas canvas;
+        canvas.start(width, height);
+        Input pointer;
+        pointer.buttons[MOUSE_BUTTON_LEFT] = pointer.clicked[MOUSE_BUTTON_LEFT] = true;
+        Frame frame(canvas, pointer);
+        GUI gui;
+        EngineDashboardData data;
+        const auto press = [&](float x) {
+            gui.update(data, 0);
+            pointer.mouse = {x, 578};
+            return gui.readInput(0, false, false, false, true);
+        };
+        require(!press(58).toggleGovernor, "Fixed hubs have no governor");
+        data.propellerPitch.emplace();
+        data.propellerPitch->governorRPM = 2850;
+        require(press(58).toggleGovernor && press(262).pitchChange_deg < 0 && press(361).pitchChange_deg > 0
+                && press(220).governorRPMChange == 0, "Only manual pitch buttons should operate");
+        data.propellerPitch->governorEnabled = true;
+        require(press(58).toggleGovernor && press(121).governorRPMChange == -10 && press(220).governorRPMChange == 10
+                && press(262).pitchChange_deg == 0 && press(361).pitchChange_deg == 0,
+                "The governor must interlock the pitch buttons");
+    }
+
+    void deskControlsAndDrawing() {
+        using namespace workshop_ui;
+        GUI gui;
+        gui.restoreDrawing("Test", {});  // performed outside a UI Frame on load
+        Canvas canvas;
+        Input pointer;
+        canvas.start(width, height);
+        Frame frame(canvas, pointer);
+        EngineSceneState<float> scene;
+        auto layout = std::make_shared<EngineLayout<float>>();
+        layout->shafts.push_back({ShaftRole::crankshaft});
+        layout->shafts.push_back({ShaftRole::propeller});
+        scene.layout = layout;
+        EngineDashboardData data;
+        data.engineName = "Test";
+        data.viewSettings.emplace();
+        data.editor.emplace();
+        data.propellerDesign = PropellerParameters<float>{.diameter_m = 2.1f};
+        data.schematicScene = &scene;
+        const auto graph = engine_schematic::makeGraph(scene);
+        gui.restoreDrawing("Test", {{graph.nodes.at(0), engine_schematic::Point{30, 50}, {}},
+                                    {graph.nodes.at(1), engine_schematic::Point{1600, 50}, {}}});
+        gui.update(data, 0);
+        gui.draw(data, true);
+        const auto read = [&] { return gui.readInput(0, false, true, true, false); };
+        const auto click = [&](float x, float y, int button = MOUSE_BUTTON_LEFT) {
+            pointer.mouse = {x, y};
+            pointer.buttons[button] = pointer.clicked[button] = true;
+            const auto action = read();
+            pointer.buttons[button] = pointer.clicked[button] = false;
+            read();
+            return action;
+        };
+        require(click(57, 32).engineChange == -1 && click(347, 32).engineChange == 1,
+                "The desk must offer both engine selector arrows");
+        pointer.mouse = {347, 32};
+        pointer.clicked[MOUSE_BUTTON_LEFT] = pointer.buttons[MOUSE_BUTTON_LEFT] = true;
+        require(gui.readInput(0, false, false, false, true).engineChange == 0,
+                "The console nameplate must not switch engines");
+        pointer.clicked[MOUSE_BUTTON_LEFT] = pointer.buttons[MOUSE_BUTTON_LEFT] = false;
+        pointer.pressed[KEY_E] = true;
+        require(gui.readInput(0, false, false, false, true).engineChange == 0 && read().engineChange == 1,
+                "Only the desk may cycle engines with E");
+        pointer.keys[KEY_LEFT_SHIFT] = true;
+        require(read().engineChange == -1, "Shift+E must select the previous design on the desk");
+        pointer = {};
+        require(click(805, 138).saveEngine && click(966, 138).loadEngine, "Desk file buttons");
+        click(669, 138);
+        gui.draw(data, true);
+        require(click(1200, 607).switchClicked, "Variable hub must offer a governor ceiling");
+        require(!click(900, 650).applyPropeller, "Cancel must discard a governor edit");
+        click(669, 138);
+        gui.draw(data, true);
+        click(1200, 607);
+        pointer.keys[KEY_LEFT_SHIFT] = true;
+        click(890, 607);
+        pointer.keys[KEY_LEFT_SHIFT] = false;
+        const auto limit = click(1120, 650);
+        require(limit.applyPropeller && limit.appliedGovernorMaximum_rpm == 5090,
+                "Desk must apply coarse and fine governor changes, excluding cancelled edits");
+        click(669, 138);
+        gui.draw(data, true);
+        for (int i = 0; i < 6; ++i) require(click(1200, 211.f + 66*i).switchClicked, "Propeller stepper");
+        require(!click(1200, 607).switchClicked, "Fixed pitch must hide the governor limit");
+        const auto appliedInput = click(1120, 650);
+        require(std::abs(appliedInput.appliedRatio - 1.05f) < .001f, "Desk adjusts the reduction");
+        auto applied = appliedInput.applyPropeller;
+        require(applied && applied->bladeCount == 4 && applied->spinner == SpinnerShape::rounded
+                && applied->bladeType == BladeType::paddle && !applied->variablePitch
+                && applied->pitchToDiameter > .8f, "All five propeller controls must reach the simulation");
+        gui.draw(data, true);
+        require(click(80, 236).schematicSelection == graph.nodes[0].part, "Left click selects");
+        click(80, 236);
+        require(pointer.escapeReserved, "Double click must begin editing");
+        pointer.characters = {'F', 'A', 'N'};
+        pointer.pressed[KEY_ENTER] = true;
+        read();
+        pointer.pressed[KEY_ENTER] = false;
+        require(gui.drawing().front().label == "FAN" && !pointer.escapeReserved, "Rename should persist");
+        pointer.buttons[MOUSE_BUTTON_RIGHT] = pointer.clicked[MOUSE_BUTTON_RIGHT] = true;
+        require(!read().schematicSelection && !pointer.escapeReserved, "Right press must not select or rename");
+        pointer.clicked[MOUSE_BUTTON_RIGHT] = false;
+        pointer.delta = {-150, 0};
+        read();
+        pointer.buttons[MOUSE_BUTTON_RIGHT] = false;
+        pointer.delta = {};
+        read();
+        require(click(80, 236).schematicSelection == engine_editor::PartRef{}, "Right drag must pan the drawing");
     }
 
     void radioReceptionRespondsToTuningAndSupply() {
@@ -357,8 +489,11 @@ int main() {
         workshopEquipmentAcrossEngines();
         switchboardOwnsConsoleInputOnlyWhenOpen();
         recorderFollowsSimulationTime();
+        slowBladesOccludeSmoke();
         audioMenuOwnsPlaybackControls();
         draftingDeskUsesSpaceBelowProperties();
+        governorInterlocks();
+        deskControlsAndDrawing();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

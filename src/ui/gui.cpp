@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <numbers>
 #include <initializer_list>
 #include <stdexcept>
 #include <string>
@@ -47,7 +48,6 @@ namespace {
     constexpr Color rivetColor{118, 116, 104, 255};
     constexpr Color redLine{205, 45, 32, 255};
     constexpr Color greenArc{70, 160, 80, 255};
-    constexpr Color propNeedle{235, 130, 50, 255};
     constexpr Color lampGreen{90, 230, 100, 255};
     constexpr Color lampAmber{255, 170, 40, 255};
     constexpr Color lampRed{240, 60, 40, 255};
@@ -317,20 +317,15 @@ namespace {
         drawGlass(center, radius);
     }
 
-    void drawTachometer(Vector2 center, float radius, const EngineGaugeRanges& ranges, float crankRpm, float propRpm,
-                        float crankNeedle, float propNeedleValue) {
+    void drawTachometer(Vector2 center, float radius, const EngineGaugeRanges& ranges, float crankRpm, float crankNeedle) {
         const Dial dial{.minimum = 0, .maximum = ranges.tachometerMaximum_rpm, .majorStep = ranges.tachometerStep_rpm,
                         .minorDivisions = 5, .labelDivisor = 100, .greenFrom = ranges.tachometerGreenFrom_rpm,
                         .greenTo = ranges.tachometerGreenTo_rpm, .redFrom = ranges.tachometerRedFrom_rpm};
         drawBezel(center, radius);
         drawDial(center, radius, dial, 20);
         drawText("R.P.M. x100", center.x, center.y - radius * 0.36f, 10, dialInk, Align::center);
-        drawText("ENGINE", center.x - 6, center.y + radius * 0.2f, 10, dialInk, Align::right);
-        drawText("PROP", center.x + 6, center.y + radius * 0.2f, 10, propNeedle, Align::left);
+        drawText("ENGINE", center.x, center.y + radius * 0.2f, 10, dialInk, Align::center);
         drawReadoutWindow({center.x, center.y + radius * 0.48f}, format("%4.0f", wholeForDisplay(crankRpm)), 20, cream);
-        drawText(format("PROP %4.0f", wholeForDisplay(propRpm)), center.x, center.y + radius * 0.64f, 10, propNeedle,
-                 Align::center);
-        drawNeedle(center, radius * 0.66f, dialAngle(propNeedleValue, dial.minimum, dial.maximum), 3, propNeedle);
         drawNeedle(center, radius * 0.84f, dialAngle(crankNeedle, dial.minimum, dial.maximum), 4, dialInk);
         drawHub(center, radius * 0.08f);
         drawGlass(center, radius);
@@ -599,11 +594,8 @@ namespace {
         std::vector<Vector2> magnetoSwitches;
         float magnetoSwitchWidth;
         Vector2 starterButton;
-        Vector2 clutchLamp;
         Vector2 pauseLamp;
         Rectangle gearWindow;                  // propeller gear ratio readout in the tachometer plate corner
-        Rectangle gearUpButton;
-        Rectangle gearDownButton;
         Rectangle fuelGauge;                   // fuel reserve sight glass in the opposite corner
         Vector2 lowFuelLamp;
         Vector2 overspeedLamp;                 // below the LOW FUEL lamp
@@ -611,10 +603,8 @@ namespace {
         Rectangle previousEngineButton;
         Rectangle nextEngineButton;
         std::array<Rectangle, 8> dialogButtons{}; // workshop menus, inspector, Electric and Plots
-        Rectangle pitchPlate;                  // propeller pitch: blade angle scale and the coarse / fine arrows
-        Rectangle pitchScale;
-        Rectangle pitchCoarseButton;
-        Rectangle pitchFineButton;
+        Rectangle pitchPlate, governorSwitch;
+        std::array<Rectangle, 4> pushButtons;   // RPM -/+, pitch -/+
     };
 
     Layout computeLayout(std::size_t magnetoCount, bool hasCoolingSystem) {
@@ -643,7 +633,7 @@ namespace {
         const std::size_t leverCount = hasCoolingSystem ? 3 : 2;
         for (std::size_t lever = 0; lever < leverCount; ++lever) {
             const float cx = quadrant.x + quadrant.width * (float(lever) + 0.5f) / float(leverCount);
-            layout.leverSlots[lever] = {cx - 6, quadrant.y + 58, 12, std::max(20.0f, quadrant.height - 58 - 88)};
+            layout.leverSlots[lever] = {cx - 6, quadrant.y + 58, 12, std::max(20.0f, quadrant.height - 58 - 105)};
         }
 
         const Rectangle& switches = layout.switchPlate;
@@ -656,15 +646,11 @@ namespace {
         }
         const float bottomRow = switches.y + switches.height - 24;
         layout.starterButton = {switches.x + 52, bottomRow};
-        layout.clutchLamp = {switches.x + 206, bottomRow};
         layout.pauseLamp = {switches.x + 300, bottomRow};
 
         // Bottom right corner of the tachometer plate, clear of the round dial
         const Rectangle& tach = layout.tachPlate;
-        layout.gearWindow = {tach.x + tach.width - 92, tach.y + tach.height - 34, 54, 20};
-        const float buttonX = layout.gearWindow.x + layout.gearWindow.width + 4;
-        layout.gearUpButton = {buttonX, layout.gearWindow.y - 2, 22, 11};
-        layout.gearDownButton = {buttonX, layout.gearWindow.y + 11, 22, 11};
+        layout.gearWindow = {tach.x + tach.width - 92, tach.y + tach.height - 34, 76, 20};
         layout.fuelGauge = {tach.x + 14, layout.gearWindow.y, 78, 20};
         layout.lowFuelLamp = {tach.x + 22, tach.y + 22};
         layout.overspeedLamp = {tach.x + 22, tach.y + 46};
@@ -685,12 +671,11 @@ namespace {
             layout.dialogButtons[button] = {layout.nameplate.x + float(slot++) * (dialogButtonWidth + 6), rowY + 2,
                                             dialogButtonWidth, rowHeight - 4};
         }
-        layout.pitchPlate = {quadrant.x + (quadrant.width - 240) / 2, quadrant.y + quadrant.height - 36, 240, rowHeight};
-        const float pitchMiddle = layout.pitchPlate.y + rowHeight / 2;
-        layout.pitchScale = {layout.pitchPlate.x + 64, pitchMiddle - 2, 60, 4};
-        const float pitchButtonX = layout.pitchPlate.x + layout.pitchPlate.width - 28;
-        layout.pitchCoarseButton = {pitchButtonX, pitchMiddle - 12, 22, 11};
-        layout.pitchFineButton = {pitchButtonX, pitchMiddle + 1, 22, 11};
+        const float y = quadrant.y + quadrant.height - 52;
+        layout.pitchPlate = {quadrant.x + 10, y, 360, 44};
+        layout.governorSwitch = {quadrant.x + 18, y + 6, 70, 32};
+        for (int i = 0; i < 4; ++i)
+            layout.pushButtons[i] = {quadrant.x + 94 + 141 * (i / 2) + 99 * (i % 2), y + 7, 30, 30};
         return layout;
     }
 
@@ -722,40 +707,18 @@ namespace {
         return {slot.x - 30, slot.y - 14, slot.width + 60, slot.height + 28};
     }
 
-    Rectangle gearSelectorArea(const Layout& layout) {
-        const Rectangle& window = layout.gearWindow;
-        return {window.x - 4, window.y - 18, window.width + 34, window.height + 22};
-    }
-
-    // Brass push button with an engraved arrow; sinks while pressed.
-    void drawArrowButton(Rectangle area, bool up, bool pressed) {
-        DrawRectangleRec({area.x + 1, area.y + 2, area.width, area.height}, Fade(BLACK, 0.45f));
-        DrawRectangleRec(area, pressed ? brassDark : brass);
-        DrawRectangleRec({area.x, area.y, area.width, 1}, pressed ? brassDark : brassLight);
-        const float cx = area.x + area.width / 2;
-        const float cy = area.y + area.height / 2 + (pressed ? 1.0f : 0.0f);
-        const Vector2 tip{cx, up ? cy - 3 : cy + 3};
-        const Vector2 left{cx - 4, up ? cy + 3 : cy - 3};
-        const Vector2 right{cx + 4, up ? cy + 3 : cy - 3};
-        // raylib fills counter-clockwise triangles only
-        if (up) {
-            DrawTriangle(tip, left, right, engraving);
-        } else {
-            DrawTriangle(tip, right, left, engraving);
-        }
-    }
-
-    void drawGearSelector(const Layout& layout, float gearRatio) {
-        const Rectangle& window = layout.gearWindow;
-        drawEngraved("GEAR RATIO", window.x - 2, window.y - 14, 10, cream);
-        DrawRectangleRec({window.x - 1, window.y - 1, window.width + 2, window.height + 2}, brassDark);
-        DrawRectangleRec(window, {6, 6, 5, 255});
-        drawText(format("%.2f:1", gearRatio), window.x + window.width / 2, window.y + 4, 12, propNeedle, Align::center);
-        const Vector2 mouse = GetMousePosition();
-        const bool mouseDown = IsMouseButtonDown(MOUSE_BUTTON_LEFT);
-        drawArrowButton(layout.gearUpButton, true, mouseDown && CheckCollisionPointRec(mouse, layout.gearUpButton));
-        drawArrowButton(layout.gearDownButton, false,
-                        mouseDown && CheckCollisionPointRec(mouse, layout.gearDownButton));
+    void drawPitchButton(Rectangle rect, bool plus, bool enabled) {
+        const bool down = enabled && isPressedOver(rect);
+        Vector2 c{rect.x + 15, rect.y + 15};
+        DrawCircleV(c, 15, brassDark);
+        DrawCircleV(c, 14, plateHighlight);
+        DrawCircleV(c, 13, engraving);
+        c.y += down ? 1.f : -1.f;
+        DrawCircleV(c, 11, down ? plateShadow : plateHighlight);
+        DrawCircleV({c.x, c.y + 1}, 10, enabled ? Color{52, 55, 55, 255} : plateShadow);
+        const auto ink = enabled ? cream : plateColor;
+        DrawRectangleRec({c.x - 5, c.y, 10, 2}, ink);
+        if (plus) DrawRectangleRec({c.x - 1, c.y - 4, 2, 10}, ink);
     }
 
     /*
@@ -861,6 +824,8 @@ void GUI::setEditorOpen(bool open) {
 void GUI::cancelInteraction() {
     draggedLever = draggedDialog = activeDialog = activeControl = -1;
     schematicDragged.reset();
+    schematicPanning = false;
+    lastCardClick.reset();
     schematicRenamed.reset();
     SetExitKey(KEY_ESCAPE);
 }
@@ -1036,8 +1001,10 @@ namespace {
                 controls.push_back({DialogKind::toggle, label, on ? "ON" : "OFF", on ? 1.f : 0.f, 0, 1,
                     [member](Settings&, EngineControlInput& input, float) { input.*member = true; }});
             };
-            controls.push_back({DialogKind::slider, "VOLUME", format("%.0f %%", audio.volume * 100), audio.volume, 0, 1,
+            controls.push_back({DialogKind::slider, "MASTER", format("%.0f %%", audio.volume * 100), audio.volume, 0, 1,
                 [](Settings&, EngineControlInput& input, float value) { input.volumePosition = value; }});
+            controls.push_back({DialogKind::slider, "AMBIENCE", format("%.0f %%", audio.ambience * 100), audio.ambience, 0, 1,
+                [](Settings&, EngineControlInput& input, float value) { input.ambiencePosition = value; }});
             toggle("MUTE", audio.muted, &EngineControlInput::toggleMute);
             toggle("TIP VORTEX", audio.tipVortexSound, &EngineControlInput::toggleTipVortexSound);
             toggle("PROPWASH", audio.propwashSound, &EngineControlInput::togglePropwashSound);
@@ -1272,6 +1239,17 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSyste
         }
         schematicDragged.reset();
     }
+    if (schematicPanning) {
+        if (desk && IsMouseButtonDown(MOUSE_BUTTON_RIGHT)) {
+            readSchematicInput(input);
+            return input;
+        }
+        schematicPanning = false;
+    }
+    if (desk && propellerDraft) {
+        readPropellerPage(input);
+        return input;
+    }
     input.deleteSelection = editing && IsKeyPressed(KEY_DELETE);
     const float frameTime_s = std::min(GetFrameTime(), 0.1f);
     const bool fine = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
@@ -1307,15 +1285,11 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSyste
     input.toggleMute = IsKeyPressed(KEY_V);
     input.toggleTipVortexSound = IsKeyPressed(KEY_T);
     input.togglePropwashSound = IsKeyPressed(KEY_W);
-    constexpr float gearRatioStep = 0.05f;             // per key press, button click or wheel notch
-    if (IsKeyPressed(KEY_G) || IsKeyPressedRepeat(KEY_G)) {
-        input.gearRatioChange += fine ? -gearRatioStep : gearRatioStep;
-    }
     const float pitchRate_deg_s = fine ? 2.0f : 8.0f;  // while a pitch key or button is held
-    if (IsKeyDown(KEY_RIGHT_BRACKET)) {
+    if (pitchShown && !governorOn && IsKeyDown(KEY_RIGHT_BRACKET)) {
         input.pitchChange_deg += pitchRate_deg_s * frameTime_s;
     }
-    if (IsKeyDown(KEY_LEFT_BRACKET)) {
+    if (pitchShown && !governorOn && IsKeyDown(KEY_LEFT_BRACKET)) {
         input.pitchChange_deg -= pitchRate_deg_s * frameTime_s;
     }
     if (IsKeyPressed(KEY_B)) {
@@ -1331,13 +1305,12 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSyste
         }
     }
     input.toggleAllMagnetos = IsKeyPressed(KEY_M);
-    input.toggleClutch = IsKeyPressed(KEY_C);
     input.toggleSupercharger = IsKeyPressed(KEY_U);
     input.toggleSuperchargerGear = IsKeyPressed(KEY_H);
     input.toggleSlowCrank = IsKeyPressed(KEY_N);
     input.togglePause = IsKeyPressed(KEY_P) || IsKeyPressed(KEY_SPACE);
     input.reset = IsKeyPressed(KEY_R);
-    if (IsKeyPressed(KEY_E)) {
+    if (desk && IsKeyPressed(KEY_E)) {
         input.engineChange = fine ? -1 : 1;
     }
     if (IsKeyPressed(KEY_A)) {
@@ -1435,14 +1408,17 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSyste
         }
     }
 #endif
-    if (desk && shownEditor.has_value()) {
-        if (!dialogsTookMouse && !overDialogButton) {
+    if (desk) {
+        draggedLever = -1;
+        if (dialogsTookMouse || overDialogButton) return input;
+        const bool previous = CheckCollisionPointRec(pointer, layout.previousEngineButton);
+        if (previous || CheckCollisionPointRec(pointer, layout.nextEngineButton)) {
+            SetMouseCursor(MOUSE_CURSOR_POINTING_HAND);
+            if (clicked) input.engineChange = previous ? -1 : 1;
+        } else if (shownEditor) {
             readSchematicInput(input);
         }
-        draggedLever = -1;
-        if (dialogsTookMouse || overDialogButton || !CheckCollisionPointRec(GetMousePosition(), layout.header)) {
-            return input;
-        }
+        return input;
     }
     const Vector2 mouse = dialogsTookMouse ? Vector2{-1e6f, -1e6f} : GetMousePosition();
     const bool mouseDown = !dialogsTookMouse && IsMouseButtonDown(MOUSE_BUTTON_LEFT);
@@ -1454,20 +1430,13 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSyste
         superchargerShown && CheckCollisionPointRec(mouse, labelledLampHitArea(layout.superchargerLamp));
     const bool overSuperchargerGear =
         superchargerShown && CheckCollisionPointRec(mouse, labelledLampHitArea(layout.superchargerGearLamp));
-    bool hovering = overStarter || overSlowCrank || overSupercharger || overSuperchargerGear
-                    || CheckCollisionPointRec(mouse, layout.gearUpButton)
-                    || CheckCollisionPointRec(mouse, layout.gearDownButton)
-                    || CheckCollisionPointRec(mouse, layout.previousEngineButton)
-                    || CheckCollisionPointRec(mouse, layout.nextEngineButton);
+    bool hovering = overStarter || overSlowCrank || overSupercharger || overSuperchargerGear;
+    const int activePair = governorOn ? 0 : 2;
     hovering = hovering || overDialogButton
-               || (pitchShown && (CheckCollisionPointRec(mouse, layout.pitchCoarseButton)
-                                  || CheckCollisionPointRec(mouse, layout.pitchFineButton)));
+               || (pitchShown && (CheckCollisionPointRec(mouse, layout.governorSwitch)
+                                  || CheckCollisionPointRec(mouse, layout.pushButtons[activePair])
+                                  || CheckCollisionPointRec(mouse, layout.pushButtons[activePair + 1])));
     if (mousePressed) {
-        if (CheckCollisionPointRec(mouse, layout.previousEngineButton)) {
-            input.engineChange = -1;
-        } else if (CheckCollisionPointRec(mouse, layout.nextEngineButton)) {
-            input.engineChange = 1;
-        }
         for (std::size_t lever = 0; lever < (hasCoolingSystem ? 3u : 2u); ++lever) {
             if (CheckCollisionPointRec(mouse, leverHitArea(layout.leverSlots[lever]))) {
                 draggedLever = int(lever);
@@ -1481,24 +1450,22 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSyste
         input.toggleSlowCrank = input.toggleSlowCrank != overSlowCrank;
         input.toggleSupercharger = input.toggleSupercharger != overSupercharger;
         input.toggleSuperchargerGear = input.toggleSuperchargerGear != overSuperchargerGear;
-        if (CheckCollisionPointRec(mouse, layout.gearUpButton)) {
-            input.gearRatioChange += gearRatioStep;
-        } else if (CheckCollisionPointRec(mouse, layout.gearDownButton)) {
-            input.gearRatioChange -= gearRatioStep;
-        }
+        input.toggleGovernor = pitchShown && CheckCollisionPointRec(mouse, layout.governorSwitch);
     }
-    if (pitchShown) {
-        if (mouseDown && CheckCollisionPointRec(mouse, layout.pitchCoarseButton)) {
-            input.pitchChange_deg += pitchRate_deg_s * frameTime_s;
-        } else if (mouseDown && CheckCollisionPointRec(mouse, layout.pitchFineButton)) {
-            input.pitchChange_deg -= pitchRate_deg_s * frameTime_s;
+    if (pitchShown && (mouseDown || mousePressed)) {
+        const int base = governorOn ? 0 : 2;
+        for (int i = 0; i < 2; ++i) {
+            const auto& rect = layout.pushButtons[base + i];
+            if (std::hypot(mouse.x - rect.x - 15, mouse.y - rect.y - 15) > 15) continue;
+            const float sign = i ? 1.f : -1.f;
+            if (governorOn) {
+                const float rpmStep = mousePressed ? (fine ? 1.f : 10.f) : (fine ? 100.f : 400.f) * frameTime_s;
+                input.governorRPMChange = sign * rpmStep;
+            } else {
+                input.pitchChange_deg = sign * (mousePressed ? .25f : pitchRate_deg_s * frameTime_s);
+            }
+            input.switchClicked |= mousePressed;
         }
-        if (CheckCollisionPointRec(mouse, layout.pitchPlate)) {
-            input.pitchChange_deg += wheel;
-        }
-    }
-    if (CheckCollisionPointRec(mouse, gearSelectorArea(layout))) {
-        input.gearRatioChange += gearRatioStep * std::round(wheel);
     }
     if (!mouseDown) {
         draggedLever = -1;
@@ -1533,6 +1500,10 @@ void GUI::update(const EngineDashboardData& data, float seconds) {
     shownAudio = data.audio;
     shownElectrics = data.electrics;
     shownEditor = data.editor;
+    shownPropeller = data.propellerDesign;
+    shownRatio = data.gearRatio;
+    shownGauges = data.ranges;
+    governorOn = data.propellerPitch && data.propellerPitch->governorEnabled;
     pitchShown = data.propellerPitch.has_value();
     superchargerShown = data.supercharger.has_value();
 
@@ -1603,7 +1574,7 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
         for (int x = 0; x < int(width); x += 24) DrawLine(x, 0, x, int(height), Fade(blueprintInk, x % 120 ? 0.20f : 0.40f));
         for (int y = 0; y < int(height); y += 24) DrawLine(0, y, int(width), y, Fade(blueprintInk, y % 120 ? 0.20f : 0.40f));
         DrawRectangleLinesEx({8, 8, width - 16, height - 16}, 2, blueprintInk);
-        drawText("DRAWING 01 / POWERPLANT & SYSTEMS", width - 20, height - 25, 14, blueprintInk, Align::right);
+        drawText(propellerDraft ? "DRAWING 02 / PROPELLER" : "DRAWING 01 / POWERPLANT & SYSTEMS", width - 20, height - 25, 14, blueprintInk, Align::right);
         if (!data.schematicScene) {
             drawText("DESIGN OFFICE", width / 2, height / 2 - 24, 44, blueprintInk, Align::center);
             return;
@@ -1626,15 +1597,18 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
         DrawRectangleRec(nameplate, brass);
         DrawRectangleRec({nameplate.x, nameplate.y, nameplate.width, 2}, brassLight);
         DrawRectangleRec({nameplate.x, nameplate.y + nameplate.height - 2, nameplate.width, 2}, brassDark);
-        const float nameWidth = layout.nextEngineButton.x - layout.previousEngineButton.x
-                                - layout.previousEngineButton.width - 8;
+        const bool selector = desk && !propellerDraft;
+        const float nameWidth = selector ? layout.nextEngineButton.x - layout.previousEngineButton.x
+                                           - layout.previousEngineButton.width - 8 : nameplate.width - 32;
         const float nameSize = textWidth(data.engineName.c_str(), 20) <= nameWidth ? 20.0f : 10.0f;
         drawStamped(data.engineName.c_str(), nameplate.x + nameplate.width / 2,
                     nameplate.y + nameplate.height / 2 - nameSize / 2, nameSize, Align::center);
         drawScrew({nameplate.x + 8, nameplate.y + nameplate.height / 2}, 3);
         drawScrew({nameplate.x + nameplate.width - 8, nameplate.y + nameplate.height / 2}, 3);
-        drawSideArrowButton(layout.previousEngineButton, false, isPressedOver(layout.previousEngineButton));
-        drawSideArrowButton(layout.nextEngineButton, true, isPressedOver(layout.nextEngineButton));
+        if (selector) {
+            drawSideArrowButton(layout.previousEngineButton, false, isPressedOver(layout.previousEngineButton));
+            drawSideArrowButton(layout.nextEngineButton, true, isPressedOver(layout.nextEngineButton));
+        }
         if (console) {
             const auto electric = layout.dialogButtons[electricButton];
             drawDialogButton(electric, "ELECTRIC", false, isPressedOver(electric));
@@ -1665,8 +1639,11 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
     }
 
     if (desk && data.schematicScene && data.viewSettings) {
-        drawSchematic(data, layout.header.y + layout.header.height + 8);
-        if (active) drawDialogs(data, desk);
+        if (propellerDraft) drawPropellerPage();
+        else {
+            drawSchematic(data, layout.header.y + layout.header.height + 8);
+            if (active) drawDialogs(data, desk);
+        }
 #ifndef ENGINE_VULKAN_VIEW
         EndDrawing();
 #endif
@@ -1691,38 +1668,21 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
                       format("%3.0f%%", data.radiatorOpening * 100));
         }
         if (pitchShown) {
-            /*
-                Scale from the fine stop (left) to the coarse stop (right): a mark at the design pitch, an amber
-                tick where the buttons have commanded the blades and a brass pointer where the blades are.
-            */
             const auto& pitch = *data.propellerPitch;
-            drawInsetPlate(layout.pitchPlate, pitch.governorRPM > 0 ? "GOV" : "PITCH");
-            const Rectangle& scale = layout.pitchScale;
-            const float rowMiddle = scale.y + scale.height / 2;
-            const float span_deg = std::max(1e-3f, pitch.coarseStop_deg - pitch.fineStop_deg);
-            const auto scaleX = [&](float angle_deg) {
-                return scale.x + scale.width * std::clamp((angle_deg - pitch.fineStop_deg) / span_deg, 0.0f, 1.0f);
-            };
-            DrawRectangleRec(scale, {6, 6, 5, 255});
-            DrawRectangleLinesEx({scale.x - 1, scale.y - 1, scale.width + 2, scale.height + 2}, 1, brassDark);
-            drawText("F", scale.x - 8, rowMiddle - 4, 8, dimCream, Align::center);
-            drawText("C", scale.x + scale.width + 8, rowMiddle - 4, 8, dimCream, Align::center);
-            const float designX = scaleX(pitch.design_deg);
-            DrawLineEx({designX, scale.y + scale.height + 3}, {designX, scale.y + scale.height + 7}, 1, dimCream);
-            const float commandedX = scaleX(pitch.commanded_deg);
-            if (pitch.governorRPM <= 0) {
-                DrawLineEx({commandedX, scale.y - 7}, {commandedX, scale.y - 2}, 2, lampAmber);
-            }
-            const float bladeX = scaleX(pitch.bladeAngle_deg);
-            const Rectangle pointer{bladeX - 3, rowMiddle - 8, 6, 16};
-            DrawRectangleRec({pointer.x + 1, pointer.y + 2, pointer.width, pointer.height}, Fade(BLACK, 0.5f));
-            DrawRectangleRec(pointer, brass);
-            DrawRectangleRec({pointer.x, pointer.y, pointer.width, 2}, brassLight);
-            const auto reading = pitch.governorRPM > 0 ? format("%.0f RPM", pitch.governorRPM)
-                                                        : format("%.1f DEG", pitch.bladeAngle_deg);
-            drawText(reading, layout.pitchCoarseButton.x - 8, rowMiddle - 5, 10, cream, Align::right);
-            drawArrowButton(layout.pitchCoarseButton, true, isPressedOver(layout.pitchCoarseButton));
-            drawArrowButton(layout.pitchFineButton, false, isPressedOver(layout.pitchFineButton));
+            drawInsetPlate(layout.pitchPlate, "");
+            const auto& sw = layout.governorSwitch;
+            drawToggle({sw.x + 14, sw.y + 16}, governorOn, .8f);
+            drawText("GOV", sw.x + 46, sw.y + 2, 10, dimCream, Align::center);
+            drawText(governorOn ? "ON" : "OFF", sw.x + 46, sw.y + 16, 12,
+                     governorOn ? brassLight : cream, Align::center);
+            for (int i = 0; i < 4; ++i)
+                drawPitchButton(layout.pushButtons[i], i % 2 != 0, (i < 2) == governorOn);
+            const float x = layout.pushButtons[0].x + 64, y = layout.pitchPlate.y;
+            drawText("RPM", x, y + 7, 10, dimCream, Align::center);
+            drawText(format("%.0f", pitch.governorRPM), x, y + 21, 12,
+                     governorOn ? cream : plateHighlight, Align::center);
+            drawText("PITCH", x + 141, y + 7, 10, dimCream, Align::center);
+            drawText(format("%.1f DEG", pitch.bladeAngle_deg), x + 141, y + 21, 10, cream, Align::center);
         }
     }
 
@@ -1732,14 +1692,16 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
         drawPlate(plate);
         const float radius = std::min(plate.width, plate.height) / 2 - 22;
         drawTachometer({plate.x + plate.width / 2, plate.y + plate.height / 2}, radius, data.ranges,
-                       data.crankshaftRPM, data.propellerRPM, needles[0], needles[1]);
-        drawGearSelector(layout, data.gearRatio);
+                       data.crankshaftRPM, needles[0]);
+        const auto& gear = layout.gearWindow;
+        drawEngraved("CRANK / PROP", gear.x + gear.width / 2, gear.y - 9, 10, dimCream, Align::center);
+        drawText(format("%.3f : 1", data.gearRatio), gear.x + gear.width / 2, gear.y + 6, 12, cream, Align::center);
         drawFuelGauge(layout, data.fuelReserve_kg, data.fuelCapacity_kg);
         drawLamp(layout.overspeedLamp, lampRadius, lampRed, data.overspeed);
         drawEngraved("OVERSPEED", layout.overspeedLamp.x + 14, layout.overspeedLamp.y - 5, 10, cream);
     }
 
-    // Magneto switches, starter, clutch and pause lamps
+    // Magneto switches, starter and pause lamp
     {
         const Rectangle& plate = layout.switchPlate;
         drawPlate(plate);
@@ -1758,8 +1720,6 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
             drawStarterButton(layout.starterButton, data.starterSwitch != 0);
             drawEngraved("STARTER", layout.starterButton.x + 26, layout.starterButton.y - 5, 10, cream);
         }
-        drawLamp(layout.clutchLamp, lampRadius, lampGreen, data.clutchEngaged);
-        drawEngraved("CLUTCH", layout.clutchLamp.x + 16, layout.clutchLamp.y - 5, 10, cream);
         drawLamp(layout.pauseLamp, lampRadius, lampAmber, data.paused);
         drawEngraved("PAUSED", layout.pauseLamp.x + 16, layout.pauseLamp.y - 5, 10, cream);
     }
@@ -1915,10 +1875,10 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
         drawScrew({footer.x + footer.width - 10, footer.y + footer.height / 2}, 3.5f);
         const float textLeft = footer.x + 24;
         drawText("[UP/DOWN] THROTTLE   [PGUP/PGDN] FULL/IDLE   [LEFT/RIGHT] MIXTURE   [SHIFT] FINE/DOWN   [+/-] VOLUME   "
-                 "[V] MUTE   [T/W] TIP VORTEX/PROPWASH SOUND   [G] GEAR RATIO   [B] AUDIO BUFFER",
+                 "[V] MUTE   [T/W] TIP VORTEX/PROPWASH SOUND   [B] AUDIO BUFFER",
                  textLeft, footer.y + 8, 10, cream);
-        drawText("[K] AUDIO RATE   [ [ / ] ] PROP PITCH   [S/D] STARTER WIND/ENG   [M] ALL MAGNETOS   [1-9] ONE MAGNETO   [C] CLUTCH   [U/H] BLOWER/GEAR   [N] SLOW CRANK   "
-                 "[P/SPACE] PAUSE   [R] RESET   [E] ENGINE   [A] AVATAR   [ESC] QUIT   MOUSE: DRAG LEVERS, CLICK SWITCHES",
+        drawText("[K] AUDIO RATE   [ [ / ] ] MANUAL PITCH   [S/D] STARTER WIND/ENG   [M] ALL MAGNETOS   [1-9] ONE MAGNETO   [U/H] BLOWER/GEAR   [N] SLOW CRANK   "
+                 "[P/SPACE] PAUSE   [R] RESET   [A] AVATAR   [ESC] QUIT   MOUSE: DRAG LEVERS, CLICK SWITCHES",
                  textLeft, footer.y + 23, 10, cream);
     }
     if (active) drawDialogs(data, desk);
@@ -1943,8 +1903,9 @@ namespace {
     }
 
     Rectangle toolboxButton(float top, std::size_t i) {
-        return {schematicLeft + float(i) * 137, schematicToggle(top, view_settings::xrayGroupNames.size() - 1).y + 28,
-                132, 22};
+        const float spacing = std::min(151.f, (GetScreenWidth() - 2 * schematicLeft) / 7);
+        return {schematicLeft + float(i) * spacing, schematicToggle(top, view_settings::xrayGroupNames.size() - 1).y + 28,
+                spacing - 5, 22};
     }
 
     Rectangle schematicViewport(float top) {
@@ -2095,13 +2056,27 @@ namespace {
     }
 }
 
+std::vector<GUI::SchematicEdit> GUI::drawing() const {
+    const auto it = schematicEdits.find(schematicEngine);
+    return it == schematicEdits.end() ? std::vector<SchematicEdit>{} : it->second;
+}
+
+void GUI::restoreDrawing(const std::string& name, std::vector<SchematicEdit> edits) {
+    schematicEngine = name;
+    resetSchematic();
+    schematicEdits[name] = std::move(edits);
+    schematicLayout.reset();
+    propellerDraft.reset();
+}
+
 void GUI::resetSchematic() {
     schematicEdits.erase(schematicEngine);
     schematicDragged.reset();
+    schematicPanning = false;
+    lastCardClick.reset();
     schematicRenamed.reset();
     schematicTool.reset();
     toolStart.reset();
-    SetExitKey(KEY_ESCAPE);
     schematicScrollX = schematicScrollY = 0;
     schematicWidth = 0;
 }
@@ -2140,7 +2115,7 @@ void GUI::readSchematicInput(EngineControlInput& input) {
     using namespace engine_schematic;
     const auto mouse = GetMousePosition();
     const bool clicked = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
-    const bool rightClicked = IsMouseButtonPressed(MOUSE_BUTTON_RIGHT);
+    if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) lastCardClick.reset();
     const auto viewport = schematicViewport(schematicTop);
     if (schematicDragged) {
         const auto i = *schematicDragged;
@@ -2156,6 +2131,7 @@ void GUI::readSchematicInput(EngineControlInput& input) {
             }) && std::ranges::none_of(schematicEdits[schematicEngine], [&](const auto& edit) {
                 return edit.position && !edit.component.sameComponent(node) && cardsOverlap(position, *edit.position);
             })) {
+            lastCardClick.reset();
             cards[i] = position;
             schematicPlacement.include(position);
             schematicEditFor(node).position = position;
@@ -2164,6 +2140,18 @@ void GUI::readSchematicInput(EngineControlInput& input) {
         return;
     }
     if (clicked) {
+        if (CheckCollisionPointRec(mouse, toolboxButton(schematicTop, 4))) {
+            propellerDraft = shownPropeller;
+            draftRatio = shownRatio;
+            draftGovernorMaximum_rpm = shownGauges.governorMaximum_rpm;
+            lastCardClick.reset();
+            schematicTool.reset();
+            toolStart.reset();
+            return;
+        }
+        input.saveEngine = CheckCollisionPointRec(mouse, toolboxButton(schematicTop, 5));
+        input.loadEngine = CheckCollisionPointRec(mouse, toolboxButton(schematicTop, 6));
+        if (input.saveEngine || input.loadEngine) return;
         for (std::size_t i = 0; i < toolboxButtons.size(); ++i) {
             if (!CheckCollisionPointRec(mouse, toolboxButton(schematicTop, i))) continue;
             const auto tool = toolboxButtons[i].first;
@@ -2183,20 +2171,30 @@ void GUI::readSchematicInput(EngineControlInput& input) {
                 auto settings = input.viewSettings.value_or(*shownSettings);
                 auto& visible = settings.xrayGroups[view_settings::XRayGroup(g)];
                 visible = !visible;
+                input.switchClicked = true;
                 input.viewSettings = settings;
                 SetMouseCursor(MOUSE_CURSOR_POINTING_HAND);
                 return;
             }
         }
     }
-    if (!CheckCollisionPointRec(mouse, viewport)) return;
+    if (!schematicPanning && !CheckCollisionPointRec(mouse, viewport)) return;
+    if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) {
+        schematicPanning = true;
+        SetMouseCursor(MOUSE_CURSOR_RESIZE_ALL);
+        return;
+    }
     const float wheel = GetMouseWheelMove();
     const bool sideways = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
-    const auto drag = IsMouseButtonDown(MOUSE_BUTTON_MIDDLE) ? GetMouseDelta() : Vector2{};
+    const auto drag = schematicPanning ? GetMouseDelta() : Vector2{};
     schematicScrollX = std::clamp(schematicScrollX - drag.x - (sideways ? 70 * wheel : 0), 0.0f,
                                   std::max(0.0f, schematicPlacement.width - schematicPanWidth(viewport)));
     schematicScrollY = std::clamp(schematicScrollY - drag.y - (!sideways ? 70 * wheel : 0), 0.0f,
                                   std::max(0.0f, schematicPlacement.height - viewport.height));
+    if (schematicPanning) {
+        SetMouseCursor(MOUSE_CURSOR_RESIZE_ALL);
+        return;
+    }
     for (std::size_t i = schematicPlacement.cards.size(); i-- > 0;) {
         const auto& cell = schematicPlacement.cards[i];
         if (!cell) continue;
@@ -2223,21 +2221,168 @@ void GUI::readSchematicInput(EngineControlInput& input) {
             }
             return;
         }
-        if (clicked) {
-            schematicDragged = i;
-            schematicGrab = {mouse.x - card.x, mouse.y - card.y};
-        } else if (rightClicked) {
+        if (!clicked) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (lastCardClick == i && now - lastClickTime < std::chrono::milliseconds(420)
+                && std::hypot(mouse.x - lastClickPosition[0], mouse.y - lastClickPosition[1]) <= 6) {
+            lastCardClick.reset();
             const auto& label = schematicEditFor(node).label;
             schematicNameDraft = label.empty() ? node.label : label;
             schematicNameSelected = true;
             schematicRenamed = i;
             SetExitKey(KEY_NULL);
+        } else {
+            lastClickTime = now;
+            lastCardClick = schematicDragged = i;
+            lastClickPosition = {mouse.x, mouse.y};
+            schematicGrab = {mouse.x - card.x, mouse.y - card.y};
         }
-        if (clicked || rightClicked) input.schematicSelection = node.part.value_or(PartRef{});
+        input.schematicSelection = node.part.value_or(PartRef{});
         return;
     }
     SetMouseCursor(MOUSE_CURSOR_DEFAULT);
+    if (clicked) lastCardClick.reset();
     if (clicked && !schematicTool) input.schematicSelection = engine_editor::PartRef{};
+}
+
+namespace {
+    // All coordinates are on the 1280 x 800 drawing surface.
+    Rectangle propControl(int row, bool next) {
+        return {next ? 1186.f : 872.f, 194.f + 66 * row, 46, 34};
+    }
+    Rectangle propAction(bool apply) { return {apply ? 1060.f : 872.f, 641, 172, 40}; }
+}
+
+void GUI::readPropellerPage(EngineControlInput& input) {
+    auto& p = *propellerDraft;
+    const auto hit = [&](Rectangle rect) {
+        if (!CheckCollisionPointRec(GetMousePosition(), rect)) return false;
+        SetMouseCursor(MOUSE_CURSOR_POINTING_HAND);
+        return IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+    };
+    if (hit(propAction(true))) {
+        input.applyPropeller = p;
+        input.appliedRatio = draftRatio;
+        input.appliedGovernorMaximum_rpm = draftGovernorMaximum_rpm;
+        propellerDraft.reset();
+        return;
+    }
+    if (hit(propAction(false))) {
+        propellerDraft.reset();
+        return;
+    }
+    for (int row = 0; row < (p.variablePitch ? 7 : 6); ++row) {
+        const int step = hit(propControl(row, false)) ? -1 : hit(propControl(row, true)) ? 1 : 0;
+        if (!step) continue;
+        switch (row) {
+        case 0: p.bladeCount = unsigned(std::clamp(int(p.bladeCount) + step, 2, 8)); break;
+        case 1: p.bladeType = BladeType((int(p.bladeType) + step + 4) % 4); break;
+        case 2: {
+            const float angle = std::clamp(p.designAngle75_rad() + step * .5f * p.pitchControl.degree,
+                                           p.pitchControl.minimumAngle_rad, p.pitchControl.maximumAngle_rad);
+            p.pitchToDiameter = p.pitchRatioAt75(angle);
+            break;
+        }
+        case 3: p.variablePitch = !p.variablePitch; break;
+        case 4: p.spinner = SpinnerShape((int(p.spinner) + step + 3) % 3); break;
+        case 5: draftRatio = std::clamp(draftRatio + step * .05f, 1.f, 4.f); break;
+        case 6: {
+            const bool fine = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+            draftGovernorMaximum_rpm = std::max(shownGauges.tachometerGreenFrom_rpm,
+                                                draftGovernorMaximum_rpm + step * (fine ? 10.f : 100.f));
+            break;
+        }
+        }
+        input.switchClicked = true;
+        return;
+    }
+}
+
+void GUI::drawPropellerPage() const {
+    const auto& p = *propellerDraft;
+    constexpr float pi = std::numbers::pi_v<float>;
+    constexpr Vector2 hub{328, 416};
+    constexpr float radius = 263;
+    const Color ink = blueprintInk, guide = Fade(ink, .48f);
+    drawText("PROPELLER  /  FRONT ELEVATION", 46, 115, 18, ink);
+    DrawCircleLines(int(hub.x), int(hub.y), radius, guide);
+    DrawLineEx({hub.x - radius - 15, hub.y}, {hub.x + radius + 15, hub.y}, 1, guide);
+    DrawLineEx({hub.x, hub.y - radius - 15}, {hub.x, hub.y + radius + 15}, 1, guide);
+    for (unsigned i = 0; i < p.bladeCount; ++i) {
+        const float a = 2*pi*i / p.bladeCount;
+        const auto point = [&](float r, float side) {
+            const auto s = bladeSection(p.bladeType, r);
+            const float twist = std::atan(p.pitchToDiameter / (pi*r));
+            const float w = (side * .5f + .15f) * s.chordFraction * p.chordScale * std::cos(twist);
+            return Vector2{hub.x + radius * (r*std::sin(a) + w*std::cos(a)),
+                           hub.y - radius * (r*std::cos(a) - w*std::sin(a))};
+        };
+        Vector2 left = hub, right = hub;
+        for (const auto& station : propellerBladeStations) {
+            const float r = station.radiusFraction;
+            const auto l = point(r, -1), h = point(r, 1);
+            DrawLineEx(left, l, 2, ink);
+            DrawLineEx(right, h, 2, ink);
+            DrawLineEx(l, h, 1, guide);
+            left = l;
+            right = h;
+        }
+        DrawLineEx(left, right, 2, ink);
+    }
+    DrawCircleV(hub, 36, blueprintPaper);
+    DrawCircleLines(int(hub.x), int(hub.y), 36, ink);
+    DrawCircleLines(int(hub.x), int(hub.y), 11, ink);
+    DrawLineEx({65, 710}, {591, 710}, 1, ink);
+    for (float x : {65.f, 591.f}) DrawLineEx({x, 699}, {x, 721}, 2, ink);
+    drawText(format("D = %.0f MM", 1000*p.diameter_m), hub.x, 723, 16, ink, Align::center);
+
+    drawText("SPINNER / PROFILE", 718, 198, 15, ink, Align::center);
+    DrawLineEx({621, 308}, {814, 308}, 1, guide);
+    DrawLineEx({643, 226}, {643, 390}, 2, ink);
+    for (float side : {-1.f, 1.f}) {
+        Vector2 last{643, 308 + side*82};
+        for (int i = 1; i <= 48; ++i) {
+            const float t = i / 48.f;
+            const Vector2 next{643 + 143*t, 308 + side*82*spinnerProfile(p.spinner, t)};
+            DrawLineEx(last, next, 2, ink);
+            last = next;
+        }
+    }
+    const float beta = p.designAngle75_rad();
+    drawText("SECTION / 75% R", 718, 470, 15, ink, Align::center);
+    DrawLineEx({609, 563}, {818, 563}, 1, guide);
+    const auto section = bladeSection(p.bladeType, .75f);
+    for (float side : {-1.f, 1.f}) {
+        Vector2 last{};
+        for (int i = 0; i <= 40; ++i) {
+            const float t = i / 40.f, x = 186*(t - .5f);
+            const auto [camber, half] = bladeProfile(section, t);
+            const float y = -186 * (camber + side * half);
+            const Vector2 next{715 + x*std::cos(beta) - y*std::sin(beta), 563 - x*std::sin(beta) - y*std::cos(beta)};
+            if (i) DrawLineEx(last, next, 2, ink);
+            last = next;
+        }
+    }
+    drawText(format("%.1f DEG", beta * 180/pi), 718, 647, 16, ink, Align::center);
+
+    drawPlate({848, 122, 408, 583});
+    drawText("PROPELLER DESIGN", 1052, 142, 20, cream, Align::center);
+    constexpr std::array labels{"BLADE COUNT", "BLADE TYPE", "DESIGN PITCH", "HUB CONTROL", "SPINNER SHAPE",
+                                "REDUCTION / CRANK : PROP", "GOVERNOR MAX / CRANK RPM"};
+    constexpr std::array types{"STANDARD", "PADDLE", "TAPERED", "WOODEN"};
+    constexpr std::array shapes{"OGIVE", "ROUNDED", "POINTED"};
+    const std::array<std::string, 7> values{std::to_string(p.bladeCount), types[int(p.bladeType)],
+        format("%.0f MM", 1000*p.diameter_m*p.pitchToDiameter), p.variablePitch ? "VARIABLE" : "FIXED", shapes[int(p.spinner)],
+        format("%.3f : 1", draftRatio), format("%.0f RPM", draftGovernorMaximum_rpm)};
+    for (int row = 0; row < (p.variablePitch ? 7 : 6); ++row) {
+        const auto y = propControl(row, false).y;
+        drawText(labels[row], 1052, y-18, 12, dimCream, Align::center);
+        drawText(values[row].c_str(), 1052, y+7, 18, cream, Align::center);
+        for (bool next : {false, true}) drawSideArrowButton(propControl(row, next), next, false);
+    }
+    if (!p.variablePitch) drawText("FIXED HUB / NO GOVERNOR", 1052, 590, 12, dimCream, Align::center);
+    drawDialogButton(propAction(false), "CANCEL / BACK", false, false);
+    drawDialogButton(propAction(true), "APPLY & RETURN", true, false);
 }
 
 void GUI::drawSchematic(const EngineDashboardData& data, float top) {
@@ -2245,10 +2390,11 @@ void GUI::drawSchematic(const EngineDashboardData& data, float top) {
     const auto& scene = *data.schematicScene;
     const auto& groups = data.viewSettings->xrayGroups;
     schematicTop = top;
-    const bool engineChanged = data.engineName != schematicEngine;
+    const bool engineChanged = !schematicLayout || data.engineName != schematicEngine;
     const bool rebuilt = engineChanged || scene.layout != schematicLayout;
     if (rebuilt) {
         schematicDragged.reset();
+        lastCardClick.reset();
         if (schematicRenamed) {
             schematicRenamed.reset();
             SetExitKey(KEY_ESCAPE);
@@ -2282,13 +2428,16 @@ void GUI::drawSchematic(const EngineDashboardData& data, float top) {
     for (std::size_t i = 0; i < toolboxButtons.size(); ++i) {
         drawDialogButton(toolboxButton(top, i), toolboxButtons[i].second, schematicTool == toolboxButtons[i].first, false);
     }
+    drawDialogButton(toolboxButton(top, 4), "PROPELLER", false, false);
+    drawDialogButton(toolboxButton(top, 5), "SAVE ENGINE", false, false);
+    drawDialogButton(toolboxButton(top, 6), "LOAD ENGINE", false, false);
     const auto viewport = schematicViewport(top);
     const bool wireTool = schematicTool == engine_editor::Tool::wire;
     drawText(schematicRenamed ? "RENAME  |  ENTER TO SAVE  |  ESC TO CANCEL  |  BLANK RESTORES DEFAULT"
              : schematicTool ? (wireTool ? (toolStart ? "SECOND DEVICE: LEFT SIDE = PIN A, RIGHT SIDE = PIN B"
                                                        : "FIRST DEVICE: LEFT SIDE = PIN A, RIGHT SIDE = PIN B")
                                         : (toolStart ? "SELECT THE SECOND PIPE TAP" : "SELECT THE FIRST PIPE TAP"))
-                             : "DRAG TO MOVE  |  RIGHT-CLICK TO RENAME  |  MIDDLE-DRAG OR SCROLL TO PAN",
+                             : "DRAG TO MOVE  |  DOUBLE LEFT-CLICK TO RENAME  |  RIGHT-DRAG OR SCROLL TO PAN",
              viewport.x + 4, viewport.y - 17, 10, dimCream);
     const bool rearranged = rebuilt || schematicGroups.visible != groups.visible || schematicWidth != int(viewport.width);
     const auto& edits = schematicEdits[schematicEngine];
@@ -2326,6 +2475,16 @@ void GUI::drawSchematic(const EngineDashboardData& data, float top) {
                 }
                 schematicPlacement.include(card);
             }
+        }
+    }
+    // A force-directed drawing can have a large empty upper-left corner.
+    // Open a new sheet on its first visible component, not on blank paper.
+    if (engineChanged && !data.editorSelection) {
+        for (const auto& cell : schematicPlacement.cards) {
+            if (!cell) continue;
+            schematicScrollX = (*cell)[0] - .5f * (schematicPanWidth(viewport) - cardWidth);
+            schematicScrollY = (*cell)[1] - .5f * (viewport.height - cardHeight);
+            break;
         }
     }
     if (!schematicDragged && (rearranged || data.editorSelection != schematicShownSelection) && data.editorSelection) {
@@ -2668,6 +2827,7 @@ bool GUI::readDialogInput(EngineControlInput& input, bool desk, bool workshop) {
     }
     Settings settings = shownSettings.value_or(Settings{});
     const auto apply = [&](const DialogControl& control, float value) {
+        if (control.kind == DialogKind::toggle) input.switchClicked = true;
         control.set(settings, input, value);
         if (shownSettings) {
             input.viewSettings = settings;

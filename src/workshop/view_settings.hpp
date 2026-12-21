@@ -1,5 +1,7 @@
 #pragma once
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <string>
 #include <vector>
@@ -14,6 +16,13 @@ namespace view_settings {
         float exposure_s = 0.004f;
         float readout_s = 0.010f;
         float definition = 0.5f;
+
+        // A blade is still resolved if it sweeps less than half its width during a row's
+        // exposure. Also retain rolling-shutter distortion for fast motion at short exposures.
+        bool resolvesBlade(float speed_rad_s, float width_rad) const {
+            const float speed = std::abs(speed_rad_s);
+            return speed * exposure_s <= .5f * width_rad && speed * readout_s <= 2.f * width_rad;
+        }
     };
     constexpr float maxExposure_s = 0.030f;
     constexpr float maxReadout_s = 0.050f;

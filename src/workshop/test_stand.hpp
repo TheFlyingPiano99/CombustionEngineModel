@@ -61,6 +61,7 @@ namespace test_stand {
     // Obstacle groups the 3D view moves (or takes out of the flow) while the CFD runs.
     constexpr int engineerObstacleGroup = 1;
     constexpr int flowObstacleGroup = 2;
+    constexpr int spinnerObstacleGroup = 3;
 
     // The CFD domain around the stand: wide, tall and long enough for the engineer and the flow obstacle as well
     // as the slipstream, with room around them all. The open faces hold the ambient pressure: too close, they
@@ -352,10 +353,28 @@ namespace test_stand {
         float backplateX_m, baseX_m, tipX_m, radius_m;
     };
 
-    inline Spinner spinner(EngineSceneModel model, float propellerDiameter_m) {
-        const float hub = layout(model).propellerHubX_m;
+    inline Spinner spinner(float hub, float propellerDiameter_m) {
         const float k = propellerDiameter_m / 2.1f / unitsPerMeter;
         return {hub - 0.28f * k, hub - 0.18f * k, hub + 0.77f * k, 0.56f * k};
+    }
+
+    inline std::vector<CFD_simulation::Obstacle> spinnerObstacles(float hubX_m, float propellerDiameter_m,
+                                                                  SpinnerShape shape) {
+        using Obstacle = CFD_simulation::Obstacle;
+        std::vector<Obstacle> parts;
+        const auto cone = spinner(hubX_m, propellerDiameter_m);
+        const auto spinnerPart = [&](float from, float to, float r0, float r1) {
+            Obstacle obstacle{Obstacle::Shape::cylinder, {from, 0, 0}, {to, 0, 0}, r0, true};
+            obstacle.radiusB_m = r1;
+            obstacle.margin_cells = .25f;
+            obstacle.group = spinnerObstacleGroup;
+            parts.push_back(obstacle);
+        };
+        // Approximate the selected spinner profile with two frustums.
+        const float mid = cone.baseX_m + 0.6f * (cone.tipX_m - cone.baseX_m);
+        spinnerPart(cone.backplateX_m, mid, cone.radius_m, cone.radius_m * spinnerProfile(shape, .6f));
+        spinnerPart(mid, cone.tipX_m, cone.radius_m * spinnerProfile(shape, .6f), 0.0f);
+        return parts;
     }
 
     /*
@@ -367,7 +386,9 @@ namespace test_stand {
     template <class T>
     CFD_simulation::Settings airflowSettings(EngineSceneModel model, float propellerDiameter_m,
                                              const EngineerGirl& engineer, const EngineLayout<T>& engine,
-                                             const FlowObstaclePose& obstaclePose = {}) {
+                                             const FlowObstaclePose& obstaclePose = {},
+                                             SpinnerShape shape = SpinnerShape::ogive,
+                                             std::optional<float> hubX_m = {}) {
         using Obstacle = CFD_simulation::Obstacle;
         using Vec3 = CFD_simulation::Vec3;
         const auto stand = layout(model);
@@ -424,17 +445,8 @@ namespace test_stand {
                 settings.obstacles.push_back(obstacle);
             }
         }
-        const auto cone = spinner(model, propellerDiameter_m);
-        const auto spinnerPart = [&](float from, float to, float r0, float r1) {
-            Obstacle obstacle{Obstacle::Shape::cylinder, {from, 0, 0}, {to, 0, 0}, r0, true};
-            obstacle.radiusB_m = r1;
-            obstacle.margin_cells = margin_cells;
-            settings.obstacles.push_back(obstacle);
-        };
-        // The cone's profile r = R sqrt(1 - t^3) in two frustums.
-        const float mid = cone.baseX_m + 0.6f * (cone.tipX_m - cone.baseX_m);
-        spinnerPart(cone.backplateX_m, mid, cone.radius_m, cone.radius_m * std::sqrt(1 - 0.216f));
-        spinnerPart(mid, cone.tipX_m, cone.radius_m * std::sqrt(1 - 0.216f), 0.0f);
+        for (auto part : spinnerObstacles(hubX_m.value_or(stand.propellerHubX_m), propellerDiameter_m, shape))
+            settings.obstacles.push_back(part);
         for (auto part : engineer.airflowObstacles()) {
             part.group = engineerObstacleGroup;
             settings.obstacles.push_back(part);

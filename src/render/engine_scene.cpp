@@ -79,7 +79,7 @@ namespace {
     }
 
     void tube(Mesh& mesh, Vector3 a, Vector3 b, float r0, float r1, Vector4 material, bool caps = true,
-              int sides = 10) {
+              int sides = 10, float rimWidth = 0) {
         const auto delta = Vector3Subtract(b, a);
         const float length = Vector3Length(delta);
         if (length < 1e-7f) return;
@@ -99,7 +99,16 @@ namespace {
                                                                    Vector3Scale(tangent, std::sin(angle))));
             if (r1 > 0) smoothQuad(mesh, prev[0], next[0], next[1], prev[1]);
             else mesh.insert(mesh.end(), {prev[0], next[0], prev[1]});
-            if (caps) {
+            if (rimWidth > 0) {
+                // A retaining lip is an annulus, not a second disc coplanar with the casing.
+                auto inner = [=](Vector3 p, Vector3 center, float radius) {
+                    return Vector3Lerp(p, center, rimWidth / radius);
+                };
+                const auto p = prev[0].position, q = next[0].position;
+                const auto s = prev[1].position, t = next[1].position;
+                quad(mesh, p, inner(p,a,r0), inner(q,a,r0), q, material);
+                quad(mesh, s, t, inner(t,b,r1), inner(s,b,r1), material);
+            } else if (caps) {
                 tri(mesh, a, next[0].position, prev[0].position, material);
                 if (r1 > 0) tri(mesh, b, prev[1].position, next[1].position, material);
             }
@@ -143,12 +152,13 @@ namespace {
         turns the blade about its span, and the sections are cambered airfoils thinning toward the tip.
     */
     void blade(Mesh& mesh, Vector3 hub, Matrix spin, float radius, float pitchToDiameter, float pitchOffset_rad,
-               Vector4 paint, Vector4 tipPaint, float chordScale) {
+               Vector4 paint, Vector4 tipPaint, float chordScale, BladeType type) {
         constexpr auto& stations = propellerBladeStations;
         constexpr float profile[] = {0.0f, 0.02f, 0.07f, 0.16f, 0.30f, 0.48f, 0.66f, 0.84f, 1.0f};
         constexpr int sides = std::size(profile);
         const float pitchPerRadius = 2 * pitchToDiameter;
-        const auto section = [&](const PropellerBladeStation& s) {
+        const auto section = [&](const PropellerBladeStation& station) {
+            const auto s = bladeSection(type, station.radiusFraction);
             std::array<Vector3, 2 * sides - 2> ring;
             const float beta = std::atan(pitchPerRadius / (tau * s.radiusFraction)) + pitchOffset_rad;
             const float chord = s.chordFraction * radius * chordScale;
@@ -156,9 +166,7 @@ namespace {
             const Vector3 suction{std::cos(beta), std::sin(beta), 0};     // faces forward
             for (int i = 0; i < sides; ++i) {
                 const float x = profile[i];
-                const float half = 5 * s.thicknessRatio * (0.2969f * std::sqrt(x) - 0.126f * x - 0.3516f * x * x
-                                                      + 0.2843f * x * x * x - 0.1036f * x * x * x * x);
-                const float camber = 0.25f * s.thicknessRatio * 4 * x * (1 - x) * std::min(1.0f, 3 * (s.radiusFraction - 0.1f));
+                const auto [camber, half] = bladeProfile(s, x);
                 const auto at = [&](float normal) {
                     const Vector3 local = Vector3Add(Vector3Add({0, 0, s.radiusFraction * radius},
                         Vector3Scale(alongChord, (x - 0.35f) * chord)), Vector3Scale(suction, normal * chord));
@@ -209,14 +217,17 @@ namespace {
     }
 
     // Ogive spinner from the backplate at x0 to the point at x1.
-    void spinner(Mesh& mesh, float x0, float x1, float radius, Vector4 material) {
+    void spinner(Mesh& mesh, float x0, float x1, float radius, Vector4 material, SpinnerShape shape) {
         constexpr int segments = 12, sides = 24;
         const auto point = [&](int i, int j) {
             const float t = std::sin((tau / 4) * float(i) / segments);
-            const float r = radius * std::sqrt(std::max(0.f, 1 - t*t*t));
+            const float r = radius * spinnerProfile(shape, t);
             const float angle = tau * float(j % sides) / sides;
             const float y = r * std::cos(angle), z = r * std::sin(angle);
-            const auto n = Vector3Normalize({1.5f * radius * radius * t*t / (x1-x0), y, z});
+            const float slope = shape == SpinnerShape::rounded ? t : 1.5f*t*t;
+            const auto n = shape == SpinnerShape::pointed
+                ? Vector3Normalize({radius / (x1-x0), std::cos(angle), std::sin(angle)})
+                : Vector3Normalize({slope * radius * radius / (x1-x0), y, z});
             return EngineSceneVertex{{x0 + t*(x1-x0), y, z}, n, material};
         };
         for (int j = 0; j < sides; ++j) {
@@ -382,9 +393,10 @@ namespace {
                 tube(mesh, a, b, rA, rB, material(part.finish), true, 20);
                 if (rA > .085f * unitsPerMeter && Vector3Distance(a,b) > .04f * unitsPerMeter) {
                     const auto axis = Vector3Normalize(Vector3Subtract(b,a));
-                    const float lip = .006f * unitsPerMeter;
-                    tube(mesh, a, Vector3Add(a,Vector3Scale(axis,lip)), rA+lip, rA+lip, dark, true, 20);
-                    tube(mesh, Vector3Subtract(b,Vector3Scale(axis,lip)), b, rB+lip, rB+lip, steel, false, 20);
+                    // Keep the inside shoulder clear of the volute's recessed face.
+                    const float lip = .004f * unitsPerMeter;
+                    tube(mesh, a, Vector3Add(a,Vector3Scale(axis,lip)), rA+lip, rA+lip, dark, false, 20, lip);
+                    tube(mesh, Vector3Subtract(b,Vector3Scale(axis,lip)), b, rB+lip, rB+lip, steel, false, 20, lip);
                 }
                 continue;
             }
@@ -618,9 +630,7 @@ namespace {
         if (!state.layout) {
             return outlets;
         }
-        const float plumeSize = state.model == EngineSceneModel::v8    ? 1.0f
-                                : state.model == EngineSceneModel::v12 ? 0.45f
-                                                                       : 0.3f;
+        const float plumeSize = state.layout->plumeSize;
         const auto& pipes = state.layout->pipes;
         for (std::size_t i = 0; i < pipes.size(); ++i) {
             const auto& route = pipes[i];
@@ -1734,15 +1744,6 @@ namespace {
         }
     }
 
-    // Exhaust gas flow of the model relative to a V8 bank: the plume gains are tuned on the V8.
-    float exhaustFlowScale(EngineSceneModel model) {
-        switch (model) {
-        case EngineSceneModel::v12: return 0.21f;
-        case EngineSceneModel::singleTwoStroke: return 12.0f;
-        default: return 1.0f;
-        }
-    }
-
     /*
         The fixed test stand under the engine mounts: a deck, two bearers on four splayed posts with diagonal
         braces, and rubber isolators up to the moving lugs. Members scale with the engine, sized on the V8's.
@@ -1896,7 +1897,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     } else if (state.time_s > previous.time_s) {
         const double dt = state.time_s - previous.time_s;
         const float response = float(-std::expm1(-dt / 0.075));
-        const double scale = exhaustFlowScale(state.model);
+        const double scale = state.layout ? state.layout->exhaustFlowScale : 1;
         for (std::size_t bank = 0; bank < plumes.size(); ++bank) {
             const auto& pipe = state.exhaust[bank];
             const double flow = std::max(0.0, (pipe.dischargedMass_kg - previous.exhaust[bank].dischargedMass_kg) / dt);
@@ -1926,7 +1927,6 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     vertices.clear();
     propellerVertices.clear();
     movingParts.assign(1, MovingPart{});
-    buildPropeller(state, propellerVertices);
     // The lamp first: it casts no shadow of its own light.
     buildLamp(vertices, state);
     shadowCasterStart = vertices.size();
@@ -2444,6 +2444,7 @@ void EngineScene::buildMesh(const EngineSceneState<float>& state, std::vector<En
     const auto groups = inside ? xrayGroups : Groups{};
     const auto outlets = exhaustOutlets(state);
     const std::size_t interiorStart = mesh.size();
+    buildPropeller(state, moving, mesh);
     if (state.layout && !inside) {
         shellParts(mesh, *state.layout);
     }
@@ -2534,28 +2535,29 @@ void EngineScene::buildMesh(const EngineSceneState<float>& state, std::vector<En
 }
 
 // The propeller at angle zero, in the block's own frame: getPropellerTransform turns and places it.
-void EngineScene::buildPropeller(const EngineSceneState<float>& state, std::vector<EngineSceneVertex>& mesh) const {
-    const auto stand = test_stand::layout(state.model);
+void EngineScene::buildPropeller(const EngineSceneState<float>& state, std::vector<EngineSceneVertex>& mesh,
+                         std::vector<EngineSceneVertex>& opaque) const {
     const float propellerDiameter_m = state.propellerDiameter_m > 0 ? state.propellerDiameter_m : 2.1f;
     const float bladeRadius = 0.5f * propellerDiameter_m * unitsPerMeter;
-    const float hubX = stand.propellerHubX_m * unitsPerMeter;
+    const float hubX = state.propellerHubX_m * unitsPerMeter;
     const Vector3 hub{hubX, 0, 0};
-    const bool wooden = state.model == EngineSceneModel::singleTwoStroke;
+    const bool wooden = state.bladeType == BladeType::wooden;
     const Vector4 paint = wooden ? Vector4{0.62f, 0.38f, 0.17f, 0} : Vector4{0.065f, 0.072f, 0.074f, -.44f};
     const Vector4 tipPaint = wooden ? Vector4{0.50f, 0.29f, 0.12f, 0} : Vector4{0.95f, 0.78f, 0.10f, 0};
     const unsigned bladeCount = std::max(1u, state.propellerBladeCount);
     for (unsigned index = 0; index < bladeCount; ++index) {
         const float angle = tau * float(index) / float(bladeCount);
         blade(mesh, hub, MatrixRotateX(angle), bladeRadius, state.propellerPitchToDiameter,
-              state.propellerPitchOffset_rad, paint, tipPaint, state.propellerChordScale);
+              state.propellerPitchOffset_rad, paint, tipPaint, state.propellerChordScale, state.bladeType);
     }
+    // The axisymmetric hub stays opaque and occludes smoke even during blade blur.
     // The spinner shares its size with the CFD body (test_stand::spinner).
-    const auto cone = test_stand::spinner(state.model, propellerDiameter_m);
+    const auto cone = test_stand::spinner(state.propellerHubX_m, propellerDiameter_m);
     const float spinnerRadius = cone.radius_m * unitsPerMeter;
-    tube(mesh, {cone.backplateX_m * unitsPerMeter, 0, 0}, {cone.baseX_m * unitsPerMeter, 0, 0}, spinnerRadius,
+    tube(opaque, {cone.backplateX_m * unitsPerMeter, 0, 0}, {cone.baseX_m * unitsPerMeter, 0, 0}, spinnerRadius,
          spinnerRadius, steel, true, 24);
-    spinner(mesh, cone.baseX_m * unitsPerMeter, cone.tipX_m * unitsPerMeter, spinnerRadius,
-            wooden ? Vector4{0.85f, 0.85f, 0.82f, 0} : Vector4{0.61f, 0.064f, 0.039f, -.66f});
+    spinner(opaque, cone.baseX_m * unitsPerMeter, cone.tipX_m * unitsPerMeter, spinnerRadius,
+            wooden ? Vector4{0.85f, 0.85f, 0.82f, 0} : Vector4{0.61f, 0.064f, 0.039f, -.66f}, state.spinner);
 }
 
 // Dust specks carried by the air, in the fixed stand frame, fading in and out.
@@ -3900,7 +3902,7 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
     ground(mesh, h.aft_m, -far, quay, -hw, yard, gravel);
     ground(mesh, h.fore_m, 5, quay, hw, yard, gravel);
     ground(mesh, h.fore_m, -hw, quay, -5, yard, gravel);
-    ground(mesh, quay, -far, far, far, sea, {0.14f, 0.38f, 0.44f, 0.25f});
+    ground(mesh, quay, -far, far, far, sea, {0.14f, 0.38f, 0.44f, -4.f});
     const Vector4 stone{0.46f, 0.44f, 0.40f, 0};
     const float slope = 2.6f / 16;
     for (const float side : {-1.0f, 1.0f}) {
@@ -3919,6 +3921,45 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
         beam(mesh, {h.fore_m - 3, y, F + 0.05f}, {h.fore_m, y, F + 0.05f}, 0.08f, 0.05f, ironwork);
         beam(mesh, {h.fore_m, y, F + 0.05f}, {h.fore_m + 16, y, F + 0.05f - 2.6f}, 0.08f, 0.05f, ironwork);
     }
+    // Opposite wharf: keep these silhouettes pale in the sea haze. All of
+    // this goes in the static hangar mesh; the water remains a single quad.
+    const float wharf = quay + 88, apron = sea + 1.65f;
+    const Vector4 slate{.23f,.32f,.35f,.72f}, tile{.54f,.31f,.23f,.65f};
+    const Vector4 plaster{.69f,.60f,.43f,.65f}, glassBlue{.26f,.39f,.42f,.7f};
+    block(mesh, {wharf+24,0,sea}, {24,174,1.65f}, slate);
+    for (int i = -10; i <= 10; ++i) {
+        const float y = i * 16.f;
+        const float faceX = wharf + 6 + 4 * hash01(unsigned(i+10));
+        const float eave = apron + 4 + 3 * hash01(unsigned(i+24));
+        const auto roof = i % 3 ? tile : slate;
+        block(mesh, {faceX+9,y,(apron+eave)/2}, {9,7.88f,(eave-apron)/2}, i%4 ? plaster : tile);
+        for (const float side : {-1.f,1.f}) {
+            beam(mesh, {faceX+9,y+8*side,eave}, {faceX+9,y,eave+2}, 9.3f,.14f,roof);
+            block(mesh, {faceX-.05f,y+4.9f*side,eave-1.6f}, {.08f,2.1f,.65f}, glassBlue);
+        }
+        tri(mesh, meters(faceX,y+7.88f,eave), meters(faceX,y-7.88f,eave),
+            meters(faceX,y,eave+2), i%4 ? plaster : tile);
+        block(mesh, {faceX-.08f,y,apron+1.9f}, {.1f,1.9f,1.9f}, slate);
+        if (i % 4 == 1 || i == -2) {
+            const float top = eave + 8 + 5 * hash01(unsigned(i+30));
+            rod(mesh, {faceX+13,y,apron}, {faceX+13,y,top}, .85f, tile);
+            rod(mesh, {faceX+13,y,top-.9f}, {faceX+13,y,top+.1f}, 1.f, slate);
+        }
+    }
+    for (const float y : {-78.f,-19.f,43.f,118.f}) {
+        const float x = wharf+2, z = apron + 7;
+        for (float side : {-1.f,1.f})
+            beam(mesh, {x,y+side*2.6f,apron}, {x,y+side,z}, .34f,.4f,slate);
+        block(mesh, {x,y,z}, {1.6f,2.7f,.36f}, slate);
+        block(mesh, {x,y-1,z+1.4f}, {1.25f,1.35f,1.2f}, tile);
+        block(mesh, {x-1.25f,y-1,z+1.8f}, {.1f,1.1f,.5f}, glassBlue);
+        beam(mesh, {x,y,z}, {x-5,y+11,z+8}, .32f,.36f,slate);
+        beam(mesh, {x,y-2,z}, {x,y-3,z+6}, .18f,.18f,slate);
+        rod(mesh, {x,y-3,z+6}, {x-5,y+11,z+8}, .068f,slate);
+        rod(mesh, {x-5,y+11,z+8}, {x-5,y+11,z+1}, .055f,slate);
+        block(mesh, {x-5,y+11,z+1}, {.19f,.24f,.32f}, slate);
+    }
+
     // Hills round the bay, low islands out to sea, hazy with distance.
     constexpr int hills = 64;
     const auto hillRadius = [](int k) { return 230 + 40 * hash01(std::uint32_t(k % hills) * 7u + 1u); };
@@ -4300,7 +4341,7 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
     const auto hub = meters(propX,propY,F+1.5f);
     for (float angle : {0.f,tau/2}) {
         blade(mesh,hub,MatrixMultiply(MatrixRotateX(angle),MatrixRotateZ(tau/4)),1.49f*unitsPerMeter,
-              .72f,0,{.58f,.36f,.17f,0},brass,1.f);
+              .72f,0,{.58f,.36f,.17f,0},brass,1.f,BladeType::wooden);
     }
     rod(mesh,{propX,propY-.09f,F+1.5f},{propX,propY+.09f,F+1.5f},.17f,darkTimber);
     rod(mesh,{propX,propY-.10f,F+1.5f},{propX,propY-.09f,F+1.5f},.11f,brass);

@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <deque>
 #include <map>
@@ -7,24 +8,12 @@
 #include <string>
 #include <vector>
 #include "mechanics/engine_block.hpp"
+#include "mechanics/propeller.hpp"
+#include "layout/gauge_ranges.hpp"
 #include "workshop/view_settings.hpp"
 #include "electrical/workshop_power.hpp"
 #include "editor/engine_schematic.hpp"
 #include "editor/engine_toolbox.hpp"
-
-// Scales of the engine-dependent instruments, so each engine's normal range fills the dials.
-struct EngineGaugeRanges {
-    float tachometerMaximum_rpm = 2500;
-    float tachometerStep_rpm = 500;
-    float tachometerGreenFrom_rpm = 900;
-    float tachometerGreenTo_rpm = 1700;
-    float tachometerRedFrom_rpm = 2000;
-    float overspeedWarning_rpm = 2300;            // well into the red arc
-    float powerMaximum_kW = 200;
-    float powerStep_kW = 50;
-    float fuelFlowMaximum_kg_h = 50;
-    float fuelFlowStep_kg_h = 10;
-};
 
 // Blade angles at 0.75 radius of a variable-pitch propeller, in degrees.
 struct PropellerPitchReading {
@@ -33,7 +22,8 @@ struct PropellerPitchReading {
     float fineStop_deg = 0;
     float coarseStop_deg = 0;
     float design_deg = 0;                         // the propeller's design pitch
-    float governorRPM = 0;                       // zero for manual pitch
+    float governorRPM = 0;                       // retained while the governor is off
+    bool governorEnabled = false;
 };
 
 // Inertia starter: the flywheel winding up and the jaw cranking the engine.
@@ -102,7 +92,8 @@ struct EditorReading {
 };
 
 struct AudioReading {
-    float volume = 0;                             // volume lever position (0..1)
+    float volume = 0;                             // master volume (0..1)
+    float ambience = 0;                           // quay and workshop volume (0..1)
     bool muted = false;
     bool tipVortexSound = true;                   // propeller tip vortex sound switched on
     bool propwashSound = true;                    // propwash sound switched on
@@ -151,12 +142,12 @@ struct EngineDashboardData {
     bool overspeed = false;
     bool instrumentBusPowered = true;            // the feed for electrically driven gauges
     std::optional<ElectricsReading> electrics;    // empty without an electrical system
+    std::optional<PropellerParameters<float>> propellerDesign;
     std::optional<EditorReading> editor;          // the editor dialog's rows; empty while the editor is closed
     const EngineSceneState<float>* schematicScene = nullptr; // borrowed for draw()
     std::optional<engine_editor::PartRef> editorSelection;
     std::optional<SuperchargerReading> supercharger;   // empty without a supercharger: no boost gauges
     bool slowCrank = false;                       // the slow-cranking drive turns the propeller
-    bool clutchEngaged = false;
     bool paused = false;
     std::vector<bool> magnetosEnabled;
     std::vector<float> exhaustPressureWave_kPa;   // most recent exhaust pressure samples, oldest first
@@ -169,21 +160,25 @@ struct EngineControlInput {
     float throttleChange = 0;                     // change of the throttle position (0..1) this frame
     float mixtureChange = 0;                      // change of the mixture setting (0..1) this frame
     float volumeChange = 0;                       // change of the volume lever (0..1) this frame
-    float gearRatioChange = 0;                    // change of the propeller gear ratio this frame
     int audioBufferChange = 0;                    // steps up / down the audio buffer sizes this frame
     int audioSampleRateChange = 0;                // steps up / down the audio sample rates this frame
+    bool toggleGovernor = false;
+    float governorRPMChange = 0;
+    float appliedRatio = 1;                       // only consumed with applyPropeller
+    float appliedGovernorMaximum_rpm = 0;
     float pitchChange_deg = 0;                    // change of the commanded propeller blade angle this frame
     std::optional<float> throttlePosition;        // set while a lever is dragged with the mouse
     std::optional<float> mixturePosition;
     std::optional<float> radiatorPosition;
     std::optional<float> volumePosition;
+    std::optional<float> ambiencePosition;
+    bool switchClicked = false;
     bool toggleMute = false;
     bool toggleTipVortexSound = false;
     bool togglePropwashSound = false;
     int starterSwitch = 0;                        // +1 held up (engage / crank), -1 held down (wind), 0 released
     std::vector<std::size_t> toggledMagnetos;
     bool toggleAllMagnetos = false;
-    bool toggleClutch = false;
     bool togglePause = false;
     enum class SupplyControl { none, lamp, tap, diode, regulator };
     SupplyControl supplyControl = SupplyControl::none;
@@ -203,6 +198,8 @@ struct EngineControlInput {
     std::optional<engine_editor::PartRef> schematicSelection; // PartKind::none clears selection
     std::optional<engine_editor::ToolboxEdit> toolboxEdit;
     bool deleteSelection = false;
+    bool saveEngine = false, loadEngine = false;
+    std::optional<PropellerParameters<float>> applyPropeller;
 };
 
 /*
@@ -213,7 +210,6 @@ struct EngineControlInput {
         Up / Down          throttle open / close (hold; Shift for fine steps), PageUp / PageDown full / idle
         Right / Left       mixture richer / leaner (hold; Shift for fine steps)
         + / -              volume up / down (also on the numeric keypad), V mute
-        G / Shift+G        propeller gear ratio up / down
         ] / [              propeller blade pitch coarser / finer (hold; Shift for slow) on a variable-pitch
                            propeller: from the fine stop, the blades near zero lift and almost no drag, to the
                            coarse stop, the blades stalled and absorbing about twice the design power
@@ -229,16 +225,14 @@ struct EngineControlInput {
         U / H              supercharger clutch in / out, supercharger low / high gear (engines with one)
         N                  slow cranking on / off: a drive turns the propeller at a few rpm, to watch the
                            engine's insides move
-        C                  clutch engage / disengage
         P or Space         pause / resume
         R                  reset the engine
         E / Shift+E        next / previous engine type
         A / Shift+A        next / previous engineer avatar
         Esc                open the pause menu in the workshop; quit the standalone dashboard
     Mouse: drag the levers, click the magneto switches, hold the starter
-    switch up or down (or the electric starter button), click the gear ratio arrows or turn the mouse wheel over the
-    gear ratio window, click the arrows on the engine name plate, the AUDIO menu buffer and sample rate controls (or turn
-    the mouse wheel over them), hold the pitch plate's arrows (or turn the mouse wheel over it).
+    switch up or down (or the electric starter button), click the arrows on the engine name plate, the AUDIO menu buffer and sample rate controls (or turn
+    the mouse wheel over them), toggle the governor and hold the active pair of push buttons.
 
     PLOTS and ELECTRIC replace the instrument face. RETURN restores the instruments.
     The CAMERA, SMOKE, AVATAR, OBSTACLE and AUDIO buttons in the header open floating dialogs for the 3D view: drag them by
@@ -274,6 +268,9 @@ public:
 #endif
 
     void clearHistory() { history.clear(); }
+    using SchematicEdit = engine_schematic::CardEdit;
+    std::vector<SchematicEdit> drawing() const;
+    void restoreDrawing(const std::string& name, std::vector<SchematicEdit> edits);
     void resetSchematic();
     void removeSchematicParts(const std::vector<engine_editor::PartRef>& removed,
                               const std::vector<std::size_t>& vesselInSnapshot);
@@ -315,21 +312,21 @@ private:
     void drawSchematic(const EngineDashboardData& data, float top);
     void readSchematicInput(EngineControlInput& input);
 
-    struct SchematicEdit {
-        engine_schematic::Node component;
-        std::optional<engine_schematic::Point> position;
-        std::string label;
-    };
     SchematicEdit& schematicEditFor(const engine_schematic::Node& component);
     std::map<std::string, std::vector<SchematicEdit>> schematicEdits;
     std::string schematicEngine;
     std::optional<std::size_t> schematicDragged, schematicRenamed;
-    std::array<float, 2> schematicGrab{};
+    std::array<float, 2> schematicGrab{}, lastClickPosition{};
+    std::optional<std::size_t> lastCardClick;
+    std::chrono::steady_clock::time_point lastClickTime;
+    std::optional<PropellerParameters<float>> shownPropeller, propellerDraft;
+    void drawPropellerPage() const;
+    void readPropellerPage(EngineControlInput& input);
     std::string schematicNameDraft;
     std::optional<engine_editor::Tool> schematicTool;
     std::optional<engine_editor::PartKey> toolStart;
     DevicePin toolStartPin = DevicePin::a;
-    bool schematicNameSelected = false;
+    bool schematicNameSelected = false, schematicPanning = false;
     std::shared_ptr<const EngineLayout<float>> schematicLayout;
     engine_schematic::Graph schematicGraph;
     engine_schematic::Placement schematicPlacement;
@@ -353,6 +350,10 @@ private:
     std::string shownAvatarName;
     std::optional<ElectricsReading> shownElectrics;
     std::optional<EditorReading> shownEditor;
+    float shownRatio = 1, draftRatio = 1;
+    EngineGaugeRanges shownGauges;
+    float draftGovernorMaximum_rpm = 0;
+    bool governorOn = false;
     bool pitchShown = false;                      // the last frame drew the propeller pitch plate
     bool superchargerShown = false;               // the last frame drew the supercharger switches
     std::array<float, 12> needles{};               // damped instrument needle positions

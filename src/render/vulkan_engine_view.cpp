@@ -1,7 +1,10 @@
 #include <raylib.h>  // ahead of raymath, for its image decoders
 #include "render/vulkan_engine_view.hpp"
 #include "render/engine_scene.hpp"
+#include "layout/propeller_geometry.hpp"
+#include <span>
 #include "ui/gui.hpp"
+#include "editor/engine_dialog.hpp"
 #include "workshop/workshop_layout.hpp"
 #include "audio/workshop_radio.hpp"
 #include "ui/workshop_ui.hpp"
@@ -260,7 +263,7 @@ struct VulkanEngineView::Impl {
     float radioFrequency_kHz = 950;
     float radioSupply = 0;
     std::string radioMessage;
-    bool mainMenu = true, enteredWorkshop = false, guiVisible = true, chromeCapture = false;
+    bool mainMenu = true, enteredWorkshop = false, overlaysVisible = true, chromeCapture = false;
     bool panelCapture = false;
     bool cameraReady = false;
     Vector2 lastWindowMouse{}, windowMouse{};
@@ -485,7 +488,7 @@ struct VulkanEngineView::Impl {
     }
 
     std::array<Rectangle, workshopMenus.size()> workshopMenuButtons() const {
-        return {{{18, 60, 87, 30}, {113, 60, 76, 30}, {197, 60, 82, 30}, {287, 60, 104, 30}, {399, 60, 76, 30}}};
+        return {{{18, 18, 87, 34}, {113, 18, 76, 34}, {197, 18, 82, 34}, {287, 18, 104, 34}, {399, 18, 76, 34}}};
     }
 
     Vector2 chromeMouse() const {
@@ -641,7 +644,7 @@ struct VulkanEngineView::Impl {
 
     EngineControlInput readControls(GUI& gui, std::size_t magnetos, bool hasCooling, float seconds) {
         static_assert(int(KEY_ESCAPE) == GLFW_KEY_ESCAPE && int(KEY_KP_ENTER) == GLFW_KEY_KP_ENTER &&
-                      int(MOUSE_BUTTON_LEFT) == GLFW_MOUSE_BUTTON_LEFT && int(MOUSE_BUTTON_MIDDLE) == GLFW_MOUSE_BUTTON_MIDDLE);
+                      int(MOUSE_BUTTON_LEFT) == GLFW_MOUSE_BUTTON_LEFT && int(MOUSE_BUTTON_RIGHT) == GLFW_MOUSE_BUTTON_RIGHT);
         uiInput.pressed.fill(false);
         uiInput.repeated.fill(false);
         uiInput.clicked.fill(false);
@@ -660,7 +663,7 @@ struct VulkanEngineView::Impl {
             tuningRadio = adjustingVolume = false;
             return {};
         }
-        chromeHeight = std::max(float(workshop_ui::height), 500.0f * windowHeight / windowWidth);
+        chromeHeight = std::max(float(workshop_ui::height), 980.0f * windowHeight / windowWidth);
         chromeWidth = chromeHeight * float(windowWidth) / windowHeight;
         double x, y;
         glfwGetCursorPos(window.get(), &x, &y);
@@ -669,10 +672,10 @@ struct VulkanEngineView::Impl {
         const auto mouse = chromeMouse();
         const bool leftClick = uiInput.clicked[GLFW_MOUSE_BUTTON_LEFT];
         const bool leftHeld = uiInput.buttons[GLFW_MOUSE_BUTTON_LEFT];
-        const bool middleHeld = uiInput.buttons[GLFW_MOUSE_BUTTON_MIDDLE];
+        const bool rightHeld = uiInput.buttons[GLFW_MOUSE_BUTTON_RIGHT];
         const bool escape = uiInput.pressed[GLFW_KEY_ESCAPE];
         if (!leftHeld) chromeCapture = false;
-        if (!leftHeld && !middleHeld) panelCapture = false;
+        if (!leftHeld && !rightHeld) panelCapture = false;
         if (mainMenu) {
             const auto buttons = menuButtons();
             const bool start = CheckCollisionPointRec(mouse, buttons[0]);
@@ -684,7 +687,7 @@ struct VulkanEngineView::Impl {
                 mainMenu = false;
                 if (!enteredWorkshop) {
                     enteredWorkshop = true;
-                    setAnchor(Anchor::console);
+                    setAnchor(Anchor::engine);
                 }
             }
             applyCursor();
@@ -692,7 +695,7 @@ struct VulkanEngineView::Impl {
         }
 
         workshop_ui::Frame scope(consoleCanvas, uiInput);
-        if (escape) {
+        if (escape && !uiInput.escapeReserved) {
             mainMenu = true;
             chromeCapture = panelCapture = dragging = clickCandidate = false;
             floorDrag.reset();
@@ -715,12 +718,12 @@ struct VulkanEngineView::Impl {
         const auto nav = navigation();
         for (std::size_t i = 0; i < nav.size(); ++i) {
             const auto button = Toolbar(i);
-            if ((!guiVisible && button != Toolbar::visibility) || !CheckCollisionPointRec(mouse, nav[i])) continue;
+            if ((!overlaysVisible && button != Toolbar::visibility) || !CheckCollisionPointRec(mouse, nav[i])) continue;
             overChrome = true;
             if (leftClick && !panelCapture) {
                 chromeCapture = true;
                 if (button == Toolbar::visibility) {
-                    guiVisible = !guiVisible;
+                    overlaysVisible = !overlaysVisible;
                     gui.cancelInteraction();
                 } else {
                     constexpr std::array stations{Anchor::engine, Anchor::console, Anchor::desk, Anchor::radio};
@@ -732,7 +735,7 @@ struct VulkanEngineView::Impl {
             setAnchor(newAnchor);
             gui.cancelInteraction();
         }
-        if (guiVisible && !panelCapture && !dragging && !floorDrag) {
+        if (overlaysVisible && !panelCapture && !dragging && !floorDrag) {
             const auto menus = workshopMenuButtons();
             for (std::size_t i = 0; i < menus.size(); ++i) {
                 if (!CheckCollisionPointRec(mouse, menus[i])) continue;
@@ -793,14 +796,13 @@ struct VulkanEngineView::Impl {
         uiInput.mouse = outsidePanel;
         uiInput.delta = {};
         consoleCanvas.bounds = {0, 0, workshop_ui::width, workshop_ui::height};
-        if (active && (guiVisible || anchor == Anchor::radio) && cameraReady && !chromeCapture &&
-                (!overChrome || panelCapture)) {
+        if (active && cameraReady && !chromeCapture && (!overChrome || panelCapture)) {
             const auto p = panelMouse(surfaces[*active], windowMouse);
             if (panelCapture || CheckCollisionPointRec(p, consoleCanvas.bounds)) {
                 const auto old = panelMouse(surfaces[*active], lastWindowMouse);
                 uiInput.mouse = p;
                 uiInput.delta = Vector2Subtract(p, old);
-                if (leftClick || uiInput.clicked[GLFW_MOUSE_BUTTON_MIDDLE]) panelCapture = true;
+                if (leftClick || uiInput.clicked[GLFW_MOUSE_BUTTON_RIGHT]) panelCapture = true;
             }
         }
         if (anchor == Anchor::radio) {
@@ -820,7 +822,7 @@ struct VulkanEngineView::Impl {
             radioFrequency_kHz = std::clamp(radioFrequency_kHz + movement,
                                             workshop_radio::minFrequency_kHz, workshop_radio::maxFrequency_kHz);
         }
-        auto result = gui.readInput(magnetos, hasCooling, anchor == Anchor::desk, (guiVisible && anchor == Anchor::desk) || scene.getXRay(),
+        auto result = gui.readInput(magnetos, hasCooling, anchor == Anchor::desk, anchor == Anchor::desk || scene.getXRay(),
                                     anchor == Anchor::console);
         using Supply = EngineControlInput::SupplyControl;
         const auto adjust = [&](float& value, float step, float low, float high) {
@@ -893,16 +895,15 @@ struct VulkanEngineView::Impl {
                 workshop_ui::Frame scope(radioCanvas, uiInput);
                 drawRadio();
             }
-            if (guiVisible) {
-                workshop_ui::Input passive;
-                {
-                    workshop_ui::Frame scope(consoleCanvas, active == 0 ? uiInput : passive);
-                    gui.draw(data, false, active == 0);
-                }
-                {
-                    workshop_ui::Frame scope(deskCanvas, active == 1 ? uiInput : passive);
-                    gui.draw(data, true, active == 1);
-                }
+            // The console and drafting desk are physical surfaces, not screen overlays.
+            workshop_ui::Input passive;
+            {
+                workshop_ui::Frame scope(consoleCanvas, active == 0 ? uiInput : passive);
+                gui.draw(data, false, active == 0);
+            }
+            {
+                workshop_ui::Frame scope(deskCanvas, active == 1 ? uiInput : passive);
+                gui.draw(data, true, active == 1);
             }
         }
         chromeCanvas.start(chromeWidth, chromeHeight);
@@ -942,13 +943,13 @@ struct VulkanEngineView::Impl {
                      cx, chromeHeight - 76, 13, mutedIvory);
         } else {
             const auto nav = navigation();
-            if (guiVisible) {
+            if (overlaysVisible) {
                 const auto previousMouse = std::exchange(uiInput.mouse, chromeMouse());
                 gui.drawWorkshopMenus(data);
                 uiInput.mouse = previousMouse;
                 const auto menus = workshopMenuButtons();
                 for (std::size_t i = 0; i < menus.size(); ++i) {
-                    button(menus[i], workshopCaptions[i], gui.workshopMenuOpen(workshopMenus[i]), 14);
+                    button(menus[i], workshopCaptions[i], gui.workshopMenuOpen(workshopMenus[i]), 15);
                 }
                 button(nav[0], "ENGINE", anchor == Anchor::engine, 15);
                 button(nav[1], "CONSOLE", anchor == Anchor::console, 15);
@@ -965,8 +966,8 @@ struct VulkanEngineView::Impl {
                 rectangle({18, chromeHeight - 43, tipWidth + 20, 27}, {29, 36, 38, 222});
                 text(tip, {28, chromeHeight - 36}, 14, ivory);
             }
-            button(nav[std::size_t(Toolbar::visibility)], guiVisible ? "HIDE GUI" : "SHOW GUI", guiVisible, 15);
-            if (anchor == Anchor::radio && radioOn && !radioMessage.empty()) {
+            button(nav[std::size_t(Toolbar::visibility)], overlaysVisible ? "HIDE GUI" : "SHOW GUI", overlaysVisible, 15);
+            if (overlaysVisible && anchor == Anchor::radio && radioOn && !radioMessage.empty()) {
                 text(radioMessage.c_str(), {28, chromeHeight - 68}, 14, ivory);
             }
         }
@@ -1850,7 +1851,13 @@ struct VulkanEngineView::Impl {
         const auto meshCount = uint32_t(scene.getMeshVertexCount());
         const auto dustStart = uint32_t(scene.getDustVertexStart());
         const auto total = uint32_t(vertices.size());
-        const auto& moving = scene.getPropellerVertices();
+        // Resolved blades need real scene depth so smoke behind them stays hidden. Leave their
+        // posed vertices in the opaque draw and upload only the remaining parts for shutter sampling.
+        constexpr float radius = .75f;
+        const float width_rad = bladeSection(state.bladeType, radius).chordFraction * state.propellerChordScale / radius;
+        const auto solidBlades = camera.resolvesBlade(state.propellerSpeed_rad_s, width_rad)
+                               ? uint32_t(scene.getBladeVertexCount()) : 0u;
+        const auto moving = std::span(scene.getPropellerVertices()).subspan(solidBlades);
         const auto partCount = uint32_t(std::max<std::size_t>(scene.getMovingPartCount(), 1));
         const auto glassStart = uint32_t(scene.getGlassVertexStart());
         const auto glassCount = total - glassStart;
@@ -1946,7 +1953,8 @@ struct VulkanEngineView::Impl {
         }
 
         Matrix viewProjection;
-        const auto camera = cameraPush(viewProjection);
+        auto camera = cameraPush(viewProjection);
+        camera.eye.w = float(state.time_s); // canal paint animation, frozen when paused
         createUi(data, gui);
         uploadUi();
         glassDrawOrder.clear();
@@ -2020,7 +2028,7 @@ struct VulkanEngineView::Impl {
         command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipelineLayout, 0, lightingSet, {});
         command->bindVertexBuffers(0, *vertexBuffer, vk::DeviceSize(0));
         command->pushConstants(*pipelineLayout, cameraStages, 0, sizeof(camera), &camera);
-        command->draw(blurring ? propellerStart : meshCount, 1, 0, 0);
+        command->draw(blurring ? propellerStart + solidBlades : meshCount, 1, 0, 0);
         if (dustStart > meshCount) {
             command->draw(dustStart - meshCount, 1, meshCount, 0);
         }
@@ -2132,9 +2140,33 @@ struct VulkanEngineView::Impl {
 VulkanEngineView::VulkanEngineView(const std::filesystem::path& avatarPath, std::optional<bool> clothSkirt)
     : impl(std::make_unique<Impl>(avatarPath, clothSkirt)) {}
 VulkanEngineView::~VulkanEngineView() = default;
+std::optional<std::filesystem::path> VulkanEngineView::chooseEngineFile(bool save) {
+    // Otherwise GLFW minimizes the fullscreen owner when the modal dialog
+    // gets focus, which can hide the dialog along with it.
+    struct Restore {
+        GLFWwindow* window;
+        int previous;
+        ~Restore() { glfwSetWindowAttrib(window, GLFW_AUTO_ICONIFY, previous); }
+    } restore{impl->window.get(), glfwGetWindowAttrib(impl->window.get(), GLFW_AUTO_ICONIFY)};
+    glfwSetWindowAttrib(restore.window, GLFW_AUTO_ICONIFY, GLFW_FALSE);
+    return engine_document::chooseFile(save);
+}
+
 bool VulkanEngineView::isOpen() const { return glfwWindowShouldClose(impl->window.get()) == GLFW_FALSE; }
-bool VulkanEngineView::guiVisible() const { return impl->guiVisible; }
 bool VulkanEngineView::inMainMenu() const { return impl->mainMenu; }
+spatial::Listener VulkanEngineView::audioListener() const {
+    const auto point = [](Vector3 v, float scale = 1.f) -> spatial::Point {
+        return {v.x / scale, v.y / scale, v.z / scale};
+    };
+    constexpr float u = test_stand::unitsPerMeter;
+    const auto station = impl->station().value_or(0);
+    const auto& hall = impl->scene.getLighting();
+    const float floor = hall.hallMin.z / u;
+    return {point(impl->rayEye, u), point(impl->rayRight), point(impl->rayForward), point(impl->rayUp),
+            point(impl->surfaces[station].center, u), point(impl->surfaces[2].center, u),
+            {hall.hallMax.x / u + 3, 3, floor - .5f}, {-8, hall.hallMin.y / u + .7f, floor + 1}};
+}
+
 const WorkshopPower& VulkanEngineView::workshopPower() const { return impl->powerSettings; }
 bool VulkanEngineView::isRadioOn() const { return impl->radioOn; }
 float VulkanEngineView::getRadioFrequency_kHz() const { return impl->radioFrequency_kHz; }

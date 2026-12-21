@@ -1,4 +1,5 @@
 #pragma once
+#include "layout/propeller_geometry.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -123,32 +124,7 @@ struct AirfoilPolar {
     }
 };
 
-// Blade planform shared with the 3D view: chord / tip radius and thickness / chord along r / R.
-struct PropellerBladeStation {
-    float radiusFraction;
-    float chordFraction;
-    float thicknessRatio;
-};
 
-inline constexpr std::array<PropellerBladeStation, 12> propellerBladeStations{{
-    {0.10f, 0.075f, 0.95f}, {0.18f, 0.085f, 0.70f}, {0.26f, 0.125f, 0.36f}, {0.36f, 0.160f, 0.22f},
-    {0.48f, 0.178f, 0.15f}, {0.60f, 0.182f, 0.12f}, {0.72f, 0.172f, 0.10f}, {0.82f, 0.152f, 0.085f},
-    {0.90f, 0.124f, 0.075f}, {0.95f, 0.096f, 0.07f}, {0.985f, 0.058f, 0.07f}, {1.0f, 0.020f, 0.07f}}};
-
-inline PropellerBladeStation propellerBladeStation(float radiusFraction) {
-    const auto& s = propellerBladeStations;
-    if (radiusFraction <= s.front().radiusFraction) {
-        return s.front();
-    }
-    for (std::size_t i = 1; i < s.size(); ++i) {
-        if (radiusFraction <= s[i].radiusFraction) {
-            const float t = (radiusFraction - s[i - 1].radiusFraction) / (s[i].radiusFraction - s[i - 1].radiusFraction);
-            return {radiusFraction, s[i - 1].chordFraction + t * (s[i].chordFraction - s[i - 1].chordFraction),
-                    s[i - 1].thicknessRatio + t * (s[i].thicknessRatio - s[i - 1].thicknessRatio)};
-        }
-    }
-    return s.back();
-}
 
 /*
     Variable pitch hub. The blade angle is measured at 0.75 R; changing it turns every section by the same
@@ -165,18 +141,15 @@ enum class PropellerPitchMode { manual, constantSpeed, feathered };
 template<class T>
 struct PropellerPitchControlParameters {
     static constexpr T degree = std::numbers::pi_v<T> / T(180);
-    // Relative to the design blade angle. For the usual 0.8 pitch to diameter (18.8 degrees at 0.75 R) the fine
-    // stop leaves the blades near zero lift on the test stand, absorbing about a tenth of the design power, and
-    // the coarse stop takes about twice the design power, the blades well into the stall.
-    T fineStop_rad = T(-21) * degree;
-    T coarseStop_rad = T(24) * degree;
+    // All hubs share the same operating angles at 75% radius, independent of blade twist.
+    static constexpr T minimumAngle_rad = T(0);
+    static constexpr T maximumAngle_rad = T(65) * degree;
     T featheredAngle_rad = T(86) * degree;  // absolute blade angle at 0.75 R
     T actuatorRate_rad_s = T(12) * degree;
     T governorGain = T(0.02);               // pitch rate (rad/s) per propeller speed error (rad/s)
 
     void validate() const {
-        if (!std::isfinite(fineStop_rad) || !std::isfinite(coarseStop_rad) || !(fineStop_rad <= coarseStop_rad)
-            || !std::isfinite(featheredAngle_rad) || !(actuatorRate_rad_s > T(0))
+        if (!std::isfinite(featheredAngle_rad) || !(actuatorRate_rad_s > T(0))
             || !std::isfinite(actuatorRate_rad_s) || !(governorGain > T(0)) || !std::isfinite(governorGain)) {
             throw std::invalid_argument("Invalid propeller pitch control parameters");
         }
@@ -201,12 +174,22 @@ struct PropellerParameters {
     T speedOfSound_m_s = T(340);
     T flightSpeed_m_s = T(0);           // the test stand holds the engine still
     PropellerPitchControlParameters<T> pitchControl{};
+    BladeType bladeType = BladeType::standard;
+    SpinnerShape spinner = SpinnerShape::ogive;
     bool variablePitch = true;          // false: a one-piece propeller, the blades fixed at the design angle
+
+    static T pitchRatioAt75(T angle_rad) {
+        return T(.75) * std::numbers::pi_v<T> * std::tan(angle_rad);
+    }
+    T designAngle75_rad() const {
+        return std::atan(pitchToDiameter / (T(.75) * std::numbers::pi_v<T>));
+    }
 
     void validate() const {
         pitchControl.validate();
         const auto positive = [](T value) { return std::isfinite(value) && value > T(0); };
-        if (!positive(diameter_m) || bladeCount == 0 || !positive(pitchToDiameter) || !positive(chordScale)
+        if (!positive(diameter_m) || bladeCount == 0 || !positive(chordScale)
+            || !(pitchToDiameter >= T(0) && pitchToDiameter <= pitchRatioAt75(pitchControl.maximumAngle_rad))
             || !(rootFraction > T(0) && rootFraction < T(0.9)) || stationCount < 2 || !positive(airDensity_kg_m3)
             || !positive(speedOfSound_m_s) || !std::isfinite(flightSpeed_m_s)
             || !positive(airfoil.liftSlope_per_rad) || !positive(airfoil.stallAngle_rad)
@@ -230,23 +213,47 @@ class Propeller {
 public:
     explicit Propeller(const PropellerParameters<T>& parameters) : p(parameters) {
         p.validate();
+        stations.resize(p.stationCount);
+        updateGeometry();
+    }
+
+    // Desk edits leave the disc grid, wake, actuator and CFD exchange history intact.
+    void reconfigure(const PropellerParameters<T>& next) {
+        next.validate();
+        if (next.stationCount != p.stationCount || next.diameter_m != p.diameter_m || next.rootFraction != p.rootFraction)
+            throw std::invalid_argument("Live blade edits require the same propeller disc");
+        p = next;
+        updateGeometry();
+        if (!p.variablePitch) {
+            pitchMode = PropellerPitchMode::manual;
+            pitchOffset_rad = commandedPitchOffset_rad = T(0);
+        } else {
+            // A new design twist changes the offsets that reach the same absolute stops.
+            setCommandedPitchOffset_rad(commandedPitchOffset_rad);
+            setPitchOffset_rad(pitchOffset_rad);
+        }
+    }
+
+private:
+    void updateGeometry() {
+        designAngle_rad = p.designAngle75_rad();
         const T tipRadius = p.diameter_m / T(2);
         const T width = (T(1) - p.rootFraction) / T(p.stationCount);
         for (unsigned i = 0; i < p.stationCount; ++i) {
-            Station s;
+            auto& s = stations[i];
             s.fraction = p.rootFraction + (T(i) + T(0.5)) * width;
             s.radius_m = s.fraction * tipRadius;
             s.width_m = width * tipRadius;
-            const auto shape = propellerBladeStation(float(s.fraction));
+            const auto shape = bladeSection(p.bladeType, float(s.fraction));
             s.chord_m = p.chordScale * T(shape.chordFraction) * tipRadius;
             s.thicknessRatio = T(shape.thicknessRatio);
             s.pitchAngle_rad = std::atan(p.pitchToDiameter * p.diameter_m / (T(2) * std::numbers::pi_v<T> * s.radius_m));
             s.area_m2 = T(2) * std::numbers::pi_v<T> * s.radius_m * s.width_m;
             s.apparentMass_kg_m = T(8) / (T(3) * std::numbers::pi_v<T>) * p.airDensity_kg_m3 * tipRadius * s.area_m2;
-            stations.push_back(s);
         }
     }
 
+public:
     const PropellerParameters<T>& getParameters() const { return p; }
 
     void setAirflowCoupling(std::shared_ptr<PropellerAirflowCoupling> coupling) {
@@ -339,6 +346,7 @@ public:
         return airflowActive && radiatorAirSpeed_m_s >= T(0) ? std::optional<T>(radiatorAirSpeed_m_s) : std::nullopt;
     }
 
+    T getHubPosition_m() const { return hubX_m; }
     void setHubPosition_m(T hubX_m) { this->hubX_m = hubX_m; }
 
     // Pitch control. Angles are offsets from the design blade angle unless named absolute. A fixed-pitch
@@ -359,7 +367,7 @@ public:
         if (!p.variablePitch) {
             throw std::logic_error("A fixed-pitch propeller has no pitch control");
         }
-        commandedPitchOffset_rad = std::clamp(offset, p.pitchControl.fineStop_rad, p.pitchControl.coarseStop_rad);
+        commandedPitchOffset_rad = std::clamp(offset, fineStopOffset_rad(), coarseStopOffset_rad());
     }
     T getCommandedPitchOffset_rad() const { return commandedPitchOffset_rad; }
     // Governor set speed of the propeller shaft.
@@ -378,22 +386,23 @@ public:
         if (!p.variablePitch) {
             throw std::logic_error("A fixed-pitch propeller has no pitch control");
         }
-        pitchOffset_rad = std::clamp(offset, p.pitchControl.fineStop_rad, featheredOffset_rad());
+        pitchOffset_rad = std::clamp(offset, fineStopOffset_rad(),
+                                     pitchMode == PropellerPitchMode::feathered ? featheredOffset_rad() : coarseStopOffset_rad());
     }
     T getPitchOffset_rad() const { return pitchOffset_rad; }
-    T getDesignBladeAngle75_rad() const {
-        return std::atan(p.pitchToDiameter / (T(0.75) * std::numbers::pi_v<T>));
-    }
+    T getDesignBladeAngle75_rad() const { return designAngle_rad; }
+    T fineStopOffset_rad() const { return p.pitchControl.minimumAngle_rad - designAngle_rad; }
+    T coarseStopOffset_rad() const { return p.pitchControl.maximumAngle_rad - designAngle_rad; }
     T getBladeAngle75_rad() const { return getDesignBladeAngle75_rad() + pitchOffset_rad; }
     // Geometric pitch at 0.75 R over the diameter for the current blade angle.
     T getEffectivePitchToDiameter() const {
-        return T(0.75) * std::numbers::pi_v<T> * std::tan(std::min(getBladeAngle75_rad(), T(1.55)));
+        return p.pitchRatioAt75(std::min(getBladeAngle75_rad(), T(1.55)));
     }
 
 private:
     T featheredOffset_rad() const {
         return std::max(p.pitchControl.featheredAngle_rad - getDesignBladeAngle75_rad(),
-                        p.pitchControl.coarseStop_rad);
+                        coarseStopOffset_rad());
     }
 
     // Hydraulic actuator: rate limited, toward the target of the current mode.
@@ -404,7 +413,7 @@ private:
         const auto& c = p.pitchControl;
         const T maxStep = c.actuatorRate_rad_s * dt;
         T step = T(0);
-        T low = c.fineStop_rad, high = c.coarseStop_rad;
+        T low = fineStopOffset_rad(), high = coarseStopOffset_rad();
         switch (pitchMode) {
         case PropellerPitchMode::manual:
             step = commandedPitchOffset_rad - pitchOffset_rad;
@@ -489,6 +498,7 @@ private:
     std::uint64_t flowVersion = 0;
     bool airflowActive = false;
     PropellerPitchMode pitchMode = PropellerPitchMode::manual;
+    T designAngle_rad = T(0);
     T pitchOffset_rad = T(0);
     T commandedPitchOffset_rad = T(0);
     T governorSpeed_rad_s = T(150);

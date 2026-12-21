@@ -35,6 +35,11 @@ namespace engine_schematic {
 
     inline constexpr int cardWidth = 142, cardHeight = 28;
     using Point = std::array<int, 2>;
+    struct CardEdit {
+        Node component;
+        std::optional<Point> position;
+        std::string label;
+    };
     struct Placement {
         std::vector<std::optional<Point>> cards;
         int width = 0, height = 0;

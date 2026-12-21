@@ -1172,6 +1172,11 @@ void audioCompressorRidesTheLoudnessSlowly() {
     require(loudRms / quietRms > 1 && loudRms / quietRms < 3.5, "The compressor must reduce the loudness step");
     require(earlyReduction > 0.25 * steadyReduction, "A slow attack must let the first transient through");
 
+    audio.setCoasting(true);
+    feedTone(audio, 0.1, 1, step);
+    require(audio.getCompressorGainReduction_dB() <= steadyReduction + .01,
+            "Magneto cutoff must not turn up the coasting engine");
+    audio.setCoasting(false);
     feedTone(audio, 0.1, 0.2, step);
     require(audio.getCompressorGainReduction_dB() < 0.5 * steadyReduction,
             "A slow release must hold most of the gain reduction after the level drops");
@@ -2849,6 +2854,33 @@ void crankingDriveTurnsTheEngineSlowly() {
     require(engine.getCranckshaftSpeed_rad_s() < 0.5 * target, "Released, the engine must stop");
 }
 
+void spatialAudioTracksCamera() {
+    spatial::Listener listener;
+    listener.eye = {};
+    spatial::Voice voice;
+    const auto measure = [&](spatial::Point source) {
+        voice.place(listener, source);
+        std::array<double, 2> energy{};
+        for (int i = 0; i < 12000; ++i) {
+            const auto v = voice.process(float(.1 * std::sin(i * .49)));
+            if (i < 7000) continue;
+            energy[0] += v.left * v.left;
+            energy[1] += v.right * v.right;
+        }
+        return energy;
+    };
+    const auto right = measure({2,0,0});
+    listener.right = {-1,0,0};
+    listener.forward = {0,-1,0};
+    const auto left = measure({2,0,0});
+    require(right[1] > 2 * right[0] && left[0] > 2 * left[1], "Turning around must exchange the near ear");
+    const auto far = measure({12,0,0});
+    require(far[0] < .1 * left[0], "Moving away must attenuate the source");
+    const auto front = measure({0,-2,0}), back = measure({0,2,0}), high = measure({0,0,2});
+    require(std::abs(front[0] - back[0]) > .01 && std::abs(high[0] - front[0]) > .01,
+            "Front, rear and elevated sources need distinct responses");
+}
+
 void v12GovernorAndEjectorPaths() {
     auto engine = createV12AircraftEngine<float>();
     const auto prop = engine.getPropellerParameters().value();
@@ -2856,6 +2888,23 @@ void v12GovernorAndEjectorPaths() {
             "The four-blade V12 hub must govern speed");
     engine.setTransmissionGearRatio(2.5f);
     near(engine.getPropellerGovernorEngineRPM(), 2850, .01, "Changing gears preserves commanded crank speed");
+    engine.getCrankshaft()->setSpeed_rad_s(150.f);
+    engine.evolveState(.00004f);
+    const auto before = engine.getSimulatedTime_s();
+    const auto rpm = engine.getCranckshaftRPM();
+    auto revised = prop;
+    revised.bladeCount = 5;
+    revised.pitchToDiameter += .05f;
+    revised.spinner = SpinnerShape::pointed;
+    engine.reconfigurePropeller(revised);
+    require(before > 0 && engine.getSimulatedTime_s() == before && engine.getCranckshaftRPM() == rpm
+            && engine.getPropellerParameters()->bladeCount == 5
+            && engine.getPropellerPitchStatus()->mode == PropellerPitchMode::constantSpeed,
+            "Live propeller edits must preserve elapsed time, RPM and governor mode");
+    revised.variablePitch = false;
+    engine.reconfigurePropeller(revised);
+    require(engine.getPropellerPitchStatus()->mode == PropellerPitchMode::manual
+            && engine.getPropellerPitchStatus()->pitchOffset_rad == 0, "Fixed blades must release the governor");
     Propeller<float> hub(prop);
     hub.setPitchMode(PropellerPitchMode::constantSpeed);
     hub.setGovernorSpeed_rad_s(125);
@@ -2864,21 +2913,41 @@ void v12GovernorAndEjectorPaths() {
     require(hub.getPitchOffset_rad() > 0, "Overspeed must coarsen the blades");
     hub.calculateLoads(100);
     hub.advance(.1f);
-    near(hub.getPitchOffset_rad(), 0, 1e-6, "Underspeed must return to the fine stop");
+    require(hub.getPitchOffset_rad() < 0, "Governor must be able to go finer than the V12 design angle");
+    hub.advance(2.f);
+    near(hub.getBladeAngle75_rad(), 0, 1e-6, "Underspeed must reach the absolute fine stop");
+    hub.calculateLoads(200);
+    hub.advance(2.f);
+    near(hub.getBladeAngle75_rad(), 65 * std::numbers::pi / 180, 1e-6, "Governor must respect the coarse stop");
+    auto flat = prop;
+    flat.pitchToDiameter = 0;
+    hub.reconfigure(flat);
+    hub.setPitchOffset_rad(0);
+    near(hub.getBladeAngle75_rad(), 0, 1e-6, "Zero design pitch must be valid");
+    flat.pitchToDiameter = flat.pitchRatioAt75(flat.pitchControl.maximumAngle_rad);
+    hub.reconfigure(flat);
+    near(hub.getBladeAngle75_rad(), 65 * std::numbers::pi / 180, 1e-6, "Maximum design pitch must be valid");
 
     // Opposed bank fundamentals vanish in an equal-path sum. They must survive
     // at the off-axis listener, without inventing pulses in a steady flow.
     for (double rate : {10000., 25000., 50000.}) {
-        EjectorBankMix mix(*engine.getEngineLayout(), 1 / rate, EngineAudioSynthesis::Settings{}.atmosphere);
-        const float steady = mix.process(2, 1);
-        double energy = 0;
-        for (int i = 0; i < 1000; ++i) near(mix.process(2, 1), steady, 1e-6, "No delay priming transient");
-        for (int i = 0; i < int(rate / 10); ++i) {
+        EngineAudioSynthesis mix(dryAudioSettings());
+        const auto sources = soundPositions(*engine.getEngineLayout(),
+            {V12Pipe::exhaustBankA, V12Pipe::exhaustBankB}, .85f);
+        require(sources[0] != sources[1], "Each exhaust bank needs its own outlet position");
+        mix.placeSources({.eye = {-2, -1.5f, 0}}, sources);
+        std::vector<float> a(int(rate / 10), 1), b = a;
+        const auto& steady = mix.synthesizeStereoSamples(a, 1 / rate, b);
+        for (float v : steady) near(v, 0, 1e-6, "No delay priming transient");
+        for (int i = 0; i < int(a.size()); ++i) {
             const float wave = float(std::sin(2 * std::numbers::pi * 142.5 * i / rate));
-            const double value = mix.process(2, 1 + wave) - steady;
-            energy += value * value;
+            a[i] += wave;
+            b[i] -= wave;
         }
-        require(energy / (rate / 10) > .05, "Do not cancel the V12 bank note");
+        const auto& signal = mix.synthesizeStereoSamples(a, 1 / rate, b);
+        double energy = 0;
+        for (float v : signal) energy += v * v;
+        require(energy / signal.size() > .00005, "Do not cancel the V12 bank note");
     }
 }
 
@@ -4668,7 +4737,7 @@ int main() {    const std::array tests = {
         fuelSupplyFollowsItsPumpsFromAColdStart,
         circuitNetworksRespectJunctionsAndOpenReturns,
         impellerPassagePumpsAgainstPressure,
-        v12SuperchargerBoostsTheManifold, v12GovernorAndEjectorPaths, blowerQuietAtLowLoad,
+        v12SuperchargerBoostsTheManifold, spatialAudioTracksCamera, v12GovernorAndEjectorPaths, blowerQuietAtLowLoad,
         crankingDriveTurnsTheEngineSlowly,
         superchargerSingsAtTheBladePassingFrequency,
         oilAndCoolantCarryTheFrictionHeat,

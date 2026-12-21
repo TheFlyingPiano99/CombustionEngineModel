@@ -194,6 +194,9 @@ public:
             state.propellerBladeCount = parameters.bladeCount;
             state.propellerPitchToDiameter = parameters.pitchToDiameter;
             state.propellerChordScale = parameters.chordScale;
+            state.bladeType = parameters.bladeType;
+            state.spinner = parameters.spinner;
+            state.propellerHubX_m = propeller->getHubPosition_m();
             state.propellerPitchOffset_rad = propeller->getPitchOffset_rad();
         }
         for (std::size_t bank = 0; bank < exhaustPipes.size(); ++bank) {
@@ -1154,7 +1157,7 @@ public:
         const T previous = gear.getGearRatio();
         gear.setGearRatio(gearRatio);
         // Keep a crankshaft RPM command through a reduction gear change.
-        if (prop && prop->getPitchMode() == PropellerPitchMode::constantSpeed) {
+        if (prop && prop->getGovernorSpeed_rad_s() > T(0)) {
             prop->setGovernorSpeed_rad_s(prop->getGovernorSpeed_rad_s() * std::abs(previous / gearRatio));
         }
     }
@@ -1370,6 +1373,20 @@ public:
         return requireInjectionSystem().getTotalFuelConsumed_kg();
     }
 
+    // One coherent snapshot per audio block, not one engine lock per voice or sample.
+    std::array<float, 6> pumpSoundSpeeds() const {
+        const auto lock = lockState();
+        const auto motor = [&](ElectricDeviceRole role) {
+            return electrics ? float(electrics->pumpSpeed(role).value_or(T(0))) : 0.f;
+        };
+        const float rpm = crankshaft ? std::max(0.f, float(crankshaft->getSpeed_rad_s()) * 30 / std::numbers::pi_v<float>) : 0;
+        return {motor(ElectricDeviceRole::fuelPump), motor(ElectricDeviceRole::primingPump),
+                motor(ElectricDeviceRole::coolantPump),
+                injectionSystem && injectionSystem->isFuelPumpEnabled() ? rpm / 3000 : 0,
+                lubrication && lubrication->mechanicalPumpFlow_m3_s() > 0 ? rpm / 3000 : 0,
+                coolant && coolant->mechanicalPumpFlow_m3_s() > 0 ? rpm / 3000 : 0};
+    }
+
     void setFuelPumpEnabled(bool enabled) {
         const auto lock = lockState();
         requireInjectionSystem().setFuelPumpEnabled(enabled);
@@ -1436,11 +1453,16 @@ public:
         if (!propeller) {
             return std::nullopt;
         }
-        const auto& control = propeller->getParameters().pitchControl;
         return PropellerPitchStatus{propeller->getPitchMode(), propeller->getPitchOffset_rad(),
                                     propeller->getCommandedPitchOffset_rad(), propeller->getBladeAngle75_rad(),
                                     propeller->getEffectivePitchToDiameter(), propeller->getGovernorSpeed_rad_s(),
-                                    control.fineStop_rad, control.coarseStop_rad, propeller->hasVariablePitch()};
+                                    propeller->fineStopOffset_rad(), propeller->coarseStopOffset_rad(),
+                                    propeller->hasVariablePitch()};
+    }
+
+    void reconfigurePropeller(const PropellerParameters<T>& parameters) {
+        const auto lock = lockState();
+        requirePropeller().reconfigure(parameters);
     }
 
     void setPropellerPitchMode(PropellerPitchMode mode) {
@@ -2489,7 +2511,7 @@ TwoStrokeEngineParameters<T> twoStrokePropellerEngineParameters() {
         // The bore is generous for 50 cc: a narrow idle stop, so the closed throttle really throttles.
         .idleThrottleOpening = T(0.02), .venturiDiameter_m = T(0.012), .mainJetDiameter_m = T(0.00083)};
     p.propeller = PropellerParameters<T>{.diameter_m = T(0.56), .bladeCount = 2, .pitchToDiameter = T(0.41),
-                                         .variablePitch = false};   // one-piece wooden propeller
+                                         .bladeType = BladeType::wooden, .variablePitch = false};
     p.transmissionGearRatio = T(1);
     p.driveshaftInertia_kgm2 = T(0.006);           // ~0.15 kg wooden blades
     p.driveshaftFrictionCoefficient_Nms = T(0);
@@ -2514,6 +2536,8 @@ EngineLayout<T> twoStrokeEngineLayout(const std::vector<CylinderLayout<T>>& cyli
                                       const TwoStrokeEngineParameters<T>& p) {
     using P = LayoutPoint<T>;
     EngineLayout<T> layout;
+    layout.plumeSize = T(.3);
+    layout.exhaustFlowScale = T(12);
     const auto& c = cylinders.at(0);
     const T head = c.headDistance_m();
     const T bore = c.bore_m;
@@ -2877,12 +2901,11 @@ struct V12AircraftEngineParameters {
     T magnetoPeakDragTorque_Nm = T(1.2);          // per magneto; the engine has two
     T propellerInertia_kgm2 = T(80);
     T propellerBearingFriction_Nms = T(0);        // the oil system models the propeller thrust bearing
-    // Merlin 61 installation: four blades, 30 to 65 degrees at 75% radius. The broad
+    // Merlin 61 installation: four blades designed for about 30 degrees at 75% radius. The broad
     // chord and actuator response are fitted to the stand load, not measured Rotol data.
     PropellerParameters<T> propeller{.diameter_m = T(3.3), .bladeCount = 4,
         .pitchToDiameter = T(1.36), .chordScale = T(1.35),
-        .pitchControl = {.fineStop_rad = T(0), .coarseStop_rad = T(35) * degree,
-                         .actuatorRate_rad_s = T(35) * degree, .governorGain = T(0.035)}};
+        .pitchControl = {.actuatorRate_rad_s = T(35) * degree, .governorGain = T(0.035)}};
     T propellerHubX_m = T(0.85);
     PropellerPitchMode propellerPitchMode = PropellerPitchMode::constantSpeed;
     T propellerGovernorEngineRPM = T(2850);
@@ -2905,6 +2928,9 @@ template<class T>
 EngineLayout<T> v12EngineLayout(const std::vector<CylinderLayout<T>>& cylinders, const V12AircraftEngineParameters<T>& p) {
     using P = LayoutPoint<T>;
     EngineLayout<T> layout;
+    layout.plumeSize = T(.45);
+    layout.exhaustFlowScale = T(.21);
+    layout.separateEjectors = true;
     const T head = cylinders.at(0).headDistance_m();
     const T bore = cylinders.at(0).bore_m;
     const auto throws = crankThrowStations(cylinders);
@@ -3420,7 +3446,7 @@ struct V8AircraftEngineParameters {
     PropellerParameters<T> propeller{.diameter_m = T(2.1), .pitchToDiameter = T(0.8), .chordScale = T(1)};
     T propellerHubX_m = T(0.506); // propeller disc ahead of the block centre
     PropellerPitchMode propellerPitchMode = PropellerPitchMode::manual;
-    T propellerGovernorEngineRPM = T(2400);
+    T propellerGovernorEngineRPM = T(1700);        // top of the V8 continuous range
     T reductionGearRatio = T(1);                  // direct drive
     T initialSpeed_rad_s = T(0);
     T pistonMass_kg = T(0.65);

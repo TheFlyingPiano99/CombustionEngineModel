@@ -1,6 +1,54 @@
 // Platform audio backends for AudioOutput (see engine_audio_synthesis.hpp).
 #include "audio/engine_audio_synthesis.hpp"
 
+namespace spatial {
+    namespace {
+        struct Measurement { int degrees; std::int16_t pcm[2][128]; };
+        #include "audio/kemar.inc"
+    }
+
+    Voice::Filter Voice::response(float azimuth, float elevation, unsigned rate) {
+        const float row = std::clamp(elevation / 10 + 4, 0.f, 13.f);
+        const int low = int(row);
+        const float angle = std::abs(azimuth);
+        Filter result;
+        int offset = 0;
+        for (int i = 0; i < low; ++i) offset += counts[i];
+        for (int i = low; i <= std::min(low + 1, 13); ++i) {
+            const auto* begin = measurements + offset;
+            offset += counts[i];
+            const float weight = 1 - std::abs(row - i);
+            if (weight == 0) continue;
+            const auto* end = measurements + offset;
+            const auto* b = std::min(end - 1, std::lower_bound(begin, end, angle,
+                [](const Measurement& m, float x) { return m.degrees < x; }));
+            const auto* a = b == begin ? b : b - 1;
+            const float t = a == b ? 0 : std::clamp((angle - a->degrees) / (b->degrees - a->degrees), 0.f, 1.f);
+            // Compact measurements cover the right hemisphere. Mirror the
+            // ears on the left. The radio runs at half the engine sample rate.
+            for (int ear = 0; ear < 2; ++ear) {
+                auto& out = (ear == 0) != (azimuth < 0) ? result.left : result.right;
+                const auto coefficient = [&](int n) {
+                    if (n < 0 || n >= 128) return 0.f;
+                    return std::lerp(float(a->pcm[ear][n]), float(b->pcm[ear][n]), t);
+                };
+                const float ratio = 44100.f / rate;
+                for (int k = 0; k < taps; ++k) {
+                    const float x = k * ratio;
+                    const int n = int(x);
+                    if (n >= 128) break;
+                    const auto value = [&](int j) {
+                        if (rate >= 44100) return coefficient(j);
+                        return .25f * (coefficient(j-1) + 2 * coefficient(j) + coefficient(j+1));
+                    };
+                    out[k] += weight * ratio / 32768.f * std::lerp(value(n), value(n+1), x - n);
+                }
+            }
+        }
+        return result;
+    }
+}
+
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -35,7 +83,7 @@ struct AudioOutput::Implementation {
             64, static_cast<std::size_t>(sampleRate_Hz * bufferLatency_s / blockCount));
         WAVEFORMATEX format{};
         format.wFormatTag = WAVE_FORMAT_PCM;
-        format.nChannels = 1;
+        format.nChannels = 2;
         format.nSamplesPerSec = sampleRate_Hz;
         format.wBitsPerSample = 16;
         format.nBlockAlign = static_cast<WORD>(format.nChannels * format.wBitsPerSample / 8);
@@ -52,9 +100,9 @@ struct AudioOutput::Implementation {
             return;
         }
         for (std::size_t i = 0; i < blockCount; ++i) {
-            blocks[i].assign(blockSize, 0);
+            blocks[i].assign(2 * blockSize, 0);
             headers[i].lpData = reinterpret_cast<LPSTR>(blocks[i].data());
-            headers[i].dwBufferLength = static_cast<DWORD>(blockSize * sizeof(std::int16_t));
+            headers[i].dwBufferLength = static_cast<DWORD>(2 * blockSize * sizeof(std::int16_t));
             waveOutPrepareHeader(device, &headers[i], sizeof(WAVEHDR));
             headers[i].dwFlags |= WHDR_DONE; // free until first queued
         }
@@ -124,12 +172,13 @@ struct AudioOutput::Implementation {
                 queued += header.dwBufferLength / sizeof(std::int16_t);
             }
         }
-        return queued;
+        return queued / 2;
     }
 
     std::size_t targetQueuedSamples() const { return primeBlocks * blockSize; }
 
     void write(const std::int16_t* samples, std::size_t count) {
+        count *= 2; // frames to interleaved samples
         while (count > 0) {
             if (fill == 0) {
                 waitUntilFree(headers[current]);
@@ -163,7 +212,7 @@ struct AudioOutput::Implementation {
             return;
         }
         const auto latency_us = static_cast<unsigned>(bufferLatency_s * 1e6);
-        if (snd_pcm_set_params(device, SND_PCM_FORMAT_S16, SND_PCM_ACCESS_RW_INTERLEAVED, 1, sampleRate_Hz, 1,
+        if (snd_pcm_set_params(device, SND_PCM_FORMAT_S16, SND_PCM_ACCESS_RW_INTERLEAVED, 2, sampleRate_Hz, 1,
                                latency_us) < 0) {
             snd_pcm_close(device);
             device = nullptr;
@@ -203,7 +252,7 @@ struct AudioOutput::Implementation {
                 }
                 continue;
             }
-            samples += written;
+            samples += 2 * written;
             count -= static_cast<std::size_t>(written);
         }
     }
@@ -223,14 +272,15 @@ struct AudioOutput::Implementation {
 #endif
 
 AudioOutput::AudioOutput(unsigned sampleRate_Hz, double bufferLatency_s)
-    : implementation(std::make_unique<Implementation>(sampleRate_Hz, bufferLatency_s)) {}
+    : implementation(std::make_unique<Implementation>(sampleRate_Hz, bufferLatency_s)), master(sampleRate_Hz) {}
 
 AudioOutput::~AudioOutput() = default;
 
 bool AudioOutput::isOpen() const { return implementation->open; }
 
-void AudioOutput::write(const std::int16_t* samples, std::size_t count) {
+void AudioOutput::write(std::int16_t* samples, std::size_t count) {
     if (implementation->open) {
+        master.apply(samples, count);
         implementation->write(samples, count);
     }
 }

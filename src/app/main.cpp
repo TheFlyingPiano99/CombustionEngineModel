@@ -17,7 +17,11 @@
 #include "airflow/CFD_simulation.hpp"
 #include "audio/exhaust_audio_pump.hpp"
 #include "editor/engine_editor_panel.hpp"
+#include "editor/engine_document.hpp"
+#include "editor/engine_dialog.hpp"
 #include "ui/gui.hpp"
+#include "app/propeller_controls.hpp"
+#include "audio/master_volume.hpp"
 #include "workshop/test_stand.hpp"
 #ifdef ENGINE_VULKAN_VIEW
 #include "render/vulkan_engine_view.hpp"
@@ -34,71 +38,11 @@ namespace {
     constexpr float displaySmoothingTime_s = 0.3f;         // damping of the pulsating pressure/temperature readouts
     constexpr float overspeedAveragingTime_s = 0.25f;       // of simulated time
     constexpr float initialVolume = 0.8f;                  // volume lever position
-    constexpr float minimumGearRatio = 0.5f;               // propeller overdrive limit
-    constexpr float maximumGearRatio = 4.0f;               // propeller reduction limit
 
     using Engine = CombustionEngine<float>;
 
-    /*
-        One of the engines on the test stand: how to build it and which of its pipes and connections the dashboard,
-        the exhaust sound and the 3D view read.
-    */
-    struct EngineProfile {
-        const char* name;
-        EngineSceneModel model;
-        float propellerDiameter_m;
-        Engine (*create)(const engine_editor::Design<float>&);   // built to a design (see design)
-        engine_editor::Design<float> (*design)();                // the factory's design
-        std::array<std::size_t, 2> exhaustPipes;      // the two-stroke lists its single exhaust twice
-        std::array<std::size_t, 2> tailpipes;
-        std::size_t intake;
-        std::size_t throttle;                         // carburettor throat connection
-        std::size_t firstCylinder;
-        std::size_t cylinderCount;
-        EngineGaugeRanges ranges;
-    };
-
-    // The throttle starts cracked open, as for a real start; mixture is about stoichiometric.
-    const std::array<EngineProfile, 3> engineProfiles{{
-        {"V8 AIRCRAFT ENGINE", EngineSceneModel::v8, V8AircraftEngineParameters<float>{}.propeller.diameter_m,
-         [](const engine_editor::Design<float>& design) {
-             V8AircraftEngineParameters<float> parameters{.throttle = 0.1f};
-             engine_editor::applyDesign(parameters, design);
-             return createV8AircraftEngine<float>(parameters);
-         },
-         [] { return engine_editor::designOf(V8AircraftEngineParameters<float>{}); },
-         {V8Pipe::exhaustBankA, V8Pipe::exhaustBankB}, {V8Connection::tailpipeBankA, V8Connection::tailpipeBankB},
-         V8Pipe::intake, V8Connection::throttle, V8Pipe::cylinder(0), V8Pipe::cylinderCount, {}},
-        {"V12 AIRCRAFT ENGINE", EngineSceneModel::v12, V12AircraftEngineParameters<float>{}.propeller.diameter_m,
-         [](const engine_editor::Design<float>& design) {
-             V12AircraftEngineParameters<float> parameters;
-             parameters.throttle = 0.02f; // cracked above the idle stop, not 14.5% of the full bore
-             engine_editor::applyDesign(parameters, design);
-             return createV12AircraftEngine<float>(parameters);
-         },
-         [] { return engine_editor::designOf(V12AircraftEngineParameters<float>{}); },
-         {V12Pipe::exhaustBankA, V12Pipe::exhaustBankB}, {V12Connection::tailpipeBankA, V12Connection::tailpipeBankB},
-         V12Pipe::intake, V12Connection::throttle, V12Pipe::cylinder(0), V12Pipe::cylinderCount,
-         {.tachometerMaximum_rpm = 3500, .tachometerStep_rpm = 500, .tachometerGreenFrom_rpm = 1700,
-          .tachometerGreenTo_rpm = 2650, .tachometerRedFrom_rpm = 3000,
-          .overspeedWarning_rpm = 3050, .powerMaximum_kW = 1600, .powerStep_kW = 200,
-          .fuelFlowMaximum_kg_h = 250, .fuelFlowStep_kg_h = 50}},
-        {"50 CC TWO-STROKE", EngineSceneModel::singleTwoStroke,
-         twoStrokePropellerEngineParameters<float>().propeller->diameter_m,
-         [](const engine_editor::Design<float>& design) {
-             auto parameters = twoStrokePropellerEngineParameters<float>();
-             parameters.throttle = 0.1f;
-             engine_editor::applyDesign(parameters, design);
-             return createTwoStrokeEngine<float>(parameters);
-         },
-         [] { return engine_editor::designOf(twoStrokePropellerEngineParameters<float>()); },
-         {TwoStrokePipe::exhaust, TwoStrokePipe::exhaust}, {TwoStrokeConnection::tailpipe, TwoStrokeConnection::tailpipe},
-         TwoStrokePipe::intake, TwoStrokeConnection::throttle, TwoStrokePipe::cylinder, 1,
-         {.tachometerMaximum_rpm = 8000, .tachometerStep_rpm = 1000, .tachometerGreenFrom_rpm = 3000,
-          .tachometerGreenTo_rpm = 6500, .tachometerRedFrom_rpm = 7000,
-          .overspeedWarning_rpm = 7600, .powerMaximum_kW = 2, .powerStep_kW = 0.5f,
-          .fuelFlowMaximum_kg_h = 2, .fuelFlowStep_kg_h = 0.5f}},
-    }};
+    using EngineProfile = engine_document::Document;
+    constexpr std::array engineProfiles{"v8.xml", "v12.xml", "two-stroke.xml"};
 
     // Internal pressure drives the recorder; outlet flows drive sound on the same clock.
     void startExhaustRecording(Engine& engine, const EngineProfile& profile, double samplePeriod_s) {
@@ -115,7 +59,9 @@ namespace {
     */
     Engine createEngine(const EngineProfile& profile, engine_editor::Panel& editor, double samplePeriod_s,
                         std::string* status = nullptr) {
-        auto [engine, dropped] = editor.build<Engine>(profile.create);
+        auto [engine, dropped] = editor.build<Engine>([&](const auto& design) {
+            return profile.assemble(design);
+        });
         if (dropped > 0 && status) {
             *status = std::format("{} layout change(s) no longer fit and were dropped", dropped);
         }
@@ -136,8 +82,9 @@ namespace {
     */
     std::unique_ptr<CFD_simulation> createAirflow(const EngineProfile& profile, Engine& engine) {
         auto airflow = std::make_unique<CFD_simulation>(test_stand::airflowSettings(
-            profile.model, profile.propellerDiameter_m,
-            test_stand::makeEngineer(profile.model, profile.propellerDiameter_m), *engine.getEngineLayout()));
+            profile.model, profile.propeller.diameter_m,
+            test_stand::makeEngineer(profile.model, profile.propeller.diameter_m), *engine.getEngineLayout(), {},
+            profile.propeller.spinner, profile.hubX_m));
         engine.setPropellerAirflowCoupling(airflow->getCoupling());
         return airflow;
     }
@@ -184,7 +131,7 @@ namespace {
     constexpr float slowCrankSpeed_rpm = 10;
     constexpr float slowCrankTorque_Nm = 4000;
 
-    void applyControls(Engine& engine, const EngineControlInput& input, int& starterSwitch) {
+    void applyControls(Engine& engine, const EngineControlInput& input, int& starterSwitch, EngineProfile& profile) {
         if (input.throttlePosition) {
             engine.setThrottle(*input.throttlePosition);
         } else if (input.throttleChange != 0) {
@@ -224,9 +171,6 @@ namespace {
         for (const auto magneto : input.toggledMagnetos) {
             engine.setMagnetoEnabled(magneto, !engine.getMagnetoEnabled(magneto));
         }
-        if (input.toggleClutch) {
-            engine.setClutchEngaged(!engine.isClutchEngaged());
-        }
         if (const auto blower = engine.getSuperchargerStatus()) {
             if (input.toggleSupercharger) {
                 engine.setSuperchargerEngaged(!blower->engaged);
@@ -261,24 +205,7 @@ namespace {
                 }
             }
         }
-        // Shifting while the clutch is engaged re-locks the shafts at the new ratio, conserving angular momentum.
-        if (input.gearRatioChange != 0) {
-            const float ratio = std::round((engine.getTransmissionGearRatio() + input.gearRatioChange) * 100) / 100;
-            engine.setTransmissionGearRatio(std::clamp(ratio, minimumGearRatio, maximumGearRatio));
-        }
-        // The pitch buttons move the commanded blade angle (clamped to the stops); the hub's actuator follows at
-        // its own rate, so the blades and the load swing smoothly.
-        if (input.pitchChange_deg != 0) {
-            const auto pitch = engine.getPropellerPitchStatus();
-            if (pitch && pitch->mode == PropellerPitchMode::constantSpeed) {
-                // Coarser pitch requests lower crank speed; the hub still controls blade angle.
-                engine.setPropellerGovernorEngineRPM(std::clamp(engine.getPropellerGovernorEngineRPM()
-                                                        - 50.f * input.pitchChange_deg, 1700.f, 3000.f));
-            } else if (pitch && pitch->variablePitch && pitch->mode == PropellerPitchMode::manual) {
-                engine.setPropellerCommandedPitchOffset_rad(pitch->commandedPitchOffset_rad
-                                                            + input.pitchChange_deg * std::numbers::pi_v<float> / 180);
-            }
-        }
+        propeller_controls::apply(engine, input, profile);
     }
 
     // Volume lever, mute switch and the propeller sound switches. The lever is mapped to amplitude squared, which
@@ -290,7 +217,7 @@ namespace {
         }
         volume = std::clamp(volume + input.volumeChange, 0.0f, 1.0f);
         muted = input.toggleMute ? !muted : muted && volume <= previous;   // turning the volume up unmutes
-        audio.setVolume(muted ? 0.0f : volume * volume);
+        MasterVolume::setGain(muted ? 0.0f : volume * volume);
         if (input.toggleTipVortexSound) {
             audio.setTipVortexSoundEnabled(!audio.isTipVortexSoundEnabled());
         }
@@ -429,23 +356,28 @@ int main(int argc, char** argv) {
             std::filesystem::absolute(std::filesystem::u8path(argv[0]), pathError).parent_path();
         std::filesystem::create_directories(executableDirectory / "avatars", pathError);
         std::size_t engineIndex = avatarOptions.engine;
-        const EngineProfile* profile = &engineProfiles[engineIndex];
+        const auto stockEngine = [&](std::size_t index) {
+            return engine_document::load(executableDirectory / "engines" / engineProfiles.at(index));
+        };
+        auto profile = stockEngine(engineIndex);
+        propeller_controls::Setup referencePropeller(profile);
         // The airflow runs on its own thread, following the engine's simulated time; a reset engine restarts
         // it from still air.
         AudioRateGovernor audioRate;
         double samplePeriod_s = 1 / audioSampleRates_Hz[audioRate.getLevel()];
-        engine_editor::Panel editor(profile->design());
-        auto engine = createEngine(*profile, editor, samplePeriod_s);
-        auto airflow = createAirflow(*profile, engine);
+        engine_editor::Panel editor(profile.design);
+        auto engine = createEngine(profile, editor, samplePeriod_s);
+        auto airflow = createAirflow(profile, engine);
         GUI gui;
+        MasterVolume::setGain(initialVolume * initialVolume);
         ExhaustAudioPump audio;
         std::string status = audio.isPlaybackAvailable() ? "" : "No audio output device available, running silently";
 #ifdef ENGINE_VULKAN_VIEW
         workshop_radio::Player radio(executableDirectory / "music");
         auto engineView = std::make_unique<VulkanEngineView>(avatarOptions.avatar, avatarOptions.clothSkirt);
         {
-            auto preview = engine.getEngineSceneState(profile->exhaustPipes, profile->tailpipes, false);
-            preview.model = profile->model;
+            auto preview = engine.getEngineSceneState(profile.exhaustPipes, profile.tailpipes, false);
+            preview.model = profile.model;
             const EngineDashboardData menu;
             while (engineView->inMainMenu() && engineView->isOpen()) {
                 engineView->readControls(gui, 0, false, 0);
@@ -471,7 +403,7 @@ int main(int argc, char** argv) {
         // The engine is fully assembled: from here on it runs in real time on its own work thread.
         airflow->start();
         startEngine(engine, samplePeriod_s);
-        audio.start(engine, samplePeriod_s, profile->model);
+        audio.start(engine, samplePeriod_s, profile.exhaustPipes, profile.hubX_m);
         bool paused = false;
         bool failed = false;
 #ifdef ENGINE_VULKAN_VIEW
@@ -484,8 +416,8 @@ int main(int argc, char** argv) {
         float overspeedRPM = 0;                       // crank speed averaged over the firing pulses
         double overspeedSampleTime_s = 0;
         float volume = initialVolume;
+        float ambience = 1.f;
         bool muted = false;
-        audio.setVolume(volume * volume);
         double flowStartTime_s = 0;
         double flowStartMass_kg = 0;
         double flowStartFuel_kg = 0;
@@ -520,6 +452,31 @@ int main(int argc, char** argv) {
             const auto input = gui.readInput(engine.getMagnetoCount(), engine.getCoolantState().has_value());
 #endif
 
+            const auto chooseFile = [&](bool save) {
+#ifdef ENGINE_VULKAN_VIEW
+                return engineView->chooseEngineFile(save);
+#else
+                return engine_document::chooseFile(save);
+#endif
+            };
+            if (input.saveEngine) {
+                try {
+                    if (const auto file = chooseFile(true)) {
+                        auto document = profile;
+                        document.design = editor.getDesign();
+                        document.layout = *engine.getEngineLayout();
+                        document.drawing = gui.drawing();
+                        document.ratio = engine.getTransmissionGearRatio();
+                        document.throttleOpening = engine.getThrottle();
+                        document.mixture = engine.getMixture();
+                        propeller_controls::capture(engine, document);
+                        engine_document::save(document, *file);
+                        status = "Engine configuration saved";
+                    }
+                } catch (const std::exception& error) {
+                    status = std::string("Save failed: ") + error.what();
+                }
+            }
             // The editor dialog's arrows: a layout change goes into the running engine, a design change rebuilds it.
             bool rebuild = false;
             std::optional<engine_editor::LayoutEdit> layoutEdit;
@@ -534,54 +491,84 @@ int main(int argc, char** argv) {
                         rebuild = true;
                     } else if (std::holds_alternative<engine_editor::Panel::ResetDesign>(action)) {
                         editor.resetDesign();
-                        gui.resetSchematic();
+                        referencePropeller.restore(profile);
+                        gui.restoreDrawing(profile.name, profile.drawing);
                         rebuild = true;
                     }
                 } catch (const std::exception& error) {
                     status = error.what();
                 }
             }
-            if (input.reset || input.engineChange != 0 || rebuild) {
-                audio.stop();
-                stopEngine(engine);
-                if (input.engineChange != 0) {
-                    // A different engine stands on a different test stand in its own air.
-                    const auto count = std::ptrdiff_t(engineProfiles.size());
-                    engineIndex = std::size_t(((std::ptrdiff_t(engineIndex) + input.engineChange) % count + count) % count);
-                    profile = &engineProfiles[engineIndex];
-                    editor.reset(profile->design());
-                    airflow->stop();
-                    status = std::string(profile->name) + " on the test stand";
-                    engine = createEngine(*profile, editor, samplePeriod_s, &status);
-                    airflow = createAirflow(*profile, engine);
-                    airflow->start();
-                    gui.clearHistory();
-                } else if (rebuild) {
-                    // A new design changes the shell and radiators the air flows round.
-                    airflow->stop();
-                    status = "Engine rebuilt to the new design";
-                    engine = createEngine(*profile, editor, samplePeriod_s, &status);
-                    airflow = createAirflow(*profile, engine);
-                    airflow->start();
+            if (input.applyPropeller && !input.engineChange && !input.loadEngine && !rebuild) try {
+                const auto& next = *input.applyPropeller;
+                engine.reconfigurePropeller(next);
+                if (input.appliedRatio != profile.ratio) engine.setTransmissionGearRatio(input.appliedRatio);
+                if (next.spinner != profile.propeller.spinner)
+                    airflow->setObstacleGroup(test_stand::spinnerObstacleGroup,
+                        test_stand::spinnerObstacles(profile.hubX_m, next.diameter_m, next.spinner));
+                if (!next.variablePitch) {
+                    profile.pitchMode = PropellerPitchMode::manual;
+                    profile.commandedOffset_rad = 0;
                 } else {
-                    status = "Engine reset";
-                    engine = createEngine(*profile, editor, samplePeriod_s, &status);
-                    engine.setPropellerAirflowCoupling(airflow->getCoupling());
+                    propeller_controls::setGovernorMaximum(engine, profile, input.appliedGovernorMaximum_rpm);
+                    if (!profile.propeller.variablePitch) engine.setPropellerPitchMode(profile.pitchMode);
+                    propeller_controls::capture(engine, profile);
                 }
+                profile.ratio = input.appliedRatio;
+                profile.propeller = next;
+                audio.setBladeCount(next.bladeCount);
+                status = "Propeller configuration applied";
+            } catch (const std::exception& error) {
+                status = error.what();
+            }
+            if (input.reset || input.engineChange || rebuild || input.loadEngine) try {
+                std::optional<std::filesystem::path> file;
+                if (input.loadEngine) file = chooseFile(false);
+                if (!input.loadEngine || file) {
+                    // Validate and build off to the side. A bad drawing must not stop
+                    // the live engine, discard edits or disturb the audio worker.
+                    const auto count = std::ptrdiff_t(engineProfiles.size());
+                    const auto nextIndex = std::size_t((std::ptrdiff_t(engineIndex) + input.engineChange + count) % count);
+                    const bool replace = file || input.engineChange;
+                    auto candidate = file ? engine_document::load(*file) : input.engineChange ? stockEngine(nextIndex) : profile;
+                    auto nextEditor = replace ? engine_editor::Panel(candidate.design) : editor;
+                    auto message = replace ? candidate.name + " on the test stand"
+                        : std::string(input.reset ? "Engine reset" : "Engine rebuilt to the new design");
+                    auto nextEngine = createEngine(candidate, nextEditor, samplePeriod_s, &message);
+                    auto nextAirflow = createAirflow(candidate, nextEngine);
+                    audio.stop();
+                    stopEngine(engine);
+                    airflow->stop();
+                    engineIndex = nextIndex;
+                    profile = std::move(candidate);
+                    editor = std::move(nextEditor);
+                    engine = std::move(nextEngine);
+                    airflow = std::move(nextAirflow);
+                    airflow->start();
+                    status = std::move(message);
+                    if (replace) {
+                        referencePropeller = propeller_controls::Setup(profile);
+                        gui.restoreDrawing(profile.name, profile.drawing);
+                        gui.clearHistory();
+                        rebuild = true;
+                    }
 #ifdef ENGINE_VULKAN_VIEW
-                engine.setWorkshopRadio(radioOn);
-                engine.setWorkshopPower(workshopPower);
+                    engine.setWorkshopRadio(radioOn);
+                    engine.setWorkshopPower(workshopPower);
 #endif
-                startEngine(engine, samplePeriod_s);
-                audio.start(engine, samplePeriod_s, profile->model);
-                audioRate.settle();
-                paused = failed = overspeed = false;
-                starterSwitch = 0;
-                overspeedRPM = 0;
-                overspeedSampleTime_s = 0;
-                flowStartTime_s = flowStartMass_kg = flowStartFuel_kg = 0;
-                carburettorFlow_kg_s = fuelFlow_kg_s = 0;
-                data.manifoldPressure_kPa = data.exhaustTemperature_K = std::numeric_limits<float>::quiet_NaN();
+                    startEngine(engine, samplePeriod_s);
+                    audio.start(engine, samplePeriod_s, profile.exhaustPipes, profile.hubX_m);
+                    audioRate.settle();
+                    paused = failed = overspeed = false;
+                    starterSwitch = 0;
+                    overspeedRPM = 0;
+                    overspeedSampleTime_s = 0;
+                    flowStartTime_s = flowStartMass_kg = flowStartFuel_kg = 0;
+                    carburettorFlow_kg_s = fuelFlow_kg_s = 0;
+                    data.manifoldPressure_kPa = data.exhaustTemperature_K = std::numeric_limits<float>::quiet_NaN();
+                }
+            } catch (const std::exception& error) {
+                status = std::string("Engine not changed: ") + error.what();
             }
             std::optional<engine_editor::DeleteEdit> deletion;
 #ifdef ENGINE_VULKAN_VIEW
@@ -616,7 +603,7 @@ int main(int argc, char** argv) {
                         gui.removeSchematicParts(removed, vessels);
                     }
                     airflow->stop();
-                    airflow = createAirflow(*profile, engine);
+                    airflow = createAirflow(profile, engine);
                     airflow->start();
                     status = deletion ? "Component deleted from the simulation"
                         : input.toolboxEdit ? "Toolbox component or connection added"
@@ -627,7 +614,7 @@ int main(int argc, char** argv) {
                 if (running && !failed) {
                     startEngine(engine, samplePeriod_s);
                 }
-                audio.start(engine, samplePeriod_s, profile->model);
+                audio.start(engine, samplePeriod_s, profile.exhaustPipes, profile.hubX_m);
                 audioRate.settle();
             }
 #ifdef ENGINE_VULKAN_VIEW
@@ -666,8 +653,14 @@ int main(int argc, char** argv) {
                 }
                 paused = !paused && !failed;
             }
+            const bool contact = input.switchClicked || input.toggleBatteryMaster || input.toggleGroundPower
+                || input.toggleGeneratorField || input.toggleElectricDevice || !input.toggledMagnetos.empty()
+                || input.toggleAllMagnetos || input.toggleGovernor || input.toggleSupercharger
+                || input.toggleSuperchargerGear || input.toggleSlowCrank || input.starterSwitch != starterSwitch
+                || input.toggleTipVortexSound || input.togglePropwashSound || input.toggleMute
+                || input.supplyControl == EngineControlInput::SupplyControl::lamp;
             try {
-                applyControls(engine, input, starterSwitch);
+                applyControls(engine, input, starterSwitch, profile);
             } catch (const std::exception& error) {
                 status = error.what();
             }
@@ -679,15 +672,17 @@ int main(int argc, char** argv) {
                 overspeedRPM += (engine.getCranckshaftRPM() - overspeedRPM)
                               * std::min(1.0f, sampleInterval_s / overspeedAveragingTime_s);
                 const float crankRPM = overspeedRPM;
-                if (crankRPM > profile->ranges.overspeedWarning_rpm) {
+                if (crankRPM > profile.ranges.overspeedWarning_rpm) {
                     overspeed = true;
-                } else if (crankRPM < profile->ranges.tachometerGreenTo_rpm) {
+                } else if (crankRPM < profile.ranges.tachometerGreenTo_rpm) {
                     overspeed = false;
                 }
             } catch (const std::exception& error) {
                 status = error.what();
             }
             applyVolume(audio, input, volume, muted);
+            if (input.ambiencePosition) ambience = std::clamp(*input.ambiencePosition, 0.f, 1.f);
+            if (contact && !muted) audio.switchClick(paused || failed);
             if (input.audioBufferChange != 0) {
                 audioRate.settle();   // the device reopens with an empty queue
             }
@@ -714,11 +709,11 @@ int main(int argc, char** argv) {
                             failed = true;
                         }
                     }
-                    startExhaustRecording(engine, *profile, samplePeriod_s);
+                    startExhaustRecording(engine, profile, samplePeriod_s);
                     if (running && !failed) {
                         startEngine(engine, samplePeriod_s);
                     }
-                    audio.start(engine, samplePeriod_s, profile->model);
+                    audio.start(engine, samplePeriod_s, profile.exhaustPipes, profile.hubX_m);
                     data.exhaustPressureSamplePeriod_s = samplePeriod_s;
                     if (!failed) {
                         const double rate_kHz = audioSampleRates_Hz[audioRate.getLevel()] / 1000;
@@ -737,8 +732,16 @@ int main(int argc, char** argv) {
             }
 
             // Readings: consistent snapshots of the pipes, flows averaged over whole intake pulses
-            data.engineName = profile->name;
-            data.ranges = profile->ranges;
+            data.engineName = profile.name;
+            data.propellerDesign = profile.propeller;
+            data.ranges = profile.ranges;
+            // Expand only the displayed scale; the design's red arc and warning stay put.
+            if (profile.propeller.variablePitch && data.ranges.governorMaximum_rpm > data.ranges.tachometerMaximum_rpm) {
+                auto& ranges = data.ranges;
+                while (ranges.governorMaximum_rpm > 12 * ranges.tachometerStep_rpm) ranges.tachometerStep_rpm *= 2;
+                ranges.tachometerMaximum_rpm = std::ceil(ranges.governorMaximum_rpm / ranges.tachometerStep_rpm)
+                                             * ranges.tachometerStep_rpm;
+            }
             data.simulatedTime_s = engine.getSimulatedTime_s();
             data.skippedRealTime_s = engine.getSkippedRealTime_s();
             data.crankshaftRPM = engine.getCranckshaftRPM();
@@ -746,7 +749,7 @@ int main(int argc, char** argv) {
             data.propellerRPM = engine.getDriveshaftRPM();
             data.power_kW = engine.getDriveshaftLoadPower_W() / 1000;
             // Air through the carburettor throat and fuel metered by the main jet, averaged over the same window
-            const double carburettorMass_kg = engine.getPipeConnectionTransferredMass_kg(profile->throttle);
+            const double carburettorMass_kg = engine.getPipeConnectionTransferredMass_kg(profile.throttle);
             const double fuelConsumed_kg = engine.getTotalFuelConsumed_kg();
             if (data.simulatedTime_s - flowStartTime_s >= flowAveragingTime_s) {
                 const double interval_s = data.simulatedTime_s - flowStartTime_s;
@@ -768,16 +771,16 @@ int main(int argc, char** argv) {
             data.fuelCapacity_kg = engine.getFuelTankCapacity_kg();
             const float frameDamping_s = paused ? 0.0f : frameTime_s;
             data.manifoldPressure_kPa = smooth(data.manifoldPressure_kPa,
-                                               engine.getPipeComponentState(profile->intake).getPressure_kPa(),
+                                               engine.getPipeComponentState(profile.intake).getPressure_kPa(),
                                                frameDamping_s);
             data.exhaustTemperature_K = smooth(data.exhaustTemperature_K,
-                                               meanExhaustTemperature_K(engine, profile->exhaustPipes), frameDamping_s);
+                                               meanExhaustTemperature_K(engine, profile.exhaustPipes), frameDamping_s);
             float headTemperature_K = 0;
-            for (std::size_t cylinder = 0; cylinder < profile->cylinderCount; ++cylinder) {
+            for (const auto& cylinder : profile.layout.cylinders) {
                 headTemperature_K +=
-                    engine.getPipeComponentState(profile->firstCylinder + cylinder).getWallTemperature_Kelvin();
+                    engine.getPipeComponentState(cylinder.chamberPipe).getWallTemperature_Kelvin();
             }
-            data.cylinderHeadTemperature_K = headTemperature_K / float(profile->cylinderCount);
+            data.cylinderHeadTemperature_K = headTemperature_K / float(profile.layout.cylinders.size());
             const auto oil = engine.getLubricationState();
             data.hasLubricationSystem = oil.has_value();
             if (oil) {
@@ -795,6 +798,7 @@ int main(int argc, char** argv) {
             data.throttle = engine.getThrottle();
             data.mixture = engine.getMixture();
             data.audio.volume = volume;
+            data.audio.ambience = ambience;
             data.audio.muted = muted;
             data.audio.tipVortexSound = audio.isTipVortexSoundEnabled();
             data.audio.propwashSound = audio.isPropwashSoundEnabled();
@@ -831,6 +835,7 @@ int main(int argc, char** argv) {
 #ifdef ENGINE_VULKAN_VIEW
             if (radioOn != engineView->isRadioOn() || workshopPower != engineView->workshopPower()) {
                 workshopPower = engineView->workshopPower();
+                if (!muted && radioOn != engineView->isRadioOn()) audio.switchClick(paused || failed);
                 radioOn = engineView->isRadioOn();
                 engine.setWorkshopRadio(radioOn);
                 engine.setWorkshopPower(workshopPower);
@@ -875,18 +880,8 @@ int main(int argc, char** argv) {
                 }
                 data.electrics = std::move(reading);
             }
-            data.clutchEngaged = engine.isClutchEngaged();
             data.gearRatio = engine.getTransmissionGearRatio();
-            data.propellerPitch.reset();
-            if (const auto pitch = engine.getPropellerPitchStatus(); pitch && pitch->variablePitch) {
-                constexpr float degree = std::numbers::pi_v<float> / 180;
-                const float design_rad = pitch->bladeAngle75_rad - pitch->pitchOffset_rad;
-                data.propellerPitch = PropellerPitchReading{
-                    pitch->bladeAngle75_rad / degree, (design_rad + pitch->commandedPitchOffset_rad) / degree,
-                    (design_rad + pitch->fineStop_rad) / degree, (design_rad + pitch->coarseStop_rad) / degree,
-                    design_rad / degree,
-                    pitch->mode == PropellerPitchMode::constantSpeed ? engine.getPropellerGovernorEngineRPM() : 0.f};
-            }
+            data.propellerPitch = propeller_controls::reading(engine);
             data.paused = paused;
             data.magnetosEnabled.resize(engine.getMagnetoCount());
             for (std::size_t magneto = 0; magneto < data.magnetosEnabled.size(); ++magneto) {
@@ -895,27 +890,24 @@ int main(int argc, char** argv) {
             data.exhaustPressureWave_kPa = audio.getRecentSamples();
             data.status = status;
 #ifdef ENGINE_VULKAN_VIEW
-            radio.update(radioOn, !engineView->inMainMenu(), engineView->getRadioFrequency_kHz(), radioSupply, workshopPower.volume);
+            const auto listener = engineView->audioListener();
+            audio.setListener(listener);
+            radio.update(radioOn, !engineView->inMainMenu(), engineView->getRadioFrequency_kHz(), radioSupply,
+                         workshopPower.volume, listener, ambience * ambience);
             engineView->setRadioReception(radioSupply, radio.message());
             if (input.viewSettings) engineView->setSettings(*input.viewSettings);
             data.viewSettings = engineView->getSettings();
             data.viewRanges = engineView->getRanges();
-            data.schematicScene = nullptr;
-            data.editorSelection.reset();
-            data.editor.reset();
-            const bool showDesk = engineView->guiVisible();
-            auto viewScene = engine.getEngineSceneState(profile->exhaustPipes, profile->tailpipes, showDesk);
-            viewScene.model = profile->model;
-            if (showDesk && input.schematicSelection && !input.engineChange && !input.reset) {
+            auto viewScene = engine.getEngineSceneState(profile.exhaustPipes, profile.tailpipes, true);
+            viewScene.model = profile.model;
+            if (input.schematicSelection && !input.engineChange && !input.reset) {
                 const auto part = *input.schematicSelection;
                 engineView->setSelection(engine_editor::exists(*viewScene.layout, part) ? std::optional{part} : std::nullopt);
             }
             editor.follow(*viewScene.layout, engineView->getSelection());
-            if (showDesk) {
-                data.editor = editor.read(engine, &viewScene);
-                data.schematicScene = &viewScene;
-                data.editorSelection = engineView->getSelection();
-            }
+            data.editor = editor.read(engine, &viewScene);
+            data.schematicScene = &viewScene;
+            data.editorSelection = engineView->getSelection();
             data.avatarName = engineView->getAvatarName().empty() ? std::string("PROCEDURAL ENGINEER")
                               : displayName(engineView->getAvatarName(), currentAvatar);
             gui.update(data, frameTime_s);

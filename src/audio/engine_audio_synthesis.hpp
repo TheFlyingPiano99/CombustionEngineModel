@@ -12,9 +12,12 @@
 #include <optional>
 #include <vector>
 #include "audio/atmospheric_propagation.hpp"
+#include "audio/master_volume.hpp"
 #include "audio/exhaust_resampler.hpp"
 #include "audio/propeller_sound.hpp"
 #include "audio/starter_sound.hpp"
+#include "audio/workshop_sound.hpp"
+#include "audio/spatial_audio.hpp"
 #include "audio/supercharger_sound.hpp"
 
 // Compact acoustic monopole at 1 m: p = d(mass flow)/dt / (4 pi r).
@@ -48,7 +51,7 @@ private:
 };
 
 /*
-    Blocking 16-bit mono PCM output on the default audio device. The platform backends (WinMM on Windows, ALSA on
+    Blocking 16-bit stereo PCM output on the default audio device. The platform backends (WinMM on Windows, ALSA on
     Linux, silent elsewhere) live in engine_audio_output.cpp, so no system audio header (windows.h,
     alsa/asoundlib.h) leaks into the simulation code.
 */
@@ -60,9 +63,11 @@ public:
     AudioOutput& operator=(const AudioOutput&) = delete;
 
     bool isOpen() const;
+    // Count and queue levels are stereo frames (two interleaved samples per frame).
     // Queues the samples; blocks while the device already holds about bufferLatency_s of audio. Playback waits
     // until getTargetQueuedSamples are queued, and again after the device ran dry, so it does not stutter.
-    void write(const std::int16_t* samples, std::size_t count);
+    // Applies the application master gain in place before handing frames to the device.
+    void write(std::int16_t* samples, std::size_t count);
 
     // Samples queued but not yet played, and the level the queue is primed to (a jitter buffer around 60 % full).
     std::size_t getQueuedSamples() const;
@@ -71,23 +76,17 @@ public:
 private:
     struct Implementation;
     std::unique_ptr<Implementation> implementation;
+    MasterVolume master;
 };
 
 /*
     Turns the simulated exhaust pressure into sound and plays it on the default audio device.
 
     The exhaust pressure (kPa, one sample per simulation step) is DC-blocked so only the pressure pulses remain,
-    low-pass filtered against aliasing and resampled from the simulation rate to the output rate. The output rate
-    signal chain is:
-
-        pulse * gain_per_kPa -> propeller, starter and supercharger mix -> atmospheric propagation
-            -> compressor
-            -> peak limiter -> volume
-
-    The atmospheric propagation (AtmosphericPropagation) carries the sound outdoors to a listener on an airfield:
-    ground reflection, echoes from a hangar, buildings, a tree line and hills, a diffuse scattered tail, air
-    absorption and wind turbulence. The compressor evens out the loudness, and the limiter guarantees that no sample
-    exceeds limiterCeiling_dBFS, whatever the engine does, before the volume (at most 1) scales it down.
+    low-pass filtered against aliasing and resampled from the simulation rate to the output rate.
+    Live playback spatializes each exhaust bank and mechanical source independently, then applies
+    linked compression, adds the workshop voices and room returns, and limits both ears together.
+    The mono analysis path retains the standalone atmospheric propagation model.
 
     Audio is timed in simulated time: playback blocks while the device queue is full, which keeps a
     faster-than-real-time simulation in sync with the sound. The device queue is a jitter buffer; the playback
@@ -126,12 +125,12 @@ public:
         float compressorKnee_dB = 8;            // soft knee width around the threshold
         float compressorRms_s = 0.05f;          // averaging time of the level detector
         float compressorAttack_s = 0.05f;
-        float compressorRelease_s = 0.8f;
+        float compressorRelease_s = 2.2f;
         float compressorMakeup_dB = 0;          // gain after the compression; headroom against DAC distortion
 
         float limiterCeiling_dBFS = -1;         // no output sample exceeds this level (at full volume)
         float limiterLookahead_s = 0.005f;      // the gain is lowered smoothly over this time before a peak
-        float limiterRelease_s = 0.05f;
+        float limiterRelease_s = 0.4f;
 
         double bufferLatency_s = 0.1;           // audio queued on the device ahead of the playback position
         bool enablePlayback = true;             // false: synthesize only (e.g. for tests or offline rendering)
@@ -173,9 +172,21 @@ public:
     EngineAudioSynthesis(const EngineAudioSynthesis&) = delete;
     EngineAudioSynthesis& operator=(const EngineAudioSynthesis&) = delete;
 
+    // Called on the mixer thread between blocks. No locks or allocations in the sample loop.
+    void placeSources(const spatial::Listener& listener, spatial::Positions positions) {
+        positions[spatial::contact] = listener.switches;
+        if (voices.empty()) {
+            voices.reserve(spatial::sourceCount);
+            for (int i = 0; i < spatial::sourceCount; ++i) voices.emplace_back(settings.sampleRate_Hz);
+            room.emplace(settings.sampleRate_Hz);
+        }
+        for (int i = 0; i < spatial::sourceCount; ++i) voices[i].place(listener, positions[i]);
+    }
+
     // Converts one chunk of exhaust pressure samples (kPa, sampled every deltat seconds) to sound and plays it.
     void synthesizeAudio(const std::vector<float>& exhaustPressureBuffer, double deltat,
-                         std::optional<double> crankshaftRPM = std::nullopt) {
+                         std::optional<double> crankshaftRPM = std::nullopt,
+                         const std::vector<float>& secondBank = {}) {
         const double requestedLatency_s = requestedBufferLatency_s.load(std::memory_order_relaxed);
         if (requestedLatency_s != settings.bufferLatency_s) {
             changeBufferLatency(requestedLatency_s);
@@ -185,17 +196,43 @@ public:
         // the pitch and treble of locally synthesized sounds).
         if (output && !exhaustPressureBuffer.empty()) recordQueueFill();
         const double step = output ? playbackStep(exhaustPressureBuffer.size() * deltat) : 1.0;
-        const auto& samples = render(exhaustPressureBuffer, deltat, crankshaftRPM, step);
+        if (voices.empty()) placeSources({}, {});
+        const auto& samples = render(exhaustPressureBuffer, deltat, crankshaftRPM, step, true, secondBank);
         if (!output || samples.empty()) return;
         pcmChunk.resize(samples.size());
         std::transform(samples.begin(), samples.end(), pcmChunk.begin(), toPcm);
-        output->write(pcmChunk.data(), pcmChunk.size());
+        output->write(pcmChunk.data(), pcmChunk.size() / 2);
+    }
+
+    // A shutdown is not a request for automatic gain makeup on the
+    // windmilling engine. Still allow more attenuation to protect peaks.
+    void setCoasting(bool value) { coasting = value; }
+
+    void switchClick() { pendingClick.store(true); }
+    void setPumpSpeeds(WorkshopSound::Speeds speeds) { workshop.setSpeeds(speeds); }
+
+    // A paused solver produces no exhaust chunks. Play a contact without
+    // advancing the engine voices or leaving it stuck in the device prebuffer.
+    void playPausedClick() {
+        if (!output || !pendingClick.exchange(false)) return;
+        workshop.click();
+        if (voices.empty()) placeSources({}, {});
+        const auto frames = output->getTargetQueuedSamples() + settings.sampleRate_Hz / 12;
+        pcmChunk.resize(2 * frames);
+        const float amplitude = volume.load();
+        for (std::size_t i = 0; i < frames; ++i) {
+            const auto click = voices[spatial::contact].process(float(workshop.contact(1.0 / settings.sampleRate_Hz)));
+            pcmChunk[2*i] = toPcm(amplitude * click.left);
+            pcmChunk[2*i+1] = toPcm(amplitude * click.right);
+        }
+        output->write(pcmChunk.data(), pcmChunk.size() / 2);
     }
 
     // Called with playback worker stopped before switching engines or rates.
     void restartExhaust() {
-        filtersPrimed = false;
-        highPassOutput = 0;
+        voices.clear();
+        room.reset();
+        coasting = false;
         inputInterval_s = 0;
         queueError = 0;
     }
@@ -206,9 +243,19 @@ public:
         return render(exhaustPressureBuffer, deltat, crankshaftRPM, 1.0);
     }
 
+    // Interleaved binaural frames for offline monitoring and tests.
+    const std::vector<float>& synthesizeStereoSamples(const std::vector<float>& pressure, double dt,
+                                                      const std::vector<float>& second = {}) {
+        if (voices.empty()) placeSources({}, {});
+        return render(pressure, dt, std::nullopt, 1, true, second);
+    }
+
 private:
     const std::vector<float>& render(const std::vector<float>& exhaustPressureBuffer, double deltat,
-                                     std::optional<double> crankshaftRPM, double step) {
+                                     std::optional<double> crankshaftRPM, double step, bool stereo = false,
+                                     const std::vector<float>& second = {}) {
+        if (!second.empty() && second.size() != exhaustPressureBuffer.size())
+            throw std::invalid_argument("Exhaust banks must share the same sample clock");
         if (!(deltat > 0) || !std::isfinite(deltat)) {
             throw std::invalid_argument("The sample interval must be positive");
         }
@@ -216,6 +263,7 @@ private:
             configureFilters(deltat);
         }
         const double outputInterval_s = step / settings.sampleRate_Hz;
+        if (pendingClick.exchange(false)) workshop.click();
         const double targetVolume = volume.load(std::memory_order_relaxed);
         if (!volumePrimed) {
             appliedVolume = targetVolume;
@@ -240,28 +288,22 @@ private:
         // The stationary gas solver still fluctuates. Track its pressure without driving the exhaust filter,
         // so real cranking starts without a step and any existing filter tail can decay normally.
         const bool exhaustActive = !crankshaftRPM || std::abs(*crankshaftRPM) >= 1.0;
-        for (float pressure_kPa : exhaustPressureBuffer) {
-            const double x = pressure_kPa;
-            if (!filtersPrimed) {
-                // Start from the first pressure so the mean does not produce a loud click.
-                highPassPreviousInput = x;
-                filtersPrimed = true;
-            }
-            const double pulse = highPassCoefficient *
-                (exhaustActive ? highPassOutput + x - highPassPreviousInput : highPassOutput);
-            highPassPreviousInput = x;
-            highPassOutput = pulse;
-
-            resampler.push(pulse);
+        for (std::size_t i = 0; i < exhaustPressureBuffer.size(); ++i) {
+            banks[0].push(exhaustPressureBuffer[i], highPassCoefficient, exhaustActive);
+            if (!second.empty()) banks[1].push(second[i], highPassCoefficient, exhaustActive);
             while (timeUntilNextOutput_s < deltat) {
-                double value = resampler.at(timeUntilNextOutput_s / deltat);
-                if (transition > 0) {
-                    value += transition * (transitionFrom - value);
-                    transition = std::max(0.0, transition - transitionStep);
-                }
-                lastPulse = value;
+                const double phase = timeUntilNextOutput_s / deltat;
+                const double value = banks[0].read(phase, transition);
+                const double other = second.empty() ? 0 : banks[1].read(phase, transition);
+                transition = std::max(0.0, transition - transitionStep);
                 appliedVolume += (targetVolume - appliedVolume) * volumeRampPerSample;
-                synthesized.push_back(static_cast<float>(appliedVolume * processOutputSample(value)));
+                if (stereo) {
+                    const auto ears = spatialSample(value, other);
+                    synthesized.push_back(float(appliedVolume * ears.left));
+                    synthesized.push_back(float(appliedVolume * ears.right));
+                } else {
+                    synthesized.push_back(float(appliedVolume * processOutputSample(value)));
+                }
                 timeUntilNextOutput_s += outputInterval_s;
             }
             timeUntilNextOutput_s -= deltat;
@@ -306,7 +348,7 @@ public:
     static constexpr double maximumBufferLatency_s = 2.0;
     static constexpr double maximumRateCorrection = 0.01;   // playback speed deviation, about 17 cents at most
 
-    // Called with the synthesis worker stopped, when installing an engine.
+    // Called on the mixer thread between blocks, or while the worker is stopped.
     void configurePropeller(float diameter_m, unsigned blades) {
         if (!propeller || (settings.propeller.diameter_m == diameter_m && settings.propeller.bladeCount == blades)) return;
         settings.propeller.diameter_m = diameter_m;
@@ -368,6 +410,8 @@ public:
     // Current compressor gain reduction in dB (0 or negative); read it from the synthesizing thread.
     double getCompressorGainReduction_dB() const { return compressorGainReduction_dB; }
 
+    double getLimiterGain() const { return limiterGain; }
+
     const Settings& getSettings() const { return settings; }
 
 private:
@@ -417,6 +461,7 @@ private:
         limiterCeiling = std::pow(10.0, settings.limiterCeiling_dBFS / 20.0);
         const std::size_t window = static_cast<std::size_t>(std::lround(settings.limiterLookahead_s * rate)) + 1;
         limiterSamples.assign(window, 0.0);
+        limiterRight.assign(window, 0.0);
         limiterRequiredGains.assign(window, 1.0);
         limiterWindowMinimums.assign(window, 1.0);
         limiterMinimumSum = double(window);
@@ -453,16 +498,43 @@ private:
         if (atmosphere) {
             sample = atmosphere->process(sample);
         }
-        if (settings.enableCompressor) {
-            compressorMeanSquare += (sample * sample - compressorMeanSquare) * compressorRmsRate;
-            const double level_dBFS = 10 * std::log10(std::max(compressorMeanSquare, 1e-18));
-            const double target_dB = compressorCurve_dB(level_dBFS);
-            const double rate = target_dB < compressorGainReduction_dB ? compressorAttack : compressorRelease;
-            compressorGainReduction_dB += (target_dB - compressorGainReduction_dB) * rate;
-            sample *= std::pow(10.0, compressorGainReduction_dB / 20) * makeupGain;
-        }
-        sample = limit(sample);
+        sample *= compressionGain(sample * sample);
+        sample = limit(sample + workshop.process(1.0 / settings.sampleRate_Hz));
         return std::isfinite(sample) ? sample : 0.0;
+    }
+
+    double compressionGain(double energy) {
+        if (!settings.enableCompressor) return 1;
+        compressorMeanSquare += (energy - compressorMeanSquare) * compressorRmsRate;
+        const double level_dBFS = 10 * std::log10(std::max(compressorMeanSquare, 1e-18));
+        const double target_dB = compressorCurve_dB(level_dBFS);
+        const double rate = target_dB < compressorGainReduction_dB ? compressorAttack
+                                                                  : (coasting ? 0 : compressorRelease);
+        compressorGainReduction_dB += (target_dB - compressorGainReduction_dB) * rate;
+        return std::pow(10.0, compressorGainReduction_dB / 20) * makeupGain;
+    }
+
+    spatial::Stereo spatialSample(double first, double second) {
+        spatial::Stereo mix;
+        const auto add = [&](int id, double value) {
+            mix += voices[id].process(std::isfinite(value) ? float(value) : 0.f);
+        };
+        add(spatial::exhaustA, first * settings.gain_per_kPa);
+        add(spatial::exhaustB, second * settings.gain_per_kPa);
+        if (propeller) add(spatial::propeller, propeller->process());
+        if (starter) add(spatial::starter, starter->process());
+        if (supercharger) add(spatial::blower, supercharger->process());
+        // Link both ears, so gain reduction never moves the apparent source.
+        const float gain = float(compressionGain(.5 * (mix.left * mix.left + mix.right * mix.right)));
+        mix.left *= gain;
+        mix.right *= gain;
+        const double dt = 1.0 / settings.sampleRate_Hz;
+        const auto pumps = workshop.pumps(dt);
+        for (int i = 0; i < int(pumps.size()); ++i) add(spatial::boost + i, pumps[i]);
+        add(spatial::contact, workshop.contact(dt));
+        if (settings.enableAtmosphere) mix = room->process(mix);
+        mix.left = float(limit(mix.left, &mix.right));
+        return mix;
     }
 
     /*
@@ -472,9 +544,10 @@ private:
         sample exceeds the ceiling. Unlike an instant-attack limiter, the gain falls smoothly before the peak
         arrives instead of flattening its top, which sounds like clipping. It then recovers over limiterRelease_s.
     */
-    double limit(double sample) {
+    double limit(double sample, float* right = nullptr) {
         const std::size_t window = limiterSamples.size();
-        const double magnitude = std::abs(sample);
+        const double magnitude = std::max(std::abs(sample), right ? std::abs(double(*right)) : 0.0);
+        if (right) limiterRight[limiterIndex] = *right;
         const double required = magnitude > limiterCeiling ? limiterCeiling / magnitude : 1.0;
         if (required < 1) {
             limiterActiveSamples = window;
@@ -497,20 +570,19 @@ private:
         const double target = limiterMinimumSum / double(window);
         limiterGain = target < limiterGain ? target : limiterGain + (target - limiterGain) * limiterReleaseRate;
         // The oldest sample in the window is the delayed output; the min guards the running sum's rounding.
-        return limiterSamples[limiterIndex] * std::min(limiterGain, limiterRequiredGains[limiterIndex]);
+        const double linked = std::min(limiterGain, limiterRequiredGains[limiterIndex]);
+        if (right) *right = float(limiterRight[limiterIndex] * linked);
+        return limiterSamples[limiterIndex] * linked;
     }
 
     void configureFilters(double deltat) {
         // Solver time may change under load. Keep the output clock, but do
         // not interpret old filter history at the new rate or jump to zero.
-        transitionFrom = lastPulse;
+        for (auto& bank : banks) bank.configure(1.0 / deltat, settings.sampleRate_Hz);
         transition = hasRendered ? 1.0 : 0.0;
         transitionStep = 1.0 / (.006 * settings.sampleRate_Hz);
         hasRendered = true;
         highPassCoefficient = 1.0 / (1.0 + 2.0 * std::numbers::pi * settings.highPassCutoff_Hz * deltat);
-        filtersPrimed = false;
-        highPassOutput = 0;
-        resampler.configure(1.0 / deltat, settings.sampleRate_Hz);
         inputInterval_s = deltat;
     }
 
@@ -528,15 +600,38 @@ private:
 
     double inputInterval_s = 0;
     double highPassCoefficient = 1;
-    double highPassPreviousInput = 0;
-    double highPassOutput = 0;
-    bool filtersPrimed = false;
-    ExhaustResampler resampler;
+    struct Bank {
+        ExhaustResampler resampler;
+        double previous = 0, highPass = 0, last = 0, from = 0;
+        bool primed = false;
+        void configure(double inputRate, double outputRate) {
+            from = last;
+            primed = false;
+            highPass = 0;
+            resampler.configure(inputRate, outputRate);
+        }
+        void push(double x, double coefficient, bool active) {
+            if (!primed) previous = x;
+            primed = true;
+            highPass = coefficient * (active ? highPass + x - previous : highPass);
+            previous = x;
+            resampler.push(highPass);
+        }
+        double read(double phase, double transition) {
+            const double value = resampler.at(phase);
+            return last = value + transition * (from - value);
+        }
+    };
+    std::array<Bank, 2> banks;
+    std::vector<spatial::Voice> voices;
+    std::optional<spatial::Room> room;
     bool hasRendered = false;
-    double transition = 0, transitionStep = 0, transitionFrom = 0, lastPulse = 0;
+    double transition = 0, transitionStep = 0;
     double timeUntilNextOutput_s = 0;
 
     std::optional<AtmosphericPropagation> atmosphere;
+    WorkshopSound workshop;
+    std::atomic<bool> pendingClick{false};
     std::optional<PropellerSound> propeller;
     std::optional<StarterSound> starter;
     std::atomic<StarterOperatingPoint> starterPoint{};
@@ -547,6 +642,7 @@ private:
     std::atomic<bool> tipVortexEnabled{true};
     std::atomic<bool> propwashEnabled{true};
 
+    bool coasting = false;
     double compressorAttack = 1;
     double compressorRelease = 1;
     double compressorRmsRate = 1;
@@ -555,7 +651,7 @@ private:
     double makeupGain = 1;
     double limiterCeiling = 1;
     double limiterReleaseRate = 1;
-    std::vector<double> limiterSamples{0.0};
+    std::vector<double> limiterSamples{0.0}, limiterRight{0.0};
     std::vector<double> limiterRequiredGains{1.0};
     std::vector<double> limiterWindowMinimums{1.0};
     std::size_t limiterIndex = 0;

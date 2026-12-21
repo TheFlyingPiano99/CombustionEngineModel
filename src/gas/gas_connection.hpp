@@ -25,6 +25,7 @@ public:
     PipeComponent<T>& getFirstComponent() const { return *firstComponent; }
     PipeComponent<T>& getSecondComponent() const { return *secondComponent; }
     T getMassFlowRate_kg_s() const { return massFlowRate_kg_s; }
+    T getDischargeCoefficient() const { return dischargeCoefficient; }
     T getOpeningArea_m2() const { return openingArea_m2; }
 
     /*

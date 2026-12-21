@@ -1,4 +1,5 @@
 #pragma once
+#include "audio/spatial_audio.hpp"
 #include "electrical/workshop_power.hpp"
 #include <filesystem>
 #include <memory>
@@ -21,9 +22,10 @@ public:
     explicit VulkanEngineView(const std::filesystem::path& avatarPath = {}, std::optional<bool> clothSkirt = {});
     ~VulkanEngineView();
     bool isOpen() const;
-    bool guiVisible() const;
     bool inMainMenu() const;
+    std::optional<std::filesystem::path> chooseEngineFile(bool save);
     const WorkshopPower& workshopPower() const;
+    spatial::Listener audioListener() const;
     bool isRadioOn() const;
     float getRadioFrequency_kHz() const;
     void setRadioReception(float supply, std::string message);
