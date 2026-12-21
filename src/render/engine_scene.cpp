@@ -2772,14 +2772,17 @@ std::size_t EngineScene::buildPropeller(const EngineSceneState<float>& state, st
         woodenBoss(mesh, hub, bladeRadius, mount, paint);
     } else {
         tube(mesh, {hubX-half, 0, 0}, {hubX+half, 0, 0}, drum, drum,
-             {.26f, .275f, .27f, -.80f}, false, sides);
+             {.26f, .275f, .27f, -.80f}, !bare, sides);
         for (unsigned index = 0; index < bladeCount; ++index) {
             const float angle = 2 * sector * index;
             bladeMount(mesh, hub, bladeRadius, mount, angle, wooden);
             if (!bare) slottedSkirt(mesh, hub, bladeRadius, mount, angle, sector, cap);
         }
     }
-    mountingFace(mesh, {hubX + half, 0, 0}, drum, mount, sides, bare || !mount.integralWood);
+    // A fitted skirt hides the front hardware. Don't resample those bolts at
+    // every shutter instant. The wooden crush plate surrounds its small cap.
+    if (bare || mount.integralWood)
+        mountingFace(mesh, {hubX + half, 0, 0}, drum, mount, sides, bare);
     if (!bare) {
         const float plate = mount.integralWood ? mount.bareProfile().front().end*drum : 0.f;
         spinner(mesh, hubX + half + plate, mount.integralWood ? .32f*drum : outer,

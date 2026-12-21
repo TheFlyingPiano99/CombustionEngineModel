@@ -2166,16 +2166,19 @@ struct VulkanEngineView::Impl {
         command->pushConstants(*blurPipelineLayout, vk::ShaderStageFlagBits::eFragment, 0, sizeof(blur), &blur);
         command->draw(3, 1, 0, 0);
         command->nextSubpass(vk::SubpassContents::eInline);
-        if (glassStart > dustStart) {
+        const bool maskHub = blurring && !solidRotor;
+        if (maskHub || glassStart > dustStart) {
             command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipelineLayout, 0, lightingSet, {});
             command->bindVertexBuffers(0, *vertexBuffer, vk::DeviceSize(0));
             command->pushConstants(*pipelineLayout, cameraStages, 0, sizeof(camera), &camera);
             // The posed hub is a depth mask only. The blades remain transparent
             // to smoke at speed; a resolved rotor already wrote opaque depth.
-            if (blurring && !solidRotor) {
+            if (maskHub) {
                 command->bindPipeline(vk::PipelineBindPoint::eGraphics, *frame->hubDepthPipeline);
                 command->draw(uint32_t(scene.getHubVertexCount()), 1, propellerStart, 0);
             }
+        }
+        if (glassStart > dustStart) {
             command->bindPipeline(vk::PipelineBindPoint::eGraphics, *frame->presentDustPipeline);
             command->draw(glassStart - dustStart, 1, dustStart, 0);
         }
