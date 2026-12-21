@@ -3,6 +3,7 @@
 #include "audio/workshop_sound.hpp"
 #include "audio/master_volume.hpp"
 #include "editor/engine_toolbox.hpp"
+#include "workshop/test_stand.hpp"
 #include <fstream>
 #include <iostream>
 
@@ -213,6 +214,26 @@ void checkGovernor(Document d) {
              && std::abs(reset->commanded_deg - start->commanded_deg) < .001f)), "Reset Design lost the original hub settings");
 }
 
+void checkBareHub(Document d) {
+    d.propeller.spinner = SpinnerShape::none;
+    const auto path = std::filesystem::current_path() / "bare-hub-test.xml";
+    save(d, path);
+    const auto copy = load(path);
+    std::filesystem::remove(path);
+    const auto engine = copy.assemble(copy.design);
+    const auto scene = engine.getEngineSceneState(copy.exhaustPipes, copy.tailpipes, true);
+    require(scene.spinner == SpinnerShape::none && scene.variablePitch == d.propeller.variablePitch
+            && scene.layout->governor.has_value() == scene.variablePitch,
+            "An exposed hub must survive XML without changing pitch hardware");
+    const auto hub = copy.propeller.hubGeometry();
+    const float diameter = copy.propeller.diameter_m;
+    const auto bare = test_stand::spinnerObstacles(copy.hubX_m, diameter, scene.spinner, hub);
+    const auto covered = test_stand::spinnerObstacles(copy.hubX_m, diameter, SpinnerShape::ogive, hub);
+    require(bare.front().a == covered.front().a && bare.back().b[0] < covered.back().b[0]
+            && bare.back().radiusB_m > 0 && bare.back().b[0] > bare.front().b[0],
+            "CFD must retain the mounting hardware but remove the spinner nose");
+}
+
 int main(int argc, char** argv) try {
     checkMasterVolume();
     checkWorkshopSound();
@@ -226,6 +247,7 @@ int main(int argc, char** argv) try {
         std::filesystem::remove(saved);
         std::cout << d.name << std::endl;
         checkGovernor(d);
+        checkBareHub(d);
         auto fresh = d.assemble(d.design);
         const auto layout = fresh.getEngineLayout();
         const auto original = stock.getEngineLayout();

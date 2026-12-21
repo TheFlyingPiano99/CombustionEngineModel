@@ -7,9 +7,10 @@
 // The desk, renderer, blade-element solver and CFD all use these same profiles.
 enum class BladeType { standard, paddle, tapered, wooden };
 enum class BladeMaterial { aluminium, composite, wood };
-enum class SpinnerShape { ogive, rounded, pointed };
+enum class SpinnerShape { ogive, rounded, pointed, none };
 
 inline float spinnerProfile(SpinnerShape shape, float t) {
+    if (shape == SpinnerShape::none) return 0;
     if (shape == SpinnerShape::pointed) return 1 - t;
     return std::sqrt(std::max(0.f, 1 - t*t*(shape == SpinnerShape::rounded ? 1.f : t)));
 }
@@ -56,7 +57,22 @@ inline PropellerBladeStation bladeSection(BladeType type, float radius) {
 // any collective angle, and adjacent ferrules must leave a web of casing between them.
 struct PropellerHub {
     float radius, bore, halfWidth, rear, nose;
-    bool integralWood;
+    bool integralWood, variablePitch;
+
+    // Axial steps forward of the barrel face, in barrel radii. The fixed
+    // stack is a flange, washer, nut and shaft end. A variable hub carries
+    // a pitch cylinder, its two flanges and an end cover instead.
+    struct Step { float end, radius; };
+    std::array<Step, 5> bareProfile() const {
+        if (variablePitch)
+            return {{{.10f, .94f}, {.18f, .60f}, {.50f, .50f}, {.57f, .57f}, {.64f, .46f}}};
+        const float base = integralWood ? .14f : .10f;
+        return {{{base, integralWood ? .76f : .92f}, {base+.05f, .38f}, {base+.21f, .30f},
+                 {base+.26f, .18f}, {base+.28f, .15f}}};
+    }
+    float boltCircle() const { return integralWood ? .589f : .76f; }
+    int boltCount() const { return variablePitch ? 8 : 6; }
+
     float rootRadius() const { return bore * (integralWood ? 1.f : .76f); }
     float rootStation() const { return radius + (integralWood ? 0.f : .012f); }
     float shoulderStation() const { return std::max(.18f, rootStation() + .036f); }
@@ -71,7 +87,7 @@ inline PropellerHub propellerHub(unsigned count, BladeType type, float chordScal
     const float radius = std::clamp(desired / (.84f * spacing), wood ? .11f : .15f, .18f);
     const float bore = std::min({desired, .84f * radius * spacing, .063f});
     const float half = std::max(wood ? .054f : .060f, bore + .008f);
-    return {radius, bore, half, std::max(.076f, half + .009f), wood ? half + .085f : .209f, wood};
+    return {radius, bore, half, std::max(.076f, half + .009f), wood ? half + .085f : .209f, wood, variable};
 }
 
 // Normal offsets at a fractional chord, shared by the mesh and the 75% drawing.

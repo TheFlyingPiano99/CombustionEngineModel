@@ -393,6 +393,15 @@ namespace test_stand {
             parts.push_back(obstacle);
         };
         spinnerPart(hubX_m - hub.rear * tip, base, radius, radius);
+        if (shape == SpinnerShape::none) {
+            // Resolve the mounting plate and exposed mechanism, not a phantom cone.
+            const auto profile = hub.bareProfile();
+            const float plate = base + profile.front().end * radius;
+            spinnerPart(base, plate, radius, profile.front().radius * radius);
+            spinnerPart(plate, base + profile.back().end * radius, profile[1].radius * radius,
+                        profile.back().radius * radius);
+            return parts;
+        }
         const float cap = hub.integralWood ? .32f * radius : radius;
         const float mid = std::lerp(base, nose, .6f);
         spinnerPart(base, mid, cap, cap * spinnerProfile(shape, .6f));

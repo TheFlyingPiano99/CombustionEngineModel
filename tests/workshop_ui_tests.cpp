@@ -520,6 +520,17 @@ namespace {
         const auto limit = click(1120, 650);
         require(limit.applyPropeller && limit.appliedGovernorMaximum_rpm == 5090,
                 "Desk must apply coarse and fine governor changes, excluding cancelled edits");
+        for (bool variable : {true, false}) {
+            click(669, 138);
+            if (!variable) click(1200, 409);
+            // Wrap backwards from ogive or advance through rounded and pointed.
+            if (variable) click(890, 475);
+            else for (int i = 0; i < 3; ++i) click(1200, 475);
+            gui.draw(data, true);
+            const auto bare = click(1120, 650).applyPropeller;
+            require(bare && bare->spinner == SpinnerShape::none && bare->variablePitch == variable,
+                    "Removing the spinner must preserve the selected hub control");
+        }
         click(669, 138);
         gui.draw(data, true);
         for (int i = 0; i < 6; ++i) require(click(1200, 211.f + 66*i).switchClicked, "Propeller stepper");

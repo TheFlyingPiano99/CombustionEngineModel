@@ -297,11 +297,50 @@ namespace {
             tube(mesh, at(x), at(x + 2*h/7), r, r, i % 2 ? walnut : paint, false, 32);
         }
         tube(mesh, at(h), at(h + .06f*r), r, .94f*r, paint, true, 32);
-        tube(mesh, at(h + .05f*r), at(h + .14f*r), .79f*r, .76f*r, steel, true, 32);
-        for (int k = 0; k < 6; ++k) {
-            const float y = .589f*r*std::cos(k*tau/6), z = .589f*r*std::sin(k*tau/6);
-            tube(mesh, at(h+.13f*r,y,z), at(h+.17f*r,y,z), .115f*r, .115f*r, dark, true, 12);
-            tube(mesh, at(h+.17f*r,y,z), at(h+.24f*r,y,z), .082f*r, .082f*r, brass, true, 6);
+    }
+
+    // Exposed hardware rotates with the opaque barrel. Coordinates below are
+    // measured from its front face, in barrel radii, including on small props.
+    void mountingFace(Mesh& mesh, Vector3 face, float r, const PropellerHub& mount, int sides, bool bare) {
+        const auto at = [&](float x, float y = 0, float z = 0) {
+            return Vector3Add(face, {x*r, y*r, z*r});
+        };
+        const auto bolts = [&](float x, float circle, int count, float size, Vector4 metal) {
+            for (int i = 0; i < count; ++i) {
+                const float y = circle*std::cos(i*tau/count), z = circle*std::sin(i*tau/count);
+                tube(mesh, at(x-.01f,y,z), at(x+.30f*size,y,z), size*r, size*r, dark, true, 12);
+                tube(mesh, at(x+.25f*size,y,z), at(x+.87f*size,y,z), .72f*size*r, .72f*size*r, metal, true, 6);
+            }
+        };
+        const auto steps = mount.bareProfile();
+        const auto plate = steps.front();
+        if (mount.integralWood)
+            tube(mesh, at(.05f), at(plate.end), .79f*r, plate.radius*r, steel, true, sides);
+        else
+            tube(mesh, face, at(plate.end), r, plate.radius*r, steel, true, sides);
+        bolts(plate.end, mount.boltCircle(), mount.boltCount(), .115f, mount.variablePitch ? steel : brass);
+        if (!bare) return; // the wooden crush plate is also visible with its centre cap fitted
+
+        const auto band = [&](int i, Vector4 finish, int facets) {
+            const float radius = steps[i].radius * r;
+            tube(mesh, at(steps[i-1].end - .005f), at(steps[i].end), radius, radius, finish, true, facets);
+        };
+        band(1, dark, 32);
+        if (mount.variablePitch) {
+            // Oil-operated pitch-change cylinder with a retaining band and bolted cover.
+            band(2, casting, 32);
+            tube(mesh, at(.215f), at(.254f), .515f*r, .515f*r, brass, false, 32, .025f*r);
+            band(3, steel, 32);
+            band(4, casting, 32);
+            bolts(steps.back().end, .34f, 6, .067f, steel);
+            tube(mesh, at(.63f), at(.66f), .18f*r, .16f*r, dark, true, 20);
+            tube(mesh, at(.65f), at(.70f), .11f*r, .11f*r, brass, true, 6);
+        } else {
+            // Retaining nut on the end of the drive shaft, no pitch piston.
+            band(2, steel, 6);
+            band(3, dark, 24);
+            band(4, steel, 24);
+            tube(mesh, at(steps.back().end - .005f), at(steps.back().end + .005f), .063f*r, .063f*r, dark, true, 12);
         }
     }
 
@@ -2717,6 +2756,8 @@ void EngineScene::buildPropeller(const EngineSceneState<float>& state, std::vect
     const float sector = tau / (2 * bladeCount);
     const Vector4 enamel{.61f, .064f, .039f, -.66f};
     const Vector4 cap = wooden ? Vector4{.85f, .85f, .82f, 0} : enamel;
+    const bool bare = state.spinner == SpinnerShape::none;
+    const Vector4 barrel = bare ? Vector4{.26f, .275f, .27f, -.80f} : cap;
 
     // The complete hub writes depth even while shutter sampling the blades. Rotate
     // its non-axisymmetric parts into the same instantaneous pose as the blade roots.
@@ -2728,11 +2769,16 @@ void EngineScene::buildPropeller(const EngineSceneState<float>& state, std::vect
         blade(mesh, hub, MatrixRotateX(angle), bladeRadius, state.propellerPitchToDiameter,
               state.propellerPitchOffset_rad, paint, tipPaint, state.propellerChordScale, state.bladeType, mount);
         if (!mount.integralWood)
-            socketSector(opaque, hub, bladeRadius, mount, angle, sector, cap, wooden);
+            socketSector(opaque, hub, bladeRadius, mount, angle, sector, barrel, wooden);
     }
     if (mount.integralWood) woodenBoss(opaque, hub, bladeRadius, mount, paint);
-    spinner(opaque, hubX + half + (mount.integralWood ? .14f*r : 0), hubX + mount.nose*bladeRadius,
-            mount.integralWood ? .32f*r : r, mount.integralWood ? dark : cap, state.spinner, sides, tau/4 - sector);
+    if (bare || mount.integralWood)
+        mountingFace(opaque, {hubX + half, 0, 0}, r, mount, sides, bare);
+    if (!bare) {
+        const float plate = mount.integralWood ? mount.bareProfile().front().end*r : 0.f;
+        spinner(opaque, hubX + half + plate, hubX + mount.nose*bladeRadius,
+                mount.integralWood ? .32f*r : r, mount.integralWood ? dark : cap, state.spinner, sides, tau/4 - sector);
+    }
     const auto rotate = MatrixRotateX(state.propellerAngle_rad);
     for (std::size_t i = first; i < opaque.size(); ++i) {
         opaque[i].position = Vector3Transform(opaque[i].position, rotate);

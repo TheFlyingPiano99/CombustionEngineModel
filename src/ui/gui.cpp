@@ -2261,6 +2261,7 @@ void GUI::readSchematicInput(EngineControlInput& input) {
 
 namespace {
     // All coordinates are on the 1280 x 800 drawing surface.
+    constexpr std::array spinnerNames{"OGIVE", "ROUNDED", "POINTED", "NONE"};
     Rectangle propControl(int row, bool next) {
         return {next ? 1186.f : 872.f, 194.f + 66 * row, 46, 34};
     }
@@ -2306,7 +2307,11 @@ void GUI::readPropellerPage(EngineControlInput& input) {
             break;
         }
         case 3: p.variablePitch = !p.variablePitch; break;
-        case 4: p.spinner = SpinnerShape((int(p.spinner) + step + 3) % 3); break;
+        case 4: {
+            constexpr int count = int(spinnerNames.size());
+            p.spinner = SpinnerShape((int(p.spinner) + step + count) % count);
+            break;
+        }
         case 5: draftRatio = std::clamp(draftRatio + step * .05f, 1.f, 4.f); break;
         case 6: {
             const bool fine = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
@@ -2361,28 +2366,71 @@ void GUI::drawPropellerPage() const {
     }
     DrawCircleV(hub, barrel, blueprintPaper);
     DrawCircleLines(int(hub.x), int(hub.y), barrel, ink);
-    DrawCircleLines(int(hub.x), int(hub.y), .32f*barrel, ink);
-    if (mount.integralWood) {
-        DrawCircleLines(int(hub.x), int(hub.y), .76f*barrel, ink);
-        for (int i = 0; i < 6; ++i) {
-            const float a = 2*pi*i / 6;
-            DrawCircleV({hub.x + .589f*barrel*std::cos(a), hub.y + .589f*barrel*std::sin(a)}, .082f*barrel, ink);
+    const bool bare = p.spinner == SpinnerShape::none;
+    const auto profile = mount.bareProfile();
+    const auto ring = [&](float fraction) { DrawCircleLines(int(hub.x), int(hub.y), fraction*barrel, ink); };
+    const auto bolts = [&](int count, float circle, float size) {
+        for (int i = 0; i < count; ++i) {
+            const float a = 2*pi*i / count;
+            DrawCircleV({hub.x + barrel*circle*std::cos(a), hub.y + barrel*circle*std::sin(a)}, size*barrel, ink);
         }
+    };
+    if (bare || mount.integralWood) {
+        ring(profile.front().radius);
+        bolts(mount.boltCount(), mount.boltCircle(), .082f);
     }
+    if (bare) {
+        ring(profile[1].radius);
+        ring(profile.back().radius);
+        if (p.variablePitch) {
+            ring(.18f);
+            bolts(6, .34f, .048f);
+        } else {
+            const auto corner = [&](int i) {
+                const float a = 2*pi*i/6, r = profile[2].radius*barrel;
+                return Vector2{hub.x + r*std::cos(a), hub.y + r*std::sin(a)};
+            };
+            for (int i = 0; i < 6; ++i) DrawLineEx(corner(i), corner(i+1), 1, ink);
+        }
+    } else ring(.32f);
     DrawLineEx({65, 710}, {591, 710}, 1, ink);
     for (float x : {65.f, 591.f}) DrawLineEx({x, 699}, {x, 721}, 2, ink);
     drawText(format("D = %.0f MM", 1000*p.diameter_m), hub.x, 723, 16, ink, Align::center);
 
-    drawText(mount.integralWood ? "CENTRE CAP" : "SPINNER / PROFILE", 718, 198, 15, ink, Align::center);
+    const char* title = bare ? (p.variablePitch ? "PITCH CYLINDER" : "FIXED MOUNT")
+                             : (mount.integralWood ? "CENTRE CAP" : "SPINNER / PROFILE");
+    drawText(title, 718, 198, 15, ink, Align::center);
     DrawLineEx({621, 308}, {814, 308}, 1, guide);
-    DrawLineEx({643, 226}, {643, 390}, 2, ink);
-    for (float side : {-1.f, 1.f}) {
-        Vector2 last{643, 308 + side*82};
-        for (int i = 1; i <= 48; ++i) {
-            const float t = i / 48.f;
-            const Vector2 next{643 + 143*t, 308 + side*82*spinnerProfile(p.spinner, t)};
-            DrawLineEx(last, next, 2, ink);
-            last = next;
+    if (bare) {
+        // Side elevation of the same stepped hub used by the workshop mesh.
+        const float body = (mount.rear + mount.halfWidth) / mount.radius;
+        const float scale = std::min(82.f, 170.f / (body + profile.back().end));
+        const float face = 718 + .5f*scale*(body - profile.back().end);
+        const auto band = [&](float from, float to, float r) {
+            const float x = face + scale*from, end = face + scale*to;
+            for (float side : {-1.f, 1.f}) {
+                const float y = 308 + side*r*scale;
+                DrawLineEx({x, y}, {end, y}, 2, ink);
+            }
+            DrawLineEx({x, 308-r*scale}, {x, 308+r*scale}, 2, ink);
+            DrawLineEx({end, 308-r*scale}, {end, 308+r*scale}, 2, ink);
+        };
+        band(-body, 0, 1);
+        float start = 0;
+        for (const auto& step : profile) {
+            band(start, step.end, step.radius);
+            start = step.end;
+        }
+    } else {
+        DrawLineEx({643, 226}, {643, 390}, 2, ink);
+        for (float side : {-1.f, 1.f}) {
+            Vector2 last{643, 308 + side*82};
+            for (int i = 1; i <= 48; ++i) {
+                const float t = i / 48.f;
+                const Vector2 next{643 + 143*t, 308 + side*82*spinnerProfile(p.spinner, t)};
+                DrawLineEx(last, next, 2, ink);
+                last = next;
+            }
         }
     }
     const float beta = p.designAngle75_rad();
@@ -2415,9 +2463,8 @@ void GUI::drawPropellerPage() const {
     constexpr std::array labels{"BLADE COUNT", "BLADE TYPE", "DESIGN PITCH", "HUB CONTROL", "SPINNER SHAPE",
                                 "REDUCTION / CRANK : PROP", "GOVERNOR MAX / CRANK RPM"};
     constexpr std::array types{"STANDARD", "PADDLE", "TAPERED", "THICK"};
-    constexpr std::array shapes{"OGIVE", "ROUNDED", "POINTED"};
     const std::array<std::string, 7> values{std::to_string(p.bladeCount), types[int(p.bladeType)],
-        format("%.0f MM", 1000*p.diameter_m*p.pitchToDiameter), p.variablePitch ? "VARIABLE" : "FIXED", shapes[int(p.spinner)],
+        format("%.0f MM", 1000*p.diameter_m*p.pitchToDiameter), p.variablePitch ? "VARIABLE" : "FIXED", spinnerNames[int(p.spinner)],
         format("%.3f : 1", draftRatio), format("%.0f RPM", draftGovernorMaximum_rpm)};
     for (int row = 0; row < (p.variablePitch ? 7 : 6); ++row) {
         const auto y = propControl(row, false).y;
