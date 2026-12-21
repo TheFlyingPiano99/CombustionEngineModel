@@ -7,7 +7,7 @@ An interactive engine test stand with a vintage instrument panel, a Vulkan cutaw
 | Engine | Configuration | Test-stand equipment |
 | --- | --- | --- |
 | V8 | 8.2 L liquid-cooled four-stroke; Curtiss OX-5 size reference | Direct-drive variable-pitch propeller, inertia starter |
-| V12 | 27 L liquid-cooled four-stroke; Merlin size reference | Reduction gear, variable-pitch propeller, inertia starter, selectable two-stage supercharger |
+| V12 | 27 L liquid-cooled four-stroke; Merlin size reference | Reduction gear, four-blade constant-speed propeller, inertia starter, selectable two-stage supercharger |
 | Two-stroke | 50 cc air-cooled single | Fixed-pitch wooden propeller, small inertia starter, premix lubrication |
 
 ## Running the stand
@@ -45,7 +45,11 @@ Every schematic card has a pictogram for its component type, including circuit j
 
 ## Screenshots
 
-These are offscreen captures of the workshop panels during the same V8 run. The recorder shows a throttle increase followed by a reduction. Select an image for the full-size view.
+[![V12 in the Vulkan workshop, showing the rocker covers, six near-bank exhaust stubs and inspection doors](docs/screenshots/v12-workshop.png)](docs/screenshots/v12-workshop.png)
+
+The V12 above is a capture from the workshop renderer. Both static and spinning parts use interpolated normals, with hard edges on machined faces. The final pass uses scene depth to draw outlines and shade recesses before blending motion blur.
+
+The four panel images below are offscreen captures from the same V8 run. The recorder shows a throttle increase followed by a reduction. Select an image for the full-size view.
 
 | Engine console | Strip-chart recorder |
 | :---: | :---: |
@@ -146,11 +150,17 @@ The lamp draws from the cart, so it can dim when the connected engine winds the 
 
 Cylinder pressure drives the crank through the connecting rods. Piston mass matters in both directions: the gas accelerates the pistons, and the crank must move and reverse them. The crank and propeller exchange torque through the clutch and gearing. Their changing reaction torque and the reciprocating forces rock the block on damped mounts. The block's mass and moments of inertia reflect its layout.
 
+The V12 uses a four-blade propeller with a 0.42 propeller-to-crank speed ratio. On the console, **GOV** sets crankshaft RPM: use the arrows, wheel or `[` (finer, higher RPM) and `]` (coarser, lower RPM). The hub changes blade angle between approximately 30° and 65° at 75% radius. The default 2,850 RPM corresponds to about 1,197 propeller RPM. This is a load governor, **not** a rev limiter. If the engine cannot supply enough power even at fine pitch, RPM falls below the setting. With the clutch open or at the coarse stop it can overspeed. The V8 retains direct pitch control.
+
+The [Merlin 61 operating limits](https://airpages.ru/eng/mt/merlin01.shtml) give 2,850 RPM for climb and 3,000 RPM for short periods. The [Spitfire IX trials](https://wwiiaircraftperformance.com/org/spitcom/mk9/spitFMkIX_BS428.html) describe the four-blade installation and pitch range. The blade planform, hub response and simulated boost are approximations, not a reconstruction of that installation.
+
 ### What you hear
 
-The recorder shows pressure **inside** the exhaust. For sound, the model sums the signed mass flow through each distinct tailpipe, so reverse flow counts against outward flow. It treats the outlets as one compact acoustic source: exhaust pulses depend on how quickly the **combined mass flow** changes. Steady flow produces no pulses. All engines use the same gain and limiter. The propeller sound uses the fitted diameter and blade count, shaft speed and load. The starter and supercharger contribute separately.
+The recorder shows pressure **inside** the exhaust. Sound depends on changes in signed mass flow out of the tailpipes. Steady flow produces no exhaust pulses. All engines share the same gain and limiter. The propeller sound uses the fitted diameter and blade count, shaft speed and load. The supercharger’s blade tone follows impeller speed, but fades faster at low RPM. Air rush follows the work done on the charge.
 
-**Microphone position.** There are no physical microphones attached to the tailpipes or the camera. The two banks of the V8 and V12 are summed into one source; the single two-stroke outlet is counted once. The exhaust calculation uses a one-metre pressure reference. The acoustic model places a single mono listener 2.5 m horizontally from the source, 1.7 m above ground. The source is 2.5 m high, so the direct path is about 2.62 m. These positions set path lengths and reflections, not calibrated loudness. Distant echoes keep their distance loss instead of being boosted to a fixed share of the mix. Moving the camera does not move the listener.
+**Microphone position.** A fixed mono listener sits 2.5 m horizontally from the source at a height of 1.7 m. The reference source is 2.5 m high, giving a centre path of about 2.62 m. Moving the camera does not move the listener. The exhaust calculation uses a one-metre pressure reference; playback is not calibrated in SPL.
+
+The two-stroke has one outlet. The V8 sums its two collectors as one compact source. The V12 has twelve visible ejector stubs but the gas model still groups them into two banks. Each bank fires three times per crank revolution. Summing both at identical distances cancels much of that lower note. For the V12, the listener is 30° off the aft centreline. The audio thread uses each bank’s mean lateral outlet position to apply relative travel time and distance loss before combining the flows. No synthetic firing jitter is added.
 
 **Signal path.** The gas solver limits passive flow near equal pressure to prevent a false reversal on the next step. The audio thread averages adjacent flow samples, smooths them and differentiates the result to estimate radiated pressure. A 40 Hz high-pass removes drift. A windowed-sinc filter converts the exhaust to 48 kHz, keeping its history between chunks. The default 25 kHz simulation rate requires *upsampling*; settings above 48 kHz require *downsampling*. The displayed rate is the simulation rate, not the sound card rate.
 
@@ -177,16 +187,16 @@ flowchart LR
 
 ## Simulated performance
 
-These reference runs predate the passive gas-flow stabilization. They used full throttle with the factory propellers and gearing, 80% mixture, magnetos on, and the V12 blower off. Each engine was spun to 1,200 crankshaft RPM before stepping; the radiator valves were fully open where fitted. The runs used still-air propeller loading without the interactive CFD field. Each point averages one simulated second. These are transient operating points, not rated power, warm endurance results, or flight data.
+These 25 kHz runs used full throttle with the factory propellers and gearing, 80% mixture, magnetos on, and the V12 blower off. Each engine was spun to 1,200 crankshaft RPM before stepping; the radiator valves were fully open where fitted. The runs used still-air propeller loading without the interactive CFD field. Each point averages one simulated second. These are transient operating points, not rated power, warm endurance results, or flight data.
 
 ```mermaid
 xychart-beta
     title "Crankshaft speed (top to bottom: two-stroke, V12, V8)"
     x-axis "Simulated second (end of interval)" [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     y-axis "Crankshaft RPM" 0 --> 7000
-    line [3172, 5365, 6044, 6217, 6259, 6269, 6272, 6273, 6273, 6273, 6273, 6273]
-    line [1807, 2726, 3261, 3536, 3665, 3725, 3755, 3771, 3780, 3787, 3791, 3794]
-    line [1471, 1835, 1997, 2065, 2095, 2111, 2120, 2126, 2131, 2134, 2137, 2139]
+    line [3228, 5393, 6053, 6221, 6262, 6271, 6273, 6274, 6274, 6274, 6274, 6274]
+    line [1704, 2390, 2733, 2883, 2855, 2844, 2857, 2849, 2851, 2851, 2850, 2850]
+    line [1470, 1830, 1992, 2060, 2090, 2106, 2115, 2121, 2126, 2129, 2132, 2134]
 ```
 
 ```mermaid
@@ -194,8 +204,8 @@ xychart-beta
     title "Aircraft-engine propeller power (upper: V12; lower: V8)"
     x-axis "Simulated second (end of interval)" [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     y-axis "Power absorbed by propeller (kW)" 0 --> 900
-    line [79.8, 274.6, 491.9, 650.0, 738.8, 783.8, 807.1, 819.9, 827.7, 832.8, 836.6, 839.0]
-    line [58.4, 116.6, 153.7, 172.0, 180.7, 185.4, 188.2, 190.0, 191.5, 192.5, 193.4, 194.1]
+    line [140.4, 358.0, 530.3, 659.0, 721.9, 690.8, 708.9, 712.9, 712.0, 716.1, 717.0, 718.2]
+    line [58.2, 115.8, 152.4, 170.6, 179.3, 183.9, 186.7, 188.5, 189.9, 191.0, 191.9, 192.6]
 ```
 
 ```mermaid
@@ -203,14 +213,14 @@ xychart-beta
     title "50 cc two-stroke propeller power"
     x-axis "Simulated second (end of interval)" [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     y-axis "Power absorbed by propeller (kW)" 0 --> 2.2
-    line [0.31, 1.21, 1.74, 1.90, 1.94, 1.95, 1.95, 1.95, 1.95, 1.95, 1.95, 1.95]
+    line [0.32, 1.23, 1.75, 1.90, 1.94, 1.95, 1.95, 1.96, 1.96, 1.96, 1.96, 1.96]
 ```
 
 | Model | Mean crankshaft RPM, seconds 11–12 | Mean propeller power, seconds 11–12 |
 | --- | ---: | ---: |
-| V8 | 2,139 | 194.11 kW |
-| V12 | 3,794 | 838.96 kW |
-| Two-stroke | 6,273 | 1.95 kW |
+| V8 | 2,134 | 192.57 kW |
+| V12 | 2,850 | 718.24 kW |
+| Two-stroke | 6,274 | 1.96 kW |
 
 ## Source layout
 

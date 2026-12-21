@@ -1149,7 +1149,14 @@ public:
 
     void setTransmissionGearRatio(T gearRatio) {
         const auto lock = lockState();
-        requireTransmission().setGearRatio(gearRatio);
+        auto& gear = requireTransmission();
+        auto* prop = driveshaft ? driveshaft->getPropeller() : nullptr;
+        const T previous = gear.getGearRatio();
+        gear.setGearRatio(gearRatio);
+        // Keep a crankshaft RPM command through a reduction gear change.
+        if (prop && prop->getPitchMode() == PropellerPitchMode::constantSpeed) {
+            prop->setGovernorSpeed_rad_s(prop->getGovernorSpeed_rad_s() * std::abs(previous / gearRatio));
+        }
     }
 
     T getTransmissionGearRatio() const {
@@ -1504,6 +1511,7 @@ public:
             if (std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
         }
         if (!outlets.empty()) recording.flow.reserve(std::min<std::size_t>(maxBufferedSamples, 65536));
+        if (recording.outlets.size() == 2) recording.firstBank.reserve(std::min<std::size_t>(maxBufferedSamples, 65536));
         recording.samples.reserve(std::min<std::size_t>(maxBufferedSamples, 65536));
         pressureRecording = std::move(recording);
         recordPressureSamples(T(0), meanRecordedPressure(), T(0));
@@ -1516,7 +1524,8 @@ public:
 
     // Appends the samples recorded since the previous call to destination and returns how many were added.
     std::size_t takeRecordedPressureSamples(std::vector<float>& destination,
-                                            std::vector<float>* outletFlow_kg_s = nullptr) {
+                                            std::vector<float>* outletFlow_kg_s = nullptr,
+                                            std::vector<float>* firstBank_kg_s = nullptr) {
         const auto lock = lockState();
         if (!pressureRecording) {
             return 0;
@@ -1528,6 +1537,9 @@ public:
         auto& flow = pressureRecording->flow;
         if (outletFlow_kg_s) outletFlow_kg_s->insert(outletFlow_kg_s->end(), flow.begin(), flow.end());
         flow.clear();
+        auto& first = pressureRecording->firstBank;
+        if (firstBank_kg_s) firstBank_kg_s->insert(firstBank_kg_s->end(), first.begin(), first.end());
+        first.clear();
         return count;
     }
 
@@ -1573,6 +1585,7 @@ public:
         std::vector<float> samples;
         std::vector<std::size_t> outlets;
         std::vector<float> flow;
+        std::vector<float> firstBank; // optional synchronized stem, total flow remains unchanged
     };
 
     struct ThrottleControl {
@@ -2191,7 +2204,7 @@ public:
     }
 
     void evolveStateUnlocked(T timeStep_s) {
-        const T flowBefore = pressureRecording ? recordedFlow() : T(0);
+        const auto flowBefore = pressureRecording ? recordedFlow() : OutletFlow{};
         const T pressureBefore = pressureRecording ? meanRecordedPressure() : T(0);
         if (crankshaft && crankshaftExternalTorque_Nm != T(0)) {
             crankshaft->applyTorque_Nm(crankshaftExternalTorque_Nm);
@@ -2253,15 +2266,20 @@ public:
         return sum / T(pressureRecording->pipeIds.size());
     }
 
-    T recordedFlow() const {
-        T sum = 0;
-        for (auto id : pressureRecording->outlets) sum += connections[id].getMassFlowRate_kg_s();
-        return sum;
+    struct OutletFlow { T total{}, first{}; };
+    OutletFlow recordedFlow() const {
+        OutletFlow result;
+        for (auto id : pressureRecording->outlets) {
+            const T value = connections[id].getMassFlowRate_kg_s();
+            if (id == pressureRecording->outlets.front()) result.first = value;
+            result.total += value;
+        }
+        return result;
     }
 
     // Emits the samples falling into the step that just ended at simulatedTime_s.
-    void recordPressureSamples(T pressureBefore, T pressureAfter, T timeStep_s, T flowBefore = T(0)) {
-        const T flowAfter = recordedFlow();
+    void recordPressureSamples(T pressureBefore, T pressureAfter, T timeStep_s, OutletFlow flowBefore = {}) {
+        const auto flowAfter = recordedFlow();
         auto& recording = *pressureRecording;
         const double stepStart_s = simulatedTime_s - double(timeStep_s);
         while (true) {
@@ -2276,7 +2294,10 @@ public:
             if (recording.samples.size() < recording.maxBufferedSamples) {
                 recording.samples.push_back(static_cast<float>(pressure));
                 if (!recording.outlets.empty()) {
-                    recording.flow.push_back(float(flowBefore + (flowAfter - flowBefore) * fraction));
+                    recording.flow.push_back(float(flowBefore.total + (flowAfter.total - flowBefore.total) * fraction));
+                    if (recording.outlets.size() == 2) {
+                        recording.firstBank.push_back(float(flowBefore.first + (flowAfter.first - flowBefore.first) * fraction));
+                    }
                 }
             } else {
                 ++recording.droppedSamples;
@@ -2802,7 +2823,8 @@ struct V12AircraftEngineParameters {
     // venturi ratio matches, so the full-rich air-fuel ratio is about 11.5 as well.
     InjectionSystemParameters<T> carburettor{
         .tankCapacity_kg = T(300), .initialTankFuel_kg = T(280), .pumpMaxFlowRate_kg_s = T(0.15),
-        .floatBowlCapacity_kg = T(0.6), .throttleBoreDiameter_m = T(0.11), .venturiDiameter_m = T(0.082),
+        .floatBowlCapacity_kg = T(0.6), .throttleBoreDiameter_m = T(0.11),
+        .idleThrottleOpening = T(0.02), .venturiDiameter_m = T(0.082),
         .mainJetDiameter_m = T(0.00565)};
     T throttle = T(1);                            // initial position, 1 is wide open
     T mixture = T(0.8);                           // initial setting: air-fuel ratio about 14.4
@@ -2853,12 +2875,16 @@ struct V12AircraftEngineParameters {
     T magnetoMaxVoltage_V = T(20000);
     T magnetoCornerSpeed_rad_s = T(36);           // the 8 kV jump voltage is reached at ~150 rpm
     T magnetoPeakDragTorque_Nm = T(1.2);          // per magneto; the engine has two
-    T propellerInertia_kgm2 = T(80);              // three-blade constant-speed propeller
+    T propellerInertia_kgm2 = T(80);
     T propellerBearingFriction_Nms = T(0);        // the oil system models the propeller thrust bearing
-    // Rotol three-blade, ~14 kN static thrust at full power (blade element theory).
-    PropellerParameters<T> propeller{.diameter_m = T(3.3), .pitchToDiameter = T(0.8), .chordScale = T(1)};
-    T propellerHubX_m = T(0.85);  // propeller disc ahead of the block centre, reduction gear nose included
-    PropellerPitchMode propellerPitchMode = PropellerPitchMode::manual;
+    // Merlin 61 installation: four blades, 30 to 65 degrees at 75% radius. The broad
+    // chord and actuator response are fitted to the stand load, not measured Rotol data.
+    PropellerParameters<T> propeller{.diameter_m = T(3.3), .bladeCount = 4,
+        .pitchToDiameter = T(1.36), .chordScale = T(1.35),
+        .pitchControl = {.fineStop_rad = T(0), .coarseStop_rad = T(35) * degree,
+                         .actuatorRate_rad_s = T(35) * degree, .governorGain = T(0.035)}};
+    T propellerHubX_m = T(0.85);
+    PropellerPitchMode propellerPitchMode = PropellerPitchMode::constantSpeed;
     T propellerGovernorEngineRPM = T(2850);
     T reductionGearRatio = T(1) / T(0.42);        // crankshaft speed / propeller speed
     T initialSpeed_rad_s = T(0);

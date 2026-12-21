@@ -18,7 +18,7 @@
 struct EngineSceneVertex {
     Vector3 position;
     Vector3 normal;
-    Vector4 material;       // w: emissivity (opaque) or opacity (blended)
+    Vector4 material;       // w: emissivity or negative gloss (-2 to -3: across plank); opacity (blended)
     uint32_t part = 0;      // the moving part it belongs to (see MovingPart); 0 for the propeller and fixed parts
 };
 

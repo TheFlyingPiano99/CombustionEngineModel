@@ -2,7 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 // Translucent dust specks, smoke and flames: softly toon-lit, their opacity in the material's alpha.
 layout(location = 0) in vec3 worldPosition;
-layout(location = 1) flat in vec3 worldNormal;
+layout(location = 1) in vec3 worldNormal;
 layout(location = 2) in vec4 surfaceColor;
 layout(push_constant) uniform Camera {
     mat4 viewProjection;

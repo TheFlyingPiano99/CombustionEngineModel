@@ -1696,7 +1696,7 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
                 tick where the buttons have commanded the blades and a brass pointer where the blades are.
             */
             const auto& pitch = *data.propellerPitch;
-            drawInsetPlate(layout.pitchPlate, "PITCH");
+            drawInsetPlate(layout.pitchPlate, pitch.governorRPM > 0 ? "GOV" : "PITCH");
             const Rectangle& scale = layout.pitchScale;
             const float rowMiddle = scale.y + scale.height / 2;
             const float span_deg = std::max(1e-3f, pitch.coarseStop_deg - pitch.fineStop_deg);
@@ -1710,14 +1710,17 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
             const float designX = scaleX(pitch.design_deg);
             DrawLineEx({designX, scale.y + scale.height + 3}, {designX, scale.y + scale.height + 7}, 1, dimCream);
             const float commandedX = scaleX(pitch.commanded_deg);
-            DrawLineEx({commandedX, scale.y - 7}, {commandedX, scale.y - 2}, 2, lampAmber);
+            if (pitch.governorRPM <= 0) {
+                DrawLineEx({commandedX, scale.y - 7}, {commandedX, scale.y - 2}, 2, lampAmber);
+            }
             const float bladeX = scaleX(pitch.bladeAngle_deg);
             const Rectangle pointer{bladeX - 3, rowMiddle - 8, 6, 16};
             DrawRectangleRec({pointer.x + 1, pointer.y + 2, pointer.width, pointer.height}, Fade(BLACK, 0.5f));
             DrawRectangleRec(pointer, brass);
             DrawRectangleRec({pointer.x, pointer.y, pointer.width, 2}, brassLight);
-            drawText(format("%.1f DEG", pitch.bladeAngle_deg), layout.pitchCoarseButton.x - 8, rowMiddle - 5, 10,
-                     cream, Align::right);
+            const auto reading = pitch.governorRPM > 0 ? format("%.0f RPM", pitch.governorRPM)
+                                                        : format("%.1f DEG", pitch.bladeAngle_deg);
+            drawText(reading, layout.pitchCoarseButton.x - 8, rowMiddle - 5, 10, cream, Align::right);
             drawArrowButton(layout.pitchCoarseButton, true, isPressedOver(layout.pitchCoarseButton));
             drawArrowButton(layout.pitchFineButton, false, isPressedOver(layout.pitchFineButton));
         }

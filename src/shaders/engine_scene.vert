@@ -7,7 +7,7 @@ layout(push_constant) uniform Camera {
     vec4 eye;
 } camera;
 layout(location = 0) out vec3 worldPosition;
-layout(location = 1) flat out vec3 worldNormal;
+layout(location = 1) out vec3 worldNormal;
 layout(location = 2) out vec4 surfaceColor;
 
 void main() {

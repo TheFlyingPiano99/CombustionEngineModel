@@ -72,16 +72,16 @@ namespace {
         {"V12 AIRCRAFT ENGINE", EngineSceneModel::v12, V12AircraftEngineParameters<float>{}.propeller.diameter_m,
          [](const engine_editor::Design<float>& design) {
              V12AircraftEngineParameters<float> parameters;
-             parameters.throttle = 0.1f;
+             parameters.throttle = 0.02f; // cracked above the idle stop, not 14.5% of the full bore
              engine_editor::applyDesign(parameters, design);
              return createV12AircraftEngine<float>(parameters);
          },
          [] { return engine_editor::designOf(V12AircraftEngineParameters<float>{}); },
          {V12Pipe::exhaustBankA, V12Pipe::exhaustBankB}, {V12Connection::tailpipeBankA, V12Connection::tailpipeBankB},
          V12Pipe::intake, V12Connection::throttle, V12Pipe::cylinder(0), V12Pipe::cylinderCount,
-         {.tachometerMaximum_rpm = 4500, .tachometerStep_rpm = 500, .tachometerGreenFrom_rpm = 1800,
-          .tachometerGreenTo_rpm = 3600, .tachometerRedFrom_rpm = 4000,
-          .overspeedWarning_rpm = 4300, .powerMaximum_kW = 1000, .powerStep_kW = 200,
+         {.tachometerMaximum_rpm = 3500, .tachometerStep_rpm = 500, .tachometerGreenFrom_rpm = 1700,
+          .tachometerGreenTo_rpm = 2650, .tachometerRedFrom_rpm = 3000,
+          .overspeedWarning_rpm = 3050, .powerMaximum_kW = 1600, .powerStep_kW = 200,
           .fuelFlowMaximum_kg_h = 250, .fuelFlowStep_kg_h = 50}},
         {"50 CC TWO-STROKE", EngineSceneModel::singleTwoStroke,
          twoStrokePropellerEngineParameters<float>().propeller->diameter_m,
@@ -100,8 +100,7 @@ namespace {
           .fuelFlowMaximum_kg_h = 2, .fuelFlowStep_kg_h = 0.5f}},
     }};
 
-    // The propeller's blade element model takes its inflow from the CFD airflow and drives it in turn.
-    // Records the exhaust pressure for the sound: both banks' exhaust stubs are heard together.
+    // Internal pressure drives the recorder; outlet flows drive sound on the same clock.
     void startExhaustRecording(Engine& engine, const EngineProfile& profile, double samplePeriod_s) {
         std::vector<std::size_t> exhaust{profile.exhaustPipes[0]};
         if (profile.exhaustPipes[1] != profile.exhaustPipes[0]) {
@@ -271,7 +270,11 @@ namespace {
         // its own rate, so the blades and the load swing smoothly.
         if (input.pitchChange_deg != 0) {
             const auto pitch = engine.getPropellerPitchStatus();
-            if (pitch && pitch->variablePitch && pitch->mode == PropellerPitchMode::manual) {
+            if (pitch && pitch->mode == PropellerPitchMode::constantSpeed) {
+                // Coarser pitch requests lower crank speed; the hub still controls blade angle.
+                engine.setPropellerGovernorEngineRPM(std::clamp(engine.getPropellerGovernorEngineRPM()
+                                                        - 50.f * input.pitchChange_deg, 1700.f, 3000.f));
+            } else if (pitch && pitch->variablePitch && pitch->mode == PropellerPitchMode::manual) {
                 engine.setPropellerCommandedPitchOffset_rad(pitch->commandedPitchOffset_rad
                                                             + input.pitchChange_deg * std::numbers::pi_v<float> / 180);
             }
@@ -468,7 +471,7 @@ int main(int argc, char** argv) {
         // The engine is fully assembled: from here on it runs in real time on its own work thread.
         airflow->start();
         startEngine(engine, samplePeriod_s);
-        audio.start(engine, samplePeriod_s);
+        audio.start(engine, samplePeriod_s, profile->model);
         bool paused = false;
         bool failed = false;
 #ifdef ENGINE_VULKAN_VIEW
@@ -570,7 +573,7 @@ int main(int argc, char** argv) {
                 engine.setWorkshopPower(workshopPower);
 #endif
                 startEngine(engine, samplePeriod_s);
-                audio.start(engine, samplePeriod_s);
+                audio.start(engine, samplePeriod_s, profile->model);
                 audioRate.settle();
                 paused = failed = overspeed = false;
                 starterSwitch = 0;
@@ -624,7 +627,7 @@ int main(int argc, char** argv) {
                 if (running && !failed) {
                     startEngine(engine, samplePeriod_s);
                 }
-                audio.start(engine, samplePeriod_s);
+                audio.start(engine, samplePeriod_s, profile->model);
                 audioRate.settle();
             }
 #ifdef ENGINE_VULKAN_VIEW
@@ -715,7 +718,7 @@ int main(int argc, char** argv) {
                     if (running && !failed) {
                         startEngine(engine, samplePeriod_s);
                     }
-                    audio.start(engine, samplePeriod_s);
+                    audio.start(engine, samplePeriod_s, profile->model);
                     data.exhaustPressureSamplePeriod_s = samplePeriod_s;
                     if (!failed) {
                         const double rate_kHz = audioSampleRates_Hz[audioRate.getLevel()] / 1000;
@@ -881,7 +884,8 @@ int main(int argc, char** argv) {
                 data.propellerPitch = PropellerPitchReading{
                     pitch->bladeAngle75_rad / degree, (design_rad + pitch->commandedPitchOffset_rad) / degree,
                     (design_rad + pitch->fineStop_rad) / degree, (design_rad + pitch->coarseStop_rad) / degree,
-                    design_rad / degree};
+                    design_rad / degree,
+                    pitch->mode == PropellerPitchMode::constantSpeed ? engine.getPropellerGovernorEngineRPM() : 0.f};
             }
             data.paused = paused;
             data.magnetosEnabled.resize(engine.getMagnetoCount());

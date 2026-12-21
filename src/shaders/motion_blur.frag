@@ -8,6 +8,7 @@
 layout(set = 0, binding = 0) uniform sampler2D scene;
 layout(set = 0, binding = 1) uniform sampler2D propeller;
 layout(set = 0, binding = 2) uniform sampler2D glassLayer;
+layout(set = 0, binding = 3) uniform sampler2D sceneDepth;
 layout(push_constant) uniform Blend {
     uint count;         // propeller sub-frames this frame; 0 with the propeller drawn in the static scene
     float phase;        // sub-frame k > 0 lies (k - 1 + phase) / (count - 1) of the span before now
@@ -31,9 +32,32 @@ float hash(uvec3 v) {
     return float(v.x & 0x00ffffffu) / 16777216.0;
 }
 
+// Depth is affine across a projected plane. Opposing taps cancel its slope,
+// leaving an ink edge on the near side and a short contact shade in recesses.
+// Run once, before glass and shutter accumulation, not per moving sub-frame.
+vec3 inkAndContact(ivec2 p, vec3 base) {
+    float z = texelFetch(sceneDepth, p, 0).r;
+    if (z >= 1.0) return base;
+    ivec2 last = textureSize(sceneDepth, 0) - 1;
+    float scale = 1.0 / max(1.0 - z, 0.0001);
+    float edge = 0.0, contact = 0.0;
+    for (int i = 0; i < 2; ++i) {
+        ivec2 d = i == 0 ? ivec2(1,0) : ivec2(0,1);
+        float a = texelFetch(sceneDepth, min(p+d,last), 0).r;
+        float b = texelFetch(sceneDepth, max(p-d,ivec2(0)), 0).r;
+        edge = max(edge, (a + b - 2.0*z)*scale);
+        float c = texelFetch(sceneDepth, min(p+4*d,last), 0).r;
+        float e = texelFetch(sceneDepth, max(p-4*d,ivec2(0)), 0).r;
+        float recess = (2.0*z - c - e)*scale;
+        contact += smoothstep(0.004,0.05,recess) * (1.0-smoothstep(0.10,0.32,recess));
+    }
+    vec3 shaded = base * (1.0 - vec3(0.15,0.17,0.145)*contact);
+    return mix(shaded, shaded * vec3(0.32,0.28,0.31), smoothstep(0.004,0.04,edge));
+}
+
 void main() {
     ivec2 p = ivec2(gl_FragCoord.xy);
-    vec3 background = texelFetch(scene, p, 0).rgb;
+    vec3 background = inkAndContact(p, texelFetch(scene, p, 0).rgb);
     if (blend.hasGlass != 0u) {
         vec4 glass = texelFetch(glassLayer, p, 0);
         background = glass.rgb + (1.0 - glass.a) * background;

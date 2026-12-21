@@ -11,7 +11,7 @@
 
     Blade-passing whine: every impeller vane sweeping past the diffuser vanes is a pressure pulse, so the impellers
     sing at bladeCount times their rotational speed - several kHz, the scream of a supercharged aero engine. It
-    grows with the square of the impeller speed and louder still with the work done on the charge.
+    rises with impeller speed and gas work, with extra attenuation below the design speed.
     Gear whine: the step-up gear's pinion meshes pinionTeeth teeth per impeller turn, a second, quieter tone that
     sits apart from the blade tone, and a once-per-turn hum (rotor unbalance) under both.
     Rush: turbulent air through the eye and the diffuser, band-passed noise rising with the speed and the flow.
@@ -27,13 +27,13 @@ public:
         unsigned bladeCount = 16;
         unsigned pinionTeeth = 23;
         float referenceGasPower_W = 120000;
-        float whineLevel = 0.025f;                 // blade-passing amplitude at the reference speed, unloaded
+        float whineLevel = 0.012f;                 // blade-passing amplitude at the reference speed, unloaded
         float loadedWhineGain = 1.2f;              // extra whine at the reference gas power
-        float gearLevel = 0.008f;
-        float humLevel = 0.006f;
-        float rushLevel = 0.02f;                   // eye and diffuser noise at the reference speed and power
+        float gearLevel = 0.004f;
+        float humLevel = 0.003f;
+        float rushLevel = 0.010f;                   // eye and diffuser noise at the reference speed and power
         float referenceSlipPower_W = 30000;
-        float grindLevel = 0.04f;                  // clutch grinding at the reference slip power
+        float grindLevel = 0.015f;                  // clutch grinding at the reference slip power
     };
 
     SuperchargerSound(const Settings& settings, double sampleRate_Hz)
@@ -88,9 +88,12 @@ public:
         const double gear = harmonicTone(gearPhase, shaft_Hz * settings.pinionTeeth, 2, 0.5);
         const double hum = std::sin(2 * std::numbers::pi * shaftPhase);
         const double rush = rushFilter.process(noise()) * rushNormalization;
-        double sample = speedSquared * (settings.whineLevel * whine + settings.gearLevel * gear
+        // Little blade noise escapes the casing at low tip speed. Keep a quiet
+        // mechanical tone when unloaded, but no constant air rush without gas work.
+        const double radiation = std::min(speed, 1.0);
+        double sample = radiation * speedSquared * (settings.whineLevel * whine + settings.gearLevel * gear
                                         + settings.humLevel * hum)
-                        + std::min(speed, 1.5) * (0.3 + loading) * settings.rushLevel * rush;
+                        + radiation * std::min(speed, 1.5) * loading * settings.rushLevel * rush;
         if (slipPower > 1) {
             const double strength = std::min(1.5, std::sqrt(slipPower / settings.referenceSlipPower_W));
             sample += strength * settings.grindLevel * grindFilter.process(noise()) * grindNormalization;

@@ -2,6 +2,7 @@
 #include "render/engine_scene.hpp"
 #include "workshop/workshop_layout.hpp"
 #include "render/xray_colors.hpp"
+#include "mechanics/propeller.hpp"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -10,10 +11,10 @@
 
 namespace {
     constexpr float tau = 2 * std::numbers::pi_v<float>;
-    constexpr Vector4 casting{0.20f, 0.43f, 0.57f, 0};
-    constexpr Vector4 dark{0.07f, 0.10f, 0.13f, 0};
-    constexpr Vector4 steel{0.43f, 0.52f, 0.54f, 0};
-    constexpr Vector4 brass{0.77f, 0.48f, 0.16f, 0};
+    constexpr Vector4 casting{0.16f, 0.18f, 0.155f, -.55f};
+    constexpr Vector4 dark{0.095f, 0.098f, 0.104f, 0};
+    constexpr Vector4 steel{0.43f, 0.42f, 0.385f, -.95f};
+    constexpr Vector4 brass{0.70f, 0.395f, 0.11f, -.75f};
 
     using Mesh = std::vector<EngineSceneVertex>;
     using Group = view_settings::XRayGroup;
@@ -42,36 +43,75 @@ namespace {
         }
     }
 
-    void tube(Mesh& mesh, Vector3 a, Vector3 b, float r0, float r1, Vector4 material, bool caps = true) {
-        const auto axis = Vector3Normalize(Vector3Subtract(b, a));
+    void smoothQuad(Mesh& mesh, const EngineSceneVertex& a, const EngineSceneVertex& b,
+                    const EngineSceneVertex& c, const EngineSceneVertex& d) {
+        mesh.insert(mesh.end(), {a, b, c, a, c, d});
+    }
+
+    // Six inset flats with narrow, tangent-continuous edge and corner patches.
+    // Project the outer grid onto a sphere swept around the inner box.
+    void castBox(Mesh& mesh, Vector3 centre, Vector3 half, Vector4 paint, Matrix rotation = MatrixIdentity()) {
+        const float radius = std::min({half.x, half.y, half.z}) * .22f;
+        const float r = std::min(radius, .012f * test_stand::unitsPerMeter);
+        if (r <= 0) return;
+        const std::array<float, 3> h{half.x, half.y, half.z};
+        for (int axis = 0; axis < 3; ++axis) {
+            const int u = (axis + 1) % 3, v = (axis + 2) % 3;
+            for (float sign : {-1.f, 1.f}) {
+                EngineSceneVertex grid[4][4];
+                for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) {
+                    std::array<float, 3> q{}, n{};
+                    q[axis] = sign * (h[axis] - r);
+                    q[u] = (i < 2 ? -1 : 1) * (h[u] - r);
+                    q[v] = sign * (j < 2 ? -1 : 1) * (h[v] - r);
+                    n[axis] = sign;
+                    n[u] = i == 0 ? -1.f : i == 3 ? 1.f : 0.f;
+                    n[v] = sign * (j == 0 ? -1.f : j == 3 ? 1.f : 0.f);
+                    const auto normal = Vector3Normalize({n[0], n[1], n[2]});
+                    const auto point = Vector3Add({q[0], q[1], q[2]}, Vector3Scale(normal, r));
+                    grid[i][j] = {Vector3Add(centre, Vector3Transform(point, rotation)),
+                                  Vector3Transform(normal, rotation), paint};
+                }
+                for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j)
+                    smoothQuad(mesh, grid[i][j], grid[i+1][j], grid[i+1][j+1], grid[i][j+1]);
+            }
+        }
+    }
+
+    void tube(Mesh& mesh, Vector3 a, Vector3 b, float r0, float r1, Vector4 material, bool caps = true,
+              int sides = 10) {
+        const auto delta = Vector3Subtract(b, a);
+        const float length = Vector3Length(delta);
+        if (length < 1e-7f) return;
+        const auto axis = Vector3Scale(delta, 1 / length);
         const auto radial = Vector3Normalize(Vector3Perpendicular(axis));
         const auto tangent = Vector3CrossProduct(axis, radial);
-        const auto ring = [&](int i, Vector3 c, float r) {
-            const float angle = tau * float(i) / 10;
-            return Vector3Add(c, Vector3Scale(Vector3Add(Vector3Scale(radial, std::cos(angle)),
-                                                        Vector3Scale(tangent, std::sin(angle))), r));
+        const auto edge = [&](Vector3 spoke) {
+            const auto n = Vector3Normalize(Vector3Add(Vector3Scale(spoke, length), Vector3Scale(axis, r0 - r1)));
+            return std::array<EngineSceneVertex, 2>{{
+                {Vector3Add(a, Vector3Scale(spoke, r0)), n, material},
+                {Vector3Add(b, Vector3Scale(spoke, r1)), n, material}}};
         };
-        for (int i = 0; i < 10; ++i) {
-            const auto p = ring(i, a, r0), q = ring(i + 1, a, r0), s = ring(i, b, r1), t = ring(i + 1, b, r1);
-            if (r1 > 0) {
-                quad(mesh, p, q, t, s, material);
-            } else {
-                tri(mesh, p, q, b, material);
-            }
+        auto prev = edge(radial);
+        for (int i = 1; i <= sides; ++i) {
+            const float angle = tau * float(i) / sides;
+            const auto next = edge(i == sides ? radial : Vector3Add(Vector3Scale(radial, std::cos(angle)),
+                                                                   Vector3Scale(tangent, std::sin(angle))));
+            if (r1 > 0) smoothQuad(mesh, prev[0], next[0], next[1], prev[1]);
+            else mesh.insert(mesh.end(), {prev[0], next[0], prev[1]});
             if (caps) {
-                tri(mesh, a, q, p, material);
-                if (r1 > 0) {
-                    tri(mesh, b, s, t, material);
-                }
+                tri(mesh, a, next[0].position, prev[0].position, material);
+                if (r1 > 0) tri(mesh, b, prev[1].position, next[1].position, material);
             }
+            prev = next;
         }
     }
 
     Vector4 pipeColor(float kelvin) {
         const float warmth = std::clamp((kelvin - 300) / 360, 0.0f, 1.0f);
         const float glow = std::clamp((kelvin - 660) / 420, 0.0f, 1.0f);
-        return {0.25f + 0.65f * warmth, 0.31f - 0.17f * warmth + 0.32f * glow,
-                0.39f - 0.33f * warmth, 0.8f * glow};
+        return {0.30f + 0.60f * warmth, 0.265f - 0.125f * warmth + 0.32f * glow,
+                0.235f - 0.175f * warmth, glow > 0 ? 0.8f * glow : -.48f};
     }
 
     constexpr float unitsPerMeter = test_stand::unitsPerMeter;
@@ -103,30 +143,24 @@ namespace {
         turns the blade about its span, and the sections are cambered airfoils thinning toward the tip.
     */
     void blade(Mesh& mesh, Vector3 hub, Matrix spin, float radius, float pitchToDiameter, float pitchOffset_rad,
-               Vector4 paint, Vector4 tipPaint) {
-        struct Station {
-            float r, chord, thickness;
-        };
-        constexpr Station stations[] = {
-            {0.10f, 0.075f, 0.95f}, {0.18f, 0.085f, 0.70f}, {0.26f, 0.125f, 0.36f}, {0.36f, 0.160f, 0.22f},
-            {0.48f, 0.178f, 0.15f}, {0.60f, 0.182f, 0.12f}, {0.72f, 0.172f, 0.10f}, {0.82f, 0.152f, 0.085f},
-            {0.90f, 0.124f, 0.075f}, {0.95f, 0.096f, 0.07f}, {0.985f, 0.058f, 0.07f}, {1.0f, 0.020f, 0.07f}};
+               Vector4 paint, Vector4 tipPaint, float chordScale) {
+        constexpr auto& stations = propellerBladeStations;
         constexpr float profile[] = {0.0f, 0.02f, 0.07f, 0.16f, 0.30f, 0.48f, 0.66f, 0.84f, 1.0f};
         constexpr int sides = std::size(profile);
         const float pitchPerRadius = 2 * pitchToDiameter;
-        const auto section = [&](const Station& s) {
+        const auto section = [&](const PropellerBladeStation& s) {
             std::array<Vector3, 2 * sides - 2> ring;
-            const float beta = std::atan(pitchPerRadius / (tau * s.r)) + pitchOffset_rad;
-            const float chord = s.chord * radius;
+            const float beta = std::atan(pitchPerRadius / (tau * s.radiusFraction)) + pitchOffset_rad;
+            const float chord = s.chordFraction * radius * chordScale;
             const Vector3 alongChord{-std::sin(beta), std::cos(beta), 0}; // leading to trailing edge
             const Vector3 suction{std::cos(beta), std::sin(beta), 0};     // faces forward
             for (int i = 0; i < sides; ++i) {
                 const float x = profile[i];
-                const float half = 5 * s.thickness * (0.2969f * std::sqrt(x) - 0.126f * x - 0.3516f * x * x
+                const float half = 5 * s.thicknessRatio * (0.2969f * std::sqrt(x) - 0.126f * x - 0.3516f * x * x
                                                       + 0.2843f * x * x * x - 0.1036f * x * x * x * x);
-                const float camber = 0.25f * s.thickness * 4 * x * (1 - x) * std::min(1.0f, 3 * (s.r - 0.1f));
+                const float camber = 0.25f * s.thicknessRatio * 4 * x * (1 - x) * std::min(1.0f, 3 * (s.radiusFraction - 0.1f));
                 const auto at = [&](float normal) {
-                    const Vector3 local = Vector3Add(Vector3Add({0, 0, s.r * radius},
+                    const Vector3 local = Vector3Add(Vector3Add({0, 0, s.radiusFraction * radius},
                         Vector3Scale(alongChord, (x - 0.35f) * chord)), Vector3Scale(suction, normal * chord));
                     return Vector3Add(hub, Vector3Transform(local, spin));
                 };
@@ -135,20 +169,32 @@ namespace {
                     ring[2 * sides - 2 - i] = at(camber - half);
                 }
             }
-            return std::pair{ring, Vector3Add(hub, Vector3Transform({0, 0, s.r * radius}, spin))};
+            return std::pair{ring, Vector3Add(hub, Vector3Transform({0, 0, s.radiusFraction * radius}, spin))};
         };
-        auto [inner, innerCenter] = section(stations[0]);
-        for (std::size_t k = 1; k < std::size(stations); ++k) {
-            const auto [outer, outerCenter] = section(stations[k]);
-            const Vector4 material = stations[k].r > 0.93f ? tipPaint : paint;
-            const auto center = Vector3Lerp(innerCenter, outerCenter, 0.5f);
-            for (std::size_t i = 0; i < inner.size(); ++i) {
-                const std::size_t j = (i + 1) % inner.size();
-                outwardQuad(mesh, inner[i], inner[j], outer[j], outer[i], center, material);
+        // A shared normal across sections and the round leading edge, but
+        // separate one-sided tangents on the two lips of the trailing edge.
+        constexpr int count = 2 * sides - 2;
+        std::array<decltype(section(stations[0])), stations.size()> rings;
+        for (std::size_t k = 0; k < rings.size(); ++k) rings[k] = section(stations[k]);
+        const auto vertex = [&](std::size_t k, int i, bool upper, Vector4 color) {
+            const auto& ring = rings[k].first;
+            const auto span = Vector3Subtract(rings[std::min(k+1, rings.size()-1)].first[i],
+                                              rings[k ? k-1 : 0].first[i]);
+            const auto before = ring[i == sides-1 && !upper ? i : (i+count-1)%count];
+            const auto after = ring[i == sides-1 && upper ? i : (i+1)%count];
+            const auto n = Vector3Normalize(Vector3CrossProduct(Vector3Subtract(after, before), span));
+            return EngineSceneVertex{ring[i], n, color};
+        };
+        for (std::size_t k = 1; k < rings.size(); ++k) {
+            const auto color = stations[k].radiusFraction > .93f ? tipPaint : paint;
+            for (int i = 0; i < count; ++i) {
+                const int j = (i+1)%count;
+                const bool upper = i < sides-1;
+                smoothQuad(mesh, vertex(k-1,i,upper,color), vertex(k-1,j,upper,color),
+                           vertex(k,j,upper,color), vertex(k,i,upper,color));
             }
-            inner = outer;
-            innerCenter = outerCenter;
         }
+        const auto& [inner, innerCenter] = rings.back();
         for (std::size_t i = 0; i < inner.size(); ++i) {
             const std::size_t j = (i + 1) % inner.size();
             const auto n = Vector3CrossProduct(Vector3Subtract(inner[i], innerCenter),
@@ -164,15 +210,25 @@ namespace {
 
     // Ogive spinner from the backplate at x0 to the point at x1.
     void spinner(Mesh& mesh, float x0, float x1, float radius, Vector4 material) {
-        constexpr int segments = 7;
-        const auto profile = [&](int i) {
-            const float t = float(i) / segments;
-            return std::pair{x0 + (x1 - x0) * t, radius * std::sqrt(std::max(0.0f, 1 - t * t * t))};
+        constexpr int segments = 12, sides = 24;
+        const auto point = [&](int i, int j) {
+            const float t = std::sin((tau / 4) * float(i) / segments);
+            const float r = radius * std::sqrt(std::max(0.f, 1 - t*t*t));
+            const float angle = tau * float(j % sides) / sides;
+            const float y = r * std::cos(angle), z = r * std::sin(angle);
+            const auto n = Vector3Normalize({1.5f * radius * radius * t*t / (x1-x0), y, z});
+            return EngineSceneVertex{{x0 + t*(x1-x0), y, z}, n, material};
         };
-        for (int i = 0; i < segments; ++i) {
-            const auto [xa, ra] = profile(i);
-            const auto [xb, rb] = profile(i + 1);
-            tube(mesh, {xa, 0, 0}, {xb, 0, 0}, ra, i + 1 == segments ? 0 : rb, material, i == 0);
+        for (int j = 0; j < sides; ++j) {
+            auto a = point(0,j), b = point(0,j+1);
+            tri(mesh, {x0,0,0}, b.position, a.position, material);
+            for (int i = 1; i <= segments; ++i) {
+                const auto c = point(i,j+1), d = point(i,j);
+                if (i == segments) mesh.insert(mesh.end(), {a,b,c});
+                else smoothQuad(mesh, a,b,c,d);
+                a = d;
+                b = c;
+            }
         }
     }
 }
@@ -245,7 +301,7 @@ namespace {
         housings and accessories. A finned part is a barrel at half its radius ringed by cooling fins.
     */
     void shellParts(Mesh& mesh, const EngineLayout<float>& layout) {
-        const Vector4 fins{0.30f, 0.53f, 0.66f, 0};
+        const Vector4 fins{0.42f, 0.41f, 0.37f, 0};
         const auto material = [&](ShellFinish finish) {
             switch (finish) {
             case ShellFinish::dark: return dark;
@@ -257,7 +313,65 @@ namespace {
         };
         for (const auto& part : layout.shell) {
             if (part.shape == ShellShape::box) {
-                box(mesh, at(part.a_m), at(part.b_m), material(part.finish), bankTilt(part.roll_rad));
+                const auto centre = at(part.a_m), half = at(part.b_m);
+                const auto rotation = bankTilt(part.roll_rad);
+                const auto local = [&](float x, float y, float z) {
+                    return Vector3Add(centre, Vector3Transform({x,y,z}, rotation));
+                };
+                const auto enamel = part.finish == ShellFinish::casting && part.roll_rad != 0
+                    ? Vector4{.095f,.12f,.105f,-.5f} : material(part.finish);
+                // Raised rocker covers follow the bank, even on an edited engine.
+                const bool cover = part.roll_rad != 0 && std::none_of(layout.shell.begin(), layout.shell.end(),
+                    [&](const auto& other) {
+                        return other.shape == ShellShape::box && other.roll_rad == part.roll_rad && other.a_m[2] > part.a_m[2];
+                    });
+                if (cover) {
+                    const float u = unitsPerMeter;
+                    const Vector4 lacquer{.054f,.071f,.066f,-.58f};
+                    castBox(mesh,centre,half,lacquer,rotation);
+                    castBox(mesh,local(0,0,half.z),{.97f*half.x,.82f*half.y,.014f*u},lacquer,rotation);
+                    for (float dy : {-.48f,0.f,.48f}) {
+                        box(mesh,local(0,dy*half.y,half.z+.014f*u),{.83f*half.x,.003f*u,.002f*u},steel,rotation);
+                    }
+                    const int bays = std::max(2,int(layout.cylinders.size()/2));
+                    for (float side : {-1.f,1.f}) for (int i=0; i<=bays; ++i) {
+                        const float x = half.x*.90f*(2.f*i/bays-1), y = side*.9f*half.y;
+                        tube(mesh,local(x,y,half.z-.002f*u),local(x,y,half.z+.006f*u),.006f*u,.006f*u,steel,true,6);
+                    }
+                    tube(mesh,local(-.72f*half.x,0,half.z),local(-.72f*half.x,0,half.z+.025f*u),
+                         .022f*u,.022f*u,brass,true,12);
+                    continue;
+                }
+                castBox(mesh, centre, half, enamel, rotation);
+                // Split line, webbing and hex fasteners on the long castings.
+                if (half.x > .17f * unitsPerMeter && half.z > .025f * unitsPerMeter
+                    && (part.finish == ShellFinish::casting || part.finish == ShellFinish::dark)) {
+                    const float lip = std::min(.006f * unitsPerMeter, half.z * .12f);
+                    const int bays = std::max(3, int(layout.cylinders.size()/2));
+                    for (float side : {-1.f,1.f}) {
+                        const float y = side * half.y;
+                        if (part.roll_rad == 0 && part.finish == ShellFinish::casting) {
+                            // Inspection doors set between the crankcase webs.
+                            const float spacing = half.x * 1.82f / bays;
+                            for (int i=0; i<bays; ++i) {
+                                const float x = spacing * (i+.5f-bays*.5f);
+                                castBox(mesh, local(x,y,0), {spacing*.38f,lip,half.z*.44f}, dark, rotation);
+                                castBox(mesh, local(x,y+side*lip,0),
+                                        {spacing*.35f,lip*.55f,half.z*.39f},enamel,rotation);
+                                for (float dx : {-.26f,.26f})
+                                    tube(mesh, local(x+dx*spacing,y+side*lip,0),
+                                         local(x+dx*spacing,y+side*lip*2,0),lip,lip,steel,true,6);
+                            }
+                        }
+                        box(mesh, local(0,y,-.68f*half.z), {half.x*.99f,lip,lip}, steel, rotation);
+                        for (int i = 0; i <= bays; ++i) {
+                            const float x = half.x * .91f * (2.f*i/bays-1);
+                            box(mesh, local(x,y,0), {lip,lip*.65f,half.z*.72f}, enamel, rotation);
+                            tube(mesh, local(x,y,-.68f*half.z), local(x,y+side*lip*1.95f,-.68f*half.z),
+                                 lip*1.3f,lip*1.3f,steel,true,6);
+                        }
+                    }
+                }
                 continue;
             }
             const auto a = at(part.a_m);
@@ -265,7 +379,13 @@ namespace {
             const float rA = part.radiusA_m * unitsPerMeter;
             const float rB = part.radiusB_m * unitsPerMeter;
             if (part.finish != ShellFinish::fins) {
-                tube(mesh, a, b, rA, rB, material(part.finish));
+                tube(mesh, a, b, rA, rB, material(part.finish), true, 20);
+                if (rA > .085f * unitsPerMeter && Vector3Distance(a,b) > .04f * unitsPerMeter) {
+                    const auto axis = Vector3Normalize(Vector3Subtract(b,a));
+                    const float lip = .006f * unitsPerMeter;
+                    tube(mesh, a, Vector3Add(a,Vector3Scale(axis,lip)), rA+lip, rA+lip, dark, true, 20);
+                    tube(mesh, Vector3Subtract(b,Vector3Scale(axis,lip)), b, rB+lip, rB+lip, steel, false, 20);
+                }
                 continue;
             }
             tube(mesh, a, b, 0.52f * rA, 0.52f * rB, casting);
@@ -274,7 +394,7 @@ namespace {
             for (int fin = 0; fin < count; ++fin) {
                 const float t0 = (float(fin) + 0.3f) / float(count);
                 const float t1 = t0 + 0.37f / float(count);
-                tube(mesh, Vector3Lerp(a, b, t0), Vector3Lerp(a, b, t1), rA + (rB - rA) * t0, rA + (rB - rA) * t1, fins);
+                tube(mesh, Vector3Lerp(a, b, t0), Vector3Lerp(a, b, t1), rA + (rB - rA) * t0, rA + (rB - rA) * t1, fins, true, 20);
             }
         }
     }
@@ -388,10 +508,21 @@ namespace {
     }
 
     void pipeSpan(Mesh& mesh, const PipeLoop& a, const PipeLoop& b, Vector4 material, float from = 0, float to = 1) {
+        const auto normal = [&](const PipeLoop& ring, int i) {
+            const auto across = Vector3Subtract(ring[(i+1)%pipeSides], ring[(i+pipeSides-1)%pipeSides]);
+            return Vector3Normalize(Vector3CrossProduct(across, Vector3Subtract(b[i], a[i])));
+        };
+        std::array<Vector3, pipeSides> na, nb;
+        for (int i = 0; i < pipeSides; ++i) {
+            na[i] = normal(a, i);
+            nb[i] = normal(b, i);
+        }
+        const auto vertex = [&](int i, float t) {
+            return EngineSceneVertex{Vector3Lerp(a[i], b[i], t), Vector3Lerp(na[i], nb[i], t), material};
+        };
         for (int i = 0; i < pipeSides; ++i) {
             const int next = (i + 1) % pipeSides;
-            quad(mesh, Vector3Lerp(a[i], b[i], from), Vector3Lerp(a[next], b[next], from),
-                 Vector3Lerp(a[next], b[next], to), Vector3Lerp(a[i], b[i], to), material);
+            smoothQuad(mesh, vertex(i,from), vertex(next,from), vertex(next,to), vertex(i,to));
         }
     }
 
@@ -553,14 +684,38 @@ namespace {
                 const auto gas = outlet.route < state.pipeGas.size() ? state.pipeGas[outlet.route] : EngineSceneState<float>::Gas{};
                 const auto material = inside ? xrayPipeWall(route, gas.wallTemperature_K)
                                              : exteriorPipeMaterial(route.role, gas.wallTemperature_K);
-                tube(inside ? glass : mesh, outlet.end, outlet.rim, 1.06f * outlet.radius, 1.06f * outlet.radius,
-                     material, false);
+                const float r = outlet.radius;
+                tube(inside ? glass : mesh, outlet.end, outlet.rim, 1.06f*r, 1.06f*r, material, false, 16);
+                if (!inside) {
+                    // Rolled metal lip and an inward-facing, soot-darkened bore.
+                    const auto u = Vector3Normalize(Vector3Perpendicular(outlet.axis));
+                    const auto v = Vector3CrossProduct(outlet.axis,u);
+                    const auto back = Vector3Subtract(outlet.end,Vector3Scale(outlet.axis,.55f*r));
+                    const auto point = [&](float angle, float radius, Vector3 centre) {
+                        return Vector3Add(centre,Vector3Add(Vector3Scale(u,radius*std::cos(angle)),
+                                                           Vector3Scale(v,radius*std::sin(angle))));
+                    };
+                    constexpr Vector4 soot{.016f,.011f,.009f,0};
+                    for (int k=0; k<16; ++k) {
+                        const float a = tau*k/16, b = tau*(k+1)/16;
+                        const auto left = point(a,.87f*r,outlet.rim), right = point(b,.87f*r,outlet.rim);
+                        const auto inner = point(a,.82f*r,back), next = point(b,.82f*r,back);
+                        quad(mesh,point(a,1.06f*r,outlet.rim),point(b,1.06f*r,outlet.rim),right,left,material);
+                        quad(mesh,left,right,next,inner,soot);
+                        tri(mesh,back,inner,next,soot);
+                    }
+                }
             }
         }
         for (const auto& vessel : state.layout->vessels) {
             if ((vessel.role == VesselRole::carburettor && groups[Group::fuel])
                 || (vessel.role == VesselRole::headerTank && groups[Group::coolant])) {
-                box(mesh, at(vessel.centre_m), at(vessel.halfSize_m), brass);
+                const auto c = at(vessel.centre_m), h = at(vessel.halfSize_m);
+                castBox(mesh, c, h, brass);
+                box(mesh, c, {h.x*1.025f,h.y*1.025f,.045f*h.z}, dark);
+                const auto top = Vector3Add(c,{0,0,h.z});
+                const float cap = .35f * std::min(h.x,h.y);
+                tube(mesh, top, Vector3Add(top,{0,0,.4f*cap}), cap, cap, steel);
             }
         }
     }
@@ -1270,7 +1425,18 @@ namespace {
                 continue;
             }
             switch (vessel.role) {
-            case VesselRole::oilTank: box(solid, c, half, xray ? oilColor(state.lubrication, 0.85f) : tankPaint); break;
+            case VesselRole::oilTank:
+                if (xray) {
+                    box(solid,c,half,oilColor(state.lubrication,0.85f));
+                } else {
+                    castBox(solid,c,half,tankPaint);
+                    for (float end : {-.65f,.65f})
+                        box(solid,Vector3Add(c,{end*half.x,0,0}),{.05f*half.x,half.y*1.03f,half.z*1.03f},steel);
+                    const auto neck = Vector3Add(c,{0,0,half.z});
+                    const float cap = .3f*std::min(half.x,half.y);
+                    tube(solid,neck,Vector3Add(neck,{0,0,cap*.45f}),cap,cap,brass);
+                }
+                break;
             case VesselRole::oilCooler:
                 box(solid, c, half, xray ? oilColor(state.lubrication, 1.0f) : aluminium);
                 for (int fin = -3; fin <= 3; ++fin) {
@@ -1587,8 +1753,18 @@ namespace {
         const Vector3 lug = meters(stand.mount_m[0], stand.mount_m[1], stand.mount_m[2]);
         const Vector4 standPaint{0.30f, 0.34f, 0.30f, 0};
         const float deckX0 = stand.deckX_m[0] * unitsPerMeter, deckX1 = stand.deckX_m[1] * unitsPerMeter;
-        box(mesh, {0.5f * (deckX0 + deckX1), 0, deckTop - 0.08f},
+        castBox(mesh, {0.5f * (deckX0 + deckX1), 0, deckTop - 0.08f},
             {0.5f * (deckX1 - deckX0), stand.deckHalfWidth_m * unitsPerMeter, 0.08f}, {0.19f, 0.23f, 0.26f, 0});
+        const float width = stand.deckHalfWidth_m * unitsPerMeter;
+        for (float side : {-1.f,1.f}) {
+            const float edge = side*(width-.10f);
+            box(mesh,{.5f*(deckX0+deckX1),edge,deckTop+.002f},
+                {.5f*(deckX1-deckX0)-.08f,.026f,.003f},{.70f,.45f,.13f,0});
+            for (int i=0; i<=8; ++i) {
+                const float x = std::lerp(deckX0+.15f,deckX1-.15f,i/8.f);
+                tube(mesh,{x,edge,deckTop+.005f},{x,edge,deckTop+.013f},.018f,.018f,dark,true,6);
+            }
+        }
         const float bearerZ = lug.z - 0.26f * s;
         const float postX = lug.x + 0.17f * s;
         const float footY = lug.y + 0.61f * s;
@@ -1599,6 +1775,10 @@ namespace {
                 const Vector3 foot{xPost * 1.25f, footY * side, deckTop};
                 tube(mesh, foot, top, 0.075f * t, 0.06f * t, standPaint);
                 box(mesh, foot, {0.18f * t, 0.15f * t, 0.025f * t}, dark);
+                for (float dx : {-.12f,.12f}) for (float dy : {-.095f,.095f}) {
+                    tube(mesh, Vector3Add(foot,{dx*t,dy*t,.025f*t}), Vector3Add(foot,{dx*t,dy*t,.052f*t}),
+                         .022f*t,.022f*t,steel,true,6);
+                }
             }
             tube(mesh, {-1.25f * postX, footY * side, deckTop + 0.1f * t}, {postX, lug.y * side, bearerZ - 0.08f * t},
                  0.035f * t, 0.035f * t, standPaint);
@@ -1814,6 +1994,7 @@ namespace {
     }
 
     void sphere(Mesh& mesh, Vector3 centre, float radius, Vector4 material, int slices, int stacks) {
+        const auto first = mesh.size();
         const auto point = [&](int stack, int slice) {
             const float polar = std::numbers::pi_v<float> * float(stack) / float(stacks);
             const float azimuth = tau * float(slice) / float(slices);
@@ -1833,6 +2014,8 @@ namespace {
                 }
             }
         }
+        for (auto k = first; k < mesh.size(); ++k)
+            mesh[k].normal = Vector3Normalize(Vector3Subtract(mesh[k].position, centre));
     }
 
     /*
@@ -2358,21 +2541,21 @@ void EngineScene::buildPropeller(const EngineSceneState<float>& state, std::vect
     const float hubX = stand.propellerHubX_m * unitsPerMeter;
     const Vector3 hub{hubX, 0, 0};
     const bool wooden = state.model == EngineSceneModel::singleTwoStroke;
-    const Vector4 paint = wooden ? Vector4{0.62f, 0.38f, 0.17f, 0} : Vector4{0.10f, 0.11f, 0.12f, 0};
+    const Vector4 paint = wooden ? Vector4{0.62f, 0.38f, 0.17f, 0} : Vector4{0.065f, 0.072f, 0.074f, -.44f};
     const Vector4 tipPaint = wooden ? Vector4{0.50f, 0.29f, 0.12f, 0} : Vector4{0.95f, 0.78f, 0.10f, 0};
     const unsigned bladeCount = std::max(1u, state.propellerBladeCount);
     for (unsigned index = 0; index < bladeCount; ++index) {
         const float angle = tau * float(index) / float(bladeCount);
         blade(mesh, hub, MatrixRotateX(angle), bladeRadius, state.propellerPitchToDiameter,
-              state.propellerPitchOffset_rad, paint, tipPaint);
+              state.propellerPitchOffset_rad, paint, tipPaint, state.propellerChordScale);
     }
     // The spinner shares its size with the CFD body (test_stand::spinner).
     const auto cone = test_stand::spinner(state.model, propellerDiameter_m);
     const float spinnerRadius = cone.radius_m * unitsPerMeter;
     tube(mesh, {cone.backplateX_m * unitsPerMeter, 0, 0}, {cone.baseX_m * unitsPerMeter, 0, 0}, spinnerRadius,
-         spinnerRadius, steel);
+         spinnerRadius, steel, true, 24);
     spinner(mesh, cone.baseX_m * unitsPerMeter, cone.tipX_m * unitsPerMeter, spinnerRadius,
-            wooden ? Vector4{0.85f, 0.85f, 0.82f, 0} : Vector4{0.70f, 0.12f, 0.10f, 0});
+            wooden ? Vector4{0.85f, 0.85f, 0.82f, 0} : Vector4{0.61f, 0.064f, 0.039f, -.66f});
 }
 
 // Dust specks carried by the air, in the fixed stand frame, fading in and out.
@@ -2760,6 +2943,7 @@ namespace {
         Vector3 at(Vector3 local) const { return toScene(girl.toWorld({local.x, local.y, local.z})); }
 
         void ellipsoid(Vector3 centre, Vector3 radii, Vector4 material, int slices = 12, int stacks = 7) const {
+            const auto first = mesh.size();
             const auto point = [&](int stack, int slice) {
                 const float polar = std::numbers::pi_v<float> * float(stack) / float(stacks);
                 const float azimuth = tau * float(slice) / float(slices);
@@ -2780,6 +2964,14 @@ namespace {
                         outwardQuad(mesh, a, b, c, d, inside, material);
                     }
                 }
+            }
+            const auto xAxis = Vector3Normalize(Vector3Subtract(at(Vector3Add(centre,{1,0,0})),inside));
+            const auto yAxis = Vector3Normalize(Vector3Subtract(at(Vector3Add(centre,{0,1,0})),inside));
+            for (auto k = first; k < mesh.size(); ++k) {
+                const auto delta = Vector3Subtract(mesh[k].position,inside);
+                const auto nx = Vector3Scale(xAxis,Vector3DotProduct(xAxis,delta)/(radii.x*radii.x));
+                const auto ny = Vector3Scale(yAxis,Vector3DotProduct(yAxis,delta)/(radii.y*radii.y));
+                mesh[k].normal = Vector3Normalize(Vector3Add(Vector3Add(nx,ny),{0,0,delta.z/(radii.z*radii.z)}));
             }
         }
 
@@ -3587,8 +3779,11 @@ void EngineScene::buildHangar(std::vector<EngineSceneVertex>& mesh, const Engine
         const auto centre = toScene(fuelTankCentre_m);
         const bool inside = xray;
         const Vector4 paint = inside ? fuelGreen : Vector4{0.30f, 0.37f, 0.24f, 0};
-        box(mesh, centre, half, paint);
+        if (inside) box(mesh, centre, half, paint);
+        else castBox(mesh, centre, half, paint);
         for (const float side : {-0.65f, 0.65f}) {
+            if (!inside) box(mesh,{centre.x+side*half.x,centre.y,centre.z},
+                             {.038f*half.x,half.y*1.018f,half.z*1.025f},steel);
             const float floor = hall.floor_m * unitsPerMeter;
             const float legHeight = 0.05f * unitsPerMeter;
             box(mesh, {centre.x + side * half.x, centre.y, floor + legHeight},
@@ -3683,7 +3878,12 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
         while (x < h.fore_m - 1e-3f) {
             const float length = std::min(3.0f + 2.5f * hash01(std::uint32_t(i * 131 + run)), h.fore_m - x);
             const auto tone = woods[std::size_t(hash01(std::uint32_t(i * 977 + run * 13)) * 2.99f)];
+            // Encode the cross-board coordinate in the opaque material tag.
+            // Drawing caulking as separate slivers flickers at grazing angles.
+            const auto start = mesh.size();
             ground(mesh, x, y0, x + length, y1, F, paint(Vector3Scale(tone, worn)));
+            for (auto k=start; k<mesh.size(); ++k)
+                mesh[k].material.w = mesh[k].position.y < .5f*(y0+y1)*unitsPerMeter ? -2.f : -3.f;
             x += length;
             ++run;
         }
@@ -3853,11 +4053,29 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
 
     // The ground power cart: an olive converter cabinet on four wheels, with its tow bar, dial and socket.
     const Vector4 olive{0.30f, 0.34f, 0.22f, 0};
-    block(mesh, {cart[0], cart[1], F + 0.55f}, {0.6f, 0.35f, 0.3f}, olive);
+    castBox(mesh, meters(cart[0],cart[1],F+.55f), meters(.6f,.35f,.3f), olive);
+    block(mesh, {cart[0],cart[1],F+.26f}, {.61f,.355f,.035f}, ironwork);
     block(mesh, {cart[0], cart[1], F + 0.87f}, {0.62f, 0.37f, 0.02f}, darkTimber);
     // Cart-top isolation transformer, four stud diodes and finned regulator.
     const float cx = cart[0], cy = cart[1], deck = F + .89f;
     const Vector4 steel{.24f,.27f,.29f,0}, copper{.68f,.29f,.08f,0};
+    // Louvered access covers, quarter-turn catches and recessed wheel hubs.
+    for (float side : {-1.f,1.f}) {
+        const float y = cy + side*.356f;
+        block(mesh, {cx-.24f,y,F+.56f}, {.30f,.009f,.216f}, dark);
+        block(mesh, {cx-.24f,y+side*.006f,F+.56f}, {.29f,.009f,.206f}, olive);
+        for (int i = 0; i < 7; ++i) {
+            const float z = F+.42f+i*.045f;
+            block(mesh,{cx-.27f,y+side*.017f,z},{.19f,.005f,.011f},dark);
+            block(mesh,{cx-.27f,y+side*.023f,z+.009f},{.192f,.009f,.006f},ironwork);
+        }
+        for (float z : {.39f,.73f})
+            rod(mesh,{cx+.01f,y,F+z},{cx+.01f,y+side*.023f,F+z},.016f,brass);
+        for (float x : {cx-.42f,cx+.42f}) {
+            rod(mesh,{x,cy+side*.43f,F+.2f},{x,cy+side*.45f,F+.2f},.12f,steel);
+            rod(mesh,{x,cy+side*.45f,F+.2f},{x,cy+side*.465f,F+.2f},.048f,brass);
+        }
+    }
     block(mesh, {cx-.37f,cy,deck+.16f}, {.18f,.09f,.16f}, steel);
     for (float x : {cx-.46f,cx-.28f}) {
         for (int i=0; i<10; ++i) {
@@ -3893,16 +4111,32 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
         {0.92f, 0.90f, 0.82f, 0.3f});
     rod(mesh, {cart[0], cart[1] + 0.34f, F + 0.55f}, {cart[0], cart[1] + 0.39f, F + 0.55f}, 0.035f, {0.1f, 0.1f, 0.1f, 0});
 
+    // The flush panel surface is also the hit plane. Keep all trim outside it.
+    const auto bezel = [&](const workshop::Surface& panel, Vector4 trim) {
+        const auto place = [&](float x,float z,float depth) {
+            return Vector3Add(panel.center,Vector3Transform({x,depth,z},panel.rotation));
+        };
+        const float w = panel.width/2, h = panel.height/2, u = unitsPerMeter;
+        for (float side : {-1.f,1.f}) {
+            box(mesh,place(0,side*(h+.012f*u),0),{w+.022f*u,.005f*u,.009f*u},trim,panel.rotation);
+            box(mesh,place(side*(w+.012f*u),0,0),{.009f*u,.005f*u,h},trim,panel.rotation);
+            for (float z : {-h,h}) {
+                const float x = side*(w+.04f*u);
+                tube(mesh,place(x,z,0),place(x,z,-.006f*u),.010f*u,.008f*u,brass,true,8);
+            }
+        }
+    };
     // The console and the tilting drawing board carry the Vulkan panel surfaces.
     for (const auto station : {workshop::Station::console, workshop::Station::desk}) {
         const auto panel = workshop::surface(station, stand, F);
         const bool drawing = station == workshop::Station::desk;
         const float x = panel.center.x / unitsPerMeter, y = panel.center.y / unitsPerMeter;
         const float halfWidth = panel.width / (2 * unitsPerMeter);
-        box(mesh, panel.boardCenter(), {panel.width * 0.5f + workshop::boardSide, panel.boardHalfDepth,
+        bezel(panel, drawing ? darkTimber : brass);
+        castBox(mesh, panel.boardCenter(), {panel.width * 0.5f + workshop::boardSide, panel.boardHalfDepth,
                                        panel.height * 0.5f + workshop::boardEnd},
             drawing ? timber : ironwork, panel.rotation);
-        box(mesh, panel.tableCenter(), {panel.width * 0.5f + workshop::tableOverhang,
+        castBox(mesh, panel.tableCenter(), {panel.width * 0.5f + workshop::tableOverhang,
                                        workshop::tableHalfDepth, workshop::tableHalfThickness},
             drawing ? timber : ironwork);
         for (const float lx : {-halfWidth + 0.06f, halfWidth - 0.06f}) {
@@ -3911,16 +4145,25 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
             }
             block(mesh, {x + lx, y + 0.37f, F + 0.94f}, {0.055f, 0.08f, 0.2f}, drawing ? darkTimber : ironwork);
         }
-        block(mesh, {x, y - 0.86f, F + 0.24f}, {0.045f, 0.045f, 0.24f}, darkTimber);
-        block(mesh, {x, y - 0.86f, F + 0.50f}, {0.19f, 0.19f, 0.03f}, timber);
+        block(mesh,{x,y+.47f,F+.20f},{halfWidth-.06f,.024f,.04f},darkTimber);
+        // Splayed legs and stretchers on a round workshop stool.
+        const float seatY = y-.86f;
+        tube(mesh,meters(x,seatY,F+.47f),meters(x,seatY,F+.52f),.2f*unitsPerMeter,.19f*unitsPerMeter,timber,true,24);
+        for (float dx : {-1.f,1.f}) {
+            for (float dy : {-1.f,1.f})
+                rod(mesh,{x+dx*.155f,seatY+dy*.155f,F},{x+dx*.1f,seatY+dy*.1f,F+.47f},.022f,darkTimber);
+            rod(mesh,{x-.135f,seatY+dx*.135f,F+.17f},{x+.135f,seatY+dx*.135f,F+.17f},.012f,ironwork);
+            rod(mesh,{x+dx*.135f,seatY-.135f,F+.16f},{x+dx*.135f,seatY+.135f,F+.16f},.012f,ironwork);
+        }
     }
 
     {
         const auto radio = workshop::surface(workshop::Station::radio, stand, F);
         const Vector4 cabinet{0.28f, 0.15f, 0.09f, 0};
-        box(mesh, radio.boardCenter(), {radio.width / 2 + workshop::boardSide, radio.boardHalfDepth,
+        bezel(radio, brass);
+        castBox(mesh, radio.boardCenter(), {radio.width / 2 + workshop::boardSide, radio.boardHalfDepth,
                                        radio.height / 2 + workshop::boardEnd}, cabinet);
-        box(mesh, radio.tableCenter(), {radio.width / 2 + workshop::tableOverhang, workshop::tableHalfDepth,
+        castBox(mesh, radio.tableCenter(), {radio.width / 2 + workshop::tableOverhang, workshop::tableHalfDepth,
                                        workshop::tableHalfThickness}, timber);
         const float x = radio.tableCenter().x / unitsPerMeter, y = radio.tableCenter().y / unitsPerMeter;
         for (const float lx : {-0.50f, 0.50f}) {
@@ -3929,6 +4172,13 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
             }
         }
         const auto back = radio.boardCenter();
+        for (float side : {-1.f,1.f}) {
+            const float edge = x+side*(radio.width/2+workshop::boardSide)/unitsPerMeter;
+            for (int i=0; i<8; ++i)
+                block(mesh,{edge,back.y/unitsPerMeter,F+.96f+.047f*i},{.003f,.085f,.009f},dark);
+            block(mesh,{x+side*.14f,back.y/unitsPerMeter,F+1.50f},{.018f,.026f,.035f},brass);
+        }
+        rod(mesh,{x-.15f,back.y/unitsPerMeter,F+1.535f},{x+.15f,back.y/unitsPerMeter,F+1.535f},.022f,darkTimber);
         tube(mesh, Vector3Add(back, {0.40f * unitsPerMeter, 0, radio.height / 2}),
              Vector3Add(back, {0.55f * unitsPerMeter, 0, radio.height / 2 + 0.52f * unitsPerMeter}),
              0.008f * unitsPerMeter, 0.004f * unitsPerMeter, bright);
@@ -3936,6 +4186,19 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
         radioFeed.assign(route.begin(), route.end());
     }
 
+    // Forged jaws and a narrower shank, usable both on the pegboard and on the floor.
+    const auto spanner = [&](Vector3 centre, Vector3 along, Vector3 across, float length) {
+        const auto at = [&](float u, float v) {
+            return Vector3Scale(Vector3Add(centre,Vector3Add(Vector3Scale(along,length*u),
+                                                           Vector3Scale(across,length*v))),unitsPerMeter);
+        };
+        const float r = length*.032f*unitsPerMeter;
+        tube(mesh,at(-.38f,0),at(.38f,0),r,r,bright,true,6);
+        for (float end : {-1.f,1.f}) for (float side : {-1.f,1.f}) {
+            tube(mesh,at(end*.34f,0),at(end*.41f,side*.075f),r*1.35f,r,bright,true,6);
+            tube(mesh,at(end*.41f,side*.075f),at(end*.5f,side*.075f),r,r*.75f,bright,true,6);
+        }
+    };
     // The workbench against the left wall, its vice, and spanners hung on a board behind it.
     const float benchX = -8, benchY = -(hw - 0.7f);
     block(mesh, {benchX, benchY, F + 0.9f}, {1.3f, 0.42f, 0.04f}, timber);
@@ -3945,13 +4208,19 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
             block(mesh, {benchX + lx, benchY + ly, F + 0.43f}, {0.05f, 0.05f, 0.43f}, darkTimber);
         }
     }
-    block(mesh, {benchX + 0.9f, benchY + 0.25f, F + 1.0f}, {0.12f, 0.08f, 0.07f}, {0.20f, 0.30f, 0.45f, 0});
+    castBox(mesh,meters(benchX+.9f,benchY+.25f,F+1.f),meters(.12f,.08f,.07f),{.18f,.255f,.24f,0});
+    for (float dy : {.19f,.32f}) {
+        block(mesh,{benchX+.9f,benchY+dy,F+1.10f},{.09f,.024f,.055f},ironwork);
+        block(mesh,{benchX+.9f,benchY+dy,F+1.16f},{.10f,.027f,.009f},bright);
+    }
+    rod(mesh,{benchX+.9f,benchY+.50f,F+.97f},{benchX+.9f,benchY+.50f,F+1.14f},.009f,bright);
     rod(mesh, {benchX + 0.9f, benchY + 0.33f, F + 1.05f}, {benchX + 0.9f, benchY + 0.52f, F + 1.05f}, 0.012f, ironwork);
     block(mesh, {benchX, -(hw - 0.22f), F + 1.55f}, {1.25f, 0.02f, 0.5f}, {0.55f, 0.48f, 0.36f, 0});
     for (int i = 0; i < 8; ++i) {
         const float length = 0.16f + 0.035f * float(i);
-        block(mesh, {benchX - 1.0f + 0.27f * float(i), -(hw - 0.25f), F + 1.75f - 0.5f * length},
-              {0.016f, 0.008f, 0.5f * length}, bright);
+        const float x = benchX-1.f+.27f*i;
+        rod(mesh,{x,-hw+.22f,F+1.75f},{x,-hw+.31f,F+1.75f},.008f,ironwork);
+        spanner({x,-hw+.275f,F+1.75f-.44f*length},{0,0,1},{1,0,0},length);
     }
     block(mesh, {benchX - 0.5f, benchY - 0.1f, F + 0.97f}, {0.18f, 0.03f, 0.03f}, {0.55f, 0.32f, 0.16f, 0}, 0.4f);
     block(mesh, {benchX - 0.3f, benchY + 0.05f, F + 0.95f}, {0.12f, 0.015f, 0.008f}, bright, -0.3f);
@@ -3960,12 +4229,21 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
     const float boxX = stand.deckX_m[0] + 0.6f, boxY = -(stand.deckHalfWidth_m + 0.55f);
     const float boxFloor = hangar::groundHeight_m(state.model, hangarDiameter_m, boxX, boxY);
     const Vector4 red{0.62f, 0.10f, 0.07f, 0};
-    block(mesh, {boxX, boxY, boxFloor + 0.13f}, {0.28f, 0.13f, 0.13f}, red);
-    box(mesh, meters(boxX, boxY + 0.2f, boxFloor + 0.32f), toScene({0.28f, 0.008f, 0.12f}), red, MatrixRotateX(0.35f));
-    rod(mesh, {boxX - 0.12f, boxY, boxFloor + 0.27f}, {boxX + 0.12f, boxY, boxFloor + 0.27f}, 0.012f, ironwork);
+    block(mesh,{boxX,boxY,boxFloor+.045f},{.28f,.13f,.045f},red);
+    for (float side : {-1.f,1.f}) {
+        block(mesh,{boxX+side*.27f,boxY,boxFloor+.17f},{.01f,.13f,.09f},red);
+        block(mesh,{boxX,boxY+side*.12f,boxFloor+.17f},{.26f,.01f,.09f},red);
+        block(mesh,{boxX+side*.17f,boxY-.134f,boxFloor+.22f},{.024f,.007f,.033f},brass);
+        block(mesh,{boxX,boxY+side*.045f,boxFloor+.15f},{.255f,.005f,.06f},ironwork);
+        rod(mesh,{boxX-.21f,boxY+side*.075f,boxFloor+.15f},{boxX+.15f,boxY+side*.075f,boxFloor+.15f},.019f,bright);
+        rod(mesh,{boxX+side*.12f,boxY,boxFloor+.09f},{boxX+side*.12f,boxY,boxFloor+.29f},.009f,ironwork);
+    }
+    box(mesh,meters(boxX,boxY+.163f,boxFloor+.374f),meters(.28f,.008f,.12f),red,MatrixRotateX(-.35f));
+    rod(mesh,{boxX-.12f,boxY,boxFloor+.29f},{boxX+.12f,boxY,boxFloor+.29f},.014f,darkTimber);
     for (int i = 0; i < 3; ++i) {
-        block(mesh, {boxX + 0.5f + 0.15f * float(i), boxY - 0.25f + 0.1f * float(i), boxFloor + 0.008f},
-              {0.11f + 0.03f * float(i), 0.014f, 0.007f}, bright, 0.7f * float(i) - 0.5f);
+        const float a = .7f*i-.5f;
+        spanner({boxX+.5f+.15f*i,boxY-.25f+.1f*i,boxFloor+.014f},
+                {std::cos(a),std::sin(a),0},{-std::sin(a),std::cos(a),0},.22f+.06f*i);
     }
     // Oil drums: three standing, one on its side.
     const std::array<Vector4, 4> drums{Vector4{0.55f, 0.12f, 0.08f, 0}, Vector4{0.18f, 0.30f, 0.20f, 0},
@@ -3973,19 +4251,42 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
     const float drumX = -14, drumY = hw - 1.2f;
     for (int i = 0; i < 3; ++i) {
         const float x = drumX + 0.62f * float(i), y = drumY + (i == 1 ? -0.45f : 0.0f);
-        rod(mesh, {x, y, F}, {x, y, F + 0.88f}, 0.29f, drums[std::size_t(i)]);
+        tube(mesh,meters(x,y,F),meters(x,y,F+.88f),.29f*unitsPerMeter,.29f*unitsPerMeter,drums[i],true,24);
+        for (float z : {.01f,.86f})
+            rod(mesh,{x,y,F+z},{x,y,F+z+.02f},.295f,ironwork);
+        rod(mesh,{x+.18f,y,F+.88f},{x+.18f,y,F+.91f},.038f,brass);
+        block(mesh,{x,y-.287f,F+.45f},{.085f,.007f,.063f},{.84f,.72f,.48f,0});
+        block(mesh,{x,y-.296f,F+.475f},{.06f,.003f,.009f},red);
         rod(mesh, {x, y, F + 0.3f}, {x, y, F + 0.33f}, 0.3f, drums[std::size_t(i)]);
         rod(mesh, {x, y, F + 0.58f}, {x, y, F + 0.61f}, 0.3f, drums[std::size_t(i)]);
     }
     rod(mesh, {drumX - 1.5f, drumY - 1.3f, F + 0.29f}, {drumX - 0.62f, drumY - 1.6f, F + 0.29f}, 0.29f, drums[3]);
     // Crates stacked at the back of the hall.
     const Vector4 crate{0.55f, 0.43f, 0.28f, 0};
-    block(mesh, {-19, -(hw - 1.4f), F + 0.5f}, {0.6f, 0.6f, 0.5f}, crate);
-    block(mesh, {-17.7f, -(hw - 1.2f), F + 0.4f}, {0.5f, 0.45f, 0.4f}, crate, 0.2f);
-    block(mesh, {-18.9f, -(hw - 1.4f), F + 1.3f}, {0.45f, 0.4f, 0.3f}, Vector4{0.50f, 0.39f, 0.25f, 0}, -0.15f);
-    for (const float z : {0.12f, 0.88f}) {
-        block(mesh, {-19, -(hw - 1.4f), F + z}, {0.62f, 0.62f, 0.05f}, darkTimber);
-    }
+    const auto packingCase = [&](Vector3 c, Vector3 h, float yaw) {
+        const auto rotation = MatrixRotateZ(yaw);
+        const auto at = [&](float x,float y,float z) {
+            const auto v = Vector3Add(c,Vector3Transform({x,y,z},rotation));
+            return std::array<float,3>{v.x,v.y,v.z};
+        };
+        block(mesh,at(0,0,0),{h.x,h.y,h.z},crate,yaw);
+        for (float side : {-1.f,1.f}) {
+            const float y = side*(h.y+.018f), x = side*(h.x+.018f);
+            for (float z : {h.z-.04f,.04f-h.z}) {
+                block(mesh,at(0,y,z),{h.x,.018f,.04f},darkTimber,yaw);
+                block(mesh,at(x,0,z),{.018f,h.y,.04f},darkTimber,yaw);
+            }
+            beam(mesh,at(-h.x,y,.08f-h.z),at(h.x,y,h.z-.08f),.019f,.04f,timber);
+            beam(mesh,at(x,-h.y,.08f-h.z),at(x,h.y,h.z-.08f),.019f,.04f,timber);
+            for (int j = 1; j < 6; ++j) {
+                block(mesh,at(h.x*(j/3.f-1),side*h.y,0),{.004f,.003f,h.z-.08f},timber,yaw);
+                block(mesh,at(side*h.x,h.y*(j/3.f-1),0),{.003f,.004f,h.z-.08f},timber,yaw);
+            }
+        }
+    };
+    packingCase({-19,-hw+1.4f,F+.5f},{.6f,.6f,.5f},0);
+    packingCase({-17.7f,-hw+1.2f,F+.4f},{.5f,.45f,.4f},.2f);
+    packingCase({-18.9f,-hw+1.4f,F+1.3f},{.45f,.4f,.3f},-.15f);
     // A ladder leaning on the right wall.
     for (const float dx : {-0.24f, 0.24f}) {
         rod(mesh, {4 + dx, hw - 1.5f, F}, {4 + dx, hw - 0.3f, F + 4.6f}, 0.03f, timber);
@@ -3996,12 +4297,15 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
     }
     // A spare wooden propeller standing against the wall, one blade up.
     const float propX = -4, propY = hw - 0.35f;
-    for (int i = 0; i < 10; ++i) {
-        const float t0 = float(i) / 10, t1 = float(i + 1) / 10;
-        const float s = 1 - std::abs(t0 + 0.05f - 0.5f) * 1.6f;
-        const float chord = 0.06f + 0.1f * std::sqrt(std::max(s, 0.0f));
-        block(mesh, {propX, propY, F + 0.05f + 2.9f * 0.5f * (t0 + t1)}, {chord, 0.03f, 1.45f * (t1 - t0) + 0.005f},
-              {0.58f, 0.36f, 0.17f, 0}, (t0 - 0.5f) * 1.2f);
+    const auto hub = meters(propX,propY,F+1.5f);
+    for (float angle : {0.f,tau/2}) {
+        blade(mesh,hub,MatrixMultiply(MatrixRotateX(angle),MatrixRotateZ(tau/4)),1.49f*unitsPerMeter,
+              .72f,0,{.58f,.36f,.17f,0},brass,1.f);
     }
-    rod(mesh, {propX, propY - 0.09f, F + 1.5f}, {propX, propY + 0.09f, F + 1.5f}, 0.1f, {0.40f, 0.26f, 0.12f, 0});
+    rod(mesh,{propX,propY-.09f,F+1.5f},{propX,propY+.09f,F+1.5f},.17f,darkTimber);
+    rod(mesh,{propX,propY-.10f,F+1.5f},{propX,propY-.09f,F+1.5f},.11f,brass);
+    for (int i=0; i<6; ++i) {
+        const float x = propX+.078f*std::cos(i*tau/6), z = F+1.5f+.078f*std::sin(i*tau/6);
+        rod(mesh,{x,propY-.11f,z},{x,propY-.10f,z},.014f,ironwork);
+    }
 }

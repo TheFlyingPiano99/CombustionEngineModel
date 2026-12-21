@@ -4,7 +4,7 @@
 // shutter weight for the sub-frame's moment, and the weight itself in alpha. motion_blur.frag lays the sum
 // over the static scene. Where the static scene is nearer, the propeller is hidden.
 layout(location = 0) in vec3 worldPosition;
-layout(location = 1) flat in vec3 worldNormal;
+layout(location = 1) in vec3 worldNormal;
 layout(location = 2) flat in vec4 surfaceColor;
 layout(location = 3) flat in float time;
 layout(push_constant) uniform Shot {
@@ -54,10 +54,7 @@ void main() {
     }
     // The same toon shading as engine_scene.frag.
     vec3 n = normalize(worldNormal);
-    vec3 view = normalize(shot.eye.xyz - worldPosition);
-    float silhouette = dot(n, view) < 0.20 ? 0.42 : 1.0;
-    vec3 light = (skyLight(worldPosition, n) + localLight(worldPosition, n, false)) * silhouette;
-    vec3 color = surfaceColor.rgb * mix(light, vec3(1.0), surfaceColor.a);
+    vec3 color = paintedSurface(worldPosition, n, shot.eye.xyz, surfaceColor, false);
     // Use the nearest visible glass depth for the faint, blended layer. Foreground movers stay untinted.
     if (shot.hasGlass != 0u && gl_FragCoord.z > texelFetch(glassDepth, p, 0).r) {
         vec4 glass = texelFetch(glassLayer, p, 0);

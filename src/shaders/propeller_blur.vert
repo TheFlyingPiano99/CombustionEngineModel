@@ -26,7 +26,7 @@ layout(std430, set = 0, binding = 0) readonly buffer Moments {
 // The depth pre-pass and the colour pass must agree exactly for their EQUAL depth test.
 invariant gl_Position;
 layout(location = 0) out vec3 worldPosition;
-layout(location = 1) flat out vec3 worldNormal;
+layout(location = 1) out vec3 worldNormal;
 layout(location = 2) flat out vec4 surfaceColor;
 layout(location = 3) flat out float time;
 

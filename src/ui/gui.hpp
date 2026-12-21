@@ -33,6 +33,7 @@ struct PropellerPitchReading {
     float fineStop_deg = 0;
     float coarseStop_deg = 0;
     float design_deg = 0;                         // the propeller's design pitch
+    float governorRPM = 0;                       // zero for manual pitch
 };
 
 // Inertia starter: the flywheel winding up and the jaw cranking the engine.

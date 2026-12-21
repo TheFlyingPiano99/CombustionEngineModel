@@ -2849,6 +2849,55 @@ void crankingDriveTurnsTheEngineSlowly() {
     require(engine.getCranckshaftSpeed_rad_s() < 0.5 * target, "Released, the engine must stop");
 }
 
+void v12GovernorAndEjectorPaths() {
+    auto engine = createV12AircraftEngine<float>();
+    const auto prop = engine.getPropellerParameters().value();
+    require(prop.bladeCount == 4 && engine.getPropellerPitchStatus()->mode == PropellerPitchMode::constantSpeed,
+            "The four-blade V12 hub must govern speed");
+    engine.setTransmissionGearRatio(2.5f);
+    near(engine.getPropellerGovernorEngineRPM(), 2850, .01, "Changing gears preserves commanded crank speed");
+    Propeller<float> hub(prop);
+    hub.setPitchMode(PropellerPitchMode::constantSpeed);
+    hub.setGovernorSpeed_rad_s(125);
+    hub.calculateLoads(140);
+    hub.advance(.1f);
+    require(hub.getPitchOffset_rad() > 0, "Overspeed must coarsen the blades");
+    hub.calculateLoads(100);
+    hub.advance(.1f);
+    near(hub.getPitchOffset_rad(), 0, 1e-6, "Underspeed must return to the fine stop");
+
+    // Opposed bank fundamentals vanish in an equal-path sum. They must survive
+    // at the off-axis listener, without inventing pulses in a steady flow.
+    for (double rate : {10000., 25000., 50000.}) {
+        EjectorBankMix mix(*engine.getEngineLayout(), 1 / rate, EngineAudioSynthesis::Settings{}.atmosphere);
+        const float steady = mix.process(2, 1);
+        double energy = 0;
+        for (int i = 0; i < 1000; ++i) near(mix.process(2, 1), steady, 1e-6, "No delay priming transient");
+        for (int i = 0; i < int(rate / 10); ++i) {
+            const float wave = float(std::sin(2 * std::numbers::pi * 142.5 * i / rate));
+            const double value = mix.process(2, 1 + wave) - steady;
+            energy += value * value;
+        }
+        require(energy / (rate / 10) > .05, "Do not cancel the V12 bank note");
+    }
+}
+
+void blowerQuietAtLowLoad() {
+    const auto rms = [](double speed, double work) {
+        SuperchargerSound blower({}, 48000);
+        blower.setOperatingPoint(speed, work, 0);
+        double energy = 0;
+        for (int i = 0; i < 24000; ++i) {
+            const double v = blower.process();
+            if (i >= 16000) energy += v * v;
+        }
+        return std::sqrt(energy / 8000);
+    };
+    const double loaded = rms(20000, 120000);
+    require(loaded > .01 && loaded < .03 && rms(8000, 5000) < .05 * loaded,
+            "Blower should be subdued at low RPM and audible under boost");
+}
+
 void superchargerSingsAtTheBladePassingFrequency() {
     constexpr double sampleRate_Hz = 44100;
     SuperchargerSound sound(SuperchargerSound::Settings{}, sampleRate_Hz);
@@ -4542,8 +4591,11 @@ void exhaustRadiationTracksOutletPulses() {
     const auto a = V8Connection::tailpipeBankA, b = V8Connection::tailpipeBankB;
     engine.startExhaustRecording({V8Pipe::exhaustBankA}, {a, b, a}, dt, 3);
     engine.evolveState(0.00005f);
-    std::vector<float> p, flow;
-    engine.takeRecordedPressureSamples(p, &flow);
+    std::vector<float> p, flow, firstBank;
+    engine.takeRecordedPressureSamples(p, &flow, &firstBank);
+    require(firstBank.size() == 3 && std::abs(firstBank.back() -
+                (.2 * firstBank.front() + .8 * engine.getPipeConnectionFlowRate(a))) < 1e-6,
+            "The first exhaust stem must stay aligned with the sum through interpolation and overflow");
     const auto total = engine.getPipeConnectionFlowRate(a) + engine.getPipeConnectionFlowRate(b);
     require(p.size() == 3 && flow.size() == p.size() &&
             std::abs(flow.back() - (0.2 * flow.front() + 0.8 * total)) < 1e-6,
@@ -4616,7 +4668,7 @@ int main() {    const std::array tests = {
         fuelSupplyFollowsItsPumpsFromAColdStart,
         circuitNetworksRespectJunctionsAndOpenReturns,
         impellerPassagePumpsAgainstPressure,
-        v12SuperchargerBoostsTheManifold,
+        v12SuperchargerBoostsTheManifold, v12GovernorAndEjectorPaths, blowerQuietAtLowLoad,
         crankingDriveTurnsTheEngineSlowly,
         superchargerSingsAtTheBladePassingFrequency,
         oilAndCoolantCarryTheFrictionHeat,

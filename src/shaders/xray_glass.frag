@@ -1,7 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 layout(location = 0) in vec3 worldPosition;
-layout(location = 1) flat in vec3 worldNormal;
+layout(location = 1) in vec3 worldNormal;
 layout(location = 2) in vec4 surfaceColor;
 layout(set = 1, binding = 3) uniform sampler2D sceneDepth;
 #include "lighting.glsl"

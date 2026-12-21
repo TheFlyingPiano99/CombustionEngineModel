@@ -1,5 +1,5 @@
 // The hangar's light, shared by the toon shaders: a sky through the open ends and the skylights, the hanging
-// lamp - a spot under its enamel shade, shadow mapped - and the exhaust flames. Light falls in hard bands.
+// lamp - a spot under its enamel shade, shadow mapped - and the exhaust flames. Light falls in narrow, softened bands.
 #ifndef LIGHTING_SET
 #define LIGHTING_SET 0
 #endif
@@ -20,7 +20,8 @@ layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
 layout(set = LIGHTING_SET, binding = 1) uniform sampler2DShadow lampShadow;
 
 float toonStep(float x) {
-    return x > 0.55 ? 1.0 : x > 0.22 ? 0.62 : x > 0.05 ? 0.3 : 0.0;
+    return 0.28 * smoothstep(0.02, 0.09, x) + 0.34 * smoothstep(0.18, 0.26, x)
+         + 0.38 * smoothstep(0.50, 0.60, x);
 }
 
 // 1 under the roof, 0 outside.
@@ -30,8 +31,14 @@ float shelter(vec3 p) {
 
 vec3 skyLight(vec3 p, vec3 n) {
     float d = dot(n, lighting.skyDirection.xyz);
-    float band = d > 0.62 ? 1.0 : d > 0.12 ? 0.67 : 0.36;
-    return (lighting.ambient.rgb + lighting.skyColor.rgb * band) * mix(1.0, lighting.hallMax.w, shelter(p));
+    // Cool occluded planes, warm sun and a little reflected light from the plank floor.
+    float lit = smoothstep(0.04, 0.18, d);
+    float indoors = shelter(p);
+    vec3 sky = lighting.ambient.rgb * mix(vec3(0.83,0.92,1.12), vec3(1.0), lit);
+    sky += lighting.skyColor.rgb * (0.32 + 0.34 * lit + 0.34 * smoothstep(0.55,0.68,d))
+         * mix(vec3(0.78,0.88,1.06), vec3(1.10,1.02,0.88), lit);
+    return sky * mix(1.0, lighting.hallMax.w, indoors)
+         + vec3(0.115,0.071,0.038) * indoors * max(-n.z,0.0);
 }
 
 // How much of the lamp reaches p: 4 filtered taps of its shadow map, nudged off the surface.
@@ -74,4 +81,33 @@ vec3 localLight(vec3 p, vec3 n, bool shadowed) {
         result += lighting.flameColor[i].rgb * toonStep(max(facing, 0.0) / (1.0 + 2.0 * fr * fr));
     }
     return result;
+}
+
+// Shared by the static and rolling-shutter passes: a narrow ink edge, a
+// directional rim and two painted highlight shapes, not a continuous gloss.
+vec3 paintedSurface(vec3 p, vec3 n, vec3 eye, vec4 paint, bool shadowed) {
+    vec3 view = normalize(eye - p);
+    vec3 sun = lighting.skyDirection.xyz;
+    vec3 diffuse = skyLight(p, n) + localLight(p, n, shadowed);
+    float facing = clamp(dot(n,view), 0.0, 1.0);
+    float edge = smoothstep(0.045,0.16,facing);
+    float rim = (1.0 - smoothstep(0.14,0.39,facing)) * smoothstep(-0.15,0.56,dot(n,sun));
+    float shine = dot(reflect(-view,n),sun);
+    float gloss = 0.065 * smoothstep(0.78,0.85,shine) + 0.18 * smoothstep(0.95,0.98,shine);
+    // Negative alpha is an opaque material tag; positive values stay emissive.
+    if (paint.a < -1.5) {
+        // Long, irregular grain aligned to the boards, faded at grazing distance.
+        float grain = p.y * 45.0 + 1.6*sin(p.x*0.52+p.y) + 0.4*sin(2.4*p.x+4.0*p.y);
+        float detail = 1.0-smoothstep(8.0,38.0,length(eye-p)/max(0.25,facing));
+        float across = -paint.a - 2.0;
+        float seam = 1.0 - smoothstep(0.0,0.065,min(across,1.0-across));
+        paint.rgb *= 1.0 + detail*(0.043*sin(grain)+0.022*sin(grain*2.7)-0.25*seam);
+        paint.a = 0.0;
+    }
+    float metal = clamp(-paint.a,0.0,1.0);
+    vec3 key = vec3(1.0,0.89,0.67) * rim * (0.025 + 0.15*metal)
+             + mix(vec3(1.0,0.78,0.55),vec3(0.95,0.98,1.0),metal) * gloss * metal;
+    vec3 color = paint.rgb * diffuse + key * mix(1.0,0.75,shelter(p));
+    color = mix(color * vec3(0.33,0.31,0.37), color, edge);
+    return mix(color, paint.rgb, max(0.0,paint.a));
 }
