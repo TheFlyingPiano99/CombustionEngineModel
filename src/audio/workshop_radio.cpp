@@ -1,4 +1,5 @@
 #include "audio/workshop_radio.hpp"
+#include "audio/dialogue_voice.hpp"
 
 #include <raylib.h>
 #include <chrono>
@@ -89,6 +90,7 @@ namespace workshop_radio {
             float frequency = 950, supply = 0, volume = 1;
             spatial::Listener listener;
             float ambience = 0;
+            workshop::SpeechCue speech;
         };
 
         explicit Impl(std::filesystem::path path) : directory(std::move(path)), worker([this](std::stop_token stop) {
@@ -117,7 +119,8 @@ namespace workshop_radio {
             const auto ambient = directory.parent_path() / "ambience";
             Ambience harbor(ambient / "harbor.mp3", .058f), shop(ambient / "metalshop.mp3", .032f);
             float ambientGain = 0, targetGain = 0;
-            spatial::Voice speaker(Receiver::sampleRate);
+            spatial::Voice speaker(Receiver::sampleRate), engineer(Receiver::sampleRate);
+            DialogueVoice voice(Receiver::sampleRate);
             spatial::Room room(Receiver::sampleRate);
             std::array<float, Receiver::sampleRate / 100> block{};
             std::array<std::int16_t, 2 * block.size()> stereo{};
@@ -128,6 +131,7 @@ namespace workshop_radio {
                     auto mix = speaker.process(value);
                     mix += harbor.process(ambientGain);
                     mix += shop.process(ambientGain);
+                    mix += engineer.process(voice.sample());
                     const auto ears = room.process(mix);
                     for (float ear : {ears.left, ears.right})
                         stereo[index++] = static_cast<std::int16_t>(32767 * std::clamp(ear, -1.f, 1.f));
@@ -156,6 +160,8 @@ namespace workshop_radio {
                     report({});
                 }
                 speaker.place(current.listener, current.listener.radio);
+                engineer.place(current.listener, current.listener.engineer);
+                voice.setCue(current.speech);
                 harbor.place(current.listener, current.listener.quay);
                 shop.place(current.listener, current.listener.bench);
                 targetGain = current.audible ? current.ambience : 0;
@@ -226,9 +232,9 @@ namespace workshop_radio {
     }
     Player::~Player() = default;
     void Player::update(bool on, bool audible, float frequency_kHz, float supply, float volume,
-                        spatial::Listener listener, float ambience) {
+                        spatial::Listener listener, float ambience, workshop::SpeechCue speech) {
         const std::scoped_lock lock(impl->mutex);
-        impl->controls = {on, audible, frequency_kHz, supply, volume, listener, ambience};
+        impl->controls = {on, audible, frequency_kHz, supply, volume, listener, ambience, speech};
     }
     std::string Player::message() const {
         const std::scoped_lock lock(impl->mutex);

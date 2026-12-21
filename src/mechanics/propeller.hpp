@@ -223,6 +223,7 @@ public:
         if (next.stationCount != p.stationCount || next.diameter_m != p.diameter_m || next.rootFraction != p.rootFraction)
             throw std::invalid_argument("Live blade edits require the same propeller disc");
         p = next;
+        ramFlow = 0;
         updateGeometry();
         if (!p.variablePitch) {
             pitchMode = PropellerPitchMode::manual;
@@ -378,6 +379,24 @@ public:
         governorSpeed_rad_s = speed;
     }
     T getGovernorSpeed_rad_s() const { return governorSpeed_rad_s; }
+    // A pump geared to the output shaft fills a double-acting hub ram. The
+    // metering valve bypasses unused delivery. A standalone hub has an integral
+    // reservoir; the aircraft installations take oil from the engine gallery.
+    T governorCapacity_m3_s() const {
+        const T ratedSpeed = T(600) * std::numbers::pi_v<T> / T(30);
+        return p.variablePitch ? ramVolumePerRad() * p.pitchControl.actuatorRate_rad_s
+                               * std::min(T(1), std::abs(speed_rad_s) / ratedSpeed) : T(0);
+    }
+    void setGovernorSupply(std::optional<T> flow) { supply_m3_s = flow; }
+    T governorDelivery_m3_s() const {
+        const T capacity = governorCapacity_m3_s();
+        return supply_m3_s ? std::clamp(*supply_m3_s, T(0), capacity) : capacity;
+    }
+    T ramFlow_m3_s() const { return ramFlow; }
+    T governorTorque_Nm() const {
+        // Approximate booster load: 1.4 MPa working rise at 75% efficiency.
+        return std::abs(speed_rad_s) > T(.01) ? T(1.4e6) * std::abs(ramFlow) / (T(.75) * speed_rad_s) : T(0);
+    }
     // Moves the blades at once, e.g. for initial conditions.
     void setPitchOffset_rad(T offset) {
         if (!std::isfinite(offset)) {
@@ -405,13 +424,18 @@ private:
                         coarseStopOffset_rad());
     }
 
-    // Hydraulic actuator: rate limited, toward the target of the current mode.
+    T ramVolumePerRad() const {
+        // Geometrically similar hub pistons: about 15 mL per radian on the V8.
+        return T(1.6e-6) * p.diameter_m * p.diameter_m * p.diameter_m;
+    }
+
     void updatePitch(T dt) {
-        if (!p.variablePitch) {
-            return;
-        }
+        ramFlow = 0;
+        const T delivery = governorDelivery_m3_s();
+        if (delivery <= 0 || dt <= 0) return;
         const auto& c = p.pitchControl;
-        const T maxStep = c.actuatorRate_rad_s * dt;
+        const T before = pitchOffset_rad;
+        const T maxStep = delivery * dt / ramVolumePerRad();
         T step = T(0);
         T low = fineStopOffset_rad(), high = coarseStopOffset_rad();
         switch (pitchMode) {
@@ -434,6 +458,7 @@ private:
         else {
             pitchOffset_rad = std::clamp(target, low, high);
         }
+        ramFlow = (pitchOffset_rad - before) * ramVolumePerRad() / dt;
     }
 
     struct Station {
@@ -498,6 +523,8 @@ private:
     std::uint64_t flowVersion = 0;
     bool airflowActive = false;
     PropellerPitchMode pitchMode = PropellerPitchMode::manual;
+    std::optional<T> supply_m3_s;
+    T ramFlow = 0;
     T designAngle_rad = T(0);
     T pitchOffset_rad = T(0);
     T commandedPitchOffset_rad = T(0);

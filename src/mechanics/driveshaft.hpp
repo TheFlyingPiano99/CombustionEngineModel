@@ -98,7 +98,7 @@ public:
         T aerodynamic_Nm = T(0);
         if (propeller) {
             propeller->calculateLoads(speed_rad_s);
-            aerodynamic_Nm = propeller->getTorque_Nm();
+            aerodynamic_Nm = propeller->getTorque_Nm() - propeller->governorTorque_Nm();
         }
         applyTorque_Nm(aerodynamic_Nm - frictionCoefficient_Nms * speed_rad_s);
         if (engineBlock) {

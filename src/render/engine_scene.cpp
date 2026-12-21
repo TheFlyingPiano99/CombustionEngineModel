@@ -1276,6 +1276,52 @@ namespace {
         }
     }
 
+    void governorParts(Mesh& mesh, const EngineSceneState<float>& state, const std::array<double, 2>& travel,
+                       bool xray, const Groups& groups) {
+        if (!state.layout || !state.layout->governor || !state.governor) return;
+        const auto& g = *state.layout->governor;
+        const float r = g.radius_m * test_stand::unitsPerMeter;
+        const auto c = at(g.centre_m);
+        const auto level = [&](float h) { return Vector3Add(c, {0, 0, h*r}); };
+        if (groups[Group::drive]) {
+            tube(mesh, at(g.drive_m), c, .29f*r, .34f*r, steel);
+            tube(mesh, level(-1.25f), level(.12f), .78f*r, .9f*r, casting);
+            tube(mesh, level(-.94f), level(-.74f), r, r, brass);
+            tube(mesh, level(.12f), level(.27f), r, r, steel);
+            if (xray) {
+                // Spinning flyweights open out against the speeder spring.
+                tube(mesh, level(.27f), level(1.48f), .11f*r, .11f*r, steel);
+                const float spread = .3f + .46f * std::clamp(std::abs(state.propellerSpeed_rad_s)/180, 0.f, 1.f);
+                for (float sign : {-1.f, 1.f}) {
+                    const float angle = state.propellerAngle_rad;
+                    const auto weight = Vector3Add(level(.85f), {sign*r*spread*std::cos(angle),
+                                                                  sign*r*spread*std::sin(angle), 0});
+                    tube(mesh, level(.35f), weight, .07f*r, .07f*r, steel);
+                    tube(mesh, weight, level(1.35f), .07f*r, .07f*r, steel);
+                    tube(mesh, Vector3Subtract(weight, {0,0,.2f*r}), Vector3Add(weight, {0,0,.2f*r}),
+                         .19f*r, .19f*r, brass);
+                }
+            } else {
+                tube(mesh, level(.27f), level(1.23f), .83f*r, .7f*r, casting);
+                tube(mesh, level(1.23f), level(1.43f), .72f*r, .48f*r, steel);
+            }
+            tube(mesh, level(1.43f), level(1.65f), .32f*r, .32f*r, brass, true, 6);
+        }
+        const auto line = [&](int index, LayoutPoint<float> start, LayoutPoint<float> elbow, LayoutPoint<float> end) {
+            const PipeRoute<float> route{PipeRole::oil, {}, {start, elbow, end}, .24f*g.radius_m};
+            routeTube(mesh, route, 1, xray ? oilColor(state.lubrication, .75f) : steel);
+            if (!xray) return;
+            const auto rings = roundedPipe(route);
+            if (!rings.empty()) flowDashesAtDistance(mesh, rings, travel[index], oilColor(state.lubrication, 1.6f),
+                                                     .032f, 0, rings.back().station_m);
+        };
+        const auto& p = g.centre_m;
+        if (g.oilPort && groups[Group::oil])
+            line(0, g.oilFeed_m, {p[0], p[1], g.oilFeed_m[2]}, p);
+        if (groups[Group::drive])
+            line(1, p, {g.hub_m[0] - 1.4f*g.radius_m, p[1], p[2]}, g.hub_m);
+    }
+
     void serviceParts(Mesh& solid, Mesh& glass, const EngineSceneState<float>& state,
                       const std::vector<std::vector<double>>& dashDistance_m,
                       const std::vector<double>& radiatorDistance_m,
@@ -1815,6 +1861,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     if (newHangar || !sampled || state.layout != previous.layout || state.time_s < previous.time_s) {
         resetFuelSupply(state);
         liquidDashDistance_m.clear();
+        governorDash_m = {};
         radiatorDashDistance_m.clear();
         groundPowerDashDistance_m = 0;
         lampDashDistance_m = radioDashDistance_m = 0;
@@ -1823,6 +1870,13 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     liquidDashDistance_m.resize(state.liquidSpans.size());
     const double flowDt = sampled && state.layout == previous.layout && state.time_s > previous.time_s
         ? state.time_s - previous.time_s : 0;
+    if (state.governor) {
+        const auto& g = *state.governor;
+        for (int i = 0; i < 2; ++i) {
+            const double flow = i ? g.ramFlow_m3_s : g.pumpFlow_m3_s;
+            governorDash_m[i] += flowDt * .32 * flow / (.000005 + std::abs(flow));
+        }
+    }
     if (state.electrics) {
         const double current = state.electrics->groundPowerCurrent_A;
         // Rope nodes run from the engine to the cart; positive solver current goes the other way.
@@ -2452,6 +2506,7 @@ void EngineScene::buildMesh(const EngineSceneState<float>& state, std::vector<En
     glass.clear();
     exteriorParts(mesh, glass, state, outlets, groups, inside);
     serviceParts(mesh, glass, state, liquidDashDistance_m, radiatorDashDistance_m, inside, groups);
+    governorParts(mesh, state, governorDash_m, inside, groups);
     if (groups[Group::fuel] && fuelRoutes && state.fuelSupply) {
         if (inside) {
             const auto& fuel = *state.fuelSupply;
@@ -3214,6 +3269,7 @@ void EngineScene::advanceAirflow(float dt, CFD_simulation* airflow) {
     const auto coarse = hallAir ? hallAir->getField() : nullptr;
     const hangar::AirSampler sampler{field.get(), coarse.get()};
     const auto wind = [&](const std::array<float, 3>& position) { return sampler.velocity(position); };
+    engineerWind_m_s = engineer->windSpeed_m_s(wind);
     if (animator) {
         // Her pose, hair and clothes answer the wind she stands in, read just outside her voxelised body (her
         // clothes lie on its surface); the skirt then follows her hips.

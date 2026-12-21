@@ -421,6 +421,15 @@ struct WireLayout {
     }
 };
 
+template<class T>
+struct GovernorLayout {
+    LayoutPoint<T> centre_m{}, drive_m{}, hub_m{};
+    T radius_m{};
+    std::optional<std::size_t> shaft;
+    std::optional<std::size_t> oilPort;
+    LayoutPoint<T> oilFeed_m{};
+};
+
 /*
     Where the parts are. The engine keeps each kind with the component it belongs to: the shell with the engine
     block, the radiators with the coolant system (their face area is the coolant system's), the cylinders with
@@ -447,6 +456,7 @@ struct EngineLayout {
     T plumeSize = T(1);
     T exhaustFlowScale = T(1);
     bool separateEjectors = false;
+    std::optional<GovernorLayout<T>> governor; // derived from the fitted hub, shaft and oil ports
 };
 
 template<class T>

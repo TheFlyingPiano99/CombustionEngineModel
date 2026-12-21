@@ -224,6 +224,20 @@ public:
         heading = heading_rad;
     }
 
+    // Exposure follows dynamic pressure (mean squared speed), sampled at
+    // shoulders and hips just outside the voxelised body rather than inside it.
+    template<class WindSampler>
+    float windSpeed_m_s(const WindSampler& sample) const {
+        float speedSquared = 0;
+        for (float height : {.88f, 1.32f}) {
+            for (float side : {-.26f, .26f}) {
+                const auto velocity = sample(toWorld({0, side, height}));
+                speedSquared += dot(velocity, velocity);
+            }
+        }
+        return std::sqrt(speedSquared * .25f);
+    }
+
     Vec3 toWorld(const Vec3& local) const {
         const float c = std::cos(heading), s = std::sin(heading);
         return {feet[0] + c * local[0] - s * local[1], feet[1] + s * local[0] + c * local[1], feet[2] + local[2]};

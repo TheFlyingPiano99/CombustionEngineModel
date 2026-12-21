@@ -14,6 +14,8 @@ An interactive engine test stand with a vintage instrument panel, a Vulkan cutaw
 
 The fullscreen Vulkan build starts at the main menu. Choose **Enter Workshop** to start the simulation facing the engine. Resuming preserves the selected camera. In the workshop, **Esc** pauses and opens the menu; choose **Resume Workshop** or press **Enter** to return. An engine already paused with **Space** stays paused. Use **Exit** in the menu to quit. **Hide GUI** hides the toolbar, floating windows and hints. The physical console, drafting desk and radio stay visible and interactive. Use **F** to switch stations or **Show GUI** to restore the overlays.
 
+The engineer greets you once on entry. **Enter** or a click in her dialogue box reveals the whole line; press again to close it. **Skip** dismisses it immediately. Messages close automatically and never pause the engine. **Hide GUI** also silences and hides dialogue.
+
 The V8 starts cold, with ignition and electrics off and the throttle slightly open. Only the **Desk** lets you cycle through designs: use its nameplate arrows or **E / Shift+E**. The console nameplate just identifies the engine. You can also launch with `--engine v8`, `--engine v12`, or `--engine two-stroke`.
 
 1. On the console, open **ELECTRIC** to replace the instrument face with the electrical switchboard. Connect the battery or ground power and enable the starter and instruments. Select **RETURN** to bring the instruments back.
@@ -50,6 +52,8 @@ The editor toolbox adds simulated hardware. **Add 60 W Load** places a resistive
 Every schematic card has a pictogram for its component type, including circuit junctions. Shared hardware such as pumps, generators, valves, and switches uses the same pictograms and 3D models across engines, with each engine retaining its own dimensions and operating parameters. Bands follow gas, fuel, oil, coolant, and electrical current along right-angle connectors; stationary bands indicate no net movement. Unmarked links show mechanical or shared-volume connections.
 
 ## Screenshots
+
+[![Workshop welcome with the engineer's illustrated dialogue box](docs/screenshots/dialogue.png)](docs/screenshots/dialogue.png)
 
 [![V12 in the Vulkan workshop, showing the rocker covers, six near-bank exhaust stubs and inspection doors](docs/screenshots/v12-workshop.png)](docs/screenshots/v12-workshop.png)
 
@@ -171,6 +175,16 @@ Cylinder pressure drives the crank through the connecting rods. Piston mass matt
 
 On a variable-pitch hub, toggle **GOV** on the console. With the governor on, the round **RPM −/+** buttons adjust target crankshaft RPM. Click for 10 RPM, Shift-click for 1 RPM, or hold to adjust continuously. With it off, **PITCH −/+** or `[` and `]` change the blade angle. Only the active pair works. Switching to manual starts from the current blade angle. The stored RPM stays visible, dimmed, ready for re-engagement. Save Engine retains the governor ceiling, mode, target RPM and manual pitch; Reset Design restores the settings from the loaded drawing. Fixed-pitch hubs have neither control.
 
+**What powers the governor?** The V8 and V12 model a shaft-driven, oil-operated governor, not an electric pitch motor. The buttons represent remote setpoint controls. The [FAA Powerplant Handbook, chapter 7](https://www.faa.gov/documentlibrary/media/advisory_circular/ac_65-12a.pdf#page=348) describes the flyweights, pilot valve and oil pump behind this type of control. The model approximates those functions rather than reproducing a specific historical installation.
+
+A stopped shaft cannot drive the pump, even with the electric oil primer on. The buttons still change the setting: **SET** shows a pending manual command above the actual angle. As the propeller turns, pump capacity rises with shaft speed and the hydraulic network limits delivery from the engine gallery. Actuator work loads the shaft. With no oil delivery the model holds pitch; it does not simulate spring return or an accumulator. A variable replacement hub on the premix engine uses its own oil reservoir.
+
+Select **PROP GOVERNOR** in the drive schematic or click its housing in X-ray. The inspector shows the drive speed, target, actual angle, pump delivery and signed flow to the pitch ram. The oil overlay shows the gallery feed; the drive overlay shows the flyweights and ram connection. Fixed hubs have no governor.
+
+| V8 governor in X-ray | V12 governor while cranking |
+| :---: | :---: |
+| [![Governor flyweights and oil pipes next to the spinner](docs/screenshots/governor-xray.png)](docs/screenshots/governor-xray.png) | [![Governor connected to the shaft, oil gallery and pitch ram with live delivery and angle](docs/screenshots/governor-desk.png)](docs/screenshots/governor-desk.png) |
+
 Every propeller uses **0°–65° at 75% radius**. The desk sets the design angle in 0.5° steps and shows the corresponding geometric pitch in millimetres. A fixed hub stays at the design angle. With a variable hub, manual control and the governor use the same stops, regardless of the initial twist. At 0° the reference section is flat, but other sections can still have twist, so the propeller can still produce thrust and drag.
 
 | Engine | Initial mode and target | Default governor range (crankshaft) | Red arc / overspeed lamp |
@@ -186,9 +200,11 @@ The [Merlin 61 operating limits](https://airpages.ru/eng/mt/merlin01.shtml) give
 
 The recorder shows pressure **inside** the exhaust. Sound depends on changes in signed mass flow out of the tailpipes. Steady flow produces no exhaust pulses. All engines share the same gain and limiter. The propeller sound uses the fitted diameter and blade count, shaft speed and load. The supercharger’s blade tone follows impeller speed, but fades faster at low RPM. Air rush follows the work done on the charge.
 
-**Listening position.** Use stereo headphones for binaural surround. The listener follows the camera, including its direction and elevation. The two-stroke has one exhaust source. The V8 collectors and V12 banks radiate separately at their outlet centres. Each V12 bank shares one flow signal across six ejectors. The propeller, starter, blower, six pumps, switches and radio are placed independently. The simulation uses a one-metre pressure reference, not calibrated sound pressure levels.
+**Listening position.** Use stereo headphones for binaural surround. Camera changes ease between anchors over 0.65 seconds. Switching again mid-move starts from the displayed view. The listener follows the camera with a short smoothing time (45 ms) for position, direction and elevation, including manual orbits and zooms. The two-stroke has one exhaust source. The V8 collectors and V12 banks radiate separately at their outlet centres. Each V12 bank shares one flow signal across six ejectors. The propeller, starter, blower, six pumps, switches and radio are placed independently. The simulation uses a one-metre pressure reference, not calibrated sound pressure levels.
 
 Each source has a distance-dependent delay, attenuation and treble loss. The mixer interpolates measured ear responses and crossfades direction and travel-time changes. A sparse stereo room impulse and damped late reflections add a little hangar ambience. The ear measurements are from Bill Gardner and Keith Martin, [HRTF Measurements of a KEMAR Dummy-Head Microphone](https://sound.media.mit.edu/resources/KEMAR.html), copyright 1994 MIT Media Laboratory. The [import script](src/audio/import_kemar.py) reproduces the bundled table from the compact archive.
+
+**Engineer dialogue.** The [dialogue controller](src/workshop/dialogue.hpp) triggers a greeting, gusts, stronger or prolonged winds and relief when the wind drops. With the propeller under load, try moving the engineer into the slipstream and then out of it. Four CFD samples at her shoulders and hips measure the local wind. Brief spikes are ignored, and a cooldown keeps a steady wind from repeating the same warning. The [voice synthesizer](src/audio/dialogue_voice.hpp) generates short pitched syllables as letters appear, with pauses for punctuation. The voice comes from the engineer and follows **Master**, not the radio or ambience controls.
 
 **Waterfront.** The canal is a flat surface with moving bands of painted colour. Water, rigging and dock sounds come from the quay; quieter industrial machinery comes from the workbench. The [two CC0 recordings](assets/ambience/README.md) loop independently of the radio. **Audio → Ambience** adjusts both recordings together before the master volume.
 
@@ -203,6 +219,8 @@ The propeller, starter and blower are generated at the output rate. The compress
 The propeller's blade sections respond to local airflow and blade pitch. Their loads drive the slipstream, and the resulting inflow changes propeller thrust and torque. The fine airflow region around the stand has open boundaries; a coarser field follows the wash through the open-ended hangar. Air loads push on the engine and spinner. Radiator cores let air through while imposing a pressure drop, and airflow through the cores affects heat rejection.
 
 Use **SMOKE** to position the smoke rake and **OBSTACLE** to place a wing or another obstruction in the flow. The rake reveals how the propeller accelerates and twists the air and how the obstruction redirects it. At the stand's open faces the rake samples a smooth blend of hall and stand velocities. Only emitted puffs are transported. The renderer joins their positions with cubic splines without adding random turbulence or feeding interpolated points back into the solver. Real bends in the simulated wake remain visible.
+
+The engineer's clothing responds to the local slipstream, not directly to engine RPM. Move her across the edge of the wake to see one sleeve catch the wind before the other. The [character rig](src/character/character_animation.cpp) identifies fabric from the avatar's materials and spring bones. Loose panels billow under air pressure, while shoulder seams and waistbands stay fitted. Mesh tension and collision checks against the animated body keep the cloth together as it moves. **J** controls the optional extra skirt; the avatar's own tagged garments respond without it.
 
 Dust and exhaust also follow the airflow; the exhaust trails thin and fade instead of ending abruptly. The lamp, cables, and individual wall sheets respond to gusts. The airflow is resolved at test-stand scale; the smoke and displayed vortices are qualitative, not wind-tunnel measurements.
 

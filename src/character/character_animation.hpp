@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <functional>
 #include <map>
 #include <string>
@@ -44,11 +45,9 @@ namespace character {
         // Advances the spring bones by dt in the wind; their joints settle at the current pose on the first call.
         void simulateSprings(float dt, const Wind& wind, float airDensity_kg_m3 = 1.225f);
         /*
-            Ruffles the loose fabric of the avatar's clothes that no spring bone carries (shorts, trousers, a
-            loose shirt): every welded garment vertex is a small surface element loaded by the wind at its bone,
-            like a panel, and moves along that load by at most its clearance from the body - a few millimetres
-            where the fabric is tight, up to 2 cm where it hangs loose - fluttering gently downstream. Spring-bone
-            cloth keeps its own swing. This load is not fed back to the airflow.
+            Advance loose fabric in the local slipstream, blending out where VRM springs already carry the
+            garment. The skinned mesh supplies the seam constraints and collision surface at draw time.
+            Only spring panels feed loads back to the airflow, not individual fabric vertices.
         */
         void simulateGarments(float dt, const Wind& wind, float airDensity_kg_m3 = 1.225f);
         // Garment vertices kept off the body, and how many of them the wind can ruffle.
@@ -66,9 +65,7 @@ namespace character {
         // The bone's normalized world rotation: its posed world orientation relative to its rest orientation.
         Quat normalizedWorld(const std::string& humanBone) const;
 
-        // Skins the mesh in the current pose with the expressions and the garments' wind offsets, then pushes the
-        // clothes out of the body: every garment point under (or within clothMargin_m of) the skinned skin mesh
-        // is moved out along the skin's normal, whatever the pose, the wind or the avatar's own fit put it there.
+        // Skin the posed mesh, drape the fabric and resolve contacts against the animated body.
         void skin(std::vector<SkinnedVertex>& out) const;
 
         // Mean air forces on the spring-bone segments (hair, clothes) over the last simulation.
@@ -93,9 +90,8 @@ namespace character {
         const std::vector<ClothPanel>& clothPanels() const { return panels; }
         SpringKind springKind(std::size_t spring) const { return kinds.at(spring); }  // index into model().springs
 
-        // Furthest a cloth segment swings away from where its spring bone would hang: the garment is
-        // anchored along its seams, so the wind ruffles it rather than lifting it.
-        static constexpr float maxClothSwing_rad = 0.45f;
+        // Mechanical travel stop for a free panel, measured from its hanging direction.
+        static constexpr float maxClothSwing_rad = 0.95f;
 
     private:
         struct SpringState {
@@ -123,32 +119,33 @@ namespace character {
         std::vector<SpringState> springs;
         std::vector<SpringKind> kinds;
         std::vector<ClothPanel> panels;
-        // The wind on a garment is sampled once per bone carrying it, at the middle of the fabric it carries.
-        struct GarmentBone {
+        // Share CFD samples locally, without averaging opposite sides of a garment together.
+        struct GarmentPatch {
             int node = -1;
-            Vec3 local;  // centroid of its garment vertices in the bone's frame
+            Vec3 local;  // centroid in the carrying bone's frame
             Vec3 wind;
+            float phase = 0;
         };
         // Coincident garment vertices (split at UV seams) move as one point, so the fabric never tears.
         struct GarmentPoint {
             uint32_t vertex = 0;  // bind position of the point
-            int bone = -1;        // into garmentBones
+            int patch = -1;
             Vec3 normal;          // bind pose
             float area_m2 = 0, amplitude_m = 0;
-            Vec3 offset;          // posed, model space
+            Vec3 offset, velocity;  // relative to the pose, in model space
         };
         struct GarmentVertex {
             uint32_t vertex = 0;
             int point = -1;
         };
-        // Pushes the garment points of a skinned mesh out of its skinned body.
-        void keepClothOutsideBody(std::vector<SkinnedVertex>& out) const;
+        void drapeGarments(std::vector<SkinnedVertex>& out, const std::vector<Vec3>& anchor) const;
 
         std::vector<uint32_t> bodyTriangles;  // the collider: the skin mesh's triangles, 3 vertex indices each
-        std::vector<GarmentBone> garmentBones;
+        std::vector<GarmentPatch> garmentPatches;
         std::vector<GarmentPoint> garmentPoints;
         std::vector<GarmentVertex> garment;
-        float garmentClock = 0;
+        std::vector<std::array<int, 3>> garmentFaces;
+        std::vector<std::pair<int, int>> garmentEdges;
         std::vector<AirForce> forces;
         std::map<std::string, float> expressions;
         Vec3 hipsOffset;

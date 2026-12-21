@@ -25,7 +25,7 @@
 */
 namespace engine_editor {
     enum class PartKind { none, cylinder, pipe, shaft, bearing, vessel, gear, starter, reductionGear, electricDevice, wire,
-                          valve, supercharger };
+                          valve, supercharger, governor };
 
     struct PartRef {
         PartKind kind = PartKind::none;
@@ -35,7 +35,7 @@ namespace engine_editor {
 
     inline constexpr std::array partKinds{PartKind::cylinder, PartKind::pipe, PartKind::shaft, PartKind::bearing,
         PartKind::vessel, PartKind::gear, PartKind::starter, PartKind::reductionGear, PartKind::electricDevice,
-        PartKind::wire, PartKind::valve, PartKind::supercharger};
+        PartKind::wire, PartKind::valve, PartKind::supercharger, PartKind::governor};
 
     template<class T>
     view_settings::XRayGroup groupOf(const EngineLayout<T>& layout, PartRef part) {
@@ -188,6 +188,7 @@ namespace engine_editor {
         case PartKind::wire: return layout.wires.size();
         case PartKind::valve: return layout.valves.size();
         case PartKind::supercharger: return layout.supercharger ? 1 : 0;
+        case PartKind::governor: return layout.governor ? 1 : 0;
         case PartKind::none: return 0;
         }
         return 0;
@@ -269,6 +270,13 @@ namespace engine_editor {
             const auto head = cylinder.headDistance_m();
             result.push_back(detail::capsule(cylinder.point(head, T(0), x),
                 cylinder.point(head + T(2) * d, T(0), x), T(0.45) * d));
+            break;
+        }
+        case PartKind::governor: {
+            const auto& g = *layout.governor;
+            const T r = g.radius_m;
+            result.push_back({true, g.centre_m, {r, r, T(1.5)*r}, T(0)});
+            result.push_back(detail::capsule(g.centre_m, g.drive_m, T(.22)*r));
             break;
         }
         case PartKind::supercharger: {
@@ -437,6 +445,7 @@ namespace engine_editor {
         case PartKind::starter: return "STARTER FLYWHEEL";
         case PartKind::reductionGear: return "REDUCTION GEAR";
         case PartKind::supercharger: return "SUPERCHARGER";
+        case PartKind::governor: return "PROP GOVERNOR";
         case PartKind::valve:
             return numbered(layout.valves[part.index].exhaust ? "EXHAUST VALVE" : "INTAKE VALVE");
         case PartKind::electricDevice: return numbered(name(layout.electricDevices[part.index].role));

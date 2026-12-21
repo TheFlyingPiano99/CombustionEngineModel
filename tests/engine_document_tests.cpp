@@ -182,6 +182,8 @@ void checkGovernor(Document d) {
     const auto manualFile = std::filesystem::current_path() / (prefix + "-manual.xml");
     const auto governedFile = std::filesystem::current_path() / (prefix + "-automatic.xml");
     const auto start = controls::reading(engine);
+    require(engine.getEngineLayout()->governor.has_value() == d.propeller.variablePitch,
+            "Only variable hubs should install a governor");
     if (!d.propeller.variablePitch) {
         controls::apply(engine, {.toggleGovernor = true}, d);
         require(!controls::reading(engine), "A fixed hub must ignore the governor");
@@ -190,6 +192,24 @@ void checkGovernor(Document d) {
         engine.reconfigurePropeller(d.propeller);
         engine.setPropellerGovernorEngineRPM(d.governorRPM);
     }
+    const auto snapshot = engine.getEngineSceneState(d.exhaustPipes, d.tailpipes, true);
+    require(snapshot.layout->governor && snapshot.governor && snapshot.governor->pumpFlow_m3_s == 0,
+            "A stopped hub cannot drive the governor pump");
+    const auto graph = engine_schematic::makeGraph(snapshot);
+    const auto gov = engine_editor::PartRef{engine_editor::PartKind::governor, 0};
+    const auto node = std::ranges::find(graph.nodes, std::optional{gov}, &engine_schematic::Node::part);
+    require(node != graph.nodes.end(), "Missing governor card");
+    const auto control = std::size_t(node - graph.nodes.begin());
+    bool shaft = false, feed = false, ram = false;
+    for (const auto& link : graph.links) {
+        if (link.to == control) {
+            const auto part = graph.nodes[link.from].part;
+            shaft |= part && part->kind == engine_editor::PartKind::shaft;
+            feed |= link.signal == engine_schematic::Signal::governorFeed;
+        }
+        ram |= link.from == control && link.signal == engine_schematic::Signal::pitchRam;
+    }
+    require(shaft && ram && feed == d.oil.has_value(), "Expected drive, oil supply and ram connections");
     const auto initial = *controls::reading(engine);
     require(initial.governorEnabled == (d.pitchMode == PropellerPitchMode::constantSpeed),
             "Wrong initial governor mode");
@@ -285,6 +305,13 @@ int main(int argc, char** argv) try {
             require(std::abs(stock.getPipeComponentState(i).getPressure_kPa()
                            - fresh.getPipeComponentState(i).getPressure_kPa()) < .1f, "Different gas pressure");
 
+        if (d.propeller.variablePitch) {
+            const auto turning = fresh.getEngineSceneState(d.exhaustPipes, d.tailpipes, true);
+            require(turning.governor && turning.governor->pumpFlow_m3_s > 0,
+                    "Cranking a lubricated shaft must supply the governor without electrical power");
+            if (d.pitchMode == PropellerPitchMode::constantSpeed)
+                require(turning.governor->ramFlow_m3_s < 0, "Underspeed must drive the ram toward fine pitch");
+        }
         if (d.model == EngineSceneModel::v8) {
             auto cold = d.assemble(d.design);
             checkPumpDrive(cold);

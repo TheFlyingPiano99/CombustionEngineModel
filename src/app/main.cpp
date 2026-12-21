@@ -893,7 +893,7 @@ int main(int argc, char** argv) {
             const auto listener = engineView->audioListener();
             audio.setListener(listener);
             radio.update(radioOn, !engineView->inMainMenu(), engineView->getRadioFrequency_kHz(), radioSupply,
-                         workshopPower.volume, listener, ambience * ambience);
+                         workshopPower.volume, listener, ambience * ambience, engineView->speechCue());
             engineView->setRadioReception(radioSupply, radio.message());
             if (input.viewSettings) engineView->setSettings(*input.viewSettings);
             data.viewSettings = engineView->getSettings();

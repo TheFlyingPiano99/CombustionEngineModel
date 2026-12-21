@@ -198,6 +198,15 @@ public:
             state.spinner = parameters.spinner;
             state.propellerHubX_m = propeller->getHubPosition_m();
             state.propellerPitchOffset_rad = propeller->getPitchOffset_rad();
+            if (propeller->hasVariablePitch()) {
+                const T ratio = transmission ? transmission->getGearRatio() : T(1);
+                state.governor = typename EngineSceneState<T>::Governor{
+                    propeller->getGovernorSpeed_rad_s() * ratio * T(30) / std::numbers::pi_v<T>,
+                    propeller->getBladeAngle75_rad(), propeller->getDesignBladeAngle75_rad()
+                        + propeller->getCommandedPitchOffset_rad(),
+                    propeller->governorDelivery_m3_s(), propeller->ramFlow_m3_s(),
+                    propeller->getPitchMode() == PropellerPitchMode::constantSpeed};
+            }
         }
         for (std::size_t bank = 0; bank < exhaustPipes.size(); ++bank) {
             const auto& pipe = pipeComponents.at(exhaustPipes[bank]);
@@ -442,6 +451,7 @@ public:
         oilGallery = std::move(gallery);
         radiatorValves = std::move(valves);
         oilNetwork = {std::move(oilTopology)};
+        fitGovernor();
         coolantNetwork = {std::move(coolantTopology)};
         if (lubrication) {
             lubrication->setNetworkSupply(std::nullopt);
@@ -1463,6 +1473,8 @@ public:
     void reconfigurePropeller(const PropellerParameters<T>& parameters) {
         const auto lock = lockState();
         requirePropeller().reconfigure(parameters);
+        fitGovernor();
+        layoutCache.reset();
     }
 
     void setPropellerPitchMode(PropellerPitchMode mode) {
@@ -2039,6 +2051,40 @@ public:
         }
     }
 
+    void fitGovernor() {
+        auto& mount = layoutParts.governor;
+        mount.reset();
+        auto* prop = driveshaft ? driveshaft->getPropeller() : nullptr;
+        if (!prop || !prop->hasVariablePitch()) return;
+        auto& g = mount.emplace();
+        const T x = prop->getHubPosition_m();
+        const T r = g.radius_m = std::clamp(prop->getParameters().diameter_m * T(.021), T(.018), T(.055));
+        g.hub_m = {x, 0, 0};
+        g.drive_m = {x - T(3.2)*r, 0, 0};
+        for (std::size_t i = 0; i < layoutParts.shafts.size(); ++i) {
+            const auto& shaft = layoutParts.shafts[i];
+            if (shaft.role != ShaftRole::propeller && shaft.role != ShaftRole::crankshaft) continue;
+            g.shaft = i;
+            g.drive_m[0] = std::lerp(shaft.from_m[0], shaft.to_m[0], T(.45));
+            if (shaft.role == ShaftRole::propeller) break;
+        }
+        g.centre_m = {g.drive_m[0], -T(2.6)*r, T(2.7)*r};
+        // Tee into the foremost live pressure feed, never a scavenge return.
+        const auto& ports = oilNetwork.topology.enginePorts;
+        for (std::size_t i = 0; i < ports.size(); ++i) {
+            if (!ports[i].feed) continue;
+            const auto& path = layoutParts.pipes[ports[i].pipe].path_m;
+            const auto& point = ports[i].end ? path.back() : path.front();
+            if (!g.oilPort || point[0] > g.oilFeed_m[0]) {
+                g.oilPort = i;
+                g.oilFeed_m = point;
+            }
+        }
+        // A premix engine has no sump; a variable replacement hub carries its own oil.
+        prop->setGovernorSupply(lubrication ? std::optional<T>{T(0)} : std::nullopt);
+        oilNetwork.nextUpdate_s = simulatedTime_s;
+    }
+
     void stepLiquidNetworksUnlocked() {
         const auto solve = [&](HydraulicLayout& network, T flow_m3_s, hydraulic_network::Parameters<T> p) {
             const bool pumping = flow_m3_s > T(0);
@@ -2062,9 +2108,17 @@ public:
             p.density_kg_m3 = lubrication->oilDensity_kg_m3();
             p.pumpPressureRise_Pa = lubrication->reliefPressure_Pa();
             p.oilGalleryConductance_m3 = p.viscosity_Pas / lubrication->galleryResistance_Pa_s_m3();
+            auto* governor = layoutParts.governor ? driveshaft->getPropeller() : nullptr;
+            if (governor) {
+                p.governorPort = layoutParts.governor->oilPort;
+                const T delivery = governor->governorCapacity_m3_s();
+                // Metering restriction sized for the rated flow at 100 kPa inlet head.
+                if (delivery > T(1e-12)) p.governorResistance_Pa_s_m3 = T(100000) / delivery;
+            }
             p.exchangerResistance_Pa_s_m3 = T(1e7) * p.viscosity_Pas / T(0.03);
             if (solve(oilNetwork, lubrication->mechanicalPumpFlow_m3_s() + lubrication->auxiliaryPumpFlow_m3_s(), p)) {
                 const auto& result = oilNetwork.solution;
+                if (governor) governor->setGovernorSupply(result.governorFlow_m3_s);
                 lubrication->setNetworkSupply(typename LubricationSystem<T>::NetworkSupply{
                     result.enginePressure_Pa, result.engineFlow_m3_s, result.exchangerFlow_m3_s});
             }

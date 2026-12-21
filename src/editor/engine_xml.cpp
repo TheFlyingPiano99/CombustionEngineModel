@@ -75,8 +75,8 @@ namespace {
                 }
             } else {
                 boost::pfr::for_each_field_with_name(value, [&](std::string_view key, auto& member) {
-                    // Valve layout is a projection of the fitted cams, not a second source of timings.
-                    if constexpr (std::is_same_v<T, EngineLayout<float>>) if (key == "valves") return;
+                    // Valves and the governor mount are derived from the fitted hardware.
+                    if constexpr (std::is_same_v<T, EngineLayout<float>>) if (key == "valves" || key == "governor") return;
                     field<reading>(node, key.data(), member);
                 });
             }

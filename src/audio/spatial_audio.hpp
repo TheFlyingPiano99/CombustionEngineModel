@@ -10,7 +10,7 @@ namespace spatial {
     using Point = std::array<float, 3>;
     struct Listener {
         Point eye{0, -3, 0}, right{1, 0, 0}, forward{0, 1, 0}, up{0, 0, 1};
-        Point switches{}, radio{}, quay{}, bench{};
+        Point switches{}, radio{}, quay{}, bench{}, engineer{};
         bool operator==(const Listener&) const = default;
     };
 
@@ -34,7 +34,7 @@ namespace spatial {
         std::vector<float> path;
         unsigned rate;
         int write = 0, head = 0, tail = 0, fade = 0;
-        float delay = 0, nextDelay = 0, gain = 0, nextGain = 0, loss = 1, air = 0, bass = 0;
+        float delay = 0, nextDelay = 0, gain = 0, nextGain = 0, loss = 1, nextLoss = 1, air = 0, bass = 0;
         Point last{};
         bool placed = false;
 
@@ -62,11 +62,12 @@ namespace spatial {
             nextDelay = std::min(distance * rate / 343.f, 8190.f);
             // Finite source radius avoids a singularity inside a machine.
             nextGain = 2.4f / std::sqrt(1.44f + distance * distance);
-            loss = 1 - std::exp(-2 * std::numbers::pi_v<float> * 17500 / (rate * (1 + .085f * distance)));
+            nextLoss = 1 - std::exp(-2 * std::numbers::pi_v<float> * 17500 / (rate * (1 + .085f * distance)));
             if (!placed || !tail) {
                 filter = target;
                 delay = nextDelay;
                 gain = nextGain;
+                loss = nextLoss;
                 fade = 0;
             } else {
                 fade = std::max(1, int(rate / 100));
@@ -80,19 +81,19 @@ namespace spatial {
             else --tail;
             // Restore bass below the measurement speaker's low-frequency rolloff.
             bass += (sample - bass) * (700.f / rate);
+            if (fade) loss += (nextLoss - loss) / fade;
             air += (sample + 1.8f * bass - air) * loss;
             path[write] = air;
             float input = read(delay) * gain;
             if (fade) {
                 // Crossfade delay taps on camera cuts; do not pitch-bend a running engine.
                 const float a = 1.f / fade;
-                gain += (nextGain - gain) * a;
                 input = std::lerp(input, read(nextDelay) * nextGain, 1.f - float(fade - 1) / std::max(1u, rate / 100));
                 for (int i = 0; i < taps; ++i) {
                     filter.left[i] += (target.left[i] - filter.left[i]) * a;
                     filter.right[i] += (target.right[i] - filter.right[i]) * a;
                 }
-                if (!--fade) delay = nextDelay;
+                if (!--fade) { delay = nextDelay; gain = nextGain; }
             }
             write = (write + 1) & 8191;
             head = head ? head - 1 : taps - 1;

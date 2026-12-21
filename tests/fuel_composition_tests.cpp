@@ -1,4 +1,5 @@
 #include "gas/fuel_composition.hpp"
+#include "workshop/dialogue.hpp"
 #include "gas/gas_connection.hpp"
 #include "engine/combustion_engine.hpp"
 #include "editor/engine_editor.hpp"
@@ -2020,6 +2021,15 @@ void cfdActuatorDiscDrivesMomentumTheorySlipstream() {
     require(airflow.getMaxDivergence_m_s() < 0.15f * momentum, "Projection must keep the airflow divergence free");
     const auto field = airflow.getField();
     require(field && !field->empty(), "CFD must publish its field");
+    const auto wind = [&](const auto& point) { return field->sampleVelocity(point); };
+    const auto reaction = [&](float side) {
+        const auto girl = test_stand::makeEngineer(EngineSceneModel::v8, 2.1f, std::array{-1.1f, side}, 0.f);
+        workshop::Dialogue dialogue;
+        for (int step = 0; step < 12; ++step) dialogue.wind(.1f, girl.windSpeed_m_s(wind), true);
+        return dialogue.active();
+    };
+    require(!reaction(2.f) && reaction(.35f),
+            "Only the engineer inside the CFD wake should react to the same powered propeller");
     const auto wake = field->sampleVelocity({-0.6f, 0, 0.6f});
     require(wake[0] < -0.4f * momentum, "The slipstream must reach past the engine block");
     const auto ahead = field->sampleVelocity({test_stand::propellerHubX_m + 0.9f, 0, 2.0f});
@@ -2400,7 +2410,7 @@ void characterRestPoseSkinsToTheBindPose() {
 }
 
 // The avatar's own clothes are found from its tags and loaded by the wind panel by panel, within their swing limit.
-void characterOwnClothIsBlownGentlyByTheWind() {
+void characterOwnClothRespondsToWind() {
     const auto* model = engineerAvatar();
     if (!model) {
         return;
@@ -2440,7 +2450,7 @@ void characterOwnClothIsBlownGentlyByTheWind() {
         widest = std::max(widest, std::acos(std::clamp(c, -1.0f, 1.0f)));
     }
     require(windyZ < stillZ - 0.01f, "The wind must blow the shirt hem downstream");
-    require(widest < character::Rig::maxClothSwing_rad + 0.1f, "The hem must ruffle, not lift beyond its swing limit");
+    require(widest < character::Rig::maxClothSwing_rad + 0.1f, "The hem must stay within its swing limit");
     character::Vec3 load;
     for (const auto& force : windy.airForces()) {
         load += force.force_N;
@@ -2483,8 +2493,8 @@ void airflowSampleOnABodyReadsTheAirAroundIt() {
 }
 
 // An avatar's own skirt, tagged the way VRoid exports it (a "Skirt" spring on J_Sec_*_Skirt bones), is told
-// from her tags and swings as BET cloth panels: gently downstream, within the swing limit.
-void avatarOwnSkirtIsBlownGentlyByTheWind() {
+// from her tags and swings as BET cloth panels: downstream, within the swing limit.
+void avatarOwnSkirtRespondsToWind() {
     const std::string json = R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
         "nodes":[{"name":"J_Bip_C_Hips","translation":[0,0.9,0],"children":[1,3]},
                  {"name":"J_Sec_L_Skirt_01","translation":[0.1,-0.05,0],"children":[2]},
@@ -2514,11 +2524,58 @@ void avatarOwnSkirtIsBlownGentlyByTheWind() {
     const float swing = std::acos(std::clamp(character::dot(a, b) / (character::length(a) * character::length(b)), -1.0f, 1.0f));
     require(windy.world(tail).translation.z < still.world(tail).translation.z - 0.01f,
             "The wind must blow her skirt downstream");
-    require(swing < character::Rig::maxClothSwing_rad + 0.05f, "Her skirt must ruffle gently, not lift");
+    require(swing < character::Rig::maxClothSwing_rad + 0.05f, "Skirt spring motion must stay bounded");
+    for (int frame = 0; frame < 90; ++frame) {
+        windy.simulateSprings(1.0f / 60, [](const auto&) { return character::Vec3{0, 0, -35}; });
+    }
+    const auto c = windy.world(tail).translation - windy.world(head).translation;
+    const float strongSwing = std::acos(std::clamp(character::dot(character::normalize(a), character::normalize(c)), -1.0f, 1.0f));
+    require(strongSwing > 0.5f && strongSwing <= character::Rig::maxClothSwing_rad + 1e-4f,
+            "Free spring panels should swing well beyond a ripple in a strong slipstream");
 }
 
-// Her shorts carry no spring bones but still ruffle in the wind, a little, and no pose sinks clothes into her body.
-void characterGarmentsRuffleWithoutClipping() {
+// The endpoint can be beyond the collider search radius on either side of the skin.
+// A gust must not take a loose panel from one side to the other, even at 10 fps.
+void windCannotBlowClothThroughThinSkin() {
+    character::Model model;
+    model.nodes.resize(1);
+    model.joints.push_back({0, {}});
+    model.materials.resize(2);
+    model.materials[0].name = "Body_SKIN";
+    model.materials[1].name = "Sleeve_CLOTH";
+    for (const auto& p : std::array<character::Vec3, 6>{{
+             {-0.3f, -0.3f, 0}, {0.3f, -0.3f, 0}, {0, 0.3f, 0},
+             {-0.03f, -0.03f, 0.035f}, {0.03f, -0.03f, 0.035f}, {0, 0.03f, 0.035f}}}) {
+        character::Vertex v;
+        v.position = p;
+        v.normal = {0, 0, 1};
+        v.weights[0] = 1;
+        model.vertices.push_back(v);
+    }
+    model.indices = {0, 1, 2, 3, 4, 5};
+    model.primitives = {{0, 0, 3}, {1, 3, 3}};
+    character::Rig rig(model);
+    std::vector<character::Rig::SkinnedVertex> mesh;
+    for (float speed : {35.0f, -35.0f, 0.0f}) {
+        for (int step = 0; step < 10; ++step) {
+            rig.simulateGarments(0.1f, [speed](const auto&) { return character::Vec3{0, 0, speed}; });
+            rig.skin(mesh);
+            for (int v = 3; v < 6; ++v) {
+                require(mesh[v].position.z >= rig.clothMargin_m() - 1e-5f, "Cloth must never tunnel through skin");
+            }
+        }
+        if (speed > 0) {
+            require(mesh[3].position.z > 0.075f, "Free fabric must billow away from the body");
+        } else if (speed < 0) {
+            require(mesh[3].position.z < 0.006f, "Reversed wind must press the panel against the skin");
+        } else {
+            require(std::abs(mesh[3].position.z - 0.035f) < 1e-4f, "The panel must settle when the gust ends");
+        }
+    }
+}
+
+// Her shorts have no spring bones but should billow while their waistband remains fitted.
+void characterGarmentsBillowWithoutClipping() {
     const auto* model = engineerAvatar();
     if (!model) {
         return;
@@ -2546,10 +2603,45 @@ void characterGarmentsRuffleWithoutClipping() {
         return most;
     };
     const float shorts = moved("Bottoms");
-    require(shorts > 0.002f && shorts < 0.03f, "The wind must ruffle her shorts gently");
+    require(shorts > 0.03f && shorts < 0.095f, "Loose shorts should billow several centimetres in the gale");
+    require(moved("Tops") > 0.03f, "The shirt must respond even outside its spring-bone panels");
     require(moved("Shoes") < 1e-5f, "Her shoes must not flutter");
     require(windy.clothPenetration_m(blown) < 1e-4f, "Blown clothes must stay out of her body");
     require(still.clothPenetration_m(rest) < 1e-4f, "Her clothes must lie outside her skin at rest");
+
+    for (int frame = 0; frame < 60; ++frame) {
+        windy.simulateGarments(1.0f / 60, [](const auto&) { return character::Vec3{0, 0, -4}; });
+    }
+    windy.skin(blown);
+    require(moved("Bottoms") < 0.4f * shorts, "Light air must not blow clothes as far as the gale");
+
+    // Just one sleeve is inside the wake. A single whole-body wind reading would miss it.
+    for (int frame = 0; frame < 60; ++frame) {
+        windy.simulateGarments(1.0f / 60, [](const character::Vec3& at) {
+            return character::Vec3{0, 0, at.x > 0.16f ? -24.0f : 0.0f};
+        });
+    }
+    windy.skin(blown);
+    float exposed = 0, sheltered = 0;
+    for (std::size_t i = 0; i < rest.size(); ++i) {
+        const float x = rest[i].position.x;
+        if (std::abs(x) > 0.2f) {
+            auto& shift = x > 0 ? exposed : sheltered;
+            shift = std::max(shift, rest[i].position.z - blown[i].position.z);
+        }
+    }
+    require(exposed > 0.025f && sheltered < 0.001f, "Only fabric in the local slipstream should billow");
+
+    character::EngineerAnimator animator(windy);
+    for (auto flow : {character::Vec3{0, 0, -30}, character::Vec3{32, 0, 3}, character::Vec3{0, 1.5f, 23}}) {
+        for (int frame = 0; frame < 60; ++frame) {
+            animator.update(1.0f / 60, [flow](const auto&) { return flow; });
+            if (frame % 10 == 9) {
+                windy.skin(blown);
+                require(windy.clothPenetration_m(blown) < 1e-4f, "Changing gusts must not push fabric through the moving body");
+            }
+        }
+    }
 
     // A leg crossed over the other and arms pressed to her sides would sink the skinned fabric into her.
     character::Rig posed(*model);
@@ -4743,8 +4835,9 @@ int main() {    const std::array tests = {
         oilAndCoolantCarryTheFrictionHeat,
         cfdActuatorDiscDrivesMomentumTheorySlipstream, cfdOpenBoundariesDrawInStillAir, cfdWingSwitchesInAndOutOfTheSlipstream, cfdObstacleGroupMovesTheFlowObstacle, bladeElementPropellerCouplesWithCFD, propellerThrustPullsTheEngineBlockForward, cfdThreadFollowsTheEngineTime,
         engineerSkirtAndHairBlowInTheSlipstream, characterRestPoseSkinsToTheBindPose,
-        avatarOwnSkirtIsBlownGentlyByTheWind, airflowSampleOnABodyReadsTheAirAroundIt,
-        characterIdlesOnTheGroundAndBracesInTheWind, characterOwnClothIsBlownGentlyByTheWind, characterGarmentsRuffleWithoutClipping,
+        avatarOwnSkirtRespondsToWind, airflowSampleOnABodyReadsTheAirAroundIt,
+        characterIdlesOnTheGroundAndBracesInTheWind, characterOwnClothRespondsToWind, characterGarmentsBillowWithoutClipping,
+        windCannotBlowClothThroughThinSkin,
         vrm0AvatarLoadsIntoTheVrm1Frame, engineLayoutMatchesTheCrankPhysics, engineShellEnclosesTheMovingParts, fluidCircuitsArePlumbedSoundly, blockMassFollowsTheLayout, shellGrowsRoundTheInterior, engineEditorPicksAndAdjustsParts,
         cfdEngineBodyAndRadiatorsComeFromTheLayout, valveTrainAndTimingGearsFollowTheCrank,
         engineEditorPlacesTheDriveTrain, hangarLampSwingsInTheDraughtAndSettles,

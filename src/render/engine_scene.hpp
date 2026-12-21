@@ -108,6 +108,7 @@ public:
     // The engineer on the deck or hangar floor, drawn and put into the airflow; on unless switched off.
     void setEngineerEnabled(bool enabled);
     bool getEngineerEnabled() const { return engineerEnabled; }
+    float getEngineerWind_m_s() const { return engineerWind_m_s; }
     // Carries her (with her cloth and hair) to feet_m (x, y), kept inside getEngineerArea(), facing heading_rad.
     // A new engine's stand puts her back on her default spot.
     void placeEngineer(std::array<float, 2> feet_m, float heading_rad);
@@ -277,6 +278,7 @@ private:
     float smokeDiffusion = 0;
     float smokeNozzleSpacing = 1;
     bool engineerEnabled = true;
+    float engineerWind_m_s = 0;
     std::optional<std::array<float, 2>> engineerFeet_m;   // her default spot unless placed
     std::optional<float> engineerHeading_rad;
     // The airflow is told where the engineer and the flow obstacle are whenever they change, and when it is
@@ -309,6 +311,7 @@ private:
     hangar::Lamp lamp;
     std::vector<Cable> cables;
     double groundPowerDashDistance_m = 0;
+    std::array<double, 2> governorDash_m{};
     double lampDashDistance_m = 0, radioDashDistance_m = 0;
     std::vector<hangar::Vec3> lampFeed, radioFeed;  // load to cart, metres
     std::vector<Vector3> mainsFeed, windingFeed, bridgeFeed, regulatorFeed;

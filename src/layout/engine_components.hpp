@@ -9,7 +9,7 @@ namespace engine_components {
         none, pump, generator, motor, valve, butterfly, switchContact, battery, reservoir, exchanger,
         cylinder, intake, exhaust, passage, oilPipe, coolantPipe, fuelLine,
         crankshaft, camshaft, propeller, shaft, bearing, gear, reductionGear, flywheel, supercharger,
-        carburettor, bus, instruments, resistor, wire, junction, gallery, gasVolume
+        carburettor, bus, instruments, resistor, wire, junction, gallery, gasVolume, governor
     };
 
     struct Pump {

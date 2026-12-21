@@ -1681,7 +1681,9 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
             drawText("RPM", x, y + 7, 10, dimCream, Align::center);
             drawText(format("%.0f", pitch.governorRPM), x, y + 21, 12,
                      governorOn ? cream : plateHighlight, Align::center);
-            drawText("PITCH", x + 141, y + 7, 10, dimCream, Align::center);
+            const bool pending = !governorOn && std::abs(pitch.commanded_deg - pitch.bladeAngle_deg) > .05f;
+            drawText(pending ? format("SET %.1f", pitch.commanded_deg) : "PITCH",
+                     x + 141, y + 7, 10, pending ? brassLight : dimCream, Align::center);
             drawText(format("%.1f DEG", pitch.bladeAngle_deg), x + 141, y + 21, 10, cream, Align::center);
         }
     }
@@ -1947,6 +1949,15 @@ namespace {
             line(x, y, x - 3 * direction, y + 3);
         };
         switch (symbol) {
+        case governor:
+            line(0, -8, 0, 8);
+            for (float sign : {-1.f, 1.f}) {
+                line(0, -6, sign*6, 0);
+                line(sign*6, 0, 0, 5);
+                dot(sign*6, 0);
+            }
+            box(-3, 4, 6, 3);
+            break;
         case pump:
             circle();
             DrawTriangleLines(at(-3, -4), at(4, 0), at(-3, 4), color);
@@ -2418,7 +2429,8 @@ void GUI::drawSchematic(const EngineDashboardData& data, float top) {
         const auto& link = schematicGraph.links[i];
         const double distance = displacement(scene, link, dt);
         const bool integrated = link.signal == Signal::liquidFirst || link.signal == Signal::liquidLast
-                             || link.signal == Signal::wire;
+                             || link.signal == Signal::wire || link.signal == Signal::governorFeed
+                             || link.signal == Signal::pitchRam;
         schematicPhase[i] = std::fmod((integrated ? schematicPhase[i] : 0) + distance, 1.0);
     }
     for (std::size_t g = 0; g < view_settings::xrayGroupNames.size(); ++g) {

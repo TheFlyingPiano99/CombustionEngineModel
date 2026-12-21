@@ -48,6 +48,8 @@ struct Parameters {
     T exchangerResistance_Pa_s_m3 = T(1e6);  // nominal core loss; coolant cores scale inversely with face area
     std::optional<T> exchangerResistanceMultiplier = T(1);  // nullopt physically closes all core passages
     T jacketResistancePerMetre_Pa_s_m4 = T(1e6);
+    std::optional<std::size_t> governorPort;   // pilot supply tapped at a gallery feed
+    T governorResistance_Pa_s_m3 = 0;
     std::optional<T> coolantBypassResistancePerMetre_Pa_s_m4; // nullopt closes the routed bypass
 };
 
@@ -119,6 +121,7 @@ struct Solution {
     std::vector<EnginePort> enginePorts;
     std::vector<T> nodePressures_Pa;         // relative to the reference of each connected component
     std::vector<std::size_t> components;
+    T governorFlow_m3_s{};
     T pumpFlow_m3_s{};
     T engineFlow_m3_s{};
     T enginePressure_Pa{};                  // mean pressure above the oil case at its feeds
@@ -540,7 +543,15 @@ Solution<T> solve(const Topology<T>& topology, const Parameters<T>& p) {
             }
         }
     }
+    // Separate return to the case, in parallel with (not through) the bearing
+    // clearance. The tap loads the supply pipes but does not lubricate bearings.
+    std::optional<std::size_t> governor;
+    if (oil && p.governorPort && p.governorResistance_Pa_s_m3 > 0) {
+        const auto& port = topology.enginePorts.at(*p.governorPort);
+        governor = add(port.node, port.drain, p.governorResistance_Pa_s_m3);
+    }
     auto solved = solveCircuitNetwork<T>(topology.nodeCount, branches, topology.reference);
+    if (governor) result.governorFlow_m3_s = solved.flows[*governor];
     const auto pressure = [&](std::size_t index) { return solved.potentials[node(index)]; };
     for (std::size_t i = 0; i < topology.segments.size(); ++i) {
         const auto& seg = topology.segments[i];

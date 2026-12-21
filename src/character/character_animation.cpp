@@ -127,6 +127,48 @@ namespace character {
             SkinCollider(const SkinCollider&) = delete;
             bool empty() const { return binned.empty(); }
 
+            // Stop a long step at the first inward crossing. An endpoint query alone would miss a
+            // hem blown deeper than the contact grid's reach, or all the way through a thin limb.
+            Vec3 sweep(const Vec3& startPoint, const Vec3& endPoint, float margin) const {
+                const Vec3 delta = endPoint - startPoint;
+                const float distance2 = dot(delta, delta);
+                if (distance2 < 0.25f * reach * reach || empty()) {
+                    return endPoint;
+                }
+                const auto aCell = coordinates(startPoint), bCell = coordinates(endPoint);
+                float stop = 1;
+                for (int z = std::min(aCell[2], bCell[2]); z <= std::max(aCell[2], bCell[2]); ++z) {
+                    for (int y = std::min(aCell[1], bCell[1]); y <= std::max(aCell[1], bCell[1]); ++y) {
+                        for (int x = std::min(aCell[0], bCell[0]); x <= std::max(aCell[0], bCell[0]); ++x) {
+                            const uint32_t k = bucket(x, y, z);
+                            for (uint32_t e = start[k]; e < start[k + 1]; ++e) {
+                                const uint32_t t = binned[e];
+                                const auto& bound = bounds[t / 3];
+                                const Vec3 d = bound.centre - startPoint;
+                                const Vec3 separation = d - delta * std::clamp(dot(d, delta) / distance2, 0.0f, stop);
+                                if (dot(separation, separation) > bound.radius * bound.radius) {
+                                    continue;
+                                }
+                                const Vec3& a = mesh[triangles[t]].position;
+                                const Vec3 ab = mesh[triangles[t + 1]].position - a;
+                                const Vec3 ac = mesh[triangles[t + 2]].position - a;
+                                const Vec3 h = cross(delta, ac);
+                                const float det = dot(ab, h);
+                                if (det <= 1e-12f) {
+                                    continue;
+                                }
+                                const Vec3 from = startPoint - a, q = cross(from, ab);
+                                const float u = dot(from, h), v = dot(delta, q), time = dot(ac, q);
+                                if (u >= 0 && v >= 0 && u + v <= det && time >= 0 && time < stop * det) {
+                                    stop = std::max(0.0f, (time - margin * length(cross(ab, ac))) / det);
+                                }
+                            }
+                        }
+                    }
+                }
+                return startPoint + delta * stop;
+            }
+
             // The nearest skin within the reach; an infinite distance where there is none.
             Contact nearest(const Vec3& p) const {
                 Contact best;
@@ -217,24 +259,19 @@ namespace character {
             std::vector<Bound>& bounds;  // per triangle
         };
 
-        // How far from the skin a garment point's rest clearance is measured, and how deep under it a posed one
-        // is still found and pushed out.
+        // Local search radii for measuring slack and resolving contacts. Longer motion is swept.
         constexpr float clearanceReach_m = 0.03f;
         constexpr float colliderReach_m = 0.015f;
 
         // Garment panels' flat-plate and bluff-body coefficients.
         constexpr float clothFriction = 0.02f;
         constexpr float clothBluffDrag = 1.2f;  // of a closed sleeve or tube, on its projected area/pi
-        /*
-            The rest of the garment holds each panel by its seams: the swing settles where the air load balances
-            this stiffness per square metre of panel and radian of swing (a 10 m/s face-on wind swings a panel
-            by about 0.4 rad), and the fabric is so light that it follows within the response time.
-        */
-        constexpr float clothSeamStiffness_N_m2_rad = 180;
+        // Effective seam stiffness per unit area. Loads soften into the travel stop instead of
+        // pinning a panel at one angle throughout the upper half of the throttle range.
+        constexpr float clothSeamStiffness_N_m2_rad = 105;
         constexpr float clothResponse_s = 0.06f;
-        // Loose garment fabric: the pressure that pushes it most of its clearance, and its flutter's wavelength.
-        constexpr float garmentPressure_Pa = 200;
-        constexpr float garmentWavelength_m = 0.18f;
+        constexpr float garmentPressure_Pa = 105;
+        constexpr float garmentWavelength_m = 0.32f;
 
         std::string lowered(std::string text) {
             std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return char(std::tolower(c)); });
@@ -448,7 +485,8 @@ namespace character {
         const std::size_t vertexCount = model.vertices.size();
         enum : char { none, cloth, skin };
         std::vector<char> role(vertexCount, none);
-        std::vector<float> area(vertexCount, 0);
+        std::vector<float> area(vertexCount, 0), attachment(vertexCount, 1);
+        std::vector<std::array<uint32_t, 3>> faces;
         std::vector<Vec3> normalSum(vertexCount);
         for (const auto& primitive : model.primitives) {
             const std::string material = primitive.material >= 0 && std::size_t(primitive.material) < model.materials.size()
@@ -458,6 +496,16 @@ namespace character {
             if (!isCloth && !isSkin) {
                 continue;
             }
+            // Waistbands and shoulder seams stay fitted even on avatars with the skin underneath
+            // the clothes removed. Do not fasten the outer ends of horizontal T-pose sleeves.
+            const bool bottoms = mentions(material, {"bottoms", "skirt"});
+            const bool top = mentions(material, {"tops", "shirt", "jacket", "dress", "coat"});
+            float highest = -std::numeric_limits<float>::max();
+            if (isCloth && (bottoms || top)) {
+                for (uint32_t k = primitive.firstIndex; k < primitive.firstIndex + primitive.indexCount; ++k) {
+                    highest = std::max(highest, model.vertices[model.indices[k]].position.y);
+                }
+            }
             for (uint32_t k = primitive.firstIndex; k + 3 <= primitive.firstIndex + primitive.indexCount; k += 3) {
                 const uint32_t corner[3] = {model.indices[k], model.indices[k + 1], model.indices[k + 2]};
                 const Vec3 c = cross(model.vertices[corner[1]].position - model.vertices[corner[0]].position,
@@ -466,6 +514,12 @@ namespace character {
                 for (const uint32_t v : corner) {
                     if (isCloth) {
                         role[v] = cloth;
+                        const Vec3 at = model.vertices[v].position;
+                        if (bottoms || top) {
+                            const float drop = (highest - at.y) / scale;
+                            const float sleeve = top ? smoothstep(0.13f, 0.29f, std::abs(at.x) / scale) : 0;
+                            attachment[v] = std::min(attachment[v], std::max(sleeve, smoothstep(0.025f, 0.16f, drop)));
+                        }
                         if (a > 0) {
                             area[v] += a / 3;
                             normalSum[v] += c * (1.0f / 6);
@@ -473,6 +527,9 @@ namespace character {
                     } else if (role[v] == none) {
                         role[v] = skin;
                     }
+                }
+                if (isCloth && a > 0) {
+                    faces.push_back({corner[0], corner[1], corner[2]});
                 }
                 if (isSkin) {
                     bodyTriangles.insert(bodyTriangles.end(), corner, corner + 3);
@@ -502,7 +559,8 @@ namespace character {
 
         // Garment vertices, welded into points, each with its clearance over the skin at rest.
         std::map<std::tuple<long, long, long>, int> weld;
-        std::map<int, int> boneSlot;
+        std::map<std::tuple<int, int, int, int>, int> patchSlot;
+        std::vector<int> welded(vertexCount, -1);
         std::vector<Vec3> centroid;
         std::vector<float> spread;
         for (std::size_t i = 0; i < vertexCount; ++i) {
@@ -526,15 +584,17 @@ namespace character {
                     garment.push_back(g);
                     continue;
                 }
-                const auto [slot, added] = boneSlot.try_emplace(node, int(garmentBones.size()));
+                const Vec3 cell = v.position * (1 / (0.09f * scale));
+                const auto patch = std::make_tuple(node, int(std::floor(cell.x)), int(std::floor(cell.y)), int(std::floor(cell.z)));
+                const auto [slot, added] = patchSlot.try_emplace(patch, int(garmentPatches.size()));
                 if (added) {
-                    garmentBones.push_back({node, {}, {}});
+                    garmentPatches.push_back({node, {}, {}});
                     centroid.emplace_back();
                     spread.push_back(0);
                 }
                 GarmentPoint point;
                 point.vertex = uint32_t(i);
-                point.bone = slot->second;
+                point.patch = slot->second;
                 // Spring-bone cloth already swings in the wind.
                 float carried = 0;
                 for (int k = 0; k < 4; ++k) {
@@ -543,24 +603,39 @@ namespace character {
                         carried += n >= 0 && springNode[n] ? v.weights[k] : 0;
                     }
                 }
-                point.amplitude_m = std::clamp(0.004f * scale + std::max(clearance, 0.0f), 0.0f, 0.02f * scale)
+                // Rest clearance estimates slack, not how far fabric may travel *away* from the body.
+                const float slack = smoothstep(0.002f, clearanceReach_m, clearance / scale);
+                point.amplitude_m = (0.006f + 0.079f * slack) * scale * attachment[i]
                                     * std::clamp(1 - carried, 0.0f, 1.0f);
-                centroid[point.bone] += v.position;
-                spread[point.bone] += 1;
+                centroid[point.patch] += v.position;
+                spread[point.patch] += 1;
                 g.point = int(garmentPoints.size());
                 weld.emplace(key, g.point);
                 garmentPoints.push_back(point);
             }
+            welded[i] = g.point;
             garmentPoints[g.point].area_m2 += area[i];
             garmentPoints[g.point].normal += normalSum[i];
             garment.push_back(g);
         }
+        for (const auto& face : faces) {
+            const int a = welded[face[0]], b = welded[face[1]], c = welded[face[2]];
+            if (a < 0 || b < 0 || c < 0 || a == b || b == c || c == a) {
+                continue;
+            }
+            garmentFaces.push_back({a, b, c});
+            garmentEdges.push_back(std::minmax(a, b));
+            garmentEdges.push_back(std::minmax(b, c));
+            garmentEdges.push_back(std::minmax(c, a));
+        }
+        std::sort(garmentEdges.begin(), garmentEdges.end());
+        garmentEdges.erase(std::unique(garmentEdges.begin(), garmentEdges.end()), garmentEdges.end());
         for (auto& point : garmentPoints) {
             point.normal = normalize(point.normal, model.vertices[point.vertex].normal);
             point.area_m2 = std::max(point.area_m2, 1e-6f);
         }
-        for (std::size_t b = 0; b < garmentBones.size(); ++b) {
-            garmentBones[b].local = restWorlds[garmentBones[b].node].inverse() * (centroid[b] * (1 / spread[b]));
+        for (std::size_t b = 0; b < garmentPatches.size(); ++b) {
+            garmentPatches[b].local = restWorlds[garmentPatches[b].node].inverse() * (centroid[b] * (1 / spread[b]));
         }
     }
 
@@ -679,8 +754,8 @@ namespace character {
                                                  windAt[i] - velocity * 0.5f, airDensity);
                     forces[i].force_N += load * (1 / float(steps));
                     const Vec3 across = load - hang * dot(load, hang);
-                    const float swing = std::min(length(across) / (clothSeamStiffness_N_m2_rad * panel.area_m2),
-                                                 maxClothSwing_rad);
+                    const float pressure = length(across) / panel.area_m2;
+                    const float swing = maxClothSwing_rad * std::tanh(pressure / (clothSeamStiffness_N_m2_rad * maxClothSwing_rad));
                     const Vec3 side = normalize(across, along);
                     const Vec3 settled = head + (hang * std::cos(swing) + side * std::sin(swing)) * s.length;
                     windPush = (settled - s.current) * (1 - std::exp(-h / clothResponse_s));
@@ -764,6 +839,30 @@ namespace character {
         for (std::size_t j = 0; j < model.joints.size(); ++j) {
             matrices[j] = Mat4::from(worlds[model.joints[j].node]) * model.joints[j].inverseBind;
         }
+        // The same animated pose without the secondary spring rotations is the start of the
+        // cloth sweep. Preserve morphs and joint blending, including at a VRM spring's root.
+        std::vector<Vec3> anchor(garmentPoints.size());
+        if (!garmentPoints.empty()) {
+            std::vector<Transform> hanging(worlds.size());
+            for (const int node : order) {
+                const int parent = model.nodes[node].parent;
+                const auto& local = springNode[node] ? model.nodes[node].rest : locals[node];
+                hanging[node] = parent >= 0 ? hanging[parent] * local : local;
+            }
+            std::vector<Mat4> attached(model.joints.size());
+            for (std::size_t j = 0; j < model.joints.size(); ++j) {
+                attached[j] = Mat4::from(hanging[model.joints[j].node]) * model.joints[j].inverseBind;
+            }
+            for (std::size_t i = 0; i < garmentPoints.size(); ++i) {
+                const uint32_t id = garmentPoints[i].vertex;
+                const auto& v = model.vertices[id];
+                for (int k = 0; k < 4; ++k) {
+                    if (v.weights[k] > 0) {
+                        anchor[i] += attached[v.joints[k]].point(out[id].position) * v.weights[k];
+                    }
+                }
+            }
+        }
         for (std::size_t i = 0; i < model.vertices.size(); ++i) {
             const auto& v = model.vertices[i];
             Vec3 p{}, n{};
@@ -777,52 +876,119 @@ namespace character {
             }
             out[i] = {p, normalize(n)};
         }
-        for (const auto& g : garment) {
-            if (g.point >= 0) {
-                out[g.vertex].position += garmentPoints[g.point].offset;
-            }
-        }
-        keepClothOutsideBody(out);
+        drapeGarments(out, anchor);
     }
 
-    void Rig::keepClothOutsideBody(std::vector<SkinnedVertex>& out) const {
-        if (garment.empty() || bodyTriangles.empty()) {
+    void Rig::drapeGarments(std::vector<SkinnedVertex>& out, const std::vector<Vec3>& anchor) const {
+        if (garmentPoints.empty()) {
             return;
         }
-        Vec3 low{std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max()};
-        Vec3 high = -low;
-        for (const auto& point : garmentPoints) {
-            const Vec3& p = out[point.vertex].position;
-            low = {std::min(low.x, p.x), std::min(low.y, p.y), std::min(low.z, p.z)};
-            high = {std::max(high.x, p.x), std::max(high.y, p.y), std::max(high.z, p.z)};
+        Vec3 low = anchor.front(), high = low;
+        std::vector<Vec3> position(anchor.size());
+        std::vector<float> mobility(anchor.size());
+        for (std::size_t i = 0; i < anchor.size(); ++i) {
+            const auto& point = garmentPoints[i];
+            const Vec3 sprung = out[point.vertex].position;
+            position[i] = sprung + point.offset;
+            mobility[i] = point.amplitude_m + length(sprung - anchor[i]);
+            const Vec3 p = position[i];
+            low = {std::min({low.x, p.x, anchor[i].x}), std::min({low.y, p.y, anchor[i].y}), std::min({low.z, p.z, anchor[i].z})};
+            high = {std::max({high.x, p.x, anchor[i].x}), std::max({high.y, p.y, anchor[i].y}), std::max({high.z, p.z, anchor[i].z})};
         }
+
+        // Limit stretching and folding between welded neighbours, rather than letting each
+        // vertex fly independently. A fitted seam yields less than the free end of a sleeve.
+        const auto relax = [&] {
+            for (const auto& [a, b] : garmentEdges) {
+                const Vec3 edge = position[b] - position[a];
+                const float dist = length(edge), rest = length(anchor[b] - anchor[a]);
+                const float weight = mobility[a] + mobility[b];
+                if (dist < 1e-7f || weight < 1e-7f) {
+                    continue;
+                }
+                const float error = dist - std::clamp(dist, 0.78f * rest, 1.06f * rest);
+                const Vec3 correction = edge * (error / (dist * weight));
+                position[a] += correction * mobility[a];
+                position[b] -= correction * mobility[b];
+            }
+        };
+        relax();
+        relax();
         const SkinCollider body(bodyTriangles, out, colliderReach_m * scale, low, high);
-                if (body.empty()) {
-            return;
-        }
-        // Each welded point moves as one, so a seam never opens; a second pass settles points a first push
-        // left under a neighbouring part of the body (between the thighs, under the arms).
         const float margin = clothMargin_m();
-        std::vector<Vec3> push(garmentPoints.size());
-        std::vector<uint32_t> check(garmentPoints.size());
-        for (uint32_t p = 0; p < check.size(); ++p) {
-            check[p] = p;
+        for (std::size_t i = 0; i < position.size(); ++i) {
+            const Vec3 stopped = body.sweep(anchor[i], position[i], margin);
+            if (length(stopped - position[i]) > 1e-6f) {
+                mobility[i] *= 0.1f;  // let the fabric slide, but put most tension on free neighbours
+                position[i] = stopped;
+            }
         }
-        for (int pass = 0; pass < 2 && !check.empty(); ++pass) {
-            std::vector<uint32_t> moved;
-            for (const uint32_t p : check) {
-                const Vec3 at = out[garmentPoints[p].vertex].position + push[p];
-                const auto contact = body.nearest(at);
+        const auto swept = position;
+        relax();
+        relax();
+        if (!body.empty()) {
+            // Moving the endpoints apart is not enough where a coarse edge cuts across a curved
+            // limb. Check the middle of long spans before the final point contacts.
+            for (const auto& [a, b] : garmentEdges) {
+                const Vec3 edge = position[b] - position[a];
+                const float span = 0.035f * scale;
+                if (dot(edge, edge) < span * span) {
+                    continue;
+                }
+                const auto contact = body.nearest((position[a] + position[b]) * 0.5f);
                 if (std::isfinite(contact.distance) && contact.height < margin) {
-                    push[p] += contact.normal * (margin - contact.height);
-                    moved.push_back(p);
+                    const Vec3 lift = contact.normal * (margin - contact.height);
+                    position[a] += lift;
+                    position[b] += lift;
                 }
             }
-            check = std::move(moved);
+            // Spread the lift into the surrounding fabric rather than making a sharp ridge.
+            relax();
+            relax();
+            for (std::size_t i = 0; i < position.size(); ++i) {
+                Vec3& p = position[i];
+                p = body.sweep(swept[i], p, margin);
+                // In a narrow pinch (arm against torso), the full margin may not fit. Retain the
+                // best clearance instead of alternating between two surfaces on successive passes.
+                Vec3 best = p;
+                float clearance = -std::numeric_limits<float>::infinity();
+                for (int pass = 0; pass < 10; ++pass) {
+                    const auto contact = body.nearest(p);
+                    if (!std::isfinite(contact.distance) || contact.height >= margin - 1e-6f) {
+                        best = p;
+                        break;
+                    }
+                    if (contact.height > clearance) {
+                        clearance = contact.height;
+                        best = p;
+                    }
+                    const float gap = pass < 4 ? margin : margin * 0.25f;
+                    if (contact.height >= gap) {
+                        break;
+                    }
+                    p += contact.normal * (gap - contact.height);
+                }
+                p = best;
+            }
+        }
+
+        // Carry the artist's split normals with the new folds, without smoothing over UV seams.
+        std::vector<Vec3> before(position.size()), after(position.size());
+        for (const auto& face : garmentFaces) {
+            const auto [a, b, c] = face;
+            const Vec3 from = out[garmentPoints[a].vertex].position;
+            const Vec3 original = cross(out[garmentPoints[b].vertex].position - from, out[garmentPoints[c].vertex].position - from);
+            const Vec3 deformed = cross(position[b] - position[a], position[c] - position[a]);
+            for (const int i : face) {
+                before[i] += original;
+                after[i] += deformed;
+            }
         }
         for (const auto& g : garment) {
             if (g.point >= 0) {
-                out[g.vertex].position += push[std::size_t(g.point)];
+                auto& v = out[g.vertex];
+                v.position = position[g.point];
+                v.normal = fromTo(before[g.point], after[g.point]) * v.normal;
             }
         }
     }
@@ -832,30 +998,39 @@ namespace character {
         if (dt <= 0 || garmentPoints.empty()) {
             return;
         }
-        garmentClock += dt;
-        for (auto& bone : garmentBones) {
-            bone.wind = wind ? wind(worlds[bone.node] * bone.local) : Vec3{};
+        for (auto& patch : garmentPatches) {
+            patch.wind = wind ? wind(worlds[patch.node] * patch.local) : Vec3{};
+            const float frequency = std::min(1.2f + 0.18f * length(patch.wind), 6.0f);
+            patch.phase = std::fmod(patch.phase + tau * frequency * dt, tau);
         }
-        const float follow = 1 - std::exp(-dt / clothResponse_s);
+        // Damped elastic response, with substeps to keep a long render frame from injecting energy.
+        const int steps = std::max(1, int(std::ceil(dt * 120 - 1e-4f)));
+        const float h = dt / steps;
+        constexpr float omega = 27.0f;
         for (auto& point : garmentPoints) {
-            const GarmentBone& bone = garmentBones[point.bone];
-            const float speed = length(bone.wind);
-            Vec3 target;
-            if (point.amplitude_m > 0 && speed > 0.05f) {
-                const Quat turn = worlds[bone.node].rotation * restWorlds[bone.node].rotation.conjugate();
-                const Vec3 load = panelForce(point.area_m2, 1, turn * point.normal, bone.wind, airDensity);
-                const float size = length(load);
-                if (size > 0) {
-                    // A gentle travelling flutter downstream, quicker in a stronger wind.
-                    const float flutter_Hz = std::min(1.5f + 0.25f * speed, 6.0f);
-                    const Vec3 at = worlds[bone.node] * (restWorlds[bone.node].inverse() * avatar->vertices[point.vertex].position);
-                    const float phase = tau * (dot(at, bone.wind) / (speed * garmentWavelength_m) - flutter_Hz * garmentClock);
-                    const float ripple = 0.7f + 0.3f * std::sin(phase);
-                    const float pushed = std::tanh(size / point.area_m2 / garmentPressure_Pa);
-                    target = load * (point.amplitude_m * pushed * ripple / size);
-                }
+            if (point.amplitude_m <= 0) {
+                continue;
             }
-            point.offset += (target - point.offset) * follow;
+            const auto& patch = garmentPatches[point.patch];
+            const Quat turn = worlds[patch.node].rotation * restWorlds[patch.node].rotation.conjugate();
+            const Vec3 normal = turn * point.normal;
+            const Vec3 relative = patch.wind - point.velocity;
+            const Vec3 load = panelForce(point.area_m2, 0.55f, normal, relative, airDensity);
+            const float size = length(load);
+            Vec3 target;
+            if (size > 0 && dot(patch.wind, patch.wind) > 0.0025f) {
+                const Vec3 along = normalize(patch.wind);
+                const Vec3 at = worlds[patch.node] * (restWorlds[patch.node].inverse() * avatar->vertices[point.vertex].position);
+                const float phase = tau * dot(at, along) / (garmentWavelength_m * scale) - patch.phase;
+                const float pushed = std::tanh(size / (point.area_m2 * garmentPressure_Pa));
+                // Flow carries the whole panel downstream; its normal load billows it out.
+                const Vec3 direction = normalize(along + load * (1 / size), along);
+                target = direction * (point.amplitude_m * pushed * (0.82f + 0.18f * std::sin(phase)));
+            }
+            for (int step = 0; step < steps; ++step) {
+                point.velocity += ((target - point.offset) * (omega * omega) - point.velocity * (1.3f * omega)) * h;
+                point.offset += point.velocity * h;
+            }
         }
     }
 

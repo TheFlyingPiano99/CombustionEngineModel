@@ -8,7 +8,7 @@ namespace engine_schematic {
     using engine_editor::PartRef;
     using Scene = EngineSceneState<float>;
 
-    enum class Signal { none, gas, liquidFirst, liquidLast, wire, fuelMechanical, fuelBoost, fuelDelivery };
+    enum class Signal { none, gas, liquidFirst, liquidLast, wire, fuelMechanical, fuelBoost, fuelDelivery, governorFeed, pitchRam };
     struct Node {
         std::optional<PartRef> part;
         Group group;
@@ -198,6 +198,7 @@ namespace engine_schematic {
         case PartKind::wire: return wire;
         case PartKind::valve: return ValveLayout<float>::hardware.pictogram();
         case PartKind::supercharger: return supercharger;
+        case PartKind::governor: return governor;
         case PartKind::none: return none;
         }
         return none;
@@ -206,7 +207,7 @@ namespace engine_schematic {
     inline Graph makeGraph(const Scene& state) {
         const auto& layout = *state.layout;
         Graph graph;
-        std::array<std::size_t, std::size_t(PartKind::supercharger) + 1> starts{};
+        std::array<std::size_t, std::size_t(PartKind::governor) + 1> starts{};
         for (const auto kind : engine_editor::partKinds) {
             starts[std::size_t(kind)] = graph.nodes.size();
             for (std::size_t i = 0; i < engine_editor::count(layout, kind); ++i) {
@@ -299,6 +300,16 @@ namespace engine_schematic {
                     }
                 }
             }
+            if (group == Group::oil && gallery && layout.governor && layout.governor->oilPort)
+                link(*gallery, id(PartKind::governor, 0), Group::oil, Signal::governorFeed);
+        }
+
+        if (layout.governor) {
+            const auto control = id(PartKind::governor, 0);
+            if (layout.governor->shaft)
+                link(id(PartKind::shaft, *layout.governor->shaft), control, Group::drive);
+            const auto hub = node(Group::drive, "PITCH RAM", engine_components::Symbol::propeller);
+            link(control, hub, Group::drive, Signal::pitchRam);
         }
 
         for (std::size_t w = 0; w < layout.wires.size(); ++w) {
@@ -398,6 +409,13 @@ namespace engine_schematic {
                     ? std::ranges::min_element(spans, {}, station) : std::ranges::max_element(spans, {}, station);
                 const double speed = span->speed_m_s;
                 return dt * 2 * speed / (0.4 + std::abs(speed));
+            }
+            break;
+        case Signal::governorFeed: case Signal::pitchRam:
+            if (state.governor) {
+                const double flow = link.signal == Signal::governorFeed
+                                  ? state.governor->pumpFlow_m3_s : state.governor->ramFlow_m3_s;
+                return dt * 3 * flow / (.000005 + std::abs(flow));
             }
             break;
         case Signal::wire:

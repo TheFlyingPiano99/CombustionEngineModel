@@ -8,6 +8,7 @@
 #include "editor/engine_editor.hpp"
 #include "engine/engine_scene_state.hpp"
 #include "workshop/view_settings.hpp"
+#include "workshop/dialogue.hpp"
 
 class CFD_simulation;
 class GUI;
@@ -26,6 +27,7 @@ public:
     std::optional<std::filesystem::path> chooseEngineFile(bool save);
     const WorkshopPower& workshopPower() const;
     spatial::Listener audioListener() const;
+    workshop::SpeechCue speechCue() const;
     bool isRadioOn() const;
     float getRadioFrequency_kHz() const;
     void setRadioReception(float supply, std::string message);

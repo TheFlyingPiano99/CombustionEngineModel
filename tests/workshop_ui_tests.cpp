@@ -1,4 +1,7 @@
 #include "ui/workshop_ui.hpp"
+#include "ui/dialogue_ui.hpp"
+#include "render/camera_motion.hpp"
+#include "audio/dialogue_voice.hpp"
 #include "workshop/workshop_layout.hpp"
 #include "audio/workshop_radio.hpp"
 #include "ui/gui.hpp"
@@ -254,6 +257,55 @@ namespace {
         require(record() == initial, "Reset must discard the previous ink history");
     }
 
+    void engineerDialogue() {
+        using Dialogue = workshop::Dialogue;
+        Dialogue line;
+        line.trigger(Dialogue::Event::welcome);
+        line.advance(.1f);
+        require(line.shown().first == "Welc" && line.shown().second.empty(), "Welcome must reveal letters over time");
+        const auto cue = line.speech();
+        require(cue.letter && cue.serial, "Revealed letters must start the voice");
+        DialogueVoice voice(24000);
+        voice.setCue(cue);
+        float peak = 0;
+        for (int i = 0; i < 2200; ++i) {
+            voice.setCue(cue);
+            peak = std::max(peak, std::abs(voice.sample()));
+        }
+        require(peak > .04f && peak < .2f && voice.sample() == 0, "One serial must produce one short voiced note");
+        line.finish();
+        require(line.complete() && !line.shown().second.empty() && !line.speech().letter,
+                "Reveal should show the rest immediately without a burst of voice sounds");
+        line.finish();
+        require(!line.active(), "Second press must dismiss");
+        const auto blow = [&](int steps, float speed, bool loaded = true) {
+            for (int i = 0; i < steps; ++i) {
+                line.wind(.1f, speed, loaded);
+                line.advance(.1f);
+            }
+        };
+        blow(60, 25, false);
+        blow(60, 2);
+        blow(4, 25);
+        blow(20, 2);
+        require(!line.active() && line.speech().serial == cue.serial, "No reaction to throttle, idle air or brief spikes alone");
+        blow(11, 10);
+        require(line.active() && line.event() == Dialogue::Event::gust, "Sustained local flow must trigger a reaction");
+        line.dismiss();
+        blow(45, 20);
+        require(!line.active(), "Dismissing a line must not bypass the cooldown");
+        blow(50, 20);
+        require(line.active() && line.event() == Dialogue::Event::gale, "Stronger wind needs a distinct reaction");
+        blow(130, 20);
+        require(line.active() && line.event() == Dialogue::Event::sustained, "Long exposure must not repeat the same line");
+        blow(130, 20);
+        require(!line.active(), "Reactions should finish automatically in steady wind");
+        blow(21, 0);
+        require(line.active() && line.event() == Dialogue::Event::easing, "Calm after a gale should rearm wind dialogue");
+        line.resetWind();
+        require(!line.active(), "A disabled engineer must not keep speaking about wind");
+    }
+
     void slowBladesOccludeSmoke() {
         view_settings::Camera shutter;
         const float width = bladeSection(BladeType::standard, .75f).chordFraction / .75f;
@@ -321,6 +373,53 @@ namespace {
         pointer.mouse = {1140, 720};
         require(gui.readInput(0, false, true, true).schematicSelection.has_value(),
                 "The exposed right side must accept drawing clicks");
+    }
+
+    void mechanicalGovernor() {
+        Propeller<float> hub({.diameter_m = 2.1f});
+        hub.setCommandedPitchOffset_rad(.2f);
+        hub.advance(1);
+        require(hub.getPitchOffset_rad() == 0 && hub.ramFlow_m3_s() == 0,
+                "Manual control must not move stopped blades");
+        hub.setPitchMode(PropellerPitchMode::constantSpeed);
+        hub.setGovernorSpeed_rad_s(70);
+        hub.setGovernorSupply(.001f);
+        hub.advance(.1f);
+        require(hub.getPitchOffset_rad() == 0, "Priming oil alone must not power a stationary governor");
+        hub.calculateLoads(120);
+        hub.setGovernorSupply(0.f);
+        hub.advance(.1f);
+        require(hub.getPitchOffset_rad() == 0, "No actuator motion with a starved gallery");
+        hub.setGovernorSupply(.001f);
+        hub.advance(.1f);
+        require(hub.getPitchOffset_rad() > 0 && hub.governorTorque_Nm() > 0,
+                "A powered governor must move the blades and load the shaft");
+        const auto angle = hub.getPitchOffset_rad();
+        hub.calculateLoads(0);
+        hub.advance(.1f);
+        require(hub.getPitchOffset_rad() == angle, "Loss of shaft drive must hold the actual blade angle");
+    }
+
+    void smoothStationChanges() {
+        workshop::CameraMotion motion;
+        const workshop::CameraPose a{{5,0,1},{0,0,1}}, b{{-5,0,1},{0,0,1}};
+        motion.advance(a, 0);
+        motion.redirect();
+        auto pose = motion.advance(b, .016f);
+        require(motion.moving() && Vector3Distance(a.eye, pose.eye) < .1f, "No camera cut on station selection");
+        for (int i = 0; i < 19; ++i) pose = motion.advance(b, .016f);
+        require(std::abs(pose.eye.y) > 4.9f && Vector3Distance(pose.eye, pose.focus) > 4.9f,
+                "An opposite-facing transition must orbit, not pass through the target");
+        motion.redirect();
+        const auto next = motion.advance(a, .016f);
+        require(Vector3Distance(next.eye, pose.eye) < .1f, "Retarget in flight from the displayed pose");
+        for (int i = 0; i < 70; ++i) motion.advance(a, .016f);
+        require(!motion.moving() && Vector3Distance(motion.listener().eye, a.eye) < .001f,
+                "Camera and listener must converge");
+        motion.advance(b, .016f);
+        require(Vector3Distance(motion.listener().eye, a.eye) < 4 &&
+                Vector3Distance(motion.listener().eye, motion.listener().focus) > 4,
+                "Rapid orbit input must not teleport the listener or collapse its orientation");
     }
 
     void governorInterlocks() {
@@ -489,9 +588,12 @@ int main() {
         workshopEquipmentAcrossEngines();
         switchboardOwnsConsoleInputOnlyWhenOpen();
         recorderFollowsSimulationTime();
+        engineerDialogue();
         slowBladesOccludeSmoke();
         audioMenuOwnsPlaybackControls();
         draftingDeskUsesSpaceBelowProperties();
+        mechanicalGovernor();
+        smoothStationChanges();
         governorInterlocks();
         deskControlsAndDrawing();
     } catch (const std::exception& error) {

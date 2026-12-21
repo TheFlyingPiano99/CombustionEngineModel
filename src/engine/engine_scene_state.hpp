@@ -30,6 +30,12 @@ struct EngineSceneState {
         bool burning = false;
     };
 
+    struct Governor {
+        T targetRPM{}, bladeAngle_rad{}, command_rad{}, pumpFlow_m3_s{}, ramFlow_m3_s{};
+        bool automatic{};
+    };
+    std::optional<Governor> governor;
+
     struct Lubrication {
         T temperature_K{};
         T pressure_kPa{};

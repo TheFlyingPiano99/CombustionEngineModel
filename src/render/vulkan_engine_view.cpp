@@ -1,6 +1,7 @@
 #include <raylib.h>  // ahead of raymath, for its image decoders
 #include "render/vulkan_engine_view.hpp"
 #include "render/engine_scene.hpp"
+#include "render/camera_motion.hpp"
 #include "layout/propeller_geometry.hpp"
 #include <span>
 #include "ui/gui.hpp"
@@ -8,6 +9,7 @@
 #include "workshop/workshop_layout.hpp"
 #include "audio/workshop_radio.hpp"
 #include "ui/workshop_ui.hpp"
+#include "ui/dialogue_ui.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -244,6 +246,7 @@ struct VulkanEngineView::Impl {
     std::filesystem::path pendingAvatar;  // dropped onto the window, loaded before the next frame
     std::string avatarError;
     workshop_ui::Input uiInput;
+    workshop::Dialogue dialogue;
     workshop_ui::Canvas consoleCanvas, deskCanvas, radioCanvas, chromeCanvas;
     vk::UniquePipelineLayout uiLayout;
     vk::UniqueShaderModule uiVertexShader, uiFragmentShader;
@@ -266,6 +269,7 @@ struct VulkanEngineView::Impl {
     bool mainMenu = true, enteredWorkshop = false, overlaysVisible = true, chromeCapture = false;
     bool panelCapture = false;
     bool cameraReady = false;
+    workshop::CameraMotion cameraMotion;
     Vector2 lastWindowMouse{}, windowMouse{};
     Vector3 rayEye{}, rayForward{}, rayRight{}, rayUp{};
     float rayAspect = 1;
@@ -451,6 +455,7 @@ struct VulkanEngineView::Impl {
         if (anchor == next) return;
         anchor = next;
         zoom = anchorZoom(anchor);
+        cameraMotion.redirect();
         cameraReady = false;
         panelCapture = false;
         dragging = clickCandidate = false;
@@ -687,6 +692,7 @@ struct VulkanEngineView::Impl {
                 mainMenu = false;
                 if (!enteredWorkshop) {
                     enteredWorkshop = true;
+                    dialogue.trigger(workshop::Dialogue::Event::welcome);
                     setAnchor(Anchor::engine);
                 }
             }
@@ -724,6 +730,7 @@ struct VulkanEngineView::Impl {
                 chromeCapture = true;
                 if (button == Toolbar::visibility) {
                     overlaysVisible = !overlaysVisible;
+                    if (!overlaysVisible) dialogue.dismiss();
                     gui.cancelInteraction();
                 } else {
                     constexpr std::array stations{Anchor::engine, Anchor::console, Anchor::desk, Anchor::radio};
@@ -734,6 +741,23 @@ struct VulkanEngineView::Impl {
         if (newAnchor != anchor) {
             setAnchor(newAnchor);
             gui.cancelInteraction();
+        }
+        if (overlaysVisible && dialogue.active() && !panelCapture && !dragging && !floorDrag) {
+            const auto box = dialogue_ui::panel(chromeWidth, chromeHeight);
+            const bool overMessage = CheckCollisionPointRec(mouse, box);
+            const bool advance = !uiInput.escapeReserved &&
+                                 (uiInput.pressed[GLFW_KEY_ENTER] || uiInput.pressed[GLFW_KEY_KP_ENTER]);
+            if (overMessage) {
+                overChrome = true;
+                uiInput.cursor = MOUSE_CURSOR_POINTING_HAND;
+            }
+            if (advance || (overMessage && leftClick)) {
+                if (leftClick) chromeCapture = true;
+                if (leftClick && CheckCollisionPointRec(mouse, dialogue_ui::skip(box))) dialogue.dismiss();
+                else dialogue.finish();
+                applyCursor();
+                return {};
+            }
         }
         if (overlaysVisible && !panelCapture && !dragging && !floorDrag) {
             const auto menus = workshopMenuButtons();
@@ -962,12 +986,17 @@ struct VulkanEngineView::Impl {
                                 : anchor == Anchor::radio ? "RADIO / CLICK POWER - DRAG OR SCROLL VOLUME / TUNING"
                                 : anchor == Anchor::engine ? "ENGINE / CLICK A STATION OR DRAG WORKSHOP EQUIPMENT"
                                 : "WORKSHOP / DRAG TO ORBIT  -  SCROLL TO ZOOM";
-                const float tipWidth = textWidth(tip, 14);
-                rectangle({18, chromeHeight - 43, tipWidth + 20, 27}, {29, 36, 38, 222});
-                text(tip, {28, chromeHeight - 36}, 14, ivory);
+                if (dialogue.active()) {
+                    dialogue_ui::draw(dialogue, dialogue_ui::panel(chromeWidth, chromeHeight), chromeMouse(),
+                                      !scene.getCharacterModel());
+                } else {
+                    const float tipWidth = textWidth(tip, 14);
+                    rectangle({18, chromeHeight - 43, tipWidth + 20, 27}, {29, 36, 38, 222});
+                    text(tip, {28, chromeHeight - 36}, 14, ivory);
+                }
             }
             button(nav[std::size_t(Toolbar::visibility)], overlaysVisible ? "HIDE GUI" : "SHOW GUI", overlaysVisible, 15);
-            if (overlaysVisible && anchor == Anchor::radio && radioOn && !radioMessage.empty()) {
+            if (overlaysVisible && !dialogue.active() && anchor == Anchor::radio && radioOn && !radioMessage.empty()) {
                 text(radioMessage.c_str(), {28, chromeHeight - 68}, 14, ivory);
             }
         }
@@ -1749,7 +1778,8 @@ struct VulkanEngineView::Impl {
             const Vector3 direction = Vector3Normalize(Vector3Add(normal, {0, -0.07f, 0.10f}));
             eye = Vector3Add(target, Vector3Scale(direction, distance));
         } else {
-            if (!floorDrag) target = cameraReady ? Vector3Lerp(target, goal, 0.15f) : goal;
+            if (!floorDrag) target = cameraReady
+                ? Vector3Lerp(target, goal, 1 - std::exp(-uiInput.seconds / .1f)) : goal;
             eye = Vector3Add(target, {distance * std::cos(elevation) * std::cos(azimuth),
                                       distance * std::cos(elevation) * std::sin(azimuth),
                                       distance * std::sin(elevation)});
@@ -1776,12 +1806,15 @@ struct VulkanEngineView::Impl {
             }
             eye = Vector3Lerp(target, eye, std::max(reach, 0.05f));
         }
+        const auto pose = cameraMotion.advance({eye, target}, uiInput.seconds);
+        eye = pose.eye;
+        target = pose.focus;
         rayEye = eye;
         rayForward = Vector3Normalize(Vector3Subtract(target, eye));
         rayRight = Vector3Normalize(Vector3CrossProduct(rayForward, {0, 0, 1}));
         rayUp = Vector3CrossProduct(rayRight, rayForward);
         rayAspect = float(aspect);
-        cameraReady = true;
+        cameraReady = !cameraMotion.moving();
         const auto view = MatrixLookAt(eye, target, {0, 0, 1});
         // Far enough for the hills round the bay.
         const auto projection = MatrixPerspective(2 * halfFov, aspect, 0.10, distance + 1400);
@@ -1881,6 +1914,16 @@ struct VulkanEngineView::Impl {
         uint32_t subframeCount = 0;
         float subframePhase = 0;
         const double interval = havePreviousState ? state.time_s - previousState.time_s : 0.0;
+        if (!mainMenu && overlaysVisible) {
+            if (!scene.getEngineerEnabled() || !airflow || interval < 0 || state.model != previousState.model) {
+                dialogue.resetWind();
+            } else if (!data.paused && interval > 0) {
+                const bool loaded = data.power_kW > .3f * data.ranges.powerMaximum_kW ||
+                                    (data.throttle >= .5f && std::abs(data.propellerRPM) > 200);
+                dialogue.wind(float(std::min(interval, .25)), scene.getEngineerWind_m_s(), loaded);
+            }
+            dialogue.advance(std::clamp(uiInput.seconds, 0.f, .25f));
+        }
         if (span_s > 0 && interval > 0 && interval < 0.5 && previousState.model == state.model && !moving.empty()) {
             std::uniform_real_distribution<float> unit(0, 1);
             const float u = unit(shutterJitter);
@@ -2162,9 +2205,19 @@ spatial::Listener VulkanEngineView::audioListener() const {
     const auto station = impl->station().value_or(0);
     const auto& hall = impl->scene.getLighting();
     const float floor = hall.hallMin.z / u;
-    return {point(impl->rayEye, u), point(impl->rayRight), point(impl->rayForward), point(impl->rayUp),
+    const auto ears = impl->cameraMotion.listener();
+    const auto forward = Vector3Normalize(Vector3Subtract(ears.focus, ears.eye));
+    const auto right = Vector3Normalize(Vector3CrossProduct(forward, {0, 0, 1}));
+    return {point(ears.eye, u), point(right), point(forward), point(Vector3CrossProduct(right, forward)),
             point(impl->surfaces[station].center, u), point(impl->surfaces[2].center, u),
-            {hall.hallMax.x / u + 3, 3, floor - .5f}, {-8, hall.hallMin.y / u + .7f, floor + 1}};
+            {hall.hallMax.x / u + 3, 3, floor - .5f}, {-8, hall.hallMin.y / u + .7f, floor + 1},
+            point(impl->scene.getEngineerFocus(), u)};
+}
+
+workshop::SpeechCue VulkanEngineView::speechCue() const {
+    auto cue = impl->dialogue.speech();
+    if (impl->mainMenu || !impl->overlaysVisible) cue.letter = 0;
+    return cue;
 }
 
 const WorkshopPower& VulkanEngineView::workshopPower() const { return impl->powerSettings; }

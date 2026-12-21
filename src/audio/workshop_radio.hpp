@@ -1,5 +1,6 @@
 #pragma once
 #include "audio/spatial_audio.hpp"
+#include "workshop/dialogue.hpp"
 
 #include <algorithm>
 #include <array>
@@ -61,7 +62,7 @@ namespace workshop_radio {
         explicit Player(std::filesystem::path directory);
         ~Player();
         void update(bool on, bool audible, float frequency_kHz, float supply, float volume = 1,
-                    spatial::Listener listener = {}, float ambience = 1);
+                    spatial::Listener listener = {}, float ambience = 1, workshop::SpeechCue speech = {});
         std::string message() const;
     private:
         struct Impl;

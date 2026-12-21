@@ -356,6 +356,20 @@ namespace engine_editor {
                 }
                 break;
             }
+            case PartKind::governor:
+                if (state && state->governor) {
+                    const auto& g = *state->governor;
+                    const float degrees = 180 / std::numbers::pi_v<float>;
+                    readout("CONTROL", g.automatic ? "CONSTANT SPEED" : "MANUAL PITCH");
+                    readout("DRIVE", std::format("{:.0f} PROP RPM", state->propellerSpeed_rad_s * 30 / std::numbers::pi_v<float>));
+                    readout("TARGET", g.automatic ? std::format("{:.0f} CRANK RPM", g.targetRPM)
+                                                 : std::format("{:.1f} DEG", g.command_rad * degrees));
+                    readout("BLADE ANGLE", std::format("{:.1f} DEG", g.bladeAngle_rad * degrees));
+                    readout("OIL SUPPLY", layout.governor->oilPort ? "ENGINE GALLERY" : "HUB RESERVOIR");
+                    readout("PUMP", std::format("{:.2f} L/MIN", g.pumpFlow_m3_s * 60000));
+                    readout("RAM", std::format("{:+.2f} L/MIN", g.ramFlow_m3_s * 60000));
+                }
+                break;
             case PartKind::supercharger:
                 if (state && state->supercharger) {
                     readout("IMPELLER SPEED", std::format("{:.0f} RPM",
