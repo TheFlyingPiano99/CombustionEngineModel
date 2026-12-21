@@ -2330,19 +2330,27 @@ void GUI::drawPropellerPage() const {
     DrawCircleLines(int(hub.x), int(hub.y), radius, guide);
     DrawLineEx({hub.x - radius - 15, hub.y}, {hub.x + radius + 15, hub.y}, 1, guide);
     DrawLineEx({hub.x, hub.y - radius - 15}, {hub.x, hub.y + radius + 15}, 1, guide);
+    const auto mount = p.hubGeometry();
+    const float barrel = radius * mount.radius;
     for (unsigned i = 0; i < p.bladeCount; ++i) {
         const float a = 2*pi*i / p.bladeCount;
-        const auto point = [&](float r, float side) {
-            const auto s = bladeSection(p.bladeType, r);
-            const float twist = std::atan(p.pitchToDiameter / (pi*r));
-            const float w = (side * .5f + .15f) * s.chordFraction * p.chordScale * std::cos(twist);
+        const auto point = [&](float r, float w) {
             return Vector2{hub.x + radius * (r*std::sin(a) + w*std::cos(a)),
                            hub.y - radius * (r*std::cos(a) - w*std::sin(a))};
         };
-        Vector2 left = hub, right = hub;
-        for (const auto& station : propellerBladeStations) {
-            const float r = station.radiusFraction;
-            const auto l = point(r, -1), h = point(r, 1);
+        Vector2 left = point(mount.rootStation(), -mount.rootRadius());
+        Vector2 right = point(mount.rootStation(), mount.rootRadius());
+        for (float side : {-1.f, 1.f}) {
+            DrawLineEx(point(mount.radius*.7f, side*mount.rootRadius()),
+                       point(mount.rootStation(), side*mount.rootRadius()), 2, ink);
+        }
+        if (!mount.integralWood)
+            DrawLineEx(point(mount.rootStation(), -mount.bore), point(mount.rootStation(), mount.bore), 3, ink);
+        for (std::size_t k = 1; k < propellerBladeStations.size(); ++k) {
+            const float r = k == 1 ? mount.shoulderStation() : propellerBladeStations[k].radiusFraction;
+            const float twist = std::atan(p.pitchToDiameter / (pi*r));
+            const float w = bladeSection(p.bladeType, r).chordFraction * p.chordScale * std::cos(twist);
+            const auto l = point(r, -.35f*w), h = point(r, .65f*w);
             DrawLineEx(left, l, 2, ink);
             DrawLineEx(right, h, 2, ink);
             DrawLineEx(l, h, 1, guide);
@@ -2351,14 +2359,21 @@ void GUI::drawPropellerPage() const {
         }
         DrawLineEx(left, right, 2, ink);
     }
-    DrawCircleV(hub, 36, blueprintPaper);
-    DrawCircleLines(int(hub.x), int(hub.y), 36, ink);
-    DrawCircleLines(int(hub.x), int(hub.y), 11, ink);
+    DrawCircleV(hub, barrel, blueprintPaper);
+    DrawCircleLines(int(hub.x), int(hub.y), barrel, ink);
+    DrawCircleLines(int(hub.x), int(hub.y), .32f*barrel, ink);
+    if (mount.integralWood) {
+        DrawCircleLines(int(hub.x), int(hub.y), .76f*barrel, ink);
+        for (int i = 0; i < 6; ++i) {
+            const float a = 2*pi*i / 6;
+            DrawCircleV({hub.x + .589f*barrel*std::cos(a), hub.y + .589f*barrel*std::sin(a)}, .082f*barrel, ink);
+        }
+    }
     DrawLineEx({65, 710}, {591, 710}, 1, ink);
     for (float x : {65.f, 591.f}) DrawLineEx({x, 699}, {x, 721}, 2, ink);
     drawText(format("D = %.0f MM", 1000*p.diameter_m), hub.x, 723, 16, ink, Align::center);
 
-    drawText("SPINNER / PROFILE", 718, 198, 15, ink, Align::center);
+    drawText(mount.integralWood ? "CENTRE CAP" : "SPINNER / PROFILE", 718, 198, 15, ink, Align::center);
     DrawLineEx({621, 308}, {814, 308}, 1, guide);
     DrawLineEx({643, 226}, {643, 390}, 2, ink);
     for (float side : {-1.f, 1.f}) {

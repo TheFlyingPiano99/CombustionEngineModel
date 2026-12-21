@@ -114,9 +114,14 @@ endif()
 
 add_executable(CombustionEngineModel src/app/main.cpp)
 target_link_libraries(CombustionEngineModel PRIVATE engine_document)
-add_custom_command(TARGET CombustionEngineModel POST_BUILD
-    COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/engines"
-            "$<TARGET_FILE_DIR:CombustionEngineModel>/engines" VERBATIM)
+# XML-only changes must reach the workshop even when no executable is relinked.
+file(GLOB engine_drawings CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/engines/*.xml")
+add_custom_target(engine_drawings
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:CombustionEngineModel>/engines"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${engine_drawings}
+            "$<TARGET_FILE_DIR:CombustionEngineModel>/engines"
+    SOURCES ${engine_drawings} VERBATIM)
+add_dependencies(CombustionEngineModel engine_drawings)
 target_include_directories(CombustionEngineModel PRIVATE src)
 target_link_libraries(CombustionEngineModel PRIVATE engine_audio engine_gui)
 
@@ -170,7 +175,8 @@ if(BUILD_TESTING)
         target_compile_options(fuel_composition_tests PRIVATE /bigobj)
     endif()
     target_include_directories(fuel_composition_tests PRIVATE src)
-    target_link_libraries(fuel_composition_tests PRIVATE engine_audio engine_character)
+    target_link_libraries(fuel_composition_tests PRIVATE engine_document engine_audio engine_character)
+    target_compile_definitions(fuel_composition_tests PRIVATE ENGINE_DESIGN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/engines")
     target_compile_definitions(fuel_composition_tests PRIVATE ENGINE_CHARACTER_MODEL="${ENGINE_CHARACTER_MODEL}")
     add_test(NAME fuel_composition COMMAND fuel_composition_tests)
     if(ENGINE_VULKAN_VIEW)

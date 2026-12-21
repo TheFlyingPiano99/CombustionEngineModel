@@ -290,13 +290,6 @@ struct ValveLayout {
     }
 };
 
-// Radius of a solid steel disc of the given width that has the given moment of inertia.
-template<class T>
-T steelDiscRadius_m(T momentOfInertia_kgm2, T width_m) {
-    constexpr T steelDensity_kg_m3 = T(7850);
-    return std::pow(T(2) * momentOfInertia_kgm2 / (std::numbers::pi_v<T> * steelDensity_kg_m3 * width_m), T(0.25));
-}
-
 // A radiator's face area across the air flowing along x through it.
 template<class T>
 T radiatorFaceArea_m2(const VesselLayout<T>& radiator) {
@@ -533,41 +526,6 @@ std::optional<FuelSupplyRoutes<T>> fuelSupplyRoutes(const EngineLayout<T>& layou
     return routes;
 }
 
-/*
-    A box over every bank of cylinders (those sharing a bank angle), rolled onto their axes: from `from_m` up the
-    axes to `to_m`, `halfWidth_m` across them and reaching `overhang_m` beyond the end cylinders' centres along
-    the crankshaft.
-*/
-template<class T>
-void addBankShell(std::vector<ShellPart<T>>& shell, const std::vector<CylinderLayout<T>>& cylinders, T from_m,
-                  T to_m, T halfWidth_m, T overhang_m, ShellFinish finish = ShellFinish::casting) {
-    std::vector<T> banks;
-    for (const auto& cylinder : cylinders) {
-        if (std::none_of(banks.begin(), banks.end(),
-                         [&](T angle) { return std::abs(angle - cylinder.bankAngle_rad) < T(1e-6); })) {
-            banks.push_back(cylinder.bankAngle_rad);
-        }
-    }
-    for (const T angle : banks) {
-        const CylinderLayout<T>* reference = nullptr;
-        T rear = T(0), front = T(0);
-        for (const auto& cylinder : cylinders) {
-            if (std::abs(angle - cylinder.bankAngle_rad) < T(1e-6)) {
-                if (!reference) {
-                    reference = &cylinder;
-                    rear = front = cylinder.axialPosition_m;
-                }
-                rear = std::min(rear, cylinder.axialPosition_m);
-                front = std::max(front, cylinder.axialPosition_m);
-            }
-        }
-        const T middle = T(0.5) * (rear + front);
-        shell.push_back(ShellPart<T>::box(
-            reference->point(T(0.5) * (from_m + to_m), T(0), middle - reference->axialPosition_m),
-            {T(0.5) * (front - rear) + overhang_m, halfWidth_m, T(0.5) * (to_m - from_m)}, finish, angle));
-    }
-}
-
 // The inertia starter's drum around its flywheel and the casing of its drive to the jaw on the crankshaft.
 template<class T>
 void addStarterHousing(EngineLayout<T>& layout) {
@@ -632,18 +590,6 @@ void addWire(EngineLayout<T>& layout, std::size_t from, std::size_t to, T crossS
     layout.wires.push_back({from, to, std::move(path), crossSection_mm2 * T(1e-6), fromPin, toPin});
 }
 
-template<class T>
-void addWirePair(EngineLayout<T>& layout, std::size_t from, std::size_t to, T crossSection_mm2) {
-    addWire(layout, from, to, crossSection_mm2);
-    addWire(layout, from, to, crossSection_mm2, DevicePin::b, DevicePin::b);
-}
-
-// Half the width of each of `count` radiator cores of this half height sharing a total face area.
-template<class T>
-T radiatorHalfWidth_m(T totalFaceArea_m2, std::size_t count, T halfHeight_m) {
-    return totalFaceArea_m2 / T(count) / (T(4) * halfHeight_m);
-}
-
 // The crank throws' axial stations, ascending: cylinders within half a bore of each other share a throw.
 template<class T>
 std::vector<T> crankThrowStations(const std::vector<CylinderLayout<T>>& cylinders) {
@@ -675,139 +621,5 @@ std::vector<T> crankThrowStations(const std::vector<CylinderLayout<T>>& cylinder
     return throws;
 }
 
-// Main bearings between neighbouring throws and outside the end ones, `endGap_m` beyond them.
-template<class T>
-std::vector<BearingLayout<T>> mainBearingLayout(const std::vector<T>& throws, T endGap_m, T radius_m, T length_m) {
-    std::vector<BearingLayout<T>> bearings;
-    if (throws.empty()) {
-        return bearings;
-    }
-    bearings.push_back({{throws.front() - endGap_m, T(0), T(0)}, radius_m, length_m});
-    for (std::size_t i = 1; i < throws.size(); ++i) {
-        bearings.push_back({{T(0.5) * (throws[i - 1] + throws[i]), T(0), T(0)}, radius_m, length_m});
-    }
-    bearings.push_back({{throws.back() + endGap_m, T(0), T(0)}, radius_m, length_m});
-    return bearings;
-}
-
-/*
-    One overhead camshaft per bank (cylinders sharing a bank angle), `along_m` up the cylinder axes over their
-    centres and overhanging the end cylinders by `overhang_m`; its front end (toward +x) is `to_m`.
-*/
-template<class T>
-void addBankCamshafts(EngineLayout<T>& layout, const std::vector<CylinderLayout<T>>& cylinders, T along_m,
-                      T overhang_m, T radius_m, T speedRatio) {
-    std::vector<T> banks;
-    for (const auto& cylinder : cylinders) {
-        if (std::none_of(banks.begin(), banks.end(),
-                         [&](T angle) { return std::abs(angle - cylinder.bankAngle_rad) < T(1e-6); })) {
-            banks.push_back(cylinder.bankAngle_rad);
-        }
-    }
-    for (const T angle : banks) {
-        const CylinderLayout<T>* reference = nullptr;
-        T rear = T(0), front = T(0);
-        for (const auto& cylinder : cylinders) {
-            if (std::abs(angle - cylinder.bankAngle_rad) < T(1e-6)) {
-                if (!reference) {
-                    reference = &cylinder;
-                    rear = front = cylinder.axialPosition_m;
-                }
-                rear = std::min(rear, cylinder.axialPosition_m);
-                front = std::max(front, cylinder.axialPosition_m);
-            }
-        }
-        const T x = reference->axialPosition_m;
-        layout.shafts.push_back({ShaftRole::camshaft, reference->point(along_m, T(0), rear - overhang_m - x),
-                                 reference->point(along_m, T(0), front + overhang_m - x), radius_m, speedRatio});
-    }
-}
-
-/*
-    The gear train at the camshafts' rear ends driving them off the crankshaft: one crank gear shared by the
-    banks, then up each bank three idlers and the cam gear, all on one line, so the camshaft turns at its speed
-    ratio in the crankshaft's direction. Pitch radii follow from the crank-to-camshaft distance; the teeth share
-    one module. A cast timing case around each gear joins the shell. Call after the crankshaft and camshafts.
-*/
+// Gap maintained by the desk when moving the timing train along the crank.
 constexpr double timingTrainGap_m = 0.004;
-
-// The timing train's station: behind the rearmost bore and the rearmost main bearing on the crank axis.
-template<class T>
-T timingTrainX_m(const std::vector<CylinderLayout<T>>& cylinders, const std::vector<BearingLayout<T>>& bearings,
-                 T width_m) {
-    T x = std::numeric_limits<T>::infinity();
-    for (const auto& cylinder : cylinders) {
-        x = std::min(x, cylinder.axialPosition_m - T(0.5) * cylinder.bore_m);
-    }
-    for (const auto& bearing : bearings) {
-        if (std::hypot(bearing.centre_m[1], bearing.centre_m[2]) < T(1e-6)) {
-            x = std::min(x, bearing.centre_m[0] - T(0.5) * bearing.length_m);
-        }
-    }
-    return x - T(0.5) * width_m - T(timingTrainGap_m);
-}
-
-// How far aft the crankshaft must reach to carry the timing train's gear.
-template<class T>
-T timingTrainTail_m(const std::vector<CylinderLayout<T>>& cylinders, const std::vector<BearingLayout<T>>& bearings,
-                    T width_m) {
-    return timingTrainX_m(cylinders, bearings, width_m) - T(0.5) * width_m - T(timingTrainGap_m);
-}
-
-template<class T>
-void addTimingGears(EngineLayout<T>& layout, const std::vector<CylinderLayout<T>>& cylinders, T width_m) {
-    using P = LayoutPoint<T>;
-    ShaftLayout<T>* crank = nullptr;
-    std::vector<ShaftLayout<T>*> cams;
-    for (auto& shaft : layout.shafts) {
-        if (shaft.role == ShaftRole::crankshaft) {
-            crank = &shaft;
-        } else if (shaft.role == ShaftRole::camshaft) {
-            cams.push_back(&shaft);
-        }
-    }
-    if (!crank || cams.empty() || cylinders.empty()) {
-        return;
-    }
-    // Behind the rearmost bore and main bearing, so the idlers clear the cylinders; the shafts reach back to their gears.
-    const T x = timingTrainX_m(cylinders, layout.bearings, width_m);
-    const T tail = timingTrainTail_m(cylinders, layout.bearings, width_m);
-    T crankRadius = std::numeric_limits<T>::infinity();
-    for (auto* shaft : cams) {
-        const T distance = std::hypot(shaft->from_m[1], shaft->from_m[2]);
-        crankRadius = std::min(crankRadius, distance / (T(7) + T(1) / shaft->speedRatio));
-    }
-    cams.push_back(crank);
-    for (auto* shaft : cams) {
-        auto& rear = shaft->from_m[0] < shaft->to_m[0] ? shaft->from_m : shaft->to_m;
-        rear[0] = std::min(rear[0], tail);
-    }
-    cams.pop_back();
-    constexpr unsigned crankTeeth = 20;
-    const T module = T(2) * crankRadius / T(crankTeeth);
-    const auto teeth = [&](T radius) { return std::max(8u, unsigned(std::lround(T(2) * radius / module))); };
-    layout.gears.push_back({P{x, T(0), T(0)}, crankRadius, width_m, crankTeeth, T(1)});
-    for (const auto* cam : cams) {
-        const T distance = std::hypot(cam->from_m[1], cam->from_m[2]);
-        const T dy = cam->from_m[1] / distance, dz = cam->from_m[2] / distance;
-        const T camRadius = crankRadius / cam->speedRatio;
-        const T idlerRadius = (distance - crankRadius - camRadius) / T(6);
-        T along = crankRadius + idlerRadius;
-        for (int idler = 0; idler < 3; ++idler) {
-            const T ratio = (idler % 2 == 0 ? T(-1) : T(1)) * crankRadius / idlerRadius;
-            layout.gears.push_back({P{x, dy * along, dz * along}, idlerRadius, width_m, teeth(idlerRadius), ratio});
-            along += T(2) * idlerRadius;
-        }
-        layout.gears.push_back({P{x, cam->from_m[1], cam->from_m[2]}, camRadius, width_m, teeth(camRadius),
-                                cam->speedRatio});
-    }
-    const T clearance = T(0.006);
-    for (std::size_t i = 0; i < layout.gears.size(); ++i) {
-        const auto& gear = layout.gears[i];
-        const T radius = gear.radius_m + T(2) * module + clearance;
-        layout.shell.push_back(ShellPart<T>::cylinder(P{x - T(0.5) * width_m - clearance, gear.centre_m[1], gear.centre_m[2]},
-                                                      P{x + T(0.5) * width_m + clearance, gear.centre_m[1], gear.centre_m[2]},
-                                                      radius, radius));
-        layout.shell.back().mount = ShellMount::timingGears;
-    }
-}

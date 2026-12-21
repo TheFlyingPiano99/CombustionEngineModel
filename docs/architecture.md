@@ -14,10 +14,10 @@ Each box groups types by subsystem. A filled diamond means ownership, a hollow t
 classDiagram
     direction TB
     namespace Application {
-        class EngineProfile
         class AvatarOptions
     }
     namespace Editor {
+        class Document
         class Panel
         class Design
         class PartRef
@@ -80,8 +80,9 @@ classDiagram
         class EngineDashboardData
         class EngineControlInput
     }
-    EngineProfile ..> Design : defaults
-    EngineProfile ..> CombustionEngine : factory
+    Document *-- Design
+    Document *-- EngineLayout
+    Document ..> CombustionEngine : assembles from XML
     Panel --> PartRef : follows
     Panel ..> Design : edits
     Panel ..> CombustionEngine : rebuilds

@@ -18,7 +18,7 @@
     The engine editor dialog's model: which part is selected (kept by its PartKey so it is found again after the
     layout is rebuilt), the engine's design and the layout changes made to it, the rows the dialog shows and what
     each row's arrows or button do. The caller applies those actions to the engine: a layout change through
-    CombustionEngine::setLayout, a design change by rebuilding the engine from its factory (see build).
+    CombustionEngine::setLayout, a design change by rebuilding the engine from its document (see build).
 */
 namespace engine_editor {
     class Panel {
@@ -29,9 +29,9 @@ namespace engine_editor {
 
         explicit Panel(const Design<float>& reference = {}) { reset(reference); }
 
-        // A new engine type: its factory design, no layout changes and nothing selected.
-        void reset(const Design<float>& factoryDesign) {
-            reference = design = factoryDesign;
+        // A new engine type: its loaded design, no layout changes and nothing selected.
+        void reset(const Design<float>& loadedDesign) {
+            reference = design = loadedDesign;
             edits.clear();
             key.reset();
             shown.reset();
@@ -39,7 +39,7 @@ namespace engine_editor {
         const Design<float>& getDesign() const { return design; }
         std::size_t editCount() const { return edits.size(); }
 
-        // A factory engine for the current design with the layout changes replayed onto it; changes that no
+        // A fresh assembly for the current design with the layout changes replayed onto it; changes that no
         // longer fit are dropped (and returned as a count).
         template<class Engine, class Create>
         std::pair<Engine, std::size_t> build(Create&& create) {

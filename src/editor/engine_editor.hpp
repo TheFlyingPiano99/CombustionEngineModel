@@ -20,7 +20,7 @@
     resizing or turning a vessel, sliding a bearing, the timing train or the reduction gear along the crank axis,
     moving or swinging the starter flywheel round it, a pipe's bore, a wire's gauge, the castings' density) go back through
     CombustionEngine::setLayout, which checks the plumbing and re-derives the block's mass, inertia and shell. Design
-    changes (bore, stroke, rod, vee angle, compression, piston mass) rebuild the engine from its factory, so the
+    changes (bore, stroke, rod, vee angle, compression, piston mass) rebuild the engine from its document, so the
     physics and the layout follow them together.
 */
 namespace engine_editor {
@@ -689,7 +689,9 @@ namespace engine_editor {
             }
             // Closer than the margin; a gap of exactly the margin (to rounding) is clear.
             bool overlaps(const Drum& other, T margin) const {
-                const T fit = margin - T(1e-9);
+                // XML coordinates come from the single-precision desk. Subtracting
+                // two metre-scale positions can lose about 0.1 micrometres.
+                const T fit = margin - T(1e-7);
                 return std::abs(centre[0] - other.centre[0]) < halfLength + other.halfLength + fit
                        && std::hypot(centre[1] - other.centre[1], centre[2] - other.centre[2])
                               < radius + other.radius + fit;
@@ -935,6 +937,14 @@ namespace engine_editor {
             for (auto& shaft : layout.shafts) {
                 auto& tail = shaft.from_m[0] < shaft.to_m[0] ? shaft.from_m : shaft.to_m;
                 if (shaft.role == ShaftRole::camshaft && std::abs(tail[0] - oldTail) < T(1e-6)) {
+                    // Carry the oil gallery connections seated on the moving cam end.
+                    for (auto& pipe : layout.pipes) {
+                        if (!isOilPipe(pipe.role) || pipe.path_m.size() < 2) continue;
+                        for (auto* end : {&pipe.path_m.front(), &pipe.path_m.back()}) {
+                            if (onAxisOf(*end, tail) && std::abs((*end)[0] - tail[0]) < T(1e-6))
+                                (*end)[0] += dx;
+                        }
+                    }
                     tail[0] += dx;
                 } else if (shaft.role == ShaftRole::crankshaft && tail[0] > oldTail + dx + T(1e-9)) {
                     throw std::invalid_argument("The crankshaft would not reach the crank gear there");
@@ -1126,7 +1136,7 @@ namespace engine_editor {
 
     enum class DesignParameter { bore, stroke, rodRatio, bankAngle, compressionRatio, pistonMass };
 
-    // One step of a design parameter, kept within reason of the factory's design; a bigger bore takes a heavier
+    // One step of a design parameter, kept within reason of the loaded design; a bigger bore takes a heavier
     // piston along (its mass grows with the bore cubed). Throws std::invalid_argument beyond reason.
     template<class T>
     void step(Design<T>& design, const Design<T>& reference, DesignParameter parameter, int steps) {
@@ -1171,31 +1181,6 @@ namespace engine_editor {
             break;
         }
         design = next;
-    }
-
-    // A factory parameter set's design, and the design written back into one.
-    template<class Parameters>
-    auto designOf(const Parameters& p) {
-        using T = decltype(p.bore_m);
-        Design<T> design{p.bore_m, p.stroke_m, p.normalizedConnetingRodLength, p.compressionRatio, p.pistonMass_kg, {}};
-        if constexpr (requires { p.bankAngle_rad; }) {
-            design.bankAngle_rad = p.bankAngle_rad;
-        }
-        return design;
-    }
-
-    template<class Parameters, class T>
-    void applyDesign(Parameters& p, const Design<T>& design) {
-        p.bore_m = design.bore_m;
-        p.stroke_m = design.stroke_m;
-        p.normalizedConnetingRodLength = design.rodRatio;
-        p.compressionRatio = design.compressionRatio;
-        p.pistonMass_kg = design.pistonMass_kg;
-        if constexpr (requires { p.bankAngle_rad; }) {
-            if (design.bankAngle_rad) {
-                p.bankAngle_rad = *design.bankAngle_rad;
-            }
-        }
     }
 
     // Replays layout changes onto a fresh layout; returns the ones that no longer fit (they are dropped).

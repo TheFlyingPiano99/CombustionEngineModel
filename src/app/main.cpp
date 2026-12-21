@@ -42,7 +42,6 @@ namespace {
     using Engine = CombustionEngine<float>;
 
     using EngineProfile = engine_document::Document;
-    constexpr std::array engineProfiles{"v8.xml", "v12.xml", "two-stroke.xml"};
 
     // Internal pressure drives the recorder; outlet flows drive sound on the same clock.
     void startExhaustRecording(Engine& engine, const EngineProfile& profile, double samplePeriod_s) {
@@ -243,7 +242,7 @@ namespace {
 struct AvatarOptions {
     std::filesystem::path avatar;
     std::optional<bool> clothSkirt;
-    std::size_t engine = 0;   // index into engineProfiles
+    std::size_t engine = 0;   // index into engine_document::stockNames
 };
 
 AvatarOptions parseAvatarOptions(int argc, char** argv) {
@@ -254,12 +253,10 @@ AvatarOptions parseAvatarOptions(int argc, char** argv) {
             options.avatar = std::filesystem::u8path(argv[++i]);
         } else if (argument == "--engine" && i + 1 < argc) {
             const std::string engine = argv[++i];
-            if (engine == "v8") {
-                options.engine = 0;
-            } else if (engine == "v12") {
-                options.engine = 1;
-            } else if (engine == "two-stroke") {
-                options.engine = 2;
+            const auto& names = engine_document::stockNames;
+            const auto found = std::ranges::find(names, engine);
+            if (found != names.end()) {
+                options.engine = std::size_t(found - names.begin());
             } else {
                 std::fprintf(stderr, "Unknown engine %s (use v8, v12 or two-stroke)\n", engine.c_str());
             }
@@ -357,7 +354,7 @@ int main(int argc, char** argv) {
         std::filesystem::create_directories(executableDirectory / "avatars", pathError);
         std::size_t engineIndex = avatarOptions.engine;
         const auto stockEngine = [&](std::size_t index) {
-            return engine_document::load(executableDirectory / "engines" / engineProfiles.at(index));
+            return engine_document::loadStock(executableDirectory / "engines", index);
         };
         auto profile = stockEngine(engineIndex);
         propeller_controls::Setup referencePropeller(profile);
@@ -526,7 +523,7 @@ int main(int argc, char** argv) {
                 if (!input.loadEngine || file) {
                     // Validate and build off to the side. A bad drawing must not stop
                     // the live engine, discard edits or disturb the audio worker.
-                    const auto count = std::ptrdiff_t(engineProfiles.size());
+                    const auto count = std::ptrdiff_t(engine_document::stockNames.size());
                     const auto nextIndex = std::size_t((std::ptrdiff_t(engineIndex) + input.engineChange + count) % count);
                     const bool replace = file || input.engineChange;
                     auto candidate = file ? engine_document::load(*file) : input.engineChange ? stockEngine(nextIndex) : profile;

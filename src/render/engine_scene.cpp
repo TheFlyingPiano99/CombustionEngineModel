@@ -321,7 +321,6 @@ namespace {
         };
         for (int j = 0; j < sides; ++j) {
             auto a = point(0,j), b = point(0,j+1);
-            tri(mesh, {x0,0,0}, b.position, a.position, material);
             for (int i = 1; i <= segments; ++i) {
                 const auto c = point(i,j+1), d = point(i,j);
                 if (i == segments) mesh.insert(mesh.end(), {a,b,c});

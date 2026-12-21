@@ -36,9 +36,9 @@ text { font-family: 'Segoe UI', sans-serif; fill:#152f40 }
 <path class="edge" d="M1068 536h28v72h257v67"/><text class="label" x="1260" y="597">hangar</text>
 <path class="edge" d="M720 830v38H255v65"/><text class="label" x="470" y="857">gas network</text>
 <path class="edge" d="M1356 1164v-41H947v-32"/><text class="label" x="1150" y="1113">shaft load</text>
-<g transform="translate(46 132)"><rect y="30" width="456" height="152" rx="5" fill="#fff" stroke="#336488" stroke-width="2"/><path fill="#336488" d="M0 32V5Q0 0 5 0H108L120 14V32Z"/><text class="tab" x="16" y="22">editor/</text><text class="name" x="18" y="64">Drafting &amp; selection</text>
-<text class="type" x="18" y="96">Panel · Design · PartRef · PartKey</text>
-<text class="type" x="18" y="127">LayoutEdit · ToolboxEdit</text>
+<g transform="translate(46 132)"><rect y="30" width="456" height="152" rx="5" fill="#fff" stroke="#336488" stroke-width="2"/><path fill="#336488" d="M0 32V5Q0 0 5 0H108L120 14V32Z"/><text class="tab" x="16" y="22">editor/</text><text class="name" x="18" y="64">XML drawings &amp; selection</text>
+<text class="type" x="18" y="96">Document · Panel · Design · PartRef</text>
+<text class="type" x="18" y="127">PartKey · LayoutEdit · ToolboxEdit</text>
 <text class="type" x="18" y="158">Graph · Node · Link · Placement</text>
 </g>
 <g transform="translate(612 132)"><rect y="30" width="456" height="152" rx="5" fill="#fff" stroke="#336488" stroke-width="2"/><path fill="#336488" d="M0 32V5Q0 0 5 0H72L84 14V32Z"/><text class="tab" x="16" y="22">app/</text><text class="name" x="18" y="64">Application loop</text>
@@ -71,10 +71,10 @@ text { font-family: 'Segoe UI', sans-serif; fill:#152f40 }
 <text class="type" x="18" y="127">CylinderLayout · ElectricDeviceLayout</text>
 <text class="type" x="18" y="158">BearingLayout · VesselLayout</text>
 </g>
-<g transform="translate(612 648)"><rect y="30" width="456" height="152" rx="5" fill="#fff" stroke="#155348" stroke-width="2"/><path fill="#155348" d="M0 32V5Q0 0 5 0H108L120 14V32Z"/><text class="tab" x="16" y="22">engine/</text><text class="name" x="18" y="64">Engine assembly</text>
+<g transform="translate(612 648)"><rect y="30" width="456" height="152" rx="5" fill="#fff" stroke="#155348" stroke-width="2"/><path fill="#155348" d="M0 32V5Q0 0 5 0H108L120 14V32Z"/><text class="tab" x="16" y="22">engine/</text><text class="name" x="18" y="64">Engine simulation</text>
 <text class="type" x="18" y="96">CombustionEngine · EngineSceneState</text>
-<text class="type" x="18" y="127">V8AircraftEngineParameters</text>
-<text class="type" x="18" y="158">V12AircraftEngineParameters</text>
+<text class="type" x="18" y="127">StarterMotorParameters</text>
+<text class="type" x="18" y="158">EngineSceneModel</text>
 </g>
 <g transform="translate(1178 648)"><rect y="30" width="456" height="152" rx="5" fill="#fff" stroke="#267363" stroke-width="2"/><path fill="#267363" d="M0 32V5Q0 0 5 0H132L144 14V32Z"/><text class="tab" x="16" y="22">workshop/</text><text class="name" x="18" y="64">Stand &amp; hangar</text>
 <text class="type" x="18" y="96">Layout · SmokeRake · FlowObstacle</text>

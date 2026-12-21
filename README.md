@@ -73,6 +73,10 @@ The console, recorder and switchboard are offscreen captures from one V8 run. Bo
 
 ## XML format
 
+Startup and the desk's previous/next buttons read the selected XML file from the engines directory beside the executable. The files are the only stock designs; there is no compiled-in engine fallback. To try an edit while the workshop is running, change the deployed file, switch away and switch back. Reset keeps the current drawing and its edits. If a replacement cannot be loaded, the current engine keeps running.
+
+For permanent changes, edit the [source drawings](engines/) and build the application. Even an XML-only build refreshes the deployed copies. Save custom drawings under different names to keep them separate from these copies.
+
 The [V8](engines/v8.xml), [V12](engines/v12.xml) and [50 cc two-stroke](engines/two-stroke.xml) use the same loader as your own files. Each version-1 `<engine>` has a self-contained `<assembly>`. The model name selects the workshop stand, not an engine constructor. Gas volumes include their starting charge and wall properties. Passages, cams and instrument connections use zero-based indices. The layout lists cylinder positions, shafts, shell primitives and finishes, pipe routes, devices and wires. Component roles select shared symbols and 3D geometry. The drawing holds card positions and label overrides.
 
 Scalar fields are attributes, lists use ordered `<item>` elements, and missing optional hardware is explicitly marked `absent="true"`. Units are indicated in field names. The [document model](src/editor/engine_document.hpp) and [assembly code](src/editor/engine_document.cpp) define the required fields and their interpretation.
@@ -172,6 +176,8 @@ The lamp draws from the cart, so it can dim when the connected engine winds the 
 ### Drivetrain and mounts
 
 Cylinder pressure drives the crank through the connecting rods. Piston mass matters in both directions: the gas accelerates the pistons, and the crank must move and reverse them. The crank and propeller exchange torque through the clutch and gearing. Their changing reaction torque and the reciprocating forces rock the block on damped mounts. The block's mass and moments of inertia reflect its layout.
+
+The desk drawing and the 3D hub use the same blade count and root dimensions. Each adjustable blade sits in a recessed socket with a retaining collar. A fixed wooden propeller instead has a laminated centre and a bolted metal plate. The governor housing sits behind the rotating backplate.
 
 The desk reports the mass and polar moment of **all blades**, excluding the hub. The [propeller model](src/mechanics/propeller.hpp) integrates the profile area along each blade from shank to tip. It uses effective densities of 2,700 kg/m³ for aluminium, 1,550 kg/m³ for composite and 650 kg/m³ for wood. These are engineering estimates, not measured historical propeller data. XML stores the material, geometry and bare hub/shaft inertia, not the derived blade load. The [driveshaft](src/mechanics/driveshaft.hpp) adds the blades' inertia to the hub and shaft. The [gearbox](src/mechanics/transmission.hpp) reflects that total divided by the square of the crank-to-prop speed ratio. The crankshaft's own inertia stays unchanged.
 

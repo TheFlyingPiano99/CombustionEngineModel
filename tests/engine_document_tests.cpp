@@ -13,94 +13,6 @@ void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
 
-// The old constructors are reference fixtures only. --export regenerates the
-// three portable workshop drawings; normal tests always read the checked-in XML.
-template<class Parameters>
-Document capture(Engine& engine, const Parameters& p) {
-    Document d{};
-    d.layout = *engine.getEngineLayout();
-    d.design = engine_editor::designOf(p);
-    for (std::size_t i = 0; i < engine.getPipeComponentCount(); ++i) {
-        const auto& v = engine.getPipeComponent(i);
-        d.volumes.push_back({v.getComposition(), v.getVolume_m3(), v.getWallTemperature_Kelvin(),
-            v.getWallHeatCapacity_J_K(), v.getExternalHeatTransfer_W_K(), v.getExternalTemperature_Kelvin(),
-            v.hasFixedState()});
-    }
-    const auto index = [&](const auto& pipe) {
-        for (std::size_t i = 0; i < d.volumes.size(); ++i)
-            if (&pipe == &engine.getPipeComponent(i)) return i;
-        throw std::runtime_error("Missing volume");
-    };
-    for (std::size_t i = 0; i < engine.getGasConnectionCount(); ++i) {
-        const auto& g = engine.getGasConnection(i);
-        d.passages.push_back({index(g.getFirstComponent()), index(g.getSecondComponent()),
-                              g.getOpeningArea_m2(), g.getDischargeCoefficient()});
-    }
-    d.throttleOpening = p.throttle;
-    d.mixture = p.mixture;
-    d.block = p.block;
-    d.starter = p.starter;
-    d.inertiaStarter = p.inertiaStarter;
-    d.crankAngle_rad = engine.getCrankshaftAngle_rad();
-    d.crankSpeed_rad_s = p.initialSpeed_rad_s;
-    d.crankFriction = p.frictionCoefficient_Nms;
-    d.propeller = *engine.getPropellerParameters();
-    d.hubX_m = p.propellerHubX_m;
-    d.electrical = p.electrical;
-    d.ignition = {unsigned(engine.getMagnetoCount()), 4 * std::numbers::pi_v<float>, p.ignitionAdvance_rad,
-        p.sparkDuration_rad, p.magnetoMaxVoltage_V, p.magnetoCornerSpeed_rad_s, p.magnetoPeakDragTorque_Nm};
-    if constexpr (requires { p.bankAngle_rad; }) {
-        d.crankInertia = p.crankshaftInertia_kgm2;
-        d.hubShaftInertia = p.hubShaftInertia_kgm2;
-        d.shaftFriction = p.propellerBearingFriction_Nms;
-        d.ratio = p.reductionGearRatio;
-        d.carburettor = p.carburettor;
-        d.pitchMode = p.propellerPitchMode;
-        d.governorRPM = p.propellerGovernorEngineRPM;
-        d.oil = p.oilSystem;
-        d.coolant = p.coolantSystem;
-        d.exhaustPipes = {0, 1};
-        d.tailpipes = {0, 1};
-        d.intake = 2;
-        for (const auto& v : d.layout.valves)
-            d.cams.push_back({2 + 2 * v.cylinder + v.exhaust, v.diameter_m, v.maxLift_m, v.opening_rad,
-                              v.duration_rad, v.crankOffset_rad, v.camToCrankRatio});
-        if constexpr (requires { p.supercharger; }) {
-            d.name = "V12 AIRCRAFT ENGINE";
-            d.model = EngineSceneModel::v12;
-            d.throttle = V12Connection::throttle;
-            d.blower = Blower{p.supercharger, V12Connection::firstStage, V12Connection::secondStage};
-            d.ranges = {5500, 500, 1700, 2650, 3000, 3050, 1600, 200, 250, 50, 5000};
-        } else {
-            d.name = "V8 AIRCRAFT ENGINE";
-            d.model = EngineSceneModel::v8;
-            d.throttle = V8Connection::throttle;
-        }
-    } else {
-        d.name = "50 CC TWO-STROKE";
-        d.model = EngineSceneModel::singleTwoStroke;
-        d.ranges = {8000, 1000, 3000, 6500, 7000, 7600, 2, .5f, 2, .5f, 7000};
-        d.tailpipes.fill(TwoStrokeConnection::tailpipe);
-        d.exhaustPipes.fill(TwoStrokePipe::exhaust);
-        d.intake = TwoStrokePipe::intake;
-        d.throttle = TwoStrokeConnection::throttle;
-        d.carburettor = *p.carburettor;
-        d.crankInertia = p.flywheelInertia_kgm2;
-        d.hubShaftInertia = p.driveshaftInertia_kgm2;
-        d.shaftFriction = p.driveshaftFrictionCoefficient_Nms;
-        d.ratio = p.transmissionGearRatio;
-        d.governorRPM = 6000;
-        d.ignition.cycle_rad /= 2;
-        d.scavenging = Scavenging{TwoStrokePipe::crankcase, TwoStrokeConnection::transferPort,
-            p.crankcaseCompressionRatio, p.transferPortWidth_m, p.transferPortEdgeDrop};
-        d.cams = {{TwoStrokeConnection::exhaustValve, p.exhaustValveDiameter_m, p.exhaustValveMaxLift_m,
-                   p.exhaustValveOpening_rad, p.exhaustValveDuration_rad, 0, 1},
-                  {TwoStrokeConnection::intakeValve, p.intakeValveDiameter_m, p.intakeValveMaxLift_m,
-                   p.intakeValveOpening_rad, p.intakeValveDuration_rad, 0, 1}};
-    }
-    return d;
-}
-
 void checkMasterVolume() {
     MasterVolume engine(48000), workshop(44100);
     MasterVolume::setGain(.25f);
@@ -195,6 +107,28 @@ void checkGovernor(Document d) {
     const auto snapshot = engine.getEngineSceneState(d.exhaustPipes, d.tailpipes, true);
     require(snapshot.layout->governor && snapshot.governor && snapshot.governor->pumpFlow_m3_s == 0,
             "A stopped hub cannot drive the governor pump");
+    const auto& mount = *snapshot.layout->governor;
+    const auto back = d.hubX_m - .5f * d.propeller.diameter_m * d.propeller.hubGeometry().rear;
+    require(mount.centre_m[0] + mount.radius_m < back, "Governor intersects the rotating backplate");
+    if (d.model == EngineSceneModel::v8) {
+        for (const auto& route : snapshot.layout->pipes) {
+            if (!isCoolantPipe(route.role)) continue;
+            for (std::size_t i = 0; i < route.path_m.size(); ++i)
+                require(route.path_m[i][0] + .5f * route.diameterAt_m(i) < back, "Coolant pipe enters propeller sweep");
+        }
+    }
+    for (unsigned count = 2; count <= 8; ++count) {
+        auto blades = d.propeller;
+        blades.bladeCount = count;
+        const auto hub = blades.hubGeometry();
+        require(hub.bore < hub.radius * std::sin(std::numbers::pi_v<float> / count)
+                && hub.rootRadius() < hub.bore && hub.bore < hub.halfWidth
+                && hub.halfWidth < hub.rear && hub.rootStation() < hub.shoulderStation(),
+                "Blade sockets must fit within separate sectors of the barrel");
+        blades.material = BladeMaterial::wood;
+        blades.variablePitch = false;
+        require(blades.hubGeometry().integralWood, "Fixed wood blades must share a solid centre");
+    }
     const auto graph = engine_schematic::makeGraph(snapshot);
     const auto gov = engine_editor::PartRef{engine_editor::PartKind::governor, 0};
     const auto node = std::ranges::find(graph.nodes, std::optional{gov}, &engine_schematic::Node::part);
@@ -283,17 +217,19 @@ int main(int argc, char** argv) try {
     checkMasterVolume();
     checkWorkshopSound();
     const std::filesystem::path dir(argv[1]);
-    const bool exporting = argc == 3 && std::string_view(argv[2]) == "--export";
-    const auto check = [&](auto p, auto create, const char* file) {
-        auto stock = create(p);
-        if (exporting) save(capture(stock, p), dir / file);
-        auto d = load(dir / file);
+    const auto check = [&](std::size_t index, std::size_t cylinders) {
+        auto d = loadStock(dir, index);
+        auto stock = d.assemble(d.design);
+        const auto saved = std::filesystem::current_path() / "cold-start-test.xml";
+        save(d, saved);
+        d = load(saved);
+        std::filesystem::remove(saved);
         std::cout << d.name << std::endl;
         checkGovernor(d);
         auto fresh = d.assemble(d.design);
         const auto layout = fresh.getEngineLayout();
         const auto original = stock.getEngineLayout();
-        require(layout->cylinders.size() == original->cylinders.size() && layout->pipes.size() == original->pipes.size()
+        require(layout->cylinders.size() == cylinders && layout->cylinders.size() == original->cylinders.size() && layout->pipes.size() == original->pipes.size()
                 && layout->wires.size() == original->wires.size() && layout->shell.size() == original->shell.size()
                 && fresh.getGasConnectionCount() == stock.getGasConnectionCount(), "Incomplete assembly");
         for (auto* engine : {&stock, &fresh}) {
@@ -352,15 +288,25 @@ int main(int argc, char** argv) try {
         std::filesystem::remove(temp);
         require(rejected, "Incomplete XML accepted");
     };
-    V8AircraftEngineParameters<float> v8;
-    v8.throttle = .1f;
-    check(v8, createV8AircraftEngine<float>, "v8.xml");
-    V12AircraftEngineParameters<float> v12;
-    v12.throttle = .02f;
-    check(v12, createV12AircraftEngine<float>, "v12.xml");
-    auto single = twoStrokePropellerEngineParameters<float>();
-    single.throttle = .1f;
-    check(single, createTwoStrokeEngine<float>, "two-stroke.xml");
+    check(0, 8);
+    check(1, 12);
+    check(2, 1);
+
+    // Revisit a stock slot after replacing its file. Neither its previous contents
+    // nor its filename may decide which engine is assembled.
+    const auto folder = std::filesystem::current_path() / "engine-cycle-test";
+    std::filesystem::create_directories(folder);
+    const auto file = folder / "v8.xml";
+    save(loadStock(dir, 0), file);
+    require(loadStock(folder, 0).layout.cylinders.size() == 8, "Unexpected first selection");
+    save(loadStock(dir, 2), file);
+    const auto changed = loadStock(folder, 0);
+    require(changed.assemble(changed.design).getEngineLayout()->cylinders.size() == 1, "Cached stock design");
+    std::filesystem::remove(file);
+    std::filesystem::remove(folder);
+    bool missing = false;
+    try { loadStock(folder, 0); } catch (const std::runtime_error&) { missing = true; }
+    require(missing, "Missing file must not fall back to a built-in engine");
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

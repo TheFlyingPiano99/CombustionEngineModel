@@ -4,6 +4,7 @@
 #include <pugixml.hpp>
 #include <charconv>
 #include <fstream>
+#include <limits>
 #include <type_traits>
 
 namespace engine_document {
@@ -76,7 +77,8 @@ namespace {
             } else {
                 boost::pfr::for_each_field_with_name(value, [&](std::string_view key, auto& member) {
                     // Valves and the governor mount are derived from the fitted hardware.
-                    if constexpr (std::is_same_v<T, EngineLayout<float>>) if (key == "valves" || key == "governor") return;
+                    if constexpr (std::is_same_v<T, EngineLayout<float>> || std::is_same_v<T, EngineLayout<double>>)
+                        if (key == "valves" || key == "governor") return;
                     field<reading>(node, key.data(), member);
                 });
             }
@@ -84,7 +86,8 @@ namespace {
     }
 }
 
-Document load(const std::filesystem::path& path) {
+template<class T>
+BasicDocument<T> load(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
     if (!input || input.tellg() > 8 * 1024 * 1024) throw std::runtime_error("Cannot read engine or file exceeds 8 MiB");
     input.seekg(0);
@@ -120,14 +123,31 @@ Document load(const std::filesystem::path& path) {
         auto maximum = ranges.attribute("tachometerMaximum_rpm");
         if (aircraft && maximum.as_float() > 0 && maximum.as_float() < 5000) maximum = 5500;
     }
-    Document result{};
+    BasicDocument<T> result{};
     field<true>(root, "assembly", result);
+    // Drawings saved by the workshop use single-precision fractions. Remove only
+    // rounding error when reading them into a more precise solver; its physical
+    // validation still rejects negative fractions and malformed compositions.
+    if constexpr (std::is_same_v<T, double>) {
+        for (auto& volume : result.volumes) {
+            auto& c = volume.charge;
+            const auto fractions = {&c.liquidFuelFraction, &c.vaporisedFuelFraction, &c.gasFuelFraction,
+                                    &c.exhaustGasFraction, &c.oxygenFraction, &c.inertGasFraction};
+            T total = 0;
+            for (auto fraction : fractions) total += *fraction;
+            if (std::abs(total - 1) <= std::numeric_limits<float>::epsilon())
+                for (auto fraction : fractions) *fraction /= total;
+        }
+    }
     if (migrateInertia && result.hubShaftInertia > 0) {
         const float fraction = model == "v12" ? 3.f / 80.f : model == "v8" ? 2.25f / 8.f : .0046f / .006f;
         result.hubShaftInertia *= fraction;
     }
     return result;
 }
+
+template BasicDocument<float> load<float>(const std::filesystem::path&);
+template BasicDocument<double> load<double>(const std::filesystem::path&);
 
 void save(const Document& document, const std::filesystem::path& path) {
     pugi::xml_document xml;

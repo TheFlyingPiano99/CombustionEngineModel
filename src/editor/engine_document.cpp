@@ -6,7 +6,8 @@ namespace {
         if (!valid) throw std::invalid_argument(message);
     }
 
-    void validate(const Document& d) {
+    template<class T>
+    void validate(const BasicDocument<T>& d) {
         const auto count = d.layout.cylinders.size();
         require(!d.name.empty() && count > 0 && count <= 32 && d.ignition.magnetos <= 4
                 && d.ignition.cycle_rad > 0 && d.volumes.size() <= 256 && d.passages.size() <= 512,
@@ -46,18 +47,19 @@ namespace {
 
 // Build the solver graph in dependency order. No lookup of a stock engine,
 // factory, layout generator or previously running machine is involved.
-CombustionEngine<float> Document::assemble(const engine_editor::Design<float>& dimensions) const {
+template<class T>
+CombustionEngine<T> BasicDocument<T>::assemble(const engine_editor::Design<T>& dimensions) const {
     validate(*this);
     require(dimensions.bore_m > 0 && dimensions.stroke_m > 0 && dimensions.rodRatio > .5f
             && dimensions.compressionRatio > 1 && dimensions.pistonMass_kg > 0, "Invalid cylinder dimensions");
-    CombustionEngine<float> engine(std::size_t(0));
+    CombustionEngine<T> engine(std::size_t(0));
     for (const auto& v : volumes) {
-        PipeComponent<float> pipe(v.charge, v.wall_K, v.volume_m3);
+        PipeComponent<T> pipe(v.charge, v.wall_K, v.volume_m3);
         pipe.setWallThermalProperties(v.capacity_J_K, v.conductance_W_K, v.ambient_K);
         pipe.setFixedState(v.reservoir);
         engine.addPipeComponent(std::move(pipe));
     }
-    GasConnection<float>* port = nullptr;
+    GasConnection<T>* port = nullptr;
     for (std::size_t i = 0; i < passages.size(); ++i) {
         const auto& p = passages[i];
         auto& connection = engine.connecttPipeComponents(p.from, p.to, p.area_m2, p.discharge);
@@ -76,12 +78,12 @@ CombustionEngine<float> Document::assemble(const engine_editor::Design<float>& d
 
     std::vector<unsigned> numbers;
     std::vector<std::size_t> jackets;
-    std::vector<float> firing;
-    const float area = std::numbers::pi_v<float> * dimensions.bore_m * dimensions.bore_m / 4;
-    const float swept = area * dimensions.stroke_m;
+    std::vector<T> firing;
+    const T area = std::numbers::pi_v<T> * dimensions.bore_m * dimensions.bore_m / 4;
+    const T swept = area * dimensions.stroke_m;
     for (const auto& c : layout.cylinders) {
         std::optional<std::size_t> crankcase;
-        float caseClearance = 0;
+        T caseClearance = 0;
         if (scavenging) {
             require(port && scavenging->compression > 1, "Invalid scavenging port");
             crankcase = scavenging->crankcase;
@@ -90,8 +92,8 @@ CombustionEngine<float> Document::assemble(const engine_editor::Design<float>& d
         auto& cylinder = engine.addCylinder(c.chamberPipe, dimensions.stroke_m, area,
             swept / (dimensions.compressionRatio - 1), crankcase, caseClearance, dimensions.pistonMass_kg);
         if (port) cylinder.addPort(*port, scavenging->width_m, scavenging->edgeDrop, true);
-        const float bank = dimensions.bankAngle_rad && design.bankAngle_rad
-            ? c.bankAngle_rad + std::copysign(.5f, c.bankAngle_rad) * (*dimensions.bankAngle_rad - *design.bankAngle_rad)
+        const T bank = dimensions.bankAngle_rad && design.bankAngle_rad
+            ? c.bankAngle_rad + std::copysign(T(.5), c.bankAngle_rad) * (*dimensions.bankAngle_rad - *design.bankAngle_rad)
             : c.bankAngle_rad;
         engine.connectPiston(cylinder, c.crankOffset_rad, dimensions.rodRatio, bank, c.axialPosition_m);
         numbers.push_back(c.number);
@@ -111,15 +113,15 @@ CombustionEngine<float> Document::assemble(const engine_editor::Design<float>& d
     engine.setCylinderNumbers(numbers);
     for (const auto& v : cams)
         engine.addValve(v.passage, v.diameter_m, v.lift_m, v.opening_rad, v.duration_rad, v.offset_rad, v.ratio);
-    const auto wrap = [](float angle, float period) {
-        const float phase = std::fmod(angle, period);
+    const auto wrap = [](T angle, T period) {
+        const T phase = std::fmod(angle, period);
         return phase < 0 ? phase + period : phase;
     };
     for (unsigned side = 0; side < ignition.magnetos; ++side) {
         auto& m = engine.addMagneto(wrap(firing.front(), ignition.cycle_rad), ignition.duration_rad,
             ignition.voltage_V, ignition.corner_rad_s, ignition.drag_Nm, firing.size(), ignition.cycle_rad);
         for (std::size_t i = 0; i < firing.size(); ++i)
-            engine.addSparkplug(jackets[i], wrap(firing[i], 2 * std::numbers::pi_v<float>),
+            engine.addSparkplug(jackets[i], wrap(firing[i], 2 * std::numbers::pi_v<T>),
                                 ignition.duration_rad, &m, m.getDistributorOutput(firing[i]));
     }
     auto& drive = engine.addDriveshaft(hubShaftInertia, shaftFriction, ratio);
@@ -141,4 +143,7 @@ CombustionEngine<float> Document::assemble(const engine_editor::Design<float>& d
     engine.setLayout(layout);
     return engine;
 }
+
+template struct BasicDocument<float>;
+template struct BasicDocument<double>;
 }

@@ -366,7 +366,7 @@ Topology<T> build(const EngineLayout<T>& layout, const fluid_circuit::Report& re
                 }
             }
             if (atVessel) {
-                // Factory routes attach their first end to port A and last end to port B.
+                // Stock routes attach their first end to port A and last end to port B.
                 // This selects the vessel pin; signed flow through the pipe is still solved.
                 nodes.join(node, end == 1 ? vessel->inlet : vessel->outlet);
             } else if (port.kind == Kind::engine) {
