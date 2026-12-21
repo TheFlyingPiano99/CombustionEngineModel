@@ -1283,16 +1283,23 @@
               </item>
               <item>
                 <value>
-                  <item value="0.44" />
-                  <item value="0" />
+                  <item value="0.295" />
+                  <item value="0.075" />
                   <item value="0.14" />
                 </value>
               </item>
               <item>
                 <value>
-                  <item value="0.44" />
+                  <item value="0.295" />
+                  <item value="0.075" />
+                  <item value="0.64" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.36" />
                   <item value="0" />
-                  <item value="0.6" />
+                  <item value="0.64" />
                 </value>
               </item>
               <item>

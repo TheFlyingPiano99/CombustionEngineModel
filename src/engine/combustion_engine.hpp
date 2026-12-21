@@ -197,6 +197,7 @@ public:
             state.bladeType = parameters.bladeType;
             state.bladeMaterial = parameters.material;
             state.spinner = parameters.spinner;
+            state.variablePitch = parameters.variablePitch;
             state.propellerHubX_m = propeller->getHubPosition_m();
             state.propellerPitchOffset_rad = propeller->getPitchOffset_rad();
             if (propeller->hasVariablePitch()) {
@@ -2069,7 +2070,14 @@ public:
             g.drive_m[0] = std::lerp(shaft.from_m[0], shaft.to_m[0], T(.45));
             if (shaft.role == ShaftRole::propeller) break;
         }
-        g.centre_m = {g.drive_m[0], -T(2.6)*r, T(2.7)*r};
+        // Keep the entire stationary housing aft of the rotating backplate and blade shoulders.
+        // The drive still picks up on the shaft; oil enters the ram through the hollow spindle.
+        const auto& blades = prop->getParameters();
+        const auto hub = blades.hubGeometry();
+        const T tip = blades.diameter_m / T(2);
+        const T clearance = tip * std::max(T(hub.rear) + T(.012), T(.09) * blades.chordScale);
+        const T mountX = std::min(g.drive_m[0], x - clearance - r);
+        g.centre_m = {mountX, -std::max(T(2.8)*r, T(.126)*tip), T(2.6)*r};
         // Tee into the foremost live pressure feed, never a scavenge return.
         const auto& ports = oilNetwork.topology.enginePorts;
         for (std::size_t i = 0; i < ports.size(); ++i) {
@@ -3053,13 +3061,14 @@ EngineLayout<T> v12EngineLayout(const std::vector<CylinderLayout<T>>& cylinders,
     layout.pipes.push_back({PipeRole::intake, V12Pipe::interstage,
                             {P{T(-0.82), T(0), blowerZ + blower.tipRadius_m[0]}, P{T(-0.82), T(0), T(0.24)}, P{T(-0.715), T(0), T(0.24)},
                              P{T(-0.715), T(0), blowerZ + blower.tipRadius_m[1]}},
-                            T(0.08), {}, true});
+                            T(0.08), {T(0.05), T(0.08), T(0.08), T(0.05)}, true});
+    // Narrow the necks where they enter the casing so the pipes stay between the two end plates.
     for (const T s : {T(-1), T(1)}) {
         layout.pipes.push_back({PipeRole::intake, V12Pipe::intake,
                                 {P{T(-0.715), T(0.10) * s, T(0.08)}, P{T(-0.715), T(0.10) * s, T(0.25)},
                                  P{T(-0.62), T(0.10) * s, T(0.25)}, P{T(-0.55), T(0.05) * s, T(0.30)},
                                  P{T(-0.55), T(0), T(0.30)}},
-                                T(0.09), {}, true});
+                                T(0.09), {T(0.045), T(0.09), T(0.09), T(0.09), T(0.09)}, true});
     }
     layout.pipes.push_back({PipeRole::airInlet, V12Pipe::airInlet,
                             {P{T(0.30), T(0), T(-0.37)}, P{T(-0.72), T(0), T(-0.33)}, P{T(-0.80), T(0), T(-0.29)}},
@@ -3619,9 +3628,11 @@ EngineLayout<T> v8EngineLayout(const std::vector<CylinderLayout<T>>& cylinders, 
                                  P{T(0.26), T(0.10) * s, hotTee[2]}, hotTee},
                                 T(0.03)});
     }
+    // Return up the back of the radiator, clear of the rotating roots and the centre strut.
+    const T returnX = radiator[0] - radiatorHalf[0] - T(.03);
     layout.pipes.push_back({PipeRole::coolant, std::nullopt,
-                            {hotTee, P{T(0.44), T(0), hotTee[2]}, P{T(0.44), T(0), radiatorTop},
-                             P{radiator[0], T(0), radiatorTop}}, T(0.03)});
+                            {hotTee, P{returnX, T(.075), hotTee[2]}, P{returnX, T(.075), radiatorTop + T(.04)},
+                             P{radiator[0], T(0), radiatorTop + T(.04)}, P{radiator[0], T(0), radiatorTop}}, T(0.03)});
     layout.pipes.push_back({PipeRole::coolantBypass, std::nullopt,
                             {hotTee, P{T(0.36), T(0), T(-0.09)}, pumpInlet}, T(0.024)});
 

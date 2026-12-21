@@ -84,7 +84,7 @@ namespace {
         auto airflow = std::make_unique<CFD_simulation>(test_stand::airflowSettings(
             profile.model, profile.propeller.diameter_m,
             test_stand::makeEngineer(profile.model, profile.propeller.diameter_m), *engine.getEngineLayout(), {},
-            profile.propeller.spinner, profile.hubX_m));
+            profile.propeller.spinner, profile.hubX_m, profile.propeller.hubGeometry()));
         engine.setPropellerAirflowCoupling(airflow->getCoupling());
         return airflow;
     }
@@ -503,9 +503,8 @@ int main(int argc, char** argv) {
                 const auto& next = *input.applyPropeller;
                 engine.reconfigurePropeller(next);
                 if (input.appliedRatio != profile.ratio) engine.setTransmissionGearRatio(input.appliedRatio);
-                if (next.spinner != profile.propeller.spinner)
-                    airflow->setObstacleGroup(test_stand::spinnerObstacleGroup,
-                        test_stand::spinnerObstacles(profile.hubX_m, next.diameter_m, next.spinner));
+                airflow->setObstacleGroup(test_stand::spinnerObstacleGroup,
+                    test_stand::spinnerObstacles(profile.hubX_m, next.diameter_m, next.spinner, next.hubGeometry()));
                 if (!next.variablePitch) {
                     profile.pitchMode = PropellerPitchMode::manual;
                     profile.commandedOffset_rad = 0;

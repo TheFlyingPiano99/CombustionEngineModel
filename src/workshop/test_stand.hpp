@@ -376,24 +376,15 @@ namespace test_stand {
         return {x, {y - half, z}, {y + half, z}, 15, true};
     }
 
-    /*
-        The propeller spinner and its backplate, sized on the V8's 2.1 m propeller: x of the backplate's rear face,
-        of the cone's base and of its tip, and the radius, in the block frame (m).
-    */
-    struct Spinner {
-        float backplateX_m, baseX_m, tipX_m, radius_m;
-    };
-
-    inline Spinner spinner(float hub, float propellerDiameter_m) {
-        const float k = propellerDiameter_m / 2.1f / unitsPerMeter;
-        return {hub - 0.28f * k, hub - 0.18f * k, hub + 0.77f * k, 0.56f * k};
-    }
-
-    inline std::vector<CFD_simulation::Obstacle> spinnerObstacles(float hubX_m, float propellerDiameter_m,
-                                                                  SpinnerShape shape) {
+    // Axisymmetric envelope of the rotating hub. Sockets are below the CFD cell scale.
+    inline std::vector<CFD_simulation::Obstacle> spinnerObstacles(float hubX_m, float diameter_m,
+                                                                  SpinnerShape shape, PropellerHub hub) {
         using Obstacle = CFD_simulation::Obstacle;
         std::vector<Obstacle> parts;
-        const auto cone = spinner(hubX_m, propellerDiameter_m);
+        const float tip = .5f * diameter_m;
+        const float base = hubX_m + hub.halfWidth * tip;
+        const float nose = hubX_m + hub.nose * tip;
+        const float radius = hub.radius * tip;
         const auto spinnerPart = [&](float from, float to, float r0, float r1) {
             Obstacle obstacle{Obstacle::Shape::cylinder, {from, 0, 0}, {to, 0, 0}, r0, true};
             obstacle.radiusB_m = r1;
@@ -401,10 +392,11 @@ namespace test_stand {
             obstacle.group = spinnerObstacleGroup;
             parts.push_back(obstacle);
         };
-        // Approximate the selected spinner profile with two frustums.
-        const float mid = cone.baseX_m + 0.6f * (cone.tipX_m - cone.baseX_m);
-        spinnerPart(cone.backplateX_m, mid, cone.radius_m, cone.radius_m * spinnerProfile(shape, .6f));
-        spinnerPart(mid, cone.tipX_m, cone.radius_m * spinnerProfile(shape, .6f), 0.0f);
+        spinnerPart(hubX_m - hub.rear * tip, base, radius, radius);
+        const float cap = hub.integralWood ? .32f * radius : radius;
+        const float mid = std::lerp(base, nose, .6f);
+        spinnerPart(base, mid, cap, cap * spinnerProfile(shape, .6f));
+        spinnerPart(mid, nose, cap * spinnerProfile(shape, .6f), 0.f);
         return parts;
     }
 
@@ -419,7 +411,8 @@ namespace test_stand {
                                              const EngineerGirl& engineer, const EngineLayout<T>& engine,
                                              const FlowObstaclePose& obstaclePose = {},
                                              SpinnerShape shape = SpinnerShape::ogive,
-                                             std::optional<float> hubX_m = {}) {
+                                             std::optional<float> hubX_m = {},
+                                             PropellerHub hub = propellerHub(3, BladeType::standard, 1, BladeMaterial::aluminium, true)) {
         using Obstacle = CFD_simulation::Obstacle;
         using Vec3 = CFD_simulation::Vec3;
         const auto stand = layout(model);
@@ -476,7 +469,7 @@ namespace test_stand {
                 settings.obstacles.push_back(obstacle);
             }
         }
-        for (auto part : spinnerObstacles(hubX_m.value_or(stand.propellerHubX_m), propellerDiameter_m, shape))
+        for (auto part : spinnerObstacles(hubX_m.value_or(stand.propellerHubX_m), propellerDiameter_m, shape, hub))
             settings.obstacles.push_back(part);
         for (auto part : engineer.airflowObstacles()) {
             part.group = engineerObstacleGroup;

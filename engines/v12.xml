@@ -1324,7 +1324,12 @@
                 </value>
               </item>
             </path_m>
-            <diameters_m />
+            <diameters_m>
+              <item value="0.05" />
+              <item value="0.08" />
+              <item value="0.08" />
+              <item value="0.05" />
+            </diameters_m>
             <oilCasePorts>
               <item value="gallery" />
               <item value="gallery" />
@@ -1371,7 +1376,13 @@
                 </value>
               </item>
             </path_m>
-            <diameters_m />
+            <diameters_m>
+              <item value="0.045" />
+              <item value="0.09" />
+              <item value="0.09" />
+              <item value="0.09" />
+              <item value="0.09" />
+            </diameters_m>
             <oilCasePorts>
               <item value="gallery" />
               <item value="gallery" />
@@ -1418,7 +1429,13 @@
                 </value>
               </item>
             </path_m>
-            <diameters_m />
+            <diameters_m>
+              <item value="0.045" />
+              <item value="0.09" />
+              <item value="0.09" />
+              <item value="0.09" />
+              <item value="0.09" />
+            </diameters_m>
             <oilCasePorts>
               <item value="gallery" />
               <item value="gallery" />

@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <numbers>
 
 // The desk, renderer, blade-element solver and CFD all use these same profiles.
 enum class BladeType { standard, paddle, tapered, wooden };
@@ -49,6 +50,28 @@ inline PropellerBladeStation bladeSection(BladeType type, float radius) {
     default: break;
     }
     return s;
+}
+
+// All dimensions relative to tip radius. The root must turn inside the opening at
+// any collective angle, and adjacent ferrules must leave a web of casing between them.
+struct PropellerHub {
+    float radius, bore, halfWidth, rear, nose;
+    bool integralWood;
+    float rootRadius() const { return bore * (integralWood ? 1.f : .76f); }
+    float rootStation() const { return radius + (integralWood ? 0.f : .012f); }
+    float shoulderStation() const { return std::max(.18f, rootStation() + .036f); }
+};
+
+inline PropellerHub propellerHub(unsigned count, BladeType type, float chordScale,
+                                 BladeMaterial material, bool variable) {
+    const bool wood = material == BladeMaterial::wood && !variable;
+    const auto root = bladeSection(type, .18f);
+    const float desired = .54f * root.chordFraction * chordScale * std::sqrt(root.thicknessRatio / .70f);
+    const float spacing = std::sin(std::numbers::pi_v<float> / float(std::max(2u, count)));
+    const float radius = std::clamp(desired / (.84f * spacing), wood ? .11f : .15f, .18f);
+    const float bore = std::min({desired, .84f * radius * spacing, .063f});
+    const float half = std::max(wood ? .054f : .060f, bore + .008f);
+    return {radius, bore, half, std::max(.076f, half + .009f), wood ? half + .085f : .209f, wood};
 }
 
 // Normal offsets at a fractional chord, shared by the mesh and the 75% drawing.

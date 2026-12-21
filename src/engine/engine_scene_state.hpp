@@ -133,6 +133,7 @@ struct EngineSceneState {
     BladeType bladeType = BladeType::standard;
     BladeMaterial bladeMaterial = BladeMaterial::aluminium;
     SpinnerShape spinner = SpinnerShape::ogive;
+    bool variablePitch = true;
     T propellerHubX_m{};
     T propellerPitchOffset_rad{};           // pitch control angle, added to every blade section
     std::array<Exhaust, 2> exhaust;

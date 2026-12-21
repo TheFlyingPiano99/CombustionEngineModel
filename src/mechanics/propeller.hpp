@@ -180,6 +180,10 @@ struct PropellerParameters {
 
     BladeMaterial material = BladeMaterial::aluminium;
 
+    PropellerHub hubGeometry() const {
+        return propellerHub(bladeCount, bladeType, float(chordScale), material, variablePitch);
+    }
+
     struct BladeMass {
         T mass_kg{}, polar_kgm2{};
     };
