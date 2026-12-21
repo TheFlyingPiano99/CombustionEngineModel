@@ -263,7 +263,8 @@ struct VulkanEngineView::Impl {
     bool radioOn = false, tuningRadio = false;
     WorkshopPower powerSettings;
     bool adjustingVolume = false;
-    float radioFrequency_kHz = 950;
+    workshop_radio::Tuner tuner;
+    static constexpr Rectangle bandSwitch{608, 523, 204, 50};
     float radioSupply = 0;
     std::string radioMessage;
     bool mainMenu = true, enteredWorkshop = false, overlaysVisible = true, chromeCapture = false;
@@ -829,7 +830,13 @@ struct VulkanEngineView::Impl {
                 if (leftClick || uiInput.clicked[GLFW_MOUSE_BUTTON_RIGHT]) panelCapture = true;
             }
         }
+        bool bandClick = false;
         if (anchor == Anchor::radio) {
+            const bool overBand = CheckCollisionPointRec(uiInput.mouse, bandSwitch);
+            if (overBand && leftClick) {
+                tuner.toggleBand();
+                bandClick = true;
+            }
             if (!leftHeld) tuningRadio = adjustingVolume = false;
             const bool power = CheckCollisionPointCircle(uiInput.mouse, {255, 589}, 90);
             const bool knob = CheckCollisionPointCircle(uiInput.mouse, {1025, 589}, 115);
@@ -840,14 +847,15 @@ struct VulkanEngineView::Impl {
             const float change = (adjustingVolume && !leftClick ? (windowMouse.x - lastWindowMouse.x +
                 lastWindowMouse.y - windowMouse.y) / 220.f : 0) + (volume ? .05f * uiInput.wheel : 0);
             powerSettings.volume = std::clamp(powerSettings.volume + change, 0.f, 1.f);
-            if (power || knob || tuningRadio || volume || adjustingVolume) uiInput.cursor = MOUSE_CURSOR_POINTING_HAND;
-            const float movement = (tuningRadio && !leftClick ? windowMouse.x - lastWindowMouse.x +
-                lastWindowMouse.y - windowMouse.y : 0) + (knob ? 9 * uiInput.wheel : 0);
-            radioFrequency_kHz = std::clamp(radioFrequency_kHz + movement,
-                                            workshop_radio::minFrequency_kHz, workshop_radio::maxFrequency_kHz);
+            if (power || knob || tuningRadio || volume || adjustingVolume || overBand)
+                uiInput.cursor = MOUSE_CURSOR_POINTING_HAND;
+            const float drag = tuningRadio && !leftClick ? (windowMouse.x - lastWindowMouse.x +
+                lastWindowMouse.y - windowMouse.y) / 1100.f : 0;
+            tuner.turn(drag, knob ? uiInput.wheel : 0);
         }
         auto result = gui.readInput(magnetos, hasCooling, anchor == Anchor::desk, anchor == Anchor::desk || scene.getXRay(),
                                     anchor == Anchor::console);
+        if (bandClick) result.switchClicked = true;
         using Supply = EngineControlInput::SupplyControl;
         const auto adjust = [&](float& value, float step, float low, float high) {
             value = std::clamp(value + (result.decreaseSupply ? -step : step), low, high);
@@ -877,19 +885,50 @@ struct VulkanEngineView::Impl {
         gradientV(139, 372, 1002, 125, radioOn && radioSupply > 0.35f ? dial : Color{161, 150, 121, 255},
                   {169, 140, 87, 255});
         border({139, 372, 1002, 125}, 5, bakelite);
-        const auto at = [](float frequency) {
-            return 178 + 924 * (frequency - workshop_radio::minFrequency_kHz) /
-                               (workshop_radio::maxFrequency_kHz - workshop_radio::minFrequency_kHz);
+        const bool isFM = tuner.isFM(), liveRadio = tuner.isLive();
+        const auto& scale = workshop_radio::band(isFM);
+        const float tuned = tuner.frequency();
+        const auto at = [&](float f) { return 178 + 924 * (f - scale.low) / (scale.high - scale.low); };
+        const auto centered = [&](std::string caption, float x, float y, int size, Color ink) {
+            text(caption.c_str(), {x - textWidth(caption.c_str(), size) / 2, y}, size, ink);
         };
-        for (int f = 550; f <= 1500; f += 25) {
+        const int major = isFM ? 2000 : 200;
+        for (int f = isFM ? 87600 : 540; f <= scale.high; f += major / 10) {
             const float x = at(float(f));
-            line({x, 406}, {x, f % 100 == 0 ? 440.0f : 424.0f}, 3, bakelite);
+            line({x, 410}, {x, f % major == 0 ? 445.f : 425.f}, 2, bakelite);
+            if (liveRadio && f % major == 0)
+                centered(std::to_string(isFM ? f / 1000 : f), x, 451, 23, bakelite);
         }
-        for (const int f : workshop_radio::stationFrequencies_kHz) {
-            const auto caption = std::to_string(f);
-            text(caption.c_str(), {at(float(f)) - textWidth(caption.c_str(), 28) / 2, 448}, 28, bakelite);
+        std::string label = liveRadio ? "LIVE" : "SIMULATED";
+        if (const auto* channels = tuner.channels()) {
+            for (const auto& channel : *channels) {
+                const float x = at(float(channel.frequency));
+                line({x, 431}, {x, 444}, 4, {141, 54, 27, 255});
+            }
+            const auto signal = workshop_radio::reception(tuned, isFM, channels);
+            if (channels->empty()) label = "NO STATIONS ON THIS BAND";
+            if (signal.strength > 0) {
+                const auto& channel = (*channels)[signal.station];
+                label = channel.name + "  /  " + std::to_string(std::lround(channel.distanceKm)) + " km";
+                if (channel.assigned) label += "  /  VIRTUAL";
+            }
+        } else if (!liveRadio) {
+            for (int f : scale.local) {
+                const auto caption = isFM ? std::to_string(f / 1000) + "." + std::to_string(f / 100 % 10)
+                                          : std::to_string(f);
+                centered(caption, at(float(f)), 448, 28, bakelite);
+            }
         }
-        line({at(radioFrequency_kHz), 386}, {at(radioFrequency_kHz), 484}, 5, {150, 45, 26, 255});
+        if (textWidth(label.c_str(), 20) > 940) {
+            while (label.size() > 1 && textWidth(label.c_str(), 20) > 900) {
+                auto start = label.size() - 1;
+                while (start && (label[start] & 0xc0) == 0x80) --start;
+                label.resize(start);
+            }
+            label += "...";
+        }
+        centered(label, 640, 381, 20, bakelite);
+        line({at(tuned), 406}, {at(tuned), 484}, 5, {150, 45, 26, 255});
         const auto knob = [&](Vector2 center, float radius, float angle) {
             circle(center, radius + 10, brass);
             circle(center, radius, bakelite);
@@ -898,14 +937,21 @@ struct VulkanEngineView::Impl {
                  6, dial);
         };
         knob({255, 589}, 65, radioOn ? 0.63f : -0.63f);
-        knob({1025, 589}, 86, (at(radioFrequency_kHz) - 640) * 0.0055f);
+        knob({1025, 589}, 86, (at(tuned) - 640) * 0.0055f);
         text(radioOn ? "ON" : "OFF", {229, 685}, 30, dial);
         text("TUNING", {966, 701}, 33, dial);
-        const auto frequency = std::to_string(int(std::lround(radioFrequency_kHz))) + " kHz";
+        char frequency[32];
+        if (isFM) std::snprintf(frequency, sizeof(frequency), "%.2f MHz", tuned / 1000.f);
+        else std::snprintf(frequency, sizeof(frequency), "%.0f kHz", tuned);
         knob({467, 589}, 65, (powerSettings.volume - .5f) * 5);
         text("VOLUME", {401, 685}, 30, dial);
-        text("AM RECEIVER", {605, 554}, 30, dial);
-        text(frequency.c_str(), {644, 609}, 28, dial);
+        rounded(bandSwitch, .3f, 8, bakelite);
+        rounded({bandSwitch.x + (isFM ? 103.f : 3.f), bandSwitch.y + 3, 98, 44}, .25f, 8, brass);
+        centered("AM", 660, 536, 23, isFM ? dial : bakelite);
+        centered("FM", 760, 536, 23, isFM ? bakelite : dial);
+        centered(frequency, 710, 595, 28, dial);
+        if (radioOn && radioSupply > .35f && textWidth(radioMessage.c_str(), 16) < 310)
+            centered(radioMessage, 710, 644, 16, dial);
         circle({710, 695}, 12, radioOn && radioSupply > 0.35f ? Color{222, 139, 54, 255} : bakelite);
     }
 
@@ -983,7 +1029,7 @@ struct VulkanEngineView::Impl {
                                 : anchor == Anchor::console ? "CONSOLE / LIVE ENGINE INSTRUMENTS"
                                 : anchor == Anchor::engine && scene.getXRay()
                                     ? "ENGINE / CLICK A PART TO INSPECT IT AT THE DESK"
-                                : anchor == Anchor::radio ? "RADIO / CLICK POWER - DRAG OR SCROLL VOLUME / TUNING"
+                                : anchor == Anchor::radio ? "RADIO / AUDIO: SOURCE - CLICK AM/FM - DRAG OR SCROLL KNOBS"
                                 : anchor == Anchor::engine ? "ENGINE / CLICK A STATION OR DRAG WORKSHOP EQUIPMENT"
                                 : "WORKSHOP / DRAG TO ORBIT  -  SCROLL TO ZOOM";
                 if (dialogue.active()) {
@@ -2244,8 +2290,10 @@ workshop::SpeechCue VulkanEngineView::speechCue() const {
 
 const WorkshopPower& VulkanEngineView::workshopPower() const { return impl->powerSettings; }
 bool VulkanEngineView::isRadioOn() const { return impl->radioOn; }
-float VulkanEngineView::getRadioFrequency_kHz() const { return impl->radioFrequency_kHz; }
-void VulkanEngineView::setRadioReception(float supply, std::string message) {
+float VulkanEngineView::getRadioFrequency_kHz() const { return impl->tuner.frequency(); }
+bool VulkanEngineView::isRadioFM() const { return impl->tuner.isFM(); }
+void VulkanEngineView::setRadioReception(float supply, std::string message, bool live, workshop_radio::Dial stations) {
+    impl->tuner.select(live, std::move(stations));
     impl->radioSupply = supply;
     impl->radioMessage = std::move(message);
 }

@@ -244,7 +244,13 @@ classDiagram
     namespace Radio {
         class Player
         class Receiver
+        class Tuner
+        class RadioStream
+        class Directory
     }
+    Tuner --> Directory : dial and station selection
+    Player *-- RadioStream : live source
+    RadioStream --> Directory : geographic ranking
     AudioRateGovernor ..> ExhaustAudioPump : queue feedback
     ExhaustAudioPump ..> PressureRecording : drains via engine
     ExhaustAudioPump ..> ExhaustRadiation : worker state
@@ -258,7 +264,7 @@ classDiagram
     Player ..> AudioOutput : separate stream
 ```
 
-The [pump](../src/audio/exhaust_audio_pump.hpp) reads two synchronized signals. The recorder displays **internal pipe pressure**. [Exhaust radiation](../src/audio/engine_audio_synthesis.hpp) differentiates **summed outlet mass flow** after smoothing, at a one-metre reference. The listener model is separate from the camera. The [radio](../src/audio/workshop_radio.cpp) has its own receiver, noise, volume and supply-dependent behavior.
+The [pump](../src/audio/exhaust_audio_pump.hpp) reads two synchronized signals. The recorder displays **internal pipe pressure**. [Exhaust radiation](../src/audio/engine_audio_synthesis.hpp) differentiates **summed outlet mass flow** after smoothing, at a one-metre reference. The listener model is separate from the camera. The [radio](../src/audio/workshop_radio.cpp) has its own receiver, noise, volume and supply-dependent behavior. The [tuner](../src/audio/radio_stations.cpp) remembers separate AM and FM positions for local and live playback. The [stream worker](../src/audio/radio_stream.cpp) downloads a geotagged catalog once, ranks it locally, then decodes the tuned HTTPS MP3 stream into a bounded mono queue at 24 kHz. A tuning generation invalidates obsolete requests and buffered samples. Only one source feeds the receiver; ambience and dialogue remain independent. The offline radio test uses a bundled recording. Run `radio_stream_tests --live` explicitly to exercise real station discovery and decoding on both bands.
 
 ## Workshop and editor
 

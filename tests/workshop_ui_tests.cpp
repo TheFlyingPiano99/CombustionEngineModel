@@ -362,6 +362,13 @@ namespace {
                 "The Audio window must own the mute and propeller switches");
         require(click(5, 930).audioBufferChange == -1 && click(6, 1090).audioSampleRateChange == 1,
                 "Audio steppers must route buffer and sample-rate changes");
+        const auto source = click(7, 960);
+        require(source.toggleLiveRadio && source.switchClicked && !data.audio.liveRadio,
+                "The radio source switch must opt into live reception independently of mute");
+        data.audio.liveRadio = true;
+        gui.update(data, 0);
+        require(click(8, 971).radioLatitude && click(9, 971).radioLongitude,
+                "Live radio must expose both receiver coordinates");
         gui.drawWorkshopMenus(data);
         gui.toggleWorkshopMenu(GUI::WorkshopMenu::camera);
         require(!gui.workshopMenuOpen(GUI::WorkshopMenu::audio), "Another menu must close Audio");
@@ -566,6 +573,8 @@ namespace {
         using namespace workshop_radio;
         const auto tuned = reception(950);
         const auto nearby = reception(965);
+        require(reception(97500, true).strength == 1 && reception(950, true).strength == 0 &&
+                reception(97500, false).strength == 0, "AM and FM playlists must be separate");
         require(tuned.strength == 1 && tuned.station == nearby.station && nearby.strength > 0 && nearby.strength < 1
                 && reception(1100).strength == 0, "The AM dial must model full, partial and out-of-band reception");
         const auto rms = [](float strength, float supply) {

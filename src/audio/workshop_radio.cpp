@@ -1,5 +1,6 @@
 #include "audio/workshop_radio.hpp"
 #include "audio/dialogue_voice.hpp"
+#include "audio/radio_stream.hpp"
 
 #include <raylib.h>
 #include <chrono>
@@ -91,6 +92,8 @@ namespace workshop_radio {
             spatial::Listener listener;
             float ambience = 0;
             workshop::SpeechCue speech;
+            bool live = false, isFM = false;
+            Location position;
         };
 
         explicit Impl(std::filesystem::path path) : directory(std::move(path)), worker([this](std::stop_token stop) {
@@ -110,12 +113,13 @@ namespace workshop_radio {
             using namespace std::chrono_literals;
             std::optional<AudioOutput> output;
             Receiver receiver;
-            std::array<Playlist, stationFrequencies_kHz.size()> playlists;
-            std::array<std::size_t, stationFrequencies_kHz.size()> next{};
+            std::array<Playlist, am.local.size()> playlists;
+            std::array<std::size_t, am.local.size()> next{};
             std::optional<std::size_t> station;
             std::vector<std::int16_t> track;
             std::size_t cursor = 0;
-            bool wasOn = false, playing = false;
+            bool wasOn = false, playing = false, wasLive = false, wasFM = false;
+            auto lastState = RadioStream::State::off;
             const auto ambient = directory.parent_path() / "ambience";
             Ambience harbor(ambient / "harbor.mp3", .058f), shop(ambient / "metalshop.mp3", .032f);
             float ambientGain = 0, targetGain = 0;
@@ -144,21 +148,31 @@ namespace workshop_radio {
                     const std::scoped_lock lock(mutex);
                     current = controls;
                 }
-                if (!current.on) {
-                    wasOn = false;
-                } else if (!wasOn) {
-                    std::filesystem::create_directories(directory);
-                    for (std::size_t i = 0; i < playlists.size(); ++i) {
-                        playlists[i] = tracksIn(directory / std::to_string(stationFrequencies_kHz[i]));
-                    }
-                    const auto loose = tracksIn(directory);
-                    playlists[1].insert(playlists[1].end(), loose.begin(), loose.end());
-                    next.fill(0);
+                const bool powered = current.on && current.audible && current.supply > .35f;
+                const bool switched = current.live != wasLive || current.isFM != wasFM;
+                if (switched || powered != wasOn) {
+                    receiver = {};
                     station.reset();
                     track.clear();
-                    wasOn = true;
+                    cursor = 0;
+                    lastState = RadioStream::State::off;
                     report({});
+                    if (powered && !current.live) {
+                        const auto& local = band(current.isFM).local;
+                        for (std::size_t i = 0; i < playlists.size(); ++i)
+                            playlists[i] = tracksIn(directory / std::to_string(local[i]));
+                        if (!current.isFM) {
+                            const auto loose = tracksIn(directory);
+                            playlists[1].insert(playlists[1].end(), loose.begin(), loose.end());
+                        }
+                        next.fill(0);
+                    }
+                    wasOn = powered;
+                    wasLive = current.live;
+                    wasFM = current.isFM;
                 }
+                const auto online = stream.read(powered && current.live ? std::optional{current.position} : std::nullopt,
+                                                current.isFM, current.frequency, block);
                 speaker.place(current.listener, current.listener.radio);
                 engineer.place(current.listener, current.listener.engineer);
                 voice.setCue(current.speech);
@@ -181,12 +195,30 @@ namespace workshop_radio {
                     if (!output->isOpen()) throw std::runtime_error("no audio output device is available");
                 }
                 playing = true;
-                if (!current.on) {
+                if (!powered) {
                     for (auto& sample : block) sample = current.volume * receiver.process(0, 0, 0);
                     playBlock();
                     continue;
                 }
-                const auto signal = reception(current.frequency);
+                if (current.live) {
+                    using State = RadioStream::State;
+                    if (online.state != lastState) {
+                        lastState = online.state;
+                        switch (lastState) {
+                        case State::scanning: report("SCANNING STATIONS"); break;
+                        case State::retrying: report("OFFLINE - RETRYING"); break;
+                        case State::buffering: report("BUFFERING"); break;
+                        case State::playing: report("LIVE"); break;
+                        default: report("NO SIGNAL"); break;
+                        }
+                    }
+                    for (auto& sample : block)
+                        sample = current.volume * receiver.process(online.strength ? sample : 0, online.strength,
+                                                                   current.supply, current.isFM);
+                    playBlock();
+                    continue;
+                }
+                const auto signal = reception(current.frequency, current.isFM);
                 const auto tuned = signal.strength > 0 ? std::optional{signal.station} : std::nullopt;
                 if (tuned != station) {
                     track.clear();
@@ -212,7 +244,7 @@ namespace workshop_radio {
                     const bool hasMusic = cursor < track.size();
                     const float music = hasMusic ? track[cursor++] / 32768.0f : 0.0f;
                     sample = current.volume * receiver.process(
-                        music, hasMusic ? signal.strength : 0.0f, current.supply);
+                        music, hasMusic ? signal.strength : 0.0f, current.supply, current.isFM);
                 }
                 playBlock();
             }
@@ -222,6 +254,7 @@ namespace workshop_radio {
         mutable std::mutex mutex;
         Controls controls;
         std::string status;
+        RadioStream stream;
         std::jthread worker;
     };
 
@@ -232,10 +265,12 @@ namespace workshop_radio {
     }
     Player::~Player() = default;
     void Player::update(bool on, bool audible, float frequency_kHz, float supply, float volume,
-                        spatial::Listener listener, float ambience, workshop::SpeechCue speech) {
+                        spatial::Listener listener, float ambience, workshop::SpeechCue speech,
+                        bool live, bool isFM, Location location) {
         const std::scoped_lock lock(impl->mutex);
-        impl->controls = {on, audible, frequency_kHz, supply, volume, listener, ambience, speech};
+        impl->controls = {on, audible, frequency_kHz, supply, volume, listener, ambience, speech, live, isFM, location};
     }
+    Dial Player::directory() const { return impl->stream.directory(); }
     std::string Player::message() const {
         const std::scoped_lock lock(impl->mutex);
         return impl->status;

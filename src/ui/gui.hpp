@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include "audio/radio_stations.hpp"
 #include <chrono>
 #include <cstddef>
 #include <deque>
@@ -94,6 +95,8 @@ struct EditorReading {
 struct AudioReading {
     float volume = 0;                             // master volume (0..1)
     float ambience = 0;                           // quay and workshop volume (0..1)
+    bool liveRadio = false;
+    workshop_radio::Location radioLocation;
     bool muted = false;
     bool tipVortexSound = true;                   // propeller tip vortex sound switched on
     bool propwashSound = true;                    // propwash sound switched on
@@ -173,6 +176,8 @@ struct EngineControlInput {
     std::optional<float> volumePosition;
     std::optional<float> ambiencePosition;
     bool switchClicked = false;
+    bool toggleLiveRadio = false;
+    std::optional<float> radioLatitude, radioLongitude;
     bool toggleMute = false;
     bool toggleTipVortexSound = false;
     bool togglePropwashSound = false;

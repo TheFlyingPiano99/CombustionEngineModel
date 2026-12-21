@@ -859,6 +859,7 @@ namespace {
         float maximum = 1;
         // A slider's new value, a cycle's step (+1 / -1); toggles and buttons ignore it.
         std::function<void(view_settings::Settings&, EngineControlInput&, float)> set;
+        float wheelStep = 0; // zero uses the default 2% of the slider range
     };
 
     using DialogKind = DialogControl::Kind;
@@ -1014,6 +1015,21 @@ namespace {
             controls.push_back({DialogKind::cycle, "SAMPLE RATE",
                 format(audio.sampleRateReduced ? "AUTO %.3g KHZ" : "%.3g KHZ", audio.sampleRate_kHz),
                 0, 0, 1, [](Settings&, EngineControlInput& input, float step) { input.audioSampleRateChange = int(step); }});
+            controls.push_back({DialogKind::toggle, "RADIO SOURCE", audio.liveRadio ? "LIVE" : "SIMULATED",
+                audio.liveRadio ? 1.f : 0.f, 0, 1, [](Settings&, EngineControlInput& input, float) {
+                    input.toggleLiveRadio = true;
+                }});
+            if (audio.liveRadio) {
+                const auto position = audio.radioLocation;
+                controls.push_back({DialogKind::slider, "LATITUDE", format("%.2f", position.latitude),
+                    float(position.latitude), -90, 90, [](Settings&, EngineControlInput& input, float value) {
+                        input.radioLatitude = value;
+                    }, .05f});
+                controls.push_back({DialogKind::slider, "LONGITUDE", format("%.2f", position.longitude),
+                    float(position.longitude), -180, 180, [](Settings&, EngineControlInput& input, float value) {
+                        input.radioLongitude = value;
+                    }, .05f});
+            }
             if (!audio.available)
                 controls.push_back({DialogKind::readout, "", "PLAYBACK UNAVAILABLE", -1, 0, 1, {}});
             return controls;
@@ -3025,7 +3041,7 @@ bool GUI::readDialogInput(EngineControlInput& input, bool desk, bool workshop) {
                     continue;
                 }
                 if (control.kind == DialogKind::slider) {
-                    const float step = 0.02f * (control.maximum - control.minimum);
+                    const float step = control.wheelStep ? control.wheelStep : .02f * (control.maximum - control.minimum);
                     apply(control, std::clamp(control.value + wheel * step, control.minimum, control.maximum));
                 } else if (control.kind == DialogKind::cycle) {
                     apply(control, wheel < 0 ? -1.0f : 1.0f);

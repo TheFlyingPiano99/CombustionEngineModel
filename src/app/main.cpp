@@ -414,6 +414,8 @@ int main(int argc, char** argv) {
         double overspeedSampleTime_s = 0;
         float volume = initialVolume;
         float ambience = 1.f;
+        bool liveRadio = false;
+        workshop_radio::Location radioLocation;
         bool muted = false;
         double flowStartTime_s = 0;
         double flowStartMass_kg = 0;
@@ -677,6 +679,9 @@ int main(int argc, char** argv) {
                 status = error.what();
             }
             applyVolume(audio, input, volume, muted);
+            if (input.toggleLiveRadio) liveRadio = !liveRadio;
+            if (input.radioLatitude) radioLocation.latitude = *input.radioLatitude;
+            if (input.radioLongitude) radioLocation.longitude = *input.radioLongitude;
             if (input.ambiencePosition) ambience = std::clamp(*input.ambiencePosition, 0.f, 1.f);
             if (contact && !muted) audio.switchClick(paused || failed);
             if (input.audioBufferChange != 0) {
@@ -795,6 +800,8 @@ int main(int argc, char** argv) {
             data.mixture = engine.getMixture();
             data.audio.volume = volume;
             data.audio.ambience = ambience;
+            data.audio.liveRadio = liveRadio;
+            data.audio.radioLocation = radioLocation;
             data.audio.muted = muted;
             data.audio.tipVortexSound = audio.isTipVortexSoundEnabled();
             data.audio.propwashSound = audio.isPropwashSoundEnabled();
@@ -888,9 +895,10 @@ int main(int argc, char** argv) {
 #ifdef ENGINE_VULKAN_VIEW
             const auto listener = engineView->audioListener();
             audio.setListener(listener);
+            engineView->setRadioReception(radioSupply, radio.message(), liveRadio, radio.directory());
             radio.update(radioOn, !engineView->inMainMenu(), engineView->getRadioFrequency_kHz(), radioSupply,
-                         workshopPower.volume, listener, ambience * ambience, engineView->speechCue());
-            engineView->setRadioReception(radioSupply, radio.message());
+                         workshopPower.volume, listener, ambience * ambience, engineView->speechCue(),
+                         liveRadio, engineView->isRadioFM(), radioLocation);
             if (input.viewSettings) engineView->setSettings(*input.viewSettings);
             data.viewSettings = engineView->getSettings();
             data.viewRanges = engineView->getRanges();

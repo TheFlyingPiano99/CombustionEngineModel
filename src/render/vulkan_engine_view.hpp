@@ -1,5 +1,6 @@
 #pragma once
 #include "audio/spatial_audio.hpp"
+#include "audio/radio_stations.hpp"
 #include "electrical/workshop_power.hpp"
 #include <filesystem>
 #include <memory>
@@ -30,7 +31,8 @@ public:
     workshop::SpeechCue speechCue() const;
     bool isRadioOn() const;
     float getRadioFrequency_kHz() const;
-    void setRadioReception(float supply, std::string message);
+    bool isRadioFM() const;
+    void setRadioReception(float supply, std::string message, bool live, workshop_radio::Dial stations);
     EngineControlInput readControls(GUI& gui, std::size_t magnetos, bool hasCooling, float frameTime);
     // The airflow, if given, blows the engineer's clothes.
     void draw(const EngineSceneState<float>& state, GUI& gui, const EngineDashboardData& data,
