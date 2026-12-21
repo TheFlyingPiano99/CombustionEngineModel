@@ -88,10 +88,16 @@ public:
     std::optional<engine_editor::PartRef> getSelection() const { return selection; }
     // The nearest layout part a scene-space ray from eye along dir meets, with the block where state shakes it.
     std::optional<engine_editor::Pick> pick(const EngineSceneState<float>& state, Vector3 eye, Vector3 dir) const;
-    // Where the smoke rake stands: upright, -1 left, 0 centre, +1 right (from the front); level, -1 near the
-    // floor, 0 at mid travel, +1 at full height.
-    void setSmokeRakePosition(float position) { smokeRakePosition = std::clamp(position, -1.0f, 1.0f); }
-    float getSmokeRakePosition() const { return smokeRakePosition; }
+    // Floor travel and nozzle-bank elevation remain independent in either orientation.
+    void setSmokeRakePosition(float position) {
+        smokeRakeOffset_m[1] = std::clamp(position, -1.f, 1.f) * test_stand::rakeTravel_m;
+    }
+    float getSmokeRakePosition() const { return smokeRakeOffset_m[1] / test_stand::rakeTravel_m; }
+    void setSmokeRakeHeight_m(float height) { rakeHeight_m = height; }
+    float getSmokeRakeHeight_m() const {
+        return std::clamp(rakeHeight_m, test_stand::minRakeHeight_m(smokeRakeHorizontal, smokeNozzleSpacing),
+                          test_stand::maxRakeHeight_m);
+    }
     // The rake upright or turned through 90 degrees to lie level; turning it clears the smoke lines.
     void setSmokeRakeHorizontal(bool horizontal);
     bool getSmokeRakeHorizontal() const { return smokeRakeHorizontal; }
@@ -271,9 +277,8 @@ private:
     std::vector<EngineSceneVertex> translucentEngine;   // editor highlight and fallback smoke, drawn with the dust
     std::vector<EngineSceneVertex> xrayGlassMesh;
     std::size_t glassVertexStart = 0;
-    float rakeHeight = 0;
-    float smokeRakePosition = test_stand::defaultSmokeRakePosition;
-    std::array<float, 2> smokeRakeOffset_m{};
+    float rakeHeight_m = 1.35f;
+    std::array<float, 2> smokeRakeOffset_m{0, .52f};
     bool smokeRakeHorizontal = false;
     float smokeDiffusion = 0;
     float smokeNozzleSpacing = 1;

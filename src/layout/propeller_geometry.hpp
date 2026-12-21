@@ -5,6 +5,7 @@
 
 // The desk, renderer, blade-element solver and CFD all use these same profiles.
 enum class BladeType { standard, paddle, tapered, wooden };
+enum class BladeMaterial { aluminium, composite, wood };
 enum class SpinnerShape { ogive, rounded, pointed };
 
 inline float spinnerProfile(SpinnerShape shape, float t) {

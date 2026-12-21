@@ -638,7 +638,7 @@ struct VulkanEngineView::Impl {
         view_settings::Settings settings;
         settings.camera = camera;
         settings.smoke = {scene.getSmokeLines(), scene.getSmokeRakePosition(), scene.getSmokeRakeHorizontal(),
-                          scene.getSmokeDiffusion(), scene.getSmokeNozzleSpacing()};
+                          scene.getSmokeDiffusion(), scene.getSmokeNozzleSpacing(), scene.getSmokeRakeHeight_m()};
         settings.engineer = {scene.getEngineerEnabled(), scene.getEngineerFeet_m(), scene.getEngineerHeading_rad()};
         const auto& pose = scene.getFlowObstaclePose();
         settings.obstacle = {scene.getWing(), int(pose.type), pose.offset_m, pose.yaw_rad, pose.pitch_rad, pose.roll_rad};
@@ -1755,7 +1755,8 @@ struct VulkanEngineView::Impl {
     }
 
     CameraPush cameraPush(Matrix& viewProjection) {
-        const auto standTarget = test_stand::layout(viewModel).cameraTarget_m;
+        const auto standTarget = previousState.layout ? test_stand::blockCentre_m(*previousState.layout)
+                                                      : LayoutPoint<float>{};
         if (!anchorAvailable(anchor)) {
             // What the camera looked at has left the scene: on to the next thing that is there.
             setAnchor(nextAnchor(anchor));
@@ -2253,6 +2254,7 @@ void VulkanEngineView::setSettings(const view_settings::Settings& settings) {
                     std::clamp(settings.camera.definition, 0.0f, 1.0f)};
     scene.setSmokeLines(settings.smoke.enabled);
     scene.setSmokeRakePosition(settings.smoke.position);
+    scene.setSmokeRakeHeight_m(settings.smoke.height_m);
     scene.setSmokeRakeHorizontal(settings.smoke.horizontal);
     scene.setSmokeDiffusion(settings.smoke.diffusion);
     scene.setSmokeNozzleSpacing(settings.smoke.spacing);

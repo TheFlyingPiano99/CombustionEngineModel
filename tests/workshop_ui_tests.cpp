@@ -97,8 +97,21 @@ namespace {
         require(!workshop::floorPoint({0, 0, 4}, {1, 0, 0}, 0) &&
                 !workshop::floorPoint({0, 0, 4}, {0, 0, 1}, 0), "Parallel and skyward rays must not move equipment");
         constexpr auto model = EngineSceneModel::v8;
-        const auto base = test_stand::smokeRake(model, 2.1f, 0, true);
-        const auto moved = test_stand::smokeRake(model, 2.1f, 0, true, 1, {0.3f, 0.5f});
+        EngineLayout<float> block;
+        block.shell.push_back(ShellPart<float>::box({2, 1, 3}, {1, 2, 1}));
+        block.shell.push_back(ShellPart<float>::cylinder({3, 1, 3}, {5, 1, 3}, .5f, .5f));
+        block.shell.push_back(ShellPart<float>::box({20, 0, 0}, {1, 1, 1}));
+        block.shell.back().mount = ShellMount::starter;
+        require(test_stand::blockCentre_m(block) == LayoutPoint<float>{3, 1, 3}, "Focus on the block envelope, not accessories");
+        for (bool level : {false, true}) {
+            const auto low = test_stand::smokeRake(model, 2.1f, 1.2f, level, 1, {.2f, -.3f});
+            const auto high = test_stand::smokeRake(model, 2.1f, 2.2f, level, 1, {.2f, -.3f});
+            for (int i = 0; i < low.count; ++i)
+                require(low.nozzle(i)[0] == high.nozzle(i)[0] && std::abs(high.nozzle(i)[1] - low.nozzle(i)[1] - 1) < 1e-5f,
+                        "Height must move every nozzle without lateral drift");
+        }
+        const auto base = test_stand::smokeRake(model, 2.1f, 1.35f, true, 1, {});
+        const auto moved = test_stand::smokeRake(model, 2.1f, 1.35f, true, 1, {0.3f, 0.5f});
         require(std::abs(moved.x_m - base.x_m - 0.3f) < 1e-5f &&
                 std::abs(moved.first_m[0] - base.first_m[0] - 0.5f) < 1e-5f &&
                 moved.first_m[1] == base.first_m[1], "Dragging a horizontal rake must not change nozzle height");
@@ -110,7 +123,7 @@ namespace {
                 const float far = i ? 100.f : -100.f;
                 const auto feet = clampToWorkshop({far, far});
                 const auto rake = smokeRake(engine, diameter, 0, true, 2.5f, {far, far});
-                const auto post = smokeRake(engine, diameter, far, false, 1, {far, 0});
+                const auto post = smokeRake(engine, diameter, 1.35f, false, 1, {far, far});
                 FlowObstaclePose pose;
                 pose.offset_m = {limits[0][i], limits[1][i], 0};
                 const auto centre = flowObstacle(engine, diameter, pose).centre_m;
@@ -511,11 +524,12 @@ namespace {
         gui.draw(data, true);
         for (int i = 0; i < 6; ++i) require(click(1200, 211.f + 66*i).switchClicked, "Propeller stepper");
         require(!click(1200, 607).switchClicked, "Fixed pitch must hide the governor limit");
+        require(click(805, 711).switchClicked, "Material selector must respond");
         const auto appliedInput = click(1120, 650);
         require(std::abs(appliedInput.appliedRatio - 1.05f) < .001f, "Desk adjusts the reduction");
         auto applied = appliedInput.applyPropeller;
         require(applied && applied->bladeCount == 4 && applied->spinner == SpinnerShape::rounded
-                && applied->bladeType == BladeType::paddle && !applied->variablePitch
+                && applied->bladeType == BladeType::paddle && applied->material == BladeMaterial::composite && !applied->variablePitch
                 && applied->pitchToDiameter > .8f, "All five propeller controls must reach the simulation");
         gui.draw(data, true);
         require(click(80, 236).schematicSelection == graph.nodes[0].part, "Left click selects");

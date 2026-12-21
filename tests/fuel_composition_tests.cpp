@@ -1147,6 +1147,9 @@ void audioLimiterLowersGainAheadOfPeaks() {
     }
     require(peak <= ceiling + 1e-6, "The limiter must keep every sample below its ceiling");
     require(peak > 0.9 * ceiling, "The limiter must not turn the level down far below its ceiling");
+    const double reduced = audio.getLimiterGain();
+    feedTone(audio, 0, 1.5, step);
+    near(audio.getLimiterGain(), 1 - (1 - reduced) / std::numbers::e, .02, "Limiter release time must be 1.5 seconds");
     require(longestRun <= 2, "The limiter must lower the gain ahead of a peak instead of flattening it");
 }
 
@@ -2240,7 +2243,7 @@ void propellerThrustPullsTheEngineBlockForward() {
         block.updateConfiguration(dt, {});
     }
     const double thrust_N = shaft.getThrust_N();
-    const double mountRate_N_m = p.block.mass_kg * std::pow(2 * std::numbers::pi * p.block.mountFrequency_Hz, 2);
+    const double mountRate_N_m = (p.block.mass_kg + p.propeller.bladeMass().mass_kg) * std::pow(2 * std::numbers::pi * p.block.mountFrequency_Hz, 2);
     require(thrust_N > 1000, "A turning propeller must pull");
     near(block.getPose().position_m[0], thrust_N / mountRate_N_m, 0.05 * thrust_N / mountRate_N_m,
          "The thrust must deflect the block forward against its mounts");
@@ -2971,6 +2974,40 @@ void spatialAudioTracksCamera() {
     const auto front = measure({0,-2,0}), back = measure({0,2,0}), high = measure({0,0,2});
     require(std::abs(front[0] - back[0]) > .01 && std::abs(high[0] - front[0]) > .01,
             "Front, rear and elevated sources need distinct responses");
+}
+
+void bladeMassLoadsOnlyTheOutputShaft() {
+    auto engine = createV8AircraftEngine<double>();
+    auto p = *engine.getPropellerParameters();
+    const auto* shaft = engine.getDriveshaft();
+    const auto* crank = engine.getCrankshaft();
+    const auto* gear = engine.getTransmission();
+    const double bare = crank->getMomentOfInertia_kgm2();
+    const double effective = crank->getEffectiveMomentOfInertia_kgm2();
+    const auto original = p.bladeMass();
+    const double hub = shaft->getMomentOfInertia_kgm2() - original.polar_kgm2;
+    require(original.mass_kg > 20 && original.mass_kg < 25 && hub > 0, "Blade and hub contributions must be separate");
+    p.bladeCount *= 2;
+    engine.reconfigurePropeller(p);
+    near(shaft->getPropeller()->getBladeMass_kg(), 2 * original.mass_kg, 1e-8, "Each blade adds its own mass");
+    near(shaft->getMomentOfInertia_kgm2(), hub + 2 * original.polar_kgm2, 1e-8, "Do not multiply the hub with the blades");
+    near(gear->getMomentOfInertia_kgm2(), shaft->getMomentOfInertia_kgm2(), 1e-8, "Direct drive reflects all inertia");
+    engine.setTransmissionGearRatio(2.5);
+    p.material = BladeMaterial::wood;
+    engine.reconfigurePropeller(p);
+    near(shaft->getMomentOfInertia_kgm2(), hub + 2 * original.polar_kgm2 * 650 / 2700, 1e-8, "Material density loads the output");
+    p.bladeType = BladeType::paddle;
+    engine.reconfigurePropeller(p);
+    require(p.bladeMass().polar_kgm2 > 2 * original.polar_kgm2 * 650 / 2700, "Broad tips must increase inertia");
+    near(gear->getMomentOfInertia_kgm2(), shaft->getMomentOfInertia_kgm2() / 6.25, 1e-8, "Reflect inertia through reduction once");
+    require(crank->getMomentOfInertia_kgm2() == bare && crank->getEffectiveMomentOfInertia_kgm2() == effective,
+            "Blades must not change the crankshaft or piston inertia");
+    engine.setClutchEngaged(false);
+    near(gear->getMomentOfInertia_kgm2(), 0, 1e-8, "An open clutch removes the reflected load");
+    auto* unloaded = engine.getDriveshaft();
+    unloaded->applyTorque_Nm(10);
+    unloaded->updateConfiguration(.01);
+    near(unloaded->getSpeed_rad_s(), .1 / shaft->getMomentOfInertia_kgm2(), 1e-8, "Free shaft must still carry the blades");
 }
 
 void v12GovernorAndEjectorPaths() {
@@ -4829,7 +4866,7 @@ int main() {    const std::array tests = {
         fuelSupplyFollowsItsPumpsFromAColdStart,
         circuitNetworksRespectJunctionsAndOpenReturns,
         impellerPassagePumpsAgainstPressure,
-        v12SuperchargerBoostsTheManifold, spatialAudioTracksCamera, v12GovernorAndEjectorPaths, blowerQuietAtLowLoad,
+        v12SuperchargerBoostsTheManifold, spatialAudioTracksCamera, v12GovernorAndEjectorPaths, blowerQuietAtLowLoad, bladeMassLoadsOnlyTheOutputShaft,
         crankingDriveTurnsTheEngineSlowly,
         superchargerSingsAtTheBladePassingFrequency,
         oilAndCoolantCarryTheFrictionHeat,

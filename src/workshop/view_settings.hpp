@@ -27,17 +27,14 @@ namespace view_settings {
     constexpr float maxExposure_s = 0.030f;
     constexpr float maxReadout_s = 0.050f;
 
-    // The smoke rake ahead of the propeller: upright and moved from side to side (-1 left to +1 right, seen from
-    // the front) or turned level and moved up and down (-1 down near the deck, +1 up). diffusion spreads the
-    // smoke as it leaves the nozzles: at 0 it comes out as thin crisp lines, at 1 as wide soft ones that fade
-    // soon. spacing scales the gap between the nozzles: below 1 the lines run closer together, above 1 further
-    // apart.
+    // Position is the lateral fraction of workshop travel; height is the centre above the floor.
     struct SmokeRake {
         bool enabled = true;
         float position = 0;
         bool horizontal = false;
         float diffusion = 0;
         float spacing = 1;
+        float height_m = 1.35f;
     };
     constexpr float minSmokeSpacing = 0.25f;   // test_stand::minSmokeNozzleSpacing
     constexpr float maxSmokeSpacing = 2.5f;

@@ -64,6 +64,13 @@ public:
     const std::array<T, 3>& getMomentOfInertia_kgm2() const { return momentOfInertia_kgm2; }
     const std::array<T, 3>& getCentreOfMass_m() const { return centreOfMass_m; }
 
+    // Mount motion includes the rotor carried by the bearings; dry block properties stay separate.
+    // Azimuth-averaged transverse inertia of a thin rotor plus the hub's parallel-axis term.
+    void setRotorPayload(T mass, T polar, T hubX) {
+        rotorMass_kg = mass;
+        rotorTransverse_kgm2 = T(.5) * polar + mass * hubX * hubX;
+    }
+
     // The block's outer skin, in its own frame: drawn by the 3D view and the body the airflow pushes on.
     void setShell(std::vector<ShellPart<T>> parts) {
         for (const auto& part : parts) {
@@ -100,16 +107,16 @@ public:
                 speed = (speed + dt * (acceleration - springRate_per_s2 * position)) / denominator;
                 position += dt * speed;
             };
-            advance(pose.position_m[axis], linearSpeed_m_s[axis], load.force[axis] / mass_kg);
+            advance(pose.position_m[axis], linearSpeed_m_s[axis], load.force[axis] / (mass_kg + rotorMass_kg));
             advance(pose.orientation_rad[axis], angularSpeed_rad_s[axis],
-                    load.torque[axis] / momentOfInertia_kgm2[axis]);
+                    load.torque[axis] / (momentOfInertia_kgm2[axis] + (axis ? rotorTransverse_kgm2 : T(0))));
         }
     }
 
     void applyImpulse(const Load& impulse) {
         for (std::size_t axis = 0; axis < 3; ++axis) {
-            linearSpeed_m_s[axis] += impulse.force[axis] / mass_kg;
-            angularSpeed_rad_s[axis] += impulse.torque[axis] / momentOfInertia_kgm2[axis];
+            linearSpeed_m_s[axis] += impulse.force[axis] / (mass_kg + rotorMass_kg);
+            angularSpeed_rad_s[axis] += impulse.torque[axis] / (momentOfInertia_kgm2[axis] + (axis ? rotorTransverse_kgm2 : T(0)));
         }
     }
 
@@ -119,6 +126,7 @@ private:
     T mass_kg;
     std::array<T, 3> momentOfInertia_kgm2;
     std::array<T, 3> centreOfMass_m{};
+    T rotorMass_kg{}, rotorTransverse_kgm2{};
     T frequency_rad_s;
     T dampingRate_per_s;
     EngineBlockPose<T> pose;

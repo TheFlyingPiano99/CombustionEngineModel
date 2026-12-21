@@ -53,7 +53,10 @@ public:
     T getAngle_rad() const { return angle_rad; }
     T getSpeed_rad_s() const { return speed_rad_s; }
     void setSpeed_rad_s(T speed) { speed_rad_s = speed; }
-    T getMomentOfInertia_kgm2() const { return momentOfInertia_kgm2; }
+    // The gearbox reflects this complete output inertia, not the bare shaft, to the crank.
+    T getMomentOfInertia_kgm2() const {
+        return momentOfInertia_kgm2 + (propeller ? propeller->getBladeInertia_kgm2() : T(0));
+    }
     T getFrictionCoefficient_Nms() const { return frictionCoefficient_Nms; }
 
     void setEngineBlock(EngineBlock<T>* block) { engineBlock = block; }
@@ -102,6 +105,10 @@ public:
         }
         applyTorque_Nm(aerodynamic_Nm - frictionCoefficient_Nms * speed_rad_s);
         if (engineBlock) {
+            // The bearings carry the blade weight. Only the output shaft owns the spin inertia.
+            engineBlock->setRotorPayload(propeller ? propeller->getBladeMass_kg() : T(0),
+                                         propeller ? propeller->getBladeInertia_kgm2() : T(0),
+                                         propeller ? propeller->getHubPosition_m() : T(0));
             typename EngineBlock<T>::Load load;
             load.torque[0] = isConnected() ? aerodynamic_Nm : frictionCoefficient_Nms * speed_rad_s;
             if (propeller) {
@@ -125,7 +132,7 @@ public:
             torque_Nm = T(0);
             return;
         }
-        speed_rad_s += deltaTime_s * torque_Nm / momentOfInertia_kgm2;
+        speed_rad_s += deltaTime_s * torque_Nm / getMomentOfInertia_kgm2();
 
         angle_rad += speed_rad_s * deltaTime_s;
         angle_rad = std::fmod(angle_rad, T(2) * std::numbers::pi_v<T>);

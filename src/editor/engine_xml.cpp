@@ -99,6 +99,18 @@ Document load(const std::filesystem::path& path) {
     auto assembly = root.child("assembly");
     auto ranges = assembly.child("ranges");
     const std::string_view model = assembly.attribute("model").value();
+    // Old drawings stored one fixed inertia including the factory blades even after desk edits.
+    // Split off that reference load once. New drawings store only the hub and shaft.
+    auto prop = assembly.child("propeller");
+    if (prop && !prop.attribute("material")) {
+        const bool wood = std::string_view(prop.attribute("bladeType").value()) == "wooden";
+        prop.append_attribute("material") = wood ? "wood" : model == "v12" ? "composite" : "aluminium";
+    }
+    const auto legacyInertia = assembly.attribute("shaftInertia");
+    const bool migrateInertia = legacyInertia && !assembly.attribute("hubShaftInertia");
+    if (migrateInertia) {
+        assembly.append_attribute("hubShaftInertia") = legacyInertia.value();
+    }
     const auto legacyStops = assembly.child("propeller").child("pitchControl").attribute("fineStop_rad");
     auto limit = ranges.attribute("governorMaximum_rpm");
     if (ranges && (!limit || (model == "v8" && legacyStops && limit.as_float() == 2000))) {
@@ -110,6 +122,10 @@ Document load(const std::filesystem::path& path) {
     }
     Document result{};
     field<true>(root, "assembly", result);
+    if (migrateInertia && result.hubShaftInertia > 0) {
+        const float fraction = model == "v12" ? 3.f / 80.f : model == "v8" ? 2.25f / 8.f : .0046f / .006f;
+        result.hubShaftInertia *= fraction;
+    }
     return result;
 }
 

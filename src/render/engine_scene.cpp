@@ -2583,7 +2583,7 @@ void EngineScene::buildMesh(const EngineSceneState<float>& state, std::vector<En
                          obstacle.centre_m[0], obstacle.centre_m[1]) * unitsPerMeter);
     }
     if (smokeLines) {
-        smokeRakeMesh(mesh, test_stand::smokeRake(state.model, propellerDiameter_m, smokeRakePosition, smokeRakeHorizontal,
+        smokeRakeMesh(mesh, test_stand::smokeRake(state.model, propellerDiameter_m, rakeHeight_m, smokeRakeHorizontal,
                                           smokeNozzleSpacing, smokeRakeOffset_m),
                       smokeNozzleLength_m, stand, deckTop, test_stand::floorHeight_m(state.model, propellerDiameter_m) * unitsPerMeter);
     }
@@ -2596,7 +2596,7 @@ void EngineScene::buildPropeller(const EngineSceneState<float>& state, std::vect
     const float bladeRadius = 0.5f * propellerDiameter_m * unitsPerMeter;
     const float hubX = state.propellerHubX_m * unitsPerMeter;
     const Vector3 hub{hubX, 0, 0};
-    const bool wooden = state.bladeType == BladeType::wooden;
+    const bool wooden = state.bladeMaterial == BladeMaterial::wood;
     const Vector4 paint = wooden ? Vector4{0.62f, 0.38f, 0.17f, 0} : Vector4{0.065f, 0.072f, 0.074f, -.44f};
     const Vector4 tipPaint = wooden ? Vector4{0.50f, 0.29f, 0.12f, 0} : Vector4{0.95f, 0.78f, 0.10f, 0};
     const unsigned bladeCount = std::max(1u, state.propellerBladeCount);
@@ -2748,7 +2748,7 @@ void EngineScene::advanceSmoke(float dt, const EngineSceneState<float>& state, C
     }
     dt = std::min(dt, 0.1f);
     const float propellerDiameter_m = state.propellerDiameter_m > 0 ? state.propellerDiameter_m : 2.1f;
-    const auto rake = test_stand::smokeRake(state.model, propellerDiameter_m, smokeRakePosition, smokeRakeHorizontal,
+    const auto rake = test_stand::smokeRake(state.model, propellerDiameter_m, rakeHeight_m, smokeRakeHorizontal,
                                           smokeNozzleSpacing, smokeRakeOffset_m);
     if (smoke.size() != std::size_t(rake.count)) {
         smoke.clear();
@@ -3130,29 +3130,19 @@ void EngineScene::setFlowObstaclePose(const test_stand::FlowObstaclePose& pose) 
 
 void EngineScene::setSmokeRakeHorizontal(bool horizontal) {
     if (horizontal != smokeRakeHorizontal) {
-        // Rotation changes the slider from lateral travel to height. Keep the
-        // footprint and remember the previous height across rotations.
-        if (horizontal) {
-            smokeRakeOffset_m[1] = smokeRakePosition * test_stand::rakeTravel_m;
-            smokeRakePosition = rakeHeight;
-        } else {
-            rakeHeight = smokeRakePosition;
-            smokeRakePosition = smokeRakeOffset_m[1] / test_stand::rakeTravel_m;
-        }
         smokeRakeHorizontal = horizontal;
         smoke.clear();
     }
 }
 
 test_stand::SmokeRake EngineScene::getSmokeRake() const {
-    return test_stand::smokeRake(engineerModel, propellerDiameter(), smokeRakePosition, smokeRakeHorizontal,
+    return test_stand::smokeRake(engineerModel, propellerDiameter(), rakeHeight_m, smokeRakeHorizontal,
                                 smokeNozzleSpacing, smokeRakeOffset_m);
 }
 
 void EngineScene::placeSmokeRake(std::array<float, 2> center_m) {
     const auto [x, y] = test_stand::clampToWorkshop(center_m);
     smokeRakeOffset_m = {x - test_stand::rakeHomeX_m, y};
-    if (!smokeRakeHorizontal) setSmokeRakePosition(y / test_stand::rakeTravel_m);
 }
 
 void EngineScene::setEngineerEnabled(bool enabled) {

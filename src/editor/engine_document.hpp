@@ -52,7 +52,7 @@ namespace engine_document {
         Ignition ignition;
         std::optional<StarterMotorParameters<float>> starter;
         std::optional<InertiaStarterParameters<float>> inertiaStarter;
-        float shaftInertia, shaftFriction, ratio;
+        float hubShaftInertia, shaftFriction, ratio;
         PropellerParameters<float> propeller;
         float hubX_m;
         PropellerPitchMode pitchMode;

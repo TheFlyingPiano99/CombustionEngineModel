@@ -122,7 +122,7 @@ CombustionEngine<float> Document::assemble(const engine_editor::Design<float>& d
             engine.addSparkplug(jackets[i], wrap(firing[i], 2 * std::numbers::pi_v<float>),
                                 ignition.duration_rad, &m, m.getDistributorOutput(firing[i]));
     }
-    auto& drive = engine.addDriveshaft(shaftInertia, shaftFriction, ratio);
+    auto& drive = engine.addDriveshaft(hubShaftInertia, shaftFriction, ratio);
     drive.setPropeller(propeller);
     drive.getPropeller()->setHubPosition_m(hubX_m);
     if (propeller.variablePitch) {

@@ -1,4 +1,5 @@
 #include "ui/gui.hpp"
+#include "workshop/test_stand.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -1068,11 +1069,13 @@ namespace {
             const auto& smoke = settings.smoke;
             toggle("SMOKE LINES", smoke.enabled, [](Settings& s) { s.smoke.enabled = !s.smoke.enabled; });
             const float percent = std::abs(smoke.position) * 100;
-            const char* direction = smoke.horizontal ? (smoke.position < 0 ? "DOWN" : "UP")
-                                                     : (smoke.position < 0 ? "LEFT" : "RIGHT");
-            slider({DialogKind::slider, smoke.horizontal ? "HEIGHT" : "POSITION",
+            const char* direction = smoke.position < 0 ? "LEFT" : "RIGHT";
+            slider({DialogKind::slider, "LATERAL",
                     percent < 0.5f ? "MIDDLE" : format("%s %.0f %%", direction, percent), smoke.position, -1, 1, {}},
                    [](Settings& s, float value) { s.smoke.position = value; });
+            slider({DialogKind::slider, "HEIGHT", format("%.2f M", smoke.height_m), smoke.height_m,
+                    test_stand::minRakeHeight_m(smoke.horizontal, smoke.spacing), test_stand::maxRakeHeight_m, {}},
+                   [](Settings& s, float value) { s.smoke.height_m = value; });
             button("RAKE", format("ROTATE 90 DEG  (%s)", smoke.horizontal ? "LEVEL" : "UPRIGHT"),
                    [](Settings& s) { s.smoke.horizontal = !s.smoke.horizontal; });
             slider({DialogKind::slider, "DIFFUSION", format("%.0f %%", smoke.diffusion * 100), smoke.diffusion * 100,
@@ -2261,6 +2264,7 @@ namespace {
     Rectangle propControl(int row, bool next) {
         return {next ? 1186.f : 872.f, 194.f + 66 * row, 46, 34};
     }
+    Rectangle materialControl(bool next) { return {next ? 787.f : 605.f, 696, 42, 34}; }
     Rectangle propAction(bool apply) { return {apply ? 1060.f : 872.f, 641, 172, 40}; }
 }
 
@@ -2271,6 +2275,13 @@ void GUI::readPropellerPage(EngineControlInput& input) {
         SetMouseCursor(MOUSE_CURSOR_POINTING_HAND);
         return IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
     };
+    for (bool next : {false, true}) {
+        if (hit(materialControl(next))) {
+            p.material = BladeMaterial((int(p.material) + (next ? 1 : 2)) % 3);
+            input.switchClicked = true;
+            return;
+        }
+    }
     if (hit(propAction(true))) {
         input.applyPropeller = p;
         input.appliedRatio = draftRatio;
@@ -2376,11 +2387,19 @@ void GUI::drawPropellerPage() const {
     }
     drawText(format("%.1f DEG", beta * 180/pi), 718, 647, 16, ink, Align::center);
 
+    constexpr std::array materials{"ALUMINIUM", "COMPOSITE", "WOOD"};
+    const auto blades = p.bladeMass();
+    drawText("BLADE MATERIAL", 718, 675, 13, ink, Align::center);
+    drawText(materials[int(p.material)], 718, 705, 16, ink, Align::center);
+    for (bool next : {false, true}) drawSideArrowButton(materialControl(next), next, false);
+    drawText(format("BLADES   %.3f KG   /   %.4f KG M^2", blades.mass_kg, blades.polar_kgm2),
+             718, 740, 13, ink, Align::center);
+
     drawPlate({848, 122, 408, 583});
     drawText("PROPELLER DESIGN", 1052, 142, 20, cream, Align::center);
     constexpr std::array labels{"BLADE COUNT", "BLADE TYPE", "DESIGN PITCH", "HUB CONTROL", "SPINNER SHAPE",
                                 "REDUCTION / CRANK : PROP", "GOVERNOR MAX / CRANK RPM"};
-    constexpr std::array types{"STANDARD", "PADDLE", "TAPERED", "WOODEN"};
+    constexpr std::array types{"STANDARD", "PADDLE", "TAPERED", "THICK"};
     constexpr std::array shapes{"OGIVE", "ROUNDED", "POINTED"};
     const std::array<std::string, 7> values{std::to_string(p.bladeCount), types[int(p.bladeType)],
         format("%.0f MM", 1000*p.diameter_m*p.pitchToDiameter), p.variablePitch ? "VARIABLE" : "FIXED", shapes[int(p.spinner)],

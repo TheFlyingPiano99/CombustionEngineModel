@@ -1,6 +1,6 @@
 <?xml version="1.0"?>
 <engine version="1">
-  <assembly name="50 CC TWO-STROKE" model="singleTwoStroke" intake="3" throttle="4" throttleOpening="0.1" mixture="0.8" crankInertia="0.005" crankFriction="0.001" crankAngle_rad="3.1415927" crankSpeed_rad_s="0" shaftInertia="0.006" shaftFriction="0" ratio="1" hubX_m="0.12" pitchMode="manual" governorRPM="6000" commandedOffset_rad="0">
+  <assembly name="50 CC TWO-STROKE" model="singleTwoStroke" intake="3" throttle="4" throttleOpening="0.1" mixture="0.8" crankInertia="0.005" crankFriction="0.001" crankAngle_rad="3.1415927" crankSpeed_rad_s="0" hubShaftInertia="0.0046" shaftFriction="0" ratio="1" hubX_m="0.12" pitchMode="manual" governorRPM="6000" commandedOffset_rad="0">
     <ranges tachometerMaximum_rpm="8000" tachometerStep_rpm="1000" tachometerGreenFrom_rpm="3000" tachometerGreenTo_rpm="6500" tachometerRedFrom_rpm="7000" overspeedWarning_rpm="7600" powerMaximum_kW="2" powerStep_kW="0.5" fuelFlowMaximum_kg_h="2" fuelFlowStep_kg_h="0.5" governorMaximum_rpm="7000" />
     <exhaustPipes>
       <item value="0" />
@@ -89,7 +89,7 @@
     <inertiaStarter>
       <value flywheelInertia_kgm2="3e-04" reductionRatio="8" motorStallTorque_Nm="0.04" motorNoLoadSpeed_rpm="16000" flywheelDrag_Nms="1e-05" flywheelFriction_Nm="5e-04" clutchSlipTorque_Nm="25" clutchBreakawayFactor="1.25" clutchStribeckSpeed_rad_s="10" engageTime_s="0.05" overrunMargin="0.25" overrunSpeed_rad_s="5" />
     </inertiaStarter>
-    <propeller diameter_m="0.56" bladeCount="2" pitchToDiameter="0.41" chordScale="1" rootFraction="0.2" stationCount="12" airDensity_kg_m3="1.225" speedOfSound_m_s="340" flightSpeed_m_s="0" bladeType="wooden" spinner="ogive" variablePitch="false">
+    <propeller diameter_m="0.56" bladeCount="2" pitchToDiameter="0.41" chordScale="1" rootFraction="0.2" stationCount="12" airDensity_kg_m3="1.225" speedOfSound_m_s="340" flightSpeed_m_s="0" bladeType="wooden" spinner="ogive" variablePitch="false" material="wood">
       <airfoil liftSlope_per_rad="5.7" zeroLiftAngle_rad="-0.05" stallAngle_rad="0.24" stallWidth_rad="0.03" minimumDrag="0.009" dragPolarFactor="0.012" flatPlateDrag="1.28" criticalMach="0.72" dragRiseFactor="20" />
       <pitchControl featheredAngle_rad="1.5009831" actuatorRate_rad_s="0.20943952" governorGain="0.02" />
     </propeller>

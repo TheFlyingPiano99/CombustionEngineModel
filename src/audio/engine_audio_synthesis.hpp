@@ -120,8 +120,8 @@ public:
 
         bool enableCompressor = true;
         // Slow "glue" compressor on the RMS level: it rides the overall loudness instead of every exhaust pulse.
-        float compressorThreshold_dBFS = -14;   // RMS level above which the gain is reduced
-        float compressorRatio = 2;              // input dB per output dB above the threshold
+        float compressorThreshold_dBFS = -10;   // RMS level above which the gain is reduced
+        float compressorRatio = 1.2f;              // input dB per output dB above the threshold
         float compressorKnee_dB = 8;            // soft knee width around the threshold
         float compressorRms_s = 0.05f;          // averaging time of the level detector
         float compressorAttack_s = 0.05f;
@@ -130,7 +130,7 @@ public:
 
         float limiterCeiling_dBFS = -1;         // no output sample exceeds this level (at full volume)
         float limiterLookahead_s = 0.005f;      // the gain is lowered smoothly over this time before a peak
-        float limiterRelease_s = 0.4f;
+        float limiterRelease_s = 1.5f;
 
         double bufferLatency_s = 0.1;           // audio queued on the device ahead of the playback position
         bool enablePlayback = true;             // false: synthesize only (e.g. for tests or offline rendering)
@@ -548,7 +548,12 @@ private:
         const std::size_t window = limiterSamples.size();
         const double magnitude = std::max(std::abs(sample), right ? std::abs(double(*right)) : 0.0);
         if (right) limiterRight[limiterIndex] = *right;
-        const double required = magnitude > limiterCeiling ? limiterCeiling / magnitude : 1.0;
+        // Quadratic soft knee: unity slope at 80% of ceiling, zero slope at 120%.
+        // Shape the linked gain demand, never clip the individual channel waveforms.
+        const double knee = 0.2 * limiterCeiling;
+        const double excess = magnitude - (limiterCeiling - knee);
+        const double required = excess <= 0 ? 1.0 : excess >= 2 * knee ? limiterCeiling / magnitude
+                                : 1.0 - excess * excess / (4 * knee * magnitude);
         if (required < 1) {
             limiterActiveSamples = window;
         }

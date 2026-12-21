@@ -51,7 +51,7 @@ Document capture(Engine& engine, const Parameters& p) {
         p.sparkDuration_rad, p.magnetoMaxVoltage_V, p.magnetoCornerSpeed_rad_s, p.magnetoPeakDragTorque_Nm};
     if constexpr (requires { p.bankAngle_rad; }) {
         d.crankInertia = p.crankshaftInertia_kgm2;
-        d.shaftInertia = p.propellerInertia_kgm2;
+        d.hubShaftInertia = p.hubShaftInertia_kgm2;
         d.shaftFriction = p.propellerBearingFriction_Nms;
         d.ratio = p.reductionGearRatio;
         d.carburettor = p.carburettor;
@@ -86,7 +86,7 @@ Document capture(Engine& engine, const Parameters& p) {
         d.throttle = TwoStrokeConnection::throttle;
         d.carburettor = *p.carburettor;
         d.crankInertia = p.flywheelInertia_kgm2;
-        d.shaftInertia = p.driveshaftInertia_kgm2;
+        d.hubShaftInertia = p.driveshaftInertia_kgm2;
         d.shaftFriction = p.driveshaftFrictionCoefficient_Nms;
         d.ratio = p.transmissionGearRatio;
         d.governorRPM = 6000;
@@ -324,6 +324,7 @@ int main(int argc, char** argv) try {
         engine_editor::apply(d.layout, engine_editor::ToolboxEdit{engine_editor::Tool::wire, deviceKey(0),
                              deviceKey(d.layout.electricDevices.size() - 1)});
         d.name = "Custom A & B";
+        d.propeller.material = BladeMaterial::wood;
         d.propeller.bladeCount = 5;
         d.propeller.variablePitch = false;
         d.propeller.spinner = SpinnerShape::pointed;
@@ -340,6 +341,8 @@ int main(int argc, char** argv) try {
                 && rebuilt.getEngineLayout()->electricDevices.back().role == ElectricDeviceRole::accessoryLoad,
                 "Toolbox edits should survive without the original editor");
         const auto prop = *rebuilt.getPropellerParameters();
+        require(prop.material == BladeMaterial::wood && std::abs(rebuilt.getDriveshaft()->getMomentOfInertia_kgm2()
+                    - (d.hubShaftInertia + d.propeller.bladeMass().polar_kgm2)) < 1e-5f, "Reload must derive blade inertia once");
         require(copy.name == d.name && copy.drawing.at(0).label == "B<1>" && copy.drawing[0].position == d.drawing[0].position
             && prop.bladeCount == 5 && prop.bladeType == BladeType::paddle && prop.spinner == SpinnerShape::pointed
             && prop.pitchToDiameter == .75f && !prop.variablePitch, "Edited drawing lost in XML");

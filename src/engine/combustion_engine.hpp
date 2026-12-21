@@ -195,6 +195,7 @@ public:
             state.propellerPitchToDiameter = parameters.pitchToDiameter;
             state.propellerChordScale = parameters.chordScale;
             state.bladeType = parameters.bladeType;
+            state.bladeMaterial = parameters.material;
             state.spinner = parameters.spinner;
             state.propellerHubX_m = propeller->getHubPosition_m();
             state.propellerPitchOffset_rad = propeller->getPitchOffset_rad();
@@ -2565,9 +2566,9 @@ TwoStrokeEngineParameters<T> twoStrokePropellerEngineParameters() {
         // The bore is generous for 50 cc: a narrow idle stop, so the closed throttle really throttles.
         .idleThrottleOpening = T(0.02), .venturiDiameter_m = T(0.012), .mainJetDiameter_m = T(0.00083)};
     p.propeller = PropellerParameters<T>{.diameter_m = T(0.56), .bladeCount = 2, .pitchToDiameter = T(0.41),
-                                         .bladeType = BladeType::wooden, .variablePitch = false};
+                                         .bladeType = BladeType::wooden, .variablePitch = false, .material = BladeMaterial::wood};
     p.transmissionGearRatio = T(1);
-    p.driveshaftInertia_kgm2 = T(0.006);           // ~0.15 kg wooden blades
+    p.driveshaftInertia_kgm2 = T(0.0046);          // output shaft and hub only
     p.driveshaftFrictionCoefficient_Nms = T(0);
     // Compression peaks near 20 N m on the crank, so the starter is a strong hobby starter.
     p.starter = StarterMotorParameters<T>{.stallTorque_Nm = T(20), .noLoadSpeed_rpm = T(1500)};
@@ -2953,13 +2954,14 @@ struct V12AircraftEngineParameters {
     T magnetoMaxVoltage_V = T(20000);
     T magnetoCornerSpeed_rad_s = T(36);           // the 8 kV jump voltage is reached at ~150 rpm
     T magnetoPeakDragTorque_Nm = T(1.2);          // per magneto; the engine has two
-    T propellerInertia_kgm2 = T(80);
+    T hubShaftInertia_kgm2 = T(3);  // output shaft and hub only; blades are integrated separately
     T propellerBearingFriction_Nms = T(0);        // the oil system models the propeller thrust bearing
     // Merlin 61 installation: four blades designed for about 30 degrees at 75% radius. The broad
     // chord and actuator response are fitted to the stand load, not measured Rotol data.
     PropellerParameters<T> propeller{.diameter_m = T(3.3), .bladeCount = 4,
         .pitchToDiameter = T(1.36), .chordScale = T(1.35),
-        .pitchControl = {.actuatorRate_rad_s = T(35) * degree, .governorGain = T(0.035)}};
+        .pitchControl = {.actuatorRate_rad_s = T(35) * degree, .governorGain = T(0.035)},
+        .material = BladeMaterial::composite};
     T propellerHubX_m = T(0.85);
     PropellerPitchMode propellerPitchMode = PropellerPitchMode::constantSpeed;
     T propellerGovernorEngineRPM = T(2850);
@@ -3046,15 +3048,15 @@ EngineLayout<T> v12EngineLayout(const std::vector<CylinderLayout<T>>& cylinders,
                                                 blower.bladeCount};
     layout.pipes.push_back({PipeRole::intake, V12Pipe::blowerEye,
                             {P{T(-0.80), T(0), T(-0.22)}, P{T(-0.93), T(0), T(-0.20)}, P{T(-0.93), T(0), blowerZ},
-                             P{T(-0.86), T(0), blowerZ}},
+                             P{layout.supercharger->impellerCentre_m[0][0] - impellerWidth / T(2), T(0), blowerZ}},
                             T(0.10), {}, true});
     layout.pipes.push_back({PipeRole::intake, V12Pipe::interstage,
-                            {P{T(-0.82), T(0), T(0.17)}, P{T(-0.82), T(0), T(0.24)}, P{T(-0.715), T(0), T(0.24)},
-                             P{T(-0.715), T(0), T(0.15)}},
+                            {P{T(-0.82), T(0), blowerZ + blower.tipRadius_m[0]}, P{T(-0.82), T(0), T(0.24)}, P{T(-0.715), T(0), T(0.24)},
+                             P{T(-0.715), T(0), blowerZ + blower.tipRadius_m[1]}},
                             T(0.08), {}, true});
     for (const T s : {T(-1), T(1)}) {
         layout.pipes.push_back({PipeRole::intake, V12Pipe::intake,
-                                {P{T(-0.70), T(0.10) * s, T(0.12)}, P{T(-0.70), T(0.10) * s, T(0.25)},
+                                {P{T(-0.715), T(0.10) * s, T(0.08)}, P{T(-0.715), T(0.10) * s, T(0.25)},
                                  P{T(-0.62), T(0.10) * s, T(0.25)}, P{T(-0.55), T(0.05) * s, T(0.30)},
                                  P{T(-0.55), T(0), T(0.30)}},
                                 T(0.09), {}, true});
@@ -3202,9 +3204,9 @@ EngineLayout<T> v12EngineLayout(const std::vector<CylinderLayout<T>>& cylinders,
         const T half = T(0.5) * impellerWidth + T(0.012);
         layout.shell.push_back(S::cylinder(P{c[0] - half, c[1], c[2]}, P{c[0] + half, c[1], c[2]}, r + T(0.045),
                                            r + T(0.045), ShellFinish::steel));
-        // The volute's scroll swelling toward its outlet.
-        layout.shell.push_back(S::cylinder(P{c[0] - half + T(0.006), c[1], c[2] + T(0.02)},
-                                           P{c[0] + half - T(0.006), c[1], c[2] + T(0.02)}, r + T(0.055),
+        // Concentric casing band; leave both end plates proud of the band.
+        layout.shell.push_back(S::cylinder(P{c[0] - half + T(0.006), c[1], c[2]},
+                                           P{c[0] + half - T(0.006), c[1], c[2]}, r + T(0.055),
                                            r + T(0.055), ShellFinish::steel));
     }
     layout.shell.push_back(S::cylinder(P{T(-0.79), T(0), blowerZ}, P{T(-0.745), T(0), blowerZ}, T(0.12), T(0.12),
@@ -3386,7 +3388,7 @@ CombustionEngine<T> createV12AircraftEngine(const V12AircraftEngineParameters<T>
     addDualIgnition(engine, p, ignitionCycleAngle_rad,
                     [](std::size_t i) { return V12Pipe::cylinder(i); });
 
-    auto& driveshaft = engine.addDriveshaft(p.propellerInertia_kgm2, p.propellerBearingFriction_Nms, p.reductionGearRatio);
+    auto& driveshaft = engine.addDriveshaft(p.hubShaftInertia_kgm2, p.propellerBearingFriction_Nms, p.reductionGearRatio);
     driveshaft.setPropeller(p.propeller);
     driveshaft.getPropeller()->setHubPosition_m(p.propellerHubX_m);
     engine.setPropellerPitchMode(p.propellerPitchMode);
@@ -3495,7 +3497,7 @@ struct V8AircraftEngineParameters {
     T magnetoMaxVoltage_V = T(20000);
     T magnetoCornerSpeed_rad_s = T(36);
     T magnetoPeakDragTorque_Nm = T(0.48);         // per magneto; the engine has two
-    T propellerInertia_kgm2 = T(8);
+    T hubShaftInertia_kgm2 = T(2.25);  // output shaft and hub only
     T propellerBearingFriction_Nms = T(0);        // the oil system models the propeller thrust bearing
     PropellerParameters<T> propeller{.diameter_m = T(2.1), .pitchToDiameter = T(0.8), .chordScale = T(1)};
     T propellerHubX_m = T(0.506); // propeller disc ahead of the block centre
@@ -3866,7 +3868,7 @@ CombustionEngine<T> createV8AircraftEngine(const V8AircraftEngineParameters<T>& 
                     [](std::size_t i) { return V8Pipe::cylinder(i); });
     engine.setCylinderNumbers({1, 3, 5, 7, 2, 4, 6, 8});
 
-    auto& driveshaft = engine.addDriveshaft(p.propellerInertia_kgm2, p.propellerBearingFriction_Nms, p.reductionGearRatio);
+    auto& driveshaft = engine.addDriveshaft(p.hubShaftInertia_kgm2, p.propellerBearingFriction_Nms, p.reductionGearRatio);
     driveshaft.setPropeller(p.propeller);
     driveshaft.getPropeller()->setHubPosition_m(p.propellerHubX_m);
     engine.setPropellerPitchMode(p.propellerPitchMode);

@@ -26,7 +26,6 @@ namespace test_stand {
         float domainAftX_m;               // behind the engineer; the CFD domain reaches a propeller radius further
         std::array<float, 2> deckX_m;     // deck extent along X; it is symmetric across
         float deckHalfWidth_m;
-        std::array<float, 3> cameraTarget_m;
         float cameraDistance_m;
     };
 
@@ -37,16 +36,47 @@ namespace test_stand {
             // A Merlin-sized V12 with its reduction gear nose; she stands behind it in the big slipstream, a little
             // off the crankshaft axis.
             return {0.85f, 1.6f, {0.40f, 0.24f, -0.20f}, {-2.0f, -0.6f}, -0.52f, -3.4f, {-2.7f, 1.5f}, 2.5f,
-                    {-0.2f, -0.3f, -0.55f}, 6.6f};
+                    6.6f};
         case EngineSceneModel::singleTwoStroke:
             // A 50 cc single on a small bench stand; she stands behind it, off to the side of the camera's view.
             return {0.12f, 0.27f, {0.03f, 0.05f, -0.055f}, {-0.9f, -0.7f}, -0.52f, -1.6f, {-1.3f, 0.45f}, 1.0f,
-                    {-0.35f, -0.25f, -0.05f}, 2.6f};
+                    2.6f};
         case EngineSceneModel::v8:
         default:
             return {propellerHubX_m, 1.0f, {0.68f / u, 0.44f / u, -0.30f / u}, {-1.05f, -0.28f}, -0.52f, -2.9f,
-                    {-5.4f / u, 2.6f / u}, 1.3f, {0.3f / u, 0, -1.2f / u}, 13.0f / u};
+                    {-5.4f / u, 2.6f / u}, 1.3f, 13.0f / u};
         }
+    }
+
+    // Centre of the block casting envelope in its own frame, not the stand, accessories or prop.
+    inline LayoutPoint<float> blockCentre_m(const EngineLayout<float>& layout) {
+        LayoutPoint<float> low{}, high{};
+        bool first = true;
+        for (const auto& part : layout.shell) {
+            if (part.mount != ShellMount::block) continue;
+            const auto& a = part.a_m;
+            const auto& b = part.b_m;
+            const bool box = part.shape == ShellShape::box;
+            const float c = std::abs(std::cos(part.roll_rad)), s = std::abs(std::sin(part.roll_rad));
+            const float length = std::hypot(b[0]-a[0], b[1]-a[1], b[2]-a[2]);
+            for (int k = 0; k < 3; ++k) {
+                float lo, hi;
+                if (box) {
+                    const float extent = k == 0 ? b[0] : c * b[k] + s * b[3-k];
+                    lo = a[k] - extent;
+                    hi = a[k] + extent;
+                } else {
+                    const float axial = length > 0 ? (b[k] - a[k]) / length : 0;
+                    const float radial = std::sqrt(std::max(0.f, 1 - axial * axial));
+                    lo = std::min(a[k] - radial * part.radiusA_m, b[k] - radial * part.radiusB_m);
+                    hi = std::max(a[k] + radial * part.radiusA_m, b[k] + radial * part.radiusB_m);
+                }
+                low[k] = first ? lo : std::min(low[k], lo);
+                high[k] = first ? hi : std::max(high[k], hi);
+            }
+            first = false;
+        }
+        return {(low[0]+high[0])*.5f, (low[1]+high[1])*.5f, (low[2]+high[2])*.5f};
     }
 
     // The deck sits a quarter metre below the propeller disc, with room for the worst-case block offset.
@@ -325,23 +355,24 @@ namespace test_stand {
     constexpr float rakeRadius_m = .023f, rakeOverhang_m = .063f;
     constexpr float rakeTravel_m = movementArea.y_m[1];
     constexpr float rakeHomeX_m = 1.85f;
-    constexpr float defaultSmokeRakePosition = .52f / rakeTravel_m;
     constexpr float minSmokeNozzleSpacing = .25f, maxSmokeNozzleSpacing = 2.5f;
+    constexpr float maxRakeHeight_m = 3.5f;
 
-    inline SmokeRake smokeRake(EngineSceneModel model, float diameter,
-                               float position = defaultSmokeRakePosition, bool horizontal = false,
-                               float spacing = 1, std::array<float, 2> offset_m = {}) {
-        const float floor = floorHeight_m(model, diameter);
-        const auto [x, side] = clampToWorkshop({rakeHomeX_m + offset_m[0], offset_m[1]});
-        const float half = .68f * std::clamp(spacing, minSmokeNozzleSpacing, maxSmokeNozzleSpacing);
-        position = std::clamp(position, -1.f, 1.f);
-        if (!horizontal) {
-            const float y = rakeTravel_m * position;
-            const float middle = floor + std::max(1.35f, half + .12f);
-            return {x, {y, middle - half}, {y, middle + half}, 15, false};
-        }
-        const float z = floor + 1.55f + 1.4f * position;
-        const float y = side;
+    inline float rakeHalfSpan_m(float spacing) {
+        return .68f * std::clamp(spacing, minSmokeNozzleSpacing, maxSmokeNozzleSpacing);
+    }
+
+    inline float minRakeHeight_m(bool horizontal, float spacing) {
+        return .12f + (horizontal ? 0.f : rakeHalfSpan_m(spacing));
+    }
+
+    inline SmokeRake smokeRake(EngineSceneModel model, float diameter, float height_m = 1.35f,
+                               bool horizontal = false, float spacing = 1, std::array<float, 2> offset_m = {0, .52f}) {
+        const auto [x, y] = clampToWorkshop({rakeHomeX_m + offset_m[0], offset_m[1]});
+        const float half = rakeHalfSpan_m(spacing);
+        const float z = floorHeight_m(model, diameter) +
+                        std::clamp(height_m, minRakeHeight_m(horizontal, spacing), maxRakeHeight_m);
+        if (!horizontal) return {x, {y, z - half}, {y, z + half}, 15, false};
         return {x, {y - half, z}, {y + half, z}, 15, true};
     }
 

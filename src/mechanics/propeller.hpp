@@ -178,6 +178,38 @@ struct PropellerParameters {
     SpinnerShape spinner = SpinnerShape::ogive;
     bool variablePitch = true;          // false: a one-piece propeller, the blades fixed at the design angle
 
+    BladeMaterial material = BladeMaterial::aluminium;
+
+    struct BladeMass {
+        T mass_kg{}, polar_kgm2{};
+    };
+
+    // Integrate all blades, including the shanks inside the aerodynamic root. The area factor
+    // is the integral of the full bladeProfile thickness across unit chord. Slender strips:
+    // dm = density * area * dr, dI = r^2 dm. Changing collective rotates, not resizes, a strip.
+    BladeMass bladeMass() const {
+        const T density = material == BladeMaterial::wood ? T(650)
+                        : material == BladeMaterial::composite ? T(1550) : T(2700);
+        constexpr T areaFactor = T(10 * (.2969 * 2 / 3 - .126 / 2 - .3516 / 3 + .2843 / 4 - .1036 / 5));
+        const T radius = diameter_m / T(2);
+        BladeMass total;
+        for (std::size_t i = 1; i < propellerBladeStations.size(); ++i) {
+            const T start = T(propellerBladeStations[i-1].radiusFraction);
+            constexpr int strips = 8;
+            const T step = (T(propellerBladeStations[i].radiusFraction) - start) / T(strips);
+            for (int j = 0; j < strips; ++j) {
+                const T f = start + (T(j) + T(.5)) * step;
+                const auto shape = bladeSection(bladeType, float(f));
+                const T chord = radius * chordScale * T(shape.chordFraction);
+                const T area = areaFactor * chord * chord * T(shape.thicknessRatio);
+                const T dm = T(bladeCount) * density * area * step * radius;
+                total.mass_kg += dm;
+                total.polar_kgm2 += dm * (radius * f) * (radius * f);
+            }
+        }
+        return total;
+    }
+
     static T pitchRatioAt75(T angle_rad) {
         return T(.75) * std::numbers::pi_v<T> * std::tan(angle_rad);
     }
@@ -237,6 +269,7 @@ public:
 
 private:
     void updateGeometry() {
+        bladeProperties = p.bladeMass();
         designAngle_rad = p.designAngle75_rad();
         const T tipRadius = p.diameter_m / T(2);
         const T width = (T(1) - p.rootFraction) / T(p.stationCount);
@@ -255,6 +288,8 @@ private:
     }
 
 public:
+    T getBladeMass_kg() const { return bladeProperties.mass_kg; }
+    T getBladeInertia_kgm2() const { return bladeProperties.polar_kgm2; }
     const PropellerParameters<T>& getParameters() const { return p; }
 
     void setAirflowCoupling(std::shared_ptr<PropellerAirflowCoupling> coupling) {
@@ -517,6 +552,7 @@ private:
     }
 
     PropellerParameters<T> p;
+    typename PropellerParameters<T>::BladeMass bladeProperties;
     std::vector<Station> stations;
     std::shared_ptr<PropellerAirflowCoupling> airflow;
     PropellerAirflowCoupling::DiscFlow flow;

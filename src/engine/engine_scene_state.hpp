@@ -131,6 +131,7 @@ struct EngineSceneState {
     T propellerPitchToDiameter = T(0.8);    // design pitch of the blade twist
     T propellerChordScale = T(1);
     BladeType bladeType = BladeType::standard;
+    BladeMaterial bladeMaterial = BladeMaterial::aluminium;
     SpinnerShape spinner = SpinnerShape::ogive;
     T propellerHubX_m{};
     T propellerPitchOffset_rad{};           // pitch control angle, added to every blade section
