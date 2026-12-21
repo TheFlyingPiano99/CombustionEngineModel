@@ -225,64 +225,64 @@ namespace {
         }
     }
 
-    // Unwrap one blade's share of the barrel into (axial distance, azimuth). Join
-    // its rectangular perimeter to a true cylindrical bore; no skin spans the opening.
-    constexpr int socketSteps = 8; // segments per side of a sector
-    void socketSector(Mesh& mesh, Vector3 hub, float radius, const PropellerHub& mount,
-                      float angle, float sector, Vector4 paint, bool wood) {
+    // One sector of a front-fitted spinner. Its inside edge starts on the rear
+    // rim, follows a straight leg, a semicircle and the other leg back to the
+    // rim. Only the cut edge gets a lip: the slot has no floor or rear bridge.
+    constexpr int socketSteps = 12;
+    void slottedSkirt(Mesh& mesh, Vector3 hub, float radius, const PropellerHub& mount,
+                      float angle, float sector, Vector4 paint) {
         const float drum = radius * mount.radius, hole = radius * mount.bore;
         const float half = radius * mount.halfWidth;
         const auto rotation = MatrixRotateX(angle);
-        const auto turn = [&](Vector3 point) { return Vector3Transform(point, rotation); };
-        const auto world = [&](Vector3 point) { return Vector3Add(hub, turn(point)); };
-        const auto axial = [&](float distance) { return world({0, 0, distance}); };
-        constexpr int edges = 4 * socketSteps;
-        const int rows = std::max(2, int(std::ceil(sector * 1.5f)));
-        const auto boundary = [&](int i) {
-            const float t = 2.f * (i % socketSteps) / socketSteps - 1;
-            switch ((i / socketSteps) % 4) {
-                case 0: return Vector2{1, t};
-                case 1: return Vector2{-t, 1};
-                case 2: return Vector2{-1, -t};
-                default: return Vector2{t, -1};
-            }
-        };
-        // At the bore y is the tangential coordinate in the blade frame. The edge
-        // follows the curved drum, not a flat disk painted on top of it.
+        const int rows = std::max(2, int(std::ceil(sector * 2.f)));
+        constexpr int leg = 4;
         const auto strip = [&](int i) {
-            std::array<EngineSceneVertex, 7> points;
-            const auto corner = boundary(i);
-            const auto edge = Vector2Scale(Vector2Normalize(corner), hole);
-            const float start = std::asin(edge.y / drum);
+            float x, y, outerX, outerPhi;
+            if (i < leg || i > leg + socketSteps) {
+                const float side = i < leg ? -1.f : 1.f;
+                const float t = float(i < leg ? i : 2*leg + socketSteps - i) / leg;
+                x = (t-1)*half;
+                y = side*hole;
+                outerX = (2*t-1)*half;
+                outerPhi = side*sector;
+            } else {
+                const float t = 2.f*(i-leg)/socketSteps - 1;
+                x = hole*std::cos(t*tau/4);
+                y = hole*std::sin(t*tau/4);
+                outerX = half;
+                outerPhi = t*sector;
+            }
+            const float phi = std::asin(y/drum);
+            std::array<EngineSceneVertex, 8> points;
             for (int j = 0; j <= rows; ++j) {
-                const float f = float(j) / rows;
-                const float phi = std::lerp(start, corner.y * sector, f);
-                const Vector3 normal{0, std::sin(phi), std::cos(phi)};
-                points[j] = {world({std::lerp(edge.x, corner.x * half, f), drum * normal.y, drum * normal.z}),
-                             turn(normal), paint};
+                const float f = float(j)/rows;
+                const float a = std::lerp(phi, outerPhi, f);
+                const auto n = Vector3Transform({0, std::sin(a), std::cos(a)}, rotation);
+                points[j] = {{hub.x + std::lerp(x, outerX, f), drum*n.y, drum*n.z}, n, paint};
             }
             return points;
         };
-        const auto floor = [&](int i) {
-            const auto xy = Vector2Scale(Vector2Normalize(boundary(i)), hole);
-            return world({xy.x, xy.y, drum * .81f});
+        const auto lip = [&](const EngineSceneVertex& v) {
+            return Vector3Subtract(v.position, Vector3Scale(v.normal, .025f*drum));
         };
-        auto previous = strip(0);
-        auto inner = floor(0);
-        for (int i = 1; i <= edges; ++i) {
+        auto prev = strip(0);
+        for (int i = 1; i <= 2*leg + socketSteps; ++i) {
             const auto next = strip(i);
-            const auto bottom = floor(i);
             for (int j = 0; j < rows; ++j)
-                smoothQuad(mesh, previous[j], previous[j+1], next[j+1], next[j]);
-            quad(mesh, inner, previous[0].position, next[0].position, bottom, dark);
-            tri(mesh, axial(drum * .81f), inner, bottom, dark);
-            previous = next;
-            inner = bottom;
+                smoothQuad(mesh, prev[j], prev[j+1], next[j+1], next[j]);
+            quad(mesh, lip(prev[0]), prev[0].position, next[0].position, lip(next[0]), dark);
+            prev = next;
         }
-        // Recessed bearing, raised locking ring and the blade ferrule.
-        const float seat = radius * mount.rootStation();
-        tube(mesh, axial(.80f*drum), axial(drum), .90f*hole, .90f*hole, dark, true, 16);
-        tube(mesh, axial(.97f*drum), axial(seat), .94f*hole, .91f*hole, steel, true, 16);
+    }
+
+    // The bearing arm stays on the shaft when the fairing is removed.
+    void bladeMount(Mesh& mesh, Vector3 hub, float radius, const PropellerHub& mount, float angle, bool wood) {
+        const auto radial = Vector3{0, -std::sin(angle), std::cos(angle)};
+        const auto axial = [&](float distance) { return Vector3Add(hub, Vector3Scale(radial, distance)); };
+        const float drum = radius*mount.drumRadius, hole = radius*mount.bore;
+        const float seat = radius*mount.rootStation();
+        tube(mesh, axial(.76f*drum), axial(seat - .022f*radius), .80f*hole, .87f*hole, casting, true, 16);
+        tube(mesh, axial(seat - .023f*radius), axial(seat), .94f*hole, .91f*hole, steel, true, 16);
         tube(mesh, axial(seat), axial(seat + .006f*radius), .88f*hole, .82f*hole,
              wood ? brass : dark, false, 16, .15f*hole);
     }
@@ -344,29 +344,35 @@ namespace {
         }
     }
 
-    // Spinner cap from the front edge of the socket barrel to the point at x1.
-    void spinner(Mesh& mesh, float x0, float x1, float radius, Vector4 material, SpinnerShape shape, int sides, float phase) {
+    // Sweep each meridian once. The pole normal is axial even on the slender nose.
+    void spinner(Mesh& mesh, float x0, float radius, Vector4 material, SpinnerShape shape, int sides, float phase) {
         constexpr int segments = 12;
-        const auto point = [&](int i, int j) {
-            const float t = std::sin((tau / 4) * float(i) / segments);
-            const float r = radius * spinnerProfile(shape, t);
-            const float angle = phase + tau * float(j % sides) / sides;
-            const float y = r * std::cos(angle), z = r * std::sin(angle);
-            const float slope = shape == SpinnerShape::rounded ? t : 1.5f*t*t;
-            const auto n = shape == SpinnerShape::pointed
-                ? Vector3Normalize({radius / (x1-x0), std::cos(angle), std::sin(angle)})
-                : Vector3Normalize({slope * radius * radius / (x1-x0), y, z});
-            return EngineSceneVertex{{x0 + t*(x1-x0), y, z}, n, material};
-        };
-        for (int j = 0; j < sides; ++j) {
-            auto a = point(0,j), b = point(0,j+1);
-            for (int i = 1; i <= segments; ++i) {
-                const auto c = point(i,j+1), d = point(i,j);
-                if (i == segments) mesh.insert(mesh.end(), {a,b,c});
-                else smoothQuad(mesh, a,b,c,d);
-                a = d;
-                b = c;
+        const auto profile = spinnerProfile(shape);
+        struct Sample { float x, r, nx, nr; };
+        std::array<Sample, segments+1> curve;
+        for (int i = 0; i <= segments; ++i) {
+            const float t = std::sin((tau/4)*float(i)/segments);
+            const float r = profile.radius(t);
+            const auto n = Vector2Normalize({profile.normalX(t), r*profile.aspect});
+            curve[i] = {x0 + t*radius*profile.aspect, radius*r, n.x, n.y};
+        }
+        const auto meridian = [&](int j) {
+            const float a = phase + tau*float(j%sides)/sides;
+            const float y = std::cos(a), z = std::sin(a);
+            std::array<EngineSceneVertex, segments+1> line;
+            for (int i = 0; i <= segments; ++i) {
+                const auto& c = curve[i];
+                line[i] = {{c.x, c.r*y, c.r*z}, {c.nx, c.nr*y, c.nr*z}, material};
             }
+            return line;
+        };
+        auto prev = meridian(0);
+        for (int j = 1; j <= sides; ++j) {
+            const auto next = meridian(j);
+            for (int i = 1; i < segments; ++i)
+                smoothQuad(mesh, prev[i-1], next[i-1], next[i], prev[i]);
+            mesh.insert(mesh.end(), {prev[segments-1], next[segments-1], next[segments]});
+            prev = next;
         }
     }
 }
@@ -2133,6 +2139,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     // The lamp first: it casts no shadow of its own light.
     buildLamp(vertices, state);
     shadowCasterStart = vertices.size();
+    hubVertexCount = buildPropeller(state, propellerVertices);
     buildMesh(state, vertices, translucentEngine, xrayGlassMesh, propellerVertices, movingParts);
     buildHangar(vertices, state);
     propellerVertexStart = vertices.size();
@@ -2647,7 +2654,6 @@ void EngineScene::buildMesh(const EngineSceneState<float>& state, std::vector<En
     const auto groups = inside ? xrayGroups : Groups{};
     const auto outlets = exhaustOutlets(state);
     const std::size_t interiorStart = mesh.size();
-    buildPropeller(state, moving, mesh);
     if (state.layout && !inside) {
         shellParts(mesh, *state.layout);
     }
@@ -2739,8 +2745,7 @@ void EngineScene::buildMesh(const EngineSceneState<float>& state, std::vector<En
 }
 
 // The propeller at angle zero, in the block's own frame: getPropellerTransform turns and places it.
-void EngineScene::buildPropeller(const EngineSceneState<float>& state, std::vector<EngineSceneVertex>& mesh,
-                         std::vector<EngineSceneVertex>& opaque) const {
+std::size_t EngineScene::buildPropeller(const EngineSceneState<float>& state, std::vector<EngineSceneVertex>& mesh) const {
     const float propellerDiameter_m = state.propellerDiameter_m > 0 ? state.propellerDiameter_m : 2.1f;
     const float bladeRadius = 0.5f * propellerDiameter_m * unitsPerMeter;
     const float hubX = state.propellerHubX_m * unitsPerMeter;
@@ -2751,39 +2756,41 @@ void EngineScene::buildPropeller(const EngineSceneState<float>& state, std::vect
     const unsigned bladeCount = std::max(1u, state.propellerBladeCount);
     const auto mount = propellerHub(bladeCount, state.bladeType, state.propellerChordScale,
                                     state.bladeMaterial, state.variablePitch);
-    const float r = mount.radius * bladeRadius;
+    const float drum = mount.drumRadius * bladeRadius;
+    const float outer = mount.outerRadius(state.spinner) * bladeRadius;
     const float half = mount.halfWidth * bladeRadius;
     const float sector = tau / (2 * bladeCount);
     const Vector4 enamel{.61f, .064f, .039f, -.66f};
     const Vector4 cap = wooden ? Vector4{.85f, .85f, .82f, 0} : enamel;
     const bool bare = state.spinner == SpinnerShape::none;
-    const Vector4 barrel = bare ? Vector4{.26f, .275f, .27f, -.80f} : cap;
-
-    // The complete hub writes depth even while shutter sampling the blades. Rotate
-    // its non-axisymmetric parts into the same instantaneous pose as the blade roots.
-    const std::size_t first = opaque.size();
     const int sides = mount.integralWood ? 32 : int(bladeCount) * socketSteps;
-    tube(opaque, {hubX - mount.rear*bladeRadius, 0, 0}, {hubX-half, 0, 0}, r, r, steel, true, sides);
-    for (unsigned index = 0; index < bladeCount; ++index) {
-        const float angle = 2 * sector * index;
-        blade(mesh, hub, MatrixRotateX(angle), bladeRadius, state.propellerPitchToDiameter,
-              state.propellerPitchOffset_rad, paint, tipPaint, state.propellerChordScale, state.bladeType, mount);
-        if (!mount.integralWood)
-            socketSector(opaque, hub, bladeRadius, mount, angle, sector, barrel, wooden);
+
+    // Part zero is one shutter-sampled assembly. Keep the hub at the front of
+    // the buffer so its posed triangles can also write depth before smoke.
+    tube(mesh, {hubX - mount.rear*bladeRadius, 0, 0}, {hubX-half, 0, 0}, outer, outer, steel, true, sides);
+    if (mount.integralWood) {
+        woodenBoss(mesh, hub, bladeRadius, mount, paint);
+    } else {
+        tube(mesh, {hubX-half, 0, 0}, {hubX+half, 0, 0}, drum, drum,
+             {.26f, .275f, .27f, -.80f}, false, sides);
+        for (unsigned index = 0; index < bladeCount; ++index) {
+            const float angle = 2 * sector * index;
+            bladeMount(mesh, hub, bladeRadius, mount, angle, wooden);
+            if (!bare) slottedSkirt(mesh, hub, bladeRadius, mount, angle, sector, cap);
+        }
     }
-    if (mount.integralWood) woodenBoss(opaque, hub, bladeRadius, mount, paint);
-    if (bare || mount.integralWood)
-        mountingFace(opaque, {hubX + half, 0, 0}, r, mount, sides, bare);
+    mountingFace(mesh, {hubX + half, 0, 0}, drum, mount, sides, bare || !mount.integralWood);
     if (!bare) {
-        const float plate = mount.integralWood ? mount.bareProfile().front().end*r : 0.f;
-        spinner(opaque, hubX + half + plate, hubX + mount.nose*bladeRadius,
-                mount.integralWood ? .32f*r : r, mount.integralWood ? dark : cap, state.spinner, sides, tau/4 - sector);
+        const float plate = mount.integralWood ? mount.bareProfile().front().end*drum : 0.f;
+        spinner(mesh, hubX + half + plate, mount.integralWood ? .32f*drum : outer,
+                mount.integralWood ? dark : cap, state.spinner, sides, tau/4 - sector);
     }
-    const auto rotate = MatrixRotateX(state.propellerAngle_rad);
-    for (std::size_t i = first; i < opaque.size(); ++i) {
-        opaque[i].position = Vector3Transform(opaque[i].position, rotate);
-        opaque[i].normal = Vector3Transform(opaque[i].normal, rotate);
+    const auto hubCount = mesh.size();
+    for (unsigned index = 0; index < bladeCount; ++index) {
+        blade(mesh, hub, MatrixRotateX(2*sector*index), bladeRadius, state.propellerPitchToDiameter,
+              state.propellerPitchOffset_rad, paint, tipPaint, state.propellerChordScale, state.bladeType, mount);
     }
+    return hubCount;
 }
 
 // Dust specks carried by the air, in the fixed stand frame, fading in and out.

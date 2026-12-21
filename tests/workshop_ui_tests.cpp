@@ -523,7 +523,7 @@ namespace {
         for (bool variable : {true, false}) {
             click(669, 138);
             if (!variable) click(1200, 409);
-            // Wrap backwards from ogive or advance through rounded and pointed.
+            // Wrap backwards from ogive or advance through rounded and tapered.
             if (variable) click(890, 475);
             else for (int i = 0; i < 3; ++i) click(1200, 475);
             gui.draw(data, true);

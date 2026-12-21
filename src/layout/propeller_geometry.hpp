@@ -7,12 +7,26 @@
 // The desk, renderer, blade-element solver and CFD all use these same profiles.
 enum class BladeType { standard, paddle, tapered, wooden };
 enum class BladeMaterial { aluminium, composite, wood };
-enum class SpinnerShape { ogive, rounded, pointed, none };
+enum class SpinnerShape { ogive, rounded, tapered, none };
 
-inline float spinnerProfile(SpinnerShape shape, float t) {
-    if (shape == SpinnerShape::none) return 0;
-    if (shape == SpinnerShape::pointed) return 1 - t;
-    return std::sqrt(std::max(0.f, 1 - t*t*(shape == SpinnerShape::rounded ? 1.f : t)));
+// Length per base radius and taper of the squared profile. Keeping taper
+// below one gives even the long nose a round tip, not a conical cusp.
+struct SpinnerProfile {
+    float aspect, taper;
+    float radius(float t) const {
+        return std::sqrt(std::max(0.f, (1-t*t)*(1-taper*t*t)));
+    }
+    // -r dr/dt stays finite at the pole. Used for smooth surface normals.
+    float normalX(float t) const { return t*(1+taper-2*taper*t*t); }
+};
+
+inline constexpr SpinnerProfile spinnerProfile(SpinnerShape shape) {
+    switch (shape) {
+    case SpinnerShape::rounded: return {1.26f, .20f};
+    case SpinnerShape::ogive:   return {1.55f, .54f};
+    case SpinnerShape::tapered: return {1.85f, .86f};
+    default: return {0, 0};
+    }
 }
 
 // Blade planform shared with the 3D view: chord / tip radius and thickness / chord along r / R.
@@ -56,7 +70,8 @@ inline PropellerBladeStation bladeSection(BladeType type, float radius) {
 // All dimensions relative to tip radius. The root must turn inside the opening at
 // any collective angle, and adjacent ferrules must leave a web of casing between them.
 struct PropellerHub {
-    float radius, bore, halfWidth, rear, nose;
+    float radius, bore, halfWidth, rear, drumRadius;
+    float outerRadius(SpinnerShape shape) const { return shape == SpinnerShape::none ? drumRadius : radius; }
     bool integralWood, variablePitch;
 
     // Axial steps forward of the barrel face, in barrel radii. The fixed
@@ -87,7 +102,10 @@ inline PropellerHub propellerHub(unsigned count, BladeType type, float chordScal
     const float radius = std::clamp(desired / (.84f * spacing), wood ? .11f : .15f, .18f);
     const float bore = std::min({desired, .84f * radius * spacing, .063f});
     const float half = std::max(wood ? .054f : .060f, bore + .008f);
-    return {radius, bore, half, std::max(.076f, half + .009f), wood ? half + .085f : .209f, wood, variable};
+    // The bare mechanism only has to carry the roots, not fill the fairing.
+    // Keep room for the radial arms even with eight closely spaced blades.
+    const float drum = wood ? radius : std::max({variable ? .093f : .082f, 1.56f*bore, .89f*bore/spacing});
+    return {radius, bore, half, std::max(.076f, half + .009f), drum, wood, variable};
 }
 
 // Normal offsets at a fractional chord, shared by the mesh and the 75% drawing.

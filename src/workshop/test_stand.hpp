@@ -383,8 +383,7 @@ namespace test_stand {
         std::vector<Obstacle> parts;
         const float tip = .5f * diameter_m;
         const float base = hubX_m + hub.halfWidth * tip;
-        const float nose = hubX_m + hub.nose * tip;
-        const float radius = hub.radius * tip;
+        const float radius = hub.outerRadius(shape) * tip;
         const auto spinnerPart = [&](float from, float to, float r0, float r1) {
             Obstacle obstacle{Obstacle::Shape::cylinder, {from, 0, 0}, {to, 0, 0}, r0, true};
             obstacle.radiusB_m = r1;
@@ -403,9 +402,13 @@ namespace test_stand {
             return parts;
         }
         const float cap = hub.integralWood ? .32f * radius : radius;
-        const float mid = std::lerp(base, nose, .6f);
-        spinnerPart(base, mid, cap, cap * spinnerProfile(shape, .6f));
-        spinnerPart(mid, nose, cap * spinnerProfile(shape, .6f), 0.f);
+        const auto profile = spinnerProfile(shape);
+        const float start = base + (hub.integralWood ? hub.bareProfile().front().end * radius : 0.f);
+        if (hub.integralWood) spinnerPart(base, start, radius, hub.bareProfile().front().radius * radius);
+        const float length = profile.aspect * cap;
+        const float mid = start + .6f*length;
+        spinnerPart(start, mid, cap, cap * profile.radius(.6f));
+        spinnerPart(mid, start + length, cap * profile.radius(.6f), 0.f);
         return parts;
     }
 

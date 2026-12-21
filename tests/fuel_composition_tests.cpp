@@ -3055,7 +3055,7 @@ void v12GovernorAndEjectorPaths() {
     auto revised = prop;
     revised.bladeCount = 5;
     revised.pitchToDiameter += .05f;
-    revised.spinner = SpinnerShape::pointed;
+    revised.spinner = SpinnerShape::tapered;
     engine.reconfigurePropeller(revised);
     require(before > 0 && engine.getSimulatedTime_s() == before && engine.getCranckshaftRPM() == rpm
             && engine.getPropellerParameters()->bladeCount == 5

@@ -105,6 +105,9 @@ BasicDocument<T> load(const std::filesystem::path& path) {
     // Old drawings stored one fixed inertia including the factory blades even after desk edits.
     // Split off that reference load once. New drawings store only the hub and shaft.
     auto prop = assembly.child("propeller");
+    // The old sharp cone is now the slender, rounded-tip fairing.
+    if (std::string_view(prop.attribute("spinner").value()) == "pointed")
+        prop.attribute("spinner") = "tapered";
     if (prop && !prop.attribute("material")) {
         const bool wood = std::string_view(prop.attribute("bladeType").value()) == "wooden";
         prop.append_attribute("material") = wood ? "wood" : model == "v12" ? "composite" : "aluminium";

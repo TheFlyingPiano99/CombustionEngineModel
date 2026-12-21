@@ -138,8 +138,9 @@ public:
     // transforms that move each part (by EngineSceneVertex::part) to a state's moment and place it with that
     // state's block pose: for motion-blur sub-frames between builds.
     const std::vector<EngineSceneVertex>& getPropellerVertices() const { return propellerVertices; }
-    // The blades (part 0) precede any moving X-ray internals in both the posed and rest meshes.
-    std::size_t getBladeVertexCount() const {
+    // Part 0: hub first, then blades. Moving X-ray internals follow in both meshes.
+    std::size_t getHubVertexCount() const { return hubVertexCount; }
+    std::size_t getRotorVertexCount() const {
         return std::partition_point(propellerVertices.begin(), propellerVertices.end(),
                                     [](const auto& vertex) { return vertex.part == 0; }) - propellerVertices.begin();
     }
@@ -192,8 +193,7 @@ private:
                    std::vector<EngineSceneVertex>& translucent, std::vector<EngineSceneVertex>& glass,
                    std::vector<EngineSceneVertex>& moving,
                    std::vector<MovingPart>& parts) const;
-    void buildPropeller(const EngineSceneState<float>& state, std::vector<EngineSceneVertex>& mesh,
-                         std::vector<EngineSceneVertex>& opaque) const;
+    std::size_t buildPropeller(const EngineSceneState<float>& state, std::vector<EngineSceneVertex>& mesh) const;
     void buildDust(const EngineSceneState<float>& state);
     void buildEngineer();
     void buildSkirt();
@@ -262,7 +262,7 @@ private:
     std::vector<EngineSceneVertex> propellerVertices;   // every moving part at rest, the propeller first
     std::vector<MovingPart> movingParts;
     std::vector<Matrix> partTransforms;
-    std::size_t propellerVertexStart = 0, meshVertexCount = 0, dustVertexStart = 0;
+    std::size_t hubVertexCount = 0, propellerVertexStart = 0, meshVertexCount = 0, dustVertexStart = 0;
     std::vector<Dust> dust;
     float dustSpawnClock = 0;
     std::minstd_rand dustRandom{20250601};

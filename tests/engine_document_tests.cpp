@@ -126,6 +126,8 @@ void checkGovernor(Document d) {
                 && hub.rootRadius() < hub.bore && hub.bore < hub.halfWidth
                 && hub.halfWidth < hub.rear && hub.rootStation() < hub.shoulderStation(),
                 "Blade sockets must fit within separate sectors of the barrel");
+        require(hub.drumRadius < hub.radius && hub.drumRadius*std::sin(std::numbers::pi_v<float>/count)
+                    > .8f*hub.bore, "Bare hub must clear the blade arms without filling the cover");
         blades.material = BladeMaterial::wood;
         blades.variablePitch = false;
         require(blades.hubGeometry().integralWood, "Fixed wood blades must share a solid centre");
@@ -229,12 +231,22 @@ void checkBareHub(Document d) {
     const float diameter = copy.propeller.diameter_m;
     const auto bare = test_stand::spinnerObstacles(copy.hubX_m, diameter, scene.spinner, hub);
     const auto covered = test_stand::spinnerObstacles(copy.hubX_m, diameter, SpinnerShape::ogive, hub);
+    require(hub.integralWood ? bare.front().radius_m == covered.front().radius_m
+                             : bare.front().radius_m < covered.front().radius_m,
+            "Only the laminated centre retains its full radius when exposed");
     require(bare.front().a == covered.front().a && bare.back().b[0] < covered.back().b[0]
             && bare.back().radiusB_m > 0 && bare.back().b[0] > bare.front().b[0],
             "CFD must retain the mounting hardware but remove the spinner nose");
 }
 
 int main(int argc, char** argv) try {
+    const auto slender = spinnerProfile(SpinnerShape::tapered);
+    const auto normal = spinnerProfile(SpinnerShape::ogive);
+    const auto round = spinnerProfile(SpinnerShape::rounded);
+    require(slender.aspect > normal.aspect && normal.aspect > round.aspect && round.aspect > 1
+            && slender.radius(.7f) < normal.radius(.7f) && normal.radius(.7f) < round.radius(.7f)
+            && slender.normalX(0) == 0 && slender.normalX(1) > 0 && slender.radius(1) == 0,
+            "Spinner profiles must be distinct, smoothly joined and round at the tip");
     checkMasterVolume();
     checkWorkshopSound();
     const std::filesystem::path dir(argv[1]);
@@ -285,7 +297,7 @@ int main(int argc, char** argv) try {
         d.propeller.material = BladeMaterial::wood;
         d.propeller.bladeCount = 5;
         d.propeller.variablePitch = false;
-        d.propeller.spinner = SpinnerShape::pointed;
+        d.propeller.spinner = SpinnerShape::tapered;
         d.propeller.bladeType = BladeType::paddle;
         d.propeller.pitchToDiameter = .75f;
         d.drawing.push_back({{engine_editor::PartRef{engine_editor::PartKind::cylinder, 0},
@@ -302,8 +314,16 @@ int main(int argc, char** argv) try {
         require(prop.material == BladeMaterial::wood && std::abs(rebuilt.getDriveshaft()->getMomentOfInertia_kgm2()
                     - (d.hubShaftInertia + d.propeller.bladeMass().polar_kgm2)) < 1e-5f, "Reload must derive blade inertia once");
         require(copy.name == d.name && copy.drawing.at(0).label == "B<1>" && copy.drawing[0].position == d.drawing[0].position
-            && prop.bladeCount == 5 && prop.bladeType == BladeType::paddle && prop.spinner == SpinnerShape::pointed
+            && prop.bladeCount == 5 && prop.bladeType == BladeType::paddle && prop.spinner == SpinnerShape::tapered
             && prop.pitchToDiameter == .75f && !prop.variablePitch, "Edited drawing lost in XML");
+        std::ifstream input(temp);
+        std::string xml((std::istreambuf_iterator<char>(input)), {});
+        input.close();
+        const auto shape = xml.find("spinner=\"tapered\"");
+        require(shape != std::string::npos, "Expected a tapered spinner in saved XML");
+        xml.replace(shape, 17, "spinner=\"pointed\"");
+        std::ofstream(temp) << xml;
+        require(load(temp).propeller.spinner == SpinnerShape::tapered, "Legacy cones must load as tapered");
         std::ofstream(temp) << "<engine version='1'><assembly/></engine>";
         bool rejected = false;
         try { load(temp); } catch (const std::invalid_argument&) { rejected = true; }

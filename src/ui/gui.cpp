@@ -2261,7 +2261,7 @@ void GUI::readSchematicInput(EngineControlInput& input) {
 
 namespace {
     // All coordinates are on the 1280 x 800 drawing surface.
-    constexpr std::array spinnerNames{"OGIVE", "ROUNDED", "POINTED", "NONE"};
+    constexpr std::array spinnerNames{"OGIVE", "ROUNDED", "TAPERED", "NONE"};
     Rectangle propControl(int row, bool next) {
         return {next ? 1186.f : 872.f, 194.f + 66 * row, 46, 34};
     }
@@ -2336,7 +2336,7 @@ void GUI::drawPropellerPage() const {
     DrawLineEx({hub.x - radius - 15, hub.y}, {hub.x + radius + 15, hub.y}, 1, guide);
     DrawLineEx({hub.x, hub.y - radius - 15}, {hub.x, hub.y + radius + 15}, 1, guide);
     const auto mount = p.hubGeometry();
-    const float barrel = radius * mount.radius;
+    const float barrel = radius * mount.outerRadius(p.spinner);
     for (unsigned i = 0; i < p.bladeCount; ++i) {
         const float a = 2*pi*i / p.bladeCount;
         const auto point = [&](float r, float w) {
@@ -2346,7 +2346,7 @@ void GUI::drawPropellerPage() const {
         Vector2 left = point(mount.rootStation(), -mount.rootRadius());
         Vector2 right = point(mount.rootStation(), mount.rootRadius());
         for (float side : {-1.f, 1.f}) {
-            DrawLineEx(point(mount.radius*.7f, side*mount.rootRadius()),
+            DrawLineEx(point(mount.drumRadius*.7f, side*mount.rootRadius()),
                        point(mount.rootStation(), side*mount.rootRadius()), 2, ink);
         }
         if (!mount.integralWood)
@@ -2403,7 +2403,7 @@ void GUI::drawPropellerPage() const {
     DrawLineEx({621, 308}, {814, 308}, 1, guide);
     if (bare) {
         // Side elevation of the same stepped hub used by the workshop mesh.
-        const float body = (mount.rear + mount.halfWidth) / mount.radius;
+        const float body = (mount.rear + mount.halfWidth) / mount.drumRadius;
         const float scale = std::min(82.f, 170.f / (body + profile.back().end));
         const float face = 718 + .5f*scale*(body - profile.back().end);
         const auto band = [&](float from, float to, float r) {
@@ -2422,12 +2422,35 @@ void GUI::drawPropellerPage() const {
             start = step.end;
         }
     } else {
-        DrawLineEx({643, 226}, {643, 390}, 2, ink);
+        const auto nose = spinnerProfile(p.spinner);
+        constexpr float scale = 82;
+        const float skirt = mount.integralWood ? 0.f : scale*2*mount.halfWidth/mount.radius;
+        const float fit = std::min(1.f, 182.f / (skirt + scale*nose.aspect));
+        const float start = 718 + .5f*fit*(skirt - scale*nose.aspect);
+        const float rear = start - skirt*fit;
+        const float r = scale*fit;
+        DrawLineEx({rear, 308-r}, {rear, 308+r}, 1, guide);
+        if (!mount.integralWood) {
+            // Side view looking along a blade: the skirt slides over the root from the front.
+            const float centre = (start+rear)*.5f, slot = r*mount.bore/mount.radius;
+            for (float side : {-1.f, 1.f}) {
+                DrawLineEx({rear, 308+side*r}, {start, 308+side*r}, 2, ink);
+                DrawLineEx({rear, 308+side*r}, {rear, 308+side*slot}, 2, ink);
+                DrawLineEx({rear, 308+side*slot}, {centre, 308+side*slot}, 2, ink);
+            }
+            Vector2 previous{centre, 308-slot};
+            for (int i = 1; i <= 20; ++i) {
+                const float a = pi*(i/20.f - .5f);
+                const Vector2 next{centre + slot*std::cos(a), 308 + slot*std::sin(a)};
+                DrawLineEx(previous, next, 2, ink);
+                previous = next;
+            }
+        }
         for (float side : {-1.f, 1.f}) {
-            Vector2 last{643, 308 + side*82};
+            Vector2 last{start, 308 + side*r};
             for (int i = 1; i <= 48; ++i) {
                 const float t = i / 48.f;
-                const Vector2 next{643 + 143*t, 308 + side*82*spinnerProfile(p.spinner, t)};
+                const Vector2 next{start + r*nose.aspect*t, 308 + side*r*nose.radius(t)};
                 DrawLineEx(last, next, 2, ink);
                 last = next;
             }
