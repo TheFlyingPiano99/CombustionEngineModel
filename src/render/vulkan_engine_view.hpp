@@ -47,12 +47,16 @@ public:
     void teleportWorkshop(std::size_t index);
     void setWeather(world::WeatherSample reading);
     void setMapWindow(const world::MapWindow& maps);
+    void setChartSource(world::TileStreamService::Fetcher fetch);
     static world::TerrainTile decodeElevationTile(world::TileKey tile, const std::string& png);
     void setElevationTile(world::TileKey tile, const std::string& png);
     void evictTerrainTiles(const std::vector<world::TileKey>& visible);
     void setTerrainLod(int lod);
     double terrainCameraDistance_m() const;
     world::Geodetic terrainCenter() const;
+    world::Geodetic terrainOrigin() const;
+    bool remoteFlight() const;
+    void flyTo(world::Geodetic location);
     bool terrainCalibrated() const;
     void setPlanetOverview(bool enabled);
     void togglePlanetOverview();

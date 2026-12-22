@@ -11,6 +11,15 @@ struct MapTile {
     std::vector<unsigned char> cover = std::vector<unsigned char>(side*side);
     struct Building { float u, v, length, width, angle, height; };
     std::vector<Building> buildings;
+    // The GPU slot starts with the cover bytes, followed by a compact
+    // spatial index into the vector line segments (see engine_scene.frag).
+    static constexpr int bins = 128, slotWords = 262144;
+    static constexpr int coverWords = side*side/4;
+    std::vector<std::uint32_t> transport;
+    unsigned roads = 0, rails = 0;
+    bool nearRoute(int x, int y) const {
+        return !transport.empty() && transport[(y*bins/side)*bins+x*bins/side]!=0;
+    }
     // A window spans at most four consecutive parent tiles on either axis.
     static int slot(TileKey k) { return (k.y & 3)*4 + (k.x & 3); }
 };
@@ -125,8 +134,110 @@ inline void building(MapTile& tile, const Path& path, float height) {
     tile.buildings.push_back({u,v,(r-l)*scale,(b-t)*scale,-angle,height});
 }
 
+// Index centerlines in small bins on the download worker. Keeping vectors
+// instead of painting the cover pixels preserves narrow rails at low altitude.
+struct Routes {
+    static constexpr int bins=MapTile::bins;
+    static constexpr int header=bins*bins+1;
+    std::vector<std::vector<unsigned>> index=std::vector<std::vector<unsigned>>(bins*bins);
+    std::vector<unsigned> segments;
+    unsigned entries=0;
+    float metersPerPixel;
+
+    explicit Routes(TileKey key) {
+        const auto center=tileCenter(key);
+        const auto east=LocalFrame(center).toLocal(tileCoordinate(key,1,.5));
+        metersPerPixel=2*std::hypot(east.east_m,east.north_m)/side;
+    }
+
+    // Endpoints are signed, including the tile provider's buffered margins.
+    static unsigned pack(Point p) {
+        const auto encode=[](float x){ return unsigned(std::lround(x*16)+32768); };
+        return encode(p.x) | (encode(p.y)<<16);
+    }
+
+    void add(MapTile& tile, const Path& path, int width, bool rail, bool bridge, int& budget) {
+        float along=0;
+        const float reach=(width*.5f+1.f)/metersPerPixel;
+        const auto bin=[](float x){ return int(std::floor(x*bins/side)); };
+        for (std::size_t i=1;i<path.size();++i) {
+            const auto a=path[i-1], b=path[i];
+            const float dx=b.x-a.x, dy=b.y-a.y, len=std::hypot(dx,dy);
+            if (len<.001f) continue;
+            const float phase=std::fmod(along,12.f);
+            along+=len*metersPerPixel;
+            const int x0=std::max(0,bin(std::min(a.x,b.x)-reach));
+            const int x1=std::min(bins-1,bin(std::max(a.x,b.x)+reach));
+            const int y0=std::max(0,bin(std::min(a.y,b.y)-reach));
+            const int y1=std::min(bins-1,bin(std::max(a.y,b.y)+reach));
+            if (x1<x0 || y1<y0) continue;
+            const unsigned offset=header+unsigned(segments.size());
+            if (offset+3+entries>=MapTile::slotWords-MapTile::coverWords) return;
+            segments.insert(segments.end(),{pack(a),pack(b),unsigned(width)|(rail?256u:0u)|
+                (bridge?512u:0u)|(unsigned(phase*256)<<16)});
+            ++(rail ? tile.rails : tile.roads);
+            constexpr float binSize=float(side)/bins;
+            for (int y=y0;y<=y1;++y) for (int x=x0;x<=x1;++x) {
+                if (--budget<0) throw std::invalid_argument("Transportation layer too complex");
+                const float cross=((x+.5f)*binSize-a.x)*dy-((y+.5f)*binSize-a.y)*dx;
+                if (std::abs(cross)>len*(reach+.708f*binSize)) continue;
+                auto& cell=index[y*bins+x];
+                if (cell.size()>=48) continue;
+                if (offset+3+entries>=MapTile::slotWords-MapTile::coverWords) return;
+                cell.push_back(offset);
+                ++entries;
+            }
+        }
+    }
+
+    void finish(MapTile& tile) const {
+        if (!entries) return;
+        auto& data=tile.transport;
+        data.reserve(header+segments.size()+entries);
+        data.resize(header);
+        data[header-1]=std::bit_cast<unsigned>(metersPerPixel);
+        data.insert(data.end(),segments.begin(),segments.end());
+        for (std::size_t i=0;i<index.size();++i) {
+            const auto& cell=index[i];
+            if (cell.empty()) continue;
+            data[i]=(unsigned(data.size())<<8)|unsigned(cell.size());
+            data.insert(data.end(),cell.begin(),cell.end());
+        }
+    }
+};
+
 struct Value { std::string_view text; double number=0; };
-inline void layer(MapTile& tile, Reader input, int& budget) {
+inline std::vector<Path> readPaths(Reader geometry,int extent,int& budget) {
+    std::vector<Path> paths;
+    int x=0,y=0;
+    while (!geometry.bytes.empty()) {
+        const auto command=geometry.number();
+        const auto op=command&7;
+        if (op==7) continue;
+        if (op!=1 && op!=2) throw std::invalid_argument("Invalid tile path");
+        for (auto i=command>>3; i; --i) {
+            x+=geometry.delta(); y+=geometry.delta();
+            if (std::abs(x)>2*extent || std::abs(y)>2*extent || --budget<0)
+                throw std::invalid_argument("Invalid geometry");
+            if (op==1) paths.emplace_back();
+            if (paths.empty()) throw std::invalid_argument("Missing move");
+            paths.back().push_back({float(x)*side/extent,float(y)*side/extent});
+        }
+    }
+    return paths;
+}
+
+// Both the 3D terrain and the navigation chart consume the same protobuf
+// dictionaries. Only walk geometry for features selected by the caller.
+struct Feature {
+    std::string_view layer,kind,subclass,local,latin,english,ref;
+    Reader geometry{};
+    int type=0, extent=0, rank=0, admin=0;
+    bool bridge=false,tunnel=false,hidden=false;
+    float height=0;
+};
+
+inline void visitLayer(Reader input,auto accept,auto visit) {
     std::string_view name;
     int extent=4096;
     std::vector<std::string_view> keys, features;
@@ -148,51 +259,69 @@ inline void layer(MapTile& tile, Reader input, int& budget) {
         }
         if (id==5) extent=int(n);
     });
-    if (extent<1 || extent>65536 || (name!="water" && name!="waterway" && name!="building"
-        && name!="landcover" && name!="landuse" && name!="park")) return;
+    if (extent<1 || extent>65536 || !accept(name)) return;
     for (auto feature:features) {
-        std::string_view kind;
-        Reader geometry{};
-        bool skip=false;
-        float height=0;
-        int type=0;
+        Feature f{};
+        f.layer=name;
+        f.extent=extent;
         Reader{feature}.fields([&](int id,std::string_view data,std::uint64_t n) {
-            if (id==3) type=int(n);
-            if (id==4) geometry.bytes=data;
+            if (id==3) f.type=int(n);
+            if (id==4) f.geometry.bytes=data;
             if (id!=2) return;
             Reader tags{data};
             while (!tags.bytes.empty()) {
                 auto k=keys.at(tags.number());
                 auto v=values.at(tags.number());
-                if (k=="class") kind=v.text;
-                if (k=="brunnel" && v.text=="tunnel") skip=true;
-                if (k=="hide_3d" && v.number) skip=true;
-                if (k=="render_height" && v.number>0 && v.number<1000) height=float(v.number);
+                if (k=="class") f.kind=v.text;
+                else if (k=="subclass") f.subclass=v.text;
+                else if (k=="brunnel") { f.bridge=v.text=="bridge"; f.tunnel=v.text=="tunnel"; }
+                else if (k=="hide_3d") f.hidden=v.number!=0;
+                else if (k=="render_height" && v.number>0 && v.number<1000) f.height=float(v.number);
+                else if (k=="name" || k=="housenumber") f.local=v.text;
+                else if (k=="name:latin") f.latin=v.text;
+                else if (k=="name:en") f.english=v.text;
+                else if (k=="ref") f.ref=v.text;
+                else if (k=="rank" && v.number>0 && v.number<10000) f.rank=int(v.number);
+                else if (k=="admin_level" && v.number>0 && v.number<100) f.admin=int(v.number);
             }
         });
-        if (skip || (type!=3 && !(type==2 && name=="waterway"))) continue;
+        visit(f);
+    }
+}
+
+inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes) {
+    visitLayer(input,[](auto name) {
+        return name=="water" || name=="waterway" || name=="building" || name=="landcover" ||
+               name=="landuse" || name=="park" || name=="transportation";
+    },[&](const Feature& feature) {
+        const auto name=feature.layer,kind=feature.kind,subclass=feature.subclass;
+        const int type=feature.type;
+        const bool skip=feature.hidden || feature.tunnel, bridge=feature.bridge;
+        const float height=feature.height;
+        const bool transport=name=="transportation";
+        if (skip || (type!=3 && !(type==2 && (name=="waterway" || transport)))) return;
+        int width=0;
+        bool rail=false;
         MapTile::Cover cover=MapTile::land;
-        if (name=="water" || name=="waterway") cover=MapTile::water;
+        if (transport) {
+            if (type!=2) return;
+            rail=kind=="rail" || kind=="minor_rail" || kind=="transit" || subclass=="rail"
+                || subclass=="light_rail" || subclass=="tram" || subclass=="narrow_gauge";
+            if (rail) width=4;
+            else if (kind=="motorway" || kind=="trunk") width=12;
+            else if (kind=="primary" || kind=="secondary") width=9;
+            else if (kind=="tertiary" || kind=="busway") width=7;
+            else if (kind=="minor" || kind=="residential" || kind=="street") width=6;
+            else if (kind=="service" || kind=="track") width=4;
+            else return;
+        } else if (name=="water" || name=="waterway") cover=MapTile::water;
         else if (kind=="wood" || kind=="forest" || kind=="orchard" || kind=="scrub") cover=MapTile::trees;
         else if (kind=="grass" || kind=="park" || kind=="meadow" || kind=="garden" || name=="park") cover=MapTile::grass;
-        else if (name!="building") continue;
-        std::vector<Path> paths;
-        int x=0,y=0;
-        while (!geometry.bytes.empty()) {
-            const auto command=geometry.number();
-            const auto op=command&7;
-            if (op==7) continue;
-            if (op!=1 && op!=2) throw std::invalid_argument("Invalid tile path");
-            for (auto i=command>>3; i; --i) {
-                x+=geometry.delta(); y+=geometry.delta();
-                if (std::abs(x)>2*extent || std::abs(y)>2*extent || --budget<0)
-                    throw std::invalid_argument("Invalid geometry");
-                if (op==1) paths.emplace_back();
-                if (paths.empty()) throw std::invalid_argument("Missing move");
-                paths.back().push_back({float(x)*side/extent,float(y)*side/extent});
-            }
-        }
-        if (name=="building") {
+        else if (name!="building") return;
+        const auto paths=readPaths(feature.geometry,feature.extent,budget);
+        if (transport) {
+            for (const auto& path:paths) routes.add(tile,path,width,rail,bridge,budget);
+        } else if (name=="building") {
             for (const auto& path:paths) building(tile,path,height);
         } else if (type==3) fill(tile,paths,cover,budget);
         else for (const auto& path:paths) {
@@ -207,7 +336,7 @@ inline void layer(MapTile& tile, Reader input, int& budget) {
                 }
             }
         }
-    }
+    });
 }
 } // namespace mvt
 
@@ -216,14 +345,16 @@ inline MapData decodeMap(TileKey key, std::string_view bytes) {
     try {
         auto tile=std::make_shared<MapTile>();
         tile->key=key;
+        mvt::Routes routes(key);
         int budget=8'000'000;
         bool valid=false;
         mvt::Reader{bytes}.fields([&](int id,std::string_view data,std::uint64_t) {
             if (id==3) {
-                mvt::layer(*tile,{data},budget);
+                mvt::layer(*tile,{data},budget,routes);
                 valid=true;
             }
         });
+        routes.finish(*tile);
         return valid ? tile : MapData{};
     } catch (const std::exception&) { return {}; }
 }

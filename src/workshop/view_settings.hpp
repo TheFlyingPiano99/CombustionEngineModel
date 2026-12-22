@@ -70,6 +70,13 @@ namespace view_settings {
         bool& operator[](XRayGroup group) { return visible[std::size_t(group)]; }
     };
 
+    struct Scenery {
+        float trees_m = 2400;
+        float treeMesh_m = 300;
+        float buildings_m = 3200;
+        bool operator==(const Scenery&) const = default;
+    };
+
     struct Settings {
         Camera camera;
         SmokeRake smoke;
@@ -78,7 +85,8 @@ namespace view_settings {
         // The engine internals without the casing, with optional component groups.
         bool xray = false;
         XRayGroups xrayGroups;
-        };
+        Scenery scenery;
+    };
 
     // What the current test stand allows.
     struct Ranges {

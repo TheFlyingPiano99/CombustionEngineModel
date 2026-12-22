@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include "common/performance.hpp"
+#include "common/frame_monitor.hpp"
 #include "audio/radio_stations.hpp"
 #include <chrono>
 #include <cstddef>
@@ -16,6 +17,9 @@
 #include "electrical/workshop_power.hpp"
 #include "editor/engine_schematic.hpp"
 #include "editor/engine_toolbox.hpp"
+#ifdef ENGINE_VULKAN_VIEW
+#include "ui/place_search.hpp"
+#endif
 
 // Blade angles at 0.75 radius of a variable-pitch propeller, in degrees.
 struct PropellerPitchReading {
@@ -217,6 +221,10 @@ struct EngineControlInput {
     bool toggleLiveRadio = false;
     std::optional<float> radioLatitude, radioLongitude;
     int workshopLocationChange = 0;
+    bool openPlaceSearch = false;
+#ifdef ENGINE_VULKAN_VIEW
+    std::optional<navigation::Place> flyTo;
+#endif
     bool planetViewToggle = false;
     bool toggleMute = false;
     bool toggleTipVortexSound = false;
@@ -299,6 +307,9 @@ public:
     GUI(const GUI&) = delete;
     GUI& operator=(const GUI&) = delete;
 
+    performance::FrameMonitor frameMonitor;
+    void drawFrameStats() const;
+
     EngineControlInput readInput(std::size_t magnetoCount, bool hasCoolingSystem, bool desk = true,
                                  bool editing = false, bool console = false);
 
@@ -312,6 +323,7 @@ public:
     void toggleWorkshopMenu(WorkshopMenu menu);
     bool workshopMenuOpen(WorkshopMenu menu) const;
     bool readWorkshopMenus(EngineControlInput& input);
+    navigation::PlaceSearch placeSearch;
     void drawWorkshopMenus(const EngineDashboardData& data);
 #endif
 

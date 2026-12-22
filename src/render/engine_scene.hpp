@@ -21,6 +21,7 @@
 #include "world/planet_world.hpp"
 #include "world/map_tile.hpp"
 #include "world/weather_service.hpp"
+#include "world/celestial.hpp"
 
 struct EngineSceneVertex {
     Vector3 position;
@@ -68,26 +69,25 @@ public:
     // solar lighting and future streamed terrain tiles.
     void setGlobalLocation(world::Geodetic location);
     const world::Geodetic& getGlobalLocation() const { return planetWorld.location(); }
+    // A search flight borrows the renderer, not the workshop or its boat.
+    void setFlightOrigin(std::optional<world::Geodetic> origin);
+    bool remoteFlight() const { return flightFrame.has_value(); }
+    const world::LocalFrame& terrainFrame() const { return flightFrame ? *flightFrame : planetWorld.localFrame(); }
     world::SolarPosition getSolarPosition() const;
+    const world::CelestialSky& sky() const { return celestial; }
     const world::WorkshopLocation& getWorkshopLocation() const { return planetWorld.workshop(); }
     std::size_t getWorkshopLocationIndex() const { return planetWorld.workshopIndex(); }
     std::size_t getWorkshopLocationCount() const { return world::workshopLocations.size(); }
     void teleportWorkshop(std::size_t index) {
         planetWorld.teleportTo(index);
-        terrainTiles.clear();
-        mapWindow = {};
-        terrainMesh.clear();
-        terrainGrid.clear();
-        terrainCenter.reset();
-        terrainReference_m = 0;
-        terrainSourceReference_m = 0;
-        terrainReferenceSet = false;
-        coarseDockHeight.reset();
-        terrainMeshDirty = true;
+        setFlightOrigin(std::nullopt);
     }
     void setWeather(world::WeatherSample reading) { weather = std::move(reading); }
     const world::WeatherSample& getWeather() const { return weather; }
-    void setWeatherEye(Vector3 eye) { weatherEye = eye; }
+    void setObserver(Vector3 position) { observer = position; }
+    float loadRadius() const { return localRadius; } // scene units
+    bool workshopVisible() const { return !planetOverview && renderWorkshop; }
+    bool workshopDetailed() const { return !planetOverview && detailedWorkshop; }
     void setMapWindow(const world::MapWindow& maps) {
         if (mapWindow != maps) {
             mapWindow = maps;
@@ -103,9 +103,20 @@ public:
     // Unloaded terrain falls back to the local shore/yard base so camera
     // movement remains safe while a tile is arriving.
     float terrainHeightAt(Vector3 localPosition) const;
+    struct RainSurface { float height_m; bool water; };
+    RainSurface rainSurfaceAt(float east_m, float north_m) const;
+    float rainIntensity() const;
+    double weatherSeconds() const { return planetWorld.unixSeconds(); }
     world::Geodetic locationAt(Vector3 position) const;
     bool terrainCalibrated() const { return terrainReferenceSet; }
     const auto& terrainVertices() const { return terrainMesh; }
+    enum SceneryLod { detailedHouse, roofHouse, blockHouse, solidTree, treeCard, lodCount };
+    struct Instance { Vector4 positionAngle, sizeTint; };
+    using Batches = std::array<std::vector<Instance>,lodCount>;
+    static std::array<std::vector<EngineSceneVertex>,lodCount> sceneryModels();
+    void selectScenery(Vector3 eye, view_settings::Scenery ranges);
+    const Batches& instances() const { return batches; }
+    std::uint64_t instanceRevision() const { return instanceGeneration; }
     std::uint64_t terrainRevision() const { return terrainGeneration; }
     std::size_t terrainTileCount() const { return terrainTiles.size(); }
     void setPlanetOverview(bool enabled) { planetOverview = enabled; }
@@ -417,11 +428,23 @@ private:
     std::unique_ptr<CFD_simulation> hallAir;
     std::uint64_t hallAirFollows = 0;    // the instance of the stand's airflow whose propeller loads drive it
     std::vector<EngineSceneVertex> hangarStatic;
+    std::size_t yardStart=0, yardEnd=0;
+    std::vector<Instance> warehouses;
     Lighting lighting;
     std::size_t shadowCasterStart = 0;
     world::PlanetWorld planetWorld;
+    std::optional<world::LocalFrame> flightFrame;
     world::WeatherSample weather;
-    Vector3 weatherEye{};
+    world::CelestialSky celestial{};
+    std::vector<Instance> houses, trees;
+    Batches batches;
+    Vector3 lastEye{};
+    view_settings::Scenery lastRanges{};
+    std::uint64_t instanceGeneration = 0, selectedTerrain = ~std::uint64_t{};
+    Vector3 observer{};
+    float localRadius = float(world::StreamPolicy{}.localRadius_m)*test_stand::unitsPerMeter;
+    bool renderWorkshop = true;
+    bool detailedWorkshop = true;
     world::MapWindow mapWindow{};
     std::unordered_map<world::TileKey, world::TerrainTile, world::TileKeyHash> terrainTiles;
     std::vector<EngineSceneVertex> terrainMesh;

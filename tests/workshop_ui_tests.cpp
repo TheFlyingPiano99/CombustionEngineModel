@@ -1,4 +1,5 @@
 #include "ui/workshop_ui.hpp"
+#include "ui/navigation_map.hpp"
 #include "ui/dialogue_ui.hpp"
 #include "render/camera_motion.hpp"
 #include "render/shutter_sampling.hpp"
@@ -16,6 +17,135 @@
 namespace {
     void require(bool condition, const char* message) {
         if (!condition) throw std::runtime_error(message);
+    }
+
+    void worldSearch() {
+        using namespace workshop_ui;
+        GUI gui;
+        Canvas canvas;
+        Input input;
+        canvas.start(width,height);
+        Frame frame(canvas,input);
+        const auto caller=std::this_thread::get_id();
+        gui.placeSearch.fetch=[caller](const std::string& url,std::string& body) {
+            if (caller==std::this_thread::get_id() || !url.ends_with("Budapset%20%26%20%C3%A9")) return false;
+            body=R"({"features":[{},{"properties":{"name":"Invalid"},"geometry":{"coordinates":[20,91]}},
+                {"properties":{"name":"Budapest","country":"Hungary"},"geometry":{"coordinates":[19.04,47.49]}},
+                {"properties":{"name":"Station","city":"Budapest"},"geometry":{"coordinates":[19.08,47.5]}}]})";
+            return true;
+        };
+        gui.toggleWorkshopMenu(GUI::WorkshopMenu::world);
+        auto step=[&] {
+            EngineControlInput change;
+            gui.readWorkshopMenus(change);
+            input={};
+            return change;
+        };
+        input.mouse={881,274};
+        input.clicked[0]=input.buttons[0]=true;
+        require(step().openPlaceSearch && gui.placeSearch.active,"World menu opens the search field");
+        input.characters={'B','u','d','a','p','s','e','t',' ','&',' ',0xe9};
+        input.pressed[KEY_ENTER]=true;
+        require(!step().flyTo,"Submitting a query must not automatically teleport");
+        std::optional<navigation::Place> selected;
+        for (int i=0;i<200 && !selected;++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            input.mouse={860,293};
+            input.clicked[0]=true;
+            selected=step().flyTo;
+        }
+        require(selected && selected->name=="Station" && selected->location.latitude_deg==47.5 &&
+                selected->location.longitude_deg==19.08 && !gui.placeSearch.active &&
+                !gui.workshopMenuOpen(GUI::WorkshopMenu::world),"Choose the second valid geocoder result");
+        gui.toggleWorkshopMenu(GUI::WorkshopMenu::world);
+        gui.placeSearch.active=true;
+        input.pressed[KEY_ESCAPE]=true;
+        require(!step().flyTo && !gui.placeSearch.active,"Escape cancels search");
+    }
+
+    void navigationChart() {
+        using namespace world::chart;
+        View view{project({0,179.999,0}),12};
+        const auto cursor=Point{view.center.x+200/view.scale(),view.center.y-100/view.scale()};
+        view.zoomAt(2,840,300);
+        const auto p=view.screen(cursor);
+        require(std::hypot(p.x-840,p.y-300)<.0001,"Cursor zoom must preserve the target across the dateline");
+        view.move(-100,0);
+        require(view.center.x>=0 && view.center.x<.01,"Pan must wrap at the antimeridian");
+        view.zoomAt(30,640,400);
+        require(view.zoom==18 && view.tiles().front().key.zoom==14,"Overzoom must use the last native vector level");
+        auto field=[](char tag,std::string bytes) { return std::string{tag,char(bytes.size())}+bytes; };
+        auto named=[&](std::string layer,std::string kind,std::string name,int x) {
+            auto feature=field(18,std::string{0,0,1,1})+std::string{24,1}
+                        +field(34,std::string{17,char(2*x+32),16,31,0}); // buffered copy first
+            return field(26,field(10,layer)+field(18,feature)+field(26,"class")+field(26,"name")
+                       +field(34,field(10,kind))+field(34,field(10,name))+std::string{40,16,120,2});
+        };
+        auto bytes=named("place","country","Hungary",3)+named("place","city","Budapest",8)
+                  +named("transportation_name","minor","Fo utca",13);
+        auto data=decode(bytes);
+        require(data && data->features.size()==3 && data->features[0].minZoom==0 &&
+                data->features[1].minZoom>=5 && data->features[2].minZoom>=13,
+                "Only country labels at world scale; minor roads at street scale");
+        require(!decode(bytes.substr(0,bytes.size()-1)),"Reject truncated chart tiles");
+        require(boundaryZoom(2)==0 && boundaryZoom(6)<boundaryZoom(10),"Border detail follows map scale");
+        navigation::Renderer renderer([&](auto,std::string& body){body=bytes;return true;});
+        for(int z:{0,6,14}) {
+            renderer.request(View{project(world::tileCenter({z,0,0})),double(z),512,512});
+            int labels=0;
+            for(int i=0;i<200 && !labels;++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                if(auto sheet=renderer.take(); sheet && sheet->loaded && sheet->view.zoom==z)
+                    labels=sheet->names;
+            }
+            require(labels==(z==0?1:z==6?2:3),"Worker must draw only the names appropriate to this zoom");
+        }
+        navigation::Map map;
+        const auto site=world::workshopLocations[0].coordinate;
+        map.toggle(site);
+        workshop_ui::Input input;
+        input.buttons[0]=input.clicked[0]=true;
+        map.controls(input,{600,400},{},site);
+        input.clicked[0]=false;
+        map.controls(input,{660,400},{60,0},site);
+        require(map.open && !map.following && std::abs(map.view.screen(project(site)).x-700)<.001,
+                "Drag pans the chart without changing the observer");
+        input={};
+        input.pressed[KEY_HOME]=true;
+        map.controls(input,{},{},site);
+        require(map.following && map.view.center.x==project(site).x,"Home resumes tracking");
+        map.toggle(site);
+        require(!map.open,"Toggle closes navigation");
+    }
+
+    void frameCounterTracksPresentations() {
+        using namespace std::chrono_literals;
+        GUI gui;
+        auto& monitor = gui.frameMonitor;
+        const auto start = performance::FrameMonitor::Clock::time_point{};
+        require(!monitor.presented(start) && !monitor.presented(start), "First presentation only sets the baseline");
+        for (int i = 1; i <= 20; ++i)
+            require(!monitor.presented(start + i*20ms), "Do not poll memory or update the display every frame");
+        monitor.debug = true;
+        require(monitor.presented(start + 500ms), "Publish a half-second sample");
+        const auto stats = monitor.stats();
+        require(stats.fps == 42 && std::abs(stats.meanMs - 500./21) < 1e-6 && stats.worstMs == 100,
+                "A slow frame must count for its full duration");
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
+        require(stats.residentMiB && *stats.residentMiB > 0, "Expected current process RAM");
+#endif
+        for (int i = 1; i <= 25; ++i) monitor.presented(start + 500ms + i*20ms);
+        require(monitor.stats().fps == 50 && monitor.stats().worstMs == 20 &&
+                monitor.stats().peakSampledMiB >= stats.peakSampledMiB, "Keep peak RAM but reset frame timings");
+
+        workshop_ui::Canvas canvas;
+        canvas.start(1110, 800);
+        workshop_ui::Input input;
+        workshop_ui::Frame scope(canvas, input);
+        gui.drawFrameStats();
+        require(canvas.vertices.size() > 6, "The FPS readout must include text");
+        for (const auto& v : canvas.vertices)
+            require(v.position.x >= 880 && v.position.y < 18, "Counter must stay above the top-right controls");
     }
 
     void nestedFrameRestoresConsole() {
@@ -513,6 +643,19 @@ namespace {
         require(click(8, 971).radioLatitude && click(9, 971).radioLongitude,
                 "Live radio must expose both receiver coordinates");
         gui.drawWorkshopMenus(data);
+        gui.toggleWorkshopMenu(GUI::WorkshopMenu::world);
+        for (int row=0; row<3; ++row) {
+            pointer.mouse={881.f,190.f+28*row};
+            pointer.buttons[MOUSE_BUTTON_LEFT]=pointer.clicked[MOUSE_BUTTON_LEFT]=true;
+            EngineControlInput change;
+            require(gui.readWorkshopMenus(change) && change.viewSettings,"World slider must update view settings");
+            const auto& ranges=change.viewSettings->scenery;
+            require(std::abs(ranges.trees_m-3500)<100 && (row<1 || std::abs(ranges.treeMesh_m-500)<25) &&
+                    (row<2 || std::abs(ranges.buildings_m-3500)<100),"Independent scenery distance sliders");
+            pointer.buttons[MOUSE_BUTTON_LEFT]=pointer.clicked[MOUSE_BUTTON_LEFT]=false;
+            EngineControlInput release;
+            gui.readWorkshopMenus(release);
+        }
         gui.toggleWorkshopMenu(GUI::WorkshopMenu::camera);
         require(!gui.workshopMenuOpen(GUI::WorkshopMenu::audio), "Another menu must close Audio");
         gui.toggleWorkshopMenu(GUI::WorkshopMenu::atmosphere);
@@ -784,6 +927,13 @@ namespace {
 
     void radioReceptionRespondsToTuningAndSupply() {
         using namespace workshop_radio;
+        spatial::Listener listener;
+        listener.eye=listener.radio={30,10,1};
+        require(listener.radioReach()==1,"Nearby radio should keep its local gain");
+        listener.eye[0]+=70;
+        require(listener.radioReach()>0 && listener.radioReach()<1,"Radio must fade with camera distance");
+        listener.eye[2]+=130;
+        require(listener.radioReach()==0,"Distant listeners must not hear the radio, including in flight");
         const auto tuned = reception(950);
         const auto nearby = reception(965);
         require(reception(97500, true).strength == 1 && reception(950, true).strength == 0 &&
@@ -825,6 +975,15 @@ namespace {
 
 int main() {
     try {
+        for (auto path : {ENGINE_SKY_DIR "/starmap_4k.jpg", ENGINE_SKY_DIR "/lroc_color_2k.jpg"}) {
+            Image image=LoadImage(path);
+            require(image.data && image.width==image.height*2 && image.width>=2048,
+                    "Sky maps must decode as equirectangular textures");
+            UnloadImage(image);
+        }
+        navigationChart();
+        worldSearch();
+        frameCounterTracksPresentations();
         nestedFrameRestoresConsole();
         pickingMatchesMountedDrawing();
         schematicScissorClipsGeometry();

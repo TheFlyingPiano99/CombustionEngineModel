@@ -12,6 +12,15 @@ namespace spatial {
         Point eye{0, -3, 0}, right{1, 0, 0}, forward{0, 1, 0}, up{0, 0, 1};
         Point switches{}, radio{}, quay{}, bench{}, engineer{};
         bool operator==(const Listener&) const = default;
+
+        // A smooth outer limit for local sounds, in addition to the voice's
+        // inverse-distance gain. All source and listener positions are metres.
+        float proximity(Point source, float inner, float outer) const {
+            const float distance=std::hypot(eye[0]-source[0],eye[1]-source[1],eye[2]-source[2]);
+            const float t=std::clamp((outer-distance)/(outer-inner),0.f,1.f);
+            return t*t*(3-2*t);
+        }
+        float radioReach() const { return proximity(radio,25,120); }
     };
 
     struct LaunchSound {

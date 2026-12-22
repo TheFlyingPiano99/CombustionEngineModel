@@ -12,6 +12,7 @@ layout(push_constant) uniform Camera {
 layout(location = 0) out vec4 pixel;
 
 void main() {
+    if (outsideWindow(worldPosition,camera.eye.xyz)) discard;
     vec3 n = normalize(worldNormal);
     vec3 light = skyLight(worldPosition, n) + localLight(worldPosition, n, false);
     pixel = vec4(surfaceColor.rgb * mix(light, vec3(1.0), 0.55), surfaceColor.a);

@@ -2343,6 +2343,10 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     vertices.clear();
     propellerVertices.clear();
     movingParts.assign(1, MovingPart{});
+    boatStart = boatEnd = 0;
+    auto site=planetOverview ? getGlobalLocation() : locationAt(observer);
+    site.height_m=observer.z/unitsPerMeter;
+    celestial=world::skyAt(site,planetWorld.now());
     if (planetOverview) {
         buildPlanetGlobe();
         shadowCasterStart = 0;
@@ -2359,11 +2363,29 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         lighting.ambient = {0.18f, 0.22f, 0.30f};
         return vertices;
     }
-    // The lamp first: it casts no shadow of its own light.
-    buildLamp(vertices, state);
-    shadowCasterStart = vertices.size();
-    hubVertexCount = buildPropeller(state, propellerVertices);
-    buildMesh(state, vertices, translucentEngine, xrayGlassMesh, propellerVertices, movingParts);
+    // The streaming window is a vertical column: climbing should not
+    // unload the ground directly below or clouds directly overhead.
+    const auto inRange = [&](Vector3 point) {
+        return !remoteFlight() && std::hypot(point.x-observer.x,point.y-observer.y)<=localRadius;
+    };
+    const bool visible = inRange({});
+    if (renderWorkshop!=visible) terrainMeshDirty=true;
+    renderWorkshop=visible;
+    const bool detailed=visible && Vector3Length(observer)<300*unitsPerMeter;
+    if (detailed!=detailedWorkshop) selectedTerrain=~std::uint64_t{};
+    detailedWorkshop=detailed;
+    const bool renderBoat=boat.layout && inRange(boatPosition());
+    if (detailedWorkshop) {
+        // The lamp first: it casts no shadow of its own light.
+        buildLamp(vertices, state);
+        shadowCasterStart = vertices.size();
+        hubVertexCount = buildPropeller(state, propellerVertices);
+        buildMesh(state, vertices, translucentEngine, xrayGlassMesh, propellerVertices, movingParts);
+    } else {
+        shadowCasterStart=hubVertexCount=0;
+        translucentEngine.clear();
+        xrayGlassMesh.clear();
+    }
     // Weather and the environmental clock follow UTC wall time. The engine's
     // internal simulated clock remains separate so pausing or profiling the
     // combustion solver cannot make the sun jump.
@@ -2376,12 +2398,14 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         boat.water.waves.drive(boat.water.breeze, 1);
     }
     boatStart = vertices.size();
-    if (boat.layout) buildFishingBoat(vertices);
+    if (renderBoat) buildFishingBoat(vertices);
     boatEnd = vertices.size();
-    buildHangar(vertices, state);
+    if (detailedWorkshop) buildHangar(vertices, state);
+    else if (renderWorkshop)
+        vertices.insert(vertices.end(),hangarStatic.begin()+yardStart,hangarStatic.begin()+yardEnd);
     buildTerrain();
     propellerVertexStart = vertices.size();
-    getMovingPartTransforms(state, partTransforms);
+    if (detailedWorkshop) getMovingPartTransforms(state, partTransforms);
     for (auto vertex : propellerVertices) {
         const Matrix& move = partTransforms[vertex.part];
         Matrix turn = move;
@@ -2391,7 +2415,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         vertices.push_back(vertex);
     }
     meshVertexCount = vertices.size();
-    if (!engineerEnabled) {
+    if (!detailedWorkshop || !engineerEnabled) {
         characterVertices.clear();
     } else if (rig) {
         if (clothSkirt) {
@@ -2403,16 +2427,16 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     }
     dustVertexStart = vertices.size();
     vertices.insert(vertices.end(), translucentEngine.begin(), translucentEngine.end());
-    buildSpray();
-    buildDust(state);
-    buildSmoke();
-    if (!xray || xrayGroups[Group::gas]) {
-        buildExhaust();
-    buildBoatExhaust();
+    if (detailedWorkshop) {
+        buildSpray();
+        buildDust(state);
+        buildSmoke();
+        if (!xray || xrayGroups[Group::gas]) buildExhaust();
     }
+    if (renderBoat && (!xray || xrayGroups[Group::gas])) buildBoatExhaust();
     buildWeatherEffects();
     glassVertexStart = vertices.size();
-    buildCanal(vertices);
+    if (renderWorkshop) buildCanal(vertices);
     sortedGlassStart = vertices.size();
     vertices.insert(vertices.end(), xrayGlassMesh.begin(), xrayGlassMesh.end());
     updateLighting(state);
@@ -2828,6 +2852,8 @@ Matrix EngineScene::getPropellerTransform(const EngineSceneState<float>& state) 
 void EngineScene::buildTerrain() {
     if (!terrainMeshDirty) return;
     ++terrainGeneration;
+    trees.clear();
+    houses.clear();
     terrainMeshDirty = false;
     terrainMesh.clear();
     terrainGrid.clear();
@@ -2837,11 +2863,11 @@ void EngineScene::buildTerrain() {
     // One continuous ENU grid: each vertex samples the finest available source.
     // Shared vertices prevent cracks and overlapping surfaces at LOD boundaries.
     const auto middle = world::tileCenter(*terrainCenter);
-    const auto local = planetWorld.localFrame().toLocal(middle);
-    const auto east = planetWorld.localFrame().toLocal(world::tileCoordinate(*terrainCenter, 1, .5));
+    const auto local = terrainFrame().toLocal(middle);
+    const auto east = terrainFrame().toLocal(world::tileCoordinate(*terrainCenter, 1, .5));
     const float width = 2 * std::hypot(east.east_m-local.east_m, east.north_m-local.north_m);
     terrainCells = terrainLod == 0 ? 192 : 96;
-    terrainSpacing = 9.96f * width * unitsPerMeter / terrainCells;
+    terrainSpacing = 2*world::StreamPolicy::halfSpanTiles * width * unitsPerMeter / terrainCells;
     terrainCorner = {local.east_m * unitsPerMeter - terrainCells * terrainSpacing / 2,
                      local.north_m * unitsPerMeter - terrainCells * terrainSpacing / 2};
     const int row = terrainCells + 1;
@@ -2913,7 +2939,7 @@ void EngineScene::buildTerrain() {
             const float dx = p.x / unitsPerMeter, dy = p.y / unitsPerMeter;
             const float extent = std::max(std::abs(dx), std::abs(dy));
             const float base = terrainBase_m - (dx >= hall.fore_m - 2 * terrainSpacing / unitsPerMeter ? 3.f : .15f);
-            const float blend = std::clamp((extent - 300.f) / 90.f, 0.f, 1.f);
+            const float blend = renderWorkshop ? std::clamp((extent - 300.f) / 90.f, 0.f, 1.f) : 1.f;
             terrainGrid[y * row + x] = std::lerp(base, z, blend) * unitsPerMeter;
         }
     }
@@ -2933,22 +2959,14 @@ void EngineScene::buildTerrain() {
 }
 
 void EngineScene::buildMapObjects(float parentWidth) {
-    // Choose the closest objects first, independent of download order.
-    struct Instance {
-        float distance2;
-        Vector3 p;
-        const world::MapTile::Building* house;
-        unsigned seed;
-    };
-    std::vector<Instance> houses, trees;
     constexpr int side = world::MapTile::side;
-    const float radius = std::min(2400.f, parentWidth*1.1f);
+    const float radius = (world::StreamPolicy::visibleRadiusTiles+.75f)*parentWidth*.25f;
     const float halfGrid = terrainCells*terrainSpacing*.5f;
     const Vector2 center{terrainCorner.x+halfGrid,terrainCorner.y+halfGrid};
     for (const auto& map : mapWindow) {
         if (!map) continue;
         const auto corner = [&](float u,float v) {
-            const auto p = planetWorld.localFrame().toLocal(world::tileCoordinate(map->key,u,v));
+            const auto p = terrainFrame().toLocal(world::tileCoordinate(map->key,u,v));
             return meters(p.east_m,p.north_m,0);
         };
         const auto nw=corner(0,0), ne=corner(1,0), sw=corner(0,1), se=corner(1,1);
@@ -2959,8 +2977,18 @@ void EngineScene::buildMapObjects(float parentWidth) {
             auto p = Vector3Lerp(Vector3Lerp(nw,ne,u),Vector3Lerp(sw,se,u),v);
             const float dx=(p.x-center.x)/unitsPerMeter, dy=(p.y-center.y)/unitsPerMeter;
             const float d2=dx*dx+dy*dy;
-            if (d2>radius*radius || std::max(std::abs(p.x),std::abs(p.y))<310*unitsPerMeter) return;
-            (house ? houses : trees).push_back({d2,p,house,seed});
+            if (d2>radius*radius || (renderWorkshop && std::max(std::abs(p.x),std::abs(p.y))<310*unitsPerMeter)) return;
+            p.z=terrainHeightAt(p);
+            if (house) {
+                const float h=house->height>0 ? house->height : 5.f+3*(seed%4);
+                houses.push_back({{p.x,p.y,p.z,house->angle},
+                    {house->length*parentWidth*.5f*unitsPerMeter,house->width*parentWidth*.5f*unitsPerMeter,
+                     h*unitsPerMeter,float(seed%101)/100}});
+            } else {
+                const float h=(6.f+float(seed%10))*unitsPerMeter;
+                trees.push_back({{p.x,p.y,p.z,float(seed%360)*DEG2RAD},
+                                 {h*.34f,h*.34f,h,float((seed>>8)%101)/100}});
+            }
         };
         const auto seed = world::mixBits(unsigned(map->key.y*8192+map->key.x));
         for (const auto& b:map->buildings) {
@@ -2971,54 +2999,102 @@ void EngineScene::buildMapObjects(float parentWidth) {
             auto bits=world::mixBits(seed+y*side+x);
             const int px=x+(bits&3), py=y+((bits>>2)&3);
             const auto cover=map->cover[py*side+px];
+            if (map->nearRoute(px,py)) continue;
             if (cover==world::MapTile::trees || (cover==world::MapTile::grass && (bits&240)==0))
                 place((px+.5f)/side,(py+.5f)/side,nullptr,bits);
         }
     }
-    auto nearest = [&](auto& items, std::size_t limit) {
-        if (terrainLod) limit /= 3;
-        if (items.size() <= limit) return;
-        std::ranges::nth_element(items,items.begin()+limit,{},&Instance::distance2);
-        items.resize(limit);
+}
+
+void EngineScene::selectScenery(Vector3 eye, view_settings::Scenery ranges) {
+    // Changing the view does not regenerate the elevation grid or its upload.
+    if (selectedTerrain==terrainGeneration && lastRanges==ranges &&
+        Vector3DistanceSqr(lastEye,eye)<4*unitsPerMeter*unitsPerMeter) return;
+    lastEye=eye;
+    lastRanges=ranges;
+    selectedTerrain=terrainGeneration;
+    ++instanceGeneration;
+    for (auto& batch:batches) batch.clear();
+    const auto select=[&](const std::vector<Instance>& source,bool vegetation) {
+        const float range=std::min(localRadius,(vegetation ? ranges.trees_m : ranges.buildings_m)*unitsPerMeter);
+        if (range<=0) return;
+        const auto square=[](float x){ return x*x; };
+        for (const auto& item:source) {
+            const auto p=item.positionAngle;
+            const float distance2=square(eye.x-p.x)+square(eye.y-p.y)+square(eye.z-p.z);
+            if (distance2>=range*range) continue;
+            const auto lod=vegetation ? (distance2<square(ranges.treeMesh_m*unitsPerMeter) ? solidTree : treeCard)
+                : distance2<square(300*unitsPerMeter) ? detailedHouse
+                : distance2<square(1100*unitsPerMeter) ? roofHouse : blockHouse;
+            batches[lod].push_back(item);
+        }
     };
-    nearest(houses,3500);
-    nearest(trees,2500);
-    for (auto [distance,p,b,seed]:houses) {
-        p.z=terrainHeightAt(p);
-        const float h=b->height>0 ? b->height : 5.f+3*(seed%4);
-        const float l=b->length*parentWidth*.5f, w=b->width*parentWidth*.5f;
-        const auto rotation=MatrixRotateZ(b->angle);
-        const float tint=.04f*(seed%5);
-        box(terrainMesh,Vector3Add(p,meters(0,0,h*.5f-1)),meters(l,w,h*.5f+1),
-            {.68f+tint,.59f+tint,.45f+tint,0},rotation);
-        const auto roof = [&](float x,float y,float dz=0) {
-            return Vector3Add(p,Vector3Transform(meters(x,y,h+dz),rotation));
-        };
-        const float rise=std::min(w*.5f,3.f);
-        const auto a=roof(-l,-w), c=roof(l,w), d=roof(-l,w), e=roof(l,-w);
-        const auto left=roof(-l,0,rise),right=roof(l,0,rise);
-        const Vector4 clay=seed&1 ? Vector4{.53f,.21f+tint,.13f,0} : Vector4{.27f,.32f,.34f,0};
-        quad(terrainMesh,a,e,right,left,clay);
-        quad(terrainMesh,left,right,c,d,clay);
-        tri(terrainMesh,d,a,left,clay);
-        tri(terrainMesh,e,c,right,clay);
-    }
-    for (auto [distance,p,unused,seed]:trees) {
-        p.z=terrainHeightAt(p);
-        const float h=6.f+float(seed%10), w=h*.34f;
-        box(terrainMesh,Vector3Add(p,meters(0,0,h*.23f)),meters(.29f,.29f,h*.28f),{.29f,.18f,.10f,0});
-        const auto top=Vector3Add(p,meters(0,0,h)), root=Vector3Add(p,meters(0,0,.24f*h));
-        const Vector4 leaf{.14f,.32f+.02f*((seed>>8)%9),.12f,0};
-        const std::array<Vector3,4> ring{meters(w,0,h*.56f),meters(0,w,h*.56f),
-                                         meters(-w,0,h*.56f),meters(0,-w,h*.56f)};
-        auto prev=Vector3Add(p,ring.back());
-        for (auto offset:ring) {
-            auto next=Vector3Add(p,offset);
-            tri(terrainMesh,prev,next,top,leaf);
-            tri(terrainMesh,next,prev,root,leaf);
-            prev=next;
+    select(houses,false);
+    select(trees,true);
+    if (renderWorkshop) {
+        select(warehouses,false);
+        // Only the active, close workshop needs individual planks, moving
+        // wall plates, machinery and cables. Retain the quay at every LOD.
+        if (!detailedWorkshop) {
+            const auto center=meters(.5f*(hall.fore_m+hall.aft_m),0,hall.floor_m);
+            const float distance=Vector3Distance(eye,center)/unitsPerMeter;
+            if (distance<ranges.buildings_m)
+                batches[distance<1100 ? roofHouse : blockHouse].push_back({{center.x,0,center.z,0},
+                    {(.5f*(hall.fore_m-hall.aft_m))*unitsPerMeter,hall.halfWidth_m*unitsPerMeter,
+                     hall.eaves_m*unitsPerMeter,.25f}});
         }
     }
+}
+
+// Unit meshes are shared by every map tile. Local XY is half-extent,
+// Z is height above the sampled terrain. Only instances change on travel.
+std::array<std::vector<EngineSceneVertex>,EngineScene::lodCount> EngineScene::sceneryModels() {
+    std::array<Mesh,lodCount> models;
+    const Vector4 plaster{.74f,.64f,.50f,0}, clay{.51f,.24f,.16f,0};
+    for (auto lod:{detailedHouse,roofHouse,blockHouse}) {
+        auto& mesh=models[lod];
+        const float z=lod==blockHouse ? 1.1f : 1.f;
+        const Vector3 a{-1,-1,z}, b{1,-1,z}, c{1,1,z}, d{-1,1,z};
+        const Vector3 left{-1,0,1.22f}, right{1,0,1.22f};
+        for (const auto& edge:std::array<std::pair<Vector3,Vector3>,4>{{{a,b},{b,c},{c,d},{d,a}}}) {
+            const auto [v,w]=edge;
+            quad(mesh,{v.x,v.y,-.2f},{w.x,w.y,-.2f},w,v,plaster);
+        }
+        if (lod==blockHouse) {
+            quad(mesh,a,b,c,d,clay);
+            continue;
+        }
+        quad(mesh,a,b,right,left,clay);
+        quad(mesh,left,right,c,d,clay);
+        tri(mesh,d,a,left,plaster);
+        tri(mesh,b,c,right,plaster);
+        if (lod==detailedHouse) {
+            box(mesh,{.57f,.36f,1.18f},{.08f,.1f,.19f},clay);
+            const Vector4 door{.15f,.23f,.25f,0};
+            quad(mesh,{-1.005f,.25f,0},{-1.005f,-.25f,0},{-1.005f,-.25f,.64f},{-1.005f,.25f,.64f},door);
+            for (float y:{-.62f,.62f})
+                quad(mesh,{-1.005f,y+.2f,.47f},{-1.005f,y-.2f,.47f},
+                     {-1.005f,y-.2f,.72f},{-1.005f,y+.2f,.72f},door);
+            for (float x:{-.65f,0.f,.65f}) for (float y:{-1.003f,1.003f}) {
+                const float w=y<0 ? .16f : -.16f;
+                quad(mesh,{x-w,y,.32f},{x+w,y,.32f},{x+w,y,.68f},{x-w,y,.68f},{.16f,.24f,.27f,0});
+            }
+        }
+    }
+    auto& tree=models[solidTree];
+    box(tree,{0,0,.19f},{.08f,.08f,.22f},{.28f,.15f,.08f,0});
+    for (int i=0;i<8;++i) {
+        const auto ring=[](int k,float radius,float height) {
+            float angle=k*PI/4;
+            return Vector3{radius*std::cos(angle),radius*std::sin(angle),height};
+        };
+        auto a=ring(i,1,.54f), b=ring(i+1,1,.54f), c=ring(i+1,.69f,.84f), d=ring(i,.69f,.84f);
+        tri(tree,b,a,{0,0,.23f},{.09f,.23f,.08f,0});
+        quad(tree,a,b,c,d,{.16f,.37f,.10f,0});
+        tri(tree,d,c,{.1f,0,1},{.29f,.49f,.13f,0});
+    }
+    quad(models[treeCard],{-1,0,0},{1,0,0},{1,0,1},{-1,0,1},{0,0,0,-7});
+    return models;
 }
 
 void EngineScene::buildPlanetGlobe() {
@@ -3659,38 +3735,92 @@ void EngineScene::buildSmoke() {
     }
 }
 
+EngineScene::RainSurface EngineScene::rainSurfaceAt(float x, float y) const {
+    // Match the sheet overhangs and the apron/slipway drawn by buildHangar.
+    if (renderWorkshop && !remoteFlight() && std::max(std::abs(x),std::abs(y)) < 300) {
+        const float floor = hall.floor_m, quay = hall.fore_m + 2, sea = floor - 1.2f;
+        if (x >= hall.aft_m-.4f && x <= hall.fore_m+.4f && std::abs(y) <= hall.halfWidth_m+.3f)
+            return {floor + hall.roofHeight_m(y) + .09f, false};
+        if (x >= hall.fore_m && std::abs(y) < 5) {
+            const float ramp = floor - (x-hall.fore_m)*2.6f/16;
+            if (ramp > sea) return {ramp, false};
+        }
+        if (x < quay) return {floor-.03f, false};
+        if (x >= quay+88 && x <= quay+136 && std::abs(y) < 174) return {sea+1.65f, false};
+        return {sea, true};
+    }
+    const Vector3 p = meters(x,y,0);
+    const auto geo = locationAt(p);
+    const auto key = world::tileFor(geo, world::StreamPolicy{}.localZoom-2);
+    const auto& map = mapWindow[world::MapTile::slot(key)];
+    bool water = false;
+    if (map && map->key == key) {
+        const auto uv = world::tileUv(key,geo);
+        constexpr int side = world::MapTile::side;
+        const int col = std::clamp(int(uv[0]*side),0,side-1);
+        const int row = std::clamp(int(uv[1]*side),0,side-1);
+        water = map->cover[row*side+col] == world::MapTile::water;
+    }
+    return {terrainHeightAt(p)/unitsPerMeter,water};
+}
+
+float EngineScene::rainIntensity() const {
+    if (!weather.valid || weather.precipitation_mm_h < .03f ||
+        weather.snowfall_mm_h > weather.precipitation_mm_h*.35f) return 0;
+    return std::clamp(weather.precipitation_mm_h/8.f,.08f,1.f);
+}
+
 void EngineScene::buildWeatherEffects() {
-    if (!weather.valid) return;
-
-    // Clouds are integrated in the sky pass. Keep precipitation near the observer.
-    const auto hash = world::mixBits;
-
-    const float rain = std::max(weather.precipitation_mm_h, weather.snowfall_mm_h);
-    if (rain < 0.03f) return;
-    const bool snow = weather.snowfall_mm_h > weather.precipitation_mm_h * 0.35f;
-    const int particles = snow ? 120 : 180;
-    const float duration = snow ? 2.5f : 0.9f;
-    const float fallSpeed = snow ? 2.2f : 12.0f;
-    const float horizontalScale = std::clamp(rain / 4.0f, 0.25f, 1.0f);
-    const float simulationTime = float(std::fmod(std::max(0.0, planetWorld.unixSeconds()), 10000.0));
-    const float intensity = std::clamp(rain / 8.0f, 0.08f, 1.0f);
-    for (int i = 0; i < particles; ++i) {
-        const float u = float(hash(std::uint32_t(i * 92821 + 17))) / float(std::numeric_limits<std::uint32_t>::max());
-        const float v = float(hash(std::uint32_t(i * 68917 + 31))) / float(std::numeric_limits<std::uint32_t>::max());
-        const float phase = std::fmod(simulationTime / duration + u, 1.0f);
-        const float x = -26.0f + 52.0f * v + weather.windEast_m_s * phase * horizontalScale;
-        const float y = -34.0f + 68.0f * u + weather.windNorth_m_s * phase * horizontalScale;
-        const float top = (1.f-phase)*fallSpeed*duration-3.f;
+    if (!weather.valid || std::max(weather.precipitation_mm_h, weather.snowfall_mm_h) < .03f) return;
+    const float rain = rainIntensity();
+    const bool snow = rain == 0;
+    const float speed = snow ? 2.2f : 12.f, period = snow ? 4.5f : 1.65f;
+    const float intensity = snow ? std::clamp(weather.snowfall_mm_h/8.f,.08f,1.f) : rain;
+    const auto eye = Vector3Scale(observer,1/unitsPerMeter);
+    const double cycle = weatherSeconds()/period;
+    const auto random = [](unsigned seed) { return float(world::mixBits(seed) >> 8) / 16777216.f; };
+    // Index by ground cell, not camera position: impacts stay put while walking.
+    // Time zero is contact; reconstruct the incoming trajectory backwards in ENU.
+    constexpr float spacing = 2.f;
+    const int cx = int(std::floor(eye.x/spacing)), cy = int(std::floor(eye.y/spacing));
+    for (int j=cy-11;j<=cy+11;++j) for (int i=cx-11;i<=cx+11;++i) {
+        const unsigned cell = world::mixBits(unsigned(i)) ^ (unsigned(j)*2654435761u);
+        const double phase = cycle + random(cell);
+        const float t = float(phase-std::floor(phase))*period - (period-.28f);
+        const unsigned seed = cell + unsigned(std::int64_t(std::floor(phase)))*92821u;
+        if (random(seed+1) > .3f+.7f*intensity) continue;
+        const float x = (i+random(seed+2))*spacing, y = (j+random(seed+3))*spacing;
+        const auto hit = rainSurfaceAt(x,y);
+        const float bottom = std::max(hit.height_m,eye.z-(snow ? 4.f : 7.f));
+        const auto covered = [&](float px,float py,float z) {
+            return renderWorkshop && px >= hall.aft_m-.45f && px <= hall.fore_m+.45f &&
+                   std::abs(py) <= hall.halfWidth_m+.35f && z < hall.floor_m+hall.roofHeight_m(py)+.09f;
+        };
+        if (t >= 0) {
+            if (snow || bottom > hit.height_m) continue;
+            for (int k=0;k<3;++k) {
+                const float angle = 6.283185f*random(seed+4)+2.0944f*k;
+                const float px=x+.75f*t*std::cos(angle), py=y+.75f*t*std::sin(angle);
+                const float z=bottom+.035f+t*(1.38f-4.905f*t);
+                if (covered(px,py,z)) continue;
+                const float d=.034f-.075f*t;
+                box(vertices,meters(px,py,z),meters(d,d,d),
+                    { .62f,.83f,1.f,(hit.water ? .92f : .76f)*(1-t/.28f) });
+            }
+            continue;
+        }
+        const auto position = [&](float age) {
+            return Vector3{x+weather.windEast_m_s*age,y+weather.windNorth_m_s*age,bottom-speed*age};
+        };
+        const auto p=position(t), tail=position(t-.032f);
+        if (covered(p.x,p.y,p.z-.05f) || covered(tail.x,tail.y,tail.z-.05f)) continue;
         if (snow) {
-            const float size = 0.035f + 0.045f * v;
-            box(vertices, Vector3Add(weatherEye,meters(x, y, top)), meters(size, size, size),
-                {0.92f, 0.96f, 1.0f, 0.45f * intensity});
+            const float size=.035f+.045f*random(seed+5);
+            if (p.z > bottom+size)
+                box(vertices,meters(p.x,p.y,p.z),meters(size,size,size),{.92f,.96f,1,.28f+.42f*intensity});
         } else {
-            const float length = 0.35f + 0.45f * std::clamp(weather.windSpeed_m_s / 12.0f, 0.0f, 1.0f);
-            const Vector3 from = Vector3Add(weatherEye,meters(x, y, top));
-            const Vector3 to = Vector3Add(from,meters(weather.windEast_m_s*.025f,weather.windNorth_m_s*.025f,-length));
-            tube(vertices, from, to, 0.012f * unitsPerMeter, 0.007f * unitsPerMeter,
-                 {0.45f, 0.68f, 0.92f, 0.36f * intensity}, false, 6);
+            tube(vertices,meters(tail.x,tail.y,tail.z),meters(p.x,p.y,p.z),
+                 .012f*unitsPerMeter,.007f*unitsPerMeter,{.45f,.68f,.92f,.18f+.3f*intensity},false,6);
         }
     }
 }
@@ -4050,13 +4180,14 @@ EngineScene::~EngineScene() = default;
 void EngineScene::setTerrainTile(world::TerrainTile tile) {
     if (!tile.valid()) return;
     if (!terrainCenter) terrainCenter = tile.key;
-    if (tile.key.zoom == world::StreamPolicy{}.localZoom - 2 && world::tileContains(tile.key, getGlobalLocation())) {
-        const auto uv = world::tileUv(tile.key, getGlobalLocation());
+    const auto& origin = terrainFrame().origin();
+    if (tile.key.zoom == world::StreamPolicy{}.localZoom - 2 && world::tileContains(tile.key, origin)) {
+        const auto uv = world::tileUv(tile.key, origin);
         coarseDockHeight = tile.sample(uv[0], uv[1]);
     }
     if (!terrainReferenceSet && tile.key.zoom == world::StreamPolicy{}.localZoom
-        && world::tileContains(tile.key, getGlobalLocation())) {
-        const auto uv = world::tileUv(tile.key, getGlobalLocation());
+        && world::tileContains(tile.key, origin)) {
+        const auto uv = world::tileUv(tile.key, origin);
         terrainSourceReference_m = tile.sample(uv[0], uv[1]);
         terrainReference_m = terrainSourceReference_m - terrainBase_m;
         terrainReferenceSet = true;
@@ -4068,7 +4199,17 @@ void EngineScene::setTerrainTile(world::TerrainTile tile) {
 void EngineScene::evictTerrainTiles(const std::vector<world::TileKey>& visible) {
     // The dock datum is a scalar, not a dependency on a resident tile.
     const auto center = visible.empty() ? std::optional<world::TileKey>{} : std::optional{visible.front()};
-    if (terrainCenter != center) terrainMeshDirty = true;
+    if (terrainCenter != center) {
+        terrainMeshDirty = true;
+        localRadius = float(world::StreamPolicy{}.localRadius_m)*unitsPerMeter;
+        if (center && center->zoom==world::StreamPolicy{}.localZoom) {
+            // Tile width varies with latitude. Leave half a tile for the
+            // observer's movement between grid recentres.
+            const auto east=world::LocalFrame(world::tileCenter(*center)).toLocal(world::tileCoordinate(*center,1,.5));
+            const float width=2*std::hypot(east.east_m,east.north_m);
+            localRadius=std::min(localRadius,world::StreamPolicy::visibleRadiusTiles*width*unitsPerMeter);
+        }
+    }
     terrainCenter = center;
     const auto removed = std::erase_if(terrainTiles, [&visible](const auto& entry) {
         return std::ranges::find(visible, entry.first) == visible.end();
@@ -4096,7 +4237,7 @@ void EngineScene::setTerrainBase(float base_m) {
 world::Geodetic EngineScene::locationAt(Vector3 position) const {
     // Invert the horizontal projection used by the renderer. Account for
     // curvature as the free camera moves away from the dock tangent point.
-    const auto& frame = planetWorld.localFrame();
+    const auto& frame = terrainFrame();
     world::LocalPosition local{position.x / unitsPerMeter, position.y / unitsPerMeter, 0};
     local.up_m = -(local.east_m * local.east_m + local.north_m * local.north_m) / 12742000.f;
     auto geo = world::FloatingOrigin::fromEcef(frame.toEcef(local));
@@ -4115,12 +4256,20 @@ float EngineScene::terrainHeightAt(Vector3 p) const {
     const float a = terrainGrid[i], b = terrainGrid[i+1], c = terrainGrid[i+row+1], d = terrainGrid[i+row];
     // Match the exact diagonal and planar triangles submitted to Vulkan.
     const float height = tx > ty ? a + tx*(b-a) + ty*(c-b) : a + ty*(d-a) + tx*(c-d);
-    return std::max(std::abs(p.x),std::abs(p.y)) < 300*unitsPerMeter ? std::max(floor,height) : height;
+    return renderWorkshop && std::max(std::abs(p.x),std::abs(p.y)) < 300*unitsPerMeter ? std::max(floor,height) : height;
 }
 
 void EngineScene::setGlobalLocation(world::Geodetic location) {
     if (!location.valid()) throw std::invalid_argument("Invalid workshop location");
     planetWorld.setLocation(location);
+    setFlightOrigin(std::nullopt);
+}
+
+void EngineScene::setFlightOrigin(std::optional<world::Geodetic> origin) {
+    if (origin) flightFrame.emplace(*origin);
+    else flightFrame.reset();
+    celestial=world::skyAt(terrainFrame().origin(),planetWorld.now());
+    weather = {};
     mapWindow = {};
     terrainTiles.clear();
     terrainMesh.clear();
@@ -4134,7 +4283,7 @@ void EngineScene::setGlobalLocation(world::Geodetic location) {
 }
 
 world::SolarPosition EngineScene::getSolarPosition() const {
-    return planetWorld.solarPosition();
+    return sampled ? celestial.sun : planetWorld.solarPosition();
 }
 
 std::string EngineScene::loadAvatar(const std::filesystem::path& path, std::optional<bool> clothSkirtEnabled) {
@@ -4919,7 +5068,7 @@ void EngineScene::updateLighting(const EngineSceneState<float>& state) {
     const auto sun = getSolarPosition();
     const float daylight = std::clamp(float((sun.up + 0.12) / 0.24), 0.0f, 1.0f);
     const float twilight = 1.0f - std::clamp(float((std::abs(sun.up) - 0.035) / 0.245), 0.0f, 1.0f);
-    const auto skyScatter = world::atmosphere(getGlobalLocation(), sun, getGlobalLocation().height_m,
+    const auto skyScatter = world::atmosphere(terrainFrame().origin(), sun, terrainFrame().origin().height_m,
                                               {0.0, 0.0, 1.0});
     lighting.sunDirection = {float(sun.east), float(sun.north), float(sun.up)};
     const Vector3 baseSky = Vector3Lerp({0.025f, 0.035f, 0.075f}, {0.62f, 0.62f, 0.60f}, daylight);
@@ -4931,6 +5080,9 @@ void EngineScene::updateLighting(const EngineSceneState<float>& state) {
                              skyScatter.rayleigh[1] + skyScatter.mie[1],
                              skyScatter.rayleigh[2] + skyScatter.mie[2]};
     lighting.skyColor = Vector3Add(baseSky, Vector3Scale(scattering, 0.85f * scatteringVisibility));
+    // The longer low-angle path preferentially removes blue from direct light.
+    const float warm=twilight*std::clamp(float((sun.up+.09)/.09),0.f,1.f);
+    lighting.skyColor=Vector3Multiply(lighting.skyColor,Vector3Lerp({1,1,1},{1.34f,.68f,.32f},warm));
     lighting.ambient = Vector3Lerp({0.035f, 0.045f, 0.075f}, {0.30f, 0.32f, 0.36f}, daylight);
     lighting.ambient = Vector3Multiply(lighting.ambient,
                                        {float(skyScatter.transmittance[0]), float(skyScatter.transmittance[1]),
@@ -4945,6 +5097,10 @@ void EngineScene::updateLighting(const EngineSceneState<float>& state) {
     lighting.lampAxis = {axis[0], axis[1], axis[2]};
     // The flames light their surroundings blue and pink, flickering with them.
     lighting.flames.clear();
+    if (!detailedWorkshop) {
+        lighting.lamp.color={};
+        return;
+    }
     if ((xray) && !xrayGroups[Group::gas]) {
         return;
     }
@@ -5014,6 +5170,7 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
     }
 
     // Outside: the yard round the hall, a quay with the sea beyond, and the slipway down into it.
+    yardStart=mesh.size();
     const float quay = h.fore_m + 2;
     const float sea = F - 1.2f;
     const float yard = F - 0.03f;
@@ -5042,30 +5199,21 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
         beam(mesh, {h.fore_m - 3, y, F + 0.05f}, {h.fore_m, y, F + 0.05f}, 0.08f, 0.05f, ironwork);
         beam(mesh, {h.fore_m, y, F + 0.05f}, {h.fore_m + 16, y, F + 0.05f - 2.6f}, 0.08f, 0.05f, ironwork);
     }
-    // Opposite wharf: keep these silhouettes pale in the sea haze. All of
-    // this goes in the static hangar mesh; water uses the depth-aware translucent pass.
+    // The opposite wharf remains part of the yard. Its warehouses use
+    // the same instanced LODs as streamed buildings, even before tiles arrive.
     const float wharf = quay + 88, apron = sea + 1.65f;
     const Vector4 slate{.23f,.32f,.35f,.72f}, tile{.54f,.31f,.23f,.65f};
-    const Vector4 plaster{.69f,.60f,.43f,.65f}, glassBlue{.26f,.39f,.42f,.7f};
+    const Vector4 glassBlue{.26f,.39f,.42f,.7f};
     block(mesh, {wharf+24,0,sea}, {24,174,1.65f}, slate);
+    warehouses.clear();
+    selectedTerrain=~std::uint64_t{};
     for (int i = -10; i <= 10; ++i) {
         const float y = i * 16.f;
         const float faceX = wharf + 6 + 4 * hash01(unsigned(i+10));
         const float eave = apron + 4 + 3 * hash01(unsigned(i+24));
-        const auto roof = i % 3 ? tile : slate;
-        block(mesh, {faceX+9,y,(apron+eave)/2}, {9,7.88f,(eave-apron)/2}, i%4 ? plaster : tile);
-        for (const float side : {-1.f,1.f}) {
-            beam(mesh, {faceX+9,y+8*side,eave}, {faceX+9,y,eave+2}, 9.3f,.14f,roof);
-            block(mesh, {faceX-.05f,y+4.9f*side,eave-1.6f}, {.08f,2.1f,.65f}, glassBlue);
-        }
-        tri(mesh, meters(faceX,y+7.88f,eave), meters(faceX,y-7.88f,eave),
-            meters(faceX,y,eave+2), i%4 ? plaster : tile);
-        block(mesh, {faceX-.08f,y,apron+1.9f}, {.1f,1.9f,1.9f}, slate);
-        if (i % 4 == 1 || i == -2) {
-            const float top = eave + 8 + 5 * hash01(unsigned(i+30));
-            rod(mesh, {faceX+13,y,apron}, {faceX+13,y,top}, .85f, tile);
-            rod(mesh, {faceX+13,y,top-.9f}, {faceX+13,y,top+.1f}, 1.f, slate);
-        }
+        const auto p=meters(faceX+9,y,apron);
+        warehouses.push_back({{p.x,p.y,p.z,0},{9*unitsPerMeter,7.88f*unitsPerMeter,
+                               (eave-apron)*unitsPerMeter,hash01(unsigned(i+30))}});
     }
     for (const float y : {-78.f,-19.f,43.f,118.f}) {
         const float x = wharf+2, z = apron + 7;
@@ -5081,6 +5229,7 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
         block(mesh, {x-5,y+11,z+1}, {.19f,.24f,.32f}, slate);
     }
 
+    yardEnd=mesh.size();
     // The frame: posts and knee braces along the walls, a bowstring truss on every bay line, purlins between.
     const int bays = std::max(1, int(std::round((h.fore_m - h.aft_m) / h.bay_m)));
     constexpr int segments = 16;

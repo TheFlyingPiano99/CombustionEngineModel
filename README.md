@@ -11,11 +11,42 @@ An interactive engine test stand with a vintage instrument panel, a Vulkan cutaw
 | Two-stroke | 50 cc air-cooled single | Fixed-pitch wooden propeller, small inertia starter, premix lubrication |
 | [Canal launch](engines/canal-launch.xml) | Same 50 cc two-stroke core, independent magneto and recoil starter | 1.825 m output shaft, three-blade bronze water screw, direct drive |
 
+The top-right counter shows presented frames per second and the process's resident RAM in MiB, refreshed every half second. Run with `--debug-fps` to print the same measurements, mean and worst frame times, and peak sampled RAM to standard error. Timing follows the real clock even when the simulation is paused. RAM does not include dedicated GPU memory.
+
 ## Streaming world
 
 Press **C** for the free camera. The heading dial shows true north and the second dial points to the nearest workshop. The terrain window follows the camera or boat. A 3×3 detail grid sits inside a wider, lower-resolution elevation mesh. Beyond the hand-built dock, waterways and land cover are sampled from vector tiles; nearby buildings and trees are simplified procedural models. Coverage depends on local mapping and zoom. Map water shares the canal wave shader, not the boat's local wake solver.
 
+Roads and railways come from the same tiles. The terrain shader follows mapped centerlines, with estimated road widths, lane markings, rails and sleepers. Bridges are drawn across water, not modeled as elevated structures. Tunnels are hidden. The hangar and its equipment disappear outside the camera's horizontal streaming radius; clouds fade at the same boundary. Free flight moves the audio listener, not the radio. The radio fades to silence by 120 metres without losing its tuning.
+
 Map: [OpenFreeMap](https://openfreemap.org/) © [OpenMapTiles](https://openmaptiles.org/), data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright). Heights: [Terrarium elevation tiles](https://registry.opendata.aws/terrain-tiles/). Weather: [Open-Meteo](https://open-meteo.com/). Cloud density is synthesized from layer coverage, dew point and wind, not satellite imagery. Run the executable with `--check-world-data` to test the live feeds without starting the renderer.
+
+### Navigation map
+
+Open **World → Fly to → Search places**. Type a place, street or landmark and wait briefly (or press **Enter**) for fuzzy results from [Photon](https://github.com/komoot/photon) using OpenStreetMap data. Click a result or use **↑ / ↓** and **Enter** to fly there. **Esc** backs out. Decimal `latitude, longitude` also works offline for positioning (terrain and weather still need network access). Search changes the camera, not your workshop. **C** returns home.
+
+Rain and snow stop at the arched hangar roof. Liquid rain kicks up small droplets on solid surfaces and creates expanding rings on the dock water and streamed rivers, lakes and seas.
+
+Press **M** while flying the free camera or sailing to open the north-up chart. **M** or **Esc** returns to the same view. The red dot tracks your position. The boat keeps moving while the map is open.
+
+| Action | Control |
+|---|---|
+| Pan independently of the 3D world | Left drag or arrow keys |
+| Zoom around the pointer | Mouse wheel |
+| Zoom around the centre | + / − |
+| Centre and follow the camera or boat | Home |
+
+At world scale only country names appear. Zoom in for regions, cities, rivers, islands, peaks, towns, parks and neighbourhoods. Minor street names appear from zoom 13, points of interest from 15 and available house numbers from 17. Labels compete for space, so zoom closer to separate overlapping names. Solid purple lines mark national borders, dashed purple lines mark smaller administrative areas, and parks and water have coloured outlines. A point label does not imply a surveyed outline: the map draws supplied geometry only.
+
+The chart streams [OpenFreeMap](https://openfreemap.org/) vector tiles independently of the 3D terrain. It scales the finest source vectors (zoom 14) up to zoom 18. Coverage and spelling vary; the map prefers local Latin, Greek and Cyrillic names and otherwise uses transliteration or English when supplied. Regional names are supplemented by [Natural Earth provinces](https://www.naturalearthdata.com/downloads/10m-cultural-vectors/10m-admin-1-states-provinces/) and [US counties](https://www.naturalearthdata.com/downloads/10m-cultural-vectors/10m-admin-2-counties/). The bundled Noto Sans font is distributed under the [SIL Open Font License](assets/map/OFL.txt).
+
+### Scenery and sky
+
+Open **WORLD** to set **TREE RANGE**, **3D TREES** (the distance where meshes give way to camera-facing cutouts), and **BUILDING RANGE** in metres. The defaults are 2,400 m, 300 m, and 3,200 m respectively. The local streaming radius still limits visibility. Buildings lose windows and other details at 300 m and switch to blocks at 1,100 m. The nearby interactive workshop keeps its full interior. The renderer batches instances by model rather than drawing each tree or house separately.
+
+The sky uses the observer's coordinates and real UTC, not the engine clock. Atmospheric extinction and scattering colour the low Sun and control when stars become visible. The star map is rotated from J2000 into the local sky; the Moon uses a truncated lunar ephemeris with observer parallax and a sunlit terminator. It is an approximation, not an eclipse predictor.
+
+Bundled textures: [Deep Star Maps](https://svs.gsfc.nasa.gov/3895/) (NASA Scientific Visualization Studio, Ernie Wright) and [CGI Moon Kit](https://svs.gsfc.nasa.gov/4720/) (NASA/GSFC/Arizona State University). No live astronomy service is needed. If using a system build of raylib, enable JPEG support; the bundled build enables it automatically.
 
 ## Propellers from original drawings
 

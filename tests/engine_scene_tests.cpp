@@ -48,6 +48,26 @@ namespace {
 int main(int argc, char** argv) try {
     require(argc == 2, "Expected engine directory");
     world::PlanetWorld planet;
+    {
+        using namespace std::chrono;
+        const auto epoch=world::skyAt({0,79.53938163,0},sys_days{year{2000}/1/1}+hours{12});
+        require(epoch.equatorX[2]>.999999 && epoch.equatorY[0]>.999999 && epoch.pole[1]>.999999,
+                "J2000 meridian must put RA 0 overhead, increasing RA to the east");
+        // JPL Horizons, airless topocentric observation in Budapest, UTC.
+        const auto sky=world::skyAt({47.4318,19.0686,0},sys_days{year{2026}/12/22}+hours{22});
+        constexpr double deg=180/std::numbers::pi;
+        require(std::abs(std::atan2(sky.moon[0],sky.moon[1])*deg+360-199.312589)<.2 &&
+                std::abs(std::asin(sky.moon[2])*deg-68.564611)<.1 &&
+                std::abs(sky.angularRadius*7200*deg-2031.600)<4 &&
+                std::abs(sky.illuminated-.9782378)<.004 && sky.sun.up<0,
+                "Lunar position, diameter and phase must track Horizons");
+        const auto crescent=world::skyAt({-33.8688,151.2093,0},sys_days{year{2026}/6/18}+hours{10});
+        require(std::abs(std::atan2(crescent.moon[0],crescent.moon[1])*deg+360-295.438085)<.15 &&
+                std::abs(std::asin(crescent.moon[2])*deg-3.143224)<.1 &&
+                std::abs(crescent.angularRadius*7200*deg-1951.507)<4 &&
+                std::abs(crescent.illuminated-.1481442)<.004 && crescent.pole[2]<0,
+                "Southern sky must match Horizons near the Sydney horizon including lunar parallax");
+    }
     require(std::abs(planet.location().latitude_deg - 47.4318) < 1e-9,
             "The default workshop must be at the Budapest Danube shipyard");
     const auto weather = world::parseOpenMeteo(
@@ -135,6 +155,20 @@ int main(int argc, char** argv) try {
                 "Vector tiles decode footprints and water with priority over park");
         payload.pop_back();
         require(!world::decodeMap(window[1],payload),"Truncated vector tiles must not reach renderer");
+        auto line=[&](std::string kind,std::string structure) {
+            auto feature=field(18,std::string{0,0,1,1})+std::string{24,2}
+                        +field(34,std::string{9,8,16,10,16,0});
+            return field(26,field(10,"transportation")+field(18,feature)+field(26,"class")+field(26,"brunnel")
+                       +field(34,field(10,kind))+field(34,field(10,structure))+std::string{40,16,120,2});
+        };
+        auto routes=world::decodeMap(window[1],line("primary","bridge")+line("rail","")
+                             +line("minor","tunnel")+line("ferry",""));
+        require(routes && routes->roads==1 && routes->rails==1 && routes->nearRoute(256,256)
+                && !routes->nearRoute(0,0),"Map routes must index roads and rail but exclude tunnels and ferries");
+        const auto& data=routes->transport;
+        auto bin=data.at(64*128+64);
+        require((bin&255)==2 && data.at(data.at(bin>>8)+2)==(512|9)
+                && data.at(data.at((bin>>8)+1)+2)==(256|4),"GPU route layout must retain bridge and rail attributes");
     }
     require(world::tileCenter(budapestTile).valid(), "A streamed tile must have a valid globe centre");
     for (std::size_t i = 0; i < world::workshopLocations.size(); ++i) {
@@ -204,6 +238,19 @@ int main(int argc, char** argv) try {
                 require(pick({0,0,.30f}), "Clicking the visible hull should board the launch");
                 require(pick({0,.6f,1.8f}), "Clicking the striped canopy should board the launch");
                 require(!pick({0,-1.45f,1.6f}), "Empty space above the stern must not board the launch");
+                scene->selectScenery(eye,{});
+                require(scene->instances()[EngineScene::detailedHouse].size()==21,
+                        "Wharf instances must be visible even before elevation loads");
+                const auto nearCount=scene->getMeshVertexCount();
+                const Vector3 above{0,0,500*u};
+                scene->setObserver(above);
+                scene->build(state);
+                scene->selectScenery(above,{});
+                require(scene->instances()[EngineScene::roofHouse].size()==22 &&
+                        scene->getMeshVertexCount()<nearCount && scene->getPropellerVertices().empty(),
+                        "Distant workshop must use an instance instead of the interactive interior");
+                scene->setObserver({});
+                scene->build(state);
                 const world::TileStreamPlanner planner;
                 const auto dock = planner.streamTiles(scene->getGlobalLocation(), 0);
                 scene->evictTerrainTiles(dock);
@@ -233,15 +280,87 @@ int main(int argc, char** argv) try {
                 tile->key=moved[1];
                 auto uv=world::tileUv(tile->key,scene->locationAt(flight));
                 tile->buildings.push_back({float(uv[0]),float(uv[1]),.01f,.005f,0,12});
+                constexpr int side=world::MapTile::side;
+                const int cell=(int(uv[1]*side)&~3)*side+(int(uv[0]*side)&~3);
+                for(int y=0;y<4;++y) for(int x=0;x<4;++x)
+                    tile->cover[cell+y*side+x]=world::MapTile::trees;
                 world::MapWindow maps{};
                 maps[world::MapTile::slot(tile->key)]=tile;
                 const auto grid=scene->terrainVertices().size();
                 scene->setMapWindow(maps);
                 scene->build(state);
-                require(scene->terrainVertices().size()>grid,"Resident footprints must produce buildings");
+                scene->selectScenery(flight,{});
+                const auto& batches=scene->instances();
+                require(scene->terrainVertices().size()==grid && batches[EngineScene::detailedHouse].size()==1 &&
+                        batches[EngineScene::solidTree].size()==1,"Nearby scenery must use detailed instances");
+                scene->selectScenery(Vector3Add(flight,{0,0,500*u}),{});
+                require(batches[EngineScene::roofHouse].size()==1 && batches[EngineScene::treeCard].size()==1 &&
+                        batches[EngineScene::solidTree].empty(),"Distant trees must be billboards only");
+                scene->selectScenery(Vector3Add(flight,{0,0,1500*u}),{});
+                require(batches[EngineScene::blockHouse].size()==1,"Far buildings should be simple blocks");
+                const auto empty=[](const auto& batch){return batch.empty();};
+                scene->selectScenery(flight,{0,0,0});
+                require(std::ranges::all_of(batches,empty),"Zero range hides all scenery");
+                const auto models=EngineScene::sceneryModels();
+                require(models[EngineScene::treeCard].size()==6 &&
+                        models[EngineScene::detailedHouse].size()>models[EngineScene::roofHouse].size() &&
+                        models[EngineScene::roofHouse].size()>models[EngineScene::blockHouse].size(),
+                        "Each LOD must reduce vertex work");
+                scene->selectScenery(flight,{});
                 scene->setMapWindow({});
                 scene->build(state);
-                require(scene->terrainVertices().size()==grid,"Eviction must unload the building geometry");
+                scene->selectScenery(flight,{});
+                require(std::ranges::all_of(batches,empty),"Eviction must unload the scenery");
+                scene->setObserver(flight);
+                scene->build(state);
+                require(!scene->workshopVisible() && scene->getMeshVertexCount()==0 &&
+                        scene->getPropellerVertices().empty() && scene->getCharacterVertices().empty() &&
+                        scene->getGlassVertexStart()==scene->getSortedGlassStart() && !pick({0,0,.3f}) &&
+                        !scene->terrainVertices().empty(),"Flight must unload dock objects but retain streamed terrain");
+                world::WeatherSample shower{};
+                shower.valid=true;
+                shower.precipitation_mm_h=3;
+                scene->setWeather(shower);
+                const auto& rain=scene->build(state);
+                require(!rain.empty() && Vector3Distance(rain.front().position,flight)<60*u,
+                        "Precipitation must stay with the observer after dock eviction");
+                scene->setWeather({});
+                scene->setObserver({});
+                scene->evictTerrainTiles(dock);
+                scene->build(state);
+                require(scene->workshopVisible() && pick({0,0,.3f}),"Returning must restore dock geometry and picking");
+                const auto roof=scene->rainSurfaceAt(0,0), edge=scene->rainSurfaceAt(16.35f,15);
+                const auto yard=scene->rainSurfaceAt(-35,0), canal=scene->rainSurfaceAt(40,0);
+                require(!roof.water && roof.height_m>yard.height_m+13 && edge.height_m>yard.height_m+8 &&
+                        !yard.water && canal.water && canal.height_m<yard.height_m &&
+                        !scene->rainSurfaceAt(19,0).water,"Rain must land on the arch, overhang, ramp, yard or water");
+                scene->setWeather(shower);
+                require(scene->rainIntensity()>0,"Liquid precipitation drives water ripples");
+                shower.snowfall_mm_h=3;
+                scene->setWeather(shower);
+                require(scene->rainIntensity()==0,"Snow must not produce raindrop rings");
+                const auto home=scene->getGlobalLocation();
+                const world::Geodetic target{-33.86,151.21,0};
+                scene->setFlightOrigin(target);
+                const auto remote=planner.streamTiles(target,0);
+                scene->evictTerrainTiles(remote);
+                scene->setTerrainTile({remote.front(),2,{22,22,22,22}});
+                auto lake=std::make_shared<world::MapTile>();
+                lake->key=remote[1];
+                std::ranges::fill(lake->cover,world::MapTile::water);
+                world::MapWindow window{};
+                window[world::MapTile::slot(lake->key)]=lake;
+                scene->setMapWindow(window);
+                scene->build(state);
+                require(scene->terrainCalibrated() && !scene->workshopVisible() &&
+                        std::abs(scene->locationAt({}).latitude_deg-target.latitude_deg)<1e-6 &&
+                        scene->getGlobalLocation().latitude_deg==home.latitude_deg &&
+                        scene->rainSurfaceAt(0,0).water && !scene->getWeather().valid,
+                        "A remote flight must anchor the new terrain without copying the dock or its weather");
+                scene->setFlightOrigin(std::nullopt);
+                scene->build(state);
+                require(scene->workshopVisible() && !scene->terrainCalibrated() &&
+                        std::abs(scene->locationAt({}).latitude_deg-home.latitude_deg)<1e-6,"Return restores the dock");
                 scene->teleportWorkshop(0);
                 require(!scene->terrainCalibrated(), "Teleport must reset the datum");
             }

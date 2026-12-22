@@ -188,6 +188,10 @@ inline float terrariumElevation(unsigned red, unsigned green, unsigned blue) {
 }
 
 struct StreamPolicy {
+    // Keep the full visible range when the camera is between tile centers.
+    // This margin uses the same outer parents, not another ring of downloads.
+    static constexpr float visibleRadiusTiles = 4.98f;
+    static constexpr float halfSpanTiles = visibleRadiusTiles+.5f;
     // Keep detailed terrain inside a small working bubble. The local planner
     // returns at most a 3x3 neighbourhood; leaving it drops to one coarse tile.
     double localRadius_m = 7000;
@@ -245,8 +249,9 @@ public:
                            std::clamp(middle.y + dy, 0, side - 1) / 4};
         };
         if (tiles.size() < policy.maxVisibleTiles) tiles.insert(tiles.begin()+1, parent(0,0));
-        for (int dy = -5; dy <= 5; ++dy) {
-            for (int dx = -5; dx <= 5; ++dx) {
+        constexpr int outer=int(StreamPolicy::halfSpanTiles+.5f);
+        for (int dy = -outer; dy <= outer; ++dy) {
+            for (int dx = -outer; dx <= outer; ++dx) {
                 const auto key = parent(dx,dy);
                 if (tiles.size() < policy.maxVisibleTiles && std::ranges::find(tiles,key) == tiles.end())
                     tiles.push_back(key);

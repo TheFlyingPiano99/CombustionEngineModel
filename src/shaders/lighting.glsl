@@ -8,17 +8,26 @@ layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
     vec4 lampPosition;      // w: range
     vec4 lampColor;         // w: a shadow map texel
     vec4 lampAxis;          // xyz: down the cable, the shade's axis
-    vec4 skyDirection;
-    vec4 skyColor;
-    vec4 ambient;
-    vec4 hallMin;
+    vec4 skyDirection;      // w: horizontal load radius in scene units (zero for globe)
+    vec4 skyColor;          // w: scene units per metre
+    vec4 ambient;           // w: liquid rain intensity
+    vec4 hallMin;           // w: precipitation time in seconds
     vec4 hallMax;           // w: how much of the sky reaches under the roof
-    ivec4 counts;           // x: flames
+    ivec4 counts;           // x: flames, y: local dock resident
     vec4 flamePosition[8];  // w: range
     vec4 flameColor[8];
     vec4 canalWaves[8];     // xy: wave vector, z: phase, w: amplitude in metres
+    vec4 equatorX, equatorY, pole;
+    vec4 moon;              // xyz: topocentric direction, w: angular radius
+    vec4 lunarNorth;
 } lighting;
 layout(set = LIGHTING_SET, binding = 1) uniform sampler2DShadow lampShadow;
+
+bool outsideWindow(vec3 p, vec3 eye) {
+    vec2 delta=p.xy-eye.xy;
+    float r=lighting.skyDirection.w;
+    return r>0. && dot(delta,delta)>r*r;
+}
 
 float toonStep(float x) {
     return 0.28 * smoothstep(0.02, 0.09, x) + 0.34 * smoothstep(0.18, 0.26, x)
@@ -27,7 +36,7 @@ float toonStep(float x) {
 
 // 1 under the roof, 0 outside.
 float shelter(vec3 p) {
-    return all(greaterThan(p, lighting.hallMin.xyz)) && all(lessThan(p, lighting.hallMax.xyz)) ? 1.0 : 0.0;
+    return lighting.counts.y!=0 && all(greaterThan(p, lighting.hallMin.xyz)) && all(lessThan(p, lighting.hallMax.xyz)) ? 1.0 : 0.0;
 }
 
 vec3 skyLight(vec3 p, vec3 n) {
@@ -113,6 +122,32 @@ vec3 paintedSurface(vec3 p, vec3 n, vec3 eye, vec4 paint, bool shadowed) {
     return mix(color, paint.rgb, max(0.0,paint.a));
 }
 
+// Each 80 cm cell can launch a pair of wavefronts. Visit neighbouring
+// cells so rings cross their edges and fade them before they alias.
+float rainRings(vec2 metres) {
+    float rain = lighting.ambient.w;
+    float pixelWidth = length(fwidth(metres));
+    if (rain <= 0. || pixelWidth >= .13) return 0.;
+    vec2 grid = metres * 1.25;
+    float sum = 0.;
+    for (int j=0;j<2;++j) for (int i=0;i<2;++i) {
+        vec2 cell = floor(grid-.5)+vec2(i,j);
+        vec3 h = fract(cell.xyx*vec3(.1031,.1030,.0973));
+        h += dot(h,h.yzx+33.33);
+        h = fract((h.xxy+h.yzz)*h.zyx);
+        float clock = lighting.hallMin.w*1.5+h.z;
+        if (fract(h.x*21.73+floor(clock)*.618) > .12+.88*rain) continue;
+        float age = fract(clock);
+        vec2 center = fract(h.xy+floor(clock)*vec2(.397,.269));
+        float d = length(grid-cell-center)*.8 - age*.36;
+        float width = .014+pixelWidth*.6;
+        float front = 1.-smoothstep(.0,width,abs(d));
+        float echo = 1.-smoothstep(.0,width,abs(d+.067));
+        sum += (front+.42*echo)*(1.-age)*(1.-age);
+    }
+    return min(.85,sum)*(.48+.48*rain)*(1.-smoothstep(.035,.13,pixelWidth));
+}
+
 vec3 canal(vec3 p, float time) {
     // Same phases as the water solver. Resolve the short wind ripples
     // in the highlights only where the projected pixels can represent them.
@@ -126,7 +161,7 @@ vec3 canal(vec3 p, float time) {
         else ripple += h;
     }
     time *= .5;
-    bool dock = max(abs(p.x),abs(p.y)) < 1055.0;
+    bool dock = lighting.counts.y!=0 && max(abs(p.x),abs(p.y)) < 1055.0;
     float offshore = dock ? max(0.0, p.x - lighting.hallMax.x) : 25.0;
     float warp = sin(uv.y * .28 + uv.x * .21 + .61*time)
                + .35*sin(uv.y * .76 - .83*time);
@@ -152,5 +187,10 @@ vec3 canal(vec3 p, float time) {
     float wharf = smoothstep(151.0, 318.0, offshore + 9.0 * rolling);
     float sheds = sin(.112 * uv.y + .52 * warp + .22 * rolling);
     vec3 reflection = mix(vec3(.13,.25,.29), vec3(.42,.42,.31), smoothstep(.18,.36,sheds));
-    return mix(paint, reflection, wharf * (.43 + .19 * bands));
+    paint=mix(paint, reflection, wharf * (.43 + .19 * bands));
+    paint=mix(paint,vec3(.78,.93,.97),rainRings(uv/lighting.skyColor.w));
+    float day=smoothstep(-.14,.12,lighting.skyDirection.z);
+    float dusk=1.-smoothstep(.0,.24,abs(lighting.skyDirection.z));
+    vec3 sky=mix(vec3(.045,.054,.11),vec3(1.),day);
+    return paint*sky+dusk*day*(.19+.45*bands+glint)*vec3(.59,.17,.036);
 }

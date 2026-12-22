@@ -12,6 +12,7 @@ layout(push_constant) uniform Camera {
 layout(location = 0) out vec4 pixel;
 
 void main() {
+    if (outsideWindow(worldPosition,camera.eye.xyz)) discard;
     float opaqueDepth = texelFetch(sceneDepth, ivec2(gl_FragCoord.xy), 0).r;
     if (gl_FragCoord.z >= opaqueDepth) discard;
     if (surfaceColor.a < -3.5) {

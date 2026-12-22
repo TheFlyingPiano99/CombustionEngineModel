@@ -1068,6 +1068,17 @@ namespace {
         }
         if (dialog == worldDialog) {
             return {
+                {DialogKind::slider, "TREE RANGE", format("%.0f M", settings.scenery.trees_m),
+                    settings.scenery.trees_m, 0, 7000,
+                    [](Settings& s, EngineControlInput&, float v) { s.scenery.trees_m=v; }, 100},
+                {DialogKind::slider, "3D TREES", format("%.0f M", settings.scenery.treeMesh_m),
+                    settings.scenery.treeMesh_m, 0, 1000,
+                    [](Settings& s, EngineControlInput&, float v) { s.scenery.treeMesh_m=v; }, 25},
+                {DialogKind::slider, "BUILDING RANGE", format("%.0f M", settings.scenery.buildings_m),
+                    settings.scenery.buildings_m, 0, 7000,
+                    [](Settings& s, EngineControlInput&, float v) { s.scenery.buildings_m=v; }, 100},
+                {DialogKind::button, "FLY TO", "SEARCH PLACES...", 0, 0, 1,
+                    [](Settings&, EngineControlInput& input, float) { input.openPlaceSearch = true; }},
                 {DialogKind::readout, "LOCATION", world.location, 1, 0, 1, {}},
                 {DialogKind::readout, "LATITUDE", format("%.5f DEG", world.latitude), 0, 0, 1, {}},
                 {DialogKind::readout, "LONGITUDE", format("%.5f DEG", world.longitude), 0, 0, 1, {}},
@@ -1696,6 +1707,18 @@ void GUI::update(const EngineDashboardData& data, float seconds) {
     needlesPrimed = true;
 }
 
+void GUI::drawFrameStats() const {
+    const auto& stats = frameMonitor.stats();
+    char fps[32] = "-- FPS", ram[32] = "RAM --";
+    if (stats.fps > 0) std::snprintf(fps, sizeof(fps), "%.1f FPS", stats.fps);
+    if (stats.residentMiB) std::snprintf(ram, sizeof(ram), "RAM %.0f MiB", *stats.residentMiB);
+    // Stay in the strip above the navigation buttons, including at narrow aspects.
+    const float right = float(GetScreenWidth()) - 18;
+    DrawRectangleRec({right - 202, 0, 202, 17}, {18, 29, 33, 224});
+    drawText(fps, right - 122, 2, 12, cream, Align::right);
+    drawText(ram, right - 6, 2, 12, brassLight, Align::right);
+}
+
 void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
     const Layout layout = computeLayout(data.magnetosEnabled.size(), data.hasCoolingSystem);
     const float width = float(GetScreenWidth());
@@ -1703,6 +1726,11 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
 
 #ifndef ENGINE_VULKAN_VIEW
     BeginDrawing();
+    const auto present = [&] {
+        drawFrameStats();
+        EndDrawing();
+        frameMonitor.presented();
+    };
     ClearBackground(panelColor);
     drawTiled(crackleTexture, {0, 0, width, height}, 0.08f);
     drawTiled(grainTexture, {0, 0, width, height}, 0.03f);
@@ -1713,7 +1741,7 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
     if (console && consolePage != ConsolePage::instruments) {
         drawConsolePage(data);
 #ifndef ENGINE_VULKAN_VIEW
-        EndDrawing();
+        present();
 #endif
         return;
     }
@@ -1794,7 +1822,7 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
             if (active) drawDialogs(data, desk);
         }
 #ifndef ENGINE_VULKAN_VIEW
-        EndDrawing();
+        present();
 #endif
         return;
     }
@@ -2061,7 +2089,7 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
     }
     if (active) drawDialogs(data, desk);
 #ifndef ENGINE_VULKAN_VIEW
-    EndDrawing();
+    present();
 #endif
 }
 
@@ -3251,6 +3279,7 @@ void GUI::drawConsolePage(const EngineDashboardData& data) {
 
 #ifdef ENGINE_VULKAN_VIEW
 void GUI::toggleWorkshopMenu(WorkshopMenu menu) {
+    placeSearch.active = false;
     cancelInteraction();
     const std::size_t index = menu == WorkshopMenu::world ? worldDialog : std::size_t(menu);
     auto& state = dialogs[index];
@@ -3270,8 +3299,30 @@ void GUI::toggleWorkshopMenu(WorkshopMenu menu) {
 bool GUI::workshopMenuOpen(WorkshopMenu menu) const {
     return dialogs[menu == WorkshopMenu::world ? worldDialog : std::size_t(menu)].open;
 }
-bool GUI::readWorkshopMenus(EngineControlInput& input) { return readDialogInput(input, false, true); }
-void GUI::drawWorkshopMenus(const EngineDashboardData& data) { drawDialogs(data, false, true); }
+namespace {
+Rectangle searchPanel(float x, float y) {
+    return {std::clamp(x,0.f,std::max(0.f,GetScreenWidth()-dialogWidth)),
+            std::clamp(y,0.f,std::max(0.f,GetScreenHeight()-374.f)),dialogWidth,370};
+}
+}
+bool GUI::readWorkshopMenus(EngineControlInput& input) {
+    if (placeSearch.active) {
+        const auto& d=dialogs[worldDialog];
+        input.flyTo=placeSearch.controls(searchPanel(d.x,d.y));
+        if (input.flyTo) toggleWorkshopMenu(WorkshopMenu::world);
+        return true;
+    }
+    const bool captured=readDialogInput(input,false,true);
+    if (input.openPlaceSearch) placeSearch.active=true;
+    return captured;
+}
+void GUI::drawWorkshopMenus(const EngineDashboardData& data) {
+    if (!placeSearch.active) drawDialogs(data,false,true);
+    else {
+        const auto& d=dialogs[worldDialog];
+        placeSearch.draw(searchPanel(d.x,d.y));
+    }
+}
 #endif
 
 bool GUI::readDialogInput(EngineControlInput& input, bool desk, bool workshop) {
@@ -3320,6 +3371,7 @@ bool GUI::readDialogInput(EngineControlInput& input, bool desk, bool workshop) {
     Settings settings = shownSettings.value_or(Settings{});
     const auto apply = [&](const DialogControl& control, float value) {
         if (control.kind == DialogKind::toggle) input.switchClicked = true;
+        if (!control.set) return;
         control.set(settings, input, value);
         if (shownSettings) {
             input.viewSettings = settings;

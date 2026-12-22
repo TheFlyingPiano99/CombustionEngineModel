@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 // Motion blur with a rolling shutter. The static scene was drawn once; the moving parts were drawn
 // at many jittered moments over the frame's exposure span, each layer accumulated separately and weighted by the pixel's
 // shutter window (propeller_blur.frag). Like a CMOS sensor read out line by line, each image row sees only its
@@ -10,18 +11,10 @@ layout(set = 0, binding = 1) uniform sampler2D propeller;
 layout(set = 0, binding = 2) uniform sampler2D glassLayer;
 layout(set = 0, binding = 3) uniform sampler2D sceneDepth;
 layout(set = 0, binding = 4) uniform sampler2D internals;
-// Set 1 is the same lighting buffer used by the workshop materials.  Only the
-// prefix through ambient is needed here; retaining the std140 field order keeps
-// skyDirection and skyColor at the exact offsets written by the CPU.
-layout(set = 1, binding = 0) uniform SkyLighting {
-    mat4 lampViewProjection;
-    vec4 lampPosition;
-    vec4 lampColor;
-    vec4 lampAxis;
-    vec4 skyDirection;
-    vec4 skyColor;
-    vec4 ambient;
-} lighting;
+#define LIGHTING_SET 1
+#include "lighting.glsl"
+layout(set=1,binding=4) uniform sampler2D stars;
+layout(set=1,binding=5) uniform sampler2D lunarMap;
 layout(push_constant) uniform Blend {
     uint count;         // propeller sub-frames this frame; 0 with the propeller drawn in the static scene
     float phase;        // sub-frame k > 0 lies (k - 1 + phase) / (count - 1) of the span before now
@@ -97,10 +90,6 @@ vec3 expose(vec3 background, vec4 moving, uint count, float centre, float width)
     return (moving.rgb + max(total - moving.a, 0.0) * background) / max(total, moving.a);
 }
 
-float skyHash(vec3 cell) {
-    return fract(sin(dot(cell, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
-}
-
 vec3 viewRay(ivec2 p) {
     vec2 resolution = vec2(textureSize(scene, 0));
     vec2 ndc = ((vec2(p) + 0.5) / resolution) * 2.0 - 1.0;
@@ -111,48 +100,114 @@ vec3 viewRay(ivec2 p) {
                          - up * ndc.y * blend.tanHalfFov);
 }
 
+const float pi=3.14159265;
+const float earth=6371.; // km
+const vec2 heights=vec2(8.,1.2);
+const vec3 molecules=vec3(.0058,.0135,.0331);
+const float aerosol=.004;
+
+// Approximate the slant column of each exponential density profile. Past
+// the tangent, include both legs of the path down to the closest approach.
+vec2 column(float altitude,float cosine,vec2 density) {
+    vec2 h=heights/(earth+altitude);
+    vec2 above=heights*density*inversesqrt(cosine*cosine+.637*h);
+    if (cosine>=0.) return above;
+    vec2 tangent=exp(-max(0.,altitude-.5*earth*cosine*cosine)/heights);
+    return 2.*heights*tangent*inversesqrt(.637*h)-above;
+}
+
+vec3 transmission(vec2 depth) {
+    return exp(-molecules*depth.x-1.1*aerosol*depth.y);
+}
+
+vec3 scatteredLight(vec3 sun,float mu,float altitude,float vertical) {
+    // At astronomical night even the highest visible layers are in shadow.
+    if (sun.z<-.4) return vec3(0);
+    float r=earth+altitude;
+    float b=r*vertical;
+    float end=sqrt(b*b+(80.-altitude)*(earth+80.+r))-b;
+    float rayleigh=3./(16.*pi)*(1.+mu*mu);
+    const float g=.76;
+    float mie=(1.-g*g)/(4.*pi*pow(1.+g*g-2.*g*mu,1.5));
+    vec3 scatter=vec3(0);
+    vec2 depth=vec2(0);
+    float start=0.;
+    // Quadratic steps concentrate samples in the near, dense aerosol layer.
+    for (int i=1;i<=10;i++) {
+        float stop=end*float(i*i)*.01;
+        float t=.5*(start+stop);
+        float h=max(0.,sqrt(r*r+t*(2.*b+t))-earth);
+        vec2 density=exp(-h/heights);
+        vec2 segment=density*(stop-start);
+        float cosine=(r*sun.z+t*mu)/(earth+h);
+        float lit=smoothstep(-.00465,.00465,cosine+sqrt(2.*h/(earth+h)));
+        vec2 optical=depth+.5*segment+column(h,cosine,density);
+        scatter+=lit*transmission(optical)*(molecules*segment.x*rayleigh+aerosol*segment.y*mie);
+        depth+=segment;
+        start=stop;
+    }
+    // Broad twilight from indirect light persists in Earth's shadow.
+    float twilight=smoothstep(-.23,-.025,sun.z)*(1.-smoothstep(.0,.18,sun.z));
+    vec3 indirect=vec3(.013,.032,.092)+vec3(.82,.19,.038)
+        *exp(-7.*abs(vertical))*pow(max(mu,0.),4.);
+    return 24.*scatter+indirect*twilight;
+}
+
+vec3 celestialLight(vec3 ray,vec3 sun,float pixelAngle,float visibility) {
+    vec3 background=vec3(0);
+    vec3 moon=lighting.moon.xyz;
+    float separation=length(ray-moon);
+    if (visibility>.001) {
+        // NASA equatorial panorama: RA increases leftwards from the centre.
+        vec3 eq=vec3(dot(ray,lighting.equatorX.xyz),dot(ray,lighting.equatorY.xyz),dot(ray,lighting.pole.xyz));
+        vec2 uv=vec2(.5-atan(eq.y,eq.x)/(2.*pi),.5-asin(clamp(eq.z,-1.,1.))/pi);
+        float lod=log2(pixelAngle*float(textureSize(stars,0).x)/(2.*pi));
+        vec3 catalog=textureLod(stars,uv,max(0.,lod)).rgb;
+        // Compress the faint end of the long-exposure map. A bright Moon
+        // washes out nearby stars through the same aerosol halo as the Sun.
+        float moonlight=.5*(1.-dot(moon,sun))*smoothstep(-.02,.16,moon.z);
+        float halo=moonlight/(1.+120.*separation*separation);
+        background=pow(catalog,vec3(1.34))*visibility*(1.55-.75*moonlight-.65*halo);
+        background+=visibility*halo*vec3(.044,.058,.094);
+    }
+    float aa=.6*pixelAngle;
+    background+=vec3(80.,74.,66.)*(1.-smoothstep(.00465-aa,.00465+aa,length(ray-sun)));
+
+    float radius=lighting.moon.w;
+    if (separation<radius+aa) {
+        vec3 right=normalize(cross(moon,lighting.lunarNorth.xyz));
+        vec3 up=cross(right,moon);
+        vec2 xy=vec2(dot(ray,right),dot(ray,up))/sin(radius);
+        float z=sqrt(max(0.,1.-dot(xy,xy)));
+        // Project the near side of the sphere onto the disk. Its terminator
+        // follows the Sun in the same frame, including rotation with latitude.
+        vec3 normal=xy.x*right+xy.y*up-z*moon;
+        float light=max(0.,dot(normal,sun));
+        vec2 uv=vec2(.5+atan(xy.x,z)/(2.*pi),.5-asin(clamp(xy.y,-1.,1.))/pi);
+        float lod=log2(pixelAngle*float(textureSize(lunarMap,0).x)/(2.*pi*radius));
+        vec3 albedo=textureLod(lunarMap,uv,max(0.,lod)).rgb;
+        vec3 disk=albedo*(.025*visibility+10.*light/(light+z+.02));
+        background=mix(background,disk,1.-smoothstep(radius-aa,radius+aa,separation));
+    }
+    return background;
+}
+
 vec3 atmosphereSky(vec3 ray) {
-    vec3 sun = normalize(lighting.skyDirection.xyz);
-    float sunElevation = sun.z;
-    float daylight = smoothstep(-0.18, 0.12, sunElevation);
-    float twilight = 1.0 - smoothstep(0.035, 0.28, abs(sunElevation));
-    float horizon = 1.0 - clamp(ray.z, 0.0, 1.0);
-
-    // The zenith/horizon blend provides the large-scale atmosphere even when
-    // no terrain is in view.  The night branch remains visible instead of
-    // being washed out by the daytime scattering terms.
-    const vec3 nightZenith = vec3(0.002, 0.004, 0.018);
-    const vec3 nightHorizon = vec3(0.012, 0.018, 0.055);
-    const vec3 dayZenith = vec3(0.075, 0.23, 0.58);
-    const vec3 dayHorizon = vec3(0.58, 0.76, 0.94);
-    vec3 zenith = mix(nightZenith, dayZenith, daylight);
-    vec3 horizonColor = mix(nightHorizon, dayHorizon, daylight);
-    vec3 color = mix(zenith, horizonColor, pow(horizon, 0.62));
-
-    float mu = clamp(dot(ray, sun), -1.0, 1.0);
-    float rayleighPhase = 0.75 * (1.0 + mu * mu);
-    float rayleighAmount = 0.035 + 0.24 * daylight + 0.30 * twilight;
-    color += vec3(0.055, 0.16, 0.52) * rayleighPhase * rayleighAmount
-           * (0.25 + 0.75 * horizon);
-
-    // Forward-peaked Mie scattering produces the warm low-sun glow around
-    // sunrise and sunset while remaining restrained at noon and at midnight.
-    const float g = 0.76;
-    float miePhase = (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * max(mu, 0.0), 1.5);
-    float mieAmount = (0.018 + 0.11 * twilight + 0.045 * daylight) * miePhase;
-    vec3 sunsetTint = mix(vec3(0.92, 0.20, 0.045), vec3(1.0, 0.74, 0.42), daylight);
-    color += sunsetTint * mieAmount * smoothstep(0.0, 0.75, horizon);
-
-    float sunAlignment = max(dot(ray, sun), 0.0);
-    color += vec3(1.0, 0.83, 0.56) * pow(sunAlignment, 32.0) * (0.025 + 0.18 * twilight)
-           + vec3(1.0, 0.92, 0.72) * pow(sunAlignment, 1800.0) * daylight;
-
-    // A sparse deterministic star field is visible only above the horizon at
-    // night, giving the user an unmistakable night sky without a texture.
-    vec3 starCell = floor((ray + 1.0) * vec3(260.0, 360.0, 260.0));
-    float star = step(0.9983, skyHash(starCell)) * smoothstep(-0.02, 0.18, ray.z);
-    color += vec3(0.72, 0.82, 1.0) * star * (1.0 - daylight);
-    return max(color, vec3(0.0));
+    vec3 sun=normalize(lighting.skyDirection.xyz);
+    float pixelAngle=2.*blend.tanHalfFov/float(textureSize(scene,0).y);
+    if (lighting.skyDirection.w==0.) return 1.-exp(-celestialLight(ray,sun,pixelAngle,1.));
+    float altitude=clamp(.001*blend.eyeZ,0.,79.);
+    float horizon=-sqrt(2.*altitude/(earth+altitude));
+    float vertical=max(ray.z,horizon);
+    float mu=clamp(dot(ray,sun),-1.,1.);
+    vec3 sky=scatteredLight(sun,mu,altitude,vertical);
+    if (ray.z>=horizon) {
+        float luminance=dot(sky,vec3(.2126,.7152,.0722));
+        float visibility=exp(-85.*luminance);
+        vec3 trans=transmission(column(altitude,vertical,exp(-altitude/heights)));
+        sky+=trans*celestialLight(ray,sun,pixelAngle,visibility);
+    }
+    return 1.-exp(-sky-vec3(.001,.002,.006));
 }
 
 // Smoothly interpolate eight lattice samples rather than drawing voxel faces.
@@ -176,7 +231,10 @@ vec3 cloudLayer(vec3 background, vec3 ray, float limit, float base, float height
     vec3 origin=vec3(blend.eyeX-blend.windX,blend.eyeY-blend.windY,blend.eyeZ);
     float dz=abs(ray.z)<.0001 ? .0001 : ray.z;
     vec2 t=(vec2(base,base+height)-origin.z)/dz;
-    float start=max(0.,min(t.x,t.y)), end=min(limit,max(t.x,t.y));
+    // Same horizontal window as the terrain. A vertical ray may still
+    // reach the high deck; near-horizontal rays stop at the streaming rim.
+    float reach=lighting.skyDirection.w/(lighting.skyColor.w*max(.0001,length(ray.xy)));
+    float start=max(0.,min(t.x,t.y)), end=min(min(limit,reach),max(t.x,t.y));
     if (end<=start) return background;
     vec3 sun=normalize(lighting.skyDirection.xyz);
     float day=smoothstep(-.16,.16,sun.z);
@@ -184,7 +242,9 @@ vec3 cloudLayer(vec3 background, vec3 ray, float limit, float base, float height
     float glow=pow(max(0.,dot(ray,sun)),12.);
     vec3 shade=mix(vec3(.016,.023,.048),vec3(.40,.49,.62),day);
     vec3 light=mix(vec3(.07,.09,.16),vec3(1.,.98,.93),day);
-    light+=sunset*vec3(.44,.12,.02)+day*glow*vec3(.7,.57,.45);
+    float warm=sunset*smoothstep(-.13,.01,sun.z+sqrt(2.*base/6371000.));
+    light=mix(light,vec3(1.,.39,.14),warm)+day*glow*vec3(.7,.57,.45);
+    shade=mix(shade,vec3(.24,.108,.14),warm*.6);
     float stride=(end-start)/8.;
     vec3 sum=vec3(0);
     float transmission=1.;
@@ -196,7 +256,7 @@ vec3 cloudLayer(vec3 background, vec3 ray, float limit, float base, float height
         float n=.66*cloudNoise(q)+.24*cloudNoise(q*2.7+14.)+.1*cloudNoise(q*6.9-35.);
         float profile=smoothstep(0.,.16,h)*(1.-smoothstep(.47,1.,h));
         float density=smoothstep(.64,.86,n+.66*coverage-.15*(1.-profile))*profile;
-        density*=smoothstep(0.,.08,coverage)*(1.-smoothstep(18000.,36000.,distance));
+        density*=smoothstep(0.,.08,coverage)*(1.-smoothstep(.52*reach,reach,distance));
         float alpha=1.-exp(-density*opacity*min(stride/height,.65));
         float lit=clamp(.24+.78*h-.29*density+.19*glow,0.,1.);
         sum+=transmission*alpha*mix(shade,light,lit);

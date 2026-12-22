@@ -46,7 +46,7 @@ namespace {
             }});
     }
 
-    bool downloadMap(world::TileKey key, world::MapData& out) {
+    bool downloadVectorTile(world::TileKey key, std::string& body) {
         // Resolve the current snapshot from TileJSON, never a hard-coded release.
         static const std::string prefix = [] {
             std::string json;
@@ -60,8 +60,12 @@ namespace {
                 throw std::runtime_error("Unknown map catalog");
             return json.substr(start, end-start);
         }();
+        return downloadWorldData(std::format("{}{}/{}/{}.pbf", prefix, key.zoom, key.x, key.y), body);
+    }
+
+    bool downloadMap(world::TileKey key, world::MapData& out) {
         std::string body;
-        if (!downloadWorldData(std::format("{}{}/{}/{}.pbf", prefix, key.zoom, key.x, key.y), body)) return false;
+        if (!downloadVectorTile(key,body)) return false;
         out = world::decodeMap(key, body);
         return bool(out);
     }
@@ -97,7 +101,10 @@ namespace {
             std::fprintf(stderr,"Budapest map: %zu buildings, %zu water and %zu woodland cells\n",
                 map->buildings.size(), std::size_t(std::ranges::count(map->cover,world::MapTile::water)),
                 std::size_t(std::ranges::count(map->cover,world::MapTile::trees)));
-            return !map->buildings.empty() && std::ranges::find(map->cover,world::MapTile::water)!=map->cover.end();
+            std::fprintf(stderr,"Transport: %u road and %u rail segments, %zu index bytes\n",
+                map->roads,map->rails,map->transport.size()*sizeof(std::uint32_t));
+            return map->roads && map->rails && !map->buildings.empty()
+                && std::ranges::find(map->cover,world::MapTile::water)!=map->cover.end();
         });
         const bool validWeather = weather.get();
         return terrain.get() && validWeather ? 0 : 1;
@@ -317,6 +324,7 @@ namespace {
 // executable is used), and "--cloth-skirt" / "--no-cloth-skirt" to override whether she wears the simulated skirt.
 // "--engine <stock XML stem>" picks the engine the simulation starts with.
 struct AvatarOptions {
+    bool debugFps = false;
     std::filesystem::path avatar;
     std::optional<bool> clothSkirt;
     std::size_t engine = 0;   // index into engine_document::stockNames
@@ -339,6 +347,8 @@ AvatarOptions parseAvatarOptions(int argc, char** argv) {
                 for (auto name : names) std::fprintf(stderr, " %s", name.data());
                 std::fprintf(stderr, "\n");
             }
+        } else if (argument == "--debug-fps") {
+            options.debugFps = true;
         } else if (argument == "--cloth-skirt") {
             options.clothSkirt = true;
         } else if (argument == "--no-cloth-skirt") {
@@ -348,7 +358,7 @@ AvatarOptions parseAvatarOptions(int argc, char** argv) {
         } else {
             std::fprintf(stderr,
                          "Unknown option %s (use --avatar <file.vrm>, --engine <stock XML stem>, --cloth-skirt, "
-                         "--no-cloth-skirt)\n",
+                         "--no-cloth-skirt, --debug-fps)\n",
                          argument.c_str());
         }
     }
@@ -460,6 +470,7 @@ int main(int argc, char** argv) {
         engine.setAtmosphere(air);
         airflow->setAtmosphere(air);
         GUI gui;
+        gui.frameMonitor.debug = avatarOptions.debugFps;
         MasterVolume::setGain(preferences.muted ? 0.f : preferences.master * preferences.master);
         ExhaustAudioPump audio;
         audio.setBufferLatency(preferences.buffer);
@@ -470,6 +481,10 @@ int main(int argc, char** argv) {
         workshop_radio::Player radio(executableDirectory / "music");
         auto engineView = std::make_unique<VulkanEngineView>(avatarOptions.avatar, avatarOptions.clothSkirt,
             executableDirectory / "engines" / "canal-launch.xml");
+        engineView->setChartSource(downloadVectorTile);
+        gui.placeSearch.fetch = downloadWorldData;
+        bool wasRemote = false;
+        std::string destination;
         world::WeatherService weather;
         weather.start(engineView->workshopLocation(), downloadWorldData);
         world::TileStreamService elevationTiles([](world::TileKey tile, std::string& body) {
@@ -579,6 +594,10 @@ int main(int argc, char** argv) {
             if (input.atmosphere) air = *input.atmosphere;
 #ifdef ENGINE_VULKAN_VIEW
             if (input.planetViewToggle) engineView->togglePlanetOverview();
+            if (input.flyTo) {
+                engineView->flyTo(input.flyTo->location);
+                destination = input.flyTo->name;
+            }
             if (input.workshopLocationChange) {
                 const auto count = engineView->workshopLocationCount();
                 const auto current = std::ptrdiff_t(engineView->workshopLocationIndex());
@@ -587,7 +606,11 @@ int main(int argc, char** argv) {
                 engineView->teleportWorkshop(next);
                 const auto location = engineView->workshopLocation();
                 radioLocation = {location.latitude_deg, location.longitude_deg};
-                weather.setLocation(location);
+            }
+            if (input.workshopLocationChange || input.flyTo || wasRemote != engineView->remoteFlight()) {
+                wasRemote = engineView->remoteFlight();
+                weather.setLocation(engineView->terrainCenter());
+                engineView->setWeather({});
                 elevationTiles.resetDelivery();
                 maps.resetDelivery();
                 mapWindow = {};
@@ -596,6 +619,8 @@ int main(int argc, char** argv) {
 #endif
 #ifdef ENGINE_VULKAN_VIEW
             weather.follow(engineView->terrainCenter());
+            const auto listener = engineView->audioListener();
+            audio.setListener(listener);
             const auto weatherNow = weather.sample();
             if (weatherNow.valid) {
                 engineView->setWeather(weatherNow);
@@ -604,7 +629,8 @@ int main(int argc, char** argv) {
                 airflow->setAtmosphere(air);
                 const float precipitation = std::max(weatherNow.precipitation_mm_h, weatherNow.snowfall_mm_h);
                 const float rainLevel = std::clamp(precipitation / 8.0f, 0.0f, 1.0f);
-                audio.setWeatherSound({.groundRain = rainLevel, .roofRain = std::min(1.0f, 1.15f * rainLevel)});
+                audio.setWeatherSound({.groundRain = rainLevel,
+                    .roofRain = std::min(1.0f,1.15f*rainLevel)*listener.proximity({},15,65)});
             } else {
                 audio.setWeatherSound({});
             }
@@ -612,7 +638,7 @@ int main(int argc, char** argv) {
             auto visibleTerrain = tilePlanner.streamTiles(engineView->terrainCenter(), terrainDistance_m);
             // Keep the dock reference request alive even if the player flies away immediately.
             if (!engineView->planetOverview() && !engineView->terrainCalibrated()) {
-                const auto dock = world::tileFor(engineView->workshopLocation(), tilePlanner.settings().localZoom);
+                const auto dock = world::tileFor(engineView->terrainOrigin(), tilePlanner.settings().localZoom);
                 if (std::ranges::find(visibleTerrain, dock) == visibleTerrain.end()) visibleTerrain.push_back(dock);
             }
             if (visibleTerrain != previousVisibleTerrain) {
@@ -1152,7 +1178,7 @@ int main(int argc, char** argv) {
             {
                 const auto location = engineView->terrainCenter();
                 const auto sun = engineView->solarPosition();
-                data.world.location = engineView->workshopLocationName();
+                data.world.location = engineView->remoteFlight() ? destination : engineView->workshopLocationName();
                 data.world.latitude = location.latitude_deg;
                 data.world.longitude = location.longitude_deg;
                 data.world.utcUnixSeconds = std::chrono::duration<double>(
@@ -1266,12 +1292,10 @@ int main(int argc, char** argv) {
             data.exhaustPressureWave_kPa = audio.getRecentSamples();
             data.status = status;
 #ifdef ENGINE_VULKAN_VIEW
-            const auto listener = engineView->audioListener();
-            audio.setListener(listener);
             engineView->setRadioReception(radioSupply, radio.message(), liveRadio, radio.directory());
             preferences.tuning = engineView->radioTuning();
             radio.update(radioOn, !engineView->inMainMenu(), engineView->getRadioFrequency_kHz(), radioSupply,
-                         workshopPower.volume, listener, ambience * ambience, engineView->speechCue(),
+                         workshopPower.volume*listener.radioReach(), listener, ambience * ambience, engineView->speechCue(),
                          liveRadio, engineView->isRadioFM(), radioLocation, engineView->launchSound());
             if (input.viewSettings) engineView->setSettings(*input.viewSettings);
             data.viewSettings = engineView->getSettings();
