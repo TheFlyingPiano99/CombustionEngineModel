@@ -16,6 +16,7 @@ layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
     ivec4 counts;           // x: flames
     vec4 flamePosition[8];  // w: range
     vec4 flameColor[8];
+    vec4 canalWaves[8];     // xy: wave vector, z: phase, w: amplitude in metres
 } lighting;
 layout(set = LIGHTING_SET, binding = 1) uniform sampler2DShadow lampShadow;
 

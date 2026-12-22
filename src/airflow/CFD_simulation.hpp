@@ -335,6 +335,8 @@ public:
         bool publishesDiscFlow = true;
         // At most this many parallel lanes (0: as many as solverLaneCount allows).
         std::size_t maxLanes = 0;
+        // Optional freestream normal to the X ends, sampled at solver time.
+        float (*axialWind_m_s)(double) = nullptr;
     };
 
     // Force of the air on a body at a point; the air receives the reaction.
@@ -654,19 +656,24 @@ private:
         return {x - scale * mid[0], y - scale * mid[1], z - scale * mid[2]};
     }
 
-    // A departure point beyond an open face (every face but the floor with ground) lies in the still ambient air.
+    // A departure point beyond an open face (every face but the floor with ground) lies in ambient air.
     bool fromAmbientAir(const Vec3& p) const {
         return p[0] < 0 || p[0] > float(nx) || p[1] < 0 || p[1] > float(ny) || p[2] > float(nz)
                || (p[2] < 0 && !s.groundAtDomainFloor);
     }
 
     /*
-        Semi-Lagrangian advection. Air flowing in through an open face comes from the still atmosphere around
-        the domain, so it enters with no velocity of its own; only the pressure draws it in. Outflow carries the
-        inner velocity out (zero gradient). Clamping inflow to the boundary value instead would let the inflow
+        Semi-Lagrangian advection. Only air entering through the X ends brings in the axial breeze.
+        Outflow carries the inner velocity out (zero gradient). Reusing old face speeds for inflow would let the inflow
         faces keep whatever speed they once had, so the propeller could keep accelerating the air it re-ingests.
     */
-    void advect(float dt) {
+    void advect(float dt, float wind) {
+        // Start in the existing breeze rather than waiting for still air
+        // to backtrace outside the domain. Do not overwrite the wake later.
+        if (previousStep_s == 0 && wind != 0) {
+            std::fill(u.begin(), u.end(), wind);
+            enforceWalls();
+        }
         u0.swap(u);
         v0.swap(v);
         w0.swap(w);
@@ -674,7 +681,8 @@ private:
             for (int j = 0; j < ny; ++j) {
                 for (int i = 0; i <= nx; ++i) {
                     const auto p = backtrace(float(i), float(j) + 0.5f, float(k) + 0.5f, dt);
-                    u[uIndex(i, j, k)] = fromAmbientAir(p) ? 0.0f
+                    u[uIndex(i, j, k)] = fromAmbientAir(p)
+                        ? (p[0] < 0 || p[0] > float(nx) ? wind : 0.f)
                         : sampleLattice(u0, nx + 1, ny, nz, p[0], p[1] - 0.5f, p[2] - 0.5f);
                 }
             }
@@ -1155,7 +1163,7 @@ private:
             ambientPressure_Pa = 1000 * air.pressure_kPa;
         }
         prepareDisc(loads);
-        advect(dt);
+        advect(dt, s.axialWind_m_s ? s.axialWind_m_s(flowTime_s) : 0.f);
         std::fill(accel.begin(), accel.end(), Vec3{});
         addVorticityConfinement();
         addDiscForces(loads);
@@ -1177,7 +1185,7 @@ private:
         auto previousStep = std::chrono::steady_clock::now();
         while (!stopRequested) {
             if (coupling->readLoads(loads, version)) {
-                // A new engine starts its clock again; its air starts at rest.
+                // A new engine starts its clock again; discard the previous wake.
                 if (haveLoads && loads.time_s + 1e-9 < time_s - s.maxLag_s) {
                     resetFlow();
                     time_s = loads.time_s;

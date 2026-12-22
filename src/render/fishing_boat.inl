@@ -4,6 +4,42 @@ Vector3 EngineScene::boatPosition() const {
     return meters(hall.fore_m + 2 + boat.x, boat.y, hall.floor_m - 1.2f + boat.originHeight());
 }
 
+std::optional<float> EngineScene::pickBoat(Vector3 eye, Vector3 direction) const {
+    if (boatStart == boatEnd || boat.aboard) return {};
+    // Ray/triangle intersection on click only. Empty space under the awning
+    // and around the mast must not behave like an invisible boarding panel.
+    const auto distance = [&](std::size_t i) {
+        const auto a = vertices[i].position;
+        const auto ab = Vector3Subtract(vertices[i+1].position, a);
+        const auto ac = Vector3Subtract(vertices[i+2].position, a);
+        const auto p = Vector3CrossProduct(direction, ac);
+        const float det = Vector3DotProduct(ab, p);
+        if (std::abs(det) < 1e-8f) return 0.f;
+        const auto s = Vector3Subtract(eye, a);
+        const float u = Vector3DotProduct(s, p) / det;
+        if (u < 0 || u > 1) return 0.f;
+        const auto q = Vector3CrossProduct(s, ab);
+        const float v = Vector3DotProduct(direction, q) / det;
+        return v >= 0 && u+v <= 1 ? Vector3DotProduct(ac, q) / det : 0.f;
+    };
+    float nearest = std::numeric_limits<float>::infinity();
+    for (auto i = boatStart; i < boatEnd; i += 3) {
+        const float t = distance(i);
+        if (t > 0) nearest = std::min(nearest,t);
+    }
+    if (!std::isfinite(nearest)) return {};
+    // The test stand, propeller, walls and quay can hide the boat.
+    const auto occluded = [&](std::size_t first, std::size_t end) {
+        for (auto i = first; i < end; i += 3) {
+            const float t = distance(i);
+            if (t > 0 && t < nearest) return true;
+        }
+        return false;
+    };
+    if (occluded(0, boatStart) || occluded(boatEnd, dustVertexStart)) return {};
+    return nearest;
+}
+
 void EngineScene::buildFishingBoat(Mesh& mesh) const {
     using Boat = workshop::FishingBoat;
     const auto first = mesh.size();
@@ -141,7 +177,7 @@ void EngineScene::buildCanal(Mesh& mesh) const {
         EngineSceneVertex previous{};
         for(int i=0;i<Water::side;++i) {
             const float x=patch.left()+i*Water::dx,y=y0+j*Water::dx;
-            const auto w=patch.surface(x,y,boat.time);
+            const auto w=patch.surfaceCell(i,j);
             const float edge=std::min({i,j,Water::side-1-i,Water::side-1-j});
             const float fade=std::min(1.f,edge*.25f);
             const EngineSceneVertex point{meters(quay+x,y,sea+fade*w.height),{0,0,1},

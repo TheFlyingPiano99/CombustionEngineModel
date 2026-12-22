@@ -590,6 +590,26 @@ namespace {
         require(Vector3Distance(motion.listener().eye, a.eye) < 4 &&
                 Vector3Distance(motion.listener().eye, motion.listener().focus) > 4,
                 "Rapid orbit input must not teleport the listener or collapse its orientation");
+
+        workshop::CameraMotion transfer;
+        const workshop::CameraPose stand{{-12,3,2},{0,0,0}}, quay{{112,-27,4},{98,-2,-7}};
+        auto last = transfer.advance(stand, 0);
+        for (auto goal : {quay, stand}) {
+            using Focus = workshop::CameraMotion::Focus;
+            transfer.redirect(2.2f, 7.f, goal.eye.x > 0 ? Focus::arrival : Focus::departure);
+            for (int i = 1; i <= 180; ++i) {
+                const auto view = transfer.advance(goal, 1.f/60);
+                const auto ears = transfer.listener();
+                require(Vector3Distance(ears.eye, last.eye) < 3 && Vector3Distance(ears.eye, ears.focus) > 1,
+                        "The listener must travel continuously between the launch and the stand");
+                if (i == 66)
+                    require(transfer.moving() && view.eye.z > 7 && view.focus.x > 90 && ears.eye.x > 10 && ears.eye.x < 100,
+                            "The transfer should clear the stand with the listener in flight");
+                last = ears;
+            }
+            require(!transfer.moving() && Vector3Distance(last.eye, goal.eye) < .001f,
+                    "The listener must settle at both ends of a boat transfer");
+        }
     }
 
     void governorInterlocks() {

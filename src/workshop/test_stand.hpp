@@ -3,6 +3,7 @@
 #include <cmath>
 #include <optional>
 #include "airflow/CFD_simulation.hpp"
+#include "workshop/breeze.hpp"
 #include "engine/engine_scene_state.hpp"
 #include "character/engineer_girl.hpp"
 
@@ -466,6 +467,7 @@ namespace test_stand {
         const float deck = deckHeight_m(model, propellerDiameter_m);
         const auto domain = airflowDomain(model, propellerDiameter_m);
         CFD_simulation::Settings settings;
+        settings.axialWind_m_s = workshop::Breeze::throughDoors;
         settings.domainMin_m = domain.min_m;
         settings.domainMax_m = domain.max_m;
         if (hubX_m) settings.domainMax_m[0] = std::max(domain.max_m[0], *hubX_m + 2.5f*radius);

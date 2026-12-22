@@ -2023,6 +2023,24 @@ PropellerAirflowCoupling::DiscLoads uniformDiscLoads(double time_s, float thrust
     return loads;
 }
 
+void hangarBreezeEntersNormalToDoors() {
+    const auto hall = hangar::hallAirflowSettings(hangar::hall(EngineSceneModel::v8, 2.1f));
+    auto stand = smallTestStandAirflow(1000);
+    require(hall.axialWind_m_s && hall.axialWind_m_s == stand.axialWind_m_s,
+            "Both airflow grids must see the same outdoor breeze");
+    // Isolate the freestream from deflections caused by the machinery.
+    stand.obstacles.clear();
+    stand.radiators.clear();
+    CFD_simulation flow(stand);
+    const auto wind = workshop::Breeze::at(5);
+    flow.step(uniformDiscLoads(5, 0), .02f);
+    const auto velocity = flow.getField()->sampleVelocity({0,0,0});
+    require(wind.y > .1f && wind.x < -.1f, "Test a breeze oblique to the entrance");
+    near(velocity[0], wind.x, 1e-5, "Door-normal wind must enter the stand");
+    near(velocity[1], 0, 1e-5, "No crosswind should enter through the walls");
+    near(velocity[2], 0, 1e-5, "Outdoor breeze must not induce vertical flow");
+}
+
 void cfdActuatorDiscDrivesMomentumTheorySlipstream() {
     CFD_simulation airflow(smallTestStandAirflow(30000));
     constexpr float thrust_N = 1500;
@@ -5018,6 +5036,7 @@ int main() {    const std::array tests = {
         cfdEngineBodyAndRadiatorsComeFromTheLayout, valveTrainAndTimingGearsFollowTheCrank,
         engineEditorPlacesTheDriveTrain, hangarLampSwingsInTheDraughtAndSettles,
         hangarWallPlatesHoldUntilTheWindPullsTheirNails, hangarCablesLieOnTheFloorAndFollowTheEngine,
+        hangarBreezeEntersNormalToDoors,
         hangarHallAirflowLoadsTheWallsOnlyInAStrongSlipstream};
     std::size_t failures = 0;
     for (std::size_t testIndex = 0; testIndex < tests.size(); ++testIndex) {

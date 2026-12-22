@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <numbers>
 #include <string>
 
@@ -2338,6 +2339,10 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     shadowCasterStart = vertices.size();
     hubVertexCount = buildPropeller(state, propellerVertices);
     buildMesh(state, vertices, translucentEngine, xrayGlassMesh, propellerVertices, movingParts);
+    boat.water.weather(state.time_s, !boat.aboard);
+    boatStart = vertices.size();
+    if (boat.layout) buildFishingBoat(vertices);
+    boatEnd = vertices.size();
     buildHangar(vertices, state);
     propellerVertexStart = vertices.size();
     getMovingPartTransforms(state, partTransforms);
@@ -4301,7 +4306,6 @@ void EngineScene::buildLamp(std::vector<EngineSceneVertex>& mesh, const EngineSc
 #include "render/fishing_boat.inl"
 
 void EngineScene::buildHangar(std::vector<EngineSceneVertex>& mesh, const EngineSceneState<float>& state) const {
-    if (boat.layout) buildFishingBoat(mesh);
     mesh.insert(mesh.end(), hangarStatic.begin(), hangarStatic.end());
     wallPlateMesh(mesh, plates);
     const auto [rotation, offset] = blockPose(state);

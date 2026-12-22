@@ -100,7 +100,7 @@ void FishingBoat::stepHull(float dt, bool paddle) {
         return Vector2{x+(r.x+cg.x)*fx-(r.y+cg.y)*fy,y+(r.x+cg.x)*fy+(r.y+cg.y)*fx};
     };
     const auto current=[&](Vector2 p) {
-        const auto w=water.surface(p.x,p.y,time);
+        const auto w=water.surface(p.x,p.y);
         return Vector3{w.u*fx+w.v*fy,w.v*fx-w.u*fy,w.height};
     };
     const auto velocity=[&](Vector3 r) {

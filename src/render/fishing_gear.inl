@@ -18,7 +18,7 @@ void fishingGear(Mesh& mesh, const workshop::FishingGame& game, const workshop::
         // The float rides the water, not the boat's rolling coordinate frame.
         const auto rotation=boat.rotation();
         auto offset=Vector3Transform({-.24f,-2.62f-2.6f*game.line,0},rotation);
-        offset.z=boat.water.surface(boat.x+offset.x,boat.y+offset.y,boat.time).height
+        offset.z=boat.water.surface(boat.x+offset.x,boat.y+offset.y).height
                  -boat.originHeight()+(mode==Fish::bite?-.04f:.055f);
         const auto bob=Vector3Scale(Vector3Transform(offset,MatrixTranspose(rotation)),unitsPerMeter);
         tube(mesh,tip,bob,.003f*unitsPerMeter,.003f*unitsPerMeter,ivory);

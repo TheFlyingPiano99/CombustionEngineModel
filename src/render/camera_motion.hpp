@@ -28,17 +28,33 @@ namespace workshop {
 
     class CameraMotion {
     public:
-        void redirect() {
+        enum class Focus { blend, departure, arrival };
+
+        // Longer transfers can clear intervening machinery while keeping
+        // the same easing and the same listener as the nearby stations.
+        void redirect(float seconds = .65f, float clearance = 0, Focus attention = Focus::blend) {
             if (!ready) return;
             start = pose;
+            duration = std::max(.01f, seconds);
+            lift = clearance;
+            focus = attention;
             progress = 0;
         }
         bool moving() const { return progress < 1.f; }
         CameraPose advance(CameraPose goal, float dt) {
             dt = std::clamp(dt, 0.f, .1f);
             if (moving()) {
-                progress = std::min(1.f, progress + dt / .65f);
-                pose = start.toward(goal, progress * progress * (3 - 2 * progress));
+                progress = std::min(1.f, progress + dt / duration);
+                const float t = progress * progress * (3 - 2 * progress);
+                pose = start.toward(goal, t);
+                pose.eye.z += 4 * lift * t * (1 - t);
+                // Look ahead to the launch instead of following the floor
+                // beneath the camera. Reverse the same shot when docking.
+                if (focus != Focus::blend) {
+                    const float remaining = focus == Focus::arrival ? 1 - t : t;
+                    const float weight = remaining * remaining * remaining * remaining;
+                    pose.focus = Vector3Lerp(start.focus, goal.focus, focus == Focus::arrival ? 1 - weight : weight);
+                }
             } else pose = goal;
 
             // Filter mouse-orbit and zoom steps in listener space. Interpolating
@@ -57,7 +73,8 @@ namespace workshop {
 
     private:
         bool ready = false;
-        float progress = 1;
+        Focus focus = Focus::blend;
+        float progress = 1, duration = .65f, lift = 0;
         CameraPose pose{}, start{}, ears{};
     };
 }

@@ -33,7 +33,7 @@ Hold **Shift** when clicking **Load Engine** to inspect the manual plates instea
 
 ## Running the stand
 
-The fullscreen Vulkan build starts at the main menu. Choose **Enter Workshop** to start the simulation facing the engine. Resuming preserves the selected camera. In the workshop, **Esc** pauses and opens the menu; choose **Resume Workshop** or press **Enter** to return. An engine already paused with **Space** stays paused. Use **Exit** in the menu to quit. **Hide GUI** hides the toolbar, floating windows and hints. The physical console, drafting desk and radio stay visible and interactive. Use **F** to switch stations or **Show GUI** to restore the overlays.
+The fullscreen Vulkan build starts at the main menu. Choose **Enter Workshop** for a wide view of the engine and engineer, with the console and drafting desk behind them. Resuming preserves the selected camera. In the workshop, **Esc** pauses and opens the menu; choose **Resume Workshop** or press **Enter** to return. An engine already paused with **Space** stays paused. Use **Exit** in the menu to quit. **Hide GUI** hides the toolbar, floating windows and hints. The physical console, drafting desk and radio stay visible and interactive. Use **F** to switch stations or **Show GUI** to restore the overlays.
 
 The engineer greets you once on entry. **Enter** or a click in her dialogue box reveals the whole line; press again to close it. **Skip** dismisses it immediately. Messages close automatically and never pause the engine. **Hide GUI** also silences and hides dialogue.
 
@@ -66,7 +66,7 @@ The intake and exhaust share that ambient boundary. The carburettor meters fuel 
 
 ### Canal launch and fishing
 
-From **Engine**, click the striped launch in the doorway or **Board Boat**. The launch has its own running engine, so a workshop test can continue while you fish.
+From **Engine**, drag empty space to orbit toward the open hangar doors, then click the launch itself (the hull or striped canopy). The camera and sound glide from the stand to the boat before the helm controls appear. The launch has its own running engine, so a workshop test can continue while you fish.
 
 | Action | Controls |
 | --- | --- |
@@ -83,6 +83,10 @@ To change the motor, open [the launch drawing](engines/canal-launch.xml) on the 
 The [launch hull](src/workshop/launch_hull.hpp) shares its V-shaped sections with the rendered boat. Timber panels, frames, outfitting, an operator, fuel, the engine layout and the fitted screw determine the centre of mass and rotational inertia. With the stock motor the estimated loaded mass is **336 kg** and yaw inertia is **495 kg·m²**, before hydrodynamic added mass. These are construction estimates, not measured vessel specifications.
 
 Blade-element theory applies to the **screw**, not the hull. The [boat dynamics](src/workshop/fishing_boat.cpp) integrate buoyancy, damping and crossflow along the hull. Incoming waves and the simulated wake load each side independently. Pitch, roll and heave in turn move the screw, changing immersion and inflow. Steering acts through the thrust line, and the hull can sideslip rather than changing direction instantly.
+
+The [incident waves](src/workshop/canal_waves.hpp) combine small residual harbour swell with short wind ripples. The wind speed and unobstructed distance over water (fetch) determine the target wave height and peak period using the [USACE fetch-limited estimates reproduced on p. 92](https://cambioclimatico.mop.gob.cl/archivos/sites/2/2024/12/36.-Living-Shorelines-Engineering-Guidelines-16-02-2024.pdf#page=92). These are approximate at such low winds. Energy shifts between travelling waves rather than changing the phase of a crest mid-flight.
+
+The water grid advects the combined wave and wake field. It advances the dispersive waves analytically and solves pressure and continuity for the remaining disturbance, so it does not count the waves twice. Short ripples are averaged over each cell but evaluated at the hull, screw and fishing float at their actual positions.
 
 The stand tests water screws submerged in still water. Aboard, [the local water solver](src/workshop/canal_water.hpp) follows the hull on a 57 × 57 grid with 0.25 m cells. It transports world-space currents, applies surface pressure and continuity, reflects flow at the quays and absorbs waves at the moving patch edges. The screw samples the upstream current relative to its moving axis. The [blade elements](src/mechanics/propeller.hpp) resolve lift and drag with annular momentum induction, including a submerged-area correction. The resulting torque loads the actual driveshaft. Thrust steers the hull and the opposite impulse drives the visible wake. This is a shallow-water approximation with an estimated section polar, not a resolved 3D cavitation or spray simulation.
 
@@ -306,7 +310,7 @@ Each source has a distance-dependent delay, attenuation and treble loss. The mix
 
 **Engineer dialogue.** The [dialogue controller](src/workshop/dialogue.hpp) triggers a greeting, gusts, stronger or prolonged winds and relief when the wind drops. With the propeller under load, try moving the engineer into the slipstream and then out of it. Four CFD samples at her shoulders and hips measure the local wind. Brief spikes are ignored, and a cooldown keeps a steady wind from repeating the same warning. The [voice synthesizer](src/audio/dialogue_voice.hpp) generates short pitched syllables as letters appear, with pauses for punctuation. The voice comes from the engineer and follows **Master**, not the radio or ambience controls.
 
-**Waterfront.** The canal uses painted colour bands with a moving patch of waves around the launch. Depth-dependent attenuation lets the submerged hull and drive show through close to the surface while deeper water stays opaque. Water, rigging and dock sounds come from the quay; quieter industrial machinery comes from the workbench. The [two CC0 recordings](assets/ambience/README.md) loop independently of the radio. **Audio → Ambience** adjusts both recordings together before the master volume.
+**Waterfront.** The sheltered canal has soft painted ripples and a moving patch of small gravity waves around the launch. A [mild, varying breeze](src/workshop/breeze.hpp) changes the height and period of wind ripples. The boat generates its own wake. Only the component perpendicular to the open doors enters the hall and test-stand airflow simulations; the side walls shelter the workshop from crosswind. Depth-dependent attenuation lets the submerged hull and drive show through close to the surface while deeper water stays opaque. Water, rigging and dock sounds come from the quay; quieter industrial machinery comes from the workbench. The [two CC0 recordings](assets/ambience/README.md) loop independently of the radio. **Audio → Ambience** adjusts both recordings together before the master volume.
 
 **Signal path.** The gas solver limits passive flow near equal pressure to prevent a false reversal on the next step. The audio thread averages adjacent flow samples, smooths them and differentiates the result to estimate radiated pressure. A 40 Hz high-pass removes drift. A windowed-sinc filter converts the exhaust to 48 kHz, keeping its history between chunks. The default 25 kHz simulation rate requires *upsampling*; settings above 48 kHz require *downsampling*. The displayed rate is the simulation rate, not the sound card rate.
 

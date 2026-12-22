@@ -6,6 +6,7 @@
 #include <functional>
 #include <vector>
 #include "airflow/CFD_simulation.hpp"
+#include "workshop/breeze.hpp"
 #include "workshop/test_stand.hpp"
 
 /*
@@ -376,6 +377,7 @@ namespace hangar {
         constexpr float beyondEnds = 6, beyondSides = 2.5f, aboveRoof = 2.5f;
         s.domainMin_m = {hall.aft_m - beyondEnds, -hall.halfWidth_m - beyondSides, hall.floor_m};
         s.domainMax_m = {hall.fore_m + beyondEnds, hall.halfWidth_m + beyondSides, hall.floor_m + hall.ridge_m + aboveRoof};
+        s.axialWind_m_s = workshop::Breeze::throughDoors;
         s.targetCellCount = cells;
         s.groundAtDomainFloor = true;
         s.maxStep_s = 1.0f / 20;

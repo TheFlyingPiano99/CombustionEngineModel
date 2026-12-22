@@ -59,6 +59,8 @@ public:
     workshop::FishingBoat boat;
     workshop::FishingGame fishing;
     Vector3 boatPosition() const;
+    // Distance in scene units to a visible launch triangle in the last frame.
+    std::optional<float> pickBoat(Vector3 eye, Vector3 direction) const;
     // Loads the engineer's VRM avatar - the given file, or the bundled one when empty; without an avatar a
     // procedural engineer stands on the test stand. The avatar's own clothes are blown by the wind; the extra
     // simulated cloth skirt is only sewn to her hips when clothSkirt asks for it.
@@ -281,6 +283,7 @@ private:
     std::vector<EngineSceneVertex> propellerVertices;   // every moving part at rest, the propeller first
     std::vector<MovingPart> movingParts;
     std::vector<Matrix> partTransforms;
+    std::size_t boatStart = 0, boatEnd = 0;
     std::size_t hubVertexCount = 0, propellerVertexStart = 0, meshVertexCount = 0, dustVertexStart = 0;
     std::vector<Dust> dust;
     float dustSpawnClock = 0;

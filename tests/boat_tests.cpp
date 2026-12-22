@@ -23,6 +23,27 @@ void testFishing() {
 
 void testWater() {
     workshop::CanalWater water;
+    workshop::CanalWater weak({0,.6f}), strong({0,1.2f});
+    require(strong.waves.peakPeriod > weak.waves.peakPeriod &&
+            strong.waves.significantHeight > weak.waves.significantHeight,
+            "A stronger along-quay breeze should develop longer and higher ripples");
+    for (int i=0; i<1200; ++i) {
+        const auto wind=workshop::Breeze::at(.1*i);
+        require(wind.speedSquared()<2, "The canal breeze should remain mild");
+    }
+    // A render-only wave added after the solver would leave both impulse
+    // responses identical. Check the transported disturbance itself.
+    for (auto* patch : {&weak,&strong}) {
+        patch->follow(15,10);
+        patch->impulse(15,10,40,0);
+        patch->advance(.2f);
+    }
+    require(std::abs(weak.sample(15,10).height-strong.sample(15,10).height)>1e-9f,
+            "Wave velocities and slopes must participate in CFD transport");
+    const auto crest=strong.surface(15,10);
+    strong.follow(16,11);
+    require(std::abs(strong.surface(15,10).height-crest.height)<1e-6f,
+            "Grid translation must preserve the wave phase and wake");
     water.follow(15,10);
     water.impulse(15,10,40,0);
     const auto speed=water.sample(15,10).u;
@@ -31,7 +52,7 @@ void testWater() {
     water.advance(.02f);
     require(water.sample(15,10).height<0 && water.sample(15.25f,10).height>0,"Wake from divergence");
     water.follow(55,40);
-    require(water.sample(55,40).u==0,"Incoming canal water must be at rest");
+    require(water.sample(55,40).u==0,"Incoming water must have no residual wake");
 }
 
 int main(int argc,char** argv) try {

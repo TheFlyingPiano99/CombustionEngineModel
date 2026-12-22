@@ -89,6 +89,16 @@ int main(int argc, char** argv) try {
         for (bool xray : {false, true}) {
             scene->setXRay(xray);
             scene->build(state);
+            if (name == "v8" && !xray) {
+                const auto eye = Vector3Scale({-3.5f,1,.6f}, u);
+                const auto pick = [&](Vector3 offset) {
+                    const auto point = Vector3Add(scene->boatPosition(), Vector3Scale(offset, u));
+                    return scene->pickBoat(eye, Vector3Normalize(Vector3Subtract(point, eye))).has_value();
+                };
+                require(pick({0,0,.30f}), "Clicking the visible hull should board the launch");
+                require(pick({0,.6f,1.8f}), "Clicking the striped canopy should board the launch");
+                require(!pick({0,-1.45f,1.6f}), "Empty space above the stern must not board the launch");
+            }
             require(hasShaft(*scene, *shaft), "Output shaft missing from rotor");
             std::vector<Matrix> transforms;
             scene->getMovingPartTransforms(state, transforms);

@@ -2,38 +2,55 @@
 #include <algorithm>
 #include <cmath>
 #include <vector>
+#include "workshop/canal_waves.hpp"
 
 namespace workshop {
-// A translating, world-axis patch. Store *world* velocities: incoming cells
-// are still canal water, not water travelling at the launch's speed. Shifting
+// A translating, world-axis patch. Incoming cells carry ambient waves
+// rather than water travelling at the launch's speed. Shifting
 // by whole cells preserves both the wake and its orientation through a turn.
 class CanalWater {
 public:
     static constexpr int side = 57;
-    static constexpr float dx = .25f, depth = 1.2f;
+    static constexpr float dx = .25f, depth = CanalWaves::depth;
     struct Cell { float u{}, v{}, height{}; }; // m/s and m above calm level
     float left() const { return ox*dx; }
     float bottom() const { return oy*dx; }
-    Cell at(int i,int j) const { return water[j*side+i]; }
-    Cell sample(float x,float y) const { return interpolate((x-left())/dx,(y-bottom())/dx); }
+    Breeze breeze = Breeze::at(0);
+    CanalWaves waves;
+    float time = 0;
 
-    // Incident canal swell plus the locally solved wake. These are
-    // travelling linear gravity waves, not oscillators on the boat. The
-    // hull and renderer sample the same world phases across grid shifts.
-    Cell surface(float x,float y,float time) const {
+    explicit CanalWater(Breeze initial = Breeze::at(0)) : breeze(initial) {
+        waves.drive(initial,1);
+        updateIncident();
+    }
+
+    // When moored only the analytic field is visible. The first follow()
+    // on departure places the grid around the launch at the current phase.
+    void weather(double seconds,bool moored) {
+        breeze=Breeze::at(seconds);
+        if (moored) {
+            time=float(seconds);
+            waves.drive(breeze,1);
+        }
+    }
+
+    // Only the disturbance is transported when the grid shifts. The incident
+    // field is defined in world space including the newly uncovered cells.
+    Cell sample(float x,float y) const { return interpolate((x-left())/dx,(y-bottom())/dx); }
+    Cell surfaceCell(int i,int j) const {
+        const auto w=at(i,j), a=incident[j*side+i];
+        return {w.u+a.u,w.v+a.v,w.height+a.height};
+    }
+
+    // Reconstruct even sub-cell wind ripples at the hull, float and screw.
+    Cell surface(float x,float y) const {
         auto w=sample(x,y);
-        const auto wave=[&](float kx,float ky,float amplitude,float phase) {
-            const float k=std::hypot(kx,ky);
-            const float omega=std::sqrt(9.81f*k*std::tanh(k*depth));
-            const float eta=amplitude*std::sin(kx*x+ky*y-omega*time+phase);
-            const float flow=omega*eta/(k*k*depth);
+        for (const auto& m : waves.modes) {
+            const float eta=m.amplitude*std::sin(m.kx*x+m.ky*y-m.omega*time+m.phase);
             w.height+=eta;
-            w.u+=kx*flow;
-            w.v+=ky*flow;
-        };
-        wave(.88f,.43f,.029f,0);
-        wave(-.51f,1.31f,.018f,1.9f);
-        wave(-1.85f,-.37f,.009f,3.8f);
+            w.u+=m.kx*m.velocityScale*eta;
+            w.v+=m.ky*m.velocityScale*eta;
+        }
         return w;
     }
 
@@ -46,6 +63,7 @@ public:
         }
         water.swap(next);
         ox=nx; oy=ny;
+        updateIncident();
     }
 
     // Reaction to an external force. Bilinear weights conserve the applied
@@ -68,9 +86,20 @@ public:
         while (dt>0) {
             const float step=std::min(dt,.02f);
             dt-=step;
+            // Split the linear wave evolution from the nonlinear transport.
+            // Advect the TOTAL velocity and elevation, including the waves.
+            // Subtract the unadvected reference before solving pressure and
+            // continuity: its dispersive linear evolution is already exact.
+            for (int n=0;n<side*side;++n) {
+                auto& w=water[n];
+                const auto a=incident[n];
+                w.u+=a.u; w.v+=a.v; w.height+=a.height;
+            }
             for (int j=0;j<side;++j) for (int i=0;i<side;++i) {
-                const auto w=at(i,j);
-                next[j*side+i]=interpolate(i-w.u*step/dx,j-w.v*step/dx);
+                const auto w=at(i,j), a=incident[j*side+i];
+                const auto moved=interpolate(std::clamp(i-w.u*step/dx,0.f,float(side-1)),
+                                             std::clamp(j-w.v*step/dx,0.f,float(side-1)));
+                next[j*side+i]={moved.u-a.u,moved.v-a.v,moved.height-a.height};
             }
             water.swap(next);
             for (int j=0;j<side;++j) for (int i=0;i<side;++i) {
@@ -90,14 +119,50 @@ public:
                 const float div=(w.u-at(i-1,j).u+w.v-at(i,j-1).v)/dx;
                 w.height=std::clamp(w.height-step*depth*div,-.25f,.25f);
             }
+            time+=step;
+            waves.drive(breeze,1-std::exp(-step/6.f));
+            updateIncident();
         }
     }
 private:
+    Cell at(int i,int j) const { return water[j*side+i]; }
+    std::vector<Cell> incident=std::vector<Cell>(side*side);
+    void updateIncident() {
+        std::fill(incident.begin(),incident.end(),Cell{});
+        // Exact cell averages of the incident height and depth-averaged
+        // orbital flow. Short ripples must not alias into metre-scale waves.
+        const auto sinc=[](float x) { return x==0 ? 1.f : std::sin(x)/x; };
+        for (const auto& m : waves.modes) {
+            const float amp=m.amplitude*sinc(.5f*m.kx*dx)*sinc(.5f*m.ky*dx);
+            const float cs=std::cos(m.kx*dx), sn=std::sin(m.kx*dx);
+            for (int j=0;j<side;++j) {
+                const float phase=m.kx*left()+m.ky*(bottom()+j*dx)-m.omega*time+m.phase;
+                float a=amp*std::sin(phase), b=amp*std::cos(phase);
+                for (int i=0;i<side;++i) {
+                    auto& w=incident[j*side+i];
+                    w.height+=a;
+                    w.u+=a*m.kx*m.velocityScale;
+                    w.v+=a*m.ky*m.velocityScale;
+                    const float old=a;
+                    a=cs*a+sn*b;
+                    b=cs*b-sn*old;
+                }
+            }
+        }
+        // Cancel normal flow at either solid quay (u lives on the +x face).
+        for (int j=0;j<side;++j) for (int i=0;i<side;++i) {
+            const float x=left()+i*dx;
+            auto& w=incident[j*side+i];
+            if (x<0 || x>88) w={};
+            else if (x>=88) w.u=0;
+        }
+    }
+
     int ox=0,oy=0;
     std::vector<Cell> water=std::vector<Cell>(side*side), next=std::vector<Cell>(side*side);
     Cell interpolate(float a,float b) const {
-        if (a<0 || b<0 || a>=side-1 || b>=side-1) return {};
-        const int i=int(a), j=int(b);
+        if (a<0 || b<0 || a>side-1 || b>side-1) return {};
+        const int i=std::min(int(a),side-2), j=std::min(int(b),side-2);
         const auto mix=[](Cell x,Cell y,float f) {
             return Cell{x.u+(y.u-x.u)*f,x.v+(y.v-x.v)*f,x.height+(y.height-x.height)*f};
         };
