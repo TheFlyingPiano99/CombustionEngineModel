@@ -212,6 +212,18 @@ public:
     void setLeaks(const std::array<FluidInventory, 2>& fluids) { workshop.setLeaks(fluids); }
     void setPumpSpeeds(WorkshopSound::Speeds speeds) { workshop.setSpeeds(speeds); }
 
+    struct WeatherSound {
+        float groundRain = 0;
+        float roofRain = 0;
+    };
+    // Called by the application thread; the mixer reads only atomics in its
+    // sample loop. Roof rain is intentionally brighter and slightly louder so
+    // it remains identifiable from the ground impact sound.
+    void setWeatherSound(WeatherSound sound) {
+        weatherGroundRain.store(std::clamp(sound.groundRain, 0.0f, 1.0f), std::memory_order_relaxed);
+        weatherRoofRain.store(std::clamp(sound.roofRain, 0.0f, 1.0f), std::memory_order_relaxed);
+    }
+
     // A paused solver produces no exhaust chunks. Play a contact without
     // advancing the engine voices or leaving it stuck in the device prebuffer.
     void playPausedClick() {
@@ -500,6 +512,7 @@ private:
         if (atmosphere) {
             sample = atmosphere->process(sample);
         }
+        sample += weatherSample();
         sample *= compressionGain(sample * sample);
         sample = limit(sample + workshop.process(1.0 / settings.sampleRate_Hz));
         return std::isfinite(sample) ? sample : 0.0;
@@ -536,9 +549,24 @@ private:
         add(spatial::contact, workshop.contact(dt));
         add(spatial::oilSpray, workshop.leak(0, dt));
         add(spatial::coolantSpray, workshop.leak(1, dt));
+        const double rain = weatherSample();
+        mix.left += float(rain * 0.85);
+        mix.right += float(rain * 1.05);
         if (settings.enableAtmosphere) mix = room->process(mix);
         mix.left = float(limit(mix.left, &mix.right));
         return mix;
+    }
+
+    double weatherSample() {
+        weatherNoiseState = weatherNoiseState * 1664525U + 1013904223U;
+        const float white = float((weatherNoiseState >> 8) & 0xffffU) / 32767.5f - 1.0f;
+        const float ground = weatherGroundRain.load(std::memory_order_relaxed);
+        const float roof = weatherRoofRain.load(std::memory_order_relaxed);
+        weatherGroundFilter += (white - weatherGroundFilter) * 0.055f;
+        weatherRoofFilter += (white - weatherRoofFilter) * 0.34f;
+        const float groundSound = weatherGroundFilter * ground * 0.022f;
+        const float roofSound = weatherRoofFilter * roof * 0.055f;
+        return groundSound + roofSound;
     }
 
     /*
@@ -650,6 +678,11 @@ private:
     std::atomic<float> propellerPower_W{0.0f};
     std::atomic<bool> tipVortexEnabled{true};
     std::atomic<bool> propwashEnabled{true};
+    std::atomic<float> weatherGroundRain{0};
+    std::atomic<float> weatherRoofRain{0};
+    std::uint32_t weatherNoiseState = 0x4d595df4U;
+    float weatherGroundFilter = 0;
+    float weatherRoofFilter = 0;
 
     bool coasting = false;
     double compressorAttack = 1;

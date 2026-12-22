@@ -120,6 +120,8 @@ public:
     // Lowest device queue fill since the previous call (see EngineAudioSynthesis::takeLowestQueueFill).
     float takeLowestQueueFill() { return audio.takeLowestQueueFill(); }
 
+    void setWeatherSound(EngineAudioSynthesis::WeatherSound sound) { audio.setWeatherSound(sound); }
+
     std::string getError() const {
         const std::scoped_lock lock(mutex);
         return error;

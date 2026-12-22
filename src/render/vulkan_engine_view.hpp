@@ -10,6 +10,8 @@
 #include "engine/engine_scene_state.hpp"
 #include "workshop/view_settings.hpp"
 #include "workshop/dialogue.hpp"
+#include "world/world_clock.hpp"
+#include "world/weather_service.hpp"
 
 namespace engine_document { struct MeasuredAssembly; template<class T> struct BasicDocument; }
 class CFD_simulation;
@@ -40,6 +42,13 @@ public:
     float getRadioFrequency_kHz() const;
     bool isRadioFM() const;
     void setRadioReception(float supply, std::string message, bool live, workshop_radio::Dial stations);
+    void teleportWorkshop(std::size_t index);
+    void setWeather(world::WeatherSample reading);
+    std::size_t workshopLocationIndex() const;
+    std::size_t workshopLocationCount() const;
+    world::Geodetic workshopLocation() const;
+    world::SolarPosition solarPosition() const;
+    std::string workshopLocationName() const;
     EngineControlInput readControls(GUI& gui, std::size_t magnetos, bool hasCooling, float frameTime);
     // The airflow, if given, blows the engineer's clothes.
     void draw(const EngineSceneState<float>& state, GUI& gui, const EngineDashboardData& data,

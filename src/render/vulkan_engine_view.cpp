@@ -513,8 +513,9 @@ struct VulkanEngineView::Impl {
 
     enum class Toolbar { engine, console, desk, radio, visibility };
     static constexpr std::array workshopMenus{GUI::WorkshopMenu::camera, GUI::WorkshopMenu::smoke,
-                                              GUI::WorkshopMenu::avatar, GUI::WorkshopMenu::obstacle, GUI::WorkshopMenu::audio, GUI::WorkshopMenu::atmosphere};
-    static constexpr std::array workshopCaptions{"CAMERA", "SMOKE", "AVATAR", "OBSTACLE", "AUDIO", "ATMOSPHERE"};
+                                              GUI::WorkshopMenu::avatar, GUI::WorkshopMenu::obstacle, GUI::WorkshopMenu::audio,
+                                              GUI::WorkshopMenu::atmosphere, GUI::WorkshopMenu::world};
+    static constexpr std::array workshopCaptions{"CAMERA", "SMOKE", "AVATAR", "OBSTACLE", "AUDIO", "ATMOSPHERE", "WORLD"};
 
     std::array<Rectangle, 5> navigation() const {
         const float x = chromeWidth - 487;
@@ -523,7 +524,8 @@ struct VulkanEngineView::Impl {
     }
 
     std::array<Rectangle, workshopMenus.size()> workshopMenuButtons() const {
-        return {{{18, 18, 87, 34}, {113, 18, 76, 34}, {197, 18, 82, 34}, {287, 18, 104, 34}, {399, 18, 76, 34}, {483, 18, 120, 34}}};
+        return {{{18, 18, 87, 34}, {113, 18, 76, 34}, {197, 18, 82, 34}, {287, 18, 104, 34},
+                 {399, 18, 76, 34}, {483, 18, 120, 34}, {609, 18, 76, 34}}};
     }
 
     Vector2 chromeMouse() const {
@@ -2663,6 +2665,13 @@ void VulkanEngineView::setRadioReception(float supply, std::string message, bool
     impl->radioSupply = supply;
     impl->radioMessage = std::move(message);
 }
+void VulkanEngineView::teleportWorkshop(std::size_t index) { impl->scene.teleportWorkshop(index); }
+void VulkanEngineView::setWeather(world::WeatherSample reading) { impl->scene.setWeather(std::move(reading)); }
+std::size_t VulkanEngineView::workshopLocationIndex() const { return impl->scene.getWorkshopLocationIndex(); }
+std::size_t VulkanEngineView::workshopLocationCount() const { return impl->scene.getWorkshopLocationCount(); }
+world::Geodetic VulkanEngineView::workshopLocation() const { return impl->scene.getGlobalLocation(); }
+world::SolarPosition VulkanEngineView::solarPosition() const { return impl->scene.getSolarPosition(); }
+std::string VulkanEngineView::workshopLocationName() const { return std::string(impl->scene.getWorkshopLocation().name); }
 EngineControlInput VulkanEngineView::readControls(GUI& gui, std::size_t magnetos, bool hasCooling, float frameTime) {
     return impl->readControls(gui, magnetos, hasCooling, frameTime);
 }

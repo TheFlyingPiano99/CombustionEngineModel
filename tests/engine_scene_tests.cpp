@@ -46,6 +46,38 @@ namespace {
 
 int main(int argc, char** argv) try {
     require(argc == 2, "Expected engine directory");
+    world::PlanetWorld planet;
+    require(std::abs(planet.location().latitude_deg - 47.4979) < 1e-9,
+            "The default workshop must be in Budapest");
+    const auto weather = world::parseOpenMeteo(
+        R"({"current":{"temperature_2m":18.5,"relative_humidity_2m":71,"surface_pressure":1012.4,
+           "wind_speed_10m":5,"wind_direction_10m":90,"cloud_cover":62,"precipitation":1.2,
+           "snowfall":0,"weather_code":61}})", 1234.0);
+    require(weather.valid && std::abs(weather.temperature_C - 18.5f) < 1e-4f,
+            "Weather JSON temperature must be parsed");
+    require(std::abs(weather.relativeHumidity - .71f) < 1e-4f
+                && std::abs(weather.pressure_kPa - 101.24f) < 1e-3f,
+            "Weather humidity and pressure must use simulation units");
+    require(weather.windEast_m_s < -4.99f && std::abs(weather.windNorth_m_s) < 1e-4f,
+            "Meteorological wind direction must become an ENU wind-to vector");
+    require(std::abs(weather.cloudCover - .62f) < 1e-4f && weather.precipitation_mm_h > 1.19f,
+            "Cloud and precipitation fields must be retained");
+    const auto budapestTile = world::tileFor(planet.location(), 15);
+    require(world::tileCenter(budapestTile).valid(), "A streamed tile must have a valid globe centre");
+    for (std::size_t i = 0; i < world::workshopLocations.size(); ++i) {
+        planet.teleportTo(i);
+        require(planet.workshopIndex() == i && planet.location().valid(),
+                "Workshop teleport must preserve a valid WGS-84 location");
+        const auto local = planet.localFrame().toLocal(world::LocalFrame::toEcef(planet.location()));
+        require(std::hypot(local.east_m, local.north_m, local.up_m) < 0.01f,
+                "The local frame must keep its origin numerically stable");
+    }
+    const auto farAway = world::LocalFrame::toEcef(world::Geodetic{-33.8688, 151.2093, 0});
+    require(planet.rebaseIfNeeded(farAway, 2048), "Long-distance travel must rebase the floating origin");
+    require(std::hypot(planet.floatingOrigin().frame().toLocal(farAway).east_m,
+                       planet.floatingOrigin().frame().toLocal(farAway).north_m,
+                       planet.floatingOrigin().frame().toLocal(farAway).up_m) < 0.01f,
+            "Rebasing must keep the active camera near the float origin");
     PipeRoute<float> a{PipeRole::oil,{},{{0,0,0},{.1f,0,0}},.01f};
     PipeRoute<float> b{PipeRole::oil,{},{{.1f,0,0},{.1f,.1f,0}},.01f};
     PipeRoute<float> elbow{PipeRole::oil,{},{{.08f,0,0},{.1f,0,0},{.1f,.02f,0}},.01f};

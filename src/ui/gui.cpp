@@ -23,9 +23,10 @@ namespace {
     constexpr float headerHeight = 72;             // two rows: name plate and status, then the selector plates
     constexpr float footerHeight = 40;
     constexpr std::size_t editorDialog = 6;
-    constexpr std::size_t audioDialog = 4, atmosphereDialog = 5;
+    constexpr std::size_t audioDialog = 4, atmosphereDialog = 5, worldDialog = 7;
     constexpr std::size_t electricButton = 7;
-    constexpr bool isWorkshopDialog(std::size_t index) { return index < editorDialog; }
+    constexpr bool isWorkshopDialog(std::size_t index) { return index < editorDialog || index == worldDialog; }
+    constexpr bool isWorkshopButton(std::size_t index) { return index < editorDialog; }
     constexpr float leftColumnWidth = 380;
     constexpr float drivePlateHeight = 44;          // slow-crank and supercharger switches under the gauges
     constexpr float switchPlateHeight = 116;
@@ -667,7 +668,7 @@ namespace {
         for (std::size_t button = 0, slot = 0; button < layout.dialogButtons.size(); ++button) {
             if (button == editorDialog) continue;
 #ifdef ENGINE_VULKAN_VIEW
-            if (isWorkshopDialog(button)) continue;
+            if (isWorkshopButton(button)) continue;
 #endif
             layout.dialogButtons[button] = {layout.nameplate.x + float(slot++) * (dialogButtonWidth + 6), rowY + 2,
                                             dialogButtonWidth, rowHeight - 4};
@@ -840,8 +841,8 @@ namespace {
     constexpr float dialogSliderLeft = 122;            // from the dialog's left edge
     constexpr float dialogValueWidth = 86;             // right of the slider slot
 
-    constexpr std::array<const char*, 7> dialogTitles{"CAMERA", "SMOKE RAKE", "ENGINEER", "FLOW OBSTACLE",
-                                                      "ENGINE AUDIO", "ATMOSPHERE", "ENGINE EDITOR"};
+    constexpr std::array<const char*, 8> dialogTitles{"CAMERA", "SMOKE RAKE", "ENGINEER", "FLOW OBSTACLE",
+                                                      "ENGINE AUDIO", "ATMOSPHERE", "ENGINE EDITOR", "PLANET / WORKSHOP"};
     constexpr std::array<const char*, 6> dialogCaptions{"CAMERA", "SMOKE", "AVATAR", "OBSTACLE", "AUDIO", "AIR"};
 
     constexpr std::size_t plotsButton = 8;
@@ -1011,6 +1012,7 @@ namespace {
     std::vector<DialogControl> dialogControls(std::size_t dialog, const Settings& settings,
                                               const view_settings::Ranges& ranges, const std::string& avatarName,
                                               const AudioReading& audio, Atmosphere air,
+                                              const EngineDashboardData::WorldReading& world,
                                               const std::optional<EditorReading>& editor) {
         if (dialog == atmosphereDialog) {
             return {
@@ -1063,6 +1065,33 @@ namespace {
             if (!audio.available)
                 controls.push_back({DialogKind::readout, "", "PLAYBACK UNAVAILABLE", -1, 0, 1, {}});
             return controls;
+        }
+        if (dialog == worldDialog) {
+            return {
+                {DialogKind::readout, "LOCATION", world.location, 1, 0, 1, {}},
+                {DialogKind::readout, "LATITUDE", format("%.5f DEG", world.latitude), 0, 0, 1, {}},
+                {DialogKind::readout, "LONGITUDE", format("%.5f DEG", world.longitude), 0, 0, 1, {}},
+                {DialogKind::readout, "REAL TIME", format("UTC %.0f", world.utcUnixSeconds), 0, 0, 1, {}},
+                {DialogKind::readout, "SUN ELEVATION", format("%.1f DEG", world.solarElevation_deg),
+                    world.solarElevation_deg, -90, 90, {}},
+                {DialogKind::readout, "AIR", world.weatherValid ? format("%.1f C  %.0f %% RH", world.temperature_C,
+                                                                         world.relativeHumidity * 100) : "WAITING FOR WEATHER",
+                    world.temperature_C, -80, 65, {}},
+                {DialogKind::readout, "PRESSURE", format("%.2f KPA", world.pressure_kPa), world.pressure_kPa, 0, 120, {}},
+                {DialogKind::readout, "WIND", format("%.1f M/S  %.0f DEG", world.windSpeed_m_s, world.windDirection_deg),
+                    world.windSpeed_m_s, 0, 100, {}},
+                {DialogKind::readout, "CLOUD", format("%.0f %%", world.cloudCover * 100), world.cloudCover, 0, 1, {}},
+                {DialogKind::readout, "PRECIP", format("%.2f MM/H  SNOW %.2f", world.precipitation_mm_h,
+                                                        world.snowfall_mm_h), world.precipitation_mm_h, 0, 100, {}},
+                {DialogKind::button, "WORKSHOP", "< PREVIOUS", 0, 0, 1,
+                    [](Settings&, EngineControlInput& input, float value) {
+                        input.workshopLocationChange = value < 0 ? -1 : 1;
+                    }},
+                {DialogKind::button, "WORKSHOP", "NEXT >", 0, 0, 1,
+                    [](Settings&, EngineControlInput& input, float value) {
+                        input.workshopLocationChange = value < 0 ? -1 : 1;
+                    }},
+            };
         }
         if (dialog == editorDialog) {
             return editorControls(editor);
@@ -1607,6 +1636,7 @@ void GUI::update(const EngineDashboardData& data, float seconds) {
     shownAvatarName = data.avatarName;
     shownAudio = data.audio;
     shownAir = data.air;
+    shownWorld = data.world;
     shownProfiles = data.profiles;
     capturing = data.capture.active();
     canUndo = data.canUndo;
@@ -3023,7 +3053,7 @@ void GUI::drawPlots(float x, float y, float width, float height, const EngineDas
 }
 
 bool GUI::dialogAvailable(std::size_t dialog) const {
-    return dialog == audioDialog || dialog == atmosphereDialog || shownSettings.has_value();
+    return dialog == audioDialog || dialog == atmosphereDialog || dialog == worldDialog || shownSettings.has_value();
 }
 
 void GUI::drawProfiles(const EngineDashboardData& data) {
@@ -3220,17 +3250,24 @@ void GUI::drawConsolePage(const EngineDashboardData& data) {
 #ifdef ENGINE_VULKAN_VIEW
 void GUI::toggleWorkshopMenu(WorkshopMenu menu) {
     cancelInteraction();
-    auto& state = dialogs[std::size_t(menu)];
+    const std::size_t index = menu == WorkshopMenu::world ? worldDialog : std::size_t(menu);
+    auto& state = dialogs[index];
     const bool opening = !state.open;
     for (std::size_t i = 0; i < editorDialog; ++i) {
         dialogs[i].open = false;
         std::erase(dialogOrder, Dialog(i));
     }
+    if (menu != WorkshopMenu::world) {
+        dialogs[worldDialog].open = false;
+        std::erase(dialogOrder, Dialog(worldDialog));
+    }
     state.open = opening;
-    if (opening) dialogOrder.push_back(Dialog(menu));
+    if (opening) dialogOrder.push_back(Dialog(index));
 }
 
-bool GUI::workshopMenuOpen(WorkshopMenu menu) const { return dialogs[std::size_t(menu)].open; }
+bool GUI::workshopMenuOpen(WorkshopMenu menu) const {
+    return dialogs[menu == WorkshopMenu::world ? worldDialog : std::size_t(menu)].open;
+}
 bool GUI::readWorkshopMenus(EngineControlInput& input) { return readDialogInput(input, false, true); }
 void GUI::drawWorkshopMenus(const EngineDashboardData& data) { drawDialogs(data, false, true); }
 #endif
@@ -3298,6 +3335,7 @@ bool GUI::readDialogInput(EngineControlInput& input, bool desk, bool workshop) {
         const auto& state = dialogs[std::size_t(activeDialog)];
         const auto controls =
             dialogControls(std::size_t(activeDialog), settings, shownRanges, shownAvatarName, shownAudio, shownAir,
+                           shownWorld,
                            shownEditor);
         if (state.open && std::size_t(activeControl) < controls.size()) {
             const auto& control = controls[std::size_t(activeControl)];
@@ -3317,7 +3355,7 @@ bool GUI::readDialogInput(EngineControlInput& input, bool desk, bool workshop) {
         if (!desk && dialog == std::size_t(Dialog::editor)) continue;
         const auto& state = dialogs[dialog];
         const auto controls =
-            dialogControls(dialog, settings, shownRanges, shownAvatarName, shownAudio, shownAir, shownEditor);
+            dialogControls(dialog, settings, shownRanges, shownAvatarName, shownAudio, shownAir, shownWorld, shownEditor);
         const Rectangle area = dialogArea(dialog, state.x, state.y, controls.size());
         if (!state.open || !CheckCollisionPointRec(mouse, area)) {
             continue;
@@ -3394,7 +3432,7 @@ void GUI::drawDialogs(const EngineDashboardData& data, bool desk, bool workshop)
         }
         const bool topmost = workshop || dialog == dialogOrder.back() || isWorkshopDialog(std::size_t(dialogOrder.back()));
         const auto controls = dialogControls(index, data.viewSettings.value_or(Settings{}), data.viewRanges,
-                                             data.avatarName, data.audio, data.air, data.editor);
+                                             data.avatarName, data.audio, data.air, data.world, data.editor);
         const Rectangle area = dialogArea(index, state.x, state.y, controls.size());
         DrawRectangleRec({area.x + 6, area.y + 8, area.width, area.height}, Fade(BLACK, 0.35f));
         drawPlate(area);

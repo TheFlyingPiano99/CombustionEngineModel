@@ -111,6 +111,24 @@ struct AudioReading {
 
 // Engine readings shown on the dashboard in one frame.
 struct EngineDashboardData {
+    struct WorldReading {
+        std::string location = "Budapest / Danube shipyard";
+        double latitude = 47.4979;
+        double longitude = 19.0402;
+        double utcUnixSeconds = 0;
+        float solarElevation_deg = 0;
+        float temperature_C = 15;
+        float relativeHumidity = 0.5f;
+        float pressure_kPa = 101.325f;
+        float windSpeed_m_s = 0;
+        float windDirection_deg = 0;
+        float cloudCover = 0;
+        float precipitation_mm_h = 0;
+        float snowfall_mm_h = 0;
+        bool weatherValid = false;
+        std::size_t locationIndex = 0;
+        std::size_t locationCount = 1;
+    } world;
     Atmosphere air;
     performance::Progress capture;
     const performance::Archive* profiles = nullptr;
@@ -196,6 +214,7 @@ struct EngineControlInput {
     bool switchClicked = false;
     bool toggleLiveRadio = false;
     std::optional<float> radioLatitude, radioLongitude;
+    int workshopLocationChange = 0;
     bool toggleMute = false;
     bool toggleTipVortexSound = false;
     bool togglePropwashSound = false;
@@ -286,7 +305,7 @@ public:
     void cancelInteraction();
     void showProfiles() { consolePage = ConsolePage::profiles; pressureAxis = false; slice = 0; confirmDeletion = false; }
 #ifdef ENGINE_VULKAN_VIEW
-    enum class WorkshopMenu { camera, smoke, avatar, obstacle, audio, atmosphere };
+    enum class WorkshopMenu { camera, smoke, avatar, obstacle, audio, atmosphere, world };
     void toggleWorkshopMenu(WorkshopMenu menu);
     bool workshopMenuOpen(WorkshopMenu menu) const;
     bool readWorkshopMenus(EngineControlInput& input);
@@ -317,8 +336,8 @@ private:
     };
 
     // The floating configuration dialogs of the 3D view.
-    enum class Dialog { camera, smoke, avatar, obstacle, audio, atmosphere, editor };
-    static constexpr std::size_t dialogCount = 7;
+    enum class Dialog { camera, smoke, avatar, obstacle, audio, atmosphere, editor, world };
+    static constexpr std::size_t dialogCount = 8;
     struct DialogState {
         bool open = false;
         bool placed = false;
@@ -375,6 +394,7 @@ private:
     int draggedLever = -1;
     Atmosphere shownAir;
     AudioReading shownAudio;
+    EngineDashboardData::WorldReading shownWorld;
     std::array<DialogState, dialogCount> dialogs{};
     std::vector<Dialog> dialogOrder;              // open dialogs, the topmost last
     int draggedDialog = -1;                       // dialog dragged by its title bar

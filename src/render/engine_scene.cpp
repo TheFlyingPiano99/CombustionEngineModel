@@ -2350,7 +2350,14 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     // Weather and the environmental clock follow UTC wall time. The engine's
     // internal simulated clock remains separate so pausing or profiling the
     // combustion solver cannot make the sun jump.
-    boat.updateWeather(worldClock.unixSeconds());
+    boat.updateWeather(planetWorld.unixSeconds());
+    if (weather.valid) {
+        // The boat's local water model receives the interpolated ENU wind
+        // directly. Its exhaust advection then uses this same wind minus boat
+        // velocity, so smoke trails aft instead of following the steering rod.
+        boat.water.breeze = {weather.windEast_m_s, weather.windNorth_m_s};
+        boat.water.waves.drive(boat.water.breeze, 1);
+    }
     boatStart = vertices.size();
     if (boat.layout) buildFishingBoat(vertices);
     boatEnd = vertices.size();
@@ -2385,6 +2392,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         buildExhaust();
     buildBoatExhaust();
     }
+    buildWeatherEffects();
     glassVertexStart = vertices.size();
     buildCanal(vertices);
     sortedGlassStart = vertices.size();
@@ -3393,6 +3401,75 @@ void EngineScene::buildSmoke() {
     }
 }
 
+void EngineScene::buildWeatherEffects() {
+    if (!weather.valid) return;
+
+    // A compact local voxel volume is rasterized by the existing translucent
+    // Vulkan pass. The volume follows the local tangent frame; only its
+    // density is streamed from weather, so it remains cheap at every planet
+    // location and does not allocate a world-sized cloud texture.
+    constexpr int cloudX = 12, cloudY = 12, cloudZ = 4;
+    const auto hash = [](std::uint32_t value) {
+        value ^= value >> 16;
+        value *= 0x7feb352dU;
+        value ^= value >> 15;
+        value *= 0x846ca68bU;
+        return value ^ (value >> 16);
+    };
+    const auto noise = [&](int x, int y, int z) {
+        const auto location = getGlobalLocation();
+        std::uint32_t seed = std::uint32_t((location.latitude_deg + 90) * 1000)
+                           ^ std::uint32_t((location.longitude_deg + 180) * 1000) * 2654435761U;
+        seed ^= std::uint32_t(x * 73856093) ^ std::uint32_t(y * 19349663) ^ std::uint32_t(z * 83492791);
+        return float(hash(seed)) / float(std::numeric_limits<std::uint32_t>::max());
+    };
+    for (int z = 0; z < cloudZ; ++z) {
+        for (int y = 0; y < cloudY; ++y) {
+            for (int x = 0; x < cloudX; ++x) {
+                const float n = noise(x, y, z);
+                const float coverage = std::clamp(weather.cloudCover, 0.0f, 1.0f);
+                if (n < 0.42f + 0.48f * (1 - coverage)) continue;
+                const float alpha = 0.06f + 0.16f * coverage * (0.5f + 0.5f * n);
+                const float px = (float(x) - 0.5f * (cloudX - 1)) * 4.0f;
+                const float py = (float(y) - 0.5f * (cloudY - 1)) * 4.0f;
+                const float pz = 14.0f + float(z) * 2.4f + 0.5f * n;
+                box(vertices, meters(px, py, pz), meters(2.05f, 2.05f, 1.25f),
+                    {0.80f, 0.85f, 0.92f, alpha});
+            }
+        }
+    }
+
+    const float rain = std::max(weather.precipitation_mm_h, weather.snowfall_mm_h);
+    if (rain < 0.03f) return;
+    const bool snow = weather.snowfall_mm_h > weather.precipitation_mm_h * 0.35f;
+    const int particles = snow ? 120 : 180;
+    const float duration = snow ? 2.5f : 0.9f;
+    const float fallSpeed = snow ? 2.2f : 12.0f;
+    const float horizontalScale = std::clamp(rain / 4.0f, 0.25f, 1.0f);
+    const float simulationTime = float(std::fmod(std::max(0.0, planetWorld.unixSeconds()), 10000.0));
+    const float intensity = std::clamp(rain / 8.0f, 0.08f, 1.0f);
+    for (int i = 0; i < particles; ++i) {
+        const float u = float(hash(std::uint32_t(i * 92821 + 17))) / float(std::numeric_limits<std::uint32_t>::max());
+        const float v = float(hash(std::uint32_t(i * 68917 + 31))) / float(std::numeric_limits<std::uint32_t>::max());
+        const float phase = std::fmod(simulationTime / duration + u, 1.0f);
+        const float x = -26.0f + 52.0f * v + weather.windEast_m_s * phase * horizontalScale;
+        const float y = -34.0f + 68.0f * u + weather.windNorth_m_s * phase * horizontalScale;
+        const float top = 17.0f - phase * fallSpeed * duration;
+        if (snow) {
+            const float size = 0.035f + 0.045f * v;
+            box(vertices, meters(x, y, top), meters(size, size, size),
+                {0.92f, 0.96f, 1.0f, 0.45f * intensity});
+        } else {
+            const float length = 0.35f + 0.45f * std::clamp(weather.windSpeed_m_s / 12.0f, 0.0f, 1.0f);
+            const Vector3 from = meters(x, y, top);
+            const Vector3 to = meters(x + weather.windEast_m_s * 0.025f,
+                                     y + weather.windNorth_m_s * 0.025f, top - length);
+            tube(vertices, from, to, 0.012f * unitsPerMeter, 0.007f * unitsPerMeter,
+                 {0.45f, 0.68f, 0.92f, 0.36f * intensity}, false, 6);
+        }
+    }
+}
+
 /*
     Exhaust smoke as short streaklines, like the rake's: each outlet releases puffs as its gas leaves, carried by
     the CFD air plus the exhaust jet, which mixes into the air and slows within a few centimetres, while the hot
@@ -3747,11 +3824,11 @@ EngineScene::~EngineScene() = default;
 
 void EngineScene::setGlobalLocation(world::Geodetic location) {
     if (!location.valid()) throw std::invalid_argument("Invalid workshop location");
-    globalLocation = location;
+    planetWorld.setLocation(location);
 }
 
 world::SolarPosition EngineScene::getSolarPosition() const {
-    return world::sunAt(globalLocation, worldClock.now());
+    return planetWorld.solarPosition();
 }
 
 std::string EngineScene::loadAvatar(const std::filesystem::path& path, std::optional<bool> clothSkirtEnabled) {
@@ -4535,9 +4612,23 @@ void EngineScene::updateLighting(const EngineSceneState<float>& state) {
     const float light = std::clamp(float(state.hangarLampLight), 0.0f, 1.5f);
     const auto sun = getSolarPosition();
     const float daylight = std::clamp(float((sun.up + 0.12) / 0.24), 0.0f, 1.0f);
+    const auto skyScatter = world::atmosphere(getGlobalLocation(), sun, getGlobalLocation().height_m,
+                                              {0.0, 0.0, 1.0});
     lighting.sunDirection = {float(sun.east), float(sun.north), float(sun.up)};
-    lighting.skyColor = Vector3Lerp({0.025f, 0.035f, 0.075f}, {0.62f, 0.62f, 0.60f}, daylight);
+    const Vector3 baseSky = Vector3Lerp({0.025f, 0.035f, 0.075f}, {0.62f, 0.62f, 0.60f}, daylight);
+    const Vector3 scattering{skyScatter.rayleigh[0] + skyScatter.mie[0],
+                             skyScatter.rayleigh[1] + skyScatter.mie[1],
+                             skyScatter.rayleigh[2] + skyScatter.mie[2]};
+    lighting.skyColor = Vector3Add(baseSky, Vector3Scale(scattering, 0.85f));
     lighting.ambient = Vector3Lerp({0.035f, 0.045f, 0.075f}, {0.30f, 0.32f, 0.36f}, daylight);
+    lighting.ambient = Vector3Multiply(lighting.ambient,
+                                       {float(skyScatter.transmittance[0]), float(skyScatter.transmittance[1]),
+                                        float(skyScatter.transmittance[2])});
+    if (weather.valid) {
+        const float cloudShadow = 1.0f - 0.42f * std::clamp(weather.cloudCover, 0.0f, 1.0f);
+        lighting.skyColor = Vector3Scale(lighting.skyColor, cloudShadow);
+        lighting.ambient = Vector3Scale(lighting.ambient, 0.82f + 0.18f * cloudShadow);
+    }
     const auto axis = lamp.getAxis();
     lighting.lamp = {toScene(lamp.getBulb_m()), Vector3Scale({1.0f, 0.78f, 0.52f}, 1.05f * light), 6.5f * unitsPerMeter};
     lighting.lampAxis = {axis[0], axis[1], axis[2]};

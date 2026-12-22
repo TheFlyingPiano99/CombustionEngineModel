@@ -6,6 +6,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 #include <raymath.h>
 #include "character/character_animation.hpp"
@@ -16,7 +17,8 @@
 #include "workshop/fishing_game.hpp"
 #include "workshop/test_stand.hpp"
 #include "workshop/view_settings.hpp"
-#include "world/world_clock.hpp"
+#include "world/planet_world.hpp"
+#include "world/weather_service.hpp"
 
 struct EngineSceneVertex {
     Vector3 position;
@@ -63,8 +65,14 @@ public:
     // precise local hangar frame; this coordinate drives world time, weather,
     // solar lighting and future streamed terrain tiles.
     void setGlobalLocation(world::Geodetic location);
-    const world::Geodetic& getGlobalLocation() const { return globalLocation; }
+    const world::Geodetic& getGlobalLocation() const { return planetWorld.location(); }
     world::SolarPosition getSolarPosition() const;
+    const world::WorkshopLocation& getWorkshopLocation() const { return planetWorld.workshop(); }
+    std::size_t getWorkshopLocationIndex() const { return planetWorld.workshopIndex(); }
+    std::size_t getWorkshopLocationCount() const { return world::workshopLocations.size(); }
+    void teleportWorkshop(std::size_t index) { planetWorld.teleportTo(index); }
+    void setWeather(world::WeatherSample reading) { weather = std::move(reading); }
+    const world::WeatherSample& getWeather() const { return weather; }
     Vector3 boatPosition() const;
     // Distance in scene units to a visible launch triangle in the last frame.
     std::optional<float> pickBoat(Vector3 eye, Vector3 direction) const;
@@ -226,6 +234,7 @@ private:
     void buildExhaust();
     void advanceBoatExhaust(float dt);
     void buildBoatExhaust();
+    void buildWeatherEffects();
     void resetCables(const EngineSceneState<float>& state, float propellerDiameter_m);
     void resetHangar(const EngineSceneState<float>& state, float propellerDiameter_m);
     void advanceHangar(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow);
@@ -370,6 +379,6 @@ private:
     std::vector<EngineSceneVertex> hangarStatic;
     Lighting lighting;
     std::size_t shadowCasterStart = 0;
-    world::Geodetic globalLocation{};
-    world::RealTimeClock worldClock;
+    world::PlanetWorld planetWorld;
+    world::WeatherSample weather;
 };

@@ -29,6 +29,9 @@
 #ifdef ENGINE_VULKAN_VIEW
 #include "render/vulkan_engine_view.hpp"
 #include "audio/workshop_radio.hpp"
+#include "audio/radio_http.hpp"
+#include "world/planet_world.hpp"
+#include "world/weather_service.hpp"
 #endif
 
 
@@ -393,6 +396,21 @@ int main(int argc, char** argv) {
         workshop_radio::Player radio(executableDirectory / "music");
         auto engineView = std::make_unique<VulkanEngineView>(avatarOptions.avatar, avatarOptions.clothSkirt,
             executableDirectory / "engines" / "canal-launch.xml");
+        const auto downloadText = [](const std::string& url, std::string& body) {
+            body.clear();
+            return workshop_radio::download(url, {
+                [] { return false; },
+                [&body](workshop_radio::Bytes bytes) {
+                    if (body.size() + bytes.size() > 2 * 1024 * 1024) return false;
+                    body.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                    return true;
+                }});
+        };
+        world::WeatherService weather;
+        weather.start(engineView->workshopLocation(), downloadText);
+        world::TileStreamService mapTiles([downloadText](world::TileKey tile, std::string& body) {
+            return downloadText(world::openStreetMapTileUrl(tile), body);
+        });
         engineView->restoreRadio(preferences.powered, preferences.radioVolume, preferences.tuning);
         WorkshopPower workshopPower = engineView->workshopPower();
         bool radioOn = preferences.powered;
@@ -441,6 +459,12 @@ int main(int argc, char** argv) {
         auto& liveRadio = preferences.live;
         auto& radioLocation = preferences.location;
         auto& muted = preferences.muted;
+#ifdef ENGINE_VULKAN_VIEW
+        {
+            const auto location = engineView->workshopLocation();
+            radioLocation = {location.latitude_deg, location.longitude_deg};
+        }
+#endif
         double flowStartTime_s = 0;
         double flowStartMass_kg = 0;
         double flowStartFuel_kg = 0;
@@ -479,6 +503,34 @@ int main(int argc, char** argv) {
             // controls (camera, avatar, sound, radio); the test owns its air sample.
             if (capture.active()) input.atmosphere.reset();
             if (input.atmosphere) air = *input.atmosphere;
+#ifdef ENGINE_VULKAN_VIEW
+            if (input.workshopLocationChange) {
+                const auto count = engineView->workshopLocationCount();
+                const auto current = std::ptrdiff_t(engineView->workshopLocationIndex());
+                const auto next = std::size_t((current + input.workshopLocationChange + std::ptrdiff_t(count)) %
+                                              std::ptrdiff_t(count));
+                engineView->teleportWorkshop(next);
+                const auto location = engineView->workshopLocation();
+                radioLocation = {location.latitude_deg, location.longitude_deg};
+                weather.setLocation(location);
+            }
+#endif
+#ifdef ENGINE_VULKAN_VIEW
+            const auto weatherNow = weather.sample();
+            if (weatherNow.valid) {
+                engineView->setWeather(weatherNow);
+                air = weatherNow.atmosphere();
+                engine.setAtmosphere(air);
+                airflow->setAtmosphere(air);
+                const float precipitation = std::max(weatherNow.precipitation_mm_h, weatherNow.snowfall_mm_h);
+                const float rainLevel = std::clamp(precipitation / 8.0f, 0.0f, 1.0f);
+                audio.setWeatherSound({.groundRain = rainLevel, .roofRain = std::min(1.0f, 1.15f * rainLevel)});
+            } else {
+                audio.setWeatherSound({});
+            }
+            const world::TileStreamPlanner tilePlanner;
+            mapTiles.request(tilePlanner.visibleTiles(engineView->workshopLocation(), 3000));
+#endif
             if (input.profileStep) profiles.cycle(input.profileStep);
             if (input.deleteProfile) profiles.eraseSelected();
             if (input.startProfile && paused && !failed) input.togglePause = true;
@@ -980,6 +1032,32 @@ int main(int argc, char** argv) {
             data.audio.buffer_ms = float(audio.getBufferLatency_s() * 1000);
             data.audio.sampleRate_kHz = float(audioSampleRates_Hz[audioRate.getLevel()] / 1000);
             data.audio.sampleRateReduced = audioRate.isReduced();
+#ifdef ENGINE_VULKAN_VIEW
+            {
+                const auto location = engineView->workshopLocation();
+                const auto sun = engineView->solarPosition();
+                data.world.location = engineView->workshopLocationName();
+                data.world.latitude = location.latitude_deg;
+                data.world.longitude = location.longitude_deg;
+                data.world.utcUnixSeconds = std::chrono::duration<double>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+                data.world.solarElevation_deg = float(sun.elevation_deg);
+                data.world.locationIndex = engineView->workshopLocationIndex();
+                data.world.locationCount = engineView->workshopLocationCount();
+                const auto weatherNow = weather.sample();
+                if (weatherNow.valid) {
+                    data.world.temperature_C = weatherNow.temperature_C;
+                    data.world.relativeHumidity = weatherNow.relativeHumidity;
+                    data.world.pressure_kPa = weatherNow.pressure_kPa;
+                    data.world.windSpeed_m_s = weatherNow.windSpeed_m_s;
+                    data.world.windDirection_deg = weatherNow.windDirection_deg;
+                    data.world.cloudCover = weatherNow.cloudCover;
+                    data.world.precipitation_mm_h = weatherNow.precipitation_mm_h;
+                    data.world.snowfall_mm_h = weatherNow.snowfall_mm_h;
+                    data.world.weatherValid = true;
+                }
+            }
+#endif
             data.starterSwitch = starterSwitch;
             data.overspeed = overspeed;
             data.slowCrank = engine.isCrankingDriveEngaged();
