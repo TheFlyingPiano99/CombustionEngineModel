@@ -14,15 +14,8 @@
 #include "audio/engine_audio_synthesis.hpp"
 #include "engine/combustion_engine.hpp"
 
-/*
-    Audio sample rates (Hz), highest first: the engine records pressure and flow at this rate and its work
-    thread steps one sample period. A lower rate costs less CPU per simulated second, so a busy machine keeps
-    up with real time and the exhaust sound does not run dry; the sound gets duller (the synthesizer's
-    anti-alias filter follows the rate) and the shortest pressure pulses are resolved less sharply.
-*/
-inline constexpr std::array<double, 9> audioSampleRates_Hz{
-    100000, 200000.0 / 3, 50000, 100000.0 / 3, 25000, 20000, 16000, 12500, 10000};
-constexpr std::size_t defaultAudioSampleRate = 4;     // 25 kHz: a 40 us step, light enough for a busy CPU
+#include "audio/audio_presets.hpp"
+
 constexpr double pressureHistoryTime_s = 0.05;            // 50 ms of exhaust pressure
 
 // Routes sharing a recorded flow (e.g. the six ejectors of one V12 bank)

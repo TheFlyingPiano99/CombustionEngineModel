@@ -22,9 +22,9 @@ namespace {
     constexpr float margin = 12;
     constexpr float headerHeight = 72;             // two rows: name plate and status, then the selector plates
     constexpr float footerHeight = 40;
-    constexpr std::size_t editorDialog = 5;
-    constexpr std::size_t audioDialog = 4;
-    constexpr std::size_t electricButton = 6;
+    constexpr std::size_t editorDialog = 6;
+    constexpr std::size_t audioDialog = 4, atmosphereDialog = 5;
+    constexpr std::size_t electricButton = 7;
     constexpr bool isWorkshopDialog(std::size_t index) { return index < editorDialog; }
     constexpr float leftColumnWidth = 380;
     constexpr float drivePlateHeight = 44;          // slow-crank and supercharger switches under the gauges
@@ -603,7 +603,7 @@ namespace {
         Rectangle nameplate;                   // engine name plate with the engine selector arrows
         Rectangle previousEngineButton;
         Rectangle nextEngineButton;
-        std::array<Rectangle, 8> dialogButtons{}; // workshop menus, inspector, Electric and Plots
+        std::array<Rectangle, 9> dialogButtons{}; // workshop menus, inspector, Electric and Plots
         Rectangle pitchPlate, governorSwitch;
         std::array<Rectangle, 4> pushButtons;   // RPM -/+, pitch -/+
     };
@@ -840,11 +840,26 @@ namespace {
     constexpr float dialogSliderLeft = 122;            // from the dialog's left edge
     constexpr float dialogValueWidth = 86;             // right of the slider slot
 
-    constexpr std::array<const char*, 6> dialogTitles{"CAMERA", "SMOKE RAKE", "ENGINEER", "FLOW OBSTACLE",
-                                                      "ENGINE AUDIO", "ENGINE EDITOR"};
-    constexpr std::array<const char*, 5> dialogCaptions{"CAMERA", "SMOKE", "AVATAR", "OBSTACLE", "AUDIO"};
+    constexpr std::array<const char*, 7> dialogTitles{"CAMERA", "SMOKE RAKE", "ENGINEER", "FLOW OBSTACLE",
+                                                      "ENGINE AUDIO", "ATMOSPHERE", "ENGINE EDITOR"};
+    constexpr std::array<const char*, 6> dialogCaptions{"CAMERA", "SMOKE", "AVATAR", "OBSTACLE", "AUDIO", "AIR"};
 
-    constexpr std::size_t plotsButton = 7;
+    constexpr std::size_t plotsButton = 8;
+    constexpr Rectangle startTest{122, 52, 126, 26}, openProfiles{256, 52, 110, 26};
+    constexpr Rectangle olderTest{122, 52, 86, 26}, newerTest{216, 52, 86, 26};
+    constexpr Rectangle axisTest{40, 94, 182, 27};
+    Rectangle deleteTest(float w) { return {w-134, 52, 100, 26}; }
+    Rectangle testSlice(float w, int direction) { return {w/2 + direction*221 - 18, 94, 36, 27}; }
+    Rectangle confirmTest(float w, float h, bool yes) { return {w/2 + (yes ? 16.f : -148.f), h/2+12, 132, 32}; }
+    using TestSlice = std::pair<float, int>;
+    std::vector<TestSlice> testSlices(const performance::Profile& p, bool pressureAxis) {
+        std::vector<TestSlice> result;
+        for (const auto& v : p.points) {
+            TestSlice key{pressureAxis ? v.throttle : v.pressure, v.boost};
+            if (std::ranges::find(result, key) == result.end()) result.push_back(key);
+        }
+        return result;
+    }
     constexpr float plotScreenGap = 6;
     constexpr int plotScreenCount = 6;
 
@@ -995,8 +1010,23 @@ namespace {
 
     std::vector<DialogControl> dialogControls(std::size_t dialog, const Settings& settings,
                                               const view_settings::Ranges& ranges, const std::string& avatarName,
-                                              const AudioReading& audio,
+                                              const AudioReading& audio, Atmosphere air,
                                               const std::optional<EditorReading>& editor) {
+        if (dialog == atmosphereDialog) {
+            return {
+                {DialogKind::slider, "ISA ALTITUDE", format("%.0f M", air.pressureAltitude()),
+                    air.pressureAltitude(), -500, 10000, [](Settings&, EngineControlInput& input, float v) {
+                        input.atmosphere = Atmosphere::altitude(v);
+                    }, 100},
+                {DialogKind::slider, "PRESSURE", format("%.2f KPA", air.pressure_kPa), air.pressure_kPa, 26.4f, 108,
+                    [air](Settings&, EngineControlInput& input, float v) { input.atmosphere = Atmosphere{v, air.temperature_C}; }, .5f},
+                {DialogKind::slider, "TEMPERATURE", format("%.1f C", air.temperature_C), air.temperature_C, -55, 60,
+                    [air](Settings&, EngineControlInput& input, float v) { input.atmosphere = Atmosphere{air.pressure_kPa, v}; }, 1},
+                {DialogKind::readout, "DENSITY", format("%.3f KG/M3", air.density()), 0, 0, 1, {}},
+                {DialogKind::button, "STANDARD AIR", "SEA LEVEL", 0, 0, 1,
+                    [](Settings&, EngineControlInput& input, float) { input.atmosphere = Atmosphere{}; }}
+            };
+        }
         if (dialog == audioDialog) {
             std::vector<DialogControl> controls;
             const auto toggle = [&](const char* label, bool on, bool EngineControlInput::*member) {
@@ -1348,12 +1378,46 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSyste
         SetMouseCursor(MOUSE_CURSOR_POINTING_HAND);
         return clicked;
     };
+    const auto hit = [&](Rectangle r) {
+        if (!CheckCollisionPointRec(pointer, r)) return false;
+        SetMouseCursor(MOUSE_CURSOR_POINTING_HAND);
+        return clicked;
+    };
+    if (capturing) {
+        input = {};
+        input.cancelProfile = hit(startTest);
+        return input;
+    }
+    if (console && consolePage == ConsolePage::profiles) {
+        const float w = float(GetScreenWidth()), h = float(GetScreenHeight());
+        if (confirmDeletion) {
+            input = {};
+            if (hit(confirmTest(w, h, true))) { input.deleteProfile = true; slice = 0; confirmDeletion = false; }
+            else if (hit(confirmTest(w, h, false))) confirmDeletion = false;
+        } else if (pageButton(electricButton)) consolePage = ConsolePage::plots;
+        else if (shownProfiles && shownProfiles->current()) {
+            if (hit(olderTest) || hit(newerTest)) {
+                input.profileStep = hit(olderTest) ? 1 : -1;
+                slice = 0;
+            } else if (hit(axisTest)) { pressureAxis = !pressureAxis; slice = 0; }
+            else if (hit(deleteTest(w))) confirmDeletion = true;
+            else if (hit(testSlice(w, -1)) || hit(testSlice(w, 1))) {
+                const int count = int(testSlices(*shownProfiles->current(), pressureAxis).size());
+                slice = (slice + count + (hit(testSlice(w, -1)) ? -1 : 1)) % count;
+            }
+        }
+        return input;
+    }
     if (console && consolePage != ConsolePage::instruments && pageButton(electricButton)) {
         consolePage = ConsolePage::instruments;
         cancelInteraction();
         return input;
     }
-    if (console && consolePage == ConsolePage::plots) return input;
+    if (console && consolePage == ConsolePage::plots) {
+        if (hit(startTest)) input.startProfile = true;
+        if (hit(openProfiles)) showProfiles();
+        return input;
+    }
     if (console && consolePage == ConsolePage::instruments) {
         const bool electric = pageButton(electricButton);
         if (electric || pageButton(plotsButton)) {
@@ -1517,6 +1581,9 @@ void GUI::update(const EngineDashboardData& data, float seconds) {
     shownRanges = data.viewRanges;
     shownAvatarName = data.avatarName;
     shownAudio = data.audio;
+    shownAir = data.air;
+    shownProfiles = data.profiles;
+    capturing = data.capture.active();
     shownElectrics = data.electrics;
     shownEditor = data.editor;
     shownPropeller = data.propellerDesign;
@@ -2821,7 +2888,115 @@ void GUI::drawPlots(float x, float y, float width, float height, const EngineDas
 }
 
 bool GUI::dialogAvailable(std::size_t dialog) const {
-    return dialog == audioDialog || shownSettings.has_value();
+    return dialog == audioDialog || dialog == atmosphereDialog || shownSettings.has_value();
+}
+
+void GUI::drawProfiles(const EngineDashboardData& data) {
+    const float w = float(GetScreenWidth()), h = float(GetScreenHeight());
+    const auto* archive = data.profiles;
+    const auto* profile = archive ? archive->current() : nullptr;
+    if (!profile) {
+        drawText("NO PERFORMANCE PROFILES", w/2, h/2-24, 22, cream, Align::center);
+        drawText("RETURN TO PLOTS AND SELECT RUN PROFILE", w/2, h/2+12, 13, dimCream, Align::center);
+        return;
+    }
+    const auto button = [](Rectangle r, const char* text) { drawDialogButton(r, text, false, isPressedOver(r)); };
+    button(olderTest, "< OLDER");
+    button(newerTest, "NEWER >");
+    button(deleteTest(w), "DELETE");
+    drawText(profile->engine.substr(0, 40).c_str(), w/2, 24, 19, cream, Align::center);
+    drawText(format("%d / %d    %s    %.1f C    MIX %.0f%%", int(archive->selected+1), int(archive->records.size()),
+                    profile->stamp.c_str(), profile->temperature, profile->mixture*100), w/2, 56, 13, dimCream, Align::center);
+    if (!archive->notice.empty()) drawText(archive->notice.c_str(), w-36, 25, 12, lampRed, Align::right);
+    button(axisTest, pressureAxis ? "X: PRESSURE (KPA)" : "X: THROTTLE (%)");
+    const auto choices = testSlices(*profile, pressureAxis);
+    slice = std::clamp(slice, 0, int(choices.size())-1);
+    const auto [fixed, boost] = choices[slice];
+    button(testSlice(w,-1), "<");
+    button(testSlice(w,1), ">");
+    drawText(format(pressureAxis ? "%.0f%% THR   /   BLOWER %s   /   %d OF %d" : "%.2f KPA   /   BLOWER %s   /   %d OF %d",
+                    pressureAxis ? 100*fixed : fixed, boost == 2 ? "HIGH" : boost ? "LOW" : "OFF",
+                    slice+1, int(choices.size())), w/2, 100, 15, cream, Align::center);
+    constexpr std::array inks{blueInk, redInk, Color{28, 99, 69, 255}};
+    std::vector<float> governors;
+    for (const auto& v : profile->points)
+        if (std::ranges::find(governors, v.governor) == governors.end() && governors.size() < inks.size())
+            governors.push_back(v.governor);
+    DrawRectangleRec({30,132,w-60,h-157}, paper);
+    for (std::size_t i = 0; i < governors.size(); ++i)
+        drawText(governors[i] ? format("GOV %.0f RPM", governors[i]) : "FIXED PITCH", 60+165*float(i), 145, 14, inks[i]);
+    const performance::Point* detail = nullptr;
+    float distance2 = 14*14;
+    const auto mouse = GetMousePosition();
+    const auto [low, high] = std::ranges::minmax_element(profile->points, {}, &performance::Point::pressure);
+    const float minimum = std::floor(low->pressure/10)*10;
+    const float maximum = std::max(minimum+10, std::ceil(high->pressure/10)*10);
+    drawText("X STALLED    + UNSETTLED    /    HOVER FOR READINGS", w-56, 145, 13, redInk, Align::right);
+    const auto chart = [&](int slot, const char* title, float performance::Point::*field) {
+        const float width = (w-92)/2, height = (h-204)/2;
+        const float x = 46 + (slot%2)*width, y = 172 + (slot/2)*height;
+        const float left = x+62, top = y+30, dx = width-89, dy = height-62;
+        float lo = 0, hi = .01f;
+        for (const auto& v : profile->points) {
+            hi = std::max(hi, v.*field);
+            lo = std::min(lo, v.*field);
+        }
+        hi = niceCeiling(hi);
+        if (lo < 0) lo = -niceCeiling(-lo);
+        drawText(title, left, y+5, 15, blueInk);
+        for (int i = 0; i <= 20; ++i) {
+            const float xx = left+dx*i/20, yy = top+dy*i/20;
+            const Color tint = i%5 ? Color{231, 205, 179, 255} : rule;
+            DrawLineEx({left,yy},{left+dx,yy},1,tint);
+            DrawLineEx({xx,top},{xx,top+dy},1,tint);
+            if (!(i%5)) {
+                drawText(format("%.3g", std::lerp(hi,lo,i/20.f)), left-8, yy-5, 11, blueInk, Align::right);
+                drawText(pressureAxis ? format("%.1f", std::lerp(minimum,maximum,i/20.f)) : format("%d", i*5), xx, top+dy+7, 11, blueInk, Align::center);
+            }
+        }
+        for (std::size_t i = 0; i < governors.size(); ++i) {
+            std::optional<Vector2> prior;
+            for (const auto& v : profile->points) {
+                if ((pressureAxis ? v.throttle : v.pressure) != fixed || v.boost != boost || v.governor != governors[i]) continue;
+                const float t = pressureAxis ? (v.pressure-minimum)/(maximum-minimum) : v.throttle;
+                const Vector2 pt{left + t*dx, top + dy*((hi-v.*field)/(hi-lo))};
+                const float d = (mouse.x-pt.x)*(mouse.x-pt.x) + (mouse.y-pt.y)*(mouse.y-pt.y);
+                if (d < distance2) { detail = &v; distance2 = d; }
+                if (prior && !v.quality) DrawLineEx(*prior, pt, 2, inks[i]);
+                if (!v.quality) {
+                    DrawCircleV(pt, 3.5f, inks[i]);
+                    prior = pt;
+                } else {
+                    drawText(v.quality == 2 ? "X" : "+", pt.x, pt.y-8, 16, inks[i], Align::center);
+                    prior.reset();
+                }
+            }
+        }
+    };
+    chart(0, "SHAFT POWER / KW", &performance::Point::power);
+    chart(1, "FUEL / KG PER HOUR", &performance::Point::fuel);
+    chart(2, "CRANKSHAFT / RPM", &performance::Point::rpm);
+    chart(3, "STATIC THRUST / N", &performance::Point::thrust);
+    if (detail && !confirmDeletion) {
+        const auto& v = *detail;
+        const float x = mouse.x > w/2 ? mouse.x-334 : mouse.x+18;
+        const float y = std::min(h-146,mouse.y-50);
+        DrawRectangleRec({x,y,316,117},paper);
+        DrawRectangleLinesEx({x,y,316,117},2,blueInk);
+        drawText(format("%.1f KPA  /  %.0f%% THR  /  GOV %.0f", v.pressure, v.throttle*100, v.governor),x+12,y+10,13,blueInk);
+        drawText(format("%.1f KW   %.2f KG/H   %.0f N", v.power, v.fuel, v.thrust),x+12,y+31,13,blueInk);
+        drawText(format("RPM %.0f   PROP %.0f   %.1f DEG", v.rpm, v.propRPM, v.pitch),x+12,y+52,13,blueInk);
+        drawText(format("MANIFOLD %.1f KPA", v.manifold),x+12,y+73,13,blueInk);
+        drawText(format("%.1f S MEAN  /  %s", v.seconds, v.quality == 2 ? "STALLED" : v.quality ? "UNSETTLED" : "STEADY"),
+                 x+12,y+94,13,redInk);
+    }
+    if (confirmDeletion) {
+        DrawRectangleRec({0,0,w,h}, Fade(BLACK,.55f));
+        drawPlate({w/2-285,h/2-70,570,140});
+        drawText("Do you really want to delete performance profile?", w/2, h/2-38, 16, cream, Align::center);
+        button(confirmTest(w,h,false), "CANCEL");
+        button(confirmTest(w,h,true), "YES, DELETE");
+    }
 }
 
 void GUI::drawConsolePage(const EngineDashboardData& data) {
@@ -2832,8 +3007,19 @@ void GUI::drawConsolePage(const EngineDashboardData& data) {
     const auto back = layout.dialogButtons[electricButton];
     drawDialogButton(back, "RETURN", true, IsMouseButtonDown(MOUSE_BUTTON_LEFT) &&
                                           CheckCollisionPointRec(GetMousePosition(), back));
+    if (consolePage == ConsolePage::profiles) {
+        drawProfiles(data);
+        return;
+    }
     if (consolePage == ConsolePage::plots) {
-        drawText("ENGINE RECORDER", width / 2, 42, 28, cream, Align::center);
+        drawDialogButton(startTest, capturing ? "CANCEL" : "RUN PROFILE", false, isPressedOver(startTest));
+        drawDialogButton(openProfiles, "PROFILES", false, isPressedOver(openProfiles));
+        if (capturing) {
+            drawText(format("%s  %d / %d", data.capture.phase, data.capture.done+1, data.capture.total),
+                     width/2, 32, 18, cream, Align::center);
+            DrawRectangleRec({width/2-140,60,280,8},brassDark);
+            DrawRectangleRec({width/2-140,60,280.f*data.capture.done/data.capture.total,8},lampAmber);
+        } else drawText("ENGINE RECORDER", width / 2, 42, 28, cream, Align::center);
         const float counterLeft = drawCounter(width - 42, 56, data.simulatedTime_s);
         drawLamp({counterLeft - 84, 56}, 7, data.paused ? lampAmber : lampRed, true);
         drawText(data.paused ? "HOLD" : "REC", counterLeft - 67, 49, 14, cream);
@@ -2976,7 +3162,7 @@ bool GUI::readDialogInput(EngineControlInput& input, bool desk, bool workshop) {
     if (activeControl >= 0 && inLayer(std::size_t(activeDialog))) {
         const auto& state = dialogs[std::size_t(activeDialog)];
         const auto controls =
-            dialogControls(std::size_t(activeDialog), settings, shownRanges, shownAvatarName, shownAudio,
+            dialogControls(std::size_t(activeDialog), settings, shownRanges, shownAvatarName, shownAudio, shownAir,
                            shownEditor);
         if (state.open && std::size_t(activeControl) < controls.size()) {
             const auto& control = controls[std::size_t(activeControl)];
@@ -2996,7 +3182,7 @@ bool GUI::readDialogInput(EngineControlInput& input, bool desk, bool workshop) {
         if (!desk && dialog == std::size_t(Dialog::editor)) continue;
         const auto& state = dialogs[dialog];
         const auto controls =
-            dialogControls(dialog, settings, shownRanges, shownAvatarName, shownAudio, shownEditor);
+            dialogControls(dialog, settings, shownRanges, shownAvatarName, shownAudio, shownAir, shownEditor);
         const Rectangle area = dialogArea(dialog, state.x, state.y, controls.size());
         if (!state.open || !CheckCollisionPointRec(mouse, area)) {
             continue;
@@ -3073,7 +3259,7 @@ void GUI::drawDialogs(const EngineDashboardData& data, bool desk, bool workshop)
         }
         const bool topmost = workshop || dialog == dialogOrder.back() || isWorkshopDialog(std::size_t(dialogOrder.back()));
         const auto controls = dialogControls(index, data.viewSettings.value_or(Settings{}), data.viewRanges,
-                                             data.avatarName, data.audio, data.editor);
+                                             data.avatarName, data.audio, data.air, data.editor);
         const Rectangle area = dialogArea(index, state.x, state.y, controls.size());
         DrawRectangleRec({area.x + 6, area.y + 8, area.width, area.height}, Fade(BLACK, 0.35f));
         drawPlate(area);

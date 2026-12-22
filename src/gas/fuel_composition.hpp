@@ -209,6 +209,13 @@ public:
         *this = result;
     }
 
+    // Preserve species fractions; normalize mass using the gas solver's
+    // own equation of state rather than a second rounded gas constant.
+    void equilibrate(T kelvin, T pressure_kPa, T volume_m3) {
+        setTemperature(kelvin);
+        mass_kg *= pressure_kPa / getPressure_kPa(volume_m3);
+    }
+
     static FuelComposition<T> createEnvironmentAir(T kelvin, T volume_m3) {
         FuelComposition<T> environment;
         environment.mass_kg = volume_m3 * T(1.225); // approximate density of air at room temperature in kg/m^3

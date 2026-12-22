@@ -14,6 +14,7 @@
 template<typename T>
 class Cylinder : public MechanicalComponent<T> {
 public:
+    void setVentPressure(T pressure) { ventPressure_kPa = pressure; }
     Cylinder(PipeComponent<T>& combustionChamber, T cylinderHeight_m, T pistonArea_m2, T clearanceVolume_m3,
              PipeComponent<T>* crankcase = nullptr, T crankcaseClearanceVolume_m3 = T(0), T pistonMass_kg = T(0))
         : combustionChamber(&combustionChamber), crankcase(crankcase), cylinderHeight_m(cylinderHeight_m),
@@ -44,7 +45,7 @@ public:
     }
 
     void calculateForces() override {
-        const T underside_kPa = crankcase ? crankcase->getPressure_kPa() : T(0);
+        const T underside_kPa = crankcase ? crankcase->getPressure_kPa() : ventPressure_kPa;
         pistonForce_N = (combustionChamber->getPressure_kPa() - underside_kPa) * T(1000) * pistonArea_m2;
     }
 
@@ -102,6 +103,7 @@ private:
     }
 
     PipeComponent<T>* combustionChamber;
+    T ventPressure_kPa = 0;
     PipeComponent<T>* crankcase;
     std::vector<Port> ports;
     T cylinderHeight_m;

@@ -253,6 +253,12 @@ public:
         updateGeometry();
     }
 
+    void setAir(T density, T soundSpeed) {
+        for (auto& s : stations) s.apparentMass_kg_m *= density / p.airDensity_kg_m3;
+        p.airDensity_kg_m3 = density;
+        p.speedOfSound_m_s = soundSpeed;
+    }
+
     // Desk edits leave the disc grid, wake, actuator and CFD exchange history intact.
     void reconfigure(const PropellerParameters<T>& next) {
         next.validate();

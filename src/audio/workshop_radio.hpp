@@ -12,6 +12,19 @@
 #include <string>
 
 namespace workshop_radio {
+    // More efficient cabinet (+8 dB). Round off only close-range peaks,
+    // linking the two ears to retain the spatial cues and leave mix headroom.
+    inline spatial::Stereo cabinet(spatial::Stereo ears) {
+        constexpr float gain = 2.5f, knee = .48f, headroom = .24f;
+        const float peak = gain * std::max(std::abs(ears.left), std::abs(ears.right));
+        float scale = gain;
+        if (peak > knee) {
+            const float excess = peak - knee;
+            scale *= (knee + excess / (1 + excess / headroom)) / peak;
+        }
+        return {ears.left * scale, ears.right * scale};
+    }
+
     // Mono AM bandwidth, compressed tube sound, and supply-dependent gain, crackle and hum.
     class Receiver {
     public:

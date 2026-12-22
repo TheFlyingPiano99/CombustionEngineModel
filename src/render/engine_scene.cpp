@@ -2068,11 +2068,13 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     } else if (!hallAir || hallAirFollows != airflow->getInstanceId()) {
         hallAir.reset();
         hallAir = std::make_unique<CFD_simulation>(hangar::hallAirflowSettings(hall), airflow->getCoupling());
+        hallAir->setAtmosphere(airflow->atmosphere());
         hallAir->start();
         syncedAirflow = 0;
         hallAirFollows = airflow->getInstanceId();
     }
     if (airflow) {
+        hallAir->setAtmosphere(airflow->atmosphere());
         const bool changed = airflow->getInstanceId() != syncedAirflow || obstacleVersion != syncedObstacleVersion;
         // The same physical objects can straddle the fine grid or leave it entirely.
         for (auto* solver : {airflow, hallAir.get()}) {
@@ -3448,13 +3450,14 @@ void EngineScene::advanceAirflow(float dt, CFD_simulation* airflow) {
         animator->update(std::min(dt, 0.1f), [&](const character::Vec3& point) {
             const auto at = girl.outsideAirflowObstacles(modelToWorld(girl, point), field ? 1.5f * field->cell_m : 0.0f);
             return worldToModelDirection(girl, field ? fieldAt(*field, coarse.get(), at).sampleAirVelocity(at) : wind(at));
-        });
+        }, field ? field->density_kg_m3 : 1.225f);
     }
     std::vector<CFD_simulation::BodyForce> forces;
     if (!rig || clothSkirt) {
         if (rig) {
             dressSkirt();
         }
+        if (field) engineer->setAirDensity(field->density_kg_m3);
         engineer->advance(dt, wind);
         forces = engineer->getAirForces();
     }
@@ -3920,22 +3923,23 @@ void EngineScene::advanceHangar(float dt, const EngineSceneState<float>& state, 
     const auto hallField = hallAir ? hallAir->getField() : nullptr;
     const hangar::AirSampler sampler{field && !field->empty() ? field.get() : nullptr,
                                      hallField && !hallField->empty() ? hallField.get() : nullptr};
+    const float density = field ? field->density_kg_m3 : hangar::airDensity_kg_m3;
     for (auto& plate : plates) {
-        plate.step(dt, sampler.hall ? hangar::plateAir(plate, *sampler.hall) : hangar::WallPlate::Air{});
+        plate.step(dt, sampler.hall ? hangar::plateAir(plate, *sampler.hall) : hangar::WallPlate::Air{}, density);
     }
     std::function<hangar::Vec3(hangar::Vec3)> wind;
     if (sampler.stand || sampler.hall) {
         wind = [&sampler](hangar::Vec3 p) { return sampler.velocity(p); };
     }
-    lamp.step(dt, wind);
+    lamp.step(dt, wind, density);
     const auto ground = [model = state.model, diameter = hangarDiameter_m](float x, float y) {
         return hangar::groundHeight_m(model, diameter, x, y);
     };
     for (auto& cable : cables) {
-        cable.rope.step(dt, cableEngineEnd(state, cable.anchor_m), cable.far_m, ground, wind);
+        cable.rope.step(dt, cableEngineEnd(state, cable.anchor_m), cable.far_m, ground, wind, density);
     }
     if (fuelRoutes) {
-        fuelHose.step(dt, cableEngineEnd(state, fuelRoutes->mechanical.path_m.front()), fuelTankOutlet_m, ground, wind);
+        fuelHose.step(dt, cableEngineEnd(state, fuelRoutes->mechanical.path_m.front()), fuelTankOutlet_m, ground, wind, density);
     }
 }
 

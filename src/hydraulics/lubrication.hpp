@@ -503,6 +503,11 @@ public:
     }
 
     // The oil cooler's cold side, e.g. the coolant loop temperature.
+    void setAmbient(T kelvin, T pressure) {
+        p.ambientTemperature_K = kelvin;
+        p.piston.crankcasePressure_kPa = pressure;
+    }
+
     void setCoolerTemperature_K(T kelvin) {
         if (!(std::isfinite(kelvin) && kelvin > T(0))) {
             throw std::invalid_argument("Oil cooler temperature must be positive and finite");

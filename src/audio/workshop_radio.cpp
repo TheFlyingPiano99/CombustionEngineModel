@@ -132,7 +132,7 @@ namespace workshop_radio {
                 std::size_t index = 0;
                 for (float value : block) {
                     ambientGain += .001f * (targetGain - ambientGain);
-                    auto mix = speaker.process(value);
+                    auto mix = cabinet(speaker.process(value));
                     mix += harbor.process(ambientGain);
                     mix += shop.process(ambientGain);
                     mix += engineer.process(voice.sample());

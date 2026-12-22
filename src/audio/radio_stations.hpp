@@ -34,19 +34,31 @@ namespace workshop_radio {
     using Dial = std::shared_ptr<const Directory>;
 
     // Each source remembers its own band and each band its own dial position.
+    struct Tuning {
+        bool useFM[2]{false, true};
+        float frequency[2][2]{{950, 97500}, {950, 97500}}; // [live][FM], kHz
+        bool tuned[2]{}; // live frequency chosen, even if the radio is currently off
+        std::string station[2]; // virtual frequencies can move between scans
+        bool operator==(const Tuning&) const = default;
+    };
+
     class Tuner {
     public:
         void select(bool online, Dial stations);
-        void toggleBand() { useFM[live] = !useFM[live]; }
+        const Tuning& settings() const { return memory; }
+        void restore(const Tuning& saved) {
+            memory = saved;
+            dial.reset();
+        }
+        void toggleBand() { memory.useFM[live] = !memory.useFM[live]; }
         void turn(float drag, float wheel);
-        bool isFM() const { return useFM[live]; }
+        bool isFM() const { return memory.useFM[live]; }
         bool isLive() const { return live; }
-        float frequency() const { return memory[live][isFM()]; }
+        float frequency() const { return memory.frequency[live][isFM()]; }
         const Stations* channels() const { return live && dial ? &dial->stations(isFM()) : nullptr; }
     private:
         bool live = false;
-        bool useFM[2]{false, true};
-        float memory[2][2]{{950, 97500}, {950, 97500}};
+        Tuning memory;
         Dial dial;
     };
 

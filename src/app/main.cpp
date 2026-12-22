@@ -21,6 +21,8 @@
 #include "editor/engine_dialog.hpp"
 #include "ui/gui.hpp"
 #include "app/propeller_controls.hpp"
+#include "app/performance_run.hpp"
+#include "app/audio_preferences.hpp"
 #include "audio/master_volume.hpp"
 #include "workshop/test_stand.hpp"
 #ifdef ENGINE_VULKAN_VIEW
@@ -37,7 +39,6 @@ namespace {
     constexpr double flowAveragingTime_s = 0.25;
     constexpr float displaySmoothingTime_s = 0.3f;         // damping of the pulsating pressure/temperature readouts
     constexpr float overspeedAveragingTime_s = 0.25f;       // of simulated time
-    constexpr float initialVolume = 0.8f;                  // volume lever position
 
     using Engine = CombustionEngine<float>;
 
@@ -225,7 +226,6 @@ namespace {
         }
         // The audio buffer steps through preset sizes; a longer one rides out playback stutter but lags more.
         if (input.audioBufferChange != 0) {
-            constexpr std::array bufferSizes_s{0.02, 0.03, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.5, 0.75, 1.0};
             const auto current = std::lower_bound(bufferSizes_s.begin(), bufferSizes_s.end(),
                                                   audio.getBufferLatency_s() - 1e-9);
             const auto index = std::clamp<std::ptrdiff_t>(current - bufferSizes_s.begin() + input.audioBufferChange,
@@ -360,18 +360,37 @@ int main(int argc, char** argv) {
         propeller_controls::Setup referencePropeller(profile);
         // The airflow runs on its own thread, following the engine's simulated time; a reset engine restarts
         // it from still air.
+        const auto preferencesPath = executableDirectory / "audio-settings.cfg";
+        auto preferences = AudioPreferences::load(preferencesPath);
+        auto lastPreferences = preferences;
+        bool savePending = false;
+        auto saveAfter = std::chrono::steady_clock::now();
         AudioRateGovernor audioRate;
+        audioRate.setCeiling(preferences.ceiling);
         double samplePeriod_s = 1 / audioSampleRates_Hz[audioRate.getLevel()];
         engine_editor::Panel editor(profile.design);
         auto engine = createEngine(profile, editor, samplePeriod_s);
         auto airflow = createAirflow(profile, engine);
+        Atmosphere air;
+        performance::Archive profiles(executableDirectory / "profiles");
+        performance::Run capture;
+        engine.setAtmosphere(air);
+        airflow->setAtmosphere(air);
         GUI gui;
-        MasterVolume::setGain(initialVolume * initialVolume);
+        MasterVolume::setGain(preferences.muted ? 0.f : preferences.master * preferences.master);
         ExhaustAudioPump audio;
+        audio.setBufferLatency(preferences.buffer);
+        audio.setTipVortexSoundEnabled(preferences.tipVortex);
+        audio.setPropwashSoundEnabled(preferences.propwash);
         std::string status = audio.isPlaybackAvailable() ? "" : "No audio output device available, running silently";
 #ifdef ENGINE_VULKAN_VIEW
         workshop_radio::Player radio(executableDirectory / "music");
         auto engineView = std::make_unique<VulkanEngineView>(avatarOptions.avatar, avatarOptions.clothSkirt);
+        engineView->restoreRadio(preferences.powered, preferences.radioVolume, preferences.tuning);
+        WorkshopPower workshopPower = engineView->workshopPower();
+        bool radioOn = preferences.powered;
+        engine.setWorkshopRadio(radioOn);
+        engine.setWorkshopPower(workshopPower);
         {
             auto preview = engine.getEngineSceneState(profile.exhaustPipes, profile.tailpipes, false);
             preview.model = profile.model;
@@ -405,18 +424,16 @@ int main(int argc, char** argv) {
         bool failed = false;
 #ifdef ENGINE_VULKAN_VIEW
         bool resumeAfterMenu = false;
-        WorkshopPower workshopPower;
-        bool radioOn = false;
 #endif
         int starterSwitch = 0;
         bool overspeed = false;
         float overspeedRPM = 0;                       // crank speed averaged over the firing pulses
         double overspeedSampleTime_s = 0;
-        float volume = initialVolume;
-        float ambience = 1.f;
-        bool liveRadio = false;
-        workshop_radio::Location radioLocation;
-        bool muted = false;
+        auto& volume = preferences.master;
+        auto& ambience = preferences.ambience;
+        auto& liveRadio = preferences.live;
+        auto& radioLocation = preferences.location;
+        auto& muted = preferences.muted;
         double flowStartTime_s = 0;
         double flowStartMass_kg = 0;
         double flowStartFuel_kg = 0;
@@ -448,8 +465,18 @@ int main(int argc, char** argv) {
                 input.togglePause = std::exchange(resumeAfterMenu, false);
             }
 #else
-            const auto input = gui.readInput(engine.getMagnetoCount(), engine.getCoolantState().has_value());
+            auto input = gui.readInput(engine.getMagnetoCount(), engine.getCoolantState().has_value());
 #endif
+
+            if (capture.active()) {
+                const bool cancel = input.cancelProfile;
+                input = {};
+                input.cancelProfile = cancel;
+            }
+            if (input.atmosphere) air = *input.atmosphere;
+            if (input.profileStep) profiles.cycle(input.profileStep);
+            if (input.deleteProfile) profiles.eraseSelected();
+            if (input.startProfile && paused && !failed) input.togglePause = true;
 
             const auto chooseFile = [&](bool save) {
 #ifdef ENGINE_VULKAN_VIEW
@@ -533,7 +560,9 @@ int main(int argc, char** argv) {
                     auto message = replace ? candidate.name + " on the test stand"
                         : std::string(input.reset ? "Engine reset" : "Engine rebuilt to the new design");
                     auto nextEngine = createEngine(candidate, nextEditor, samplePeriod_s, &message);
+                    nextEngine.setAtmosphere(air);
                     auto nextAirflow = createAirflow(candidate, nextEngine);
+                    nextAirflow->setAtmosphere(air);
                     audio.stop();
                     stopEngine(engine);
                     airflow->stop();
@@ -602,6 +631,7 @@ int main(int argc, char** argv) {
                     }
                     airflow->stop();
                     airflow = createAirflow(profile, engine);
+                    airflow->setAtmosphere(air);
                     airflow->start();
                     status = deletion ? "Component deleted from the simulation"
                         : input.toolboxEdit ? "Toolbox component or connection added"
@@ -617,7 +647,7 @@ int main(int argc, char** argv) {
             }
 #ifdef ENGINE_VULKAN_VIEW
             if (layoutEdit || input.toolboxEdit || deletion || rebuild || input.reset || input.engineChange != 0) {
-                engineView->setSelection(editor.relocate(*engine.getEngineLayout()));
+                engineView->restoreSelection(editor.relocate(*engine.getEngineLayout()));
             }
             if (input.avatarChange != 0) {
                 const auto avatars = findAvatars(executableDirectory, avatarOptions.avatar);
@@ -732,6 +762,24 @@ int main(int argc, char** argv) {
                 status = audioError;
             }
 
+            if (input.startProfile && !failed && !paused) {
+                gui.cancelInteraction();
+                capture.begin(engine, air, profile.name, profile.ranges, profile.intake);
+            }
+            if (capture.active()) {
+                if (failed || input.cancelProfile) {
+                    capture.restore(engine, air);
+                    if (!failed) status = "Performance capture cancelled";
+                } else if (capture.advance(engine, air, profiles)) {
+                    gui.showProfiles();
+                }
+            }
+            engine.setAtmosphere(air);
+            airflow->setAtmosphere(air);
+            data.air = air;
+            data.capture = capture.progress();
+            data.profiles = &profiles;
+
             // Readings: consistent snapshots of the pipes, flows averaged over whole intake pulses
             data.engineName = profile.name;
             data.propellerDesign = profile.propeller;
@@ -843,6 +891,8 @@ int main(int argc, char** argv) {
                 engine.setWorkshopRadio(radioOn);
                 engine.setWorkshopPower(workshopPower);
             }
+            preferences.powered = radioOn;
+            preferences.radioVolume = workshopPower.volume;
             data.workshopPower = workshopPower;
             float radioSupply = 0;
 #endif
@@ -896,6 +946,7 @@ int main(int argc, char** argv) {
             const auto listener = engineView->audioListener();
             audio.setListener(listener);
             engineView->setRadioReception(radioSupply, radio.message(), liveRadio, radio.directory());
+            preferences.tuning = engineView->radioTuning();
             radio.update(radioOn, !engineView->inMainMenu(), engineView->getRadioFrequency_kHz(), radioSupply,
                          workshopPower.volume, listener, ambience * ambience, engineView->speechCue(),
                          liveRadio, engineView->isRadioFM(), radioLocation);
@@ -905,8 +956,7 @@ int main(int argc, char** argv) {
             auto viewScene = engine.getEngineSceneState(profile.exhaustPipes, profile.tailpipes, true);
             viewScene.model = profile.model;
             if (input.schematicSelection && !input.engineChange && !input.reset) {
-                const auto part = *input.schematicSelection;
-                engineView->setSelection(engine_editor::exists(*viewScene.layout, part) ? std::optional{part} : std::nullopt);
+                engineView->selectPart(*viewScene.layout, *input.schematicSelection);
             }
             editor.follow(*viewScene.layout, engineView->getSelection());
             data.editor = editor.read(engine, &viewScene);
@@ -921,8 +971,27 @@ int main(int argc, char** argv) {
             gui.update(data, frameTime_s);
             gui.draw(data);
 #endif
+            // Save user choices, not the adaptive playback rate or transient stream state.
+            preferences.ceiling = audioRate.getCeiling();
+            preferences.buffer = audio.getBufferLatency_s();
+            preferences.tipVortex = audio.isTipVortexSoundEnabled();
+            preferences.propwash = audio.isPropwashSoundEnabled();
+            if (preferences != lastPreferences) {
+                lastPreferences = preferences;
+                savePending = true;
+                saveAfter = now + std::chrono::milliseconds(500);
+            }
+            if (savePending && now >= saveAfter) {
+                savePending = !preferences.save(preferencesPath);
+                if (savePending) {
+                    status = "Unable to save audio settings";
+                    saveAfter = now + std::chrono::seconds(30);
+                }
+            }
         }
 
+        if (savePending && !preferences.save(preferencesPath))
+            std::fprintf(stderr, "Unable to save audio settings\n");
         audio.stop();
         airflow->stop();
         if (const auto error = stopEngine(engine); !error.empty() && !failed) {

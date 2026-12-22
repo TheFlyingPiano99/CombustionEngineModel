@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include "common/performance.hpp"
 #include "audio/radio_stations.hpp"
 #include <chrono>
 #include <cstddef>
@@ -108,6 +109,9 @@ struct AudioReading {
 
 // Engine readings shown on the dashboard in one frame.
 struct EngineDashboardData {
+    Atmosphere air;
+    performance::Progress capture;
+    const performance::Archive* profiles = nullptr;
     WorkshopPower workshopPower;
     std::string engineName = "V8 AIRCRAFT ENGINE";
     std::string avatarName;                       // engineer avatar on the 3D test stand, shown in the avatar dialog
@@ -160,6 +164,9 @@ struct EngineDashboardData {
 
 // Operator commands read from the keyboard and mouse in one frame.
 struct EngineControlInput {
+    std::optional<Atmosphere> atmosphere;
+    bool startProfile = false, cancelProfile = false, deleteProfile = false;
+    int profileStep = 0;
     float throttleChange = 0;                     // change of the throttle position (0..1) this frame
     float mixtureChange = 0;                      // change of the mixture setting (0..1) this frame
     float volumeChange = 0;                       // change of the volume lever (0..1) this frame
@@ -264,8 +271,9 @@ public:
     void update(const EngineDashboardData& data, float seconds);
     void draw(const EngineDashboardData& data, bool desk = true, bool active = true);
     void cancelInteraction();
+    void showProfiles() { consolePage = ConsolePage::profiles; pressureAxis = false; slice = 0; confirmDeletion = false; }
 #ifdef ENGINE_VULKAN_VIEW
-    enum class WorkshopMenu { camera, smoke, avatar, obstacle, audio };
+    enum class WorkshopMenu { camera, smoke, avatar, obstacle, audio, atmosphere };
     void toggleWorkshopMenu(WorkshopMenu menu);
     bool workshopMenuOpen(WorkshopMenu menu) const;
     bool readWorkshopMenus(EngineControlInput& input);
@@ -296,8 +304,8 @@ private:
     };
 
     // The floating configuration dialogs of the 3D view.
-    enum class Dialog { camera, smoke, avatar, obstacle, audio, editor };
-    static constexpr std::size_t dialogCount = 6;
+    enum class Dialog { camera, smoke, avatar, obstacle, audio, atmosphere, editor };
+    static constexpr std::size_t dialogCount = 7;
     struct DialogState {
         bool open = false;
         bool placed = false;
@@ -308,7 +316,12 @@ private:
     bool readDialogInput(EngineControlInput& input, bool desk, bool workshop = false);
     void drawDialogs(const EngineDashboardData& data, bool desk, bool workshop = false);
     void drawConsolePage(const EngineDashboardData& data);
-    enum class ConsolePage { instruments, electric, plots };
+    void drawProfiles(const EngineDashboardData& data);
+    enum class ConsolePage { instruments, electric, plots, profiles };
+    bool confirmDeletion = false, pressureAxis = false;
+    bool capturing = false;
+    int slice = 0;
+    const performance::Archive* shownProfiles = nullptr;
     ConsolePage consolePage = ConsolePage::instruments;
     std::size_t breakerFirstRow = 0;
     bool dialogAvailable(std::size_t dialog) const;
@@ -344,6 +357,7 @@ private:
 
     std::deque<HistoryPoint> history;
     int draggedLever = -1;
+    Atmosphere shownAir;
     AudioReading shownAudio;
     std::array<DialogState, dialogCount> dialogs{};
     std::vector<Dialog> dialogOrder;              // open dialogs, the topmost last

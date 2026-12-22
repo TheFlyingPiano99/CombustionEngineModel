@@ -2,7 +2,9 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <string>
 #include <string_view>
+#include <utility>
 
 namespace workshop {
     // A serial rather than a queue: a slow audio device must never replay old syllables.
@@ -14,20 +16,26 @@ namespace workshop {
 
     class Dialogue {
     public:
-        enum class Event { welcome, gust, gale, sustained, easing };
-        struct Line { std::string_view first, second; };
+        enum class Event { welcome, gust, gale, sustained, easing, thinAir, freezing, heat, inspection };
+        // Own the words: a custom layout can be edited or replaced while a line is playing.
+        struct Line { std::string first, second; };
+        struct VisibleLine { std::string_view first, second; };
 
-        void trigger(Event event) {
-            static constexpr std::array<Line, 3> gusts{{
+        void trigger(Event event, Line comment = {}) {
+            static const std::array<Line, 3> gusts{{
                 {"Whoa! That gust caught my notebook!", "Give me a second to grab the pages."},
                 {"There goes my pencil!", "Did you see where it landed?"},
                 {"I can feel that slipstream from here.", "Look at the smoke curling past me!"}
             }};
-            static constexpr std::array<Line, 2> gales{{
+            static const std::array<Line, 2> gales{{
                 {"Hey! A little less throttle, please!", "I can barely keep my footing!"},
                 {"My goggles are trying to take off!", "Can you ease her back a notch?"}
             }};
             switch (event) {
+            case Event::inspection: line = std::move(comment); break;
+            case Event::thinAir: line = {"I'm getting light-headed!", "Could we bring the pressure back up?"}; break;
+            case Event::freezing: line = {"My fingers are freezing!", "I can barely hold this wrench."}; break;
+            case Event::heat: line = {"It's boiling in here!", "Can we cool the hangar down?"}; break;
             case Event::welcome:
                 line = {"Welcome to the workshop!", "Pull up a stool. Which engine shall we try?"};
                 break;
@@ -80,8 +88,22 @@ namespace workshop {
             cooldown = 9.f;
         }
 
+        void atmosphere(float kPa, float celsius) {
+            if (kPa > 75) thin = false;
+            if (celsius > 3) cold = false;
+            if (celsius < 32) hot = false;
+            if (active()) return;
+            if (kPa < 70 && !thin) { thin = true; trigger(Event::thinAir); }
+            else if (celsius < 0 && !cold) { cold = true; trigger(Event::freezing); }
+            else if (celsius > 35 && !hot) { hot = true; trigger(Event::heat); }
+        }
+
+        void endInspection() {
+            if (current == Event::inspection) dismiss();
+        }
+
         void resetWind() {
-            if (current != Event::welcome) dismiss();
+            if (current != Event::welcome && current != Event::inspection) dismiss();
             duration = quiet = strong = cooldown = 0;
             reacted = severe = sustained = false;
         }
@@ -115,8 +137,9 @@ namespace workshop {
         bool active() const { return !line.first.empty(); }
         bool complete() const { return visible == length(); }
         Event event() const { return current; }
-        Line shown() const {
-            return {line.first.substr(0, visible), line.second.substr(0, visible > line.first.size() ? visible - line.first.size() : 0)};
+        VisibleLine shown() const {
+            return {std::string_view(line.first).substr(0, visible),
+                    std::string_view(line.second).substr(0, visible > line.first.size() ? visible - line.first.size() : 0)};
         }
         float elapsed() const { return age; }
         SpeechCue speech() const { return cue; }
@@ -124,6 +147,7 @@ namespace workshop {
     private:
         std::size_t length() const { return line.first.size() + line.second.size(); }
         Line line{};
+        bool thin = false, cold = false, hot = false;
         Event current = Event::welcome;
         SpeechCue cue;
         std::size_t visible = 0, gustIndex = 0, galeIndex = 0;

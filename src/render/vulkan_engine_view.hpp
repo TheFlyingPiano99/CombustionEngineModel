@@ -29,6 +29,8 @@ public:
     const WorkshopPower& workshopPower() const;
     spatial::Listener audioListener() const;
     workshop::SpeechCue speechCue() const;
+    void restoreRadio(bool on, float volume, const workshop_radio::Tuning& tuning);
+    const workshop_radio::Tuning& radioTuning() const;
     bool isRadioOn() const;
     float getRadioFrequency_kHz() const;
     bool isRadioFM() const;
@@ -46,10 +48,10 @@ public:
     view_settings::Settings getSettings() const;
     void setSettings(const view_settings::Settings& settings);
     view_settings::Ranges getRanges() const;
-    // In editor mode (Settings::editor) a click on the engine selects one of its layout parts; leaving it clears
-    // the selection.
+    // Desk clicks and X-ray picks share one inspector. Rebuilding the layout restores it silently.
     std::optional<engine_editor::PartRef> getSelection() const;
-    void setSelection(std::optional<engine_editor::PartRef> part);
+    void selectPart(const EngineLayout<float>& layout, engine_editor::PartRef part);
+    void restoreSelection(std::optional<engine_editor::PartRef> part);
 
 private:
     struct Impl;

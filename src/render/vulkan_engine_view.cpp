@@ -2,11 +2,13 @@
 #include "render/vulkan_engine_view.hpp"
 #include "render/engine_scene.hpp"
 #include "render/camera_motion.hpp"
+#include "render/shutter_sampling.hpp"
 #include "layout/propeller_geometry.hpp"
 #include <span>
 #include "ui/gui.hpp"
 #include "editor/engine_dialog.hpp"
 #include "workshop/workshop_layout.hpp"
+#include "workshop/component_comments.hpp"
 #include "audio/workshop_radio.hpp"
 #include "ui/workshop_ui.hpp"
 #include "ui/dialogue_ui.hpp"
@@ -38,11 +40,6 @@ namespace {
     };
 
     constexpr auto forever = std::numeric_limits<uint64_t>::max();
-    // Motion blur: the fast movers - the propeller and, in X-ray mode, the engine's insides - are drawn at up to
-    // this many moments of every displayed frame, fewer when their vertices would exceed the budget per frame.
-    constexpr uint32_t propellerSubframes = 256;
-    constexpr uint32_t minimumSubframes = 48;
-    constexpr double subframeVertexBudget = 24e6;
     constexpr auto sceneFormat = vk::Format::eR16G16B16A16Sfloat;
 
     void check(vk::Result result, const char* operation) {
@@ -92,6 +89,9 @@ namespace {
         float jitter;
         uint32_t seed;
         uint32_t hasGlass;
+        uint32_t internalCount;
+        float internalHalfWidth;
+        uint32_t rotorInFront;
     };
     static_assert(sizeof(BlurPush) <= 128, "Vulkan guarantees 128 bytes of push constants");
 
@@ -151,7 +151,7 @@ namespace {
         vk::Extent2D extent;
         vk::UniqueSwapchainKHR swapchain;
         std::vector<vk::UniqueImageView> colors;
-        GpuTexture sceneColor, sceneDepth, propellerSum, propellerDepth;
+        GpuTexture sceneColor, sceneDepth, propellerSum, internalSum, propellerDepth;
         GpuTexture glassColor, glassDepth;
         vk::UniqueRenderPass sceneRenderPass, propellerRenderPass, presentRenderPass;
         vk::UniquePipeline pipeline;
@@ -159,7 +159,7 @@ namespace {
         vk::UniquePipeline glassPipeline, glassDepthPipeline;
         vk::UniquePipeline propellerDepthPipeline, propellerPipeline;
         vk::UniquePipeline blurPipeline, hubDepthPipeline, presentDustPipeline, panelPipeline, chromePipeline;
-        vk::UniqueFramebuffer sceneFramebuffer, glassFramebuffer, propellerFramebuffer;
+        vk::UniqueFramebuffer sceneFramebuffer, glassFramebuffer, propellerFramebuffer, internalFramebuffer;
         std::vector<vk::UniqueFramebuffer> framebuffers;        // per swapchain image
         // A present wait can outlive the submission fence. Reuse its semaphore only after reacquiring that image.
         std::vector<vk::UniqueSemaphore> rendered;
@@ -271,6 +271,9 @@ struct VulkanEngineView::Impl {
     bool panelCapture = false;
     bool cameraReady = false;
     workshop::CameraMotion cameraMotion;
+    bool profiling = false;
+    float orbitAngle = 0;
+    Rectangle stopCapture() const { return {chromeWidth / 2 + 196, chromeHeight - 82, 100, 34}; }
     Vector2 lastWindowMouse{}, windowMouse{};
     Vector3 rayEye{}, rayForward{}, rayRight{}, rayUp{};
     float rayAspect = 1;
@@ -484,8 +487,8 @@ struct VulkanEngineView::Impl {
 
     enum class Toolbar { engine, console, desk, radio, visibility };
     static constexpr std::array workshopMenus{GUI::WorkshopMenu::camera, GUI::WorkshopMenu::smoke,
-                                              GUI::WorkshopMenu::avatar, GUI::WorkshopMenu::obstacle, GUI::WorkshopMenu::audio};
-    static constexpr std::array workshopCaptions{"CAMERA", "SMOKE", "AVATAR", "OBSTACLE", "AUDIO"};
+                                              GUI::WorkshopMenu::avatar, GUI::WorkshopMenu::obstacle, GUI::WorkshopMenu::audio, GUI::WorkshopMenu::atmosphere};
+    static constexpr std::array workshopCaptions{"CAMERA", "SMOKE", "AVATAR", "OBSTACLE", "AUDIO", "ATMOSPHERE"};
 
     std::array<Rectangle, 5> navigation() const {
         const float x = chromeWidth - 487;
@@ -494,7 +497,7 @@ struct VulkanEngineView::Impl {
     }
 
     std::array<Rectangle, workshopMenus.size()> workshopMenuButtons() const {
-        return {{{18, 18, 87, 34}, {113, 18, 76, 34}, {197, 18, 82, 34}, {287, 18, 104, 34}, {399, 18, 76, 34}}};
+        return {{{18, 18, 87, 34}, {113, 18, 76, 34}, {197, 18, 82, 34}, {287, 18, 104, 34}, {399, 18, 76, 34}, {483, 18, 120, 34}}};
     }
 
     Vector2 chromeMouse() const {
@@ -603,6 +606,20 @@ struct VulkanEngineView::Impl {
         }
     }
 
+    void selectPart(const EngineLayout<float>& layout, engine_editor::PartRef part) {
+        const auto selected = engine_editor::exists(layout, part) ? std::optional{part} : std::nullopt;
+        const bool same = selected == scene.getSelection();
+        scene.setSelection(selected);
+        if (!selected || !scene.getXRay() || !overlaysVisible || !scene.getEngineerEnabled() || profiling) {
+            dialogue.endInspection();
+            return;
+        }
+        // A double-click on a drawing card also starts renaming it. Don't restart the voice.
+        using Event = workshop::Dialogue::Event;
+        if (same && dialogue.active() && dialogue.event() == Event::inspection) return;
+        dialogue.trigger(Event::inspection, workshop::componentComment(layout, part));
+    }
+
     void selectScene(GUI& gui) {
         if (!cameraReady || !havePreviousState) return;
         const auto ray = pointerRay(windowMouse);
@@ -624,8 +641,8 @@ struct VulkanEngineView::Impl {
             (!part || stationDistance < part->distance_m * test_stand::unitsPerMeter)) {
             setAnchor(stationAnchor);
             gui.cancelInteraction();
-        } else if (scene.getXRay()) {
-            scene.setSelection(part ? std::optional{part->part} : std::nullopt);
+        } else if (scene.getXRay() && previousState.layout) {
+            selectPart(*previousState.layout, part ? part->part : engine_editor::PartRef{});
         }
     }
 
@@ -669,7 +686,7 @@ struct VulkanEngineView::Impl {
             tuningRadio = adjustingVolume = false;
             return {};
         }
-        chromeHeight = std::max(float(workshop_ui::height), 980.0f * windowHeight / windowWidth);
+        chromeHeight = std::max(float(workshop_ui::height), 1110.0f * windowHeight / windowWidth);
         chromeWidth = chromeHeight * float(windowWidth) / windowHeight;
         double x, y;
         glfwGetCursorPos(window.get(), &x, &y);
@@ -680,6 +697,14 @@ struct VulkanEngineView::Impl {
         const bool leftHeld = uiInput.buttons[GLFW_MOUSE_BUTTON_LEFT];
         const bool rightHeld = uiInput.buttons[GLFW_MOUSE_BUTTON_RIGHT];
         const bool escape = uiInput.pressed[GLFW_KEY_ESCAPE];
+        if (profiling) {
+            EngineControlInput input;
+            const bool over = CheckCollisionPointRec(mouse, stopCapture());
+            if (over) uiInput.cursor = MOUSE_CURSOR_POINTING_HAND;
+            input.cancelProfile = escape || (over && leftClick);
+            applyCursor();
+            return input;
+        }
         if (!leftHeld) chromeCapture = false;
         if (!leftHeld && !rightHeld) panelCapture = false;
         if (mainMenu) {
@@ -1011,6 +1036,23 @@ struct VulkanEngineView::Impl {
             button(buttons[1], "EXIT", false, 16);
             centered(enteredWorkshop ? "PAUSED  /  ENTER TO RESUME" : "ENTER TO START",
                      cx, chromeHeight - 76, 13, mutedIvory);
+        } else if (profiling) {
+            const auto& run = data.capture;
+            const auto& point = run.setting;
+            const float x = chromeWidth / 2 - 300, y = chromeHeight - 100;
+            rectangle({x-16, y-10, 632, 88}, {29, 36, 38, 235});
+            border({x-16, y-10, 632, 88}, 2, copper);
+            char label[144];
+            std::snprintf(label, sizeof(label), "PERFORMANCE TEST   %d / %d    %s", run.done+1, run.total, run.phase);
+            text(label, {x, y}, 18, ivory);
+            char pitch[32] = "FIXED PITCH";
+            if (point.governor) std::snprintf(pitch, sizeof(pitch), "GOV %.0f", point.governor);
+            std::snprintf(label, sizeof(label), "%.0f%% THR   %s   %.1f KPA   BOOST %s",
+                point.throttle*100, pitch, point.pressure, point.boost == 2 ? "HIGH" : point.boost ? "LOW" : "OFF");
+            text(label, {x, y+25}, 14, mutedIvory);
+            rectangle({x, y+51, 470, 10}, {12, 16, 16, 255});
+            rectangle({x, y+51, 470.f*run.done/run.total, 10}, copper);
+            button(stopCapture(), "CANCEL", false, 14);
         } else {
             const auto nav = navigation();
             if (overlaysVisible) {
@@ -1197,7 +1239,7 @@ struct VulkanEngineView::Impl {
             return vk::DescriptorSetLayoutBinding(binding, vk::DescriptorType::eCombinedImageSampler, 1,
                                                   vk::ShaderStageFlagBits::eFragment);
         };
-        const std::array blurBindings{sampled(0), sampled(1), sampled(2), sampled(3)};
+        const std::array blurBindings{sampled(0), sampled(1), sampled(2), sampled(3), sampled(4)};
         blurSetLayout = device->createDescriptorSetLayoutUnique({{}, uint32_t(blurBindings.size()), blurBindings.data()});
         const vk::PushConstantRange push(vk::ShaderStageFlagBits::eFragment, 0, sizeof(BlurPush));
         blurPipelineLayout = device->createPipelineLayoutUnique({{}, 1, &*blurSetLayout, 1, &push});
@@ -1222,14 +1264,14 @@ struct VulkanEngineView::Impl {
             {{}, vk::Filter::eNearest, vk::Filter::eNearest, vk::SamplerMipmapMode::eNearest,
              vk::SamplerAddressMode::eClampToEdge, vk::SamplerAddressMode::eClampToEdge,
              vk::SamplerAddressMode::eClampToEdge, 0, VK_FALSE, 1, VK_FALSE, vk::CompareOp::eAlways, 0, 0});
-        const std::array poolSizes{vk::DescriptorPoolSize(vk::DescriptorType::eCombinedImageSampler, 7),
+        const std::array poolSizes{vk::DescriptorPoolSize(vk::DescriptorType::eCombinedImageSampler, 8),
                                    vk::DescriptorPoolSize(vk::DescriptorType::eStorageBuffer, 1)};
         blurPool = device->createDescriptorPoolUnique({{}, 2, uint32_t(poolSizes.size()), poolSizes.data()});
         const std::array setLayouts{*blurSetLayout, *propellerSetLayout};
         const auto sets = device->allocateDescriptorSets({*blurPool, uint32_t(setLayouts.size()), setLayouts.data()});
         blurSet = sets[0];
         propellerSet = sets[1];
-        ensureMomentCapacity(propellerSubframes * 64 * sizeof(PropellerMoment));
+        ensureMomentCapacity((shutter::maxRotorSamples + shutter::internalSamples * 64) * sizeof(PropellerMoment));
     }
 
     // The moments' storage grows with the moving parts (every part's transform at every sub-frame).
@@ -1537,6 +1579,8 @@ struct VulkanEngineView::Impl {
                                  vk::ImageAspectFlagBits::eDepth);
         next->propellerSum = image(propellerSumFormat, Usage::eColorAttachment | Usage::eSampled,
                                    vk::ImageAspectFlagBits::eColor);
+        next->internalSum = image(propellerSumFormat, Usage::eColorAttachment | Usage::eSampled,
+                                  vk::ImageAspectFlagBits::eColor);
         next->propellerDepth = image(depthFormat, Usage::eDepthStencilAttachment, vk::ImageAspectFlagBits::eDepth);
 
         using Stage = vk::PipelineStageFlagBits;
@@ -1560,9 +1604,9 @@ struct VulkanEngineView::Impl {
                     vk::AttachmentLoadOp::eDontCare, vk::AttachmentStoreOp::eDontCare, Layout::eUndefined,
                     keepDepth ? Layout::eDepthStencilReadOnlyOptimal : Layout::eDepthStencilAttachmentOptimal)};
             const std::array dependencies{
-                // The last frame's reads of these images finish before they are cleared.
+                // Finish earlier reads and any writes to the depth buffer shared by the two exposures.
                 vk::SubpassDependency(VK_SUBPASS_EXTERNAL, 0, attachmentStages | Stage::eFragmentShader,
-                                      attachmentStages, {}, attachmentWrites),
+                                      attachmentStages, Access::eDepthStencilAttachmentWrite, attachmentWrites),
                 vk::SubpassDependency(0, VK_SUBPASS_EXTERNAL, attachmentStages,
                                       Stage::eFragmentShader,
                                       Access::eColorAttachmentWrite | Access::eDepthStencilAttachmentWrite,
@@ -1631,6 +1675,7 @@ struct VulkanEngineView::Impl {
         next->sceneFramebuffer = framebuffer(*next->sceneRenderPass, next->sceneColor, next->sceneDepth);
         next->glassFramebuffer = framebuffer(*next->sceneRenderPass, next->glassColor, next->glassDepth);
         next->propellerFramebuffer = framebuffer(*next->propellerRenderPass, next->propellerSum, next->propellerDepth);
+        next->internalFramebuffer = framebuffer(*next->propellerRenderPass, next->internalSum, next->propellerDepth);
         for (const auto image : device->getSwapchainImagesKHR(*next->swapchain)) {
             next->colors.push_back(imageView(image, color.format, vk::ImageAspectFlagBits::eColor));
             const std::array views{*next->colors.back(), *next->sceneDepth.view};
@@ -1649,6 +1694,7 @@ struct VulkanEngineView::Impl {
                                           VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, target, {aspect, 0, 1, 0, 1});
         };
         const std::array transitions{
+            readable(*next->internalSum.image, vk::ImageAspectFlagBits::eColor, Layout::eShaderReadOnlyOptimal),
             readable(*next->propellerSum.image, vk::ImageAspectFlagBits::eColor, Layout::eShaderReadOnlyOptimal),
             readable(*next->glassColor.image, vk::ImageAspectFlagBits::eColor, Layout::eShaderReadOnlyOptimal),
             readable(*next->glassDepth.image, vk::ImageAspectFlagBits::eDepth, Layout::eDepthStencilReadOnlyOptimal)};
@@ -1661,12 +1707,14 @@ struct VulkanEngineView::Impl {
             vk::DescriptorImageInfo(*blurSampler, *next->propellerSum.view, Layout::eShaderReadOnlyOptimal),
             vk::DescriptorImageInfo(*blurSampler, *next->glassColor.view, Layout::eShaderReadOnlyOptimal),
             vk::DescriptorImageInfo(*blurSampler, *next->sceneDepth.view, Layout::eDepthStencilReadOnlyOptimal),
-            vk::DescriptorImageInfo(*blurSampler, *next->glassDepth.view, Layout::eDepthStencilReadOnlyOptimal)};
+            vk::DescriptorImageInfo(*blurSampler, *next->glassDepth.view, Layout::eDepthStencilReadOnlyOptimal),
+            vk::DescriptorImageInfo(*blurSampler, *next->internalSum.view, Layout::eShaderReadOnlyOptimal)};
         const std::array writes{
             vk::WriteDescriptorSet(blurSet, 0, 0, 1, vk::DescriptorType::eCombinedImageSampler, &images[0]),
             vk::WriteDescriptorSet(blurSet, 1, 0, 1, vk::DescriptorType::eCombinedImageSampler, &images[1]),
             vk::WriteDescriptorSet(blurSet, 2, 0, 1, vk::DescriptorType::eCombinedImageSampler, &images[2]),
             vk::WriteDescriptorSet(blurSet, 3, 0, 1, vk::DescriptorType::eCombinedImageSampler, &images[3]),
+            vk::WriteDescriptorSet(blurSet, 4, 0, 1, vk::DescriptorType::eCombinedImageSampler, &images[5]),
             vk::WriteDescriptorSet(propellerSet, 1, 0, 1, vk::DescriptorType::eCombinedImageSampler, &images[3]),
             vk::WriteDescriptorSet(propellerSet, 2, 0, 1, vk::DescriptorType::eCombinedImageSampler, &images[2]),
             vk::WriteDescriptorSet(propellerSet, 3, 0, 1, vk::DescriptorType::eCombinedImageSampler, &images[4])};
@@ -1864,6 +1912,15 @@ struct VulkanEngineView::Impl {
             }
             eye = Vector3Lerp(target, eye, std::max(reach, 0.05f));
         }
+        if (profiling) {
+            const auto& hall = scene.getLighting();
+            target = Vector3Scale(Vector3Add(hall.hallMin, hall.hallMax), .5f);
+            const auto size = Vector3Subtract(hall.hallMax, hall.hallMin);
+            const float radius = 1.15f * std::hypot(size.x, size.y);
+            orbitAngle += std::clamp(uiInput.seconds, 0.f, .1f) * .095f;
+            eye = Vector3Add(target, {radius * std::cos(orbitAngle), radius * std::sin(orbitAngle), .48f * radius});
+            distance = radius * 1.2f;
+        }
         const auto pose = cameraMotion.advance({eye, target}, uiInput.seconds);
         eye = pose.eye;
         target = pose.focus;
@@ -1921,6 +1978,12 @@ struct VulkanEngineView::Impl {
     }
 
     void draw(const EngineSceneState<float>& state, GUI& gui, const EngineDashboardData& data, CFD_simulation* airflow) {
+        if (profiling != data.capture.active()) {
+            profiling = data.capture.active();
+            cameraMotion.redirect();
+            panelCapture = chromeCapture = dragging = false;
+            dialogue.dismiss();
+        }
         if (!pendingAvatar.empty()) {
             loadPendingAvatar();
         }
@@ -1946,19 +2009,17 @@ struct VulkanEngineView::Impl {
         // posed vertices in the opaque draw and upload only the remaining parts for shutter sampling.
         constexpr float radius = .75f;
         const float width_rad = bladeSection(state.bladeType, radius).chordFraction * state.propellerChordScale / radius;
-        const auto solidRotor = camera.resolvesBlade(state.propellerSpeed_rad_s, width_rad)
-                               ? uint32_t(scene.getRotorVertexCount()) : 0u;
+        const auto rotorSize = uint32_t(scene.getRotorVertexCount());
+        const auto solidRotor = camera.resolvesBlade(state.propellerSpeed_rad_s, width_rad) ? rotorSize : 0u;
         const auto moving = std::span(scene.getPropellerVertices()).subspan(solidRotor);
+        const auto rotorVertices = rotorSize - solidRotor;
+        const auto internalVertices = uint32_t(moving.size()) - rotorVertices;
+        const auto budget = shutter::samples(rotorVertices, internalVertices);
         const auto partCount = uint32_t(std::max<std::size_t>(scene.getMovingPartCount(), 1));
         const auto glassStart = uint32_t(scene.getGlassVertexStart());
         const auto glassCount = total - glassStart;
-        // Sub-frame 0 is now; the others look back over the camera's shutter span, at a jittered phase so the
-        // moving parts never strobe into place. With neither motion blur nor a rolling shutter they are drawn
-        // with the static scene. Each sub-frame draws every moving vertex twice (depth, then colour): many
-        // moving parts get fewer sub-frames.
-        const uint32_t subframes = std::clamp(
-            uint32_t(subframeVertexBudget / (2.0 * double(std::max<std::size_t>(moving.size(), 1)))), minimumSubframes,
-            propellerSubframes);
+        // Both layers span the same exposure. Only the internals use a coarser sample grid.
+        const auto subframes = budget.exposureGrid;
         // The shutter in seconds: each row's tent window has a half-width h (stretched by 0.8 to 1.6 per pixel,
         // about the exposure on average); the rows' windows lie the readout apart from the top row (furthest
         // back) to the bottom; each pixel shifts its window at random by up to half the jitter.
@@ -1969,10 +2030,11 @@ struct VulkanEngineView::Impl {
         window_s = std::max(window_s, 1.5f * readout_s / (float(subframes - 1) - 1.5f * (3.2f + softness)));
         const float jitter_s = softness * window_s;
         const float span_s = readout_s + 3.2f * window_s + jitter_s;
-        uint32_t subframeCount = 0;
+        shutter::Samples samples{};
         float subframePhase = 0;
         const double interval = havePreviousState ? state.time_s - previousState.time_s : 0.0;
-        if (!mainMenu && overlaysVisible) {
+        if (!mainMenu && overlaysVisible && !profiling) {
+            if (!scene.getXRay() || !scene.getEngineerEnabled()) dialogue.endInspection();
             if (!scene.getEngineerEnabled() || !airflow || interval < 0 || state.model != previousState.model) {
                 dialogue.resetWind();
             } else if (!data.paused && interval > 0) {
@@ -1980,14 +2042,18 @@ struct VulkanEngineView::Impl {
                                     (data.throttle >= .5f && std::abs(data.propellerRPM) > 200);
                 dialogue.wind(float(std::min(interval, .25)), scene.getEngineerWind_m_s(), loaded);
             }
+            if (scene.getEngineerEnabled()) dialogue.atmosphere(data.air.pressure_kPa, data.air.temperature_C);
             dialogue.advance(std::clamp(uiInput.seconds, 0.f, .25f));
         }
         if (span_s > 0 && interval > 0 && interval < 0.5 && previousState.model == state.model && !moving.empty()) {
             std::uniform_real_distribution<float> unit(0, 1);
             const float u = unit(shutterJitter);
-            subframeCount = subframes;
+            samples = budget;
             subframePhase = u;
-            moments.resize(std::size_t(subframeCount) * partCount);
+            // Keep each internal pose indexed by part ID, then pack the rotor poses
+            // contiguously (only part zero). No per-cylinder work on rotor-only samples.
+            const auto rotorBase = samples.internals * partCount;
+            moments.resize(rotorBase + samples.rotor);
             // Each angle steps back at its speed, eased from now's to the previous frame's over the interval.
             const auto back = [&](float angle, float speed, float previousSpeed, double seconds, float f) {
                 return angle - float(seconds) * (speed + 0.5f * (previousSpeed - speed) * f);
@@ -1998,13 +2064,27 @@ struct VulkanEngineView::Impl {
             moment.layout = state.layout;
             moment.supercharger = state.supercharger;
             moment.starter = state.starter;
-            for (uint32_t k = 0; k < subframeCount; ++k) {
-                const double fraction = k == 0 ? 0.0 : (k - 1 + u) / double(subframeCount - 1);
+            const auto pose = [&](uint32_t k, uint32_t count) {
+                const double fraction = k == 0 ? 0.0 : (k - 1 + u) / double(count - 1);
                 const double seconds = span_s * fraction;
                 const float f = float(std::min(1.0, seconds / interval));
                 moment.block = state.block;
                 moment.propellerAngle_rad = back(state.propellerAngle_rad, state.propellerSpeed_rad_s,
                                                  previousState.propellerSpeed_rad_s, seconds, f);
+                for (int axis = 0; axis < 3; ++axis) {
+                    moment.block.position_m[axis] += (previousState.block.position_m[axis] - state.block.position_m[axis]) * f;
+                    moment.block.orientation_rad[axis] +=
+                        (previousState.block.orientation_rad[axis] - state.block.orientation_rad[axis]) * f;
+                }
+                return std::pair{fraction, f};
+            };
+            for (uint32_t k = 0; k < samples.rotor; ++k) {
+                const auto fraction = pose(k, samples.rotor).first;
+                moments[rotorBase + k] = {MatrixToFloatV(scene.getPropellerTransform(moment)), float(fraction), {}};
+            }
+            for (uint32_t k = 0; k < samples.internals; ++k) {
+                const auto [fraction, f] = pose(k, samples.internals);
+                const double seconds = span_s * fraction;
                 moment.crankCycleAngle_rad = back(state.crankCycleAngle_rad, state.crankshaftSpeed_rad_s,
                                                   previousState.crankshaftSpeed_rad_s, seconds, f);
                 if (moment.supercharger && previousState.supercharger) {
@@ -2017,18 +2097,13 @@ struct VulkanEngineView::Impl {
                         back(state.starter->flywheelAngle_rad, state.starter->flywheelSpeed_rad_s,
                              previousState.starter->flywheelSpeed_rad_s, seconds, f);
                 }
-                for (int axis = 0; axis < 3; ++axis) {
-                    moment.block.position_m[axis] += (previousState.block.position_m[axis] - state.block.position_m[axis]) * f;
-                    moment.block.orientation_rad[axis] +=
-                        (previousState.block.orientation_rad[axis] - state.block.orientation_rad[axis]) * f;
-                }
                 scene.getMovingPartTransforms(moment, partTransforms);
                 for (uint32_t part = 0; part < partCount && part < partTransforms.size(); ++part) {
                     moments[std::size_t(k) * partCount + part] = {MatrixToFloatV(partTransforms[part]), float(fraction), {}};
                 }
             }
         }
-        const bool blurring = subframeCount > 1;
+        const bool blurring = samples.rotor || samples.internals;
         previousState = state;
         havePreviousState = true;
         int width, height;
@@ -2167,43 +2242,57 @@ struct VulkanEngineView::Impl {
         // also shifts and stretches its window at random, a new pattern every frame, which dissolves the ghost
         // copies of the moving parts into fine grain; the less defined, the wider the shift.
         BlurPush blur{};
-        blur.count = blurring ? subframeCount : 0;
+        blur.count = samples.rotor;
+        blur.internalCount = samples.internals;
         blur.phase = subframePhase;
         blur.seed = uint32_t(shutterJitter());
         blur.hasGlass = glassCount > 0;
         if (blurring) {
             blur.halfWidth = window_s / span_s;
+            blur.internalHalfWidth = shutter::internalHalfWidth(blur.halfWidth);
             blur.jitter = jitter_s / span_s;
             blur.centreBottom = (1.6f * window_s + 0.5f * jitter_s) / span_s;
             blur.centreTop = blur.centreBottom + readout_s / span_s;
         }
-        // The propeller and the moving internals compete in the same depth pre-pass at each shutter sample.
-        if (blurring) {
-            command->beginRenderPass({*frame->propellerRenderPass, *frame->propellerFramebuffer,
+        // The rotor sits forward of the internal mechanism. Resolve the two
+        // exposures back-to-front, including when viewing through the rear of the engine.
+        if (samples.rotor && samples.internals) {
+            const auto rotor = scene.getPropellerTransform(state);
+            const auto hub = Vector3Transform({state.propellerHubX_m * test_stand::unitsPerMeter, 0, 0}, rotor);
+            blur.rotorInFront = Vector3DotProduct(Vector3Subtract(rayEye, hub), {rotor.m0, rotor.m1, rotor.m2}) >= 0;
+        }
+        const auto drawExposure = [&](vk::Framebuffer target, uint32_t count, uint32_t firstVertex,
+                                      uint32_t vertexCount, uint32_t base, uint32_t parts, float halfWidth) {
+            if (!count) return;
+            command->beginRenderPass({*frame->propellerRenderPass, target,
                                       {{0, 0}, frame->extent}, transparentClear}, vk::SubpassContents::eInline);
             const auto shotStages = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment;
             const PropellerPush shot{camera.viewProjection, camera.eye, 0, blur.centreTop, blur.centreBottom,
-                                     blur.halfWidth, blur.jitter, blur.seed, partCount, blur.hasGlass};
+                                     halfWidth, blur.jitter, blur.seed, parts, blur.hasGlass};
             const std::array shotSets{propellerSet, lightingSet};
             command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *propellerPipelineLayout, 0, shotSets, {});
             command->bindVertexBuffers(0, *vertexBuffer, vk::DeviceSize(0));
             command->pushConstants(*propellerPipelineLayout, shotStages, 0, sizeof(shot), &shot);
             const vk::ClearAttachment depthClear(vk::ImageAspectFlagBits::eDepth, 0, vk::ClearDepthStencilValue(1, 0));
             const vk::ClearRect everywhere({{0, 0}, frame->extent}, 0, 1);
-            const auto count = uint32_t(moving.size());
-            for (uint32_t k = 0; k < subframeCount; ++k) {
+            for (uint32_t k = 0; k < count; ++k) {
                 if (k > 0) {
                     command->clearAttachments(depthClear, everywhere);
                 }
+                const auto momentIndex = base + k;
                 command->pushConstants(*propellerPipelineLayout, shotStages, offsetof(PropellerPush, index),
-                                       sizeof(uint32_t), &k);
+                                       sizeof(uint32_t), &momentIndex);
                 command->bindPipeline(vk::PipelineBindPoint::eGraphics, *frame->propellerDepthPipeline);
-                command->draw(count, 1, total, 0);
+                command->draw(vertexCount, 1, firstVertex, 0);
                 command->bindPipeline(vk::PipelineBindPoint::eGraphics, *frame->propellerPipeline);
-                command->draw(count, 1, total, 0);
+                command->draw(vertexCount, 1, firstVertex, 0);
             }
             command->endRenderPass();
-        }
+        };
+        drawExposure(*frame->internalFramebuffer, samples.internals, total + rotorVertices, internalVertices,
+                     0, partCount, blur.internalHalfWidth);
+        drawExposure(*frame->propellerFramebuffer, samples.rotor, total, rotorVertices,
+                     samples.internals * partCount, 1, blur.halfWidth);
         // Resolve static and moving coverage together; the environmental effects retain their translucent pass.
         command->beginRenderPass({*frame->presentRenderPass, *frame->framebuffers[index], {{0, 0}, frame->extent}},
                                  vk::SubpassContents::eInline);
@@ -2289,6 +2378,12 @@ workshop::SpeechCue VulkanEngineView::speechCue() const {
 }
 
 const WorkshopPower& VulkanEngineView::workshopPower() const { return impl->powerSettings; }
+void VulkanEngineView::restoreRadio(bool on, float volume, const workshop_radio::Tuning& tuning) {
+    impl->radioOn = on;
+    impl->powerSettings.volume = volume;
+    impl->tuner.restore(tuning);
+}
+const workshop_radio::Tuning& VulkanEngineView::radioTuning() const { return impl->tuner.settings(); }
 bool VulkanEngineView::isRadioOn() const { return impl->radioOn; }
 float VulkanEngineView::getRadioFrequency_kHz() const { return impl->tuner.frequency(); }
 bool VulkanEngineView::isRadioFM() const { return impl->tuner.isFM(); }
@@ -2349,7 +2444,13 @@ void VulkanEngineView::setSettings(const view_settings::Settings& settings) {
 }
 
 std::optional<engine_editor::PartRef> VulkanEngineView::getSelection() const { return impl->scene.getSelection(); }
-void VulkanEngineView::setSelection(std::optional<engine_editor::PartRef> part) { impl->scene.setSelection(part); }
+void VulkanEngineView::selectPart(const EngineLayout<float>& layout, engine_editor::PartRef part) {
+    impl->selectPart(layout, part);
+}
+void VulkanEngineView::restoreSelection(std::optional<engine_editor::PartRef> part) {
+    impl->dialogue.endInspection();
+    impl->scene.setSelection(part);
+}
 
 view_settings::Ranges VulkanEngineView::getRanges() const {
     const auto& scene = impl->scene;

@@ -1,5 +1,6 @@
 #include "editor/engine_document.hpp"
 #include "app/propeller_controls.hpp"
+#include "app/performance_run.hpp"
 #include "audio/workshop_sound.hpp"
 #include "audio/master_volume.hpp"
 #include "editor/engine_toolbox.hpp"
@@ -239,6 +240,65 @@ void checkBareHub(Document d) {
             "CFD must retain the mounting hardware but remove the spinner nose");
 }
 
+void checkAtmosphere(const Document& d) {
+    auto engine = d.assemble(d.design);
+    const auto thin = Atmosphere::altitude(5000);
+    require(std::abs(thin.pressure_kPa-54.02f) < .1f && std::abs(thin.density()-.736f) < .002f &&
+            std::abs(thin.pressureAltitude()-5000) < .1f, "Troposphere conversion");
+    engine.setAtmosphere(thin);
+    auto prop = engine.getPropellerParameters();
+    require(prop && prop->airDensity_kg_m3 == thin.density() && prop->speedOfSound_m_s == thin.soundSpeed(),
+            "Blade loading must follow atmospheric conditions");
+    for (std::size_t i = 0; i < d.volumes.size(); ++i) if (d.volumes[i].reservoir) {
+        const auto inlet = engine.getPipeComponentState(i);
+        require(std::abs(inlet.getPressure_kPa()-thin.pressure_kPa) < .01f &&
+                std::abs(inlet.getTemperature_Kelvin()-thin.kelvin()) < .01f, "Ambient intake pressure and temperature");
+    }
+    const auto throttle = engine.getThrottle();
+    performance::Run run;
+    Atmosphere air = thin;
+    run.begin(engine, air, d.name, d.ranges, d.intake);
+    require(run.progress().total == 15*(d.propeller.variablePitch ? 3 : 1)*(d.blower ? 3 : 1), "Sweep dimensions");
+    run.restore(engine, air);
+    require(air == thin && throttle == engine.getThrottle() && !run.active(), "Cancel restores settings");
+}
+
+void checkDyno(const Document& d, bool full) {
+    const auto dir = std::filesystem::current_path() / ("bench-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    performance::Archive archive(dir);
+    auto engine = d.assemble(d.design);
+    engine.switchOffElectricalSystems();
+    Atmosphere air;
+    performance::Run run;
+    run.begin(engine, air, d.name, d.ranges, d.intake);
+    for (int step = 0; run.active() && step < (full ? 3100 : 210); ++step) {
+        for (int i = 0; i < 5000; ++i) engine.evolveState(.00002f);
+        run.advance(engine, air, archive);
+        if (!full && run.progress().done) break;
+    }
+    if (full) {
+        require(!run.active() && archive.current(), "Full sweep did not complete");
+        for (const auto& p : archive.current()->points)
+            std::cout << p.pressure << " kPa " << p.throttle << " throttle " << p.rpm << " RPM "
+                      << p.power << " kW " << p.fuel << " kg/h quality " << p.quality << std::endl;
+        require(archive.current()->points.front().power > 0 && archive.current()->points.front().fuel > 0,
+                "Powered point must show fuel and shaft work");
+    } else {
+        require(run.progress().done == 1, "Advance after settling and measurement");
+        const auto& p = run.measurements().points.front();
+        std::cout << d.name << " first point: " << p.rpm << " RPM " << p.power << " kW " << p.fuel << " kg/h" << std::endl;
+        require(p.power > 0 && p.fuel > 0 && p.rpm > 300, "Cold start to powered point");
+        run.restore(engine, air);
+        archive.save({d.name, performance::timestamp(), 15, .8f, performance::grid({},0,0,false)});
+    }
+    performance::Archive reopened(dir);
+    require(reopened.current() && reopened.current()->points.size() == 15 && reopened.current()->engine == d.name,
+            "Profile round trip");
+    reopened.eraseSelected();
+    require(!performance::Archive(dir).current(), "Profile deletion");
+    std::filesystem::remove(dir);
+}
+
 int main(int argc, char** argv) try {
     const auto slender = spinnerProfile(SpinnerShape::tapered);
     const auto normal = spinnerProfile(SpinnerShape::ogive);
@@ -250,8 +310,21 @@ int main(int argc, char** argv) try {
     checkMasterVolume();
     checkWorkshopSound();
     const std::filesystem::path dir(argv[1]);
+    CFD_simulation flow({.targetCellCount = 1000});
+    const auto air = Atmosphere::altitude(3000);
+    flow.setAtmosphere(air);
+    flow.step({}, .003f);
+    const auto field = flow.getField();
+    require(field && field->density_kg_m3 == air.density() && field->ambientPressure_Pa == 1000*air.pressure_kPa,
+            "CFD pressure reference and cell density");
+    if (argc > 2 && std::string_view(argv[2]) == "--cold-starts") {
+        checkDyno(loadStock(dir,0), false);
+        checkDyno(loadStock(dir,1), false);
+    }
+    checkDyno(loadStock(dir,2), argc > 2 && std::string_view(argv[2]) == "--sweep");
     const auto check = [&](std::size_t index, std::size_t cylinders) {
         auto d = loadStock(dir, index);
+        checkAtmosphere(d);
         auto stock = d.assemble(d.design);
         const auto saved = std::filesystem::current_path() / "cold-start-test.xml";
         save(d, saved);

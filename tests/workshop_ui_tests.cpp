@@ -1,8 +1,10 @@
 #include "ui/workshop_ui.hpp"
 #include "ui/dialogue_ui.hpp"
 #include "render/camera_motion.hpp"
+#include "render/shutter_sampling.hpp"
 #include "audio/dialogue_voice.hpp"
 #include "workshop/workshop_layout.hpp"
+#include "workshop/component_comments.hpp"
 #include "audio/workshop_radio.hpp"
 #include "ui/gui.hpp"
 #include "layout/propeller_geometry.hpp"
@@ -220,6 +222,23 @@ namespace {
         require(click(tapUp, true).supplyControl == Supply::none, "Hidden supply controls cannot be clicked");
         click({143, 64}, true);
         gui.draw(data, false);
+        require(click({175,65},true).startProfile, "Plot page starts a performance run");
+        performance::Archive archive("nonexistent-test-archive");
+        archive.records.push_back({"BENCH", "TEST", 15, .8f, performance::grid({},1000,3000,true)});
+        data.profiles = &archive;
+        gui.update(data,0);
+        click({300,65},true);
+        gui.draw(data,false);
+        click({95,105},true);
+        click({width/2+221,105},true);
+        gui.draw(data,false);
+        require(click({160,65},true).profileStep == 1, "Browse older profiles");
+        require(!click({width-70,65},true).deleteProfile, "Deletion must wait for confirmation");
+        gui.draw(data,false);
+        require(!click({width/2-60,height/2+20},true).deleteProfile, "Cancel deletion");
+        click({width-70,65},true);
+        require(click({width/2+60,height/2+20},true).deleteProfile, "Confirm deletion");
+        click(electricButton, true);
         click(electricButton, true);
         require(!click(batteryTile, true).toggleBatteryMaster, "Return from plots must restore the instruments");
         click(electricButton, true);
@@ -273,6 +292,15 @@ namespace {
     void engineerDialogue() {
         using Dialogue = workshop::Dialogue;
         Dialogue line;
+        line.atmosphere(62, -10);
+        require(line.event() == Dialogue::Event::thinAir, "Low pressure warning");
+        line.dismiss();
+        line.atmosphere(62, -10);
+        require(line.event() == Dialogue::Event::freezing, "Cold warning after pressure");
+        line.dismiss();
+        line.atmosphere(101, 42);
+        require(line.event() == Dialogue::Event::heat, "Heat warning");
+        line.dismiss();
         line.trigger(Dialogue::Event::welcome);
         line.advance(.1f);
         require(line.shown().first == "Welc" && line.shown().second.empty(), "Welcome must reveal letters over time");
@@ -317,6 +345,85 @@ namespace {
         require(line.active() && line.event() == Dialogue::Event::easing, "Calm after a gale should rearm wind dialogue");
         line.resetWind();
         require(!line.active(), "A disabled engineer must not keep speaking about wind");
+    }
+
+    void componentDialogue() {
+        using namespace engine_editor;
+        using workshop::componentComment;
+        using Event = workshop::Dialogue::Event;
+        EngineLayout<float> custom;
+        auto& c = custom.cylinders.emplace_back();
+        c.number = 71;
+        c.bore_m = .0825f;
+        c.stroke_m = .064f;
+        custom.valves.emplace_back().maxLift_m = .007f;
+        custom.valves.emplace_back().exhaust = true;
+        custom.pipes.emplace_back().role = PipeRole::oil;
+        custom.pipes.emplace_back().role = PipeRole::exhaust;
+        custom.shafts.emplace_back().role = ShaftRole::accessory;
+        custom.bearings.emplace_back();
+        custom.vessels.emplace_back().role = VesselRole::headerTank;
+        custom.gears.emplace_back().teeth = 43;
+        custom.starter.emplace();
+        custom.reductionGear.emplace();
+        custom.supercharger.emplace();
+        custom.governor.emplace();
+        custom.electricDevices.emplace_back().role = ElectricDeviceRole::primingPump;
+        custom.wires.emplace_back();
+
+        for (auto kind : partKinds) {
+            require(count(custom, kind) > 0, "Test layout needs every selectable part kind");
+            for (std::size_t i = 0; i < count(custom, kind); ++i) {
+                const auto words = componentComment(custom, {kind, i});
+                require(!words.first.empty() && !words.second.empty(), "Every component needs a comment");
+                require(workshop_ui::textWidth(words.first.c_str(), 22) <= 710 &&
+                        workshop_ui::textWidth(words.second.c_str(), 22) <= 710, "Comment must fit the dialogue panel");
+            }
+            require(componentComment(custom, {kind, count(custom, kind)}).first.empty(), "Ignore stale picks");
+        }
+        require(componentComment(custom, {}).first.empty(), "Empty space is not a part");
+        require(componentComment(custom, {PartKind::valve, 0}).first.contains("intake") &&
+                componentComment(custom, {PartKind::valve, 1}).first.contains("exhaust") &&
+                componentComment(custom, {PartKind::electricDevice, 0}).first.contains("oil priming"),
+                "Describe the selected role, not just the broad part kind");
+        std::swap(custom.pipes[0], custom.pipes[1]);
+        require(componentComment(custom, {PartKind::pipe, 1}).first.contains("oil line"),
+                "Reordering custom plumbing must not change its meaning");
+
+        workshop::Dialogue line;
+        line.trigger(Event::inspection, componentComment(custom, {PartKind::cylinder, 0}));
+        custom.cylinders.clear();
+        line.resetWind();
+        line.advance(.1f);
+        require(line.active() && !line.complete() && line.speech().letter, "Inspection speaks without CFD");
+        line.finish();
+        require(line.shown().first.contains("71") && line.shown().second.contains("82.5 mm") &&
+                line.shown().second.contains("64 mm"), "Use this cylinder's stamp and dimensions");
+        line.trigger(Event::inspection, componentComment(custom, {PartKind::gear, 0}));
+        require(line.shown().first.empty(), "A different part starts a fresh line");
+        line.finish();
+        require(line.shown().first.contains("43"), "Use the actual gear tooth count");
+        line.endInspection();
+        require(!line.active(), "Leaving X-ray closes the comment");
+        line.trigger(Event::heat);
+        line.endInspection();
+        require(line.active(), "Clearing a selection must not dismiss other events");
+    }
+
+    void xrayShutterBudget() {
+        const auto standard = shutter::samples(30000, 0);
+        const auto mixed = shutter::samples(30000, 70000);
+        const auto heavy = shutter::samples(30000, 300000);
+        const auto slow = shutter::samples(0, 70000);
+        require(standard.rotor == 256 && !standard.internals && mixed.rotor == 120 && heavy.rotor == 48,
+                "Propeller must retain the original vertex budget and sample limits");
+        require(mixed.internals == 12 && heavy.internals == 12 && slow.internals == 12 && !slow.rotor,
+                "X-ray internals need a separate budget even when blades use opaque depth");
+        require(slow.exposureGrid == shutter::samples(30000, 40000).exposureGrid,
+                "Resolving the rotor must not stretch the shutter span for the same moving vertex count");
+        require(shutter::internalHalfWidth(.001f) * .8f > 1.f / (slow.internals - 1) &&
+                shutter::internalHalfWidth(.25f) == .25f,
+                "Narrow shutter windows must not miss the coarser internal poses");
     }
 
     void slowBladesOccludeSmoke() {
@@ -372,6 +479,13 @@ namespace {
         gui.drawWorkshopMenus(data);
         gui.toggleWorkshopMenu(GUI::WorkshopMenu::camera);
         require(!gui.workshopMenuOpen(GUI::WorkshopMenu::audio), "Another menu must close Audio");
+        gui.toggleWorkshopMenu(GUI::WorkshopMenu::atmosphere);
+        pointer.mouse = {941,310};
+        pointer.buttons[MOUSE_BUTTON_LEFT] = pointer.clicked[MOUSE_BUTTON_LEFT] = true;
+        EngineControlInput air;
+        require(gui.readWorkshopMenus(air) && air.atmosphere && air.atmosphere->pressure_kPa < 70 &&
+                air.atmosphere->temperature_C < 0, "Altitude slider sets both pressure and temperature");
+        gui.drawWorkshopMenus(data);
     }
 
     void draftingDeskUsesSpaceBelowProperties() {
@@ -623,6 +737,8 @@ int main() {
         switchboardOwnsConsoleInputOnlyWhenOpen();
         recorderFollowsSimulationTime();
         engineerDialogue();
+        componentDialogue();
+        xrayShutterBudget();
         slowBladesOccludeSmoke();
         audioMenuOwnsPlaybackControls();
         draftingDeskUsesSpaceBelowProperties();

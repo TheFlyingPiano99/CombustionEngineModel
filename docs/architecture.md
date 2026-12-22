@@ -15,6 +15,13 @@ classDiagram
     direction TB
     namespace Application {
         class AvatarOptions
+        class Run
+    }
+    namespace TestConditions {
+        class Atmosphere
+        class Archive
+        class Profile
+        class Point
     }
     namespace Editor {
         class Document
@@ -111,6 +118,14 @@ classDiagram
     VulkanEngineView ..> GUI
     VulkanEngineView ..> PartRef : picks
     AvatarOptions ..> VulkanEngineView : avatar path
+    Run ..> CombustionEngine : sweep and integrate
+    Run ..> Atmosphere : test pressure
+    Run ..> Archive : completed run
+    Archive *-- Profile
+    Profile *-- Point
+    GUI ..> Archive : paper charts
+    CombustionEngine ..> Atmosphere
+    CFD_simulation ..> Atmosphere
     GUI ..> EngineControlInput : returns
     GUI ..> EngineDashboardData : displays
     EngineDashboardData --> EngineSceneState : borrows

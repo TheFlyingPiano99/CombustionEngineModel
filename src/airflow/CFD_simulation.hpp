@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include "common/atmosphere.hpp"
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -22,7 +23,8 @@ struct AirflowField {
     float cell_m = 1;
     int nx = 0, ny = 0, nz = 0;
     std::vector<Vec3> velocity_m_s;   // at the cell centres
-    std::vector<float> pressure_Pa;
+    std::vector<float> pressure_Pa; // gauge, relative to the open boundaries
+    float ambientPressure_Pa = 101325, density_kg_m3 = 1.225f;
     std::vector<std::uint8_t> solid;
 
     bool empty() const { return velocity_m_s.empty(); }
@@ -398,6 +400,9 @@ public:
             worker.join();
         }
     }
+
+    void setAtmosphere(Atmosphere air) { requestedAir.store(air); }
+    Atmosphere atmosphere() const { return requestedAir.load(); }
 
     bool isRunning() const { return worker.joinable(); }
 
@@ -1106,6 +1111,8 @@ private:
         snapshot->ny = ny;
         snapshot->nz = nz;
         snapshot->velocity_m_s = centre;
+        snapshot->ambientPressure_Pa = ambientPressure_Pa;
+        snapshot->density_kg_m3 = s.airDensity_kg_m3;
         snapshot->pressure_Pa.resize(pressure.size());
         for (std::size_t c = 0; c < pressure.size(); ++c) {
             snapshot->pressure_Pa[c] = pressure[c] * toPascal;
@@ -1140,6 +1147,12 @@ private:
         }
         if (revoxelise) {
             voxelise();
+        }
+        // Change density only between whole solver steps. Pressure projection
+        // uses gauge pressure, never an absolute pressure gradient at the edge.
+        if (const auto air = atmosphere(); air.pressure_kPa > 0) {
+            s.airDensity_kg_m3 = air.density();
+            ambientPressure_Pa = 1000 * air.pressure_kPa;
         }
         prepareDisc(loads);
         advect(dt);
@@ -1205,6 +1218,8 @@ private:
         }
     }
 
+    std::atomic<Atmosphere> requestedAir{Atmosphere{0, 15}};
+    float ambientPressure_Pa = 101325;
     Settings s;
     std::shared_ptr<PropellerAirflowCoupling> coupling;
     float dx = 1;

@@ -8,6 +8,7 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include "common/atmosphere.hpp"
 #include <numbers>
 #include <optional>
 #include <stdexcept>
@@ -1099,6 +1100,32 @@ public:
         return coolant ? std::optional(coolant->getState()) : std::nullopt;
     }
 
+    void setAtmosphere(Atmosphere air) {
+        if (!(air.pressure_kPa >= 20 && air.pressure_kPa <= 115 &&
+              air.temperature_C >= -70 && air.temperature_C <= 65))
+            throw std::invalid_argument("Atmosphere outside workshop range");
+        const auto lock = lockState();
+        if (outsideAir == air) return;
+        // Forced convection at the same air speed scales with Reynolds number.
+        const T scale = T(std::pow(air.density() / outsideAir.value_or(Atmosphere{}).density(), .8f));
+        for (auto& pipe : pipeComponents) {
+            if (pipe.hasFixedState()) {
+                auto gas = pipe.getComposition();
+                gas.equilibrate(air.kelvin(), air.pressure_kPa, pipe.getVolume_m3());
+                pipe.setComposition(gas);
+                pipe.setWallTemperature_Kelvin(air.kelvin());
+            }
+            pipe.setExternalTemperature_Kelvin(air.kelvin());
+            pipe.setExternalHeatTransfer_W_K(pipe.getExternalHeatTransfer_W_K() * scale);
+        }
+        for (auto& link : crankshaftConnections) link->getCylinder().setVentPressure(air.pressure_kPa);
+        if (coolant) coolant->setAmbient(air.kelvin(), air.density());
+        if (lubrication) lubrication->setAmbient(air.kelvin(), air.pressure_kPa);
+        if (driveshaft && driveshaft->getPropeller())
+            driveshaft->getPropeller()->setAir(air.density(), air.soundSpeed());
+        outsideAir = air;
+    }
+
     void setRadiatorOpening(T opening) {
         const auto lock = lockState();
         if (!coolant) {
@@ -1422,6 +1449,24 @@ public:
         return transferredMass_kg.at(connectionId);
     }
 
+    // Integrated on the solver clock so render cadence cannot alias combustion pulses.
+    struct DynoTotals {
+        double time{}, fuel{}, crank{}, prop{}, work{}, impulse{}, manifold{}, pitch{};
+    };
+    void recordPerformance(std::optional<std::size_t> intake) {
+        const auto lock = lockState();
+        if (intake) (void)pipeComponents.at(*intake);
+        dynoIntake = intake;
+        dyno = {};
+    }
+    DynoTotals performanceTotals() const {
+        const auto lock = lockState();
+        auto result = dyno;
+        result.time = simulatedTime_s;
+        if (injectionSystem) result.fuel = injectionSystem->getTotalFuelConsumed_kg();
+        return result;
+    }
+
     // Power absorbed by the driveshaft's load: the propeller and the shaft bearing friction.
     T getDriveshaftLoadPower_W() const {
         const auto lock = lockState();
@@ -1475,6 +1520,7 @@ public:
     void reconfigurePropeller(const PropellerParameters<T>& parameters) {
         const auto lock = lockState();
         requirePropeller().reconfigure(parameters);
+        if (outsideAir) requirePropeller().setAir(outsideAir->density(), outsideAir->soundSpeed());
         fitGovernor();
         layoutCache.reset();
     }
@@ -2338,6 +2384,17 @@ public:
             component->updateConfiguration(timeStep_s);
         }
         simulatedTime_s += double(timeStep_s);
+        if (dynoIntake) {
+            const double dt = timeStep_s;
+            dyno.manifold += pipeComponents[*dynoIntake].getPressure_kPa() * dt;
+            dyno.crank += crankshaft->getSpeed_rad_s() * dt;
+            if (driveshaft) {
+                dyno.prop += driveshaft->getSpeed_rad_s() * dt;
+                dyno.work += driveshaft->getLoadPower_W() * dt;
+                dyno.impulse += driveshaft->getThrust_N() * dt;
+                if (const auto* prop = driveshaft->getPropeller()) dyno.pitch += prop->getBladeAngle75_rad() * dt;
+            }
+        }
         if (pressureRecording) {
             recordPressureSamples(pressureBefore, meanRecordedPressure(), timeStep_s, flowBefore);
         }
@@ -2442,6 +2499,7 @@ public:
     Crankshaft<T>* crankshaft = nullptr;
     Driveshaft<T>* driveshaft = nullptr;
     LubricationSystem<T>* lubrication = nullptr;
+    std::optional<Atmosphere> outsideAir;
     CoolantSystem<T>* coolant = nullptr;
     HydraulicLayout oilNetwork, coolantNetwork;
     std::shared_ptr<const std::vector<PipeFitting>> pipeFittings;
@@ -2467,6 +2525,8 @@ public:
     mutable std::vector<std::size_t> layoutValveSources;   // per layout valve, its index in valveConnections
     mutable std::vector<typename EngineSceneState<T>::GasLink> gasLinkTopology;
     // Long runs need more resolution than a float simulation time provides.
+    std::optional<std::size_t> dynoIntake;
+    DynoTotals dyno;
     double simulatedTime_s = 0;
     double skippedRealTime_s = 0;
     T maxWorkTimeStep_s = T(1e-5);

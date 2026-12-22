@@ -80,10 +80,27 @@ namespace workshop_radio {
 
     void Tuner::select(bool online, Dial stations) {
         live = online;
+        if (dial && !stations) { // receiver moved; prefer nearest again
+            for (auto& tuned : memory.tuned) tuned = false;
+        }
         if (stations && stations != dial) {
             for (bool onFM : {false, true}) {
                 const auto& list = stations->stations(onFM);
-                if (!list.empty()) memory[1][onFM] = float(list.front().frequency);
+                if (list.empty()) continue;
+                auto& name = memory.station[onFM];
+                auto& frequency = memory.frequency[1][onFM];
+                if (memory.tuned[onFM]) {
+                    if (name.empty()) continue; // deliberately tuned between stations
+                    const auto saved = std::ranges::find(list, name, &Station::name);
+                    if (saved != list.end()) {
+                        if (std::abs(saved->frequency - frequency) >= band(onFM).step * .5f)
+                            frequency = float(saved->frequency);
+                        continue;
+                    }
+                }
+                frequency = float(list.front().frequency);
+                name = list.front().name;
+                memory.tuned[onFM] = true;
             }
         }
         dial = std::move(stations);
@@ -91,7 +108,8 @@ namespace workshop_radio {
 
     void Tuner::turn(float drag, float wheel) {
         const auto& scale = band(isFM());
-        auto& current = memory[live][isFM()];
+        if (!drag && !wheel) return;
+        auto& current = memory.frequency[live][isFM()];
         current += drag * (scale.high - scale.low);
         const auto* list = channels();
         if (wheel && list && !list->empty()) {
@@ -104,6 +122,15 @@ namespace workshop_radio {
             if (next >= scale.low && next <= scale.high) current = next;
         } else current += scale.step * wheel;
         current = std::clamp(current, float(scale.low), float(scale.high));
+        if (live) {
+            memory.tuned[isFM()] = true;
+            auto& name = memory.station[isFM()];
+            name.clear();
+            if (list) {
+                const auto signal = reception(current, isFM(), list);
+                if (signal.strength > 0) name = (*list)[signal.station].name;
+            }
+        }
     }
 
     Catalog parseCatalog(std::string& xml) {

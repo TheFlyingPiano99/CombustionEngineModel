@@ -1,4 +1,6 @@
 #include "audio/radio_stream.hpp"
+#include "app/audio_preferences.hpp"
+#include "audio/workshop_radio.hpp"
 #include <atomic>
 #include <chrono>
 #include <fstream>
@@ -25,6 +27,70 @@ namespace {
         </result>)";
     }
 
+    void preferencesRoundTrip(std::shared_ptr<Directory> dial) {
+        const auto path = std::filesystem::current_path() /
+            ("audio-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".cfg");
+        require(AudioPreferences::load(path) == AudioPreferences{}, "missing settings use defaults");
+        Tuner off;
+        off.select(true, nullptr);
+        off.turn(0, 3);
+        Tuner powered;
+        powered.restore(off.settings());
+        powered.select(true, dial);
+        require(powered.frequency() == 97800, "retain a manual frequency set before discovery");
+        powered.toggleBand();
+        require(powered.frequency() == 810, "auto-tune the untouched band independently");
+        Tuner tuning;
+        tuning.turn(0, 3);
+        tuning.toggleBand();
+        tuning.turn(0, -2);
+        tuning.select(true, dial);
+        tuning.turn(0, -1);
+        tuning.toggleBand();
+        tuning.turn(.001f, 0);
+        AudioPreferences p;
+        p.master = .37f;
+        p.ambience = .6f;
+        p.muted = true;
+        p.tipVortex = p.propwash = false;
+        p.buffer = .075;
+        p.ceiling = 2;
+        p.live = p.powered = true;
+        p.location = {48.237, -12.912};
+        p.tuning = tuning.settings();
+        require(p.save(path), "save audio settings");
+        p.radioVolume = .93f;
+        require(p.save(path), "replace existing audio settings");
+        const auto saved = AudioPreferences::load(path);
+        require(saved == p, "restore audio settings and all four dial memories");
+        Tuner restored;
+        restored.restore(saved.tuning);
+        restored.select(saved.live, nullptr);
+        restored.select(saved.live, dial);
+        require(!restored.isFM() && restored.frequency() == tuning.frequency(), "retain AM detuning after restart");
+        restored.toggleBand();
+        require(restored.frequency() == dial->fm.back().frequency, "scan must not override saved live station");
+        auto moved = std::make_shared<Directory>(*dial);
+        moved->fm.back().frequency = 90800;
+        restored.restore(saved.tuning);
+        restored.select(true, moved);
+        restored.toggleBand();
+        require(restored.frequency() == 90800, "find saved virtual station at its new frequency");
+        restored.select(false, moved);
+        require(restored.isFM() && restored.frequency() == 97300, "restore simulated FM");
+        restored.toggleBand();
+        require(restored.frequency() == 980, "restore simulated AM");
+        p.master = 9;
+        require(p.save(path) && AudioPreferences::load(path) == AudioPreferences{}, "reject out-of-range volume");
+        std::ofstream(path) << "WORKSHOP-AUDIO-1\n0.25";
+        require(AudioPreferences::load(path) == AudioPreferences{}, "ignore partial settings");
+        std::filesystem::remove(path);
+
+        const auto distant = cabinet({.04f, -.02f}), close = cabinet({.95f, -.475f});
+        require(distant.left > .09f && close.left < .73f && close.right == -.5f*close.left,
+                "gain at distance, with linked peak protection nearby");
+    }
+
     void offline(const char* path) {
         auto xml = fixture();
         const auto d = discover(parseCatalog(xml), {});
@@ -37,6 +103,7 @@ namespace {
                 "FM tuning width");
         Tuner tuner;
         auto dial = std::make_shared<Directory>(d);
+        preferencesRoundTrip(dial);
         tuner.select(true, dial);
         require(tuner.isFM() && tuner.frequency() == 97500, "start at nearest FM station");
         tuner.turn(0, -1);

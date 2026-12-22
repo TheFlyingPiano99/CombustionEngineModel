@@ -145,6 +145,12 @@ public:
                 radiatorFlow_m3_s, T(temperature_K) >= p.boilingTemperature_K};
     }
 
+    void setAmbient(T kelvin, T density) {
+        p.ambientTemperature_K = kelvin;
+        p.airDensity_kg_m3 = density;
+        applyTemperature(); // keep water jackets at coolant, not outside temperature
+    }
+
     T getTemperature_K() const { return T(temperature_K); }
     // Soaks the coolant (and the jackets' outer side) at this temperature, e.g. a pre-warmed engine.
     void setTemperature_K(T kelvin) {

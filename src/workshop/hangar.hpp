@@ -104,7 +104,7 @@ namespace hangar {
         }
 
         // Moves on by dt in the air whose velocity air gives (sampled once, at the elements' places).
-        void step(float dt, const std::function<Vec3(Vec3)>& air) {
+        void step(float dt, const std::function<Vec3(Vec3)>& air, float density = airDensity_kg_m3) {
             std::array<Vec3, elementCount> wind{};
             if (air) {
                 for (int i = 0; i < elementCount; ++i) {
@@ -123,7 +123,7 @@ namespace hangar {
                     const auto e = element(i);
                     const Vec3 arm = sub(e.position, anchor);
                     const Vec3 relative = sub(wind[std::size_t(i)], cross(omega, arm));
-                    torque = add(torque, cross(arm, load(e, relative)));
+                    torque = add(torque, cross(arm, load(e, relative, density)));
                 }
                 torque = sub(torque, scale(axis, dot(torque, axis)));
                 omega = add(omega, scale(torque, h / inertia));
@@ -175,8 +175,8 @@ namespace hangar {
             return {Kind::bulb, add(anchor, scale(axis, cable_m + 0.01f)), {}, 3.1415927f * bulbRadius * bulbRadius};
         }
 
-        Vec3 load(const Element& e, Vec3 relative) const {
-            const float q = 0.5f * airDensity_kg_m3 * e.area_m2;
+        Vec3 load(const Element& e, Vec3 relative, float density) const {
+            const float q = 0.5f * density * e.area_m2;
             if (e.kind == Kind::flex) {
                 const Vec3 across = sub(relative, scale(axis, dot(relative, axis)));
                 return scale(across, q * flexDrag * length(across));
@@ -264,7 +264,7 @@ namespace hangar {
             swings it back below it, and the nail holds it until the torque on it passes the nail's hold - beyond
             that the plate swings loose and only the girt stops it.
         */
-        void step(float dt, const Air& air) {
+        void step(float dt, const Air& air, float density = airDensity_kg_m3) {
             const float area = width_m * height_m;
             const float elementArea = area / elementCount;
             const float arm = 0.5f * height_m;
@@ -294,7 +294,7 @@ namespace hangar {
                 for (int e = 0; e < elementCount; ++e) {
                     const float down = (float(e / elementsAcross) + 0.5f) / elementsDown * height_m;
                     const float relative = airNormal[std::size_t(e)] - rate_rad_s * down;
-                    const float force = elementArea * 0.5f * airDensity_kg_m3 * dragCoefficient
+                    const float force = elementArea * 0.5f * density * dragCoefficient
                                       * relative * std::abs(relative);
                     load += force * down;
                 }
@@ -533,7 +533,7 @@ namespace hangar {
             point; air (optional) the air's velocity there, which drags the hanging part a little.
         */
         void step(float dt, Vec3 engineEnd_m, Vec3 farEnd_m, const std::function<float(float, float)>& ground,
-                  const std::function<Vec3(Vec3)>& air = {}) {
+                  const std::function<Vec3(Vec3)>& air = {}, float density = airDensity_kg_m3) {
             if (nodes.size() < 2 || !(dt > 0)) {
                 return;
             }
@@ -550,7 +550,7 @@ namespace hangar {
                 }
                 // A heavy rubber cable's own drag per unit mass, across it, in its relative wind.
                 const float massPerLength = 0.5f * (radius / 0.012f) * (radius / 0.012f);
-                const float dragPerMass = 0.5f * airDensity_kg_m3 * 1.1f * 2 * radius / massPerLength;
+                const float dragPerMass = 0.5f * density * 1.1f * 2 * radius / massPerLength;
                 for (std::size_t i = 1; i + 1 < nodes.size(); ++i) {
                     // Its sheath's internal friction evens out its nodes' speeds, and the air and the floor's
                     // dust damp it, so a sudden pull does not whip it about.
