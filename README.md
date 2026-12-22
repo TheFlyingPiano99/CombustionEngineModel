@@ -11,6 +11,12 @@ An interactive engine test stand with a vintage instrument panel, a Vulkan cutaw
 | Two-stroke | 50 cc air-cooled single | Fixed-pitch wooden propeller, small inertia starter, premix lubrication |
 | [Canal launch](engines/canal-launch.xml) | Same 50 cc two-stroke core, independent magneto and recoil starter | 1.825 m output shaft, three-blade bronze water screw, direct drive |
 
+## Streaming world
+
+Press **C** for the free camera. The heading dial shows true north and the second dial points to the nearest workshop. The terrain window follows the camera or boat. A 3×3 detail grid sits inside a wider, lower-resolution elevation mesh. Beyond the hand-built dock, waterways and land cover are sampled from vector tiles; nearby buildings and trees are simplified procedural models. Coverage depends on local mapping and zoom. Map water shares the canal wave shader, not the boat's local wake solver.
+
+Map: [OpenFreeMap](https://openfreemap.org/) © [OpenMapTiles](https://openmaptiles.org/), data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright). Heights: [Terrarium elevation tiles](https://registry.opendata.aws/terrain-tiles/). Weather: [Open-Meteo](https://open-meteo.com/). Cloud density is synthesized from layer coverage, dew point and wind, not satellite imagery. Run the executable with `--check-world-data` to test the live feeds without starting the renderer.
+
 ## Propellers from original drawings
 
 The eight air-propeller designs use blades reconstructed from [NACA drawings and section tables](docs/propellers/README.md). On **Desk → Propeller**, choose **VE-7 B′**, **VE-7 I**, **VE-7 D′** (wood) or **10-(3)(08)-03** (solid duralumin). Selecting a drawing keeps the fitted diameter. Use **Use Drawing Diameter** for full size. The desk shows the installed scale, section at 75% radius, material, mass and inertia.

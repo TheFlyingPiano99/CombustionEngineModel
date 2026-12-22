@@ -2,6 +2,7 @@
 #include "render/engine_scene.hpp"
 #include "render/pipe_joints.hpp"
 #include <iostream>
+#include <future>
 
 namespace {
     constexpr float u = test_stand::unitsPerMeter;
@@ -50,11 +51,50 @@ int main(int argc, char** argv) try {
     require(std::abs(planet.location().latitude_deg - 47.4318) < 1e-9,
             "The default workshop must be at the Budapest Danube shipyard");
     const auto weather = world::parseOpenMeteo(
-        R"({"current":{"temperature_2m":18.5,"relative_humidity_2m":71,"surface_pressure":1012.4,
+        R"({"current_units":{"temperature_2m":"C","surface_pressure":"hPa","cloud_cover":"%"},
+           "current":{"temperature_2m":18.5,"relative_humidity_2m":71,"surface_pressure":1012.4,
            "wind_speed_10m":5,"wind_direction_10m":90,"cloud_cover":62,"precipitation":1.2,
+           "cloud_cover_low":10,"cloud_cover_mid":23,"cloud_cover_high":55,"dew_point_2m":12,
            "snowfall":0,"weather_code":61}})", 1234.0);
+    require(weather.lowCover==.10f && weather.midCover==.23f && weather.highCover==.55f && weather.dewPoint_C==12,
+            "Cloud decks must be read independently");
+    const auto clear = world::parseOpenMeteo(R"({"current":{"temperature_2m":10,"relative_humidity_2m":65,
+        "surface_pressure":1010,"wind_speed_10m":1,"wind_direction_10m":0,"cloud_cover":0,"cloud_cover_low":99}})");
+    require(clear.valid && clear.lowCover+clear.midCover+clear.highCover==0, "Clear sky must suppress all cloud layers");
+    {
+        using namespace std::chrono_literals;
+        std::promise<std::string> moved;
+        auto url=moved.get_future();
+        world::WeatherService service;
+        service.start(planet.location(),[&](const std::string& request,std::string& body) {
+            if (request!=world::weatherUrl(planet.location())) moved.set_value(request);
+            body=R"({"current":{"temperature_2m":10,"relative_humidity_2m":65,"surface_pressure":1010,
+                "wind_speed_10m":1,"wind_direction_10m":0,"cloud_cover":0}})";
+            return true;
+        });
+        const auto deadline=std::chrono::steady_clock::now()+2s;
+        while (service.status()!="LIVE WEATHER" && std::chrono::steady_clock::now()<deadline)
+            std::this_thread::sleep_for(1ms);
+        auto next=planet.location();
+        next.height_m=3000;
+        service.follow(next);
+        next.latitude_deg+=.04;
+        next.height_m=0;
+        service.follow(next);
+        require(url.wait_for(2s)==std::future_status::ready && url.get()==world::weatherUrl(next),
+                "Weather must follow horizontal travel, not climbing");
+        require(service.sample().valid,"Keep the last reading through a travel refresh");
+    }
+    auto west=planet.location();
+    west.longitude_deg-=.01;
+    auto home=world::nearestWorkshop(west);
+    require(home.index==0 && home.distance_m>740 && home.distance_m<770
+            && std::abs(home.radians-std::numbers::pi/2)<.001, "Hangar should be east of the camera");
     require(weather.valid && std::abs(weather.temperature_C - 18.5f) < 1e-4f,
             "Weather JSON temperature must be parsed");
+    require(!world::parseOpenMeteo(R"({"error":true})").valid &&
+            !world::parseOpenMeteo(R"({"current":{"temperature_2m":null}})").valid,
+            "Missing weather must not be presented as a live reading");
     require(std::abs(weather.relativeHumidity - .71f) < 1e-4f
                 && std::abs(weather.pressure_kPa - 101.24f) < 1e-3f,
             "Weather humidity and pressure must use simulation units");
@@ -71,9 +111,35 @@ int main(int argc, char** argv) try {
     require(globalTiles.size() == 1 && globalTiles.front().zoom == 3,
             "Planet view must retain only one coarse tile instead of downloading the whole globe");
     const auto budapestTile = world::tileFor(planet.location(), 15);
+    const auto window = world::TileStreamPlanner{}.streamTiles(planet.location(), 0);
+    std::array<bool,16> seen{};
+    for (auto k:window) if (k.zoom==13) {
+        require(!seen[world::MapTile::slot(k)], "No alias in the cover atlas");
+        seen[world::MapTile::slot(k)]=true;
+    }
+    for (int dx:{-5,5}) for(int dy:{-5,5}) {
+        const world::TileKey k{13,(budapestTile.x+dx)/4,(budapestTile.y+dy)/4};
+        require(std::ranges::find(window,k)!=window.end(),"Extended window needs all four edges");
+    }
+    {
+        // Tiny MVT fixture with a square in the middle half of each axis.
+        auto field=[](char tag,std::string bytes) { return std::string{tag,char(bytes.size())}+bytes; };
+        auto polygon=field(34,std::string{9,8,8,26,16,0,0,16,15,0,15});
+        auto layer=[&](std::string name) {
+            return field(26,field(10,name)+field(18,std::string{24,3}+polygon)+std::string{40,16,120,2});
+        };
+        auto payload=layer("building")+layer("water")+layer("park");
+        const auto tile=world::decodeMap(window[1],payload);
+        require(tile && tile->buildings.size()==1 && tile->buildings.front().u==.5f
+                && tile->cover[256*512+256]==world::MapTile::water && tile->cover.front()==world::MapTile::land,
+                "Vector tiles decode footprints and water with priority over park");
+        payload.pop_back();
+        require(!world::decodeMap(window[1],payload),"Truncated vector tiles must not reach renderer");
+    }
     require(world::tileCenter(budapestTile).valid(), "A streamed tile must have a valid globe centre");
     for (std::size_t i = 0; i < world::workshopLocations.size(); ++i) {
         planet.teleportTo(i);
+        require(world::nearestWorkshop(planet.location()).index==i,"Bearing must choose the nearest hangar globally");
         require(planet.workshopIndex() == i && planet.location().valid(),
                 "Workshop teleport must preserve a valid WGS-84 location");
         const auto local = planet.localFrame().toLocal(world::LocalFrame::toEcef(planet.location()));
@@ -138,6 +204,46 @@ int main(int argc, char** argv) try {
                 require(pick({0,0,.30f}), "Clicking the visible hull should board the launch");
                 require(pick({0,.6f,1.8f}), "Clicking the striped canopy should board the launch");
                 require(!pick({0,-1.45f,1.6f}), "Empty space above the stern must not board the launch");
+                const world::TileStreamPlanner planner;
+                const auto dock = planner.streamTiles(scene->getGlobalLocation(), 0);
+                scene->evictTerrainTiles(dock);
+                scene->setTerrainTile({dock.front(), 2, {100,100,100,100}});
+                const Vector3 flight{6500*u, 4200*u, 150*u};
+                const auto moved = planner.streamTiles(scene->locationAt(flight), 0);
+                require(moved.size() <= 25 && std::ranges::find(moved, dock.front()) == moved.end(),
+                        "A long flight should replace the original window");
+                scene->evictTerrainTiles(moved);
+                require(scene->terrainTileCount() == 0 && scene->terrainCalibrated(),
+                        "Evict the dock tile without losing its datum");
+                scene->setTerrainTile({moved[1], 2, {130,130,130,130}});
+                scene->build(state);
+                const auto base = scene->terrainHeightAt({});
+                require(std::abs(scene->terrainHeightAt(flight) - base - 30*u) < .02f,
+                        "Parent terrain should cover the flight before detail arrives");
+                scene->setTerrainTile({moved.front(), 2, {155,155,155,155}});
+                scene->build(state);
+                require(std::abs(scene->terrainHeightAt(flight) - base - 55*u) < .02f,
+                        "Detail must replace the parent with the correct relative height");
+                require(!scene->terrainVertices().empty() && std::ranges::all_of(scene->terrainVertices(),
+                        [](const auto& v){ return v.normal.z > 0; }), "Terrain must face the sky");
+                const auto revision = scene->terrainRevision();
+                scene->build(state);
+                require(scene->terrainRevision() == revision, "Static terrain should not be uploaded every frame");
+                auto tile=std::make_shared<world::MapTile>();
+                tile->key=moved[1];
+                auto uv=world::tileUv(tile->key,scene->locationAt(flight));
+                tile->buildings.push_back({float(uv[0]),float(uv[1]),.01f,.005f,0,12});
+                world::MapWindow maps{};
+                maps[world::MapTile::slot(tile->key)]=tile;
+                const auto grid=scene->terrainVertices().size();
+                scene->setMapWindow(maps);
+                scene->build(state);
+                require(scene->terrainVertices().size()>grid,"Resident footprints must produce buildings");
+                scene->setMapWindow({});
+                scene->build(state);
+                require(scene->terrainVertices().size()==grid,"Eviction must unload the building geometry");
+                scene->teleportWorkshop(0);
+                require(!scene->terrainCalibrated(), "Teleport must reset the datum");
             }
             require(hasShaft(*scene, *shaft), "Output shaft missing from rotor");
             std::vector<Matrix> transforms;

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <chrono>
 #include <condition_variable>
 #include <compare>
 #include <cstdint>
@@ -45,6 +46,29 @@ inline constexpr std::array<WorkshopLocation, 7> workshopLocations{{
 
 inline constexpr const WorkshopLocation& workshopLocation(std::size_t index) {
     return workshopLocations[index % workshopLocations.size()];
+}
+
+struct WorkshopBearing {
+    std::size_t index = 0;
+    double distance_m = std::numeric_limits<double>::infinity();
+    double radians = 0; // clockwise from true north
+};
+
+inline WorkshopBearing nearestWorkshop(Geodetic position) {
+    WorkshopBearing result;
+    constexpr double rad = std::numbers::pi/180.;
+    const double lat = position.latitude_deg*rad;
+    for (std::size_t i=0;i<workshopLocations.size();++i) {
+        const auto dest = workshopLocations[i].coordinate;
+        const double lon = (dest.longitude_deg-position.longitude_deg)*rad;
+        const double other = dest.latitude_deg*rad;
+        const double east = std::sin(lon)*std::cos(other);
+        const double north = std::cos(lat)*std::sin(other)-std::sin(lat)*std::cos(other)*std::cos(lon);
+        const double dot = std::sin(lat)*std::sin(other)+std::cos(lat)*std::cos(other)*std::cos(lon);
+        const double distance = 6371008.8*std::atan2(std::hypot(east,north),dot);
+        if (distance<result.distance_m) result={i,distance,std::atan2(east,north)};
+    }
+    return result;
 }
 
 // Slippy-map addressing is used only for streamed data. Geometry is still
@@ -151,6 +175,12 @@ struct TerrainTile {
         y = std::clamp(y, 0, samplesPerSide - 1);
         return elevation_m[std::size_t(y * samplesPerSide + x)];
     }
+    float sample(double u, double v) const {
+        const float x = float(u * (samplesPerSide - 1)), y = float(v * (samplesPerSide - 1));
+        const int i = int(std::floor(x)), j = int(std::floor(y));
+        return std::lerp(std::lerp(at(i,j), at(i+1,j), x-i),
+                         std::lerp(at(i,j+1), at(i+1,j+1), x-i), y-j);
+    }
 };
 
 inline float terrariumElevation(unsigned red, unsigned green, unsigned blue) {
@@ -160,11 +190,11 @@ inline float terrariumElevation(unsigned red, unsigned green, unsigned blue) {
 struct StreamPolicy {
     // Keep detailed terrain inside a small working bubble. The local planner
     // returns at most a 3x3 neighbourhood; leaving it drops to one coarse tile.
-    double localRadius_m = 3500;
+    double localRadius_m = 7000;
     double regionalRadius_m = 25000;
     int localZoom = 15;
     int regionalZoom = 10;
-    std::size_t maxVisibleTiles = 16;
+    std::size_t maxVisibleTiles = 25;
 };
 
 inline int terrainZoomForDistance(double cameraDistance_m, const StreamPolicy& policy = {}) {
@@ -203,6 +233,28 @@ public:
         return result;
     }
 
+    // Cover a moving 3x3 detail window with coarser parents. Fetch the
+    // centre parent early so it can fill gaps while detail is in flight.
+    std::vector<TileKey> streamTiles(Geodetic center, double distance) const {
+        auto tiles = visibleTiles(center, distance);
+        if (distance > policy.localRadius_m || policy.localZoom < 2 || tiles.empty()) return tiles;
+        const auto middle = tiles.front();
+        const int side = tileSide(middle.zoom);
+        const auto parent = [=](int dx, int dy) {
+            return TileKey{middle.zoom - 2, ((middle.x + dx + side) % side) / 4,
+                           std::clamp(middle.y + dy, 0, side - 1) / 4};
+        };
+        if (tiles.size() < policy.maxVisibleTiles) tiles.insert(tiles.begin()+1, parent(0,0));
+        for (int dy = -5; dy <= 5; ++dy) {
+            for (int dx = -5; dx <= 5; ++dx) {
+                const auto key = parent(dx,dy);
+                if (tiles.size() < policy.maxVisibleTiles && std::ranges::find(tiles,key) == tiles.end())
+                    tiles.push_back(key);
+            }
+        }
+        return tiles;
+    }
+
     const StreamPolicy& settings() const { return policy; }
 
 private:
@@ -210,42 +262,47 @@ private:
 };
 
 // Network-backed tile cache. Requests are queued by the render/application
-// thread, while all HTTP work happens on this worker. The cache is bounded so
+// thread, while all HTTP work happens on worker threads. The cache is bounded so
 // zooming to the planet view cannot retain a planet-sized image set.
-class TileStreamService {
+template<class Payload>
+class TileStream {
 public:
-    using Fetcher = std::function<bool(TileKey, std::string&)>;
+    using Fetcher = std::function<bool(TileKey, Payload&)>;
 
-    explicit TileStreamService(Fetcher fetcher = {}, std::size_t maxCached = 32, std::size_t workerCount = 4)
+    explicit TileStream(Fetcher fetcher = {}, std::size_t maxCached = 32, std::size_t workerCount = 4)
         : fetcher(std::move(fetcher)), maxCached(std::max<std::size_t>(1, maxCached)) {
         workerCount = std::clamp<std::size_t>(workerCount, 1, 8);
         workers.reserve(workerCount);
         for (std::size_t i = 0; i < workerCount; ++i) workers.emplace_back([this] { run(); });
     }
-    ~TileStreamService() { stop(); }
-    TileStreamService(const TileStreamService&) = delete;
-    TileStreamService& operator=(const TileStreamService&) = delete;
+    ~TileStream() { stop(); }
+    TileStream(const TileStream&) = delete;
+    TileStream& operator=(const TileStream&) = delete;
 
     void request(const std::vector<TileKey>& tiles) {
+        bool added = false;
         {
             const std::scoped_lock lock(mutex);
+            const auto now = std::chrono::steady_clock::now();
             for (const auto tile : tiles) {
                 wanted.insert(tile);
                 if (cache.contains(tile) || queued.contains(tile) || inFlight.contains(tile)) continue;
+                if (const auto it = retryAfter.find(tile); it != retryAfter.end() && now < it->second) continue;
                 queued.insert(tile);
                 requests.push_back(tile);
+                added = true;
             }
         }
-        changed.notify_one();
+        if (added) changed.notify_all();
     }
 
-    std::optional<std::string> get(TileKey tile) const {
+    std::optional<Payload> get(TileKey tile) const {
         const std::scoped_lock lock(mutex);
         const auto found = cache.find(tile);
-        return found == cache.end() ? std::nullopt : std::optional<std::string>(found->second);
+        return found == cache.end() ? std::nullopt : std::optional<Payload>(found->second);
     }
 
-    std::optional<std::string> takeReady(TileKey tile) {
+    std::optional<Payload> takeReady(TileKey tile) {
         const std::scoped_lock lock(mutex);
         const auto found = cache.find(tile);
         if (found == cache.end() || delivered.contains(tile)) return std::nullopt;
@@ -266,10 +323,12 @@ public:
         {
             const std::scoped_lock lock(mutex);
             wanted = next;
+            std::erase_if(retryAfter, [&next](const auto& entry) { return !next.contains(entry.first); });
             std::erase_if(cache, [&next](const auto& entry) { return !next.contains(entry.first); });
             std::erase_if(delivered, [&next](const TileKey& tile) { return !next.contains(tile); });
             std::erase_if(queued, [&next](const TileKey& tile) { return !next.contains(tile); });
-            std::erase_if(requests, [&next](const TileKey& tile) { return !next.contains(tile); });
+            requests.clear();
+            for (auto tile : tiles) if (queued.contains(tile)) requests.push_back(tile);
         }
         changed.notify_all();
     }
@@ -301,7 +360,7 @@ private:
                 queued.erase(tile);
                 inFlight.insert(tile);
             }
-            std::string payload;
+            Payload payload{};
             bool received = false;
             try {
                 received = fetcher && fetcher(tile, payload);
@@ -310,7 +369,10 @@ private:
             }
             const std::scoped_lock lock(mutex);
             inFlight.erase(tile);
+            if (!received && wanted.contains(tile))
+                retryAfter[tile] = std::chrono::steady_clock::now() + std::chrono::seconds(10);
             if (received && wanted.contains(tile)) {
+                retryAfter.erase(tile);
                 cache[tile] = std::move(payload);
                 while (cache.size() > maxCached) {
                     const auto evicted = cache.begin()->first;
@@ -332,8 +394,10 @@ private:
     std::unordered_set<TileKey, TileKeyHash> inFlight;
     std::unordered_set<TileKey, TileKeyHash> wanted;
     std::unordered_set<TileKey, TileKeyHash> delivered;
-    std::unordered_map<TileKey, std::string, TileKeyHash> cache;
+    std::unordered_map<TileKey, std::chrono::steady_clock::time_point, TileKeyHash> retryAfter;
+    std::unordered_map<TileKey, Payload, TileKeyHash> cache;
 };
+using TileStreamService = TileStream<std::string>;
 
 // Stable low-frequency noise for procedural dryland decoration. Real terrain
 // and water masks come from streamed map data; this is only the art direction

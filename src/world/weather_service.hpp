@@ -4,7 +4,8 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
-#include <cstdlib>
+#include <charconv>
+#include <locale>
 #include <functional>
 #include <iomanip>
 #include <mutex>
@@ -30,6 +31,8 @@ struct WeatherSample {
     float windSpeed_m_s = 0;
     float windDirection_deg = 0;
     float cloudCover = 0;
+    float lowCover = 0, midCover = 0, highCover = 0;
+    float dewPoint_C = 5;
     float precipitation_mm_h = 0;
     float snowfall_mm_h = 0;
     int weatherCode = 0;
@@ -46,11 +49,13 @@ inline double weatherUnixNow() {
 
 inline std::string weatherUrl(Geodetic location) {
     std::ostringstream url;
+    url.imbue(std::locale::classic());
     url << std::fixed << std::setprecision(6)
         << "https://api.open-meteo.com/v1/forecast?latitude=" << location.latitude_deg
         << "&longitude=" << location.longitude_deg
         << "&current=temperature_2m,relative_humidity_2m,surface_pressure,wind_speed_10m,"
-           "wind_direction_10m,cloud_cover,precipitation,snowfall,weather_code"
+           "wind_direction_10m,cloud_cover,cloud_cover_low,cloud_cover_mid,cloud_cover_high,"
+           "dew_point_2m,precipitation,snowfall,weather_code"
         << "&wind_speed_unit=ms&timezone=UTC";
     return url.str();
 }
@@ -59,21 +64,36 @@ inline WeatherSample parseOpenMeteo(std::string_view response, double observedUn
     // The endpoint's current object is deliberately flat. Keeping this tiny
     // numeric reader local avoids making the renderer depend on a JSON library
     // just for one weather response.
-    const std::string text(response);
+    // current_units precedes current and contains the same keys with string values.
+    const auto current = response.find("\"current\"");
+    if (current == response.npos) return {};
+    const auto colon = response.find(':', current + 9);
+    if (colon == response.npos) return {};
+    const auto start = response.find_first_not_of(" \r\n\t", colon + 1);
+    if (start == response.npos || response[start] != '{') return {};
+    const auto finish = response.find('}', start);
+    if (finish == response.npos) return {};
+    const auto text = response.substr(start, finish - start);
     const auto value = [&text](const char* name, float fallback) {
         const std::string needle = std::string("\"") + name + "\"";
         const auto key = text.find(needle);
         if (key == std::string::npos) return fallback;
         const auto colon = text.find(':', key + needle.size());
         if (colon == std::string::npos) return fallback;
-        const char* begin = text.c_str() + colon + 1;
-        char* end = nullptr;
-        const float parsed = std::strtof(begin, &end);
-        return end == begin || !std::isfinite(parsed) ? fallback : parsed;
+        const auto first = text.find_first_not_of(" \t\r\n", colon + 1);
+        if (first == text.npos) return fallback;
+        float parsed = 0;
+        const auto [end, error] = std::from_chars(text.data() + first, text.data() + text.size(), parsed);
+        const auto next = text.find_first_not_of(" \t\r\n", end - text.data());
+        return error != std::errc{} || !std::isfinite(parsed) || (next != text.npos && text[next] != ',')
+            ? fallback : parsed;
     };
     WeatherSample result;
     result.observedUnixSeconds = observedUnixSeconds;
-    result.temperature_C = value("temperature_2m", result.temperature_C);
+    result.temperature_C = value("temperature_2m", NAN);
+    if (!std::isfinite(result.temperature_C) || !(value("surface_pressure", 0) > 0)
+        || !(value("wind_speed_10m", -1) >= 0) || !(value("wind_direction_10m", -1) >= 0)
+        || !(value("relative_humidity_2m", -1) >= 0)) return {};
     result.relativeHumidity = std::clamp(value("relative_humidity_2m", result.relativeHumidity * 100.0f) / 100.0f,
                                          0.0f, 1.0f);
     // Open-Meteo reports surface pressure in hPa; the engine atmosphere uses kPa.
@@ -86,6 +106,12 @@ inline WeatherSample parseOpenMeteo(std::string_view response, double observedUn
     result.windEast_m_s = -result.windSpeed_m_s * std::sin(fromRadians);
     result.windNorth_m_s = -result.windSpeed_m_s * std::cos(fromRadians);
     result.cloudCover = std::clamp(value("cloud_cover", result.cloudCover * 100.0f) / 100.0f, 0.0f, 1.0f);
+    result.dewPoint_C = value("dew_point_2m", result.temperature_C - 8);
+    if (result.cloudCover > 0) {
+        result.lowCover = std::clamp(value("cloud_cover_low", result.cloudCover*100)/100, 0.f, 1.f);
+        result.midCover = std::clamp(value("cloud_cover_mid", 0)/100, 0.f, 1.f);
+        result.highCover = std::clamp(value("cloud_cover_high", 0)/100, 0.f, 1.f);
+    }
     result.precipitation_mm_h = std::max(0.0f, value("precipitation", result.precipitation_mm_h));
     result.snowfall_mm_h = std::max(0.0f, value("snowfall", result.snowfall_mm_h));
     result.weatherCode = int(value("weather_code", float(result.weatherCode)));
@@ -133,15 +159,45 @@ public:
             const std::scoped_lock lock(mutex);
             location = next;
             locationChanged = true;
+            nextMove = {};
             previous = {};
             target = {};
+            failedRequests = 0;
         }
         changed.notify_all();
+    }
+
+    // Track horizontal travel, not altitude. Keep just two readings to
+    // crossfade ordinary movement; teleports explicitly reset both.
+    void follow(Geodetic next) {
+        if (!next.valid()) return;
+        const std::scoped_lock lock(mutex);
+        auto now = std::chrono::steady_clock::now();
+        if (fetching || locationChanged || now < nextMove) return;
+        next.height_m = 0;
+        auto origin=location;
+        origin.height_m=0;
+        auto delta = LocalFrame::toEcef(next) - LocalFrame::toEcef(origin);
+        if (std::hypot(delta.x,delta.y,delta.z)<2000) return;
+        location = next;
+        locationChanged = true;
+        travelUpdate = true;
+        nextMove = now + std::chrono::seconds(10);
+        changed.notify_one();
     }
 
     WeatherSample sample() const {
         const std::scoped_lock lock(mutex);
         return interpolateLocked(std::chrono::steady_clock::now());
+    }
+
+    std::string status() const {
+        const std::scoped_lock lock(mutex);
+        if (target.valid && failedRequests) return "LAST WEATHER / RETRYING";
+        if (target.valid) return fetching ? "LIVE WEATHER / SYNCING" : "LIVE WEATHER";
+        if (fetching) return "FETCHING WEATHER";
+        if (failedRequests > 0) return "WEATHER UNAVAILABLE / RETRYING";
+        return "WAITING FOR WEATHER";
     }
 
 private:
@@ -157,6 +213,10 @@ private:
         result.windSpeed_m_s = mix(a.windSpeed_m_s, b.windSpeed_m_s);
         result.windDirection_deg = mix(a.windDirection_deg, b.windDirection_deg);
         result.cloudCover = mix(a.cloudCover, b.cloudCover);
+        result.lowCover = mix(a.lowCover, b.lowCover);
+        result.midCover = mix(a.midCover, b.midCover);
+        result.highCover = mix(a.highCover, b.highCover);
+        result.dewPoint_C = mix(a.dewPoint_C, b.dewPoint_C);
         result.precipitation_mm_h = mix(a.precipitation_mm_h, b.precipitation_mm_h);
         result.snowfall_mm_h = mix(a.snowfall_mm_h, b.snowfall_mm_h);
         result.weatherCode = t < 0.5f ? a.weatherCode : b.weatherCode;
@@ -185,6 +245,7 @@ private:
                 nextFetcher = fetcher;
                 nextInterval = interval;
                 locationChanged = false;
+                fetching = true;
             }
 
             std::string response;
@@ -196,6 +257,7 @@ private:
             } catch (...) {
                 next.valid = false;
             }
+            bool stored = false;
             if (next.valid) {
                 const auto now = std::chrono::steady_clock::now();
                 const std::scoped_lock lock(mutex);
@@ -214,12 +276,25 @@ private:
                 } else {
                     previous = interpolateLocked(now);
                     target = next;
+                    transitionDuration = std::chrono::seconds(travelUpdate ? 8 : 60);
                     transitionStart = now;
                 }
+                stored = locationStillCurrent;
             }
 
             std::unique_lock lock(mutex);
-            changed.wait_for(lock, nextInterval, [this] { return stopRequested || locationChanged; });
+            fetching = false;
+            if (stored) {
+                failedRequests = 0;
+                travelUpdate = false;
+            } else if (!next.valid) {
+                ++failedRequests;
+            }
+            // A transient network failure should not leave the UI waiting for
+            // the normal ten-minute synchronization interval. Keep the last
+            // valid sample and retry promptly instead.
+            const auto retryInterval = next.valid ? nextInterval : std::min(nextInterval, std::chrono::seconds(30));
+            changed.wait_for(lock, retryInterval, [this] { return stopRequested || locationChanged; });
             if (stopRequested) return;
         }
     }
@@ -234,6 +309,10 @@ private:
     std::chrono::seconds interval{600};
     WeatherSample previous{};
     WeatherSample target{};
+    std::chrono::steady_clock::time_point nextMove{};
+    bool fetching = false;
+    bool travelUpdate = false;
+    std::size_t failedRequests = 0;
     std::chrono::steady_clock::time_point transitionStart = std::chrono::steady_clock::now();
     std::chrono::seconds transitionDuration{60};
 };

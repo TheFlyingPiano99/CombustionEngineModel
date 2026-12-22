@@ -1,5 +1,6 @@
 #include "audio/radio_http.hpp"
 #include <array>
+#include <cstdio>
 #ifdef _WIN32
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
@@ -27,35 +28,57 @@ namespace workshop_radio {
         parts.dwStructSize = sizeof(parts);
         parts.dwHostNameLength = parts.dwUrlPathLength = parts.dwExtraInfoLength = DWORD(-1);
         if (!size || !WinHttpCrackUrl(wide.data(), size, 0, &parts) || parts.nScheme != INTERNET_SCHEME_HTTPS)
+        {
+            std::fprintf(stderr, "WinHTTP URL parse error: %lu scheme=%d\n", GetLastError(), int(parts.nScheme));
             return false;
+        }
         const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
         std::wstring path = parts.dwUrlPathLength ? std::wstring(parts.lpszUrlPath, parts.dwUrlPathLength) : L"/";
         if (parts.dwExtraInfoLength) path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
-        Handle session{WinHttpOpen(L"CombustionEngineModel/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)};
-        if (!session.value || !WinHttpSetTimeouts(session.value, 3000, 3500, 4000, 6000)) return false;
-        Handle connection{WinHttpConnect(session.value, host.c_str(), parts.nPort, 0)};
-        if (!connection.value) return false;
-        Handle request{WinHttpOpenRequest(connection.value, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
-                                          WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE | WINHTTP_FLAG_ESCAPE_DISABLE)};
-        if (!request.value) return false;
-        DWORD disabled = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
-        WinHttpSetOption(request.value, WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled));
-        DWORD compression = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
-        WinHttpSetOption(request.value, WINHTTP_OPTION_DECOMPRESSION, &compression, sizeof(compression));
-        if (sink.cancelled() || !WinHttpSendRequest(request.value, L"Icy-MetaData: 0\r\n", DWORD(-1),
-                WINHTTP_NO_REQUEST_DATA, 0, 0, 0) || !WinHttpReceiveResponse(request.value, nullptr)) return false;
-        DWORD code = 0, length = sizeof(code);
-        if (!WinHttpQueryHeaders(request.value, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                WINHTTP_HEADER_NAME_BY_INDEX, &code, &length, WINHTTP_NO_HEADER_INDEX) || code != 200) return false;
-        std::array<unsigned char, 8192> bytes;
-        while (!sink.cancelled()) {
-            DWORD n = 0;
-            if (!WinHttpReadData(request.value, bytes.data(), DWORD(bytes.size()), &n)) return false;
-            if (!n) return true;
-            if (!sink.receive({bytes.data(), n})) break;
-        }
-        return false;
+        bool delivered = false;
+        const auto attempt = [&](DWORD accessType) {
+            Handle session{WinHttpOpen(L"CombustionEngineModel/1.0", accessType,
+                                       WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)};
+            const auto fail = [](const char* stage) {
+                std::fprintf(stderr, "WinHTTP %s error: %lu\n", stage, GetLastError());
+                return false;
+            };
+            if (!session.value || !WinHttpSetTimeouts(session.value, 5000, 5000, 10000, 15000)) return fail("session");
+            Handle connection{WinHttpConnect(session.value, host.c_str(), parts.nPort, 0)};
+            if (!connection.value) return fail("connect");
+            Handle request{WinHttpOpenRequest(connection.value, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
+                                              WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)};
+            if (!request.value) return fail("request");
+            DWORD disabled = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
+            WinHttpSetOption(request.value, WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled));
+            // Weather JSON is tiny, and PNG/MP3 are already compressed.
+            // WinHTTP's automatic decompressor can abort before the first JSON byte.
+            constexpr wchar_t headers[] = L"Accept-Encoding: identity\r\nIcy-MetaData: 0\r\n";
+            if (sink.cancelled() || !WinHttpSendRequest(request.value, headers, DWORD(-1),
+                    WINHTTP_NO_REQUEST_DATA, 0, 0, 0) || !WinHttpReceiveResponse(request.value, nullptr)) {
+                std::fprintf(stderr, "WinHTTP send/receive error: %lu\n", GetLastError());
+                return false;
+            }
+            DWORD code = 0, length = sizeof(code);
+            if (!WinHttpQueryHeaders(request.value, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    WINHTTP_HEADER_NAME_BY_INDEX, &code, &length, WINHTTP_NO_HEADER_INDEX) || code != 200) {
+                std::fprintf(stderr, "HTTP response: %lu\n", code);
+                return false;
+            }
+            std::array<unsigned char, 8192> bytes;
+            while (!sink.cancelled()) {
+                DWORD n = 0;
+                if (!WinHttpReadData(request.value, bytes.data(), DWORD(bytes.size()), &n)) return fail("read");
+                if (!n) return true;
+                delivered = true;
+                if (!sink.receive({bytes.data(), n})) break;
+            }
+            return false;
+        };
+        // Respect configured proxies first, but public weather/elevation APIs
+        // must still work on machines with a stale or broken PAC setting.
+        if (attempt(WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY)) return true;
+        return delivered ? false : attempt(WINHTTP_ACCESS_TYPE_NO_PROXY);
 #else
         struct Curl {
             CURLcode status = curl_global_init(CURL_GLOBAL_DEFAULT);

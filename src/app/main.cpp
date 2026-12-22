@@ -32,6 +32,77 @@
 #include "audio/radio_http.hpp"
 #include "world/planet_world.hpp"
 #include "world/weather_service.hpp"
+#include <future>
+
+namespace {
+    bool downloadWorldData(const std::string& url, std::string& body) {
+        body.clear();
+        return workshop_radio::download(url, {
+            [] { return false; },
+            [&body](workshop_radio::Bytes bytes) {
+                if (body.size() + bytes.size() > 2 * 1024 * 1024) return false;
+                body.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                return true;
+            }});
+    }
+
+    bool downloadMap(world::TileKey key, world::MapData& out) {
+        // Resolve the current snapshot from TileJSON, never a hard-coded release.
+        static const std::string prefix = [] {
+            std::string json;
+            constexpr std::string_view root = "https://tiles.openfreemap.org/planet/";
+            if (!downloadWorldData("https://tiles.openfreemap.org/planet", json))
+                throw std::runtime_error("Map catalog unavailable");
+            auto start = json.find(root);
+            auto end = json.find("{z}/{x}/{y}.pbf", start);
+            if (end == json.npos || end-start > 120 ||
+                json.find_first_not_of("0123456789_pt/", start+root.size()) != end)
+                throw std::runtime_error("Unknown map catalog");
+            return json.substr(start, end-start);
+        }();
+        std::string body;
+        if (!downloadWorldData(std::format("{}{}/{}/{}.pbf", prefix, key.zoom, key.x, key.y), body)) return false;
+        out = world::decodeMap(key, body);
+        return bool(out);
+    }
+
+    // Exercise the same network stack as the simulation without starting Vulkan or audio.
+    int checkWorldData() {
+        const auto origin = world::workshopLocations.front().coordinate;
+        auto weather = std::async(std::launch::async, [origin] {
+            std::string body;
+            const bool ok = downloadWorldData(world::weatherUrl(origin), body);
+            const auto sample = world::parseOpenMeteo(body);
+            std::fprintf(stderr, "Weather: HTTP success=%d bytes=%zu temperature=%.2f C pressure=%.2f kPa\n",
+                         ok, body.size(), sample.temperature_C, sample.pressure_kPa);
+            std::fprintf(stderr, "Cloud total/low/mid/high: %.2f %.2f %.2f %.2f\n",
+                sample.cloudCover, sample.lowCover, sample.midCover, sample.highCover);
+            return ok && sample.valid;
+        });
+        auto terrain = std::async(std::launch::async, [origin] {
+            const auto distant = world::FloatingOrigin::fromEcef(
+                world::LocalFrame(origin).toEcef(world::LocalPosition{-6500,4200,0}));
+            const auto moved = world::TileStreamPlanner{}.streamTiles(distant, 0);
+            for (const auto key : {world::tileFor(origin, 15), moved.front(), moved[1]}) {
+                std::string body;
+                if (!downloadWorldData(world::terrariumElevationTileUrl(key), body)) return false;
+                const auto tile = VulkanEngineView::decodeElevationTile(key, body);
+                if (!tile.valid()) return false;
+                const auto [low, high] = std::ranges::minmax(tile.elevation_m);
+                std::fprintf(stderr, "Terrain %d/%d/%d: %zu heights, range %.1f to %.1f m\n",
+                             key.zoom, key.x, key.y, tile.elevation_m.size(), low, high);
+            }
+            world::MapData map;
+            if (!downloadMap(world::tileFor(origin,13),map)) return false;
+            std::fprintf(stderr,"Budapest map: %zu buildings, %zu water and %zu woodland cells\n",
+                map->buildings.size(), std::size_t(std::ranges::count(map->cover,world::MapTile::water)),
+                std::size_t(std::ranges::count(map->cover,world::MapTile::trees)));
+            return !map->buildings.empty() && std::ranges::find(map->cover,world::MapTile::water)!=map->cover.end();
+        });
+        const bool validWeather = weather.get();
+        return terrain.get() && validWeather ? 0 : 1;
+    }
+}
 #endif
 
 
@@ -355,6 +426,9 @@ std::vector<std::filesystem::path> findAvatars(const std::filesystem::path& exec
 
 int main(int argc, char** argv) {
     try {
+#ifdef ENGINE_VULKAN_VIEW
+        if (argc == 2 && std::string_view(argv[1]) == "--check-world-data") return checkWorldData();
+#endif
         [[maybe_unused]] const auto avatarOptions = parseAvatarOptions(argc, argv);
         std::error_code pathError;
         const auto executableDirectory =
@@ -396,25 +470,18 @@ int main(int argc, char** argv) {
         workshop_radio::Player radio(executableDirectory / "music");
         auto engineView = std::make_unique<VulkanEngineView>(avatarOptions.avatar, avatarOptions.clothSkirt,
             executableDirectory / "engines" / "canal-launch.xml");
-        const auto downloadText = [](const std::string& url, std::string& body) {
-            body.clear();
-            return workshop_radio::download(url, {
-                [] { return false; },
-                [&body](workshop_radio::Bytes bytes) {
-                    if (body.size() + bytes.size() > 2 * 1024 * 1024) return false;
-                    body.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-                    return true;
-                }});
-        };
         world::WeatherService weather;
-        weather.start(engineView->workshopLocation(), downloadText);
-        world::TileStreamService elevationTiles([downloadText](world::TileKey tile, std::string& body) {
-            return downloadText(world::terrariumElevationTileUrl(tile), body);
+        weather.start(engineView->workshopLocation(), downloadWorldData);
+        world::TileStreamService elevationTiles([](world::TileKey tile, std::string& body) {
+            return downloadWorldData(world::terrariumElevationTileUrl(tile), body);
         }, 32, 4);
         const world::TileStreamPlanner tilePlanner;
+        world::TileStream<world::MapData> maps(downloadMap, 16, 2);
+        std::vector<world::TileKey> mapKeys;
+        world::MapWindow mapWindow{};
         // Start the current hangar's 3x3 terrain bubble immediately. Other
         // teleport destinations are not requested until the user selects one.
-        const auto initialTerrain = tilePlanner.visibleTiles(engineView->workshopLocation(), 0.0);
+        const auto initialTerrain = tilePlanner.streamTiles(engineView->workshopLocation(), 0.0);
         elevationTiles.retain(initialTerrain);
         elevationTiles.request(initialTerrain);
         std::vector<world::TileKey> previousVisibleTerrain;
@@ -521,10 +588,14 @@ int main(int argc, char** argv) {
                 const auto location = engineView->workshopLocation();
                 radioLocation = {location.latitude_deg, location.longitude_deg};
                 weather.setLocation(location);
+                elevationTiles.resetDelivery();
+                maps.resetDelivery();
+                mapWindow = {};
                 previousVisibleTerrain.clear();
             }
 #endif
 #ifdef ENGINE_VULKAN_VIEW
+            weather.follow(engineView->terrainCenter());
             const auto weatherNow = weather.sample();
             if (weatherNow.valid) {
                 engineView->setWeather(weatherNow);
@@ -538,13 +609,28 @@ int main(int argc, char** argv) {
                 audio.setWeatherSound({});
             }
             const double terrainDistance_m = engineView->terrainCameraDistance_m();
-            const auto visibleTerrain = tilePlanner.visibleTiles(engineView->workshopLocation(), terrainDistance_m);
+            auto visibleTerrain = tilePlanner.streamTiles(engineView->terrainCenter(), terrainDistance_m);
+            // Keep the dock reference request alive even if the player flies away immediately.
+            if (!engineView->planetOverview() && !engineView->terrainCalibrated()) {
+                const auto dock = world::tileFor(engineView->workshopLocation(), tilePlanner.settings().localZoom);
+                if (std::ranges::find(visibleTerrain, dock) == visibleTerrain.end()) visibleTerrain.push_back(dock);
+            }
             if (visibleTerrain != previousVisibleTerrain) {
-                elevationTiles.resetDelivery();
+                mapKeys.clear();
+                for (auto key : visibleTerrain)
+                    if (key.zoom == tilePlanner.settings().localZoom-2) mapKeys.push_back(key);
+                maps.retain(mapKeys);
+                for (auto& tile : mapWindow)
+                    if (tile && std::ranges::find(mapKeys,tile->key)==mapKeys.end()) tile.reset();
                 elevationTiles.retain(visibleTerrain);
+                engineView->evictTerrainTiles(visibleTerrain);
                 previousVisibleTerrain = visibleTerrain;
             }
             elevationTiles.request(visibleTerrain);
+            maps.request(mapKeys);
+            for (auto key : mapKeys)
+                if (auto tile = maps.takeReady(key)) mapWindow[world::MapTile::slot(key)] = *tile;
+            engineView->setMapWindow(mapWindow);
             for (std::size_t loaded = 0; loaded < 2; ++loaded) {
                 bool received = false;
                 for (const auto tile : visibleTerrain) {
@@ -556,7 +642,6 @@ int main(int argc, char** argv) {
                 }
                 if (!received) break;
             }
-            engineView->evictTerrainTiles(visibleTerrain);
             const double localRadius = tilePlanner.settings().localRadius_m;
             engineView->setTerrainLod(terrainDistance_m < localRadius * 0.35 ? 0
                                       : terrainDistance_m < localRadius ? 1
@@ -1065,7 +1150,7 @@ int main(int argc, char** argv) {
             data.audio.sampleRateReduced = audioRate.isReduced();
 #ifdef ENGINE_VULKAN_VIEW
             {
-                const auto location = engineView->workshopLocation();
+                const auto location = engineView->terrainCenter();
                 const auto sun = engineView->solarPosition();
                 data.world.location = engineView->workshopLocationName();
                 data.world.latitude = location.latitude_deg;
@@ -1076,6 +1161,8 @@ int main(int argc, char** argv) {
                 data.world.locationIndex = engineView->workshopLocationIndex();
                 data.world.locationCount = engineView->workshopLocationCount();
                 const auto weatherNow = weather.sample();
+                data.world.weatherStatus = weather.status();
+                data.world.weatherValid = weatherNow.valid;
                 if (weatherNow.valid) {
                     data.world.temperature_C = weatherNow.temperature_C;
                     data.world.relativeHumidity = weatherNow.relativeHumidity;

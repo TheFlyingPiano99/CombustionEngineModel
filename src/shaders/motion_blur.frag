@@ -45,6 +45,7 @@ layout(push_constant) uniform Blend {
     float upZ;
     float tanHalfFov;
     float aspect;
+    float eyeX,eyeY,eyeZ,lowCover,midCover,highCover,cloudBase,windX,windY,nearMeters;
 } blend;
 layout(location = 0) out vec4 pixel;
 
@@ -100,14 +101,17 @@ float skyHash(vec3 cell) {
     return fract(sin(dot(cell, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
 }
 
-vec3 atmosphereSky(ivec2 p) {
+vec3 viewRay(ivec2 p) {
     vec2 resolution = vec2(textureSize(scene, 0));
     vec2 ndc = ((vec2(p) + 0.5) / resolution) * 2.0 - 1.0;
     vec3 forward = vec3(blend.forwardX, blend.forwardY, blend.forwardZ);
     vec3 right = vec3(blend.rightX, blend.rightY, blend.rightZ);
     vec3 up = vec3(blend.upX, blend.upY, blend.upZ);
-    vec3 ray = normalize(forward + right * ndc.x * blend.aspect * blend.tanHalfFov
+    return normalize(forward + right * ndc.x * blend.aspect * blend.tanHalfFov
                          - up * ndc.y * blend.tanHalfFov);
+}
+
+vec3 atmosphereSky(vec3 ray) {
     vec3 sun = normalize(lighting.skyDirection.xyz);
     float sunElevation = sun.z;
     float daylight = smoothstep(-0.18, 0.12, sunElevation);
@@ -151,12 +155,82 @@ vec3 atmosphereSky(ivec2 p) {
     return max(color, vec3(0.0));
 }
 
+// Smoothly interpolate eight lattice samples rather than drawing voxel faces.
+vec4 lattice(vec4 p) {
+    p = fract(p * .1031);
+    p *= p + 33.33;
+    return fract(p * (p+p));
+}
+float cloudNoise(vec3 p) {
+    vec3 v = floor(p), f = fract(p);
+    f = f*f*(3.-2.*f);
+    vec4 keys = dot(v,vec3(1.,157.,113.)) + vec4(0.,1.,157.,158.);
+    vec4 corners = mix(lattice(keys),lattice(keys+113.),f.z);
+    vec2 rows = mix(corners.xz,corners.yw,f.x);
+    return mix(rows.x,rows.y,f.y);
+}
+
+vec3 cloudLayer(vec3 background, vec3 ray, float limit, float base, float height,
+                float coverage, float opacity, float scale) {
+    if (coverage<=0.) return background;
+    vec3 origin=vec3(blend.eyeX-blend.windX,blend.eyeY-blend.windY,blend.eyeZ);
+    float dz=abs(ray.z)<.0001 ? .0001 : ray.z;
+    vec2 t=(vec2(base,base+height)-origin.z)/dz;
+    float start=max(0.,min(t.x,t.y)), end=min(limit,max(t.x,t.y));
+    if (end<=start) return background;
+    vec3 sun=normalize(lighting.skyDirection.xyz);
+    float day=smoothstep(-.16,.16,sun.z);
+    float sunset=1.-smoothstep(.0,.32,abs(sun.z));
+    float glow=pow(max(0.,dot(ray,sun)),12.);
+    vec3 shade=mix(vec3(.016,.023,.048),vec3(.40,.49,.62),day);
+    vec3 light=mix(vec3(.07,.09,.16),vec3(1.,.98,.93),day);
+    light+=sunset*vec3(.44,.12,.02)+day*glow*vec3(.7,.57,.45);
+    float stride=(end-start)/8.;
+    vec3 sum=vec3(0);
+    float transmission=1.;
+    for(int i=0;i<8;i++) {
+        float distance=start+(float(i)+.5)*stride;
+        vec3 p=origin+ray*distance;
+        float h=(p.z-base)/height;
+        vec3 q=vec3(p.xy/scale,p.z/height*.74);
+        float n=.66*cloudNoise(q)+.24*cloudNoise(q*2.7+14.)+.1*cloudNoise(q*6.9-35.);
+        float profile=smoothstep(0.,.16,h)*(1.-smoothstep(.47,1.,h));
+        float density=smoothstep(.64,.86,n+.66*coverage-.15*(1.-profile))*profile;
+        density*=smoothstep(0.,.08,coverage)*(1.-smoothstep(18000.,36000.,distance));
+        float alpha=1.-exp(-density*opacity*min(stride/height,.65));
+        float lit=clamp(.24+.78*h-.29*density+.19*glow,0.,1.);
+        sum+=transmission*alpha*mix(shade,light,lit);
+        transmission*=1.-alpha;
+        if (transmission<.015) break;
+    }
+    return sum+transmission*background;
+}
+
 void main() {
     ivec2 p = ivec2(gl_FragCoord.xy);
     float depth = texelFetch(sceneDepth, p, 0).r;
-    vec3 background = depth >= 0.9999
-        ? atmosphereSky(p)
+    // Perspective depth compresses kilometre-scale terrain into the last
+    // fraction of the range. Only the untouched clear value is sky.
+    vec3 ray=viewRay(p);
+    vec3 background = depth >= 1.0
+        ? atmosphereSky(ray)
         : inkAndContact(p, texelFetch(scene, p, 0).rgb);
+    if (blend.lowCover+blend.midCover+blend.highCover>0.) {
+        float cosine=dot(ray,vec3(blend.forwardX,blend.forwardY,blend.forwardZ));
+        float farMeters=9100.+abs(blend.eyeZ);
+        float range=depth>=1. ? 36000. : blend.nearMeters /
+            (cosine*(1.-depth+depth*blend.nearMeters/farMeters));
+        // Composite back to front, including flights above or inside a layer.
+        if (ray.z>=0.) {
+            background=cloudLayer(background,ray,range,7200.,900.,blend.highCover,1.3,3800.);
+            background=cloudLayer(background,ray,range,3400.,1200.,blend.midCover,3.,2300.);
+            background=cloudLayer(background,ray,range,blend.cloudBase,780.,blend.lowCover,5.,1350.);
+        } else {
+            background=cloudLayer(background,ray,range,blend.cloudBase,780.,blend.lowCover,5.,1350.);
+            background=cloudLayer(background,ray,range,3400.,1200.,blend.midCover,3.,2300.);
+            background=cloudLayer(background,ray,range,7200.,900.,blend.highCover,1.3,3800.);
+        }
+    }
     if (blend.hasGlass != 0u) {
         vec4 glass = texelFetch(glassLayer, p, 0);
         background = glass.rgb + (1.0 - glass.a) * background;

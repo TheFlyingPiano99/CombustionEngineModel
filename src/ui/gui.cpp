@@ -1075,7 +1075,7 @@ namespace {
                 {DialogKind::readout, "SUN ELEVATION", format("%.1f DEG", world.solarElevation_deg),
                     world.solarElevation_deg, -90, 90, {}},
                 {DialogKind::readout, "AIR", world.weatherValid ? format("%.1f C  %.0f %% RH", world.temperature_C,
-                                                                         world.relativeHumidity * 100) : "WAITING FOR WEATHER",
+                                                                         world.relativeHumidity * 100) : world.weatherStatus,
                     world.temperature_C, -80, 65, {}},
                 {DialogKind::readout, "PRESSURE", format("%.2f KPA", world.pressure_kPa), world.pressure_kPa, 0, 120, {}},
                 {DialogKind::readout, "WIND", format("%.1f M/S  %.0f DEG", world.windSpeed_m_s, world.windDirection_deg),

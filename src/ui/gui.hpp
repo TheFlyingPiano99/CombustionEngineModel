@@ -126,6 +126,7 @@ struct EngineDashboardData {
         float precipitation_mm_h = 0;
         float snowfall_mm_h = 0;
         bool weatherValid = false;
+         std::string weatherStatus = "WAITING FOR WEATHER";
         bool planetOverview = false;
         std::size_t locationIndex = 0;
         std::size_t locationCount = 1;

@@ -19,6 +19,7 @@
 #include "workshop/test_stand.hpp"
 #include "workshop/view_settings.hpp"
 #include "world/planet_world.hpp"
+#include "world/map_tile.hpp"
 #include "world/weather_service.hpp"
 
 struct EngineSceneVertex {
@@ -74,18 +75,38 @@ public:
     void teleportWorkshop(std::size_t index) {
         planetWorld.teleportTo(index);
         terrainTiles.clear();
+        mapWindow = {};
         terrainMesh.clear();
+        terrainGrid.clear();
+        terrainCenter.reset();
         terrainReference_m = 0;
         terrainSourceReference_m = 0;
         terrainReferenceSet = false;
+        coarseDockHeight.reset();
         terrainMeshDirty = true;
     }
     void setWeather(world::WeatherSample reading) { weather = std::move(reading); }
     const world::WeatherSample& getWeather() const { return weather; }
+    void setWeatherEye(Vector3 eye) { weatherEye = eye; }
+    void setMapWindow(const world::MapWindow& maps) {
+        if (mapWindow != maps) {
+            mapWindow = maps;
+            terrainMeshDirty = true;
+        }
+    }
+    const auto& getMapWindow() const { return mapWindow; }
     void setTerrainTile(world::TerrainTile tile);
     void evictTerrainTiles(const std::vector<world::TileKey>& visible);
     void setTerrainLod(int lod);
     void setTerrainBase(float base_m);
+    // Returns the best currently streamed ground height in local scene units.
+    // Unloaded terrain falls back to the local shore/yard base so camera
+    // movement remains safe while a tile is arriving.
+    float terrainHeightAt(Vector3 localPosition) const;
+    world::Geodetic locationAt(Vector3 position) const;
+    bool terrainCalibrated() const { return terrainReferenceSet; }
+    const auto& terrainVertices() const { return terrainMesh; }
+    std::uint64_t terrainRevision() const { return terrainGeneration; }
     std::size_t terrainTileCount() const { return terrainTiles.size(); }
     void setPlanetOverview(bool enabled) { planetOverview = enabled; }
     bool getPlanetOverview() const { return planetOverview; }
@@ -252,6 +273,7 @@ private:
     void buildBoatExhaust();
     void buildWeatherEffects();
     void buildTerrain();
+    void buildMapObjects(float parentWidth);
     void buildPlanetGlobe();
     void resetCables(const EngineSceneState<float>& state, float propellerDiameter_m);
     void resetHangar(const EngineSceneState<float>& state, float propellerDiameter_m);
@@ -399,10 +421,19 @@ private:
     std::size_t shadowCasterStart = 0;
     world::PlanetWorld planetWorld;
     world::WeatherSample weather;
+    Vector3 weatherEye{};
+    world::MapWindow mapWindow{};
     std::unordered_map<world::TileKey, world::TerrainTile, world::TileKeyHash> terrainTiles;
     std::vector<EngineSceneVertex> terrainMesh;
+    std::uint64_t terrainGeneration = 0;
+    std::optional<world::TileKey> terrainCenter;
+    std::vector<float> terrainGrid;
+    int terrainCells = 0;
+    float terrainSpacing = 0;
+    Vector2 terrainCorner{};
     float terrainReference_m = 0;
     float terrainSourceReference_m = 0;
+    std::optional<float> coarseDockHeight;
     float terrainBase_m = 0;
     bool terrainReferenceSet = false;
     bool terrainMeshDirty = true;

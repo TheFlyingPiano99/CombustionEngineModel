@@ -2380,7 +2380,6 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     boatEnd = vertices.size();
     buildHangar(vertices, state);
     buildTerrain();
-    vertices.insert(vertices.end(), terrainMesh.begin(), terrainMesh.end());
     propellerVertexStart = vertices.size();
     getMovingPartTransforms(state, partTransforms);
     for (auto vertex : propellerVertices) {
@@ -2828,52 +2827,196 @@ Matrix EngineScene::getPropellerTransform(const EngineSceneState<float>& state) 
 
 void EngineScene::buildTerrain() {
     if (!terrainMeshDirty) return;
-    terrainMesh.clear();
+    ++terrainGeneration;
     terrainMeshDirty = false;
-    if (terrainTiles.empty() || !terrainReferenceSet) return;
-    const auto localPoint = [&](world::TileKey key, int x, int y, int last, float elevation) {
-        const auto location = world::tileCoordinate(key, double(x) / std::max(last, 1),
-                                                    double(y) / std::max(last, 1));
-        const auto local = planetWorld.localFrame().toLocal(world::LocalFrame::toEcef(location));
-        const float distance = std::hypot(local.east_m, local.north_m);
-        const float flatten = std::clamp((distance - 120.0f) / 300.0f, 0.0f, 1.0f);
-        const float levelledElevation = terrainBase_m
-            + (elevation - terrainReference_m - terrainBase_m) * flatten;
-        return meters(local.east_m, local.north_m, levelledElevation);
+    terrainMesh.clear();
+    terrainGrid.clear();
+    if (!terrainCenter || terrainTiles.empty() || terrainCenter->zoom < 2) return;
+    if (!terrainReferenceSet && !coarseDockHeight) return;
+
+    // One continuous ENU grid: each vertex samples the finest available source.
+    // Shared vertices prevent cracks and overlapping surfaces at LOD boundaries.
+    const auto middle = world::tileCenter(*terrainCenter);
+    const auto local = planetWorld.localFrame().toLocal(middle);
+    const auto east = planetWorld.localFrame().toLocal(world::tileCoordinate(*terrainCenter, 1, .5));
+    const float width = 2 * std::hypot(east.east_m-local.east_m, east.north_m-local.north_m);
+    terrainCells = terrainLod == 0 ? 192 : 96;
+    terrainSpacing = 9.96f * width * unitsPerMeter / terrainCells;
+    terrainCorner = {local.east_m * unitsPerMeter - terrainCells * terrainSpacing / 2,
+                     local.north_m * unitsPerMeter - terrainCells * terrainSpacing / 2};
+    const int row = terrainCells + 1;
+    terrainGrid.resize(row * row);
+    std::vector<Vector2> atlas(row*row);
+    terrainMesh.reserve(6 * terrainCells * terrainCells);
+    // Until the dock detail arrives, use the parent at the same coordinate
+    // instead of letting unordered tile arrival move the entire landscape.
+    const float datum = terrainReferenceSet ? terrainReference_m : *coarseDockHeight - terrainBase_m;
+    const auto point = [&](int x, int y) {
+        return Vector3{terrainCorner.x + x * terrainSpacing, terrainCorner.y + y * terrainSpacing,
+                       terrainGrid[y * row + x]};
     };
-    const auto terrainMaterial = [](world::TileKey key, float elevation) {
-        const auto style = world::stylizedLand(key, elevation < 0.8f);
-        if (elevation < 0.8f) {
-            return Vector4{0.08f + 0.05f * style.warmth, 0.28f + 0.15f * style.grass,
-                           0.38f + 0.18f * style.vegetation, 0};
+    // Sample the smooth ENU -> Mercator transform on an 8-cell lattice.
+    // Elevations remain sampled at every vertex; no geodetic solve per vertex.
+    constexpr int step=8;
+    const int side = world::tileSide(terrainCenter->zoom);
+    for (int y=0;y<=terrainCells;y+=step) {
+        for (int x=0;x<=terrainCells;x+=step) {
+            const auto geo = locationAt(point(x,y));
+            auto key = world::tileFor(geo, terrainCenter->zoom);
+            // Unwrap across tile boundaries before interpolation, including
+            // the antimeridian. Wrap only when addressing the GPU atlas.
+            const auto frac = world::tileUv(key,geo);
+            int offset = key.x-terrainCenter->x;
+            if (offset > side/2) offset -= side;
+            if (offset < -side/2) offset += side;
+            atlas[y*row+x] = {float((terrainCenter->x&15)+offset+frac[0])*.25f,
+                              float((terrainCenter->y&15)+key.y-terrainCenter->y+frac[1])*.25f};
         }
-        return Vector4{0.20f + 0.18f * style.warmth, 0.33f + 0.27f * style.grass,
-                       0.16f + 0.20f * style.vegetation, 0};
-    };
-    for (const auto& [key, tile] : terrainTiles) {
-        if (!tile.valid()) continue;
-        const int last = tile.samplesPerSide - 1;
-        const auto tileCenter = world::tileCenter(key);
-        const auto tileLocal = planetWorld.localFrame().toLocal(world::LocalFrame::toEcef(tileCenter));
-        const float tileDistance = std::hypot(tileLocal.east_m, tileLocal.north_m);
-        const int distanceLod = tileDistance < 900.0f ? 0 : tileDistance < 2200.0f ? 2 : 3;
-        const int stride = 1 << std::clamp(std::max(terrainLod, distanceLod), 0, 4);
-        for (int y = 0; y < last; y += stride) {
-            const int y1 = std::min(y + stride, last);
-            for (int x = 0; x < last; x += stride) {
-                const int x1 = std::min(x + stride, last);
-                const float e00 = tile.at(x, y), e10 = tile.at(x1, y);
-                const float e11 = tile.at(x1, y1), e01 = tile.at(x, y1);
-                const float average = 0.25f * (e00 + e10 + e11 + e01);
-                const Vector3 a = localPoint(key, x, y, last, e00);
-                const Vector3 b = localPoint(key, x1, y, last, e10);
-                const Vector3 c = localPoint(key, x1, y1, last, e11);
-                const Vector3 d = localPoint(key, x, y1, last, e01);
-                const auto normal = Vector3Normalize(Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(d, a)));
-                const auto material = terrainMaterial(key, average);
-                terrainMesh.insert(terrainMesh.end(), {{a, normal, material}, {b, normal, material}, {c, normal, material},
-                                                       {a, normal, material}, {c, normal, material}, {d, normal, material}});
+    }
+    for (int y=0;y<=terrainCells;++y) {
+        for (int x=0;x<=terrainCells;++x) {
+            const auto p=point(x,y);
+            const int left=std::min(x-x%step,terrainCells-step);
+            const int top=std::min(y-y%step,terrainCells-step);
+            const auto horizontal=[&](int i) {
+                return Vector2Lerp(atlas[i],atlas[i+step],float(x-left)/step);
+            };
+            const auto uv=Vector2Lerp(horizontal(top*row+left),horizontal((top+step)*row+left),float(y-top)/step);
+            atlas[y*row+x]=uv;
+            const int ix=int(std::floor(4*uv.x)), iy=int(std::floor(4*uv.y));
+            world::TileKey key{terrainCenter->zoom, ((terrainCenter->x&~15)+ix+side)%side,
+                               std::clamp((terrainCenter->y&~15)+iy,0,side-1)};
+            float u=4*uv.x-ix, v=4*uv.y-iy;
+            auto it = terrainTiles.find(key);
+            if (it == terrainTiles.end()) {
+                key = {key.zoom - 2, key.x / 4, key.y / 4};
+                it = terrainTiles.find(key);
+                u=uv.x-std::floor(uv.x);
+                v=uv.y-std::floor(uv.y);
             }
+            float z = terrainBase_m;
+            if (it != terrainTiles.end()) {
+                float height=it->second.sample(u,v);
+                // Terrarium includes seafloor bathymetry. Do not drape the
+                // water surface down into it, or flatten below-sea-level land.
+                if (height<0 && terrainCenter->zoom==world::StreamPolicy{}.localZoom) {
+                    constexpr int dim=world::MapTile::side;
+                    const int mx=int(std::floor(uv.x*dim)) & (dim*4-1);
+                    const int my=int(std::floor(uv.y*dim)) & (dim*4-1);
+                    const auto& map=mapWindow[my/dim*4+mx/dim];
+                    if (map && map->cover[(my%dim)*dim+mx%dim]==world::MapTile::water) height=0;
+                }
+                z = height - datum;
+            }
+            // Keep the existing yard and slipway exposed, including the water
+            // below floor level. Blend back into surveyed heights outside them.
+            const float dx = p.x / unitsPerMeter, dy = p.y / unitsPerMeter;
+            const float extent = std::max(std::abs(dx), std::abs(dy));
+            const float base = terrainBase_m - (dx >= hall.fore_m - 2 * terrainSpacing / unitsPerMeter ? 3.f : .15f);
+            const float blend = std::clamp((extent - 300.f) / 90.f, 0.f, 1.f);
+            terrainGrid[y * row + x] = std::lerp(base, z, blend) * unitsPerMeter;
+        }
+    }
+    for (int y = 0; y < terrainCells; ++y) {
+        for (int x = 0; x < terrainCells; ++x) {
+            const auto a = point(x,y), b = point(x+1,y), c = point(x+1,y+1), d = point(x,y+1);
+            const float slope = (std::abs(b.z-d.z) + std::abs(a.z-c.z)) / terrainSpacing;
+            const float tone = std::clamp(slope * .45f, 0.f, .75f);
+            const int i = y*row+x;
+            auto vertex = terrainMesh.size();
+            quad(terrainMesh,a,b,c,d,{0,0,tone,-8});
+            for (int j : {i,i+1,i+row+1,i,i+row+1,i+row})
+                terrainMesh[vertex++].material = {atlas[j].x,atlas[j].y,tone,-8};
+        }
+    }
+    if (terrainLod < 2) buildMapObjects(width*4);
+}
+
+void EngineScene::buildMapObjects(float parentWidth) {
+    // Choose the closest objects first, independent of download order.
+    struct Instance {
+        float distance2;
+        Vector3 p;
+        const world::MapTile::Building* house;
+        unsigned seed;
+    };
+    std::vector<Instance> houses, trees;
+    constexpr int side = world::MapTile::side;
+    const float radius = std::min(2400.f, parentWidth*1.1f);
+    const float halfGrid = terrainCells*terrainSpacing*.5f;
+    const Vector2 center{terrainCorner.x+halfGrid,terrainCorner.y+halfGrid};
+    for (const auto& map : mapWindow) {
+        if (!map) continue;
+        const auto corner = [&](float u,float v) {
+            const auto p = planetWorld.localFrame().toLocal(world::tileCoordinate(map->key,u,v));
+            return meters(p.east_m,p.north_m,0);
+        };
+        const auto nw=corner(0,0), ne=corner(1,0), sw=corner(0,1), se=corner(1,1);
+        const auto middle=Vector3Lerp(nw,se,.5f);
+        if (std::hypot(middle.x-center.x,middle.y-center.y)>(radius+.75f*parentWidth)*unitsPerMeter)
+            continue;
+        auto place = [&](float u,float v, const world::MapTile::Building* house, unsigned seed) {
+            auto p = Vector3Lerp(Vector3Lerp(nw,ne,u),Vector3Lerp(sw,se,u),v);
+            const float dx=(p.x-center.x)/unitsPerMeter, dy=(p.y-center.y)/unitsPerMeter;
+            const float d2=dx*dx+dy*dy;
+            if (d2>radius*radius || std::max(std::abs(p.x),std::abs(p.y))<310*unitsPerMeter) return;
+            (house ? houses : trees).push_back({d2,p,house,seed});
+        };
+        const auto seed = world::mixBits(unsigned(map->key.y*8192+map->key.x));
+        for (const auto& b:map->buildings) {
+            const int cell=int(b.v*side)*side+int(b.u*side);
+            if (map->cover[cell]!=world::MapTile::water) place(b.u,b.v,&b,world::mixBits(seed+cell));
+        }
+        for (int y=0;y<side;y+=4) for (int x=0;x<side;x+=4) {
+            auto bits=world::mixBits(seed+y*side+x);
+            const int px=x+(bits&3), py=y+((bits>>2)&3);
+            const auto cover=map->cover[py*side+px];
+            if (cover==world::MapTile::trees || (cover==world::MapTile::grass && (bits&240)==0))
+                place((px+.5f)/side,(py+.5f)/side,nullptr,bits);
+        }
+    }
+    auto nearest = [&](auto& items, std::size_t limit) {
+        if (terrainLod) limit /= 3;
+        if (items.size() <= limit) return;
+        std::ranges::nth_element(items,items.begin()+limit,{},&Instance::distance2);
+        items.resize(limit);
+    };
+    nearest(houses,3500);
+    nearest(trees,2500);
+    for (auto [distance,p,b,seed]:houses) {
+        p.z=terrainHeightAt(p);
+        const float h=b->height>0 ? b->height : 5.f+3*(seed%4);
+        const float l=b->length*parentWidth*.5f, w=b->width*parentWidth*.5f;
+        const auto rotation=MatrixRotateZ(b->angle);
+        const float tint=.04f*(seed%5);
+        box(terrainMesh,Vector3Add(p,meters(0,0,h*.5f-1)),meters(l,w,h*.5f+1),
+            {.68f+tint,.59f+tint,.45f+tint,0},rotation);
+        const auto roof = [&](float x,float y,float dz=0) {
+            return Vector3Add(p,Vector3Transform(meters(x,y,h+dz),rotation));
+        };
+        const float rise=std::min(w*.5f,3.f);
+        const auto a=roof(-l,-w), c=roof(l,w), d=roof(-l,w), e=roof(l,-w);
+        const auto left=roof(-l,0,rise),right=roof(l,0,rise);
+        const Vector4 clay=seed&1 ? Vector4{.53f,.21f+tint,.13f,0} : Vector4{.27f,.32f,.34f,0};
+        quad(terrainMesh,a,e,right,left,clay);
+        quad(terrainMesh,left,right,c,d,clay);
+        tri(terrainMesh,d,a,left,clay);
+        tri(terrainMesh,e,c,right,clay);
+    }
+    for (auto [distance,p,unused,seed]:trees) {
+        p.z=terrainHeightAt(p);
+        const float h=6.f+float(seed%10), w=h*.34f;
+        box(terrainMesh,Vector3Add(p,meters(0,0,h*.23f)),meters(.29f,.29f,h*.28f),{.29f,.18f,.10f,0});
+        const auto top=Vector3Add(p,meters(0,0,h)), root=Vector3Add(p,meters(0,0,.24f*h));
+        const Vector4 leaf{.14f,.32f+.02f*((seed>>8)%9),.12f,0};
+        const std::array<Vector3,4> ring{meters(w,0,h*.56f),meters(0,w,h*.56f),
+                                         meters(-w,0,h*.56f),meters(0,-w,h*.56f)};
+        auto prev=Vector3Add(p,ring.back());
+        for (auto offset:ring) {
+            auto next=Vector3Add(p,offset);
+            tri(terrainMesh,prev,next,top,leaf);
+            tri(terrainMesh,next,prev,root,leaf);
+            prev=next;
         }
     }
 }
@@ -3519,40 +3662,8 @@ void EngineScene::buildSmoke() {
 void EngineScene::buildWeatherEffects() {
     if (!weather.valid) return;
 
-    // A compact local voxel volume is rasterized by the existing translucent
-    // Vulkan pass. The volume follows the local tangent frame; only its
-    // density is streamed from weather, so it remains cheap at every planet
-    // location and does not allocate a world-sized cloud texture.
-    constexpr int cloudX = 12, cloudY = 12, cloudZ = 4;
-    const auto hash = [](std::uint32_t value) {
-        value ^= value >> 16;
-        value *= 0x7feb352dU;
-        value ^= value >> 15;
-        value *= 0x846ca68bU;
-        return value ^ (value >> 16);
-    };
-    const auto noise = [&](int x, int y, int z) {
-        const auto location = getGlobalLocation();
-        std::uint32_t seed = std::uint32_t((location.latitude_deg + 90) * 1000)
-                           ^ std::uint32_t((location.longitude_deg + 180) * 1000) * 2654435761U;
-        seed ^= std::uint32_t(x * 73856093) ^ std::uint32_t(y * 19349663) ^ std::uint32_t(z * 83492791);
-        return float(hash(seed)) / float(std::numeric_limits<std::uint32_t>::max());
-    };
-    for (int z = 0; z < cloudZ; ++z) {
-        for (int y = 0; y < cloudY; ++y) {
-            for (int x = 0; x < cloudX; ++x) {
-                const float n = noise(x, y, z);
-                const float coverage = std::clamp(weather.cloudCover, 0.0f, 1.0f);
-                if (n < 0.42f + 0.48f * (1 - coverage)) continue;
-                const float alpha = 0.06f + 0.16f * coverage * (0.5f + 0.5f * n);
-                const float px = (float(x) - 0.5f * (cloudX - 1)) * 4.0f;
-                const float py = (float(y) - 0.5f * (cloudY - 1)) * 4.0f;
-                const float pz = 14.0f + float(z) * 2.4f + 0.5f * n;
-                box(vertices, meters(px, py, pz), meters(2.05f, 2.05f, 1.25f),
-                    {0.80f, 0.85f, 0.92f, alpha});
-            }
-        }
-    }
+    // Clouds are integrated in the sky pass. Keep precipitation near the observer.
+    const auto hash = world::mixBits;
 
     const float rain = std::max(weather.precipitation_mm_h, weather.snowfall_mm_h);
     if (rain < 0.03f) return;
@@ -3569,16 +3680,15 @@ void EngineScene::buildWeatherEffects() {
         const float phase = std::fmod(simulationTime / duration + u, 1.0f);
         const float x = -26.0f + 52.0f * v + weather.windEast_m_s * phase * horizontalScale;
         const float y = -34.0f + 68.0f * u + weather.windNorth_m_s * phase * horizontalScale;
-        const float top = 17.0f - phase * fallSpeed * duration;
+        const float top = (1.f-phase)*fallSpeed*duration-3.f;
         if (snow) {
             const float size = 0.035f + 0.045f * v;
-            box(vertices, meters(x, y, top), meters(size, size, size),
+            box(vertices, Vector3Add(weatherEye,meters(x, y, top)), meters(size, size, size),
                 {0.92f, 0.96f, 1.0f, 0.45f * intensity});
         } else {
             const float length = 0.35f + 0.45f * std::clamp(weather.windSpeed_m_s / 12.0f, 0.0f, 1.0f);
-            const Vector3 from = meters(x, y, top);
-            const Vector3 to = meters(x + weather.windEast_m_s * 0.025f,
-                                     y + weather.windNorth_m_s * 0.025f, top - length);
+            const Vector3 from = Vector3Add(weatherEye,meters(x, y, top));
+            const Vector3 to = Vector3Add(from,meters(weather.windEast_m_s*.025f,weather.windNorth_m_s*.025f,-length));
             tube(vertices, from, to, 0.012f * unitsPerMeter, 0.007f * unitsPerMeter,
                  {0.45f, 0.68f, 0.92f, 0.36f * intensity}, false, 6);
         }
@@ -3939,15 +4049,15 @@ EngineScene::~EngineScene() = default;
 
 void EngineScene::setTerrainTile(world::TerrainTile tile) {
     if (!tile.valid()) return;
-    if (!terrainReferenceSet && world::tileContains(tile.key, getGlobalLocation())) {
+    if (!terrainCenter) terrainCenter = tile.key;
+    if (tile.key.zoom == world::StreamPolicy{}.localZoom - 2 && world::tileContains(tile.key, getGlobalLocation())) {
         const auto uv = world::tileUv(tile.key, getGlobalLocation());
-        const float fx = float(uv[0] * (tile.samplesPerSide - 1));
-        const float fy = float(uv[1] * (tile.samplesPerSide - 1));
-        const int x = int(std::floor(fx)), y = int(std::floor(fy));
-        const float tx = fx - x, ty = fy - y;
-        const float low = tile.at(x, y) * (1 - tx) + tile.at(x + 1, y) * tx;
-        const float high = tile.at(x, y + 1) * (1 - tx) + tile.at(x + 1, y + 1) * tx;
-        terrainSourceReference_m = low * (1 - ty) + high * ty;
+        coarseDockHeight = tile.sample(uv[0], uv[1]);
+    }
+    if (!terrainReferenceSet && tile.key.zoom == world::StreamPolicy{}.localZoom
+        && world::tileContains(tile.key, getGlobalLocation())) {
+        const auto uv = world::tileUv(tile.key, getGlobalLocation());
+        terrainSourceReference_m = tile.sample(uv[0], uv[1]);
         terrainReference_m = terrainSourceReference_m - terrainBase_m;
         terrainReferenceSet = true;
     }
@@ -3956,21 +4066,14 @@ void EngineScene::setTerrainTile(world::TerrainTile tile) {
 }
 
 void EngineScene::evictTerrainTiles(const std::vector<world::TileKey>& visible) {
-    const auto oldSize = terrainTiles.size();
-    const bool removedReference = terrainReferenceSet && std::ranges::any_of(
-        terrainTiles, [&visible, this](const auto& entry) {
-            return std::find(visible.begin(), visible.end(), entry.first) == visible.end()
-                && world::tileContains(entry.first, getGlobalLocation());
-        });
-    std::erase_if(terrainTiles, [&visible](const auto& entry) {
-        return std::find(visible.begin(), visible.end(), entry.first) == visible.end();
+    // The dock datum is a scalar, not a dependency on a resident tile.
+    const auto center = visible.empty() ? std::optional<world::TileKey>{} : std::optional{visible.front()};
+    if (terrainCenter != center) terrainMeshDirty = true;
+    terrainCenter = center;
+    const auto removed = std::erase_if(terrainTiles, [&visible](const auto& entry) {
+        return std::ranges::find(visible, entry.first) == visible.end();
     });
-    if (removedReference) {
-        terrainReference_m = 0;
-        terrainSourceReference_m = 0;
-        terrainReferenceSet = false;
-    }
-    if (terrainTiles.size() != oldSize || removedReference) terrainMeshDirty = true;
+    if (removed) terrainMeshDirty = true;
 }
 
 void EngineScene::setTerrainLod(int lod) {
@@ -3984,20 +4087,49 @@ void EngineScene::setTerrainLod(int lod) {
 void EngineScene::setTerrainBase(float base_m) {
     if (std::abs(base_m - terrainBase_m) < 1e-5f) return;
     terrainBase_m = base_m;
+    terrainMeshDirty = true;
     if (terrainReferenceSet) {
         terrainReference_m = terrainSourceReference_m - terrainBase_m;
-        terrainMeshDirty = true;
     }
+}
+
+world::Geodetic EngineScene::locationAt(Vector3 position) const {
+    // Invert the horizontal projection used by the renderer. Account for
+    // curvature as the free camera moves away from the dock tangent point.
+    const auto& frame = planetWorld.localFrame();
+    world::LocalPosition local{position.x / unitsPerMeter, position.y / unitsPerMeter, 0};
+    local.up_m = -(local.east_m * local.east_m + local.north_m * local.north_m) / 12742000.f;
+    auto geo = world::FloatingOrigin::fromEcef(frame.toEcef(local));
+    geo.height_m = 0;
+    return geo;
+}
+
+float EngineScene::terrainHeightAt(Vector3 p) const {
+    const float floor = terrainBase_m * unitsPerMeter;
+    if (terrainGrid.empty()) return floor;
+    const float x = (p.x - terrainCorner.x) / terrainSpacing;
+    const float y = (p.y - terrainCorner.y) / terrainSpacing;
+    if (x < 0 || y < 0 || x >= terrainCells || y >= terrainCells) return floor;
+    const int row = terrainCells + 1, i = int(y) * row + int(x);
+    const float tx = x - int(x), ty = y - int(y);
+    const float a = terrainGrid[i], b = terrainGrid[i+1], c = terrainGrid[i+row+1], d = terrainGrid[i+row];
+    // Match the exact diagonal and planar triangles submitted to Vulkan.
+    const float height = tx > ty ? a + tx*(b-a) + ty*(c-b) : a + ty*(d-a) + tx*(c-d);
+    return std::max(std::abs(p.x),std::abs(p.y)) < 300*unitsPerMeter ? std::max(floor,height) : height;
 }
 
 void EngineScene::setGlobalLocation(world::Geodetic location) {
     if (!location.valid()) throw std::invalid_argument("Invalid workshop location");
     planetWorld.setLocation(location);
+    mapWindow = {};
     terrainTiles.clear();
     terrainMesh.clear();
+    terrainGrid.clear();
+    terrainCenter.reset();
     terrainReference_m = 0;
     terrainSourceReference_m = 0;
     terrainReferenceSet = false;
+    coarseDockHeight.reset();
     terrainMeshDirty = true;
 }
 
@@ -4841,7 +4973,7 @@ void EngineScene::updateLighting(const EngineSceneState<float>& state) {
 /*
     The hall and its surroundings: a plank floor, timber posts and bowstring trusses under an arched roof of
     corrugated iron with skylights, the crane runway the lamp hangs from, the slid-back doors, a slipway into the
-    sea in front, the yard round it and hills beyond; and the clutter of a works - a bench with its vice and tools,
+    sea in front, the yard round it; and the clutter of a works - a bench with its vice and tools,
     a toolbox and spanners, oil drums, crates, a ladder, a spare propeller, the ground power cart and the
     instrument desk the cables run to.
 */
@@ -4947,25 +5079,6 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
         rod(mesh, {x,y-3,z+6}, {x-5,y+11,z+8}, .068f,slate);
         rod(mesh, {x-5,y+11,z+8}, {x-5,y+11,z+1}, .055f,slate);
         block(mesh, {x-5,y+11,z+1}, {.19f,.24f,.32f}, slate);
-    }
-
-    // Hills round the bay, low islands out to sea, hazy with distance.
-    constexpr int hills = 64;
-    const auto hillRadius = [](int k) { return 230 + 40 * hash01(std::uint32_t(k % hills) * 7u + 1u); };
-    const auto hillHeight = [](int k) {
-        const float angle = tau * float(k) / hills;
-        const float seaward = std::clamp(std::cos(angle) * 1.4f - 0.2f, 0.0f, 1.0f);
-        return (14 + 34 * hash01(std::uint32_t(k % hills) * 31u + 5u)) * (1 - 0.8f * seaward);
-    };
-    for (int i = 0; i < hills; ++i) {
-        const float a0 = tau * float(i) / hills, a1 = tau * float(i + 1) / hills;
-        const float r0 = hillRadius(i), r1 = hillRadius(i + 1);
-        const Vector3 base0 = meters(r0 * std::cos(a0), r0 * std::sin(a0), sea);
-        const Vector3 base1 = meters(r1 * std::cos(a1), r1 * std::sin(a1), sea);
-        const Vector3 top0 = meters(1.05f * r0 * std::cos(a0), 1.05f * r0 * std::sin(a0), sea + hillHeight(i));
-        const Vector3 top1 = meters(1.05f * r1 * std::cos(a1), 1.05f * r1 * std::sin(a1), sea + hillHeight(i + 1));
-        const float haze = 0.15f * hash01(std::uint32_t(i) * 3u);
-        face(mesh, base0, base1, top1, top0, Vector3Negate(base0), {0.42f + haze, 0.55f + haze, 0.52f + haze, 0.6f});
     }
 
     // The frame: posts and knee braces along the walls, a bowstring truss on every bay line, purlins between.

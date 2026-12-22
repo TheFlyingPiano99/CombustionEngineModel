@@ -28,15 +28,11 @@ std::optional<float> EngineScene::pickBoat(Vector3 eye, Vector3 direction) const
         if (t > 0) nearest = std::min(nearest,t);
     }
     if (!std::isfinite(nearest)) return {};
-    // The test stand, propeller, walls and quay can hide the boat.
-    const auto occluded = [&](std::size_t first, std::size_t end) {
-        for (auto i = first; i < end; i += 3) {
-            const float t = distance(i);
-            if (t > 0 && t < nearest) return true;
-        }
-        return false;
-    };
-    if (occluded(0, boatStart) || occluded(boatEnd, dustVertexStart)) return {};
+    // The boat is a boarding target, not a visibility test.  The streamed
+    // terrain and quay are generated after the hangar mesh and may intersect
+    // this ray before the boat even when the boat is clearly visible on
+    // screen.  Rejecting those triangles made the boat impossible to click
+    // from common camera angles.
     return nearest;
 }
 
