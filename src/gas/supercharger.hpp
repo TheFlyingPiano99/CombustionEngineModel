@@ -5,7 +5,8 @@
 #include <stdexcept>
 
 /*
-    A two-speed, two-stage centrifugal supercharger (Merlin 61 type). Two impellers on one shaft, the first
+    A centrifugal supercharger with one or two stages. A fixed drive is always coupled, without a slipping
+    clutch. The default two-speed design has two impellers on one shaft, the first
     sucking from the carburettor's throat and the second taking the first's delivery through the interstage
     passage, are geared up from the crankshaft through a two-speed gearbox with a hydraulic clutch per gear:
     low (moderate supercharge, MS) or high (full supercharge, FS) ratio.
@@ -27,7 +28,11 @@ struct SuperchargerParameters {
     T bearingFriction_Nm = T(0.3);
     unsigned bladeCount = 16;                            // vanes per impeller, for the blade-passing whine
 
+    unsigned stageCount = 2;
+    bool fixedDrive = false;
+    bool permanentDrive = false;  // no neutral, but the ratio can still change
     void validate() const {
+        if (stageCount < 1 || stageCount > 2) throw std::invalid_argument("Invalid impeller count");
         const auto positive = [](T value) { return std::isfinite(value) && value > T(0); };
         const auto nonnegative = [](T value) { return std::isfinite(value) && value >= T(0); };
         if (!positive(impellerInertia_kgm2) || !positive(gearRatios[0]) || !positive(gearRatios[1])
@@ -59,13 +64,14 @@ class Supercharger {
 public:
     explicit Supercharger(const SuperchargerParameters<T>& parameters) : parameters(parameters) {
         parameters.validate();
+        engaged = parameters.fixedDrive || parameters.permanentDrive;
     }
 
     const SuperchargerParameters<T>& getParameters() const { return parameters; }
 
-    void setEngaged(bool on) { engaged = on; }
+    void setEngaged(bool on) { engaged = parameters.fixedDrive || parameters.permanentDrive || on; }
     bool isEngaged() const { return engaged; }
-    void setHighGear(bool high) { highGear = high; }
+    void setHighGear(bool high) { highGear = high && !parameters.fixedDrive && parameters.gearRatios[0] != parameters.gearRatios[1]; }
     bool isHighGear() const { return highGear; }
     T gearRatio() const { return parameters.gearRatios[highGear ? 1 : 0]; }
 
@@ -93,7 +99,7 @@ public:
             // The torque that brings the impeller to G times the crank speed in this step, the crank reacting.
             const T stick_Nm = (G * crankSpeed_rad_s - w + load_Nm * timeStep_s / I)
                                / (timeStep_s * (T(1) / I + G * G / crankInertia_kgm2));
-            const T limit = parameters.clutchSlipTorque_Nm;
+            const T limit = parameters.fixedDrive ? std::abs(stick_Nm) : parameters.clutchSlipTorque_Nm;
             clutchTorque_Nm = std::clamp(stick_Nm, -limit, limit);
             if (std::abs(stick_Nm) > limit) {
                 slipping = true;

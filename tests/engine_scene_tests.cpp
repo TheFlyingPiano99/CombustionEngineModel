@@ -1,0 +1,102 @@
+#include "editor/engine_document.hpp"
+#include "render/engine_scene.hpp"
+#include <iostream>
+
+namespace {
+    constexpr float u = test_stand::unitsPerMeter;
+
+    void require(bool condition, const char* message) {
+        if (!condition) throw std::runtime_error(message);
+    }
+
+    // Look for a continuous shaft wall in the opaque hub geometry. The case,
+    // a cap at either end or the X-ray selection highlight must not count.
+    bool hasShaft(const EngineScene& scene, const ShaftLayout<float>& shaft) {
+        const auto& mesh = scene.getPropellerVertices();
+        const float start = std::min(shaft.from_m[0], shaft.to_m[0]);
+        const float end = std::max(shaft.from_m[0], shaft.to_m[0]);
+        for (std::size_t i = 0; i < scene.getHubVertexCount(); i += 3) {
+            float lo = end, hi = start;
+            bool wall = true;
+            for (int j = 0; j < 3; ++j) {
+                const auto p = mesh[i+j].position;
+                lo = std::min(lo, p.x / u);
+                hi = std::max(hi, p.x / u);
+                wall &= std::abs(std::hypot(p.y, p.z) / u - shaft.radius_m) < 1e-5f;
+            }
+            if (wall && lo <= start + 1e-5f && hi >= end - 1e-5f) return true;
+        }
+        return false;
+    }
+
+    void checkStand(const EngineLayout<float>& layout, bool radial) {
+        const auto mount = test_stand::radialMount(layout);
+        require(bool(mount) == radial, "Wrong stand adapter for cylinder layout");
+        if (!mount) return;
+        require(shellContains(layout.shell, {mount->rearX_m, 0, mount->caseRadius_m}, 1e-5f),
+                "Rear adapter must meet the crankcase");
+        for (const auto& c : layout.cylinders) {
+            require(mount->rearX_m < c.axialPosition_m - .5f*c.bore_m, "Ring overlaps a cylinder");
+            require(mount->clearance_m > -c.point(c.headDistance_m())[2] + c.bore_m,
+                    "Beam must clear the lower heads");
+        }
+    }
+}
+
+int main(int argc, char** argv) try {
+    require(argc == 2, "Expected engine directory");
+    auto scene = std::make_unique<EngineScene>();
+    scene->setEngineerEnabled(false);
+    scene->setSmokeLines(false);
+    scene->setWing(false);
+    for (auto name : engine_document::stockNames) {
+        std::cout << name << std::endl;
+        const auto doc = engine_document::load<float>(std::filesystem::path(argv[1]) / (std::string(name) + ".xml"));
+        auto engine = doc.assemble(doc.design);
+        auto state = engine.getEngineSceneState(doc.exhaustPipes, doc.tailpipes, true);
+        state.model = doc.model;
+        const auto& layout = *state.layout;
+        const auto shaft = std::ranges::find(layout.shafts, ShaftRole::propeller, &ShaftLayout<float>::role);
+        require(shaft != layout.shafts.end(), "Missing stock output shaft");
+        checkStand(layout, name == "continental-r975-c4");
+
+        state.propellerAngle_rad = 1.2f;
+        const Vector3 hub{state.propellerHubX_m * u, 0, 0};
+        const auto mount = doc.propeller.hubGeometry();
+        require(shaft->to_m[0] >= state.propellerHubX_m - mount.rear * state.propellerDiameter_m * .5f,
+                "Stock shaft must reach the hub back plate");
+        require(Vector3Distance(Vector3Transform(hub, scene->getPropellerTransform(state)), hub) < 1e-5f,
+                "The shutter must place the hub on the output axis, even above a lowered crank");
+        state.block.orientation_rad = {.004f, -.002f, .001f};
+        state.block.position_m = {.001f, 0, -.002f};
+        for (bool xray : {false, true}) {
+            scene->setXRay(xray);
+            scene->build(state);
+            require(hasShaft(*scene, *shaft), "Output shaft missing from rotor");
+            std::vector<Matrix> transforms;
+            scene->getMovingPartTransforms(state, transforms);
+            const auto pose = scene->getPropellerTransform(state);
+            for (Vector3 p : {hub, Vector3{0,1,0}, Vector3{0,0,1}})
+                require(Vector3Distance(Vector3Transform(p, transforms.front()), Vector3Transform(p, pose)) < 1e-5f,
+                        "Shutter and opaque rotor disagree under block motion");
+        }
+
+        view_settings::XRayGroups groups;
+        groups[view_settings::XRayGroup::drive] = false;
+        scene->setXRayGroups(groups);
+        scene->build(state);
+        require(!hasShaft(*scene, *shaft), "Hidden drive still visible");
+        scene->setXRayGroups({});
+
+        const auto removed = *shaft;
+        auto stripped = std::make_shared<EngineLayout<float>>(layout);
+        std::erase_if(stripped->shafts, [](const auto& s) { return s.role == ShaftRole::propeller; });
+        state.layout = stripped;
+        scene->setXRay(false);
+        scene->build(state);
+        require(!hasShaft(*scene, removed), "A removed shaft must not be redrawn as hub hardware");
+    }
+} catch (const std::exception& e) {
+    std::cerr << e.what() << std::endl;
+    return 1;
+}

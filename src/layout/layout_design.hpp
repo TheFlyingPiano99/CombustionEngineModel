@@ -169,7 +169,7 @@ std::size_t encloseInterior(EngineLayout<T>& layout) {
         }
     }
     if (const auto& blower = layout.supercharger) {
-        for (std::size_t stage = 0; stage < 2; ++stage) {
+        for (std::size_t stage = 0; stage < blower->stageCount; ++stage) {
             const auto& c = blower->impellerCentre_m[stage];
             const T r = blower->impellerRadius_m[stage];
             const auto sampler = [&](const Visit<T>& visit) {

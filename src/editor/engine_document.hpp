@@ -2,6 +2,8 @@
 #include <array>
 #include <filesystem>
 #include <string_view>
+#include <variant>
+#include "mechanics/measured_assembly.hpp"
 #include "engine/combustion_engine.hpp"
 #include "editor/engine_schematic.hpp"
 #include "layout/gauge_ranges.hpp"
@@ -15,6 +17,7 @@ namespace engine_document {
             FuelComposition<T> charge;
             T volume_m3, wall_K, capacity_J_K, conductance_W_K, ambient_K;
             bool reservoir;
+            T gasWallRate_per_s = T(10);
         };
         struct Passage {
             std::size_t from, to;
@@ -27,14 +30,20 @@ namespace engine_document {
         struct Scavenging {
             std::size_t crankcase, transfer;
             T compression, width_m, edgeDrop;
+            // Piston-controlled exhaust and pressure-operated reed, when fitted.
+            std::optional<std::size_t> exhaustPort, reed;
+            T exhaustWidth_m{}, exhaustEdgeDrop{};
         };
         struct Blower {
             SuperchargerParameters<T> parameters;
             std::size_t first, second;
+            std::optional<CoolantSystemParameters<T>> chargeCooling;
         };
         struct Ignition {
             unsigned magnetos;
             T cycle_rad, advance_rad, duration_rad, voltage_V, corner_rad_s, drag_Nm;
+            std::vector<DistributorCircuit> distributors;
+            T additionalAdvance_rad{}, fullAdvanceThrottle = T(1);
         };
 
         std::string name;
@@ -65,6 +74,7 @@ namespace engine_document {
         std::optional<ElectricalParameters<T>> electrical;
         EngineLayout<T> layout;
         std::vector<engine_schematic::CardEdit> drawing;
+        std::shared_ptr<const MeasuredAssembly> reference;
 
         CombustionEngine<T> assemble(const engine_editor::Design<T>& dimensions) const;
     };
@@ -74,10 +84,14 @@ namespace engine_document {
     template<class T = float>
     BasicDocument<T> load(const std::filesystem::path& path);
     // Only the order and file names are built in. Never cache a drawing between desk selections.
-    inline constexpr std::array<std::string_view, 3> stockNames{"v8", "v12", "two-stroke"};
+    inline constexpr std::array<std::string_view, 8> stockNames{
+        "v8", "v12", "two-stroke", "ford-gaa", "allison-v1710-f3r", "continental-r975-c4", "jacobsen-ge12b", "packard-v1650-7"};
     inline Document loadStock(const std::filesystem::path& directory, std::size_t index) {
         return load(directory / (std::string(stockNames.at(index)) + ".xml"));
     }
 
+    using Drawing = std::variant<Document, MeasuredAssembly>;
+    Drawing loadDrawing(const std::filesystem::path& path, bool inspect = false);
+    void save(const MeasuredAssembly& document, const std::filesystem::path& path);
     void save(const Document& document, const std::filesystem::path& path);
 }

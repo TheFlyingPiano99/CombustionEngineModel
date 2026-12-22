@@ -49,6 +49,12 @@ inline spatial::Positions soundPositions(const EngineLayout<float>& layout,
         if (v.role == VesselRole::oilPump) positions[spatial::oil] = v.centre_m;
         if (v.role == VesselRole::coolantPump) positions[spatial::water] = v.centre_m;
     }
+    positions[spatial::oilSpray] = fluidEscapePoint(layout, true);
+    positions[spatial::coolantSpray] = fluidEscapePoint(layout, false);
+    if (layout.reductionGear) {
+        for (int i = 0; i < spatial::sourceCount; ++i)
+            if (i != spatial::propeller && i != spatial::contact) positions[i][2] -= layout.reductionGear->outputHeight_m();
+    }
     return positions;
 }
 
@@ -145,6 +151,7 @@ private:
                 }
                 // The propeller sound follows the propeller's speed and the power it turns into slipstream.
                 audio.setPumpSpeeds(engine.pumpSoundSpeeds());
+                audio.setLeaks(engine.fluidSoundState());
                 audio.setPropellerOperatingPoint(engine.getDriveshaftRPM(), engine.getDriveshaftLoadPower_W());
                 if (const auto blades = pendingBlades.exchange(0))
                     audio.configurePropeller(engine.getPropellerParameters()->diameter_m, blades);

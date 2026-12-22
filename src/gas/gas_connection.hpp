@@ -63,6 +63,7 @@ public:
 
     // One explicit step: the orifice flow evaluated at the current state is applied for deltaTime.
     // Return value is mass entering the first component; rate is positive toward the second.
+    void setOneWay(bool enabled) { oneWay = enabled; }
     T exchangeGas(T deltaTime) {
         if (!std::isfinite(deltaTime) || deltaTime < T(0) || deltaTime > T(10)) {
             throw std::invalid_argument("Invalid gas exchange timestep");
@@ -125,6 +126,10 @@ public:
             return T(0);
         }
         const bool firstIsUpstream = deliveredPressure > secondPressure;
+        if (oneWay && !firstIsUpstream) {
+            massFlowRate_kg_s = T(0);
+            return T(0);
+        }
         auto& upstream = firstIsUpstream ? first : second;
         auto& downstream = firstIsUpstream ? second : first;
         const T upstreamPressure = firstIsUpstream ? deliveredPressure : secondPressure;
@@ -191,6 +196,7 @@ private:
     friend class CombustionEngine<T>;
     PipeComponent<T>* firstComponent;
     PipeComponent<T>* secondComponent;
+    bool oneWay = false;
     T openingArea_m2;
     T dischargeCoefficient;
     T massFlowRate_kg_s = T(0);

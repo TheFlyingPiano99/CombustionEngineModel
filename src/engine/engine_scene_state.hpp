@@ -1,5 +1,6 @@
 #pragma once
 #include "layout/propeller_geometry.hpp"
+#include "hydraulics/fluid_loss.hpp"
 #include <array>
 #include <memory>
 #include <optional>
@@ -40,6 +41,7 @@ struct EngineSceneState {
         T temperature_K{};
         T pressure_kPa{};
         T flow_m3_s{};
+        FluidInventory inventory;
     };
 
     struct Coolant {
@@ -47,6 +49,7 @@ struct EngineSceneState {
         T flow_m3_s{};           // through the radiator
         T radiatorOpening{};
         bool boiling = false;
+        FluidInventory inventory;
     };
 
     struct LiquidSpan {
@@ -118,6 +121,7 @@ struct EngineSceneState {
 
     EngineSceneModel model = EngineSceneModel::v8;
     double time_s{};
+    std::vector<bool> leadSparking;
     EngineBlockPose<T> block;
     T crankshaftAngle_rad{};
     // The crank angle within the valve cycle: crankshaftAngle_rad plus whole turns, over two turns for a four-stroke,
@@ -132,6 +136,7 @@ struct EngineSceneState {
     T propellerChordScale = T(1);
     BladeType bladeType = BladeType::standard;
     BladeMaterial bladeMaterial = BladeMaterial::aluminium;
+    bool socketedWood = false;
     SpinnerShape spinner = SpinnerShape::ogive;
     bool variablePitch = true;
     T propellerHubX_m{};
@@ -152,6 +157,7 @@ struct EngineSceneState {
     std::vector<T> valveLift_m;             // per layout valve, the physics' lift (EngineLayout::valves)
     std::optional<Lubrication> lubrication;
     std::optional<Coolant> coolant;
+    std::optional<Coolant> chargeCoolant;
     std::optional<FuelSupply> fuelSupply;
     std::optional<Starter> starter;
     std::optional<Supercharger> supercharger;

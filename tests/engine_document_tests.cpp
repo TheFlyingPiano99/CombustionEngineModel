@@ -259,15 +259,27 @@ void checkRemoval(Document d) {
             auto before = checkpoint();
             const auto action = *panel.deletion();
             const auto removed = apply(layout, action);
-            require(removed.front() == part && count(layout, kind) + 1 == count(*original, kind),
+            const auto gone = std::ranges::count(removed,kind,&PartRef::kind);
+            require(removed.front() == part && count(layout, kind) + gone == count(*original, kind),
                     "Every selectable component must be removable");
+            if (kind == PartKind::electricDevice) {
+                const auto leads = std::ranges::count_if(original->wires, [&](const auto& wire) {
+                    return wire.from == i || wire.to == i;
+                });
+                require(layout.wires.size() + leads == original->wires.size(), "Detached electrical leads");
+            }
+            if (kind == PartKind::cylinder && original->cylinders.size() > 1)
+                require(layout.pipes.size() + 2 <= original->pipes.size(), "Intake and exhaust still hanging");
+            if (kind == PartKind::supercharger ||
+                (kind == PartKind::vessel && original->vessels[i].role == VesselRole::carburettor))
+                require(layout.pipes.size() < original->pipes.size(), "Detached induction pipes");
             // Exercise the full solver/history round trip once per role, not for each identical wire or cylinder.
             if (action.part.ordinal > 0) continue;
             engine.setLayout(layout);
             panel.record(action);
             history.commit(std::move(before));
             const auto scene = engine.getEngineSceneState(d.exhaustPipes, d.tailpipes, true);
-            require(count(*scene.layout, kind) + 1 == count(*original, kind), "Deletion must reach the scene");
+            require(count(*scene.layout, kind) + gone == count(*original, kind), "Deletion must reach the scene");
             for (const auto& v : scene.layout->valves)
                 require(v.cylinder < scene.layout->cylinders.size(), "Dangling valve after deletion");
             const auto graph = engine_schematic::makeGraph(scene);
@@ -280,7 +292,7 @@ void checkRemoval(Document d) {
                 engine.setLayout(*target->layout);
                 panel = target->panel;
                 history.commit(std::move(current), step);
-                require(count(*engine.getEngineLayout(), kind) == count(*original, kind) - (step > 0),
+                require(count(*engine.getEngineLayout(), kind) == count(*original, kind) - (step > 0 ? gone : 0),
                         "Undo and redo must restore the exact component count");
             }
             require(panel.relocate(*engine.getEngineLayout()) == part, "Undo must restore selection");
@@ -295,8 +307,10 @@ void checkRemoval(Document d) {
     const auto file = std::filesystem::current_path() / "disassembled-test.xml";
     if (d.layout.valves.size() > 1) {
         apply(d.layout, DeleteEdit{keyOf(d.layout, {PartKind::valve, 0})});
-        save(d, file);
-        auto test = load(file);
+        const auto valveFile = std::filesystem::current_path() / "valve-removal-test.xml";
+        save(d, valveFile);
+        auto test = load(valveFile);
+        std::filesystem::remove(valveFile);
         auto rebuilt = test.assemble(test.design);
         const auto scene = rebuilt.getEngineSceneState(d.exhaustPipes, d.tailpipes, true);
         require(scene.layout->valves.size() + 1 == original->valves.size() &&
@@ -377,7 +391,210 @@ void checkDyno(const Document& d, bool full) {
     std::filesystem::remove(dir);
 }
 
+void checkHistoricalStart(const std::filesystem::path& path, unsigned count) {
+    auto d = std::get<Document>(loadDrawing(path));
+    require(d.reference && d.reference->cylinders.size() == count, "Expected live assembly with matching plates");
+    const auto copy = path.filename().replace_extension(".live.xml");
+    save(d, copy);
+    auto loaded = load(copy);
+    std::filesystem::remove(copy);
+    require(loaded.reference && loaded.reference->plates.front().pngHex == d.reference->plates.front().pngHex,
+            "Saving a running design lost its plates");
+
+    auto e = loaded.assemble(loaded.design);
+    const auto layout = e.getEngineLayout();
+    {
+        using namespace engine_editor;
+        auto stripped = *layout;
+        apply(stripped, DeleteEdit{keyOf(stripped, {PartKind::cylinder, 0})});
+        require(stripped.pipes.size() + 2 <= layout->pipes.size(), "Detached historical ports");
+    }
+    require(!layout->incomplete && layout->cylinders.size() == count, "Wrong number of working cylinders");
+    for (const auto& c : layout->cylinders) {
+        require(std::abs(c.bore_m - d.reference->bore_in * .0254) < 1e-6 &&
+                std::abs(c.stroke_m - d.reference->stroke_in * .0254) < 1e-6, "Wrong live cylinder dimensions");
+    }
+    if (loaded.blower && loaded.blower->parameters.permanentDrive) {
+        const auto points = performance::grid({}, 0, 0, true, false, true);
+        require(points.size() == 30 && std::ranges::all_of(points, [](auto& p) { return p.boost == 1 || p.boost == 2; }),
+                "A permanent two-speed drive has no neutral");
+        e.setSuperchargerEngaged(false);
+        e.setSuperchargerHighGear(true);
+        require(e.getSuperchargerStatus()->engaged && e.getSuperchargerStatus()->highGear, "High range unavailable");
+        e.setSuperchargerHighGear(false);
+        e.setThrottle(.5f);
+        require(std::abs(e.getAdditionalAdvance_rad() - 16.f*std::numbers::pi_v<float>/180) < 1e-5,
+                "Spark linkage must reach full advance at half lever");
+        e.setThrottle(d.throttleOpening);
+        require(layout->valves.size() == 48 && layout->ignitionLeads.size() == 24 && layout->forkBank == -1 &&
+                layout->reductionGear && std::abs(layout->reductionGear->ratio() - d.ratio) < 1e-5 &&
+                e.getChargeCoolingState() && e.getChargeCoolingState()->inventory.capacity_kg !=
+                    e.getCoolantState()->inventory.capacity_kg, "Missing drive, ignition or independent cooler");
+        auto detached = *layout;
+        using namespace engine_editor;
+        apply(detached, DeleteEdit{keyOf(detached, {PartKind::cylinder, 0})});
+        require(detached.ignitionLeads.size() == 22, "Cylinder deletion must disconnect both magnetos");
+    } else if (loaded.blower) {
+        const auto points = performance::grid({}, 0, 0, true, true);
+        require(points.size() == 15 && std::ranges::all_of(points, [](auto& p) { return p.boost == 3; }),
+                "Fixed drive must not sweep unavailable gears");
+        e.setSuperchargerEngaged(false);
+        require(e.getSuperchargerStatus()->engaged && loaded.blower->parameters.stageCount == 1,
+                "Geared blower must stay coupled");
+    }
+    e.switchOffElectricalSystems();
+    e.setBatteryMaster(true);
+    e.setGroundPower(true);
+    e.setElectricLoadSwitch(ElectricDeviceRole::starterMotor, true);
+    e.setFuelPumpEnabled(true);
+    for (std::size_t i = 0; i < e.getMagnetoCount(); ++i) e.setMagnetoEnabled(i, true);
+    const auto advance = [&](int seconds) {
+        for (int step = 0; step < 50000 * seconds; ++step) e.evolveState(.00002f);
+    };
+    if (e.hasInertiaStarter()) {
+        e.setInertiaStarterSwitch(InertiaStarterSwitch::wind);
+        advance(10);
+        e.setInertiaStarterSwitch(InertiaStarterSwitch::engage);
+    } else {
+        e.setElectricLoadSwitch(ElectricDeviceRole::starterMotor, false);
+        e.setStarterEngaged(true);
+        e.evolveState(.00002f);
+        require(e.getStarterTorque_Nm() == 0, "Disconnected motor delivered starting torque");
+        e.setElectricLoadSwitch(ElectricDeviceRole::starterMotor, true);
+        e.evolveState(.00002f);
+        require(e.getElectricalStatus()->starterCurrent_A > 0, "Direct starter drew no current");
+    }
+    advance(1);
+    if (e.hasInertiaStarter()) e.setInertiaStarterSwitch(InertiaStarterSwitch::neutral);
+    else e.setStarterEngaged(false);
+    advance(1);
+    e.recordPerformance(d.intake);
+    e.setThrottle(.35f);
+    const auto before = e.performanceTotals();
+    advance(1);
+    const auto after = e.performanceTotals();
+    const auto scene = e.getEngineSceneState(d.exhaustPipes, d.tailpipes, true);
+    require(scene.layout && after.work > before.work && after.fuel > before.fuel && e.getCranckshaftRPM() > 400,
+            "Engine must burn fuel and turn a load with the starter released");
+    std::cout << d.name << " unassisted: " << e.getCranckshaftRPM() << " RPM" << std::endl;
+}
+
+void checkMeasuredDrawings(const std::filesystem::path& dir) {
+    // Differentiate the linkage independently of the torque/inertia equations.
+    for (double angle = 0; angle < 6.28; angle += .17) {
+        const auto pose = [&](double t) { return ArticulatedRod<double>::solve(t, t - 2.094, 1.84, .385); };
+        const double h = .00001;
+        const auto a = pose(angle-h), b = pose(angle), c = pose(angle+h);
+        require(std::abs(b.dropSlope + (c.wrist-a.wrist)/(2*h)) < 1e-8 &&
+                std::abs(b.dropCurvature - (c.dropSlope-a.dropSlope)/(2*h)) < 1e-8, "Master rod derivatives");
+    }
+    const auto loadMeasured = [&](const char* file, unsigned count, double computedCubicInches) {
+        checkHistoricalStart(dir / file, count);
+        auto m = std::get<MeasuredAssembly>(loadDrawing(dir / file, true));
+        require(m.cylinders.size() == count && std::abs(m.displacementLitres()/.016387064-computedCubicInches) < .00001,
+                "Bore and stroke must reproduce geometric displacement");
+        require(m.plates.size() >= 2 && !m.limits.empty() && !m.details.empty(), "Missing equipment or sections");
+        auto path = std::filesystem::path(file).replace_extension(".roundtrip.xml");
+        save(m,path);
+        auto copy = std::get<MeasuredAssembly>(loadDrawing(path));
+        std::filesystem::remove(path);
+        require(copy.plates.size() == m.plates.size() && copy.plates.back().png() == m.plates.back().png() &&
+                copy.drives.front().turnsPerCrank == m.drives.front().turnsPerCrank, "Document lost drawing data");
+        return m;
+    };
+    require(std::holds_alternative<Document>(loadDrawing(dir/"v8.xml")), "Normal engine load dispatch");
+    auto packard = loadMeasured("packard-v1650-7.xml",12,1648.959152016);
+    require(packard.cylinders[1].id == "6B" && packard.ratedRPM == 3000, "Incorrect Merlin reference");
+    auto ford = loadMeasured("ford-gaa.xml",8,1099.306101);
+    require(ford.cylinders[1].phase_deg == 120 && ford.cylinders[2].phase_deg == 180,
+            "Do not replace 60-degree flat-plane sequence with evenly spaced sparks");
+    const auto allison = loadMeasured("allison-v1710-f3r.xml",12,1710.597200);
+    const auto& c = allison.cylinders[1];
+    const auto overlap = allison.events(c,c.phase_deg-360);
+    require(c.id == "2R" && overlap.inlet && overlap.exhaust && !allison.events(c,c.phase_deg+386).exhaust &&
+            allison.drives.front().turnsPerCrank*allison.ratedRPM == 1300, "F3R timing and reduction");
+    const auto radial = loadMeasured("continental-r975-c4.xml",9,971.930227);
+    require(radial.cylinders[5].id == "2" && radial.cylinders[5].axis_deg == 40 &&
+            radial.cylinders[5].phase_deg == 400, "Physical and firing order differ");
+    require(radial.throwAzimuth(radial.cylinders[2],44) == radial.throwAzimuth(radial.cylinders[8],44) &&
+            std::abs(std::sin(*ford.throwAzimuth(ford.cylinders.front(),0))-.5) < 1e-8 &&
+            std::abs(std::sin(*allison.throwAzimuth(allison.cylinders.front(),90))+std::sqrt(.75)) < 1e-8,
+            "Crank rotation and shared radial throw");
+    const auto ge = loadMeasured("jacobsen-ge12b.xml",1,4.712389);
+    require(ge.period() == 360 && !ge.timing && std::abs(ge.meanPistonSpeed(3000)-3.81)<1e-6,
+            "Two-stroke must not inherit poppet timing");
+    require(ford.distributors[0].outputs == std::vector<unsigned>{1,3,5,7} &&
+            ford.distributors[1].outputs == std::vector<unsigned>{2,4,6,8}, "Independent ignition banks");
+    const auto dropAngle = ge.distributors.front().advanceRadians(.0381,2);
+    require(std::abs(2.5-.5*std::cos(dropAngle)-std::sqrt(4-.25*std::pow(std::sin(dropAngle),2)) - .125/1.5) < 1e-8,
+            "Piston-travel spark datum must respect rod length");
+    auto running = loadStock(dir,0);
+    running.ignition.distributors = {{"A",DistributorCircuit::Datum::degreesBTDC,28,12,{1,4,6,7}},
+                                     {"B",DistributorCircuit::Datum::degreesBTDC,34,12,{8,3,5,2}}};
+    const auto circuitFile = std::filesystem::path("ignition.roundtrip.xml");
+    save(running,circuitFile);
+    running = load(circuitFile);
+    std::filesystem::remove(circuitFile);
+    require(running.ignition.distributors.size() == 2 && running.assemble(running.design).getMagnetoCount() == 2,
+            "Running assemblies must accept distinct timing and output banks");
+    running.ignition.distributors[0].outputs[1] = 3;
+    bool rejected = false;
+    try { running.assemble(running.design); } catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected,"A lead connected to a cylinder out of phase must be rejected");
+    const auto rejects = [](const MeasuredAssembly& bad) {
+        try { bad.validate(); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    ford.cylinders[1].phase_deg = 0;
+    require(rejects(ford), "Ambiguous firing sequence accepted");
+    ford.cylinders[1].phase_deg = 120;
+    ford.plates[0].pngHex.replace(32,8,"7fffffff");
+    require(rejects(ford), "Unbounded drawing size accepted");
+}
+
+void checkPropellerDrawings() {
+    PropellerParameters<double> p{.diameter_m = 3.048};
+    p.bladeCount = 2;
+    p.selectBlade(BladeType::naca10);
+    const auto mid = bladeSection(p.bladeType, .70f);
+    const auto foil = bladeProfile(mid, .5f);
+    require(std::abs(mid.chordFraction * 5 - .657) < 1e-6 &&
+            std::abs(2*foil.halfThickness - .08) < 1e-6 &&
+            std::abs(foil.camber - .05516*.297) < 1e-6, "NACA RM L8E11 table I and 16-series ordinates");
+    const auto inboard = bladeSection(p.bladeType, .30f);
+    const auto tip = bladeSection(p.bladeType, .95f);
+    for (double beta : {0., 30., 65.}) {
+        const double ratio = p.pitchRatioAt75(beta*p.pitchControl.degree);
+        require(std::abs((bladeAngle(inboard,ratio)-bladeAngle(tip,ratio))/p.pitchControl.degree - 30.12) < .0001,
+                "Collective must not flatten the published twist distribution");
+    }
+    const auto navy = bladeSection(BladeType::navyI, 10.89f/49);
+    const auto surface = bladeProfile(navy, .3f);
+    require(std::abs(navy.chordFraction*49 - 7.19) < 1e-5 &&
+            std::abs((surface.camber+surface.halfThickness)*7.19 - 1.742) < 1e-5 &&
+            std::abs((surface.halfThickness-surface.camber)*7.19 - 1.040) < 1e-5,
+            "VE-7 I figure 4 and table I ordinates");
+    for (auto type : {BladeType::navyI, BladeType::navyB, BladeType::navyD, BladeType::naca10}) {
+        p.selectBlade(type);
+        p.bladeCount = 2;
+        const auto pair = p.bladeMass();
+        require(pair.mass_kg > 0 && pair.polar_kgm2 > 0, "Empty reference blade");
+        for (auto spinner : {SpinnerShape::none, SpinnerShape::ogive, SpinnerShape::rounded, SpinnerShape::tapered})
+            for (bool variable : {false,true}) for (unsigned n = 2; n <= 8; ++n) {
+                p.spinner = spinner;
+                p.variablePitch = variable;
+                p.bladeCount = n;
+                p.validate();
+                const auto hub = p.hubGeometry();
+                require(hub.bore < hub.radius*std::sin(std::numbers::pi/n) &&
+                        std::abs(p.bladeMass().polar_kgm2 - n*.5*pair.polar_kgm2) < 1e-7,
+                        "Blade count and mounting must be independent of drawing selection");
+            }
+    }
+}
+
 int main(int argc, char** argv) try {
+    checkPropellerDrawings();
     const auto slender = spinnerProfile(SpinnerShape::tapered);
     const auto normal = spinnerProfile(SpinnerShape::ogive);
     const auto round = spinnerProfile(SpinnerShape::rounded);
@@ -388,6 +605,7 @@ int main(int argc, char** argv) try {
     checkMasterVolume();
     checkWorkshopSound();
     const std::filesystem::path dir(argv[1]);
+    checkMeasuredDrawings(dir);
     CFD_simulation flow({.targetCellCount = 1000});
     const auto air = Atmosphere::altitude(3000);
     flow.setAtmosphere(air);
@@ -447,6 +665,7 @@ int main(int argc, char** argv) try {
                              deviceKey(d.layout.electricDevices.size() - 1)});
         d.name = "Custom A & B";
         d.propeller.material = BladeMaterial::wood;
+        d.propeller.socketedWood = true;
         d.propeller.bladeCount = 5;
         d.propeller.variablePitch = false;
         d.propeller.spinner = SpinnerShape::tapered;
@@ -466,6 +685,7 @@ int main(int argc, char** argv) try {
         require(prop.material == BladeMaterial::wood && std::abs(rebuilt.getDriveshaft()->getMomentOfInertia_kgm2()
                     - (d.hubShaftInertia + d.propeller.bladeMass().polar_kgm2)) < 1e-5f, "Reload must derive blade inertia once");
         require(copy.name == d.name && copy.drawing.at(0).label == "B<1>" && copy.drawing[0].position == d.drawing[0].position
+            && prop.socketedWood && !prop.hubGeometry().integralWood
             && prop.bladeCount == 5 && prop.bladeType == BladeType::paddle && prop.spinner == SpinnerShape::tapered
             && prop.pitchToDiameter == .75f && !prop.variablePitch, "Edited drawing lost in XML");
         std::ifstream input(temp);

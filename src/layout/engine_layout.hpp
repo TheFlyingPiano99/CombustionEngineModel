@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include "mechanics/articulated_rod.hpp"
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -35,6 +36,10 @@ struct CylinderLayout {
     T clearanceHeight_m{};            // clearance volume over the piston area
     unsigned number = 0;              // as stamped on the block (Cylinder::getNumber)
 
+    T knuckleRadius_m{}; // zero for the master or a conventional rod
+    ArticulatedRod<T> articulation(T crank) const {
+        return ArticulatedRod<T>::solve(crank,crank+crankOffset_rad,rodLength_m/stroke_m,knuckleRadius_m/stroke_m);
+    }
     T crankRadius_m() const { return stroke_m / T(2); }
     // Piston pin to crown.
     T crownHeight_m() const { return T(0.3) * bore_m; }
@@ -57,6 +62,7 @@ struct CylinderLayout {
 
     // Slider-crank kinematics of the physics model (CrankshaftConnection).
     T pistonPinDistance_m(T crankAngle_rad) const {
+        if (knuckleRadius_m != 0) return stroke_m*articulation(crankAngle_rad).wrist;
         const T angle = crankAngle_rad + crankOffset_rad;
         const T r = crankRadius_m();
         const T s = r * std::sin(angle);
@@ -65,6 +71,10 @@ struct CylinderLayout {
     // The crank pin. The crankshaft turns right-handed about +x (its angular momentum and the propeller's, from
     // +z toward -y), so a cylinder's pin lies along its axis at top dead centre and then swings toward -y.
     LayoutPoint<T> crankPin(T crankAngle_rad) const {
+        if (knuckleRadius_m != 0) {
+            const auto pose = articulation(crankAngle_rad);
+            return point(stroke_m*pose.axial,stroke_m*pose.lateral*(bankAngle_rad < 0 ? -1 : 1));
+        }
         const T angle = bankAngle_rad - crankAngle_rad - crankOffset_rad;
         return {axialPosition_m, crankRadius_m() * std::sin(angle), crankRadius_m() * std::cos(angle)};
     }
@@ -169,6 +179,8 @@ constexpr engine_components::Symbol symbolOf(ShaftRole role) {
     return none;
 }
 
+enum class CamRow { both, inlet, exhaust };
+
 template<class T>
 struct ShaftLayout {
     ShaftRole role = ShaftRole::crankshaft;
@@ -176,6 +188,7 @@ struct ShaftLayout {
     LayoutPoint<T> to_m{};
     T radius_m{};
     T speedRatio = T(1);                 // its speed over the crankshaft's (camshafts and accessories)
+    CamRow camRow = CamRow::both;
 };
 
 // A plain bearing or rolling bearing around a shaft, along x.
@@ -197,9 +210,13 @@ struct ReductionGearLayout {
     T ringRadius_m{};
     T width_m{};
     unsigned planetCount = 3;
+    // Nonzero pinion count selects an external spur pair. The two pitch
+    // radii then describe the pinion and driven wheel rather than sun/ring.
+    unsigned pinionTeeth = 0, drivenTeeth = 0;
+    T outputHeight_m() const { return pinionTeeth ? sunRadius_m + ringRadius_m : T(0); }
 
     T planetRadius_m() const { return (ringRadius_m - sunRadius_m) / T(2); }
-    T ratio() const { return T(1) + ringRadius_m / sunRadius_m; }
+    T ratio() const { return pinionTeeth ? T(drivenTeeth) / pinionTeeth : T(1) + ringRadius_m / sunRadius_m; }
 };
 
 enum class VesselRole { oilTank, oilPump, oilCooler, coolantPump, radiator, headerTank, carburettor, fuelPump };
@@ -243,6 +260,10 @@ struct SuperchargerLayout {
     std::array<T, 2> impellerRadius_m{};
     T impellerWidth_m{};
     unsigned bladeCount = 16;
+    unsigned stageCount = 2;
+    // Independent pumped loop, in traversal order from the pump through
+    // the charge coolers, remote core and back to the pump.
+    std::optional<PipeRoute<T>> coolingLoop;
 };
 
 // A spur gear of the timing train, its axis along x; its pitch circle meshes with its neighbours'.
@@ -436,6 +457,12 @@ struct EngineLayout {
     std::vector<ShaftLayout<T>> shafts;
     std::vector<BearingLayout<T>> bearings;
     std::vector<VesselLayout<T>> vessels;
+    struct IgnitionLead {
+        unsigned magneto{}, cylinderNumber{};
+        std::vector<LayoutPoint<T>> path_m;
+    };
+    std::vector<IgnitionLead> ignitionLeads;
+    int forkBank{}; // sign of the bank with forked big ends, zero for conventional rods
     std::optional<ReductionGearLayout<T>> reductionGear;
     std::optional<StarterLayout<T>> starter;
     std::optional<SuperchargerLayout<T>> supercharger;
@@ -455,28 +482,68 @@ struct EngineLayout {
     std::optional<GovernorLayout<T>> governor; // derived from the fitted hub, shaft and oil ports
 };
 
+// Common acoustic and visible origin in block coordinates, including edited layouts.
 template<class T>
-bool camDrivesValve(const EngineLayout<T>& layout, const ShaftLayout<T>& shaft, const ValveLayout<T>& valve) {
-    return shaft.role == ShaftRole::camshaft && valve.cylinder < layout.cylinders.size()
-        && std::abs(layout.cylinders[valve.cylinder].bankAngle_rad - std::atan2(shaft.from_m[1], shaft.from_m[2])) < T(0.05);
+LayoutPoint<T> fluidEscapePoint(const EngineLayout<T>& layout, bool oil) {
+    const auto roles = oil ? std::array{VesselRole::oilPump, VesselRole::oilCooler, VesselRole::oilTank}
+                           : std::array{VesselRole::headerTank, VesselRole::radiator, VesselRole::coolantPump};
+    for (auto role : roles) {
+        const VesselLayout<T>* highest = nullptr;
+        for (const auto& vessel : layout.vessels) {
+            if (vessel.role != role) continue;
+            if (!highest || vessel.centre_m[2] + vessel.halfSize_m[2] >
+                            highest->centre_m[2] + highest->halfSize_m[2]) highest = &vessel;
+        }
+        if (!highest) continue;
+        auto point = highest->centre_m;
+        const auto& half = highest->halfSize_m;
+        if (role == VesselRole::oilPump || role == VesselRole::coolantPump) {
+            point[0] += T(.82) * half[0]; // rim of the pump cover
+            point[2] += T(1.13) * std::min(half[1], half[2]);
+        } else {
+            point[2] += half[2];
+            if (role == VesselRole::headerTank) point[2] += T(.14) * std::min(half[0], half[1]);
+        }
+        return point;
+    }
+    return {};
 }
 
-// Axial offset and drawn head diameter; intake valves come before exhaust valves on each bore.
+template<class T>
+bool camDrivesValve(const EngineLayout<T>& layout, const ShaftLayout<T>& shaft, const ValveLayout<T>& valve) {
+    if (shaft.role != ShaftRole::camshaft || valve.cylinder >= layout.cylinders.size()) return false;
+    if (shaft.camRow != CamRow::both && valve.exhaust != (shaft.camRow == CamRow::exhaust)) return false;
+    const auto& c = layout.cylinders[valve.cylinder];
+    const T angle = std::atan2(shaft.from_m[1], shaft.from_m[2]);
+    return std::cos(c.bankAngle_rad - angle) > std::cos(shaft.camRow == CamRow::both ? T(.05) : T(.16));
+}
+
+// A four-valve head has two rows across the bore, rather than four undersized discs in a line.
+template<class T>
+T valveRowOffset(const EngineLayout<T>& layout, std::size_t index) {
+    const auto& v = layout.valves[index];
+    if (std::ranges::count(layout.valves, v.cylinder, &ValveLayout<T>::cylinder) <= 2) return 0;
+    return (v.exhaust ? T(.22) : T(-.22)) * layout.cylinders[v.cylinder].bore_m;
+}
+
+// Axial offset and drawn head diameter within a row.
 template<class T>
 std::pair<T, T> valveSpot(const EngineLayout<T>& layout, std::size_t index) {
     const auto& valve = layout.valves[index];
     const T bore = layout.cylinders[valve.cylinder].bore_m;
+    const bool paired = valveRowOffset(layout, index) != 0;
     std::size_t before = 0, count = 0;
     for (std::size_t j = 0; j < layout.valves.size(); ++j) {
         const auto& other = layout.valves[j];
-        if (other.cylinder == valve.cylinder) {
+        if (other.cylinder == valve.cylinder && (!paired || other.exhaust == valve.exhaust)) {
             before += other.exhaust < valve.exhaust || (other.exhaust == valve.exhaust && j < index);
             ++count;
         }
     }
-    const T spacing = T(0.88) * bore / T(count);
+    const T span = (paired ? T(.8) : T(.88)) * bore;
+    const T spacing = span / T(count);
     const T diameter = valve.diameter_m > 0 ? valve.diameter_m : T(0.4) * bore;
-    return {spacing * (T(before) + T(0.5)) - T(0.44) * bore,
+    return {spacing * (T(before) + T(0.5)) - span / 2,
             std::min({diameter, T(0.9) * spacing, T(0.42) * bore})};
 }
 

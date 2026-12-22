@@ -3009,6 +3009,11 @@ void spatialAudioTracksCamera() {
 void bladeMassLoadsOnlyTheOutputShaft() {
     auto engine = loadEngine("v8.xml");
     auto p = *engine.getPropellerParameters();
+    // This regression compares the original aluminium planform against the
+    // old wood and paddle variants, independent of the current V8 fitment.
+    p.material = BladeMaterial::aluminium;
+    p.bladeType = BladeType::standard;
+    engine.reconfigurePropeller(p);
     const auto* shaft = engine.getDriveshaft();
     const auto* crank = engine.getCrankshaft();
     const auto* gear = engine.getTransmission();
@@ -3054,6 +3059,7 @@ void v12GovernorAndEjectorPaths() {
     const auto rpm = engine.getCranckshaftRPM();
     auto revised = prop;
     revised.bladeCount = 5;
+    revised.diameter_m = 3.048f;
     revised.pitchToDiameter += .05f;
     revised.spinner = SpinnerShape::tapered;
     engine.reconfigurePropeller(revised);
@@ -3247,6 +3253,81 @@ void electricPumpsLoadTheBusAndDimTheHangarLamp() {
     require(running.getElectricalStatus()->generatorOnline, "The generator must be on line");
     require(brightest - darkest > 0.02, "Generator and cart in parallel must make the hangar lamp flicker");
 }
+void pressurisedFluidsEscapeAndCanBeServiced() {
+    auto engine = loadEngine<float>("v8.xml");
+    engine.switchOffElectricalSystems();
+    const auto run = [&](float kelvin, float speed) {
+        engine.soakAtTemperature_K(kelvin);
+        for (int i = 0; i < 250; ++i) {
+            engine.getCrankshaft()->setSpeed_rad_s(speed);
+            engine.evolveState(1e-5f);
+        }
+        return engine.fluidSoundState();
+    };
+    const auto normal = run(300, 180);
+    require(normal[0].level() == 1 && normal[1].level() == 1, "Normal relief recirculates oil");
+    const auto cold = run(275, 480);
+    require(cold[0].rate() > 0 && cold[0].level() < 1 && cold[1].level() == 1,
+            "Cold overspeed lifts the oil pump seal without losing coolant");
+    const auto hot = run(408, 0);
+    require(hot[0].rate() == 0 && hot[0].level() == cold[0].level(), "Resealing must not restore lost oil");
+    require(hot[1].airborne_kg_s > 0 && hot[1].liquid_kg_s > 0 && hot[1].level() < 1,
+            "Hot coolant vents through the cap even with a stopped pump");
+    const auto hotter = run(420, 0);
+    require(hotter[1].rate() > hot[1].rate() && hotter[1].airborne_kg_s / hotter[1].rate()
+            > hot[1].airborne_kg_s / hot[1].rate(), "Superheat increases both discharge and steam share");
+    for (const auto& fluid : hotter)
+        near(fluid.remaining_kg + fluid.liquidLost_kg + fluid.airborneLost_kg, fluid.capacity_kg, 1e-10,
+             "Expelled droplets and aerosol must balance the tank");
+    const auto scene = engine.getEngineSceneState({0, 0}, {0, 0});
+    require(scene.coolant->inventory.level() == hotter[1].level() &&
+            scene.lubrication->inventory.level() == hotter[0].level(), "The scene must see the actual lost mass");
+    engine.replenishFluids(true, false);
+    require(engine.getLubricationState()->inventory.level() == 1 &&
+            engine.getCoolantState()->inventory.level() == hotter[1].level(), "Oil service is independent");
+    engine.replenishFluids(false, true);
+    require(engine.getCoolantState()->inventory.level() == 1, "Coolant can be refilled");
+    auto fresh = loadEngine<float>("v8.xml");
+    for (const auto& fluid : fresh.fluidSoundState())
+        require(fluid.level() == 1 && fluid.rate() == 0, "A fresh assembly starts full and quiet");
+
+    engine.setAtmosphere(Atmosphere{});
+    require(run(385, 0)[1].rate() == 0, "The V8 cap holds at 385 K at sea level");
+    engine.setAtmosphere(Atmosphere::altitude(4500));
+    require(run(385, 0)[1].rate() > 0, "Lower outside pressure must allow earlier venting");
+
+    // Exhaust a small charge quickly, then drive the actual network dry and refilled.
+    auto small = drawing<float>("v8.xml");
+    small.coolant->coolantMass_kg = .0001f;
+    auto dry = small.assemble(small.design);
+    dry.setRadiatorOpening(1);
+    dry.soakAtTemperature_K(420);
+    for (int i = 0; i < 400; ++i) {
+        dry.getCrankshaft()->setSpeed_rad_s(120);
+        dry.evolveState(1e-5f);
+    }
+    require(dry.getCoolantState()->inventory.remaining_kg == 0 &&
+            dry.getCoolantState()->radiatorFlow_m3_s == 0, "Empty jackets must lose coolant circulation");
+    dry.soakAtTemperature_K(330);
+    dry.replenishFluids(false, true);
+    dry.evolveState(1e-5f);
+    require(dry.getCoolantState()->radiatorFlow_m3_s > 0, "Refilling must restore circulation without reset");
+
+    FluidInventory tiny(.01);
+    tiny.discharge(1, 200000, 100000, 1000, .001, .2, 1);
+    require(tiny.pickup() == 0 && tiny.remaining_kg == 0, "Discharge stops at an empty pickup");
+    tiny.discharge(1, 200000, 100000, 1000, .001, .2, 1);
+    require(tiny.rate() == 0, "A dry loop cannot keep emitting steam");
+    WorkshopSound sound;
+    sound.setLeaks(hot);
+    double energy = 0;
+    for (int i = 0; i < 4800; ++i) energy += std::abs(sound.process(1.0 / 48000));
+    require(energy > 1, "Escaping coolant must be audible");
+    sound.setLeaks(normal);
+    for (int i = 0; i < 24000; ++i) sound.process(1.0 / 48000);
+    require(sound.process(1.0 / 48000) == 0, "The hiss fades to silence after resealing");
+}
+
 void radiatorFlowRequiresADrivenCoolantPump() {
     auto engine = loadEngine("v8.xml");
     engine.switchOffElectricalSystems();
@@ -4908,6 +4989,7 @@ int main() {    const std::array tests = {
         throttleAndMixtureControlTheV8Intake, injectedLiquidFuelJoinsTheCharge, starterCranksOnlyAtCrankingSpeed, inertiaStarterWindsUpAndCranks,
         electricalSystemPowersTheStarterAndCharges,
         electricPumpsLoadTheBusAndDimTheHangarLamp,
+        pressurisedFluidsEscapeAndCanBeServiced,
         radiatorFlowRequiresADrivenCoolantPump,
         fuelSupplyFollowsItsPumpsFromAColdStart,
         circuitNetworksRespectJunctionsAndOpenReturns,

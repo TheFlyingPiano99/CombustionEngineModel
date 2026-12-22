@@ -14,7 +14,7 @@
 namespace performance {
     struct Point {
         float pressure{}, throttle{}, governor{};
-        int boost{}; // 0 off, 1 low, 2 high
+        int boost{}; // 0 off, 1 low, 2 high, 3 permanently geared
         float rpm{}, propRPM{}, power{}, fuel{}, thrust{}, manifold{}, pitch{}, seconds{};
         int quality{}; // 0 steady, 1 timed out, 2 stalled
     };
@@ -26,7 +26,7 @@ namespace performance {
         std::filesystem::path path;
     };
 
-    inline std::vector<Point> grid(Atmosphere air, float minimum, float maximum, bool blower) {
+    inline std::vector<Point> grid(Atmosphere air, float minimum, float maximum, bool blower, bool fixedDrive = false, bool permanentDrive = false) {
         std::vector<float> pressures{101.325f, Atmosphere::altitude(2500).pressure_kPa,
                                     Atmosphere::altitude(5000).pressure_kPa};
         if (std::ranges::none_of(pressures, [&](float p){ return std::abs(p-air.pressure_kPa) < .05f; }))
@@ -39,7 +39,7 @@ namespace performance {
         }
         std::vector<Point> result;
         for (auto pressure : pressures)
-            for (int boost = 0; boost <= (blower ? 2 : 0); ++boost)
+            for (int boost = fixedDrive ? 3 : permanentDrive ? 1 : 0; boost <= (fixedDrive ? 3 : blower ? 2 : 0); ++boost)
                 for (auto rpm : governors)
                     for (int step = 4; step >= 0; --step)
                         result.push_back({pressure, step * .25f, rpm, boost});
@@ -73,7 +73,7 @@ namespace performance {
                 if (!(in >> v.pressure >> v.throttle >> v.governor >> v.boost >> v.rpm >> v.propRPM
                          >> v.power >> v.fuel >> v.thrust >> v.manifold >> v.pitch >> v.seconds >> v.quality)
                     || !(v.throttle >= 0 && v.throttle <= 1 && v.pressure >= 20 && v.pressure <= 115)
-                    || v.boost < 0 || v.boost > 2 || v.quality < 0 || v.quality > 2) return false;
+                    || v.boost < 0 || v.boost > 3 || v.quality < 0 || v.quality > 2) return false;
             }
             return true;
         }

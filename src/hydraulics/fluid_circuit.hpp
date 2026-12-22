@@ -112,6 +112,13 @@ T joinTolerance_m(const PipeRoute<T>& pipe) {
 }
 
 template<class T>
+T teeTolerance_m(Circuit circuit, const LayoutPoint<T>& p, const PipeRoute<T>& pipe, const PipeRoute<T>& other) {
+    return circuit == Circuit::coolant
+        ? T(32) * std::numeric_limits<T>::epsilon() * std::max(T(1), std::hypot(p[0], p[1], p[2]))
+        : std::max(T(0.5) * other.diameter_m, T(0.5) * pipe.diameter_m) + T(0.002);
+}
+
+template<class T>
 Report analyse(const EngineLayout<T>& layout, Circuit circuit) {
     Report report;
     report.circuit = circuit;
@@ -168,9 +175,7 @@ Report analyse(const EngineLayout<T>& layout, Circuit circuit) {
                 if (m == n) {
                     continue;
                 }
-                const T reach = circuit == Circuit::coolant
-                    ? T(32) * std::numeric_limits<T>::epsilon() * std::max(T(1), std::hypot(p[0], p[1], p[2]))
-                    : std::max(T(0.5) * other.diameter_m, T(0.5) * pipe.diameter_m) + T(0.002);
+                const T reach = teeTolerance_m(circuit, p, pipe, other);
                 for (std::size_t s = 0; s + 1 < other.path_m.size(); ++s) {
                     if (detail::distanceToSegment(p, other.path_m[s], other.path_m[s + 1]) <= reach) {
                         port = {Port::Kind::pipe, report.pipes[m]};

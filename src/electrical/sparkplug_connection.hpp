@@ -35,6 +35,10 @@ public:
 
     std::size_t getDistributorOutput() const { return distributorOutput; }
 
+    bool connectedTo(const Magneto<T>* source, const PipeComponent<T>* chamber) const {
+        return source == magneto && chamber == pipeComponent;
+    }
+
     bool isFiring() {
         return firing;
     }
@@ -51,7 +55,7 @@ public:
     void applyCrankshaftAngle_rad(T angle_rad) {
         // Angle travelled past the firing angle, in [0, 2*pi), so the window may span the 2*pi -> 0 wrap.
         constexpr T fullTurn = T(2) * std::numbers::pi_v<T>;
-        T angleDifference = std::fmod(angle_rad - firingAngle_rad, fullTurn);
+        T angleDifference = std::fmod(angle_rad + (magneto ? magneto->getAdditionalAdvance_rad() : T(0)) - firingAngle_rad, fullTurn);
         if (angleDifference < T(0)) {
             angleDifference += fullTurn;
         }

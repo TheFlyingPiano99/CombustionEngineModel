@@ -52,9 +52,10 @@ struct StarterMotorParameters {
     T stallTorque_Nm = T(1500);
     T noLoadSpeed_rpm = T(300);                   // aircraft starters crank at roughly 100..300 rpm
 
-    T torque_Nm(T crankshaftSpeed_rad_s) const {
+    T torque_Nm(T crankshaftSpeed_rad_s, T supply = T(1)) const {
         const T noLoadSpeed_rad_s = noLoadSpeed_rpm * std::numbers::pi_v<T> / T(30);
-        return stallTorque_Nm * std::clamp(T(1) - crankshaftSpeed_rad_s / noLoadSpeed_rad_s, T(0), T(1));
+        return stallTorque_Nm * std::clamp(supply - std::max(T(0), crankshaftSpeed_rad_s) / noLoadSpeed_rad_s,
+                                           T(0), T(1.5));
     }
 };
 
@@ -197,6 +198,7 @@ public:
             state.propellerChordScale = parameters.chordScale;
             state.bladeType = parameters.bladeType;
             state.bladeMaterial = parameters.material;
+            state.socketedWood = parameters.socketedWood;
             state.spinner = parameters.spinner;
             state.variablePitch = parameters.variablePitch;
             state.propellerHubX_m = propeller->getHubPosition_m();
@@ -218,6 +220,16 @@ public:
                                    transferredMass_kg.at(outlets[bank]), pipe.getTotalFuelBurned_kg()};
         }
         state.layout = layoutUnlocked();
+        for (const auto& lead : state.layout->ignitionLeads) {
+            const auto& cylinders = state.layout->cylinders;
+            const auto cylinder = std::ranges::find(cylinders, lead.cylinderNumber, &CylinderLayout<T>::number);
+            state.leadSparking.push_back(cylinder != cylinders.end() && lead.magneto < magnetos.size() &&
+                std::ranges::any_of(sparkplugConnections, [&](const auto& plug) {
+                    return plug->isSparking() && plug->connectedTo(magnetos[lead.magneto].get(),
+                                                                   &pipeComponents.at(cylinder->chamberPipe));
+                }));
+        }
+
         if (state.layout->incomplete) {
             // Never project the old assembly's flows onto renumbered components.
             state.propellerSpeed_rad_s = state.crankshaftSpeed_rad_s = 0;
@@ -281,11 +293,15 @@ public:
         }
         if (lubrication) {
             const auto oil = lubrication->getState();
-            state.lubrication = {oil.oilTemperature_K, oil.oilPressure_kPa, oil.oilFlow_m3_s};
+            state.lubrication = {oil.oilTemperature_K, oil.oilPressure_kPa, oil.oilFlow_m3_s, oil.inventory};
+        }
+        if (chargeCooling) {
+            const auto w = chargeCooling->getState();
+            state.chargeCoolant = {w.temperature_K,w.radiatorFlow_m3_s,w.radiatorOpening,w.boiling,w.inventory};
         }
         if (coolant) {
             const auto water = coolant->getState();
-            state.coolant = {water.temperature_K, water.radiatorFlow_m3_s, water.radiatorOpening, water.boiling};
+            state.coolant = {water.temperature_K, water.radiatorFlow_m3_s, water.radiatorOpening, water.boiling, water.inventory};
             state.radiatorFlow_m3_s.resize(state.layout->vessels.size());
             for (const auto& core : coolantNetwork.solution.vessels) {
                 if (state.layout->vessels[core.vessel].role == VesselRole::radiator) {
@@ -351,6 +367,9 @@ public:
     */
     std::vector<std::size_t> setLayout(EngineLayout<T> layout) {
         const auto lock = lockStopped("setLayout");
+        if (layout.supercharger && (layout.supercharger->stageCount < 1 ||
+            layout.supercharger->stageCount > layout.supercharger->impellerCentre_m.size()))
+            throw std::invalid_argument("Invalid supercharger stage count");
         for (const auto& route : layout.pipes) {
             if (route.pipeId && *route.pipeId >= pipeComponents.size()) {
                 throw std::out_of_range("A pipe route's gas volume does not exist");
@@ -599,14 +618,14 @@ public:
     // Links a piston to the crankshaft; the piston moves to the position given by the current crank angle.
     CrankshaftConnection<T>& connectPiston(Cylinder<T>& cylinder, T crankShaftAngleOffset_rad = T(0),
                                       T normalizedConnetingRodLength = T(2), T bankAngle_rad = T(0),
-                                      T axialPosition_m = T(0)) {
+                                      T axialPosition_m = T(0), T knuckleRadius_m = T(0)) {
         const auto lock = lockStopped("connectPiston");
         if (!crankshaft) {
             throw std::logic_error("Add a crankshaft before connecting pistons");
         }
         crankshaftConnections.push_back(std::make_unique<CrankshaftConnection<T>>(
             cylinder, *crankshaft, crankShaftAngleOffset_rad, normalizedConnetingRodLength,
-            bankAngle_rad, axialPosition_m));
+            bankAngle_rad, axialPosition_m, knuckleRadius_m));
         // Numbered in the order linked unless set otherwise (setCylinderNumbers).
         if (cylinder.getNumber() == 0) {
             unsigned number = 1;
@@ -930,20 +949,21 @@ public:
     }
 
     /*
-        A two-stage supercharger (see Supercharger) whose impellers pump in the given gas connections: the first
-        stage from the throttle's downstream volume into the interstage volume, the second from there into the
-        induction manifold. It starts disengaged, in low gear.
+        One stage pumps directly into the induction manifold. Two stages use an intermediate volume.
+        A fixed drive starts coupled; a selectable drive starts disengaged in low gear.
     */
     void configureSupercharger(const SuperchargerParameters<T>& parameters, std::size_t firstStageConnection,
                                std::size_t secondStageConnection) {
         const auto lock = lockStopped("configureSupercharger");
-        const std::array<std::size_t, 2> stages{firstStageConnection, secondStageConnection};
+        parameters.validate();
+        std::vector<std::size_t> stages{firstStageConnection};
+        if (parameters.stageCount == 2) stages.push_back(secondStageConnection);
         for (const std::size_t stage : stages) {
             if (stage >= connections.size()) {
                 throw std::out_of_range("No such gas connection for a supercharger stage");
             }
         }
-        if (stages[0] == stages[1]) {
+        if (stages.size() == 2 && stages[0] == stages[1]) {
             throw std::invalid_argument("The supercharger's stages need their own connections");
         }
         supercharger.emplace(parameters);
@@ -978,7 +998,7 @@ public:
         }
         auto status = supercharger->getStatus();
         const auto& first = connections[superchargerStages[0]];
-        const auto& second = connections[superchargerStages[1]];
+        const auto& second = connections[superchargerStages.back()];
         status.inletPressure_kPa = first.getFirstComponent().getPressure_kPa();
         status.interstagePressure_kPa = second.getFirstComponent().getPressure_kPa();
         status.deliveryPressure_kPa = second.getSecondComponent().getPressure_kPa();
@@ -1132,9 +1152,51 @@ public:
         return lubrication ? std::optional(lubrication->getState()) : std::nullopt;
     }
 
+    // Independent low-temperature circuit: the walls of the stage discharge
+    // volumes exchange heat with their own liquid charge, not the block loop.
+    void addChargeCooling(const CoolantSystemParameters<T>& parameters) {
+        const auto lock = lockStopped("addChargeCooling");
+        if (!supercharger || chargeCooling || !crankshaft)
+            throw std::invalid_argument("Invalid charge cooling circuit");
+        std::vector<PipeComponent<T>*> jackets;
+        for (auto stage : superchargerStages) {
+            auto* wall = &connections.at(stage).getSecondComponent();
+            if (std::ranges::find(jackets, wall) != jackets.end() || wall->getExternalHeatTransfer_W_K() <= 0)
+                throw std::invalid_argument("Charge coolers require distinct jacketed delivery volumes");
+            jackets.push_back(wall);
+        }
+        chargeCooling = &addMechanicalComponent<CoolantSystem<T>>(parameters, std::move(jackets), *crankshaft,
+                                                                   driveshaft, nullptr);
+        chargeCooling->setRadiatorOpening(T(1));
+    }
+
+    std::optional<CoolantState<T>> getChargeCoolingState() const {
+        const auto lock = lockState();
+        return chargeCooling ? std::optional(chargeCooling->getState()) : std::nullopt;
+    }
+
     std::optional<CoolantState<T>> getCoolantState() const {
         const auto lock = lockState();
         return coolant ? std::optional(coolant->getState()) : std::nullopt;
+    }
+
+    void replenishFluids(bool oil, bool water) {
+        const auto lock = lockState();
+        if (oil && lubrication) {
+            lubrication->refill();
+            oilNetwork.nextUpdate_s = simulatedTime_s;
+        }
+        if (water && chargeCooling) chargeCooling->refill();
+        if (water && coolant) {
+            coolant->refill();
+            coolantNetwork.nextUpdate_s = simulatedTime_s;
+        }
+    }
+
+    std::array<FluidInventory, 2> fluidSoundState() const {
+        const auto lock = lockState();
+        return {lubrication ? lubrication->fluid() : FluidInventory{},
+                coolant ? coolant->fluid() : FluidInventory{}};
     }
 
     void setAtmosphere(Atmosphere air) {
@@ -1156,7 +1218,8 @@ public:
             pipe.setExternalHeatTransfer_W_K(pipe.getExternalHeatTransfer_W_K() * scale);
         }
         for (auto& link : crankshaftConnections) link->getCylinder().setVentPressure(air.pressure_kPa);
-        if (coolant) coolant->setAmbient(air.kelvin(), air.density());
+        if (chargeCooling) chargeCooling->setAmbient(air.kelvin(), air.density(), air.pressure_kPa);
+        if (coolant) coolant->setAmbient(air.kelvin(), air.density(), air.pressure_kPa);
         if (lubrication) lubrication->setAmbient(air.kelvin(), air.pressure_kPa);
         if (driveshaft && driveshaft->getPropeller())
             driveshaft->getPropeller()->setAir(air.density(), air.soundSpeed());
@@ -1204,6 +1267,7 @@ public:
     // e.g. an engine that has just been run up to its operating temperature.
     void soakAtTemperature_K(T kelvin) {
         const auto lock = lockState();
+        if (chargeCooling) chargeCooling->setTemperature_K(kelvin);
         if (lubrication) {
             lubrication->setOilTemperature_K(kelvin);
         }
@@ -1318,6 +1382,21 @@ public:
     }
 
     // Throttle position from 0 (closed against the idle stop) to 1 (wide open).
+    void configureIgnitionAdvance(T additional, T fullThrottle) {
+        const auto lock = lockStopped("configureIgnitionAdvance");
+        if (!(additional >= 0 && additional < std::numbers::pi_v<T> && fullThrottle > 0 && fullThrottle <= 1))
+            throw std::invalid_argument("Invalid throttle advance linkage");
+        throttleAdvance_rad = additional;
+        fullAdvanceThrottle = fullThrottle;
+        for (auto& m : magnetos)
+            m->setAdditionalAdvance_rad(additional * std::min(T(1), (injectionSystem ? injectionSystem->getThrottle() : T(0)) / fullThrottle));
+    }
+
+    T getAdditionalAdvance_rad() const {
+        const auto lock = lockState();
+        return magnetos.empty() ? T(0) : magnetos.front()->getAdditionalAdvance_rad();
+    }
+
     void setThrottle(T throttle) {
         if (!isFraction(throttle)) {
             throw std::invalid_argument("Throttle position must be in [0, 1]");
@@ -1325,6 +1404,8 @@ public:
         const auto lock = lockState();
         if (injectionSystem) {
             injectionSystem->setThrottle(throttle);
+            for (auto& m : magnetos)
+                m->setAdditionalAdvance_rad(throttleAdvance_rad * std::min(T(1), throttle / fullAdvanceThrottle));
             return;
         }
         requireThrottle().position = throttle;
@@ -1593,7 +1674,7 @@ public:
     }
 
     void setPropellerAirflowCoupling(std::shared_ptr<PropellerAirflowCoupling> coupling) {
-        const auto lock = lockStopped("setPropellerAirflowCoupling");
+        const auto lock = lockState();
         if (driveshaft) {
             driveshaft->setAirflowCoupling(std::move(coupling));
         }
@@ -1892,8 +1973,8 @@ public:
         const T speedBefore_rad_s = supercharger->getImpellerSpeed_rad_s();
         const T crankInertia_kgm2 = crankshaft->getEffectiveMomentOfInertia_kgm2()
                                     + (transmission ? transmission->getMomentOfInertia_kgm2() : T(0));
-        const T gasPower_W = connections[superchargerStages[0]].getImpellerPower_W()
-                             + connections[superchargerStages[1]].getImpellerPower_W();
+        T gasPower_W = 0;
+        for (auto index : superchargerStages) gasPower_W += connections[index].getImpellerPower_W();
         const T torque_Nm = supercharger->step(timeStep_s, crankshaft->getSpeed_rad_s(), crankInertia_kgm2, gasPower_W);
         if (torque_Nm != T(0)) {
             crankshaft->applyTorque_Nm(torque_Nm);
@@ -1906,7 +1987,7 @@ public:
                 engineBlock->applyImpulse(impulse);
             }
         }
-        for (std::size_t stage = 0; stage < 2; ++stage) {
+        for (std::size_t stage = 0; stage < superchargerStages.size(); ++stage) {
             connections[superchargerStages[stage]].setImpellerTipSpeed_m_s(supercharger->tipSpeed_m_s(stage));
         }
     }
@@ -1923,13 +2004,19 @@ public:
         reaction); the bus voltage at the winding motor sets the inertia starter's torque line.
     */
     void stepElectricsUnlocked(T timeStep_s) {
-        const bool winding = inertiaStarter && inertiaStarter->getPhase() == InertiaStarterPhase::winding;
+        // A direct starter's torque and no-load speed are already referred to the crank.
+        // Its back EMF and stall current must use the same reference as its torque.
+        const bool winding = inertiaStarter ? inertiaStarter->getPhase() == InertiaStarterPhase::winding
+                                            : starterEngaged;
         if (inertiaStarter) {
             const auto& starterParameters = inertiaStarter->getParameters();
             electrics->setStarterMotor(starterParameters.motorStallTorque_Nm, starterParameters.motorNoLoadSpeed_rpm);
+        } else if (winding) {
+            electrics->setStarterMotor(starter.stallTorque_Nm, starter.noLoadSpeed_rpm);
         }
-        const T torque_Nm = electrics->step(timeStep_s, crankshaft->getSpeed_rad_s(), winding,
-                                            inertiaStarter ? inertiaStarter->getFlywheelSpeed_rad_s() : T(0));
+        const T motorSpeed = inertiaStarter ? inertiaStarter->getFlywheelSpeed_rad_s()
+                                            : std::max(T(0), crankshaft->getSpeed_rad_s());
+        const T torque_Nm = electrics->step(timeStep_s, crankshaft->getSpeed_rad_s(), winding, motorSpeed);
         if (torque_Nm != T(0)) {
             crankshaft->applyTorque_Nm(torque_Nm);
         }
@@ -2151,6 +2238,7 @@ public:
             const auto& shaft = layoutParts.shafts[i];
             if (shaft.role != ShaftRole::propeller && shaft.role != ShaftRole::crankshaft) continue;
             g.shaft = i;
+            g.hub_m[2] = g.drive_m[2] = shaft.from_m[2];
             g.drive_m[0] = std::lerp(shaft.from_m[0], shaft.to_m[0], T(.45));
             if (shaft.role == ShaftRole::propeller) break;
         }
@@ -2161,7 +2249,7 @@ public:
         const T tip = blades.diameter_m / T(2);
         const T clearance = tip * std::max(T(hub.rear) + T(.012), T(.09) * blades.chordScale);
         const T mountX = std::min(g.drive_m[0], x - clearance - r);
-        g.centre_m = {mountX, -std::max(T(2.8)*r, T(.126)*tip), T(2.6)*r};
+        g.centre_m = {mountX, -std::max(T(2.8)*r, T(.126)*tip), g.hub_m[2] + T(2.6)*r};
         // Tee into the foremost live pressure feed, never a scavenge return.
         const auto& ports = oilNetwork.topology.enginePorts;
         for (std::size_t i = 0; i < ports.size(); ++i) {
@@ -2199,7 +2287,7 @@ public:
             hydraulic_network::Parameters<T> p;
             p.viscosity_Pas = lubrication->oilViscosity_Pas();
             p.density_kg_m3 = lubrication->oilDensity_kg_m3();
-            p.pumpPressureRise_Pa = lubrication->reliefPressure_Pa();
+            p.pumpPressureRise_Pa = lubrication->pumpHead_Pa();
             p.oilGalleryConductance_m3 = p.viscosity_Pas / lubrication->galleryResistance_Pa_s_m3();
             auto* governor = layoutParts.governor ? driveshaft->getPropeller() : nullptr;
             if (governor) {
@@ -2209,18 +2297,18 @@ public:
                 if (delivery > T(1e-12)) p.governorResistance_Pa_s_m3 = T(100000) / delivery;
             }
             p.exchangerResistance_Pa_s_m3 = T(1e7) * p.viscosity_Pas / T(0.03);
-            if (solve(oilNetwork, lubrication->mechanicalPumpFlow_m3_s() + lubrication->auxiliaryPumpFlow_m3_s(), p)) {
+            if (solve(oilNetwork, lubrication->pumpDelivery_m3_s(), p)) {
                 const auto& result = oilNetwork.solution;
                 if (governor) governor->setGovernorSupply(result.governorFlow_m3_s);
                 lubrication->setNetworkSupply(typename LubricationSystem<T>::NetworkSupply{
-                    result.enginePressure_Pa, result.engineFlow_m3_s, result.exchangerFlow_m3_s});
+                    result.enginePressure_Pa, result.engineFlow_m3_s, result.exchangerFlow_m3_s, result.pumpFlow_m3_s});
             }
         }
         if (coolant && coolantNetwork.topology.nodeCount != 0) {
             hydraulic_network::Parameters<T> p;
             p.viscosity_Pas = coolant->viscosity_Pas();
             p.density_kg_m3 = coolant->density_kg_m3();
-            p.pumpPressureRise_Pa = T(120000);
+            p.pumpPressureRise_Pa = T(120000 * coolant->fluid().pickup());
             p.jacketResistancePerMetre_Pa_s_m4 = T(3e6);
             p.exchangerResistance_Pa_s_m3 = T(6e6);
             const T share = coolant->getRadiatorOpening();
@@ -2228,7 +2316,7 @@ public:
             if (share < T(1)) {
                 p.coolantBypassResistancePerMetre_Pa_s_m4 = T(6e6) / (T(1) - share);
             }
-            if (solve(coolantNetwork, coolant->mechanicalPumpFlow_m3_s() + coolant->auxiliaryPumpFlow_m3_s(), p)) {
+            if (solve(coolantNetwork, coolant->pumpDelivery_m3_s(), p)) {
                 coolant->setNetworkRadiatorFlow(coolantNetwork.solution.exchangerFlow_m3_s);
             }
         }
@@ -2255,7 +2343,9 @@ public:
     }
 
     T starterTorqueUnlocked() const {
-        return starterEngaged && crankshaft ? starter.torque_Nm(crankshaft->getSpeed_rad_s()) : T(0);
+        if (!starterEngaged || !crankshaft) return T(0);
+        const T supply = electrics && !inertiaStarter ? electrics->starterSupplyFraction() : T(1);
+        return starter.torque_Nm(crankshaft->getSpeed_rad_s(), supply);
     }
 
     const std::vector<typename EngineSceneState<T>::GasLink>& gasTopologyUnlocked() const {
@@ -2324,6 +2414,7 @@ public:
                 placed.crankOffset_rad = link->getCrankShaftAngleOffset_rad();
                 placed.clearanceHeight_m = cylinder.getChamberVolume_m3(T(0)) / area_m2;
                 placed.number = cylinder.getNumber();
+                placed.knuckleRadius_m = link->getKnuckleRadius_m();
                 layout->cylinders.push_back(placed);
             }
             const auto pipeIdOf = [&](const PipeComponent<T>* pipe) -> std::optional<std::size_t> {
@@ -2392,9 +2483,6 @@ public:
         if (crankshaft && crankshaftExternalTorque_Nm != T(0)) {
             crankshaft->applyTorque_Nm(crankshaftExternalTorque_Nm);
         }
-        if (const T starterTorque_Nm = starterTorqueUnlocked(); starterTorque_Nm != T(0)) {
-            crankshaft->applyTorque_Nm(starterTorque_Nm);
-        }
         if (crankingDrive && crankshaft) {
             // The torque that brings the crank (and what it drives) to the target speed within this step.
             const T inertia_kgm2 = crankshaft->getEffectiveMomentOfInertia_kgm2()
@@ -2408,6 +2496,9 @@ public:
         }
         if (electrics && crankshaft) {
             stepElectricsUnlocked(timeStep_s);
+        }
+        if (const T starterTorque_Nm = starterTorqueUnlocked(); starterTorque_Nm != T(0)) {
+            crankshaft->applyTorque_Nm(starterTorque_Nm);
         }
         if (inertiaStarter && crankshaft) {
             stepInertiaStarterUnlocked(timeStep_s);
@@ -2426,6 +2517,9 @@ public:
             const T boost = electrics ? electrics->pumpSpeed(ElectricDeviceRole::fuelPump).value_or(T(0)) : T(0);
             injectionSystem->setFuelPumpDelivery(mechanical, boost);
             injectionSystem->update(timeStep_s);
+            if (supercharger && injectionSystem->getParameters().fullBoost_kPa > 0)
+                injectionSystem->regulateBoost(connections[superchargerStages.back()].getSecondComponent().getPressure_kPa(),
+                                               timeStep_s);
         }
         evolveThermodynamicsUnlocked(timeStep_s);
         stepLiquidNetworksUnlocked();
@@ -2543,6 +2637,7 @@ public:
     std::vector<std::unique_ptr<CrankshaftConnection<T>>> crankshaftConnections;
     std::vector<std::unique_ptr<ValveConnection<T>>> valveConnections;
     std::vector<std::unique_ptr<SparkplugConnection<T>>> sparkplugConnections;
+    T throttleAdvance_rad{}, fullAdvanceThrottle = T(1);
     std::vector<std::unique_ptr<Magneto<T>>> magnetos;
 
     std::unique_ptr<Transmission<T>> transmission;
@@ -2563,6 +2658,7 @@ public:
     StarterMotorParameters<T> starter;
     bool starterEngaged = false;
     std::optional<InertiaStarter<T>> inertiaStarter;
+    CoolantSystem<T>* chargeCooling = nullptr;
     std::optional<Supercharger<T>> supercharger;
     struct CrankingDrive {
         T targetSpeed_rad_s;
@@ -2570,7 +2666,7 @@ public:
         T torque_Nm;
     };
     std::optional<CrankingDrive> crankingDrive;
-    std::array<std::size_t, 2> superchargerStages{};
+    std::vector<std::size_t> superchargerStages;
     std::optional<ElectricalSystem<T>> electrics;
     EngineLayout<T> layoutParts;               // without the cylinders, which come from crankshaftConnections
     mutable std::shared_ptr<const EngineLayout<T>> layoutCache;

@@ -24,7 +24,7 @@ namespace {
                 if (!attribute) invalid();
                 const std::string_view text = attribute.value();
                 if constexpr (std::is_same_v<T, std::string>) {
-                    if (text.size() > 256) invalid();
+                    if (text.size() > (std::string_view(name) == "pngHex" ? 4 * 1024 * 1024 : 256)) invalid();
                     value = text;
                 } else if constexpr (std::is_enum_v<T>) {
                     const auto id = magic_enum::enum_cast<T>(text);
@@ -76,20 +76,35 @@ namespace {
                 }
             } else {
                 boost::pfr::for_each_field_with_name(value, [&](std::string_view key, auto& member) {
-                    // Only a running assembly can derive its valves and governor from the solver.
-                    if constexpr (std::is_same_v<T, EngineLayout<float>> || std::is_same_v<T, EngineLayout<double>>) {
-                        const bool draft = reading ? node.attribute("incomplete").as_bool() : value.incomplete;
-                        if (!draft && (key == "incomplete" || key == "valves" || key == "governor")) return;
+                    if constexpr (std::is_same_v<std::remove_cvref_t<decltype(member)>, std::shared_ptr<const MeasuredAssembly>>) {
+                        // Sibling of the live assembly, not part of its solver state.
+                        return;
+                    } else {
+                        if constexpr (reading) {
+                            if ((key == "densityCompensated" || key == "fullBoost_kPa" || key == "boostDatum_kPa"
+                                 || key == "forkBank" || key == "gasWallRate_per_s" || key == "pinionTeeth" || key == "drivenTeeth" || key == "additionalAdvance_rad"
+                                 || key == "fullAdvanceThrottle" || key == "permanentDrive" || key == "steamSeparator"
+                                 || key == "capGauge_Pa" || key == "socketedWood" || key == "camRow" || key == "stageCount" || key == "fixedDrive" || key == "knuckleRadius_m"
+                                 || key == "exhaustWidth_m" || key == "exhaustEdgeDrop") && !node.attribute(key.data())) return;
+                            if ((key == "coolingLoop" || key == "ignitionLeads" || key == "chargeCooling" || key == "exhaustPort" || key == "reed") && !node.child(key.data())) return;
+                        }
+                        if constexpr (std::is_same_v<std::remove_cvref_t<decltype(member)>, std::vector<DistributorCircuit>>) {
+                            if (reading ? !node.child(key.data()) : member.empty()) return;
+                        }
+                        // Only a running assembly can derive its valves and governor from the solver.
+                        if constexpr (std::is_same_v<T, EngineLayout<float>> || std::is_same_v<T, EngineLayout<double>>) {
+                            const bool draft = reading ? node.attribute("incomplete").as_bool() : value.incomplete;
+                            if (!draft && (key == "incomplete" || key == "valves" || key == "governor")) return;
+                        }
+                        field<reading>(node, key.data(), member);
                     }
-                    field<reading>(node, key.data(), member);
                 });
             }
         }
     }
 }
 
-template<class T>
-BasicDocument<T> load(const std::filesystem::path& path) {
+static pugi::xml_document readXml(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
     if (!input || input.tellg() > 8 * 1024 * 1024) throw std::runtime_error("Cannot read engine or file exceeds 8 MiB");
     input.seekg(0);
@@ -99,6 +114,14 @@ BasicDocument<T> load(const std::filesystem::path& path) {
     const auto root = xml.document_element();
     if (std::string_view(root.name()) != "engine" || std::string_view(root.attribute("version").value()) != "1"
         || root.next_sibling()) throw std::invalid_argument("Expected engine XML version 1");
+    if (!root.child("assembly") && !root.child("measuredAssembly"))
+        throw std::invalid_argument("Expected one engine assembly");
+    return xml;
+}
+
+template<class T>
+static BasicDocument<T> readAssembly(pugi::xml_node root) {
+    if (!root.child("assembly")) throw std::invalid_argument("Measured assembly requires the drafting desk");
     // Older drawings used the red arc as the governor stop, or explicitly stored
     // the old V8 factory limit. Preserve custom limits, setpoints and warnings.
     auto assembly = root.child("assembly");
@@ -130,6 +153,12 @@ BasicDocument<T> load(const std::filesystem::path& path) {
     }
     BasicDocument<T> result{};
     field<true>(root, "assembly", result);
+    if (root.child("measuredAssembly")) {
+        auto reference = std::make_shared<MeasuredAssembly>();
+        field<true>(root,"measuredAssembly",*reference);
+        reference->validate();
+        result.reference = std::move(reference);
+    }
     // Drawings saved by the workshop use single-precision fractions. Remove only
     // rounding error when reading them into a more precise solver; its physical
     // validation still rejects negative fractions and malformed compositions.
@@ -151,14 +180,33 @@ BasicDocument<T> load(const std::filesystem::path& path) {
     return result;
 }
 
+template<class T>
+BasicDocument<T> load(const std::filesystem::path& path) {
+    return readAssembly<T>(readXml(path).document_element());
+}
+
+Drawing loadDrawing(const std::filesystem::path& path, bool inspect) {
+    auto xml = readXml(path);
+    auto root = xml.document_element();
+    if (root.child("assembly") && !inspect) return readAssembly<float>(root);
+    if (!root.child("measuredAssembly")) throw std::invalid_argument("No reference plates in this engine");
+    MeasuredAssembly drawing{};
+    field<true>(root, "measuredAssembly", drawing);
+    drawing.validate();
+    return drawing;
+}
+
 template BasicDocument<float> load<float>(const std::filesystem::path&);
 template BasicDocument<double> load<double>(const std::filesystem::path&);
 
-void save(const Document& document, const std::filesystem::path& path) {
+template<class D>
+static void writeXml(const D& document, const char* type, const std::filesystem::path& path) {
     pugi::xml_document xml;
     auto root = xml.append_child("engine");
     root.append_attribute("version") = 1;
-    field<false>(root, "assembly", document);
+    field<false>(root, type, document);
+    if constexpr (std::is_same_v<D,Document>)
+        if (document.reference) field<false>(root,"measuredAssembly",*document.reference);
     // Finish writing beside the destination before replacing a previous design.
     auto temporary = path;
     temporary += ".writing";
@@ -176,5 +224,13 @@ void save(const Document& document, const std::filesystem::path& path) {
         std::filesystem::remove(temporary, ignored);
         throw;
     }
+}
+
+void save(const Document& document, const std::filesystem::path& path) {
+    writeXml(document, "assembly", path);
+}
+void save(const MeasuredAssembly& document, const std::filesystem::path& path) {
+    document.validate();
+    writeXml(document, "measuredAssembly", path);
 }
 }

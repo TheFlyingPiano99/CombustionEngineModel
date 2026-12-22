@@ -185,6 +185,34 @@ namespace {
         }
     }
 
+    void fluidServiceUsesInstrumentPlates() {
+        using namespace workshop_ui;
+        Canvas canvas;
+        canvas.start(width, height);
+        Input pointer;
+        pointer.buttons[MOUSE_BUTTON_LEFT] = pointer.clicked[MOUSE_BUTTON_LEFT] = true;
+        Frame frame(canvas, pointer);
+        GUI gui;
+        EngineDashboardData data;
+        data.hasCoolingSystem = data.hasLubricationSystem = true;
+        data.oilTank = {.82, .012};
+        data.coolantTank = {.64, 0};
+        gui.update(data, 0);
+        gui.draw(data, false);
+        const auto click = [&](float x) {
+            pointer.mouse = {x, 637};
+            return gui.readInput(0, true, false, false, true);
+        };
+        auto oil = click(944);
+        auto water = click(1160);
+        require(oil.replenishOil && !oil.replenishCoolant && water.replenishCoolant && !water.replenishOil,
+                "The two instrument plates must service independent tanks");
+        data.oilTank = data.coolantTank = {};
+        gui.draw(data, false);
+        require(!click(944).replenishOil && !click(1160).replenishCoolant,
+                "Full tanks must not retain stale refill targets");
+    }
+
     void switchboardOwnsConsoleInputOnlyWhenOpen() {
         using namespace workshop_ui;
         Canvas canvas;
@@ -671,6 +699,25 @@ namespace {
                     "Removing the spinner must preserve the selected hub control");
         }
         click(669, 138);
+        click(890, 277);
+        click(890, 277); // VE-7 D'
+        click(1200, 409);
+        click(1020, 601);
+        const auto sockets = click(1120, 650).applyPropeller;
+        require(sockets && sockets->material == BladeMaterial::wood && sockets->socketedWood &&
+                !sockets->hubGeometry().integralWood && !sockets->variablePitch, "Separate fixed wooden blades");
+        click(669, 138);
+        click(890, 277); // wrap from standard to the NACA drawing
+        click(1200, 211);
+        click(1200, 409);
+        click(890, 475);
+        gui.draw(data, true);
+        click(707, 142);
+        const auto reference = click(1120, 650).applyPropeller;
+        require(reference && reference->bladeType == BladeType::naca10 && reference->bladeCount == 4 &&
+                reference->material == BladeMaterial::dural && std::abs(reference->diameter_m - 3.048f) < .0001f &&
+                !reference->variablePitch && reference->spinner == SpinnerShape::none, "Interchangeable drawing and hub");
+        click(669, 138);
         gui.draw(data, true);
         for (int i = 0; i < 6; ++i) require(click(1200, 211.f + 66*i).switchClicked, "Propeller stepper");
         require(!click(1200, 607).switchClicked, "Fixed pitch must hide the governor limit");
@@ -753,6 +800,7 @@ int main() {
         radioReceptionRespondsToTuningAndSupply();
         radioCableClearsStand();
         workshopEquipmentAcrossEngines();
+        fluidServiceUsesInstrumentPlates();
         switchboardOwnsConsoleInputOnlyWhenOpen();
         recorderFollowsSimulationTime();
         engineerDialogue();

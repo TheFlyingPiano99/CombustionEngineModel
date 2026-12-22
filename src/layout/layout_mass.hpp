@@ -212,7 +212,8 @@ MassProperties<T> fittings(const EngineLayout<T>& layout) {
     }
     if (layout.reductionGear) {
         const auto& g = *layout.reductionGear;
-        addDisc(total, steel * T(0.45), LayoutPoint<T>{g.x_m, T(0), T(0)}, g.ringRadius_m, g.width_m);
+        addDisc(total, steel * T(0.45), LayoutPoint<T>{g.x_m, T(0), g.outputHeight_m()}, g.ringRadius_m, g.width_m);
+        if (g.pinionTeeth) addDisc(total, steel, LayoutPoint<T>{g.x_m, T(0), T(0)}, g.sunRadius_m, g.width_m);
     }
     if (layout.starter) {
         const auto& s = *layout.starter;
@@ -221,7 +222,7 @@ MassProperties<T> fittings(const EngineLayout<T>& layout) {
     if (layout.supercharger) {
         // Forged aluminium impellers: the backing disc and vanes fill about a third of their envelope.
         const auto& s = *layout.supercharger;
-        for (std::size_t stage = 0; stage < 2; ++stage) {
+        for (std::size_t stage = 0; stage < s.stageCount; ++stage) {
             addDisc(total, T(aluminium_kg_m3) * T(0.35), s.impellerCentre_m[stage], s.impellerRadius_m[stage],
                     s.impellerWidth_m);
         }

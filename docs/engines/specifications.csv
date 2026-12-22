@@ -1,0 +1,224 @@
+drawing,system,parameter,value or lower,upper,unit,original PDF page
+allison-v1710-f3r,base,bore_in,5.5,,in,11
+allison-v1710-f3r,base,stroke_in,6,,in,11
+allison-v1710-f3r,base,ratedRPM,2600,,rpm,11
+allison-v1710-f3r,base,ratedHP,1000,,hp,11
+allison-v1710-f3r,drives,Propeller,0.5,,rev/crank rev,11
+allison-v1710-f3r,drives,Impeller,8.8,,rev/crank rev,11
+allison-v1710-f3r,drives,Magneto,1.5,,rev/crank rev,11
+allison-v1710-f3r,drives,Oil pump,1.429,,rev/crank rev,13
+allison-v1710-f3r,drives,Coolant pump,1.234,,rev/crank rev,13
+allison-v1710-f3r,drives,Fuel pump,0.864,,rev/crank rev,14
+allison-v1710-f3r,drives,Starter drive,1,,rev/crank rev,14
+allison-v1710-f3r,drives,Generator,1.44,,rev/crank rev,14
+allison-v1710-f3r,drives,Governor,0.845,,rev/crank rev,14
+allison-v1710-f3r,drives,Vacuum pump,1.44,,rev/crank rev,14
+allison-v1710-f3r,drives,Tachometer,0.5,,rev/crank rev,14
+allison-v1710-f3r,ignition,Inlet,28,,degreesBTDC,12
+allison-v1710-f3r,ignition,Exhaust,34,,degreesBTDC,12
+allison-v1710-f3r,valves,inletBeforeTDC,48,,crank deg,12
+allison-v1710-f3r,valves,inletAfterBDC,62,,crank deg,12
+allison-v1710-f3r,valves,exhaustBeforeBDC,76,,crank deg,12
+allison-v1710-f3r,valves,exhaustAfterTDC,26,,crank deg,12
+allison-v1710-f3r,limits,Breaker gap,0.012,0.012,in,11
+allison-v1710-f3r,limits,Spark plug gap,0.011,0.014,in,12
+allison-v1710-f3r,limits,Inlet lash cold,0.015,0.015,in,12
+allison-v1710-f3r,limits,Exhaust lash cold,0.02,0.02,in,12
+allison-v1710-f3r,limits,Valve lift,0.533,0.533,in,12
+allison-v1710-f3r,limits,Outer closed,33,37,lb,12
+allison-v1710-f3r,limits,Outer open,75,79,lb,12
+allison-v1710-f3r,limits,Inner closed,18,22,lb,12
+allison-v1710-f3r,limits,Inner open,47,51,lb,12
+allison-v1710-f3r,limits,Fuel supply,12,16,psi,12
+allison-v1710-f3r,limits,Coolant outlet,220,240,deg F,13
+allison-v1710-f3r,equipment,Configuration,60 deg V / 1710 cu in / 6.65:1 / 1335 lb,,,11
+allison-v1710-f3r,equipment,Rating,Normal at sea level. Takeoff 1150 bhp at 3000 RPM.,,,11
+allison-v1710-f3r,equipment,Reduction,Crank LH to prop RH / 2:1 / No. 50 spline,,,11
+allison-v1710-f3r,equipment,Induction,9.5 in impeller / rotating guide vanes,,,17
+allison-v1710-f3r,equipment,Carburetor,Bendix-Stromberg PD-12K2 / 100 octane / 10 psi idle,,,12
+allison-v1710-f3r,equipment,Rods,Fork and blade on a common journal,,,21
+allison-v1710-f3r,equipment,Ignition,Scintilla DF double fixed timing / RH at drive,,,11
+allison-v1710-f3r,equipment,Spark plugs,AC-LS85 / inlet 28 and exhaust 34 deg BTDC,,,12
+allison-v1710-f3r,equipment,Oil,3 US gal minimum in engine / 1.5 in flanges,,,13
+allison-v1710-f3r,equipment,Coolant,6.7 US gal in engine only / glycol AN-E-2,,,13
+allison-v1710-f3r,equipment,Coolant pump,Elbow inlet 2.5 in / two 1.75 in hose outlets,,,13
+allison-v1710-f3r,equipment,Expansion,Two 3/4 in NPT connections at pump inlet,,,13
+allison-v1710-f3r,equipment,Governor,LH / 12-tooth spline / .600 in pitch diameter,,,14
+allison-v1710-f3r,equipment,Generator,RH / 16-tooth spline / .800 in pitch diameter,,,14
+allison-v1710-f3r,equipment,Fuel pump,LH / 11-tooth spline / .458 in pitch diameter,,,14
+allison-v1710-f3r,equipment,Starter,3-jaw dog / 6 in flange,,,14
+allison-v1710-f3r,equipment,Distribution,Vertical covers / F3R layout,,,15
+allison-v1710-f3r,drawing,Exterior / F3R below,Plate,,,10
+allison-v1710-f3r,drawing,No. 6 section,Plate,,,16
+allison-v1710-f3r,drawing,Piston and bearings,Plate,,,21
+allison-v1710-f3r,drawing,Typical cooling circuit,Plate,,,22
+allison-v1710-f3r,drawing,Oil pressure circuit,Plate,,,23
+allison-v1710-f3r,drawing,Oil system cutaway,Plate,,,24
+allison-v1710-f3r,drawing,Supercharger,Plate,,,27
+allison-v1710-f3r,drawing,Ignition harness,Plate,,,98
+continental-r975-c4,base,bore_in,5,,in,28
+continental-r975-c4,base,stroke_in,5.5,,in,28
+continental-r975-c4,base,ratedRPM,2400,,rpm,28
+continental-r975-c4,base,ratedHP,485,,hp,28
+continental-r975-c4,drives,Magnetos,1.125,,rev/crank rev,29
+continental-r975-c4,ignition,RH full,29,,degreesBTDC,29
+continental-r975-c4,ignition,LH full,26,,degreesBTDC,29
+continental-r975-c4,valves,inletBeforeTDC,8,,crank deg,28
+continental-r975-c4,valves,inletAfterBDC,34,,crank deg,28
+continental-r975-c4,valves,exhaustBeforeBDC,56,,crank deg,28
+continental-r975-c4,valves,exhaustAfterTDC,19,,crank deg,28
+continental-r975-c4,limits,Piston skirt,4.974,4.976,in,118
+continental-r975-c4,limits,Top ring gland OD,4.966,4.968,in,118
+continental-r975-c4,limits,Piston pin OD,1.2475,1.248,in,118
+continental-r975-c4,limits,Ring 1 side gap,0.005,0.007,in,118
+continental-r975-c4,limits,Ring 2 side gap,0.004,0.0055,in,118
+continental-r975-c4,limits,Rings 3-5 side gap,0.0025,0.004,in,118
+continental-r975-c4,limits,Ring end gap,0.025,0.031,in,118
+continental-r975-c4,limits,Master bearing ID,2.312,2.3137,in,129
+continental-r975-c4,limits,Fuel pressure,3.5,5,psi,30
+continental-r975-c4,limits,Oil mass flow,14,22,lb/min,30
+continental-r975-c4,limits,Oil at 2400 RPM,70,80,psi,30
+continental-r975-c4,limits,Oil at 800 RPM,30,40,psi,30
+continental-r975-c4,limits,Service lash cold,0.006,0.006,in,29
+continental-r975-c4,equipment,Layout,Air-cooled / No. 1 at top / CW from rear,,,9
+continental-r975-c4,equipment,Compression,5.7:1 / 973 cu in nominal / dry basic 750 lb,,,28
+continental-r975-c4,equipment,Output,SAE No. 30 spline / CW / governed at 2300 RPM,,,28
+continental-r975-c4,equipment,Crank,Two sections / one throw / rear damper,,,16
+continental-r975-c4,equipment,Rods,Master at 1 / 8 articulated rods and knuckle pins,,,14
+continental-r975-c4,equipment,Valves,Timing checked at .070 in cold / exhaust opens +/-4 deg,,,28
+continental-r975-c4,equipment,Ignition,Two Scintilla VAG9DFA CCW / Champion 63S,,,29
+continental-r975-c4,equipment,Full advance,Right 29 / left 26 degrees BTDC,,,29
+continental-r975-c4,equipment,Generator,Bendix-Eclipse 31,,,29
+continental-r975-c4,equipment,Starter,Delco-Remy 1108685,,,29
+continental-r975-c4,equipment,Booster coil,Delco-Remy 1115482 or Auto-Lite BC-400,,,29
+continental-r975-c4,equipment,Carburetor,Stromberg NA-R9G / 80 octane,,,29
+continental-r975-c4,equipment,Fuel pump,AC GP-11972,,,29
+continental-r975-c4,equipment,Governor,Pierce Ma1522,,,29
+continental-r975-c4,equipment,Oil pump,Continental / 3/4 in standard pipe in and out,,,30
+continental-r975-c4,equipment,Return,Scavenge through lower fittings to vehicle tank,,,28
+continental-r975-c4,drawing,Left rear view,Plate,,,7
+continental-r975-c4,drawing,Master and link rods,Plate,,,14
+continental-r975-c4,drawing,Front elevation,Plate,,,6
+continental-r975-c4,drawing,Cylinder assembly,Plate,,,12
+continental-r975-c4,drawing,Split crankshaft,Plate,,,16
+continental-r975-c4,drawing,Magneto,Plate,,,19
+continental-r975-c4,drawing,Induction,Plate,,,23
+continental-r975-c4,drawing,Pressure lubrication,Plate,,,24
+continental-r975-c4,drawing,Oil scavenging,Plate,,,26
+ford-gaa,base,bore_in,5.4,,in,17
+ford-gaa,base,stroke_in,6,,in,17
+ford-gaa,base,ratedRPM,2600,,rpm,17
+ford-gaa,base,ratedHP,500,,hp,17
+ford-gaa,drives,Fan,1.4,,rev/crank rev,17
+ford-gaa,drives,Generator,1.75,,rev/crank rev,17
+ford-gaa,drives,Bosch rotors,0.5,,rev/crank rev,17
+ford-gaa,ignition,RH static,10,,degreesBTDC,151
+ford-gaa,ignition,LH static,10,,degreesBTDC,151
+ford-gaa,valves,inletBeforeTDC,5,,crank deg,22
+ford-gaa,valves,inletAfterBDC,55,,crank deg,22
+ford-gaa,valves,exhaustBeforeBDC,50,,crank deg,22
+ford-gaa,valves,exhaustAfterTDC,10,,crank deg,22
+ford-gaa,limits,Cylinder sleeve bore,5.401,5.402,in,184
+ford-gaa,limits,Standard piston,5.384,5.386,in,191
+ford-gaa,limits,Ring grooves 1-3,0.095,0.096,in,191
+ford-gaa,limits,Ring grooves 4-5,0.1875,0.1875,in,192
+ford-gaa,limits,Piston pin OD,1.3737,1.374,in,192
+ford-gaa,limits,Piston pin bore,1.3739,1.3747,in,192
+ford-gaa,limits,Rod small bush ID,1.375,1.3753,in,190
+ford-gaa,limits,Rod large end ID,3.751,3.7515,in,190
+ford-gaa,limits,Rod liner ID,3.2533,3.2561,in,190
+ford-gaa,limits,Rod journal OD,3.2505,3.251,in,185
+ford-gaa,limits,Rod fillet radius,0.14,0.15,in,185
+ford-gaa,limits,Main journal OD,3.3755,3.376,in,185
+ford-gaa,limits,Main fillet radius,0.185,0.19,in,185
+ford-gaa,limits,Main bearing ID,3.377,3.3805,in,184
+ford-gaa,limits,Main clearance,0.004,0.005,in,184
+ford-gaa,limits,Crank end play,0.01,0.013,in,184
+ford-gaa,limits,Camshaft journals,1.473,1.4735,in,186
+ford-gaa,limits,Cam bearing ID,1.476,1.477,in,186
+ford-gaa,limits,Inlet insert OD,2.498,2.499,in,187
+ford-gaa,limits,Exhaust insert OD,2.296,2.299,in,187
+ford-gaa,limits,Inlet stem,0.4345,0.435,in,188
+ford-gaa,limits,Exhaust stem,0.434,0.4345,in,188
+ford-gaa,limits,Inlet tappet gap,0.028,0.031,in,17
+ford-gaa,limits,Exhaust tappet gap,0.029,0.033,in,17
+ford-gaa,limits,Plug gap / early,0.011,0.014,in,17
+ford-gaa,limits,Breaker gap,0.014,0.016,in,17
+ford-gaa,limits,Oil pump drive OD,0.561,0.5615,in,193
+ford-gaa,limits,Oil gear end play,0.003,0.006,in,193
+ford-gaa,limits,Oil gear backlash,0.008,0.01,in,193
+ford-gaa,equipment,Construction,60 deg V / aluminium block / dry steel sleeves,,,9
+ford-gaa,equipment,Orientation,Front at flywheel. No. 1 at rear of each bank.,,,9
+ford-gaa,equipment,Valves,4 overhead cams / 2 inlet and 2 exhaust per bore,,,9
+ford-gaa,equipment,Compression,7.5:1 / 1100 cu in nominal,,,17
+ford-gaa,equipment,Envelope,59.02 x 33.25 x 47.78 in with clutch,,,17
+ford-gaa,equipment,Mass,1470 lb with accessories,,,17
+ford-gaa,equipment,Torque,1050 lb-ft at 2200 RPM,,,17
+ford-gaa,equipment,Induction,Twin Bendix-Stromberg NA-Y5G,,,9
+ford-gaa,equipment,Ignition,Two 4-cylinder Bosch magnetos on rear cross shaft,,,9
+ford-gaa,equipment,Rotation,Crank and RH rotor CW. LH rotor CCW from rear.,,,17
+ford-gaa,equipment,Crank,Opposite throw pairs 1+4 and 2+3,,,45
+ford-gaa,equipment,Cam drive,Bevel shafts / governor and accessory gear,,,55
+ford-gaa,equipment,Oil pump,GAA-6600 gear pump,,,193
+ford-gaa,equipment,Cooling,Water jacket and rear pump. See figs. 8 and 66.,,,18
+ford-gaa,equipment,Governor,Mechanical / not the GAF hydraulic booster,,,9
+ford-gaa,equipment,Output,Double-disc clutch / not an aircraft propeller,,,9
+ford-gaa,drawing,Rear elevation,Plate,,,5
+ford-gaa,drawing,Longitudinal section,Plate,,,15
+ford-gaa,drawing,Valve gear and jackets,Plate,,,18
+ford-gaa,drawing,Cam drive,Plate,,,19
+ford-gaa,drawing,Crank and flywheel,Plate,,,45
+ford-gaa,drawing,Accessory drives,Plate,,,55
+ford-gaa,drawing,Oil pump,Plate,,,85
+ford-gaa,drawing,Water pump,Plate,,,95
+jacobsen-ge12b,base,bore_in,2,,in,15
+jacobsen-ge12b,base,stroke_in,1.5,,in,15
+jacobsen-ge12b,base,ratedRPM,3000,,rpm,15
+jacobsen-ge12b,base,ratedHP,1,,hp,15
+jacobsen-ge12b,drives,GN-51-B,1,,rev/crank rev,15
+jacobsen-ge12b,drives,Flywheel rotor,1,,rev/crank rev,17
+jacobsen-ge12b,ignition,Flywheel,0.125,,inchesBTDC,27
+jacobsen-ge12b,limits,Ring side clearance,0.002,0.003,in,48
+jacobsen-ge12b,limits,Spark plug gap,0.035,0.035,in,30
+jacobsen-ge12b,limits,Breaker opening,0.02,0.02,in,31
+jacobsen-ge12b,limits,Ignition before TDC,0.125,0.125,in,27
+jacobsen-ge12b,limits,120 V load range,118,128,V,17
+jacobsen-ge12b,limits,240 V load range,234,256,V,17
+jacobsen-ge12b,equipment,Engine,Single air-cooled two-cycle / 4.72 cu in,,,15
+jacobsen-ge12b,equipment,Induction,Reed behind carburetor / crankcase compression,,,27
+jacobsen-ge12b,equipment,Ports,Piston-controlled exhaust and transfer,,,27
+jacobsen-ge12b,equipment,Premix,16 parts gasoline / 1 part SAE 10,,,20
+jacobsen-ge12b,equipment,Tank,One US gallon,,,15
+jacobsen-ge12b,equipment,Magneto,Flywheel high tension / rotor 479 / stator 480,,,17
+jacobsen-ge12b,equipment,Spark,"Piston 1/8 in before TDC, not a crank angle",,,27
+jacobsen-ge12b,equipment,Drive,Splined crank 428 to coupling 582,,,15
+jacobsen-ge12b,equipment,Generator,GN-51-B / single phase AC / 60 Hz / 300 W,,,15
+jacobsen-ge12b,equipment,Rotor,Permanent magnet / no brushes or slip rings,,,17
+jacobsen-ge12b,equipment,Output,120 or 240 V / 20 A twist-lock receptacle,,,17
+jacobsen-ge12b,equipment,Governor,Voltage sensing / rectified winding tap to solenoid,,,29
+jacobsen-ge12b,equipment,Linkage,Plunger closes throttle against spring 535,,,29
+jacobsen-ge12b,equipment,Frame,Tubular 559 / four rubber shock mounts 570,,,15
+jacobsen-ge12b,equipment,Rating,1 hp at 3000 RPM is not a fixed governor speed,,,15
+jacobsen-ge12b,drawing,Front view,Plate,,,13
+jacobsen-ge12b,drawing,Side section,Plate,,,83
+jacobsen-ge12b,drawing,Rear section,Plate,,,75
+jacobsen-ge12b,drawing,Top section,Plate,,,79
+jacobsen-ge12b,drawing,Float and governor,Plate,,,41
+jacobsen-ge12b,drawing,Generator wiring,Plate,,,70
+jacobsen-ge12b,drawing,Generator section,Plate,,,71
+packard-v1650-7,NACA,Nominal bore,5.4,,in,4
+packard-v1650-7,NACA,Stroke,6,,in,4
+packard-v1650-7,NACA,Compression,6,,ratio,4
+packard-v1650-7,NACA,Valve overlap,43,,crank deg,4
+packard-v1650-7,NACA,Simultaneous ignition,29,45,deg BTDC,4
+packard-v1650-7,NACA,First impeller diameter,12,,in,4
+packard-v1650-7,NACA,Second impeller diameter,10.1,,in,4
+packard-v1650-7,NACA,Low gear,5.802,,turns/crank,4
+packard-v1650-7,NACA,High gear,7.349,,turns/crank,4
+packard-v1650-7,NACA,Charge cooler cap,20,,psig,6
+packard-v1650-7,NACA,Charge coolant glycol by volume,30,,percent,6
+packard-v1650-7,AN 01-60JE-1,Takeoff speed,3000,,rpm,34
+packard-v1650-7,AN 01-60JE-1,Takeoff power,1490,,bhp,34
+packard-v1650-7,AN 01-60JE-1,Takeoff pressure,61,,inHg absolute,34
+packard-v1650-7,AN 01-60JE-1,Oil pressure,70,80,psig,34
+packard-v1650-7,AN 01-60JE-1,Fuel pressure,12,16,psig,34

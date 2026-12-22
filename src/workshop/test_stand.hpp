@@ -48,6 +48,40 @@ namespace test_stand {
         }
     }
 
+    struct RadialMount {
+        float rearX_m;        // rear shoulder of the crankcase, behind the cylinder row
+        float caseRadius_m;
+        float clearance_m;    // keep the transverse beam below the lower heads
+    };
+
+    // The stand size is shared by several engines. Fit the adapter to the actual
+    // crankcase instead: a radial has cylinders above AND below a common drum.
+    inline std::optional<RadialMount> radialMount(const EngineLayout<float>& layout) {
+        if (layout.cylinders.size() < 3) return {};
+        float rearRow = layout.cylinders.front().axialPosition_m;
+        float above = 0, below = 0, clearance = 0;
+        for (const auto& c : layout.cylinders) {
+            const float up = std::cos(c.bankAngle_rad);
+            above = std::max(above, up);
+            below = std::max(below, -up);
+            rearRow = std::min(rearRow, c.axialPosition_m);
+            clearance = std::max(clearance, -up * c.headDistance_m() + 1.5f * c.bore_m);
+        }
+        if (above < .1f || below < .1f) return {};
+        std::optional<RadialMount> mount;
+        for (const auto& part : layout.shell) {
+            if (part.mount != ShellMount::block || part.shape != ShellShape::cylinder) continue;
+            const auto& a = part.a_m;
+            const auto& b = part.b_m;
+            if (std::min(a[0], b[0]) >= rearRow || std::max(a[0], b[0]) <= rearRow) continue;
+            if (std::hypot(a[1], a[2]) > 1e-4f || std::hypot(b[1], b[2]) > 1e-4f) continue;
+            const float radius = a[0] < b[0] ? part.radiusA_m : part.radiusB_m;
+            if (radius > 0 && (!mount || radius > mount->caseRadius_m))
+                mount = RadialMount{std::min(a[0], b[0]), radius, clearance};
+        }
+        return mount;
+    }
+
     // Centre of the block casting envelope in its own frame, not the stand, accessories or prop.
     inline LayoutPoint<float> blockCentre_m(const EngineLayout<float>& layout) {
         LayoutPoint<float> low{}, high{};
@@ -480,6 +514,17 @@ namespace test_stand {
                 obstacle.margin_cells = margin_cells;
                 settings.obstacles.push_back(obstacle);
             }
+        }
+        // The CFD disc is centred at z=0. A raised output shaft lowers
+        // the crank and its fittings, not the propeller or the workshop.
+        if (engine.reductionGear && engine.reductionGear->pinionTeeth) {
+            const float dz = float(engine.reductionGear->outputHeight_m());
+            settings.blockCentre_m[2] -= dz;
+            for (auto& o : settings.obstacles) {
+                o.a[2] -= dz;
+                if (o.shape == Obstacle::Shape::cylinder) o.b[2] -= dz;
+            }
+            for (auto& r : settings.radiators) r.centre_m[2] -= dz;
         }
         for (auto part : spinnerObstacles(hubX_m.value_or(stand.propellerHubX_m), propellerDiameter_m, shape, hub))
             settings.obstacles.push_back(part);

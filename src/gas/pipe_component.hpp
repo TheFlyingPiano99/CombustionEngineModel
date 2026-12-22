@@ -109,7 +109,12 @@ public:
     // Advances the gas at the current, unchanged volume and returns the new pressure.
     // The heat the gas exchanges with the wall is taken from (or given to) a wall with finite heat capacity,
     // which in turn relaxes towards the external temperature.
-    T evolve(T timeStep, T heatTransferRate_per_s = T(10)) {
+    void setGasWallRate(T rate) {
+        if (!(rate >= 0 && std::isfinite(rate))) throw std::invalid_argument("Invalid gas-wall heat transfer rate");
+        gasWallRate_per_s = rate;
+    }
+    T evolve(T timeStep) { return evolve(timeStep, gasWallRate_per_s); }
+    T evolve(T timeStep, T heatTransferRate_per_s) {
         if (fixedState) {
             restoreFixedState();
             return pressure_kPa;
@@ -174,6 +179,7 @@ private:
     }
 
     double pipeTemperature_Kelvin = Constants::roomTemperature_Kelvin;  // double: slow relaxation is below float resolution
+    T gasWallRate_per_s = T(10);
     T wallHeatCapacity_J_K = T(0);
     T externalHeatTransfer_W_K = T(0);
     T externalTemperature_Kelvin = T(Constants::roomTemperature_Kelvin);

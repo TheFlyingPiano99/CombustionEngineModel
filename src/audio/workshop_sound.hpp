@@ -3,6 +3,8 @@
 #include <array>
 #include <cmath>
 #include <numbers>
+#include <cstdint>
+#include "hydraulics/fluid_loss.hpp"
 
 // Output-rate voices, independent of the gas solver's adaptive sample clock.
 // Slots: electric boost, primer, auxiliary water, then their shaft-driven counterparts.
@@ -46,13 +48,41 @@ public:
         return voices;
     }
 
+    void setLeaks(const std::array<FluidInventory, 2>& fluids) {
+        for (std::size_t i = 0; i < jets.size(); ++i) {
+            jets[i].spray = std::sqrt(std::min(1.0, fluids[i].liquid_kg_s / .18));
+            jets[i].hiss = std::sqrt(std::min(1.0, fluids[i].airborne_kg_s / .025));
+        }
+    }
+
+    // Low, irregular splatter and a separate band of fine spray / steam.
+    double leak(std::size_t i, double dt) {
+        auto& j = jets[i];
+        if (j.spray + j.hiss == 0 && j.wet + j.air < .0001) return 0;
+        const double response = std::min(1.0, dt * 55);
+        j.wet += response * (j.spray - j.wet);
+        j.air += response * (j.hiss - j.air);
+        noise = 1664525u * noise + 1013904223u;
+        const double white = double(noise) / 2147483648.0 - 1;
+        j.bright += std::min(1.0, dt * 21500) * (white - j.bright);
+        j.low += std::min(1.0, dt * (i ? 4900 : 2800)) * (j.bright - j.low);
+        j.burble += std::min(1.0, dt * 65) * (white - j.burble);
+        return .25 * j.wet * j.low * std::clamp(.65 + 14 * j.burble, .1, 1.6)
+             + .15 * j.air * (j.bright - j.low);
+    }
+
     double process(double dt) {
-        double sum = contact(dt);
+        double sum = contact(dt) + leak(0, dt) + leak(1, dt);
         for (float voice : pumps(dt)) sum += voice;
         return sum;
     }
 
 private:
+    struct Jet {
+        double spray{}, hiss{}, wet{}, air{}, bright{}, low{}, burble{};
+    };
+    std::array<Jet, 2> jets{};
+    std::uint32_t noise = 721;
     Speeds target{};
     std::array<double, 6> speed{}, phase{};
     double age = 1;

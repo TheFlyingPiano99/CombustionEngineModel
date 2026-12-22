@@ -146,35 +146,32 @@ namespace {
     }
 
     /*
-        A tractor blade along +Z of the hub frame, turning toward -Y and pulling toward +X. Stations give a
-        round shank, a planform widest at 60% radius and a rounded tip; the pitch angle follows the constant
-        geometric pitch of the propeller's design, every section turned by the pitch control's offset as the hub
-        turns the blade about its span, and the sections are cambered airfoils thinning toward the tip.
+        A tractor blade along +Z of the hub frame, turning toward -Y and pulling toward +X.
+        Loft the drawing at its section stations and rotate each section around its pitch datum.
+        Only the root blend depends on the type of fitting.
     */
     void blade(Mesh& mesh, Vector3 hub, Matrix spin, float radius, float pitchToDiameter, float pitchOffset_rad,
                Vector4 paint, Vector4 tipPaint, float chordScale, BladeType type, const PropellerHub& mount) {
-        constexpr auto& stations = propellerBladeStations;
-        constexpr float profile[] = {0.0f, 0.02f, 0.07f, 0.16f, 0.30f, 0.48f, 0.66f, 0.84f, 1.0f};
-        constexpr int sides = std::size(profile);
-        const float pitchPerRadius = 2 * pitchToDiameter;
+        const auto stations = bladeSpans(type);
+        constexpr int sides = std::size(prop_drawing::foil);
         const auto section = [&](std::size_t k) {
             const float span = k == 0 ? mount.rootStation() - (mount.integralWood ? .020f : .004f)
-                             : k == 1 ? mount.shoulderStation() : stations[k].radiusFraction;
+                             : k == 1 ? std::min(mount.shoulderStation(), stations[2]-.003f) : stations[k];
             const auto s = bladeSection(type, span);
             std::array<Vector3, 2 * sides - 2> ring;
-            const float beta = std::atan(pitchPerRadius / (tau * s.radiusFraction)) + pitchOffset_rad;
+            const float beta = bladeAngle(s, pitchToDiameter) + pitchOffset_rad;
             const float chord = s.chordFraction * radius * chordScale;
             const Vector3 alongChord{-std::sin(beta), std::cos(beta), 0}; // leading to trailing edge
             const Vector3 suction{std::cos(beta), std::sin(beta), 0};     // faces forward
             for (int i = 0; i < sides; ++i) {
-                const float x = profile[i];
-                const auto [camber, half] = bladeProfile(s, x);
+                const float x = prop_drawing::foil[i].x;
+                const auto [camber, half, shift] = bladeProfile(s, x);
                 const auto at = [&](float normal, float face) {
-                    const auto foil = Vector3Add(Vector3Scale(alongChord, (x - .35f) * chord),
+                    const auto foil = Vector3Add(Vector3Scale(alongChord, (x + face * shift - s.axis) * chord),
                                                  Vector3Scale(suction, normal * chord));
                     // A round tenon can rotate in its bearing at any pitch. Blend into the
                     // twisted airfoil beyond the cuff instead of running a sharp edge through it.
-                    const float phi = float(i) * std::numbers::pi_v<float> / (sides - 1);
+                    const float phi = std::acos(1-2*x);
                     const auto tenon = Vector3Scale(Vector3Add(Vector3Scale(alongChord, -std::cos(phi)),
                         Vector3Scale(suction, face * std::sin(phi))), mount.rootRadius() * radius);
                     auto local = Vector3Lerp(tenon, foil, k == 0 ? 0.f : k == 1 ? .64f : 1.f);
@@ -186,12 +183,14 @@ namespace {
                     ring[2 * sides - 2 - i] = at(camber - half, -1);
                 }
             }
-            return std::pair{ring, Vector3Add(hub, Vector3Transform({0, 0, s.radiusFraction * radius}, spin))};
+            // The swept wooden tip no longer contains the shaft centreline.
+            return std::pair{ring, Vector3Lerp(ring[0], ring[sides-1], .5f)};
         };
         // A shared normal across sections and the round leading edge, but
         // separate one-sided tangents on the two lips of the trailing edge.
         constexpr int count = 2 * sides - 2;
-        std::array<decltype(section(0)), stations.size()> rings;
+        std::array<decltype(section(0)), std::tuple_size_v<decltype(stations.radii)>> storage;
+        std::span rings(storage.data(), stations.size());
         for (std::size_t k = 0; k < rings.size(); ++k) rings[k] = section(k);
         const auto vertex = [&](std::size_t k, int i, bool upper, Vector4 color) {
             const auto& ring = rings[k].first;
@@ -203,7 +202,7 @@ namespace {
             return EngineSceneVertex{ring[i], n, color};
         };
         for (std::size_t k = 1; k < rings.size(); ++k) {
-            const auto color = stations[k].radiusFraction > .93f ? tipPaint : paint;
+            const auto color = stations[k] > .93f ? tipPaint : paint;
             for (int i = 0; i < count; ++i) {
                 const int j = (i+1)%count;
                 const bool upper = i < sides-1;
@@ -540,6 +539,22 @@ namespace {
                 const float t0 = (float(fin) + 0.3f) / float(count);
                 const float t1 = t0 + 0.37f / float(count);
                 tube(mesh, Vector3Lerp(a, b, t0), Vector3Lerp(a, b, t1), rA + (rB - rA) * t0, rA + (rB - rA) * t1, fins, true, 20);
+            }
+        }
+        // The stationary seal carrier seats in the nose over the output bearing.
+        // Leave the shaft itself to the rotor, and the exposed bearing to X-ray.
+        for (const auto& shaft : layout.shafts) {
+            if (shaft.role != ShaftRole::propeller) continue;
+            const auto& a = shaft.from_m;
+            const auto& b = shaft.to_m;
+            for (const auto& bearing : layout.bearings) {
+                const auto& c = bearing.centre_m;
+                if (c[0] < std::min(a[0], b[0]) || c[0] > std::max(a[0], b[0])
+                    || std::hypot(c[1] - a[1], c[2] - a[2]) > 1e-4f) continue;
+                const float r = bearing.radius_m * unitsPerMeter;
+                const Vector3 face = Vector3Add(at(c), meters(.8f * bearing.length_m, 0, 0));
+                tube(mesh, at(c), face, 1.32f*r, 1.26f*r, dark, true, 24);
+                tube(mesh, face, Vector3Add(face, {.06f*r,0,0}), 1.08f*r, 1.08f*r, steel, true, 24);
             }
         }
     }
@@ -1094,10 +1109,35 @@ namespace {
                  steel);
             auto& rod = parts.begin({Motion::rod, {}, 1, i});
             const auto big = at(c.crankPin(0));
+            const bool link = c.knuckleRadius_m > 0;
+            if (!link && i == 0 && layout.cylinders.size() > 1 && layout.cylinders[1].knuckleRadius_m > 0) {
+                const auto half = meters(.09f*bore,0,0);
+                const float radius = (layout.cylinders[1].knuckleRadius_m+.12f*bore)*u;
+                tube(rod,Vector3Subtract(big,half),Vector3Add(big,half),radius,radius,dark);
+            }
             const Vector3 eye = meters(0.08f * bore, 0, 0), bigEnd = meters(0.14f * bore, 0, 0);
+            if (layout.forkBank && !link) {
+                // Both rods run at one crank station. The fork straddles the
+                // blade's central eye rather than drawing two solid eyes through one another.
+                const bool fork = c.bankAngle_rad * layout.forkBank > 0;
+                const auto neck = Vector3Lerp(big, pin, .41f);
+                const auto axial = [&](float k) { return Vector3Add(big, meters(k*bore,0,0)); };
+                if (fork) {
+                    for (float side : {-1.f,1.f}) {
+                        tube(rod, axial(.075f*side), axial(.163f*side), .30f*bore*u, .30f*bore*u, steel);
+                        tube(rod, axial(.12f*side), neck, .045f*bore*u, .057f*bore*u, steel);
+                    }
+                } else {
+                    tube(rod, axial(-.07f), axial(.07f), .295f*bore*u, .295f*bore*u, brass);
+                    tube(rod, big, neck, .064f*bore*u, .055f*bore*u, steel);
+                }
+                tube(rod, neck, pin, .078f*bore*u, .06f*bore*u, steel);
+                tube(rod, Vector3Subtract(pin,eye), Vector3Add(pin,eye), .11f*bore*u, .11f*bore*u, steel);
+                continue;
+            }
             tube(rod, big, pin, 0.09f * bore * u, 0.06f * bore * u, steel);
             tube(rod, Vector3Subtract(pin, eye), Vector3Add(pin, eye), 0.11f * bore * u, 0.11f * bore * u, steel);
-            tube(rod, Vector3Subtract(big, bigEnd), Vector3Add(big, bigEnd), 0.26f * bore * u, 0.26f * bore * u, steel);
+            tube(rod, Vector3Subtract(big, bigEnd), Vector3Add(big, bigEnd), (link?.10f:.26f)*bore*u, (link?.10f:.26f)*bore*u, steel);
         }
     }
 
@@ -1109,7 +1149,7 @@ namespace {
         tube(mesh, from, to, face, radius, material);
     }
 
-    void poppetSeat(Mesh& mesh, const CylinderLayout<float>& c, float x, float head, float d) {
+    void poppetSeat(Mesh& mesh, const CylinderLayout<float>& c, float x, float out, float head, float d) {
         constexpr int sides = 10;
         const auto axis = Vector3Normalize(Vector3Subtract(at(c, head + d, 0, x), at(c, head, 0, x)));
         const auto radial = Vector3Normalize(Vector3Perpendicular(axis));
@@ -1117,7 +1157,7 @@ namespace {
         const auto ringPoint = [&](int i, float along, float radius) {
             const float a = tau * float(i) / sides;
             const auto spoke = Vector3Add(Vector3Scale(radial, std::cos(a)), Vector3Scale(tangent, std::sin(a)));
-            return Vector3Add(at(c, along, 0, x), Vector3Scale(spoke, radius * unitsPerMeter));
+            return Vector3Add(at(c, along, out, x), Vector3Scale(spoke, radius * unitsPerMeter));
         };
         const float face = head + 0.04f * d;
         const float back = face + 0.08f * d;
@@ -1174,34 +1214,46 @@ namespace {
                 const float width = 0.10f * c.bore_m;
                 prismX(cam, x - 0.5f * width, x + 0.5f * width, shaft.from_m[1], shaft.from_m[2], lobe, brass);
             }
-            for (const std::size_t v : onBank) {
-                const auto& valve = layout.valves[v];
-                const auto& c = layout.cylinders[valve.cylinder];
-                const auto [x, d] = valveSpot(layout, v);
-                const auto axis = c.axis();
-                const float camAlong = shaft.from_m[1] * axis[1] + shaft.from_m[2] * axis[2];
-                const float head = c.headDistance_m();
-                const float tappetTop = camAlong - base;
-                const float tappetBottom = tappetTop - 0.45f * d;
-                const float tappet = std::min(0.34f * d, 0.06f * c.bore_m) * u;
-                const auto point = [&](float h) { return at(c, h, 0, x); };
-                poppetSeat(solid, c, x, head, d);
-                const float neck = head + 0.26f * d;
-                if (tappetBottom > neck + 0.4f * d) {
-                    tube(solid, point(neck + 0.1f * d), point(neck + 0.4f * d),
-                         0.13f * d * u, 0.13f * d * u, brass, false);
+        }
+        // Draw each valve once even when it is operated remotely by pushrods.
+        for (std::size_t v = 0; v < layout.valves.size(); ++v) {
+            const auto& valve = layout.valves[v];
+            const auto& c = layout.cylinders[valve.cylinder];
+            const auto [x, d] = valveSpot(layout, v);
+            const float out = valveRowOffset(layout, v);
+            const auto axis = c.axis();
+            const float head = c.headDistance_m();
+            const auto point = [&](float h) { return at(c, h, out, x); };
+            const auto cam = std::ranges::find_if(layout.shafts, [&](const auto& shaft) {
+                return camDrivesValve(layout, shaft, valve);
+            });
+            float tappetTop = head + 1.1f * d;
+            if (cam != layout.shafts.end()) {
+                tappetTop = cam->from_m[1] * axis[1] + cam->from_m[2] * axis[2] - camBaseRadius_m(*cam);
+                const float across = cam->from_m[1] * c.outward()[1] + cam->from_m[2] * c.outward()[2];
+                if (std::abs(across - out) > .10f * d) {
+                    const float r = .085f * d * u;
+                    tube(solid, at(c, tappetTop, across, x), point(tappetTop), r, r, steel);
                 }
-                auto& part = parts.begin({Motion::valve, {}, 1, v});
-                tube(part, point(tappetBottom), point(tappetTop), tappet, tappet, steel);
-                const auto headMetal = valve.exhaust ? exhaustMetal : steel;
-                const float bevel = head + 0.04f * d;
-                const float shoulder = bevel + 0.08f * d;
-                valveHead(part, ValveLayout<float>::hardware, point(head), point(bevel), 0.50f * d * u, headMetal);
-                tube(part, point(bevel), point(shoulder), 0.50f * d * u, 0.42f * d * u, headMetal, false);
-                tube(part, point(shoulder), point(neck), 0.42f * d * u, 0.07f * d * u, headMetal, false);
-                if (tappetBottom > neck) {
-                    tube(part, point(neck), point(tappetBottom), 0.07f * d * u, 0.07f * d * u, steel, false);
-                }
+            }
+            const float tappetBottom = tappetTop - 0.45f * d;
+            const float tappet = std::min(0.34f * d, 0.06f * c.bore_m) * u;
+            poppetSeat(solid, c, x, out, head, d);
+            const float neck = head + 0.26f * d;
+            if (tappetBottom > neck + 0.4f * d) {
+                tube(solid, point(neck + 0.1f * d), point(neck + 0.4f * d),
+                     0.13f * d * u, 0.13f * d * u, brass, false);
+            }
+            auto& part = parts.begin({Motion::valve, {}, 1, v});
+            tube(part, point(tappetBottom), point(tappetTop), tappet, tappet, steel);
+            const auto headMetal = valve.exhaust ? exhaustMetal : steel;
+            const float bevel = head + 0.04f * d;
+            const float shoulder = bevel + 0.08f * d;
+            valveHead(part, ValveLayout<float>::hardware, point(head), point(bevel), 0.50f * d * u, headMetal);
+            tube(part, point(bevel), point(shoulder), 0.50f * d * u, 0.42f * d * u, headMetal, false);
+            tube(part, point(shoulder), point(neck), 0.42f * d * u, 0.07f * d * u, headMetal, false);
+            if (tappetBottom > neck) {
+                tube(part, point(neck), point(tappetBottom), 0.07f * d * u, 0.07f * d * u, steel, false);
             }
         }
         // Each gear turns at the crank gear's teeth over its own, so a whole valve cycle brings every gear back
@@ -1227,19 +1279,13 @@ namespace {
     }
 
     /*
-        Propeller shaft, reduction gear and bearings: the toothed sun on the crankshaft, a fixed segmented ring,
+        Accessory drive, reduction gear and bearings: the toothed sun on the crankshaft, a fixed segmented ring,
         the planets rolling round on the carrier, which turns with the propeller.
     */
     void driveParts(Mesh& solid, Parts& parts, const EngineLayout<float>& layout) {
         const float u = unitsPerMeter;
         for (const auto& shaft : layout.shafts) {
-            if (shaft.role == ShaftRole::propeller) {
-                auto& mesh = parts.begin({Motion::propellerShaft});
-                const float r = shaft.radius_m * u;
-                tube(mesh, at(shaft.from_m), at(shaft.to_m), r, r, steel);
-                shaftKey(mesh, lerpPoint(shaft.from_m, shaft.to_m, 0.5f), r,
-                         0.3f * Vector3Distance(at(shaft.from_m), at(shaft.to_m)), 0, dark);
-            } else if (shaft.role == ShaftRole::accessory) {
+            if (shaft.role == ShaftRole::accessory) {
                 // The generator's drive, turning at its ratio to the crankshaft
                 auto& mesh = parts.begin({Motion::crank, meters(0, shaft.from_m[1], shaft.from_m[2]), shaft.speedRatio});
                 const float r = shaft.radius_m * u;
@@ -1257,6 +1303,23 @@ namespace {
         if (const auto& gear = layout.reductionGear) {
             const float x0 = gear->x_m - 0.5f * gear->width_m, x1 = gear->x_m + 0.5f * gear->width_m;
             const float sun = gear->sunRadius_m, planet = gear->planetRadius_m(), ring = gear->ringRadius_m;
+            if (gear->pinionTeeth) {
+                const float height = gear->outputHeight_m();
+                auto& pinion = parts.begin({Motion::crank});
+                prismX(pinion, x0, x1, 0, 0, gearOutline(sun, gear->pinionTeeth), steel);
+                auto& wheel = parts.begin({Motion::propellerShaft});
+                auto teeth = gearOutline(ring, gear->drivenTeeth);
+                // Face a gap, rather than a second tooth, towards the pinion at TDC.
+                if (gear->drivenTeeth % 2 == 0)
+                    for (auto& vertex : teeth) vertex = Vector2Rotate(vertex, tau / (2 * gear->drivenTeeth));
+                prismX(wheel, x0, x1, 0, height, std::move(teeth), steel);
+                for (int k = 0; k < 8; ++k) {
+                    const auto p = polar(tau * k / 8, .63f * ring);
+                    tube(wheel, meters(x1,p.x,height+p.y), meters(x1+.006f,p.x,height+p.y),
+                         .009f*u, .009f*u, dark, true, 6);
+                }
+                return;
+            }
             constexpr unsigned sunTeeth = 24;
             const auto planetTeeth = std::max(8u, unsigned(std::lround(float(sunTeeth) * planet / sun)));
             auto& sunGear = parts.begin({Motion::crank});
@@ -1332,13 +1395,13 @@ namespace {
         const bool slipping = state.supercharger && state.supercharger->slipping;
         const Vector4 vane = slipping ? Vector4{0.95f, 0.62f, 0.30f, 0} : steel;
         const auto& c0 = blower->impellerCentre_m[0];
-        const auto& c1 = blower->impellerCentre_m[1];
+        const auto& c1 = blower->impellerCentre_m[blower->stageCount-1];
         const float half = 0.5f * blower->impellerWidth_m;
         auto& impellers = parts.begin({Motion::supercharger, at(c0)});
         // The shaft through both, from the first eye to the drive gear.
         tube(impellers, meters(c0[0] - half - 0.01f, c0[1], c0[2]), meters(c1[0] + half + 0.06f, c1[1], c1[2]),
              0.018f * u, 0.018f * u, dark);
-        for (std::size_t stage = 0; stage < 2; ++stage) {
+        for (std::size_t stage = 0; stage < blower->stageCount; ++stage) {
             const auto& c = blower->impellerCentre_m[stage];
             const float r = blower->impellerRadius_m[stage];
             // The vanes rise from the backing disc on the delivery (front) side toward the eye at the back.
@@ -1372,8 +1435,19 @@ namespace {
             const float crown = pinDistance + c.crownHeight_m();
             const auto& gas = i < state.cylinderGas.size() ? state.cylinderGas[i] : EngineSceneState<float>::Gas{};
             const Vector4 plugTip = gas.burning ? flame(time, float(i)) : Vector4{0.92f, 0.92f, 0.88f, 0};
-            tube(solid, at(c, head - 0.004f, 0.18f * bore), at(c, head + 0.05f, 0.18f * bore),
-                 0.05f * bore * unitsPerMeter, 0.05f * bore * unitsPerMeter, plugTip);
+            bool wired = false;
+            for (const auto& lead : state.layout->ignitionLeads) {
+                if (lead.cylinderNumber != c.number || lead.path_m.empty()) continue;
+                wired = true;
+                const auto& terminal = lead.path_m.back();
+                const auto out = c.outward();
+                const float side = terminal[1]*out[1] + terminal[2]*out[2] < 0 ? -1.f : 1.f;
+                tube(solid, at(c,head-.004f,side*.31f*bore), at(terminal), .005f*unitsPerMeter,
+                     .008f*unitsPerMeter, plugTip);
+            }
+            if (!wired)
+                tube(solid, at(c, head - 0.004f, 0.18f * bore), at(c, head + 0.05f, 0.18f * bore),
+                     0.05f * bore * unitsPerMeter, 0.05f * bore * unitsPerMeter, plugTip);
             const float gasRadius = 0.48f * bore * unitsPerMeter;
             tube(glass, at(c, crown), at(c, head), gasRadius, gasRadius, xrayGas(gas));
             if (gas.burning) {
@@ -1475,12 +1549,12 @@ namespace {
         if (g.oilPort && groups[Group::oil])
             line(0, g.oilFeed_m, {p[0], p[1], g.oilFeed_m[2]}, p);
         if (groups[Group::drive])
-            line(1, p, {p[0], 0, 0}, g.hub_m);
+            line(1, p, {p[0], 0, g.hub_m[2]}, g.hub_m);
     }
 
     void serviceParts(Mesh& solid, Mesh& glass, const EngineSceneState<float>& state,
                       const std::vector<std::vector<double>>& dashDistance_m,
-                      const std::vector<double>& radiatorDistance_m,
+                      const std::vector<double>& radiatorDistance_m, double chargeTravel_m,
                       bool xray, const Groups& groups) {
         if (!state.layout) {
             return;
@@ -1542,6 +1616,15 @@ namespace {
                     clamps(route);
                 }
             }
+        }
+        if (xray && groups[Group::coolant] && layout.supercharger && layout.supercharger->coolingLoop &&
+            state.chargeCoolant) {
+            const auto& loop = *layout.supercharger->coolingLoop;
+            routeTube(solid, loop, 1, coolantColor(state.chargeCoolant, .75f));
+            const auto rings = roundedPipe(loop);
+            if (!rings.empty() && state.chargeCoolant->flow_m3_s > 0)
+                flowDashesAtDistance(solid, rings, chargeTravel_m, coolantColor(state.chargeCoolant, 1.4f),
+                                     .045f, 0, rings.back().station_m);
         }
         if (xray && groups[Group::oil] && state.oilGallery) {
             auto material = oilColor(state.lubrication, 1.65f);
@@ -1639,7 +1722,9 @@ namespace {
             switch (vessel.role) {
             case VesselRole::oilTank:
                 if (xray) {
-                    box(solid,c,half,oilColor(state.lubrication,0.85f));
+                    const float fill = state.lubrication ? float(state.lubrication->inventory.level()) : 1.f;
+                    if (fill > 0) box(solid, Vector3Add(c, {0,0,(fill-1)*half.z}),
+                                      {half.x,half.y,half.z*fill}, oilColor(state.lubrication,0.85f));
                 } else {
                     castBox(solid,c,half,tankPaint);
                     for (float end : {-.65f,.65f})
@@ -1946,15 +2031,96 @@ namespace {
         }
     }
 
-    /*
-        The fixed test stand under the engine mounts: a deck, two bearers on four splayed posts with diagonal
-        braces, and rubber isolators up to the moving lugs. Members scale with the engine, sized on the V8's.
-    */
-    void testStand(Mesh& mesh, const test_stand::Layout& stand, float deckTop, Matrix rotation, Vector3 offset) {
+    constexpr Vector4 standPaint{0.30f, 0.34f, 0.30f, 0};
+
+    void standFoot(Mesh& mesh, Vector3 foot, float t) {
+        box(mesh, foot, {0.18f * t, 0.15f * t, 0.025f * t}, dark);
+        for (float dx : {-.12f,.12f}) for (float dy : {-.095f,.095f}) {
+            tube(mesh, Vector3Add(foot,{dx*t,dy*t,.025f*t}), Vector3Add(foot,{dx*t,dy*t,.052f*t}),
+                 .022f*t,.022f*t,steel,true,6);
+        }
+    }
+
+    void radialStand(Mesh& mesh, const EngineLayout<float>& layout, const test_stand::RadialMount& mount,
+                     float deckTop, float drop, Matrix rotation, Vector3 offset) {
+        const float r = mount.caseRadius_m * unitsPerMeter;
+        const float shoulder = mount.rearX_m * unitsPerMeter;
+        const float ringX = shoulder - .21f*r, radius = 1.19f*r;
+        const Vector3 centre{ringX, 0, -drop};
+        // A tubular mounting ring leaves the rear accessory drive open.
+        const auto section = [&](float angle) {
+            Vector3 normal{1, 0, 0};
+            const auto p = Vector3Add(centre, Vector3Scale(radial(angle), radius));
+            return pipeLoop({p, radial(angle + tau/4), .06f*r}, normal, 1);
+        };
+        auto previous = section(0);
+        for (int i = 1; i <= 40; ++i) {
+            const auto next = section(tau * i / 40);
+            pipeSpan(mesh, previous, next, standPaint);
+            previous = next;
+        }
+        // The crankcase ears shake with the block. The rubber bushes bridge
+        // their actual positions to the stationary ring, not to the deck.
+        for (int i = 0; i < 8; ++i) {
+            const float angle = tau * (i + .5f) / 8;
+            const auto dir = radial(angle);
+            const auto ear = [&](float x, float distance) {
+                const Vector3 p{shoulder + x*r, dir.y*distance, dir.z*distance};
+                return Vector3Add(Vector3Transform(p, rotation), offset);
+            };
+            const auto anchor = Vector3Add(centre, Vector3Scale(dir, radius));
+            box(mesh, ear(0, 1.07f*r), {.048f*r,.095f*r,.19f*r}, casting, MatrixMultiply(bankTilt(angle), rotation));
+            tube(mesh, anchor, ear(0, radius), .085f*r, .075f*r, dark);
+            tube(mesh, ear(.04f, radius), ear(.085f, radius), .054f*r, .054f*r, steel, true, 6);
+            tube(mesh, Vector3Subtract(anchor, {.09f*r,0,0}), anchor, .052f*r, .052f*r, steel, true, 6);
+        }
+
+        // Stay behind the cylinders until below the heads, then splay the
+        // legs fore and aft so the propeller load sits inside the footprint.
+        const float beamZ = -drop - std::max(mount.clearance_m * unitsPerMeter, 2.8f*r);
+        const float strutY = .90f*r;
+        const float topZ = -drop - std::sqrt(radius*radius - strutY*strutY);
+        box(mesh, {ringX,0,beamZ}, {.14f*r,1.17f*r,.15f*r}, standPaint);
+        for (float side : {-1.f,1.f}) {
+            const Vector3 knee{ringX,side*.96f*r,beamZ};
+            tube(mesh, {ringX,side*strutY,topZ}, knee, .085f*r, .105f*r, standPaint);
+            const float footY = side*2.35f*r;
+            box(mesh, {ringX,footY,deckTop+.13f*r}, {2.55f*r,.10f*r,.10f*r}, standPaint);
+            const float span = 2.45f*r;
+            for (float end : {-1.f,1.f}) {
+                const Vector3 foot{ringX + end*span, footY, deckTop};
+                standFoot(mesh, foot, 2*r);
+                tube(mesh, foot, knee, .155f*r, .125f*r, standPaint);
+            }
+
+            // Rear-mounted service equipment used to hang from its hoses.
+            // Brace each tray to the crossbeam and the aft leg on its own side.
+            const auto shelf = [&](const auto& device) {
+                const auto c = at(device.centre_m), half = at(device.halfSize_m);
+                if (c.x + half.x > shoulder || side*c.y < radius) return;
+                const auto seat = [&](float dx) {
+                    const Vector3 p{c.x + dx*half.x, c.y, c.z - half.z - .04f*r};
+                    return Vector3Add(Vector3Transform(p, rotation), offset);
+                };
+                box(mesh, seat(0), {half.x + .06f*r, half.y + .05f*r, .045f*r}, standPaint, rotation);
+                const auto brace = Vector3Lerp(knee, {ringX - span, footY, deckTop}, .31f);
+                tube(mesh, knee, seat(.65f), .062f*r, .06f*r, standPaint);
+                tube(mesh, brace, seat(-.65f), .062f*r, .06f*r, standPaint);
+            };
+            for (const auto& vessel : layout.vessels)
+                if (vessel.role == VesselRole::oilTank || vessel.role == VesselRole::oilCooler) shelf(vessel);
+            for (const auto& device : layout.electricDevices)
+                if (device.role == ElectricDeviceRole::battery) shelf(device);
+        }
+    }
+
+    // The deck stays fixed. The bearer height follows the installed crank
+    // axis, not the propeller axis or the momentary mount displacement.
+    void testStand(Mesh& mesh, const test_stand::Layout& stand, const EngineLayout<float>* layout,
+                   float deckTop, float drop, Matrix rotation, Vector3 offset) {
         const float s = stand.size;
         const float t = std::max(s, 0.45f);
         const Vector3 lug = meters(stand.mount_m[0], stand.mount_m[1], stand.mount_m[2]);
-        const Vector4 standPaint{0.30f, 0.34f, 0.30f, 0};
         const float deckX0 = stand.deckX_m[0] * unitsPerMeter, deckX1 = stand.deckX_m[1] * unitsPerMeter;
         castBox(mesh, {0.5f * (deckX0 + deckX1), 0, deckTop - 0.08f},
             {0.5f * (deckX1 - deckX0), stand.deckHalfWidth_m * unitsPerMeter, 0.08f}, {0.19f, 0.23f, 0.26f, 0});
@@ -1968,7 +2134,11 @@ namespace {
                 tube(mesh,{x,edge,deckTop+.005f},{x,edge,deckTop+.013f},.018f,.018f,dark,true,6);
             }
         }
-        const float bearerZ = lug.z - 0.26f * s;
+        if (const auto mount = layout ? test_stand::radialMount(*layout) : std::nullopt) {
+            radialStand(mesh, *layout, *mount, deckTop, drop, rotation, offset);
+            return;
+        }
+        const float bearerZ = lug.z - drop - 0.26f * s;
         const float postX = lug.x + 0.17f * s;
         const float footY = lug.y + 0.61f * s;
         for (const float side : {-1.0f, 1.0f}) {
@@ -1977,19 +2147,22 @@ namespace {
                 const Vector3 top{xPost, lug.y * side, bearerZ - 0.06f * t};
                 const Vector3 foot{xPost * 1.25f, footY * side, deckTop};
                 tube(mesh, foot, top, 0.075f * t, 0.06f * t, standPaint);
-                box(mesh, foot, {0.18f * t, 0.15f * t, 0.025f * t}, dark);
-                for (float dx : {-.12f,.12f}) for (float dy : {-.095f,.095f}) {
-                    tube(mesh, Vector3Add(foot,{dx*t,dy*t,.025f*t}), Vector3Add(foot,{dx*t,dy*t,.052f*t}),
-                         .022f*t,.022f*t,steel,true,6);
-                }
+                standFoot(mesh, foot, t);
             }
             tube(mesh, {-1.25f * postX, footY * side, deckTop + 0.1f * t}, {postX, lug.y * side, bearerZ - 0.08f * t},
                  0.035f * t, 0.035f * t, standPaint);
         }
         for (const float xMount : {-lug.x, lug.x}) {
             for (const float yMount : {-lug.y, lug.y}) {
-                const Vector3 moving = Vector3Add(Vector3Transform({xMount, yMount, lug.z - 0.05f * s}, rotation), offset);
-                tube(mesh, {xMount, yMount, bearerZ + 0.06f * t}, moving, 0.06f * t, 0.05f * t, dark);
+                const auto moving = [&](float y, float z) {
+                    return Vector3Add(Vector3Transform({xMount, y, z}, rotation), offset);
+                };
+                const auto pad = moving(yMount, lug.z);
+                box(mesh, pad, Vector3Scale({.10f,.07f,.05f}, s), dark, rotation);
+                // The bearer spacing can be wider than the installed sump.
+                tube(mesh, moving(.5f*yMount, .5f*lug.z), pad, .08f*s, .05f*s, casting);
+                tube(mesh, {xMount, yMount, bearerZ + .06f*t}, moving(yMount, lug.z - .05f*s),
+                     .06f*t, .05f*t, dark);
             }
         }
     }
@@ -2015,9 +2188,13 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         resetHangar(state, propellerDiameter_m);
     }
     if (newHangar || !sampled || state.layout != previous.layout || state.time_s < previous.time_s) {
+        resetCables(state, propellerDiameter_m);
         resetFuelSupply(state);
+        spray.clear();
+        sprayDebt = {};
         liquidDashDistance_m.clear();
         governorDash_m = {};
+        chargeTravel_m = 0;
         radiatorDashDistance_m.clear();
         groundPowerDashDistance_m = 0;
         lampDashDistance_m = radioDashDistance_m = 0;
@@ -2026,6 +2203,10 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     liquidDashDistance_m.resize(state.liquidSpans.size());
     const double flowDt = sampled && state.layout == previous.layout && state.time_s > previous.time_s
         ? state.time_s - previous.time_s : 0;
+    if (state.layout && state.layout->supercharger && state.layout->supercharger->coolingLoop && state.chargeCoolant) {
+        const double diameter = state.layout->supercharger->coolingLoop->diameter_m;
+        chargeTravel_m += flowDt * state.chargeCoolant->flow_m3_s * 4 / (std::numbers::pi * diameter * diameter);
+    }
     if (state.governor) {
         const auto& g = *state.governor;
         for (int i = 0; i < 2; ++i) {
@@ -2100,6 +2281,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         }
         advanceDust(float(state.time_s - previous.time_s), airflow);
         advanceSmoke(float(state.time_s - previous.time_s), state, airflow);
+        if (flowDt > 0) advanceSpray(float(flowDt), state, airflow);
         advanceHangar(float(state.time_s - previous.time_s), state, airflow);
     }
     if (!sampled || state.time_s < previous.time_s || previous.model != state.model) {
@@ -2168,6 +2350,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     }
     dustVertexStart = vertices.size();
     vertices.insert(vertices.end(), translucentEngine.begin(), translucentEngine.end());
+    buildSpray();
     buildDust(state);
     buildSmoke();
     if (!xray || xrayGroups[Group::gas]) {
@@ -2180,6 +2363,20 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
 }
 
 namespace {
+    float outputHeight(const EngineSceneState<float>& state) {
+        const auto* layout = state.layout.get();
+        return layout && layout->reductionGear ? layout->reductionGear->outputHeight_m() * unitsPerMeter : 0;
+    }
+
+    // Rotor-local to block space. An external spur pair raises the output axis
+    // and reverses the turn. Use the same pose for depth, shadows and every shutter sample.
+    Matrix rotorPose(const EngineSceneState<float>& state) {
+        const float height = outputHeight(state);
+        Matrix pose = MatrixRotateX(height ? -state.propellerAngle_rad : state.propellerAngle_rad);
+        pose.m14 = height;
+        return pose;
+    }
+
     // The engine block's mount pose: small mount movements are exaggerated for readability, without
     // accumulating a second animation; the exaggeration saturates so a violently shaking small engine stays on
     // its stand.
@@ -2190,7 +2387,7 @@ namespace {
         const auto exaggerate = [](float angle) { return 0.3f * std::tanh(20 * angle); };
         const float reach = 0.40f * stand.size;
         return {MatrixRotateXYZ({exaggerate(roll), exaggerate(pitch), exaggerate(yaw)}),
-                {std::tanh(45 * x) * reach, std::tanh(45 * y) * reach, std::tanh(45 * z) * reach}};
+                {std::tanh(45 * x) * reach, std::tanh(45 * y) * reach, std::tanh(45 * z) * reach - outputHeight(state)}};
     }
 
     // A matrix turning a box's local axes onto an obstacle's frame: x along forward, y along the span, z up.
@@ -2568,8 +2765,7 @@ namespace {
 
 Matrix EngineScene::getPropellerTransform(const EngineSceneState<float>& state) const {
     const auto [rotation, offset] = blockPose(state);
-    return MatrixMultiply(MatrixMultiply(MatrixRotateX(state.propellerAngle_rad), rotation),
-                          MatrixTranslate(offset.x, offset.y, offset.z));
+    return MatrixMultiply(rotorPose(state), MatrixMultiply(rotation, MatrixTranslate(offset.x, offset.y, offset.z)));
 }
 
 /*
@@ -2590,14 +2786,18 @@ void EngineScene::getMovingPartTransforms(const EngineSceneState<float>& state, 
     const auto cylinder = [&](std::size_t index) -> const CylinderLayout<float>* {
         return layout && index < layout->cylinders.size() ? &layout->cylinders[index] : nullptr;
     };
+    const Matrix rotor = rotorPose(state);
     transforms.resize(movingParts.size());
     for (std::size_t i = 0; i < movingParts.size(); ++i) {
         const auto& part = movingParts[i];
         Matrix local = MatrixIdentity();
         switch (part.motion) {
         case Motion::propeller:
+            local = rotor;
+            break;
         case Motion::propellerShaft:
-            local = MatrixRotateX(propeller);
+            // Driven gears are authored in block space, not relative to the hub.
+            local = MatrixMultiply(MatrixTranslate(0, 0, -rotor.m14), rotor);
             break;
         case Motion::crank:
             local = about(part.centre, MatrixRotateX(part.ratio * crank));
@@ -2663,7 +2863,7 @@ void EngineScene::buildMesh(const EngineSceneState<float>& state, std::vector<En
     translucent.clear();
     glass.clear();
     exteriorParts(mesh, glass, state, outlets, groups, inside);
-    serviceParts(mesh, glass, state, liquidDashDistance_m, radiatorDashDistance_m, inside, groups);
+    serviceParts(mesh, glass, state, liquidDashDistance_m, radiatorDashDistance_m, chargeTravel_m, inside, groups);
     governorParts(mesh, state, governorDash_m, inside, groups);
     if (groups[Group::fuel] && fuelRoutes && state.fuelSupply) {
         if (inside) {
@@ -2682,6 +2882,18 @@ void EngineScene::buildMesh(const EngineSceneState<float>& state, std::vector<En
     }
     if (groups[Group::electrics]) {
         electricParts(mesh, state, wireDashDistance_m, inside);
+        if (state.layout) for (std::size_t i = 0; i < state.layout->ignitionLeads.size(); ++i) {
+            const auto& path = state.layout->ignitionLeads[i].path_m;
+            if (path.size() < 2) continue;
+            const bool hot = inside && i < state.leadSparking.size() && state.leadSparking[i];
+            const Vector4 cable = hot ? Vector4{1,.84f,.34f,.95f} : Vector4{.075f,.058f,.044f,-.35f};
+            for (std::size_t j = 1; j < path.size(); ++j)
+                tube(mesh, at(path[j-1]), at(path[j]), .004f*unitsPerMeter, .004f*unitsPerMeter, cable, true, 6);
+            const auto boot = at(path[path.size()-2]), seat = at(path.back());
+            const auto collar = Vector3Lerp(boot,seat,.65f);
+            tube(mesh, boot, collar, .009f*unitsPerMeter, .009f*unitsPerMeter, { .68f,.63f,.50f,-.4f });
+            tube(mesh, collar, seat, .012f*unitsPerMeter, .012f*unitsPerMeter, steel, true, 6);
+        }
     }
     if (inside) {
         Parts movers(moving, parts);
@@ -2714,14 +2926,6 @@ void EngineScene::buildMesh(const EngineSceneState<float>& state, std::vector<En
         }
     }
 
-    // Engine bearer lugs, moving with the block.
-    const Vector3 lug = meters(stand.mount_m[0], stand.mount_m[1], stand.mount_m[2]);
-    for (const float xMount : {-lug.x, lug.x}) {
-        for (const float yMount : {-lug.y, lug.y}) {
-            box(mesh, {xMount, yMount, lug.z}, Vector3Scale({0.10f, 0.07f, 0.05f}, stand.size), dark);
-        }
-    }
-
     const auto [rotation, offset] = blockPose(state);
     const auto place = [&](EngineSceneVertex& vertex) {
         vertex.position = Vector3Add(Vector3Transform(vertex.position, rotation), offset);
@@ -2733,7 +2937,7 @@ void EngineScene::buildMesh(const EngineSceneState<float>& state, std::vector<En
     // Fixed test stand: its deck sits a quarter metre below the propeller disc, worst-case block offset included.
     const float propellerDiameter_m = state.propellerDiameter_m > 0 ? state.propellerDiameter_m : 2.1f;
     const float deckTop = test_stand::deckHeight_m(state.model, propellerDiameter_m) * unitsPerMeter;
-    testStand(mesh, stand, deckTop, rotation, offset);
+    testStand(mesh, stand, state.layout.get(), deckTop, outputHeight(state), rotation, offset);
     // The movable supports sit on the deck or on the surrounding floor.
     if (wing) {
         const auto obstacle = test_stand::flowObstacle(state.model, propellerDiameter_m, flowObstaclePose);
@@ -2754,11 +2958,12 @@ std::size_t EngineScene::buildPropeller(const EngineSceneState<float>& state, st
     const float hubX = state.propellerHubX_m * unitsPerMeter;
     const Vector3 hub{hubX, 0, 0};
     const bool wooden = state.bladeMaterial == BladeMaterial::wood;
-    const Vector4 paint = wooden ? Vector4{0.62f, 0.38f, 0.17f, 0} : Vector4{0.065f, 0.072f, 0.074f, -.44f};
-    const Vector4 tipPaint = wooden ? Vector4{0.50f, 0.29f, 0.12f, 0} : Vector4{0.95f, 0.78f, 0.10f, 0};
+    const bool dural = state.bladeMaterial == BladeMaterial::dural;
+    const Vector4 paint = dural ? Vector4{.57f,.59f,.61f,-.79f} : wooden ? Vector4{0.62f, 0.38f, 0.17f, 0} : Vector4{0.065f, 0.072f, 0.074f, -.44f};
+    const Vector4 tipPaint = dural ? paint : wooden ? Vector4{0.50f, 0.29f, 0.12f, 0} : Vector4{0.95f, 0.78f, 0.10f, 0};
     const unsigned bladeCount = std::max(1u, state.propellerBladeCount);
     const auto mount = propellerHub(bladeCount, state.bladeType, state.propellerChordScale,
-                                    state.bladeMaterial, state.variablePitch);
+                                    state.bladeMaterial, state.variablePitch, state.socketedWood);
     const float drum = mount.drumRadius * bladeRadius;
     const float outer = mount.outerRadius(state.spinner) * bladeRadius;
     const float half = mount.halfWidth * bladeRadius;
@@ -2770,7 +2975,36 @@ std::size_t EngineScene::buildPropeller(const EngineSceneState<float>& state, st
 
     // Part zero is one shutter-sampled assembly. Keep the hub at the front of
     // the buffer so its posed triangles can also write depth before smoke.
-    tube(mesh, {hubX - mount.rear*bladeRadius, 0, 0}, {hubX-half, 0, 0}, outer, outer, steel, true, sides);
+    const float back = hubX - mount.rear * bladeRadius;
+    if (state.layout && (!xray || xrayGroups[Group::drive])) {
+        // The output shaft is exposed between the nose bearing and back plate.
+        // Keep it in the rotor depth mask, not a second, X-ray-only blur layer.
+        const Vector3 axis{0, 0, outputHeight(state)};
+        for (const auto& shaft : state.layout->shafts) {
+            if (shaft.role != ShaftRole::propeller) continue;
+            const Vector3 a = Vector3Subtract(at(shaft.from_m), axis);
+            const Vector3 b = Vector3Subtract(at(shaft.to_m), axis);
+            const float r = shaft.radius_m * unitsPerMeter;
+            tube(mesh, a, b, r, r, steel, true, 20);
+            if (xray) shaftKey(mesh, Vector3Lerp(a, b, .5f), r, .3f * Vector3Distance(a, b), 0, dark);
+
+            // A tapered drive boss seats against the back plate. Let it reach
+            // the shaft end even when a thinner propeller replaces the original.
+            const float end = std::max(a.x, b.x);
+            const float flange = std::min(.85f * outer, 2.1f * r);
+            const float neck = std::min(end, back - .85f * r);
+            tube(mesh, {neck, 0, 0}, {back - .18f*r, 0, 0}, 1.08f*r, 1.4f*r, dark, true, 20);
+            tube(mesh, {back - .20f*r, 0, 0}, {back + .05f*r, 0, 0}, flange, flange, steel, true, 20);
+            if (flange > 1.8f * r) {
+                for (int i = 0; i < 6; ++i) {
+                    const auto p = polar(tau * i / 6, .84f * flange);
+                    tube(mesh, {back - .35f*r, p.x, p.y}, {back - .19f*r, p.x, p.y},
+                         .13f*r, .13f*r, dark, true, 6);
+                }
+            }
+        }
+    }
+    tube(mesh, {back, 0, 0}, {hubX-half, 0, 0}, outer, outer, steel, true, sides);
     if (mount.integralWood) {
         woodenBoss(mesh, hub, bladeRadius, mount, paint);
     } else {
@@ -2908,6 +3142,87 @@ void EngineScene::advanceDust(float dt, CFD_simulation* airflow) {
         }
     }
     std::erase_if(dust, [](const Dust& mote) { return mote.age_s >= mote.life_s; });
+}
+
+// Render parcels of measured lost mass, not particles per frame. A short
+// release between samples still leaves a drifting cloud and falling drops.
+void EngineScene::advanceSpray(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow) {
+    if (!state.layout) return;
+    const auto random = [&] {
+        spraySeed = 1664525u * spraySeed + 1013904223u;
+        return float(spraySeed >> 8) / 16777216.f;
+    };
+    const auto emit = [&](bool oil, const FluidInventory& now, const FluidInventory& before) {
+        if (now.liquidLost_kg == before.liquidLost_kg && now.airborneLost_kg == before.airborneLost_kg) return;
+        const auto [rotation, offset] = blockPose(state);
+        const auto source = Vector3Scale(Vector3Add(Vector3Transform(at(fluidEscapePoint(*state.layout, oil)),
+                                                                    rotation), offset), 1 / unitsPerMeter);
+        const float side = source.y < 0 ? -1.f : 1.f;
+        for (bool mist : {false, true}) {
+            const double mass = mist ? now.airborneLost_kg - before.airborneLost_kg
+                                     : now.liquidLost_kg - before.liquidLost_kg;
+            if (mass <= 0) continue;
+            auto& debt = sprayDebt[(oil ? 0 : 2) + int(mist)];
+            // Bundle more mass per parcel at high flow, keeping the draw cost bounded.
+            const double unit = mist ? .00012 : .0008;
+            const double weight = std::max(1.0, mass / (unit * dt * (mist ? 54 : 120)));
+            debt += mass / unit;
+            const int count = int(std::min(24.0, debt / weight));
+            debt = std::fmod(debt, weight);
+            const float jet = std::clamp(float(std::sqrt(2 * std::max(0., now.pressure_Pa - now.limit_Pa)
+                                                       / (oil ? 880 : 1040))) * .34f, 1.f, 7.f);
+            for (int i = 0; i < count && spray.size() < 450; ++i) {
+                const float speed = jet * (.5f + .5f * random());
+                spray.push_back({{source.x, source.y, source.z},
+                    {speed * (random() - .5f), side * speed * (.35f + .45f * random()),
+                     speed * ((oil ? .2f : .65f) + .4f * random())},
+                    -dt * (float(i) + random()) / count, float(weight), oil, mist});
+            }
+        }
+    };
+    if (state.lubrication && previous.lubrication)
+        emit(true, state.lubrication->inventory, previous.lubrication->inventory);
+    if (state.coolant && previous.coolant)
+        emit(false, state.coolant->inventory, previous.coolant->inventory);
+    if (spray.empty()) return;
+    const auto field = airflow ? airflow->getField() : nullptr;
+    const auto coarse = hallAir ? hallAir->getField() : nullptr;
+    const hangar::AirSampler air{field.get(), coarse.get()};
+    const float deck = test_stand::deckHeight_m(state.model, state.propellerDiameter_m);
+    std::erase_if(spray, [&](SprayParticle& p) {
+        const float step = dt + std::min(p.age_s, 0.f);
+        p.age_s += dt;
+        if (p.age_s >= (p.airborne ? 1.65f : 1.2f)) return true;
+        auto wind = air.velocity(p.position_m);
+        const float drag = p.airborne ? 6.f : .55f;
+        wind[2] += p.airborne ? (p.oil ? .55f : 1.15f) : -9.81f / drag;
+        const float response = -std::expm1(-drag * step);
+        for (int k = 0; k < 3; ++k) {
+            const float delta = wind[k] - p.velocity_m_s[k];
+            p.position_m[k] += wind[k] * step - delta * response / drag;
+            p.velocity_m_s[k] += delta * response;
+        }
+        return p.position_m[2] < deck;
+    });
+}
+
+void EngineScene::buildSpray() {
+    for (const auto& p : spray) {
+        if (xray && !xrayGroups[p.oil ? Group::oil : Group::coolant]) continue;
+        const auto centre = at(p.position_m);
+        const float size = std::cbrt(std::min(8.f, p.weight)) * unitsPerMeter;
+        if (p.airborne) {
+            const float age = p.age_s / 1.65f;
+            const float r = size * (.017f + .14f * age);
+            const float a = std::min(.55f, .22f * std::sqrt(p.weight)) * (1-age) * (1-age);
+            sphere(vertices, centre, r, p.oil ? Vector4{.32f,.34f,.39f,a} : Vector4{.88f,.93f,.98f,a}, 7, 4);
+        } else {
+            const float r = size * (p.oil ? .0045f : .0038f);
+            const auto tail = Vector3Subtract(centre, Vector3Scale(at(p.velocity_m_s), .006f));
+            tube(vertices, tail, centre, r*.45f, r,
+                 p.oil ? Vector4{.32f,.135f,.035f,.94f} : Vector4{.30f,.82f,.81f,.82f}, true, 5);
+        }
+    }
 }
 
 void EngineScene::setSmokeLines(bool enabled) {
@@ -3850,31 +4165,28 @@ void EngineScene::resetHangar(const EngineSceneState<float>& state, float propel
     const float anchorZ = hall.floor_m + hall.eaves_m - 0.45f;
     lamp.reset({stand.propellerHubX_m + 0.6f * r, 0.9f * r, anchorZ}, anchorZ - bulbZ);
 
-    // The cables from the engine: the ground power lead to its cart, the instrument harness and the generator's
-    // lead to the desk.
+    buildHangarStatic(state);
+}
+
+void EngineScene::resetCables(const EngineSceneState<float>& state, float propellerDiameter_m) {
+    // These are workshop leads, not layout wires. Rebind on every layout
+    // change, including moves and undo; never attach to a substitute device.
     cables.clear();
+    if (!state.layout) return;
+    const auto stand = test_stand::layout(state.model);
     const auto ground = [model = state.model, propellerDiameter_m](float x, float y) {
         return hangar::groundHeight_m(model, propellerDiameter_m, x, y);
     };
-    const auto deviceEnd = [&](std::initializer_list<ElectricDeviceRole> roles,
-                               std::array<float, 3> fallback) -> std::array<float, 3> {
-        if (state.layout) {
-            for (const auto role : roles) {
-                for (const auto& device : state.layout->electricDevices) {
-                    if (device.role == role) {
-                        return {device.centre_m[0], device.centre_m[1], device.centre_m[2] - device.halfSize_m[2]};
-                    }
-                }
-            }
-        }
-        return fallback;
-    };
-    const auto& mount = stand.mount_m;
     const auto cart = workshop::cartSpot(stand);
     const auto desk = workshop::consoleSpot(stand);
     const float floor = hall.floor_m;
-    const auto add = [&](std::array<float, 3> anchor, std::array<float, 3> far, float radius, Vector4 a, Vector4 b,
+    const auto add = [&](ElectricDeviceRole role, std::array<float, 3> far, float radius, Vector4 a, Vector4 b,
                          bool groundPower = false) {
+        const auto& devices = state.layout->electricDevices;
+        const auto device = std::ranges::find(devices, role, &ElectricDeviceLayout<float>::role);
+        if (device == devices.end()) return;
+        auto anchor = device->centre_m;
+        anchor[2] -= device->halfSize_m[2];
         Cable cable{{}, anchor, far, a, b, groundPower};
         const auto end = cableEngineEnd(state, anchor);
         const float drop = std::max(end[2] - floor, 0.0f);
@@ -3883,13 +4195,12 @@ void EngineScene::resetHangar(const EngineSceneState<float>& state, float propel
         cables.push_back(std::move(cable));
     };
     constexpr Vector4 rubber{0.05f, 0.05f, 0.055f, 0};
-    add(deviceEnd({ElectricDeviceRole::groundPower, ElectricDeviceRole::battery}, {-mount[0], -mount[1], mount[2]}),
+    add(ElectricDeviceRole::groundPower,
         {cart[0], cart[1] + 0.36f, floor + 0.55f}, 0.012f, rubber, {0.55f, 0.08f, 0.06f, 0}, true);
-    add(deviceEnd({ElectricDeviceRole::instruments, ElectricDeviceRole::bus}, {-mount[0], mount[1], mount[2]}),
+    add(ElectricDeviceRole::instruments,
         {desk[0] - 0.3f, desk[1] - 0.36f, floor + 0.62f}, 0.009f, {0.55f, 0.45f, 0.30f, 0}, {0.24f, 0.19f, 0.14f, 0});
-    add(deviceEnd({ElectricDeviceRole::generator}, {mount[0], mount[1], mount[2]}),
+    add(ElectricDeviceRole::generator,
         {desk[0] + 0.3f, desk[1] - 0.36f, floor + 0.62f}, 0.008f, rubber, {0.70f, 0.58f, 0.12f, 0});
-    buildHangarStatic(state);
 }
 
 void EngineScene::resetFuelSupply(const EngineSceneState<float>& state) {

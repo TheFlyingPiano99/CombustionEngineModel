@@ -12,6 +12,7 @@
 #include "audio/workshop_radio.hpp"
 #include "ui/workshop_ui.hpp"
 #include "ui/dialogue_ui.hpp"
+#include "ui/assembly_desk.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -248,6 +249,14 @@ struct VulkanEngineView::Impl {
     workshop_ui::Input uiInput;
     workshop::Dialogue dialogue;
     workshop_ui::Canvas consoleCanvas, deskCanvas, radioCanvas, chromeCanvas;
+    std::optional<AssemblyDesk> assemblyDesk;
+    int loadedPlate = -1;
+    float plateAspect = 1;
+    bool plateReady = false;
+    GpuTexture plateTexture;
+    vk::UniqueDescriptorSetLayout plateLayout;
+    vk::UniqueDescriptorPool platePool;
+    vk::DescriptorSet plateSet;
     vk::UniquePipelineLayout uiLayout;
     vk::UniqueShaderModule uiVertexShader, uiFragmentShader;
     vk::UniqueDeviceMemory uiMemory;
@@ -409,9 +418,17 @@ struct VulkanEngineView::Impl {
         uiVertexShader = load("workshop_ui.vert.spv");
         uiFragmentShader = load("workshop_ui.frag.spv");
         const vk::PushConstantRange uiTransform(vk::ShaderStageFlagBits::eVertex, 0, sizeof(float16));
-        uiLayout = device->createPipelineLayoutUnique({{}, 0, nullptr, 1, &uiTransform});
+        const vk::DescriptorSetLayoutBinding plateBinding(0, vk::DescriptorType::eCombinedImageSampler, 1,
+                                                          vk::ShaderStageFlagBits::eFragment);
+        plateLayout = device->createDescriptorSetLayoutUnique({{}, 1, &plateBinding});
+        const vk::DescriptorPoolSize plateSize(vk::DescriptorType::eCombinedImageSampler, 1);
+        platePool = device->createDescriptorPoolUnique({{}, 1, 1, &plateSize});
+        plateSet = device->allocateDescriptorSets({*platePool, 1, &*plateLayout}).front();
+        uiLayout = device->createPipelineLayoutUnique({{}, 1, &*plateLayout, 1, &uiTransform});
         createBlurLayout();
         createCharacterLayout();
+        const uint32_t white = 0xffffffff;
+        setPlate(1,1,&white);
         createLighting();
         if (const auto* model = scene.getCharacterModel()) {
             uploadCharacter(*model);
@@ -700,6 +717,18 @@ struct VulkanEngineView::Impl {
         const bool leftHeld = uiInput.buttons[GLFW_MOUSE_BUTTON_LEFT];
         const bool rightHeld = uiInput.buttons[GLFW_MOUSE_BUTTON_RIGHT];
         const bool escape = uiInput.pressed[GLFW_KEY_ESCAPE];
+        if (assemblyDesk) {
+            EngineControlInput input;
+            const Vector2 delta{(windowMouse.x-lastWindowMouse.x)*chromeWidth/windowWidth,
+                                (windowMouse.y-lastWindowMouse.y)*chromeHeight/windowHeight};
+            if (!assemblyDesk->input(uiInput, mouse, delta, chromeWidth, chromeHeight)) {
+                input.togglePause = assemblyDesk->resume;
+                assemblyDesk.reset();
+                chromeCapture = true;
+            }
+            applyCursor();
+            return input;
+        }
         if (profiling) {
             EngineControlInput input;
             const bool over = CheckCollisionPointRec(mouse, stopCapture());
@@ -999,7 +1028,34 @@ struct VulkanEngineView::Impl {
         circle({710, 695}, 12, radioOn && radioSupply > 0.35f ? Color{222, 139, 54, 255} : bakelite);
     }
 
+    void setPlate(uint32_t w, uint32_t h, const void* rgba) {
+        // uploadTexture completes its transfer before the old image is retired.
+        auto next = uploadTexture(w,h,rgba);
+        const vk::DescriptorImageInfo image(*characterSampler, *next.view, vk::ImageLayout::eShaderReadOnlyOptimal);
+        const vk::WriteDescriptorSet write(plateSet, 0, 0, 1, vk::DescriptorType::eCombinedImageSampler, &image);
+        device->updateDescriptorSets(write, {});
+        std::swap(plateTexture,next);
+        plateAspect = float(w)/h;
+    }
+
     void createUi(const EngineDashboardData& data, GUI& gui) {
+        if (assemblyDesk) {
+            if (loadedPlate != assemblyDesk->index) {
+                const auto bytes = assemblyDesk->model.plates[assemblyDesk->index].png();
+                Image image = LoadImageFromMemory(".png", bytes.data(), int(bytes.size()));
+                plateReady = image.data != nullptr;
+                if (plateReady) {
+                    ImageFormat(&image, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+                    setPlate(image.width, image.height, image.data);
+                    UnloadImage(image);
+                }
+                loadedPlate = assemblyDesk->index;
+            }
+            chromeCanvas.start(chromeWidth, chromeHeight);
+            workshop_ui::Frame scope(chromeCanvas, uiInput);
+            assemblyDesk->draw(chromeCanvas,chromeWidth,chromeHeight,plateAspect,plateReady);
+            return;
+        }
         const auto active = station();
         if (!mainMenu) {
             consoleCanvas.start(workshop_ui::width, workshop_ui::height);
@@ -1830,6 +1886,7 @@ struct VulkanEngineView::Impl {
         const auto matrix = MatrixToFloatV(transform);
         command->bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
         command->bindVertexBuffers(0, *uiBuffer, vk::DeviceSize(0));
+        command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *uiLayout, 0, plateSet, {});
         command->pushConstants(*uiLayout, vk::ShaderStageFlagBits::eVertex, 0, sizeof(matrix), &matrix);
         command->draw(uint32_t(count), 1, uint32_t(first), 0);
     }
@@ -2389,6 +2446,10 @@ std::optional<std::filesystem::path> VulkanEngineView::chooseEngineFile(bool sav
 }
 
 bool VulkanEngineView::isOpen() const { return glfwWindowShouldClose(impl->window.get()) == GLFW_FALSE; }
+void VulkanEngineView::inspect(engine_document::MeasuredAssembly drawing, bool resumeStand) {
+    impl->assemblyDesk.emplace(std::move(drawing),resumeStand);
+    impl->loadedPlate = -1;
+}
 bool VulkanEngineView::inMainMenu() const { return impl->mainMenu; }
 spatial::Listener VulkanEngineView::audioListener() const {
     const auto point = [](Vector3 v, float scale = 1.f) -> spatial::Point {

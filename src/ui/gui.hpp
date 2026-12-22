@@ -39,6 +39,8 @@ struct InertiaStarterReading {
 
 // Two-stage supercharger: its clutch, gear and the pressures through both stages.
 struct SuperchargerReading {
+    bool fixedDrive = false, permanentDrive = false;
+    bool singleStage = false;
     bool engaged = false;                         // the clutch couples the impellers to the crankshaft
     bool highGear = false;                        // full-supercharge (high) gear instead of moderate (low)
     bool slipping = false;                        // the clutch slips while the impellers catch up
@@ -129,6 +131,9 @@ struct EngineDashboardData {
     float exhaustTemperature_K = 0;
     float cylinderHeadTemperature_K = 0;
     float oilTemperature_K = 0;                   // oil sump temperature
+    struct FluidReading {
+        double level = 1, loss_kg_s = 0;
+    } oilTank, coolantTank;
     float oilPressure_kPa = 0;                    // oil gallery gauge pressure
     float coolantTemperature_K = 0;               // coolant jacket temperature
     float radiatorFlow_m3_s = 0;
@@ -180,6 +185,7 @@ struct EngineControlInput {
     float pitchChange_deg = 0;                    // change of the commanded propeller blade angle this frame
     std::optional<float> throttlePosition;        // set while a lever is dragged with the mouse
     std::optional<float> mixturePosition;
+    bool replenishOil = false, replenishCoolant = false;
     std::optional<float> radiatorPosition;
     std::optional<float> volumePosition;
     std::optional<float> ambiencePosition;
@@ -213,7 +219,7 @@ struct EngineControlInput {
     bool deleteSelection = false;
     int historyStep = 0; // -1 undo, +1 redo
     std::optional<std::vector<engine_schematic::CardEdit>> drawingBefore;
-    bool saveEngine = false, loadEngine = false;
+    bool saveEngine = false, loadEngine = false, inspectEngine = false;
     std::optional<PropellerParameters<float>> applyPropeller;
 };
 
@@ -360,6 +366,8 @@ private:
     std::optional<engine_editor::PartRef> schematicShownSelection;
 
     std::deque<HistoryPoint> history;
+    struct ServiceButton { float x{}, y{}, width{}, height{}; };
+    ServiceButton oilService, coolantService;
     int draggedLever = -1;
     Atmosphere shownAir;
     AudioReading shownAudio;
@@ -378,6 +386,7 @@ private:
     float draftGovernorMaximum_rpm = 0;
     bool governorOn = false;
     bool pitchShown = false;                      // the last frame drew the propeller pitch plate
+    bool blowerClutchShown = false;
     bool superchargerShown = false;               // the last frame drew the supercharger switches
     std::array<float, 12> needles{};               // damped instrument needle positions
     bool needlesPrimed = false;

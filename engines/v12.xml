@@ -303,7 +303,7 @@
     <inertiaStarter>
       <value flywheelInertia_kgm2="0.04" reductionRatio="50" motorStallTorque_Nm="6" motorNoLoadSpeed_rpm="14000" flywheelDrag_Nms="8e-04" flywheelFriction_Nm="0.04" clutchSlipTorque_Nm="3000" clutchBreakawayFactor="1.25" clutchStribeckSpeed_rad_s="1.5" engageTime_s="0.12" overrunMargin="0.25" overrunSpeed_rad_s="5" />
     </inertiaStarter>
-    <propeller diameter_m="3.3" bladeCount="4" pitchToDiameter="1.36" chordScale="1.35" rootFraction="0.2" stationCount="12" airDensity_kg_m3="1.225" speedOfSound_m_s="340" flightSpeed_m_s="0" bladeType="standard" spinner="ogive" variablePitch="true" material="composite">
+    <propeller diameter_m="3.3" bladeCount="4" pitchToDiameter="1.36" chordScale="1" rootFraction="0.2" stationCount="12" airDensity_kg_m3="1.225" speedOfSound_m_s="340" flightSpeed_m_s="0" bladeType="naca10" spinner="ogive" variablePitch="true" material="dural">
       <airfoil liftSlope_per_rad="5.7" zeroLiftAngle_rad="-0.05" stallAngle_rad="0.24" stallWidth_rad="0.03" minimumDrag="0.009" dragPolarFactor="0.012" flatPlateDrag="1.28" criticalMach="0.72" dragRiseFactor="20" />
       <pitchControl featheredAngle_rad="1.5009831" actuatorRate_rad_s="0.61086524" governorGain="0.035" />
     </propeller>

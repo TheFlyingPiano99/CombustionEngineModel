@@ -157,9 +157,9 @@ struct PropellerPitchControlParameters {
 };
 
 /*
-    Tractor propeller. At the design setting the blade angle follows a constant geometric pitch,
-    beta(r) = atan(pitch / (2 pi r)), and the chord the shared planform scaled by chordScale. The pitch control
-    adds the same angle to every section.
+    Tractor propeller. The old parametric planforms have constant geometric pitch.
+    A drawing instead stores local twist about the setting at 75% radius. Both
+    share the same collective actuator and the same blade element calculation.
 */
 template<class T>
 struct PropellerParameters {
@@ -179,9 +179,20 @@ struct PropellerParameters {
     bool variablePitch = true;          // false: a one-piece propeller, the blades fixed at the design angle
 
     BladeMaterial material = BladeMaterial::aluminium;
+    bool socketedWood = false; // fixed wood can use either a shared boss or separate ferrules
+
+    void selectBlade(BladeType type) {
+        bladeType = type;
+        const auto plan = prop_drawing::get(type);
+        if (!plan.stations.empty()) {
+            material = plan.material;
+            chordScale = 1;
+            pitchToDiameter = pitchRatioAt75(T(bladeSection(type, .75f).angle_deg)*pitchControl.degree);
+        }
+    }
 
     PropellerHub hubGeometry() const {
-        return propellerHub(bladeCount, bladeType, float(chordScale), material, variablePitch);
+        return propellerHub(bladeCount, bladeType, float(chordScale), material, variablePitch, socketedWood);
     }
 
     struct BladeMass {
@@ -193,19 +204,22 @@ struct PropellerParameters {
     // dm = density * area * dr, dI = r^2 dm. Changing collective rotates, not resizes, a strip.
     BladeMass bladeMass() const {
         const T density = material == BladeMaterial::wood ? T(650)
-                        : material == BladeMaterial::composite ? T(1550) : T(2700);
+                        : material == BladeMaterial::composite ? T(1550)
+                        : material == BladeMaterial::dural ? T(2780) : T(2700);
         constexpr T areaFactor = T(10 * (.2969 * 2 / 3 - .126 / 2 - .3516 / 3 + .2843 / 4 - .1036 / 5));
         const T radius = diameter_m / T(2);
         BladeMass total;
-        for (std::size_t i = 1; i < propellerBladeStations.size(); ++i) {
-            const T start = T(propellerBladeStations[i-1].radiusFraction);
+        const auto spans = bladeSpans(bladeType);
+        for (std::size_t i = 1; i < spans.size(); ++i) {
+            const T start = T(spans[i-1]);
             constexpr int strips = 8;
-            const T step = (T(propellerBladeStations[i].radiusFraction) - start) / T(strips);
+            const T step = (T(spans[i]) - start) / T(strips);
             for (int j = 0; j < strips; ++j) {
                 const T f = start + (T(j) + T(.5)) * step;
                 const auto shape = bladeSection(bladeType, float(f));
                 const T chord = radius * chordScale * T(shape.chordFraction);
-                const T area = areaFactor * chord * chord * T(shape.thicknessRatio);
+                const T area = chord * chord * (shape.drawing == BladeType::standard
+                    ? areaFactor * T(shape.thicknessRatio) : T(sectionArea(shape)));
                 const T dm = T(bladeCount) * density * area * step * radius;
                 total.mass_kg += dm;
                 total.polar_kgm2 += dm * (radius * f) * (radius * f);
@@ -259,11 +273,17 @@ public:
         p.speedOfSound_m_s = soundSpeed;
     }
 
-    // Desk edits leave the disc grid, wake, actuator and CFD exchange history intact.
+    // Only a diameter change invalidates the wake and CFD history.
     void reconfigure(const PropellerParameters<T>& next) {
         next.validate();
-        if (next.stationCount != p.stationCount || next.diameter_m != p.diameter_m || next.rootFraction != p.rootFraction)
+        if (next.stationCount != p.stationCount || next.rootFraction != p.rootFraction)
             throw std::invalid_argument("Live blade edits require the same propeller disc");
+        if (p.diameter_m != next.diameter_m) {
+            // A resized disc gets a new wake, not a new shaft, engine or actuator.
+            std::ranges::fill(stations, Station{});
+            averagedTime_s = 0;
+            setAirflowCoupling(nullptr);
+        }
         p = next;
         ramFlow = 0;
         updateGeometry();
@@ -291,7 +311,7 @@ private:
             const auto shape = bladeSection(p.bladeType, float(s.fraction));
             s.chord_m = p.chordScale * T(shape.chordFraction) * tipRadius;
             s.thicknessRatio = T(shape.thicknessRatio);
-            s.pitchAngle_rad = std::atan(p.pitchToDiameter * p.diameter_m / (T(2) * std::numbers::pi_v<T> * s.radius_m));
+            s.pitchAngle_rad = bladeAngle(shape, p.pitchToDiameter);
             s.area_m2 = T(2) * std::numbers::pi_v<T> * s.radius_m * s.width_m;
             s.apparentMass_kg_m = T(8) / (T(3) * std::numbers::pi_v<T>) * p.airDensity_kg_m3 * tipRadius * s.area_m2;
         }
@@ -305,6 +325,10 @@ public:
     void setAirflowCoupling(std::shared_ptr<PropellerAirflowCoupling> coupling) {
         airflow = std::move(coupling);
         flowVersion = 0;
+        flow = {};
+        blockForce_N = {};
+        blockTorque_Nm = {};
+        radiatorAirSpeed_m_s = -1;
         airflowActive = false;
     }
 

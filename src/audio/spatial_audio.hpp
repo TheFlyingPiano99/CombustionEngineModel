@@ -15,7 +15,7 @@ namespace spatial {
     };
 
     enum Source { exhaustA, exhaustB, propeller, starter, blower, boost, primer, auxiliary,
-                  fuel, oil, water, contact, sourceCount };
+                  fuel, oil, water, contact, oilSpray, coolantSpray, sourceCount };
     using Positions = std::array<Point, sourceCount>;
 
     struct Stereo {

@@ -38,7 +38,23 @@ namespace {
             require(g->planetCount > 0 && g->planetCount <= 32 && g->ringRadius_m > g->sunRadius_m
                 && g->sunRadius_m > 0, "Invalid reduction gear");
         if (const auto& b = d.layout.supercharger)
-            require(b->bladeCount > 0 && b->bladeCount <= 256, "Invalid impeller");
+            require(b->bladeCount > 0 && b->bladeCount <= 256 && b->stageCount > 0 && b->stageCount <= 2 &&
+                    (!d.blower || b->stageCount == d.blower->parameters.stageCount), "Invalid impeller");
+        if (const auto& g = d.layout.reductionGear; g && (g->pinionTeeth || g->drivenTeeth)) {
+            require(g->pinionTeeth >= 6 && g->drivenTeeth > g->pinionTeeth && g->drivenTeeth <= 512 &&
+                    std::abs(g->ratio() - g->ringRadius_m / g->sunRadius_m) < .001, "Invalid spur reduction");
+        }
+        if (d.layout.supercharger && d.layout.supercharger->coolingLoop) {
+            const auto& loop = *d.layout.supercharger->coolingLoop;
+            require(d.blower && d.blower->chargeCooling && loop.role == PipeRole::coolant &&
+                    loop.path_m.size() >= 3 && loop.path_m.front() == loop.path_m.back() && loop.diameter_m > 0 &&
+                    loop.diameters_m.empty(), "Invalid charge coolant path");
+        }
+        require(d.layout.forkBank >= -1 && d.layout.forkBank <= 1, "Invalid connecting rod bank");
+        for (const auto& lead : d.layout.ignitionLeads)
+            require(lead.magneto < d.ignition.magnetos && lead.path_m.size() >= 2 &&
+                    std::ranges::count(d.layout.cylinders, lead.cylinderNumber, &CylinderLayout<T>::number) == 1,
+                    "Invalid magneto lead");
         for (const auto& route : d.layout.pipes)
             require(route.path_m.size() >= 2 && (route.diameters_m.empty() || route.diameters_m.size() == route.path_m.size()),
                     "Invalid route geometry");
@@ -47,6 +63,71 @@ namespace {
                 && wire.path_m.size() >= 2, "Invalid wire");
         for (const auto& card : d.drawing)
             if (card.position) for (int v : *card.position) require(v >= 0 && v < 100000, "Invalid drawing position");
+    }
+}
+
+std::vector<unsigned char> MeasuredAssembly::Plate::png() const {
+    // Embedded media are bounded and cannot reference arbitrary local paths.
+    require(pngHex.size() >= 66 && pngHex.size() <= 4 * 1024 * 1024 && pngHex.size() % 2 == 0,
+            "Invalid plate size");
+    const auto digit = [](char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        throw std::invalid_argument("Invalid plate encoding");
+    };
+    std::vector<unsigned char> bytes(pngHex.size() / 2);
+    for (std::size_t i = 0; i < bytes.size(); ++i)
+        bytes[i] = static_cast<unsigned char>(16 * digit(pngHex[2*i]) + digit(pngHex[2*i+1]));
+    constexpr unsigned char header[]{137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82};
+    require(std::equal(std::begin(header), std::end(header), bytes.begin()), "Expected PNG plate");
+    for (int i : {16, 20}) {
+        const int dimension = 256 * bytes[i+2] + bytes[i+3];
+        require(!bytes[i] && !bytes[i+1] && dimension > 0 && dimension <= 3072, "Invalid plate dimensions");
+    }
+    return bytes;
+}
+
+void MeasuredAssembly::validate() const {
+    const auto positive = [](double x) { return x > 0 && x <= 100000; };
+    require(!name.empty() && !source.empty() && dataPage && orderPage && (strokes == 2 || strokes == 4)
+            && positive(bore_in) && positive(stroke_in) && positive(ratedRPM) && positive(ratedHP)
+            && !cylinders.empty() && cylinders.size() <= 32 && !plates.empty() && plates.size() <= 32,
+            "Invalid measured engine");
+    require((arrangement == Arrangement::single) == (cylinders.size() == 1) &&
+            (arrangement != Arrangement::vee || cylinders.size() % 2 == 0), "Invalid cylinder arrangement");
+    double previous = -1;
+    for (const auto& c : cylinders) {
+        require(c.number && std::ranges::count(cylinders, c.number, &Cylinder::number) == 1 &&
+                !c.id.empty() && std::abs(c.axis_deg) <= 360 && c.phase_deg >= 0 && c.phase_deg < period()
+                && c.phase_deg > previous && std::ranges::count(cylinders, c.id, &Cylinder::id) == 1,
+                "Invalid firing sequence");
+        previous = c.phase_deg;
+    }
+    require(cylinders.front().phase_deg == 0, "Firing sequence must start at zero");
+    if (timing) {
+        require(strokes == 4 && timing->page, "Expected four-stroke checking angles");
+        for (auto v : {timing->inletBeforeTDC, timing->inletAfterBDC, timing->exhaustBeforeBDC, timing->exhaustAfterTDC})
+            require(v >= 0 && v < 180, "Invalid valve timing");
+    }
+    for (const auto& circuit : distributors) {
+        require(circuit.page && circuit.setting >= 0 && (circuit.datum == DistributorCircuit::Datum::degreesBTDC
+                ? circuit.setting < 180 : circuit.setting <= stroke_in), "Invalid distributor setting");
+        circuit.checkOrder(period(), [&](unsigned n) {
+            const auto c = std::ranges::find(cylinders,n,&Cylinder::number);
+            require(c != cylinders.end(), "Missing measured cylinder");
+            return c->phase_deg;
+        });
+    }
+    for (const auto& d : drives)
+        require(d.page && !d.name.empty() && positive(d.turnsPerCrank), "Invalid accessory drive");
+    for (const auto& l : limits)
+        require(l.page && !l.part.empty() && !l.unit.empty() && l.low <= l.high, "Invalid component limits");
+    for (const auto& d : details)
+        require(d.page && !d.part.empty() && !d.specification.empty(), "Invalid component specification");
+    for (const auto& p : plates) {
+        require(p.page && !p.label.empty() && p.quarterTurns >= 0 && p.quarterTurns <= 3, "Invalid drawing reference");
+        p.png();
     }
 }
 
@@ -61,14 +142,22 @@ CombustionEngine<T> BasicDocument<T>::assemble(const engine_editor::Design<T>& d
     for (const auto& v : volumes) {
         PipeComponent<T> pipe(v.charge, v.wall_K, v.volume_m3);
         pipe.setWallThermalProperties(v.capacity_J_K, v.conductance_W_K, v.ambient_K);
+        pipe.setGasWallRate(v.gasWallRate_per_s);
         pipe.setFixedState(v.reservoir);
         engine.addPipeComponent(std::move(pipe));
     }
     GasConnection<T>* port = nullptr;
+    GasConnection<T>* exhaust = nullptr;
+    if (scavenging) {
+        require((!scavenging->exhaustPort || *scavenging->exhaustPort < passages.size()) &&
+                (!scavenging->reed || *scavenging->reed < passages.size()), "Invalid two-stroke passage");
+    }
     for (std::size_t i = 0; i < passages.size(); ++i) {
         const auto& p = passages[i];
         auto& connection = engine.connecttPipeComponents(p.from, p.to, p.area_m2, p.discharge);
         if (scavenging && scavenging->transfer == i) port = &connection;
+        if (scavenging && scavenging->exhaustPort == i) exhaust = &connection;
+        if (scavenging && scavenging->reed == i) connection.setOneWay(true);
     }
     auto& metering = engine.configureInjectionSystem(throttle, carburettor);
     metering.setThrottle(throttleOpening);
@@ -96,11 +185,12 @@ CombustionEngine<T> BasicDocument<T>::assemble(const engine_editor::Design<T>& d
         }
         auto& cylinder = engine.addCylinder(c.chamberPipe, dimensions.stroke_m, area,
             swept / (dimensions.compressionRatio - 1), crankcase, caseClearance, dimensions.pistonMass_kg);
+        if (exhaust) cylinder.addPort(*exhaust,scavenging->exhaustWidth_m,scavenging->exhaustEdgeDrop,true);
         if (port) cylinder.addPort(*port, scavenging->width_m, scavenging->edgeDrop, true);
         const T bank = dimensions.bankAngle_rad && design.bankAngle_rad
             ? c.bankAngle_rad + std::copysign(T(.5), c.bankAngle_rad) * (*dimensions.bankAngle_rad - *design.bankAngle_rad)
             : c.bankAngle_rad;
-        engine.connectPiston(cylinder, c.crankOffset_rad, dimensions.rodRatio, bank, c.axialPosition_m);
+        engine.connectPiston(cylinder, c.crankOffset_rad, dimensions.rodRatio, bank, c.axialPosition_m, c.knuckleRadius_m);
         numbers.push_back(c.number);
         jackets.push_back(c.chamberPipe);
         firing.push_back(-c.crankOffset_rad - ignition.advance_rad);
@@ -122,7 +212,29 @@ CombustionEngine<T> BasicDocument<T>::assemble(const engine_editor::Design<T>& d
         const T phase = std::fmod(angle, period);
         return phase < 0 ? phase + period : phase;
     };
+    require(ignition.distributors.empty() || ignition.distributors.size() == ignition.magnetos,
+            "Expected one circuit per magneto");
     for (unsigned side = 0; !firing.empty() && side < ignition.magnetos; ++side) {
+        if (!ignition.distributors.empty()) {
+            // A dismantled layout cannot run. Keep its original terminal IDs for undo/repair.
+            if (layout.incomplete) continue;
+            const auto& circuit = ignition.distributors[side];
+            const T advance = T(circuit.advanceRadians(dimensions.stroke_m,dimensions.rodRatio));
+            const auto indexOf = [&](unsigned n) {
+                require(std::ranges::count(numbers,n) == 1, "Missing or ambiguous magneto terminal");
+                return std::size_t(std::ranges::find(numbers,n) - numbers.begin());
+            };
+            const auto phase = [&](unsigned n) { return -layout.cylinders[indexOf(n)].crankOffset_rad - advance; };
+            circuit.checkOrder(ignition.cycle_rad,phase);
+            auto& m = engine.addMagneto(wrap(phase(circuit.outputs.front()),ignition.cycle_rad), ignition.duration_rad,
+                ignition.voltage_V, ignition.corner_rad_s, ignition.drag_Nm, circuit.outputs.size(), ignition.cycle_rad);
+            for (std::size_t k = 0; k < circuit.outputs.size(); ++k) {
+                const auto n = circuit.outputs[k];
+                engine.addSparkplug(jackets[indexOf(n)], wrap(phase(n),2*std::numbers::pi_v<T>),
+                                    ignition.duration_rad, &m, k);
+            }
+            continue;
+        }
         auto& m = engine.addMagneto(wrap(firing.front(), ignition.cycle_rad), ignition.duration_rad,
             ignition.voltage_V, ignition.corner_rad_s, ignition.drag_Nm, firing.size(), ignition.cycle_rad);
         for (std::size_t i = 0; i < firing.size(); ++i)
@@ -131,6 +243,7 @@ CombustionEngine<T> BasicDocument<T>::assemble(const engine_editor::Design<T>& d
     }
     auto& drive = engine.addDriveshaft(hubShaftInertia, shaftFriction, ratio);
     drive.setPropeller(propeller);
+    engine.configureIgnitionAdvance(ignition.additionalAdvance_rad, ignition.fullAdvanceThrottle);
     drive.getPropeller()->setHubPosition_m(hubX_m);
     if (propeller.variablePitch) {
         engine.setPropellerPitchMode(pitchMode);
@@ -144,6 +257,7 @@ CombustionEngine<T> BasicDocument<T>::assemble(const engine_editor::Design<T>& d
     engine.setClutchEngaged(true);
     if (oil) engine.addLubricationSystem(*oil);
     if (coolant && !jackets.empty()) engine.addCoolantSystem(*coolant, jackets);
+    if (blower && blower->chargeCooling) engine.addChargeCooling(*blower->chargeCooling);
     if (electrical) engine.addElectricalSystem(*electrical);
     if (layout.incomplete) {
         auto draft = layout;

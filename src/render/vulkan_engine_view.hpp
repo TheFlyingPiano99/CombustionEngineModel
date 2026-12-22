@@ -11,6 +11,7 @@
 #include "workshop/view_settings.hpp"
 #include "workshop/dialogue.hpp"
 
+namespace engine_document { struct MeasuredAssembly; }
 class CFD_simulation;
 class GUI;
 struct EngineControlInput;
@@ -25,6 +26,7 @@ public:
     ~VulkanEngineView();
     bool isOpen() const;
     bool inMainMenu() const;
+    void inspect(engine_document::MeasuredAssembly drawing, bool resumeStand);
     std::optional<std::filesystem::path> chooseEngineFile(bool save);
     const WorkshopPower& workshopPower() const;
     spatial::Listener audioListener() const;

@@ -31,7 +31,7 @@ struct MovingPart {
     enum class Motion {
         propeller,        // the propeller, turned and placed by EngineScene::getPropellerTransform
         crank,            // turns about x through centre at ratio times the crankshaft's angle
-        propellerShaft,   // turns about x through centre with the propeller
+        propellerShaft,   // output gears in block coordinates, turning about the propeller axis
         starter,          // turns about x through centre with the inertia starter's flywheel
         supercharger,     // turns about x through centre with the supercharger's impellers
         piston,           // slides up its cylinder's axis (index: the layout cylinder)
@@ -138,7 +138,7 @@ public:
     // transforms that move each part (by EngineSceneVertex::part) to a state's moment and place it with that
     // state's block pose: for motion-blur sub-frames between builds.
     const std::vector<EngineSceneVertex>& getPropellerVertices() const { return propellerVertices; }
-    // Part 0: hub first, then blades. Moving X-ray internals follow in both meshes.
+    // Part 0: shaft and hub first, then blades. Moving X-ray internals follow in both meshes.
     std::size_t getHubVertexCount() const { return hubVertexCount; }
     std::size_t getRotorVertexCount() const {
         return std::partition_point(propellerVertices.begin(), propellerVertices.end(),
@@ -206,6 +206,7 @@ private:
     void advanceSmoke(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow);
     void advanceExhaust(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow);
     void buildExhaust();
+    void resetCables(const EngineSceneState<float>& state, float propellerDiameter_m);
     void resetHangar(const EngineSceneState<float>& state, float propellerDiameter_m);
     void advanceHangar(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow);
     void buildHangarStatic(const EngineSceneState<float>& state);
@@ -226,6 +227,16 @@ private:
 
     // A streakline: the puffs from one nozzle, newest first. A smooth tube runs through them, broken where a puff
     // was lost in an obstacle.
+    struct SprayParticle {
+        hangar::Vec3 position_m, velocity_m_s;
+        float age_s, weight;
+        bool oil, airborne;
+    };
+    void advanceSpray(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow);
+    void buildSpray();
+    std::vector<SprayParticle> spray;
+    std::array<double, 4> sprayDebt{};
+    unsigned spraySeed = 193;
     struct SmokePuff {
         std::array<float, 3> position_m;
         float age_s;
@@ -317,6 +328,7 @@ private:
     std::vector<Cable> cables;
     double groundPowerDashDistance_m = 0;
     std::array<double, 2> governorDash_m{};
+    double chargeTravel_m{};
     double lampDashDistance_m = 0, radioDashDistance_m = 0;
     std::vector<hangar::Vec3> lampFeed, radioFeed;  // load to cart, metres
     std::vector<Vector3> mainsFeed, windingFeed, bridgeFeed, regulatorFeed;

@@ -249,7 +249,9 @@ namespace engine_editor {
         }
         case PartKind::reductionGear: {
             const auto& gear = *layout.reductionGear;
-            result.push_back(detail::axialDrum(LayoutPoint<T>{gear.x_m, T(0), T(0)}, T(0.5) * gear.width_m,
+            if (gear.pinionTeeth)
+                result.push_back(detail::axialDrum(LayoutPoint<T>{gear.x_m, T(0), T(0)}, T(.5)*gear.width_m, gear.sunRadius_m));
+            result.push_back(detail::axialDrum(LayoutPoint<T>{gear.x_m, T(0), gear.outputHeight_m()}, T(0.5) * gear.width_m,
                                                gear.ringRadius_m + T(0.006)));
             break;
         }
@@ -268,8 +270,9 @@ namespace engine_editor {
             const auto& cylinder = layout.cylinders[valve.cylinder];
             const auto [x, d] = valveSpot(layout, i);
             const auto head = cylinder.headDistance_m();
-            result.push_back(detail::capsule(cylinder.point(head, T(0), x),
-                cylinder.point(head + T(2) * d, T(0), x), T(0.45) * d));
+            const auto out = valveRowOffset(layout, i);
+            result.push_back(detail::capsule(cylinder.point(head, out, x),
+                cylinder.point(head + T(2) * d, out, x), T(0.45) * d));
             break;
         }
         case PartKind::governor: {
@@ -281,7 +284,7 @@ namespace engine_editor {
         }
         case PartKind::supercharger: {
             const auto& blower = *layout.supercharger;
-            for (std::size_t stage = 0; stage < blower.impellerCentre_m.size(); ++stage) {
+            for (std::size_t stage = 0; stage < blower.stageCount; ++stage) {
                 result.push_back(detail::axialDrum(blower.impellerCentre_m[stage],
                     T(0.5) * blower.impellerWidth_m, blower.impellerRadius_m[stage]));
             }
@@ -465,6 +468,143 @@ namespace engine_editor {
 
     struct DeleteEdit { PartKey part; };
 
+    // The volume ID alone cannot identify a runner: a whole bank may share
+    // one gas volume. Match only a port at an end, never a passing segment.
+    template<class T>
+    bool attachedRoute(const EngineLayout<T>& layout, PartRef part, const PipeRoute<T>& route) {
+        if (route.path_m.size() < 2) return false;
+        using enum PartKind;
+        const auto i = part.index;
+        const auto at = [&](const LayoutPoint<T>& p, T radius) {
+            const T fit = fluid_circuit::joinTolerance_m(route);
+            if (part.kind == vessel) {
+                const auto& v = layout.vessels[i];
+                return (v.role == VesselRole::carburettor || v.role == VesselRole::fuelPump)
+                    && (route.role == PipeRole::fuelSupply || (v.role == VesselRole::carburettor &&
+                        (route.role == PipeRole::airInlet || route.role == PipeRole::intake)))
+                    && fluid_circuit::detail::insideBox(p,v.centre_m,v.halfSize_m,fit);
+            }
+            if (part.kind == electricDevice && route.role == PipeRole::fuelSupply) {
+                const auto& d = layout.electricDevices[i];
+                return d.role == ElectricDeviceRole::fuelPump &&
+                    fluid_circuit::detail::insideBox(p,d.centre_m,d.halfSize_m,fit);
+            }
+            const auto drum = [&](const LayoutPoint<T>& centre, T width, T r) {
+                return std::abs(p[0]-centre[0]) <= width/2+fit &&
+                       std::hypot(p[1]-centre[1],p[2]-centre[2]) <= r+fit;
+            };
+            if (part.kind == supercharger && (route.role == PipeRole::intake || route.role == PipeRole::airInlet)) {
+                const auto& blower = *layout.supercharger;
+                for (std::size_t s = 0; s < blower.stageCount; ++s)
+                    if (drum(blower.impellerCentre_m[s],blower.impellerWidth_m,blower.impellerRadius_m[s])) return true;
+            }
+            if (part.kind == bearing && isOilPipe(route.role)) {
+                const auto& b = layout.bearings[i];
+                return drum(b.centre_m,b.length_m,b.radius_m);
+            }
+            if (part.kind == reductionGear && isOilPipe(route.role)) {
+                const auto& g = *layout.reductionGear;
+                return drum({g.x_m,0,0},g.width_m,g.ringRadius_m);
+            }
+            if (part.kind == shaft && isOilPipe(route.role)) {
+                const auto& s = layout.shafts[i];
+                return fluid_circuit::detail::distanceToSegment(p,s.from_m,s.to_m) <= radius;
+            }
+            if ((part.kind == cylinder || part.kind == valve) && isGasPipe(route.role)) {
+                const auto& c = layout.cylinders[part.kind == cylinder ? i : layout.valves[i].cylinder];
+                if (part.kind == valve) {
+                    const auto& v = layout.valves[i];
+                    if (route.role != (v.exhaust ? PipeRole::exhaust : PipeRole::intake)) return false;
+                    // A shared port remains until its last valve is removed.
+                    if (std::ranges::any_of(layout.valves,[&](const auto& other) {
+                        return &other != &v && other.cylinder == v.cylinder && other.exhaust == v.exhaust;
+                    })) return false;
+                }
+                if (route.pipeId == c.chamberPipe) return true;
+                const T head = c.headDistance_m();
+                // Piston-controlled ports sit in the liner, below the head.
+                const bool sidePort = route.role == PipeRole::transfer ||
+                    (route.role == PipeRole::exhaust && layout.valves.empty());
+                const T start = sidePort ? head - c.stroke_m : head;
+                return std::abs(p[0]-c.axialPosition_m) <= c.bore_m/2 &&
+                    fluid_circuit::detail::distanceToSegment(p,c.point(start),c.point(head)) <= c.bore_m/2 + radius;
+            }
+            return false;
+        };
+        return at(route.path_m.front(),route.diameterAt_m(0)/2) ||
+            (!route.outlet && at(route.path_m.back(),route.diameterAt_m(route.path_m.size()-1)/2));
+    }
+
+    template<class T>
+    void detachRoutes(EngineLayout<T>& layout, PartRef part, std::vector<PartRef>& removed) {
+        using namespace fluid_circuit;
+        std::vector<bool> drop(layout.pipes.size());
+        for (std::size_t i = 0; i < drop.size(); ++i)
+            drop[i] = part == PartRef{PartKind::pipe,i} || attachedRoute(layout,part,layout.pipes[i]);
+        // Removing a manifold also removes its branch runners. Only the branch
+        // endpoint has to land on the header, never the other way round. A
+        // runner removed from a cylinder must not take the whole bank with it.
+        if (part.kind == PartKind::pipe && isGasPipe(layout.pipes[part.index].role)) {
+            const auto& header = layout.pipes[part.index];
+            for (std::size_t i = 0; i < layout.pipes.size(); ++i) {
+                const auto& branch = layout.pipes[i];
+                if (drop[i] || branch.role != header.role || !branch.pipeId || branch.pipeId != header.pipeId)
+                    continue;
+                const auto joins = [&](const LayoutPoint<T>& p) {
+                    const auto& path = header.path_m;
+                    // Coincident ends are unions, not tees: neither line owns the other.
+                    const T tolerance = T(.0001);
+                    for (auto end : {path.front(), path.back()})
+                        if (std::hypot(p[0]-end[0], p[1]-end[1], p[2]-end[2]) <= tolerance) return false;
+                    for (std::size_t j = 1; j < path.size(); ++j)
+                        if (fluid_circuit::detail::distanceToSegment(p, path[j-1], path[j]) <= tolerance) return true;
+                    return false;
+                };
+                drop[i] = joins(branch.path_m.front()) || (!branch.outlet && joins(branch.path_m.back()));
+            }
+        }
+        for (auto circuit : {Circuit::oil, Circuit::coolant}) {
+            bool affected = part.kind == PartKind::vessel && inCircuit(layout.vessels[part.index].role, circuit);
+            for (std::size_t i = 0; !affected && i < drop.size(); ++i)
+                affected = drop[i] && inCircuit(layout.pipes[i].role, circuit);
+            if (!affected) continue;
+            const auto report = analyse(layout,circuit);
+            for (std::size_t n=0; n<report.pipes.size(); ++n)
+                for (auto port : report.ports[n])
+                    if (port.kind == Port::Kind::vessel && part == PartRef{PartKind::vessel,port.index})
+                        drop[report.pipes[n]] = true;
+            // A tee on a deleted hose loses its support too, unless another
+            // line or the engine itself still seats that end.
+            bool changed;
+            do {
+                changed = false;
+                for (std::size_t n=0; n<report.pipes.size(); ++n) {
+                    const auto id = report.pipes[n];
+                    if (drop[id]) continue;
+                    for (int end : {0,1}) {
+                        const auto port = report.ports[n][end];
+                        if (port.kind != Port::Kind::pipe || !drop[port.index]) continue;
+                        const auto& path = layout.pipes[id].path_m;
+                        const auto& point = end ? path.back() : path.front();
+                        if (circuit == Circuit::oil && shellContains(layout.shell,point)) continue;
+                        bool supported = false;
+                        for (auto j : report.pipes) if (j != id && !drop[j]) {
+                            const auto& other = layout.pipes[j];
+                            for (std::size_t k=1; k<other.path_m.size(); ++k)
+                                if (fluid_circuit::detail::distanceToSegment(point,other.path_m[k-1],other.path_m[k])
+                                    <= teeTolerance_m(circuit, point, layout.pipes[id], other)) supported = true;
+                        }
+                        if (!supported) { drop[id] = changed = true; break; }
+                    }
+                }
+            } while (changed);
+        }
+        for (std::size_t i=drop.size(); i-- > 0;) if (drop[i]) {
+            if (part != PartRef{PartKind::pipe,i}) removed.push_back({PartKind::pipe,i});
+            layout.pipes.erase(layout.pipes.begin()+i);
+        }
+    }
+
     // Returns every removed part in the old layout's index space.
     template<class T>
     std::vector<PartRef> apply(EngineLayout<T>& layout, const DeleteEdit& edit) {
@@ -488,14 +628,22 @@ namespace engine_editor {
             for (std::size_t i = removed.size(); i-- > 1;) {
                 layout.wires.erase(layout.wires.begin() + removed[i].index);
             }
+            const auto before = layout.pipes.size();
+            detachRoutes(layout,*part,removed);
+            if (layout.pipes.size() != before) layout.incomplete = true;
             layout.electricDevices.erase(layout.electricDevices.begin() + part->index);
         } else {
             using fluid_circuit::Circuit;
-            using fluid_circuit::Port;
             using enum PartKind;
             const auto index = part->index;
             const auto erase = [index](auto& items) { items.erase(items.begin() + index); };
             std::optional<Circuit> circuit;
+            if (part->kind == pipe) {
+                const auto& route = layout.pipes[index];
+                if (!route.pipeId && isOilPipe(route.role)) circuit = Circuit::oil;
+                if (!route.pipeId && isCoolantPipe(route.role)) circuit = Circuit::coolant;
+            }
+            detachRoutes(layout,*part,removed);
             switch (part->kind) {
             case cylinder:
                 for (std::size_t v = layout.valves.size(); v-- > 0;) {
@@ -505,6 +653,9 @@ namespace engine_editor {
                         layout.valves.erase(layout.valves.begin() + v);
                     } else if (owner > index) --owner;
                 }
+                std::erase_if(layout.ignitionLeads, [&](const auto& lead) {
+                    return lead.cylinderNumber == layout.cylinders[index].number;
+                });
                 erase(layout.cylinders);
                 break;
             case valve: erase(layout.valves); break;
@@ -530,26 +681,11 @@ namespace engine_editor {
                 for (auto c : {Circuit::oil, Circuit::coolant}) {
                     if (!fluid_circuit::inCircuit(role, c)) continue;
                     circuit = c;
-                    const auto report = fluid_circuit::analyse(layout, c);
-                    for (std::size_t i = report.pipes.size(); i-- > 0;) {
-                        if (std::ranges::any_of(report.ports[i], [&](const Port& port) {
-                            return port.kind == Port::Kind::vessel && port.index == index;
-                        })) {
-                            removed.push_back({pipe, report.pipes[i]});
-                            layout.pipes.erase(layout.pipes.begin() + report.pipes[i]);
-                        }
-                    }
                 }
                 erase(layout.vessels);
                 break;
             }
-            case pipe: {
-                const auto& route = layout.pipes[index];
-                if (!route.pipeId && isOilPipe(route.role)) circuit = Circuit::oil;
-                if (!route.pipeId && isCoolantPipe(route.role)) circuit = Circuit::coolant;
-                erase(layout.pipes);
-                break;
-            }
+            case pipe: break; // removed with its branches above
             case wire: case electricDevice: case none: break; // handled above
             }
             // Live plumbing changes can keep running. Never silently put a deleted

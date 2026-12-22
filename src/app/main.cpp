@@ -143,6 +143,8 @@ namespace {
         } else if (input.mixtureChange != 0) {
             engine.setMixture(std::clamp(engine.getMixture() + input.mixtureChange, 0.0f, 1.0f));
         }
+        if (input.replenishOil || input.replenishCoolant)
+            engine.replenishFluids(input.replenishOil, input.replenishCoolant);
         if (input.radiatorPosition) {
             engine.setRadiatorOpening(*input.radiatorPosition);
         }
@@ -239,7 +241,7 @@ namespace {
 namespace {
 // The command line picks the engineer: "--avatar file.vrm" or just a .vrm path (so a model dropped onto the
 // executable is used), and "--cloth-skirt" / "--no-cloth-skirt" to override whether she wears the simulated skirt.
-// "--engine v8|v12|two-stroke" picks the engine the simulation starts with.
+// "--engine <stock XML stem>" picks the engine the simulation starts with.
 struct AvatarOptions {
     std::filesystem::path avatar;
     std::optional<bool> clothSkirt;
@@ -259,7 +261,9 @@ AvatarOptions parseAvatarOptions(int argc, char** argv) {
             if (found != names.end()) {
                 options.engine = std::size_t(found - names.begin());
             } else {
-                std::fprintf(stderr, "Unknown engine %s (use v8, v12 or two-stroke)\n", engine.c_str());
+                std::fprintf(stderr, "Unknown engine %s. Available engines:", engine.c_str());
+                for (auto name : names) std::fprintf(stderr, " %s", name.data());
+                std::fprintf(stderr, "\n");
             }
         } else if (argument == "--cloth-skirt") {
             options.clothSkirt = true;
@@ -269,7 +273,7 @@ AvatarOptions parseAvatarOptions(int argc, char** argv) {
             options.avatar = std::filesystem::u8path(argument);
         } else {
             std::fprintf(stderr,
-                         "Unknown option %s (use --avatar <file.vrm>, --engine <v8|v12|two-stroke>, --cloth-skirt, "
+                         "Unknown option %s (use --avatar <file.vrm>, --engine <stock XML stem>, --cloth-skirt, "
                          "--no-cloth-skirt)\n",
                          argument.c_str());
         }
@@ -557,7 +561,21 @@ int main(int argc, char** argv) {
             }
             if (input.applyPropeller && !input.engineChange && !input.loadEngine && !rebuild) try {
                 const auto& next = *input.applyPropeller;
+                // Resize only the wake grid. Construct it before changing the live engine.
+                std::unique_ptr<CFD_simulation> resized;
+                if (next.diameter_m != profile.propeller.diameter_m) {
+                    resized = std::make_unique<CFD_simulation>(test_stand::airflowSettings(
+                        profile.model, next.diameter_m, test_stand::makeEngineer(profile.model, next.diameter_m),
+                        *engine.getEngineLayout(), {}, next.spinner, profile.hubX_m, next.hubGeometry()));
+                    resized->setAtmosphere(air);
+                    resized->start();
+                }
                 engine.reconfigurePropeller(next);
+                if (resized) {
+                    engine.setPropellerAirflowCoupling(resized->getCoupling());
+                    airflow->stop();
+                    airflow = std::move(resized);
+                }
                 if (input.appliedRatio != profile.ratio) engine.setTransmissionGearRatio(input.appliedRatio);
                 airflow->setObstacleGroup(test_stand::spinnerObstacleGroup,
                     test_stand::spinnerObstacles(profile.hubX_m, next.diameter_m, next.spinner, next.hubGeometry()));
@@ -587,14 +605,28 @@ int main(int argc, char** argv) {
             }
             if (input.reset || input.engineChange || rebuild || input.loadEngine) try {
                 std::optional<std::filesystem::path> file;
+                std::optional<engine_document::Drawing> drawing;
                 if (input.loadEngine) file = chooseFile(false);
+                if (file) {
+                    drawing.emplace(engine_document::loadDrawing(*file,input.inspectEngine));
+                    if (auto* measured = std::get_if<engine_document::MeasuredAssembly>(&*drawing)) {
+#ifdef ENGINE_VULKAN_VIEW
+                        const bool resume = !paused && !failed;
+                        engineView->inspect(std::move(*measured), resume);
+                        input.togglePause = resume;
+                        file.reset();  // Leave the engine, drawing and its undo stack intact.
+#else
+                        throw std::invalid_argument("Measured drawings require the Vulkan drafting desk");
+#endif
+                    }
+                }
                 if (!input.loadEngine || file) {
                     // Validate and build off to the side. A bad drawing must not stop
                     // the live engine, discard edits or disturb the audio worker.
                     const auto count = std::ptrdiff_t(engine_document::stockNames.size());
                     const auto nextIndex = std::size_t((std::ptrdiff_t(engineIndex) + input.engineChange + count) % count);
                     const bool replace = file || input.engineChange;
-                    auto candidate = file ? engine_document::load(*file) : input.engineChange ? stockEngine(nextIndex) : profile;
+                    auto candidate = file ? std::get<EngineProfile>(std::move(*drawing)) : input.engineChange ? stockEngine(nextIndex) : profile;
                     auto nextEditor = replace ? engine_editor::Panel(candidate.design) : target ? target->panel : editor;
                     if (target) target->propeller.restore(candidate);
                     auto message = replace ? candidate.name + " on the test stand"
@@ -898,6 +930,7 @@ int main(int argc, char** argv) {
             if (oil) {
                 data.oilTemperature_K = oil->oilTemperature_K;
                 data.oilPressure_kPa = oil->oilPressure_kPa;
+                data.oilTank = {oil->inventory.level(), oil->inventory.rate()};
             } else {
                 data.oilTemperature_K = data.oilPressure_kPa = std::numeric_limits<float>::quiet_NaN();
             }
@@ -906,6 +939,11 @@ int main(int argc, char** argv) {
             data.radiatorFlow_m3_s = coolant ? coolant->radiatorFlow_m3_s : 0.0f;
             data.radiatorOpening = coolant ? coolant->radiatorOpening : 0.0f;
             data.coolantBoiling = coolant && coolant->boiling;
+            if (coolant) data.coolantTank = {coolant->inventory.level(), coolant->inventory.rate()};
+            if (const auto charge = engine.getChargeCoolingState()) {
+                data.coolantTank.level = std::min(data.coolantTank.level, charge->inventory.level());
+                data.coolantTank.loss_kg_s += charge->inventory.rate();
+            }
             data.coolantTemperature_K = coolant ? coolant->temperature_K : std::numeric_limits<float>::quiet_NaN();
             data.throttle = engine.getThrottle();
             data.mixture = engine.getMixture();
@@ -925,7 +963,10 @@ int main(int argc, char** argv) {
             data.slowCrank = engine.isCrankingDriveEngaged();
             data.supercharger.reset();
             if (const auto blower = engine.getSuperchargerStatus()) {
-                data.supercharger = SuperchargerReading{.engaged = blower->engaged,
+                const auto drive = engine.getSuperchargerParameters();
+                data.supercharger = SuperchargerReading{.fixedDrive = drive.fixedDrive, .permanentDrive = drive.permanentDrive,
+                                                        .singleStage = drive.stageCount == 1,
+                                                        .engaged = blower->engaged,
                                                         .highGear = blower->highGear,
                                                         .slipping = blower->slipping,
                                                         .impellerRPM = blower->impellerSpeed_rpm,

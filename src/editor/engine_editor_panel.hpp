@@ -313,8 +313,9 @@ namespace engine_editor {
             }
             case PartKind::reductionGear: {
                 const auto& gear = *layout.reductionGear;
-                readout("SUN / RING", std::format("{:.0f} / {:.0f} MM", gear.sunRadius_m * 2000, gear.ringRadius_m * 2000));
-                readout("PLANETS", std::format("{}  RATIO {:.3f}", gear.planetCount, 1 + gear.ringRadius_m / gear.sunRadius_m));
+                readout(gear.pinionTeeth ? "PINION / WHEEL" : "SUN / RING", std::format("{:.0f} / {:.0f} MM", gear.sunRadius_m * 2000, gear.ringRadius_m * 2000));
+                if (gear.pinionTeeth) readout("TEETH", std::format("{} / {}  RATIO {:.3f}", gear.pinionTeeth, gear.drivenTeeth, gear.ratio()));
+                else readout("PLANETS", std::format("{}  RATIO {:.3f}", gear.planetCount, gear.ratio()));
                 break;
             }
             case PartKind::electricDevice: {

@@ -1526,10 +1526,19 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSyste
     const bool overStarter = CheckCollisionPointRec(mouse, starterSwitchHitArea(layout.starterButton));
     const bool overSlowCrank = CheckCollisionPointRec(mouse, labelledLampHitArea(layout.slowCrankLamp));
     const bool overSupercharger =
-        superchargerShown && CheckCollisionPointRec(mouse, labelledLampHitArea(layout.superchargerLamp));
+        blowerClutchShown && CheckCollisionPointRec(mouse, labelledLampHitArea(layout.superchargerLamp));
     const bool overSuperchargerGear =
         superchargerShown && CheckCollisionPointRec(mouse, labelledLampHitArea(layout.superchargerGearLamp));
     bool hovering = overStarter || overSlowCrank || overSupercharger || overSuperchargerGear;
+    const auto service = [&](ServiceButton button) {
+        if (!console || button.width <= 0 ||
+            !CheckCollisionPointRec(mouse, {button.x, button.y, button.width, button.height})) return false;
+        hovering = true;
+        input.switchClicked |= mousePressed;
+        return mousePressed;
+    };
+    input.replenishOil = service(oilService);
+    input.replenishCoolant = service(coolantService);
     const int activePair = governorOn ? 0 : 2;
     hovering = hovering || overDialogButton
                || (pitchShown && (CheckCollisionPointRec(mouse, layout.governorSwitch)
@@ -1609,7 +1618,8 @@ void GUI::update(const EngineDashboardData& data, float seconds) {
     shownGauges = data.ranges;
     governorOn = data.propellerPitch && data.propellerPitch->governorEnabled;
     pitchShown = data.propellerPitch.has_value();
-    superchargerShown = data.supercharger.has_value();
+    superchargerShown = data.supercharger && !data.supercharger->fixedDrive;
+    blowerClutchShown = superchargerShown && !data.supercharger->permanentDrive;
 
     // History of the strip charts; a jump back in time means the engine was reset.
     if (!history.empty() && data.simulatedTime_s < history.back().time_s) {
@@ -1845,6 +1855,25 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
             drawEngraved(second, position.x, blank.y + 20, 10, dimCream, Align::center);
         };
         const bool boosted = data.supercharger.has_value();
+        oilService = coolantService = {};
+        const auto servicePlate = [&](Vector2 c, float r, const char* name, EngineDashboardData::FluidReading tank,
+                                      ServiceButton& button) {
+            const bool low = tank.level < 1;
+            const auto label = format("%s %d%%", name, int(std::floor(100 * tank.level)));
+            const float top = c.y + r + 10;
+            if (!low) {
+                drawEngraved(label, c.x, top + 6, 16, cream, Align::center);
+                return;
+            }
+            const float width = std::min(152.f, 2 * r + 24);
+            button = {c.x - width / 2, top, width, 30};
+            DrawRectangleRec({button.x, top, width, 30}, brassDark);
+            DrawRectangleRec({button.x + 1, top + 1, width - 2, 28}, {38, 41, 37, 255});
+            drawText(label, c.x, top + 2, 12, cream, Align::center);
+            const auto action = tank.loss_kg_s > 0 ? format("REFILL  -%.0f G/S", tank.loss_kg_s * 1000)
+                                                   : "REFILL";
+            drawText(action, c.x, top + 16, 10, tank.loss_kg_s > 0 ? RED : cream, Align::center);
+        };
         std::vector<std::function<void(Vector2, float)>> gauges;
         gauges.push_back([&](Vector2 c, float r) {
             drawGauge(c, r, "MANIFOLD", "KPA",
@@ -1888,10 +1917,11 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
                 drawBlank(c, r, "OIL IN FUEL", "TOTAL-LOSS LUBRICATION");
                 return;
             }
-            drawGauge(c, r, "OIL TEMP", "K x100",
+            drawGauge(c, r, "", "K x100",
                       {.minimum = 200, .maximum = 500, .majorStep = 100, .minorDivisions = 4, .labelDivisor = 100,
                        .greenFrom = 340, .greenTo = 390, .redFrom = 400},
                       needles[8], format("%.0f K", data.oilTemperature_K));
+            servicePlate(c, r, "OIL", data.oilTank, oilService);
             drawText(format("%.0f KPA", data.oilPressure_kPa), c.x, c.y + r * 0.6f + 9, 10, dimCream, Align::center);
         });
         gauges.push_back([&](Vector2 c, float r) {
@@ -1899,16 +1929,17 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
                 drawBlank(c, r, "AIR COOLED", "NO COOLANT");
                 return;
             }
-            drawGauge(c, r, "COOLANT", "K x100",
+            drawGauge(c, r, "", "K x100",
                       {.minimum = 200, .maximum = 500, .majorStep = 100, .minorDivisions = 4, .labelDivisor = 100,
                        .greenFrom = 340, .greenTo = 380, .redFrom = 390},
                       needles[9], format("%.0f K", data.coolantTemperature_K));
+            servicePlate(c, r, "COOLANT", data.coolantTank, coolantService);
             drawText(format(data.coolantBoiling ? "BOIL %.1f L/MIN" : "RAD %.1f L/MIN", data.radiatorFlow_m3_s * 60000),
                      c.x, c.y + r * 0.6f + 9, 10, data.coolantBoiling ? RED : dimCream, Align::center);
         });
         if (boosted) {
             gauges.push_back([&](Vector2 c, float r) {
-                drawGauge(c, r, "INTERSTAGE", "KPA",
+                drawGauge(c, r, data.supercharger->singleStage ? "BLOWER IN" : "INTERSTAGE", "KPA",
                           {.minimum = 0, .maximum = 200, .majorStep = 40, .minorDivisions = 2},
                           needles[10], format("%.1f", data.supercharger->interstagePressure_kPa));
             });
@@ -1957,7 +1988,8 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
         toggle(layout.slowCrankLamp, data.slowCrank, "SLOW CRANK");
         if (superchargerShown) {
             const auto& blower = *data.supercharger;
-            toggle(layout.superchargerLamp, blower.engaged, "BLOWER CLUTCH");
+            if (blowerClutchShown) toggle(layout.superchargerLamp, blower.engaged, "BLOWER CLUTCH");
+            else drawEngraved("DIRECT DRIVE", layout.superchargerLamp.x, layout.superchargerLamp.y - 5, 10, cream);
             toggle(layout.superchargerGearLamp, blower.highGear, blower.highGear ? "F.S. GEAR" : "M.S. GEAR");
             lamp(layout.superchargerSlipLamp, lampRed, blower.slipping, "CLUTCH SLIP");
             const float textLeft = layout.superchargerSlipLamp.x + 120;
@@ -1965,6 +1997,11 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
                               blower.interstagePressure_kPa, blower.deliveryPressure_kPa, blower.power_kW),
                        textLeft, layout.superchargerSlipLamp.y, plate.x + plate.width - 16 - textLeft, dimCream,
                        Align::left);
+        } else if (data.supercharger) {
+            const auto& b = *data.supercharger;
+            drawEngraved(format("FIXED DRIVE   %.0f RPM    INLET %.0f    DELIVERY %.0f KPA    %.0f KW",
+                                b.impellerRPM, b.inletPressure_kPa, b.deliveryPressure_kPa, b.power_kW),
+                         layout.superchargerLamp.x - 8, layout.superchargerLamp.y - 5, 10, cream);
         } else {
             drawEngraved("NO SUPERCHARGER", layout.superchargerLamp.x - 8, layout.superchargerLamp.y - 5, 10,
                          dimCream);
@@ -2277,6 +2314,7 @@ void GUI::readSchematicInput(EngineControlInput& input) {
         }
         input.saveEngine = CheckCollisionPointRec(mouse, toolboxButton(schematicTop, 5));
         input.loadEngine = CheckCollisionPointRec(mouse, toolboxButton(schematicTop, 6));
+        input.inspectEngine = input.loadEngine && (IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT));
         if (input.saveEngine || input.loadEngine) return;
         for (std::size_t i = 0; i < toolboxButtons.size(); ++i) {
             if (!CheckCollisionPointRec(mouse, toolboxButton(schematicTop, i))) continue;
@@ -2378,6 +2416,8 @@ namespace {
     Rectangle propControl(int row, bool next) {
         return {next ? 1186.f : 872.f, 194.f + 66 * row, 46, 34};
     }
+    constexpr Rectangle drawingSize{572, 122, 256, 34};
+    constexpr Rectangle woodMount{895, 584, 314, 35};
     Rectangle materialControl(bool next) { return {next ? 787.f : 605.f, 696, 42, 34}; }
     Rectangle propAction(bool apply) { return {apply ? 1060.f : 872.f, 641, 172, 40}; }
 }
@@ -2389,9 +2429,23 @@ void GUI::readPropellerPage(EngineControlInput& input) {
         SetMouseCursor(MOUSE_CURSOR_POINTING_HAND);
         return IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
     };
+    const auto plan = prop_drawing::get(p.bladeType);
+    if (p.material == BladeMaterial::wood && !p.variablePitch && hit(woodMount)) {
+        p.socketedWood = !p.socketedWood;
+        input.switchClicked = true;
+        return;
+    }
+    if (!plan.stations.empty() && hit(drawingSize)) {
+        const float full = plan.diameter * .0254f;
+        // A second click restores the fitted size before applying.
+        p.diameter_m = std::abs(p.diameter_m-full) < .00001f && shownPropeller ? shownPropeller->diameter_m : full;
+        input.switchClicked = true;
+        return;
+    }
     for (bool next : {false, true}) {
         if (hit(materialControl(next))) {
-            p.material = BladeMaterial((int(p.material) + (next ? 1 : 2)) % 3);
+            constexpr int count = int(materialNames.size());
+            p.material = BladeMaterial((int(p.material) + (next ? 1 : count-1)) % count);
             input.switchClicked = true;
             return;
         }
@@ -2412,7 +2466,11 @@ void GUI::readPropellerPage(EngineControlInput& input) {
         if (!step) continue;
         switch (row) {
         case 0: p.bladeCount = unsigned(std::clamp(int(p.bladeCount) + step, 2, 8)); break;
-        case 1: p.bladeType = BladeType((int(p.bladeType) + step + 4) % 4); break;
+        case 1: {
+            constexpr int count = int(bladeNames.size());
+            p.selectBlade(BladeType((int(p.bladeType) + step + count) % count));
+            break;
+        }
         case 2: {
             const float angle = std::clamp(p.designAngle75_rad() + step * .5f * p.pitchControl.degree,
                                            p.pitchControl.minimumAngle_rad, p.pitchControl.maximumAngle_rad);
@@ -2464,11 +2522,13 @@ void GUI::drawPropellerPage() const {
         }
         if (!mount.integralWood)
             DrawLineEx(point(mount.rootStation(), -mount.bore), point(mount.rootStation(), mount.bore), 3, ink);
-        for (std::size_t k = 1; k < propellerBladeStations.size(); ++k) {
-            const float r = k == 1 ? mount.shoulderStation() : propellerBladeStations[k].radiusFraction;
-            const float twist = std::atan(p.pitchToDiameter / (pi*r));
-            const float w = bladeSection(p.bladeType, r).chordFraction * p.chordScale * std::cos(twist);
-            const auto l = point(r, -.35f*w), h = point(r, .65f*w);
+        const auto spans = bladeSpans(p.bladeType);
+        for (std::size_t k = 1; k < spans.size(); ++k) {
+            const float r = k == 1 ? std::min(mount.shoulderStation(),spans[2]-.003f) : spans[k];
+            const auto s = bladeSection(p.bladeType, r);
+            const float twist = bladeAngle(s, p.pitchToDiameter);
+            const float w = s.chordFraction * p.chordScale * std::cos(twist);
+            const auto l = point(r, -s.axis*w), h = point(r, (1-s.axis)*w);
             DrawLineEx(left, l, 2, ink);
             DrawLineEx(right, h, 2, ink);
             DrawLineEx(l, h, 1, guide);
@@ -2506,6 +2566,16 @@ void GUI::drawPropellerPage() const {
             for (int i = 0; i < 6; ++i) DrawLineEx(corner(i), corner(i+1), 1, ink);
         }
     } else ring(.32f);
+    const auto plan = prop_drawing::get(p.bladeType);
+    if (!plan.stations.empty()) {
+        const float full = plan.diameter * .0254f;
+        const bool actual = std::abs(p.diameter_m-full) < .00001f;
+        drawDialogButton(drawingSize, actual ? (shownPropeller && std::abs(shownPropeller->diameter_m-full) >= .00001f
+            ? "RESTORE FITTED SIZE" : "DRAWING SIZE  1:1") : "USE DRAWING DIAMETER", false, false);
+        drawText(format("SOURCE %.0f IN   /   SCALE %.3f   /   %s", plan.diameter, p.diameter_m/full,
+                        p.material == plan.material ? "ORIGINAL MATERIAL" : "CUSTOM MATERIAL"),
+                 hub.x, 751, 12, ink, Align::center);
+    }
     DrawLineEx({65, 710}, {591, 710}, 1, ink);
     for (float x : {65.f, 591.f}) DrawLineEx({x, 699}, {x, 721}, 2, ink);
     drawText(format("D = %.0f MM", 1000*p.diameter_m), hub.x, 723, 16, ink, Align::center);
@@ -2576,8 +2646,9 @@ void GUI::drawPropellerPage() const {
     for (float side : {-1.f, 1.f}) {
         Vector2 last{};
         for (int i = 0; i <= 40; ++i) {
-            const float t = i / 40.f, x = 186*(t - .5f);
-            const auto [camber, half] = bladeProfile(section, t);
+            const float t = i / 40.f;
+            const auto [camber, half, shift] = bladeProfile(section, t);
+            const float x = 186*(t - .5f + side*shift);
             const float y = -186 * (camber + side * half);
             const Vector2 next{715 + x*std::cos(beta) - y*std::sin(beta), 563 - x*std::sin(beta) - y*std::cos(beta)};
             if (i) DrawLineEx(last, next, 2, ink);
@@ -2586,10 +2657,9 @@ void GUI::drawPropellerPage() const {
     }
     drawText(format("%.1f DEG", beta * 180/pi), 718, 647, 16, ink, Align::center);
 
-    constexpr std::array materials{"ALUMINIUM", "COMPOSITE", "WOOD"};
     const auto blades = p.bladeMass();
     drawText("BLADE MATERIAL", 718, 675, 13, ink, Align::center);
-    drawText(materials[int(p.material)], 718, 705, 16, ink, Align::center);
+    drawText(materialNames[int(p.material)], 718, 705, 16, ink, Align::center);
     for (bool next : {false, true}) drawSideArrowButton(materialControl(next), next, false);
     drawText(format("BLADES   %.3f KG   /   %.4f KG M^2", blades.mass_kg, blades.polar_kgm2),
              718, 740, 13, ink, Align::center);
@@ -2598,8 +2668,7 @@ void GUI::drawPropellerPage() const {
     drawText("PROPELLER DESIGN", 1052, 142, 20, cream, Align::center);
     constexpr std::array labels{"BLADE COUNT", "BLADE TYPE", "DESIGN PITCH", "HUB CONTROL", "SPINNER SHAPE",
                                 "REDUCTION / CRANK : PROP", "GOVERNOR MAX / CRANK RPM"};
-    constexpr std::array types{"STANDARD", "PADDLE", "TAPERED", "THICK"};
-    const std::array<std::string, 7> values{std::to_string(p.bladeCount), types[int(p.bladeType)],
+    const std::array<std::string, 7> values{std::to_string(p.bladeCount), bladeNames[int(p.bladeType)],
         format("%.0f MM", 1000*p.diameter_m*p.pitchToDiameter), p.variablePitch ? "VARIABLE" : "FIXED", spinnerNames[int(p.spinner)],
         format("%.3f : 1", draftRatio), format("%.0f RPM", draftGovernorMaximum_rpm)};
     for (int row = 0; row < (p.variablePitch ? 7 : 6); ++row) {
@@ -2608,7 +2677,9 @@ void GUI::drawPropellerPage() const {
         drawText(values[row].c_str(), 1052, y+7, 18, cream, Align::center);
         for (bool next : {false, true}) drawSideArrowButton(propControl(row, next), next, false);
     }
-    if (!p.variablePitch) drawText("FIXED HUB / NO GOVERNOR", 1052, 590, 12, dimCream, Align::center);
+    if (!p.variablePitch && p.material == BladeMaterial::wood)
+        drawDialogButton(woodMount, p.socketedWood ? "MOUNT: SEPARATE SOCKETS" : "MOUNT: INTEGRAL BOSS", false, false);
+    else if (!p.variablePitch) drawText("FIXED HUB / NO GOVERNOR", 1052, 590, 12, dimCream, Align::center);
     drawDialogButton(propAction(false), "CANCEL / BACK", false, false);
     drawDialogButton(propAction(true), "APPLY & RETURN", true, false);
 }
@@ -2948,7 +3019,7 @@ void GUI::drawProfiles(const EngineDashboardData& data) {
     button(testSlice(w,-1), "<");
     button(testSlice(w,1), ">");
     drawText(format(pressureAxis ? "%.0f%% THR   /   BLOWER %s   /   %d OF %d" : "%.2f KPA   /   BLOWER %s   /   %d OF %d",
-                    pressureAxis ? 100*fixed : fixed, boost == 2 ? "HIGH" : boost ? "LOW" : "OFF",
+                    pressureAxis ? 100*fixed : fixed, boost == 3 ? "FIXED" : boost == 2 ? "HIGH" : boost ? "LOW" : "OFF",
                     slice+1, int(choices.size())), w/2, 100, 15, cream, Align::center);
     constexpr std::array inks{blueInk, redInk, Color{28, 99, 69, 255}};
     std::vector<float> governors;

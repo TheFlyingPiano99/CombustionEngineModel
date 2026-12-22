@@ -209,6 +209,7 @@ public:
     void setCoasting(bool value) { coasting = value; }
 
     void switchClick() { pendingClick.store(true); }
+    void setLeaks(const std::array<FluidInventory, 2>& fluids) { workshop.setLeaks(fluids); }
     void setPumpSpeeds(WorkshopSound::Speeds speeds) { workshop.setSpeeds(speeds); }
 
     // A paused solver produces no exhaust chunks. Play a contact without
@@ -231,6 +232,7 @@ public:
     // Called with playback worker stopped before switching engines or rates.
     void restartExhaust() {
         voices.clear();
+        workshop = WorkshopSound{};
         room.reset();
         coasting = false;
         inputInterval_s = 0;
@@ -532,6 +534,8 @@ private:
         const auto pumps = workshop.pumps(dt);
         for (int i = 0; i < int(pumps.size()); ++i) add(spatial::boost + i, pumps[i]);
         add(spatial::contact, workshop.contact(dt));
+        add(spatial::oilSpray, workshop.leak(0, dt));
+        add(spatial::coolantSpray, workshop.leak(1, dt));
         if (settings.enableAtmosphere) mix = room->process(mix);
         mix.left = float(limit(mix.left, &mix.right));
         return mix;

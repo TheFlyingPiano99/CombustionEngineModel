@@ -10,6 +10,7 @@
 #include "mechanics/driveshaft.hpp"
 #include "layout/engine_layout.hpp"
 #include "hydraulics/lubrication.hpp"
+#include "hydraulics/fluid_loss.hpp"
 #include "mechanics/mechanical_component.hpp"
 #include "gas/pipe_component.hpp"
 
@@ -48,6 +49,8 @@ struct CoolantSystemParameters {
     T ambientTemperature_K = T(Constants::roomTemperature_Kelvin);
     T surfaceConductance_W_K = T(15);          // block and hoses to the air around them
     T boilingTemperature_K = T(390);           // at the pressure cap
+    T capGauge_Pa{};
+    bool steamSeparator = false;
     T boilingJacketConductance = T(0.3);       // share of the jacket conductance left under a vapour blanket
 };
 
@@ -61,6 +64,7 @@ struct CoolantState {
     T radiatorAirSpeed_m_s;
     T radiatorFlow_m3_s;
     bool boiling;
+    FluidInventory inventory;
 };
 
 template<class T>
@@ -72,6 +76,7 @@ public:
         : p(parameters), jackets(std::move(jackets)), crankshaft(&crankshaft), driveshaft(driveshaft),
           lubrication(lubrication), temperature_K(parameters.initialTemperature_K) {
         validate();
+        setPressure(101.325);
         for (auto* jacket : this->jackets) {
             if (!jacket) {
                 throw std::invalid_argument("A coolant jacket needs a cylinder pipe");
@@ -92,7 +97,7 @@ public:
 
         const T coolant = T(temperature_K);
         radiatorFlow_m3_s = networkRadiatorFlow_m3_s.value_or(
-            (mechanicalPumpFlow_m3_s() + auxiliaryFlow_m3_s) * radiatorOpening);
+            pumpDelivery_m3_s() * radiatorOpening);
         const auto* propeller = driveshaft ? driveshaft->getPropeller() : nullptr;
         const auto simulated = propeller ? propeller->getRadiatorAirSpeed_m_s() : std::optional<T>{};
         airSpeed_m_s = std::max(p.minimumAirSpeed_m_s,
@@ -112,6 +117,18 @@ public:
         temperature_K += (double(cylinderHeat_J) + double(oilHeat_J) - double(radiator_W + surface_W) * double(dt))
                          / double(heatCapacity_J_K());
         temperature_K = std::max(temperature_K, 1.0);
+        // Steam lifts the header cap. Some boils inside, the rest flashes from
+        // the expelled liquid as it depressurises outside the cap.
+        const double head = std::max(0.0, saturation_Pa(temperature_K) - ambient_Pa);
+        const double latent_J_kg = 2.25e6;
+        const double boil = p.steamSeparator ? 1.0 : std::clamp((temperature_K - capBoiling_K) / 60.0, 0.0, 0.85);
+        const double flash = std::clamp((temperature_K - ambientBoiling_K)
+                                       * p.coolantSpecificHeat_J_kgK / latent_J_kg, 0.0, 1.0);
+        inventory.discharge(dt, head, cap_Pa, density_kg_m3(), 22e-6,
+                            boil + (1 - boil) * flash, 1.5);
+        // Flashing outside consumes the jet's own enthalpy, not the block's.
+        const double cooling_K = inventory.rate() * dt * boil * latent_J_kg / heatCapacity_J_K();
+        temperature_K -= std::min(cooling_K, std::max(0.0, temperature_K - capBoiling_K));
         applyTemperature();
 
         const T smoothing = -std::expm1(-dt / smoothingTime_s);
@@ -129,6 +146,14 @@ public:
         return engine_components::Pump::displacementFlow(p.pumpDisplacement_m3_per_rad, crankshaft->getSpeed_rad_s());
     }
     T auxiliaryPumpFlow_m3_s() const { return auxiliaryFlow_m3_s; }
+    T pumpDelivery_m3_s() const {
+        return (mechanicalPumpFlow_m3_s() + auxiliaryFlow_m3_s) * T(inventory.pickup());
+    }
+    const FluidInventory& fluid() const { return inventory; }
+    void refill() {
+        inventory.refill(temperature_K, p.ambientTemperature_K, p.coolantSpecificHeat_J_kgK, p.blockHeatCapacity_J_K);
+        applyTemperature();
+    }
     T density_kg_m3() const { return p.coolantDensity_kg_m3; }
     T viscosity_Pas() const { return T(0.002) * std::exp(T(-0.02) * std::clamp(T(temperature_K) - T(293), T(-40), T(85))); }
     T getRadiatorOpening() const { return radiatorOpening; }
@@ -142,10 +167,11 @@ public:
 
     CoolantState<T> getState() const {
         return {T(temperature_K), meanCylinderHeat_W, meanOilHeat_W, meanRadiatorHeat_W, radiatorOpening, airSpeed_m_s,
-                radiatorFlow_m3_s, T(temperature_K) >= p.boilingTemperature_K};
+                radiatorFlow_m3_s, inventory.remaining_kg > 0 && temperature_K >= capBoiling_K, inventory};
     }
 
-    void setAmbient(T kelvin, T density) {
+    void setAmbient(T kelvin, T density, T pressure_kPa = T(101.325)) {
+        setPressure(pressure_kPa);
         p.ambientTemperature_K = kelvin;
         p.airDensity_kg_m3 = density;
         applyTemperature(); // keep water jackets at coolant, not outside temperature
@@ -161,7 +187,7 @@ public:
         applyTemperature();
     }
 
-    T heatCapacity_J_K() const { return p.coolantMass_kg * p.coolantSpecificHeat_J_kgK + p.blockHeatCapacity_J_K; }
+    T heatCapacity_J_K() const { return std::max(T(1), T(inventory.remaining_kg) * p.coolantSpecificHeat_J_kgK + p.blockHeatCapacity_J_K); }
 
     // The radiator cores, in the block frame, the air flowing along x through them; they set the face area.
     void setRadiators(std::vector<VesselLayout<T>> cores) {
@@ -180,6 +206,19 @@ public:
     T getRadiatorFaceArea_m2() const { return p.radiatorFaceArea_m2; }
 
 private:
+    // Approximate water/glycol saturation curve, calibrated to the design's
+    // sea-level boiling point. The spring holds gauge, not absolute, pressure.
+    static double saturation_Pa(double kelvin) {
+        return 101325 * std::exp(4900 * (1.0 / 378 - 1.0 / kelvin));
+    }
+    void setPressure(double kPa) {
+        ambient_Pa = kPa * 1000;
+        cap_Pa = p.capGauge_Pa > 0 ? double(p.capGauge_Pa) : std::max(0.0, saturation_Pa(p.boilingTemperature_K) - 101325);
+        const auto boiling = [](double pa) { return 1 / (1.0 / 378 - std::log(pa / 101325) / 4900); };
+        ambientBoiling_K = boiling(ambient_Pa);
+        capBoiling_K = boiling(ambient_Pa + cap_Pa);
+    }
+    double ambient_Pa{}, cap_Pa{}, ambientBoiling_K{}, capBoiling_K{};
     std::optional<T> networkRadiatorFlow_m3_s;
     static constexpr T smoothingTime_s = T(0.2);
     static constexpr T vapourBlanketRange_K = T(10);
@@ -191,20 +230,21 @@ private:
 
     void applyTemperature() {
         const T coolant = T(temperature_K);
-        const T blanket = smoothStep((coolant - p.boilingTemperature_K) / vapourBlanketRange_K);
-        const T share = T(1) - (T(1) - p.boilingJacketConductance) * blanket;
+        const T blanket = smoothStep((coolant - T(capBoiling_K)) / vapourBlanketRange_K);
+        const T wet = T(inventory.level());
+        const T share = wet * (T(1) - (T(1) - p.boilingJacketConductance) * blanket);
         for (std::size_t i = 0; i < jackets.size(); ++i) {
             jackets[i]->setExternalTemperature_Kelvin(coolant);
             jackets[i]->setExternalHeatTransfer_W_K(jacketConductance_W_K[i] * share);
         }
         if (lubrication) {
-            lubrication->setCoolerTemperature_K(coolant);
+            lubrication->setCoolerTemperature_K(coolant, wet);
         }
     }
 
     void validate() const {
         const auto positive = [](T value) { return std::isfinite(value) && value > T(0); };
-        if (!positive(p.coolantMass_kg) || !positive(p.coolantSpecificHeat_J_kgK) || !positive(p.coolantDensity_kg_m3)
+        if (!(p.capGauge_Pa >= 0) || !positive(p.coolantMass_kg) || !positive(p.coolantSpecificHeat_J_kgK) || !positive(p.coolantDensity_kg_m3)
             || !(p.blockHeatCapacity_J_K >= T(0)) || !positive(p.initialTemperature_K)
             || !(p.pumpDisplacement_m3_per_rad >= T(0))
             || !(p.radiatorFaceArea_m2 >= T(0)) || !(p.radiatorConductance_W_K >= T(0))
@@ -218,6 +258,7 @@ private:
     }
 
     CoolantSystemParameters<T> p;
+    FluidInventory inventory{double(p.coolantMass_kg)};
     std::vector<PipeComponent<T>*> jackets;
     std::vector<T> jacketConductance_W_K;
     const Crankshaft<T>* crankshaft;

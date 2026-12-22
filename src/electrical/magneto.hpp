@@ -76,6 +76,9 @@ public:
         }
     }
 
+    void setAdditionalAdvance_rad(T angle) { additionalAdvance_rad = angle; }
+    T getAdditionalAdvance_rad() const { return additionalAdvance_rad; }
+
     void applyCrankshaftAngle_rad(T angle_rad) {
         if (!initialized) {
             cycleAngle_rad = wrap(angle_rad, cycleLength_rad);
@@ -93,7 +96,7 @@ public:
 
         // Angle travelled past the latest breaker opening, so a pulse may span the end of the cycle.
         const T interval = getSparkInterval_rad();
-        const T sinceBreaker = wrap(cycleAngle_rad - breakerAngle_rad, cycleLength_rad);
+        const T sinceBreaker = wrap(cycleAngle_rad + additionalAdvance_rad - breakerAngle_rad, cycleLength_rad);
         const T angleDifference = std::fmod(sinceBreaker, interval);
         if (angleDifference > pulseDuration_rad) {
             charged = true;
@@ -128,6 +131,7 @@ private:
         return wrapped < T(0) ? wrapped + length : wrapped;
     }
 
+    T additionalAdvance_rad{};
     T breakerAngle_rad;
     T pulseDuration_rad;
     T maxVoltage_V;

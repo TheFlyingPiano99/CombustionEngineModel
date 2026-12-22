@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 #include "common/constants.hpp"
+#include "hydraulics/fluid_loss.hpp"
 #include "mechanics/crankshaft.hpp"
 #include "mechanics/driveshaft.hpp"
 #include "layout/engine_components.hpp"
@@ -214,6 +215,7 @@ struct LubricationState {
     T reductionGearTemperature_K;
     T propellerBearingTemperature_K;
     std::vector<CylinderFrictionState<T>> cylinders;
+    FluidInventory inventory;
 };
 
 template<class T>
@@ -264,9 +266,20 @@ public:
         const T omega = crankshaft->getSpeed_rad_s();
         const T angle = crankshaft->getAngle_rad();
         const T galleryViscosity = oilViscosity_Pas();
-        const T pumpFlow = mechanicalPumpFlow_m3_s() + auxiliaryFlow_m3_s;
+        const T pumpFlow = pumpDelivery_m3_s();
         pressure_Pa = networkSupply ? networkSupply->pressure_Pa
-            : std::min(pumpFlow * galleryViscosity / p.galleryConductance_m3, reliefPressure_Pa());
+            : std::min(pumpFlow * galleryViscosity / p.galleryConductance_m3, pumpHead_Pa());
+        // The normal bypass returns oil to the tank. A finite return passage
+        // adds viscous and inertial head at the pump cover, BEFORE the gallery.
+        const T delivered = networkSupply ? networkSupply->pumpFlow_m3_s
+                                          : p.galleryConductance_m3 * pressure_Pa / galleryViscosity;
+        const double bypass = std::max(0.0, double(pumpFlow - delivered));
+        const double rated = 420.0 * p.pumpDisplacement_m3_per_rad;
+        const double ratio = bypass / rated;
+        const double loss = ratio * (0.18 * ratio + 0.12 * std::min(5.0, galleryViscosity / 0.4));
+        coverPressure_Pa = std::min(double(pumpFlow * galleryViscosity / p.galleryConductance_m3),
+                                    pumpHead_Pa() + reliefPressure_Pa() * loss);
+        bypass_kg_s = bypass * p.oil.density_kg_m3;
         // Flow through an oil way per unit share of the gallery conductance.
         flowPerShare_m3_s = (networkSupply ? networkSupply->galleryFlow_m3_s
                                           : p.galleryConductance_m3 * pressure_Pa / galleryViscosity) / totalShare;
@@ -439,13 +452,19 @@ public:
             heatPart(gearFeed, p.reductionGear->thermal, T(1));
         }
         // Exact relaxation toward the cooler and ambient temperatures plus the steady rise of the heat input.
-        const double heatCapacity = double(p.oilMass_kg) * double(p.oil.specificHeat_J_kgK);
+        // The cover gasket lifts above the regulated pressure. Only the
+        // surplus can escape; high shear creates mist even before oil smokes.
+        const double limit = 1.30 * reliefPressure_Pa();
+        const double mist = 0.025 + 0.12 * std::clamp(coverPressure_Pa / limit - 1, 0.0, 1.0)
+                            + 0.55 * p.oil.degradation(T(oilTemperature_K));
+        inventory.discharge(dt, coverPressure_Pa, limit, p.oil.density_kg_m3, 5e-6, mist, bypass_kg_s);
+        const double heatCapacity = std::max(0.01 * p.oilMass_kg, inventory.remaining_kg) * p.oil.specificHeat_J_kgK;
         const double before = oilTemperature_K;
         const double cooler = coolerConnected
-            ? (networkSupply ? std::min(double(p.coolerConductance_W_K),
+            ? coolerWet * (networkSupply ? std::min(double(p.coolerConductance_W_K),
                                         double(p.oil.density_kg_m3) * double(p.oil.specificHeat_J_kgK)
                                             * networkSupply->coolerFlow_m3_s)
-                             : double(p.coolerConductance_W_K))
+                             : double(p.coolerConductance_W_K) * inventory.pickup())
             : 0.0;
         const double conductance = cooler + double(p.crankcaseConductance_W_K);
         if (conductance > 0) {
@@ -473,7 +492,7 @@ public:
                                   p.oil.viscosity_Pas(oil), meanFrictionPower_W, meanCoolerHeat_W,
                                   partTemperature(bool(p.mainBearings), mains), oil, oil,
                                   partTemperature(p.reductionGear && transmission && driveshaft, gearFeed),
-                                  partTemperature(p.propellerBearing && driveshaft, propellerFeed), {}};
+                                  partTemperature(p.propellerBearing && driveshaft, propellerFeed), {}, inventory};
         for (const auto& c : cylinders) {
             const T rod = partTemperature(bool(p.rodBearing), c.rod);
             state.hottestRodBearingTemperature_K = std::max(state.hottestRodBearingTemperature_K, rod);
@@ -508,7 +527,8 @@ public:
         p.piston.crankcasePressure_kPa = pressure;
     }
 
-    void setCoolerTemperature_K(T kelvin) {
+    void setCoolerTemperature_K(T kelvin, T wet = T(1)) {
+        coolerWet = wet;
         if (!(std::isfinite(kelvin) && kelvin > T(0))) {
             throw std::invalid_argument("Oil cooler temperature must be positive and finite");
         }
@@ -520,12 +540,20 @@ public:
     bool isCoolerConnected() const { return coolerConnected; }
 
     struct NetworkSupply {
-        T pressure_Pa, galleryFlow_m3_s, coolerFlow_m3_s;
+        T pressure_Pa, galleryFlow_m3_s, coolerFlow_m3_s, pumpFlow_m3_s;
     };
     T mechanicalPumpFlow_m3_s() const {
         return engine_components::Pump::displacementFlow(p.pumpDisplacement_m3_per_rad, crankshaft->getSpeed_rad_s());
     }
     T auxiliaryPumpFlow_m3_s() const { return auxiliaryFlow_m3_s; }
+    T pumpDelivery_m3_s() const {
+        return (mechanicalPumpFlow_m3_s() + auxiliaryFlow_m3_s) * T(inventory.pickup());
+    }
+    T pumpHead_Pa() const { return reliefPressure_Pa() * T(inventory.pickup()); }
+    const FluidInventory& fluid() const { return inventory; }
+    void refill() {
+        inventory.refill(oilTemperature_K, p.ambientTemperature_K, p.oil.specificHeat_J_kgK);
+    }
     T oilViscosity_Pas() const { return p.oil.viscosity_Pas(T(oilTemperature_K)); }
     T oilDensity_kg_m3() const { return p.oil.density_kg_m3; }
     T galleryResistance_Pa_s_m3() const { return oilViscosity_Pas() / p.galleryConductance_m3; }
@@ -655,6 +683,9 @@ private:
     }
 
     OilSystemParameters<T> p;
+    FluidInventory inventory{double(p.oilMass_kg)};
+    double bypass_kg_s{}, coverPressure_Pa{};
+    T coolerWet = T(1);
     Crankshaft<T>* crankshaft;
     Driveshaft<T>* driveshaft;
     Transmission<T>* transmission;

@@ -60,7 +60,9 @@ namespace performance {
             const auto blower = e.getSuperchargerStatus();
             result = {name, timestamp(), air.temperature_C, mixture > 0 ? mixture : .8f,
                 grid(air, variable ? ranges.tachometerGreenFrom_rpm : 0,
-                     variable ? ranges.governorMaximum_rpm : 0, bool(blower))};
+                     variable ? ranges.governorMaximum_rpm : 0, bool(blower),
+                     blower && e.getSuperchargerParameters().fixedDrive,
+                     blower && e.getSuperchargerParameters().permanentDrive)};
             index = 0;
             if (blower) { engaged = blower->engaged; high = blower->highGear; }
             if (variable) {

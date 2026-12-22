@@ -45,6 +45,9 @@ struct InjectionSystemParameters {
     T venturiDiameter_m = T(0.045);
     T mainJetDiameter_m = T(0.003);               // ~12.5:1 air-fuel ratio with the default venturi
     T jetDischargeCoefficient = T(0.75);
+    bool densityCompensated = false;  // aneroid-controlled pressure carburettor
+    T fullBoost_kPa{};               // absolute, zero disables the boost regulator
+    T boostDatum_kPa{};              // zero-lever intercept of the pressure schedule
 };
 
 template<class T>
@@ -70,7 +73,7 @@ public:
             || !positive(p.throttleBoreDiameter_m) || !positive(p.venturiDiameter_m)
             || !std::isfinite(p.mainJetDiameter_m) || p.mainJetDiameter_m < T(0)
             || !std::isfinite(p.jetDischargeCoefficient) || p.jetDischargeCoefficient < T(0)
-            || p.jetDischargeCoefficient > T(1)
+            || p.jetDischargeCoefficient > T(1) || !(p.fullBoost_kPa >= p.boostDatum_kPa && p.boostDatum_kPa >= 0)
             || !std::isfinite(p.idleThrottleOpening) || p.idleThrottleOpening < T(0) || p.idleThrottleOpening > T(1)) {
             throw std::invalid_argument("Invalid fuel tank, pump or carburettor parameters");
         }
@@ -126,9 +129,20 @@ public:
             throw std::invalid_argument("Throttle opening must be in [0, 1]");
         }
         throttle = opening;
+        boostTrim = std::min(boostTrim, .85 * double(throttle));
         updateThrottleArea();
     }
     T getThrottle() const { return throttle; }
+
+    // Negative feedback trims the butterfly, never the pilot's lever or the
+    // charge pressure directly. A fully open valve cannot manufacture boost.
+    void regulateBoost(T manifold_kPa, T dt) {
+        if (parameters.fullBoost_kPa <= 0) return;
+        const T target = std::lerp(parameters.boostDatum_kPa, parameters.fullBoost_kPa, throttle);
+        const T error = (manifold_kPa - target) / parameters.fullBoost_kPa;
+        boostTrim = std::clamp(boostTrim + double(error) * dt * 12, 0., double(throttle) * .85);
+        updateThrottleArea();
+    }
 
     // Mixture control: scales the main jet flow; 1 is full rich, 0 is idle cut-off.
     void setMixture(T mixture) {
@@ -180,7 +194,10 @@ public:
         const auto& inlet = throttleConnection->getFirstComponent();
         const auto& air = inlet.getComposition();
         const T airDensity_kg_m3 = air.mass_kg * (T(1) - air.liquidFuelFraction) / inlet.getVolume_m3();
-        return getJetFlowCoefficient() * std::sqrt(parameters.fuelDensity_kg_m3 / airDensity_kg_m3);
+        // A compensated diaphragm meters against mass flow rather than
+        // enriching as inlet density falls. Jet area still sets calibration.
+        return getJetFlowCoefficient() * std::sqrt(parameters.fuelDensity_kg_m3 /
+            (parameters.densityCompensated ? T(1.225) : airDensity_kg_m3));
     }
     const GasConnection<T>& getThrottleConnection() const { return *throttleConnection; }
     const InjectionSystemParameters<T>& getParameters() const { return parameters; }
@@ -224,10 +241,11 @@ private:
     }
 
     void updateThrottleArea() {
-        const T opening = parameters.idleThrottleOpening + (T(1) - parameters.idleThrottleOpening) * throttle;
+        const T opening = parameters.idleThrottleOpening + (T(1) - parameters.idleThrottleOpening) * (throttle - T(boostTrim));
         throttleConnection->setOpeningArea_m2(circleArea(parameters.throttleBoreDiameter_m) * opening);
     }
 
+    double boostTrim{};
     GasConnection<T>* throttleConnection;
     InjectionSystemParameters<T> parameters;
     Inventory tankFuel_kg;
