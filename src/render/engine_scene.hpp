@@ -214,6 +214,8 @@ private:
     void advanceSmoke(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow);
     void advanceExhaust(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow);
     void buildExhaust();
+    void advanceBoatExhaust(float dt);
+    void buildBoatExhaust();
     void resetCables(const EngineSceneState<float>& state, float propellerDiameter_m);
     void resetHangar(const EngineSceneState<float>& state, float propellerDiameter_m);
     void advanceHangar(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow);
@@ -276,6 +278,7 @@ private:
     std::array<Plume, 2> plumes{};
     std::vector<Plume> outletPlumes;     // per layout pipe route; only exhaust outlets'
     std::vector<SmokeLine> exhaustLines; // per exhaust outlet, while an airflow carries them
+    std::vector<SmokeLine> boatExhaustLines; // boat-local exhaust streaklines, advected by breeze and boat motion
     std::optional<EngineerGirl> engineer;
     EngineSceneModel engineerModel = EngineSceneModel::v8;
     float engineerPropellerDiameter_m = 0;

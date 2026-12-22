@@ -2302,6 +2302,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         plumes = {};
         outletPlumes.clear();
         exhaustLines.clear();
+        boatExhaustLines.clear();
     } else if (state.time_s > previous.time_s) {
         const double dt = state.time_s - previous.time_s;
         const float response = float(-std::expm1(-dt / 0.075));
@@ -2373,6 +2374,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     buildSmoke();
     if (!xray || xrayGroups[Group::gas]) {
         buildExhaust();
+    buildBoatExhaust();
     }
     glassVertexStart = vertices.size();
     buildCanal(vertices);
@@ -3388,6 +3390,7 @@ void EngineScene::buildSmoke() {
     gas rises. They carry the outlet's smoke density at release and are gone within a second.
 */
 void EngineScene::advanceExhaust(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow) {
+    advanceBoatExhaust(dt);
     const auto field = airflow ? airflow->getField() : nullptr;
     if (!field || field->empty() || field->solid.size() != field->velocity_m_s.size()) {
         exhaustLines.clear();
@@ -3460,6 +3463,82 @@ void EngineScene::advanceExhaust(float dt, const EngineSceneState<float>& state,
     }
 }
 
+/*
+    The launch is outside the workshop CFD domain. Keep these puffs in the
+    boat's frame and carry them with the apparent wind: the canal breeze is
+    reduced by the boat's forward and lateral travel, so a moving launch
+    leaves a visible wake-like exhaust tube behind it.
+*/
+void EngineScene::advanceBoatExhaust(float dt) {
+    const auto outlets = exhaustOutlets(boat.rotor);
+    if (outlets.empty() || !boat.layout || !boat.ignition || std::abs(boat.rpm) < 1.0f) {
+        boatExhaustLines.clear();
+        return;
+    }
+    dt = std::min(dt, 0.1f);
+    boatExhaustLines.resize(outlets.size());
+    const Matrix motor = boat.motorRotation();
+    const auto wind = boat.water.breeze;
+    const Vector2 boatVelocity{boat.speed * std::cos(boat.heading) - boat.sway * std::sin(boat.heading),
+                               boat.speed * std::sin(boat.heading) + boat.sway * std::cos(boat.heading)};
+    const Vector2 relativeWorld{wind.x - boatVelocity.x, wind.y - boatVelocity.y};
+    const float forward = relativeWorld.x * std::cos(boat.heading) + relativeWorld.y * std::sin(boat.heading);
+    const float lateral = -relativeWorld.x * std::sin(boat.heading) + relativeWorld.y * std::cos(boat.heading);
+    const std::array<float, 3> air{forward, lateral, 0};
+    constexpr float spacing_m = 0.05f;
+    constexpr std::size_t maxPuffs = 240;
+    constexpr int maxReleases = 24;
+    constexpr float jetSpeed_m_s = 11;
+    constexpr float jetDecay_s = 0.045f;
+    constexpr float rise_m_s = 0.8f;
+    const auto move = [&](const SmokeLine& line, SmokePuff& puff, float from_s, float seconds) {
+        const float jet = jetDecay_s * (std::exp(-from_s / jetDecay_s) -
+                                       std::exp(-(from_s + seconds) / jetDecay_s));
+        for (int axis = 0; axis < 3; ++axis)
+            puff.position_m[axis] += (air[axis] * seconds) + line.jet_m_s[axis] * jet;
+        puff.position_m[2] += rise_m_s * seconds;
+    };
+    for (std::size_t i = 0; i < outlets.size(); ++i) {
+        const auto& outlet = outlets[i];
+        auto& line = boatExhaustLines[i];
+        const auto rim = Vector3Add(Vector3Transform(outlet.rim, motor), boat.motorPosition());
+        const auto axis = Vector3Transform(outlet.axis, motor);
+        line.nozzle_m = {rim.x, rim.y, rim.z};
+        line.jet_m_s = {axis.x * jetSpeed_m_s, axis.y * jetSpeed_m_s, axis.z * jetSpeed_m_s};
+        line.radius_m = outlet.radius / unitsPerMeter;
+        const auto gas = outlet.route < boat.rotor.pipeGas.size()
+                             ? boat.rotor.pipeGas[outlet.route] : EngineSceneState<float>::Gas{};
+        const float density = std::clamp(gas.exhaustFraction * std::min(std::abs(boat.rpm) / 1800.f, 1.f), 0.f, 1.f);
+        std::vector<SmokePuff> next;
+        next.reserve(std::min(maxPuffs, line.puffs.size() + maxReleases));
+        const float feed = std::max(std::hypot(air[0] + line.jet_m_s[0], air[1] + line.jet_m_s[1],
+                                               air[2] + line.jet_m_s[2]), 0.05f);
+        if (density > 0.02f) {
+            line.travel_m += feed * dt;
+            const int releases = std::min(int(line.travel_m / spacing_m), maxReleases);
+            line.travel_m -= float(releases) * spacing_m;
+            for (int j = 0; j < releases; ++j) {
+                SmokePuff puff{line.nozzle_m, dt * float(j) / std::max(1, releases), true};
+                puff.density = density;
+                move(line, puff, 0, puff.age_s);
+                puff.fade_s = puff.age_s;
+                next.push_back(puff);
+            }
+        } else {
+            line.travel_m = 0;
+        }
+        for (auto puff : line.puffs) {
+            const float from_s = puff.age_s;
+            puff.age_s += dt;
+            puff.fade_s += dt * smokeFadeRate(std::hypot(air[0], air[1], air[2]));
+            if (puff.fade_s >= exhaustLife_s || next.size() >= maxPuffs) break;
+            move(line, puff, from_s, dt);
+            next.push_back(puff);
+        }
+        line.puffs = std::move(next);
+    }
+}
+
 // Each outlet's streakline as a smooth grey tube from the rim, swelling fast as the gas mixes into the air and
 // paling and fading as it thins.
 void EngineScene::buildExhaust() {
@@ -3495,6 +3574,49 @@ void EngineScene::buildExhaust() {
             }
             run.push_back({meters(puff.position_m[0], puff.position_m[1], puff.position_m[2]), radius(puff.age_s, puff.fade_s),
                            material(puff)});
+            from = puff.position_m;
+            joined = puff.joinedToOlder;
+        }
+        exhaustSmokeTube(vertices, run, atNozzle, spacing, samples);
+    }
+}
+
+void EngineScene::buildBoatExhaust() {
+    const float spacing = smokeCell_m * unitsPerMeter;
+    const float breakLength = 24 * smokeCell_m;
+    const Matrix rotation = boat.rotation();
+    const Vector3 origin = boatPosition();
+    const auto world = [&](const std::array<float, 3>& p) {
+        return Vector3Add(Vector3Transform(meters(p[0], p[1], p[2]), rotation), origin);
+    };
+    std::vector<SmokeNode> run;
+    std::vector<SmokeNode> samples;
+    for (const auto& line : boatExhaustLines) {
+        const auto radius = [&](float age_s, float fade_s) {
+            const float left = std::clamp(1 - fade_s / exhaustLife_s, 0.0f, 1.0f);
+            return std::min(line.radius_m * (0.8f + 9 * age_s), 0.12f) *
+                   std::sqrt(std::min(left / 0.4f, 1.0f)) * unitsPerMeter;
+        };
+        const auto material = [&](const SmokePuff& puff) {
+            const float left = std::max(1 - puff.fade_s / exhaustLife_s, 0.0f);
+            const float shade = 0.22f + 0.30f * std::min(puff.age_s / exhaustLife_s, 1.0f);
+            return Vector4{shade, shade + 0.02f, shade + 0.04f,
+                           0.6f * std::sqrt(std::clamp(puff.density, 0.0f, 1.0f)) * left * left};
+        };
+        run.clear();
+        auto from = line.nozzle_m;
+        bool joined = !line.puffs.empty() && line.puffs.front().age_s < 0.1f;
+        bool atNozzle = joined;
+        if (joined) run.push_back({world(from), radius(0, 0), material(line.puffs.front())});
+        for (const auto& puff : line.puffs) {
+            const float gap = std::hypot(puff.position_m[0] - from[0], puff.position_m[1] - from[1],
+                                         puff.position_m[2] - from[2]);
+            if (!joined || gap >= breakLength) {
+                exhaustSmokeTube(vertices, run, atNozzle, spacing, samples);
+                run.clear();
+                atNozzle = false;
+            }
+            run.push_back({world(puff.position_m), radius(puff.age_s, puff.fade_s), material(puff)});
             from = puff.position_m;
             joined = puff.joinedToOlder;
         }
