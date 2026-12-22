@@ -763,7 +763,6 @@ int main(int argc, char** argv) {
             }
 
             if (input.startProfile && !failed && !paused) {
-                gui.cancelInteraction();
                 capture.begin(engine, air, profile.name, profile.ranges, profile.intake);
             }
             if (capture.active()) {

@@ -222,7 +222,15 @@ namespace {
         require(click(tapUp, true).supplyControl == Supply::none, "Hidden supply controls cannot be clicked");
         click({143, 64}, true);
         gui.draw(data, false);
+        pointer.escapeReserved = true;
         require(click({175,65},true).startProfile, "Plot page starts a performance run");
+        require(!pointer.escapeReserved, "Run Profile must release Escape before leaving the input frame");
+        data.capture = {0, 15, {}, "STARTING"};
+        gui.update(data, 0);
+        gui.draw(data, false);
+        const auto cancel = click({175,65}, true);
+        require(cancel.cancelProfile && !cancel.startProfile, "Active profile must offer cancellation, not restart");
+        data.capture = {};
         performance::Archive archive("nonexistent-test-archive");
         archive.records.push_back({"BENCH", "TEST", 15, .8f, performance::grid({},1000,3000,true)});
         data.profiles = &archive;

@@ -1414,7 +1414,11 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSyste
         return input;
     }
     if (console && consolePage == ConsolePage::plots) {
-        if (hit(startTest)) input.startProfile = true;
+        if (hit(startTest)) {
+            // Release Escape while the console's input frame is still bound.
+            cancelInteraction();
+            input.startProfile = true;
+        }
         if (hit(openProfiles)) showProfiles();
         return input;
     }
