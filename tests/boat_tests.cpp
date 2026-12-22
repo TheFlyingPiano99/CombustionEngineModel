@@ -2,9 +2,38 @@
 #include "workshop/fishing_game.hpp"
 #include "editor/engine_document.hpp"
 #include <iostream>
+#include <map>
 
 using Boat = workshop::FishingBoat;
 void require(bool ok,const char* why) { if(!ok) throw std::runtime_error(why); }
+
+void testHull() {
+    using Hull=workshop::LaunchHull;
+    using Point=std::array<float,3>;
+    std::map<std::pair<Point,Point>,int> edges;
+    float volume=0;
+    for (const auto& panel : Hull::panels()) {
+        const auto a=panel.a,b=panel.b,c=panel.c;
+        const auto normal=Vector3CrossProduct(Vector3Subtract(b,a),Vector3Subtract(c,a));
+        require(Vector3Length(normal)>1e-7f,"Degenerate hull triangle");
+        volume+=Vector3DotProduct(a,normal)/6;
+        if (panel.exterior()) {
+            require(Vector3DotProduct(normal,{0,(a.y+b.y+c.y)/3,0})>=-1e-6f,
+                    "Hull sides must face outward on both sides");
+        }
+        auto previous=c;
+        for (auto v : {a,b,c}) {
+            ++edges[{{previous.x,previous.y,previous.z},{v.x,v.y,v.z}}];
+            previous=v;
+        }
+    }
+    for (const auto& [edge,count] : edges) {
+        const auto reverse=edges.find({edge.second,edge.first});
+        require(count==1 && reverse!=edges.end() && reverse->second==1,
+                "Hull must have two oppositely wound faces per seam, including the cockpit and both ends");
+    }
+    require(volume>0,"Closed hull must be wound outward");
+}
 
 void testFishing() {
     workshop::FishingGame game;
@@ -57,6 +86,7 @@ void testWater() {
 
 int main(int argc,char** argv) try {
     require(argc==2,"Expected a launch drawing");
+    testHull();
     testFishing();
     testWater();
     Boat b;
@@ -88,7 +118,34 @@ int main(int argc,char** argv) try {
     std::cout<<"Hull: "<<b.hull.mass<<" kg, yaw inertia "<<b.hull.yawInertia<<std::endl;
     require(b.hull.mass>300 && b.hull.mass<400 && b.hull.yawInertia>450,
             "Include structure, outfitting, operator and motor in the mass distribution");
-    b.aboard = true;
+    Boat idle;
+    idle.install(d);
+    idle.updateWeather(0);
+    const auto startRoll=idle.roll;
+    idle.updateWeather(1.5);
+    require(!idle.aboard && idle.x==Boat::dockX && idle.y==0 &&
+            std::abs(idle.roll-startRoll)>.005f && std::abs(idle.roll)<.025f &&
+            std::abs(idle.pitch)<.01f && std::abs(idle.heave)<.02f,
+            "Mooring should rock slightly without drifting");
+    const auto lastRoll=idle.roll;
+    idle.board();
+    idle.updateWeather(7);
+    require(idle.roll==lastRoll && idle.water.time==1.5f,"Boarding should preserve pose and wave phase");
+    float minRoll=0,maxRollAtIdle=0;
+    for (int i=0;i<650;++i) {
+        idle.advance(.02f,{.trim=i>=100?1.f:0.f,.pull=i==0});
+        if (i>400) {
+            minRoll=std::min(minRoll,idle.rotor.block.orientation_rad[0]);
+            maxRollAtIdle=std::max(maxRollAtIdle,idle.rotor.block.orientation_rad[0]);
+        }
+    }
+    std::cout<<"Idle RPM "<<idle.rpm<<", thrust "<<idle.load.thrust<<" N, speed "<<idle.groundSpeed()
+             <<" m/s, mount twist range "<<maxRollAtIdle-minRoll<<" rad"<<std::endl;
+    require(idle.throttle==0 && idle.load.wet==1 && idle.rpm>500 && idle.load.thrust>0 &&
+            idle.load.thrust<22 && idle.groundSpeed()<.45f,"Idle must keep firing without strong thrust");
+    require(minRoll<0 && maxRollAtIdle>0 && maxRollAtIdle-minRoll<.2f &&
+            idle.water.time>14,"Elastic engine twist and live CFD must take over after boarding");
+    b.board();
     float minHeave=1,maxHeave=-1,maxRoll=0,maxPitch=0;
     bool partial=false;
     for(int i=0;i<450;++i){
@@ -113,9 +170,11 @@ int main(int argc,char** argv) try {
     require(b.heading<1.4f && b.heading>.85f,"Turn under helm without pivoting in place");
     require(b.inletSpeed>0 && std::abs(b.inletSpeed-b.speed*std::cos(b.steer)*std::cos(b.tilt))>.001f,
             "The screw must see local flow and yaw, not just hull speed");
-    const auto px=b.x-2.04f*std::cos(b.heading)-b.shaft*std::cos(b.tilt)*std::cos(b.heading-b.steer);
-    const auto py=b.y-2.04f*std::sin(b.heading)-b.shaft*std::cos(b.tilt)*std::sin(b.heading-b.steer);
-    const auto wake=b.water.sample(px,py);
+    require(b.rotor.block.position_m[0]<0 && b.rotor.block.position_m[0]>-.04f &&
+            std::abs(Vector3Distance(b.motorPosition(),b.screwPosition())-b.shaft)<1e-5f,
+            "Thrust should compress the elastic mounting without stretching the shaft");
+    const auto hub=Vector3Transform(b.screwPosition(),b.rotation());
+    const auto wake=b.water.sample(b.x+hub.x,b.y+hub.y);
     require(std::hypot(wake.u,wake.v)>.01f && std::abs(wake.height)>.00001f,"Prop wash drives the free surface");
     require(!b.nearDock(),"Dock only in reach");
     for (int i=0;i<400;++i) {

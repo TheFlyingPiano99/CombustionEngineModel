@@ -116,7 +116,7 @@ int main(int argc, char** argv) try {
         scene->setXRayGroups({});
 
         if (doc.propeller.bladeType==BladeType::marine) {
-            scene->boat.aboard=true;
+            scene->boat.board();
             scene->boat.advance(.02f,{});
             const auto& view=scene->build(state);
             const auto first=view.begin()+scene->getGlassVertexStart();

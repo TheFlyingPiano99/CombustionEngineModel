@@ -61,6 +61,9 @@ public:
     T getFrictionCoefficient_Nms() const { return frictionCoefficient_Nms; }
 
     void setEngineBlock(EngineBlock<T>* block) { engineBlock = block; }
+    // A stern-mounted pusher drives the bearings toward the crankshaft.
+    // The blade solver reports positive thrust along the travel direction.
+    void setPusher(bool aft) { pusher = aft; }
 
     void setPropeller(const std::optional<PropellerParameters<T>>& parameters) {
         propeller.reset();
@@ -119,7 +122,7 @@ public:
                     load.force[k] += force[k];
                     load.torque[k] += torque[k];
                 }
-                load.force[0] += propeller->getThrust_N();
+                load.force[0] += pusher ? -propeller->getThrust_N() : propeller->getThrust_N();
             }
             engineBlock->addLoad(load);
         }
@@ -146,6 +149,7 @@ private:
 
     Transmission<T>* transmission = nullptr;
     EngineBlock<T>* engineBlock = nullptr;
+    bool pusher = false;
     std::optional<Propeller<T>> propeller;
     std::shared_ptr<PropellerAirflowCoupling> airflow;
     T momentOfInertia_kgm2 = T(1);

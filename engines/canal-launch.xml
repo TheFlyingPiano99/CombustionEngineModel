@@ -70,9 +70,9 @@
     <scavenging>
       <value crankcase="2" transfer="1" compression="1.4" width_m="0.03" edgeDrop="0.78" />
     </scavenging>
-    <carburettor tankCapacity_kg="3" initialTankFuel_kg="2.5" fuelTemperature_Kelvin="298.15" fuelDensity_kg_m3="720" octaneRating="95" pumpMaxFlowRate_kg_s="0.002" floatBowlCapacity_kg="0.02" mechanicalShutoffHead_Pa="35000" boostShutoffHead_Pa="45000" tankHoseLength_m="2" tankToCrankLift_m="0.15" throttleBoreDiameter_m="0.016" throttleDischargeCoefficient="0.8" idleThrottleOpening="0.02" venturiDiameter_m="0.012" mainJetDiameter_m="0.00083" jetDischargeCoefficient="0.75" />
+    <carburettor tankCapacity_kg="3" initialTankFuel_kg="2.5" fuelTemperature_Kelvin="298.15" fuelDensity_kg_m3="720" octaneRating="95" pumpMaxFlowRate_kg_s="0.002" floatBowlCapacity_kg="0.02" mechanicalShutoffHead_Pa="35000" boostShutoffHead_Pa="45000" tankHoseLength_m="2" tankToCrankLift_m="0.15" throttleBoreDiameter_m="0.016" throttleDischargeCoefficient="0.8" idleThrottleOpening="0.00155" venturiDiameter_m="0.012" mainJetDiameter_m="0.00083" jetDischargeCoefficient="0.75" />
     <blower absent="true" />
-    <block mass_kg="4" mountFrequency_Hz="8" mountDampingRatio="0.35">
+    <block mass_kg="4" mountFrequency_Hz="11" mountDampingRatio="0.35">
       <momentOfInertia_kgm2>
         <item value="0.02" />
         <item value="0.03" />

@@ -4,6 +4,7 @@
 #include "workshop/launch_hull.hpp"
 #include <filesystem>
 #include <memory>
+#include <vector>
 #include "mechanics/propeller.hpp"
 
 namespace engine_document { template<class T> struct BasicDocument; }
@@ -44,13 +45,25 @@ struct FishingBoat {
     ~FishingBoat();
     void install(const std::filesystem::path& file);
     void install(const engine_document::BasicDocument<float>& document);
+    void updateWeather(double seconds);
+    void board();
     void advance(float dt, Controls keys);
+    // Motor-local +X runs down the shaft, aft. The elastic block pose
+    // moves the complete long-tail assembly relative to its swivel.
+    Matrix motorRotation() const;
+    Vector3 motorPosition() const;
+    Vector3 screwPosition() const {
+        return Vector3Add(motorPosition(),Vector3Transform({shaft,0,0},motorRotation()));
+    }
     float dockDistance() const { return std::hypot(x-dockX,y); }
     static constexpr float dockRadius = 6;
     bool nearDock() const { return dockDistance() <= dockRadius; }
     void dock();
 private:
+    Matrix swivel() const;
     void stepHull(float dt, bool paddle);
+    struct Reaction { Vector2 position, impulse; };
+    std::vector<Reaction> reactions;
     struct Motor;
     std::unique_ptr<Motor> motor;
 };

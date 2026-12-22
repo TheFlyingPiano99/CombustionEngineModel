@@ -8,6 +8,7 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <numbers>
 #include <string>
 
@@ -2339,7 +2340,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     shadowCasterStart = vertices.size();
     hubVertexCount = buildPropeller(state, propellerVertices);
     buildMesh(state, vertices, translucentEngine, xrayGlassMesh, propellerVertices, movingParts);
-    boat.water.weather(state.time_s, !boat.aboard);
+    boat.updateWeather(state.time_s);
     boatStart = vertices.size();
     if (boat.layout) buildFishingBoat(vertices);
     boatEnd = vertices.size();

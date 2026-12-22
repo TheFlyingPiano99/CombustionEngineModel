@@ -41,7 +41,6 @@ std::optional<float> EngineScene::pickBoat(Vector3 eye, Vector3 direction) const
 }
 
 void EngineScene::buildFishingBoat(Mesh& mesh) const {
-    using Boat = workshop::FishingBoat;
     const auto first = mesh.size();
     constexpr Vector4 jade{.065f,.29f,.30f,-.35f}, blue{.042f,.15f,.21f,0},
         ivory{.89f,.78f,.56f,0}, red{.73f,.13f,.065f,0}, honey{.62f,.34f,.13f,0},
@@ -53,30 +52,58 @@ void EngineScene::buildFishingBoat(Mesh& mesh) const {
             v.normal=Vector3Transform(v.normal,rotation);
         }
     };
-    // Loft the flared clinker hull from a transom to a raised stem.
     using Hull=workshop::LaunchHull;
-    using Station=Hull::Station;
-    const auto& lines=Hull::lines;
-    constexpr float flare[]{0,Hull::flare,.88f,.95f,.985f,1,1};
-    constexpr float height[]{Hull::keel,Hull::chine,.08f,.50f,.80f,.92f,1};
-    constexpr Vector4 bands[]{red,ivory,blue,jade,ivory,teak};
-    for(float side : {-1.f,1.f}) {
-        const auto point = [=](Station s,int k) {
-            return meters(s.x,side*s.width*flare[k],height[k]>.1f ? s.sheer*height[k] : height[k]);
-        };
-        for(size_t i=1;i<std::size(lines);++i) {
-            const auto a=lines[i-1], b=lines[i];
-            for(int k=0;k<6;++k)
-                face(mesh,point(a,k),point(a,k+1),point(b,k+1),point(b,k),{0,side,0},bands[k]);
-            beam(mesh,{a.x,side*a.width,a.sheer},{b.x,side*b.width,b.sheer},.043f,.035f,honey);
-            face(mesh,point(a,6),point(b,6),meters(b.x,.86f*side*b.width,.15f),
-                 meters(a.x,.86f*side*a.width,.15f),{0,-side,0},teak);
-            face(mesh,meters(a.x,0,.15f),meters(b.x,0,.15f),meters(b.x,side*.87f*b.width,.15f),
-                 meters(a.x,side*.87f*a.width,.15f),{0,0,1},i%2?teak:honey);
+    const auto paintHull=[&](Hull::Finish finish) {
+        using F=Hull::Finish;
+        switch (finish) {
+        case F::bottom: return red;
+        case F::boot: case F::stripe: return ivory;
+        case F::blue: return blue;
+        case F::jade: return jade;
+        case F::rail: case F::cover: return honey;
+        case F::lining: return teak;
+        case F::sole: return Vector4{.49f,.245f,.105f,0};
         }
+        return teak;
+    };
+    // Smooth only the flared planking. Keep the hard crease at the chine,
+    // transom, gunwale and stem. Cache in boat space before posing the mesh.
+    static const Mesh shell=[&] {
+        Mesh hull;
+        using Key=std::array<float,3>;
+        std::map<Key,Vector3> normals;
+        const auto key=[](Vector3 v) { return Key{v.x,v.y,v.z}; };
+        const auto flank=[](const Hull::Panel& p) {
+            return p.exterior() && p.finish!=Hull::Finish::bottom && (p.a.x!=p.b.x || p.a.x!=p.c.x);
+        };
+        for (const auto& p : Hull::panels()) {
+            if (!flank(p)) continue;
+            const auto area=Vector3CrossProduct(Vector3Subtract(p.b,p.a),Vector3Subtract(p.c,p.a));
+            for (const auto v : {p.a,p.b,p.c}) {
+                auto& n=normals[key(v)];
+                n=Vector3Add(n,area);
+            }
+        }
+        for (const auto& p : Hull::panels()) {
+            const auto paint=paintHull(p.finish);
+            if (flank(p)) {
+                for (const auto v : {p.a,p.b,p.c})
+                    hull.push_back({Vector3Scale(v,unitsPerMeter),Vector3Normalize(normals.at(key(v))),paint});
+            } else {
+                tri(hull,Vector3Scale(p.a,unitsPerMeter),Vector3Scale(p.b,unitsPerMeter),
+                    Vector3Scale(p.c,unitsPerMeter),paint);
+            }
+        }
+        return hull;
+    }();
+    mesh.insert(mesh.end(),shell.begin(),shell.end());
+
+    for(float side : {-1.f,1.f}) {
         // Striped sun awning over the forward bench, hardwood stanchions.
         for(float x:{.08f,1.30f}) {
-            rod(mesh,{x,side*.62f,.14f},{x,side*.62f,1.74f},.029f,teak);
+            const bool onBench=x>1;
+            const float y=side*(onBench ? Hull::seatHalfWidth(Hull::seats[2])-.045f : .62f);
+            rod(mesh,{x,y,onBench?.455f:Hull::floor},{x,y,1.87f-.215f*std::abs(y)},.029f,teak);
             beam(mesh,{x,0,1.87f},{x,side*.79f,1.70f},.03f,.03f,honey);
         }
         for(int i=0;i<8;++i) {
@@ -86,27 +113,20 @@ void EngineScene::buildFishingBoat(Mesh& mesh) const {
             block(mesh,{(a+b)/2,side*.8f,1.67f},{.095f,.009f,.065f},cloth);
         }
         for(float x : {-.93f,.58f}) {
-            rod(mesh,{x,side*.86f,.49f},{x,side*.96f,.32f},.012f,ivory);
-            sphere(mesh,meters(x,side*.96f,.25f),.102f*unitsPerMeter,ivory,12,8);
-            rod(mesh,{x,side*.96f,.325f},{x,side*.96f,.37f},.055f,red);
+            const auto rail=Hull::station(x);
+            const float y=side*(rail.width+.08f);
+            rod(mesh,{x,side*(rail.width-.025f),rail.sheer},{x,y,.36f},.012f,ivory);
+            sphere(mesh,meters(x,y,.25f),.102f*unitsPerMeter,ivory,12,8);
+            rod(mesh,{x,y,.325f},{x,y,.37f},.055f,red);
         }
     }
-    // Close the V bottom and the stem instead of a rectangular transom
-    // sticking through the underwater planking.
-    for (const auto& end : {lines[0],lines[std::size(lines)-1]}) {
-        const float w=end.width*Hull::flare;
-        const auto port=meters(end.x,w,Hull::chine), starboard=meters(end.x,-w,Hull::chine);
-        const auto keel=meters(end.x,0,Hull::keel);
-        if (end.x<0) tri(mesh,starboard,port,keel,red);
-        else tri(mesh,port,starboard,keel,red);
-        face(mesh,port,starboard,meters(end.x,-end.width,end.sheer),meters(end.x,end.width,end.sheer),
-             {end.x,0,0},jade);
-    }
-    block(mesh,{-2,0,.48f},{.062f,.68f,.03f},honey);
-    beam(mesh,{2.32f,0,-.17f},{2.4f,0,.84f},.055f,.05f,teak);
-    for(float x:{-1.26f,-.15f,1.25f}) {
-        block(mesh,{x,0,.42f},{.145f,.72f,.035f},honey);
-        for(float s:{-.56f,.56f}) block(mesh,{x,s,.28f},{.11f,.031f,.14f},teak);
+    // Fit each thwart to the narrower end of its span. The forward
+    // bench and its legs must stay inside the tapered bow.
+    for(float x:Hull::seats) {
+        const float reach=Hull::seatHalfWidth(x);
+        block(mesh,{x,0,.42f},{.145f,reach,.035f},honey);
+        for(float side:{-1.f,1.f})
+            block(mesh,{x,side*.78f*reach,.27f},{.11f,.031f,.12f},teak);
     }
     block(mesh,{.65f,.12f,.34f},{.35f,.38f,.19f},blue);
     block(mesh,{.65f,.12f,.54f},{.37f,.39f,.04f},ivory);
@@ -147,8 +167,7 @@ void EngineScene::buildFishingBoat(Mesh& mesh) const {
     const auto screw=mesh.size();
     buildPropeller(boat.rotor,mesh);
     place(screw,MatrixRotateX(boat.spin),{});
-    place(motorStart,MatrixMultiply(MatrixRotateY(boat.tilt),MatrixRotateZ(tau/2-boat.steer)),
-          meters(-2.04f,0,Boat::pivot));
+    place(motorStart,boat.motorRotation(),Vector3Scale(boat.motorPosition(),unitsPerMeter));
 
     fishingGear(mesh,fishing,boat);
     place(first,boat.rotation(),boatPosition());

@@ -287,7 +287,7 @@ struct VulkanEngineView::Impl {
     bool canUndo = false, canRedo = false;
     bool showHistory() const { return !profiling && scene.getXRay() && (canUndo || canRedo); }
     Rectangle historyButton(bool redo) const { return {chromeWidth - (redo ? 108 : 204), 60, 90, 30}; }
-    float boatOrbit = .65f, boatHeight = .36f, boatZoom = 9.4f;
+    float boatOrbit = 0, boatHeight = .36f, boatZoom = 9.4f;
     Vector3 cameraUp{0,0,1};
     Rectangle dockButton() const { return {chromeWidth-368,18,350,65}; }
     Rectangle stopCapture() const { return {chromeWidth / 2 + 196, chromeHeight - 82, 100, 34}; }
@@ -647,8 +647,10 @@ struct VulkanEngineView::Impl {
     }
 
     void transferToBoat(bool board, GUI& gui) {
-        if (board) scene.boat.aboard = true;
-        else {
+        if (board) {
+            boatOrbit = 0; // aft of the transom, looking along the bow
+            scene.boat.board();
+        } else {
             scene.boat.dock();
             scene.fishing.stow();
         }
@@ -799,7 +801,10 @@ struct VulkanEngineView::Impl {
             return {};
         }
         if (scene.boat.aboard) {
-            if (cameraMotion.moving()) return {};
+            if (cameraMotion.moving()) {
+                scene.boat.advance(seconds, {});
+                return {};
+            }
             const bool near = scene.boat.nearDock();
             const bool dock = near && CheckCollisionPointRec(mouse,dockButton());
             if (dock) uiInput.cursor = MOUSE_CURSOR_POINTING_HAND;
@@ -1109,14 +1114,10 @@ struct VulkanEngineView::Impl {
         const float cx = chromeWidth/2, bottom = chromeHeight-(profiling ? 202 : 94);
         constexpr Color ink{24,43,48,231}, paper{250,231,184,255}, gold{248,178,86,255};
         char label[180];
-        rectangle({18,18,610,65},ink);
+        rectangle({18,18,590,40},ink);
         std::snprintf(label,sizeof(label),"CANAL   /   %.1f KM/H    %.0f RPM    THR %.0f%%    FISH %d",
                       3.6f*b.groundSpeed(),b.rpm,100*b.throttle,game.caught);
-        text(label,{32,27},17,paper);
-        std::snprintf(label,sizeof(label),"%s    SHAFT %.0f DEG    TILLER %+.0f",
-                      b.pull>0 ? "PULLING" : !b.ignition ? "STOPPED" : b.rpm<500 ? "STALLED" : "RUNNING",
-                      b.tilt*57.296f,b.steer*57.296f);
-        text(label,{32,55},15,gold);
+        text(label,{32,29},17,paper);
         const auto box=dockButton();
         if (b.nearDock()) {
             button(box,"DOCK & RETURN   [ENTER]",true,20);
@@ -2619,7 +2620,7 @@ spatial::LaunchSound VulkanEngineView::launchSound() const {
     const auto& boat=impl->scene.boat;
     if (!boat.aboard || !boat.ignition) return {};
     const auto centre=Vector3Scale(impl->scene.boatPosition(),1.f/test_stand::unitsPerMeter);
-    const auto source=Vector3Add(centre,Vector3Transform({workshop::LaunchHull::transom,0,boat.pivot},boat.rotation()));
+    const auto source=Vector3Add(centre,Vector3Transform(boat.motorPosition(),boat.rotation()));
     return {{source.x,source.y,source.z},
             boat.rpm*boat.firingsPerRev/60,boat.throttle};
 }
