@@ -1083,6 +1083,8 @@ namespace {
                 {DialogKind::readout, "CLOUD", format("%.0f %%", world.cloudCover * 100), world.cloudCover, 0, 1, {}},
                 {DialogKind::readout, "PRECIP", format("%.2f MM/H  SNOW %.2f", world.precipitation_mm_h,
                                                         world.snowfall_mm_h), world.precipitation_mm_h, 0, 100, {}},
+                {DialogKind::button, "SCALE", world.planetOverview ? "LOCAL WORKSHOP" : "WHOLE PLANET", 0, 0, 1,
+                    [](Settings&, EngineControlInput& input, float) { input.planetViewToggle = true; }},
                 {DialogKind::button, "WORKSHOP", "< PREVIOUS", 0, 0, 1,
                     [](Settings&, EngineControlInput& input, float value) {
                         input.workshopLocationChange = value < 0 ? -1 : 1;

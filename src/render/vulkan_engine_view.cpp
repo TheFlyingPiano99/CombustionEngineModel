@@ -94,6 +94,13 @@ namespace {
         uint32_t internalCount;
         float internalHalfWidth;
         uint32_t rotorInFront;
+        // Camera basis used by motion_blur.frag to reconstruct the world ray
+        // for the procedural atmosphere wherever the scene depth is clear.
+        float forwardX, forwardY, forwardZ;
+        float rightX, rightY, rightZ;
+        float upX, upY, upZ;
+        float tanHalfFov;
+        float aspect;
     };
     static_assert(sizeof(BlurPush) <= 128, "Vulkan guarantees 128 bytes of push constants");
 
@@ -242,6 +249,7 @@ struct VulkanEngineView::Impl {
     float elevation = 0.55f;
     float zoom = 13.0f;
     float standZoom = 13.0f;     // the default distance for the current engine's stand
+    bool planetMode = false;
     EngineSceneModel viewModel = EngineSceneModel::v8;
     // What the camera orbits; F steps to the next one that is in the scene.
     enum class Anchor { engine, engineer, obstacle, console, desk, radio };
@@ -435,6 +443,7 @@ struct VulkanEngineView::Impl {
         const uint32_t white = 0xffffffff;
         setPlate(1,1,&white);
         createLighting();
+        createAtmosphereBlurLayout();
         if (const auto* model = scene.getCharacterModel()) {
             uploadCharacter(*model);
         }
@@ -491,6 +500,17 @@ struct VulkanEngineView::Impl {
         dragging = clickCandidate = false;
         floorDrag.reset();
         tuningRadio = adjustingVolume = false;
+    }
+
+    void setPlanetMode(bool enabled) {
+        if (planetMode == enabled) return;
+        planetMode = enabled;
+        scene.setPlanetOverview(enabled);
+        zoom = enabled ? 160.0f : standZoom;
+        azimuth = enabled ? -1.05f : azimuth;
+        elevation = enabled ? 0.35f : elevation;
+        cameraReady = false;
+        dragging = clickCandidate = false;
     }
 
     std::optional<std::size_t> station() const {
@@ -832,6 +852,7 @@ struct VulkanEngineView::Impl {
         auto newAnchor = anchor;
         if (!uiInput.escapeReserved) {
             if (uiInput.pressed[GLFW_KEY_F]) newAnchor = nextAnchor(anchor);
+            if (uiInput.pressed[GLFW_KEY_G]) setPlanetMode(!planetMode);
             if (uiInput.pressed[GLFW_KEY_O]) scene.setWing(!scene.getWing());
             if (uiInput.pressed[GLFW_KEY_L]) scene.setSmokeLines(!scene.getSmokeLines());
             if (uiInput.pressed[GLFW_KEY_X]) {
@@ -951,7 +972,12 @@ struct VulkanEngineView::Impl {
         }
         dragging = overScene && leftHeld && (dragging || leftClick) && !station();
         if (overScene && !station() && uiInput.wheel) {
-            zoom = std::clamp(zoom * std::exp(-0.09f * uiInput.wheel), 2.5f, 2.3f * std::max(13.0f, standZoom));
+            if (planetMode) {
+                zoom = std::clamp(zoom * std::exp(-0.09f * uiInput.wheel), 70.0f, 4000.0f);
+            } else {
+                zoom = std::clamp(zoom * std::exp(-0.09f * uiInput.wheel), 2.5f,
+                                  2.3f * std::max(13.0f, standZoom));
+            }
         }
         const auto active = station();
         uiInput.mouse = outsidePanel;
@@ -1313,6 +1339,30 @@ struct VulkanEngineView::Impl {
         }
     }
 
+    void setElevationTile(world::TileKey key, const std::string& bytes) {
+        if (bytes.empty()) return;
+        Image image = LoadImageFromMemory(".png", reinterpret_cast<const unsigned char*>(bytes.data()), int(bytes.size()));
+        if (!image.data || image.width < 2 || image.height < 2) {
+            UnloadImage(image);
+            return;
+        }
+        ImageFormat(&image, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+        world::TerrainTile tile;
+        tile.key = key;
+        tile.samplesPerSide = std::min(image.width, image.height);
+        tile.elevation_m.resize(std::size_t(tile.samplesPerSide) * std::size_t(tile.samplesPerSide));
+        const auto* pixels = static_cast<const unsigned char*>(image.data);
+        for (int y = 0; y < tile.samplesPerSide; ++y) {
+            for (int x = 0; x < tile.samplesPerSide; ++x) {
+                const auto* pixel = pixels + 4 * (x + image.width * y);
+                tile.elevation_m[std::size_t(y * tile.samplesPerSide + x)] =
+                    world::terrariumElevation(pixel[0], pixel[1], pixel[2]);
+            }
+        }
+        UnloadImage(image);
+        scene.setTerrainTile(std::move(tile));
+    }
+
     void updateTitle() {
         std::string title = "Combustion Engine Model - F: camera stations, O: flow obstacle "
                             + std::string(scene.getWing() ? "off" : "on") + ", L: smoke lines "
@@ -1464,8 +1514,6 @@ struct VulkanEngineView::Impl {
         };
         const std::array blurBindings{sampled(0), sampled(1), sampled(2), sampled(3), sampled(4)};
         blurSetLayout = device->createDescriptorSetLayoutUnique({{}, uint32_t(blurBindings.size()), blurBindings.data()});
-        const vk::PushConstantRange push(vk::ShaderStageFlagBits::eFragment, 0, sizeof(BlurPush));
-        blurPipelineLayout = device->createPipelineLayoutUnique({{}, 1, &*blurSetLayout, 1, &push});
         const vk::PushConstantRange camera(vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
                                            0, sizeof(CameraPush));
         const std::array glassLayouts{*lightingSetLayout, *blurSetLayout};
@@ -1495,6 +1543,16 @@ struct VulkanEngineView::Impl {
         blurSet = sets[0];
         propellerSet = sets[1];
         ensureMomentCapacity((shutter::maxRotorSamples + shutter::internalSamples * 64) * sizeof(PropellerMoment));
+    }
+
+    void createAtmosphereBlurLayout() {
+        // The post-process pass already owns the scene textures at set 0. Put
+        // the live solar/atmosphere uniform at set 1 so the clear-depth pixels
+        // can render the same sky model as the workshop's shaded geometry.
+        const vk::PushConstantRange push(vk::ShaderStageFlagBits::eFragment, 0, sizeof(BlurPush));
+        const std::array layouts{*blurSetLayout, *lightingSetLayout};
+        blurPipelineLayout = device->createPipelineLayoutUnique(
+            {{}, uint32_t(layouts.size()), layouts.data(), 1, &push});
     }
 
     // The moments' storage grows with the moving parts (every part's transform at every sub-frame).
@@ -2107,7 +2165,12 @@ struct VulkanEngineView::Impl {
         const double aspect = double(frame->extent.width) / frame->extent.height;
         float distance = zoom / float(std::min(1.0, aspect));
         Vector3 eye;
-        if (const auto active = station()) {
+        if (planetMode) {
+            target = {};
+            eye = Vector3Add(target, {distance * std::cos(elevation) * std::cos(azimuth),
+                                      distance * std::cos(elevation) * std::sin(azimuth),
+                                      distance * std::sin(elevation)});
+        } else if (const auto active = station()) {
             const auto& surface = surfaces[*active];
             target = surface.center;
             const auto normal = surface.normal();
@@ -2123,7 +2186,7 @@ struct VulkanEngineView::Impl {
                                       distance * std::sin(elevation)});
         }
         // The camera stays under the hangar's roof and inside its walls: it slides in towards the target.
-        if (havePreviousState) {
+        if (havePreviousState && !planetMode) {
             const auto& light = scene.getLighting();
             const float margin = 0.5f * test_stand::unitsPerMeter;
             const std::array<float, 3> low{light.hallMin.x + margin, light.hallMin.y + margin,
@@ -2416,7 +2479,8 @@ struct VulkanEngineView::Impl {
         }
         const auto& characterVertices = scene.getCharacterVertices();
         const auto* model = scene.getCharacterModel();
-        const bool drawCharacter = characterReady && model && characterVertices.size() == model->vertices.size();
+        const bool drawCharacter = !planetMode && characterReady && model
+            && characterVertices.size() == model->vertices.size();
         if (drawCharacter) {
             std::memcpy(device->mapMemory(*characterVertexMemory, 0, characterVertexCapacity), characterVertices.data(),
                         characterVertexCapacity);
@@ -2506,6 +2570,17 @@ struct VulkanEngineView::Impl {
             blur.centreBottom = (1.6f * window_s + 0.5f * jitter_s) / span_s;
             blur.centreTop = blur.centreBottom + readout_s / span_s;
         }
+        blur.forwardX = rayForward.x;
+        blur.forwardY = rayForward.y;
+        blur.forwardZ = rayForward.z;
+        blur.rightX = rayRight.x;
+        blur.rightY = rayRight.y;
+        blur.rightZ = rayRight.z;
+        blur.upX = rayUp.x;
+        blur.upY = rayUp.y;
+        blur.upZ = rayUp.z;
+        blur.tanHalfFov = std::tan(halfFov);
+        blur.aspect = rayAspect;
         // The rotor sits forward of the internal mechanism. Resolve the two
         // exposures back-to-front, including when viewing through the rear of the engine.
         if (samples.rotor && samples.internals) {
@@ -2549,7 +2624,8 @@ struct VulkanEngineView::Impl {
         command->beginRenderPass({*frame->presentRenderPass, *frame->framebuffers[index], {{0, 0}, frame->extent}},
                                  vk::SubpassContents::eInline);
         command->bindPipeline(vk::PipelineBindPoint::eGraphics, *frame->blurPipeline);
-        command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *blurPipelineLayout, 0, blurSet, {});
+        const std::array atmosphereSets{blurSet, lightingSet};
+        command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *blurPipelineLayout, 0, atmosphereSets, {});
         command->pushConstants(*blurPipelineLayout, vk::ShaderStageFlagBits::eFragment, 0, sizeof(blur), &blur);
         command->draw(3, 1, 0, 0);
         command->nextSubpass(vk::SubpassContents::eInline);
@@ -2667,6 +2743,20 @@ void VulkanEngineView::setRadioReception(float supply, std::string message, bool
 }
 void VulkanEngineView::teleportWorkshop(std::size_t index) { impl->scene.teleportWorkshop(index); }
 void VulkanEngineView::setWeather(world::WeatherSample reading) { impl->scene.setWeather(std::move(reading)); }
+void VulkanEngineView::setElevationTile(world::TileKey tile, const std::string& png) {
+    impl->setElevationTile(tile, png);
+}
+void VulkanEngineView::evictTerrainTiles(const std::vector<world::TileKey>& visible) {
+    impl->scene.evictTerrainTiles(visible);
+}
+void VulkanEngineView::setTerrainLod(int lod) { impl->scene.setTerrainLod(lod); }
+double VulkanEngineView::terrainCameraDistance_m() const {
+    return impl->planetMode ? 10'000'000.0
+                            : std::max(1.0, double(impl->zoom / test_stand::unitsPerMeter));
+}
+void VulkanEngineView::setPlanetOverview(bool enabled) { impl->setPlanetMode(enabled); }
+void VulkanEngineView::togglePlanetOverview() { impl->setPlanetMode(!impl->planetMode); }
+bool VulkanEngineView::planetOverview() const { return impl->planetMode; }
 std::size_t VulkanEngineView::workshopLocationIndex() const { return impl->scene.getWorkshopLocationIndex(); }
 std::size_t VulkanEngineView::workshopLocationCount() const { return impl->scene.getWorkshopLocationCount(); }
 world::Geodetic VulkanEngineView::workshopLocation() const { return impl->scene.getGlobalLocation(); }

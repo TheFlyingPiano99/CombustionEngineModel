@@ -72,6 +72,11 @@ inline std::string openStreetMapTileUrl(TileKey tile) {
         + std::to_string(tile.x) + "/" + std::to_string(tile.y) + ".png";
 }
 
+inline std::string terrariumElevationTileUrl(TileKey tile) {
+    return "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/" + std::to_string(tile.zoom) + "/"
+        + std::to_string(tile.x) + "/" + std::to_string(tile.y) + ".png";
+}
+
 inline int tileSide(int zoom) {
     return 1 << std::clamp(zoom, 0, 22);
 }
@@ -100,7 +105,57 @@ inline Geodetic tileCenter(TileKey tile) {
     return {latitude, longitude, 0};
 }
 
+inline Geodetic tileCoordinate(TileKey tile, double u, double v) {
+    const int side = tileSide(tile.zoom);
+    const double x = (double(tile.x) + std::clamp(u, 0.0, 1.0)) / side;
+    const double y = (double(tile.y) + std::clamp(v, 0.0, 1.0)) / side;
+    const double longitude = x * 360.0 - 180.0;
+    const double latitude = std::atan(std::sinh(std::numbers::pi * (1.0 - 2.0 * y))) * 180.0 /
+                            std::numbers::pi;
+    return {latitude, longitude, 0};
+}
+
+inline bool tileContains(TileKey tile, Geodetic point) {
+    const int side = tileSide(tile.zoom);
+    const double x = side * (point.longitude_deg + 180.0) / 360.0;
+    const double latitude = std::clamp(point.latitude_deg, -85.0511287798066, 85.0511287798066)
+                          * std::numbers::pi / 180.0;
+    const double y = side * (1.0 - std::asinh(std::tan(latitude)) / std::numbers::pi) / 2.0;
+    const int wrappedX = ((int(std::floor(x)) % side) + side) % side;
+    return wrappedX == tile.x && std::clamp(int(std::floor(y)), 0, side - 1) == tile.y;
+}
+
+inline std::array<double, 2> tileUv(TileKey tile, Geodetic point) {
+    const int side = tileSide(tile.zoom);
+    const double x = side * (point.longitude_deg + 180.0) / 360.0;
+    const double latitude = std::clamp(point.latitude_deg, -85.0511287798066, 85.0511287798066)
+                          * std::numbers::pi / 180.0;
+    const double y = side * (1.0 - std::asinh(std::tan(latitude)) / std::numbers::pi) / 2.0;
+    return {x - std::floor(x), y - std::floor(y)};
+}
+
 enum class MapLayer { elevation, coastline, hydrography, buildings };
+
+struct TerrainTile {
+    TileKey key{};
+    int samplesPerSide = 0;
+    std::vector<float> elevation_m;
+
+    bool valid() const {
+        return samplesPerSide > 1
+            && elevation_m.size() == std::size_t(samplesPerSide) * std::size_t(samplesPerSide);
+    }
+    float at(int x, int y) const {
+        if (!valid()) return 0;
+        x = std::clamp(x, 0, samplesPerSide - 1);
+        y = std::clamp(y, 0, samplesPerSide - 1);
+        return elevation_m[std::size_t(y * samplesPerSide + x)];
+    }
+};
+
+inline float terrariumElevation(unsigned red, unsigned green, unsigned blue) {
+    return float(red * 256U + green + blue / 256.0 - 32768.0);
+}
 
 struct StreamPolicy {
     double localRadius_m = 5000;
@@ -109,6 +164,11 @@ struct StreamPolicy {
     int regionalZoom = 8;
     std::size_t maxVisibleTiles = 96;
 };
+
+inline int terrainZoomForDistance(double cameraDistance_m, const StreamPolicy& policy = {}) {
+    return cameraDistance_m <= policy.localRadius_m ? policy.localZoom :
+           cameraDistance_m <= policy.regionalRadius_m ? policy.regionalZoom : 3;
+}
 
 // Selects a bounded set of tiles around the camera. The renderer can hand the
 // keys to an async cache; no global terrain mesh is ever allocated here.
@@ -121,6 +181,16 @@ public:
                          cameraDistance_m <= policy.regionalRadius_m ? policy.regionalZoom : 3;
         const auto middle = tileFor(center, zoom);
         const int side = tileSide(zoom);
+        if (cameraDistance_m > policy.regionalRadius_m) {
+            std::vector<TileKey> globe;
+            globe.reserve(std::min(policy.maxVisibleTiles, std::size_t(side * side)));
+            for (int y = 0; y < side && globe.size() < policy.maxVisibleTiles; ++y) {
+                for (int x = 0; x < side && globe.size() < policy.maxVisibleTiles; ++x) {
+                    globe.push_back({zoom, x, y});
+                }
+            }
+            return globe;
+        }
         const int radius = cameraDistance_m <= policy.localRadius_m ? 2 :
                            cameraDistance_m <= policy.regionalRadius_m ? 1 : 0;
         std::vector<TileKey> result;
@@ -172,6 +242,19 @@ public:
         return found == cache.end() ? std::nullopt : std::optional<std::string>(found->second);
     }
 
+    std::optional<std::string> takeReady(TileKey tile) {
+        const std::scoped_lock lock(mutex);
+        const auto found = cache.find(tile);
+        if (found == cache.end() || delivered.contains(tile)) return std::nullopt;
+        delivered.insert(tile);
+        return found->second;
+    }
+
+    void resetDelivery() {
+        const std::scoped_lock lock(mutex);
+        delivered.clear();
+    }
+
     std::size_t size() const {
         const std::scoped_lock lock(mutex);
         return cache.size();
@@ -208,7 +291,11 @@ private:
             if (!received) continue;
             const std::scoped_lock lock(mutex);
             cache[tile] = std::move(payload);
-            while (cache.size() > maxCached) cache.erase(cache.begin());
+            while (cache.size() > maxCached) {
+                const auto evicted = cache.begin()->first;
+                delivered.erase(evicted);
+                cache.erase(cache.begin());
+            }
         }
     }
 
@@ -220,6 +307,7 @@ private:
     bool stopRequested = false;
     std::deque<TileKey> requests;
     std::unordered_set<TileKey, TileKeyHash> queued;
+    std::unordered_set<TileKey, TileKeyHash> delivered;
     std::unordered_map<TileKey, std::string, TileKeyHash> cache;
 };
 

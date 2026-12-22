@@ -10,6 +10,18 @@ layout(set = 0, binding = 1) uniform sampler2D propeller;
 layout(set = 0, binding = 2) uniform sampler2D glassLayer;
 layout(set = 0, binding = 3) uniform sampler2D sceneDepth;
 layout(set = 0, binding = 4) uniform sampler2D internals;
+// Set 1 is the same lighting buffer used by the workshop materials.  Only the
+// prefix through ambient is needed here; retaining the std140 field order keeps
+// skyDirection and skyColor at the exact offsets written by the CPU.
+layout(set = 1, binding = 0) uniform SkyLighting {
+    mat4 lampViewProjection;
+    vec4 lampPosition;
+    vec4 lampColor;
+    vec4 lampAxis;
+    vec4 skyDirection;
+    vec4 skyColor;
+    vec4 ambient;
+} lighting;
 layout(push_constant) uniform Blend {
     uint count;         // propeller sub-frames this frame; 0 with the propeller drawn in the static scene
     float phase;        // sub-frame k > 0 lies (k - 1 + phase) / (count - 1) of the span before now
@@ -22,6 +34,17 @@ layout(push_constant) uniform Blend {
     uint internalCount;
     float internalHalfWidth;
     uint rotorInFront;
+    float forwardX;
+    float forwardY;
+    float forwardZ;
+    float rightX;
+    float rightY;
+    float rightZ;
+    float upX;
+    float upY;
+    float upZ;
+    float tanHalfFov;
+    float aspect;
 } blend;
 layout(location = 0) out vec4 pixel;
 
@@ -73,9 +96,67 @@ vec3 expose(vec3 background, vec4 moving, uint count, float centre, float width)
     return (moving.rgb + max(total - moving.a, 0.0) * background) / max(total, moving.a);
 }
 
+float skyHash(vec3 cell) {
+    return fract(sin(dot(cell, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+}
+
+vec3 atmosphereSky(ivec2 p) {
+    vec2 resolution = vec2(textureSize(scene, 0));
+    vec2 ndc = ((vec2(p) + 0.5) / resolution) * 2.0 - 1.0;
+    vec3 forward = vec3(blend.forwardX, blend.forwardY, blend.forwardZ);
+    vec3 right = vec3(blend.rightX, blend.rightY, blend.rightZ);
+    vec3 up = vec3(blend.upX, blend.upY, blend.upZ);
+    vec3 ray = normalize(forward + right * ndc.x * blend.aspect * blend.tanHalfFov
+                         - up * ndc.y * blend.tanHalfFov);
+    vec3 sun = normalize(lighting.skyDirection.xyz);
+    float sunElevation = sun.z;
+    float daylight = smoothstep(-0.18, 0.12, sunElevation);
+    float twilight = 1.0 - smoothstep(0.035, 0.28, abs(sunElevation));
+    float horizon = 1.0 - clamp(ray.z, 0.0, 1.0);
+
+    // The zenith/horizon blend provides the large-scale atmosphere even when
+    // no terrain is in view.  The night branch remains visible instead of
+    // being washed out by the daytime scattering terms.
+    const vec3 nightZenith = vec3(0.002, 0.004, 0.018);
+    const vec3 nightHorizon = vec3(0.012, 0.018, 0.055);
+    const vec3 dayZenith = vec3(0.075, 0.23, 0.58);
+    const vec3 dayHorizon = vec3(0.58, 0.76, 0.94);
+    vec3 zenith = mix(nightZenith, dayZenith, daylight);
+    vec3 horizonColor = mix(nightHorizon, dayHorizon, daylight);
+    vec3 color = mix(zenith, horizonColor, pow(horizon, 0.62));
+
+    float mu = clamp(dot(ray, sun), -1.0, 1.0);
+    float rayleighPhase = 0.75 * (1.0 + mu * mu);
+    float rayleighAmount = 0.035 + 0.24 * daylight + 0.30 * twilight;
+    color += vec3(0.055, 0.16, 0.52) * rayleighPhase * rayleighAmount
+           * (0.25 + 0.75 * horizon);
+
+    // Forward-peaked Mie scattering produces the warm low-sun glow around
+    // sunrise and sunset while remaining restrained at noon and at midnight.
+    const float g = 0.76;
+    float miePhase = (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * max(mu, 0.0), 1.5);
+    float mieAmount = (0.018 + 0.11 * twilight + 0.045 * daylight) * miePhase;
+    vec3 sunsetTint = mix(vec3(0.92, 0.20, 0.045), vec3(1.0, 0.74, 0.42), daylight);
+    color += sunsetTint * mieAmount * smoothstep(0.0, 0.75, horizon);
+
+    float sunAlignment = max(dot(ray, sun), 0.0);
+    color += vec3(1.0, 0.83, 0.56) * pow(sunAlignment, 32.0) * (0.025 + 0.18 * twilight)
+           + vec3(1.0, 0.92, 0.72) * pow(sunAlignment, 1800.0) * daylight;
+
+    // A sparse deterministic star field is visible only above the horizon at
+    // night, giving the user an unmistakable night sky without a texture.
+    vec3 starCell = floor((ray + 1.0) * vec3(260.0, 360.0, 260.0));
+    float star = step(0.9983, skyHash(starCell)) * smoothstep(-0.02, 0.18, ray.z);
+    color += vec3(0.72, 0.82, 1.0) * star * (1.0 - daylight);
+    return max(color, vec3(0.0));
+}
+
 void main() {
     ivec2 p = ivec2(gl_FragCoord.xy);
-    vec3 background = inkAndContact(p, texelFetch(scene, p, 0).rgb);
+    float depth = texelFetch(sceneDepth, p, 0).r;
+    vec3 background = depth >= 0.9999
+        ? atmosphereSky(p)
+        : inkAndContact(p, texelFetch(scene, p, 0).rgb);
     if (blend.hasGlass != 0u) {
         vec4 glass = texelFetch(glassLayer, p, 0);
         background = glass.rgb + (1.0 - glass.a) * background;

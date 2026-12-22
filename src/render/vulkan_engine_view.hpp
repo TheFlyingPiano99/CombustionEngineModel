@@ -12,6 +12,7 @@
 #include "workshop/dialogue.hpp"
 #include "world/world_clock.hpp"
 #include "world/weather_service.hpp"
+#include "world/planet_world.hpp"
 
 namespace engine_document { struct MeasuredAssembly; template<class T> struct BasicDocument; }
 class CFD_simulation;
@@ -44,6 +45,13 @@ public:
     void setRadioReception(float supply, std::string message, bool live, workshop_radio::Dial stations);
     void teleportWorkshop(std::size_t index);
     void setWeather(world::WeatherSample reading);
+    void setElevationTile(world::TileKey tile, const std::string& png);
+    void evictTerrainTiles(const std::vector<world::TileKey>& visible);
+    void setTerrainLod(int lod);
+    double terrainCameraDistance_m() const;
+    void setPlanetOverview(bool enabled);
+    void togglePlanetOverview();
+    bool planetOverview() const;
     std::size_t workshopLocationIndex() const;
     std::size_t workshopLocationCount() const;
     world::Geodetic workshopLocation() const;

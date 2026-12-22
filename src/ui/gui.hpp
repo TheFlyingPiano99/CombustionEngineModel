@@ -126,6 +126,7 @@ struct EngineDashboardData {
         float precipitation_mm_h = 0;
         float snowfall_mm_h = 0;
         bool weatherValid = false;
+        bool planetOverview = false;
         std::size_t locationIndex = 0;
         std::size_t locationCount = 1;
     } world;
@@ -215,6 +216,7 @@ struct EngineControlInput {
     bool toggleLiveRadio = false;
     std::optional<float> radioLatitude, radioLongitude;
     int workshopLocationChange = 0;
+    bool planetViewToggle = false;
     bool toggleMute = false;
     bool toggleTipVortexSound = false;
     bool togglePropwashSound = false;

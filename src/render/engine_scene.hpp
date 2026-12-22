@@ -6,6 +6,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include <raymath.h>
@@ -70,9 +71,20 @@ public:
     const world::WorkshopLocation& getWorkshopLocation() const { return planetWorld.workshop(); }
     std::size_t getWorkshopLocationIndex() const { return planetWorld.workshopIndex(); }
     std::size_t getWorkshopLocationCount() const { return world::workshopLocations.size(); }
-    void teleportWorkshop(std::size_t index) { planetWorld.teleportTo(index); }
+    void teleportWorkshop(std::size_t index) {
+        planetWorld.teleportTo(index);
+        terrainTiles.clear();
+        terrainReference_m = 0;
+        terrainReferenceSet = false;
+    }
     void setWeather(world::WeatherSample reading) { weather = std::move(reading); }
     const world::WeatherSample& getWeather() const { return weather; }
+    void setTerrainTile(world::TerrainTile tile);
+    void evictTerrainTiles(const std::vector<world::TileKey>& visible);
+    void setTerrainLod(int lod) { terrainLod = std::clamp(lod, 0, 4); }
+    std::size_t terrainTileCount() const { return terrainTiles.size(); }
+    void setPlanetOverview(bool enabled) { planetOverview = enabled; }
+    bool getPlanetOverview() const { return planetOverview; }
     Vector3 boatPosition() const;
     // Distance in scene units to a visible launch triangle in the last frame.
     std::optional<float> pickBoat(Vector3 eye, Vector3 direction) const;
@@ -235,6 +247,8 @@ private:
     void advanceBoatExhaust(float dt);
     void buildBoatExhaust();
     void buildWeatherEffects();
+    void buildTerrain();
+    void buildPlanetGlobe();
     void resetCables(const EngineSceneState<float>& state, float propellerDiameter_m);
     void resetHangar(const EngineSceneState<float>& state, float propellerDiameter_m);
     void advanceHangar(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow);
@@ -381,4 +395,9 @@ private:
     std::size_t shadowCasterStart = 0;
     world::PlanetWorld planetWorld;
     world::WeatherSample weather;
+    std::unordered_map<world::TileKey, world::TerrainTile, world::TileKeyHash> terrainTiles;
+    float terrainReference_m = 0;
+    bool terrainReferenceSet = false;
+    int terrainLod = 0;
+    bool planetOverview = false;
 };

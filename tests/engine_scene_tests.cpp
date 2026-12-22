@@ -62,6 +62,10 @@ int main(int argc, char** argv) try {
             "Meteorological wind direction must become an ENU wind-to vector");
     require(std::abs(weather.cloudCover - .62f) < 1e-4f && weather.precipitation_mm_h > 1.19f,
             "Cloud and precipitation fields must be retained");
+    require(std::abs(world::terrariumElevation(128, 0, 0) + 0.0f) < 1e-4f,
+            "Terrarium RGB elevation decoding must preserve the zero datum");
+    const auto globalTiles = world::TileStreamPlanner{}.visibleTiles(planet.location(), 10'000'000);
+    require(globalTiles.size() == 64, "Whole-planet LOD must retain the complete zoom-3 tile set");
     const auto budapestTile = world::tileFor(planet.location(), 15);
     require(world::tileCenter(budapestTile).valid(), "A streamed tile must have a valid globe centre");
     for (std::size_t i = 0; i < world::workshopLocations.size(); ++i) {

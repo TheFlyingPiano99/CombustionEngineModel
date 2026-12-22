@@ -408,9 +408,10 @@ int main(int argc, char** argv) {
         };
         world::WeatherService weather;
         weather.start(engineView->workshopLocation(), downloadText);
-        world::TileStreamService mapTiles([downloadText](world::TileKey tile, std::string& body) {
-            return downloadText(world::openStreetMapTileUrl(tile), body);
+        world::TileStreamService elevationTiles([downloadText](world::TileKey tile, std::string& body) {
+            return downloadText(world::terrariumElevationTileUrl(tile), body);
         });
+        std::vector<world::TileKey> previousVisibleTerrain;
         engineView->restoreRadio(preferences.powered, preferences.radioVolume, preferences.tuning);
         WorkshopPower workshopPower = engineView->workshopPower();
         bool radioOn = preferences.powered;
@@ -504,6 +505,7 @@ int main(int argc, char** argv) {
             if (capture.active()) input.atmosphere.reset();
             if (input.atmosphere) air = *input.atmosphere;
 #ifdef ENGINE_VULKAN_VIEW
+            if (input.planetViewToggle) engineView->togglePlanetOverview();
             if (input.workshopLocationChange) {
                 const auto count = engineView->workshopLocationCount();
                 const auto current = std::ptrdiff_t(engineView->workshopLocationIndex());
@@ -529,7 +531,29 @@ int main(int argc, char** argv) {
                 audio.setWeatherSound({});
             }
             const world::TileStreamPlanner tilePlanner;
-            mapTiles.request(tilePlanner.visibleTiles(engineView->workshopLocation(), 3000));
+            const double terrainDistance_m = engineView->terrainCameraDistance_m();
+            const auto visibleTerrain = tilePlanner.visibleTiles(engineView->workshopLocation(), terrainDistance_m);
+            if (visibleTerrain != previousVisibleTerrain) {
+                elevationTiles.resetDelivery();
+                previousVisibleTerrain = visibleTerrain;
+            }
+            elevationTiles.request(visibleTerrain);
+            for (std::size_t loaded = 0; loaded < 2; ++loaded) {
+                bool received = false;
+                for (const auto tile : visibleTerrain) {
+                    if (const auto payload = elevationTiles.takeReady(tile)) {
+                        engineView->setElevationTile(tile, *payload);
+                        received = true;
+                        break;
+                    }
+                }
+                if (!received) break;
+            }
+            engineView->evictTerrainTiles(visibleTerrain);
+            const double localRadius = tilePlanner.settings().localRadius_m;
+            engineView->setTerrainLod(terrainDistance_m < localRadius * 0.35 ? 0
+                                      : terrainDistance_m < localRadius ? 1
+                                      : terrainDistance_m < tilePlanner.settings().regionalRadius_m ? 2 : 4);
 #endif
             if (input.profileStep) profiles.cycle(input.profileStep);
             if (input.deleteProfile) profiles.eraseSelected();
@@ -1056,6 +1080,7 @@ int main(int argc, char** argv) {
                     data.world.snowfall_mm_h = weatherNow.snowfall_mm_h;
                     data.world.weatherValid = true;
                 }
+                data.world.planetOverview = engineView->planetOverview();
             }
 #endif
             data.starterSwitch = starterSwitch;

@@ -2342,6 +2342,22 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     vertices.clear();
     propellerVertices.clear();
     movingParts.assign(1, MovingPart{});
+    if (planetOverview) {
+        buildPlanetGlobe();
+        shadowCasterStart = 0;
+        propellerVertexStart = 0;
+        hubVertexCount = 0;
+        meshVertexCount = vertices.size();
+        dustVertexStart = vertices.size();
+        glassVertexStart = vertices.size();
+        sortedGlassStart = vertices.size();
+        const auto sun = getSolarPosition();
+        lighting = {};
+        lighting.sunDirection = {float(sun.east), float(sun.north), float(sun.up)};
+        lighting.skyColor = {0.12f, 0.18f, 0.30f};
+        lighting.ambient = {0.18f, 0.22f, 0.30f};
+        return vertices;
+    }
     // The lamp first: it casts no shadow of its own light.
     buildLamp(vertices, state);
     shadowCasterStart = vertices.size();
@@ -2362,6 +2378,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     if (boat.layout) buildFishingBoat(vertices);
     boatEnd = vertices.size();
     buildHangar(vertices, state);
+    buildTerrain();
     propellerVertexStart = vertices.size();
     getMovingPartTransforms(state, partTransforms);
     for (auto vertex : propellerVertices) {
@@ -2805,6 +2822,90 @@ namespace {
 Matrix EngineScene::getPropellerTransform(const EngineSceneState<float>& state) const {
     const auto [rotation, offset] = blockPose(state);
     return MatrixMultiply(rotorPose(state), MatrixMultiply(rotation, MatrixTranslate(offset.x, offset.y, offset.z)));
+}
+
+void EngineScene::buildTerrain() {
+    if (terrainTiles.empty()) return;
+    const int stride = 1 << terrainLod;
+    const auto localPoint = [&](world::TileKey key, int x, int y, float elevation) {
+        const auto location = world::tileCoordinate(key, double(x) / 255.0, double(y) / 255.0);
+        const auto local = planetWorld.localFrame().toLocal(world::LocalFrame::toEcef(location));
+        return meters(local.east_m, local.north_m, elevation - terrainReference_m);
+    };
+    const auto terrainMaterial = [](world::TileKey key, float elevation) {
+        const auto style = world::stylizedLand(key, elevation < 0.8f);
+        if (elevation < 0.8f) {
+            return Vector4{0.08f + 0.05f * style.warmth, 0.28f + 0.15f * style.grass,
+                           0.38f + 0.18f * style.vegetation, 0};
+        }
+        return Vector4{0.20f + 0.18f * style.warmth, 0.33f + 0.27f * style.grass,
+                       0.16f + 0.20f * style.vegetation, 0};
+    };
+    for (const auto& [key, tile] : terrainTiles) {
+        if (!tile.valid()) continue;
+        const int last = tile.samplesPerSide - 1;
+        for (int y = 0; y < last; y += stride) {
+            const int y1 = std::min(y + stride, last);
+            for (int x = 0; x < last; x += stride) {
+                const int x1 = std::min(x + stride, last);
+                const float e00 = tile.at(x, y), e10 = tile.at(x1, y);
+                const float e11 = tile.at(x1, y1), e01 = tile.at(x, y1);
+                const float average = 0.25f * (e00 + e10 + e11 + e01);
+                const Vector3 a = localPoint(key, x, y, e00);
+                const Vector3 b = localPoint(key, x1, y, e10);
+                const Vector3 c = localPoint(key, x1, y1, e11);
+                const Vector3 d = localPoint(key, x, y1, e01);
+                const auto normal = Vector3Normalize(Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(d, a)));
+                const auto material = terrainMaterial(key, average);
+                vertices.insert(vertices.end(), {{a, normal, material}, {b, normal, material}, {c, normal, material},
+                                                 {a, normal, material}, {c, normal, material}, {d, normal, material}});
+            }
+        }
+    }
+}
+
+void EngineScene::buildPlanetGlobe() {
+    constexpr float radius = 50.0f;
+    constexpr int slices = 64;
+    constexpr int stacks = 32;
+    const auto elevationAt = [&](double latitude, double longitude) {
+        const auto key = world::tileFor({latitude, longitude, 0}, 3);
+        const auto found = terrainTiles.find(key);
+        if (found != terrainTiles.end() && found->second.valid()) {
+            const auto uv = world::tileUv(key, {latitude, longitude, 0});
+            return found->second.at(int(uv[0] * (found->second.samplesPerSide - 1)),
+                                    int(uv[1] * (found->second.samplesPerSide - 1)));
+        }
+        const float noise = world::stylizedNoise(key, 0);
+        return (noise - 0.48f) * 2600.0f;
+    };
+    const auto point = [&](int stack, int slice) {
+        const double latitude = -std::numbers::pi / 2 + std::numbers::pi * double(stack) / stacks;
+        const double longitude = 2 * std::numbers::pi * double(slice) / slices;
+        const float elevation = elevationAt(latitude * 180 / std::numbers::pi, longitude * 180 / std::numbers::pi);
+        const float radial = radius + std::clamp(elevation / 1800.0f, -0.5f, 2.5f);
+        const Vector3 normal{float(std::cos(latitude) * std::cos(longitude)),
+                             float(std::cos(latitude) * std::sin(longitude)), float(std::sin(latitude))};
+        return std::pair{Vector3Scale(normal, radial), elevation};
+    };
+    for (int stack = 0; stack < stacks; ++stack) {
+        for (int slice = 0; slice < slices; ++slice) {
+            const auto [a, ea] = point(stack, slice);
+            const auto [b, eb] = point(stack, slice + 1);
+            const auto [c, ec] = point(stack + 1, slice + 1);
+            const auto [d, ed] = point(stack + 1, slice);
+            const float average = 0.25f * (ea + eb + ec + ed);
+            const auto key = world::tileFor({0, double(slice) * 360 / slices - 180, 0}, 3);
+            const auto style = world::stylizedLand(key, average < 0.0f);
+            const Vector4 material = average < 0.0f
+                ? Vector4{0.04f, 0.18f + 0.12f * style.grass, 0.34f + 0.16f * style.vegetation, 0}
+                : Vector4{0.18f + 0.16f * style.warmth, 0.32f + 0.28f * style.grass,
+                          0.13f + 0.22f * style.vegetation, 0};
+            const auto normal = Vector3Normalize(Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(d, a)));
+            vertices.insert(vertices.end(), {{a, normal, material}, {b, normal, material}, {c, normal, material},
+                                             {a, normal, material}, {c, normal, material}, {d, normal, material}});
+        }
+    }
 }
 
 /*
@@ -3822,9 +3923,34 @@ EngineScene::EngineScene(const std::filesystem::path& avatarPath, std::optional<
 
 EngineScene::~EngineScene() = default;
 
+void EngineScene::setTerrainTile(world::TerrainTile tile) {
+    if (!tile.valid()) return;
+    if (!terrainReferenceSet && world::tileContains(tile.key, getGlobalLocation())) {
+        const auto uv = world::tileUv(tile.key, getGlobalLocation());
+        const float fx = float(uv[0] * (tile.samplesPerSide - 1));
+        const float fy = float(uv[1] * (tile.samplesPerSide - 1));
+        const int x = int(std::floor(fx)), y = int(std::floor(fy));
+        const float tx = fx - x, ty = fy - y;
+        const float low = tile.at(x, y) * (1 - tx) + tile.at(x + 1, y) * tx;
+        const float high = tile.at(x, y + 1) * (1 - tx) + tile.at(x + 1, y + 1) * tx;
+        terrainReference_m = low * (1 - ty) + high * ty;
+        terrainReferenceSet = true;
+    }
+    terrainTiles[tile.key] = std::move(tile);
+}
+
+void EngineScene::evictTerrainTiles(const std::vector<world::TileKey>& visible) {
+    std::erase_if(terrainTiles, [&visible](const auto& entry) {
+        return std::find(visible.begin(), visible.end(), entry.first) == visible.end();
+    });
+}
+
 void EngineScene::setGlobalLocation(world::Geodetic location) {
     if (!location.valid()) throw std::invalid_argument("Invalid workshop location");
     planetWorld.setLocation(location);
+    terrainTiles.clear();
+    terrainReference_m = 0;
+    terrainReferenceSet = false;
 }
 
 world::SolarPosition EngineScene::getSolarPosition() const {
@@ -4612,14 +4738,19 @@ void EngineScene::updateLighting(const EngineSceneState<float>& state) {
     const float light = std::clamp(float(state.hangarLampLight), 0.0f, 1.5f);
     const auto sun = getSolarPosition();
     const float daylight = std::clamp(float((sun.up + 0.12) / 0.24), 0.0f, 1.0f);
+    const float twilight = 1.0f - std::clamp(float((std::abs(sun.up) - 0.035) / 0.245), 0.0f, 1.0f);
     const auto skyScatter = world::atmosphere(getGlobalLocation(), sun, getGlobalLocation().height_m,
                                               {0.0, 0.0, 1.0});
     lighting.sunDirection = {float(sun.east), float(sun.north), float(sun.up)};
     const Vector3 baseSky = Vector3Lerp({0.025f, 0.035f, 0.075f}, {0.62f, 0.62f, 0.60f}, daylight);
+    // The scattering approximation is a daylight source for the workshop as
+    // well as for the sky. Keep only a trace of it after astronomical dusk,
+    // while preserving the warm transition around sunrise and sunset.
+    const float scatteringVisibility = 0.015f + 0.92f * daylight + 0.22f * twilight;
     const Vector3 scattering{skyScatter.rayleigh[0] + skyScatter.mie[0],
                              skyScatter.rayleigh[1] + skyScatter.mie[1],
                              skyScatter.rayleigh[2] + skyScatter.mie[2]};
-    lighting.skyColor = Vector3Add(baseSky, Vector3Scale(scattering, 0.85f));
+    lighting.skyColor = Vector3Add(baseSky, Vector3Scale(scattering, 0.85f * scatteringVisibility));
     lighting.ambient = Vector3Lerp({0.035f, 0.045f, 0.075f}, {0.30f, 0.32f, 0.36f}, daylight);
     lighting.ambient = Vector3Multiply(lighting.ambient,
                                        {float(skyScatter.transmittance[0]), float(skyScatter.transmittance[1]),
