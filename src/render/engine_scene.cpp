@@ -2198,6 +2198,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     if (newHangar) {
         resetHangar(state, propellerDiameter_m);
     }
+    setTerrainBase(hall.floor_m - 0.03f);
     if (newHangar || !sampled || state.layout != previous.layout || state.time_s < previous.time_s) {
         resetCables(state, propellerDiameter_m);
         resetFuelSupply(state);
@@ -2379,6 +2380,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     boatEnd = vertices.size();
     buildHangar(vertices, state);
     buildTerrain();
+    vertices.insert(vertices.end(), terrainMesh.begin(), terrainMesh.end());
     propellerVertexStart = vertices.size();
     getMovingPartTransforms(state, partTransforms);
     for (auto vertex : propellerVertices) {
@@ -2825,12 +2827,19 @@ Matrix EngineScene::getPropellerTransform(const EngineSceneState<float>& state) 
 }
 
 void EngineScene::buildTerrain() {
-    if (terrainTiles.empty()) return;
-    const int stride = 1 << terrainLod;
-    const auto localPoint = [&](world::TileKey key, int x, int y, float elevation) {
-        const auto location = world::tileCoordinate(key, double(x) / 255.0, double(y) / 255.0);
+    if (!terrainMeshDirty) return;
+    terrainMesh.clear();
+    terrainMeshDirty = false;
+    if (terrainTiles.empty() || !terrainReferenceSet) return;
+    const auto localPoint = [&](world::TileKey key, int x, int y, int last, float elevation) {
+        const auto location = world::tileCoordinate(key, double(x) / std::max(last, 1),
+                                                    double(y) / std::max(last, 1));
         const auto local = planetWorld.localFrame().toLocal(world::LocalFrame::toEcef(location));
-        return meters(local.east_m, local.north_m, elevation - terrainReference_m);
+        const float distance = std::hypot(local.east_m, local.north_m);
+        const float flatten = std::clamp((distance - 120.0f) / 300.0f, 0.0f, 1.0f);
+        const float levelledElevation = terrainBase_m
+            + (elevation - terrainReference_m - terrainBase_m) * flatten;
+        return meters(local.east_m, local.north_m, levelledElevation);
     };
     const auto terrainMaterial = [](world::TileKey key, float elevation) {
         const auto style = world::stylizedLand(key, elevation < 0.8f);
@@ -2844,6 +2853,11 @@ void EngineScene::buildTerrain() {
     for (const auto& [key, tile] : terrainTiles) {
         if (!tile.valid()) continue;
         const int last = tile.samplesPerSide - 1;
+        const auto tileCenter = world::tileCenter(key);
+        const auto tileLocal = planetWorld.localFrame().toLocal(world::LocalFrame::toEcef(tileCenter));
+        const float tileDistance = std::hypot(tileLocal.east_m, tileLocal.north_m);
+        const int distanceLod = tileDistance < 900.0f ? 0 : tileDistance < 2200.0f ? 2 : 3;
+        const int stride = 1 << std::clamp(std::max(terrainLod, distanceLod), 0, 4);
         for (int y = 0; y < last; y += stride) {
             const int y1 = std::min(y + stride, last);
             for (int x = 0; x < last; x += stride) {
@@ -2851,14 +2865,14 @@ void EngineScene::buildTerrain() {
                 const float e00 = tile.at(x, y), e10 = tile.at(x1, y);
                 const float e11 = tile.at(x1, y1), e01 = tile.at(x, y1);
                 const float average = 0.25f * (e00 + e10 + e11 + e01);
-                const Vector3 a = localPoint(key, x, y, e00);
-                const Vector3 b = localPoint(key, x1, y, e10);
-                const Vector3 c = localPoint(key, x1, y1, e11);
-                const Vector3 d = localPoint(key, x, y1, e01);
+                const Vector3 a = localPoint(key, x, y, last, e00);
+                const Vector3 b = localPoint(key, x1, y, last, e10);
+                const Vector3 c = localPoint(key, x1, y1, last, e11);
+                const Vector3 d = localPoint(key, x, y1, last, e01);
                 const auto normal = Vector3Normalize(Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(d, a)));
                 const auto material = terrainMaterial(key, average);
-                vertices.insert(vertices.end(), {{a, normal, material}, {b, normal, material}, {c, normal, material},
-                                                 {a, normal, material}, {c, normal, material}, {d, normal, material}});
+                terrainMesh.insert(terrainMesh.end(), {{a, normal, material}, {b, normal, material}, {c, normal, material},
+                                                       {a, normal, material}, {c, normal, material}, {d, normal, material}});
             }
         }
     }
@@ -3933,24 +3947,58 @@ void EngineScene::setTerrainTile(world::TerrainTile tile) {
         const float tx = fx - x, ty = fy - y;
         const float low = tile.at(x, y) * (1 - tx) + tile.at(x + 1, y) * tx;
         const float high = tile.at(x, y + 1) * (1 - tx) + tile.at(x + 1, y + 1) * tx;
-        terrainReference_m = low * (1 - ty) + high * ty;
+        terrainSourceReference_m = low * (1 - ty) + high * ty;
+        terrainReference_m = terrainSourceReference_m - terrainBase_m;
         terrainReferenceSet = true;
     }
     terrainTiles[tile.key] = std::move(tile);
+    terrainMeshDirty = true;
 }
 
 void EngineScene::evictTerrainTiles(const std::vector<world::TileKey>& visible) {
+    const auto oldSize = terrainTiles.size();
+    const bool removedReference = terrainReferenceSet && std::ranges::any_of(
+        terrainTiles, [&visible, this](const auto& entry) {
+            return std::find(visible.begin(), visible.end(), entry.first) == visible.end()
+                && world::tileContains(entry.first, getGlobalLocation());
+        });
     std::erase_if(terrainTiles, [&visible](const auto& entry) {
         return std::find(visible.begin(), visible.end(), entry.first) == visible.end();
     });
+    if (removedReference) {
+        terrainReference_m = 0;
+        terrainSourceReference_m = 0;
+        terrainReferenceSet = false;
+    }
+    if (terrainTiles.size() != oldSize || removedReference) terrainMeshDirty = true;
+}
+
+void EngineScene::setTerrainLod(int lod) {
+    const int next = std::clamp(lod, 0, 4);
+    if (next != terrainLod) {
+        terrainLod = next;
+        terrainMeshDirty = true;
+    }
+}
+
+void EngineScene::setTerrainBase(float base_m) {
+    if (std::abs(base_m - terrainBase_m) < 1e-5f) return;
+    terrainBase_m = base_m;
+    if (terrainReferenceSet) {
+        terrainReference_m = terrainSourceReference_m - terrainBase_m;
+        terrainMeshDirty = true;
+    }
 }
 
 void EngineScene::setGlobalLocation(world::Geodetic location) {
     if (!location.valid()) throw std::invalid_argument("Invalid workshop location");
     planetWorld.setLocation(location);
     terrainTiles.clear();
+    terrainMesh.clear();
     terrainReference_m = 0;
+    terrainSourceReference_m = 0;
     terrainReferenceSet = false;
+    terrainMeshDirty = true;
 }
 
 world::SolarPosition EngineScene::getSolarPosition() const {

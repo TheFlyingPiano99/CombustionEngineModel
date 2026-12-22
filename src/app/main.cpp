@@ -410,7 +410,13 @@ int main(int argc, char** argv) {
         weather.start(engineView->workshopLocation(), downloadText);
         world::TileStreamService elevationTiles([downloadText](world::TileKey tile, std::string& body) {
             return downloadText(world::terrariumElevationTileUrl(tile), body);
-        });
+        }, 32, 4);
+        const world::TileStreamPlanner tilePlanner;
+        // Start the current hangar's 3x3 terrain bubble immediately. Other
+        // teleport destinations are not requested until the user selects one.
+        const auto initialTerrain = tilePlanner.visibleTiles(engineView->workshopLocation(), 0.0);
+        elevationTiles.retain(initialTerrain);
+        elevationTiles.request(initialTerrain);
         std::vector<world::TileKey> previousVisibleTerrain;
         engineView->restoreRadio(preferences.powered, preferences.radioVolume, preferences.tuning);
         WorkshopPower workshopPower = engineView->workshopPower();
@@ -515,6 +521,7 @@ int main(int argc, char** argv) {
                 const auto location = engineView->workshopLocation();
                 radioLocation = {location.latitude_deg, location.longitude_deg};
                 weather.setLocation(location);
+                previousVisibleTerrain.clear();
             }
 #endif
 #ifdef ENGINE_VULKAN_VIEW
@@ -530,11 +537,11 @@ int main(int argc, char** argv) {
             } else {
                 audio.setWeatherSound({});
             }
-            const world::TileStreamPlanner tilePlanner;
             const double terrainDistance_m = engineView->terrainCameraDistance_m();
             const auto visibleTerrain = tilePlanner.visibleTiles(engineView->workshopLocation(), terrainDistance_m);
             if (visibleTerrain != previousVisibleTerrain) {
                 elevationTiles.resetDelivery();
+                elevationTiles.retain(visibleTerrain);
                 previousVisibleTerrain = visibleTerrain;
             }
             elevationTiles.request(visibleTerrain);

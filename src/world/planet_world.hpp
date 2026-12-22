@@ -34,7 +34,7 @@ struct WorkshopLocation {
 };
 
 inline constexpr std::array<WorkshopLocation, 7> workshopLocations{{
-    {"budapest-danube", "Budapest / Danube shipyard", {47.4979, 19.0402, 0}},
+    {"budapest-danube", "Budapest / Csepel Freeport", {47.4318, 19.0686, 0}},
     {"amsterdam-westerdok", "Amsterdam / Westerdok", {52.3841, 4.8897, 0}},
     {"hamburg-hafen", "Hamburg / Hafen", {53.5465, 9.9665, 0}},
     {"london-royal-docks", "London / Royal Docks", {51.5087, 0.0220, 0}},
@@ -158,11 +158,13 @@ inline float terrariumElevation(unsigned red, unsigned green, unsigned blue) {
 }
 
 struct StreamPolicy {
-    double localRadius_m = 5000;
-    double regionalRadius_m = 120000;
+    // Keep detailed terrain inside a small working bubble. The local planner
+    // returns at most a 3x3 neighbourhood; leaving it drops to one coarse tile.
+    double localRadius_m = 3500;
+    double regionalRadius_m = 25000;
     int localZoom = 15;
-    int regionalZoom = 8;
-    std::size_t maxVisibleTiles = 96;
+    int regionalZoom = 10;
+    std::size_t maxVisibleTiles = 16;
 };
 
 inline int terrainZoomForDistance(double cameraDistance_m, const StreamPolicy& policy = {}) {
@@ -181,26 +183,22 @@ public:
                          cameraDistance_m <= policy.regionalRadius_m ? policy.regionalZoom : 3;
         const auto middle = tileFor(center, zoom);
         const int side = tileSide(zoom);
-        if (cameraDistance_m > policy.regionalRadius_m) {
-            std::vector<TileKey> globe;
-            globe.reserve(std::min(policy.maxVisibleTiles, std::size_t(side * side)));
-            for (int y = 0; y < side && globe.size() < policy.maxVisibleTiles; ++y) {
-                for (int x = 0; x < side && globe.size() < policy.maxVisibleTiles; ++x) {
-                    globe.push_back({zoom, x, y});
-                }
-            }
-            return globe;
-        }
-        const int radius = cameraDistance_m <= policy.localRadius_m ? 2 :
-                           cameraDistance_m <= policy.regionalRadius_m ? 1 : 0;
+        const int radius = cameraDistance_m <= policy.localRadius_m ? 1 : 0;
         std::vector<TileKey> result;
         result.reserve(std::min(policy.maxVisibleTiles, std::size_t((2 * radius + 1) * (2 * radius + 1))));
-        for (int dy = -radius; dy <= radius; ++dy) {
-            for (int dx = -radius; dx <= radius; ++dx) {
-                const int wrapped = ((middle.x + dx) % side + side) % side;
-                result.push_back({zoom, wrapped, std::clamp(middle.y + dy, 0, side - 1)});
-                if (result.size() == policy.maxVisibleTiles) return result;
-            }
+        std::vector<std::pair<int, int>> offsets;
+        for (int dy = -radius; dy <= radius; ++dy)
+            for (int dx = -radius; dx <= radius; ++dx)
+                offsets.emplace_back(dx, dy);
+        std::ranges::sort(offsets, [](auto a, auto b) {
+            const int da = std::abs(a.first) + std::abs(a.second);
+            const int db = std::abs(b.first) + std::abs(b.second);
+            return da == db ? std::pair{a.second, a.first} < std::pair{b.second, b.first} : da < db;
+        });
+        for (const auto [dx, dy] : offsets) {
+            const int wrapped = ((middle.x + dx) % side + side) % side;
+            result.push_back({zoom, wrapped, std::clamp(middle.y + dy, 0, side - 1)});
+            if (result.size() == policy.maxVisibleTiles) return result;
         }
         return result;
     }
@@ -218,8 +216,12 @@ class TileStreamService {
 public:
     using Fetcher = std::function<bool(TileKey, std::string&)>;
 
-    explicit TileStreamService(Fetcher fetcher = {}, std::size_t maxCached = 128)
-        : fetcher(std::move(fetcher)), maxCached(std::max<std::size_t>(1, maxCached)), worker([this] { run(); }) {}
+    explicit TileStreamService(Fetcher fetcher = {}, std::size_t maxCached = 32, std::size_t workerCount = 4)
+        : fetcher(std::move(fetcher)), maxCached(std::max<std::size_t>(1, maxCached)) {
+        workerCount = std::clamp<std::size_t>(workerCount, 1, 8);
+        workers.reserve(workerCount);
+        for (std::size_t i = 0; i < workerCount; ++i) workers.emplace_back([this] { run(); });
+    }
     ~TileStreamService() { stop(); }
     TileStreamService(const TileStreamService&) = delete;
     TileStreamService& operator=(const TileStreamService&) = delete;
@@ -228,7 +230,8 @@ public:
         {
             const std::scoped_lock lock(mutex);
             for (const auto tile : tiles) {
-                if (cache.contains(tile) || queued.contains(tile)) continue;
+                wanted.insert(tile);
+                if (cache.contains(tile) || queued.contains(tile) || inFlight.contains(tile)) continue;
                 queued.insert(tile);
                 requests.push_back(tile);
             }
@@ -255,6 +258,22 @@ public:
         delivered.clear();
     }
 
+    // Drop payloads and queued work outside the active bubble. An in-flight
+    // request cannot be interrupted safely, but its result is discarded unless
+    // it is still wanted when the worker finishes.
+    void retain(const std::vector<TileKey>& tiles) {
+        const std::unordered_set<TileKey, TileKeyHash> next(tiles.begin(), tiles.end());
+        {
+            const std::scoped_lock lock(mutex);
+            wanted = next;
+            std::erase_if(cache, [&next](const auto& entry) { return !next.contains(entry.first); });
+            std::erase_if(delivered, [&next](const TileKey& tile) { return !next.contains(tile); });
+            std::erase_if(queued, [&next](const TileKey& tile) { return !next.contains(tile); });
+            std::erase_if(requests, [&next](const TileKey& tile) { return !next.contains(tile); });
+        }
+        changed.notify_all();
+    }
+
     std::size_t size() const {
         const std::scoped_lock lock(mutex);
         return cache.size();
@@ -267,7 +286,7 @@ private:
             stopRequested = true;
         }
         changed.notify_all();
-        if (worker.joinable()) worker.join();
+        for (auto& worker : workers) if (worker.joinable()) worker.join();
     }
 
     void run() {
@@ -280,6 +299,7 @@ private:
                 tile = requests.front();
                 requests.pop_front();
                 queued.erase(tile);
+                inFlight.insert(tile);
             }
             std::string payload;
             bool received = false;
@@ -288,25 +308,29 @@ private:
             } catch (...) {
                 received = false;
             }
-            if (!received) continue;
             const std::scoped_lock lock(mutex);
-            cache[tile] = std::move(payload);
-            while (cache.size() > maxCached) {
-                const auto evicted = cache.begin()->first;
-                delivered.erase(evicted);
-                cache.erase(cache.begin());
+            inFlight.erase(tile);
+            if (received && wanted.contains(tile)) {
+                cache[tile] = std::move(payload);
+                while (cache.size() > maxCached) {
+                    const auto evicted = cache.begin()->first;
+                    delivered.erase(evicted);
+                    cache.erase(cache.begin());
+                }
             }
         }
     }
 
     mutable std::mutex mutex;
     std::condition_variable changed;
-    std::thread worker;
+    std::vector<std::thread> workers;
     Fetcher fetcher;
     std::size_t maxCached;
     bool stopRequested = false;
     std::deque<TileKey> requests;
     std::unordered_set<TileKey, TileKeyHash> queued;
+    std::unordered_set<TileKey, TileKeyHash> inFlight;
+    std::unordered_set<TileKey, TileKeyHash> wanted;
     std::unordered_set<TileKey, TileKeyHash> delivered;
     std::unordered_map<TileKey, std::string, TileKeyHash> cache;
 };

@@ -47,8 +47,8 @@ namespace {
 int main(int argc, char** argv) try {
     require(argc == 2, "Expected engine directory");
     world::PlanetWorld planet;
-    require(std::abs(planet.location().latitude_deg - 47.4979) < 1e-9,
-            "The default workshop must be in Budapest");
+    require(std::abs(planet.location().latitude_deg - 47.4318) < 1e-9,
+            "The default workshop must be at the Budapest Danube shipyard");
     const auto weather = world::parseOpenMeteo(
         R"({"current":{"temperature_2m":18.5,"relative_humidity_2m":71,"surface_pressure":1012.4,
            "wind_speed_10m":5,"wind_direction_10m":90,"cloud_cover":62,"precipitation":1.2,
@@ -64,8 +64,12 @@ int main(int argc, char** argv) try {
             "Cloud and precipitation fields must be retained");
     require(std::abs(world::terrariumElevation(128, 0, 0) + 0.0f) < 1e-4f,
             "Terrarium RGB elevation decoding must preserve the zero datum");
+    const auto localTiles = world::TileStreamPlanner{}.visibleTiles(planet.location(), 0);
+    require(localTiles.size() == 9 && localTiles.front() == world::tileFor(planet.location(), 15),
+            "Local terrain must preload only the centred 3x3 bubble");
     const auto globalTiles = world::TileStreamPlanner{}.visibleTiles(planet.location(), 10'000'000);
-    require(globalTiles.size() == 64, "Whole-planet LOD must retain the complete zoom-3 tile set");
+    require(globalTiles.size() == 1 && globalTiles.front().zoom == 3,
+            "Planet view must retain only one coarse tile instead of downloading the whole globe");
     const auto budapestTile = world::tileFor(planet.location(), 15);
     require(world::tileCenter(budapestTile).valid(), "A streamed tile must have a valid globe centre");
     for (std::size_t i = 0; i < world::workshopLocations.size(); ++i) {

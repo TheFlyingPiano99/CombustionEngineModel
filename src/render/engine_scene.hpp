@@ -74,14 +74,18 @@ public:
     void teleportWorkshop(std::size_t index) {
         planetWorld.teleportTo(index);
         terrainTiles.clear();
+        terrainMesh.clear();
         terrainReference_m = 0;
+        terrainSourceReference_m = 0;
         terrainReferenceSet = false;
+        terrainMeshDirty = true;
     }
     void setWeather(world::WeatherSample reading) { weather = std::move(reading); }
     const world::WeatherSample& getWeather() const { return weather; }
     void setTerrainTile(world::TerrainTile tile);
     void evictTerrainTiles(const std::vector<world::TileKey>& visible);
-    void setTerrainLod(int lod) { terrainLod = std::clamp(lod, 0, 4); }
+    void setTerrainLod(int lod);
+    void setTerrainBase(float base_m);
     std::size_t terrainTileCount() const { return terrainTiles.size(); }
     void setPlanetOverview(bool enabled) { planetOverview = enabled; }
     bool getPlanetOverview() const { return planetOverview; }
@@ -396,8 +400,12 @@ private:
     world::PlanetWorld planetWorld;
     world::WeatherSample weather;
     std::unordered_map<world::TileKey, world::TerrainTile, world::TileKeyHash> terrainTiles;
+    std::vector<EngineSceneVertex> terrainMesh;
     float terrainReference_m = 0;
+    float terrainSourceReference_m = 0;
+    float terrainBase_m = 0;
     bool terrainReferenceSet = false;
+    bool terrainMeshDirty = true;
     int terrainLod = 0;
     bool planetOverview = false;
 };
