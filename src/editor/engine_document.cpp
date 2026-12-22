@@ -9,7 +9,7 @@ namespace {
     template<class T>
     void validate(const BasicDocument<T>& d) {
         const auto count = d.layout.cylinders.size();
-        require(!d.name.empty() && count > 0 && count <= 32 && d.ignition.magnetos <= 4
+        require(!d.name.empty() && (count > 0 || d.layout.incomplete) && count <= 32 && d.ignition.magnetos <= 4
                 && d.ignition.cycle_rad > 0 && d.volumes.size() <= 256 && d.passages.size() <= 512,
                 "Invalid engine assembly");
         require(d.propeller.bladeCount >= 2 && d.propeller.bladeCount <= 8 && d.propeller.stationCount <= 256
@@ -27,6 +27,11 @@ namespace {
         require(d.intake < d.volumes.size() && d.throttle < d.passages.size()
             && std::ranges::max(d.exhaustPipes) < d.volumes.size()
             && std::ranges::max(d.tailpipes) < d.passages.size(), "Invalid instrument connection");
+        for (const auto& valve : d.layout.valves)
+            require(valve.cylinder < count && valve.source < d.cams.size() &&
+                    valve.camToCrankRatio > 0 && valve.duration_rad > 0, "Invalid valve");
+        if (d.layout.governor && d.layout.governor->shaft)
+            require(*d.layout.governor->shaft < d.layout.shafts.size(), "Invalid governor drive");
         for (const auto& gear : d.layout.gears)
             require(gear.teeth > 0 && gear.teeth <= 512 && gear.radius_m > 0, "Invalid timing gear");
         if (const auto& g = d.layout.reductionGear)
@@ -117,7 +122,7 @@ CombustionEngine<T> BasicDocument<T>::assemble(const engine_editor::Design<T>& d
         const T phase = std::fmod(angle, period);
         return phase < 0 ? phase + period : phase;
     };
-    for (unsigned side = 0; side < ignition.magnetos; ++side) {
+    for (unsigned side = 0; !firing.empty() && side < ignition.magnetos; ++side) {
         auto& m = engine.addMagneto(wrap(firing.front(), ignition.cycle_rad), ignition.duration_rad,
             ignition.voltage_V, ignition.corner_rad_s, ignition.drag_Nm, firing.size(), ignition.cycle_rad);
         for (std::size_t i = 0; i < firing.size(); ++i)
@@ -138,9 +143,14 @@ CombustionEngine<T> BasicDocument<T>::assemble(const engine_editor::Design<T>& d
     }
     engine.setClutchEngaged(true);
     if (oil) engine.addLubricationSystem(*oil);
-    if (coolant) engine.addCoolantSystem(*coolant, jackets);
+    if (coolant && !jackets.empty()) engine.addCoolantSystem(*coolant, jackets);
     if (electrical) engine.addElectricalSystem(*electrical);
-    engine.setLayout(layout);
+    if (layout.incomplete) {
+        auto draft = layout;
+        // A bore/stroke edit to a saved draft still changes its remaining pistons.
+        draft.cylinders = engine.getEngineLayout()->cylinders;
+        engine.setLayout(std::move(draft));
+    } else engine.setLayout(layout);
     return engine;
 }
 

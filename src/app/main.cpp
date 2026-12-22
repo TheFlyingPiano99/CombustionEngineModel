@@ -22,6 +22,7 @@
 #include "ui/gui.hpp"
 #include "app/propeller_controls.hpp"
 #include "app/performance_run.hpp"
+#include "app/edit_history.hpp"
 #include "app/audio_preferences.hpp"
 #include "audio/master_volume.hpp"
 #include "workshop/test_stand.hpp"
@@ -369,6 +370,7 @@ int main(int argc, char** argv) {
         audioRate.setCeiling(preferences.ceiling);
         double samplePeriod_s = 1 / audioSampleRates_Hz[audioRate.getLevel()];
         engine_editor::Panel editor(profile.design);
+        engine_editor::EditHistory history;
         auto engine = createEngine(profile, editor, samplePeriod_s);
         auto airflow = createAirflow(profile, engine);
         Atmosphere air;
@@ -418,9 +420,9 @@ int main(int argc, char** argv) {
 
         // The engine is fully assembled: from here on it runs in real time on its own work thread.
         airflow->start();
-        startEngine(engine, samplePeriod_s);
+        bool paused = engine.getEngineLayout()->incomplete;
+        if (!paused) startEngine(engine, samplePeriod_s);
         audio.start(engine, samplePeriod_s, profile.exhaustPipes, profile.hubX_m);
-        bool paused = false;
         bool failed = false;
 #ifdef ENGINE_VULKAN_VIEW
         bool resumeAfterMenu = false;
@@ -503,8 +505,34 @@ int main(int argc, char** argv) {
                     status = std::string("Save failed: ") + error.what();
                 }
             }
-            // The editor dialog's arrows: a layout change goes into the running engine, a design change rebuilds it.
+            using Checkpoint = engine_editor::Checkpoint;
+            using Kind = Checkpoint::Kind;
+            const auto* target = history.target(input.historyStep);
+            const auto snapshot = [&](Kind kind) {
+                return Checkpoint{kind, editor, propeller_controls::Setup(profile), engine.getEngineLayout(),
+                                  gui.drawing(), paused};
+            };
+            std::optional<Checkpoint> before;
+            bool changed = false;
             bool rebuild = false;
+            const bool restoreLayout = target && target->kind == Kind::layout;
+            if (target) {
+                before = snapshot(target->kind);
+                if (target->kind == Kind::drawing) {
+                    gui.restoreDrawing(profile.name, target->drawing);
+                    changed = true;
+                } else if (target->kind == Kind::propeller) {
+                    input.applyPropeller = target->propeller.propeller;
+                    input.appliedRatio = target->propeller.ratio;
+                    input.appliedGovernorMaximum_rpm = target->propeller.maximumRPM;
+                } else if (target->kind == Kind::design) rebuild = true;
+            } else if (input.drawingBefore) {
+                before = snapshot(Kind::drawing);
+                before->drawing = std::move(*input.drawingBefore);
+                changed = true;
+            } else if (input.applyPropeller) before = snapshot(Kind::propeller);
+            else if (input.editorStep || input.toolboxEdit || input.deleteSelection) before = snapshot(Kind::layout);
+            // The editor dialog's arrows: a layout change goes into the running engine, a design change rebuilds it.
             std::optional<engine_editor::LayoutEdit> layoutEdit;
             if (input.editorStep) {
                 const auto [row, step] = *input.editorStep;
@@ -513,9 +541,11 @@ int main(int argc, char** argv) {
                     if (const auto* adjustment = std::get_if<engine_editor::Adjustment>(&action)) {
                         layoutEdit = editor.edit(*adjustment, step);
                     } else if (const auto* parameter = std::get_if<engine_editor::DesignParameter>(&action)) {
+                        before->kind = Kind::design;
                         editor.stepDesign(*parameter, step);
                         rebuild = true;
                     } else if (std::holds_alternative<engine_editor::Panel::ResetDesign>(action)) {
+                        before->kind = Kind::design;
                         editor.resetDesign();
                         referencePropeller.restore(profile);
                         gui.restoreDrawing(profile.name, profile.drawing);
@@ -542,6 +572,15 @@ int main(int argc, char** argv) {
                 profile.ratio = input.appliedRatio;
                 profile.propeller = next;
                 audio.setBladeCount(next.bladeCount);
+                if (target) {
+                    target->propeller.restore(profile);
+                    if (next.variablePitch) {
+                        engine.setPropellerGovernorEngineRPM(profile.governorRPM);
+                        engine.setPropellerPitchMode(profile.pitchMode);
+                        engine.setPropellerCommandedPitchOffset_rad(profile.commandedOffset_rad);
+                    }
+                }
+                changed = true;
                 status = "Propeller configuration applied";
             } catch (const std::exception& error) {
                 status = error.what();
@@ -556,7 +595,8 @@ int main(int argc, char** argv) {
                     const auto nextIndex = std::size_t((std::ptrdiff_t(engineIndex) + input.engineChange + count) % count);
                     const bool replace = file || input.engineChange;
                     auto candidate = file ? engine_document::load(*file) : input.engineChange ? stockEngine(nextIndex) : profile;
-                    auto nextEditor = replace ? engine_editor::Panel(candidate.design) : editor;
+                    auto nextEditor = replace ? engine_editor::Panel(candidate.design) : target ? target->panel : editor;
+                    if (target) target->propeller.restore(candidate);
                     auto message = replace ? candidate.name + " on the test stand"
                         : std::string(input.reset ? "Engine reset" : "Engine rebuilt to the new design");
                     auto nextEngine = createEngine(candidate, nextEditor, samplePeriod_s, &message);
@@ -574,6 +614,8 @@ int main(int argc, char** argv) {
                     airflow->start();
                     status = std::move(message);
                     if (replace) {
+                        history.clear();
+                        before.reset();
                         referencePropeller = propeller_controls::Setup(profile);
                         gui.restoreDrawing(profile.name, profile.drawing);
                         gui.clearHistory();
@@ -583,10 +625,13 @@ int main(int argc, char** argv) {
                     engine.setWorkshopRadio(radioOn);
                     engine.setWorkshopPower(workshopPower);
 #endif
-                    startEngine(engine, samplePeriod_s);
+                    if (target) gui.restoreDrawing(profile.name, target->drawing);
+                    paused = engine.getEngineLayout()->incomplete || (target && target->paused);
+                    if (!paused) startEngine(engine, samplePeriod_s);
                     audio.start(engine, samplePeriod_s, profile.exhaustPipes, profile.hubX_m);
                     audioRate.settle();
-                    paused = failed = overspeed = false;
+                    changed = rebuild && !replace;
+                    failed = overspeed = false;
                     starterSwitch = 0;
                     overspeedRPM = 0;
                     overspeedSampleTime_s = 0;
@@ -595,6 +640,11 @@ int main(int argc, char** argv) {
                     data.manifoldPressure_kPa = data.exhaustTemperature_K = std::numeric_limits<float>::quiet_NaN();
                 }
             } catch (const std::exception& error) {
+                if (before && before->kind == Kind::design) {
+                    editor = before->panel;
+                    before->propeller.restore(profile);
+                    gui.restoreDrawing(profile.name, before->drawing);
+                }
                 status = std::string("Engine not changed: ") + error.what();
             }
             std::optional<engine_editor::DeleteEdit> deletion;
@@ -606,7 +656,7 @@ int main(int argc, char** argv) {
                 if (!deletion) status = "Select a component to delete";
             }
 #endif
-            if (layoutEdit || input.toolboxEdit || deletion) {
+            if (layoutEdit || input.toolboxEdit || deletion || restoreLayout) {
                 // Apply the new layout to both the engine and the test stand's airflow.
                 audio.stop();
                 const bool running = !paused && !failed;
@@ -617,12 +667,18 @@ int main(int argc, char** argv) {
                     }
                 }
                 try {
-                    auto layout = *engine.getEngineLayout();
+                    auto layout = restoreLayout ? *target->layout : *engine.getEngineLayout();
                     if (layoutEdit) engine_editor::apply(layout, *layoutEdit);
                     if (input.toolboxEdit) engine_editor::apply(layout, *input.toolboxEdit);
                     const auto removed = deletion ? engine_editor::apply(layout, *deletion)
                                                   : std::vector<engine_editor::PartRef>{};
                     const auto vessels = engine.setLayout(std::move(layout));
+                    if (restoreLayout) {
+                        editor = target->panel;
+                        gui.restoreDrawing(profile.name, target->drawing);
+                        paused = target->paused;
+                    }
+                    if (engine.getEngineLayout()->incomplete) paused = true;
                     if (layoutEdit) editor.record(*layoutEdit);
                     if (input.toolboxEdit) editor.record(*input.toolboxEdit);
                     if (deletion) {
@@ -633,20 +689,28 @@ int main(int argc, char** argv) {
                     airflow = createAirflow(profile, engine);
                     airflow->setAtmosphere(air);
                     airflow->start();
-                    status = deletion ? "Component deleted from the simulation"
+                    changed = true;
+                    status = deletion ? "Component deleted"
                         : input.toolboxEdit ? "Toolbox component or connection added"
                         : std::format("Layout changed ({} change(s) to the design)", editor.editCount());
                 } catch (const std::exception& error) {
                     status = error.what();
                 }
-                if (running && !failed) {
+                if (!paused && !failed) {
                     startEngine(engine, samplePeriod_s);
                 }
                 audio.start(engine, samplePeriod_s, profile.exhaustPipes, profile.hubX_m);
                 audioRate.settle();
             }
+            if (before && changed) {
+                history.commit(std::move(*before), input.historyStep);
+                if (input.historyStep) status = input.historyStep < 0 ? "Edit undone" : "Edit redone";
+            }
+            data.canUndo = history.target(-1) != nullptr;
+            data.canRedo = history.target(1) != nullptr;
+            data.incomplete = engine.getEngineLayout()->incomplete;
 #ifdef ENGINE_VULKAN_VIEW
-            if (layoutEdit || input.toolboxEdit || deletion || rebuild || input.reset || input.engineChange != 0) {
+            if (restoreLayout || layoutEdit || input.toolboxEdit || deletion || rebuild || input.reset || input.engineChange != 0) {
                 engineView->restoreSelection(editor.relocate(*engine.getEngineLayout()));
             }
             if (input.avatarChange != 0) {
@@ -671,7 +735,7 @@ int main(int argc, char** argv) {
                 }
             }
 #endif
-            if (input.togglePause && !failed) {
+            if (input.togglePause && !failed && !data.incomplete) {
                 if (paused) {
                     startEngine(engine, samplePeriod_s);
                     audioRate.settle();

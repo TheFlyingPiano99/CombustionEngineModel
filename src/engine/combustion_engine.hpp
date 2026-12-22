@@ -218,6 +218,21 @@ public:
                                    transferredMass_kg.at(outlets[bank]), pipe.getTotalFuelBurned_kg()};
         }
         state.layout = layoutUnlocked();
+        if (state.layout->incomplete) {
+            // Never project the old assembly's flows onto renumbered components.
+            state.propellerSpeed_rad_s = state.crankshaftSpeed_rad_s = 0;
+            if (includeGasLinks) state.gasLinks = gasTopologyUnlocked();
+            if (!state.layout->governor) state.governor.reset();
+            state.liquidSpans.resize(state.layout->pipes.size());
+            state.pipeGas.resize(state.layout->pipes.size());
+            state.cylinderGas.resize(state.layout->cylinders.size());
+            for (const auto& c : state.layout->cylinders)
+                state.pistonDrop.push_back((c.pistonPinDistance_m(-c.crankOffset_rad) -
+                    c.pistonPinDistance_m(state.crankCycleAngle_rad)) / c.stroke_m);
+            for (const auto& valve : state.layout->valves)
+                state.valveLift_m.push_back(valve.lift_m(state.crankCycleAngle_rad));
+            return state;
+        }
         if (includeGasLinks) {
             state.gasLinks = gasTopologyUnlocked();
             for (std::size_t i = 0; i < state.gasLinks.size(); ++i) {
@@ -344,8 +359,28 @@ public:
                 throw std::invalid_argument("A pipe route needs at least two points");
             }
         }
+        if (layout.incomplete) {
+            // Keep the dismantled layout verbatim. It no longer has a one-to-one
+            // mapping to the live piston links, cams or hydraulic solver indices.
+            std::vector<std::size_t> identity(layout.vessels.size());
+            for (std::size_t i = 0; i < identity.size(); ++i) identity[i] = i;
+            std::vector<std::size_t> sources;
+            for (const auto& valve : layout.valves) {
+                if (valve.source >= valveConnections.size() || valve.cylinder >= layout.cylinders.size())
+                    throw std::invalid_argument("Invalid draft valve connection");
+                sources.push_back(valve.source);
+            }
+            if (electrics) electrics->setLayout(layout.electricDevices, layout.wires);
+            layoutValveSources = std::move(sources);
+            gasLinkTopology.clear();
+            layoutParts = std::move(layout);
+            layoutCache.reset();
+            return identity;
+        }
         // The engine's own cylinders, and a shell grown to enclose whatever the interior now needs.
-        layout.cylinders = layoutUnlocked()->cylinders;
+        // When undoing a dismantling, the checkpoint (not the partial layout)
+        // has the intact engine's matching cylinder set.
+        if (!layoutParts.incomplete) layout.cylinders = layoutUnlocked()->cylinders;
         if (engineBlock && !layout.shell.empty()) {
             layout_design::encloseInterior(layout);
         }
@@ -674,6 +709,7 @@ public:
 
     void evolveState(T timeStep_s) {
         const auto lock = lockStopped("evolveState");
+        if (layoutParts.incomplete) throw std::logic_error("Cannot run a dismantled engine");
         evolveStateUnlocked(timeStep_s);
     }
 
@@ -701,6 +737,7 @@ public:
         }
         {
             const auto lock = lockState();
+            if (layoutParts.incomplete) throw std::logic_error("Cannot run a dismantled engine");
             if (!crankshaft || pipeComponents.empty()) {
                 throw std::logic_error("Assemble the engine (pipes and crankshaft) before starting its work thread");
             }
@@ -2100,6 +2137,7 @@ public:
     }
 
     void fitGovernor() {
+        if (layoutParts.incomplete) return;
         auto& mount = layoutParts.governor;
         mount.reset();
         auto* prop = driveshaft ? driveshaft->getPropeller() : nullptr;
@@ -2221,7 +2259,7 @@ public:
     }
 
     const std::vector<typename EngineSceneState<T>::GasLink>& gasTopologyUnlocked() const {
-        if (gasLinkTopology.size() != connections.size()) {
+        if (layoutParts.incomplete ? gasLinkTopology.empty() : gasLinkTopology.size() != connections.size()) {
             std::unordered_map<const PipeComponent<T>*, std::size_t> pipes;
             pipes.reserve(pipeComponents.size());
             for (std::size_t i = 0; i < pipeComponents.size(); ++i) pipes.emplace(&pipeComponents[i], i);
@@ -2230,12 +2268,24 @@ public:
             for (std::size_t i = 0; i < layoutValveSources.size(); ++i) {
                 valves.try_emplace(valveConnections[layoutValveSources[i]]->getGasConnection(), i);
             }
+            // The draft has no live flows, but its remaining gas routes still
+            // belong on the drawing. A removed valve must not become an open link.
+            std::vector<bool> present(pipeComponents.size(), !layoutParts.incomplete);
+            if (layoutParts.incomplete) {
+                for (const auto& c : layoutParts.cylinders) present.at(c.chamberPipe) = true;
+                for (const auto& p : layoutParts.pipes) if (p.pipeId) present.at(*p.pipeId) = true;
+                for (const auto& v : valveConnections)
+                    valves.try_emplace(v->getGasConnection(), layoutValveSources.size());
+            }
             std::vector<typename EngineSceneState<T>::GasLink> links;
             links.reserve(connections.size());
             for (const auto& connection : connections) {
                 const auto valve = valves.find(&connection);
-                links.push_back({pipes.at(&connection.getFirstComponent()), pipes.at(&connection.getSecondComponent()), 0,
-                                 valve == valves.end() ? std::nullopt : std::optional{valve->second}});
+                if (valve != valves.end() && valve->second == layoutValveSources.size()) continue;
+                const auto from = pipes.at(&connection.getFirstComponent());
+                const auto to = pipes.at(&connection.getSecondComponent());
+                if (present[from] && present[to])
+                    links.push_back({from, to, 0, valve == valves.end() ? std::nullopt : std::optional{valve->second}});
             }
             gasLinkTopology.swap(links);
         }
@@ -2245,6 +2295,7 @@ public:
     std::shared_ptr<const EngineLayout<T>> layoutUnlocked() const {
         if (!layoutCache) {
             auto layout = std::make_shared<EngineLayout<T>>(layoutParts);
+            if (layout->incomplete) return layoutCache = std::move(layout);
             if (engineBlock) {
                 layout->shell = engineBlock->getShell();
             }
@@ -2300,6 +2351,7 @@ public:
                     }
                     const auto other = first == chamber ? second : first;
                     ValveLayout<T> placed;
+                    placed.source = source;
                     placed.cylinder = c;
                     placed.exhaust = std::any_of(layout->pipes.begin(), layout->pipes.end(), [&](const auto& route) {
                         return route.role == PipeRole::exhaust && route.pipeId && route.pipeId == other;

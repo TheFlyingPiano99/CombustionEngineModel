@@ -153,6 +153,7 @@ struct EngineDashboardData {
     std::optional<EditorReading> editor;          // the editor dialog's rows; empty while the editor is closed
     const EngineSceneState<float>* schematicScene = nullptr; // borrowed for draw()
     std::optional<engine_editor::PartRef> editorSelection;
+    bool canUndo = false, canRedo = false, incomplete = false;
     std::optional<SuperchargerReading> supercharger;   // empty without a supercharger: no boost gauges
     bool slowCrank = false;                       // the slow-cranking drive turns the propeller
     bool paused = false;
@@ -210,6 +211,8 @@ struct EngineControlInput {
     std::optional<engine_editor::PartRef> schematicSelection; // PartKind::none clears selection
     std::optional<engine_editor::ToolboxEdit> toolboxEdit;
     bool deleteSelection = false;
+    int historyStep = 0; // -1 undo, +1 redo
+    std::optional<std::vector<engine_schematic::CardEdit>> drawingBefore;
     bool saveEngine = false, loadEngine = false;
     std::optional<PropellerParameters<float>> applyPropeller;
 };
@@ -320,6 +323,7 @@ private:
     enum class ConsolePage { instruments, electric, plots, profiles };
     bool confirmDeletion = false, pressureAxis = false;
     bool capturing = false;
+    bool canUndo = false, canRedo = false, movingCard = false;
     int slice = 0;
     const performance::Archive* shownProfiles = nullptr;
     ConsolePage consolePage = ConsolePage::instruments;

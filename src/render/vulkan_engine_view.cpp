@@ -272,6 +272,9 @@ struct VulkanEngineView::Impl {
     bool cameraReady = false;
     workshop::CameraMotion cameraMotion;
     bool profiling = false;
+    bool canUndo = false, canRedo = false;
+    bool showHistory() const { return scene.getXRay() && (canUndo || canRedo); }
+    Rectangle historyButton(bool redo) const { return {chromeWidth - (redo ? 108 : 204), 60, 90, 30}; }
     float orbitAngle = 0;
     Rectangle stopCapture() const { return {chromeWidth / 2 + 196, chromeHeight - 82, 100, 34}; }
     Vector2 lastWindowMouse{}, windowMouse{};
@@ -786,6 +789,22 @@ struct VulkanEngineView::Impl {
             }
         }
         if (overlaysVisible && !panelCapture && !dragging && !floorDrag) {
+            if (showHistory()) {
+                for (bool redo : {false, true}) {
+                    if (!CheckCollisionPointRec(mouse, historyButton(redo))) continue;
+                    overChrome = true;
+                    if (redo ? canRedo : canUndo) {
+                        uiInput.cursor = MOUSE_CURSOR_POINTING_HAND;
+                        if (leftClick) {
+                            chromeCapture = true;
+                            gui.cancelInteraction();
+                            EngineControlInput input;
+                            input.historyStep = redo ? 1 : -1;
+                            return input;
+                        }
+                    }
+                }
+            }
             const auto menus = workshopMenuButtons();
             for (std::size_t i = 0; i < menus.size(); ++i) {
                 if (!CheckCollisionPointRec(mouse, menus[i])) continue;
@@ -1067,6 +1086,21 @@ struct VulkanEngineView::Impl {
                 button(nav[1], "CONSOLE", anchor == Anchor::console, 15);
                 button(nav[2], "DESK", anchor == Anchor::desk, 15);
                 button(nav[3], "RADIO", anchor == Anchor::radio, 15);
+                if (showHistory()) {
+                    for (bool redo : {false, true}) {
+                        const auto box = historyButton(redo);
+                        const auto* label = redo ? "REDO" : "UNDO";
+                        if (redo ? canRedo : canUndo) button(box, label, false, 15);
+                        else {
+                            rectangle(box, {29, 36, 38, 220});
+                            centered(label, box.x + box.width/2, box.y + 8, 15, {133, 138, 132, 255});
+                        }
+                    }
+                }
+                if (data.incomplete) {
+                    rectangle({18, 60, 341, 30}, {29, 36, 38, 235});
+                    text("INCOMPLETE DESIGN / SIMULATION PAUSED", {28, 68}, 14, copper);
+                }
                 const char* tip = anchor == Anchor::desk ? "DESK / ENGINE SYSTEMS DRAWING"
                                 : anchor == Anchor::console ? "CONSOLE / LIVE ENGINE INSTRUMENTS"
                                 : anchor == Anchor::engine && scene.getXRay()
@@ -1978,6 +2012,8 @@ struct VulkanEngineView::Impl {
     }
 
     void draw(const EngineSceneState<float>& state, GUI& gui, const EngineDashboardData& data, CFD_simulation* airflow) {
+        canUndo = data.canUndo;
+        canRedo = data.canRedo;
         if (profiling != data.capture.active()) {
             profiling = data.capture.active();
             cameraMotion.redirect();

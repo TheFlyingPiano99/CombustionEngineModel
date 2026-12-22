@@ -76,9 +76,11 @@ namespace {
                 }
             } else {
                 boost::pfr::for_each_field_with_name(value, [&](std::string_view key, auto& member) {
-                    // Valves and the governor mount are derived from the fitted hardware.
-                    if constexpr (std::is_same_v<T, EngineLayout<float>> || std::is_same_v<T, EngineLayout<double>>)
-                        if (key == "valves" || key == "governor") return;
+                    // Only a running assembly can derive its valves and governor from the solver.
+                    if constexpr (std::is_same_v<T, EngineLayout<float>> || std::is_same_v<T, EngineLayout<double>>) {
+                        const bool draft = reading ? node.attribute("incomplete").as_bool() : value.incomplete;
+                        if (!draft && (key == "incomplete" || key == "valves" || key == "governor")) return;
+                    }
                     field<reading>(node, key.data(), member);
                 });
             }

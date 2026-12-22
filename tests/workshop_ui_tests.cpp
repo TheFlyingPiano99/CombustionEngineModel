@@ -635,6 +635,16 @@ namespace {
         pointer.keys[KEY_LEFT_SHIFT] = true;
         require(read().engineChange == -1, "Shift+E must select the previous design on the desk");
         pointer = {};
+        require(!click(1160, 138).historyStep && !click(1230, 138).historyStep, "No history on a fresh desk");
+        data.canUndo = data.canRedo = true;
+        gui.update(data, 0);
+        require(click(1100, 138).deleteSelection && click(1160, 138).historyStep == -1 &&
+                click(1230, 138).historyStep == 1, "Desk delete, undo and redo must be reachable");
+        pointer.keys[KEY_LEFT_CONTROL] = pointer.pressed[KEY_Z] = true;
+        require(read().historyStep == -1, "Ctrl+Z undoes an edit");
+        pointer.keys[KEY_LEFT_SHIFT] = true;
+        require(read().historyStep == 1, "Ctrl+Shift+Z redoes an edit");
+        pointer = {};
         require(click(805, 138).saveEngine && click(966, 138).loadEngine, "Desk file buttons");
         click(669, 138);
         gui.draw(data, true);
@@ -677,7 +687,8 @@ namespace {
         require(pointer.escapeReserved, "Double click must begin editing");
         pointer.characters = {'F', 'A', 'N'};
         pointer.pressed[KEY_ENTER] = true;
-        read();
+        const auto renamed = read();
+        require(renamed.drawingBefore && renamed.drawingBefore->front().label.empty(), "Remember the old label");
         pointer.pressed[KEY_ENTER] = false;
         require(gui.drawing().front().label == "FAN" && !pointer.escapeReserved, "Rename should persist");
         pointer.buttons[MOUSE_BUTTON_RIGHT] = pointer.clicked[MOUSE_BUTTON_RIGHT] = true;

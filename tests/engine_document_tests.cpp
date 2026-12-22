@@ -1,6 +1,7 @@
 #include "editor/engine_document.hpp"
 #include "app/propeller_controls.hpp"
 #include "app/performance_run.hpp"
+#include "app/edit_history.hpp"
 #include "audio/workshop_sound.hpp"
 #include "audio/master_volume.hpp"
 #include "editor/engine_toolbox.hpp"
@@ -240,6 +241,83 @@ void checkBareHub(Document d) {
             "CFD must retain the mounting hardware but remove the spinner nose");
 }
 
+void checkRemoval(Document d) {
+    using namespace engine_editor;
+    auto engine = d.assemble(d.design);
+    const auto original = engine.getEngineLayout();
+    Panel panel(d.design);
+    EditHistory history;
+    const auto checkpoint = [&]() {
+        return Checkpoint{Checkpoint::Kind::layout, panel, propeller_controls::Setup(d),
+                          engine.getEngineLayout(), d.drawing, false};
+    };
+    for (auto kind : partKinds) {
+        for (std::size_t i = 0; i < count(*original, kind); ++i) {
+            auto layout = *original;
+            const auto part = PartRef{kind, i};
+            panel.follow(layout, part);
+            auto before = checkpoint();
+            const auto action = *panel.deletion();
+            const auto removed = apply(layout, action);
+            require(removed.front() == part && count(layout, kind) + 1 == count(*original, kind),
+                    "Every selectable component must be removable");
+            // Exercise the full solver/history round trip once per role, not for each identical wire or cylinder.
+            if (action.part.ordinal > 0) continue;
+            engine.setLayout(layout);
+            panel.record(action);
+            history.commit(std::move(before));
+            const auto scene = engine.getEngineSceneState(d.exhaustPipes, d.tailpipes, true);
+            require(count(*scene.layout, kind) + 1 == count(*original, kind), "Deletion must reach the scene");
+            for (const auto& v : scene.layout->valves)
+                require(v.cylinder < scene.layout->cylinders.size(), "Dangling valve after deletion");
+            const auto graph = engine_schematic::makeGraph(scene);
+            for (const auto& link : graph.links)
+                require(link.from < graph.nodes.size() && link.to < graph.nodes.size(), "Dangling schematic link");
+            for (int step : {-1, 1, -1}) {
+                const auto* target = history.target(step);
+                require(target, "Expected undo or redo state");
+                auto current = checkpoint();
+                engine.setLayout(*target->layout);
+                panel = target->panel;
+                history.commit(std::move(current), step);
+                require(count(*engine.getEngineLayout(), kind) == count(*original, kind) - (step > 0),
+                        "Undo and redo must restore the exact component count");
+            }
+            require(panel.relocate(*engine.getEngineLayout()) == part, "Undo must restore selection");
+        }
+    }
+    history.commit(checkpoint());
+    require(!history.target(1), "New edit must discard the previous redo branch");
+    history.clear();
+    require(!history.target(-1), "Engine changes must clear history");
+
+    d.layout = *original;
+    const auto file = std::filesystem::current_path() / "disassembled-test.xml";
+    if (d.layout.valves.size() > 1) {
+        apply(d.layout, DeleteEdit{keyOf(d.layout, {PartKind::valve, 0})});
+        save(d, file);
+        auto test = load(file);
+        auto rebuilt = test.assemble(test.design);
+        const auto scene = rebuilt.getEngineSceneState(d.exhaustPipes, d.tailpipes, true);
+        require(scene.layout->valves.size() + 1 == original->valves.size() &&
+                scene.layout->valves.front().source == original->valves[1].source, "Removed valve returned on reload");
+        require(std::ranges::any_of(scene.gasLinks, [](auto& link) { return link.valve.has_value(); }),
+                "Dismantling one valve must not erase the other gas connections");
+    }
+    while (!d.layout.cylinders.empty())
+        apply(d.layout, DeleteEdit{keyOf(d.layout, {PartKind::cylinder, 0})});
+    save(d, file);
+    auto loaded = load(file);
+    std::filesystem::remove(file);
+    auto draft = loaded.assemble(loaded.design);
+    const auto layout = draft.getEngineLayout();
+    require(layout->incomplete && layout->cylinders.empty() && layout->valves.empty() &&
+            layout->shafts.size() == original->shafts.size(), "Save/load must preserve a stripped block");
+    bool blocked = false;
+    try { draft.evolveState(.00002f); } catch (const std::logic_error&) { blocked = true; }
+    require(blocked, "A dismantled engine must not run stale solver parts");
+}
+
 void checkAtmosphere(const Document& d) {
     auto engine = d.assemble(d.design);
     const auto thin = Atmosphere::altitude(5000);
@@ -325,6 +403,7 @@ int main(int argc, char** argv) try {
     const auto check = [&](std::size_t index, std::size_t cylinders) {
         auto d = loadStock(dir, index);
         checkAtmosphere(d);
+        checkRemoval(d);
         auto stock = d.assemble(d.design);
         const auto saved = std::filesystem::current_path() / "cold-start-test.xml";
         save(d, saved);

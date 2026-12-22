@@ -4752,14 +4752,11 @@ void deletingComponentsUpdatesLiveCircuits() {
     require(removed.size() > 1 && engine.getRadiatorFaceArea_m2() < area
             && engine.getFluidCircuit(fluid_circuit::Circuit::coolant).sound(),
             "Removing a radiator and its routes must reduce cooling area without leaving broken plumbing");
-    bool rejected = false;
-    try {
-        apply(layout, DeleteEdit{keyOf(layout, {PartKind::cylinder, 0})});
-    } catch (const std::invalid_argument&) {
-        rejected = true;
-    }
-    require(rejected && exists(layout, {PartKind::cylinder, 0}),
-            "A solver-owned cylinder cannot disappear from the editor while remaining in the engine");
+    const auto cylinders = layout.cylinders.size();
+    apply(layout, DeleteEdit{keyOf(layout, {PartKind::cylinder, 0})});
+    engine.setLayout(layout);
+    require(engine.getEngineLayout()->incomplete && engine.getEngineLayout()->cylinders.size() + 1 == cylinders,
+            "A deleted cylinder must not be reconstructed from the old solver");
     auto [rebuilt, dropped] = panel.build<decltype(engine)>([](const Design<float>&) {
         return loadEngine<float>("v12.xml");
     });

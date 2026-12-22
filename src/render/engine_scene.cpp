@@ -1017,6 +1017,7 @@ namespace {
                 journal = shaft.radius_m;
             }
         }
+        if (journal == 0) return;
         for (const float station : crankThrowStations(layout.cylinders)) {
             const CylinderLayout<float>* first = nullptr;
             float reach = 0;
@@ -1923,7 +1924,7 @@ namespace {
     // The moving ones go to `parts` at rest, to be moved per moment for the motion blur.
     void xrayInterior(Mesh& solid, Mesh& glass, Parts& parts, const EngineSceneState<float>& state, float time,
                       const Groups& groups) {
-        if (!state.layout || state.layout->cylinders.empty()) {
+        if (!state.layout) {
             return;
         }
         const auto& layout = *state.layout;

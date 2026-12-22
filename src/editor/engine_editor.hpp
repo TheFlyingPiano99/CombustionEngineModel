@@ -492,38 +492,71 @@ namespace engine_editor {
         } else {
             using fluid_circuit::Circuit;
             using fluid_circuit::Port;
+            using enum PartKind;
+            const auto index = part->index;
+            const auto erase = [index](auto& items) { items.erase(items.begin() + index); };
             std::optional<Circuit> circuit;
-            if (part->kind == PartKind::vessel) {
-                switch (layout.vessels[part->index].role) {
-                case VesselRole::oilCooler: circuit = Circuit::oil; break;
-                case VesselRole::radiator: case VesselRole::headerTank: circuit = Circuit::coolant; break;
-                default: break;
+            switch (part->kind) {
+            case cylinder:
+                for (std::size_t v = layout.valves.size(); v-- > 0;) {
+                    auto& owner = layout.valves[v].cylinder;
+                    if (owner == index) {
+                        removed.push_back({valve, v});
+                        layout.valves.erase(layout.valves.begin() + v);
+                    } else if (owner > index) --owner;
                 }
-            } else if (part->kind == PartKind::pipe) {
-                const auto& pipe = layout.pipes[part->index];
-                if (!pipe.pipeId && isOilPipe(pipe.role)) circuit = Circuit::oil;
-                if (!pipe.pipeId && isCoolantPipe(pipe.role)) circuit = Circuit::coolant;
-            }
-            if (!circuit) {
-                throw std::invalid_argument(partName(layout, *part) + " is fixed by the engine design and cannot be deleted");
-            }
-            auto candidate = layout;
-            if (part->kind == PartKind::vessel) {
-                const auto report = fluid_circuit::analyse(layout, *circuit);
-                for (std::size_t i = report.pipes.size(); i-- > 0;) {
-                    if (std::ranges::any_of(report.ports[i], [&](const Port& port) {
-                        return port.kind == Port::Kind::vessel && port.index == part->index;
-                    })) {
-                        removed.push_back({PartKind::pipe, report.pipes[i]});
-                        candidate.pipes.erase(candidate.pipes.begin() + report.pipes[i]);
+                erase(layout.cylinders);
+                break;
+            case valve: erase(layout.valves); break;
+            case shaft:
+                if (layout.governor && layout.governor->shaft) {
+                    auto& drive = layout.governor->shaft;
+                    if (*drive == index) drive.reset();
+                    else if (*drive > index) --*drive;
+                }
+                erase(layout.shafts);
+                break;
+            case bearing: erase(layout.bearings); break;
+            case gear: erase(layout.gears); break;
+            case starter:
+                layout.starter.reset();
+                std::erase_if(layout.shell, [](const auto& casting) { return casting.mount == ShellMount::starter; });
+                break;
+            case reductionGear: layout.reductionGear.reset(); break;
+            case supercharger: layout.supercharger.reset(); break;
+            case governor: layout.governor.reset(); break;
+            case vessel: {
+                const auto role = layout.vessels[index].role;
+                for (auto c : {Circuit::oil, Circuit::coolant}) {
+                    if (!fluid_circuit::inCircuit(role, c)) continue;
+                    circuit = c;
+                    const auto report = fluid_circuit::analyse(layout, c);
+                    for (std::size_t i = report.pipes.size(); i-- > 0;) {
+                        if (std::ranges::any_of(report.ports[i], [&](const Port& port) {
+                            return port.kind == Port::Kind::vessel && port.index == index;
+                        })) {
+                            removed.push_back({pipe, report.pipes[i]});
+                            layout.pipes.erase(layout.pipes.begin() + report.pipes[i]);
+                        }
                     }
                 }
-                candidate.vessels.erase(candidate.vessels.begin() + part->index);
-            } else {
-                candidate.pipes.erase(candidate.pipes.begin() + part->index);
+                erase(layout.vessels);
+                break;
             }
-            fluid_circuit::require(fluid_circuit::analyse(candidate, *circuit));
-            layout = std::move(candidate);
+            case pipe: {
+                const auto& route = layout.pipes[index];
+                if (!route.pipeId && isOilPipe(route.role)) circuit = Circuit::oil;
+                if (!route.pipeId && isCoolantPipe(route.role)) circuit = Circuit::coolant;
+                erase(layout.pipes);
+                break;
+            }
+            case wire: case electricDevice: case none: break; // handled above
+            }
+            // Live plumbing changes can keep running. Never silently put a deleted
+            // solver-owned part back, or simulate a disconnected hydraulic circuit.
+            if (!circuit || !fluid_circuit::analyse(layout, *circuit).sound()) layout.incomplete = true;
+            if (layout.incomplete && layout.governor && circuit == Circuit::oil)
+                layout.governor->oilPort.reset();
         }
         return removed;
     }

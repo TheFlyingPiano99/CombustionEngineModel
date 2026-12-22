@@ -1272,7 +1272,11 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSyste
         if (confirm) {
             const auto first = draft.find_first_not_of(' ');
             auto& edit = schematicEditFor(schematicGraph.nodes[*schematicRenamed]);
-            edit.label = first == std::string::npos ? std::string{} : draft.substr(first, draft.find_last_not_of(' ') - first + 1);
+            auto label = first == std::string::npos ? std::string{} : draft.substr(first, draft.find_last_not_of(' ') - first + 1);
+            if (edit.label != label) {
+                input.drawingBefore = drawing();
+                edit.label = std::move(label);
+            }
         }
         if (confirm || IsKeyPressed(KEY_ESCAPE) || IsMouseButtonPressed(MOUSE_BUTTON_LEFT)
             || IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) {
@@ -1298,6 +1302,14 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSyste
     if (desk && propellerDraft) {
         readPropellerPage(input);
         return input;
+    }
+    if (editing && (IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL))) {
+        const bool shift = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+        if (IsKeyPressed(KEY_Z) || IsKeyPressed(KEY_Y)) {
+            const bool redo = shift || IsKeyPressed(KEY_Y);
+            if (redo ? canRedo : canUndo) input.historyStep = redo ? 1 : -1;
+            return input;
+        }
     }
     input.deleteSelection = editing && IsKeyPressed(KEY_DELETE);
     const float frameTime_s = std::min(GetFrameTime(), 0.1f);
@@ -1588,6 +1600,8 @@ void GUI::update(const EngineDashboardData& data, float seconds) {
     shownAir = data.air;
     shownProfiles = data.profiles;
     capturing = data.capture.active();
+    canUndo = data.canUndo;
+    canRedo = data.canRedo;
     shownElectrics = data.electrics;
     shownEditor = data.editor;
     shownPropeller = data.propellerDesign;
@@ -1716,8 +1730,8 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
 #endif
         const float counterLeft = drawCounter(header.x + header.width - 20, nameplate.y + nameplate.height / 2,
                                               data.simulatedTime_s);
-        const char* message = data.status.c_str();
-        if (data.status.empty() && data.skippedRealTime_s > 0.05) {
+        const char* message = data.incomplete ? "INCOMPLETE DESIGN - SIMULATION PAUSED" : data.status.c_str();
+        if (!data.incomplete && data.status.empty() && data.skippedRealTime_s > 0.05) {
             message = format("SLOWER THAN REAL TIME: %.1f S SKIPPED", data.skippedRealTime_s);
         }
         if (message[0] != 0) {
@@ -1995,9 +2009,12 @@ namespace {
     }
 
     Rectangle toolboxButton(float top, std::size_t i) {
-        const float spacing = std::min(151.f, (GetScreenWidth() - 2 * schematicLeft) / 7);
-        return {schematicLeft + float(i) * spacing, schematicToggle(top, view_settings::xrayGroupNames.size() - 1).y + 28,
-                spacing - 5, 22};
+        const float available = GetScreenWidth() - 2 * schematicLeft;
+        const float spacing = std::min(151.f, available / 8.3f);
+        const float y = schematicToggle(top, view_settings::xrayGroupNames.size() - 1).y + 28;
+        if (i < 7) return {schematicLeft + float(i) * spacing, y, spacing - 5, 22};
+        const float small = (available - 7 * spacing) / 3;
+        return {schematicLeft + 7 * spacing + float(i - 7) * small, y, small - 5, 22};
     }
 
     Rectangle schematicViewport(float top) {
@@ -2233,6 +2250,7 @@ void GUI::readSchematicInput(EngineControlInput& input) {
                 return edit.position && !edit.component.sameComponent(node) && cardsOverlap(position, *edit.position);
             })) {
             lastCardClick.reset();
+            if (!std::exchange(movingCard, true)) input.drawingBefore = drawing();
             cards[i] = position;
             schematicPlacement.include(position);
             schematicEditFor(node).position = position;
@@ -2241,6 +2259,13 @@ void GUI::readSchematicInput(EngineControlInput& input) {
         return;
     }
     if (clicked) {
+        for (std::size_t i = 7; i <= 9; ++i) {
+            if (!CheckCollisionPointRec(mouse, toolboxButton(schematicTop, i))) continue;
+            if (i == 7) input.deleteSelection = true;
+            if (i == 8 && canUndo) input.historyStep = -1;
+            if (i == 9 && canRedo) input.historyStep = 1;
+            return;
+        }
         if (CheckCollisionPointRec(mouse, toolboxButton(schematicTop, 4))) {
             propellerDraft = shownPropeller;
             draftRatio = shownRatio;
@@ -2334,6 +2359,7 @@ void GUI::readSchematicInput(EngineControlInput& input) {
             SetExitKey(KEY_NULL);
         } else {
             lastClickTime = now;
+            movingCard = false;
             lastCardClick = schematicDragged = i;
             lastClickPosition = {mouse.x, mouse.y};
             schematicGrab = {mouse.x - card.x, mouse.y - card.y};
@@ -2634,6 +2660,9 @@ void GUI::drawSchematic(const EngineDashboardData& data, float top) {
     drawDialogButton(toolboxButton(top, 4), "PROPELLER", false, false);
     drawDialogButton(toolboxButton(top, 5), "SAVE ENGINE", false, false);
     drawDialogButton(toolboxButton(top, 6), "LOAD ENGINE", false, false);
+    drawDialogButton(toolboxButton(top, 7), "DELETE", false, false);
+    drawDialogButton(toolboxButton(top, 8), "UNDO", canUndo, false);
+    drawDialogButton(toolboxButton(top, 9), "REDO", canRedo, false);
     const auto viewport = schematicViewport(top);
     const bool wireTool = schematicTool == engine_editor::Tool::wire;
     drawText(schematicRenamed ? "RENAME  |  ENTER TO SAVE  |  ESC TO CANCEL  |  BLANK RESTORES DEFAULT"

@@ -270,6 +270,7 @@ struct ValveLayout {
     T duration_rad{};
     T crankOffset_rad{};                 // cycle angle = crank angle + offset
     T camToCrankRatio = T(0.5);
+    std::size_t source = 0; // stable cam connection, even after other valves are removed
 
     T cycleLength_rad() const { return T(2) * std::numbers::pi_v<T> / camToCrankRatio; }
     // The crank angle (within the cycle, see EngineSceneState::crankCycleAngle_rad) of full lift.
@@ -449,6 +450,8 @@ struct EngineLayout {
     T plumeSize = T(1);
     T exhaustFlowScale = T(1);
     bool separateEjectors = false;
+    // A dismantled assembly is editable and serializable, but cannot drive the solver.
+    bool incomplete = false;
     std::optional<GovernorLayout<T>> governor; // derived from the fitted hub, shaft and oil ports
 };
 
