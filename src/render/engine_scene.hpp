@@ -16,6 +16,7 @@
 #include "workshop/fishing_game.hpp"
 #include "workshop/test_stand.hpp"
 #include "workshop/view_settings.hpp"
+#include "world/world_clock.hpp"
 
 struct EngineSceneVertex {
     Vector3 position;
@@ -58,6 +59,12 @@ class EngineScene {
 public:
     workshop::FishingBoat boat;
     workshop::FishingGame fishing;
+    // Global WGS-84 location of the current workshop. Geometry remains in the
+    // precise local hangar frame; this coordinate drives world time, weather,
+    // solar lighting and future streamed terrain tiles.
+    void setGlobalLocation(world::Geodetic location);
+    const world::Geodetic& getGlobalLocation() const { return globalLocation; }
+    world::SolarPosition getSolarPosition() const;
     Vector3 boatPosition() const;
     // Distance in scene units to a visible launch triangle in the last frame.
     std::optional<float> pickBoat(Vector3 eye, Vector3 direction) const;
@@ -179,6 +186,9 @@ public:
     struct Lighting {
         PointLight lamp;
         Vector3 lampAxis{0, 0, -1};
+        Vector3 sunDirection{0, 0, 1};
+        Vector3 skyColor{0.62f, 0.62f, 0.60f};
+        Vector3 ambient{0.30f, 0.32f, 0.36f};
         std::vector<PointLight> flames;   // the brightest, at most maxFlameLights
         Vector3 hallMin{}, hallMax{};
     };
@@ -360,4 +370,6 @@ private:
     std::vector<EngineSceneVertex> hangarStatic;
     Lighting lighting;
     std::size_t shadowCasterStart = 0;
+    world::Geodetic globalLocation{};
+    world::RealTimeClock worldClock;
 };

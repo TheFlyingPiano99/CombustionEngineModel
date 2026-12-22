@@ -1645,10 +1645,10 @@ struct VulkanEngineView::Impl {
         u.lampPosition = {bulb.x, bulb.y, bulb.z, light.lamp.range};
         u.lampColor = {light.lamp.color.x, light.lamp.color.y, light.lamp.color.z, 1.0f / float(shadowMapSize)};
         u.lampAxis = {axis.x, axis.y, axis.z, 0};
-        const Vector3 sky = Vector3Normalize({0.35f, -0.55f, 0.8f});
-        u.skyDirection = {sky.x, sky.y, sky.z, 0};
-        u.skyColor = {0.62f, 0.62f, 0.60f, 0};
-        u.ambient = {0.30f, 0.32f, 0.36f, 0};
+        const auto& solar = light.sunDirection;
+        u.skyDirection = {solar.x, solar.y, solar.z, 0};
+        u.skyColor = {light.skyColor.x, light.skyColor.y, light.skyColor.z, 0};
+        u.ambient = {light.ambient.x, light.ambient.y, light.ambient.z, 0};
         u.hallMin = {light.hallMin.x, light.hallMin.y, light.hallMin.z - 1, 0};
         const auto& water = scene.boat.water;
         const float quay = light.hallMax.x + 2 * test_stand::unitsPerMeter;

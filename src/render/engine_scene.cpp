@@ -2347,7 +2347,10 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     shadowCasterStart = vertices.size();
     hubVertexCount = buildPropeller(state, propellerVertices);
     buildMesh(state, vertices, translucentEngine, xrayGlassMesh, propellerVertices, movingParts);
-    boat.updateWeather(state.time_s);
+    // Weather and the environmental clock follow UTC wall time. The engine's
+    // internal simulated clock remains separate so pausing or profiling the
+    // combustion solver cannot make the sun jump.
+    boat.updateWeather(worldClock.unixSeconds());
     boatStart = vertices.size();
     if (boat.layout) buildFishingBoat(vertices);
     boatEnd = vertices.size();
@@ -3507,9 +3510,13 @@ void EngineScene::advanceBoatExhaust(float dt) {
         const auto& outlet = outlets[i];
         auto& line = boatExhaustLines[i];
         const auto rim = Vector3Add(Vector3Transform(outlet.rim, motor), boat.motorPosition());
-        const auto axis = Vector3Transform(outlet.axis, motor);
         line.nozzle_m = {rim.x, rim.y, rim.z};
-        line.jet_m_s = {axis.x * jetSpeed_m_s, axis.y * jetSpeed_m_s, axis.z * jetSpeed_m_s};
+        // The long-tail motor frame is turned through pi before it is fitted
+        // to the boat. The XML outlet tangent therefore points toward the
+        // bow after fitting, although exhaust must leave the transom. Keep
+        // the jet in the boat frame and bias it aft; the wind and boat speed
+        // below still determine the tube's actual advection.
+        line.jet_m_s = {-jetSpeed_m_s, 0, 0};
         line.radius_m = outlet.radius / unitsPerMeter;
         const auto gas = outlet.route < boat.rotor.pipeGas.size()
                              ? boat.rotor.pipeGas[outlet.route] : EngineSceneState<float>::Gas{};
@@ -3737,6 +3744,15 @@ EngineScene::EngineScene(const std::filesystem::path& avatarPath, std::optional<
 }
 
 EngineScene::~EngineScene() = default;
+
+void EngineScene::setGlobalLocation(world::Geodetic location) {
+    if (!location.valid()) throw std::invalid_argument("Invalid workshop location");
+    globalLocation = location;
+}
+
+world::SolarPosition EngineScene::getSolarPosition() const {
+    return world::sunAt(globalLocation, worldClock.now());
+}
 
 std::string EngineScene::loadAvatar(const std::filesystem::path& path, std::optional<bool> clothSkirtEnabled) {
     std::unique_ptr<character::Model> next;
@@ -4517,6 +4533,11 @@ void EngineScene::buildHangar(std::vector<EngineSceneVertex>& mesh, const Engine
 
 void EngineScene::updateLighting(const EngineSceneState<float>& state) {
     const float light = std::clamp(float(state.hangarLampLight), 0.0f, 1.5f);
+    const auto sun = getSolarPosition();
+    const float daylight = std::clamp(float((sun.up + 0.12) / 0.24), 0.0f, 1.0f);
+    lighting.sunDirection = {float(sun.east), float(sun.north), float(sun.up)};
+    lighting.skyColor = Vector3Lerp({0.025f, 0.035f, 0.075f}, {0.62f, 0.62f, 0.60f}, daylight);
+    lighting.ambient = Vector3Lerp({0.035f, 0.045f, 0.075f}, {0.30f, 0.32f, 0.36f}, daylight);
     const auto axis = lamp.getAxis();
     lighting.lamp = {toScene(lamp.getBulb_m()), Vector3Scale({1.0f, 0.78f, 0.52f}, 1.05f * light), 6.5f * unitsPerMeter};
     lighting.lampAxis = {axis[0], axis[1], axis[2]};
