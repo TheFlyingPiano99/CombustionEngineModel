@@ -2331,6 +2331,12 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         }
         advanceExhaust(float(dt), state, airflow);
     }
+    // The boat is advanced by the boat-control loop, which has its own clock
+    // and may be running while the workshop state is paused.
+    if (boat.time > boatExhaustTime) {
+        advanceBoatExhaust(std::min(boat.time - boatExhaustTime, 0.1f));
+        boatExhaustTime = boat.time;
+    }
     sampled = true;
     previous = state;
     vertices.clear();
@@ -3390,7 +3396,6 @@ void EngineScene::buildSmoke() {
     gas rises. They carry the outlet's smoke density at release and are gone within a second.
 */
 void EngineScene::advanceExhaust(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow) {
-    advanceBoatExhaust(dt);
     const auto field = airflow ? airflow->getField() : nullptr;
     if (!field || field->empty() || field->solid.size() != field->velocity_m_s.size()) {
         exhaustLines.clear();
@@ -3471,7 +3476,7 @@ void EngineScene::advanceExhaust(float dt, const EngineSceneState<float>& state,
 */
 void EngineScene::advanceBoatExhaust(float dt) {
     const auto outlets = exhaustOutlets(boat.rotor);
-    if (outlets.empty() || !boat.layout || !boat.ignition || std::abs(boat.rpm) < 1.0f) {
+    if (outlets.empty() || !boat.layout || std::abs(boat.rpm) < 1.0f) {
         boatExhaustLines.clear();
         return;
     }
@@ -3508,7 +3513,12 @@ void EngineScene::advanceBoatExhaust(float dt) {
         line.radius_m = outlet.radius / unitsPerMeter;
         const auto gas = outlet.route < boat.rotor.pipeGas.size()
                              ? boat.rotor.pipeGas[outlet.route] : EngineSceneState<float>::Gas{};
-        const float density = std::clamp(gas.exhaustFraction * std::min(std::abs(boat.rpm) / 1800.f, 1.f), 0.f, 1.f);
+        const float gasSmoke = std::clamp(gas.exhaustFraction, 0.0f, 1.0f);
+        // Some fitted boat layouts do not expose per-route gas parcels in the
+        // view state. Keep the visual smoke tied to running exhaust in that
+        // case, while still using the gas fraction whenever it is available.
+        const float density = std::clamp(std::max(gasSmoke, 0.35f) *
+                                         std::min(std::abs(boat.rpm) / 1800.f, 1.f), 0.f, 1.f);
         std::vector<SmokePuff> next;
         next.reserve(std::min(maxPuffs, line.puffs.size() + maxReleases));
         const float feed = std::max(std::hypot(air[0] + line.jet_m_s[0], air[1] + line.jet_m_s[1],

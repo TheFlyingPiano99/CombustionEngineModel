@@ -279,6 +279,7 @@ private:
     std::vector<Plume> outletPlumes;     // per layout pipe route; only exhaust outlets'
     std::vector<SmokeLine> exhaustLines; // per exhaust outlet, while an airflow carries them
     std::vector<SmokeLine> boatExhaustLines; // boat-local exhaust streaklines, advected by breeze and boat motion
+    float boatExhaustTime = 0;
     std::optional<EngineerGirl> engineer;
     EngineSceneModel engineerModel = EngineSceneModel::v8;
     float engineerPropellerDiameter_m = 0;
