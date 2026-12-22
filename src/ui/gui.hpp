@@ -155,6 +155,8 @@ struct EngineDashboardData {
     bool instrumentBusPowered = true;            // the feed for electrically driven gauges
     std::optional<ElectricsReading> electrics;    // empty without an electrical system
     std::optional<PropellerParameters<float>> propellerDesign;
+    float hubX_m = 0, shaftStart_m = 0;
+    bool independentIgnition = false, pullStarter = false;
     std::optional<EditorReading> editor;          // the editor dialog's rows; empty while the editor is closed
     const EngineSceneState<float>* schematicScene = nullptr; // borrowed for draw()
     std::optional<engine_editor::PartRef> editorSelection;
@@ -180,6 +182,8 @@ struct EngineControlInput {
     int audioSampleRateChange = 0;                // steps up / down the audio sample rates this frame
     bool toggleGovernor = false;
     float governorRPMChange = 0;
+    bool fitToBoat = false;
+    float appliedHubX_m = 0;
     float appliedRatio = 1;                       // only consumed with applyPropeller
     float appliedGovernorMaximum_rpm = 0;
     float pitchChange_deg = 0;                    // change of the commanded propeller blade angle this frame
@@ -382,6 +386,8 @@ private:
     std::optional<ElectricsReading> shownElectrics;
     std::optional<EditorReading> shownEditor;
     float shownRatio = 1, draftRatio = 1;
+    float shownHubX = 0, draftHubX = 0, shaftStart = 0;
+    bool independentIgnition = false;
     EngineGaugeRanges shownGauges;
     float draftGovernorMaximum_rpm = 0;
     bool governorOn = false;

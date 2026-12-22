@@ -468,6 +468,7 @@ namespace test_stand {
         CFD_simulation::Settings settings;
         settings.domainMin_m = domain.min_m;
         settings.domainMax_m = domain.max_m;
+        if (hubX_m) settings.domainMax_m[0] = std::max(domain.max_m[0], *hubX_m + 2.5f*radius);
         // The cells keep the size 100 000 of them had in the original, tighter box around the stand.
         const float coreHalfWidth = std::max(1.8f * radius, std::abs(stand.engineer_m[1]) + 0.5f);
         const float coreVolume = (stand.propellerHubX_m + 1.5f * radius - stand.domainAftX_m) * 2 * coreHalfWidth

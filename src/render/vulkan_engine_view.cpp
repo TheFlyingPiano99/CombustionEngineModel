@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iostream>
 #include <limits>
 #include <map>
 #include <random>
@@ -235,8 +236,8 @@ struct VulkanEngineView::Impl {
     bool dragging = false;
     bool clickCandidate = false;
     Vector2 scenePress{};
-    float azimuth = -0.83f;
-    float elevation = 0.44f;
+    float azimuth = 2.85f;
+    float elevation = 0.145f;
     float zoom = 13.0f;
     float standZoom = 13.0f;     // the default distance for the current engine's stand
     EngineSceneModel viewModel = EngineSceneModel::v8;
@@ -282,9 +283,22 @@ struct VulkanEngineView::Impl {
     workshop::CameraMotion cameraMotion;
     bool profiling = false;
     bool canUndo = false, canRedo = false;
-    bool showHistory() const { return scene.getXRay() && (canUndo || canRedo); }
+    bool showHistory() const { return !profiling && scene.getXRay() && (canUndo || canRedo); }
     Rectangle historyButton(bool redo) const { return {chromeWidth - (redo ? 108 : 204), 60, 90, 30}; }
-    float orbitAngle = 0;
+    float boatOrbit = .65f, boatHeight = .36f, boatZoom = 9.4f;
+    Vector3 cameraUp{0,0,1};
+    Rectangle dockButton() const { return {chromeWidth-368,18,350,65}; }
+    std::optional<Rectangle> boardButton() const {
+        if (!scene.boat.layout || scene.boat.aboard || anchor != Anchor::engine || !cameraReady) return {};
+        const auto d = Vector3Subtract(scene.boatPosition(), rayEye);
+        const float depth = Vector3DotProduct(d,rayForward);
+        if (depth < 1) return {};
+        const float scale = chromeHeight / (2*depth*std::tan(halfFov));
+        const float x = chromeWidth/2 + scale*Vector3DotProduct(d,rayRight);
+        const float y = chromeHeight/2 - scale*Vector3DotProduct(d,rayUp);
+        if (x < 0 || x > chromeWidth || y < 0 || y > chromeHeight) return {};
+        return Rectangle{x-68, y-2.7f*test_stand::unitsPerMeter*scale-26, 136, 26};
+    }
     Rectangle stopCapture() const { return {chromeWidth / 2 + 196, chromeHeight - 82, 100, 34}; }
     Vector2 lastWindowMouse{}, windowMouse{};
     Vector3 rayEye{}, rayForward{}, rayRight{}, rayUp{};
@@ -445,6 +459,7 @@ struct VulkanEngineView::Impl {
 
     bool anchorAvailable(Anchor candidate) const {
         switch (candidate) {
+        case Anchor::desk: case Anchor::console: return !profiling;
         case Anchor::engineer: return scene.getEngineerEnabled();
         case Anchor::obstacle: return scene.getFlowObstacleFocus().has_value();
         case Anchor::engine:
@@ -476,7 +491,7 @@ struct VulkanEngineView::Impl {
     }
 
     void setAnchor(Anchor next) {
-        if (anchor == next) return;
+        if (anchor == next || !anchorAvailable(next)) return;
         anchor = next;
         zoom = anchorZoom(anchor);
         cameraMotion.redirect();
@@ -640,6 +655,21 @@ struct VulkanEngineView::Impl {
         dialogue.trigger(Event::inspection, workshop::componentComment(layout, part));
     }
 
+    bool boatHit(Ray ray) const {
+        const auto centre = scene.boatPosition();
+        const auto u = test_stand::unitsPerMeter;
+        const auto hit = GetRayCollisionBox(ray,{Vector3Add(centre,Vector3Scale({-1,-2.4f,-.2f},u)),
+                                                   Vector3Add(centre,Vector3Scale({1,2.4f,1.95f},u))});
+        if (!hit.hit) return false;
+        const auto part = scene.pick(previousState,ray.position,ray.direction);
+        if (part && part->distance_m*u < hit.distance) return false;
+        for (const auto& surface : surfaces) {
+            const auto t = workshop::stationHit(surface,ray.position,ray.direction);
+            if (t && *t < hit.distance) return false;
+        }
+        return true;
+    }
+
     void selectScene(GUI& gui) {
         if (!cameraReady || !havePreviousState) return;
         const auto ray = pointerRay(windowMouse);
@@ -729,13 +759,14 @@ struct VulkanEngineView::Impl {
             applyCursor();
             return input;
         }
-        if (profiling) {
-            EngineControlInput input;
-            const bool over = CheckCollisionPointRec(mouse, stopCapture());
-            if (over) uiInput.cursor = MOUSE_CURSOR_POINTING_HAND;
-            input.cancelProfile = escape || (over && leftClick);
-            applyCursor();
-            return input;
+        if (profiling && !mainMenu && (escape || CheckCollisionPointRec(mouse, stopCapture()))) {
+            uiInput.cursor = MOUSE_CURSOR_POINTING_HAND;
+            if (escape || leftClick) {
+                EngineControlInput input;
+                input.cancelProfile = true;
+                applyCursor();
+                return input;
+            }
         }
         if (!leftHeld) chromeCapture = false;
         if (!leftHeld && !rightHeld) panelCapture = false;
@@ -765,6 +796,32 @@ struct VulkanEngineView::Impl {
             floorDrag.reset();
             tuningRadio = adjustingVolume = false;
             gui.cancelInteraction();
+            return {};
+        }
+        if (scene.boat.aboard) {
+            const bool near = scene.boat.nearDock();
+            const bool dock = near && CheckCollisionPointRec(mouse,dockButton());
+            if (dock) uiInput.cursor = MOUSE_CURSOR_POINTING_HAND;
+            if (near && ((dock && leftClick) || uiInput.pressed[KEY_ENTER] || uiInput.pressed[KEY_KP_ENTER])) {
+                scene.boat.dock();
+                scene.fishing.stow();
+                cameraMotion.redirect();
+                cameraReady = false;
+                chromeCapture = true;
+            } else {
+                if (rightHeld && !uiInput.clicked[GLFW_MOUSE_BUTTON_RIGHT]) {
+                    boatOrbit -= (windowMouse.x-lastWindowMouse.x)*.008f;
+                    boatHeight = std::clamp(boatHeight+(windowMouse.y-lastWindowMouse.y)*.006f,.13f,1.3f);
+                }
+                boatZoom = std::clamp(boatZoom*std::exp(-.1f*uiInput.wheel),3.7f,15.f);
+                const auto& key = uiInput.keys;
+                const auto& hit = uiInput.pressed;
+                scene.boat.advance(seconds, {float(key[KEY_W]-key[KEY_S]),float(key[KEY_A]-key[KEY_D]),
+                    float(key[KEY_E]-key[KEY_Q]),hit[KEY_P],hit[KEY_K],key[KEY_R]});
+                scene.fishing.advance(seconds,scene.boat.groundSpeed(),hit[KEY_F],hit[KEY_SPACE] || leftClick,
+                                      key[KEY_SPACE] || leftHeld);
+            }
+            applyCursor();
             return {};
         }
         auto newAnchor = anchor;
@@ -858,7 +915,19 @@ struct VulkanEngineView::Impl {
         if (!leftHeld) floorDrag.reset();
         const bool overScene = !station() && !chromeCapture && (!overChrome || dragging || floorDrag);
         if (overScene && leftClick && cameraReady && havePreviousState) {
-            floorDrag = pickFloorObject(pointerRay(windowMouse));
+            const auto ray = pointerRay(windowMouse);
+            const auto label = boardButton();
+            if (anchor == Anchor::engine && scene.boat.layout &&
+                ((label && overlaysVisible && CheckCollisionPointRec(mouse,*label)) || boatHit(ray))) {
+                scene.boat.aboard = true;
+                cameraMotion.redirect();
+                cameraReady = false;
+                dialogue.dismiss();
+                gui.cancelInteraction();
+                dragging = clickCandidate = false;
+                return {};
+            }
+            floorDrag = pickFloorObject(ray);
             if (floorDrag) {
                 gui.cancelInteraction();
                 dragging = clickCandidate = false;
@@ -925,6 +994,12 @@ struct VulkanEngineView::Impl {
             const float drag = tuningRadio && !leftClick ? (windowMouse.x - lastWindowMouse.x +
                 lastWindowMouse.y - windowMouse.y) / 1100.f : 0;
             tuner.turn(drag, knob ? uiInput.wheel : 0);
+        }
+        if (profiling) {
+            applyCursor();
+            EngineControlInput input;
+            input.switchClicked = bandClick;
+            return input;
         }
         auto result = gui.readInput(magnetos, hasCooling, anchor == Anchor::desk, anchor == Anchor::desk || scene.getXRay(),
                                     anchor == Anchor::console);
@@ -1038,6 +1113,69 @@ struct VulkanEngineView::Impl {
         plateAspect = float(w)/h;
     }
 
+    void drawBoatHud(const auto& button, const auto& centered) {
+        using namespace workshop_ui;
+        using Boat = workshop::FishingBoat;
+        using Fish = workshop::FishingGame::State;
+        const auto& game = scene.fishing;
+        const auto& b = scene.boat;
+        const float cx = chromeWidth/2, bottom = chromeHeight-(profiling ? 202 : 94);
+        constexpr Color ink{24,43,48,231}, paper{250,231,184,255}, gold{248,178,86,255};
+        char label[180];
+        rectangle({18,18,610,65},ink);
+        std::snprintf(label,sizeof(label),"CANAL   /   %.1f KM/H    %.0f RPM    THR %.0f%%    FISH %d",
+                      3.6f*b.groundSpeed(),b.rpm,100*b.throttle,game.caught);
+        text(label,{32,27},17,paper);
+        std::snprintf(label,sizeof(label),"%s    SCREW %.0f%% WET    SHAFT %.0f DEG    TILLER %+.0f",
+                      b.pull>0 ? "PULLING" : !b.ignition ? "STOPPED" : b.rpm<500 ? "STALLED" : "RUNNING",
+                      b.load.wet*100,b.tilt*57.296f,b.steer*57.296f);
+        text(label,{32,55},15,gold);
+        const auto box=dockButton();
+        if (b.nearDock()) {
+            button(box,"DOCK & RETURN   [ENTER]",true,20);
+        } else {
+            // Bow-up compass: port is left regardless of the chase camera.
+            const float turn=std::remainder(std::atan2(-b.y,Boat::dockX-b.x)-b.heading,6.283185f);
+            rectangle(box,ink);
+            const Vector2 centre{box.x+36,box.y+32};
+            circleLines(int(centre.x),int(centre.y),23,gold);
+            const auto compass=[&](float x,float y) {
+                return Vector2{centre.x+x*std::cos(turn)-y*std::sin(turn),
+                               centre.y-x*std::sin(turn)-y*std::cos(turn)};
+            };
+            line(compass(0,-14),compass(0,17),3,gold);
+            for (float side : {-1.f,1.f}) line(compass(0,17),compass(8*side,5),3,gold);
+            std::snprintf(label,sizeof(label),"HANGAR  %.0f M   %s %.0f DEG",b.dockDistance(),
+                          turn>0 ? "LEFT" : "RIGHT",std::abs(turn)*57.296f);
+            text(label,{box.x+74,box.y+10},16,paper);
+            std::snprintf(label,sizeof(label),"WITHIN %.0f M: ENTER TO DOCK",Boat::dockRadius);
+            text(label,{box.x+74,box.y+37},15,gold);
+        }
+        rectangle({cx-485,bottom,970,78},ink);
+        centered("P  PULL START    K  STOP    W / S  THROTTLE    A / D  STEER    E / Q  LOWER / RAISE SHAFT    R  ROW",
+                 cx,bottom+12,16,paper);
+        centered("F  CAST / CANCEL WHEN SLOW    SPACE  STRIKE / REEL    RIGHT DRAG  LOOK    WHEEL  ZOOM",
+                 cx,bottom+41,15,gold);
+        if (game.state == Fish::stowed) return;
+        const float y=bottom-104;
+        rectangle({cx-228,y,456,92},ink);
+        border({cx-228,y,456,92},2,gold);
+        if (game.state == Fish::fighting) {
+            centered("HOLD TO REEL / RELEASE TO EASE TENSION",cx,y+9,15,paper);
+            rectangle({cx-195,y+36,390,12},{196,82,52,255});
+            rectangle({cx-154,y+36,308,12},{87,151,121,255});
+            rectangle({cx-199+390*game.tension,y+31,8,22},paper);
+            rectangle({cx-195,y+66,390,7},{7,20,27,255});
+            rectangle({cx-195,y+66,390*(1-game.line),7},gold);
+        } else if (game.state == Fish::landed) {
+            constexpr const char* names[]{"SILVER BREAM","RED MULLET","SEA BASS","GILTHEAD"};
+            std::snprintf(label,sizeof(label),"%s   /   %.2f KG",names[game.species],game.weight);
+            centered("CATCH LANDED",cx,y+13,17,gold);
+            centered(label,cx,y+43,23,paper);
+        } else centered(game.state==Fish::waiting ? "WATCH THE FLOAT..." :
+                        game.state==Fish::bite ? "BITE!  PRESS SPACE NOW" : "IT GOT AWAY!",cx,y+32,21,gold);
+    }
+
     void createUi(const EngineDashboardData& data, GUI& gui) {
         if (assemblyDesk) {
             if (loadedPlate != assemblyDesk->index) {
@@ -1111,23 +1249,8 @@ struct VulkanEngineView::Impl {
             button(buttons[1], "EXIT", false, 16);
             centered(enteredWorkshop ? "PAUSED  /  ENTER TO RESUME" : "ENTER TO START",
                      cx, chromeHeight - 76, 13, mutedIvory);
-        } else if (profiling) {
-            const auto& run = data.capture;
-            const auto& point = run.setting;
-            const float x = chromeWidth / 2 - 300, y = chromeHeight - 100;
-            rectangle({x-16, y-10, 632, 88}, {29, 36, 38, 235});
-            border({x-16, y-10, 632, 88}, 2, copper);
-            char label[144];
-            std::snprintf(label, sizeof(label), "PERFORMANCE TEST   %d / %d    %s", run.done+1, run.total, run.phase);
-            text(label, {x, y}, 18, ivory);
-            char pitch[32] = "FIXED PITCH";
-            if (point.governor) std::snprintf(pitch, sizeof(pitch), "GOV %.0f", point.governor);
-            std::snprintf(label, sizeof(label), "%.0f%% THR   %s   %.1f KPA   BOOST %s",
-                point.throttle*100, pitch, point.pressure, point.boost == 2 ? "HIGH" : point.boost ? "LOW" : "OFF");
-            text(label, {x, y+25}, 14, mutedIvory);
-            rectangle({x, y+51, 470, 10}, {12, 16, 16, 255});
-            rectangle({x, y+51, 470.f*run.done/run.total, 10}, copper);
-            button(stopCapture(), "CANCEL", false, 14);
+        } else if (scene.boat.aboard) {
+            drawBoatHud(button, centered);
         } else {
             const auto nav = navigation();
             if (overlaysVisible) {
@@ -1139,8 +1262,11 @@ struct VulkanEngineView::Impl {
                     button(menus[i], workshopCaptions[i], gui.workshopMenuOpen(workshopMenus[i]), 15);
                 }
                 button(nav[0], "ENGINE", anchor == Anchor::engine, 15);
-                button(nav[1], "CONSOLE", anchor == Anchor::console, 15);
-                button(nav[2], "DESK", anchor == Anchor::desk, 15);
+                if (!profiling) {
+                    button(nav[1], "CONSOLE", anchor == Anchor::console, 15);
+                    button(nav[2], "DESK", anchor == Anchor::desk, 15);
+                } else centered("TEST IN PROGRESS", nav[1].x+86, 28, 14, copper);
+                if (auto board = boardButton()) button(*board, "BOARD BOAT", false, 14);
                 button(nav[3], "RADIO", anchor == Anchor::radio, 15);
                 if (showHistory()) {
                     for (bool redo : {false, true}) {
@@ -1167,7 +1293,7 @@ struct VulkanEngineView::Impl {
                 if (dialogue.active()) {
                     dialogue_ui::draw(dialogue, dialogue_ui::panel(chromeWidth, chromeHeight), chromeMouse(),
                                       !scene.getCharacterModel());
-                } else {
+                } else if (!profiling) {
                     const float tipWidth = textWidth(tip, 14);
                     rectangle({18, chromeHeight - 43, tipWidth + 20, 27}, {29, 36, 38, 222});
                     text(tip, {28, chromeHeight - 36}, 14, ivory);
@@ -1177,6 +1303,24 @@ struct VulkanEngineView::Impl {
             if (overlaysVisible && !dialogue.active() && anchor == Anchor::radio && radioOn && !radioMessage.empty()) {
                 text(radioMessage.c_str(), {28, chromeHeight - 68}, 14, ivory);
             }
+        }
+        if (profiling && !mainMenu) {
+            const auto& run = data.capture;
+            const auto& point = run.setting;
+            const float x = chromeWidth / 2 - 300, y = chromeHeight - 100;
+            rectangle({x-16, y-10, 632, 88}, {29, 36, 38, 235});
+            border({x-16, y-10, 632, 88}, 2, copper);
+            char label[144];
+            std::snprintf(label, sizeof(label), "PERFORMANCE TEST   %d / %d    %s", run.done+1, run.total, run.phase);
+            text(label, {x, y}, 18, ivory);
+            char pitch[32] = "FIXED PITCH";
+            if (point.governor) std::snprintf(pitch, sizeof(pitch), "GOV %.0f", point.governor);
+            std::snprintf(label, sizeof(label), "%.0f%% THR   %s   %.1f KPA   BOOST %s",
+                point.throttle*100, pitch, point.pressure, point.boost == 2 ? "HIGH" : point.boost ? "LOW" : "OFF");
+            text(label, {x, y+25}, 14, mutedIvory);
+            rectangle({x, y+51, 470, 10}, {12, 16, 16, 255});
+            rectangle({x, y+51, 470.f*run.done/run.total, 10}, copper);
+            button(stopCapture(), "CANCEL", false, 14);
         }
     }
 
@@ -2003,25 +2147,34 @@ struct VulkanEngineView::Impl {
             }
             eye = Vector3Lerp(target, eye, std::max(reach, 0.05f));
         }
-        if (profiling) {
-            const auto& hall = scene.getLighting();
-            target = Vector3Scale(Vector3Add(hall.hallMin, hall.hallMax), .5f);
-            const auto size = Vector3Subtract(hall.hallMax, hall.hallMin);
-            const float radius = 1.15f * std::hypot(size.x, size.y);
-            orbitAngle += std::clamp(uiInput.seconds, 0.f, .1f) * .095f;
-            eye = Vector3Add(target, {radius * std::cos(orbitAngle), radius * std::sin(orbitAngle), .48f * radius});
-            distance = radius * 1.2f;
+        Vector3 up{0,0,1};
+        if (scene.boat.aboard) {
+            const auto& b=scene.boat;
+            // Keep the focus aboard, with a damped fraction of deck roll
+            // on the longer chase boom so it cannot dive through the water.
+            const auto mount=b.rotation(.42f);
+            up=Vector3Transform({0,0,1},mount);
+            // Include the lowered long-tail drive in the default view.
+            const float aft=std::min(.9f,.38f*scene.boat.shaft);
+            const auto focus=Vector3Transform({-aft,0,.53f},mount);
+            target=Vector3Add(scene.boatPosition(),Vector3Scale(focus,test_stand::unitsPerMeter));
+            distance=boatZoom*test_stand::unitsPerMeter;
+            const auto arm=Vector3Transform({-std::cos(boatOrbit)*std::cos(boatHeight),
+                -std::sin(boatOrbit)*std::cos(boatHeight),std::sin(boatHeight)},mount);
+            eye=Vector3Add(target,Vector3Scale(arm,distance));
+            eye.z=std::max(eye.z,scene.boatPosition().z+.32f*test_stand::unitsPerMeter);
         }
+        cameraUp=Vector3Normalize(Vector3Lerp(cameraUp,up,1-std::exp(-uiInput.seconds*12.f)));
         const auto pose = cameraMotion.advance({eye, target}, uiInput.seconds);
         eye = pose.eye;
         target = pose.focus;
         rayEye = eye;
         rayForward = Vector3Normalize(Vector3Subtract(target, eye));
-        rayRight = Vector3Normalize(Vector3CrossProduct(rayForward, {0, 0, 1}));
+        rayRight = Vector3Normalize(Vector3CrossProduct(rayForward, cameraUp));
         rayUp = Vector3CrossProduct(rayRight, rayForward);
         rayAspect = float(aspect);
         cameraReady = !cameraMotion.moving();
-        const auto view = MatrixLookAt(eye, target, {0, 0, 1});
+        const auto view = MatrixLookAt(eye, target, cameraUp);
         // Far enough for the hills round the bay.
         const auto projection = MatrixPerspective(2 * halfFov, aspect, 0.10, distance + 1400);
         viewProjection = MatrixMultiply(view, projection);
@@ -2073,7 +2226,7 @@ struct VulkanEngineView::Impl {
         canRedo = data.canRedo;
         if (profiling != data.capture.active()) {
             profiling = data.capture.active();
-            cameraMotion.redirect();
+            if (profiling && (anchor == Anchor::console || anchor == Anchor::desk)) setAnchor(Anchor::engine);
             panelCapture = chromeCapture = dragging = false;
             dialogue.dismiss();
         }
@@ -2126,7 +2279,7 @@ struct VulkanEngineView::Impl {
         shutter::Samples samples{};
         float subframePhase = 0;
         const double interval = havePreviousState ? state.time_s - previousState.time_s : 0.0;
-        if (!mainMenu && overlaysVisible && !profiling) {
+        if (!mainMenu && overlaysVisible && !profiling && !scene.boat.aboard) {
             if (!scene.getXRay() || !scene.getEngineerEnabled()) dialogue.endInspection();
             if (!scene.getEngineerEnabled() || !airflow || interval < 0 || state.model != previousState.model) {
                 dialogue.resetWind();
@@ -2227,10 +2380,13 @@ struct VulkanEngineView::Impl {
         createUi(data, gui);
         uploadUi();
         glassDrawOrder.clear();
-        if (glassCount > 0) {
+        // Non-overlapping water cells need no per-frame triangle sort.
+        // They are behind the workshop's transparent cutaway.
+        const auto sortedStart=uint32_t(scene.getSortedGlassStart());
+        if (sortedStart < total) {
             const auto& vp = camera.viewProjection.v;
             const Vector3 forward{vp[3], vp[7], vp[11]};  // clip-space w is camera depth
-            for (uint32_t i = glassStart; i < total; i += 3) {
+            for (uint32_t i = sortedStart; i < total; i += 3) {
                 const Vector3 sum = Vector3Add(Vector3Add(vertices[i].position, vertices[i + 1].position),
                                                vertices[i + 2].position);
                 glassDrawOrder.emplace_back(Vector3DotProduct(sum, forward), i);
@@ -2241,8 +2397,8 @@ struct VulkanEngineView::Impl {
         const auto bytes = (vertices.size() + moving.size()) * stride;
         ensureVertexCapacity(bytes);
         auto* vertexData = static_cast<std::byte*>(device->mapMemory(*vertexMemory, 0, bytes));
-        std::memcpy(vertexData, vertices.data(), glassStart * stride);
-        auto* glassData = vertexData + glassStart * stride;
+        std::memcpy(vertexData, vertices.data(), sortedStart * stride);
+        auto* glassData = vertexData + sortedStart * stride;
         for (const auto& entry : glassDrawOrder) {
             std::memcpy(glassData, vertices.data() + entry.second, 3 * stride);
             glassData += 3 * stride;
@@ -2430,9 +2586,17 @@ struct VulkanEngineView::Impl {
     }
 };
 
-VulkanEngineView::VulkanEngineView(const std::filesystem::path& avatarPath, std::optional<bool> clothSkirt)
-    : impl(std::make_unique<Impl>(avatarPath, clothSkirt)) {}
+VulkanEngineView::VulkanEngineView(const std::filesystem::path& avatarPath, std::optional<bool> clothSkirt, const std::filesystem::path& boatEngine)
+    : impl(std::make_unique<Impl>(avatarPath, clothSkirt)) {
+    if (!boatEngine.empty()) {
+        try { impl->scene.boat.install(boatEngine); }
+        catch (const std::exception& e) { std::cerr << "Boat unavailable: " << e.what() << '\n'; }
+    }
+}
 VulkanEngineView::~VulkanEngineView() = default;
+void VulkanEngineView::fitBoat(const engine_document::BasicDocument<float>& document) {
+    impl->scene.boat.install(document);
+}
 std::optional<std::filesystem::path> VulkanEngineView::chooseEngineFile(bool save) {
     // Otherwise GLFW minimizes the fullscreen owner when the modal dialog
     // gets focus, which can hide the dialog along with it.
@@ -2451,6 +2615,15 @@ void VulkanEngineView::inspect(engine_document::MeasuredAssembly drawing, bool r
     impl->loadedPlate = -1;
 }
 bool VulkanEngineView::inMainMenu() const { return impl->mainMenu; }
+spatial::LaunchSound VulkanEngineView::launchSound() const {
+    const auto& boat=impl->scene.boat;
+    if (!boat.aboard || !boat.ignition) return {};
+    const auto centre=Vector3Scale(impl->scene.boatPosition(),1.f/test_stand::unitsPerMeter);
+    const auto source=Vector3Add(centre,Vector3Transform({workshop::LaunchHull::transom,0,boat.pivot},boat.rotation()));
+    return {{source.x,source.y,source.z},
+            boat.rpm*boat.firingsPerRev/60,boat.throttle};
+}
+
 spatial::Listener VulkanEngineView::audioListener() const {
     const auto point = [](Vector3 v, float scale = 1.f) -> spatial::Point {
         return {v.x / scale, v.y / scale, v.z / scale};
@@ -2461,7 +2634,7 @@ spatial::Listener VulkanEngineView::audioListener() const {
     const float floor = hall.hallMin.z / u;
     const auto ears = impl->cameraMotion.listener();
     const auto forward = Vector3Normalize(Vector3Subtract(ears.focus, ears.eye));
-    const auto right = Vector3Normalize(Vector3CrossProduct(forward, {0, 0, 1}));
+    const auto right = Vector3Normalize(Vector3CrossProduct(forward, impl->cameraUp));
     return {point(ears.eye, u), point(right), point(forward), point(Vector3CrossProduct(right, forward)),
             point(impl->surfaces[station].center, u), point(impl->surfaces[2].center, u),
             {hall.hallMax.x / u + 3, 3, floor - .5f}, {-8, hall.hallMin.y / u + .7f, floor + 1},

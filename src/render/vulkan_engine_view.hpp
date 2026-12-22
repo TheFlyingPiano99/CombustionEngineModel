@@ -11,7 +11,7 @@
 #include "workshop/view_settings.hpp"
 #include "workshop/dialogue.hpp"
 
-namespace engine_document { struct MeasuredAssembly; }
+namespace engine_document { struct MeasuredAssembly; template<class T> struct BasicDocument; }
 class CFD_simulation;
 class GUI;
 struct EngineControlInput;
@@ -22,14 +22,17 @@ class VulkanEngineView {
 public:
     // The engineer is the VRM avatar at avatarPath (the bundled one when empty); see EngineScene. Dropping a
     // .vrm file onto the window swaps her for that avatar.
-    explicit VulkanEngineView(const std::filesystem::path& avatarPath = {}, std::optional<bool> clothSkirt = {});
+    explicit VulkanEngineView(const std::filesystem::path& avatarPath = {}, std::optional<bool> clothSkirt = {},
+                              const std::filesystem::path& boatEngine = {});
     ~VulkanEngineView();
+    void fitBoat(const engine_document::BasicDocument<float>& document);
     bool isOpen() const;
     bool inMainMenu() const;
     void inspect(engine_document::MeasuredAssembly drawing, bool resumeStand);
     std::optional<std::filesystem::path> chooseEngineFile(bool save);
     const WorkshopPower& workshopPower() const;
     spatial::Listener audioListener() const;
+    spatial::LaunchSound launchSound() const;
     workshop::SpeechCue speechCue() const;
     void restoreRadio(bool on, float volume, const workshop_radio::Tuning& tuning);
     const workshop_radio::Tuning& radioTuning() const;

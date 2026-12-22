@@ -183,6 +183,11 @@ struct PropellerParameters {
 
     void selectBlade(BladeType type) {
         bladeType = type;
+        if (type == BladeType::marine) {
+            diameter_m = T(.114); bladeCount = 3; pitchToDiameter = T(.085)/diameter_m;
+            chordScale = 1; material = BladeMaterial::bronze;
+            variablePitch = false; spinner = SpinnerShape::none;
+        }
         const auto plan = prop_drawing::get(type);
         if (!plan.stations.empty()) {
             material = plan.material;
@@ -200,11 +205,13 @@ struct PropellerParameters {
     };
 
     // Integrate all blades, including the shanks inside the aerodynamic root. The area factor
-    // is the integral of the full bladeProfile thickness across unit chord. Slender strips:
-    // dm = density * area * dr, dI = r^2 dm. Changing collective rotates, not resizes, a strip.
+    // is the integral of the full bladeProfile thickness across unit chord.
+    // Include the finite tangential extent of the section about its pitch axis
+    // at design pitch. Collective changes do not rebuild the mass properties.
     BladeMass bladeMass() const {
         const T density = material == BladeMaterial::wood ? T(650)
                         : material == BladeMaterial::composite ? T(1550)
+                        : material == BladeMaterial::bronze ? T(8700)
                         : material == BladeMaterial::dural ? T(2780) : T(2700);
         constexpr T areaFactor = T(10 * (.2969 * 2 / 3 - .126 / 2 - .3516 / 3 + .2843 / 4 - .1036 / 5));
         const T radius = diameter_m / T(2);
@@ -222,7 +229,19 @@ struct PropellerParameters {
                     ? areaFactor * T(shape.thicknessRatio) : T(sectionArea(shape)));
                 const T dm = T(bladeCount) * density * area * step * radius;
                 total.mass_kg += dm;
-                total.polar_kgm2 += dm * (radius * f) * (radius * f);
+                const T beta = bladeAngle(shape, pitchToDiameter);
+                const T along = std::cos(beta), normal = std::sin(beta);
+                T weight = 0, second = 0;
+                for (int k = 0; k < 16; ++k) {
+                    const float x = (k + .5f) / 16;
+                    const auto [camber, half, shift] = bladeProfile(shape, x);
+                    const T y = (T(x) - shape.axis)*along + camber*normal;
+                    const T dy = half*normal + shift*along;
+                    weight += half;
+                    second += half * (y*y + dy*dy/T(3));
+                }
+                const T width2 = weight > 0 ? chord*chord*second/weight : T(0);
+                total.polar_kgm2 += dm * ((radius*f)*(radius*f) + width2);
             }
         }
         return total;
@@ -334,12 +353,48 @@ public:
 
     bool isAirflowCoupled() const { return airflowActive; }
 
+    // A stationary test tank defaults to a fully submerged screw. The launch
+    // supplies disc immersion and axial speed from the swivel and hull motion.
+    void setWaterInflow(T wet, T axial) {
+        immersion = std::clamp(wet,T(0),T(1));
+        waterAdvance = axial;
+    }
+
     // Element forces at shaft speed omega with the current inflow.
     void calculateLoads(T omega_rad_s) {
         const T sense = omega_rad_s < T(0) ? T(-1) : T(1);
         const T spin = std::abs(omega_rad_s);
         const T blades = T(p.bladeCount);
         thrust_N = torque_Nm = T(0);
+        if (p.bladeType == BladeType::marine) {
+            // Marine blade-element / momentum closure. The grid supplies the
+            // upstream current; solve sub-grid induction at each annulus. With
+            // linearised section lift, dT = 4*pi*r*rho*vi*(Va+vi)*dr gives
+            // vi^2+(Va+k)*vi-k*(U*tan(beta)-Va)=0. Keep profile drag even
+            // near zero slip; when towed faster than pitch speed the screw
+            // can drive the shaft instead of braking it.
+            const T density = std::lerp(p.airDensity_kg_m3,T(1000),immersion);
+            const T va = sense*waterAdvance;
+            for (auto& s : stations) {
+                const T u = spin*s.radius_m;
+                const T beta = s.pitchAngle_rad + pitchOffset_rad;
+                const T slip = u*std::tan(beta) - va;
+                const T k = blades*s.chord_m*T(5.2)*spin/(8*std::numbers::pi_v<T>);
+                const T b = std::abs(va)+k;
+                const T vi = std::copysign((std::sqrt(b*b + T(4)*k*std::abs(slip))-b)/T(2),slip);
+                const T axial = va + vi;
+                const T w = std::hypot(u,axial);
+                const T cl = std::clamp(T(5.2)*(beta-std::atan2(axial,u)),T(-1.25),T(1.25));
+                const T cd = T(.012) + T(.024)*cl*cl;
+                const T force = sense*T(.5)*density*w*s.chord_m*s.width_m*blades;
+                s.thrust_N = force*(cl*u-cd*axial);
+                s.tangential_N = force*(cl*axial+cd*u);
+                thrust_N += s.thrust_N;
+                torque_Nm -= s.radius_m*s.tangential_N;
+            }
+            speed_rad_s = omega_rad_s;
+            return;
+        }
         for (auto& s : stations) {
             // Mirrored for reverse rotation, as if the sections were symmetric.
             const T axial = sense * (p.flightSpeed_m_s + s.inflow_m_s);
@@ -367,6 +422,7 @@ public:
     void advance(T dt) {
         time_s += double(dt);
         updatePitch(dt);
+        if (p.bladeType == BladeType::marine) return; // no water thrust in the hangar air grid
         for (auto& s : stations) {
             s.meanThrust_Ns += s.thrust_N * dt;
             s.meanTangential_Ns += s.tangential_N * dt;
@@ -602,6 +658,7 @@ private:
     double time_s = 0;
     T averagedTime_s = T(0);
     T hubX_m = T(0);
+    T immersion = T(1), waterAdvance = T(0);
     T speed_rad_s = T(0);
     T thrust_N = T(0);
     T torque_Nm = T(0);

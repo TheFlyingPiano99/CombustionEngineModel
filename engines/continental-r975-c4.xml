@@ -1,6 +1,6 @@
 <?xml version='1.0' encoding='utf-8'?>
 <engine version="1">
-  <assembly name="Continental R975-C4" model="v12" intake="2" throttle="20" throttleOpening="0.13" mixture="0.8" crankInertia="0.95" crankFriction="0.035" crankAngle_rad="0" crankSpeed_rad_s="0" hubShaftInertia="0.32" shaftFriction="0" ratio="1" hubX_m="0.85" pitchMode="constantSpeed" governorRPM="2400" commandedOffset_rad="0">
+  <assembly name="Continental R975-C4" model="v12" intake="2" throttle="20" throttleOpening="0.13" mixture="0.8" crankInertia="0.95" crankFriction="0.035" crankAngle_rad="0" crankSpeed_rad_s="0" hubShaftInertia="0.30235" shaftFriction="0" ratio="1" hubX_m="0.39" pitchMode="constantSpeed" governorRPM="2400" commandedOffset_rad="0">
     <ranges tachometerMaximum_rpm="5500" tachometerStep_rpm="500" tachometerGreenFrom_rpm="900" tachometerGreenTo_rpm="2300" tachometerRedFrom_rpm="2500" overspeedWarning_rpm="2850" powerMaximum_kW="500" powerStep_kW="100" fuelFlowMaximum_kg_h="250" fuelFlowStep_kg_h="50" governorMaximum_rpm="2400" />
     <exhaustPipes>
       <item value="0" />
@@ -1288,7 +1288,7 @@
               <item value="0" />
             </from_m>
             <to_m>
-              <item value="0.85" />
+              <item value="0.39" />
               <item value="0" />
               <item value="0" />
             </to_m>

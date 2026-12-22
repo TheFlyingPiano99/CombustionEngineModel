@@ -1,0 +1,57 @@
+#pragma once
+#include "engine/engine_scene_state.hpp"
+#include "workshop/canal_water.hpp"
+#include "workshop/launch_hull.hpp"
+#include <filesystem>
+#include <memory>
+#include "mechanics/propeller.hpp"
+
+namespace engine_document { template<class T> struct BasicDocument; }
+
+namespace workshop {
+// Horizontal metres from the near quay; +x across the canal. Local +x points
+// to the bow. The entire motor swivels on one transom pivot.
+struct FishingBoat {
+    static constexpr float dockX = 10, pivot = LaunchHull::pivot;
+    LaunchHull hull;
+    // Positive pitch lifts the bow, positive roll lifts port.
+    float sway=0, heave=0, pitch=0, roll=0;
+    float heaveRate=0, pitchRate=0, rollRate=0;
+    Matrix attitude(float fraction=1) const {
+        return MatrixMultiply(MatrixRotateX(fraction*roll),MatrixRotateY(-fraction*pitch));
+    }
+    Matrix rotation(float fraction=1) const {
+        return MatrixMultiply(attitude(fraction),MatrixRotateZ(heading));
+    }
+    float originHeight() const { return heave+hull.cg.z-Vector3Transform(hull.cg,attitude()).z; }
+    float groundSpeed() const { return std::hypot(speed,sway); }
+    float shaft = 0, pullDuration = 0, firingsPerRev = 1;
+    EngineSceneState<float> rotor{};
+    PropellerParameters<float> propeller;
+    struct Load { float thrust, torque, wet; };
+    struct Controls {
+        float throttle = 0, steer = 0, trim = 0;
+        bool pull = false, kill = false, paddle = false;
+    };
+    float x = dockX, y = 0, heading = 1.5707963f, speed = 0, yaw = 0;
+    float tilt = .14f, steer = 0, throttle = 0, rpm = 0, spin = 0, pull = 0, time = 0;
+    bool aboard = false, ignition = false;
+    Load load{};
+    CanalWater water;
+    float inletSpeed = 0;
+    std::shared_ptr<const EngineLayout<float>> layout;
+    FishingBoat();
+    ~FishingBoat();
+    void install(const std::filesystem::path& file);
+    void install(const engine_document::BasicDocument<float>& document);
+    void advance(float dt, Controls keys);
+    float dockDistance() const { return std::hypot(x-dockX,y); }
+    static constexpr float dockRadius = 6;
+    bool nearDock() const { return dockDistance() <= dockRadius; }
+    void dock();
+private:
+    void stepHull(float dt, bool paddle);
+    struct Motor;
+    std::unique_ptr<Motor> motor;
+};
+}

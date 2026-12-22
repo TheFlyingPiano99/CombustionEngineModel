@@ -14,6 +14,11 @@ namespace spatial {
         bool operator==(const Listener&) const = default;
     };
 
+    struct LaunchSound {
+        Point position{};
+        float firingHz{}, load{};
+    };
+
     enum Source { exhaustA, exhaustB, propeller, starter, blower, boost, primer, auxiliary,
                   fuel, oil, water, contact, oilSpray, coolantSpray, sourceCount };
     using Positions = std::array<Point, sourceCount>;

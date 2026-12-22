@@ -391,7 +391,8 @@ int main(int argc, char** argv) {
         std::string status = audio.isPlaybackAvailable() ? "" : "No audio output device available, running silently";
 #ifdef ENGINE_VULKAN_VIEW
         workshop_radio::Player radio(executableDirectory / "music");
-        auto engineView = std::make_unique<VulkanEngineView>(avatarOptions.avatar, avatarOptions.clothSkirt);
+        auto engineView = std::make_unique<VulkanEngineView>(avatarOptions.avatar, avatarOptions.clothSkirt,
+            executableDirectory / "engines" / "canal-launch.xml");
         engineView->restoreRadio(preferences.powered, preferences.radioVolume, preferences.tuning);
         WorkshopPower workshopPower = engineView->workshopPower();
         bool radioOn = preferences.powered;
@@ -474,11 +475,9 @@ int main(int argc, char** argv) {
             auto input = gui.readInput(engine.getMagnetoCount(), engine.getCoolantState().has_value());
 #endif
 
-            if (capture.active()) {
-                const bool cancel = input.cancelProfile;
-                input = {};
-                input.cancelProfile = cancel;
-            }
+            // The console and desk are locked during a sweep. Preserve workshop
+            // controls (camera, avatar, sound, radio); the test owns its air sample.
+            if (capture.active()) input.atmosphere.reset();
             if (input.atmosphere) air = *input.atmosphere;
             if (input.profileStep) profiles.cycle(input.profileStep);
             if (input.deleteProfile) profiles.eraseSelected();
@@ -528,6 +527,7 @@ int main(int argc, char** argv) {
                 } else if (target->kind == Kind::propeller) {
                     input.applyPropeller = target->propeller.propeller;
                     input.appliedRatio = target->propeller.ratio;
+                    input.appliedHubX_m = target->propeller.hubX;
                     input.appliedGovernorMaximum_rpm = target->propeller.maximumRPM;
                 } else if (target->kind == Kind::design) rebuild = true;
             } else if (input.drawingBefore) {
@@ -563,14 +563,19 @@ int main(int argc, char** argv) {
                 const auto& next = *input.applyPropeller;
                 // Resize only the wake grid. Construct it before changing the live engine.
                 std::unique_ptr<CFD_simulation> resized;
-                if (next.diameter_m != profile.propeller.diameter_m) {
+                const float hubX = input.appliedHubX_m;
+                const float inertia = target ? target->propeller.inertia : propeller_controls::resizedInertia(profile,hubX);
+                const bool moved = hubX != profile.hubX_m;
+                if (moved || next.diameter_m != profile.propeller.diameter_m) {
                     resized = std::make_unique<CFD_simulation>(test_stand::airflowSettings(
                         profile.model, next.diameter_m, test_stand::makeEngineer(profile.model, next.diameter_m),
-                        *engine.getEngineLayout(), {}, next.spinner, profile.hubX_m, next.hubGeometry()));
+                        *engine.getEngineLayout(), {}, next.spinner, hubX, next.hubGeometry()));
                     resized->setAtmosphere(air);
                     resized->start();
                 }
-                engine.reconfigurePropeller(next);
+                if (moved) engine.reconfigurePropeller(next,std::pair{hubX,inertia});
+                else engine.reconfigurePropeller(next);
+                propeller_controls::setShaft(profile,hubX,inertia);
                 if (resized) {
                     engine.setPropellerAirflowCoupling(resized->getCoupling());
                     airflow->stop();
@@ -589,7 +594,7 @@ int main(int argc, char** argv) {
                 }
                 profile.ratio = input.appliedRatio;
                 profile.propeller = next;
-                audio.setBladeCount(next.bladeCount);
+                audio.setPropeller(next.bladeCount,hubX);
                 if (target) {
                     target->propeller.restore(profile);
                     if (next.variablePitch) {
@@ -600,6 +605,17 @@ int main(int argc, char** argv) {
                 }
                 changed = true;
                 status = "Propeller configuration applied";
+#ifdef ENGINE_VULKAN_VIEW
+                if (input.fitToBoat) {
+                    auto fitted = profile;
+                    fitted.design = editor.getDesign();
+                    fitted.layout = *engine.getEngineLayout();
+                    fitted.mixture = engine.getMixture();
+                    propeller_controls::capture(engine,fitted);
+                    engineView->fitBoat(fitted);
+                    status = "Fitted to launch: " + fitted.name;
+                }
+#endif
             } catch (const std::exception& error) {
                 status = error.what();
             }
@@ -878,6 +894,12 @@ int main(int argc, char** argv) {
             // Readings: consistent snapshots of the pipes, flows averaged over whole intake pulses
             data.engineName = profile.name;
             data.propellerDesign = profile.propeller;
+            data.hubX_m = profile.hubX_m;
+            data.shaftStart_m = propeller_controls::shaftStart(profile);
+            data.pullStarter = profile.starter && profile.starter->pullDuration_s > 0;
+#ifdef ENGINE_VULKAN_VIEW
+            data.independentIgnition = !profile.electrical && !profile.inertiaStarter;
+#endif
             data.ranges = profile.ranges;
             // Expand only the displayed scale; the design's red arc and warning stay put.
             if (profile.propeller.variablePitch && data.ranges.governorMaximum_rpm > data.ranges.tachometerMaximum_rpm) {
@@ -1053,7 +1075,7 @@ int main(int argc, char** argv) {
             preferences.tuning = engineView->radioTuning();
             radio.update(radioOn, !engineView->inMainMenu(), engineView->getRadioFrequency_kHz(), radioSupply,
                          workshopPower.volume, listener, ambience * ambience, engineView->speechCue(),
-                         liveRadio, engineView->isRadioFM(), radioLocation);
+                         liveRadio, engineView->isRadioFM(), radioLocation, engineView->launchSound());
             if (input.viewSettings) engineView->setSettings(*input.viewSettings);
             data.viewSettings = engineView->getSettings();
             data.viewRanges = engineView->getRanges();

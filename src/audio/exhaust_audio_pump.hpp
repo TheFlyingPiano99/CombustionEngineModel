@@ -72,7 +72,10 @@ public:
         const std::scoped_lock lock(mutex);
         listener = pose;
     }
-    void setBladeCount(unsigned count) { pendingBlades = count; }
+    void setPropeller(unsigned count, float hubX) {
+        propellerX = hubX;
+        pendingBlades = count;
+    }
     void switchClick(bool paused) { audio.switchClick(); pausedClick = paused; }
     bool isPlaybackAvailable() const { return audio.isPlaybackAvailable(); }
 
@@ -94,6 +97,7 @@ public:
             audio.configurePropeller(float(prop->diameter_m), prop->bladeCount);
         }
         positions = soundPositions(*engine.getEngineLayout(), exhaustPipes, hubX);
+        propellerX = hubX;
         stopRequested = false;
         samplePeriod_s = samplePeriod;
         thread = std::thread([this, &engine] { run(engine); });
@@ -136,6 +140,7 @@ private:
                     const std::scoped_lock lock(mutex);
                     pose = listener;
                 }
+                positions[spatial::propeller][0] = propellerX;
                 audio.placeSources(pose, positions);
                 if (engine.takeRecordedPressureSamples(samples, &flow, &firstBank) == 0) {
                     if (pausedClick.exchange(false)) audio.playPausedClick();
@@ -203,6 +208,7 @@ private:
     spatial::Listener listener;
     std::thread thread;
     std::atomic<unsigned> pendingBlades{0};
+    std::atomic<float> propellerX{0};
     std::atomic<bool> pausedClick{false};
     std::atomic<bool> stopRequested{false};
     double samplePeriod_s = 1e-5;   // set before the thread starts

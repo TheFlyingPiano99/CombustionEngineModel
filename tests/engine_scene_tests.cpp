@@ -1,5 +1,6 @@
 #include "editor/engine_document.hpp"
 #include "render/engine_scene.hpp"
+#include "render/pipe_joints.hpp"
 #include <iostream>
 
 namespace {
@@ -45,7 +46,15 @@ namespace {
 
 int main(int argc, char** argv) try {
     require(argc == 2, "Expected engine directory");
+    PipeRoute<float> a{PipeRole::oil,{},{{0,0,0},{.1f,0,0}},.01f};
+    PipeRoute<float> b{PipeRole::oil,{},{{.1f,0,0},{.1f,.1f,0}},.01f};
+    PipeRoute<float> elbow{PipeRole::oil,{},{{.08f,0,0},{.1f,0,0},{.1f,.02f,0}},.01f};
+    pipe_mesh::seat(a,elbow);
+    pipe_mesh::seat(b,elbow);
+    require(a.path_m.back()[0]>.08f && a.path_m.back()[0]<.09f &&
+            b.path_m.front()[1]>.01f && b.path_m.front()[1]<.02f,"Elbow must replace both square ends");
     auto scene = std::make_unique<EngineScene>();
+    scene->boat.install(std::filesystem::path(argv[1]) / "canal-launch.xml");
     scene->setEngineerEnabled(false);
     scene->setSmokeLines(false);
     scene->setWing(false);
@@ -63,6 +72,14 @@ int main(int argc, char** argv) try {
         state.propellerAngle_rad = 1.2f;
         const Vector3 hub{state.propellerHubX_m * u, 0, 0};
         const auto mount = doc.propeller.hubGeometry();
+        if (name == "continental-r975-c4") {
+            // The direct-drive hub sits just beyond the tapered nose, not at the V12 stand datum.
+            float nose = 0;
+            for (const auto& part : layout.shell)
+                nose = std::max({nose, part.a_m[0], part.b_m[0]});
+            const float gap = state.propellerHubX_m - mount.rear * state.propellerDiameter_m * .5f - nose;
+            require(gap > 0 && gap < .06f, "Radial hub must clear the nose without a long extension");
+        }
         require(shaft->to_m[0] >= state.propellerHubX_m - mount.rear * state.propellerDiameter_m * .5f,
                 "Stock shaft must reach the hub back plate");
         require(Vector3Distance(Vector3Transform(hub, scene->getPropellerTransform(state)), hub) < 1e-5f,
@@ -88,6 +105,20 @@ int main(int argc, char** argv) try {
         require(!hasShaft(*scene, *shaft), "Hidden drive still visible");
         scene->setXRayGroups({});
 
+        if (doc.propeller.bladeType==BladeType::marine) {
+            scene->boat.aboard=true;
+            scene->boat.advance(.02f,{});
+            const auto& view=scene->build(state);
+            const auto first=view.begin()+scene->getGlassVertexStart();
+            const auto end=view.begin()+scene->getSortedGlassStart();
+            require(first<end && std::none_of(view.begin(),first,[](const auto& v){return v.material.w<=-4;}),
+                    "Opaque geometry must not hide the submerged shaft");
+            const auto surface=std::find_if(first,end,[](const auto& v){return v.material.w==-5;});
+            require(surface!=end && std::any_of(surface,end,[&](const auto& v){
+                return std::abs(v.position.z-surface->position.z)>.01f*u;
+            }),"Depth-aware water surface must contain wave relief");
+            scene->boat.dock();
+        }
         const auto removed = *shaft;
         auto stripped = std::make_shared<EngineLayout<float>>(layout);
         std::erase_if(stripped->shafts, [](const auto& s) { return s.role == ShaftRole::propeller; });

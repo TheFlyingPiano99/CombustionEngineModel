@@ -12,6 +12,8 @@
 #include "editor/engine_editor.hpp"
 #include "engine/engine_scene_state.hpp"
 #include "workshop/hangar.hpp"
+#include "workshop/fishing_boat.hpp"
+#include "workshop/fishing_game.hpp"
 #include "workshop/test_stand.hpp"
 #include "workshop/view_settings.hpp"
 
@@ -54,6 +56,9 @@ struct CharacterVertex {
 
 class EngineScene {
 public:
+    workshop::FishingBoat boat;
+    workshop::FishingGame fishing;
+    Vector3 boatPosition() const;
     // Loads the engineer's VRM avatar - the given file, or the bundled one when empty; without an avatar a
     // procedural engineer stands on the test stand. The avatar's own clothes are blown by the wind; the extra
     // simulated cloth skirt is only sewn to her hips when clothSkirt asks for it.
@@ -134,6 +139,7 @@ public:
     std::size_t getDustVertexStart() const { return dustVertexStart; }
     std::size_t getPropellerVertexStart() const { return propellerVertexStart; }
     std::size_t getGlassVertexStart() const { return glassVertexStart; }
+    std::size_t getSortedGlassStart() const { return sortedGlassStart; }
     // The last build's moving parts at rest in the engine block's frame - the propeller (part 0) first - and the
     // transforms that move each part (by EngineSceneVertex::part) to a state's moment and place it with that
     // state's block pose: for motion-blur sub-frames between builds.
@@ -209,6 +215,8 @@ private:
     void resetCables(const EngineSceneState<float>& state, float propellerDiameter_m);
     void resetHangar(const EngineSceneState<float>& state, float propellerDiameter_m);
     void advanceHangar(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow);
+    void buildFishingBoat(std::vector<EngineSceneVertex>& mesh) const;
+    void buildCanal(std::vector<EngineSceneVertex>& mesh) const;
     void buildHangarStatic(const EngineSceneState<float>& state);
     void buildHangar(std::vector<EngineSceneVertex>& mesh, const EngineSceneState<float>& state) const;
     void resetFuelSupply(const EngineSceneState<float>& state);
@@ -287,7 +295,7 @@ private:
     std::optional<engine_editor::PartRef> selection;
     std::vector<EngineSceneVertex> translucentEngine;   // editor highlight and fallback smoke, drawn with the dust
     std::vector<EngineSceneVertex> xrayGlassMesh;
-    std::size_t glassVertexStart = 0;
+    std::size_t glassVertexStart = 0, sortedGlassStart = 0;
     float rakeHeight_m = 1.35f;
     std::array<float, 2> smokeRakeOffset_m{0, .52f};
     bool smokeRakeHorizontal = false;
@@ -334,6 +342,7 @@ private:
     std::vector<Vector3> mainsFeed, windingFeed, bridgeFeed, regulatorFeed;
     double supplyDash_m = 0;
     std::vector<double> wireDashDistance_m;
+    std::vector<PipeRoute<float>> seatedPipes;
     std::optional<FuelSupplyRoutes<float>> fuelRoutes;
     hangar::Rope fuelHose;
     LayoutPoint<float> fuelTankCentre_m{}, fuelTankHalf_m{}, fuelTankOutlet_m{};

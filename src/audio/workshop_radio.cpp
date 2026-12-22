@@ -94,6 +94,7 @@ namespace workshop_radio {
             workshop::SpeechCue speech;
             bool live = false, isFM = false;
             Location position;
+            spatial::LaunchSound launch;
         };
 
         explicit Impl(std::filesystem::path path) : directory(std::move(path)), worker([this](std::stop_token stop) {
@@ -124,6 +125,8 @@ namespace workshop_radio {
             Ambience harbor(ambient / "harbor.mp3", .058f), shop(ambient / "metalshop.mp3", .032f);
             float ambientGain = 0, targetGain = 0;
             spatial::Voice speaker(Receiver::sampleRate), engineer(Receiver::sampleRate);
+            spatial::Voice outboard(Receiver::sampleRate);
+            float firing=0, targetFiring=0, motorGain=0, targetMotor=0, phase=0;
             DialogueVoice voice(Receiver::sampleRate);
             spatial::Room room(Receiver::sampleRate);
             std::array<float, Receiver::sampleRate / 100> block{};
@@ -136,6 +139,18 @@ namespace workshop_radio {
                     mix += harbor.process(ambientGain);
                     mix += shop.process(ambientGain);
                     mix += engineer.process(voice.sample());
+                    // Band-limited exhaust pulse train, phase-continuous
+                    // across simulation frames and camera transitions.
+                    if (targetMotor>0 || motorGain>.00001f) {
+                        firing += .002f*(targetFiring-firing);
+                        motorGain += .001f*(targetMotor-motorGain);
+                        phase += firing/Receiver::sampleRate;
+                        phase -= std::floor(phase);
+                        const float wave=std::sin(6.2831853f*phase);
+                        const float pulse=wave*(1.9f-1.2f*wave*wave)+.55f*std::sin(12.56637f*phase)
+                                         +.28f*std::sin(25.13274f*phase);
+                        mix += outboard.process(motorGain*pulse);
+                    }
                     const auto ears = room.process(mix);
                     for (float ear : {ears.left, ears.right})
                         stereo[index++] = static_cast<std::int16_t>(32767 * std::clamp(ear, -1.f, 1.f));
@@ -176,6 +191,11 @@ namespace workshop_radio {
                 speaker.place(current.listener, current.listener.radio);
                 engineer.place(current.listener, current.listener.engineer);
                 voice.setCue(current.speech);
+                if (current.launch.firingHz>0) {
+                    outboard.place(current.listener,current.launch.position);
+                    targetFiring=std::min(1800.f,current.launch.firingHz);
+                }
+                targetMotor=current.audible && current.launch.firingHz>5 ? .13f+.24f*current.launch.load : 0;
                 harbor.place(current.listener, current.listener.quay);
                 shop.place(current.listener, current.listener.bench);
                 targetGain = current.audible ? current.ambience : 0;
@@ -266,9 +286,9 @@ namespace workshop_radio {
     Player::~Player() = default;
     void Player::update(bool on, bool audible, float frequency_kHz, float supply, float volume,
                         spatial::Listener listener, float ambience, workshop::SpeechCue speech,
-                        bool live, bool isFM, Location location) {
+                        bool live, bool isFM, Location location, spatial::LaunchSound launch) {
         const std::scoped_lock lock(impl->mutex);
-        impl->controls = {on, audible, frequency_kHz, supply, volume, listener, ambience, speech, live, isFM, location};
+        impl->controls = {on, audible, frequency_kHz, supply, volume, listener, ambience, speech, live, isFM, location, launch};
     }
     Dial Player::directory() const { return impl->stream.directory(); }
     std::string Player::message() const {

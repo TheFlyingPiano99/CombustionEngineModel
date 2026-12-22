@@ -81,6 +81,12 @@ inline PropellerBladeStation bladeSection(BladeType type, float radius) {
         return {radius, chord/R, std::lerp(a.thickness,b.thickness,t), axis/chord,
                 std::lerp(a.angle,b.angle,t), std::lerp(a.lift,b.lift,t), type, j-1, t};
     }
+    if (type == BladeType::marine) {
+        // Broad swept ear, rounded outer edge and reinforced shank.
+        const float t = std::clamp((radius-.16f)/.84f,0.f,1.f);
+        return {radius, .58f*std::sqrt(std::max(.001f,1-std::pow((t-.42f)/.58f,2.f))),
+                .21f-.16f*t, .57f-.40f*t*t};
+    }
     auto s = propellerBladeStation(radius);
     switch (type) {
     case BladeType::paddle: s.chordFraction *= 1 + .55f * radius * radius; break;
@@ -129,6 +135,8 @@ struct PropellerHub {
 
 inline PropellerHub propellerHub(unsigned count, BladeType type, float chordScale,
                                  BladeMaterial material, bool variable, bool socketedWood = false) {
+    if (type == BladeType::marine)
+        return {.19f,.058f,.17f,.21f,.19f,false,variable};
     const bool wood = material == BladeMaterial::wood && !variable && !socketedWood;
     // The drawing begins outside the socket. Keep the circular shank independent
     // of the wide inner airfoil so it can still fit a multi-blade barrel.
@@ -161,6 +169,10 @@ inline BladeSpans bladeSpans(BladeType type) {
     const auto plan = prop_drawing::get(type);
     if (plan.stations.empty()) {
         for (auto s : propellerBladeStations) spans.radii[spans.count++] = s.radiusFraction;
+        if (type == BladeType::marine) {
+            spans.radii[0]=.19f;
+            spans.radii[1]=.238f;
+        }
     } else {
         spans.radii[spans.count++] = .1f;
         spans.radii[spans.count++] = .18f;

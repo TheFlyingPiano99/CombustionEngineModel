@@ -51,6 +51,7 @@ template<class T>
 struct StarterMotorParameters {
     T stallTorque_Nm = T(1500);
     T noLoadSpeed_rpm = T(300);                   // aircraft starters crank at roughly 100..300 rpm
+    T pullDuration_s{}; // Nonzero for a self-retracting cord, one stroke per press.
 
     T torque_Nm(T crankshaftSpeed_rad_s, T supply = T(1)) const {
         const T noLoadSpeed_rad_s = noLoadSpeed_rpm * std::numbers::pi_v<T> / T(30);
@@ -177,6 +178,7 @@ public:
         }
         EngineSceneState<T> state{};
         state.time_s = simulatedTime_s;
+        if (starter.pullDuration_s>0) state.pullStroke = pullRemaining_s/starter.pullDuration_s;
         state.block = engineBlock->getPose();
         state.propellerAngle_rad = driveshaft->getAngle_rad();
         state.propellerSpeed_rad_s = driveshaft->getSpeed_rad_s();
@@ -881,7 +883,8 @@ public:
     // Electric starter (see StarterMotorParameters); it acts at every step while engaged.
     void configureStarter(const StarterMotorParameters<T>& parameters) {
         if (!std::isfinite(parameters.stallTorque_Nm) || parameters.stallTorque_Nm < T(0)
-            || !std::isfinite(parameters.noLoadSpeed_rpm) || parameters.noLoadSpeed_rpm <= T(0)) {
+            || !std::isfinite(parameters.noLoadSpeed_rpm) || parameters.noLoadSpeed_rpm <= T(0)
+            || !std::isfinite(parameters.pullDuration_s) || parameters.pullDuration_s < T(0)) {
             throw std::invalid_argument("Starter needs a nonnegative stall torque and a positive no-load speed");
         }
         const auto lock = lockState();
@@ -898,12 +901,19 @@ public:
         if (engaged && !crankshaft) {
             throw std::logic_error("No crankshaft for the starter to turn!");
         }
+        if (engaged && !starterEngaged && pullRemaining_s <= 0) pullRemaining_s = starter.pullDuration_s;
         starterEngaged = engaged;
+    }
+
+    void cancelStarterPull() {
+        const auto lock = lockState();
+        starterEngaged = false;
+        pullRemaining_s = 0;
     }
 
     bool isStarterEngaged() const {
         const auto lock = lockState();
-        return starterEngaged;
+        return starter.pullDuration_s>0 ? pullRemaining_s>0 : starterEngaged;
     }
 
     // Torque the starter currently delivers to the crankshaft (0 when disengaged or overrun by the engine).
@@ -1635,9 +1645,18 @@ public:
                                     propeller->hasVariablePitch()};
     }
 
-    void reconfigurePropeller(const PropellerParameters<T>& parameters) {
+    void reconfigurePropeller(const PropellerParameters<T>& parameters,
+                              std::optional<std::pair<T,T>> shaft = {}) {
         const auto lock = lockState();
+        if (shaft && (!std::isfinite(shaft->first) || !std::isfinite(shaft->second) || shaft->second <= 0))
+            throw std::invalid_argument("Invalid output shaft");
         requirePropeller().reconfigure(parameters);
+        if (shaft) {
+            requirePropeller().setHubPosition_m(shaft->first);
+            driveshaft->setBareInertia_kgm2(shaft->second);
+            for (auto& part : layoutParts.shafts)
+                if (part.role == ShaftRole::propeller) part.to_m[0] = shaft->first;
+        }
         if (outsideAir) requirePropeller().setAir(outsideAir->density(), outsideAir->soundSpeed());
         fitGovernor();
         layoutCache.reset();
@@ -2343,7 +2362,7 @@ public:
     }
 
     T starterTorqueUnlocked() const {
-        if (!starterEngaged || !crankshaft) return T(0);
+        if (!crankshaft || (starter.pullDuration_s > 0 ? pullRemaining_s <= 0 : !starterEngaged)) return T(0);
         const T supply = electrics && !inertiaStarter ? electrics->starterSupplyFraction() : T(1);
         return starter.torque_Nm(crankshaft->getSpeed_rad_s(), supply);
     }
@@ -2500,6 +2519,7 @@ public:
         if (const T starterTorque_Nm = starterTorqueUnlocked(); starterTorque_Nm != T(0)) {
             crankshaft->applyTorque_Nm(starterTorque_Nm);
         }
+        if (pullRemaining_s > 0) pullRemaining_s = std::max(T(0),pullRemaining_s-timeStep_s);
         if (inertiaStarter && crankshaft) {
             stepInertiaStarterUnlocked(timeStep_s);
         }
@@ -2657,6 +2677,7 @@ public:
     T driveshaftExternalTorque_Nm = T(0);
     StarterMotorParameters<T> starter;
     bool starterEngaged = false;
+    T pullRemaining_s{};
     std::optional<InertiaStarter<T>> inertiaStarter;
     CoolantSystem<T>* chargeCooling = nullptr;
     std::optional<Supercharger<T>> supercharger;

@@ -700,6 +700,7 @@ namespace {
         }
         click(669, 138);
         click(890, 277);
+        click(890, 277); // NACA
         click(890, 277); // VE-7 D'
         click(1200, 409);
         click(1020, 601);
@@ -707,7 +708,8 @@ namespace {
         require(sockets && sockets->material == BladeMaterial::wood && sockets->socketedWood &&
                 !sockets->hubGeometry().integralWood && !sockets->variablePitch, "Separate fixed wooden blades");
         click(669, 138);
-        click(890, 277); // wrap from standard to the NACA drawing
+        click(890, 277); // water screw
+        click(890, 277); // NACA drawing
         click(1200, 211);
         click(1200, 409);
         click(890, 475);
@@ -729,6 +731,17 @@ namespace {
                 && applied->bladeType == BladeType::paddle && applied->material == BladeMaterial::composite && !applied->variablePitch
                 && applied->pitchToDiameter > .8f, "All five propeller controls must reach the simulation");
         gui.draw(data, true);
+        data.independentIgnition = true;
+        gui.update(data,0);
+        gui.draw(data,true);
+        click(669,138);
+        click(890,277);
+        click(1200,722);
+        gui.draw(data,true);
+        const auto launch = click(707,142);
+        require(launch.fitToBoat && launch.applyPropeller && launch.applyPropeller->bladeType == BladeType::marine &&
+                std::abs(launch.appliedHubX_m-1.91f)<.0001f, "Fit marine drive with edited shaft");
+        gui.draw(data,true);
         require(click(80, 236).schematicSelection == graph.nodes[0].part, "Left click selects");
         click(80, 236);
         require(pointer.escapeReserved, "Double click must begin editing");

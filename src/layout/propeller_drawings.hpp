@@ -6,11 +6,11 @@
 #include <span>
 
 // XML names are stable. The original profiles remain available for saved designs.
-enum class BladeType { standard, paddle, tapered, wooden, navyB, navyI, navyD, naca10 };
-enum class BladeMaterial { aluminium, composite, wood, dural };
+enum class BladeType { standard, paddle, tapered, wooden, navyB, navyI, navyD, naca10, marine };
+enum class BladeMaterial { aluminium, composite, wood, dural, bronze };
 inline constexpr std::array bladeNames{"STANDARD", "PADDLE", "TAPERED", "THICK",
-                                       "VE-7 B'", "VE-7 I", "VE-7 D'", "10-(3)(08)-03"};
-inline constexpr std::array materialNames{"ALUMINIUM", "COMPOSITE", "WOOD", "DURAL"};
+                                       "VE-7 B'", "VE-7 I", "VE-7 D'", "10-(3)(08)-03", "WATER SCREW"};
+inline constexpr std::array materialNames{"ALUMINIUM", "COMPOSITE", "WOOD", "DURAL", "BRONZE"};
 
 namespace prop_drawing {
     // See docs/propellers for the corresponding drawings and table numbers.

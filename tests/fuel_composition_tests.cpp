@@ -3035,6 +3035,17 @@ void bladeMassLoadsOnlyTheOutputShaft() {
     engine.reconfigurePropeller(p);
     require(p.bladeMass().polar_kgm2 > 2 * original.polar_kgm2 * 650 / 2700, "Broad tips must increase inertia");
     near(gear->getMomentOfInertia_kgm2(), shaft->getMomentOfInertia_kgm2() / 6.25, 1e-8, "Reflect inertia through reduction once");
+    for (const auto type : {BladeType::standard, BladeType::paddle, BladeType::tapered, BladeType::wooden,
+                            BladeType::navyB, BladeType::navyI, BladeType::navyD, BladeType::naca10, BladeType::marine}) {
+        auto fit = p;
+        fit.selectBlade(type);
+        engine.reconfigurePropeller(fit);
+        const auto blades = fit.bladeMass();
+        require(blades.polar_kgm2 > 0 && std::isfinite(blades.polar_kgm2), "Finite blade inertia");
+        near(shaft->getMomentOfInertia_kgm2(), hub + blades.polar_kgm2, 1e-8, "Each blade family loads the drive once");
+        near(gear->getMomentOfInertia_kgm2(), (hub + blades.polar_kgm2)/6.25, 1e-8, "Reflect each blade family");
+    }
+    engine.reconfigurePropeller(p);
     require(crank->getMomentOfInertia_kgm2() == bare && crank->getEffectiveMomentOfInertia_kgm2() == effective,
             "Blades must not change the crankshaft or piston inertia");
     engine.setClutchEngaged(false);

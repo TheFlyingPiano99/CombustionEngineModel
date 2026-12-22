@@ -84,7 +84,7 @@ namespace {
                             if ((key == "densityCompensated" || key == "fullBoost_kPa" || key == "boostDatum_kPa"
                                  || key == "forkBank" || key == "gasWallRate_per_s" || key == "pinionTeeth" || key == "drivenTeeth" || key == "additionalAdvance_rad"
                                  || key == "fullAdvanceThrottle" || key == "permanentDrive" || key == "steamSeparator"
-                                 || key == "capGauge_Pa" || key == "socketedWood" || key == "camRow" || key == "stageCount" || key == "fixedDrive" || key == "knuckleRadius_m"
+                                 || key == "capGauge_Pa" || key == "pullDuration_s" || key == "socketedWood" || key == "camRow" || key == "stageCount" || key == "fixedDrive" || key == "knuckleRadius_m"
                                  || key == "exhaustWidth_m" || key == "exhaustEdgeDrop") && !node.attribute(key.data())) return;
                             if ((key == "coolingLoop" || key == "ignitionLeads" || key == "chargeCooling" || key == "exhaustPort" || key == "reed") && !node.child(key.data())) return;
                         }

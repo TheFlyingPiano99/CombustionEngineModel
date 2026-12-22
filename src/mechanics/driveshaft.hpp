@@ -57,6 +57,7 @@ public:
     T getMomentOfInertia_kgm2() const {
         return momentOfInertia_kgm2 + (propeller ? propeller->getBladeInertia_kgm2() : T(0));
     }
+    void setBareInertia_kgm2(T inertia) { momentOfInertia_kgm2 = inertia; }
     T getFrictionCoefficient_Nms() const { return frictionCoefficient_Nms; }
 
     void setEngineBlock(EngineBlock<T>* block) { engineBlock = block; }

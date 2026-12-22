@@ -2,6 +2,7 @@
 #include "render/engine_scene.hpp"
 #include "workshop/workshop_layout.hpp"
 #include "render/xray_colors.hpp"
+#include "render/pipe_joints.hpp"
 #include "mechanics/propeller.hpp"
 #include <algorithm>
 #include <cmath>
@@ -818,12 +819,19 @@ namespace {
         return wall;
     }
 
+    void rod(Mesh&, std::array<float,3>, std::array<float,3>, float, Vector4);
+
+    void recoilStarter(Mesh& mesh, float stroke) {
+        rod(mesh,{-.065f,0,0},{-.036f,0,0},.058f,dark);
+        rod(mesh,{-.07f,0,0},{-.065f,0,0},.046f,steel);
+        const float reach=.097f+.48f*std::sin(tau*.5f*std::clamp(stroke,0.f,1.f));
+        rod(mesh,{-.06f,.04f,0},{-.06f,reach,.03f},.003f,{.89f,.78f,.56f,0});
+        rod(mesh,{-.10f,reach,.03f},{-.02f,reach,.03f},.011f,{.34f,.17f,.083f,0});
+    }
+
     void exteriorParts(Mesh& mesh, Mesh& glass, const EngineSceneState<float>& state, const std::vector<Outlet>& outlets,
-                       const Groups& groups, bool inside) {
-        if (!state.layout) {
-            return;
-        }
-        const auto& pipes = state.layout->pipes;
+                       const Groups& groups, bool inside, const std::vector<PipeRoute<float>>& pipes) {
+        if (!state.layout) return;
         for (std::size_t i = 0; i < pipes.size(); ++i) {
             const auto& route = pipes[i];
             const auto group = isGasPipe(route.role) ? Group::gas
@@ -1464,10 +1472,10 @@ namespace {
 
     // Gas pipes for the X-ray view, as glass with their contents in them: air, fuel charge, exhaust smoke, and
     // flame while it burns.
-    void gasPipeParts(Mesh& solid, Mesh& glass, const EngineSceneState<float>& state, float time) {
-        const auto& layout = *state.layout;
-        for (std::size_t i = 0; i < layout.pipes.size(); ++i) {
-            const auto& route = layout.pipes[i];
+    void gasPipeParts(Mesh& solid, Mesh& glass, const EngineSceneState<float>& state, float time,
+                      const std::vector<PipeRoute<float>>& pipes) {
+        for (std::size_t i = 0; i < pipes.size(); ++i) {
+            const auto& route = pipes[i];
             if (!isGasPipe(route.role)) {
                 continue;
             }
@@ -1555,7 +1563,7 @@ namespace {
     void serviceParts(Mesh& solid, Mesh& glass, const EngineSceneState<float>& state,
                       const std::vector<std::vector<double>>& dashDistance_m,
                       const std::vector<double>& radiatorDistance_m, double chargeTravel_m,
-                      bool xray, const Groups& groups) {
+                      bool xray, const Groups& groups, const std::vector<PipeRoute<float>>& pipes) {
         if (!state.layout) {
             return;
         }
@@ -1590,7 +1598,7 @@ namespace {
             band(path.back(), path[path.size() - 2], route.diameterAt_m(path.size() - 1));
         };
         for (std::size_t i = 0; i < layout.pipes.size(); ++i) {
-            const auto& route = layout.pipes[i];
+            const auto& route = pipes[i];
             if (isGasPipe(route.role) || route.role == PipeRole::fuelSupply) {
                 continue;
             }
@@ -1617,12 +1625,12 @@ namespace {
                 }
             }
         }
-        if (xray && groups[Group::coolant] && layout.supercharger && layout.supercharger->coolingLoop &&
+        if (groups[Group::coolant] && layout.supercharger && layout.supercharger->coolingLoop &&
             state.chargeCoolant) {
             const auto& loop = *layout.supercharger->coolingLoop;
-            routeTube(solid, loop, 1, coolantColor(state.chargeCoolant, .75f));
+            routeTube(solid, loop, 1, xray ? coolantColor(state.chargeCoolant, .75f) : steel);
             const auto rings = roundedPipe(loop);
-            if (!rings.empty() && state.chargeCoolant->flow_m3_s > 0)
+            if (xray && !rings.empty() && state.chargeCoolant->flow_m3_s > 0)
                 flowDashesAtDistance(solid, rings, chargeTravel_m, coolantColor(state.chargeCoolant, 1.4f),
                                      .045f, 0, rings.back().station_m);
         }
@@ -1649,6 +1657,7 @@ namespace {
                         const auto sample = entry.layoutPipe && *entry.layoutPipe < state.pipeGas.size()
                             ? state.pipeGas[*entry.layoutPipe] : EngineSceneState<float>::Gas{};
                         if (xray) {
+                            routeTube(glass, fitting, .8f, xrayGas(sample), false);
                             routeTube(glass, fitting, fittingScale, xrayPipeWall(parent, sample.wallTemperature_K), false);
                         } else {
                             routeTube(solid, fitting, fittingScale, exteriorPipeMaterial(parent.role, sample.wallTemperature_K), false);
@@ -2008,7 +2017,7 @@ namespace {
     // Everything inside the engine for the X-ray view, in the block frame.
     // The moving ones go to `parts` at rest, to be moved per moment for the motion blur.
     void xrayInterior(Mesh& solid, Mesh& glass, Parts& parts, const EngineSceneState<float>& state, float time,
-                      const Groups& groups) {
+                      const Groups& groups, const std::vector<PipeRoute<float>>& pipes) {
         if (!state.layout) {
             return;
         }
@@ -2027,7 +2036,7 @@ namespace {
         }
         if (groups[Group::gas]) {
             superchargerParts(solid, parts, state);
-            gasPipeParts(solid, glass, state, time);
+            gasPipeParts(solid, glass, state, time, pipes);
         }
     }
 
@@ -2190,6 +2199,9 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     if (newHangar || !sampled || state.layout != previous.layout || state.time_s < previous.time_s) {
         resetCables(state, propellerDiameter_m);
         resetFuelSupply(state);
+        seatedPipes.clear();
+        if (state.layout) seatedPipes=state.layout->pipes;
+        pipe_mesh::seatAll(seatedPipes,fuelRoutes,state);
         spray.clear();
         sprayDebt = {};
         liquidDashDistance_m.clear();
@@ -2357,6 +2369,8 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         buildExhaust();
     }
     glassVertexStart = vertices.size();
+    buildCanal(vertices);
+    sortedGlassStart = vertices.size();
     vertices.insert(vertices.end(), xrayGlassMesh.begin(), xrayGlassMesh.end());
     updateLighting(state);
     return vertices;
@@ -2862,8 +2876,9 @@ void EngineScene::buildMesh(const EngineSceneState<float>& state, std::vector<En
     }
     translucent.clear();
     glass.clear();
-    exteriorParts(mesh, glass, state, outlets, groups, inside);
-    serviceParts(mesh, glass, state, liquidDashDistance_m, radiatorDashDistance_m, chargeTravel_m, inside, groups);
+    if (state.pullStroke && (!inside || groups[Group::drive])) recoilStarter(mesh,*state.pullStroke);
+    exteriorParts(mesh, glass, state, outlets, groups, inside, seatedPipes);
+    serviceParts(mesh, glass, state, liquidDashDistance_m, radiatorDashDistance_m, chargeTravel_m, inside, groups, seatedPipes);
     governorParts(mesh, state, governorDash_m, inside, groups);
     if (groups[Group::fuel] && fuelRoutes && state.fuelSupply) {
         if (inside) {
@@ -2875,9 +2890,9 @@ void EngineScene::buildMesh(const EngineSceneState<float>& state, std::vector<En
             }
             fuelLine(mesh, fuelRoutes->delivery, fuel.pumpedVolume_m3, spacing_m);
         } else {
-            const auto& feed = fuelRoutes->mechanical;
-            const float radius = 0.65f * feed.diameter_m * unitsPerMeter;
-            tube(mesh, at(feed.path_m[0]), at(feed.path_m[1]), radius, radius, steel);
+            routeTube(mesh, fuelRoutes->mechanical, 1, steel);
+            if (fuelRoutes->boost) routeTube(mesh, *fuelRoutes->boost, 1, steel);
+            routeTube(mesh, fuelRoutes->delivery, 1, steel);
         }
     }
     if (groups[Group::electrics]) {
@@ -2897,7 +2912,7 @@ void EngineScene::buildMesh(const EngineSceneState<float>& state, std::vector<En
     }
     if (inside) {
         Parts movers(moving, parts);
-        xrayInterior(mesh, glass, movers, state, time, groups);
+        xrayInterior(mesh, glass, movers, state, time, groups, seatedPipes);
     }
     if (groups[Group::gas]) {
         const int puffs = outlets.size() > 2 ? 5 : 8;
@@ -2959,8 +2974,8 @@ std::size_t EngineScene::buildPropeller(const EngineSceneState<float>& state, st
     const Vector3 hub{hubX, 0, 0};
     const bool wooden = state.bladeMaterial == BladeMaterial::wood;
     const bool dural = state.bladeMaterial == BladeMaterial::dural;
-    const Vector4 paint = dural ? Vector4{.57f,.59f,.61f,-.79f} : wooden ? Vector4{0.62f, 0.38f, 0.17f, 0} : Vector4{0.065f, 0.072f, 0.074f, -.44f};
-    const Vector4 tipPaint = dural ? paint : wooden ? Vector4{0.50f, 0.29f, 0.12f, 0} : Vector4{0.95f, 0.78f, 0.10f, 0};
+    const Vector4 paint = state.bladeMaterial == BladeMaterial::bronze ? brass : dural ? Vector4{.57f,.59f,.61f,-.79f} : wooden ? Vector4{0.62f, 0.38f, 0.17f, 0} : Vector4{0.065f, 0.072f, 0.074f, -.44f};
+    const Vector4 tipPaint = state.bladeType == BladeType::marine ? paint : dural ? paint : wooden ? Vector4{0.50f, 0.29f, 0.12f, 0} : Vector4{0.95f, 0.78f, 0.10f, 0};
     const unsigned bladeCount = std::max(1u, state.propellerBladeCount);
     const auto mount = propellerHub(bladeCount, state.bladeType, state.propellerChordScale,
                                     state.bladeMaterial, state.variablePitch, state.socketedWood);
@@ -4282,7 +4297,11 @@ void EngineScene::buildLamp(std::vector<EngineSceneVertex>& mesh, const EngineSc
            {glow, 0.86f * glow + 0.04f, 0.58f * glow + 0.04f, 1}, 12, 8);
 }
 
+#include "render/fishing_gear.inl"
+#include "render/fishing_boat.inl"
+
 void EngineScene::buildHangar(std::vector<EngineSceneVertex>& mesh, const EngineSceneState<float>& state) const {
+    if (boat.layout) buildFishingBoat(mesh);
     mesh.insert(mesh.end(), hangarStatic.begin(), hangarStatic.end());
     wallPlateMesh(mesh, plates);
     const auto [rotation, offset] = blockPose(state);
@@ -4445,7 +4464,6 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
     ground(mesh, h.aft_m, -far, quay, -hw, yard, gravel);
     ground(mesh, h.fore_m, 5, quay, hw, yard, gravel);
     ground(mesh, h.fore_m, -hw, quay, -5, yard, gravel);
-    ground(mesh, quay, -far, far, far, sea, {0.14f, 0.38f, 0.44f, -4.f});
     const Vector4 stone{0.46f, 0.44f, 0.40f, 0};
     const float slope = 2.6f / 16;
     for (const float side : {-1.0f, 1.0f}) {
@@ -4465,7 +4483,7 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
         beam(mesh, {h.fore_m, y, F + 0.05f}, {h.fore_m + 16, y, F + 0.05f - 2.6f}, 0.08f, 0.05f, ironwork);
     }
     // Opposite wharf: keep these silhouettes pale in the sea haze. All of
-    // this goes in the static hangar mesh; the water remains a single quad.
+    // this goes in the static hangar mesh; water uses the depth-aware translucent pass.
     const float wharf = quay + 88, apron = sea + 1.65f;
     const Vector4 slate{.23f,.32f,.35f,.72f}, tile{.54f,.31f,.23f,.65f};
     const Vector4 plaster{.69f,.60f,.43f,.65f}, glassBlue{.26f,.39f,.42f,.7f};

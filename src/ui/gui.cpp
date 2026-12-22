@@ -1615,6 +1615,9 @@ void GUI::update(const EngineDashboardData& data, float seconds) {
     shownEditor = data.editor;
     shownPropeller = data.propellerDesign;
     shownRatio = data.gearRatio;
+    shownHubX = data.hubX_m;
+    shaftStart = data.shaftStart_m;
+    independentIgnition = data.independentIgnition;
     shownGauges = data.ranges;
     governorOn = data.propellerPitch && data.propellerPitch->governorEnabled;
     pitchShown = data.propellerPitch.has_value();
@@ -1834,7 +1837,7 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
             drawInertiaStarter(layout.starterButton, *data.inertiaStarter);
         } else {
             drawStarterButton(layout.starterButton, data.starterSwitch != 0);
-            drawEngraved("STARTER", layout.starterButton.x + 26, layout.starterButton.y - 5, 10, cream);
+            drawEngraved(data.pullStarter ? "PULL CORD" : "STARTER", layout.starterButton.x + 26, layout.starterButton.y - 5, 10, cream);
         }
         drawLamp(layout.pauseLamp, lampRadius, lampAmber, data.paused);
         drawEngraved("PAUSED", layout.pauseLamp.x + 16, layout.pauseLamp.y - 5, 10, cream);
@@ -2306,6 +2309,7 @@ void GUI::readSchematicInput(EngineControlInput& input) {
         if (CheckCollisionPointRec(mouse, toolboxButton(schematicTop, 4))) {
             propellerDraft = shownPropeller;
             draftRatio = shownRatio;
+            draftHubX = shownHubX;
             draftGovernorMaximum_rpm = shownGauges.governorMaximum_rpm;
             lastCardClick.reset();
             schematicTool.reset();
@@ -2419,6 +2423,7 @@ namespace {
     constexpr Rectangle drawingSize{572, 122, 256, 34};
     constexpr Rectangle woodMount{895, 584, 314, 35};
     Rectangle materialControl(bool next) { return {next ? 787.f : 605.f, 696, 42, 34}; }
+    Rectangle shaftControl(bool next) { return {next ? 1186.f : 872.f, 711, 46, 34}; }
     Rectangle propAction(bool apply) { return {apply ? 1060.f : 872.f, 641, 172, 40}; }
 }
 
@@ -2443,6 +2448,13 @@ void GUI::readPropellerPage(EngineControlInput& input) {
         return;
     }
     for (bool next : {false, true}) {
+        if (hit(shaftControl(next))) {
+            const bool fine = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+            draftHubX = std::clamp(draftHubX + (next ? 1 : -1)*(fine ? .005f : .05f),
+                                   shaftStart+.03f,shaftStart+3.f);
+            input.switchClicked = true;
+            return;
+        }
         if (hit(materialControl(next))) {
             constexpr int count = int(materialNames.size());
             p.material = BladeMaterial((int(p.material) + (next ? 1 : count-1)) % count);
@@ -2450,7 +2462,9 @@ void GUI::readPropellerPage(EngineControlInput& input) {
             return;
         }
     }
-    if (hit(propAction(true))) {
+    input.fitToBoat = p.bladeType == BladeType::marine && independentIgnition && hit(drawingSize);
+    if (input.fitToBoat || hit(propAction(true))) {
+        input.appliedHubX_m = draftHubX;
         input.applyPropeller = p;
         input.appliedRatio = draftRatio;
         input.appliedGovernorMaximum_rpm = draftGovernorMaximum_rpm;
@@ -2468,7 +2482,17 @@ void GUI::readPropellerPage(EngineControlInput& input) {
         case 0: p.bladeCount = unsigned(std::clamp(int(p.bladeCount) + step, 2, 8)); break;
         case 1: {
             constexpr int count = int(bladeNames.size());
-            p.selectBlade(BladeType((int(p.bladeType) + step + count) % count));
+            const auto next = BladeType((int(p.bladeType) + step + count) % count);
+            if (p.bladeType == BladeType::marine && shownPropeller) {
+                p = *shownPropeller;
+                draftHubX = shownHubX;
+                if (p.bladeType == BladeType::marine) {
+                    p.material = BladeMaterial::aluminium;
+                    p.diameter_m = .56f;
+                }
+            }
+            if (next == BladeType::marine) draftHubX = std::max(shaftStart+.03f,1.86f);
+            p.selectBlade(next);
             break;
         }
         case 2: {
@@ -2664,7 +2688,14 @@ void GUI::drawPropellerPage() const {
     drawText(format("BLADES   %.3f KG   /   %.4f KG M^2", blades.mass_kg, blades.polar_kgm2),
              718, 740, 13, ink, Align::center);
 
-    drawPlate({848, 122, 408, 583});
+    if (p.bladeType == BladeType::marine) {
+        if (independentIgnition) drawDialogButton(drawingSize,"APPLY & FIT TO BOAT",true,false);
+        else drawText("NEEDS INDEPENDENT IGNITION",700,132,13,ink,Align::center);
+    }
+    drawPlate({848, 122, 408, 640});
+    drawText("DRIVESHAFT   /   SHIFT: 5 MM",1052,696,12,dimCream,Align::center);
+    drawText(format("%.0f MM",1000*(draftHubX-shaftStart)),1052,719,18,cream,Align::center);
+    for (bool next : {false,true}) drawSideArrowButton(shaftControl(next),next,false);
     drawText("PROPELLER DESIGN", 1052, 142, 20, cream, Align::center);
     constexpr std::array labels{"BLADE COUNT", "BLADE TYPE", "DESIGN PITCH", "HUB CONTROL", "SPINNER SHAPE",
                                 "REDUCTION / CRANK : PROP", "GOVERNOR MAX / CRANK RPM"};

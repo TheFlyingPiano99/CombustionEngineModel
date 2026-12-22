@@ -160,6 +160,7 @@ struct EngineSceneState {
     std::optional<Coolant> chargeCoolant;
     std::optional<FuelSupply> fuelSupply;
     std::optional<Starter> starter;
+    std::optional<T> pullStroke; // 1 on pull, 0 once rewound
     std::optional<Supercharger> supercharger;
     std::optional<Electrics> electrics;
     // The hangar lamp's light over its rated light: it hangs on the ground power cart, which the engine's loads
