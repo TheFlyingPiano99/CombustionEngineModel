@@ -300,7 +300,7 @@ public:
     struct Lighting {
         PointLight lamp;
         Vector3 lampAxis{0, 0, -1};
-        Vector3 sunDirection{0, 0, 1};
+        Vector3 lightDirection{0, 0, 1}; // Sun by day, Moon at night
         world::RoomLighting rooms{};
         Vector3 skyColor{0.62f, 0.62f, 0.60f};
         Vector3 ambient{0.30f, 0.32f, 0.36f};

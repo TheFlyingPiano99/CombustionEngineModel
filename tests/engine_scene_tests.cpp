@@ -2,6 +2,7 @@
 #include "app/workshop_session.hpp"
 #include "render/engine_scene.hpp"
 #include "render/sun_shadows.hpp"
+#include "render/sky_lighting.hpp"
 #include "render/pipe_joints.hpp"
 #include "world/chart.hpp"
 #include <chrono>
@@ -86,6 +87,37 @@ int main(int argc, char** argv) try {
             require(std::abs(stable.m12)<1e-6f && std::abs(moved.m12+2.f/level.side)<1e-6f,
                     "Light-space translation must advance by whole texels");
         }
+    }
+    {
+        world::CelestialSky sky{};
+        sky.sun.up=-.5;
+        sky.moon={0,0,1};
+        sky.angularRadius=std::asin(1737.4/384400.);
+        sky.illuminated=1;
+        const auto full=sky_light::evaluate(sky,0);
+        require(std::abs(sky_light::moonLux(sky)-.25f)<.001f && full.direction.z==1 &&
+                full.direct.z>0 && full.direct.z<.05f,"Full Moon should be a faint directional source");
+        sky.illuminated=.5;
+        const auto quarter=sky_light::evaluate(sky,0);
+        require(quarter.direct.z>.06f*full.direct.z && quarter.direct.z<.12f*full.direct.z,
+                "A quarter Moon is much dimmer than half a full Moon");
+        sky.illuminated=0;
+        const auto dark=sky_light::evaluate(sky,0);
+        require(dark.direct.z==0 && dark.ambient.z<quarter.ambient.z,"No direct light from a new Moon");
+        sky.illuminated=1;
+        sky.moon={0,0,-1};
+        require(sky_light::moonLux(sky)==0,"No moonlight below the horizon");
+        sky.sun.up=1;
+        const auto noon=sky_light::evaluate(sky,0);
+        const auto overcast=sky_light::evaluate(sky,1);
+        require(noon.direction.z==1 && noon.direct.z>10*full.direct.z &&
+                overcast.ambient.x<noon.ambient.x && overcast.ambient.z<noon.ambient.z,
+                "Daylight follows the Sun and thick clouds reduce diffuse sky light");
+        sky.sun.up=std::sin(5.*std::numbers::pi/180.);
+        sky.sun.east=std::sqrt(1-sky.sun.up*sky.sun.up);
+        const auto golden=sky_light::evaluate(sky,0);
+        require(golden.ambient.x>golden.ambient.z && noon.ambient.x<noon.ambient.z,
+                "Low sunlight warms the diffuse fill as well as the direct beam");
     }
     world::PlanetWorld planet;
     {

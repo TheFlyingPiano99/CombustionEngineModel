@@ -84,10 +84,11 @@ void main() {
         vec3 view=normalize(camera.eye.xyz-worldPosition);
         vec3 reflected=reflect(-view,n);
         float grazing=pow(1.-clamp(dot(view,n),0.,1.),5.);
-        float glint=pow(max(0.,dot(reflected,lighting.skyDirection.xyz)),320.);
+        float glint=pow(max(0.,dot(reflected,lighting.source.xyz)),320.);
         vec3 sky=mix(surfaceColor.rgb,vec3(.32,.54,.79),smoothstep(.0,.85,reflected.z));
-        vec3 light=lighting.ambient.rgb+lighting.skyColor.rgb*(.55+grazing);
-        pixel=vec4(sky*light+lighting.skyColor.rgb*glint*2.,
+        vec3 direct=directLight(worldPosition,n);
+        vec3 light=lighting.ambient.rgb+direct*(.55+grazing);
+        pixel=vec4(sky*light+direct*glint*2.,
                    visibility*mix(-surfaceColor.a,.62,grazing));
         return;
     }

@@ -109,6 +109,10 @@ Open **WORLD** to set **TREE RANGE**, **3D TREES** (the distance where meshes gi
 
 The sky uses the observer's coordinates and real UTC, not the engine clock. Atmospheric extinction and scattering colour the low Sun and control when stars become visible. The star map is rotated from J2000 into the local sky; the Moon uses a truncated lunar ephemeris with observer parallax and a sunlit terminator. It is an approximation, not an eclipse predictor.
 
+The same atmosphere filters light falling on the ground, vehicles and buildings. At sunrise and sunset, the longer path through the air gives sunlit surfaces a warm orange tint. The renderer traces the path toward the Sun or Moon through the moving cloud layers. Passing clouds dim direct light locally, soften shadow edges and reduce contrast. Lamps, headlights and emissive materials keep their own colours.
+
+At night, the Moon casts shadows in its own direction. Its brightness depends on phase, apparent size, elevation and cloud cover. The model uses about 0.25 lux for a clear, overhead full Moon at mean distance. A quarter Moon gives roughly a tenth as much light. A fixed night exposure makes that light visible on screen. These are rendering estimates.
+
 Bundled textures: [Deep Star Maps](https://svs.gsfc.nasa.gov/3895/) (NASA Scientific Visualization Studio, Ernie Wright) and [CGI Moon Kit](https://svs.gsfc.nasa.gov/4720/) (NASA/GSFC/Arizona State University). No live astronomy service is needed. If using a system build of raylib, enable JPEG support; the bundled build enables it automatically.
 
 ## Propellers from original drawings

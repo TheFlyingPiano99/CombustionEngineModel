@@ -103,7 +103,7 @@ namespace {
         float upX, upY, upZ;
         float tanHalfFov;
         float aspect;
-        float eyeX,eyeY,eyeZ,lowCover,midCover,highCover,cloudBase,windX,windY,nearMeters;
+        float eyeX,eyeY,eyeZ,nearMeters;
     };
     static_assert(sizeof(BlurPush) <= 128, "Vulkan guarantees 128 bytes of push constants");
 
@@ -166,8 +166,11 @@ namespace {
         BeamUniform lantern[6];
         Vector4 sunEye; // w: additional light-space depth for offscreen casters
         std::array<SunUniform,sun_shadow::levels.size()> sun;
+        Vector4 source; // xyz direction to the shadow caster's light, w total cloud cover
+        Vector4 clouds; // low, middle, high cover and low cloud base in metres
+        Vector4 wind;   // xy horizontal cloud drift in metres
     };
-    static_assert(sizeof(BeamUniform)==112 && sizeof(SunUniform)==80 && sizeof(LightingUniform)==736+14*112+16+3*80);
+    static_assert(sizeof(BeamUniform)==112 && sizeof(SunUniform)==80 && sizeof(LightingUniform)==736+14*112+16+3*80+3*16);
     static_assert(EngineScene::maxFlameLights == maxFlameLights);
 
     struct GpuTexture {
@@ -2168,16 +2171,30 @@ struct VulkanEngineView::Impl {
         for(size_t i=0;i<light.beams.size();++i) writeBeam(u.beams[i],light.beams[i]);
         if(light.lantern) for(size_t i=0;i<light.lantern->size();++i)
             writeBeam(u.lantern[i],(*light.lantern)[i]);
-        const auto& solar = light.sunDirection;
-        if(!planetMode && solar.z>0) {
+        const auto& source = light.lightDirection;
+        if(!planetMode && source.z>0 && light.skyColor.z>0) {
             u.sunEye={rayEye.x,rayEye.y,rayEye.z,sun_shadow::casterPadding};
             for(size_t i=0;i<u.sun.size();++i) {
                 const auto& level=sun_shadow::levels[i];
-                u.sun[i].viewProjection=MatrixToFloatV(level.projection(rayEye,solar));
+                u.sun[i].viewProjection=MatrixToFloatV(level.projection(rayEye,source));
                 u.sun[i].tile={float(level.x),float(shadowMapSize),float(level.side),level.radius};
             }
         }
-        u.skyDirection = {solar.x, solar.y, solar.z, planetMode ? 0.f : scene.loadRadius()};
+        // The sky and lunar phase always need the Sun, even when the
+        // shadow cascades follow the Moon.
+        u.skyDirection = {float(sky.sun.east),float(sky.sun.north),float(sky.sun.up),
+                          planetMode ? 0.f : scene.loadRadius()};
+        u.source = {source.x,source.y,source.z,0};
+        const auto& weather=scene.getWeather();
+        if (weather.valid && !planetMode) {
+            u.source.w=weather.cloudCover;
+            // Approximate lifting condensation level from dew point depression.
+            const float base=std::clamp(125.f*(weather.temperature_C-weather.dewPoint_C),250.f,1900.f);
+            u.clouds={weather.lowCover,weather.midCover,weather.highCover,base};
+            cloudDrift.x+=weather.windEast_m_s*uiInput.seconds;
+            cloudDrift.y+=weather.windNorth_m_s*uiInput.seconds;
+            u.wind={cloudDrift.x,cloudDrift.y,0,0};
+        }
         u.fadeStart = planetMode ? 0.f : scene.fadeStart();
         u.terrainRange = {scene.fadeStart()*world::StreamPolicy::horizonScale,scene.terrainRadius(),
                           scene.localSnowLine_m(),0};
@@ -2608,7 +2625,7 @@ struct VulkanEngineView::Impl {
     void uploadScenery() {
         scene.selectScenery(rayEye,scenery);
         const auto& lantern=scene.getLighting().lantern;
-        const auto sun=scene.getLighting().sunDirection;
+        const auto sun=scene.getLighting().lightDirection;
         const auto bulb=lantern ? lantern->front().position : Vector3{};
         const float slack=4*test_stand::unitsPerMeter;
         if (uploadedInstances==scene.instanceRevision() && uploadedDriving==scene.truck.driving &&
@@ -3271,7 +3288,7 @@ struct VulkanEngineView::Impl {
             // passes, but still let it cast towards the camera at low sun.
             constexpr float unit=test_stand::unitsPerMeter;
             const auto casts=[&](Vector3 center,float extent) {
-                return level.casts(Vector3Subtract(center,rayEye),lights.sunDirection,extent);
+                return level.casts(Vector3Subtract(center,rayEye),lights.lightDirection,extent);
             };
             const auto boatStart=uint32_t(scene.boatCasterStart());
             const auto truckStart=uint32_t(scene.vehicleCasterStart());
@@ -3288,7 +3305,7 @@ struct VulkanEngineView::Impl {
             const bool detailed=i==0 && scene.workshopDetailed() && casts({},12*unit);
             if(detailed && boatStart) command->draw(boatStart,1,0,0);
             if(detailed && dustStart>propellerStart) command->draw(dustStart-propellerStart,1,propellerStart,0);
-            shadowGround(rayEye.y,level.radius+std::abs(lights.sunDirection.y)*level.halfDepth());
+            shadowGround(rayEye.y,level.radius+std::abs(lights.lightDirection.y)*level.halfDepth());
             drawScenery(&sunInstances[i],i);
             if(detailed) shadowCharacter(view);
         }
@@ -3369,22 +3386,10 @@ struct VulkanEngineView::Impl {
         blur.upZ = rayUp.z;
         blur.tanHalfFov = std::tan(halfFov);
         blur.aspect = rayAspect;
-        const auto& sky = scene.getWeather();
         blur.eyeX=rayEye.x/test_stand::unitsPerMeter;
         blur.eyeY=rayEye.y/test_stand::unitsPerMeter;
         blur.eyeZ=rayEye.z/test_stand::unitsPerMeter;
         blur.nearMeters=camera.eye.w/test_stand::unitsPerMeter;
-        if (sky.valid && !planetMode) {
-            blur.lowCover=sky.lowCover;
-            blur.midCover=sky.midCover;
-            blur.highCover=sky.highCover;
-            // Approximate lifting condensation level from dew point depression.
-            blur.cloudBase=std::clamp(125.f*(sky.temperature_C-sky.dewPoint_C),250.f,1900.f);
-            cloudDrift.x+=sky.windEast_m_s*uiInput.seconds;
-            cloudDrift.y+=sky.windNorth_m_s*uiInput.seconds;
-            blur.windX=cloudDrift.x;
-            blur.windY=cloudDrift.y;
-        }
         // The rotor sits forward of the internal mechanism. Resolve the two
         // exposures back-to-front, including when viewing through the rear of the engine.
         if (samples.rotor && samples.internals) {

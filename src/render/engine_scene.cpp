@@ -1,5 +1,6 @@
 #include "electrical/workshop_power.hpp"
 #include "render/engine_scene.hpp"
+#include "render/sky_lighting.hpp"
 #include "workshop/workshop_layout.hpp"
 #include "render/xray_colors.hpp"
 #include "render/pipe_joints.hpp"
@@ -2365,7 +2366,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         sortedGlassStart = vertices.size();
         const auto sun = getSolarPosition();
         lighting = {};
-        lighting.sunDirection = {float(sun.east), float(sun.north), float(sun.up)};
+        lighting.lightDirection = {float(sun.east), float(sun.north), float(sun.up)};
         lighting.skyColor = {0.12f, 0.18f, 0.30f};
         lighting.ambient = {0.18f, 0.22f, 0.30f};
         return vertices;
@@ -5740,33 +5741,10 @@ void EngineScene::buildHangar(std::vector<EngineSceneVertex>& mesh, const Engine
 
 void EngineScene::updateLighting(const EngineSceneState<float>& state) {
     const float light = std::clamp(float(state.hangarLampLight), 0.0f, 1.5f);
-    const auto sun = getSolarPosition();
-    const float daylight = std::clamp(float((sun.up + 0.12) / 0.24), 0.0f, 1.0f);
-    const float twilight = 1.0f - std::clamp(float((std::abs(sun.up) - 0.035) / 0.245), 0.0f, 1.0f);
-    const auto skyScatter = world::atmosphere(terrainFrame().origin(), sun, terrainFrame().origin().height_m,
-                                              {0.0, 0.0, 1.0});
-    lighting.sunDirection = {float(sun.east), float(sun.north), float(sun.up)};
-    const Vector3 baseSky = Vector3Lerp({0.025f, 0.035f, 0.075f}, {0.62f, 0.62f, 0.60f}, daylight);
-    // The scattering approximation is a daylight source for the workshop as
-    // well as for the sky. Keep only a trace of it after astronomical dusk,
-    // while preserving the warm transition around sunrise and sunset.
-    const float scatteringVisibility = 0.015f + 0.92f * daylight + 0.22f * twilight;
-    const Vector3 scattering{skyScatter.rayleigh[0] + skyScatter.mie[0],
-                             skyScatter.rayleigh[1] + skyScatter.mie[1],
-                             skyScatter.rayleigh[2] + skyScatter.mie[2]};
-    lighting.skyColor = Vector3Add(baseSky, Vector3Scale(scattering, 0.85f * scatteringVisibility));
-    // The longer low-angle path preferentially removes blue from direct light.
-    const float warm=twilight*std::clamp(float((sun.up+.09)/.09),0.f,1.f);
-    lighting.skyColor=Vector3Multiply(lighting.skyColor,Vector3Lerp({1,1,1},{1.34f,.68f,.32f},warm));
-    lighting.ambient = Vector3Lerp({0.035f, 0.045f, 0.075f}, {0.30f, 0.32f, 0.36f}, daylight);
-    lighting.ambient = Vector3Multiply(lighting.ambient,
-                                       {float(skyScatter.transmittance[0]), float(skyScatter.transmittance[1]),
-                                        float(skyScatter.transmittance[2])});
-    if (weather.valid) {
-        const float cloudShadow = 1.0f - 0.42f * std::clamp(weather.cloudCover, 0.0f, 1.0f);
-        lighting.skyColor = Vector3Scale(lighting.skyColor, cloudShadow);
-        lighting.ambient = Vector3Scale(lighting.ambient, 0.82f + 0.18f * cloudShadow);
-    }
+    const auto sky=sky_light::evaluate(celestial,weather.valid ? weather.cloudCover : 0.f);
+    lighting.lightDirection=sky.direction;
+    lighting.skyColor=sky.direct;
+    lighting.ambient=sky.ambient;
     const auto axis = lamp.getAxis();
     lighting.lamp = {toScene(lamp.getBulb_m()), Vector3Scale({1.0f, 0.78f, 0.52f}, 1.05f * light), 6.5f * unitsPerMeter};
     lighting.lampAxis = {axis[0], axis[1], axis[2]};

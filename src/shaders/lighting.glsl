@@ -38,8 +38,11 @@ layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
     vec4 truck;             // xyz: centre, w: active emitters
     Beam beams[8];
     Beam lantern[6];        // +X, -X, +Y, -Y, +Z, -Z; zero reach when culled
-    vec4 sunEye;            // w: caster padding, zero at night or in globe view
+    vec4 sunEye;            // w: caster padding, zero when cascades are disabled
     SunCascade sun[3];
+    vec4 source;            // xyz: active Sun or Moon direction, w: total cloud cover
+    vec4 clouds;            // xyz: layer coverage, w: low cloud base in metres
+    vec4 wind;              // xy: cloud displacement in local metres
 } lighting;
 
 #ifdef MAPPED_WATER
@@ -125,13 +128,96 @@ float shadowBox(vec2 pixel, float depth) {
                +textureLod(lampShadow,vec3((pixel+vec2( .5, .5))*t,depth),0.));
 }
 
-float sampleSun(int level,vec3 p,vec3 n) {
+const float earth=6371.; // km
+const vec2 heights=vec2(8.,1.2);
+const vec3 molecules=vec3(.0058,.0135,.0331);
+const float aerosol=.004;
+
+// Approximate the slant column of each exponential density profile. Past
+// the tangent, include both legs of the path down to the closest approach.
+vec2 column(float altitude,float cosine,vec2 density) {
+    vec2 h=heights/(earth+altitude);
+    vec2 above=heights*density*inversesqrt(cosine*cosine+.637*h);
+    if (cosine>=0.) return above;
+    vec2 tangent=exp(-max(0.,altitude-.5*earth*cosine*cosine)/heights);
+    return 2.*heights*tangent*inversesqrt(.637*h)-above;
+}
+
+vec3 transmission(vec2 depth) {
+    return exp(-molecules*depth.x-1.1*aerosol*depth.y);
+}
+
+// Smoothly interpolate eight lattice samples rather than drawing voxel faces.
+vec4 lattice(vec4 p) {
+    p = fract(p * .1031);
+    p *= p + 33.33;
+    return fract(p * (p+p));
+}
+float cloudNoise(vec3 p) {
+    vec3 v = floor(p), f = fract(p);
+    f = f*f*(3.-2.*f);
+    vec4 keys = dot(v,vec3(1.,157.,113.)) + vec4(0.,1.,157.,158.);
+    vec4 corners = mix(lattice(keys),lattice(keys+113.),f.z);
+    vec2 rows = mix(corners.xz,corners.yw,f.x);
+    return mix(rows.x,rows.y,f.y);
+}
+
+// Both cloud rendering and shadows trace the same wind-advected density.
+// x is transmission, y the integrated fraction of sunlit cloud colour.
+vec2 cloudPath(int layer,vec3 origin,vec3 ray,float limit,bool shade,float glow) {
+    float coverage=lighting.clouds[layer];
+    if (coverage<=0.) return vec2(1,0);
+    // Base and thickness in metres, optical thickness, horizontal scale.
+    vec4 deck=layer==0 ? vec4(lighting.clouds.w,780.,5.,1350.) :
+              layer==1 ? vec4(3400.,1200.,3.,2300.) : vec4(7200.,900.,1.3,3800.);
+    origin.xy-=lighting.wind.xy;
+    float dz=abs(ray.z)<.0001 ? (ray.z<0. ? -.0001 : .0001) : ray.z;
+    vec2 t=(vec2(deck.x,deck.x+deck.y)-origin.z)/dz;
+    float horizontalScale=lighting.skyColor.w*max(.0001,length(ray.xy));
+    float reach=lighting.skyDirection.w/horizontalScale;
+    float start=max(0.,min(t.x,t.y)), end=min(min(limit,reach),max(t.x,t.y));
+    if (end<=start) return vec2(1,0);
+    float stride=(end-start)/8.;
+    float extinction=deck.z*min(stride/deck.y,.65)*smoothstep(0.,.08,coverage);
+    // Coverage describes the projected footprint. Eight overlapping noise
+    // samples would otherwise close most gaps at only half coverage.
+    float bias=mix(coverage*(.36+.07*coverage),.66,smoothstep(.7,1.,coverage));
+    float optical=0.,sunlit=0.;
+    for(int i=0;i<8;i++) {
+        float distance=start+(float(i)+.5)*stride;
+        vec3 p=origin+ray*distance;
+        float h=(p.z-deck.x)/deck.y;
+        vec3 q=vec3(p.xy/deck.w,p.z/deck.y*.74);
+        float n=.66*cloudNoise(q)+.24*cloudNoise(q*2.7+14.)+.1*cloudNoise(q*6.9-35.);
+        float profile=smoothstep(0.,.16,h)*(1.-smoothstep(.47,1.,h));
+        float density=smoothstep(.64,.86,n+bias-.15*(1.-profile))*profile;
+        density*=1.-smoothstep(lighting.fadeStart/horizontalScale,reach,distance);
+        float segment=density*extinction;
+        if (shade) {
+            float lit=clamp(.24+.78*h-.29*density+.19*glow,0.,1.);
+            sunlit+=exp(-optical)*(1.-exp(-segment))*lit;
+        }
+        optical+=segment;
+        if (optical>5.) break;
+    }
+    return vec2(exp(-optical),sunlit);
+}
+
+float cloudTransmission(vec3 p) {
+    if (all(lessThanEqual(lighting.clouds.xyz,vec3(0)))) return 1.;
+    float clear=1.;
+    for(int layer=0;layer<3 && clear>.005;layer++)
+        clear*=cloudPath(layer,p/lighting.skyColor.w,lighting.source.xyz,36000.,false,0.).x;
+    return clear;
+}
+
+float sampleSun(int level,vec3 p,vec3 n,float softness) {
     vec4 tile=lighting.sun[level].tile;
     float texel=2.*tile.w/tile.z;
-    float slope=1.-clamp(dot(n,lighting.skyDirection.xyz),0.,1.);
+    float slope=1.-clamp(dot(n,lighting.source.xyz),0.,1.);
     vec3 receiver=p+n*texel*(.12+.65*slope);
     vec3 q=(lighting.sun[level].viewProjection*vec4(receiver,1.)).xyz;
-    vec2 pixel=tile.xy+clamp((.5+vec2(.5,-.5)*q.xy)*tile.z,vec2(3.),vec2(tile.z-3.));
+    vec2 pixel=tile.xy+clamp((.5+vec2(.5,-.5)*q.xy)*tile.z,vec2(5.),vec2(tile.z-5.));
     float depth=.5+.5*q.z;
     vec2 t=1./vec2(textureSize(lampShadow,0));
     // Approximate solar penumbra from blocker separation and the angular
@@ -140,8 +226,29 @@ float sampleSun(int level,vec3 p,vec3 n) {
     vec4 blockers=textureGather(blockerDepth,pixel*t);
     float nearest=min(min(blockers.x,blockers.y),min(blockers.z,blockers.w));
     float gap=max(0.,depth-nearest)*2.*(tile.w+lighting.sunEye.w);
-    float radius=clamp(.00465*gap/texel,.5+.28*float(level),2.4);
+    float angularRadius=lighting.skyDirection.z>0. ? .00465 : lighting.moon.w;
+    float radius=clamp(angularRadius*gap/texel,.5+.28*float(level),2.4);
+    // A broad source behind cloud produces a wider penumbra even when
+    // the centre tap misses the blocker just outside a silhouette.
+    radius=mix(radius,4.2,softness);
     if(radius<=.5) return shadowBox(pixel,depth);
+    if(radius>1.5 && softness>0.) {
+        // Follow the receiver plane across the wider footprint. Comparing
+        // every tap to the centre depth would shadow a tilted plane against
+        // itself. The atlas flips Y and stores depth in [0,1].
+        float invDepth=1./(tile.w+lighting.sunEye.w);
+        vec2 normalXY=(mat3(lighting.sun[level].viewProjection)*n).xy*tile.w;
+        vec2 gradient=normalXY*vec2(1,-1)*(.5*texel*invDepth/max(.1,1.-slope));
+        // A fixed spiral avoids visible rows of taps on straight edges.
+        vec2 tap=vec2(1,0);
+        float filtered=0.;
+        for(int i=0;i<16;i++) {
+            vec2 offset=tap*radius*sqrt((float(i)+.5)/16.);
+            filtered+=textureLod(lampShadow,vec3((pixel+offset)*t,depth+dot(gradient,offset)),0.);
+            tap=mat2(-.73737,.67549,-.67549,-.73737)*tap;
+        }
+        return filtered/16.;
+    }
     float sum=0.;
     for(int y=-1;y<=1;++y) for(int x=-1;x<=1;++x) {
         vec2 uv=(pixel+vec2(x,y)*radius)*t;
@@ -150,36 +257,50 @@ float sampleSun(int level,vec3 p,vec3 n) {
     return sum/9.;
 }
 
-float sunVisibility(vec3 p,vec3 n) {
+float shadowVisibility(vec3 p,vec3 n,float softness) {
     if(lighting.sunEye.w==0.) return 1.;
     vec3 delta=p-lighting.sunEye.xyz;
     float distance2=dot(delta,delta);
     if(distance2>=lighting.sun[2].tile.w*lighting.sun[2].tile.w) return 1.;
     float d=sqrt(distance2);
     int level=d<lighting.sun[0].tile.w ? 0 : (d<lighting.sun[1].tile.w ? 1 : 2);
-    float visible=sampleSun(level,p,n);
+    float visible=sampleSun(level,p,n,softness);
     float fade=smoothstep(.8,1.,d/lighting.sun[level].tile.w);
     if(fade>0.) {
-        float next=level<2 ? sampleSun(level+1,p,n) : 1.;
+        float next=level<2 ? sampleSun(level+1,p,n,softness) : 1.;
         visible=mix(visible,next,fade);
     }
-    return mix(1.,visible,smoothstep(0.,.05,lighting.skyDirection.z));
+    // Light scattered around the disc fills in the geometric shadow.
+    return mix(visible,1.,.55*softness);
 }
 
-vec3 skyLight(vec3 p, vec3 n, float visibility) {
-    float d = dot(n, lighting.skyDirection.xyz);
-    // Cool occluded planes, warm sun and a little reflected light from the plank floor.
-    float lit = smoothstep(0.04, 0.18, d);
-    float indoors = shelter(p);
-    vec3 sky = lighting.ambient.rgb * mix(vec3(0.83,0.92,1.12), vec3(1.0), lit);
-    sky += lighting.skyColor.rgb * (0.32 + visibility * (0.34 * lit + 0.34 * smoothstep(0.55,0.68,d)))
-         * mix(vec3(0.78,0.88,1.06), vec3(1.10,1.02,0.88), lit);
-    return sky * mix(1.0, lighting.hallMax.w, indoors)
-         + vec3(0.115,0.071,0.038) * indoors * max(-n.z,0.0);
+vec3 directLight(vec3 p,vec3 n) {
+    if (lighting.skyDirection.w==0.) return lighting.skyColor.rgb; // globe
+    float up=lighting.source.z;
+    if (up<=0. || lighting.skyColor.z<=0.) return vec3(0);
+    // The zenith reference already includes one vertical sea-level column.
+    // The longer slant path near the horizon preferentially removes blue.
+    float h=max(0.,.001*(p.z/lighting.skyColor.w+lighting.pole.w));
+    vec2 path=column(h,up,exp(-h/heights));
+    vec3 beam=lighting.skyColor.rgb*transmission(max(path-heights,vec2(0)));
+    float clear=cloudTransmission(p);
+    float softness=max(1.-clear,.65*lighting.source.w);
+    return beam*(smoothstep(0.,.02,up)*clear*shadowVisibility(p,n,softness));
+}
+
+vec3 skyLight(vec3 p,vec3 n,vec3 direct) {
+    float d=dot(n,lighting.source.xyz);
+    float indoors=shelter(p);
+    float lit=smoothstep(0.,.12,d);
+    vec3 sky=lighting.ambient.rgb*mix(vec3(.68,.70,.74),vec3(1),.5+.5*n.z);
+    sky+=direct*(.58*lit+.42*smoothstep(.55,.68,d));
+    // Reflected light from the plank floor follows the available daylight.
+    return sky*mix(1.,lighting.hallMax.w,indoors)
+         + lighting.ambient.rgb*vec3(.27,.15,.07)*indoors*max(-n.z,0.);
 }
 
 vec3 skyLight(vec3 p,vec3 n) {
-    return skyLight(p,n,sunVisibility(p,n));
+    return skyLight(p,n,directLight(p,n));
 }
 
 // How much of the lamp reaches p: 4 filtered taps of its shadow map, nudged off the surface.
@@ -284,9 +405,9 @@ vec3 localLight(vec3 p, vec3 n, bool shadowed) {
 // directional rim and two painted highlight shapes, not a continuous gloss.
 vec3 paintedSurface(vec3 p, vec3 n, vec3 eye, vec4 paint, bool shadowed) {
     vec3 view = normalize(eye - p);
-    vec3 sun = lighting.skyDirection.xyz;
-    float visibility=sunVisibility(p,n);
-    vec3 diffuse = skyLight(p,n,visibility) + localLight(p, n, shadowed);
+    vec3 sun = lighting.source.xyz;
+    vec3 direct=directLight(p,n);
+    vec3 diffuse = skyLight(p,n,direct) + localLight(p, n, shadowed);
     float facing = clamp(dot(n,view), 0.0, 1.0);
     float edge = smoothstep(0.045,0.16,facing);
     float rim = (1.0 - smoothstep(0.14,0.39,facing)) * smoothstep(-0.15,0.56,dot(n,sun));
@@ -305,7 +426,7 @@ vec3 paintedSurface(vec3 p, vec3 n, vec3 eye, vec4 paint, bool shadowed) {
     float metal = clamp(-paint.a,0.0,1.0);
     vec3 key = vec3(1.0,0.89,0.67) * rim * (0.025 + 0.15*metal)
              + mix(vec3(1.0,0.78,0.55),vec3(0.95,0.98,1.0),metal) * gloss * metal;
-    vec3 color = paint.rgb * diffuse + key * visibility * mix(1.0,0.75,shelter(p));
+    vec3 color = paint.rgb * diffuse + key * direct * 1.6 * mix(1.0,0.75,shelter(p));
     color = mix(color * vec3(0.33,0.31,0.37), color, edge);
     return mix(color, paint.rgb, max(0.0,paint.a));
 }
@@ -425,19 +546,17 @@ vec4 traceWater(sampler2D colorMap, sampler2D depthMap, float z, vec3 delta, flo
 }
 
 vec3 waterLight(vec3 p,vec3 incident, vec3 n, float foam, vec4 hit,float tint) {
-    vec3 sun=lighting.skyDirection.xyz;
+    vec3 sun=lighting.source.xyz;
     vec3 r=reflect(incident,n);
     float grazing=1.-clamp(dot(-incident,n),0.,1.);
     float fresnel=.022+.978*pow(grazing,5.);
-    float day=smoothstep(-.14,.12,sun.z);
-    vec3 irradiance=lighting.skyColor.rgb*(.25+.75*day);
-    float visibility=sunVisibility(p,vec3(0,0,1));
-    vec3 diffuse=irradiance*mix(.48,1.,visibility);
+    vec3 direct=directLight(p,vec3(0,0,1));
+    vec3 diffuse=lighting.ambient.rgb+direct*max(.15,sun.z);
     vec3 body=mix(vec3(.14,.46,.39),vec3(.012,.112,.225),tint);
     body=mix(body,vec3(.07,.36,.38),grazing*.48)*diffuse;
-    vec3 sky=mix(vec3(.68,.81,.89),vec3(.21,.46,.74),smoothstep(0.,.65,r.z))*irradiance;
+    vec3 sky=mix(vec3(.68,.81,.89),vec3(.21,.46,.74),smoothstep(0.,.65,r.z))*diffuse;
     float shine=max(dot(r,sun),0.);
-    sky+=irradiance*visibility*smoothstep(-.035,.04,sun.z)*(4.*pow(shine,380.)+.28*pow(shine,24.));
+    sky+=direct*(4.*pow(shine,380.)+.28*pow(shine,24.));
     vec3 reflected=mix(sky,hit.rgb,hit.a);
     return mix(mix(body,reflected,.09+.84*fresnel),vec3(.86,.95,.93)*diffuse,clamp(foam,0.,1.));
 }
