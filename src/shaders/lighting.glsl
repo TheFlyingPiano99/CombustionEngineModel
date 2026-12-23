@@ -3,6 +3,10 @@
 #ifndef LIGHTING_SET
 #define LIGHTING_SET 0
 #endif
+struct SunCascade {
+    mat4 viewProjection;
+    vec4 tile; // xy: pixel origin, z: side, w: world radius
+};
 struct Beam {
     mat4 viewProjection;
     vec4 position; // w: reach
@@ -30,9 +34,12 @@ layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
     vec4 lunarNorth;
     vec4 wakeBounds;        // moving solver patch, min.xy and max.xy in metres
     vec4 rooms;             // local hour, darkness, evening flag, local day
-    vec4 terrainRange;      // xy: coarse terrain fade start and end, z: local snowline in metres
+    vec4 terrainRange;      // xy: coarse terrain fade, z: snowline, w: mud atlas word offset or zero
     vec4 truck;             // xyz: centre, w: active emitters
     Beam beams[8];
+    Beam lantern[6];        // +X, -X, +Y, -Y, +Z, -Z; zero reach when culled
+    vec4 sunEye;            // w: caster padding, zero at night or in globe view
+    SunCascade sun[3];
 } lighting;
 
 #ifdef MAPPED_WATER
@@ -53,15 +60,35 @@ uint mapCell(ivec2 c) {
     return (atlas.cells[slot+i/4u] >> (8u*(i%4u))) & 255u;
 }
 
-float shore(vec2 uv) {
+// Match world::interpolateWater. Only diagonal wet/dry saddles need a
+// channel; leave the measured vector distances at ordinary banks alone.
+float shoreDistance(vec4 s,vec2 f) {
+    float wet=mix(mix(s.x,s.y,f.x),mix(s.z,s.w,f.x),f.y);
+    bvec4 water=greaterThanEqual(s,vec4(.5));
+    if(water.x==water.w && water.x!=water.y && water.x!=water.z) {
+        vec2 dryWeights=(water.x ? vec2(f.x,1.-f.x) : vec2(1.-f.x,f.x))*vec2(1.-f.y,f.y);
+        float paired=2.*dryWeights.x*dryWeights.y/max(dryWeights.x+dryWeights.y,1.e-8);
+        wet+=paired*(2.*.625-(water.x ? s.y+s.z : s.x+s.w));
+    }
+    return 63.*(wet-.5);
+}
+
+float shore(vec2 uv,out uvec4 cells,out vec2 f) {
     vec2 p=uv*512.-.5;
     ivec2 c=ivec2(floor(p));
-    vec2 f=fract(p);
-    vec4 d=vec4(uvec4(mapCell(c),mapCell(c+ivec2(1,0)),mapCell(c+ivec2(0,1)),mapCell(c+1))>>2u);
-    return mix(mix(d.x,d.y,f.x),mix(d.z,d.w,f.x),f.y)-31.5;
+    f=fract(p);
+    cells=uvec4(mapCell(c),mapCell(c+ivec2(1,0)),mapCell(c+ivec2(0,1)),mapCell(c+1));
+    return shoreDistance(vec4(cells>>2u)/63.,f);
+}
+
+float shore(vec2 uv) {
+    uvec4 cells;
+    vec2 f;
+    return shore(uv,cells,f);
 }
 #endif
 layout(set = LIGHTING_SET, binding = 1) uniform sampler2DShadow lampShadow;
+layout(set = LIGHTING_SET, binding = 6) uniform sampler2D blockerDepth;
 
 bool outsideWindow(vec3 p, vec3 eye) {
     vec2 delta=p.xy-eye.xy;
@@ -88,16 +115,71 @@ float shelter(vec3 p) {
     return lighting.counts.y!=0 && all(greaterThan(p, lighting.hallMin.xyz)) && all(lessThan(p, lighting.hallMax.xyz)) ? 1.0 : 0.0;
 }
 
-vec3 skyLight(vec3 p, vec3 n) {
+// Atlas coordinates are in pixels until the final lookup: the local lights
+// occupy a square but the shared image also has a strip of solar maps.
+float shadowBox(vec2 pixel, float depth) {
+    vec2 t=1./vec2(textureSize(lampShadow,0));
+    return .25*(textureLod(lampShadow,vec3((pixel+vec2(-.5,-.5))*t,depth),0.)
+               +textureLod(lampShadow,vec3((pixel+vec2( .5,-.5))*t,depth),0.)
+               +textureLod(lampShadow,vec3((pixel+vec2(-.5, .5))*t,depth),0.)
+               +textureLod(lampShadow,vec3((pixel+vec2( .5, .5))*t,depth),0.));
+}
+
+float sampleSun(int level,vec3 p,vec3 n) {
+    vec4 tile=lighting.sun[level].tile;
+    float texel=2.*tile.w/tile.z;
+    float slope=1.-clamp(dot(n,lighting.skyDirection.xyz),0.,1.);
+    vec3 receiver=p+n*texel*(.12+.65*slope);
+    vec3 q=(lighting.sun[level].viewProjection*vec4(receiver,1.)).xyz;
+    vec2 pixel=tile.xy+clamp((.5+vec2(.5,-.5)*q.xy)*tile.z,vec2(3.),vec2(tile.z-3.));
+    float depth=.5+.5*q.z;
+    vec2 t=1./vec2(textureSize(lampShadow,0));
+    // Approximate solar penumbra from blocker separation and the angular
+    // radius of the sun. Even the minimum filter grows in world units at
+    // each LOD. Bound the widest footprint to this tile's guard band.
+    vec4 blockers=textureGather(blockerDepth,pixel*t);
+    float nearest=min(min(blockers.x,blockers.y),min(blockers.z,blockers.w));
+    float gap=max(0.,depth-nearest)*2.*(tile.w+lighting.sunEye.w);
+    float radius=clamp(.00465*gap/texel,.5+.28*float(level),2.4);
+    if(radius<=.5) return shadowBox(pixel,depth);
+    float sum=0.;
+    for(int y=-1;y<=1;++y) for(int x=-1;x<=1;++x) {
+        vec2 uv=(pixel+vec2(x,y)*radius)*t;
+        sum+=textureLod(lampShadow,vec3(uv,depth),0.);
+    }
+    return sum/9.;
+}
+
+float sunVisibility(vec3 p,vec3 n) {
+    if(lighting.sunEye.w==0.) return 1.;
+    vec3 delta=p-lighting.sunEye.xyz;
+    float distance2=dot(delta,delta);
+    if(distance2>=lighting.sun[2].tile.w*lighting.sun[2].tile.w) return 1.;
+    float d=sqrt(distance2);
+    int level=d<lighting.sun[0].tile.w ? 0 : (d<lighting.sun[1].tile.w ? 1 : 2);
+    float visible=sampleSun(level,p,n);
+    float fade=smoothstep(.8,1.,d/lighting.sun[level].tile.w);
+    if(fade>0.) {
+        float next=level<2 ? sampleSun(level+1,p,n) : 1.;
+        visible=mix(visible,next,fade);
+    }
+    return mix(1.,visible,smoothstep(0.,.05,lighting.skyDirection.z));
+}
+
+vec3 skyLight(vec3 p, vec3 n, float visibility) {
     float d = dot(n, lighting.skyDirection.xyz);
     // Cool occluded planes, warm sun and a little reflected light from the plank floor.
     float lit = smoothstep(0.04, 0.18, d);
     float indoors = shelter(p);
     vec3 sky = lighting.ambient.rgb * mix(vec3(0.83,0.92,1.12), vec3(1.0), lit);
-    sky += lighting.skyColor.rgb * (0.32 + 0.34 * lit + 0.34 * smoothstep(0.55,0.68,d))
+    sky += lighting.skyColor.rgb * (0.32 + visibility * (0.34 * lit + 0.34 * smoothstep(0.55,0.68,d)))
          * mix(vec3(0.78,0.88,1.06), vec3(1.10,1.02,0.88), lit);
     return sky * mix(1.0, lighting.hallMax.w, indoors)
          + vec3(0.115,0.071,0.038) * indoors * max(-n.z,0.0);
+}
+
+vec3 skyLight(vec3 p,vec3 n) {
+    return skyLight(p,n,sunVisibility(p,n));
 }
 
 // How much of the lamp reaches p: 4 filtered taps of its shadow map, nudged off the surface.
@@ -113,12 +195,36 @@ float lampVisibility(vec3 p, vec3 n) {
         return 0.0;
     }
     float depth = 0.5 + 0.5 * ndc.z;
-    float t = lighting.lampColor.w;
-    uv=clamp(uv*lighting.lampAxis.w,vec2(t),vec2(lighting.lampAxis.w-t));
-    return 0.25 * (texture(lampShadow, vec3(uv + vec2(-0.5, -0.5) * t, depth))
-                 + texture(lampShadow, vec3(uv + vec2(0.5, -0.5) * t, depth))
-                 + texture(lampShadow, vec3(uv + vec2(-0.5, 0.5) * t, depth))
-                 + texture(lampShadow, vec3(uv + vec2(0.5, 0.5) * t, depth)));
+    float side=lighting.lampAxis.w/lighting.lampColor.w;
+    return shadowBox(clamp(uv*side,vec2(1.),vec2(side-1.)),depth);
+}
+
+float beamVisibility(Beam b,vec3 q) {
+    // Keep comparison taps inside this face, including along cube edges.
+    vec2 uv=b.tile.xy+clamp((.5+vec2(.5,-.5)*q.xy)*b.tile.z,vec2(1.),vec2(b.tile.z-1.));
+    float depth=.5+.5*q.z;
+    return shadowBox(uv,depth);
+}
+
+vec3 lanternLight(vec3 p,vec3 n) {
+    vec4 bulb=lighting.lantern[0].position;
+    vec3 ray=p-bulb.xyz;
+    float d2=dot(ray,ray);
+    float facing=-dot(n,ray);
+    if(d2>=bulb.w*bulb.w || facing<=0.) return vec3(0.);
+    // One point source, not six additive cones. Select the face after
+    // applying the normal bias so even corner samples stay in bounds.
+    float d=sqrt(d2);
+    vec3 receiver=p+n*(.003*lighting.skyColor.w+1.6*d/lighting.lantern[0].tile.z);
+    vec3 v=receiver-bulb.xyz;
+    vec3 a=abs(v);
+    int axis=a.x>=max(a.y,a.z) ? 0 : (a.y>=a.z ? 1 : 2);
+    Beam b=lighting.lantern[2*axis+(v[axis]<0. ? 1 : 0)];
+    vec4 clip=b.viewProjection*vec4(receiver,1.);
+    if(clip.w<=0. || abs(clip.z)>clip.w) return vec3(0.);
+    float r2=d2/(bulb.w*bulb.w);
+    float attenuation=(1.-smoothstep(.45,1.,r2))/(1.+32.*r2);
+    return b.color.rgb*(facing/d)*attenuation*beamVisibility(b,clip.xyz/clip.w);
 }
 
 vec3 truckLight(vec3 p, vec3 n) {
@@ -145,13 +251,7 @@ vec3 truckLight(vec3 p, vec3 n) {
         if(b.color.w>.5) fan.y*=q.y>0.?3.6:1.55;
         float cone=1.-smoothstep(.10,.94,dot(fan,fan));
         if(cone<=0.) continue;
-        vec2 uv=b.tile.xy+clamp((.5+vec2(.5,-.5)*q.xy)*b.tile.z,vec2(1.),vec2(b.tile.z-1.));
-        float depth=.5+.5*q.z;
-        float t=lighting.lampColor.w;
-        float visible=.25*(texture(lampShadow,vec3((uv+vec2(-.5,-.5))*t,depth))
-                          +texture(lampShadow,vec3((uv+vec2( .5,-.5))*t,depth))
-                          +texture(lampShadow,vec3((uv+vec2(-.5, .5))*t,depth))
-                          +texture(lampShadow,vec3((uv+vec2( .5, .5))*t,depth)));
+        float visible=beamVisibility(b,q);
         float attenuation=(1.-smoothstep(.40,1.,r2))/(1.+10.*r2);
         sum+=b.color.rgb*(facing/d)*cone*attenuation*visible;
     }
@@ -165,7 +265,7 @@ vec3 localLight(vec3 p, vec3 n, bool shadowed) {
     vec3 l = toLamp / max(d, 1e-4);
     float cone = smoothstep(0.34, 0.57, dot(-l, lighting.lampAxis.xyz));   // the shade's 70 degrees, softened
     float r = d / lighting.lampPosition.w;
-    vec3 result = truckLight(p,n);
+    vec3 result = truckLight(p,n)+lanternLight(p,n);
     if (cone > 0.0 && dot(n, l) > 0.0) {
         float visible = shadowed ? lampVisibility(p, n) : 1.0;
         result += lighting.lampColor.rgb * toonStep(dot(n, l) / (1.0 + r * r)) * cone * visible;
@@ -185,7 +285,8 @@ vec3 localLight(vec3 p, vec3 n, bool shadowed) {
 vec3 paintedSurface(vec3 p, vec3 n, vec3 eye, vec4 paint, bool shadowed) {
     vec3 view = normalize(eye - p);
     vec3 sun = lighting.skyDirection.xyz;
-    vec3 diffuse = skyLight(p, n) + localLight(p, n, shadowed);
+    float visibility=sunVisibility(p,n);
+    vec3 diffuse = skyLight(p,n,visibility) + localLight(p, n, shadowed);
     float facing = clamp(dot(n,view), 0.0, 1.0);
     float edge = smoothstep(0.045,0.16,facing);
     float rim = (1.0 - smoothstep(0.14,0.39,facing)) * smoothstep(-0.15,0.56,dot(n,sun));
@@ -204,7 +305,7 @@ vec3 paintedSurface(vec3 p, vec3 n, vec3 eye, vec4 paint, bool shadowed) {
     float metal = clamp(-paint.a,0.0,1.0);
     vec3 key = vec3(1.0,0.89,0.67) * rim * (0.025 + 0.15*metal)
              + mix(vec3(1.0,0.78,0.55),vec3(0.95,0.98,1.0),metal) * gloss * metal;
-    vec3 color = paint.rgb * diffuse + key * mix(1.0,0.75,shelter(p));
+    vec3 color = paint.rgb * diffuse + key * visibility * mix(1.0,0.75,shelter(p));
     color = mix(color * vec3(0.33,0.31,0.37), color, edge);
     return mix(color, paint.rgb, max(0.0,paint.a));
 }
@@ -243,17 +344,37 @@ float localDepth(float gridDepth,float bank) {
 }
 float depthTint(float depth) { return 1.-exp(-.19*depth); }
 
-// Differentiate the solver's Fourier modes in metres, not scene units.
-// Match CanalWaves::setDepth; capillary modes are already deep-water
-// waves even at the minimum modelled depth.
+// The resolved swell is shared with the solver. Short wind waves are
+// optical detail: render them as packets rather than endless parallel
+// crests, using the same field on either side of the wake boundary.
 vec3 waterNormal(vec3 p,float depth) {
     vec2 slope=vec2(0);
     float gain=.55+.65*(1.-exp(-.32*depth));
-    for (int i=0;i<8;i++) {
+    vec3 swell;
+    for (int i=0;i<3;i++) {
         vec4 m=lighting.canalWaves[i];
         float phase=dot(m.xy,p.xy)+m.z;
-        float shoal=i<3 ? sqrt(tanh(length(m.xy)*lighting.skyColor.w*depth)) : 1.;
+        swell[i]=phase;
+        float shoal=sqrt(tanh(length(m.xy)*lighting.skyColor.w*depth));
         slope+=m.xy*m.w*gain*shoal*cos(phase)*(1.-smoothstep(.65,2.7,fwidth(phase)));
+    }
+    // Phase differences move slowly with the swell. Integer harmonics
+    // stay continuous through phase wraps and world-origin changes.
+    float pixelM=max(length(dFdx(p.xy)),length(dFdy(p.xy)))/lighting.skyColor.w;
+    if(pixelM<.055) {
+        vec3 beat=swell-swell.yzx;
+        vec3 packet=sin(beat)+.45*sin(beat.yzx-2.*beat.zxy);
+        vec2 bend=.062*lighting.skyColor.w*packet.xy;
+        float envelope=.30+.12*packet.z;
+        for(int i=3;i<8;i++) {
+            vec4 m=lighting.canalWaves[i];
+            // Fade before the shortest bent crests can alias. At grazing
+            // angles a single pixel can cover several ripple wavelengths.
+            float span=length(m.xy)*lighting.skyColor.w*pixelM;
+            float resolved=1.-smoothstep(.38,2.,span);
+            float phase=dot(m.xy,p.xy+bend)+m.z;
+            slope+=m.xy*m.w*gain*envelope*resolved*cos(phase);
+        }
     }
     return normalize(vec3(-slope*lighting.skyColor.w,1));
 }
@@ -303,18 +424,20 @@ vec4 traceWater(sampler2D colorMap, sampler2D depthMap, float z, vec3 delta, flo
     return vec4(0);
 }
 
-vec3 waterLight(vec3 incident, vec3 n, float foam, vec4 hit,float tint) {
+vec3 waterLight(vec3 p,vec3 incident, vec3 n, float foam, vec4 hit,float tint) {
     vec3 sun=lighting.skyDirection.xyz;
     vec3 r=reflect(incident,n);
     float grazing=1.-clamp(dot(-incident,n),0.,1.);
     float fresnel=.022+.978*pow(grazing,5.);
     float day=smoothstep(-.14,.12,sun.z);
     vec3 irradiance=lighting.skyColor.rgb*(.25+.75*day);
+    float visibility=sunVisibility(p,vec3(0,0,1));
+    vec3 diffuse=irradiance*mix(.48,1.,visibility);
     vec3 body=mix(vec3(.14,.46,.39),vec3(.012,.112,.225),tint);
-    body=mix(body,vec3(.07,.36,.38),grazing*.48)*irradiance;
+    body=mix(body,vec3(.07,.36,.38),grazing*.48)*diffuse;
     vec3 sky=mix(vec3(.68,.81,.89),vec3(.21,.46,.74),smoothstep(0.,.65,r.z))*irradiance;
     float shine=max(dot(r,sun),0.);
-    sky+=irradiance*smoothstep(-.035,.04,sun.z)*(4.*pow(shine,380.)+.28*pow(shine,24.));
+    sky+=irradiance*visibility*smoothstep(-.035,.04,sun.z)*(4.*pow(shine,380.)+.28*pow(shine,24.));
     vec3 reflected=mix(sky,hit.rgb,hit.a);
-    return mix(mix(body,reflected,.09+.84*fresnel),vec3(.86,.95,.93)*irradiance,clamp(foam,0.,1.));
+    return mix(mix(body,reflected,.09+.84*fresnel),vec3(.86,.95,.93)*diffuse,clamp(foam,0.,1.));
 }

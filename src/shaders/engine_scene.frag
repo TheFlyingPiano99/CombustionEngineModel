@@ -114,7 +114,8 @@ vec3 airfield(uint s,uint flags,float x,float y,float len,float w,float aa,float
 
 // Evaluate the actual centerlines on the elevation mesh. This keeps painted
 // lines and track beds flush with slopes without extra geometry or z fighting.
-vec3 transportation(uint start, vec2 p, vec3 base, float footprint,uint replaced,inout float emission) {
+vec3 transportation(uint start, vec2 p, vec3 base, float footprint,uint replaced,inout float emission,
+                    inout vec2 mudSlope) {
     uvec2 bin=uvec2(p*.25);
     uint range=atlas.cells[start+bin.y*128u+bin.x];
     uint mask=atlas.cells[start+16385u];
@@ -122,6 +123,7 @@ vec3 transportation(uint start, vec2 p, vec3 base, float footprint,uint replaced
         uint cell=uint(p.y)*512u+uint(p.x);
         uint area=(atlas.cells[start+mask+cell/16u]>>(2u*(cell%16u)))&3u;
         if(area!=0u && (replaced&(1u<<(area-1u)))!=0u) area=0u;
+        if(area!=0u) mudSlope=vec2(0.);
         if(area==1u) base=vec3(.46,.45,.42);
         if(area==2u) base=vec3(.245,.255,.26);
         if(area==3u) base=vec3(.175,.185,.195);
@@ -170,6 +172,7 @@ vec3 transportation(uint start, vec2 p, vec3 base, float footprint,uint replaced
     }
     if (best==0u) return base;
     float aa=clamp(footprint*.55,.035,.94);
+    mudSlope*=smoothstep(-aa,aa,edge);
     if((best&3072u)!=0u) {
         // Use the nearest finite segment, not its infinite tangent, at
         // curved exits. Keep narrower branches visible at wide junctions.
@@ -270,10 +273,20 @@ float horizonCell(ivec2 cell) {
 float horizonShore(vec2 uv) {
     vec2 p=uv*128.-.5;
     ivec2 c=ivec2(floor(p));
-    vec2 f=fract(p);
-    float wet=mix(mix(horizonCell(c),horizonCell(c+ivec2(1,0)),f.x),
-                  mix(horizonCell(c+ivec2(0,1)),horizonCell(c+1),f.x),f.y);
-    return 63.*(wet-.5);
+    return shoreDistance(vec4(horizonCell(c),horizonCell(c+ivec2(1,0)),
+                              horizonCell(c+ivec2(0,1)),horizonCell(c+1)),fract(p));
+}
+
+// Blend class weights, not the numeric cover IDs. Reuse the shoreline
+// taps and exclude water so it doesn't paint a green fringe on the bank.
+vec3 landColor(vec3 ground,uvec4 cells,vec2 f) {
+    uvec4 kind=cells&3u;
+    vec2 t=smoothstep(vec2(0.),vec2(1.),f);
+    vec4 weights=vec4(1.-t.x,t.x,1.-t.x,t.x)*vec4(1.-t.y,1.-t.y,t.y,t.y);
+    float dry=dot(weights,vec4(notEqual(kind,uvec4(3u))));
+    float grass=dot(weights,vec4(equal(kind,uvec4(1u))))/max(dry,1.e-6);
+    float forest=dot(weights,vec4(equal(kind,uvec4(2u))))/max(dry,1.e-6);
+    return ground*(1.-grass-forest)+grass*vec3(.42,.60,.23)+forest*vec3(.13,.34,.17);
 }
 
 // Periodic in the same 16-tile window as terrain UVs. Snow patches stay
@@ -289,6 +302,33 @@ float ridgeNoise(vec2 uv,float frequency) {
     vec4 values=vec4(h>>8u)/16777216.;
     vec2 rows=mix(values.xz,values.yw,f.x);
     return mix(rows.x,rows.y,f.y)-.5;
+}
+
+// A quadratic B-spline keeps both the surface and its lighting continuous
+// across sample boundaries. Return height in metres and the two slopes.
+vec3 trackWeights(float t) {
+    return vec3(.5*(.5-t)*(.5-t),.75-t*t,.5*(.5+t)*(.5+t));
+}
+vec3 trackRelief(vec2 metres) {
+    vec2 grid=metres*16.;
+    vec2 f=fract(grid)-.5;
+    vec3 wx=trackWeights(f.x),wy=trackWeights(f.y);
+    vec3 dx=vec3(f.x-.5,-2.*f.x,f.x+.5);
+    vec3 dy=vec3(f.y-.5,-2.*f.y,f.y+.5);
+    ivec2 start=ivec2(floor(grid))-1;
+    uint x=uint(start.x)&511u;
+    vec3 h,gradient;
+    for(int j=0;j<3;++j) {
+        uint row=uint(lighting.terrainRange.w)+(uint(start.y+j)&511u)*128u;
+        vec4 a=unpackSnorm4x8(atlas.cells[row+x/4u]);
+        vec4 b=unpackSnorm4x8(atlas.cells[row+((x/4u+1u)&127u)]);
+        uint k=x&3u;
+        vec3 s=k==0u ? a.xyz : k==1u ? a.yzw : k==2u ? vec3(a.zw,b.x) : vec3(a.w,b.xy);
+        h[j]=dot(s,wx);
+        gradient[j]=dot(s,dx);
+    }
+    // unpackSnorm4x8 divides signed bytes by 127; each step is 3 mm.
+    return (127.*.003)*vec3(dot(h,wy),16.*dot(gradient,wy),16.*dot(h,dy));
 }
 
 void main() {
@@ -312,21 +352,14 @@ void main() {
         uint slot=mapSlot(c);
         // Never wrap the near atlas onto the opposite bank. Fade out
         // land use and roads at their old radius, not into the sky.
-        uint cover=0u;
+        uvec4 cells=uvec4(0u);
+        vec2 cellFraction=vec2(0.);
         float distanceToBank=0.;
-        if(detailFade<1.) {
-            cover=mapCell(c)&3u;
-            distanceToBank=shore(surfaceColor.xy);
-        }
+        if(detailFade<1.) distanceToBank=shore(surfaceColor.xy,cells,cellFraction);
         if(detailFade>0.)
             distanceToBank=mix(distanceToBank,horizonShore(surfaceColor.xy),detailFade);
         float aa=clamp(.65*fwidth(distanceToBank),.25,12.);
         float footprint=length(fwidth(worldPosition.xy))/lighting.skyColor.w;
-        float tone = surfaceColor.z;
-        vec3 ground = vec3(.24,.46,.20) + tone*vec3(.25,-.07,.12);
-        vec3 base = ground;
-        if (cover==1u) base=vec3(.42,.60,.23);
-        if (cover==2u) base=vec3(.13,.34,.17);
         vec2 local = worldPosition.xy/lighting.skyColor.w;
         vec2 delta=local-.5*(lighting.wakeBounds.xy+lighting.wakeBounds.zw);
         bool wake=length(delta)<.5*(lighting.wakeBounds.z-lighting.wakeBounds.x);
@@ -338,6 +371,9 @@ void main() {
             pixel=vec4(waterNormal(worldPosition,depth).xy,packed,-tag);
             return;
         }
+        vec3 ground=vec3(.24,.46,.20)+surfaceColor.z*vec3(.25,-.07,.12);
+        vec3 base=detailFade<1. ? landColor(ground,cells,cellFraction) : ground;
+        vec2 mudSlope=vec2(0.);
         // Same workshop-metre hollows and precipitation as the wheel solver.
         // No texture allocation or state on the streaming tiles. Transport
         // draws afterwards, leaving concrete and asphalt free of soil.
@@ -352,6 +388,19 @@ void main() {
                 pow(1.-abs(dot(n,normalize(camera.eye.xyz-worldPosition))),3.));
             if(pond>0.) reflection+=.19*rainRings(local);
             base=mix(base,mix(soil,reflection,pond),nearFade*smoothstep(.33,.69,moisture));
+            float radius=length(local-lighting.truck.xy/lighting.skyColor.w);
+            if(lighting.terrainRange.w>0. && radius<15. && footprint<.3) {
+                vec3 relief=trackRelief(local);
+                float fade=(1.-smoothstep(12.,15.,radius))*(1.-smoothstep(.06,.3,footprint));
+                float groove=smoothstep(.0005,.016,-relief.x);
+                float berm=smoothstep(.0005,.009,relief.x);
+                float wet=clamp(moisture-3.*relief.x,0.,1.);
+                vec3 packedSoil=mix(vec3(.25,.15,.085),vec3(.105,.058,.032),wet)+.05*grain;
+                vec3 bankSoil=vec3(.30,.175,.094)+.065*grain;
+                base=mix(base,bankSoil,fade*berm);
+                base=mix(base,mix(packedSoil,reflection,.42*pond),fade*groove);
+                mudSlope=fade*relief.yz*(1.-.75*pond*groove);
+            }
         }
         // Paint both LODs before transport so snow never hides pavement.
         // Steep faces shed snow, revealing cool rock between snowfields.
@@ -378,17 +427,18 @@ void main() {
             vec2 fine=surfaceColor.xy*2.;
             ivec2 key=ivec2(floor(fine))&31;
             uint entry=atlas.cells[directory+uint(key.y*32+key.x)];
-            base=transportation(slot+65536u,fract(surfaceColor.xy)*512.,base,footprint,entry&31u,emission);
+            base=transportation(slot+65536u,fract(surfaceColor.xy)*512.,base,footprint,entry&31u,emission,mudSlope);
             if(entry!=0u) {
                 uint start=directory+1024u+(entry>>5u)*196608u;
-                base=transportation(start,fract(fine)*512.,base,footprint,0u,emission);
+                base=transportation(start,fract(fine)*512.,base,footprint,0u,emission,mudSlope);
             }
             base=mix(base,ground,detailFade);
             emission*=1.-detailFade;
         }
+        n=normalize(n-vec3(mudSlope*n.z,0.));
         if(distanceToBank > -aa) {
             vec3 bank=paintedSurface(worldPosition,n,camera.eye.xyz,vec4(base,emission),true);
-            vec3 wet=waterLight(normalize(worldPosition-camera.eye.xyz),waterNormal(worldPosition,depth),0.,vec4(0),depthTint(depth));
+            vec3 wet=waterLight(worldPosition,normalize(worldPosition-camera.eye.xyz),waterNormal(worldPosition,depth),0.,vec4(0),depthTint(depth));
             pixel=vec4(mix(bank,wet,smoothstep(-aa,aa,distanceToBank)),tag);
             return;
         }

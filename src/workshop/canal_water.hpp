@@ -207,10 +207,12 @@ private:
     std::vector<Cell> incident=std::vector<Cell>(side*side);
     void updateIncident() {
         std::fill(incident.begin(),incident.end(),Cell{});
-        // Exact cell averages of the incident height and depth-averaged
-        // orbital flow. Short ripples must not alias into metre-scale waves.
+        // A cell average attenuates but does not remove frequencies above
+        // Nyquist. Keep the 11-16 cm capillary waves in surface() and the
+        // fragment shader, not in the 25 cm grid or its displaced mesh.
         const auto sinc=[](float x) { return x==0 ? 1.f : std::sin(x)/x; };
         for (const auto& m : waves.modes) {
+            if(m.k*dx>=3.14159265f) continue;
             const float amp=m.amplitude*m.depthGain*sinc(.5f*m.kx*dx)*sinc(.5f*m.ky*dx);
             const float cs=std::cos(m.kx*dx), sn=std::sin(m.kx*dx);
             const float offset=phaseAt(m);

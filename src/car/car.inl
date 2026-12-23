@@ -85,6 +85,7 @@ void Car::park() {
     heading=3.14159265f;
     drive.locked=false;
     throttle=speed=sway=yaw=rpm=exhaust=0;
+    tailpipeFlow={};
     for(auto& bulb:bulbs) bulb.current_A=bulb.light=0;
     gearbox={};
     for(auto& axle:axles) {
@@ -102,7 +103,7 @@ void Car::park() {
 }
 
 void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
-                  const WaterEnvironment* environment) {
+                  const WaterEnvironment* environment,std::span<const Barrier> barriers) {
     if(!engine || !driving || !(dt>0)) return;
     auto& e=*engine;
     if(k.start && !drowned) ignition=true;
@@ -170,6 +171,7 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
         for(auto& axle:axles) for(auto& wheel:axle.wheels) wheel.z+=shift;
     }
     remainder+=std::min(dt,.065f);
+    bool railContact=false;
     constexpr float step_s=.002f;
     while(remainder>=step_s) {
         const int steps=std::min(5,int(remainder/step_s));
@@ -189,10 +191,16 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
             e.setGeneratorField(false);
         }
         if(wetTime==0) drowned=false;
-        for(int i=0;i<steps;++i) step(step_s,k,ground);
+        for(int i=0;i<steps;++i) {
+            step(step_s,k,ground);
+            if(!barriers.empty()) railContact|=resolveBarriers(barriers);
+        }
         if(water) water->advance(interval);
         remainder-=interval;
     }
+    // Report contact to the HUD without applying the wheel obstruction
+    // brake to a truck that is sliding parallel to a railing.
+    blocked|=railContact;
     const auto status=*e.getElectricalStatus();
     volts=status.busVoltage_V;
     battery=status.batteryCharge;
@@ -295,35 +303,37 @@ void Car::waterForces(float dt,const std::array<Ground,4>& ground,const Surface&
     for(int k=0;k<4;++k) {
         if(ground[k].waterDepth<=0) continue;
         const auto& wheel=axles[k/2].wheels[k%2];
+        const auto frame=axles[k/2].wheelFrame(k%2);
         const float a=longitudinal(k/2),b=lateral(k%2);
         const float r=wheel.tire.radius(),width=Tire::outerWidth_m;
         const float h=level(a,b,ground[k])-wheel.z;
-        const float f=std::clamp(h/r,-1.f,1.f);
+        const float verticalRadius=r*std::hypot(frame.forward.z,frame.up.z);
+        const float f=std::clamp(h/verticalRadius,-1.f,1.f);
         const float area=r*r*(std::acos(-f)+f*std::sqrt(1-f*f));
         const float volume=.76f*area*width;
         displaced_m3+=volume;
         hydro.hubLift[k]+=rho*g*volume;
-        const float cs=std::cos(wheel.steer),sn=std::sin(wheel.steer);
         for(int i=0;i<strips;++i) {
             const float nx=std::sin((i+.5f)*angle),nz=-std::cos((i+.5f)*angle);
-            const float wet=std::clamp(.5f+(h-r*nz)/(angle*r),0.f,1.f);
+            const auto radial=frame.forward*nx+frame.up*nz;
+            const float wet=std::clamp(.5f+(h-r*radial.z)/(angle*r),0.f,1.f);
             if(wet==0) continue;
-            const float px=a+r*nx*cs,py=b+r*nx*sn;
+            const auto tangent=frame.forward*nz-frame.up*nx;
+            const float px=a+r*radial.x,py=b+r*radial.y;
             const auto w=pool.resolved(east(px,py),north(px,py));
             const float u=speed-yaw*py,v=sway+yaw*px;
-            const float du=u-c*w.u-s*w.v,dv=v+s*w.u-c*w.v;
-            const float along=cs*du+sn*dv,across=cs*dv-sn*du;
-            const float vn=nx*along+nz*wheel.vz;
-            const float vt=nz*along-nx*wheel.vz+wheel.omega*r;
+            const linearalgebra::Vec3 velocity{u-c*w.u-s*w.v,v+s*w.u-c*w.v,wheel.vz};
+            const float across=dot(velocity,frame.axis);
+            const float vn=dot(velocity,radial);
+            const float vt=dot(velocity,tangent)+wheel.omega*r;
             const float strip=r*angle*width*wet;
             const float normal=-.5f*rho*strip*vn*std::abs(vn)*(vn>0?1.f:.25f);
             const float shear=-.5f*rho*strip*.13f*vt*std::abs(vt);
             const float lateral=-.5f*rho*strip*across*std::abs(across);
-            const float axial=nx*normal+nz*shear;
-            const float fx=cs*axial-sn*lateral,fy=sn*axial+cs*lateral;
+            const auto force=radial*normal+tangent*shear+frame.axis*lateral;
             hydro.torque[k]+=r*shear;
-            load(px,py,wheel.z+r*nz,fx,fy,nz*normal-nx*shear,k);
-            sources[count++]={px,py,fx,fy,.76f*strip*(nx*(cs*u+sn*v)+nz*wheel.vz)};
+            load(px,py,wheel.z+r*radial.z,force.x,force.y,force.z,k);
+            sources[count++]={px,py,force.x,force.y,.76f*strip*dot(radial,{u,v,wheel.vz})};
         }
     }
     for(size_t i=0;i<count;++i) {
@@ -339,28 +349,41 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground) {
     time+=dt;
     constexpr float g=9.81f, diff=DriveConnection::differentialRatio;
     const float ratio=gearbox.ratio(drive.locked);
-    const float demand=ignition ? std::max(keys.throttle,std::clamp((720-rpm)*.00032f,0.f,.14f)) : 0;
+    auto& shaft=*e.getDriveshaft();
+    const float shaftSpeed=shaft.getSpeed_rad_s();
+    const float mismatch=e.getCrankshaft()->getSpeed_rad_s()-ratio*shaftSpeed;
+    // The assisted clutch also lifts the accelerator during shifts. Let
+    // the driver blip the throttle when holding the clutch manually.
+    float limitRPM=3100; // the last 300 RPM progressively close the throttle
+    if(ratio && !keys.clutch && !parking && !e.isClutchEngaged()) {
+        const float syncRPM=ratio*shaftSpeed*(60.f/6.2831853f);
+        limitRPM=std::min(limitRPM,std::max(1450.f,syncRPM+400.f));
+    }
+    const float pedal=keys.throttle*std::clamp((limitRPM-rpm)/300,0.f,1.f);
+    const float demand=ignition ? std::max(pedal,std::clamp((720-rpm)*.00032f,0.f,.14f)) : 0;
     throttle+=(demand-throttle)*dt*10;
     e.setThrottle(throttle);
     e.setStarterEngaged(keys.start && ignition && rpm<450 && intakeDepth<=0);
     for(std::size_t m=0;m<e.getMagnetoCount();++m)
         e.setMagnetoEnabled(m,ignition && rpm<3600);
     const float inertia=drive.reflected(axles);
-    auto& shaft=*e.getDriveshaft();
     shaft.setBareInertia_kgm2(inertia);
-    const float shaftSpeed=shaft.getSpeed_rad_s();
     // Dry clutch: limit friction torque until the two sides synchronise.
     // Once locked, use the simulator's momentum-conserving transmission.
     const float autoClutch=std::clamp((rpm-480)/460,0.f,1.f);
     float& engagement=gearbox.clutchEngagement;
     const float target=ratio && !keys.clutch && !parking && !drowned ? autoClutch : 0;
     engagement+=std::clamp(target-engagement,-dt*12,dt*2);
-    const float mismatch=e.getCrankshaft()->getSpeed_rad_s()-ratio*shaftSpeed;
     if(e.isClutchEngaged() && (rpm<520 || target==0)) e.setClutchEngaged(false);
-    if(!e.isClutchEngaged() && target>0 && engagement>.9f && std::abs(mismatch)<2.f) e.setClutchEngaged(true);
-    const float capacity=engagement*255;
+    // Two friction faces, 5 kN clamp force, 0.11 m mean radius, mu=0.36.
+    const float capacity=engagement*2*.36f*5000*.11f;
     const float crankInertia=e.getCrankshaft()->getEffectiveMomentOfInertia_kgm2();
-    const float clutch=e.isClutchEngaged()?0:std::clamp(mismatch/(dt*(1/crankInertia+ratio*ratio/inertia)),-capacity,capacity);
+    // Lock when friction can actually close the gap in one timestep.
+    // A fixed shaft-speed tolerance leaves a loaded clutch slipping.
+    const float syncTorque=mismatch/(dt*(1/crankInertia+ratio*ratio/inertia));
+    if(!e.isClutchEngaged() && target>0 && engagement>.9f && std::abs(syncTorque)<=capacity)
+        e.setClutchEngaged(true);
+    const float clutch=e.isClutchEngaged()?0:std::clamp(syncTorque,-capacity,capacity);
     // Ingested water arrests the crank, not the wheels of a coasting truck.
     const float lock=drowned ? std::clamp(e.getCrankshaft()->getSpeed_rad_s()*crankInertia/dt,-550.f,550.f) : 0;
     e.setCrankshaftExternalTorque_Nm(-clutch-lock);
@@ -397,7 +420,10 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground) {
             pitch+=spring*(dx-body.cgX);
             roll+=spring*dy;
             w.steer=a?0:std::atan2(wheelbase*std::tan(steering),wheelbase-dy*std::tan(steering));
-            const float cs=std::cos(w.steer),sn=std::sin(w.steer);
+            // The tire brush and mud grid operate in the horizontal plane.
+            const auto rolling=axle.wheelFrame(i).forward;
+            const float horizontal=std::sqrt(rolling.x*rolling.x+rolling.y*rolling.y);
+            const float cs=rolling.x/horizontal,sn=rolling.y/horizontal;
             const float u=speed-yaw*dy,v=sway+yaw*dx;
             auto force=tire.contact(soil,road,x+c*dx-s*dy,y+s*dx+c*dy,time,dt,
                                     u*cs+v*sn,v*cs-u*sn,w.omega,c*cs-s*sn,s*cs+c*sn);
@@ -432,8 +458,11 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground) {
     pitch+=(engineX-body.cgX)*load.force[2]-load.torque[1];
     roll+=load.torque[0];
     turn+=load.torque[2]+(engineX-body.cgX)*load.force[1];
-    const float flow=e.getPipeConnectionFlowRate(outlets[0])+e.getPipeConnectionFlowRate(outlets[1]);
-    exhaust+=dt*12*(std::max(0.f,flow)-exhaust);
+    for(size_t i=0;i<outlets.size();++i) {
+        const float flow=e.getPipeConnectionFlowRate(outlets[i]);
+        tailpipeFlow[i]+=dt*12*(std::max(0.f,flow)-tailpipeFlow[i]);
+    }
+    exhaust=tailpipeFlow[0]+tailpipeFlow[1];
     // The transfer case fixes the mean speed. Open differentials allow
     // opposite deviations on each axle, not a second copy of shaft inertia.
     for(int a=0;a<2;++a) {
@@ -476,4 +505,53 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground) {
     heading=std::remainder(heading+dt*yaw,6.2831853f);
     x+=dt*(c*speed-s*sway);
     y+=dt*(s*speed+c*sway);
+}
+
+bool Car::resolveBarriers(std::span<const Barrier> barriers) {
+    // Bumper to tailboard, including the tray overhang beyond the tires.
+    // Resolve every 2 ms so even a hard sideways skid cannot skip a rail.
+    constexpr float front=2.76f,rear=3.18f,width=1.08f;
+    constexpr float half=(front+rear)*.5f,offset=(front-rear)*.5f;
+    const float c=std::cos(heading),s=std::sin(heading);
+    bool hit=false;
+    for(const auto& rail:barriers) {
+        const float rx=x-rail.x+c*offset,ry=y-rail.y+s*offset;
+        const float along=rx*rail.dx+ry*rail.dy;
+        const float across=ry*rail.dx-rx*rail.dy;
+        const float z=rail.z+rail.grade*std::clamp(along,-rail.halfLength,rail.halfLength);
+        if(body.z>z+rail.halfHeight || body.z+2.42f<z-rail.halfHeight) continue;
+
+        // Separating axes of the two oriented rectangles. Testing both
+        // pairs keeps the ends of approach rails finite and the road open.
+        const float cosine=std::abs(c*rail.dx+s*rail.dy);
+        const float sine=std::abs(s*rail.dx-c*rail.dy);
+        float depth=std::numeric_limits<float>::max(),nx=0,ny=0;
+        const auto overlaps=[&](float distance,float radius,float ax,float ay) {
+            const float overlap=radius-std::abs(distance);
+            if(overlap<=0) return false;
+            if(overlap<depth) {
+                depth=overlap;
+                nx=distance<0 ? -ax:ax;
+                ny=distance<0 ? -ay:ay;
+            }
+            return true;
+        };
+        const float l=rail.halfLength,w=rail.halfWidth;
+        if(!overlaps(across,w+half*sine+width*cosine,-rail.dy,rail.dx) ||
+           !overlaps(along,l+half*cosine+width*sine,rail.dx,rail.dy) ||
+           !overlaps(rx*c+ry*s,half+l*cosine+w*sine,c,s) ||
+           !overlaps(ry*c-rx*s,width+l*sine+w*cosine,-s,c)) continue;
+
+        hit=true;
+        // Separate with a small allowance for float precision far from
+        // the hangar. Keep tangential motion and allow reversing away.
+        x+=nx*(depth+.002f);
+        y+=ny*(depth+.002f);
+        const float forward=nx*c+ny*s,left=ny*c-nx*s;
+        const float inward=std::min(0.f,speed*forward+sway*left);
+        speed-=inward*forward;
+        sway-=inward*left;
+        yaw=0;
+    }
+    return hit;
 }

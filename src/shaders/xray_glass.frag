@@ -26,22 +26,18 @@ void main() {
         vec3 n=waterNormal(worldPosition,depth);
         float foam=rainRings(worldPosition.xy/lighting.skyColor.w);
         if(surfaceColor.a < -4.5) {
-            float flow=length(surfaceColor.gb);
-            // Reflect off the computed wake, not a velocity proxy. The
-            // analytic normal already includes the incident wind waves.
-            vec3 p=vec3(worldPosition.xy/lighting.skyColor.w,surfaceColor.r);
-            vec3 face=cross(dFdx(p),dFdy(p));
-            vec2 slope=face.xy*sign(face.z)/max(abs(face.z),1e-8);
-            n=normalize(vec3(n.xy/n.z+clamp(slope,vec2(-1.),vec2(1.)),1.));
-            foam+=smoothstep(.27,.65,flow)*smoothstep(.018,.056,surfaceColor.r+.035*flow);
+            // Interpolate the wake slope across shared vertices. Screen
+            // derivatives of triangle heights expose every mesh diagonal.
+            n=normalize(vec3(n.xy/n.z+surfaceColor.xy,1.));
+            foam+=surfaceColor.z;
         }
         vec3 incident=normalize(worldPosition-camera.eye.xyz);
         vec4 dir=camera.viewProjection*vec4(reflect(incident,n),0.);
         float z=1./gl_FragCoord.w;
         vec4 hit=traceWater(sceneColor,sceneDepth,z/lighting.skyColor.w,vec3(dir.x,-dir.y,dir.w),
                             camera.eye.w/lighting.skyColor.w);
-        vec3 paint=waterLight(incident,n,foam,hit,depthTint(depth));
-        paint+=.16*truckLight(worldPosition,n);
+        vec3 paint=waterLight(worldPosition,incident,n,foam,hit,depthTint(depth));
+        paint+=.16*(truckLight(worldPosition,n)+lanternLight(worldPosition,n));
         float dz=opaqueDepth-gl_FragCoord.z;
         float path=length(worldPosition-camera.eye.xyz)*dz/max(.000001,camera.eye.w/z-dz);
         // Suspended silt: a little transmission just at the surface, then

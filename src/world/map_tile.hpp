@@ -6,6 +6,22 @@
 #include <memory>
 
 namespace world {
+// Samples are cell centres in row-major order. Match shoreDistance in lighting.glsl.
+inline float interpolateWater(float a,float b,float c,float d,float x,float y) {
+    const float wet=std::lerp(std::lerp(a,b,x),std::lerp(c,d,x),y);
+    const bool mainWet=a>=.5f;
+    if(mainWet!=(d>=.5f) || mainWet==(b>=.5f) || mainWet==(c>=.5f)) return wet;
+
+    // At a checkerboard saddle the two dry weights are equal along the
+    // river axis. Replace their contribution there with shallow water
+    // (about half a cell inside the bank). Their harmonic mean smoothly
+    // removes the correction on all four edges, including tile seams.
+    const float p=mainWet ? x*(1-y) : (1-x)*(1-y);
+    const float q=mainWet ? (1-x)*y : x*y;
+    const float paired=2*p*q/std::max(p+q,1.e-8f);
+    return wet+paired*(2*.625f-(mainWet ? b+c : a+d));
+}
+
 struct MapTile {
     static constexpr int side = 512;
     enum Cover : unsigned char { land, grass, trees, water };
@@ -17,15 +33,15 @@ struct MapTile {
     // Ocean floor elevations are not soundings for inland water below
     // sea level. Keep the provider's classification separate from cover.
     std::vector<bool> ocean;
+    float waterSample(int i,int j) const {
+        const int k=std::clamp(j,0,side-1)*side+std::clamp(i,0,side-1);
+        return surface.empty() ? float(cover[k]==water) : float(surface[k]>>2)/63;
+    }
     float wetness(float x,float y) const {
-        const auto sample=[&](int i,int j) {
-            const int k=std::clamp(j,0,side-1)*side+std::clamp(i,0,side-1);
-            return surface.empty() ? float(cover[k]==water) : float(surface[k]>>2)/63;
-        };
         x-=.5f; y-=.5f;
         int i=int(std::floor(x)),j=int(std::floor(y));
-        return std::lerp(std::lerp(sample(i,j),sample(i+1,j),x-i),
-                         std::lerp(sample(i,j+1),sample(i+1,j+1),x-i),y-j);
+        return interpolateWater(waterSample(i,j),waterSample(i+1,j),
+                                waterSample(i,j+1),waterSample(i+1,j+1),x-i,y-j);
     }
     struct Building {
         float u, v, length, width, angle, height, bottom=0;

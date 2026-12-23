@@ -16,19 +16,22 @@ The top-right counter shows presented frames per second and the process's reside
 
 ## Driving the 1937 Danube T4
 
-Each hangar has its own truck behind the workshop. Click the cab or press **T** at the engine station. When the camera arrives, hold **P** until the engine catches, press **E** for first gear, release the parking brake with **Space**, then accelerate with **W**. Shift up as the engine approaches 3,000 rpm.
+Each hangar has its own truck behind the workshop. Click the cab or press **T** at the engine station. When the camera arrives, hold **P** until the engine catches, press **E** for first gear, release the parking brake with **Space**, then accelerate with **W**. The HUD suggests an upshift at 2,600 rpm. The clutch assist eases off the throttle during shifts, so you can keep holding **W**.
 
 | Controls | Function |
 | --- | --- |
 | W / S, A / D | Throttle / service brake, steer left / right |
 | Q / E | Shift down / up through reverse, neutral and four forward gears. Stop before changing direction. |
 | Hold Shift | Disengage the clutch manually; otherwise the clutch assists starts and shifts |
-| R, Space | Toggle low range with differential locks while stopped, toggle parking brake |
+| R | Stop, then tap to switch between **HIGH** for roads and **LOW LOCK** for crawling with locked differentials. The HUD shows the selected range. |
+| Space | Toggle parking brake |
 | P / K, L | Start / cut ignition, toggle headlights and tail lights |
 | F | Refuel near the parking slab with ignition off |
 | Right drag, wheel | Orbit and zoom the chase camera |
 | M, C | Map, free flight (suspends driving) |
 | Enter, Home | Park and return to the workshop near the slab, recover to the slab when stopped or flooded |
+
+Both ranges have four forward gears and reverse. With the clutch locked and no wheel slip, **LOW LOCK** gives 1.87 times the engine rpm at the same speed in the same gear. In **HIGH**, fourth gear runs at about 2,070 rpm at 60 km/h on level pavement.
 
 This is a fictional interwar 4×4, not a calibrated historical replica. Select the same drawing on the stand with `--engine danube-t4`. The truck replaces the propeller with the driveline, adds two silencers and a lighting harness, and keeps its own fuel, battery and engine state. Parked vehicles do not advance the engine solver.
 

@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <vector>
 
 // The material field is continuous in workshop metres. Only contacted
@@ -21,6 +22,8 @@ public:
     };
     static constexpr int side = 128;
     static constexpr float spacing = .25f;
+    static constexpr int samples=4, resolution=side*samples;
+    static constexpr float sampleSpacing=spacing/samples;
     static constexpr float density_kgpm3 = 1650, yieldStress_Pa = 45000, cohesion_Pa = 11500;
     static constexpr float internalFrictionAngle_rad = .46f, thixotropyTime_s = 18;
 
@@ -55,6 +58,7 @@ public:
         // Squeeze wet soil out to either side of the tread. The rest
         // compacts; a crossing wheel can flatten the bank again.
         if(cut>0) {
+            imprint(x,y,forwardX,forwardY,cut,saturation);
             const int dx=int(std::round(-forwardY)),dy=int(std::round(forwardX));
             for(int sign:{-1,1}) {
                 auto& bank=cell(i+sign*dx,j+sign*dy);
@@ -68,7 +72,60 @@ public:
         const auto& c=cells[slot(x,y)];
         return c.x==x && c.y==y && std::abs(c.depth)>.002f ? &c : nullptr;
     }
+    // Signed 3 mm steps cover the full 34 cm rut depth without flattening
+    // deep tracks. Four adjacent samples per atlas word. The same
+    // toroidal address is used in the shader, including at negative x/y.
+    bool hasTracks() const { return !relief.empty(); }
+    void writeTracks(std::uint32_t* dst,float x,float y) const {
+        std::fill_n(dst,resolution*resolution/samples,0u);
+        const int cx=index(x),cy=index(y);
+        for(const auto& block:relief) {
+            if(!block.used || std::abs(block.x-cx)>=side/2 || std::abs(block.y-cy)>=side/2) continue;
+            const auto offset=slot(block.x,block.y);
+            auto* row=dst+(offset/side)*samples*side+offset%side;
+            for(int j=0;j<samples;++j) {
+                std::uint32_t packed=0;
+                for(int i=0;i<samples;++i) {
+                    const int value=int(std::round(block.height[j][i]/.003f));
+                    packed|=std::uint32_t(value&255)<<(8*i);
+                }
+                row[j*side]=packed;
+            }
+        }
+    }
 private:
+    // Keep visual detail independent of the contact solver: a footprint
+    // can cross a wrapped cell boundary without modifying tire support.
+    struct Relief {
+        int x{},y{};
+        bool used=false;
+        float height[samples][samples]{};
+    };
+    std::vector<Relief> relief;
+    void imprint(float x,float y,float fx,float fy,float cut,float wet) {
+        if(cut<1e-7f) return;
+        if(relief.empty()) relief.resize(side*side);
+        // Sweep a soft tread and two shoulders at the actual substep
+        // position. Integrate cuts, not the full depth on every pass.
+        const int ix=int(std::floor(x/sampleSpacing)),iy=int(std::floor(y/sampleSpacing));
+        const auto square=[](float v){return v*v;};
+        for(int j=iy-4;j<=iy+4;++j) for(int i=ix-4;i<=ix+4;++i) {
+            const float dx=(i+.5f)*sampleSpacing-x,dy=(j+.5f)*sampleSpacing-y;
+            const float along=(dx*fx+dy*fy)/.22f;
+            const float across=std::abs(dy*fx-dx*fy);
+            const float span=1-square(along);
+            if(span<=0) continue;
+            const float tread=square(std::max(0.f,span-square(across/.16f)));
+            const float bank=square(std::max(0.f,span-square((across-.19f)/.09f)));
+            if(tread+bank==0) continue;
+            const int bx=int(std::floor(float(i)/samples)),by=int(std::floor(float(j)/samples));
+            auto& block=relief[slot(bx,by)];
+            if(!block.used || block.x!=bx || block.y!=by) block={bx,by,true};
+            auto& h=block.height[j-by*samples][i-bx*samples];
+            h=std::clamp(h+cut*(.48f*wet*bank-tread),-.34f,.09f);
+        }
+    }
+
     Cell& cell(int x,int y) {
         auto& c=cells[slot(x,y)];
         if(c.x!=x || c.y!=y) c={x,y};

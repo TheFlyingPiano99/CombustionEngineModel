@@ -124,14 +124,14 @@ inline const MapTile* mapAt(const MapWindow& maps,TileKey key,int& x,int& y) {
 inline float waterCoverage(const MapWindow& maps,const MapTile& map,float x,float y) {
     constexpr int n=MapTile::side;
     if(x>=.5f && x<n-.5f && y>=.5f && y<n-.5f) return map.wetness(x,y);
-    const float fallback=map.wetness(x,y);
     auto tap=[&](int i,int j) {
-        auto tile=mapAt(maps,map.key,i,j);
-        return tile ? tile->wetness(i+.5f,j+.5f) : fallback;
+        int px=i,py=j;
+        auto tile=mapAt(maps,map.key,px,py);
+        return tile ? tile->waterSample(px,py) : map.waterSample(i,j);
     };
     x-=.5f; y-=.5f;
     const int i=int(std::floor(x)),j=int(std::floor(y));
-    return std::lerp(std::lerp(tap(i,j),tap(i+1,j),x-i),std::lerp(tap(i,j+1),tap(i+1,j+1),x-i),y-j);
+    return interpolateWater(tap(i,j),tap(i+1,j),tap(i,j+1),tap(i+1,j+1),x-i,y-j);
 }
 
 inline Sounding sounding(const DepthWindow& depths,const MapWindow& maps,TileKey key,float u,float v,
@@ -140,7 +140,8 @@ inline Sounding sounding(const DepthWindow& depths,const MapWindow& maps,TileKey
     const auto& map=maps[MapTile::slot(key)];
     if(!map || map->key!=key) return {};
     const int x=std::clamp(int(u*n),0,n-1),y=std::clamp(int(v*n),0,n-1);
-    if(map->cover[y*n+x]!=MapTile::water) return {};
+    // A diagonal channel can extend into a cell whose centre is dry.
+    if(waterCoverage(maps,*map,u*n,v*n)<.5f) return {};
     const bool sea=!map->ocean.empty() && map->ocean[y*n+x];
     const auto parent=DepthTile::parent(key);
     const auto& data=depths[DepthTile::slot(parent)];

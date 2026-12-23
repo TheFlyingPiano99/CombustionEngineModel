@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -136,8 +137,8 @@ public:
     bool terrainCalibrated() const { return terrainReferenceSet; }
     const auto& terrainVertices() const { return terrainMesh; }
     enum SceneryLod { detailedHouse, roofHouse, blockHouse, detailedTower, steppedTower, distantTower,
-                      solidTree, treeCard,
-                      bridgeDeck, bridgePier, bridgeSteel, bridgeRail, roadStripe, lodCount };
+                      solidTree, treeCard, shadowTree,
+                      bridgeDeck, bridgePier, bridgeSteel, bridgeGuard, bridgeRail, roadStripe, lodCount };
     struct Instance { Vector4 positionAngle, sizeTint; };
     using Batches = std::array<std::vector<Instance>,lodCount>;
     static std::array<std::vector<EngineSceneVertex>,lodCount> sceneryModels();
@@ -268,11 +269,12 @@ public:
         Vector3 color{};
         float range = 1;
     };
-    struct TruckBeam {
+    struct ShadowBeam {
         Vector3 position,axis,up,color;
         float reach,halfAngle;
         bool headlight;
-        Vector4 shadowTile; // pixel origin and size in the shared 2048px map
+        Vector4 shadowTile; // pixel origin and size in the local-light square of the atlas
+        float near_m=.045f;
         Matrix shadowMatrix() const;
     };
     /*
@@ -288,16 +290,18 @@ public:
         Vector3 skyColor{0.62f, 0.62f, 0.60f};
         Vector3 ambient{0.30f, 0.32f, 0.36f};
         std::vector<PointLight> flames;   // the brightest, at most maxFlameLights
-        std::vector<TruckBeam> beams;
+        std::vector<ShadowBeam> beams;
+        std::optional<std::array<ShadowBeam,6>> lantern;
         Vector3 hallMin{}, hallMax{};
     };
     static constexpr std::size_t maxFlameLights = 8;
     const Lighting& getLighting() const { return lighting; }
     // The vertices from here on cast the lamp's shadow; those before are the lamp itself.
     std::size_t getShadowCasterStart() const { return shadowCasterStart; }
-    // First vertex and count of the local elevation rows touched by a beam.
-    std::pair<uint32_t,uint32_t> beamTerrain(const TruckBeam& beam) const;
-    std::size_t vehicleCasterStart() const { return boatEnd; } // slab, ruts, truck
+    // First vertex and count of the elevation rows touched by a light's shadow volume.
+    std::pair<uint32_t,uint32_t> shadowTerrain(float centerY, float reach) const;
+    std::size_t boatCasterStart() const { return boatStart; }
+    std::size_t vehicleCasterStart() const { return boatEnd; } // slab and truck
     std::size_t vehicleCasterEnd() const { return truckEnd; }
     // The hangar's simulated wall plates, lamp and cables (see hangar.hpp), for inspection.
     const std::vector<hangar::WallPlate>& getWallPlates() const { return plates; }
@@ -326,22 +330,20 @@ private:
     void buildSmoke();
     void advanceSmoke(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow);
     void advanceExhaust(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow);
-    void buildExhaust();
     void advanceBoatExhaust(float dt);
-    void buildBoatExhaust();
     void buildWeatherEffects();
     void buildTerrain();
     void buildMapObjects(bool buildingsOnly=false);
     float terrainIndex(float offset) const;
     void buildBridges();
+    void refreshTruckBridges();
     void buildPlanetGlobe();
     void resetCables(const EngineSceneState<float>& state, float propellerDiameter_m);
     void resetHangar(const EngineSceneState<float>& state, float propellerDiameter_m);
     void advanceHangar(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow);
-    void buildFishingBoat(std::vector<EngineSceneVertex>& mesh) const;
+    void buildFishingBoat(std::vector<EngineSceneVertex>& mesh);
     void buildTruck(std::vector<EngineSceneVertex>& mesh);
-    void buildRuts(std::vector<EngineSceneVertex>& mesh) const;
-    void buildTruckExhaust(std::vector<EngineSceneVertex>& mesh) const;
+    void advanceTruckExhaust(float dt);
     std::optional<float> pickVehicle(Vector3 eye,Vector3 direction,size_t first,size_t end) const;
     void buildWake(std::vector<EngineSceneVertex>& mesh,const workshop::CanalWater& patch,float datumX);
     std::optional<bool> mappedWater(float east_m,float north_m) const;
@@ -391,6 +393,7 @@ private:
         std::array<float, 3> jet_m_s{};   // an exhaust outlet's gas leaving it, slowed by the air it mixes into
         float radius_m = 0;               // an exhaust outlet's bore
     };
+    void buildExhaust(std::span<const SmokeLine> lines, Matrix rotation=MatrixIdentity(), Vector3 origin={});
     static constexpr float smokeLife_s = 3;          // in still air
     static constexpr float smokeFastFade_m_s = 6;    // at this air speed, smoke fades twice as fast
     static float smokeFadeRate(float speed_m_s) { return 1 + std::max(speed_m_s, 0.0f) / smokeFastFade_m_s; }
@@ -407,6 +410,7 @@ private:
     std::vector<SmokeLine> exhaustLines; // per exhaust outlet, while an airflow carries them
     std::vector<SmokeLine> boatExhaustLines; // boat-local exhaust streaklines, advected by breeze and boat motion
     float boatExhaustTime = 0;
+    std::array<SmokeLine,2> truckExhaustLines{}; // world metres, one streak per silencer
     std::optional<EngineerGirl> engineer;
     EngineSceneModel engineerModel = EngineSceneModel::v8;
     float engineerPropellerDiameter_m = 0;
@@ -512,6 +516,8 @@ private:
     world::CelestialSky celestial{};
     std::vector<Instance> houses, towers, trees;
     std::vector<Instance> truckObstacles, truckDecks;
+    std::vector<Car::Barrier> truckGuards;
+    std::optional<Vector2> truckBridgeCenter;
     Batches batches;
     Batches bridges;
     Vector3 lastEye{};

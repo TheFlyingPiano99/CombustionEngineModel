@@ -187,7 +187,7 @@
       </item>
     </cams>
     <scavenging absent="true" />
-    <carburettor tankCapacity_kg="54" initialTankFuel_kg="45" fuelTemperature_Kelvin="298.15" fuelDensity_kg_m3="720" octaneRating="95" pumpMaxFlowRate_kg_s="0.018" floatBowlCapacity_kg="0.14" mechanicalShutoffHead_Pa="35000" boostShutoffHead_Pa="45000" tankHoseLength_m="2" tankToCrankLift_m="0.9" throttleBoreDiameter_m="0.041" throttleDischargeCoefficient="0.8" idleThrottleOpening="0.043" venturiDiameter_m="0.031" mainJetDiameter_m="0.00214" jetDischargeCoefficient="0.75" />
+    <carburettor tankCapacity_kg="54" initialTankFuel_kg="45" fuelTemperature_Kelvin="298.15" fuelDensity_kg_m3="720" octaneRating="95" pumpMaxFlowRate_kg_s="0.018" floatBowlCapacity_kg="0.14" mechanicalShutoffHead_Pa="35000" boostShutoffHead_Pa="45000" tankHoseLength_m="2" tankToCrankLift_m="0.9" throttleBoreDiameter_m="0.041" throttleDischargeCoefficient="0.8" idleThrottleOpening="0.023" venturiDiameter_m="0.031" mainJetDiameter_m="0.00214" jetDischargeCoefficient="0.75" />
     <blower absent="true" />
     <block mass_kg="175" mountFrequency_Hz="19" mountDampingRatio="0.46">
       <momentOfInertia_kgm2>

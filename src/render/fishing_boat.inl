@@ -46,7 +46,7 @@ std::optional<float> EngineScene::pickVehicle(Vector3 eye,Vector3 direction,size
     return nearest;
 }
 
-void EngineScene::buildFishingBoat(Mesh& mesh) const {
+void EngineScene::buildFishingBoat(Mesh& mesh) {
     const auto first = mesh.size();
     constexpr Vector4 jade{.065f,.29f,.30f,-.35f}, blue{.042f,.15f,.21f,0},
         ivory{.89f,.78f,.56f,0}, red{.73f,.13f,.065f,0}, honey{.62f,.34f,.13f,0},
@@ -142,7 +142,8 @@ void EngineScene::buildFishingBoat(Mesh& mesh) const {
     tri(mesh,meters(1.65f,0,2.45f),meters(1.65f,0,2.12f),pennant,red);
     tri(mesh,pennant,meters(1.65f,0,2.12f),meters(1.65f,0,2.45f),red);
     rod(mesh,{.12f,0,1.87f},{.12f,0,1.61f},.009f,dark);
-    rod(mesh,{.12f,0,1.61f},{.12f,0,1.44f},.083f,amber);
+    constexpr std::array<float,3> top{.12f,0,1.61f},bottom{.12f,0,1.44f};
+    rod(mesh,top,bottom,.083f,amber);
     for(float z:{1.44f,1.61f})rod(mesh,{.12f,0,z},{.12f,0,z+.022f},.092f,dark);
 
     // Gimbal and long-tail drive. The XML casting, fins, intake and expansion
@@ -176,7 +177,27 @@ void EngineScene::buildFishingBoat(Mesh& mesh) const {
     place(motorStart,boat.motorRotation(),Vector3Scale(boat.motorPosition(),unitsPerMeter));
 
     fishingGear(mesh,fishing,boat);
-    place(first,boat.rotation(),boatPosition());
+    const auto pose=boat.rotation();
+    const auto origin=boatPosition();
+    place(first,pose,origin);
+
+    // Keep the source on the rocking launch, but the cube axes fixed in
+    // world space. A small overlap leaves room for filtered taps at seams.
+    const auto centre=Vector3Add(origin,Vector3Transform(Vector3Lerp(toScene(top),toScene(bottom),.5f),pose));
+    const float distance=Vector3Distance(observer,centre)/unitsPerMeter;
+    if(distance<120) {
+        const float fade=std::min(1.f,(120-distance)/24);
+        const auto color=Vector3Scale({1.f,.55f,.19f},1.7f*fade);
+        constexpr Vector3 axes[]={{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
+        auto& faces=lighting.lantern.emplace();
+        for(size_t i=0;i<faces.size();++i) {
+            const Vector3 up=i<4 ? Vector3{0,0,1} : Vector3{0,1,0};
+            // Start beyond the luminous glass and its end fittings so the
+            // lantern cannot occlude its own light, even when heeled.
+            faces[i]={centre,axes[i],up,color,8*unitsPerMeter,46*DEG2RAD,false,
+                      {256.f*i,1536,256,0},.15f};
+        }
+    }
 }
 
 // Replace just the moving solver footprint on the mapped surface.
@@ -187,6 +208,25 @@ void EngineScene::buildWake(Mesh& mesh,const workshop::CanalWater& patch,float d
     const float x0=datumX+patch.left(),y0=patch.bottom();
     const auto first=mesh.size();
     wakeRect={x0,y0,x0+size,y0+size};
+    // At shared grid vertices, differentiate only the simulated disturbance.
+    // Average across the perpendicular axis to reject cell-to-cell noise.
+    // The outermost ring fades to zero before it needs any neighbours.
+    const auto wakeMaterial=[&](int i,int j,float fade) -> Vector4 {
+        if(fade<=0) return {0,0,0,-5};
+        const auto h=[&](int x,int y){return patch.disturbanceCell(x,y).height;};
+        const float nw=h(i-1,j+1), ne=h(i+1,j+1), sw=h(i-1,j-1), se=h(i+1,j-1);
+        const float scale=fade/(8*Water::dx);
+        const float nx=scale*(nw+sw-ne-se+2*(h(i-1,j)-h(i+1,j)));
+        const float ny=scale*(sw+se-nw-ne+2*(h(i,j-1)-h(i,j+1)));
+        const auto w=patch.disturbanceCell(i,j);
+        const float flow=fade*std::sqrt(w.u*w.u+w.v*w.v);
+        const auto smooth=[](float t) {
+            t=std::clamp(t,0.f,1.f);
+            return t*t*(3-2*t);
+        };
+        const float foam=smooth((flow-.27f)/.38f)*smooth((fade*w.height+.035f*flow-.018f)/.038f);
+        return {nx,ny,foam,-5};
+    };
     std::array<EngineSceneVertex,Water::side> row{};
     for(int j=0;j<Water::side;++j) {
         EngineSceneVertex previous{};
@@ -214,8 +254,7 @@ void EngineScene::buildWake(Mesh& mesh,const workshop::CanalWater& patch,float d
             const float fade=std::clamp((radius-std::hypot(i*Water::dx-radius,j*Water::dx-radius))/1.5f,0.f,1.f);
             p.z=interpolate(cell[0].position.z,cell[1].position.z,cell[2].position.z,cell[5].position.z)
                 +unitsPerMeter*fade*w.height;
-            const auto wake=patch.disturbanceCell(i,j);
-            const EngineSceneVertex point{p,uv,{fade*wake.height,fade*wake.u,fade*wake.v,-5}};
+            const EngineSceneVertex point{p,uv,wakeMaterial(i,j,fade)};
             if (i && j)
                 mesh.insert(mesh.end(),{previous,row[i],point,previous,point,row[i-1]});
             previous=row[i];

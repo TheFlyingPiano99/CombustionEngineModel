@@ -287,11 +287,12 @@ void main() {
         float z=viewDepth(depth,blend.nearMeters);
         vec4 hit=traceWater(scene,sceneDepth,z,dir,blend.nearMeters);
         float packed=round(surface.z);
-        background=waterLight(ray,n,floor(packed/64.)/31.,hit,mod(packed,64.)/63.);
-        if(lighting.truck.w>0.) {
-            float along=dot(ray,vec3(blend.forwardX,blend.forwardY,blend.forwardZ));
-            vec3 metres=vec3(blend.eyeX,blend.eyeY,blend.eyeZ)+ray*(z/along);
-            background+=.16*truckLight(metres*lighting.skyColor.w,n);
+        float along=dot(ray,vec3(blend.forwardX,blend.forwardY,blend.forwardZ));
+        vec3 metres=vec3(blend.eyeX,blend.eyeY,blend.eyeZ)+ray*(z/along);
+        vec3 pWorld=metres*lighting.skyColor.w;
+        background=waterLight(pWorld,ray,n,floor(packed/64.)/31.,hit,mod(packed,64.)/63.);
+        if(lighting.truck.w>0. || lighting.lantern[0].position.w>0.) {
+            background+=.16*(truckLight(pWorld,n)+lanternLight(pWorld,n));
         }
     } else background=inkAndContact(p,surface.rgb);
     if(depth<1. && abs(surface.a)>1.)

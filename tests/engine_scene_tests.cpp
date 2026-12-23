@@ -1,6 +1,7 @@
 #include "editor/engine_document.hpp"
 #include "app/workshop_session.hpp"
 #include "render/engine_scene.hpp"
+#include "render/sun_shadows.hpp"
 #include "render/pipe_joints.hpp"
 #include "world/chart.hpp"
 #include <chrono>
@@ -50,6 +51,42 @@ namespace {
 
 int main(int argc, char** argv) try {
     require(argc == 2, "Expected engine directory");
+    {
+        using namespace sun_shadow;
+        uint32_t right=0, previousSide=atlasWidth;
+        float previousRadius=0;
+        const Vector3 eye{1480*u,-590*u,4*u};
+        for(const auto& level:levels) {
+            require(level.x>=right && level.x+level.side<=atlasWidth && atlasWidth+level.side<=atlasHeight,
+                    "Sun shadow tiles must not overlap each other or the lamp atlas");
+            require(level.radius>previousRadius && level.side<previousSide,
+                    "Farther sun shadows must use fewer pixels for a larger area");
+            previousSide=level.side;
+            previousRadius=level.radius;
+            right=level.x+level.side;
+            for(auto sun:{Vector3{0,0,1},Vector3{.6f,0,.8f},Vector3Normalize({1,-1,.01f})}) {
+                const auto matrix=level.projection(eye,sun);
+                const auto center=Vector3Transform(eye,matrix);
+                const auto blocker=Vector3Scale(sun,150*u);
+                const auto caster=Vector3Transform(Vector3Add(eye,blocker),matrix);
+                require(std::abs(center.x)<=1.05f/level.side && std::abs(center.y)<=1.05f/level.side &&
+                        std::abs(center.z)<1e-4f,"Snapping must keep the eye within half a texel");
+                require(std::abs(caster.x-center.x)<1e-4f && std::abs(caster.y-center.y)<1e-4f &&
+                        caster.z<center.z && caster.z>-1 && level.casts(blocker,sun,0),
+                        "A sunward caster must survive culling and win the depth test, even at grazing angles");
+                require(!level.casts(Vector3Scale(sun,-2*level.radius),sun,0),
+                        "Reject objects entirely behind all receivers");
+            }
+            const float texel=2*level.radius/level.side;
+            const Vector3 edge{level.radius+texel,0,0};
+            require(!level.casts(edge,{0,0,1},0) && level.casts(edge,{0,0,1},2*texel),
+                    "Cull distant lateral casters without clipping objects straddling a cascade edge");
+            const auto stable=level.projection({.4f*texel,0,0},{0,0,1});
+            const auto moved=level.projection({.6f*texel,0,0},{0,0,1});
+            require(std::abs(stable.m12)<1e-6f && std::abs(moved.m12+2.f/level.side)<1e-6f,
+                    "Light-space translation must advance by whole texels");
+        }
+    }
     world::PlanetWorld planet;
     {
         using namespace std::chrono;
@@ -308,6 +345,48 @@ int main(int argc, char** argv) try {
                 "Both tagged and inferred water crossings must survive reversed layer order");
         require(river->wetness(127.75f,256)<.5f && river->wetness(128.25f,256)>.5f &&
                 std::abs(river->wetness(128,256)-.5f)<.001f,"Shore should interpolate at the vector boundary");
+        {
+            // A one-cell MVT waterway from (128,128) to (384,384).
+            auto stream=world::decodeMap(window[1],field(26,field(10,"waterway")+
+                field(18,std::string{24,2}+field(34,std::string{9,8,8,10,16,16}))+std::string{40,16,120,2}));
+            require(stream && !stream->surface.empty(),"Decode narrow waterway");
+            for(int i=0;i<=256;++i) {
+                const float t=256.5f+i/256.f;
+                for(float offset:{-.15f,0.f,.15f})
+                    require(stream->wetness(t+offset,t-offset)>.5f,"Diagonal river must retain width between cells");
+            }
+            require(stream->wetness(256.6f,257.4f)<.5f && stream->wetness(257.4f,256.6f)<.5f,
+                    "Connecting a river must not flood the dry corners");
+            world::MapWindow maps{};
+            maps[world::MapTile::slot(stream->key)]=stream;
+            require(world::sounding({},maps,stream->key,257.1f/512,256.9f/512,6).meters>0,
+                    "The channel has depth even on the dry side of a cell boundary");
+        }
+        {
+            // Opposite diagonal, unequal packed bank distances, four tiles
+            // meeting at the date line. Even the weakest wet samples must join.
+            world::MapWindow maps{};
+            for(int j=0;j<2;++j) for(int i=0;i<2;++i) {
+                auto part=std::make_shared<world::MapTile>();
+                part->key={13,i ? 0 : world::tileSide(13)-1,127+j};
+                const int k=(j ? 0 : 511)*512+(i ? 0 : 511);
+                part->surface.resize(part->cover.size());
+                if(i!=j) part->cover[k]=world::MapTile::water;
+                const int value=i!=j ? 32+j : 20*i;
+                part->surface[k]=static_cast<unsigned char>((value<<2)|part->cover[k]);
+                maps[world::MapTile::slot(part->key)]=part;
+            }
+            for(const auto& part:maps) if(part) {
+                const float x=part->key.x ? 512.f : 0.f,y=part->key.y==127 ? 512.f : 0.f;
+                require(world::waterCoverage(maps,*part,x,y)>.55f,"Same wet junction from each tile");
+                if(part->key.x==0 && part->key.y==127)
+                    for(int i=0;i<=64;++i) {
+                        const float t=i/128.f;
+                        require(world::waterCoverage(maps,*part,t,512-t)>.5f,
+                                "Unequal bank distances must not break the opposite diagonal");
+                    }
+            }
+        }
         auto house=[&](std::string key,std::string val) {
             return world::decodeMap(window[1],field(26,field(10,"building")+
                 field(18,field(18,std::string{0,0})+std::string{24,3}+polygon)+field(26,key)+
@@ -360,6 +439,56 @@ int main(int argc, char** argv) try {
         t.install(std::filesystem::path(argv[1])/"danube-t4.xml");
         t.driving=true;
         auto pavement=[](float,float){return Car::Ground{0,0,true};};
+        // Keep the accelerator down across all upshifts. An undersized
+        // clutch used to leave the engine at ignition cut even in fourth.
+        for(int i=0;i<760;++i) {
+            Car::Controls keys;
+            keys.start=i<55;
+            keys.range=i==80 || i==90 || i==275;
+            keys.park=i==200;
+            keys.throttle=i>=200;
+            keys.shift=i==200 || i==300 || i==450 || i==620;
+            t.advance(.02f,keys,pavement);
+            require(t.drive.locked==(i>=80 && i<90),"Range must toggle at rest but not at road speed");
+            if(i==199) require(t.rpm>600 && t.rpm<950,"T4 idle must settle below fast idle");
+            if(i==340 || i==490 || i==660)
+                require(t.engine->isClutchEngaged() && t.rpm<2700,"Assisted upshift must drop RPM and lock");
+            if(t.speed*3.6f>=60) {
+                require(t.gearbox.currentGear==4 && t.engine->isClutchEngaged() &&
+                        t.rpm>1950 && t.rpm<2200,"Direct fourth should turn about 2070 RPM at 60 km/h");
+                break;
+            }
+        }
+        require(t.speed*3.6f>=60,"Truck must reach road speed under its own power");
+        // A sloped railing must catch the bumper before either front tire,
+        // without blocking the road beneath it or beyond the end of the ramp.
+        const std::array guards{Car::Barrier{0,0,3.8f,0,1,6,.17f,.31f,-.05f}};
+        const auto driveAtRail=[&](float y,float height) {
+            t.park();
+            t.driving=true;
+            t.parking=false;
+            t.settle(height);
+            t.x=-3.3f;
+            t.y=y;
+            t.heading=0;
+            t.speed=22;
+            t.advance(.06f,{},[&](float,float){return Car::Ground{height,0,true};},{},nullptr,guards);
+        };
+        driveAtRail(4,3.3f);
+        require(t.blocked && t.x<=-2.92f && std::abs(t.speed)<.5f,"Fast bumper impact must stop at the guard");
+        t.speed=-4;
+        t.advance(.04f,{},[](float,float){return Car::Ground{3.3f,0,true};},{},nullptr,guards);
+        require(!t.blocked && t.x<-3,"Truck must be free to reverse away from a guard");
+        driveAtRail(4,0);
+        require(!t.blocked && t.x>-2.5f,"Elevated guard must not block an underpass");
+        driveAtRail(8,3.3f);
+        require(!t.blocked && t.x>-2.5f,"Guard must end with the bridge panel");
+    }
+    {
+        Car t;
+        t.install(std::filesystem::path(argv[1])/"danube-t4.xml");
+        t.driving=true;
+        auto pavement=[](float,float){return Car::Ground{0,0,true};};
         const auto initial=t.fuel;
         const auto started=std::chrono::steady_clock::now();
         for(int i=0;i<200;++i) {
@@ -372,7 +501,7 @@ int main(int argc, char** argv) try {
             t.advance(.02f,keys,pavement);
             if(i==0) require(t.amps>100 && t.volts<12,"DC starter must draw battery current");
         }
-        require(t.fuel<initial && t.speed>1 && t.rpm>400 && t.bulbs[0].light>.5f,
+        require(t.fuel<initial && t.speed>1 && t.rpm>400 && t.rpm<3400 && t.bulbs[0].light>.5f,
                 "The installed V8 must start from its battery, burn fuel and drive the loaded wheels");
         const auto elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-started);
         std::cout<<"T4: "<<t.time<<" simulated seconds in "<<elapsed.count()<<" s (physics only), "
@@ -449,10 +578,33 @@ int main(int argc, char** argv) try {
         require(dry.x<wet.x && wet.x<0 && dry.y<0 && std::hypot(dry.x,dry.y)<.9f*rubber.normal,
                 "Wet pavement should reduce braking grip and cornering should share the traction budget");
         require(patch.compress(0,0,0,.1f,1,0,2)==0,"An airborne spinning wheel cannot dig");
+        require(!patch.hasTracks(),"Airborne and paved contacts must not allocate a mud field");
         const float rut=patch.compress(0,0,0,.1f,1,150000,0);
         const float deeper=patch.compress(0,0,.1f,.1f,1,150000,3);
         require(deeper>rut && patch.rut(0,1) && patch.rut(0,1)->depth<0,
                 "Churned ruts must deepen and displace material to the sides");
+        std::vector<std::uint32_t> tracks(Mud::resolution*Mud::resolution/4);
+        const auto height=[&](int i,int j) {
+            const unsigned x=unsigned(i)%Mud::resolution,y=unsigned(j)%Mud::resolution;
+            const int value=(tracks[(y*Mud::resolution+x)/4]>>(8*(x%4)))&255;
+            return 3*(value>=128 ? value-256 : value);
+        };
+        patch.writeTracks(tracks.data(),0,0);
+        require(height(0,0)<height(0,1) && height(0,1)<0 && height(0,3)>0 &&
+                height(-1,-1)==height(0,0) && height(-1,-4)==height(0,3),
+                "A tread and its berms must span subcell samples on both sides of the wrap");
+        patch.writeTracks(tracks.data(),Mud::side*Mud::spacing,0);
+        require(std::ranges::all_of(tracks,[](auto word){return word==0;}),
+                "Moving the local window must not repeat old tracks");
+        Mud diagonal;
+        for(int i=-100;i<=100;++i) {
+            float p=i*.01f;
+            diagonal.compress(p,p,(100+i)*.002f,.002f,1,150000,0,.707107f,.707107f);
+        }
+        diagonal.writeTracks(tracks.data(),0,0);
+        for(int i=-12;i<=12;++i)
+            require(height(i,i)<0 && height(i-2,i+2)>0 && height(i+2,i-2)>0,
+                    "Diagonal tire passes must leave an unbroken groove with shoulders aligned to travel");
         patch.compress(Mud::side*Mud::spacing,0,.2f,.1f,1,150000,0);
         require(!patch.rut(0,0),"Old tracks should not repeat after a grid wrap");
     }
@@ -556,6 +708,41 @@ int main(int argc, char** argv) try {
                         "A driving truck cannot be boarded again and should start on concrete");
                 auto& truck=scene->truck;
                 require(scene->getLighting().beams.empty(),"The parking brake is not a stop-light switch");
+                {
+                    // Crossed axles: the front left and rear right wheels
+                    // ride high. Check the actual tire and hub cap centres
+                    // after steering, wheel spin and a non-axis-aligned yaw.
+                    const auto savedAxles=truck.axles;
+                    const float savedHeading=truck.heading;
+                    truck.heading=.73f;
+                    for(int a=0;a<2;++a) for(int i=0;i<2;++i) {
+                        auto& wheel=truck.axles[a].wheels[i];
+                        wheel.z=truck.body.z+(a==i?.63f:.32f);
+                        wheel.steer=a?0.f:(i?.28f:.36f);
+                        wheel.spin=1.27f;
+                    }
+                    const auto& mesh=scene->build(state);
+                    const auto yaw=MatrixRotateZ(truck.heading);
+                    for(int a=0;a<2;++a) {
+                        const auto& wheels=truck.axles[a].wheels;
+                        const auto beam=Vector3Normalize({0,Axle::trackWidth_m,wheels[0].z-wheels[1].z});
+                        for(int i=0;i<2;++i) {
+                            const auto& w=wheels[i];
+                            const auto axis=Vector3Add(Vector3Scale(beam,std::cos(w.steer)),{-std::sin(w.steer),0,0});
+                            const Vector3 hub{Car::longitudinal(a),Car::lateral(i),w.z};
+                            const float width=.11f+.16f*w.tire.compression;
+                            for(float radius:{width,width+.095f}) {
+                                const auto end=Vector3Add(hub,Vector3Scale(axis,i?-radius:radius));
+                                const auto point=Vector3Scale(Vector3Add({truck.x,truck.y,0},Vector3Transform(end,yaw)),u);
+                                require(std::any_of(mesh.begin()+scene->vehicleCasterStart(),mesh.begin()+scene->vehicleCasterEnd(),
+                                    [&](const auto& v){return Vector3DistanceSqr(v.position,point)<1e-8f;}),
+                                    "Each tire and hub must follow its tilted axle and steering knuckle");
+                            }
+                        }
+                    }
+                    truck.axles=savedAxles;
+                    truck.heading=savedHeading;
+                }
                 const auto initialCharge=truck.battery;
                 Car::Controls night;
                 night.lamp=true;
@@ -578,6 +765,42 @@ int main(int argc, char** argv) try {
                 scene->build(state);
                 require(beams.size()==8 && truck.amps>runningAmps+5 && truck.bulbs[0].light<runningLight,
                         "Stop and reverse pairs should load the bus and dim the other lamps");
+                const auto checkLantern=[&] {
+                    const auto& lantern=scene->getLighting().lantern;
+                    require(lantern && scene->boatCasterStart()<scene->vehicleCasterStart(),
+                            "A nearby launch needs shadow casters and an independent lantern");
+                    const auto centre=Vector3Add(scene->boatPosition(),Vector3Transform(
+                        Vector3Scale({.12f,0,1.525f},u),scene->boat.rotation()));
+                    for(size_t i=0;i<6;++i) {
+                        const auto& face=(*lantern)[i];
+                        Vector3 direction{};
+                        const float sign=i%2 ? -1.f : 1.f;
+                        if(i<2) direction.x=sign;
+                        else if(i<4) direction.y=sign;
+                        else direction.z=sign;
+                        const auto tile=face.shadowTile;
+                        require(Vector3Distance(face.position,centre)<.001f*u &&
+                                face.color.x>face.color.y && face.color.y>face.color.z && face.color.z>0 &&
+                                tile.x==256.f*i && tile.z==256 && tile.y>=1536 && tile.y+tile.z<=2048,
+                                "All lantern faces must share one warm source and separate atlas tiles");
+                        auto project=[&](Vector3 offset) {
+                            auto p=Vector3Add(centre,Vector3Scale(offset,u));
+                            return QuaternionTransform({p.x,p.y,p.z,1},face.shadowMatrix());
+                        };
+                        const auto glass=project(Vector3Scale(direction,.10f));
+                        const auto blocker=project(Vector3Scale(direction,.35f));
+                        const auto receiver=project(Vector3Scale(direction,4.f));
+                        const auto corner=project({direction.x ? direction.x : 1.f,
+                                                   direction.y ? direction.y : 1.f,
+                                                   direction.z ? direction.z : 1.f});
+                        require(glass.z < -glass.w && blocker.w>0 && blocker.z > -blocker.w &&
+                                blocker.z/blocker.w<receiver.z/receiver.w && receiver.z<receiver.w &&
+                                std::abs(receiver.x)+std::abs(receiver.y)<.001f*receiver.w &&
+                                std::max(std::abs(corner.x),std::abs(corner.y))<corner.w,
+                                "Lantern shadows must exclude their own glass and cover all six faces to the corners");
+                    }
+                };
+                checkLantern();
                 const auto circuit=*truck.engine->getElectricalStatus();
                 float current=0;
                 for(size_t i=0;i<truck.bulbs.size();++i) {
@@ -628,6 +851,43 @@ int main(int argc, char** argv) try {
                 require(beams.empty() && truck.bulbs[0].current_A==0,"No headlights on a depleted battery without generation");
                 truck.engine->setBatteryCharge(initialCharge);
                 scene->truck.park();
+                truck.driving=true;
+                const auto weather=scene->getWeather();
+                auto crosswind=weather;
+                crosswind.windEast_m_s=0;
+                crosswind.windNorth_m_s=2;
+                scene->setWeather(crosswind);
+                for(int i=0;i<75;++i) scene->advanceTruck(.02f,{.start=i<55});
+                const auto& smoking=scene->build(state);
+                require(truck.tailpipeFlow[0]>0 && truck.tailpipeFlow[1]>0,
+                        "Both silencers must pass exhaust at idle");
+                const auto tilt=MatrixMultiply(MatrixRotateX(truck.body.roll),MatrixRotateY(-truck.body.pitch));
+                const auto inverse=MatrixTranspose(MatrixMultiply(tilt,MatrixRotateZ(truck.heading)));
+                for(float side:{-1.f,1.f}) {
+                    size_t count=0;
+                    Vector3 rimCentre{};
+                    bool tail=false;
+                    for(auto k=scene->getDustVertexStart();k<scene->getGlassVertexStart();++k) {
+                        const auto& v=smoking[k];
+                        const auto p=Vector3Transform(Vector3Scale(Vector3Subtract(v.position,scene->truckPosition()),1/u),inverse);
+                        const auto offset=Vector3Subtract(p,{Car::pipeEnd,.486f*side,.506f});
+                        if(std::abs(offset.x)>.8f || offset.y<-.75f || offset.y>.15f || std::abs(offset.z)>.5f ||
+                           std::abs(v.material.z-v.material.x-.04f)>.0001f) continue;
+                        // The crosswind tilts the opening ring. Its centre,
+                        // not each vertex, must coincide with the outlet.
+                        if(count<48 && count%6==0) {
+                            rimCentre=Vector3Add(rimCentre,Vector3Scale(offset,1.f/8));
+                            require(std::abs(Vector3Length(offset)-.0248f)<.001f && v.material.w>0 && v.material.w<1,
+                                    "The first ring must fit inside the pipe and emit translucent smoke");
+                        }
+                        if(offset.x<-.3f && offset.y<-.2f && v.material.w<.01f) tail=true;
+                        ++count;
+                    }
+                    require(Vector3Length(rimCentre)<.001f && tail && count>=48 && count%48==0,
+                            "Each pipe needs connected eight-sided translucent rings, fading aft in the wind");
+                }
+                scene->setWeather(weather);
+                scene->truck.park();
                 scene->build(state);
                 scene->selectScenery(eye,{});
                 require(scene->instances()[EngineScene::detailedHouse].empty() &&
@@ -638,6 +898,7 @@ int main(int argc, char** argv) try {
                 const Vector3 above{0,0,500*u};
                 scene->setObserver(above);
                 scene->build(state);
+                require(!scene->getLighting().lantern,"Cull distant lantern shadow passes");
                 scene->selectScenery(above,{});
                 require(scene->instances()[EngineScene::roofHouse].size()==1 &&
                         scene->getMeshVertexCount()<nearCount && scene->getPropellerVertices().empty(),
@@ -702,13 +963,39 @@ int main(int argc, char** argv) try {
                 scene->boat.y=210;
                 scene->boat.speed=2;
                 scene->advanceLaunch(.04f,{});
+                scene->setObserver(scene->boatPosition());
                 const auto& sailing=scene->build(state);
+                checkLantern();
+                scene->setObserver({});
                 auto wake=sailing.begin()+scene->getGlassVertexStart();
                 auto wakeEnd=sailing.begin()+scene->getSortedGlassStart();
                 require(scene->boat.x>120 && scene->boat.y>210 && !scene->waitingForWater() &&
                         wake<wakeEnd && std::all_of(wake,wakeEnd,[&](auto& v){
                             return v.material.w==-5 && Vector3Distance(v.position,scene->boatPosition())<12*u;
                         }),"Open river travel and wake must not hit the old canal limits");
+                {
+                    // A ramp in the disturbance must give one continuous
+                    // slope across both triangles and the adjacent cell.
+                    auto& patch=scene->boat.water;
+                    auto saved=patch;
+                    using Water=workshop::CanalWater;
+                    constexpr int mid=Water::side/2;
+                    patch.follow(0,0);
+                    // Leave room for both the displacement kernel and
+                    // the slope stencil beyond the second cell.
+                    for(int j=-4;j<=4;++j) for(int i=-4;i<=4;++i)
+                        patch.displace(i*Water::dx,j*Water::dx,
+                                       (.08f*i-.04f*j)*Water::dx*Water::dx*Water::dx);
+                    const auto& ramp=scene->build(state);
+                    const auto start=scene->getGlassVertexStart()+6*(mid*(Water::side-1)+mid);
+                    require(scene->getSortedGlassStart()>=start+12,"Missing wake triangles");
+                    for(int k=0;k<12;++k) {
+                        const auto m=ramp[start+k].material;
+                        require(std::abs(m.x+.08f)<1e-5f && std::abs(m.y-.04f)<1e-5f && m.z==0,
+                                "Reflect a smooth wake gradient without inventing foam");
+                    }
+                    patch=std::move(saved);
+                }
                 harbor[world::MapTile::slot(shore->key)]=shore;
                 scene->setMapWindow(harbor);
                 const auto stop=scene->boat.y;
@@ -893,6 +1180,11 @@ int main(int argc, char** argv) try {
                 world::MapWindow maps{};
                 maps[world::MapTile::slot(tile->key)]=tile;
                 const auto grid=scene->terrainVertices().size();
+                const auto [firstShadow,countShadow]=scene->shadowTerrain(flight.y,sun_shadow::levels.front().radius);
+                require(countShadow>0 && countShadow<grid && firstShadow+countShadow<=grid &&
+                        scene->terrainVertices()[firstShadow].position.y<=flight.y &&
+                        scene->terrainVertices()[firstShadow+countShadow-1].position.y>=flight.y,
+                        "A near sun pass should draw only the terrain rows around the moving camera");
                 scene->setMapWindow(maps);
                 scene->build(state);
                 scene->selectScenery(flight,{});
@@ -920,6 +1212,9 @@ int main(int argc, char** argv) try {
                 scene->selectScenery(flight,{0,0,0});
                 require(std::ranges::all_of(batches,empty),"Zero range hides all scenery");
                 const auto models=EngineScene::sceneryModels();
+                require(!models[EngineScene::shadowTree].empty() &&
+                        models[EngineScene::shadowTree].size()*10<models[EngineScene::solidTree].size(),
+                        "Distant shadow trees must use a cheap volumetric proxy");
                 require(models[EngineScene::treeCard].size()==6 &&
                         models[EngineScene::detailedHouse].size()>models[EngineScene::roofHouse].size() &&
                         models[EngineScene::roofHouse].size()>models[EngineScene::blockHouse].size(),
@@ -1037,6 +1332,32 @@ int main(int argc, char** argv) try {
                 };
                 roadCrossing(80,40,false);
                 require(!batches[EngineScene::bridgeDeck].empty(),"Infer an untagged crossing of a broad river");
+                {
+                    const auto& panels=batches[EngineScene::bridgeDeck];
+                    require(batches[EngineScene::bridgeGuard].size()==2*panels.size(),
+                            "Each road panel needs two side barriers, independent of railway tracks");
+                    const auto panel=panels[panels.size()/2];
+                    const auto p=panel.positionAngle;
+                    const float c=std::cos(p.w),s=std::sin(p.w);
+                    const float limit=panel.sizeTint.y/u-.24f-.17f-1.08f;
+                    auto& car=scene->truck;
+                    for(float side:{-1.f,1.f}) {
+                        car.park();
+                        car.driving=true;
+                        car.parking=false;
+                        car.heading=p.w;
+                        car.settle((p.z+panel.sizeTint.z)/u);
+                        car.x=p.x/u-side*s*(limit-.4f);
+                        car.y=p.y/u+side*c*(limit-.4f);
+                        car.speed=7;
+                        car.sway=side*16;
+                        scene->advanceTruck(.06f,{});
+                        const float lateral=side*((car.y-p.y/u)*c-(car.x-p.x/u)*s);
+                        require(car.blocked && !car.water && std::abs(lateral-limit)<.04f && car.speed>5,
+                                "A sideways skid must slide along either mapped railing, not through it");
+                    }
+                    car.park();
+                }
                 for(auto& beam:batches[EngineScene::bridgeDeck])
                     require(beam.sizeTint.w==0 && std::abs(beam.positionAngle.x-center.east_m*u)<41*track.metersPerPixel*u,
                             "No elevated approaches over gaps or airport pavement");

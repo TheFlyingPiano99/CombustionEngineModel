@@ -7,11 +7,17 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <span>
 
 class Car {
 public:
     using Ground = Mud::Ground;
     using Surface = std::function<Ground(float,float)>;
+    // Finite guard segment in local metres. The centre line rises
+    // by grade metres per metre along the unit direction (dx,dy).
+    struct Barrier {
+        float x,y,z,dx,dy,halfLength,halfWidth,halfHeight,grade;
+    };
     // Panel probes need only the free surface. Reserve bed soundings,
     // pavement and obstacle queries for the four tire contacts.
     struct WaterEnvironment {
@@ -56,6 +62,7 @@ public:
         {Lamp::reverse,21,{-3.17f,.704f,.956f}}, {Lamp::reverse,21,{-3.17f,-.704f,.956f}}
     }};
     float time=0,exhaust=0;
+    std::array<float,2> tailpipeFlow{}; // smoothed outward kg/s, per bank
     bool driving=false,ignition=false,parking=true,lights=false,braking=false,blocked=false;
     EngineBlockPose<float> mount{};
     std::unique_ptr<CombustionEngine<float>> engine;
@@ -66,7 +73,7 @@ public:
     void settle(float height);
     void park();
     void advance(float dt,Controls keys,const Surface& surface,Atmosphere air={},
-                 const WaterEnvironment* environment=nullptr);
+                 const WaterEnvironment* environment=nullptr,std::span<const Barrier> barriers={});
 private:
     struct WaterLoad {
         float forward=0,left=0,up=0,roll=0,pitch=0,yaw=0;
@@ -76,6 +83,7 @@ private:
     void waterForces(float dt,const std::array<Ground,4>& ground,const Surface& surface,
                      const WaterEnvironment* environment);
     void switchLamps(bool brakePedal);
+    bool resolveBarriers(std::span<const Barrier> barriers);
     void step(float dt,Controls keys,const std::array<Ground,4>& ground);
     float remainder=0;
 };

@@ -191,7 +191,9 @@ void EngineScene::buildBridges() {
             for(float sign:{-1.f,1.f}) {
                 auto p=across(sign*(width*.5f-.24f));
                 member(bridgeSteel,p,angle,z-.5f*(girder+.4f),len+.10f,.43f,girder-.4f,grade);
-                member(bridgeSteel,p,angle,z+.31f,len+.06f,.34f,.62f,grade);
+                // Only the continuous side barriers stop vehicles. The
+                // bridgeRail pair below represents running rails for trains.
+                member(bridgeGuard,p,angle,z+.31f,len+.06f,.34f,.62f,grade);
                 if(overWater && length>=60) {
                     member(bridgeSteel,p,angle,z+3.7f,len+.12f,.29f,.32f);
                     member(bridgeSteel,p,angle,z+2.1f,len,.22f,.40f,(number%2?3.2f:-3.2f)/len);

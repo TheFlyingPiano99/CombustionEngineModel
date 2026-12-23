@@ -77,6 +77,20 @@ void testWater() {
         waves.translate(-20000,-45);
         require(impulse>0 && waves.sample(0,0).u==impulse,"Rebasing must carry the wake with the launch");
     }
+    {
+        workshop::CanalWater ripples({7,0});
+        for(int i=0;i<workshop::CanalWaves::swellCount;++i)
+            ripples.waves.modes[i].amplitude=0;
+        ripples.follow(0,0);
+        float detail=0;
+        for(int i=0;i<ripples.side;++i) {
+            const auto cell=ripples.surfaceCell(i,ripples.side/2);
+            require(cell.height==0 && cell.u==0 && cell.v==0,
+                    "Sub-grid ripples must not alias into the wake mesh or water velocity");
+            detail=std::max(detail,std::abs(ripples.surface(i*.01f,0).height));
+        }
+        require(detail>.0001f,"Filtering the coarse grid must preserve fine surface waves");
+    }
     workshop::CanalWater water;
     workshop::CanalWater weak({0,.6f}), strong({0,1.2f});
     require(strong.waves.peakPeriod > weak.waves.peakPeriod &&

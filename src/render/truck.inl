@@ -28,6 +28,29 @@ bool pavementAt(const world::MapTile& tile,world::Geodetic geo) {
 }
 }
 
+void EngineScene::refreshTruckBridges() {
+    // Physics follows the truck, not the camera or the scenery draw range.
+    // Rebuild only after streaming changes or 8 m of travel, leaving room
+    // for the whole chassis and a frame of motion inside the search margin.
+    const Vector2 center{truck.x,truck.y};
+    if(truckBridgeCenter && Vector2DistanceSqr(center,*truckBridgeCenter)<8*8) return;
+    truckBridgeCenter=center;
+    truckDecks.clear();
+    truckGuards.clear();
+    const auto nearby=[&](const Instance& item) {
+        const auto& p=item.positionAngle;
+        const float reach=item.sizeTint.x+item.sizeTint.y+18*unitsPerMeter;
+        return std::abs(p.x-center.x*unitsPerMeter)<reach && std::abs(p.y-center.y*unitsPerMeter)<reach;
+    };
+    for(const auto& deck:bridges[bridgeDeck]) if(nearby(deck)) truckDecks.push_back(deck);
+    for(const auto& guard:bridges[bridgeGuard]) if(nearby(guard)) {
+        const auto p=guard.positionAngle,size=guard.sizeTint;
+        constexpr float u=unitsPerMeter;
+        truckGuards.push_back({p.x/u,p.y/u,p.z/u,std::cos(p.w),std::sin(p.w),
+                               size.x/u,size.y/u,size.z/u,size.w});
+    }
+}
+
 Car::Ground EngineScene::truckSurface(float x,float y) const {
     const auto pos=meters(x,y,0);
     const float h=terrainHeightAt(pos)/unitsPerMeter;
@@ -84,28 +107,34 @@ Car::Ground EngineScene::truckSurface(float x,float y) const {
     return {h,Mud::moisture(x,y,rain),false,false,0,near};
 }
 
+namespace {
+Matrix truckAttitude(const Car& t) {
+    const auto tilt=MatrixMultiply(MatrixRotateX(t.body.roll),MatrixRotateY(-t.body.pitch));
+    return MatrixMultiply(tilt,MatrixRotateZ(t.heading));
+}
+Vector3 tailpipeRim(size_t bank) {
+    return {Car::pipeEnd,bank ? .486f : -.486f,.506f};
+}
+constexpr float tailpipeRadius=.031f;
+}
+
 void EngineScene::advanceTruck(float seconds,Car::Controls keys) {
     if(!truck.driving || remoteFlight()) return;
+    refreshTruckBridges();
     auto air=weather.valid ? weather.atmosphere() : Atmosphere{};
     air.temperature_C=std::max(-70.f,air.temperature_C);
     const Car::WaterEnvironment water{boat.water,boatDatumX(),
         [&](float x,float y){return mappedCoverage(x,y).value_or(0.f);},
         [&](float x,float y){return terrainHeightAt(meters(x,y,0))/unitsPerMeter;}};
-    truck.advance(seconds,keys,[&](float x,float y){return truckSurface(x,y);},air,&water);
+    const float before=truck.time;
+    truck.advance(seconds,keys,[&](float x,float y){return truckSurface(x,y);},air,&water,truckGuards);
+    if(truck.time>before) advanceTruckExhaust(truck.time-before);
 }
 
-Matrix EngineScene::TruckBeam::shadowMatrix() const {
+Matrix EngineScene::ShadowBeam::shadowMatrix() const {
     const auto view=MatrixLookAt(position,Vector3Add(position,axis),up);
-    const auto projection=MatrixPerspective(2*halfAngle,1.,.045f*unitsPerMeter,reach);
+    const auto projection=MatrixPerspective(2*halfAngle,1.,near_m*unitsPerMeter,reach);
     return MatrixMultiply(view,projection);
-}
-
-std::pair<uint32_t,uint32_t> EngineScene::beamTerrain(const TruckBeam& beam) const {
-    if(terrainMesh.empty() || !terrainCells) return {};
-    const float y=beam.position.y-gridCenter.y;
-    const int first=std::clamp(int(std::floor(terrainIndex(y-beam.reach))),0,terrainCells);
-    const int end=std::clamp(int(std::ceil(terrainIndex(y+beam.reach))),first,terrainCells);
-    return {uint32_t(first*terrainCells*6),uint32_t((end-first)*terrainCells*6)};
 }
 
 void EngineScene::buildTruck(Mesh& mesh) {
@@ -116,7 +145,7 @@ void EngineScene::buildTruck(Mesh& mesh) {
     constexpr Vector4 glass{.115f,.235f,.27f,-.96f},earth{.225f,.119f,.058f,0};
     const auto yaw=MatrixRotateZ(t.heading);
     const auto tilt=MatrixMultiply(MatrixRotateX(b.roll),MatrixRotateY(-b.pitch));
-    const auto attitude=MatrixMultiply(tilt,yaw);
+    const auto attitude=truckAttitude(t);
     auto place=[&](size_t first,Matrix turn,Vector3 position) {
         for(size_t i=first;i<mesh.size();++i) {
             auto& v=mesh[i];
@@ -207,14 +236,15 @@ void EngineScene::buildTruck(Mesh& mesh) {
         box(mesh,motor({0,side*.21f,.206f}),{.354f,.132f,.115f},iron,MatrixRotateX(-side*.785f));
         auto port=t.collectors[i];
         Vector3 from=motor({port[0],port[1],port[2]});
-        Vector3 elbow{.79f,side*.486f,.506f};
+        const auto rim=tailpipeRim(i);
+        Vector3 elbow{.79f,rim.y,rim.z};
         for(int j=0;j<4;++j) {
             float x=-.22f+.144f*j;
             bar(motor({x,side*.246f,.19f}),motor({x,port[1],port[2]}),.026f,steel);
         }
         bar(motor({.245f,port[1],port[2]}),from,.036f,steel);
         bar(from,elbow,.035f,steel);
-        bar(elbow,{Car::pipeEnd,elbow.y,elbow.z},.031f,steel);
+        bar(elbow,rim,tailpipeRadius,steel);
         bar({-.47f,elbow.y,elbow.z},{-1.23f,elbow.y,elbow.z},.093f,iron);
         for(int j=0;j<10;++j)
             box(mesh,{1.2f+.081f*j,side*.57f,1.21f},{.017f,.022f,.155f},paint,MatrixRotateY(-.21f));
@@ -224,14 +254,14 @@ void EngineScene::buildTruck(Mesh& mesh) {
     for(int a=0;a<2;++a) {
         const auto& axle=t.axles[a];
         const float dx=Car::longitudinal(a);
-        float z=.5f*(axle.wheels[0].z+axle.wheels[1].z);
+        const float z=axle.heightAt(0);
         auto first=mesh.size();
-        bar({dx,.84f,axle.wheels[0].z},{dx,-.84f,axle.wheels[1].z},.064f,iron);
-        bar({dx,.14f,z},{dx,-.14f,z},.161f,iron);
+        bar({dx,Car::lateral(0),axle.wheels[0].z},{dx,Car::lateral(1),axle.wheels[1].z},.064f,iron);
+        bar({dx,.14f,axle.heightAt(.14f)},{dx,-.14f,axle.heightAt(-.14f)},.161f,iron);
         bar({0,0,b.z+.71f},{dx,0,z},.046f,steel);
         for(int i=0;i<2;++i) {
             float dy=Car::lateral(i)*.76f;
-            Vector3 hub{dx,dy,axle.wheels[i].z};
+            Vector3 hub{dx,dy,axle.heightAt(dy)};
             for(float end:{-1.f,1.f}) {
                 auto eye=Vector3Transform({dx+end*.59f,dy,.746f},tilt);
                 eye.z+=b.z;
@@ -246,7 +276,12 @@ void EngineScene::buildTruck(Mesh& mesh) {
             float side=i?-1.f:1.f;
             const auto offset=Vector3Transform({dx,Car::lateral(i),w.z},yaw);
             const auto centre=Vector3Add({t.x,t.y,0},offset);
-            const auto turn=MatrixRotateZ(t.heading+w.steer);
+            const auto [forward,axis,up]=axle.wheelFrame(i);
+            const Matrix wheel{forward.x,axis.x,up.x,0,
+                               forward.y,axis.y,up.y,0,
+                               forward.z,axis.z,up.z,0,
+                               0,0,0,1};
+            const auto turn=MatrixMultiply(wheel,yaw);
             first=mesh.size();
             float mud=tire.mudDepth_m/Tire::treadDepth_m;
             Vector4 tread{.056f+.24f*mud,.053f+.114f*mud,.049f+.035f*mud,0};
@@ -257,8 +292,8 @@ void EngineScene::buildTruck(Mesh& mesh) {
                 box(mesh,{.461f*std::sin(angle),0,.461f*std::cos(angle)},
                     {.045f,width+.009f,.019f},j%3 || mud<.17f?tread:earth,MatrixRotateY(angle));
             }
-            // Flatten the footprint in the vertical frame after spin,
-            // not in wheel space (which would rotate the flat spot).
+            // Flatten after spin, before tipping the whole wheel onto
+            // the axle plane. The contact patch must not rotate with the lugs.
             for(size_t j=first;j<mesh.size();++j)
                 mesh[j].position.z=std::max(-tire.radius(),mesh[j].position.z);
             bar({0,0,0},{0,side*(width+.012f),0},.261f,iron,18);
@@ -267,7 +302,7 @@ void EngineScene::buildTruck(Mesh& mesh) {
             for(int j=0;j<6;++j) {
                 float angle=w.spin+tau*j/6;
                 box(mesh,{.152f*std::cos(angle),side*(width+.041f),-.152f*std::sin(angle)},
-                    {.017f,.012f,.017f},trim);
+                    {.017f,.012f,.017f},trim,MatrixRotateY(angle));
             }
             place(first,turn,centre);
             if(t.driving && tire.sink>.009f && tire.slip>.4f &&
@@ -280,62 +315,71 @@ void EngineScene::buildTruck(Mesh& mesh) {
                     box(mesh,{-age*v,side*(.14f+age*(j%3)*.52f),h-tire.radius()+tire.sink},
                         {.031f,.02f,.025f},earth,MatrixRotateY(age*22));
                 }
-                place(first,turn,centre);
+                // Released mud falls vertically, not along the kingpin.
+                place(first,MatrixRotateZ(t.heading+std::atan2(forward.y,forward.x)),centre);
             }
         }
     }
 }
 
-void EngineScene::buildRuts(Mesh& mesh) const {
-    // Only traverse the vicinity of the active truck. The contact grid
-    // wraps by absolute cell ID, so a stale track never repeats on a new tile.
-    const int cx=Mud::index(truck.x),cy=Mud::index(truck.y);
-    for(int y=cy-55;y<=cy+55;++y) for(int x=cx-55;x<=cx+55;++x) {
-        const auto* rut=truck.soil.rut(x,y);
-        if(!rut || (truck.water && mappedWater(x*Mud::spacing,y*Mud::spacing).value_or(false))) continue;
-        auto point=[&](int i,int j,float h) {
-            Vector3 v=meters(i*Mud::spacing,j*Mud::spacing,h);
-            v.z+=terrainHeightAt(v);
-            return v;
+void EngineScene::advanceTruckExhaust(float dt) {
+    // Keep released smoke in world metres. Only the rim and fresh jet
+    // follow the suspension and steering, never the whole trail.
+    const auto pose=truckAttitude(truck);
+    const auto jet=Vector3Transform({-exhaustJet_m_s,0,0},pose);
+    const Vector3 wind{weather.windEast_m_s,weather.windNorth_m_s,.8f};
+    constexpr float spacing=.05f;
+    constexpr size_t limit=160;
+    for(size_t bank=0;bank<truckExhaustLines.size();++bank) {
+        auto& line=truckExhaustLines[bank];
+        const auto rim=Vector3Add({truck.x,truck.y,truck.body.z},Vector3Transform(tailpipeRim(bank),pose));
+        if(truck.water) {
+            const auto bed=truckSurface(rim.x,rim.y);
+            if(bed.waterDepth>0 && rim.z<bed.height+bed.waterDepth) {
+                line={};
+                continue;
+            }
+        }
+        const auto& nozzle=line.nozzle_m;
+        const auto delta=Vector3Subtract(rim,{nozzle[0],nozzle[1],nozzle[2]});
+        // Never bridge a recovery or streamed terrain correction with smoke.
+        if(Vector3LengthSqr(delta)>9) line={};
+        const auto velocity=line.radius_m>0 ? Vector3Scale(delta,1/dt) : Vector3{};
+        const auto relative=Vector3Subtract(wind,velocity);
+        line.nozzle_m={rim.x,rim.y,rim.z};
+        line.radius_m=tailpipeRadius;
+        const float fade=smokeFadeRate(Vector3Length(relative));
+        const auto move=[&](SmokePuff& puff,Vector3 air,float step) {
+            const float impulse=exhaustJetDecay_s*std::exp(-puff.age_s/exhaustJetDecay_s)*
+                                (1-std::exp(-step/exhaustJetDecay_s));
+            const auto shift=Vector3Add(Vector3Scale(air,step),Vector3Scale(jet,impulse));
+            puff.position_m[0]+=shift.x;
+            puff.position_m[1]+=shift.y;
+            puff.position_m[2]+=shift.z;
+            puff.age_s+=step;
+            puff.fade_s+=step*fade;
         };
-        auto a=point(x,y,.014f),b=point(x+1,y,.014f),c=point(x+1,y+1,.014f),d=point(x,y+1,.014f);
-        if(rut->depth<0) {
-            auto mid=Vector3Lerp(a,c,.5f);
-            mid.z-=unitsPerMeter*rut->depth;
-            constexpr Vector4 earth{.29f,.162f,.085f,0};
-            tri(mesh,a,b,mid,earth);
-            tri(mesh,b,c,mid,earth);
-            tri(mesh,c,d,mid,earth);
-            tri(mesh,d,a,mid,earth);
+        auto& puffs=line.puffs;
+        for(auto& puff:puffs) move(puff,wind,dt);
+        while(!puffs.empty() && puffs.back().fade_s>=exhaustLife_s) puffs.pop_back();
+        const float flow=truck.tailpipeFlow[bank];
+        if(flow<.0001f) {
+            line.travel_m=0;
             continue;
         }
-        const float wet=std::min(1.f,rut->depth*7);
-        quad(mesh,a,b,c,d,{.222f-.10f*wet,.129f-.054f*wet,.061f,-.88f*wet});
-    }
-}
-
-void EngineScene::buildTruckExhaust(Mesh& mesh) const {
-    // Short, wind-advected trail from each tailpipe, scaled by measured
-    // silencer outflow. No additional volume solver in the renderer.
-    if(!truck.driving || truck.exhaust<.0002f) return;
-    auto rot=MatrixRotateZ(truck.heading);
-    const auto tilt=MatrixMultiply(MatrixRotateX(truck.body.roll),MatrixRotateY(-truck.body.pitch));
-    const auto wind=Vector3Transform({weather.windEast_m_s,weather.windNorth_m_s,0},MatrixRotateZ(-truck.heading));
-    for(float side:{-1.f,1.f}) {
-        auto exit=Vector3Transform({Car::pipeEnd,.486f*side,.506f},tilt);
-        if(truck.water) {
-            const auto outlet=Vector3Transform(exit,rot);
-            const auto bed=truckSurface(truck.x+outlet.x,truck.y+outlet.y);
-            if(bed.waterDepth>0 && truck.body.z+exit.z<bed.height+bed.waterDepth) continue;
-        }
-        for(int j=0;j<12;++j) {
-            float age=std::fmod(truck.time+.077f*j,.924f);
-            float jet=1-std::exp(-age*5);
-            auto p=Vector3Add(exit,{(wind.x-truck.speed)*age-.76f*jet,
-                                 (wind.y-truck.sway)*age+.034f*std::sin(age*21),age*.65f});
-            p=Vector3Add(truckPosition(),Vector3Scale(Vector3Transform(p,rot),unitsPerMeter));
-            float alpha=std::clamp(truck.exhaust*7,.04f,.32f)*(1-age);
-            sphere(mesh,p,(.057f+.23f*age)*unitsPerMeter,{.42f,.43f,.435f,alpha},6,4);
+        const float feed=std::max(1.f,Vector3Length(Vector3Add(relative,jet)));
+        line.travel_m+=feed*dt;
+        const int count=std::min(32,int(line.travel_m/spacing));
+        line.travel_m=std::fmod(line.travel_m,spacing);
+        if(!count) continue;
+        if(puffs.size()+count>limit) puffs.resize(limit-count);
+        const bool joined=puffs.empty() || puffs.front().age_s<dt+.1f;
+        puffs.insert(puffs.begin(),count,SmokePuff{line.nozzle_m,0,true});
+        puffs[count-1].joinedToOlder=joined;
+        for(int i=0;i<count;++i) {
+            puffs[i].density=std::clamp(flow*24.f,.08f,1.f);
+            // Interpolate the moving rim over this frame's release times.
+            move(puffs[i],relative,(line.travel_m+i*spacing)/feed);
         }
     }
 }

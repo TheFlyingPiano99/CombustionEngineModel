@@ -1,6 +1,7 @@
 #include <raylib.h>  // ahead of raymath, for its image decoders
 #include "render/vulkan_engine_view.hpp"
 #include "render/engine_scene.hpp"
+#include "render/sun_shadows.hpp"
 #include "render/camera_motion.hpp"
 #include "render/shutter_sampling.hpp"
 #include "layout/propeller_geometry.hpp"
@@ -132,7 +133,11 @@ namespace {
 
     // The hangar's light as lighting.glsl reads it (std140).
     constexpr uint32_t maxFlameLights = 8;
-    constexpr uint32_t shadowMapSize = 2048;
+    constexpr uint32_t shadowMapSize = sun_shadow::atlasWidth;
+    struct SunUniform {
+        float16 viewProjection;
+        Vector4 tile; // xy: pixel origin, z: side in pixels, w: radius in scene units
+    };
     struct BeamUniform {
         float16 viewProjection;
         Vector4 position, color; // w: range, headlamp flag
@@ -155,11 +160,14 @@ namespace {
         Vector4 canalWaves[workshop::CanalWaves::swellCount + workshop::CanalWaves::rippleCount];
         Vector4 equatorX, equatorY, pole, moon, lunarNorth, wakeBounds;
         Vector4 rooms;
-        Vector4 terrainRange; // xy: coarse fade in scene units, z: local snowline in metres
+        Vector4 terrainRange; // xy: coarse fade, z: snowline, w: active mud atlas word offset
         Vector4 truck; // xyz centre, w active lamp count
         BeamUniform beams[8];
+        BeamUniform lantern[6];
+        Vector4 sunEye; // w: additional light-space depth for offscreen casters
+        std::array<SunUniform,sun_shadow::levels.size()> sun;
     };
-    static_assert(sizeof(BeamUniform)==112 && sizeof(LightingUniform)==736+8*112);
+    static_assert(sizeof(BeamUniform)==112 && sizeof(SunUniform)==80 && sizeof(LightingUniform)==736+14*112+16+3*80);
     static_assert(EngineScene::maxFlameLights == maxFlameLights);
 
     struct GpuTexture {
@@ -211,9 +219,13 @@ struct VulkanEngineView::Impl {
     vk::UniqueBuffer modelBuffer, instanceBuffer;
     vk::DeviceSize instanceCapacity=0;
     std::uint64_t uploadedInstances=0;
-    std::array<uint32_t,EngineScene::lodCount> modelSizes{};
-    std::array<uint32_t,EngineScene::lodCount> beamInstances{};
+    using ModelCounts=std::array<uint32_t,EngineScene::lodCount>;
+    ModelCounts modelSizes{}, modelStarts{}, beamInstances{};
+    std::array<ModelCounts,sun_shadow::levels.size()> sunInstances{};
+    std::vector<EngineScene::Instance> casterScratch;
+    Vector3 uploadedSun{};
     bool uploadedDriving=false;
+    std::optional<Vector3> uploadedLantern;
     view_settings::Scenery scenery;
     GpuTexture treeTexture, starsTexture, moonTexture;
     vk::UniqueShaderModule sceneryShader;
@@ -228,8 +240,11 @@ struct VulkanEngineView::Impl {
     decltype(airports.tiles) uploadedAirports{};
     static constexpr std::size_t airportOffset = detailBytes+coverBytes*std::tuple_size_v<world::HorizonWindow>;
     static constexpr std::size_t airportBytes = world::AirportAtlas::slotWords*sizeof(std::uint32_t);
-    static constexpr std::size_t atlasBytes = airportOffset+sizeof(airports.directory)+
-                                             airportBytes*std::tuple_size_v<decltype(airports.tiles)>;
+    static constexpr std::size_t trackOffset = airportOffset+sizeof(airports.directory)+
+                                              airportBytes*std::tuple_size_v<decltype(airports.tiles)>;
+    static_assert(Mud::resolution==512 && Mud::samples==4 && Mud::sampleSpacing==.0625f);
+    static constexpr std::size_t trackBytes=Mud::resolution*Mud::resolution;
+    static constexpr std::size_t atlasBytes=trackOffset+trackBytes;
     Vector2 cloudDrift{};
     vk::DeviceSize terrainCapacity = 0;
     std::uint64_t uploadedTerrain = 0;
@@ -471,6 +486,8 @@ struct VulkanEngineView::Impl {
             vk::DescriptorSetLayoutBinding(4, vk::DescriptorType::eCombinedImageSampler, 1,
                                            vk::ShaderStageFlagBits::eFragment),
             vk::DescriptorSetLayoutBinding(5, vk::DescriptorType::eCombinedImageSampler, 1,
+                                           vk::ShaderStageFlagBits::eFragment),
+            vk::DescriptorSetLayoutBinding(6, vk::DescriptorType::eCombinedImageSampler, 1,
                                            vk::ShaderStageFlagBits::eFragment)};
         lightingSetLayout = device->createDescriptorSetLayoutUnique(
             {{}, uint32_t(lightingBindings.size()), lightingBindings.data()});
@@ -845,11 +862,13 @@ struct VulkanEngineView::Impl {
             sink*100,mud*250,t.gearbox.clutchEngagement*100,
             t.drowned?"FLOODED: HOME TO RECOVER":t.intakeDepth>0?"INTAKE UNDER WATER":
             t.blocked?"OBSTRUCTION":t.rpm<400?"HOLD P TO START":t.parking?"SPACE: RELEASE BRAKE":
-            t.gearbox.currentGear==0?"E: FIRST   Q: REVERSE":"");
+            t.gearbox.currentGear==0?"E: FIRST   Q: REVERSE":
+            t.gearbox.currentGear>0 && t.gearbox.currentGear<4 && t.rpm>=2600 && t.engine->isClutchEngaged()
+                ?"E: SHIFT UP":"");
         text(line,{32,88},15,cream);
         if(t.nearBay()) button(dockButton(),"PARK & RETURN   [ENTER]",true,18);
         rectangle({18,chromeHeight-84,1046,66},ink);
-        text("P START   K STOP   W GAS   S BRAKE   A/D STEER   SPACE PARK BRAKE   Q/E SHIFT   SHIFT CLUTCH   R LOW / LOCK",
+        text("P START   K STOP   W GAS   S BRAKE   A/D STEER   SPACE PARK   Q/E SHIFT   SHIFT CLUTCH   R HIGH/LOW (STOPPED)",
              {32,chromeHeight-72},14,cream);
         text("L HEAD/TAIL LIGHTS   F REFUEL AT BAY (OFF)   HOME RECOVER STOPPED   M MAP   C FLY   RMB ORBIT   WHEEL ZOOM",
              {32,chromeHeight-44},14,gold);
@@ -1964,14 +1983,12 @@ struct VulkanEngineView::Impl {
              vk::CompareOp::eAlways, 0, VK_LOD_CLAMP_NONE});
     }
 
-    /*
-        The hangar's lighting: a uniform buffer rewritten every frame, and the lamp's shadow map - a depth image
-        rendered from the bulb down its shade's axis before the scene, then sampled with depth comparison.
-    */
+    // Shared scenery meshes and textures, including the shadow-only tree silhouette.
     void createWorldAssets() {
         std::vector<EngineSceneVertex> vertices;
         const auto models=EngineScene::sceneryModels();
         for (std::size_t i=0;i<models.size();++i) {
+            modelStarts[i]=uint32_t(vertices.size());
             modelSizes[i]=uint32_t(models[i].size());
             vertices.insert(vertices.end(),models[i].begin(),models[i].end());
         }
@@ -2002,7 +2019,7 @@ struct VulkanEngineView::Impl {
         using Stage = vk::PipelineStageFlagBits;
         using Access = vk::AccessFlagBits;
         shadowMap.image = device->createImageUnique(
-            {{}, vk::ImageType::e2D, depthFormat, {shadowMapSize, shadowMapSize, 1}, 1, 1, vk::SampleCountFlagBits::e1,
+            {{}, vk::ImageType::e2D, depthFormat, {shadowMapSize, sun_shadow::atlasHeight, 1}, 1, 1, vk::SampleCountFlagBits::e1,
              vk::ImageTiling::eOptimal, Usage::eDepthStencilAttachment | Usage::eSampled});
         shadowMap.memory = allocate(device->getImageMemoryRequirements(*shadowMap.image), vk::MemoryPropertyFlagBits::eDeviceLocal);
         device->bindImageMemory(*shadowMap.image, *shadowMap.memory, 0);
@@ -2025,12 +2042,12 @@ struct VulkanEngineView::Impl {
             vk::SubpassDependency(VK_SUBPASS_EXTERNAL, 0, Stage::eFragmentShader,
                                   Stage::eEarlyFragmentTests | Stage::eLateFragmentTests, {},
                                   Access::eDepthStencilAttachmentRead | Access::eDepthStencilAttachmentWrite),
-            vk::SubpassDependency(0, VK_SUBPASS_EXTERNAL, Stage::eLateFragmentTests, Stage::eFragmentShader,
+            vk::SubpassDependency(0, VK_SUBPASS_EXTERNAL, Stage::eEarlyFragmentTests | Stage::eLateFragmentTests, Stage::eFragmentShader,
                                   Access::eDepthStencilAttachmentWrite, Access::eShaderRead)};
         shadowRenderPass = device->createRenderPassUnique(
             {{}, 1, &depth, 1, &subpass, uint32_t(dependencies.size()), dependencies.data()});
         shadowFramebuffer = device->createFramebufferUnique(
-            {{}, *shadowRenderPass, 1, &*shadowMap.view, shadowMapSize, shadowMapSize, 1});
+            {{}, *shadowRenderPass, 1, &*shadowMap.view, shadowMapSize, sun_shadow::atlasHeight, 1});
 
         const vk::VertexInputBindingDescription sceneBinding(0, sizeof(EngineSceneVertex), vk::VertexInputRate::eVertex);
         const std::array sceneAttributes{
@@ -2057,7 +2074,7 @@ struct VulkanEngineView::Impl {
         const vk::DescriptorBufferInfo atlas(*mapBuffer,0,bytes);
         const std::array poolSizes{vk::DescriptorPoolSize(vk::DescriptorType::eUniformBuffer, 1),
                                    vk::DescriptorPoolSize(vk::DescriptorType::eStorageBuffer, 1),
-                                   vk::DescriptorPoolSize(vk::DescriptorType::eCombinedImageSampler, 4)};
+                                   vk::DescriptorPoolSize(vk::DescriptorType::eCombinedImageSampler, 5)};
         lightingPool = device->createDescriptorPoolUnique({{}, 1, uint32_t(poolSizes.size()), poolSizes.data()});
         lightingSet = device->allocateDescriptorSets({*lightingPool, 1, &*lightingSetLayout}).front();
         const vk::DescriptorBufferInfo uniforms(*lightingBuffer, 0, sizeof(LightingUniform));
@@ -2065,13 +2082,16 @@ struct VulkanEngineView::Impl {
         const vk::DescriptorImageInfo card(*characterSampler,*treeTexture.view,Layout::eShaderReadOnlyOptimal);
         const vk::DescriptorImageInfo stars(*characterSampler,*starsTexture.view,Layout::eShaderReadOnlyOptimal);
         const vk::DescriptorImageInfo moon(*characterSampler,*moonTexture.view,Layout::eShaderReadOnlyOptimal);
+        // Read blocker depths without comparison from the same image, not a second map.
+        const vk::DescriptorImageInfo blockers(*blurSampler,*shadowMap.view,Layout::eDepthStencilReadOnlyOptimal);
         const std::array writes{
             vk::WriteDescriptorSet(lightingSet, 0, 0, 1, vk::DescriptorType::eUniformBuffer, nullptr, &uniforms),
             vk::WriteDescriptorSet(lightingSet, 1, 0, 1, vk::DescriptorType::eCombinedImageSampler, &shadow),
             vk::WriteDescriptorSet(lightingSet, 2, 0, 1, vk::DescriptorType::eStorageBuffer, nullptr, &atlas),
             vk::WriteDescriptorSet(lightingSet, 3, 0, 1, vk::DescriptorType::eCombinedImageSampler, &card),
             vk::WriteDescriptorSet(lightingSet, 4, 0, 1, vk::DescriptorType::eCombinedImageSampler, &stars),
-            vk::WriteDescriptorSet(lightingSet, 5, 0, 1, vk::DescriptorType::eCombinedImageSampler, &moon)};
+            vk::WriteDescriptorSet(lightingSet, 5, 0, 1, vk::DescriptorType::eCombinedImageSampler, &moon),
+            vk::WriteDescriptorSet(lightingSet, 6, 0, 1, vk::DescriptorType::eCombinedImageSampler, &blockers)};
         device->updateDescriptorSets(writes, {});
 
         // Until the first shadow pass, the shadow map must already be in its sampled layout.
@@ -2088,7 +2108,7 @@ struct VulkanEngineView::Impl {
         queue.waitIdle();
     }
 
-    // Depth only, from the lamp: both faces cast (thin sheets have one), biased against acne.
+    // Depth only: both faces cast (thin sheets have one), biased against acne.
     vk::UniquePipeline createShadowPipeline(vk::ShaderModule vertex, vk::PipelineLayout layout,
                                             const vk::PipelineVertexInputStateCreateInfo& inputs) const {
         const vk::PipelineShaderStageCreateInfo stage({}, vk::ShaderStageFlagBits::eVertex, vertex, "main");
@@ -2129,25 +2149,44 @@ struct VulkanEngineView::Impl {
         u.lampViewProjection = MatrixToFloatV(MatrixMultiply(lampView, lampProjection));
         u.lampPosition = {bulb.x, bulb.y, bulb.z, light.lamp.range};
         u.lampColor = {light.lamp.color.x, light.lamp.color.y, light.lamp.color.z, 1.0f / float(shadowMapSize)};
-        // Keep the full workshop map when driving lights are dark. Otherwise
-        // reserve the rightmost 512px for two 512 and six 256px maps.
-        u.lampAxis = {axis.x, axis.y, axis.z, light.beams.empty()?1.f:.75f};
+        // The truck uses the right strip; the lantern's six faces fit
+        // side by side below the workshop without a second depth image.
+        u.lampAxis = {axis.x, axis.y, axis.z, light.beams.empty() && !light.lantern ? 1.f:.75f};
         const auto centre=scene.truckPosition();
         u.truck={centre.x,centre.y,centre.z,float(light.beams.size())};
-        for(size_t i=0;i<light.beams.size();++i) {
-            const auto& beam=light.beams[i];
-            auto& out=u.beams[i];
+        const auto writeBeam=[](BeamUniform& out,const EngineScene::ShadowBeam& beam) {
             const auto p=beam.position;
             out.viewProjection=MatrixToFloatV(beam.shadowMatrix());
             out.position={p.x,p.y,p.z,beam.reach};
             out.color={beam.color.x,beam.color.y,beam.color.z,beam.headlight?1.f:0.f};
             out.tile=beam.shadowTile;
-        }
+        };
+        for(size_t i=0;i<light.beams.size();++i) writeBeam(u.beams[i],light.beams[i]);
+        if(light.lantern) for(size_t i=0;i<light.lantern->size();++i)
+            writeBeam(u.lantern[i],(*light.lantern)[i]);
         const auto& solar = light.sunDirection;
+        if(!planetMode && solar.z>0) {
+            u.sunEye={rayEye.x,rayEye.y,rayEye.z,sun_shadow::casterPadding};
+            for(size_t i=0;i<u.sun.size();++i) {
+                const auto& level=sun_shadow::levels[i];
+                u.sun[i].viewProjection=MatrixToFloatV(level.projection(rayEye,solar));
+                u.sun[i].tile={float(level.x),float(shadowMapSize),float(level.side),level.radius};
+            }
+        }
         u.skyDirection = {solar.x, solar.y, solar.z, planetMode ? 0.f : scene.loadRadius()};
         u.fadeStart = planetMode ? 0.f : scene.fadeStart();
         u.terrainRange = {scene.fadeStart()*world::StreamPolicy::horizonScale,scene.terrainRadius(),
                           scene.localSnowLine_m(),0};
+        // The frame fence has signalled. Update only the 256 KiB local
+        // contact field, not the terrain mesh or streamed map tiles.
+        const auto& truck=scene.truck;
+        if(truck.driving && truck.soil.hasTracks() && !planetMode && !scene.remoteFlight() &&
+           scene.vehicleCasterEnd()>scene.vehicleCasterStart()) {
+            auto* dst=device->mapMemory(*mapMemory,trackOffset,trackBytes);
+            truck.soil.writeTracks(static_cast<std::uint32_t*>(dst),truck.x,truck.y);
+            device->unmapMemory(*mapMemory);
+            u.terrainRange.w=float(trackOffset/sizeof(std::uint32_t));
+        }
         u.farMeters = cameraFar/test_stand::unitsPerMeter;
         u.skyColor = {light.skyColor.x, light.skyColor.y, light.skyColor.z, test_stand::unitsPerMeter};
         u.ambient = {light.ambient.x, light.ambient.y, light.ambient.z, scene.rainIntensity()};
@@ -2560,9 +2599,20 @@ struct VulkanEngineView::Impl {
     // instance attributes, never the shared meshes or terrain vertex buffer.
     void uploadScenery() {
         scene.selectScenery(rayEye,scenery);
-        if (uploadedInstances==scene.instanceRevision() && uploadedDriving==scene.truck.driving) return;
+        const auto& lantern=scene.getLighting().lantern;
+        const auto sun=scene.getLighting().sunDirection;
+        const auto bulb=lantern ? lantern->front().position : Vector3{};
+        const float slack=4*test_stand::unitsPerMeter;
+        if (uploadedInstances==scene.instanceRevision() && uploadedDriving==scene.truck.driving &&
+            (sun.z>0)==(uploadedSun.z>0) && (sun.z<=0 || Vector3DistanceSqr(sun,uploadedSun)<.0001f) &&
+            bool(lantern)==bool(uploadedLantern) &&
+            (!lantern || Vector3DistanceSqr(*uploadedLantern,bulb)<slack*slack)) return;
+        uploadedSun=sun;
+        if(lantern) uploadedLantern=bulb;
+        else uploadedLantern.reset();
         uploadedDriving=scene.truck.driving;
         beamInstances.fill(0);
+        sunInstances={};
         uploadedInstances=scene.instanceRevision();
         vk::DeviceSize bytes=0;
         for (const auto& batch:scene.instances()) bytes+=batch.size()*sizeof(EngineScene::Instance);
@@ -2572,41 +2622,66 @@ struct VulkanEngineView::Impl {
             std::tie(instanceBuffer,instanceMemory)=hostBuffer(instanceCapacity,vk::BufferUsageFlagBits::eVertexBuffer);
         }
         auto* dst=static_cast<EngineScene::Instance*>(device->mapMemory(*instanceMemory,0,bytes));
-        // Near casters form a prefix of each ordinary draw; no extra buffer
-        // and no city-wide instance walks for the individual lamp passes.
+        // Nested prefixes in the ordinary instance buffer: local lights,
+        // then near, middle and far sun. Never read back mapped GPU memory.
         const auto truck=scene.truckPosition();
         for(size_t i=0;i<modelSizes.size();++i) {
             const auto& batch=scene.instances()[i];
-            if(!uploadedDriving || i==EngineScene::treeCard || i==EngineScene::roadStripe) {
+            if(batch.empty()) continue;
+            const bool local=(uploadedDriving || lantern) && i!=EngineScene::treeCard;
+            if((sun.z<=0 && !local) || i==EngineScene::roadStripe) {
                 dst=std::copy(batch.begin(),batch.end(),dst);
                 continue;
             }
-            auto* end=dst+batch.size();
-            auto* nearEnd=dst;
-            auto* farBegin=end;
-            for(const auto& item:batch) {
+            casterScratch.assign(batch.begin(),batch.end());
+            const auto first=casterScratch.begin();
+            auto end=casterScratch.end();
+            auto localEnd=first;
+            if(local) localEnd=std::partition(first,end,[&](const auto& item) {
                 const auto p=item.positionAngle;
-                const float extent=item.sizeTint.x+item.sizeTint.y+56*test_stand::unitsPerMeter;
-                if(std::abs(p.x-truck.x)<extent && std::abs(p.y-truck.y)<extent) *nearEnd++=item;
-                else *--farBegin=item;
+                const auto nearby=[&](Vector3 source,float radius) {
+                    const float extent=item.sizeTint.x+item.sizeTint.y+radius;
+                    return std::abs(p.x-source.x)<extent && std::abs(p.y-source.y)<extent;
+                };
+                return (uploadedDriving && nearby(truck,56*test_stand::unitsPerMeter)) ||
+                       (lantern && nearby(bulb,lantern->front().reach+slack));
+            });
+            beamInstances[i]=uint32_t(localEnd-first);
+            if(sun.z>0) for(size_t j=sunInstances.size();j-- > 0;) {
+                const auto& level=sun_shadow::levels[j];
+                // Allow for the cached camera movement and solar rotation.
+                const float margin=slack+.02f*level.halfDepth();
+                end=std::partition(localEnd,end,[&](const auto& item) {
+                    const auto p=item.positionAngle, size=item.sizeTint;
+                    const float extent=size.x+size.y+size.z+margin;
+                    return level.casts({p.x-rayEye.x,p.y-rayEye.y,p.z-rayEye.z},sun,extent);
+                });
+                sunInstances[j][i]=uint32_t(end-first);
             }
-            beamInstances[i]=uint32_t(nearEnd-dst);
-            dst=end;
+            dst=std::copy(first,casterScratch.end(),dst);
         }
         device->unmapMemory(*instanceMemory);
     }
 
-    void drawScenery(bool shadow=false) {
+    void drawScenery(const ModelCounts* casters=nullptr,size_t lod=0) {
         if (!instanceBuffer) return;
-        command->bindPipeline(vk::PipelineBindPoint::eGraphics,shadow?*sceneryShadowPipeline:*frame->sceneryPipeline);
+        command->bindPipeline(vk::PipelineBindPoint::eGraphics,casters?*sceneryShadowPipeline:*frame->sceneryPipeline);
         command->bindVertexBuffers(0,*modelBuffer,vk::DeviceSize(0));
         command->bindVertexBuffers(1,*instanceBuffer,vk::DeviceSize(0));
-        uint32_t vertex=0, instance=0;
+        uint32_t instance=0;
         for (std::size_t i=0;i<modelSizes.size();++i) {
             const auto count=uint32_t(scene.instances()[i].size());
-            const auto visible=shadow?beamInstances[i]:count;
-            if (visible) command->draw(modelSizes[i],visible,vertex,instance);
-            vertex+=modelSizes[i];
+            const auto visible=casters?(*casters)[i]:count;
+            auto model=i;
+            if(casters && i==EngineScene::treeCard) model=EngineScene::shadowTree;
+            if(lod>0) {
+                if(i==EngineScene::solidTree) model=EngineScene::shadowTree;
+                if(i==EngineScene::detailedHouse) model=EngineScene::roofHouse;
+                if(i==EngineScene::detailedTower) model=EngineScene::steppedTower;
+                if(lod==2 && model==EngineScene::roofHouse) model=EngineScene::blockHouse;
+                if(lod==2 && model==EngineScene::steppedTower) model=EngineScene::distantTower;
+            }
+            if (visible) command->draw(modelSizes[model],visible,modelStarts[model],instance);
             instance+=count;
         }
     }
@@ -3115,7 +3190,9 @@ struct VulkanEngineView::Impl {
         command->begin({vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
         // The lamp's shadow map: everything opaque but the lamp itself, posed as it is now, and the engineer.
         const vk::ClearValue shadowClear(vk::ClearDepthStencilValue(1, 0));
-        command->beginRenderPass({*shadowRenderPass, *shadowFramebuffer, {{0, 0}, {shadowMapSize, shadowMapSize}}, 1,
+        const bool sunshine=lighting.sunEye.w>0;
+        const auto shadowHeight=sunshine ? sun_shadow::atlasHeight : shadowMapSize;
+        command->beginRenderPass({*shadowRenderPass, *shadowFramebuffer, {{0, 0}, {shadowMapSize, shadowHeight}}, 1,
                                   &shadowClear},
                                  vk::SubpassContents::eInline);
         const auto shadowView=[&](float x,float y,float side,const CameraPush& view) {
@@ -3141,9 +3218,13 @@ struct VulkanEngineView::Impl {
         command->draw(dustStart - casterStart, 1, casterStart, 0);
         shadowCharacter(lampCamera);
         const auto& lights=scene.getLighting();
-        for(size_t i=0;i<lights.beams.size();++i) {
-            const auto& beam=lights.beams[i];
-            const auto& u=lighting.beams[i];
+        const auto shadowGround=[&](float y,float reach) {
+            if(const auto [row,count]=scene.shadowTerrain(y,reach); count) {
+                command->bindVertexBuffers(0,*terrainBuffer,vk::DeviceSize(0));
+                command->draw(count,1,row,0);
+            }
+        };
+        const auto drawBeam=[&](const EngineScene::ShadowBeam& beam,const BeamUniform& u,bool lantern) {
             const CameraPush view{u.viewProjection,u.position};
             shadowView(u.tile.x,u.tile.y,u.tile.z,view);
             // Don't replay the dense workshop and propeller for low-range
@@ -3159,18 +3240,49 @@ struct VulkanEngineView::Impl {
                 Vector3DotProduct(beam.axis,Vector3Subtract(farCorner,p))>=-pad &&
                 p.x+beam.reach>=lights.hallMin.x-pad && p.x-beam.reach<=lights.hallMax.x+pad &&
                 std::abs(p.y)<=lights.hallMax.y+pad+beam.reach;
-            const auto first=uint32_t(scene.vehicleCasterStart());
-            const auto end=uint32_t(scene.vehicleCasterEnd());
+            const auto first=uint32_t(lantern ? scene.boatCasterStart() : scene.vehicleCasterStart());
+            const bool nearTruck=Vector3Distance(scene.truckPosition(),p)<beam.reach+pad;
+            const auto end=uint32_t(lantern && !nearTruck ? scene.vehicleCasterStart() : scene.vehicleCasterEnd());
             if(!nearHall) command->draw(end-first,1,first,0);
             else if(Vector3Length(p)<beam.reach+pad && Vector3DotProduct(p,beam.axis)<pad)
                 command->draw(dustStart,1,0,0);
             else command->draw(propellerStart-first,1,first,0);
-            if(const auto [row,count]=scene.beamTerrain(beam); count) {
-                command->bindVertexBuffers(0,*terrainBuffer,vk::DeviceSize(0));
-                command->draw(count,1,row,0);
-            }
-            drawScenery(true);
+            shadowGround(p.y,beam.reach);
+            drawScenery(&beamInstances);
             if(nearHall) shadowCharacter(view);
+        };
+        for(size_t i=0;i<lights.beams.size();++i) drawBeam(lights.beams[i],lighting.beams[i],false);
+        if(lights.lantern) for(size_t i=0;i<lights.lantern->size();++i)
+            drawBeam((*lights.lantern)[i],lighting.lantern[i],true);
+        if(sunshine) for(size_t i=0;i<lighting.sun.size();++i) {
+            const auto& u=lighting.sun[i];
+            const auto& level=sun_shadow::levels[i];
+            const CameraPush view{u.viewProjection,camera.eye};
+            shadowView(u.tile.x,u.tile.y,u.tile.z,view);
+            // Separate mesh ranges keep a distant dock out of the near
+            // passes, but still let it cast towards the camera at low sun.
+            constexpr float unit=test_stand::unitsPerMeter;
+            const auto casts=[&](Vector3 center,float extent) {
+                return level.casts(Vector3Subtract(center,rayEye),lights.sunDirection,extent);
+            };
+            const auto boatStart=uint32_t(scene.boatCasterStart());
+            const auto truckStart=uint32_t(scene.vehicleCasterStart());
+            const auto hallStart=std::max(truckStart,uint32_t(scene.vehicleCasterEnd()));
+            if(truckStart>boatStart && casts(scene.boatPosition(),9*unit))
+                command->draw(truckStart-boatStart,1,boatStart,0);
+            if(hallStart>truckStart && casts(scene.truckPosition(),7*unit))
+                command->draw(hallStart-truckStart,1,truckStart,0);
+            const auto hallCenter=Vector3Lerp(lights.hallMin,lights.hallMax,.5f);
+            const float hallRadius=Vector3Distance(lights.hallMax,hallCenter)+18*unit; // slipway
+            if(propellerStart>hallStart && casts(hallCenter,hallRadius))
+                command->draw(propellerStart-hallStart,1,hallStart,0);
+            // Only the finest tile needs individual engine and rotor parts.
+            const bool detailed=i==0 && scene.workshopDetailed() && casts({},12*unit);
+            if(detailed && boatStart) command->draw(boatStart,1,0,0);
+            if(detailed && dustStart>propellerStart) command->draw(dustStart-propellerStart,1,propellerStart,0);
+            shadowGround(rayEye.y,level.radius+std::abs(lights.sunDirection.y)*level.halfDepth());
+            drawScenery(&sunInstances[i],i);
+            if(detailed) shadowCharacter(view);
         }
         command->endRenderPass();
         // A pale sky over the bay, seen through the open ends.
