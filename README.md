@@ -10,8 +10,31 @@ An interactive engine test stand with a vintage instrument panel, a Vulkan cutaw
 | V12 | 27 L liquid-cooled four-stroke; Merlin size reference | Reduction gear, four-blade constant-speed propeller, inertia starter, selectable two-stage supercharger |
 | Two-stroke | 50 cc air-cooled single | Fixed-pitch wooden propeller, small inertia starter, premix lubrication |
 | [Canal launch](engines/canal-launch.xml) | Same 50 cc two-stroke core, independent magneto and recoil starter | 1.825 m output shaft, three-blade bronze water screw, direct drive |
+| [Danube T4](engines/danube-t4.xml) | 3.9 L petrol V8, liquid cooled, electric starter | Propeller load on stand, four-speed transmission in truck |
 
 The top-right counter shows presented frames per second and the process's resident RAM in MiB, refreshed every half second. Run with `--debug-fps` to print the same measurements, mean and worst frame times, and peak sampled RAM to standard error. Timing follows the real clock even when the simulation is paused. RAM does not include dedicated GPU memory.
+
+## Driving the 1937 Danube T4
+
+Each hangar has its own truck behind the workshop. Click the cab or press **T** at the engine station. When the camera arrives, hold **P** until the engine catches, press **E** for first gear, release the parking brake with **Space**, then accelerate with **W**. Shift up as the engine approaches 3,000 rpm.
+
+| Controls | Function |
+| --- | --- |
+| W / S, A / D | Throttle / service brake, steer left / right |
+| Q / E | Shift down / up through reverse, neutral and four forward gears. Stop before changing direction. |
+| Hold Shift | Disengage the clutch manually; otherwise the clutch assists starts and shifts |
+| R, Space | Toggle low range with differential locks while stopped, toggle parking brake |
+| P / K, L | Start / cut ignition, toggle headlights and tail lights |
+| F | Refuel near the parking slab with ignition off |
+| Right drag, wheel | Orbit and zoom the chase camera |
+| M, C | Map, free flight (suspends driving) |
+| Enter, Home | Park and return to the workshop near the slab, recover to the slab when stopped |
+
+This is a fictional interwar 4×4, not a calibrated historical replica. Select the same drawing on the stand with `--engine danube-t4`. The truck replaces the propeller with the driveline, adds two silencers and a lighting harness, and keeps its own fuel, battery and engine state. Parked vehicles do not advance the engine solver.
+
+**L** switches the 42 W headlights and 5 W red tail lamps together. **S** lights the separate 18 W stop lamps even with the headlights off; the parking brake alone does not. Selecting reverse (**Q** from neutral) lights the white 21 W reversing lamps. Each bulb has its own copper feed and return. Its brightness and projected beam follow the power heating its filament, so cranking can dim the lights. Leaving them on with the engine stopped drains the battery while in drive mode.
+
+Wheel loads come from sprung body motion, live axles, dampers and tire deflection. Paved roads use combined braking and cornering grip, reduced by rain. Away from pavement, procedural hollows and precipitation control saturation, puddles and soil strength. Wheel pressure and slip deepen ruts, push soil to the sides and coat the tires. A rolling 32 m contact grid retains nearby tracks; this is a local soil model, not a volumetric fluid solver. Mapped open water blocks driving except on bridge decks.
 
 ## Streaming world
 
@@ -29,7 +52,7 @@ The nearest 3×3 zoom-14 building tiles replace generalized zoom-13 footprints a
 
 The renderer treats a mapped building or part as a skyscraper if its vertical span is at least 60 m and at least twice its longer footprint dimension. It uses a stepped glass tower with a broad base, setbacks and a flat mechanical crown. Houses and towers draw frames, panes and walls together on one surface so they cannot compete in the depth buffer. Both use the same per-room lighting schedule.
 
-Roads and railways follow mapped centerlines, with estimated widths. Tunnels are hidden. Wet sections generate elevated truss bridges with bank abutments and approach grades of up to 5.5% for roads or 2.2% for rail. The [Danube Commission recommendations summarized by Plovput](https://www.danubecommission.org/uploads/doc/Presentations/2015/Hydrotechnical%20meeting%2029-09-2015/O.3.2.7.%20SQR%20shallow%20section%20information_Plovput_ver%202.pdf#page=4) inform a 10 m vertical target and a 150 m central opening on sufficiently wide crossings. These are simulation defaults above sampled water, not surveyed fairways, local high-water levels or jurisdiction-specific navigation clearances.
+Roads and railways follow mapped centerlines, with estimated widths. Tunnels are hidden. Bridges require two mapped banks. Untagged crossings also need a channel extending past both sides of the deck, so roads grazing a bank or crossing a rasterized drain do not spawn viaducts. Short crossings use low decks; longer spans add trusses. Approaches follow connected routes only where they can reach dry ground at grades up to 5.5% for roads or 2.2% for rail. The [Danube Commission recommendations summarized by Plovput](https://www.danubecommission.org/uploads/doc/Presentations/2015/Hydrotechnical%20meeting%2029-09-2015/O.3.2.7.%20SQR%20shallow%20section%20information_Plovput_ver%202.pdf#page=4) inform a 10 m vertical target and a 150 m central opening on sufficiently wide crossings. These are simulation defaults above sampled water, not surveyed fairways, local high-water levels or jurisdiction-specific navigation clearances.
 
 The workshop, boat and free cameras share two horizontal view ranges. Around Lake Balaton, coarse terrain and water are fully visible for about 16.7 km and fade into the sky by 20 km. Ground detail and clouds still fade between about 8.3 and 10 km, with shorter settings for trees and buildings. Distances vary with latitude. The outer range uses zoom-11 elevation and water polygons only, without extending road, building, vegetation or bathymetry streaming. The globe view is independent. Free flight moves the audio listener, not the radio. The radio fades to silence by 120 metres without losing its tuning.
 
@@ -66,7 +89,7 @@ The chart streams [OpenFreeMap](https://openfreemap.org/) vector tiles independe
 
 ### Scenery and sky
 
-Open **WORLD** to set **TREE RANGE**, **3D TREES** (the distance where meshes give way to camera-facing cutouts), and **BUILDING RANGE** in metres. The defaults are 2,400 m, 300 m, and 3,200 m respectively. Tree and building ranges can be raised to 14,000 m, subject to the local streaming radius. Buildings simplify at 300 m and 1,100 m. At the second transition houses become plain blocks, while towers retain a stepped silhouette and lit windows. The nearby interactive workshop keeps its full interior. The renderer batches instances by model rather than drawing each tree or house separately.
+Open **WORLD** to set **TREE RANGE**, **3D TREES** (the distance where meshes give way to camera-facing cutouts), and **BUILDING RANGE** in metres. The defaults are 2,400 m, 300 m, and 7,200 m respectively. Tree and building ranges can be raised to 14,000 m, subject to the local streaming radius. Buildings simplify at 675 m and 2,475 m. At the second transition houses become plain blocks, while towers retain a stepped silhouette and lit windows. The nearby interactive workshop keeps its full interior. The renderer batches instances by model rather than drawing each tree or house separately.
 
 The sky uses the observer's coordinates and real UTC, not the engine clock. Atmospheric extinction and scattering colour the low Sun and control when stars become visible. The star map is rotated from J2000 into the local sky; the Moon uses a truncated lunar ephemeris with observer parallax and a sunlit terminator. It is an approximation, not an eclipse predictor.
 

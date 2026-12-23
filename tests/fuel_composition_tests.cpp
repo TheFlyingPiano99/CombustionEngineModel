@@ -7,6 +7,7 @@
 #include "editor/engine_toolbox.hpp"
 #include "editor/engine_editor_panel.hpp"
 #include "common/constants.hpp"
+#include "common/linearalgebra.hpp"
 #include "audio/engine_audio_synthesis.hpp"
 #include "audio/exhaust_audio_pump.hpp"
 #include "airflow/CFD_simulation.hpp"
@@ -2337,6 +2338,25 @@ void engineerSkirtAndHairBlowInTheSlipstream() {
             "The slipstream must blow the twin tails downstream");
     require(blown.getTotalAirForce_N()[0] < -0.2f, "The air must push the cloth downstream");
     require(std::abs(still.getTotalAirForce_N()[0]) < 0.05f, "Still air must leave the cloth almost unloaded");
+}
+
+void sharedLinearAlgebraPreservesRigConventions() {
+    using namespace common::linearalgebra;
+    const Vec3 v{1, 2, -3};
+    const Mat3 tensor{{2, 1, 0, 0, 3, 0, 0, 0, 4}};
+    require(length(Mat3{} * v - v) == 0 && length(tensor * v - Vec3{2, 7, -12}) == 0,
+            "Mat3 defaults to identity and stores columns consecutively");
+    const Quat q = rotateZ(0.7f) * rotateX(-0.4f);
+    const Mat3 rotation = Mat3::from(q);
+    near(length(rotation * v - q * v), 0, 1e-5, "Matrices and quaternions rotate in the same direction");
+    near(length(rotation.transpose() * (rotation * v) - v), 0, 1e-5, "Transposing a rotation undoes it");
+    near(length((rotation * tensor) * v - rotation * (tensor * v)), 0, 1e-5, "Apply right matrix first");
+
+    const character::Transform pose{{5, -2, 1}, q};
+    const Mat4 world = character::Mat4::from(pose);
+    near(length(world.direction(v) - rotation * v), 0, 1e-5, "Directions ignore translation");
+    near(length(world.point(v) - pose * v), 0, 1e-5, "Rig and matrix transforms agree");
+    near(length((world * Mat4::from(pose.inverse())).point(v) - v), 0, 1e-5, "Inverse cancels the pose");
 }
 
 // The engineer's VRM avatar, when CMake could download it.
@@ -5031,7 +5051,7 @@ int main() {    const std::array tests = {
         engineerSkirtAndHairBlowInTheSlipstream, characterRestPoseSkinsToTheBindPose,
         avatarOwnSkirtRespondsToWind, airflowSampleOnABodyReadsTheAirAroundIt,
         characterIdlesOnTheGroundAndBracesInTheWind, characterOwnClothRespondsToWind, characterGarmentsBillowWithoutClipping,
-        windCannotBlowClothThroughThinSkin,
+        windCannotBlowClothThroughThinSkin, sharedLinearAlgebraPreservesRigConventions,
         vrm0AvatarLoadsIntoTheVrm1Frame, engineLayoutMatchesTheCrankPhysics, engineShellEnclosesTheMovingParts, fluidCircuitsArePlumbedSoundly, blockMassFollowsTheLayout, shellGrowsRoundTheInterior, engineEditorPicksAndAdjustsParts,
         cfdEngineBodyAndRadiatorsComeFromTheLayout, valveTrainAndTimingGearsFollowTheCrank,
         engineEditorPlacesTheDriveTrain, hangarLampSwingsInTheDraughtAndSettles,

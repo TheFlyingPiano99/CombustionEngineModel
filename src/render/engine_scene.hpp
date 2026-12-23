@@ -15,6 +15,7 @@
 #include "engine/engine_scene_state.hpp"
 #include "workshop/hangar.hpp"
 #include "workshop/fishing_boat.hpp"
+#include "car/car.hpp"
 #include "workshop/fishing_game.hpp"
 #include "workshop/test_stand.hpp"
 #include "workshop/view_settings.hpp"
@@ -64,6 +65,7 @@ struct CharacterVertex {
 class EngineScene {
 public:
     workshop::FishingBoat boat;
+    Car truck;
     workshop::FishingGame fishing;
     // Global WGS-84 location of the current workshop. Geometry remains in the
     // precise local hangar frame; this coordinate drives world time, weather,
@@ -150,6 +152,10 @@ public:
     void setPlanetOverview(bool enabled) { planetOverview = enabled; }
     bool getPlanetOverview() const { return planetOverview; }
     Vector3 boatPosition() const;
+    Vector3 truckPosition() const;
+    Car::Ground truckSurface(float x,float y) const;
+    void advanceTruck(float seconds,Car::Controls keys);
+    std::optional<float> pickTruck(Vector3 eye,Vector3 direction) const;
     // Distance in scene units to a visible launch triangle in the last frame.
     std::optional<float> pickBoat(Vector3 eye, Vector3 direction) const;
     // Loads the engineer's VRM avatar - the given file, or the bundled one when empty; without an avatar a
@@ -262,6 +268,13 @@ public:
         Vector3 color{};
         float range = 1;
     };
+    struct TruckBeam {
+        Vector3 position,axis,up,color;
+        float reach,halfAngle;
+        bool headlight;
+        Vector4 shadowTile; // pixel origin and size in the shared 2048px map
+        Matrix shadowMatrix() const;
+    };
     /*
         The light of the last build, in scene units: the hangar's hanging lamp (a spotlight down its shade, its
         brightness the ground power loop's - see EngineSceneState::hangarLampLight), the flames at the exhaust
@@ -275,12 +288,17 @@ public:
         Vector3 skyColor{0.62f, 0.62f, 0.60f};
         Vector3 ambient{0.30f, 0.32f, 0.36f};
         std::vector<PointLight> flames;   // the brightest, at most maxFlameLights
+        std::vector<TruckBeam> beams;
         Vector3 hallMin{}, hallMax{};
     };
     static constexpr std::size_t maxFlameLights = 8;
     const Lighting& getLighting() const { return lighting; }
     // The vertices from here on cast the lamp's shadow; those before are the lamp itself.
     std::size_t getShadowCasterStart() const { return shadowCasterStart; }
+    // First vertex and count of the local elevation rows touched by a beam.
+    std::pair<uint32_t,uint32_t> beamTerrain(const TruckBeam& beam) const;
+    std::size_t vehicleCasterStart() const { return boatEnd; } // slab, ruts, truck
+    std::size_t vehicleCasterEnd() const { return truckEnd; }
     // The hangar's simulated wall plates, lamp and cables (see hangar.hpp), for inspection.
     const std::vector<hangar::WallPlate>& getWallPlates() const { return plates; }
     const hangar::Lamp& getLamp() const { return lamp; }
@@ -321,6 +339,10 @@ private:
     void resetHangar(const EngineSceneState<float>& state, float propellerDiameter_m);
     void advanceHangar(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow);
     void buildFishingBoat(std::vector<EngineSceneVertex>& mesh) const;
+    void buildTruck(std::vector<EngineSceneVertex>& mesh);
+    void buildRuts(std::vector<EngineSceneVertex>& mesh) const;
+    void buildTruckExhaust(std::vector<EngineSceneVertex>& mesh) const;
+    std::optional<float> pickVehicle(Vector3 eye,Vector3 direction,size_t first,size_t end) const;
     void buildWake(std::vector<EngineSceneVertex>& mesh);
     std::optional<bool> mappedWater(float east_m,float north_m) const;
     void recenterLaunch();
@@ -392,6 +414,9 @@ private:
     std::vector<MovingPart> movingParts;
     std::vector<Matrix> partTransforms;
     std::size_t boatStart = 0, boatEnd = 0;
+    std::size_t truckStart = 0, truckEnd = 0;
+    std::vector<EngineSceneVertex> parkedTruck;
+    float parkedHeight = 0;
     std::size_t hubVertexCount = 0, propellerVertexStart = 0, meshVertexCount = 0, dustVertexStart = 0;
     std::vector<Dust> dust;
     float dustSpawnClock = 0;
@@ -469,6 +494,7 @@ private:
     struct Berth {
         std::optional<world::LocalFrame> sailingFrame;
         workshop::FishingBoat launch;
+        Car truck;
         workshop::FishingGame game;
         std::optional<std::array<float,2>> feet;
         std::optional<float> heading;
@@ -484,6 +510,7 @@ private:
     world::WeatherSample weather;
     world::CelestialSky celestial{};
     std::vector<Instance> houses, towers, trees;
+    std::vector<Instance> truckObstacles, truckDecks;
     Batches batches;
     Batches bridges;
     Vector3 lastEye{};

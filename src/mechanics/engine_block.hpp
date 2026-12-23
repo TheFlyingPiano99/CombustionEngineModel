@@ -47,6 +47,18 @@ public:
     }
 
     EngineBlockPose<T> getPose() const { return pose; }
+    // Equal and opposite reaction at the moving side of the mount.
+    // Static weight is already included in the chassis mass.
+    Load mountReaction() const {
+        Load result{};
+        const T spring = frequency_rad_s * frequency_rad_s;
+        for (int i=0;i<3;++i) {
+            result.force[i]=(mass_kg+rotorMass_kg)*(spring*pose.position_m[i]+dampingRate_per_s*linearSpeed_m_s[i]);
+            result.torque[i]=(momentOfInertia_kgm2[i]+(i ? rotorTransverse_kgm2 : T(0)))*
+                (spring*pose.orientation_rad[i]+dampingRate_per_s*angularSpeed_rad_s[i]);
+        }
+        return result;
+    }
 
     /*
         The mass and moments (about the frame axes through the mount origin) the block moves with: set from the

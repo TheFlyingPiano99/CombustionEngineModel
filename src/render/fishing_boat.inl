@@ -7,7 +7,15 @@ Vector3 EngineScene::boatPosition() const {
 }
 
 std::optional<float> EngineScene::pickBoat(Vector3 eye, Vector3 direction) const {
-    if (boatStart == boatEnd || boat.aboard) return {};
+    return pickVehicle(eye,direction,boatStart,boatEnd);
+}
+
+std::optional<float> EngineScene::pickTruck(Vector3 eye, Vector3 direction) const {
+    return pickVehicle(eye,direction,truckStart,truckEnd);
+}
+
+std::optional<float> EngineScene::pickVehicle(Vector3 eye,Vector3 direction,size_t first,size_t end) const {
+    if (first == end || boat.aboard || truck.driving) return {};
     // Ray/triangle intersection on click only. Empty space under the awning
     // and around the mast must not behave like an invisible boarding panel.
     const auto distance = [&](std::size_t i) {
@@ -25,7 +33,7 @@ std::optional<float> EngineScene::pickBoat(Vector3 eye, Vector3 direction) const
         return v >= 0 && u+v <= 1 ? Vector3DotProduct(ac, q) / det : 0.f;
     };
     float nearest = std::numeric_limits<float>::infinity();
-    for (auto i = boatStart; i < boatEnd; i += 3) {
+    for (auto i = first; i < end; i += 3) {
         const float t = distance(i);
         if (t > 0) nearest = std::min(nearest,t);
     }

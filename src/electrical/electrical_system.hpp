@@ -90,6 +90,7 @@ struct ElectricDeviceStatus {
     bool switchable = false;  // a load behind its own switch
     bool switchedOn = true;
     T motorSpeed = T(0);      // a pump's speed over its rated speed
+    T filamentLight = T(0);   // luminous output relative to the rated hot bulb
 };
 
 template<class T>
@@ -175,6 +176,7 @@ public:
         energised.assign(devices.size(), false);
         terminalVoltages.assign(devices.size() * 2, T(0));
         deviceCurrents.assign(devices.size(), T(0));
+        filaments.assign(devices.size(), Filament{});
         motorSpeeds.assign(devices.size(), T(0));
         wireCurrents.assign(wires.size(), T(0));
         generatorOnline = false;
@@ -195,11 +197,22 @@ public:
     void setWorkshopRadio(bool on) { workshopRadio = on; }
     void setWorkshopPower(const WorkshopPower& settings) { workshop = settings; }
     void setGeneratorField(bool on) { generatorField = on; }
+    // Unlike the pumps, several accessories can share a role, but each
+    // filament has its own pair of terminals, switch and thermal history.
+    void setFilament(std::size_t device,T ratedWatts,bool closed) {
+        if(devices.at(device).role!=ElectricDeviceRole::accessoryLoad ||
+           !(ratedWatts>T(0)) || !std::isfinite(ratedWatts))
+            throw std::invalid_argument("A lamp needs an accessory terminal and positive rated power");
+        auto& bulb=filaments[device];
+        bulb.watts=ratedWatts;
+        bulb.contact.set(closed);
+    }
     void switchOff() {
         batteryMaster = generatorField = false;
         groundPower.set(false);
         field = T(0);
         roleSwitch.fill(engine_components::Switch{false});
+        for(auto& bulb:filaments) bulb.contact.set(false);
     }
     void setBatteryCharge(T fraction) { charge = std::clamp(fraction, T(0), T(1)); }
 
@@ -295,7 +308,7 @@ public:
 
         if (battery) {
             const T current_A = deviceCurrents[*battery];
-            charge = std::clamp(charge - current_A * timeStep_s / (parameters.batteryCapacity_Ah * T(3600)), T(0), T(1));
+            charge = std::clamp(charge - double(current_A) * timeStep_s / (parameters.batteryCapacity_Ah * 3600.), 0., 1.);
         }
         generatorTorque_Nm = T(0);
         if (generator && generatorOnline && generatorSpeed_rad_s > T(1)) {
@@ -305,6 +318,15 @@ public:
         // A pump runs up toward the speed its voltage supports and coasts down when switched off or dead.
         const T spin = -std::expm1(-timeStep_s / parameters.pumpSpinUpTime_s);
         for (std::size_t i = 0; i < n; ++i) {
+            auto& bulb=filaments[i];
+            if(bulb.watts>0) {
+                // Normalized thermal balance: electrical heating VI and
+                // radiative cooling ~T^4. Cold tungsten draws inrush current.
+                const T heat=std::max(T(0),-voltages[i]*deviceCurrents[i])/bulb.watts;
+                const T t2=bulb.temperature*bulb.temperature;
+                bulb.temperature=std::clamp(bulb.temperature+
+                    timeStep_s*(heat-t2*t2)/parameters.lampFilamentTime_s,T(0),T(1.2));
+            }
             if (isPump(devices[i].role)) {
                 const T target = getLoadSwitch(devices[i].role) && energised[i]
                     ? std::clamp(voltages[i] / parameters.nominalVoltage_V, T(0), T(1.25)) : T(0);
@@ -331,6 +353,14 @@ public:
             const auto role = devices[i].role;
             status.devices.push_back({role, voltages[i], deviceCurrents[i], energised[i], isSwitchable(role),
                                       getLoadSwitch(role), motorSpeeds[i]});
+            const auto& bulb=filaments[i];
+            if(bulb.watts>0) {
+                auto& d=status.devices.back();
+                d.switchable=true;
+                d.switchedOn=bulb.contact.closed();
+                // Visible tungsten flux varies roughly as V^3.4 at equilibrium.
+                d.filamentLight=std::pow(bulb.temperature,T(8.35));
+            }
         }
         status.wireCurrents_A = wireCurrents;
         for (const auto& branch : physicalWires) {
@@ -340,7 +370,7 @@ public:
         if (const auto bus = find(ElectricDeviceRole::bus)) {
             status.busVoltage_V = voltages[*bus];
         }
-        status.batteryCharge = charge;
+        status.batteryCharge = T(charge);
         if (const auto battery = find(ElectricDeviceRole::battery)) {
             status.batteryCurrent_A = deviceCurrents[*battery];
         }
@@ -388,11 +418,11 @@ private:
     }
 
     T batteryEmf_V() const {
-        return T(parameters.batteryCells) * (T(1.95) + T(0.17) * charge);
+        return T(parameters.batteryCells) * (T(1.95) + T(0.17) * T(charge));
     }
 
     T batteryResistance_Ohm() const {
-        const T empty = T(1) - charge;
+        const T empty = T(1) - T(charge);
         return parameters.batteryInternalResistance_Ohm * (T(1) + T(4) * empty * empty);
     }
 
@@ -490,7 +520,7 @@ private:
         for (std::size_t i = 0; i < n; ++i) {
             switch (devices[i].role) {
             case ElectricDeviceRole::battery:
-                if (batteryMaster) {
+                if (batteryMaster && (charge>0 || generatorOnline || groundPower.closed())) {
                     addDevice(i, batteryResistance_Ohm(), batteryEmf_V());
                 }
                 break;
@@ -529,9 +559,13 @@ private:
             }
             case ElectricDeviceRole::bus:
                 break;
-            case ElectricDeviceRole::accessoryLoad:
-                addDevice(i, nominal * nominal / T(60));
+            case ElectricDeviceRole::accessoryLoad: {
+                const auto& bulb=filaments[i];
+                if(bulb.watts==0) addDevice(i,nominal*nominal/T(60)); // standard workshop resistor
+                else if(bulb.contact.closed())
+                    addDevice(i,nominal*nominal/bulb.watts*(T(.1)+T(.9)*bulb.temperature));
                 break;
+            }
             }
         }
         auto reference = find(ElectricDeviceRole::bus);
@@ -598,8 +632,13 @@ private:
     std::vector<T> deviceCurrents;
     std::vector<T> motorSpeeds;
     std::vector<T> wireCurrents;
+    struct Filament {
+        T watts{}, temperature{};
+        engine_components::Switch contact{false};
+    };
+    std::vector<Filament> filaments;
     std::array<engine_components::Switch, electricDeviceRoleCount> roleSwitch{};
-    T charge;
+    double charge; // Lamp discharge per combustion step is smaller than a float ULP.
     T starterStallTorque_Nm = T(0);
     T starterNoLoad_rad_s = T(1);
     T generatorSpeed_rad_s = T(0);

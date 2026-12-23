@@ -1,0 +1,302 @@
+// The workshop drawing supplies the complete cold engine. Only the test
+// propeller, vehicle harness and downstream exhaust differ in the truck.
+#include "editor/engine_document.hpp"
+
+void Car::install(const std::filesystem::path& file) {
+    auto doc=engine_document::load<float>(file);
+    if(!doc.electrical || !doc.starter || doc.inertiaStarter || !doc.coolant || !doc.oil)
+        throw std::invalid_argument("T4 requires the liquid-cooled DC starter drawing");
+    for(int i=0;i<2;++i) {
+        auto& connection=doc.passages.at(doc.tailpipes[i]);
+        const auto freeAir=connection.to;
+        const auto collector=std::ranges::find_if(doc.layout.pipes,[&](const auto& route){
+            return route.outlet && route.pipeId==connection.from && !route.path_m.empty();
+        });
+        if(collector==doc.layout.pipes.end()) throw std::invalid_argument("Truck exhaust collector missing");
+        collectors[i]=collector->path_m.back();
+        // One lumped silencer and tube volume per bank. Preserve the
+        // original manifold, valve indices and ambient pressure boundary.
+        auto muffler=doc.volumes.at(connection.from);
+        const float bore=.00212f;
+        const float volume=.005f+bore*(engineX+collectors[i][0]-pipeEnd);
+        muffler.charge.mass_kg*=volume/muffler.volume_m3;
+        muffler.volume_m3=volume;
+        connection.to=doc.volumes.size();
+        connection.area_m2=bore;
+        doc.volumes.push_back(muffler);
+        outlets[i]=doc.passages.size();
+        doc.passages.push_back({connection.to,freeAir,bore,.72f});
+    }
+    auto& devices=doc.layout.electricDevices;
+    const auto bus=std::ranges::find(devices,ElectricDeviceRole::bus,&ElectricDeviceLayout<float>::role);
+    if(bus==devices.end()) throw std::invalid_argument("Truck junction box missing");
+    const auto junction=std::size_t(bus-devices.begin());
+    const auto origin=bus->centre_m;
+    for(auto& bulb:bulbs) {
+        bulb.device=devices.size();
+        const auto& p=bulb.lens;
+        const LayoutPoint<float> socket{p[0]-engineX,p[1],p[2]-engineZ};
+        devices.push_back({ElectricDeviceRole::accessoryLoad,socket,{.026f,.042f,.042f}});
+        const float area=bulb.kind==Lamp::head?2.5e-6f:1.5e-6f;
+        for(auto pin:{DevicePin::a,DevicePin::b})
+            doc.layout.wires.push_back({junction,bulb.device,
+                {origin,{-.51f,.31f,.18f},{socket[0],.31f,-.14f},socket},area,pin,pin});
+    }
+    engine.reset(new CombustionEngine<float>(doc.assemble(doc.design)));
+    engine->setClutchEngaged(false);
+    engine->getDriveshaft()->setPropeller(std::nullopt);
+    engine->setGroundPower(false);
+    fuel=engine->getFuelTank_kg();
+    body.weigh(*engine->getBlockMassProperties(),engineX,engineZ,fuel);
+    battery=engine->getElectricalStatus()->batteryCharge;
+    settle(0);
+    park();
+}
+
+void Car::settle(float height) {
+    body.z=height;
+    body.pitch=body.roll=body.vz=body.pitchRate=body.rollRate=0;
+    for(auto& axle:axles) for(auto& wheel:axle.wheels) {
+        wheel.z=height+Tire::outerRadius_m-.026f;
+        wheel.vz=0;
+        wheel.tire.sink=0;
+        wheel.tire.compression=.026f;
+    }
+}
+
+void Car::switchLamps(bool brakePedal) {
+    for(const auto& bulb:bulbs) {
+        const bool closed=bulb.kind==Lamp::stop ? brakePedal :
+                          bulb.kind==Lamp::reverse ? gearbox.currentGear<0 : lights;
+        engine->setFilament(bulb.device,bulb.watts,closed);
+    }
+}
+
+void Car::park() {
+    driving=ignition=lights=braking=false;
+    parking=true;
+    blocked=false;
+    x=homeX;
+    y=homeY;
+    heading=3.14159265f;
+    drive.locked=false;
+    throttle=speed=sway=yaw=rpm=exhaust=0;
+    for(auto& bulb:bulbs) bulb.current_A=bulb.light=0;
+    gearbox={};
+    for(auto& axle:axles) {
+        axle.steeringAngle_rad=0;
+        for(auto& wheel:axle.wheels) wheel.steer=wheel.omega=0;
+    }
+    engine->setClutchEngaged(false);
+    engine->setStarterEngaged(false);
+    engine->setBatteryMaster(false);
+    engine->setGeneratorField(false);
+    switchLamps(false);
+    engine->getDriveshaft()->setSpeed_rad_s(0);
+    engine->getCrankshaft()->setSpeed_rad_s(0);
+    for(std::size_t m=0;m<engine->getMagnetoCount();++m) engine->setMagnetoEnabled(m,false);
+}
+
+void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air) {
+    if(!engine || !driving || !(dt>0)) return;
+    auto& e=*engine;
+    if(k.start) ignition=true;
+    if(k.stop) ignition=false;
+    if(k.park) parking=!parking;
+    if(k.lamp) lights=!lights;
+    if(k.refuel && nearBay() && !ignition) e.refuel(e.getFuelTankCapacity_kg()-e.getFuelTank_kg());
+    if(k.shift || (k.range && std::abs(speed)<.5f)) {
+        e.setClutchEngaged(false);
+        gearbox.clutchEngagement=0;
+        if(k.range && std::abs(speed)<.5f) drive.locked=!drive.locked;
+        int gear=std::clamp(gearbox.currentGear+k.shift,-1,4);
+        if((gear>=0 || speed<.5f) && (gear<=0 || speed>-.5f)) gearbox.currentGear=gear;
+        if(gearbox.currentGear) e.setTransmissionGearRatio(gearbox.ratio(drive.locked));
+    }
+    braking=k.brake>0 || parking;
+    e.setAtmosphere(air);
+    e.setBatteryMaster(true);
+    e.setGeneratorField(ignition);
+    e.setElectricLoadSwitch(ElectricDeviceRole::instruments,ignition);
+    e.setElectricLoadSwitch(ElectricDeviceRole::fuelPump,ignition);
+    e.setElectricLoadSwitch(ElectricDeviceRole::primingPump,k.start && ignition);
+    e.setElectricLoadSwitch(ElectricDeviceRole::coolantPump,ignition && coolant>95);
+    e.setFuelPumpEnabled(ignition);
+    switchLamps(k.brake>0);
+    e.setRadiatorOpening(std::clamp((coolant-65)/20,.12f,1.f));
+    // Belt fan and forward motion supply airflow without a propeller.
+    e.setRadiatorRamAirSpeed_m_s(std::hypot(std::max(0.f,speed),rpm*.0035f));
+    body.weigh(*e.getBlockMassProperties(),engineX,engineZ,e.getFuelTank_kg());
+    // Map projection is done once per wheel per frame, never at the
+    // combustion solver's time step.
+    std::array<Ground,4> ground;
+    const float c=std::cos(heading),s=std::sin(heading);
+    blocked=false;
+    for(int a=0;a<2;++a) for(int i=0;i<2;++i) {
+        auto& g=ground[2*a+i];
+        float dx=longitudinal(a),dy=lateral(i);
+        g=surface(x+c*dx-s*dy,y+s*dx+c*dy);
+        blocked|=g.blocked;
+    }
+    // Streaming can replace a fallback elevation beneath the entire
+    // vehicle in one frame. Move it with the tile, not through the springs.
+    const float shift=.25f*(ground[0].height+ground[1].height+ground[2].height+ground[3].height)-body.z;
+    if(!blocked && std::abs(shift)>2) {
+        body.z+=shift;
+        for(auto& axle:axles) for(auto& wheel:axle.wheels) wheel.z+=shift;
+    }
+    remainder+=std::min(dt,.065f);
+    constexpr float step_s=.002f;
+    while(remainder>=step_s) {
+        step(step_s,k,ground);
+        remainder-=step_s;
+    }
+    const auto status=*e.getElectricalStatus();
+    volts=status.busVoltage_V;
+    battery=status.batteryCharge;
+    amps=status.batteryCurrent_A;
+    for(auto& bulb:bulbs) {
+        const auto& device=status.devices.at(bulb.device);
+        bulb.current_A=-device.current_A;
+        bulb.light=device.filamentLight;
+    }
+    fuel=e.getFuelTank_kg();
+    coolant=e.getCoolantState()->temperature_K-273.15f;
+    oil=e.getLubricationState()->oilPressure_kPa;
+}
+
+void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground) {
+    auto& e=*engine;
+    time+=dt;
+    constexpr float g=9.81f, diff=DriveConnection::differentialRatio;
+    const float ratio=gearbox.ratio(drive.locked);
+    const float demand=ignition ? std::max(keys.throttle,std::clamp((720-rpm)*.00032f,0.f,.14f)) : 0;
+    throttle+=(demand-throttle)*dt*10;
+    e.setThrottle(throttle);
+    e.setStarterEngaged(keys.start && ignition && rpm<450);
+    for(std::size_t m=0;m<e.getMagnetoCount();++m)
+        e.setMagnetoEnabled(m,ignition && rpm<3600);
+    const float inertia=drive.reflected(axles);
+    auto& shaft=*e.getDriveshaft();
+    shaft.setBareInertia_kgm2(inertia);
+    const float shaftSpeed=shaft.getSpeed_rad_s();
+    // Dry clutch: limit friction torque until the two sides synchronise.
+    // Once locked, use the simulator's momentum-conserving transmission.
+    const float autoClutch=std::clamp((rpm-480)/460,0.f,1.f);
+    float& engagement=gearbox.clutchEngagement;
+    const float target=ratio && !keys.clutch && !parking ? autoClutch : 0;
+    engagement+=std::clamp(target-engagement,-dt*12,dt*2);
+    const float mismatch=e.getCrankshaft()->getSpeed_rad_s()-ratio*shaftSpeed;
+    if(e.isClutchEngaged() && (rpm<520 || target==0)) e.setClutchEngaged(false);
+    if(!e.isClutchEngaged() && target>0 && engagement>.9f && std::abs(mismatch)<2.f) e.setClutchEngaged(true);
+    const float capacity=engagement*255;
+    const float crankInertia=e.getCrankshaft()->getEffectiveMomentOfInertia_kgm2();
+    const float clutch=e.isClutchEngaged()?0:std::clamp(mismatch/(dt*(1/crankInertia+ratio*ratio/inertia)),-capacity,capacity);
+    e.setCrankshaftExternalTorque_Nm(-clutch);
+
+    auto& steering=axles[0].steeringAngle_rad;
+    steering+=std::clamp(keys.steer*.55f-steering,-dt*1.35f,dt*1.35f);
+    const float c=std::cos(heading),s=std::sin(heading);
+    float fx=-2.2f*speed*std::abs(speed),fy=0,fz=-g*body.mass_kg;
+    float pitch=0,roll=0,turn=0,torque=0,mass=body.mass_kg;
+    std::array<float,4> reaction{};
+    for(int a=0;a<2;++a) {
+        auto& axle=axles[a];
+        const float dx=longitudinal(a);
+        std::array<float,2> vertical{};
+        float axleMass=0, axleRoll=axle.inertiaTensor.m[0]+2*ShockAbsorber::momentOfInertia_kgm2;
+        for(int i=0;i<2;++i) {
+            const float dy=lateral(i);
+            auto& w=axle.wheels[i];
+            auto& tire=w.tire;
+            auto& shock=axle.shocks[i];
+            const auto road=ground[2*a+i];
+            const float hubMass=Wheel::mass_kg+Tire::mass_kg+.5f*Axle::mass_kg+ShockAbsorber::mass_kg+tire.mudMass();
+            mass+=hubMass;
+            axleMass+=hubMass;
+            axleRoll+=(hubMass-.5f*Axle::mass_kg)*dy*dy+w.inertiaTensor.m[0]+tire.inertiaTensor.m[0];
+            // Relative wheel travel about the static laden position.
+            const float attach=body.z+body.pitch*dx+body.roll*dy;
+            const float rate=w.vz-body.vz-body.pitchRate*dx-body.rollRate*dy;
+            const float preload=(1+body.cgX/dx)*body.mass_kg*g/(4*shock.springConstant_N_per_m);
+            const float spring=shock.load(preload+w.z-.454f-attach,rate);
+            const float normal=tire.support(w.z-road.height+tire.sink,w.vz);
+            vertical[i]=normal-spring-hubMass*g;
+            fz+=spring;
+            pitch+=spring*(dx-body.cgX);
+            roll+=spring*dy;
+            w.steer=a?0:std::atan2(wheelbase*std::tan(steering),wheelbase-dy*std::tan(steering));
+            const float cs=std::cos(w.steer),sn=std::sin(w.steer);
+            const float u=speed-yaw*dy,v=sway+yaw*dx;
+            auto force=tire.contact(soil,road,x+c*dx-s*dy,y+s*dx+c*dy,time,dt,
+                                    u*cs+v*sn,v*cs-u*sn,w.omega,c*cs-s*sn,s*cs+c*sn);
+            const float forward=cs*force.x-sn*force.y,left=sn*force.x+cs*force.y;
+            fx+=forward; fy+=left; turn+=(dx-body.cgX)*left-dy*forward;
+            torque+=force.z;
+            reaction[2*a+i]=force.z;
+        }
+        // A live axle heaves and rolls as one beam, coupling the hubs.
+        const float heave=(vertical[0]+vertical[1])/axleMass;
+        const float angular=(vertical[0]-vertical[1])*lateral(0)/axleRoll;
+        for(int i=0;i<2;++i) {
+            auto& w=axle.wheels[i];
+            w.vz+=dt*(heave+lateral(i)*angular);
+            w.z+=dt*w.vz;
+        }
+    }
+    const float brake=std::max(parking?1.f:0.f,keys.brake)*6800/diff;
+    float shaftTorque=clutch*ratio+torque/diff;
+    shaftTorque-=std::clamp(shaftTorque+shaftSpeed*inertia/dt,-brake,brake);
+    e.setDriveshaftExternalTorque_Nm(shaftTorque);
+    // Keep block, ignition, liquid and electric solvers in the same time
+    // domain. No engine steps are taken by parked vehicles.
+    constexpr int steps=16;
+    for(int i=0;i<steps;++i) e.evolveState(dt/steps);
+    rpm=e.getCranckshaftRPM();
+    mount=*e.getEngineBlockPose();
+    const auto load=e.mountReaction();
+    fx+=load.force[0];
+    fy+=load.force[1];
+    fz+=load.force[2];
+    pitch+=(engineX-body.cgX)*load.force[2]-load.torque[1];
+    roll+=load.torque[0];
+    turn+=load.torque[2]+(engineX-body.cgX)*load.force[1];
+    const float flow=e.getPipeConnectionFlowRate(outlets[0])+e.getPipeConnectionFlowRate(outlets[1]);
+    exhaust+=dt*12*(std::max(0.f,flow)-exhaust);
+    // The transfer case fixes the mean speed. Open differentials allow
+    // opposite deviations on each axle, not a second copy of shaft inertia.
+    for(int a=0;a<2;++a) {
+        auto& pair=axles[a].wheels;
+        float delta=.5f*(pair[0].omega-pair[1].omega);
+        delta+=dt*(reaction[a*2]-reaction[a*2+1])/(pair[0].inertia()+pair[1].inertia());
+        delta*=std::max(0.f,1-dt*(drive.locked?500.f:2.f+brake*.15f));
+        for(int i=0;i<2;++i) {
+            auto& w=pair[i];
+            w.omega=shaft.getSpeed_rad_s()/diff+(i?-delta:delta);
+            w.spin=std::remainder(w.spin+w.omega*dt,6.2831853f);
+        }
+    }
+    // Climb and camber forces use the loaded wheel plane.
+    const auto height=[&](int i){return ground[i].height-axles[i/2].wheels[i%2].tire.sink;};
+    fx-=mass*g*std::clamp((height(0)+height(1)-height(2)-height(3))/(2*wheelbase),-.8f,.8f);
+    fy-=mass*g*std::clamp((height(0)+height(2)-height(1)-height(3))/(2*Axle::trackWidth_m),-.8f,.8f);
+    body.vz+=dt*fz/body.mass_kg;
+    body.z+=dt*body.vz;
+    body.pitchRate+=dt*(pitch+.84f*fx)/body.inertiaTensor.m[4];
+    body.rollRate+=dt*(roll+.84f*fy)/body.inertiaTensor.m[0];
+    body.pitch+=dt*body.pitchRate;
+    body.roll+=dt*body.rollRate;
+    yaw+=dt*turn/(body.inertiaTensor.m[8]+(mass-body.mass_kg)*3.54f);
+    speed+=dt*(fx/mass+yaw*sway);
+    sway+=dt*(fy/mass-yaw*speed);
+    if(braking && std::hypot(speed,sway)<.06f && std::abs(yaw)<.04f) speed=sway=yaw=0;
+    if(blocked) {
+        // Allow backing away from an obstruction, including a shoreline.
+        if(ground[0].blocked || ground[1].blocked) speed=std::min(speed,0.f);
+        if(ground[2].blocked || ground[3].blocked) speed=std::max(speed,0.f);
+        sway=yaw=0;
+    }
+    heading=std::remainder(heading+dt*yaw,6.2831853f);
+    x+=dt*(c*speed-s*sway);
+    y+=dt*(s*speed+c*sway);
+}

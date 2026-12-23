@@ -338,6 +338,21 @@ void main() {
             pixel=vec4(waterNormal(worldPosition,depth).xy,packed,-tag);
             return;
         }
+        // Same workshop-metre hollows and precipitation as the wheel solver.
+        // No texture allocation or state on the streaming tiles. Transport
+        // draws afterwards, leaving concrete and asphalt free of soil.
+        if(range<180.*lighting.skyColor.w && distanceToBank<0.) {
+            float hollows=sin(dot(local,vec2(.23,.18)))*cos(dot(local,vec2(-.07,.29)));
+            float moisture=.39+.47*hollows+.10*sin(dot(local,vec2(.77,-.38)))+.28*lighting.ambient.w;
+            float nearFade=1.-smoothstep(80.,180.,range/lighting.skyColor.w);
+            float grain=ridgeNoise(local,2.)*(1.-smoothstep(.15,.55,footprint));
+            vec3 soil=mix(vec3(.35,.235,.145),vec3(.155,.096,.065),clamp(moisture,0.,1.))+.065*grain;
+            float pond=smoothstep(.763,.795,moisture+.024*grain);
+            vec3 reflection=mix(vec3(.20,.15,.11),vec3(.51,.58,.60),
+                pow(1.-abs(dot(n,normalize(camera.eye.xyz-worldPosition))),3.));
+            if(pond>0.) reflection+=.19*rainRings(local);
+            base=mix(base,mix(soil,reflection,pond),nearFade*smoothstep(.33,.69,moisture));
+        }
         // Paint both LODs before transport so snow never hides pavement.
         // Steep faces shed snow, revealing cool rock between snowfields.
         float above=worldPosition.z/lighting.skyColor.w-lighting.terrainRange.z;

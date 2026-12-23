@@ -3,11 +3,17 @@
 #ifndef LIGHTING_SET
 #define LIGHTING_SET 0
 #endif
+struct Beam {
+    mat4 viewProjection;
+    vec4 position; // w: reach
+    vec4 color;    // w: headlight reflector
+    vec4 tile;     // shadow atlas pixels
+};
 layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
     mat4 lampViewProjection;
     vec4 lampPosition;      // w: range
     vec4 lampColor;         // w: a shadow map texel
-    vec4 lampAxis;          // xyz: down the cable, the shade's axis
+    vec4 lampAxis;          // xyz: down the cable, w: workshop atlas fraction
     vec4 skyDirection;      // w: horizontal load radius in scene units (zero for globe)
     vec4 skyColor;          // w: scene units per metre
     vec4 ambient;           // w: liquid rain intensity
@@ -25,6 +31,8 @@ layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
     vec4 wakeBounds;        // moving solver patch, min.xy and max.xy in metres
     vec4 rooms;             // local hour, darkness, evening flag, local day
     vec4 terrainRange;      // xy: coarse terrain fade start and end, z: local snowline in metres
+    vec4 truck;             // xyz: centre, w: active emitters
+    Beam beams[8];
 } lighting;
 
 #ifdef MAPPED_WATER
@@ -106,10 +114,48 @@ float lampVisibility(vec3 p, vec3 n) {
     }
     float depth = 0.5 + 0.5 * ndc.z;
     float t = lighting.lampColor.w;
+    uv=clamp(uv*lighting.lampAxis.w,vec2(t),vec2(lighting.lampAxis.w-t));
     return 0.25 * (texture(lampShadow, vec3(uv + vec2(-0.5, -0.5) * t, depth))
                  + texture(lampShadow, vec3(uv + vec2(0.5, -0.5) * t, depth))
                  + texture(lampShadow, vec3(uv + vec2(-0.5, 0.5) * t, depth))
                  + texture(lampShadow, vec3(uv + vec2(0.5, 0.5) * t, depth)));
+}
+
+vec3 truckLight(vec3 p, vec3 n) {
+    vec3 sum=vec3(0.);
+    if(lighting.truck.w==0.) return sum;
+    vec3 delta=p-lighting.truck.xyz;
+    float reach=53.*lighting.skyColor.w;
+    if(dot(delta,delta)>reach*reach) return sum;
+    for(int i=0;i<int(lighting.truck.w);++i) {
+        Beam b=lighting.beams[i];
+        vec3 toBulb=b.position.xyz-p;
+        float facing=dot(n,toBulb);
+        float d2=dot(toBulb,toBulb);
+        float r2=d2/(b.position.w*b.position.w);
+        if(facing<=0. || r2>=1.) continue;
+        float d=sqrt(d2);
+        // Normal bias scales with the footprint of a shadow texel.
+        vec4 clip=b.viewProjection*vec4(p+n*(.003*lighting.skyColor.w+1.3*d/b.tile.z),1.);
+        if(clip.w<=0. || abs(clip.z)>clip.w) continue;
+        vec3 q=clip.xyz/clip.w;
+        // Low beams have a broad horizontal fan and a softer upper cutoff.
+        // The red and reversing lenses use wider circular reflectors.
+        vec2 fan=q.xy;
+        if(b.color.w>.5) fan.y*=q.y>0.?3.6:1.55;
+        float cone=1.-smoothstep(.10,.94,dot(fan,fan));
+        if(cone<=0.) continue;
+        vec2 uv=b.tile.xy+clamp((.5+vec2(.5,-.5)*q.xy)*b.tile.z,vec2(1.),vec2(b.tile.z-1.));
+        float depth=.5+.5*q.z;
+        float t=lighting.lampColor.w;
+        float visible=.25*(texture(lampShadow,vec3((uv+vec2(-.5,-.5))*t,depth))
+                          +texture(lampShadow,vec3((uv+vec2( .5,-.5))*t,depth))
+                          +texture(lampShadow,vec3((uv+vec2(-.5, .5))*t,depth))
+                          +texture(lampShadow,vec3((uv+vec2( .5, .5))*t,depth)));
+        float attenuation=(1.-smoothstep(.40,1.,r2))/(1.+10.*r2);
+        sum+=b.color.rgb*(facing/d)*cone*attenuation*visible;
+    }
+    return sum;
 }
 
 // The lamp's and the flames' light at p, banded like the sun's.
@@ -119,7 +165,7 @@ vec3 localLight(vec3 p, vec3 n, bool shadowed) {
     vec3 l = toLamp / max(d, 1e-4);
     float cone = smoothstep(0.34, 0.57, dot(-l, lighting.lampAxis.xyz));   // the shade's 70 degrees, softened
     float r = d / lighting.lampPosition.w;
-    vec3 result = vec3(0.0);
+    vec3 result = truckLight(p,n);
     if (cone > 0.0 && dot(n, l) > 0.0) {
         float visible = shadowed ? lampVisibility(p, n) : 1.0;
         result += lighting.lampColor.rgb * toonStep(dot(n, l) / (1.0 + r * r)) * cone * visible;

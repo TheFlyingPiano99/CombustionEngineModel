@@ -102,7 +102,7 @@ public:
         const auto simulated = propeller ? propeller->getRadiatorAirSpeed_m_s() : std::optional<T>{};
         airSpeed_m_s = std::max(p.minimumAirSpeed_m_s,
                                 simulated ? std::abs(*simulated) / p.coreSpeedRatio
-                                : propeller ? p.slipstreamFactor * std::abs(propeller->getMeanInflow_m_s()) : T(0));
+                                : propeller ? p.slipstreamFactor * std::abs(propeller->getMeanInflow_m_s()) : ramAirSpeed_m_s);
         const T airCapacity = p.airDensity_kg_m3 * p.radiatorFaceArea_m2 * airSpeed_m_s * p.airSpecificHeat_J_kgK;
         const T coolantCapacity = radiatorFlow_m3_s * p.coolantDensity_kg_m3 * p.coolantSpecificHeat_J_kgK;
         T radiator_W = T(0);
@@ -157,6 +157,7 @@ public:
     T density_kg_m3() const { return p.coolantDensity_kg_m3; }
     T viscosity_Pas() const { return T(0.002) * std::exp(T(-0.02) * std::clamp(T(temperature_K) - T(293), T(-40), T(85))); }
     T getRadiatorOpening() const { return radiatorOpening; }
+    void setRamAirSpeed_m_s(T speed) { ramAirSpeed_m_s=std::max(T(0),speed); }
     void setRadiatorOpening(T opening) {
         if (!(opening >= T(0) && opening <= T(1))) {
             throw std::invalid_argument("Radiator opening must be between 0 and 1");
@@ -270,6 +271,7 @@ private:
     T radiatorFlow_m3_s = T(0);
     T auxiliaryFlow_m3_s = T(0);
     T airSpeed_m_s = T(0);
+    T ramAirSpeed_m_s = T(0);
     T meanCylinderHeat_W = T(0);
     T meanOilHeat_W = T(0);
     T meanRadiatorHeat_W = T(0);

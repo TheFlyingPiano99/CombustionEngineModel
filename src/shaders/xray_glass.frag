@@ -36,6 +36,7 @@ void main() {
         vec4 hit=traceWater(sceneColor,sceneDepth,z/lighting.skyColor.w,vec3(dir.x,-dir.y,dir.w),
                             camera.eye.w/lighting.skyColor.w);
         vec3 paint=waterLight(incident,n,foam,hit,depthTint(depth));
+        paint+=.16*truckLight(worldPosition,n);
         float dz=opaqueDepth-gl_FragCoord.z;
         float path=length(worldPosition-camera.eye.xyz)*dz/max(.000001,camera.eye.w/z-dz);
         // Suspended silt: a little transmission just at the surface, then

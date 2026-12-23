@@ -3,6 +3,7 @@
 #include "render/engine_scene.hpp"
 #include "render/pipe_joints.hpp"
 #include "world/chart.hpp"
+#include <chrono>
 #include <iostream>
 #include <future>
 
@@ -353,10 +354,87 @@ int main(int argc, char** argv) try {
             b.path_m.front()[1]>.01f && b.path_m.front()[1]<.02f,"Elbow must replace both square ends");
     auto scene = std::make_unique<EngineScene>();
     scene->boat.install(std::filesystem::path(argv[1]) / "canal-launch.xml");
+    scene->truck.install(std::filesystem::path(argv[1])/"danube-t4.xml");
+    {
+        Car t;
+        t.install(std::filesystem::path(argv[1])/"danube-t4.xml");
+        t.driving=true;
+        auto pavement=[](float,float){return Car::Ground{0,0,true};};
+        const auto initial=t.fuel;
+        const auto started=std::chrono::steady_clock::now();
+        for(int i=0;i<200;++i) {
+            Car::Controls keys;
+            keys.start=i<55;
+            keys.shift=i==60;
+            keys.park=i==60;
+            keys.throttle=i>=60?.65f:0;
+            keys.lamp=i==8;
+            t.advance(.02f,keys,pavement);
+            if(i==0) require(t.amps>100 && t.volts<12,"DC starter must draw battery current");
+        }
+        require(t.fuel<initial && t.speed>1 && t.rpm>400 && t.bulbs[0].light>.5f,
+                "The installed V8 must start from its battery, burn fuel and drive the loaded wheels");
+        const auto elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-started);
+        std::cout<<"T4: "<<t.time<<" simulated seconds in "<<elapsed.count()<<" s (physics only), "
+                 <<t.speed<<" m/s, "<<t.rpm<<" rpm\n";
+        require(t.engine->getCoolantState()->radiatorAirSpeed_m_s>4.f,"Fan and road motion should cool the radiator");
+        const auto bare=t.drive.reflected(t.axles);
+        require(t.engine->isClutchEngaged() && std::abs(t.engine->getDriveshaft()->getMomentOfInertia_kgm2()-bare)<.001f
+                && !t.engine->getDriveshaft()->getPropeller() && t.exhaust>0 && t.oil>0,
+                "The road transmission must reflect running gear, not test propeller inertia");
+        Car::Controls brake;
+        brake.brake=1;
+        for(int i=0;i<100;++i) t.advance(.02f,brake,pavement);
+        require(std::abs(t.speed)<.25f,"Drum brakes should stop the truck");
+        auto bog=[](float,float){return Car::Ground{0,1,false};};
+        for(int i=0;i<65;++i) t.advance(.02f,brake,bog);
+        const auto& tire=t.axles[0].wheels[0].tire;
+        require(tire.sink>.06f && tire.mudDepth_m>0 && t.drive.reflected(t.axles)>bare &&
+                t.body.z<-.04f,"Soft soil must deform, stick, increase inertia and lower the body");
+        Tire casing;
+        casing.support(.46f,0);
+        float area=casing.area();
+        casing.support(.41f,0);
+        require(casing.area()>area && casing.normal>15000,"Tire footprint should grow under load");
+        t.park();
+        float fuel=t.fuel;
+        t.advance(.05f,{},pavement);
+        require(t.fuel==fuel && !t.driving && t.rpm==0,"Parked trucks should sleep");
+        t.driving=true;
+        t.settle(0);
+        const float initialAngle=t.heading;
+        for(int i=0;i<140;++i) {
+            Car::Controls keys;
+            keys.start=i<55;
+            if(i==60) {keys.shift=-1; keys.range=true; keys.park=true;}
+            if(i>=60) {keys.throttle=.6f; keys.steer=.55f;}
+            t.advance(.02f,keys,[](float x,float y) {
+                return Car::Ground{.06f*std::sin(x*1.6f+y),0,true};
+            });
+        }
+        require(t.speed<-.5f && t.drive.locked && std::abs(std::remainder(t.heading-initialAngle,6.2831853f))>.01f &&
+                std::abs(t.body.roll)<.25f && t.axles[0].wheels[0].steer>t.axles[0].wheels[1].steer,
+                "Low reverse should steer over an uneven road with more lock on the inside wheel");
+        Mud patch;
+        Tire rubber;
+        rubber.support(.455f,0);
+        auto dry=rubber.contact(patch,{0,0,true},0,0,0,.002f,9,1,0,1,0);
+        auto wet=rubber.contact(patch,{0,1,true},0,0,0,.002f,9,1,0,1,0);
+        require(dry.x<wet.x && wet.x<0 && dry.y<0 && std::hypot(dry.x,dry.y)<.9f*rubber.normal,
+                "Wet pavement should reduce braking grip and cornering should share the traction budget");
+        require(patch.compress(0,0,0,.1f,1,0,2)==0,"An airborne spinning wheel cannot dig");
+        const float rut=patch.compress(0,0,0,.1f,1,150000,0);
+        const float deeper=patch.compress(0,0,.1f,.1f,1,150000,3);
+        require(deeper>rut && patch.rut(0,1) && patch.rut(0,1)->depth<0,
+                "Churned ruts must deepen and displace material to the sides");
+        patch.compress(Mud::side*Mud::spacing,0,.2f,.1f,1,150000,0);
+        require(!patch.rut(0,0),"Old tracks should not repeat after a grid wrap");
+    }
     {
         const auto dir=std::filesystem::path(argv[1]);
         const auto launch=dir/"canal-launch.xml";
         const auto homeBoat=scene->boat.layout;
+        const auto* homeTruck=scene->truck.engine.get();
         scene->fishing.caught=42;
         scene->placeEngineer({-3,2},1.5f);
         const auto makeStand=[&](std::size_t site) {
@@ -373,6 +451,8 @@ int main(int argc, char** argv) try {
         for (std::size_t i=1;i<world::workshopLocations.size();++i) {
             auto next=makeStand(i);
             scene->teleportWorkshop(i,launch);
+            require(scene->truck.engine && scene->truck.engine.get()!=homeTruck && scene->truck.nearBay(),
+                    "Each workshop must have a different parked truck");
             std::swap(*active,*next);
             require(active->engineIndex==i && active->engine.getEngineLayout()!=homeLayout &&
                     !active->radio.powered && active->radio.tuning!=next->radio.tuning,
@@ -384,6 +464,7 @@ int main(int argc, char** argv) try {
             scene->placeEngineer({float(i),0},0);
             scene->boat.time=float(i);
             scene->teleportWorkshop(0,launch);
+            require(scene->truck.engine.get()==homeTruck,"Return to the same truck and battery");
             std::swap(*active,*next);
             require(active->engine.getEngineLayout()==homeLayout && std::abs(active->engine.getThrottle()-.37f)<1e-5 &&
                     active->radio.powered && scene->boat.layout==homeBoat && scene->fishing.caught==42 &&
@@ -436,8 +517,92 @@ int main(int argc, char** argv) try {
                     return scene->pickBoat(eye, Vector3Normalize(Vector3Subtract(point, eye))).has_value();
                 };
                 require(pick({0,0,.30f}), "Clicking the visible hull should board the launch");
+                const auto cab=Vector3Add(scene->truckPosition(),{0,0,1.3f*u});
+                require(scene->pickTruck(eye,Vector3Normalize(Vector3Subtract(cab,eye))).has_value(),
+                        "A click on the parked truck should hit its cab");
                 require(pick({0,.6f,1.8f}), "Clicking the striped canopy should board the launch");
                 require(!pick({0,-1.45f,1.6f}), "Empty space above the stern must not board the launch");
+                scene->truck.driving=true;
+                scene->advanceTruck(.016f,{});
+                scene->build(state);
+                require(!scene->pickTruck(eye,Vector3Normalize(Vector3Subtract(cab,eye))) &&
+                        scene->truckSurface(Car::homeX,Car::homeY).paved,
+                        "A driving truck cannot be boarded again and should start on concrete");
+                auto& truck=scene->truck;
+                require(scene->getLighting().beams.empty(),"The parking brake is not a stop-light switch");
+                const auto initialCharge=truck.battery;
+                Car::Controls night;
+                night.lamp=true;
+                scene->advanceTruck(.02f,night);
+                for(int i=0;i<12;++i) scene->advanceTruck(.02f,{});
+                scene->build(state);
+                const auto& beams=scene->getLighting().beams;
+                require(beams.size()==4 && truck.battery<initialCharge && truck.amps>7 &&
+                        truck.bulbs[0].current_A>3 && truck.bulbs[2].current_A>.3f &&
+                        truck.bulbs[4].current_A==0 && truck.bulbs[6].current_A==0,
+                        "Head and tail pairs should drain the battery with ignition off");
+                const float runningLight=truck.bulbs[0].light;
+                const float runningAmps=truck.amps;
+                Car::Controls backing;
+                backing.brake=1;
+                backing.shift=-1;
+                scene->advanceTruck(.02f,backing);
+                backing.shift=0;
+                for(int i=0;i<10;++i) scene->advanceTruck(.02f,backing);
+                scene->build(state);
+                require(beams.size()==8 && truck.amps>runningAmps+5 && truck.bulbs[0].light<runningLight,
+                        "Stop and reverse pairs should load the bus and dim the other lamps");
+                const auto circuit=*truck.engine->getElectricalStatus();
+                float current=0;
+                for(size_t i=0;i<truck.bulbs.size();++i) {
+                    const auto& bulb=truck.bulbs[i];
+                    const auto& load=circuit.devices.at(bulb.device);
+                    current+=bulb.current_A;
+                    require(load.current_A<0 && load.voltage_V<truck.volts && load.switchedOn &&
+                            bulb.light>.5f && beams[i].headlight==(i<2) &&
+                            (i<2 ? beams[i].axis.x<-.8f : beams[i].axis.x>.8f),
+                            "Each lit lens needs loaded copper, an individual filament and outward beam");
+                    const auto& beam=beams[i];
+                    const auto tile=beam.shadowTile;
+                    const auto matrix=beam.shadowMatrix();
+                    auto depth=[&](float fraction) {
+                        auto point=Vector3Add(beam.position,Vector3Scale(beam.axis,beam.reach*fraction));
+                        // raymath's homogeneous vec4-by-matrix operation.
+                        auto clip=QuaternionTransform({point.x,point.y,point.z,1},matrix);
+                        require(clip.w>0 && std::abs(clip.x)+std::abs(clip.y)<.001f*clip.w,
+                                "The reflector axis must pass through the centre of its shadow camera");
+                        return .5f+.5f*clip.z/clip.w;
+                    };
+                    const float blocker=depth(.2f),receiver=depth(.8f);
+                    require(blocker>0 && blocker<receiver && receiver<1 &&
+                            tile.x>=1536 && tile.x+tile.z<=2048 && tile.y>=0 && tile.y+tile.z<=2048,
+                            "Closer occluders must shadow farther receivers inside a valid atlas tile");
+                    for(size_t j=0;j<i;++j) {
+                        const auto other=beams[j].shadowTile;
+                        require(tile.x>=other.x+other.z || other.x>=tile.x+tile.z ||
+                                tile.y>=other.y+other.z || other.y>=tile.y+tile.z,
+                                "Each shadow map must have its own atlas region");
+                        require(bulb.device!=truck.bulbs[j].device &&
+                                Vector3Distance(beams[i].position,beams[j].position)>.1f*u,
+                                "Lights must not share a terminal pair or a shadow origin");
+                    }
+                }
+                require(std::abs(current-truck.amps)<.05f,"Lamp current must balance the battery with engine off");
+                Car::Controls crank;
+                crank.start=true;
+                crank.shift=1;
+                scene->advanceTruck(.04f,crank);
+                require(truck.bulbs[0].light<runningLight*.9f && truck.bulbs[4].current_A==0 &&
+                        truck.bulbs[6].current_A==0,"Cranking should dim headlights; neutral and pedal release open rear circuits");
+                truck.engine->setBatteryCharge(0);
+                Car::Controls cut;
+                cut.stop=true;
+                for(int i=0;i<14;++i) scene->advanceTruck(.02f,cut);
+                scene->build(state);
+                require(beams.empty() && truck.bulbs[0].current_A==0,"No headlights on a depleted battery without generation");
+                truck.engine->setBatteryCharge(initialCharge);
+                scene->truck.park();
+                scene->build(state);
                 scene->selectScenery(eye,{});
                 require(scene->instances()[EngineScene::detailedHouse].empty() &&
                         scene->getGlassVertexStart()==scene->getSortedGlassStart() &&
@@ -676,11 +841,23 @@ int main(int argc, char** argv) try {
                 const auto& batches=scene->instances();
                 require(scene->terrainVertices().size()==grid && batches[EngineScene::detailedHouse].size()==1 &&
                         batches[EngineScene::solidTree].size()==4,"A 4x4 woodland patch should have four detailed trees");
-                scene->selectScenery(Vector3Add(flight,{0,0,500*u}),{});
+                const auto house=batches[EngineScene::detailedHouse].front().positionAngle;
+                auto viewHouse=[&](float distance) {
+                    scene->selectScenery({house.x+distance*u,house.y,house.z},{});
+                };
+                viewHouse(670);
+                require(batches[EngineScene::detailedHouse].size()==1,"Keep detailed houses to 675 m");
+                viewHouse(680);
                 require(batches[EngineScene::roofHouse].size()==1 && batches[EngineScene::treeCard].size()==4 &&
                         batches[EngineScene::solidTree].empty(),"Distant trees must be billboards only");
-                scene->selectScenery(Vector3Add(flight,{0,0,1500*u}),{});
+                viewHouse(2470);
+                require(batches[EngineScene::roofHouse].size()==1,"Keep shaped roofs to 2475 m");
+                viewHouse(2480);
                 require(batches[EngineScene::blockHouse].size()==1,"Far buildings should be simple blocks");
+                viewHouse(7195);
+                require(batches[EngineScene::blockHouse].size()==1,"Keep blocks to 7200 m by default");
+                viewHouse(7205);
+                require(batches[EngineScene::blockHouse].empty(),"Cull buildings beyond the new default");
                 const auto empty=[](const auto& batch){return batch.empty();};
                 scene->selectScenery(flight,{0,0,0});
                 require(std::ranges::all_of(batches,empty),"Zero range hides all scenery");
@@ -737,10 +914,14 @@ int main(int argc, char** argv) try {
                 const Vector3 crown{foot.x,foot.y,foot.z+360*u};
                 scene->selectScenery(crown,{});
                 require(batches[EngineScene::detailedTower].size()==1,"Close to a tower top still needs full detail");
-                scene->selectScenery(Vector3Add(crown,{500*u,0,0}),{});
+                scene->selectScenery(Vector3Add(crown,{670*u,0,0}),{});
+                require(batches[EngineScene::detailedTower].size()==1,"Tower detail should match houses");
+                scene->selectScenery(Vector3Add(crown,{2470*u,0,0}),{});
                 require(batches[EngineScene::steppedTower].size()==1,"Mid-range skyscraper LOD");
-                scene->selectScenery(Vector3Add(crown,{1500*u,0,0}),{});
+                scene->selectScenery(Vector3Add(crown,{7195*u,0,0}),{});
                 require(batches[EngineScene::distantTower].size()==1,"Distant skyscraper LOD");
+                scene->selectScenery(Vector3Add(crown,{7205*u,0,0}),{});
+                require(batches[EngineScene::distantTower].empty(),"Cull towers beyond 7200 m by default");
                 scene->setMapWindow(maps,{});
                 scene->build(state);
                 scene->selectScenery(flight,{});
@@ -748,9 +929,17 @@ int main(int argc, char** argv) try {
                         "Unloading height detail must remove the tower and restore only the fallback footprint");
                 auto crossing=std::make_shared<world::MapTile>();
                 crossing->key=tile->key;
-                float cx=float(uv[0]*side),cy=float(uv[1]*side);
-                crossing->crossings.push_back({{{cx-40,cy},{cx,cy}},4,true,true});
-                crossing->crossings.push_back({{{cx+40,cy},{cx,cy}},4,true,true});
+                constexpr float cx=256,cy=256;
+                const auto center=scene->terrainFrame().toLocal(world::tileCenter(tile->key));
+                for(int y=0;y<side;++y) for(int x=216;x<296;++x)
+                    crossing->cover[y*side+x]=world::MapTile::water;
+                int budget=1'000'000;
+                world::mvt::Routes track(tile->key);
+                track.add(*crossing,{{40,cy},{cx,cy}},4,true,true,budget);
+                track.add(*crossing,{{472,cy},{cx,cy}},4,true,true,budget);
+                track.finish(*crossing);
+                track.crossings(*crossing,budget);
+                require(crossing->crossings.size()==2,"The two rail ways should meet midstream");
                 maps[world::MapTile::slot(tile->key)]=crossing;
                 scene->setObserver(flight);
                 scene->setMapWindow(maps);
@@ -766,7 +955,44 @@ int main(int argc, char** argv) try {
                 }
                 require(slope,"Bridge approaches must descend to land");
                 for(auto& pier:batches[EngineScene::bridgePier])
-                    require(std::abs(pier.positionAngle.x-flight.x)>74*u,"Keep the central fairway clear");
+                    require(std::abs(pier.positionAngle.x-center.east_m*u)>74*u,"Keep the central fairway clear");
+                // A disconnected road and a taxiway beyond each bank must
+                // not turn a short mapped road into miles of elevated highway.
+                auto roadCrossing=[&](int spanPixels,int riverExtent,bool tagged) {
+                    auto map=std::make_shared<world::MapTile>();
+                    map->key=tile->key;
+                    int left=256-spanPixels/2,right=left+spanPixels;
+                    for(int y=256-riverExtent;y<256+riverExtent;++y)
+                        for(int x=left;x<right;++x)
+                            map->cover[y*side+x]=world::MapTile::water;
+                    world::mvt::Routes road(map->key);
+                    float a=left-2,b=right+2;
+                    road.add(*map,{{a,cy},{b,cy}},6,false,tagged,budget);
+                    road.add(*map,{{0,cy},{a-1,cy}},6,false,false,budget);
+                    road.add(*map,{{b,cy},{512,cy}},6,false,false,budget,world::mvt::Routes::taxi);
+                    road.finish(*map);
+                    road.crossings(*map,budget);
+                    maps[world::MapTile::slot(map->key)]=map;
+                    scene->setMapWindow(maps);
+                    scene->build(state);
+                    scene->selectScenery(flight,{});
+                };
+                roadCrossing(80,40,false);
+                require(!batches[EngineScene::bridgeDeck].empty(),"Infer an untagged crossing of a broad river");
+                for(auto& beam:batches[EngineScene::bridgeDeck])
+                    require(beam.sizeTint.w==0 && std::abs(beam.positionAngle.x-center.east_m*u)<41*track.metersPerPixel*u,
+                            "No elevated approaches over gaps or airport pavement");
+                roadCrossing(80,1,false);
+                require(batches[EngineScene::bridgeDeck].empty(),"Do not bridge a road following a narrow bank");
+                roadCrossing(1,40,false);
+                require(batches[EngineScene::bridgeDeck].empty(),"Do not promote a drain to an inferred river bridge");
+                roadCrossing(1,40,true);
+                require(!batches[EngineScene::bridgeDeck].empty(),"Keep a tagged stream bridge");
+                for(auto& beam:batches[EngineScene::bridgeSteel])
+                    require(beam.positionAngle.z<scene->terrainHeightAt({beam.positionAngle.x,beam.positionAngle.y,0})+2*u,
+                            "Stream bridges need a low slab, not river-height trusses");
+                roadCrossing(512,40,true);
+                require(batches[EngineScene::bridgeDeck].empty(),"An open-ended route in water has no banks");
                 scene->setMapWindow({});
                 scene->build(state);
                 scene->selectScenery(flight,{});

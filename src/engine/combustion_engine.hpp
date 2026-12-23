@@ -169,6 +169,11 @@ public:
         return engineBlock ? std::optional{engineBlock->getPose()} : std::nullopt;
     }
 
+    typename EngineBlock<T>::Load mountReaction() const {
+        const auto lock = lockState();
+        return engineBlock ? engineBlock->mountReaction() : typename EngineBlock<T>::Load{};
+    }
+
     EngineSceneState<T> getEngineSceneState(const std::array<std::size_t, 2>& exhaustPipes,
                                            const std::array<std::size_t, 2>& outlets,
                                            bool includeGasLinks = false) const {
@@ -1070,6 +1075,11 @@ public:
         requireElectrics().setGeneratorField(on);
     }
 
+    void setFilament(std::size_t device,T ratedWatts,bool closed) {
+        const auto lock = lockState();
+        requireElectrics().setFilament(device,ratedWatts,closed);
+    }
+
     void setBatteryCharge(T fraction) {
         const auto lock = lockState();
         requireElectrics().setBatteryCharge(fraction);
@@ -1234,6 +1244,11 @@ public:
         if (driveshaft && driveshaft->getPropeller())
             driveshaft->getPropeller()->setAir(air.density(), air.soundSpeed());
         outsideAir = air;
+    }
+
+    void setRadiatorRamAirSpeed_m_s(T speed) {
+        const auto lock = lockState();
+        if (coolant) coolant->setRamAirSpeed_m_s(speed);
     }
 
     void setRadiatorOpening(T opening) {
