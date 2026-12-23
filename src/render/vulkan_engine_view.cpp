@@ -261,6 +261,7 @@ struct VulkanEngineView::Impl {
     vk::UniquePipeline shadowPipeline, characterShadowPipeline;
     std::unique_ptr<Swapchain> frame;
     EngineScene scene;
+    std::filesystem::path stockLaunch;
     int framebufferWidth{}, framebufferHeight{};
     bool dragging = false;
     bool clickCandidate = false;
@@ -912,7 +913,7 @@ struct VulkanEngineView::Impl {
                 chart.controls(uiInput,mouse,delta,chartPosition());
             }
             if (scene.boat.aboard) {
-                scene.boat.advance(seconds,{});
+                scene.advanceLaunch(seconds,{});
                 scene.fishing.advance(seconds,scene.boat.groundSpeed(),false,false,false);
             }
             applyCursor();
@@ -928,7 +929,7 @@ struct VulkanEngineView::Impl {
         }
         if (scene.boat.aboard) {
             if (cameraMotion.moving()) {
-                scene.boat.advance(seconds, {});
+                scene.advanceLaunch(seconds, {});
                 return {};
             }
             const bool near = scene.boat.nearDock();
@@ -945,7 +946,7 @@ struct VulkanEngineView::Impl {
                 boatZoom = std::clamp(boatZoom*std::exp(-.1f*uiInput.wheel),3.7f,15.f);
                 const auto& key = uiInput.keys;
                 const auto& hit = uiInput.pressed;
-                scene.boat.advance(seconds, {float(key[KEY_W]-key[KEY_S]),float(key[KEY_A]-key[KEY_D]),
+                scene.advanceLaunch(seconds, {float(key[KEY_W]-key[KEY_S]),float(key[KEY_A]-key[KEY_D]),
                     float(key[KEY_E]-key[KEY_Q]),hit[KEY_P],hit[KEY_K],key[KEY_R]});
                 scene.fishing.advance(seconds,scene.boat.groundSpeed(),hit[KEY_F],hit[KEY_SPACE] || leftClick,
                                       key[KEY_SPACE] || leftHeld);
@@ -1813,26 +1814,8 @@ struct VulkanEngineView::Impl {
         std::tie(modelBuffer,modelMemory)=hostBuffer(vertices.size()*sizeof(EngineSceneVertex),
             vk::BufferUsageFlagBits::eVertexBuffer,vertices.data());
 
-        // Bake one cutout canopy with layered leaf clusters and a narrow
-        // trunk. uploadTexture builds the mip chain for distant trees.
-        constexpr int side=128;
-        std::vector<Color> card(side*side,Color{90,128,63,0});
-        auto ellipse=[&](int cx,int cy,int w,int h,Color color) {
-            for (int y=std::max(0,cy-h); y<=std::min(side-1,cy+h); ++y)
-                for (int x=std::max(0,cx-w); x<=std::min(side-1,cx+w); ++x)
-                    if ((x-cx)*(x-cx)*h*h+(y-cy)*(y-cy)*w*w<=w*w*h*h) card[y*side+x]=color;
-        };
-        ellipse(64,85,5,45,{104,74,45,255});
-        ellipse(64,54,49,44,{71,114,64,255});
-        for (unsigned i=0;i<160;++i) {
-            const auto bits=world::mixBits(i);
-            const float a=2*PI*float(bits%1000)/1000;
-            const float r=std::sqrt(float((bits>>10)%1000)/1000);
-            const int x=64+int(45*r*std::cos(a)), y=53+int(38*r*std::sin(a));
-            const int size=6+int((bits>>20)%10);
-            ellipse(x,y,size,size-2,{75,127,66,255});
-            ellipse(x-2,y-3,size-3,size-4,y<50 ? Color{142,181,79,255} : Color{99,151,67,255});
-        }
+        constexpr int side=EngineScene::cardSide;
+        const auto card=EngineScene::bakeTree(models[EngineScene::solidTree]);
         treeTexture=uploadTexture(side,side,card.data());
         const auto loadSky=[&](const char* name) {
             const auto path=std::filesystem::path(ENGINE_SHADER_DIR)/name;
@@ -1999,6 +1982,8 @@ struct VulkanEngineView::Impl {
         const auto flames = uint32_t(std::min<std::size_t>(light.flames.size(), maxFlameLights));
         u.counts[0] = int32_t(flames);
         u.counts[1] = int32_t(scene.workshopVisible());
+        u.counts[2] = scene.mappedShore() ? int32_t(EngineScene::apronRadius_m) : 0;
+        u.counts[3] = int32_t(EngineScene::wakeExtent_m);
         for (uint32_t i = 0; i < flames; ++i) {
             const auto& f = light.flames[i];
             u.flamePosition[i] = {f.position.x, f.position.y, f.position.z, f.range};
@@ -2795,7 +2780,7 @@ struct VulkanEngineView::Impl {
         Matrix viewProjection;
         auto camera = cameraPush(viewProjection);
         if (!planetMode) uploadScenery();
-        camera.eye.w = float(state.time_s); // canal paint animation, frozen when paused
+        camera.eye.w = freeCamera ? .25f : .10f; // perspective near plane for water
         createUi(data, gui);
         if (overlaysVisible || mainMenu || assemblyDesk) {
             workshop_ui::Frame scope(chromeCanvas, uiInput);
@@ -2827,7 +2812,9 @@ struct VulkanEngineView::Impl {
                 if (uploadedMaps[i]==maps[i]) continue;
                 auto* slot=dst+i*mapBytes;
                 constexpr auto coverBytes=world::MapTile::coverWords*sizeof(std::uint32_t);
-                if (maps[i]) std::memcpy(slot,maps[i]->cover.data(),coverBytes);
+                if (maps[i] && !maps[i]->surface.empty()) std::memcpy(slot,maps[i]->surface.data(),coverBytes);
+                else if (maps[i]) std::transform(maps[i]->cover.begin(),maps[i]->cover.end(),slot,
+                    [](unsigned char c){ return c==world::MapTile::water ? 255 : int(c); });
                 else std::memset(slot,0,coverBytes);
                 if (maps[i] && !maps[i]->transport.empty()) {
                     const auto& routes=maps[i]->transport;
@@ -2983,11 +2970,11 @@ struct VulkanEngineView::Impl {
         blur.aspect = rayAspect;
         const auto& sky = scene.getWeather();
         blur.eyeZ=rayEye.z/test_stand::unitsPerMeter;
+        blur.nearMeters=camera.eye.w/test_stand::unitsPerMeter;
         if (sky.valid && !planetMode) {
             constexpr float u = test_stand::unitsPerMeter;
             blur.eyeX=rayEye.x/u;
             blur.eyeY=rayEye.y/u;
-            blur.nearMeters=(freeCamera ? .25f : .10f)/u;
             blur.lowCover=sky.lowCover;
             blur.midCover=sky.midCover;
             blur.highCover=sky.highCover;
@@ -3087,7 +3074,10 @@ struct VulkanEngineView::Impl {
 VulkanEngineView::VulkanEngineView(const std::filesystem::path& avatarPath, std::optional<bool> clothSkirt, const std::filesystem::path& boatEngine)
     : impl(std::make_unique<Impl>(avatarPath, clothSkirt)) {
     if (!boatEngine.empty()) {
-        try { impl->scene.boat.install(boatEngine); }
+        try {
+            impl->scene.boat.install(boatEngine);
+            impl->stockLaunch = boatEngine;
+        }
         catch (const std::exception& e) { std::cerr << "Boat unavailable: " << e.what() << '\n'; }
     }
 }
@@ -3155,9 +3145,9 @@ workshop::SpeechCue VulkanEngineView::speechCue() const {
 }
 
 const WorkshopPower& VulkanEngineView::workshopPower() const { return impl->powerSettings; }
-void VulkanEngineView::restoreRadio(bool on, float volume, const workshop_radio::Tuning& tuning) {
+void VulkanEngineView::restoreReceiver(bool on, WorkshopPower power, const workshop_radio::Tuning& tuning) {
     impl->radioOn = on;
-    impl->powerSettings.volume = volume;
+    impl->powerSettings = power;
     impl->tuner.restore(tuning);
 }
 const workshop_radio::Tuning& VulkanEngineView::radioTuning() const { return impl->tuner.settings(); }
@@ -3192,9 +3182,19 @@ void VulkanEngineView::flyTo(world::Geodetic location) {
     impl->dialogue.dismiss();
 }
 void VulkanEngineView::teleportWorkshop(std::size_t index) {
-    if (impl->freeCamera) impl->toggleFreeCamera();
-    impl->scene.teleportWorkshop(index);
-    impl->scene.setWeather({});
+    impl->scene.teleportWorkshop(index,impl->stockLaunch);
+    impl->freeCamera = impl->planetMode = false;
+    impl->anchor = Impl::Anchor::engine;
+    impl->azimuth = -1.22f;
+    impl->elevation = .55f;
+    impl->cameraMotion = {};
+    impl->cameraUp = {0,0,1};
+    impl->cameraReady = impl->havePreviousState = false;
+    impl->panelCapture = impl->dragging = impl->clickCandidate = false;
+    impl->floorDrag.reset();
+    impl->tuningRadio = impl->adjustingVolume = false;
+    impl->dialogue.dismiss();
+    impl->radioMessage.clear();
 }
 void VulkanEngineView::setWeather(world::WeatherSample reading) { impl->scene.setWeather(std::move(reading)); }
 void VulkanEngineView::setMapWindow(const world::MapWindow& maps) { impl->scene.setMapWindow(maps); }

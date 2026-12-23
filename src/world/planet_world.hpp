@@ -26,8 +26,9 @@
 
 namespace world {
 
-// Real dockyard/canal locations used as deterministic teleport destinations.
-// The hangar geometry itself remains local to the selected frame.
+// WGS-84 stand centres, not city centroids. Surveyed against the OpenFreeMap
+// z14 water polygons and checked at the simulation's z13 cover resolution.
+// The apron ends 18 m east of each stand and the launch is another 10 m out.
 struct WorkshopLocation {
     std::string_view id;
     std::string_view name;
@@ -35,13 +36,13 @@ struct WorkshopLocation {
 };
 
 inline constexpr std::array<WorkshopLocation, 7> workshopLocations{{
-    {"budapest-danube", "Budapest / Csepel Freeport", {47.4318, 19.0686, 0}},
-    {"amsterdam-westerdok", "Amsterdam / Westerdok", {52.3841, 4.8897, 0}},
-    {"hamburg-hafen", "Hamburg / Hafen", {53.5465, 9.9665, 0}},
-    {"london-royal-docks", "London / Royal Docks", {51.5087, 0.0220, 0}},
-    {"venice-arsenale", "Venice / Arsenale", {45.4357, 12.3497, 0}},
-    {"new-orleans-industrial-canal", "New Orleans / Industrial Canal", {30.0142, -90.0250, 0}},
-    {"singapore-keppel", "Singapore / Keppel Harbour", {1.2656, 103.8320, 0}},
+    {"budapest-danube", "Budapest / Danube", {47.4318, 19.045206, 0}},
+    {"amsterdam-port", "Amsterdam / Westpoort", {52.400132, 4.818776, 0}},
+    {"hamburg-hafen", "Hamburg / Hafen", {53.534337, 9.988135, 0}},
+    {"london-royal-docks", "London / Royal Docks", {51.505358, .032262, 0}},
+    {"venice-lagoon", "Venice / Lagoon", {45.439293, 12.362950, 0}},
+    {"new-orleans-industrial-canal", "New Orleans / Industrial Canal", {30.015691, -90.030301, 0}},
+    {"singapore-keppel", "Singapore / Keppel Harbour", {1.258234, 103.823329, 0}},
 }};
 
 inline constexpr const WorkshopLocation& workshopLocation(std::size_t index) {

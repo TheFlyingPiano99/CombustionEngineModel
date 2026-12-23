@@ -19,6 +19,34 @@ namespace {
         if (!condition) throw std::runtime_error(message);
     }
 
+    void workshopDestinations() {
+        using namespace workshop_ui;
+        GUI gui;
+        Canvas canvas;
+        Input input;
+        canvas.start(width,height);
+        Frame frame(canvas,input);
+        EngineDashboardData data;
+        data.world.locationIndex=2;
+        gui.update(data,0);
+        auto click=[&](float x,float y) {
+            EngineControlInput change;
+            input.mouse={x,y};
+            input.clicked[0]=input.buttons[0]=true;
+            require(gui.readWorkshopMenus(change),"Workshop destination button must capture the click");
+            input={};
+            return change;
+        };
+        gui.toggleWorkshopMenu(GUI::WorkshopMenu::world);
+        require(click(870,302).showWorkshops,"World menu opens named workshop list");
+        gui.drawWorkshopMenus(data);
+        require(click(801,190+28*5).workshopLocationChange==3,"Travel directly to a named hangar");
+        gui.toggleWorkshopMenu(GUI::WorkshopMenu::world);
+        require(click(965,190+28*16).workshopLocationChange==-1,"Previous works on its right half too");
+        gui.toggleWorkshopMenu(GUI::WorkshopMenu::world);
+        require(click(820,190+28*17).workshopLocationChange==1,"Next works on its left half too");
+    }
+
     void worldSearch() {
         using namespace workshop_ui;
         GUI gui;
@@ -61,6 +89,20 @@ namespace {
         gui.placeSearch.active=true;
         input.pressed[KEY_ESCAPE]=true;
         require(!step().flyTo && !gui.placeSearch.active,"Escape cancels search");
+        gui.placeSearch.fetch={};
+        gui.placeSearch.active=true;
+        input.characters={'-','3','3','.','8',',',' ','1','5','1','.','2'};
+        input.seconds=1;
+        step();
+        selected.reset();
+        for (int i=0;i<200 && !selected;++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            gui.drawWorkshopMenus({});
+            input.pressed[KEY_ENTER]=true;
+            selected=step().flyTo;
+        }
+        require(selected && selected->location.latitude_deg==-33.8 && selected->location.longitude_deg==151.2,
+                "A new search must accept offline coordinates and keyboard selection");
     }
 
     void navigationChart() {
@@ -983,6 +1025,7 @@ int main() {
         }
         navigationChart();
         worldSearch();
+        workshopDestinations();
         frameCounterTracksPresentations();
         nestedFrameRestoresConsole();
         pickingMatchesMountedDrawing();

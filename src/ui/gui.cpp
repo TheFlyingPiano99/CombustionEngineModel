@@ -1,5 +1,6 @@
 #include "ui/gui.hpp"
 #include "workshop/test_stand.hpp"
+#include "world/planet_world.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -1013,7 +1014,7 @@ namespace {
                                               const view_settings::Ranges& ranges, const std::string& avatarName,
                                               const AudioReading& audio, Atmosphere air,
                                               const EngineDashboardData::WorldReading& world,
-                                              const std::optional<EditorReading>& editor) {
+                                              const std::optional<EditorReading>& editor, bool choosingWorkshop) {
         if (dialog == atmosphereDialog) {
             return {
                 {DialogKind::slider, "ISA ALTITUDE", format("%.0f M", air.pressureAltitude()),
@@ -1067,6 +1068,22 @@ namespace {
             return controls;
         }
         if (dialog == worldDialog) {
+            if (choosingWorkshop) {
+                std::vector<DialogControl> rows;
+                for (std::size_t i=0;i<::world::workshopLocations.size();++i) {
+                    const int delta=int(i)-int(world.locationIndex);
+                    auto name=std::string(::world::workshopLocation(i).name);
+                    if (!delta) name+="  (HOME)";
+                    rows.push_back({DialogKind::button,"",std::move(name),0,0,1,
+                        [delta](Settings&,EngineControlInput& input,float) {
+                            input.workshopLocationChange=delta;
+                            input.returnToWorkshop=!delta;
+                        }});
+                }
+                rows.push_back({DialogKind::button,"","< BACK",0,0,1,
+                    [](Settings&,EngineControlInput& input,float) { input.showWorkshops=true; }});
+                return rows;
+            }
             return {
                 {DialogKind::slider, "TREE RANGE", format("%.0f M", settings.scenery.trees_m),
                     settings.scenery.trees_m, 0, 7000,
@@ -1079,6 +1096,8 @@ namespace {
                     [](Settings& s, EngineControlInput&, float v) { s.scenery.buildings_m=v; }, 100},
                 {DialogKind::button, "FLY TO", "SEARCH PLACES...", 0, 0, 1,
                     [](Settings&, EngineControlInput& input, float) { input.openPlaceSearch = true; }},
+                {DialogKind::button, "TELEPORT", "CHOOSE HANGAR...", 0, 0, 1,
+                    [](Settings&, EngineControlInput& input, float) { input.showWorkshops = true; }},
                 {DialogKind::readout, "LOCATION", world.location, 1, 0, 1, {}},
                 {DialogKind::readout, "LATITUDE", format("%.5f DEG", world.latitude), 0, 0, 1, {}},
                 {DialogKind::readout, "LONGITUDE", format("%.5f DEG", world.longitude), 0, 0, 1, {}},
@@ -1097,12 +1116,12 @@ namespace {
                 {DialogKind::button, "SCALE", world.planetOverview ? "LOCAL WORKSHOP" : "WHOLE PLANET", 0, 0, 1,
                     [](Settings&, EngineControlInput& input, float) { input.planetViewToggle = true; }},
                 {DialogKind::button, "WORKSHOP", "< PREVIOUS", 0, 0, 1,
-                    [](Settings&, EngineControlInput& input, float value) {
-                        input.workshopLocationChange = value < 0 ? -1 : 1;
+                    [](Settings&, EngineControlInput& input, float) {
+                        input.workshopLocationChange = -1;
                     }},
                 {DialogKind::button, "WORKSHOP", "NEXT >", 0, 0, 1,
-                    [](Settings&, EngineControlInput& input, float value) {
-                        input.workshopLocationChange = value < 0 ? -1 : 1;
+                    [](Settings&, EngineControlInput& input, float) {
+                        input.workshopLocationChange = 1;
                     }},
             };
         }
@@ -3279,6 +3298,7 @@ void GUI::drawConsolePage(const EngineDashboardData& data) {
 
 #ifdef ENGINE_VULKAN_VIEW
 void GUI::toggleWorkshopMenu(WorkshopMenu menu) {
+    choosingWorkshop=false;
     placeSearch.active = false;
     cancelInteraction();
     const std::size_t index = menu == WorkshopMenu::world ? worldDialog : std::size_t(menu);
@@ -3314,6 +3334,11 @@ bool GUI::readWorkshopMenus(EngineControlInput& input) {
     }
     const bool captured=readDialogInput(input,false,true);
     if (input.openPlaceSearch) placeSearch.active=true;
+    if (input.showWorkshops) choosingWorkshop=!choosingWorkshop;
+    if (input.workshopLocationChange || input.returnToWorkshop) {
+        input.viewSettings.reset(); // don't reapply the previous hangar's equipment
+        toggleWorkshopMenu(WorkshopMenu::world);
+    }
     return captured;
 }
 void GUI::drawWorkshopMenus(const EngineDashboardData& data) {
@@ -3390,7 +3415,7 @@ bool GUI::readDialogInput(EngineControlInput& input, bool desk, bool workshop) {
         const auto controls =
             dialogControls(std::size_t(activeDialog), settings, shownRanges, shownAvatarName, shownAudio, shownAir,
                            shownWorld,
-                           shownEditor);
+                           shownEditor,choosingWorkshop);
         if (state.open && std::size_t(activeControl) < controls.size()) {
             const auto& control = controls[std::size_t(activeControl)];
             const Rectangle row =
@@ -3409,7 +3434,7 @@ bool GUI::readDialogInput(EngineControlInput& input, bool desk, bool workshop) {
         if (!desk && dialog == std::size_t(Dialog::editor)) continue;
         const auto& state = dialogs[dialog];
         const auto controls =
-            dialogControls(dialog, settings, shownRanges, shownAvatarName, shownAudio, shownAir, shownWorld, shownEditor);
+            dialogControls(dialog, settings, shownRanges, shownAvatarName, shownAudio, shownAir, shownWorld, shownEditor,choosingWorkshop);
         const Rectangle area = dialogArea(dialog, state.x, state.y, controls.size());
         if (!state.open || !CheckCollisionPointRec(mouse, area)) {
             continue;
@@ -3486,7 +3511,7 @@ void GUI::drawDialogs(const EngineDashboardData& data, bool desk, bool workshop)
         }
         const bool topmost = workshop || dialog == dialogOrder.back() || isWorkshopDialog(std::size_t(dialogOrder.back()));
         const auto controls = dialogControls(index, data.viewSettings.value_or(Settings{}), data.viewRanges,
-                                             data.avatarName, data.audio, data.air, data.world, data.editor);
+                                             data.avatarName, data.audio, data.air, data.world, data.editor,choosingWorkshop);
         const Rectangle area = dialogArea(index, state.x, state.y, controls.size());
         DrawRectangleRec({area.x + 6, area.y + 8, area.width, area.height}, Fade(BLACK, 0.35f));
         drawPlate(area);

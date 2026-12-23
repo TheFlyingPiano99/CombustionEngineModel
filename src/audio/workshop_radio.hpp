@@ -64,7 +64,7 @@ namespace workshop_radio {
         void update(bool on, bool audible, float frequency_kHz, float supply, float volume = 1,
                     spatial::Listener listener = {}, float ambience = 1, workshop::SpeechCue speech = {},
                     bool live = false, bool isFM = false, Location location = {}, spatial::LaunchSound launch = {});
-        Dial directory() const;
+        Dial directory(Location receiver) const;
         std::string message() const;
     private:
         struct Impl;

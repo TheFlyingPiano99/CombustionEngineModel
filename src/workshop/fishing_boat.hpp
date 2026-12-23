@@ -42,6 +42,8 @@ struct FishingBoat {
     float inletSpeed = 0;
     std::shared_ptr<const EngineLayout<float>> layout;
     FishingBoat();
+    FishingBoat(FishingBoat&&) noexcept;
+    FishingBoat& operator=(FishingBoat&&) noexcept;
     ~FishingBoat();
     void install(const std::filesystem::path& file);
     void install(const engine_document::BasicDocument<float>& document);

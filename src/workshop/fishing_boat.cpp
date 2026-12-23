@@ -17,6 +17,8 @@ struct FishingBoat::Motor {
     }
 };
 FishingBoat::FishingBoat() = default;
+FishingBoat::FishingBoat(FishingBoat&&) noexcept = default;
+FishingBoat& FishingBoat::operator=(FishingBoat&&) noexcept = default;
 FishingBoat::~FishingBoat() = default;
 
 void FishingBoat::install(const std::filesystem::path& file) {

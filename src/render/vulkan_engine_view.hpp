@@ -38,7 +38,7 @@ public:
     spatial::Listener audioListener() const;
     spatial::LaunchSound launchSound() const;
     workshop::SpeechCue speechCue() const;
-    void restoreRadio(bool on, float volume, const workshop_radio::Tuning& tuning);
+    void restoreReceiver(bool on, WorkshopPower power, const workshop_radio::Tuning& tuning);
     const workshop_radio::Tuning& radioTuning() const;
     bool isRadioOn() const;
     float getRadioFrequency_kHz() const;

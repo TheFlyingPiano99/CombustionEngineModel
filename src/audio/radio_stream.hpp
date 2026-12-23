@@ -12,7 +12,7 @@ namespace workshop_radio {
         using Fetch = std::function<bool(const std::string&, const Download&)>;
         explicit RadioStream(Fetch fetch = download);
         ~RadioStream();
-        Dial directory() const;
+        Dial directory(std::optional<Location> receiver = {}) const;
         enum class State { off, scanning, staticOnly, buffering, playing, retrying };
         struct Signal { State state; float strength = 0; };
         // One call per mixer block. A null location disconnects and drains.

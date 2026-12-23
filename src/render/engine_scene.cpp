@@ -2194,9 +2194,21 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         dust.clear();
         smoke.clear();
     }
+    // Keep an offline dock until the local DEM and mapped water are both
+    // available. Do not mask an entire waterfront with the generic canal.
+    const auto shoreKey=world::tileFor(getGlobalLocation(),world::StreamPolicy{}.localZoom-2);
+    const auto& shore=mapWindow[world::MapTile::slot(shoreKey)];
+    const bool mapped = !remoteFlight() && shore && shore->key==shoreKey && terrainCenter &&
+        terrainCenter->zoom==world::StreamPolicy{}.localZoom && !terrainTiles.empty() &&
+        (terrainReferenceSet || coarseDockHeight.has_value());
+    const bool shoreChanged = mappedDock!=mapped;
+    mappedDock=mapped;
     const bool newHangar = !hangarReady || state.model != hangarModel || propellerDiameter_m != hangarDiameter_m;
     if (newHangar) {
         resetHangar(state, propellerDiameter_m);
+    } else if (shoreChanged) {
+        buildHangarStatic(state);
+        terrainMeshDirty=true;
     }
     setTerrainBase(hall.floor_m - 0.03f);
     if (newHangar || !sampled || state.layout != previous.layout || state.time_s < previous.time_s) {
@@ -2854,6 +2866,7 @@ void EngineScene::buildTerrain() {
     ++terrainGeneration;
     trees.clear();
     houses.clear();
+    for(auto& batch:bridges) batch.clear();
     terrainMeshDirty = false;
     terrainMesh.clear();
     terrainGrid.clear();
@@ -2938,8 +2951,13 @@ void EngineScene::buildTerrain() {
             // below floor level. Blend back into surveyed heights outside them.
             const float dx = p.x / unitsPerMeter, dy = p.y / unitsPerMeter;
             const float extent = std::max(std::abs(dx), std::abs(dy));
-            const float base = terrainBase_m - (dx >= hall.fore_m - 2 * terrainSpacing / unitsPerMeter ? 3.f : .15f);
-            const float blend = renderWorkshop ? std::clamp((extent - 300.f) / 90.f, 0.f, 1.f) : 1.f;
+            // A level local water datum prevents the coarse DEM or a tall
+            // waterfront building in it from burying the launch. Land sits
+            // just above the wake mesh; the map cuts out the wet fragments.
+            const float base = mappedDock ? hall.floor_m-1.10f :
+                terrainBase_m - (dx >= hall.fore_m - 2 * terrainSpacing / unitsPerMeter ? 3.f : .15f);
+            const float flat = mappedDock ? wakeExtent_m+terrainSpacing/unitsPerMeter : 300.f;
+            const float blend = renderWorkshop ? std::clamp((extent - flat) / 90.f, 0.f, 1.f) : 1.f;
             terrainGrid[y * row + x] = std::lerp(base, z, blend) * unitsPerMeter;
         }
     }
@@ -2955,7 +2973,10 @@ void EngineScene::buildTerrain() {
                 terrainMesh[vertex++].material = {atlas[j].x,atlas[j].y,tone,-8};
         }
     }
-    if (terrainLod < 2) buildMapObjects(width*4);
+    if (terrainLod < 2) {
+        buildMapObjects(width*4);
+        buildBridges();
+    }
 }
 
 void EngineScene::buildMapObjects(float parentWidth) {
@@ -2977,7 +2998,12 @@ void EngineScene::buildMapObjects(float parentWidth) {
             auto p = Vector3Lerp(Vector3Lerp(nw,ne,u),Vector3Lerp(sw,se,u),v);
             const float dx=(p.x-center.x)/unitsPerMeter, dy=(p.y-center.y)/unitsPerMeter;
             const float d2=dx*dx+dy*dy;
-            if (d2>radius*radius || (renderWorkshop && std::max(std::abs(p.x),std::abs(p.y))<310*unitsPerMeter)) return;
+            if (d2>radius*radius) return;
+            if (renderWorkshop) {
+                const float clearance=mappedDock ? apronRadius_m+std::max(5.f,house ?
+                    .5f*parentWidth*std::hypot(house->length,house->width) : 0.f) : 310.f;
+                if (std::max(std::abs(p.x),std::abs(p.y))<clearance*unitsPerMeter) return;
+            }
             p.z=terrainHeightAt(p);
             if (house) {
                 const float h=house->height>0 ? house->height : 5.f+3*(seed%4);
@@ -3006,6 +3032,8 @@ void EngineScene::buildMapObjects(float parentWidth) {
     }
 }
 
+#include "bridges.inl"
+
 void EngineScene::selectScenery(Vector3 eye, view_settings::Scenery ranges) {
     // Changing the view does not regenerate the elevation grid or its upload.
     if (selectedTerrain==terrainGeneration && lastRanges==ranges &&
@@ -3031,6 +3059,13 @@ void EngineScene::selectScenery(Vector3 eye, view_settings::Scenery ranges) {
     };
     select(houses,false);
     select(trees,true);
+    for(int i=bridgeDeck;i<lodCount;++i) {
+        for(const auto& item:bridges[i]) {
+            const auto& p=item.positionAngle;
+            float range=(i>=bridgeRail ? std::min(localRadius,1250*unitsPerMeter) : localRadius);
+            if(std::hypot(eye.x-p.x,eye.y-p.y)<range+item.sizeTint.x) batches[i].push_back(item);
+        }
+    }
     if (renderWorkshop) {
         select(warehouses,false);
         // Only the active, close workshop needs individual planks, moving
@@ -3050,18 +3085,19 @@ void EngineScene::selectScenery(Vector3 eye, view_settings::Scenery ranges) {
 // Z is height above the sampled terrain. Only instances change on travel.
 std::array<std::vector<EngineSceneVertex>,EngineScene::lodCount> EngineScene::sceneryModels() {
     std::array<Mesh,lodCount> models;
-    const Vector4 plaster{.74f,.64f,.50f,0}, clay{.51f,.24f,.16f,0};
+    const Vector4 plaster{.74f,.64f,.50f,-5}, clay{.51f,.24f,.16f,-5};
+    const Vector4 facade{unitsPerMeter,0,0,-6};
     for (auto lod:{detailedHouse,roofHouse,blockHouse}) {
         auto& mesh=models[lod];
-        const float z=lod==blockHouse ? 1.1f : 1.f;
+        const float z=1.f;
         const Vector3 a{-1,-1,z}, b{1,-1,z}, c{1,1,z}, d{-1,1,z};
         const Vector3 left{-1,0,1.22f}, right{1,0,1.22f};
         for (const auto& edge:std::array<std::pair<Vector3,Vector3>,4>{{{a,b},{b,c},{c,d},{d,a}}}) {
             const auto [v,w]=edge;
-            quad(mesh,{v.x,v.y,-.2f},{w.x,w.y,-.2f},w,v,plaster);
+            quad(mesh,{v.x,v.y,-.2f},{w.x,w.y,-.2f},w,v,lod==blockHouse ? Vector4{.71f,.60f,.47f,0} : facade);
         }
         if (lod==blockHouse) {
-            quad(mesh,a,b,c,d,clay);
+            quad(mesh,a,b,c,d,{clay.x,clay.y,clay.z,0});
             continue;
         }
         quad(mesh,a,b,right,left,clay);
@@ -3070,31 +3106,83 @@ std::array<std::vector<EngineSceneVertex>,EngineScene::lodCount> EngineScene::sc
         tri(mesh,b,c,right,plaster);
         if (lod==detailedHouse) {
             box(mesh,{.57f,.36f,1.18f},{.08f,.1f,.19f},clay);
-            const Vector4 door{.15f,.23f,.25f,0};
-            quad(mesh,{-1.005f,.25f,0},{-1.005f,-.25f,0},{-1.005f,-.25f,.64f},{-1.005f,.25f,.64f},door);
-            for (float y:{-.62f,.62f})
-                quad(mesh,{-1.005f,y+.2f,.47f},{-1.005f,y-.2f,.47f},
-                     {-1.005f,y-.2f,.72f},{-1.005f,y+.2f,.72f},door);
-            for (float x:{-.65f,0.f,.65f}) for (float y:{-1.003f,1.003f}) {
-                const float w=y<0 ? .16f : -.16f;
-                quad(mesh,{x-w,y,.32f},{x+w,y,.32f},{x+w,y,.68f},{x-w,y,.68f},{.16f,.24f,.27f,0});
+        }
+    }
+
+    auto& tree=models[solidTree];
+    const Vector4 bark{.24f,.122f,.064f,0};
+    tube(tree,{0,0,-.045f},{0,0,.34f},.067f,.038f,bark,false,9);
+    tube(tree,{0,0,.34f},{.025f,0,.89f},.043f,.009f,bark,false,7);
+    // Stagger the forks around the leader. Each twig carries a separate,
+    // irregular rosette with darker undersides and sunlit young leaves.
+    for(unsigned i=0;i<15;++i) {
+        float a=i*2.399963f,t=i/14.f;
+        float reach=.68f-.46f*t*t;
+        Vector3 joint{.02f*t,0,.21f+.53f*t};
+        Vector3 elbow{reach*.51f*std::cos(a),reach*.51f*std::sin(a),joint.z+.096f};
+        tube(tree,joint,elbow,.029f-.013f*t,.014f,bark,false,5);
+        for(int fork=-1;fork<=1;++fork) {
+            float angle=a+.48f*fork;
+            Vector3 tip{reach*std::cos(angle),reach*std::sin(angle),
+                        elbow.z+.104f+.052f*(1-std::abs(fork))};
+            tube(tree,elbow,tip,.015f,.005f,bark,false,4);
+            unsigned seed=world::mixBits(3*i+fork+1);
+            float r=.19f+.095f*(seed%97)/97.f;
+            const auto leaf=[&](int k) {
+                float theta=k*tau/6;
+                float radius=r*(.76f+.08f*((seed>>(4*(k%6)))&7));
+                return Vector3Add(tip,{radius*std::cos(theta),radius*std::sin(theta),
+                                        .012f*(int((seed>>(3*(k%6)))&7)-3)});
+            };
+            for(int j=0;j<6;++j) {
+                auto p=leaf(j),q=leaf(j+1);
+                float hue=.035f*((seed>>(3*j))&3);
+                tri(tree,p,q,Vector3Add(tip,{.035f,0,.10f}),
+                    {.087f+.105f*t+hue,.28f+.14f*t+hue,.06f+hue*.38f,0});
+                tri(tree,q,p,Vector3Subtract(tip,{0,0,.065f}),
+                    {.046f+hue*.5f,.15f+hue,.042f,0});
             }
         }
     }
-    auto& tree=models[solidTree];
-    box(tree,{0,0,.19f},{.08f,.08f,.22f},{.28f,.15f,.08f,0});
-    for (int i=0;i<8;++i) {
-        const auto ring=[](int k,float radius,float height) {
-            float angle=k*PI/4;
-            return Vector3{radius*std::cos(angle),radius*std::sin(angle),height};
-        };
-        auto a=ring(i,1,.54f), b=ring(i+1,1,.54f), c=ring(i+1,.69f,.84f), d=ring(i,.69f,.84f);
-        tri(tree,b,a,{0,0,.23f},{.09f,.23f,.08f,0});
-        quad(tree,a,b,c,d,{.16f,.37f,.10f,0});
-        tri(tree,d,c,{.1f,0,1},{.29f,.49f,.13f,0});
-    }
     quad(models[treeCard],{-1,0,0},{1,0,0},{1,0,1},{-1,0,1},{0,0,0,-7});
+    box(models[bridgeDeck],{},{1,1,1},{.205f,.218f,.23f,-9});
+    box(models[bridgePier],{},{1,1,1},{.56f,.52f,.45f,-9});
+    box(models[bridgeSteel],{},{1,1,1},{.42f,.17f,.095f,-9});
+    box(models[bridgeRail],{},{1,1,1},{.53f,.57f,.59f,-9});
+    box(models[roadStripe],{},{1,1,1},{.92f,.78f,.42f,-9});
     return models;
+}
+
+// Orthographic cutout render from -Y. Bake albedo and self-shading only:
+// runtime lighting and per-instance tint still apply after the LOD switch.
+std::vector<EngineScene::CardPixel> EngineScene::bakeTree(const Mesh& tree) {
+    constexpr int n=cardSide;
+    std::vector<CardPixel> image(n*n,CardPixel{86,134,61,0});
+    std::vector<float> depth(n*n,1e9f);
+    auto project=[](Vector3 p){ return Vector2{(.5f+.5f*p.x)*n,(1-p.z)*n}; };
+    auto cross=[](Vector2 a,Vector2 b){return a.x*b.y-a.y*b.x;};
+    for(size_t i=0;i+2<tree.size();i+=3) {
+        const auto& v=tree[i];
+        auto a=project(v.position),b=project(tree[i+1].position),c=project(tree[i+2].position);
+        auto ab=Vector2Subtract(b,a),ac=Vector2Subtract(c,a);
+        float det=cross(ab,ac);
+        if(std::abs(det)<1e-5f) continue;
+        auto channel=[&](float x) {
+            return static_cast<unsigned char>(255*std::pow(std::clamp(x*(.86f+.14f*v.normal.z),0.f,1.f),1/2.2f));
+        };
+        CardPixel color{channel(v.material.x),channel(v.material.y),channel(v.material.z),255};
+        for(int y=std::max(0,int(std::min({a.y,b.y,c.y})));y<n && y<=std::max({a.y,b.y,c.y});++y)
+            for(int x=std::max(0,int(std::min({a.x,b.x,c.x})));x<n && x<=std::max({a.x,b.x,c.x});++x) {
+                Vector2 d{x+.5f-a.x,y+.5f-a.y};
+                float u=cross(d,ac)/det,w=cross(ab,d)/det;
+                if(u<0 || w<0 || u+w>1) continue;
+                float z=(1-u-w)*v.position.y+u*tree[i+1].position.y+w*tree[i+2].position.y;
+                if(z>=depth[y*n+x]) continue;
+                depth[y*n+x]=z;
+                image[y*n+x]=color;
+            }
+    }
+    return image;
 }
 
 void EngineScene::buildPlanetGlobe() {
@@ -3735,9 +3823,27 @@ void EngineScene::buildSmoke() {
     }
 }
 
+void EngineScene::advanceLaunch(float seconds, workshop::FishingBoat::Controls controls) {
+    const float x=boat.x, y=boat.y;
+    boat.advance(seconds,controls);
+    if (!mappedShore()) return;
+    // The local solver knows the quay, not the shape of the opposite bank.
+    // Block a crossing instead of letting the launch slide onto mapped land.
+    const auto wet=[&](float bx,float by) {
+        return rainSurfaceAt(hall.fore_m+2+bx,by).water;
+    };
+    if (!wet(boat.x,boat.y) && wet(x,y)) {
+        boat.x=x;
+        boat.y=y;
+        boat.speed*=-.18f;
+        boat.sway*=-.18f;
+    }
+}
+
 EngineScene::RainSurface EngineScene::rainSurfaceAt(float x, float y) const {
     // Match the sheet overhangs and the apron/slipway drawn by buildHangar.
-    if (renderWorkshop && !remoteFlight() && std::max(std::abs(x),std::abs(y)) < 300) {
+    if (renderWorkshop && !remoteFlight() &&
+        std::max(std::abs(x),std::abs(y)) < (mappedDock ? apronRadius_m : 300.f)) {
         const float floor = hall.floor_m, quay = hall.fore_m + 2, sea = floor - 1.2f;
         if (x >= hall.aft_m-.4f && x <= hall.fore_m+.4f && std::abs(y) <= hall.halfWidth_m+.3f)
             return {floor + hall.roofHeight_m(y) + .09f, false};
@@ -3757,10 +3863,10 @@ EngineScene::RainSurface EngineScene::rainSurfaceAt(float x, float y) const {
     if (map && map->key == key) {
         const auto uv = world::tileUv(key,geo);
         constexpr int side = world::MapTile::side;
-        const int col = std::clamp(int(uv[0]*side),0,side-1);
-        const int row = std::clamp(int(uv[1]*side),0,side-1);
-        water = map->cover[row*side+col] == world::MapTile::water;
+        water = map->wetness(float(uv[0]*side),float(uv[1]*side))>=.5f;
     }
+    if (mappedShore() && water && x>=hall.fore_m+2 && x<wakeExtent_m && std::abs(y)<wakeExtent_m)
+        return {hall.floor_m-1.2f,true};
     return {terrainHeightAt(p)/unitsPerMeter,water};
 }
 
@@ -3779,6 +3885,15 @@ void EngineScene::buildWeatherEffects() {
     const auto eye = Vector3Scale(observer,1/unitsPerMeter);
     const double cycle = weatherSeconds()/period;
     const auto random = [](unsigned seed) { return float(world::mixBits(seed) >> 8) / 16777216.f; };
+    // Test the whole streak or splash cube, not just its centre. The arch is
+    // highest at the point in the particle's bounds nearest the centreline.
+    const auto covered = [&](Vector3 a,Vector3 b,float radius) {
+        if (!renderWorkshop || std::max(a.x,b.x)+radius < hall.aft_m-.4f ||
+            std::min(a.x,b.x)-radius > hall.fore_m+.4f) return false;
+        const float y = std::clamp(0.f,std::min(a.y,b.y)-radius,std::max(a.y,b.y)+radius);
+        return std::abs(y)<=hall.halfWidth_m+.3f &&
+               std::min(a.z,b.z)-radius < hall.floor_m+hall.roofHeight_m(y)+.09f;
+    };
     // Index by ground cell, not camera position: impacts stay put while walking.
     // Time zero is contact; reconstruct the incoming trajectory backwards in ENU.
     constexpr float spacing = 2.f;
@@ -3792,18 +3907,15 @@ void EngineScene::buildWeatherEffects() {
         const float x = (i+random(seed+2))*spacing, y = (j+random(seed+3))*spacing;
         const auto hit = rainSurfaceAt(x,y);
         const float bottom = std::max(hit.height_m,eye.z-(snow ? 4.f : 7.f));
-        const auto covered = [&](float px,float py,float z) {
-            return renderWorkshop && px >= hall.aft_m-.45f && px <= hall.fore_m+.45f &&
-                   std::abs(py) <= hall.halfWidth_m+.35f && z < hall.floor_m+hall.roofHeight_m(py)+.09f;
-        };
         if (t >= 0) {
             if (snow || bottom > hit.height_m) continue;
             for (int k=0;k<3;++k) {
                 const float angle = 6.283185f*random(seed+4)+2.0944f*k;
                 const float px=x+.75f*t*std::cos(angle), py=y+.75f*t*std::sin(angle);
                 const float z=bottom+.035f+t*(1.38f-4.905f*t);
-                if (covered(px,py,z)) continue;
                 const float d=.034f-.075f*t;
+                const Vector3 drop{px,py,z};
+                if (covered(drop,drop,d)) continue;
                 box(vertices,meters(px,py,z),meters(d,d,d),
                     { .62f,.83f,1.f,(hit.water ? .92f : .76f)*(1-t/.28f) });
             }
@@ -3813,12 +3925,12 @@ void EngineScene::buildWeatherEffects() {
             return Vector3{x+weather.windEast_m_s*age,y+weather.windNorth_m_s*age,bottom-speed*age};
         };
         const auto p=position(t), tail=position(t-.032f);
-        if (covered(p.x,p.y,p.z-.05f) || covered(tail.x,tail.y,tail.z-.05f)) continue;
         if (snow) {
             const float size=.035f+.045f*random(seed+5);
-            if (p.z > bottom+size)
+            if (p.z > bottom+size && !covered(p,p,size))
                 box(vertices,meters(p.x,p.y,p.z),meters(size,size,size),{.92f,.96f,1,.28f+.42f*intensity});
         } else {
+            if (covered(p,tail,.012f)) continue;
             tube(vertices,meters(tail.x,tail.y,tail.z),meters(p.x,p.y,p.z),
                  .012f*unitsPerMeter,.007f*unitsPerMeter,{.45f,.68f,.92f,.18f+.3f*intensity},false,6);
         }
@@ -4256,7 +4368,41 @@ float EngineScene::terrainHeightAt(Vector3 p) const {
     const float a = terrainGrid[i], b = terrainGrid[i+1], c = terrainGrid[i+row+1], d = terrainGrid[i+row];
     // Match the exact diagonal and planar triangles submitted to Vulkan.
     const float height = tx > ty ? a + tx*(b-a) + ty*(c-b) : a + ty*(d-a) + tx*(c-d);
-    return renderWorkshop && std::max(std::abs(p.x),std::abs(p.y)) < 300*unitsPerMeter ? std::max(floor,height) : height;
+    const float pad = mappedDock ? apronRadius_m : 300.f;
+    return renderWorkshop && std::max(std::abs(p.x),std::abs(p.y)) < pad*unitsPerMeter ? std::max(floor,height) : height;
+}
+
+void EngineScene::teleportWorkshop(std::size_t index, const std::filesystem::path& stockLaunch) {
+    index %= berths.size();
+    const auto current = getWorkshopLocationIndex();
+    if (index != current) {
+        auto& next = berths[index];
+        if (!next) {
+            auto fresh = std::make_unique<Berth>();
+            if (!stockLaunch.empty()) fresh->launch.install(stockLaunch);
+            next = std::move(fresh);
+        }
+        std::swap(boat,next->launch);
+        std::swap(fishing,next->game);
+        std::swap(engineerFeet_m,next->feet);
+        std::swap(engineerHeading_rad,next->heading);
+        std::swap(wing,next->wing);
+        std::swap(flowObstaclePose,next->obstacle);
+        std::swap(smokeLines,next->smokeLines);
+        std::swap(smokeRakeOffset_m,next->rakeOffset);
+        std::swap(rakeHeight_m,next->rakeHeight);
+        std::swap(smokeRakeHorizontal,next->horizontal);
+        std::swap(smokeDiffusion,next->diffusion);
+        std::swap(smokeNozzleSpacing,next->spacing);
+        berths[current] = std::move(next);
+    }
+    boatExhaustTime = boat.time;
+    sampled = hangarReady = false;
+    engineer.reset();
+    observer = {};
+    planetOverview = false;
+    planetWorld.teleportTo(index);
+    setFlightOrigin(std::nullopt);
 }
 
 void EngineScene::setGlobalLocation(world::Geodetic location) {
@@ -5174,7 +5320,7 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
     const float quay = h.fore_m + 2;
     const float sea = F - 1.2f;
     const float yard = F - 0.03f;
-    constexpr float far = 300;
+    const float far = mappedDock ? apronRadius_m : 300.f;
     const Vector4 gravel{0.55f, 0.52f, 0.45f, 0.1f};
     ground(mesh, -far, -far, h.aft_m, far, yard, gravel);
     ground(mesh, h.aft_m, hw, quay, far, yard, gravel);
@@ -5199,36 +5345,44 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
         beam(mesh, {h.fore_m - 3, y, F + 0.05f}, {h.fore_m, y, F + 0.05f}, 0.08f, 0.05f, ironwork);
         beam(mesh, {h.fore_m, y, F + 0.05f}, {h.fore_m + 16, y, F + 0.05f - 2.6f}, 0.08f, 0.05f, ironwork);
     }
-    // The opposite wharf remains part of the yard. Its warehouses use
-    // the same instanced LODs as streamed buildings, even before tiles arrive.
-    const float wharf = quay + 88, apron = sea + 1.65f;
-    const Vector4 slate{.23f,.32f,.35f,.72f}, tile{.54f,.31f,.23f,.65f};
-    const Vector4 glassBlue{.26f,.39f,.42f,.7f};
-    block(mesh, {wharf+24,0,sea}, {24,174,1.65f}, slate);
     warehouses.clear();
     selectedTerrain=~std::uint64_t{};
-    for (int i = -10; i <= 10; ++i) {
-        const float y = i * 16.f;
-        const float faceX = wharf + 6 + 4 * hash01(unsigned(i+10));
-        const float eave = apron + 4 + 3 * hash01(unsigned(i+24));
-        const auto p=meters(faceX+9,y,apron);
-        warehouses.push_back({{p.x,p.y,p.z,0},{9*unitsPerMeter,7.88f*unitsPerMeter,
-                               (eave-apron)*unitsPerMeter,hash01(unsigned(i+30))}});
+    if (mappedDock) {
+        // Close the sides of the raised apron; leave the slipway open.
+        face(mesh,meters(-far,far,sea),meters(-far,-far,sea),meters(-far,-far,yard),
+             meters(-far,far,yard),{-1,0,0},stone);
+        for (const float side : {-1.f,1.f}) {
+            face(mesh,meters(-far,side*far,sea),meters(quay,side*far,sea),meters(quay,side*far,yard),
+                 meters(-far,side*far,yard),{0,side,0},stone);
+        }
+    } else {
+        // Offline backdrop only. The real opposite bank comes from the map.
+        const float wharf = quay + 88, apron = sea + 1.65f;
+        const Vector4 slate{.23f,.32f,.35f,.72f}, tile{.54f,.31f,.23f,.65f};
+        const Vector4 glassBlue{.26f,.39f,.42f,.7f};
+        block(mesh, {wharf+24,0,sea}, {24,174,1.65f}, slate);
+        for (int i = -10; i <= 10; ++i) {
+            const float y = i * 16.f;
+            const float faceX = wharf + 6 + 4 * hash01(unsigned(i+10));
+            const float eave = apron + 4 + 3 * hash01(unsigned(i+24));
+            const auto p=meters(faceX+9,y,apron);
+            warehouses.push_back({{p.x,p.y,p.z,0},{9*unitsPerMeter,7.88f*unitsPerMeter,
+                                   (eave-apron)*unitsPerMeter,hash01(unsigned(i+30))}});
+        }
+        for (const float y : {-78.f,-19.f,43.f,118.f}) {
+            const float x = wharf+2, z = apron + 7;
+            for (float side : {-1.f,1.f})
+                beam(mesh, {x,y+side*2.6f,apron}, {x,y+side,z}, .34f,.4f,slate);
+            block(mesh, {x,y,z}, {1.6f,2.7f,.36f}, slate);
+            block(mesh, {x,y-1,z+1.4f}, {1.25f,1.35f,1.2f}, tile);
+            block(mesh, {x-1.25f,y-1,z+1.8f}, {.1f,1.1f,.5f}, glassBlue);
+            beam(mesh, {x,y,z}, {x-5,y+11,z+8}, .32f,.36f,slate);
+            beam(mesh, {x,y-2,z}, {x,y-3,z+6}, .18f,.18f,slate);
+            rod(mesh, {x,y-3,z+6}, {x-5,y+11,z+8}, .068f,slate);
+            rod(mesh, {x-5,y+11,z+8}, {x-5,y+11,z+1}, .055f,slate);
+            block(mesh, {x-5,y+11,z+1}, {.19f,.24f,.32f}, slate);
+        }
     }
-    for (const float y : {-78.f,-19.f,43.f,118.f}) {
-        const float x = wharf+2, z = apron + 7;
-        for (float side : {-1.f,1.f})
-            beam(mesh, {x,y+side*2.6f,apron}, {x,y+side,z}, .34f,.4f,slate);
-        block(mesh, {x,y,z}, {1.6f,2.7f,.36f}, slate);
-        block(mesh, {x,y-1,z+1.4f}, {1.25f,1.35f,1.2f}, tile);
-        block(mesh, {x-1.25f,y-1,z+1.8f}, {.1f,1.1f,.5f}, glassBlue);
-        beam(mesh, {x,y,z}, {x-5,y+11,z+8}, .32f,.36f,slate);
-        beam(mesh, {x,y-2,z}, {x,y-3,z+6}, .18f,.18f,slate);
-        rod(mesh, {x,y-3,z+6}, {x-5,y+11,z+8}, .068f,slate);
-        rod(mesh, {x-5,y+11,z+8}, {x-5,y+11,z+1}, .055f,slate);
-        block(mesh, {x-5,y+11,z+1}, {.19f,.24f,.32f}, slate);
-    }
-
     yardEnd=mesh.size();
     // The frame: posts and knee braces along the walls, a bowstring truss on every bay line, purlins between.
     const int bays = std::max(1, int(std::round((h.fore_m - h.aft_m) / h.bay_m)));

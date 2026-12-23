@@ -272,9 +272,21 @@ void main() {
     // Perspective depth compresses kilometre-scale terrain into the last
     // fraction of the range. Only the untouched clear value is sky.
     vec3 ray=viewRay(p);
-    vec3 background = depth >= 1.0
-        ? atmosphereSky(ray)
-        : inkAndContact(p, texelFetch(scene, p, 0).rgb);
+    vec4 surface=texelFetch(scene,p,0);
+    vec3 background;
+    if(depth>=1.) background=atmosphereSky(ray);
+    else if(surface.a<0.) {
+        // Floating-point scene target stores a normal and rain coverage
+        // for mapped water. Resolve once the opaque pass is complete.
+        vec3 n=normalize(vec3(surface.xy,sqrt(max(0.,1.-dot(surface.xy,surface.xy)))));
+        vec3 r=reflect(ray,n);
+        vec3 dir=vec3(dot(r,vec3(blend.rightX,blend.rightY,blend.rightZ))/(blend.aspect*blend.tanHalfFov),
+                      -dot(r,vec3(blend.upX,blend.upY,blend.upZ))/blend.tanHalfFov,
+                      dot(r,vec3(blend.forwardX,blend.forwardY,blend.forwardZ)));
+        float z=blend.nearMeters/(1.-depth+blend.nearMeters/(9100.+abs(blend.eyeZ)));
+        vec4 hit=traceWater(scene,sceneDepth,z,dir,blend.nearMeters);
+        background=waterLight(ray,n,surface.z,hit);
+    } else background=inkAndContact(p,surface.rgb);
     if (blend.lowCover+blend.midCover+blend.highCover>0.) {
         float cosine=dot(ray,vec3(blend.forwardX,blend.forwardY,blend.forwardZ));
         float farMeters=9100.+abs(blend.eyeZ);

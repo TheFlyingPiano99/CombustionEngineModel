@@ -78,15 +78,15 @@ public:
     const world::WorkshopLocation& getWorkshopLocation() const { return planetWorld.workshop(); }
     std::size_t getWorkshopLocationIndex() const { return planetWorld.workshopIndex(); }
     std::size_t getWorkshopLocationCount() const { return world::workshopLocations.size(); }
-    void teleportWorkshop(std::size_t index) {
-        planetWorld.teleportTo(index);
-        setFlightOrigin(std::nullopt);
-    }
+    void teleportWorkshop(std::size_t index, const std::filesystem::path& stockLaunch = {});
     void setWeather(world::WeatherSample reading) { weather = std::move(reading); }
     const world::WeatherSample& getWeather() const { return weather; }
     void setObserver(Vector3 position) { observer = position; }
     float loadRadius() const { return localRadius; } // scene units
     bool workshopVisible() const { return !planetOverview && renderWorkshop; }
+    bool mappedShore() const { return workshopVisible() && mappedDock; }
+    static constexpr float apronRadius_m=32.f, wakeExtent_m=166.f;
+    void advanceLaunch(float seconds, workshop::FishingBoat::Controls controls);
     bool workshopDetailed() const { return !planetOverview && detailedWorkshop; }
     void setMapWindow(const world::MapWindow& maps) {
         if (mapWindow != maps) {
@@ -110,10 +110,14 @@ public:
     world::Geodetic locationAt(Vector3 position) const;
     bool terrainCalibrated() const { return terrainReferenceSet; }
     const auto& terrainVertices() const { return terrainMesh; }
-    enum SceneryLod { detailedHouse, roofHouse, blockHouse, solidTree, treeCard, lodCount };
+    enum SceneryLod { detailedHouse, roofHouse, blockHouse, solidTree, treeCard,
+                      bridgeDeck, bridgePier, bridgeSteel, bridgeRail, roadStripe, lodCount };
     struct Instance { Vector4 positionAngle, sizeTint; };
     using Batches = std::array<std::vector<Instance>,lodCount>;
     static std::array<std::vector<EngineSceneVertex>,lodCount> sceneryModels();
+    static constexpr int cardSide=256;
+    struct CardPixel { unsigned char r,g,b,a; };
+    static std::vector<CardPixel> bakeTree(const std::vector<EngineSceneVertex>& tree);
     void selectScenery(Vector3 eye, view_settings::Scenery ranges);
     const Batches& instances() const { return batches; }
     std::uint64_t instanceRevision() const { return instanceGeneration; }
@@ -285,6 +289,7 @@ private:
     void buildWeatherEffects();
     void buildTerrain();
     void buildMapObjects(float parentWidth);
+    void buildBridges();
     void buildPlanetGlobe();
     void resetCables(const EngineSceneState<float>& state, float propellerDiameter_m);
     void resetHangar(const EngineSceneState<float>& state, float propellerDiameter_m);
@@ -433,17 +438,30 @@ private:
     Lighting lighting;
     std::size_t shadowCasterStart = 0;
     world::PlanetWorld planetWorld;
+    struct Berth {
+        workshop::FishingBoat launch;
+        workshop::FishingGame game;
+        std::optional<std::array<float,2>> feet;
+        std::optional<float> heading;
+        test_stand::FlowObstaclePose obstacle;
+        bool wing=true, smokeLines=true, horizontal=false;
+        std::array<float,2> rakeOffset{0,.52f};
+        float rakeHeight=1.35f, diffusion=0, spacing=1;
+    };
+    std::array<std::unique_ptr<Berth>,world::workshopLocations.size()> berths;
     std::optional<world::LocalFrame> flightFrame;
     world::WeatherSample weather;
     world::CelestialSky celestial{};
     std::vector<Instance> houses, trees;
     Batches batches;
+    Batches bridges;
     Vector3 lastEye{};
     view_settings::Scenery lastRanges{};
     std::uint64_t instanceGeneration = 0, selectedTerrain = ~std::uint64_t{};
     Vector3 observer{};
     float localRadius = float(world::StreamPolicy{}.localRadius_m)*test_stand::unitsPerMeter;
     bool renderWorkshop = true;
+    bool mappedDock = false;
     bool detailedWorkshop = true;
     world::MapWindow mapWindow{};
     std::unordered_map<world::TileKey, world::TerrainTile, world::TileKeyHash> terrainTiles;

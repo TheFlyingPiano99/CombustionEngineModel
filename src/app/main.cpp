@@ -24,6 +24,7 @@
 #include "app/performance_run.hpp"
 #include "app/edit_history.hpp"
 #include "app/audio_preferences.hpp"
+#include "app/workshop_session.hpp"
 #include "audio/master_volume.hpp"
 #include "workshop/test_stand.hpp"
 #ifdef ENGINE_VULKAN_VIEW
@@ -103,6 +104,10 @@ namespace {
                 std::size_t(std::ranges::count(map->cover,world::MapTile::trees)));
             std::fprintf(stderr,"Transport: %u road and %u rail segments, %zu index bytes\n",
                 map->roads,map->rails,map->transport.size()*sizeof(std::uint32_t));
+            std::fprintf(stderr,"Map detail: %zu heights, %zu wet route sections (%zu bridge-tagged)\n",
+                std::size_t(std::ranges::count_if(map->buildings,[](auto b){return b.height>0;})),
+                map->crossings.size(),
+                std::size_t(std::ranges::count_if(map->crossings,[](const auto& c){return c.tagged;})));
             return map->roads && map->rails && !map->buildings.empty()
                 && std::ranges::find(map->cover,world::MapTile::water)!=map->cover.end();
         });
@@ -444,12 +449,9 @@ int main(int argc, char** argv) {
         const auto executableDirectory =
             std::filesystem::absolute(std::filesystem::u8path(argv[0]), pathError).parent_path();
         std::filesystem::create_directories(executableDirectory / "avatars", pathError);
-        std::size_t engineIndex = avatarOptions.engine;
         const auto stockEngine = [&](std::size_t index) {
             return engine_document::loadStock(executableDirectory / "engines", index);
         };
-        auto profile = stockEngine(engineIndex);
-        propeller_controls::Setup referencePropeller(profile);
         // The airflow runs on its own thread, following the engine's simulated time; a reset engine restarts
         // it from still air.
         const auto preferencesPath = executableDirectory / "audio-settings.cfg";
@@ -460,13 +462,20 @@ int main(int argc, char** argv) {
         AudioRateGovernor audioRate;
         audioRate.setCeiling(preferences.ceiling);
         double samplePeriod_s = 1 / audioSampleRates_Hz[audioRate.getLevel()];
-        engine_editor::Panel editor(profile.design);
-        engine_editor::EditHistory history;
-        auto engine = createEngine(profile, editor, samplePeriod_s);
+        workshops::Stand active(avatarOptions.engine,stockEngine(avatarOptions.engine),workshops::Radio::from(preferences));
+        auto& engineIndex = active.engineIndex;
+        auto& profile = active.profile;
+        auto& referencePropeller = active.reference;
+        auto& editor = active.editor;
+        auto& history = active.history;
+        auto& engine = active.engine;
+        auto& air = active.air;
+        auto& capture = active.capture;
+        auto& paused = active.paused;
+        auto& failed = active.failed;
+        engine = createEngine(profile, editor, samplePeriod_s);
         auto airflow = createAirflow(profile, engine);
-        Atmosphere air;
         performance::Archive profiles(executableDirectory / "profiles");
-        performance::Run capture;
         engine.setAtmosphere(air);
         airflow->setAtmosphere(air);
         GUI gui;
@@ -500,8 +509,21 @@ int main(int argc, char** argv) {
         elevationTiles.retain(initialTerrain);
         elevationTiles.request(initialTerrain);
         std::vector<world::TileKey> previousVisibleTerrain;
-        engineView->restoreRadio(preferences.powered, preferences.radioVolume, preferences.tuning);
-        WorkshopPower workshopPower = engineView->workshopPower();
+        auto& workshopPower = active.power;
+        engineView->restoreReceiver(preferences.powered,workshopPower,preferences.tuning);
+        std::array<std::unique_ptr<workshops::Stand>,world::workshopLocations.size()> parked;
+        const auto radioPath = [&](std::size_t site) {
+            return executableDirectory / ("radio-" + std::string(world::workshopLocation(site).id) + ".cfg");
+        };
+        const auto saveAudio = [&] {
+            const auto site = engineView->workshopLocationIndex();
+            if (!site) return preferences.save(preferencesPath);
+            // The startup file always contains the home receiver, even when
+            // quitting abroad. Mixer preferences apply at every workshop.
+            auto shared = preferences;
+            parked[0]->radio.apply(shared);
+            return preferences.save(radioPath(site)) && shared.save(preferencesPath);
+        };
         bool radioOn = preferences.powered;
         engine.setWorkshopRadio(radioOn);
         engine.setWorkshopPower(workshopPower);
@@ -528,14 +550,15 @@ int main(int argc, char** argv) {
                 currentAvatar = std::filesystem::weakly_canonical(startAvatar, error);
             }
         }
+#else
+        const auto saveAudio = [&] { return preferences.save(preferencesPath); };
 #endif
 
         // The engine is fully assembled: from here on it runs in real time on its own work thread.
         airflow->start();
-        bool paused = engine.getEngineLayout()->incomplete;
+        paused = engine.getEngineLayout()->incomplete;
         if (!paused) startEngine(engine, samplePeriod_s);
         audio.start(engine, samplePeriod_s, profile.exhaustPipes, profile.hubX_m);
-        bool failed = false;
 #ifdef ENGINE_VULKAN_VIEW
         bool resumeAfterMenu = false;
 #endif
@@ -594,20 +617,70 @@ int main(int argc, char** argv) {
             if (input.atmosphere) air = *input.atmosphere;
 #ifdef ENGINE_VULKAN_VIEW
             if (input.planetViewToggle) engineView->togglePlanetOverview();
+            if (input.returnToWorkshop) engineView->teleportWorkshop(engineView->workshopLocationIndex());
             if (input.flyTo) {
                 engineView->flyTo(input.flyTo->location);
                 destination = input.flyTo->name;
             }
-            if (input.workshopLocationChange) {
+            if (input.workshopLocationChange) try {
                 const auto count = engineView->workshopLocationCount();
                 const auto current = std::ptrdiff_t(engineView->workshopLocationIndex());
                 const auto next = std::size_t((current + input.workshopLocationChange + std::ptrdiff_t(count)) %
                                               std::ptrdiff_t(count));
+                // Validate the new stand before leaving the old one.
+                auto& arrival = parked[next];
+                if (!arrival) {
+                    const auto id = workshops::defaultEngine(avatarOptions.engine,next);
+                    auto receiver = workshops::Radio::preset(next);
+                    if (std::filesystem::exists(radioPath(next)))
+                        receiver = workshops::Radio::from(AudioPreferences::load(radioPath(next)));
+                    auto fresh = std::make_unique<workshops::Stand>(id,stockEngine(id),receiver);
+                    fresh->engine = createEngine(fresh->profile,fresh->editor,samplePeriod_s);
+                    fresh->paused = fresh->engine.getEngineLayout()->incomplete;
+                    arrival = std::move(fresh);
+                }
+                auto nextAirflow = createAirflow(arrival->profile,arrival->engine);
+                nextAirflow->setAtmosphere(arrival->air);
+                startExhaustRecording(arrival->engine,arrival->profile,samplePeriod_s);
+                active.drawing = gui.drawing();
+                active.radio = workshops::Radio::from(preferences);
+                if (savePending) savePending = !saveAudio();
                 engineView->teleportWorkshop(next);
-                const auto location = engineView->workshopLocation();
-                radioLocation = {location.latitude_deg, location.longitude_deg};
+                // Never move an engine while a worker can still read it.
+                audio.stop();
+                if (!stopEngine(engine).empty()) failed=true;
+                airflow->stop();
+                engine.setPropellerAirflowCoupling(nullptr);
+                std::swap(active,*arrival);
+                parked[current]=std::move(arrival);
+                airflow=std::move(nextAirflow);
+                active.radio.apply(preferences);
+                radioOn=preferences.powered;
+                engineView->restoreReceiver(radioOn,workshopPower,preferences.tuning);
+                engine.setWorkshopRadio(radioOn);
+                engine.setWorkshopPower(workshopPower);
+                engine.setAtmosphere(air);
+                airflow->start();
+                if (!paused && !failed) startEngine(engine,samplePeriod_s);
+                audio.start(engine,samplePeriod_s,profile.exhaustPipes,profile.hubX_m);
+                audioRate.settle();
+                gui.restoreDrawing(profile.name,active.drawing);
+                gui.clearHistory();
+                engineView->restoreSelection(editor.relocate(*engine.getEngineLayout()));
+                starterSwitch=0;
+                overspeed=false;
+                overspeedRPM=0;
+                overspeedSampleTime_s=flowStartTime_s=engine.getSimulatedTime_s();
+                flowStartMass_kg=engine.getPipeConnectionTransferredMass_kg(profile.throttle);
+                flowStartFuel_kg=engine.getTotalFuelConsumed_kg();
+                carburettorFlow_kg_s=fuelFlow_kg_s=0;
+                data.manifoldPressure_kPa=data.exhaustTemperature_K=std::numeric_limits<float>::quiet_NaN();
+                status=engineView->workshopLocationName()+" / "+profile.name;
+            } catch (const std::exception& error) {
+                input.workshopLocationChange=0;
+                status=std::string("Workshop transfer failed: ")+error.what();
             }
-            if (input.workshopLocationChange || input.flyTo || wasRemote != engineView->remoteFlight()) {
+            if (input.workshopLocationChange || input.returnToWorkshop || input.flyTo || wasRemote != engineView->remoteFlight()) {
                 wasRemote = engineView->remoteFlight();
                 weather.setLocation(engineView->terrainCenter());
                 engineView->setWeather({});
@@ -1243,7 +1316,9 @@ int main(int argc, char** argv) {
             preferences.powered = radioOn;
             preferences.radioVolume = workshopPower.volume;
             data.workshopPower = workshopPower;
-            float radioSupply = 0;
+            // Stands without an engine electrical system still have a
+            // mains-powered workshop receiver. Modelled buses override it.
+            float radioSupply = 1;
 #endif
             if (const auto electrics = engine.getElectricalStatus()) {
                 const auto parameters = engine.getElectricalParameters();
@@ -1292,7 +1367,7 @@ int main(int argc, char** argv) {
             data.exhaustPressureWave_kPa = audio.getRecentSamples();
             data.status = status;
 #ifdef ENGINE_VULKAN_VIEW
-            engineView->setRadioReception(radioSupply, radio.message(), liveRadio, radio.directory());
+            engineView->setRadioReception(radioSupply, radio.message(), liveRadio, radio.directory(radioLocation));
             preferences.tuning = engineView->radioTuning();
             radio.update(radioOn, !engineView->inMainMenu(), engineView->getRadioFrequency_kHz(), radioSupply,
                          workshopPower.volume*listener.radioReach(), listener, ambience * ambience, engineView->speechCue(),
@@ -1329,7 +1404,7 @@ int main(int argc, char** argv) {
                 saveAfter = now + std::chrono::milliseconds(500);
             }
             if (savePending && now >= saveAfter) {
-                savePending = !preferences.save(preferencesPath);
+                savePending = !saveAudio();
                 if (savePending) {
                     status = "Unable to save audio settings";
                     saveAfter = now + std::chrono::seconds(30);
@@ -1337,7 +1412,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        if (savePending && !preferences.save(preferencesPath))
+        if (savePending && !saveAudio())
             std::fprintf(stderr, "Unable to save audio settings\n");
         audio.stop();
         airflow->stop();

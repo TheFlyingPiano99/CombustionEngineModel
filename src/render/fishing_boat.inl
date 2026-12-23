@@ -174,7 +174,7 @@ void EngineScene::buildFishingBoat(Mesh& mesh) const {
 void EngineScene::buildCanal(Mesh& mesh) const {
     using Water=workshop::CanalWater;
     const float quay=hall.fore_m+2, sea=hall.floor_m-1.2f;
-    constexpr float far=300;
+    const float far=mappedDock ? wakeExtent_m : 300.f;
     constexpr Vector4 canal{0,0,0,-4};
     const auto& patch=boat.water;
     if (!boat.aboard) {

@@ -147,6 +147,7 @@ namespace {
         require(stream.read({}, true, 97500, block).state == State::off, "disconnect on power or mode change");
         std::this_thread::sleep_for(350ms);
         require(requests == 2, "do not contact stations passed while tuning");
+        require(!stream.directory(Location{48,19}),"A new workshop must not inherit the previous directory");
         stream.read(Location{48,19}, true, 99000, block);
         for (int i = 0; i < 200 && !stream.directory(); ++i) std::this_thread::sleep_for(5ms);
         require(stream.directory() && stream.directory()->fm.front().url == "https://far/" && requests == 2,

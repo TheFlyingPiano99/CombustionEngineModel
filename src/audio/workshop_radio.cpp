@@ -290,7 +290,7 @@ namespace workshop_radio {
         const std::scoped_lock lock(impl->mutex);
         impl->controls = {on, audible, frequency_kHz, supply, volume, listener, ambience, speech, live, isFM, location, launch};
     }
-    Dial Player::directory() const { return impl->stream.directory(); }
+    Dial Player::directory(Location receiver) const { return impl->stream.directory(receiver); }
     std::string Player::message() const {
         const std::scoped_lock lock(impl->mutex);
         return impl->status;

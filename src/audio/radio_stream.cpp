@@ -69,8 +69,9 @@ namespace workshop_radio {
         changed.notify_all();
     }
 
-    Dial RadioStream::directory() const {
+    Dial RadioStream::directory(std::optional<Location> receiver) const {
         std::scoped_lock lock(mutex);
+        if (receiver && *receiver != scanned) return {};
         return stations;
     }
 

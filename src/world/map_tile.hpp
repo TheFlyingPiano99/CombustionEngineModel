@@ -1,6 +1,7 @@
 #pragma once
 #include "world/planet_world.hpp"
 #include <bit>
+#include <charconv>
 #include <memory>
 
 namespace world {
@@ -9,6 +10,19 @@ struct MapTile {
     enum Cover : unsigned char { land, grass, trees, water };
     TileKey key;
     std::vector<unsigned char> cover = std::vector<unsigned char>(side*side);
+    // GPU byte: low two bits land cover, upper six signed shore distance
+    // biased by 31.5. Keep cover unmodified for land use / map statistics.
+    std::vector<unsigned char> surface;
+    float wetness(float x,float y) const {
+        const auto sample=[&](int i,int j) {
+            const int k=std::clamp(j,0,side-1)*side+std::clamp(i,0,side-1);
+            return surface.empty() ? float(cover[k]==water) : float(surface[k]>>2)/63;
+        };
+        x-=.5f; y-=.5f;
+        int i=int(std::floor(x)),j=int(std::floor(y));
+        return std::lerp(std::lerp(sample(i,j),sample(i+1,j),x-i),
+                         std::lerp(sample(i,j+1),sample(i+1,j+1),x-i),y-j);
+    }
     struct Building { float u, v, length, width, angle, height; };
     std::vector<Building> buildings;
     // The GPU slot starts with the cover bytes, followed by a compact
@@ -17,6 +31,13 @@ struct MapTile {
     static constexpr int coverWords = side*side/4;
     std::vector<std::uint32_t> transport;
     unsigned roads = 0, rails = 0;
+    struct Point { float x,y; };
+    struct Crossing {
+        std::vector<Point> line; // wet section only, in tile pixels
+        unsigned width;
+        bool rail, tagged;
+    };
+    std::vector<Crossing> crossings;
     bool nearRoute(int x, int y) const {
         return !transport.empty() && transport[(y*bins/side)*bins+x*bins/side]!=0;
     }
@@ -72,9 +93,30 @@ struct Reader {
     }
 };
 
-struct Point { float x,y; };
+using Point=MapTile::Point;
 using Path = std::vector<Point>;
 constexpr int side = MapTile::side;
+
+// Evaluate a narrow distance band against the original subpixel vectors
+// on the tile worker. Walking the major axis keeps long diagonals linear.
+inline void shoreline(MapTile& tile,Point a,Point b,int& budget) {
+    bool swap=std::abs(b.y-a.y)>std::abs(b.x-a.x);
+    if(swap) { std::swap(a.x,a.y); std::swap(b.x,b.y); }
+    if(a.x>b.x) std::swap(a,b);
+    float dx=b.x-a.x,dy=b.y-a.y;
+    if(dx<.0001f) return;
+    if(tile.surface.empty()) tile.surface.resize(side*side,31);
+    for(int i=std::max(0,int(a.x)-2);i<std::min(side,int(b.x)+3);++i) {
+        float u=i+.5f-a.x;
+        int k=int(a.y+dy*std::clamp(u/dx,0.f,1.f));
+        for(int j=std::max(0,k-3);j<=std::min(side-1,k+3);++j) {
+            if(--budget<0) throw std::invalid_argument("Excessive shoreline");
+            float v=j+.5f-a.y,t=std::clamp((u*dx+v*dy)/(dx*dx+dy*dy),0.f,1.f);
+            auto& d=tile.surface[swap ? i*side+j : j*side+i];
+            d=static_cast<unsigned char>(std::min(float(d),16*std::hypot(u-t*dx,v-t*dy)));
+        }
+    }
+}
 
 // Even-odd scan conversion handles islands, lakes with holes and multipart
 // features. Work in tile pixels, clipping the provider's buffered margins.
@@ -85,6 +127,7 @@ inline void fill(MapTile& tile, const std::vector<Path>& paths, MapTile::Cover c
         if (path.size()<3) continue;
         auto a=path.back();
         for (auto b : path) {
+            if(cover==MapTile::water) shoreline(tile,a,b,budget);
             const int lo=std::max(0,int(std::ceil(std::min(a.y,b.y)-.5f)));
             const int hi=std::min(side,int(std::ceil(std::max(a.y,b.y)-.5f)));
             for (int y=lo; y<hi; ++y) {
@@ -154,6 +197,56 @@ struct Routes {
     static unsigned pack(Point p) {
         const auto encode=[](float x){ return unsigned(std::lround(x*16)+32768); };
         return encode(p.x) | (encode(p.y)<<16);
+    }
+    static Point unpack(unsigned p) {
+        return {(int(p&65535)-32768)/16.f,(int(p>>16)-32768)/16.f};
+    }
+
+    // Clip out duplicate provider margins. Do this after ALL layers are
+    // decoded: the transportation layer can precede the water polygons.
+    void crossings(MapTile& tile,int& budget) const {
+        for(size_t i=0;i<segments.size();i+=3) {
+            auto a=unpack(segments[i]),b=unpack(segments[i+1]);
+            unsigned flags=segments[i+2];
+            float lo=0,hi=1;
+            auto clip=[&](float x,float dx) {
+                if(dx==0) return x>=0 && x<side;
+                float l=-x/dx,h=(side-x)/dx;
+                lo=std::max(lo,std::min(l,h));
+                hi=std::min(hi,std::max(l,h));
+                return lo<hi;
+            };
+            if(!clip(a.x,b.x-a.x) || !clip(a.y,b.y-a.y)) continue;
+            auto at=[&](float t){return Point{std::lerp(a.x,b.x,t),std::lerp(a.y,b.y,t)};};
+            auto wet=[&](float t){auto p=at(t);return tile.wetness(p.x,p.y)>=.5f;};
+            const int n=1+int(3*(hi-lo)*std::hypot(b.x-a.x,b.y-a.y));
+            bool inside=wet(lo);
+            float start=lo,prev=lo;
+            for(int j=1;j<=n;++j) {
+                if(--budget<0) throw std::invalid_argument("Excessive route length");
+                float t=std::lerp(lo,hi,float(j)/n);
+                bool now=wet(t);
+                if(inside!=now || (j==n && inside)) {
+                    float l=prev,h=t;
+                    if(inside!=now) for(int k=0;k<6;++k) {
+                        float m=(l+h)*.5f;
+                        if(wet(m)==inside) l=m; else h=m;
+                    }
+                    if(inside) {
+                        Point p=at(start),q=at(h);
+                        bool rail=flags&256,tag=flags&512;
+                        auto& spans=tile.crossings;
+                        if(!spans.empty() && spans.back().rail==rail && spans.back().width==(flags&255) &&
+                           std::hypot(spans.back().line.back().x-p.x,spans.back().line.back().y-p.y)<.01f) {
+                            spans.back().line.push_back(q);
+                            spans.back().tagged|=tag;
+                        } else if(spans.size()<4096) spans.push_back({{p,q},flags&255,rail,tag});
+                    } else start=h;
+                    inside=now;
+                }
+                prev=t;
+            }
+        }
     }
 
     void add(MapTile& tile, const Path& path, int width, bool rail, bool bridge, int& budget) {
@@ -234,7 +327,7 @@ struct Feature {
     Reader geometry{};
     int type=0, extent=0, rank=0, admin=0;
     bool bridge=false,tunnel=false,hidden=false;
-    float height=0;
+    float height=0,renderHeight=0,levels=0;
 };
 
 inline void visitLayer(Reader input,auto accept,auto visit) {
@@ -276,7 +369,22 @@ inline void visitLayer(Reader input,auto accept,auto visit) {
                 else if (k=="subclass") f.subclass=v.text;
                 else if (k=="brunnel") { f.bridge=v.text=="bridge"; f.tunnel=v.text=="tunnel"; }
                 else if (k=="hide_3d") f.hidden=v.number!=0;
-                else if (k=="render_height" && v.number>0 && v.number<1000) f.height=float(v.number);
+                else if (k=="render_height" || k=="height" || k=="building:levels" || k=="levels") {
+                    double h=v.number;
+                    if(!v.text.empty()) {
+                        auto end=v.text.data()+v.text.size();
+                        auto parsed=std::from_chars(v.text.data(),end,h);
+                        if(parsed.ec!=std::errc{}) continue;
+                        std::string_view suffix(parsed.ptr,end);
+                        if(suffix==" ft" || suffix=="ft" || suffix=="'") h*=.3048;
+                        else if(!suffix.empty() && suffix!="m" && suffix!=" m") continue;
+                    }
+                    if(h>0 && h<1000) {
+                        if(k=="height") f.height=float(h);
+                        else if(k=="render_height") f.renderHeight=float(h);
+                        else if(h<250) f.levels=float(h);
+                    }
+                }
                 else if (k=="name" || k=="housenumber") f.local=v.text;
                 else if (k=="name:latin") f.latin=v.text;
                 else if (k=="name:en") f.english=v.text;
@@ -285,6 +393,7 @@ inline void visitLayer(Reader input,auto accept,auto visit) {
                 else if (k=="admin_level" && v.number>0 && v.number<100) f.admin=int(v.number);
             }
         });
+        if(!f.height) f.height=f.renderHeight ? f.renderHeight : 3.1f*f.levels;
         visit(f);
     }
 }
@@ -354,6 +463,14 @@ inline MapData decodeMap(TileKey key, std::string_view bytes) {
                 valid=true;
             }
         });
+        constexpr int side=MapTile::side;
+        if(tile->surface.empty()) tile->surface.resize(side*side,31);
+        for(int i=0;i<side*side;++i) {
+            int d=tile->surface[i];
+            tile->surface[i]=static_cast<unsigned char>(tile->cover[i] |
+                ((tile->cover[i]==MapTile::water ? 32+d : 31-d)<<2));
+        }
+        routes.crossings(*tile,budget);
         routes.finish(*tile);
         return valid ? tile : MapData{};
     } catch (const std::exception&) { return {}; }

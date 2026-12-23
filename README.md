@@ -15,6 +15,12 @@ The top-right counter shows presented frames per second and the process's reside
 
 ## Streaming world
 
+**World → Teleport → Choose hangar** takes you inside a specific workshop, including from free flight or the globe. **Previous** and **Next** cycle through the same list. **Fly to** is different: it moves only the free camera.
+
+The seven workshops are at waterfronts in Budapest, Amsterdam, Hamburg, London, Venice, New Orleans and Singapore. Their stand and mooring coordinates were checked against OpenFreeMap water polygons. The level apron and launch slip are local geometry. Once terrain and map data arrive, the mapped shore and buildings replace the generic canal banks and warehouses.
+
+Each workshop starts with a different stock engine. Changing, editing or running one engine does not affect the others. While away, that workshop's engine and boat are parked, not simulated in the background. Returning during the same session restores the stand, drawing, undo history, fitted boat motor, fishing progress and equipment positions. Save custom engines explicitly to keep them across restarts. Receiver tuning, power, source and volume are saved per hangar; master sound settings are shared.
+
 Press **C** for the free camera. The heading dial shows true north and the second dial points to the nearest workshop. The terrain window follows the camera or boat. A 3×3 detail grid sits inside a wider, lower-resolution elevation mesh. Beyond the hand-built dock, waterways and land cover are sampled from vector tiles; nearby buildings and trees are simplified procedural models. Coverage depends on local mapping and zoom. Map water shares the canal wave shader, not the boat's local wake solver.
 
 Roads and railways come from the same tiles. The terrain shader follows mapped centerlines, with estimated road widths, lane markings, rails and sleepers. Bridges are drawn across water, not modeled as elevated structures. Tunnels are hidden. The hangar and its equipment disappear outside the camera's horizontal streaming radius; clouds fade at the same boundary. Free flight moves the audio listener, not the radio. The radio fades to silence by 120 metres without losing its tuning.

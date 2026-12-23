@@ -1,4 +1,5 @@
 #include "editor/engine_document.hpp"
+#include "app/workshop_session.hpp"
 #include "render/engine_scene.hpp"
 #include "render/pipe_joints.hpp"
 #include <iostream>
@@ -169,6 +170,21 @@ int main(int argc, char** argv) try {
         auto bin=data.at(64*128+64);
         require((bin&255)==2 && data.at(data.at(bin>>8)+2)==(512|9)
                 && data.at(data.at((bin>>8)+1)+2)==(256|4),"GPU route layout must retain bridge and rail attributes");
+        auto river=world::decodeMap(window[1],line("primary","bridge")+line("rail","")+layer("water"));
+        require(river && river->crossings.size()==2 && river->crossings[0].tagged &&
+                river->crossings[1].rail && !river->crossings[1].tagged,
+                "Both tagged and inferred water crossings must survive reversed layer order");
+        require(river->wetness(127.75f,256)<.5f && river->wetness(128.25f,256)>.5f &&
+                std::abs(river->wetness(128,256)-.5f)<.001f,"Shore should interpolate at the vector boundary");
+        auto house=[&](std::string key,std::string val) {
+            return world::decodeMap(window[1],field(26,field(10,"building")+
+                field(18,field(18,std::string{0,0})+std::string{24,3}+polygon)+field(26,key)+
+                field(34,field(10,val))+std::string{40,16,120,2}));
+        };
+        require(house("render_height","27")->buildings.at(0).height==27 &&
+                house("height","18 m")->buildings.at(0).height==18 &&
+                std::abs(house("building:levels","4")->buildings.at(0).height-12.4f)<.01f,
+                "Map heights and level estimates are metres");
     }
     require(world::tileCenter(budapestTile).valid(), "A streamed tile must have a valid globe centre");
     for (std::size_t i = 0; i < world::workshopLocations.size(); ++i) {
@@ -195,6 +211,48 @@ int main(int argc, char** argv) try {
             b.path_m.front()[1]>.01f && b.path_m.front()[1]<.02f,"Elbow must replace both square ends");
     auto scene = std::make_unique<EngineScene>();
     scene->boat.install(std::filesystem::path(argv[1]) / "canal-launch.xml");
+    {
+        const auto dir=std::filesystem::path(argv[1]);
+        const auto launch=dir/"canal-launch.xml";
+        const auto homeBoat=scene->boat.layout;
+        scene->fishing.caught=42;
+        scene->placeEngineer({-3,2},1.5f);
+        const auto makeStand=[&](std::size_t site) {
+            const auto index=workshops::defaultEngine(0,site);
+            auto stand=std::make_unique<workshops::Stand>(index,engine_document::loadStock(dir,index),
+                                                         workshops::Radio::preset(site));
+            stand->engine=stand->profile.assemble(stand->profile.design);
+            return stand;
+        };
+        auto active=makeStand(0);
+        active->engine.setThrottle(.37f);
+        active->radio.powered=true;
+        const auto homeLayout=active->engine.getEngineLayout();
+        for (std::size_t i=1;i<world::workshopLocations.size();++i) {
+            auto next=makeStand(i);
+            scene->teleportWorkshop(i,launch);
+            std::swap(*active,*next);
+            require(active->engineIndex==i && active->engine.getEngineLayout()!=homeLayout &&
+                    !active->radio.powered && active->radio.tuning!=next->radio.tuning,
+                    "Each workshop must have an independent receiver and engine");
+            require(scene->boat.layout && scene->boat.layout!=homeBoat && scene->fishing.caught==0 &&
+                    std::abs(scene->locationAt({}).longitude_deg-world::workshopLocation(i).coordinate.longitude_deg)<1e-6,
+                    "Launch and fishing state must belong to this particular shore");
+            scene->fishing.caught=int(i);
+            scene->placeEngineer({float(i),0},0);
+            scene->boat.time=float(i);
+            scene->teleportWorkshop(0,launch);
+            std::swap(*active,*next);
+            require(active->engine.getEngineLayout()==homeLayout && std::abs(active->engine.getThrottle()-.37f)<1e-5 &&
+                    active->radio.powered && scene->boat.layout==homeBoat && scene->fishing.caught==42 &&
+                    scene->getEngineerFeet_m()[0]==-3,
+                    "Returning must restore the exact engine, tuning and boat");
+        }
+        scene->teleportWorkshop(3,launch);
+        require(scene->boat.time==3 && scene->fishing.caught==3 && scene->getEngineerFeet_m()[0]==3,
+                "Revisiting a foreign berth restores its launch and workshop equipment");
+        scene->teleportWorkshop(0,launch);
+    }
     scene->setEngineerEnabled(false);
     scene->setSmokeLines(false);
     scene->setWing(false);
@@ -255,6 +313,17 @@ int main(int argc, char** argv) try {
                 const auto dock = planner.streamTiles(scene->getGlobalLocation(), 0);
                 scene->evictTerrainTiles(dock);
                 scene->setTerrainTile({dock.front(), 2, {100,100,100,100}});
+                auto shore=std::make_shared<world::MapTile>();
+                shore->key=dock[1];
+                world::MapWindow harbor{};
+                harbor[world::MapTile::slot(shore->key)]=shore;
+                scene->setMapWindow(harbor);
+                scene->build(state);
+                scene->selectScenery({},{});
+                require(scene->mappedShore() && scene->instances()[EngineScene::detailedHouse].empty() &&
+                        scene->rainSurfaceAt(28,0).water && !scene->rainSurfaceAt(65,0).water,
+                        "A streamed shore must keep the landing but replace the artificial canal and wharf");
+                scene->setMapWindow({});
                 const Vector3 flight{6500*u, 4200*u, 150*u};
                 const auto moved = planner.streamTiles(scene->locationAt(flight), 0);
                 require(moved.size() <= 25 && std::ranges::find(moved, dock.front()) == moved.end(),
@@ -306,7 +375,31 @@ int main(int argc, char** argv) try {
                         models[EngineScene::detailedHouse].size()>models[EngineScene::roofHouse].size() &&
                         models[EngineScene::roofHouse].size()>models[EngineScene::blockHouse].size(),
                         "Each LOD must reduce vertex work");
+                const auto card=EngineScene::bakeTree(models[EngineScene::solidTree]);
+                auto opaque=std::ranges::count_if(card,[](auto pixel){return pixel.a!=0;});
+                require(models[EngineScene::solidTree].size()>1500 && opaque>5000 &&
+                        opaque<50000 && !card.front().a,"Tree impostor must be a cutout of the branching model");
+                auto crossing=std::make_shared<world::MapTile>();
+                crossing->key=tile->key;
+                float cx=float(uv[0]*side),cy=float(uv[1]*side);
+                crossing->crossings.push_back({{{cx-40,cy},{cx,cy}},4,true,true});
+                crossing->crossings.push_back({{{cx+40,cy},{cx,cy}},4,true,true});
+                maps[world::MapTile::slot(tile->key)]=crossing;
+                scene->setObserver(flight);
+                scene->setMapWindow(maps);
+                scene->build(state);
                 scene->selectScenery(flight,{});
+                require(!batches[EngineScene::bridgeDeck].empty() && !batches[EngineScene::bridgeRail].empty()
+                        && batches[EngineScene::bridgePier].size()>4,"Long split rail crossings need supports and rails");
+                bool slope=false;
+                for(auto& beam:batches[EngineScene::bridgeDeck]) {
+                    float grade=std::abs(beam.sizeTint.w);
+                    slope|=grade>.005f;
+                    require(grade<.023f,"Railway ramps should be gentle");
+                }
+                require(slope,"Bridge approaches must descend to land");
+                for(auto& pier:batches[EngineScene::bridgePier])
+                    require(std::abs(pier.positionAngle.x-flight.x)>74*u,"Keep the central fairway clear");
                 scene->setMapWindow({});
                 scene->build(state);
                 scene->selectScenery(flight,{});
@@ -334,9 +427,27 @@ int main(int argc, char** argv) try {
                 require(!roof.water && roof.height_m>yard.height_m+13 && edge.height_m>yard.height_m+8 &&
                         !yard.water && canal.water && canal.height_m<yard.height_m &&
                         !scene->rainSurfaceAt(19,0).water,"Rain must land on the arch, overhang, ramp, yard or water");
+                shower.precipitation_mm_h=8;
+                shower.windEast_m_s=11;
+                shower.windNorth_m_s=-9;
                 scene->setWeather(shower);
                 require(scene->rainIntensity()>0,"Liquid precipitation drives water ripples");
-                shower.snowfall_mm_h=3;
+                const auto& wet=scene->build(state);
+                bool sawRain=false,sawSplash=false;
+                for (auto k=scene->getDustVertexStart();k<scene->getGlassVertexStart();++k) {
+                    const auto& v=wet[k];
+                    const bool drop=v.material.x==.45f && v.material.y==.68f && v.material.z==.92f;
+                    const bool splash=v.material.x==.62f && v.material.y==.83f && v.material.z==1;
+                    if (!drop && !splash) continue;
+                    const Vector3 p=Vector3Scale(v.position,1/u);
+                    if (p.x>=-26.4f && p.x<=16.4f && std::abs(p.y)<=15.3f)
+                        require(p.z+.001f>=scene->rainSurfaceAt(p.x,p.y).height_m,
+                                "Crosswind must not push precipitation through the roof");
+                    sawRain |= drop;
+                    sawSplash |= splash && std::abs(p.y)>16 && p.x<15 && std::abs(p.z-yard.height_m)<.2f;
+                }
+                require(sawRain && sawSplash,"A shower must emit streaks and ground-level splash particles");
+                shower.snowfall_mm_h=8;
                 scene->setWeather(shower);
                 require(scene->rainIntensity()==0,"Snow must not produce raindrop rings");
                 const auto home=scene->getGlobalLocation();

@@ -110,7 +110,11 @@ std::optional<Place> PlaceSearch::controls(Rectangle panel) {
     // destructor would wait on the network); discard superseded responses.
     if (pending.valid() && pending.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
         auto reply = pending.get();
-        if (reply.query==query) result=std::move(reply);
+        if (reply.query==query) {
+            result=std::move(reply);
+            // Do not turn the submit key into a choice before the list has been drawn.
+            return {};
+        }
     }
     delay -= frameTime();
     if (result.places.empty()) {
@@ -121,15 +125,22 @@ std::optional<Place> PlaceSearch::controls(Rectangle panel) {
         }
         return {};
     }
+    const auto choose = [&](int index) {
+        Place destination=std::move(result.places[index]);
+        query.clear();
+        result={};
+        selected=0;
+        return destination;
+    };
     const int count = int(result.places.size());
     if (keyPressed(KEY_DOWN)) selected = (selected+1)%count;
     if (keyPressed(KEY_UP)) selected = (selected+count-1)%count;
     for (int i=0;i<count;++i) {
         if (!CheckCollisionPointRec(mouse,row(panel,i))) continue;
         cursor(MOUSE_CURSOR_POINTING_HAND);
-        if (click) return result.places[i];
+        if (click) return choose(i);
     }
-    if (enter) return result.places[selected];
+    if (enter) return choose(selected);
     return {};
 }
 

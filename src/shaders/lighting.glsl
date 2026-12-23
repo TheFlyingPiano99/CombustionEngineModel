@@ -13,7 +13,7 @@ layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
     vec4 ambient;           // w: liquid rain intensity
     vec4 hallMin;           // w: precipitation time in seconds
     vec4 hallMax;           // w: how much of the sky reaches under the roof
-    ivec4 counts;           // x: flames, y: local dock resident
+    ivec4 counts;           // flames, dock resident, mapped apron radius (m), wake extent (m)
     vec4 flamePosition[8];  // w: range
     vec4 flameColor[8];
     vec4 canalWaves[8];     // xy: wave vector, z: phase, w: amplitude in metres
@@ -148,49 +148,73 @@ float rainRings(vec2 metres) {
     return min(.85,sum)*(.48+.48*rain)*(1.-smoothstep(.035,.13,pixelWidth));
 }
 
-vec3 canal(vec3 p, float time) {
-    // Same phases as the water solver. Resolve the short wind ripples
-    // in the highlights only where the projected pixels can represent them.
-    vec2 uv = p.xy;
-    float swell = 0.0, ripple = 0.0;
-    for (int i=0; i<8; ++i) {
-        vec4 m = lighting.canalWaves[i];
-        float phase = dot(m.xy,uv) + m.z;
-        float h = m.w*sin(phase)*(1.0-smoothstep(.7,2.8,fwidth(phase)));
-        if (i<3) swell += h;
-        else ripple += h;
+// Differentiate the solver's Fourier modes in metres, not scene units.
+vec3 waterNormal(vec3 p) {
+    vec2 slope=vec2(0);
+    for (int i=0;i<8;i++) {
+        vec4 m=lighting.canalWaves[i];
+        float phase=dot(m.xy,p.xy)+m.z;
+        slope+=m.xy*m.w*cos(phase)*(1.-smoothstep(.65,2.7,fwidth(phase)));
     }
-    time *= .5;
-    bool dock = lighting.counts.y!=0 && max(abs(p.x),abs(p.y)) < 1055.0;
-    float offshore = dock ? max(0.0, p.x - lighting.hallMax.x) : 25.0;
-    float warp = sin(uv.y * .28 + uv.x * .21 + .61*time)
-               + .35*sin(uv.y * .76 - .83*time);
-    float rolling = sin(uv.x * .87 + warp - .68*time)
-                  + .51*sin(uv.x * 1.53 - uv.y * .19 + .51*time);
-    float bands = smoothstep(-.12, .12, rolling + 18.0*swell);
-    float wake = uv.x * 3.1 + warp * 1.3 + .32*sin(uv.y * 1.14) - 1.04*time;
-    float width = max(.035, fwidth(wake));
-    float detail = 1.0 - smoothstep(.5, 2.4, width);
-    float broken = sin(.48*uv.y + .91*uv.x - .43*time)
-                 + .54*sin(1.37*uv.y - .36*uv.x + .65*time);
-    float crest = smoothstep(.82 - width*.22, .89 + width*.22, sin(wake));
-    float glint = crest * smoothstep(.49, .69, broken) * detail * .58;
-    glint += .18*smoothstep(.00045,.0022,ripple)*smoothstep(.0,.6,broken);
-    // A jade shadow under the quay, blue-green reaches and warm sky flecks.
-    vec3 paint = mix(vec3(.085,.295,.33), vec3(.13,.41,.42), bands);
-    paint = mix(paint, vec3(.19,.49,.49), smoothstep(1.0,1.15,rolling));
-    paint = mix(vec3(.065,.225,.255), paint, smoothstep(7.0,15.0,offshore + warp));
-    paint = mix(paint, vec3(.40,.66,.60), glint);
-    paint = mix(paint, vec3(.86,.85,.66), glint * smoothstep(.99,1.14,broken));
-    paint = mix(vec3(.115,.36,.38), paint, .8);
-    // Short, broken ochre and slate reflections beneath the opposite sheds.
-    float wharf = smoothstep(151.0, 318.0, offshore + 9.0 * rolling);
-    float sheds = sin(.112 * uv.y + .52 * warp + .22 * rolling);
-    vec3 reflection = mix(vec3(.13,.25,.29), vec3(.42,.42,.31), smoothstep(.18,.36,sheds));
-    paint=mix(paint, reflection, wharf * (.43 + .19 * bands));
-    paint=mix(paint,vec3(.78,.93,.97),rainRings(uv/lighting.skyColor.w));
-    float day=smoothstep(-.14,.12,lighting.skyDirection.z);
-    float dusk=1.-smoothstep(.0,.24,abs(lighting.skyDirection.z));
-    vec3 sky=mix(vec3(.045,.054,.11),vec3(1.),day);
-    return paint*sky+dusk*day*(.19+.45*bands+glint)*vec3(.59,.17,.036);
+    return normalize(vec3(-slope*lighting.skyColor.w,1));
+}
+
+// Projected ray in (NDC.x*z, NDC.y*z, view depth), in metres. Only
+// sample the opaque pass; reject water, sky and depth discontinuities.
+vec4 traceWater(sampler2D colorMap, sampler2D depthMap, float z, vec3 delta, float nearM) {
+    if (z>420.) return vec4(0);
+    vec2 size=vec2(textureSize(depthMap,0));
+    vec3 origin=vec3(2.*gl_FragCoord.xy/size-1.,1.)*z;
+    float stepM=max(.12,z*.009);
+    float t=stepM, previous=0.;
+    for(int i=0;i<24;i++) {
+        vec3 q=origin+delta*t;
+        if(q.z<=nearM || any(greaterThanEqual(abs(q.xy),vec2(q.z)))) break;
+        vec2 uv=.5+.5*q.xy/q.z;
+        ivec2 at=min(ivec2(uv*size),ivec2(size)-1);
+        float depth=texelFetch(depthMap,at,0).r;
+        float gap=q.z-nearM/(1.-depth+nearM/9100.);
+        if(gap>0. && depth<1. && texelFetch(colorMap,at,0).a>=0.) {
+            float lo=previous,hi=t;
+            for(int j=0;j<5;j++) {
+                float mid=(lo+hi)*.5;
+                q=origin+delta*mid;
+                uv=.5+.5*q.xy/q.z;
+                at=clamp(ivec2(uv*size),ivec2(0),ivec2(size)-1);
+                depth=texelFetch(depthMap,at,0).r;
+                if(q.z-nearM/(1.-depth+nearM/9100.)>0.) hi=mid; else lo=mid;
+            }
+            q=origin+delta*hi;
+            uv=.5+.5*q.xy/q.z;
+            at=clamp(ivec2(uv*size),ivec2(0),ivec2(size)-1);
+            vec4 hit=texelFetch(colorMap,at,0);
+            depth=texelFetch(depthMap,at,0).r;
+            gap=q.z-nearM/(1.-depth+nearM/9100.);
+            if(hit.a>=0. && depth<1. && gap<.35+.016*q.z && hi>.08) {
+                vec2 edge=min(uv,1.-uv);
+                float fade=smoothstep(.0,.08,min(edge.x,edge.y))*(1.-smoothstep(220.,420.,z));
+                return vec4(hit.rgb,fade);
+            }
+        }
+        previous=t;
+        stepM*=1.24;
+        t+=stepM;
+        if(t>350.) break;
+    }
+    return vec4(0);
+}
+
+vec3 waterLight(vec3 incident, vec3 n, float foam, vec4 hit) {
+    vec3 sun=lighting.skyDirection.xyz;
+    vec3 r=reflect(incident,n);
+    float grazing=1.-clamp(dot(-incident,n),0.,1.);
+    float fresnel=.022+.978*pow(grazing,5.);
+    float day=smoothstep(-.14,.12,sun.z);
+    vec3 irradiance=lighting.skyColor.rgb*(.25+.75*day);
+    vec3 body=mix(vec3(.026,.225,.29),vec3(.07,.38,.38),grazing)*irradiance;
+    vec3 sky=mix(vec3(.68,.81,.89),vec3(.21,.46,.74),smoothstep(0.,.65,r.z))*irradiance;
+    float shine=max(dot(r,sun),0.);
+    sky+=irradiance*smoothstep(-.035,.04,sun.z)*(4.*pow(shine,380.)+.28*pow(shine,24.));
+    vec3 reflected=mix(sky,hit.rgb,hit.a);
+    return mix(mix(body,reflected,.09+.84*fresnel),vec3(.86,.95,.93)*irradiance,clamp(foam,0.,1.));
 }

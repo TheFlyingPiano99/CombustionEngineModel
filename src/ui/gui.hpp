@@ -221,6 +221,7 @@ struct EngineControlInput {
     bool toggleLiveRadio = false;
     std::optional<float> radioLatitude, radioLongitude;
     int workshopLocationChange = 0;
+    bool showWorkshops = false, returnToWorkshop = false;
     bool openPlaceSearch = false;
 #ifdef ENGINE_VULKAN_VIEW
     std::optional<navigation::Place> flyTo;
@@ -410,6 +411,7 @@ private:
     Atmosphere shownAir;
     AudioReading shownAudio;
     EngineDashboardData::WorldReading shownWorld;
+    bool choosingWorkshop = false;
     std::array<DialogState, dialogCount> dialogs{};
     std::vector<Dialog> dialogOrder;              // open dialogs, the topmost last
     int draggedDialog = -1;                       // dialog dragged by its title bar
