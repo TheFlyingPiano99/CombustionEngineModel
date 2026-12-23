@@ -148,6 +148,54 @@ int main(int argc,char** argv) try {
     screw.setWaterInflow(0,0);
     screw.calculateLoads(500);
     require(bollard>underway && underway>0 && -screw.getTorque_Nm()<.01f*bollard,"BET load vs advance and immersion");
+    screw.sampleWaterDisc(1,1,[](float){return 3.f;});
+    screw.calculateLoads(500);
+    float waterTorque=0,waterThrust=0;
+    screw.waterLoads([&](float r,float axial,float tangential){
+        waterTorque+=r*tangential;
+        waterThrust+=axial;
+    });
+    require(std::abs(waterTorque-underway)<.001f && std::abs(waterThrust-screw.getThrust_N())<.001f,
+            "Wet ring reactions must recover shaft torque and thrust");
+    screw.sampleWaterDisc(-.25f*d.propeller.diameter_m,1,[](float r){return 2.f+r;});
+    screw.calculateLoads(500);
+    int wetRings=0;
+    screw.waterLoads([&](float r,float,float){
+        require(r>.25f*d.propeller.diameter_m,"Dry inner blade sections must not drive water");
+        ++wetRings;
+    });
+    require(wetRings>0,"Outer blades must bite even with the hub above water");
+    {
+        workshop::CanalWater pool;
+        pool.follow(0,0);
+        pool.displace(.07f,-.08f,.001f);
+        float volume=0;
+        for(int i=0;i<pool.side;++i) for(int j=0;j<pool.side;++j)
+            volume+=pool.disturbanceCell(i,j).height*pool.dx*pool.dx;
+        require(std::abs(volume-.001f)<1e-7f,"A sub-cell displacement must conserve volume");
+        pool.setBanks([](float x,float){return .49f-.05f*x;});
+        pool.displace(-.5f,0,.002f);
+        pool.advance(.02f);
+        pool.follow(.5f,0);
+        pool.advance(.02f);
+        require(pool.sample(.25f,0).height==0 && pool.sample(-.25f,0).u==0,
+                "A mapped bank must stop wake flux even while the patch translates");
+        Boat coast;
+        coast.install(d);
+        coast.board();
+        coast.heading=0;
+        coast.speed=2;
+        for(int i=0;i<25;++i) coast.advance(.02f,{});
+        float crest=0,trough=0;
+        for(int i=0;i<pool.side;++i) for(int j=0;j<pool.side;++j) {
+            float delta=coast.water.disturbanceCell(i,j).height;
+            if(coast.water.left()+i*pool.dx>coast.x+1) crest=std::max(crest,delta);
+            trough=std::min(trough,delta);
+        }
+        std::cout<<"Coast: crest "<<crest<<" m, trough "<<trough<<" m"<<std::endl;
+        require(coast.load.wet==0 && coast.rpm==0 && crest>.001f && trough<-.001f,
+                "The hull alone must produce a bow wave and drawdown with the screw dry");
+    }
     std::cout<<"Hull: "<<b.hull.mass<<" kg, yaw inertia "<<b.hull.yawInertia<<std::endl;
     require(b.hull.mass>300 && b.hull.mass<400 && b.hull.yawInertia>450,
             "Include structure, outfitting, operator and motor in the mass distribution");
@@ -202,7 +250,8 @@ int main(int argc,char** argv) try {
         partial |= b.load.wet>0 && b.load.wet<1;
         if(i==90) require(b.rpm>1000 && b.load.wet==0,"Dry pull start");
     }
-    std::cout<<"RPM "<<b.rpm<<" speed "<<b.speed<<" m/s, thrust "<<b.load.thrust<<" N, inlet "<<b.inletSpeed<<'\n';
+    std::cout<<"RPM "<<b.rpm<<" speed "<<b.speed<<" m/s, thrust "<<b.load.thrust<<" N, inlet "<<b.inletSpeed
+             <<", heading "<<b.heading<<std::endl;
     require(partial && b.load.wet==1 && b.load.torque>0 && b.speed>1 && b.rpm>1000,"Sustained propulsion");
     require(maxHeave-minHeave>.02f && maxRoll>.01f && maxPitch>.01f, "Wave-driven heave, roll and pitch");
     require(b.heading<1.4f && b.heading>.85f,"Turn under helm without pivoting in place");

@@ -74,6 +74,10 @@ void Car::switchLamps(bool brakePedal) {
 
 void Car::park() {
     driving=ignition=lights=braking=false;
+    water.reset();
+    drowned=false;
+    displaced_m3=intakeDepth=wetTime=0;
+    hydro={};
     parking=true;
     blocked=false;
     x=homeX;
@@ -97,10 +101,11 @@ void Car::park() {
     for(std::size_t m=0;m<engine->getMagnetoCount();++m) engine->setMagnetoEnabled(m,false);
 }
 
-void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air) {
+void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
+                  const WaterEnvironment* environment) {
     if(!engine || !driving || !(dt>0)) return;
     auto& e=*engine;
-    if(k.start) ignition=true;
+    if(k.start && !drowned) ignition=true;
     if(k.stop) ignition=false;
     if(k.park) parking=!parking;
     if(k.lamp) lights=!lights;
@@ -127,8 +132,8 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air) {
     // Belt fan and forward motion supply airflow without a propeller.
     e.setRadiatorRamAirSpeed_m_s(std::hypot(std::max(0.f,speed),rpm*.0035f));
     body.weigh(*e.getBlockMassProperties(),engineX,engineZ,e.getFuelTank_kg());
-    // Map projection is done once per wheel per frame, never at the
-    // combustion solver's time step.
+    // Sample road contact once per wheel per frame; only a nearby
+    // shoreline needs the additional immersed-body probes.
     std::array<Ground,4> ground;
     const float c=std::cos(heading),s=std::sin(heading);
     blocked=false;
@@ -141,15 +146,52 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air) {
     // Streaming can replace a fallback elevation beneath the entire
     // vehicle in one frame. Move it with the tile, not through the springs.
     const float shift=.25f*(ground[0].height+ground[1].height+ground[2].height+ground[3].height)-body.z;
-    if(!blocked && std::abs(shift)>2) {
+    const bool shore=std::ranges::any_of(ground,[](Ground a){return a.nearWater || a.waterDepth>0;});
+    if(shore && !water) {
+        water=std::make_unique<workshop::CanalWater>();
+        if(environment) {
+            water->waves=environment->ambient.waves;
+            water->time=environment->ambient.time;
+            water->translate(environment->datumX,0);
+        }
+    }
+    if(shore && environment) {
+        water->breeze=environment->ambient.breeze;
+        water->follow(x,y);
+        water->setBanks(environment->coverage);
+    }
+    if(!shore && water) {
+        water.reset();
+        displaced_m3=intakeDepth=0;
+        hydro={};
+    }
+    if(!blocked && !shore && std::abs(shift)>2) {
         body.z+=shift;
         for(auto& axle:axles) for(auto& wheel:axle.wheels) wheel.z+=shift;
     }
     remainder+=std::min(dt,.065f);
     constexpr float step_s=.002f;
     while(remainder>=step_s) {
-        step(step_s,k,ground);
-        remainder-=step_s;
+        const int steps=std::min(5,int(remainder/step_s));
+        const float interval=steps*step_s;
+        if(water) waterForces(interval,ground,surface,environment);
+        if(intakeDepth>0) wetTime=std::min(.12f,wetTime+interval);
+        else wetTime=std::max(0.f,wetTime-interval*(drowned?.06f:1.f));
+        if(wetTime>=.12f && !drowned) {
+            drowned=true;
+            ignition=false;
+            e.setStarterEngaged(false);
+            e.setClutchEngaged(false);
+            gearbox.clutchEngagement=0;
+            e.setFuelPumpEnabled(false);
+            e.setElectricLoadSwitch(ElectricDeviceRole::fuelPump,false);
+            e.setElectricLoadSwitch(ElectricDeviceRole::primingPump,false);
+            e.setGeneratorField(false);
+        }
+        if(wetTime==0) drowned=false;
+        for(int i=0;i<steps;++i) step(step_s,k,ground);
+        if(water) water->advance(interval);
+        remainder-=interval;
     }
     const auto status=*e.getElectricalStatus();
     volts=status.busVoltage_V;
@@ -165,6 +207,133 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air) {
     oil=e.getLubricationState()->oilPressure_kPa;
 }
 
+void Car::waterForces(float dt,const std::array<Ground,4>& ground,const Surface& surface,
+                      const WaterEnvironment* environment) {
+    hydro={};
+    displaced_m3=0;
+    const float c=std::cos(heading),s=std::sin(heading);
+    auto east=[&](float a,float b){return x+c*a-s*b;};
+    auto north=[&](float a,float b){return y+s*a+c*b;};
+    auto& pool=*water;
+    pool.follow(x,y);
+    float depth=0;
+    for(auto g:ground) depth=std::max(depth,g.waterDepth);
+    pool.setDepth(std::max(.4f,depth));
+    auto level=[&](float a,float b,Ground g) {
+        return g.waterDepth>0 ? g.height+g.waterDepth+pool.resolved(east(a,b),north(a,b)).height :
+                               -std::numeric_limits<float>::infinity();
+    };
+    auto sample=[&](float a,float b) {
+        const float ex=east(a,b),ny=north(a,b);
+        if(!environment) return level(a,b,surface(ex,ny));
+        if(environment->coverage(ex,ny)<.5f) return -std::numeric_limits<float>::infinity();
+        return environment->elevation(ex,ny)+pool.resolved(ex,ny).height;
+    };
+    const float intakeX=engineX+mount.position_m[0],intakeY=mount.position_m[1];
+    const float inlet=sample(intakeX,intakeY);
+    intakeDepth=std::isfinite(inlet) ? inlet-
+        (body.z+intakeZ+intakeX*body.pitch+intakeY*body.roll+mount.position_m[2]) : 0;
+    // Sample all elements before writing impulses: opposite wheels must
+    // see the same undisturbed time slice. Positions below are body metres.
+    struct Source {float a,b,fx,fy,flux;};
+    std::array<Source,144> sources;
+    size_t count=0;
+    auto load=[&](float a,float b,float z,float fx,float fy,float fz,int wheel=-1) {
+        hydro.forward+=fx;
+        hydro.left+=fy;
+        hydro.yaw+=(a-body.cgX)*fy-b*fx;
+        // step() already applies the road-plane moment of horizontal force.
+        hydro.pitch-=(z-body.z)*fx;
+        hydro.roll-=(z-body.z)*fy;
+        if(wheel>=0) hydro.hubLift[wheel]+=fz;
+        else {
+            hydro.up+=fz;
+            hydro.pitch+=(a-body.cgX)*fz;
+            hydro.roll+=b*fz;
+        }
+    };
+    constexpr float rho=1000,g=9.81f;
+    // Floodable cab and timber tray displace only their solid parts.
+    // Each half section clips independently as the truck pitches or rolls.
+    struct Section { float x,z,length,width,height,solid,drag; };
+    static constexpr Section sections[]{
+        {1.56f,.71f,1.14f,.83f,.72f,.55f,.86f}, // block and radiator
+        {0,.63f,1.58f,.66f,.32f,.65f,.64f},     // transmission
+        {-.65f,.64f,.48f,1.18f,.18f,1,.65f},    // sealed tank
+        {.32f,.91f,1.34f,1.78f,1.43f,.12f,.85f},
+        {-1.75f,.91f,2.7f,2.12f,.21f,.54f,.66f},
+        {1.68f,.36f,.18f,1.42f,.18f,.76f,.91f},
+        {-1.68f,.36f,.18f,1.42f,.18f,.76f,.91f}
+    };
+    for(const auto& part:sections) for(float side:{-1.f,1.f}) {
+        const float a=part.x,b=side*part.width*.25f;
+        const float bottom=body.z+part.z+body.pitch*a+body.roll*b;
+        const float h=std::clamp(sample(a,b)-bottom,0.f,part.height);
+        if(h<=0) continue;
+        const float width=part.width*.5f;
+        const float plan=width*part.length*part.solid;
+        displaced_m3+=plan*h;
+        const auto w=pool.resolved(east(a,b),north(a,b));
+        const float u=speed-yaw*b,v=sway+yaw*a,vz=body.vz+a*body.pitchRate+b*body.rollRate;
+        const float du=u-w.u*c-w.v*s,dv=v+w.u*s-w.v*c;
+        const float q=-.5f*rho*part.drag*h;
+        const float fx=q*width*du*std::abs(du),fy=q*part.length*.5f*dv*std::abs(dv);
+        const float lift=rho*plan*(g*h-.8f*vz*std::abs(vz)*std::min(1.f,h/.1f));
+        load(a,b,bottom+.5f*h,fx,fy,lift);
+        sources[count++]={a,b,fx,fy,h<part.height?-plan*vz:0};
+        for(float end:{-1.f,1.f}) {
+            sources[count++]={a+end*.5f*part.length,b,0,0,end*u*width*h*part.solid};
+            sources[count++]={a,b+end*.5f*width,0,0,end*v*part.length*h*part.solid};
+        }
+    }
+    // Rotating tread elements act as short paddles. The section pressure
+    // opposes normal motion and the lugs drag tangentially; their moment
+    // returns through each differential even when there is no bed contact.
+    constexpr int strips=16;
+    constexpr float angle=6.2831853f/strips;
+    static_assert(5*2*std::size(sections)+4*strips<=144);
+    for(int k=0;k<4;++k) {
+        if(ground[k].waterDepth<=0) continue;
+        const auto& wheel=axles[k/2].wheels[k%2];
+        const float a=longitudinal(k/2),b=lateral(k%2);
+        const float r=wheel.tire.radius(),width=Tire::outerWidth_m;
+        const float h=level(a,b,ground[k])-wheel.z;
+        const float f=std::clamp(h/r,-1.f,1.f);
+        const float area=r*r*(std::acos(-f)+f*std::sqrt(1-f*f));
+        const float volume=.76f*area*width;
+        displaced_m3+=volume;
+        hydro.hubLift[k]+=rho*g*volume;
+        const float cs=std::cos(wheel.steer),sn=std::sin(wheel.steer);
+        for(int i=0;i<strips;++i) {
+            const float nx=std::sin((i+.5f)*angle),nz=-std::cos((i+.5f)*angle);
+            const float wet=std::clamp(.5f+(h-r*nz)/(angle*r),0.f,1.f);
+            if(wet==0) continue;
+            const float px=a+r*nx*cs,py=b+r*nx*sn;
+            const auto w=pool.resolved(east(px,py),north(px,py));
+            const float u=speed-yaw*py,v=sway+yaw*px;
+            const float du=u-c*w.u-s*w.v,dv=v+s*w.u-c*w.v;
+            const float along=cs*du+sn*dv,across=cs*dv-sn*du;
+            const float vn=nx*along+nz*wheel.vz;
+            const float vt=nz*along-nx*wheel.vz+wheel.omega*r;
+            const float strip=r*angle*width*wet;
+            const float normal=-.5f*rho*strip*vn*std::abs(vn)*(vn>0?1.f:.25f);
+            const float shear=-.5f*rho*strip*.13f*vt*std::abs(vt);
+            const float lateral=-.5f*rho*strip*across*std::abs(across);
+            const float axial=nx*normal+nz*shear;
+            const float fx=cs*axial-sn*lateral,fy=sn*axial+cs*lateral;
+            hydro.torque[k]+=r*shear;
+            load(px,py,wheel.z+r*nz,fx,fy,nz*normal-nx*shear,k);
+            sources[count++]={px,py,fx,fy,.76f*strip*(nx*(cs*u+sn*v)+nz*wheel.vz)};
+        }
+    }
+    for(size_t i=0;i<count;++i) {
+        auto [a,b,fx,fy,flux]=sources[i];
+        const float ex=east(a,b),ny=north(a,b);
+        pool.impulse(ex,ny,-dt*(c*fx-s*fy),-dt*(s*fx+c*fy));
+        pool.displace(ex,ny,dt*flux);
+    }
+}
+
 void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground) {
     auto& e=*engine;
     time+=dt;
@@ -173,7 +342,7 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground) {
     const float demand=ignition ? std::max(keys.throttle,std::clamp((720-rpm)*.00032f,0.f,.14f)) : 0;
     throttle+=(demand-throttle)*dt*10;
     e.setThrottle(throttle);
-    e.setStarterEngaged(keys.start && ignition && rpm<450);
+    e.setStarterEngaged(keys.start && ignition && rpm<450 && intakeDepth<=0);
     for(std::size_t m=0;m<e.getMagnetoCount();++m)
         e.setMagnetoEnabled(m,ignition && rpm<3600);
     const float inertia=drive.reflected(axles);
@@ -184,7 +353,7 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground) {
     // Once locked, use the simulator's momentum-conserving transmission.
     const float autoClutch=std::clamp((rpm-480)/460,0.f,1.f);
     float& engagement=gearbox.clutchEngagement;
-    const float target=ratio && !keys.clutch && !parking ? autoClutch : 0;
+    const float target=ratio && !keys.clutch && !parking && !drowned ? autoClutch : 0;
     engagement+=std::clamp(target-engagement,-dt*12,dt*2);
     const float mismatch=e.getCrankshaft()->getSpeed_rad_s()-ratio*shaftSpeed;
     if(e.isClutchEngaged() && (rpm<520 || target==0)) e.setClutchEngaged(false);
@@ -192,13 +361,15 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground) {
     const float capacity=engagement*255;
     const float crankInertia=e.getCrankshaft()->getEffectiveMomentOfInertia_kgm2();
     const float clutch=e.isClutchEngaged()?0:std::clamp(mismatch/(dt*(1/crankInertia+ratio*ratio/inertia)),-capacity,capacity);
-    e.setCrankshaftExternalTorque_Nm(-clutch);
+    // Ingested water arrests the crank, not the wheels of a coasting truck.
+    const float lock=drowned ? std::clamp(e.getCrankshaft()->getSpeed_rad_s()*crankInertia/dt,-550.f,550.f) : 0;
+    e.setCrankshaftExternalTorque_Nm(-clutch-lock);
 
     auto& steering=axles[0].steeringAngle_rad;
     steering+=std::clamp(keys.steer*.55f-steering,-dt*1.35f,dt*1.35f);
     const float c=std::cos(heading),s=std::sin(heading);
-    float fx=-2.2f*speed*std::abs(speed),fy=0,fz=-g*body.mass_kg;
-    float pitch=0,roll=0,turn=0,torque=0,mass=body.mass_kg;
+    float fx=hydro.forward-2.2f*speed*std::abs(speed),fy=hydro.left,fz=hydro.up-g*body.mass_kg;
+    float pitch=hydro.pitch,roll=hydro.roll,turn=hydro.yaw,torque=0,mass=body.mass_kg;
     std::array<float,4> reaction{};
     for(int a=0;a<2;++a) {
         auto& axle=axles[a];
@@ -221,7 +392,7 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground) {
             const float preload=(1+body.cgX/dx)*body.mass_kg*g/(4*shock.springConstant_N_per_m);
             const float spring=shock.load(preload+w.z-.454f-attach,rate);
             const float normal=tire.support(w.z-road.height+tire.sink,w.vz);
-            vertical[i]=normal-spring-hubMass*g;
+            vertical[i]=normal+hydro.hubLift[2*a+i]-spring-hubMass*g;
             fz+=spring;
             pitch+=spring*(dx-body.cgX);
             roll+=spring*dy;
@@ -232,8 +403,8 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground) {
                                     u*cs+v*sn,v*cs-u*sn,w.omega,c*cs-s*sn,s*cs+c*sn);
             const float forward=cs*force.x-sn*force.y,left=sn*force.x+cs*force.y;
             fx+=forward; fy+=left; turn+=(dx-body.cgX)*left-dy*forward;
-            torque+=force.z;
-            reaction[2*a+i]=force.z;
+            reaction[2*a+i]=force.z+hydro.torque[2*a+i];
+            torque+=reaction[2*a+i];
         }
         // A live axle heaves and rolls as one beam, coupling the hubs.
         const float heave=(vertical[0]+vertical[1])/axleMass;
@@ -278,8 +449,14 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground) {
     }
     // Climb and camber forces use the loaded wheel plane.
     const auto height=[&](int i){return ground[i].height-axles[i/2].wheels[i%2].tire.sink;};
-    fx-=mass*g*std::clamp((height(0)+height(1)-height(2)-height(3))/(2*wheelbase),-.8f,.8f);
-    fy-=mass*g*std::clamp((height(0)+height(2)-height(1)-height(3))/(2*Axle::trackWidth_m),-.8f,.8f);
+    float supported=mass*g;
+    if(water) {
+        float normal=0;
+        for(const auto& axle:axles) for(const auto& w:axle.wheels) normal+=w.tire.normal;
+        supported=std::min(supported,normal);
+    }
+    fx-=supported*std::clamp((height(0)+height(1)-height(2)-height(3))/(2*wheelbase),-.8f,.8f);
+    fy-=supported*std::clamp((height(0)+height(2)-height(1)-height(3))/(2*Axle::trackWidth_m),-.8f,.8f);
     body.vz+=dt*fz/body.mass_kg;
     body.z+=dt*body.vz;
     body.pitchRate+=dt*(pitch+.84f*fx)/body.inertiaTensor.m[4];
@@ -291,7 +468,7 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground) {
     sway+=dt*(fy/mass-yaw*speed);
     if(braking && std::hypot(speed,sway)<.06f && std::abs(yaw)<.04f) speed=sway=yaw=0;
     if(blocked) {
-        // Allow backing away from an obstruction, including a shoreline.
+        // Allow backing away from an obstruction.
         if(ground[0].blocked || ground[1].blocked) speed=std::min(speed,0.f);
         if(ground[2].blocked || ground[3].blocked) speed=std::max(speed,0.f);
         sway=yaw=0;

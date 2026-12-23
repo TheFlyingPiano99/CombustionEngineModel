@@ -2476,7 +2476,9 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     glassVertexStart = vertices.size();
     wakeRect={};
     if (renderBoat && boat.aboard && !terrainMesh.empty() &&
-        mappedWater(boatDatumX()+boat.x,boat.y).value_or(false)) buildWake(vertices);
+        mappedWater(boatDatumX()+boat.x,boat.y).value_or(false)) buildWake(vertices,boat.water,boatDatumX());
+    else if(renderTruck && truck.driving && truck.water && !terrainMesh.empty())
+        buildWake(vertices,*truck.water,0);
     sortedGlassStart = vertices.size();
     vertices.insert(vertices.end(), xrayGlassMesh.begin(), xrayGlassMesh.end());
     updateLighting(state);
@@ -4053,6 +4055,12 @@ void EngineScene::buildSmoke() {
 }
 
 std::optional<bool> EngineScene::mappedWater(float east,float north) const {
+    const auto coverage=mappedCoverage(east,north);
+    if(!coverage) return std::nullopt;
+    return *coverage>=.5f;
+}
+
+std::optional<float> EngineScene::mappedCoverage(float east,float north) const {
     // Don't alias a stale atlas slot after crossing a tile or teleporting.
     const auto geo=locationAt(meters(east,north,0));
     const auto key=world::tileFor(geo,world::StreamPolicy{}.localZoom-2);
@@ -4060,7 +4068,7 @@ std::optional<bool> EngineScene::mappedWater(float east,float north) const {
     if(!map || map->key!=key) return std::nullopt;
     const auto uv=world::tileUv(key,geo);
     constexpr int side=world::MapTile::side;
-    return world::waterCoverage(mapWindow,*map,float(uv[0]*side),float(uv[1]*side))>=.5f;
+    return world::waterCoverage(mapWindow,*map,float(uv[0]*side),float(uv[1]*side));
 }
 
 world::Sounding EngineScene::boatDepth() const {
@@ -4124,6 +4132,8 @@ void EngineScene::advanceLaunch(float seconds, workshop::FishingBoat::Controls c
     if(!boat.aboard) return;
     recenterLaunch();
     const float x=boat.x,y=boat.y,heading=boat.heading;
+    boat.water.follow(x-2*std::cos(heading),y-2*std::sin(heading));
+    boat.water.setBanks([&](float a,float b){return mappedCoverage(boatDatumX()+a,b).value_or(1.f);});
     boat.advance(seconds,controls);
     const auto clear=[&](float bx,float by,float angle) {
         const float fx=std::cos(angle),fy=std::sin(angle);

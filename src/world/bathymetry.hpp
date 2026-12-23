@@ -134,7 +134,8 @@ inline float waterCoverage(const MapWindow& maps,const MapTile& map,float x,floa
     return std::lerp(std::lerp(tap(i,j),tap(i+1,j),x-i),std::lerp(tap(i,j+1),tap(i+1,j+1),x-i),y-j);
 }
 
-inline Sounding sounding(const DepthWindow& depths,const MapWindow& maps,TileKey key,float u,float v,float cellMeters) {
+inline Sounding sounding(const DepthWindow& depths,const MapWindow& maps,TileKey key,float u,float v,
+                         float cellMeters,float bankSlope=0) {
     constexpr int n=MapTile::side;
     const auto& map=maps[MapTile::slot(key)];
     if(!map || map->key!=key) return {};
@@ -143,12 +144,10 @@ inline Sounding sounding(const DepthWindow& depths,const MapWindow& maps,TileKey
     const bool sea=!map->ocean.empty() && map->ocean[y*n+x];
     const auto parent=DepthTile::parent(key);
     const auto& data=depths[DepthTile::slot(parent)];
-    if(data && data->key==parent) {
-        float depth=data->sample(((key.x&7)+u)/8,((key.y&7)+v)/8,sea);
-        if(depth>0) return {depth,sea ? Sounding::bathymetry : Sounding::lakeMean};
-    }
-    // No chart: infer a shallow bank and deeper channel from the nearest
-    // mapped dry cell across eight bearings, including across tile edges.
+    const float chart=data && data->key==parent ? data->sample(((key.x&7)+u)/8,((key.y&7)+v)/8,sea) : 0;
+    if(chart>0 && bankSlope==0) return {chart,sea ? Sounding::bathymetry : Sounding::lakeMean};
+    // Infer a channel where charts are missing. For ground contact also
+    // limit coarse chart depths near a bank, even on a deep sea tile.
     float distance=48;
     for(int j=-1;j<=1;++j) for(int i=-1;i<=1;++i) {
         if(!i && !j) continue;
@@ -163,6 +162,28 @@ inline Sounding sounding(const DepthWindow& depths,const MapWindow& maps,TileKey
             }
         }
     }
-    return {std::min(sea ? 35.f : 14.f,.55f+distance*cellMeters*(sea ? .12f : .048f))};
+    const float depth=chart>0 ? chart : std::min(sea ? 35.f : 14.f,.55f+distance*cellMeters*(sea ? .12f : .048f));
+    if(bankSlope>0) return {std::min(depth,bankSlope*(distance-.5f)*cellMeters)};
+    return {depth};
+}
+
+// Interpolate the bed between cell centres so tire contact doesn't step
+// down entire soundings. At the waterline use the finer polygon distance.
+inline float fordDepth(const DepthWindow& depths,const MapWindow& maps,TileKey key,
+                       float u,float v,float cellMeters,float bank) {
+    constexpr int n=MapTile::side;
+    constexpr float slope=.14f;
+    const float x=u*n-.5f,y=v*n-.5f;
+    const int i=int(std::floor(x)),j=int(std::floor(y));
+    const auto tap=[&](int a,int b) {
+        const auto* tile=mapAt(maps,key,a,b);
+        if(!tile) return sounding(depths,maps,key,u,v,cellMeters,slope).meters;
+        return sounding(depths,maps,tile->key,(a+.5f)/n,(b+.5f)/n,cellMeters,slope).meters;
+    };
+    const float bed=std::lerp(std::lerp(tap(i,j),tap(i+1,j),x-i),
+                              std::lerp(tap(i,j+1),tap(i+1,j+1),x-i),y-j);
+    const float ramp=slope*cellMeters*bank/16;
+    const float t=std::clamp((bank-22)/9.5f,0.f,1.f);
+    return std::max(.01f,std::lerp(std::min(ramp,bed),bed,t*t*(3-2*t)));
 }
 } // namespace world

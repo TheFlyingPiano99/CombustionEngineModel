@@ -343,8 +343,9 @@ private:
     void buildRuts(std::vector<EngineSceneVertex>& mesh) const;
     void buildTruckExhaust(std::vector<EngineSceneVertex>& mesh) const;
     std::optional<float> pickVehicle(Vector3 eye,Vector3 direction,size_t first,size_t end) const;
-    void buildWake(std::vector<EngineSceneVertex>& mesh);
+    void buildWake(std::vector<EngineSceneVertex>& mesh,const workshop::CanalWater& patch,float datumX);
     std::optional<bool> mappedWater(float east_m,float north_m) const;
+    std::optional<float> mappedCoverage(float east_m,float north_m) const;
     void recenterLaunch();
     float boatDatumX() const { return hall.fore_m+2; }
     void buildHangarStatic(const EngineSceneState<float>& state);

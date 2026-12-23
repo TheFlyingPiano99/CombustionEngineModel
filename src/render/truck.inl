@@ -62,16 +62,36 @@ Car::Ground EngineScene::truckSurface(float x,float y) const {
         const auto& tile=maps[world::MapTile::slot(key)];
         return tile && tile->key==key && pavementAt(*tile,geo);
     };
-    if(mappedWater(x,y)==true) return {truck.body.z,1,true,true};
-    if(pavement(mapWindow,13) || pavement(buildingWindow,14)) return {h,rain,true};
-    return {h,Mud::moisture(x,y,rain)};
+    const auto key=world::tileFor(geo,13);
+    const auto& map=mapWindow[world::MapTile::slot(key)];
+    bool near=false;
+    if(map && map->key==key) {
+        const auto uv=world::tileUv(key,geo);
+        constexpr int n=world::MapTile::side;
+        const float u=float(uv[0]),v=float(uv[1]);
+        const float bank=(world::waterCoverage(mapWindow,*map,u*n,v*n)-.5f)*63;
+        near=bank>=-20;
+        if(bank>=0) {
+            // Terrain vertices on water represent the free surface, not
+            // the bed. Feather even a deep chart sounding at the shoreline.
+            const float cell=float(world::DepthTile::circumference*std::cos(geo.latitude_deg*std::numbers::pi/180)
+                                   /(world::tileSide(key.zoom)*n));
+            const float depth=world::fordDepth(depthWindow,mapWindow,key,u,v,cell,bank);
+            return {h-depth,.62f,false,false,depth,true};
+        }
+    }
+    if(pavement(mapWindow,13) || pavement(buildingWindow,14)) return {h,rain,true,false,0,near};
+    return {h,Mud::moisture(x,y,rain),false,false,0,near};
 }
 
 void EngineScene::advanceTruck(float seconds,Car::Controls keys) {
     if(!truck.driving || remoteFlight()) return;
     auto air=weather.valid ? weather.atmosphere() : Atmosphere{};
     air.temperature_C=std::max(-70.f,air.temperature_C);
-    truck.advance(seconds,keys,[&](float x,float y){return truckSurface(x,y);},air);
+    const Car::WaterEnvironment water{boat.water,boatDatumX(),
+        [&](float x,float y){return mappedCoverage(x,y).value_or(0.f);},
+        [&](float x,float y){return terrainHeightAt(meters(x,y,0))/unitsPerMeter;}};
+    truck.advance(seconds,keys,[&](float x,float y){return truckSurface(x,y);},air,&water);
 }
 
 Matrix EngineScene::TruckBeam::shadowMatrix() const {
@@ -181,6 +201,7 @@ void EngineScene::buildTruck(Mesh& mesh) {
                           Vector3Transform(v,MatrixRotateXYZ({a[0],a[1],a[2]})));
     };
     box(mesh,motor({}),{.39f,.23f,.23f},casting);
+    bar(motor({0,0,.21f}),motor({0,0,Car::intakeZ-Car::engineZ}),.067f,iron);
     for(int i=0;i<2;++i) {
         float side=i?1.f:-1.f;
         box(mesh,motor({0,side*.21f,.206f}),{.354f,.132f,.115f},iron,MatrixRotateX(-side*.785f));
@@ -249,7 +270,8 @@ void EngineScene::buildTruck(Mesh& mesh) {
                     {.017f,.012f,.017f},trim);
             }
             place(first,turn,centre);
-            if(t.driving && tire.sink>.009f && tire.slip>.4f) {
+            if(t.driving && tire.sink>.009f && tire.slip>.4f &&
+               !(t.water && mappedWater(centre.x,centre.y).value_or(false))) {
                 first=mesh.size();
                 for(int j=0;j<6;++j) {
                     const float age=std::fmod(t.time+.079f*j,.47f);
@@ -270,7 +292,7 @@ void EngineScene::buildRuts(Mesh& mesh) const {
     const int cx=Mud::index(truck.x),cy=Mud::index(truck.y);
     for(int y=cy-55;y<=cy+55;++y) for(int x=cx-55;x<=cx+55;++x) {
         const auto* rut=truck.soil.rut(x,y);
-        if(!rut) continue;
+        if(!rut || (truck.water && mappedWater(x*Mud::spacing,y*Mud::spacing).value_or(false))) continue;
         auto point=[&](int i,int j,float h) {
             Vector3 v=meters(i*Mud::spacing,j*Mud::spacing,h);
             v.z+=terrainHeightAt(v);
@@ -301,6 +323,11 @@ void EngineScene::buildTruckExhaust(Mesh& mesh) const {
     const auto wind=Vector3Transform({weather.windEast_m_s,weather.windNorth_m_s,0},MatrixRotateZ(-truck.heading));
     for(float side:{-1.f,1.f}) {
         auto exit=Vector3Transform({Car::pipeEnd,.486f*side,.506f},tilt);
+        if(truck.water) {
+            const auto outlet=Vector3Transform(exit,rot);
+            const auto bed=truckSurface(truck.x+outlet.x,truck.y+outlet.y);
+            if(bed.waterDepth>0 && truck.body.z+exit.z<bed.height+bed.waterDepth) continue;
+        }
         for(int j=0;j<12;++j) {
             float age=std::fmod(truck.time+.077f*j,.924f);
             float jet=1-std::exp(-age*5);

@@ -130,8 +130,9 @@ void FishingBoat::advance(float dt, Controls k) {
 void FishingBoat::stepHull(float dt, float paddle) {
     auto& e=motor->engine;
     auto* screw=e.getDriveshaft()->getPropeller();
-    water.follow(x,y);
     const float fx=std::cos(heading),fy=std::sin(heading);
+    // Keep the bow in the undamped region and leave more grid astern.
+    water.follow(x-2*fx,y-2*fy);
     const auto body=attitude();
     const auto cg=Vector3Transform(hull.cg,body);
     const float z0=heave+hull.cg.z;
@@ -153,12 +154,13 @@ void FishingBoat::stepHull(float dt, float paddle) {
     // Evaluate every panel against the same water state. Otherwise port
     // would see the wake from starboard during the very same time step.
     reactions.clear();
+    const auto react=[&](Vector3 r,Vector3 push,float volume=0.f) {
+        reactions.push_back({world(r),{-dt*(fx*push.x-fy*push.y),-dt*(fy*push.x+fx*push.y)},volume});
+    };
     const auto apply=[&](Vector3 r,Vector3 push,bool reaction=true) {
         force=Vector3Add(force,push);
         moment=Vector3Add(moment,Vector3CrossProduct(r,push));
-        if (reaction) {
-            reactions.push_back({world(r),{-dt*(fx*push.x-fy*push.y),-dt*(fy*push.x+fx*push.y)}});
-        }
+        if (reaction) react(r,push);
     };
     // Couple the spring-mounted screw to the incoming water at the
     // hydrodynamic substep, not at the (much slower) render rate.
@@ -169,18 +171,43 @@ void FishingBoat::stepHull(float dt, float paddle) {
         const auto axis=Vector3Transform(Vector3Transform({-1,0,0},motorRotation()),body);
         const auto localHub=screwPosition();
         const auto hub=Vector3Subtract(Vector3Transform(localHub,body),cg);
-        const auto inlet=current(world(Vector3Add(hub,Vector3Scale(axis,.35f))));
         const float h=current(world(hub)).z-z0-hub.z;
         const float discVertical=std::max(.01f,std::hypot(axis.x,axis.y));
         const float f=std::clamp(2*h/(propeller.diameter_m*discVertical),-1.f,1.f);
         load.wet=(std::acos(-f)+f*std::sqrt(1-f*f))/pi;
         const auto v=Vector3Add(velocity(hub),Vector3Transform(motor->hubVelocity,body));
-        const Vector3 relative{v.x-inlet.x,v.y-inlet.y,v.z};
-        inletSpeed=Vector3DotProduct(relative,axis);
-        screw->setWaterInflow(load.wet,load.wet>0 ? inletSpeed : Vector3DotProduct(v,axis));
-        const float length=std::clamp(h/std::max(.01f,axis.z),0.f,shaft);
-        const auto cross=Vector3Subtract(relative,Vector3Scale(axis,inletSpeed));
-        const auto shaftDrag=Vector3Scale(cross,-.5f*rho*1.1f*.026f*length*Vector3Length(cross));
+        const Vector3 across=Vector3Normalize({-axis.y,axis.x,0});
+        // Sample upstream of the propeller's own deposition stencil.
+        // Scale the offset with disc size and the grid resolution.
+        const float upstream=std::max(CanalWater::dx,2*propeller.diameter_m);
+        const auto ahead=Vector3Add(hub,Vector3Scale(axis,upstream));
+        inletSpeed=screw->sampleWaterDisc(h,discVertical,[&](float radius) {
+            if(load.wet==0) return Vector3DotProduct(v,axis);
+            float advance=0;
+            for(float side:{-1.f,1.f}) {
+                const auto p=world(Vector3Add(ahead,Vector3Scale(across,side*radius)));
+                const auto flow=water.resolved(p.x,p.y);
+                advance+=.5f*Vector3DotProduct(Vector3Subtract(v,
+                    {fx*flow.u+fy*flow.v,fx*flow.v-fy*flow.u,0}),axis);
+            }
+            return advance;
+        });
+        // The shaft crosses the surface at a different point than the
+        // blades. Integrate its own transverse slip against the local flow.
+        const int spans=std::max(1,int(std::ceil(shaft/CanalWater::dx)));
+        const float ds=shaft/spans;
+        for(int i=0;i<spans;++i) {
+            const float distance=(i+.5f)*ds;
+            const auto r=Vector3Add(hub,Vector3Scale(axis,distance));
+            const auto p=world(r);
+            const auto w=water.resolved(p.x,p.y);
+            const float wet=std::clamp(.5f+(w.height-z0-r.z)/std::max(.026f,ds*std::abs(axis.z)),0.f,1.f);
+            if(!wet) continue;
+            const auto motion=Vector3Add(velocity(r),Vector3Scale(Vector3Transform(motor->hubVelocity,body),1-(i+.5f)/spans));
+            const auto slip=Vector3Subtract(motion,{w.u*fx+w.v*fy,w.v*fx-w.u*fy,0});
+            const auto cross=Vector3Subtract(slip,Vector3Scale(axis,Vector3DotProduct(slip,axis)));
+            apply(r,Vector3Scale(cross,-.5f*rho*1.1f*.026f*ds*wet*Vector3Length(cross)/steps));
+        }
 
         const float omega=e.getDriveshaftSpeed_rad_s();
         if (pull>0) {
@@ -207,8 +234,16 @@ void FishingBoat::stepHull(float dt, float paddle) {
         load.torque+=torque;
         // The spinning shaft points aft, opposite the direction of thrust.
         moment=Vector3Add(moment,Vector3Scale(axis,torque));
-        apply(hub,Vector3Scale(axis,thrust),load.wet>0);
-        apply(Vector3Add(hub,Vector3Scale(axis,length*.5f)),Vector3Scale(shaftDrag,1.f/steps));
+        apply(hub,Vector3Scale(axis,thrust),false);
+        // Distribute each ring's wet thrust and the resolved horizontal
+        // component of the swirl couple rather than one point jet.
+        screw->waterLoads([&](float radius,float axial,float tangential) {
+            for(float side:{-1.f,1.f}) {
+                const auto arm=Vector3Scale(across,side*radius);
+                const auto swirl=Vector3Scale(Vector3CrossProduct(axis,across),side*tangential);
+                react(Vector3Add(hub,arm),Vector3Scale(Vector3Add(Vector3Scale(axis,axial),swirl),.5f/steps));
+            }
+        });
     }
     rotor.propellerPitchOffset_rad=screw->getPitchOffset_rad();
     if (paddle) apply({-1.6f,0,-z0},{62*paddle*std::cos(steer),-62*paddle*std::sin(steer),0});
@@ -221,7 +256,7 @@ void FishingBoat::stepHull(float dt, float paddle) {
     const auto vertex=[&](Vector3 point) {
         const auto r=Vector3Subtract(Vector3Transform(point,body),cg);
         const auto p=world(r);
-        return Vertex{r,water.surface(p.x,p.y).height-z0-r.z};
+        return Vertex{r,water.resolved(p.x,p.y).height-z0-r.z};
     };
     const auto loadPanel=[&](Vertex a,Vertex b,Vertex c) {
         const auto area=Vector3Scale(Vector3CrossProduct(Vector3Subtract(b.r,a.r),Vector3Subtract(c.r,a.r)),.5f);
@@ -234,26 +269,52 @@ void FishingBoat::stepHull(float dt, float paddle) {
         const auto weighted=Vector3Add(Vector3Add(Vector3Scale(a.r,a.depth),Vector3Scale(b.r,b.depth)),
                                        Vector3Scale(c.r,c.depth));
         const auto r=Vector3Scale(Vector3Add(Vector3Scale(centre,3),Vector3Scale(weighted,1/sum)),.25f);
-        const float vz=velocity(r).z;
-        const float damping=std::min(1.f,depth/.06f)*vz*(.82f+.5f*std::abs(vz));
-        apply(r,{0,0,rho*(-g*depth*area.z-damping*std::abs(area.z))},false);
-
-        // Both sides contribute half of their vertical silhouette. Give
-        // the water the opposite drag impulse at the actual wet panel.
+        // Hydrostatic pressure is normal to the skin, including on the
+        // transom. Static buoyancy is NOT a horizontal momentum source.
+        apply(r,Vector3Scale(area,-rho*g*depth),false);
+        const auto p=world(centre);
+        const auto w=water.resolved(p.x,p.y);
+        const auto motion=velocity(centre);
+        const auto rel=Vector3Subtract(motion,{w.u*fx+w.v*fy,w.v*fx-w.u*fy,0});
+        const auto normal=Vector3Normalize(area);
+        const float vn=Vector3DotProduct(rel,normal);
+        const auto tangent=Vector3Subtract(rel,Vector3Scale(normal,vn));
+        // Local form pressure on the leading surface, skin friction and
+        // crossflow lift of the submerged section at oblique incidence.
+        auto dynamic=Vector3Scale(area,-.5f*rho*vn*std::abs(vn)*(vn>0?.85f:.16f));
+        dynamic=Vector3Add(dynamic,Vector3Scale(tangent,-.5f*rho*.005f*
+                                 Vector3Length(area)*Vector3Length(tangent)));
         const float sideArea=.5f*std::abs(area.y);
         const float planArea=std::abs(area.z);
-        const auto relativeFlow=Vector3Subtract(velocity(centre),current(world(centre)));
-        const float u=relativeFlow.x, vSide=relativeFlow.y;
-        const float lateral=-.5f*rho*sideArea*vSide*(1.35f*std::abs(vSide)+.95f*std::abs(u));
-        const float resistance=-.5f*rho*planArea*u*(.004f+.009f*std::abs(u)+.00065f*u*u);
-        apply(centre,{resistance,lateral,0});
+        dynamic.y-=.5f*rho*sideArea*rel.y*(1.1f*std::abs(rel.y)+.95f*std::abs(rel.x));
+        dynamic.z-=rho*planArea*std::min(1.f,depth/.06f)*rel.z*.82f;
+        apply(centre,dynamic,false);
+        react(centre,dynamic,dt*Vector3DotProduct(area,motion));
         const float entrained=pi*rho*depth*sideArea;
         addedSway+=entrained;
         addedYaw+=entrained*centre.x*centre.x;
         wetted+=planArea;
     };
-    for (const auto& panel : LaunchHull::panels()) {
-        if (!panel.exterior()) continue;
+    // Subdivide the actual exterior once, retaining its exact winding
+    // and seams. Long chine panels must not skip whole water cells.
+    static const auto elements=[] {
+        std::vector<LaunchHull::Panel> result;
+        const auto split=[&](auto& self,LaunchHull::Panel p)->void {
+            if(std::max({Vector3DistanceSqr(p.a,p.b),Vector3DistanceSqr(p.b,p.c),
+                         Vector3DistanceSqr(p.c,p.a)})<.45f*.45f) {
+                result.push_back(p);
+                return;
+            }
+            const auto ab=Vector3Lerp(p.a,p.b,.5f),bc=Vector3Lerp(p.b,p.c,.5f),ca=Vector3Lerp(p.c,p.a,.5f);
+            self(self,{p.a,ab,ca,p.finish});
+            self(self,{ab,p.b,bc,p.finish});
+            self(self,{ca,bc,p.c,p.finish});
+            self(self,{ab,bc,ca,p.finish});
+        };
+        for(const auto& p:LaunchHull::panels()) if(p.exterior()) split(split,p);
+        return result;
+    }();
+    for (const auto& panel : elements) {
         const Vertex points[]{vertex(panel.a),vertex(panel.b),vertex(panel.c)};
         Vertex wet[4];
         int n=0;
@@ -267,8 +328,10 @@ void FishingBoat::stepHull(float dt, float paddle) {
         for (int i=2;i<n;++i) loadPanel(wet[0],wet[i-1],wet[i]);
     }
 
-    for (const auto& [p,impulseXY] : reactions)
+    for (const auto& [p,impulseXY,volume] : reactions) {
         water.impulse(p.x,p.y,impulseXY.x,impulseXY.y);
+        if(volume!=0) water.displace(p.x,p.y,volume);
+    }
 
     // Rigid body in surge/sway/heave and roll/pitch/yaw. Rotate the velocity
     // into the new heading instead of snapping its direction to the keel.

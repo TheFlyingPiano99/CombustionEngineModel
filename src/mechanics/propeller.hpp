@@ -356,8 +356,30 @@ public:
     // A stationary test tank defaults to a fully submerged screw. The launch
     // supplies disc immersion and axial speed from the swivel and hull motion.
     void setWaterInflow(T wet, T axial) {
-        immersion = std::clamp(wet,T(0),T(1));
-        waterAdvance = axial;
+        for(auto& s:stations) {
+            s.wet=std::clamp(wet,T(0),T(1));
+            s.advance=axial;
+        }
+    }
+
+    // Wet arc fraction at each blade station, not one density for the
+    // whole disc. Average the revolutions unresolved by the water grid.
+    T sampleWaterDisc(T signedDepth,T verticalScale,const auto& inflow) {
+        T area{}, flow{};
+        for(auto& s:stations) {
+            const T f=signedDepth/std::max(T(1e-8),s.radius_m*verticalScale);
+            s.wet=f>=1 ? T(1) : f<=-1 ? T(0) : std::acos(-f)/std::numbers::pi_v<T>;
+            s.advance=inflow(s.radius_m);
+            area+=s.area_m2*s.wet;
+            flow+=s.area_m2*s.wet*s.advance;
+        }
+        return area>0 ? flow/area : T(0);
+    }
+    void waterLoads(const auto& emit) const {
+        for(const auto& s:stations) if(s.wet>0) {
+            const T share=T(1000)*s.wet/std::lerp(p.airDensity_kg_m3,T(1000),s.wet);
+            emit(s.radius_m,s.thrust_N*share,s.tangential_N*share);
+        }
     }
 
     // Element forces at shaft speed omega with the current inflow.
@@ -373,9 +395,9 @@ public:
             // vi^2+(Va+k)*vi-k*(U*tan(beta)-Va)=0. Keep profile drag even
             // near zero slip; when towed faster than pitch speed the screw
             // can drive the shaft instead of braking it.
-            const T density = std::lerp(p.airDensity_kg_m3,T(1000),immersion);
-            const T va = sense*waterAdvance;
             for (auto& s : stations) {
+                const T density = std::lerp(p.airDensity_kg_m3,T(1000),s.wet);
+                const T va = sense*s.advance;
                 const T u = spin*s.radius_m;
                 const T beta = s.pitchAngle_rad + pitchOffset_rad;
                 const T slip = u*std::tan(beta) - va;
@@ -587,6 +609,7 @@ private:
     }
 
     struct Station {
+        T wet=T(1), advance{};
         T fraction{};
         T radius_m{};
         T width_m{};
@@ -658,7 +681,6 @@ private:
     double time_s = 0;
     T averagedTime_s = T(0);
     T hubX_m = T(0);
-    T immersion = T(1), waterAdvance = T(0);
     T speed_rad_s = T(0);
     T thrust_N = T(0);
     T torque_Nm = T(0);

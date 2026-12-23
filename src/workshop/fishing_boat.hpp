@@ -65,7 +65,7 @@ private:
     Vector2 travelRemainder{};
     Matrix swivel() const;
     void stepHull(float dt, float paddle);
-    struct Reaction { Vector2 position, impulse; };
+    struct Reaction { Vector2 position, impulse; float volume=0; };
     std::vector<Reaction> reactions;
     struct Motor;
     std::unique_ptr<Motor> motor;

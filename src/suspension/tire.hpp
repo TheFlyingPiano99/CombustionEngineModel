@@ -34,11 +34,13 @@ struct Tire {
         const float speed=std::abs(vx);
         const float wet=g.saturation;
         const float patch=area();
-        const float target=g.paved ? 0.f : soil.compress(x,y,now,dt,wet,normal/std::max(.01f,patch),
+        const float target=g.paved ? 0.f : g.waterDepth>0 ? .045f*wet :
+                               soil.compress(x,y,now,dt,wet,normal/std::max(.01f,patch),
                                                        slip,forwardX,forwardY);
         sink+=(target-sink)*std::min(1.f,dt*(12+speed*3));
+        if(g.waterDepth>0) mudDepth_m*=std::max(0.f,1-dt*(1+speed));
         if(normal<=0) return {};
-        const float pickup=g.paved ? 0.f : wet*(.25f+std::min(1.f,slip))*(treadDepth_m-mudDepth_m);
+        const float pickup=g.paved || g.waterDepth>0 ? 0.f : wet*(.25f+std::min(1.f,slip))*(treadDepth_m-mudDepth_m);
         mudDepth_m=std::clamp(mudDepth_m+dt*(pickup-mudDepth_m*((g.paved?.45f:.035f)*speed+
                        .002f*omega*omega)),0.f,treadDepth_m);
         float grip=g.paved ? (.88f-.32f*wet)*normal :
@@ -50,7 +52,7 @@ struct Tire {
         // Bound the impulse by that needed to spin the wheel to road speed.
         const float f=std::min((polar+1.3f)/(dt*radius()*radius()),
             grip*std::tanh(10*shear/scale)/std::max(.001f,shear)*(1-.13f*std::min(1.f,shear/scale)));
-        const float depth=g.paved?0.f:Mud::puddle(wet);
+        const float depth=g.paved || g.waterDepth>0 ? 0.f:Mud::puddle(wet);
         const float drag=normal*(g.paved?.015f:.035f+.52f*std::max(0.f,sink)+.25f*depth)
                          +.5f*1000*.8f*outerWidth_m*depth*vx*vx;
         return {f*dv-drag*std::tanh(vx*3),-f*.82f*vy,-f*dv*radius()};

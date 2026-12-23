@@ -799,7 +799,7 @@ struct VulkanEngineView::Impl {
             transferTruck(false,gui);
             return;
         }
-        if(hit[GLFW_KEY_HOME] && std::abs(t.speed)<.6f) {
+        if(hit[GLFW_KEY_HOME] && (t.drowned || std::abs(t.speed)<.6f)) {
             t.park();
             t.settle(scene.truckSurface(t.x,t.y).height);
             t.driving=true;
@@ -843,6 +843,7 @@ struct VulkanEngineView::Impl {
         }
         std::snprintf(line,sizeof(line),"SINK %.0f CM    TREAD MUD %.1f MM    CLUTCH %.0f%%    %s",
             sink*100,mud*250,t.gearbox.clutchEngagement*100,
+            t.drowned?"FLOODED: HOME TO RECOVER":t.intakeDepth>0?"INTAKE UNDER WATER":
             t.blocked?"OBSTRUCTION":t.rpm<400?"HOLD P TO START":t.parking?"SPACE: RELEASE BRAKE":
             t.gearbox.currentGear==0?"E: FIRST   Q: REVERSE":"");
         text(line,{32,88},15,cream);
@@ -2151,8 +2152,9 @@ struct VulkanEngineView::Impl {
         u.skyColor = {light.skyColor.x, light.skyColor.y, light.skyColor.z, test_stand::unitsPerMeter};
         u.ambient = {light.ambient.x, light.ambient.y, light.ambient.z, scene.rainIntensity()};
         u.hallMin = {light.hallMin.x, light.hallMin.y, light.hallMin.z - 1, float(std::fmod(scene.weatherSeconds(),1000.))};
-        const auto& water = scene.boat.water;
-        const float quay = light.hallMax.x + 2 * test_stand::unitsPerMeter;
+        const bool ford=scene.truck.driving && scene.truck.water && !scene.remoteFlight();
+        const auto& water = ford ? *scene.truck.water : scene.boat.water;
+        const float quay = ford ? 0.f : light.hallMax.x + 2 * test_stand::unitsPerMeter;
         for (size_t i = 0; i < water.waves.modes.size(); ++i) {
             const auto& m = water.waves.modes[i];
             const float kx = m.kx/test_stand::unitsPerMeter;
@@ -2754,6 +2756,7 @@ struct VulkanEngineView::Impl {
             const float units=test_stand::unitsPerMeter;
             const float angle=scene.truck.heading+truckOrbit;
             target=Vector3Add(scene.truckPosition(),{0,0,1.22f*units});
+            if(scene.truck.water) target.z=std::max(target.z,scene.terrainHeightAt(target));
             distance=truckZoom*units;
             auto arm=Vector3{-std::cos(angle)*std::cos(truckHeight),-std::sin(angle)*std::cos(truckHeight),
                              std::sin(truckHeight)};

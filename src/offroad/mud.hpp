@@ -10,6 +10,9 @@ public:
     struct Ground {
         float height = 0, saturation = 0;
         bool paved = false, blocked = false;
+        // On mapped water height is the bed, not the free surface.
+        float waterDepth=0;
+        bool nearWater=false;
     };
     struct Cell {
         int x = 0, y = 0;

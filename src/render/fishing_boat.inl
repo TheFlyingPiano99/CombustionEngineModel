@@ -181,11 +181,10 @@ void EngineScene::buildFishingBoat(Mesh& mesh) const {
 
 // Replace just the moving solver footprint on the mapped surface.
 // Its normal attribute carries the terrain atlas UV for shoreline clipping.
-void EngineScene::buildWake(Mesh& mesh) {
+void EngineScene::buildWake(Mesh& mesh,const workshop::CanalWater& patch,float datumX) {
     using Water=workshop::CanalWater;
-    const auto& patch=boat.water;
     constexpr float size=(Water::side-1)*Water::dx;
-    const float x0=boatDatumX()+patch.left(),y0=patch.bottom();
+    const float x0=datumX+patch.left(),y0=patch.bottom();
     const auto first=mesh.size();
     wakeRect={x0,y0,x0+size,y0+size};
     std::array<EngineSceneVertex,Water::side> row{};
@@ -215,7 +214,8 @@ void EngineScene::buildWake(Mesh& mesh) {
             const float fade=std::clamp((radius-std::hypot(i*Water::dx-radius,j*Water::dx-radius))/1.5f,0.f,1.f);
             p.z=interpolate(cell[0].position.z,cell[1].position.z,cell[2].position.z,cell[5].position.z)
                 +unitsPerMeter*fade*w.height;
-            const EngineSceneVertex point{p,uv,{fade*w.height,fade*w.u,fade*w.v,-5}};
+            const auto wake=patch.disturbanceCell(i,j);
+            const EngineSceneVertex point{p,uv,{fade*wake.height,fade*wake.u,fade*wake.v,-5}};
             if (i && j)
                 mesh.insert(mesh.end(),{previous,row[i],point,previous,point,row[i-1]});
             previous=row[i];

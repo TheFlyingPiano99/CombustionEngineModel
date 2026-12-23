@@ -3,6 +3,7 @@
 #include "car/manual_gear.hpp"
 #include "suspension/drive_connection.hpp"
 #include "engine/combustion_engine.hpp"
+#include "workshop/canal_water.hpp"
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -11,6 +12,14 @@ class Car {
 public:
     using Ground = Mud::Ground;
     using Surface = std::function<Ground(float,float)>;
+    // Panel probes need only the free surface. Reserve bed soundings,
+    // pavement and obstacle queries for the four tire contacts.
+    struct WaterEnvironment {
+        const workshop::CanalWater& ambient;
+        float datumX;
+        std::function<float(float,float)> coverage;
+        std::function<float(float,float)> elevation;
+    };
     struct Controls {
         float throttle=0, steer=0, brake=0;
         int shift=0;
@@ -26,6 +35,10 @@ public:
     DriveConnection drive;
     std::array<Axle,2> axles;
     Mud soil;
+    std::unique_ptr<workshop::CanalWater> water;
+    float displaced_m3=0, intakeDepth=0;
+    bool drowned=false;
+    static constexpr float intakeZ=engineZ+.39f;
     float x=homeX,y=homeY,heading=3.14159265f,speed=0,sway=0,yaw=0;
     float throttle=0,rpm=0,fuel=0,volts=0,battery=0,amps=0,oil=0,coolant=0;
     enum class Lamp { head, tail, stop, reverse };
@@ -52,8 +65,16 @@ public:
     void install(const std::filesystem::path& file);
     void settle(float height);
     void park();
-    void advance(float dt,Controls keys,const Surface& surface,Atmosphere air={});
+    void advance(float dt,Controls keys,const Surface& surface,Atmosphere air={},
+                 const WaterEnvironment* environment=nullptr);
 private:
+    struct WaterLoad {
+        float forward=0,left=0,up=0,roll=0,pitch=0,yaw=0;
+        std::array<float,4> hubLift{},torque{};
+    } hydro;
+    float wetTime=0;
+    void waterForces(float dt,const std::array<Ground,4>& ground,const Surface& surface,
+                     const WaterEnvironment* environment);
     void switchLamps(bool brakePedal);
     void step(float dt,Controls keys,const std::array<Ground,4>& ground);
     float remainder=0;

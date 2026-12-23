@@ -27,7 +27,12 @@ void main() {
         float foam=rainRings(worldPosition.xy/lighting.skyColor.w);
         if(surfaceColor.a < -4.5) {
             float flow=length(surfaceColor.gb);
-            n=normalize(n-.10*vec3(surfaceColor.gb,0.));
+            // Reflect off the computed wake, not a velocity proxy. The
+            // analytic normal already includes the incident wind waves.
+            vec3 p=vec3(worldPosition.xy/lighting.skyColor.w,surfaceColor.r);
+            vec3 face=cross(dFdx(p),dFdy(p));
+            vec2 slope=face.xy*sign(face.z)/max(abs(face.z),1e-8);
+            n=normalize(vec3(n.xy/n.z+clamp(slope,vec2(-1.),vec2(1.)),1.));
             foam+=smoothstep(.27,.65,flow)*smoothstep(.018,.056,surfaceColor.r+.035*flow);
         }
         vec3 incident=normalize(worldPosition-camera.eye.xyz);

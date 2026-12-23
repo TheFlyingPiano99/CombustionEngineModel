@@ -48,6 +48,15 @@ public:
     // Only the disturbance is transported when the grid shifts. The incident
     // field is defined in world space including the newly uncovered cells.
     Cell sample(float x,float y) const { return interpolate((x-left())/dx,(y-bottom())/dx); }
+    // Interpolate the cell-averaged incident field for immersed elements.
+    // Sub-cell capillary waves should not excite the entire vehicle.
+    Cell resolved(float x,float y) const {
+        float a=(x-left())/dx,b=(y-bottom())/dx;
+        if(a<0 || b<0 || a>side-1 || b>side-1) return surface(x,y);
+        const auto w=interpolate(a,b), wave=interpolate(a,b,&incident);
+        return {w.u+wave.u,w.v+wave.v,w.height+wave.height};
+    }
+    Cell disturbanceCell(int i,int j) const { return at(i,j); }
     Cell surfaceCell(int i,int j) const {
         const auto w=at(i,j), a=incident[j*side+i];
         return {w.u+a.u,w.v+a.v,w.height+a.height};
@@ -83,11 +92,49 @@ public:
         if (ox==nx && oy==ny) return;
         for (int j=0;j<side;++j) for (int i=0;i<side;++i) {
             const int a=i+nx-ox,b=j+ny-oy;
-            next[j*side+i] = a>=0 && a<side && b>=0 && b<side ? at(a,b) : Cell{};
+            const bool inside=a>=0 && a<side && b>=0 && b<side;
+            next[j*side+i] = inside ? at(a,b) : Cell{};
+            if(bounded) nextDry[j*side+i]=inside && dry[b*side+a];
         }
         water.swap(next);
+        if(bounded) dry.swap(nextDry);
         ox=nx; oy=ny;
         updateIncident();
+    }
+
+    // Sample the signed map mask more finely than a map texel without
+    // projecting every 25 cm cell to geodetic coordinates each frame.
+    void setBanks(const auto& coverage) {
+        constexpr int stride=7, n=(side-1)/stride+1;
+        static_assert((side-1)%stride==0);
+        float bank[n][n];
+        bounded=false;
+        for(int j=0;j<n;++j) for(int i=0;i<n;++i) {
+            bank[j][i]=coverage(left()+i*stride*dx,bottom()+j*stride*dx);
+            bounded|=bank[j][i]<.5f;
+        }
+        if(!bounded) return;
+        for(int j=0;j<side;++j) for(int i=0;i<side;++i) {
+            int x=std::min(n-2,i/stride),y=std::min(n-2,j/stride);
+            float u=float(i)/stride-x,v=float(j)/stride-y;
+            dry[j*side+i]=std::lerp(std::lerp(bank[y][x],bank[y][x+1],u),
+                                    std::lerp(bank[y+1][x],bank[y+1][x+1],u),v)<.5f;
+        }
+    }
+
+    // Swept volume is the moving solid boundary in the continuity equation.
+    // Deposit signed m³ with a normalized quadratic kernel, not a prescribed
+    // wake shape. A rising stern and an advancing bow have opposite signs.
+    void displace(float x,float y,float volume) {
+        const float a=(x-left())/dx,b=(y-bottom())/dx;
+        const int i=int(a+.5f),j=int(b+.5f);
+        if(i<1 || j<1 || i>=side-1 || j>=side-1) return;
+        const auto weights=[](float d) {
+            return std::array{.5f*(.5f-d)*(.5f-d),.75f-d*d,.5f*(.5f+d)*(.5f+d)};
+        };
+        const auto wx=weights(a-i),wy=weights(b-j);
+        for(int r=0;r<3;++r) for(int c=0;c<3;++c)
+            water[(j+r-1)*side+i+c-1].height+=volume*wx[c]*wy[r]/(dx*dx);
     }
 
     // Reaction to an external force. Bilinear weights conserve the applied
@@ -117,10 +164,12 @@ public:
             // continuity: its dispersive linear evolution is already exact.
             for (int n=0;n<side*side;++n) {
                 auto& w=water[n];
+                if(bounded && dry[n]) { w={}; continue; }
                 const auto a=incident[n];
                 w.u+=a.u; w.v+=a.v; w.height+=a.height;
             }
             for (int j=0;j<side;++j) for (int i=0;i<side;++i) {
+                if(bounded && dry[j*side+i]) { next[j*side+i]={}; continue; }
                 const auto w=at(i,j), a=incident[j*side+i];
                 const auto moved=interpolate(std::clamp(i-w.u*step/dx,0.f,float(side-1)),
                                              std::clamp(j-w.v*step/dx,0.f,float(side-1)));
@@ -133,8 +182,13 @@ public:
                 const float edge=std::min({i,j,side-1-i,side-1-j});
                 const float damp=std::exp(-step*(.35f+4*std::max(0.f,5-edge)));
                 const float g=9.81f*step/dx;
-                w.u = i==side-1 ? 0 : damp*(w.u-g*(at(i+1,j).height-w.height));
-                w.v = j==side-1 ? 0 : damp*(w.v-g*(at(i,j+1).height-w.height));
+                // Staggered velocities are face fluxes. Close both sides
+                // of a dry cell, retaining reflective banks, not a drain.
+                const int k=j*side+i;
+                w.u = i==side-1 || (bounded && (dry[k] || dry[k+1])) ? 0 :
+                      damp*(w.u-g*(at(i+1,j).height-w.height));
+                w.v = j==side-1 || (bounded && (dry[k] || dry[k+side])) ? 0 :
+                      damp*(w.v-g*(at(i,j+1).height-w.height));
             }
             for (int j=1;j<side-1;++j) for (int i=1;i<side-1;++i) {
                 auto& w=water[j*side+i];
@@ -147,6 +201,8 @@ public:
         }
     }
 private:
+    bool bounded=false;
+    std::array<unsigned char,side*side> dry{},nextDry{};
     Cell at(int i,int j) const { return water[j*side+i]; }
     std::vector<Cell> incident=std::vector<Cell>(side*side);
     void updateIncident() {
@@ -176,13 +232,15 @@ private:
 
     int ox=0,oy=0;
     std::vector<Cell> water=std::vector<Cell>(side*side), next=std::vector<Cell>(side*side);
-    Cell interpolate(float a,float b) const {
+    Cell interpolate(float a,float b,const std::vector<Cell>* field=nullptr) const {
         if (a<0 || b<0 || a>side-1 || b>side-1) return {};
         const int i=std::min(int(a),side-2), j=std::min(int(b),side-2);
         const auto mix=[](Cell x,Cell y,float f) {
             return Cell{x.u+(y.u-x.u)*f,x.v+(y.v-x.v)*f,x.height+(y.height-x.height)*f};
         };
-        return mix(mix(at(i,j),at(i+1,j),a-i),mix(at(i,j+1),at(i+1,j+1),a-i),b-j);
+        const auto& cells=field?*field:water;
+        const auto k=j*side+i;
+        return mix(mix(cells[k],cells[k+1],a-i),mix(cells[k+side],cells[k+side+1],a-i),b-j);
     }
 };
 }

@@ -415,6 +415,32 @@ int main(int argc, char** argv) try {
         require(t.speed<-.5f && t.drive.locked && std::abs(std::remainder(t.heading-initialAngle,6.2831853f))>.01f &&
                 std::abs(t.body.roll)<.25f && t.axles[0].wheels[0].steer>t.axles[0].wheels[1].steer,
                 "Low reverse should steer over an uneven road with more lock on the inside wheel");
+        require(!t.water,"Dry roads must not allocate a CFD grid");
+        float depth=0;
+        auto ford=[&](float,float){return Car::Ground{0,.62f,false,false,depth,true};};
+        t.advance(.02f,{},ford);
+        require(t.water && t.displaced_m3==0,"Approaching a bank should prime the water grid without lift");
+        for(int i=1;i<=35;++i) {
+            depth=.01f*i;
+            t.advance(.02f,{.throttle=.6f},ford);
+        }
+        float wake=0;
+        for(int i=0;i<t.water->side;++i) for(int j=0;j<t.water->side;++j)
+            wake=std::max(wake,std::abs(t.water->disturbanceCell(i,j).height));
+        require(!t.blocked && !t.drowned && t.ignition && t.rpm>400 && t.intakeDepth<0 &&
+                t.displaced_m3>.03f && wake>.0001f && t.speed<-.1f,
+                "Shallow water must admit a running truck and receive tire displacement");
+        depth=2.2f;
+        t.advance(.04f,{},ford);
+        require(t.intakeDepth>0 && !t.drowned,"A brief splash should not drown the intake");
+        for(int i=0;i<70;++i) t.advance(.02f,{.start=true},ford);
+        std::cout<<"Flooded truck: "<<t.rpm<<" rpm, displacement "<<t.displaced_m3<<" m3"<<std::endl;
+        require(t.drowned && !t.ignition && !t.engine->isClutchEngaged() && std::abs(t.rpm)<30 &&
+                t.displaced_m3>.8f,"Sustained submersion must arrest the crank and inhibit restart");
+        t.advance(.02f,{},pavement);
+        require(!t.water && t.drowned,"Leaving water releases the patch before the intake drains");
+        t.park();
+        require(!t.drowned && !t.water && !t.ignition,"Recovery must clear flooding without starting the engine");
         Mud patch;
         Tire rubber;
         rubber.support(.455f,0);
@@ -653,6 +679,24 @@ int main(int argc, char** argv) try {
                 // The dock is still inside the coarse mesh after the
                 // flight, but its surveyed tile will have been evicted.
                 const auto base=scene->terrainHeightAt({});
+                {
+                    auto& car=scene->truck;
+                    car.driving=true;
+                    car.x=120;
+                    car.y=210;
+                    const auto bed=scene->truckSurface(car.x,car.y);
+                    car.settle(bed.height+bed.waterDepth-.35f);
+                    car.speed=1;
+                    scene->advanceTruck(.02f,{});
+                    const auto& crossing=scene->build(state);
+                    auto first=crossing.begin()+scene->getGlassVertexStart();
+                    auto last=crossing.begin()+scene->getSortedGlassStart();
+                    require(car.water && car.displaced_m3>0 && first<last &&
+                            std::all_of(first,last,[&](auto& v){
+                                return v.material.w==-5 && Vector3Distance(v.position,scene->truckPosition())<11*u;
+                            }),"Fording must render the shared wake mesh at the truck, without the launch offset");
+                    car.park();
+                }
                 scene->boat.board();
                 scene->boat.x=120;
                 scene->boat.y=210;
@@ -718,6 +762,11 @@ int main(int argc, char** argv) try {
                 openWater[world::MapTile::slot(channel->key)]=channel;
                 scene->setMapWindow(openWater);
                 scene->setObserver(flight);
+                {
+                    auto bed=scene->truckSurface(east,north);
+                    require(!bed.blocked && bed.waterDepth>1 && bed.nearWater,
+                            "Mapped open water must expose its submerged bed, not a truck barrier");
+                }
                 scene->boat.x=east-18;
                 scene->boat.y=north;
                 scene->boat.speed=2;
@@ -743,6 +792,15 @@ int main(int argc, char** argv) try {
                     data->bed={data->key,2,{-2300,-2300,-2300,-2300}};
                     world::DepthWindow depths{};
                     depths[world::DepthTile::slot(data->key)]=data;
+                    // A very deep chart must not create a cliff at the first
+                    // wet raster cell. Keep the launch chart unmodified.
+                    const int land=256*world::MapTile::side+255;
+                    sea->cover[land]=world::MapTile::grass;
+                    const float edge=world::fordDepth(depths,ocean,sea->key,256.5f/512,256.5f/512,6,8);
+                    const float nextCell=world::fordDepth(depths,ocean,sea->key,257.5f/512,256.5f/512,6,24);
+                    require(edge>.3f && edge<.5f && nextCell>edge && nextCell<1.4f,
+                            "A deep chart must still permit gradual entry on a mapped bank");
+                    sea->cover[land]=world::MapTile::water;
                     scene->setDepthWindow(depths);
                     detached=Vector3Add(scene->boatPosition(),{120*u,-70*u,80*u});
                     const auto cameraGeo=scene->locationAt(detached);
