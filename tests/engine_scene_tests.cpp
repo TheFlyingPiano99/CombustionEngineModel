@@ -294,6 +294,46 @@ int main(int argc, char** argv) try {
         require(surface.height(10*n+10)>19 && surface.height(90*n+10)==10 &&
                 surface.height(10*n+90)>surface.height(90*n+90)+2 &&
                 !surface.wet(50*n+50),"River stations must follow bends and meet the receiving lake");
+
+        // The middle tile arrives last, joining two reaches whose old DEMs
+        // disagreed. New stations must not make steps at either tile edge.
+        std::ranges::fill(data,Water::Sample{});
+        for(int x=0;x<n;++x) if(x<40 || x>60)
+            data[50*n+x]={Water::river,7,x<40 ? 80.f : 125.f};
+        surface.solve(data,axis,0,0,0,0,false);
+        for(int x=0;x<n;++x) data[50*n+x]={Water::river,7,90.f};
+        surface.solve(data,axis,0,0,0,0,true);
+        for(int frame=0;frame<=41;++frame) {
+            for(int x=1;x<n;++x)
+                require(std::abs(surface.height(50*n+x)-surface.height(50*n))<.001f,
+                        "A streaming river join must stay level throughout the blend");
+            surface.advance(.05f);
+        }
+        require(std::abs(surface.height(50*n)-90)<.001f,"Merged water reaches the new survey");
+
+        // Inconsistent feature classifications and bank DEMs must not
+        // turn a single channel into a staircase of fixed lake heights.
+        for(int x:{20,55,80}) data[50*n+x]={Water::lake,7,x==55 ? 180.f : 90.f};
+        data[50*n+45].berth=true;
+        surface.solve(data,axis,0,90,0,0,false);
+        for(int x=0;x<n;++x)
+            require(std::abs(surface.height(50*n+x)-90)<.001f,
+                    "A noisy lake contact cannot lift a level river off its berth");
+
+        std::ranges::fill(data,Water::Sample{});
+        for(int x=0;x<n;++x) {
+            data[10*n+x]={Water::lake,7,32,false,true};
+            data[11*n+x]={Water::lake,7,75};
+            data[50*n+x]={Water::river,7,12+.04f*x};
+        }
+        data[50*n].kind=data[51*n-1].kind=Water::sea;
+        surface.solve(data,axis,12,0,0,0,false);
+        for(int x=0;x<n;++x)
+            require(surface.height(10*n+x)==32 && surface.height(11*n+x)==75,
+                    "Water support corners on opposite sides of a dry quad must stay independent");
+        require(surface.height(50*n)==12 && surface.height(51*n-1)==12 &&
+                surface.height(50*n+1)==12 && surface.height(51*n-2)==12,
+                "Both mouths of a coastal channel must meet the same sea datum");
     }
     {
         terrain::Spline patch;
@@ -711,6 +751,11 @@ int main(int argc, char** argv) try {
         std::cout<<"Flooded truck: "<<t.rpm<<" rpm, displacement "<<t.displaced_m3<<" m3"<<std::endl;
         require(t.drowned && !t.ignition && !t.engine->isClutchEngaged() && std::abs(t.rpm)<30 &&
                 t.displaced_m3>.8f,"Sustained submersion must arrest the crank and inhibit restart");
+        auto deep=[](float,float){return Car::Ground{-5,.62f,false,false,7.2f,true};};
+        for(int i=0;i<300;++i) t.advance(.02f,{},deep);
+        require(t.drowned && t.intakeDepth>5 && std::abs(t.body.z+5)<.2f && std::abs(t.body.vz)<.25f &&
+                std::abs(t.body.pitch)<.15f && std::abs(t.body.roll)<.15f,
+                "A flooded truck must sink completely and settle on the submerged bed");
         t.advance(.02f,{},pavement);
         require(!t.water && t.drowned,"Leaving water releases the patch before the intake drains");
         t.park();
@@ -869,6 +914,46 @@ int main(int argc, char** argv) try {
                 scene->build(state);
                 clickAbove(scene->boatPosition(),Target::boat);
                 require(scene->boat.throttle==.4f,"Rejoining the helm preserves throttle");
+                {
+                    // Inspect the actual metal rim and first smoke ring in
+                    // hull metres, including the scene scale and both poses.
+                    auto& launch=scene->boat;
+                    launch.rpm=2400;
+                    launch.speed=3;
+                    launch.roll=.08f;
+                    launch.pitch=-.04f;
+                    for(float lock:{-.45f,0.f,.45f}) {
+                        launch.steer=lock;
+                        launch.tilt=.2f+lock*.6f;
+                        launch.water.breeze={};
+                        launch.time+=.05f;
+                        const auto& mesh=scene->build(state);
+                        const auto inverse=MatrixTranspose(launch.rotation());
+                        const auto centre=scene->boatPosition();
+                        const auto fromRim=[&](size_t k) {
+                            const auto local=Vector3Transform(Vector3Subtract(mesh[k].position,centre),inverse);
+                            return Vector3Subtract(Vector3Scale(local,1/u),{-2.2f,.46f,.36f});
+                        };
+                        size_t lip=0,smoke=0;
+                        for(auto k=scene->boatCasterStart();k<scene->vehicleCasterStart();++k) {
+                            const auto p=fromRim(k);
+                            if(std::abs(p.x)<.0001f && std::abs(std::hypot(p.y,p.z)-.014f)<.0001f) ++lip;
+                        }
+                        Vector3 ring{};
+                        bool aft=false;
+                        for(auto k=scene->getDustVertexStart();k<scene->getGlassVertexStart();++k) {
+                            const auto& m=mesh[k].material;
+                            if(std::abs(m.z-m.x-.04f)>.0001f || m.w<=0 || m.w>=1) continue;
+                            const auto p=fromRim(k);
+                            if(Vector3Length(p)>2) continue;
+                            if(smoke<48 && smoke%6==0) ring=Vector3Add(ring,Vector3Scale(p,.125f));
+                            aft|=p.x<-.15f;
+                            ++smoke;
+                        }
+                        require(lip>=16 && smoke>=48 && Vector3Length(ring)<.0001f && aft,
+                                "Launch smoke must start inside the fixed stern pipe and trail aft at every helm angle");
+                    }
+                }
                 clickAbove({0,0,0},Target::hangar);
                 scene->build(state);
                 require(!scene->truck.driving && !scene->boat.aboard && scene->boat.y==40 &&
@@ -1280,6 +1365,14 @@ int main(int argc, char** argv) try {
                             "A deep chart must still permit gradual entry on a mapped bank");
                     sea->cover[land]=world::MapTile::water;
                     scene->setDepthWindow(depths);
+                    const auto point=scene->boatPosition();
+                    const float top=scene->terrainHeightAt(point);
+                    const Vector3 diving{point.x,point.y,top-4*u};
+                    const auto column=scene->immersion(diving);
+                    require(std::abs(column.y-2300)<.1f && std::abs(column.x*u-top)<.01f &&
+                            std::abs((top-scene->cameraFloor(diving,1))/u-2299.65f)<.1f &&
+                            scene->immersion({point.x,point.y,top+.1f}).y==0,
+                            "Free camera may descend to the actual chart bottom, not the shore search limit");
                     detached=Vector3Add(scene->boatPosition(),{120*u,-70*u,80*u});
                     const auto cameraGeo=scene->locationAt(detached);
                     const auto throttle=scene->boat.throttle;
@@ -1732,6 +1825,32 @@ int main(int argc, char** argv) try {
                     scene->selectScenery(eye,{2400,300,7200});
                     require(cards.empty(),"Respect an explicit shorter tree range");
                 }
+                {
+                    // This canal crosses the wide LOD cells between their
+                    // corners and centres. The underlying DEM is a hillside.
+                    const auto site=world::tileCenter(world::tileFor(balaton,13));
+                    scene->setFlightOrigin(site);
+                    scene->setObserver({});
+                    const auto tiles=planner.streamTiles(site,0);
+                    scene->evictTerrainTiles(tiles);
+                    scene->setTerrainTile({tiles[1],2,{80,260,80,260}});
+                    auto canal=std::make_shared<world::MapTile>();
+                    canal->key=tiles[1];
+                    const auto uv=world::tileUv(canal->key,scene->locationAt({0,770*u,0}));
+                    const int row=int(uv[1]*side);
+                    std::fill_n(canal->cover.begin()+row*side,side,world::MapTile::basin);
+                    canal->finishWater(false);
+                    world::MapWindow maps{};
+                    maps[world::MapTile::slot(canal->key)]=canal;
+                    scene->setMapWindow(maps);
+                    scene->build(state);
+                    const float h=scene->terrainHeightAt({0,770*u,0});
+                    for(int x=-1400;x<=1400;x+=50)
+                        require(std::abs(scene->terrainHeightAt({x*u,770*u,0})-h)<.002f,
+                                "Water between coarse grid samples must not climb a hillside");
+                    require(scene->terrainHeightAt({1200*u,0,0})>h+30*u,
+                            "Leveling a thin canal must leave the adjacent hillside intact");
+                }
                 // A mountain that becomes the flight origin has a local
                 // height near zero but must still be above the snowline.
                 const world::Geodetic summit{45.83,6.86,0};
@@ -1786,6 +1905,31 @@ int main(int argc, char** argv) try {
                     ++wetCorners;
                 }
                 require(wetCorners>100,"Exercise the level water constraint over many spline cells");
+                const Vector3 dive{0,0,surface-2*u};
+                const float bottom=surface-scene->waterDepthAt(dive)*u;
+                const auto& bed=scene->submergedBed(dive);
+                const auto generation=scene->bedRevision();
+                require(scene->immersion(dive).y>2 && std::ranges::any_of(bed,[&](const auto& v){
+                    return v.position.x==0 && v.position.y==0 && std::abs(v.position.z-bottom)<.001f;
+                }),"The rendered bed shares the vehicle and camera depth at a mapped lake");
+                scene->submergedBed({u,0,dive.z});
+                require(scene->bedRevision()==generation,"Small underwater movements reuse the same bed mesh");
+                auto lakeSurvey=std::make_shared<world::DepthTile>();
+                lakeSurvey->key=world::DepthTile::parent(lake->key);
+                lakeSurvey->lakes.assign(side*side,64);
+                world::DepthWindow surveyed{};
+                surveyed[world::DepthTile::slot(lakeSurvey->key)]=lakeSurvey;
+                scene->setDepthWindow(surveyed);
+                const auto& revised=scene->submergedBed(dive);
+                require(scene->bedRevision()>generation && std::abs(scene->waterDepthAt(dive)-std::expm1(2.f))<.001f &&
+                        std::ranges::any_of(revised,[&](const auto& v){
+                            return v.position.x==0 && v.position.y==0 &&
+                                std::abs(v.position.z-(surface-std::expm1(2.f)*u))<.001f;
+                        }),"A late lake survey must replace the estimated bottom without changing the surface");
+                scene->setDepthWindow({});
+                scene->setMapWindow({});
+                require(scene->immersion(dive).y==0 && scene->cameraFloor(dive,1)>=surface+.99f*u,
+                        "A missing shoreline must not let the camera go underground");
                 scene->setFlightOrigin(std::nullopt);
                 scene->build(state);
                 require(scene->workshopVisible() && !scene->terrainCalibrated() &&

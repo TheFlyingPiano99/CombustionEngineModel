@@ -187,7 +187,8 @@ void EngineScene::buildFishingBoat(Mesh& mesh) {
     auto pipes=boat.layout->pipes;
     auto fuel=fuelSupplyRoutes(*boat.layout);
     pipe_mesh::seatAll(pipes,fuel,boat.rotor);
-    exteriorParts(mesh,glass,boat.rotor,exhaustOutlets(boat.rotor),Groups{},false,pipes);
+    // The expansion chamber feeds a hose, not an open rim on the motor.
+    exteriorParts(mesh,glass,boat.rotor,{},Groups{},false,pipes);
     serviceParts(mesh,glass,boat.rotor,{},{},0,false,Groups{},pipes);
     if(fuel) {
         routeTube(mesh,fuel->mechanical,1,steel);
@@ -198,15 +199,45 @@ void EngineScene::buildFishingBoat(Mesh& mesh) {
     rod(mesh,{-.13f,0,.10f},{-.13f,0,.13f},.028f,brass);
     rod(mesh,{-.13f,0,0},{0,0,0},.023f,dark);
     recoilStarter(mesh,boat.pull/boat.pullDuration);
-    rod(mesh,{0,-.08f,0},{-.76f,-.22f,0},.018f,steel);
-    rod(mesh,{-.60f,-.19f,0},{-.80f,-.23f,0},.026f,dark);
+    // Carry the tiller on the casting, clear of the expansion chamber.
+    constexpr std::array<float,3> tillerMount{.026f,-.125f,.045f};
+    rod(mesh,{.026f,-.034f,.045f},tillerMount,.011f,dark);
+    rod(mesh,tillerMount,{-.76f,-.22f,.045f},.018f,steel);
+    rod(mesh,{-.60f,-.20f,.045f},{-.80f,-.225f,.045f},.026f,dark);
     rod(mesh,{.085f,0,0},{boat.shaft-.018f,0,0},.013f,steel);
     for(float x:{.11f,.5f*boat.shaft,boat.shaft-.075f})
         rod(mesh,{x,0,0},{x+.042f,0,0},.022f,dark);
     const auto screw=mesh.size();
     buildPropeller(boat.rotor,mesh);
     place(screw,MatrixRotateX(boat.spin),{});
-    place(motorStart,boat.motorRotation(),Vector3Scale(boat.motorPosition(),unitsPerMeter));
+    const auto motor=boat.motorRotation();
+    const auto pivot=boat.motorPosition();
+    place(motorStart,motor,Vector3Scale(pivot,unitsPerMeter));
+
+    // Bridge the moving engine and the fixed stern fitting in hull space.
+    // Start tangent to the XML stub, then bend down below the tiller.
+    const auto outlets=exhaustOutlets(boat.rotor);
+    for(size_t i=0;i<outlets.size();++i) {
+        const auto& outlet=outlets[i];
+        const auto pipe=launchTailpipe(outlet,i);
+        const auto [x,y,z]=pipe.rim;
+        const auto& end=pipes[outlet.route].path_m.back();
+        const auto stub=Vector3Add(pivot,Vector3Transform({end[0],end[1],end[2]},motor));
+        const auto bend=Vector3Add(stub,Vector3Scale(Vector3Transform(outlet.axis,motor),.06f));
+        constexpr float socket=-1.89f;
+        PipeRoute<float> hose;
+        hose.path_m={{stub.x,stub.y,stub.z},{bend.x,bend.y,bend.z},
+                     {bend.x,bend.y,z},{-1.67f,y,z},{socket,y,z}};
+        hose.diameter_m=2*pipe.radius;
+        hose.diameters_m={2*outlet.radius/unitsPerMeter};
+        routeTube(mesh,hose,1,dark,false);
+
+        const float r=pipe.radius*unitsPerMeter;
+        const auto rim=meters(x,y,z);
+        tube(mesh,meters(socket,y,z),rim,r,r,steel,false,16,.13f*r);
+        tube(mesh,meters(-1.99f,y,z),meters(-2.02f,y,z),1.9f*r,1.9f*r,brass,false,16,.91f*r);
+        tube(mesh,meters(x+.04f,y,z),meters(x+.039f,y,z),.87f*r,.87f*r,{.016f,.011f,.009f,0});
+    }
 
     fishingGear(mesh,fishing,boat);
     const auto pose=boat.rotation();

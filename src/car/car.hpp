@@ -82,7 +82,7 @@ private:
         float forward=0,left=0,up=0,roll=0,pitch=0,yaw=0;
         std::array<float,4> hubLift{},torque{};
     } hydro;
-    float wetTime=0;
+    float wetTime=0,flooding=0;
     void waterForces(float dt,const std::array<Ground,4>& ground,const Surface& surface,
                      const WaterEnvironment* environment);
     void switchLamps(bool brakePedal);

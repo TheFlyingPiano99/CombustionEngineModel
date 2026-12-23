@@ -85,24 +85,8 @@ Car::Ground EngineScene::truckSurface(float x,float y) const {
         const auto& tile=maps[world::MapTile::slot(key)];
         return tile && tile->key==key && pavementAt(*tile,geo);
     };
-    const auto key=world::tileFor(geo,13);
-    const auto& map=mapWindow[world::MapTile::slot(key)];
     bool near=false;
-    if(map && map->key==key) {
-        const auto uv=world::tileUv(key,geo);
-        constexpr int n=world::MapTile::side;
-        const float u=float(uv[0]),v=float(uv[1]);
-        const float bank=(world::waterCoverage(mapWindow,*map,u*n,v*n)-.5f)*63;
-        near=bank>=-20;
-        if(bank>=0) {
-            // Terrain vertices on water represent the free surface, not
-            // the bed. Feather even a deep chart sounding at the shoreline.
-            const float cell=float(world::DepthTile::circumference*std::cos(geo.latitude_deg*std::numbers::pi/180)
-                                   /(world::tileSide(key.zoom)*n));
-            const float depth=world::fordDepth(depthWindow,mapWindow,key,u,v,cell,bank);
-            return {h-depth,.62f,false,false,depth,true};
-        }
-    }
+    if(const float depth=bottomDepth(geo,near);depth>0) return {h-depth,.62f,false,false,depth,true};
     if(pavement(mapWindow,13) || pavement(buildingWindow,14)) return {h,rain,true,false,0,near};
     return {h,Mud::moisture(x,y,rain),false,false,0,near};
 }

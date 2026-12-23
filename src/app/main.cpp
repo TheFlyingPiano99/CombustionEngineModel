@@ -598,7 +598,7 @@ int main(int argc, char** argv) {
         workshop_radio::Player radio(executableDirectory / "music");
         auto engineView = std::make_unique<VulkanEngineView>(avatarOptions.avatar, avatarOptions.clothSkirt,
             executableDirectory / "engines" / "canal-launch.xml");
-        engineView->setChartSource(downloadVectorTile);
+        engineView->setChartSource(downloadVectorTile,downloadWorldData);
         gui.placeSearch.fetch = downloadWorldData;
         bool wasRemote = false;
         std::string destination;
@@ -681,16 +681,21 @@ int main(int argc, char** argv) {
                     window[world::MapTile::slot(key)]=*tile;
                 }
             engineView->setMapWindow(mapWindow,buildingWindow,horizonWindow);
-            for (std::size_t loaded = 0; loaded < 2; ++loaded) {
-                bool received = false;
-                for (const auto tile : visibleTerrain) {
-                    if (const auto payload = elevationTiles.takeReady(tile)) {
-                        if(!engineView->setElevationTile(tile,*payload)) elevationTiles.rejectDelivery(tile);
-                        received = true;
-                        break;
-                    }
-                }
-                if (!received) break;
+            // While the menu covers the scene, batch more ready DEMs into
+            // each mesh rebuild. Never wait here for a network request.
+            const bool menu = engineView->inMainMenu();
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+            int loaded = 0;
+            for (const auto tile : visibleTerrain) {
+                const auto payload = elevationTiles.takeReady(tile);
+                if (!payload) continue;
+                if (!engineView->setElevationTile(tile,*payload)) elevationTiles.rejectDelivery(tile);
+                ++loaded;
+                if (menu ? std::chrono::steady_clock::now() >= deadline : loaded >= 2) break;
+            }
+            if (menu) {
+                engineView->setMapPreload(elevationTiles.deliveredCount() + maps.deliveredCount() + depths.deliveredCount(),
+                                         visibleTerrain.size() + mapKeys.size() + depthKeys.size());
             }
             const double localRadius = tilePlanner.settings().localRadius_m;
             engineView->setTerrainLod(terrainDistance_m < localRadius * 0.35 ? 0
@@ -720,9 +725,15 @@ int main(int argc, char** argv) {
             auto preview = engine.getEngineSceneState(profile.exhaustPipes, profile.tailpipes, false);
             preview.model = profile.model;
             const EngineDashboardData menu;
+            auto previousMenuFrame = std::chrono::steady_clock::now();
             while (engineView->inMainMenu() && engineView->isOpen()) {
                 streamTerrain();
-                engineView->readControls(gui, 0, false, 0);
+                // Terrain and water blends use frame time even before the
+                // simulation starts, just as they do in the pause menu.
+                const auto now = std::chrono::steady_clock::now();
+                const float elapsed = std::chrono::duration<float>(now - previousMenuFrame).count();
+                previousMenuFrame = now;
+                engineView->readControls(gui, 0, false, elapsed);
                 if (engineView->inMainMenu() && engineView->isOpen()) engineView->draw(preview, gui, menu);
             }
             if (!engineView->isOpen()) return 0;

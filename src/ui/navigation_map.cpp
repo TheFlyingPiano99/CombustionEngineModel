@@ -1,5 +1,6 @@
 #include "ui/navigation_map.hpp"
 #include "ui/place_search.hpp"
+#include <nlohmann/json.hpp>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
@@ -271,6 +272,8 @@ struct Painter {
 };
 }
 
+#include "ui/map_weather.inl"
+
 void placeText(const std::string& value, Rectangle area, Color color, bool alignEnd) {
     static const Typeface font(Fonts::load(),18);
     int start = int(area.x);
@@ -313,7 +316,7 @@ void Renderer::request(std::optional<View> view) {
         std::scoped_lock lock(mutex);
         pending=view;
         dirty=true;
-        if (!view) ready.reset();
+        ready.reset();
     }
     changed.notify_one();
 }
@@ -369,13 +372,20 @@ void Map::toggle(world::Geodetic position) {
     dragging=false;
     following=true;
     view.center=project(position);
-    requested.reset();
     displayed.reset();
     loaded=total=0;
-    if (!open && renderer) renderer->request(std::nullopt);
+    if (!open && renderer) {
+        requested.reset();
+        renderer->request(std::nullopt);
+    }
 }
 
 void Map::controls(const workshop_ui::Input& input,Vector2 mouse,Vector2 delta,world::Geodetic position) {
+    pointer=mouse;
+    if(input.clicked[0] && weather.click(mouse,float(view.width))) {
+        dragging=false;
+        return;
+    }
     if (input.pressed[KEY_HOME]) {
         following=true;
         view.center=project(position);
@@ -396,13 +406,16 @@ void Map::controls(const workshop_ui::Input& input,Vector2 mouse,Vector2 delta,w
     if (step) view.zoomAt(step,view.width*.5,view.height*.5);
 }
 
-void Map::draw(workshop_ui::Canvas& canvas,float w,float h,world::Geodetic position,
-               const std::function<void(const Sheet&)>& upload) {
-    using namespace workshop_ui;
+void Map::preload(float w,float h,world::Geodetic position) {
+    // Warm just the opening sheet on the existing worker. Leave the image
+    // there until M is pressed; the menu needs neither a GPU upload nor a draw.
+    if (!open && fetch && w>0 && h>0) requestSheet(w,h,position);
+}
+
+void Map::requestSheet(float w,float h,world::Geodetic position) {
     if (!renderer) renderer=std::make_unique<Renderer>(fetch);
     view.width=int(w); view.height=int(h);
-    const auto here=project(position);
-    if (following) view.center=here;
+    if (following) view.center=project(position);
     // Keep an overscan margin for immediate, sub-tile panning. A wheel gesture
     // scales the old sheet while the new vector detail is being downloaded.
     View next=view;
@@ -413,6 +426,13 @@ void Map::draw(workshop_ui::Canvas& canvas,float w,float h,world::Geodetic posit
         requested=next;
         renderer->request(next);
     }
+}
+
+void Map::draw(workshop_ui::Canvas& canvas,float w,float h,world::Geodetic position,
+               const std::function<void(const Sheet&)>& upload,const world::WeatherSample& live) {
+    using namespace workshop_ui;
+    requestSheet(w,h,position);
+    const auto here=project(position);
     if (auto sheet=renderer->take()) {
         loaded=sheet->loaded;
         total=sheet->total;
@@ -436,11 +456,6 @@ void Map::draw(workshop_ui::Canvas& canvas,float w,float h,world::Geodetic posit
         const float r=std::min(w,float(x+bw)),b=std::min(h,float(y+bh));
         if (l<r && t<b) {point(l,t);point(r,t);point(r,b);point(l,t);point(r,b);point(l,b);}
     }
-    const auto player=view.screen(here);
-    const Vector2 marker{float(player.x),float(player.y)};
-    if (marker.x>=0 && marker.x<w && marker.y>=0 && marker.y<h) {
-        circle(marker,11,ink); circle(marker,9,paper); circle(marker,6,{213,73,43,255});
-    }
     const auto geo=world::tileCoordinate({},view.center.x,view.center.y);
     char status[180];
     std::snprintf(status,sizeof(status),"NORTH UP    /    Z %.1f    /    %.5f   %.5f    /    %s    /    %s %d OF %d",
@@ -458,5 +473,12 @@ void Map::draw(workshop_ui::Canvas& canvas,float w,float h,world::Geodetic posit
     std::snprintf(status,sizeof(status),length>=1000?"%.0f KM":"%.0f M",length>=1000?length/1000:length);
     text(status,{w-176,h-43},15,paper);
     rectangle({w-176,h-19,float(length/meters),3},accent);
+    const auto reading=weather.drawField(canvas,view,pointer,here,live);
+    const auto player=view.screen(here);
+    const Vector2 marker{float(player.x),float(player.y)};
+    if(marker.x>=0 && marker.x<w && marker.y>=48 && marker.y<h-54) {
+        circle(marker,11,ink); circle(marker,9,paper); circle(marker,6,{213,73,43,255});
+    }
+    weather.drawPanel(w,pointer,reading);
 }
 } // namespace navigation

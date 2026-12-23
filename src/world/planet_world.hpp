@@ -416,6 +416,11 @@ public:
         delivered.clear();
     }
 
+    std::size_t deliveredCount() const {
+        const std::scoped_lock lock(mutex);
+        return delivered.size();
+    }
+
     // A successful HTTP transfer may still contain an invalid image. Let
     // the usual worker retry it, rather than pinning a bad cache entry.
     void rejectDelivery(TileKey tile) {

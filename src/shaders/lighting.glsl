@@ -43,11 +43,40 @@ layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
     vec4 source;            // xyz: active Sun or Moon direction, w: total cloud cover
     vec4 clouds;            // xyz: layer coverage, w: low cloud base in metres
     vec4 wind;              // xy: cloud displacement in local metres
+    vec4 immersion;         // local water plane: height m, depth m (zero in air), dz/dx, dz/dy
 } lighting;
 
 #ifdef MAPPED_WATER
 // Both opaque terrain and transparent wake sample the same shoreline.
-layout(std430, set=0, binding=2) readonly buffer MapAtlas { uint cells[]; } atlas;
+layout(std430, set=LIGHTING_SET, binding=2) readonly buffer MapAtlas { uint cells[]; } atlas;
+
+// Tensor cubic B-spline. Differentiate the height field, not the
+// rasterized triangles: the reflection normal is C1 across cell edges.
+void wakeBasis(float t,out vec4 w,out vec4 dw) {
+    float u=1.-t;
+    w=vec4(u*u*u,4.+t*t*(3.*t-6.),4.+u*u*(3.*u-6.),t*t*t)/6.;
+    dw=vec4(-.5*u*u,t*(1.5*t-2.),u*(2.-1.5*u),.5*t*t);
+}
+
+vec2 wakeSlope(vec2 delta) {
+    const int side=57;
+    const float invDx=4.;
+    vec2 grid=delta*invDx+vec2(side/2);
+    // The outer three rings of coefficients are zero.
+    if(any(lessThan(grid,vec2(1.))) || any(greaterThanEqual(grid,vec2(side-2)))) return vec2(0.);
+    ivec2 base=ivec2(grid)-1;
+    int start=atlas.cells.length()-side*side+base.y*side+base.x;
+    vec4 x,y,dx,dy;
+    wakeBasis(fract(grid.x),x,dx);
+    wakeBasis(fract(grid.y),y,dy);
+    vec2 slope=vec2(0.);
+    for(int j=0;j<4;++j) {
+        int k=start+j*side;
+        vec4 h=uintBitsToFloat(uvec4(atlas.cells[k],atlas.cells[k+1],atlas.cells[k+2],atlas.cells[k+3]));
+        slope+=vec2(dot(dx,h)*y[j],dot(x,h)*dy[j]);
+    }
+    return -invDx*slope;
+}
 
 const int atlasSide=8;
 const int atlasMask=atlasSide*512-1;
@@ -502,7 +531,8 @@ vec3 waterNormal(vec3 p,float depth) {
 
 // Projected ray in (NDC.x*z, NDC.y*z, view depth), in metres. Only
 // sample the opaque pass; reject water, sky and depth discontinuities.
-vec4 traceWater(sampler2D colorMap, sampler2D depthMap, float z, vec3 delta, float nearM) {
+vec4 traceWater(sampler2D colorMap, sampler2D depthMap, float z, vec3 delta, float nearM,out float travel) {
+    travel=0.;
     if (z>420.) return vec4(0);
     vec2 size=vec2(textureSize(depthMap,0));
     vec3 origin=vec3(2.*gl_FragCoord.xy/size-1.,1.)*z;
@@ -532,6 +562,7 @@ vec4 traceWater(sampler2D colorMap, sampler2D depthMap, float z, vec3 delta, flo
             depth=texelFetch(depthMap,at,0).r;
             gap=q.z-viewDepth(depth,nearM);
             if(hit.a>=0. && depth<1. && gap<.35+.016*q.z && hi>.08) {
+                travel=hi;
                 vec2 edge=min(uv,1.-uv);
                 float fade=smoothstep(.0,.08,min(edge.x,edge.y))*(1.-smoothstep(220.,420.,z));
                 return vec4(hit.rgb,fade);
@@ -543,6 +574,11 @@ vec4 traceWater(sampler2D colorMap, sampler2D depthMap, float z, vec3 delta, flo
         if(t>350.) break;
     }
     return vec4(0);
+}
+
+vec4 traceWater(sampler2D colorMap, sampler2D depthMap, float z, vec3 delta, float nearM) {
+    float travel;
+    return traceWater(colorMap,depthMap,z,delta,nearM,travel);
 }
 
 vec3 waterLight(vec3 p,vec3 incident, vec3 n, float foam, vec4 hit,float tint) {

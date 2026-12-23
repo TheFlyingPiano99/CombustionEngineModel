@@ -354,6 +354,19 @@ void main() {
     float tag=(terrain || tree) ? 1.+km : 1./(1.+km);
     float detailFade=windowFade(worldPosition,camera.eye.xyz);
     vec3 n = normalize(worldNormal);
+    if(surfaceColor.a < -115.) {
+        // The separate bottom mesh is only drawn on a dive.
+        if(surfaceColor.x<=0.) discard;
+        vec2 p=worldPosition.xy/lighting.skyColor.w;
+        float silt=ridgeNoise(p*.0625,5.);
+        float grain=ridgeNoise(p,12.)*(1.-smoothstep(.02,.16,length(fwidth(p))));
+        float ripple=sin(dot(p,vec2(4.,16.))+3.*ridgeNoise(p,1.))*(1.-smoothstep(.04,.3,length(fwidth(p))));
+        vec3 sand=mix(vec3(.12,.17,.12),vec3(.52,.435,.28),.5+silt);
+        sand*=1.+.36*grain+.07*ripple;
+        vec3 light=lighting.ambient.rgb+lighting.skyColor.rgb*max(0.,dot(n,lighting.source.xyz));
+        pixel=vec4(sand*(light+truckLight(worldPosition,n)+lanternLight(worldPosition,n)),tag);
+        return;
+    }
     vec4 paint = surfaceColor;
     if(surfaceColor.a < -5.5 && surfaceColor.a > -6.5) paint=facade(surfaceColor.xyz,surfaceColor.a < -6.125);
     if (tree) {
@@ -372,6 +385,7 @@ void main() {
         if(detailFade<1.) distanceToBank=shore(surfaceColor.xy,cells,cellFraction);
         if(detailFade>0.)
             distanceToBank=mix(distanceToBank,horizonShore(surfaceColor.xy),detailFade);
+        if(lighting.immersion.y>0. && distanceToBank>=0.) discard;
         float aa=clamp(.65*fwidth(distanceToBank),.25,12.);
         float footprint=length(fwidth(worldPosition.xy))/lighting.skyColor.w;
         vec2 local = worldPosition.xy/lighting.skyColor.w;

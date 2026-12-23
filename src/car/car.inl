@@ -83,7 +83,7 @@ void Car::park() {
 void Car::parkInPlace() {
     driving=ignition=lights=braking=false;
     water.reset();
-    displaced_m3=intakeDepth=wetTime=0;
+    displaced_m3=intakeDepth=wetTime=flooding=0;
     hydro={};
     parking=true;
     blocked=false;
@@ -169,6 +169,7 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
     }
     if(!shore && water) {
         water.reset();
+        flooding=0;
         displaced_m3=intakeDepth=0;
         hydro={};
     }
@@ -247,6 +248,9 @@ void Car::waterForces(float dt,const std::array<Ground,4>& ground,const Surface&
     const float inlet=sample(intakeX,intakeY);
     intakeDepth=std::isfinite(inlet) ? inlet-
         (body.z+intakeZ+intakeX*body.pitch+intakeY*body.roll+mount.position_m[2]) : 0;
+    // Air escapes through the door seams, engine bay and open timber
+    // tray. Flooded cavities still resist motion but provide no lift.
+    flooding+=std::clamp(std::clamp((intakeDepth+.35f)/.8f,0.f,1.f)-flooding,-dt*.4f,dt*.8f);
     // Sample all elements before writing impulses: opposite wheels must
     // see the same undisturbed time slice. Positions below are body metres.
     struct Source {float a,b,fx,fy,flux;};
@@ -269,15 +273,15 @@ void Car::waterForces(float dt,const std::array<Ground,4>& ground,const Surface&
     constexpr float rho=1000,g=9.81f;
     // Floodable cab and timber tray displace only their solid parts.
     // Each half section clips independently as the truck pitches or rolls.
-    struct Section { float x,z,length,width,height,solid,drag; };
+    struct Section { float x,z,length,width,height,solid,drag,flooded; };
     static constexpr Section sections[]{
-        {1.56f,.71f,1.14f,.83f,.72f,.55f,.86f}, // block and radiator
-        {0,.63f,1.58f,.66f,.32f,.65f,.64f},     // transmission
-        {-.65f,.64f,.48f,1.18f,.18f,1,.65f},    // sealed tank
-        {.32f,.91f,1.34f,1.78f,1.43f,.12f,.85f},
-        {-1.75f,.91f,2.7f,2.12f,.21f,.54f,.66f},
-        {1.68f,.36f,.18f,1.42f,.18f,.76f,.91f},
-        {-1.68f,.36f,.18f,1.42f,.18f,.76f,.91f}
+        {1.56f,.71f,1.14f,.83f,.72f,.55f,.86f,.29f}, // block and radiator
+        {0,.63f,1.58f,.66f,.32f,.65f,.64f,.36f},     // transmission
+        {-.65f,.64f,.48f,1.18f,.18f,1,.65f,1},       // sealed tank
+        {.32f,.91f,1.34f,1.78f,1.43f,.12f,.85f,.045f},
+        {-1.75f,.91f,2.7f,2.12f,.21f,.54f,.66f,.23f},
+        {1.68f,.36f,.18f,1.42f,.18f,.76f,.91f,.76f},
+        {-1.68f,.36f,.18f,1.42f,.18f,.76f,.91f,.76f}
     };
     for(const auto& part:sections) for(float side:{-1.f,1.f}) {
         const float a=part.x,b=side*part.width*.25f;
@@ -285,19 +289,20 @@ void Car::waterForces(float dt,const std::array<Ground,4>& ground,const Surface&
         const float h=std::clamp(sample(a,b)-bottom,0.f,part.height);
         if(h<=0) continue;
         const float width=part.width*.5f;
-        const float plan=width*part.length*part.solid;
+        const float solid=std::lerp(part.solid,part.flooded,flooding);
+        const float plan=width*part.length*solid;
         displaced_m3+=plan*h;
         const auto w=pool.resolved(east(a,b),north(a,b));
         const float u=speed-yaw*b,v=sway+yaw*a,vz=body.vz+a*body.pitchRate+b*body.rollRate;
         const float du=u-w.u*c-w.v*s,dv=v+w.u*s-w.v*c;
         const float q=-.5f*rho*part.drag*h;
         const float fx=q*width*du*std::abs(du),fy=q*part.length*.5f*dv*std::abs(dv);
-        const float lift=rho*plan*(g*h-.8f*vz*std::abs(vz)*std::min(1.f,h/.1f));
+        const float lift=rho*(plan*g*h-.8f*width*part.length*part.solid*vz*std::abs(vz)*std::min(1.f,h/.1f));
         load(a,b,bottom+.5f*h,fx,fy,lift);
         sources[count++]={a,b,fx,fy,h<part.height?-plan*vz:0};
         for(float end:{-1.f,1.f}) {
-            sources[count++]={a+end*.5f*part.length,b,0,0,end*u*width*h*part.solid};
-            sources[count++]={a,b+end*.5f*width,0,0,end*v*part.length*h*part.solid};
+            sources[count++]={a+end*.5f*part.length,b,0,0,end*u*width*h*solid};
+            sources[count++]={a,b+end*.5f*width,0,0,end*v*part.length*h*solid};
         }
     }
     // Rotating tread elements act as short paddles. The section pressure
@@ -342,11 +347,13 @@ void Car::waterForces(float dt,const std::array<Ground,4>& ground,const Surface&
             sources[count++]={px,py,force.x,force.y,.76f*strip*dot(radial,{u,v,wheel.vz})};
         }
     }
+    // Motions well below the surface no longer drive a shallow-water wake.
+    const float coupling=std::exp(-std::max(0.f,intakeDepth-1.f));
     for(size_t i=0;i<count;++i) {
         auto [a,b,fx,fy,flux]=sources[i];
         const float ex=east(a,b),ny=north(a,b);
-        pool.impulse(ex,ny,-dt*(c*fx-s*fy),-dt*(s*fx+c*fy));
-        pool.displace(ex,ny,dt*flux);
+        pool.impulse(ex,ny,-dt*coupling*(c*fx-s*fy),-dt*coupling*(s*fx+c*fy));
+        pool.displace(ex,ny,dt*coupling*flux);
     }
 }
 
@@ -495,6 +502,18 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground) {
     body.rollRate+=dt*(roll+.84f*fy)/body.inertiaTensor.m[0];
     body.pitch+=dt*body.pitchRate;
     body.roll+=dt*body.rollRate;
+    if(water && displaced_m3>0) {
+        // The live-axle model uses road-plane lever arms, not a tumbling
+        // six-DOF chassis. Keep the suspension within its valid articulation
+        // while sinking unsupported, so the first axle can take bed contact.
+        const auto limit=[](float& angle,float& rate) {
+            if(std::abs(angle)<=Axle::maxRoll) return;
+            angle=std::copysign(Axle::maxRoll,angle);
+            if(rate*angle>0) rate=0;
+        };
+        limit(body.pitch,body.pitchRate);
+        limit(body.roll,body.rollRate);
+    }
     yaw+=dt*turn/(body.inertiaTensor.m[8]+(mass-body.mass_kg)*3.54f);
     speed+=dt*(fx/mass+yaw*sway);
     sway+=dt*(fy/mass-yaw*speed);

@@ -802,6 +802,20 @@ namespace {
         return outlets;
     }
 
+    // Hull-local metres, not scaled motor mesh coordinates. Only the hose
+    // upstream of this through-transom fitting swivels with the long-tail.
+    struct LaunchTailpipe {
+        Vector3 rim;
+        float radius;
+    };
+
+    LaunchTailpipe launchTailpipe(const Outlet& outlet, size_t index) {
+        const float side = index % 2 ? -1.f : 1.f;
+        const float y = side * (.46f - .065f * float(index / 2));
+        return {{workshop::LaunchHull::transom - .16f, y, .36f},
+                std::max(.014f, outlet.radius / unitsPerMeter)};
+    }
+
     /*
         The layout's exterior pipes and vessels, part of the engine's outside: exhaust stubs, collectors and
         expansion chambers coloured by their wall temperature, intake pipes, coolant returns and the
@@ -2336,7 +2350,10 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     }
     // The boat is advanced by the boat-control loop, which has its own clock
     // and may be running while the workshop state is paused.
-    if (boat.time > boatExhaustTime) {
+    if (boat.time < boatExhaustTime || std::abs(boat.rpm) < 1.f) {
+        boatExhaustLines.clear();
+        boatExhaustTime = boat.time;
+    } else if (boat.time > boatExhaustTime) {
         advanceBoatExhaust(std::min(boat.time - boatExhaustTime, 0.1f));
         boatExhaustTime = boat.time;
     }
@@ -3174,6 +3191,47 @@ void EngineScene::buildTerrain(float frameSeconds) {
                               float((terrainCenter->y&fineMask)+key.y-terrainCenter->y+frac[1])*.25f};
         }
     }
+    const auto elevationAt=[&](Vector2 uv,int& quality,float* depth) {
+        const int ix=int(std::floor(4*uv.x)), iy=int(std::floor(4*uv.y));
+        world::TileKey key{terrainCenter->zoom, ((terrainCenter->x&~fineMask)+ix+side)%side,
+                           std::clamp((terrainCenter->y&~fineMask)+iy,0,side-1)};
+        const world::TileKey parent{key.zoom-2,key.x/4,key.y/4};
+        const float u=uv.x-std::floor(uv.x),v=uv.y-std::floor(uv.y);
+        const bool local=key.zoom==world::StreamPolicy{}.localZoom;
+        if(depth && local)
+            *depth=world::sounding(depthWindow,mapWindow,parent,u,v,4*width/world::MapTile::side).meters;
+        if(!surveyed) return terrainBase_m;
+        const auto sample=[&](world::TileKey k,float u,float v) {
+            const auto it=terrainTiles.find(k);
+            return it==terrainTiles.end() ? world::missingElevation : it->second.sample(u,v);
+        };
+        float height=sample(key,4*uv.x-ix,4*uv.y-iy);
+        quality=std::isfinite(height) ? Water::fine : Water::parent;
+        if(!std::isfinite(height)) height=sample(parent,u,v);
+        // Clamp mapped water, not below-sea-level land. Check the key
+        // as well as its wrapping slot when the map window is changing.
+        if(height<0 && local) {
+            const auto& map=mapWindow[world::MapTile::slot(parent)];
+            constexpr int dim=world::MapTile::side;
+            // A negative sample alone can't distinguish shallow seafloor
+            // from low-lying land. Bridge it until the classification
+            // arrives, rather than exposing the seabed at the tile edge.
+            if(!map || map->key!=parent) {
+                const float coarse=sample(parent,u,v);
+                height=coarse>=0 ? coarse : world::missingElevation;
+            } else if(world::waterCoverage(mapWindow,*map,u*dim,v*dim)>=.5f) height=0;
+        }
+        if(local && !std::isfinite(height)) {
+            quality=1;
+            const world::TileKey horizon{key.zoom-4,key.x/16,key.y/16};
+            height=sample(horizon,((parent.x&3)+u)*.25f,((parent.y&3)+v)*.25f);
+            // This LOD has no bathymetric classification. Don't
+            // reveal the ocean floor while the local tiles stream.
+            if(height<0) height=0;
+        }
+        if(!std::isfinite(height)) quality=0;
+        return height-datum;
+    };
     for (int y=0;y<=terrainCells;++y) {
         for (int x=0;x<=terrainCells;++x) {
             const int left=std::min(x-x%step,terrainCells-step);
@@ -3183,50 +3241,9 @@ void EngineScene::buildTerrain(float frameSeconds) {
             };
             const auto uv=Vector2Lerp(horizontal(top*row+left),horizontal((top+step)*row+left),float(y-top)/step);
             atlas[y*row+x]=uv;
-            const int ix=int(std::floor(4*uv.x)), iy=int(std::floor(4*uv.y));
-            world::TileKey key{terrainCenter->zoom, ((terrainCenter->x&~fineMask)+ix+side)%side,
-                               std::clamp((terrainCenter->y&~fineMask)+iy,0,side-1)};
-            const world::TileKey parent{key.zoom-2,key.x/4,key.y/4};
-            const float u=uv.x-std::floor(uv.x),v=uv.y-std::floor(uv.y);
-            const bool local=key.zoom==world::StreamPolicy{}.localZoom;
-            const float dx=offset(x),dy=offset(y);
-            if(local && dx*dx+dy*dy<=(localRadius+width*unitsPerMeter)*(localRadius+width*unitsPerMeter))
-                depths[y*row+x]=world::sounding(depthWindow,mapWindow,parent,u,v,4*width/world::MapTile::side).meters;
-            if(!surveyed) {
-                terrainGrid[y*row+x]=terrainBase_m;
-                continue;
-            }
-            const auto sample=[&](world::TileKey k,float u,float v) {
-                const auto it=terrainTiles.find(k);
-                return it==terrainTiles.end() ? world::missingElevation : it->second.sample(u,v);
-            };
-            float height=sample(key,4*uv.x-ix,4*uv.y-iy);
-            auto& quality=hydro[y*row+x].quality;
-            quality=std::isfinite(height) ? Water::fine : Water::parent;
-            if(!std::isfinite(height)) height=sample(parent,u,v);
-            // Clamp mapped water, not below-sea-level land. Check the key
-            // as well as its wrapping slot when the map window is changing.
-            if(height<0 && local) {
-                const auto& map=mapWindow[world::MapTile::slot(parent)];
-                constexpr int dim=world::MapTile::side;
-                // A negative sample alone can't distinguish shallow seafloor
-                // from low-lying land. Bridge it until the classification
-                // arrives, rather than exposing the seabed at the tile edge.
-                if(!map || map->key!=parent) {
-                    const float coarse=sample(parent,u,v);
-                    height=coarse>=0 ? coarse : world::missingElevation;
-                } else if(world::waterCoverage(mapWindow,*map,u*dim,v*dim)>=.5f) height=0;
-            }
-            if(local && !std::isfinite(height)) {
-                quality=1;
-                const world::TileKey horizon{key.zoom-4,key.x/16,key.y/16};
-                height=sample(horizon,((parent.x&3)+u)*.25f,((parent.y&3)+v)*.25f);
-                // This LOD has no bathymetric classification. Don't
-                // reveal the ocean floor while the local tiles stream.
-                if(height<0) height=0;
-            }
-            if(!std::isfinite(height)) quality=0;
-            terrainGrid[y*row+x]=height-datum;
+            const float dx=offset(x),dy=offset(y),reach=localRadius+width*unitsPerMeter;
+            const int i=y*row+x;
+            terrainGrid[i]=elevationAt(uv,hydro[i].quality,dx*dx+dy*dy<=reach*reach ? &depths[i] : nullptr);
         }
     }
     fillTerrainGaps(terrainGrid,row,terrainBase_m);
@@ -3235,59 +3252,78 @@ void EngineScene::buildTerrain(float frameSeconds) {
         for(int i=0;i<row;++i) axis[i]=offset(i)/unitsPerMeter;
         // Read the same unwrapped atlas as the fragment shader. Verify
         // toroidal slot keys: stale tiles must never level unrelated land.
-        const auto waterAt=[&](Vector2 uv,bool horizon) {
-            const int ix=int(std::floor(uv.x)),iy=int(std::floor(uv.y));
-            const int px=((terrainCenter->x&~fineMask)/4+ix+side/4)%(side/4);
-            const int py=(terrainCenter->y&~fineMask)/4+iy;
-            const world::TileKey key{13,px,py},far{11,px/4,py/4};
-            const auto& tile=horizon ? horizonWindow[world::horizonSlot(far)] : mapWindow[world::MapTile::slot(key)];
-            if(!tile || tile->key!=(horizon ? far : key)) return Water::dry;
-            constexpr int dim=world::MapTile::side;
+        constexpr int dim=world::MapTile::side;
+        const auto waterIn=[&](Vector2 lo,Vector2 hi,bool horizon,Vector2* witness=nullptr) {
             const int scale=horizon ? dim/4 : dim;
-            const int k=(int(std::floor(uv.y*scale))&(dim-1))*dim+(int(std::floor(uv.x*scale))&(dim-1));
-            if(!tile->cover[k] || (!horizon && tile->cover[k]!=world::MapTile::water)) return Water::dry;
-            if(!tile->ocean.empty() && tile->ocean[k]) return Water::sea;
-            return !tile->flowing.empty() && tile->flowing[k] ? Water::river : Water::lake;
+            // Each bilinear shore lookup can see half a pixel beyond a
+            // triangle. Split the footprint at tile boundaries before wrap.
+            const float margin=witness ? .5f : 0.f;
+            const int x0=int(std::floor(lo.x*scale-margin)),x1=int(std::floor(hi.x*scale+margin));
+            const int y0=int(std::floor(lo.y*scale-margin)),y1=int(std::floor(hi.y*scale+margin));
+            const int span=horizon ? 16 : 4;
+            const int tiles=side/span;
+            for(int y=y0&~(dim-1);y<=y1;y+=dim) for(int x=x0&~(dim-1);x<=x1;x+=dim) {
+                const int px=((terrainCenter->x&~fineMask)/span+x/dim+tiles)%tiles;
+                const int py=(terrainCenter->y&~fineMask)/span+y/dim;
+                const world::TileKey key{horizon ? 11 : 13,px,py};
+                const auto& tile=horizon ? horizonWindow[world::horizonSlot(key)] : mapWindow[world::MapTile::slot(key)];
+                if(!tile || tile->key!=key) continue;
+                const int k=tile->waterIn(std::max(0,x0-x),std::max(0,y0-y),
+                                          std::min(dim-1,x1-x),std::min(dim-1,y1-y));
+                if(k<0) continue;
+                if(witness) *witness={(x+k%dim+.5f)/scale,(y+k/dim+.5f)/scale};
+                if(!tile->ocean.empty() && tile->ocean[k]) return Water::sea;
+                return !tile->flowing.empty() && tile->flowing[k] ? Water::river : Water::lake;
+            }
+            return Water::dry;
         };
         const float cutoff=localRadius/unitsPerMeter;
+        std::vector<Water::Kind> core(row*row);
         for(int y=0;y<row;++y) for(int x=0;x<row;++x) {
             const int i=y*row+x;
             const float dx=axis[x],dy=axis[y];
             auto& p=hydro[i];
             p.z=terrainGrid[i];
-            p.kind=waterAt(atlas[i],dx*dx+dy*dy>cutoff*cutoff);
+            core[i]=p.kind=waterIn(atlas[i],atlas[i],dx*dx+dy*dy>cutoff*cutoff);
             if(p.kind!=Water::dry && p.quality) p.quality+=Water::wetBonus;
             p.berth=renderWorkshop && std::abs(dx+gridCenter.x/unitsPerMeter-boatDatumX())<16 &&
                      std::abs(dy+gridCenter.y/unitsPerMeter)<16;
         }
-        // Sub-cell probes catch thin rivers that pass between vertices.
-        // Never propagate an already expanded bank into the next quad.
-        std::vector<Water::Kind> core;
-        core.reserve(hydro.size());
-        for(const auto& p:hydro) core.push_back(p.kind);
+        // Every triangle shaded as water needs constrained corners, even
+        // when a thin channel misses all four vertices and the centre.
+        // Include both masks throughout the shader's radial cross-fade.
+        const float slack=localPatch ? Patch::snap_m : width;
         for(int y=0;y<terrainCells;++y) for(int x=0;x<terrainCells;++x) {
             const int i=y*row+x;
             auto kind=std::max({core[i],core[i+1],core[i+row],core[i+row+1]});
-            const auto center=Vector2Lerp(atlas[i],atlas[i+row+1],.5f);
-            const float dx=.5f*(axis[x]+axis[x+1]),dy=.5f*(axis[y]+axis[y+1]);
-            const bool far=dx*dx+dy*dy>cutoff*cutoff;
-            if(kind==Water::dry) kind=waterAt(center,far);
-            if(localPatch && kind==Water::dry && std::abs(dx)<innerSpan/unitsPerMeter &&
-               std::abs(dy)<innerSpan/unitsPerMeter) {
-                // A stream can be just one cover pixel wide. Visit the
-                // pixel centres overlapping the near quad even if they
-                // straddle the date line or pass between DEM samples.
-                constexpr int dim=world::MapTile::side;
-                const float rx=.5f*(std::abs(atlas[i+1].x-atlas[i].x)+std::abs(atlas[i+row].x-atlas[i].x));
-                const float ry=.5f*(std::abs(atlas[i+1].y-atlas[i].y)+std::abs(atlas[i+row].y-atlas[i].y));
-                const int x0=int(std::floor((center.x-rx)*dim)),x1=int(std::floor((center.x+rx)*dim));
-                const int y0=int(std::floor((center.y-ry)*dim)),y1=int(std::floor((center.y+ry)*dim));
-                for(int v=y0;v<=y1 && kind==Water::dry;++v)
-                    for(int u=x0;u<=x1 && kind==Water::dry;++u)
-                        kind=waterAt({(u+.5f)/dim,(v+.5f)/dim},false);
+            int quality=0;
+            float z=0;
+            if(kind==Water::dry) {
+                Vector2 lo=atlas[i],hi=lo,witness{};
+                for(int k:{i+1,i+row,i+row+1}) {
+                    lo=Vector2Min(lo,atlas[k]);
+                    hi=Vector2Max(hi,atlas[k]);
+                }
+                const float nearest=std::hypot(std::min(std::abs(axis[x]),std::abs(axis[x+1])),
+                                               std::min(std::abs(axis[y]),std::abs(axis[y+1])));
+                const float reach=slack+std::hypot(axis[x+1]-axis[x],axis[y+1]-axis[y]);
+                if(nearest<=cutoff+slack) kind=waterIn(lo,hi,false,&witness);
+                if(kind==Water::dry && nearest+reach>=cutoff/world::StreamPolicy::fadeScale)
+                    kind=waterIn(lo,hi,true,&witness);
+                if(kind==Water::dry) {
+                    hydro[i].dryQuad=true;
+                    continue;
+                }
+                z=elevationAt(witness,quality,nullptr);
             }
-            if(kind!=Water::dry) for(int k:{i,i+1,i+row,i+row+1})
-                if(core[k]==Water::dry) hydro[k].kind=std::max(hydro[k].kind,kind);
+            for(int k:{i,i+1,i+row,i+row+1}) if(core[k]==Water::dry) {
+                auto& p=hydro[k];
+                p.kind=std::max(p.kind,kind);
+                if(quality && p.quality<Water::wetBonus) {
+                    p.z=z;
+                    p.quality=Water::wetBonus+quality;
+                }
+            }
         }
         waterSurface.solve(hydro,axis,-datum,hall.floor_m-1.2f,
             int(std::round((gridCenter.x-previousCenter.x)/terrainSpacing)),
@@ -4421,6 +4457,7 @@ void EngineScene::recenterLaunch() {
     observer=meters(local.east_m,local.north_m,0);
     terrainSpline.clear(); // ENU axes changed, so old knot indices no longer correspond
     waterSurface.clear();
+    bedDepths.clear();
     terrainMeshDirty=true;
 }
 
@@ -4660,13 +4697,8 @@ void EngineScene::advanceExhaust(float dt, const EngineSceneState<float>& state,
 */
 void EngineScene::advanceBoatExhaust(float dt) {
     const auto outlets = exhaustOutlets(boat.rotor);
-    if (outlets.empty() || !boat.layout || std::abs(boat.rpm) < 1.0f) {
-        boatExhaustLines.clear();
-        return;
-    }
     dt = std::min(dt, 0.1f);
     boatExhaustLines.resize(outlets.size());
-    const Matrix motor = boat.motorRotation();
     const auto wind = boat.water.breeze;
     const Vector2 boatVelocity{boat.speed * std::cos(boat.heading) - boat.sway * std::sin(boat.heading),
                                boat.speed * std::sin(boat.heading) + boat.sway * std::cos(boat.heading)};
@@ -4690,15 +4722,10 @@ void EngineScene::advanceBoatExhaust(float dt) {
     for (std::size_t i = 0; i < outlets.size(); ++i) {
         const auto& outlet = outlets[i];
         auto& line = boatExhaustLines[i];
-        const auto rim = Vector3Add(Vector3Transform(outlet.rim, motor), boat.motorPosition());
-        line.nozzle_m = {rim.x, rim.y, rim.z};
-        // The long-tail motor frame is turned through pi before it is fitted
-        // to the boat. The XML outlet tangent therefore points toward the
-        // bow after fitting, although exhaust must leave the transom. Keep
-        // the jet in the boat frame and bias it aft; the wind and boat speed
-        // below still determine the tube's actual advection.
+        const auto pipe = launchTailpipe(outlet, i);
+        line.nozzle_m = {pipe.rim.x, pipe.rim.y, pipe.rim.z};
         line.jet_m_s = {-jetSpeed_m_s, 0, 0};
-        line.radius_m = outlet.radius / unitsPerMeter;
+        line.radius_m = pipe.radius;
         const auto gas = outlet.route < boat.rotor.pipeGas.size()
                              ? boat.rotor.pipeGas[outlet.route] : EngineSceneState<float>::Gas{};
         const float gasSmoke = std::clamp(gas.exhaustFraction, 0.0f, 1.0f);
@@ -4956,6 +4983,97 @@ world::Geodetic EngineScene::locationAt(Vector3 position) const {
     return geo;
 }
 
+float EngineScene::waterDepthAt(Vector3 p) const {
+    bool nearBank;
+    return bottomDepth(locationAt(p),nearBank);
+}
+
+float EngineScene::bottomDepth(world::Geodetic geo,bool& nearBank) const {
+    nearBank=false;
+    const auto key=world::tileFor(geo,13);
+    const auto& map=mapWindow[world::MapTile::slot(key)];
+    if(!map || map->key!=key) return 0;
+    constexpr int n=world::MapTile::side;
+    const auto uv=world::tileUv(key,geo);
+    const float u=float(uv[0]),v=float(uv[1]);
+    const float bank=(world::waterCoverage(mapWindow,*map,u*n,v*n)-.5f)*63;
+    nearBank=bank>=-20;
+    if(bank<0) return 0;
+    const float cell=float(world::DepthTile::circumference*std::cos(geo.latitude_deg*std::numbers::pi/180)
+                           /(world::tileSide(key.zoom)*n));
+    return world::fordDepth(depthWindow,mapWindow,key,u,v,cell,bank);
+}
+
+float EngineScene::cameraFloor(Vector3 p,float dryClearance_m) const {
+    const float z=terrainHeightAt(p);
+    const float depth=waterDepthAt(p);
+    if(depth<=0) return z+dryClearance_m*unitsPerMeter;
+    const float limit=z+unitsPerMeter*(std::min(.35f,.4f*depth)-depth);
+    if(p.z>=z) return limit;
+    // At a steep chart discontinuity the actual triangle may sit above
+    // the sounding. Match the metre lattice and its diagonal near the eye.
+    const float x=p.x/unitsPerMeter,y=p.y/unitsPerMeter;
+    const float u=x-std::floor(x),v=y-std::floor(y);
+    const auto bed=[&](float i,float j) {
+        const auto q=meters(std::floor(x)+i,std::floor(y)+j,0);
+        return terrainHeightAt(q)-waterDepthAt(q)*unitsPerMeter;
+    };
+    const float face=(1-std::max(u,v))*bed(0,0)+std::min(u,v)*bed(1,1)+
+                     std::abs(u-v)*(u>v ? bed(1,0) : bed(0,1));
+    return std::max(limit,face+.1f*unitsPerMeter);
+}
+
+Vector4 EngineScene::immersion(Vector3 eye) const {
+    const float surface=terrainHeightAt(eye);
+    if(planetOverview || eye.z>=surface) return {};
+    const float depth=waterDepthAt(eye);
+    if(depth<=0) return {};
+    const auto grade=[&](Vector3 step) {
+        return std::clamp((terrainHeightAt(Vector3Add(eye,step))-terrainHeightAt(Vector3Subtract(eye,step)))
+                          /(2*unitsPerMeter),-.005f,.005f);
+    };
+    return {surface/unitsPerMeter,depth,grade({unitsPerMeter,0,0}),grade({0,unitsPerMeter,0})};
+}
+
+const std::vector<EngineSceneVertex>& EngineScene::submergedBed(Vector3 eye) {
+    // Keep an independent bottom mesh: the chart, hull and wake all need
+    // the unmodified free surface. A submerged camera only sees tens of m.
+    constexpr float snap=8*unitsPerMeter;
+    const Vector2 center{std::round(eye.x/snap)*snap,std::round(eye.y/snap)*snap};
+    const bool resample=bedDepths.empty() || center.x!=bedCenter.x || center.y!=bedCenter.y;
+    if(!resample && bedTerrain==terrainGeneration) return bedMesh;
+    bedCenter=center;
+    bedTerrain=terrainGeneration;
+    ++bedGeneration;
+    constexpr int half=32,n=2*half+1;
+    bedDepths.resize(n*n);
+    const auto offset=[](int i) {
+        const int inner=std::clamp(i-half,-16,16);
+        return (inner+4*(i-half-inner))*unitsPerMeter;
+    };
+    std::vector<Vector3> grid(n*n);
+    for(int y=0;y<n;++y) for(int x=0;x<n;++x) {
+        auto& p=grid[y*n+x];
+        p={center.x+offset(x),center.y+offset(y),0};
+        // The surface can blend for many frames after a DEM arrival.
+        // Don't redo thousands of shoreline searches during that blend.
+        if(resample) bedDepths[y*n+x]=waterDepthAt(p);
+        const float depth=bedDepths[y*n+x];
+        p.z=terrainHeightAt(p)-depth*unitsPerMeter;
+        // Dry samples tuck under the original terrain at the shoreline.
+        if(depth==0) p.z-=.04f*unitsPerMeter;
+    }
+    bedMesh.clear();
+    bedMesh.reserve(6*(n-1)*(n-1));
+    for(int y=0;y<n-1;++y) for(int x=0;x<n-1;++x) {
+        const int i=y*n+x;
+        quad(bedMesh,grid[i],grid[i+1],grid[i+n+1],grid[i+n],{0,0,0,-120});
+        auto* v=bedMesh.data()+bedMesh.size()-6;
+        for(int k:{i,i+1,i+n+1,i,i+n+1,i+n}) (v++)->material.x=bedDepths[k];
+    }
+    return bedMesh;
+}
+
 float EngineScene::terrainHeightAt(Vector3 p) const {
     const float floor = terrainBase_m * unitsPerMeter;
     if (terrainGrid.empty()) return floor;
@@ -5044,6 +5162,7 @@ void EngineScene::setFlightOrigin(std::optional<world::Geodetic> origin) {
     waitingForMap=false;
     wakeRect={};
     mapWindow = {};
+    bedDepths.clear();
     buildingWindow = {};
     terrainTiles.clear();
     terrainMesh.clear();

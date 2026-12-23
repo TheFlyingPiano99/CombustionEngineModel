@@ -10,6 +10,7 @@
 #include "ui/gui.hpp"
 #include "layout/propeller_geometry.hpp"
 #include "workshop/view_settings.hpp"
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
@@ -158,6 +159,118 @@ namespace {
         require(map.following && map.view.center.x==project(site).x,"Home resumes tracking");
         map.toggle(site);
         require(!map.open,"Toggle closes navigation");
+
+        // No draw, user input or simulation ticks while the menu is up.
+        // Centre a small sheet inside one tile to make reuse unambiguous.
+        std::atomic<int> downloads=0;
+        navigation::Map warm;
+        const auto centre=world::tileCenter(world::tileFor(site,12));
+        warm.fetch=[&](auto,std::string& body) { body=bytes; ++downloads; return true; };
+        for(int i=0;i<200 && !downloads;++i) {
+            warm.preload(320,300,centre);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        require(!warm.open && downloads==1,"Menu should fetch the chart before it opens");
+        warm.toggle(centre);
+        workshop_ui::Canvas canvas;
+        workshop_ui::Frame frame(canvas,input);
+        bool uploaded=false;
+        for(int i=0;i<200 && !uploaded;++i) {
+            canvas.start(320,300);
+            warm.draw(canvas,320,300,centre,[&](const navigation::Sheet& sheet) {
+                uploaded=sheet.loaded==1 && sheet.total==1 && !sheet.pixels.empty();
+            });
+            if(!uploaded) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        require(uploaded && downloads==1,"Opening the preloaded chart should reuse the worker's sheet");
+    }
+
+    void chartWeather() {
+        using namespace navigation;
+        using namespace workshop_ui;
+        int requests=0,locations=0;
+        const auto batch=[&](const std::string& url,std::string& body) {
+            ++requests;
+            require(url.find("cloud_cover")!=url.npos && url.find("wind_speed_unit=ms")!=url.npos,
+                    "One chart request must cover all weather modes in simulation units");
+            locations=1+int(std::count(url.begin(),url.begin()+url.find("&longitude="),','));
+            body="[";
+            for(int i=0;i<locations;++i) {
+                if(i) body+=',';
+                body+=R"({"current":{"surface_pressure":1004,"relative_humidity_2m":60,"wind_speed_10m":10,)";
+                body+=i%2 ? R"("temperature_2m":20,"cloud_cover":80,"wind_direction_10m":10}})"
+                          : R"("temperature_2m":10,"cloud_cover":20,"wind_direction_10m":350}})";
+            }
+            body+=']';
+            return true;
+        };
+        WeatherGrid::Region region{32,31,10};
+        const auto grid=WeatherGrid::download(region,batch,{});
+        require(grid.fresh() && locations==63,"Bound the map weather batch");
+        const auto v=grid.at({-.5/32,10./32});
+        require(v && std::abs(v->temperature-15)<.001f && std::abs(v->clouds-.5f)<.001f &&
+                std::abs(v->east)<.001f && v->north<-9.8f,
+                "Date-line interpolation must blend temperature, cloud fraction and ENU wind");
+        require(!grid.at({.5,.4}),"Never copy weather onto a distant longitude");
+        region.left=0;
+        const auto shifted=WeatherGrid::download(region,batch,grid);
+        require(shifted.fresh() && requests==2 && locations==7,"Pan reuses all but one weather column");
+        const auto broken=WeatherGrid::download(region,[](auto&,auto& out){out="[{}]";return true;},{});
+        require(!broken.fresh(),"Reject partial observations rather than showing clear skies");
+
+        Map map;
+        const world::Geodetic site{47.5,19,0};
+        map.toggle(site);
+        Input input;
+        input.buttons[0]=input.clicked[0]=true;
+        map.controls(input,{1190,22},{},site);
+        input.clicked[0]=false;
+        map.controls(input,{100,100},{70,80},site);
+        require(map.weather.enabled && map.following && map.weather.layer==MapWeather::Layer::clouds,
+                "The weather toggle opens clouds without starting a drag");
+        Canvas canvas;
+        Frame frame(canvas,input);
+        world::WeatherSample live;
+        live.valid=true;
+        live.cloudCover=.72f;
+        live.temperature_C=26;
+        live.windNorth_m_s=7;
+        const auto draw=[&] {
+            canvas.start(width,height);
+            return map.weather.drawField(canvas,map.view,{640,400},map.view.center,live);
+        };
+        const auto current=draw();
+        require(current && current->clouds==live.cloudCover && !canvas.vertices.empty(),
+                "Chart must preserve the live sky reading before the regional batch arrives");
+        const auto cloudCount=canvas.vertices.size();
+        const auto tint=[&] {
+            for(const auto& v:canvas.vertices) if(v.color.a) return v.color.r;
+            return static_cast<unsigned char>(0);
+        };
+        const auto cloudRed=tint();
+        input.clicked[0]=true;
+        map.controls(input,{1100,88},{},site);
+        const auto wind=draw();
+        require(map.weather.layer==MapWeather::Layer::wind && wind && wind->north==7 &&
+                canvas.vertices.size()>cloudCount,"Wind mode must add arrow geometry");
+        map.controls(input,{1200,88},{},site);
+        const auto temp=draw();
+        require(map.weather.layer==MapWeather::Layer::temperature && temp && temp->temperature==26 &&
+                tint()!=cloudRed,"Temperature uses its own heatmap");
+        map.weather.fetch=[&,main=std::this_thread::get_id()](const auto& url,auto& out) {
+            return std::this_thread::get_id()!=main && batch(url,out);
+        };
+        std::optional<Conditions> regional;
+        for(int i=0;i<200 && !regional;++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            canvas.start(width,height);
+            regional=map.weather.drawField(canvas,map.view,{100,400},map.view.center,live);
+        }
+        require(regional && regional->temperature<=20 && requests==3,
+                "Regional readings must arrive off-thread without extending the local sample");
+        require(draw()->temperature==26,"Loaded grid must still match simulation at the player");
+        map.controls(input,{1190,22},{},site);
+        require(!map.weather.enabled && !draw() && canvas.vertices.empty(),"Disabled overlay emits no field");
     }
 
     void frameCounterTracksPresentations() {
@@ -1052,6 +1165,7 @@ int main() {
             UnloadImage(image);
         }
         navigationChart();
+        chartWeather();
         worldSearch();
         workshopDestinations();
         frameCounterTracksPresentations();

@@ -169,8 +169,9 @@ namespace {
         Vector4 source; // xyz direction to the shadow caster's light, w total cloud cover
         Vector4 clouds; // low, middle, high cover and low cloud base in metres
         Vector4 wind;   // xy horizontal cloud drift in metres
+        Vector4 immersion; // surface m, depth m (zero in air), east/north grade
     };
-    static_assert(sizeof(BeamUniform)==112 && sizeof(SunUniform)==80 && sizeof(LightingUniform)==736+14*112+16+3*80+3*16);
+    static_assert(sizeof(BeamUniform)==112 && sizeof(SunUniform)==80 && sizeof(LightingUniform)==736+14*112+16+3*80+4*16);
     static_assert(EngineScene::maxFlameLights == maxFlameLights);
 
     struct GpuTexture {
@@ -218,6 +219,9 @@ struct VulkanEngineView::Impl {
     vk::UniqueBuffer vertexBuffer;
     vk::UniqueDeviceMemory terrainMemory;
     vk::UniqueBuffer terrainBuffer;
+    vk::UniqueDeviceMemory bedMemory;
+    vk::UniqueBuffer bedBuffer;
+    std::uint64_t uploadedBed=0;
     vk::UniqueDeviceMemory modelMemory, instanceMemory;
     vk::UniqueBuffer modelBuffer, instanceBuffer;
     vk::DeviceSize instanceCapacity=0;
@@ -360,6 +364,7 @@ struct VulkanEngineView::Impl {
     float radioSupply = 0;
     std::string radioMessage;
     bool mainMenu = true, enteredWorkshop = false, overlaysVisible = true, chromeCapture = false;
+    std::size_t preloadLoaded = 0, preloadTotal = 0;
     navigation::Map chart;
     world::Geodetic chartPosition() const {
         return scene.locationAt(freeCamera ? freeEye : scene.truck.driving ? scene.truckPosition() : scene.boatPosition());
@@ -1055,7 +1060,15 @@ struct VulkanEngineView::Impl {
         }
 
         workshop_ui::Frame scope(consoleCanvas, uiInput);
-        if(freeCamera) scene.observeLaunch(seconds,freeEye);
+        if(freeCamera) {
+            scene.observeLaunch(seconds,freeEye);
+            // Driving inputs stay detached, but a flooded truck must not
+            // freeze halfway down while the player dives beside it.
+            if(scene.truck.driving && scene.truck.water && scene.truck.intakeDepth>0 &&
+               !scene.remoteFlight() && Vector3Distance(freeEye,scene.truckPosition())<450*test_stand::unitsPerMeter &&
+               scene.waterDepthAt(scene.truckPosition())>0)
+                scene.advanceTruck(seconds,{});
+        }
         if (gui.placeSearch.active) {
             EngineControlInput input;
             chromeCanvas.bounds = {0, 0, chromeWidth, chromeHeight};
@@ -1257,10 +1270,8 @@ struct VulkanEngineView::Impl {
                                                                speed * test_stand::unitsPerMeter * seconds));
                 }
             }
-            // The camera can fly above the map and through buildings, but it
-            // always stays at least one metre above the best streamed ground
-            // sample. This also gives a safe fallback while a new tile loads.
-            freeEye.z = std::max(freeEye.z, scene.terrainHeightAt(freeEye) + test_stand::unitsPerMeter);
+            // Clearance is measured from the submerged bed on mapped water.
+            freeEye.z = std::max(freeEye.z, scene.cameraFloor(freeEye,1));
             dragging = clickCandidate = false;
             applyCursor();
             return {};
@@ -1596,7 +1607,7 @@ struct VulkanEngineView::Impl {
             chart.draw(chromeCanvas,chromeWidth,chromeHeight,chartPosition(),[&](const navigation::Sheet& sheet){
                 loadedPlate=-1;
                 setPlate(sheet.view.width,sheet.view.height,sheet.pixels.data());
-            });
+            },scene.getWeather());
             return;
         }
         const auto centered = [](const char* label, float x, float y, float size, Color color) {
@@ -1612,6 +1623,7 @@ struct VulkanEngineView::Impl {
             centered(label, r.x + r.width / 2, r.y + (r.height - size) / 2, size, ivory);
         };
         if (mainMenu) {
+            chart.preload(chromeWidth,chromeHeight,chartPosition());
             gradientV(0, 0, int(std::ceil(chromeWidth)), int(std::ceil(chromeHeight)),
                       {24, 42, 48, 240}, {24, 30, 29, 248});
             border({21, 21, chromeWidth - 42, chromeHeight - 42}, 1, copper);
@@ -1630,6 +1642,14 @@ struct VulkanEngineView::Impl {
             const auto buttons = menuButtons();
             button(buttons[0], enteredWorkshop ? "RESUME" : "ENTER WORKSHOP", true, 18);
             button(buttons[1], "EXIT", false, 16);
+            if (preloadTotal) {
+                char progress[80];
+                std::snprintf(progress,sizeof(progress),"WORLD TILES   %zu / %zu",preloadLoaded,preloadTotal);
+                const float y=buttons[1].y+buttons[1].height+28;
+                centered(progress,cx,y,14,mutedIvory);
+                rectangle({cx-110,y+23,220,3},mutedIvory);
+                rectangle({cx-110,y+23,220.f*float(preloadLoaded)/float(preloadTotal),3},copper);
+            }
             centered(enteredWorkshop ? "PAUSED  /  ENTER TO RESUME" : "ENTER TO START",
                      cx, chromeHeight - 76, 13, mutedIvory);
             if (enteredWorkshop)
@@ -1688,6 +1708,13 @@ struct VulkanEngineView::Impl {
                         scene.terrainTileCount(), terrainRequested,
                         std::size_t(std::ranges::count_if(scene.getMapWindow(),[](const auto& m){ return bool(m); })),
                         data.world.weatherStatus.c_str());
+                    const auto column=scene.immersion(freeEye);
+                    if(column.y>0) {
+                        const float depth=column.x-freeEye.z/test_stand::unitsPerMeter;
+                        std::snprintf(streamTip,sizeof(streamTip),
+                            "UNDERWATER   DEPTH %.1f M   BED %.1f M BELOW   Q: DIVE   E: RISE   M: MAP   C: RETURN",
+                            depth,std::max(0.f,column.y-depth));
+                    }
                     tip = streamTip;
                 }
                 if (dialogue.active() && !freeCamera) {
@@ -2139,6 +2166,7 @@ struct VulkanEngineView::Impl {
     LightingUniform writeLighting() {
         const auto& light = scene.getLighting();
         LightingUniform u{};
+        if(!planetMode) u.immersion=scene.immersion(rayEye);
         const auto& sky=scene.sky();
         const auto direction=[](world::Axis3 a) { return Vector4{float(a[0]),float(a[1]),float(a[2]),0}; };
         u.equatorX=direction(sky.equatorX);
@@ -2791,7 +2819,7 @@ struct VulkanEngineView::Impl {
         const float reach=std::max(64000.f,1.25f*scene.terrainRadius());
         if (freeCamera) {
             // A tile can arrive after input but before this frame's draw.
-            freeEye.z = std::max(freeEye.z, scene.terrainHeightAt(freeEye) + test_stand::unitsPerMeter);
+            freeEye.z = std::max(freeEye.z, scene.cameraFloor(freeEye,1));
             const Vector3 up{0, 0, 1};
             const Vector3 forward = Vector3Normalize(freeForward);
             rayEye = freeEye;
@@ -2869,14 +2897,13 @@ struct VulkanEngineView::Impl {
         if(scene.truck.driving) {
             const float units=test_stand::unitsPerMeter;
             target=Vector3Add(scene.truckPosition(),{0,0,1.22f*units});
-            if(scene.truck.water) target.z=std::max(target.z,scene.terrainHeightAt(target));
             distance=truckCamera.zoom*units;
             eye=Vector3Add(target,Vector3Scale(truckCamera.arm(scene.truck.heading),distance));
             const auto& hall=scene.getLighting();
             const float wall=hall.hallMin.x-.45f*units;
             if(target.x<wall && eye.x>wall && std::abs(eye.y)<hall.hallMax.y)
                 eye=Vector3Lerp(target,eye,(wall-target.x)/(eye.x-target.x));
-            eye.z=std::max(eye.z,scene.terrainHeightAt(eye)+.55f*units);
+            eye.z=std::max(eye.z,scene.cameraFloor(eye,.55f));
             target.z+=truckCamera.focusLift()*Vector3Distance(eye,target);
         } else if (scene.boat.aboard) {
             const auto& b=scene.boat;
@@ -2898,6 +2925,7 @@ struct VulkanEngineView::Impl {
         const auto pose = cameraMotion.advance({eye, target}, uiInput.seconds);
         eye = pose.eye;
         target = pose.focus;
+        if(scene.truck.driving) eye.z=std::max(eye.z,scene.cameraFloor(eye,.55f));
         rayEye = eye;
         rayForward = Vector3Normalize(Vector3Subtract(target, eye));
         rayRight = Vector3Normalize(Vector3CrossProduct(rayForward, cameraUp));
@@ -3224,6 +3252,18 @@ struct VulkanEngineView::Impl {
         }
         const auto cameraStages = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment;
         const auto lighting=writeLighting();
+        uint32_t bedCount=0;
+        if(lighting.immersion.y>0) {
+            const auto& bed=scene.submergedBed(rayEye);
+            bedCount=uint32_t(bed.size());
+            if(uploadedBed!=scene.bedRevision()) {
+                const auto size=bed.size()*stride;
+                if(!bedBuffer) std::tie(bedBuffer,bedMemory)=hostBuffer(size,vk::BufferUsageFlagBits::eVertexBuffer);
+                std::memcpy(device->mapMemory(*bedMemory,0,size),bed.data(),size);
+                device->unmapMemory(*bedMemory);
+                uploadedBed=scene.bedRevision();
+            }
+        }
         const CameraPush lampCamera{lighting.lampViewProjection, camera.eye};
         command->reset();
         command->begin({vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
@@ -3340,6 +3380,10 @@ struct VulkanEngineView::Impl {
         if (!planetMode && !terrain.empty()) {
             command->bindVertexBuffers(0, *terrainBuffer, vk::DeviceSize(0));
             command->draw(uint32_t(terrain.size()), 1, 0, 0);
+        }
+        if(bedCount) {
+            command->bindVertexBuffers(0,*bedBuffer,vk::DeviceSize(0));
+            command->draw(bedCount,1,0,0);
         }
         if (!planetMode) drawScenery();
         if (drawCharacter) {
@@ -3524,6 +3568,10 @@ void VulkanEngineView::inspect(engine_document::MeasuredAssembly drawing, bool r
     impl->loadedPlate = -1;
 }
 bool VulkanEngineView::inMainMenu() const { return impl->mainMenu; }
+void VulkanEngineView::setMapPreload(std::size_t loaded, std::size_t total) {
+    impl->preloadLoaded=loaded;
+    impl->preloadTotal=total;
+}
 bool VulkanEngineView::inFreeCamera() const { return impl->freeCamera; }
 spatial::LaunchSound VulkanEngineView::launchSound() const {
     const auto& t=impl->scene.truck;
@@ -3638,8 +3686,9 @@ void VulkanEngineView::setMapWindow(const world::MapWindow& maps,const world::Ma
     impl->airports.select(detail);
     impl->horizonMaps=horizon;
 }
-void VulkanEngineView::setChartSource(world::TileStreamService::Fetcher fetch) {
+void VulkanEngineView::setChartSource(world::TileStreamService::Fetcher fetch,world::WeatherService::Fetcher weather) {
     impl->chart.fetch=std::move(fetch);
+    impl->chart.weather.fetch=std::move(weather);
 }
 world::TerrainTile VulkanEngineView::decodeElevationTile(world::TileKey tile, const std::string& png) {
     return Impl::decodeElevationTile(tile, png);

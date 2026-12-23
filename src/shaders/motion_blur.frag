@@ -12,6 +12,7 @@ layout(set = 0, binding = 2) uniform sampler2D glassLayer;
 layout(set = 0, binding = 3) uniform sampler2D sceneDepth;
 layout(set = 0, binding = 4) uniform sampler2D internals;
 #define LIGHTING_SET 1
+#define MAPPED_WATER
 #include "lighting.glsl"
 layout(set=1,binding=4) uniform sampler2D stars;
 layout(set=1,binding=5) uniform sampler2D lunarMap;
@@ -239,6 +240,108 @@ vec3 cloudLayer(vec3 background,vec3 ray,float limit,int layer) {
     return path.x*background+(1.-path.x)*shade+path.y*(light-shade);
 }
 
+// Follow a secondary ray starting at the wave interface through the
+// opaque colour/depth pair. The air-side fallback is the procedural sky,
+// never a clamped copy of the last pixel on the edge of the screen.
+vec4 interfaceHit(vec3 ray,float z,out float travel) {
+    vec3 dir=vec3(dot(ray,vec3(blend.rightX,blend.rightY,blend.rightZ))/(blend.aspect*blend.tanHalfFov),
+                 -dot(ray,vec3(blend.upX,blend.upY,blend.upZ))/blend.tanHalfFov,
+                  dot(ray,vec3(blend.forwardX,blend.forwardY,blend.forwardZ)));
+    return traceWater(scene,sceneDepth,z,dir,blend.nearMeters,travel);
+}
+
+// Project a submerged point back along the refracted sunlight. Convergence
+// of the travelling swell focuses light into moving lines, fading in calm
+// conditions. Use the same phases for the bottom and suspended particles.
+float focusLight(vec2 p,float depth,vec3 toLight) {
+    vec2 q=(p+toLight.xy*(depth/toLight.z))*lighting.skyColor.w;
+    vec3 phase;
+    float strength=0.;
+    for(int i=0;i<3;i++) {
+        vec4 m=lighting.canalWaves[i];
+        phase[i]=dot(q,m.xy)+m.z;
+        strength+=m.w;
+    }
+    vec3 crest=sin(phase)+.42*sin(phase.yzx*3.-phase.zxy);
+    float lines=min(abs(crest.x-crest.y),abs(crest.y-crest.z));
+    return min(1.,strength*20.)*(exp(-75.*lines*lines)-.2);
+}
+
+vec3 underwater(ivec2 p,vec3 ray,vec4 surface,float depth) {
+    const float ior=1.333;
+    vec3 eye=vec3(blend.eyeX,blend.eyeY,blend.eyeZ);
+    float below=max(.001,lighting.immersion.x-eye.z);
+    float ascent=ray.z-dot(ray.xy,lighting.immersion.zw);
+    float forward=dot(ray,vec3(blend.forwardX,blend.forwardY,blend.forwardZ));
+    float hit=depth<1. ? viewDepth(depth,blend.nearMeters)/forward : 1.e6;
+    float exitM=ascent>0. ? below/ascent : 1.e6;
+    vec3 crossing=eye+ray*min(exitM,90.);
+    vec3 n=waterNormal(crossing*lighting.skyColor.w,lighting.immersion.y);
+    vec2 slope=n.xy/n.z-lighting.immersion.zw;
+    vec2 delta=crossing.xy-.5*(lighting.wakeBounds.xy+lighting.wakeBounds.zw);
+    if(length(delta)<.5*(lighting.wakeBounds.z-lighting.wakeBounds.x)) slope+=wakeSlope(delta);
+    n=normalize(vec3(slope,1.));
+
+    // Beer-Lambert extinction in metres. Red is absorbed much sooner
+    // than blue/green. Scattering and caustics follow sun/moon and clouds.
+    vec3 extinction=vec3(.31,.118,.098);
+    vec3 light=normalize(lighting.source.xyz);
+    vec3 toLight=-refract(-light,vec3(0,0,1),1./ior);
+    vec3 sun=lighting.skyColor.rgb*smoothstep(0.,.16,light.z)*(1.-.8*lighting.source.w);
+    vec3 ambient=lighting.ambient.rgb;
+    vec3 veil=vec3(.043,.31,.36)*(ambient+.26*sun);
+    float path=min(90.,min(hit,exitM));
+    vec3 color=vec3(0);
+    if(exitM<hit && exitM<90.) {
+        // Snell's window and total internal reflection outside the
+        // critical cone. Orient the normal against the incident ray.
+        float cosI=dot(ray,n);
+        vec3 air=refract(ray,-n,ior);
+        float fresnel=1.;
+        if(cosI>0. && dot(air,air)>.5 && air.z>0.) {
+            float travel;
+            vec4 object=interfaceHit(air,exitM*forward,travel);
+            vec3 sky=atmosphereSky(air);
+            for(int i=2;i>=0;--i) sky=cloudLayer(sky,air,36000.,i);
+            color=mix(sky,object.rgb,object.a);
+            float cosT=dot(air,n);
+            float rs=(ior*cosI-cosT)/(ior*cosI+cosT);
+            float rp=(cosI-ior*cosT)/(cosI+ior*cosT);
+            fresnel=.5*(rs*rs+rp*rp);
+        }
+        vec3 reflection=veil;
+        if(fresnel>.08) {
+            float travel;
+            vec4 bounced=interfaceHit(reflect(ray,n),exitM*forward,travel);
+            reflection=mix(veil,bounced.rgb,bounced.a*exp(-extinction*travel));
+        }
+        color=mix(color,reflection,fresnel);
+    } else if(hit<90.) {
+        color=inkAndContact(p,surface.rgb);
+        if(blend.hasGlass!=0u) {
+            vec4 glass=texelFetch(glassLayer,p,0);
+            color=glass.rgb+(1.-glass.a)*color;
+        }
+        float d=max(0.,below-ascent*hit);
+        vec3 through=exp(-extinction*d*.62);
+        float caustic=focusLight(eye.xy+ray.xy*hit,d,toLight);
+        color=color*through*(1.+sun*caustic*1.35);
+    }
+
+    // Integrate single scattering in six bounded segments. Each segment
+    // sees a different part of the wave field along the solar beam.
+    vec3 stepT=exp(-extinction*(path/6.));
+    float phase=.25+.75*pow(max(0.,dot(ray,toLight)),8.);
+    for(int j=5;j>=0;--j) {
+        float t=path*(float(j)+.5)/6.;
+        float d=max(0.,below-t*ascent);
+        float shaft=focusLight(eye.xy+t*ray.xy,d,toLight);
+        vec3 source=veil+sun*vec3(.045,.15,.155)*phase*(1.+shaft);
+        color=mix(source*exp(-extinction*d*.65),color,stepT);
+    }
+    return color;
+}
+
 void main() {
     ivec2 p = ivec2(gl_FragCoord.xy);
     float depth = texelFetch(sceneDepth, p, 0).r;
@@ -246,6 +349,10 @@ void main() {
     // fraction of the range. Only the untouched clear value is sky.
     vec3 ray=viewRay(p);
     vec4 surface=texelFetch(scene,p,0);
+    if(lighting.immersion.y>0.) {
+        pixel=vec4(underwater(p,ray,surface,depth),1.);
+        return;
+    }
     vec3 background;
     if(depth>=1.) background=atmosphereSky(ray);
     else if(surface.a<0.) {

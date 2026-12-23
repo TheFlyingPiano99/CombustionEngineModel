@@ -164,7 +164,15 @@ inline Sounding sounding(const DepthWindow& depths,const MapWindow& maps,TileKey
         }
     }
     const float depth=chart>0 ? chart : std::min(sea ? 35.f : 14.f,.55f+distance*cellMeters*(sea ? .12f : .048f));
-    if(bankSlope>0) return {std::min(depth,bankSlope*(distance-.5f)*cellMeters)};
+    if(bankSlope>0) {
+        // The end of the bank search is not a sounding. Release the
+        // approach ramp offshore instead of capping even abyssal water
+        // at 47.5 pixels times the bank slope.
+        const float ramp=std::min(depth,bankSlope*(distance-.5f)*cellMeters);
+        const float t=std::clamp((distance-12.f)/36.f,0.f,1.f);
+        return {std::lerp(ramp,depth,t*t*(3-2*t)),chart<=0 ? Sounding::estimated :
+                sea ? Sounding::bathymetry : Sounding::lakeMean};
+    }
     return {depth};
 }
 

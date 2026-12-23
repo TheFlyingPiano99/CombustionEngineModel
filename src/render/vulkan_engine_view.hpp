@@ -49,9 +49,10 @@ public:
     void teleportWorkshop(std::size_t index);
     void setWeather(world::WeatherSample reading);
     void setDepthWindow(const world::DepthWindow& depths);
+    void setMapPreload(std::size_t loaded, std::size_t total);
     void setMapWindow(const world::MapWindow& maps,const world::MapWindow& detail,
                       const world::HorizonWindow& horizon);
-    void setChartSource(world::TileStreamService::Fetcher fetch);
+    void setChartSource(world::TileStreamService::Fetcher fetch,world::WeatherService::Fetcher weather);
     static world::TerrainTile decodeElevationTile(world::TileKey tile, const std::string& png);
     bool setElevationTile(world::TileKey tile, const std::string& png);
     void evictTerrainTiles(const std::vector<world::TileKey>& visible);

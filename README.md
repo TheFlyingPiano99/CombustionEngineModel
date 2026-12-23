@@ -48,7 +48,9 @@ Shallow water is passable. Watch the intake warning: waves, pitch, suspension an
 
 **World → Teleport → Choose hangar** takes you inside a specific workshop, from the workshop or globe view. **Previous** and **Next** cycle through the same list. **Fly to** is different: it moves only the free camera.
 
-The seven workshops are at waterfronts in Budapest, Amsterdam, Hamburg, London, Venice, New Orleans and Singapore. Their stand and mooring coordinates were checked against OpenFreeMap water polygons. The Budapest workshop sits on the west bank of the Danube. Only the hangar foundation and timber slipway are local geometry. Map streaming starts in the main menu. If elevation is delayed, mapped water and land appear on level terrain first.
+The seven workshops are at waterfronts in Budapest, Amsterdam, Hamburg, London, Venice, New Orleans and Singapore. Their stand and mooring coordinates were checked against OpenFreeMap water polygons. The Budapest workshop sits on the west bank of the Danube. Only the hangar foundation and timber slipway are local geometry.
+
+The main and pause menus preload the local world and the opening **M** chart. **WORLD TILES** counts elevation, map and depth tiles delivered to the 3D scene. Terrain and water continue settling while the simulation is stopped. You can enter or resume at any time. If elevation is delayed, mapped water and land appear on level terrain first.
 
 Each workshop starts with a different stock engine. Changing, editing or running one engine does not affect the others. While away, that workshop's engine and boat are parked, not simulated in the background. Returning during the same session restores the stand, drawing, undo history, fitted boat motor, fishing progress and equipment positions. Save custom engines explicitly to keep them across restarts. Receiver tuning, power, source and volume are saved per hangar; master sound settings are shared.
 
@@ -61,6 +63,8 @@ In flight, movement keys control the camera, not the helm. The boat keeps its th
 The water level is estimated from mapped water classes and elevation, not a live gauge. Connected lakes and canals share one level per basin, and oceans use sea level. For mapped rivers, the renderer combines elevation samples in 120 m reaches along the channel, rejecting isolated spikes and fitting a gradual downhill profile. The boat, truck and bridge approaches use the same surface. Waves and wakes are local disturbances on top of it. Channels without a mapped river classification, very small tributaries and junctions are approximate.
 
 The map workers sample distance to the original polygon edges for smooth banks. Nearby water reflects visible opaque objects by tracing the screen depth buffer; rays that miss or leave the screen use a sky approximation. The blue-green body colour, foam and highlights respond to solar lighting. The launch and fording truck use the computed surface slope for local wake reflections.
+
+In free camera (**C**), descend through mapped water with **Q**, rise with **E**, and hold **Ctrl** for fine movement. The HUD shows immersion depth and distance to the bottom. The camera and truck use the same bed: offshore chart depths, lake means where available, and shoreline-based estimates elsewhere. A flooded truck can sink to the bottom; **Home** recovers it in drive mode. Looking up underwater, waves bend the visible scene and sky. Refraction and internal reflections use screen-space geometry, so objects outside the view cannot appear in those rays.
 
 The nearest 3×3 zoom-14 building tiles replace generalized zoom-13 footprints as they arrive. [OpenMapTiles heights](https://openmaptiles.org/docs/schema/#building) can be estimates from storey counts rather than measurements. Missing heights use procedural defaults. Window rows follow the building dimensions. Distant tree cards are rendered from the branching 3D mesh at startup.
 
@@ -90,14 +94,17 @@ Open **World → Fly to → Search places**. Type a place, street or landmark an
 
 Rain and snow stop at the arched hangar roof. Liquid rain kicks up small droplets on solid surfaces and creates expanding rings on the dock water and streamed rivers, lakes and seas.
 
-Press **M** while flying the free camera or sailing to open the north-up chart. **M** or **Esc** returns to the same view. The red dot tracks your position. The boat keeps moving while the map is open.
+Press **M** while flying the free camera, driving or sailing to open the north-up chart. **M** or **Esc** returns to the same view. The red dot tracks your position. The boat keeps moving while the map is open.
 
 | Action | Control |
 |---|---|
 | Pan independently of the 3D world | Left drag or arrow keys |
 | Zoom around the pointer | Mouse wheel |
 | Zoom around the centre | + / − |
-| Centre and follow the camera or boat | Home |
+| Centre and follow the camera or vehicle | Home |
+| Show or hide weather | **Weather** at the top right |
+
+Select **Clouds** for total cloud cover (%), **Wind** for speed (m/s) and arrows pointing where the air moves, or **Temp** for air temperature (°C). Move the pointer across the map to read a value. The chart uses the simulation's current weather at your position and interpolates a grid of [Open-Meteo](https://open-meteo.com/en/docs) readings elsewhere. The grid updates as you pan and zoom and refreshes every ten minutes while visible. Blank areas have no reading yet. Cloud cover is not a satellite image or the outline of each rendered cloud.
 
 At world scale only country names appear. Zoom in for regions, cities, rivers, islands, peaks, towns, parks and neighbourhoods. Minor street names appear from zoom 13, points of interest from 15 and available house numbers from 17. Labels compete for space, so zoom closer to separate overlapping names. Solid purple lines mark national borders, dashed purple lines mark smaller administrative areas, and parks and water have coloured outlines. A point label does not imply a surveyed outline: the map draws supplied geometry only.
 

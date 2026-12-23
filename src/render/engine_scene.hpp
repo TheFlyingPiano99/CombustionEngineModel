@@ -86,7 +86,7 @@ public:
     world::WorkshopBearing berthBearing() const;
     world::Sounding boatDepth() const;
     void setDepthWindow(const world::DepthWindow& depths) {
-        if(depthWindow!=depths) { depthWindow=depths; terrainMeshDirty=true; }
+        if(depthWindow!=depths) { depthWindow=depths; bedDepths.clear(); terrainMeshDirty=true; }
     }
     world::SolarPosition getSolarPosition() const;
     const world::CelestialSky& sky() const { return celestial; }
@@ -125,6 +125,7 @@ public:
         }
         if (mapWindow != maps) {
             mapWindow = maps;
+            bedDepths.clear();
             terrainMeshDirty = true;
         }
     }
@@ -137,6 +138,12 @@ public:
     // Inside the grid, gaps use parent data or interpolated neighbours.
     // Outside the grid (or without any samples) use the local shore base.
     float terrainHeightAt(Vector3 localPosition) const;
+    float waterDepthAt(Vector3 p) const; // metres; zero on land
+    float cameraFloor(Vector3 p,float dryClearance_m) const;
+    // Surface elevation (m), depth (m, zero when dry), east/north grade.
+    Vector4 immersion(Vector3 eye) const;
+    const std::vector<EngineSceneVertex>& submergedBed(Vector3 eye);
+    std::uint64_t bedRevision() const { return bedGeneration; }
     struct RainSurface { float height_m; bool water; };
     RainSurface rainSurfaceAt(float east_m, float north_m) const;
     float rainIntensity() const;
@@ -532,6 +539,11 @@ private:
     std::optional<world::LocalFrame> flightFrame;
     std::optional<world::LocalFrame> sailingFrame;
     world::DepthWindow depthWindow{};
+    float bottomDepth(world::Geodetic geo,bool& nearBank) const;
+    std::vector<EngineSceneVertex> bedMesh;
+    std::vector<float> bedDepths;
+    Vector2 bedCenter{};
+    std::uint64_t bedGeneration=0,bedTerrain=0;
     world::WeatherSample weather;
     world::CelestialSky celestial{};
     std::vector<Instance> houses, towers, trees;

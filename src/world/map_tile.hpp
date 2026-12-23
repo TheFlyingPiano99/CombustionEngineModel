@@ -34,12 +34,17 @@ struct MapTile {
     // sea level. Keep the provider's classification separate from cover.
     std::vector<bool> ocean;
     std::vector<bool> flowing;
+    // Built on the tile worker. A distant terrain quad can cover thousands
+    // of texels; skip 64 dry cells at a time instead of sparsely probing it.
+    std::vector<std::uint64_t> waterRows;
     // Temporary priorities during scan conversion. A centreline crossing
     // a reservoir must not cut its level surface into two separate lakes.
     static constexpr unsigned char channel=water, basin=water+1, sea=water+2;
     void finishWater(bool horizon) {
+        waterRows.assign(side*side/64,0);
         for(int i=0;i<side*side;++i) {
             if(cover[i]<water) continue;
+            waterRows[i/64]|=std::uint64_t{1}<<(i%64);
             if(cover[i]==sea || cover[i]==channel) {
                 auto& mask=cover[i]==sea ? ocean : flowing;
                 if(mask.empty()) mask.resize(side*side);
@@ -47,6 +52,25 @@ struct MapTile {
             }
             cover[i]=horizon ? 255 : water;
         }
+    }
+    // Inclusive pixel bounds within this tile. Return a witness inside
+    // the water, not the height of a possibly very high bank at a corner.
+    int waterIn(int left,int top,int right,int bottom) const {
+        if(waterRows.empty()) {
+            for(int y=top;y<=bottom;++y) for(int x=left;x<=right;++x)
+                if(cover[y*side+x]>=water) return y*side+x;
+            return -1;
+        }
+        constexpr auto full=~std::uint64_t{0};
+        for(int word=left/64;word<=right/64;++word) {
+            const auto mask=(word==left/64 ? full<<(left%64) : full) &
+                            (word==right/64 ? full>>(63-right%64) : full);
+            for(int y=top;y<=bottom;++y) {
+                const int k=y*(side/64)+word;
+                if(const auto bits=waterRows[k]&mask) return 64*k+std::countr_zero(bits);
+            }
+        }
+        return -1;
     }
     float waterSample(int i,int j) const {
         const int k=std::clamp(j,0,side-1)*side+std::clamp(i,0,side-1);
