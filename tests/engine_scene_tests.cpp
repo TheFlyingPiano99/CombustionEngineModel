@@ -1423,6 +1423,7 @@ int main(int argc, char** argv) try {
                 const auto& batches=scene->instances();
                 require(scene->terrainVertices().size()==grid && batches[EngineScene::detailedHouse].size()==1 &&
                         batches[EngineScene::solidTree].size()==4,"A 4x4 woodland patch should have four detailed trees");
+                const auto closeTrees=batches[EngineScene::solidTree];
                 const auto house=batches[EngineScene::detailedHouse].front().positionAngle;
                 auto viewHouse=[&](float distance) {
                     scene->selectScenery({house.x+distance*u,house.y,house.z},{});
@@ -1440,6 +1441,17 @@ int main(int argc, char** argv) try {
                 require(batches[EngineScene::blockHouse].size()==1,"Keep blocks to 7200 m by default");
                 viewHouse(7205);
                 require(batches[EngineScene::blockHouse].empty(),"Cull buildings beyond the new default");
+                viewHouse(9500);
+                const auto& cards=batches[EngineScene::treeCard];
+                require(cards.size()==closeTrees.size() && batches[EngineScene::solidTree].empty() &&
+                        scene->shadowCardCount()==0,"Keep all distant trees as instanced cards without shadow meshes");
+                for(std::size_t k=0;k<cards.size();++k) {
+                    require(Vector4Equals(cards[k].positionAngle,closeTrees[k].positionAngle) &&
+                            Vector4Equals(cards[k].sizeTint,closeTrees[k].sizeTint),
+                            "Mesh and card must share placement, scale and tint");
+                }
+                viewHouse(9700);
+                require(cards.empty(),"Default card range ends at 9600 metres");
                 const auto empty=[](const auto& batch){return batch.empty();};
                 scene->selectScenery(flight,{0,0,0});
                 require(std::ranges::all_of(batches,empty),"Zero range hides all scenery");
@@ -1687,6 +1699,39 @@ int main(int argc, char** argv) try {
                         world::mountainSnowLine_m(46)>world::mountainSnowLine_m(70) &&
                         world::mountainSnowLine_m(46)==world::mountainSnowLine_m(-46),
                         "Keep lowlands green and lower the snowline towards either pole");
+                {
+                    // Generate the trees with the camera already 9 km away.
+                    // A nearby-only placement pass would miss this whole tile.
+                    const Vector3 eye{0,0,level+20*u},ridge{9000*u,0,level};
+                    auto wood=std::make_shared<world::MapTile>();
+                    const auto site=scene->locationAt(ridge);
+                    wood->key=world::tileFor(site,13);
+                    const auto uv=world::tileUv(wood->key,site);
+                    const int x0=int(uv[0]*side)&~15,y0=int(uv[1]*side)&~15;
+                    for(int j=0;j<16;++j) for(int i=0;i<16;++i)
+                        wood->cover[(y0+j)*side+x0+i]=world::MapTile::trees;
+                    world::MapWindow woods{};
+                    woods[world::MapTile::slot(wood->key)]=wood;
+                    scene->setMapWindow(woods);
+                    scene->build(state);
+                    const auto facing=[&](float x) {
+                        auto vp=MatrixMultiply(MatrixLookAt(eye,Vector3Add(eye,{x,0,0}),{0,0,1}),
+                                               MatrixPerspective(.65,1.6,.25,40000*u));
+                        scene->selectScenery(eye,{},&vp);
+                    };
+                    facing(1);
+                    require(cards.size()==64 && scene->shadowCardCount()==0 &&
+                            batches[EngineScene::solidTree].empty(),"Full woodland density on a distant ridge");
+                    auto revision=scene->instanceRevision();
+                    facing(1);
+                    require(revision==scene->instanceRevision(),"Stationary forests must reuse the instance upload");
+                    facing(-1);
+                    require(cards.empty(),"Turn away from the ridge to cull the whole patch");
+                    facing(1);
+                    require(cards.size()==64,"Turning in place must restore distant cards");
+                    scene->selectScenery(eye,{2400,300,7200});
+                    require(cards.empty(),"Respect an explicit shorter tree range");
+                }
                 // A mountain that becomes the flight origin has a local
                 // height near zero but must still be above the snowline.
                 const world::Geodetic summit{45.83,6.86,0};

@@ -73,7 +73,7 @@ namespace view_settings {
     struct Scenery {
         static constexpr float detailedBuilding_m = 675;
         static constexpr float midBuilding_m = 2475;
-        float trees_m = 2400;
+        float trees_m = 9600;
         float treeMesh_m = 300;
         float buildings_m = 7200;
         bool operator==(const Scenery&) const = default;

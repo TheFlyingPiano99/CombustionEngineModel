@@ -1,6 +1,7 @@
 #include "electrical/workshop_power.hpp"
 #include "render/engine_scene.hpp"
 #include "render/sky_lighting.hpp"
+#include "render/sun_shadows.hpp"
 #include "workshop/workshop_layout.hpp"
 #include "render/xray_colors.hpp"
 #include "render/pipe_joints.hpp"
@@ -3053,10 +3054,23 @@ void EngineScene::buildTerrain(float frameSeconds) {
                 refreshLocalSurface();
                 // Move cached scenery by the change in its support height,
                 // retaining offsets for elevated parts without respawning it.
-                if(landMoved) for(auto* batch:{&houses,&towers,&trees}) for(auto& instance:*batch) {
-                    auto& p=instance.positionAngle;
-                    const float x=(p.x-gridCenter.x)/terrainSpacing,y=(p.y-gridCenter.y)/terrainSpacing;
-                    p.z+=terrainSpline.sample(x,y,0,true);
+                if(landMoved) {
+                    const auto lift=[&](std::span<Instance> items) {
+                        for(auto& instance:items) {
+                            auto& p=instance.positionAngle;
+                            const float x=(p.x-gridCenter.x)/terrainSpacing,y=(p.y-gridCenter.y)/terrainSpacing;
+                            p.z+=terrainSpline.sample(x,y,0,true);
+                        }
+                    };
+                    lift(houses);
+                    lift(towers);
+                    for(auto& patch:treePatches) {
+                        const float reach=innerCells*terrainSpacing+patch.radius;
+                        if(std::abs(patch.center.x-gridCenter.x)>reach ||
+                           std::abs(patch.center.y-gridCenter.y)>reach) continue;
+                        lift(std::span(trees).subspan(patch.first,patch.count));
+                        patch.updateBounds(trees);
+                    }
                 }
                 // Only re-grade bridges when the changing relief reaches
                 // a deck or ramp. A distant crossing can have many spans.
@@ -3076,6 +3090,7 @@ void EngineScene::buildTerrain(float frameSeconds) {
     if(!terrainMeshDirty) return;
     terrainFullRevision=++terrainGeneration;
     trees.clear();
+    treePatches.clear();
     houses.clear();
     towers.clear();
     for(auto& batch:bridges) batch.clear();
@@ -3317,10 +3332,26 @@ void EngineScene::buildTerrain(float frameSeconds) {
         refreshLocalSurface();
     }
     if (terrainLod < 2) {
-        sceneryRange_m=std::max(lastRanges.trees_m,lastRanges.buildings_m);
+        generatedTrees_m=lastRanges.trees_m;
+        generatedBuildings_m=lastRanges.buildings_m;
         buildMapObjects();
         buildBridges();
     }
+}
+
+void EngineScene::TreePatch::updateBounds(std::span<const Instance> trees) {
+    const auto root=[](const Instance& tree) {
+        const auto p=tree.positionAngle;
+        return Vector3{p.x,p.y,p.z};
+    };
+    Vector3 lo=root(trees[first]),hi=lo;
+    for(const auto& item:trees.subspan(first+1,count-1)) {
+        lo=Vector3Min(lo,root(item));
+        hi=Vector3Max(hi,root(item));
+    }
+    center=Vector3Lerp(lo,hi,.5f);
+    // Pad the root bounds for a 15 m crown tilted toward the eye.
+    radius=.5f*Vector3Distance(lo,hi)+17*unitsPerMeter;
 }
 
 void EngineScene::buildMapObjects(bool buildingsOnly) {
@@ -3328,7 +3359,11 @@ void EngineScene::buildMapObjects(bool buildingsOnly) {
     const float parentWidth=4*tileWidth_m;
     // Don't scan woodland or generate houses across the entire horizon
     // when the independent scenery settings only enable nearby instances.
-    const float radius=std::min(localRadius/unitsPerMeter,sceneryRange_m)+.75f*tileWidth_m;
+    const auto extent=[&](float range) {
+        return range>0 ? std::min(localRadius/unitsPerMeter,range)+.75f*tileWidth_m : 0.f;
+    };
+    const float treeRadius=buildingsOnly ? 0.f : extent(generatedTrees_m);
+    const float buildingRadius=extent(generatedBuildings_m);
     const Vector2 center=gridCenter;
     for (const auto& map : mapWindow) {
         if (!map) continue;
@@ -3338,13 +3373,14 @@ void EngineScene::buildMapObjects(bool buildingsOnly) {
         };
         const auto nw=corner(0,0), ne=corner(1,0), sw=corner(0,1), se=corner(1,1);
         const auto middle=Vector3Lerp(nw,se,.5f);
-        if (std::hypot(middle.x-center.x,middle.y-center.y)>(radius+.75f*parentWidth)*unitsPerMeter)
-            continue;
+        const float nearest=std::hypot(middle.x-center.x,middle.y-center.y)/unitsPerMeter-.75f*parentWidth;
+        if (nearest>std::max(treeRadius,buildingRadius)) continue;
         auto place = [&](float u,float v, const world::MapTile::Building* house, unsigned seed) {
             auto p = Vector3Lerp(Vector3Lerp(nw,ne,u),Vector3Lerp(sw,se,u),v);
             const float dx=(p.x-center.x)/unitsPerMeter, dy=(p.y-center.y)/unitsPerMeter;
             const float d2=dx*dx+dy*dy;
-            if (d2>radius*radius) return;
+            const float radius=house ? buildingRadius : treeRadius;
+            if (radius<=0 || d2>radius*radius) return;
             if (renderWorkshop) {
                 const float margin=house ? .5f*parentWidth*std::hypot(house->length,house->width) : 4.f;
                 if(std::abs(p.x-Car::homeX*unitsPerMeter)<(6+margin)*unitsPerMeter &&
@@ -3369,58 +3405,113 @@ void EngineScene::buildMapObjects(bool buildingsOnly) {
             }
         };
         const auto seed = world::mixBits(unsigned(map->key.y*8192+map->key.x));
-        std::array<bool,4> replaced{};
-        for(int y=0;y<2;++y) for(int x=0;x<2;++x) {
-            world::TileKey child{map->key.zoom+1,map->key.x*2+x,map->key.y*2+y};
-            const auto& detail=buildingWindow[world::MapTile::slot(child)];
-            if(!detail || detail->key!=child || detail->buildings.empty()) continue;
-            replaced[y*2+x]=true;
-            for(auto b:detail->buildings) {
-                b.u=(x+b.u)*.5f; b.v=(y+b.v)*.5f;
-                b.length*=.5f; b.width*=.5f;
-                if(world::waterCoverage(mapWindow,*map,b.u*side,b.v*side)>=.5f) continue;
-                place(b.u,b.v,&b,world::mixBits(seed+int(b.u*4096)+4096*int(b.v*4096)));
+        if (buildingRadius>0 && nearest<=buildingRadius) {
+            std::array<bool,4> replaced{};
+            for(int y=0;y<2;++y) for(int x=0;x<2;++x) {
+                world::TileKey child{map->key.zoom+1,map->key.x*2+x,map->key.y*2+y};
+                const auto& detail=buildingWindow[world::MapTile::slot(child)];
+                if(!detail || detail->key!=child || detail->buildings.empty()) continue;
+                replaced[y*2+x]=true;
+                for(auto b:detail->buildings) {
+                    b.u=(x+b.u)*.5f; b.v=(y+b.v)*.5f;
+                    b.length*=.5f; b.width*=.5f;
+                    if(world::waterCoverage(mapWindow,*map,b.u*side,b.v*side)>=.5f) continue;
+                    place(b.u,b.v,&b,world::mixBits(seed+int(b.u*4096)+4096*int(b.v*4096)));
+                }
+            }
+            for (const auto& b:map->buildings) {
+                if(replaced[2*(b.v>=.5f)+(b.u>=.5f)]) continue;
+                const int cell=int(b.v*side)*side+int(b.u*side);
+                if (world::waterCoverage(mapWindow,*map,b.u*side,b.v*side)<.5f)
+                    place(b.u,b.v,&b,world::mixBits(seed+cell));
             }
         }
-        for (const auto& b:map->buildings) {
-            if(replaced[2*(b.v>=.5f)+(b.u>=.5f)]) continue;
-            const int cell=int(b.v*side)*side+int(b.u*side);
-            if (world::waterCoverage(mapWindow,*map,b.u*side,b.v*side)<.5f)
-                place(b.u,b.v,&b,world::mixBits(seed+cell));
-        }
-        if(buildingsOnly) continue;
-        // One jittered candidate per 2x2 cells instead of 4x4. Leave a
-        // margin so neighbouring trunks cannot land on the same spot.
-        for (int y=0;y<side;y+=2) for (int x=0;x<side;x+=2) {
-            const auto bits=world::mixBits(seed+y*side+x);
-            const int px=x+int(bits&1), py=y+int((bits>>1)&1);
-            const auto cover=map->cover[py*side+px];
-            if (cover!=world::MapTile::trees && !(cover==world::MapTile::grass && (bits&240)==0)) continue;
-            if (map->nearRoute(px,py)) continue;
-            const auto jitter=[](unsigned value){return .25f+.5f*float(value&255)/255.f;};
-            const float tx=px+jitter(bits>>16), ty=py+jitter(bits>>24);
-            if (world::waterCoverage(mapWindow,*map,tx,ty)<.5f) place(tx/side,ty/side,nullptr,bits);
+        if (treeRadius<=0 || nearest>treeRadius) continue;
+        // Same jittered 2x2-cell placement at all distances. Group by
+        // 64x64 cells so the camera can reject up to 1024 trees at once.
+        constexpr int patch=64;
+        static_assert(side%patch==0);
+        for (int by=0;by<side;by+=patch) for (int bx=0;bx<side;bx+=patch) {
+            const float u=float(bx+patch/2)/side,v=float(by+patch/2)/side;
+            const auto mid=Vector3Lerp(Vector3Lerp(nw,ne,u),Vector3Lerp(sw,se,u),v);
+            const float reach=(treeRadius+.75f*parentWidth*patch/side)*unitsPerMeter;
+            if(Vector2DistanceSqr(center,{mid.x,mid.y})>reach*reach) continue;
+            const auto first=trees.size();
+            for (int y=by;y<by+patch;y+=2) for (int x=bx;x<bx+patch;x+=2) {
+                const auto bits=world::mixBits(seed+y*side+x);
+                const int px=x+int(bits&1), py=y+int((bits>>1)&1);
+                const auto cover=map->cover[py*side+px];
+                if (cover!=world::MapTile::trees && !(cover==world::MapTile::grass && (bits&240)==0)) continue;
+                if (map->nearRoute(px,py)) continue;
+                const auto jitter=[](unsigned value){return .25f+.5f*float(value&255)/255.f;};
+                const float tx=px+jitter(bits>>16), ty=py+jitter(bits>>24);
+                if (world::waterCoverage(mapWindow,*map,tx,ty)<.5f) place(tx/side,ty/side,nullptr,bits);
+            }
+            if (trees.size()==first) continue;
+            treePatches.push_back({first,trees.size()-first,{},0});
+            treePatches.back().updateBounds(trees);
         }
     }
 }
 
 #include "bridges.inl"
 
-void EngineScene::selectScenery(Vector3 eye, view_settings::Scenery ranges) {
+void EngineScene::selectScenery(Vector3 eye,view_settings::Scenery ranges,const Matrix* viewProjection) {
     if(truck.driving) refreshTruckBridges();
-    // Changing the view does not regenerate the elevation grid or its upload.
-    if (selectedTerrain==terrainGeneration && lastRanges==ranges &&
-        Vector3DistanceSqr(lastEye,eye)<4*unitsPerMeter*unitsPerMeter) return;
-    lastEye=eye;
-    lastRanges=ranges;
-    const float requested=std::max(ranges.trees_m,ranges.buildings_m);
-    if(requested>sceneryRange_m && !terrainGrid.empty() && terrainLod<2) {
-        sceneryRange_m=requested;
+    if((ranges.trees_m>generatedTrees_m || ranges.buildings_m>generatedBuildings_m) &&
+       !terrainGrid.empty() && terrainLod<2) {
+        generatedTrees_m=ranges.trees_m;
+        generatedBuildings_m=ranges.buildings_m;
         trees.clear();
+        treePatches.clear();
         houses.clear();
         towers.clear();
         buildMapObjects();
     }
+
+    // Extract the four side planes before Vulkan's Y flip. A turn in
+    // place only invalidates the upload if a patch enters or leaves.
+    std::array<Vector4,4> sides{};
+    if(viewProjection) {
+        const auto& m=*viewProjection;
+        const Vector4 w{m.m3,m.m7,m.m11,m.m15},x{m.m0,m.m4,m.m8,m.m12},y{m.m1,m.m5,m.m9,m.m13};
+        sides={Vector4Add(w,x),Vector4Subtract(w,x),Vector4Add(w,y),Vector4Subtract(w,y)};
+        for(auto& plane:sides) {
+            const float length=Vector3Length({plane.x,plane.y,plane.z});
+            if(length>0) plane=Vector4Scale(plane,1/length);
+        }
+    }
+    const float treeRange=std::min(localRadius,ranges.trees_m*unitsPerMeter);
+    // Keep off-screen casters for the entire cascaded shadow volume,
+    // including the largest crown, culling margin and camera motion.
+    const auto& outer=sun_shadow::levels.back();
+    const float margin=50*unitsPerMeter;
+    const float nearby=std::max(ranges.treeMesh_m*unitsPerMeter,
+        std::hypot(outer.radius+margin,outer.halfDepth()+margin));
+    const auto classify=[&](const TreePatch& patch) {
+        if(treeRange<=0) return TreeSelection::culled;
+        const auto p=patch.center;
+        if(truck.driving && std::abs(p.x-truck.x*unitsPerMeter)<patch.radius+30*unitsPerMeter &&
+           std::abs(p.y-truck.y*unitsPerMeter)<patch.radius+30*unitsPerMeter)
+            return TreeSelection::nearby;
+        const float distance=Vector3Distance(eye,p);
+        if(distance-patch.radius>=treeRange) return TreeSelection::culled;
+        if(distance-patch.radius<=nearby) return TreeSelection::nearby;
+        if(viewProjection) for(auto plane:sides)
+            if(plane.x*p.x+plane.y*p.y+plane.z*p.z+plane.w < -patch.radius)
+                return TreeSelection::culled;
+        return distance+patch.radius<treeRange ? TreeSelection::distant : TreeSelection::boundary;
+    };
+    bool changed=false;
+    for(auto& patch:treePatches) {
+        const auto next=classify(patch);
+        changed|=next!=patch.selection;
+        patch.selection=next;
+    }
+    if (!changed && selectedTerrain==terrainGeneration && lastRanges==ranges &&
+        Vector3DistanceSqr(lastEye,eye)<4*unitsPerMeter*unitsPerMeter) return;
+    lastEye=eye;
+    lastRanges=ranges;
     selectedTerrain=terrainGeneration;
     ++instanceGeneration;
     for (auto& batch:batches) batch.clear();
@@ -3432,7 +3523,7 @@ void EngineScene::selectScenery(Vector3 eye, view_settings::Scenery ranges) {
         const float extent=item.sizeTint.x+item.sizeTint.y+18*unitsPerMeter;
         return std::abs(p.x-truck.x*unitsPerMeter)<extent && std::abs(p.y-truck.y*unitsPerMeter)<extent;
     };
-    const auto select=[&](const std::vector<Instance>& source,SceneryLod nearModel,
+    const auto select=[&](std::span<const Instance> source,SceneryLod nearModel,
                           SceneryLod middleModel,SceneryLod farModel) {
         const bool vegetation=nearModel==solidTree;
         const float range=std::min(localRadius,(vegetation ? ranges.trees_m : ranges.buildings_m)*unitsPerMeter);
@@ -3457,7 +3548,19 @@ void EngineScene::selectScenery(Vector3 eye, view_settings::Scenery ranges) {
     };
     select(houses,detailedHouse,roofHouse,blockHouse);
     select(towers,detailedTower,steppedTower,distantTower);
-    select(trees,solidTree,treeCard,treeCard);
+    // Keep potential casters in a prefix of the one instanced card draw.
+    const std::span<const Instance> forest(trees);
+    for(const auto& patch:treePatches) if(patch.selection==TreeSelection::nearby)
+        select(forest.subspan(patch.first,patch.count),solidTree,treeCard,treeCard);
+    auto& cards=batches[treeCard];
+    shadowCards=cards.size();
+    for(const auto& patch:treePatches) {
+        const auto items=forest.subspan(patch.first,patch.count);
+        if(patch.selection==TreeSelection::distant)
+            cards.insert(cards.end(),items.begin(),items.end());
+        else if(patch.selection==TreeSelection::boundary)
+            select(items,solidTree,treeCard,treeCard);
+    }
     for(int i=bridgeDeck;i<lodCount;++i) {
         for(const auto& item:bridges[i]) {
             const auto& p=item.positionAngle;

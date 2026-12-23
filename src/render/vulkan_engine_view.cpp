@@ -179,7 +179,7 @@ namespace {
         vk::UniqueImageView view;
     };
 
-    enum class SceneBlend { opaque, translucent, alphaLayer, depthOnly, premultiplied };
+    enum class SceneBlend { opaque, cutout, translucent, alphaLayer, depthOnly, premultiplied };
 
     struct Swapchain {
         vk::Extent2D extent;
@@ -189,7 +189,7 @@ namespace {
         GpuTexture glassColor, glassDepth;
         vk::UniqueRenderPass sceneRenderPass, propellerRenderPass, presentRenderPass;
         vk::UniquePipeline pipeline;
-        vk::UniquePipeline sceneryPipeline;
+        vk::UniquePipeline sceneryPipeline, treeCardPipeline;
         vk::UniquePipeline characterPipeline, outlinePipeline;
         vk::UniquePipeline glassPipeline, glassDepthPipeline;
         vk::UniquePipeline propellerDepthPipeline, propellerPipeline;
@@ -2448,6 +2448,7 @@ struct VulkanEngineView::Impl {
         next->pipeline = createScenePipeline(*next, *fragmentShader, SceneBlend::opaque,
                                              *next->sceneRenderPass, *pipelineLayout);
         next->sceneryPipeline = createSceneryPipeline(next.get());
+        next->treeCardPipeline = createSceneryPipeline(next.get(),SceneBlend::cutout);
         next->characterPipeline = createCharacterPipeline(*next, *characterVertexShader, *characterFragmentShader,
                                                           vk::CullModeFlagBits::eNone);
         next->outlinePipeline = createCharacterPipeline(*next, *outlineVertexShader, *outlineFragmentShader,
@@ -2540,8 +2541,11 @@ struct VulkanEngineView::Impl {
         const bool premultiplied = mode == SceneBlend::premultiplied;
         const bool alphaLayer = mode == SceneBlend::alphaLayer || premultiplied;
         const bool blended = mode == SceneBlend::translucent || alphaLayer;
-        const vk::PipelineDepthStencilStateCreateInfo depth({}, depthTested, depthTested && !blended,
-                                                            vk::CompareOp::eLess);
+        // At multi-kilometre range a crown and its slope can round to
+        // the same depth. Let the cutout win ties without biasing it
+        // forward through a closer ridge.
+        const auto compare=mode==SceneBlend::cutout ? vk::CompareOp::eLessOrEqual : vk::CompareOp::eLess;
+        const vk::PipelineDepthStencilStateCreateInfo depth({}, depthTested, depthTested && !blended, compare);
         const auto channels = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG
                               | vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA;
         const vk::PipelineColorBlendAttachmentState attachment =
@@ -2602,7 +2606,7 @@ struct VulkanEngineView::Impl {
         command->draw(uint32_t(count), 1, uint32_t(first), 0);
     }
 
-    vk::UniquePipeline createSceneryPipeline(const Swapchain* target) const {
+    vk::UniquePipeline createSceneryPipeline(const Swapchain* target, SceneBlend mode=SceneBlend::opaque) const {
         const std::array bindings{
             vk::VertexInputBindingDescription(0,sizeof(EngineSceneVertex),vk::VertexInputRate::eVertex),
             vk::VertexInputBindingDescription(1,sizeof(EngineScene::Instance),vk::VertexInputRate::eInstance)};
@@ -2617,13 +2621,13 @@ struct VulkanEngineView::Impl {
                                                             uint32_t(attributes.size()),attributes.data());
         if(!target) return createShadowPipeline(*sceneryShader,*pipelineLayout,inputs);
         return createPipeline(*target,*target->sceneRenderPass,*sceneryShader,*fragmentShader,*pipelineLayout,
-                              inputs,vk::CullModeFlagBits::eBack);
+                              inputs,vk::CullModeFlagBits::eBack,true,mode);
     }
 
     // Called after the previous frame fence. LOD changes replace only compact
     // instance attributes, never the shared meshes or terrain vertex buffer.
-    void uploadScenery() {
-        scene.selectScenery(rayEye,scenery);
+    void uploadScenery(const Matrix& viewProjection) {
+        scene.selectScenery(rayEye,scenery,&viewProjection);
         const auto& lantern=scene.getLighting().lantern;
         const auto sun=scene.getLighting().lightDirection;
         const auto bulb=lantern ? lantern->front().position : Vector3{};
@@ -2658,7 +2662,10 @@ struct VulkanEngineView::Impl {
                 dst=std::copy(batch.begin(),batch.end(),dst);
                 continue;
             }
-            casterScratch.assign(batch.begin(),batch.end());
+            // Distant cards never cast into a local shadow cascade. Copy
+            // them straight into the same instance buffer after its prefix.
+            const auto casterEnd=i==EngineScene::treeCard ? batch.begin()+scene.shadowCardCount() : batch.end();
+            casterScratch.assign(batch.begin(),casterEnd);
             const auto first=casterScratch.begin();
             auto end=casterScratch.end();
             auto localEnd=first;
@@ -2684,6 +2691,7 @@ struct VulkanEngineView::Impl {
                 sunInstances[j][i]=uint32_t(end-first);
             }
             dst=std::copy(first,casterScratch.end(),dst);
+            dst=std::copy(casterEnd,batch.end(),dst);
         }
         device->unmapMemory(*instanceMemory);
     }
@@ -2706,7 +2714,13 @@ struct VulkanEngineView::Impl {
                 if(lod==2 && model==EngineScene::roofHouse) model=EngineScene::blockHouse;
                 if(lod==2 && model==EngineScene::steppedTower) model=EngineScene::distantTower;
             }
-            if (visible) command->draw(modelSizes[model],visible,modelStarts[model],instance);
+            if (visible) {
+                if(model==EngineScene::treeCard)
+                    command->bindPipeline(vk::PipelineBindPoint::eGraphics,*frame->treeCardPipeline);
+                command->draw(modelSizes[model],visible,modelStarts[model],instance);
+                if(model==EngineScene::treeCard)
+                    command->bindPipeline(vk::PipelineBindPoint::eGraphics,*frame->sceneryPipeline);
+            }
             instance+=count;
         }
     }
@@ -3101,7 +3115,7 @@ struct VulkanEngineView::Impl {
 
         Matrix viewProjection;
         auto camera = cameraPush(viewProjection);
-        if (!planetMode) uploadScenery();
+        if (!planetMode) uploadScenery(viewProjection);
         camera.eye.w = freeCamera ? .25f : .10f; // perspective near plane for water
         createUi(data, gui);
         if (overlaysVisible || mainMenu || assemblyDesk) {

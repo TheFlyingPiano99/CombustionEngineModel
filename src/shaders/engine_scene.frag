@@ -342,18 +342,21 @@ bool puddleSite(float u,float v) {
 
 void main() {
     bool terrain=surfaceColor.a < -7.5;
+    bool tree=surfaceColor.a < -6.5 && surfaceColor.a > -7.5;
     float range=length(worldPosition.xy-camera.eye.xy);
     if (terrain ? range>=lighting.terrainRange.y : outsideWindow(worldPosition,camera.eye.xyz)) discard;
     // Preserve slant range before perspective depth loses precision at km
     // distances. Magnitudes above one use the outer terrain window, below
     // one the detail window. A negative sign still identifies mapped water.
     float km=length(worldPosition-camera.eye.xyz)*.001/lighting.skyColor.w;
-    float tag=terrain ? 1.+km : 1./(1.+km);
+    // Give distant crowns the same atmospheric fade as the ridge behind
+    // them. Fading them to sky at the edge of the detail map makes holes.
+    float tag=(terrain || tree) ? 1.+km : 1./(1.+km);
     float detailFade=windowFade(worldPosition,camera.eye.xyz);
     vec3 n = normalize(worldNormal);
     vec4 paint = surfaceColor;
     if(surfaceColor.a < -5.5 && surfaceColor.a > -6.5) paint=facade(surfaceColor.xyz,surfaceColor.a < -6.125);
-    if (surfaceColor.a < -6.5 && surfaceColor.a > -7.5) {
+    if (tree) {
         vec4 leaf=texture(treeCard,clamp(surfaceColor.xy,vec2(.004),vec2(.996)));
         if (leaf.a<.36) discard;
         paint=vec4(leaf.rgb*surfaceColor.z,0);

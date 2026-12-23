@@ -153,7 +153,8 @@ public:
     static constexpr int cardSide=256;
     struct CardPixel { unsigned char r,g,b,a; };
     static std::vector<CardPixel> bakeTree(const std::vector<EngineSceneVertex>& tree);
-    void selectScenery(Vector3 eye, view_settings::Scenery ranges);
+    void selectScenery(Vector3 eye, view_settings::Scenery ranges, const Matrix* viewProjection=nullptr);
+    std::size_t shadowCardCount() const { return shadowCards; }
     const Batches& instances() const { return batches; }
     std::uint64_t instanceRevision() const { return instanceGeneration; }
     std::uint64_t terrainRevision() const { return terrainGeneration; }
@@ -534,6 +535,18 @@ private:
     world::WeatherSample weather;
     world::CelestialSky celestial{};
     std::vector<Instance> houses, towers, trees;
+    // Contiguous runs in trees. Only nearby patches need individual LOD,
+    // collision and shadow checks. Distant patches share the same quad.
+    enum class TreeSelection { culled, nearby, distant, boundary };
+    struct TreePatch {
+        std::size_t first, count;
+        Vector3 center;
+        float radius;
+        TreeSelection selection=TreeSelection::culled;
+        void updateBounds(std::span<const Instance> trees);
+    };
+    std::vector<TreePatch> treePatches;
+    std::size_t shadowCards=0;
     std::vector<Instance> truckObstacles, truckDecks;
     std::vector<Car::Barrier> truckGuards;
     std::optional<Vector2> truckBridgeCenter;
@@ -564,7 +577,7 @@ private:
     int terrainCells = 0;
     int innerCells = 0, middleCells = 0;
     float terrainSpacing = 0, outerSpacing = 0, horizonSpacing = 0;
-    float tileWidth_m = 0, sceneryRange_m = 0;
+    float tileWidth_m = 0, generatedTrees_m = 0, generatedBuildings_m = 0;
     Vector2 gridCenter{};
     float terrainReference_m = 0;
     float terrainSourceReference_m = 0;
