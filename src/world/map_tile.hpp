@@ -23,7 +23,7 @@ struct MapTile {
         return std::lerp(std::lerp(sample(i,j),sample(i+1,j),x-i),
                          std::lerp(sample(i,j+1),sample(i+1,j+1),x-i),y-j);
     }
-    struct Building { float u, v, length, width, angle, height; };
+    struct Building { float u, v, length, width, angle, height, bottom=0; };
     std::vector<Building> buildings;
     // The GPU slot starts with the cover bytes, followed by a compact
     // spatial index into the vector line segments (see engine_scene.frag).
@@ -154,7 +154,7 @@ inline void fill(MapTile& tile, const std::vector<Path>& paths, MapTile::Cover c
     }
 }
 
-inline void building(MapTile& tile, const Path& path, float height) {
+inline void building(MapTile& tile, const Path& path, float height,float bottom=0) {
     if (path.size()<3 || tile.buildings.size()>=30000) return;
     float area=0, longest=0, angle=0;
     auto a=path.back();
@@ -174,7 +174,7 @@ inline void building(MapTile& tile, const Path& path, float height) {
     const float u=((l+r)*c-(t+b)*s)/(2*side), v=((t+b)*c+(l+r)*s)/(2*side);
     if (u<0 || v<0 || u>=1 || v>=1 || r<=l || b<=t) return;
     const float scale=std::sqrt(std::min(1.f,area/(2*(r-l)*(b-t))))/side;
-    tile.buildings.push_back({u,v,(r-l)*scale,(b-t)*scale,-angle,height});
+    tile.buildings.push_back({u,v,(r-l)*scale,(b-t)*scale,-angle,height,bottom<height ? bottom : 0.f});
 }
 
 // Index centerlines in small bins on the download worker. Keeping vectors
@@ -327,7 +327,7 @@ struct Feature {
     Reader geometry{};
     int type=0, extent=0, rank=0, admin=0;
     bool bridge=false,tunnel=false,hidden=false;
-    float height=0,renderHeight=0,levels=0;
+    float height=0,renderHeight=0,levels=0,bottom=0;
 };
 
 inline void visitLayer(Reader input,auto accept,auto visit) {
@@ -369,6 +369,7 @@ inline void visitLayer(Reader input,auto accept,auto visit) {
                 else if (k=="subclass") f.subclass=v.text;
                 else if (k=="brunnel") { f.bridge=v.text=="bridge"; f.tunnel=v.text=="tunnel"; }
                 else if (k=="hide_3d") f.hidden=v.number!=0;
+                else if (k=="render_min_height" && v.number>0 && v.number<1000) f.bottom=float(v.number);
                 else if (k=="render_height" || k=="height" || k=="building:levels" || k=="levels") {
                     double h=v.number;
                     if(!v.text.empty()) {
@@ -398,8 +399,9 @@ inline void visitLayer(Reader input,auto accept,auto visit) {
     }
 }
 
-inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes) {
-    visitLayer(input,[](auto name) {
+inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,bool buildingsOnly) {
+    visitLayer(input,[&](auto name) {
+        if(buildingsOnly) return name=="building";
         return name=="water" || name=="waterway" || name=="building" || name=="landcover" ||
                name=="landuse" || name=="park" || name=="transportation";
     },[&](const Feature& feature) {
@@ -431,7 +433,7 @@ inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes) {
         if (transport) {
             for (const auto& path:paths) routes.add(tile,path,width,rail,bridge,budget);
         } else if (name=="building") {
-            for (const auto& path:paths) building(tile,path,height);
+            for (const auto& path:paths) building(tile,path,height,feature.bottom);
         } else if (type==3) fill(tile,paths,cover,budget);
         else for (const auto& path:paths) {
             for (std::size_t i=1; i<path.size(); ++i) {
@@ -449,7 +451,7 @@ inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes) {
 }
 } // namespace mvt
 
-inline MapData decodeMap(TileKey key, std::string_view bytes) {
+inline MapData decodeMap(TileKey key, std::string_view bytes,bool buildingsOnly=false) {
     if (bytes.empty() || bytes.size()>2*1024*1024) return {};
     try {
         auto tile=std::make_shared<MapTile>();
@@ -459,10 +461,14 @@ inline MapData decodeMap(TileKey key, std::string_view bytes) {
         bool valid=false;
         mvt::Reader{bytes}.fields([&](int id,std::string_view data,std::uint64_t) {
             if (id==3) {
-                mvt::layer(*tile,{data},budget,routes);
+                mvt::layer(*tile,{data},budget,routes,buildingsOnly);
                 valid=true;
             }
         });
+        if(buildingsOnly) {
+            std::vector<unsigned char>().swap(tile->cover);
+            return valid ? tile : MapData{};
+        }
         constexpr int side=MapTile::side;
         if(tile->surface.empty()) tile->surface.resize(side*side,31);
         for(int i=0;i<side*side;++i) {

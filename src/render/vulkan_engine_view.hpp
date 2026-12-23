@@ -46,7 +46,7 @@ public:
     void setRadioReception(float supply, std::string message, bool live, workshop_radio::Dial stations);
     void teleportWorkshop(std::size_t index);
     void setWeather(world::WeatherSample reading);
-    void setMapWindow(const world::MapWindow& maps);
+    void setMapWindow(const world::MapWindow& maps,const world::MapWindow& detail);
     void setChartSource(world::TileStreamService::Fetcher fetch);
     static world::TerrainTile decodeElevationTile(world::TileKey tile, const std::string& png);
     void setElevationTile(world::TileKey tile, const std::string& png);

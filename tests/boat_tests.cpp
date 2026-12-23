@@ -120,6 +120,11 @@ int main(int argc,char** argv) try {
             "Include structure, outfitting, operator and motor in the mass distribution");
     Boat idle;
     idle.install(d);
+    idle.updateWeather(1800000000.);
+    auto phase=idle.water.phaseAt(idle.water.waves.modes[0]);
+    idle.updateWeather(1800000000.+1./60);
+    require(std::abs(idle.water.phaseAt(idle.water.waves.modes[0])-phase)>.01f,
+            "Waves must move between frames even with Unix timestamps");
     idle.updateWeather(0);
     const auto startRoll=idle.roll;
     idle.updateWeather(1.5);

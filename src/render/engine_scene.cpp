@@ -2194,21 +2194,9 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         dust.clear();
         smoke.clear();
     }
-    // Keep an offline dock until the local DEM and mapped water are both
-    // available. Do not mask an entire waterfront with the generic canal.
-    const auto shoreKey=world::tileFor(getGlobalLocation(),world::StreamPolicy{}.localZoom-2);
-    const auto& shore=mapWindow[world::MapTile::slot(shoreKey)];
-    const bool mapped = !remoteFlight() && shore && shore->key==shoreKey && terrainCenter &&
-        terrainCenter->zoom==world::StreamPolicy{}.localZoom && !terrainTiles.empty() &&
-        (terrainReferenceSet || coarseDockHeight.has_value());
-    const bool shoreChanged = mappedDock!=mapped;
-    mappedDock=mapped;
     const bool newHangar = !hangarReady || state.model != hangarModel || propellerDiameter_m != hangarDiameter_m;
     if (newHangar) {
         resetHangar(state, propellerDiameter_m);
-    } else if (shoreChanged) {
-        buildHangarStatic(state);
-        terrainMeshDirty=true;
     }
     setTerrainBase(hall.floor_m - 0.03f);
     if (newHangar || !sampled || state.layout != previous.layout || state.time_s < previous.time_s) {
@@ -2402,6 +2390,9 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     // internal simulated clock remains separate so pausing or profiling the
     // combustion solver cannot make the sun jump.
     boat.updateWeather(planetWorld.unixSeconds());
+    // At the Budapest mooring due north runs into the bank in ~12 m.
+    // Point northeast along the surveyed channel on departure.
+    if(!boat.aboard && getWorkshopLocationIndex()==0) boat.heading=60.f*DEG2RAD;
     if (weather.valid) {
         // The boat's local water model receives the interpolated ENU wind
         // directly. Its exhaust advection then uses this same wind minus boat
@@ -2409,13 +2400,14 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         boat.water.breeze = {weather.windEast_m_s, weather.windNorth_m_s};
         boat.water.waves.drive(boat.water.breeze, 1);
     }
+    // Sample the current streamed surface before placing the hull and wake.
+    buildTerrain();
     boatStart = vertices.size();
     if (renderBoat) buildFishingBoat(vertices);
     boatEnd = vertices.size();
     if (detailedWorkshop) buildHangar(vertices, state);
     else if (renderWorkshop)
-        vertices.insert(vertices.end(),hangarStatic.begin()+yardStart,hangarStatic.begin()+yardEnd);
-    buildTerrain();
+        vertices.insert(vertices.end(),hangarStatic.begin()+foundationStart,hangarStatic.begin()+foundationEnd);
     propellerVertexStart = vertices.size();
     if (detailedWorkshop) getMovingPartTransforms(state, partTransforms);
     for (auto vertex : propellerVertices) {
@@ -2448,7 +2440,9 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     if (renderBoat && (!xray || xrayGroups[Group::gas])) buildBoatExhaust();
     buildWeatherEffects();
     glassVertexStart = vertices.size();
-    if (renderWorkshop) buildCanal(vertices);
+    wakeRect={};
+    if (renderBoat && boat.aboard && !terrainMesh.empty() &&
+        mappedWater(boatDatumX()+boat.x,boat.y).value_or(false)) buildWake(vertices);
     sortedGlassStart = vertices.size();
     vertices.insert(vertices.end(), xrayGlassMesh.begin(), xrayGlassMesh.end());
     updateLighting(state);
@@ -2862,6 +2856,12 @@ Matrix EngineScene::getPropellerTransform(const EngineSceneState<float>& state) 
 }
 
 void EngineScene::buildTerrain() {
+    if(buildingsDirty && !terrainMeshDirty && !terrainGrid.empty() && terrainLod<2) {
+        houses.clear();
+        buildMapObjects(2*terrainCells*terrainSpacing/(world::StreamPolicy::halfSpanTiles*unitsPerMeter),true);
+        selectedTerrain=~std::uint64_t{};
+    }
+    buildingsDirty=false;
     if (!terrainMeshDirty) return;
     ++terrainGeneration;
     trees.clear();
@@ -2870,8 +2870,12 @@ void EngineScene::buildTerrain() {
     terrainMeshDirty = false;
     terrainMesh.clear();
     terrainGrid.clear();
-    if (!terrainCenter || terrainTiles.empty() || terrainCenter->zoom < 2) return;
-    if (!terrainReferenceSet && !coarseDockHeight) return;
+    if (!terrainCenter || terrainCenter->zoom < 2) return;
+    // The vector service and elevation service are independent. If the DEM
+    // lags, keep the real coastline on a level surface, not a stand-in canal.
+    const bool surveyed=terrainReferenceSet || coarseDockHeight.has_value();
+    if ((!surveyed || terrainTiles.empty()) && std::ranges::none_of(mapWindow,[](const auto& m){return bool(m);}))
+        return;
 
     // One continuous ENU grid: each vertex samples the finest available source.
     // Shared vertices prevent cracks and overlapping surfaces at LOD boundaries.
@@ -2889,7 +2893,7 @@ void EngineScene::buildTerrain() {
     terrainMesh.reserve(6 * terrainCells * terrainCells);
     // Until the dock detail arrives, use the parent at the same coordinate
     // instead of letting unordered tile arrival move the entire landscape.
-    const float datum = terrainReferenceSet ? terrainReference_m : *coarseDockHeight - terrainBase_m;
+    const float datum = terrainReferenceSet ? terrainReference_m : coarseDockHeight.value_or(0.f) - terrainBase_m;
     const auto point = [&](int x, int y) {
         return Vector3{terrainCorner.x + x * terrainSpacing, terrainCorner.y + y * terrainSpacing,
                        terrainGrid[y * row + x]};
@@ -2934,7 +2938,7 @@ void EngineScene::buildTerrain() {
                 v=uv.y-std::floor(uv.y);
             }
             float z = terrainBase_m;
-            if (it != terrainTiles.end()) {
+            if (surveyed && it != terrainTiles.end()) {
                 float height=it->second.sample(u,v);
                 // Terrarium includes seafloor bathymetry. Do not drape the
                 // water surface down into it, or flatten below-sea-level land.
@@ -2947,18 +2951,13 @@ void EngineScene::buildTerrain() {
                 }
                 z = height - datum;
             }
-            // Keep the existing yard and slipway exposed, including the water
-            // below floor level. Blend back into surveyed heights outside them.
+            // Only grade the foundation and slipway. Water coverage, even at
+            // the launch, comes exclusively from the vector tiles.
             const float dx = p.x / unitsPerMeter, dy = p.y / unitsPerMeter;
             const float extent = std::max(std::abs(dx), std::abs(dy));
-            // A level local water datum prevents the coarse DEM or a tall
-            // waterfront building in it from burying the launch. Land sits
-            // just above the wake mesh; the map cuts out the wet fragments.
-            const float base = mappedDock ? hall.floor_m-1.10f :
-                terrainBase_m - (dx >= hall.fore_m - 2 * terrainSpacing / unitsPerMeter ? 3.f : .15f);
-            const float flat = mappedDock ? wakeExtent_m+terrainSpacing/unitsPerMeter : 300.f;
-            const float blend = renderWorkshop ? std::clamp((extent - flat) / 90.f, 0.f, 1.f) : 1.f;
-            terrainGrid[y * row + x] = std::lerp(base, z, blend) * unitsPerMeter;
+            const float flat = 32.f+terrainSpacing/unitsPerMeter;
+            const float blend = renderWorkshop ? std::clamp((extent-flat)/60.f,0.f,1.f) : 1.f;
+            terrainGrid[y * row + x] = std::lerp(hall.floor_m-1.2f,z,blend)*unitsPerMeter;
         }
     }
     for (int y = 0; y < terrainCells; ++y) {
@@ -2979,7 +2978,7 @@ void EngineScene::buildTerrain() {
     }
 }
 
-void EngineScene::buildMapObjects(float parentWidth) {
+void EngineScene::buildMapObjects(float parentWidth,bool buildingsOnly) {
     constexpr int side = world::MapTile::side;
     const float radius = (world::StreamPolicy::visibleRadiusTiles+.75f)*parentWidth*.25f;
     const float halfGrid = terrainCells*terrainSpacing*.5f;
@@ -3000,16 +2999,16 @@ void EngineScene::buildMapObjects(float parentWidth) {
             const float d2=dx*dx+dy*dy;
             if (d2>radius*radius) return;
             if (renderWorkshop) {
-                const float clearance=mappedDock ? apronRadius_m+std::max(5.f,house ?
-                    .5f*parentWidth*std::hypot(house->length,house->width) : 0.f) : 310.f;
-                if (std::max(std::abs(p.x),std::abs(p.y))<clearance*unitsPerMeter) return;
+                const float margin=house ? .5f*parentWidth*std::hypot(house->length,house->width) : 4.f;
+                if (p.x>(hall.aft_m-margin)*unitsPerMeter && p.x<(hall.fore_m+margin)*unitsPerMeter &&
+                    std::abs(p.y)<(hall.halfWidth_m+margin)*unitsPerMeter) return;
             }
             p.z=terrainHeightAt(p);
             if (house) {
                 const float h=house->height>0 ? house->height : 5.f+3*(seed%4);
-                houses.push_back({{p.x,p.y,p.z,house->angle},
+                houses.push_back({{p.x,p.y,p.z+house->bottom*unitsPerMeter,house->angle},
                     {house->length*parentWidth*.5f*unitsPerMeter,house->width*parentWidth*.5f*unitsPerMeter,
-                     h*unitsPerMeter,float(seed%101)/100}});
+                     (h-house->bottom)*unitsPerMeter,float(seed%101)/100}});
             } else {
                 const float h=(6.f+float(seed%10))*unitsPerMeter;
                 trees.push_back({{p.x,p.y,p.z,float(seed%360)*DEG2RAD},
@@ -3017,17 +3016,36 @@ void EngineScene::buildMapObjects(float parentWidth) {
             }
         };
         const auto seed = world::mixBits(unsigned(map->key.y*8192+map->key.x));
+        std::array<bool,4> replaced{};
+        for(int y=0;y<2;++y) for(int x=0;x<2;++x) {
+            world::TileKey child{map->key.zoom+1,map->key.x*2+x,map->key.y*2+y};
+            const auto& detail=buildingWindow[world::MapTile::slot(child)];
+            if(!detail || detail->key!=child || detail->buildings.empty()) continue;
+            replaced[y*2+x]=true;
+            for(auto b:detail->buildings) {
+                b.u=(x+b.u)*.5f; b.v=(y+b.v)*.5f;
+                b.length*=.5f; b.width*=.5f;
+                if(map->wetness(b.u*side,b.v*side)>=.5f) continue;
+                place(b.u,b.v,&b,world::mixBits(seed+int(b.u*4096)+4096*int(b.v*4096)));
+            }
+        }
         for (const auto& b:map->buildings) {
+            if(replaced[2*(b.v>=.5f)+(b.u>=.5f)]) continue;
             const int cell=int(b.v*side)*side+int(b.u*side);
             if (map->cover[cell]!=world::MapTile::water) place(b.u,b.v,&b,world::mixBits(seed+cell));
         }
-        for (int y=0;y<side;y+=4) for (int x=0;x<side;x+=4) {
-            auto bits=world::mixBits(seed+y*side+x);
-            const int px=x+(bits&3), py=y+((bits>>2)&3);
+        if(buildingsOnly) continue;
+        // One jittered candidate per 2x2 cells instead of 4x4. Leave a
+        // margin so neighbouring trunks cannot land on the same spot.
+        for (int y=0;y<side;y+=2) for (int x=0;x<side;x+=2) {
+            const auto bits=world::mixBits(seed+y*side+x);
+            const int px=x+int(bits&1), py=y+int((bits>>1)&1);
             const auto cover=map->cover[py*side+px];
+            if (cover!=world::MapTile::trees && !(cover==world::MapTile::grass && (bits&240)==0)) continue;
             if (map->nearRoute(px,py)) continue;
-            if (cover==world::MapTile::trees || (cover==world::MapTile::grass && (bits&240)==0))
-                place((px+.5f)/side,(py+.5f)/side,nullptr,bits);
+            const auto jitter=[](unsigned value){return .25f+.5f*float(value&255)/255.f;};
+            const float tx=px+jitter(bits>>16), ty=py+jitter(bits>>24);
+            if (map->wetness(tx,ty)<.5f) place(tx/side,ty/side,nullptr,bits);
         }
     }
 }
@@ -3067,9 +3085,8 @@ void EngineScene::selectScenery(Vector3 eye, view_settings::Scenery ranges) {
         }
     }
     if (renderWorkshop) {
-        select(warehouses,false);
         // Only the active, close workshop needs individual planks, moving
-        // wall plates, machinery and cables. Retain the quay at every LOD.
+        // wall plates, machinery and cables. Retain the foundation at every LOD.
         if (!detailedWorkshop) {
             const auto center=meters(.5f*(hall.fore_m+hall.aft_m),0,hall.floor_m);
             const float distance=Vector3Distance(eye,center)/unitsPerMeter;
@@ -3823,51 +3840,69 @@ void EngineScene::buildSmoke() {
     }
 }
 
+std::optional<bool> EngineScene::mappedWater(float east,float north) const {
+    // Don't alias a stale atlas slot after crossing a tile or teleporting.
+    const auto geo=locationAt(meters(east,north,0));
+    const auto key=world::tileFor(geo,world::StreamPolicy{}.localZoom-2);
+    const auto& map=mapWindow[world::MapTile::slot(key)];
+    if(!map || map->key!=key) return std::nullopt;
+    const auto uv=world::tileUv(key,geo);
+    constexpr int side=world::MapTile::side;
+    return map->wetness(float(uv[0]*side),float(uv[1]*side))>=.5f;
+}
+
 void EngineScene::advanceLaunch(float seconds, workshop::FishingBoat::Controls controls) {
-    const float x=boat.x, y=boat.y;
+    waitingForMap=false;
+    if(!boat.aboard) return;
+    const float x=boat.x,y=boat.y,heading=boat.heading;
     boat.advance(seconds,controls);
-    if (!mappedShore()) return;
-    // The local solver knows the quay, not the shape of the opposite bank.
-    // Block a crossing instead of letting the launch slide onto mapped land.
-    const auto wet=[&](float bx,float by) {
-        return rainSurfaceAt(hall.fore_m+2+bx,by).water;
+    const auto clear=[&](float bx,float by,float angle) {
+        const float fx=std::cos(angle),fy=std::sin(angle);
+        const auto wet=[&](float along,float across) {
+            float east=boatDatumX()+bx+fx*along-fy*across;
+            float north=by+fy*along+fx*across;
+            // Keep the hull out of the hangar foundation and shallow ramp.
+            if(east>=hall.aft_m && east<=hall.fore_m && std::abs(north)<=hall.halfWidth_m) return false;
+            if(east>=hall.fore_m && east<hall.fore_m+9 && std::abs(north)<5) return false;
+            auto water=mappedWater(east,north);
+            if(!water) waitingForMap=true;
+            return water.value_or(false);
+        };
+        if(!wet(0,0)) return false;
+        // Test the waterline at the transom, beam and bow, not just the CG.
+        for(int i:{0,4,8}) {
+            auto station=workshop::LaunchHull::lines[i];
+            if(!wet(station.x,station.width) || !wet(station.x,-station.width)) return false;
+        }
+        return true;
     };
-    if (!wet(boat.x,boat.y) && wet(x,y)) {
+    const int steps=std::max(1,int(std::ceil(std::hypot(boat.x-x,boat.y-y)/.5f)));
+    const float turn=std::remainder(boat.heading-heading,tau);
+    for(int i=1;i<=steps;++i) {
+        float t=float(i)/steps;
+        if(clear(std::lerp(x,boat.x,t),std::lerp(y,boat.y,t),heading+turn*t)) continue;
         boat.x=x;
         boat.y=y;
-        boat.speed*=-.18f;
-        boat.sway*=-.18f;
+        boat.heading=heading;
+        boat.speed*=waitingForMap ? 0.f : -.18f;
+        boat.sway*=waitingForMap ? 0.f : -.18f;
+        boat.yaw=0;
+        boat.water.follow(x,y);
+        break;
     }
 }
 
 EngineScene::RainSurface EngineScene::rainSurfaceAt(float x, float y) const {
-    // Match the sheet overhangs and the apron/slipway drawn by buildHangar.
-    if (renderWorkshop && !remoteFlight() &&
-        std::max(std::abs(x),std::abs(y)) < (mappedDock ? apronRadius_m : 300.f)) {
-        const float floor = hall.floor_m, quay = hall.fore_m + 2, sea = floor - 1.2f;
-        if (x >= hall.aft_m-.4f && x <= hall.fore_m+.4f && std::abs(y) <= hall.halfWidth_m+.3f)
-            return {floor + hall.roofHeight_m(y) + .09f, false};
-        if (x >= hall.fore_m && std::abs(y) < 5) {
-            const float ramp = floor - (x-hall.fore_m)*2.6f/16;
-            if (ramp > sea) return {ramp, false};
+    const float ground=terrainHeightAt(meters(x,y,0))/unitsPerMeter;
+    if(renderWorkshop && !remoteFlight()) {
+        if(x>=hall.aft_m-.4f && x<=hall.fore_m+.4f && std::abs(y)<=hall.halfWidth_m+.3f)
+            return {hall.floor_m+hall.roofHeight_m(y)+.09f,false};
+        if(x>=hall.fore_m && x<=hall.fore_m+16 && std::abs(y)<5) {
+            float ramp=hall.floor_m-(x-hall.fore_m)*2.6f/16;
+            if(ramp>ground) return {ramp,false};
         }
-        if (x < quay) return {floor-.03f, false};
-        if (x >= quay+88 && x <= quay+136 && std::abs(y) < 174) return {sea+1.65f, false};
-        return {sea, true};
     }
-    const Vector3 p = meters(x,y,0);
-    const auto geo = locationAt(p);
-    const auto key = world::tileFor(geo, world::StreamPolicy{}.localZoom-2);
-    const auto& map = mapWindow[world::MapTile::slot(key)];
-    bool water = false;
-    if (map && map->key == key) {
-        const auto uv = world::tileUv(key,geo);
-        constexpr int side = world::MapTile::side;
-        water = map->wetness(float(uv[0]*side),float(uv[1]*side))>=.5f;
-    }
-    if (mappedShore() && water && x>=hall.fore_m+2 && x<wakeExtent_m && std::abs(y)<wakeExtent_m)
-        return {hall.floor_m-1.2f,true};
-    return {terrainHeightAt(p)/unitsPerMeter,water};
+    return {ground,mappedWater(x,y).value_or(false)};
 }
 
 float EngineScene::rainIntensity() const {
@@ -4368,8 +4403,8 @@ float EngineScene::terrainHeightAt(Vector3 p) const {
     const float a = terrainGrid[i], b = terrainGrid[i+1], c = terrainGrid[i+row+1], d = terrainGrid[i+row];
     // Match the exact diagonal and planar triangles submitted to Vulkan.
     const float height = tx > ty ? a + tx*(b-a) + ty*(c-b) : a + ty*(d-a) + tx*(c-d);
-    const float pad = mappedDock ? apronRadius_m : 300.f;
-    return renderWorkshop && std::max(std::abs(p.x),std::abs(p.y)) < pad*unitsPerMeter ? std::max(floor,height) : height;
+    return renderWorkshop && p.x>=hall.aft_m*unitsPerMeter && p.x<=hall.fore_m*unitsPerMeter &&
+           std::abs(p.y)<=hall.halfWidth_m*unitsPerMeter ? std::max(floor,height) : height;
 }
 
 void EngineScene::teleportWorkshop(std::size_t index, const std::filesystem::path& stockLaunch) {
@@ -4416,7 +4451,10 @@ void EngineScene::setFlightOrigin(std::optional<world::Geodetic> origin) {
     else flightFrame.reset();
     celestial=world::skyAt(terrainFrame().origin(),planetWorld.now());
     weather = {};
+    waitingForMap=false;
+    wakeRect={};
     mapWindow = {};
+    buildingWindow = {};
     terrainTiles.clear();
     terrainMesh.clear();
     terrainGrid.clear();
@@ -5275,7 +5313,7 @@ void EngineScene::updateLighting(const EngineSceneState<float>& state) {
 /*
     The hall and its surroundings: a plank floor, timber posts and bowstring trusses under an arched roof of
     corrugated iron with skylights, the crane runway the lamp hangs from, the slid-back doors, a slipway into the
-    sea in front, the yard round it; and the clutter of a works - a bench with its vice and tools,
+    mapped water in front; and the clutter of a works - a bench with its vice and tools,
     a toolbox and spanners, oil drums, crates, a ladder, a spare propeller, the ground power cart and the
     instrument desk the cables run to.
 */
@@ -5315,26 +5353,12 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
         }
     }
 
-    // Outside: the yard round the hall, a quay with the sea beyond, and the slipway down into it.
-    yardStart=mesh.size();
-    const float quay = h.fore_m + 2;
-    const float sea = F - 1.2f;
-    const float yard = F - 0.03f;
-    const float far = mappedDock ? apronRadius_m : 300.f;
-    const Vector4 gravel{0.55f, 0.52f, 0.45f, 0.1f};
-    ground(mesh, -far, -far, h.aft_m, far, yard, gravel);
-    ground(mesh, h.aft_m, hw, quay, far, yard, gravel);
-    ground(mesh, h.aft_m, -far, quay, -hw, yard, gravel);
-    ground(mesh, h.fore_m, 5, quay, hw, yard, gravel);
-    ground(mesh, h.fore_m, -hw, quay, -5, yard, gravel);
-    const Vector4 stone{0.46f, 0.44f, 0.40f, 0};
+    // The foundation ends at the walls. Outside it only the timber
+    // slipway projects over the mapped bank; there is no artificial quay.
+    foundationStart=mesh.size();
+    block(mesh,{.5f*(h.aft_m+h.fore_m),0,F-.72f},
+          {.5f*(h.fore_m-h.aft_m),hw,.70f},darkTimber);
     const float slope = 2.6f / 16;
-    for (const float side : {-1.0f, 1.0f}) {
-        face(mesh, meters(quay, side * 5, sea), meters(quay, side * far, sea), meters(quay, side * far, yard),
-             meters(quay, side * 5, yard), {1, 0, 0}, stone);
-        face(mesh, meters(h.fore_m, side * 5, F), meters(quay, side * 5, F), meters(quay, side * 5, sea),
-             meters(h.fore_m, side * 5, sea), {0, -side, 0}, stone);
-    }
     for (int i = 0; i < 32; ++i) {
         const float x0 = h.fore_m + 0.5f * float(i), x1 = x0 + 0.5f;
         face(mesh, meters(x0, -5, F - slope * (x0 - h.fore_m)), meters(x1, -5, F - slope * (x1 - h.fore_m)),
@@ -5345,45 +5369,7 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
         beam(mesh, {h.fore_m - 3, y, F + 0.05f}, {h.fore_m, y, F + 0.05f}, 0.08f, 0.05f, ironwork);
         beam(mesh, {h.fore_m, y, F + 0.05f}, {h.fore_m + 16, y, F + 0.05f - 2.6f}, 0.08f, 0.05f, ironwork);
     }
-    warehouses.clear();
-    selectedTerrain=~std::uint64_t{};
-    if (mappedDock) {
-        // Close the sides of the raised apron; leave the slipway open.
-        face(mesh,meters(-far,far,sea),meters(-far,-far,sea),meters(-far,-far,yard),
-             meters(-far,far,yard),{-1,0,0},stone);
-        for (const float side : {-1.f,1.f}) {
-            face(mesh,meters(-far,side*far,sea),meters(quay,side*far,sea),meters(quay,side*far,yard),
-                 meters(-far,side*far,yard),{0,side,0},stone);
-        }
-    } else {
-        // Offline backdrop only. The real opposite bank comes from the map.
-        const float wharf = quay + 88, apron = sea + 1.65f;
-        const Vector4 slate{.23f,.32f,.35f,.72f}, tile{.54f,.31f,.23f,.65f};
-        const Vector4 glassBlue{.26f,.39f,.42f,.7f};
-        block(mesh, {wharf+24,0,sea}, {24,174,1.65f}, slate);
-        for (int i = -10; i <= 10; ++i) {
-            const float y = i * 16.f;
-            const float faceX = wharf + 6 + 4 * hash01(unsigned(i+10));
-            const float eave = apron + 4 + 3 * hash01(unsigned(i+24));
-            const auto p=meters(faceX+9,y,apron);
-            warehouses.push_back({{p.x,p.y,p.z,0},{9*unitsPerMeter,7.88f*unitsPerMeter,
-                                   (eave-apron)*unitsPerMeter,hash01(unsigned(i+30))}});
-        }
-        for (const float y : {-78.f,-19.f,43.f,118.f}) {
-            const float x = wharf+2, z = apron + 7;
-            for (float side : {-1.f,1.f})
-                beam(mesh, {x,y+side*2.6f,apron}, {x,y+side,z}, .34f,.4f,slate);
-            block(mesh, {x,y,z}, {1.6f,2.7f,.36f}, slate);
-            block(mesh, {x,y-1,z+1.4f}, {1.25f,1.35f,1.2f}, tile);
-            block(mesh, {x-1.25f,y-1,z+1.8f}, {.1f,1.1f,.5f}, glassBlue);
-            beam(mesh, {x,y,z}, {x-5,y+11,z+8}, .32f,.36f,slate);
-            beam(mesh, {x,y-2,z}, {x,y-3,z+6}, .18f,.18f,slate);
-            rod(mesh, {x,y-3,z+6}, {x-5,y+11,z+8}, .068f,slate);
-            rod(mesh, {x-5,y+11,z+8}, {x-5,y+11,z+1}, .055f,slate);
-            block(mesh, {x-5,y+11,z+1}, {.19f,.24f,.32f}, slate);
-        }
-    }
-    yardEnd=mesh.size();
+    foundationEnd=mesh.size();
     // The frame: posts and knee braces along the walls, a bowstring truss on every bay line, purlins between.
     const int bays = std::max(1, int(std::round((h.fore_m - h.aft_m) / h.bay_m)));
     constexpr int segments = 16;

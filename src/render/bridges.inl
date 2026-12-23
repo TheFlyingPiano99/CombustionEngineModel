@@ -126,7 +126,7 @@ void EngineScene::buildBridges() {
             for(float sign:{-1.f,1.f}) {
                 auto p=across(sign*(width*.5f-.24f));
                 member(bridgeSteel,p,angle,z-1,len+.10f,.43f,1.2f,grade);
-                member(bridgePier,p,angle,z+.31f,len+.06f,.34f,.62f,grade);
+                member(bridgeSteel,p,angle,z+.31f,len+.06f,.34f,.62f,grade);
                 if(overWater) {
                     member(bridgeSteel,p,angle,z+3.7f,len+.12f,.29f,.32f);
                     member(bridgeSteel,p,angle,z+2.1f,len,.22f,.40f,(number%2?3.2f:-3.2f)/len);

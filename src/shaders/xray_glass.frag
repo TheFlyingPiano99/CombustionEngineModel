@@ -9,6 +9,7 @@ layout(push_constant) uniform Camera {
     mat4 viewProjection;
     vec4 eye;
 } camera;
+#define MAPPED_WATER
 #include "lighting.glsl"
 layout(location = 0) out vec4 pixel;
 
@@ -17,6 +18,7 @@ void main() {
     float opaqueDepth = texelFetch(sceneDepth, ivec2(gl_FragCoord.xy), 0).r;
     if (gl_FragCoord.z >= opaqueDepth) discard;
     if (surfaceColor.a < -3.5) {
+        if (shore(worldNormal.xy)<0.) discard;
         vec3 n=waterNormal(worldPosition);
         float foam=rainRings(worldPosition.xy/lighting.skyColor.w);
         if(surfaceColor.a < -4.5) {

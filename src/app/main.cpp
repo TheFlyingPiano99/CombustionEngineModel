@@ -67,7 +67,7 @@ namespace {
     bool downloadMap(world::TileKey key, world::MapData& out) {
         std::string body;
         if (!downloadVectorTile(key,body)) return false;
-        out = world::decodeMap(key, body);
+        out = world::decodeMap(key,body,key.zoom==world::StreamPolicy{}.localZoom-1);
         return bool(out);
     }
 
@@ -108,6 +108,10 @@ namespace {
                 std::size_t(std::ranges::count_if(map->buildings,[](auto b){return b.height>0;})),
                 map->crossings.size(),
                 std::size_t(std::ranges::count_if(map->crossings,[](const auto& c){return c.tagged;})));
+            world::MapData detail;
+            if(!downloadMap(world::tileFor(origin,14),detail)) return false;
+            std::fprintf(stderr,"Building detail: %zu out of %zu with heights\n",
+                std::size_t(std::ranges::count_if(detail->buildings,[](auto b){return b.height>0;})),detail->buildings.size());
             return map->roads && map->rails && !map->buildings.empty()
                 && std::ranges::find(map->cover,world::MapTile::water)!=map->cover.end();
         });
@@ -500,15 +504,67 @@ int main(int argc, char** argv) {
             return downloadWorldData(world::terrariumElevationTileUrl(tile), body);
         }, 32, 4);
         const world::TileStreamPlanner tilePlanner;
-        world::TileStream<world::MapData> maps(downloadMap, 16, 2);
+        world::TileStream<world::MapData> maps(downloadMap, 25, 3);
         std::vector<world::TileKey> mapKeys;
         world::MapWindow mapWindow{};
-        // Start the current hangar's 3x3 terrain bubble immediately. Other
-        // teleport destinations are not requested until the user selects one.
-        const auto initialTerrain = tilePlanner.streamTiles(engineView->workshopLocation(), 0.0);
-        elevationTiles.retain(initialTerrain);
-        elevationTiles.request(initialTerrain);
+        world::MapWindow buildingWindow{};
         std::vector<world::TileKey> previousVisibleTerrain;
+        // Stream the actual waterfront during the main menu as well as play.
+        const auto streamTerrain = [&] {
+            const double terrainDistance_m = engineView->terrainCameraDistance_m();
+            auto visibleTerrain = tilePlanner.streamTiles(engineView->terrainCenter(), terrainDistance_m);
+            // Keep the dock reference request alive even if the player flies away immediately.
+            if (!engineView->planetOverview() && !engineView->terrainCalibrated()) {
+                const auto dock = world::tileFor(engineView->terrainOrigin(), tilePlanner.settings().localZoom);
+                if (std::ranges::find(visibleTerrain, dock) == visibleTerrain.end()) visibleTerrain.push_back(dock);
+            }
+            if (visibleTerrain != previousVisibleTerrain) {
+                mapKeys.clear();
+                for (auto key : visibleTerrain)
+                    if (key.zoom == tilePlanner.settings().localZoom-2) mapKeys.push_back(key);
+                if(!mapKeys.empty()) {
+                    // z13 is generalized. Only request z14 building parts and
+                    // heights near the observer, with the central pair first.
+                    const auto c=world::tileFor(engineView->terrainCenter(),tilePlanner.settings().localZoom-1);
+                    int n=world::tileSide(c.zoom);
+                    mapKeys.insert(mapKeys.begin()+1,c);
+                    for(int j=-1;j<=1;++j) for(int i=-1;i<=1;++i)
+                        if((i || j) && c.y+j>=0 && c.y+j<n)
+                            mapKeys.push_back({c.zoom,(c.x+i+n)%n,c.y+j});
+                }
+                maps.retain(mapKeys);
+                for(auto* window:{&mapWindow,&buildingWindow})
+                    for(auto& tile:*window)
+                        if(tile && std::ranges::find(mapKeys,tile->key)==mapKeys.end()) tile.reset();
+                elevationTiles.retain(visibleTerrain);
+                engineView->evictTerrainTiles(visibleTerrain);
+                previousVisibleTerrain = visibleTerrain;
+            }
+            elevationTiles.request(visibleTerrain);
+            maps.request(mapKeys);
+            for (auto key : mapKeys)
+                if (auto tile = maps.takeReady(key)) {
+                    auto& window=key.zoom==tilePlanner.settings().localZoom-1 ? buildingWindow : mapWindow;
+                    window[world::MapTile::slot(key)]=*tile;
+                }
+            engineView->setMapWindow(mapWindow,buildingWindow);
+            for (std::size_t loaded = 0; loaded < 2; ++loaded) {
+                bool received = false;
+                for (const auto tile : visibleTerrain) {
+                    if (const auto payload = elevationTiles.takeReady(tile)) {
+                        engineView->setElevationTile(tile, *payload);
+                        received = true;
+                        break;
+                    }
+                }
+                if (!received) break;
+            }
+            const double localRadius = tilePlanner.settings().localRadius_m;
+            engineView->setTerrainLod(terrainDistance_m < localRadius * 0.35 ? 0
+                                      : terrainDistance_m < localRadius ? 1
+                                      : terrainDistance_m < tilePlanner.settings().regionalRadius_m ? 2 : 4);
+        };
+        streamTerrain();
         auto& workshopPower = active.power;
         engineView->restoreReceiver(preferences.powered,workshopPower,preferences.tuning);
         std::array<std::unique_ptr<workshops::Stand>,world::workshopLocations.size()> parked;
@@ -532,6 +588,7 @@ int main(int argc, char** argv) {
             preview.model = profile.model;
             const EngineDashboardData menu;
             while (engineView->inMainMenu() && engineView->isOpen()) {
+                streamTerrain();
                 engineView->readControls(gui, 0, false, 0);
                 if (engineView->inMainMenu() && engineView->isOpen()) engineView->draw(preview, gui, menu);
             }
@@ -687,6 +744,7 @@ int main(int argc, char** argv) {
                 elevationTiles.resetDelivery();
                 maps.resetDelivery();
                 mapWindow = {};
+                buildingWindow = {};
                 previousVisibleTerrain.clear();
             }
 #endif
@@ -707,44 +765,7 @@ int main(int argc, char** argv) {
             } else {
                 audio.setWeatherSound({});
             }
-            const double terrainDistance_m = engineView->terrainCameraDistance_m();
-            auto visibleTerrain = tilePlanner.streamTiles(engineView->terrainCenter(), terrainDistance_m);
-            // Keep the dock reference request alive even if the player flies away immediately.
-            if (!engineView->planetOverview() && !engineView->terrainCalibrated()) {
-                const auto dock = world::tileFor(engineView->terrainOrigin(), tilePlanner.settings().localZoom);
-                if (std::ranges::find(visibleTerrain, dock) == visibleTerrain.end()) visibleTerrain.push_back(dock);
-            }
-            if (visibleTerrain != previousVisibleTerrain) {
-                mapKeys.clear();
-                for (auto key : visibleTerrain)
-                    if (key.zoom == tilePlanner.settings().localZoom-2) mapKeys.push_back(key);
-                maps.retain(mapKeys);
-                for (auto& tile : mapWindow)
-                    if (tile && std::ranges::find(mapKeys,tile->key)==mapKeys.end()) tile.reset();
-                elevationTiles.retain(visibleTerrain);
-                engineView->evictTerrainTiles(visibleTerrain);
-                previousVisibleTerrain = visibleTerrain;
-            }
-            elevationTiles.request(visibleTerrain);
-            maps.request(mapKeys);
-            for (auto key : mapKeys)
-                if (auto tile = maps.takeReady(key)) mapWindow[world::MapTile::slot(key)] = *tile;
-            engineView->setMapWindow(mapWindow);
-            for (std::size_t loaded = 0; loaded < 2; ++loaded) {
-                bool received = false;
-                for (const auto tile : visibleTerrain) {
-                    if (const auto payload = elevationTiles.takeReady(tile)) {
-                        engineView->setElevationTile(tile, *payload);
-                        received = true;
-                        break;
-                    }
-                }
-                if (!received) break;
-            }
-            const double localRadius = tilePlanner.settings().localRadius_m;
-            engineView->setTerrainLod(terrainDistance_m < localRadius * 0.35 ? 0
-                                      : terrainDistance_m < localRadius ? 1
-                                      : terrainDistance_m < tilePlanner.settings().regionalRadius_m ? 2 : 4);
+            streamTerrain();
 #endif
             if (input.profileStep) profiles.cycle(input.profileStep);
             if (input.deleteProfile) profiles.eraseSelected();

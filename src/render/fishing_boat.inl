@@ -1,7 +1,9 @@
 // Uses the workshop mesh primitives. Author in metres about the waterline,
 // pose the screw inside the motor frame, then place the whole launch.
 Vector3 EngineScene::boatPosition() const {
-    return meters(hall.fore_m + 2 + boat.x, boat.y, hall.floor_m - 1.2f + boat.originHeight());
+    auto p=meters(boatDatumX()+boat.x,boat.y,boat.originHeight());
+    p.z+=terrainGrid.empty() ? (hall.floor_m-1.2f)*unitsPerMeter : terrainHeightAt(p);
+    return p;
 }
 
 std::optional<float> EngineScene::pickBoat(Vector3 eye, Vector3 direction) const {
@@ -169,35 +171,40 @@ void EngineScene::buildFishingBoat(Mesh& mesh) const {
     place(first,boat.rotation(),boatPosition());
 }
 
-// Four flat reaches surround the moving surface without a second opaque
-// water plane underneath. At the edges the displacement fades to zero.
-void EngineScene::buildCanal(Mesh& mesh) const {
+// Replace just the moving solver footprint on the mapped surface.
+// Its normal attribute carries the terrain atlas UV for shoreline clipping.
+void EngineScene::buildWake(Mesh& mesh) {
     using Water=workshop::CanalWater;
-    const float quay=hall.fore_m+2, sea=hall.floor_m-1.2f;
-    const float far=mappedDock ? wakeExtent_m : 300.f;
-    constexpr Vector4 canal{0,0,0,-4};
     const auto& patch=boat.water;
-    if (!boat.aboard) {
-        ground(mesh,quay,-far,far,far,sea,canal);
-        return;
-    }
-    const float x0=quay+std::max(0.f,patch.left()), y0=patch.bottom();
-    const float x1=quay+patch.left()+(Water::side-1)*Water::dx, y1=y0+(Water::side-1)*Water::dx;
-    if (x0>quay) ground(mesh,quay,-far,x0,far,sea,canal);
-    ground(mesh,x1,-far,far,far,sea,canal);
-    ground(mesh,x0,-far,x1,y0,sea,canal);
-    ground(mesh,x0,y1,x1,far,sea,canal);
+    constexpr float size=(Water::side-1)*Water::dx;
+    const float x0=boatDatumX()+patch.left(),y0=patch.bottom();
+    wakeRect={x0,y0,x0+size,y0+size};
     std::array<EngineSceneVertex,Water::side> row{};
     for(int j=0;j<Water::side;++j) {
         EngineSceneVertex previous{};
         for(int i=0;i<Water::side;++i) {
-            const float x=patch.left()+i*Water::dx,y=y0+j*Water::dx;
+            Vector3 p=meters(x0+i*Water::dx,y0+j*Water::dx,0);
+            // Interpolate the same unwrapped atlas coordinates and diagonal
+            // as the terrain triangles, including on a tile boundary.
+            const float x=(p.x-terrainCorner.x)/terrainSpacing;
+            const float y=(p.y-terrainCorner.y)/terrainSpacing;
+            if(x<0 || y<0 || x>=terrainCells || y>=terrainCells) {
+                wakeRect={};
+                return;
+            }
+            const auto* cell=&terrainMesh[6*(int(y)*terrainCells+int(x))];
+            float tx=x-int(x),ty=y-int(y);
+            const auto interpolate=[&](float a,float b,float c,float d) {
+                return tx>ty ? a+tx*(b-a)+ty*(c-b) : a+ty*(d-a)+tx*(c-d);
+            };
+            auto a=cell[0].material,b=cell[1].material,c=cell[2].material,d=cell[5].material;
+            const Vector3 uv{interpolate(a.x,b.x,c.x,d.x),interpolate(a.y,b.y,c.y,d.y),1};
             const auto w=patch.surfaceCell(i,j);
-            const float edge=std::min({i,j,Water::side-1-i,Water::side-1-j});
-            const float fade=std::min(1.f,edge*.25f);
-            const EngineSceneVertex point{meters(quay+x,y,sea+fade*w.height),{0,0,1},
-                                           {fade*w.height,fade*w.u,fade*w.v,-5}};
-            if (i && j && x>0)
+            const float fade=std::min(1.f,.25f*std::min({i,j,Water::side-1-i,Water::side-1-j}));
+            p.z=interpolate(cell[0].position.z,cell[1].position.z,cell[2].position.z,cell[5].position.z)
+                +unitsPerMeter*fade*w.height;
+            const EngineSceneVertex point{p,uv,{fade*w.height,fade*w.u,fade*w.v,-5}};
+            if (i && j)
                 mesh.insert(mesh.end(),{previous,row[i],point,previous,point,row[i-1]});
             previous=row[i];
             row[i]=point;

@@ -297,14 +297,16 @@ int main(int argc, char** argv) try {
                 require(pick({0,.6f,1.8f}), "Clicking the striped canopy should board the launch");
                 require(!pick({0,-1.45f,1.6f}), "Empty space above the stern must not board the launch");
                 scene->selectScenery(eye,{});
-                require(scene->instances()[EngineScene::detailedHouse].size()==21,
-                        "Wharf instances must be visible even before elevation loads");
+                require(scene->instances()[EngineScene::detailedHouse].empty() &&
+                        scene->getGlassVertexStart()==scene->getSortedGlassStart() &&
+                        !scene->rainSurfaceAt(40,0).water,
+                        "No artificial wharf or canal while waiting for the map");
                 const auto nearCount=scene->getMeshVertexCount();
                 const Vector3 above{0,0,500*u};
                 scene->setObserver(above);
                 scene->build(state);
                 scene->selectScenery(above,{});
-                require(scene->instances()[EngineScene::roofHouse].size()==22 &&
+                require(scene->instances()[EngineScene::roofHouse].size()==1 &&
                         scene->getMeshVertexCount()<nearCount && scene->getPropellerVertices().empty(),
                         "Distant workshop must use an instance instead of the interactive interior");
                 scene->setObserver({});
@@ -320,10 +322,41 @@ int main(int argc, char** argv) try {
                 scene->setMapWindow(harbor);
                 scene->build(state);
                 scene->selectScenery({},{});
-                require(scene->mappedShore() && scene->instances()[EngineScene::detailedHouse].empty() &&
-                        scene->rainSurfaceAt(28,0).water && !scene->rainSurfaceAt(65,0).water,
-                        "A streamed shore must keep the landing but replace the artificial canal and wharf");
+                require(!scene->rainSurfaceAt(28,0).water && !scene->rainSurfaceAt(65,0).water,
+                        "A dry map must not be overwritten with a rectangular launch basin");
+                auto river=std::make_shared<world::MapTile>();
+                river->key=dock[1];
+                const auto bank=world::tileUv(river->key,scene->locationAt({18*u,0,0}));
+                for(int y=0;y<512;++y) for(int x=int(bank[0]*512);x<512;++x)
+                    river->cover[y*512+x]=world::MapTile::water;
+                harbor[world::MapTile::slot(river->key)]=river;
+                scene->setMapWindow(harbor);
+                scene->build(state);
+                require(scene->rainSurfaceAt(28,0).water && scene->rainSurfaceAt(120,0).water &&
+                        !scene->rainSurfaceAt(-35,0).water,"Mapped water must extend through the former wharf");
+                scene->boat.board();
+                scene->boat.x=120;
+                scene->boat.y=210;
+                scene->boat.speed=2;
+                scene->advanceLaunch(.04f,{});
+                const auto& sailing=scene->build(state);
+                auto wake=sailing.begin()+scene->getGlassVertexStart();
+                auto wakeEnd=sailing.begin()+scene->getSortedGlassStart();
+                require(scene->boat.x>120 && scene->boat.y>210 && !scene->waitingForWater() &&
+                        wake<wakeEnd && std::all_of(wake,wakeEnd,[&](auto& v){
+                            return v.material.w==-5 && Vector3Distance(v.position,scene->boatPosition())<12*u;
+                        }),"Open river travel and wake must not hit the old canal limits");
+                harbor[world::MapTile::slot(shore->key)]=shore;
+                scene->setMapWindow(harbor);
+                const auto stop=scene->boat.y;
+                scene->advanceLaunch(.04f,{});
+                require(scene->boat.y==stop && !scene->waitingForWater(),"Mapped land blocks the hull");
                 scene->setMapWindow({});
+                scene->advanceLaunch(.04f,{});
+                require(scene->boat.y==stop && scene->waitingForWater(),"Wait for unloaded shoreline data");
+                scene->boat.x=workshop::FishingBoat::dockX;
+                scene->boat.y=0;
+                scene->boat.dock();
                 const Vector3 flight{6500*u, 4200*u, 150*u};
                 const auto moved = planner.streamTiles(scene->locationAt(flight), 0);
                 require(moved.size() <= 25 && std::ranges::find(moved, dock.front()) == moved.end(),
@@ -361,9 +394,9 @@ int main(int argc, char** argv) try {
                 scene->selectScenery(flight,{});
                 const auto& batches=scene->instances();
                 require(scene->terrainVertices().size()==grid && batches[EngineScene::detailedHouse].size()==1 &&
-                        batches[EngineScene::solidTree].size()==1,"Nearby scenery must use detailed instances");
+                        batches[EngineScene::solidTree].size()==4,"A 4x4 woodland patch should have four detailed trees");
                 scene->selectScenery(Vector3Add(flight,{0,0,500*u}),{});
-                require(batches[EngineScene::roofHouse].size()==1 && batches[EngineScene::treeCard].size()==1 &&
+                require(batches[EngineScene::roofHouse].size()==1 && batches[EngineScene::treeCard].size()==4 &&
                         batches[EngineScene::solidTree].empty(),"Distant trees must be billboards only");
                 scene->selectScenery(Vector3Add(flight,{0,0,1500*u}),{});
                 require(batches[EngineScene::blockHouse].size()==1,"Far buildings should be simple blocks");
@@ -379,6 +412,19 @@ int main(int argc, char** argv) try {
                 auto opaque=std::ranges::count_if(card,[](auto pixel){return pixel.a!=0;});
                 require(models[EngineScene::solidTree].size()>1500 && opaque>5000 &&
                         opaque<50000 && !card.front().a,"Tree impostor must be a cutout of the branching model");
+                auto detail=std::make_shared<world::MapTile>();
+                detail->key=world::tileFor(scene->locationAt(flight),14);
+                auto part=world::tileUv(detail->key,scene->locationAt(flight));
+                detail->buildings.push_back({float(part[0]),float(part[1]),.02f,.01f,0,45,5});
+                world::MapWindow parts{};
+                parts[world::MapTile::slot(detail->key)]=detail;
+                auto before=scene->terrainRevision();
+                scene->setMapWindow(maps,parts);
+                scene->build(state);
+                scene->selectScenery(flight,{});
+                require(before==scene->terrainRevision() && batches[EngineScene::detailedHouse].size()==1 &&
+                        std::abs(batches[EngineScene::detailedHouse][0].sizeTint.z-40*u)<.01f,
+                        "Detailed parts replace parent buildings without rebuilding terrain");
                 auto crossing=std::make_shared<world::MapTile>();
                 crossing->key=tile->key;
                 float cx=float(uv[0]*side),cy=float(uv[1]*side);
@@ -420,12 +466,15 @@ int main(int argc, char** argv) try {
                 scene->setWeather({});
                 scene->setObserver({});
                 scene->evictTerrainTiles(dock);
+                scene->setTerrainTile({dock.front(),2,{100,100,100,100}});
+                harbor[world::MapTile::slot(river->key)]=river;
+                scene->setMapWindow(harbor);
                 scene->build(state);
                 require(scene->workshopVisible() && pick({0,0,.3f}),"Returning must restore dock geometry and picking");
                 const auto roof=scene->rainSurfaceAt(0,0), edge=scene->rainSurfaceAt(16.35f,15);
                 const auto yard=scene->rainSurfaceAt(-35,0), canal=scene->rainSurfaceAt(40,0);
                 require(!roof.water && roof.height_m>yard.height_m+13 && edge.height_m>yard.height_m+8 &&
-                        !yard.water && canal.water && canal.height_m<yard.height_m &&
+                        !yard.water && canal.water && canal.height_m<roof.height_m &&
                         !scene->rainSurfaceAt(19,0).water,"Rain must land on the arch, overhang, ramp, yard or water");
                 shower.precipitation_mm_h=8;
                 shower.windEast_m_s=11;
@@ -497,12 +546,7 @@ int main(int argc, char** argv) try {
             const auto& view=scene->build(state);
             const auto first=view.begin()+scene->getGlassVertexStart();
             const auto end=view.begin()+scene->getSortedGlassStart();
-            require(first<end && std::none_of(view.begin(),first,[](const auto& v){return v.material.w<=-4;}),
-                    "Opaque geometry must not hide the submerged shaft");
-            const auto surface=std::find_if(first,end,[](const auto& v){return v.material.w==-5;});
-            require(surface!=end && std::any_of(surface,end,[&](const auto& v){
-                return std::abs(v.position.z-surface->position.z)>.01f*u;
-            }),"Depth-aware water surface must contain wave relief");
+            require(first==end,"Boarding without terrain must not create artificial water");
             scene->boat.dock();
         }
         const auto removed = *shaft;

@@ -147,9 +147,9 @@ namespace {
         Vector4 flamePosition[maxFlameLights];
         Vector4 flameColor[maxFlameLights];
         Vector4 canalWaves[workshop::CanalWaves::swellCount + workshop::CanalWaves::rippleCount];
-        Vector4 equatorX, equatorY, pole, moon, lunarNorth;
+        Vector4 equatorX, equatorY, pole, moon, lunarNorth, wakeBounds;
     };
-    static_assert(sizeof(LightingUniform) == 464 + 13*sizeof(Vector4));
+    static_assert(sizeof(LightingUniform) == 464 + 14*sizeof(Vector4));
     static_assert(EngineScene::maxFlameLights == maxFlameLights);
 
     struct GpuTexture {
@@ -1283,9 +1283,13 @@ struct VulkanEngineView::Impl {
         constexpr Color ink{24,43,48,231}, paper{250,231,184,255}, gold{248,178,86,255};
         char label[180];
         rectangle({18,18,590,40},ink);
-        std::snprintf(label,sizeof(label),"CANAL   /   %.1f KM/H    %.0f RPM    THR %.0f%%    FISH %d",
+        std::snprintf(label,sizeof(label),"BOAT   /   %.1f KM/H    %.0f RPM    THR %.0f%%    FISH %d",
                       3.6f*b.groundSpeed(),b.rpm,100*b.throttle,game.caught);
         text(label,{32,29},17,paper);
+        if (scene.waitingForWater()) {
+            rectangle({18,60,590,36},ink);
+            text("Waiting for shoreline data - position held",{32,69},17,gold);
+        }
         const auto box=dockButton();
         if (b.nearDock()) {
             button(box,"DOCK & RETURN   [ENTER]",true,20);
@@ -1976,14 +1980,13 @@ struct VulkanEngineView::Impl {
             const auto& m = water.waves.modes[i];
             const float kx = m.kx/test_stand::unitsPerMeter;
             u.canalWaves[i] = {kx, m.ky/test_stand::unitsPerMeter,
-                               m.phase - m.omega*water.time - kx*quay, m.amplitude};
+                               water.phaseAt(m) - kx*quay, m.amplitude};
         }
         u.hallMax = {light.hallMax.x, light.hallMax.y, light.hallMax.z + 20, 0.62f};
         const auto flames = uint32_t(std::min<std::size_t>(light.flames.size(), maxFlameLights));
         u.counts[0] = int32_t(flames);
         u.counts[1] = int32_t(scene.workshopVisible());
-        u.counts[2] = scene.mappedShore() ? int32_t(EngineScene::apronRadius_m) : 0;
-        u.counts[3] = int32_t(EngineScene::wakeExtent_m);
+        u.wakeBounds=scene.wakeBounds();
         for (uint32_t i = 0; i < flames; ++i) {
             const auto& f = light.flames[i];
             u.flamePosition[i] = {f.position.x, f.position.y, f.position.z, f.range};
@@ -3197,7 +3200,9 @@ void VulkanEngineView::teleportWorkshop(std::size_t index) {
     impl->radioMessage.clear();
 }
 void VulkanEngineView::setWeather(world::WeatherSample reading) { impl->scene.setWeather(std::move(reading)); }
-void VulkanEngineView::setMapWindow(const world::MapWindow& maps) { impl->scene.setMapWindow(maps); }
+void VulkanEngineView::setMapWindow(const world::MapWindow& maps,const world::MapWindow& detail) {
+    impl->scene.setMapWindow(maps,detail);
+}
 void VulkanEngineView::setChartSource(world::TileStreamService::Fetcher fetch) {
     impl->chart.fetch=std::move(fetch);
 }
@@ -3221,6 +3226,7 @@ void VulkanEngineView::setTerrainLod(int lod) { impl->scene.setTerrainLod(lod); 
 double VulkanEngineView::terrainCameraDistance_m() const {
     if (impl->freeCamera) return std::clamp(double(impl->freeEye.z / test_stand::unitsPerMeter), 1.0,
                                           world::StreamPolicy{}.localRadius_m);
+    if(impl->scene.boat.aboard && !impl->planetMode) return impl->boatZoom;
     return impl->planetMode ? 10'000'000.0
                             : std::max(1.0, double(impl->zoom / test_stand::unitsPerMeter));
 }

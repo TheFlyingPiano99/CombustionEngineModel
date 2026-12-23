@@ -68,13 +68,12 @@ void FishingBoat::updateWeather(double seconds) {
     if (aboard) return;
     // The lines hold position and heading. No water-grid steps at the
     // mooring. Hand the pose and its derivatives straight to the hull solver.
-    const float t=float(seconds);
-    heave=.012f*std::sin(2.1f*t);
-    heaveRate=.012f*2.1f*std::cos(2.1f*t);
-    roll=.018f*std::sin(1.67f*t+.8f);
-    rollRate=.018f*1.67f*std::cos(1.67f*t+.8f);
-    pitch=.008f*std::sin(1.93f*t-.4f);
-    pitchRate=.008f*1.93f*std::cos(1.93f*t-.4f);
+    heave=.012f*float(std::sin(2.1*seconds));
+    heaveRate=.012f*2.1f*float(std::cos(2.1*seconds));
+    roll=.018f*float(std::sin(1.67*seconds+.8));
+    rollRate=.018f*1.67f*float(std::cos(1.67*seconds+.8));
+    pitch=.008f*float(std::sin(1.93*seconds-.4));
+    pitchRate=.008f*1.93f*float(std::cos(1.93*seconds-.4));
 }
 
 void FishingBoat::board() {
@@ -293,12 +292,5 @@ void FishingBoat::stepHull(float dt, bool paddle) {
     sway=sway*cs-speed*sn;
     speed=forward;
     heading=std::remainder(heading+turn,2*pi);
-    const float edge=std::max(0.f,std::abs(y)-5.f);
-    const float minX=4.f+5.4f*std::sqrt(std::max(0.f,1-edge*edge/16));
-    if (x<minX || x>84 || std::abs(y)>155) {
-        x=std::clamp(x,minX,84.f); y=std::clamp(y,-155.f,155.f);
-        speed*=-.18f;
-        sway*=-.18f;
-    }
 }
 }

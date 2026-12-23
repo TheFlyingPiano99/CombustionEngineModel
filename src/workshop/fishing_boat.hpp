@@ -10,7 +10,7 @@
 namespace engine_document { template<class T> struct BasicDocument; }
 
 namespace workshop {
-// Horizontal metres from the near quay; +x across the canal. Local +x points
+// Horizontal metres from the slipway datum; +x east. Local +x points
 // to the bow. The entire motor swivels on one transom pivot.
 struct FishingBoat {
     static constexpr float dockX = 10, pivot = LaunchHull::pivot;

@@ -7,12 +7,12 @@ layout(push_constant) uniform Camera {
     mat4 viewProjection;
     vec4 eye;
 } camera;
+#define MAPPED_WATER
 #include "lighting.glsl"
 layout(location = 0) out vec4 pixel;
 layout(set=0,binding=3) uniform sampler2D treeCard;
 // 4 x 4 atlas. Each MapTile slot has 65536 cover words followed by
 // 128x128 transport bins, scale, packed line segments and bin references.
-layout(std430, set=0, binding=2) readonly buffer MapAtlas { uint cells[]; } atlas;
 
 vec2 endpoint(uint packedPoint) {
     return (vec2(packedPoint&65535u,packedPoint>>16)-32768.)/16.;
@@ -68,22 +68,6 @@ vec3 transportation(uint start, vec2 p, vec3 base, float footprint) {
     paint=mix(paint,rim,smoothstep(-.30-aa,-.30+aa,edge));
     return mix(paint,base,smoothstep(-aa,aa,edge));
 }
-
-uint mapCell(ivec2 c) {
-    c &= 2047;
-    uint slot=uint((c.y/512)*4+c.x/512)*262144u;
-    uint i=uint((c.y%512)*512+c.x%512);
-    return (atlas.cells[slot+i/4u] >> (8u*(i%4u))) & 255u;
-}
-
-float shore(vec2 uv) {
-    vec2 p=uv*512.-.5;
-    ivec2 c=ivec2(floor(p));
-    vec2 f=fract(p);
-    vec4 d=vec4(uvec4(mapCell(c),mapCell(c+ivec2(1,0)),mapCell(c+ivec2(0,1)),mapCell(c+1))>>2u);
-    return mix(mix(d.x,d.y,f.x),mix(d.z,d.w,f.x),f.y)-31.5;
-}
-
 vec4 facade(vec3 data) {
     vec2 bay=abs(fract(data.xy)-.5);
     vec2 aa=clamp(fwidth(data.xy),.005,.35);
@@ -121,25 +105,19 @@ void main() {
         if (cover==1u) base=vec3(.42,.60,.23);
         if (cover==2u) base=vec3(.13,.34,.17);
         vec2 local = worldPosition.xy/lighting.skyColor.w;
-        float extent = max(abs(local.x),abs(local.y));
-        float apron = float(lighting.counts.z);
-        float quay = lighting.hallMax.x/lighting.skyColor.w + 2.;
-        // Leave the physical wave patch visible on mapped water only.
-        // Reserve a small landing for the launch even on coarse shore pixels.
-        bool wake=apron>0. && local.x>=quay && extent<float(lighting.counts.w);
-        if (wake && (distanceToBank>=0. || extent<apron)) discard;
-        if (lighting.counts.y==0 || extent > (apron>0. ? apron : 300.)) {
-            if (!wake && distanceToBank>=aa) {
-                pixel=vec4(waterNormal(worldPosition).xy,rainRings(local),-1.);
-                return;
-            }
-            base=transportation(slot+65536u,fract(surfaceColor.xy)*512.,base,footprint);
-            if(!wake && distanceToBank > -aa) {
-                vec3 bank=paintedSurface(worldPosition,n,camera.eye.xyz,vec4(base,0.),true);
-                vec3 wet=waterLight(normalize(worldPosition-camera.eye.xyz),waterNormal(worldPosition),0.,vec4(0));
-                pixel=vec4(mix(bank,wet,smoothstep(-aa,aa,distanceToBank)),1.);
-                return;
-            }
+        bool wake=all(greaterThanEqual(local,lighting.wakeBounds.xy)) &&
+                  all(lessThan(local,lighting.wakeBounds.zw));
+        if (wake && distanceToBank>=0.) discard;
+        if (distanceToBank>=aa) {
+            pixel=vec4(waterNormal(worldPosition).xy,rainRings(local),-1.);
+            return;
+        }
+        base=transportation(slot+65536u,fract(surfaceColor.xy)*512.,base,footprint);
+        if(distanceToBank > -aa) {
+            vec3 bank=paintedSurface(worldPosition,n,camera.eye.xyz,vec4(base,0.),true);
+            vec3 wet=waterLight(normalize(worldPosition-camera.eye.xyz),waterNormal(worldPosition),0.,vec4(0));
+            pixel=vec4(mix(bank,wet,smoothstep(-aa,aa,distanceToBank)),1.);
+            return;
         }
         paint = vec4(base,0);
     }

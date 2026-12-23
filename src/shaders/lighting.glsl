@@ -13,14 +13,35 @@ layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
     vec4 ambient;           // w: liquid rain intensity
     vec4 hallMin;           // w: precipitation time in seconds
     vec4 hallMax;           // w: how much of the sky reaches under the roof
-    ivec4 counts;           // flames, dock resident, mapped apron radius (m), wake extent (m)
+    ivec4 counts;           // flames, workshop resident, reserved, reserved
     vec4 flamePosition[8];  // w: range
     vec4 flameColor[8];
     vec4 canalWaves[8];     // xy: wave vector, z: phase, w: amplitude in metres
     vec4 equatorX, equatorY, pole;
     vec4 moon;              // xyz: topocentric direction, w: angular radius
     vec4 lunarNorth;
+    vec4 wakeBounds;        // moving solver patch, min.xy and max.xy in metres
 } lighting;
+
+#ifdef MAPPED_WATER
+// Both opaque terrain and transparent wake sample the same shoreline.
+layout(std430, set=0, binding=2) readonly buffer MapAtlas { uint cells[]; } atlas;
+
+uint mapCell(ivec2 c) {
+    c &= 2047;
+    uint slot=uint((c.y/512)*4+c.x/512)*262144u;
+    uint i=uint((c.y%512)*512+c.x%512);
+    return (atlas.cells[slot+i/4u] >> (8u*(i%4u))) & 255u;
+}
+
+float shore(vec2 uv) {
+    vec2 p=uv*512.-.5;
+    ivec2 c=ivec2(floor(p));
+    vec2 f=fract(p);
+    vec4 d=vec4(uvec4(mapCell(c),mapCell(c+ivec2(1,0)),mapCell(c+ivec2(0,1)),mapCell(c+1))>>2u);
+    return mix(mix(d.x,d.y,f.x),mix(d.z,d.w,f.x),f.y)-31.5;
+}
+#endif
 layout(set = LIGHTING_SET, binding = 1) uniform sampler2DShadow lampShadow;
 
 bool outsideWindow(vec3 p, vec3 eye) {

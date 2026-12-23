@@ -17,7 +17,13 @@ public:
     float bottom() const { return oy*dx; }
     Breeze breeze = Breeze::at(0);
     CanalWaves waves;
-    float time = 0;
+    double time = 0;
+
+    // At Unix-epoch magnitudes float seconds skip entire minutes. Reduce
+    // the phase in double before adding local coordinates or uploading it.
+    float phaseAt(const CanalWaves::Mode& mode) const {
+        return float(std::remainder(mode.phase-mode.omega*time,6.283185307179586));
+    }
 
     explicit CanalWater(Breeze initial = Breeze::at(0)) : breeze(initial) {
         waves.drive(initial,1);
@@ -29,7 +35,7 @@ public:
     void weather(double seconds,bool moored) {
         breeze=Breeze::at(seconds);
         if (moored) {
-            time=float(seconds);
+            time=seconds;
             waves.drive(breeze,1);
         }
     }
@@ -46,7 +52,7 @@ public:
     Cell surface(float x,float y) const {
         auto w=sample(x,y);
         for (const auto& m : waves.modes) {
-            const float eta=m.amplitude*std::sin(m.kx*x+m.ky*y-m.omega*time+m.phase);
+            const float eta=m.amplitude*std::sin(m.kx*x+m.ky*y+phaseAt(m));
             w.height+=eta;
             w.u+=m.kx*m.velocityScale*eta;
             w.v+=m.ky*m.velocityScale*eta;
@@ -104,14 +110,11 @@ public:
             water.swap(next);
             for (int j=0;j<side;++j) for (int i=0;i<side;++i) {
                 auto& w=water[j*side+i];
-                const float x=left()+dx*i;
-                if (x<0 || x>88) { w={}; continue; }
-                // Slip walls on real quays; sponge out radiating waves at
-                // the artificial open edge so they don't return to the boat.
+                // Open edges travel with the hull, not the original berth.
                 const float edge=std::min({i,j,side-1-i,side-1-j});
                 const float damp=std::exp(-step*(.35f+4*std::max(0.f,5-edge)));
                 const float g=9.81f*step/dx;
-                w.u = x>=88 || i==side-1 ? 0 : damp*(w.u-g*(at(i+1,j).height-w.height));
+                w.u = i==side-1 ? 0 : damp*(w.u-g*(at(i+1,j).height-w.height));
                 w.v = j==side-1 ? 0 : damp*(w.v-g*(at(i,j+1).height-w.height));
             }
             for (int j=1;j<side-1;++j) for (int i=1;i<side-1;++i) {
@@ -135,8 +138,9 @@ private:
         for (const auto& m : waves.modes) {
             const float amp=m.amplitude*sinc(.5f*m.kx*dx)*sinc(.5f*m.ky*dx);
             const float cs=std::cos(m.kx*dx), sn=std::sin(m.kx*dx);
+            const float offset=phaseAt(m);
             for (int j=0;j<side;++j) {
-                const float phase=m.kx*left()+m.ky*(bottom()+j*dx)-m.omega*time+m.phase;
+                const float phase=m.kx*left()+m.ky*(bottom()+j*dx)+offset;
                 float a=amp*std::sin(phase), b=amp*std::cos(phase);
                 for (int i=0;i<side;++i) {
                     auto& w=incident[j*side+i];
@@ -148,13 +152,6 @@ private:
                     b=cs*b-sn*old;
                 }
             }
-        }
-        // Cancel normal flow at either solid quay (u lives on the +x face).
-        for (int j=0;j<side;++j) for (int i=0;i<side;++i) {
-            const float x=left()+i*dx;
-            auto& w=incident[j*side+i];
-            if (x<0 || x>88) w={};
-            else if (x>=88) w.u=0;
         }
     }
 

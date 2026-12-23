@@ -84,11 +84,15 @@ public:
     void setObserver(Vector3 position) { observer = position; }
     float loadRadius() const { return localRadius; } // scene units
     bool workshopVisible() const { return !planetOverview && renderWorkshop; }
-    bool mappedShore() const { return workshopVisible() && mappedDock; }
-    static constexpr float apronRadius_m=32.f, wakeExtent_m=166.f;
+    bool waitingForWater() const { return waitingForMap; }
+    Vector4 wakeBounds() const { return wakeRect; }
     void advanceLaunch(float seconds, workshop::FishingBoat::Controls controls);
     bool workshopDetailed() const { return !planetOverview && detailedWorkshop; }
-    void setMapWindow(const world::MapWindow& maps) {
+    void setMapWindow(const world::MapWindow& maps,const world::MapWindow& detail={}) {
+        if(buildingWindow!=detail) {
+            buildingWindow=detail;
+            buildingsDirty=true;
+        }
         if (mapWindow != maps) {
             mapWindow = maps;
             terrainMeshDirty = true;
@@ -288,14 +292,16 @@ private:
     void buildBoatExhaust();
     void buildWeatherEffects();
     void buildTerrain();
-    void buildMapObjects(float parentWidth);
+    void buildMapObjects(float parentWidth,bool buildingsOnly=false);
     void buildBridges();
     void buildPlanetGlobe();
     void resetCables(const EngineSceneState<float>& state, float propellerDiameter_m);
     void resetHangar(const EngineSceneState<float>& state, float propellerDiameter_m);
     void advanceHangar(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow);
     void buildFishingBoat(std::vector<EngineSceneVertex>& mesh) const;
-    void buildCanal(std::vector<EngineSceneVertex>& mesh) const;
+    void buildWake(std::vector<EngineSceneVertex>& mesh);
+    std::optional<bool> mappedWater(float east_m,float north_m) const;
+    float boatDatumX() const { return hall.fore_m+2; }
     void buildHangarStatic(const EngineSceneState<float>& state);
     void buildHangar(std::vector<EngineSceneVertex>& mesh, const EngineSceneState<float>& state) const;
     void resetFuelSupply(const EngineSceneState<float>& state);
@@ -433,8 +439,7 @@ private:
     std::unique_ptr<CFD_simulation> hallAir;
     std::uint64_t hallAirFollows = 0;    // the instance of the stand's airflow whose propeller loads drive it
     std::vector<EngineSceneVertex> hangarStatic;
-    std::size_t yardStart=0, yardEnd=0;
-    std::vector<Instance> warehouses;
+    std::size_t foundationStart=0, foundationEnd=0;
     Lighting lighting;
     std::size_t shadowCasterStart = 0;
     world::PlanetWorld planetWorld;
@@ -461,9 +466,12 @@ private:
     Vector3 observer{};
     float localRadius = float(world::StreamPolicy{}.localRadius_m)*test_stand::unitsPerMeter;
     bool renderWorkshop = true;
-    bool mappedDock = false;
+    bool waitingForMap = false;
+    Vector4 wakeRect{}; // XY bounds in metres, empty outside the active patch
     bool detailedWorkshop = true;
     world::MapWindow mapWindow{};
+    world::MapWindow buildingWindow{};
+    bool buildingsDirty=false;
     std::unordered_map<world::TileKey, world::TerrainTile, world::TileKeyHash> terrainTiles;
     std::vector<EngineSceneVertex> terrainMesh;
     std::uint64_t terrainGeneration = 0;
