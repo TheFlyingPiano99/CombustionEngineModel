@@ -49,12 +49,14 @@ struct CanalWaves {
         const float fetch = std::clamp(90*waterDepth,20.f,5000.f);
         peakPeriod = std::min(.751f*std::cbrt(fetch*friction/(gravity*gravity)),239.8f*friction/gravity);
         significantHeight = std::min(.0413f*friction*std::sqrt(fetch/gravity),211.5f*friction*friction/gravity);
-        constexpr float residual[]={.013f,.008f,.004f};
+        // Local wind sea, not a permanent background wave in a still canal.
+        const float exposure=std::min(speed,1.f);
+        constexpr float swell[]={.013f,.008f,.004f};
         for(int i=0;i<swellCount;++i) {
             auto& m=modes[i];
             const float along=std::max(0.f,(wind.x*m.kx+wind.y*m.ky)/m.k);
             const float windSea=std::min(.17f,.0016f*along*along);
-            m.amplitude=std::lerp(m.amplitude,residual[i]+windSea,response);
+            m.amplitude=std::lerp(m.amplitude,exposure*swell[i]+windSea,response);
         }
         // Shift energy between fixed travelling modes. Changing k or
         // multiplying time by a varying frequency would teleport the crests.

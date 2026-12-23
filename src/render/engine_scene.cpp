@@ -2395,21 +2395,17 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     // Weather and the environmental clock follow UTC wall time. The engine's
     // internal simulated clock remains separate so pausing or profiling the
     // combustion solver cannot make the sun jump.
-    boat.updateWeather(planetWorld.unixSeconds());
+    std::optional<workshop::Breeze> measured;
+    if(weather.valid) measured=workshop::Breeze{weather.windEast_m_s,weather.windNorth_m_s};
+    boat.updateWeather(planetWorld.unixSeconds(),measured);
     if(renderBoat) {
         const auto d=boatDepth();
         if(d.meters>0) boat.water.setDepth(d.meters);
     }
     // At the Budapest mooring due north runs into the bank in ~12 m.
     // Point northeast along the surveyed channel on departure.
-    if(!boat.aboard && getWorkshopLocationIndex()==0) boat.heading=60.f*DEG2RAD;
-    if (weather.valid) {
-        // The boat's local water model receives the interpolated ENU wind
-        // directly. Its exhaust advection then uses this same wind minus boat
-        // velocity, so smoke trails aft instead of following the steering rod.
-        boat.water.breeze = {weather.windEast_m_s, weather.windNorth_m_s};
-        boat.water.waves.drive(boat.water.breeze, 1);
-    }
+    if(!boat.aboard && boat.x==boat.dockX && boat.y==0 && getWorkshopLocationIndex()==0)
+        boat.heading=60.f*DEG2RAD;
     // Sample the current streamed surface before placing the hull and wake.
     buildTerrain();
     boatStart = vertices.size();
@@ -2438,6 +2434,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         }
         truckEnd=vertices.size();
     }
+    hangarStart=vertices.size();
     if (detailedWorkshop) buildHangar(vertices, state);
     else if (renderWorkshop)
         vertices.insert(vertices.end(),hangarStatic.begin()+foundationStart,hangarStatic.begin()+foundationEnd);

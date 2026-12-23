@@ -71,6 +71,7 @@ public:
     bool nearBay() const { return std::hypot(x-homeX,y-homeY)<9 && std::hypot(speed,sway)<.6f; }
     void install(const std::filesystem::path& file);
     void settle(float height);
+    void parkInPlace();
     void park();
     void advance(float dt,Controls keys,const Surface& surface,Atmosphere air={},
                  const WaterEnvironment* environment=nullptr,std::span<const Barrier> barriers={});

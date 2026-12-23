@@ -47,7 +47,7 @@ struct FishingBoat {
     ~FishingBoat();
     void install(const std::filesystem::path& file);
     void install(const engine_document::BasicDocument<float>& document);
-    void updateWeather(double seconds);
+    void updateWeather(double seconds,std::optional<Breeze> measured={});
     void board();
     void advance(float dt, Controls keys);
     // Motor-local +X runs down the shaft, aft. The elastic block pose
@@ -60,6 +60,7 @@ struct FishingBoat {
     float dockDistance() const { return std::hypot(x-dockX,y); }
     static constexpr float dockRadius = 6;
     bool nearDock() const { return dockDistance() <= dockRadius; }
+    void moor();
     void dock();
 private:
     Vector2 travelRemainder{};

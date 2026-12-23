@@ -52,6 +52,20 @@ void testFishing() {
 
 void testWater() {
     {
+        workshop::CanalWater calm;
+        calm.follow(0,0);
+        calm.weather(1800000000.,true,workshop::Breeze{0,0});
+        calm.advance(.5f);
+        calm.follow(.25f,-.5f);
+        calm.advance(.5f);
+        for(const auto& mode:calm.waves.modes)
+            require(mode.amplitude==0,"Still water must not generate swell or optical ripples");
+        for(int j=0;j<calm.side;++j) for(int i=0;i<calm.side;++i) {
+            const auto v=calm.surfaceCell(i,j);
+            require(v.height==0 && v.u==0 && v.v==0,"Calm grid must stay flat through patch shifts");
+        }
+    }
+    {
         workshop::CanalWater waves({7,0});
         waves.time=1800000000.;
         waves.setDepth(.35f);

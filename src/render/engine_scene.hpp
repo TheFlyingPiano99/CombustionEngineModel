@@ -107,6 +107,7 @@ public:
     bool workshopVisible() const { return !planetOverview && renderWorkshop; }
     bool waitingForWater() const { return waitingForMap; }
     Vector4 wakeBounds() const { return wakeRect; }
+    const auto& wakeHeights() const { return wakeGrid; }
     void advanceLaunch(float seconds, workshop::FishingBoat::Controls controls);
     void observeLaunch(float seconds, Vector3& freeEye);
     bool workshopDetailed() const { return !planetOverview && detailedWorkshop; }
@@ -159,6 +160,10 @@ public:
     std::optional<float> pickTruck(Vector3 eye,Vector3 direction) const;
     // Distance in scene units to a visible launch triangle in the last frame.
     std::optional<float> pickBoat(Vector3 eye, Vector3 direction) const;
+    enum class FlightTarget { hangar, truck, boat };
+    struct FlightHit { FlightTarget target; float distance; };
+    std::optional<FlightHit> pickFlightTarget(Vector3 eye,Vector3 direction) const;
+    void takeControl(FlightTarget target);
     // Loads the engineer's VRM avatar - the given file, or the bundled one when empty; without an avatar a
     // procedural engineer stands on the test stand. The avatar's own clothes are blown by the wind; the extra
     // simulated cloth skirt is only sewn to her hips when clothSkirt asks for it.
@@ -344,7 +349,7 @@ private:
     void buildFishingBoat(std::vector<EngineSceneVertex>& mesh);
     void buildTruck(std::vector<EngineSceneVertex>& mesh);
     void advanceTruckExhaust(float dt);
-    std::optional<float> pickVehicle(Vector3 eye,Vector3 direction,size_t first,size_t end) const;
+    std::optional<float> pickMesh(Vector3 eye,Vector3 direction,size_t first,size_t end) const;
     void buildWake(std::vector<EngineSceneVertex>& mesh,const workshop::CanalWater& patch,float datumX);
     std::optional<bool> mappedWater(float east_m,float north_m) const;
     std::optional<float> mappedCoverage(float east_m,float north_m) const;
@@ -420,6 +425,7 @@ private:
     std::vector<Matrix> partTransforms;
     std::size_t boatStart = 0, boatEnd = 0;
     std::size_t truckStart = 0, truckEnd = 0;
+    std::size_t hangarStart = 0;
     std::vector<EngineSceneVertex> parkedTruck;
     float parkedHeight = 0;
     std::size_t hubVertexCount = 0, propellerVertexStart = 0, meshVertexCount = 0, dustVertexStart = 0;
@@ -528,6 +534,7 @@ private:
     bool renderWorkshop = true;
     bool waitingForMap = false;
     Vector4 wakeRect{}; // XY bounds in metres, empty outside the active patch
+    std::array<float,workshop::CanalWater::side*workshop::CanalWater::side> wakeGrid{};
     bool detailedWorkshop = true;
     world::MapWindow mapWindow{};
     world::MapWindow buildingWindow{};

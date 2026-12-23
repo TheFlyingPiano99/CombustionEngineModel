@@ -700,7 +700,38 @@ int main(int argc, char** argv) try {
                         "A click on the parked truck should hit its cab");
                 require(pick({0,.6f,1.8f}), "Clicking the striped canopy should board the launch");
                 require(!pick({0,-1.45f,1.6f}), "Empty space above the stern must not board the launch");
-                scene->truck.driving=true;
+                using Target=EngineScene::FlightTarget;
+                const auto clickAbove=[&](Vector3 point,Target expected) {
+                    const auto above=Vector3Add(point,{0,0,30*u});
+                    const auto hit=scene->pickFlightTarget(above,{0,0,-1});
+                    require(hit && hit->target==expected && hit->distance>0,
+                            "Free camera should select the closest rendered target");
+                    scene->takeControl(hit->target);
+                };
+                require(!scene->pickFlightTarget({0,0,30*u},{0,0,1}),"Empty sky does not switch cameras");
+                clickAbove(cab,Target::truck);
+                scene->truck.x-=25;
+                scene->truck.speed=3;
+                scene->build(state);
+                clickAbove(scene->truckPosition(),Target::truck);
+                require(scene->truck.driving && scene->truck.speed==3,"Rejoining the driver does not park");
+                clickAbove(scene->boatPosition(),Target::boat);
+                require(scene->boat.aboard && !scene->truck.driving && scene->truck.parking &&
+                        scene->truck.x==Car::homeX-25,"Boarding leaves the truck in place");
+                scene->boat.y=40;
+                scene->boat.heading=.7f;
+                scene->boat.throttle=.4f;
+                scene->build(state);
+                clickAbove(scene->boatPosition(),Target::boat);
+                require(scene->boat.throttle==.4f,"Rejoining the helm preserves throttle");
+                clickAbove({0,0,0},Target::hangar);
+                scene->build(state);
+                require(!scene->truck.driving && !scene->boat.aboard && scene->boat.y==40 &&
+                        scene->boat.heading==.7f,"Returning to the workshop moors the boat where it was left");
+                scene->boat.y=0;
+                scene->boat.dock();
+                scene->truck.park();
+                scene->takeControl(Target::truck);
                 scene->advanceTruck(.016f,{});
                 scene->build(state);
                 require(!scene->pickTruck(eye,Vector3Normalize(Vector3Subtract(cab,eye))) &&
@@ -981,9 +1012,20 @@ int main(int argc, char** argv) try {
                     using Water=workshop::CanalWater;
                     constexpr int mid=Water::side/2;
                     patch.follow(0,0);
-                    // Leave room for both the displacement kernel and
-                    // the slope stencil beyond the second cell.
-                    for(int j=-4;j<=4;++j) for(int i=-4;i<=4;++i)
+                    // Opposite displacements in alternating columns have
+                    // energy in the solver but no resolvable visual wave.
+                    for(int j=-5;j<=5;++j) for(int i=-5;i<=5;++i)
+                        patch.displace(i*Water::dx,j*Water::dx,(i%2 ? -.02f : .02f)*Water::dx*Water::dx);
+                    require(patch.disturbanceCell(mid,mid).height>.009f,"Missing grid-scale disturbance");
+                    scene->build(state);
+                    for(int j=-3;j<=3;++j) for(int i=-3;i<=3;++i)
+                        require(std::abs(scene->wakeHeights()[(mid+j)*Water::side+mid+i])<1e-7f,
+                                "Alternating CFD columns must not reach geometry or reflection normals");
+                    patch=saved;
+                    patch.follow(0,0);
+                    // Leave room for deposition, the alternating-cell
+                    // filter and the spline stencil beyond the second cell.
+                    for(int j=-5;j<=5;++j) for(int i=-5;i<=5;++i)
                         patch.displace(i*Water::dx,j*Water::dx,
                                        (.08f*i-.04f*j)*Water::dx*Water::dx*Water::dx);
                     const auto& ramp=scene->build(state);

@@ -244,7 +244,12 @@ struct VulkanEngineView::Impl {
                                               airportBytes*std::tuple_size_v<decltype(airports.tiles)>;
     static_assert(Mud::resolution==512 && Mud::samples==4 && Mud::sampleSpacing==.0625f);
     static constexpr std::size_t trackBytes=Mud::resolution*Mud::resolution;
-    static constexpr std::size_t atlasBytes=trackOffset+trackBytes;
+    // Keep the small wake coefficient grid last: the water shader indexes
+    // it relative to the end of the storage buffer.
+    static_assert(workshop::CanalWater::side==57 && workshop::CanalWater::dx==.25f);
+    static constexpr std::size_t wakeOffset=trackOffset+trackBytes;
+    static constexpr std::size_t wakeBytes=57*57*sizeof(float);
+    static constexpr std::size_t atlasBytes=wakeOffset+wakeBytes;
     Vector2 cloudDrift{};
     vk::DeviceSize terrainCapacity = 0;
     std::uint64_t uploadedTerrain = 0;
@@ -790,19 +795,43 @@ struct VulkanEngineView::Impl {
         dialogue.trigger(Event::inspection, workshop::componentComment(layout, part));
     }
 
-    void transferTruck(bool enter,GUI& gui) {
-        if(enter) {
-            truckOrbit=.32f;
-            scene.truck.driving=true;
-        } else scene.truck.park();
+    void beginTransfer(GUI& gui,workshop::CameraMotion::Focus focus) {
         updateTitle();
-        using Focus=workshop::CameraMotion::Focus;
-        cameraMotion.redirect(2.2f,2.f*test_stand::unitsPerMeter,enter ? Focus::arrival : Focus::departure);
+        cameraMotion.redirect(2.2f,2.f*test_stand::unitsPerMeter,focus);
         cameraReady=false;
         dialogue.dismiss();
         gui.cancelInteraction();
         chromeCapture=panelCapture=dragging=clickCandidate=false;
         floorDrag.reset();
+    }
+
+    void transferTruck(bool enter,GUI& gui) {
+        if(enter) {
+            truckOrbit=.32f;
+            scene.takeControl(EngineScene::FlightTarget::truck);
+        } else scene.truck.park();
+        using Focus=workshop::CameraMotion::Focus;
+        beginTransfer(gui,enter ? Focus::arrival : Focus::departure);
+    }
+
+    bool selectFromFlight(GUI& gui) {
+        const auto ray=pointerRay(windowMouse);
+        const auto hit=scene.pickFlightTarget(ray.position,ray.direction);
+        if(!hit) return false;
+
+        using Target=EngineScene::FlightTarget;
+        if(hit->target==Target::truck && !scene.truck.driving) truckOrbit=.32f;
+        if(hit->target==Target::boat && !scene.boat.aboard) boatOrbit=0;
+        scene.takeControl(hit->target);
+        freeCamera=false;
+        anchor=Anchor::engine;
+        zoom=standZoom;
+        // Free flight bypasses the orbit controller. Seed both the camera
+        // and the listener from the last displayed view, not the old orbit.
+        cameraMotion={};
+        cameraMotion.advance({rayEye,Vector3Add(rayEye,Vector3Scale(rayForward,hit->distance))},0);
+        beginTransfer(gui,workshop::CameraMotion::Focus::blend);
+        return true;
     }
 
     void driveTruck(GUI& gui,float seconds,bool orbit,bool click,Vector2 mouse) {
@@ -877,7 +906,7 @@ struct VulkanEngineView::Impl {
     void transferToBoat(bool board, GUI& gui) {
         if (board) {
             boatOrbit = 0; // aft of the transom, looking along the bow
-            scene.boat.board();
+            scene.takeControl(EngineScene::FlightTarget::boat);
         } else {
             scene.boat.dock();
             scene.fishing.stow();
@@ -885,12 +914,7 @@ struct VulkanEngineView::Impl {
         // The slipway is about 30 m from the stand. Use the station
         // controller for both legs, with time to glide through the doorway.
         using Focus = workshop::CameraMotion::Focus;
-        cameraMotion.redirect(2.2f, 2.f * test_stand::unitsPerMeter, board ? Focus::arrival : Focus::departure);
-        cameraReady = false;
-        dialogue.dismiss();
-        gui.cancelInteraction();
-        dragging = clickCandidate = panelCapture = false;
-        floorDrag.reset();
+        beginTransfer(gui,board ? Focus::arrival : Focus::departure);
     }
 
     void selectScene(GUI& gui) {
@@ -1203,14 +1227,9 @@ struct VulkanEngineView::Impl {
         const bool overScene = !station() && !chromeCapture && (!overChrome || dragging || floorDrag);
         if (freeCamera) {
             if (!overChrome && !chromeCapture) {
-                if(leftClick && !scene.remoteFlight() && !scene.boat.aboard && !scene.truck.driving) {
-                    auto ray=pointerRay(windowMouse);
-                    if(scene.pickTruck(ray.position,ray.direction)) {
-                        toggleFreeCamera();
-                        anchor=Anchor::engine;
-                        transferTruck(true,gui);
-                        return {};
-                    }
+                if(leftClick && cameraReady && selectFromFlight(gui)) {
+                    applyCursor();
+                    return {};
                 }
                 if (rightHeld && !uiInput.clicked[GLFW_MOUSE_BUTTON_RIGHT]) {
                     freeYaw -= (windowMouse.x - lastWindowMouse.x) * 0.006f;
@@ -1751,11 +1770,15 @@ struct VulkanEngineView::Impl {
 
     void updateTitle() {
         if (freeCamera) {
-            glfwSetWindowTitle(window.get(), "Combustion Engine Model - Free camera: WASD/QE move, Shift boost, RMB look, M map, C return");
+            glfwSetWindowTitle(window.get(), "Free camera: Click truck, boat or hangar to switch, WASD/QE move, Shift boost, RMB look, M map, C return");
             return;
         }
         if(scene.truck.driving) {
             glfwSetWindowTitle(window.get(),"Danube T4 - P start, Q/E shift, Space parking brake, WASD drive, C free camera");
+            return;
+        }
+        if(scene.boat.aboard) {
+            glfwSetWindowTitle(window.get(),"Fishing boat - WASD throttle and steer, M map, C free camera");
             return;
         }
         std::string title = "Combustion Engine Model - F: camera stations, O: flow obstacle "
@@ -2205,6 +2228,10 @@ struct VulkanEngineView::Impl {
         u.counts[0] = int32_t(flames);
         u.counts[1] = int32_t(scene.workshopVisible());
         u.wakeBounds=scene.wakeBounds();
+        if(u.wakeBounds.z>u.wakeBounds.x && !planetMode) {
+            std::memcpy(device->mapMemory(*mapMemory,wakeOffset,wakeBytes),scene.wakeHeights().data(),wakeBytes);
+            device->unmapMemory(*mapMemory);
+        }
         u.rooms={light.rooms.hour,light.rooms.darkness,light.rooms.evening,light.rooms.day};
         for (uint32_t i = 0; i < flames; ++i) {
             const auto& f = light.flames[i];

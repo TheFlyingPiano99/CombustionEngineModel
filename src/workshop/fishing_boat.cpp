@@ -63,17 +63,18 @@ Vector3 FishingBoat::motorPosition() const {
     return Vector3Add({LaunchHull::transom,0,pivot},Vector3Transform({dx,dy,dz},swivel()));
 }
 
-void FishingBoat::updateWeather(double seconds) {
-    water.weather(seconds,!aboard);
+void FishingBoat::updateWeather(double seconds,std::optional<Breeze> measured) {
+    water.weather(seconds,!aboard,measured);
     if (aboard) return;
     // The lines hold position and heading. No water-grid steps at the
     // mooring. Hand the pose and its derivatives straight to the hull solver.
-    heave=.012f*float(std::sin(2.1*seconds));
-    heaveRate=.012f*2.1f*float(std::cos(2.1*seconds));
-    roll=.018f*float(std::sin(1.67*seconds+.8));
-    rollRate=.018f*1.67f*float(std::cos(1.67*seconds+.8));
-    pitch=.008f*float(std::sin(1.93*seconds-.4));
-    pitchRate=.008f*1.93f*float(std::cos(1.93*seconds-.4));
+    const float exposure=std::min(1.f,std::sqrt(water.breeze.speedSquared()));
+    heave=exposure*.012f*float(std::sin(2.1*seconds));
+    heaveRate=exposure*.012f*2.1f*float(std::cos(2.1*seconds));
+    roll=exposure*.018f*float(std::sin(1.67*seconds+.8));
+    rollRate=exposure*.018f*1.67f*float(std::cos(1.67*seconds+.8));
+    pitch=exposure*.008f*float(std::sin(1.93*seconds-.4));
+    pitchRate=exposure*.008f*1.93f*float(std::cos(1.93*seconds-.4));
 }
 
 void FishingBoat::board() {
@@ -83,10 +84,14 @@ void FishingBoat::board() {
 
 void FishingBoat::dock() {
     if (!nearDock()) return;
+    x = dockX; y = 0; heading = pi/2; tilt = .14f;
+    moor();
+}
+
+void FishingBoat::moor() {
     aboard = ignition = false;
     speed = sway = yaw = steer = throttle = pull = 0;
     heave = pitch = roll = heaveRate = pitchRate = rollRate = 0;
-    x = dockX; y = 0; heading = pi/2; tilt = .14f;
     travelRemainder={};
     if (motor) {
         auto& e=motor->engine;

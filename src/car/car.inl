@@ -73,16 +73,20 @@ void Car::switchLamps(bool brakePedal) {
 }
 
 void Car::park() {
+    drowned=false;
+    x=homeX;
+    y=homeY;
+    heading=3.14159265f;
+    parkInPlace();
+}
+
+void Car::parkInPlace() {
     driving=ignition=lights=braking=false;
     water.reset();
-    drowned=false;
     displaced_m3=intakeDepth=wetTime=0;
     hydro={};
     parking=true;
     blocked=false;
-    x=homeX;
-    y=homeY;
-    heading=3.14159265f;
     drive.locked=false;
     throttle=speed=sway=yaw=rpm=exhaust=0;
     tailpipeFlow={};

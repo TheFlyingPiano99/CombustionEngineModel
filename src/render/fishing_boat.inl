@@ -7,15 +7,44 @@ Vector3 EngineScene::boatPosition() const {
 }
 
 std::optional<float> EngineScene::pickBoat(Vector3 eye, Vector3 direction) const {
-    return pickVehicle(eye,direction,boatStart,boatEnd);
+    if(boat.aboard || truck.driving) return {};
+    return pickMesh(eye,direction,boatStart,boatEnd);
 }
 
 std::optional<float> EngineScene::pickTruck(Vector3 eye, Vector3 direction) const {
-    return pickVehicle(eye,direction,truckStart,truckEnd);
+    if(boat.aboard || truck.driving) return {};
+    return pickMesh(eye,direction,truckStart,truckEnd);
 }
 
-std::optional<float> EngineScene::pickVehicle(Vector3 eye,Vector3 direction,size_t first,size_t end) const {
-    if (first == end || boat.aboard || truck.driving) return {};
+std::optional<EngineScene::FlightHit> EngineScene::pickFlightTarget(Vector3 eye,Vector3 direction) const {
+    if(planetOverview || remoteFlight()) return {};
+    std::optional<FlightHit> closest;
+    const auto test=[&](FlightTarget target,size_t first,size_t end) {
+        const auto hit=pickMesh(eye,direction,first,end);
+        if(hit && (!closest || *hit<closest->distance)) closest=FlightHit{target,*hit};
+    };
+    test(FlightTarget::truck,truckStart,truckEnd);
+    test(FlightTarget::boat,boatStart,boatEnd);
+    // The stand and lamp precede the vehicles; the hall and propeller
+    // follow them. Use the actual meshes so open doors remain clickable through.
+    test(FlightTarget::hangar,0,boatStart);
+    test(FlightTarget::hangar,hangarStart,meshVertexCount);
+    return closest;
+}
+
+void EngineScene::takeControl(FlightTarget target) {
+    // A click is not a request to recover either vehicle to its home berth.
+    if(truck.driving && target!=FlightTarget::truck) truck.parkInPlace();
+    if(boat.aboard && target!=FlightTarget::boat) {
+        boat.moor();
+        fishing.stow();
+    }
+    if(target==FlightTarget::boat && !boat.aboard) boat.board();
+    if(target==FlightTarget::truck) truck.driving=true;
+}
+
+std::optional<float> EngineScene::pickMesh(Vector3 eye,Vector3 direction,size_t first,size_t end) const {
+    if(first==end) return {};
     // Ray/triangle intersection on click only. Empty space under the awning
     // and around the mast must not behave like an invisible boarding panel.
     const auto distance = [&](std::size_t i) {
@@ -208,24 +237,43 @@ void EngineScene::buildWake(Mesh& mesh,const workshop::CanalWater& patch,float d
     const float x0=datumX+patch.left(),y0=patch.bottom();
     const auto first=mesh.size();
     wakeRect={x0,y0,x0+size,y0+size};
-    // At shared grid vertices, differentiate only the simulated disturbance.
-    // Average across the perpendicular axis to reject cell-to-cell noise.
-    // The outermost ring fades to zero before it needs any neighbours.
-    const auto wakeMaterial=[&](int i,int j,float fade) -> Vector4 {
-        if(fade<=0) return {0,0,0,-5};
-        const auto h=[&](int x,int y){return patch.disturbanceCell(x,y).height;};
-        const float nw=h(i-1,j+1), ne=h(i+1,j+1), sw=h(i-1,j-1), se=h(i+1,j-1);
-        const float scale=fade/(8*Water::dx);
-        const float nx=scale*(nw+sw-ne-se+2*(h(i-1,j)-h(i+1,j)));
-        const float ny=scale*(sw+se-nw-ne+2*(h(i,j-1)-h(i,j+1)));
-        const auto w=patch.disturbanceCell(i,j);
-        const float flow=fade*std::sqrt(w.u*w.u+w.v*w.v);
-        const auto smooth=[](float t) {
-            t=std::clamp(t,0.f,1.f);
-            return t*t*(3-2*t);
-        };
-        const float foam=smooth((flow-.27f)/.38f)*smooth((fade*w.height+.035f*flow-.018f)/.038f);
-        return {nx,ny,foam,-5};
+    constexpr int n=Water::side;
+    constexpr float radius=.5f*size;
+    const auto smooth=[](float t) {
+        t=std::clamp(t,0.f,1.f);
+        return t*t*(3-2*t);
+    };
+    // Render only: the separable [1 2 1]/4 filter cancels alternating
+    // columns/rows without diffusing momentum in the hull solver.
+    wakeGrid.fill(0);
+    std::array<float,n*n> foam{};
+    for(int j=1;j<n-1;++j) for(int i=1;i<n-1;++i) {
+        const float r=std::hypot(i*Water::dx-radius,j*Water::dx-radius);
+        // Keep the entire cubic support inside the circular patch.
+        const float fade=smooth((radius-3*Water::dx-r)/1.5f);
+        if(fade==0) continue;
+        Water::Cell w{};
+        for(int y=-1;y<=1;++y) for(int x=-1;x<=1;++x) {
+            const auto v=patch.disturbanceCell(i+x,j+y);
+            const float weight=(x ? .25f : .5f)*(y ? .25f : .5f);
+            w.u+=weight*v.u;
+            w.v+=weight*v.v;
+            w.height+=weight*v.height;
+        }
+        const float flow=fade*std::hypot(w.u,w.v);
+        wakeGrid[j*n+i]=fade*w.height;
+        foam[j*n+i]=smooth((flow-.27f)/.38f)*smooth((fade*w.height+.035f*flow-.018f)/.038f);
+    }
+
+    // Value and negative gradient of the same cubic B-spline used by
+    // xray_glass.frag, at integer knots. Reuse these slopes at distance.
+    const auto knot=[&](int i,int j) -> Vector3 {
+        if(i==0 || j==0 || i==n-1 || j==n-1) return {};
+        const auto* p=&wakeGrid[j*n+i];
+        const auto row=[&](int k){return (p[k-1]+4*p[k]+p[k+1])/6;};
+        const auto col=[&](int k){return (p[k-n]+4*p[k]+p[k+n])/6;};
+        const float a=row(-n),b=row(n);
+        return {(col(-1)-col(1))/(2*Water::dx),(a-b)/(2*Water::dx),(a+4*row(0)+b)/6};
     };
     std::array<EngineSceneVertex,Water::side> row{};
     for(int j=0;j<Water::side;++j) {
@@ -249,12 +297,12 @@ void EngineScene::buildWake(Mesh& mesh,const workshop::CanalWater& patch,float d
             auto a=cell[0].material,b=cell[1].material,c=cell[2].material,d=cell[5].material;
             const Vector3 uv{interpolate(a.x,b.x,c.x,d.x),interpolate(a.y,b.y,c.y,d.y),
                              -8-interpolate(a.w,b.w,c.w,d.w)};
-            const auto w=patch.surfaceCell(i,j);
-            const float radius=.5f*size;
-            const float fade=std::clamp((radius-std::hypot(i*Water::dx-radius,j*Water::dx-radius))/1.5f,0.f,1.f);
+            const auto wake=knot(i,j);
+            const float swell=patch.surfaceCell(i,j).height-patch.disturbanceCell(i,j).height;
+            const float fade=smooth((radius-std::hypot(i*Water::dx-radius,j*Water::dx-radius))/1.5f);
             p.z=interpolate(cell[0].position.z,cell[1].position.z,cell[2].position.z,cell[5].position.z)
-                +unitsPerMeter*fade*w.height;
-            const EngineSceneVertex point{p,uv,wakeMaterial(i,j,fade)};
+                +unitsPerMeter*(wake.z+fade*swell);
+            const EngineSceneVertex point{p,uv,{wake.x,wake.y,foam[j*n+i],-5}};
             if (i && j)
                 mesh.insert(mesh.end(),{previous,row[i],point,previous,point,row[i-1]});
             previous=row[i];

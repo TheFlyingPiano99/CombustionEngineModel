@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <vector>
 #include "workshop/canal_waves.hpp"
 
@@ -32,11 +33,16 @@ public:
 
     // When moored only the analytic field is visible. The first follow()
     // on departure places the grid around the launch at the current phase.
-    void weather(double seconds,bool moored) {
-        breeze=Breeze::at(seconds);
-        if (moored) {
-            time=seconds;
+    void weather(double seconds,bool moored,std::optional<Breeze> measured={}) {
+        const auto wind=measured.value_or(Breeze::at(seconds));
+        const bool changed=wind.x!=breeze.x || wind.y!=breeze.y;
+        breeze=wind;
+        if(moored) time=seconds;
+        if(moored || (measured && changed)) {
             waves.drive(breeze,1);
+            // A stationary patch does not necessarily shift on boarding.
+            // Its cached incident field must match the new spectrum too.
+            updateIncident();
         }
     }
 
