@@ -189,17 +189,20 @@ inline float terrariumElevation(unsigned red, unsigned green, unsigned blue) {
 }
 
 struct StreamPolicy {
-    // Keep the full visible range when the camera is between tile centers.
-    // This margin uses the same outer parents, not another ring of downloads.
-    static constexpr float visibleRadiusTiles = 4.98f;
-    static constexpr float halfSpanTiles = visibleRadiusTiles+.5f;
-    // Keep detailed terrain inside a small working bubble. The local planner
-    // returns at most a 3x3 neighbourhood; leaving it drops to one coarse tile.
-    double localRadius_m = 7000;
+    // Keep the full-strength view, then fade over another 20%. The grid
+    // follows the centre tile, so allow half a tile for motion on each axis.
+    static constexpr float visibleRadiusTiles = 9.96f;
+    static constexpr float fadeScale = 1.2f;
+    static constexpr float outerRadiusTiles = visibleRadiusTiles*fadeScale;
+    static constexpr float halfSpanTiles = outerRadiusTiles+.5f;
+    static constexpr int outer = int(halfSpanTiles+.5f);
+    // Worst alignment of 2*outer+1 fine tiles in four-tile parents.
+    static constexpr int parentSpan = (2*outer+7)/4;
+    double localRadius_m = 14000;
     double regionalRadius_m = 25000;
     int localZoom = 15;
     int regionalZoom = 10;
-    std::size_t maxVisibleTiles = 25;
+    std::size_t maxVisibleTiles = 9 + parentSpan*parentSpan;
 };
 
 inline int terrainZoomForDistance(double cameraDistance_m, const StreamPolicy& policy = {}) {
@@ -245,18 +248,30 @@ public:
         if (distance > policy.localRadius_m || policy.localZoom < 2 || tiles.empty()) return tiles;
         const auto middle = tiles.front();
         const int side = tileSide(middle.zoom);
-        const auto parent = [=](int dx, int dy) {
-            return TileKey{middle.zoom - 2, ((middle.x + dx + side) % side) / 4,
-                           std::clamp(middle.y + dy, 0, side - 1) / 4};
-        };
-        if (tiles.size() < policy.maxVisibleTiles) tiles.insert(tiles.begin()+1, parent(0,0));
-        constexpr int outer=int(StreamPolicy::halfSpanTiles+.5f);
-        for (int dy = -outer; dy <= outer; ++dy) {
-            for (int dx = -outer; dx <= outer; ++dx) {
-                const auto key = parent(dx,dy);
-                if (tiles.size() < policy.maxVisibleTiles && std::ranges::find(tiles,key) == tiles.end())
-                    tiles.push_back(key);
+        if (tiles.size() >= policy.maxVisibleTiles) return tiles;
+        const auto parent = TileKey{middle.zoom-2,middle.x/4,middle.y/4};
+        tiles.insert(tiles.begin()+1,parent);
+        // Rank parents by their nearest edge to the entire observer tile.
+        // Work in unwrapped coordinates until the last step at the date line.
+        constexpr int outer=StreamPolicy::outer;
+        constexpr int span=StreamPolicy::parentSpan;
+        std::array<std::pair<int,TileKey>,span*span> nearby;
+        int count=0;
+        const int parentSide=side/4;
+        const int west=parent.x-(outer+3-middle.x%4)/4;
+        for(int y=std::max(0,middle.y-outer)/4; y<=std::min(side-1,middle.y+outer)/4; ++y) {
+            for(int x=west; x<=(middle.x+outer)/4; ++x) {
+                int dx=std::max({0,4*x-middle.x-1,middle.x-4*x-4});
+                int dy=std::max({0,4*y-middle.y-1,middle.y-4*y-4});
+                if(dx*dx+dy*dy>outer*outer) continue;
+                TileKey key{parent.zoom,(x%parentSide+parentSide)%parentSide,y};
+                if(key!=parent) nearby[count++]={dx*dx+dy*dy,key};
             }
+        }
+        std::sort(nearby.begin(),nearby.begin()+count);
+        for(int i=0;i<count && tiles.size()<policy.maxVisibleTiles;++i) {
+            const auto key=nearby[i].second;
+            if(side>=4*span || std::ranges::find(tiles,key)==tiles.end()) tiles.push_back(key);
         }
         return tiles;
     }

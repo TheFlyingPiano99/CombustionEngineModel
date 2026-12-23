@@ -1,5 +1,6 @@
 #pragma once
 #include "world/planet_world.hpp"
+#include "world/airport.hpp"
 #include <bit>
 #include <charconv>
 #include <memory>
@@ -32,6 +33,9 @@ struct MapTile {
     std::vector<std::uint32_t> transport;
     unsigned roads = 0, rails = 0;
     struct Point { float x,y; };
+    struct Airport { Point position; std::string name,icao,iata; };
+    std::vector<Airport> airports;
+    unsigned runwaySegments=0,taxiSegments=0,matchedRunways=0;
     struct Crossing {
         std::vector<Point> line; // wet section only, in tile pixels
         unsigned width;
@@ -41,11 +45,13 @@ struct MapTile {
     bool nearRoute(int x, int y) const {
         return !transport.empty() && transport[(y*bins/side)*bins+x*bins/side]!=0;
     }
-    // A window spans at most four consecutive parent tiles on either axis.
-    static int slot(TileKey k) { return (k.y & 3)*4 + (k.x & 3); }
+    // Power-of-two torus, shared with the shader's mapSlot addressing.
+    static constexpr int atlasSide = 8;
+    static_assert(StreamPolicy::parentSpan <= atlasSide);
+    static int slot(TileKey k) { return (k.y & (atlasSide-1))*atlasSide + (k.x & (atlasSide-1)); }
 };
 using MapData = std::shared_ptr<const MapTile>;
-using MapWindow = std::array<MapData,16>;
+using MapWindow = std::array<MapData,MapTile::atlasSide*MapTile::atlasSide>;
 
 // Read only the OpenMapTiles layers used by the simulation. All views are
 // bounded by their enclosing protobuf message and expire on the worker.
@@ -120,14 +126,15 @@ inline void shoreline(MapTile& tile,Point a,Point b,int& budget) {
 
 // Even-odd scan conversion handles islands, lakes with holes and multipart
 // features. Work in tile pixels, clipping the provider's buffered margins.
-inline void fill(MapTile& tile, const std::vector<Path>& paths, MapTile::Cover cover, int& budget) {
+inline void fill(std::vector<unsigned char>& output, const std::vector<Path>& paths,
+                 unsigned char value, int& budget,MapTile* waterTile=nullptr) {
     std::array<std::vector<float>,side> rows;
     int first=side, last=0;
     for (const auto& path : paths) {
         if (path.size()<3) continue;
         auto a=path.back();
         for (auto b : path) {
-            if(cover==MapTile::water) shoreline(tile,a,b,budget);
+            if(waterTile) shoreline(*waterTile,a,b,budget);
             const int lo=std::max(0,int(std::ceil(std::min(a.y,b.y)-.5f)));
             const int hi=std::min(side,int(std::ceil(std::max(a.y,b.y)-.5f)));
             for (int y=lo; y<hi; ++y) {
@@ -147,8 +154,8 @@ inline void fill(MapTile& tile, const std::vector<Path>& paths, MapTile::Cover c
             int right=std::min(side,int(std::ceil(row[i]-.5f)));
             for (int x=left; x<right; ++x) {
                 if (--budget<0) throw std::invalid_argument("Tile too complex");
-                auto& cell=tile.cover[y*side+x];
-                cell=std::max(cell,static_cast<unsigned char>(cover));
+                auto& cell=output[y*side+x];
+                cell=std::max(cell,value);
             }
         }
     }
@@ -181,13 +188,17 @@ inline void building(MapTile& tile, const Path& path, float height,float bottom=
 // instead of painting the cover pixels preserves narrow rails at low altitude.
 struct Routes {
     static constexpr int bins=MapTile::bins;
-    static constexpr int header=bins*bins+1;
+    static constexpr int header=bins*bins+2;
+    static constexpr unsigned taxi=1024,runway=2048,soft=4096,lighted=8192;
+    enum Area : unsigned char { apron=1,taxiSurface=2,runwaySurface=3 };
+    std::vector<unsigned char> pavement,airfield;
+    const aviation::Catalog* catalog;
     std::vector<std::vector<unsigned>> index=std::vector<std::vector<unsigned>>(bins*bins);
     std::vector<unsigned> segments;
     unsigned entries=0;
     float metersPerPixel;
 
-    explicit Routes(TileKey key) {
+    explicit Routes(TileKey key,const aviation::Catalog* source=nullptr) : catalog(source) {
         const auto center=tileCenter(key);
         const auto east=LocalFrame(center).toLocal(tileCoordinate(key,1,.5));
         metersPerPixel=2*std::hypot(east.east_m,east.north_m)/side;
@@ -205,9 +216,11 @@ struct Routes {
     // Clip out duplicate provider margins. Do this after ALL layers are
     // decoded: the transportation layer can precede the water polygons.
     void crossings(MapTile& tile,int& budget) const {
-        for(size_t i=0;i<segments.size();i+=3) {
+        for(size_t i=0;i<segments.size();) {
             auto a=unpack(segments[i]),b=unpack(segments[i+1]);
             unsigned flags=segments[i+2];
+            i+=3;
+            if(flags&(runway|taxi)) { i+=4; continue; }
             float lo=0,hi=1;
             auto clip=[&](float x,float dx) {
                 if(dx==0) return x>=0 && x<side;
@@ -249,7 +262,8 @@ struct Routes {
         }
     }
 
-    void add(MapTile& tile, const Path& path, int width, bool rail, bool bridge, int& budget) {
+    void add(MapTile& tile, const Path& path, int width, bool rail, bool bridge, int& budget,
+             unsigned air=0,aviation::Paint paint={}) {
         float along=0;
         const float reach=(width*.5f+1.f)/metersPerPixel;
         const auto bin=[](float x){ return int(std::floor(x*bins/side)); };
@@ -265,10 +279,19 @@ struct Routes {
             const int y1=std::min(bins-1,bin(std::max(a.y,b.y)+reach));
             if (x1<x0 || y1<y0) continue;
             const unsigned offset=header+unsigned(segments.size());
-            if (offset+3+entries>=MapTile::slotWords-MapTile::coverWords) return;
+            // Reserve room for an optional two-bit apron/taxi/runway mask.
+            constexpr int limit=MapTile::slotWords-MapTile::coverWords-side*side/16;
+            const unsigned words=air ? 7 : 3;
+            if (offset+words+entries>=limit) return;
             segments.insert(segments.end(),{pack(a),pack(b),unsigned(width)|(rail?256u:0u)|
-                (bridge?512u:0u)|(unsigned(phase*256)<<16)});
-            ++(rail ? tile.rails : tile.roads);
+                (bridge?512u:0u)|air|(paint.unpaved ? soft : 0u)|(paint.lighted ? lighted : 0u)|
+                (unsigned(phase*256)<<16)});
+            if(air) {
+                float before=along-len*metersPerPixel;
+                segments.insert(segments.end(),{paint.first,paint.second,std::bit_cast<unsigned>(paint.fromStart+before),
+                                                std::bit_cast<unsigned>(paint.toEnd-before)});
+                ++(air==runway ? tile.runwaySegments : tile.taxiSegments);
+            } else ++(rail ? tile.rails : tile.roads);
             constexpr float binSize=float(side)/bins;
             for (int y=y0;y<=y1;++y) for (int x=x0;x<=x1;++x) {
                 if (--budget<0) throw std::invalid_argument("Transportation layer too complex");
@@ -276,25 +299,65 @@ struct Routes {
                 if (std::abs(cross)>len*(reach+.708f*binSize)) continue;
                 auto& cell=index[y*bins+x];
                 if (cell.size()>=48) continue;
-                if (offset+3+entries>=MapTile::slotWords-MapTile::coverWords) return;
+                if (offset+words+entries>=limit) return;
                 cell.push_back(offset);
                 ++entries;
             }
         }
     }
 
+    void airPath(MapTile& tile,const Path& path,bool strip,std::string_view ref,int& budget) {
+        if(path.size()<2) return;
+        aviation::Paint paint;
+        if(!strip) {
+            paint.first=aviation::inscription(ref);
+            add(tile,path,18,false,false,budget,taxi,paint);
+            return;
+        }
+        auto a=path.front(),b=path.back();
+        const float dx=b.x-a.x,dy=b.y-a.y;
+        const float length=std::hypot(dx,dy)*metersPerPixel;
+        if(length<.1f) return;
+        // OSM ways are not necessarily digitized in designation order.
+        auto split=ref.find_first_of("/-;");
+        paint.first=aviation::designation(ref.substr(0,split));
+        if(split!=ref.npos) paint.second=aviation::designation(ref.substr(split+1));
+        if(paint.first) {
+            const int heading=10*(int(paint.first&63)-1)+int((paint.first>>6)&63)-1;
+            const double angle=heading*std::numbers::pi/18;
+            if(dx*std::sin(angle)-dy*std::cos(angle)<0) std::swap(paint.first,paint.second);
+        }
+        const auto clipped=[](Point p){return p.x<=0 || p.y<=0 || p.x>=side || p.y>=side;};
+        paint.fromStart=clipped(a) ? 10000.f : 0.f;
+        paint.toEnd=length+(clipped(b) ? 10000.f : 0.f);
+        if(catalog) catalog->match(tile.key,a.x,a.y,b.x,b.y,metersPerPixel,paint);
+        if(paint.surveyed) ++tile.matchedRunways;
+        add(tile,path,paint.width,false,false,budget,runway,paint);
+    }
+
     void finish(MapTile& tile) const {
-        if (!entries) return;
+        // Avoid scattering trees on open infield grass, but retain mapped woodland.
+        for(size_t i=0;i<airfield.size();++i)
+            if(airfield[i] && tile.cover[i]==MapTile::grass) tile.cover[i]=MapTile::land;
+        if (!entries && pavement.empty()) return;
         auto& data=tile.transport;
         data.reserve(header+segments.size()+entries);
         data.resize(header);
-        data[header-1]=std::bit_cast<unsigned>(metersPerPixel);
+        data[header-2]=std::bit_cast<unsigned>(metersPerPixel);
         data.insert(data.end(),segments.begin(),segments.end());
         for (std::size_t i=0;i<index.size();++i) {
             const auto& cell=index[i];
             if (cell.empty()) continue;
             data[i]=(unsigned(data.size())<<8)|unsigned(cell.size());
             data.insert(data.end(),cell.begin(),cell.end());
+        }
+        if(!pavement.empty()) {
+            data[header-1]=unsigned(data.size());
+            data.resize(data.size()+pavement.size()/16);
+            for(unsigned i=0;i<pavement.size();++i) if(pavement[i]) {
+                data[data[header-1]+i/16]|=unsigned(pavement[i])<<(2*(i%16));
+                if(tile.cover[i]!=MapTile::water) tile.cover[i]=MapTile::land;
+            }
         }
     }
 };
@@ -323,7 +386,7 @@ inline std::vector<Path> readPaths(Reader geometry,int extent,int& budget) {
 // Both the 3D terrain and the navigation chart consume the same protobuf
 // dictionaries. Only walk geometry for features selected by the caller.
 struct Feature {
-    std::string_view layer,kind,subclass,local,latin,english,ref;
+    std::string_view layer,kind,subclass,local,latin,english,ref,icao,iata;
     Reader geometry{};
     int type=0, extent=0, rank=0, admin=0;
     bool bridge=false,tunnel=false,hidden=false;
@@ -390,6 +453,8 @@ inline void visitLayer(Reader input,auto accept,auto visit) {
                 else if (k=="name:latin") f.latin=v.text;
                 else if (k=="name:en") f.english=v.text;
                 else if (k=="ref") f.ref=v.text;
+                else if (k=="icao") f.icao=v.text;
+                else if (k=="iata") f.iata=v.text;
                 else if (k=="rank" && v.number>0 && v.number<10000) f.rank=int(v.number);
                 else if (k=="admin_level" && v.number>0 && v.number<100) f.admin=int(v.number);
             }
@@ -403,13 +468,40 @@ inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,bool 
     visitLayer(input,[&](auto name) {
         if(buildingsOnly) return name=="building";
         return name=="water" || name=="waterway" || name=="building" || name=="landcover" ||
-               name=="landuse" || name=="park" || name=="transportation";
+               name=="landuse" || name=="park" || name=="transportation" ||
+               name=="aeroway" || name=="aerodrome_label";
     },[&](const Feature& feature) {
         const auto name=feature.layer,kind=feature.kind,subclass=feature.subclass;
         const int type=feature.type;
         const bool skip=feature.hidden || feature.tunnel, bridge=feature.bridge;
         const float height=feature.height;
         const bool transport=name=="transportation";
+        if(name=="aerodrome_label" && type==1) {
+            for(auto& path:readPaths(feature.geometry,feature.extent,budget)) {
+                auto p=path.front();
+                if(p.x>=0 && p.y>=0 && p.x<side && p.y<side && tile.airports.size()<256)
+                    tile.airports.push_back({p,std::string(feature.local.substr(0,192)),
+                        std::string(feature.icao.substr(0,8)),std::string(feature.iata.substr(0,8))});
+            }
+            return;
+        }
+        if(name=="aeroway" && !skip) {
+            if(kind=="aerodrome" && type==3) {
+                if(routes.airfield.empty()) routes.airfield.resize(side*side);
+                fill(routes.airfield,readPaths(feature.geometry,feature.extent,budget),1,budget);
+                return;
+            }
+            if(kind!="runway" && kind!="taxiway" && kind!="apron") return;
+            const auto paths=readPaths(feature.geometry,feature.extent,budget);
+            if(type==2 && kind!="apron") {
+                for(auto& path:paths) routes.airPath(tile,path,kind=="runway",feature.ref,budget);
+            } else if(type==3) {
+                if(routes.pavement.empty()) routes.pavement.resize(side*side);
+                fill(routes.pavement,paths,kind=="runway" ? Routes::runwaySurface :
+                     kind=="taxiway" ? Routes::taxiSurface : Routes::apron,budget);
+            }
+            return;
+        }
         if (skip || (type!=3 && !(type==2 && (name=="waterway" || transport)))) return;
         int width=0;
         bool rail=false;
@@ -434,7 +526,7 @@ inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,bool 
             for (const auto& path:paths) routes.add(tile,path,width,rail,bridge,budget);
         } else if (name=="building") {
             for (const auto& path:paths) building(tile,path,height,feature.bottom);
-        } else if (type==3) fill(tile,paths,cover,budget);
+        } else if (type==3) fill(tile.cover,paths,cover,budget,cover==MapTile::water ? &tile : nullptr);
         else for (const auto& path:paths) {
             for (std::size_t i=1; i<path.size(); ++i) {
                 auto a=path[i-1], b=path[i];
@@ -451,12 +543,13 @@ inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,bool 
 }
 } // namespace mvt
 
-inline MapData decodeMap(TileKey key, std::string_view bytes,bool buildingsOnly=false) {
+inline MapData decodeMap(TileKey key, std::string_view bytes,bool buildingsOnly=false,
+                         const aviation::Catalog* catalog=nullptr) {
     if (bytes.empty() || bytes.size()>2*1024*1024) return {};
     try {
         auto tile=std::make_shared<MapTile>();
         tile->key=key;
-        mvt::Routes routes(key);
+        mvt::Routes routes(key,catalog);
         int budget=8'000'000;
         bool valid=false;
         mvt::Reader{bytes}.fields([&](int id,std::string_view data,std::uint64_t) {
@@ -469,6 +562,7 @@ inline MapData decodeMap(TileKey key, std::string_view bytes,bool buildingsOnly=
             std::vector<unsigned char>().swap(tile->cover);
             return valid ? tile : MapData{};
         }
+        routes.finish(*tile);
         constexpr int side=MapTile::side;
         if(tile->surface.empty()) tile->surface.resize(side*side,31);
         for(int i=0;i<side*side;++i) {
@@ -477,7 +571,6 @@ inline MapData decodeMap(TileKey key, std::string_view bytes,bool buildingsOnly=
                 ((tile->cover[i]==MapTile::water ? 32+d : 31-d)<<2));
         }
         routes.crossings(*tile,budget);
-        routes.finish(*tile);
         return valid ? tile : MapData{};
     } catch (const std::exception&) { return {}; }
 }

@@ -43,7 +43,7 @@ struct View {
     }
 };
 
-enum class Ink { none, meadow, forest, park, water, building, river, railway, street, highway, border };
+enum class Ink { none, meadow, forest, park, water, apron, building, river, railway, street, highway, taxiway, runway, border };
 struct Feature {
     Ink ink=Ink::none;
     int type=0,admin=0,minZoom=20,priority=0;
@@ -79,6 +79,7 @@ inline int labelZoom(const mvt::Feature& f) {
     if (f.layer=="mountain_peak") return f.rank<=3 ? 7 : 10;
     if (f.layer=="park" || (f.layer=="landuse" && k=="park")) return 8;
     if (f.layer=="aerodrome_label") return 10;
+    if (f.layer=="aeroway") return k=="runway" ? 11 : k=="taxiway" ? 14 : 16;
     if (f.layer=="transportation_name")
         return k=="motorway" || k=="trunk" ? 9 : k=="primary" || k=="secondary" ? 11 : 13;
     if (f.layer=="poi") return k=="park" ? 12 : 15;
@@ -92,6 +93,11 @@ inline Ink ink(const mvt::Feature& f) {
     if (f.layer=="water") return Ink::water;
     if (f.layer=="waterway") return Ink::river;
     if (f.layer=="building") return Ink::building;
+    if (f.layer=="aeroway") {
+        if(k=="runway") return Ink::runway;
+        if(k=="taxiway") return Ink::taxiway;
+        if(k=="apron") return Ink::apron;
+    }
     if (f.layer=="transportation") {
         if (k=="rail" || k=="minor_rail" || k=="transit") return Ink::railway;
         if (k=="motorway" || k=="trunk" || k=="primary" || k=="secondary") return Ink::highway;
@@ -146,6 +152,8 @@ inline Data decode(std::string_view bytes) {
                 item.minZoom=labelZoom(f);
                 item.waterLabel=f.layer=="waterway" || f.layer=="water_name";
                 if (item.minZoom<=18) item.name=label(f);
+                if(f.layer=="aerodrome_label" && !f.icao.empty() && f.icao.size()<=6)
+                    item.name=std::string(f.icao)+(item.name.empty() ? "" : " "+item.name);
                 if ((item.ink==Ink::none && item.name.empty()) || f.type<1 || f.type>3) return;
                 item.priority=item.minZoom*10000+f.rank;
                 item.paths=mvt::readPaths(f.geometry,f.extent,budget);

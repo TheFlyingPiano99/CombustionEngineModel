@@ -692,8 +692,8 @@ namespace {
             EngineControlInput change;
             require(gui.readWorkshopMenus(change) && change.viewSettings,"World slider must update view settings");
             const auto& ranges=change.viewSettings->scenery;
-            require(std::abs(ranges.trees_m-3500)<100 && (row<1 || std::abs(ranges.treeMesh_m-500)<25) &&
-                    (row<2 || std::abs(ranges.buildings_m-3500)<100),"Independent scenery distance sliders");
+            require(std::abs(ranges.trees_m-7000)<100 && (row<1 || std::abs(ranges.treeMesh_m-500)<25) &&
+                    (row<2 || std::abs(ranges.buildings_m-7000)<100),"Independent scenery distance sliders");
             pointer.buttons[MOUSE_BUTTON_LEFT]=pointer.clicked[MOUSE_BUTTON_LEFT]=false;
             EngineControlInput release;
             gui.readWorkshopMenus(release);

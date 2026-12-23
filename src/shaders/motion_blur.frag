@@ -233,7 +233,8 @@ vec3 cloudLayer(vec3 background, vec3 ray, float limit, float base, float height
     vec2 t=(vec2(base,base+height)-origin.z)/dz;
     // Same horizontal window as the terrain. A vertical ray may still
     // reach the high deck; near-horizontal rays stop at the streaming rim.
-    float reach=lighting.skyDirection.w/(lighting.skyColor.w*max(.0001,length(ray.xy)));
+    float horizontalScale=lighting.skyColor.w*max(.0001,length(ray.xy));
+    float reach=lighting.skyDirection.w/horizontalScale;
     float start=max(0.,min(t.x,t.y)), end=min(min(limit,reach),max(t.x,t.y));
     if (end<=start) return background;
     vec3 sun=normalize(lighting.skyDirection.xyz);
@@ -256,7 +257,7 @@ vec3 cloudLayer(vec3 background, vec3 ray, float limit, float base, float height
         float n=.66*cloudNoise(q)+.24*cloudNoise(q*2.7+14.)+.1*cloudNoise(q*6.9-35.);
         float profile=smoothstep(0.,.16,h)*(1.-smoothstep(.47,1.,h));
         float density=smoothstep(.64,.86,n+.66*coverage-.15*(1.-profile))*profile;
-        density*=smoothstep(0.,.08,coverage)*(1.-smoothstep(.52*reach,reach,distance));
+        density*=smoothstep(0.,.08,coverage)*(1.-smoothstep(lighting.fadeStart/horizontalScale,reach,distance));
         float alpha=1.-exp(-density*opacity*min(stride/height,.65));
         float lit=clamp(.24+.78*h-.29*density+.19*glow,0.,1.);
         sum+=transmission*alpha*mix(shade,light,lit);
@@ -283,15 +284,15 @@ void main() {
         vec3 dir=vec3(dot(r,vec3(blend.rightX,blend.rightY,blend.rightZ))/(blend.aspect*blend.tanHalfFov),
                       -dot(r,vec3(blend.upX,blend.upY,blend.upZ))/blend.tanHalfFov,
                       dot(r,vec3(blend.forwardX,blend.forwardY,blend.forwardZ)));
-        float z=blend.nearMeters/(1.-depth+blend.nearMeters/(9100.+abs(blend.eyeZ)));
+        float z=viewDepth(depth,blend.nearMeters);
         vec4 hit=traceWater(scene,sceneDepth,z,dir,blend.nearMeters);
         background=waterLight(ray,n,surface.z,hit);
     } else background=inkAndContact(p,surface.rgb);
+    if(depth<1. && abs(surface.a)>1.)
+        background=mix(background,atmosphereSky(ray),abs(surface.a)-1.);
     if (blend.lowCover+blend.midCover+blend.highCover>0.) {
         float cosine=dot(ray,vec3(blend.forwardX,blend.forwardY,blend.forwardZ));
-        float farMeters=9100.+abs(blend.eyeZ);
-        float range=depth>=1. ? 36000. : blend.nearMeters /
-            (cosine*(1.-depth+depth*blend.nearMeters/farMeters));
+        float range=depth>=1. ? 36000. : viewDepth(depth,blend.nearMeters)/cosine;
         // Composite back to front, including flights above or inside a layer.
         if (ray.z>=0.) {
             background=cloudLayer(background,ray,range,7200.,900.,blend.highCover,1.3,3800.);

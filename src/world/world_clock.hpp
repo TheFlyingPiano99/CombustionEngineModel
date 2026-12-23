@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cmath>
 #include <numbers>
+#include <optional>
 #include "world/global_coordinates.hpp"
 
 namespace world {
@@ -23,6 +24,25 @@ struct SolarPosition {
     double elevation_deg = -90;
     double azimuth_deg = 0;
 };
+
+struct RoomLighting {
+    float hour, darkness, evening, day;
+};
+
+inline RoomLighting roomLighting(RealTimeClock::TimePoint time, double longitude,
+                                 std::optional<int> utcOffset, double sunUp, float clouds) {
+    // Approximate solar time only until the local civil offset arrives.
+    const double seconds=std::chrono::duration<double>(time.time_since_epoch()).count()
+                        +(utcOffset ? double(*utcOffset) : longitude*240.);
+    const double day=std::floor(seconds/86400.);
+    const float hour=float((seconds-day*86400.)/3600.);
+    const bool morning=hour>=5 && hour<10;
+    const bool evening=hour>=16 && hour<23;
+    // A solid grey sky can trigger lamps earlier, but not in full sunlight.
+    float grey=std::clamp((clouds-.68f)/.30f,0.f,1.f);
+    float dim=std::clamp((.10f+.36f*grey-float(sunUp))/.15f,0.f,1.f);
+    return {hour,(morning || evening) ? dim*dim*(3-2*dim) : 0.f,evening ? 1.f : 0.f,float(day)};
+}
 
 inline SolarPosition sunAt(Geodetic location, RealTimeClock::TimePoint time) {
     const double seconds = std::chrono::duration<double>(time.time_since_epoch()).count();

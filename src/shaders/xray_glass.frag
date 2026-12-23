@@ -15,6 +15,7 @@ layout(location = 0) out vec4 pixel;
 
 void main() {
     if (outsideWindow(worldPosition,camera.eye.xyz)) discard;
+    float visibility=1.-windowFade(worldPosition,camera.eye.xyz);
     float opaqueDepth = texelFetch(sceneDepth, ivec2(gl_FragCoord.xy), 0).r;
     if (gl_FragCoord.z >= opaqueDepth) discard;
     if (surfaceColor.a < -3.5) {
@@ -37,10 +38,10 @@ void main() {
         // Suspended silt: a little transmission just at the surface, then
         // rapid extinction. The long grazing path hides deeper objects.
         float transmission = opaqueDepth < 1.0 ? .43*exp(-1.32*path) : 0.0;
-        pixel = vec4(paint, 1.0-transmission);
+        pixel = vec4(paint, visibility*(1.0-transmission));
         return;
     }
     vec3 n = normalize(worldNormal);
     vec3 light = skyLight(worldPosition, n) + localLight(worldPosition, n, false);
-    pixel = vec4(surfaceColor.rgb * mix(light, vec3(1.0), 0.55), surfaceColor.a);
+    pixel = vec4(surfaceColor.rgb * mix(light, vec3(1.0), 0.55), surfaceColor.a*visibility);
 }

@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <charconv>
 #include <locale>
+#include <optional>
 #include <functional>
 #include <iomanip>
 #include <mutex>
@@ -37,6 +38,7 @@ struct WeatherSample {
     float snowfall_mm_h = 0;
     int weatherCode = 0;
     bool valid = false;
+    std::optional<int> utcOffsetSeconds;
 
     Atmosphere atmosphere() const {
         return {std::clamp(pressure_kPa, 26.0f, 108.0f), std::clamp(temperature_C, -80.0f, 65.0f)};
@@ -56,7 +58,7 @@ inline std::string weatherUrl(Geodetic location) {
         << "&current=temperature_2m,relative_humidity_2m,surface_pressure,wind_speed_10m,"
            "wind_direction_10m,cloud_cover,cloud_cover_low,cloud_cover_mid,cloud_cover_high,"
            "dew_point_2m,precipitation,snowfall,weather_code"
-        << "&wind_speed_unit=ms&timezone=UTC";
+        << "&wind_speed_unit=ms&timezone=auto";
     return url.str();
 }
 
@@ -89,6 +91,17 @@ inline WeatherSample parseOpenMeteo(std::string_view response, double observedUn
             ? fallback : parsed;
     };
     WeatherSample result;
+    // The local civil offset follows the weather location (including DST).
+    if (auto key=response.find("\"utc_offset_seconds\""); key!=response.npos) {
+        const auto sep=response.find(':',key);
+        const auto i=sep==response.npos ? response.npos : response.find_first_not_of(" \t\r\n",sep+1);
+        if(i!=response.npos) {
+            int offset=0;
+            auto parsed=std::from_chars(response.data()+i,response.data()+response.size(),offset);
+            if(parsed.ec==std::errc{} && offset>=-12*3600 && offset<=14*3600)
+                result.utcOffsetSeconds=offset;
+        }
+    }
     result.observedUnixSeconds = observedUnixSeconds;
     result.temperature_C = value("temperature_2m", NAN);
     if (!std::isfinite(result.temperature_C) || !(value("surface_pressure", 0) > 0)

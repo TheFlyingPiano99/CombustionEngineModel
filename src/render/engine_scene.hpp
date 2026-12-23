@@ -83,6 +83,7 @@ public:
     const world::WeatherSample& getWeather() const { return weather; }
     void setObserver(Vector3 position) { observer = position; }
     float loadRadius() const { return localRadius; } // scene units
+    float fadeStart() const { return localRadius/world::StreamPolicy::fadeScale; }
     bool workshopVisible() const { return !planetOverview && renderWorkshop; }
     bool waitingForWater() const { return waitingForMap; }
     Vector4 wakeBounds() const { return wakeRect; }
@@ -251,6 +252,7 @@ public:
         PointLight lamp;
         Vector3 lampAxis{0, 0, -1};
         Vector3 sunDirection{0, 0, 1};
+        world::RoomLighting rooms{};
         Vector3 skyColor{0.62f, 0.62f, 0.60f};
         Vector3 ambient{0.30f, 0.32f, 0.36f};
         std::vector<PointLight> flames;   // the brightest, at most maxFlameLights
@@ -292,7 +294,8 @@ private:
     void buildBoatExhaust();
     void buildWeatherEffects();
     void buildTerrain();
-    void buildMapObjects(float parentWidth,bool buildingsOnly=false);
+    void buildMapObjects(bool buildingsOnly=false);
+    float terrainIndex(float offset) const;
     void buildBridges();
     void buildPlanetGlobe();
     void resetCables(const EngineSceneState<float>& state, float propellerDiameter_m);
@@ -464,7 +467,7 @@ private:
     view_settings::Scenery lastRanges{};
     std::uint64_t instanceGeneration = 0, selectedTerrain = ~std::uint64_t{};
     Vector3 observer{};
-    float localRadius = float(world::StreamPolicy{}.localRadius_m)*test_stand::unitsPerMeter;
+    float localRadius = float(world::StreamPolicy{}.localRadius_m)*world::StreamPolicy::fadeScale*test_stand::unitsPerMeter;
     bool renderWorkshop = true;
     bool waitingForMap = false;
     Vector4 wakeRect{}; // XY bounds in metres, empty outside the active patch
@@ -478,8 +481,9 @@ private:
     std::optional<world::TileKey> terrainCenter;
     std::vector<float> terrainGrid;
     int terrainCells = 0;
-    float terrainSpacing = 0;
-    Vector2 terrainCorner{};
+    float terrainSpacing = 0, outerSpacing = 0;
+    float tileWidth_m = 0, sceneryRange_m = 0;
+    Vector2 gridCenter{};
     float terrainReference_m = 0;
     float terrainSourceReference_m = 0;
     std::optional<float> coarseDockHeight;

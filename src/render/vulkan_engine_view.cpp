@@ -143,13 +143,15 @@ namespace {
         Vector4 ambient;
         Vector4 hallMin;
         Vector4 hallMax;         // w: how much of the sky reaches under the roof
-        int32_t counts[4];
+        int32_t counts[2];
+        float fadeStart, farMeters;
         Vector4 flamePosition[maxFlameLights];
         Vector4 flameColor[maxFlameLights];
         Vector4 canalWaves[workshop::CanalWaves::swellCount + workshop::CanalWaves::rippleCount];
         Vector4 equatorX, equatorY, pole, moon, lunarNorth, wakeBounds;
+        Vector4 rooms;
     };
-    static_assert(sizeof(LightingUniform) == 464 + 14*sizeof(Vector4));
+    static_assert(sizeof(LightingUniform) == 464 + 15*sizeof(Vector4));
     static_assert(EngineScene::maxFlameLights == maxFlameLights);
 
     struct GpuTexture {
@@ -333,6 +335,7 @@ struct VulkanEngineView::Impl {
     Rectangle stopCapture() const { return {chromeWidth / 2 + 196, chromeHeight - 82, 100, 34}; }
     Vector2 lastWindowMouse{}, windowMouse{};
     Vector3 rayEye{}, rayForward{}, rayRight{}, rayUp{};
+    float cameraFar = 0;
     float rayAspect = 1;
     int windowWidth = 0, windowHeight = 0;
     float chromeWidth = workshop_ui::width, chromeHeight = workshop_ui::height;
@@ -1971,6 +1974,8 @@ struct VulkanEngineView::Impl {
         u.lampAxis = {axis.x, axis.y, axis.z, 0};
         const auto& solar = light.sunDirection;
         u.skyDirection = {solar.x, solar.y, solar.z, planetMode ? 0.f : scene.loadRadius()};
+        u.fadeStart = planetMode ? 0.f : scene.fadeStart();
+        u.farMeters = cameraFar/test_stand::unitsPerMeter;
         u.skyColor = {light.skyColor.x, light.skyColor.y, light.skyColor.z, test_stand::unitsPerMeter};
         u.ambient = {light.ambient.x, light.ambient.y, light.ambient.z, scene.rainIntensity()};
         u.hallMin = {light.hallMin.x, light.hallMin.y, light.hallMin.z - 1, float(std::fmod(scene.weatherSeconds(),1000.))};
@@ -1987,6 +1992,7 @@ struct VulkanEngineView::Impl {
         u.counts[0] = int32_t(flames);
         u.counts[1] = int32_t(scene.workshopVisible());
         u.wakeBounds=scene.wakeBounds();
+        u.rooms={light.rooms.hour,light.rooms.darkness,light.rooms.evening,light.rooms.day};
         for (uint32_t i = 0; i < flames; ++i) {
             const auto& f = light.flames[i];
             u.flamePosition[i] = {f.position.x, f.position.y, f.position.z, f.range};
@@ -2481,10 +2487,9 @@ struct VulkanEngineView::Impl {
             rayAspect = float(aspect);
             cameraUp = up;
             const auto view = MatrixLookAt(freeEye, Vector3Add(freeEye, forward), up);
-            // The local stream is intentionally only a few kilometres wide;
-            // this far plane lets the free camera inspect that bubble without
-            // reintroducing a planet-sized depth range.
-            const auto projection = MatrixPerspective(2 * halfFov, aspect, 0.25, 32000.0 + std::abs(freeEye.z));
+            // Leave room beyond the horizontal fade for altitude and relief.
+            cameraFar = 64000.f + std::abs(freeEye.z);
+            const auto projection = MatrixPerspective(2 * halfFov, aspect, 0.25, cameraFar);
             viewProjection = MatrixMultiply(view, projection);
             cameraReady = true;
             return {MatrixToFloatV(viewProjection), {freeEye.x, freeEye.y, freeEye.z, 1}};
@@ -2573,8 +2578,8 @@ struct VulkanEngineView::Impl {
         rayAspect = float(aspect);
         cameraReady = !cameraMotion.moving();
         const auto view = MatrixLookAt(eye, target, cameraUp);
-        const auto projection = MatrixPerspective(2 * halfFov, aspect, 0.10,
-                                                   distance + (planetMode ? 1400 : 32000));
+        cameraFar = distance + (planetMode ? 1400.f : 64000.f + std::abs(eye.z));
+        const auto projection = MatrixPerspective(2 * halfFov, aspect, 0.10, cameraFar);
         viewProjection = MatrixMultiply(view, projection);
         return {MatrixToFloatV(viewProjection), {eye.x, eye.y, eye.z, 1}};
     }
@@ -2824,7 +2829,7 @@ struct VulkanEngineView::Impl {
                     std::memcpy(slot+coverBytes,routes.data(),routes.size()*sizeof(std::uint32_t));
                 } else {
                     // Clearing the bin table makes all previous segment data unreachable.
-                    std::memset(slot+coverBytes,0,world::MapTile::bins*world::MapTile::bins*sizeof(std::uint32_t));
+                    std::memset(slot+coverBytes,0,world::mvt::Routes::header*sizeof(std::uint32_t));
                 }
             }
             device->unmapMemory(*mapMemory);

@@ -31,7 +31,7 @@ std::optional<float> EngineScene::pickBoat(Vector3 eye, Vector3 direction) const
     }
     if (!std::isfinite(nearest)) return {};
     // The boat is a boarding target, not a visibility test.  The streamed
-    // terrain and quay are generated after the hangar mesh and may intersect
+    // terrain and slipway may intersect
     // this ray before the boat even when the boat is clearly visible on
     // screen.  Rejecting those triangles made the boat impossible to click
     // from common camera angles.
@@ -178,6 +178,7 @@ void EngineScene::buildWake(Mesh& mesh) {
     const auto& patch=boat.water;
     constexpr float size=(Water::side-1)*Water::dx;
     const float x0=boatDatumX()+patch.left(),y0=patch.bottom();
+    const auto first=mesh.size();
     wakeRect={x0,y0,x0+size,y0+size};
     std::array<EngineSceneVertex,Water::side> row{};
     for(int j=0;j<Water::side;++j) {
@@ -186,9 +187,10 @@ void EngineScene::buildWake(Mesh& mesh) {
             Vector3 p=meters(x0+i*Water::dx,y0+j*Water::dx,0);
             // Interpolate the same unwrapped atlas coordinates and diagonal
             // as the terrain triangles, including on a tile boundary.
-            const float x=(p.x-terrainCorner.x)/terrainSpacing;
-            const float y=(p.y-terrainCorner.y)/terrainSpacing;
+            const float x=terrainIndex(p.x-gridCenter.x);
+            const float y=terrainIndex(p.y-gridCenter.y);
             if(x<0 || y<0 || x>=terrainCells || y>=terrainCells) {
+                mesh.resize(first);
                 wakeRect={};
                 return;
             }

@@ -171,6 +171,9 @@ struct Painter {
             case Ink::water: fill=sea; line={85,159,181,255}; width=1.15f; break;
             case Ink::building: fill={210,192,171,255}; line={182,163,148,255}; width=zoom>=15 ? 1.f:0; break;
             case Ink::river: line={85,159,181,255}; width=2; break;
+            case Ink::apron: fill={191,193,194,255}; break;
+            case Ink::taxiway: fill=line={165,148,94,255}; width=float(std::clamp(zoom-11.,1.,6.)); break;
+            case Ink::runway: fill=line={101,111,125,255}; width=float(std::clamp(2.*(zoom-10.),2.,16.)); break;
             case Ink::railway: line={109,110,110,255}; width=1.4f; dash=true; break;
             case Ink::street: line={255,255,255,255}; width=float(std::clamp(zoom-10.,1.,7.)); break;
             case Ink::highway: line={231,168,91,255}; width=float(std::clamp(zoom-7.,1.5,9.)); break;

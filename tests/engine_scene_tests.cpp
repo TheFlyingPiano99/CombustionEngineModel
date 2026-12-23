@@ -2,6 +2,7 @@
 #include "app/workshop_session.hpp"
 #include "render/engine_scene.hpp"
 #include "render/pipe_joints.hpp"
+#include "world/chart.hpp"
 #include <iostream>
 #include <future>
 
@@ -72,11 +73,24 @@ int main(int argc, char** argv) try {
     require(std::abs(planet.location().latitude_deg - 47.4318) < 1e-9,
             "The default workshop must be at the Budapest Danube shipyard");
     const auto weather = world::parseOpenMeteo(
-        R"({"current_units":{"temperature_2m":"C","surface_pressure":"hPa","cloud_cover":"%"},
+        R"({"utc_offset_seconds":7200,"current_units":{"temperature_2m":"C","surface_pressure":"hPa","cloud_cover":"%"},
            "current":{"temperature_2m":18.5,"relative_humidity_2m":71,"surface_pressure":1012.4,
            "wind_speed_10m":5,"wind_direction_10m":90,"cloud_cover":62,"precipitation":1.2,
            "cloud_cover_low":10,"cloud_cover_mid":23,"cloud_cover_high":55,"dew_point_2m":12,
            "snowfall":0,"weather_code":61}})", 1234.0);
+    {
+        using namespace std::chrono;
+        const auto day=sys_days{year{2026}/12/22};
+        const auto rooms=[&](int utc,double sun=-.1,float cover=0) {
+            return world::roomLighting(day+hours{utc},19,weather.utcOffsetSeconds,sun,cover);
+        };
+        require(rooms(4).hour==6 && rooms(4).darkness==1 && rooms(18).evening==1 &&
+                rooms(18).darkness==1,"Room schedules use the observer's civil time");
+        require(rooms(21).darkness==0 && rooms(0).darkness==0 && rooms(10,-.1,1).darkness==0 &&
+                rooms(16,.25).darkness==0 && rooms(16,.25,1).darkness>0 &&
+                world::roomLighting(day+hours{2},-90,{},-.2,0).hour==20,
+                "Only dim mornings and evenings, with longitude fallback, allow window lights");
+    }
     require(weather.lowCover==.10f && weather.midCover==.23f && weather.highCover==.55f && weather.dewPoint_C==12,
             "Cloud decks must be read independently");
     const auto clear = world::parseOpenMeteo(R"({"current":{"temperature_2m":10,"relative_humidity_2m":65,
@@ -133,14 +147,22 @@ int main(int argc, char** argv) try {
             "Planet view must retain only one coarse tile instead of downloading the whole globe");
     const auto budapestTile = world::tileFor(planet.location(), 15);
     const auto window = world::TileStreamPlanner{}.streamTiles(planet.location(), 0);
-    std::array<bool,16> seen{};
+    std::array<bool,std::tuple_size_v<world::MapWindow>> seen{};
     for (auto k:window) if (k.zoom==13) {
         require(!seen[world::MapTile::slot(k)], "No alias in the cover atlas");
         seen[world::MapTile::slot(k)]=true;
     }
-    for (int dx:{-5,5}) for(int dy:{-5,5}) {
-        const world::TileKey k{13,(budapestTile.x+dx)/4,(budapestTile.y+dy)/4};
-        require(std::ranges::find(window,k)!=window.end(),"Extended window needs all four edges");
+    for (const auto location:{planet.location(),world::Geodetic{0,179.9999,0},world::Geodetic{0,-179.9999,0}}) {
+        const auto keys=world::TileStreamPlanner{}.streamTiles(location,0);
+        const auto center=world::tileFor(location,15);
+        const int side=world::tileSide(15);
+        require(keys.size()<=world::StreamPolicy{}.maxVisibleTiles && keys[1]==world::tileFor(location,13),
+                "Keep the fine window bounded and prioritize the central parent");
+        for(int dy=-12;dy<=12;++dy) for(int dx=-12;dx<=12;++dx) {
+            if(dx*dx+dy*dy>12*12) continue;
+            const world::TileKey k{13,((center.x+dx+side)%side)/4,(center.y+dy)/4};
+            require(std::ranges::find(keys,k)!=keys.end(),"Stream through the fade band across the date line");
+        }
     }
     {
         // Tiny MVT fixture with a square in the middle half of each axis.
@@ -164,6 +186,36 @@ int main(int argc, char** argv) try {
         };
         auto routes=world::decodeMap(window[1],line("primary","bridge")+line("rail","")
                              +line("minor","tunnel")+line("ferry",""));
+        {
+            auto air=[&](std::string kind,std::string ref,bool area=false) {
+                auto geometry=area ? polygon : field(34,std::string{9,28,16,10,23,0});
+                auto feature=field(18,std::string{0,0,1,1})+std::string{24,char(area?3:2)}+geometry;
+                return field(26,field(10,"aeroway")+field(18,feature)+field(26,"class")+field(26,"ref")
+                    +field(34,field(10,kind))+field(34,field(10,ref))+std::string{40,16});
+            };
+            const auto flight=air("runway","09L/27R")+air("taxiway","A2")+air("apron","P1",true);
+            auto fieldTile=world::decodeMap(window[1],flight+layer("water"));
+            require(fieldTile && fieldTile->runwaySegments==1 && fieldTile->taxiSegments==1 &&
+                    !fieldTile->roads && fieldTile->crossings.empty(),"Aeroways never become roads or bridges");
+            auto& data=fieldTile->transport;
+            auto bin=data.at(64*128+64);
+            auto strip=data.at(bin>>8);
+            require((bin&255)==2 && data.at(strip+3)==world::aviation::inscription("27R") &&
+                    data.at(strip+4)==world::aviation::inscription("09L") &&
+                    data.at(data.at((bin>>8)+1)+3)==world::aviation::inscription("A2") &&
+                    (data.at(data.at(16385)+256*32+16)&3)==1,
+                    "Runway numbers must follow approach direction, with taxi references and apron mask");
+            auto chart=world::chart::decode(flight);
+            require(chart && chart->features.size()==3 && chart->features.back().name=="09L/27R",
+                    "Airport geometry and references must appear on the navigation map");
+            const world::aviation::Catalog catalog(
+                R"(1,2,"LHBP",12162,148,"CON",1,0,"13L",47.4454,19.2575,495,132,100,"31R",47.423,19.2939,417,312,)");
+            world::aviation::Paint paint;
+            world::TileKey k{13,4534,2866};
+            catalog.match(k,887.f/8,1709.f/8,3565.f/8,4160.f/8,world::mvt::Routes(k).metersPerPixel,paint);
+            require(paint.surveyed && paint.lighted && paint.width==45 && paint.first==world::aviation::designation("13L") &&
+                    paint.toEnd>3500 && paint.fromStart<0,"Clipped Budapest runway retains its distant threshold");
+        }
         require(routes && routes->roads==1 && routes->rails==1 && routes->nearRoute(256,256)
                 && !routes->nearRoute(0,0),"Map routes must index roads and rail but exclude tunnels and ferries");
         const auto& data=routes->transport;
@@ -314,7 +366,9 @@ int main(int argc, char** argv) try {
                 const world::TileStreamPlanner planner;
                 const auto dock = planner.streamTiles(scene->getGlobalLocation(), 0);
                 scene->evictTerrainTiles(dock);
-                scene->setTerrainTile({dock.front(), 2, {100,100,100,100}});
+                require(scene->fadeStart()>8100*u && scene->fadeStart()<8400*u &&
+                        std::abs(scene->loadRadius()-1.2f*scene->fadeStart())<.01f*u,
+                        "Budapest must retain double the full view before the fade band");
                 auto shore=std::make_shared<world::MapTile>();
                 shore->key=dock[1];
                 world::MapWindow harbor{};
@@ -332,8 +386,11 @@ int main(int argc, char** argv) try {
                 harbor[world::MapTile::slot(river->key)]=river;
                 scene->setMapWindow(harbor);
                 scene->build(state);
-                require(scene->rainSurfaceAt(28,0).water && scene->rainSurfaceAt(120,0).water &&
+                require(!scene->terrainVertices().empty() && !scene->terrainCalibrated() &&
+                        scene->rainSurfaceAt(28,0).water && scene->rainSurfaceAt(120,0).water &&
                         !scene->rainSurfaceAt(-35,0).water,"Mapped water must extend through the former wharf");
+                scene->setTerrainTile({dock.front(), 2, {100,100,100,100}});
+                scene->build(state);
                 scene->boat.board();
                 scene->boat.x=120;
                 scene->boat.y=210;
@@ -354,17 +411,38 @@ int main(int argc, char** argv) try {
                 scene->setMapWindow({});
                 scene->advanceLaunch(.04f,{});
                 require(scene->boat.y==stop && scene->waitingForWater(),"Wait for unloaded shoreline data");
-                scene->boat.x=workshop::FishingBoat::dockX;
-                scene->boat.y=0;
-                scene->boat.dock();
-                const Vector3 flight{6500*u, 4200*u, 150*u};
+                // Double the old flight and stay inside one fine tile so
+                // the height sample doesn't interpolate its unloaded neighbour.
+                constexpr float east=13000, north=8400;
+                const Vector3 flight{east*u, north*u, 150*u};
                 const auto moved = planner.streamTiles(scene->locationAt(flight), 0);
-                require(moved.size() <= 25 && std::ranges::find(moved, dock.front()) == moved.end(),
+                require(moved.size() <= planner.settings().maxVisibleTiles && std::ranges::find(moved, dock.front()) == moved.end(),
                         "A long flight should replace the original window");
                 scene->evictTerrainTiles(moved);
                 require(scene->terrainTileCount() == 0 && scene->terrainCalibrated(),
                         "Evict the dock tile without losing its datum");
                 scene->setTerrainTile({moved[1], 2, {130,130,130,130}});
+                auto channel=std::make_shared<world::MapTile>();
+                channel->key=moved[1];
+                std::ranges::fill(channel->cover,world::MapTile::water);
+                world::MapWindow openWater{};
+                openWater[world::MapTile::slot(channel->key)]=channel;
+                scene->setMapWindow(openWater);
+                scene->setObserver(flight);
+                scene->boat.x=east-18;
+                scene->boat.y=north;
+                scene->boat.speed=2;
+                scene->advanceLaunch(.04f,{});
+                scene->build(state);
+                require(!scene->workshopVisible() && scene->boat.y>north &&
+                        scene->getSortedGlassStart()>scene->getGlassVertexStart() &&
+                        std::abs(scene->boatPosition().z-scene->terrainHeightAt(flight))<u,
+                        "A distant launch rides the new water level with its wake after dock eviction");
+                scene->boat.x=workshop::FishingBoat::dockX;
+                scene->boat.y=0;
+                scene->boat.dock();
+                scene->setObserver({});
+                scene->setMapWindow({});
                 scene->build(state);
                 const auto base = scene->terrainHeightAt({});
                 require(std::abs(scene->terrainHeightAt(flight) - base - 30*u) < .02f,
@@ -373,6 +451,16 @@ int main(int argc, char** argv) try {
                 scene->build(state);
                 require(std::abs(scene->terrainHeightAt(flight) - base - 55*u) < .02f,
                         "Detail must replace the parent with the correct relative height");
+                for(auto key:moved) if(key.zoom==13)
+                    scene->setTerrainTile({key,2,{130,130,130,130}});
+                scene->build(state);
+                for(float fraction:{.75f,.92f,.98f}) for(int i=0;i<16;++i) {
+                    const float angle=i*PI/8;
+                    const float radius=fraction*scene->loadRadius();
+                    const Vector3 rim{flight.x+radius*std::cos(angle),flight.y+radius*std::sin(angle),0};
+                    require(std::abs(scene->terrainHeightAt(rim)-base-30*u)<.02f,
+                            "Coarse elevation must continue across the full-strength view and fade band");
+                }
                 require(!scene->terrainVertices().empty() && std::ranges::all_of(scene->terrainVertices(),
                         [](const auto& v){ return v.normal.z > 0; }), "Terrain must face the sky");
                 const auto revision = scene->terrainRevision();

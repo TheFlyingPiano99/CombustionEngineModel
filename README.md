@@ -17,11 +17,11 @@ The top-right counter shows presented frames per second and the process's reside
 
 **World → Teleport → Choose hangar** takes you inside a specific workshop, including from free flight or the globe. **Previous** and **Next** cycle through the same list. **Fly to** is different: it moves only the free camera.
 
-The seven workshops are at waterfronts in Budapest, Amsterdam, Hamburg, London, Venice, New Orleans and Singapore. Their stand and mooring coordinates were checked against OpenFreeMap water polygons. The level apron and launch slip are local geometry. Once terrain and map data arrive, the mapped shore and buildings replace the generic canal banks and warehouses.
+The seven workshops are at waterfronts in Budapest, Amsterdam, Hamburg, London, Venice, New Orleans and Singapore. Their stand and mooring coordinates were checked against OpenFreeMap water polygons. The Budapest workshop sits on the west bank of the Danube. Only the hangar foundation and timber slipway are local geometry. Map streaming starts in the main menu. If elevation is delayed, mapped water and land appear on level terrain first.
 
 Each workshop starts with a different stock engine. Changing, editing or running one engine does not affect the others. While away, that workshop's engine and boat are parked, not simulated in the background. Returning during the same session restores the stand, drawing, undo history, fitted boat motor, fishing progress and equipment positions. Save custom engines explicitly to keep them across restarts. Receiver tuning, power, source and volume are saved per hangar; master sound settings are shared.
 
-Press **C** for the free camera. The heading dial shows true north and the second dial points to the nearest workshop. The terrain window follows the camera or boat. A 3×3 detail grid sits inside a wider, lower-resolution elevation mesh. Beyond the hand-built dock, waterways and land cover are sampled from vector tiles; nearby buildings and trees are simplified procedural models. Coverage depends on local mapping and zoom. Map water shares the canal wave shader, not the boat's local wake solver.
+Press **C** for the free camera. The heading dial shows true north and the second dial points to the nearest workshop. The terrain window follows the camera or boat. A 3×3 detail grid sits inside a wider, lower-resolution elevation mesh. Waterways and land cover are sampled from vector tiles; nearby buildings and trees are simplified procedural models. Coverage depends on local mapping and zoom. The boat’s moving wake is clipped to the same bank contours as the mapped water.
 
 The map workers sample distance to the original polygon edges for smooth banks. Nearby water reflects visible opaque objects by tracing the screen depth buffer; rays that miss or leave the screen use a sky approximation. The blue-green body colour, foam and highlights respond to solar lighting. Only the launch has a local wake grid.
 
@@ -29,9 +29,17 @@ The nearest 3×3 zoom-14 building tiles replace generalized zoom-13 footprints a
 
 Roads and railways follow mapped centerlines, with estimated widths. Tunnels are hidden. Wet sections generate elevated truss bridges with bank abutments and approach grades of up to 5.5% for roads or 2.2% for rail. The [Danube Commission recommendations summarized by Plovput](https://www.danubecommission.org/uploads/doc/Presentations/2015/Hydrotechnical%20meeting%2029-09-2015/O.3.2.7.%20SQR%20shallow%20section%20information_Plovput_ver%202.pdf#page=4) inform a 10 m vertical target and a 150 m central opening on sufficiently wide crossings. These are simulation defaults above sampled water, not surveyed fairways, local high-water levels or jurisdiction-specific navigation clearances.
 
-The hangar and its equipment disappear outside the camera's horizontal streaming radius; clouds fade at the same boundary. Free flight moves the audio listener, not the radio. The radio fades to silence by 120 metres without losing its tuning.
+The workshop, boat and free cameras share a horizontal view radius. Around Budapest, terrain and water remain fully visible for about 8.2 km, then fade into the current sky over the next 1.6 km. Clouds use the same fade band. These distances vary with latitude because the streamed tiles do. The globe view is independent. Free flight moves the audio listener, not the radio. The radio fades to silence by 120 metres without losing its tuning.
 
 Map: [OpenFreeMap](https://openfreemap.org/) © [OpenMapTiles](https://openmaptiles.org/), data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright). Heights: [Terrarium elevation tiles](https://registry.opendata.aws/terrain-tiles/). Weather: [Open-Meteo](https://open-meteo.com/). Cloud density is synthesized from layer coverage, dew point and wind, not satellite imagery. Run the executable with `--check-world-data` to test the live feeds without starting the renderer.
+
+### Airports and residential lights
+
+Airport labels, aprons, runway and taxiway geometry and references stream with the [OpenMapTiles aeroway layer](https://openmaptiles.org/docs/schema/#aeroway). Search for Budapest Ferenc Liszt International Airport in **WORLD**, then use **M** to see the layout and zoom in for taxiway names. In 3D, white runway designators face the landing direction and yellow taxiway markings follow the mapped paths.
+
+On the first runway tile a map worker fetches the [OurAirports runway catalogue](https://ourairports.com/data/) and indexes available end coordinates, identifiers, widths, displaced thresholds, surface types and lighting flags. The pavement follows the terrain. Stripe patterns, edge lights and taxiway panel placement are procedural, not individual surveyed markings. Without matching records, the renderer uses map references and estimates width (45 m runway, 18 m taxiway). Coverage depends on the source maps. Not for navigation.
+
+Windows have independent daily schedules in the 05:00–10:00 and 16:00–23:00 local time bands. Rooms can stay dark, and bright daylight suppresses lamps. Low sunlight and heavy cloud bring them on earlier. The clock uses the weather location's UTC offset, falling back to longitude until weather arrives.
 
 ### Navigation map
 
@@ -54,7 +62,7 @@ The chart streams [OpenFreeMap](https://openfreemap.org/) vector tiles independe
 
 ### Scenery and sky
 
-Open **WORLD** to set **TREE RANGE**, **3D TREES** (the distance where meshes give way to camera-facing cutouts), and **BUILDING RANGE** in metres. The defaults are 2,400 m, 300 m, and 3,200 m respectively. The local streaming radius still limits visibility. Buildings lose windows and other details at 300 m and switch to blocks at 1,100 m. The nearby interactive workshop keeps its full interior. The renderer batches instances by model rather than drawing each tree or house separately.
+Open **WORLD** to set **TREE RANGE**, **3D TREES** (the distance where meshes give way to camera-facing cutouts), and **BUILDING RANGE** in metres. The defaults are 2,400 m, 300 m, and 3,200 m respectively. Tree and building ranges can be raised to 14,000 m, subject to the local streaming radius. Buildings lose windows and other details at 300 m and switch to blocks at 1,100 m. The nearby interactive workshop keeps its full interior. The renderer batches instances by model rather than drawing each tree or house separately.
 
 The sky uses the observer's coordinates and real UTC, not the engine clock. Atmospheric extinction and scattering colour the low Sun and control when stars become visible. The star map is rotated from J2000 into the local sky; the Moon uses a truncated lunar ephemeris with observer parallax and a sunlit terminator. It is an approximation, not an eclipse predictor.
 
@@ -113,9 +121,11 @@ Open **Atmosphere** in the top strip. **ISA Altitude** sets dry-air pressure and
 
 The intake and exhaust share that ambient boundary. The carburettor meters fuel using actual inlet density: a fixed mixture setting can run rich at altitude. Temperature and density also affect air cooling, radiator capacity, propeller loads and local Mach number. Both CFD grids use the new density for flow forces and report pressure relative to the selected ambient pressure. They remain incompressible flow models. The engineer reacts to thin air, heat and cold.
 
-### Canal launch and fishing
+### River sailing and fishing
 
 From **Engine**, drag empty space to orbit toward the open hangar doors, then click the launch itself (the hull or striped canopy). The camera and sound glide from the stand to the boat before the helm controls appear. The launch has its own running engine, so a workshop test can continue while you fish.
+
+The Budapest launch faces northeast into the main channel. Press **M** to check the route. The bow, sides and stern must remain on mapped water. If the next shoreline tile is still loading, the helm shows a message and the boat holds position until it arrives. Travel is not limited to the old canal rectangle.
 
 | Action | Controls |
 | --- | --- |
@@ -139,7 +149,7 @@ The [incident waves](src/workshop/canal_waves.hpp) combine small residual harbou
 
 The water grid advects the combined wave and wake field. It advances the dispersive waves analytically and solves pressure and continuity for the remaining disturbance, so it does not count the waves twice. Short ripples are averaged over each cell but evaluated at the hull, screw and fishing float at their actual positions.
 
-The stand tests water screws submerged in still water. Aboard, [the local water solver](src/workshop/canal_water.hpp) follows the hull on a 57 × 57 grid with 0.25 m cells. It transports world-space currents, applies surface pressure and continuity, reflects flow at the quays and absorbs waves at the moving patch edges. The screw samples the upstream current relative to its moving axis. The [blade elements](src/mechanics/propeller.hpp) resolve lift and drag with annular momentum induction, including a submerged-area correction. The resulting torque loads the actual driveshaft. Thrust steers the hull and the opposite impulse drives the visible wake. This is a shallow-water approximation with an estimated section polar, not a resolved 3D cavitation or spray simulation.
+The stand tests water screws submerged in still water. Aboard, [the local water solver](src/workshop/canal_water.hpp) follows the hull on a 57 × 57 grid with 0.25 m cells. It transports world-space currents, applies surface pressure and continuity, and absorbs waves at the moving patch edges. The screw samples the upstream current relative to its moving axis. The [blade elements](src/mechanics/propeller.hpp) resolve lift and drag with annular momentum induction, including a submerged-area correction. The resulting torque loads the actual driveshaft. Thrust steers the hull and the opposite impulse drives the visible wake. This is a shallow-water approximation with an estimated section polar, not a resolved 3D cavitation or spray simulation.
 
 ### Performance profiles
 
@@ -361,7 +371,7 @@ Each source has a distance-dependent delay, attenuation and treble loss. The mix
 
 **Engineer dialogue.** The [dialogue controller](src/workshop/dialogue.hpp) triggers a greeting, gusts, stronger or prolonged winds and relief when the wind drops. With the propeller under load, try moving the engineer into the slipstream and then out of it. Four CFD samples at her shoulders and hips measure the local wind. Brief spikes are ignored, and a cooldown keeps a steady wind from repeating the same warning. The [voice synthesizer](src/audio/dialogue_voice.hpp) generates short pitched syllables as letters appear, with pauses for punctuation. The voice comes from the engineer and follows **Master**, not the radio or ambience controls.
 
-**Waterfront.** The sheltered canal has soft painted ripples and a moving patch of small gravity waves around the launch. A [mild, varying breeze](src/workshop/breeze.hpp) changes the height and period of wind ripples. The boat generates its own wake. Only the component perpendicular to the open doors enters the hall and test-stand airflow simulations; the side walls shelter the workshop from crosswind. Depth-dependent attenuation lets the submerged hull and drive show through close to the surface while deeper water stays opaque. Water, rigging and dock sounds come from the quay; quieter industrial machinery comes from the workbench. The [two CC0 recordings](assets/ambience/README.md) loop independently of the radio. **Audio → Ambience** adjusts both recordings together before the master volume.
+**Waterfront.** Mapped water has wind ripples and screen-space reflections and a moving patch of small gravity waves around the launch. A [mild, varying breeze](src/workshop/breeze.hpp) changes the height and period of wind ripples. The boat generates its own wake. Only the component perpendicular to the open doors enters the hall and test-stand airflow simulations; the side walls shelter the workshop from crosswind. Depth-dependent attenuation lets the submerged hull and drive show through close to the surface while deeper water stays opaque. Water, rigging and dock sounds come from the quay; quieter industrial machinery comes from the workbench. The [two CC0 recordings](assets/ambience/README.md) loop independently of the radio. **Audio → Ambience** adjusts both recordings together before the master volume.
 
 **Signal path.** The gas solver limits passive flow near equal pressure to prevent a false reversal on the next step. The audio thread averages adjacent flow samples, smooths them and differentiates the result to estimate radiated pressure. A 40 Hz high-pass removes drift. A windowed-sinc filter converts the exhaust to 48 kHz, keeping its history between chunks. The default 25 kHz simulation rate requires *upsampling*; settings above 48 kHz require *downsampling*. The displayed rate is the simulation rate, not the sound card rate.
 

@@ -1086,13 +1086,13 @@ namespace {
             }
             return {
                 {DialogKind::slider, "TREE RANGE", format("%.0f M", settings.scenery.trees_m),
-                    settings.scenery.trees_m, 0, 7000,
+                    settings.scenery.trees_m, 0, 14000,
                     [](Settings& s, EngineControlInput&, float v) { s.scenery.trees_m=v; }, 100},
                 {DialogKind::slider, "3D TREES", format("%.0f M", settings.scenery.treeMesh_m),
                     settings.scenery.treeMesh_m, 0, 1000,
                     [](Settings& s, EngineControlInput&, float v) { s.scenery.treeMesh_m=v; }, 25},
                 {DialogKind::slider, "BUILDING RANGE", format("%.0f M", settings.scenery.buildings_m),
-                    settings.scenery.buildings_m, 0, 7000,
+                    settings.scenery.buildings_m, 0, 14000,
                     [](Settings& s, EngineControlInput&, float v) { s.scenery.buildings_m=v; }, 100},
                 {DialogKind::button, "FLY TO", "SEARCH PLACES...", 0, 0, 1,
                     [](Settings&, EngineControlInput& input, float) { input.openPlaceSearch = true; }},

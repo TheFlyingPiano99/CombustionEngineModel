@@ -36,15 +36,19 @@
 #include <future>
 
 namespace {
-    bool downloadWorldData(const std::string& url, std::string& body) {
+    bool downloadLimited(const std::string& url, std::string& body,std::size_t limit) {
         body.clear();
         return workshop_radio::download(url, {
             [] { return false; },
-            [&body](workshop_radio::Bytes bytes) {
-                if (body.size() + bytes.size() > 2 * 1024 * 1024) return false;
+            [&body,limit](workshop_radio::Bytes bytes) {
+                if (body.size() + bytes.size() > limit) return false;
                 body.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
                 return true;
             }});
+    }
+
+    bool downloadWorldData(const std::string& url,std::string& body) {
+        return downloadLimited(url,body,2*1024*1024);
     }
 
     bool downloadVectorTile(world::TileKey key, std::string& body) {
@@ -67,7 +71,20 @@ namespace {
     bool downloadMap(world::TileKey key, world::MapData& out) {
         std::string body;
         if (!downloadVectorTile(key,body)) return false;
-        out = world::decodeMap(key,body,key.zoom==world::StreamPolicy{}.localZoom-1);
+        const bool detail=key.zoom==world::StreamPolicy{}.localZoom-1;
+        const world::aviation::Catalog* catalog=nullptr;
+        if(!detail && body.find("runway")!=body.npos) {
+            // Only tiles with runway features need the global threshold index.
+            // This runs on the map workers, never the main/render thread.
+            static const auto runways=[] {
+                std::string csv;
+                if(!downloadLimited("https://davidmegginson.github.io/ourairports-data/runways.csv",
+                                    csv,12*1024*1024)) csv.clear();
+                return world::aviation::Catalog(csv);
+            }();
+            catalog=&runways;
+        }
+        out = world::decodeMap(key,body,detail,catalog);
         return bool(out);
     }
 
@@ -115,8 +132,16 @@ namespace {
             return map->roads && map->rails && !map->buildings.empty()
                 && std::ranges::find(map->cover,world::MapTile::water)!=map->cover.end();
         });
+        auto airports=std::async(std::launch::async,[] {
+            world::MapData map;
+            if(!downloadMap(world::tileFor({47.436,19.26,0},13),map)) return false;
+            std::fprintf(stderr,"Budapest airport: %zu labels, %u runway segments (%u catalog matches), %u taxiway segments\n",
+                map->airports.size(),map->runwaySegments,map->matchedRunways,map->taxiSegments);
+            return std::ranges::any_of(map->airports,[](auto& a){return a.icao=="LHBP";}) &&
+                   map->runwaySegments && map->taxiSegments && map->matchedRunways;
+        });
         const bool validWeather = weather.get();
-        return terrain.get() && validWeather ? 0 : 1;
+        return terrain.get() && airports.get() && validWeather ? 0 : 1;
     }
 }
 #endif
@@ -502,9 +527,9 @@ int main(int argc, char** argv) {
         weather.start(engineView->workshopLocation(), downloadWorldData);
         world::TileStreamService elevationTiles([](world::TileKey tile, std::string& body) {
             return downloadWorldData(world::terrariumElevationTileUrl(tile), body);
-        }, 32, 4);
+        }, world::StreamPolicy{}.maxVisibleTiles+1, 4);
         const world::TileStreamPlanner tilePlanner;
-        world::TileStream<world::MapData> maps(downloadMap, 25, 3);
+        world::TileStream<world::MapData> maps(downloadMap, tilePlanner.settings().maxVisibleTiles, 3);
         std::vector<world::TileKey> mapKeys;
         world::MapWindow mapWindow{};
         world::MapWindow buildingWindow{};
@@ -527,10 +552,11 @@ int main(int argc, char** argv) {
                     // heights near the observer, with the central pair first.
                     const auto c=world::tileFor(engineView->terrainCenter(),tilePlanner.settings().localZoom-1);
                     int n=world::tileSide(c.zoom);
-                    mapKeys.insert(mapKeys.begin()+1,c);
+                    // Serve the local detail before distant horizon tiles.
+                    auto next=mapKeys.insert(mapKeys.begin()+1,c)+1;
                     for(int j=-1;j<=1;++j) for(int i=-1;i<=1;++i)
                         if((i || j) && c.y+j>=0 && c.y+j<n)
-                            mapKeys.push_back({c.zoom,(c.x+i+n)%n,c.y+j});
+                            next=mapKeys.insert(next,world::TileKey{c.zoom,(c.x+i+n)%n,c.y+j})+1;
                 }
                 maps.retain(mapKeys);
                 for(auto* window:{&mapWindow,&buildingWindow})

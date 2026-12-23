@@ -13,7 +13,9 @@ layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
     vec4 ambient;           // w: liquid rain intensity
     vec4 hallMin;           // w: precipitation time in seconds
     vec4 hallMax;           // w: how much of the sky reaches under the roof
-    ivec4 counts;           // flames, workshop resident, reserved, reserved
+    ivec2 counts;           // flames, workshop resident
+    float fadeStart;        // horizontal scene units
+    float farMeters;        // current perspective projection
     vec4 flamePosition[8];  // w: range
     vec4 flameColor[8];
     vec4 canalWaves[8];     // xy: wave vector, z: phase, w: amplitude in metres
@@ -21,15 +23,23 @@ layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
     vec4 moon;              // xyz: topocentric direction, w: angular radius
     vec4 lunarNorth;
     vec4 wakeBounds;        // moving solver patch, min.xy and max.xy in metres
+    vec4 rooms;             // local hour, darkness, evening flag, local day
 } lighting;
 
 #ifdef MAPPED_WATER
 // Both opaque terrain and transparent wake sample the same shoreline.
 layout(std430, set=0, binding=2) readonly buffer MapAtlas { uint cells[]; } atlas;
 
+const int atlasSide=8;
+const int atlasMask=atlasSide*512-1;
+uint mapSlot(ivec2 c) {
+    c &= atlasMask;
+    return uint((c.y/512)*atlasSide+c.x/512)*262144u;
+}
+
 uint mapCell(ivec2 c) {
-    c &= 2047;
-    uint slot=uint((c.y/512)*4+c.x/512)*262144u;
+    c &= atlasMask;
+    uint slot=mapSlot(c);
     uint i=uint((c.y%512)*512+c.x%512);
     return (atlas.cells[slot+i/4u] >> (8u*(i%4u))) & 255u;
 }
@@ -48,6 +58,15 @@ bool outsideWindow(vec3 p, vec3 eye) {
     vec2 delta=p.xy-eye.xy;
     float r=lighting.skyDirection.w;
     return r>0. && dot(delta,delta)>r*r;
+}
+
+float windowFade(vec3 p, vec3 eye) {
+    if(lighting.skyDirection.w<=0.) return 0.; // globe
+    return smoothstep(lighting.fadeStart,lighting.skyDirection.w,length(p.xy-eye.xy));
+}
+
+float viewDepth(float depth,float nearM) {
+    return nearM/(1.-depth+depth*nearM/lighting.farMeters);
 }
 
 float toonStep(float x) {
@@ -194,7 +213,7 @@ vec4 traceWater(sampler2D colorMap, sampler2D depthMap, float z, vec3 delta, flo
         vec2 uv=.5+.5*q.xy/q.z;
         ivec2 at=min(ivec2(uv*size),ivec2(size)-1);
         float depth=texelFetch(depthMap,at,0).r;
-        float gap=q.z-nearM/(1.-depth+nearM/9100.);
+        float gap=q.z-viewDepth(depth,nearM);
         if(gap>0. && depth<1. && texelFetch(colorMap,at,0).a>=0.) {
             float lo=previous,hi=t;
             for(int j=0;j<5;j++) {
@@ -203,14 +222,14 @@ vec4 traceWater(sampler2D colorMap, sampler2D depthMap, float z, vec3 delta, flo
                 uv=.5+.5*q.xy/q.z;
                 at=clamp(ivec2(uv*size),ivec2(0),ivec2(size)-1);
                 depth=texelFetch(depthMap,at,0).r;
-                if(q.z-nearM/(1.-depth+nearM/9100.)>0.) hi=mid; else lo=mid;
+                if(q.z-viewDepth(depth,nearM)>0.) hi=mid; else lo=mid;
             }
             q=origin+delta*hi;
             uv=.5+.5*q.xy/q.z;
             at=clamp(ivec2(uv*size),ivec2(0),ivec2(size)-1);
             vec4 hit=texelFetch(colorMap,at,0);
             depth=texelFetch(depthMap,at,0).r;
-            gap=q.z-nearM/(1.-depth+nearM/9100.);
+            gap=q.z-viewDepth(depth,nearM);
             if(hit.a>=0. && depth<1. && gap<.35+.016*q.z && hi>.08) {
                 vec2 edge=min(uv,1.-uv);
                 float fade=smoothstep(.0,.08,min(edge.x,edge.y))*(1.-smoothstep(220.,420.,z));

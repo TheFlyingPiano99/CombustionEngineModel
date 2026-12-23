@@ -2346,7 +2346,10 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     boatStart = boatEnd = 0;
     auto site=planetOverview ? getGlobalLocation() : locationAt(observer);
     site.height_m=observer.z/unitsPerMeter;
-    celestial=world::skyAt(site,planetWorld.now());
+    const auto now=planetWorld.now();
+    celestial=world::skyAt(site,now);
+    lighting.rooms=world::roomLighting(now,site.longitude_deg,weather.utcOffsetSeconds,celestial.sun.up,
+                                       weather.valid ? weather.cloudCover : 0.f);
     if (planetOverview) {
         buildPlanetGlobe();
         shadowCasterStart = 0;
@@ -2855,10 +2858,20 @@ Matrix EngineScene::getPropellerTransform(const EngineSceneState<float>& state) 
     return MatrixMultiply(rotorPose(state), MatrixMultiply(rotation, MatrixTranslate(offset.x, offset.y, offset.z)));
 }
 
+// Inverse of the two linear sections of each grid axis. Wake geometry and
+// ground queries must use the same cell and diagonal as the rendered mesh.
+float EngineScene::terrainIndex(float offset) const {
+    const int inner=terrainCells/6;
+    const float edge=inner*terrainSpacing;
+    const float d=std::abs(offset);
+    const float index=d<=edge ? d/terrainSpacing : inner+(d-edge)/outerSpacing;
+    return terrainCells/2+std::copysign(index,offset);
+}
+
 void EngineScene::buildTerrain() {
     if(buildingsDirty && !terrainMeshDirty && !terrainGrid.empty() && terrainLod<2) {
         houses.clear();
-        buildMapObjects(2*terrainCells*terrainSpacing/(world::StreamPolicy::halfSpanTiles*unitsPerMeter),true);
+        buildMapObjects(true);
         selectedTerrain=~std::uint64_t{};
     }
     buildingsDirty=false;
@@ -2883,10 +2896,20 @@ void EngineScene::buildTerrain() {
     const auto local = terrainFrame().toLocal(middle);
     const auto east = terrainFrame().toLocal(world::tileCoordinate(*terrainCenter, 1, .5));
     const float width = 2 * std::hypot(east.east_m-local.east_m, east.north_m-local.north_m);
+    // Keep the vertex budget fixed and concentrate samples around the 3x3
+    // detailed tiles. Both spacing transitions fall on the projection lattice.
     terrainCells = terrainLod == 0 ? 192 : 96;
-    terrainSpacing = 2*world::StreamPolicy::halfSpanTiles * width * unitsPerMeter / terrainCells;
-    terrainCorner = {local.east_m * unitsPerMeter - terrainCells * terrainSpacing / 2,
-                     local.north_m * unitsPerMeter - terrainCells * terrainSpacing / 2};
+    tileWidth_m=width;
+    gridCenter={local.east_m*unitsPerMeter,local.north_m*unitsPerMeter};
+    const int inner=terrainCells/6;
+    const float innerSpan=1.8f*width*unitsPerMeter;
+    terrainSpacing=innerSpan/inner;
+    outerSpacing=(world::StreamPolicy::halfSpanTiles*width*unitsPerMeter-innerSpan)/(terrainCells/2-inner);
+    const auto offset=[&](int i) {
+        const int index=i-terrainCells/2;
+        const int nearIndex=std::clamp(index,-inner,inner);
+        return nearIndex*terrainSpacing+(index-nearIndex)*outerSpacing;
+    };
     const int row = terrainCells + 1;
     terrainGrid.resize(row * row);
     std::vector<Vector2> atlas(row*row);
@@ -2895,12 +2918,14 @@ void EngineScene::buildTerrain() {
     // instead of letting unordered tile arrival move the entire landscape.
     const float datum = terrainReferenceSet ? terrainReference_m : coarseDockHeight.value_or(0.f) - terrainBase_m;
     const auto point = [&](int x, int y) {
-        return Vector3{terrainCorner.x + x * terrainSpacing, terrainCorner.y + y * terrainSpacing,
+        return Vector3{gridCenter.x + offset(x), gridCenter.y + offset(y),
                        terrainGrid[y * row + x]};
     };
     // Sample the smooth ENU -> Mercator transform on an 8-cell lattice.
     // Elevations remain sampled at every vertex; no geodetic solve per vertex.
     constexpr int step=8;
+    constexpr int atlasSide=world::MapTile::atlasSide;
+    constexpr int fineMask=atlasSide*4-1;
     const int side = world::tileSide(terrainCenter->zoom);
     for (int y=0;y<=terrainCells;y+=step) {
         for (int x=0;x<=terrainCells;x+=step) {
@@ -2912,8 +2937,8 @@ void EngineScene::buildTerrain() {
             int offset = key.x-terrainCenter->x;
             if (offset > side/2) offset -= side;
             if (offset < -side/2) offset += side;
-            atlas[y*row+x] = {float((terrainCenter->x&15)+offset+frac[0])*.25f,
-                              float((terrainCenter->y&15)+key.y-terrainCenter->y+frac[1])*.25f};
+            atlas[y*row+x] = {float((terrainCenter->x&fineMask)+offset+frac[0])*.25f,
+                              float((terrainCenter->y&fineMask)+key.y-terrainCenter->y+frac[1])*.25f};
         }
     }
     for (int y=0;y<=terrainCells;++y) {
@@ -2927,8 +2952,8 @@ void EngineScene::buildTerrain() {
             const auto uv=Vector2Lerp(horizontal(top*row+left),horizontal((top+step)*row+left),float(y-top)/step);
             atlas[y*row+x]=uv;
             const int ix=int(std::floor(4*uv.x)), iy=int(std::floor(4*uv.y));
-            world::TileKey key{terrainCenter->zoom, ((terrainCenter->x&~15)+ix+side)%side,
-                               std::clamp((terrainCenter->y&~15)+iy,0,side-1)};
+            world::TileKey key{terrainCenter->zoom, ((terrainCenter->x&~fineMask)+ix+side)%side,
+                               std::clamp((terrainCenter->y&~fineMask)+iy,0,side-1)};
             float u=4*uv.x-ix, v=4*uv.y-iy;
             auto it = terrainTiles.find(key);
             if (it == terrainTiles.end()) {
@@ -2944,9 +2969,9 @@ void EngineScene::buildTerrain() {
                 // water surface down into it, or flatten below-sea-level land.
                 if (height<0 && terrainCenter->zoom==world::StreamPolicy{}.localZoom) {
                     constexpr int dim=world::MapTile::side;
-                    const int mx=int(std::floor(uv.x*dim)) & (dim*4-1);
-                    const int my=int(std::floor(uv.y*dim)) & (dim*4-1);
-                    const auto& map=mapWindow[my/dim*4+mx/dim];
+                    const int mx=int(std::floor(uv.x*dim)) & (dim*atlasSide-1);
+                    const int my=int(std::floor(uv.y*dim)) & (dim*atlasSide-1);
+                    const auto& map=mapWindow[my/dim*atlasSide+mx/dim];
                     if (map && map->cover[(my%dim)*dim+mx%dim]==world::MapTile::water) height=0;
                 }
                 z = height - datum;
@@ -2963,7 +2988,7 @@ void EngineScene::buildTerrain() {
     for (int y = 0; y < terrainCells; ++y) {
         for (int x = 0; x < terrainCells; ++x) {
             const auto a = point(x,y), b = point(x+1,y), c = point(x+1,y+1), d = point(x,y+1);
-            const float slope = (std::abs(b.z-d.z) + std::abs(a.z-c.z)) / terrainSpacing;
+            const float slope = (std::abs(b.z-d.z) + std::abs(a.z-c.z)) / (.5f*(c.x-a.x+c.y-a.y));
             const float tone = std::clamp(slope * .45f, 0.f, .75f);
             const int i = y*row+x;
             auto vertex = terrainMesh.size();
@@ -2973,16 +2998,19 @@ void EngineScene::buildTerrain() {
         }
     }
     if (terrainLod < 2) {
-        buildMapObjects(width*4);
+        sceneryRange_m=std::max(lastRanges.trees_m,lastRanges.buildings_m);
+        buildMapObjects();
         buildBridges();
     }
 }
 
-void EngineScene::buildMapObjects(float parentWidth,bool buildingsOnly) {
+void EngineScene::buildMapObjects(bool buildingsOnly) {
     constexpr int side = world::MapTile::side;
-    const float radius = (world::StreamPolicy::visibleRadiusTiles+.75f)*parentWidth*.25f;
-    const float halfGrid = terrainCells*terrainSpacing*.5f;
-    const Vector2 center{terrainCorner.x+halfGrid,terrainCorner.y+halfGrid};
+    const float parentWidth=4*tileWidth_m;
+    // Don't scan woodland or generate houses across the entire horizon
+    // when the independent scenery settings only enable nearby instances.
+    const float radius=std::min(localRadius/unitsPerMeter,sceneryRange_m)+.75f*tileWidth_m;
+    const Vector2 center=gridCenter;
     for (const auto& map : mapWindow) {
         if (!map) continue;
         const auto corner = [&](float u,float v) {
@@ -3008,7 +3036,7 @@ void EngineScene::buildMapObjects(float parentWidth,bool buildingsOnly) {
                 const float h=house->height>0 ? house->height : 5.f+3*(seed%4);
                 houses.push_back({{p.x,p.y,p.z+house->bottom*unitsPerMeter,house->angle},
                     {house->length*parentWidth*.5f*unitsPerMeter,house->width*parentWidth*.5f*unitsPerMeter,
-                     (h-house->bottom)*unitsPerMeter,float(seed%101)/100}});
+                     (h-house->bottom)*unitsPerMeter,float(seed&65535)/65535}});
             } else {
                 const float h=(6.f+float(seed%10))*unitsPerMeter;
                 trees.push_back({{p.x,p.y,p.z,float(seed%360)*DEG2RAD},
@@ -3058,6 +3086,13 @@ void EngineScene::selectScenery(Vector3 eye, view_settings::Scenery ranges) {
         Vector3DistanceSqr(lastEye,eye)<4*unitsPerMeter*unitsPerMeter) return;
     lastEye=eye;
     lastRanges=ranges;
+    const float requested=std::max(ranges.trees_m,ranges.buildings_m);
+    if(requested>sceneryRange_m && !terrainGrid.empty() && terrainLod<2) {
+        sceneryRange_m=requested;
+        trees.clear();
+        houses.clear();
+        buildMapObjects();
+    }
     selectedTerrain=terrainGeneration;
     ++instanceGeneration;
     for (auto& batch:batches) batch.clear();
@@ -4348,13 +4383,13 @@ void EngineScene::evictTerrainTiles(const std::vector<world::TileKey>& visible) 
     const auto center = visible.empty() ? std::optional<world::TileKey>{} : std::optional{visible.front()};
     if (terrainCenter != center) {
         terrainMeshDirty = true;
-        localRadius = float(world::StreamPolicy{}.localRadius_m)*unitsPerMeter;
+        localRadius = float(world::StreamPolicy{}.localRadius_m)*world::StreamPolicy::fadeScale*unitsPerMeter;
         if (center && center->zoom==world::StreamPolicy{}.localZoom) {
             // Tile width varies with latitude. Leave half a tile for the
             // observer's movement between grid recentres.
             const auto east=world::LocalFrame(world::tileCenter(*center)).toLocal(world::tileCoordinate(*center,1,.5));
             const float width=2*std::hypot(east.east_m,east.north_m);
-            localRadius=std::min(localRadius,world::StreamPolicy::visibleRadiusTiles*width*unitsPerMeter);
+            localRadius=std::min(localRadius,world::StreamPolicy::outerRadiusTiles*width*unitsPerMeter);
         }
     }
     terrainCenter = center;
@@ -4395,8 +4430,8 @@ world::Geodetic EngineScene::locationAt(Vector3 position) const {
 float EngineScene::terrainHeightAt(Vector3 p) const {
     const float floor = terrainBase_m * unitsPerMeter;
     if (terrainGrid.empty()) return floor;
-    const float x = (p.x - terrainCorner.x) / terrainSpacing;
-    const float y = (p.y - terrainCorner.y) / terrainSpacing;
+    const float x = terrainIndex(p.x-gridCenter.x);
+    const float y = terrainIndex(p.y-gridCenter.y);
     if (x < 0 || y < 0 || x >= terrainCells || y >= terrainCells) return floor;
     const int row = terrainCells + 1, i = int(y) * row + int(x);
     const float tx = x - int(x), ty = y - int(y);
