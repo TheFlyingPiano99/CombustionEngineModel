@@ -9,6 +9,8 @@ layout(push_constant) uniform Camera {
 layout(location = 0) out vec3 worldPosition;
 layout(location = 1) out vec3 worldNormal;
 layout(location = 2) out vec4 surfaceColor;
+layout(location = 3) flat out uint buildingID;
+layout(location = 4) flat out int buildingSlot;
 
 void main() {
     vec4 clip = camera.viewProjection * vec4(position, 1.0);
@@ -16,4 +18,6 @@ void main() {
     worldPosition = position;
     worldNormal = normal;
     surfaceColor = material;
+    buildingID = 0u;
+    buildingSlot = -1;
 }

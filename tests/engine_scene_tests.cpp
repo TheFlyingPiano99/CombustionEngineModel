@@ -240,7 +240,82 @@ int main(int argc, char** argv) try {
     require(globalTiles.size() == 1 && globalTiles.front().zoom == 3,
             "Planet view must retain only one coarse tile instead of downloading the whole globe");
     const auto budapestTile = world::tileFor(planet.location(), 15);
+    {
+        using namespace foliage;
+        using namespace std::chrono;
+        const auto mild=climateAt({47.5,19,0}),north=climateAt({65,20,0});
+        const auto med=climateAt({38,15,0}),savanna=climateAt({-2,37,0});
+        const auto equator=climateAt({0,22,0}),south=climateAt({-47,169,0});
+        const auto census=[](Climate c,float elevation) {
+            std::array<int,foliage::count> n{};
+            for(unsigned i=0;i<2000;++i) ++n[foliage::choose(c,elevation,i)];
+            return n;
+        };
+        auto woods=census(mild,100),peak=census(mild,1700),ice=census(north,50);
+        auto beach=census(med,0),plain=census(savanna,300),jungle=census(equator,10);
+        require(woods[oak]+woods[maple]+woods[birch]>1400 && peak[fir]+peak[spruce]>1100 &&
+                ice[spruce]+ice[larch]+ice[fir]>1300,"Cold and alpine sites should favour conifers");
+        require(beach[olive]>300 && beach[stonePine]>300 && beach[cypress]>100 &&
+                plain[acacia]>500 && plain[baobab]>100 && jungle[palm]>300 && jungle[banana]>100,
+                "Distinct lowland communities should mix characteristic plants");
+        const double jan=duration<double>(sys_days{2024y/January/1}.time_since_epoch()).count();
+        const auto winter=palette(mild,jan),summer=palette(mild,jan+184*86400.);
+        const auto autumn=palette(mild,jan+295*86400.);
+        const auto diff=[](Vector4 a,Vector4 b){return std::abs(a.x-b.x)+std::abs(a.y-b.y)+std::abs(a.z-b.z);};
+        require(autumn[maple].x>2*autumn[maple].y && summer[maple].y>winter[maple].y &&
+                diff(winter[meadow],summer[meadow])>.15f && diff(summer[meadow],summer[stride+meadow])>.08f,
+                "Broadleaf and grass colours should respond to season and absolute altitude");
+        require(diff(winter[fir],summer[fir])<diff(winter[oak],summer[oak]) &&
+                diff(palette(equator,jan)[palm],palette(equator,jan+184*86400.)[palm])<.02f &&
+                diff(palette(south,jan)[oak],summer[oak])<.04f,"Respect evergreens, tropical damping and hemisphere");
+        for(int day=0;day<=366;++day) {
+            const auto a=palette(mild,jan+day*86400.-1),b=palette(mild,jan+day*86400.+1);
+            for(size_t i=0;i<a.size();++i)
+                require(diff(a[i],b[i])<.0001f,"Seasonal colours must be continuous even at leap day and New Year");
+        }
+    }
     const auto window = world::TileStreamPlanner{}.streamTiles(planet.location(), 0);
+    {
+        const auto corner=world::tileCoordinate(budapestTile,.001,.001);
+        const auto keys=world::TileStreamPlanner{}.streamTiles(corner,0);
+        const world::LocalFrame frame(corner);
+        for(int i=0;i<64;++i) {
+            const float a=2*PI*i/64;
+            const auto p=world::FloatingOrigin::fromEcef(frame.toEcef(world::LocalPosition{1000*std::cos(a),1000*std::sin(a),0}));
+            require(std::ranges::find(keys,world::tileFor(p,15))!=keys.end(),
+                    "The high-detail ring must cover a kilometre even near a Budapest tile corner");
+        }
+        require(keys.size()<=world::StreamPolicy{}.maxVisibleTiles,"Bound the extra elevation requests");
+    }
+    {
+        // A nearly diagonal route beside a locked low riverbank used to
+        // project the entire gradient onto the one remaining free vertex.
+        constexpr int n=9;
+        std::vector<Vector2> atlas;
+        std::vector<float> axis,heights;
+        auto tile=std::make_shared<world::MapTile>();
+        tile->key={13,budapestTile.x/4,budapestTile.y/4};
+        world::mvt::Routes network(tile->key);
+        int budget=10000;
+        network.add(*tile,{{246,246},{266,265.75f}},8,false,false,budget);
+        network.finish(*tile);
+        world::MapWindow maps{};
+        maps[world::MapTile::slot(tile->key)]=tile;
+        for(int y=0;y<n;++y) {
+            axis.push_back(float(y*10));
+            for(int x=0;x<n;++x) {
+                atlas.push_back({float(tile->key.x&15)+.5f+(x-4)/256.f,
+                                 float(tile->key.y&15)+.5f-(y-4)/256.f});
+                heights.push_back(y<4 ? -90.f : 20.f);
+            }
+        }
+        terrain::RoadGrade grade;
+        grade.build(maps,budapestTile,atlas,axis,[](int i){return i/n<4;});
+        grade.solve(heights,6,0,0,false);
+        require(grade.active(),"Exercise mapped road grading beside a fixed bank");
+        for(int i=0;i<n*n;++i)
+            require(grade.offset(i)==0,"A fixed bank must not create pits in a flat dry road");
+    }
     {
         const world::Geodetic here{.0001,179.9999,0}, ahead{-.0001,-179.9999,0};
         const world::TileStreamPlanner planner;
@@ -347,7 +422,7 @@ int main(int argc, char** argv) try {
         patch.advance(1.f);
         const float started=patch.sample(50,0,0);
         require(started>h && started<h+.05f,"A stalled frame must not finish the elevation blend");
-        patch.retarget(12,0,[&](int x,int y){return ridge(x+24,y)+10;},true);
+        patch.retarget(24,0,[&](int x,int y){return ridge(x+24,y)+10;},true);
         require(patch.sample(26,0,0)==started,"A moving mesh must retain in-progress world heights");
         for(int i=0;i<19;++i) patch.advance(.05f);
         require(std::abs(patch.sample(26,0,0)-h-5)<.001f,"Shifting the patch must not reset blend time");
@@ -364,6 +439,18 @@ int main(int argc, char** argv) try {
         const int side=world::tileSide(15);
         require(keys.size()<=world::StreamPolicy{}.maxVisibleTiles && keys[1]==world::tileFor(location,13),
                 "Keep the fine window bounded and prioritize the central parent");
+        const auto plan=world::planMaps(keys,location,{},28000);
+        require(plan.local.size()>=2 && plan.local[0]==keys[1] && plan.local[1]==world::tileFor(location,14),
+                "Schedule nearby footprints immediately after the central shoreline");
+        std::array<bool,std::tuple_size_v<world::SkylineWindow>> occupied{};
+        for(auto key:plan.local) if(key.zoom==13) occupied[world::skylineSlot(key)]=true;
+        require(!plan.skyline.empty() && world::planMaps(keys,location,{},0).skyline.empty(),
+                "Only request the extra skyline ring when buildings are enabled");
+        for(auto key:plan.skyline) {
+            require(key.zoom==13 && !occupied[world::skylineSlot(key)],
+                    "No duplicate local tiles or aliased skyline slots across the date line");
+            occupied[world::skylineSlot(key)]=true;
+        }
         std::array<bool,std::tuple_size_v<world::HorizonWindow>> masks{};
         for(auto key:keys) if(key.zoom==11) {
             require(!masks[world::horizonSlot(key)],"Horizon masks must not overwrite one another");
@@ -390,6 +477,10 @@ int main(int argc, char** argv) try {
             return field(26,field(10,name)+field(18,std::string{24,3}+polygon)+std::string{40,16,120,2});
         };
         auto payload=layer("building")+layer("water")+layer("park");
+        const auto skyline=world::decodeMap(window[1],payload,false,nullptr,true);
+        require(skyline && skyline->buildings.size()==1 && skyline->cover.empty() &&
+                skyline->surface.empty() && skyline->transport.empty(),
+                "Skyline tiles keep footprints without ground or transport layers");
         const auto mask=world::decodeHorizon(world::tileFor(balaton,11),payload);
         require(mask && mask->cover[256*512+256]==255 && mask->cover.front()==0 &&
                 mask->buildings.empty() && mask->transport.empty() && mask->surface.empty(),
@@ -398,11 +489,37 @@ int main(int argc, char** argv) try {
         require(tile && tile->buildings.size()==1 && tile->buildings.front().u==.5f
                 && tile->cover[256*512+256]==world::MapTile::water && tile->cover.front()==world::MapTile::land,
                 "Vector tiles decode footprints and water with priority over park");
-        auto waterLayer=[&](std::string kind) {
+        auto polygonLayer=[&](std::string name,std::string kind) {
             const auto feature=field(18,std::string{0,0})+std::string{24,3}+polygon;
-            return field(26,field(10,"water")+field(18,feature)+field(26,"class")+
+            return field(26,field(10,name)+field(18,feature)+field(26,"class")+
                          field(34,field(10,kind))+std::string{40,16,120,2});
         };
+        auto waterLayer=[&](std::string kind) {return polygonLayer("water",kind);};
+        {
+            using Tile=world::MapTile;
+            const auto city=polygonLayer("landuse","residential");
+            const auto urban=world::decodeMap(window[1],city);
+            require(urban && urban->concreteAt(256,256) && !urban->concreteAt(100,256) &&
+                    urban->wetness(256,256)==0 && urban->waterIn(0,0,511,511)==-1,
+                    "Concrete is dry and limited to the mapped settlement");
+            const auto park=world::decodeMap(window[1],city+polygonLayer("landcover","grass"));
+            const auto forest=world::decodeMap(window[1],polygonLayer("landcover","wood")+city);
+            const auto beach=world::decodeMap(window[1],polygonLayer("landcover","sand")+city);
+            const auto river=world::decodeMap(window[1],city+waterLayer("river"));
+            require(park && forest && beach && river &&
+                    park->cover[256*512+256]==Tile::grass && forest->cover[256*512+256]==Tile::trees &&
+                    !park->concreteAt(256,256) && !forest->concreteAt(256,256) &&
+                    !beach->concreteAt(256,256) && !river->concreteAt(256,256) &&
+                    river->wetness(256,256)==1 && river->surface==world::decodeMap(window[1],waterLayer("river"))->surface,
+                    "Zoning must not overwrite natural land or change the shore distance field");
+            Tile town;
+            for(int i=0;i<36;++i) town.buildings.push_back({.47f+.012f*(i%6),.47f+.012f*(i/6),.01f,.01f,0,18});
+            town.buildings.push_back({.2f,.2f,.12f,.1f,0,8});
+            world::mvt::Ground ground;
+            ground.estimate(town,1000);
+            require(ground.paved(256*512+256) && !ground.paved(102*512+102) && !ground.paved(0),
+                    "Dense blocks, but not a single large building, imply urban ground without zoning");
+        }
         auto flow=world::decodeMap(window[1],waterLayer("river"));
         auto still=world::decodeMap(window[1],waterLayer("lake")+waterLayer("river"));
         auto sea=world::decodeHorizon(world::tileFor(balaton,11),waterLayer("ocean"));
@@ -550,6 +667,10 @@ int main(int argc, char** argv) try {
                 house("height","18 m")->buildings.at(0).height==18 &&
                 std::abs(house("building:levels","4")->buildings.at(0).height-12.4f)<.01f,
                 "Map heights and level estimates are metres");
+        require(house("building","warehouse")->buildings.at(0).use==architecture::Use::industrial &&
+                house("building:use","office")->buildings.at(0).use==architecture::Use::office &&
+                house("subclass","detached")->buildings.at(0).use==architecture::Use::house,
+                "Keep recognized building uses when present in the map");
         auto tower=house("height","300 ft")->buildings.at(0);
         tower.length=.04f;
         tower.width=.02f;
@@ -561,6 +682,64 @@ int main(int argc, char** argv) try {
         require(!tower.skyscraper(1000),"A short rooftop part is not another skyscraper");
         tower={.5f,.5f,.002f,.002f,0,14};
         require(!tower.skyscraper(1000),"A tiny footprint must not turn a shed into a tower");
+    }
+    {
+        using namespace architecture;
+        require(regionAt({47.5,19,0})==continental && regionAt({60,11,0})==nordic &&
+                regionAt({38,24,0})==mediterranean && regionAt({35,139,0})==eastAsian &&
+                regionAt({40,-74,0})==northAmerican && regionAt({-23,-46,0})==latinAmerican &&
+                regionAt({30,31,0})==arid && regionAt({-1,36,0})==subSaharan &&
+                regionAt({13,100,0})==monsoon && regionAt({-34,151,0})==pacific &&
+                regionAt({28,77,0})==southAsian,"Distinguish regional building palettes");
+        const auto climate=foliage::climateAt({47,19,0});
+        Building home{.5f,.5f,.017f,.012f,0,9};
+        const auto pick=[&](Building b,District d={},float altitude=100) {
+            return design(continental,climate,altitude,d,b,1000,12345);
+        };
+        require(pick(home).use==Use::house && pick(home,{1,false}).use==Use::apartments,
+                "Dense neighbourhoods favour multi-family housing at the same dimensions");
+        require(pick(home,{},2500).highland && pick(home,{},2500).roof==gable &&
+                pick(home,{0,true},12).coastal && !pick(home,{0,true},500).coastal,
+                "Steep alpine roofs and low seaside buildings follow terrain");
+        auto hall=home;
+        hall.length=.065f;
+        require(pick(hall).use==Use::industrial,"Long, low rural structures use shed cladding");
+        hall.height=36;
+        require(pick(hall).use==Use::office && !pick(hall).tower && pick(hall).height==36,
+                "Wide mid-rise buildings keep their mapped height and get office glazing");
+        hall.use=Use::apartments;
+        require(pick(hall).use==Use::apartments,"An explicit tag overrides geometric use inference");
+        hall.height=145;
+        require(pick(hall).tower,"Slender high rises keep the tower mesh even with a residential tag");
+        std::array<bool,roofCount> seen{};
+        for(unsigned s=0;s<128;++s) for(auto r:{continental,eastAsian,arid}) {
+            auto d=design(r,climate,20,{0,true},home,1000,s);
+            seen[d.roof]=true;
+            require(roofIndex(d.identity(s,true))==d.roof && roofIndex(d.identity(s,false))==d.roof,
+                    "Packed roof index must round trip for elevated and ground parts");
+        }
+        require(std::ranges::all_of(seen,[](bool selected){return selected;}),"All roof profiles must be reachable");
+
+        world::MapWindow maps{},detail{};
+        auto west=std::make_shared<world::MapTile>(),east=std::make_shared<world::MapTile>();
+        west->key={13,8191,4000}; east->key={13,0,4000};
+        maps[world::MapTile::slot(west->key)]=west;
+        maps[world::MapTile::slot(east->key)]=east;
+        west->buildings.push_back({.99f,.5f,.04f,.04f,0,10});
+        east->cover.assign(512*512,world::MapTile::basin);
+        east->finishWater(false);
+        auto sample=[&] { return Neighbourhoods(maps,detail,1200).sample(west->key,.99f,.5f); };
+        require(sample().urban==0 && !sample().seaside,"An isolated large building and a lake are not a coastal city");
+        east->cover.assign(512*512,world::MapTile::sea);
+        east->finishWater(false);
+        for(int i=0;i<30;++i) west->buildings.push_back({.91f+.01f*(i%6),.51f+.018f*(i/6),.01f,.016f,0,18});
+        const auto city=sample();
+        require(city.seaside && city.urban>.7f,"Count developed land and see the ocean across the date line");
+        auto fine=std::make_shared<world::MapTile>();
+        fine->key={14,16383,8001};
+        fine->buildings.push_back({.98f,0,.08f,.08f,0,10});
+        detail[world::MapTile::slot(fine->key)]=fine;
+        require(sample().urban==0,"Replacement footprints do not double-count the coarse district");
     }
     require(world::tileCenter(budapestTile).valid(), "A streamed tile must have a valid globe centre");
     for (std::size_t i = 0; i < world::workshopLocations.size(); ++i) {
@@ -611,6 +790,105 @@ int main(int argc, char** argv) try {
                              Axle::trackWidth_m)<1e-5f && beam.wheels[0].vz==beam.wheels[1].vz,
                     "An extreme terrain impulse cannot stretch the axle or wind up its roll stop");
         }
+    }
+    {
+        Car t;
+        t.install(std::filesystem::path(argv[1])/"danube-t4.xml");
+        t.driving=true;
+        t.heading=0;
+        int samples=0;
+        std::array<float,4> heights{};
+        const auto road=[&](float x,float y) {
+            ++samples;
+            return Car::Ground{heights[(x<t.x?2:0)+(y<t.y?1:0)],0,true};
+        };
+        // A single bad corner must not rebase the entire chassis. Vary
+        // frame times so the same sample can span many physics steps.
+        float excursion=0;
+        for(int i=0;i<32;++i) {
+            heights={};
+            if(i%2==0) heights[(i/2)%4]=i%8<4?18.f:-18.f;
+            t.advance(i%3==0?.065f:.012f,{},road);
+            excursion=std::max(excursion,std::abs(t.body.z));
+        }
+        require(samples==4*32,"Dry collision handling should sample each wheel just once per frame");
+        heights={};
+        t.settle(4);
+        t.advance(.02f,{},road);
+        const float inFlight=t.body.z;
+        float bottom=0,rebound=0,hub=1;
+        for(int i=0;i<120;++i) {
+            t.advance(.02f,{},road);
+            bottom=std::min(bottom,t.body.z);
+            rebound=std::max(rebound,t.body.vz);
+            for(const auto& axle:t.axles) for(const auto& w:axle.wheels) hub=std::min(hub,w.z);
+        }
+        std::cout<<"T4 ground: spike excursion "<<excursion<<" m, drop "<<inFlight
+                 <<" m, bottom "<<bottom<<" m, lowest hub "<<hub<<" m, rebound "<<rebound<<" m/s"<<std::endl;
+        require(excursion<.12f,"A bad contact cannot throw the truck to the mean terrain height");
+        require(inFlight>3.98f && inFlight<4,"Lost support should allow free fall, not snap to the ground");
+        require(bottom>-.32f && hub>.33f && rebound<1.6f &&
+                std::abs(t.body.z)<.02f && std::abs(t.body.vz)<.05f,
+                "A hard landing must respect tire and suspension travel and settle without launching");
+
+        // A persistent tile correction must carry every wheel without
+        // kicking the chassis, while a genuine short step must articulate it.
+        heights.fill(12);
+        for(int i=0;i<5;++i) t.advance(.02f,{},road);
+        require(std::abs(t.body.z-12)<.02f && std::abs(t.body.vz)<.08f,
+                "A sustained rise under all four wheels must rebase without a spring impulse");
+        heights={12.20f,12.12f,12.08f,12};
+        for(int i=0;i<75;++i) t.advance(.02f,{},road);
+        require(t.body.pitch>.02f && t.body.roll>.025f && std::abs(t.body.vz)<.04f,
+                "Small obstacles and cambers must still articulate the suspension");
+        heights[0]=23;
+        for(int i=0;i<15;++i) t.advance(.04f,{},road);
+        require(t.blocked && std::abs(t.body.z-12.1f)<.05f && std::abs(t.body.roll)<.12f,
+                "A ledge taller than the hub must block the tire rather than jack up the frame");
+        t.settle(0);
+        t.parking=false;
+        t.speed=16;
+        t.x=-4;
+        const auto ramp=[](float x,float y) {
+            return Car::Ground{.25f*std::clamp(x,0.f,10.f)+.04f*y,0,true};
+        };
+        for(int i=0;i<34;++i) {
+            t.advance(i%2?.012f:.04f,{},ramp);
+            require(!t.blocked && std::abs(t.body.roll)<.2f && t.body.vz<6,
+                    "A real uphill grade must not become a wall or launch the truck");
+        }
+        require(t.x>7 && t.body.z>1.5f,"The contact plane must keep up with a moving truck on a grade");
+
+        // Drive off a cliff. Once the rear tires clear the edge the
+        // distant valley floor must not affect the trajectory at all.
+        t.park();
+        t.settle(0);
+        t.driving=true;
+        t.parking=false;
+        t.x=-4;
+        t.heading=0;
+        t.speed=16;
+        const auto cliff=[](float x,float) {
+            return Car::Ground{x<0?0.f:-200.f,0,true};
+        };
+        for(int i=0;i<100;++i) {
+            t.advance(.06f,{},cliff);
+            if(i<10) continue;
+            require(t.x>2 && !t.blocked,"Truck must clear the edge with forward momentum");
+            for(const auto& axle:t.axles) for(const auto& w:axle.wheels)
+                require(w.tire.normal==0,"Airborne wheels cannot receive support from the valley floor");
+        }
+        std::cout<<"T4 cliff: "<<t.body.z<<" m, "<<t.body.vz<<" m/s"<<std::endl;
+        require(t.body.z<-145 && t.body.z>-175 && t.body.vz<-52 && t.body.vz>-59,
+                "The truck must continue accelerating under gravity for the entire fall");
+        float bounce=0;
+        for(int i=0;i<160;++i) {
+            t.advance(.02f,{},cliff);
+            bounce=std::max(bounce,t.body.vz);
+        }
+        std::cout<<"T4 cliff landing: "<<t.body.z<<" m, peak rebound "<<bounce<<" m/s"<<std::endl;
+        require(bounce<3 && std::abs(t.body.z+200)<.08f && std::abs(t.body.vz)<.1f,
+                "Even a high fall should end in ground contact without a second launch");
     }
     {
         Car t;
@@ -1423,6 +1701,13 @@ int main(int argc, char** argv) try {
                         "A delayed water mask must not expose seafloor below the neighbouring terrain");
                 scene->setMapWindow(openWater);
                 scene->build(state);
+                require(std::abs(scene->terrainHeightAt(flight)-base+490*u)<.02f,
+                        "A below-sea-level inland water mask must not raise the terrain");
+                auto marine=std::make_shared<world::MapTile>(*channel);
+                marine->ocean.assign(marine->cover.size(),true);
+                openWater[world::MapTile::slot(marine->key)]=marine;
+                scene->setMapWindow(openWater);
+                scene->build(state);
                 require(std::abs(scene->terrainHeightAt(flight)-base+100*u)<.02f,
                         "Mapped seafloor must be drawn at sea level relative to the dock");
                 auto dry=std::make_shared<world::MapTile>();
@@ -1433,6 +1718,71 @@ int main(int argc, char** argv) try {
                 scene->build(state);
                 require(std::abs(scene->terrainHeightAt(flight)-base+490*u)<.02f,
                         "Confirmed land below sea level must keep its elevation");
+                {
+                    auto plaza=std::make_shared<world::MapTile>(*dry);
+                    plaza->surface.assign(plaza->cover.size(),world::MapTile::concrete);
+                    const auto uv=world::tileUv(plaza->key,scene->locationAt(flight));
+                    const float x=float(uv[0])*512,y=float(uv[1])*512;
+                    basin[world::MapTile::slot(plaza->key)]=plaza;
+                    scene->setMapWindow(basin);
+                    require(scene->truckSurface(east,north).paved,"Concrete uses paved tire contact even away from roads");
+                    auto track=std::make_shared<world::MapTile>(*plaza);
+                    world::mvt::Routes network(track->key);
+                    int budget=10000;
+                    network.add(*track,{{x-10,y},{x+10,y}},5,false,false,budget,0,{.unpaved=true});
+                    network.finish(*track);
+                    basin[world::MapTile::slot(track->key)]=track;
+                    scene->setMapWindow(basin);
+                    require(!scene->truckSurface(east,north).paved,"An explicit dirt track overrides urban ground");
+                    basin[world::MapTile::slot(dry->key)]=dry;
+                    scene->setMapWindow(basin);
+                    require(!scene->truckSurface(east,north).paved,"Unmarked rural ground remains soft");
+                }
+                {
+                    // A steep planar hillside, with a longitudinal component
+                    // that must survive grading. Sample the actual contact
+                    // query, not just the centreline or averaged normals.
+                    scene->setTerrainTile({moved.front(),2,{520,660,220,360}});
+                    scene->build(state);
+                    const auto h=[&](float x,float y) {
+                        return scene->terrainHeightAt({(east+x)*u,(north+y)*u,0})/u;
+                    };
+                    const auto cross=h(2,2)-h(2,-2);
+                    const auto along=h(20,0)-h(-20,0);
+                    const float hillside=h(0,90),shoulder=h(0,20);
+                    require(cross>.8f && along>3,"Test hillside must be steep along and across the road");
+                    for(int kind=0;kind<3;++kind) {
+                        const bool rail=kind!=0,diagonal=kind==2;
+                        auto route=std::make_shared<world::MapTile>();
+                        route->key=moved[1];
+                        const auto uv=world::tileUv(route->key,scene->locationAt(flight));
+                        const float x=float(uv[0])*512,y=float(uv[1])*512;
+                        world::mvt::Routes network(route->key);
+                        int budget=100000;
+                        const float dy=diagonal ? 20.f : 0.f;
+                        network.add(*route,{{x-20,y-dy},{x+20,y+dy}},rail?4:9,rail,false,budget);
+                        network.finish(*route);
+                        basin[world::MapTile::slot(route->key)]=route;
+                        scene->setMapWindow(basin);
+                        scene->build(state);
+                        const auto section=[&](float a,float b) {
+                            return diagonal ? h((a+b)*.70710678f,(b-a)*.70710678f) : h(a,b);
+                        };
+                        for(int j=-20;j<=20;++j) for(int k=-3;k<3;++k)
+                            require(std::abs(section(j,(k+1)*.5f)-section(j,k*.5f))<=.0501f,
+                                    "Road and rail crossfall must not exceed ten percent");
+                        if(diagonal) continue;
+                        require(std::abs(h(20,0)-h(-20,0)-along)<.25f &&
+                                std::abs(h(0,90)-hillside)<.01f && std::abs(h(0,20)-shoulder)>.01f,
+                                "Keep longitudinal grade and blend the shoulder back to unmodified terrain");
+                        require(std::abs(scene->truckSurface(east,north).height-h(0,0))<.001f,
+                                "Tires must use the graded surface");
+                        for(const auto& v:scene->terrainVertices())
+                            if(std::abs(v.position.x-flight.x)<25*u && std::abs(v.position.y-flight.y)<25*u)
+                                require(std::abs(v.position.z-scene->terrainHeightAt(v.position))<.002f,
+                                        "Road mesh and contact samples must agree at shared vertices");
+                    }
+                }
                 scene->setMapWindow({});
                 scene->setTerrainTile({moved.front(), 2, {155,155,155,155}});
                 scene->build(state);
@@ -1475,8 +1825,12 @@ int main(int argc, char** argv) try {
                     require(std::abs(last-old-6*u)<.02f &&
                             scene->terrainUpload(revision).second<scene->terrainVertices().size(),
                             "Late detail must converge using only local vertex uploads");
-                    scene->truck=std::move(parked);
                     scene->setTerrainTile({moved.front(),2,{155,155,155,155}});
+                    scene->build(state,nullptr,.016f);
+                    scene->build(state,nullptr,.05f);
+                    require(scene->terrainHeightAt(flight)<last && std::abs(scene->truckPosition().z-last)<.01f,
+                            "Streaming lower terrain must not drag the chassis down before gravity acts");
+                    scene->truck=std::move(parked);
                     scene->build(state);
                 }
                 for(auto key:moved) if(key.zoom==13)
@@ -1505,6 +1859,84 @@ int main(int argc, char** argv) try {
                 world::MapWindow maps{};
                 maps[world::MapTile::slot(tile->key)]=tile;
                 const auto grid=scene->terrainVertices().size();
+                {
+                    auto meadow=std::make_shared<world::MapTile>(*tile);
+                    for(int y=0;y<4;++y) for(int x=0;x<4;++x)
+                        meadow->cover[cell+y*side+x]=world::MapTile::grass;
+                    auto field=maps;
+                    field[world::MapTile::slot(tile->key)]=meadow;
+                    scene->setMapWindow(field);
+                    scene->build(state);
+                    Vector3 eye{flight.x,flight.y,scene->terrainHeightAt(flight)+u};
+                    const auto& grass=scene->instances();
+                    scene->selectScenery(eye,{});
+                    const auto& close=grass[EngineScene::grassClose];
+                    require(!close.empty() && grass[EngineScene::grassCard].empty(),
+                            "A mapped meadow needs blade patches rather than close billboards");
+                    const auto patch=close.front();
+                    require((patch.positionAngle.z>0 || patch.positionAngle.w>0) &&
+                        std::abs(patch.sizeTint.x-scene->terrainHeightAt(
+                            {patch.positionAngle.x,patch.positionAngle.y,0}))<.01f,
+                        "A populated patch must sit on the current terrain mesh");
+                    const auto revision=scene->instanceRevision();
+                    scene->selectScenery(eye,{});
+                    require(scene->instanceRevision()==revision,"Wind must not require new grass buffers");
+                    bool feathered=false;
+                    for(const auto& item:close) for(float word:{item.positionAngle.z,item.positionAngle.w}) {
+                        require(word>=0 && word<=16777215.f && std::floor(word)==word,
+                                "Grass cover lattice must be exact in a float attribute");
+                        for(int shift=0;shift<24;shift+=3) {
+                            const auto density=(unsigned(word)>>shift)&3u;
+                            feathered|=density==1 || density==2;
+                        }
+                    }
+                    require(feathered,"A meadow boundary must include fractional root coverage");
+                    eye.x=flight.x+90*u;
+                    scene->selectScenery(eye,{});
+                    require(close.empty() && !grass[EngineScene::grassBlade].empty() &&
+                            grass[EngineScene::grassTuft].empty(),"Keep mesh blades throughout the extended middle band");
+                    eye.x=flight.x+190*u;
+                    scene->selectScenery(eye,{});
+                    require(!grass[EngineScene::grassTuft].empty() && grass[EngineScene::grassCard].empty() &&
+                            close.empty() && grass[EngineScene::grassBlade].empty(),
+                            "Dense fine tufts must replace the simple blade meshes");
+                    eye.x=flight.x+400*u;
+                    scene->selectScenery(eye,{});
+                    require(!grass[EngineScene::grassCard].empty() &&
+                            close.empty(),"Only grouped grass cards beyond the mesh band");
+                    for(float range:{1100.f,2900.f}) {
+                        eye.x=flight.x+range*u;
+                        scene->selectScenery(eye,{});
+                        require(grass[EngineScene::grassCard].empty() && grass[EngineScene::grassTuft].empty() &&
+                                !grass[EngineScene::grassFarEdge].empty(),"A small meadow needs outer cards up to 3 km");
+                    }
+                    eye.x=flight.x+3100*u;
+                    scene->selectScenery(eye,{});
+                    require(grass[EngineScene::grassFarEdge].empty() && grass[EngineScene::grassFar].empty(),
+                            "Do not submit grass beyond the three kilometre range");
+                    eye.x=flight.x;
+                    eye.z+=400*u;
+                    scene->selectScenery(eye,{});
+                    require(!grass[EngineScene::grassCard].empty() && close.empty(),
+                            "Flying directly above a meadow must use camera distance, not just ground range");
+                    auto bare=std::make_shared<world::MapTile>();
+                    bare->key=meadow->key;
+                    field[world::MapTile::slot(tile->key)]=bare;
+                    scene->setMapWindow(field);
+                    scene->build(state);
+                    scene->selectScenery(eye,{});
+                    require(grass[EngineScene::grassCard].empty(),"Replacing land cover must invalidate grass masks");
+                    scene->setMapWindow(maps);
+                    scene->build(state);
+                    eye.z=scene->terrainHeightAt(flight)+u;
+                    scene->selectScenery(eye,{});
+                    require(!close.empty(),"Mapped woodland must include ground cover");
+                    scene->setMapWindow({});
+                    scene->build(state);
+                    scene->selectScenery(eye,{});
+                    for(int i=EngineScene::grassClose;i<=EngineScene::grassFar;++i)
+                        require(grass[i].empty(),"Do not retain grass from evicted tiles");
+                }
                 const auto [firstShadow,countShadow]=scene->shadowTerrain(flight.y,sun_shadow::levels.front().radius);
                 require(countShadow>0 && countShadow<grid && firstShadow+countShadow<=grid &&
                         scene->terrainVertices()[firstShadow].position.y<=flight.y &&
@@ -1514,33 +1946,75 @@ int main(int argc, char** argv) try {
                 scene->build(state);
                 scene->selectScenery(flight,{});
                 const auto& batches=scene->instances();
-                require(scene->terrainVertices().size()==grid && batches[EngineScene::detailedHouse].size()==1 &&
-                        batches[EngineScene::solidTree].size()==4,"A 4x4 woodland patch should have four detailed trees");
-                const auto closeTrees=batches[EngineScene::solidTree];
-                const auto house=batches[EngineScene::detailedHouse].front().positionAngle;
+                const auto nearTrees=[&] {
+                    std::vector<EngineScene::Instance> result;
+                    for(int i=EngineScene::solidTree;i<EngineScene::treeCard;++i)
+                        for(auto item:batches[i]) {
+                            require(int(item.sizeTint.w)==i-EngineScene::solidTree,"Tree must use its selected model");
+                            result.push_back(item);
+                        }
+                    return result;
+                };
+                const auto housesAt=[&](int lod) {
+                    std::vector<EngineScene::Instance> result;
+                    for(int i=0;i<architecture::roofCount;++i) for(auto item:batches[lod+i]) {
+                        require(architecture::roofIndex(item.sizeTint.w)==i,"House must use its selected roof mesh");
+                        result.push_back(item);
+                    }
+                    return result;
+                };
+                require(scene->terrainVertices().size()==grid && housesAt(EngineScene::detailedHouse).size()==1 &&
+                        nearTrees().size()==4,"A 4x4 woodland patch should have four detailed trees");
+                const auto closeTrees=nearTrees();
+                const auto nearHome=housesAt(EngineScene::detailedHouse).front();
+                const auto house=nearHome.positionAngle;
                 auto viewHouse=[&](float distance) {
                     scene->selectScenery({house.x+distance*u,house.y,house.z},{});
                 };
-                viewHouse(670);
-                require(batches[EngineScene::detailedHouse].size()==1,"Keep detailed houses to 675 m");
-                viewHouse(680);
-                require(batches[EngineScene::roofHouse].size()==1 && batches[EngineScene::treeCard].size()==4 &&
-                        batches[EngineScene::solidTree].empty(),"Distant trees must be billboards only");
-                viewHouse(2470);
-                require(batches[EngineScene::roofHouse].size()==1,"Keep shaped roofs to 2475 m");
-                viewHouse(2480);
-                require(batches[EngineScene::blockHouse].size()==1,"Far buildings should be simple blocks");
+                viewHouse(1345);
+                require(housesAt(EngineScene::detailedHouse).size()==1,"Keep detailed houses to 1350 m");
+                viewHouse(1355);
+                require(housesAt(EngineScene::roofHouse).size()==1 && batches[EngineScene::treeCard].size()==4 &&
+                        nearTrees().empty(),"Distant trees must be billboards only");
+                viewHouse(4945);
+                require(housesAt(EngineScene::roofHouse).size()==1 &&
+                        housesAt(EngineScene::roofHouse).front().sizeTint.w==nearHome.sizeTint.w,
+                        "Keep shaped roofs and room identity to 4950 m");
+                viewHouse(4955);
+                require(batches[EngineScene::blockHouse].size()==1 &&
+                        batches[EngineScene::blockHouse].front().sizeTint.w==nearHome.sizeTint.w,
+                        "Far buildings should keep their style on a simple block");
+                const auto faceHouse=[&](float distance,float direction) {
+                    Vector3 eye{house.x+distance*u,house.y,house.z};
+                    auto vp=MatrixMultiply(MatrixLookAt(eye,Vector3Add(eye,{direction,0,0}),{0,0,1}),
+                                           MatrixPerspective(.65,1.6,.25,40000*u));
+                    scene->selectScenery(eye,{},&vp);
+                };
+                faceHouse(5500,1);
+                require(batches[EngineScene::blockHouse].empty(),"Do not submit a city behind the camera");
+                faceHouse(5500,-1);
+                require(batches[EngineScene::blockHouse].size()==1,"Turning back restores visible buildings");
+                faceHouse(400,1);
+                require(housesAt(EngineScene::detailedHouse).size()==1,"Retain off-screen sun casters");
                 viewHouse(7195);
-                require(batches[EngineScene::blockHouse].size()==1,"Keep blocks to 7200 m by default");
+                require(batches[EngineScene::blockHouse].size()==1 && batches[EngineScene::houseCard].empty(),
+                        "Keep solid blocks up to the skyline transition");
                 viewHouse(7205);
-                require(batches[EngineScene::blockHouse].empty(),"Cull buildings beyond the new default");
+                require(batches[EngineScene::blockHouse].empty() && batches[EngineScene::houseCard].size()==1 &&
+                        Vector4Equals(batches[EngineScene::houseCard].front().sizeTint,nearHome.sizeTint),
+                        "A skyline card replaces the block without losing dimensions or facade identity");
+                viewHouse(14395);
+                require(batches[EngineScene::houseCard].size()==1,"Keep the skyline to 14400 m by default");
+                viewHouse(14405);
+                require(batches[EngineScene::houseCard].empty(),"Cull buildings beyond the new default");
                 viewHouse(9500);
                 const auto& cards=batches[EngineScene::treeCard];
-                require(cards.size()==closeTrees.size() && batches[EngineScene::solidTree].empty() &&
+                require(cards.size()==closeTrees.size() && nearTrees().empty() &&
                         scene->shadowCardCount()==0,"Keep all distant trees as instanced cards without shadow meshes");
                 for(std::size_t k=0;k<cards.size();++k) {
-                    require(Vector4Equals(cards[k].positionAngle,closeTrees[k].positionAngle) &&
-                            Vector4Equals(cards[k].sizeTint,closeTrees[k].sizeTint),
+                    require(std::ranges::any_of(closeTrees,[&](auto& t) {
+                            return Vector4Equals(cards[k].positionAngle,t.positionAngle) &&
+                                   Vector4Equals(cards[k].sizeTint,t.sizeTint); }),
                             "Mesh and card must share placement, scale and tint");
                 }
                 viewHouse(9700);
@@ -1549,13 +2023,73 @@ int main(int argc, char** argv) try {
                 scene->selectScenery(flight,{0,0,0});
                 require(std::ranges::all_of(batches,empty),"Zero range hides all scenery");
                 const auto models=EngineScene::sceneryModels();
+                require(models[EngineScene::grassClose].size()==3200*9 &&
+                        models[EngineScene::grassBlade].size()==3200*3 &&
+                        models[EngineScene::grassClose].front().normal.y>=.03f &&
+                        models[EngineScene::grassTuft].size()==16*6 && models[EngineScene::grassCard].size()==4*6 &&
+                        models[EngineScene::grassFarEdge].size()==16*6 && models[EngineScene::grassFar].size()==4*6 &&
+                        models[EngineScene::grassFar].front().material.y==20,
+                        "Keep 3200 wide blades per patch or their equivalent in dense cards");
+                for(int i=EngineScene::grassClose;i<EngineScene::grassCard;++i)
+                    require(models[i].size()>models[i+1].size(),"Grass LOD must reduce vertex work");
                 require(!models[EngineScene::shadowTree].empty() &&
                         models[EngineScene::shadowTree].size()*10<models[EngineScene::solidTree].size(),
                         "Distant shadow trees must use a cheap volumetric proxy");
-                require(models[EngineScene::treeCard].size()==6 &&
-                        models[EngineScene::detailedHouse].size()>models[EngineScene::roofHouse].size() &&
-                        models[EngineScene::roofHouse].size()>models[EngineScene::blockHouse].size(),
-                        "Each LOD must reduce vertex work");
+                require(models[EngineScene::treeCard].size()==6,"A tree card needs just two triangles");
+                require(models[EngineScene::houseCard].size()==6 && models[EngineScene::towerCard].size()==6,
+                        "Both skyline models need just two triangles");
+                for(int species=0;species<foliage::count;++species) {
+                    const auto& tree=models[EngineScene::solidTree+species];
+                    size_t leaves=0,wood=0;
+                    for(const auto& v:tree) {
+                        const auto p=v.position;
+                        if(!(p.z>=-.05f && p.z<=1.05f && p.x*p.x+p.y*p.y<=1.1f*1.1f))
+                            throw std::runtime_error("Tree "+std::to_string(species)+" exceeds billboard bounds at "+
+                                std::to_string(p.x)+", "+std::to_string(p.y)+", "+std::to_string(p.z));
+                        require(std::abs(Vector3LengthSqr(v.normal)-1.f)<.001f,"Tree normals must be finite unit vectors");
+                        leaves+=v.material.w==-4.25f;
+                        wood+=v.material.w==-4.125f;
+                    }
+                    require(wood>0 && leaves>0 && wood+leaves==tree.size() && tree.size()<=3200*3,
+                            "Every tree uses plant materials and stays within the instanced mesh budget");
+                }
+                EngineScene::IndexedScenery indexed;
+                for(int i=0;i<EngineScene::lodCount;++i) {
+                    const auto first=indexed.indices.size(),base=indexed.vertices.size();
+                    indexed.append(models[i]);
+                    require(indexed.indices.size()-first==models[i].size(),"Keep all scenery triangles");
+                    if(i==EngineScene::treeCard || i==EngineScene::houseCard || i==EngineScene::towerCard ||
+                       i>=EngineScene::grassTuft)
+                        require(indexed.vertices.size()-base==models[i].size()/6*4,"Only four transforms per card");
+                    if(i==EngineScene::grassClose)
+                        require(indexed.vertices.size()-base==models[i].size()/9*5,"Share the articulated ribbon joints");
+                    for(size_t j=0;j<models[i].size();++j) {
+                        const auto& original=models[i][j];
+                        const auto& packed=indexed.vertices.at(indexed.indices[first+j]);
+                        require(Vector3Equals(original.position,packed.position) && Vector3Equals(original.normal,packed.normal) &&
+                                Vector4Equals(original.material,packed.material) && original.part==packed.part,
+                                "Indexing must preserve all vertex attributes and winding");
+                    }
+                }
+                for(int i=0;i<architecture::roofCount;++i) {
+                    require(models[EngineScene::detailedHouse+i].size()>models[EngineScene::roofHouse+i].size() &&
+                            models[EngineScene::roofHouse+i].size()>models[EngineScene::blockHouse].size(),
+                            "Each building LOD must reduce vertex work");
+                }
+                for(int i=EngineScene::detailedHouse;i<=EngineScene::blockHouse;++i) {
+                    int walls=0;
+                    float peak=0;
+                    for(auto v:models[i]) {
+                        peak=std::max(peak,v.position.z);
+                        require(Vector3Length(v.normal)>.99f,"No degenerate roof faces");
+                        if(v.material.w==-6) {
+                            require(Vector3DotProduct(v.position,v.normal)>.99f,"Windows face outwards");
+                            ++walls;
+                        }
+                    }
+                    require(walls==24 && peak==(i==EngineScene::blockHouse ? 1.f : 2.f),
+                            "Four lit walls and a roof that reaches mapped height at every LOD");
+                }
                 require(models[EngineScene::detailedTower].size()>models[EngineScene::steppedTower].size() &&
                         models[EngineScene::steppedTower].size()>models[EngineScene::distantTower].size(),
                         "A tower must lose setback geometry with distance");
@@ -1574,22 +2108,101 @@ int main(int argc, char** argv) try {
                     }
                     require(roof==1 && windows>=24,"All tower LODs keep the full height and four lit facades");
                 }
-                const auto card=EngineScene::bakeTree(models[EngineScene::solidTree]);
-                auto opaque=std::ranges::count_if(card,[](auto pixel){return pixel.a!=0;});
-                require(models[EngineScene::solidTree].size()>1500 && opaque>5000 &&
-                        opaque<50000 && !card.front().a,"Tree impostor must be a cutout of the branching model");
+                using Atlas=EngineScene::PlantAtlas;
+                const auto atlas=EngineScene::foliageAtlas(models,.36f);
+                require(atlas.pixels.size()==Atlas::layerPixels*Atlas::layers && Atlas::views==17 &&
+                        Atlas::bearings==8 && Atlas::assets==20 && Atlas::buildings==6 && Atlas::layers<=256 &&
+                        Atlas::interval==std::chrono::minutes(5),"Two rings plus a pole per asset, refreshed off-thread");
+                constexpr int n=Atlas::side;
+                std::array<bool,Atlas::frames> seen{};
+                for(int asset=0;asset<Atlas::assets+Atlas::buildings;++asset) {
+                    const auto capture=[&](int view) {
+                        const int frame=Atlas::frame(asset,view);
+                        return atlas.pixels.data()+Atlas::layer(frame)*Atlas::layerPixels+Atlas::offset(frame);
+                    };
+                    for(int view=0;view<Atlas::views;++view) {
+                        const int frame=Atlas::frame(asset,view);
+                        require(frame>=0 && frame<Atlas::frames && !seen[frame],"Each view has a unique atlas address");
+                        seen[frame]=true;
+                        const bool packed=frame>=Atlas::fullLayers;
+                        const int width=packed ? n/2 : n;
+                        const auto* p=capture(view);
+                        int opaque=0,up=0,roof=0;
+                        for(int y=0;y<width;++y) for(int x=0;x<width;++x) {
+                            const int k=y*n*Atlas::planes+x;
+                            opaque+=p[k].a>0;
+                            up+=p[k].a && p[k+n].b>150;
+                            roof+=p[k].a && p[k].r;
+                        }
+                        require(opaque>40,"Every capture must contain geometry");
+                        if(view==16 && asset>=Atlas::assets)
+                            require(up>200 && roof>200,"Aerial buildings must expose their actual roof geometry");
+                        if(packed) {
+                            const int tile=(frame-Atlas::fullLayers)&3;
+                            const auto* last=atlas.pixels.data()+(Atlas::layer(frame)+1)*Atlas::layerPixels-15;
+                            require(last[6*(tile/2)+tile%2].a,"Every packed view survives to its own 1x1 mip");
+                        }
+                    }
+                    // Equal opaque counts need not mean identical views.
+                    // Compare the actual projected depths, including roofs.
+                    const auto* pole=capture(16);
+                    for(int bearing=0;bearing<Atlas::bearings;++bearing) {
+                        const auto* tilted=capture(8+bearing);
+                        int changed=0;
+                        for(int y=0;y<n/2;++y) for(int x=0;x<n/2;++x) {
+                            const int k=y*n*Atlas::planes+x;
+                            changed+=pole[k].b!=tilted[k].b;
+                        }
+                        require(changed>40,"Each elevated view must be distinct from the pole");
+                    }
+                }
+                for(int asset=0;asset<Atlas::assets;++asset) for(int view=0;view<8;++view) {
+                    const auto* p=atlas.pixels.data()+(asset*8+view)*Atlas::layerPixels;
+                    const auto* next=atlas.pixels.data()+(asset*8+(view+1)%8)*Atlas::layerPixels;
+                    int opaque=0,wood=0,leaves=0,casters=0,different=0,sloped=0;
+                    for(int y=0;y<n;++y) for(int x=0;x<n;++x) {
+                        const int k=y*n*Atlas::planes+x;
+                        opaque+=p[k].a>0;
+                        wood+=p[k].a && p[k].g;
+                        leaves+=p[k].a && p[k].r;
+                        sloped+=p[k].a && std::abs(int(p[k+n].r)-128)>4;
+                        casters+=p[k+2*n].a && p[k+2*n].r;
+                        different+=p[k].b!=next[k].b;
+                    }
+                    require(opaque>300 && opaque<n*n && leaves>100 && wood>0 && sloped>10,
+                            "Capture cutouts with distinct materials and surface normals");
+                    require(different>100 && casters>100,"Each direction must capture geometry and light-space depth");
+                    require(p[Atlas::layerPixels-3].a && p[Atlas::layerPixels-1].a,
+                            "Coverage must survive down to the last view and shadow mip");
+                }
+                const auto overhead=EngineScene::foliageAtlas(models,1.f);
+                int changedDepth=0;
+                for(int y=0;y<n;++y) for(int x=0;x<n;++x) {
+                    const int k=y*n*Atlas::planes+x;
+                    require(atlas.pixels[k].b==overhead.pixels[k].b,"Light motion cannot rotate the camera cutout");
+                    changedDepth+=atlas.pixels[k+2*n].r!=overhead.pixels[k+2*n].r;
+                }
+                require(changedDepth>100,"A higher sun must change the projected canopy shadows");
                 auto detail=std::make_shared<world::MapTile>();
                 detail->key=world::tileFor(scene->locationAt(flight),14);
                 auto part=world::tileUv(detail->key,scene->locationAt(flight));
                 detail->buildings.push_back({float(part[0]),float(part[1]),.02f,.01f,0,45,5});
                 world::MapWindow parts{};
                 parts[world::MapTile::slot(detail->key)]=detail;
+                scene->setMapWindow({},parts);
+                scene->build(state);
+                scene->selectScenery(flight,{});
+                require(housesAt(EngineScene::detailedHouse).size()==1,
+                        "A nearby detail tile can render before its shoreline arrives");
+                scene->setMapWindow(maps);
+                scene->build(state);
                 auto before=scene->terrainRevision();
                 scene->setMapWindow(maps,parts);
                 scene->build(state);
                 scene->selectScenery(flight,{});
-                require(before==scene->terrainRevision() && batches[EngineScene::detailedHouse].size()==1 &&
-                        std::abs(batches[EngineScene::detailedHouse][0].sizeTint.z-40*u)<.01f,
+                const auto raised=housesAt(EngineScene::detailedHouse);
+                require(before==scene->terrainRevision() && raised.size()==1 && raised.front().sizeTint.w<0 &&
+                        std::abs(raised.front().sizeTint.z-40*u)<.01f,
                         "Detailed parts replace parent buildings without rebuilding terrain");
                 auto high=std::make_shared<world::MapTile>(*detail);
                 high->buildings.front().height=365;
@@ -1597,25 +2210,28 @@ int main(int argc, char** argv) try {
                 scene->setMapWindow(maps,parts);
                 scene->build(state);
                 scene->selectScenery(flight,{});
-                require(batches[EngineScene::detailedHouse].empty() && batches[EngineScene::detailedTower].size()==1 &&
+                require(housesAt(EngineScene::detailedHouse).empty() && batches[EngineScene::detailedTower].size()==1 &&
                         std::abs(batches[EngineScene::detailedTower].front().sizeTint.z-360*u)<.01f,
                         "A streamed height change must replace rather than overlay the parent house");
                 const auto foot=batches[EngineScene::detailedTower].front().positionAngle;
                 const Vector3 crown{foot.x,foot.y,foot.z+360*u};
                 scene->selectScenery(crown,{});
                 require(batches[EngineScene::detailedTower].size()==1,"Close to a tower top still needs full detail");
-                scene->selectScenery(Vector3Add(crown,{670*u,0,0}),{});
+                scene->selectScenery(Vector3Add(crown,{1345*u,0,0}),{});
                 require(batches[EngineScene::detailedTower].size()==1,"Tower detail should match houses");
-                scene->selectScenery(Vector3Add(crown,{2470*u,0,0}),{});
+                scene->selectScenery(Vector3Add(crown,{4945*u,0,0}),{});
                 require(batches[EngineScene::steppedTower].size()==1,"Mid-range skyscraper LOD");
                 scene->selectScenery(Vector3Add(crown,{7195*u,0,0}),{});
                 require(batches[EngineScene::distantTower].size()==1,"Distant skyscraper LOD");
-                scene->selectScenery(Vector3Add(crown,{7205*u,0,0}),{});
-                require(batches[EngineScene::distantTower].empty(),"Cull towers beyond 7200 m by default");
+                scene->selectScenery(Vector3Add(crown,{14395*u,0,0}),{});
+                require(batches[EngineScene::towerCard].size()==1 && batches[EngineScene::distantTower].empty(),
+                        "Skyscraper skyline uses cards rather than submitting both models");
+                scene->selectScenery(Vector3Add(crown,{14405*u,0,0}),{});
+                require(batches[EngineScene::towerCard].empty(),"Cull towers beyond 14400 m by default");
                 scene->setMapWindow(maps,{});
                 scene->build(state);
                 scene->selectScenery(flight,{});
-                require(batches[EngineScene::detailedTower].empty() && batches[EngineScene::detailedHouse].size()==1,
+                require(batches[EngineScene::detailedTower].empty() && housesAt(EngineScene::detailedHouse).size()==1,
                         "Unloading height detail must remove the tower and restore only the fallback footprint");
                 auto crossing=std::make_shared<world::MapTile>();
                 crossing->key=tile->key;
@@ -1782,6 +2398,28 @@ int main(int argc, char** argv) try {
                         "Double only the coarse fade and cutoff around Balaton");
                 require(std::abs(scene->terrainHeightAt({0,-14000*u,0})-level-40*u)<.1f*u,
                         "Sample the far shore from the horizon tiles");
+                {
+                    // This footprint is outside the ground atlas but within
+                    // the default building range on the opposite bank.
+                    const auto site=scene->locationAt({0,-14000*u,0});
+                    const auto key=world::tileFor(site,13);
+                    const auto plan=world::planMaps(shores,balaton,{},14400);
+                    require(std::ranges::find(plan.skyline,key)!=plan.skyline.end(),
+                            "Request buildings beyond the ground-detail window at Balaton");
+                    auto farTile=std::make_shared<world::MapTile>();
+                    farTile->key=key;
+                    farTile->cover.clear();
+                    const auto uv=world::tileUv(key,site);
+                    farTile->buildings.push_back({float(uv[0]),float(uv[1]),.01f,.005f,0,12});
+                    world::SkylineWindow skyline{};
+                    skyline[world::skylineSlot(key)]=farTile;
+                    scene->setMapWindow({},{},{},skyline);
+                    scene->build(state);
+                    scene->selectScenery({0,0,level},{});
+                    const auto& cards=scene->instances()[EngineScene::houseCard];
+                    require(cards.size()==1 && std::abs(cards.front().positionAngle.z-level-40*u)<.1f*u,
+                            "Anchor instanced skyline cards to the distant terrain");
+                }
                 for(int i=0;i<32;++i) {
                     const float r=.99f*scene->terrainRadius(),a=i*PI/16;
                     require(std::abs(scene->terrainHeightAt({r*std::cos(a),r*std::sin(a),0})-level-40*u)<.1f*u,
@@ -1814,7 +2452,7 @@ int main(int argc, char** argv) try {
                     };
                     facing(1);
                     require(cards.size()==64 && scene->shadowCardCount()==0 &&
-                            batches[EngineScene::solidTree].empty(),"Full woodland density on a distant ridge");
+                            nearTrees().empty(),"Full woodland density on a distant ridge");
                     auto revision=scene->instanceRevision();
                     facing(1);
                     require(revision==scene->instanceRevision(),"Stationary forests must reuse the instance upload");
@@ -1842,14 +2480,23 @@ int main(int argc, char** argv) try {
                     canal->finishWater(false);
                     world::MapWindow maps{};
                     maps[world::MapTile::slot(canal->key)]=canal;
+                    scene->setMapWindow({});
+                    scene->build(state);
+                    std::vector<float> hillside;
+                    for(const auto& v:scene->terrainVertices()) hillside.push_back(v.position.z);
+                    std::vector<float> section;
+                    for(int x=-1400;x<=1400;x+=50) section.push_back(scene->terrainHeightAt({x*u,770*u,0}));
+                    require(std::ranges::max(section)-std::ranges::min(section)>30*u,
+                            "Canal test must span a real change in terrain elevation");
                     scene->setMapWindow(maps);
                     scene->build(state);
-                    const float h=scene->terrainHeightAt({0,770*u,0});
+                    require(hillside.size()==scene->terrainVertices().size(),"The water mask must not change mesh LOD");
+                    for(size_t i=0;i<hillside.size();++i)
+                        require(std::abs(scene->terrainVertices()[i].position.z-hillside[i])<.002f,
+                                "Adding a narrow canal must not cut or lift terrain, even at coarse LODs");
                     for(int x=-1400;x<=1400;x+=50)
-                        require(std::abs(scene->terrainHeightAt({x*u,770*u,0})-h)<.002f,
-                                "Water between coarse grid samples must not climb a hillside");
-                    require(scene->terrainHeightAt({1200*u,0,0})>h+30*u,
-                            "Leveling a thin canal must leave the adjacent hillside intact");
+                        require(std::abs(scene->terrainHeightAt({x*u,770*u,0})-section[(x+1400)/50])<.002f,
+                                "The contact surface must follow the same unaltered hillside");
                 }
                 // A mountain that becomes the flight origin has a local
                 // height near zero but must still be above the snowline.
@@ -1896,15 +2543,16 @@ int main(int argc, char** argv) try {
                 for(int i=0;i<10;++i) scene->build(state,nullptr,.05f);
                 const float surface=scene->terrainHeightAt({});
                 int wetCorners=0;
+                float relief=0;
                 for(const auto& v:scene->terrainVertices()) {
                     if(std::hypot(v.position.x,v.position.y)>300*u ||
                        !world::tileContains(lake->key,scene->locationAt(v.position))) continue;
-                    require(std::abs(v.position.z-surface)<.002f &&
-                            std::abs(scene->terrainHeightAt(v.position)-surface)<.002f,
-                            "During a DEM blend the rendered lake and physics must share one level");
+                    relief=std::max(relief,std::abs(v.position.z-surface));
+                    require(std::abs(scene->terrainHeightAt(v.position)-v.position.z)<.002f,
+                            "During a DEM blend lake rendering and contacts share the same spline knots");
                     ++wetCorners;
                 }
-                require(wetCorners>100,"Exercise the level water constraint over many spline cells");
+                require(wetCorners>100 && relief>.1f*u,"A wet mask must not flatten the local elevation samples");
                 const Vector3 dive{0,0,surface-2*u};
                 const float bottom=surface-scene->waterDepthAt(dive)*u;
                 const auto& bed=scene->submergedBed(dive);
@@ -1936,6 +2584,56 @@ int main(int argc, char** argv) try {
                         std::abs(scene->locationAt({}).latitude_deg-home.latitude_deg)<1e-6,"Return restores the dock");
                 scene->teleportWorkshop(0);
                 require(!scene->terrainCalibrated(), "Teleport must reset the datum");
+                // Restore the default ranges before submitting the first
+                // worker job, not halfway through the late-footprint test.
+                scene->selectScenery({},{});
+                scene->enableTerrainWorker();
+                scene->setFlightOrigin(summit);
+                scene->evictTerrainTiles(alpine);
+                scene->setTerrainTile({alpine.front(),2,{4500,4500,4500,4500}});
+                scene->build(state,nullptr,.016f);
+                scene->setFlightOrigin(target);
+                scene->evictTerrainTiles(remote);
+                scene->setTerrainTile({remote.front(),2,{30,30,30,30}});
+                auto lawn=std::make_shared<world::MapTile>();
+                lawn->key=remote[1];
+                std::ranges::fill(lawn->cover,world::MapTile::grass);
+                window[world::MapTile::slot(lawn->key)]=lawn;
+                scene->setMapWindow(window);
+                const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+                while(scene->terrainVertices().empty() && std::chrono::steady_clock::now()<deadline) {
+                    scene->build(state,nullptr,.016f);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                require(!scene->terrainVertices().empty() &&
+                        std::abs(scene->terrainHeightAt({})-base)<.02f*u,
+                        "Publish a completed terrain job after a teleport");
+                scene->selectScenery({0,0,base+u},{});
+                require(!scene->instances()[EngineScene::grassClose].empty(),
+                        "Publish only the destination terrain and its prepared grass masks");
+                const auto groundRevision=scene->terrainRevision();
+                auto closeTile=std::make_shared<world::MapTile>();
+                closeTile->key=world::tileFor(target,14);
+                closeTile->buildings.push_back({.5f,.5f,.01f,.005f,0,12});
+                world::MapWindow closeWindow{};
+                closeWindow[world::MapTile::slot(closeTile->key)]=closeTile;
+                scene->setMapWindow(window,closeWindow);
+                const auto timeout=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+                const auto hasHouse=[&] {
+                    for(int i=EngineScene::detailedHouse;i<=EngineScene::houseCard;++i)
+                        if(!scene->instances()[i].empty()) return true;
+                    return false;
+                };
+                do {
+                    scene->build(state,nullptr,.016f);
+                    scene->selectScenery({0,0,base+u},{});
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                } while(!hasHouse() && std::chrono::steady_clock::now()<timeout);
+                require(hasHouse(),"Publish late buildings on the scenery worker");
+                require(scene->terrainRevision()==groundRevision,"Late buildings must not replace terrain");
+                require(!scene->instances()[EngineScene::grassClose].empty(),"Keep grass when adding buildings");
+                scene->setFlightOrigin(std::nullopt);
+                scene->build(state);
             }
             require(hasShaft(*scene, *shaft), "Output shaft missing from rotor");
             std::vector<Matrix> transforms;

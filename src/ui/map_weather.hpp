@@ -9,14 +9,16 @@ namespace navigation {
 // Keep wind in east/north components all the way through interpolation.
 // Averaging compass bearings would reverse a flow straddling north.
 struct Conditions {
-    float clouds,temperature,east,north;
+    float clouds,temperature,east,north,precipitation;
     explicit Conditions(const world::WeatherSample& s)
-        :clouds(s.cloudCover),temperature(s.temperature_C),east(s.windEast_m_s),north(s.windNorth_m_s) {}
+        :clouds(s.cloudCover),temperature(s.temperature_C),east(s.windEast_m_s),north(s.windNorth_m_s),
+         precipitation(s.precipitation_mm_h) {}
     static Conditions mix(Conditions a,Conditions b,float t) {
         a.clouds=std::lerp(a.clouds,b.clouds,t);
         a.temperature=std::lerp(a.temperature,b.temperature,t);
         a.east=std::lerp(a.east,b.east,t);
         a.north=std::lerp(a.north,b.north,t);
+        a.precipitation=std::lerp(a.precipitation,b.precipitation,t);
         return a;
     }
 };
@@ -44,7 +46,7 @@ struct WeatherGrid {
 
 class MapWeather {
 public:
-    enum class Layer { clouds,wind,temperature };
+    enum class Layer { clouds,wind,temperature,precipitation };
     Layer layer=Layer::clouds;
     bool enabled=false;
     WeatherGrid::Fetch fetch;

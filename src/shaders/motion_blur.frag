@@ -57,7 +57,9 @@ float hash(uvec3 v) {
 // Depth is affine across a projected plane. Opposing taps cancel its slope,
 // leaving an ink edge on the near side and a short contact shade in recesses.
 // Run once, before glass and shutter accumulation, not per moving sub-frame.
-vec3 inkAndContact(ivec2 p, vec3 base) {
+vec3 inkAndContact(ivec2 p, vec4 surface) {
+    vec3 base=surface.rgb;
+    if(surface.a>=plantRangeBase) return base;
     float z = texelFetch(sceneDepth, p, 0).r;
     if (z >= 1.0) return base;
     ivec2 last = textureSize(sceneDepth, 0) - 1;
@@ -317,7 +319,7 @@ vec3 underwater(ivec2 p,vec3 ray,vec4 surface,float depth) {
         }
         color=mix(color,reflection,fresnel);
     } else if(hit<90.) {
-        color=inkAndContact(p,surface.rgb);
+        color=inkAndContact(p,surface);
         if(blend.hasGlass!=0u) {
             vec4 glass=texelFetch(glassLayer,p,0);
             color=glass.rgb+(1.-glass.a)*color;
@@ -373,14 +375,15 @@ void main() {
         if(lighting.truck.w>0. || lighting.lantern[0].position.w>0.) {
             background+=.16*(truckLight(pWorld,n)+lanternLight(pWorld,n));
         }
-    } else background=inkAndContact(p,surface.rgb);
+    } else background=inkAndContact(p,surface);
     float range=36000.;
     if (depth<1. && lighting.skyDirection.w>0.) {
         // Decode engine_scene.frag's distance tag. Character pixels have
         // unit alpha and are confined to the immediate workshop.
         float tag=abs(surface.a);
         bool terrain=tag>1.;
-        float km=terrain ? tag-1. : 1./max(tag,.0001)-1.;
+        float km=surface.a>=plantRangeBase ? (tag-plantRangeBase)/plantRangeScale :
+                 terrain ? tag-1. : 1./max(tag,.0001)-1.;
         range=1000.*km;
         // Leave the workshop untouched, including the moving layers below.
         if (range>20.)

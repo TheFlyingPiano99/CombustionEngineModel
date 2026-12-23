@@ -3,14 +3,16 @@ Vector3 EngineScene::truckPosition() const {
 }
 
 namespace {
-bool pavementAt(const world::MapTile& tile,world::Geodetic geo) {
+bool routeAt(const world::MapTile& tile,Vector2 p,float clearance=0) {
     using Routes=world::mvt::Routes;
     using Tile=world::MapTile;
     const auto& data=tile.transport;
-    if(data.empty()) return false;
-    auto uv=world::tileUv(tile.key,geo);
-    Vector2 p{float(uv[0]*Tile::side),float(uv[1]*Tile::side)};
-    int x=std::min(int(p.x),Tile::side-1),y=std::min(int(p.y),Tile::side-1);
+    const int x=std::clamp(int(p.x),0,Tile::side-1),y=std::clamp(int(p.y),0,Tile::side-1);
+    // Grass-clearance queries only need routes. Tire contacts also use
+    // the same dry concrete code as the terrain shader, unless overridden
+    // by a mapped soft track.
+    bool paved=clearance==0 && tile.concreteAt(x,y);
+    if(data.empty()) return paved;
     auto mask=data[Routes::header-1];
     unsigned cell=y*Tile::side+x;
     if(mask && ((data[mask+cell/16]>>(2*(cell%16)))&3)) return true;
@@ -18,13 +20,17 @@ bool pavementAt(const world::MapTile& tile,world::Geodetic geo) {
     float scale=std::bit_cast<float>(data[Routes::header-2]);
     for(unsigned i=0;i<(bin&255);++i) {
         unsigned at=data[(bin>>8)+i],flags=data[at+2];
-        if(flags&(256|Routes::soft)) continue;
+        const bool soft=(flags&(256|Routes::soft))!=0;
+        if(clearance==0 && soft && !paved) continue;
         auto a=Routes::unpack(data[at]),b=Routes::unpack(data[at+1]);
         Vector2 d{b.x-a.x,b.y-a.y},q{p.x-a.x,p.y-a.y};
         float t=std::clamp(Vector2DotProduct(q,d)/std::max(.0001f,Vector2LengthSqr(d)),0.f,1.f);
-        if(Vector2Distance(q,Vector2Scale(d,t))*scale<=(flags&255)*.5f) return true;
+        if(Vector2Distance(q,Vector2Scale(d,t))*scale<=(flags&255)*.5f+clearance) {
+            if(clearance>0 || !soft) return true;
+            paved=false;
+        }
     }
-    return false;
+    return paved;
 }
 }
 
@@ -57,8 +63,9 @@ Car::Ground EngineScene::truckSurface(float x,float y) const {
     const float rain=rainIntensity();
     if(std::abs(x-Car::homeX)<4.2f && std::abs(y-Car::homeY)<2.9f)
         return {h+.04f,rain,true};
-    if(x>hall.aft_m-1.6f && x<hall.fore_m+1.6f && std::abs(y)<hall.halfWidth_m+1.2f)
-        return {truck.body.z,rain,true,true};
+    if(x>hall.aft_m-1.6f && x<hall.fore_m+1.6f && std::abs(y)<hall.halfWidth_m+1.2f &&
+       truck.body.z<=hall.floor_m+hall.ridge_m)
+        return {h,rain,true,true};
     // A mapped deck takes precedence over its underlying water. Ignore
     // elevated roads when approaching underneath from the flood plain.
     for(const auto& deck:truckDecks) {
@@ -83,7 +90,9 @@ Car::Ground EngineScene::truckSurface(float x,float y) const {
     const auto pavement=[&](const world::MapWindow& maps,int zoom) {
         auto key=world::tileFor(geo,zoom);
         const auto& tile=maps[world::MapTile::slot(key)];
-        return tile && tile->key==key && pavementAt(*tile,geo);
+        if(!tile || tile->key!=key) return false;
+        const auto uv=world::tileUv(key,geo);
+        return routeAt(*tile,{float(uv[0]*world::MapTile::side),float(uv[1]*world::MapTile::side)});
     };
     bool near=false;
     if(const float depth=bottomDepth(geo,near);depth>0) return {h-depth,.62f,false,false,depth,true};

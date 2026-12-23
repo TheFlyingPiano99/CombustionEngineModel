@@ -1,0 +1,191 @@
+// A 4x4 coverage lattice spans a whole instance, including its edges.
+// Each sample stores two bits of density and one of woodland tint. Two
+// 24-bit integers fit exactly in the existing pair of instance floats.
+void EngineScene::selectGrass(Vector3 eye,const std::array<Vector4,4>& planes,bool warm) {
+    using Tile=world::MapTile;
+    if(terrainMesh.empty() || !meshOrigin || meshOrigin->zoom!=world::StreamPolicy{}.localZoom || planetOverview ||
+       std::ranges::none_of(mapWindow,[](const auto& t){return bool(t);})) return;
+    constexpr float u=unitsPerMeter;
+    constexpr int wrap=world::StreamPolicy::horizonSpan*16-1;
+    const int baseX=(meshOrigin->x&~wrap)/4,baseY=(meshOrigin->y&~wrap)/4;
+    const auto cover=[&](GrassCache& cache,Vector2 uv,float east,float north) -> unsigned {
+        const int x=int(std::floor(uv.x)),y=int(std::floor(uv.y));
+        const world::TileKey key{13,(baseX+x+8192)%8192,baseY+y};
+        cache.cover[Tile::slot(key)]=true;
+        const auto& tile=mapWindow[Tile::slot(key)];
+        if(!tile || tile->key!=key || tile->cover.empty()) return 0;
+        constexpr int n=Tile::side;
+        const Vector2 p{(uv.x-x)*n,(uv.y-y)*n};
+        const int ix=int(p.x),iy=int(p.y);
+        if(renderWorkshop && ((east>hall.aft_m-1 && east<hall.fore_m+1 && std::abs(north)<hall.halfWidth_m+1) ||
+            (std::abs(east-Car::homeX)<5 && std::abs(north-Car::homeY)<3.7f))) return 0;
+
+        // A tensor quadratic B-spline on cell centres, as in landWeights.
+        // Interpolate *membership*, never the numeric class identifiers.
+        const auto weights=[](float f) {
+            return std::array{.5f*(1-f)*(1-f),.5f+f*(1-f),.5f*f*f};
+        };
+        const auto wx=weights(p.x-ix),wy=weights(p.y-iy);
+        float grass=0,forest=0;
+        bool wet=false;
+        for(int j=0;j<3;++j) for(int i=0;i<3;++i) {
+            int tx=ix+i-1,ty=iy+j-1;
+            const auto* src=tile.get();
+            if(unsigned(tx)>=n || unsigned(ty)>=n) {
+                cache.cover[Tile::slot({13,key.x+(tx>=n)-(tx<0),key.y+(ty>=n)-(ty<0)})]=true;
+                src=world::mapAt(mapWindow,key,tx,ty);
+                if(!src || src->cover.empty()) continue;
+            }
+            const auto kind=src->cover[ty*n+tx];
+            if(kind==Tile::grass) grass+=wx[i]*wy[j];
+            if(kind==Tile::trees) forest+=wx[i]*wy[j];
+            wet|=kind==Tile::water;
+        }
+        const unsigned density=unsigned(std::clamp((grass+forest-.20f)*5.f+.5f,0.f,3.f));
+        if(!density || (wet && world::waterCoverage(mapWindow,*tile,p.x,p.y)>.25f) ||
+           routeAt(*tile,p,.9f)) return 0;
+        const int i=p.x>=n/2,j=p.y>=n/2;
+        const world::TileKey child{14,2*key.x+i,2*key.y+j};
+        cache.detail[Tile::slot(child)]=true;
+        const auto& fine=buildingWindow[Tile::slot(child)];
+        if(fine && fine->key==child && routeAt(*fine,{2*p.x-n*i,2*p.y-n*j},.9f)) return 0;
+        return density|(forest>grass ? 4u : 0u);
+    };
+    // Sample the rendered triangles, not a second approximation to the DEM.
+    const auto sample=[&](float x,float y) {
+        const auto* v=&terrainMesh[6*(int(y)*terrainCells+int(x))];
+        const float fx=x-int(x),fy=y-int(y);
+        const auto point=[&](int i){return Vector3{v[i].material.x,v[i].material.y,v[i].position.z};};
+        return Vector3Add(Vector3Scale(point(0),1-std::max(fx,fy)),
+            Vector3Add(Vector3Scale(point(2),std::min(fx,fy)),Vector3Scale(point(fx>fy?1:5),std::abs(fx-fy))));
+    };
+    const float snow=localSnowLine_m()*u;
+    // The outer ring uses sixteen times fewer instances per square metre.
+    // Warm both caches on the terrain worker, including a grid-snap margin.
+    for(int layer=0;layer<2;++layer) {
+        const bool coarse=layer!=0;
+        auto& cache=grassCaches[layer];
+        auto& masks=cache.masks;
+        constexpr auto unknown=~std::uint64_t{0};
+        const int cacheSide=coarse ? 352 : 512;
+        const float metres=coarse ? 20.f : 5.f,step=metres*u;
+        const float reach=coarse ? (warm ? 3220.f : 3020.f) : (warm ? 1250.f : 1070.f);
+        const int radius=int(reach/metres);
+        const int cx=int(std::floor(eye.x/step)),cy=int(std::floor(eye.y/step));
+        if(terrainBack && masks.empty()) continue;
+        const int sx=cx-int(cache.origin.x),sy=cy-int(cache.origin.y);
+        const int margin=cacheSide/2-radius-1;
+        if(!terrainBack && (masks.empty() || std::abs(sx)>margin || std::abs(sy)>margin)) {
+            if(warm && !masks.empty() && std::abs(sx)<cacheSide && std::abs(sy)<cacheSide) {
+                std::vector<std::uint64_t> next(masks.size(),unknown);
+                for(int y=std::max(0,-sy);y<cacheSide-std::max(0,sy);++y)
+                    std::copy_n(masks.begin()+(y+sy)*cacheSide+std::max(0,sx),cacheSide-std::abs(sx),
+                                next.begin()+y*cacheSide+std::max(0,-sx));
+                masks.swap(next);
+            } else {
+                masks.assign(cacheSide*cacheSide,unknown);
+                cache.cover={};
+                cache.detail={};
+            }
+            cache.origin={float(cx),float(cy)};
+        }
+        std::array<float,512> xs,ys;
+        for(int i=0;i<2*radius+2;++i) {
+            xs[i]=terrainIndex((cx+i-radius)*step-gridCenter.x);
+            ys[i]=terrainIndex((cy+i-radius)*step-gridCenter.y);
+        }
+        for(int j=0;j<=2*radius;++j) {
+            if(ys[j]<0 || ys[j+1]>=terrainCells) continue;
+            const int y=cy+j-radius,my=y-int(cache.origin.y)+cacheSide/2;
+            if(my<0 || my>=cacheSide) continue;
+            const float py=y*step,dy=py+.5f*step-eye.y;
+            for(int i=0;i<=2*radius;++i) {
+                if(xs[i]<0 || xs[i+1]>=terrainCells) continue;
+                const int x=cx+i-radius,mx=x-int(cache.origin.x)+cacheSide/2;
+                if(mx<0 || mx>=cacheSide) continue;
+                auto& bits=masks[my*cacheSide+mx];
+                if(!bits || (warm && bits!=unknown) || (terrainBack && bits==unknown)) continue;
+                const float px=x*step,dx=px+.5f*step-eye.x;
+                const float horizontal=dx*dx+dy*dy;
+                if(horizontal>reach*reach*u*u) continue;
+                const auto a=sample(xs[i],ys[j]);
+                const float dz=a.z-eye.z;
+                const float distance=std::sqrt(horizontal+dz*dz)/u;
+                if(!warm) {
+                    if(distance>reach || a.z>snow+50*u) continue;
+                    const float guard=(2*metres+.06f*distance)*u;
+                    if(std::ranges::any_of(planes,[&](Vector4 p){
+                        return p.x*px+p.y*py+p.z*a.z+p.w < -guard;
+                    })) continue;
+                    // Decide once per aligned 20 m group. All sixteen inner
+                    // patches use the same test as their outer replacement.
+                    const int gx=coarse ? x : (x>>2),gy=coarse ? y : (y>>2);
+                    const int left=coarse ? i : i-(x&3),bottom=coarse ? j : j-(y&3);
+                    if(left<0 || bottom<0 || xs[left]<0 || ys[bottom]<0) continue;
+                    const float z=coarse ? a.z : sample(xs[left],ys[bottom]).z;
+                    const Vector3 center{(20*gx+10)*u,(20*gy+10)*u,z};
+                    const unsigned hash=world::mixBits(unsigned(gx)*73856093u ^ unsigned(gy)*19349663u);
+                    const float change=(976.f+(hash&63))*u;
+                    if((Vector3DistanceSqr(center,eye)>=change*change)!=coarse) continue;
+                }
+                const auto b=sample(xs[i+1],ys[j]),c=sample(xs[i+1],ys[j+1]),d=sample(xs[i],ys[j+1]);
+                if(bits==unknown) {
+                    bits=0;
+                    for(int k=0;k<16;++k) {
+                        const float s=(k&3)/3.f,t=(k>>2)/3.f;
+                        const auto uv=Vector3Lerp(Vector3Lerp(a,b,s),Vector3Lerp(d,c,s),t);
+                        bits|=std::uint64_t(cover(cache,{uv.x,uv.y},metres*(x+s),metres*(y+t)))<<(3*k);
+                    }
+                    if(warm || !bits) continue;
+                }
+                constexpr auto mask=0xffffffu;
+                const Instance patch{{px,py,float(bits&mask),float(bits>>24)},{a.z,b.z,c.z,d.z}};
+                const auto stagger=world::mixBits(unsigned(x)*73856093u ^ unsigned(y)*19349663u);
+                const bool uniform=bits==0x6db6db6db6dbULL || bits==0xffffffffffffULL;
+                const float ribbonRange=38.f+2*(stagger&7);
+                const auto model=coarse ? (uniform ? grassFar : grassFarEdge) :
+                                 distance<ribbonRange ? grassClose :
+                                 distance<3*ribbonRange ? grassBlade :
+                                 distance<250 || !uniform ? grassTuft : grassCard;
+                batches[model].push_back(patch);
+            }
+        }
+    }
+}
+
+void EngineScene::grassModels(std::array<Mesh,lodCount>& models) {
+    // Stratify the full population into the same 4 x 4 regions used
+    // by the cards. Width is in metres, not a distance-dependent scale.
+    auto& blades=models[grassClose];
+    for(unsigned i=0;i<3200;++i) {
+        const auto bits=world::mixBits(i+597u);
+        const float x=(i%4+float(bits&65535)/65536.f)/4;
+        const float y=((i/4)%4+float(bits>>16)/65536.f)/4;
+        const float seed=float(world::mixBits(bits)&65535)/65536.f;
+        const auto v=[&](float side,float z) {
+            return EngineSceneVertex{{x,y,z},{side,.032f,seed},{0,0,0,-12}};
+        };
+        smoothQuad(blades,v(-1,0),v(1,0),v(.65f,.52f),v(-.65f,.52f));
+        blades.insert(blades.end(),{v(-.65f,.52f),v(.65f,.52f),v(0,1)});
+        // The middle band keeps every root and animated tip. A slightly
+        // wider base matches the projected area of the articulated ribbon.
+        auto& simple=models[grassBlade];
+        simple.insert(simple.end(),{v(-1.17f,0),v(1.17f,0),v(0,1)});
+    }
+    const auto cards=[&](SceneryLod model,int count,float span) {
+        for(int y=0;y<count;++y) for(int x=0;x<count;++x) {
+            // The shader scatters each tuft independently within its stratum.
+            const float seed=float(world::mixBits(y*count+x+173u)&65535)/65536.f;
+            const auto v=[&](float side,float z) {
+                return EngineSceneVertex{{(x+.5f)/count,(y+.5f)/count,z},{side,span/count,seed},
+                                         {float(foliage::count+model-grassTuft),span,0,-13}};
+            };
+            smoothQuad(models[model],v(-1,0),v(1,0),v(1,1),v(-1,1));
+        }
+    };
+    cards(grassTuft,4,5);
+    cards(grassCard,2,5);
+    cards(grassFarEdge,4,20);
+    cards(grassFar,2,20);
+    static_assert(grassFar-grassTuft+1==PlantAtlas::grasses);
+}

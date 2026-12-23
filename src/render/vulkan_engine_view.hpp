@@ -51,10 +51,11 @@ public:
     void setDepthWindow(const world::DepthWindow& depths);
     void setMapPreload(std::size_t loaded, std::size_t total);
     void setMapWindow(const world::MapWindow& maps,const world::MapWindow& detail,
-                      const world::HorizonWindow& horizon);
+                       const world::HorizonWindow& horizon,const world::SkylineWindow& skyline);
+    float buildingRange_m() const;
     void setChartSource(world::TileStreamService::Fetcher fetch,world::WeatherService::Fetcher weather);
     static world::TerrainTile decodeElevationTile(world::TileKey tile, const std::string& png);
-    bool setElevationTile(world::TileKey tile, const std::string& png);
+    void setElevationTile(world::ElevationData tile);
     void evictTerrainTiles(const std::vector<world::TileKey>& visible);
     void setTerrainLod(int lod);
     double terrainCameraDistance_m() const;

@@ -39,6 +39,28 @@ struct Axle {
         wheels[1].vz=speed-vertical;
     }
 
+    // At full tire crush, resolve overlap as position error, never as
+    // upward velocity. A correction at one end must still respect the
+    // rigid beam's articulation limit.
+    void stopAtGround() {
+        constexpr float radius=Tire::outerRadius_m-Tire::maxCompression_m;
+        if(wheels[0].z>=wheels[0].groundZ+radius && wheels[1].z>=wheels[1].groundZ+radius) return;
+        for(auto& wheel:wheels) {
+            const float floor=wheel.groundZ+radius;
+            if(wheel.z>=floor) continue;
+            wheel.z=floor;
+            wheel.vz=std::max(0.f,wheel.vz);
+        }
+        const int high=wheels[0].z>wheels[1].z?0:1;
+        auto& upper=wheels[high];
+        auto& low=wheels[1-high];
+        const float limit=upper.z-trackWidth_m*std::sin(maxRoll);
+        if(low.z<limit) {
+            low.z=limit;
+            if(low.vz<upper.vz) low.vz=upper.vz=std::max(0.f,.5f*(low.vz+upper.vz));
+        }
+    }
+
     struct WheelFrame {
         linearalgebra::Vec3 forward, axis, up;
     };

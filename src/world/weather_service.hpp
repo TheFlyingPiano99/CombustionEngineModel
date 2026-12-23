@@ -125,8 +125,13 @@ inline WeatherSample parseOpenMeteo(std::string_view response, double observedUn
         result.midCover = std::clamp(value("cloud_cover_mid", 0)/100, 0.f, 1.f);
         result.highCover = std::clamp(value("cloud_cover_high", 0)/100, 0.f, 1.f);
     }
-    result.precipitation_mm_h = std::max(0.0f, value("precipitation", result.precipitation_mm_h));
-    result.snowfall_mm_h = std::max(0.0f, value("snowfall", result.snowfall_mm_h));
+    // Current accumulations cover the preceding interval (usually 900 s).
+    // Normalize before spatial or temporal interpolation. Older responses
+    // with no interval retain the previous hourly interpretation.
+    const float interval=value("interval",3600.f);
+    const float perHour=interval>0 ? 3600.f/interval : 1.f;
+    result.precipitation_mm_h = std::max(0.f,value("precipitation",0))*perHour;
+    result.snowfall_mm_h = std::max(0.f,value("snowfall",0))*perHour;
     result.weatherCode = int(value("weather_code", float(result.weatherCode)));
     result.valid = std::isfinite(result.temperature_C) && std::isfinite(result.pressure_kPa)
         && std::isfinite(result.windEast_m_s) && std::isfinite(result.windNorth_m_s);

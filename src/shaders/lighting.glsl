@@ -42,8 +42,11 @@ layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
     SunCascade sun[3];
     vec4 source;            // xyz: active Sun or Moon direction, w: total cloud cover
     vec4 clouds;            // xyz: layer coverage, w: low cloud base in metres
-    vec4 wind;              // xy: cloud displacement in local metres
+    vec4 wind;              // xy: cloud displacement in local metres, zw: plant bake sin/cos elevation
     vec4 immersion;         // local water plane: height m, depth m (zero in air), dz/dx, dz/dy
+    vec4 plants[36];        // two elevation bands: 16 species, meadow and forest floor
+    vec4 buildingRange;     // x: draw distance in scene units
+    vec4 arrivals[64];      // 16 x 16 z13 footprint tiles, four opacities per vector
 } lighting;
 
 #ifdef MAPPED_WATER
@@ -303,7 +306,7 @@ float shadowVisibility(vec3 p,vec3 n,float softness) {
     return mix(visible,1.,.55*softness);
 }
 
-vec3 directLight(vec3 p,vec3 n) {
+vec3 directLight(vec3 p,vec3 n,float selfVisibility) {
     if (lighting.skyDirection.w==0.) return lighting.skyColor.rgb; // globe
     float up=lighting.source.z;
     if (up<=0. || lighting.skyColor.z<=0.) return vec3(0);
@@ -314,7 +317,13 @@ vec3 directLight(vec3 p,vec3 n) {
     vec3 beam=lighting.skyColor.rgb*transmission(max(path-heights,vec2(0)));
     float clear=cloudTransmission(p);
     float softness=max(1.-clear,.65*lighting.source.w);
-    return beam*(smoothstep(0.,.02,up)*clear*shadowVisibility(p,n,softness));
+    // Impostors also receive shadows beyond the last local cascade. Take
+    // the darker visibility rather than applying a crown's shadow twice.
+    float visibility=min(shadowVisibility(p,n,softness),mix(selfVisibility,1.,.55*softness));
+    return beam*(smoothstep(0.,.02,up)*clear*visibility);
+}
+vec3 directLight(vec3 p,vec3 n) {
+    return directLight(p,n,1.);
 }
 
 vec3 skyLight(vec3 p,vec3 n,vec3 direct) {
@@ -430,12 +439,17 @@ vec3 localLight(vec3 p, vec3 n, bool shadowed) {
     return result;
 }
 
+// Reserve a positive range above terrain for uninked plants. Scaling
+// distance as well as the offset keeps ~2 m precision nearby in FP16.
+const float plantRangeBase=128.;
+const float plantRangeScale=64.;
+
 // Shared by the static and rolling-shutter passes: a narrow ink edge, a
 // directional rim and two painted highlight shapes, not a continuous gloss.
-vec3 paintedSurface(vec3 p, vec3 n, vec3 eye, vec4 paint, bool shadowed) {
+vec3 paintedSurface(vec3 p, vec3 n, vec3 eye, vec4 paint, bool shadowed,float selfVisibility) {
     vec3 view = normalize(eye - p);
     vec3 sun = lighting.source.xyz;
-    vec3 direct=directLight(p,n);
+    vec3 direct=directLight(p,n,selfVisibility);
     vec3 diffuse = skyLight(p,n,direct) + localLight(p, n, shadowed);
     float facing = clamp(dot(n,view), 0.0, 1.0);
     float edge = smoothstep(0.045,0.16,facing);
@@ -458,6 +472,9 @@ vec3 paintedSurface(vec3 p, vec3 n, vec3 eye, vec4 paint, bool shadowed) {
     vec3 color = paint.rgb * diffuse + key * direct * 1.6 * mix(1.0,0.75,shelter(p));
     color = mix(color * vec3(0.33,0.31,0.37), color, edge);
     return mix(color, paint.rgb, max(0.0,paint.a));
+}
+vec3 paintedSurface(vec3 p,vec3 n,vec3 eye,vec4 paint,bool shadowed) {
+    return paintedSurface(p,n,eye,paint,shadowed,1.);
 }
 
 // Each 80 cm cell can launch a pair of wavefronts. Visit neighbouring

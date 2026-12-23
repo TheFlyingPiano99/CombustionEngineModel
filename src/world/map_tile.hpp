@@ -27,9 +27,14 @@ struct MapTile {
     enum Cover : unsigned char { land, grass, trees, water };
     TileKey key;
     std::vector<unsigned char> cover = std::vector<unsigned char>(side*side);
-    // GPU byte: low two bits land cover, upper six signed shore distance
-    // biased by 31.5. Keep cover unmodified for land use / map statistics.
+    // GPU byte: the upper six bits are signed shore distance biased by
+    // 31.5, so bit 7 already identifies water. On DRY pixels the spare
+    // low-bit pattern 11 means concrete. Keep cover unchanged for ecology.
+    static constexpr unsigned char concrete=3;
     std::vector<unsigned char> surface;
+    bool concreteAt(int x,int y) const {
+        return !surface.empty() && (surface[y*side+x]&0x83u)==concrete;
+    }
     // Ocean floor elevations are not soundings for inland water below
     // sea level. Keep the provider's classification separate from cover.
     std::vector<bool> ocean;
@@ -37,13 +42,16 @@ struct MapTile {
     // Built on the tile worker. A distant terrain quad can cover thousands
     // of texels; skip 64 dry cells at a time instead of sparsely probing it.
     std::vector<std::uint64_t> waterRows;
+    bool hasWater=false;
     // Temporary priorities during scan conversion. A centreline crossing
     // a reservoir must not cut its level surface into two separate lakes.
     static constexpr unsigned char channel=water, basin=water+1, sea=water+2;
     void finishWater(bool horizon) {
+        hasWater=false;
         waterRows.assign(side*side/64,0);
         for(int i=0;i<side*side;++i) {
             if(cover[i]<water) continue;
+            hasWater=true;
             waterRows[i/64]|=std::uint64_t{1}<<(i%64);
             if(cover[i]==sea || cover[i]==channel) {
                 auto& mask=cover[i]==sea ? ocean : flowing;
@@ -62,6 +70,7 @@ struct MapTile {
             return -1;
         }
         constexpr auto full=~std::uint64_t{0};
+        if(!hasWater) return -1;
         for(int word=left/64;word<=right/64;++word) {
             const auto mask=(word==left/64 ? full<<(left%64) : full) &
                             (word==right/64 ? full>>(63-right%64) : full);
@@ -82,8 +91,17 @@ struct MapTile {
         return interpolateWater(waterSample(i,j),waterSample(i+1,j),
                                 waterSample(i,j+1),waterSample(i+1,j+1),x-i,y-j);
     }
+    enum class BuildingUse : unsigned char { unknown, house, apartments, office, industrial };
     struct Building {
         float u, v, length, width, angle, height, bottom=0;
+        BuildingUse use=BuildingUse::unknown;
+        // A capped, storey-weighted footprint for neighbourhood estimates.
+        // A single warehouse or a stack of elevated parts isn't a town.
+        float developedArea(float tileWidth_m) const {
+            if(bottom>0) return 0;
+            const float area=length*width*tileWidth_m*tileWidth_m;
+            return std::min(2200.f,area*std::clamp(height/6.f,1.f,4.f));
+        }
         // Footprints are fractions of a tile. Compare the mapped vertical
         // span to BOTH full spans, before the renderer applies half-extents.
         bool skyscraper(float tileWidth_m) const {
@@ -123,6 +141,76 @@ struct MapTile {
 };
 using MapData = std::shared_ptr<const MapTile>;
 using MapWindow = std::array<MapData,MapTile::atlasSide*MapTile::atlasSide>;
+// Only z13 footprints beyond the detailed map. No extra GPU slots, DEMs,
+// roads or vegetation. The terrain horizon spans < 12 z13 tiles; leave
+// room on both sides for overlap and the next observer tile.
+using SkylineWindow = std::array<MapData,16*16>;
+inline int skylineSlot(TileKey key) { return (key.y&15)*16+(key.x&15); }
+
+struct MapPlan {
+    std::vector<TileKey> local, skyline;
+};
+
+inline MapPlan planMaps(const std::vector<TileKey>& terrain,Geodetic eye,
+                        std::optional<Geodetic> ahead,float buildings_m) {
+    MapPlan result;
+    constexpr int zoom=StreamPolicy{}.localZoom-2;
+    if(terrain.empty() || terrain.front().zoom!=zoom+2) return result;
+    const int side=tileSide(zoom);
+    const auto centre=tileFor(eye,zoom);
+    const auto delta=[](int x,int origin,int n) { return (x-origin+n+n/2)%n-n/2; };
+    // Measure to the nearest point of each tile, not its centre. At a
+    // corner, all four adjoining tiles matter more than a distant sibling.
+    const auto point=[&](Geodetic at) {
+        const auto key=tileFor(at,zoom);
+        auto p=tileUv(key,at);
+        p[0]+=delta(key.x,centre.x,side);
+        p[1]+=key.y-centre.y;
+        return p;
+    };
+    const auto here=point(eye),next=ahead ? point(*ahead) : here;
+    const auto fine=tileFor(eye,zoom+1);
+    const auto rank=[&](TileKey k) {
+        // On exact tile boundaries multiple neighbours have zero distance.
+        // Always start the two tiles that actually own the observer.
+        if(k==centre) return -2.;
+        if(k==fine) return -1.;
+        const int scale=1<<(k.zoom-zoom);
+        const double half=.5/scale;
+        const double x=delta(k.x,centre.x*scale,side*scale)/double(scale)+half;
+        const double y=k.y/double(scale)-centre.y+half;
+        const auto distance=[&](auto p) {
+            return std::hypot(std::max(0.,std::abs(x-p[0])-half),std::max(0.,std::abs(y-p[1])-half));
+        };
+        return std::min(distance(here),distance(next)+.15);
+    };
+    for(auto key:terrain) if(key.zoom==zoom) result.local.push_back(key);
+    const auto future=ahead ? tileFor(*ahead,zoom+1) : fine;
+    const int dx=std::clamp(delta(future.x,fine.x,2*side),-1,1);
+    const int dy=std::clamp(future.y-fine.y,-1,1);
+    for(int y=-2;y<=2;++y) for(int x=-2;x<=2;++x) {
+        if((std::abs(x)>1 || std::abs(y)>1) && (std::abs(x-dx)>1 || std::abs(y-dy)>1)) continue;
+        if(fine.y+y<0 || fine.y+y>=2*side) continue;
+        result.local.push_back({zoom+1,(fine.x+x+2*side)%(2*side),fine.y+y});
+    }
+    // Keep terrain-planner order for ties beyond the two central tiles.
+    std::stable_sort(result.local.begin(),result.local.end(),[&](TileKey a,TileKey b){return rank(a)<rank(b);});
+    for(auto key:terrain) if(key.zoom==zoom-2) result.local.push_back(key);
+    if(buildings_m<=0) return result;
+    const double width=40075016.686*std::cos(tileCenter(centre).latitude_deg*std::numbers::pi/180.)/side;
+    const double radius=std::min(buildings_m/width,double(StreamPolicy::outerRadiusTiles)*.5);
+    // Prefetch one fine DEM tile beyond visibility; this ring has its
+    // own low-priority workers and cannot occupy a local map worker.
+    const double reach=radius+.27;
+    const int extent=int(std::ceil(reach));
+    for(int y=-extent;y<=extent;++y) for(int x=-extent;x<=extent;++x) {
+        if(centre.y+y<0 || centre.y+y>=side) continue;
+        TileKey k{zoom,(centre.x+x+side)%side,centre.y+y};
+        if(rank(k)<=reach && std::ranges::find(result.local,k)==result.local.end()) result.skyline.push_back(k);
+    }
+    std::stable_sort(result.skyline.begin(),result.skyline.end(),[&](TileKey a,TileKey b){return rank(a)<rank(b);});
+    return result;
+}
 // The terrain's unwrapped UV repeats every 16 z13 tiles (32 z14).
 // A directory, rather than wrapping at three, keeps the fine 3x3 window
 // correctly aligned across the date line and leaves unloaded entries zero.
@@ -258,7 +346,17 @@ inline void fill(std::vector<unsigned char>& output, const std::vector<Path>& pa
     }
 }
 
-inline void building(MapTile& tile, const Path& path, float height,float bottom=0) {
+inline MapTile::BuildingUse buildingUse(std::string_view value) {
+    using Use=MapTile::BuildingUse;
+    if(value=="house" || value=="detached" || value=="bungalow" || value=="cabin") return Use::house;
+    if(value=="apartments" || value=="terrace" || value=="dormitory" || value=="hotel") return Use::apartments;
+    if(value=="office" || value=="commercial" || value=="retail") return Use::office;
+    if(value=="industrial" || value=="warehouse" || value=="hangar" || value=="barn") return Use::industrial;
+    return Use::unknown;
+}
+
+inline void building(MapTile& tile, const Path& path, float height,float bottom=0,
+                     MapTile::BuildingUse use=MapTile::BuildingUse::unknown) {
     if (path.size()<3 || tile.buildings.size()>=30000) return;
     float area=0, longest=0, angle=0;
     auto a=path.back();
@@ -278,7 +376,7 @@ inline void building(MapTile& tile, const Path& path, float height,float bottom=
     const float u=((l+r)*c-(t+b)*s)/(2*side), v=((t+b)*c+(l+r)*s)/(2*side);
     if (u<0 || v<0 || u>=1 || v>=1 || r<=l || b<=t) return;
     const float scale=std::sqrt(std::min(1.f,area/(2*(r-l)*(b-t))))/side;
-    tile.buildings.push_back({u,v,(r-l)*scale,(b-t)*scale,-angle,height,bottom<height ? bottom : 0.f});
+    tile.buildings.push_back({u,v,(r-l)*scale,(b-t)*scale,-angle,height,bottom<height ? bottom : 0.f,use});
 }
 
 // Index centerlines in small bins on the download worker. Keeping vectors
@@ -520,11 +618,12 @@ inline std::vector<Path> readPaths(Reader geometry,int extent,int& budget) {
 // Both the 3D terrain and the navigation chart consume the same protobuf
 // dictionaries. Only walk geometry for features selected by the caller.
 struct Feature {
-    std::string_view layer,kind,subclass,local,latin,english,ref,icao,iata;
+    std::string_view layer,kind,subclass,local,latin,english,ref,icao,iata,surface;
     Reader geometry{};
     int type=0, extent=0, rank=0, admin=0, width=0;
     bool bridge=false,tunnel=false,hidden=false;
     float height=0,renderHeight=0,levels=0,bottom=0;
+    MapTile::BuildingUse use=MapTile::BuildingUse::unknown;
 };
 
 inline void visitLayer(Reader input,auto accept,auto visit) {
@@ -564,6 +663,12 @@ inline void visitLayer(Reader input,auto accept,auto visit) {
                 auto v=values.at(tags.number());
                 if (k=="class") f.kind=v.text;
                 else if (k=="subclass") f.subclass=v.text;
+                else if(name=="building" && (k=="building:use" || k=="building" || k=="use")) {
+                    const auto use=buildingUse(v.text);
+                    if(use!=MapTile::BuildingUse::unknown && (k!="building" || f.use==MapTile::BuildingUse::unknown))
+                        f.use=use;
+                }
+                else if (k=="surface") f.surface=v.text;
                 else if (k=="brunnel") { f.bridge=v.text=="bridge"; f.tunnel=v.text=="tunnel"; }
                 else if (k=="hide_3d") f.hidden=v.number!=0;
                 else if (k=="width" && name=="aeroway") {
@@ -617,8 +722,58 @@ inline unsigned char waterClass(const Feature& feature) {
     return MapTile::basin;
 }
 
-inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,bool detailOnly) {
+// Scratch data on the vector-tile worker only. Land use describes an area,
+// not the surface of every garden or park inside it. Only consult it for
+// otherwise unclassified dry pixels. Physical open ground wins over zoning.
+struct Ground {
+    static constexpr float developedThreshold=4500.f;
+    enum Zone : unsigned char { unknown, developed, open };
+    std::vector<unsigned char> zones;
+    std::vector<float> density;
+    int bins=0;
+
+    void paint(const std::vector<Path>& paths,Zone zone,int& budget) {
+        if(zones.empty()) zones.resize(side*side);
+        fill(zones,paths,zone,budget);
+    }
+
+    // Missing land-use polygons: estimate built-up patches, not a single
+    // urban flag for the whole tile. Splat each building onto a ~60 m
+    // lattice and interpolate, with no neighbour searches per pixel.
+    void estimate(const MapTile& tile,float width) {
+        if(tile.buildings.size()<3 || width<=0) return;
+        bins=std::clamp(int(width/60+.5f),4,96);
+        density.resize((bins+1)*(bins+1));
+        const float radius=120.f*bins/width;
+        for(const auto& b:tile.buildings) {
+            const float area=b.developedArea(width);
+            if(area<=0) continue;
+            const float x=b.u*bins,y=b.v*bins;
+            for(int j=std::max(0,int(y-radius));j<=std::min(bins,int(y+radius));++j)
+                for(int i=std::max(0,int(x-radius));i<=std::min(bins,int(x+radius));++i) {
+                    const float r2=(i-x)*(i-x)+(j-y)*(j-y);
+                    density[j*(bins+1)+i]+=area*std::max(0.f,1-r2/(radius*radius));
+                }
+        }
+        // A bilinear sample cannot exceed its highest tap. Skip the
+        // per-pixel interpolation altogether on sparsely settled tiles.
+        if(*std::max_element(density.begin(),density.end())<=developedThreshold) bins=0;
+    }
+    bool paved(int index) const {
+        if(!zones.empty() && zones[index]!=unknown) return zones[index]==developed;
+        if(!bins) return false;
+        const float x=(index%side+.5f)*bins/side,y=(index/side+.5f)*bins/side;
+        const int stride=bins+1,k=int(y)*stride+int(x);
+        const auto row=[&](int i){return std::lerp(density[i],density[i+1],x-int(x));};
+        // ~20% coverage under the 120 m radial kernel.
+        return std::lerp(row(k),row(k+stride),y-int(y))>developedThreshold;
+    }
+};
+
+inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,Ground& ground,bool detailOnly,
+                  bool footprintsOnly=false) {
     visitLayer(input,[&](auto name) {
+        if(footprintsOnly) return name=="building";
         if(detailOnly) return name=="building" || name=="aeroway";
         return name=="water" || name=="waterway" || name=="building" || name=="landcover" ||
                name=="landuse" || name=="park" || name=="transportation" ||
@@ -673,14 +828,34 @@ inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,bool 
             else if (kind=="service" || kind=="track") width=4;
             else return;
         } else if (name=="water" || name=="waterway") cover=MapTile::water;
-        else if (kind=="wood" || kind=="forest" || kind=="orchard" || kind=="scrub") cover=MapTile::trees;
-        else if (kind=="grass" || kind=="park" || kind=="meadow" || kind=="garden" || name=="park") cover=MapTile::grass;
-        else if (name!="building") return;
+        else if (name!="building") {
+            if(kind=="wood" || kind=="forest" || kind=="orchard" || kind=="scrub" ||
+               subclass=="orchard" || subclass=="mangrove") cover=MapTile::trees;
+            else if(kind=="grass" || kind=="park" || kind=="meadow" || kind=="garden" ||
+                    kind=="grassland" || kind=="heath" || kind=="recreation_ground" ||
+                    kind=="village_green" || subclass=="wet_meadow" || subclass=="reedbed")
+                cover=MapTile::grass;
+            else {
+                const bool urban=kind=="residential" || kind=="commercial" || kind=="industrial" ||
+                    kind=="retail" || kind=="garages" || kind=="bus_station" || kind=="parking" ||
+                    kind=="suburb" || kind=="quarter" || kind=="neighbourhood";
+                if(!urban && name!="landcover" && kind!="quarry" && kind!="farmland") return;
+                ground.paint(readPaths(feature.geometry,feature.extent,budget),
+                             urban ? Ground::developed : Ground::open,budget);
+                return;
+            }
+        }
         const auto paths=readPaths(feature.geometry,feature.extent,budget);
         if (transport) {
-            for (const auto& path:paths) routes.add(tile,path,width,rail,bridge,budget);
+            const auto s=feature.surface;
+            const bool dirt=!rail && (s=="unpaved" || s=="gravel" || s=="dirt" || s=="ground" ||
+                                      s=="grass" || s=="sand" || (s.empty() && kind=="track"));
+            for (const auto& path:paths) routes.add(tile,path,width,rail,bridge,budget,0,{.unpaved=dirt});
         } else if (name=="building") {
-            for (const auto& path:paths) building(tile,path,height,feature.bottom);
+            auto use=feature.use;
+            if(use==MapTile::BuildingUse::unknown) use=buildingUse(subclass);
+            if(use==MapTile::BuildingUse::unknown) use=buildingUse(kind);
+            for (const auto& path:paths) building(tile,path,height,feature.bottom,use);
         } else if (type==3) {
             fill(tile.cover,paths,cover==MapTile::water ? waterClass(feature) : cover,
                  budget,cover==MapTile::water ? &tile : nullptr);
@@ -728,20 +903,25 @@ inline MapData decodeHorizon(TileKey key,std::string_view bytes) {
 }
 
 inline MapData decodeMap(TileKey key, std::string_view bytes,bool detailOnly=false,
-                         const aviation::Catalog* catalog=nullptr) {
+                         const aviation::Catalog* catalog=nullptr,bool footprintsOnly=false) {
     if (bytes.empty() || bytes.size()>2*1024*1024) return {};
     try {
         auto tile=std::make_shared<MapTile>();
         tile->key=key;
         mvt::Routes routes(key,catalog);
+        mvt::Ground ground;
         int budget=8'000'000;
         bool valid=false;
         mvt::Reader{bytes}.fields([&](int id,std::string_view data,std::uint64_t) {
             if (id==3) {
-                mvt::layer(*tile,{data},budget,routes,detailOnly);
+                mvt::layer(*tile,{data},budget,routes,ground,detailOnly,footprintsOnly);
                 valid=true;
             }
         });
+        if(footprintsOnly) {
+            std::vector<unsigned char>().swap(tile->cover);
+            return valid ? tile : MapData{};
+        }
         routes.missingRunways(*tile,budget);
         if(!detailOnly) tile->finishWater(false);
         routes.finish(*tile);
@@ -750,11 +930,14 @@ inline MapData decodeMap(TileKey key, std::string_view bytes,bool detailOnly=fal
             return valid ? tile : MapData{};
         }
         constexpr int side=MapTile::side;
+        ground.estimate(*tile,routes.metersPerPixel*side);
         if(tile->surface.empty()) tile->surface.resize(side*side,31);
         for(int i=0;i<side*side;++i) {
             int d=tile->surface[i];
-            tile->surface[i]=static_cast<unsigned char>(tile->cover[i] |
-                ((tile->cover[i]==MapTile::water ? 32+d : 31-d)<<2));
+            const auto cover=tile->cover[i];
+            const auto material=cover==MapTile::land && ground.paved(i) ? MapTile::concrete : cover;
+            tile->surface[i]=static_cast<unsigned char>(material |
+                ((cover==MapTile::water ? 32+d : 31-d)<<2));
         }
         routes.crossings(*tile,budget);
         return valid ? tile : MapData{};

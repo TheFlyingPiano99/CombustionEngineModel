@@ -1,7 +1,9 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <optional>
 #include <random>
@@ -21,6 +23,9 @@
 #include "workshop/test_stand.hpp"
 #include "workshop/view_settings.hpp"
 #include "render/terrain_spline.hpp"
+#include "render/architecture.hpp"
+#include "render/foliage.hpp"
+#include "render/road_grade.hpp"
 #include "render/water_surface.hpp"
 #include "world/planet_world.hpp"
 #include "world/map_tile.hpp"
@@ -114,23 +119,33 @@ public:
     void observeLaunch(float seconds, Vector3& freeEye);
     bool workshopDetailed() const { return !planetOverview && detailedWorkshop; }
     void setMapWindow(const world::MapWindow& maps,const world::MapWindow& detail={},
-                      const world::HorizonWindow& horizon={}) {
+                      const world::HorizonWindow& horizon={},const world::SkylineWindow& skyline={}) {
+        if(skylineWindow!=skyline) {
+            skylineWindow=skyline;
+            buildingsDirty=true;
+        }
         if(horizonWindow!=horizon) {
             horizonWindow=horizon;
             terrainMeshDirty=true;
         }
         if(buildingWindow!=detail) {
+            if(!terrainBack) invalidateGrass(buildingWindow,detail,true);
             buildingWindow=detail;
             buildingsDirty=true;
         }
         if (mapWindow != maps) {
+            if(!terrainBack) invalidateGrass(mapWindow,maps,false);
             mapWindow = maps;
             bedDepths.clear();
             terrainMeshDirty = true;
         }
     }
     const auto& getMapWindow() const { return mapWindow; }
+    using BuildingFades=std::array<float,std::tuple_size_v<world::SkylineWindow>>;
+    BuildingFades buildingFades() const;
     void setTerrainTile(world::TerrainTile tile);
+    void setElevationData(world::ElevationData tile);
+    void enableTerrainWorker();
     void evictTerrainTiles(const std::vector<world::TileKey>& visible);
     void setTerrainLod(int lod);
     void setTerrainBase(float base_m);
@@ -151,15 +166,53 @@ public:
     world::Geodetic locationAt(Vector3 position) const;
     bool terrainCalibrated() const { return terrainReferenceSet; }
     const auto& terrainVertices() const { return terrainMesh; }
-    enum SceneryLod { detailedHouse, roofHouse, blockHouse, detailedTower, steppedTower, distantTower,
-                      solidTree, treeCard, shadowTree,
-                      bridgeDeck, bridgePier, bridgeSteel, bridgeGuard, bridgeRail, roadStripe, lodCount };
+    enum SceneryLod { detailedHouse, roofHouse=detailedHouse+architecture::roofCount,
+                      blockHouse=roofHouse+architecture::roofCount, detailedTower, steppedTower, distantTower,
+                      houseCard, towerCard, solidTree, treeCard=solidTree+foliage::count, shadowTree,
+                      bridgeDeck, bridgePier, bridgeSteel, bridgeGuard, bridgeRail, roadStripe,
+                      grassClose, grassBlade, grassTuft, grassCard, grassFarEdge, grassFar, lodCount };
     struct Instance { Vector4 positionAngle, sizeTint; };
     using Batches = std::array<std::vector<Instance>,lodCount>;
     static std::array<std::vector<EngineSceneVertex>,lodCount> sceneryModels();
-    static constexpr int cardSide=256;
+    struct IndexedScenery {
+        std::vector<EngineSceneVertex> vertices;
+        std::vector<uint32_t> indices;
+        void append(std::span<const EngineSceneVertex> triangles);
+    };
     struct CardPixel { unsigned char r,g,b,a; };
-    static std::vector<CardPixel> bakeTree(const std::vector<EngineSceneVertex>& tree);
+    // Three linear-data planes: material + depth, normals, light-space
+    // depth + coverage. The eight original plant views retain full layers.
+    // Pack four aerial/skyline captures per layer, including separate mips.
+    struct PlantAtlas {
+        static constexpr int bearings=8,views=2*bearings+1;
+        static constexpr int grasses=4,assets=foliage::count+grasses;
+        static constexpr int buildings=architecture::roofCount+1;
+        static constexpr int fullLayers=bearings*assets;
+        static constexpr int buildingStart=views*assets;
+        static constexpr int frames=views*(assets+buildings);
+        static constexpr int layers=fullLayers+(frames-fullLayers+3)/4;
+        static_assert(layers<=256);
+        static constexpr int side=128,levels=8,planes=3;
+        static constexpr int frame(int asset,int view) {
+            if(asset>=assets) return buildingStart+(asset-assets)*views+view;
+            if(view<bearings) return asset*bearings+view;
+            return fullLayers+(views-bearings)*asset+view-bearings;
+        }
+        static constexpr int layer(int frame) {
+            return frame<fullLayers ? frame : fullLayers+(frame-fullLayers)/4;
+        }
+        static constexpr int offset(int frame) {
+            if(frame<fullLayers) return 0;
+            const int tile=(frame-fullLayers)%4;
+            return (side/2)*((tile%2)+(tile/2)*side*planes);
+        }
+        static constexpr size_t layerPixels=planes*(4*side*side-1)/3;
+        static constexpr std::chrono::minutes interval{5};
+        std::vector<CardPixel> pixels;
+        float lightUp=0;
+        static float elevation(Vector3 direction) { return std::clamp(direction.z,0.f,1.f); }
+    };
+    static PlantAtlas foliageAtlas(const std::array<std::vector<EngineSceneVertex>,lodCount>& models,float lightUp);
     void selectScenery(Vector3 eye, view_settings::Scenery ranges, const Matrix* viewProjection=nullptr);
     std::size_t shadowCardCount() const { return shadowCards; }
     const Batches& instances() const { return batches; }
@@ -356,8 +409,16 @@ private:
     void advanceBoatExhaust(float dt);
     void buildWeatherEffects();
     void buildTerrain(float frameSeconds);
+    struct TerrainOnly {};
+    explicit EngineScene(TerrainOnly);
+    void submitTerrain(float elapsed);
+    void publishTerrain();
+    void resetTerrainFrame();
+    void carryTruck(float before);
     void refreshLocalSurface();
     void buildMapObjects(bool buildingsOnly=false);
+    void selectGrass(Vector3 eye,const std::array<Vector4,4>& planes,bool warm=false);
+    static void grassModels(std::array<std::vector<EngineSceneVertex>,lodCount>& models);
     float terrainIndex(float offset) const;
     void buildBridges();
     void refreshTruckBridges();
@@ -547,6 +608,18 @@ private:
     world::WeatherSample weather;
     world::CelestialSky celestial{};
     std::vector<Instance> houses, towers, trees;
+    struct BuildingPatch {
+        world::TileKey key;
+        size_t firstHouse,firstTower,houseCount,towerCount;
+        Vector3 center;
+        float radius;
+    };
+    std::vector<BuildingPatch> buildingPatches;
+    struct Arrival {
+        world::TileKey key{};
+        std::chrono::steady_clock::time_point time{};
+    };
+    std::array<Arrival,std::tuple_size_v<world::SkylineWindow>> arrivals{};
     // Contiguous runs in trees. Only nearby patches need individual LOD,
     // collision and shadow checks. Distant patches share the same quad.
     enum class TreeSelection { culled, nearby, distant, boundary };
@@ -558,6 +631,27 @@ private:
         void updateBounds(std::span<const Instance> trees);
     };
     std::vector<TreePatch> treePatches;
+    // Streaming a map several kilometres away must not rebuild the local
+    // grass masks. Track consulted atlas slots, including missing tiles.
+    using GrassSlots=std::array<bool,std::tuple_size_v<world::MapWindow>>;
+    struct GrassCache {
+        GrassSlots cover{},detail{};
+        Vector2 origin{};
+        std::vector<std::uint64_t> masks;
+    };
+    std::array<GrassCache,2> grassCaches;
+    void invalidateGrass(const world::MapWindow& oldMaps,const world::MapWindow& newMaps,
+                         bool fine) {
+        for(auto& cache:grassCaches) {
+            const auto& used=fine ? cache.detail : cache.cover;
+            for(size_t i=0;i<used.size();++i)
+                if(used[i] && oldMaps[i]!=newMaps[i]) {
+                    cache.masks.clear();
+                    break;
+                }
+        }
+    }
+    std::array<Vector4,4> grassPlanes{};
     std::size_t shadowCards=0;
     std::vector<Instance> truckObstacles, truckDecks;
     std::vector<Car::Barrier> truckGuards;
@@ -577,12 +671,16 @@ private:
     world::MapWindow mapWindow{};
     world::HorizonWindow horizonWindow{};
     world::MapWindow buildingWindow{};
+    world::SkylineWindow skylineWindow{};
+    bool buildingsOnlyJob=false;
     bool buildingsDirty=false;
-    std::unordered_map<world::TileKey, world::TerrainTile, world::TileKeyHash> terrainTiles;
+    std::unordered_map<world::TileKey, world::ElevationData, world::TileKeyHash> terrainTiles;
     std::vector<EngineSceneVertex> terrainMesh;
     std::uint64_t terrainGeneration = 0;
     std::uint64_t terrainFullRevision = 0;
+    int dirtyFirstRow=0,dirtyEndRow=0;
     terrain::Spline terrainSpline;
+    terrain::RoadGrade roadGrade;
     terrain::WaterSurface waterSurface;
     std::optional<world::TileKey> terrainCenter;
     std::vector<float> terrainGrid;
@@ -599,4 +697,11 @@ private:
     bool terrainMeshDirty = true;
     int terrainLod = 0;
     bool planetOverview = false;
+    // One reusable back buffer. Only the worker touches it between launch
+    // and future completion. The future must be destroyed before the buffer.
+    std::optional<world::TileKey> meshOrigin;
+    std::uint64_t terrainEpoch=0;
+    float terrainElapsed=0;
+    std::unique_ptr<EngineScene> terrainBack;
+    std::future<void> terrainWork;
 };

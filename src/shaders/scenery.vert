@@ -1,29 +1,219 @@
 #version 450
+// ScenePass: 1 solid meshes, 2 tree cards, 3 grass, 4 sun/moon tree cutouts.
+layout(constant_id=0) const uint scenePass=1u;
 layout(location=0) in vec3 position;
 layout(location=1) in vec3 normal;
 layout(location=2) in vec4 material;
 layout(location=3) in vec4 positionAngle;
 layout(location=4) in vec4 sizeTint;
-layout(push_constant) uniform Camera { mat4 viewProjection; vec4 eye; } camera;
+// Same view/eye prefix as the fragment stage, plus scenery-only data.
+layout(push_constant) uniform SceneryCamera {
+    mat4 viewProjection;
+    vec4 eye;
+    vec4 wind;    // east, north, gust phase, units per metre
+    vec4 vehicle; // centre in metres, forward axis
+    vec4 axles;   // half wheelbase, half track, signed speed, ground z
+} camera;
 layout(location=0) out vec3 worldPosition;
 layout(location=1) out vec3 worldNormal;
 layout(location=2) out vec4 surfaceColor;
+layout(location=3) flat out uint buildingID;
+layout(location=4) flat out int buildingSlot;
+
+// Bearing in the model's frame. View 0 looks from -Y, increasing toward
+// +X. Keep the fractional sector to blend adjacent captures at the seam.
+float bearing(vec2 axis,float yaw) {
+    float angle=dot(axis,axis)>.0000001 ? atan(axis.x,-axis.y) : 0.;
+    return fract((angle-yaw)*.15915494309)*8.;
+}
+void projectVertex() {
+    vec4 clip=camera.viewProjection*vec4(worldPosition,1);
+    gl_Position=vec4(clip.x,-clip.y,.5*(clip.z+clip.w),clip.w);
+}
+// A travelling gust moves neighbouring crowns together. Individual trees
+// lag and sway sideways at different phases. All frequencies wrap at 8 pi.
+vec2 treeLean(bool solid) {
+    float speed2=dot(camera.wind.xy,camera.wind.xy);
+    if(speed2<.0001 || camera.wind.w<=0.) return vec2(0);
+    vec2 delta=(camera.eye.xy-positionAngle.xy)/camera.wind.w;
+    float distance2=dot(delta,delta);
+    if(distance2>1200.*1200.) return vec2(0);
+    float weight=1.-smoothstep(450.*450.,1200.*1200.,distance2);
+    vec2 wind=camera.wind.xy*inversesqrt(speed2);
+    float phase=.25*camera.wind.z;
+    float wave=dot(positionAngle.xy/camera.wind.w,vec2(.082,.045))-phase;
+    float seed=fract(sizeTint.w)*6.2831853+positionAngle.w;
+    float gust=.62+.28*sin(wave)+.14*sin(2.*phase+seed);
+    float crossWind=.18*cos(phase+seed);
+    // Sample by position, not vertex ID or material: forks, leaves and
+    // bark at a common joint must always move together.
+    if(solid) gust+=.085*sin(5.*phase+seed+dot(position,vec3(5.,3.,7.)));
+    int species=int(sizeTint.w);
+    float flex=species==14 ? .4 : species==1 || species==11 ? 1.35 : 1.;
+    float amplitude=.105*flex*weight*speed2/(speed2+110.);
+    return amplitude*(wind*gust+vec2(-wind.y,wind.x)*crossWind);
+}
+void plantShadow(vec3 center,vec2 corner,vec2 extent,float yaw,float asset) {
+    // The light push replaces the vehicle fields only in the shadow pass.
+    vec3 light=camera.vehicle.xyz;
+    vec3 right=length(light.xy)>.0001 ? normalize(vec3(-light.y,light.x,0)) : vec3(1,0,0);
+    vec3 up=cross(light,right);
+    float height=dot(extent,camera.axles.xy);
+    float depth=dot(extent,camera.axles.yx);
+    worldPosition=center+corner.x*extent.x*right+corner.y*height*up;
+    worldPosition.xy+=treeLean(false)*position.z*sizeTint.z;
+    float layer=asset*8.+mod(floor(bearing(light.xy,yaw)+.5),8.);
+    surfaceColor=vec4(.5+.5*corner.x,.5-.5*corner.y,layer,depth*camera.vehicle.w);
+    projectVertex();
+}
+
+// Each 24-bit word contains two rows of four 3-bit samples. Adjacent
+// patches share the outer samples, so cover is continuous at the edges.
+vec2 grassSample(uvec2 rows,uvec2 p) {
+    uint v=(rows[p.y>>1u]>>(3u*(p.x+4u*(p.y&1u))))&7u;
+    float density=float(v&3u)/3.;
+    return vec2(density,v>=4u ? density : 0.);
+}
+vec2 grassCover(vec2 uv) {
+    uvec2 rows=uvec2(positionAngle.zw);
+    if(all(equal(rows,uvec2(0x6db6dbu)))) return vec2(1,0);
+    if(all(equal(rows,uvec2(0xffffffu)))) return vec2(1,1);
+    vec2 p=uv*3.;
+    uvec2 cell=min(uvec2(p),uvec2(2u));
+    vec2 f=p-vec2(cell);
+    return mix(mix(grassSample(rows,cell),grassSample(rows,cell+uvec2(1,0)),f.x),
+               mix(grassSample(rows,cell+uvec2(0,1)),grassSample(rows,cell+1u),f.x),f.y);
+}
+
+// Keep the full set of ribbons up close; then switch to groups of the
+// same roots rather than progressively deleting blades.
+void grass(bool card) {
+    float unit=camera.wind.w;
+    float span=card ? material.y : 5.;
+    vec2 patchM=positionAngle.xy/unit;
+    // Hash individual roots, not just patches. All four corners use the
+    // same seed, independent of the viewing direction.
+    vec3 hash=fract(patchM.xyx*vec3(.1031,.1030,.0973)+normal.z*vec3(3.71,7.53,11.31));
+    hash+=dot(hash,hash.yzx+33.33);
+    hash=fract((hash.xxy+hash.yzz)*hash.zyx);
+    vec2 uv=card ? position.xy+(hash.xy-.5)*(.94*normal.y/span)
+                 : .25*(floor(position.xy*4.)+fract(position.xy*4.+hash.xy));
+    vec2 cover=grassCover(uv);
+    float z=sizeTint.x*(1.-max(uv.x,uv.y))+sizeTint.z*min(uv.x,uv.y)
+           +abs(uv.x-uv.y)*(uv.x>uv.y ? sizeTint.y : sizeTint.w);
+    vec3 root=vec3(positionAngle.xy+span*unit*uv,z);
+    vec3 eye=(camera.eye.xyz-root)/unit;
+    float d=length(eye);
+    float seed=fract(normal.z+hash.z);
+    if(cover.x<.08 || (!card && hash.z>=cover.x) || d>=3000.) {
+        gl_Position=vec4(0,0,-1,1);
+        return;
+    }
+
+    float t=position.z;
+    vec2 p=patchM+span*uv;
+    float h=(card ? .50 : .19+.26*seed)*(.85+.35*hash.x);
+    float width=card ? 2.*(.74*normal.y+.12)*(.86+.28*hash.y) : normal.y*(.72+.56*fract(17.*seed));
+    vec2 right=length(eye.xy)>.001 ? normalize(vec2(-eye.y,eye.x)) : vec2(1,0);
+    float angle=6.2831853*fract(13.71*seed);
+    vec2 lean=vec2(cos(angle),sin(angle));
+    vec3 up=vec3(0,0,1);
+    float fade=1.-smoothstep(2610.,3000.,d);
+    if(card) {
+        h*=fade*sqrt(cover.x);
+        width*=sqrt(cover.x);
+    } else {
+        vec2 axis=vec2(-lean.y,lean.x);
+        if(dot(axis,right)<0.) right=-right;
+        right=normalize(mix(axis,right,.45*smoothstep(8.,20.,d)));
+    }
+    float speed=length(camera.wind.xy);
+    vec2 wind=camera.wind.xy/max(.01,speed);
+    // Two spatial scales with fixed axes so changes in wind heading don't
+    // rotate the gust pattern around the distant world origin.
+    float gust=.73+.18*sin(dot(p,vec2(.73,.48))-camera.wind.z)
+                   +.09*sin(dot(p,vec2(-1.3,1.76))+seed*3.-2.*camera.wind.z);
+    vec2 bend=wind*(speed/(speed+4.))*gust+lean*(card?.05:.28);
+    // Let the front bumper part the sward and each tire press it down
+    // and outwards. A speed-dependent wake springs back behind the axle.
+    vec2 rel=p-camera.vehicle.xy;
+    if(camera.axles.x>0. && dot(rel,rel)<400. && abs(z/unit-camera.axles.w)<1.1) {
+        vec2 f=camera.vehicle.zw, side=vec2(-f.y,f.x);
+        float s=dot(rel,f),r=dot(rel,side);
+        float run=s*(camera.axles.z<0.?-1.:1.);
+        float trail=min(15.,abs(camera.axles.z)*.85);
+        float pressure=(1.-smoothstep(camera.axles.x,camera.axles.x+.55,run))*
+                       (1.-smoothstep(camera.axles.x,camera.axles.x+.55+trail,-run));
+        float wheel=1.-smoothstep(.10,.34,abs(abs(r)-camera.axles.y));
+        float body=1.-smoothstep(.91,1.35,abs(r));
+        vec2 push=normalize(side*(r<0.?-1.:1.)+.38*f*sign(camera.axles.z));
+        bend=mix(bend,push,pressure*max(wheel,.72*body));
+    }
+    float arc=min(.98,length(bend));
+    float rise=t*(1.-t*(1.-sqrt(1.-arc*arc)));
+    vec2 x=right*(.5*width*normal.x)+bend*(h*t*t);
+    float tint=1.-.30*cover.y/cover.x;
+    if(card) {
+        float yaw=floor(seed*4.)*1.570796327;
+        // Span the ground footprint from front roots to rear tips. This
+        // stays visible from overhead without sinking half the card below
+        // ground. Follow the two terrain triangles on sloping patches.
+        float pitch=clamp(eye.z/max(.001,d),0.,1.);
+        vec2 shift=(.5-t)*width*vec2(right.y,-right.x)*fade;
+        // Continue the local slope out to both ends of a wide card. A
+        // horizontal base would float or cut into the hillside.
+        vec2 q=uv+(right*(.5*width*normal.x)+shift)/span;
+        float ground=sizeTint.x*(1.-max(q.x,q.y))+sizeTint.z*min(q.x,q.y)
+                    +abs(q.x-q.y)*(q.x>q.y ? sizeTint.y : sizeTint.w);
+        worldPosition=vec3(root.xy+unit*(x+shift),ground+unit*(h*rise-.006));
+        worldNormal=vec3(bearing(eye.xy,yaw),.5*width*unit,.5*h*unit);
+        buildingID=floatBitsToUint(yaw);
+        surfaceColor=vec4(.5+.5*normal.x,1.-t,material.x+.5*tint,pitch);
+    } else {
+        worldPosition=root+unit*(vec3(x,-.018)+up*h*rise);
+        worldNormal=normalize(vec3(-bend*.65+lean*.27,1.));
+        tint*=.77+.38*fract(seed*7.);
+        surfaceColor=vec4(t,seed,tint,-4.75);
+    }
+    projectVertex();
+}
 
 void main() {
+    buildingID=0u;
+    buildingSlot=-1;
+    if(scenePass==3u) {
+        grass(material.a==-13.);
+        return;
+    }
     // Building parts above ground don't need the buried foundation skirt.
     bool elevated=sizeTint.w<0. && material.a!=-9.;
-    float variation=elevated ? -1.-sizeTint.w : sizeTint.w;
-    float tint=.84+.32*variation;
-    if (material.a==-7.) {
+    float tint=.84+.32*sizeTint.w;
+    if (scenePass==2u || scenePass==4u) {
         vec3 center=positionAngle.xyz+vec3(0,0,.5*sizeTint.z);
+        vec2 extent=vec2(1.1*sizeTint.x,.55*sizeTint.z);
+        if(scenePass==4u) {
+            plantShadow(center,vec2(position.x,2.*position.z-1.),extent,positionAngle.w,floor(sizeTint.w));
+            return;
+        }
         vec3 facing=normalize(camera.eye.xyz-center);
         vec3 right=length(facing.xy)>.001 ? normalize(vec3(-facing.y,facing.x,0)) : vec3(1,0,0);
         vec3 up=cross(facing,right);
-        worldPosition=center+right*position.x*sizeTint.x+up*(position.z-.5)*sizeTint.z;
-        worldNormal=normalize(facing+vec3(0,0,1.3));
-        surfaceColor=vec4(.5+.5*position.x,1.-position.z,tint,-7.);
+        float pitch=max(0.,facing.z);
+        float projectedHeight=extent.y*length(facing.xy)+extent.x*pitch;
+        worldPosition=center+right*position.x*extent.x+up*(2.*position.z-1.)*projectedHeight;
+        worldPosition.xy+=treeLean(false)*position.z*sizeTint.z;
+        worldNormal=vec3(bearing(facing.xy,positionAngle.w),extent);
+        buildingID=floatBitsToUint(positionAngle.w);
+        surfaceColor=vec4(.5+.5*position.x,1.-position.z,sizeTint.w,pitch);
     } else {
-        float c=cos(positionAngle.w),s=sin(positionAngle.w);
+        bool house=material.a==-6. || material.a==-5. || material.a==-14.;
+        bool tower=material.a==-10. || material.a==-11. || material.a==-15.;
+        float yaw=positionAngle.w;
+        if(house || tower) {
+            buildingSlot=int(round(yaw/16.));
+            yaw-=16.*float(buildingSlot);
+        }
+        float c=cos(yaw),s=sin(yaw);
         mat2 rotation=mat2(c,s,-s,c);
         vec3 p=position*sizeTint.xyz;
         // Bridge beams use the fourth component for longitudinal grade.
@@ -31,14 +221,56 @@ void main() {
             p.z+=p.x*sizeTint.w;
             tint=1.;
         }
-        // The mapped height includes the roof, not just the walls.
-        if(material.a==-6. || material.a==-5.) {
-            float rise=min(.16*sizeTint.z,.52*sizeTint.y);
-            p.z=min(position.z,1.)*(sizeTint.z-rise)+max(0.,position.z-1.)*rise/.22;
+        if(house || tower) {
+            buildingID=uint(elevated ? -1.-sizeTint.w : sizeTint.w) | (elevated ? 1u<<22 : 0u);
+            tint=.88+.24*float(buildingID&1023u)/1023.;
         }
-        bool tower=material.a==-10. || material.a==-11.;
+        float variation=float(buildingID&1023u)/1023.;
+        if(material.a==-14. || material.a==-15.) {
+            // Project the footprint, including its depth when viewed from
+            // above, onto one eye-facing quad. The fragment pass cuts out
+            // the silhouette and shades its roof and visible walls.
+            float skirt=elevated ? 0. : tower ? .04 : .20;
+            float width=tower ? 1.-.12*mix(.25,1.15,variation) : 1.;
+            vec3 halfSize=vec3(sizeTint.xy*width,.5*(1.+skirt)*sizeTint.z);
+            vec3 center=positionAngle.xyz+vec3(0,0,.5*(1.-skirt)*sizeTint.z);
+            vec3 facing=normalize(camera.eye.xyz-center);
+            vec3 right=length(facing.xy)>.0001 ? normalize(vec3(-facing.y,facing.x,0)) : vec3(1,0,0);
+            vec3 up=cross(facing,right);
+            float w=dot(abs(vec3(right.xy*rotation,right.z)),halfSize);
+            float h=dot(abs(vec3(up.xy*rotation,up.z)),halfSize);
+            vec3 delta=right*(position.x*w)+up*(position.z*h);
+            worldPosition=center+delta;
+            worldNormal=halfSize;
+            surfaceColor=vec4(delta.xy*rotation,delta.z,yaw);
+            buildingSlot|=tower ? 1024 : 512;
+            projectVertex();
+            return;
+        }
+        uint region=(buildingID>>10)&15u,kind=(buildingID>>14)&7u;
+        float wallHeight=sizeTint.z,verticalScale=sizeTint.z;
+        if(house) {
+            // The mapped height includes the entire roof. Even the block
+            // proxy uses the original eave for the number of window rows.
+            uint form=(buildingID>>19)&7u;
+            bool mountain=(buildingID&(1u<<17))!=0u;
+            float pitch=mountain || region==1u ? .92 : region==2u || region==7u ? .40 : .64;
+            if(kind==4u) pitch=.18;
+            float rise=form==2u ? min(.12*sizeTint.z,.7*material.r)
+                                : min(.33*sizeTint.z,pitch*(.85+.30*variation)*sizeTint.y);
+            wallHeight-=rise;
+            if(material.b==0.) {
+                p.z=min(position.z,1.)*wallHeight+max(0.,position.z-1.)*rise;
+                verticalScale=material.a==-5. ? rise : wallHeight;
+            }
+        }
         float row=0.;
         if(tower) {
+            // Vary setbacks, moving both edges of each terrace with their
+            // matching storeys. The base still occupies the mapped footprint.
+            float radius=max(abs(position.x),abs(position.y));
+            float setback=mix(.25,1.15,variation);
+            p.xy*=(1.-(1.-radius)*setback)/radius;
             // Both the glazing and the terrace share the exact same floor
             // line. Keep the top of the mechanical crown at mapped height.
             float floors=max(1.,round(sizeTint.z/(material.r*3.55)));
@@ -50,28 +282,40 @@ void main() {
         }
         if(elevated) p.z=max(0.,p.z);
         worldPosition=positionAngle.xyz+vec3(rotation*p.xy,p.z);
-        vec3 n=normal/sizeTint.xyz;
+        vec3 n=normal/vec3(sizeTint.xy,verticalScale);
         if(material.a==-9.) n.x-=n.z*sizeTint.w;
         worldNormal=normalize(vec3(rotation*n.xy,n.z));
+        if(material.a==-4.25 || material.a==-4.125) {
+            // Quadratic bending fixes the roots and the base tangent.
+            // Apply the inverse transpose of the bend to the shading normal.
+            float t=max(0.,position.z);
+            vec2 lean=treeLean(true);
+            worldPosition.xy+=sizeTint.z*t*t*lean;
+            worldNormal.z-=2.*t*dot(lean,worldNormal.xy);
+            worldNormal=normalize(worldNormal);
+        }
         vec3 color=material.a==-11. ? vec3(.29,.36,.42) : material.rgb;
-        if (material.a==-5. && color.r>.5 && color.g<.3 && variation<.5) color=vec3(.27,.32,.34);
         surfaceColor=vec4(color*tint,0);
+        if(material.a==-5.) surfaceColor=vec4(p.xy/material.r,material.g,-5.25);
+        if(material.a==-4.25) surfaceColor=vec4(sizeTint.w,material.r,0,-4.25);
+        if(material.a==-4.125) surfaceColor=vec4(color*(.84+.32*fract(sizeTint.w)),-4.125);
         if(material.a==-6. || material.a==-10.) {
             bool endWall=abs(normal.x)>.5;
             float radius=tower ? material.g : 1.;
-            float halfWidth=radius*(endWall ? sizeTint.y : sizeTint.x);
-            float bayWidth=tower ? 2.45 : 2.8+variation;
+            float halfWidth=abs(endWall ? p.y : p.x);
+            float bayWidth=tower ? 2.45 : kind==3u ? 2.25 : kind==4u ? 4.8 :
+                           kind==2u ? 2.9 : 2.8+variation;
             float bays=max(1.,round(2.*halfWidth/(material.r*bayWidth)));
             float column=.5+.5*(endWall ? position.y : position.x)/radius;
-            if(!tower) row=position.z*max(1.,round(sizeTint.z/(material.r*3.15)));
+            float storey=kind==4u ? 5.2 : kind==3u ? 3.6 : 3.1;
+            if(!tower) row=position.z*max(1.,round(wallHeight/(material.r*storey)));
             if(elevated) row=max(0.,row);
             // Integer local face IDs don't change with perspective, mesh
             // LOD or the orientation of a building in world coordinates.
-            float face=endWall ? (normal.x>0. ? 0. : 1.) : (normal.y>0. ? 2. : 3.);
-            float seed=round(variation*65535.)+face*65536.;
-            surfaceColor=vec4(column*bays,row,seed,tower ? -6.25 : -6.);
+            uint face=endWall ? (normal.x>0. ? 0u : 1u) : (normal.y>0. ? 2u : 3u);
+            buildingID|=face<<23;
+            surfaceColor=vec4(column*bays,row,bays,tower ? -6.25 : -6.);
         }
     }
-    vec4 clip=camera.viewProjection*vec4(worldPosition,1);
-    gl_Position=vec4(clip.x,-clip.y,.5*(clip.z+clip.w),clip.w);
+    projectVertex();
 }

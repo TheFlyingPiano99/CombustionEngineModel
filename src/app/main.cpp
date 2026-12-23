@@ -604,11 +604,25 @@ int main(int argc, char** argv) {
         std::string destination;
         world::WeatherService weather;
         weather.start(engineView->workshopLocation(), downloadWorldData);
-        world::TileStreamService elevationTiles([](world::TileKey tile, std::string& body) {
-            return downloadWorldData(world::terrariumElevationTileUrl(tile), body);
+        world::TileStream<world::ElevationData> elevationTiles([](world::TileKey tile, world::ElevationData& data) {
+            std::string body;
+            if(!downloadWorldData(world::terrariumElevationTileUrl(tile),body)) return false;
+            auto decoded=VulkanEngineView::decodeElevationTile(tile,body);
+            if(!decoded.valid()) return false;
+            data=std::make_shared<const world::TerrainTile>(std::move(decoded));
+            return true;
         }, world::StreamPolicy{}.maxVisibleTiles+1, 4);
         const world::TileStreamPlanner tilePlanner;
         world::TileStream<world::MapData> maps(downloadMap, tilePlanner.settings().maxVisibleTiles, 3);
+        world::TileStream<world::MapData> outlines([](world::TileKey key,world::MapData& out) {
+            std::string bytes;
+            if(!downloadVectorTile(key,bytes)) return false;
+            out=world::decodeMap(key,bytes,false,nullptr,true);
+            return bool(out);
+        },std::tuple_size_v<world::SkylineWindow>,2);
+        world::SkylineWindow skyline{};
+        std::vector<world::TileKey> skylineKeys;
+        float plannedRange=-1;
         world::TileStream<world::DepthData> depths(downloadDepth,4,2);
         std::vector<world::TileKey> depthKeys;
         world::DepthWindow depthWindow{};
@@ -620,47 +634,48 @@ int main(int argc, char** argv) {
         // Stream the actual waterfront during the main menu as well as play.
         const auto streamTerrain = [&] {
             const double terrainDistance_m = engineView->terrainCameraDistance_m();
-            auto visibleTerrain = tilePlanner.streamTiles(engineView->terrainCenter(), terrainDistance_m,
-                                                         engineView->terrainLookahead());
+            const auto eye=engineView->terrainCenter();
+            const auto ahead=engineView->terrainLookahead();
+            auto visibleTerrain = tilePlanner.streamTiles(eye,terrainDistance_m,ahead);
             // Keep the dock reference request alive even if the player flies away immediately.
             if (!engineView->planetOverview() && !engineView->terrainCalibrated()) {
                 const auto dock = world::tileFor(engineView->terrainOrigin(), tilePlanner.settings().localZoom);
                 if (std::ranges::find(visibleTerrain, dock) == visibleTerrain.end()) visibleTerrain.push_back(dock);
             }
-            if (visibleTerrain != previousVisibleTerrain) {
-                mapKeys.clear();
-                for (auto key : visibleTerrain)
-                    if (key.zoom == tilePlanner.settings().localZoom-2) mapKeys.push_back(key);
+            const float range=engineView->buildingRange_m();
+            if (visibleTerrain != previousVisibleTerrain || range!=plannedRange) {
+                plannedRange=range;
+                auto plan=world::planMaps(visibleTerrain,eye,ahead,range);
+                mapKeys=std::move(plan.local);
                 depthKeys.clear();
-                for(auto key:mapKeys) {
+                for(auto key:mapKeys) if(key.zoom==tilePlanner.settings().localZoom-2) {
                     const auto parent=world::DepthTile::parent(key);
                     if(std::ranges::find(depthKeys,parent)==depthKeys.end()) depthKeys.push_back(parent);
                 }
                 depths.retain(depthKeys);
                 for(auto& d:depthWindow)
                     if(d && std::ranges::find(depthKeys,d->key)==depthKeys.end()) d.reset();
-                if(!mapKeys.empty()) {
-                    // Reuse the same 3x3 fine tiles for building parts
-                    // and unsimplified airport layouts near the observer.
-                    const auto c=world::tileFor(engineView->terrainCenter(),tilePlanner.settings().localZoom-1);
-                    int n=world::tileSide(c.zoom);
-                    // Finish adjacent shoreline coverage before decorative
-                    // buildings: the hull may be crossing a tile boundary.
-                    auto next=mapKeys.insert(mapKeys.begin()+std::min<std::size_t>(9,mapKeys.size()),c)+1;
-                    for(int j=-1;j<=1;++j) for(int i=-1;i<=1;++i)
-                        if((i || j) && c.y+j>=0 && c.y+j<n)
-                            next=mapKeys.insert(next,world::TileKey{c.zoom,(c.x+i+n)%n,c.y+j})+1;
-                }
-                // Add silhouettes only after planning local bathymetry and
-                // detail. A distant tile must not expand either working set.
-                for(auto key:visibleTerrain)
-                    if(key.zoom==tilePlanner.settings().localZoom-4) mapKeys.push_back(key);
                 maps.retain(mapKeys);
-                for(auto& tile:horizonWindow)
-                    if(tile && std::ranges::find(mapKeys,tile->key)==mapKeys.end()) tile.reset();
-                for(auto* window:{&mapWindow,&buildingWindow})
-                    for(auto& tile:*window)
-                        if(tile && std::ranges::find(mapKeys,tile->key)==mapKeys.end()) tile.reset();
+                const auto local=[&](auto key){return std::ranges::find(mapKeys,key)!=mapKeys.end();};
+                const auto distant=[&](auto key){return std::ranges::find(plan.skyline,key)!=plan.skyline.end();};
+                // Keep a skyline proxy until its full tile arrives. In the
+                // other direction retain footprints, not the entire atlas.
+                for(auto& tile:skyline)
+                    if(tile && !local(tile->key) && !distant(tile->key)) tile.reset();
+                for(auto& tile:mapWindow) if(tile && !local(tile->key)) {
+                    if(distant(tile->key))
+                        skyline[world::skylineSlot(tile->key)]=std::make_shared<world::MapTile>(
+                            world::MapTile{.key=tile->key,.cover={},.buildings=tile->buildings});
+                    tile.reset();
+                }
+                for(auto& tile:horizonWindow) if(tile && !local(tile->key)) tile.reset();
+                for(auto& tile:buildingWindow) if(tile && !local(tile->key)) tile.reset();
+                skylineKeys.clear();
+                for(auto key:plan.skyline) {
+                    const auto& proxy=skyline[world::skylineSlot(key)];
+                    if(!proxy || proxy->key!=key) skylineKeys.push_back(key);
+                }
+                outlines.retain(skylineKeys);
                 elevationTiles.retain(visibleTerrain);
                 engineView->evictTerrainTiles(visibleTerrain);
                 previousVisibleTerrain = visibleTerrain;
@@ -679,20 +694,21 @@ int main(int argc, char** argv) {
                     }
                     auto& window=key.zoom==tilePlanner.settings().localZoom-1 ? buildingWindow : mapWindow;
                     window[world::MapTile::slot(key)]=*tile;
+                    if(key.zoom==tilePlanner.settings().localZoom-2) skyline[world::skylineSlot(key)].reset();
                 }
-            engineView->setMapWindow(mapWindow,buildingWindow,horizonWindow);
-            // While the menu covers the scene, batch more ready DEMs into
-            // each mesh rebuild. Never wait here for a network request.
-            const bool menu = engineView->inMainMenu();
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
-            int loaded = 0;
-            for (const auto tile : visibleTerrain) {
-                const auto payload = elevationTiles.takeReady(tile);
-                if (!payload) continue;
-                if (!engineView->setElevationTile(tile,*payload)) elevationTiles.rejectDelivery(tile);
-                ++loaded;
-                if (menu ? std::chrono::steady_clock::now() >= deadline : loaded >= 2) break;
+            if(!skylineKeys.empty()) {
+                outlines.request(skylineKeys);
+                std::erase_if(skylineKeys,[&](auto key) {
+                    auto tile=outlines.takeReady(key);
+                    if(tile) skyline[world::skylineSlot(key)]=*tile;
+                    return bool(tile);
+                });
             }
+            engineView->setMapWindow(mapWindow,buildingWindow,horizonWindow,skyline);
+            // Only transfer immutable handles here, including during play.
+            const bool menu = engineView->inMainMenu();
+            for(const auto tile:visibleTerrain)
+                if(auto data=elevationTiles.takeReady(tile)) engineView->setElevationTile(std::move(*data));
             if (menu) {
                 engineView->setMapPreload(elevationTiles.deliveredCount() + maps.deliveredCount() + depths.deliveredCount(),
                                          visibleTerrain.size() + mapKeys.size() + depthKeys.size());
@@ -887,6 +903,8 @@ int main(int argc, char** argv) {
                 engineView->setWeather({});
                 elevationTiles.resetDelivery();
                 maps.resetDelivery();
+                outlines.resetDelivery();
+                skyline={};
                 mapWindow = {};
                 buildingWindow = {};
                 previousVisibleTerrain.clear();

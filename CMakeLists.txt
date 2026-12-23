@@ -143,7 +143,7 @@ if(ENGINE_VULKAN_VIEW)
     target_sources(engine_gui PRIVATE src/ui/navigation_map.cpp src/ui/place_search.cpp)
     target_link_libraries(engine_gui PRIVATE nlohmann_json::nlohmann_json)
     target_compile_definitions(engine_gui PRIVATE MAP_DATA_DIR="${engine_shader_dir}")
-    foreach(name IN ITEMS engine_scene.vert scenery.vert engine_scene.frag xray_glass.frag character.vert character.frag
+    foreach(name IN ITEMS engine_scene.vert scenery.vert plant_shadow.frag engine_scene.frag xray_glass.frag character.vert character.frag
                           character_outline.vert character_outline.frag dust.frag fullscreen.vert motion_blur.frag
                           propeller_blur.vert propeller_blur.frag workshop_ui.vert workshop_ui.frag)
         set(source "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/${name}")

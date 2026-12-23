@@ -12,6 +12,7 @@
 #include <deque>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <numbers>
 #include <optional>
@@ -216,6 +217,8 @@ private:
     }
 };
 
+using ElevationData=std::shared_ptr<const TerrainTile>;
+
 inline float terrariumElevation(unsigned red, unsigned green, unsigned blue, unsigned alpha=255) {
     const float h=float(red * 256U + green + blue / 256.0 - 32768.0);
     return alpha && usableElevation(h) ? h : missingElevation;
@@ -249,7 +252,8 @@ struct StreamPolicy {
     int localZoom = 15;
     int regionalZoom = 10;
     // Two 3x3 elevation windows offset by at most one tile on each axis.
-    std::size_t maxVisibleTiles = 9 + 5 + parentSpan*parentSpan + horizonSpan*horizonSpan;
+    static constexpr int maxDetailTiles=64;
+    std::size_t maxVisibleTiles = maxDetailTiles + parentSpan*parentSpan + horizonSpan*horizonSpan;
 };
 
 inline int terrainZoomForDistance(double cameraDistance_m, const StreamPolicy& policy = {}) {
@@ -312,6 +316,28 @@ public:
                     if(tiles.size()>=policy.maxVisibleTiles) break;
                     if(std::ranges::find(tiles,key)==tiles.end()) tiles.push_back(key);
                 }
+            }
+        }
+        // Terrarium ends at z15. A fixed three-tile window is narrower
+        // than a kilometre on its short side in much of Europe. Rank extra
+        // tiles by distance to their nearest edge, not their centres.
+        const auto uv=tileUv(middle,center);
+        const double metres=40075016.686*std::cos(std::clamp(center.latitude_deg,-85.,85.)*
+                                                  std::numbers::pi/180.)/side;
+        const int radius=std::min(5,int(std::ceil(1010./metres)));
+        if(radius>1) {
+            std::vector<std::pair<double,TileKey>> extra;
+            for(int y=-radius;y<=radius;++y) for(int x=-radius;x<=radius;++x) {
+                if((std::abs(x)<=1 && std::abs(y)<=1) || middle.y+y<0 || middle.y+y>=side) continue;
+                const double dx=std::max(0.,std::abs(x+.5-uv[0])-.5);
+                const double dy=std::max(0.,std::abs(y+.5-uv[1])-.5);
+                const double d=std::hypot(dx,dy)*metres;
+                if(d<=1010.) extra.push_back({d,{middle.zoom,(middle.x+x+side)%side,middle.y+y}});
+            }
+            std::sort(extra.begin(),extra.end());
+            for(const auto& [d,key]:extra) {
+                if(tiles.size()>=std::min(policy.maxVisibleTiles,std::size_t(StreamPolicy::maxDetailTiles+1))) break;
+                if(std::ranges::find(tiles,key)==tiles.end()) tiles.push_back(key);
             }
         }
         // Rank parents by their nearest edge to the entire observer tile.

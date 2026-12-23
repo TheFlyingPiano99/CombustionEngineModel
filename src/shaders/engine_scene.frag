@@ -1,8 +1,12 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+// ScenePass: 0 ordinary scene/terrain, 1 opaque scenery, 2 tree cards, 3 grass.
+layout(constant_id=0) const uint scenePass=0u;
 layout(location = 0) in vec3 worldPosition;
 layout(location = 1) in vec3 worldNormal;
 layout(location = 2) in vec4 surfaceColor;
+layout(location = 3) flat in uint buildingID;
+layout(location = 4) flat in int buildingSlot;
 layout(push_constant) uniform Camera {
     mat4 viewProjection;
     vec4 eye;
@@ -10,7 +14,7 @@ layout(push_constant) uniform Camera {
 #define MAPPED_WATER
 #include "lighting.glsl"
 layout(location = 0) out vec4 pixel;
-layout(set=0,binding=3) uniform sampler2D treeCard;
+layout(set=0,binding=3) uniform sampler2DArray plantAtlas;
 // Each MapTile slot has 65536 cover words followed by
 // 128x128 bins, scale, pavement offset, segments, references and optional mask.
 
@@ -188,6 +192,8 @@ vec3 transportation(uint start, vec2 p, vec3 base, float footprint,uint replaced
         paint=mix(paint,vec3(.16,.10,.07),detail*sleeper*(1.-smoothstep(1.2,1.4,lateral)));
         float rail=1.-smoothstep(.067,.067+aa,abs(lateral-.72));
         paint=mix(paint,vec3(.77,.74,.66),detail*rail);
+    } else if ((best&4096u)!=0u) {
+        paint=vec3(.43,.34,.23);
     } else {
         paint=width>=3.5 ? vec3(.24,.25,.26) : vec3(.37,.35,.32);
         if (width>=3.5) {
@@ -204,40 +210,133 @@ float windowRect(vec2 p,vec2 extent,vec2 aa) {
     return coverage.x*coverage.y;
 }
 
+// Design::identity in architecture.hpp. Pass this as a flat integer:
+// interpolating a packed ID can change the style in the middle of a wall.
+const uint nordic=1u,mediterranean=2u,northAmerican=3u,latinAmerican=4u,
+           eastAsian=5u,monsoon=6u,arid=7u,subSaharan=8u,pacific=9u,southAsian=10u;
+const uint apartments=2u,office=3u,industrial=4u;
+
+vec3 housePaint(uint region,float t) {
+    vec3 wall=mix(vec3(.58,.36,.25),vec3(.92,.84,.68),t);
+    if(region==nordic) wall=t<.5 ? vec3(.54,.13,.085) : mix(vec3(.84,.59,.22),vec3(.89,.89,.81),2.*t-1.);
+    if(region==mediterranean) wall=mix(vec3(.91,.67,.40),vec3(.98,.94,.84),t);
+    if(region==northAmerican) wall=t<.3 ? vec3(.54,.25,.16) : mix(vec3(.31,.47,.54),vec3(.90,.85,.73),t);
+    if(region==latinAmerican) wall=mix(vec3(.19,.62,.62),vec3(.96,.54,.30),t);
+    if(region==eastAsian) wall=mix(vec3(.57,.48,.39),vec3(.94,.91,.80),t);
+    if(region==monsoon) wall=mix(vec3(.43,.23,.13),vec3(.84,.67,.39),t);
+    if(region==arid) wall=mix(vec3(.66,.42,.26),vec3(.94,.81,.59),t);
+    if(region==subSaharan) wall=mix(vec3(.59,.25,.12),vec3(.91,.69,.42),t);
+    if(region==pacific) wall=mix(vec3(.47,.61,.53),vec3(.91,.88,.72),t);
+    if(region==southAsian) wall=mix(vec3(.86,.43,.32),vec3(.96,.86,.54),t);
+    if((buildingID&(1u<<17))!=0u) wall=mix(wall,vec3(.38,.21,.115),.5);
+    if((buildingID&(1u<<18))!=0u) wall=mix(wall,vec3(.95,.94,.84),.42);
+    return wall*(.92+.16*fract(t*7.));
+}
+
+vec3 roofPaint(vec3 data) {
+    uint region=(buildingID>>10)&15u,kind=(buildingID>>14)&7u,form=(buildingID>>19)&7u;
+    float t=float(buildingID&1023u)/1023.;
+    vec3 slate=mix(vec3(.14,.17,.21),vec3(.39,.45,.46),t);
+    vec3 clay=mix(vec3(.48,.16,.095),vec3(.74,.35,.175),t);
+    vec3 color=t<.5 ? slate : clay;
+    if(region==eastAsian || region==northAmerican || form==4u) color=slate;
+    if(region==mediterranean || region==latinAmerican) color=clay;
+    bool tin=region==subSaharan || region==pacific || region==monsoon || kind==industrial;
+    if(tin) color=mix(vec3(.29,.34,.33),vec3(.67,.66,.57),t);
+    if((buildingID&(1u<<18))!=0u) color=mix(color,vec3(.56,.71,.72),.27);
+    if(form==2u) color=region==arid ? vec3(.74,.60,.44) : vec3(.41,.425,.42);
+    if(data.z>.5) {
+        if(data.z<1.5) return housePaint(region,t);
+        if(data.z>2.5) return slate;
+        return form==2u ? color*1.25 : region==nordic ? vec3(.91,.86,.77) : color*.65;
+    }
+    if(buildingSlot>=512) return color;
+    // Filter seams out before they become thinner than a pixel.
+    vec2 uv=data.xy*(tin ? vec2(3.,0.) : vec2(4.,3.));
+    vec2 fade=1.-smoothstep(.10,.48,fwidth(uv));
+    vec2 seam=(1.-smoothstep(.018,.11,abs(fract(uv)-.5)))*fade;
+    return color*(1.-(form==2u ? 0. : .14*seam.x+.22*seam.y));
+}
+
 vec4 facade(vec3 data,bool tower) {
     // Glazing, trim and plaster are masks on one opaque wall. No offset
     // decals or second coplanar surface, even when viewed edge-on.
-    uint faceSeed=uint(round(data.z));
-    float variation=float(faceSeed&65535u)/65535.;
+    uint region=(buildingID>>10)&15u,kind=(buildingID>>14)&7u;
+    uint face=buildingID>>23;
+    uint faceSeed=(buildingID&1023u)+face*65536u;
+    float variation=float(buildingID&1023u)/1023.;
+    bool glassFront=tower || kind==office;
+    bool shed=!tower && kind==industrial;
+    bool alpine=(buildingID&(1u<<17))!=0u;
+    bool coast=(buildingID&(1u<<18))!=0u;
     vec2 p=fract(data.xy)-.5;
-    vec2 footprint=fwidth(data.xy);
+    vec2 footprint=buildingSlot>=512 ? vec2(2.) : fwidth(data.xy);
     vec2 aa=clamp(.55*footprint,.001,.35);
     float span=max(footprint.x,footprint.y);
-    float visibility=(1.-smoothstep(.6,1.15,span))*step(0.,data.y);
+    float visibility=1.-smoothstep(.6,1.15,span);
     float fine=1.-smoothstep(.035,.18,span);
-    vec3 wall=tower ? mix(vec3(.15,.23,.29),vec3(.38,.48,.54),variation)
-                    : mix(vec3(.48,.33,.24),vec3(.86,.80,.66),variation);
-    vec2 outer=tower ? vec2(.485,.405) : vec2(.27+.075*variation,.315);
-    vec2 inner=outer-(tower ? vec2(.021,.017) : vec2(.036,.031));
+    vec3 wall=housePaint(region,variation);
+    if(glassFront) wall=mix(wall,mix(vec3(.15,.23,.29),vec3(.38,.48,.54),variation),tower ? .83 : .64);
+    if(shed) wall=mix(wall,vec3(.48,.51,.51),.6);
+    if(data.y<0.) return vec4(wall,0.);
+    vec2 outer=glassFront ? vec2(.48,.355+.064*variation) : shed ? vec2(.407,.16)
+               : region==arid ? vec2(.22,.255) : vec2(.245+.08*variation,.31);
+    vec2 inner=outer-(glassFront ? vec2(.021,.017) : vec2(.036,.031));
+    // At subpixel sizes skip all the trim and per-room hashing. Use mean
+    // occupancy to avoid sparkling lamps or blacking out distant blocks.
+    vec4 clock=lighting.rooms;
+    vec3 unlit=glassFront ? mix(vec3(.065,.16,.24),vec3(.23,.41,.53),variation) : vec3(.08,.16,.21);
+    float mean=clock.y*mix(.45,.69,clock.z)*smoothstep(mix(5.,16.,clock.z),mix(7.5,19.,clock.z),clock.x)
+              *(1.-smoothstep(mix(7.6,20.,clock.z),mix(9.95,22.95,clock.z),clock.x));
+    float coverage=4.*inner.x*inner.y;
+    vec3 filtered=mix(wall,mix(unlit+.045,vec3(1.,.70,.40),mean),coverage);
+    if(visibility==0.) return vec4(filtered,coverage*mean*.72);
+    if(shed) p.y-=.17;
+    // Boards, vertical ribs, exposed beams and floor bands use the
+    // existing bay coordinates and disappear before they alias.
+    bool boards=region==nordic || region==pacific || region==northAmerican || alpine;
+    if(!glassFront && (boards || shed)) {
+        float board=shed ? p.x : p.y;
+        wall*=1.-.16*(1.-smoothstep(.015,.16,abs(fract(board*14.)-.5)))*(1.-smoothstep(.008,.04,span));
+    }
+    if(!glassFront && !shed && (region==eastAsian || region==monsoon || alpine)) {
+        float beam=smoothstep(.454,.48,max(abs(p.x),abs(p.y)));
+        wall=mix(wall,vec3(.23,.115,.065),beam*fine);
+    } else if(kind==apartments || glassFront) {
+        wall*=1.-.24*fine*smoothstep(.436,.47,abs(p.y));
+    }
     float surround=windowRect(p,outer,aa);
     float pane=windowRect(p,inner,aa);
-    vec3 trim=tower ? vec3(.08,.13,.17) : mix(vec3(.23,.135,.09),vec3(.92,.85,.68),variation);
+    vec3 trim=glassFront ? vec3(.08,.13,.17) : mix(vec3(.23,.135,.09),vec3(.92,.85,.68),variation);
+    if(!glassFront && !shed && (region==nordic || region==northAmerican)) trim=vec3(.96,.93,.84);
+    if(!glassFront && !shed && (region==mediterranean || coast || alpine)) {
+        vec3 shutter=coast ? vec3(.09,.30,.51) : alpine ? vec3(.32,.13,.07) : vec3(.12,.31,.22);
+        float panel=windowRect(vec2(abs(p.x)-outer.x-.073,p.y),vec2(.058,outer.y),aa);
+        wall=mix(wall,shutter,panel*fine);
+    }
     // Highlight the raised top and left edges, darken the inset reveal.
     float bevel=windowRect(p-vec2(.009,-.009),outer,aa);
     trim*=1.+fine*(.42*(surround-bevel)-.32*windowRect(p,inner+.009,aa));
     float post=1.-smoothstep(.013-aa.x,.013+aa.x,abs(p.x));
     float rail=1.-smoothstep(.012-aa.y,.012+aa.y,abs(p.y-.105));
-    float bars=fine*max(post,tower ? 0. : rail);
+    float bars=fine*max(post,glassFront ? 0. : rail);
     float glazing=pane*(1.-bars);
     float shadow=windowRect(p-vec2(.012,-.018),outer+.01,aa);
     vec3 casing=mix(wall*(1.-.35*fine*shadow),trim,surround);
-    if(!tower) {
+    if(!glassFront) {
         float sill=windowRect(p+vec2(0.,outer.y+.012),vec2(outer.x+.03,.02),aa);
         casing=mix(casing,wall*1.14,fine*sill);
     }
 
-    // Both facade styles share the same local-time occupancy schedule.
-    vec4 clock=lighting.rooms;
+    // One entrance on a long ground-floor wall, never on a raised part.
+    if(face==2u && (buildingID&(1u<<22))==0u && data.y<1. && data.z>=2. &&
+       floor(data.x)==floor(.5*round(data.z))) {
+        float door=windowRect(p+vec2(0.,shed ? .25 : .14),shed ? vec2(.41,.43) : vec2(.216,.36),aa);
+        casing=mix(casing,trim*.64,door);
+        glazing*=1.-door;
+    }
+
+    // All uses and all mesh LODs share the same local-time occupancy schedule.
     uvec2 bayId=uvec2(max(floor(data.xy),vec2(0)));
     uint key=faceSeed
             ^ (bayId.x*73856093u+bayId.y*19349663u);
@@ -253,10 +352,92 @@ vec4 facade(vec3 data,bool tower) {
                   *(1.-smoothstep(end,end+.025,clock.x));
     float lit=occupied*smoothstep(.72*schedule.w,.72*schedule.w+.26,clock.y);
     vec3 lamp=mix(vec3(1.,.55,.20),vec3(1.,.85,.60),room);
-    vec3 unlit=tower ? mix(vec3(.065,.16,.24),vec3(.23,.41,.53),variation)
-                     : vec3(.08,.16,.21);
     vec3 glass=mix(unlit+room*.09,lamp,lit);
-    return vec4(mix(wall,mix(casing,glass,glazing),visibility),visibility*glazing*lit*.72);
+    return vec4(mix(filtered,mix(casing,glass,glazing),visibility),mix(coverage*mean,glazing*lit,visibility)*.72);
+}
+
+// Match EngineScene::PlantAtlas. Eight full layers per plant carry the
+// existing light-space depths. The other views share 2x2 array slices.
+const int plantAssets=16+4;
+const int fullLayers=plantAssets*8;
+const int buildingStart=plantAssets*17;
+vec4 plantPlane(int plane,int frame,vec2 uv,float lod) {
+    vec2 offset=vec2(0.);
+    float scale=1.;
+    if(frame>=fullLayers) {
+        int sub=frame-fullLayers;
+        frame=fullLayers+(sub>>2);
+        offset=vec2(sub&1,(sub>>1)&1);
+        scale=.5;
+        lod=clamp(lod-1.,0.,6.);
+    }
+    // Clamp to the centre of the last texel at the coarser mip so linear
+    // filtering can never reach a different angle or material plane.
+    float border=.5*exp2(ceil(lod))/(128.*scale);
+    vec2 p=scale*(offset+clamp(uv,border,1.-border));
+    return textureLod(plantAtlas,vec3((float(plane)+p.x)/3.,p.y,float(frame)),lod);
+}
+
+struct Views {
+    int low,high,sector;
+    float turn,tilt,pole;
+};
+Views cardViews(int low,int high,float view,float pitch) {
+    // pitch is sin(elevation). The middle ring is centred on 45 degrees.
+    return Views(low,high,int(floor(view))&7,smoothstep(.26,.74,fract(view)),
+                 smoothstep(.16,.62,pitch),smoothstep(.80,.98,pitch));
+}
+vec4 ringPlane(Views v,int plane,int base,vec2 uv,float lod) {
+    if(v.turn>=1.) return plantPlane(plane,base+((v.sector+1)&7),uv,lod);
+    vec4 a=plantPlane(plane,base+v.sector,uv,lod);
+    if(v.turn<=0.) return a;
+    return mix(a,plantPlane(plane,base+((v.sector+1)&7),uv,lod),v.turn);
+}
+vec4 viewPlane(Views v,int plane,vec2 uv,vec2 topUV,float lod) {
+    if(v.pole>=1.) return plantPlane(plane,v.high+8,topUV,lod);
+    if(v.tilt<=0.) return ringPlane(v,plane,v.low,uv,lod);
+    vec4 high=ringPlane(v,plane,v.high,uv,lod);
+    if(v.tilt<1.) return mix(ringPlane(v,plane,v.low,uv,lod),high,v.tilt);
+    if(v.pole<=0.) return high;
+    return mix(high,plantPlane(plane,v.high+8,topUV,lod),v.pole);
+}
+
+// Keep the exact rotated footprint as a conservative clip, then sample
+// the shared roof or tower in unit-box coordinates. One quad per building.
+vec4 skylineCard(out vec3 normal) {
+    bool tower=buildingSlot>=1024;
+    float c=cos(surfaceColor.w),s=sin(surfaceColor.w);
+    mat2 rotation=mat2(c,s,-s,c);
+    vec3 ray=worldPosition-camera.eye.xyz;
+    ray.xy=ray.xy*rotation;
+    vec3 extent=max(worldNormal,vec3(.00001));
+    vec3 origin=surfaceColor.xyz;
+    vec3 inv=mix(vec3(-1.),vec3(1.),greaterThanEqual(ray,vec3(0)))/max(abs(ray),vec3(.00001));
+    vec3 mid=-origin*inv,span=extent*abs(inv);
+    vec3 entry=mid-span,exitPoint=mid+span;
+    float t=max(max(entry.x,entry.y),entry.z);
+    if(t>min(min(exitPoint.x,exitPoint.y),exitPoint.z)) discard;
+    vec3 hit=(origin+t*ray)/extent;
+    vec3 face=normalize(-ray);
+    float horizontal=length(face.xy),pitch=max(0.,face.z);
+    vec2 side=horizontal>.00001 ? vec2(-face.y,face.x)/horizontal : vec2(1,0);
+    float bearing=fract(atan(side.y,side.x)*.15915494309)*8.;
+    float radius=abs(side.x)+abs(side.y);
+    float toward=dot(hit.xy,vec2(side.y,-side.x));
+    float vertical=(horizontal*hit.z-pitch*toward)/max(.001,horizontal+pitch*radius);
+    vec2 uv=.5+.5*vec2(dot(hit.xy,side)/radius,-vertical);
+    vec2 topUV=.5+.5*vec2(hit.x,-hit.y);
+    int base=buildingStart+17*(tower ? 5 : int((buildingID>>19)&7u));
+    Views views=cardViews(base,base+8,bearing,pitch);
+    vec4 mat=viewPlane(views,0,uv,topUV,2.);
+    if(mat.a<.32) discard;
+    vec3 n=(2.*viewPlane(views,1,uv,topUV,2.).xyz/mat.a-1.)/extent;
+    normal=normalize(vec3(rotation*n.xy,n.z));
+    vec3 roof=tower ? vec3(.29,.36,.42) : roofPaint(vec3(0));
+    // Distant glazing uses the same filtered occupancy as the block LOD.
+    float skirt=(buildingID&(1u<<22))!=0u ? 0. : tower ? .04 : .20;
+    vec4 wall=facade(vec3(0.,hit.z+1.-2.*skirt/(1.+skirt),1.),tower);
+    return mix(wall,vec4(roof,0.),mat.r/mat.a);
 }
 
 // Four by four water-only tiles follow the 64 full-detail atlas slots.
@@ -277,16 +458,118 @@ float horizonShore(vec2 uv) {
                               horizonCell(c+ivec2(0,1)),horizonCell(c+1)),fract(p));
 }
 
-// Blend class weights, not the numeric cover IDs. Reuse the shoreline
-// taps and exclude water so it doesn't paint a green fringe on the bank.
-vec3 landColor(vec3 ground,uvec4 cells,vec2 f) {
-    uvec4 kind=cells&3u;
-    vec2 t=smoothstep(vec2(0.),vec2(1.),f);
-    vec4 weights=vec4(1.-t.x,t.x,1.-t.x,t.x)*vec4(1.-t.y,1.-t.y,t.y,t.y);
-    float dry=dot(weights,vec4(notEqual(kind,uvec4(3u))));
-    float grass=dot(weights,vec4(equal(kind,uvec4(1u))))/max(dry,1.e-6);
-    float forest=dot(weights,vec4(equal(kind,uvec4(2u))))/max(dry,1.e-6);
-    return ground*(1.-grass-forest)+grass*vec3(.42,.60,.23)+forest*vec3(.13,.34,.17);
+// The same elevation ramp shades solid leaves, baked silhouettes,
+// grass blades, clumps and the terrain exposed past their draw limits.
+vec3 plantColor(int index) {
+    float altitude=worldPosition.z/lighting.skyColor.w+lighting.pole.w;
+    float high=smoothstep(lighting.plants[0].w,lighting.plants[18].w,altitude);
+    return mix(lighting.plants[index].rgb,lighting.plants[18+index].rgb,high);
+}
+vec3 bladeColor(float t,float seed) {
+    vec3 light=mix(vec3(.30,.39,.30),vec3(1.25,1.22,1.04),t);
+    return plantColor(16)*(light+vec3(.30,.10,-.09)*(seed-.5));
+}
+
+// The canopy comparison uses the original eight full-resolution layers.
+
+// Compare the reconstructed point to the light-facing projection, even
+// outside the last shadow cascade. Each model has its own rotated sun.
+float canopyVisibility(int asset,vec3 point,vec2 extent,float yaw,float lod) {
+    if(lighting.source.z<=0.) return 1.;
+    vec2 axis=lighting.source.xy;
+    float heading=dot(axis,axis)>.0000001 ? atan(axis.x,-axis.y) : 0.;
+    float sector=mod(floor((heading-yaw)*1.273239545+.5),8.);
+    float angle=sector*.7853981634;
+    vec2 right=vec2(cos(angle),sin(angle));
+    float toward=dot(point.xy,vec2(right.y,-right.x));
+    vec2 pitch=lighting.wind.zw;
+    float vertical=dot(vec2(-toward,point.z),pitch);
+    float depth=dot(vec2(point.z,toward),pitch);
+    vec2 uv=.5+.5*vec2(dot(point.xy,right)/extent.x,-vertical/dot(extent,pitch));
+    float z=.5+.5*depth/dot(extent,pitch.yx);
+    vec4 caster=plantPlane(2,asset*8+int(sector),uv,min(3.,lod));
+    float gap=caster.r/max(caster.a,.001)-z;
+    float bias=.008+.006*exp2(min(3.,lod));
+    return 1.-caster.a*smoothstep(bias,3.*bias,gap);
+}
+
+// Use the same shadows and ambient/local lighting as painted surfaces,
+// without an ink edge or rim on every leaf and blade.
+vec3 plantSurface(vec3 p,vec3 n,vec3 pigment,float visibility) {
+    return pigment*(skyLight(p,n,directLight(p,n,visibility))+localLight(p,n,true));
+}
+// All attributes are coverage-premultiplied. Blend before decoding the
+// normals, material and depth to keep silhouettes stable between views.
+vec4 shadePlant(bool tree,vec3 eye) {
+    vec2 uv=surfaceColor.xy;
+    float lod=clamp(log2(128.*max(length(dFdx(uv)),length(dFdy(uv)))),0.,7.);
+    int asset=int(surfaceColor.z);
+    float view=worldNormal.x;
+    vec2 extent=max(worldNormal.yz,vec2(.0001));
+    float yaw=uintBitsToFloat(buildingID);
+    Views views=cardViews(asset*8,fullLayers+asset*9,view,surfaceColor.a);
+    // The pole is a single model-aligned image. Undo the rotation of the
+    // facing quad so flying past the zenith cannot spin the texture.
+    float angle=view*.7853981634;
+    vec2 axis=vec2(cos(angle),sin(angle));
+    vec2 topUV=.5+mat2(axis.x,-axis.y,axis.y,axis.x)*(uv-.5);
+    vec4 mat=viewPlane(views,0,uv,topUV,lod);
+    // Upright blades occupy less projected area from directly overhead.
+    if(mat.a<(tree ? .30 : mix(.21,.045,views.pole))) discard;
+    vec4 detail=viewPlane(views,1,uv,topUV,lod)/mat.a;
+    mat.rgb/=mat.a;
+    vec3 n=detail.xyz*2.-1.;
+    vec2 right=vec2(cos(yaw),sin(yaw));
+    n.xy=mat2(right,vec2(-right.y,right.x))*n.xy;
+    n=dot(n,n)>.0001 ? normalize(n) : vec3(0,0,1);
+
+    // Invert the tilted orthographic projection used by rasterPlant for
+    // the light-space comparison. At the pole depth measures height.
+    float pitch=mix(.70710678*views.tilt,1.,views.pole);
+    float horizontal=sqrt(max(0.,1.-pitch*pitch));
+    float vertical=(1.-2.*uv.y)*dot(extent,vec2(pitch,horizontal));
+    float depth=(2.*mat.b-1.)*dot(extent,vec2(horizontal,pitch));
+    float toward=horizontal*depth-pitch*vertical;
+    vec3 point=vec3(axis*(2.*uv.x-1.)*extent.x+vec2(axis.y,-axis.x)*toward,
+                    pitch*depth+horizontal*vertical);
+    float visibility=canopyVisibility(asset,point,extent,yaw,lod);
+    vec3 pigment;
+    if(tree) {
+        vec3 wood=asset==1 ? vec3(.67,.60,.47) : vec3(.24,.122,.064);
+        pigment=(plantColor(asset)*mat.r*1.5+wood*mat.g)*(.84+.32*fract(surfaceColor.z));
+    } else {
+        pigment=bladeColor(mat.r,mat.g)*detail.a*1.2*(2.*fract(surfaceColor.z));
+    }
+    vec3 p=worldPosition+normalize(eye-worldPosition)*depth;
+    return vec4(plantSurface(p,n,pigment,visibility),1.);
+}
+
+// Quadratic B-spline on the same cell centres as the grass root masks.
+// Reuse the four shore samples and read only the five missing neighbours.
+// Ignore wet samples (bit 7); class 3 on dry land means concrete.
+vec4 classes(uvec4 cells,vec4 w) {
+    return vec4(dot(w,vec4(equal(cells,uvec4(0u)))),dot(w,vec4(equal(cells,uvec4(1u)))),
+                dot(w,vec4(equal(cells,uvec4(2u)))),dot(w,vec4(equal(cells,uvec4(3u)))));
+}
+vec4 landWeights(uvec4 cells,vec2 f,ivec2 center) {
+    bvec2 first=lessThan(f,vec2(.5));
+    ivec2 lo=center-ivec2(not(first)),edge=center+ivec2(1)-2*ivec2(first);
+    uvec4 extra=uvec4(mapCell(ivec2(edge.x,lo.y)),mapCell(ivec2(edge.x,lo.y+1)),
+                      mapCell(ivec2(lo.x,edge.y)),mapCell(ivec2(lo.x+1,edge.y)))&131u;
+    uint corner=mapCell(edge)&131u;
+    cells&=131u;
+    if(corner<4u && all(equal(cells,uvec4(corner))) && all(equal(extra,uvec4(corner)))) {
+        vec4 one=vec4(0.);
+        one[corner]=1.;
+        return one;
+    }
+    vec2 t=fract(f+.5);
+    vec2 left=.5*(1.-t)*(1.-t),middle=.5+t*(1.-t),right=.5*t*t;
+    vec2 a=mix(left,middle,first),b=mix(middle,right,first),e=mix(right,left,first);
+    vec4 weights=classes(cells,vec4(a.x,b.x,a.x,b.x)*vec4(a.y,a.y,b.y,b.y))
+                +classes(extra,vec4(e.x*a.y,e.x*b.y,e.y*a.x,e.y*b.x));
+    if(corner<4u) weights[corner]+=e.x*e.y;
+    return weights/max(dot(weights,vec4(1.)),1.e-6);
 }
 
 // Periodic in the same 16-tile window as terrain UVs. Snow patches stay
@@ -341,20 +624,46 @@ bool puddleSite(float u,float v) {
 }
 
 void main() {
-    bool terrain=surfaceColor.a < -7.5;
-    bool tree=surfaceColor.a < -6.5 && surfaceColor.a > -7.5;
+    bool terrain=scenePass==0u && surfaceColor.a < -7.5;
+    bool tree=scenePass==2u;
     float range=length(worldPosition.xy-camera.eye.xy);
-    if (terrain ? range>=lighting.terrainRange.y : outsideWindow(worldPosition,camera.eye.xyz)) discard;
+    bool building=scenePass==1u && buildingSlot>=0;
+    if (terrain || building ? range>=lighting.terrainRange.y : outsideWindow(worldPosition,camera.eye.xyz)) discard;
+    if(building) {
+        // Screen-door coverage preserves opaque depth and reflections.
+        // The arrival clock keeps advancing even on a stationary camera.
+        float limit=max(1.,lighting.buildingRange.x);
+        float coverage=1.-smoothstep(.92*limit,limit,length(worldPosition-camera.eye.xyz));
+        int slot=buildingSlot&511;
+        if(slot>0) {
+            int i=slot-1;
+            coverage*=lighting.arrivals[i/4][i%4];
+        }
+        if(coverage<1. && coverage<=fract(52.982*fract(dot(floor(gl_FragCoord.xy),vec2(.06711,.00584))))) discard;
+    }
     // Preserve slant range before perspective depth loses precision at km
     // distances. Magnitudes above one use the outer terrain window, below
     // one the detail window. A negative sign still identifies mapped water.
     float km=length(worldPosition-camera.eye.xyz)*.001/lighting.skyColor.w;
     // Give distant crowns the same atmospheric fade as the ridge behind
     // them. Fading them to sky at the edge of the detail map makes holes.
-    float tag=(terrain || tree) ? 1.+km : 1./(1.+km);
+    bool plant=tree || scenePass==3u || (scenePass==1u && !building &&
+               surfaceColor.a < -4.1 && surfaceColor.a > -4.3);
+    float tag=plant ? plantRangeBase+km*plantRangeScale :
+              (terrain || building) ? min(1.+km,plantRangeBase-1.) : 1./(1.+km);
+    if(building && buildingSlot>=512) {
+        vec3 n;
+        vec4 paint=skylineCard(n);
+        pixel=vec4(paintedSurface(worldPosition,n,camera.eye.xyz,paint,true),tag);
+        return;
+    }
+    if(tree || (scenePass==3u && surfaceColor.a>=0.)) {
+        pixel=vec4(shadePlant(tree,camera.eye.xyz).rgb,tag);
+        return;
+    }
     float detailFade=windowFade(worldPosition,camera.eye.xyz);
     vec3 n = normalize(worldNormal);
-    if(surfaceColor.a < -115.) {
+    if(scenePass==0u && surfaceColor.a < -115.) {
         // The separate bottom mesh is only drawn on a dive.
         if(surfaceColor.x<=0.) discard;
         vec2 p=worldPosition.xy/lighting.skyColor.w;
@@ -368,12 +677,16 @@ void main() {
         return;
     }
     vec4 paint = surfaceColor;
-    if(surfaceColor.a < -5.5 && surfaceColor.a > -6.5) paint=facade(surfaceColor.xyz,surfaceColor.a < -6.125);
-    if (tree) {
-        vec4 leaf=texture(treeCard,clamp(surfaceColor.xy,vec2(.004),vec2(.996)));
-        if (leaf.a<.36) discard;
-        paint=vec4(leaf.rgb*surfaceColor.z,0);
+    if(scenePass==1u && abs(surfaceColor.a+4.25)<.01)
+        paint=vec4(plantColor(clamp(int(surfaceColor.x),0,15))*surfaceColor.y*(.84+.32*fract(surfaceColor.x)),0);
+    if(scenePass==3u) paint=vec4(bladeColor(surfaceColor.x,surfaceColor.y)*surfaceColor.z,0);
+    if(plant) {
+        pixel=vec4(plantSurface(worldPosition,n,paint.rgb,1.),tag);
+        return;
     }
+    if(scenePass==1u && abs(surfaceColor.a+5.25)<.01) paint=vec4(roofPaint(surfaceColor.xyz),0);
+    if(scenePass==1u && surfaceColor.a < -5.5 && surfaceColor.a > -6.5)
+        paint=facade(surfaceColor.xyz,surfaceColor.a < -6.125);
     if (terrain) {
         ivec2 c = ivec2(floor(surfaceColor.xy*512.));
         uint slot=mapSlot(c);
@@ -399,17 +712,34 @@ void main() {
             pixel=vec4(waterNormal(worldPosition,depth).xy,packed,-tag);
             return;
         }
-        vec3 ground=vec3(.24,.46,.20)+surfaceColor.z*vec3(.25,-.07,.12);
-        vec3 base=detailFade<1. ? landColor(ground,cells,cellFraction) : ground;
+        // The horizon has only hydrography, not local land-use polygons.
+        // Keep a muted distant colour and fade the same way as roads.
+        vec3 ground=plantColor(16)*vec3(.65,.77,.73)+surfaceColor.z*vec3(.25,-.07,.12);
+        float paved=0.;
+        vec3 base=ground;
+        if(detailFade<1.) {
+            vec4 cover=landWeights(cells,cellFraction,c);
+            paved=cover.w;
+            base=cover.y*plantColor(16)+cover.z*plantColor(17);
+            if(cover.x+paved>0.) {
+                float mottling=0.,grain=0.;
+                if(footprint<15.) mottling=ridgeNoise(surfaceColor.xy,128.)*(1.-smoothstep(4.,15.,footprint));
+                if(footprint<.55) grain=ridgeNoise(surfaceColor.xy,4096.)*(1.-smoothstep(.15,.55,footprint));
+                vec3 dirt=mix(vec3(.43,.32,.205),vec3(.36,.31,.26),surfaceColor.z)
+                         +.085*mottling+.07*grain;
+                vec3 concrete=(vec3(.51,.505,.48)+.043*mottling+.05*grain)*(1.-.19*lighting.ambient.w);
+                base+=cover.x*dirt+paved*concrete;
+            }
+        }
         vec2 mudSlope=vec2(0.);
         // Same workshop-metre hollows and precipitation as the wheel solver.
         // No texture allocation or state on the streaming tiles. Transport
         // draws afterwards, leaving concrete and asphalt free of soil.
-        if(range<180.*lighting.skyColor.w && distanceToBank<0.) {
+        if(range<180.*lighting.skyColor.w && distanceToBank<0. && paved<1.) {
             float u=dot(local,vec2(.23,.18)),v=dot(local,vec2(-.07,.29));
             float hollows=sin(u)*cos(v);
             float moisture=.39+.47*hollows+.10*sin(dot(local,vec2(.77,-.38)))+.28*lighting.ambient.w;
-            float nearFade=1.-smoothstep(80.,180.,range/lighting.skyColor.w);
+            float nearFade=(1.-paved)*(1.-smoothstep(80.,180.,range/lighting.skyColor.w));
             float grain=ridgeNoise(local,2.)*(1.-smoothstep(.15,.55,footprint));
             vec3 soil=mix(vec3(.35,.235,.145),vec3(.155,.096,.065),clamp(moisture,0.,1.))+.065*grain;
             float pond=puddleSite(u,v) ? smoothstep(.77,.802,moisture+.024*grain) : 0.;
@@ -420,7 +750,7 @@ void main() {
             float radius=length(local-lighting.truck.xy/lighting.skyColor.w);
             if(lighting.terrainRange.w>0. && radius<15. && footprint<.3) {
                 vec3 relief=trackRelief(local);
-                float fade=(1.-smoothstep(12.,15.,radius))*(1.-smoothstep(.06,.3,footprint));
+                float fade=(1.-paved)*(1.-smoothstep(12.,15.,radius))*(1.-smoothstep(.06,.3,footprint));
                 float groove=smoothstep(.0005,.016,-relief.x);
                 float berm=smoothstep(.0005,.009,relief.x);
                 float wet=clamp(moisture-3.*relief.x,0.,1.);

@@ -57,10 +57,20 @@ void Car::settle(float height) {
     body.z=height;
     body.pitch=body.roll=body.vz=body.pitchRate=body.rollRate=0;
     for(auto& axle:axles) for(auto& wheel:axle.wheels) {
-        wheel.z=height+Tire::outerRadius_m-.026f;
+        wheel.z=height+Tire::loadedRadius_m;
         wheel.vz=0;
+        wheel.groundZ=height;
+        wheel.aboveHub=false;
         wheel.tire.sink=0;
-        wheel.tire.compression=.026f;
+        wheel.tire.compression=Tire::staticCompression_m;
+    }
+}
+
+void Car::translateGround(float dz) {
+    body.z+=dz;
+    for(auto& axle:axles) for(auto& wheel:axle.wheels) {
+        wheel.z+=dz;
+        wheel.groundZ+=dz;
     }
 }
 
@@ -144,15 +154,31 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
     std::array<Ground,4> ground;
     const float c=std::cos(heading),s=std::sin(heading);
     blocked=false;
+    float lift=std::numeric_limits<float>::max();
+    bool buriedLastFrame=true;
     for(int a=0;a<2;++a) for(int i=0;i<2;++i) {
         auto& g=ground[2*a+i];
+        const auto& w=axles[a].wheels[i];
         float dx=longitudinal(a),dy=axles[a].lateral(i);
         g=surface(x+c*dx-s*dy,y+s*dx+c*dy);
+        if(!std::isfinite(g.height)) g={w.groundZ+w.tire.sink,0,true};
+        lift=std::min(lift,g.height-w.tire.sink-w.z);
+        buriedLastFrame&=w.aboveHub;
+    }
+    // Only a persistent overlap of ALL four hubs warrants a datum
+    // correction. Never teleport down into a hole or up to the mean
+    // of a cliff edge. Preserve the existing suspension deflections.
+    if(buriedLastFrame && lift>0) translateGround(lift+Tire::loadedRadius_m);
+    for(int k=0;k<4;++k) {
+        auto& w=axles[k/2].wheels[k%2];
+        auto& g=ground[k];
+        // A step above the spindle is a wall, not a loaded spring.
+        // Keep the previous support; ignore a one-frame map outlier.
+        const bool high=g.height-w.tire.sink>w.z;
+        g.blocked|=high && w.aboveHub;
+        w.aboveHub=high;
         blocked|=g.blocked;
     }
-    // Streaming can replace a fallback elevation beneath the entire
-    // vehicle in one frame. Move it with the tile, not through the springs.
-    const float shift=.25f*(ground[0].height+ground[1].height+ground[2].height+ground[3].height)-body.z;
     const bool shore=std::ranges::any_of(ground,[](Ground a){return a.nearWater || a.waterDepth>0;});
     if(shore && !water) {
         water=std::make_unique<workshop::CanalWater>();
@@ -172,10 +198,6 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
         flooding=0;
         displaced_m3=intakeDepth=0;
         hydro={};
-    }
-    if(!blocked && !shore && std::abs(shift)>2) {
-        body.z+=shift;
-        for(auto& axle:axles) for(auto& wheel:axle.wheels) wheel.z+=shift;
     }
     remainder+=std::min(dt,.065f);
     bool railContact=false;
@@ -406,6 +428,12 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground) {
     const float c=std::cos(heading),s=std::sin(heading);
     float fx=hydro.forward-2.2f*speed*std::abs(speed),fy=hydro.left,fz=hydro.up-g*body.mass_kg;
     float pitch=hydro.pitch,roll=hydro.roll,turn=hydro.yaw,torque=0,mass=body.mass_kg;
+    // Spread upward steps over the fixed 2 ms ticks instead of loading
+    // a whole frame of travel into the tire at once. Air gaps are free:
+    // the limiter starts at the tread, not at the bottom of a pothole.
+    const float climb=speed*body.pitch+sway*body.roll;
+    const float rise=dt*std::clamp(std::max(.20f*std::abs(speed),climb+1.f),2.f,8.f);
+    float normalLoad=0;
     std::array<float,4> reaction{};
     for(int a=0;a<2;++a) {
         auto& axle=axles[a];
@@ -426,8 +454,11 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground) {
             const float attach=body.z+body.pitch*dx+body.roll*dy;
             const float rate=w.vz-body.vz-body.pitchRate*dx-body.rollRate*dy;
             const float preload=(1+body.cgX/dx)*body.mass_kg*g/(4*shock.springConstant_N_per_m);
-            const float spring=shock.load(preload+w.z-.454f-attach,rate);
-            const float normal=tire.support(w.z-road.height+tire.sink,w.vz);
+            const float spring=shock.load(preload+w.z-Tire::loadedRadius_m-attach,rate);
+            if(!w.aboveHub)
+                w.groundZ=std::min(road.height-tire.sink,std::max(w.groundZ,w.z-Tire::outerRadius_m)+rise);
+            const float normal=tire.support(w.z-w.groundZ,w.vz);
+            normalLoad+=normal;
             vertical[i]=normal+hydro.hubLift[2*a+i]-spring-hubMass*g;
             fz+=spring;
             pitch+=spring*(dx-body.cgX);
@@ -449,6 +480,7 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground) {
         const float heave=(vertical[0]+vertical[1])/axleMass;
         const float angular=(vertical[0]-vertical[1])*axle.halfSpan()/axleRoll;
         axle.integrate(dt,heave,angular);
+        axle.stopAtGround();
     }
     const float brake=std::max(parking?1.f:0.f,keys.brake)*6800/diff;
     float shaftTorque=clutch*ratio+torque/diff;
@@ -485,35 +517,51 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground) {
             w.spin=std::remainder(w.spin+w.omega*dt,6.2831853f);
         }
     }
-    // Climb and camber forces use the loaded wheel plane.
-    const auto height=[&](int i){return ground[i].height-axles[i/2].wheels[i%2].tire.sink;};
-    float supported=mass*g;
-    if(water) {
-        float normal=0;
-        for(const auto& axle:axles) for(const auto& w:axle.wheels) normal+=w.tire.normal;
-        supported=std::min(supported,normal);
-    }
-    fx-=supported*std::clamp((height(0)+height(1)-height(2)-height(3))/(2*wheelbase),-.8f,.8f);
-    fy-=supported*std::clamp((height(0)+height(2)-height(1)-height(3))/
-                            (2*(axles[0].halfSpan()+axles[1].halfSpan())),-.8f,.8f);
+    // A hanging wheel cannot apply a grade force from the far side of
+    // a drop. Only use pairs that are actually carrying load.
+    const auto slope=[](const Wheel& a,const Wheel& b) {
+        return a.tire.normal>0 && b.tire.normal>0 ? a.groundZ-b.groundZ : 0.f;
+    };
+    const auto& front=axles[0].wheels;
+    const auto& rear=axles[1].wheels;
+    const float frontSpan=axles[0].halfSpan(),rearSpan=axles[1].halfSpan();
+    const float supported=std::min(mass*g,normalLoad);
+    fx-=supported*std::clamp((slope(front[0],rear[0])+slope(front[1],rear[1]))/(2*wheelbase),-.8f,.8f);
+    fy-=supported*std::clamp((slope(front[0],front[1])+slope(rear[0],rear[1]))/
+                            (2*(frontSpan+rearSpan)),-.8f,.8f);
     body.vz+=dt*fz/body.mass_kg;
     body.z+=dt*body.vz;
     body.pitchRate+=dt*(pitch+.84f*fx)/body.inertiaTensor.m[4];
     body.rollRate+=dt*(roll+.84f*fy)/body.inertiaTensor.m[0];
     body.pitch+=dt*body.pitchRate;
     body.roll+=dt*body.rollRate;
-    if(water && displaced_m3>0) {
-        // The live-axle model uses road-plane lever arms, not a tumbling
-        // six-DOF chassis. Keep the suspension within its valid articulation
-        // while sinking unsupported, so the first axle can take bed contact.
-        const auto limit=[](float& angle,float& rate) {
-            if(std::abs(angle)<=Axle::maxRoll) return;
-            angle=std::copysign(Axle::maxRoll,angle);
-            if(rate*angle>0) rate=0;
-        };
-        limit(body.pitch,body.pitchRate);
-        limit(body.roll,body.rollRate);
+    // Road-plane lever arms are not a tumbling six-DOF chassis. Respect
+    // the articulation stops on dry banks as well as submerged ones.
+    const auto limit=[](float& angle,float& rate) {
+        if(std::abs(angle)<=Axle::maxRoll) return;
+        angle=std::copysign(Axle::maxRoll,angle);
+        if(rate*angle>0) rate=0;
+    };
+    limit(body.pitch,body.pitchRate);
+    limit(body.roll,body.rollRate);
+
+    // At full tire crush plus 14 cm of laden suspension jounce the
+    // frame bottoms out. Do not feed any remaining penetration back
+    // through the springs. Clip only motion into the stop, never add
+    // a separating speed or disturb horizontal motion.
+    constexpr float maxDrop=Tire::maxCompression_m-Tire::staticCompression_m+.14f;
+    float correction=0;
+    for(int a=0;a<2;++a) for(int i=0;i<2;++i) {
+        const float dx=longitudinal(a),dy=(a?rearSpan:frontSpan)*(i?-1.f:1.f);
+        const float depth=axles[a].wheels[i].groundZ-(body.z+body.pitch*dx+body.roll*dy)-maxDrop;
+        if(depth<=0) continue;
+        correction=std::max(correction,depth);
+        if(body.vz+body.pitchRate*dx+body.rollRate*dy>=0) continue;
+        body.vz=std::max(0.f,body.vz);
+        if(body.pitchRate*dx<0) body.pitchRate=0;
+        if(body.rollRate*dy<0) body.rollRate=0;
     }
+    body.z+=correction;
     yaw+=dt*turn/(body.inertiaTensor.m[8]+(mass-body.mass_kg)*3.54f);
     speed+=dt*(fx/mass+yaw*sway);
     sway+=dt*(fy/mass-yaw*speed);

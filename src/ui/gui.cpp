@@ -1092,7 +1092,7 @@ namespace {
                     settings.scenery.treeMesh_m, 0, 1000,
                     [](Settings& s, EngineControlInput&, float v) { s.scenery.treeMesh_m=v; }, 25},
                 {DialogKind::slider, "BUILDING RANGE", format("%.0f M", settings.scenery.buildings_m),
-                    settings.scenery.buildings_m, 0, 14000,
+                    settings.scenery.buildings_m, 0, view_settings::Scenery::maxBuilding_m,
                     [](Settings& s, EngineControlInput&, float v) { s.scenery.buildings_m=v; }, 100},
                 {DialogKind::button, "FLY TO", "SEARCH PLACES...", 0, 0, 1,
                     [](Settings&, EngineControlInput& input, float) { input.openPlaceSearch = true; }},

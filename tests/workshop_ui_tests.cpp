@@ -191,15 +191,16 @@ namespace {
         int requests=0,locations=0;
         const auto batch=[&](const std::string& url,std::string& body) {
             ++requests;
-            require(url.find("cloud_cover")!=url.npos && url.find("wind_speed_unit=ms")!=url.npos,
+            require(url.find("cloud_cover")!=url.npos && url.find("wind_speed_unit=ms")!=url.npos &&
+                    url.find("precipitation")!=url.npos,
                     "One chart request must cover all weather modes in simulation units");
             locations=1+int(std::count(url.begin(),url.begin()+url.find("&longitude="),','));
             body="[";
             for(int i=0;i<locations;++i) {
                 if(i) body+=',';
                 body+=R"({"current":{"surface_pressure":1004,"relative_humidity_2m":60,"wind_speed_10m":10,)";
-                body+=i%2 ? R"("temperature_2m":20,"cloud_cover":80,"wind_direction_10m":10}})"
-                          : R"("temperature_2m":10,"cloud_cover":20,"wind_direction_10m":350}})";
+                body+=i%2 ? R"("temperature_2m":20,"cloud_cover":80,"wind_direction_10m":10,"interval":900,"precipitation":2}})"
+                          : R"("temperature_2m":10,"cloud_cover":20,"wind_direction_10m":350,"interval":3600,"precipitation":0}})";
             }
             body+=']';
             return true;
@@ -209,8 +210,8 @@ namespace {
         require(grid.fresh() && locations==63,"Bound the map weather batch");
         const auto v=grid.at({-.5/32,10./32});
         require(v && std::abs(v->temperature-15)<.001f && std::abs(v->clouds-.5f)<.001f &&
-                std::abs(v->east)<.001f && v->north<-9.8f,
-                "Date-line interpolation must blend temperature, cloud fraction and ENU wind");
+                std::abs(v->east)<.001f && v->north<-9.8f && std::abs(v->precipitation-4)<.001f,
+                "Date-line interpolation must blend hourly precipitation, temperature, cloud fraction and ENU wind");
         require(!grid.at({.5,.4}),"Never copy weather onto a distant longitude");
         region.left=0;
         const auto shifted=WeatherGrid::download(region,batch,grid);
@@ -235,9 +236,13 @@ namespace {
         live.cloudCover=.72f;
         live.temperature_C=26;
         live.windNorth_m_s=7;
+        live.precipitation_mm_h=4;
         const auto draw=[&] {
             canvas.start(width,height);
-            return map.weather.drawField(canvas,map.view,{640,400},map.view.center,live);
+            auto reading=map.weather.drawField(canvas,map.view,{640,400},map.view.center,live);
+            require(!map.weather.enabled || std::ranges::any_of(canvas.vertices,[](const auto& v){return v.color.a==191;}),
+                    "Every weather mode must draw the heatmap at 75 percent opacity");
+            return reading;
         };
         const auto current=draw();
         require(current && current->clouds==live.cloudCover && !canvas.vertices.empty(),
@@ -249,11 +254,11 @@ namespace {
         };
         const auto cloudRed=tint();
         input.clicked[0]=true;
-        map.controls(input,{1100,88},{},site);
+        map.controls(input,{1065,88},{},site);
         const auto wind=draw();
         require(map.weather.layer==MapWeather::Layer::wind && wind && wind->north==7 &&
                 canvas.vertices.size()>cloudCount,"Wind mode must add arrow geometry");
-        map.controls(input,{1200,88},{},site);
+        map.controls(input,{1140,88},{},site);
         const auto temp=draw();
         require(map.weather.layer==MapWeather::Layer::temperature && temp && temp->temperature==26 &&
                 tint()!=cloudRed,"Temperature uses its own heatmap");
@@ -269,6 +274,11 @@ namespace {
         require(regional && regional->temperature<=20 && requests==3,
                 "Regional readings must arrive off-thread without extending the local sample");
         require(draw()->temperature==26,"Loaded grid must still match simulation at the player");
+        map.controls(input,{1215,88},{},site);
+        const auto precip=draw();
+        require(map.weather.layer==MapWeather::Layer::precipitation && precip &&
+                precip->precipitation==4 && tint()!=cloudRed && requests==3,
+                "Precipitation uses the live rate and the shared weather batch");
         map.controls(input,{1190,22},{},site);
         require(!map.weather.enabled && !draw() && canvas.vertices.empty(),"Disabled overlay emits no field");
     }
@@ -806,7 +816,7 @@ namespace {
             require(gui.readWorkshopMenus(change) && change.viewSettings,"World slider must update view settings");
             const auto& ranges=change.viewSettings->scenery;
             require(std::abs(ranges.trees_m-7000)<100 && (row<1 || std::abs(ranges.treeMesh_m-500)<25) &&
-                    (row<2 || std::abs(ranges.buildings_m-7000)<100),"Independent scenery distance sliders");
+                    (row<2 || std::abs(ranges.buildings_m-14000)<200),"Independent scenery distance sliders");
             pointer.buttons[MOUSE_BUTTON_LEFT]=pointer.clicked[MOUSE_BUTTON_LEFT]=false;
             EngineControlInput release;
             gui.readWorkshopMenus(release);

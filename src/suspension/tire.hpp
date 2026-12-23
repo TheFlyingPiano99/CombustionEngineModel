@@ -6,20 +6,26 @@
 // grows with flattening, reducing pressure on the soil below the tread.
 struct Tire {
     static constexpr float innerRadius_m=.255f, outerRadius_m=.48f, outerWidth_m=.225f;
+    static constexpr float staticCompression_m=.026f, maxCompression_m=.135f;
+    static constexpr float loadedRadius_m=outerRadius_m-staticCompression_m;
     static constexpr float mass_kg=34, pressure_kPa=275, treadDepth_m=.022f;
     static constexpr float polar=.5f*mass_kg*(innerRadius_m*innerRadius_m+outerRadius_m*outerRadius_m);
     static constexpr float transverse=.5f*polar+mass_kg*outerWidth_m*outerWidth_m/12;
     linearalgebra::Mat3 inertiaTensor{{transverse,0,0,0,polar,0,0,0,transverse}};
-    float mudDepth_m=0, sink=0, compression=.026f, normal=0, slip=0;
+    float mudDepth_m=0, sink=0, compression=staticCompression_m, normal=0, slip=0;
     float radius() const { return outerRadius_m-compression; }
     float mudMass() const {
         return 6.2831853f*outerRadius_m*outerWidth_m*mudDepth_m*Mud::density_kgpm3*.48f;
     }
     float support(float gap,float verticalSpeed) {
-        compression=std::clamp(outerRadius_m-gap,0.f,.135f);
+        compression=std::clamp(outerRadius_m-gap,0.f,maxCompression_m);
         const float k=pressure_kPa*1000*outerWidth_m*4.25f;
-        normal=compression>0 ? std::clamp(k*compression+950000.f*std::max(0.f,compression-.085f)
-                                          -1500*verticalSpeed,0.f,65000.f) : 0;
+        // Beyond normal running deflection, dissipate energy progressively.
+        // Limit rebound damping so deeper crush always gives more support,
+        // even while the wheel is travelling uphill.
+        const float casing=950000.f*std::max(0.f,compression-.085f);
+        const float damping=1500*verticalSpeed+240000*std::max(0.f,compression-.04f)*std::min(1.f,verticalSpeed);
+        normal=compression>0 ? std::clamp(k*compression+casing-damping,0.f,65000.f) : 0;
         return normal;
     }
     float area() const {

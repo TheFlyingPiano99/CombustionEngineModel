@@ -22,18 +22,22 @@ struct ElevationBlend {
         return phase<1;
     }
 };
-// The inner mesh is sampled at half-knot intervals. Keep the lattice
+// One knot per inner mesh vertex. Keep the lattice
 // fixed in local metres rather than stretching it with Mercator tiles.
 class Spline {
 public:
-    static constexpr int half=72, side=half+1;
+    static constexpr int half=120, side=2*half+1;
     static constexpr float spacing_m=10.f, snap_m=240.f;
-    // At most 120 m off centre on either axis. The first 620 m are
+    // At most 120 m off centre on either axis. The first 1120 m are
     // entirely spline, with another 80 m to join the coarse triangles.
-    static_assert(500+snap_m/2 <= (half-10)*spacing_m);
+    static_assert(1000+snap_m/2 <= (half-8)*spacing_m);
     static_assert(half%8==0 && int(snap_m)%(8*int(spacing_m))==0);
 
     bool active() const { return !knots.empty(); }
+    // Inside this radius sample() has zero contribution from the fallback.
+    bool fullyCovers(float x,float y) const {
+        return active() && std::max(std::abs(x),std::abs(y))<=half-8;
+    }
     bool moving() const { return pending; }
     void clear() { knots.clear(); pending=false; }
 
@@ -44,7 +48,7 @@ public:
         std::vector<Knot> next(side*side);
         pending=false;
         for(int j=0;j<side;++j) for(int i=0;i<side;++i) {
-            const float goal=height(2*i-half,2*j-half);
+            const float goal=height(i-half,j-half);
             const int a=i+x-originX,b=j+y-originY;
             auto& k=next[j*side+i];
             if(realtime && active() && a>=0 && a<side && b>=0 && b<side) {
@@ -68,19 +72,20 @@ public:
 
     // Coordinates in mesh cells relative to the centre. Cubic B-splines
     // are C2 and use positive weights: no overshoot beside banks or voids.
-    float sample(float x,float y,float fallback,bool displacement=false) const {
+    float sample(float x,float y,float fallback,bool displacement=false,bool target=false) const {
         const float edge=std::max(std::abs(x),std::abs(y));
         if(!active() || edge>=half-2) return fallback;
-        x=.5f*(x+half);
-        y=.5f*(y+half);
+        x+=half;
+        y+=half;
         const int i=std::min(int(x),side-3),j=std::min(int(y),side-3);
         const auto row=[&](int dy) {
             const auto* p=&knots[(j+dy)*side+i];
+            if(target) return cubic(p[-1].goal,p[0].goal,p[1].goal,p[2].goal,x-i);
             return displacement ? cubic(p[-1].delta,p[0].delta,p[1].delta,p[2].delta,x-i)
                                 : cubic(p[-1].value,p[0].value,p[1].value,p[2].value,x-i);
         };
         const float height=cubic(row(-1),row(0),row(1),row(2),y-j);
-        return std::lerp(height,fallback,Knot::ease(std::max(0.f,(edge-(half-10))/8)));
+        return std::lerp(height,fallback,Knot::ease(std::max(0.f,(edge-(half-8))/6)));
     }
 private:
     using Knot=ElevationBlend;
