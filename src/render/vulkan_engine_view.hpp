@@ -58,6 +58,7 @@ public:
     void setTerrainLod(int lod);
     double terrainCameraDistance_m() const;
     world::Geodetic terrainCenter() const;
+    std::optional<world::Geodetic> terrainLookahead() const;
     world::Geodetic terrainOrigin() const;
     bool remoteFlight() const;
     void flyTo(world::Geodetic location);

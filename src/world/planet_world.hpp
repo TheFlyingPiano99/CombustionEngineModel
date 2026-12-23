@@ -248,7 +248,8 @@ struct StreamPolicy {
     double regionalRadius_m = 25000;
     int localZoom = 15;
     int regionalZoom = 10;
-    std::size_t maxVisibleTiles = 9 + parentSpan*parentSpan + horizonSpan*horizonSpan;
+    // Two 3x3 elevation windows offset by at most one tile on each axis.
+    std::size_t maxVisibleTiles = 9 + 5 + parentSpan*parentSpan + horizonSpan*horizonSpan;
 };
 
 inline int terrainZoomForDistance(double cameraDistance_m, const StreamPolicy& policy = {}) {
@@ -289,7 +290,8 @@ public:
 
     // Cover a moving 3x3 detail window with coarser parents. Fetch the
     // centre parent early so it can fill gaps while detail is in flight.
-    std::vector<TileKey> streamTiles(Geodetic center, double distance) const {
+    std::vector<TileKey> streamTiles(Geodetic center, double distance,
+                                     std::optional<Geodetic> ahead = {}) const {
         auto tiles = visibleTiles(center, distance);
         if (distance > policy.localRadius_m || policy.localZoom < 2 || tiles.empty()) return tiles;
         const auto middle = tiles.front();
@@ -297,6 +299,21 @@ public:
         if (tiles.size() >= policy.maxVisibleTiles) return tiles;
         const auto parent = TileKey{middle.zoom-2,middle.x/4,middle.y/4};
         tiles.insert(tiles.begin()+1,parent);
+        // Warm the next strip of DEMs without moving the observer, map
+        // atlas or horizon. Clamp even at high latitudes where tiles shrink.
+        if(ahead) {
+            const auto future=tileFor(*ahead,middle.zoom);
+            if(future!=middle) {
+                const int dx=(future.x-middle.x+side+side/2)%side-side/2;
+                const int dy=future.y-middle.y;
+                const TileKey next{middle.zoom,(middle.x+std::clamp(dx,-1,1)+side)%side,
+                                   middle.y+std::clamp(dy,-1,1)};
+                for(auto key:visibleTiles(tileCenter(next),distance)) {
+                    if(tiles.size()>=policy.maxVisibleTiles) break;
+                    if(std::ranges::find(tiles,key)==tiles.end()) tiles.push_back(key);
+                }
+            }
+        }
         // Rank parents by their nearest edge to the entire observer tile.
         // Work in unwrapped coordinates until the last step at the date line.
         using Policy=StreamPolicy;
@@ -357,6 +374,7 @@ public:
         {
             const std::scoped_lock lock(mutex);
             const auto now = std::chrono::steady_clock::now();
+            const bool hadBacklog=!requests.empty();
             for (const auto tile : tiles) {
                 wanted.insert(tile);
                 if (cache.contains(tile) || queued.contains(tile) || inFlight.contains(tile)) continue;
@@ -364,6 +382,16 @@ public:
                 queued.insert(tile);
                 requests.push_back(tile);
                 added = true;
+            }
+            // retain() only knows about old jobs. Insert newly requested
+            // near tiles ahead of outstanding horizon work, preserving any
+            // unrelated requests and never duplicating in-flight transfers.
+            if(added && hadBacklog) {
+                auto remaining=queued;
+                std::deque<TileKey> ordered;
+                for(auto tile:tiles) if(remaining.erase(tile)) ordered.push_back(tile);
+                for(auto tile:requests) if(remaining.erase(tile)) ordered.push_back(tile);
+                requests.swap(ordered);
             }
         }
         if (added) changed.notify_all();

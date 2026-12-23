@@ -20,6 +20,8 @@
 #include "workshop/fishing_game.hpp"
 #include "workshop/test_stand.hpp"
 #include "workshop/view_settings.hpp"
+#include "render/terrain_spline.hpp"
+#include "render/water_surface.hpp"
 #include "world/planet_world.hpp"
 #include "world/map_tile.hpp"
 #include "world/bathymetry.hpp"
@@ -111,7 +113,12 @@ public:
     void advanceLaunch(float seconds, workshop::FishingBoat::Controls controls);
     void observeLaunch(float seconds, Vector3& freeEye);
     bool workshopDetailed() const { return !planetOverview && detailedWorkshop; }
-    void setMapWindow(const world::MapWindow& maps,const world::MapWindow& detail={}) {
+    void setMapWindow(const world::MapWindow& maps,const world::MapWindow& detail={},
+                      const world::HorizonWindow& horizon={}) {
+        if(horizonWindow!=horizon) {
+            horizonWindow=horizon;
+            terrainMeshDirty=true;
+        }
         if(buildingWindow!=detail) {
             buildingWindow=detail;
             buildingsDirty=true;
@@ -150,6 +157,8 @@ public:
     const Batches& instances() const { return batches; }
     std::uint64_t instanceRevision() const { return instanceGeneration; }
     std::uint64_t terrainRevision() const { return terrainGeneration; }
+    // Only the central rows change while an elevation update settles.
+    std::pair<size_t,size_t> terrainUpload(std::uint64_t uploaded) const;
     std::size_t terrainTileCount() const { return terrainTiles.size(); }
     void setPlanetOverview(bool enabled) { planetOverview = enabled; }
     bool getPlanetOverview() const { return planetOverview; }
@@ -239,7 +248,8 @@ public:
     // cloth skirt), then the alpha-blended effects and the X-ray glass. The engine and stand
     // end with the moving parts (getPropellerVertexStart() to getMeshVertexCount()).
     const std::vector<EngineSceneVertex>& build(const EngineSceneState<float>& state,
-                                                CFD_simulation* airflow = nullptr);
+                                                CFD_simulation* airflow = nullptr,
+                                                float frameSeconds = -1); // negative: immediate snapshot
     std::size_t getMeshVertexCount() const { return meshVertexCount; }
     std::size_t getDustVertexStart() const { return dustVertexStart; }
     std::size_t getPropellerVertexStart() const { return propellerVertexStart; }
@@ -337,7 +347,8 @@ private:
     void advanceExhaust(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow);
     void advanceBoatExhaust(float dt);
     void buildWeatherEffects();
-    void buildTerrain();
+    void buildTerrain(float frameSeconds);
+    void refreshLocalSurface();
     void buildMapObjects(bool buildingsOnly=false);
     float terrainIndex(float offset) const;
     void buildBridges();
@@ -427,6 +438,8 @@ private:
     std::size_t truckStart = 0, truckEnd = 0;
     std::size_t hangarStart = 0;
     std::vector<EngineSceneVertex> parkedTruck;
+    std::vector<EngineSceneVertex> truckGlass;
+    std::size_t truckGlassStart=0,truckGlassEnd=0;
     float parkedHeight = 0;
     std::size_t hubVertexCount = 0, propellerVertexStart = 0, meshVertexCount = 0, dustVertexStart = 0;
     std::vector<Dust> dust;
@@ -537,14 +550,19 @@ private:
     std::array<float,workshop::CanalWater::side*workshop::CanalWater::side> wakeGrid{};
     bool detailedWorkshop = true;
     world::MapWindow mapWindow{};
+    world::HorizonWindow horizonWindow{};
     world::MapWindow buildingWindow{};
     bool buildingsDirty=false;
     std::unordered_map<world::TileKey, world::TerrainTile, world::TileKeyHash> terrainTiles;
     std::vector<EngineSceneVertex> terrainMesh;
     std::uint64_t terrainGeneration = 0;
+    std::uint64_t terrainFullRevision = 0;
+    terrain::Spline terrainSpline;
+    terrain::WaterSurface waterSurface;
     std::optional<world::TileKey> terrainCenter;
     std::vector<float> terrainGrid;
     int terrainCells = 0;
+    int innerCells = 0, middleCells = 0;
     float terrainSpacing = 0, outerSpacing = 0, horizonSpacing = 0;
     float tileWidth_m = 0, sceneryRange_m = 0;
     Vector2 gridCenter{};

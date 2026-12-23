@@ -52,7 +52,7 @@ struct Tire {
         // Bound the impulse by that needed to spin the wheel to road speed.
         const float f=std::min((polar+1.3f)/(dt*radius()*radius()),
             grip*std::tanh(10*shear/scale)/std::max(.001f,shear)*(1-.13f*std::min(1.f,shear/scale)));
-        const float depth=g.paved || g.waterDepth>0 ? 0.f:Mud::puddle(wet);
+        const float depth=g.paved || g.waterDepth>0 ? 0.f:Mud::puddle(x,y,wet);
         const float drag=normal*(g.paved?.015f:.035f+.52f*std::max(0.f,sink)+.25f*depth)
                          +.5f*1000*.8f*outerWidth_m*depth*vx*vx;
         return {f*dv-drag*std::tanh(vx*3),-f*.82f*vy,-f*dv*radius()};

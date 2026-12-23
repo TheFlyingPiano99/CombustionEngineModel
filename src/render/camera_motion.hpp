@@ -5,6 +5,34 @@
 #include <raymath.h>
 
 namespace workshop {
+    // Heading-relative boom shared by the launch and the truck. Keep wheel
+    // zoom independent of the orbit so recentering never changes distance.
+    struct ChaseCamera {
+        static constexpr float followPitch=.29f;
+        float zoom, yaw=0, pitch=followPitch, hold=0;
+        void resetOrbit() { yaw=hold=0; pitch=followPitch; }
+        void advance(float dt,bool dragging,Vector2 delta,float wheel) {
+            zoom=std::clamp(zoom*std::exp(-.1f*wheel),3.7f,40.f);
+            if(dragging) {
+                yaw=std::remainder(yaw-delta.x*.008f,2*std::numbers::pi_v<float>);
+                pitch=std::clamp(pitch+delta.y*.006f,.08f,1.35f);
+                hold=1.5f;
+            } else {
+                const float elapsed=std::max(0.f,dt-hold);
+                hold=std::max(0.f,hold-dt);
+                const float decay=std::exp(-elapsed*3.f);
+                yaw*=decay;
+                pitch=followPitch+(pitch-followPitch)*decay;
+            }
+        }
+        Vector3 arm(float heading=0) const {
+            return {-std::cos(yaw+heading)*std::cos(pitch),-std::sin(yaw+heading)*std::cos(pitch),
+                    std::sin(pitch)};
+        }
+        // Frame the vehicle below centre with the horizon still in view.
+        float focusLift() const { return std::min(.12f,.55f*std::sin(pitch)); }
+    };
+
     // Interpolate around the point of interest, rather than flying through it
     // when the two stations face opposite directions.
     struct CameraPose {

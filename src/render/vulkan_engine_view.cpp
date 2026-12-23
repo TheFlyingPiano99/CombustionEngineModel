@@ -368,10 +368,9 @@ struct VulkanEngineView::Impl {
     bool canUndo = false, canRedo = false;
     bool showHistory() const { return !freeCamera && !profiling && scene.getXRay() && (canUndo || canRedo); }
     Rectangle historyButton(bool redo) const { return {chromeWidth - (redo ? 108 : 204), 60, 90, 30}; }
-    float boatOrbit = 0, boatHeight = .36f, boatZoom = 9.4f;
-    float truckOrbit=0,truckHeight=.38f,truckZoom=8.6f;
+    workshop::ChaseCamera boatCamera{9.4f},truckCamera{8.6f};
     Vector3 cameraUp{0,0,1};
-    Rectangle dockButton() const { return {chromeWidth-368,18,350,65}; }
+    Rectangle dockButton() const { return {chromeWidth-246,25,232,52}; }
     Rectangle stopCapture() const { return {chromeWidth / 2 + 196, chromeHeight - 82, 100, 34}; }
     Vector2 lastWindowMouse{}, windowMouse{};
     Vector3 rayEye{}, rayForward{}, rayRight{}, rayUp{};
@@ -807,7 +806,7 @@ struct VulkanEngineView::Impl {
 
     void transferTruck(bool enter,GUI& gui) {
         if(enter) {
-            truckOrbit=.32f;
+            truckCamera.resetOrbit();
             scene.takeControl(EngineScene::FlightTarget::truck);
         } else scene.truck.park();
         using Focus=workshop::CameraMotion::Focus;
@@ -820,8 +819,8 @@ struct VulkanEngineView::Impl {
         if(!hit) return false;
 
         using Target=EngineScene::FlightTarget;
-        if(hit->target==Target::truck && !scene.truck.driving) truckOrbit=.32f;
-        if(hit->target==Target::boat && !scene.boat.aboard) boatOrbit=0;
+        if(hit->target==Target::truck) truckCamera.resetOrbit();
+        if(hit->target==Target::boat) boatCamera.resetOrbit();
         scene.takeControl(hit->target);
         freeCamera=false;
         anchor=Anchor::engine;
@@ -832,6 +831,12 @@ struct VulkanEngineView::Impl {
         cameraMotion.advance({rayEye,Vector3Add(rayEye,Vector3Scale(rayForward,hit->distance))},0);
         beginTransfer(gui,workshop::CameraMotion::Focus::blend);
         return true;
+    }
+
+    void updateChase(workshop::ChaseCamera& chase,float seconds,bool orbit) {
+        const auto delta=uiInput.clicked[GLFW_MOUSE_BUTTON_RIGHT] ? Vector2{} :
+                         Vector2Subtract(windowMouse,lastWindowMouse);
+        chase.advance(seconds,orbit,delta,uiInput.wheel);
     }
 
     void driveTruck(GUI& gui,float seconds,bool orbit,bool click,Vector2 mouse) {
@@ -852,17 +857,14 @@ struct VulkanEngineView::Impl {
             cameraMotion={};
             return;
         }
-        if(orbit && !uiInput.clicked[GLFW_MOUSE_BUTTON_RIGHT]) {
-            truckOrbit-=(windowMouse.x-lastWindowMouse.x)*.008f;
-            truckHeight=std::clamp(truckHeight+(windowMouse.y-lastWindowMouse.y)*.006f,.08f,1.35f);
-        }
-        truckZoom=std::clamp(truckZoom*std::exp(-.1f*uiInput.wheel),3.7f,17.f);
+        updateChase(truckCamera,seconds,orbit);
         Car::Controls controls;
         controls.start=key[KEY_P]; controls.stop=hit[KEY_K];
         controls.throttle=key[KEY_W]; controls.brake=key[KEY_S];
         controls.steer=float(key[KEY_A]-key[KEY_D]);
         controls.shift=int(hit[KEY_E])-int(hit[KEY_Q]);
         controls.clutch=key[KEY_LEFT_SHIFT] || key[KEY_RIGHT_SHIFT];
+        controls.toggleAssist=hit[KEY_V];
         controls.range=hit[KEY_R]; controls.lamp=hit[KEY_L];
         controls.park=hit[KEY_SPACE]; controls.refuel=hit[KEY_F];
         scene.advanceTruck(seconds,controls);
@@ -872,40 +874,41 @@ struct VulkanEngineView::Impl {
         using namespace workshop_ui;
         const auto& t=scene.truck;
         const Color ink{19,37,39,237},cream{255,240,201,255},gold{255,183,85,255};
-        rectangle({18,18,675,112},ink);
-        char line[180];
+        // Measure the actual font instead of relying on spaces to align
+        // variable-length speeds, gear ranges and simultaneous warnings.
+        const auto row=[](const char* value,float y,float width,float size,Color color) {
+            const float scale=std::min(1.f,(width-30)/std::max(1.f,float(textWidth(value,size))));
+            text(value,{32,y},size*scale,color);
+        };
         const char* gear[]={"REV","N","1","2","3","4"};
-        std::snprintf(line,sizeof(line),"DANUBE T4   /   1937      %4.1f KM/H      %4.0f RPM      %s  %s  %s",
-            t.speed*3.6f,t.rpm,gear[t.gearbox.currentGear+1],t.drive.locked?"LOW LOCK":"HIGH",
-            t.parking?"PARK":t.braking?"BRAKE":t.lights?"LIGHTS":"");
-        text(line,{32,29},17,gold);
-        std::snprintf(line,sizeof(line),"TANK %.1f L   OIL %.0f KPA   WATER %.0f C    %.1f V   %+.0f A   BAT %.0f%%",
-            t.fuel/.72f,t.oil,t.coolant,t.volts,t.amps,100*t.battery);
-        text(line,{32,56},15,cream);
-        float sink=0,mud=0;
-        for(auto& axle:t.axles) for(auto& w:axle.wheels) {
-            sink=std::max(sink,w.tire.sink);
-            mud+=w.tire.mudDepth_m;
-        }
-        std::snprintf(line,sizeof(line),"SINK %.0f CM    TREAD MUD %.1f MM    CLUTCH %.0f%%    %s",
-            sink*100,mud*250,t.gearbox.clutchEngagement*100,
-            t.drowned?"FLOODED: HOME TO RECOVER":t.intakeDepth>0?"INTAKE UNDER WATER":
+        char line[160];
+        const char* hint=t.drowned?"FLOODED - HOME TO RECOVER":t.intakeDepth>0?"INTAKE UNDER WATER":
             t.blocked?"OBSTRUCTION":t.rpm<400?"HOLD P TO START":t.parking?"SPACE: RELEASE BRAKE":
-            t.gearbox.currentGear==0?"E: FIRST   Q: REVERSE":
+            t.gearbox.currentGear==0?(t.clutchAssist?"E: FIRST   Q: REVERSE":"HOLD SHIFT + E: FIRST  /  Q: REVERSE"):
             t.gearbox.currentGear>0 && t.gearbox.currentGear<4 && t.rpm>=2600 && t.engine->isClutchEngaged()
-                ?"E: SHIFT UP":"");
-        text(line,{32,88},15,cream);
-        if(t.nearBay()) button(dockButton(),"PARK & RETURN   [ENTER]",true,18);
-        rectangle({18,chromeHeight-84,1046,66},ink);
-        text("P START   K STOP   W GAS   S BRAKE   A/D STEER   SPACE PARK   Q/E SHIFT   SHIFT CLUTCH   R HIGH/LOW (STOPPED)",
-             {32,chromeHeight-72},14,cream);
-        text("L HEAD/TAIL LIGHTS   F REFUEL AT BAY (OFF)   HOME RECOVER STOPPED   M MAP   C FLY   RMB ORBIT   WHEEL ZOOM",
-             {32,chromeHeight-44},14,gold);
+                ? (t.clutchAssist?"E: SHIFT UP":"SHIFT + E: SHIFT UP") : "";
+        constexpr float width=540;
+        rectangle({18,18,width,*hint ? 90.f : 64.f},ink);
+        std::snprintf(line,sizeof(line),"%.1f KM/H    %.0f RPM    %s    %s%s%s",t.speed*3.6f,t.rpm,
+            gear[t.gearbox.currentGear+1],t.drive.locked?"LOW LOCK":"HIGH",
+            t.parking?"    PARK":t.braking?"    BRAKE":"",t.lights?"    LIGHTS":"");
+        row(line,28,width,18,gold);
+        std::snprintf(line,sizeof(line),"FUEL %.1f L    %.1f V    %.0f C    CLUTCH %s %.0f%%",
+            t.fuel/.72f,t.volts,t.coolant,t.clutchAssist?"AUTO":"MANUAL",100*t.gearbox.clutchEngagement);
+        row(line,56,width,14,cream);
+        if(*hint) row(hint,81,width,14,gold);
+        if(t.nearBay()) button(dockButton(),"PARK  [ENTER]",true,17);
+        constexpr float controls=860;
+        rectangle({18,chromeHeight-78,controls,60},ink);
+        row("W/S  GAS/BRAKE    A/D  STEER    SHIFT  CLUTCH    Q/E  GEAR    R  RANGE    SPACE  PARK",
+            chromeHeight-68,controls,14,cream);
+        row("P/K  START/STOP    V  CLUTCH ASSIST    L  LIGHTS    F  REFUEL    HOME  RECOVER    M  MAP    C  FLY",
+            chromeHeight-43,controls,14,gold);
     }
 
     void transferToBoat(bool board, GUI& gui) {
         if (board) {
-            boatOrbit = 0; // aft of the transom, looking along the bow
+            boatCamera.resetOrbit();
             scene.takeControl(EngineScene::FlightTarget::boat);
         } else {
             scene.boat.dock();
@@ -1113,11 +1116,7 @@ struct VulkanEngineView::Impl {
                 transferToBoat(false,gui);
                 chromeCapture = true;
             } else {
-                if (rightHeld && !uiInput.clicked[GLFW_MOUSE_BUTTON_RIGHT]) {
-                    boatOrbit -= (windowMouse.x-lastWindowMouse.x)*.008f;
-                    boatHeight = std::clamp(boatHeight+(windowMouse.y-lastWindowMouse.y)*.006f,.13f,1.3f);
-                }
-                boatZoom = std::clamp(boatZoom*std::exp(-.1f*uiInput.wheel),3.7f,15.f);
+                updateChase(boatCamera,seconds,rightHeld);
                 const auto& key = uiInput.keys;
                 const auto& hit = uiInput.pressed;
                 scene.advanceLaunch(seconds, {float(key[KEY_W]-key[KEY_S]),float(key[KEY_A]-key[KEY_D]),
@@ -1458,7 +1457,6 @@ struct VulkanEngineView::Impl {
 
     void drawBoatHud(const auto& button, const auto& centered) {
         using namespace workshop_ui;
-        using Boat = workshop::FishingBoat;
         using Fish = workshop::FishingGame::State;
         const auto& game = scene.fishing;
         const auto& b = scene.boat;
@@ -1476,28 +1474,7 @@ struct VulkanEngineView::Impl {
             rectangle({18,60,590,36},ink);
             text("Waiting for shoreline data - position held",{32,69},17,gold);
         }
-        const auto box=dockButton();
-        if (!scene.offshoreFrame() && b.nearDock()) {
-            button(box,"DOCK & RETURN   [ENTER]",true,20);
-        } else {
-            // Bow-up compass: port is left regardless of the chase camera.
-            const auto home=scene.berthBearing();
-            const float turn=std::remainder(1.57079633f-float(home.radians)-b.heading,6.283185f);
-            rectangle(box,ink);
-            const Vector2 centre{box.x+36,box.y+32};
-            circleLines(int(centre.x),int(centre.y),23,gold);
-            const auto compass=[&](float x,float y) {
-                return Vector2{centre.x+x*std::cos(turn)-y*std::sin(turn),
-                               centre.y-x*std::sin(turn)-y*std::cos(turn)};
-            };
-            line(compass(0,-14),compass(0,17),3,gold);
-            for (float side : {-1.f,1.f}) line(compass(0,17),compass(8*side,5),3,gold);
-            std::snprintf(label,sizeof(label),"HANGAR  %.0f M   %s %.0f DEG",home.distance_m,
-                          turn>0 ? "LEFT" : "RIGHT",std::abs(turn)*57.296f);
-            text(label,{box.x+74,box.y+10},16,paper);
-            std::snprintf(label,sizeof(label),"WITHIN %.0f M: ENTER TO DOCK",Boat::dockRadius);
-            text(label,{box.x+74,box.y+37},15,gold);
-        }
+        if(!scene.offshoreFrame() && b.nearDock()) button(dockButton(),"DOCK  [ENTER]",true,17);
         rectangle({cx-485,bottom,970,78},ink);
         centered("P  START   K  STOP   W/S  THROTTLE   A/D  STEER   E/Q  SHAFT   R  ROW   SHIFT+R  BACK ROW",
                  cx,bottom+12,16,paper);
@@ -1523,10 +1500,10 @@ struct VulkanEngineView::Impl {
                         game.state==Fish::bite ? "BITE!  PRESS SPACE NOW" : "IT GOT AWAY!",cx,y+32,21,gold);
     }
 
-    void drawNavigation(world::Geodetic geo) {
+    void drawNavigation() {
         using namespace workshop_ui;
-        const auto destination=world::nearestWorkshop(geo);
-        const float heading=std::atan2(freeForward.x,freeForward.y);
+        const auto destination=world::nearestWorkshop(chartPosition());
+        const float heading=std::atan2(rayForward.x,rayForward.y);
         const Vector2 compass{chromeWidth-187,159}, home{chromeWidth-71,159};
         const auto radial=[](Vector2 p,float angle,float radius) {
             return Vector2{p.x+radius*std::sin(angle),p.y-radius*std::cos(angle)};
@@ -1534,7 +1511,7 @@ struct VulkanEngineView::Impl {
         const auto label=[](const char* s,Vector2 p,Color ink) {
             text(s,{p.x-textWidth(s,14)/2,p.y-7},14,ink);
         };
-        rectangle({chromeWidth-246,101,232,144},{18,29,33,210});
+        rectangle({chromeWidth-246,101,232,159},{18,29,33,210});
         for (auto p:{compass,home}) {
             circle(p,49,{25,37,42,235});
             ring(p,47,49,0,360,64,copper);
@@ -1559,9 +1536,12 @@ struct VulkanEngineView::Impl {
         }
         circle(home,4,ivory);
         const auto city=world::workshopLocation(destination.index).name;
-        std::snprintf(readout,sizeof(readout),"HANGAR / %.*s   %.2f KM",int(city.find(" /")),city.data(),
-                      destination.distance_m/1000.);
-        label(readout,{chromeWidth-130,225},ivory);
+        std::snprintf(readout,sizeof(readout),"HANGAR / %.*s",int(city.find(" /")),city.data());
+        label(readout,{chromeWidth-130,223},ivory);
+        if(destination.distance_m<1000.)
+            std::snprintf(readout,sizeof(readout),"%.0f M",destination.distance_m);
+        else std::snprintf(readout,sizeof(readout),"%.2f KM",destination.distance_m/1000.);
+        label(readout,{chromeWidth-130,243},copper);
     }
 
     void createUi(const EngineDashboardData& data, GUI& gui) {
@@ -1699,7 +1679,6 @@ struct VulkanEngineView::Impl {
                 char streamTip[160];
                 if (freeCamera) {
                     const auto geo = scene.locationAt(freeEye);
-                    drawNavigation(geo);
                     std::snprintf(streamTip, sizeof(streamTip),
                         "FREE CAMERA   M: MAP   %.5f  %.5f    %.0f M/S    TERRAIN %zu/%zu   MAP %zu   %s   C: RETURN",
                         geo.latitude_deg, geo.longitude_deg, freeSpeed_m_s,
@@ -1722,6 +1701,8 @@ struct VulkanEngineView::Impl {
                 text(radioMessage.c_str(), {28, chromeHeight - 68}, 14, ivory);
             }
         }
+        if(!mainMenu && cameraReady && (freeCamera ? overlaysVisible : scene.truck.driving || scene.boat.aboard))
+            drawNavigation();
         if (profiling && !mainMenu && !freeCamera) {
             const auto& run = data.capture;
             const auto& point = run.setting;
@@ -2856,18 +2837,16 @@ struct VulkanEngineView::Impl {
         Vector3 up{0,0,1};
         if(scene.truck.driving) {
             const float units=test_stand::unitsPerMeter;
-            const float angle=scene.truck.heading+truckOrbit;
             target=Vector3Add(scene.truckPosition(),{0,0,1.22f*units});
             if(scene.truck.water) target.z=std::max(target.z,scene.terrainHeightAt(target));
-            distance=truckZoom*units;
-            auto arm=Vector3{-std::cos(angle)*std::cos(truckHeight),-std::sin(angle)*std::cos(truckHeight),
-                             std::sin(truckHeight)};
-            eye=Vector3Add(target,Vector3Scale(arm,distance));
+            distance=truckCamera.zoom*units;
+            eye=Vector3Add(target,Vector3Scale(truckCamera.arm(scene.truck.heading),distance));
             const auto& hall=scene.getLighting();
             const float wall=hall.hallMin.x-.45f*units;
             if(target.x<wall && eye.x>wall && std::abs(eye.y)<hall.hallMax.y)
                 eye=Vector3Lerp(target,eye,(wall-target.x)/(eye.x-target.x));
             eye.z=std::max(eye.z,scene.terrainHeightAt(eye)+.55f*units);
+            target.z+=truckCamera.focusLift()*Vector3Distance(eye,target);
         } else if (scene.boat.aboard) {
             const auto& b=scene.boat;
             // Keep the focus aboard, with a damped fraction of deck roll
@@ -2878,11 +2857,11 @@ struct VulkanEngineView::Impl {
             const float aft=std::min(.9f,.38f*scene.boat.shaft);
             const auto focus=Vector3Transform({-aft,0,.53f},mount);
             target=Vector3Add(scene.boatPosition(),Vector3Scale(focus,test_stand::unitsPerMeter));
-            distance=boatZoom*test_stand::unitsPerMeter;
-            const auto arm=Vector3Transform({-std::cos(boatOrbit)*std::cos(boatHeight),
-                -std::sin(boatOrbit)*std::cos(boatHeight),std::sin(boatHeight)},mount);
+            distance=boatCamera.zoom*test_stand::unitsPerMeter;
+            const auto arm=Vector3Transform(boatCamera.arm(),mount);
             eye=Vector3Add(target,Vector3Scale(arm,distance));
             eye.z=std::max(eye.z,scene.boatPosition().z+.32f*test_stand::unitsPerMeter);
+            target.z+=boatCamera.focusLift()*distance;
         }
         cameraUp=Vector3Normalize(Vector3Lerp(cameraUp,up,1-std::exp(-uiInput.seconds*12.f)));
         const auto pose = cameraMotion.advance({eye, target}, uiInput.seconds);
@@ -2975,7 +2954,7 @@ struct VulkanEngineView::Impl {
         scene.setObserver(freeCamera ? freeEye : scene.truck.driving ? scene.truckPosition() :
                           scene.boat.aboard ? scene.boatPosition() :
                           cameraReady ? rayEye : Vector3{});
-        const auto& vertices = scene.build(state, airflow);
+        const auto& vertices = scene.build(state, airflow,uiInput.seconds);
         const auto propellerStart = uint32_t(scene.getPropellerVertexStart());
         const auto meshCount = uint32_t(scene.getMeshVertexCount());
         const auto dustStart = uint32_t(scene.getDustVertexStart());
@@ -3176,7 +3155,9 @@ struct VulkanEngineView::Impl {
                 std::tie(terrainBuffer, terrainMemory) = hostBuffer(size, vk::BufferUsageFlagBits::eVertexBuffer);
                 terrainCapacity = size;
             }
-            std::memcpy(device->mapMemory(*terrainMemory, 0, size), terrain.data(), size);
+            const auto [first,count]=scene.terrainUpload(uploadedTerrain);
+            std::memcpy(device->mapMemory(*terrainMemory,first*stride,count*stride),
+                        terrain.data()+first,count*stride);
             device->unmapMemory(*terrainMemory);
             uploadedTerrain = scene.terrainRevision();
         }
@@ -3634,7 +3615,7 @@ void VulkanEngineView::setWeather(world::WeatherSample reading) { impl->scene.se
 void VulkanEngineView::setDepthWindow(const world::DepthWindow& depths) { impl->scene.setDepthWindow(depths); }
 void VulkanEngineView::setMapWindow(const world::MapWindow& maps,const world::MapWindow& detail,
                                     const world::HorizonWindow& horizon) {
-    impl->scene.setMapWindow(maps,detail);
+    impl->scene.setMapWindow(maps,detail,horizon);
     impl->airports.select(detail);
     impl->horizonMaps=horizon;
 }
@@ -3661,12 +3642,28 @@ world::Geodetic VulkanEngineView::terrainCenter() const {
     if (impl->scene.boat.aboard) return impl->scene.locationAt(impl->scene.boatPosition());
     return workshopLocation();
 }
+std::optional<world::Geodetic> VulkanEngineView::terrainLookahead() const {
+    if(impl->freeCamera || impl->planetMode) return {};
+    const auto& scene=impl->scene;
+    const auto predict=[&](Vector3 p,const auto& vehicle) -> std::optional<world::Geodetic> {
+        const float speed=std::hypot(vehicle.speed,vehicle.sway);
+        if(speed<.5f) return {};
+        const float c=std::cos(vehicle.heading),s=std::sin(vehicle.heading);
+        const float lead=std::min(12.f,350.f/speed)*test_stand::unitsPerMeter;
+        p.x+=lead*(c*vehicle.speed-s*vehicle.sway);
+        p.y+=lead*(s*vehicle.speed+c*vehicle.sway);
+        return scene.locationAt(p);
+    };
+    if(scene.truck.driving) return predict(scene.truckPosition(),scene.truck);
+    if(scene.boat.aboard) return predict(scene.boatPosition(),scene.boat);
+    return {};
+}
 void VulkanEngineView::setTerrainLod(int lod) { impl->scene.setTerrainLod(lod); }
 double VulkanEngineView::terrainCameraDistance_m() const {
     if (impl->freeCamera) return std::clamp(double(impl->freeEye.z / test_stand::unitsPerMeter), 1.0,
                                           world::StreamPolicy{}.localRadius_m);
-    if(impl->scene.truck.driving) return impl->truckZoom;
-    if(impl->scene.boat.aboard && !impl->planetMode) return impl->boatZoom;
+    if(impl->scene.truck.driving) return impl->truckCamera.zoom;
+    if(impl->scene.boat.aboard && !impl->planetMode) return impl->boatCamera.zoom;
     return impl->planetMode ? 10'000'000.0
                             : std::max(1.0, double(impl->zoom / test_stand::unitsPerMeter));
 }

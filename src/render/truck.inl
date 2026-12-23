@@ -137,12 +137,13 @@ Matrix EngineScene::ShadowBeam::shadowMatrix() const {
     return MatrixMultiply(view,projection);
 }
 
+#include "render/truck_coachwork.inl"
+
 void EngineScene::buildTruck(Mesh& mesh) {
     const auto& t=truck;
     const auto& b=t.body;
-    constexpr Vector4 paint{.115f,.285f,.23f,-.41f}, trim{.77f,.58f,.29f,-.65f};
-    constexpr Vector4 rubber{.045f,.043f,.041f,0},wood{.45f,.235f,.10f,0},iron{.12f,.135f,.14f,-.6f};
-    constexpr Vector4 glass{.115f,.235f,.27f,-.96f},earth{.225f,.119f,.058f,0};
+    constexpr auto paint=Coachwork::green,trim=Coachwork::brass,iron=Coachwork::iron;
+    constexpr Vector4 earth{.225f,.119f,.058f,0};
     const auto yaw=MatrixRotateZ(t.heading);
     const auto tilt=MatrixMultiply(MatrixRotateX(b.roll),MatrixRotateY(-b.pitch));
     const auto attitude=truckAttitude(t);
@@ -157,41 +158,13 @@ void EngineScene::buildTruck(Mesh& mesh) {
         tube(mesh,a,d,r,r,color,true,sides);
     };
     const size_t start=mesh.size();
-    // Ladder frame, bonnet with an exposed louvred engine bay and brass grille.
-    box(mesh,{-.24f,0,.81f},{2.67f,.42f,.115f},iron);
-    box(mesh,{1.71f,0,1.43f},{.79f,.59f,.085f},paint);
-    box(mesh,{2.41f,0,1.09f},{.10f,.58f,.38f},paint);
-    box(mesh,{2.518f,0,1.09f},{.025f,.51f,.33f},rubber);
-    for(int i=-8;i<=8;++i) box(mesh,{2.55f,.056f*i,1.09f},{.014f,.009f,.32f},trim);
-    box(mesh,{2.66f,0,.615f},{.095f,1.04f,.092f},iron);
-    box(mesh,{2.575f,0,1.35f},{.025f,.095f,.047f},trim);
-    // Split windscreen, rounded roof lip, framed side windows and running boards.
-    box(mesh,{.33f,0,1.27f},{.68f,.89f,.40f},paint);
-    box(mesh,{.33f,0,1.968f},{.65f,.855f,.31f},glass);
-    box(mesh,{.33f,0,2.32f},{.736f,.94f,.066f},paint);
-    box(mesh,{.33f,0,2.396f},{.66f,.84f,.021f},iron);
-    box(mesh,{1,0,1.97f},{.027f,.022f,.315f},trim);
-    box(mesh,{-.33f,0,1.96f},{.04f,.88f,.316f},paint);
-    box(mesh,{-.373f,0,2.02f},{.01f,.48f,.16f},glass);
-    box(mesh,{-1.75f,0,1.01f},{1.35f,1.075f,.105f},wood);
-    for(int j=0;j<4;++j) for(float end:{-3.05f,-.45f})
-        box(mesh,{end,0,1.21f+.15f*j},{.043f,1.07f,.068f},wood);
-    for(float side:{-1.f,1.f}) {
-        box(mesh,{.27f,side*.93f,.69f},{.79f,.18f,.047f},iron);
-        box(mesh,{.27f,side*.898f,1.30f},{.55f,.018f,.35f},paint);
-        box(mesh,{-.075f,side*.932f,1.53f},{.089f,.022f,.023f},trim);
-        for(float x:{-.26f,.72f,.955f}) box(mesh,{x,side*.865f,1.97f},{.039f,.033f,.315f},paint);
-        bar({.75f,side*.88f,1.9f},{.98f,side*1.17f,2.08f},.018f,iron);
-        box(mesh,{.98f,side*1.17f,2.08f},{.025f,.077f,.129f},steel);
-        for(int j=0;j<4;++j) box(mesh,{-1.75f,side*1.034f,1.21f+.15f*j},{1.31f,.04f,.068f},wood);
-        for(float x:{-.49f,-1.34f,-2.16f,-3.02f})
-            box(mesh,{x,side*1.088f,1.37f},{.047f,.035f,.405f},paint);
-        for(int i=-2;i<=2;++i) {
-            float a=.44f*i;
-            box(mesh,{1.68f+.63f*std::sin(a),side*.855f,.465f+.63f*std::cos(a)},
-                {.151f,.207f,.04f},paint,MatrixRotateY(a));
-        }
-        box(mesh,{-3.104f,side*.847f,.956f},{.04f,.22f,.078f},iron);
+    static const Coachwork coach;
+    mesh.insert(mesh.end(),coach.body.begin(),coach.body.end());
+    Coachwork::controls(mesh,t);
+    truckGlass=coach.panes;
+    for(auto& pane:truckGlass) {
+        pane.position=Vector3Scale(Vector3Add(Vector3Transform(pane.position,attitude),{t.x,t.y,b.z}),unitsPerMeter);
+        pane.normal=Vector3Transform(pane.normal,attitude);
     }
     // A lens and its shadow camera use exactly the same sprung chassis pose.
     for(const auto& bulb:t.bulbs) {
@@ -246,8 +219,6 @@ void EngineScene::buildTruck(Mesh& mesh) {
         bar(from,elbow,.035f,steel);
         bar(elbow,rim,tailpipeRadius,steel);
         bar({-.47f,elbow.y,elbow.z},{-1.23f,elbow.y,elbow.z},.093f,iron);
-        for(int j=0;j<10;++j)
-            box(mesh,{1.2f+.081f*j,side*.57f,1.21f},{.017f,.022f,.155f},paint,MatrixRotateY(-.21f));
     }
     place(start,attitude,{t.x,t.y,b.z});
 
@@ -256,12 +227,14 @@ void EngineScene::buildTruck(Mesh& mesh) {
         const float dx=Car::longitudinal(a);
         const float z=axle.heightAt(0);
         auto first=mesh.size();
-        bar({dx,Car::lateral(0),axle.wheels[0].z},{dx,Car::lateral(1),axle.wheels[1].z},.064f,iron);
+        const float span=axle.halfSpan();
+        bar({dx,span,axle.heightAt(span)},{dx,-span,axle.heightAt(-span)},.064f,iron);
         bar({dx,.14f,axle.heightAt(.14f)},{dx,-.14f,axle.heightAt(-.14f)},.161f,iron);
         bar({0,0,b.z+.71f},{dx,0,z},.046f,steel);
         for(int i=0;i<2;++i) {
             float dy=Car::lateral(i)*.76f;
-            Vector3 hub{dx,dy,axle.heightAt(dy)};
+            const float seat=axle.lateral(i)*.76f;
+            Vector3 hub{dx,seat,axle.heightAt(seat)};
             for(float end:{-1.f,1.f}) {
                 auto eye=Vector3Transform({dx+end*.59f,dy,.746f},tilt);
                 eye.z+=b.z;
@@ -274,7 +247,8 @@ void EngineScene::buildTruck(Mesh& mesh) {
             const auto& w=axle.wheels[i];
             const auto& tire=w.tire;
             float side=i?-1.f:1.f;
-            const auto offset=Vector3Transform({dx,Car::lateral(i),w.z},yaw);
+            const float y=axle.lateral(i);
+            const auto offset=Vector3Transform({dx,y,axle.heightAt(y)},yaw);
             const auto centre=Vector3Add({t.x,t.y,0},offset);
             const auto [forward,axis,up]=axle.wheelFrame(i);
             const Matrix wheel{forward.x,axis.x,up.x,0,

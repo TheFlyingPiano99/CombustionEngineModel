@@ -620,7 +620,8 @@ int main(int argc, char** argv) {
         // Stream the actual waterfront during the main menu as well as play.
         const auto streamTerrain = [&] {
             const double terrainDistance_m = engineView->terrainCameraDistance_m();
-            auto visibleTerrain = tilePlanner.streamTiles(engineView->terrainCenter(), terrainDistance_m);
+            auto visibleTerrain = tilePlanner.streamTiles(engineView->terrainCenter(), terrainDistance_m,
+                                                         engineView->terrainLookahead());
             // Keep the dock reference request alive even if the player flies away immediately.
             if (!engineView->planetOverview() && !engineView->terrainCalibrated()) {
                 const auto dock = world::tileFor(engineView->terrainOrigin(), tilePlanner.settings().localZoom);

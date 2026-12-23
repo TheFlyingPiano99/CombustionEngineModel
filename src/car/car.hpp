@@ -30,6 +30,7 @@ public:
         float throttle=0, steer=0, brake=0;
         int shift=0;
         bool start=false, stop=false, clutch=false, range=false, lamp=false, park=false, refuel=false;
+        bool toggleAssist=false;
     };
     static constexpr float homeX=-34, homeY=0, wheelbase=3.36f;
     static constexpr float engineX=1.56f, engineZ=.96f;
@@ -38,6 +39,7 @@ public:
     static constexpr float lateral(int i) { return (i?-.5f:.5f)*Axle::trackWidth_m; }
     CarBody body;
     ManualGear gearbox;
+    bool clutchAssist=false;
     DriveConnection drive;
     std::array<Axle,2> axles;
     Mud soil;

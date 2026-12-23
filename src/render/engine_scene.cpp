@@ -2180,7 +2180,7 @@ namespace {
 }
 
 const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<float>& state,
-                                                       CFD_simulation* airflow) {
+                                                       CFD_simulation* airflow,float frameSeconds) {
     const float propellerDiameter_m = state.propellerDiameter_m > 0 ? state.propellerDiameter_m : 2.1f;
     if (!sampled || state.time_s < previous.time_s || !engineer
         || propellerDiameter_m != engineerPropellerDiameter_m || state.model != engineerModel) {
@@ -2345,6 +2345,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     movingParts.assign(1, MovingPart{});
     boatStart = boatEnd = 0;
     truckStart = truckEnd = 0;
+    truckGlassStart=truckGlassEnd=0;
     lighting.beams.clear();
     lighting.lantern.reset();
     auto site=planetOverview ? getGlobalLocation() : locationAt(observer);
@@ -2407,7 +2408,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     if(!boat.aboard && boat.x==boat.dockX && boat.y==0 && getWorkshopLocationIndex()==0)
         boat.heading=60.f*DEG2RAD;
     // Sample the current streamed surface before placing the hull and wake.
-    buildTerrain();
+    buildTerrain(frameSeconds);
     boatStart = vertices.size();
     if (renderBoat) buildFishingBoat(vertices);
     boatEnd = vertices.size();
@@ -2479,6 +2480,11 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     else if(renderTruck && truck.driving && truck.water && !terrainMesh.empty())
         buildWake(vertices,*truck.water,0);
     sortedGlassStart = vertices.size();
+    if(renderTruck) {
+        truckGlassStart=vertices.size();
+        vertices.insert(vertices.end(),truckGlass.begin(),truckGlass.end());
+        truckGlassEnd=vertices.size();
+    }
     vertices.insert(vertices.end(), xrayGlassMesh.begin(), xrayGlassMesh.end());
     updateLighting(state);
     return vertices;
@@ -2898,15 +2904,15 @@ std::pair<uint32_t,uint32_t> EngineScene::shadowTerrain(float centerY,float reac
     return {uint32_t(first*terrainCells*6),uint32_t((end-first)*terrainCells*6)};
 }
 
-// Inverse of the three linear sections of each grid axis. Wake geometry and
-// ground queries must use the same cell and diagonal as the rendered mesh.
+// Inverse of the three grid bands. Wake geometry follows the rendered
+// triangles, while local ground contacts evaluate the spline directly.
 float EngineScene::terrainIndex(float offset) const {
-    const int inner=terrainCells/6;
+    const int inner=innerCells;
     const float edge=inner*terrainSpacing;
     const float d=std::abs(offset);
-    const float horizon=edge+inner*outerSpacing;
+    const float horizon=edge+middleCells*outerSpacing;
     const float index=d<=edge ? d/terrainSpacing :
-                      d<=horizon ? inner+(d-edge)/outerSpacing : 2*inner+(d-horizon)/horizonSpacing;
+                      d<=horizon ? inner+(d-edge)/outerSpacing : inner+middleCells+(d-horizon)/horizonSpacing;
     return terrainCells/2+std::copysign(index,offset);
 }
 
@@ -2959,7 +2965,44 @@ void fillTerrainGaps(std::vector<float>& grid,int side,float fallback) {
 }
 } // namespace
 
-void EngineScene::buildTerrain() {
+std::pair<size_t,size_t> EngineScene::terrainUpload(std::uint64_t uploaded) const {
+    if(uploaded<terrainFullRevision || !terrainSpline.active()) return {0,terrainMesh.size()};
+    const size_t stride=6*terrainCells;
+    return {(terrainCells/2-innerCells)*stride,2*innerCells*stride};
+}
+
+void EngineScene::refreshLocalSurface() {
+    // Keep the triangle order and atlas/depth attributes intact. Each
+    // shared corner receives one height, slope normal and terrain tint.
+    const int mid=terrainCells/2, row=terrainCells+1, n=2*innerCells+1;
+    std::vector<float> z(n*n);
+    for(int j=0;j<n;++j) for(int i=0;i<n;++i) {
+        const int x=i-innerCells,y=j-innerCells;
+        const int k=(mid+y)*row+mid+x;
+        z[j*n+i]=waterSurface.wet(k) ? terrainGrid[k] : terrainSpline.sample(float(x),float(y),terrainGrid[k]);
+    }
+    for(int j=1;j<n-1;++j) for(int i=1;i<n-1;++i) {
+        const int k=j*n+i;
+        const float dx=(z[k+1]-z[k-1])/(2*terrainSpacing);
+        const float dy=(z[k+n]-z[k-n])/(2*terrainSpacing);
+        const auto normal=Vector3Normalize({-dx,-dy,1});
+        const float tone=std::min(.75f,.45f*std::sqrt(dx*dx+dy*dy));
+        auto* v=&terrainMesh[6*((mid+j-innerCells)*terrainCells+mid+i-innerCells)];
+        // Quads are ABC, ACD. Visit all six copies of this vertex.
+        for(int offset:{0,3,-6+1,-6*terrainCells+5,-6*(terrainCells+1)+2,-6*(terrainCells+1)+4}) {
+            v[offset].position.z=z[k];
+            v[offset].normal=normal;
+            v[offset].material.z=tone;
+        }
+    }
+}
+
+void EngineScene::buildTerrain(float frameSeconds) {
+    using Patch=terrain::Spline;
+    const bool localPatch=terrainCenter && terrainCenter->zoom==world::StreamPolicy{}.localZoom && terrainLod==0;
+    constexpr float snap=Patch::snap_m*unitsPerMeter;
+    const Vector2 centre{std::round(observer.x/snap)*snap,std::round(observer.y/snap)*snap};
+    if(localPatch && (centre.x!=gridCenter.x || centre.y!=gridCenter.y)) terrainMeshDirty=true;
     if(buildingsDirty && !terrainMeshDirty && !terrainGrid.empty() && terrainLod<2) {
         houses.clear();
         towers.clear();
@@ -2967,8 +3010,70 @@ void EngineScene::buildTerrain() {
         selectedTerrain=~std::uint64_t{};
     }
     buildingsDirty=false;
-    if (!terrainMeshDirty) return;
-    ++terrainGeneration;
+    if((terrainSpline.moving() || waterSurface.moving()) && !terrainMesh.empty()) {
+        const auto truckPoint=truckPosition();
+        const float before=terrainHeightAt(truckPoint);
+        const bool landMoved=terrainSpline.advance(frameSeconds);
+        const bool waterMoved=waterSurface.advance(frameSeconds);
+        bool farWaterMoved=false;
+        if(waterMoved) {
+            const int row=terrainCells+1,mid=terrainCells/2;
+            for(int i=0;i<int(terrainGrid.size());++i) if(waterSurface.wet(i)) {
+                const float z=waterSurface.height(i)*unitsPerMeter;
+                if(z==terrainGrid[i]) continue;
+                terrainGrid[i]=z;
+                farWaterMoved|=std::max(std::abs(i%row-mid),std::abs(i/row-mid))>=innerCells;
+            }
+        }
+        if(landMoved || waterMoved) {
+            // A vertical change of map datum isn't a bump. Carry the
+            // supported chassis and hubs together, preserving travel.
+            if(truck.driving && truck.displaced_m3<=0 && std::abs(truckPoint.z-before)<unitsPerMeter) {
+                const float dz=(terrainHeightAt(truckPoint)-before)/unitsPerMeter;
+                truck.body.z+=dz;
+                for(auto& axle:truck.axles) for(auto& wheel:axle.wheels) wheel.z+=dz;
+            }
+            if(!terrainMeshDirty) {
+                ++terrainGeneration;
+                if(farWaterMoved) {
+                    // A lake may extend right across both LOD boundaries.
+                    // Update every copy of its corners, even at the horizon.
+                    const int row=terrainCells+1;
+                    for(int y=0;y<terrainCells;++y) for(int x=0;x<terrainCells;++x) {
+                        const int i=y*row+x;
+                        auto* v=&terrainMesh[6*(y*terrainCells+x)];
+                        for(int k:{i,i+1,i+row+1,i,i+row+1,i+row}) {
+                            if(waterSurface.wet(k)) v->position.z=terrainGrid[k];
+                            ++v;
+                        }
+                    }
+                    terrainFullRevision=terrainGeneration;
+                }
+                refreshLocalSurface();
+                // Move cached scenery by the change in its support height,
+                // retaining offsets for elevated parts without respawning it.
+                if(landMoved) for(auto* batch:{&houses,&towers,&trees}) for(auto& instance:*batch) {
+                    auto& p=instance.positionAngle;
+                    const float x=(p.x-gridCenter.x)/terrainSpacing,y=(p.y-gridCenter.y)/terrainSpacing;
+                    p.z+=terrainSpline.sample(x,y,0,true);
+                }
+                // Only re-grade bridges when the changing relief reaches
+                // a deck or ramp. A distant crossing can have many spans.
+                const bool regrade=std::ranges::any_of(bridges[bridgeDeck],[&](const Instance& deck) {
+                    const auto& p=deck.positionAngle;
+                    return terrainSpline.sample((p.x-gridCenter.x)/terrainSpacing,
+                                                (p.y-gridCenter.y)/terrainSpacing,0,true)!=0;
+                });
+                if(waterMoved || regrade || !terrainSpline.moving()) {
+                    for(auto& batch:bridges) batch.clear();
+                    truckBridgeCenter.reset();
+                    buildBridges();
+                }
+            }
+        }
+    }
+    if(!terrainMeshDirty) return;
+    terrainFullRevision=++terrainGeneration;
     trees.clear();
     houses.clear();
     towers.clear();
@@ -2979,11 +3084,15 @@ void EngineScene::buildTerrain() {
     terrainMeshDirty = false;
     terrainMesh.clear();
     terrainGrid.clear();
+    if(!localPatch) {
+        terrainSpline.clear();
+        waterSurface.clear();
+    }
     if (!terrainCenter || terrainCenter->zoom < 2) return;
     // The vector service and elevation service are independent. If the DEM
     // lags, keep the real coastline on a level surface, not a stand-in canal.
     const bool surveyed=terrainReferenceSet || coarseDockHeight.has_value();
-    if ((!surveyed || terrainTiles.empty()) && std::ranges::none_of(mapWindow,[](const auto& m){return bool(m);}))
+    if (!localPatch && (!surveyed || terrainTiles.empty()) && std::ranges::none_of(mapWindow,[](const auto& m){return bool(m);}))
         return;
 
     // One continuous ENU grid: each vertex samples the finest available source.
@@ -2992,22 +3101,25 @@ void EngineScene::buildTerrain() {
     const auto local = terrainFrame().toLocal(middle);
     const auto east = terrainFrame().toLocal(world::tileCoordinate(*terrainCenter, 1, .5));
     const float width = 2 * std::hypot(east.east_m-local.east_m, east.north_m-local.north_m);
-    // Keep the vertex budget fixed and concentrate samples around the 3x3
-    // detailed tiles. Both spacing transitions fall on the projection lattice.
-    terrainCells = terrainLod == 0 ? 192 : 96;
+    // Keep the vertex budget bounded. Both transitions fall on the
+    // projection lattice, regardless of latitude or the available DEMs.
+    terrainCells = localPatch ? 2*(Patch::half+32+24) : terrainLod == 0 ? 192 : 96;
     tileWidth_m=width;
-    gridCenter={local.east_m*unitsPerMeter,local.north_m*unitsPerMeter};
-    const int inner=terrainCells/6;
-    const float innerSpan=1.8f*width*unitsPerMeter;
+    const auto previousCenter=gridCenter;
+    gridCenter=localPatch ? centre : Vector2{local.east_m*unitsPerMeter,local.north_m*unitsPerMeter};
+    const int inner=innerCells=localPatch ? Patch::half : terrainCells/6;
+    middleCells=localPatch ? 32 : inner;
+    const float innerSpan=(localPatch ? inner*Patch::spacing_m : 1.8f*width)*unitsPerMeter;
     terrainSpacing=innerSpan/inner;
-    // Keep the original inner spacing and the first half of the old
-    // outer band. Spread only the last third of samples to the horizon.
-    outerSpacing=(world::StreamPolicy::halfSpanTiles*width*unitsPerMeter-innerSpan)/(2*inner);
-    horizonSpacing=(world::StreamPolicy::horizonHalfSpan*width*unitsPerMeter-innerSpan)/inner-outerSpacing;
+    const float outerSpan=world::StreamPolicy::halfSpanTiles*width*unitsPerMeter;
+    const float middleSpan=.5f*(innerSpan+outerSpan);
+    outerSpacing=(middleSpan-innerSpan)/middleCells;
+    const float end=world::StreamPolicy::horizonHalfSpan*width*unitsPerMeter;
+    horizonSpacing=(end-middleSpan)/(terrainCells/2-inner-middleCells);
     const auto offset=[&](int i) {
         const int index=i-terrainCells/2;
         const int nearIndex=std::clamp(index,-inner,inner);
-        const int middleIndex=std::clamp(index-nearIndex,-inner,inner);
+        const int middleIndex=std::clamp(index-nearIndex,-middleCells,middleCells);
         return nearIndex*terrainSpacing+middleIndex*outerSpacing+
                (index-nearIndex-middleIndex)*horizonSpacing;
     };
@@ -3015,6 +3127,8 @@ void EngineScene::buildTerrain() {
     terrainGrid.resize(row * row);
     std::vector<Vector2> atlas(row*row);
     std::vector<float> depths(row*row);
+    using Water=terrain::WaterSurface;
+    std::vector<Water::Sample> hydro(row*row);
     terrainMesh.reserve(6 * terrainCells * terrainCells);
     // Until the dock detail arrives, use the parent at the same coordinate
     // instead of letting unordered tile arrival move the entire landscape.
@@ -3071,6 +3185,8 @@ void EngineScene::buildTerrain() {
                 return it==terrainTiles.end() ? world::missingElevation : it->second.sample(u,v);
             };
             float height=sample(key,4*uv.x-ix,4*uv.y-iy);
+            auto& quality=hydro[y*row+x].quality;
+            quality=std::isfinite(height) ? Water::fine : Water::parent;
             if(!std::isfinite(height)) height=sample(parent,u,v);
             // Clamp mapped water, not below-sea-level land. Check the key
             // as well as its wrapping slot when the map window is changing.
@@ -3086,16 +3202,81 @@ void EngineScene::buildTerrain() {
                 } else if(world::waterCoverage(mapWindow,*map,u*dim,v*dim)>=.5f) height=0;
             }
             if(local && !std::isfinite(height)) {
+                quality=1;
                 const world::TileKey horizon{key.zoom-4,key.x/16,key.y/16};
                 height=sample(horizon,((parent.x&3)+u)*.25f,((parent.y&3)+v)*.25f);
                 // This LOD has no bathymetric classification. Don't
                 // reveal the ocean floor while the local tiles stream.
                 if(height<0) height=0;
             }
+            if(!std::isfinite(height)) quality=0;
             terrainGrid[y*row+x]=height-datum;
         }
     }
     fillTerrainGaps(terrainGrid,row,terrainBase_m);
+    if(terrainCenter->zoom==world::StreamPolicy{}.localZoom) {
+        std::vector<float> axis(row);
+        for(int i=0;i<row;++i) axis[i]=offset(i)/unitsPerMeter;
+        // Read the same unwrapped atlas as the fragment shader. Verify
+        // toroidal slot keys: stale tiles must never level unrelated land.
+        const auto waterAt=[&](Vector2 uv,bool horizon) {
+            const int ix=int(std::floor(uv.x)),iy=int(std::floor(uv.y));
+            const int px=((terrainCenter->x&~fineMask)/4+ix+side/4)%(side/4);
+            const int py=(terrainCenter->y&~fineMask)/4+iy;
+            const world::TileKey key{13,px,py},far{11,px/4,py/4};
+            const auto& tile=horizon ? horizonWindow[world::horizonSlot(far)] : mapWindow[world::MapTile::slot(key)];
+            if(!tile || tile->key!=(horizon ? far : key)) return Water::dry;
+            constexpr int dim=world::MapTile::side;
+            const int scale=horizon ? dim/4 : dim;
+            const int k=(int(std::floor(uv.y*scale))&(dim-1))*dim+(int(std::floor(uv.x*scale))&(dim-1));
+            if(!tile->cover[k] || (!horizon && tile->cover[k]!=world::MapTile::water)) return Water::dry;
+            if(!tile->ocean.empty() && tile->ocean[k]) return Water::sea;
+            return !tile->flowing.empty() && tile->flowing[k] ? Water::river : Water::lake;
+        };
+        const float cutoff=localRadius/unitsPerMeter;
+        for(int y=0;y<row;++y) for(int x=0;x<row;++x) {
+            const int i=y*row+x;
+            const float dx=axis[x],dy=axis[y];
+            auto& p=hydro[i];
+            p.z=terrainGrid[i];
+            p.kind=waterAt(atlas[i],dx*dx+dy*dy>cutoff*cutoff);
+            if(p.kind!=Water::dry && p.quality) p.quality+=Water::wetBonus;
+            p.berth=renderWorkshop && std::abs(dx+gridCenter.x/unitsPerMeter-boatDatumX())<16 &&
+                     std::abs(dy+gridCenter.y/unitsPerMeter)<16;
+        }
+        // Sub-cell probes catch thin rivers that pass between vertices.
+        // Never propagate an already expanded bank into the next quad.
+        std::vector<Water::Kind> core;
+        core.reserve(hydro.size());
+        for(const auto& p:hydro) core.push_back(p.kind);
+        for(int y=0;y<terrainCells;++y) for(int x=0;x<terrainCells;++x) {
+            const int i=y*row+x;
+            auto kind=std::max({core[i],core[i+1],core[i+row],core[i+row+1]});
+            const auto center=Vector2Lerp(atlas[i],atlas[i+row+1],.5f);
+            const float dx=.5f*(axis[x]+axis[x+1]),dy=.5f*(axis[y]+axis[y+1]);
+            const bool far=dx*dx+dy*dy>cutoff*cutoff;
+            if(kind==Water::dry) kind=waterAt(center,far);
+            if(localPatch && kind==Water::dry && std::abs(dx)<innerSpan/unitsPerMeter &&
+               std::abs(dy)<innerSpan/unitsPerMeter) {
+                // A stream can be just one cover pixel wide. Visit the
+                // pixel centres overlapping the near quad even if they
+                // straddle the date line or pass between DEM samples.
+                constexpr int dim=world::MapTile::side;
+                const float rx=.5f*(std::abs(atlas[i+1].x-atlas[i].x)+std::abs(atlas[i+row].x-atlas[i].x));
+                const float ry=.5f*(std::abs(atlas[i+1].y-atlas[i].y)+std::abs(atlas[i+row].y-atlas[i].y));
+                const int x0=int(std::floor((center.x-rx)*dim)),x1=int(std::floor((center.x+rx)*dim));
+                const int y0=int(std::floor((center.y-ry)*dim)),y1=int(std::floor((center.y+ry)*dim));
+                for(int v=y0;v<=y1 && kind==Water::dry;++v)
+                    for(int u=x0;u<=x1 && kind==Water::dry;++u)
+                        kind=waterAt({(u+.5f)/dim,(v+.5f)/dim},false);
+            }
+            if(kind!=Water::dry) for(int k:{i,i+1,i+row,i+row+1})
+                if(core[k]==Water::dry) hydro[k].kind=std::max(hydro[k].kind,kind);
+        }
+        waterSurface.solve(hydro,axis,-datum,hall.floor_m-1.2f,
+            int(std::round((gridCenter.x-previousCenter.x)/terrainSpacing)),
+            int(std::round((gridCenter.y-previousCenter.y)/terrainSpacing)),localPatch && frameSeconds>=0);
+    }
     for (int y=0;y<=terrainCells;++y) {
         for (int x=0;x<=terrainCells;++x) {
             const auto p=point(x,y);
@@ -3105,9 +3286,11 @@ void EngineScene::buildTerrain() {
             const float dx = p.x / unitsPerMeter, dy = p.y / unitsPerMeter;
             const float extent = std::min(std::max(std::abs(dx),std::abs(dy)),
                 std::max(std::abs(dx-Car::homeX)-4.2f,std::abs(dy-Car::homeY)-2.9f)+32.f);
-            const float flat = 32.f+terrainSpacing/unitsPerMeter;
+            const float flat = 32.f+(localPatch ? 4*Patch::spacing_m : terrainSpacing/unitsPerMeter);
             const float blend = renderWorkshop ? std::clamp((extent-flat)/60.f,0.f,1.f) : 1.f;
-            terrainGrid[y * row + x] = std::lerp(hall.floor_m-1.2f,z,blend)*unitsPerMeter;
+            const int i=y*row+x;
+            terrainGrid[i]=(waterSurface.wet(i) ? waterSurface.height(i) :
+                            std::lerp(hall.floor_m-1.2f,z,blend))*unitsPerMeter;
         }
     }
     for (int y = 0; y < terrainCells; ++y) {
@@ -3121,6 +3304,16 @@ void EngineScene::buildTerrain() {
             for (int j : {i,i+1,i+row+1,i,i+row+1,i+row})
                 terrainMesh[vertex++].material = {atlas[j].x,atlas[j].y,tone,-8-std::min(depths[j],100.f)};
         }
+    }
+    if(localPatch) {
+        const int mid=terrainCells/2;
+        const float knot=2*terrainSpacing;
+        terrainSpline.retarget(int(std::round(gridCenter.x/knot)),int(std::round(gridCenter.y/knot)),
+            [&](int i,int j){
+                const int k=(mid+j)*row+mid+i;
+                return waterSurface.wet(k) ? waterSurface.target(k)*unitsPerMeter : terrainGrid[k];
+            },frameSeconds>=0);
+        refreshLocalSurface();
     }
     if (terrainLod < 2) {
         sceneryRange_m=std::max(lastRanges.trees_m,lastRanges.buildings_m);
@@ -4122,6 +4315,8 @@ void EngineScene::recenterLaunch() {
     boat.y=local.north_m;
     boat.water.translate(local.east_m-east,local.north_m-north);
     observer=meters(local.east_m,local.north_m,0);
+    terrainSpline.clear(); // ENU axes changed, so old knot indices no longer correspond
+    waterSurface.clear();
     terrainMeshDirty=true;
 }
 
@@ -4665,9 +4860,26 @@ float EngineScene::terrainHeightAt(Vector3 p) const {
     if (x < 0 || y < 0 || x >= terrainCells || y >= terrainCells) return floor;
     const int row = terrainCells + 1, i = int(y) * row + int(x);
     const float tx = x - int(x), ty = y - int(y);
-    const float a = terrainGrid[i], b = terrainGrid[i+1], c = terrainGrid[i+row+1], d = terrainGrid[i+row];
-    // Match the exact diagonal and planar triangles submitted to Vulkan.
-    const float height = tx > ty ? a + tx*(b-a) + ty*(c-b) : a + ty*(d-a) + tx*(c-d);
+    const bool shore=waterSurface.wet(i) || waterSurface.wet(i+1) ||
+                     waterSurface.wet(i+row+1) || waterSurface.wet(i+row);
+    const auto corner=[&](int k) {
+        if(!shore || waterSurface.wet(k)) return terrainGrid[k];
+        return terrainSpline.sample(float(k%row-terrainCells/2),float(k/row-terrainCells/2),terrainGrid[k]);
+    };
+    const float a=corner(i),b=corner(i+1),c=corner(i+row+1),d=corner(i+row);
+    // At distance retain the mesh diagonal. Near the player sample the
+    // actual spline between vertices so the wheels never feel a facet.
+    const float plane = tx > ty ? a + tx*(b-a) + ty*(c-b) : a + ty*(d-a) + tx*(c-d);
+    // At the outer edge of the constrained strip meet the dry spline
+    // continuously. Fully wet triangles follow the exact mesh plane.
+    float height=plane;
+    if(!shore) height=terrainSpline.sample(x-terrainCells/2,y-terrainCells/2,plane);
+    else if(terrainSpline.active()) {
+        const float wet=(1-std::max(tx,ty))*waterSurface.wet(i)+std::min(tx,ty)*waterSurface.wet(i+row+1)
+                        +std::abs(tx-ty)*waterSurface.wet(i+(tx>ty ? 1 : row));
+        if(wet<1) height=std::lerp(terrainSpline.sample(x-terrainCells/2,y-terrainCells/2,plane),
+                                   plane,terrain::ElevationBlend::ease(wet));
+    }
     return renderWorkshop && p.x>=hall.aft_m*unitsPerMeter && p.x<=hall.fore_m*unitsPerMeter &&
            std::abs(p.y)<=hall.halfWidth_m*unitsPerMeter ? std::max(floor,height) : height;
 }
@@ -4732,6 +4944,9 @@ void EngineScene::setFlightOrigin(std::optional<world::Geodetic> origin) {
     terrainTiles.clear();
     terrainMesh.clear();
     terrainGrid.clear();
+    terrainSpline.clear();
+    waterSurface.clear();
+    horizonWindow={};
     terrainCenter.reset();
     terrainReference_m = 0;
     terrainSourceReference_m = 0;

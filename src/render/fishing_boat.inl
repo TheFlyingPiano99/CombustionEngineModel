@@ -13,7 +13,9 @@ std::optional<float> EngineScene::pickBoat(Vector3 eye, Vector3 direction) const
 
 std::optional<float> EngineScene::pickTruck(Vector3 eye, Vector3 direction) const {
     if(boat.aboard || truck.driving) return {};
-    return pickMesh(eye,direction,truckStart,truckEnd);
+    auto hit=pickMesh(eye,direction,truckStart,truckEnd);
+    auto pane=pickMesh(eye,direction,truckGlassStart,truckGlassEnd);
+    return pane && (!hit || *pane<*hit) ? pane : hit;
 }
 
 std::optional<EngineScene::FlightHit> EngineScene::pickFlightTarget(Vector3 eye,Vector3 direction) const {
@@ -24,6 +26,7 @@ std::optional<EngineScene::FlightHit> EngineScene::pickFlightTarget(Vector3 eye,
         if(hit && (!closest || *hit<closest->distance)) closest=FlightHit{target,*hit};
     };
     test(FlightTarget::truck,truckStart,truckEnd);
+    test(FlightTarget::truck,truckGlassStart,truckGlassEnd);
     test(FlightTarget::boat,boatStart,boatEnd);
     // The stand and lamp precede the vehicles; the hall and propeller
     // follow them. Use the actual meshes so open doors remain clickable through.

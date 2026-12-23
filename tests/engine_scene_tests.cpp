@@ -209,6 +209,77 @@ int main(int argc, char** argv) try {
             "Planet view must retain only one coarse tile instead of downloading the whole globe");
     const auto budapestTile = world::tileFor(planet.location(), 15);
     const auto window = world::TileStreamPlanner{}.streamTiles(planet.location(), 0);
+    {
+        const world::Geodetic here{.0001,179.9999,0}, ahead{-.0001,-179.9999,0};
+        const world::TileStreamPlanner planner;
+        const auto stationary=planner.streamTiles(here,0);
+        const auto predicted=planner.streamTiles(here,0,ahead);
+        require(predicted.size()==stationary.size()+5 && predicted.front()==stationary.front() &&
+                predicted[1]==stationary[1] && predicted.size()<=planner.settings().maxVisibleTiles,
+                "Lookahead must preserve the observer and parent at a diagonal date-line crossing");
+        for(auto key:planner.visibleTiles(ahead,0))
+            require(std::ranges::find(predicted,key)!=predicted.end(),"Preload the next detail window");
+    }
+    {
+        using Water=terrain::WaterSurface;
+        Water surface;
+        constexpr int n=101;
+        std::vector<float> axis(n);
+        std::vector<Water::Sample> data(n*n);
+        for(int x=0;x<n;++x) {
+            axis[x]=10.f*x;
+            for(int y=1;y<=7;++y)
+                data[y*n+x]={Water::river,3,100-.05f*x+.4f*(y-4)+(x==60 ? 90.f : 0.f)};
+            data[10*n+x]={Water::lake,3,x%3 ? 80.f : 95.f};
+            data[20*n+x]={Water::lake,3,44.f};
+            data[30*n+x]={Water::sea,3,7.f};
+        }
+        surface.solve(data,axis,-3,0,0,0,false);
+        for(int x=0;x<n;++x) {
+            require(surface.height(10*n+x)==80 && surface.height(20*n+x)==44 &&
+                    surface.height(30*n+x)==-3,"Separate lakes and ocean need independent flat datums");
+            const float h=surface.height(n+x);
+            require(std::abs(h-surface.height(7*n+x))<.001f,"No cross-channel tilt from the bank DEM");
+            if(x) require(h<=surface.height(n+x-1)+.0001f && surface.height(n+x-1)-h<=.151f,
+                          "River reaches must descend continuously despite terrain spikes");
+        }
+        require(surface.height(n)>surface.height(2*n-1)+3,"Long rivers should retain the valley gradient");
+        for(int x=0;x<n;++x) data[10*n+x].z+=10;
+        surface.solve(data,axis,-3,0,0,0,true);
+        for(int i=0;i<20;++i) surface.advance(.05f);
+        require(std::abs(surface.height(10*n)-85)<.001f && surface.height(10*n)==surface.height(11*n-1),
+                "Changing lake measurements should lift the entire surface at the same rate");
+        // A U bend has two arms at the same eastings but different levels.
+        // A plane fit across the valley would connect them through dry land.
+        std::ranges::fill(data,Water::Sample{});
+        for(int k=0;k<=80;++k) {
+            data[10*n+10+k]={Water::river,3,20-.04f*k};
+            data[(10+k)*n+90]={Water::river,3,20-.04f*(80+k)};
+            data[90*n+90-k]={Water::river,3,20-.04f*(160+k)};
+        }
+        data[90*n+9]={Water::lake,3,10};
+        surface.solve(data,axis,0,0,0,0,false);
+        require(surface.height(10*n+10)>19 && surface.height(90*n+10)==10 &&
+                surface.height(10*n+90)>surface.height(90*n+90)+2 &&
+                !surface.wet(50*n+50),"River stations must follow bends and meet the receiving lake");
+    }
+    {
+        terrain::Spline patch;
+        auto ridge=[](int x,int y){return float(std::abs(x-50)+std::abs(y));};
+        patch.retarget(0,0,ridge,true);
+        const float h=patch.sample(50,0,0);
+        require(std::abs(patch.sample(49.99f,0,0)+patch.sample(50.01f,0,0)-2*h)<.0002f &&
+                std::abs(patch.sample(50,-.01f,0)+patch.sample(50,.01f,0)-2*h)<.0002f,
+                "A sharp DEM ridge at 500 m must have continuous slope in both directions");
+        patch.retarget(0,0,[&](int x,int y){return ridge(x,y)+10;},true);
+        patch.advance(1.f);
+        const float started=patch.sample(50,0,0);
+        require(started>h && started<h+.05f,"A stalled frame must not finish the elevation blend");
+        patch.retarget(12,0,[&](int x,int y){return ridge(x+24,y)+10;},true);
+        require(patch.sample(26,0,0)==started,"A moving mesh must retain in-progress world heights");
+        for(int i=0;i<19;++i) patch.advance(.05f);
+        require(std::abs(patch.sample(26,0,0)-h-5)<.001f,"Shifting the patch must not reset blend time");
+    }
     std::array<bool,std::tuple_size_v<world::MapWindow>> seen{};
     for (auto k:window) if (k.zoom==13) {
         require(!seen[world::MapTile::slot(k)], "No alias in the cover atlas");
@@ -255,6 +326,17 @@ int main(int argc, char** argv) try {
         require(tile && tile->buildings.size()==1 && tile->buildings.front().u==.5f
                 && tile->cover[256*512+256]==world::MapTile::water && tile->cover.front()==world::MapTile::land,
                 "Vector tiles decode footprints and water with priority over park");
+        auto waterLayer=[&](std::string kind) {
+            const auto feature=field(18,std::string{0,0})+std::string{24,3}+polygon;
+            return field(26,field(10,"water")+field(18,feature)+field(26,"class")+
+                         field(34,field(10,kind))+std::string{40,16,120,2});
+        };
+        auto flow=world::decodeMap(window[1],waterLayer("river"));
+        auto still=world::decodeMap(window[1],waterLayer("lake")+waterLayer("river"));
+        auto sea=world::decodeHorizon(world::tileFor(balaton,11),waterLayer("ocean"));
+        require(flow && !flow->flowing.empty() && flow->flowing[256*512+256] &&
+                still && still->flowing.empty() && sea && !sea->ocean.empty() && sea->ocean[256*512+256],
+                "Keep water classes across LODs and never split a lake with a river centreline");
         payload.pop_back();
         require(!world::decodeMap(window[1],payload),"Truncated vector tiles must not reach renderer");
         auto line=[&](std::string kind,std::string structure) {
@@ -435,14 +517,40 @@ int main(int argc, char** argv) try {
     scene->boat.install(std::filesystem::path(argv[1]) / "canal-launch.xml");
     scene->truck.install(std::filesystem::path(argv[1])/"danube-t4.xml");
     {
+        int ponds=0;
+        // Invert the two phase coordinates to visit distinct hollow centres.
+        for(int i=-100;i<100;++i) for(int j=-100;j<100;++j) {
+            const float p=(i+j+.5f)*3.14159265f,q=(i-j)*3.14159265f;
+            const float x=(.29f*p-.18f*q)/.0793f,y=(.07f*p+.23f*q)/.0793f;
+            const bool wet=Mud::puddle(x,y,1)>0;
+            ponds+=wet;
+            require(wet==Mud::puddleSite(x+.2f,y-.2f) && Mud::puddle(x,y,.5f)==0,
+                    "One repeatable decision per hollow; dry ground never pools");
+        }
+        require(ponds>1800 && ponds<2200,"About five percent of eligible hollows should fill");
+        Axle beam;
+        for(float sign:{-1.f,1.f}) {
+            beam.wheels[0].z=sign*100;
+            beam.wheels[1].z=-sign*100;
+            beam.wheels[0].vz=sign*10000;
+            beam.wheels[1].vz=-sign*10000;
+            beam.integrate(.002f,0,sign*1000);
+            require(std::abs(std::hypot(2*beam.halfSpan(),beam.wheels[0].z-beam.wheels[1].z)-
+                             Axle::trackWidth_m)<1e-5f && beam.wheels[0].vz==beam.wheels[1].vz,
+                    "An extreme terrain impulse cannot stretch the axle or wind up its roll stop");
+        }
+    }
+    {
         Car t;
         t.install(std::filesystem::path(argv[1])/"danube-t4.xml");
         t.driving=true;
         auto pavement=[](float,float){return Car::Ground{0,0,true};};
         // Keep the accelerator down across all upshifts. An undersized
         // clutch used to leave the engine at ignition cut even in fourth.
+        require(!t.clutchAssist,"A new truck must default to a manual clutch");
         for(int i=0;i<760;++i) {
             Car::Controls keys;
+            keys.toggleAssist=i==0;
             keys.start=i<55;
             keys.range=i==80 || i==90 || i==275;
             keys.park=i==200;
@@ -494,12 +602,16 @@ int main(int argc, char** argv) try {
         for(int i=0;i<200;++i) {
             Car::Controls keys;
             keys.start=i<55;
-            keys.shift=i==60;
+            keys.shift=i==58 || i==60;
+            keys.clutch=i>=59 && i<65;
             keys.park=i==60;
             keys.throttle=i>=60?.65f:0;
             keys.lamp=i==8;
             t.advance(.02f,keys,pavement);
             if(i==0) require(t.amps>100 && t.volts<12,"DC starter must draw battery current");
+            if(i==58) require(t.gearbox.currentGear==0,"Manual shifts require the clutch pedal");
+            if(i==64) require(t.gearbox.currentGear==1 && t.gearbox.clutchEngagement==0,
+                             "Holding the pedal keeps first gear disconnected");
         }
         require(t.fuel<initial && t.speed>1 && t.rpm>400 && t.rpm<3400 && t.bulbs[0].light>.5f,
                 "The installed V8 must start from its battery, burn fuel and drive the loaded wheels");
@@ -513,6 +625,7 @@ int main(int argc, char** argv) try {
                 "The road transmission must reflect running gear, not test propeller inertia");
         Car::Controls brake;
         brake.brake=1;
+        brake.clutch=true;
         for(int i=0;i<100;++i) t.advance(.02f,brake,pavement);
         require(std::abs(t.speed)<.25f,"Drum brakes should stop the truck");
         auto bog=[](float,float){return Car::Ground{0,1,false};};
@@ -535,7 +648,7 @@ int main(int argc, char** argv) try {
         for(int i=0;i<140;++i) {
             Car::Controls keys;
             keys.start=i<55;
-            if(i==60) {keys.shift=-1; keys.range=true; keys.park=true;}
+            if(i==60) {keys.shift=-1; keys.range=true; keys.park=true; keys.clutch=true;}
             if(i>=60) {keys.throttle=.6f; keys.steer=.55f;}
             t.advance(.02f,keys,[](float x,float y) {
                 return Car::Ground{.06f*std::sin(x*1.6f+y),0,true};
@@ -756,11 +869,13 @@ int main(int argc, char** argv) try {
                     const auto yaw=MatrixRotateZ(truck.heading);
                     for(int a=0;a<2;++a) {
                         const auto& wheels=truck.axles[a].wheels;
-                        const auto beam=Vector3Normalize({0,Axle::trackWidth_m,wheels[0].z-wheels[1].z});
+                        const float dz=wheels[0].z-wheels[1].z;
+                        const float span=std::sqrt(Axle::trackWidth_m*Axle::trackWidth_m-dz*dz);
+                        const auto beam=Vector3Normalize({0,span,dz});
                         for(int i=0;i<2;++i) {
                             const auto& w=wheels[i];
                             const auto axis=Vector3Add(Vector3Scale(beam,std::cos(w.steer)),{-std::sin(w.steer),0,0});
-                            const Vector3 hub{Car::longitudinal(a),Car::lateral(i),w.z};
+                            const Vector3 hub{Car::longitudinal(a),(i?-.5f:.5f)*span,w.z};
                             const float width=.11f+.16f*w.tire.compression;
                             for(float radius:{width,width+.095f}) {
                                 const auto end=Vector3Add(hub,Vector3Scale(axis,i?-radius:radius));
@@ -789,6 +904,7 @@ int main(int argc, char** argv) try {
                 const float runningAmps=truck.amps;
                 Car::Controls backing;
                 backing.brake=1;
+                backing.clutch=true;
                 backing.shift=-1;
                 scene->advanceTruck(.02f,backing);
                 backing.shift=0;
@@ -870,6 +986,7 @@ int main(int argc, char** argv) try {
                 require(std::abs(current-truck.amps)<.05f,"Lamp current must balance the battery with engine off");
                 Car::Controls crank;
                 crank.start=true;
+                crank.clutch=true;
                 crank.shift=1;
                 scene->advanceTruck(.04f,crank);
                 require(truck.bulbs[0].light<runningLight*.9f && truck.bulbs[4].current_A==0 &&
@@ -1196,6 +1313,47 @@ int main(int argc, char** argv) try {
                 scene->build(state);
                 require(std::abs(scene->terrainHeightAt(flight) - base - 55*u) < .02f,
                         "Detail must replace the parent with the correct relative height");
+                {
+                    const float old=scene->terrainHeightAt(flight);
+                    auto parked=std::move(scene->truck);
+                    scene->truck=Car{};
+                    scene->truck.x=east;
+                    scene->truck.y=north;
+                    scene->truck.settle(old/u);
+                    scene->truck.driving=true;
+                    const float hub=scene->truck.axles[0].wheels[0].z;
+                    scene->setTerrainTile({moved.front(),2,{161,161,161,161}});
+                    scene->build(state,nullptr,.016f);
+                    require(std::abs(scene->terrainHeightAt(flight)-old)<.001f,
+                            "A late detail arrival must not step the ground under the player");
+                    const auto revision=scene->terrainRevision();
+                    float last=old;
+                    for(int i=0;i<41;++i) {
+                        scene->build(state,nullptr,.05f);
+                        const float now=scene->terrainHeightAt(flight);
+                        require(now>=last-.001f && now-last<.23f*u &&
+                                std::abs(scene->truckSurface(east,north).height*u-now)<.01f &&
+                                std::abs(scene->truckPosition().z-now)<.01f &&
+                                std::abs((scene->truck.axles[0].wheels[0].z-hub)*u-(now-old))<.01f,
+                                "Vehicle contacts must track the eased terrain without steps or overshoot");
+                        if(i==19) {
+                            int copies=0;
+                            for(const auto& v:scene->terrainVertices())
+                                if(std::abs(v.position.x-flight.x)<.02f && std::abs(v.position.y-flight.y)<.02f) {
+                                    ++copies;
+                                    require(std::abs(v.position.z-now)<.01f,"Mesh must follow the contact surface");
+                                }
+                            require(copies==6,"All adjacent triangles must share the same blended corner");
+                        }
+                        last=now;
+                    }
+                    require(std::abs(last-old-6*u)<.02f &&
+                            scene->terrainUpload(revision).second<scene->terrainVertices().size(),
+                            "Late detail must converge using only local vertex uploads");
+                    scene->truck=std::move(parked);
+                    scene->setTerrainTile({moved.front(),2,{155,155,155,155}});
+                    scene->build(state);
+                }
                 for(auto key:moved) if(key.zoom==13)
                     scene->setTerrainTile({key,2,{130,130,130,130}});
                 scene->build(state);
@@ -1537,6 +1695,20 @@ int main(int argc, char** argv) try {
                         scene->getGlobalLocation().latitude_deg==home.latitude_deg &&
                         scene->rainSurfaceAt(0,0).water && !scene->getWeather().valid,
                         "A remote flight must anchor the new terrain without copying the dock or its weather");
+                scene->setTerrainTile({remote.front(),2,{40,70,25,48}});
+                scene->build(state,nullptr,.02f);
+                for(int i=0;i<10;++i) scene->build(state,nullptr,.05f);
+                const float surface=scene->terrainHeightAt({});
+                int wetCorners=0;
+                for(const auto& v:scene->terrainVertices()) {
+                    if(std::hypot(v.position.x,v.position.y)>300*u ||
+                       !world::tileContains(lake->key,scene->locationAt(v.position))) continue;
+                    require(std::abs(v.position.z-surface)<.002f &&
+                            std::abs(scene->terrainHeightAt(v.position)-surface)<.002f,
+                            "During a DEM blend the rendered lake and physics must share one level");
+                    ++wetCorners;
+                }
+                require(wetCorners>100,"Exercise the level water constraint over many spline cells");
                 scene->setFlightOrigin(std::nullopt);
                 scene->build(state);
                 require(scene->workshopVisible() && !scene->terrainCalibrated() &&

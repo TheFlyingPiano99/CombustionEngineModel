@@ -32,7 +32,20 @@ public:
         const float hollows = std::sin(.23f*x + .18f*y) * std::cos(.29f*y - .07f*x);
         return std::clamp(.39f + .47f*hollows + .10f*std::sin(.77f*x-.38f*y) + .28f*rain, .08f, 1.f);
     }
-    static float puddle(float saturation) { return std::max(0.f, saturation-.77f)*.50f; }
+    // One stable draw per positive sin(u)*cos(v) hollow, not per pixel
+    // or tire sample. The two phase indices change only on dry ridges.
+    // Keep the unsigned hash identical to puddleSite in engine_scene.frag.
+    static bool puddleSite(float x,float y) {
+        const float u=.23f*x+.18f*y,v=.29f*y-.07f*x;
+        const auto band=[](float phase){return std::uint32_t(int(std::floor(phase/6.2831853f+.25f)));};
+        auto h=band(u+v)*0x9e3779b9u+band(u-v)*0x85ebca6bu+0x68bc21ebu;
+        h=(h^(h>>16))*0x7feb352du;
+        h=(h^(h>>15))*0x846ca68bu;
+        return (h^(h>>16))%20u==0;
+    }
+    static float puddle(float x,float y,float saturation) {
+        return saturation>.77f && puddleSite(x,y) ? (saturation-.77f)*.50f : 0.f;
+    }
     static int index(float metres) { return int(std::floor(metres/spacing)); }
     static unsigned slot(int x, int y) { return (unsigned(y)&(side-1))*side+(unsigned(x)&(side-1)); }
 

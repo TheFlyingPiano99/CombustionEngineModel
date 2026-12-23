@@ -33,6 +33,21 @@ struct MapTile {
     // Ocean floor elevations are not soundings for inland water below
     // sea level. Keep the provider's classification separate from cover.
     std::vector<bool> ocean;
+    std::vector<bool> flowing;
+    // Temporary priorities during scan conversion. A centreline crossing
+    // a reservoir must not cut its level surface into two separate lakes.
+    static constexpr unsigned char channel=water, basin=water+1, sea=water+2;
+    void finishWater(bool horizon) {
+        for(int i=0;i<side*side;++i) {
+            if(cover[i]<water) continue;
+            if(cover[i]==sea || cover[i]==channel) {
+                auto& mask=cover[i]==sea ? ocean : flowing;
+                if(mask.empty()) mask.resize(side*side);
+                mask[i]=true;
+            }
+            cover[i]=horizon ? 255 : water;
+        }
+    }
     float waterSample(int i,int j) const {
         const int k=std::clamp(j,0,side-1)*side+std::clamp(i,0,side-1);
         return surface.empty() ? float(cover[k]==water) : float(surface[k]>>2)/63;
@@ -451,7 +466,7 @@ struct Routes {
             data.resize(data.size()+pavement.size()/16);
             for(unsigned i=0;i<pavement.size();++i) if(pavement[i]) {
                 data[data[header-1]+i/16]|=unsigned(pavement[i])<<(2*(i%16));
-                if(tile.cover[i]!=MapTile::water) tile.cover[i]=MapTile::land;
+                if(tile.cover[i]<MapTile::water) tile.cover[i]=MapTile::land;
             }
         }
     }
@@ -571,6 +586,13 @@ inline void visitLayer(Reader input,auto accept,auto visit) {
     }
 }
 
+inline unsigned char waterClass(const Feature& feature) {
+    if(feature.kind=="ocean" || feature.kind=="sea") return MapTile::sea;
+    if(feature.kind=="river" || feature.kind=="stream" || feature.kind=="drain" ||
+       (feature.layer=="waterway" && feature.kind!="canal")) return MapTile::channel;
+    return MapTile::basin;
+}
+
 inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,bool detailOnly) {
     visitLayer(input,[&](auto name) {
         if(detailOnly) return name=="building" || name=="aeroway";
@@ -636,8 +658,8 @@ inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,bool 
         } else if (name=="building") {
             for (const auto& path:paths) building(tile,path,height,feature.bottom);
         } else if (type==3) {
-            const bool sea=cover==MapTile::water && kind=="ocean";
-            fill(tile.cover,paths,sea ? 4 : cover,budget,cover==MapTile::water ? &tile : nullptr);
+            fill(tile.cover,paths,cover==MapTile::water ? waterClass(feature) : cover,
+                 budget,cover==MapTile::water ? &tile : nullptr);
         }
         else for (const auto& path:paths) {
             for (std::size_t i=1; i<path.size(); ++i) {
@@ -647,7 +669,10 @@ inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,bool 
                     if (--budget<0) throw std::invalid_argument("Tile too complex");
                     int px=int(std::floor(std::lerp(a.x,b.x,float(j)/steps)));
                     int py=int(std::floor(std::lerp(a.y,b.y,float(j)/steps)));
-                    if (px>=0 && py>=0 && px<side && py<side) tile.cover[py*side+px]=cover;
+                    if (px>=0 && py>=0 && px<side && py<side) {
+                        auto& cell=tile.cover[py*side+px];
+                        cell=std::max(cell,waterClass(feature));
+                    }
                 }
             }
         }
@@ -669,9 +694,11 @@ inline MapData decodeHorizon(TileKey key,std::string_view bytes) {
             valid=true;
             mvt::visitLayer({data},[](auto name){ return name=="water"; },[&](const mvt::Feature& feature) {
                 if(feature.type!=3 || feature.hidden || feature.tunnel) return;
-                mvt::fill(tile->cover,mvt::readPaths(feature.geometry,feature.extent,budget),255,budget);
+                mvt::fill(tile->cover,mvt::readPaths(feature.geometry,feature.extent,budget),
+                          mvt::waterClass(feature),budget);
             });
         });
+        tile->finishWater(true);
         return valid ? tile : MapData{};
     } catch (const std::exception&) { return {}; }
 }
@@ -692,6 +719,7 @@ inline MapData decodeMap(TileKey key, std::string_view bytes,bool detailOnly=fal
             }
         });
         routes.missingRunways(*tile,budget);
+        if(!detailOnly) tile->finishWater(false);
         routes.finish(*tile);
         if(detailOnly) {
             std::vector<unsigned char>().swap(tile->cover);
@@ -700,11 +728,6 @@ inline MapData decodeMap(TileKey key, std::string_view bytes,bool detailOnly=fal
         constexpr int side=MapTile::side;
         if(tile->surface.empty()) tile->surface.resize(side*side,31);
         for(int i=0;i<side*side;++i) {
-            if(tile->cover[i]==4) {
-                if(tile->ocean.empty()) tile->ocean.resize(side*side);
-                tile->ocean[i]=true;
-                tile->cover[i]=MapTile::water;
-            }
             int d=tile->surface[i];
             tile->surface[i]=static_cast<unsigned char>(tile->cover[i] |
                 ((tile->cover[i]==MapTile::water ? 32+d : 31-d)<<2));

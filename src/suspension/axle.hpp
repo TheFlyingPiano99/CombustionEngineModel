@@ -12,17 +12,39 @@ struct Axle {
     std::array<ShockAbsorber,2> shocks;
     float steeringAngle_rad=0;
 
-    // Hub heights are solved independently of the sprung body's roll.
-    // In the truck heading frame, +Y runs from the right hub to the left.
-    float heightAt(float lateral) const {
-        return std::lerp(wheels[1].z,wheels[0].z,.5f+lateral/trackWidth_m);
+    // Track is the physical length, not the horizontal projection. Limit
+    // articulation before the beam can go vertical on a bad height sample.
+    static constexpr float maxRoll=.60f;
+    float roll() const {
+        return std::asin(std::clamp((wheels[0].z-wheels[1].z)/trackWidth_m,
+                                    -std::sin(maxRoll),std::sin(maxRoll)));
+    }
+    float halfSpan() const { return .5f*trackWidth_m*std::cos(roll()); }
+    float lateral(int i) const { return i ? -halfSpan() : halfSpan(); }
+    float heightAt(float y) const {
+        return .5f*(wheels[0].z+wheels[1].z)+y*std::tan(roll());
+    }
+    void integrate(float dt,float heaveAcceleration,float angularAcceleration) {
+        const float angle=roll();
+        const float speed=.5f*(wheels[0].vz+wheels[1].vz)+dt*heaveAcceleration;
+        const float centre=.5f*(wheels[0].z+wheels[1].z)+dt*speed;
+        float rate=(wheels[0].vz-wheels[1].vz)/(trackWidth_m*std::cos(angle))+dt*angularAcceleration;
+        const float next=std::clamp(angle+dt*rate,-maxRoll,maxRoll);
+        if(std::abs(next)>=maxRoll && rate*next>0) rate=0;
+        const float rise=.5f*trackWidth_m*std::sin(next);
+        const float vertical=.5f*trackWidth_m*std::cos(next)*rate;
+        wheels[0].z=centre+rise;
+        wheels[1].z=centre-rise;
+        wheels[0].vz=speed+vertical;
+        wheels[1].vz=speed-vertical;
     }
 
     struct WheelFrame {
         linearalgebra::Vec3 forward, axis, up;
     };
     WheelFrame wheelFrame(int i) const {
-        const auto beam=linearalgebra::normalize(linearalgebra::Vec3{0,trackWidth_m,wheels[0].z-wheels[1].z});
+        const float angle=roll();
+        const linearalgebra::Vec3 beam{0,std::cos(angle),std::sin(angle)};
         // Steering pivots about the tilted kingpin, then the wheel spins
         // about its own spindle. Both wheels use the same positive axis.
         const float c=std::cos(wheels[i].steer), s=std::sin(wheels[i].steer);

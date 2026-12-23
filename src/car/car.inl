@@ -115,11 +115,13 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
     if(k.park) parking=!parking;
     if(k.lamp) lights=!lights;
     if(k.refuel && nearBay() && !ignition) e.refuel(e.getFuelTankCapacity_kg()-e.getFuelTank_kg());
-    if(k.shift || (k.range && std::abs(speed)<.5f)) {
+    if(k.toggleAssist) clutchAssist=!clutchAssist;
+    const int shiftGear=(clutchAssist || k.clutch) ? k.shift : 0;
+    if(shiftGear || (k.range && std::abs(speed)<.5f)) {
         e.setClutchEngaged(false);
         gearbox.clutchEngagement=0;
         if(k.range && std::abs(speed)<.5f) drive.locked=!drive.locked;
-        int gear=std::clamp(gearbox.currentGear+k.shift,-1,4);
+        int gear=std::clamp(gearbox.currentGear+shiftGear,-1,4);
         if((gear>=0 || speed<.5f) && (gear<=0 || speed>-.5f)) gearbox.currentGear=gear;
         if(gearbox.currentGear) e.setTransmissionGearRatio(gearbox.ratio(drive.locked));
     }
@@ -144,7 +146,7 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
     blocked=false;
     for(int a=0;a<2;++a) for(int i=0;i<2;++i) {
         auto& g=ground[2*a+i];
-        float dx=longitudinal(a),dy=lateral(i);
+        float dx=longitudinal(a),dy=axles[a].lateral(i);
         g=surface(x+c*dx-s*dy,y+s*dx+c*dy);
         blocked|=g.blocked;
     }
@@ -308,7 +310,7 @@ void Car::waterForces(float dt,const std::array<Ground,4>& ground,const Surface&
         if(ground[k].waterDepth<=0) continue;
         const auto& wheel=axles[k/2].wheels[k%2];
         const auto frame=axles[k/2].wheelFrame(k%2);
-        const float a=longitudinal(k/2),b=lateral(k%2);
+        const float a=longitudinal(k/2),b=axles[k/2].lateral(k%2);
         const float r=wheel.tire.radius(),width=Tire::outerWidth_m;
         const float h=level(a,b,ground[k])-wheel.z;
         const float verticalRadius=r*std::hypot(frame.forward.z,frame.up.z);
@@ -359,7 +361,7 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground) {
     // The assisted clutch also lifts the accelerator during shifts. Let
     // the driver blip the throttle when holding the clutch manually.
     float limitRPM=3100; // the last 300 RPM progressively close the throttle
-    if(ratio && !keys.clutch && !parking && !e.isClutchEngaged()) {
+    if(clutchAssist && ratio && !keys.clutch && !parking && !e.isClutchEngaged()) {
         const float syncRPM=ratio*shaftSpeed*(60.f/6.2831853f);
         limitRPM=std::min(limitRPM,std::max(1450.f,syncRPM+400.f));
     }
@@ -374,11 +376,11 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground) {
     shaft.setBareInertia_kgm2(inertia);
     // Dry clutch: limit friction torque until the two sides synchronise.
     // Once locked, use the simulator's momentum-conserving transmission.
-    const float autoClutch=std::clamp((rpm-480)/460,0.f,1.f);
+    const float autoClutch=parking ? 0.f : std::clamp((rpm-480)/460,0.f,1.f);
     float& engagement=gearbox.clutchEngagement;
-    const float target=ratio && !keys.clutch && !parking && !drowned ? autoClutch : 0;
+    const float target=ratio && !keys.clutch && !drowned ? (clutchAssist ? autoClutch : 1.f) : 0.f;
     engagement+=std::clamp(target-engagement,-dt*12,dt*2);
-    if(e.isClutchEngaged() && (rpm<520 || target==0)) e.setClutchEngaged(false);
+    if(e.isClutchEngaged() && ((clutchAssist && rpm<520) || target==0)) e.setClutchEngaged(false);
     // Two friction faces, 5 kN clamp force, 0.11 m mean radius, mu=0.36.
     const float capacity=engagement*2*.36f*5000*.11f;
     const float crankInertia=e.getCrankshaft()->getEffectiveMomentOfInertia_kgm2();
@@ -404,7 +406,7 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground) {
         std::array<float,2> vertical{};
         float axleMass=0, axleRoll=axle.inertiaTensor.m[0]+2*ShockAbsorber::momentOfInertia_kgm2;
         for(int i=0;i<2;++i) {
-            const float dy=lateral(i);
+            const float dy=axle.lateral(i);
             auto& w=axle.wheels[i];
             auto& tire=w.tire;
             auto& shock=axle.shocks[i];
@@ -412,7 +414,7 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground) {
             const float hubMass=Wheel::mass_kg+Tire::mass_kg+.5f*Axle::mass_kg+ShockAbsorber::mass_kg+tire.mudMass();
             mass+=hubMass;
             axleMass+=hubMass;
-            axleRoll+=(hubMass-.5f*Axle::mass_kg)*dy*dy+w.inertiaTensor.m[0]+tire.inertiaTensor.m[0];
+            axleRoll+=(hubMass-.5f*Axle::mass_kg)*lateral(i)*lateral(i)+w.inertiaTensor.m[0]+tire.inertiaTensor.m[0];
             // Relative wheel travel about the static laden position.
             const float attach=body.z+body.pitch*dx+body.roll*dy;
             const float rate=w.vz-body.vz-body.pitchRate*dx-body.rollRate*dy;
@@ -438,12 +440,8 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground) {
         }
         // A live axle heaves and rolls as one beam, coupling the hubs.
         const float heave=(vertical[0]+vertical[1])/axleMass;
-        const float angular=(vertical[0]-vertical[1])*lateral(0)/axleRoll;
-        for(int i=0;i<2;++i) {
-            auto& w=axle.wheels[i];
-            w.vz+=dt*(heave+lateral(i)*angular);
-            w.z+=dt*w.vz;
-        }
+        const float angular=(vertical[0]-vertical[1])*axle.halfSpan()/axleRoll;
+        axle.integrate(dt,heave,angular);
     }
     const float brake=std::max(parking?1.f:0.f,keys.brake)*6800/diff;
     float shaftTorque=clutch*ratio+torque/diff;
@@ -489,7 +487,8 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground) {
         supported=std::min(supported,normal);
     }
     fx-=supported*std::clamp((height(0)+height(1)-height(2)-height(3))/(2*wheelbase),-.8f,.8f);
-    fy-=supported*std::clamp((height(0)+height(2)-height(1)-height(3))/(2*Axle::trackWidth_m),-.8f,.8f);
+    fy-=supported*std::clamp((height(0)+height(2)-height(1)-height(3))/
+                            (2*(axles[0].halfSpan()+axles[1].halfSpan())),-.8f,.8f);
     body.vz+=dt*fz/body.mass_kg;
     body.z+=dt*body.vz;
     body.pitchRate+=dt*(pitch+.84f*fx)/body.inertiaTensor.m[4];

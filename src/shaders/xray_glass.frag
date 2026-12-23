@@ -77,6 +77,20 @@ void main() {
         return;
     }
     vec3 n = normalize(worldNormal);
+    // Negative opacity above the water tags denotes window glass.
+    // Keep a clear view straight through two panes, but catch the sky
+    // and a small sun glint when looking along the sheet.
+    if(surfaceColor.a<0.) {
+        vec3 view=normalize(camera.eye.xyz-worldPosition);
+        vec3 reflected=reflect(-view,n);
+        float grazing=pow(1.-clamp(dot(view,n),0.,1.),5.);
+        float glint=pow(max(0.,dot(reflected,lighting.skyDirection.xyz)),320.);
+        vec3 sky=mix(surfaceColor.rgb,vec3(.32,.54,.79),smoothstep(.0,.85,reflected.z));
+        vec3 light=lighting.ambient.rgb+lighting.skyColor.rgb*(.55+grazing);
+        pixel=vec4(sky*light+lighting.skyColor.rgb*glint*2.,
+                   visibility*mix(-surfaceColor.a,.62,grazing));
+        return;
+    }
     vec3 light = skyLight(worldPosition, n) + localLight(worldPosition, n, false);
     pixel = vec4(surfaceColor.rgb * mix(light, vec3(1.0), 0.55), surfaceColor.a*visibility);
 }

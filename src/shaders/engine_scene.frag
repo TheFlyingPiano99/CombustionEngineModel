@@ -331,6 +331,15 @@ vec3 trackRelief(vec2 metres) {
     return (127.*.003)*vec3(dot(h,wy),16.*dot(gradient,wy),16.*dot(h,dy));
 }
 
+// Match Mud::puddleSite: one five-percent draw per natural hollow.
+bool puddleSite(float u,float v) {
+    ivec2 band=ivec2(floor(vec2(u+v,u-v)/6.2831853+.25));
+    uint h=uint(band.x)*0x9e3779b9u+uint(band.y)*0x85ebca6bu+0x68bc21ebu;
+    h=(h^(h>>16))*0x7feb352du;
+    h=(h^(h>>15))*0x846ca68bu;
+    return (h^(h>>16))%20u==0u;
+}
+
 void main() {
     bool terrain=surfaceColor.a < -7.5;
     float range=length(worldPosition.xy-camera.eye.xy);
@@ -378,12 +387,13 @@ void main() {
         // No texture allocation or state on the streaming tiles. Transport
         // draws afterwards, leaving concrete and asphalt free of soil.
         if(range<180.*lighting.skyColor.w && distanceToBank<0.) {
-            float hollows=sin(dot(local,vec2(.23,.18)))*cos(dot(local,vec2(-.07,.29)));
+            float u=dot(local,vec2(.23,.18)),v=dot(local,vec2(-.07,.29));
+            float hollows=sin(u)*cos(v);
             float moisture=.39+.47*hollows+.10*sin(dot(local,vec2(.77,-.38)))+.28*lighting.ambient.w;
             float nearFade=1.-smoothstep(80.,180.,range/lighting.skyColor.w);
             float grain=ridgeNoise(local,2.)*(1.-smoothstep(.15,.55,footprint));
             vec3 soil=mix(vec3(.35,.235,.145),vec3(.155,.096,.065),clamp(moisture,0.,1.))+.065*grain;
-            float pond=smoothstep(.763,.795,moisture+.024*grain);
+            float pond=puddleSite(u,v) ? smoothstep(.77,.802,moisture+.024*grain) : 0.;
             vec3 reflection=mix(vec3(.20,.15,.11),vec3(.51,.58,.60),
                 pow(1.-abs(dot(n,normalize(camera.eye.xyz-worldPosition))),3.));
             if(pond>0.) reflection+=.19*rainRings(local);

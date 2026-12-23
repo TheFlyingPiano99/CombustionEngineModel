@@ -772,6 +772,18 @@ namespace {
     }
 
     void smoothStationChanges() {
+        workshop::ChaseCamera chase{9.4f};
+        chase.advance(.016f,true,{210,80},-1);
+        const auto orbit=chase.yaw, zoom=chase.zoom;
+        chase.advance(1,false,{},0);
+        require(orbit!=0 && chase.yaw==orbit && std::abs(zoom-9.4f*std::exp(.1f))<.001f,
+                "Right drag should hold briefly and preserve the wheel response");
+        for(int i=0;i<300;++i) chase.advance(.016f,false,{},0);
+        const auto arm=chase.arm(1.57079633f);
+        require(std::abs(arm.x)<.001f && arm.y<-.9f && arm.z-chase.focusLift()<.2f && chase.zoom==zoom,
+                "Chase camera must face ahead from behind without resetting zoom");
+        chase.advance(.016f,false,{},-40);
+        require(chase.zoom==40,"Extended chase zoom limit");
         workshop::CameraMotion motion;
         const workshop::CameraPose a{{5,0,1},{0,0,1}}, b{{-5,0,1},{0,0,1}};
         motion.advance(a, 0);

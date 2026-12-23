@@ -16,13 +16,14 @@ The top-right counter shows presented frames per second and the process's reside
 
 ## Driving the 1937 Danube T4
 
-Each hangar has its own truck behind the workshop. Click the cab or press **T** at the engine station. When the camera arrives, hold **P** until the engine catches, press **E** for first gear, release the parking brake with **Space**, then accelerate with **W**. The HUD suggests an upshift at 2,600 rpm. The clutch assist eases off the throttle during shifts, so you can keep holding **W**.
+Each hangar has its own truck behind the workshop. Click the cab or press **T** at the engine station. When the camera arrives, hold **P** until the engine catches, hold **Shift** and press **E** for first gear, release the parking brake with **Space**, then apply **W** as you release **Shift**. The HUD suggests an upshift at 2,600 rpm. Clutch assist is off by default. When enabled it manages clutch engagement and eases off the throttle during shifts.
 
 | Controls | Function |
 | --- | --- |
 | W / S, A / D | Throttle / service brake, steer left / right |
 | Q / E | Shift down / up through reverse, neutral and four forward gears. Stop before changing direction. |
-| Hold Shift | Disengage the clutch manually; otherwise the clutch assists starts and shifts |
+| Hold Shift | Disengage the clutch. Hold while shifting or stopping in gear. |
+| V | Toggle clutch assist for this truck |
 | R | Stop, then tap to switch between **HIGH** for roads and **LOW LOCK** for crawling with locked differentials. The HUD shows the selected range. |
 | Space | Toggle parking brake |
 | P / K, L | Start / cut ignition, toggle headlights and tail lights |
@@ -35,9 +36,9 @@ Both ranges have four forward gears and reverse. With the clutch locked and no w
 
 This is a fictional interwar 4×4, not a calibrated historical replica. Select the same drawing on the stand with `--engine danube-t4`. The truck replaces the propeller with the driveline, adds two silencers and a lighting harness, and keeps its own fuel, battery and engine state. Parked vehicles do not advance the engine solver.
 
-**L** switches the 42 W headlights and 5 W red tail lamps together. **S** lights the separate 18 W stop lamps even with the headlights off; the parking brake alone does not. Selecting reverse (**Q** from neutral) lights the white 21 W reversing lamps. Each bulb has its own copper feed and return. Its brightness and projected beam follow the power heating its filament, so cranking can dim the lights. Leaving them on with the engine stopped drains the battery while in drive mode.
+**L** switches the 42 W headlights and 5 W red tail lamps together. **S** lights the separate 18 W stop lamps even with the headlights off; the parking brake alone does not. Selecting reverse (**Shift+Q** from neutral) lights the white 21 W reversing lamps. Each bulb has its own copper feed and return. Its brightness and projected beam follow the power heating its filament, so cranking can dim the lights. Leaving them on with the engine stopped drains the battery while in drive mode.
 
-Wheel loads come from sprung body motion, live axles, dampers and tire deflection. Paved roads use combined braking and cornering grip, reduced by rain. Away from pavement, procedural hollows and precipitation control saturation, puddles and soil strength. Wheel pressure and slip deepen ruts, push soil to the sides and coat the tires. A rolling 32 m contact grid retains nearby tracks; this is a local soil model, not a volumetric fluid solver.
+Wheel loads come from sprung body motion, live axles, dampers and tire deflection. Paved roads use combined braking and cornering grip, reduced by rain. Away from pavement, procedural hollows and precipitation control saturation and soil strength. Each hollow has a stable 5% chance to collect a puddle when wet enough. Wheel pressure and slip deepen ruts, push soil to the sides and coat the tires. A rolling 32 m contact grid retains nearby tracks; this is a local soil model, not a volumetric fluid solver.
 
 **Fording.** Bridge decks still take priority. Off a bridge, the wheels follow an estimated bank slope down to the mapped or inferred bed. Near water the truck activates the same moving water grid as the launch. Immersed frame, engine, tank, axles, cab and bed sections contribute buoyancy and drag; rotating tire elements exchange momentum with the water and load the drivetrain. The cab and tray are not sealed flotation chambers.
 
@@ -53,7 +54,11 @@ Each workshop starts with a different stock engine. Changing, editing or running
 
 Press **C** from the workshop, truck or boat to fly freely. **Left-click** the truck, boat or hangar to glide into its driving, sailing or workshop view. Switching targets parks or moors the previous vehicle in place. Press **C** again instead to return to the original view without changing vehicles.
 
-In flight, movement keys control the camera, not the helm. The boat keeps its throttle setting and continues moving while its shoreline data is available. Remote searches hold the boat in place. The heading dial shows true north and the second dial points to the nearest workshop. The terrain window follows the camera or boat. A 3×3 detail grid sits inside a wider, lower-resolution elevation mesh. Waterways and land cover are sampled from vector tiles; nearby buildings and trees are simplified procedural models. Coverage depends on local mapping and zoom. The boat’s moving wake is clipped to the same bank contours as the mapped water.
+The truck, boat and free camera share a heading dial and a pointer to the nearest hangar. Straight up means the direction the camera faces. In either vehicle, right-drag to look around. The camera eases back behind the vehicle after 1.5 seconds without input. Scroll to zoom from 3.7 to 40 metres; recentering preserves the zoom.
+
+In flight, movement keys control the camera, not the helm. The boat keeps its throttle setting and continues moving while its shoreline data is available. Remote searches hold the boat in place. The heading dial shows true north and the second dial points to the nearest workshop. The terrain window follows the camera, truck or boat. A 3×3 detail grid sits inside a wider, lower-resolution elevation mesh. Moving vehicles preload the next strip of elevation tiles up to 12 seconds ahead (350 m maximum). Within 500 m, terrain vertices and wheel contacts sample the same cubic spline. Late elevation corrections ease in over about two seconds rather than stepping the ground under the wheels. Waterways and land cover are sampled from vector tiles; nearby buildings and trees are simplified procedural models. Coverage depends on local mapping and zoom. The boat’s moving wake is clipped to the same bank contours as the mapped water.
+
+The water level is estimated from mapped water classes and elevation, not a live gauge. Connected lakes and canals share one level per basin, and oceans use sea level. For mapped rivers, the renderer combines elevation samples in 120 m reaches along the channel, rejecting isolated spikes and fitting a gradual downhill profile. The boat, truck and bridge approaches use the same surface. Waves and wakes are local disturbances on top of it. Channels without a mapped river classification, very small tributaries and junctions are approximate.
 
 The map workers sample distance to the original polygon edges for smooth banks. Nearby water reflects visible opaque objects by tracing the screen depth buffer; rays that miss or leave the screen use a sky approximation. The blue-green body colour, foam and highlights respond to solar lighting. The launch and fording truck use the computed surface slope for local wake reflections.
 
@@ -173,7 +178,7 @@ Depth tiles load on background workers in a separate window of at most four tile
 | Drive | **E / Q** lower / lift the long-tail drive. **W / S** increase / decrease throttle. **A / D** swivel the motor. **R** rows even if the motor stalls. **Shift + R** rows backwards to clear a bank. |
 | Look | Boarding starts directly behind the stern, looking forward. Right-drag to orbit; scroll to zoom. Press **C** to detach or return to the boat. The camera follows the hull’s vertical motion and a damped share of its pitch and roll. |
 | Fish | Slow below 0.6 m/s and press **F** to cast. At the bite, press **Space** or left-click. Hold to reel, release to ease the tension. Keep the marker inside the gauge until the fish lands. **F** cancels. |
-| Return | Follow the upper-right compass (straight up is the bow). Within **6 m** of the mooring, click **Dock & Return** or press **Enter**. This cuts the engine and secures the boat. You can also do it immediately after boarding. |
+| Return | Return to the original mooring. The shared compass points to the nearest hangar, which may be different on long trips. Within **6 m** of the mooring, click **Dock** or press **Enter**. This cuts the engine and secures the boat. You can also do it immediately after boarding. |
 
 [![Canal launch at the slipway with the Dock & Return button at upper right](docs/screenshots/boat-docking.png)](docs/screenshots/boat-docking.png)
 
