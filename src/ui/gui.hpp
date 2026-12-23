@@ -132,6 +132,7 @@ struct EngineDashboardData {
         bool weatherValid = false;
          std::string weatherStatus = "WAITING FOR WEATHER";
         bool planetOverview = false;
+        bool freeCamera = false;
         std::size_t locationIndex = 0;
         std::size_t locationCount = 1;
     } world;

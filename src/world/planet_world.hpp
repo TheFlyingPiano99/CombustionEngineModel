@@ -55,19 +55,22 @@ struct WorkshopBearing {
     double radians = 0; // clockwise from true north
 };
 
-inline WorkshopBearing nearestWorkshop(Geodetic position) {
-    WorkshopBearing result;
+inline WorkshopBearing bearingTo(Geodetic position,Geodetic dest) {
     constexpr double rad = std::numbers::pi/180.;
     const double lat = position.latitude_deg*rad;
+    const double lon = (dest.longitude_deg-position.longitude_deg)*rad;
+    const double other = dest.latitude_deg*rad;
+    const double east = std::sin(lon)*std::cos(other);
+    const double north = std::cos(lat)*std::sin(other)-std::sin(lat)*std::cos(other)*std::cos(lon);
+    const double dot = std::sin(lat)*std::sin(other)+std::cos(lat)*std::cos(other)*std::cos(lon);
+    return {0,6371008.8*std::atan2(std::hypot(east,north),dot),std::atan2(east,north)};
+}
+
+inline WorkshopBearing nearestWorkshop(Geodetic position) {
+    WorkshopBearing result;
     for (std::size_t i=0;i<workshopLocations.size();++i) {
-        const auto dest = workshopLocations[i].coordinate;
-        const double lon = (dest.longitude_deg-position.longitude_deg)*rad;
-        const double other = dest.latitude_deg*rad;
-        const double east = std::sin(lon)*std::cos(other);
-        const double north = std::cos(lat)*std::sin(other)-std::sin(lat)*std::cos(other)*std::cos(lon);
-        const double dot = std::sin(lat)*std::sin(other)+std::cos(lat)*std::cos(other)*std::cos(lon);
-        const double distance = 6371008.8*std::atan2(std::hypot(east,north),dot);
-        if (distance<result.distance_m) result={i,distance,std::atan2(east,north)};
+        auto candidate=bearingTo(position,workshopLocations[i].coordinate);
+        if(candidate.distance_m<result.distance_m) result={i,candidate.distance_m,candidate.radians};
     }
     return result;
 }
@@ -161,6 +164,13 @@ inline std::array<double, 2> tileUv(TileKey tile, Geodetic point) {
 
 enum class MapLayer { elevation, coastline, hydrography, buildings };
 
+// Reject empty pixels and no-data sentinels before interpolation: mixing
+// even one RGB(0,0,0) corner into a valid sample can create a km-deep pit.
+inline constexpr float missingElevation = std::numeric_limits<float>::quiet_NaN();
+inline bool usableElevation(float h) {
+    return h>=-11000.f && h<=9000.f && h!=-9999.f;
+}
+
 struct TerrainTile {
     TileKey key{};
     int samplesPerSide = 0;
@@ -171,21 +181,51 @@ struct TerrainTile {
             && elevation_m.size() == std::size_t(samplesPerSide) * std::size_t(samplesPerSide);
     }
     float at(int x, int y) const {
-        if (!valid()) return 0;
+        if (!valid()) return missingElevation;
         x = std::clamp(x, 0, samplesPerSide - 1);
         y = std::clamp(y, 0, samplesPerSide - 1);
         return elevation_m[std::size_t(y * samplesPerSide + x)];
     }
     float sample(double u, double v) const {
-        const float x = float(u * (samplesPerSide - 1)), y = float(v * (samplesPerSide - 1));
+        return interpolate(u,v,false);
+    }
+    float seabed(double u,double v) const {
+        return interpolate(u,v,true);
+    }
+private:
+    float interpolate(double u,double v,bool bathymetry) const {
+        if(!valid()) return missingElevation;
+        const float x = float(std::clamp(u,0.,1.) * (samplesPerSide - 1));
+        const float y = float(std::clamp(v,0.,1.) * (samplesPerSide - 1));
         const int i = int(std::floor(x)), j = int(std::floor(y));
-        return std::lerp(std::lerp(at(i,j), at(i+1,j), x-i),
-                         std::lerp(at(i,j+1), at(i+1,j+1), x-i), y-j);
+        const float tx=x-i,ty=y-j;
+        float total=0,weight=0;
+        const auto add=[&](float h,float w) {
+            if(!usableElevation(h)) return;
+            // Terrarium includes ocean-floor depths. No exposed land is
+            // this low. Do not mix the abyss into a coastal terrain sample
+            // while the vector water tile is still in flight.
+            total+=w*(!bathymetry && h < -500.f ? 0.f : h);
+            weight+=w;
+        };
+        add(at(i,j),(1-tx)*(1-ty));
+        add(at(i+1,j),tx*(1-ty));
+        add(at(i,j+1),(1-tx)*ty);
+        add(at(i+1,j+1),tx*ty);
+        return weight>0 ? total/weight : missingElevation;
     }
 };
 
-inline float terrariumElevation(unsigned red, unsigned green, unsigned blue) {
-    return float(red * 256U + green + blue / 256.0 - 32768.0);
+inline float terrariumElevation(unsigned red, unsigned green, unsigned blue, unsigned alpha=255) {
+    const float h=float(red * 256U + green + blue / 256.0 - 32768.0);
+    return alpha && usableElevation(h) ? h : missingElevation;
+}
+
+// Approximate permanent mountain snow, not a live snow-cover observation.
+// Ease from high tropical summits to lower polar ridges in both hemispheres.
+inline float mountainSnowLine_m(double latitude_deg) {
+    const float t=std::clamp((float(std::abs(latitude_deg))-18.f)/55.f,0.f,1.f);
+    return std::lerp(4800.f,800.f,t*t*(3-2*t));
 }
 
 struct StreamPolicy {
@@ -198,11 +238,17 @@ struct StreamPolicy {
     static constexpr int outer = int(halfSpanTiles+.5f);
     // Worst alignment of 2*outer+1 fine tiles in four-tile parents.
     static constexpr int parentSpan = (2*outer+7)/4;
+    // The horizon uses z11 elevation and water silhouettes only. Leave
+    // the z13 scenery radius and its GPU atlas unchanged.
+    static constexpr float horizonScale = 2.f;
+    static constexpr float horizonHalfSpan = horizonScale*outerRadiusTiles+.5f;
+    static constexpr int horizonOuter = int(horizonHalfSpan+.5f);
+    static constexpr int horizonSpan = (2*horizonOuter+31)/16;
     double localRadius_m = 14000;
     double regionalRadius_m = 25000;
     int localZoom = 15;
     int regionalZoom = 10;
-    std::size_t maxVisibleTiles = 9 + parentSpan*parentSpan;
+    std::size_t maxVisibleTiles = 9 + parentSpan*parentSpan + horizonSpan*horizonSpan;
 };
 
 inline int terrainZoomForDistance(double cameraDistance_m, const StreamPolicy& policy = {}) {
@@ -253,25 +299,31 @@ public:
         tiles.insert(tiles.begin()+1,parent);
         // Rank parents by their nearest edge to the entire observer tile.
         // Work in unwrapped coordinates until the last step at the date line.
-        constexpr int outer=StreamPolicy::outer;
-        constexpr int span=StreamPolicy::parentSpan;
-        std::array<std::pair<int,TileKey>,span*span> nearby;
+        using Policy=StreamPolicy;
+        std::array<std::pair<int,TileKey>,Policy::parentSpan*Policy::parentSpan+
+                                            Policy::horizonSpan*Policy::horizonSpan> nearby;
         int count=0;
-        const int parentSide=side/4;
-        const int west=parent.x-(outer+3-middle.x%4)/4;
-        for(int y=std::max(0,middle.y-outer)/4; y<=std::min(side-1,middle.y+outer)/4; ++y) {
-            for(int x=west; x<=(middle.x+outer)/4; ++x) {
-                int dx=std::max({0,4*x-middle.x-1,middle.x-4*x-4});
-                int dy=std::max({0,4*y-middle.y-1,middle.y-4*y-4});
-                if(dx*dx+dy*dy>outer*outer) continue;
-                TileKey key{parent.zoom,(x%parentSide+parentSide)%parentSide,y};
-                if(key!=parent) nearby[count++]={dx*dx+dy*dy,key};
+        const auto addLevel=[&](int levels,int outer) {
+            const int scale=1<<levels, n=side/scale;
+            const int west=middle.x/scale-(outer+scale-1-middle.x%scale)/scale;
+            for(int y=std::max(0,middle.y-outer)/scale; y<=std::min(side-1,middle.y+outer)/scale; ++y) {
+                for(int x=west; x<=(middle.x+outer)/scale; ++x) {
+                    int dx=std::max({0,scale*x-middle.x-1,middle.x-scale*(x+1)});
+                    int dy=std::max({0,scale*y-middle.y-1,middle.y-scale*(y+1)});
+                    int d2=dx*dx+dy*dy;
+                    if(d2>outer*outer) continue;
+                    TileKey key{middle.zoom-levels,(x%n+n)%n,y};
+                    // Finish the nearest shoreline before distant relief.
+                    if(key!=parent) nearby[count++]={d2+(levels==4 ? 25 : 0),key};
+                }
             }
-        }
+        };
+        addLevel(2,Policy::outer);
+        if(middle.zoom>=4) addLevel(4,Policy::horizonOuter);
         std::sort(nearby.begin(),nearby.begin()+count);
         for(int i=0;i<count && tiles.size()<policy.maxVisibleTiles;++i) {
             const auto key=nearby[i].second;
-            if(side>=4*span || std::ranges::find(tiles,key)==tiles.end()) tiles.push_back(key);
+            if(side>=16*Policy::horizonSpan || std::ranges::find(tiles,key)==tiles.end()) tiles.push_back(key);
         }
         return tiles;
     }
@@ -334,6 +386,16 @@ public:
     void resetDelivery() {
         const std::scoped_lock lock(mutex);
         delivered.clear();
+    }
+
+    // A successful HTTP transfer may still contain an invalid image. Let
+    // the usual worker retry it, rather than pinning a bad cache entry.
+    void rejectDelivery(TileKey tile) {
+        const std::scoped_lock lock(mutex);
+        if(!delivered.erase(tile)) return;
+        cache.erase(tile);
+        if(wanted.contains(tile))
+            retryAfter[tile]=std::chrono::steady_clock::now()+std::chrono::seconds(10);
     }
 
     // Drop payloads and queued work outside the active bubble. An in-flight

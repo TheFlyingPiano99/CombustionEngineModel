@@ -51,6 +51,32 @@ void testFishing() {
 }
 
 void testWater() {
+    {
+        workshop::CanalWater waves({7,0});
+        waves.time=1800000000.;
+        waves.setDepth(.35f);
+        const auto shallow=waves.waves.modes[0];
+        const float phase=waves.phaseAt(shallow);
+        waves.setDepth(4200);
+        const auto deep=waves.waves.modes[0];
+        require(deep.omega>shallow.omega && deep.depthGain>shallow.depthGain &&
+                std::abs(std::remainder(waves.phaseAt(deep)-phase,6.2831853f))<.0001f,
+                "Changing bathymetry must change dispersion without teleporting wave crests");
+        for(auto wind:{workshop::Breeze{0,-7},{7,0},{-7,0},{0,7}}) {
+            waves.waves.drive(wind,1);
+            float energy=0;
+            for(int i=workshop::CanalWaves::swellCount;i<int(waves.waves.modes.size());++i) {
+                auto m=waves.waves.modes[i];
+                energy+=m.amplitude*(m.kx*wind.x+m.ky*wind.y);
+            }
+            require(energy>0,"All compass directions must generate downwind ripples");
+        }
+        waves.follow(20000,45);
+        waves.impulse(20000,45,20,0);
+        float impulse=waves.sample(20000,45).u;
+        waves.translate(-20000,-45);
+        require(impulse>0 && waves.sample(0,0).u==impulse,"Rebasing must carry the wake with the launch");
+    }
     workshop::CanalWater water;
     workshop::CanalWater weak({0,.6f}), strong({0,1.2f});
     require(strong.waves.peakPeriod > weak.waves.peakPeriod &&
@@ -91,6 +117,13 @@ int main(int argc,char** argv) try {
     testWater();
     Boat b;
     auto d=engine_document::load<float>(argv[1]);
+    {
+        Boat reverse;
+        reverse.install(d);
+        reverse.board();
+        for(int i=0;i<15;++i) reverse.advance(.04f,{.backPaddle=true});
+        require(reverse.y<-.01f,"Back rowing must let the launch pull away from shore");
+    }
     b.install(d);
     auto bench=d.assemble(d.design);
     bench.setStarterEngaged(true);

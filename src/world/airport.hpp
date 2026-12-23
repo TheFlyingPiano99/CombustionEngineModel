@@ -97,45 +97,54 @@ public:
         }
     }
 
+    // Work in unwrapped tile pixels even if opposite ends straddle 180°.
+    static std::pair<float,float> pixel(TileKey key,Geodetic geo) {
+        const auto k=tileFor(geo,key.zoom);
+        const auto uv=tileUv(k,geo);
+        return {float(std::remainder(k.x-key.x+uv[0],double(tileSide(key.zoom)))*512),
+                float((k.y-key.y+uv[1])*512)};
+    }
+
+    void nearby(TileKey key,auto visit) const {
+        const auto cell=tileFor(tileCenter(key),zoom);
+        const int n=tileSide(zoom);
+        for(int j=-1;j<=1;++j) for(int i=-1;i<=1;++i) {
+            auto it=buckets.find({zoom,(cell.x+i+n)%n,cell.y+j});
+            if(it!=buckets.end()) for(const auto& r:it->second) visit(r);
+        }
+    }
+
     // Project the published thresholds onto the mapped centreline. A runway
     // may span many tiles; a clipped tile edge is never a new threshold.
     void match(TileKey key,float ax,float ay,float bx,float by,float scale,Paint& paint) const {
-        const auto center=tileCenter(key);
-        const auto cell=tileFor(center,zoom);
-        const int n=tileSide(zoom);
         float dx=bx-ax,dy=by-ay,len=std::hypot(dx,dy);
         if(len<.01f) return;
         dx/=len; dy/=len;
         const auto project=[&](Geodetic geo) {
-            auto k=tileFor(geo,key.zoom);
-            auto uv=tileUv(k,geo);
-            float x=float(std::remainder(k.x-key.x+uv[0],double(tileSide(key.zoom)))*512)-ax;
-            float y=float((k.y-key.y+uv[1])*512)-ay;
+            auto [x,y]=pixel(key,geo);
+            x-=ax;
+            y-=ay;
             return std::pair{(x*dx+y*dy)*scale,(x*dy-y*dx)*scale};
         };
         float best=65;
-        for(int j=-1;j<=1;++j) for(int i=-1;i<=1;++i) {
-            auto it=buckets.find({zoom,(cell.x+i+n)%n,cell.y+j});
-            if(it==buckets.end()) continue;
-            for(const auto& r:it->second) {
-                auto [a,u]=project(r.a);
-                auto [b,v]=project(r.b);
-                bool reverse=a>b;
-                if(reverse) std::swap(a,b);
-                float score=std::abs(u)+std::abs(v);
-                if(score>=best || b-a<100 || a>120 || b<len*scale-120 ||
-                   std::abs(u-v)>.05f*(b-a) || r.displacedA+r.displacedB>=b-a) continue;
-                best=score;
-                paint.first=reverse ? r.high : r.low;
-                paint.second=reverse ? r.low : r.high;
-                paint.fromStart=-a-(reverse ? r.displacedB : r.displacedA);
-                paint.toEnd=b-(reverse ? r.displacedA : r.displacedB);
-                if(r.width>=5) paint.width=int(std::round(r.width));
-                paint.unpaved=r.unpaved;
-                paint.lighted=r.lighted;
-                paint.surveyed=true;
-            }
-        }
+        nearby(key,[&](const Runway& r) {
+            auto [a,u]=project(r.a);
+            auto [b,v]=project(r.b);
+            bool reverse=a>b;
+            if(reverse) std::swap(a,b);
+            float score=std::abs(u)+std::abs(v);
+            if(score>=best || b-a<100 || a>120 || b<len*scale-120 ||
+               std::abs(u-v)>.05f*(b-a) || r.displacedA+r.displacedB>=b-a) return;
+            best=score;
+            paint.first=reverse ? r.high : r.low;
+            paint.second=reverse ? r.low : r.high;
+            paint.fromStart=-a-(reverse ? r.displacedB : r.displacedA);
+            paint.toEnd=b-(reverse ? r.displacedA : r.displacedB);
+            if(r.width>=5) paint.width=int(std::round(r.width));
+            paint.unpaved=r.unpaved;
+            paint.lighted=r.lighted;
+            paint.surveyed=true;
+        });
     }
 };
 } // namespace world::aviation

@@ -286,7 +286,8 @@ void main() {
                       dot(r,vec3(blend.forwardX,blend.forwardY,blend.forwardZ)));
         float z=viewDepth(depth,blend.nearMeters);
         vec4 hit=traceWater(scene,sceneDepth,z,dir,blend.nearMeters);
-        background=waterLight(ray,n,surface.z,hit);
+        float packed=round(surface.z);
+        background=waterLight(ray,n,floor(packed/64.)/31.,hit,mod(packed,64.)/63.);
     } else background=inkAndContact(p,surface.rgb);
     if(depth<1. && abs(surface.a)>1.)
         background=mix(background,atmosphereSky(ray),abs(surface.a)-1.);

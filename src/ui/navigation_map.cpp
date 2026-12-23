@@ -450,8 +450,7 @@ void Map::draw(workshop_ui::Canvas& canvas,float w,float h,world::Geodetic posit
     text("MAP",{21,12},23,accent);
     text(status,{90,16},15,paper);
     rectangle({0,h-54,w,54},ink);
-    text("DRAG / ARROWS  PAN     WHEEL / +/-  ZOOM     HOME  FOLLOW     M / ESC  CLOSE",{21,h-46},15,paper);
-    text("OpenFreeMap / (c) OpenMapTiles / Data (c) OpenStreetMap contributors",{21,h-22},12,accent);
+    text("DRAG / ARROWS  PAN     WHEEL / +/-  ZOOM     HOME  FOLLOW     M / ESC  CLOSE",{21,h-35},15,paper);
     const double meters=40075016.69*std::cos(geo.latitude_deg*std::numbers::pi/180.)/view.scale();
     double length=std::pow(10.,std::floor(std::log10(150*meters)));
     if (5*length<=150*meters) length*=5;

@@ -24,6 +24,7 @@ layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
     vec4 lunarNorth;
     vec4 wakeBounds;        // moving solver patch, min.xy and max.xy in metres
     vec4 rooms;             // local hour, darkness, evening flag, local day
+    vec4 terrainRange;      // xy: coarse terrain fade start and end, z: local snowline in metres
 } lighting;
 
 #ifdef MAPPED_WATER
@@ -188,13 +189,25 @@ float rainRings(vec2 metres) {
     return min(.85,sum)*(.48+.48*rain)*(1.-smoothstep(.035,.13,pixelWidth));
 }
 
+// A narrow channel can fit between two dry mesh vertices. Use the
+// sub-cell bank distance for the shallows even in that case.
+float localDepth(float gridDepth,float bank) {
+    float channel=mix(1.6,gridDepth,smoothstep(.0,.5,gridDepth));
+    return mix(.25,max(.4,channel),smoothstep(.0,28.,bank));
+}
+float depthTint(float depth) { return 1.-exp(-.19*depth); }
+
 // Differentiate the solver's Fourier modes in metres, not scene units.
-vec3 waterNormal(vec3 p) {
+// Match CanalWaves::setDepth; capillary modes are already deep-water
+// waves even at the minimum modelled depth.
+vec3 waterNormal(vec3 p,float depth) {
     vec2 slope=vec2(0);
+    float gain=.55+.65*(1.-exp(-.32*depth));
     for (int i=0;i<8;i++) {
         vec4 m=lighting.canalWaves[i];
         float phase=dot(m.xy,p.xy)+m.z;
-        slope+=m.xy*m.w*cos(phase)*(1.-smoothstep(.65,2.7,fwidth(phase)));
+        float shoal=i<3 ? sqrt(tanh(length(m.xy)*lighting.skyColor.w*depth)) : 1.;
+        slope+=m.xy*m.w*gain*shoal*cos(phase)*(1.-smoothstep(.65,2.7,fwidth(phase)));
     }
     return normalize(vec3(-slope*lighting.skyColor.w,1));
 }
@@ -244,14 +257,15 @@ vec4 traceWater(sampler2D colorMap, sampler2D depthMap, float z, vec3 delta, flo
     return vec4(0);
 }
 
-vec3 waterLight(vec3 incident, vec3 n, float foam, vec4 hit) {
+vec3 waterLight(vec3 incident, vec3 n, float foam, vec4 hit,float tint) {
     vec3 sun=lighting.skyDirection.xyz;
     vec3 r=reflect(incident,n);
     float grazing=1.-clamp(dot(-incident,n),0.,1.);
     float fresnel=.022+.978*pow(grazing,5.);
     float day=smoothstep(-.14,.12,sun.z);
     vec3 irradiance=lighting.skyColor.rgb*(.25+.75*day);
-    vec3 body=mix(vec3(.026,.225,.29),vec3(.07,.38,.38),grazing)*irradiance;
+    vec3 body=mix(vec3(.14,.46,.39),vec3(.012,.112,.225),tint);
+    body=mix(body,vec3(.07,.36,.38),grazing*.48)*irradiance;
     vec3 sky=mix(vec3(.68,.81,.89),vec3(.21,.46,.74),smoothstep(0.,.65,r.z))*irradiance;
     float shine=max(dot(r,sun),0.);
     sky+=irradiance*smoothstep(-.035,.04,sun.z)*(4.*pow(shine,380.)+.28*pow(shine,24.));

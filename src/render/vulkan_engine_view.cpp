@@ -150,8 +150,9 @@ namespace {
         Vector4 canalWaves[workshop::CanalWaves::swellCount + workshop::CanalWaves::rippleCount];
         Vector4 equatorX, equatorY, pole, moon, lunarNorth, wakeBounds;
         Vector4 rooms;
+        Vector4 terrainRange; // xy: coarse fade in scene units, z: local snowline in metres
     };
-    static_assert(sizeof(LightingUniform) == 464 + 15*sizeof(Vector4));
+    static_assert(sizeof(LightingUniform) == 464 + 16*sizeof(Vector4));
     static_assert(EngineScene::maxFlameLights == maxFlameLights);
 
     struct GpuTexture {
@@ -210,7 +211,16 @@ struct VulkanEngineView::Impl {
     vk::UniqueDeviceMemory mapMemory;
     vk::UniqueBuffer mapBuffer;
     world::MapWindow uploadedMaps{};
+    world::HorizonWindow horizonMaps{}, uploadedHorizon{};
     static constexpr std::size_t mapBytes = world::MapTile::slotWords*sizeof(std::uint32_t);
+    static constexpr std::size_t coverBytes = world::MapTile::coverWords*sizeof(std::uint32_t);
+    static constexpr std::size_t detailBytes = mapBytes*std::tuple_size_v<world::MapWindow>;
+    world::AirportAtlas airports;
+    decltype(airports.tiles) uploadedAirports{};
+    static constexpr std::size_t airportOffset = detailBytes+coverBytes*std::tuple_size_v<world::HorizonWindow>;
+    static constexpr std::size_t airportBytes = world::AirportAtlas::slotWords*sizeof(std::uint32_t);
+    static constexpr std::size_t atlasBytes = airportOffset+sizeof(airports.directory)+
+                                             airportBytes*std::tuple_size_v<decltype(airports.tiles)>;
     Vector2 cloudDrift{};
     vk::DeviceSize terrainCapacity = 0;
     std::uint64_t uploadedTerrain = 0;
@@ -327,7 +337,7 @@ struct VulkanEngineView::Impl {
     workshop::CameraMotion cameraMotion;
     bool profiling = false;
     bool canUndo = false, canRedo = false;
-    bool showHistory() const { return !profiling && scene.getXRay() && (canUndo || canRedo); }
+    bool showHistory() const { return !freeCamera && !profiling && scene.getXRay() && (canUndo || canRedo); }
     Rectangle historyButton(bool redo) const { return {chromeWidth - (redo ? 108 : 204), 60, 90, 30}; }
     float boatOrbit = 0, boatHeight = .36f, boatZoom = 9.4f;
     Vector3 cameraUp{0,0,1};
@@ -551,6 +561,7 @@ struct VulkanEngineView::Impl {
         if (enabled && freeCamera) {
             if (scene.remoteFlight()) scene.setFlightOrigin(std::nullopt);
             freeCamera = false;
+            updateTitle();
             cameraReady = false;
         }
         planetMode = enabled;
@@ -563,6 +574,9 @@ struct VulkanEngineView::Impl {
     }
 
     void toggleFreeCamera() {
+        chromeCapture=panelCapture=dragging=clickCandidate=false;
+        floorDrag.reset();
+        tuningRadio=adjustingVolume=false;
         freeCamera = !freeCamera;
         if (freeCamera) {
             if (planetMode) {
@@ -582,13 +596,13 @@ struct VulkanEngineView::Impl {
             freeYaw = std::atan2(freeForward.y, freeForward.x);
             freePitch = std::asin(std::clamp(freeForward.z, -1.0f, 1.0f));
             freeSpeed_m_s = 35.0f;
-            dragging = clickCandidate = false;
             cameraReady = true;
         } else {
             if (scene.remoteFlight()) scene.setFlightOrigin(std::nullopt);
-            dragging = clickCandidate = false;
             cameraReady = false;
-            cameraMotion.redirect();
+            // The boat may have travelled far from the last chase pose.
+            if(scene.boat.aboard) cameraMotion={};
+            else cameraMotion.redirect();
         }
         updateTitle();
     }
@@ -623,9 +637,10 @@ struct VulkanEngineView::Impl {
                  {x + 283, 18, 74, 34}, {x + 365, 18, 104, 34}}};
     }
 
+    std::size_t firstMenu() const { return freeCamera ? workshopMenus.size()-1 : 0; }
     std::array<Rectangle, workshopMenus.size()> workshopMenuButtons() const {
         return {{{18, 18, 87, 34}, {113, 18, 76, 34}, {197, 18, 82, 34}, {287, 18, 104, 34},
-                 {399, 18, 76, 34}, {483, 18, 120, 34}, {609, 18, 76, 34}}};
+                 {399, 18, 76, 34}, {483, 18, 120, 34}, {freeCamera ? 18.f : 609.f, 18, 76, 34}}};
     }
 
     Vector2 chromeMouse() const {
@@ -864,7 +879,7 @@ struct VulkanEngineView::Impl {
             applyCursor();
             return input;
         }
-        if (profiling && !mainMenu && (escape || CheckCollisionPointRec(mouse, stopCapture()))) {
+        if (profiling && !mainMenu && !freeCamera && (escape || CheckCollisionPointRec(mouse, stopCapture()))) {
             uiInput.cursor = MOUSE_CURSOR_POINTING_HAND;
             if (escape || leftClick) {
                 EngineControlInput input;
@@ -895,6 +910,7 @@ struct VulkanEngineView::Impl {
         }
 
         workshop_ui::Frame scope(consoleCanvas, uiInput);
+        if(freeCamera) scene.observeLaunch(seconds,freeEye);
         if (gui.placeSearch.active) {
             EngineControlInput input;
             chromeCanvas.bounds = {0, 0, chromeWidth, chromeHeight};
@@ -915,7 +931,7 @@ struct VulkanEngineView::Impl {
                                     (windowMouse.y-lastWindowMouse.y)*chromeHeight/windowHeight};
                 chart.controls(uiInput,mouse,delta,chartPosition());
             }
-            if (scene.boat.aboard) {
+            if (scene.boat.aboard && !freeCamera) {
                 scene.advanceLaunch(seconds,{});
                 scene.fishing.advance(seconds,scene.boat.groundSpeed(),false,false,false);
             }
@@ -930,12 +946,22 @@ struct VulkanEngineView::Impl {
             gui.cancelInteraction();
             return {};
         }
-        if (scene.boat.aboard) {
+        // Flight owns the movement keys regardless of where it began.
+        // Leave the boarding state and chase camera settings intact.
+        if(!uiInput.escapeReserved && uiInput.pressed[GLFW_KEY_C]) {
+            for(auto menu:workshopMenus)
+                if(gui.workshopMenuOpen(menu)) gui.toggleWorkshopMenu(menu);
+            gui.cancelInteraction();
+            toggleFreeCamera();
+            applyCursor();
+            return {};
+        }
+        if (scene.boat.aboard && !freeCamera) {
             if (cameraMotion.moving()) {
                 scene.advanceLaunch(seconds, {});
                 return {};
             }
-            const bool near = scene.boat.nearDock();
+            const bool near = !scene.offshoreFrame() && scene.boat.nearDock();
             const bool dock = near && CheckCollisionPointRec(mouse,dockButton());
             if (dock) uiInput.cursor = MOUSE_CURSOR_POINTING_HAND;
             if (near && ((dock && leftClick) || uiInput.pressed[KEY_ENTER] || uiInput.pressed[KEY_KP_ENTER])) {
@@ -950,7 +976,8 @@ struct VulkanEngineView::Impl {
                 const auto& key = uiInput.keys;
                 const auto& hit = uiInput.pressed;
                 scene.advanceLaunch(seconds, {float(key[KEY_W]-key[KEY_S]),float(key[KEY_A]-key[KEY_D]),
-                    float(key[KEY_E]-key[KEY_Q]),hit[KEY_P],hit[KEY_K],key[KEY_R]});
+                    float(key[KEY_E]-key[KEY_Q]),hit[KEY_P],hit[KEY_K],key[KEY_R],
+                    key[KEY_R] && (key[KEY_LEFT_SHIFT] || key[KEY_RIGHT_SHIFT])});
                 scene.fishing.advance(seconds,scene.boat.groundSpeed(),hit[KEY_F],hit[KEY_SPACE] || leftClick,
                                       key[KEY_SPACE] || leftHeld);
             }
@@ -958,10 +985,8 @@ struct VulkanEngineView::Impl {
             return {};
         }
         auto newAnchor = anchor;
-        if (!uiInput.escapeReserved) {
+        if (!uiInput.escapeReserved && !freeCamera) {
             if (uiInput.pressed[GLFW_KEY_F]) newAnchor = nextAnchor(anchor);
-            if (uiInput.pressed[GLFW_KEY_G]) setPlanetMode(!planetMode);
-            if (uiInput.pressed[GLFW_KEY_C]) toggleFreeCamera();
             if (uiInput.pressed[GLFW_KEY_O]) scene.setWing(!scene.getWing());
             if (uiInput.pressed[GLFW_KEY_L]) scene.setSmokeLines(!scene.getSmokeLines());
             if (uiInput.pressed[GLFW_KEY_X]) {
@@ -970,11 +995,12 @@ struct VulkanEngineView::Impl {
             }
             if (uiInput.pressed[GLFW_KEY_J] && scene.getCharacterModel()) scene.setClothSkirt(!scene.getClothSkirt());
         }
+        if (!uiInput.escapeReserved && !scene.boat.aboard && uiInput.pressed[GLFW_KEY_G]) setPlanetMode(!planetMode);
         bool overChrome = false;
         const auto nav = navigation();
         for (std::size_t i = 0; i < nav.size(); ++i) {
             const auto button = Toolbar(i);
-            if ((!overlaysVisible && button != Toolbar::visibility) || !CheckCollisionPointRec(mouse, nav[i])) continue;
+            if (((!overlaysVisible || freeCamera) && button != Toolbar::visibility) || !CheckCollisionPointRec(mouse, nav[i])) continue;
             overChrome = true;
             if (leftClick && !panelCapture) {
                 chromeCapture = true;
@@ -992,7 +1018,7 @@ struct VulkanEngineView::Impl {
             setAnchor(newAnchor);
             gui.cancelInteraction();
         }
-        if (overlaysVisible && dialogue.active() && !panelCapture && !dragging && !floorDrag) {
+        if (!freeCamera && overlaysVisible && dialogue.active() && !panelCapture && !dragging && !floorDrag) {
             const auto box = dialogue_ui::panel(chromeWidth, chromeHeight);
             const bool overMessage = CheckCollisionPointRec(mouse, box);
             const bool advance = !uiInput.escapeReserved &&
@@ -1027,7 +1053,7 @@ struct VulkanEngineView::Impl {
                 }
             }
             const auto menus = workshopMenuButtons();
-            for (std::size_t i = 0; i < menus.size(); ++i) {
+            for (std::size_t i = firstMenu(); i < menus.size(); ++i) {
                 if (!CheckCollisionPointRec(mouse, menus[i])) continue;
                 overChrome = true;
                 if (leftClick) {
@@ -1286,19 +1312,23 @@ struct VulkanEngineView::Impl {
         constexpr Color ink{24,43,48,231}, paper{250,231,184,255}, gold{248,178,86,255};
         char label[180];
         rectangle({18,18,590,40},ink);
-        std::snprintf(label,sizeof(label),"BOAT   /   %.1f KM/H    %.0f RPM    THR %.0f%%    FISH %d",
-                      3.6f*b.groundSpeed(),b.rpm,100*b.throttle,game.caught);
+        const auto depth=scene.boatDepth();
+        const char* source=depth.source==world::Sounding::lakeMean ? "LAKE AVG" :
+                           depth.source==world::Sounding::bathymetry ? "DEPTH" : "EST.";
+        std::snprintf(label,sizeof(label),"%.1f KM/H   %.0f RPM   THR %.0f%%   FISH %d   %s %.1f M",
+                      3.6f*b.groundSpeed(),b.rpm,100*b.throttle,game.caught,source,depth.meters);
         text(label,{32,29},17,paper);
         if (scene.waitingForWater()) {
             rectangle({18,60,590,36},ink);
             text("Waiting for shoreline data - position held",{32,69},17,gold);
         }
         const auto box=dockButton();
-        if (b.nearDock()) {
+        if (!scene.offshoreFrame() && b.nearDock()) {
             button(box,"DOCK & RETURN   [ENTER]",true,20);
         } else {
             // Bow-up compass: port is left regardless of the chase camera.
-            const float turn=std::remainder(std::atan2(-b.y,Boat::dockX-b.x)-b.heading,6.283185f);
+            const auto home=scene.berthBearing();
+            const float turn=std::remainder(1.57079633f-float(home.radians)-b.heading,6.283185f);
             rectangle(box,ink);
             const Vector2 centre{box.x+36,box.y+32};
             circleLines(int(centre.x),int(centre.y),23,gold);
@@ -1308,16 +1338,16 @@ struct VulkanEngineView::Impl {
             };
             line(compass(0,-14),compass(0,17),3,gold);
             for (float side : {-1.f,1.f}) line(compass(0,17),compass(8*side,5),3,gold);
-            std::snprintf(label,sizeof(label),"HANGAR  %.0f M   %s %.0f DEG",b.dockDistance(),
+            std::snprintf(label,sizeof(label),"HANGAR  %.0f M   %s %.0f DEG",home.distance_m,
                           turn>0 ? "LEFT" : "RIGHT",std::abs(turn)*57.296f);
             text(label,{box.x+74,box.y+10},16,paper);
             std::snprintf(label,sizeof(label),"WITHIN %.0f M: ENTER TO DOCK",Boat::dockRadius);
             text(label,{box.x+74,box.y+37},15,gold);
         }
         rectangle({cx-485,bottom,970,78},ink);
-        centered("P  PULL START    K  STOP    W / S  THROTTLE    A / D  STEER    E / Q  LOWER / RAISE SHAFT    R  ROW",
+        centered("P  START   K  STOP   W/S  THROTTLE   A/D  STEER   E/Q  SHAFT   R  ROW   SHIFT+R  BACK ROW",
                  cx,bottom+12,16,paper);
-        centered("F  CAST / CANCEL WHEN SLOW    SPACE  STRIKE / REEL    RIGHT DRAG  LOOK    WHEEL  ZOOM    M  MAP",
+        centered("F  CAST / CANCEL    SPACE  REEL    RIGHT DRAG  LOOK    WHEEL  ZOOM    M  MAP    C  FREE CAMERA",
                  cx,bottom+41,15,gold);
         if (game.state == Fish::stowed) return;
         const float y=bottom-104;
@@ -1398,7 +1428,7 @@ struct VulkanEngineView::Impl {
             assemblyDesk->draw(chromeCanvas,chromeWidth,chromeHeight,plateAspect,plateReady);
             return;
         }
-        const auto active = station();
+        const auto active = freeCamera ? std::nullopt : station();
         if (!scene.workshopDetailed()) {
             consoleCanvas.vertices.clear();
             deskCanvas.vertices.clear();
@@ -1458,12 +1488,16 @@ struct VulkanEngineView::Impl {
             centered("COMBUSTION ENGINE", cx, top, titleSize, ivory);
             centered("MODEL", cx, top + titleSize + 3, titleSize, ivory);
             line({cx - divider, top + 2 * titleSize + 28}, {cx + divider, top + 2 * titleSize + 28}, 1, copper);
-            centered("AVIATION WORKSHOP / ENGINE TEST STAND", cx, top + 2 * titleSize + 47, 17, mutedIvory);
+            if (!freeCamera && !scene.boat.aboard)
+                centered("AVIATION WORKSHOP / ENGINE TEST STAND", cx, top + 2 * titleSize + 47, 17, mutedIvory);
             const auto buttons = menuButtons();
-            button(buttons[0], enteredWorkshop ? "RESUME WORKSHOP" : "ENTER WORKSHOP", true, 18);
+            button(buttons[0], enteredWorkshop ? "RESUME" : "ENTER WORKSHOP", true, 18);
             button(buttons[1], "EXIT", false, 16);
             centered(enteredWorkshop ? "PAUSED  /  ENTER TO RESUME" : "ENTER TO START",
                      cx, chromeHeight - 76, 13, mutedIvory);
+            if (enteredWorkshop)
+                centered("OpenFreeMap / (c) OpenMapTiles / Data (c) OpenStreetMap contributors / Photon",
+                         cx, chromeHeight - 48, 12, mutedIvory);
         } else if (scene.boat.aboard && !freeCamera) {
             if (cameraReady) drawBoatHud(button, centered);
         } else {
@@ -1473,29 +1507,31 @@ struct VulkanEngineView::Impl {
                 gui.drawWorkshopMenus(data);
                 uiInput.mouse = previousMouse;
                 const auto menus = workshopMenuButtons();
-                for (std::size_t i = 0; i < menus.size(); ++i) {
+                for (std::size_t i = firstMenu(); i < menus.size(); ++i) {
                     button(menus[i], workshopCaptions[i], gui.workshopMenuOpen(workshopMenus[i]), 15);
                 }
-                button(nav[0], "ENGINE", anchor == Anchor::engine, 15);
-                if (!profiling) {
-                    button(nav[1], "CONSOLE", anchor == Anchor::console, 15);
-                    button(nav[2], "DESK", anchor == Anchor::desk, 15);
-                } else centered("TEST IN PROGRESS", nav[1].x+86, 28, 14, copper);
-                button(nav[3], "RADIO", anchor == Anchor::radio, 15);
-                if (showHistory()) {
-                    for (bool redo : {false, true}) {
-                        const auto box = historyButton(redo);
-                        const auto* label = redo ? "REDO" : "UNDO";
-                        if (redo ? canRedo : canUndo) button(box, label, false, 15);
-                        else {
-                            rectangle(box, {29, 36, 38, 220});
-                            centered(label, box.x + box.width/2, box.y + 8, 15, {133, 138, 132, 255});
+                if (!freeCamera) {
+                    button(nav[0], "ENGINE", anchor == Anchor::engine, 15);
+                    if (!profiling) {
+                        button(nav[1], "CONSOLE", anchor == Anchor::console, 15);
+                        button(nav[2], "DESK", anchor == Anchor::desk, 15);
+                    } else centered("TEST IN PROGRESS", nav[1].x+86, 28, 14, copper);
+                    button(nav[3], "RADIO", anchor == Anchor::radio, 15);
+                    if (showHistory()) {
+                        for (bool redo : {false, true}) {
+                            const auto box = historyButton(redo);
+                            const auto* label = redo ? "REDO" : "UNDO";
+                            if (redo ? canRedo : canUndo) button(box, label, false, 15);
+                            else {
+                                rectangle(box, {29, 36, 38, 220});
+                                centered(label, box.x + box.width/2, box.y + 8, 15, {133, 138, 132, 255});
+                            }
                         }
                     }
-                }
-                if (data.incomplete) {
-                    rectangle({18, 60, 341, 30}, {29, 36, 38, 235});
-                    text("INCOMPLETE DESIGN / SIMULATION PAUSED", {28, 68}, 14, copper);
+                    if (data.incomplete) {
+                        rectangle({18, 60, 341, 30}, {29, 36, 38, 235});
+                        text("INCOMPLETE DESIGN / SIMULATION PAUSED", {28, 68}, 14, copper);
+                    }
                 }
                 const char* tip = anchor == Anchor::desk ? "DESK / ENGINE SYSTEMS DRAWING"
                                 : anchor == Anchor::console ? "CONSOLE / LIVE ENGINE INSTRUMENTS"
@@ -1519,24 +1555,18 @@ struct VulkanEngineView::Impl {
                 if (dialogue.active() && !freeCamera) {
                     dialogue_ui::draw(dialogue, dialogue_ui::panel(chromeWidth, chromeHeight), chromeMouse(),
                                       !scene.getCharacterModel());
-                } else if (!profiling) {
+                } else if (freeCamera || !profiling) {
                     const float tipWidth = textWidth(tip, 14);
                     rectangle({18, chromeHeight - 43, tipWidth + 20, 27}, {29, 36, 38, 222});
                     text(tip, {28, chromeHeight - 36}, 14, ivory);
                 }
             }
             button(nav[std::size_t(Toolbar::visibility)], overlaysVisible ? "HIDE GUI" : "SHOW GUI", overlaysVisible, 15);
-            if (overlaysVisible && !dialogue.active() && anchor == Anchor::radio && radioOn && !radioMessage.empty()) {
+            if (!freeCamera && overlaysVisible && !dialogue.active() && anchor == Anchor::radio && radioOn && !radioMessage.empty()) {
                 text(radioMessage.c_str(), {28, chromeHeight - 68}, 14, ivory);
             }
         }
-        if (!mainMenu && !planetMode && overlaysVisible && !profiling) {
-            constexpr auto credits="OpenFreeMap / (c) OpenMapTiles / Data (c) OpenStreetMap contributors";
-            const float x=chromeWidth-textWidth(credits,12)-22;
-            rectangle({x-6,chromeHeight-66,chromeWidth-x-9,20},{18,29,33,200});
-            text(credits,{x,chromeHeight-62},12,mutedIvory);
-        }
-        if (profiling && !mainMenu) {
+        if (profiling && !mainMenu && !freeCamera) {
             const auto& run = data.capture;
             const auto& point = run.setting;
             const float x = chromeWidth / 2 - 300, y = chromeHeight - 100;
@@ -1574,19 +1604,24 @@ struct VulkanEngineView::Impl {
             for (int x = 0; x < tile.samplesPerSide; ++x) {
                 const auto* pixel = pixels + 4 * (x + image.width * y);
                 tile.elevation_m[std::size_t(y * tile.samplesPerSide + x)] =
-                    world::terrariumElevation(pixel[0], pixel[1], pixel[2]);
+                    world::terrariumElevation(pixel[0], pixel[1], pixel[2], pixel[3]);
             }
         }
         UnloadImage(image);
+        if(std::ranges::none_of(tile.elevation_m,world::usableElevation)) return {};
         return tile;
     }
 
     void updateTitle() {
+        if (freeCamera) {
+            glfwSetWindowTitle(window.get(), "Combustion Engine Model - Free camera: WASD/QE move, Shift boost, RMB look, M map, C return");
+            return;
+        }
         std::string title = "Combustion Engine Model - F: camera stations, O: flow obstacle "
                             + std::string(scene.getWing() ? "off" : "on") + ", L: smoke lines "
                             + std::string(scene.getSmokeLines() ? "off" : "on") + ", X: X-ray "
                             + std::string(scene.getXRay() ? "off" : "on") + ", C: free camera (WASD/QE, Shift, RMB)"
-                            + (freeCamera ? " [ON]" : " [OFF]") + ", drop a .vrm file to change the engineer";
+                            + ", drop a .vrm file to change the engineer";
         if (scene.getCharacterModel()) {
             title += ", J: cloth skirt " + std::string(scene.getClothSkirt() ? "off" : "on") + " - "
                      + scene.getAvatarName();
@@ -1892,7 +1927,7 @@ struct VulkanEngineView::Impl {
             *characterVertexShader, *characterPipelineLayout,
             {{}, 1, &characterBinding, uint32_t(characterAttributes.size()), characterAttributes.data()});
 
-        const auto bytes = mapBytes * uploadedMaps.size();
+        const auto bytes = atlasBytes;
         std::tie(mapBuffer,mapMemory) = hostBuffer(bytes,vk::BufferUsageFlagBits::eStorageBuffer);
         std::memset(device->mapMemory(*mapMemory,0,bytes),0,bytes);
         device->unmapMemory(*mapMemory);
@@ -1975,6 +2010,8 @@ struct VulkanEngineView::Impl {
         const auto& solar = light.sunDirection;
         u.skyDirection = {solar.x, solar.y, solar.z, planetMode ? 0.f : scene.loadRadius()};
         u.fadeStart = planetMode ? 0.f : scene.fadeStart();
+        u.terrainRange = {scene.fadeStart()*world::StreamPolicy::horizonScale,scene.terrainRadius(),
+                          scene.localSnowLine_m(),0};
         u.farMeters = cameraFar/test_stand::unitsPerMeter;
         u.skyColor = {light.skyColor.x, light.skyColor.y, light.skyColor.z, test_stand::unitsPerMeter};
         u.ambient = {light.ambient.x, light.ambient.y, light.ambient.z, scene.rainIntensity()};
@@ -2474,6 +2511,9 @@ struct VulkanEngineView::Impl {
 
     CameraPush cameraPush(Matrix& viewProjection) {
         const double aspect = double(frame->extent.width) / frame->extent.height;
+        // Keep the entire horizontal fade in front of the clip plane,
+        // with room for vertical relief and depth rounding at sea level.
+        const float reach=std::max(64000.f,1.25f*scene.terrainRadius());
         if (freeCamera) {
             // A tile can arrive after input but before this frame's draw.
             freeEye.z = std::max(freeEye.z, scene.terrainHeightAt(freeEye) + test_stand::unitsPerMeter);
@@ -2488,7 +2528,7 @@ struct VulkanEngineView::Impl {
             cameraUp = up;
             const auto view = MatrixLookAt(freeEye, Vector3Add(freeEye, forward), up);
             // Leave room beyond the horizontal fade for altitude and relief.
-            cameraFar = 64000.f + std::abs(freeEye.z);
+            cameraFar = reach + std::abs(freeEye.z);
             const auto projection = MatrixPerspective(2 * halfFov, aspect, 0.25, cameraFar);
             viewProjection = MatrixMultiply(view, projection);
             cameraReady = true;
@@ -2578,7 +2618,7 @@ struct VulkanEngineView::Impl {
         rayAspect = float(aspect);
         cameraReady = !cameraMotion.moving();
         const auto view = MatrixLookAt(eye, target, cameraUp);
-        cameraFar = distance + (planetMode ? 1400.f : 64000.f + std::abs(eye.z));
+        cameraFar = distance + (planetMode ? 1400.f : reach + std::abs(eye.z));
         const auto projection = MatrixPerspective(2 * halfFov, aspect, 0.10, cameraFar);
         viewProjection = MatrixMultiply(view, projection);
         return {MatrixToFloatV(viewProjection), {eye.x, eye.y, eye.z, 1}};
@@ -2690,7 +2730,7 @@ struct VulkanEngineView::Impl {
         shutter::Samples samples{};
         float subframePhase = 0;
         const double interval = havePreviousState ? state.time_s - previousState.time_s : 0.0;
-        if (!mainMenu && overlaysVisible && !profiling && !scene.boat.aboard) {
+        if (!mainMenu && !freeCamera && overlaysVisible && !profiling && !scene.boat.aboard) {
             if (!scene.getXRay() || !scene.getEngineerEnabled()) dialogue.endInspection();
             if (!scene.getEngineerEnabled() || !airflow || interval < 0 || state.model != previousState.model) {
                 dialogue.resetWind();
@@ -2814,12 +2854,11 @@ struct VulkanEngineView::Impl {
         // across frames instead of copying it through the moving scene mesh.
         const auto& terrain = scene.terrainVertices();
         const auto& maps = scene.getMapWindow();
-        if (uploadedMaps != maps) {
-            auto* dst = static_cast<unsigned char*>(device->mapMemory(*mapMemory,0,mapBytes*maps.size()));
+        if (uploadedMaps != maps || uploadedHorizon != horizonMaps || uploadedAirports!=airports.tiles) {
+            auto* dst = static_cast<unsigned char*>(device->mapMemory(*mapMemory,0,atlasBytes));
             for (std::size_t i=0;i<maps.size();++i) {
                 if (uploadedMaps[i]==maps[i]) continue;
                 auto* slot=dst+i*mapBytes;
-                constexpr auto coverBytes=world::MapTile::coverWords*sizeof(std::uint32_t);
                 if (maps[i] && !maps[i]->surface.empty()) std::memcpy(slot,maps[i]->surface.data(),coverBytes);
                 else if (maps[i]) std::transform(maps[i]->cover.begin(),maps[i]->cover.end(),slot,
                     [](unsigned char c){ return c==world::MapTile::water ? 255 : int(c); });
@@ -2832,8 +2871,26 @@ struct VulkanEngineView::Impl {
                     std::memset(slot+coverBytes,0,world::mvt::Routes::header*sizeof(std::uint32_t));
                 }
             }
+            for(std::size_t i=0;i<horizonMaps.size();++i) {
+                if(uploadedHorizon[i]==horizonMaps[i]) continue;
+                auto* slot=dst+detailBytes+i*coverBytes;
+                if(horizonMaps[i]) std::memcpy(slot,horizonMaps[i]->cover.data(),coverBytes);
+                else std::memset(slot,0,coverBytes);
+            }
+            if(uploadedAirports!=airports.tiles) {
+                auto* directory=dst+airportOffset;
+                std::memcpy(directory,airports.directory.data(),sizeof(airports.directory));
+                for(std::size_t i=0;i<airports.tiles.size();++i) {
+                    if(!airports.tiles[i] || uploadedAirports[i]==airports.tiles[i]) continue;
+                    const auto& records=airports.tiles[i]->transport;
+                    std::memcpy(directory+sizeof(airports.directory)+i*airportBytes,
+                                records.data(),records.size()*sizeof(std::uint32_t));
+                }
+                uploadedAirports=airports.tiles;
+            }
             device->unmapMemory(*mapMemory);
             uploadedMaps=maps;
+            uploadedHorizon=horizonMaps;
         }
         if (!planetMode && !terrain.empty() && uploadedTerrain != scene.terrainRevision()) {
             const auto size = terrain.size() * stride;
@@ -3111,9 +3168,10 @@ void VulkanEngineView::inspect(engine_document::MeasuredAssembly drawing, bool r
     impl->loadedPlate = -1;
 }
 bool VulkanEngineView::inMainMenu() const { return impl->mainMenu; }
+bool VulkanEngineView::inFreeCamera() const { return impl->freeCamera; }
 spatial::LaunchSound VulkanEngineView::launchSound() const {
     const auto& boat=impl->scene.boat;
-    if (!boat.aboard || !boat.ignition) return {};
+    if (!boat.aboard || !boat.ignition || remoteFlight()) return {};
     const auto centre=Vector3Scale(impl->scene.boatPosition(),1.f/test_stand::unitsPerMeter);
     const auto source=Vector3Add(centre,Vector3Transform(boat.motorPosition(),boat.rotation()));
     return {{source.x,source.y,source.z},
@@ -3140,15 +3198,20 @@ spatial::Listener VulkanEngineView::audioListener() const {
     const auto up = impl->freeCamera ? Vector3{0,0,1} : impl->cameraUp;
     auto right = Vector3Normalize(Vector3CrossProduct(forward,up));
     if (Vector3Length(right)<1e-4f) right={1,0,0};
+    const auto offset=impl->scene.offshoreFrame() ? impl->scene.terrainFrame().toLocal(workshopLocation())
+                                                  : world::LocalPosition{};
+    const auto atDock=[&](Vector3 p) {
+        return point(Vector3Add(p,{offset.east_m*u,offset.north_m*u,offset.up_m*u}),u);
+    };
     return {point(eye, u), point(right), point(forward), point(Vector3CrossProduct(right, forward)),
-            point(impl->surfaces[station].center, u), point(impl->surfaces[2].center, u),
-            {hall.hallMax.x / u + 3, 3, floor - .5f}, {-8, hall.hallMin.y / u + .7f, floor + 1},
-            point(impl->scene.getEngineerFocus(), u)};
+            atDock(impl->surfaces[station].center),atDock(impl->surfaces[2].center),
+            atDock({hall.hallMax.x+3*u,3*u,(floor-.5f)*u}),atDock({-8*u,hall.hallMin.y+.7f*u,(floor+1)*u}),
+            atDock(impl->scene.getEngineerFocus())};
 }
 
 workshop::SpeechCue VulkanEngineView::speechCue() const {
     auto cue = impl->dialogue.speech();
-    if (impl->mainMenu || !impl->overlaysVisible) cue.letter = 0;
+    if (impl->mainMenu || impl->freeCamera || !impl->overlaysVisible) cue.letter = 0;
     return cue;
 }
 
@@ -3172,10 +3235,10 @@ bool VulkanEngineView::remoteFlight() const { return impl->scene.remoteFlight();
 void VulkanEngineView::flyTo(world::Geodetic location) {
     if (!location.valid()) return;
     if (!impl->freeCamera) impl->toggleFreeCamera();
-    const auto local=world::LocalFrame(workshopLocation()).toLocal(location);
+    if(remoteFlight()) impl->scene.setFlightOrigin(std::nullopt);
+    const auto local=impl->scene.terrainFrame().toLocal(location);
     constexpr float u=test_stand::unitsPerMeter;
     if (std::hypot(local.east_m,local.north_m,local.up_m)<world::StreamPolicy{}.localRadius_m) {
-        if (remoteFlight()) impl->scene.setFlightOrigin(std::nullopt);
         impl->freeEye = {local.east_m*u,local.north_m*u,120*u};
     } else {
         impl->scene.setFlightOrigin(location);
@@ -3192,6 +3255,7 @@ void VulkanEngineView::flyTo(world::Geodetic location) {
 void VulkanEngineView::teleportWorkshop(std::size_t index) {
     impl->scene.teleportWorkshop(index,impl->stockLaunch);
     impl->freeCamera = impl->planetMode = false;
+    impl->updateTitle();
     impl->anchor = Impl::Anchor::engine;
     impl->azimuth = -1.22f;
     impl->elevation = .55f;
@@ -3205,8 +3269,12 @@ void VulkanEngineView::teleportWorkshop(std::size_t index) {
     impl->radioMessage.clear();
 }
 void VulkanEngineView::setWeather(world::WeatherSample reading) { impl->scene.setWeather(std::move(reading)); }
-void VulkanEngineView::setMapWindow(const world::MapWindow& maps,const world::MapWindow& detail) {
+void VulkanEngineView::setDepthWindow(const world::DepthWindow& depths) { impl->scene.setDepthWindow(depths); }
+void VulkanEngineView::setMapWindow(const world::MapWindow& maps,const world::MapWindow& detail,
+                                    const world::HorizonWindow& horizon) {
     impl->scene.setMapWindow(maps,detail);
+    impl->airports.select(detail);
+    impl->horizonMaps=horizon;
 }
 void VulkanEngineView::setChartSource(world::TileStreamService::Fetcher fetch) {
     impl->chart.fetch=std::move(fetch);
@@ -3214,8 +3282,11 @@ void VulkanEngineView::setChartSource(world::TileStreamService::Fetcher fetch) {
 world::TerrainTile VulkanEngineView::decodeElevationTile(world::TileKey tile, const std::string& png) {
     return Impl::decodeElevationTile(tile, png);
 }
-void VulkanEngineView::setElevationTile(world::TileKey tile, const std::string& png) {
-    impl->scene.setTerrainTile(decodeElevationTile(tile, png));
+bool VulkanEngineView::setElevationTile(world::TileKey tile, const std::string& png) {
+    auto decoded=decodeElevationTile(tile,png);
+    if(!decoded.valid()) return false;
+    impl->scene.setTerrainTile(std::move(decoded));
+    return true;
 }
 void VulkanEngineView::evictTerrainTiles(const std::vector<world::TileKey>& visible) {
     impl->terrainRequested = visible.size();

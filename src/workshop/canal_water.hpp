@@ -40,6 +40,11 @@ public:
         }
     }
 
+    // The local shallow-water solver only resolves short wake modes.
+    // Limit their active column to keep the explicit CFL step stable in
+    // deep water. Incident modes use the full finite-depth dispersion.
+    float activeDepth() const { return std::clamp(waves.waterDepth,.4f,3.5f); }
+
     // Only the disturbance is transported when the grid shifts. The incident
     // field is defined in world space including the newly uncovered cells.
     Cell sample(float x,float y) const { return interpolate((x-left())/dx,(y-bottom())/dx); }
@@ -52,12 +57,25 @@ public:
     Cell surface(float x,float y) const {
         auto w=sample(x,y);
         for (const auto& m : waves.modes) {
-            const float eta=m.amplitude*std::sin(m.kx*x+m.ky*y+phaseAt(m));
+            const float eta=m.amplitude*m.depthGain*std::sin(m.kx*x+m.ky*y+phaseAt(m));
             w.height+=eta;
             w.u+=m.kx*m.velocityScale*eta;
             w.v+=m.ky*m.velocityScale*eta;
         }
         return w;
+    }
+
+    void setDepth(float meters) {
+        const float old=waves.waterDepth;
+        waves.setDepth(meters,time);
+        if(old!=waves.waterDepth) updateIncident();
+    }
+    void translate(float east,float north) {
+        ox+=int(std::round(east/dx));
+        oy+=int(std::round(north/dx));
+        for(auto& m:waves.modes)
+            m.phase=float(std::remainder(m.phase-double(m.kx)*east-double(m.ky)*north,6.283185307179586));
+        updateIncident();
     }
 
     void follow(float x,float y) {
@@ -80,7 +98,7 @@ public:
         const int i=int(a),j=int(b);
         for (int r=0;r<=1;++r) for (int c=0;c<=1;++c) {
             auto& w=water[(j+r)*side+i+c];
-            const float scale=(c ? a-i : 1-(a-i))*(r ? b-j : 1-(b-j))/(1000*dx*dx*depth);
+            const float scale=(c ? a-i : 1-(a-i))*(r ? b-j : 1-(b-j))/(1000*dx*dx*activeDepth());
             w.u+=ix*scale; w.v+=iy*scale;
         }
     }
@@ -90,7 +108,8 @@ public:
     // limit is dx/sqrt(2*g*depth); take less than half that for bank cells.
     void advance(float dt) {
         while (dt>0) {
-            const float step=std::min(dt,.02f);
+            const float column=activeDepth();
+            const float step=std::min({dt,.02f,.5f*dx/std::sqrt(2*9.81f*column)});
             dt-=step;
             // Split the linear wave evolution from the nonlinear transport.
             // Advect the TOTAL velocity and elevation, including the waves.
@@ -120,7 +139,7 @@ public:
             for (int j=1;j<side-1;++j) for (int i=1;i<side-1;++i) {
                 auto& w=water[j*side+i];
                 const float div=(w.u-at(i-1,j).u+w.v-at(i,j-1).v)/dx;
-                w.height=std::clamp(w.height-step*depth*div,-.25f,.25f);
+                w.height=std::clamp(w.height-step*column*div,-.25f,.25f);
             }
             time+=step;
             waves.drive(breeze,1-std::exp(-step/6.f));
@@ -136,7 +155,7 @@ private:
         // orbital flow. Short ripples must not alias into metre-scale waves.
         const auto sinc=[](float x) { return x==0 ? 1.f : std::sin(x)/x; };
         for (const auto& m : waves.modes) {
-            const float amp=m.amplitude*sinc(.5f*m.kx*dx)*sinc(.5f*m.ky*dx);
+            const float amp=m.amplitude*m.depthGain*sinc(.5f*m.kx*dx)*sinc(.5f*m.ky*dx);
             const float cs=std::cos(m.kx*dx), sn=std::sin(m.kx*dx);
             const float offset=phaseAt(m);
             for (int j=0;j<side;++j) {

@@ -10,7 +10,10 @@ layout(location=1) out vec3 worldNormal;
 layout(location=2) out vec4 surfaceColor;
 
 void main() {
-    float tint=.84+.32*sizeTint.w;
+    // Building parts above ground don't need the buried foundation skirt.
+    bool elevated=sizeTint.w<0. && material.a!=-9.;
+    float variation=elevated ? -1.-sizeTint.w : sizeTint.w;
+    float tint=.84+.32*variation;
     if (material.a==-7.) {
         vec3 center=positionAngle.xyz+vec3(0,0,.5*sizeTint.z);
         vec3 facing=normalize(camera.eye.xyz-center);
@@ -33,20 +36,40 @@ void main() {
             float rise=min(.16*sizeTint.z,.52*sizeTint.y);
             p.z=min(position.z,1.)*(sizeTint.z-rise)+max(0.,position.z-1.)*rise/.22;
         }
+        bool tower=material.a==-10. || material.a==-11.;
+        float row=0.;
+        if(tower) {
+            // Both the glazing and the terrace share the exact same floor
+            // line. Keep the top of the mechanical crown at mapped height.
+            float floors=max(1.,round(sizeTint.z/(material.r*3.55)));
+            row=position.z*floors;
+            if(position.z>=0.) {
+                row=round(row);
+                p.z=row*sizeTint.z/floors;
+            }
+        }
+        if(elevated) p.z=max(0.,p.z);
         worldPosition=positionAngle.xyz+vec3(rotation*p.xy,p.z);
         vec3 n=normal/sizeTint.xyz;
         if(material.a==-9.) n.x-=n.z*sizeTint.w;
         worldNormal=normalize(vec3(rotation*n.xy,n.z));
-        vec3 color=material.rgb;
-        if (material.a==-5. && color.r>.5 && color.g<.3 && sizeTint.w<.5) color=vec3(.27,.32,.34);
+        vec3 color=material.a==-11. ? vec3(.29,.36,.42) : material.rgb;
+        if (material.a==-5. && color.r>.5 && color.g<.3 && variation<.5) color=vec3(.27,.32,.34);
         surfaceColor=vec4(color*tint,0);
-        if(material.a==-6.) {
+        if(material.a==-6. || material.a==-10.) {
             bool endWall=abs(normal.x)>.5;
-            float halfWidth=endWall ? sizeTint.y : sizeTint.x;
-            float bays=max(1.,round(2.*halfWidth/(material.r*(2.8+sizeTint.w))));
-            float floors=max(1.,round(sizeTint.z/(material.r*3.15)));
-            surfaceColor=vec4((.5+.5*(endWall ? position.y : position.x))*bays,
-                              position.z*floors,sizeTint.w,-6.);
+            float radius=tower ? material.g : 1.;
+            float halfWidth=radius*(endWall ? sizeTint.y : sizeTint.x);
+            float bayWidth=tower ? 2.45 : 2.8+variation;
+            float bays=max(1.,round(2.*halfWidth/(material.r*bayWidth)));
+            float column=.5+.5*(endWall ? position.y : position.x)/radius;
+            if(!tower) row=position.z*max(1.,round(sizeTint.z/(material.r*3.15)));
+            if(elevated) row=max(0.,row);
+            // Integer local face IDs don't change with perspective, mesh
+            // LOD or the orientation of a building in world coordinates.
+            float face=endWall ? (normal.x>0. ? 0. : 1.) : (normal.y>0. ? 2. : 3.);
+            float seed=round(variation*65535.)+face*65536.;
+            surfaceColor=vec4(column*bays,row,seed,tower ? -6.25 : -6.);
         }
     }
     vec4 clip=camera.viewProjection*vec4(worldPosition,1);

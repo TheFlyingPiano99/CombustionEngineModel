@@ -114,14 +114,14 @@ vec3 airfield(uint s,uint flags,float x,float y,float len,float w,float aa,float
 
 // Evaluate the actual centerlines on the elevation mesh. This keeps painted
 // lines and track beds flush with slopes without extra geometry or z fighting.
-vec3 transportation(uint start, vec2 p, vec3 base, float footprint,out float emission) {
-    emission=0.;
+vec3 transportation(uint start, vec2 p, vec3 base, float footprint,uint replaced,inout float emission) {
     uvec2 bin=uvec2(p*.25);
     uint range=atlas.cells[start+bin.y*128u+bin.x];
     uint mask=atlas.cells[start+16385u];
     if(mask!=0u) {
         uint cell=uint(p.y)*512u+uint(p.x);
         uint area=(atlas.cells[start+mask+cell/16u]>>(2u*(cell%16u)))&3u;
+        if(area!=0u && (replaced&(1u<<(area-1u)))!=0u) area=0u;
         if(area==1u) base=vec3(.46,.45,.42);
         if(area==2u) base=vec3(.245,.255,.26);
         if(area==3u) base=vec3(.175,.185,.195);
@@ -131,9 +131,11 @@ vec3 transportation(uint start, vec2 p, vec3 base, float footprint,out float emi
     float edge=1e6, lateral=0., along=0., width=0.;
     uint best=0u, bestPriority=0u, record=0u;
     float trackX=0.,trackY=0.,segmentLength=0.;
+    float taxiDistance=1e6;
     for (uint j=0u; j<(range&255u); ++j) {
         uint s=start+atlas.cells[start+(range>>8)+j];
         uint flags=atlas.cells[s+2];
+        if((flags&3072u&(replaced<<7u))!=0u) continue;
         vec2 a=endpoint(atlas.cells[s]), d=endpoint(atlas.cells[s+1])-a;
         float t=clamp(dot(p-a,d)/max(dot(d,d),.0001),0.,1.);
         float dist=length(p-a-t*d)*scale;
@@ -148,6 +150,7 @@ vec3 transportation(uint start, vec2 p, vec3 base, float footprint,out float emi
         }
         // Bridges cross above ordinary routes; preserve tracks at crossings.
         if (margin>.95) continue;
+        if((flags&1024u)!=0u) taxiDistance=min(taxiDistance,dist);
         // A solid surface always wins over a neighboring antialias fringe.
         uint priority=(flags&3840u)+(margin<=0. ? 4096u : 0u);
         if (priority<bestPriority || (priority==bestPriority && margin>=edge)) continue;
@@ -168,6 +171,9 @@ vec3 transportation(uint start, vec2 p, vec3 base, float footprint,out float emi
     if (best==0u) return base;
     float aa=clamp(footprint*.55,.035,.94);
     if((best&3072u)!=0u) {
+        // Use the nearest finite segment, not its infinite tangent, at
+        // curved exits. Keep narrower branches visible at wide junctions.
+        if((best&1024u)!=0u) trackX=trackX<0. ? -taxiDistance : taxiDistance;
         vec3 air=airfield(record,best,trackX,trackY,segmentLength,width,aa,footprint,emission);
         return mix(air,base,smoothstep(-aa,aa,edge));
     }
@@ -190,22 +196,47 @@ vec3 transportation(uint start, vec2 p, vec3 base, float footprint,out float emi
     paint=mix(paint,rim,smoothstep(-.30-aa,-.30+aa,edge));
     return mix(paint,base,smoothstep(-aa,aa,edge));
 }
-vec4 facade(vec3 data) {
-    vec2 bay=abs(fract(data.xy)-.5);
-    vec2 aa=clamp(fwidth(data.xy),.005,.35);
-    float visibility=1.-smoothstep(.2,.35,max(aa.x,aa.y));
-    vec3 wall=mix(vec3(.48,.33,.24),vec3(.86,.80,.66),data.z);
-    vec2 halfPane=vec2(.24+.075*data.z,.29);
-    vec2 opening=1.-smoothstep(halfPane-aa,halfPane+aa,bay);
-    float mask=visibility*opening.x*opening.y*step(0.,data.y);
-    float frame=1.-smoothstep(.0,.032+aa.x,min(bay.x,abs(bay.y-.12)));
-    // Stable per building, wall and bay, independent of frame and tile reloads.
+float windowRect(vec2 p,vec2 extent,vec2 aa) {
+    vec2 coverage=1.-smoothstep(extent-aa,extent+aa,abs(p));
+    return coverage.x*coverage.y;
+}
+
+vec4 facade(vec3 data,bool tower) {
+    // Glazing, trim and plaster are masks on one opaque wall. No offset
+    // decals or second coplanar surface, even when viewed edge-on.
+    uint faceSeed=uint(round(data.z));
+    float variation=float(faceSeed&65535u)/65535.;
+    vec2 p=fract(data.xy)-.5;
+    vec2 footprint=fwidth(data.xy);
+    vec2 aa=clamp(.55*footprint,.001,.35);
+    float span=max(footprint.x,footprint.y);
+    float visibility=(1.-smoothstep(.6,1.15,span))*step(0.,data.y);
+    float fine=1.-smoothstep(.035,.18,span);
+    vec3 wall=tower ? mix(vec3(.15,.23,.29),vec3(.38,.48,.54),variation)
+                    : mix(vec3(.48,.33,.24),vec3(.86,.80,.66),variation);
+    vec2 outer=tower ? vec2(.485,.405) : vec2(.27+.075*variation,.315);
+    vec2 inner=outer-(tower ? vec2(.021,.017) : vec2(.036,.031));
+    float surround=windowRect(p,outer,aa);
+    float pane=windowRect(p,inner,aa);
+    vec3 trim=tower ? vec3(.08,.13,.17) : mix(vec3(.23,.135,.09),vec3(.92,.85,.68),variation);
+    // Highlight the raised top and left edges, darken the inset reveal.
+    float bevel=windowRect(p-vec2(.009,-.009),outer,aa);
+    trim*=1.+fine*(.42*(surround-bevel)-.32*windowRect(p,inner+.009,aa));
+    float post=1.-smoothstep(.013-aa.x,.013+aa.x,abs(p.x));
+    float rail=1.-smoothstep(.012-aa.y,.012+aa.y,abs(p.y-.105));
+    float bars=fine*max(post,tower ? 0. : rail);
+    float glazing=pane*(1.-bars);
+    float shadow=windowRect(p-vec2(.012,-.018),outer+.01,aa);
+    vec3 casing=mix(wall*(1.-.35*fine*shadow),trim,surround);
+    if(!tower) {
+        float sill=windowRect(p+vec2(0.,outer.y+.012),vec2(outer.x+.03,.02),aa);
+        casing=mix(casing,wall*1.14,fine*sill);
+    }
+
+    // Both facade styles share the same local-time occupancy schedule.
     vec4 clock=lighting.rooms;
-    // Quantize interpolated attributes before hashing so every fragment
-    // in the same room makes exactly the same decision.
-    uvec2 wallId=uvec2(round((worldNormal.xy+1.)*128.));
     uvec2 bayId=uvec2(max(floor(data.xy),vec2(0)));
-    uint key=uint(round(data.z*65535.)) ^ (wallId.x*107u+wallId.y*3109u)
+    uint key=faceSeed
             ^ (bayId.x*73856093u+bayId.y*19349663u);
     uint date=uint(clock.w)*1664525u+uint(clock.z)*1013904223u;
     uvec4 h=(key^date)+uvec4(3u,19u,51u,104u);
@@ -219,47 +250,130 @@ vec4 facade(vec3 data) {
                   *(1.-smoothstep(end,end+.025,clock.x));
     float lit=occupied*smoothstep(.72*schedule.w,.72*schedule.w+.26,clock.y);
     vec3 lamp=mix(vec3(1.,.55,.20),vec3(1.,.85,.60),room);
-    vec3 glass=mix(vec3(.08,.16,.21)+room*.09,lamp,lit);
-    return vec4(mix(wall,mix(glass,wall*.47,frame),mask),mask*lit*(1.-frame)*.72);
+    vec3 unlit=tower ? mix(vec3(.065,.16,.24),vec3(.23,.41,.53),variation)
+                     : vec3(.08,.16,.21);
+    vec3 glass=mix(unlit+room*.09,lamp,lit);
+    return vec4(mix(wall,mix(casing,glass,glazing),visibility),visibility*glazing*lit*.72);
+}
+
+// Four by four water-only tiles follow the 64 full-detail atlas slots.
+// One z11 mask covers four z13 tiles per axis. The mesh supplies
+// continuous, unwrapped z13 coordinates across the date line.
+float horizonCell(ivec2 cell) {
+    cell &= 2047;
+    uint slot=uint((cell.y/512)*4+cell.x/512);
+    uint i=uint((cell.y%512)*512+cell.x%512);
+    uint word=atlas.cells[64u*262144u+slot*65536u+i/4u];
+    return float((word>>(8u*(i%4u)))&255u)/255.;
+}
+
+float horizonShore(vec2 uv) {
+    vec2 p=uv*128.-.5;
+    ivec2 c=ivec2(floor(p));
+    vec2 f=fract(p);
+    float wet=mix(mix(horizonCell(c),horizonCell(c+ivec2(1,0)),f.x),
+                  mix(horizonCell(c+ivec2(0,1)),horizonCell(c+1),f.x),f.y);
+    return 63.*(wet-.5);
+}
+
+// Periodic in the same 16-tile window as terrain UVs. Snow patches stay
+// attached to the landscape through grid shifts and floating-origin changes.
+float ridgeNoise(vec2 uv,float frequency) {
+    vec2 p=uv*frequency;
+    vec2 f=fract(p);
+    f=f*f*(3.-2.*f);
+    uvec4 cell=uvec4(mod(floor(p).xyxy+vec4(0,0,1,1),16.*frequency));
+    uvec4 h=cell.xzxz*73856093u ^ cell.yyww*19349663u;
+    h=(h^(h>>16u))*0x7feb352du;
+    h=(h^(h>>15u))*0x846ca68bu;
+    vec4 values=vec4(h>>8u)/16777216.;
+    vec2 rows=mix(values.xz,values.yw,f.x);
+    return mix(rows.x,rows.y,f.y)-.5;
 }
 
 void main() {
-    if (outsideWindow(worldPosition,camera.eye.xyz)) discard;
+    bool terrain=surfaceColor.a < -7.5;
+    float range=length(worldPosition.xy-camera.eye.xy);
+    if (terrain ? range>=lighting.terrainRange.y : outsideWindow(worldPosition,camera.eye.xyz)) discard;
     // Encode distance before depth quantization. The sign still identifies
     // mapped water; the resolve blends both materials into the same sky.
-    float tag=1.+windowFade(worldPosition,camera.eye.xyz);
+    float detailFade=windowFade(worldPosition,camera.eye.xyz);
+    float tag=1.+(terrain ? smoothstep(lighting.terrainRange.x,lighting.terrainRange.y,range) : detailFade);
     vec3 n = normalize(worldNormal);
     vec4 paint = surfaceColor;
-    if(surfaceColor.a < -5.5 && surfaceColor.a > -6.5) paint=facade(surfaceColor.xyz);
+    if(surfaceColor.a < -5.5 && surfaceColor.a > -6.5) paint=facade(surfaceColor.xyz,surfaceColor.a < -6.125);
     if (surfaceColor.a < -6.5 && surfaceColor.a > -7.5) {
         vec4 leaf=texture(treeCard,clamp(surfaceColor.xy,vec2(.004),vec2(.996)));
         if (leaf.a<.36) discard;
         paint=vec4(leaf.rgb*surfaceColor.z,0);
     }
-    if (surfaceColor.a < -7.5) {
+    if (terrain) {
         ivec2 c = ivec2(floor(surfaceColor.xy*512.));
         uint slot=mapSlot(c);
-        uint cover=mapCell(c)&3u;
-        float distanceToBank=shore(surfaceColor.xy);
+        // Never wrap the near atlas onto the opposite bank. Fade out
+        // land use and roads at their old radius, not into the sky.
+        uint cover=0u;
+        float distanceToBank=0.;
+        if(detailFade<1.) {
+            cover=mapCell(c)&3u;
+            distanceToBank=shore(surfaceColor.xy);
+        }
+        if(detailFade>0.)
+            distanceToBank=mix(distanceToBank,horizonShore(surfaceColor.xy),detailFade);
         float aa=clamp(.65*fwidth(distanceToBank),.25,12.);
         float footprint=length(fwidth(worldPosition.xy))/lighting.skyColor.w;
         float tone = surfaceColor.z;
-        vec3 base = vec3(.24,.46,.20) + tone*vec3(.25,-.07,.12);
+        vec3 ground = vec3(.24,.46,.20) + tone*vec3(.25,-.07,.12);
+        vec3 base = ground;
         if (cover==1u) base=vec3(.42,.60,.23);
         if (cover==2u) base=vec3(.13,.34,.17);
         vec2 local = worldPosition.xy/lighting.skyColor.w;
-        bool wake=all(greaterThanEqual(local,lighting.wakeBounds.xy)) &&
-                  all(lessThan(local,lighting.wakeBounds.zw));
+        vec2 delta=local-.5*(lighting.wakeBounds.xy+lighting.wakeBounds.zw);
+        bool wake=length(delta)<.5*(lighting.wakeBounds.z-lighting.wakeBounds.x);
         if (wake && distanceToBank>=0.) discard;
+        float depth=localDepth(-8.-surfaceColor.a,distanceToBank);
         if (distanceToBank>=aa) {
-            pixel=vec4(waterNormal(worldPosition).xy,rainRings(local),-tag);
+            // Eleven integer bits are exact even on a half-float target.
+            float packed=64.*round(31.*rainRings(local))+round(63.*depthTint(depth));
+            pixel=vec4(waterNormal(worldPosition,depth).xy,packed,-tag);
             return;
         }
-        float emission;
-        base=transportation(slot+65536u,fract(surfaceColor.xy)*512.,base,footprint,emission);
+        // Paint both LODs before transport so snow never hides pavement.
+        // Steep faces shed snow, revealing cool rock between snowfields.
+        float above=worldPosition.z/lighting.skyColor.w-lighting.terrainRange.z;
+        if(above > -540.) {
+            float ridge=ridgeNoise(surfaceColor.xy,8.);
+            float grain=ridgeNoise(surfaceColor.xy,64.)*(1.-smoothstep(8.,65.,footprint));
+            float height=above+190.*ridge+65.*grain;
+            float alpine=smoothstep(-410.,-90.,height);
+            float hold=smoothstep(.35,.83,n.z+.16*grain+.12*ridge);
+            float snow=hold*smoothstep(-110.,125.,height-180.*(1.-hold));
+            vec3 rock=vec3(.31,.305,.32)+.085*ridge+.055*grain;
+            vec3 ice=vec3(.85,.91,.98)+.045*grain;
+            vec3 summit=mix(rock,ice,snow);
+            base=mix(base,summit,alpine);
+            ground=mix(ground,summit,alpine);
+        }
+        float emission=0.;
+        if(detailFade<1.) {
+            // After the z13 atlas and horizon masks: 32x32 directory,
+            // then up to nine z14 airfield records. Replace only supplied
+            // classes so missing data keeps its z13 fallback, not a hole.
+            const uint directory=64u*262144u+16u*65536u;
+            vec2 fine=surfaceColor.xy*2.;
+            ivec2 key=ivec2(floor(fine))&31;
+            uint entry=atlas.cells[directory+uint(key.y*32+key.x)];
+            base=transportation(slot+65536u,fract(surfaceColor.xy)*512.,base,footprint,entry&31u,emission);
+            if(entry!=0u) {
+                uint start=directory+1024u+(entry>>5u)*196608u;
+                base=transportation(start,fract(fine)*512.,base,footprint,0u,emission);
+            }
+            base=mix(base,ground,detailFade);
+            emission*=1.-detailFade;
+        }
         if(distanceToBank > -aa) {
             vec3 bank=paintedSurface(worldPosition,n,camera.eye.xyz,vec4(base,emission),true);
-            vec3 wet=waterLight(normalize(worldPosition-camera.eye.xyz),waterNormal(worldPosition),0.,vec4(0));
+            vec3 wet=waterLight(normalize(worldPosition-camera.eye.xyz),waterNormal(worldPosition,depth),0.,vec4(0),depthTint(depth));
             pixel=vec4(mix(bank,wet,smoothstep(-aa,aa,distanceToBank)),tag);
             return;
         }

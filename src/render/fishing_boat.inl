@@ -200,9 +200,11 @@ void EngineScene::buildWake(Mesh& mesh) {
                 return tx>ty ? a+tx*(b-a)+ty*(c-b) : a+ty*(d-a)+tx*(c-d);
             };
             auto a=cell[0].material,b=cell[1].material,c=cell[2].material,d=cell[5].material;
-            const Vector3 uv{interpolate(a.x,b.x,c.x,d.x),interpolate(a.y,b.y,c.y,d.y),1};
+            const Vector3 uv{interpolate(a.x,b.x,c.x,d.x),interpolate(a.y,b.y,c.y,d.y),
+                             -8-interpolate(a.w,b.w,c.w,d.w)};
             const auto w=patch.surfaceCell(i,j);
-            const float fade=std::min(1.f,.25f*std::min({i,j,Water::side-1-i,Water::side-1-j}));
+            const float radius=.5f*size;
+            const float fade=std::clamp((radius-std::hypot(i*Water::dx-radius,j*Water::dx-radius))/1.5f,0.f,1.f);
             p.z=interpolate(cell[0].position.z,cell[1].position.z,cell[2].position.z,cell[5].position.z)
                 +unitsPerMeter*fade*w.height;
             const EngineSceneVertex point{p,uv,{fade*w.height,fade*w.u,fade*w.v,-5}};

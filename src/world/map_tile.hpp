@@ -14,6 +14,9 @@ struct MapTile {
     // GPU byte: low two bits land cover, upper six signed shore distance
     // biased by 31.5. Keep cover unmodified for land use / map statistics.
     std::vector<unsigned char> surface;
+    // Ocean floor elevations are not soundings for inland water below
+    // sea level. Keep the provider's classification separate from cover.
+    std::vector<bool> ocean;
     float wetness(float x,float y) const {
         const auto sample=[&](int i,int j) {
             const int k=std::clamp(j,0,side-1)*side+std::clamp(i,0,side-1);
@@ -24,7 +27,16 @@ struct MapTile {
         return std::lerp(std::lerp(sample(i,j),sample(i+1,j),x-i),
                          std::lerp(sample(i,j+1),sample(i+1,j+1),x-i),y-j);
     }
-    struct Building { float u, v, length, width, angle, height, bottom=0; };
+    struct Building {
+        float u, v, length, width, angle, height, bottom=0;
+        // Footprints are fractions of a tile. Compare the mapped vertical
+        // span to BOTH full spans, before the renderer applies half-extents.
+        bool skyscraper(float tileWidth_m) const {
+            const float rise=height-bottom;
+            return rise>=60.f && length>0 && width>0 &&
+                   rise>=2.f*std::max(length,width)*tileWidth_m;
+        }
+    };
     std::vector<Building> buildings;
     // The GPU slot starts with the cover bytes, followed by a compact
     // spatial index into the vector line segments (see engine_scene.frag).
@@ -36,6 +48,10 @@ struct MapTile {
     struct Airport { Point position; std::string name,icao,iata; };
     std::vector<Airport> airports;
     unsigned runwaySegments=0,taxiSegments=0,matchedRunways=0;
+    unsigned pavementLayers=0; // bits 0..2: apron, taxiway and runway polygons
+    unsigned airportLayers() const {
+        return pavementLayers | (taxiSegments ? 8u : 0u) | (runwaySegments ? 16u : 0u);
+    }
     struct Crossing {
         std::vector<Point> line; // wet section only, in tile pixels
         unsigned width;
@@ -52,6 +68,32 @@ struct MapTile {
 };
 using MapData = std::shared_ptr<const MapTile>;
 using MapWindow = std::array<MapData,MapTile::atlasSide*MapTile::atlasSide>;
+// The terrain's unwrapped UV repeats every 16 z13 tiles (32 z14).
+// A directory, rather than wrapping at three, keeps the fine 3x3 window
+// correctly aligned across the date line and leaves unloaded entries zero.
+struct AirportAtlas {
+    static constexpr unsigned slotWords=MapTile::slotWords-MapTile::coverWords;
+    std::array<MapData,9> tiles{};
+    std::array<unsigned,32*32> directory{};
+
+    void select(const MapWindow& detail) {
+        tiles={};
+        directory={};
+        unsigned slot=0;
+        for(const auto& t:detail) {
+            if(!t || !t->airportLayers() || t->transport.empty()) continue;
+            if(slot==tiles.size()) break;
+            const auto key=t->key;
+            directory[(key.y&31)*32+(key.x&31)]=(slot<<5)|t->airportLayers();
+            tiles[slot++]=t;
+        }
+    }
+};
+// Compact z11 masks are separate from the detail atlas: their toroidal
+// slots can never replace a navigable shoreline or a building tile.
+static_assert(StreamPolicy::horizonSpan==4);
+using HorizonWindow = std::array<MapData,16>;
+inline int horizonSlot(TileKey k) { return (k.y&3)*4+(k.x&3); }
 
 // Read only the OpenMapTiles layers used by the simulation. All views are
 // bounded by their enclosing protobuf message and expire on the worker.
@@ -192,6 +234,7 @@ struct Routes {
     static constexpr unsigned taxi=1024,runway=2048,soft=4096,lighted=8192;
     enum Area : unsigned char { apron=1,taxiSurface=2,runwaySurface=3 };
     std::vector<unsigned char> pavement,airfield;
+    std::vector<std::pair<Point,Point>> mappedRunways;
     const aviation::Catalog* catalog;
     std::vector<std::vector<unsigned>> index=std::vector<std::vector<unsigned>>(bins*bins);
     std::vector<unsigned> segments;
@@ -306,18 +349,20 @@ struct Routes {
         }
     }
 
-    void airPath(MapTile& tile,const Path& path,bool strip,std::string_view ref,int& budget) {
+    void airPath(MapTile& tile,const Path& path,bool strip,std::string_view ref,int& budget,int width=0) {
         if(path.size()<2) return;
         aviation::Paint paint;
         if(!strip) {
             paint.first=aviation::inscription(ref);
-            add(tile,path,18,false,false,budget,taxi,paint);
+            add(tile,path,width ? width : 18,false,false,budget,taxi,paint);
             return;
         }
         auto a=path.front(),b=path.back();
         const float dx=b.x-a.x,dy=b.y-a.y;
         const float length=std::hypot(dx,dy)*metersPerPixel;
         if(length<.1f) return;
+        mappedRunways.emplace_back(a,b);
+        if(width) paint.width=width;
         // OSM ways are not necessarily digitized in designation order.
         auto split=ref.find_first_of("/-;");
         paint.first=aviation::designation(ref.substr(0,split));
@@ -333,6 +378,40 @@ struct Routes {
         if(catalog) catalog->match(tile.key,a.x,a.y,b.x,b.y,metersPerPixel,paint);
         if(paint.surveyed) ++tile.matchedRunways;
         add(tile,path,paint.width,false,false,budget,runway,paint);
+    }
+
+    // Some airports have only a pavement polygon or a missing centreline
+    // on one side of a tile boundary. Use published end coordinates there;
+    // keep the mapped line if present, even when its reference is missing.
+    void missingRunways(MapTile& tile,int& budget) {
+        if(!catalog || (airfield.empty() && !tile.airportLayers() && tile.airports.empty())) return;
+        catalog->nearby(tile.key,[&](const aviation::Runway& r) {
+            const auto [x,y]=catalog->pixel(tile.key,r.a);
+            const auto [ex,ey]=catalog->pixel(tile.key,r.b);
+            const float dx=ex-x,dy=ey-y,len=std::hypot(dx,dy),length=len*metersPerPixel;
+            if(length<100 || length>8000 || r.displacedA+r.displacedB>=length) return;
+            const int width=r.width>=5 ? int(std::round(r.width)) : 45;
+            const float margin=(width*.5f+1)/metersPerPixel;
+            float lo=0,hi=1;
+            const auto clip=[&](float start,float delta) {
+                if(delta==0) return start>=-margin && start<=side+margin;
+                float a=(-margin-start)/delta,b=(side+margin-start)/delta;
+                lo=std::max(lo,std::min(a,b));
+                hi=std::min(hi,std::max(a,b));
+                return lo<hi;
+            };
+            if(!clip(x,dx) || !clip(y,dy)) return;
+            for(const auto& [a,b]:mappedRunways) {
+                const float cross=(a.x-x)*dy-(a.y-y)*dx;
+                const float angle=(b.x-a.x)*dy-(b.y-a.y)*dx;
+                if(std::abs(cross)*metersPerPixel<len*65 &&
+                   std::abs(angle)<.1f*len*std::hypot(b.x-a.x,b.y-a.y)) return;
+            }
+            aviation::Paint paint{r.low,r.high,lo*length-r.displacedA,
+                                  (1-lo)*length-r.displacedB,width,r.unpaved,true,r.lighted};
+            add(tile,{{x+lo*dx,y+lo*dy},{x+hi*dx,y+hi*dy}},width,false,false,budget,runway,paint);
+            ++tile.matchedRunways;
+        });
     }
 
     void finish(MapTile& tile) const {
@@ -388,7 +467,7 @@ inline std::vector<Path> readPaths(Reader geometry,int extent,int& budget) {
 struct Feature {
     std::string_view layer,kind,subclass,local,latin,english,ref,icao,iata;
     Reader geometry{};
-    int type=0, extent=0, rank=0, admin=0;
+    int type=0, extent=0, rank=0, admin=0, width=0;
     bool bridge=false,tunnel=false,hidden=false;
     float height=0,renderHeight=0,levels=0,bottom=0;
 };
@@ -432,6 +511,18 @@ inline void visitLayer(Reader input,auto accept,auto visit) {
                 else if (k=="subclass") f.subclass=v.text;
                 else if (k=="brunnel") { f.bridge=v.text=="bridge"; f.tunnel=v.text=="tunnel"; }
                 else if (k=="hide_3d") f.hidden=v.number!=0;
+                else if (k=="width" && name=="aeroway") {
+                    double width=v.number;
+                    if(!v.text.empty()) {
+                        const auto end=v.text.data()+v.text.size();
+                        const auto parsed=std::from_chars(v.text.data(),end,width);
+                        if(parsed.ec!=std::errc{}) continue;
+                        const std::string_view unit(parsed.ptr,end);
+                        if(unit==" ft" || unit=="ft") width*=.3048;
+                        else if(!unit.empty() && unit!="m" && unit!=" m") continue;
+                    }
+                    if(width>=2 && width<=120) f.width=int(std::round(width));
+                }
                 else if (k=="render_min_height" && v.number>0 && v.number<1000) f.bottom=float(v.number);
                 else if (k=="render_height" || k=="height" || k=="building:levels" || k=="levels") {
                     double h=v.number;
@@ -464,9 +555,9 @@ inline void visitLayer(Reader input,auto accept,auto visit) {
     }
 }
 
-inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,bool buildingsOnly) {
+inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,bool detailOnly) {
     visitLayer(input,[&](auto name) {
-        if(buildingsOnly) return name=="building";
+        if(detailOnly) return name=="building" || name=="aeroway";
         return name=="water" || name=="waterway" || name=="building" || name=="landcover" ||
                name=="landuse" || name=="park" || name=="transportation" ||
                name=="aeroway" || name=="aerodrome_label";
@@ -491,14 +582,16 @@ inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,bool 
                 fill(routes.airfield,readPaths(feature.geometry,feature.extent,budget),1,budget);
                 return;
             }
-            if(kind!="runway" && kind!="taxiway" && kind!="apron") return;
+            if(kind!="runway" && kind!="taxiway" && kind!="taxilane" && kind!="apron") return;
             const auto paths=readPaths(feature.geometry,feature.extent,budget);
             if(type==2 && kind!="apron") {
-                for(auto& path:paths) routes.airPath(tile,path,kind=="runway",feature.ref,budget);
+                for(auto& path:paths) routes.airPath(tile,path,kind=="runway",feature.ref,budget,feature.width);
             } else if(type==3) {
                 if(routes.pavement.empty()) routes.pavement.resize(side*side);
-                fill(routes.pavement,paths,kind=="runway" ? Routes::runwaySurface :
-                     kind=="taxiway" ? Routes::taxiSurface : Routes::apron,budget);
+                const auto area=kind=="runway" ? Routes::runwaySurface :
+                                kind=="apron" ? Routes::apron : Routes::taxiSurface;
+                tile.pavementLayers|=1u<<(area-1);
+                fill(routes.pavement,paths,area,budget);
             }
             return;
         }
@@ -526,7 +619,10 @@ inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,bool 
             for (const auto& path:paths) routes.add(tile,path,width,rail,bridge,budget);
         } else if (name=="building") {
             for (const auto& path:paths) building(tile,path,height,feature.bottom);
-        } else if (type==3) fill(tile.cover,paths,cover,budget,cover==MapTile::water ? &tile : nullptr);
+        } else if (type==3) {
+            const bool sea=cover==MapTile::water && kind=="ocean";
+            fill(tile.cover,paths,sea ? 4 : cover,budget,cover==MapTile::water ? &tile : nullptr);
+        }
         else for (const auto& path:paths) {
             for (std::size_t i=1; i<path.size(); ++i) {
                 auto a=path[i-1], b=path[i];
@@ -543,7 +639,28 @@ inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,bool 
 }
 } // namespace mvt
 
-inline MapData decodeMap(TileKey key, std::string_view bytes,bool buildingsOnly=false,
+// Only large water polygons matter at the horizon. Rasterize directly
+// into the single-channel GPU mask, without building any route indices.
+inline MapData decodeHorizon(TileKey key,std::string_view bytes) {
+    if(bytes.empty() || bytes.size()>2*1024*1024) return {};
+    try {
+        auto tile=std::make_shared<MapTile>();
+        tile->key=key;
+        int budget=8'000'000;
+        bool valid=false;
+        mvt::Reader{bytes}.fields([&](int id,std::string_view data,std::uint64_t) {
+            if(id!=3) return;
+            valid=true;
+            mvt::visitLayer({data},[](auto name){ return name=="water"; },[&](const mvt::Feature& feature) {
+                if(feature.type!=3 || feature.hidden || feature.tunnel) return;
+                mvt::fill(tile->cover,mvt::readPaths(feature.geometry,feature.extent,budget),255,budget);
+            });
+        });
+        return valid ? tile : MapData{};
+    } catch (const std::exception&) { return {}; }
+}
+
+inline MapData decodeMap(TileKey key, std::string_view bytes,bool detailOnly=false,
                          const aviation::Catalog* catalog=nullptr) {
     if (bytes.empty() || bytes.size()>2*1024*1024) return {};
     try {
@@ -554,18 +671,24 @@ inline MapData decodeMap(TileKey key, std::string_view bytes,bool buildingsOnly=
         bool valid=false;
         mvt::Reader{bytes}.fields([&](int id,std::string_view data,std::uint64_t) {
             if (id==3) {
-                mvt::layer(*tile,{data},budget,routes,buildingsOnly);
+                mvt::layer(*tile,{data},budget,routes,detailOnly);
                 valid=true;
             }
         });
-        if(buildingsOnly) {
+        routes.missingRunways(*tile,budget);
+        routes.finish(*tile);
+        if(detailOnly) {
             std::vector<unsigned char>().swap(tile->cover);
             return valid ? tile : MapData{};
         }
-        routes.finish(*tile);
         constexpr int side=MapTile::side;
         if(tile->surface.empty()) tile->surface.resize(side*side,31);
         for(int i=0;i<side*side;++i) {
+            if(tile->cover[i]==4) {
+                if(tile->ocean.empty()) tile->ocean.resize(side*side);
+                tile->ocean[i]=true;
+                tile->cover[i]=MapTile::water;
+            }
             int d=tile->surface[i];
             tile->surface[i]=static_cast<unsigned char>(tile->cover[i] |
                 ((tile->cover[i]==MapTile::water ? 32+d : 31-d)<<2));

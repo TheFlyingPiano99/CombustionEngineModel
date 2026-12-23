@@ -176,7 +176,6 @@ void PlaceSearch::draw(Rectangle panel) const {
         std::snprintf(coords,sizeof(coords),"%.4f, %.4f",place.location.latitude_deg,place.location.longitude_deg);
         text(coords,{r.x+r.width-123,r.y+27},10,muted);
     }
-    text("UP/DOWN  SELECT    ENTER  FLY    ESC  BACK",{x,y+324},11,ivory);
-    text("Photon / (c) OpenStreetMap contributors",{x,y+347},10,muted);
+    text("UP/DOWN  SELECT    ENTER  FLY    ESC  BACK",{x,y+339},11,ivory);
 }
 }

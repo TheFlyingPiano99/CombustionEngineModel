@@ -1068,7 +1068,7 @@ namespace {
             return controls;
         }
         if (dialog == worldDialog) {
-            if (choosingWorkshop) {
+            if (choosingWorkshop && !world.freeCamera) {
                 std::vector<DialogControl> rows;
                 for (std::size_t i=0;i<::world::workshopLocations.size();++i) {
                     const int delta=int(i)-int(world.locationIndex);
@@ -1084,7 +1084,7 @@ namespace {
                     [](Settings&,EngineControlInput& input,float) { input.showWorkshops=true; }});
                 return rows;
             }
-            return {
+            std::vector<DialogControl> rows{
                 {DialogKind::slider, "TREE RANGE", format("%.0f M", settings.scenery.trees_m),
                     settings.scenery.trees_m, 0, 14000,
                     [](Settings& s, EngineControlInput&, float v) { s.scenery.trees_m=v; }, 100},
@@ -1096,9 +1096,13 @@ namespace {
                     [](Settings& s, EngineControlInput&, float v) { s.scenery.buildings_m=v; }, 100},
                 {DialogKind::button, "FLY TO", "SEARCH PLACES...", 0, 0, 1,
                     [](Settings&, EngineControlInput& input, float) { input.openPlaceSearch = true; }},
+            };
+            if(!world.freeCamera) rows.insert(rows.end(),{
                 {DialogKind::button, "TELEPORT", "CHOOSE HANGAR...", 0, 0, 1,
                     [](Settings&, EngineControlInput& input, float) { input.showWorkshops = true; }},
                 {DialogKind::readout, "LOCATION", world.location, 1, 0, 1, {}},
+            });
+            rows.insert(rows.end(),{
                 {DialogKind::readout, "LATITUDE", format("%.5f DEG", world.latitude), 0, 0, 1, {}},
                 {DialogKind::readout, "LONGITUDE", format("%.5f DEG", world.longitude), 0, 0, 1, {}},
                 {DialogKind::readout, "REAL TIME", format("UTC %.0f", world.utcUnixSeconds), 0, 0, 1, {}},
@@ -1113,6 +1117,8 @@ namespace {
                 {DialogKind::readout, "CLOUD", format("%.0f %%", world.cloudCover * 100), world.cloudCover, 0, 1, {}},
                 {DialogKind::readout, "PRECIP", format("%.2f MM/H  SNOW %.2f", world.precipitation_mm_h,
                                                         world.snowfall_mm_h), world.precipitation_mm_h, 0, 100, {}},
+            });
+            if(!world.freeCamera) rows.insert(rows.end(),{
                 {DialogKind::button, "SCALE", world.planetOverview ? "LOCAL WORKSHOP" : "WHOLE PLANET", 0, 0, 1,
                     [](Settings&, EngineControlInput& input, float) { input.planetViewToggle = true; }},
                 {DialogKind::button, "WORKSHOP", "< PREVIOUS", 0, 0, 1,
@@ -1123,7 +1129,8 @@ namespace {
                     [](Settings&, EngineControlInput& input, float) {
                         input.workshopLocationChange = 1;
                     }},
-            };
+            });
+            return rows;
         }
         if (dialog == editorDialog) {
             return editorControls(editor);
@@ -3519,7 +3526,8 @@ void GUI::drawDialogs(const EngineDashboardData& data, bool desk, bool workshop)
         const Rectangle title{area.x + 16, area.y + 4, area.width - 32, dialogTitleHeight - 6};
         DrawRectangleRec(title, {18, 18, 16, 255});
         DrawRectangleLinesEx(title, 1, brassDark);
-        drawEngraved(dialogTitles[index], title.x + 8, title.y + title.height / 2 - 5, 10,
+        drawEngraved(index==worldDialog && data.world.freeCamera ? "WORLD" : dialogTitles[index],
+                     title.x + 8, title.y + title.height / 2 - 5, 10,
                      topmost ? cream : dimCream);
         if (dialog != Dialog::editor) {
             const Rectangle close = dialogCloseBox(area);

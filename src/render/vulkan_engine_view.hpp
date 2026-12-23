@@ -14,6 +14,7 @@
 #include "world/weather_service.hpp"
 #include "world/planet_world.hpp"
 #include "world/map_tile.hpp"
+#include "world/bathymetry.hpp"
 
 namespace engine_document { struct MeasuredAssembly; template<class T> struct BasicDocument; }
 class CFD_simulation;
@@ -32,6 +33,7 @@ public:
     void fitBoat(const engine_document::BasicDocument<float>& document);
     bool isOpen() const;
     bool inMainMenu() const;
+    bool inFreeCamera() const;
     void inspect(engine_document::MeasuredAssembly drawing, bool resumeStand);
     std::optional<std::filesystem::path> chooseEngineFile(bool save);
     const WorkshopPower& workshopPower() const;
@@ -46,10 +48,12 @@ public:
     void setRadioReception(float supply, std::string message, bool live, workshop_radio::Dial stations);
     void teleportWorkshop(std::size_t index);
     void setWeather(world::WeatherSample reading);
-    void setMapWindow(const world::MapWindow& maps,const world::MapWindow& detail);
+    void setDepthWindow(const world::DepthWindow& depths);
+    void setMapWindow(const world::MapWindow& maps,const world::MapWindow& detail,
+                      const world::HorizonWindow& horizon);
     void setChartSource(world::TileStreamService::Fetcher fetch);
     static world::TerrainTile decodeElevationTile(world::TileKey tile, const std::string& png);
-    void setElevationTile(world::TileKey tile, const std::string& png);
+    bool setElevationTile(world::TileKey tile, const std::string& png);
     void evictTerrainTiles(const std::vector<world::TileKey>& visible);
     void setTerrainLod(int lod);
     double terrainCameraDistance_m() const;

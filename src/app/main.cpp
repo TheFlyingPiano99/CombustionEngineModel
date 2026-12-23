@@ -29,6 +29,7 @@
 #include "workshop/test_stand.hpp"
 #ifdef ENGINE_VULKAN_VIEW
 #include "render/vulkan_engine_view.hpp"
+#include "workshop/launch_hull.hpp"
 #include "audio/workshop_radio.hpp"
 #include "audio/radio_http.hpp"
 #include "world/planet_world.hpp"
@@ -71,10 +72,14 @@ namespace {
     bool downloadMap(world::TileKey key, world::MapData& out) {
         std::string body;
         if (!downloadVectorTile(key,body)) return false;
+        if(key.zoom==world::StreamPolicy{}.localZoom-4) {
+            out=world::decodeHorizon(key,body);
+            return bool(out);
+        }
         const bool detail=key.zoom==world::StreamPolicy{}.localZoom-1;
         const world::aviation::Catalog* catalog=nullptr;
-        if(!detail && body.find("runway")!=body.npos) {
-            // Only tiles with runway features need the global threshold index.
+        if(body.find("aeroway")!=body.npos || body.find("aerodrome_label")!=body.npos) {
+            // Even a polygon-only airport can have published runway ends.
             // This runs on the map workers, never the main/render thread.
             static const auto runways=[] {
                 std::string csv;
@@ -86,6 +91,19 @@ namespace {
         }
         out = world::decodeMap(key,body,detail,catalog);
         return bool(out);
+    }
+
+    bool downloadDepth(world::TileKey key,world::DepthData& out) {
+        auto tile=std::make_shared<world::DepthTile>();
+        tile->key=key;
+        std::string body;
+        if(downloadWorldData(world::terrariumElevationTileUrl(key),body))
+            tile->bed=VulkanEngineView::decodeElevationTile(key,body);
+        body.clear();
+        const bool lakes=downloadWorldData(tile->lakeUrl(),body) && tile->readLakes(body);
+        if(!tile->bed.valid() && !lakes) return false;
+        out=std::move(tile);
+        return true;
     }
 
     // Exercise the same network stack as the simulation without starting Vulkan or audio.
@@ -110,12 +128,40 @@ namespace {
                 if (!downloadWorldData(world::terrariumElevationTileUrl(key), body)) return false;
                 const auto tile = VulkanEngineView::decodeElevationTile(key, body);
                 if (!tile.valid()) return false;
-                const auto [low, high] = std::ranges::minmax(tile.elevation_m);
-                std::fprintf(stderr, "Terrain %d/%d/%d: %zu heights, range %.1f to %.1f m\n",
-                             key.zoom, key.x, key.y, tile.elevation_m.size(), low, high);
+                float low=std::numeric_limits<float>::max(),high=std::numeric_limits<float>::lowest();
+                std::size_t valid=0;
+                for(float h:tile.elevation_m) if(world::usableElevation(h)) {
+                    ++valid;
+                    low=std::min(low,h);
+                    high=std::max(high,h);
+                }
+                std::fprintf(stderr, "Terrain %d/%d/%d: %zu/%zu valid heights, range %.1f to %.1f m\n",
+                             key.zoom, key.x, key.y, valid, tile.elevation_m.size(), low, high);
             }
             world::MapData map;
             if (!downloadMap(world::tileFor(origin,13),map)) return false;
+            // Check the whole boat, not just a wet pixel at the mooring.
+            world::MapWindow harbor{};
+            harbor[world::MapTile::slot(map->key)]=map;
+            const world::LocalFrame berth(origin);
+            int clearMeters=0;
+            for(;clearMeters<100;++clearMeters) {
+                bool clear=true;
+                for(int i:{0,4,8}) for(float sign:{-1.f,1.f}) {
+                    const auto line=workshop::LaunchHull::lines[i];
+                    float x=clearMeters+line.x,y=sign*line.width;
+                    auto geo=world::FloatingOrigin::fromEcef(berth.toEcef(
+                        world::LocalPosition{28+.5f*x-.8660254f*y,.8660254f*x+.5f*y,0}));
+                    auto key=world::tileFor(geo,13);
+                    auto& tile=harbor[world::MapTile::slot(key)];
+                    if(!tile && !downloadMap(key,tile)) return false;
+                    auto uv=world::tileUv(key,geo);
+                    if(world::waterCoverage(harbor,*tile,float(uv[0]*512),float(uv[1]*512))<.5f) clear=false;
+                }
+                if(!clear) break;
+            }
+            std::fprintf(stderr,"Budapest launch: %d of first 100 m clear along departure heading\n",clearMeters);
+            if(!clearMeters) return false;
             std::fprintf(stderr,"Budapest map: %zu buildings, %zu water and %zu woodland cells\n",
                 map->buildings.size(), std::size_t(std::ranges::count(map->cover,world::MapTile::water)),
                 std::size_t(std::ranges::count(map->cover,world::MapTile::trees)));
@@ -137,11 +183,44 @@ namespace {
             if(!downloadMap(world::tileFor({47.436,19.26,0},13),map)) return false;
             std::fprintf(stderr,"Budapest airport: %zu labels, %u runway segments (%u catalog matches), %u taxiway segments\n",
                 map->airports.size(),map->runwaySegments,map->matchedRunways,map->taxiSegments);
+            world::MapData detail;
+            if(!downloadMap({14,9068,5733},detail)) return false;
+            std::fprintf(stderr,"Budapest airport detail: %u runway segments (%u catalog matches), %u taxiway segments\n",
+                detail->runwaySegments,detail->matchedRunways,detail->taxiSegments);
             return std::ranges::any_of(map->airports,[](auto& a){return a.icao=="LHBP";}) &&
-                   map->runwaySegments && map->taxiSegments && map->matchedRunways;
+                   map->runwaySegments && map->taxiSegments && map->matchedRunways &&
+                   detail->matchedRunways>=2 && detail->taxiSegments;
+        });
+        auto skyline=std::async(std::launch::async,[] {
+            world::MapData detail;
+            const auto key=world::tileFor({40.7484,-73.9857,0},14);
+            if(!downloadMap(key,detail)) return false;
+            const world::LocalFrame frame(world::tileCenter(key));
+            const auto edge=frame.toLocal(world::tileCoordinate(key,1,.5));
+            const float width=2*std::hypot(edge.east_m,edge.north_m);
+            const auto count=std::ranges::count_if(detail->buildings,[&](auto b){return b.skyscraper(width);});
+            std::fprintf(stderr,"Midtown Manhattan: %zu tower parts among %zu mapped parts\n",
+                         std::size_t(count),detail->buildings.size());
+            return count>0;
+        });
+        auto depths=std::async(std::launch::async,[] {
+            for(bool sea:{true,false}) {
+                world::Geodetic site=sea ? world::Geodetic{0,0,0} : world::Geodetic{46.94,18,0};
+                auto key=world::tileFor(site,13);
+                auto parent=world::DepthTile::parent(key);
+                world::DepthWindow data{};
+                world::MapWindow maps{};
+                if(!downloadDepth(parent,data[world::DepthTile::slot(parent)]) ||
+                   !downloadMap(key,maps[world::MapTile::slot(key)])) return false;
+                auto uv=world::tileUv(key,site);
+                auto d=world::sounding(data,maps,key,float(uv[0]),float(uv[1]),7);
+                std::fprintf(stderr,"%s: %.2f m (source %d)\n",sea ? "Atlantic" : "Lake Balaton",d.meters,int(d.source));
+                if(d.source!=(sea ? world::Sounding::bathymetry : world::Sounding::lakeMean)) return false;
+            }
+            return true;
         });
         const bool validWeather = weather.get();
-        return terrain.get() && airports.get() && validWeather ? 0 : 1;
+        return terrain.get() && airports.get() && depths.get() && skyline.get() && validWeather ? 0 : 1;
     }
 }
 #endif
@@ -530,9 +609,13 @@ int main(int argc, char** argv) {
         }, world::StreamPolicy{}.maxVisibleTiles+1, 4);
         const world::TileStreamPlanner tilePlanner;
         world::TileStream<world::MapData> maps(downloadMap, tilePlanner.settings().maxVisibleTiles, 3);
+        world::TileStream<world::DepthData> depths(downloadDepth,4,2);
+        std::vector<world::TileKey> depthKeys;
+        world::DepthWindow depthWindow{};
         std::vector<world::TileKey> mapKeys;
         world::MapWindow mapWindow{};
         world::MapWindow buildingWindow{};
+        world::HorizonWindow horizonWindow{};
         std::vector<world::TileKey> previousVisibleTerrain;
         // Stream the actual waterfront during the main menu as well as play.
         const auto streamTerrain = [&] {
@@ -547,18 +630,33 @@ int main(int argc, char** argv) {
                 mapKeys.clear();
                 for (auto key : visibleTerrain)
                     if (key.zoom == tilePlanner.settings().localZoom-2) mapKeys.push_back(key);
+                depthKeys.clear();
+                for(auto key:mapKeys) {
+                    const auto parent=world::DepthTile::parent(key);
+                    if(std::ranges::find(depthKeys,parent)==depthKeys.end()) depthKeys.push_back(parent);
+                }
+                depths.retain(depthKeys);
+                for(auto& d:depthWindow)
+                    if(d && std::ranges::find(depthKeys,d->key)==depthKeys.end()) d.reset();
                 if(!mapKeys.empty()) {
-                    // z13 is generalized. Only request z14 building parts and
-                    // heights near the observer, with the central pair first.
+                    // Reuse the same 3x3 fine tiles for building parts
+                    // and unsimplified airport layouts near the observer.
                     const auto c=world::tileFor(engineView->terrainCenter(),tilePlanner.settings().localZoom-1);
                     int n=world::tileSide(c.zoom);
-                    // Serve the local detail before distant horizon tiles.
-                    auto next=mapKeys.insert(mapKeys.begin()+1,c)+1;
+                    // Finish adjacent shoreline coverage before decorative
+                    // buildings: the hull may be crossing a tile boundary.
+                    auto next=mapKeys.insert(mapKeys.begin()+std::min<std::size_t>(9,mapKeys.size()),c)+1;
                     for(int j=-1;j<=1;++j) for(int i=-1;i<=1;++i)
                         if((i || j) && c.y+j>=0 && c.y+j<n)
                             next=mapKeys.insert(next,world::TileKey{c.zoom,(c.x+i+n)%n,c.y+j})+1;
                 }
+                // Add silhouettes only after planning local bathymetry and
+                // detail. A distant tile must not expand either working set.
+                for(auto key:visibleTerrain)
+                    if(key.zoom==tilePlanner.settings().localZoom-4) mapKeys.push_back(key);
                 maps.retain(mapKeys);
+                for(auto& tile:horizonWindow)
+                    if(tile && std::ranges::find(mapKeys,tile->key)==mapKeys.end()) tile.reset();
                 for(auto* window:{&mapWindow,&buildingWindow})
                     for(auto& tile:*window)
                         if(tile && std::ranges::find(mapKeys,tile->key)==mapKeys.end()) tile.reset();
@@ -567,18 +665,26 @@ int main(int argc, char** argv) {
                 previousVisibleTerrain = visibleTerrain;
             }
             elevationTiles.request(visibleTerrain);
+            depths.request(depthKeys);
+            for(auto key:depthKeys) if(auto tile=depths.takeReady(key))
+                depthWindow[world::DepthTile::slot(key)]=*tile;
+            engineView->setDepthWindow(depthWindow);
             maps.request(mapKeys);
             for (auto key : mapKeys)
                 if (auto tile = maps.takeReady(key)) {
+                    if(key.zoom==tilePlanner.settings().localZoom-4) {
+                        horizonWindow[world::horizonSlot(key)]=*tile;
+                        continue;
+                    }
                     auto& window=key.zoom==tilePlanner.settings().localZoom-1 ? buildingWindow : mapWindow;
                     window[world::MapTile::slot(key)]=*tile;
                 }
-            engineView->setMapWindow(mapWindow,buildingWindow);
+            engineView->setMapWindow(mapWindow,buildingWindow,horizonWindow);
             for (std::size_t loaded = 0; loaded < 2; ++loaded) {
                 bool received = false;
                 for (const auto tile : visibleTerrain) {
                     if (const auto payload = elevationTiles.takeReady(tile)) {
-                        engineView->setElevationTile(tile, *payload);
+                        if(!engineView->setElevationTile(tile,*payload)) elevationTiles.rejectDelivery(tile);
                         received = true;
                         break;
                     }
@@ -1321,6 +1427,7 @@ int main(int argc, char** argv) {
                     data.world.weatherValid = true;
                 }
                 data.world.planetOverview = engineView->planetOverview();
+                data.world.freeCamera = engineView->inFreeCamera();
             }
 #endif
             data.starterSwitch = starterSwitch;

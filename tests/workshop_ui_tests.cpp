@@ -698,6 +698,22 @@ namespace {
             EngineControlInput release;
             gui.readWorkshopMenus(release);
         }
+        data.world.freeCamera=true;
+        gui.update(data,0);
+        for (int row : {4,15,16,17,3}) {
+            pointer.mouse={881.f,190.f+28*row};
+            pointer.buttons[MOUSE_BUTTON_LEFT]=pointer.clicked[MOUSE_BUTTON_LEFT]=true;
+            EngineControlInput action;
+            gui.readWorkshopMenus(action);
+            require(!action.showWorkshops && !action.workshopLocationChange && !action.planetViewToggle &&
+                    action.openPlaceSearch==(row==3),
+                    "Free flight keeps place search but hides workshop destinations and their hit targets");
+            pointer.buttons[MOUSE_BUTTON_LEFT]=pointer.clicked[MOUSE_BUTTON_LEFT]=false;
+            EngineControlInput release;
+            gui.readWorkshopMenus(release);
+        }
+        data.world.freeCamera=false;
+        gui.update(data,0);
         gui.toggleWorkshopMenu(GUI::WorkshopMenu::camera);
         require(!gui.workshopMenuOpen(GUI::WorkshopMenu::audio), "Another menu must close Audio");
         gui.toggleWorkshopMenu(GUI::WorkshopMenu::atmosphere);

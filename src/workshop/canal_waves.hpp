@@ -5,8 +5,8 @@
 #include <cmath>
 
 namespace workshop {
-// Incident field of a sheltered harbour. The long waves are residual swell,
-// not waves grown by the light breeze over a single canal width.
+// Fixed bearings cover the full compass. Wind redistributes energy instead
+// of rotating the field about the origin when a weather update arrives.
 struct CanalWaves {
     static constexpr float gravity = 9.81f, depth = 1.2f;
     struct Mode {
@@ -15,30 +15,54 @@ struct CanalWaves {
         // Finite-depth gravity-capillary dispersion (fresh water).
         float omega = std::sqrt((gravity + .000072f*k*k)*k*std::tanh(k*depth));
         float velocityScale = omega/(k*k*depth);
+        float depthGain = 1;
     };
     static constexpr int swellCount = 3, rippleCount = 5;
     std::array<Mode, swellCount+rippleCount> modes{{
-        {.68f,.35f,.013f,0}, {-.44f,1.05f,.008f,1.9f}, {-1.55f,-.32f,.004f,3.8f},
-        {-20,33,0,1.1f}, {-14,52,0,3.7f}, {-40,64,0,2.4f}, {-23,102,0,.4f}, {-68,130,0,5.1f}
+        {.68f,.35f,.013f,0}, {-.88f,.72f,.008f,1.9f}, {-.18f,-1.55f,.004f,3.8f},
+        {-20,33,0,1.1f}, {-42,-11,0,3.7f}, {-6,-54,0,2.4f}, {48,-20,0,.4f}, {33,34,0,5.1f}
     }};
     float peakPeriod = 0, significantHeight = 0;
 
-    // USACE Coastal Engineering Manual II-2 fetch-limited growth, using
-    // representative upwind distance from mid-canal to the nearest bank/end.
-    // These are estimates at very low wind speeds, not measured sea states.
+    float waterDepth=0;
+    CanalWaves() { setDepth(depth,0); }
+    void setDepth(float meters,double clock) {
+        if(!std::isfinite(meters)) return;
+        meters=std::clamp(meters,.25f,100.f);
+        if(meters==waterDepth) return;
+        waterDepth=meters;
+        for(auto& m:modes) {
+            const float dispersion=std::tanh(m.k*meters);
+            const float omega=std::sqrt((gravity+.000072f*m.k*m.k)*m.k*dispersion);
+            // Preserve the phase at this instant even for Unix-epoch time.
+            m.phase=float(std::remainder(m.phase+(double(omega)-m.omega)*clock,6.283185307179586));
+            m.omega=omega;
+            m.velocityScale=omega/(m.k*m.k*std::min(meters,4.f));
+            m.depthGain=std::sqrt(dispersion)*(.55f+.65f*(1-std::exp(-.32f*meters)));
+        }
+    }
+
+    // Fetch-limited growth with exposure estimated from water depth.
     void drive(Breeze wind, float response) {
         const float speed = std::sqrt(wind.speedSquared());
         const float friction = speed*std::sqrt(.001f*(1.1f+.035f*speed));
-        const float fetch = speed > 0 ? speed/std::max(std::abs(wind.x)/44, std::abs(wind.y)/155) : 0;
+        const float fetch = std::clamp(90*waterDepth,20.f,5000.f);
         peakPeriod = std::min(.751f*std::cbrt(fetch*friction/(gravity*gravity)),239.8f*friction/gravity);
         significantHeight = std::min(.0413f*friction*std::sqrt(fetch/gravity),211.5f*friction*friction/gravity);
+        constexpr float residual[]={.013f,.008f,.004f};
+        for(int i=0;i<swellCount;++i) {
+            auto& m=modes[i];
+            const float along=std::max(0.f,(wind.x*m.kx+wind.y*m.ky)/m.k);
+            const float windSea=std::min(.17f,.0016f*along*along);
+            m.amplitude=std::lerp(m.amplitude,residual[i]+windSea,response);
+        }
         // Shift energy between fixed travelling modes. Changing k or
         // multiplying time by a varying frequency would teleport the crests.
         std::array<float,rippleCount> weights{};
         float sum = 0;
         for (int i=0;i<rippleCount;++i) {
             const auto& m=modes[swellCount+i];
-            const float ratio = m.omega*peakPeriod/6.2831853f;
+            const float ratio = m.omega*std::min(peakPeriod,.35f)/6.2831853f;
             const float along = std::max(0.f,(wind.x*m.kx+wind.y*m.ky)/m.k);
             const float offset = (ratio-1)/.18f;
             weights[i] = along*along*std::exp(-.5f*offset*offset);
@@ -47,7 +71,8 @@ struct CanalWaves {
         // Hs = 4 sigma, variance = sum(a²/2). Relax energy over time.
         for (int i=0;i<rippleCount;++i) {
             auto& a=modes[swellCount+i].amplitude;
-            const float energy = sum>0 ? significantHeight*significantHeight*weights[i]/(8*sum) : 0;
+            const float rippleHeight=std::min(.021f,significantHeight);
+            const float energy = sum>0 ? rippleHeight*rippleHeight*weights[i]/(8*sum) : 0;
             a=std::sqrt(std::lerp(a*a,energy,response));
         }
     }

@@ -139,6 +139,30 @@ int main(int argc, char** argv) try {
             "Cloud and precipitation fields must be retained");
     require(std::abs(world::terrariumElevation(128, 0, 0) + 0.0f) < 1e-4f,
             "Terrarium RGB elevation decoding must preserve the zero datum");
+    {
+        const auto empty=world::terrariumElevation(0,0,0);
+        const auto transparent=world::terrariumElevation(128,4,0,0);
+        require(!std::isfinite(empty) && !std::isfinite(transparent) &&
+                !std::isfinite(world::terrariumElevation(255,255,255)),
+                "Empty, transparent and impossible elevation pixels are not ground");
+        world::TerrainTile partial{{},2,{empty,transparent,1200,1600}};
+        require(std::abs(partial.sample(.25,.5)-1300)<.01 && !std::isfinite(partial.sample(.5,0)),
+                "Renormalize valid DEM weights and leave empty footprints for the parent");
+        partial.elevation_m={-430,-430,-430,-430};
+        require(partial.sample(.5,.5)==-430,"Below-sea-level dry terrain must survive");
+        partial.elevation_m={-5800,-5800,-5800,-5800};
+        require(partial.sample(.5,.5)==0,"Do not draw the abyss while waiting for ocean coverage");
+        require(partial.seabed(.5,.5)==-5800,"Seafloor must remain available to bathymetry");
+        world::DepthTile depth;
+        depth.key={10,512,512};
+        depth.bed=partial;
+        require(depth.readLakes(R"({"features":[{"attributes":{"Depth_avg":3.3},"geometry":{"rings":[[[0,0],[2000,0],[2000,-2000],[0,-2000],[0,0]]]}}]})")
+                && std::abs(depth.sample(.01f,.01f,false)-3.3f)<.1f &&
+                depth.sample(.2f,.2f,false)==0 && depth.sample(.01f,.01f,true)==5800,
+                "Clip lake depths to the right water body; never apply negative land heights as inland depth");
+        require(!depth.readLakes(R"({"features":[{"attributes":{"Depth_avg":7},"geometry":{"rings":[[[0,0]})"),
+                "Reject truncated lake polygons");
+    }
     const auto localTiles = world::TileStreamPlanner{}.visibleTiles(planet.location(), 0);
     require(localTiles.size() == 9 && localTiles.front() == world::tileFor(planet.location(), 15),
             "Local terrain must preload only the centred 3x3 bubble");
@@ -152,12 +176,25 @@ int main(int argc, char** argv) try {
         require(!seen[world::MapTile::slot(k)], "No alias in the cover atlas");
         seen[world::MapTile::slot(k)]=true;
     }
-    for (const auto location:{planet.location(),world::Geodetic{0,179.9999,0},world::Geodetic{0,-179.9999,0}}) {
+    const world::Geodetic balaton{46.97,17.93,0};
+    for (const auto location:{planet.location(),balaton,world::Geodetic{0,179.9999,0},world::Geodetic{0,-179.9999,0}}) {
         const auto keys=world::TileStreamPlanner{}.streamTiles(location,0);
         const auto center=world::tileFor(location,15);
         const int side=world::tileSide(15);
         require(keys.size()<=world::StreamPolicy{}.maxVisibleTiles && keys[1]==world::tileFor(location,13),
                 "Keep the fine window bounded and prioritize the central parent");
+        std::array<bool,std::tuple_size_v<world::HorizonWindow>> masks{};
+        for(auto key:keys) if(key.zoom==11) {
+            require(!masks[world::horizonSlot(key)],"Horizon masks must not overwrite one another");
+            masks[world::horizonSlot(key)]=true;
+        }
+        for(int dy=-24;dy<=24;++dy) for(int dx=-24;dx<=24;++dx) {
+            if(dx*dx+dy*dy>24*24) continue;
+            const world::TileKey k{11,((center.x+dx+side)%side)/16,(center.y+dy)/16};
+            require(std::ranges::find(keys,k)!=keys.end(),"Cover the doubled horizon across the date line");
+        }
+        require(std::ranges::find(keys,world::TileKey{13,center.x/4,(center.y+20)/4})==keys.end(),
+                "The opposite bank should not request z13 ground detail");
         for(int dy=-12;dy<=12;++dy) for(int dx=-12;dx<=12;++dx) {
             if(dx*dx+dy*dy>12*12) continue;
             const world::TileKey k{13,((center.x+dx+side)%side)/4,(center.y+dy)/4};
@@ -172,6 +209,10 @@ int main(int argc, char** argv) try {
             return field(26,field(10,name)+field(18,std::string{24,3}+polygon)+std::string{40,16,120,2});
         };
         auto payload=layer("building")+layer("water")+layer("park");
+        const auto mask=world::decodeHorizon(world::tileFor(balaton,11),payload);
+        require(mask && mask->cover[256*512+256]==255 && mask->cover.front()==0 &&
+                mask->buildings.empty() && mask->transport.empty() && mask->surface.empty(),
+                "Distant water must not load a second set of ground objects or detailed surface");
         const auto tile=world::decodeMap(window[1],payload);
         require(tile && tile->buildings.size()==1 && tile->buildings.front().u==.5f
                 && tile->cover[256*512+256]==world::MapTile::water && tile->cover.front()==world::MapTile::land,
@@ -215,6 +256,44 @@ int main(int argc, char** argv) try {
             catalog.match(k,887.f/8,1709.f/8,3565.f/8,4160.f/8,world::mvt::Routes(k).metersPerPixel,paint);
             require(paint.surveyed && paint.lighted && paint.width==45 && paint.first==world::aviation::designation("13L") &&
                     paint.toEnd>3500 && paint.fromStart<0,"Clipped Budapest runway retains its distant threshold");
+            // Model a curved, width-tagged taxiway and a missing runway
+            // centreline over two adjacent Budapest airport tiles.
+            const auto turn=field(18,std::string{0,0,1,1,2,2})+std::string{24,2}
+                           +field(34,std::string{9,4,4,26,8,0,6,6,0,8});
+            const auto taxi=field(26,field(10,"aeroway")+field(18,turn)+field(26,"class")+field(26,"ref")
+                +field(26,"width")+field(34,field(10,"taxiway"))+field(34,field(10,"A1"))
+                +field(34,field(10,"23 m"))+std::string{40,16});
+            world::MapWindow detail{};
+            world::AirportAtlas atlas;
+            for(int y:{5732,5733}) {
+                world::TileKey child{14,9068,y};
+                auto fine=world::decodeMap(child,taxi+air("apron","A",true)+layer("building")
+                                           +line("primary",""),true,&catalog);
+                require(fine && fine->taxiSegments==3 && fine->runwaySegments==1 &&
+                        fine->matchedRunways==1 && fine->roads==0 && fine->buildings.size()==1 &&
+                        fine->cover.empty(),"Fine tiles keep airport paths and buildings without duplicating roads");
+                const auto& records=fine->transport;
+                const auto s=world::mvt::Routes::header;
+                require((records.at(s+2)&255)==23 && records.at(s+3)==world::aviation::inscription("A1") &&
+                        records.at(s+1)==records.at(s+7) && records.at(s+8)==records.at(s+14),
+                        "Taxiway segments must follow each bend at the tagged width");
+                const auto r=s+3*7;
+                require(records.at(r+3)==world::aviation::designation("13L") &&
+                        records.at(r+4)==world::aviation::designation("31R") &&
+                        (y==5732 ? std::bit_cast<float>(records.at(r+5))<0 :
+                                   std::bit_cast<float>(records.at(r+5))>100),
+                        "Catalog runway retains its displaced threshold across the seam");
+                detail[world::MapTile::slot(child)]=fine;
+            }
+            atlas.select(detail);
+            for(int y:{5732,5733}) {
+                const auto entry=atlas.directory[(y&31)*32+(9068&31)];
+                require((entry&31)==25 && atlas.tiles.at(entry>>5)->key.y==y,
+                        "Fine atlas replaces only available apron, taxi and runway layers");
+            }
+            atlas.select({});
+            require(std::ranges::all_of(atlas.directory,[](auto x){return x==0;}),
+                    "Eviction must restore the generalized airport layout");
         }
         require(routes && routes->roads==1 && routes->rails==1 && routes->nearRoute(256,256)
                 && !routes->nearRoute(0,0),"Map routes must index roads and rail but exclude tunnels and ferries");
@@ -237,6 +316,17 @@ int main(int argc, char** argv) try {
                 house("height","18 m")->buildings.at(0).height==18 &&
                 std::abs(house("building:levels","4")->buildings.at(0).height-12.4f)<.01f,
                 "Map heights and level estimates are metres");
+        auto tower=house("height","300 ft")->buildings.at(0);
+        tower.length=.04f;
+        tower.width=.02f;
+        require(tower.skyscraper(1000) && !tower.skyscraper(1500),
+                "Use the full mapped footprint in metres, not its half extent or the narrow axis alone");
+        std::swap(tower.length,tower.width);
+        require(tower.skyscraper(1000) && !tower.skyscraper(1500),"Tower detection must be rotation independent");
+        tower.bottom=70;
+        require(!tower.skyscraper(1000),"A short rooftop part is not another skyscraper");
+        tower={.5f,.5f,.002f,.002f,0,14};
+        require(!tower.skyscraper(1000),"A tiny footprint must not turn a shed into a tower");
     }
     require(world::tileCenter(budapestTile).valid(), "A streamed tile must have a valid globe centre");
     for (std::size_t i = 0; i < world::workshopLocations.size(); ++i) {
@@ -389,8 +479,15 @@ int main(int argc, char** argv) try {
                 require(!scene->terrainVertices().empty() && !scene->terrainCalibrated() &&
                         scene->rainSurfaceAt(28,0).water && scene->rainSurfaceAt(120,0).water &&
                         !scene->rainSurfaceAt(-35,0).water,"Mapped water must extend through the former wharf");
+                scene->setTerrainTile({dock.front(),2,{-32768,-9999,world::missingElevation,32767}});
+                scene->build(state);
+                require(!scene->terrainCalibrated() && std::isfinite(scene->terrainHeightAt({})),
+                        "A missing dock measurement must not poison the reference height");
                 scene->setTerrainTile({dock.front(), 2, {100,100,100,100}});
                 scene->build(state);
+                // The dock is still inside the coarse mesh after the
+                // flight, but its surveyed tile will have been evicted.
+                const auto base=scene->terrainHeightAt({});
                 scene->boat.board();
                 scene->boat.x=120;
                 scene->boat.y=210;
@@ -411,6 +508,33 @@ int main(int argc, char** argv) try {
                 scene->setMapWindow({});
                 scene->advanceLaunch(.04f,{});
                 require(scene->boat.y==stop && scene->waitingForWater(),"Wait for unloaded shoreline data");
+                Vector3 detached=scene->boatPosition();
+                scene->boat.speed=2;
+                scene->observeLaunch(.04f,detached);
+                require(scene->boat.aboard && scene->boat.y==stop && scene->boat.speed==2,
+                        "A detached camera without shoreline coverage must leave the launch in place");
+                {
+                    // Power across a z13 boundary with the bow in the
+                    // neighbouring tile and the stern still in the first.
+                    auto next=std::make_shared<world::MapTile>();
+                    next->key=river->key;
+                    ++next->key.x;
+                    std::ranges::fill(next->cover,world::MapTile::water);
+                    world::MapWindow crossing{};
+                    crossing[world::MapTile::slot(river->key)]=river;
+                    crossing[world::MapTile::slot(next->key)]=next;
+                    scene->setMapWindow(crossing);
+                    const auto seam=scene->terrainFrame().toLocal(world::tileCoordinate(next->key,0,.5));
+                    scene->boat.x=seam.east_m-18.08f;
+                    scene->boat.y=seam.north_m;
+                    scene->boat.heading=0;
+                    scene->boat.speed=2;
+                    scene->advanceLaunch(.08f,{.throttle=1,.pull=true,.paddle=true});
+                    require(!scene->waitingForWater() && scene->boat.x>seam.east_m-18 &&
+                            world::tileFor(scene->locationAt(scene->boatPosition()),13)==next->key,
+                            "Tile boundaries must not act like walls across connected water");
+                    scene->boat.heading=1.04719755f;
+                }
                 // Double the old flight and stay inside one fine tile so
                 // the height sample doesn't interpolate its unloaded neighbour.
                 constexpr float east=13000, north=8400;
@@ -438,15 +562,84 @@ int main(int argc, char** argv) try {
                         scene->getSortedGlassStart()>scene->getGlassVertexStart() &&
                         std::abs(scene->boatPosition().z-scene->terrainHeightAt(flight))<u,
                         "A distant launch rides the new water level with its wake after dock eviction");
+                {
+                    scene->boat.x=24000;
+                    scene->boat.y=0;
+                    const auto destination=scene->locationAt(scene->boatPosition());
+                    auto sea=std::make_shared<world::MapTile>();
+                    sea->key=world::tileFor(destination,13);
+                    std::ranges::fill(sea->cover,world::MapTile::water);
+                    sea->ocean.resize(sea->cover.size(),true);
+                    world::MapWindow ocean{};
+                    ocean[world::MapTile::slot(sea->key)]=sea;
+                    scene->setMapWindow(ocean);
+                    auto data=std::make_shared<world::DepthTile>();
+                    data->key=world::DepthTile::parent(sea->key);
+                    data->bed={data->key,2,{-2300,-2300,-2300,-2300}};
+                    world::DepthWindow depths{};
+                    depths[world::DepthTile::slot(data->key)]=data;
+                    scene->setDepthWindow(depths);
+                    detached=Vector3Add(scene->boatPosition(),{120*u,-70*u,80*u});
+                    const auto cameraGeo=scene->locationAt(detached);
+                    const auto throttle=scene->boat.throttle;
+                    scene->observeLaunch(.04f,detached);
+                    require(scene->boat.aboard && scene->boat.throttle==throttle &&
+                            world::bearingTo(cameraGeo,scene->locationAt(detached)).distance_m<.05,
+                            "Keep the camera stationary and the helm attached across a sailing rebase");
+                    const auto after=scene->locationAt(scene->boatPosition());
+                    require(scene->offshoreFrame() && !scene->waitingForWater() && scene->boat.y>0 &&
+                            world::bearingTo(destination,after).distance_m<.5 &&
+                            scene->berthBearing().distance_m>23000 && scene->boatDepth().meters>2299,
+                            "Rebase at sea without losing position, bathymetry or bearing home");
+                    auto home=scene->terrainFrame().toLocal(scene->getGlobalLocation());
+                    scene->boat.x=home.east_m-18+28;
+                    scene->boat.y=home.north_m;
+                    scene->setMapWindow(harbor);
+                    scene->advanceLaunch(0,{});
+                    require(!scene->offshoreFrame() && scene->boat.nearDock(),"Rejoin the actual berth on return");
+                    scene->setDepthWindow({});
+                }
                 scene->boat.x=workshop::FishingBoat::dockX;
                 scene->boat.y=0;
                 scene->boat.dock();
-                scene->setObserver({});
+                scene->setObserver(flight);
                 scene->setMapWindow({});
                 scene->build(state);
-                const auto base = scene->terrainHeightAt({});
                 require(std::abs(scene->terrainHeightAt(flight) - base - 30*u) < .02f,
                         "Parent terrain should cover the flight before detail arrives");
+                // A missing neighbour on a high plateau must not become a
+                // vertical drop to the distant workshop's elevation.
+                const Vector3 gap=Vector3Add(flight,{4500*u,0,0});
+                require(std::abs(scene->terrainHeightAt(gap)-base-30*u)<.02f,
+                        "A pending tile should continue the surrounding plateau");
+                const auto gapKey=world::tileFor(scene->locationAt(gap),13);
+                scene->setTerrainTile({gapKey,2,{1850,1850,1850,1850}});
+                scene->build(state);
+                require(std::abs(scene->terrainHeightAt(gap)-base-1750*u)<.02f &&
+                        std::ranges::all_of(scene->terrainVertices(),[&](const auto& v){
+                            return v.position.z>=base+29.9f*u && v.position.z<=base+1750.1f*u;
+                        }),"Delayed real heights replace estimates without dropping unmeasured vertices to zero");
+                scene->setTerrainTile({moved.front(),2,{-32768,-32768,-32768,-32768}});
+                scene->build(state);
+                require(std::abs(scene->terrainHeightAt(flight)-base-30*u)<.02f,
+                        "A void detail tile must not punch a pit through its parent");
+                scene->setTerrainTile({moved.front(),2,{-390,-390,-390,-390}});
+                scene->build(state);
+                require(std::abs(scene->terrainHeightAt(flight)-base-30*u)<.02f,
+                        "A delayed water mask must not expose seafloor below the neighbouring terrain");
+                scene->setMapWindow(openWater);
+                scene->build(state);
+                require(std::abs(scene->terrainHeightAt(flight)-base+100*u)<.02f,
+                        "Mapped seafloor must be drawn at sea level relative to the dock");
+                auto dry=std::make_shared<world::MapTile>();
+                dry->key=moved[1];
+                world::MapWindow basin{};
+                basin[world::MapTile::slot(dry->key)]=dry;
+                scene->setMapWindow(basin);
+                scene->build(state);
+                require(std::abs(scene->terrainHeightAt(flight)-base+490*u)<.02f,
+                        "Confirmed land below sea level must keep its elevation");
+                scene->setMapWindow({});
                 scene->setTerrainTile({moved.front(), 2, {155,155,155,155}});
                 scene->build(state);
                 require(std::abs(scene->terrainHeightAt(flight) - base - 55*u) < .02f,
@@ -496,6 +689,24 @@ int main(int argc, char** argv) try {
                         models[EngineScene::detailedHouse].size()>models[EngineScene::roofHouse].size() &&
                         models[EngineScene::roofHouse].size()>models[EngineScene::blockHouse].size(),
                         "Each LOD must reduce vertex work");
+                require(models[EngineScene::detailedTower].size()>models[EngineScene::steppedTower].size() &&
+                        models[EngineScene::steppedTower].size()>models[EngineScene::distantTower].size(),
+                        "A tower must lose setback geometry with distance");
+                for(auto lod:{EngineScene::detailedTower,EngineScene::steppedTower,EngineScene::distantTower}) {
+                    int windows=0;
+                    float roof=0;
+                    for(const auto& v:models[lod]) {
+                        roof=std::max(roof,v.position.z);
+                        if(v.material.w==-10) {
+                            ++windows;
+                            require(v.material.x==u && v.material.y>0 &&
+                                    Vector3DotProduct(v.position,v.normal)>.5f && v.normal.z==0,
+                                    "Tower windows belong to the outward walls, not extra pane geometry");
+                        } else require(v.material.w==-11 && v.normal.z>=0,
+                                       "The crown and exposed terrace rings must face outward");
+                    }
+                    require(roof==1 && windows>=24,"All tower LODs keep the full height and four lit facades");
+                }
                 const auto card=EngineScene::bakeTree(models[EngineScene::solidTree]);
                 auto opaque=std::ranges::count_if(card,[](auto pixel){return pixel.a!=0;});
                 require(models[EngineScene::solidTree].size()>1500 && opaque>5000 &&
@@ -513,6 +724,28 @@ int main(int argc, char** argv) try {
                 require(before==scene->terrainRevision() && batches[EngineScene::detailedHouse].size()==1 &&
                         std::abs(batches[EngineScene::detailedHouse][0].sizeTint.z-40*u)<.01f,
                         "Detailed parts replace parent buildings without rebuilding terrain");
+                auto high=std::make_shared<world::MapTile>(*detail);
+                high->buildings.front().height=365;
+                parts[world::MapTile::slot(high->key)]=high;
+                scene->setMapWindow(maps,parts);
+                scene->build(state);
+                scene->selectScenery(flight,{});
+                require(batches[EngineScene::detailedHouse].empty() && batches[EngineScene::detailedTower].size()==1 &&
+                        std::abs(batches[EngineScene::detailedTower].front().sizeTint.z-360*u)<.01f,
+                        "A streamed height change must replace rather than overlay the parent house");
+                const auto foot=batches[EngineScene::detailedTower].front().positionAngle;
+                const Vector3 crown{foot.x,foot.y,foot.z+360*u};
+                scene->selectScenery(crown,{});
+                require(batches[EngineScene::detailedTower].size()==1,"Close to a tower top still needs full detail");
+                scene->selectScenery(Vector3Add(crown,{500*u,0,0}),{});
+                require(batches[EngineScene::steppedTower].size()==1,"Mid-range skyscraper LOD");
+                scene->selectScenery(Vector3Add(crown,{1500*u,0,0}),{});
+                require(batches[EngineScene::distantTower].size()==1,"Distant skyscraper LOD");
+                scene->setMapWindow(maps,{});
+                scene->build(state);
+                scene->selectScenery(flight,{});
+                require(batches[EngineScene::detailedTower].empty() && batches[EngineScene::detailedHouse].size()==1,
+                        "Unloading height detail must remove the tower and restore only the fallback footprint");
                 auto crossing=std::make_shared<world::MapTile>();
                 crossing->key=tile->key;
                 float cx=float(uv[0]*side),cy=float(uv[1]*side);
@@ -588,6 +821,58 @@ int main(int argc, char** argv) try {
                 scene->setWeather(shower);
                 require(scene->rainIntensity()==0,"Snow must not produce raindrop rings");
                 const auto home=scene->getGlobalLocation();
+                // Simulate a low southern bank 14 km across Lake Balaton.
+                // Only the north shore has local data. Keep the two source
+                // heights distinct to detect hole filling instead of sampling.
+                scene->setFlightOrigin(balaton);
+                const auto shores=planner.streamTiles(balaton,0);
+                scene->evictTerrainTiles(shores);
+                // This point is less than one grid cell from a tile edge.
+                // Populate the entire 3x3 near window for interpolation.
+                for(auto key:shores) {
+                    if(key.zoom==15) scene->setTerrainTile({key,2,{105,105,105,105}});
+                    if(key.zoom==11) scene->setTerrainTile({key,2,{145,145,145,145}});
+                }
+                scene->build(state);
+                const auto level=scene->terrainHeightAt({});
+                require(scene->loadRadius()<11000*u && scene->terrainRadius()==2*scene->loadRadius() &&
+                        scene->terrainRadius()>19500*u && scene->fadeStart()*2>14000*u,
+                        "Double only the coarse fade and cutoff around Balaton");
+                require(std::abs(scene->terrainHeightAt({0,-14000*u,0})-level-40*u)<.1f*u,
+                        "Sample the far shore from the horizon tiles");
+                for(int i=0;i<32;++i) {
+                    const float r=.99f*scene->terrainRadius(),a=i*PI/16;
+                    require(std::abs(scene->terrainHeightAt({r*std::cos(a),r*std::sin(a),0})-level-40*u)<.1f*u,
+                            "Mesh and height queries must reach the end of the coarse fade");
+                }
+                require(level/u<scene->localSnowLine_m()-540 &&
+                        world::mountainSnowLine_m(0)>world::mountainSnowLine_m(46) &&
+                        world::mountainSnowLine_m(46)>world::mountainSnowLine_m(70) &&
+                        world::mountainSnowLine_m(46)==world::mountainSnowLine_m(-46),
+                        "Keep lowlands green and lower the snowline towards either pole");
+                // A mountain that becomes the flight origin has a local
+                // height near zero but must still be above the snowline.
+                const world::Geodetic summit{45.83,6.86,0};
+                scene->setFlightOrigin(summit);
+                const auto alpine=planner.streamTiles(summit,0);
+                scene->evictTerrainTiles(alpine);
+                scene->setTerrainTile({alpine[1],2,{4100,4100,4100,4100}});
+                scene->build(state);
+                require(scene->terrainHeightAt({})/u>scene->localSnowLine_m()+500,
+                        "Coarse elevation must retain snow before detail arrives");
+                for(auto key:alpine) if(key.zoom==15)
+                    scene->setTerrainTile({key,2,{4700,4700,4700,4700}});
+                scene->build(state);
+                require(std::abs(scene->terrainHeightAt({})/u-scene->localSnowLine_m()-
+                                 (4700-world::mountainSnowLine_m(summit.latitude_deg)))<.1f,
+                        "Snow follows absolute elevation after fine tile calibration");
+                scene->setPlanetOverview(true);
+                scene->setTerrainTile({world::tileFor(summit,3),2,{4700,4700,4700,4700}});
+                const auto& globe=scene->build(state);
+                require(std::ranges::any_of(globe,[](const auto& v){
+                    return v.position.z>25 && v.material.x>.8f && v.material.z>.95f;
+                }),"The globe also shows high alpine snow");
+                scene->setPlanetOverview(false);
                 const world::Geodetic target{-33.86,151.21,0};
                 scene->setFlightOrigin(target);
                 const auto remote=planner.streamTiles(target,0);

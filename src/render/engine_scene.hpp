@@ -20,6 +20,7 @@
 #include "workshop/view_settings.hpp"
 #include "world/planet_world.hpp"
 #include "world/map_tile.hpp"
+#include "world/bathymetry.hpp"
 #include "world/weather_service.hpp"
 #include "world/celestial.hpp"
 
@@ -72,7 +73,16 @@ public:
     // A search flight borrows the renderer, not the workshop or its boat.
     void setFlightOrigin(std::optional<world::Geodetic> origin);
     bool remoteFlight() const { return flightFrame.has_value(); }
-    const world::LocalFrame& terrainFrame() const { return flightFrame ? *flightFrame : planetWorld.localFrame(); }
+    const world::LocalFrame& terrainFrame() const {
+        if(flightFrame) return *flightFrame;
+        return sailingFrame ? *sailingFrame : planetWorld.localFrame();
+    }
+    bool offshoreFrame() const { return sailingFrame.has_value(); }
+    world::WorkshopBearing berthBearing() const;
+    world::Sounding boatDepth() const;
+    void setDepthWindow(const world::DepthWindow& depths) {
+        if(depthWindow!=depths) { depthWindow=depths; terrainMeshDirty=true; }
+    }
     world::SolarPosition getSolarPosition() const;
     const world::CelestialSky& sky() const { return celestial; }
     const world::WorkshopLocation& getWorkshopLocation() const { return planetWorld.workshop(); }
@@ -84,10 +94,18 @@ public:
     void setObserver(Vector3 position) { observer = position; }
     float loadRadius() const { return localRadius; } // scene units
     float fadeStart() const { return localRadius/world::StreamPolicy::fadeScale; }
+    float terrainRadius() const { return localRadius*world::StreamPolicy::horizonScale; }
+    float terrainDatum_m() const {
+        return terrainReferenceSet ? terrainReference_m : coarseDockHeight.value_or(0.f)-terrainBase_m;
+    }
+    float localSnowLine_m() const {
+        return world::mountainSnowLine_m(locationAt(observer).latitude_deg)-terrainDatum_m();
+    }
     bool workshopVisible() const { return !planetOverview && renderWorkshop; }
     bool waitingForWater() const { return waitingForMap; }
     Vector4 wakeBounds() const { return wakeRect; }
     void advanceLaunch(float seconds, workshop::FishingBoat::Controls controls);
+    void observeLaunch(float seconds, Vector3& freeEye);
     bool workshopDetailed() const { return !planetOverview && detailedWorkshop; }
     void setMapWindow(const world::MapWindow& maps,const world::MapWindow& detail={}) {
         if(buildingWindow!=detail) {
@@ -105,8 +123,8 @@ public:
     void setTerrainLod(int lod);
     void setTerrainBase(float base_m);
     // Returns the best currently streamed ground height in local scene units.
-    // Unloaded terrain falls back to the local shore/yard base so camera
-    // movement remains safe while a tile is arriving.
+    // Inside the grid, gaps use parent data or interpolated neighbours.
+    // Outside the grid (or without any samples) use the local shore base.
     float terrainHeightAt(Vector3 localPosition) const;
     struct RainSurface { float height_m; bool water; };
     RainSurface rainSurfaceAt(float east_m, float north_m) const;
@@ -115,7 +133,8 @@ public:
     world::Geodetic locationAt(Vector3 position) const;
     bool terrainCalibrated() const { return terrainReferenceSet; }
     const auto& terrainVertices() const { return terrainMesh; }
-    enum SceneryLod { detailedHouse, roofHouse, blockHouse, solidTree, treeCard,
+    enum SceneryLod { detailedHouse, roofHouse, blockHouse, detailedTower, steppedTower, distantTower,
+                      solidTree, treeCard,
                       bridgeDeck, bridgePier, bridgeSteel, bridgeRail, roadStripe, lodCount };
     struct Instance { Vector4 positionAngle, sizeTint; };
     using Batches = std::array<std::vector<Instance>,lodCount>;
@@ -304,6 +323,7 @@ private:
     void buildFishingBoat(std::vector<EngineSceneVertex>& mesh) const;
     void buildWake(std::vector<EngineSceneVertex>& mesh);
     std::optional<bool> mappedWater(float east_m,float north_m) const;
+    void recenterLaunch();
     float boatDatumX() const { return hall.fore_m+2; }
     void buildHangarStatic(const EngineSceneState<float>& state);
     void buildHangar(std::vector<EngineSceneVertex>& mesh, const EngineSceneState<float>& state) const;
@@ -447,6 +467,7 @@ private:
     std::size_t shadowCasterStart = 0;
     world::PlanetWorld planetWorld;
     struct Berth {
+        std::optional<world::LocalFrame> sailingFrame;
         workshop::FishingBoat launch;
         workshop::FishingGame game;
         std::optional<std::array<float,2>> feet;
@@ -458,9 +479,11 @@ private:
     };
     std::array<std::unique_ptr<Berth>,world::workshopLocations.size()> berths;
     std::optional<world::LocalFrame> flightFrame;
+    std::optional<world::LocalFrame> sailingFrame;
+    world::DepthWindow depthWindow{};
     world::WeatherSample weather;
     world::CelestialSky celestial{};
-    std::vector<Instance> houses, trees;
+    std::vector<Instance> houses, towers, trees;
     Batches batches;
     Batches bridges;
     Vector3 lastEye{};
@@ -481,7 +504,7 @@ private:
     std::optional<world::TileKey> terrainCenter;
     std::vector<float> terrainGrid;
     int terrainCells = 0;
-    float terrainSpacing = 0, outerSpacing = 0;
+    float terrainSpacing = 0, outerSpacing = 0, horizonSpacing = 0;
     float tileWidth_m = 0, sceneryRange_m = 0;
     Vector2 gridCenter{};
     float terrainReference_m = 0;

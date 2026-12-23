@@ -32,7 +32,7 @@ struct FishingBoat {
     struct Load { float thrust, torque, wet; };
     struct Controls {
         float throttle = 0, steer = 0, trim = 0;
-        bool pull = false, kill = false, paddle = false;
+        bool pull = false, kill = false, paddle = false, backPaddle = false;
     };
     float x = dockX, y = 0, heading = 1.5707963f, speed = 0, yaw = 0;
     float tilt = .14f, steer = 0, throttle = 0, rpm = 0, spin = 0, pull = 0, time = 0;
@@ -62,8 +62,9 @@ struct FishingBoat {
     bool nearDock() const { return dockDistance() <= dockRadius; }
     void dock();
 private:
+    Vector2 travelRemainder{};
     Matrix swivel() const;
-    void stepHull(float dt, bool paddle);
+    void stepHull(float dt, float paddle);
     struct Reaction { Vector2 position, impulse; };
     std::vector<Reaction> reactions;
     struct Motor;

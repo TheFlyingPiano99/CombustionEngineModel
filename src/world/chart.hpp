@@ -79,7 +79,7 @@ inline int labelZoom(const mvt::Feature& f) {
     if (f.layer=="mountain_peak") return f.rank<=3 ? 7 : 10;
     if (f.layer=="park" || (f.layer=="landuse" && k=="park")) return 8;
     if (f.layer=="aerodrome_label") return 10;
-    if (f.layer=="aeroway") return k=="runway" ? 11 : k=="taxiway" ? 14 : 16;
+    if (f.layer=="aeroway") return k=="runway" ? 11 : (k=="taxiway" || k=="taxilane") ? 14 : 16;
     if (f.layer=="transportation_name")
         return k=="motorway" || k=="trunk" ? 9 : k=="primary" || k=="secondary" ? 11 : 13;
     if (f.layer=="poi") return k=="park" ? 12 : 15;
@@ -95,7 +95,7 @@ inline Ink ink(const mvt::Feature& f) {
     if (f.layer=="building") return Ink::building;
     if (f.layer=="aeroway") {
         if(k=="runway") return Ink::runway;
-        if(k=="taxiway") return Ink::taxiway;
+        if(k=="taxiway" || k=="taxilane") return Ink::taxiway;
         if(k=="apron") return Ink::apron;
     }
     if (f.layer=="transportation") {

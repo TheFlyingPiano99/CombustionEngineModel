@@ -87,6 +87,7 @@ void FishingBoat::dock() {
     speed = sway = yaw = steer = throttle = pull = 0;
     heave = pitch = roll = heaveRate = pitchRate = rollRate = 0;
     x = dockX; y = 0; heading = pi/2; tilt = .14f;
+    travelRemainder={};
     if (motor) {
         auto& e=motor->engine;
         e.setStarterEngaged(false);
@@ -120,13 +121,13 @@ void FishingBoat::advance(float dt, Controls k) {
     while (dt>0) {
         const float step=std::min(dt,.02f);
         time+=step;
-        stepHull(step,k.paddle);
+        stepHull(step,k.backPaddle ? -1.f : float(k.paddle));
         water.advance(step);
         dt-=step;
     }
 }
 
-void FishingBoat::stepHull(float dt, bool paddle) {
+void FishingBoat::stepHull(float dt, float paddle) {
     auto& e=motor->engine;
     auto* screw=e.getDriveshaft()->getPropeller();
     water.follow(x,y);
@@ -210,7 +211,7 @@ void FishingBoat::stepHull(float dt, bool paddle) {
         apply(Vector3Add(hub,Vector3Scale(axis,length*.5f)),Vector3Scale(shaftDrag,1.f/steps));
     }
     rotor.propellerPitchOffset_rad=screw->getPitchOffset_rad();
-    if (paddle) apply({-1.6f,0,-z0},{62*std::cos(steer),-62*std::sin(steer),0});
+    if (paddle) apply({-1.6f,0,-z0},{62*paddle*std::cos(steer),-62*paddle*std::sin(steer),0});
 
     // Clip the rendered exterior triangles against the local free surface.
     // The projected area and mean depth give displaced volume; the lateral
@@ -286,8 +287,13 @@ void FishingBoat::stepHull(float dt, bool paddle) {
     const auto newCg=Vector3Transform(hull.cg,attitude());
     const float du=speed*dt+cg.x-cs*newCg.x+sn*newCg.y;
     const float dv=sway*dt+cg.y-sn*newCg.x-cs*newCg.y;
-    x+=fx*du-fy*dv;
-    y+=fy*du+fx*dv;
+    // Carry sub-ULP travel forward rather than losing slow motion far
+    // from the origin at high frame rates.
+    const float dx=fx*du-fy*dv+travelRemainder.x,dy=fy*du+fx*dv+travelRemainder.y;
+    const float nextX=x+dx,nextY=y+dy;
+    travelRemainder={dx-(nextX-x),dy-(nextY-y)};
+    x=nextX;
+    y=nextY;
     const float forward=speed*cs+sway*sn;
     sway=sway*cs-speed*sn;
     speed=forward;

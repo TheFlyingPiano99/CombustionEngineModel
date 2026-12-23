@@ -19,8 +19,11 @@ void main() {
     float opaqueDepth = texelFetch(sceneDepth, ivec2(gl_FragCoord.xy), 0).r;
     if (gl_FragCoord.z >= opaqueDepth) discard;
     if (surfaceColor.a < -3.5) {
-        if (shore(worldNormal.xy)<0.) discard;
-        vec3 n=waterNormal(worldPosition);
+        float bank=shore(worldNormal.xy);
+        vec2 delta=worldPosition.xy/lighting.skyColor.w-.5*(lighting.wakeBounds.xy+lighting.wakeBounds.zw);
+        if (bank<0. || length(delta)>=.5*(lighting.wakeBounds.z-lighting.wakeBounds.x)) discard;
+        float depth=localDepth(worldNormal.z,bank);
+        vec3 n=waterNormal(worldPosition,depth);
         float foam=rainRings(worldPosition.xy/lighting.skyColor.w);
         if(surfaceColor.a < -4.5) {
             float flow=length(surfaceColor.gb);
@@ -32,7 +35,7 @@ void main() {
         float z=1./gl_FragCoord.w;
         vec4 hit=traceWater(sceneColor,sceneDepth,z/lighting.skyColor.w,vec3(dir.x,-dir.y,dir.w),
                             camera.eye.w/lighting.skyColor.w);
-        vec3 paint=waterLight(incident,n,foam,hit);
+        vec3 paint=waterLight(incident,n,foam,hit,depthTint(depth));
         float dz=opaqueDepth-gl_FragCoord.z;
         float path=length(worldPosition-camera.eye.xyz)*dz/max(.000001,camera.eye.w/z-dz);
         // Suspended silt: a little transmission just at the surface, then
