@@ -18,7 +18,7 @@ void main() {
     if (outsideWindow(worldPosition,camera.eye.xyz)) discard;
     float visibility=1.-windowFade(worldPosition,camera.eye.xyz);
     float opaqueDepth = texelFetch(sceneDepth, ivec2(gl_FragCoord.xy), 0).r;
-    if (gl_FragCoord.z >= opaqueDepth) discard;
+    if (gl_FragCoord.z <= opaqueDepth) discard;
     if (surfaceColor.a < -3.5) {
         if(lighting.immersion.y>0.) discard; // interface resolved from below in the composite
         float bank=shore(worldNormal.xy);
@@ -42,11 +42,11 @@ void main() {
                             camera.eye.w/lighting.skyColor.w);
         vec3 paint=waterLight(worldPosition,incident,n,foam,hit,depthTint(depth));
         paint+=.16*(truckLight(worldPosition,n)+lanternLight(worldPosition,n));
-        float dz=opaqueDepth-gl_FragCoord.z;
-        float path=length(worldPosition-camera.eye.xyz)*dz/max(.000001,camera.eye.w/z-dz);
+        float bottom=viewDepth(opaqueDepth,camera.eye.w/lighting.skyColor.w)*lighting.skyColor.w;
+        float path=length(worldPosition-camera.eye.xyz)*max(0.,bottom/z-1.);
         // Suspended silt: a little transmission just at the surface, then
         // rapid extinction. The long grazing path hides deeper objects.
-        float transmission = opaqueDepth < 1.0 ? .43*exp(-1.32*path) : 0.0;
+        float transmission = opaqueDepth > 0.0 ? .43*exp(-1.32*path) : 0.0;
         pixel = vec4(paint, visibility*(1.0-transmission));
         return;
     }

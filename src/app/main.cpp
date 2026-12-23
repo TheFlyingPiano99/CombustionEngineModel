@@ -66,7 +66,7 @@ namespace {
                 throw std::runtime_error("Unknown map catalog");
             return json.substr(start, end-start);
         }();
-        return downloadWorldData(std::format("{}{}/{}/{}.pbf", prefix, key.zoom, key.x, key.y), body);
+        return downloadLimited(std::format("{}{}/{}/{}.pbf",prefix,key.zoom,key.x,key.y),body,world::maxVectorBytes);
     }
 
     bool downloadMap(world::TileKey key, world::MapData& out) {
@@ -619,9 +619,11 @@ int main(int argc, char** argv) {
             if(!downloadVectorTile(key,bytes)) return false;
             out=world::decodeMap(key,bytes,false,nullptr,true);
             return bool(out);
-        },std::tuple_size_v<world::SkylineWindow>,2);
-        world::SkylineWindow skyline{};
+        },5*std::tuple_size_v<world::SkylineWindow>,2);
+        auto skylineStorage=std::make_unique<world::SkylineWindow>();
+        auto& skyline=*skylineStorage;
         std::vector<world::TileKey> skylineKeys;
+        std::chrono::steady_clock::time_point nextOutlines{};
         float plannedRange=-1;
         world::TileStream<world::DepthData> depths(downloadDepth,4,2);
         std::vector<world::TileKey> depthKeys;
@@ -657,25 +659,32 @@ int main(int argc, char** argv) {
                     if(d && std::ranges::find(depthKeys,d->key)==depthKeys.end()) d.reset();
                 maps.retain(mapKeys);
                 const auto local=[&](auto key){return std::ranges::find(mapKeys,key)!=mapKeys.end();};
-                const auto distant=[&](auto key){return std::ranges::find(plan.skyline,key)!=plan.skyline.end();};
+                const std::unordered_set<world::TileKey,world::TileKeyHash> distant(plan.skyline.begin(),plan.skyline.end());
                 // Keep a skyline proxy until its full tile arrives. In the
                 // other direction retain footprints, not the entire atlas.
-                for(auto& tile:skyline)
-                    if(tile && !local(tile->key) && !distant(tile->key)) tile.reset();
-                for(auto& tile:mapWindow) if(tile && !local(tile->key)) {
-                    if(distant(tile->key))
-                        skyline[world::skylineSlot(tile->key)]=std::make_shared<world::MapTile>(
-                            world::MapTile{.key=tile->key,.cover={},.buildings=tile->buildings});
-                    tile.reset();
+                const auto evict=[&](world::MapData& tile) {
+                    if(tile && !distant.contains(tile->key) && !local(tile->key)) tile.reset();
+                };
+                for(auto& slot:skyline) {
+                    evict(slot.parent);
+                    for(auto& child:slot.children) evict(child);
+                }
+                for(auto* window:{&mapWindow,&buildingWindow}) {
+                    for(auto& tile:*window) if(tile && !local(tile->key)) {
+                        if(distant.contains(tile->key))
+                            world::footprintSlot(skyline,tile->key)=std::make_shared<world::MapTile>(
+                                world::MapTile{.key=tile->key,.cover={},.buildings=tile->buildings});
+                        tile.reset();
+                    }
                 }
                 for(auto& tile:horizonWindow) if(tile && !local(tile->key)) tile.reset();
-                for(auto& tile:buildingWindow) if(tile && !local(tile->key)) tile.reset();
                 skylineKeys.clear();
                 for(auto key:plan.skyline) {
-                    const auto& proxy=skyline[world::skylineSlot(key)];
+                    const auto& proxy=world::footprintSlot(skyline,key);
                     if(!proxy || proxy->key!=key) skylineKeys.push_back(key);
                 }
                 outlines.retain(skylineKeys);
+                outlines.request(skylineKeys);
                 elevationTiles.retain(visibleTerrain);
                 engineView->evictTerrainTiles(visibleTerrain);
                 previousVisibleTerrain = visibleTerrain;
@@ -694,13 +703,17 @@ int main(int argc, char** argv) {
                     }
                     auto& window=key.zoom==tilePlanner.settings().localZoom-1 ? buildingWindow : mapWindow;
                     window[world::MapTile::slot(key)]=*tile;
-                    if(key.zoom==tilePlanner.settings().localZoom-2) skyline[world::skylineSlot(key)].reset();
+                    world::footprintSlot(skyline,key).reset();
                 }
-            if(!skylineKeys.empty()) {
+            // Batch completions and retries. Do not lock hundreds of
+            // individual tile handles on every rendered frame.
+            const auto now=std::chrono::steady_clock::now();
+            if(!skylineKeys.empty() && now>=nextOutlines) {
+                nextOutlines=now+std::chrono::milliseconds(200);
                 outlines.request(skylineKeys);
                 std::erase_if(skylineKeys,[&](auto key) {
                     auto tile=outlines.takeReady(key);
-                    if(tile) skyline[world::skylineSlot(key)]=*tile;
+                    if(tile) world::footprintSlot(skyline,key)=*tile;
                     return bool(tile);
                 });
             }
@@ -904,7 +917,7 @@ int main(int argc, char** argv) {
                 elevationTiles.resetDelivery();
                 maps.resetDelivery();
                 outlines.resetDelivery();
-                skyline={};
+                skyline.fill({});
                 mapWindow = {};
                 buildingWindow = {};
                 previousVisibleTerrain.clear();

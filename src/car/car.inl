@@ -54,6 +54,7 @@ void Car::install(const std::filesystem::path& file) {
 }
 
 void Car::settle(float height) {
+    travelRemainder={};
     body.z=height;
     body.pitch=body.roll=body.vz=body.pitchRate=body.rollRate=0;
     for(auto& axle:axles) for(auto& wheel:axle.wheels) {
@@ -91,6 +92,7 @@ void Car::park() {
 }
 
 void Car::parkInPlace() {
+    travelRemainder={};
     driving=ignition=lights=braking=false;
     water.reset();
     displaced_m3=intakeDepth=wetTime=flooding=0;
@@ -179,6 +181,35 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
         w.aboveHub=high;
         blocked|=g.blocked;
     }
+    // A tall terrain step has no explicit wall geometry. Infer its dry-side
+    // normal from the supporting wheels. Only an isolated blocked wheel
+    // needs extra probes to distinguish a side scrape from a frontal step.
+    Vector2 ledgeNormal{};
+    if(blocked) {
+        int count=0,last=0;
+        for(int i=0;i<4;++i) if(ground[i].blocked) {
+            ledgeNormal.x+=i<2 ? -1.f : 1.f;
+            ledgeNormal.y+=(i%2) ? 1.f : -1.f;
+            last=i;
+            ++count;
+        }
+        if(count==1) {
+            const auto& axle=axles[last/2];
+            const auto& wheel=axle.wheels[last%2];
+            const float dx=longitudinal(last/2),dy=axle.lateral(last%2);
+            const auto clear=[&](float a,float b) {
+                const auto g=surface(x+c*a-s*b,y+s*a+c*b);
+                return !g.blocked && g.height-wheel.tire.sink<=wheel.z;
+            };
+            const bool along=clear(dx+.6f*ledgeNormal.x,dy);
+            const bool across=clear(dx,dy+.6f*ledgeNormal.y);
+            if(along!=across) {
+                if(along) ledgeNormal.y=0;
+                else ledgeNormal.x=0;
+            }
+        }
+        ledgeNormal=Vector2Normalize(ledgeNormal);
+    }
     const bool shore=std::ranges::any_of(ground,[](Ground a){return a.nearWater || a.waterDepth>0;});
     if(shore && !water) {
         water=std::make_unique<workshop::CanalWater>();
@@ -200,7 +231,7 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
         hydro={};
     }
     remainder+=std::min(dt,.065f);
-    bool railContact=false;
+    bool wallContact=false;
     constexpr float step_s=.002f;
     while(remainder>=step_s) {
         const int steps=std::min(5,int(remainder/step_s));
@@ -221,15 +252,13 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
         }
         if(wetTime==0) drowned=false;
         for(int i=0;i<steps;++i) {
-            step(step_s,k,ground);
-            if(!barriers.empty()) railContact|=resolveBarriers(barriers);
+            step(step_s,k,ground,ledgeNormal);
+            if(!barriers.empty()) wallContact|=resolveBarriers(barriers);
         }
         if(water) water->advance(interval);
         remainder-=interval;
     }
-    // Report contact to the HUD without applying the wheel obstruction
-    // brake to a truck that is sliding parallel to a railing.
-    blocked|=railContact;
+    blocked|=wallContact;
     const auto status=*e.getElectricalStatus();
     volts=status.busVoltage_V;
     battery=status.batteryCharge;
@@ -379,7 +408,7 @@ void Car::waterForces(float dt,const std::array<Ground,4>& ground,const Surface&
     }
 }
 
-void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground) {
+void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground,Vector2 ledgeNormal) {
     auto& e=*engine;
     time+=dt;
     constexpr float g=9.81f, diff=DriveConnection::differentialRatio;
@@ -567,61 +596,37 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground) {
     sway+=dt*(fy/mass-yaw*speed);
     if(braking && std::hypot(speed,sway)<.06f && std::abs(yaw)<.04f) speed=sway=yaw=0;
     if(blocked) {
-        // Allow backing away from an obstruction.
-        if(ground[0].blocked || ground[1].blocked) speed=std::min(speed,0.f);
-        if(ground[2].blocked || ground[3].blocked) speed=std::max(speed,0.f);
-        sway=yaw=0;
+        planar_contact::slide(ledgeNormal,speed,sway);
+        const float separating=std::max(0.f,speed*ledgeNormal.x+sway*ledgeNormal.y);
+        for(int i=0;i<4;++i) if(ground[i].blocked) {
+            const float lever=longitudinal(i/2)*ledgeNormal.y-axles[i/2].lateral(i%2)*ledgeNormal.x;
+            planar_contact::limitTurn(lever,separating,yaw);
+        }
     }
     heading=std::remainder(heading+dt*yaw,6.2831853f);
-    x+=dt*(c*speed-s*sway);
-    y+=dt*(s*speed+c*sway);
+    // Keep slow tangential travel even far from the local origin, where
+    // one 2 ms step can be smaller than a float coordinate increment.
+    const float dx=dt*(c*speed-s*sway)+travelRemainder.x;
+    const float dy=dt*(s*speed+c*sway)+travelRemainder.y;
+    const float nextX=x+dx,nextY=y+dy;
+    travelRemainder={dx-(nextX-x),dy-(nextY-y)};
+    x=nextX;
+    y=nextY;
 }
 
 bool Car::resolveBarriers(std::span<const Barrier> barriers) {
     // Bumper to tailboard, including the tray overhang beyond the tires.
-    // Resolve every 2 ms so even a hard sideways skid cannot skip a rail.
-    constexpr float front=2.76f,rear=3.18f,width=1.08f;
-    constexpr float half=(front+rear)*.5f,offset=(front-rear)*.5f;
-    const float c=std::cos(heading),s=std::sin(heading);
-    bool hit=false;
-    for(const auto& rail:barriers) {
-        const float rx=x-rail.x+c*offset,ry=y-rail.y+s*offset;
-        const float along=rx*rail.dx+ry*rail.dy;
-        const float across=ry*rail.dx-rx*rail.dy;
-        const float z=rail.z+rail.grade*std::clamp(along,-rail.halfLength,rail.halfLength);
-        if(body.z>z+rail.halfHeight || body.z+2.42f<z-rail.halfHeight) continue;
-
-        // Separating axes of the two oriented rectangles. Testing both
-        // pairs keeps the ends of approach rails finite and the road open.
-        const float cosine=std::abs(c*rail.dx+s*rail.dy);
-        const float sine=std::abs(s*rail.dx-c*rail.dy);
-        float depth=std::numeric_limits<float>::max(),nx=0,ny=0;
-        const auto overlaps=[&](float distance,float radius,float ax,float ay) {
-            const float overlap=radius-std::abs(distance);
-            if(overlap<=0) return false;
-            if(overlap<depth) {
-                depth=overlap;
-                nx=distance<0 ? -ax:ax;
-                ny=distance<0 ? -ay:ay;
-            }
-            return true;
-        };
-        const float l=rail.halfLength,w=rail.halfWidth;
-        if(!overlaps(across,w+half*sine+width*cosine,-rail.dy,rail.dx) ||
-           !overlaps(along,l+half*cosine+width*sine,rail.dx,rail.dy) ||
-           !overlaps(rx*c+ry*s,half+l*cosine+w*sine,c,s) ||
-           !overlaps(ry*c-rx*s,width+l*sine+w*cosine,-s,c)) continue;
-
-        hit=true;
-        // Separate with a small allowance for float precision far from
-        // the hangar. Keep tangential motion and allow reversing away.
-        x+=nx*(depth+.002f);
-        y+=ny*(depth+.002f);
-        const float forward=nx*c+ny*s,left=ny*c-nx*s;
-        const float inward=std::min(0.f,speed*forward+sway*left);
-        speed-=inward*forward;
-        sway-=inward*left;
-        yaw=0;
+    constexpr planar_contact::Footprint chassis{-.21f,2.97f,1.08f};
+    const Vector2 forward{std::cos(heading),std::sin(heading)};
+    // A second wall may become active after separating from the first.
+    for(int pass=0;pass<3;++pass) {
+        const auto hit=planar_contact::deepest(barriers,chassis,{x,y},forward,body.z,body.z+2.42f);
+        if(hit.depth<=0) return pass!=0;
+        x+=hit.normal.x*(hit.depth+.002f);
+        y+=hit.normal.y*(hit.depth+.002f);
+        const auto n=planar_contact::localNormal(hit.normal,forward);
+        planar_contact::slide(n,speed,sway);
+        planar_contact::limitTurn(planar_contact::lever(chassis,n),std::max(0.f,n.x*speed+n.y*sway),yaw);
     }
-    return hit;
+    return true;
 }

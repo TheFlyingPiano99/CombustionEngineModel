@@ -1,0 +1,85 @@
+#pragma once
+#include <raymath.h>
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <span>
+
+namespace planar_contact {
+// Static oriented box, in metres. The centre line rises by grade metres
+// per metre along the unit direction (dx,dy).
+struct Barrier {
+    float x,y,z,dx,dy,halfLength,halfWidth,halfHeight,grade;
+};
+
+struct Footprint {
+    float offset,halfLength,halfWidth; // centre offset along the vehicle axis
+};
+
+// Inelastic normal impulse and a small sliding friction impulse bounded
+// by the normal impulse. A separating or purely tangential contact is free.
+inline void slide(Vector2 n,float& vx,float& vy) {
+    const float inward=-(n.x*vx+n.y*vy);
+    if(inward<=0) return;
+    const float tangent=n.x*vy-n.y*vx;
+    const float drag=std::clamp(tangent,-.06f*inward,.06f*inward);
+    vx+=inward*n.x+drag*n.y;
+    vy+=inward*n.y-drag*n.x;
+}
+
+// Only constrain rotation if it drives the contact point farther in.
+// The lever is the signed moment arm of the outward normal about the body.
+inline void limitTurn(float lever,float separating,float& yaw) {
+    if(lever*yaw < -separating) yaw=-separating/lever;
+}
+
+struct Contact {
+    Vector2 normal{};
+    float depth=0;
+};
+
+// The four separating axes of the two rectangles include the finite ends
+// of a railing. Prefer the deepest overlap first: at a panel joint the
+// continuous side face must win over the next panel's shallow end cap.
+inline Contact deepest(std::span<const Barrier> barriers,Footprint body,
+                       Vector2 origin,Vector2 forward,float bottom,float top) {
+    const Vector2 centre=Vector2Add(origin,Vector2Scale(forward,body.offset));
+    const float c=forward.x,s=forward.y;
+    Contact best;
+    for(const auto& wall:barriers) {
+        const float rx=centre.x-wall.x,ry=centre.y-wall.y;
+        const float along=rx*wall.dx+ry*wall.dy;
+        const float across=ry*wall.dx-rx*wall.dy;
+        const float l=wall.halfLength,w=wall.halfWidth;
+        const float z=wall.z+wall.grade*std::clamp(along,-l,l);
+        if(bottom>z+wall.halfHeight || top<z-wall.halfHeight) continue;
+        const float cosine=std::abs(c*wall.dx+s*wall.dy);
+        const float sine=std::abs(s*wall.dx-c*wall.dy);
+        Contact hit{{},std::numeric_limits<float>::max()};
+        const auto axis=[&](float distance,float radius,float ax,float ay) {
+            const float overlap=radius-std::abs(distance);
+            if(overlap<=best.depth) return false;
+            if(overlap<hit.depth)
+                hit={distance<0 ? Vector2{-ax,-ay} : Vector2{ax,ay},overlap};
+            return true;
+        };
+        if(axis(across,w+body.halfLength*sine+body.halfWidth*cosine,-wall.dy,wall.dx) &&
+           axis(along,l+body.halfLength*cosine+body.halfWidth*sine,wall.dx,wall.dy) &&
+           axis(rx*c+ry*s,body.halfLength+l*cosine+w*sine,c,s) &&
+           axis(ry*c-rx*s,body.halfWidth+l*sine+w*cosine,-s,c))
+            best=hit;
+    }
+    return best;
+}
+
+// Vehicle-local normal and the corner with minimum projection on it.
+inline Vector2 localNormal(Vector2 n,Vector2 forward) {
+    return {Vector2DotProduct(n,forward),n.y*forward.x-n.x*forward.y};
+}
+
+inline float lever(Footprint body,Vector2 n) {
+    const float x=body.offset-std::copysign(body.halfLength,n.x);
+    const float y=-std::copysign(body.halfWidth,n.y);
+    return x*n.y-y*n.x;
+}
+}

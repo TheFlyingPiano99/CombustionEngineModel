@@ -2,6 +2,7 @@
 #include "app/workshop_session.hpp"
 #include "render/engine_scene.hpp"
 #include "render/sun_shadows.hpp"
+#include "render/scene_depth.hpp"
 #include "render/sky_lighting.hpp"
 #include "render/pipe_joints.hpp"
 #include "world/chart.hpp"
@@ -52,6 +53,38 @@ namespace {
 
 int main(int argc, char** argv) try {
     require(argc == 2, "Expected engine directory");
+    {
+        world::CrossingGate gate;
+        gate.request(true);
+        gate.advance(1,false);
+        require(gate.active() && gate.closure()==0,"Give traffic advance warning before descending");
+        gate.advance(4,true);
+        require(gate.closure()==0,"Do not lower the arm through an occupied lane");
+        gate.advance(2,false);
+        require(gate.closure()==.5f,"Gate should rotate rather than snap into place");
+        gate.request(false);
+        gate.advance(1,false);
+        require(gate.closure()>0 && gate.closure()<.5f,"Reverse an in-flight gate without teleporting");
+        gate.advance(2,false);
+        require(!gate.active(),"Reopening must clear the warning lights");
+    }
+    for(auto band:{scene_depth::floating,scene_depth::fixed}) {
+        const float split=band.split_m*u, end=85000*u;
+        const auto vp=MatrixPerspective(.65,16./9.,.1,end);
+        const auto close=scene_depth::projection(vp,.1f,split);
+        const auto distant=scene_depth::projection(vp,split,end);
+        const auto depth=[](Matrix m,float d,float low,float high) {
+            return std::lerp(low,high,(m.m14-d*m.m10)/(m.m15-d*m.m11));
+        };
+        const auto nearZ=[&](float d){ return depth(close,d,band.boundary,1); };
+        const auto farZ=[&](float d){ return depth(distant,d,0,band.boundary); };
+        require(std::abs(nearZ(.1f)-1)<1e-6f && std::abs(farZ(end))<1e-6f &&
+                std::abs(nearZ(split)-farZ(split))<1e-6f &&
+                nearZ(split-10*u)>band.boundary && farZ(split+10*u)<band.boundary,
+                "Two complementary camera frusta must meet at one reversed depth");
+        require(farZ(14000*u)>farZ(14000.1f*u) && farZ(65000*u)>0,
+                "Preserve depth separation at the skyline and room beyond the terrain fade");
+    }
     {
         using namespace sun_shadow;
         uint32_t right=0, previousSide=atlasWidth;
@@ -304,8 +337,9 @@ int main(int argc, char** argv) try {
         for(int y=0;y<n;++y) {
             axis.push_back(float(y*10));
             for(int x=0;x<n;++x) {
-                atlas.push_back({float(tile->key.x&15)+.5f+(x-4)/256.f,
-                                 float(tile->key.y&15)+.5f-(y-4)/256.f});
+                constexpr int mask=world::StreamPolicy::horizonSpan*4-1;
+                atlas.push_back({float(tile->key.x&mask)+.5f+(x-4)/256.f,
+                                 float(tile->key.y&mask)+.5f-(y-4)/256.f});
                 heights.push_back(y<4 ? -90.f : 20.f);
             }
         }
@@ -439,25 +473,33 @@ int main(int argc, char** argv) try {
         const int side=world::tileSide(15);
         require(keys.size()<=world::StreamPolicy{}.maxVisibleTiles && keys[1]==world::tileFor(location,13),
                 "Keep the fine window bounded and prioritize the central parent");
-        const auto plan=world::planMaps(keys,location,{},28000);
+        const auto plan=world::planMaps(keys,location,{},view_settings::Scenery::maxBuilding_m);
         require(plan.local.size()>=2 && plan.local[0]==keys[1] && plan.local[1]==world::tileFor(location,14),
                 "Schedule nearby footprints immediately after the central shoreline");
-        std::array<bool,std::tuple_size_v<world::SkylineWindow>> occupied{};
-        for(auto key:plan.local) if(key.zoom==13) occupied[world::skylineSlot(key)]=true;
+        auto occupiedStorage=std::make_unique<world::SkylineWindow>();
+        auto& occupied=*occupiedStorage;
+        const auto mark=[&](world::TileKey key) {
+            auto& target=world::footprintSlot(occupied,key);
+            require(!target,"No duplicate local tiles or aliased skyline slots across the date line");
+            target=std::make_shared<world::MapTile>(world::MapTile{.key=key,.cover={}});
+        };
+        for(auto key:plan.local) if(key.zoom==13 || key.zoom==14) mark(key);
         require(!plan.skyline.empty() && world::planMaps(keys,location,{},0).skyline.empty(),
                 "Only request the extra skyline ring when buildings are enabled");
-        for(auto key:plan.skyline) {
-            require(key.zoom==13 && !occupied[world::skylineSlot(key)],
-                    "No duplicate local tiles or aliased skyline slots across the date line");
-            occupied[world::skylineSlot(key)]=true;
+        for(auto key:plan.skyline) mark(key);
+        for(int dy=-44;dy<=44;++dy) for(int dx=-44;dx<=44;++dx) {
+            if(dx*dx+dy*dy>44*44) continue;
+            const world::TileKey key{14,((center.x+dx+side)%side)/2,(center.y+dy)/2};
+            const auto& fine=world::footprintSlot(occupied,key);
+            require(fine && fine->key==key,"Full-resolution building data must extend through the skyline");
         }
         std::array<bool,std::tuple_size_v<world::HorizonWindow>> masks{};
         for(auto key:keys) if(key.zoom==11) {
             require(!masks[world::horizonSlot(key)],"Horizon masks must not overwrite one another");
             masks[world::horizonSlot(key)]=true;
         }
-        for(int dy=-24;dy<=24;++dy) for(int dx=-24;dx<=24;++dx) {
-            if(dx*dx+dy*dy>24*24) continue;
+        for(int dy=-48;dy<=48;++dy) for(int dx=-48;dx<=48;++dx) {
+            if(dx*dx+dy*dy>48*48) continue;
             const world::TileKey k{11,((center.x+dx+side)%side)/16,(center.y+dy)/16};
             require(std::ranges::find(keys,k)!=keys.end(),"Cover the doubled horizon across the date line");
         }
@@ -477,6 +519,11 @@ int main(int argc, char** argv) try {
             return field(26,field(10,name)+field(18,std::string{24,3}+polygon)+std::string{40,16,120,2});
         };
         auto payload=layer("building")+layer("water")+layer("park");
+        std::string dense;
+        const auto footprint=layer("building");
+        for(int i=0;i<30001;++i) dense+=footprint;
+        const auto city=world::decodeMap(window[1],dense,false,nullptr,true);
+        require(city && city->buildings.size()==30001,"Keep every footprint in dense vector tiles");
         const auto skyline=world::decodeMap(window[1],payload,false,nullptr,true);
         require(skyline && skyline->buildings.size()==1 && skyline->cover.empty() &&
                 skyline->surface.empty() && skyline->transport.empty(),
@@ -498,6 +545,18 @@ int main(int argc, char** argv) try {
         {
             using Tile=world::MapTile;
             const auto city=polygonLayer("landuse","residential");
+            const auto distant=[&](std::string bytes) {
+                return world::decodeHorizon(world::tileFor(balaton,11),city+bytes);
+            };
+            const auto townMask=distant(""),parkMask=distant(polygonLayer("landcover","grass")),
+                       woodMask=distant(polygonLayer("landcover","wood")),seaMask=distant(waterLayer("ocean"));
+            const int center=256*512+256;
+            require(townMask && parkMask && woodMask && seaMask &&
+                    townMask->cover[center]==Tile::concrete && townMask->waterIn(0,0,511,511)==-1 &&
+                    townMask->wetness(256,256)==0 && townMask->cover.front()==Tile::land &&
+                    parkMask->cover[center]==Tile::grass && woodMask->cover[center]==Tile::trees &&
+                    seaMask->cover[center]==255 && seaMask->wetness(256,256)==1,
+                    "Horizon materials must retain land-use priority without becoming water");
             const auto urban=world::decodeMap(window[1],city);
             require(urban && urban->concreteAt(256,256) && !urban->concreteAt(100,256) &&
                     urban->wetness(256,256)==0 && urban->waterIn(0,0,511,511)==-1,
@@ -941,6 +1000,32 @@ int main(int argc, char** argv) try {
         require(!t.blocked && t.x>-2.5f,"Elevated guard must not block an underpass");
         driveAtRail(8,3.3f);
         require(!t.blocked && t.x>-2.5f,"Guard must end with the bridge panel");
+        // Slide along connected panels under repeated pressure, including
+        // the instant the bumper reaches the next panel's end cap.
+        const std::array wall{Car::Barrier{-6,0,1,1,0,6,.2f,2,0},
+                              Car::Barrier{6,0,1,1,0,6,.2f,2,0}};
+        t.park();
+        t.driving=true;
+        t.parking=false;
+        t.settle(0);
+        t.heading=0;
+        t.x=-3;
+        t.y=1.285f;
+        t.speed=7;
+        for(int k=0;k<8;++k) {
+            t.sway=-1;
+            t.advance(.04f,{},pavement,{},nullptr,wall);
+            require(t.y>=1.279f && t.speed>4,"A long wall must not trap a truck pressed against its side");
+        }
+        require(t.x>-1.5f,"The truck must travel along the wall across a joint");
+        const Vector2 n{.6f,.8f};
+        Vector2 v{-5,0}; // -3 inward, +4 tangent
+        planar_contact::slide(n,v.x,v.y);
+        require(std::abs(Vector2DotProduct(n,v))<1e-5f && std::abs(Vector2Length(v)-3.82f)<1e-5f,
+                "Cancel only normal approach plus load-limited sliding friction");
+        v={1,2};
+        planar_contact::slide(n,v.x,v.y);
+        require(v.x==1 && v.y==2,"A separating velocity must not be damped");
     }
     {
         Car t;
@@ -1356,6 +1441,12 @@ int main(int argc, char** argv) try {
                     const auto& beam=beams[i];
                     const auto tile=beam.shadowTile;
                     const auto matrix=beam.shadowMatrix();
+                    auto remote=beam;
+                    remote.position={16000*u,-14000*u,500*u};
+                    const auto relative=MatrixToFloatV(beam.shadowMatrix(true));
+                    const auto distant=MatrixToFloatV(remote.shadowMatrix(true));
+                    for(int j=0;j<16;++j)
+                        require(relative.v[j]==distant.v[j],"Local shadow projection must not depend on map origin");
                     auto depth=[&](float fraction) {
                         auto point=Vector3Add(beam.position,Vector3Scale(beam.axis,beam.reach*fraction));
                         // raymath's homogeneous vec4-by-matrix operation.
@@ -1451,9 +1542,10 @@ int main(int argc, char** argv) try {
                 const world::TileStreamPlanner planner;
                 const auto dock = planner.streamTiles(scene->getGlobalLocation(), 0);
                 scene->evictTerrainTiles(dock);
-                require(scene->fadeStart()>8100*u && scene->fadeStart()<8400*u &&
-                        std::abs(scene->loadRadius()-1.2f*scene->fadeStart())<.01f*u,
-                        "Budapest must retain double the full view before the fade band");
+                require(scene->fadeStart()>16200*u && scene->fadeStart()<16800*u &&
+                        std::abs(scene->cameraRadius()-1.2f*scene->fadeStart())<.01f*u &&
+                        scene->cameraRadius()==2*scene->loadRadius(),
+                        "Double the camera fade, not the Budapest detail atlas");
                 auto shore=std::make_shared<world::MapTile>();
                 shore->key=dock[1];
                 world::MapWindow harbor{};
@@ -1550,6 +1642,32 @@ int main(int argc, char** argv) try {
                     }
                     patch=std::move(saved);
                 }
+                {
+                    const auto edge=scene->terrainFrame().toLocal(world::tileCoordinate(
+                        river->key,double(int(bank[0]*512))/512.,.5));
+                    const float shoreline=float(edge.east_m)-18;
+                    auto& boat=scene->boat;
+                    const auto x=boat.x,y=boat.y,heading=boat.heading;
+                    boat.x=shoreline+.93f;
+                    boat.y=float(edge.north_m);
+                    boat.heading=1.57079633f;
+                    boat.speed=3;
+                    boat.yaw=0;
+                    boat.sway=1.5f;
+                    scene->advanceLaunch(.04f,{});
+                    require(!scene->waitingForWater() && boat.y>edge.north_m+.05 &&
+                            boat.x>=shoreline+.91f && boat.speed>1 && std::abs(boat.sway)<.15f,
+                            "A launch must keep moving along a mapped bank without rebounding through it");
+                    const auto contact=boat.x;
+                    boat.sway=-1;
+                    scene->advanceLaunch(.04f,{});
+                    require(boat.x>contact,"The launch must be free to turn away from the bank");
+                    boat.x=x;
+                    boat.y=y;
+                    boat.heading=heading;
+                    boat.speed=2;
+                    boat.sway=boat.yaw=0;
+                }
                 harbor[world::MapTile::slot(shore->key)]=shore;
                 scene->setMapWindow(harbor);
                 const auto stop=scene->boat.y;
@@ -1613,10 +1731,10 @@ int main(int argc, char** argv) try {
                 scene->boat.speed=2;
                 scene->advanceLaunch(.04f,{});
                 scene->build(state);
-                require(!scene->workshopVisible() && scene->boat.y>north &&
+                require(scene->workshopVisible() && !scene->workshopDetailed() && scene->boat.y>north &&
                         scene->getSortedGlassStart()>scene->getGlassVertexStart() &&
                         std::abs(scene->boatPosition().z-scene->terrainHeightAt(flight))<u,
-                        "A distant launch rides the new water level with its wake after dock eviction");
+                        "A distant launch rides the new water level while the dock remains inside the longer camera range");
                 {
                     scene->boat.x=24000;
                     scene->boat.y=0;
@@ -1904,16 +2022,16 @@ int main(int argc, char** argv) try {
                     scene->selectScenery(eye,{});
                     require(!grass[EngineScene::grassCard].empty() &&
                             close.empty(),"Only grouped grass cards beyond the mesh band");
-                    for(float range:{1100.f,2900.f}) {
+                    for(float range:{1100.f,2900.f,5900.f}) {
                         eye.x=flight.x+range*u;
                         scene->selectScenery(eye,{});
                         require(grass[EngineScene::grassCard].empty() && grass[EngineScene::grassTuft].empty() &&
-                                !grass[EngineScene::grassFarEdge].empty(),"A small meadow needs outer cards up to 3 km");
+                                !grass[EngineScene::grassFarEdge].empty(),"A small meadow needs outer cards up to 6 km");
                     }
-                    eye.x=flight.x+3100*u;
+                    eye.x=flight.x+6100*u;
                     scene->selectScenery(eye,{});
                     require(grass[EngineScene::grassFarEdge].empty() && grass[EngineScene::grassFar].empty(),
-                            "Do not submit grass beyond the three kilometre range");
+                            "Do not submit grass beyond the six kilometre range");
                     eye.x=flight.x;
                     eye.z+=400*u;
                     scene->selectScenery(eye,{});
@@ -1968,19 +2086,27 @@ int main(int argc, char** argv) try {
                 const auto closeTrees=nearTrees();
                 const auto nearHome=housesAt(EngineScene::detailedHouse).front();
                 const auto house=nearHome.positionAngle;
+                // The extended range also includes the workshop, which
+                // shares this draw but is independent of the mapped tile.
+                const auto homeCards=[&] {
+                    return std::ranges::count_if(batches[EngineScene::houseCard],[&](const auto& card) {
+                        return card.positionAngle.x==house.x && card.positionAngle.y==house.y &&
+                               Vector4Equals(card.sizeTint,nearHome.sizeTint);
+                    });
+                };
                 auto viewHouse=[&](float distance) {
                     scene->selectScenery({house.x+distance*u,house.y,house.z},{});
                 };
-                viewHouse(1345);
-                require(housesAt(EngineScene::detailedHouse).size()==1,"Keep detailed houses to 1350 m");
-                viewHouse(1355);
+                viewHouse(445);
+                require(housesAt(EngineScene::detailedHouse).size()==1,"Keep detailed houses to 450 m");
+                viewHouse(455);
                 require(housesAt(EngineScene::roofHouse).size()==1 && batches[EngineScene::treeCard].size()==4 &&
                         nearTrees().empty(),"Distant trees must be billboards only");
-                viewHouse(4945);
+                viewHouse(795);
                 require(housesAt(EngineScene::roofHouse).size()==1 &&
                         housesAt(EngineScene::roofHouse).front().sizeTint.w==nearHome.sizeTint.w,
-                        "Keep shaped roofs and room identity to 4950 m");
-                viewHouse(4955);
+                        "Keep shaped roofs and room identity to 800 m");
+                viewHouse(805);
                 require(batches[EngineScene::blockHouse].size()==1 &&
                         batches[EngineScene::blockHouse].front().sizeTint.w==nearHome.sizeTint.w,
                         "Far buildings should keep their style on a simple block");
@@ -1991,21 +2117,20 @@ int main(int argc, char** argv) try {
                     scene->selectScenery(eye,{},&vp);
                 };
                 faceHouse(5500,1);
-                require(batches[EngineScene::blockHouse].empty(),"Do not submit a city behind the camera");
+                require(homeCards()==0,"Do not submit a city behind the camera");
                 faceHouse(5500,-1);
-                require(batches[EngineScene::blockHouse].size()==1,"Turning back restores visible buildings");
+                require(homeCards()==1,"Turning back restores visible buildings");
                 faceHouse(400,1);
                 require(housesAt(EngineScene::detailedHouse).size()==1,"Retain off-screen sun casters");
-                viewHouse(7195);
-                require(batches[EngineScene::blockHouse].size()==1 && batches[EngineScene::houseCard].empty(),
+                viewHouse(995);
+                require(batches[EngineScene::blockHouse].size()==1 && homeCards()==0,
                         "Keep solid blocks up to the skyline transition");
-                viewHouse(7205);
-                require(batches[EngineScene::blockHouse].empty() && batches[EngineScene::houseCard].size()==1 &&
-                        Vector4Equals(batches[EngineScene::houseCard].front().sizeTint,nearHome.sizeTint),
+                viewHouse(1005);
+                require(batches[EngineScene::blockHouse].empty() && homeCards()==1,
                         "A skyline card replaces the block without losing dimensions or facade identity");
-                viewHouse(14395);
-                require(batches[EngineScene::houseCard].size()==1,"Keep the skyline to 14400 m by default");
-                viewHouse(14405);
+                viewHouse(28795);
+                require(batches[EngineScene::houseCard].size()==1,"Keep the skyline to 28800 m by default");
+                viewHouse(28805);
                 require(batches[EngineScene::houseCard].empty(),"Cull buildings beyond the new default");
                 viewHouse(9500);
                 const auto& cards=batches[EngineScene::treeCard];
@@ -2115,6 +2240,21 @@ int main(int argc, char** argv) try {
                         Atlas::interval==std::chrono::minutes(5),"Two rings plus a pole per asset, refreshed off-thread");
                 constexpr int n=Atlas::side;
                 std::array<bool,Atlas::frames> seen{};
+                require(models[EngineScene::crossingGate].size()>300 &&
+                        models[EngineScene::crossingCard].size()==12,"Two quads replace each articulated gate");
+                for(int view=0;view<Atlas::views;++view) {
+                    const int frame=Atlas::crossingStart+view;
+                    seen[frame]=true;
+                    const auto* p=atlas.pixels.data()+Atlas::layer(frame)*Atlas::layerPixels+Atlas::offset(frame);
+                    int pixels=0,lenses=0;
+                    for(int y=0;y<n/2;++y) for(int x=0;x<n/2;++x) {
+                        const int k=y*n*Atlas::planes+x;
+                        pixels+=p[k].a!=0;
+                        lenses+=p[k+n].a!=0;
+                    }
+                    require(pixels>40,"Bake the crossing post from all side and aerial angles");
+                    if(view==4) require(lenses>0 && lenses<pixels/4,"Only signal lenses should flash on the distant card");
+                }
                 for(int asset=0;asset<Atlas::assets+Atlas::buildings;++asset) {
                     const auto capture=[&](int view) {
                         const int frame=Atlas::frame(asset,view);
@@ -2217,17 +2357,17 @@ int main(int argc, char** argv) try {
                 const Vector3 crown{foot.x,foot.y,foot.z+360*u};
                 scene->selectScenery(crown,{});
                 require(batches[EngineScene::detailedTower].size()==1,"Close to a tower top still needs full detail");
-                scene->selectScenery(Vector3Add(crown,{1345*u,0,0}),{});
+                scene->selectScenery(Vector3Add(crown,{445*u,0,0}),{});
                 require(batches[EngineScene::detailedTower].size()==1,"Tower detail should match houses");
-                scene->selectScenery(Vector3Add(crown,{4945*u,0,0}),{});
+                scene->selectScenery(Vector3Add(crown,{795*u,0,0}),{});
                 require(batches[EngineScene::steppedTower].size()==1,"Mid-range skyscraper LOD");
-                scene->selectScenery(Vector3Add(crown,{7195*u,0,0}),{});
+                scene->selectScenery(Vector3Add(crown,{995*u,0,0}),{});
                 require(batches[EngineScene::distantTower].size()==1,"Distant skyscraper LOD");
-                scene->selectScenery(Vector3Add(crown,{14395*u,0,0}),{});
+                scene->selectScenery(Vector3Add(crown,{28795*u,0,0}),{});
                 require(batches[EngineScene::towerCard].size()==1 && batches[EngineScene::distantTower].empty(),
                         "Skyscraper skyline uses cards rather than submitting both models");
-                scene->selectScenery(Vector3Add(crown,{14405*u,0,0}),{});
-                require(batches[EngineScene::towerCard].empty(),"Cull towers beyond 14400 m by default");
+                scene->selectScenery(Vector3Add(crown,{28805*u,0,0}),{});
+                require(batches[EngineScene::towerCard].empty(),"Cull towers beyond 28800 m by default");
                 scene->setMapWindow(maps,{});
                 scene->build(state);
                 scene->selectScenery(flight,{});
@@ -2237,6 +2377,60 @@ int main(int argc, char** argv) try {
                 crossing->key=tile->key;
                 constexpr float cx=256,cy=256;
                 const auto center=scene->terrainFrame().toLocal(world::tileCenter(tile->key));
+                {
+                    auto level=std::make_shared<world::MapTile>();
+                    level->key=tile->key;
+                    world::mvt::Routes network(level->key);
+                    int remaining=1000000;
+                    network.add(*level,{{100,cy},{cx,cy},{400,cy}},6,false,false,remaining);
+                    network.add(*level,{{cx,100},{cx,cy},{cx,400}},4,true,false,remaining);
+                    network.add(*level,{{180,100},{180,400}},4,true,true,remaining);
+                    network.add(*level,{{360,100},{360,400}},4,true,false,remaining,0,{},1);
+                    network.add(*level,{{100,120},{400,120}},8,false,false,remaining,world::mvt::Routes::taxi);
+                    network.add(*level,{{130,100},{130,400}},4,true,false,remaining);
+                    level->cover[256*side+130]=level->cover[255*side+130]=
+                        level->cover[255*side+129]=level->cover[256*side+129]=world::MapTile::water;
+                    network.finish(*level);
+                    require(level->levelCrossings.size()==1 && level->levelCrossings[0].centre.x==cx,
+                            "Only one crossing at a shared node; exclude overpasses, separated layers, water and taxiways");
+                    maps[world::MapTile::slot(tile->key)]=level;
+                    scene->setMapWindow(maps);
+                    scene->build(state);
+                    require(scene->levelCrossings().size()==1,"Place the crossing on the terrain");
+                    const auto site=scene->levelCrossings().front();
+                    const Vector3 eye{site.centre.x*u,site.centre.y*u,site.posts[0].foot.z*u};
+                    scene->selectScenery(Vector3Add(eye,{995*u,0,0}),{});
+                    require(batches[EngineScene::crossingGate].size()==2 && batches[EngineScene::crossingCard].empty(),
+                            "Both approaches have gate meshes within 1 km");
+                    scene->selectScenery(Vector3Add(eye,{1005*u,0,0}),{});
+                    require(batches[EngineScene::crossingCard].size()==2 && batches[EngineScene::crossingGate].empty(),
+                            "Switch both gates to billboards beyond 1 km");
+                    require(scene->setCrossingClosed(site.id,true),"A dispatcher must be able to request closure");
+                    scene->build(state,nullptr,6.f);
+                    scene->selectScenery(eye,{});
+                    require(scene->crossingState(site.id).closed() &&
+                            std::abs(batches[EngineScene::crossingGate].front().sizeTint.w)<.16f,
+                            "Both the controller and the visible boom must close");
+                    auto& car=scene->truck;
+                    const auto drive=[&] {
+                        car.park();
+                        car.driving=true;
+                        car.parking=false;
+                        car.heading=0;
+                        car.x=site.centre.x-6.4f;
+                        car.y=site.centre.y;
+                        car.settle(scene->terrainHeightAt({car.x*u,car.y*u,0})/u);
+                        car.speed=12;
+                        scene->advanceTruck(.06f,{});
+                    };
+                    drive();
+                    require(car.blocked && car.speed<1,"The lowered arm must block the approaching truck");
+                    scene->toggleNearestCrossing();
+                    scene->build(state,nullptr,4.f);
+                    drive();
+                    require(!car.blocked && car.speed>8,"An open gate must clear the traffic lane");
+                    car.park();
+                }
                 for(int y=0;y<side;++y) for(int x=216;x<296;++x)
                     crossing->cover[y*side+x]=world::MapTile::water;
                 int budget=1'000'000;
@@ -2260,8 +2454,67 @@ int main(int argc, char** argv) try {
                     require(grade<.023f,"Railway ramps should be gentle");
                 }
                 require(slope,"Bridge approaches must descend to land");
+                {
+                    const auto toe=batches[EngineScene::bridgeDeck].back();
+                    const auto p=toe.positionAngle,s=toe.sizeTint;
+                    const float c=std::cos(p.w),sn=std::sin(p.w);
+                    require(s.w<0,"The last approach must reach the road on a descending panel");
+                    auto& car=scene->truck;
+                    car.park();
+                    car.driving=true;
+                    car.parking=false;
+                    car.heading=p.w;
+                    car.x=(p.x+c*s.x)/u;
+                    car.y=(p.y+sn*s.x)/u;
+                    car.settle(scene->terrainHeightAt({car.x*u,car.y*u,0})/u);
+                    scene->selectScenery(flight,{});
+                    for(float lane:{-1.f,0.f,1.f}) {
+                        const float x=car.x-lane*sn,y=car.y+lane*c;
+                        const auto a=scene->truckSurface(x-.1f*c,y-.1f*sn);
+                        const auto b=scene->truckSurface(x+.1f*c,y+.1f*sn);
+                        const float h=scene->terrainHeightAt({(x-.1f*c)*u,(y-.1f*sn)*u,0})/u;
+                        require(a.height>=h-.001f && std::abs(a.height-b.height)<.06f,
+                                "Wheels must follow exposed road, not the buried approach panel");
+                    }
+                    car.park();
+                }
                 for(auto& pier:batches[EngineScene::bridgePier])
                     require(std::abs(pier.positionAngle.x-center.east_m*u)>74*u,"Keep the central fairway clear");
+                {
+                    // Exercise the real suspension and obstacle cache, not
+                    // just a height query at the end of the slab.
+                    auto map=std::make_shared<world::MapTile>();
+                    map->key=tile->key;
+                    map->cover=crossing->cover;
+                    world::mvt::Routes road(map->key);
+                    road.add(*map,{{40,cy},{472,cy}},6,false,true,budget);
+                    road.finish(*map);
+                    road.crossings(*map,budget);
+                    maps[world::MapTile::slot(map->key)]=map;
+                    scene->setMapWindow(maps);
+                    scene->build(state);
+                    scene->selectScenery(flight,{});
+                    const auto& panels=batches[EngineScene::bridgeDeck];
+                    require(!panels.empty() && panels.back().sizeTint.w<0,"Road bridge needs a graded landing");
+                    const auto p=panels.back().positionAngle,s=panels.back().sizeTint;
+                    const float c=std::cos(p.w),sn=std::sin(p.w),start=s.x/u-5;
+                    auto& car=scene->truck;
+                    car.park();
+                    car.driving=true;
+                    car.parking=false;
+                    car.heading=p.w;
+                    car.x=p.x/u+c*start;
+                    car.y=p.y/u+sn*start;
+                    car.settle((p.z+s.z)/u+s.w*start);
+                    car.speed=10;
+                    for(int i=0;i<30;++i) {
+                        scene->advanceTruck(.04f,{});
+                        require(!car.blocked && !car.water,"No impact or falling through at the bridge toe");
+                    }
+                    require((car.x-p.x/u)*c+(car.y-p.y/u)*sn>s.x/u+3 && car.speed>5,
+                            "The truck must drive off the approach and onto the mapped road");
+                    car.park();
+                }
                 // A disconnected road and a taxiway beyond each bank must
                 // not turn a short mapped road into miles of elevated highway.
                 auto roadCrossing=[&](int spanPixels,int riverExtent,bool tagged) {
@@ -2328,8 +2581,14 @@ int main(int argc, char** argv) try {
                 scene->setMapWindow({});
                 scene->build(state);
                 scene->selectScenery(flight,{});
-                require(std::ranges::all_of(batches,empty),"Eviction must unload the scenery");
-                scene->setObserver(flight);
+                for(int i=0;i<EngineScene::lodCount;++i) {
+                    if(i==EngineScene::houseCard) {
+                        require(batches[i].size()==1 && batches[i].front().positionAngle.y==0 &&
+                                batches[i].front().sizeTint.w==256,"Only the workshop remains after map eviction");
+                    } else require(batches[i].empty(),"Eviction must unload the scenery");
+                }
+                const Vector3 beyondDock=Vector3Scale(flight,1.5f);
+                scene->setObserver(beyondDock);
                 scene->build(state);
                 require(!scene->workshopVisible() && scene->getMeshVertexCount()==0 &&
                         scene->getPropellerVertices().empty() && scene->getCharacterVertices().empty() &&
@@ -2340,7 +2599,7 @@ int main(int argc, char** argv) try {
                 shower.precipitation_mm_h=3;
                 scene->setWeather(shower);
                 const auto& rain=scene->build(state);
-                require(!rain.empty() && Vector3Distance(rain.front().position,flight)<60*u,
+                require(!rain.empty() && Vector3Distance(rain.front().position,beyondDock)<60*u,
                         "Precipitation must stay with the observer after dock eviction");
                 scene->setWeather({});
                 scene->setObserver({});
@@ -2393,32 +2652,52 @@ int main(int argc, char** argv) try {
                 }
                 scene->build(state);
                 const auto level=scene->terrainHeightAt({});
-                require(scene->loadRadius()<11000*u && scene->terrainRadius()==2*scene->loadRadius() &&
-                        scene->terrainRadius()>19500*u && scene->fadeStart()*2>14000*u,
-                        "Double only the coarse fade and cutoff around Balaton");
+                require(scene->loadRadius()<11000*u && scene->terrainRadius()==4*scene->loadRadius() &&
+                        scene->terrainRadius()>39000*u && scene->fadeStart()>14000*u &&
+                        scene->buildingRadiusLimit()==scene->terrainRadius(),
+                        "Extend both fades around Balaton independently of building and map detail limits");
                 require(std::abs(scene->terrainHeightAt({0,-14000*u,0})-level-40*u)<.1f*u,
                         "Sample the far shore from the horizon tiles");
                 {
                     // This footprint is outside the ground atlas but within
                     // the default building range on the opposite bank.
-                    const auto site=scene->locationAt({0,-14000*u,0});
+                    const auto site=scene->locationAt({0,-28000*u,0});
                     const auto key=world::tileFor(site,13);
-                    const auto plan=world::planMaps(shores,balaton,{},14400);
+                    const auto plan=world::planMaps(shores,balaton,{},28800);
                     require(std::ranges::find(plan.skyline,key)!=plan.skyline.end(),
                             "Request buildings beyond the ground-detail window at Balaton");
                     auto farTile=std::make_shared<world::MapTile>();
                     farTile->key=key;
                     farTile->cover.clear();
                     const auto uv=world::tileUv(key,site);
-                    farTile->buildings.push_back({float(uv[0]),float(uv[1]),.01f,.005f,0,12});
-                    world::SkylineWindow skyline{};
-                    skyline[world::skylineSlot(key)]=farTile;
+                    for(int i=0;i<256;++i)
+                        farTile->buildings.push_back({float(uv[0])+.001f*(i%16),float(uv[1])+.001f*(i/16),
+                                                      .0009f,.0008f,0,6});
+                    auto skylineStorage=std::make_unique<world::SkylineWindow>();
+                    auto& skyline=*skylineStorage;
+                    world::footprintSlot(skyline,key)=farTile;
                     scene->setMapWindow({},{},{},skyline);
                     scene->build(state);
                     scene->selectScenery({0,0,level},{});
                     const auto& cards=scene->instances()[EngineScene::houseCard];
-                    require(cards.size()==1 && std::abs(cards.front().positionAngle.z-level-40*u)<.1f*u,
-                            "Anchor instanced skyline cards to the distant terrain");
+                    require(cards.size()==farTile->buildings.size() &&
+                            std::abs(cards.front().positionAngle.z-level-40*u)<.1f*u,
+                            "Every distant footprint gets an instanced card anchored to the terrain");
+                    auto fine=std::make_shared<world::MapTile>();
+                    fine->key=world::tileFor(site,14);
+                    fine->cover.clear();
+                    require(std::ranges::find(plan.skyline,fine->key)!=plan.skyline.end(),
+                            "Stream full-detail footprints even beyond the local atlas");
+                    const auto origin=world::tileUv(fine->key,site);
+                    for(int i=0;i<512;++i)
+                        fine->buildings.push_back({float(origin[0])+.001f*(i%32),float(origin[1])+.001f*(i/32),
+                                                   .0009f,.0008f,0,6});
+                    world::footprintSlot(skyline,fine->key)=fine;
+                    scene->setMapWindow({},{},{},skyline);
+                    scene->build(state);
+                    scene->selectScenery({0,0,level},{});
+                    require(cards.size()==fine->buildings.size(),
+                            "Distant fine footprints replace coarse cards without thinning or double drawing");
                 }
                 for(int i=0;i<32;++i) {
                     const float r=.99f*scene->terrainRadius(),a=i*PI/16;

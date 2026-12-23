@@ -34,28 +34,6 @@ bool routeAt(const world::MapTile& tile,Vector2 p,float clearance=0) {
 }
 }
 
-void EngineScene::refreshTruckBridges() {
-    // Physics follows the truck, not the camera or the scenery draw range.
-    // Rebuild only after streaming changes or 8 m of travel, leaving room
-    // for the whole chassis and a frame of motion inside the search margin.
-    const Vector2 center{truck.x,truck.y};
-    if(truckBridgeCenter && Vector2DistanceSqr(center,*truckBridgeCenter)<8*8) return;
-    truckBridgeCenter=center;
-    truckDecks.clear();
-    truckGuards.clear();
-    const auto nearby=[&](const Instance& item) {
-        const auto& p=item.positionAngle;
-        const float reach=item.sizeTint.x+item.sizeTint.y+18*unitsPerMeter;
-        return std::abs(p.x-center.x*unitsPerMeter)<reach && std::abs(p.y-center.y*unitsPerMeter)<reach;
-    };
-    for(const auto& deck:bridges[bridgeDeck]) if(nearby(deck)) truckDecks.push_back(deck);
-    for(const auto& guard:bridges[bridgeGuard]) if(nearby(guard)) {
-        const auto p=guard.positionAngle,size=guard.sizeTint;
-        constexpr float u=unitsPerMeter;
-        truckGuards.push_back({p.x/u,p.y/u,p.z/u,std::cos(p.w),std::sin(p.w),
-                               size.x/u,size.y/u,size.z/u,size.w});
-    }
-}
 
 Car::Ground EngineScene::truckSurface(float x,float y) const {
     const auto pos=meters(x,y,0);
@@ -63,11 +41,11 @@ Car::Ground EngineScene::truckSurface(float x,float y) const {
     const float rain=rainIntensity();
     if(std::abs(x-Car::homeX)<4.2f && std::abs(y-Car::homeY)<2.9f)
         return {h+.04f,rain,true};
-    if(x>hall.aft_m-1.6f && x<hall.fore_m+1.6f && std::abs(y)<hall.halfWidth_m+1.2f &&
-       truck.body.z<=hall.floor_m+hall.ridge_m)
-        return {h,rain,true,true};
-    // A mapped deck takes precedence over its underlying water. Ignore
-    // elevated roads when approaching underneath from the flood plain.
+    // The renderer shows the upper envelope of terrain and overlapping
+    // panels. Follow that same envelope through bends and buried toes.
+    // Only reject an overhead deck, not one a falling truck can land on.
+    float support=h;
+    bool onDeck=false;
     for(const auto& deck:truckDecks) {
         const auto& p=deck.positionAngle;
         const auto& size=deck.sizeTint;
@@ -75,17 +53,13 @@ Car::Ground EngineScene::truckSurface(float x,float y) const {
         if(std::abs(dx)>size.x+size.y || std::abs(dy)>size.x+size.y) continue;
         float c=std::cos(p.w),s=std::sin(p.w),along=dx*c+dy*s;
         float top=(p.z+size.z+along*size.w)/unitsPerMeter;
-        if(std::abs(along)<=size.x+.03f*unitsPerMeter && std::abs(dy*c-dx*s)<=size.y &&
-           std::abs(top-truck.body.z)<1.2f) return {top,rain,true};
+        if(std::abs(along)<=size.x && std::abs(dy*c-dx*s)<=size.y &&
+           top<=truck.body.z+1.2f && top>=support) {
+            support=top;
+            onDeck=true;
+        }
     }
-    for(const auto& obstacle:truckObstacles) {
-        const auto p=obstacle.positionAngle, size=obstacle.sizeTint;
-        if(p.z>(truck.body.z+2.4f)*unitsPerMeter || p.z+size.z<truck.body.z*unitsPerMeter) continue;
-        const float dx=pos.x-p.x,dy=pos.y-p.y;
-        const float c=std::cos(p.w),s=std::sin(p.w);
-        if(std::abs(dx*c+dy*s)<size.x+.68f*unitsPerMeter &&
-           std::abs(dy*c-dx*s)<size.y+.68f*unitsPerMeter) return {h,rain,true,true};
-    }
+    if(onDeck) return {support,rain,true};
     auto geo=locationAt(pos);
     const auto pavement=[&](const world::MapWindow& maps,int zoom) {
         auto key=world::tileFor(geo,zoom);
@@ -113,19 +87,20 @@ constexpr float tailpipeRadius=.031f;
 
 void EngineScene::advanceTruck(float seconds,Car::Controls keys) {
     if(!truck.driving || remoteFlight()) return;
-    refreshTruckBridges();
+    refreshBarriers({truck.x,truck.y},false);
     auto air=weather.valid ? weather.atmosphere() : Atmosphere{};
     air.temperature_C=std::max(-70.f,air.temperature_C);
     const Car::WaterEnvironment water{boat.water,boatDatumX(),
         [&](float x,float y){return mappedCoverage(x,y).value_or(0.f);},
         [&](float x,float y){return terrainHeightAt(meters(x,y,0))/unitsPerMeter;}};
     const float before=truck.time;
-    truck.advance(seconds,keys,[&](float x,float y){return truckSurface(x,y);},air,&water,truckGuards);
+    truck.advance(seconds,keys,[&](float x,float y){return truckSurface(x,y);},air,&water,barriers);
     if(truck.time>before) advanceTruckExhaust(truck.time-before);
 }
 
-Matrix EngineScene::ShadowBeam::shadowMatrix() const {
-    const auto view=MatrixLookAt(position,Vector3Add(position,axis),up);
+Matrix EngineScene::ShadowBeam::shadowMatrix(bool relative) const {
+    const Vector3 origin=relative ? Vector3{} : position;
+    const auto view=MatrixLookAt(origin,Vector3Add(origin,axis),up);
     const auto projection=MatrixPerspective(2*halfAngle,1.,near_m*unitsPerMeter,reach);
     return MatrixMultiply(view,projection);
 }

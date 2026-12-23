@@ -67,9 +67,10 @@ void EngineScene::selectGrass(Vector3 eye,const std::array<Vector4,4>& planes,bo
         auto& cache=grassCaches[layer];
         auto& masks=cache.masks;
         constexpr auto unknown=~std::uint64_t{0};
-        const int cacheSide=coarse ? 352 : 512;
+        constexpr int outerSide=672;
+        const int cacheSide=coarse ? outerSide : 512;
         const float metres=coarse ? 20.f : 5.f,step=metres*u;
-        const float reach=coarse ? (warm ? 3220.f : 3020.f) : (warm ? 1250.f : 1070.f);
+        const float reach=coarse ? (warm ? 6220.f : 6020.f) : (warm ? 1250.f : 1070.f);
         const int radius=int(reach/metres);
         const int cx=int(std::floor(eye.x/step)),cy=int(std::floor(eye.y/step));
         if(terrainBack && masks.empty()) continue;
@@ -89,7 +90,7 @@ void EngineScene::selectGrass(Vector3 eye,const std::array<Vector4,4>& planes,bo
             }
             cache.origin={float(cx),float(cy)};
         }
-        std::array<float,512> xs,ys;
+        std::array<float,outerSide> xs,ys;
         for(int i=0;i<2*radius+2;++i) {
             xs[i]=terrainIndex((cx+i-radius)*step-gridCenter.x);
             ys[i]=terrainIndex((cy+i-radius)*step-gridCenter.y);

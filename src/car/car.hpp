@@ -1,6 +1,7 @@
 #pragma once
 #include "car/car_body.hpp"
 #include "car/manual_gear.hpp"
+#include "mechanics/planar_contact.hpp"
 #include "suspension/drive_connection.hpp"
 #include "engine/combustion_engine.hpp"
 #include "workshop/canal_water.hpp"
@@ -13,11 +14,7 @@ class Car {
 public:
     using Ground = Mud::Ground;
     using Surface = std::function<Ground(float,float)>;
-    // Finite guard segment in local metres. The centre line rises
-    // by grade metres per metre along the unit direction (dx,dy).
-    struct Barrier {
-        float x,y,z,dx,dy,halfLength,halfWidth,halfHeight,grade;
-    };
+    using Barrier = planar_contact::Barrier;
     // Panel probes need only the free surface. Reserve bed soundings,
     // pavement and obstacle queries for the four tire contacts.
     struct WaterEnvironment {
@@ -88,6 +85,7 @@ private:
                      const WaterEnvironment* environment);
     void switchLamps(bool brakePedal);
     bool resolveBarriers(std::span<const Barrier> barriers);
-    void step(float dt,Controls keys,const std::array<Ground,4>& ground);
+    Vector2 travelRemainder{};
+    void step(float dt,Controls keys,const std::array<Ground,4>& ground,Vector2 ledgeNormal);
     float remainder=0;
 };

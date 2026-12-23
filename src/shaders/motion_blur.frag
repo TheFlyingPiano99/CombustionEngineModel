@@ -54,25 +54,28 @@ float hash(uvec3 v) {
     return float(v.x & 0x00ffffffu) / 16777216.0;
 }
 
-// Depth is affine across a projected plane. Opposing taps cancel its slope,
+float inkDepth(ivec2 p) {
+    return inverseDepth(texelFetch(sceneDepth,p,0).r,blend.nearMeters)*blend.nearMeters;
+}
+
+// Reciprocal depth is affine across a projected plane. Opposing taps cancel its slope,
 // leaving an ink edge on the near side and a short contact shade in recesses.
 // Run once, before glass and shutter accumulation, not per moving sub-frame.
 vec3 inkAndContact(ivec2 p, vec4 surface) {
     vec3 base=surface.rgb;
     if(surface.a>=plantRangeBase) return base;
-    float z = texelFetch(sceneDepth, p, 0).r;
-    if (z >= 1.0) return base;
+    float z = inkDepth(p);
     ivec2 last = textureSize(sceneDepth, 0) - 1;
-    float scale = 1.0 / max(1.0 - z, 0.0001);
+    float scale = 1.0 / max(z, 0.0001);
     float edge = 0.0, contact = 0.0;
     for (int i = 0; i < 2; ++i) {
         ivec2 d = i == 0 ? ivec2(1,0) : ivec2(0,1);
-        float a = texelFetch(sceneDepth, min(p+d,last), 0).r;
-        float b = texelFetch(sceneDepth, max(p-d,ivec2(0)), 0).r;
-        edge = max(edge, (a + b - 2.0*z)*scale);
-        float c = texelFetch(sceneDepth, min(p+4*d,last), 0).r;
-        float e = texelFetch(sceneDepth, max(p-4*d,ivec2(0)), 0).r;
-        float recess = (2.0*z - c - e)*scale;
+        float a = inkDepth(min(p+d,last));
+        float b = inkDepth(max(p-d,ivec2(0)));
+        edge = max(edge, (2.0*z-a-b)*scale);
+        float c = inkDepth(min(p+4*d,last));
+        float e = inkDepth(max(p-4*d,ivec2(0)));
+        float recess = (c+e-2.0*z)*scale;
         contact += smoothstep(0.004,0.05,recess) * (1.0-smoothstep(0.10,0.32,recess));
     }
     vec3 shaded = base * (1.0 - vec3(0.15,0.17,0.145)*contact);
@@ -275,7 +278,7 @@ vec3 underwater(ivec2 p,vec3 ray,vec4 surface,float depth) {
     float below=max(.001,lighting.immersion.x-eye.z);
     float ascent=ray.z-dot(ray.xy,lighting.immersion.zw);
     float forward=dot(ray,vec3(blend.forwardX,blend.forwardY,blend.forwardZ));
-    float hit=depth<1. ? viewDepth(depth,blend.nearMeters)/forward : 1.e6;
+    float hit=depth>0. ? viewDepth(depth,blend.nearMeters)/forward : 1.e6;
     float exitM=ascent>0. ? below/ascent : 1.e6;
     vec3 crossing=eye+ray*min(exitM,90.);
     vec3 n=waterNormal(crossing*lighting.skyColor.w,lighting.immersion.y);
@@ -356,7 +359,7 @@ void main() {
         return;
     }
     vec3 background;
-    if(depth>=1.) background=atmosphereSky(ray);
+    if(depth<=0.) background=atmosphereSky(ray);
     else if(surface.a<0.) {
         // Floating-point scene target stores a normal and rain coverage
         // for mapped water. Resolve once the opaque pass is complete.
@@ -376,8 +379,8 @@ void main() {
             background+=.16*(truckLight(pWorld,n)+lanternLight(pWorld,n));
         }
     } else background=inkAndContact(p,surface);
-    float range=36000.;
-    if (depth<1. && lighting.skyDirection.w>0.) {
+    float range=lighting.farMeters;
+    if (depth>0. && lighting.skyDirection.w>0.) {
         // Decode engine_scene.frag's distance tag. Character pixels have
         // unit alpha and are confined to the immediate workshop.
         float tag=abs(surface.a);

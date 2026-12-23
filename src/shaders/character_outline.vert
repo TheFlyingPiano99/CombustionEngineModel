@@ -15,5 +15,5 @@ layout(push_constant) uniform Material {
 void main() {
     float width = max(material.eye.w, 0.0016 * distance(material.eye.xyz, position));
     vec4 clip = material.viewProjection * vec4(position + normalize(normal) * width, 1.0);
-    gl_Position = vec4(clip.x, -clip.y, (clip.z + clip.w) * 0.5, clip.w);
+    gl_Position = vec4(clip.x, -clip.y, clip.z, clip.w);
 }

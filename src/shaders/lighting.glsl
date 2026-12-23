@@ -45,8 +45,8 @@ layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
     vec4 wind;              // xy: cloud displacement in local metres, zw: plant bake sin/cos elevation
     vec4 immersion;         // local water plane: height m, depth m (zero in air), dz/dx, dz/dy
     vec4 plants[36];        // two elevation bands: 16 species, meadow and forest floor
-    vec4 buildingRange;     // x: draw distance in scene units
-    vec4 arrivals[64];      // 16 x 16 z13 footprint tiles, four opacities per vector
+    vec4 ranges;            // xy: detail fade, z: split metres, w: split depth
+    vec4 arrivals[256];     // 32 x 32 z13 footprint tiles, four opacities per vector
 } lighting;
 
 #ifdef MAPPED_WATER
@@ -136,8 +136,16 @@ float windowFade(vec3 p, vec3 eye) {
     return smoothstep(lighting.fadeStart,lighting.skyDirection.w,length(p.xy-eye.xy));
 }
 
+// Both reversed-Z bands meet at exactly 1/split. Reciprocal metres are
+// affine in screen space, even for a triangle crossing the split.
+float inverseDepth(float depth,float nearM) {
+    float split=lighting.ranges.z, boundary=lighting.ranges.w;
+    return depth>=boundary
+        ? mix(1./split,1./nearM,(depth-boundary)/(1.-boundary))
+        : mix(1./lighting.farMeters,1./split,depth/boundary);
+}
 float viewDepth(float depth,float nearM) {
-    return nearM/(1.-depth+depth*nearM/lighting.farMeters);
+    return 1./inverseDepth(depth,nearM);
 }
 
 float toonStep(float x) {
@@ -361,8 +369,7 @@ float lampVisibility(vec3 p, vec3 n) {
 float beamVisibility(Beam b,vec3 q) {
     // Keep comparison taps inside this face, including along cube edges.
     vec2 uv=b.tile.xy+clamp((.5+vec2(.5,-.5)*q.xy)*b.tile.z,vec2(1.),vec2(b.tile.z-1.));
-    float depth=.5+.5*q.z;
-    return shadowBox(uv,depth);
+    return shadowBox(uv,q.z);
 }
 
 vec3 lanternLight(vec3 p,vec3 n) {
@@ -374,13 +381,12 @@ vec3 lanternLight(vec3 p,vec3 n) {
     // One point source, not six additive cones. Select the face after
     // applying the normal bias so even corner samples stay in bounds.
     float d=sqrt(d2);
-    vec3 receiver=p+n*(.003*lighting.skyColor.w+1.6*d/lighting.lantern[0].tile.z);
-    vec3 v=receiver-bulb.xyz;
+    vec3 v=ray+n*(.003*lighting.skyColor.w+1.6*d/lighting.lantern[0].tile.z);
     vec3 a=abs(v);
     int axis=a.x>=max(a.y,a.z) ? 0 : (a.y>=a.z ? 1 : 2);
     Beam b=lighting.lantern[2*axis+(v[axis]<0. ? 1 : 0)];
-    vec4 clip=b.viewProjection*vec4(receiver,1.);
-    if(clip.w<=0. || abs(clip.z)>clip.w) return vec3(0.);
+    vec4 clip=b.viewProjection*vec4(v,1.);
+    if(clip.z<0. || clip.z>clip.w) return vec3(0.);
     float r2=d2/(bulb.w*bulb.w);
     float attenuation=(1.-smoothstep(.45,1.,r2))/(1.+32.*r2);
     return b.color.rgb*(facing/d)*attenuation*beamVisibility(b,clip.xyz/clip.w);
@@ -401,8 +407,8 @@ vec3 truckLight(vec3 p, vec3 n) {
         if(facing<=0. || r2>=1.) continue;
         float d=sqrt(d2);
         // Normal bias scales with the footprint of a shadow texel.
-        vec4 clip=b.viewProjection*vec4(p+n*(.003*lighting.skyColor.w+1.3*d/b.tile.z),1.);
-        if(clip.w<=0. || abs(clip.z)>clip.w) continue;
+        vec4 clip=b.viewProjection*vec4(-toBulb+n*(.004*lighting.skyColor.w+1.6*d/b.tile.z),1.);
+        if(clip.z<0. || clip.z>clip.w) continue;
         vec3 q=clip.xyz/clip.w;
         // Low beams have a broad horizontal fan and a softer upper cutoff.
         // The red and reversing lenses use wider circular reflectors.
@@ -562,7 +568,7 @@ vec4 traceWater(sampler2D colorMap, sampler2D depthMap, float z, vec3 delta, flo
         ivec2 at=min(ivec2(uv*size),ivec2(size)-1);
         float depth=texelFetch(depthMap,at,0).r;
         float gap=q.z-viewDepth(depth,nearM);
-        if(gap>0. && depth<1. && texelFetch(colorMap,at,0).a>=0.) {
+        if(gap>0. && depth>0. && texelFetch(colorMap,at,0).a>=0.) {
             float lo=previous,hi=t;
             for(int j=0;j<5;j++) {
                 float mid=(lo+hi)*.5;
@@ -578,7 +584,7 @@ vec4 traceWater(sampler2D colorMap, sampler2D depthMap, float z, vec3 delta, flo
             vec4 hit=texelFetch(colorMap,at,0);
             depth=texelFetch(depthMap,at,0).r;
             gap=q.z-viewDepth(depth,nearM);
-            if(hit.a>=0. && depth<1. && gap<.35+.016*q.z && hi>.08) {
+            if(hit.a>=0. && depth>0. && gap<.35+.016*q.z && hi>.08) {
                 travel=hi;
                 vec2 edge=min(uv,1.-uv);
                 float fade=smoothstep(.0,.08,min(edge.x,edge.y))*(1.-smoothstep(220.,420.,z));

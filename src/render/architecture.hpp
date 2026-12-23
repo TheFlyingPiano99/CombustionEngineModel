@@ -34,11 +34,13 @@ inline Region regionAt(world::Geodetic site) {
 
 // Visit exactly the footprints that participate in this generation. A z14
 // quadrant replaces, rather than adds to, the corresponding z13 population.
-inline void forBuildings(const world::MapTile& map,const world::MapWindow& detail,auto visit) {
+inline void forBuildings(const world::MapTile& map,const world::MapWindow& detail,auto visit,
+                         const world::SkylineTile& skyline) {
     std::array<bool,4> replaced{};
     for(int y=0;y<2;++y) for(int x=0;x<2;++x) {
         const world::TileKey child{map.key.zoom+1,map.key.x*2+x,map.key.y*2+y};
-        const auto& fine=detail[world::MapTile::slot(child)];
+        const auto& local=detail[world::MapTile::slot(child)];
+        const auto& fine=local && local->key==child ? local : skyline.children[y*2+x];
         if(!fine || fine->key!=child || fine->buildings.empty()) continue;
         replaced[y*2+x]=true;
         for(auto b:fine->buildings) {
@@ -70,14 +72,15 @@ class Neighbourhoods {
     }
     int bin(float uv) const { return std::clamp(int(uv*side),0,side-1); }
 public:
-    Neighbourhoods(const world::MapWindow& parents,const world::MapWindow& detail,float width)
+    Neighbourhoods(const world::MapWindow& parents,const world::MapWindow& detail,float width,
+                   const world::SkylineWindow& skyline=world::emptySkyline)
         : maps(parents),side(std::clamp(int(width/120+.5f),4,48)),metres(width/side) {
         if(width<=0) return;
         cells.resize(maps.size()*side*side);
         for(const auto& map:maps) if(map) {
             forBuildings(*map,detail,[&](const Building& b) {
                 at(map->key,bin(b.u),bin(b.v)).development+=b.developedArea(width);
-            });
+            },skyline[world::skylineSlot(map->key)]);
             if(map->ocean.empty()) continue;
             constexpr int pixels=world::MapTile::side;
             const int stride=std::max(1,pixels/(side*4));

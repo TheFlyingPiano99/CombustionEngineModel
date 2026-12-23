@@ -243,10 +243,12 @@ struct StreamPolicy {
     static constexpr int parentSpan = (2*outer+7)/4;
     // The horizon uses z11 elevation and water silhouettes only. Leave
     // the z13 scenery radius and its GPU atlas unchanged.
-    static constexpr float horizonScale = 2.f;
+    static constexpr float cameraScale = 2.f;
+    static constexpr float horizonScale = 2.f*cameraScale;
     static constexpr float horizonHalfSpan = horizonScale*outerRadiusTiles+.5f;
     static constexpr int horizonOuter = int(horizonHalfSpan+.5f);
-    static constexpr int horizonSpan = (2*horizonOuter+31)/16;
+    static constexpr int horizonSpan = 8; // power-of-two torus, shared with the shader
+    static_assert((2*horizonOuter+31)/16<=horizonSpan);
     double localRadius_m = 14000;
     double regionalRadius_m = 25000;
     int localZoom = 15;

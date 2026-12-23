@@ -35,7 +35,7 @@ void main() {
     mat4 model = moments[moment].model;
     vec4 world = model * vec4(position, 1.0);
     vec4 clip = shot.viewProjection * world;
-    gl_Position = vec4(clip.x, -clip.y, (clip.z + clip.w) * 0.5, clip.w);
+    gl_Position = vec4(clip.x, -clip.y, clip.z, clip.w);
     worldPosition = world.xyz;
     worldNormal = mat3(model) * normal;
     surfaceColor = material;

@@ -2,6 +2,7 @@
 #include "render/vulkan_engine_view.hpp"
 #include "render/engine_scene.hpp"
 #include "render/sun_shadows.hpp"
+#include "render/scene_depth.hpp"
 #include "render/sky_lighting.hpp"
 #include "render/camera_motion.hpp"
 #include "render/shutter_sampling.hpp"
@@ -175,11 +176,11 @@ namespace {
         Vector4 wind;   // xy horizontal cloud drift in metres
         Vector4 immersion; // surface m, depth m (zero in air), east/north grade
         foliage::Palette plants;
-        Vector4 buildingRange;
+        Vector4 ranges; // xy detail atlas fade, z split (m), w depth at split
         EngineScene::BuildingFades arrivals;
     };
     static_assert(sizeof(BeamUniform)==112 && sizeof(SunUniform)==80 &&
-                  sizeof(LightingUniform)==736+14*112+16+3*80+5*16+sizeof(foliage::Palette)+64*16);
+        sizeof(LightingUniform)==736+14*112+16+3*80+5*16+sizeof(foliage::Palette)+sizeof(EngineScene::BuildingFades));
     static_assert(EngineScene::maxFlameLights == maxFlameLights);
 
     struct GpuTexture {
@@ -199,7 +200,7 @@ namespace {
         std::vector<vk::UniqueImageView> colors;
         GpuTexture sceneColor, sceneDepth, propellerSum, internalSum, propellerDepth;
         GpuTexture glassColor, glassDepth;
-        vk::UniqueRenderPass sceneRenderPass, propellerRenderPass, presentRenderPass;
+        vk::UniqueRenderPass sceneRenderPass, nearRenderPass, propellerRenderPass, presentRenderPass;
         vk::UniquePipeline pipeline;
         vk::UniquePipeline sceneryPipeline, treeCardPipeline, grassPipeline;
         vk::UniquePipeline characterPipeline, outlinePipeline;
@@ -239,9 +240,11 @@ struct VulkanEngineView::Impl {
     std::uint64_t uploadedInstances=0;
     using ModelCounts=std::array<uint32_t,EngineScene::lodCount>;
     ModelCounts modelSizes{}, modelStarts{}, beamInstances{};
+    ModelCounts nearOnly{},farOnly{};
+    std::array<Vector2,EngineScene::lodCount> batchDistances{};
     std::array<ModelCounts,sun_shadow::levels.size()> sunInstances{};
     std::vector<EngineScene::Instance> casterScratch;
-    Vector3 uploadedSun{};
+    Vector3 uploadedSun{},uploadedForward{};
     bool uploadedDriving=false;
     // Only collected with --debug-fps. The fence is CPU wait time, not
     // total GPU time: the previous frame runs concurrently with the CPU.
@@ -412,6 +415,7 @@ struct VulkanEngineView::Impl {
     Vector2 lastWindowMouse{}, windowMouse{};
     Vector3 rayEye{}, rayForward{}, rayRight{}, rayUp{};
     float cameraFar = 0;
+    scene_depth::Partition partition=scene_depth::fixed;
     float rayAspect = 1;
     int windowWidth = 0, windowHeight = 0;
     float chromeWidth = workshop_ui::width, chromeHeight = workshop_ui::height;
@@ -908,6 +912,7 @@ struct VulkanEngineView::Impl {
         controls.toggleAssist=hit[KEY_V];
         controls.range=hit[KEY_R]; controls.lamp=hit[KEY_L];
         controls.park=hit[KEY_SPACE]; controls.refuel=hit[KEY_F];
+        if(hit[GLFW_KEY_G]) scene.toggleNearestCrossing();
         scene.advanceTruck(seconds,controls);
     }
 
@@ -1986,6 +1991,10 @@ struct VulkanEngineView::Impl {
         if (supports(vk::Format::eD32Sfloat,
                      vk::FormatFeatureFlagBits::eDepthStencilAttachment | vk::FormatFeatureFlagBits::eSampledImage)) {
             depthFormat = vk::Format::eD32Sfloat;
+            partition=scene_depth::floating;
+        } else if (supports(vk::Format::eX8D24UnormPack32,
+                            vk::FormatFeatureFlagBits::eDepthStencilAttachment | vk::FormatFeatureFlagBits::eSampledImage)) {
+            depthFormat = vk::Format::eX8D24UnormPack32;
         }
         if (supports(vk::Format::eR32G32B32A32Sfloat, vk::FormatFeatureFlagBits::eColorAttachmentBlend
                                                           | vk::FormatFeatureFlagBits::eSampledImage)) {
@@ -2340,7 +2349,10 @@ struct VulkanEngineView::Impl {
         u.truck={centre.x,centre.y,centre.z,float(light.beams.size())};
         const auto writeBeam=[](BeamUniform& out,const EngineScene::ShadowBeam& beam) {
             const auto p=beam.position;
-            out.viewProjection=MatrixToFloatV(beam.shadowMatrix());
+            // Both the caster and receiver use this exact [0,w] projection.
+            // Translate before projecting to avoid subtracting kilometre-scale
+            // coordinates in two independently rounded depth calculations.
+            out.viewProjection=scene_depth::shadow(MatrixToFloatV(beam.shadowMatrix(true)));
             out.position={p.x,p.y,p.z,beam.reach};
             out.color={beam.color.x,beam.color.y,beam.color.z,beam.headlight?1.f:0.f};
             out.tile=beam.shadowTile;
@@ -2360,7 +2372,7 @@ struct VulkanEngineView::Impl {
         // The sky and lunar phase always need the Sun, even when the
         // shadow cascades follow the Moon.
         u.skyDirection = {float(sky.sun.east),float(sky.sun.north),float(sky.sun.up),
-                          planetMode ? 0.f : scene.loadRadius()};
+                          planetMode ? 0.f : scene.cameraRadius()};
         u.source = {source.x,source.y,source.z,0};
         const auto& weather=scene.getWeather();
         if (weather.valid && !planetMode) {
@@ -2375,9 +2387,10 @@ struct VulkanEngineView::Impl {
         u.wind.z=plantUp;
         u.wind.w=std::sqrt(std::max(0.f,1-plantUp*plantUp));
         u.fadeStart = planetMode ? 0.f : scene.fadeStart();
-        u.buildingRange={std::min(scene.terrainRadius(),scenery.buildings_m*test_stand::unitsPerMeter),0,0,0};
+        u.ranges={scene.loadRadius()/world::StreamPolicy::fadeScale,scene.loadRadius(),
+                  planetMode ? cameraFar/test_stand::unitsPerMeter : partition.split_m,partition.boundary};
         u.arrivals=scene.buildingFades();
-        u.terrainRange = {scene.fadeStart()*world::StreamPolicy::horizonScale,scene.terrainRadius(),
+        u.terrainRange = {scene.terrainRadius()/world::StreamPolicy::fadeScale,scene.terrainRadius(),
                           scene.localSnowLine_m(),0};
         // The frame fence has signalled. Update only the 256 KiB local
         // contact field, not the terrain mesh or streamed map tiles.
@@ -2574,27 +2587,31 @@ struct VulkanEngineView::Impl {
         const vk::SubpassDescription subpass({}, vk::PipelineBindPoint::eGraphics, 0, nullptr, 1, &colorRef, nullptr, &depthRef);
         // A pass of a colour and a depth attachment, cleared, whose colour (and depth, if kept) the later passes
         // read in their fragment shaders.
-        const auto renderPass = [&](vk::Format colorFormat, bool keepDepth) {
+        const auto renderPass = [&](vk::Format colorFormat, bool keepDepth, bool resume=false) {
+            const auto load=resume ? vk::AttachmentLoadOp::eLoad : vk::AttachmentLoadOp::eClear;
             const std::array attachments{
-                vk::AttachmentDescription({}, colorFormat, vk::SampleCountFlagBits::e1, vk::AttachmentLoadOp::eClear,
+                vk::AttachmentDescription({}, colorFormat, vk::SampleCountFlagBits::e1, load,
                     vk::AttachmentStoreOp::eStore, vk::AttachmentLoadOp::eDontCare, vk::AttachmentStoreOp::eDontCare,
-                    Layout::eUndefined, Layout::eShaderReadOnlyOptimal),
-                vk::AttachmentDescription({}, depthFormat, vk::SampleCountFlagBits::e1, vk::AttachmentLoadOp::eClear,
+                    resume ? Layout::eShaderReadOnlyOptimal : Layout::eUndefined, Layout::eShaderReadOnlyOptimal),
+                vk::AttachmentDescription({}, depthFormat, vk::SampleCountFlagBits::e1, load,
                     keepDepth ? vk::AttachmentStoreOp::eStore : vk::AttachmentStoreOp::eDontCare,
-                    vk::AttachmentLoadOp::eDontCare, vk::AttachmentStoreOp::eDontCare, Layout::eUndefined,
+                    vk::AttachmentLoadOp::eDontCare, vk::AttachmentStoreOp::eDontCare,
+                    resume ? Layout::eDepthStencilReadOnlyOptimal : Layout::eUndefined,
                     keepDepth ? Layout::eDepthStencilReadOnlyOptimal : Layout::eDepthStencilAttachmentOptimal)};
             const std::array dependencies{
                 // Finish earlier reads and any writes to the depth buffer shared by the two exposures.
                 vk::SubpassDependency(VK_SUBPASS_EXTERNAL, 0, attachmentStages | Stage::eFragmentShader,
-                                      attachmentStages, Access::eDepthStencilAttachmentWrite, attachmentWrites),
+                                      attachmentStages, Access::eDepthStencilAttachmentWrite | Access::eColorAttachmentWrite,
+                                      attachmentWrites | Access::eColorAttachmentRead),
                 vk::SubpassDependency(0, VK_SUBPASS_EXTERNAL, attachmentStages,
-                                      Stage::eFragmentShader,
+                                      Stage::eFragmentShader | attachmentStages,
                                       Access::eColorAttachmentWrite | Access::eDepthStencilAttachmentWrite,
-                                      Access::eShaderRead)};
+                                      Access::eShaderRead | Access::eColorAttachmentRead | attachmentWrites)};
             return device->createRenderPassUnique({{}, uint32_t(attachments.size()), attachments.data(), 1, &subpass,
                                                    uint32_t(dependencies.size()), dependencies.data()});
         };
         next->sceneRenderPass = renderPass(sceneFormat, true);
+        next->nearRenderPass = renderPass(sceneFormat, true, true);
         next->propellerRenderPass = renderPass(propellerSumFormat, false);
         // Resolve against the unmodified static depth first. Only then may the
         // hub write depth for smoke, without hiding its own shutter samples.
@@ -2718,7 +2735,10 @@ struct VulkanEngineView::Impl {
         if(pass!=ScenePass::general)
             for(auto& stage:shaderStages) stage.pSpecializationInfo=&specialization;
         const vk::PipelineInputAssemblyStateCreateInfo triangles({}, vk::PrimitiveTopology::eTriangleList);
-        const vk::Viewport viewport(0, 0, float(target.extent.width), float(target.extent.height), 0, 1);
+        const bool ranged=vertex==*vertexShader || vertex==*sceneryShader;
+        const vk::DynamicState dynamicViewport=vk::DynamicState::eViewport;
+        const vk::PipelineDynamicStateCreateInfo dynamic({},1,&dynamicViewport);
+        const vk::Viewport viewport(0, 0, float(target.extent.width), float(target.extent.height), partition.boundary, 1);
         const vk::Rect2D scissor({0, 0}, target.extent);
         const vk::PipelineViewportStateCreateInfo region({}, 1, &viewport, 1, &scissor);
         const vk::PipelineRasterizationStateCreateInfo raster(
@@ -2731,7 +2751,7 @@ struct VulkanEngineView::Impl {
         // At multi-kilometre range a crown and its slope can round to
         // the same depth. Let the cutout win ties without biasing it
         // forward through a closer ridge.
-        const auto compare=mode==SceneBlend::cutout ? vk::CompareOp::eLessOrEqual : vk::CompareOp::eLess;
+        const auto compare=mode==SceneBlend::cutout ? vk::CompareOp::eGreaterOrEqual : vk::CompareOp::eGreater;
         const vk::PipelineDepthStencilStateCreateInfo depth({}, depthTested, depthTested && !blended, compare);
         const auto channels = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG
                               | vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA;
@@ -2747,7 +2767,7 @@ struct VulkanEngineView::Impl {
         const vk::PipelineColorBlendStateCreateInfo blend({}, VK_FALSE, vk::LogicOp::eCopy, 1, &attachment);
         auto result = device->createGraphicsPipelineUnique({},
             {{}, fragment ? 2u : 1u, shaderStages.data(), &inputs, &triangles, nullptr, &region, &raster,
-             &samples, &depth, &blend, nullptr, layout, renderPass, subpass});
+             &samples, &depth, &blend, ranged ? &dynamic : nullptr, layout, renderPass, subpass});
         check(result.result, "Create engine graphics pipeline");
         return std::move(result.value);
     }
@@ -2821,15 +2841,20 @@ struct VulkanEngineView::Impl {
         const auto sun=scene.getLighting().lightDirection;
         const auto bulb=lantern ? lantern->front().position : Vector3{};
         const float slack=4*test_stand::unitsPerMeter;
+        constexpr float turnSlack=.05f;
         if (uploadedInstances==scene.instanceRevision() && uploadedDriving==scene.truck.driving &&
+            Vector3DistanceSqr(rayForward,uploadedForward)<=turnSlack*turnSlack &&
             (sun.z>0)==(uploadedSun.z>0) && (sun.z<=0 || Vector3DistanceSqr(sun,uploadedSun)<.0001f) &&
             bool(lantern)==bool(uploadedLantern) &&
             (!lantern || Vector3DistanceSqr(*uploadedLantern,bulb)<slack*slack)) return;
         uploadedSun=sun;
+        uploadedForward=rayForward;
         if(lantern) uploadedLantern=bulb;
         else uploadedLantern.reset();
         uploadedDriving=scene.truck.driving;
         beamInstances.fill(0);
+        nearOnly.fill(0);
+        farOnly.fill(0);
         sunInstances={};
         uploadedInstances=scene.instanceRevision();
         vk::DeviceSize bytes=0;
@@ -2847,11 +2872,55 @@ struct VulkanEngineView::Impl {
             const auto& batch=scene.instances()[i];
             if(batch.empty()) continue;
             const bool grass=i>=EngineScene::grassClose;
+            // These long-range batches have no shadow prefixes. Write
+            // [near only | straddling | far only] once, without reading
+            // mapped GPU memory. Only the middle slice needs both draws.
+            if(i==EngineScene::houseCard || i==EngineScene::towerCard ||
+               i==EngineScene::grassFar || i==EngineScene::grassFarEdge) {
+                const float split=partition.split_m*test_stand::unitsPerMeter;
+                auto* front=dst;
+                auto* back=dst+batch.size();
+                casterScratch.clear();
+                for(const auto& item:batch) {
+                    const auto p=item.positionAngle,s=item.sizeTint;
+                    const float z=grass ? s.x : p.z;
+                    const Vector3 delta{p.x-rayEye.x,p.y-rayEye.y,z-rayEye.z};
+                    const float depth=Vector3DotProduct(rayForward,delta);
+                    // Bound the quad, ground relief and camera motion
+                    // for the lifetime of this cached instance upload.
+                    const float radius=grass ? 42*test_stand::unitsPerMeter+
+                        std::max({std::abs(s.y-z),std::abs(s.z-z),std::abs(s.w-z)})
+                        : 2*(s.x+s.y+s.z);
+                    const float guard=radius+slack+turnSlack*Vector3Length(delta);
+                    if(depth+guard<split) *front++=item;
+                    else if(depth-guard>split) *--back=item;
+                    else casterScratch.push_back(item);
+                }
+                nearOnly[i]=uint32_t(front-dst);
+                farOnly[i]=uint32_t(dst+batch.size()-back);
+                std::copy(casterScratch.begin(),casterScratch.end(),front);
+                dst+=batch.size();
+                batchDistances[i]={0,std::numeric_limits<float>::max()};
+                continue;
+            }
+            // Bound whole draws at upload time, not each frame. Conservative
+            // spheres cover camera-facing cards and the selection cache slack.
+            float closest=std::numeric_limits<float>::max(),farthest=0,extent=0;
+            for(const auto& item:batch) {
+                const auto p=item.positionAngle,s=item.sizeTint;
+                const float z=grass ? s.x : p.z; // grass packs its four corner elevations in s
+                const float d2=Vector3DistanceSqr(rayEye,{p.x,p.y,z});
+                closest=std::min(closest,d2);
+                farthest=std::max(farthest,d2);
+                if(grass) extent=std::max(extent,32*test_stand::unitsPerMeter+
+                    std::max({std::abs(s.y-z),std::abs(s.z-z),std::abs(s.w-z)}));
+                else extent=std::max(extent,2*(std::abs(s.x)+std::abs(s.y)+std::abs(s.z)));
+            }
+            batchDistances[i]={std::sqrt(closest)-extent-slack,std::sqrt(farthest)+extent+slack};
             const bool local=(uploadedDriving || lantern) && i!=EngineScene::treeCard;
             // Grass receives light and shadows in the colour pass only.
             // Leave all its beam and cascade counts at zero, even nearby.
-            if(grass || (sun.z<=0 && !local) || i==EngineScene::roadStripe ||
-               i==EngineScene::houseCard || i==EngineScene::towerCard) {
+            if(grass || (sun.z<=0 && !local) || i==EngineScene::roadStripe || i==EngineScene::crossingCard) {
                 dst=std::copy(batch.begin(),batch.end(),dst);
                 continue;
             }
@@ -2889,7 +2958,8 @@ struct VulkanEngineView::Impl {
         device->unmapMemory(*instanceMemory);
     }
 
-    void drawScenery(const ModelCounts* casters=nullptr,size_t lod=0) {
+    void drawScenery(const ModelCounts* casters=nullptr,size_t lod=0,float from=0,
+                     float to=std::numeric_limits<float>::max()) {
         if (!instanceBuffer) return;
         const bool celestial=casters && casters!=&beamInstances;
         if(celestial) command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics,*pipelineLayout,0,lightingSet,{});
@@ -2900,7 +2970,8 @@ struct VulkanEngineView::Impl {
         vk::Pipeline bound{};
         for (std::size_t i=0;i<modelSizes.size();++i) {
             const auto count=uint32_t(scene.instances()[i].size());
-            const auto visible=casters?(*casters)[i]:count;
+            const auto skip=!casters && from>0 ? nearOnly[i] : 0u;
+            const auto visible=casters ? (*casters)[i] : count-skip-(from>0 ? 0u : farOnly[i]);
             auto model=i;
             if(casters && !celestial && i==EngineScene::treeCard) model=EngineScene::shadowTree;
             if(lod>0) {
@@ -2910,7 +2981,7 @@ struct VulkanEngineView::Impl {
                 if(lod==2 && model>=EngineScene::roofHouse && model<EngineScene::blockHouse) model=EngineScene::blockHouse;
                 if(lod==2 && model==EngineScene::steppedTower) model=EngineScene::distantTower;
             }
-            if (visible) {
+            if (visible && (casters || (batchDistances[i].y>=from && batchDistances[i].x<=to))) {
                 const bool card=model==EngineScene::treeCard,grass=model>=EngineScene::grassClose;
                 const auto pipeline=casters ? (card ? *plantShadowPipeline : *sceneryShadowPipeline)
                                             : (card ? *frame->treeCardPipeline : grass ? *frame->grassPipeline : *frame->sceneryPipeline);
@@ -2918,7 +2989,7 @@ struct VulkanEngineView::Impl {
                     command->bindPipeline(vk::PipelineBindPoint::eGraphics,pipeline);
                     bound=pipeline;
                 }
-                command->drawIndexed(modelSizes[model],visible,modelStarts[model],0,instance);
+                command->drawIndexed(modelSizes[model],visible,modelStarts[model],0,instance+skip);
             }
             instance+=count;
         }
@@ -2950,7 +3021,7 @@ struct VulkanEngineView::Impl {
             vk::VertexInputAttributeDescription(3, 0, vk::Format::eR32Uint, offsetof(EngineSceneVertex, part))};
         const vk::PipelineVertexInputStateCreateInfo inputs({}, 1, &binding, uint32_t(attribute.size()), attribute.data());
         const vk::PipelineInputAssemblyStateCreateInfo triangles({}, vk::PrimitiveTopology::eTriangleList);
-        const vk::Viewport viewport(0, 0, float(target.extent.width), float(target.extent.height), 0, 1);
+        const vk::Viewport viewport(0, 0, float(target.extent.width), float(target.extent.height), partition.boundary, 1);
         const vk::Rect2D scissor({0, 0}, target.extent);
         const vk::PipelineViewportStateCreateInfo region({}, 1, &viewport, 1, &scissor);
         const vk::PipelineRasterizationStateCreateInfo raster({}, VK_FALSE, VK_FALSE, vk::PolygonMode::eFill,
@@ -2958,7 +3029,7 @@ struct VulkanEngineView::Impl {
                                                               vk::FrontFace::eCounterClockwise, VK_FALSE, 0, 0, 0, 1);
         const vk::PipelineMultisampleStateCreateInfo samples({}, vk::SampleCountFlagBits::e1);
         const vk::PipelineDepthStencilStateCreateInfo depth({}, VK_TRUE, colorPass ? VK_FALSE : VK_TRUE,
-                                                            colorPass ? vk::CompareOp::eEqual : vk::CompareOp::eLess);
+                                                            colorPass ? vk::CompareOp::eEqual : vk::CompareOp::eGreater);
         const auto channels = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG
                               | vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA;
         const vk::PipelineColorBlendAttachmentState attachment(
@@ -3344,6 +3415,11 @@ struct VulkanEngineView::Impl {
             ++frameCosts.frames;
         }
         camera.eye.w = freeCamera ? .25f : .10f; // perspective near plane for water
+        const float split=planetMode ? cameraFar : partition.split_m*test_stand::unitsPerMeter;
+        auto distant=camera;
+        if(!planetMode) distant.viewProjection=MatrixToFloatV(scene_depth::projection(viewProjection,split,cameraFar));
+        viewProjection=scene_depth::projection(viewProjection,camera.eye.w,split);
+        camera.viewProjection=MatrixToFloatV(viewProjection);
         createUi(data, gui);
         if (overlaysVisible || mainMenu || assemblyDesk) {
             workshop_ui::Frame scope(chromeCanvas, uiInput);
@@ -3464,7 +3540,7 @@ struct VulkanEngineView::Impl {
                 uploadedBed=scene.bedRevision();
             }
         }
-        const CameraPush lampCamera{lighting.lampViewProjection, camera.eye};
+        const CameraPush lampCamera{scene_depth::shadow(lighting.lampViewProjection), camera.eye};
         command->reset();
         command->begin({vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
         if(nextPlantLayer>=0) {
@@ -3509,7 +3585,8 @@ struct VulkanEngineView::Impl {
             }
         };
         const auto drawBeam=[&](const EngineScene::ShadowBeam& beam,const BeamUniform& u,bool lantern) {
-            const CameraPush view{u.viewProjection,u.position,camera.grassWind};
+            // Negative eye.w selects light-relative vertices in the three caster shaders.
+            const CameraPush view{u.viewProjection,{u.position.x,u.position.y,u.position.z,-1},camera.grassWind};
             shadowView(u.tile.x,u.tile.y,u.tile.z,view);
             // Don't replay the dense workshop and propeller for low-range
             // rear lights or when the truck is away from the hangar.
@@ -3541,7 +3618,7 @@ struct VulkanEngineView::Impl {
         if(sunshine) for(size_t i=0;i<lighting.sun.size();++i) {
             const auto& u=lighting.sun[i];
             const auto& level=sun_shadow::levels[i];
-            const CameraPush view{u.viewProjection,camera.eye,camera.grassWind,
+            const CameraPush view{scene_depth::shadow(u.viewProjection),camera.eye,camera.grassWind,
                 {lighting.source.x,lighting.source.y,lighting.source.z,.5f/level.halfDepth()},
                 {lighting.wind.z,lighting.wind.w,0,0}};
             shadowView(u.tile.x,u.tile.y,u.tile.z,view);
@@ -3571,28 +3648,52 @@ struct VulkanEngineView::Impl {
             if(detailed) shadowCharacter(view);
         }
         command->endRenderPass();
-        // A pale sky over the bay, seen through the open ends.
+        // Two compatible render passes, one colour/depth pair. Hardware clips
+        // crossing triangles to complementary frusta. The near pass loads the
+        // far result and wins every depth test against it without clearing it.
+        const auto setRange=[&](vk::PipelineLayout layout,bool far) {
+            command->setViewport(0,vk::Viewport{0,0,float(frame->extent.width),float(frame->extent.height),
+                far ? 0.f : partition.boundary,far ? partition.boundary : 1.f});
+            const auto& view=far ? distant : camera;
+            command->pushConstants(layout,cameraStages,0,sizeof(view),&view);
+        };
+        const float tangent=std::tan(halfFov);
+        const float nearReach=split*std::sqrt(1+tangent*tangent*(1+rayAspect*rayAspect));
         const std::array clears{vk::ClearValue(vk::ClearColorValue(std::array{0.55f, 0.70f, 0.85f, 1.0f})),
-                                vk::ClearValue(vk::ClearDepthStencilValue(1, 0))};
-        command->beginRenderPass({*frame->sceneRenderPass, *frame->sceneFramebuffer, {{0, 0}, frame->extent}, clears},
-                                 vk::SubpassContents::eInline);
-        command->bindPipeline(vk::PipelineBindPoint::eGraphics, *frame->pipeline);
-        command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipelineLayout, 0, lightingSet, {});
-        command->bindVertexBuffers(0, *vertexBuffer, vk::DeviceSize(0));
-        command->pushConstants(*pipelineLayout, cameraStages, 0, sizeof(camera), &camera);
-        command->draw(blurring ? propellerStart + solidRotor : meshCount, 1, 0, 0);
-        if (dustStart > meshCount) {
-            command->draw(dustStart - meshCount, 1, meshCount, 0);
+                                vk::ClearValue(vk::ClearDepthStencilValue(0, 0))};
+        const auto drawWorld=[&](bool far) {
+            const auto pass=far || planetMode ? *frame->sceneRenderPass : *frame->nearRenderPass;
+            command->beginRenderPass({pass,*frame->sceneFramebuffer,{{0,0},frame->extent},clears},
+                                     vk::SubpassContents::eInline);
+            command->bindPipeline(vk::PipelineBindPoint::eGraphics,*frame->pipeline);
+            command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics,*pipelineLayout,0,lightingSet,{});
+            command->bindVertexBuffers(0,*vertexBuffer,vk::DeviceSize(0));
+            setRange(*pipelineLayout,far);
+            if(far && scene.workshopDetailed()) {
+                // Machinery, panels, and the engineer live within 300 m.
+                const auto first=uint32_t(scene.boatCasterStart());
+                const auto end=std::max(scene.vehicleCasterStart(),scene.vehicleCasterEnd());
+                command->draw(uint32_t(end)-first,1,first,0);
+            } else command->draw(blurring ? propellerStart+solidRotor : meshCount,1,0,0);
+            if(dustStart>meshCount) command->draw(dustStart-meshCount,1,meshCount,0);
+            if(!planetMode && !terrain.empty()) {
+                command->bindVertexBuffers(0,*terrainBuffer,vk::DeviceSize(0));
+                if(far) command->draw(uint32_t(terrain.size()),1,0,0);
+                else if(const auto [row,count]=scene.shadowTerrain(rayEye.y,nearReach);count)
+                    command->draw(count,1,row,0);
+            }
+            if(bedCount) {
+                command->bindVertexBuffers(0,*bedBuffer,vk::DeviceSize(0));
+                command->draw(bedCount,1,0,0);
+            }
+            if(far) drawScenery(nullptr,0,split);
+            else if(!planetMode) drawScenery(nullptr,0,0,nearReach);
+        };
+        if(!planetMode) {
+            drawWorld(true);
+            command->endRenderPass();
         }
-        if (!planetMode && !terrain.empty()) {
-            command->bindVertexBuffers(0, *terrainBuffer, vk::DeviceSize(0));
-            command->draw(uint32_t(terrain.size()), 1, 0, 0);
-        }
-        if(bedCount) {
-            command->bindVertexBuffers(0,*bedBuffer,vk::DeviceSize(0));
-            command->draw(bedCount,1,0,0);
-        }
-        if (!planetMode) drawScenery();
+        drawWorld(false);
         if (drawCharacter) {
             drawCharacterPasses(*model, camera);
         }
@@ -3607,21 +3708,25 @@ struct VulkanEngineView::Impl {
         command->endRenderPass();
         const std::array transparentClear{
             vk::ClearValue(vk::ClearColorValue(std::array{0.0f, 0.0f, 0.0f, 0.0f})),
-            vk::ClearValue(vk::ClearDepthStencilValue(1, 0))};
+            vk::ClearValue(vk::ClearDepthStencilValue(0, 0))};
         if (glassCount > 0) {
             command->beginRenderPass({*frame->sceneRenderPass, *frame->glassFramebuffer, {{0, 0}, frame->extent},
                                       transparentClear}, vk::SubpassContents::eInline);
             const std::array glassSets{lightingSet, blurSet};
             command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *glassPipelineLayout, 0, glassSets, {});
             command->bindVertexBuffers(0, *vertexBuffer, vk::DeviceSize(0));
-            command->pushConstants(*glassPipelineLayout, cameraStages, 0, sizeof(camera), &camera);
             command->bindPipeline(vk::PipelineBindPoint::eGraphics, *frame->glassPipeline);
+            if(!planetMode) {
+                setRange(*glassPipelineLayout,true);
+                command->draw(glassCount,1,glassStart,0);
+            }
+            setRange(*glassPipelineLayout,false);
             command->draw(glassCount, 1, glassStart, 0);
             if (blurring) {
                 command->bindPipeline(vk::PipelineBindPoint::eGraphics, *frame->glassDepthPipeline);
                 command->draw(glassCount, 1, glassStart, 0);
             }
-                command->endRenderPass();
+            command->endRenderPass();
         }
         // Each row's exposure window slides from the top row (further back) to the bottom row (more recent),
         // which skews and bends the blades; a global shutter (no readout) exposes every row alike. Each pixel
@@ -3674,7 +3779,7 @@ struct VulkanEngineView::Impl {
             command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *propellerPipelineLayout, 0, shotSets, {});
             command->bindVertexBuffers(0, *vertexBuffer, vk::DeviceSize(0));
             command->pushConstants(*propellerPipelineLayout, shotStages, 0, sizeof(shot), &shot);
-            const vk::ClearAttachment depthClear(vk::ImageAspectFlagBits::eDepth, 0, vk::ClearDepthStencilValue(1, 0));
+            const vk::ClearAttachment depthClear(vk::ImageAspectFlagBits::eDepth, 0, vk::ClearDepthStencilValue(0, 0));
             const vk::ClearRect everywhere({{0, 0}, frame->extent}, 0, 1);
             for (uint32_t k = 0; k < count; ++k) {
                 if (k > 0) {
@@ -3707,7 +3812,7 @@ struct VulkanEngineView::Impl {
         if (maskHub || glassStart > dustStart) {
             command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipelineLayout, 0, lightingSet, {});
             command->bindVertexBuffers(0, *vertexBuffer, vk::DeviceSize(0));
-            command->pushConstants(*pipelineLayout, cameraStages, 0, sizeof(camera), &camera);
+            setRange(*pipelineLayout,false);
             // The posed hub is a depth mask only. The blades remain transparent
             // to smoke at speed; a resolved rotor already wrote opaque depth.
             if (maskHub) {
@@ -3717,6 +3822,11 @@ struct VulkanEngineView::Impl {
         }
         if (glassStart > dustStart) {
             command->bindPipeline(vk::PipelineBindPoint::eGraphics, *frame->presentDustPipeline);
+            if(!planetMode) {
+                setRange(*pipelineLayout,true);
+                command->draw(glassStart-dustStart,1,dustStart,0);
+                setRange(*pipelineLayout,false);
+            }
             command->draw(glassStart - dustStart, 1, dustStart, 0);
         }
         const Matrix chromeTransform{2 / chromeWidth, 0, 0, -1, 0, -2 / chromeHeight, 0, 1,

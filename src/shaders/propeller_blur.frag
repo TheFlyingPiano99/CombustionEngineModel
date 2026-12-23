@@ -40,7 +40,7 @@ float hash(uvec3 v) {
 
 void main() {
     ivec2 p = ivec2(gl_FragCoord.xy);
-    if (gl_FragCoord.z >= texelFetch(sceneDepth, p, 0).r) {
+    if (gl_FragCoord.z <= texelFetch(sceneDepth, p, 0).r) {
         discard;
     }
     float row = gl_FragCoord.y / float(textureSize(sceneDepth, 0).y);   // Vulkan: 0 at the top
@@ -56,7 +56,7 @@ void main() {
     vec3 n = normalize(worldNormal);
     vec3 color = paintedSurface(worldPosition, n, shot.eye.xyz, surfaceColor, false);
     // Use the nearest visible glass depth for the faint, blended layer. Foreground movers stay untinted.
-    if (shot.hasGlass != 0u && gl_FragCoord.z > texelFetch(glassDepth, p, 0).r) {
+    if (shot.hasGlass != 0u && gl_FragCoord.z < texelFetch(glassDepth, p, 0).r) {
         vec4 glass = texelFetch(glassLayer, p, 0);
         color = glass.rgb + (1.0 - glass.a) * color;
     }

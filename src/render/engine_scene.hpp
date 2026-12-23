@@ -29,6 +29,7 @@
 #include "render/water_surface.hpp"
 #include "world/planet_world.hpp"
 #include "world/map_tile.hpp"
+#include "world/level_crossing.hpp"
 #include "world/bathymetry.hpp"
 #include "world/weather_service.hpp"
 #include "world/celestial.hpp"
@@ -102,8 +103,10 @@ public:
     void setWeather(world::WeatherSample reading) { weather = std::move(reading); }
     const world::WeatherSample& getWeather() const { return weather; }
     void setObserver(Vector3 position) { observer = position; }
-    float loadRadius() const { return localRadius; } // scene units
-    float fadeStart() const { return localRadius/world::StreamPolicy::fadeScale; }
+    float loadRadius() const { return localRadius; } // detail atlas, scene units
+    float cameraRadius() const { return localRadius*world::StreamPolicy::cameraScale; }
+    float fadeStart() const { return cameraRadius()/world::StreamPolicy::fadeScale; }
+    float buildingRadiusLimit() const { return terrainRadius(); } // never draw beyond the ground
     float terrainRadius() const { return localRadius*world::StreamPolicy::horizonScale; }
     float terrainDatum_m() const {
         return terrainReferenceSet ? terrainReference_m : coarseDockHeight.value_or(0.f)-terrainBase_m;
@@ -119,7 +122,7 @@ public:
     void observeLaunch(float seconds, Vector3& freeEye);
     bool workshopDetailed() const { return !planetOverview && detailedWorkshop; }
     void setMapWindow(const world::MapWindow& maps,const world::MapWindow& detail={},
-                      const world::HorizonWindow& horizon={},const world::SkylineWindow& skyline={}) {
+                      const world::HorizonWindow& horizon={},const world::SkylineWindow& skyline=world::emptySkyline) {
         if(skylineWindow!=skyline) {
             skylineWindow=skyline;
             buildingsDirty=true;
@@ -170,7 +173,22 @@ public:
                       blockHouse=roofHouse+architecture::roofCount, detailedTower, steppedTower, distantTower,
                       houseCard, towerCard, solidTree, treeCard=solidTree+foliage::count, shadowTree,
                       bridgeDeck, bridgePier, bridgeSteel, bridgeGuard, bridgeRail, roadStripe,
+                      crossingGate, crossingCard,
                       grassClose, grassBlade, grassTuft, grassCard, grassFarEdge, grassFar, lodCount };
+    using CrossingId=std::uint64_t;
+    struct CrossingSite {
+        CrossingId id;
+        Vector2 centre; // metres in the current terrain frame
+        struct Post {
+            Vector3 foot;
+            float yaw,length,lowered;
+        };
+        std::array<Post,2> posts;
+    };
+    const auto& levelCrossings() const { return crossingSites; }
+    world::CrossingGate crossingState(CrossingId id) const;
+    bool setCrossingClosed(CrossingId id,bool close);
+    void toggleNearestCrossing();
     struct Instance { Vector4 positionAngle, sizeTint; };
     using Batches = std::array<std::vector<Instance>,lodCount>;
     static std::array<std::vector<EngineSceneVertex>,lodCount> sceneryModels();
@@ -189,7 +207,8 @@ public:
         static constexpr int buildings=architecture::roofCount+1;
         static constexpr int fullLayers=bearings*assets;
         static constexpr int buildingStart=views*assets;
-        static constexpr int frames=views*(assets+buildings);
+        static constexpr int crossingStart=views*(assets+buildings);
+        static constexpr int frames=crossingStart+views;
         static constexpr int layers=fullLayers+(frames-fullLayers+3)/4;
         static_assert(layers<=256);
         static constexpr int side=128,levels=8,planes=3;
@@ -351,7 +370,7 @@ public:
         bool headlight;
         Vector4 shadowTile; // pixel origin and size in the local-light square of the atlas
         float near_m=.045f;
-        Matrix shadowMatrix() const;
+        Matrix shadowMatrix(bool relative=false) const;
     };
     /*
         The light of the last build, in scene units: the hangar's hanging lamp (a spotlight down its shade, its
@@ -421,7 +440,11 @@ private:
     static void grassModels(std::array<std::vector<EngineSceneVertex>,lodCount>& models);
     float terrainIndex(float offset) const;
     void buildBridges();
-    void refreshTruckBridges();
+    void buildLevelCrossings();
+    void advanceCrossings(float dt);
+    void selectCrossings(Vector3 eye);
+    void crossingBarriers(Vector2 centre);
+    void refreshBarriers(Vector2 center,bool launch);
     void buildPlanetGlobe();
     void resetCables(const EngineSceneState<float>& state, float propellerDiameter_m);
     void resetHangar(const EngineSceneState<float>& state, float propellerDiameter_m);
@@ -653,11 +676,15 @@ private:
     }
     std::array<Vector4,4> grassPlanes{};
     std::size_t shadowCards=0;
-    std::vector<Instance> truckObstacles, truckDecks;
-    std::vector<Car::Barrier> truckGuards;
-    std::optional<Vector2> truckBridgeCenter;
+    std::vector<Instance> truckDecks;
+    std::vector<planar_contact::Barrier> barriers;
+    std::optional<Vector2> barrierCenter;
+    bool launchBarriers=false;
     Batches batches;
     Batches bridges;
+    std::vector<CrossingSite> crossingSites;
+    std::unordered_map<CrossingId,world::CrossingGate> gateStates;
+    bool gatesChanged=false;
     Vector3 lastEye{};
     view_settings::Scenery lastRanges{};
     std::uint64_t instanceGeneration = 0, selectedTerrain = ~std::uint64_t{};

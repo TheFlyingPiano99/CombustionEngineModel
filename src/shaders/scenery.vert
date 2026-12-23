@@ -19,6 +19,7 @@ layout(location=1) out vec3 worldNormal;
 layout(location=2) out vec4 surfaceColor;
 layout(location=3) flat out uint buildingID;
 layout(location=4) flat out int buildingSlot;
+layout(location=5) flat out vec3 cardGrid; // long/short bay counts, storeys
 
 // Bearing in the model's frame. View 0 looks from -Y, increasing toward
 // +X. Keep the fractional sector to blend adjacent captures at the seam.
@@ -27,8 +28,9 @@ float bearing(vec2 axis,float yaw) {
     return fract((angle-yaw)*.15915494309)*8.;
 }
 void projectVertex() {
-    vec4 clip=camera.viewProjection*vec4(worldPosition,1);
-    gl_Position=vec4(clip.x,-clip.y,.5*(clip.z+clip.w),clip.w);
+    vec3 local=camera.eye.w<0. ? worldPosition-camera.eye.xyz : worldPosition;
+    vec4 clip=camera.viewProjection*vec4(local,1);
+    gl_Position=vec4(clip.x,-clip.y,clip.z,clip.w);
 }
 // A travelling gust moves neighbouring crowns together. Individual trees
 // lag and sway sideways at different phases. All frequencies wrap at 8 pi.
@@ -105,7 +107,7 @@ void grass(bool card) {
     vec3 eye=(camera.eye.xyz-root)/unit;
     float d=length(eye);
     float seed=fract(normal.z+hash.z);
-    if(cover.x<.08 || (!card && hash.z>=cover.x) || d>=3000.) {
+    if(cover.x<.08 || (!card && hash.z>=cover.x) || d>=6000.) {
         gl_Position=vec4(0,0,-1,1);
         return;
     }
@@ -118,7 +120,7 @@ void grass(bool card) {
     float angle=6.2831853*fract(13.71*seed);
     vec2 lean=vec2(cos(angle),sin(angle));
     vec3 up=vec3(0,0,1);
-    float fade=1.-smoothstep(2610.,3000.,d);
+    float fade=1.-smoothstep(5220.,6000.,d);
     if(card) {
         h*=fade*sqrt(cover.x);
         width*=sqrt(cover.x);
@@ -178,9 +180,63 @@ void grass(bool card) {
     projectVertex();
 }
 
+// Gate: span, warning flag (1 or 2), height, boom angle. All components
+// share the hinge and local axes used by the road collision solver.
+void levelCrossing() {
+    float unit=camera.wind.w;
+    float yaw=positionAngle.w,c=cos(yaw),s=sin(yaw);
+    vec3 X=vec3(c,s,0),Y=vec3(-s,c,0),Z=vec3(0,0,1);
+    vec3 foot=positionAngle.xyz;
+    bool warning=sizeTint.y>1.5*unit;
+    if(material.a==-19.) {
+        vec3 center=foot+Z*(1.92*unit);
+        vec3 face=normalize(camera.eye.xyz-center);
+        vec3 right=length(face.xy)>.0001 ? normalize(vec3(-face.y,face.x,0)) : X;
+        vec3 up=cross(face,right);
+        float pitch=max(0.,face.z);
+        vec3 delta=position.x*right+position.z*up*(2.1*length(face.xy)+pitch);
+        worldPosition=center+unit*delta;
+        worldNormal=vec3(dot(delta,X),dot(delta,Y),0.);
+        surfaceColor=vec4(.5+.5*position.x,.5-.5*position.z,bearing(face.xy,yaw),pitch);
+        cardGrid=vec3(c,s,float(warning));
+        buildingSlot=-2;
+    } else if(material.a==-17. || material.a==-20.) {
+        float angle=sizeTint.w;
+        vec3 along=cos(angle)*X+sin(angle)*Z;
+        vec3 top=cross(along,Y);
+        vec3 pivot=foot+unit*(1.1*Z-.32*Y);
+        worldPosition=pivot+sizeTint.x*position.x*along;
+        if(material.a==-20.) {
+            vec3 across=cross(camera.eye.xyz-pivot,along);
+            worldPosition+=unit*.12*position.z*(length(across)>.0001 ? normalize(across) : top);
+            worldNormal=Z;
+            surfaceColor=vec4(position.x,0,0,0);
+            buildingSlot=-3;
+        } else {
+            worldPosition+=unit*(position.y*Y+position.z*top);
+            worldNormal=mat3(along,Y,top)*normal;
+            surfaceColor=vec4(material.rgb,0.);
+        }
+    } else {
+        worldPosition=foot+unit*(mat3(X,Y,Z)*position);
+        worldNormal=mat3(X,Y,Z)*normal;
+        surfaceColor=vec4(material.rgb,0.);
+        if(warning && material.a==-18.) {
+            buildingSlot=-4;
+            cardGrid.x=step(0.,position.x);
+        }
+    }
+    projectVertex();
+}
+
 void main() {
     buildingID=0u;
     buildingSlot=-1;
+    cardGrid=vec3(0.);
+    if(material.a<=-16.) {
+        levelCrossing();
+        return;
+    }
     if(scenePass==3u) {
         grass(material.a==-13.);
         return;
@@ -226,6 +282,32 @@ void main() {
             tint=.88+.24*float(buildingID&1023u)/1023.;
         }
         float variation=float(buildingID&1023u)/1023.;
+        // Adjacent mapped parts often share a wall plane. Recess each
+        // shell by a stable few centimetres, including its caster geometry.
+        // Move whole rings together, never individual windows or faces.
+        if(house || tower) {
+            uint hash=buildingID*2654435761u ^ floatBitsToUint(sizeTint.z)*19349663u;
+            float inset=(.008+.032*float(hash>>16u)/65535.)*camera.wind.w;
+            p.xy*=1.-min(vec2(.02),inset/max(sizeTint.xy,vec2(.0001)));
+        }
+        uint region=(buildingID>>10)&15u,kind=(buildingID>>14)&7u;
+        float bayWidth=tower ? 2.45 : kind==3u ? 2.25 : kind==4u ? 4.8 :
+                       kind==2u ? 2.9 : 2.8+variation;
+        float storey=tower ? 3.55 : kind==4u ? 5.2 : kind==3u ? 3.6 : 3.1;
+        float wallHeight=sizeTint.z,verticalScale=sizeTint.z;
+        if(house) {
+            uint form=(buildingID>>19)&7u;
+            bool mountain=(buildingID&(1u<<17))!=0u;
+            float pitch=mountain || region==1u ? .92 : region==2u || region==7u ? .40 : .64;
+            if(kind==4u) pitch=.18;
+            float rise=form==2u ? min(.12*sizeTint.z,.7*camera.wind.w)
+                                : min(.33*sizeTint.z,pitch*(.85+.30*variation)*sizeTint.y);
+            wallHeight-=rise;
+            if(material.b==0.) {
+                p.z=min(position.z,1.)*wallHeight+max(0.,position.z-1.)*rise;
+                verticalScale=material.a==-5. ? rise : wallHeight;
+            }
+        }
         if(material.a==-14. || material.a==-15.) {
             // Project the footprint, including its depth when viewed from
             // above, onto one eye-facing quad. The fragment pass cuts out
@@ -233,6 +315,8 @@ void main() {
             float skirt=elevated ? 0. : tower ? .04 : .20;
             float width=tower ? 1.-.12*mix(.25,1.15,variation) : 1.;
             vec3 halfSize=vec3(sizeTint.xy*width,.5*(1.+skirt)*sizeTint.z);
+            cardGrid=max(vec3(1.),round(vec3(2.*halfSize.xy,wallHeight)/
+                         (camera.wind.w*vec3(bayWidth,bayWidth,storey))));
             vec3 center=positionAngle.xyz+vec3(0,0,.5*(1.-skirt)*sizeTint.z);
             vec3 facing=normalize(camera.eye.xyz-center);
             vec3 right=length(facing.xy)>.0001 ? normalize(vec3(-facing.y,facing.x,0)) : vec3(1,0,0);
@@ -243,26 +327,10 @@ void main() {
             worldPosition=center+delta;
             worldNormal=halfSize;
             surfaceColor=vec4(delta.xy*rotation,delta.z,yaw);
-            buildingSlot|=tower ? 1024 : 512;
+            // Low eleven bits carry zero or a one-based 32x32 tile index.
+            buildingSlot|=tower ? 4096 : 2048;
             projectVertex();
             return;
-        }
-        uint region=(buildingID>>10)&15u,kind=(buildingID>>14)&7u;
-        float wallHeight=sizeTint.z,verticalScale=sizeTint.z;
-        if(house) {
-            // The mapped height includes the entire roof. Even the block
-            // proxy uses the original eave for the number of window rows.
-            uint form=(buildingID>>19)&7u;
-            bool mountain=(buildingID&(1u<<17))!=0u;
-            float pitch=mountain || region==1u ? .92 : region==2u || region==7u ? .40 : .64;
-            if(kind==4u) pitch=.18;
-            float rise=form==2u ? min(.12*sizeTint.z,.7*material.r)
-                                : min(.33*sizeTint.z,pitch*(.85+.30*variation)*sizeTint.y);
-            wallHeight-=rise;
-            if(material.b==0.) {
-                p.z=min(position.z,1.)*wallHeight+max(0.,position.z-1.)*rise;
-                verticalScale=material.a==-5. ? rise : wallHeight;
-            }
         }
         float row=0.;
         if(tower) {
@@ -273,7 +341,7 @@ void main() {
             p.xy*=(1.-(1.-radius)*setback)/radius;
             // Both the glazing and the terrace share the exact same floor
             // line. Keep the top of the mechanical crown at mapped height.
-            float floors=max(1.,round(sizeTint.z/(material.r*3.55)));
+            float floors=max(1.,round(sizeTint.z/(material.r*storey)));
             row=position.z*floors;
             if(position.z>=0.) {
                 row=round(row);
@@ -302,12 +370,12 @@ void main() {
         if(material.a==-6. || material.a==-10.) {
             bool endWall=abs(normal.x)>.5;
             float radius=tower ? material.g : 1.;
-            float halfWidth=abs(endWall ? p.y : p.x);
-            float bayWidth=tower ? 2.45 : kind==3u ? 2.25 : kind==4u ? 4.8 :
-                           kind==2u ? 2.9 : 2.8+variation;
+            // Count bays on the mapped footprint, as on the distant card;
+            // a centimetre of anti-overlap inset must not remove a column.
+            float halfWidth=endWall ? sizeTint.y : sizeTint.x;
+            if(tower) halfWidth*=1.-(1.-radius)*mix(.25,1.15,variation);
             float bays=max(1.,round(2.*halfWidth/(material.r*bayWidth)));
             float column=.5+.5*(endWall ? position.y : position.x)/radius;
-            float storey=kind==4u ? 5.2 : kind==3u ? 3.6 : 3.1;
             if(!tower) row=position.z*max(1.,round(wallHeight/(material.r*storey)));
             if(elevated) row=max(0.,row);
             // Integer local face IDs don't change with perspective, mesh

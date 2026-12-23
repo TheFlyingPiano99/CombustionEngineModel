@@ -4,6 +4,7 @@
 #include <bit>
 #include <charconv>
 #include <memory>
+#include <unordered_map>
 
 namespace world {
 // Samples are cell centres in row-major order. Match shoreDistance in lighting.glsl.
@@ -83,7 +84,10 @@ struct MapTile {
     }
     float waterSample(int i,int j) const {
         const int k=std::clamp(j,0,side-1)*side+std::clamp(i,0,side-1);
-        return surface.empty() ? float(cover[k]==water) : float(surface[k]>>2)/63;
+        if(!surface.empty()) return float(surface[k]>>2)/63;
+        // The horizon's dry class 3 is concrete, not local water.
+        if(!waterRows.empty()) return float((waterRows[k/64]>>(k%64))&1u);
+        return float(cover[k]==water);
     }
     float wetness(float x,float y) const {
         x-=.5f; y-=.5f;
@@ -131,6 +135,11 @@ struct MapTile {
         bool rail, tagged;
     };
     std::vector<Crossing> crossings;
+    struct LevelCrossing {
+        Point centre,road; // tile pixels; unit road direction, positive Y south
+        float width,approach; // metres, including clearance for oblique tracks
+    };
+    std::vector<LevelCrossing> levelCrossings;
     bool nearRoute(int x, int y) const {
         return !transport.empty() && transport[(y*bins/side)*bins+x*bins/side]!=0;
     }
@@ -141,11 +150,23 @@ struct MapTile {
 };
 using MapData = std::shared_ptr<const MapTile>;
 using MapWindow = std::array<MapData,MapTile::atlasSide*MapTile::atlasSide>;
-// Only z13 footprints beyond the detailed map. No extra GPU slots, DEMs,
-// roads or vegetation. The terrain horizon spans < 12 z13 tiles; leave
-// room on both sides for overlap and the next observer tile.
-using SkylineWindow = std::array<MapData,16*16>;
-inline int skylineSlot(TileKey key) { return (key.y&15)*16+(key.x&15); }
+// Each z13 slot holds a quick fallback and up to four full-resolution
+// footprint-only children. No distant roads, DEMs or GPU map slots.
+struct SkylineTile {
+    MapData parent;
+    std::array<MapData,4> children{};
+    bool operator==(const SkylineTile&) const = default;
+};
+using SkylineWindow = std::array<SkylineTile,32*32>;
+// Avoid materializing 5,120 temporary handles on the stack at every
+// call site that doesn't supply a skyline.
+inline const SkylineWindow emptySkyline{};
+inline int skylineSlot(TileKey key) { return (key.y&31)*32+(key.x&31); }
+inline MapData& footprintSlot(SkylineWindow& window,TileKey key) {
+    if(key.zoom==StreamPolicy{}.localZoom-2) return window[skylineSlot(key)].parent;
+    const TileKey parent{key.zoom-1,key.x/2,key.y/2};
+    return window[skylineSlot(parent)].children[2*(key.y&1)+(key.x&1)];
+}
 
 struct MapPlan {
     std::vector<TileKey> local, skyline;
@@ -198,7 +219,7 @@ inline MapPlan planMaps(const std::vector<TileKey>& terrain,Geodetic eye,
     for(auto key:terrain) if(key.zoom==zoom-2) result.local.push_back(key);
     if(buildings_m<=0) return result;
     const double width=40075016.686*std::cos(tileCenter(centre).latitude_deg*std::numbers::pi/180.)/side;
-    const double radius=std::min(buildings_m/width,double(StreamPolicy::outerRadiusTiles)*.5);
+    const double radius=std::min(buildings_m/width,double(StreamPolicy::outerRadiusTiles)*StreamPolicy::horizonScale/4.);
     // Prefetch one fine DEM tile beyond visibility; this ring has its
     // own low-priority workers and cannot occupy a local map worker.
     const double reach=radius+.27;
@@ -209,9 +230,21 @@ inline MapPlan planMaps(const std::vector<TileKey>& terrain,Geodetic eye,
         if(rank(k)<=reach && std::ranges::find(result.local,k)==result.local.end()) result.skyline.push_back(k);
     }
     std::stable_sort(result.skyline.begin(),result.skyline.end(),[&](TileKey a,TileKey b){return rank(a)<rank(b);});
+    // Cover the skyline quickly first, then refine *every* visible quadrant
+    // to the same source zoom as the local buildings. Nearest first. Don't
+    // duplicate requests owned by the airport/detail stream.
+    const auto firstFine=result.skyline.size();
+    const int fineExtent=int(std::ceil(2*reach));
+    for(int y=-fineExtent;y<=fineExtent;++y) for(int x=-fineExtent;x<=fineExtent;++x) {
+        if(fine.y+y<0 || fine.y+y>=2*side) continue;
+        const TileKey k{zoom+1,(fine.x+x+2*side)%(2*side),fine.y+y};
+        if(rank(k)<=reach && std::ranges::find(result.local,k)==result.local.end()) result.skyline.push_back(k);
+    }
+    std::stable_sort(result.skyline.begin()+firstFine,result.skyline.end(),
+                     [&](TileKey a,TileKey b){return rank(a)<rank(b);});
     return result;
 }
-// The terrain's unwrapped UV repeats every 16 z13 tiles (32 z14).
+// The terrain's unwrapped UV repeats every 32 z13 tiles (64 z14).
 // A directory, rather than wrapping at three, keeps the fine 3x3 window
 // correctly aligned across the date line and leaves unloaded entries zero.
 struct AirportAtlas {
@@ -234,9 +267,9 @@ struct AirportAtlas {
 };
 // Compact z11 masks are separate from the detail atlas: their toroidal
 // slots can never replace a navigable shoreline or a building tile.
-static_assert(StreamPolicy::horizonSpan==4);
-using HorizonWindow = std::array<MapData,16>;
-inline int horizonSlot(TileKey k) { return (k.y&3)*4+(k.x&3); }
+static_assert(StreamPolicy::horizonSpan==8);
+using HorizonWindow = std::array<MapData,StreamPolicy::horizonSpan*StreamPolicy::horizonSpan>;
+inline int horizonSlot(TileKey k) { return (k.y&7)*8+(k.x&7); }
 
 // Read only the OpenMapTiles layers used by the simulation. All views are
 // bounded by their enclosing protobuf message and expire on the worker.
@@ -357,7 +390,9 @@ inline MapTile::BuildingUse buildingUse(std::string_view value) {
 
 inline void building(MapTile& tile, const Path& path, float height,float bottom=0,
                      MapTile::BuildingUse use=MapTile::BuildingUse::unknown) {
-    if (path.size()<3 || tile.buildings.size()>=30000) return;
+    // The input byte and geometry budgets bound decoding. Never truncate a
+    // dense city tile by feature count: distance changes the mesh, not the population.
+    if (path.size()<3) return;
     float area=0, longest=0, angle=0;
     auto a=path.back();
     for (auto b:path) {
@@ -384,13 +419,14 @@ inline void building(MapTile& tile, const Path& path, float height,float bottom=
 struct Routes {
     static constexpr int bins=MapTile::bins;
     static constexpr int header=bins*bins+2;
-    static constexpr unsigned taxi=1024,runway=2048,soft=4096,lighted=8192;
+    static constexpr unsigned taxi=1024,runway=2048,soft=4096,lighted=8192,levelCrossing=16384;
     enum Area : unsigned char { apron=1,taxiSurface=2,runwaySurface=3 };
     std::vector<unsigned char> pavement,airfield;
     std::vector<std::pair<Point,Point>> mappedRunways;
     const aviation::Catalog* catalog;
     std::vector<std::vector<unsigned>> index=std::vector<std::vector<unsigned>>(bins*bins);
     std::vector<unsigned> segments;
+    std::unordered_map<unsigned,int> routeLayers; // sparse, worker only
     unsigned entries=0;
     float metersPerPixel;
 
@@ -459,7 +495,7 @@ struct Routes {
     }
 
     void add(MapTile& tile, const Path& path, int width, bool rail, bool bridge, int& budget,
-             unsigned air=0,aviation::Paint paint={}) {
+             unsigned air=0,aviation::Paint paint={},int layer=0) {
         float along=0;
         const float reach=(width*.5f+1.f)/metersPerPixel;
         const auto bin=[](float x){ return int(std::floor(x*bins/side)); };
@@ -479,6 +515,7 @@ struct Routes {
             constexpr int limit=MapTile::slotWords-MapTile::coverWords-side*side/16;
             const unsigned words=air ? 7 : 3;
             if (offset+words+entries>=limit) return;
+            if(layer) routeLayers.emplace(offset,layer);
             segments.insert(segments.end(),{pack(a),pack(b),unsigned(width)|(rail?256u:0u)|
                 (bridge?512u:0u)|air|(paint.unpaved ? soft : 0u)|(paint.lighted ? lighted : 0u)|
                 (unsigned(phase*256)<<16)});
@@ -567,6 +604,76 @@ struct Routes {
         });
     }
 
+    // Intersect finite way segments in their existing spatial bins on the
+    // tile worker. Only the half-open bin containing the hit owns it, even
+    // when both routes end at a shared node or the tile has a buffer.
+    void findLevelCrossings(MapTile& tile) const {
+        tile.levelCrossings.clear();
+        if(!tile.rails || !tile.roads) return;
+        auto& data=tile.transport;
+        const auto layer=[&](unsigned at) {
+            const auto it=routeLayers.find(at);
+            return it==routeLayers.end() ? 0 : it->second;
+        };
+        const auto sub=[](Point a,Point b){return Point{a.x-b.x,a.y-b.y};};
+        const auto cross=[](Point a,Point b){return a.x*b.y-a.y*b.x;};
+        constexpr unsigned classes=256|512|taxi|runway;
+        // Separate 10 m buckets keep shared-node and parallel-track
+        // merging local even on tiles with large railway yards.
+        std::unordered_multimap<unsigned,size_t> nearby;
+        const auto bucket=[](int x,int y){return (unsigned(y)<<16)|(unsigned(x)&65535u);};
+        auto& sites=tile.levelCrossings;
+        for(unsigned bin=0;bin<index.size();++bin) {
+            const auto& cell=index[bin];
+            if(cell.size()<2) continue;
+            for(unsigned rail:cell) {
+                if((data[rail+2]&classes)!=256) continue;
+                const auto a=unpack(data[rail]),r=sub(unpack(data[rail+1]),a);
+                for(unsigned road:cell) {
+                    if(data[road+2]&classes || layer(rail)!=layer(road)) continue;
+                    const auto b=unpack(data[road]),d=sub(unpack(data[road+1]),b);
+                    const float det=cross(r,d);
+                    if(det==0) continue;
+                    const float t=cross(sub(b,a),d)/det,u=cross(sub(b,a),r)/det;
+                    if(t<0 || t>1 || u<0 || u>1) continue;
+                    Point p{a.x+t*r.x,a.y+t*r.y};
+                    if(p.x<0 || p.y<0 || p.x>=side || p.y>=side ||
+                       unsigned(p.y/4)*bins+unsigned(p.x/4)!=bin) continue;
+                    const float len=std::hypot(d.x,d.y);
+                    const float sine=std::abs(det)/(len*std::hypot(r.x,r.y));
+                    if(sine<.15f || tile.wetness(p.x,p.y)>=.5f) continue;
+                    const Point axis{d.x/len,d.y/len};
+                    const float width=float(data[road+2]&255);
+                    const float reach=(3.5f+(.5f*width+.8f)*std::sqrt(std::max(0.f,1-sine*sine)))/sine;
+                    data[road+2]|=levelCrossing;
+                    data[rail+2]|=levelCrossing;
+                    const int x=int(p.x*metersPerPixel/10),y=int(p.y*metersPerPixel/10);
+                    size_t match=sites.size();
+                    float nearest=10.f;
+                    for(int i=x-1;i<=x+1;++i) for(int j=y-1;j<=y+1;++j) {
+                        auto [it,end]=nearby.equal_range(bucket(i,j));
+                        for(;it!=end;++it) {
+                            const auto& site=sites[it->second];
+                            const auto gap=sub(p,site.centre);
+                            if(std::abs(cross(axis,site.road))>=.32f ||
+                               std::abs(cross(axis,gap))*metersPerPixel>=1.6f) continue;
+                            const float distance=std::hypot(gap.x,gap.y)*metersPerPixel;
+                            if(distance<nearest) { match=it->second; nearest=distance; }
+                        }
+                    }
+                    if(match==sites.size()) {
+                        nearby.emplace(bucket(x,y),sites.size());
+                        sites.push_back({p,axis,width,reach});
+                    } else {
+                        auto& site=sites[match];
+                        site.approach=std::max(site.approach,reach+nearest);
+                        site.width=std::max(site.width,width);
+                    }
+                }
+            }
+        }
+    }
+
     void finish(MapTile& tile) const {
         // Avoid scattering trees on open infield grass, but retain mapped woodland.
         for(size_t i=0;i<airfield.size();++i)
@@ -577,6 +684,7 @@ struct Routes {
         data.resize(header);
         data[header-2]=std::bit_cast<unsigned>(metersPerPixel);
         data.insert(data.end(),segments.begin(),segments.end());
+        findLevelCrossings(tile);
         for (std::size_t i=0;i<index.size();++i) {
             const auto& cell=index[i];
             if (cell.empty()) continue;
@@ -620,7 +728,7 @@ inline std::vector<Path> readPaths(Reader geometry,int extent,int& budget) {
 struct Feature {
     std::string_view layer,kind,subclass,local,latin,english,ref,icao,iata,surface;
     Reader geometry{};
-    int type=0, extent=0, rank=0, admin=0, width=0;
+    int type=0, extent=0, rank=0, admin=0, width=0, routeLayer=0;
     bool bridge=false,tunnel=false,hidden=false;
     float height=0,renderHeight=0,levels=0,bottom=0;
     MapTile::BuildingUse use=MapTile::BuildingUse::unknown;
@@ -641,6 +749,7 @@ inline void visitLayer(Reader input,auto accept,auto visit) {
                 if (type==1) value.text=str;
                 else if (type==2) value.number=std::bit_cast<float>(std::uint32_t(num));
                 else if (type==3) value.number=std::bit_cast<double>(num);
+                    else if (type==4) value.number=double(std::bit_cast<std::int64_t>(num));
                 else if (type==6) value.number=(num & 1) ? -1.-double(num>>1) : double(num>>1);
                 else value.number=double(num);
             });
@@ -669,6 +778,10 @@ inline void visitLayer(Reader input,auto accept,auto visit) {
                         f.use=use;
                 }
                 else if (k=="surface") f.surface=v.text;
+                else if (k=="layer" && name=="transportation") {
+                    if(!v.text.empty()) std::from_chars(v.text.data(),v.text.data()+v.text.size(),f.routeLayer);
+                    else if(v.number>=-100 && v.number<=100) f.routeLayer=int(v.number);
+                }
                 else if (k=="brunnel") { f.bridge=v.text=="bridge"; f.tunnel=v.text=="tunnel"; }
                 else if (k=="hide_3d") f.hidden=v.number!=0;
                 else if (k=="width" && name=="aeroway") {
@@ -770,6 +883,29 @@ struct Ground {
     }
 };
 
+// Both map resolutions paint the same dry materials. Water has higher
+// scan-conversion priority; concrete is assigned only after finishWater.
+inline void paintLand(MapTile& tile,Ground& ground,const Feature& feature,int& budget) {
+    const auto name=feature.layer,kind=feature.kind,subclass=feature.subclass;
+    MapTile::Cover cover;
+    if(kind=="wood" || kind=="forest" || kind=="orchard" || kind=="scrub" ||
+       subclass=="orchard" || subclass=="mangrove") cover=MapTile::trees;
+    else if(kind=="grass" || kind=="park" || kind=="meadow" || kind=="garden" ||
+            kind=="grassland" || kind=="heath" || kind=="recreation_ground" ||
+            kind=="village_green" || subclass=="wet_meadow" || subclass=="reedbed")
+        cover=MapTile::grass;
+    else {
+        const bool urban=kind=="residential" || kind=="commercial" || kind=="industrial" ||
+            kind=="retail" || kind=="garages" || kind=="bus_station" || kind=="parking" ||
+            kind=="suburb" || kind=="quarter" || kind=="neighbourhood";
+        if(!urban && name!="landcover" && kind!="quarry" && kind!="farmland") return;
+        ground.paint(readPaths(feature.geometry,feature.extent,budget),
+                     urban ? Ground::developed : Ground::open,budget);
+        return;
+    }
+    fill(tile.cover,readPaths(feature.geometry,feature.extent,budget),cover,budget);
+}
+
 inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,Ground& ground,bool detailOnly,
                   bool footprintsOnly=false) {
     visitLayer(input,[&](auto name) {
@@ -815,7 +951,6 @@ inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,Groun
         if (skip || (type!=3 && !(type==2 && (name=="waterway" || transport)))) return;
         int width=0;
         bool rail=false;
-        MapTile::Cover cover=MapTile::land;
         if (transport) {
             if (type!=2) return;
             rail=kind=="rail" || kind=="minor_rail" || kind=="transit" || subclass=="rail"
@@ -827,38 +962,24 @@ inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,Groun
             else if (kind=="minor" || kind=="residential" || kind=="street") width=6;
             else if (kind=="service" || kind=="track") width=4;
             else return;
-        } else if (name=="water" || name=="waterway") cover=MapTile::water;
-        else if (name!="building") {
-            if(kind=="wood" || kind=="forest" || kind=="orchard" || kind=="scrub" ||
-               subclass=="orchard" || subclass=="mangrove") cover=MapTile::trees;
-            else if(kind=="grass" || kind=="park" || kind=="meadow" || kind=="garden" ||
-                    kind=="grassland" || kind=="heath" || kind=="recreation_ground" ||
-                    kind=="village_green" || subclass=="wet_meadow" || subclass=="reedbed")
-                cover=MapTile::grass;
-            else {
-                const bool urban=kind=="residential" || kind=="commercial" || kind=="industrial" ||
-                    kind=="retail" || kind=="garages" || kind=="bus_station" || kind=="parking" ||
-                    kind=="suburb" || kind=="quarter" || kind=="neighbourhood";
-                if(!urban && name!="landcover" && kind!="quarry" && kind!="farmland") return;
-                ground.paint(readPaths(feature.geometry,feature.extent,budget),
-                             urban ? Ground::developed : Ground::open,budget);
-                return;
-            }
+        } else if (name!="water" && name!="waterway" && name!="building") {
+            paintLand(tile,ground,feature,budget);
+            return;
         }
         const auto paths=readPaths(feature.geometry,feature.extent,budget);
         if (transport) {
             const auto s=feature.surface;
             const bool dirt=!rail && (s=="unpaved" || s=="gravel" || s=="dirt" || s=="ground" ||
                                       s=="grass" || s=="sand" || (s.empty() && kind=="track"));
-            for (const auto& path:paths) routes.add(tile,path,width,rail,bridge,budget,0,{.unpaved=dirt});
+            for (const auto& path:paths)
+                routes.add(tile,path,width,rail,bridge,budget,0,{.unpaved=dirt},feature.routeLayer);
         } else if (name=="building") {
             auto use=feature.use;
             if(use==MapTile::BuildingUse::unknown) use=buildingUse(subclass);
             if(use==MapTile::BuildingUse::unknown) use=buildingUse(kind);
             for (const auto& path:paths) building(tile,path,height,feature.bottom,use);
         } else if (type==3) {
-            fill(tile.cover,paths,cover==MapTile::water ? waterClass(feature) : cover,
-                 budget,cover==MapTile::water ? &tile : nullptr);
+            fill(tile.cover,paths,waterClass(feature),budget,&tile);
         }
         else for (const auto& path:paths) {
             for (std::size_t i=1; i<path.size(); ++i) {
@@ -879,32 +1000,42 @@ inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,Groun
 }
 } // namespace mvt
 
-// Only large water polygons matter at the horizon. Rasterize directly
-// into the single-channel GPU mask, without building any route indices.
+// One byte per distant pixel: water (255) or dry class (0..3).
+// No extra atlas or distant building and route indices are needed.
 inline MapData decodeHorizon(TileKey key,std::string_view bytes) {
     if(bytes.empty() || bytes.size()>2*1024*1024) return {};
     try {
         auto tile=std::make_shared<MapTile>();
         tile->key=key;
+        mvt::Ground ground;
         int budget=8'000'000;
         bool valid=false;
         mvt::Reader{bytes}.fields([&](int id,std::string_view data,std::uint64_t) {
             if(id!=3) return;
             valid=true;
-            mvt::visitLayer({data},[](auto name){ return name=="water"; },[&](const mvt::Feature& feature) {
+            mvt::visitLayer({data},[](auto name){
+                return name=="water" || name=="landcover" || name=="landuse" || name=="park";
+            },[&](const mvt::Feature& feature) {
                 if(feature.type!=3 || feature.hidden || feature.tunnel) return;
+                if(feature.layer!="water") {
+                    mvt::paintLand(*tile,ground,feature,budget);
+                    return;
+                }
                 mvt::fill(tile->cover,mvt::readPaths(feature.geometry,feature.extent,budget),
                           mvt::waterClass(feature),budget);
             });
         });
         tile->finishWater(true);
+        if(!ground.zones.empty()) for(int i=0;i<MapTile::side*MapTile::side;++i)
+            if(tile->cover[i]==MapTile::land && ground.paved(i)) tile->cover[i]=MapTile::concrete;
         return valid ? tile : MapData{};
     } catch (const std::exception&) { return {}; }
 }
 
+inline constexpr std::size_t maxVectorBytes=8*1024*1024;
 inline MapData decodeMap(TileKey key, std::string_view bytes,bool detailOnly=false,
                          const aviation::Catalog* catalog=nullptr,bool footprintsOnly=false) {
-    if (bytes.empty() || bytes.size()>2*1024*1024) return {};
+    if (bytes.empty() || bytes.size()>maxVectorBytes) return {};
     try {
         auto tile=std::make_shared<MapTile>();
         tile->key=key;

@@ -14,8 +14,9 @@ layout(location = 1) out vec3 worldNormal;
 layout(location = 2) out vec2 texcoord;
 
 void main() {
-    vec4 clip = material.viewProjection * vec4(position, 1.0);
-    gl_Position = vec4(clip.x, -clip.y, (clip.z + clip.w) * 0.5, clip.w);
+    vec3 local=material.eye.w<0. ? position-material.eye.xyz : position;
+    vec4 clip = material.viewProjection * vec4(local, 1.0);
+    gl_Position = vec4(clip.x, -clip.y, clip.z, clip.w);
     worldPosition = position;
     worldNormal = normal;
     texcoord = uv;

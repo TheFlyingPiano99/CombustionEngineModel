@@ -8,7 +8,7 @@ static_assert(sizeof(Texel)==4 && (1<<(Atlas::levels-1))==Atlas::side);
 
 struct PlantVertex {
     Vector3 position,normal;
-    float pigment,woodOrSeed,tint;
+    float pigment,woodOrSeed,tint,blue=0;
 };
 
 std::vector<PlantVertex> plantGeometry(const Mesh& mesh,int asset,float span) {
@@ -67,7 +67,7 @@ std::vector<PlantVertex> skylineGeometry(const Mesh& mesh,int form) {
 }
 
 void rasterPlant(std::span<const PlantVertex> mesh,Texel* dst,float angle,float radius,float halfHeight,
-                 bool grass,bool shadow,float pitch,int n) {
+                 bool grass,bool shadow,float pitch,int n,bool colour=false) {
     const float s=std::sin(angle),c=std::cos(angle);
     const float horizontal=std::sqrt(std::max(0.f,1-pitch*pitch));
     const auto project=[&](Vector3 p) {
@@ -105,7 +105,7 @@ void rasterPlant(std::span<const PlantVertex> mesh,Texel* dst,float angle,float 
                 const float pigment=(1-u-t)*v.pigment+u*w.pigment+t*q.pigment;
                 const auto normal=Vector3Normalize(Vector3Add(Vector3Scale(v.normal,1-u-t),
                     Vector3Add(Vector3Scale(w.normal,u),Vector3Scale(q.normal,t))));
-                p[0]={byte(pigment),byte(v.woodOrSeed),byte(depth),255};
+                p[0]={byte(pigment),byte(v.woodOrSeed),byte(colour ? v.blue : depth),255};
                 p[Atlas::side]={byte(.5f+.5f*normal.x),byte(.5f+.5f*normal.y),byte(.5f+.5f*normal.z),byte(v.tint)};
             }
     }
@@ -155,6 +155,21 @@ EngineScene::PlantAtlas EngineScene::foliageAtlas(const std::array<Mesh,lodCount
             // A camera elevation never needs its own light-space map.
             if(!packed) rasterPlant(mesh,p,angle,radius,halfHeight,grass,true,result.lightUp,Atlas::side);
         }
+    }
+    // Keep the pivoting arm out of the bake. Its ribbon follows the
+    // live gate angle without needing an atlas for each stage of travel.
+    std::vector<PlantVertex> post;
+    for(const auto& v:models[crossingGate]) if(v.material.w!=-17)
+        // Reuse the normal plane's tint channel for the lens mask. Never
+        // illuminate the red paint on the crossbuck or the brass bell.
+        post.push_back({Vector3Subtract(v.position,{0,0,1.92f}),v.normal,
+                        v.material.x,v.material.y,float(v.material.w==-18),v.material.z});
+    for(int view=0;view<Atlas::views;++view) {
+        const int frame=Atlas::crossingStart+view;
+        auto* p=result.pixels.data()+Atlas::layer(frame)*Atlas::layerPixels+Atlas::offset(frame);
+        const float angle=tau*(view%Atlas::bearings)/Atlas::bearings;
+        const float pitch=view<Atlas::bearings ? 0.f : view==Atlas::views-1 ? 1.f : .70710678f;
+        rasterPlant(post,p,angle,1.f,2.1f,false,false,pitch,Atlas::side/2,true);
     }
     for(int layer=0;layer<Atlas::layers;++layer)
         plantMips(result.pixels.data()+layer*Atlas::layerPixels,layer>=Atlas::fullLayers);
