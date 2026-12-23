@@ -344,10 +344,12 @@ void main() {
     bool terrain=surfaceColor.a < -7.5;
     float range=length(worldPosition.xy-camera.eye.xy);
     if (terrain ? range>=lighting.terrainRange.y : outsideWindow(worldPosition,camera.eye.xyz)) discard;
-    // Encode distance before depth quantization. The sign still identifies
-    // mapped water; the resolve blends both materials into the same sky.
+    // Preserve slant range before perspective depth loses precision at km
+    // distances. Magnitudes above one use the outer terrain window, below
+    // one the detail window. A negative sign still identifies mapped water.
+    float km=length(worldPosition-camera.eye.xyz)*.001/lighting.skyColor.w;
+    float tag=terrain ? 1.+km : 1./(1.+km);
     float detailFade=windowFade(worldPosition,camera.eye.xyz);
-    float tag=1.+(terrain ? smoothstep(lighting.terrainRange.x,lighting.terrainRange.y,range) : detailFade);
     vec3 n = normalize(worldNormal);
     vec4 paint = surfaceColor;
     if(surfaceColor.a < -5.5 && surfaceColor.a > -6.5) paint=facade(surfaceColor.xyz,surfaceColor.a < -6.125);

@@ -120,29 +120,43 @@ vec3 transmission(vec2 depth) {
     return exp(-molecules*depth.x-1.1*aerosol*depth.y);
 }
 
-vec3 scatteredLight(vec3 sun,float mu,float altitude,float vertical) {
-    // At astronomical night even the highest visible layers are in shadow.
-    if (sun.z<-.4) return vec3(0);
+float eyeAltitude() {
+    return clamp(.001*(blend.eyeZ+lighting.pole.w),0.,79.);
+}
+
+// Integrate only the air between the camera and the first visible surface.
+// Distances and density scale heights are in km. Sky rays continue to space.
+vec3 scatteredLight(vec3 sun,float mu,float altitude,float vertical,float end,
+                    bool sky,out vec3 trans) {
     float r=earth+altitude;
     float b=r*vertical;
-    float end=sqrt(b*b+(80.-altitude)*(earth+80.+r))-b;
+    if (sky) {
+        // Use the full slant column for stars and the lunar and solar discs.
+        trans=transmission(column(altitude,vertical,exp(-altitude/heights)));
+        if (sun.z<-.4) return vec3(0);
+        end=sqrt(b*b+(80.-altitude)*(earth+80.+r))-b;
+    }
     float rayleigh=3./(16.*pi)*(1.+mu*mu);
     const float g=.76;
     float mie=(1.-g*g)/(4.*pi*pow(1.+g*g-2.*g*mu,1.5));
     vec3 scatter=vec3(0);
     vec2 depth=vec2(0);
     float start=0.;
-    // Quadratic steps concentrate samples in the near, dense aerosol layer.
-    for (int i=1;i<=10;i++) {
-        float stop=end*float(i*i)*.01;
+    // Short landscape rays need only a few midpoints. Concentrate sky
+    // samples at the near end to resolve the dense aerosol layer.
+    int steps=sky ? 10 : 3;
+    for (int i=1;i<=steps;i++) {
+        float stop=sky ? end*float(i*i)*.01 : end*float(i)/float(steps);
         float t=.5*(start+stop);
         float h=max(0.,sqrt(r*r+t*(2.*b+t))-earth);
         vec2 density=exp(-h/heights);
         vec2 segment=density*(stop-start);
         float cosine=(r*sun.z+t*mu)/(earth+h);
         float lit=smoothstep(-.00465,.00465,cosine+sqrt(2.*h/(earth+h)));
-        vec2 optical=depth+.5*segment+column(h,cosine,density);
-        scatter+=lit*transmission(optical)*(molecules*segment.x*rayleigh+aerosol*segment.y*mie);
+        if (lit>0.) {
+            vec2 optical=depth+.5*segment+column(h,cosine,density);
+            scatter+=lit*transmission(optical)*(molecules*segment.x*rayleigh+aerosol*segment.y*mie);
+        }
         depth+=segment;
         start=stop;
     }
@@ -150,6 +164,11 @@ vec3 scatteredLight(vec3 sun,float mu,float altitude,float vertical) {
     float twilight=smoothstep(-.23,-.025,sun.z)*(1.-smoothstep(.0,.18,sun.z));
     vec3 indirect=vec3(.013,.032,.092)+vec3(.82,.19,.038)
         *exp(-7.*abs(vertical))*pow(max(mu,0.),4.);
+    if (!sky) {
+        trans=transmission(depth);
+        // Indirect sky light builds up with optical depth as well.
+        twilight*=1.-trans.g;
+    }
     return 24.*scatter+indirect*twilight;
 }
 
@@ -196,18 +215,27 @@ vec3 atmosphereSky(vec3 ray) {
     vec3 sun=normalize(lighting.skyDirection.xyz);
     float pixelAngle=2.*blend.tanHalfFov/float(textureSize(scene,0).y);
     if (lighting.skyDirection.w==0.) return 1.-exp(-celestialLight(ray,sun,pixelAngle,1.));
-    float altitude=clamp(.001*blend.eyeZ,0.,79.);
+    float altitude=eyeAltitude();
     float horizon=-sqrt(2.*altitude/(earth+altitude));
     float vertical=max(ray.z,horizon);
     float mu=clamp(dot(ray,sun),-1.,1.);
-    vec3 sky=scatteredLight(sun,mu,altitude,vertical);
+    vec3 trans;
+    vec3 sky=scatteredLight(sun,mu,altitude,vertical,0.,true,trans);
     if (ray.z>=horizon) {
         float luminance=dot(sky,vec3(.2126,.7152,.0722));
         float visibility=exp(-85.*luminance);
-        vec3 trans=transmission(column(altitude,vertical,exp(-altitude/heights)));
         sky+=trans*celestialLight(ray,sun,pixelAngle,visibility);
     }
     return 1.-exp(-sky-vec3(.001,.002,.006));
+}
+
+vec3 aerialPerspective(vec3 surface,vec3 ray,float km) {
+    vec3 sun=normalize(lighting.skyDirection.xyz);
+    vec3 trans;
+    vec3 air=scatteredLight(sun,clamp(dot(ray,sun),-1.,1.),eyeAltitude(),ray.z,km,false,trans);
+    // The painted surface is already display-referred. Apply extinction,
+    // then expose the added light using the same response as the sky.
+    return 1.-(1.-surface*trans)*exp(-air);
 }
 
 // Smoothly interpolate eight lattice samples rather than drawing voxel faces.
@@ -295,11 +323,23 @@ void main() {
             background+=.16*(truckLight(pWorld,n)+lanternLight(pWorld,n));
         }
     } else background=inkAndContact(p,surface.rgb);
-    if(depth<1. && abs(surface.a)>1.)
-        background=mix(background,atmosphereSky(ray),abs(surface.a)-1.);
+    float range=36000.;
+    if (depth<1. && lighting.skyDirection.w>0.) {
+        // Decode engine_scene.frag's distance tag. Character pixels have
+        // unit alpha and are confined to the immediate workshop.
+        float tag=abs(surface.a);
+        bool terrain=tag>1.;
+        float km=terrain ? tag-1. : 1./max(tag,.0001)-1.;
+        range=1000.*km;
+        // Leave the workshop untouched, including the moving layers below.
+        if (range>20.)
+            background=mix(background,aerialPerspective(background,ray,km),smoothstep(20.,80.,range));
+        vec2 window=terrain ? lighting.terrainRange.xy : vec2(lighting.fadeStart,lighting.skyDirection.w);
+        float horizontal=range*length(ray.xy)*lighting.skyColor.w;
+        if (horizontal>window.x)
+            background=mix(background,atmosphereSky(ray),smoothstep(window.x,window.y,horizontal));
+    }
     if (blend.lowCover+blend.midCover+blend.highCover>0.) {
-        float cosine=dot(ray,vec3(blend.forwardX,blend.forwardY,blend.forwardZ));
-        float range=depth>=1. ? 36000. : viewDepth(depth,blend.nearMeters)/cosine;
         // Composite back to front, including flights above or inside a layer.
         if (ray.z>=0.) {
             background=cloudLayer(background,ray,range,7200.,900.,blend.highCover,1.3,3800.);

@@ -97,7 +97,7 @@ namespace {
         float internalHalfWidth;
         uint32_t rotorInFront;
         // Camera basis used by motion_blur.frag to reconstruct the world ray
-        // for the procedural atmosphere wherever the scene depth is clear.
+        // for the sky and aerial perspective over visible surfaces.
         float forwardX, forwardY, forwardZ;
         float rightX, rightY, rightZ;
         float upX, upY, upZ;
@@ -1946,8 +1946,7 @@ struct VulkanEngineView::Impl {
 
     void createAtmosphereBlurLayout() {
         // The post-process pass already owns the scene textures at set 0. Put
-        // the live solar/atmosphere uniform at set 1 so the clear-depth pixels
-        // can render the same sky model as the workshop's shaded geometry.
+        // the solar and atmosphere data at set 1 for both sky and landscape.
         const vk::PushConstantRange push(vk::ShaderStageFlagBits::eFragment, 0, sizeof(BlurPush));
         const std::array layouts{*blurSetLayout, *lightingSetLayout};
         blurPipelineLayout = device->createPipelineLayoutUnique(
@@ -2142,6 +2141,7 @@ struct VulkanEngineView::Impl {
         u.equatorX=direction(sky.equatorX);
         u.equatorY=direction(sky.equatorY);
         u.pole=direction(sky.pole);
+        u.pole.w=scene.terrainDatum_m(); // Local z=0 in metres above sea level
         u.moon=direction(sky.moon);
         u.moon.w=float(sky.angularRadius);
         u.lunarNorth=direction(sky.lunarNorth);

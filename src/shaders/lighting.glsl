@@ -29,7 +29,7 @@ layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
     vec4 flamePosition[8];  // w: range
     vec4 flameColor[8];
     vec4 canalWaves[8];     // xy: wave vector, z: phase, w: amplitude in metres
-    vec4 equatorX, equatorY, pole;
+    vec4 equatorX, equatorY, pole; // pole.w: local elevation datum in metres
     vec4 moon;              // xyz: topocentric direction, w: angular radius
     vec4 lunarNorth;
     vec4 wakeBounds;        // moving solver patch, min.xy and max.xy in metres

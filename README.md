@@ -72,6 +72,8 @@ The workshop, boat and free cameras share two horizontal view ranges. Around Lak
 
 Map: [OpenFreeMap](https://openfreemap.org/) © [OpenMapTiles](https://openmaptiles.org/), data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright). Heights: [Terrarium elevation tiles](https://registry.opendata.aws/terrain-tiles/). Weather: [Open-Meteo](https://open-meteo.com/). Cloud density is synthesized from layer coverage, dew point and wind, not satellite imagery. Run the executable with `--check-world-data` to test the live feeds without starting the renderer.
 
+Distant ridges, trees, buildings and water lose contrast as light travels through the air. Rayleigh scattering gives distant slopes a blue cast in daylight. Mie scattering adds a pale glow toward the Sun. Both use the sky's density profiles and solar lighting along the path from the camera to each surface. The haze thins at altitude and warms near sunset. The final fade at the edge of the streamed map is separate.
+
 High mountains fade from rock into snow according to elevation above sea level. The estimated snowline drops from 4,800 m in the tropics to 800 m at polar latitudes. Steep slopes retain patches of exposed rock. This is a terrain effect, not live snow-cover data.
 
 ### Airports and residential lights
