@@ -122,6 +122,27 @@ void growTree(TreeAsset& tree,int asset) {
     // Each shoot carries separate blades, not an alpha card of a whole
     // branch. Keep the transforms immutable and in physical aspect ratio.
     unsigned sequence=0;
+    const auto blade=[&](Vector3 stem,Vector3 heading,Vector3 across,float tint,unsigned key) {
+        const auto size=leafRanges[species].metres(noise(key+5),noise(key+7));
+        const auto axis=Vector3Scale(Vector3Normalize(heading),size.x/inkLength);
+        const auto wide=Vector3Scale(Vector3Normalize(Vector3CrossProduct(axis,Vector3CrossProduct(across,axis))),
+                                     .5f*size.y/inkWidth);
+        EngineScene::Leaf leaf{stem,axis,{wide.x,wide.y,wide.z,tint*(.85f+.30f*noise(key+6))}};
+        const auto fits=[&] {
+            for(float x:{-1.f,1.f}) for(float y:{0.f,1.f}) {
+                const auto p=leaf.corner(x,y,captureHeight_m(species));
+                if(p.z<-.25f || p.z>1.05f || std::hypot(p.x,p.y)>1.1f*aspect) return false;
+            }
+            return true;
+        };
+        // At the outermost twig, turn an overhanging blade back into
+        // the crown instead of shrinking or clipping its physical size.
+        if(!fits()) {
+            leaf.axis=Vector3Negate(axis);
+            if(!fits()) return;
+        }
+        tree.leaves.push_back(leaf);
+    };
     const auto shoot=[&](Vector3 start,Vector3 end,float width,float twist,float tint,int row,bool hasStem=false) {
         const float clampRadius=1.04f/std::max(1.04f,std::hypot(end.x,end.y));
         end={end.x*clampRadius,end.y*clampRadius,std::clamp(end.z,.02f,1.02f)};
@@ -133,7 +154,7 @@ void growTree(TreeAsset& tree,int asset) {
         const auto across=Vector3Normalize(Vector3CrossProduct(forward,std::abs(forward.z)>.999f ? Vector3{1,0,0} : Vector3{0,0,1}));
         const auto up=Vector3CrossProduct(across,forward);
         const bool fine=needles(species),slim=species==willow || species==olive || species==eucalyptus || species==maquis;
-        const int blades=species==banana ? 3 : palmTree ? 12 : fine ? 26 : slim ? 22 : row==1 ? 16 : 18;
+        const int blades=palmTree || fine ? 26 : slim ? 22 : row==1 ? 16 : 18;
         // An actual woody midrib supports the individual attachment sites.
         if(!hasStem) limb(start,end,.0029f,0,3);
         const float reach=aspect*width;
@@ -154,20 +175,8 @@ void growTree(TreeAsset& tree,int asset) {
             const auto binormal=Vector3Normalize(Vector3CrossProduct(forward,radial));
             const auto side=Vector3CrossProduct(binormal,direction);
             const float roll=1.96f*(noise(key+4)-.5f);
-            const float ratio=fine ? .145f : palmTree && species!=banana ? .18f :
-                slim ? .235f : species==acacia || species==thorn ? .28f : .43f;
-            auto wide=Vector3Scale(Vector3Add(Vector3Scale(side,std::cos(roll)),Vector3Scale(binormal,std::sin(roll))),
-                                   ratio*Vector3Length(along)*(.82f+.36f*noise(key+5)));
-            // Fit the entire blade, not four independently clamped corners.
-            // Scaling around its stem also preserves the live/baked normals.
-            const float space=std::min(1.09f*aspect-std::hypot(stem.x,stem.y),std::min(1.045f-stem.z,stem.z+.23f));
-            const float fit=std::min(1.f,space/(Vector3Length(along)+Vector3Length(wide)));
-            if(fit<.08f) continue;
-            // Halve both dimensions about the stem. The 3D instances
-            // and all billboard captures share these exact vectors.
-            along=Vector3Scale(along,.5f*fit);
-            wide=Vector3Scale(wide,.5f*fit);
-            tree.leaves.push_back({stem,along,{wide.x,wide.y,wide.z,tint*(.85f+.30f*noise(key+6))}});
+            const auto acrossBlade=Vector3Add(Vector3Scale(side,std::cos(roll)),Vector3Scale(binormal,std::sin(roll)));
+            blade(stem,direction,acrossBlade,tint,key);
         }
     };
     const float radius=thick?.215f:bush?.048f:redwood?.102f:white?.049f:palmTree?.062f:.074f;
@@ -203,21 +212,25 @@ void growTree(TreeAsset& tree,int asset) {
         rootedTrunk({toe,flare,collar,{bend,.052f},{top,.037f}});
         const int leaves=alternate?18:15;
         for(int i=0;i<leaves;++i) {
-            const float angle=i*2.399963f+.25f*noise(i),r=.89f-.46f*i/leaves;
+            const float angle=i*2.399963f+.25f*noise(i);
+            if(broad) {
+                // A banana has a single continuous blade, not hundreds of
+                // palm-sized pinnae attached to the two sides of a frond.
+                const float pitch=-.24f+.98f*i/leaves;
+                blade({top.x*aspect,0,top.z},sprig(angle,std::cos(pitch),std::sin(pitch)),
+                      sprig(angle+.25f*tau,1,0),.82f+.016f*i,20000+i*8);
+                continue;
+            }
+            const float r=.83f-.40f*i/leaves;
             const auto path=[&](float t) {
-                return Vector3Add(top,sprig(angle,r*t,((broad?.68f:.34f)+.41f*i/leaves)*t-(broad?.73f:.47f)*t*t));
+                return Vector3Add(top,sprig(angle,r*t,(.34f+.41f*i/leaves)*t-.47f*t*t));
             };
             Frame frond;
             for(int j=0;j<7;++j) {
                 const float t=j/7.f;
                 const auto a=path(t),b=path(t+1/7.f);
                 frond=limb(a,b,.013f-.01f*t,.012f-.01f*t,3,frond);
-                const float width=(broad?.24f:.19f)*std::sin((t+.071f)*tau*.5f);
-                for(float sign:{-1.f,1.f}) {
-                    const float heading=angle+sign*(broad?1.46f:1.04f);
-                    const auto edge=sprig(heading,width,-.035f-.04f*noise(i*10+j));
-                    shoot(a,Vector3Add(b,edge), .11f,.35f*sign,.74f+.017f*i+.05f*sign,broad?0:1);
-                }
+                shoot(a,b,.19f,0,.74f+.017f*i,1,true);
             }
         }
         return;
@@ -316,7 +329,7 @@ const TreeAsset& treeAsset(int id) {
                 std::swap(tree.leaves[n-1],tree.leaves[world::mixBits(unsigned(n)+271u*i)%n]);
             // Trim only after shuffling so every branch has the same
             // chance of keeping its leaves. Seasonal thinning follows.
-            tree.leaves.resize(tree.leaves.size()*3/4);
+            if(foliage::speciesOf(i)!=foliage::banana) tree.leaves.resize(tree.leaves.size()*3/4);
             tree.leaves.shrink_to_fit();
         }
         return result;

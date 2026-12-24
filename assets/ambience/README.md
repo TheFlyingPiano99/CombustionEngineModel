@@ -14,3 +14,7 @@ The mixer converts each recording to mono before positioning it in the scene. Th
 The [tire effects](tires/) are separate from the field recordings above. They were generated with OpenAI Sound, edited into loops with 200 ms crossfades, and level-matched at 24 kHz, mono, 16-bit PCM. The audio worker shares the decoded loops across the four wheels. Each wheel has independent playback positions, playback rates, material gains and spatial filtering.
 
 The rolling layers are asphalt, concrete, grass, dirt, gravel and rails. Wet pavement, mud, hard-surface skids, loose-surface slides and water spray blend with those layers as contact conditions change.
+
+## Truck recovery
+
+The [winch motor](winch-motor.wav) and [wire rope snap](winch-snap.wav) are separate effects generated with OpenAI Sound. The audio worker crossfades a loop from the steady part of the motor recording and changes playback speed and gain with drum speed and motor current. A break triggers the snap once, independently of the radio.

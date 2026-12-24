@@ -9,6 +9,8 @@ struct Tire {
     static constexpr float staticCompression_m=.026f, maxCompression_m=.135f;
     static constexpr float loadedRadius_m=outerRadius_m-staticCompression_m;
     static constexpr float mass_kg=34, pressure_kPa=275, treadDepth_m=.022f;
+    static constexpr float stiffness=pressure_kPa*1000*outerWidth_m*4.25f;
+    static constexpr float ratedLoad=stiffness*staticCompression_m;
     static constexpr float polar=.5f*mass_kg*(innerRadius_m*innerRadius_m+outerRadius_m*outerRadius_m);
     static constexpr float transverse=.5f*polar+mass_kg*outerWidth_m*outerWidth_m/12;
     linearalgebra::Mat3 inertiaTensor{{transverse,0,0,0,polar,0,0,0,transverse}};
@@ -19,13 +21,15 @@ struct Tire {
     }
     float support(float gap,float verticalSpeed) {
         compression=std::clamp(outerRadius_m-gap,0.f,maxCompression_m);
-        const float k=pressure_kPa*1000*outerWidth_m*4.25f;
         // Beyond normal running deflection, dissipate energy progressively.
         // Limit rebound damping so deeper crush always gives more support,
         // even while the wheel is travelling uphill.
-        const float casing=950000.f*std::max(0.f,compression-.085f);
+        // A severely buckled sidewall loses most of the extra crush
+        // energy on unloading. No effect during ordinary cornering.
+        const float rebound=std::clamp(verticalSpeed*2,0.f,1.f);
+        const float casing=950000.f*std::max(0.f,compression-.085f)*(1-.85f*rebound);
         const float damping=1500*verticalSpeed+240000*std::max(0.f,compression-.04f)*std::min(1.f,verticalSpeed);
-        normal=compression>0 ? std::clamp(k*compression+casing-damping,0.f,65000.f) : 0;
+        normal=compression>0 ? std::clamp(stiffness*compression+casing-damping,0.f,65000.f) : 0;
         return normal;
     }
     float area() const {
@@ -52,7 +56,11 @@ struct Tire {
         const float pickup=earth*wet*(.25f+std::min(1.f,slip))*(treadDepth_m-mudDepth_m);
         mudDepth_m=std::clamp(mudDepth_m+dt*(pickup-mudDepth_m*((g.paved?.45f:.035f)*speed+
                        .002f*omega*omega)),0.f,treadDepth_m);
-        float grip=g.paved ? (.88f-.32f*wet)*normal :
+        // Load transfer does not buy proportionally more cornering or
+        // braking force. Keep nominal grip; estimate ~6% less friction
+        // coefficient at twice the design load, on the same slip circle.
+        const float overload=std::max(0.f,normal/ratedLoad-1);
+        float grip=g.paved ? (.88f-.32f*wet)*normal/(1+.065f*overload) :
             std::min(.75f*normal,(Mud::cohesion_Pa*patch+normal*std::tan(Mud::internalFrictionAngle_rad))
                                 *(1.28f-.98f*wet));
         grip=std::lerp(grip,(.65f-.16f*wet)*normal,gravel);

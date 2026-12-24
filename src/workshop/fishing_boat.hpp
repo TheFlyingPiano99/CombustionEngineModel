@@ -37,6 +37,8 @@ struct FishingBoat {
     float x = dockX, y = 0, heading = 1.5707963f, speed = 0, yaw = 0;
     float tilt = .14f, steer = 0, throttle = 0, rpm = 0, spin = 0, pull = 0, time = 0;
     bool aboard = false, ignition = false;
+    struct Tow { Vector3 eye,worldForce; };
+    std::optional<Tow> tow;
     Load load{};
     CanalWater water;
     float inletSpeed = 0;
@@ -65,6 +67,7 @@ struct FishingBoat {
 private:
     Vector2 travelRemainder{};
     Matrix swivel() const;
+    void weigh();
     void stepHull(float dt, float paddle);
     struct Reaction { Vector2 position, impulse; float volume=0; };
     std::vector<Reaction> reactions;

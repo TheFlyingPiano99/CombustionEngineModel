@@ -221,14 +221,15 @@ public:
     void toggleNearestCrossing();
     struct Instance { Vector4 positionAngle, sizeTint; };
     // Per-form Vulkan instance stream, also used by the CPU card baker.
-    // Coordinates use tree height as the unit in all three dimensions.
+    // Only the attachment point scales with tree height. Blade vectors
+    // are in metres, including the transparent margin of the cutout.
     struct Leaf {
         Vector3 stem,axis;
         Vector4 acrossTint; // half-width vector and pigment multiplier
-        Vector3 corner(float side,float tip) const {
-            return {stem.x+tip*axis.x+side*acrossTint.x,
-                    stem.y+tip*axis.y+side*acrossTint.y,
-                    stem.z+tip*axis.z+side*acrossTint.z};
+        Vector3 corner(float side,float tip,float treeHeight_m) const {
+            return {stem.x+(tip*axis.x+side*acrossTint.x)/treeHeight_m,
+                    stem.y+(tip*axis.y+side*acrossTint.y)/treeHeight_m,
+                    stem.z+(tip*axis.z+side*acrossTint.z)/treeHeight_m};
         }
     };
     static std::span<const Leaf> leafLayout(int asset);
@@ -306,13 +307,30 @@ public:
     Vector3 truckPosition() const;
     Car::Ground truckSurface(float x,float y) const;
     void advanceTruck(float seconds,Car::Controls keys);
+    struct WinchTarget { Winch::Anchor anchor; Vector3 position; }; // scene units
+    std::vector<WinchTarget> winchTargets() const;
+    bool connectWinch(Winch::Anchor anchor);
+    void disconnectWinch();
+    Vector3 winchEnd() const;
+    unsigned lineBreaks=0;
     std::optional<float> pickTruck(Vector3 eye,Vector3 direction) const;
     // Distance in scene units to a visible launch triangle in the last frame.
     std::optional<float> pickBoat(Vector3 eye, Vector3 direction) const;
     enum class FlightTarget { hangar, truck, boat };
-    struct FlightHit { FlightTarget target; float distance; };
+    struct FlightHit { FlightTarget target; float distance; size_t truckId=0; };
+    std::optional<FlightHit> pickTruckTarget(Vector3 eye,Vector3 direction) const;
     std::optional<FlightHit> pickFlightTarget(Vector3 eye,Vector3 direction) const;
-    void takeControl(FlightTarget target);
+    void takeControl(FlightTarget target,size_t truckId=0);
+    bool canSpawnTruck(Vector3 eye,float heading);
+    bool spawnTruck(Vector3 eye,float heading,const std::filesystem::path& engineFile);
+    bool truckInFrame() const;
+    bool activeTruckVisible() const { return detailedTruck; }
+    bool hasExtraTrucks() const { return fleet.size()>1; }
+    bool isActiveTruck(size_t id) const { return activeTruck==id; }
+    bool atTruckBay() const { return !remoteFlight() && !sailingFrame && truck.nearBay(); }
+    void recoverTruck();
+    void parkTruck();
+    void returnFromFlight();
     // Loads the engineer's VRM avatar - the given file, or the bundled one when empty; without an avatar a
     // procedural engineer stands on the test stand. The avatar's own clothes are blown by the wind; the extra
     // simulated cloth skirt is only sewn to her hips when clothSkirt asks for it.
@@ -521,7 +539,17 @@ private:
     void resetHangar(const EngineSceneState<float>& state, float propellerDiameter_m);
     void advanceHangar(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow);
     void buildFishingBoat(std::vector<EngineSceneVertex>& mesh);
-    void buildTruck(std::vector<EngineSceneVertex>& mesh);
+    void buildTruck(std::vector<EngineSceneVertex>& mesh,const Car& t,std::vector<EngineSceneVertex>& panes);
+    void buildTrucks(std::vector<EngineSceneVertex>& mesh);
+    bool selectTruckCards(Vector3 eye,float reach);
+    void rememberTruckSite();
+    void switchTruck(size_t id);
+    std::optional<float> spawnFloor(Vector3 eye,float heading);
+    std::optional<Vector2> truckLocal(size_t id) const;
+    void truckBarriers(Vector2 center);
+    void leaveTruck();
+    Winch::End winchEndpoint(Winch::Anchor anchor) const;
+    void buildCable(std::vector<EngineSceneVertex>& mesh) const;
     void advanceTruckExhaust(float dt);
     std::optional<float> pickMesh(Vector3 eye,Vector3 direction,size_t first,size_t end) const;
     void buildWake(std::vector<EngineSceneVertex>& mesh,const workshop::CanalWater& patch,float datumX);
@@ -598,12 +626,28 @@ private:
     std::vector<MovingPart> movingParts;
     std::vector<Matrix> partTransforms;
     std::size_t boatStart = 0, boatEnd = 0;
-    std::size_t truckStart = 0, truckEnd = 0;
+    std::size_t truckEnd = 0;
     std::size_t hangarStart = 0;
-    std::vector<EngineSceneVertex> parkedTruck;
+    // Slot zero follows the current berth. The selected slot's car lives
+    // in 'truck'; inactive slots own their actual engines and running gear.
+    struct TruckSlot {
+        std::unique_ptr<Car> parked;
+        world::Geodetic site{},spawn{};
+        float spawnHeading=0;
+        std::vector<EngineSceneVertex> mesh,panes;
+    };
+    std::vector<TruckSlot> fleet=std::vector<TruckSlot>(1);
+    size_t activeTruck=0;
+    std::optional<world::Geodetic> truckFlightOrigin;
+    float truckDatum_m=0;
+    struct TruckDraw {
+        size_t id,first,end,glassFirst,glassEnd;
+        Vector3 position;
+        float heading;
+        std::optional<Vector3> cardCentre;
+    };
+    std::vector<TruckDraw> truckDraws;
     std::vector<EngineSceneVertex> truckGlass;
-    std::size_t truckGlassStart=0,truckGlassEnd=0;
-    float parkedHeight = 0;
     std::size_t hubVertexCount = 0, propellerVertexStart = 0, meshVertexCount = 0, dustVertexStart = 0;
     std::vector<Dust> dust;
     float dustSpawnClock = 0;
@@ -731,7 +775,8 @@ private:
     static constexpr int leafLimit=640;
     std::array<Vector4,4> impulses{};
     std::array<float,4> ages{};
-    std::vector<Instance> litter;
+    struct FallingLeaf : Instance { Vector2 drift; };
+    std::vector<FallingLeaf> litter;
     unsigned leafSeed=95731;
     float leafSampleTime=0;
     float leafRandom() {
@@ -780,6 +825,7 @@ private:
     view_settings::Scenery lastRanges{};
     std::uint64_t instanceGeneration = 0, selectedTerrain = ~std::uint64_t{};
     Vector3 observer{};
+    bool flightObserver=false;
     float localRadius = float(world::StreamPolicy{}.localRadius_m)*world::StreamPolicy::fadeScale*test_stand::unitsPerMeter;
     bool renderWorkshop = true;
     bool waitingForMap = false;

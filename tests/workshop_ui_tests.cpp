@@ -84,13 +84,13 @@ namespace {
             return change;
         };
         gui.toggleWorkshopMenu(GUI::WorkshopMenu::world);
-        require(click(870,302).showWorkshops,"World menu opens named workshop list");
+        require(click(870,218).showWorkshops,"World menu opens named workshop list");
         gui.drawWorkshopMenus(data);
         require(click(801,190+28*5).workshopLocationChange==3,"Travel directly to a named hangar");
         gui.toggleWorkshopMenu(GUI::WorkshopMenu::world);
-        require(click(965,190+28*16).workshopLocationChange==-1,"Previous works on its right half too");
+        require(click(965,190+28*13).workshopLocationChange==-1,"Previous works on its right half too");
         gui.toggleWorkshopMenu(GUI::WorkshopMenu::world);
-        require(click(820,190+28*17).workshopLocationChange==1,"Next works on its left half too");
+        require(click(820,190+28*14).workshopLocationChange==1,"Next works on its left half too");
     }
 
     void worldTimeControls() {
@@ -115,7 +115,7 @@ namespace {
             gui.drawWorkshopMenus(data);
             return change;
         };
-        click(8);
+        click(5);
         require(!click(2,833).localTime && !click(4,822).localTime && !click(5,940).localTime,
                 "Dragging date and time sliders must not trigger intermediate lighting jumps");
         const auto leap=click(6).localTime;
@@ -124,22 +124,22 @@ namespace {
         data.world.freeCamera=true;
         data.world.clock={{2025y/January/31,15*60+27},3600,true,false};
         gui.update(data,0);
-        click(6);
+        click(3);
         click(2,940);
         click(3,822);
         const auto back=click(8);
         require(!back.useRealTime && !back.localTime,"Back cancels the draft without resetting the clock");
-        click(6);
+        click(3);
         click(2,833);
         const auto feb=click(6).localTime;
         require(feb && feb->date==2025y/February/28 && feb->minuteOfDay==15*60+27,
                 "A date-only edit preserves the time and respects a non-leap February");
-        click(6);
+        click(3);
         click(2,940);
         click(3,822);
         const auto dec=click(6).localTime;
         require(dec && dec->date==2025y/December/1,"Month and day sliders reach December and the first day");
-        click(6);
+        click(3);
         const auto live=click(7);
         require(live.useRealTime && !live.localTime,"Return to real date and time in free flight");
     }
@@ -166,7 +166,7 @@ namespace {
             input={};
             return change;
         };
-        input.mouse={881,274};
+        input.mouse={881,190};
         input.clicked[0]=input.buttons[0]=true;
         require(step().openPlaceSearch && gui.placeSearch.active,"World menu opens the search field");
         input.characters={'B','u','d','a','p','s','e','t',' ','&',' ',0xe9};
@@ -442,14 +442,15 @@ namespace {
                 "High FPS can exceed nominal ranges within the preloaded envelope");
         view_settings::Scenery ranges;
         ranges.quality=.2f;
-        require(ranges.buildingTransition()==250 && ranges.treeTransition()==50 &&
+        require(ranges.buildingTransition()==250 && ranges.treeTransition()==250 &&
                 ranges.grassTransition()==250 && ranges.buildingReach()==5760,"Adaptive floors and independent reach");
         ranges.quality=1;
         require(ranges.treeTransition()==300,"Normal tree mesh distance stays unchanged");
+        ranges.minimumMesh_m=0;
         ranges.treeMesh_m=50;
-        require(ranges.treeTransition()==50,"3D trees can switch at 50 m even with a higher general floor");
-        ranges.treeMesh_m=0;
-        require(ranges.treeTransition()==0,"Keep billboard-only mode");
+        require(ranges.treeTransition()==250,"Tree billboards cannot start below 250 m");
+        ranges.trees_m=0;
+        require(ranges.treeReach()==0,"Disabled vegetation stays off");
         require(!monitor.presented(start) && !monitor.presented(start), "First presentation only sets the baseline");
         for (int i = 1; i <= 20; ++i)
             require(!monitor.presented(start + i*20ms), "Do not poll memory or update the display every frame");
@@ -971,29 +972,24 @@ namespace {
                 "Live radio must expose both receiver coordinates");
         gui.drawWorkshopMenus(data);
         gui.toggleWorkshopMenu(GUI::WorkshopMenu::world);
-        for (int row:{0,1,2,18,19}) {
-            pointer.mouse={881.f,190.f+28*row};
-            pointer.buttons[MOUSE_BUTTON_LEFT]=pointer.clicked[MOUSE_BUTTON_LEFT]=true;
-            EngineControlInput change;
-            require(gui.readWorkshopMenus(change) && change.viewSettings,"World slider must update view settings");
-            const auto& ranges=change.viewSettings->scenery;
-            if(row==18) require(std::abs(ranges.minimumFps-37)<2,"World FPS floor slider");
-            else if(row==19) require(std::abs(ranges.minimumMesh_m-500)<25,"World 3D floor slider");
-            else require(std::abs(ranges.trees_m-7000)<100 && (row<1 || std::abs(ranges.treeMesh_m-500)<25) &&
-                (row<2 || std::abs(ranges.buildings_m-28000)<200),"Independent scenery distance sliders");
-            pointer.buttons[MOUSE_BUTTON_LEFT]=pointer.clicked[MOUSE_BUTTON_LEFT]=false;
-            EngineControlInput release;
-            gui.readWorkshopMenus(release);
-        }
+        pointer.mouse={881,190+28*15};
+        pointer.buttons[MOUSE_BUTTON_LEFT]=pointer.clicked[MOUSE_BUTTON_LEFT]=true;
+        EngineControlInput fps,release;
+        require(gui.readWorkshopMenus(fps) && fps.viewSettings &&
+                std::abs(fps.viewSettings->scenery.minimumFps-37)<2,
+                "World keeps only the FPS slider after the workshop controls");
+        pointer.buttons[MOUSE_BUTTON_LEFT]=pointer.clicked[MOUSE_BUTTON_LEFT]=false;
+        gui.readWorkshopMenus(release);
         data.world.freeCamera=true;
         gui.update(data,0);
-        for (int row : {4,16,17,3}) {
+        for (int row : {1,13,14,0}) {
             pointer.mouse={881.f,190.f+28*row};
             pointer.buttons[MOUSE_BUTTON_LEFT]=pointer.clicked[MOUSE_BUTTON_LEFT]=true;
             EngineControlInput action;
             gui.readWorkshopMenus(action);
             require(!action.showWorkshops && !action.workshopLocationChange && !action.planetViewToggle &&
-                    action.openPlaceSearch==(row==3),
+                    (!action.viewSettings || action.viewSettings->scenery==data.viewSettings->scenery) &&
+                    action.openPlaceSearch==(row==0),
                     "Free flight keeps place search but hides workshop destinations and their hit targets");
             pointer.buttons[MOUSE_BUTTON_LEFT]=pointer.clicked[MOUSE_BUTTON_LEFT]=false;
             EngineControlInput release;

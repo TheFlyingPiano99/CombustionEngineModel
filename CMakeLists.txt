@@ -190,6 +190,8 @@ if(ENGINE_VULKAN_VIEW)
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "${CMAKE_CURRENT_SOURCE_DIR}/assets/ambience/harbor.mp3"
             "${CMAKE_CURRENT_SOURCE_DIR}/assets/ambience/metalshop.mp3"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/ambience/winch-motor.wav"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/ambience/winch-snap.wav"
             "$<TARGET_FILE_DIR:CombustionEngineModel>/ambience"
         COMMAND "${CMAKE_COMMAND}" -E copy_directory
             "${CMAKE_CURRENT_SOURCE_DIR}/assets/ambience/tires"

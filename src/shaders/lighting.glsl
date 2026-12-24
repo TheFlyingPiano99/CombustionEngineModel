@@ -58,7 +58,8 @@ layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
     vec4 lod;               // FPS scale, cloud reach (m), local weather, synoptic drift
     uvec4 tileMask;         // resident z11 and z13 slots
     CloudField globalClouds,regionalClouds;
-    vec4 wetness;           // x: water film on paving, y: retained soil moisture
+    vec2 wetness;           // x: water film on paving, y: retained soil moisture
+    vec2 pixelSize;         // inverse colour viewport extent
 } lighting;
 
 vec4 vegetation(int species,float z) {

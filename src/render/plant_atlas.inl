@@ -21,6 +21,7 @@ std::vector<PlantVertex> plantGeometry(const Mesh& mesh,int asset,float span) {
     if(asset<foliage::assets) {
         const float radius=foliage::forms[foliage::speciesOf(asset)].width;
         const auto blades=EngineScene::leafLayout(asset);
+        const float height=foliage::captureHeight_m(foliage::speciesOf(asset));
         out.reserve(mesh.size()+3*blades.size());
         for(const auto& v:mesh) {
             const auto p=v.position,n=v.normal;
@@ -35,7 +36,7 @@ std::vector<PlantVertex> plantGeometry(const Mesh& mesh,int asset,float span) {
             const auto w=leaf.acrossTint;
             const auto n=Vector3Normalize(Vector3CrossProduct({w.x,w.y,w.z},leaf.axis));
             const auto corner=[&](float x,float y) {
-                auto p=leaf.corner(2*x-1,y);
+                auto p=leaf.corner(2*x-1,y,height);
                 p.z-=.40f;
                 const auto key=static_cast<unsigned char>(255-(j*255)/blades.size());
                 return PlantVertex{p,n,w.w/1.5f,0,1,0,int(j%3),key};
@@ -108,10 +109,20 @@ void rasterPlant(std::span<const PlantVertex> mesh,Texel* dst,float angle,float 
         const auto& v=mesh[i];
         const auto& w=mesh[i+1];
         const auto& q=mesh[i+2];
-        const auto a=project(v.position),b=project(w.position),d=project(q.position);
+        auto a=project(v.position),b=project(w.position),d=project(q.position);
+        const bool blade=v.sheet>=0;
+        // A needle and its entire blade can fall between texel centres.
+        // Deposit one sample at its midpoint before the 2x2 box filter.
+        // Never change a resolved blade, its physical size or its depth.
+        if(blade && std::abs(b.x-a.x)+std::abs(d.x-a.x)<1.f &&
+                    std::abs(b.y-a.y)+std::abs(d.y-a.y)<1.f) {
+            const auto center=Vector3Lerp(b,d,.5f);
+            a={std::floor(center.x),std::floor(center.y),center.z};
+            b={a.x+1,a.y,a.z};
+            d={a.x,a.y+1,a.z};
+        }
         const auto ab=Vector3Subtract(b,a),ad=Vector3Subtract(d,a);
         const float det=ab.x*ad.y-ab.y*ad.x;
-        const bool blade=v.sheet>=0;
         if(std::abs(det)<1.e-6f || (!shadow && !grass && det>0 && !blade)) continue;
         const float inv=1.f/det;
         const auto fourth=blade ? Vector3Add(b,ad) : a;

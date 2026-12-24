@@ -53,10 +53,10 @@ void sheet(Texel* dst,Species species,int mode) {
     const bool feather=needles(species) || species==palm || species==datePalm;
     const float warmth=.27f+.22f*mode;
     for(int y=0;y<side;++y) for(int x=0;x<side;++x) {
-        const float t=((y+.5f)/side-.065f)/.93f;
+        const float t=((y+.5f)/side-.065f)/inkLength;
         const float lateral=(2.f*(x+.5f)/side-1.f);
         const float curve=(species==eucalyptus?.17f:.048f*(mode-1))*std::sin(t*tau);
-        const float signedWidth=(lateral-curve)*radius/.94f;
+        const float signedWidth=(lateral-curve)*radius/inkWidth;
         const float w=std::abs(signedWidth);
         const bool stem=t<0;
         if(stem ? std::abs(lateral)>.055f : t>1 ||

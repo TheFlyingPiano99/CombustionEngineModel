@@ -4,6 +4,7 @@
 #include "car/manual_gear.hpp"
 #include "mechanics/planar_contact.hpp"
 #include "suspension/drive_connection.hpp"
+#include "suspension/road_contact.hpp"
 #include "engine/combustion_engine.hpp"
 #include "workshop/canal_water.hpp"
 #include <filesystem>
@@ -29,19 +30,31 @@ public:
         int shift=0;
         bool start=false, stop=false, clutch=false, range=false, lamp=false, park=false, refuel=false;
         bool toggleAssist=false;
+        int winch=0; // +1 haul, -1 pay out
     };
     static constexpr float homeX=-34, homeY=0, wheelbase=3.36f;
     static constexpr float engineX=1.56f, engineZ=.96f;
     static constexpr float pipeEnd=-3.14f;
     static constexpr float longitudinal(int a) { return (a?-.5f:.5f)*wheelbase; }
     static constexpr float lateral(int i) { return (i?-.5f:.5f)*Axle::trackWidth_m; }
+    using Vec3=linearalgebra::Vec3;
+    Winch winch;
+    std::optional<float> parkedClearance; // preserve an overturned pose across terrain rebases
+    // Valid only during one advance. The fleet owns both vehicles.
+    struct Tow {
+        Car* other=nullptr;
+        Winch::End boat{};
+        Vec3 boatImpulse{};
+        float elapsed=0;
+    };
+    Winch::End anchor(Vec3 point) const;
+    void disconnectWinch();
     CarBody body;
     planar_contact::VegetationImpact vegetationImpact;
     ManualGear gearbox;
     bool clutchAssist=false;
     DriveConnection drive;
     std::array<Axle,2> axles;
-    using Vec3=linearalgebra::Vec3;
     linearalgebra::Mat3 tilt() const {
         return linearalgebra::Mat3::from(vehicle_rotation::tilt(body.roll,body.pitch));
     }
@@ -52,10 +65,12 @@ public:
         const auto rotation=linearalgebra::rotateZ(heading)*vehicle_rotation::tilt(body.roll,body.pitch);
         return Vec3{x,y,body.z}+rotation*localHub(a,i);
     }
-    // Velocity in horizontal heading axes, arm measured from the sprung CG.
-    Vec3 hubVelocity(const linearalgebra::Mat3& pose,Vec3 arm,const Wheel& wheel) const {
+    // Velocity relative to the moving whole-vehicle CG in heading axes.
+    Vec3 hubVelocity(const linearalgebra::Mat3& pose,Vec3 arm,int a,int i) const {
+        const float lateralSpeed=body.gear[a].spanRate;
+        const Vec3 relative{0,i?-lateralSpeed:lateralSpeed,axles[a].wheels[i].hubRate};
         return Vec3{speed,sway,body.vz}+cross(Vec3{body.rollRate,-body.pitchRate,yaw},arm)
-               +pose*Vec3{0,0,wheel.hubRate};
+               +pose*(relative-body.cgRate);
     }
     // Last terrain probes and wave-resolved depth above the bottom of
     // each tire, in front-left, front-right, rear-left, rear-right order.
@@ -93,11 +108,12 @@ public:
     void install(const std::filesystem::path& file);
     void settle(float height);
     void translateGround(float dz);
+    void board();
     void parkInPlace();
     void park();
     void advance(float dt,Controls keys,const Surface& surface,Atmosphere air={},
                  const WaterEnvironment* environment=nullptr,std::span<const Barrier> barriers={},
-                 bool fineContact=false);
+                 bool fineContact=false,Tow* tow=nullptr);
 private:
     struct WaterLoad {
         float forward=0,left=0,up=0,roll=0,pitch=0,yaw=0;
@@ -121,6 +137,8 @@ public:
 private:
     std::array<float,2*std::size(shell)> shellGround{};
     bool probingShell=false;
-    void step(float dt,Controls keys,const std::array<Ground,4>& ground,Vector2 ledgeNormal);
+    struct ContactFrame { RoadContact road; Vector2 ledge; };
+    ContactFrame prepareContacts(const Surface& surface,const WaterEnvironment* environment);
+    void step(float dt,Controls keys,ContactFrame& frame,Vec3 eye,Vec3 pull);
     float remainder=0;
 };

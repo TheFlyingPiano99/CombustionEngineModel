@@ -10,9 +10,8 @@ LeafSeason seasonAt(const foliage::Palette& palette,foliage::Species species,flo
 }
 }
 
-// Instances contain position and age, then wind drift, release height
-// above the root (metres) and species + random phase. No persistent leaf
-// state on trees: both kinds of events just sample the immutable shoots.
+// The GPU instance keeps the sampled blade's actual length and half
+// width, release height and species + random phase. Drift is CPU-only.
 void EngineScene::shed(const Instance& tree,int count,float retained) {
     const auto p=tree.positionAngle,s=tree.sizeTint;
     const int asset=int(s.w);
@@ -20,10 +19,14 @@ void EngineScene::shed(const Instance& tree,int count,float retained) {
     const auto leaves=layout.first(size_t(std::clamp(retained,0.f,1.f)*layout.size()+.5f));
     const float c=std::cos(p.w),sn=std::sin(p.w);
     for(int i=0;i<count && litter.size()<leafLimit && !leaves.empty();++i) {
-        const auto b=leaves[world::mixBits(++leafSeed)%leaves.size()].stem;
+        const auto& leaf=leaves[world::mixBits(++leafSeed)%leaves.size()];
+        const auto b=leaf.stem;
+        const auto w=leaf.acrossTint;
         const float dz=b.z*s.z;
-        litter.push_back({{p.x+(c*b.x-sn*b.y)*s.z,p.y+(sn*b.x+c*b.y)*s.z,p.z+dz,0},
-                          {0,0,dz/unitsPerMeter,float(foliage::speciesOf(asset))+.01f+.98f*leafRandom()}});
+        const Instance copy{{p.x+(c*b.x-sn*b.y)*s.z,p.y+(sn*b.x+c*b.y)*s.z,p.z+dz,0},
+                            {Vector3Length(leaf.axis),Vector3Length({w.x,w.y,w.z}),dz/unitsPerMeter,
+                             float(foliage::speciesOf(asset))+.01f+.98f*leafRandom()}};
+        litter.push_back({copy,{}});
     }
 }
 
@@ -64,16 +67,15 @@ void EngineScene::advanceLeaves(float dt,Vector3 eye,Vector2 wind) {
     }
     constexpr float u=unitsPerMeter;
     const float response=1-std::exp(-2.6f*dt);
-    std::erase_if(litter,[&](Instance& leaf) {
+    std::erase_if(litter,[&](FallingLeaf& leaf) {
         auto& p=leaf.positionAngle;
         auto& s=leaf.sizeTint;
         const float seed=s.w-std::floor(s.w);
         p.w+=dt;
         const float drift=.33f+.41f*seed;
-        s.x+=response*(drift*wind.x-s.x);
-        s.y+=response*(drift*wind.y-s.y);
-        p.x+=dt*u*s.x;
-        p.y+=dt*u*s.y;
+        leaf.drift=Vector2Lerp(leaf.drift,Vector2Scale(wind,drift),response);
+        p.x+=dt*u*leaf.drift.x;
+        p.y+=dt*u*leaf.drift.y;
         const float drop=dt*(.73f+.62f*seed);
         p.z-=drop*u;
         s.z-=drop;

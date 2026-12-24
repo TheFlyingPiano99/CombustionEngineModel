@@ -1080,6 +1080,16 @@ public:
         requireElectrics().setFilament(device,ratedWatts,closed);
     }
 
+    void setAccessoryMotor(std::size_t device,T resistance,T emf,bool closed) {
+        const auto lock=lockState();
+        requireElectrics().setAccessoryMotor(device,resistance,emf,closed);
+    }
+
+    T motorDraw(std::size_t device) const {
+        const auto lock=lockState();
+        return requireElectrics().motorDraw(device);
+    }
+
     void setBatteryCharge(T fraction) {
         const auto lock = lockState();
         requireElectrics().setBatteryCharge(fraction);

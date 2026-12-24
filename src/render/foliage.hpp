@@ -28,6 +28,57 @@ constexpr std::array<Form,count> forms{{
     {.61f,.59f},{1.35f,.38f},{1.2f,.29f},{1.12f,.29f},
     {.27f,.58f},{.24f,.68f},{.085f,.91f},{.165f,.72f},{.18f,.76f},{.16f,.61f}
 }};
+// Visible length and full width of one blade / needle / leaflet in mm.
+// See docs/vegetation.md for representative taxa and botanical sources.
+struct LeafRange {
+    float minLength,maxLength,minWidth,maxWidth;
+    Vector2 metres(float size,float shape) const {
+        return {.001f*std::lerp(minLength,maxLength,size),
+                .001f*std::lerp(minWidth,maxWidth,.76f*size+.24f*shape)};
+    }
+};
+constexpr std::array<LeafRange,count> leafRanges{{
+    {60, 140, 35, 78},            // oak
+    {38, 72, 26, 56},             // birch
+    {105, 165, 89, 145},          // maple
+    {12, 25, 1, 1.6f},            // spruce
+    {15, 30, 1.5f, 2},            // fir
+    {12, 30, 0.7f, 1.3f},         // larch
+    {20, 40, 1, 1.7f},            // cedar
+    {6, 15, 1, 1.6f},             // juniper
+    {2, 5, 0.9f, 1.7f},           // cypress
+    {100, 150, 1.6f, 2},          // stonePine
+    {35, 72, 9, 21},              // olive
+    {520, 1050, 22, 47},          // palm
+    {1900, 2200, 500, 700},       // banana
+    {1.5f, 4, 0.5f, 1},           // acacia
+    {58, 145, 30, 66},            // baobab
+    {65, 178, 22, 54},            // kapok
+    {50, 100, 30, 65},            // beech
+    {80, 150, 10, 20},            // willow
+    {30, 78, 1.2f, 2},            // scotsPine
+    {8, 20, 1, 2},                // dawnRedwood
+    {10, 20, 1.6f, 2.4f},         // coastRedwood
+    {125, 265, 17, 30},           // eucalyptus
+    {60, 145, 27, 64},            // mangrove
+    {205, 440, 150, 310},         // teak
+    {205, 400, 15, 29},           // datePalm
+    {45, 100, 34, 81},            // alder
+    {55, 118, 45, 105},           // hazel
+    {19, 53, 16, 48},             // hawthorn
+    {1.5f, 3, 0.6f, 1},           // heather
+    {19, 38, 6.5f, 12.5f},        // maquis
+    {4, 9, 1.2f, 2.5f},           // thorn
+    {44, 90, 25, 50},             // hibiscus
+}};
+// Fraction of a stamp covered by the lamina, excluding the petiole
+// and transparent gutter. Shared by the vector art and the mesh.
+constexpr float inkLength=.93f,inkWidth=.94f;
+constexpr float baseHeight_m=6, heightSpread_m=9;
+constexpr float captureHeight_m(Species s) {
+    return (baseHeight_m+.5f*heightSpread_m)*forms[s].height;
+}
+
 inline float ramp(float a,float b,float x) {
     const float t=std::clamp((x-a)/(b-a),0.f,1.f);
     return t*t*(3-2*t);

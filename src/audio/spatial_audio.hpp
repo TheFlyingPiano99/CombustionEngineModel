@@ -23,6 +23,13 @@ namespace spatial {
         float radioReach() const { return proximity(radio,25,120); }
     };
 
+    struct WinchSound {
+        Point position{};
+        unsigned breaks=0;
+        bool running=false;
+        float rate=0,load=0;
+    };
+
     struct LaunchSound {
         Point position{};
         float firingHz{}, load{};

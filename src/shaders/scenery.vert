@@ -91,21 +91,36 @@ void attachedLeaf() {
     float yaw=positionAngle.w;
     mat2 rotation=mat2(cos(yaw),sin(yaw),-sin(yaw),cos(yaw));
     vec3 along=normal,wide=material.xyz;
-    vec3 p=position+tip*along+side*wide;
-    worldPosition=positionAngle.xyz+sizeTint.z*vec3(rotation*p.xy,p.z);
+    worldPosition=positionAngle.xyz+sizeTint.z*vec3(rotation*position.xy,position.z);
     vec2 lean=treeLean(position,yaw,species);
     worldPosition.xy+=sizeTint.z*position.z*position.z*lean;
     float phase=order*245.3+yaw;
     float motion=flutter(phase);
-    vec3 offset=.19*length(along)*vec3(camera.wind.xy/(6.+length(camera.wind.xy)),motion);
-    worldPosition+=sizeTint.z*tip*offset;
+    float len=length(along);
     along.xy=rotation*along.xy;
     wide.xy=rotation*wide.xy;
-    worldNormal=normalize(cross(wide,along+offset));
+    along+=.19*len*vec3(camera.wind.xy/(6.+length(camera.wind.xy)),motion);
+    worldPosition+=camera.wind.w*(tip*along+side*wide);
+    worldNormal=normalize(cross(wide,along));
     buildingID=uint(species);
     surfaceColor=vec4(.5+.5*side,tip,material.w*(.84+.32*fract(sizeTint.w)),-4.25);
     cardGrid.x=float(gl_InstanceIndex%3);
     projectVertex();
+
+    // Match the atlas's sub-texel sample. Filter only when the entire
+    // blade is smaller than one pixel, never the light's shadow geometry.
+    // Zooming in naturally restores the measured outline.
+    if(camera.eye.w>=0. && gl_Position.w>0.) {
+        vec3 up=vec3(camera.viewProjection[0].y,camera.viewProjection[1].y,camera.viewProjection[2].y);
+        float extent=length(up)*camera.wind.w*max(len,2.*length(wide));
+        float pixel=2.*gl_Position.w*lighting.pixelSize.y;
+        if(extent<pixel) {
+            vec3 delta=camera.wind.w*((.5-tip)*along-side*wide);
+            vec4 centre=gl_Position+vec4(1,-1,1,1)*(camera.viewProjection*vec4(delta,0));
+            centre.xy+=centre.w*lighting.pixelSize*vec2(side,1.-2.*tip)*.72;
+            gl_Position=mix(centre,gl_Position,smoothstep(.35*pixel,pixel,extent));
+        }
+    }
 }
 
 void fallingLeaf() {
@@ -122,12 +137,8 @@ void fallingLeaf() {
     root.z+=camera.wind.w*.054*sin(t*8.+phase);
     wide=wide*cos(rocking)+cross(along,wide)*sin(rocking);
     int species=int(sizeTint.w);
-    bool needles=(species>=3 && species<=9) || (species>=18 && species<=20) || species==28;
-    float width=needles ? .145 : species==11 || species==24 ? .18 :
-                species==10 || species==17 || species==21 || species==29 ? .235 :
-                species==13 || species==30 ? .28 : .43;
-    float len=camera.wind.w*(.107+.135*seed)*(1.-smoothstep(13.,14.,t));
-    worldPosition=root+len*(along*position.z+width*wide*position.x);
+    float scale=camera.wind.w*(1.-smoothstep(13.,14.,t));
+    worldPosition=root+scale*(along*position.z*sizeTint.x+wide*position.x*sizeTint.y);
     worldNormal=normalize(cross(wide,along));
     buildingID=uint(species);
     surfaceColor=vec4(.5+.5*position.x,position.z,.88+.32*seed,-4.25);

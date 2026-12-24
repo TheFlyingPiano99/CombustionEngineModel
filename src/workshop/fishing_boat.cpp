@@ -10,6 +10,7 @@ constexpr float pi = std::numbers::pi_v<float>;
 struct FishingBoat::Motor {
     CombustionEngine<float> engine;
     const float overspeed;
+    vehicle_mass::Parts drive;
     Vector3 hubVelocity{}; // relative to the transom, from the elastic mounts
     explicit Motor(engine_document::Document& d)
         : engine(d.assemble(d.design)), overspeed(d.ranges.overspeedWarning_rpm) {
@@ -46,8 +47,26 @@ void FishingBoat::install(const engine_document::Document& document) {
     propeller = d.propeller;
     pullDuration = d.starter ? d.starter->pullDuration_s : 0;
     layout = rotor.layout;
-    hull.weigh(*motor->engine.getBlockMassProperties(),shaft,propeller.bladeMass().mass_kg,
-               motor->engine.getFuelTank_kg());
+    motor->drive=vehicle_mass::engine(*motor->engine.getBlockMassProperties(),*layout,d.design.pistonMass_kg);
+    hull.dry=LaunchHull::structure();
+    // The layout already includes the rotating shaft. Count its hollow
+    // aluminium guard, tubular tiller and empty sheet tank separately.
+    constexpr float aluminium=float(layout_mass::aluminium_kg_m3);
+    constexpr float steel=float(layout_mass::steel_kg_m3);
+    layout_mass::addRod(motor->drive,aluminium*(1-11.f*11/(13*13)),{.085f,0,0},{shaft-.018f,0,0},.013f);
+    layout_mass::addRod(motor->drive,steel*(1-16.5f*16.5f/(18*18)),LaunchHull::tillerMount,LaunchHull::tillerEnd,.018f);
+    constexpr auto tank=LaunchHull::tank;
+    const auto [x,y,z]=tank.size;
+    vehicle_mass::box(motor->drive,steel*.0008f*2*(x*y+x*z+y*z),tank.centre,tank.size);
+    const auto blades=propeller.bladeMass();
+    const float j=blades.polar_kgm2;
+    motor->drive.add(blades.mass_kg,{shaft,0,0},{j,.5f*j,.5f*j});
+    weigh();
+}
+
+void FishingBoat::weigh() {
+    if(motor) hull.weigh(motor->drive,motorPosition(),motorRotation(),motor->engine.getFuelTank_kg(),
+                         motor->engine.getFuelTankCapacity_kg(),aboard);
 }
 
 Matrix FishingBoat::swivel() const {
@@ -65,8 +84,8 @@ Vector3 FishingBoat::motorPosition() const {
 }
 
 void FishingBoat::updateWeather(double seconds,std::optional<Breeze> measured) {
-    water.weather(seconds,!aboard,measured);
-    if (aboard) return;
+    water.weather(seconds,!aboard && !tow,measured);
+    if (aboard || tow) return;
     // The lines hold position and heading. No water-grid steps at the
     // mooring. Hand the pose and its derivatives straight to the hull solver.
     const float exposure=std::min(1.f,std::sqrt(water.breeze.speedSquared()));
@@ -81,6 +100,7 @@ void FishingBoat::updateWeather(double seconds,std::optional<Breeze> measured) {
 void FishingBoat::board() {
     water.follow(x,y);
     aboard=true;
+    weigh();
 }
 
 void FishingBoat::dock() {
@@ -90,6 +110,7 @@ void FishingBoat::dock() {
 }
 
 void FishingBoat::moor() {
+    tow.reset();
     aboard = ignition = false;
     speed = sway = yaw = steer = throttle = pull = 0;
     heave = pitch = roll = heaveRate = pitchRate = rollRate = 0;
@@ -106,11 +127,12 @@ void FishingBoat::moor() {
         motor->hubVelocity={};
         load={};
         water=CanalWater{};
+        weigh();
     }
 }
 
 void FishingBoat::advance(float dt, Controls k) {
-    if (!motor || !aboard || !(dt > 0)) return;
+    if (!motor || (!aboard && !tow) || !(dt > 0)) return;
     dt = std::min(dt,.1f);
     auto& e = motor->engine;
     if (k.pull && pull <= 0 && rpm < 600) {
@@ -124,6 +146,7 @@ void FishingBoat::advance(float dt, Controls k) {
     tilt = std::clamp(tilt+dt*k.trim*.42f,-.08f,.48f);
     // The carburettor already supplies its XML idle stop at zero.
     e.setThrottle(throttle);
+    weigh(); // steering and trim move the entire long-tail assembly
     while (dt>0) {
         const float step=std::min(dt,.02f);
         time+=step;
@@ -131,6 +154,7 @@ void FishingBoat::advance(float dt, Controls k) {
         water.advance(step);
         dt-=step;
     }
+    weigh(); // publish fuel burn and the final elastic mount pose
 }
 
 void FishingBoat::stepHull(float dt, float paddle) {
@@ -168,6 +192,11 @@ void FishingBoat::stepHull(float dt, float paddle) {
         moment=Vector3Add(moment,Vector3CrossProduct(r,push));
         if (reaction) react(r,push);
     };
+    if(tow) {
+        const auto f=tow->worldForce;
+        apply(Vector3Subtract(Vector3Transform(tow->eye,body),cg),
+              {fx*f.x+fy*f.y,fx*f.y-fy*f.x,f.z},false);
+    }
     // Couple the spring-mounted screw to the incoming water at the
     // hydrodynamic substep, not at the (much slower) render rate.
     const int steps=std::max(1,int(std::ceil(dt/.002f)));

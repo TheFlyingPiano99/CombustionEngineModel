@@ -186,6 +186,173 @@ namespace {
         }
     }
 
+    void checkVehicleMass() {
+        // A 2 kg rectangular part, spun 90 degrees about Z and mounted
+        // off-centre, plus a 2 kg point counterweight at the origin.
+        vehicle_mass::Parts child,total;
+        layout_mass::addBox(child,2.f,{1,0,0},{1,.5f,.25f});
+        total.add(2,{0,0,0});
+        vehicle_mass::attach(total,child,{2,0,0},{{0,1,0,-1,0,0,0,0,1}});
+        require(total.mass_kg==4 && length(vehicle_mass::centre(total)-Car::Vec3{1,.5f,0})<1e-5f,
+                "Child mass times its rotated and translated centre contributes to all first moments");
+        const Car::Vec3 expected{1+17.f/24,4+5.f/24,5+20.f/24};
+        require(length(vehicle_mass::inertia(total)-expected)<1e-5f,
+                "Rotate the centroidal moments before applying the parallel-axis shift exactly once");
+        const vehicle_mass::Tank tank{{1,2,3},{1,1,2}};
+        vehicle_mass::Parts half;
+        tank.addFuel(half,10,20);
+        const auto fill=vehicle_mass::balance(half);
+        require(fill.mass_kg==10 && length(fill.cg-Car::Vec3{1,2,2.5f})<1e-5f &&
+                std::abs(fill.inertia.x-10.f/6)<1e-4f,"Half a tank fills the lower half of its box");
+    }
+
+    void checkWinch(const std::filesystem::path& file) {
+        Car tug;
+        tug.install(file);
+        tug.heading=0;
+        tug.board();
+        const auto dry=[](float,float){return Car::Ground{0,0,true};};
+        for(int i=0;i<50;++i) tug.advance(.02f,{.lamp=i==0},dry);
+        auto& w=tug.winch;
+        const auto from=tug.anchor(Winch::fairlead).position;
+        const auto p=from-Car::Vec3{12,0,0};
+        require(!w.attach({Winch::Kind::tree,0,p},from,p-Car::Vec3{19,0,0}) &&
+                w.attach({Winch::Kind::tree,0,p},from,p),"Fairlead range gates hookup");
+        {
+            auto ridge=w;
+            ridge.sampleGround(.02f,from,p,[&](float x,float) {
+                return Car::Ground{std::abs(x-from.x+6)<.12f ? from.z+1 : 0};
+            });
+            ridge.paid-=.10f;
+            const auto force=ridge.advance(.002f,{from,{}},{p,{}});
+            require(ridge.nodes[Winch::links/2].z>=1 && ridge.tension>1000 &&
+                    force.source.z>0 && force.other.z>0,"A taut rope rides over the crest and redirects both pulls");
+        }
+        const auto start=w.paid;
+        for(int i=0;i<25;++i) tug.advance(.02f,{},dry);
+        require(w.nodes[Winch::links/2].z<-.06f && w.paid==start && w.current==0,
+                "Slack steel line sags with brake holding the drum");
+        const float volts=tug.volts,light=tug.bulbs.front().light,charge=tug.battery;
+        const float x=tug.x;
+        float peak=0;
+        for(int i=0;i<70;++i) {
+            tug.advance(.02f,{.winch=1},dry);
+            peak=std::max(peak,w.tension);
+        }
+        const auto status=*tug.engine->getElectricalStatus();
+        const auto& m=status.devices.at(w.device);
+        std::cout<<"Winch: paid "<<w.paid<<" m, "<<w.current<<" A, "<<tug.volts<<" V, "
+                 <<peak<<" N, travel "<<tug.x-x<<std::endl;
+        require(w.connected() && w.paid<start-.07f && w.current>5 && m.switchedOn &&
+                m.voltage_V<tug.volts && tug.volts<volts && tug.battery<charge &&
+                tug.bulbs.front().light<light && peak>1000,"Haul loads the live circuit and pulls against the brake");
+        const float wound=w.paid;
+        for(int i=0;i<16;++i) tug.advance(.02f,{.winch=-1},dry);
+        require(w.paid>wound && w.current>0,"Powered payout reverses the motor");
+        tug.engine->setBatteryCharge(0);
+        const float held=w.paid;
+        tug.advance(.02f,{.winch=-1},dry);
+        require(w.paid==held && w.current==0,"A flat battery cannot power payout");
+        tug.engine->setBatteryCharge(.9f);
+        w.paid=Winch::limit-.0001f;
+        tug.advance(.04f,{.winch=-1},dry);
+        require(w.paid==Winch::limit && !w.current,"Payout limit switch");
+        tug.disconnectWinch();
+        tug.parking=false;
+        const auto eye=tug.anchor(Winch::fairlead).position;
+        require(w.attach({Winch::Kind::tree,0,p},eye,p),"Reconnect after manual release");
+        const float before=tug.x;
+        for(int i=0;i<95;++i) tug.advance(.02f,{.winch=1},dry);
+        require(w.connected() && tug.x<before-.06f,"A tree can pull the unbraked truck backwards");
+        tug.x+=1;
+        tug.advance(.02f,{.winch=1},dry);
+        require(!w.connected() && w.snaps==1 && w.current==0 && w.paid==0 &&
+                !tug.engine->getElectricalStatus()->devices[w.device].switchedOn,
+                "Shock overload parts the line once and opens the motor circuit");
+    }
+
+    void checkTruckBalance(const std::filesystem::path& file) {
+        const auto dry=[](float,float){return Car::Ground{0,0,true};};
+        Car t;
+        t.install(file);
+        auto& b=t.body;
+        const float runningKg=2*Axle::mass_kg+4*(Wheel::mass_kg+Tire::mass_kg+ShockAbsorber::mass_kg);
+        const auto parked=b.cg;
+        const float curb=b.mass_kg;
+        require(std::abs(curb-b.dry.mass_kg-t.fuel-runningKg-Winch::limit*Winch::kgPerMeter)<.01f &&
+                b.cg.z<vehicle_mass::centre(b.sprung).z,"Count the low running gear once, outside the springs");
+        auto empty=b;
+        empty.load(0,false);
+        empty.weigh(t.axles,Car::wheelbase);
+        require(std::abs(curb-empty.mass_kg-t.fuel)<.01f && empty.cg.x>parked.x && empty.cg.z>parked.z,
+                "Emptying the low aft tank must move the CG forward and up");
+        auto muddy=t.axles;
+        muddy[0].wheels[0].tire.mudDepth_m=Tire::treadDepth_m;
+        auto dirty=b;
+        dirty.weigh(muddy,Car::wheelbase);
+        require(dirty.mass_kg>curb && dirty.cg.x>parked.x && dirty.cg.y>parked.y && dirty.cg.z<parked.z,
+                "Adhering mud must move the CG towards its actual wheel");
+        t.board();
+        require(std::abs(b.mass_kg-curb-vehicle_mass::operatorKg)<.01f && b.cg.y>parked.y && b.cg.z>parked.z,
+                "Include the seated driver on the left");
+        for(int i=0;i<75;++i) t.advance(.02f,{},dry);
+        float weight=0;
+        Car::Vec3 moment{};
+        for(int a=0;a<2;++a) for(int i=0;i<2;++i) {
+            const float normal=t.axles[a].wheels[i].tire.normal;
+            weight+=normal;
+            moment+=cross(t.tilt()*(t.localHub(a,i)-b.cg),Car::Vec3{0,0,normal});
+        }
+        require(std::abs(weight-b.mass_kg*9.81f)<.01f*weight && length(moment)<.01f*weight,
+                "The four scales must recover the full weight and horizontal CG");
+        const float height=b.z+(t.tilt()*b.cg).z;
+        std::cout<<"T4: "<<b.mass_kg<<" kg, CG height "<<height<<" m, static stability factor "
+                 <<Axle::trackWidth_m/(2*height)<<std::endl;
+
+        // Coast into the same turn after the one-metre spawn drop.
+        // Compare velocity in one frame (not the new heading against
+        // the old one). A zero-grip or attitude-clamped truck must fail.
+        const auto turn=[&](float steer,float bank,float wet,bool reverse=false) {
+            t.park();
+            t.board();
+            t.heading=0;
+            t.settle(1);
+            const Car::Surface road=[=](float,float y){return Car::Ground{bank*y,wet,true};};
+            for(int i=0;i<80;++i) t.advance(.02f,{},road);
+            t.parking=false;
+            t.speed=60/3.6f;
+            const float spin=t.speed/Tire::loadedRadius_m;
+            t.engine->getDriveshaft()->setSpeed_rad_s(spin*DriveConnection::differentialRatio);
+            for(auto& axle:t.axles) for(auto& w:axle.wheels) w.omega=spin;
+            float peakG=0,roll=0,inside=weight;
+            for(int i=0;i<125;++i) {
+                const float v=t.sway,h=t.heading;
+                t.advance(.02f,{.steer=reverse && i<15 ? -steer : steer},road);
+                const float dh=t.heading-h;
+                const float dv=std::sin(dh)*t.speed+std::cos(dh)*t.sway-v;
+                peakG=std::max(peakG,std::abs(dv)/(.02f*9.81f));
+                roll=std::max(roll,std::abs(b.roll));
+                for(int side=0;side<2;++side)
+                    inside=std::min(inside,t.axles[0].wheels[side].tire.normal+t.axles[1].wheels[side].tire.normal);
+            }
+            std::cout<<"Turn "<<steer<<" bank "<<bank<<" wet "<<wet<<" reverse "<<reverse<<": "
+                     <<peakG<<" g, "<<roll*57.296f<<" deg, inside "<<inside<<" N\n";
+            require(roll>.03f && roll<std::atan(std::abs(bank))+.2f && inside>0 && inside<.35f*weight,
+                    "Load transfer must remain continuous through hard turns and steering reversals");
+            return peakG;
+        };
+        for(float steer:{.2f,-.2f,.5f,1.f}) {
+            const float g=turn(steer,0,0);
+            require(g>.55f && g<.95f,"Dry pavement should still provide substantial cornering grip");
+        }
+        const float wet=turn(1,0,1);
+        require(wet>.35f && wet<.6f,"Wet pavement reduces cornering grip");
+        for(float bank:{.10f,.195f}) {
+            require(turn(1,bank,0)>.45f && turn(1,bank,0,true)>.45f,
+                    "The bank must not disappear as the uphill tires unload");
+        }
+    }
+
     // Look for a continuous shaft wall in the opaque hub geometry. The case,
     // a cap at either end or the X-ray selection highlight must not count.
     bool hasShaft(const EngineScene& scene, const ShaftLayout<float>& shaft) {
@@ -1537,6 +1704,9 @@ int main(int argc, char** argv) try {
                     "An extreme terrain impulse cannot stretch the axle or wind up its roll stop");
         }
     }
+    checkVehicleMass();
+    checkWinch(std::filesystem::path(argv[1])/"danube-t4.xml");
+    checkTruckBalance(std::filesystem::path(argv[1])/"danube-t4.xml");
     {
         Car t;
         t.install(std::filesystem::path(argv[1])/"danube-t4.xml");
@@ -1548,12 +1718,13 @@ int main(int argc, char** argv) try {
         for(bool noseOver:{false,true}) {
             t.settle(10);
             t.heading=t.yaw=t.speed=t.sway=0;
+            const float launchHeight=t.body.z+t.body.cg.z;
             (noseOver ? t.body.pitchRate : t.body.rollRate)=5;
             for(int i=0;i<16;++i) t.advance(.04f,{},flat);
             const auto pose=t.tilt();
-            const auto cg=pose*Car::Vec3{t.body.cgX,0,t.body.cgZ};
-            std::cout<<"T4 tumble: up "<<pose.m[8]<<", CG drop "<<10+t.body.cgZ-t.body.z-cg.z<<std::endl;
-            require(pose.m[8]<-.98f && std::abs(t.body.z+cg.z-t.body.cgZ-7.99f)<.08f,
+            const auto cg=pose*t.body.cg;
+            std::cout<<"T4 tumble: up "<<pose.m[8]<<", CG drop "<<launchHeight-t.body.z-cg.z<<std::endl;
+            require(pose.m[8]<-.98f && std::abs(t.body.z+cg.z-launchHeight+2.01f)<.08f,
                     "Truck must tumble about its airborne CG through vertical in either axis");
             for(int a=0;a<2;++a) {
                 const auto left=t.hubPosition(a,0),right=t.hubPosition(a,1);
@@ -2163,7 +2334,9 @@ int main(int argc, char** argv) try {
                         wheel.spin=1.27f;
                     }
                     const auto& mesh=scene->build(state);
-                    const auto yaw=MatrixRotateZ(truck.heading);
+                    // The newly seated driver can already have tilted the cab.
+                    const auto tilt=MatrixMultiply(MatrixRotateX(truck.body.roll),MatrixRotateY(-truck.body.pitch));
+                    const auto rotation=MatrixMultiply(tilt,MatrixRotateZ(truck.heading));
                     for(int a=0;a<2;++a) {
                         const auto& wheels=truck.axles[a].wheels;
                         const float dz=wheels[0].hubZ-wheels[1].hubZ;
@@ -2172,11 +2345,12 @@ int main(int argc, char** argv) try {
                         for(int i=0;i<2;++i) {
                             const auto& w=wheels[i];
                             const auto axis=Vector3Add(Vector3Scale(beam,std::cos(w.steer)),{-std::sin(w.steer),0,0});
-                            const Vector3 hub{Car::longitudinal(a),(i?-.5f:.5f)*span,truck.body.z+w.hubZ};
+                            const Vector3 hub{Car::longitudinal(a),(i?-.5f:.5f)*span,w.hubZ};
                             const float width=.11f+.16f*w.tire.compression;
                             for(float radius:{width,width+.095f}) {
                                 const auto end=Vector3Add(hub,Vector3Scale(axis,i?-radius:radius));
-                                const auto point=Vector3Scale(Vector3Add({truck.x,truck.y,0},Vector3Transform(end,yaw)),u);
+                                const auto point=Vector3Scale(Vector3Add({truck.x,truck.y,truck.body.z},
+                                                                      Vector3Transform(end,rotation)),u);
                                 require(std::any_of(mesh.begin()+scene->vehicleCasterStart(),mesh.begin()+scene->vehicleCasterEnd(),
                                     [&](const auto& v){return Vector3DistanceSqr(v.position,point)<1e-8f;}),
                                     "Each tire and hub must follow its tilted axle and steering knuckle");
@@ -2438,6 +2612,32 @@ int main(int argc, char** argv) try {
                                 return v.material.w==-5 && Vector3Distance(v.position,scene->truckPosition())<11*u;
                             }),"Fording must render the shared wake mesh at the truck, without the launch offset");
                     car.park();
+                }
+                {
+                    auto& tug=scene->truck;
+                    auto& hull=scene->boat;
+                    const float x=hull.x,y=hull.y,heading=hull.heading;
+                    tug.x=2;
+                    tug.y=210;
+                    tug.heading=3.14159265f;
+                    tug.board();
+                    tug.settle(scene->truckSurface(tug.x,tug.y).height);
+                    hull.x=12;
+                    hull.y=tug.y;
+                    hull.heading=tug.heading;
+                    const auto hooks=scene->winchTargets();
+                    const auto bow=std::ranges::find_if(hooks,[](const auto& a) {
+                        return a.anchor.kind==Winch::Kind::boat && a.anchor.point.x>0;
+                    });
+                    require(bow!=hooks.end() && scene->connectWinch(bow->anchor),"Pick the bow without boarding");
+                    for(int i=0;i<100;++i) scene->advanceTruck(.016f,{.winch=1});
+                    std::cout<<"Winch launch: "<<12-hull.x<<" m, "<<tug.winch.tension<<" N"<<std::endl;
+                    require(!hull.aboard && hull.tow && hull.x<11.98f && tug.winch.connected(),
+                            "Recovery must pull an uncrewed launch through the water");
+                    scene->disconnectWinch();
+                    require(!hull.tow && !tug.winch.connected(),"Releasing the line moors the recovered launch");
+                    tug.park();
+                    hull.x=x; hull.y=y; hull.heading=heading;
                 }
                 scene->boat.board();
                 scene->boat.x=120;
@@ -3174,6 +3374,14 @@ int main(int argc, char** argv) try {
                     t.heading=0;
                     t.speed=16;
                     t.settle(root.z/u);
+                    const auto anchors=scene->winchTargets();
+                    const auto trunk=std::ranges::find_if(anchors,[&](auto& a) {
+                        return a.anchor.kind==Winch::Kind::tree && std::abs(a.position.x-root.x)<.001f &&
+                               std::abs(a.position.y-root.y)<.001f && a.position.z>root.z;
+                    });
+                    require(trunk!=anchors.end() && scene->connectWinch(trunk->anchor) &&
+                            scene->winchTargets().empty(),"Tree hookup grabs the trunk and hides other markers");
+                    scene->disconnectWinch();
                     scene->advanceTruck(.06f,{});
                     const auto& leaves=scene->fallingLeaves();
                     require(t.vegetationImpact.joules>100 && !leaves.empty() &&
@@ -3182,6 +3390,11 @@ int main(int argc, char** argv) try {
                             }),"Truck contact must shake and shed from the struck tree");
                     scene->truck=std::move(parked);
                     const auto first=leaves.front().positionAngle;
+                    const auto dims=leaves.front().sizeTint;
+                    const auto limits=foliage::leafRanges[int(dims.w)];
+                    require(dims.x*foliage::inkLength*1000>=limits.minLength-.001f &&
+                            dims.x*foliage::inkLength*1000<=limits.maxLength+.001f,
+                            "Shedding preserves the dimensions of the source leaf");
                     scene->advanceLeaves(.1f,eye,{5,0});
                     require(!leaves.empty() && leaves.front().positionAngle.x>first.x &&
                             leaves.front().positionAngle.z<first.z,"Leaves descend and accelerate downwind");
@@ -3279,14 +3492,20 @@ int main(int argc, char** argv) try {
                     const auto layout=EngineScene::leafLayout(species);
                     const auto kind=foliage::speciesOf(species);
                     const float radius=1.1f*foliage::forms[kind].width;
-                    require(layout.size()>=(kind==foliage::banana ? 450u : 1800u) && layout.size()<10500,
+                    const auto limits=foliage::leafRanges[kind];
+                    require(layout.size()>=(kind==foliage::banana ? 15u : 1800u) && layout.size()<10500,
                             "Dense individual leaf stream within a bounded instance budget");
                     for(const auto& leaf:layout) {
                         const auto w=leaf.acrossTint;
+                        const float length=1000*foliage::inkLength*Vector3Length(leaf.axis);
+                        const float width=2000*foliage::inkWidth*Vector3Length({w.x,w.y,w.z});
+                        require(length>=limits.minLength-.001f && length<=limits.maxLength+.001f &&
+                                width>=limits.minWidth-.001f && width<=limits.maxWidth+.001f,
+                                "Real blade length and width must respect the species, excluding stamp margins");
                         require(Vector3LengthSqr(Vector3CrossProduct(leaf.axis,{w.x,w.y,w.z}))>1.e-16f &&
                                 w.w>0 && w.w<1.6f,"Each leaf needs a non-degenerate blade and pigment");
                         for(float x:{-1.f,1.f}) for(float y:{0.f,1.f}) {
-                            const auto p=leaf.corner(x,y);
+                            const auto p=leaf.corner(x,y,foliage::captureHeight_m(kind));
                             require(p.z>=-.25f && p.z<=1.05f && p.x*p.x+p.y*p.y<=radius*radius,
                                     "Entire blade inside the capture, including rolled tips");
                         }
@@ -3453,8 +3672,9 @@ int main(int argc, char** argv) try {
                             }
                         }
                         require(opaque>40,"Every capture must contain geometry");
-                        if(asset<foliage::assets) require(canopy>width*width/32,
-                            "The full foliage must appear in every side, oblique and overhead capture");
+                        if(asset<foliage::assets && canopy<=width*width/32)
+                            throw std::runtime_error("Missing canopy: asset "+std::to_string(asset)+
+                                " view "+std::to_string(view)+" covered "+std::to_string(canopy)+" texels");
                         require(!invalidSlopes,"Wall and trim normals must not darken filtered roof texels");
                         if(view==16 && asset>=Atlas::assets) {
                             require(up>200 && roof>200,"Aerial buildings must expose their actual roof geometry");
@@ -4784,6 +5004,141 @@ int main(int argc, char** argv) try {
                 const world::Geodetic target{-33.86,151.21,0};
                 scene->setFlightOrigin(target);
                 const auto remote=planner.streamTiles(target,0);
+                {
+                    auto yard=std::make_unique<EngineScene>();
+                    const auto drawing=std::filesystem::path(argv[1])/"danube-t4.xml";
+                    yard->truck.install(drawing);
+                    const auto* stock=yard->truck.engine.get();
+                    using Target=EngineScene::FlightTarget;
+                    const auto site=world::tileCenter(remote.front());
+                    const auto maps=[&](bool wet) {
+                        auto tile=std::make_shared<world::MapTile>();
+                        tile->key=world::tileFor(site,13);
+                        if(wet) std::ranges::fill(tile->cover,world::MapTile::water);
+                        world::MapWindow window{};
+                        window[world::MapTile::slot(tile->key)]=tile;
+                        yard->setMapWindow(window);
+                    };
+                    const auto terrain=[&](float rise) {
+                        yard->setFlightOrigin(site);
+                        yard->evictTerrainTiles(remote);
+                        yard->setTerrainTile({remote.front(),2,{22,22+rise,22,22+rise}});
+                        maps(false);
+                        yard->build(state);
+                    };
+                    const auto eye=[&](float x,float height) {
+                        Vector3 p{x*u,0,0};
+                        p.z=yard->terrainHeightAt(p)+height*u;
+                        return p;
+                    };
+                    require(!yard->canSpawnTruck({},0),"Truck spawning needs a resident terrain patch");
+                    terrain(480);
+                    require(!yard->canSpawnTruck(eye(0,6),0),"Reject steep ground");
+                    terrain(0);
+                    const auto first=eye(0,6),second=eye(16,6);
+                    require(!yard->canSpawnTruck(eye(0,25),0) && !yard->canSpawnTruck(eye(0,-1),0),
+                            "Spawning is only for low, above-ground flight");
+                    maps(true);
+                    require(!yard->spawnTruck(first,0,drawing),"No trucks on a mapped lake");
+                    yard->setMapWindow({});
+                    require(!yard->canSpawnTruck(first,0),"Unknown shoreline is not dry land");
+                    auto bank=std::make_shared<world::MapTile>();
+                    bank->key=world::tileFor(site,13);
+                    constexpr int pixels=world::MapTile::side;
+                    const int edge=int(std::round(world::tileUv(bank->key,site)[0]*pixels));
+                    for(int j=0;j<pixels;++j) for(int i=edge;i<pixels;++i)
+                        bank->cover[j*pixels+i]=world::MapTile::water;
+                    world::MapWindow shoreline{};
+                    shoreline[world::MapTile::slot(bank->key)]=bank;
+                    yard->setMapWindow(shoreline);
+                    require(!yard->canSpawnTruck(eye(-2,6),0) && yard->canSpawnTruck(eye(-2,6),1.57079633f),
+                            "A dry centre is insufficient when the front overhang crosses the shoreline");
+                    maps(false);
+                    const float floor=yard->truckSurface(0,0).height;
+                    require(yard->spawnTruck(first,0,drawing) && yard->truck.driving && yard->truckInFrame() &&
+                            yard->truck.engine.get()!=stock && std::abs(yard->truck.body.z-floor-1)<.001f,
+                            "Remote truck has its own engine and starts one metre above the surface");
+                    const auto* engine=yard->truck.engine.get();
+                    yard->build(state);
+                    for(int i=0;i<10;++i) yard->advanceTruck(.01f,{});
+                    require(yard->truck.body.z<floor+.99f && yard->truck.body.z>floor+.8f && yard->truck.body.vz<0,
+                            "Gravity, not a snap to terrain, lowers a new truck during the glide");
+                    for(int i=0;i<140;++i) yard->advanceTruck(.01f,{});
+                    require(std::abs(yard->truck.body.z-floor)<.25f && !yard->canSpawnTruck(first,0),
+                            "Truck lands and prevents another spawn on top of it");
+                    require(yard->spawnTruck(second,1.1f,drawing) && yard->truck.engine.get()!=engine &&
+                            std::abs(yard->truck.x-16)<.001f && std::abs(yard->truck.heading-1.1f)<.001f,
+                            "A second truck follows the camera position and yaw");
+                    yard->build(state);
+                    const auto hit=yard->pickFlightTarget(first,{0,0,-1});
+                    require(hit && hit->target==Target::truck && !yard->isActiveTruck(hit->truckId) &&
+                            !yard->canSpawnTruck(first,0),"Parked truck is pickable and occupies its own site");
+                    for(int i=0;i<70;++i) yard->advanceTruck(.02f,{});
+                    const auto points=yard->winchTargets();
+                    require(points.size()==8 && points.front().anchor.id==hit->truckId &&
+                            yard->connectWinch(points.front().anchor),"Two bumper and six side anchors, no self hookup");
+                    const auto oldEnd=yard->winchEnd();
+                    yard->build(state);
+                    for(int i=0;i<110;++i) yard->advanceTruck(.02f,{.winch=1});
+                    const auto newEnd=yard->winchEnd();
+                    std::cout<<"Winch tow: "<<(newEnd.x-oldEnd.x)/u<<" m, "<<yard->truck.winch.tension<<" N"<<std::endl;
+                    require(yard->truck.winch.connected() && newEnd.x>oldEnd.x+.03f*u,
+                            "The parked truck rolls towards the tug without starting its engine");
+                    yard->disconnectWinch();
+                    yard->truck.body.roll=3.14159265f;
+                    yard->truck.body.z=floor+2.44f;
+                    yard->takeControl(hit->target,hit->truckId);
+                    require(yard->truck.engine.get()==engine && yard->truck.driving,"Pick the exact parked truck");
+                    yard->build(state);
+                    const auto inverted=yard->winchTargets();
+                    require(inverted.size()==11 && inverted.back().position.z>(floor+1.5f)*u,
+                            "An overturned truck retains its pose and exposes three chassis eyes");
+                    const auto high=eye(0,900);
+                    yard->setObserver(high);
+                    yard->build(state);
+                    yard->selectScenery(high,{});
+                    const auto card=yard->pickFlightTarget(high,{0,0,-1});
+                    require(yard->instances()[EngineScene::truckCard].size()==2 &&
+                            card && card->truckId==hit->truckId,"Each remote truck card retains its picking identity");
+                    yard->setFlightOrigin(std::nullopt);
+                    require(!yard->truckInFrame(),"Detached driver is not at the same XY in another frame");
+                    yard->returnFromFlight();
+                    require(yard->remoteFlight() && yard->truckInFrame(),"Return restores the remote driving frame");
+                    yard->teleportWorkshop(yard->getWorkshopLocationIndex(),{});
+                    require(yard->truck.engine.get()==stock && !yard->truck.driving,"Teleport restores the berth truck");
+                    yard->setObserver({});
+                    terrain(0);
+                    const auto again=yard->pickFlightTarget(first,{0,0,-1});
+                    require(again && again->truckId==hit->truckId,"Spawned trucks survive revisiting their map area");
+                    yard->takeControl(again->target,again->truckId);
+                    yard->truck.x+=8;
+                    yard->recoverTruck();
+                    require(yard->truck.driving && std::abs(yard->truck.x)<.001f && !yard->atTruckBay(),
+                            "Recovery uses the spawn site, not a fictional remote garage");
+                    yard->teleportWorkshop(yard->getWorkshopLocationIndex(),{});
+                    const auto dock=yard->getGlobalLocation();
+                    const auto local=planner.streamTiles(dock,0);
+                    yard->evictTerrainTiles(local);
+                    yard->setTerrainTile({local.front(),2,{40,40,40,40}});
+                    auto land=std::make_shared<world::MapTile>();
+                    land->key=world::tileFor(dock,13);
+                    world::MapWindow dry{};
+                    dry[world::MapTile::slot(land->key)]=land;
+                    yard->setMapWindow(dry);
+                    yard->build(state);
+                    require(!yard->canSpawnTruck(eye(0,6),0) && !yard->canSpawnTruck(eye(Car::homeX,6),0),
+                            "The workshop and its existing truck block the drop");
+                    yard->takeControl(Target::truck);
+                    const auto cab=Vector3Add(yard->truckPosition(),{0,0,9*u});
+                    require(yard->spawnTruck(eye(-60,6),0,drawing),"Spawn in the workshop frame while driving");
+                    yard->build(state);
+                    const auto original=yard->pickFlightTarget(cab,{0,0,-1});
+                    require(original && original->target==Target::truck && original->truckId==0,
+                            "The original truck remains visible next to a spawned truck");
+                    yard->takeControl(original->target,original->truckId);
+                    require(yard->truck.engine.get()==stock && yard->truck.driving && yard->atTruckBay(),
+                            "Picking the workshop truck restores the original vehicle");
+                }
                 scene->evictTerrainTiles(remote);
                 scene->setTerrainTile({remote.front(),2,{22,22,22,22}});
                 auto lake=std::make_shared<world::MapTile>();

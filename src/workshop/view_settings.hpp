@@ -83,15 +83,7 @@ namespace view_settings {
         float transition(float nominal) const {
             return std::max(minimumMesh_m,nominal*quality);
         }
-        float treeTransition() const {
-            if(treeMesh_m<=0) return 0;
-            // Keep the nominal 3D range at normal FPS, but let trees
-            // reach 50 m independently of the building and grass floor.
-            constexpr float floor=50,low=performance::AdaptiveRange::minScale;
-            const float nominal=std::max(floor,treeMesh_m);
-            if(quality>=1) return nominal*quality;
-            return std::lerp(floor,nominal,std::max(0.f,(quality-low)/(1-low)));
-        }
+        float treeTransition() const { return std::max(250.f,transition(treeMesh_m)); }
         float buildingTransition() const { return transition(1000); }
         float grassTransition() const { return transition(300); }
         // Absolute bounds for generation. The streaming window can move

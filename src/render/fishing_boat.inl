@@ -15,27 +15,25 @@ std::optional<float> EngineScene::pickBoat(Vector3 eye, Vector3 direction) const
 
 std::optional<float> EngineScene::pickTruck(Vector3 eye, Vector3 direction) const {
     if(boat.aboard || truck.driving) return {};
-    auto hit=pickMesh(eye,direction,truckStart,truckEnd);
-    auto pane=pickMesh(eye,direction,truckGlassStart,truckGlassEnd);
-    return pane && (!hit || *pane<*hit) ? pane : hit;
+    const auto hit=pickTruckTarget(eye,direction);
+    return hit ? std::optional{hit->distance} : std::nullopt;
 }
 
 std::optional<EngineScene::FlightHit> EngineScene::pickFlightTarget(Vector3 eye,Vector3 direction) const {
-    if(planetOverview || remoteFlight()) return {};
-    std::optional<FlightHit> closest;
+    if(planetOverview) return {};
+    auto closest=pickTruckTarget(eye,direction);
+    if(remoteFlight()) return closest;
     const auto test=[&](FlightTarget target,size_t first,size_t end) {
         const auto hit=pickMesh(eye,direction,first,end);
         if(hit && (!closest || *hit<closest->distance)) closest=FlightHit{target,*hit};
     };
-    test(FlightTarget::truck,truckStart,truckEnd);
-    test(FlightTarget::truck,truckGlassStart,truckGlassEnd);
     test(FlightTarget::boat,boatStart,boatEnd);
     // The stand and lamp precede the vehicles; the hall and propeller
     // follow them. Use the actual meshes so open doors remain clickable through.
     test(FlightTarget::hangar,0,boatStart);
     test(FlightTarget::hangar,hangarStart,meshVertexCount);
     // Test the same captured geometry even when only the card is drawn.
-    for(int card=hangarCard;card<=boatCard;++card) if(!batches[card].empty()) {
+    for(auto card:{hangarCard,boatCard}) if(!batches[card].empty()) {
         const auto& item=batches[card].front();
         const auto p=item.positionAngle;
         const auto back=MatrixRotateZ(-p.w);
@@ -44,21 +42,22 @@ std::optional<EngineScene::FlightHit> EngineScene::pickFlightTarget(Vector3 eye,
         const auto hit=pickSurface(Vector3Transform(Vector3Subtract(eye,{p.x,p.y,p.z}),back),
                                    Vector3Transform(direction,back),src->mesh);
         if(hit && (!closest || *hit<closest->distance))
-            closest=FlightHit{card==hangarCard ? FlightTarget::hangar : card==truckCard ? FlightTarget::truck :
-                              FlightTarget::boat,*hit};
+            closest=FlightHit{card==hangarCard ? FlightTarget::hangar : FlightTarget::boat,*hit};
     }
     return closest;
 }
 
-void EngineScene::takeControl(FlightTarget target) {
+void EngineScene::takeControl(FlightTarget target,size_t truckId) {
     // A click is not a request to recover either vehicle to its home berth.
-    if(truck.driving && target!=FlightTarget::truck) truck.parkInPlace();
+    switchTruck(target==FlightTarget::truck ? truckId : 0);
+    barrierCenter.reset();
+    if(truck.driving && target!=FlightTarget::truck) leaveTruck();
     if(boat.aboard && target!=FlightTarget::boat) {
         boat.moor();
         fishing.stow();
     }
     if(target==FlightTarget::boat && !boat.aboard) boat.board();
-    if(target==FlightTarget::truck) truck.driving=true;
+    if(target==FlightTarget::truck) truck.board();
 }
 
 std::optional<float> EngineScene::pickMesh(Vector3 eye,Vector3 direction,size_t first,size_t end) const {
@@ -156,9 +155,9 @@ void EngineScene::buildFishingBoat(Mesh& mesh) {
 
     for(float side : {-1.f,1.f}) {
         // Striped sun awning over the forward bench, hardwood stanchions.
-        for(float x:{.08f,1.30f}) {
+        for(float x:Hull::posts) {
             const bool onBench=x>1;
-            const float y=side*(onBench ? Hull::seatHalfWidth(Hull::seats[2])-.045f : .62f);
+            const float y=Hull::postY(x,side);
             rod(mesh,{x,y,onBench?.455f:Hull::floor},{x,y,1.87f-.215f*std::abs(y)},.029f,teak);
             beam(mesh,{x,0,1.87f},{x,side*.79f,1.70f},.03f,.03f,honey);
         }
@@ -221,14 +220,15 @@ void EngineScene::buildFishingBoat(Mesh& mesh) {
         if (fuel->boost) routeTube(mesh,*fuel->boost,1,steel);
         routeTube(mesh,fuel->delivery,1,steel);
     }
-    castBox(mesh,meters(-.13f,0,.06f),meters(.064f,.095f,.054f),red);
+    constexpr auto tank=Hull::tank;
+    castBox(mesh,meters(tank.centre.x,tank.centre.y,tank.centre.z),
+            meters(.5f*tank.size.x,.5f*tank.size.y,.5f*tank.size.z),red);
     rod(mesh,{-.13f,0,.10f},{-.13f,0,.13f},.028f,brass);
     rod(mesh,{-.13f,0,0},{0,0,0},.023f,dark);
     recoilStarter(mesh,boat.pull/boat.pullDuration);
     // Carry the tiller on the casting, clear of the expansion chamber.
-    constexpr std::array<float,3> tillerMount{.026f,-.125f,.045f};
-    rod(mesh,{.026f,-.034f,.045f},tillerMount,.011f,dark);
-    rod(mesh,tillerMount,{-.76f,-.22f,.045f},.018f,steel);
+    rod(mesh,{.026f,-.034f,.045f},Hull::tillerMount,.011f,dark);
+    rod(mesh,Hull::tillerMount,Hull::tillerEnd,.018f,steel);
     rod(mesh,{-.60f,-.20f,.045f},{-.80f,-.225f,.045f},.026f,dark);
     rod(mesh,{.085f,0,0},{boat.shaft-.018f,0,0},.013f,steel);
     for(float x:{.11f,.5f*boat.shaft,boat.shaft-.075f})

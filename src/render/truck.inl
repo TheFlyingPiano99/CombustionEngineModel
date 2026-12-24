@@ -56,7 +56,7 @@ Car::Ground EngineScene::truckSurface(float x,float y) const {
     const bool sheltered=renderWorkshop && !remoteFlight() && x>=hall.aft_m &&
                          x<=hall.fore_m && std::abs(y)<=hall.halfWidth_m;
     const float rain=sheltered ? 0.f : groundRain.film;
-    if(std::abs(x-Car::homeX)<4.2f && std::abs(y-Car::homeY)<2.9f)
+    if(!remoteFlight() && !sailingFrame && std::abs(x-Car::homeX)<4.2f && std::abs(y-Car::homeY)<2.9f)
         return {.height=h+.04f,.saturation=rain,.paved=true,.finish=Ground::concrete};
     // The renderer shows the upper envelope of terrain and overlapping
     // panels. Follow that same envelope through bends and buried toes.
@@ -118,7 +118,8 @@ constexpr float tailpipeRadius=.031f;
 }
 
 void EngineScene::advanceTruck(float seconds,Car::Controls keys) {
-    if(!truck.driving || remoteFlight()) return;
+    // Returning from a distant search may still be rebuilding this frame.
+    if(!truck.driving || !truckInFrame() || (activeTruck && terrainGrid.empty())) return;
     refreshBarriers({truck.x,truck.y},false);
     auto air=weather.valid ? weather.atmosphere() : Atmosphere{};
     air.temperature_C=std::max(-70.f,air.temperature_C);
@@ -126,8 +127,42 @@ void EngineScene::advanceTruck(float seconds,Car::Controls keys) {
         [&](float x,float y){return mappedCoverage(x,y).value_or(0.f);},
         [&](float x,float y){return terrainHeightAt(meters(x,y,0))/unitsPerMeter;}};
     const float before=truck.time;
-    truck.advance(seconds,keys,[&](float x,float y){return truckSurface(x,y);},air,&water,barriers,
-                  tracks.nearby({truck.x,truck.y}));
+    const auto target=truck.winch.target;
+    Car::Tow tow;
+    if(target.kind==Winch::Kind::truck) tow.other=fleet[target.id].parked.get();
+    const auto surface=[&](float x,float y){return truckSurface(x,y);};
+    const bool fine=tracks.nearby({truck.x,truck.y});
+    const auto breaks=truck.winch.snaps;
+    if(target.kind==Winch::Kind::boat) {
+        // Keep the light hull's feedback closely coupled to the steel
+        // line. Integrate the equal/opposite impulse on the launch clock.
+        float remaining=std::min(seconds,.065f);
+        while(remaining>0) {
+            const float dt=std::min(remaining,.008f);
+            tow={};
+            tow.boat=winchEndpoint(target);
+            truck.advance(dt,keys,surface,air,&water,barriers,fine,&tow);
+            if(tow.elapsed>0 && boat.tow) {
+                const auto f=tow.boatImpulse*(1/tow.elapsed);
+                boat.tow->worldForce={f.x,f.y,f.z};
+                advanceLaunch(tow.elapsed,{});
+            }
+            keys.shift=0;
+            keys.lamp=keys.range=keys.toggleAssist=keys.park=false;
+            remaining-=dt;
+        }
+    } else truck.advance(seconds,keys,surface,air,&water,barriers,fine,tow.other ? &tow : nullptr);
+    if(auto* t=tow.other) {
+        if(target.id) fleet[target.id].site=locationAt(meters(t->x,t->y,t->body.z));
+        t->parkedClearance=t->body.z-surface(t->x,t->y).height;
+        fleet[target.id].mesh.clear();
+        shakeTree(t->vegetationImpact);
+    }
+    if(breaks!=truck.winch.snaps) {
+        ++lineBreaks;
+        if(tow.other) tow.other->parkInPlace();
+        disconnectWinch();
+    }
     shakeTree(truck.vegetationImpact);
     if(truck.time>before) advanceTruckExhaust(truck.time-before);
 }
@@ -140,9 +175,9 @@ Matrix EngineScene::ShadowBeam::shadowMatrix(bool relative) const {
 }
 
 #include "render/truck_coachwork.inl"
+#include "render/winch_drum.inl"
 
-void EngineScene::buildTruck(Mesh& mesh) {
-    const auto& t=truck;
+void EngineScene::buildTruck(Mesh& mesh,const Car& t,Mesh& panes) {
     const auto& b=t.body;
     constexpr auto paint=Coachwork::green,trim=Coachwork::brass,iron=Coachwork::iron;
     constexpr Vector4 earth{.225f,.119f,.058f,0};
@@ -162,8 +197,9 @@ void EngineScene::buildTruck(Mesh& mesh) {
     static const Coachwork coach;
     mesh.insert(mesh.end(),coach.body.begin(),coach.body.end());
     Coachwork::controls(mesh,t);
-    truckGlass=coach.panes;
-    for(auto& pane:truckGlass) {
+    buildDrum(mesh,t.winch);
+    panes=coach.panes;
+    for(auto& pane:panes) {
         pane.position=Vector3Scale(Vector3Add(Vector3Transform(pane.position,attitude),{t.x,t.y,b.z}),unitsPerMeter);
         pane.normal=Vector3Transform(pane.normal,attitude);
     }

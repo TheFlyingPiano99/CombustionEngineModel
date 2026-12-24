@@ -96,6 +96,7 @@ namespace workshop_radio {
             Location position;
             spatial::LaunchSound launch;
             tire_audio::Frame tires{};
+            spatial::WinchSound winch{};
         };
 
         explicit Impl(std::filesystem::path path) : directory(std::move(path)), worker([this](std::stop_token stop) {
@@ -126,6 +127,32 @@ namespace workshop_radio {
             Ambience harbor(ambient / "harbor.mp3", .058f), shop(ambient / "metalshop.mp3", .032f);
             static_assert(Receiver::sampleRate==tire_audio::sampleRate);
             tire_audio::Mixer tires(ambient / "tires",decode);
+            const auto drum=decode(ambient/"winch-motor.wav"),snap=decode(ambient/"winch-snap.wav");
+            spatial::Voice recovery(Receiver::sampleRate);
+            size_t crack=snap.size();
+            unsigned breaks=0;
+            float windGain=0,windTarget=0,windPitch=1,pitchTarget=1;
+            // Keep the steady centre of the motor take and overlap the seam.
+            constexpr int fade=Receiver::sampleRate/5;
+            double head=fade;
+            const auto winchSample=[&] {
+                float value=crack<snap.size() ? snap[crack++]/24000.f : 0.f;
+                windGain+=.002f*(windTarget-windGain);
+                if(windGain>.00001f && drum.size()>6*fade) {
+                    windPitch+=.001f*(pitchTarget-windPitch);
+                    const auto end=drum.size()-2*fade;
+                    const auto i=size_t(head);
+                    const auto read=[&](size_t pos) {
+                        return std::lerp(float(drum[pos]),float(drum[pos+1]),float(head-i));
+                    };
+                    float v=read(i);
+                    if(i>=end-fade) v=std::lerp(v,read(i-(end-2*fade)),float(head-(end-fade))/fade);
+                    value+=windGain*v/32768.f;
+                    head+=windPitch;
+                    if(head>=end) head-=end-2*fade;
+                }
+                return recovery.process(value);
+            };
             float ambientGain = 0, targetGain = 0;
             spatial::Voice speaker(Receiver::sampleRate), engineer(Receiver::sampleRate);
             spatial::Voice outboard(Receiver::sampleRate);
@@ -156,6 +183,7 @@ namespace workshop_radio {
                     }
                     auto ears = room.process(mix);
                     ears += tires.process();
+                    ears += winchSample();
                     for (float ear : {ears.left, ears.right})
                         stereo[index++] = static_cast<std::int16_t>(32767 * std::clamp(ear, -1.f, 1.f));
                 }
@@ -201,6 +229,14 @@ namespace workshop_radio {
                 }
                 targetMotor=current.audible && current.launch.firingHz>5 ? .13f+.24f*current.launch.load : 0;
                 tires.update(current.listener,current.audible ? current.tires : tire_audio::Frame{});
+                const auto& w=current.winch;
+                const bool broken=w.breaks!=breaks;
+                breaks=w.breaks;
+                if(current.audible && (w.running || broken)) recovery.place(current.listener,w.position);
+                if(!current.audible) crack=snap.size();
+                else if(broken) crack=0;
+                windTarget=current.audible && w.running ? .84f+.65f*w.load : 0.f;
+                pitchTarget=std::clamp(.50f+3.6f*w.rate,.5f,1.3f);
                 harbor.place(current.listener, current.listener.quay);
                 shop.place(current.listener, current.listener.bench);
                 targetGain = current.audible ? current.ambience : 0;
@@ -292,10 +328,10 @@ namespace workshop_radio {
     void Player::update(bool on, bool audible, float frequency_kHz, float supply, float volume,
                         spatial::Listener listener, float ambience, workshop::SpeechCue speech,
                         bool live, bool isFM, Location location, spatial::LaunchSound launch,
-                        const tire_audio::Frame& tires) {
+                        const tire_audio::Frame& tires, spatial::WinchSound winch) {
         const std::scoped_lock lock(impl->mutex);
         impl->controls = {on, audible, frequency_kHz, supply, volume, listener, ambience, speech,
-                          live, isFM, location, launch, tires};
+                          live, isFM, location, launch, tires, winch};
     }
     Dial Player::directory(Location receiver) const { return impl->stream.directory(receiver); }
     std::string Player::message() const {

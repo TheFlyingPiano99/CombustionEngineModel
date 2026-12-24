@@ -1,5 +1,5 @@
 #pragma once
-#include "layout/layout_mass.hpp"
+#include "mechanics/vehicle_mass.hpp"
 #include <raymath.h>
 #include <vector>
 
@@ -102,31 +102,27 @@ struct LaunchHull {
         return .85f*span-.025f;
     }
 
+    static constexpr vehicle_mass::Tank tank{{-.13f,0,.06f},{.128f,.19f,.108f}};
+    static constexpr std::array<float,3> tillerMount{.026f,-.125f,.045f},tillerEnd{-.76f,-.22f,.045f};
+    static constexpr float posts[]{.08f,1.30f};
+    static float postY(float x,float side) {
+        return side*(x>1 ? seatHalfWidth(seats[2])-.045f : .62f);
+    }
+
+    vehicle_mass::Parts dry;
     float mass{}, rollInertia{}, pitchInertia{}, yawInertia{};
     Vector3 cg{};
 
-    // Estimate a timber launch, not a hollow box displacing its entire beam.
-    // Use the layout's engine mass (already includes the shaft) and the
-    // fitted blades. The separate longitudinal inertia of each panel is
-    // retained when shifting all the moments back to the loaded centre.
-    void weigh(const MassProperties<float>& engine, float shaft, float blades, float fuel) {
-        MassProperties<float> m;
-        constexpr float timber=540, planking=.016f;
-        // Integrate each timber triangle once. The lining is the back
-        // of the planking, not another layer of structural mass.
-        for (const auto& p : panels()) {
-            if (p.finish==Finish::lining) continue;
-            const auto ab=Vector3Subtract(p.b,p.a), ac=Vector3Subtract(p.c,p.a);
-            const float area=.5f*Vector3Length(Vector3CrossProduct(ab,ac));
-            const float kg=timber*area*(p.finish==Finish::sole?.012f:planking);
-            const auto c=Vector3Scale(Vector3Add(Vector3Add(p.a,p.b),p.c),1.f/3);
-            Vector3 variance{};
-            for (const auto v : {p.a,p.b,p.c}) {
-                const auto r=Vector3Subtract(v,c);
-                variance=Vector3Add(variance,Vector3Multiply(r,r));
-            }
-            const auto d=Vector3Scale(variance,kg/12);
-            m.add(kg,{c.x,c.y,c.z},{d.y+d.z,d.x+d.z,d.x+d.y});
+    // Integrate the loft and outfit once per installation. The inner
+    // lining is the back of the planking, not another layer of timber.
+    static vehicle_mass::Parts structure() {
+        vehicle_mass::Parts m;
+        constexpr float timber=540;
+        const auto point=[](Vector3 v){return linearalgebra::Vec3{v.x,v.y,v.z};};
+        for(const auto& p:panels()) {
+            if(p.finish==Finish::lining) continue;
+            vehicle_mass::panel(m,timber,p.finish==Finish::sole?.012f:.016f,
+                                point(p.a),point(p.b),point(p.c));
         }
         for (size_t i=1;i<std::size(lines);++i) {
             const auto a=lines[i-1], b=lines[i];
@@ -136,28 +132,42 @@ struct LaunchHull {
         m.add(10,{transom,0,.32f}); // motor bracket and transom reinforcement
         for (float x : seats) {
             const float reach=seatHalfWidth(x);
-            const float across=7*reach*reach/3;
-            m.add(7,{x,0,.38f},{across,.05f,across+.05f});
+            // 25 mm hardwood top with a deeper edge and two legs.
+            layout_mass::addBox(m,timber,{x,0,.42f},{.145f,reach,.0125f});
+            for(float side:{-1.f,1.f})
+                layout_mass::addBox(m,timber,{x,side*.78f*reach,.27f},{.11f,.031f,.12f});
         }
-        m.add(14,{.69f,0,1.6f},{4,4,6}); // canvas and supports
-        m.add(26,{.65f,.12f,.34f}); // ice chest, tackle and anchor
-        m.add(78,{-.65f,0,.72f},{7,8,4}); // seated operator
-        const auto& c=engine.centre_m;
-        // The motor's local +x points aft. Remove its origin offset before
-        // applying the parallel-axis theorem again at the transom.
-        auto own=engine.momentOfInertia_kgm2;
-        for (int i=0;i<3;++i) {
-            const float a=c[(i+1)%3], b=c[(i+2)%3];
-            own[i]=std::max(0.f,own[i]-engine.mass_kg*(a*a+b*b));
+        layout_mass::addRod(m,timber,{1.65f,0,.14f},{1.65f,0,2.52f},.028f);
+        // Use the same tapered awning supports and fender stations as the mesh.
+        for(float side:{-1.f,1.f}) {
+            for(float x:posts) {
+                const float y=postY(x,side);
+                layout_mass::addRod(m,timber,{x,y,x>1?.455f:floor},{x,y,1.87f-.215f*std::abs(y)},.029f);
+                layout_mass::addRod(m,timber,{x,0,1.87f},{x,side*.79f,1.70f},.018f);
+            }
+            for(float x:{-.93f,.58f}) m.add(.65f,{x,side*(station(x).width+.08f),.25f});
+            // 650 g/m² canvas, including the vertical valance.
+            const float kg=.65f*1.52f*(std::hypot(.8f,.17f)+.13f);
+            vehicle_mass::box(m,kg,{.7f,.45f*side,1.79f},{1.52f,.8f,.3f});
         }
-        m.add(engine.mass_kg,{transom-c[0],-c[1],pivot+c[2]},own);
-        m.add(blades,{transom-shaft,0,pivot});
-        m.add(fuel,{transom+.13f,0,pivot+.06f});
-        mass=m.mass_kg;
-        cg={m.centre_m[0],m.centre_m[1],m.centre_m[2]};
-        rollInertia=m.momentOfInertia_kgm2[0]-mass*(cg.y*cg.y+cg.z*cg.z);
-        pitchInertia=m.momentOfInertia_kgm2[1]-mass*(cg.x*cg.x+cg.z*cg.z);
-        yawInertia=m.momentOfInertia_kgm2[2]-mass*(cg.x*cg.x+cg.y*cg.y);
+        m.add(1.3f,{.12f,0,1.53f}); // lantern and hanger
+        vehicle_mass::box(m,26,{.65f,.12f,.34f},{.7f,.76f,.38f}); // chest and gear
+        return m;
+    }
+
+    void weigh(const vehicle_mass::Parts& drive,Vector3 position,Matrix rotation,float fuel,float capacity,bool aboard) {
+        auto m=vehicle_mass::crewed(dry,{-.65f,0,.72f},aboard);
+        auto motor=drive;
+        tank.addFuel(motor,fuel,capacity);
+        vehicle_mass::attach(m,motor,{position.x,position.y,position.z},
+            {{rotation.m0,rotation.m1,rotation.m2,rotation.m4,rotation.m5,rotation.m6,
+              rotation.m8,rotation.m9,rotation.m10}});
+        const auto [kg,c,j]=vehicle_mass::balance(m);
+        mass=kg;
+        cg={c.x,c.y,c.z};
+        rollInertia=j.x;
+        pitchInertia=j.y;
+        yawInertia=j.z;
     }
 };
 }

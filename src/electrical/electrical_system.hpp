@@ -177,6 +177,7 @@ public:
         terminalVoltages.assign(devices.size() * 2, T(0));
         deviceCurrents.assign(devices.size(), T(0));
         filaments.assign(devices.size(), Filament{});
+        accessoryMotors.assign(devices.size(), MotorLoad{});
         motorSpeeds.assign(devices.size(), T(0));
         wireCurrents.assign(wires.size(), T(0));
         generatorOnline = false;
@@ -201,18 +202,30 @@ public:
     // filament has its own pair of terminals, switch and thermal history.
     void setFilament(std::size_t device,T ratedWatts,bool closed) {
         if(devices.at(device).role!=ElectricDeviceRole::accessoryLoad ||
-           !(ratedWatts>T(0)) || !std::isfinite(ratedWatts))
+           accessoryMotors[device].resistance>0 || !(ratedWatts>T(0)) || !std::isfinite(ratedWatts))
             throw std::invalid_argument("A lamp needs an accessory terminal and positive rated power");
         auto& bulb=filaments[device];
         bulb.watts=ratedWatts;
         bulb.contact.set(closed);
     }
+    // Series armature behind a contactor. The overrunning clutch prevents regeneration.
+    void setAccessoryMotor(std::size_t device,T resistance,T emf,bool closed) {
+        if(devices.at(device).role!=ElectricDeviceRole::accessoryLoad || filaments[device].watts>0 ||
+           !(resistance>0) || !(emf>=0) || !std::isfinite(resistance+emf))
+            throw std::invalid_argument("Invalid accessory motor terminal or load");
+        auto& m=accessoryMotors[device];
+        m.resistance=resistance;
+        m.emf=emf;
+        m.contact.set(closed);
+    }
+    T motorDraw(std::size_t device) const { return std::max(T(0),-deviceCurrents.at(device)); }
     void switchOff() {
         batteryMaster = generatorField = false;
         groundPower.set(false);
         field = T(0);
         roleSwitch.fill(engine_components::Switch{false});
         for(auto& bulb:filaments) bulb.contact.set(false);
+        for(auto& motor:accessoryMotors) motor.contact.set(false);
     }
     void setBatteryCharge(T fraction) { charge = std::clamp(fraction, T(0), T(1)); }
 
@@ -353,6 +366,10 @@ public:
             const auto role = devices[i].role;
             status.devices.push_back({role, voltages[i], deviceCurrents[i], energised[i], isSwitchable(role),
                                       getLoadSwitch(role), motorSpeeds[i]});
+            if(const auto& motor=accessoryMotors[i];motor.resistance>0) {
+                status.devices.back().switchable=true;
+                status.devices.back().switchedOn=motor.contact.closed();
+            }
             const auto& bulb=filaments[i];
             if(bulb.watts>0) {
                 auto& d=status.devices.back();
@@ -414,7 +431,8 @@ private:
     }
 
     bool isMotor(std::size_t i) const {
-        return isPump(devices[i].role) || (devices[i].role == ElectricDeviceRole::starterMotor && winding);
+        return accessoryMotors[i].contact.closed() || isPump(devices[i].role) ||
+               (devices[i].role == ElectricDeviceRole::starterMotor && winding);
     }
 
     T batteryEmf_V() const {
@@ -561,7 +579,9 @@ private:
                 break;
             case ElectricDeviceRole::accessoryLoad: {
                 const auto& bulb=filaments[i];
-                if(bulb.watts==0) addDevice(i,nominal*nominal/T(60)); // standard workshop resistor
+                if(const auto& m=accessoryMotors[i];m.resistance>0) {
+                    if(m.contact.closed() && !motorOpen[i]) addDevice(i,m.resistance,m.emf);
+                } else if(bulb.watts==0) addDevice(i,nominal*nominal/T(60)); // standard workshop resistor
                 else if(bulb.contact.closed())
                     addDevice(i,nominal*nominal/bulb.watts*(T(.1)+T(.9)*bulb.temperature));
                 break;
@@ -637,6 +657,11 @@ private:
         engine_components::Switch contact{false};
     };
     std::vector<Filament> filaments;
+    struct MotorLoad {
+        T resistance{},emf{};
+        engine_components::Switch contact{false};
+    };
+    std::vector<MotorLoad> accessoryMotors;
     std::array<engine_components::Switch, electricDeviceRoleCount> roleSwitch{};
     double charge; // Lamp discharge per combustion step is smaller than a float ULP.
     T starterStallTorque_Nm = T(0);

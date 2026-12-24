@@ -242,9 +242,39 @@ int main(int argc,char** argv) try {
         require(coast.load.wet==0 && coast.rpm==0 && crest>.001f && trough<-.001f,
                 "The hull alone must produce a bow wave and drawdown with the screw dry");
     }
+    const auto empty=b.hull;
+    {
+        auto heavy=d;
+        heavy.design.pistonMass_kg+=.5f;
+        Boat refit;
+        refit.install(heavy);
+        require(std::abs(refit.hull.mass-empty.mass-.5f*b.layout->cylinders.size())<.002f &&
+                refit.hull.cg.x<empty.cg.x && refit.hull.pitchInertia>empty.pitchInertia,
+                "A heavier stern motor must affect the launch at spawn, before any water steps");
+        refit.install(d);
+        require(std::abs(refit.hull.mass-empty.mass)<.001f && Vector3Distance(refit.hull.cg,empty.cg)<.0001f,
+                "A refit replaces, rather than accumulates, the previous mass distribution");
+    }
+    b.board();
     std::cout<<"Hull: "<<b.hull.mass<<" kg, yaw inertia "<<b.hull.yawInertia<<std::endl;
+    require(std::abs(b.hull.mass-empty.mass-vehicle_mass::operatorKg)<.001f &&
+            b.hull.cg.z>empty.cg.z && b.hull.cg.x<empty.cg.x,"Boarding must add the operator at the helm");
     require(b.hull.mass>300 && b.hull.mass<400 && b.hull.yawInertia>450,
             "Include structure, outfitting, operator and motor in the mass distribution");
+    // Steering swivels the shaft, propeller and tank as one assembly;
+    // a dry stationary motor must not gain or lose mass when it turns.
+    Boat steering;
+    steering.install(d);
+    steering.board();
+    const auto straight=steering.hull;
+    for(int i=0;i<20;++i) steering.advance(.02f,{.steer=1});
+    require(std::abs(steering.hull.mass-straight.mass)<.001f &&
+            std::abs(steering.hull.cg.y-straight.cg.y)>.0001f &&
+            std::abs(steering.hull.rollInertia-straight.rollInertia)>.01f,
+            "The live motor transform must move the CG and rotate its inertia");
+    steering.moor();
+    require(std::abs(steering.hull.mass-empty.mass)<.001f &&
+            Vector3Distance(steering.hull.cg,empty.cg)<.0001f,"Mooring removes the operator and centres the motor");
     Boat idle;
     idle.install(d);
     idle.updateWeather(1800000000.);
@@ -263,6 +293,7 @@ int main(int argc,char** argv) try {
     idle.board();
     idle.updateWeather(7);
     require(idle.roll==lastRoll && idle.water.time==1.5f,"Boarding should preserve pose and wave phase");
+    const float fullMass=idle.hull.mass;
     float minRoll=0,maxRollAtIdle=0;
     for (int i=0;i<650;++i) {
         idle.advance(.02f,{.trim=i>=100?1.f:0.f,.pull=i==0});
@@ -275,10 +306,36 @@ int main(int argc,char** argv) try {
              <<" m/s, mount twist range "<<maxRollAtIdle-minRoll<<" rad"<<std::endl;
     require(idle.throttle==0 && idle.load.wet==1 && idle.rpm>500 && idle.load.thrust>0 &&
             idle.load.thrust<22 && idle.groundSpeed()<.45f,"Idle must keep firing without strong thrust");
+    require(idle.hull.mass<fullMass,"Fuel consumed by the marine engine must leave the boat's mass budget");
     require(minRoll<0 && maxRollAtIdle>0 && maxRollAtIdle-minRoll<.2f &&
             idle.water.time>14,"Elastic engine twist and live CFD must take over after boarding");
-    b.board();
+    // A heavier stern changes the still-water equilibrium. Isolate wave
+    // response from settling, engine vibration and that static trim.
+    const auto motion=[&](workshop::Breeze wind) {
+        Boat boat;
+        boat.install(d);
+        boat.water.weather(0,true,wind);
+        boat.board();
+        std::array<Vector3,100> samples;
+        for(auto& sample:samples) {
+            boat.advance(.02f,{});
+            sample={boat.heave,boat.roll,boat.pitch};
+        }
+        return samples;
+    };
+    const auto calm=motion({0,0}),swell=motion({3,5});
     float minHeave=1,maxHeave=-1,maxRoll=0,maxPitch=0;
+    for(size_t i=0;i<calm.size();++i) {
+        const auto delta=Vector3Subtract(swell[i],calm[i]);
+        minHeave=std::min(minHeave,delta.x);
+        maxHeave=std::max(maxHeave,delta.x);
+        maxRoll=std::max(maxRoll,std::abs(delta.y));
+        maxPitch=std::max(maxPitch,std::abs(delta.z));
+    }
+    std::cout<<"Hull: wave heave range "<<maxHeave-minHeave<<" m, max roll "<<maxRoll<<" rad, max pitch "
+             <<maxPitch<<" rad"<<std::endl;
+    require(maxHeave-minHeave>.02f && maxRoll>.01f && maxPitch>.01f, "Wave-driven heave, roll and pitch");
+
     bool partial=false;
     for(int i=0;i<450;++i){
         Boat::Controls k;
@@ -287,19 +344,14 @@ int main(int argc,char** argv) try {
         k.trim=i>100 && i<175;
         k.steer=i>320 && i<410 ? -1.f : 0.f;
         b.advance(.02f,k);
-        if (i<100) {
-            minHeave=std::min(minHeave,b.heave);
-            maxHeave=std::max(maxHeave,b.heave);
-            maxRoll=std::max(maxRoll,std::abs(b.roll));
-            maxPitch=std::max(maxPitch,std::abs(b.pitch));
-        }
+
         partial |= b.load.wet>0 && b.load.wet<1;
         if(i==90) require(b.rpm>1000 && b.load.wet==0,"Dry pull start");
     }
     std::cout<<"RPM "<<b.rpm<<" speed "<<b.speed<<" m/s, thrust "<<b.load.thrust<<" N, inlet "<<b.inletSpeed
              <<", heading "<<b.heading<<std::endl;
     require(partial && b.load.wet==1 && b.load.torque>0 && b.speed>1 && b.rpm>1000,"Sustained propulsion");
-    require(maxHeave-minHeave>.02f && maxRoll>.01f && maxPitch>.01f, "Wave-driven heave, roll and pitch");
+
     require(b.heading<1.4f && b.heading>.85f,"Turn under helm without pivoting in place");
     require(b.inletSpeed>0 && std::abs(b.inletSpeed-b.speed*std::cos(b.steer)*std::cos(b.tilt))>.001f,
             "The screw must see local flow and yaw, not just hull speed");

@@ -1138,15 +1138,6 @@ namespace {
                 return rows;
             }
             std::vector<DialogControl> rows{
-                {DialogKind::slider, "TREE RANGE", format("%.0f M", settings.scenery.trees_m),
-                    settings.scenery.trees_m, 0, 14000,
-                    [](Settings& s, EngineControlInput&, float v) { s.scenery.trees_m=v; }, 100},
-                {DialogKind::slider, "3D TREES", format("%.0f M", settings.scenery.treeMesh_m),
-                    settings.scenery.treeMesh_m, 0, 1000,
-                    [](Settings& s, EngineControlInput&, float v) { s.scenery.treeMesh_m=v; }, 50},
-                {DialogKind::slider, "BUILDING RANGE", format("%.0f M", settings.scenery.buildings_m),
-                    settings.scenery.buildings_m, 0, view_settings::Scenery::maxBuilding_m,
-                    [](Settings& s, EngineControlInput&, float v) { s.scenery.buildings_m=v; }, 100},
                 {DialogKind::button, "FLY TO", "SEARCH PLACES...", 0, 0, 1,
                     [](Settings&, EngineControlInput& input, float) { input.openPlaceSearch = true; }},
             };
@@ -1184,14 +1175,9 @@ namespace {
                         input.workshopLocationChange = 1;
                     }},
             });
-            rows.insert(rows.end(),{
-                {DialogKind::slider, "MINIMUM FPS", format("%.0f", settings.scenery.minimumFps),
-                    settings.scenery.minimumFps, 15, 59,
-                    [](Settings& s, EngineControlInput&, float v) { s.scenery.minimumFps=v; }, 1},
-                {DialogKind::slider, "MIN 3D RANGE", format("%.0f M", settings.scenery.minimumMesh_m),
-                    settings.scenery.minimumMesh_m, 0, 1000,
-                    [](Settings& s, EngineControlInput&, float v) { s.scenery.minimumMesh_m=v; }, 25},
-            });
+            rows.push_back({DialogKind::slider, "MINIMUM FPS", format("%.0f", settings.scenery.minimumFps),
+                settings.scenery.minimumFps, 15, 59,
+                [](Settings& s, EngineControlInput&, float v) { s.scenery.minimumFps=v; }, 1});
             return rows;
         }
         if (dialog == editorDialog) {

@@ -86,10 +86,12 @@ struct Coachwork {
             tube(body,a,b,r,r,color,true,sides);
         };
         // Riveted chassis, tapered bonnet, centre hinge and radiator shell.
-        for(float side:{-1.f,1.f})
-            box(body,{-.24f,side*.37f,.81f},{2.67f,.065f,.115f},iron);
-        for(float x:{-2.84f,-1.34f,.1f,1.1f,2.31f})
-            box(body,{x,0,.81f},{.08f,.48f,.09f},iron);
+        truck_structure::members([&](auto c,auto half,float,truck_structure::Finish finish) {
+            using Finish=truck_structure::Finish;
+            const auto color=finish==Finish::iron?iron:finish==Finish::oak?oak:
+                             finish==Finish::light?piping:Vector4{.392f,.189f,.081f,0};
+            box(body,{c.x,c.y,c.z},{half.x,half.y,half.z},color);
+        });
         press({0,0,1.25f},green,{{.96f,.655f,.36f,.18f},{1.17f,.626f,.34f,.17f},
               {2.28f,.51f,.257f,.136f},{2.38f,.51f,.25f,.13f}},forward);
         bar({1,0,1.612f},{2.35f,0,1.504f},.014f,brass);
@@ -209,16 +211,23 @@ struct Coachwork {
         bar({.497f,-.142f,.95f},{.454f,-.142f,1.27f},.017f,iron);
         sphere(body,{.454f,-.142f,1.27f},.036f,oak,10,6);
 
-        // Separate plank ends, weathered boards, steel bindings and tailgate hardware.
-        for(float s:{-1.f,1.f}) box(body,{-1.75f,.63f*s,.987f},{1.334f,.052f,.069f},iron);
-        for(int j=-5;j<=5;++j)
-            box(body,{-1.75f,j*.194f,1.078f},{1.35f,.096f,.041f},j%3 ? oak : piping);
-        for(int j=0;j<4;++j) {
-            const auto board=j%2 ? oak : Vector4{.392f,.189f,.081f,0};
-            const float z=1.201f+.15f*j;
-            for(float end:{-3.05f,-.45f}) box(body,{end,0,z},{.043f,1.07f,.069f},board);
-            for(float s:{-1.f,1.f}) box(body,{-1.75f,s*1.034f,z},{1.25f,.04f,.069f},board);
+        // Recovery shackles. Pin centres are also the physical tow points.
+        for(const auto& eye:Winch::eyes) {
+            const Vector3 p{eye.x,eye.y,eye.z};
+            const bool bumper=std::abs(eye.x)>2.7f;
+            const auto out=bumper ? Vector3{std::copysign(1.f,p.x),0,0} :
+                           p.y ? Vector3{0,std::copysign(1.f,p.y),0} : Vector3{0,0,-1};
+            const auto axis=bumper ? Vector3{0,.041f,0} : Vector3{.041f,0,0};
+            const auto base=Vector3Subtract(p,Vector3Scale(out,.078f));
+            if(!bumper && !p.y) bar(base,{p.x,0,.78f},.036f,dark);
+            if(p.x<0 && p.y) bar(base,{p.x,.63f*out.y,.986f},.037f,dark);
+            for(float side:{-1.f,1.f}) {
+                const auto offset=Vector3Scale(axis,side);
+                bar(Vector3Add(base,offset),Vector3Add(p,offset),.021f,iron);
+            }
+            bar(Vector3Subtract(p,axis),Vector3Add(p,axis),.017f,brass);
         }
+        // Steel bindings and tailgate hardware.
         for(float s:{-1.f,1.f}) {
             for(float x:{-.49f,-1.34f,-2.16f,-3.02f}) {
                 box(body,{x,s*1.088f,1.37f},{.047f,.035f,.405f},dark);
