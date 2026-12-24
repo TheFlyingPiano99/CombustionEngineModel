@@ -64,10 +64,6 @@ void EngineScene::selectGrass(Vector3 eye,const std::array<Vector4,4>& planes,bo
         return result;
     };
     const float snow=localSnowLine_m()*u;
-    // A 32 mm blade projects to ~1.5 pixels at the first transition,
-    // half a pixel at the next. The geometric mesh/card floor stays intact.
-    const float bladeScale=std::clamp(lastRanges.grassProjection*.032f/67.5f*
-                                      std::min(1.f,lastRanges.quality),.25f,1.f);
     // Project the frustum onto the ground plane without assuming a ground
     // height. Pair each lower bound on Z with each upper bound to eliminate
     // Z. Looking straight down (no upper bounds) correctly keeps every row.
@@ -110,6 +106,18 @@ void EngineScene::selectGrass(Vector3 eye,const std::array<Vector4,4>& planes,bo
             }
             cache.origin={float(cx),float(cy)};
         }
+        // Adjacent patches and successive camera selections reuse the
+        // same grid corners. In particular don't invert the native DEM
+        // projection five times per visible patch on every 2 m of travel.
+        auto& heights=grassHeights[layer];
+        const bool cached=terrainBack && !warm;
+        const int pitch=cacheSide+1;
+        if(cached && (heights.revision!=terrainGeneration || heights.z.empty() ||
+                      heights.origin.x!=cache.origin.x || heights.origin.y!=cache.origin.y)) {
+            heights.z.assign(pitch*pitch,world::missingElevation);
+            heights.revision=terrainGeneration;
+            heights.origin=cache.origin;
+        }
         std::array<float,outerSide> xs,ys;
         for(int i=0;i<2*radius+2;++i) {
             xs[i]=terrainIndex((cx+i-radius)*step-gridCenter.x);
@@ -141,7 +149,15 @@ void EngineScene::selectGrass(Vector3 eye,const std::array<Vector4,4>& planes,bo
                 const float px=x*step,dx=px+.5f*step-eye.x;
                 const float horizontal=dx*dx+dy*dy;
                 if(horizontal>reach*reach*u*u) continue;
-                const auto a=sample(xs[i],ys[j]);
+                const auto corner=[&](int a,int b) {
+                    const int col=mx+a-i,row=my+b-j;
+                    if(!cached || col<0 || row<0) return sample(xs[a],ys[b]);
+                    auto& z=heights.z[row*pitch+col];
+                    if(!std::isfinite(z)) z=sample(xs[a],ys[b]).z;
+                    // The worker has already populated the coverage masks.
+                    return Vector3{0,0,z};
+                };
+                const auto a=corner(i,j);
                 const float dz=a.z-eye.z;
                 const float distance=std::sqrt(horizontal+dz*dz)/u;
                 if(!warm) {
@@ -155,13 +171,13 @@ void EngineScene::selectGrass(Vector3 eye,const std::array<Vector4,4>& planes,bo
                     const int gx=coarse ? x : (x>>2),gy=coarse ? y : (y>>2);
                     const int left=coarse ? i : i-(x&3),bottom=coarse ? j : j-(y&3);
                     if(left<0 || bottom<0 || xs[left]<0 || ys[bottom]<0) continue;
-                    const float z=coarse ? a.z : sample(xs[left],ys[bottom]).z;
+                    const float z=coarse ? a.z : corner(left,bottom).z;
                     const Vector3 center{(20*gx+10)*u,(20*gy+10)*u,z};
                     const unsigned hash=world::mixBits(unsigned(gx)*73856093u ^ unsigned(gy)*19349663u);
                     const float change=(976.f+(hash&63))*u;
                     if((Vector3DistanceSqr(center,eye)>=change*change)!=coarse) continue;
                 }
-                const auto b=sample(xs[i+1],ys[j]),c=sample(xs[i+1],ys[j+1]),d=sample(xs[i],ys[j+1]);
+                const auto b=corner(i+1,j),c=corner(i+1,j+1),d=corner(i,j+1);
                 if(bits==unknown) {
                     bits=0;
                     for(int k=0;k<16;++k) {
@@ -173,14 +189,9 @@ void EngineScene::selectGrass(Vector3 eye,const std::array<Vector4,4>& planes,bo
                 }
                 constexpr auto mask=0xffffffu;
                 const Instance patch{{px,py,float(bits&mask),float(bits>>24)},{a.z,b.z,c.z,d.z}};
-                const auto stagger=world::mixBits(unsigned(x)*73856093u ^ unsigned(y)*19349663u);
                 const bool uniform=bits==0x6db6db6db6dbULL || bits==0xffffffffffffULL;
-                const float ribbonRange=38.f+2*(stagger&7);
                 const auto model=coarse ? (uniform ? grassFar : grassFarEdge) :
-                                 distance<ribbonRange*bladeScale ? grassClose :
-                                 distance<3*ribbonRange*bladeScale ? grassBlade :
-                                 distance<3*ribbonRange ? grassBunch :
-                                 distance<lastRanges.grassTransition() ? grassCluster :
+                                 distance<lastRanges.grassTransition() ? grassClose :
                                  distance<400 || !uniform ? grassTuft : grassCard;
                 batches[model].push_back(patch);
             }
@@ -202,22 +213,6 @@ void EngineScene::grassModels(std::array<Mesh,lodCount>& models) {
         };
         smoothQuad(blades,v(-1,0),v(1,0),v(.65f,.52f),v(-.65f,.52f));
         blades.insert(blades.end(),{v(-.65f,.52f),v(.65f,.52f),v(0,1)});
-        // The middle band keeps every root and animated tip. A slightly
-        // wider base matches the projected area of the articulated ribbon.
-        auto& simple=models[grassBlade];
-        simple.insert(simple.end(),{v(-1.17f,0),v(1.17f,0),v(0,1)});
-        // Keep 25 animated groups in every stratum when individual blades
-        // become subpixel, before the larger 4-per-stratum clumps.
-        if(i<400) {
-            auto& bunch=models[grassBunch];
-            bunch.insert(bunch.end(),{v(-3,0),v(3,0),v(0,1)});
-        }
-        // A clump shares a bending tip between neighbouring blades in
-        // the last geometric band, before transitioning to atlas views.
-        if(i<64) {
-            auto& cluster=models[grassCluster];
-            cluster.insert(cluster.end(),{v(-7,0),v(7,0),v(0,1)});
-        }
     }
     const auto cards=[&](SceneryLod model,int count,float span) {
         for(int y=0;y<count;++y) for(int x=0;x<count;++x) {

@@ -3,7 +3,7 @@ Vector3 EngineScene::truckPosition() const {
 }
 
 namespace {
-bool routeAt(const world::MapTile& tile,Vector2 p,float clearance=0) {
+bool routeAt(const world::MapTile& tile,Vector2 p,float clearance=0,bool* onRoute=nullptr) {
     using Routes=world::mvt::Routes;
     using Tile=world::MapTile;
     const auto& data=tile.transport;
@@ -21,11 +21,12 @@ bool routeAt(const world::MapTile& tile,Vector2 p,float clearance=0) {
     for(unsigned i=0;i<(bin&255);++i) {
         unsigned at=data[(bin>>8)+i],flags=data[at+2];
         const bool soft=(flags&(256|Routes::soft))!=0;
-        if(clearance==0 && soft && !paved) continue;
+        if(!onRoute && clearance==0 && soft && !paved) continue;
         auto a=Routes::unpack(data[at]),b=Routes::unpack(data[at+1]);
         Vector2 d{b.x-a.x,b.y-a.y},q{p.x-a.x,p.y-a.y};
         float t=std::clamp(Vector2DotProduct(q,d)/std::max(.0001f,Vector2LengthSqr(d)),0.f,1.f);
         if(Vector2Distance(q,Vector2Scale(d,t))*scale<=(flags&255)*.5f+clearance) {
+            if(onRoute) *onRoute=true;
             if(clearance>0 || !soft) return true;
             paved=false;
         }
@@ -61,17 +62,20 @@ Car::Ground EngineScene::truckSurface(float x,float y) const {
     }
     if(onDeck) return {support,rain,true};
     auto geo=locationAt(pos);
+    bool mapped=false,onRoute=false;
     const auto pavement=[&](const world::MapWindow& maps,int zoom) {
         auto key=world::tileFor(geo,zoom);
         const auto& tile=maps[world::MapTile::slot(key)];
         if(!tile || tile->key!=key) return false;
         const auto uv=world::tileUv(key,geo);
-        return routeAt(*tile,{float(uv[0]*world::MapTile::side),float(uv[1]*world::MapTile::side)});
+        if(zoom==13) mapped=true;
+        return routeAt(*tile,{float(uv[0]*world::MapTile::side),float(uv[1]*world::MapTile::side)},0,&onRoute);
     };
     bool near=false;
     if(const float depth=bottomDepth(geo,near);depth>0) return {h-depth,.62f,false,false,depth,true};
     if(pavement(mapWindow,13) || pavement(buildingWindow,14)) return {h,rain,true,false,0,near};
-    return {h,Mud::moisture(x,y,rain),false,false,0,near};
+    const float bump=mapped && !onRoute ? Mud::roughness(x,y) : 0.f;
+    return {h+bump,Mud::moisture(x,y,rain),false,false,0,near};
 }
 
 namespace {
@@ -198,17 +202,29 @@ void EngineScene::buildTruck(Mesh& mesh) {
         const float span=axle.halfSpan();
         bar({dx,span,axle.heightAt(span)},{dx,-span,axle.heightAt(-span)},.064f,iron);
         bar({dx,.14f,axle.heightAt(.14f)},{dx,-.14f,axle.heightAt(-.14f)},.161f,iron);
-        bar({0,0,b.z+.71f},{dx,0,z},.046f,steel);
+        const auto chassis=[&](Vector3 local) {
+            return Vector3Add(Vector3Transform(local,tilt),{0,0,b.z});
+        };
+        bar(chassis({0,0,.68f}),{dx,0,z},.046f,steel);
         for(int i=0;i<2;++i) {
-            float dy=Car::lateral(i)*.76f;
+            const float dy=i ? -.37f : .37f;
             const float seat=axle.lateral(i)*.76f;
-            Vector3 hub{dx,seat,axle.heightAt(seat)};
-            for(float end:{-1.f,1.f}) {
-                auto eye=Vector3Transform({dx+end*.59f,dy,.746f},tilt);
-                eye.z+=b.z;
-                bar(hub,eye,.034f,steel);
+            const Vector3 hub{dx,seat,axle.heightAt(seat)};
+            // Limit only the visible hardware, never the wheel travel. Clip
+            // against the *tilted* chassis underside even at full bump.
+            auto lower=Vector3Transform(Vector3Subtract(hub,{0,0,b.z}),MatrixTranspose(tilt));
+            lower.z=std::min(lower.z,.625f);
+            auto foot=chassis(lower);
+            for(float end:{-1.f,1.f})
+                bar(foot,chassis({dx+end*.59f,dy,.68f}),.034f,steel);
+            auto eye=chassis({dx+.14f,dy,.64f});
+            bar(eye,chassis({dx+.14f,dy,.695f}),.048f,iron);
+            const float length=Vector3Distance(foot,eye);
+            if(length>.005f) {
+                auto collar=Vector3Lerp(foot,eye,std::min(.72f,.30f/length));
+                bar(foot,collar,.047f,iron);
+                bar(collar,eye,.023f,steel);
             }
-            bar(hub,{dx+.21f,dy,b.z+.89f},.047f,iron);
         }
         place(first,yaw,{t.x,t.y,0});
         for(int i=0;i<2;++i) {

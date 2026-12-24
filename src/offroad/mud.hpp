@@ -27,6 +27,11 @@ public:
     static constexpr float density_kgpm3 = 1650, yieldStress_Pa = 45000, cohesion_Pa = 11500;
     static constexpr float internalFrictionAngle_rad = .46f, thixotropyTime_s = 18;
 
+    // Metre-space height field; its analytic gradient is used in engine_scene.frag.
+    static float roughness(float x,float y) {
+        return .022f*std::sin(.85f*x+1.31f*y)*std::sin(1.76f*x-.63f*y)
+             + .008f*std::sin(3.41f*x+2.17f*y);
+    }
     static float moisture(float x, float y, float rain) {
         // Also used by the near-field surface painter.
         const float hollows = std::sin(.23f*x + .18f*y) * std::cos(.29f*y - .07f*x);
@@ -92,18 +97,20 @@ public:
     void writeTracks(std::uint32_t* dst,float x,float y) const {
         std::fill_n(dst,resolution*resolution/samples,0u);
         const int cx=index(x),cy=index(y);
-        for(const auto& block:relief) {
+        for(const auto offset:activeBlocks) {
+            const auto& block=relief[offset];
             if(!block.used || std::abs(block.x-cx)>=side/2 || std::abs(block.y-cy)>=side/2) continue;
-            const auto offset=slot(block.x,block.y);
             auto* row=dst+(offset/side)*samples*side+offset%side;
-            for(int j=0;j<samples;++j) {
+            if(block.dirty) for(int j=0;j<samples;++j) {
                 std::uint32_t packed=0;
                 for(int i=0;i<samples;++i) {
                     const int value=int(std::round(block.height[j][i]/.003f));
                     packed|=std::uint32_t(value&255)<<(8*i);
                 }
-                row[j*side]=packed;
+                block.packed[j]=packed;
             }
+            block.dirty=false;
+            for(int j=0;j<samples;++j) row[j*side]=block.packed[j];
         }
     }
 private:
@@ -113,8 +120,11 @@ private:
         int x{},y{};
         bool used=false;
         float height[samples][samples]{};
+        mutable bool dirty=true;
+        mutable std::uint32_t packed[samples]{};
     };
     std::vector<Relief> relief;
+    std::vector<unsigned> activeBlocks;
     void imprint(float x,float y,float fx,float fy,float cut,float wet) {
         if(cut<1e-7f) return;
         if(relief.empty()) relief.resize(side*side);
@@ -133,6 +143,8 @@ private:
             if(tread+bank==0) continue;
             const int bx=int(std::floor(float(i)/samples)),by=int(std::floor(float(j)/samples));
             auto& block=relief[slot(bx,by)];
+            if(!block.used) activeBlocks.push_back(slot(bx,by));
+            block.dirty=true;
             if(!block.used || block.x!=bx || block.y!=by) block={bx,by,true};
             auto& h=block.height[j-by*samples][i-bx*samples];
             h=std::clamp(h+cut*(.48f*wet*bank-tread),-.34f,.09f);

@@ -1173,9 +1173,6 @@ namespace {
                 {DialogKind::slider, "MIN 3D RANGE", format("%.0f M", settings.scenery.minimumMesh_m),
                     settings.scenery.minimumMesh_m, 0, 1000,
                     [](Settings& s, EngineControlInput&, float v) { s.scenery.minimumMesh_m=v; }, 25},
-                {DialogKind::toggle, "RAW ELEVATION", settings.scenery.rawElevation ? "ON" : "OFF",
-                    settings.scenery.rawElevation ? 1.f : 0.f, 0, 1,
-                    [](Settings& s, EngineControlInput&, float) { s.scenery.rawElevation=!s.scenery.rawElevation; }},
             });
             return rows;
         }

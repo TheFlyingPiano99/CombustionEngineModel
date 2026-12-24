@@ -79,8 +79,6 @@ namespace view_settings {
         float minimumFps = 40;
         float minimumMesh_m = 250;
         float quality = 1; // runtime only; never rewrite the user's range settings
-        bool rawElevation = false;
-        float grassProjection = 2400; // runtime focal length in pixels
 
         float transition(float nominal) const {
             return std::max(minimumMesh_m,nominal*quality);

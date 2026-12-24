@@ -156,7 +156,6 @@ public:
     void evictTerrainTiles(const std::vector<world::TileKey>& visible);
     void setTerrainLod(int lod);
     void setTerrainQuality(float quality);
-    void setRawElevation(bool enabled);
     void setTerrainBase(float base_m);
     // Returns the best currently streamed ground height in local scene units.
     // Inside the grid, gaps use parent data or interpolated neighbours.
@@ -180,8 +179,9 @@ public:
     enum SceneryLod { detailedHouse, detailedTower=detailedHouse+architecture::roofCount,
                       houseCard, towerCard, solidTree, treeCard=solidTree+foliage::count, shadowTree,
                       bridgeDeck, bridgePier, bridgeSteel, bridgeGuard, bridgeRail, roadStripe,
+                      deckCard, pierCard, steelCard,
                       crossingGate, crossingCard,
-                      grassClose, grassBlade, grassBunch, grassCluster, grassTuft, grassCard, grassFarEdge, grassFar, lodCount };
+                      grassClose, grassTuft, grassCard, grassFarEdge, grassFar, lodCount };
     using CrossingId=std::uint64_t;
     struct CrossingSite {
         CrossingId id;
@@ -671,7 +671,13 @@ private:
         Vector2 origin{};
         std::vector<std::uint64_t> masks;
     };
-    std::array<GrassCache,2> grassCaches;
+    std::array<GrassCache,2> grassCaches,readyGrass;
+    struct GrassHeights {
+        std::uint64_t revision=0;
+        Vector2 origin{};
+        std::vector<float> z;
+    };
+    std::array<GrassHeights,2> grassHeights;
     void invalidateGrass(const world::MapWindow& oldMaps,const world::MapWindow& newMaps,
                          bool fine) {
         for(auto& cache:grassCaches) {
@@ -713,11 +719,10 @@ private:
     bool buildingsDirty=false;
     std::unordered_map<world::TileKey, world::ElevationData, world::TileKeyHash> terrainTiles;
     std::vector<EngineSceneVertex> terrainMesh;
-    // The survey mesh and its contact surface travel together between the
+    // The native mesh and its contact surface travel together between the
     // worker and renderer, including on footprint-only jobs.
     struct NativeTerrain;
     std::shared_ptr<const NativeTerrain> nativeTerrain;
-    bool rawElevation=false;
     std::uint64_t terrainGeneration = 0;
     std::uint64_t terrainFullRevision = 0;
     int dirtyFirstRow=0,dirtyEndRow=0;

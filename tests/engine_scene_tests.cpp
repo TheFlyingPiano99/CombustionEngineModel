@@ -1,4 +1,5 @@
 #include "editor/engine_document.hpp"
+#include "car/frame_pacing.hpp"
 #include "app/workshop_session.hpp"
 #include "render/engine_scene.hpp"
 #include "render/sun_shadows.hpp"
@@ -53,6 +54,18 @@ namespace {
 }
 
 int main(int argc, char** argv) try {
+    {
+        truck_view::FramePacing pacing;
+        float elapsed=0,sim=0;
+        for(int i=0;i<60;++i) {
+            const float dt=i==10 ? .065f : .016f;
+            elapsed+=dt;
+            const float step=pacing.advance(dt);
+            require(step<.030f,"One missed frame must not triple next frame's engine workload");
+            sim+=step;
+        }
+        require(std::abs(elapsed-sim)<.00001f,"Pay back a presentation stall without slowing the truck");
+    }
     for(auto band:{scene_depth::floating,scene_depth::fixed}) {
         float previous=0;
         for(float altitude:{0.f,300.f,1000.f,8500.f,14000.f,22000.f,45000.f,80000.f,18000000.f}) {
@@ -2006,6 +2019,9 @@ int main(int argc, char** argv) try {
                     basin[world::MapTile::slot(dry->key)]=dry;
                     scene->setMapWindow(basin);
                     require(!scene->truckSurface(east,north).paved,"Unmarked rural ground remains soft");
+                    const float bump=Mud::roughness(east,north);
+                    require(std::abs(scene->truckSurface(east,north).height-scene->terrainHeightAt(flight)/u-bump)<.001f,
+                            "Natural ground must include the same relief as the shader");
                 }
                 {
                     // A steep planar hillside, with a longitudinal component
@@ -2040,10 +2056,13 @@ int main(int argc, char** argv) try {
                         for(int j=-20;j<=20;++j) for(int k=-3;k<3;++k)
                             require(std::abs(section(j,(k+1)*.5f)-section(j,k*.5f))<=.0501f,
                                     "Road and rail crossfall must not exceed ten percent");
+                        for(int j=-40;j<40;++j) for(int k=-3;k<=3;++k)
+                            require(std::abs(section((j+1)*.5f,k*.5f)-section(j*.5f,k*.5f))<=
+                                    (rail?.0201f:.0601f),"Excessive longitudinal ramp gradient");
                         if(diagonal) continue;
-                        require(std::abs(h(20,0)-h(-20,0)-along)<.25f &&
+                        require(h(20,0)>h(-20,0) && h(20,0)-h(-20,0)<along &&
                                 std::abs(h(0,90)-hillside)<.01f && std::abs(h(0,20)-shoulder)>.01f,
-                                "Keep longitudinal grade and blend the shoulder back to unmodified terrain");
+                                "Limit longitudinal grade and blend the shoulder back to unmodified terrain");
                         require(std::abs(scene->truckSurface(east,north).height-h(0,0))<.001f,
                                 "Tires must use the graded surface");
                         for(const auto& v:scene->terrainVertices())
@@ -2162,18 +2181,12 @@ int main(int argc, char** argv) try {
                     require(feathered,"A meadow boundary must include fractional root coverage");
                     eye.x=flight.x+90*u;
                     scene->selectScenery(eye,{});
-                    require(close.empty() && !grass[EngineScene::grassBlade].empty() &&
-                            grass[EngineScene::grassTuft].empty(),"Keep mesh blades throughout the extended middle band");
-                    view_settings::Scenery low;
-                    low.grassProjection=1000;
-                    scene->selectScenery(eye,low);
-                    require(!grass[EngineScene::grassBunch].empty() && grass[EngineScene::grassBlade].empty() &&
-                            grass[EngineScene::grassTuft].empty(),"Group subpixel blades without switching to cards");
+                    const auto population=close.size();
+                    require(population && grass[EngineScene::grassTuft].empty(),"Keep full ribbons at 90 m");
                     eye.x=flight.x+190*u;
                     scene->selectScenery(eye,{});
-                    require(!grass[EngineScene::grassCluster].empty() && grass[EngineScene::grassCard].empty() &&
-                            close.empty() && grass[EngineScene::grassBlade].empty(),
-                            "Geometric clumps must replace the simple blade meshes");
+                    require(close.size()==population && grass[EngineScene::grassTuft].empty(),
+                            "Keep the same full ribbon patches right up to the card band");
                     eye.x=flight.x+400*u;
                     scene->selectScenery(eye,{});
                     require(!grass[EngineScene::grassCard].empty() &&
@@ -2316,7 +2329,6 @@ int main(int argc, char** argv) try {
                 require(std::ranges::all_of(batches,empty),"Zero range hides all scenery");
                 const auto models=EngineScene::sceneryModels();
                 require(models[EngineScene::grassClose].size()==3200*9 &&
-                        models[EngineScene::grassBlade].size()==3200*3 &&
                         models[EngineScene::grassClose].front().normal.y>=.03f &&
                         models[EngineScene::grassTuft].size()==16*6 && models[EngineScene::grassCard].size()==4*6 &&
                         models[EngineScene::grassFarEdge].size()==16*6 && models[EngineScene::grassFar].size()==4*6 &&
@@ -2546,6 +2558,19 @@ int main(int argc, char** argv) try {
                 scene->selectScenery(flight,{});
                 require(batches[EngineScene::detailedTower].empty() && housesAt(EngineScene::detailedHouse).size()==1,
                         "Unloading height detail must remove the tower and restore only the fallback footprint");
+                {
+                    auto tileWithGaps=std::make_shared<world::MapTile>();
+                    tileWithGaps->key=tile->key;
+                    world::mvt::Routes network(tile->key);
+                    int remaining=100000;
+                    network.add(*tileWithGaps,{{40,240},{400,240}},6,false,false,remaining);
+                    network.add(*tileWithGaps,{{60,237},{240,243}},4,true,false,remaining);
+                    network.add(*tileWithGaps,{{365,160},{365,239.9375f}},4,true,false,remaining);
+                    network.add(*tileWithGaps,{{320,160},{320,239}},4,true,false,remaining);
+                    network.finish(*tileWithGaps);
+                    require(tileWithGaps->levelCrossings.size()==2,
+                            "Recover shallow and quantized crossings, not a road-width near miss");
+                }
                 auto crossing=std::make_shared<world::MapTile>();
                 crossing->key=tile->key;
                 constexpr float cx=256,cy=256;
@@ -2620,6 +2645,11 @@ int main(int argc, char** argv) try {
                 scene->selectScenery(flight,{});
                 require(!batches[EngineScene::bridgeDeck].empty() && !batches[EngineScene::bridgeRail].empty()
                         && batches[EngineScene::bridgePier].size()>4,"Long split rail crossings need supports and rails");
+                const auto nearDeck=batches[EngineScene::bridgeDeck].front().positionAngle;
+                scene->selectScenery({nearDeck.x,nearDeck.y,nearDeck.z+2100*u},{});
+                require(batches[EngineScene::bridgeDeck].empty() && !batches[EngineScene::deckCard].empty(),
+                        "Draw distant spans with instanced impostors only");
+                scene->selectScenery(flight,{});
                 bool slope=false;
                 for(auto& beam:batches[EngineScene::bridgeDeck]) {
                     float grade=std::abs(beam.sizeTint.w);
@@ -2687,6 +2717,35 @@ int main(int argc, char** argv) try {
                     require((car.x-p.x/u)*c+(car.y-p.y/u)*sn>s.x/u+3 && car.speed>5,
                             "The truck must drive off the approach and onto the mapped road");
                     car.park();
+                }
+                {
+                    // Two river arms with an island too short to fit the
+                    // descending and ascending ramps on the same road.
+                    // Reset the 25 m step from the earlier streaming test:
+                    // both river arms must have the same design clearance.
+                    scene->setTerrainTile({moved.front(),2,{130,130,130,130}});
+                    auto map=std::make_shared<world::MapTile>();
+                    map->key=tile->key;
+                    for(int y=200;y<312;++y) for(int x=220;x<292;++x)
+                        if(x<250 || x>=262) map->cover[y*side+x]=world::MapTile::water;
+                    world::mvt::Routes road(map->key);
+                    road.add(*map,{{40,cy},{472,cy}},6,false,true,budget);
+                    road.finish(*map);
+                    road.crossings(*map,budget);
+                    maps[world::MapTile::slot(map->key)]=map;
+                    scene->setMapWindow(maps);
+                    scene->build(state);
+                    scene->selectScenery(flight,{});
+                    float overIsland=0;
+                    for(const auto& deck:batches[EngineScene::bridgeDeck]) {
+                        const auto p=deck.positionAngle,s=deck.sizeTint;
+                        if(std::abs(p.x/u-center.east_m)>4*road.metersPerPixel) continue;
+                        overIsland+=2*s.x/u;
+                        require(std::abs(s.w)<.001f,"The island must not receive overlapping downhill ramps");
+                    }
+                    require(std::abs(overIsland-8*road.metersPerPixel)<12,
+                            "Join the river spans over the island with one continuous deck");
+                    scene->setTerrainTile({moved.front(),2,{155,155,155,155}});
                 }
                 // A disconnected road and a taxiway beyond each bank must
                 // not turn a short mapped road into miles of elevated highway.
@@ -2966,18 +3025,13 @@ int main(int argc, char** argv) try {
                     scene->build(state);
                     const auto p=scene->terrainFrame().toLocal(world::tileCoordinate(key,(x+.5)/n,(y+.5)/n));
                     const Vector3 peak{p.east_m*u,p.north_m*u,0};
-                    const float filtered=scene->terrainHeightAt(peak);
-                    require(scene->nativeVertices().empty() && scene->terrainIndices().empty(),
-                            "Native terrain is opt-in");
-                    scene->setRawElevation(true);
-                    scene->build(state);
                     const auto samples=scene->nativeVertices();
                     const auto indices=scene->terrainIndices();
                     const size_t base=scene->terrainVertices().size(),hit=(n-1-y)*n+x;
                     const float z=(152.5f-scene->terrainDatum_m())*u;
                     require(samples.size()==n*n && samples[hit].position.z==z &&
                             std::isfinite(samples[hit+2].position.z) &&
-                            std::abs(scene->terrainHeightAt(peak)-z)<.05f*u && std::abs(filtered-z)>u,
+                            std::abs(scene->terrainHeightAt(peak)-z)<.05f*u,
                             "Use each DEM cell centre without filtering and fill only missing readings");
                     const size_t center=base/2+3*size_t(std::sqrt(base/6));
                     require(!indices.empty() && indices.size()%3==0 &&
@@ -2998,20 +3052,14 @@ int main(int argc, char** argv) try {
                     scene->setObserver({0,0,1100*u});
                     scene->build(state);
                     require(scene->nativeVertices().empty(),"Climbing out of the fine band restores the blended DEM");
-                    scene->setObserver({});
-                    scene->setRawElevation(false);
-                    scene->build(state);
-                    require(scene->terrainIndices().empty() && std::abs(scene->terrainHeightAt(peak)-filtered)<.01f*u,
-                            "Disabling comparison restores the original spline");
                     scene->setObserver({-115*u,0,0});
                     scene->setTerrainQuality(.2f);
                     scene->build(state);
-                    require(scene->terrainVertices().size()<base/2 && std::abs(scene->terrainHeightAt(peak)-filtered)<.01f*u,
+                    require(scene->terrainVertices().size()<base/2 && std::abs(scene->terrainHeightAt(peak)-z)<.05f*u,
                             "Low FPS cuts the triangle budget without degrading nearby ground");
-                    scene->setRawElevation(true);
                     scene->build(state);
                     require(scene->nativeVertices().size()<fullCount && std::abs(scene->terrainHeightAt(peak)-z)<.05f*u,
-                            "Adaptive survey terrain still resolves individual measurements near the observer");
+                            "Adaptive terrain still resolves individual measurements near the observer");
                     const auto beforeMove=scene->terrainRevision();
                     scene->setObserver({115*u,0,0});
                     scene->build(state);
@@ -3023,16 +3071,47 @@ int main(int argc, char** argv) try {
                     scene->setTerrainQuality(1.f);
                     scene->build(state);
                     require(scene->terrainVertices().size()==base,"Recover the original terrain lattice");
-                    scene->setRawElevation(false);
                     scene->setTerrainLod(1);
                     scene->build(state);
                     const auto coarse=scene->terrainRevision();
-                    scene->setRawElevation(true);
                     scene->build(state);
                     require(scene->nativeVertices().empty() && scene->terrainRevision()==coarse,
-                            "Comparison must not rebuild lower terrain LODs");
-                    scene->setRawElevation(false);
+                            "Native patch is not built for coarser LODs");
                     scene->setTerrainLod(0);
+                    // A dry, continuous route across a V with overlapping
+                    // ramps. Both the original DEM grid and deck must meet
+                    // the grade limits. No bridge on a flat road.
+                    auto valley=std::make_shared<world::MapTile>();
+                    valley->key=world::tileFor(world::tileCenter(key),13);
+                    world::mvt::Routes road(valley->key);
+                    const auto uv=world::tileUv(valley->key,world::tileCenter(key));
+                    const float px=512*float(uv[0]),py=512*float(uv[1]);
+                    int budget=10000;
+                    road.add(*valley,{{px-40,py},{px+40,py}},8,false,false,budget);
+                    road.finish(*valley);
+                    world::MapWindow corridor{};
+                    corridor[world::MapTile::slot(valley->key)]=valley;
+                    scene->setMapWindow(corridor);
+                    std::vector<float> profile(n*n,100);
+                    scene->setTerrainTile({key,n,profile});
+                    scene->build(state);
+                    scene->selectScenery({},{});
+                    require(scene->instances()[EngineScene::bridgeDeck].empty(),"Do not bridge level dry ground");
+                    for(int j=0;j<n;++j) for(int i=0;i<n;++i)
+                        profile[j*n+i]+=std::min(16.f,std::abs(i-128)*1.5f);
+                    scene->setTerrainTile({key,n,std::move(profile)});
+                    scene->build(state);
+                    scene->selectScenery({},{});
+                    const auto& roadDeck=scene->instances()[EngineScene::bridgeDeck];
+                    require(!roadDeck.empty(),"Span a dry depression when two approach ramps overlap");
+                    for(const auto& beam:roadDeck)
+                        require(std::abs(beam.sizeTint.w)<=.1201f,"The viaduct itself must meet the road grade");
+                    for(int i=-100;i<100;++i) {
+                        auto h=[&](float x,float y){return scene->terrainHeightAt({x*u,y*u,0})/u;};
+                        require(std::abs(h(i,0)-h(i+1,0))<=.1202f && std::abs(h(i,-1)-h(i,1))<=.2002f,
+                                "Native DEM grading must preserve along and cross limits together");
+                    }
+                    scene->setMapWindow({});
                 }
                 // A mountain that becomes the flight origin has a local
                 // height near zero but must still be above the snowline.
@@ -3141,7 +3220,6 @@ int main(int argc, char** argv) try {
                 scene->build(state,nullptr,.016f);
                 scene->setFlightOrigin(target);
                 scene->evictTerrainTiles(remote);
-                scene->setRawElevation(true);
                 scene->setTerrainTile({remote.front(),256,std::vector<float>(256*256,30)});
                 auto lawn=std::make_shared<world::MapTile>();
                 lawn->key=remote[1];
@@ -3200,7 +3278,6 @@ int main(int argc, char** argv) try {
                         "A superseded terrain job must not overwrite the latest requested LOD");
                 waitForReplacement(1.f);
                 require(scene->terrainVertices().size()==fullSize,"Restore cached high detail without camera motion");
-                scene->setRawElevation(false);
                 scene->setFlightOrigin(std::nullopt);
                 scene->build(state);
             }

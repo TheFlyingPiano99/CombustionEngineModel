@@ -959,23 +959,8 @@ namespace {
             EngineControlInput release;
             gui.readWorkshopMenus(release);
         }
-        const auto toggleElevation=[&](int row) {
-            for(bool enabled:{true,false}) {
-                pointer.mouse={960.f,190.f+28*row};
-                pointer.buttons[MOUSE_BUTTON_LEFT]=pointer.clicked[MOUSE_BUTTON_LEFT]=true;
-                EngineControlInput change;
-                require(gui.readWorkshopMenus(change) && change.switchClicked && change.viewSettings &&
-                        change.viewSettings->scenery.rawElevation==enabled,
-                        "World must toggle the native elevation comparison on and off");
-                pointer.buttons[MOUSE_BUTTON_LEFT]=pointer.clicked[MOUSE_BUTTON_LEFT]=false;
-                EngineControlInput release;
-                gui.readWorkshopMenus(release);
-            }
-        };
-        toggleElevation(20);
         data.world.freeCamera=true;
         gui.update(data,0);
-        toggleElevation(15);
         for (int row : {4,16,17,3}) {
             pointer.mouse={881.f,190.f+28*row};
             pointer.buttons[MOUSE_BUTTON_LEFT]=pointer.clicked[MOUSE_BUTTON_LEFT]=true;

@@ -234,6 +234,25 @@ void main() {
     buildingID=0u;
     buildingSlot=-1;
     cardGrid=vec3(0.);
+    if(material.a==-21.) {
+        // Bound the projected sloping beam by a single camera-facing quad.
+        // Pass relative coordinates to avoid subtracting two far positions.
+        vec3 view=normalize(camera.eye.xyz-positionAngle.xyz);
+        vec3 r=length(view.xy)>.001 ? normalize(vec3(-view.y,view.x,0)) : vec3(1,0,0);
+        vec3 u=cross(view,r);
+        vec2 axis=vec2(cos(positionAngle.w),sin(positionAngle.w));
+        mat3 basis=mat3(vec3(axis,sizeTint.w),vec3(-axis.y,axis.x,0),vec3(0,0,1));
+        vec3 delta=r*position.x*dot(abs(r*basis),sizeTint.xyz)
+                  +u*position.z*dot(abs(u*basis),sizeTint.xyz);
+        worldPosition=positionAngle.xyz+delta;
+        worldNormal=delta;
+        surfaceColor=vec4(sizeTint.xyz,positionAngle.w);
+        cardGrid=material.rgb;
+        buildingID=floatBitsToUint(sizeTint.w);
+        buildingSlot=-5;
+        projectVertex();
+        return;
+    }
     if(material.a<=-16.) {
         levelCrossing();
         return;

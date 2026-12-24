@@ -538,7 +538,7 @@ struct Routes {
                 const float cross=((x+.5f)*binSize-a.x)*dy-((y+.5f)*binSize-a.y)*dx;
                 if (std::abs(cross)>len*(reach+.708f*binSize)) continue;
                 auto& cell=index[y*bins+x];
-                if (cell.size()>=48) continue;
+                if (cell.size()>=255) continue; // full count byte; dense yards can exceed 48 ways
                 if (offset+words+entries>=limit) return;
                 cell.push_back(offset);
                 ++entries;
@@ -642,16 +642,21 @@ struct Routes {
                     const float det=cross(r,d);
                     if(det==0) continue;
                     const float t=cross(sub(b,a),d)/det,u=cross(sub(b,a),r)/det;
-                    if(t<0 || t>1 || u<0 || u>1) continue;
+                    // Quantised endpoints on separately clipped ways can fall
+                    // just short. Allow one packed sample, never a lane width.
+                    const float len=std::hypot(d.x,d.y),railLen=std::hypot(r.x,r.y);
+                    const float slack=std::min(.75f/metersPerPixel,.09f);
+                    if(t*railLen< -slack || (t-1)*railLen>slack ||
+                       u*len< -slack || (u-1)*len>slack) continue;
                     Point p{a.x+t*r.x,a.y+t*r.y};
-                    if(p.x<0 || p.y<0 || p.x>=side || p.y>=side ||
-                       unsigned(p.y/4)*bins+unsigned(p.x/4)!=bin) continue;
-                    const float len=std::hypot(d.x,d.y);
-                    const float sine=std::abs(det)/(len*std::hypot(r.x,r.y));
-                    if(sine<.15f || tile.wetness(p.x,p.y)>=.5f) continue;
+                    if(p.x<0 || p.y<0 || p.x>side || p.y>side ||
+                       std::min(unsigned(p.y/4),unsigned(bins-1))*bins+
+                       std::min(unsigned(p.x/4),unsigned(bins-1))!=bin) continue;
+                    const float sine=std::abs(det)/(len*railLen);
+                    if(tile.wetness(p.x,p.y)>=.5f) continue;
                     const Point axis{d.x/len,d.y/len};
                     const float width=float(data[road+2]&255);
-                    const float reach=(3.5f+(.5f*width+.8f)*std::sqrt(std::max(0.f,1-sine*sine)))/sine;
+                    const float reach=(3.5f+(.5f*width+.8f)*std::sqrt(std::max(0.f,1-sine*sine)))/std::max(.12f,sine);
                     data[road+2]|=levelCrossing;
                     data[rail+2]|=levelCrossing;
                     const int x=int(p.x*metersPerPixel/10),y=int(p.y*metersPerPixel/10);

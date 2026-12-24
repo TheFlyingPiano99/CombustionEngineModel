@@ -1,4 +1,4 @@
-// In survey mode the original mesh still supplies the outer LODs, the map
+// The original mesh still supplies the outer LODs, the map
 // coordinates and a fallback for missing tiles. Indices cut a hole in it:
 // the native samples are appended to the same vertex buffer, not overlaid.
 struct EngineScene::NativeTerrain {
@@ -7,10 +7,11 @@ struct EngineScene::NativeTerrain {
     int width=0,height=0,padding=0;
     Vector2 origin{},east{},north{};
 
-    // Invert the horizontal projection only. At arbitrary contact positions
-    // use exactly the two triangle planes drawn by Vulkan, not another DEM
-    // filter. One correction handles Mercator scale change within the patch.
-    std::optional<float> surface(float x,float y) const {
+    std::vector<unsigned char> graded;
+    std::vector<terrain::RoadGrade::Dip> dips;
+
+    // Invert the local projection, correcting for the scale change within a tile.
+    std::optional<float> surface(float x,float y,std::optional<Vector3> focus={}) const {
         const auto coordinates=[&](float dx,float dy) {
             return Vector2{east.x*dx+east.y*dy,north.x*dx+north.y*dy};
         };
@@ -32,7 +33,34 @@ struct EngineScene::NativeTerrain {
         if(q.x< -eps || q.y< -eps || q.x>width-1+eps || q.y>height-1+eps) return {};
         q.x=std::clamp(q.x,0.f,float(width-1));
         q.y=std::clamp(q.y,0.f,float(height-1));
-        return plane(q).z;
+        const float h=plane(q).z;
+        if(!focus) return h;
+        const float r2=Vector3DistanceSqr({x,y,h},*focus)/(unitsPerMeter*unitsPerMeter);
+        if(r2>=120*120) return h;
+        const int i=int(q.x),j=int(q.y);
+        if(i<1 || j<1 || i+2>=width || j+2>=height) return h;
+        const auto* v=vertices.data()+j*width+i;
+        const float u=q.x-i,t=q.y-j;
+        // A tensor quadratic through both endpoints. Use only curvature
+        // supported on both sides; do not ring around a single bad pixel.
+        const auto curve=[](float a,float b,float c,float d,float s) {
+            const float p=(a-b)+(c-b),q=(b-c)+(d-c);
+            const float k=p*q>0 ? std::copysign(std::min(std::abs(p),std::abs(q)),p) : 0;
+            return std::clamp(std::lerp(b,c,s)-.5f*s*(1-s)*k,std::min(b,c),std::max(b,c));
+        };
+        const auto row=[&](int k) {
+            const auto* a=v+k*width;
+            return curve(a[-1].position.z,a[0].position.z,a[1].position.z,a[2].position.z,u);
+        };
+        const auto weight=[&](int k) {return graded.empty()?0.f:float(graded[j*width+i+k]);};
+        const float road=std::lerp(std::lerp(weight(0),weight(1),u),
+                                   std::lerp(weight(width),weight(width+1),u),t);
+        if(road>=1) return h;
+        const float smooth=curve(row(-1),row(0),row(1),row(2),t);
+        // Keep contact within 4 cm of the raster plane. The original
+        // measurements, engineered grades and index count don't change.
+        const float blend=terrain::ElevationBlend::ease(std::clamp((14400-r2)/10800,0.f,1.f));
+        return h+(1-road)*blend*std::clamp(smooth-h,-.04f*unitsPerMeter,.04f*unitsPerMeter);
     }
 };
 
@@ -94,6 +122,8 @@ void EngineScene::buildNativeTerrain(float radius) {
     const float datum=terrainDatum_m();
     const auto& frame=terrainFrame();
     bool measured=false;
+    std::vector<Vector2> atlas(size_t(w)*h);
+    std::vector<float> elevations(atlas.size());
     for(int j=0;j<h;++j) {
         const int y=y1-1-j;
         for(int x=x0;x<x1;) {
@@ -142,7 +172,17 @@ void EngineScene::buildNativeTerrain(float radius) {
                         z=cell[0].position.z*(1-std::max(s,t))+cell[2].position.z*std::min(s,t)
                             +cell[s>t ? 1 : 5].position.z*std::abs(s-t);
                     }
-                    vertices[j*w+x-x0]={{p.x,p.y,z},{0,0,1},{u,v,0,cell->material.w}};
+                    // Keep the workshop floor and the apron on the same datum
+                    // as the outer mesh. The native DEM never overrides them.
+                    if(renderWorkshop) {
+                        const float r=std::max(std::abs(p.x),std::abs(p.y))/unitsPerMeter;
+                        const float a=terrain::ElevationBlend::ease(std::clamp((r-72.f)/60.f,0.f,1.f));
+                        z=std::lerp((hall.floor_m-1.2f)*unitsPerMeter,z,a);
+                    }
+                    const int k=j*w+x-x0;
+                    elevations[k]=z;
+                    atlas[k]={u,v};
+                    vertices[k]={{p.x,p.y,z},{0,0,1},{u,v,0,cell->material.w}};
                 }
             }
         }
@@ -156,6 +196,25 @@ void EngineScene::buildNativeTerrain(float radius) {
     patch->origin={first.x,first.y};
     patch->east={dy.y/det,-dy.x/det};
     patch->north={-dx.y/det,dx.x/det};
+    // Apply the same longitudinal and transverse constraints on the
+    // triangles that actually replace the coarse mesh, not below them.
+    std::vector<float> eastAxis(w),northAxis(h);
+    for(int i=0;i<w;++i) eastAxis[i]=i*Vector3Length({dx.x,dx.y,0});
+    for(int i=0;i<h;++i) northAxis[i]=i*Vector3Length({dy.x,dy.y,0});
+    terrain::RoadGrade grade;
+    grade.build(mapWindow,*terrainCenter,atlas,eastAxis,[&](int i) {
+        const auto p=vertices[i].position;
+        return renderWorkshop && std::max(std::abs(p.x),std::abs(p.y))<40*unitsPerMeter;
+    },northAxis);
+    grade.solve(std::move(elevations),6*unitsPerMeter,0,0,false,0,unitsPerMeter);
+    patch->dips=std::move(grade.dips);
+    if(grade.active()) {
+        patch->graded.resize(vertices.size());
+        for(int i=0;i<w*h;++i) {
+            vertices[i].position.z+=grade.offset(i);
+            patch->graded[i]=grade.onRoute(i);
+        }
+    }
     for(int y=0;y<h;++y) for(int x=0;x<w;++x) {
         auto* v=&vertices[y*w+x];
         const auto east=Vector3Subtract(v[x<w-1 ? 1 : 0].position,v[x>0 ? -1 : 0].position);

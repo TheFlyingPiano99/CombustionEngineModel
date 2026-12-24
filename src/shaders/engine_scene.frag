@@ -775,6 +775,24 @@ void main() {
                surfaceColor.a < -4.1 && surfaceColor.a > -4.3);
     float tag=plant ? plantRangeBase+km*plantRangeScale :
               (terrain || building) ? min(1.+km,plantRangeBase-1.) : 1./(1.+km);
+    if(scenePass==1u && buildingSlot==-5) {
+        // Analytic impostor: trim the quad to the inclined prism and light
+        // the actual visible face, including when seen almost end-on.
+        float grade=uintBitsToFloat(buildingID);
+        vec2 x=vec2(cos(surfaceColor.w),sin(surfaceColor.w));
+        mat3 basis=mat3(vec3(x,0),vec3(-x.y,x.x,0),vec3(-grade*x,1));
+        vec3 ray=normalize(worldPosition-camera.eye.xyz);
+        vec3 p=worldNormal*basis,d=ray*basis;
+        vec3 inv=mix(vec3(-1.),vec3(1.),greaterThanEqual(d,vec3(0.)))/max(abs(d),vec3(1e-6));
+        vec3 mid=-p*inv,extent=surfaceColor.xyz*abs(inv);
+        vec3 a=mid-extent,b=mid+extent;
+        float hit=max(a.x,max(a.y,a.z));
+        if(hit>min(b.x,min(b.y,b.z))) discard;
+        int face=hit==a.x ? 0 : hit==a.y ? 1 : 2;
+        vec3 normal=normalize(basis[face])*(-sign(inv[face]));
+        pixel=vec4(paintedSurface(worldPosition+hit*ray,normal,camera.eye.xyz,vec4(cardGrid,0.),true),tag);
+        return;
+    }
     if(scenePass==1u && buildingSlot==-2) {
         const int start=buildingStart+6*17;
         Views v=cardViews(start,start+8,surfaceColor.z,surfaceColor.w);
@@ -905,6 +923,12 @@ void main() {
             float hollows=sin(u)*cos(v);
             float moisture=.39+.47*hollows+.10*sin(dot(local,vec2(.77,-.38)))+.28*lighting.ambient.w;
             float nearFade=(1.-paved)*(1.-smoothstep(80.,180.,range/lighting.skyColor.w));
+            // Gradient of Mud::roughness in metres. Avoid extra DEM triangles
+            // and filter out the shorter wavelengths before they can shimmer.
+            const vec2 a=vec2(.85,1.31),b=vec2(1.76,-.63),c=vec2(3.41,2.17);
+            float pa=dot(local,a),pb=dot(local,b);
+            mudSlope=nearFade*(1.-smoothstep(.2,.7,footprint))*
+                (.022*(a*cos(pa)*sin(pb)+b*sin(pa)*cos(pb))+.008*c*cos(dot(local,c)));
             float grain=ridgeNoise(local,2.)*(1.-smoothstep(.15,.55,footprint));
             vec3 soil=mix(vec3(.35,.235,.145),vec3(.155,.096,.065),clamp(moisture,0.,1.))+.065*grain;
             float pond=puddleSite(u,v) ? smoothstep(.77,.802,moisture+.024*grain) : 0.;
@@ -923,7 +947,7 @@ void main() {
                 vec3 bankSoil=vec3(.30,.175,.094)+.065*grain;
                 base=mix(base,bankSoil,fade*berm);
                 base=mix(base,mix(packedSoil,reflection,.42*pond),fade*groove);
-                mudSlope=fade*relief.yz*(1.-.75*pond*groove);
+                mudSlope+=fade*relief.yz*(1.-.75*pond*groove);
             }
         }
         // Paint both LODs before transport so snow never hides pavement.

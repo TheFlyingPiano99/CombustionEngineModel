@@ -1,3 +1,4 @@
+#include "car/frame_pacing.hpp"
 #include <raylib.h>  // ahead of raymath, for its image decoders
 #include "render/vulkan_engine_view.hpp"
 #include "render/engine_scene.hpp"
@@ -279,7 +280,8 @@ struct VulkanEngineView::Impl {
     // Only collected with --debug-fps. The fence is CPU wait time, not
     // total GPU time: the previous frame runs concurrently with the CPU.
     struct FrameCosts {
-        double sceneMs=0,waitMs=0,sceneryMs=0;
+        double sceneMs=0,waitMs=0,sceneryMs=0,drivingMs=0,peakDrivingMs=0;
+        unsigned drivingFrames=0;
         unsigned frames=0,uploads=0;
         std::array<double,5> gpuMs{};
         unsigned samples=0;
@@ -340,6 +342,7 @@ struct VulkanEngineView::Impl {
                                               airportBytes*std::tuple_size_v<decltype(airports.tiles)>;
     static_assert(Mud::resolution==512 && Mud::samples==4 && Mud::sampleSpacing==.0625f);
     static constexpr std::size_t trackBytes=Mud::resolution*Mud::resolution;
+    std::vector<std::uint32_t> trackStaging;
     // Keep the small wake coefficient grid last: the water shader indexes
     // it relative to the end of the storage buffer.
     static_assert(workshop::CanalWater::side==57 && workshop::CanalWater::dx==.25f);
@@ -1024,6 +1027,7 @@ struct VulkanEngineView::Impl {
         chase.advance(seconds,orbit,delta,uiInput.wheel);
     }
 
+    truck_view::FramePacing drivingClock;
     void driveTruck(GUI& gui,float seconds,bool orbit,bool click,Vector2 mouse) {
         auto& t=scene.truck;
         if(cameraMotion.moving()) return;
@@ -1053,7 +1057,14 @@ struct VulkanEngineView::Impl {
         controls.range=hit[KEY_R]; controls.lamp=hit[KEY_L];
         controls.park=hit[KEY_SPACE]; controls.refuel=hit[KEY_F];
         if(hit[GLFW_KEY_G]) scene.toggleNearestCrossing();
-        scene.advanceTruck(seconds,controls);
+        const auto start=gui.frameMonitor.debug ? glfwGetTime() : 0.;
+        scene.advanceTruck(drivingClock.advance(seconds),controls);
+        if(gui.frameMonitor.debug) {
+            const double cost=1000*(glfwGetTime()-start);
+            frameCosts.drivingMs+=cost;
+            frameCosts.peakDrivingMs=std::max(frameCosts.peakDrivingMs,cost);
+            ++frameCosts.drivingFrames;
+        }
     }
 
     void drawTruckHud(const auto& button) {
@@ -1173,6 +1184,7 @@ struct VulkanEngineView::Impl {
         uiInput.nextCharacter = 0;
         uiInput.wheel = 0;
         uiInput.seconds = seconds;
+        if(!scene.truck.driving || freeCamera || mainMenu || chart.open || cameraMotion.moving()) drivingClock={};
         uiInput.cursor = MOUSE_CURSOR_DEFAULT;
         glfwPollEvents();
         glfwGetWindowSize(window.get(), &windowWidth, &windowHeight);
@@ -2596,8 +2608,12 @@ struct VulkanEngineView::Impl {
         const auto& truck=scene.truck;
         if(truck.driving && truck.soil.hasTracks() && !planetMode && !scene.remoteFlight() &&
            scene.vehicleCasterEnd()>scene.vehicleCasterStart()) {
+            // Pack dirty footprints into cached RAM, then issue one linear
+            // copy instead of scattered writes to write-combined memory.
+            trackStaging.resize(trackBytes/sizeof(std::uint32_t));
+            truck.soil.writeTracks(trackStaging.data(),truck.x,truck.y);
             auto* dst=device->mapMemory(*mapMemory,trackOffset,trackBytes);
-            truck.soil.writeTracks(static_cast<std::uint32_t*>(dst),truck.x,truck.y);
+            std::memcpy(dst,trackStaging.data(),trackBytes);
             device->unmapMemory(*mapMemory);
             u.terrainRange.w=float(trackOffset/sizeof(std::uint32_t));
         }
@@ -3037,7 +3053,6 @@ struct VulkanEngineView::Impl {
     void uploadScenery(const Matrix& viewProjection) {
         auto ranges=scenery;
         ranges.quality=adaptiveRange.quality();
-        ranges.grassProjection=float(frame->extent.height)/(2.f*std::tan(halfFov));
         scene.selectScenery(rayEye,ranges,&viewProjection);
         const auto& lantern=scene.getLighting().lantern;
         const auto sun=scene.getLighting().lightDirection;
@@ -3122,7 +3137,8 @@ struct VulkanEngineView::Impl {
             const bool local=(uploadedDriving || lantern) && i!=EngineScene::treeCard;
             // Grass receives light and shadows in the colour pass only.
             // Leave all its beam and cascade counts at zero, even nearby.
-            if(grass || (sun.z<=0 && !local) || i==EngineScene::roadStripe || i==EngineScene::crossingCard) {
+            if(grass || (sun.z<=0 && !local) || i==EngineScene::roadStripe ||
+               (i>=EngineScene::deckCard && i<=EngineScene::steelCard) || i==EngineScene::crossingCard) {
                 dst=std::copy(batch.begin(),batch.end(),dst);
                 continue;
             }
@@ -3716,14 +3732,15 @@ struct VulkanEngineView::Impl {
         const vk::DeviceSize terrainIndexOffset=(terrain.size()+native.size())*stride;
         if (!planetMode && !terrain.empty() && uploadedTerrain != scene.terrainRevision()) {
             const auto size = terrainIndexOffset + terrainIndices.size_bytes();
-            const bool allocate=size>terrainCapacity || (terrainIndexed && terrainIndices.empty());
+            const bool rebuild=terrainIndexed && terrainIndices.empty();
+            const bool allocate=size>terrainCapacity;
             if (allocate) {
                 const auto usage=vk::BufferUsageFlagBits::eVertexBuffer | vk::BufferUsageFlagBits::eIndexBuffer;
-                std::tie(terrainBuffer, terrainMemory) = hostBuffer(size,usage,nullptr,true);
-                terrainCapacity = size;
+                terrainCapacity=size+size/8;
+                std::tie(terrainBuffer, terrainMemory) = hostBuffer(terrainCapacity,usage,nullptr,true);
             }
             terrainIndexed=!terrainIndices.empty();
-            const auto [first,count]=scene.terrainUpload(allocate ? 0 : uploadedTerrain);
+            const auto [first,count]=scene.terrainUpload(allocate || rebuild ? 0 : uploadedTerrain);
             auto* dst=static_cast<std::byte*>(device->mapMemory(*terrainMemory,0,size));
             std::memcpy(dst+first*stride,terrain.data()+first,count*stride);
             if(terrainIndexed && count==terrain.size()) {
@@ -4119,6 +4136,10 @@ struct VulkanEngineView::Impl {
                              frameCosts.sceneMs/n,frameCosts.sceneryMs/n,frameCosts.uploads,frameCosts.frames,frameCosts.waitMs/n,
                              std::min(ranges.buildingTransition(),ranges.buildingReach()),
                              std::min(ranges.buildingReach(),scene.buildingRadiusLimit()/test_stand::unitsPerMeter));
+                if(frameCosts.drivingFrames)
+                    std::fprintf(stderr,"[truck] simulation %.2f ms mean, %.2f ms peak, %.2f ms deferred\n",
+                        frameCosts.drivingMs/frameCosts.drivingFrames,frameCosts.peakDrivingMs,
+                        drivingClock.deferred*1000);
                 if(frameCosts.samples) {
                     auto ms=frameCosts.gpuMs;
                     for(auto& cost:ms) cost/=frameCosts.samples;
@@ -4402,7 +4423,6 @@ void VulkanEngineView::setSettings(const view_settings::Settings& settings) {
     auto& scene = impl->scene;
     const auto before = getSettings();
     impl->scenery=settings.scenery;
-    scene.setRawElevation(settings.scenery.rawElevation);
     impl->camera = {std::clamp(settings.camera.exposure_s, 0.0f, view_settings::maxExposure_s),
                     std::clamp(settings.camera.readout_s, 0.0f, view_settings::maxReadout_s),
                     std::clamp(settings.camera.definition, 0.0f, 1.0f)};

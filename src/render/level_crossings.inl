@@ -51,6 +51,7 @@ void crossingModels(Mesh& gate,Mesh& card) {
 
 void EngineScene::buildLevelCrossings() {
     crossingSites.clear();
+    std::set<CrossingId> placed;
     for(const auto& tile:mapWindow) {
         if(!tile || tile->levelCrossings.empty()) continue;
         const auto local=[&](world::MapTile::Point p) {
@@ -74,7 +75,13 @@ void EngineScene::buildLevelCrossings() {
                 return std::abs(along)<=b.x && std::abs(dy*c-dx*s)<=b.y &&
                        a.z+b.z+along*b.w>floor+.2f*unitsPerMeter;
             })) continue;
-            const auto id=(CrossingId(tile->key.x)<<48)|(CrossingId(tile->key.y)<<32)|world::mvt::Routes::pack(p);
+            // Both neighbouring tiles can own a buffered endpoint. Use
+            // the same identity even when just one tile has arrived.
+            const int dx=p.x==world::MapTile::side,dy=p.y==world::MapTile::side;
+            const auto id=(CrossingId((tile->key.x+dx)%world::tileSide(tile->key.zoom))<<48)|
+                (CrossingId(tile->key.y+dy)<<32)|
+                world::mvt::Routes::pack({dx?0.f:p.x,dy?0.f:p.y});
+            if(!placed.insert(id).second) continue;
             CrossingSite crossing{id,centre,{}};
             const float reach=site.width+.95f;
             for(int i=0;i<2;++i) {

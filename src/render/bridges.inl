@@ -36,7 +36,7 @@ void EngineScene::buildBridges() {
     // Walk the indexed route from the current point, not the nearest
     // road to a projected ramp tip. Stop at vertices so a bend, dead end
     // or a gap in the stream cannot turn into an invented straight road.
-    auto advance=[&](Vector2 p,Vector2 d,bool rail)->std::optional<Vector2> {
+    auto advance=[&](Vector2 p,Vector2 d,bool rail,float* snappedWidth=nullptr,bool dry=false)->std::optional<Vector2> {
         using Routes=world::mvt::Routes;
         auto probe=Vector2Add(p,Vector2Scale(d,.5f));
         auto geo=locationAt(meters(probe.x,probe.y,0));
@@ -58,6 +58,7 @@ void EngineScene::buildBridges() {
         for(unsigned h=0;h<(range&255);++h) {
             unsigned at=data[(range>>8)+h],flags=data[at+2];
             if((flags&(Routes::taxi|Routes::runway)) || bool(flags&256)!=rail) continue;
+            if((dry || snappedWidth) && (flags&(512|Routes::levelCrossing))) continue;
             auto a=local(data[at]),b=local(data[at+1]);
             if(Vector2DotProduct(Vector2Subtract(b,a),d)<0) std::swap(a,b);
             auto axis=direction(a,b);
@@ -69,7 +70,15 @@ void EngineScene::buildBridges() {
             auto start=Vector2Add(a,Vector2Scale(axis,along));
             float gap=Vector2Distance(p,start);
             float score=gap+4*(1-alignment);
-            if(gap>1.f || score>=best) continue;
+            if(score>=best) continue;
+            if(snappedWidth) {
+                if(gap>(flags&255)*.5f+2.f) continue;
+                *snappedWidth=float(flags&255)+1.2f;
+                next=start;
+                best=score;
+                continue;
+            }
+            if(gap>1.f) continue;
             auto q=Vector2Add(start,Vector2Scale(axis,std::min(6.f,remaining)));
             if(Vector2DotProduct(Vector2Subtract(q,p),d)<.15f) continue;
             next=q;
@@ -77,6 +86,51 @@ void EngineScene::buildBridges() {
         }
         return next;
     };
+    auto member=[&](SceneryLod type,Vector2 p,float angle,float z,float l,float w,float h,float grade=0.f) {
+        if(h<=0 || l<=0) return;
+        auto pos=meters(p.x,p.y,z);
+        auto half=meters(.5f*l,.5f*w,.5f*h);
+        bridges[type].push_back({{pos.x,pos.y,pos.z,angle},{half.x,half.y,half.z,grade}});
+    };
+    auto panel=[&](float width,bool rail,float girder,bool truss,
+                   Vector2 a,Vector2 b,float za,float zb,int number,
+                   float extendA=0.f,float extendB=0.f) {
+        float len=Vector2Distance(a,b);
+        if(len<.05f) return;
+        auto d=direction(a,b);
+        float angle=std::atan2(d.y,d.x),grade=(zb-za)/len,z=(za+zb)*.5f;
+        auto across=[&](float y){return Vector2Add(Vector2Lerp(a,b,.5f),{-d.y*y,d.x*y});};
+        // A rectangular strip leaves a wedge on the outside of a
+        // bend. Extend to the miter, continuing the same grade.
+        const float shift=.5f*(extendB-extendA);
+        member(bridgeDeck,Vector2Add(across(0),Vector2Scale(d,shift)),angle,
+               z+grade*shift-.23f,len+.08f+extendA+extendB,width,.46f,grade);
+        for(float sign:{-1.f,1.f}) {
+            auto p=across(sign*(width*.5f-.24f));
+            member(bridgeSteel,p,angle,z-.5f*(girder+.4f),len+.10f,.43f,girder-.4f,grade);
+            // Only the continuous side barriers stop vehicles. The
+            // bridgeRail pair below represents running rails for trains.
+            member(bridgeGuard,p,angle,z+.31f,len+.06f,.34f,.62f,grade);
+            if(truss) {
+                member(bridgeSteel,p,angle,z+3.7f,len+.12f,.29f,.32f);
+                member(bridgeSteel,p,angle,z+2.1f,len,.22f,.40f,(number%2?3.2f:-3.2f)/len);
+                member(bridgeSteel,Vector2Subtract(p,Vector2Scale(d,len*.5f)),angle,z+2.1f,.26f,.26f,3.2f);
+            }
+            if(rail) member(bridgeRail,across(.72f*sign),angle,z+.082f,len+.05f,.14f,.164f,grade);
+        }
+        if(!rail && width>=7.2f) member(roadStripe,across(0),angle,z+.018f,len*.62f,.14f,.035f,grade);
+    };
+    const auto miter=[&](float width,Vector2 a,Vector2 b) {
+        const float dot=std::clamp(Vector2DotProduct(a,b),0.f,1.f);
+        return .5f*width*std::sqrt((1-dot)/(1+dot));
+    };
+    struct Station { Vector2 p; float z,ground,join,run,low; };
+    struct Approach {
+        float width,girder;
+        bool rail,landed,joined;
+        std::vector<Station> steps;
+    };
+    std::vector<Approach> approaches;
     for(size_t index=0;index<spans.size();++index) {
         auto& s=spans[index];
         auto& path=s.line;
@@ -158,12 +212,6 @@ void EngineScene::buildBridges() {
         // The channel clearance is a minimum, not a fixed road elevation.
         const float deck=std::max({water+std::lerp(.75f,clearance+.6f,river)+girder,
                                    height(path.front()),height(path.back())});
-        auto member=[&](SceneryLod type,Vector2 p,float angle,float z,float l,float w,float h,float grade=0.f) {
-            if(h<=0 || l<=0) return;
-            auto pos=meters(p.x,p.y,z);
-            auto half=meters(.5f*l,.5f*w,.5f*h);
-            bridges[type].push_back({{pos.x,pos.y,pos.z,angle},{half.x,half.y,half.z,grade}});
-        };
         auto support=[&](float t,bool bank) {
             auto p=point(t);
             auto d=direction(point(std::max(0.f,t-1)),point(std::min(length,t+1)));
@@ -184,50 +232,18 @@ void EngineScene::buildBridges() {
             support(t,false);
             support(length-t,false);
         }
-        auto panel=[&](Vector2 a,Vector2 b,float za,float zb,bool overWater,int number,
-                       float extendA=0.f,float extendB=0.f) {
-            float len=Vector2Distance(a,b);
-            if(len<.05f) return;
-            auto d=direction(a,b);
-            float angle=std::atan2(d.y,d.x),grade=(zb-za)/len,z=(za+zb)*.5f;
-            auto across=[&](float y){return Vector2Add(Vector2Lerp(a,b,.5f),{-d.y*y,d.x*y});};
-            // A rectangular strip leaves a wedge on the outside of a
-            // bend. Extend to the miter, continuing the same grade.
-            const float shift=.5f*(extendB-extendA);
-            member(bridgeDeck,Vector2Add(across(0),Vector2Scale(d,shift)),angle,
-                   z+grade*shift-.23f,len+.08f+extendA+extendB,width,.46f,grade);
-            for(float sign:{-1.f,1.f}) {
-                auto p=across(sign*(width*.5f-.24f));
-                member(bridgeSteel,p,angle,z-.5f*(girder+.4f),len+.10f,.43f,girder-.4f,grade);
-                // Only the continuous side barriers stop vehicles. The
-                // bridgeRail pair below represents running rails for trains.
-                member(bridgeGuard,p,angle,z+.31f,len+.06f,.34f,.62f,grade);
-                if(overWater && length>=60) {
-                    member(bridgeSteel,p,angle,z+3.7f,len+.12f,.29f,.32f);
-                    member(bridgeSteel,p,angle,z+2.1f,len,.22f,.40f,(number%2?3.2f:-3.2f)/len);
-                    member(bridgeSteel,Vector2Subtract(p,Vector2Scale(d,len*.5f)),angle,z+2.1f,.26f,.26f,3.2f);
-                }
-                if(s.rail) member(bridgeRail,across(.72f*sign),angle,z+.082f,len+.05f,.14f,.164f,grade);
-            }
-            if(!s.rail && s.width>=6) member(roadStripe,across(0),angle,z+.018f,len*.62f,.14f,.035f,grade);
-        };
-        const auto miter=[&](Vector2 a,Vector2 b) {
-            const float dot=std::clamp(Vector2DotProduct(a,b),0.f,1.f);
-            return .5f*width*std::sqrt((1-dot)/(1+dot));
-        };
         int number=0;
         for(size_t i=1;i<path.size();++i) {
             int n=std::max(1,int(std::ceil((stations[i]-stations[i-1])/10.f)));
             const auto dir=direction(path[i-1],path[i]);
-            const float left=i>1 ? miter(direction(path[i-2],path[i-1]),dir) : 0;
-            const float right=i+1<path.size() ? miter(dir,direction(path[i],path[i+1])) : 0;
+            const float left=i>1 ? miter(width,direction(path[i-2],path[i-1]),dir) : 0;
+            const float right=i+1<path.size() ? miter(width,dir,direction(path[i],path[i+1])) : 0;
             for(int j=0;j<n;++j)
-                panel(Vector2Lerp(path[i-1],path[i],float(j)/n),Vector2Lerp(path[i-1],path[i],float(j+1)/n),
-                      deck,deck,true,number++,j==0 ? left : 0,j==n-1 ? right : 0);
+                panel(width,s.rail,girder,length>=60,Vector2Lerp(path[i-1],path[i],float(j)/n),Vector2Lerp(path[i-1],path[i],float(j+1)/n),
+                      deck,deck,number++,j==0 ? left : 0,j==n-1 ? right : 0);
         }
         // Plan first: only emit a ramp if it can meet dry ground on
         // connected transport. Otherwise terminate at the abutment.
-        struct Station { Vector2 p; float z,ground,join,run,low; };
         for(int end=0;end<2;++end) {
             Vector2 p=end?path.back():path.front();
             auto d=outward(end);
@@ -251,46 +267,182 @@ void EngineScene::buildBridges() {
                 const float toe=std::clamp(std::sqrt(std::max(0.f,z-low)/(12*grade)),.2f,1.f);
                 z-=grade*step*std::min(toe,(run+.5f*step)/36.f);
                 run+=step;
-                ramp.push_back({*q,z,ground,miter(d,axis),run,low});
+                ramp.push_back({*q,z,ground,miter(width,d,axis),run,low});
                 d=axis;
                 p=*q;
                 if(z<=low-.04f) { landed=true; break; }
             }
-            if(!landed) {
-                // A short, connected approach may have enough run for the
-                // grade but not for both easements. Spend only the spare
-                // length on easing rather than losing the entire ramp.
-                while(!ramp.empty() && deck-grade*ramp.back().run>ramp.back().low-.04f)
-                    ramp.pop_back();
-                if(ramp.empty()) continue;
-                const float length=ramp.back().run;
-                const float drop=std::max(0.f,deck-ramp.back().low+.04f);
-                const float ease=std::clamp(length-drop/grade,0.f,std::min(36.f,.5f*length));
-                const float slope=drop/(length-ease);
-                for(auto& step:ramp) {
-                    // Integrate a trapezoidal grade profile (flat at both ends).
-                    const float t=std::min(step.run,length-step.run);
-                    const float fall=slope*(t<ease ? .5f*t*t/ease : t-.5f*ease);
-                    step.z=deck-(step.run<.5f*length ? fall : drop-fall);
+            if(ramp.empty()) continue;
+            const auto start=end?path.back():path.front();
+            ramp.insert(ramp.begin(),Station{start,deck,height(start),0,0,0});
+            approaches.push_back({width,girder,s.rail,landed,false,std::move(ramp)});
+        }
+    }
+    // Each approach owns its full trace, including an unlanded end. Where
+    // opposing traces overlap on the same road, replace both descents with
+    // one continuous viaduct. Use spatial buckets, not an all-pairs search.
+    struct Link { size_t approach,station; };
+    const auto bucket=[](Vector2 p){return Key{int(std::floor(p.x/8)),int(std::floor(p.y/8))};};
+    std::multimap<Key,Link> traces;
+    for(size_t a=0;a<approaches.size();++a) {
+        const auto& line=approaches[a].steps;
+        for(size_t j=0;j<line.size();++j) traces.emplace(bucket(line[j].p),Link{a,j});
+    }
+    for(size_t a=0;a<approaches.size();++a) {
+        auto& left=approaches[a];
+        if(left.joined) continue;
+        auto& line=left.steps;
+        for(size_t i=1;i<line.size() && !left.joined;++i) {
+            const auto p=line[i].p,dir=direction(line[i-1].p,p);
+            const auto [x,y]=bucket(p);
+            for(int u=x-1;u<=x+1 && !left.joined;++u) for(int v=y-1;v<=y+1 && !left.joined;++v) {
+                auto [it,end]=traces.equal_range({u,v});
+                for(;it!=end;++it) {
+                    const auto [b,j]=it->second;
+                    auto& right=approaches[b];
+                    if(b<=a || right.joined || left.rail!=right.rail || !j) continue;
+                    auto& back=right.steps;
+                    auto d=direction(back[j].p,back[j-1].p);
+                    auto delta=Vector2Subtract(p,back[j].p);
+                    float overlap=Vector2DotProduct(delta,dir);
+                    if(Vector2DotProduct(dir,d)<.95f || overlap<-.05f || overlap>6.1f ||
+                       std::abs(dir.x*delta.y-dir.y*delta.x)>.8f) continue;
+                    const float length=line[i].run+back[j].run-overlap;
+                    const float rise=back.front().z-line.front().z;
+                    if(length<2 || std::abs(rise)>length*(left.rail?.039f:.119f)) continue;
+                    // Cut the shared segment once. Recompute chainage after
+                    // joining so no grade discontinuity appears on a curve.
+                    std::vector<Station> joined(line.begin(),line.begin()+i);
+                    for(size_t k=j;k-->0;) {
+                        auto station=back[k];
+                        float step=Vector2Distance(joined.back().p,station.p);
+                        if(step<.05f) continue;
+                        station.run=joined.back().run+step;
+                        joined.push_back(station);
+                    }
+                    if(std::abs(rise)>joined.back().run*(left.rail?.04f:.12f)) continue;
+                    for(size_t k=0;k<joined.size();++k) {
+                        auto& step=joined[k];
+                        step.z=line.front().z+rise*step.run/joined.back().run;
+                        step.join=k && k+1<joined.size() ? miter(left.width,
+                            direction(joined[k-1].p,step.p),direction(step.p,joined[k+1].p)) : 0;
+                    }
+                    line.swap(joined);
+                    left.joined=right.joined=true;
+                    back.clear();
+                    break;
                 }
             }
-            p=end?path.back():path.front();
-            z=deck;
-            float spacing=0;
-            for(size_t i=0;i<ramp.size();++i) {
-                const auto& step=ramp[i];
-                float next=step.z;
-                panel(p,step.p,z,next,false,0,step.join,i+1<ramp.size() ? ramp[i+1].join : 0);
-                spacing+=Vector2Distance(p,step.p);
-                if(spacing>=36 && next>step.ground+1.6f) {
-                    auto axis=direction(p,step.p);
-                    member(bridgePier,step.p,std::atan2(axis.y,axis.x),(step.ground+next-2)*.5f,
-                           2.1f,width*.75f,next-step.ground+1.1f);
-                    spacing=0;
-                }
-                p=step.p;
-                z=next;
+        }
+    }
+    // Grade-limited earthworks already support trucks on ordinary slopes.
+    // Replace a genuine double ramp with a short deck, not a second road
+    // over a hillside. Never bridge a gap in map data or an at-grade gate.
+    std::set<Key> occupied;
+    if(!roadGrade.dips.empty() || (nativeTerrain && !nativeTerrain->dips.empty()))
+        for(const auto& item:approaches) for(const auto& step:item.steps) occupied.insert(bucket(step.p));
+    const auto spanDip=[&](Vector2 seed,const terrain::RoadGrade::Dip& dip) {
+        if(occupied.contains(bucket(seed))) return;
+        float width=0;
+        auto start=advance(seed,dip.axis,dip.rail,&width);
+        if(!start || wet(*start)!=false) return;
+        const float base=height(*start);
+        std::vector<Station> line;
+        for(float sign:{-1.f,1.f}) {
+            auto d=Vector2Scale(dip.axis,sign),p=*start;
+            float run=0;
+            while(run<dip.run) {
+                auto q=advance(p,d,dip.rail,nullptr,true);
+                if(!q || wet(*q)!=false || wet(Vector2Lerp(p,*q,.5f))!=false ||
+                   occupied.contains(bucket(*q))) return;
+                d=direction(p,*q);
+                if(sign*Vector2DotProduct(dip.axis,d)<.75f) return;
+                const float ground=height(*q);
+                run+=Vector2Distance(p,*q);
+                line.push_back({*q,ground,ground,0,sign*run,ground});
+                p=*q;
             }
+            if(line.back().ground<base+.9f) return;
+            if(sign<0) {
+                std::ranges::reverse(line);
+                line.push_back({*start,base,base,0,0,base});
+            }
+        }
+        // Bury each end under the lower shoulder. The deck and terrain
+        // meet via their upper envelope, just as on river approaches.
+        const auto toe=[&](const Station& a,const Station& b) {
+            const auto d=direction(a.p,b.p);
+            const auto delta=Vector2Scale({-d.y,d.x},width*.5f);
+            return std::min({a.ground,height(Vector2Add(a.p,delta)),height(Vector2Subtract(a.p,delta))})-.04f;
+        };
+        const float za=toe(line.front(),line[1]),zb=toe(line.back(),line[line.size()-2]);
+        const float grade=(zb-za)/(line.back().run-line.front().run);
+        if(std::abs(grade)>(dip.rail?.039f:.119f)) return;
+        for(size_t i=0;i<line.size();++i) {
+            auto& step=line[i];
+            step.z=za+grade*(step.run-line.front().run);
+            if(step.run==0 && step.z<base+.8f) return;
+            if(i && i+1<line.size())
+                step.join=miter(width,direction(line[i-1].p,step.p),direction(step.p,line[i+1].p));
+        }
+        for(const auto& step:line) occupied.insert(bucket(step.p));
+        approaches.push_back({width,.65f,dip.rail,true,true,std::move(line)});
+    };
+    if(nativeTerrain) for(const auto& dip:nativeTerrain->dips) {
+        const auto p=nativeTerrain->vertices[dip.index].position;
+        spanDip({p.x/unitsPerMeter,p.y/unitsPerMeter},dip);
+    }
+    const auto offset=[&](int i) {
+        const int a=std::clamp(i,-innerCells,innerCells);
+        const int b=std::clamp(i-a,-middleCells,middleCells);
+        return a*terrainSpacing+b*outerSpacing+(i-a-b)*horizonSpacing;
+    };
+    for(const auto& dip:roadGrade.dips) {
+        const float x=gridCenter.x+offset(dip.index%(terrainCells+1)-terrainCells/2);
+        const float y=gridCenter.y+offset(dip.index/(terrainCells+1)-terrainCells/2);
+        if(nativeTerrain && nativeTerrain->surface(x,y)) continue;
+        spanDip({x/unitsPerMeter,y/unitsPerMeter},dip);
+    }
+    for(auto& approach:approaches) {
+        auto& ramp=approach.steps;
+        if(ramp.size()<2) continue;
+        const float width=approach.width,deck=ramp.front().z;
+        const float grade=approach.rail?.022f:.055f;
+        const bool landed=approach.landed || approach.joined;
+        Vector2 p=ramp.front().p;
+        float z=deck;
+        if(!landed) {
+            // A short, connected approach may have enough run for the
+            // grade but not for both easements. Spend only the spare
+            // length on easing rather than losing the entire ramp.
+            while(ramp.size()>1 && deck-grade*ramp.back().run>ramp.back().low-.04f)
+                ramp.pop_back();
+            if(ramp.size()<2) continue;
+            const float length=ramp.back().run;
+            const float drop=std::max(0.f,deck-ramp.back().low+.04f);
+            const float ease=std::clamp(length-drop/grade,0.f,std::min(36.f,.5f*length));
+            const float slope=drop/(length-ease);
+            for(auto& step:ramp) {
+                // Integrate a trapezoidal grade profile (flat at both ends).
+                const float t=std::min(step.run,length-step.run);
+                const float fall=slope*(t<ease ? .5f*t*t/ease : t-.5f*ease);
+                step.z=deck-(step.run<.5f*length ? fall : drop-fall);
+            }
+        }
+        float spacing=0;
+        for(size_t i=1;i<ramp.size();++i) {
+            const auto& step=ramp[i];
+            float next=step.z;
+            panel(width,approach.rail,approach.girder,false,p,step.p,z,next,0,step.join,i+1<ramp.size() ? ramp[i+1].join : 0);
+            spacing+=Vector2Distance(p,step.p);
+            if(spacing>=36 && next>step.ground+1.6f) {
+                auto axis=direction(p,step.p);
+                member(bridgePier,step.p,std::atan2(axis.y,axis.x),(step.ground+next-2)*.5f,
+                       2.1f,width*.75f,next-step.ground+1.1f);
+                spacing=0;
+            }
+            p=step.p;
+            z=next;
         }
     }
     buildLevelCrossings();
