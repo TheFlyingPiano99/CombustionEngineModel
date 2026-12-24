@@ -1,0 +1,25 @@
+\thispagestyle{empty}
+\noindent\tagline{Computer graphics\quad / \quad Systems and representations}\hfill
+{\small\sffamily December 2026}\par\vspace{5pt}
+\noindent{\sffamily\bfseries\fontsize{28}{30}\selectfont Visibility before filtering\par}
+\noindent{\sffamily\fontsize{16}{18}\selectfont Architectural impostors in a planet-scale vehicle simulator\par}
+\vspace{5pt}\noindent{\sffamily\small\color{slate}CombustionEngineModel project\enspace / \enspace Implementation study and analytical evaluation}\par\vspace{9pt}
+\noindent\begin{minipage}{\linewidth}
+\includegraphics[viewport=0 98 1920 718,clip,width=\linewidth]{figures/flight.png}
+\captionof{figure}{\textbf{The Danube from a local camera height of 1.2 km.} The river, terrain, streets and individually oriented buildings span different sampling regimes in a single Vulkan frame. The image is a crop of a diagnostic flight, not an aerial photograph. Map data: OpenFreeMap, OpenMapTiles, \copyright\ \href{https://www.openstreetmap.org/copyright}{OpenStreetMap contributors} (ODbL); elevation: Terrarium.}\label{fig:flight}
+\end{minipage}
+\startcols
+\subsection{Abstract}
+A building seen first from a truck and then from above changes which surfaces are visible. Filtering the same image coordinates across a bank of views can turn that change into a moving band of roof material on a wall. We study this failure in a simulator that streams measured terrain and vector features while integrating engines, vehicles and fluids locally. We describe a hybrid impostor that assigns surface identity by ray intersection, evaluates windows in wall coordinates and filters only residual roof attributes across registered views. For a normalized flat prism we derive a tight lower bound on roof-mask error when the side and overhead images have fixed weights. In a sweep of 91 elevations, mean absolute mask error is 0.1428 for shared coordinates and at least 0.0990 (rounded) when correcting only the intermediate view. Geometric classification removes this error for the specified prism. We distinguish that result from visual evidence in the renderer and from measurements of frame pacing and terrain retrieval. The study identifies where low-cost proxies can preserve identity, and where visibility, latency and available data still limit continuity.
+
+\smallskip\noindent\textbf{Keywords.} Image-based rendering, urban visualization, level of detail, simulation, view interpolation.
+\subsection{\texorpdfstring{1\quad Introduction}{Introduction}}
+The most revealing test of a distant city is sometimes to stop moving forward and climb. A wall shrinks, its roof grows and a lit window near the eaves must remain on the wall until it disappears. A cross-fade can be perfectly smooth in time and still violate this requirement. In an interactive world a window also has state: replacing one side of the building by another can switch the wrong lights on.
+
+Our application brings this problem into focus. A workshop houses a running engine; a boat follows mapped water and a truck traverses deformable ground. A free camera can leave either vehicle, rise to orbit and return. A single high-resolution mesh cannot cover the visible domain. Nor can a single static color texture describe the world under changing illumination. The engineering question is which information must survive a change of representation.
+
+\lead{Contributions.} First, we describe a one-card construction that keeps rectangular wall and room coordinates explicit while sharing a small directional atlas across buildings. Second, we separate registration error from a visibility error floor and give a reproducible test for both. Third, we document how the renderer separates geometric reach, data residency and local physical interaction. A recorded flight and a paired retrieval probe quantify costs without attributing them to unmeasured optimizations.
+
+The first two contributions concern a restricted graphics problem. We do not claim a new general reconstruction method, a first use of ray-cast impostors or a validated digital twin of Budapest. Throughout, \emph{identity} refers to the discrete surface, feature or simulated quantity to which a sample belongs; \emph{appearance} denotes values that may be filtered once that identity is known.
+\stopcols
+\setcounter{section}{1}

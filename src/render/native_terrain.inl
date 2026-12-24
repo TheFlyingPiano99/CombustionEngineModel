@@ -1,0 +1,220 @@
+// In survey mode the original mesh still supplies the outer LODs, the map
+// coordinates and a fallback for missing tiles. Indices cut a hole in it:
+// the native samples are appended to the same vertex buffer, not overlaid.
+struct EngineScene::NativeTerrain {
+    std::vector<EngineSceneVertex> vertices;
+    std::vector<uint32_t> indices,rows;
+    int width=0,height=0,padding=0;
+    Vector2 origin{},east{},north{};
+
+    // Invert the horizontal projection only. At arbitrary contact positions
+    // use exactly the two triangle planes drawn by Vulkan, not another DEM
+    // filter. One correction handles Mercator scale change within the patch.
+    std::optional<float> surface(float x,float y) const {
+        const auto coordinates=[&](float dx,float dy) {
+            return Vector2{east.x*dx+east.y*dy,north.x*dx+north.y*dy};
+        };
+        auto q=coordinates(x-origin.x,y-origin.y);
+        if(q.x< -16 || q.y< -16 || q.x>width+16 || q.y>height+16) return {};
+        const auto plane=[&](Vector2 p) {
+            const int i=std::clamp(int(p.x),0,width-2),j=std::clamp(int(p.y),0,height-2);
+            const auto* v=vertices.data()+j*width+i;
+            const auto a=v->position,b=v[1].position,c=v[width+1].position,d=v[width].position;
+            const float u=p.x-i,t=p.y-j;
+            return Vector3Add(a,Vector3Add(Vector3Scale(Vector3Subtract(c,a),std::min(u,t)),
+                Vector3Scale(Vector3Subtract(u>t ? b : d,a),std::abs(u-t))));
+        };
+        const auto p=plane(q);
+        q=Vector2Add(q,coordinates(x-p.x,y-p.y));
+        // Round-off at a perimeter sample must not switch contacts back
+        // to the smoothed surface.
+        constexpr float eps=.001f;
+        if(q.x< -eps || q.y< -eps || q.x>width-1+eps || q.y>height-1+eps) return {};
+        q.x=std::clamp(q.x,0.f,float(width-1));
+        q.y=std::clamp(q.y,0.f,float(height-1));
+        return plane(q).z;
+    }
+};
+
+std::span<const EngineSceneVertex> EngineScene::nativeVertices() const {
+    if(!nativeTerrain) return {};
+    return nativeTerrain->vertices;
+}
+
+std::span<const uint32_t> EngineScene::terrainIndices() const {
+    if(!nativeTerrain) return {};
+    return nativeTerrain->indices;
+}
+
+void EngineScene::buildNativeTerrain(float radius) {
+    constexpr int zoom=world::StreamPolicy{}.localZoom;
+    const int side=world::tileSide(zoom);
+    constexpr int wrap=world::StreamPolicy::horizonSpan*16;
+    // Unwrap around the very same origin as the ground shader. The extra
+    // period keeps the raster indices positive on either side of longitude 180.
+    const int west=(terrainCenter->x&~(wrap-1))-wrap;
+    const int north=(terrainCenter->y&~(wrap-1))-wrap;
+    const int mid=terrainCells/2;
+    const auto base=[&](int i,int j){return uint32_t(6*(j*terrainCells+i));};
+    const auto uv=[&](int x,int y){return terrainMesh[base(mid+x,mid+y)].material;};
+    // Include the protected core on both sides of the terrain snap cell.
+    const auto bounds=[&](float offset) {
+        constexpr float guard=(terrain::Lod::core_m+.5f*terrain::Spline::snap_m)*unitsPerMeter;
+        return std::pair{int(std::floor(std::min(-guard,offset-radius)/terrainSpacing)),
+                         int(std::ceil(std::max(guard,offset+radius)/terrainSpacing))};
+    };
+    const auto [xMin,xMax]=bounds(observer.x-gridCenter.x);
+    const auto [yMin,yMax]=bounds(observer.y-gridCenter.y);
+    const auto sw=uv(xMin,yMin),nw=uv(xMin,yMax),se=uv(xMax,yMin),ne=uv(xMax,yMax);
+    const float left=4*std::min(sw.x,nw.x)+wrap,right=4*std::max(se.x,ne.x)+wrap;
+    const float top=4*std::min(nw.y,ne.y)+wrap,bottom=4*std::max(sw.y,se.y)+wrap;
+    int x0=3*wrap,y0=x0,x1=0,y1=0,n=0;
+    for(const auto& [key,tile]:terrainTiles) {
+        if(key.zoom!=zoom) continue;
+        const int x=(key.x-west+side)%side,y=key.y-north;
+        if(x+1<=left || x>=right || y+1<=top || y>=bottom) continue;
+        x0=std::min(x0,x); y0=std::min(y0,y);
+        x1=std::max(x1,x+1); y1=std::max(y1,y+1);
+        n=std::max(n,tile->samplesPerSide);
+    }
+    if(!n) return;
+    // Each Terrarium pixel is one measurement at the cell centre. In
+    // particular, adjacent tiles never share or average an edge sample.
+    x0=std::max(x0*n,int(std::ceil(left*n-.5f)));
+    x1=std::min(x1*n,int(std::ceil(right*n-.5f)));
+    y0=std::max(y0*n,int(std::ceil(top*n-.5f)));
+    y1=std::min(y1*n,int(std::ceil(bottom*n-.5f)));
+    const int w=x1-x0,h=y1-y0;
+    if(w<2 || h<2) return;
+    auto patch=std::make_shared<NativeTerrain>();
+    patch->width=w;
+    patch->height=h;
+    patch->vertices.resize(size_t(w)*h);
+    auto& vertices=patch->vertices;
+    const float datum=terrainDatum_m();
+    const auto& frame=terrainFrame();
+    bool measured=false;
+    for(int j=0;j<h;++j) {
+        const int y=y1-1-j;
+        for(int x=x0;x<x1;) {
+            const world::TileKey key{zoom,(west+x/n+side)%side,north+y/n};
+            const auto it=terrainTiles.find(key);
+            const auto* tile=it==terrainTiles.end() ? nullptr : it->second.get();
+            const world::TileKey parent{zoom-2,key.x/4,key.y/4};
+            const auto& map=mapWindow[world::MapTile::slot(parent)];
+            const auto project=[&](int col) {
+                const auto p=frame.toLocal(world::tileCoordinate(key,(col%n+.5)/n,(y%n+.5)/n));
+                return Vector2{p.east_m*unitsPerMeter,p.north_m*unitsPerMeter};
+            };
+            const int end=std::min(x1,(x/n+1)*n);
+            // Amortize geodetic projection over short horizontal runs.
+            // No such approximation is made to the elevation channel.
+            while(x<end) {
+                const int start=x,stop=std::min(end,x+32);
+                const auto a=project(start),b=project(stop-1);
+                for(;x<stop;++x) {
+                    const auto p=Vector2Lerp(a,b,float(x-start)/std::max(1,stop-1-start));
+                    const float gx=mid+(p.x-gridCenter.x)/terrainSpacing,gy=mid+(p.y-gridCenter.y)/terrainSpacing;
+                    if(gx<=mid-innerCells+1 || gx>=mid+innerCells-1 ||
+                       gy<=mid-innerCells+1 || gy>=mid+innerCells-1) return;
+                    const float u=((x+.5f)/n-wrap)*.25f,v=((y+.5f)/n-wrap)*.25f;
+                    const auto* cell=&terrainMesh[base(int(gx),int(gy))];
+                    // The corners of the rectangular stitch lie in the
+                    // blended LOD. Retain the normal mesh height there.
+                    const float dx=p.x-observer.x,dy=p.y-observer.y;
+                    float z=tile && tile->samplesPerSide==n ? tile->at(x%n,y%n) : world::missingElevation;
+                    if(world::usableElevation(z)) {
+                        // Ocean soundings describe the seabed, not the
+                        // water surface. Keep inland depressions intact.
+                        if(z<0 && map && map->key==parent && !map->ocean.empty()) {
+                            constexpr int dim=world::MapTile::side;
+                            if(map->ocean[int((v-std::floor(v))*dim)*dim+int((u-std::floor(u))*dim)]) z=0;
+                        }
+                        z=(z-datum)*unitsPerMeter;
+                        const float dz=z-observer.z;
+                        if(dx*dx+dy*dy+dz*dz>radius*radius &&
+                           terrain::coreDistance_m((p.x-gridCenter.x)/unitsPerMeter,(p.y-gridCenter.y)/unitsPerMeter,
+                                                   dz/unitsPerMeter)>terrain::Lod::core_m) z=world::missingElevation;
+                    } else z=world::missingElevation;
+                    if(std::isfinite(z)) measured=true;
+                    else {
+                        const float s=gx-int(gx),t=gy-int(gy);
+                        z=cell[0].position.z*(1-std::max(s,t))+cell[2].position.z*std::min(s,t)
+                            +cell[s>t ? 1 : 5].position.z*std::abs(s-t);
+                    }
+                    vertices[j*w+x-x0]={{p.x,p.y,z},{0,0,1},{u,v,0,cell->material.w}};
+                }
+            }
+        }
+    }
+    if(!measured) return;
+    const auto first=vertices.front().position;
+    const auto dx=Vector3Scale(Vector3Subtract(vertices[w-1].position,first),1.f/(w-1));
+    const auto dy=Vector3Scale(Vector3Subtract(vertices[(h-1)*w].position,first),1.f/(h-1));
+    const float det=dx.x*dy.y-dx.y*dy.x;
+    if(!(det>0)) return;
+    patch->origin={first.x,first.y};
+    patch->east={dy.y/det,-dy.x/det};
+    patch->north={-dx.y/det,dx.x/det};
+    for(int y=0;y<h;++y) for(int x=0;x<w;++x) {
+        auto* v=&vertices[y*w+x];
+        const auto east=Vector3Subtract(v[x<w-1 ? 1 : 0].position,v[x>0 ? -1 : 0].position);
+        const auto up=Vector3Subtract(v[y<h-1 ? w : 0].position,v[y>0 ? -w : 0].position);
+        v->normal=Vector3Normalize(Vector3CrossProduct(east,up));
+        v->material.z=std::min(.75f,.45f*std::sqrt(v->normal.x*v->normal.x+v->normal.y*v->normal.y)/
+                                       std::max(.0001f,v->normal.z));
+    }
+
+    // One indexed draw. Walk the two perimeters in order so the seam
+    // references the very same vertices as both grids (no skirts or holes).
+    int l=terrainCells,b=l,e=0,t=0;
+    for(int k:{0,w-1,(h-1)*w,h*w-1}) {
+        const auto p=vertices[k].position;
+        const int x=int(terrainIndex(p.x-gridCenter.x)),y=int(terrainIndex(p.y-gridCenter.y));
+        l=std::min(l,x-1); e=std::max(e,x+2);
+        b=std::min(b,y-1); t=std::max(t,y+2);
+    }
+    auto& indices=patch->indices;
+    indices.reserve(6*(size_t(w)*h+terrainCells*terrainCells));
+    const auto fine=[&](int i,int j){return uint32_t(terrainMesh.size()+j*w+i);};
+    const auto tri=[&](uint32_t a,uint32_t b,uint32_t c){indices.insert(indices.end(),{a,b,c});};
+    const auto join=[&](int row,int inner,bool south) {
+        int i=l,j=0;
+        while(i<e || j<w-1) {
+            const auto a=base(i,row),d=fine(j,inner);
+            const bool outer=i<e && (j==w-1 || (i+1-l)*(w-1)<=(j+1)*(e-l));
+            const auto next=outer ? base(++i,row) : fine(++j,inner);
+            if(south) tri(a,next,d);
+            else tri(a,d,next);
+        }
+    };
+    patch->padding=4+int(std::ceil(std::abs(dy.y)/terrainSpacing));
+    int j=0;
+    for(int y=0;y<terrainCells;++y) {
+        patch->rows.push_back(uint32_t(indices.size()));
+        const auto original=[&](int start,int end) {
+            for(auto k=base(start,y);k<base(end,y);++k) indices.push_back(k);
+        };
+        if(y<b || y>=t) { original(0,terrainCells); continue; }
+        original(0,l);
+        original(e,terrainCells);
+        if(y==b) join(b,0,true);
+        while(j<h-1 && (j+1)*(t-b)<=(y+1-b)*(h-1)) {
+            for(int i=0;i<w-1;++i) {
+                const auto a=fine(i,j);
+                tri(a,a+1,a+w+1);
+                tri(a,a+w+1,a+w);
+            }
+            tri(base(l,y),fine(0,j),fine(0,j+1));
+            tri(base(e,y),fine(w-1,j+1),fine(w-1,j));
+            ++j;
+        }
+        tri(base(l,y),fine(0,j),base(l,y+1));
+        tri(base(e,y),base(e,y+1),fine(w-1,j));
+        if(y+1==t) join(t,h-1,false);
+    }
+    patch->rows.push_back(uint32_t(indices.size()));
+    // Include rotated tile corners in row-clipped camera and shadow passes.
+    patch->padding+=int(std::ceil(std::abs(dx.y)*(w-1)/terrainSpacing));
+    nativeTerrain=std::move(patch);
+}

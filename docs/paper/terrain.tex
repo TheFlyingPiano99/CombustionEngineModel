@@ -1,0 +1,41 @@
+\paperpage{Geodesy, streaming and contact}
+\section{Seeing farther without moving the contact surface}
+\startcols
+\subsection{Two numerical domains}
+Earth-fixed positions use double precision. For geodetic latitude $\varphi$, longitude $\lambda$, height $h_e$, semi-major axis $a$ and eccentricity $e$, let $N=a/\sqrt{1-e^2\sin^2\varphi}$. In the WGS84 model, with $c=\cos\varphi$,
+\[
+ X=\begin{pmatrix}(N+h_e)c\cos\lambda\\ (N+h_e)c\sin\lambda\\
+        [N(1-e^2)+h_e]\sin\varphi\end{pmatrix}.
+\]
+Subtract the local origin $X_0$ before projecting onto east, north and up. Only small offsets need enter the local floating-point scene. At Earth's radius, binary32 spacing is about half a metre, already greater than a wake cell. Recentring and carrying small motion increments protect vehicle motion. Local terrain accounts for departure from the tangent plane. A spherical backdrop is an approximation, not the ellipsoid used for positioning.
+
+\lead{The horizon is not a mesh radius.} For mean radius $R=6371$ km and height $h\ge0$ above sea level, the slant range to tangency is $d=\sqrt{h(2R+h)}$. For a unit ray with vertical component $u_z$, put $b=-(R+h)u_z$. For $h>0$ and $b\ge d$, the first positive sphere intersection is
+\begin{equation}
+s=\frac{d^2}{b+\sqrt{b^2-d^2}} .
+\end{equation}
+This rationalized root avoids subtracting nearly equal numbers for a downward view at modest height. At 22 km, $d=529.9$ km. A rule extending a 40 km patch by five times height would reach only 150 km.
+
+The background begins to stream as $d$ approaches half the local mesh range $L$ and blends in over roughly $0.55L$ to $0.8L$. A global zoom-3 set (64 tiles) and regional $4^2$ and $6^2$ sets at zooms 6 and 9 bound spherical sampling. A height correction adds parallax; it cannot resolve arbitrary terrain occlusion. Polar coverage is limited by the source projection.
+
+\lead{Depth allocation.} Ground reach is $\max(L,1.2d)$; the cloud bound has a separate local floor. The far clip includes altitude and headroom. The near clip rises above 10 km altitude and the split moves outward in steps above 9 km. Each projection preserves $x,y,w$ and maps forward depth $z\in[n,f]$ to $n(f-z)/(z(f-n))$. With floating depth the far pass writes $[0,2^{-16}]$ and the near pass uses the remaining interval, initially splitting at 3.2 km. Fixed-point depth uses equal halves and 384 m. This exploits reversed depth precision \cite{depth}, not a second full-size depth buffer. Vegetation and buildings retain independent ranges.
+
+\subsection{From sources to a snapshot}
+A Terrarium texel \cite{dem} decodes in metres as $256r+g+b/256-32768$ for byte channels. A zoom-15 tile has $256^2$ samples: roughly 3.2 m ground spacing at Budapest, not necessarily native measurement resolution. Vector tiles \cite{vector} supply cover, water and transport at zoom 13 and finer footprints at 14; coarser fallbacks cover missing detail. A typical fine request ranks a $3\times3$ neighborhood and additional tiles within about 1.12 km. Look-ahead prioritizes travel direction.
+
+Separate pools service elevation (4 workers), base maps (3), outlines (2), depths (2) and aerial data (3). Queued obsolete requests can be removed; a completed request is checked against current demand. Batching arrivals avoids rebuilding for every response. A terrain worker prepares replacements from retained snapshots while the old mesh remains visible. This bounds concurrent fetches, not latency. At a permitted flight speed of 100 km/s a 1.12 km lead buys just 11.2 ms. Coarser coverage is unavoidable.
+
+\subsection{Continuity at the wheel}
+A rolling lattice snaps in 240 m increments, carrying overlapping 10 m knots forward. A changed target starts from the current height. A cubic ease $S(p)=3p^2-2p^3$ blends to the new value with $p$ advancing by $\min(\Delta t,0.05)/2$ up to one (seconds). Nearby drawing and contact sample a tensor product of four uniform cubic B-spline weights per axis:
+\[
+ 6B(t)=\big((1-t)^3,\ 4-6t^2+3t^3,\
+             1+3t+3t^2-3t^3,\ t^3\big).
+\]
+The nonnegative weights sum to one, so knot extremes bound the surface. The interior is $C^2$ for a fixed regular grid, not necessarily across representation boundaries. The finest diagnostic mode instead exposes source samples. Smoothness is not evidence of survey accuracy.
+
+\lead{Roads and rails.} For a triangle with elevations $z$, let $a=(-x,x-y,y)$ encode its transverse slope functional from projected edge coefficients. With normalized bound $b_s$ the local correction is
+\[
+ z\leftarrow\clipop_{\rm bounds}\!\left(z-a\,
+ \frac{a^\top z-\clipop_{[-b_s,b_s]}(a^\top z)}{a^\top a}\right).
+\]
+The projection removes only excess cross-slope. A 9.8\% target leaves margin below 10\%. Cut/fill and dry-neighbor limits constrain displacement, wet samples are protected and corrections spread to shoulders. Neighboring triangles share variables: bounded iterations do not certify every slope. Attempts to level connected water globally produced ravines at banks and are disabled. Narrow diagonal wet connections are preserved during shore smoothing instead.
+\stopcols

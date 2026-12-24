@@ -6,6 +6,7 @@
 #include "render/sky_lighting.hpp"
 #include "render/pipe_joints.hpp"
 #include "world/chart.hpp"
+#include <atomic>
 #include <chrono>
 #include <iostream>
 #include <future>
@@ -52,6 +53,55 @@ namespace {
 }
 
 int main(int argc, char** argv) try {
+    for(auto band:{scene_depth::floating,scene_depth::fixed}) {
+        float previous=0;
+        for(float altitude:{0.f,300.f,1000.f,8500.f,14000.f,22000.f,45000.f,80000.f,18000000.f}) {
+            const auto v=scene_depth::flight(band,altitude,40000,.07f);
+            const double tangent=std::sqrt(std::pow(6371000.+altitude,2)-6371000.*6371000.);
+            require(v.groundRadius_m>=40000 && v.cloudRadius_m>=20000 &&
+                    v.cloudRadius_m<=v.groundRadius_m && v.cloudRadius_m/1.2+1>=tangent,
+                    "Ground and cloud ranges cover the tangent from low flight through orbit");
+            require(v.groundRadius_m>previous && v.near_m<v.split_m && v.split_m<v.far_m &&
+                    v.far_m>std::hypot(altitude,v.groundRadius_m),"Horizon grows and both depth passes stay valid");
+            previous=v.groundRadius_m;
+        }
+        const auto mountain=scene_depth::flight(band,20,40000,.07f,2800);
+        const auto flight=scene_depth::flight(band,2820,40000,.07f);
+        require(mountain.groundRadius_m==flight.groundRadius_m && mountain.far_m>190000 &&
+                mountain.near_m==.07f && mountain.split_m==band.split_m,
+                "Sea-level altitude sets the horizon without moving the local near plane");
+    }
+    for(int i=2;i<=11;++i) {
+        const auto detail=terrain::Lod::forQuality(i*.1f);
+        const auto band=terrain::Lod::regional(10000,i*.1f);
+        require(detail.fine_m()>=500 && detail.inner()%8==0 &&
+                detail.inner()*10>=detail.fine_m()+200 && band.start>=500 &&
+                band.end>band.start && band.end<=10000,"Protect the terrain core and bound the atlas blend");
+    }
+    for(double lon:{-179.99,0.,179.99}) {
+        require(world::aerialPlan({47,lon,0},0).empty() && !world::aerialPlan({47,lon,0},120).empty(),
+                "The local mesh can request aerial coverage before a 300 m climb");
+        const auto plan=world::aerialPlan({47,lon,0},5000);
+        std::array<bool,world::AerialTile::count> used{};
+        for(auto key:plan) {
+            const auto i=world::AerialTile::slot(key);
+            require(i>=0 && i<int(used.size()) && !used[i],"Unique aerial slots, including the date line");
+            used[i]=true;
+        }
+        require(plan.size()==116 && world::aerialPlan({47,lon,0},18000000).size()==64,
+                "Only the global level stays resident in orbit");
+        require(world::aerialPlan({47,lon,0},75000,terrain::Lod::forQuality(.2f)).size()==80 &&
+                world::aerialPlan({47,lon,0},75000).size()==116,
+                "A stationary high-altitude view can release and reload its finest aerial tiles");
+    }
+    {
+        auto roof=std::make_shared<world::MapTile>();
+        roof->key={13,4444,2888};
+        roof->buildings.push_back({.5f,.5f,.1f,.04f,.6f,12});
+        const auto image=EngineScene::bakeRoofs({roof,{}});
+        require(image && (image->texels[32*64+32]>>24)>0 && image->texels.front()==0,
+                "Downsampled top views cover only the rotated roof footprint");
+    }
     require(argc == 2, "Expected engine directory");
     {
         world::CrossingGate gate;
@@ -84,6 +134,28 @@ int main(int argc, char** argv) try {
                 "Two complementary camera frusta must meet at one reversed depth");
         require(farZ(14000*u)>farZ(14000.1f*u) && farZ(65000*u)>0,
                 "Preserve depth separation at the skyline and room beyond the terrain fade");
+
+        // scenery.vert relies on the projected eye's Z to move only the
+        // depth of a card. Check that contract with a translated camera.
+        const Vector3 eye{1480*u,-590*u,4*u};
+        const auto view=MatrixLookAt(eye,Vector3Add(eye,{1,0,0}),{0,0,1});
+        const auto camera=MatrixMultiply(view,vp);
+        const auto cardDepth=[&](bool far,float distance,float pull) {
+            const auto m=far ? scene_depth::projection(camera,split,end) :
+                               scene_depth::projection(camera,.1f,split);
+            const auto z=[&](Vector3 p){ return m.m2*p.x+m.m6*p.y+m.m10*p.z+m.m14; };
+            const auto p=Vector3Add(eye,{distance,0,0});
+            const float w=m.m3*p.x+m.m7*p.y+m.m11*p.z+m.m15;
+            return (z(p)+z(eye)*pull/(distance-pull))/w;
+        };
+        for(float d:{1400*u,14000*u}) {
+            const auto m=d>split ? distant : close;
+            const float card=cardDepth(d>split,d,10*u);
+            require(card>depth(m,d-6*u,0,1) && card<depth(m,d-11*u,0,1) && card<depth(m,d-250*u,0,1),
+                    "Billboard should clear local ground but remain behind closer terrain");
+        }
+        require(cardDepth(false,split+4*u,10*u)>0 && cardDepth(true,split+4*u,10*u)>1,
+                "A card pulled across the depth split must survive only in the near pass");
     }
     {
         using namespace sun_shadow;
@@ -153,6 +225,29 @@ int main(int argc, char** argv) try {
                 "Low sunlight warms the diffuse fill as well as the direct beam");
     }
     world::PlanetWorld planet;
+    {
+        using namespace std::chrono;
+        const auto wall=sys_days{year{2026}/12/31}+hours{22}+seconds{33};
+        world::RealTimeClock clock;
+        constexpr int east=5*3600+45*60;
+        const auto live=clock.localTime(85,east,wall);
+        require(!live.manual && !live.approximate && live.minuteOfDay==3*60+45,
+                "Civil offsets include fractional hours and local calendar rollover");
+        clock.setLocalTime(23*60+59,east,wall);
+        require(clock.now(wall)==sys_days{year{2027}/1/1}+hours{18}+minutes{14} &&
+                clock.localTime(85,east,wall+minutes{1}).minuteOfDay==0,
+                "Manual time keeps the local date, clears seconds and ticks through midnight");
+        require(clock.localTime(-74,-5*3600,wall).minuteOfDay==13*60+14,
+                "Travel converts the same manual instant into the destination's time");
+        const auto generation=clock.generation();
+        clock.setLocalTime(0,-5*3600,wall);
+        require(generation && clock.generation()!=generation && clock.localTime(-74,-5*3600,wall).manual &&
+                clock.now(wall)==sys_days{year{2027}/1/1}+hours{5},"Midnight is a valid second edit");
+        clock.setLocalTime(std::nullopt,0,wall);
+        const auto solar=clock.localTime(-90,{},wall);
+        require(clock.now(wall)==wall && !solar.manual && solar.approximate && solar.minuteOfDay==16*60 &&
+                clock.generation()==generation+2,"Going live invalidates billboards and restores the wall clock");
+    }
     {
         using namespace std::chrono;
         const auto epoch=world::skyAt({0,79.53938163,0},sys_days{year{2000}/1/1}+hours{12});
@@ -319,6 +414,16 @@ int main(int argc, char** argv) try {
                     "The high-detail ring must cover a kilometre even near a Budapest tile corner");
         }
         require(keys.size()<=world::StreamPolicy{}.maxVisibleTiles,"Bound the extra elevation requests");
+        const world::Geodetic arctic{85.,179.9999,0};
+        const world::LocalFrame polar(arctic);
+        const world::TileStreamPlanner planner;
+        const auto cold=planner.elevationPlan(planner.streamTiles(arctic,0),terrain::Lod::forQuality(.2f),false);
+        for(int i=0;i<64;++i) {
+            const float a=2*PI*i/64;
+            const auto p=world::FloatingOrigin::fromEcef(polar.toEcef(world::LocalPosition{500*std::cos(a),500*std::sin(a),0}));
+            require(std::ranges::find(cold,world::tileFor(p,15))!=cold.end(),
+                    "At high latitudes even minimum FPS quality must cover the 500 m core across the date line");
+        }
     }
     {
         // A nearly diagonal route beside a locked low riverbank used to
@@ -360,6 +465,31 @@ int main(int argc, char** argv) try {
                 "Lookahead must preserve the observer and parent at a diagonal date-line crossing");
         for(auto key:planner.visibleTiles(ahead,0))
             require(std::ranges::find(predicted,key)!=predicted.end(),"Preload the next detail window");
+    }
+    {
+        const auto fine=window.front(),coarse=window[1];
+        std::atomic<int> downloads{};
+        world::TileStreamService tiles([&](world::TileKey k,std::string& data) {
+            ++downloads;
+            data=std::to_string(k.zoom);
+            return true;
+        },2,1);
+        const std::vector<world::TileKey> full{fine,coarse};
+        tiles.request(full);
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+        while(tiles.size()<2 && std::chrono::steady_clock::now()<deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const auto ready=tiles.collect(full);
+        require(ready.size()==2 && ready[0].second=="15" && ready[1].second=="13" &&
+                tiles.collect(full).empty(),"Collect both source resolutions exactly once in priority order");
+        tiles.retain({coarse},full);
+        require(tiles.deliveredCount()==1,"A demoted tile is no longer active");
+        tiles.retain(full);
+        tiles.request(full);
+        require(tiles.takeReady(fine)=="15" && !tiles.takeReady(coarse) && downloads==2,
+                "Promotion redelivers only changed chunks without another download");
+        tiles.retain({});
+        require(!tiles.size(),"Release even warm DEMs after leaving the neighbourhood");
     }
     {
         using Water=terrain::WaterSurface;
@@ -455,6 +585,9 @@ int main(int argc, char** argv) try {
         patch.retarget(0,0,[&](int x,int y){return ridge(x,y)+10;},true);
         patch.advance(1.f);
         const float started=patch.sample(50,0,0);
+        for(int y=-patch.half;y<=patch.half;y+=7) for(int x=-patch.half;x<=patch.half;++x)
+            require(std::abs(patch.atKnot(x,y,13)-patch.sample(float(x),float(y),13))<.0001f,
+                    "Fast knot evaluation must match the contact spline, including the edge blend");
         require(started>h && started<h+.05f,"A stalled frame must not finish the elevation blend");
         patch.retarget(24,0,[&](int x,int y){return ridge(x+24,y)+10;},true);
         require(patch.sample(26,0,0)==started,"A moving mesh must retain in-progress world heights");
@@ -473,6 +606,14 @@ int main(int argc, char** argv) try {
         const int side=world::tileSide(15);
         require(keys.size()<=world::StreamPolicy{}.maxVisibleTiles && keys[1]==world::tileFor(location,13),
                 "Keep the fine window bounded and prioritize the central parent");
+        const world::TileStreamPlanner planner;
+        const auto reduced=planner.elevationPlan(keys,terrain::Lod::forQuality(.2f),false);
+        require(reduced.size()<keys.size() && reduced.front()==center && reduced[1]==keys[1] &&
+                planner.elevationPlan(keys,terrain::Lod::forQuality(1.f),false)==keys,
+                "A stationary camera replans elevation requests on LOD changes");
+        for(auto key:keys) if(key.zoom==11 || (key.zoom==15 && std::abs(key.y-center.y)<=1 &&
+            std::min(std::abs(key.x-center.x),side-std::abs(key.x-center.x))<=1))
+            require(std::ranges::find(reduced,key)!=reduced.end(),"Protect the camera and every horizon fallback");
         const auto plan=world::planMaps(keys,location,{},view_settings::Scenery::maxBuilding_m);
         require(plan.local.size()>=2 && plan.local[0]==keys[1] && plan.local[1]==world::tileFor(location,14),
                 "Schedule nearby footprints immediately after the central shoreline");
@@ -486,6 +627,15 @@ int main(int argc, char** argv) try {
         for(auto key:plan.local) if(key.zoom==13 || key.zoom==14) mark(key);
         require(!plan.skyline.empty() && world::planMaps(keys,location,{},0).skyline.empty(),
                 "Only request the extra skyline ring when buildings are enabled");
+        const auto overhead=world::planMaps(keys,location,{},0,true);
+        require(!overhead.skyline.empty() &&
+                std::ranges::all_of(overhead.skyline,[](auto k){return k.zoom==13;}),
+                "Ground alone needs no full-resolution skyline refinement");
+        const auto normal=world::planMaps(keys,location,{},15000);
+        const auto withRoofs=world::planMaps(keys,location,{},15000,true);
+        require(withRoofs.skyline.size()>normal.skyline.size() &&
+                std::equal(normal.skyline.begin(),normal.skyline.end(),withRoofs.skyline.begin()),
+                "Roof bakes must not delay any visible building request");
         for(auto key:plan.skyline) mark(key);
         for(int dy=-44;dy<=44;++dy) for(int dx=-44;dx<=44;++dx) {
             if(dx*dx+dy*dy>44*44) continue;
@@ -1534,9 +1684,10 @@ int main(int argc, char** argv) try {
                 scene->build(state);
                 require(!scene->getLighting().lantern,"Cull distant lantern shadow passes");
                 scene->selectScenery(above,{});
-                require(scene->instances()[EngineScene::roofHouse].size()==1 &&
+                require(scene->instances()[EngineScene::houseCard].size()==1 &&
+                        scene->instances()[EngineScene::detailedHouse].empty() &&
                         scene->getMeshVertexCount()<nearCount && scene->getPropellerVertices().empty(),
-                        "Distant workshop must use an instance instead of the interactive interior");
+                        "Distant workshop must use a single card instead of another building mesh");
                 scene->setObserver({});
                 scene->build(state);
                 const world::TileStreamPlanner planner;
@@ -2013,11 +2164,16 @@ int main(int argc, char** argv) try {
                     scene->selectScenery(eye,{});
                     require(close.empty() && !grass[EngineScene::grassBlade].empty() &&
                             grass[EngineScene::grassTuft].empty(),"Keep mesh blades throughout the extended middle band");
+                    view_settings::Scenery low;
+                    low.grassProjection=1000;
+                    scene->selectScenery(eye,low);
+                    require(!grass[EngineScene::grassBunch].empty() && grass[EngineScene::grassBlade].empty() &&
+                            grass[EngineScene::grassTuft].empty(),"Group subpixel blades without switching to cards");
                     eye.x=flight.x+190*u;
                     scene->selectScenery(eye,{});
-                    require(!grass[EngineScene::grassTuft].empty() && grass[EngineScene::grassCard].empty() &&
+                    require(!grass[EngineScene::grassCluster].empty() && grass[EngineScene::grassCard].empty() &&
                             close.empty() && grass[EngineScene::grassBlade].empty(),
-                            "Dense fine tufts must replace the simple blade meshes");
+                            "Geometric clumps must replace the simple blade meshes");
                     eye.x=flight.x+400*u;
                     scene->selectScenery(eye,{});
                     require(!grass[EngineScene::grassCard].empty() &&
@@ -2100,16 +2256,16 @@ int main(int argc, char** argv) try {
                 viewHouse(445);
                 require(housesAt(EngineScene::detailedHouse).size()==1,"Keep detailed houses to 450 m");
                 viewHouse(455);
-                require(housesAt(EngineScene::roofHouse).size()==1 && batches[EngineScene::treeCard].size()==4 &&
+                require(housesAt(EngineScene::detailedHouse).size()==1 && batches[EngineScene::treeCard].size()==4 &&
                         nearTrees().empty(),"Distant trees must be billboards only");
                 viewHouse(795);
-                require(housesAt(EngineScene::roofHouse).size()==1 &&
-                        housesAt(EngineScene::roofHouse).front().sizeTint.w==nearHome.sizeTint.w,
+                require(housesAt(EngineScene::detailedHouse).size()==1 &&
+                        housesAt(EngineScene::detailedHouse).front().sizeTint.w==nearHome.sizeTint.w,
                         "Keep shaped roofs and room identity to 800 m");
                 viewHouse(805);
-                require(batches[EngineScene::blockHouse].size()==1 &&
-                        batches[EngineScene::blockHouse].front().sizeTint.w==nearHome.sizeTint.w,
-                        "Far buildings should keep their style on a simple block");
+                require(housesAt(EngineScene::detailedHouse).size()==1 &&
+                        housesAt(EngineScene::detailedHouse).front().sizeTint.w==nearHome.sizeTint.w,
+                        "Far buildings should keep their style on the full mesh");
                 const auto faceHouse=[&](float distance,float direction) {
                     Vector3 eye{house.x+distance*u,house.y,house.z};
                     auto vp=MatrixMultiply(MatrixLookAt(eye,Vector3Add(eye,{direction,0,0}),{0,0,1}),
@@ -2123,11 +2279,22 @@ int main(int argc, char** argv) try {
                 faceHouse(400,1);
                 require(housesAt(EngineScene::detailedHouse).size()==1,"Retain off-screen sun casters");
                 viewHouse(995);
-                require(batches[EngineScene::blockHouse].size()==1 && homeCards()==0,
-                        "Keep solid blocks up to the skyline transition");
+                require(housesAt(EngineScene::detailedHouse).size()==1 && homeCards()==0,
+                        "Keep full geometry up to the skyline transition");
                 viewHouse(1005);
-                require(batches[EngineScene::blockHouse].empty() && homeCards()==1,
-                        "A skyline card replaces the block without losing dimensions or facade identity");
+                require(housesAt(EngineScene::detailedHouse).empty() && homeCards()==1,
+                        "A skyline card replaces the mesh without losing dimensions or facade identity");
+                view_settings::Scenery reduced;
+                reduced.quality=.2f;
+                const auto adaptiveHouse=[&](float distance) {
+                    scene->selectScenery({house.x,house.y,house.z+distance*u},reduced);
+                };
+                adaptiveHouse(245);
+                require(housesAt(EngineScene::detailedHouse).size()==1 && homeCards()==0,"Mesh up to adaptive floor");
+                adaptiveHouse(255);
+                require(housesAt(EngineScene::detailedHouse).empty() && homeCards()==1,"Only a card above adaptive floor");
+                adaptiveHouse(5770);
+                require(housesAt(EngineScene::detailedHouse).empty() && homeCards()==0,"No object beyond adaptive reach");
                 viewHouse(28795);
                 require(batches[EngineScene::houseCard].size()==1,"Keep the skyline to 28800 m by default");
                 viewHouse(28805);
@@ -2196,12 +2363,7 @@ int main(int argc, char** argv) try {
                                 "Indexing must preserve all vertex attributes and winding");
                     }
                 }
-                for(int i=0;i<architecture::roofCount;++i) {
-                    require(models[EngineScene::detailedHouse+i].size()>models[EngineScene::roofHouse+i].size() &&
-                            models[EngineScene::roofHouse+i].size()>models[EngineScene::blockHouse].size(),
-                            "Each building LOD must reduce vertex work");
-                }
-                for(int i=EngineScene::detailedHouse;i<=EngineScene::blockHouse;++i) {
+                for(int i=EngineScene::detailedHouse;i<EngineScene::detailedTower;++i) {
                     int walls=0;
                     float peak=0;
                     for(auto v:models[i]) {
@@ -2212,13 +2374,11 @@ int main(int argc, char** argv) try {
                             ++walls;
                         }
                     }
-                    require(walls==24 && peak==(i==EngineScene::blockHouse ? 1.f : 2.f),
+                    require(walls==24 && peak==2.f,
                             "Four lit walls and a roof that reaches mapped height at every LOD");
                 }
-                require(models[EngineScene::detailedTower].size()>models[EngineScene::steppedTower].size() &&
-                        models[EngineScene::steppedTower].size()>models[EngineScene::distantTower].size(),
-                        "A tower must lose setback geometry with distance");
-                for(auto lod:{EngineScene::detailedTower,EngineScene::steppedTower,EngineScene::distantTower}) {
+                {
+                    const auto lod=EngineScene::detailedTower;
                     int windows=0;
                     float roof=0;
                     for(const auto& v:models[lod]) {
@@ -2231,7 +2391,7 @@ int main(int argc, char** argv) try {
                         } else require(v.material.w==-11 && v.normal.z>=0,
                                        "The crown and exposed terrace rings must face outward");
                     }
-                    require(roof==1 && windows>=24,"All tower LODs keep the full height and four lit facades");
+                    require(roof==1 && windows>=24,"Tower keeps the full height and four lit facades");
                 }
                 using Atlas=EngineScene::PlantAtlas;
                 const auto atlas=EngineScene::foliageAtlas(models,.36f);
@@ -2267,16 +2427,26 @@ int main(int argc, char** argv) try {
                         const bool packed=frame>=Atlas::fullLayers;
                         const int width=packed ? n/2 : n;
                         const auto* p=capture(view);
-                        int opaque=0,up=0,roof=0;
+                        int opaque=0,up=0,roof=0,invalidSlopes=0;
                         for(int y=0;y<width;++y) for(int x=0;x<width;++x) {
                             const int k=y*n*Atlas::planes+x;
                             opaque+=p[k].a>0;
-                            up+=p[k].a && p[k+n].b>150;
+                            up+=p[k].r && p[k+n].b>150;
                             roof+=p[k].a && p[k].r;
+                            if(asset>=Atlas::assets && p[k].a) {
+                                const auto slope=p[k+n];
+                                // The shader supplies wall normals. Only roof
+                                // texels should contribute a tilt to a mip.
+                                invalidSlopes+=slope.b<=128 || (!p[k].r &&
+                                    (slope.r!=128 || slope.g!=128 || slope.b!=255));
+                            }
                         }
                         require(opaque>40,"Every capture must contain geometry");
-                        if(view==16 && asset>=Atlas::assets)
+                        require(!invalidSlopes,"Wall and trim normals must not darken filtered roof texels");
+                        if(view==16 && asset>=Atlas::assets) {
                             require(up>200 && roof>200,"Aerial buildings must expose their actual roof geometry");
+                            require(opaque==width*width,"No cracks along the shared edges of a top-down building");
+                        }
                         if(packed) {
                             const int tile=(frame-Atlas::fullLayers)&3;
                             const auto* last=atlas.pixels.data()+(Atlas::layer(frame)+1)*Atlas::layerPixels-15;
@@ -2360,11 +2530,14 @@ int main(int argc, char** argv) try {
                 scene->selectScenery(Vector3Add(crown,{445*u,0,0}),{});
                 require(batches[EngineScene::detailedTower].size()==1,"Tower detail should match houses");
                 scene->selectScenery(Vector3Add(crown,{795*u,0,0}),{});
-                require(batches[EngineScene::steppedTower].size()==1,"Mid-range skyscraper LOD");
+                require(batches[EngineScene::detailedTower].size()==1,"Full tower at 795 m");
                 scene->selectScenery(Vector3Add(crown,{995*u,0,0}),{});
-                require(batches[EngineScene::distantTower].size()==1,"Distant skyscraper LOD");
+                require(batches[EngineScene::detailedTower].size()==1,"Full tower until billboard switch");
+                scene->selectScenery(Vector3Add(crown,{1005*u,0,0}),{});
+                require(batches[EngineScene::detailedTower].empty() && batches[EngineScene::towerCard].size()==1,
+                        "Only one tower card immediately past the mesh transition");
                 scene->selectScenery(Vector3Add(crown,{28795*u,0,0}),{});
-                require(batches[EngineScene::towerCard].size()==1 && batches[EngineScene::distantTower].empty(),
+                require(batches[EngineScene::towerCard].size()==1 && batches[EngineScene::detailedTower].empty(),
                         "Skyscraper skyline uses cards rather than submitting both models");
                 scene->selectScenery(Vector3Add(crown,{28805*u,0,0}),{});
                 require(batches[EngineScene::towerCard].empty(),"Cull towers beyond 28800 m by default");
@@ -2777,6 +2950,90 @@ int main(int argc, char** argv) try {
                         require(std::abs(scene->terrainHeightAt({x*u,770*u,0})-section[(x+1400)/50])<.002f,
                                 "The contact surface must follow the same unaltered hillside");
                 }
+                {
+                    // A single-pixel peak narrower than the normal mesh pitch.
+                    const world::TileKey key{15,32767,16384},east{15,0,16384};
+                    scene->setFlightOrigin(world::tileCenter(key));
+                    scene->setObserver({});
+                    scene->setTerrainLod(0);
+                    scene->evictTerrainTiles({key,east});
+                    constexpr int n=256,x=148,y=123;
+                    std::vector<float> heights(n*n,100);
+                    heights[y*n+x]=152.5f;
+                    heights[y*n+x+2]=world::missingElevation;
+                    heights[y*n+252]=132;
+                    scene->setTerrainTile({key,n,std::move(heights)});
+                    scene->build(state);
+                    const auto p=scene->terrainFrame().toLocal(world::tileCoordinate(key,(x+.5)/n,(y+.5)/n));
+                    const Vector3 peak{p.east_m*u,p.north_m*u,0};
+                    const float filtered=scene->terrainHeightAt(peak);
+                    require(scene->nativeVertices().empty() && scene->terrainIndices().empty(),
+                            "Native terrain is opt-in");
+                    scene->setRawElevation(true);
+                    scene->build(state);
+                    const auto samples=scene->nativeVertices();
+                    const auto indices=scene->terrainIndices();
+                    const size_t base=scene->terrainVertices().size(),hit=(n-1-y)*n+x;
+                    const float z=(152.5f-scene->terrainDatum_m())*u;
+                    require(samples.size()==n*n && samples[hit].position.z==z &&
+                            std::isfinite(samples[hit+2].position.z) &&
+                            std::abs(scene->terrainHeightAt(peak)-z)<.05f*u && std::abs(filtered-z)>u,
+                            "Use each DEM cell centre without filtering and fill only missing readings");
+                    const size_t center=base/2+3*size_t(std::sqrt(base/6));
+                    require(!indices.empty() && indices.size()%3==0 &&
+                            std::ranges::max(indices)<base+samples.size() &&
+                            std::ranges::find(indices,center)==indices.end(),
+                            "Native triangles must replace, not cover, the central mesh");
+                    const auto [start,count]=scene->shadowTerrain(peak.y,10*u);
+                    require(start+count<=indices.size() &&
+                            std::ranges::count(indices.subspan(start,count),base+hit)==6,
+                            "Row-cropped shadow passes include the measured peak");
+                    scene->setTerrainTile({east,n,std::vector<float>(n*n,101)});
+                    scene->build(state);
+                    const auto joined=scene->nativeVertices();
+                    const auto fullCount=joined.size();
+                    require(joined.size()>n*n && std::abs(joined[n].position.z-joined[n-1].position.z-u)<.001f &&
+                            std::abs(joined[n].position.x-joined[n-1].position.x-4.78f*u)<.02f*u,
+                            "Across longitude 180 keep both measurements one pixel apart");
+                    scene->setObserver({0,0,1100*u});
+                    scene->build(state);
+                    require(scene->nativeVertices().empty(),"Climbing out of the fine band restores the blended DEM");
+                    scene->setObserver({});
+                    scene->setRawElevation(false);
+                    scene->build(state);
+                    require(scene->terrainIndices().empty() && std::abs(scene->terrainHeightAt(peak)-filtered)<.01f*u,
+                            "Disabling comparison restores the original spline");
+                    scene->setObserver({-115*u,0,0});
+                    scene->setTerrainQuality(.2f);
+                    scene->build(state);
+                    require(scene->terrainVertices().size()<base/2 && std::abs(scene->terrainHeightAt(peak)-filtered)<.01f*u,
+                            "Low FPS cuts the triangle budget without degrading nearby ground");
+                    scene->setRawElevation(true);
+                    scene->build(state);
+                    require(scene->nativeVertices().size()<fullCount && std::abs(scene->terrainHeightAt(peak)-z)<.05f*u,
+                            "Adaptive survey terrain still resolves individual measurements near the observer");
+                    const auto beforeMove=scene->terrainRevision();
+                    scene->setObserver({115*u,0,0});
+                    scene->build(state);
+                    const auto edge=scene->terrainFrame().toLocal(world::tileCoordinate(key,252.5/n,(y+.5)/n));
+                    const float edgeHeight=scene->terrainHeightAt({edge.east_m*u,edge.north_m*u,0});
+                    require(scene->terrainRevision()==beforeMove && std::abs(edgeHeight/u+scene->terrainDatum_m()-132)<.05f,
+                            "Moving to the far edge of a snap cell keeps full detail within 500 m without a rebuild");
+                    scene->setObserver({});
+                    scene->setTerrainQuality(1.f);
+                    scene->build(state);
+                    require(scene->terrainVertices().size()==base,"Recover the original terrain lattice");
+                    scene->setRawElevation(false);
+                    scene->setTerrainLod(1);
+                    scene->build(state);
+                    const auto coarse=scene->terrainRevision();
+                    scene->setRawElevation(true);
+                    scene->build(state);
+                    require(scene->nativeVertices().empty() && scene->terrainRevision()==coarse,
+                            "Comparison must not rebuild lower terrain LODs");
+                    scene->setRawElevation(false);
+                    scene->setTerrainLod(0);
+                }
                 // A mountain that becomes the flight origin has a local
                 // height near zero but must still be above the snowline.
                 const world::Geodetic summit{45.83,6.86,0};
@@ -2793,6 +3050,15 @@ int main(int argc, char** argv) try {
                 require(std::abs(scene->terrainHeightAt({})/u-scene->localSnowLine_m()-
                                  (4700-world::mountainSnowLine_m(summit.latitude_deg)))<.1f,
                         "Snow follows absolute elevation after fine tile calibration");
+                scene->setLocalTime(0);
+                scene->build(state);
+                require(scene->localTime().manual && scene->getSolarPosition().up<0 &&
+                        scene->getLighting().rooms.hour<.1f,"Midnight drives both sky and room schedules");
+                scene->setLocalTime(12*60);
+                scene->build(state);
+                require(scene->getSolarPosition().up>0 && std::abs(scene->getLighting().rooms.hour-12)<.1f &&
+                        std::abs(scene->weatherSeconds()-world::weatherUnixNow())<1,
+                        "Changing the Sun does not time-warp live weather");
                 scene->setPlanetOverview(true);
                 scene->setTerrainTile({world::tileFor(summit,3),2,{4700,4700,4700,4700}});
                 const auto& globe=scene->build(state);
@@ -2800,6 +3066,8 @@ int main(int argc, char** argv) try {
                     return v.position.z>25 && v.material.x>.8f && v.material.z>.95f;
                 }),"The globe also shows high alpine snow");
                 scene->setPlanetOverview(false);
+                scene->setLocalTime(std::nullopt);
+                require(!scene->localTime().manual,"Return from a manual sky to real time");
                 const world::Geodetic target{-33.86,151.21,0};
                 scene->setFlightOrigin(target);
                 const auto remote=planner.streamTiles(target,0);
@@ -2873,7 +3141,8 @@ int main(int argc, char** argv) try {
                 scene->build(state,nullptr,.016f);
                 scene->setFlightOrigin(target);
                 scene->evictTerrainTiles(remote);
-                scene->setTerrainTile({remote.front(),2,{30,30,30,30}});
+                scene->setRawElevation(true);
+                scene->setTerrainTile({remote.front(),256,std::vector<float>(256*256,30)});
                 auto lawn=std::make_shared<world::MapTile>();
                 lawn->key=remote[1];
                 std::ranges::fill(lawn->cover,world::MapTile::grass);
@@ -2884,9 +3153,9 @@ int main(int argc, char** argv) try {
                     scene->build(state,nullptr,.016f);
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 }
-                require(!scene->terrainVertices().empty() &&
+                require(!scene->terrainVertices().empty() && !scene->nativeVertices().empty() &&
                         std::abs(scene->terrainHeightAt({})-base)<.02f*u,
-                        "Publish a completed terrain job after a teleport");
+                        "Publish a completed native terrain job after a teleport");
                 scene->selectScenery({0,0,base+u},{});
                 require(!scene->instances()[EngineScene::grassClose].empty(),
                         "Publish only the destination terrain and its prepared grass masks");
@@ -2909,8 +3178,29 @@ int main(int argc, char** argv) try {
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 } while(!hasHouse() && std::chrono::steady_clock::now()<timeout);
                 require(hasHouse(),"Publish late buildings on the scenery worker");
-                require(scene->terrainRevision()==groundRevision,"Late buildings must not replace terrain");
+                require(scene->terrainRevision()==groundRevision && !scene->terrainIndices().empty(),
+                        "Late buildings must not replace native terrain");
                 require(!scene->instances()[EngineScene::grassClose].empty(),"Keep grass when adding buildings");
+                const auto fullSize=scene->terrainVertices().size();
+                const auto waitForReplacement=[&](float quality) {
+                    const auto old=scene->terrainRevision();
+                    const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+                    scene->setTerrainQuality(quality);
+                    do {
+                        scene->build(state,nullptr,.016f);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    } while(scene->terrainRevision()==old && std::chrono::steady_clock::now()<until);
+                    require(scene->terrainRevision()>old,"A stationary terrain chunk must be replaced on an LOD change");
+                };
+                scene->setTerrainQuality(.8f);
+                scene->build(state,nullptr,.016f);
+                require(scene->terrainRevision()==groundRevision,"Keep the resident LOD visible during worker reload");
+                waitForReplacement(.2f);
+                require(scene->terrainVertices().size()<fullSize/2 && !scene->nativeVertices().empty(),
+                        "A superseded terrain job must not overwrite the latest requested LOD");
+                waitForReplacement(1.f);
+                require(scene->terrainVertices().size()==fullSize,"Restore cached high detail without camera motion");
+                scene->setRawElevation(false);
                 scene->setFlightOrigin(std::nullopt);
                 scene->build(state);
             }

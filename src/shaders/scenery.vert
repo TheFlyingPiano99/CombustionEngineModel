@@ -11,7 +11,7 @@ layout(push_constant) uniform SceneryCamera {
     mat4 viewProjection;
     vec4 eye;
     vec4 wind;    // east, north, gust phase, units per metre
-    vec4 vehicle; // centre in metres, forward axis
+    vec4 vehicle; // centre in metres, forward axis scaled by grass reach
     vec4 axles;   // half wheelbase, half track, signed speed, ground z
 } camera;
 layout(location=0) out vec3 worldPosition;
@@ -107,7 +107,8 @@ void grass(bool card) {
     vec3 eye=(camera.eye.xyz-root)/unit;
     float d=length(eye);
     float seed=fract(normal.z+hash.z);
-    if(cover.x<.08 || (!card && hash.z>=cover.x) || d>=6000.) {
+    float reach=length(camera.vehicle.zw);
+    if(cover.x<.08 || (!card && hash.z>=cover.x) || d>=reach) {
         gl_Position=vec4(0,0,-1,1);
         return;
     }
@@ -120,7 +121,7 @@ void grass(bool card) {
     float angle=6.2831853*fract(13.71*seed);
     vec2 lean=vec2(cos(angle),sin(angle));
     vec3 up=vec3(0,0,1);
-    float fade=1.-smoothstep(5220.,6000.,d);
+    float fade=1.-smoothstep(.87*reach,reach,d);
     if(card) {
         h*=fade*sqrt(cover.x);
         width*=sqrt(cover.x);
@@ -140,7 +141,7 @@ void grass(bool card) {
     // and outwards. A speed-dependent wake springs back behind the axle.
     vec2 rel=p-camera.vehicle.xy;
     if(camera.axles.x>0. && dot(rel,rel)<400. && abs(z/unit-camera.axles.w)<1.1) {
-        vec2 f=camera.vehicle.zw, side=vec2(-f.y,f.x);
+        vec2 f=camera.vehicle.zw/reach, side=vec2(-f.y,f.x);
         float s=dot(rel,f),r=dot(rel,side);
         float run=s*(camera.axles.z<0.?-1.:1.);
         float trail=min(15.,abs(camera.axles.z)*.85);
@@ -303,22 +304,21 @@ void main() {
             float rise=form==2u ? min(.12*sizeTint.z,.7*camera.wind.w)
                                 : min(.33*sizeTint.z,pitch*(.85+.30*variation)*sizeTint.y);
             wallHeight-=rise;
-            if(material.b==0.) {
-                p.z=min(position.z,1.)*wallHeight+max(0.,position.z-1.)*rise;
-                verticalScale=material.a==-5. ? rise : wallHeight;
-            }
+            p.z=min(position.z,1.)*wallHeight+max(0.,position.z-1.)*rise;
+            verticalScale=material.a==-5. ? rise : wallHeight;
         }
         if(material.a==-14. || material.a==-15.) {
             // Project the footprint, including its depth when viewed from
             // above, onto one eye-facing quad. The fragment pass cuts out
             // the silhouette and shades its roof and visible walls.
             float skirt=elevated ? 0. : tower ? .04 : .20;
-            float width=tower ? 1.-.12*mix(.25,1.15,variation) : 1.;
-            vec3 halfSize=vec3(sizeTint.xy*width,.5*(1.+skirt)*sizeTint.z);
+            vec3 halfSize=vec3(sizeTint.xy,.5*(1.+skirt)*sizeTint.z);
             cardGrid=max(vec3(1.),round(vec3(2.*halfSize.xy,wallHeight)/
                          (camera.wind.w*vec3(bayWidth,bayWidth,storey))));
             vec3 center=positionAngle.xyz+vec3(0,0,.5*(1.-skirt)*sizeTint.z);
-            vec3 facing=normalize(camera.eye.xyz-center);
+            vec3 toEye=camera.eye.xyz-center;
+            float range=max(length(toEye),.0001);
+            vec3 facing=toEye/range;
             vec3 right=length(facing.xy)>.0001 ? normalize(vec3(-facing.y,facing.x,0)) : vec3(1,0,0);
             vec3 up=cross(facing,right);
             float w=dot(abs(vec3(right.xy*rotation,right.z)),halfSize);
@@ -330,6 +330,17 @@ void main() {
             // Low eleven bits carry zero or a one-based 32x32 tile index.
             buildingSlot|=tower ? 4096 : 2048;
             projectVertex();
+            // Test the front of the rotated building, not the plane through
+            // its centre. Allow a little relief at grounded foundations, but
+            // never pull a long, end-on block through a foreground ridge.
+            float front=dot(abs(vec3(facing.xy*rotation,facing.z)),halfSize);
+            float relief=elevated ? 0. : min(.25*min(w,h),2.*camera.wind.w);
+            float pull=min(front+relief,min(length(vec2(w,h)),.10*range));
+            // In either reversed-Z frustum clip.z = A*clip.w + B, where
+            // B is clip.z at the eye. Scale range by (range-pull)/range
+            // for depth only, preserving XY, interpolation and early Z.
+            float B=(camera.viewProjection*vec4(camera.eye.xyz,1.)).z;
+            gl_Position.z+=B*pull/(range-pull);
             return;
         }
         float row=0.;

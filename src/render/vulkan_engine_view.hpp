@@ -14,6 +14,7 @@
 #include "world/weather_service.hpp"
 #include "world/planet_world.hpp"
 #include "world/map_tile.hpp"
+#include "world/aerial.hpp"
 #include "world/bathymetry.hpp"
 
 namespace engine_document { struct MeasuredAssembly; template<class T> struct BasicDocument; }
@@ -53,12 +54,15 @@ public:
     void setMapWindow(const world::MapWindow& maps,const world::MapWindow& detail,
                        const world::HorizonWindow& horizon,const world::SkylineWindow& skyline);
     float buildingRange_m() const;
+    terrain::Lod streamingLod() const;
     void setChartSource(world::TileStreamService::Fetcher fetch,world::WeatherService::Fetcher weather);
     static world::TerrainTile decodeElevationTile(world::TileKey tile, const std::string& png);
     void setElevationTile(world::ElevationData tile);
+    void setAerialWindow(const world::AerialWindow& tiles);
     void evictTerrainTiles(const std::vector<world::TileKey>& visible);
     void setTerrainLod(int lod);
     double terrainCameraDistance_m() const;
+    double aerialAltitude_m() const;
     world::Geodetic terrainCenter() const;
     std::optional<world::Geodetic> terrainLookahead() const;
     world::Geodetic terrainOrigin() const;
@@ -72,6 +76,8 @@ public:
     std::size_t workshopLocationCount() const;
     world::Geodetic workshopLocation() const;
     world::SolarPosition solarPosition() const;
+    world::LocalTime localTime() const;
+    void setLocalTime(std::optional<int> minuteOfDay);
     std::string workshopLocationName() const;
     EngineControlInput readControls(GUI& gui, std::size_t magnetos, bool hasCooling, float frameTime);
     // The airflow, if given, blows the engineer's clothes.

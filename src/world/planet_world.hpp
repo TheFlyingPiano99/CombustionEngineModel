@@ -1,6 +1,7 @@
 #pragma once
 
 #include "world/global_coordinates.hpp"
+#include "world/terrain_lod.hpp"
 #include "world/world_clock.hpp"
 #include <algorithm>
 #include <array>
@@ -253,8 +254,9 @@ struct StreamPolicy {
     double regionalRadius_m = 25000;
     int localZoom = 15;
     int regionalZoom = 10;
-    // Two 3x3 elevation windows offset by at most one tile on each axis.
-    static constexpr int maxDetailTiles=64;
+    // At the Mercator limit a z15 tile is only ~106 m across. Allow
+    // extra tiles there only for the protected core and its seam taps.
+    static constexpr int detailBudget=64, maxDetailTiles=128;
     std::size_t maxVisibleTiles = maxDetailTiles + parentSpan*parentSpan + horizonSpan*horizonSpan;
 };
 
@@ -326,7 +328,8 @@ public:
         const auto uv=tileUv(middle,center);
         const double metres=40075016.686*std::cos(std::clamp(center.latitude_deg,-85.,85.)*
                                                   std::numbers::pi/180.)/side;
-        const int radius=std::min(5,int(std::ceil(1010./metres)));
+        constexpr double preload_m=1120.; // full 1.10x FPS headroom plus neighbour taps
+        const int radius=std::min(6,int(std::ceil(preload_m/metres)));
         if(radius>1) {
             std::vector<std::pair<double,TileKey>> extra;
             for(int y=-radius;y<=radius;++y) for(int x=-radius;x<=radius;++x) {
@@ -334,10 +337,11 @@ public:
                 const double dx=std::max(0.,std::abs(x+.5-uv[0])-.5);
                 const double dy=std::max(0.,std::abs(y+.5-uv[1])-.5);
                 const double d=std::hypot(dx,dy)*metres;
-                if(d<=1010.) extra.push_back({d,{middle.zoom,(middle.x+x+side)%side,middle.y+y}});
+                if(d<=preload_m) extra.push_back({d,{middle.zoom,(middle.x+x+side)%side,middle.y+y}});
             }
             std::sort(extra.begin(),extra.end());
             for(const auto& [d,key]:extra) {
+                if(tiles.size()>=StreamPolicy::detailBudget+1 && d>terrain::Lod::core_m) break;
                 if(tiles.size()>=std::min(policy.maxVisibleTiles,std::size_t(StreamPolicy::maxDetailTiles+1))) break;
                 if(std::ranges::find(tiles,key)==tiles.end()) tiles.push_back(key);
             }
@@ -373,6 +377,34 @@ public:
         return tiles;
     }
 
+    // The full envelope also drives coastlines, transport, and roofs. Only
+    // refine DEMs inside the active bands; keep the horizon as a fallback.
+    // Measure to the whole observer tile, not its centre, so a walk within
+    // the same tile never needs another plan. Keep the vehicle lead strip.
+    std::vector<TileKey> elevationPlan(const std::vector<TileKey>& envelope,
+                                       terrain::Lod lod,bool moving) const {
+        if(envelope.empty() || envelope.front().zoom!=policy.localZoom || lod.step>=10)
+            return envelope;
+        const auto centre=envelope.front();
+        const int side=tileSide(centre.zoom);
+        const double width=40075016.686*std::cos(tileCenter(centre).latitude_deg*std::numbers::pi/180.)/side;
+        const float radius=std::min(float(policy.localRadius_m)*StreamPolicy::fadeScale,
+                                    float(width)*StreamPolicy::outerRadiusTiles);
+        const double regional=terrain::Lod::regional(radius,lod.preloadScale()).end+width;
+        const double fine=lod.fine_m()+lod.blend_m()+200.;
+        auto active=envelope;
+        std::erase_if(active,[&](TileKey key) {
+            if(key.zoom==centre.zoom && moving) return false;
+            if(key.zoom!=centre.zoom && key.zoom!=centre.zoom-2) return false;
+            const int span=1<<(centre.zoom-key.zoom);
+            const int dx=(span*key.x-centre.x+side+side/2)%side-side/2;
+            const int dy=span*key.y-centre.y;
+            const auto gap=[&](int d){return std::max({0,d-1,-d-span});};
+            return std::hypot(gap(dx),gap(dy))*width>(span==1 ? fine : regional);
+        });
+        return active;
+    }
+
     const StreamPolicy& settings() const { return policy; }
 
 private:
@@ -387,8 +419,10 @@ class TileStream {
 public:
     using Fetcher = std::function<bool(TileKey, Payload&)>;
 
-    explicit TileStream(Fetcher fetcher = {}, std::size_t maxCached = 32, std::size_t workerCount = 4)
-        : fetcher(std::move(fetcher)), maxCached(std::max<std::size_t>(1, maxCached)) {
+    explicit TileStream(Fetcher fetcher = {}, std::size_t maxCached = 32, std::size_t workerCount = 4,
+                        Fetcher fallback = {},std::chrono::milliseconds retry=std::chrono::seconds(10))
+        : fetcher(std::move(fetcher)), fallback(std::move(fallback)), retryDelay(retry),
+          maxCached(std::max<std::size_t>(1, maxCached)) {
         workerCount = std::clamp<std::size_t>(workerCount, 1, 8);
         workers.reserve(workerCount);
         for (std::size_t i = 0; i < workerCount; ++i) workers.emplace_back([this] { run(); });
@@ -405,8 +439,11 @@ public:
             const bool hadBacklog=!requests.empty();
             for (const auto tile : tiles) {
                 wanted.insert(tile);
-                if (cache.contains(tile) || queued.contains(tile) || inFlight.contains(tile)) continue;
-                if (const auto it = retryAfter.find(tile); it != retryAfter.end() && now < it->second) continue;
+                if (queued.contains(tile) || inFlight.contains(tile)) continue;
+                // A fallback remains usable during a retry. Only a fresh
+                // online result clears the deadline and replaces it.
+                const auto it=retryAfter.find(tile);
+                if (it==retryAfter.end() ? cache.contains(tile) : now<it->second) continue;
                 queued.insert(tile);
                 requests.push_back(tile);
                 added = true;
@@ -425,8 +462,9 @@ public:
         if (added) changed.notify_all();
     }
 
-    std::optional<Payload> get(TileKey tile) const {
+    std::optional<Payload> get(TileKey tile,bool deliveredOnly=false) const {
         const std::scoped_lock lock(mutex);
+        if(deliveredOnly && !delivered.contains(tile)) return std::nullopt;
         const auto found = cache.find(tile);
         return found == cache.end() ? std::nullopt : std::optional<Payload>(found->second);
     }
@@ -437,6 +475,19 @@ public:
         if (found == cache.end() || delivered.contains(tile)) return std::nullopt;
         delivered.insert(tile);
         return found->second;
+    }
+
+    // One lock per stream, not one per key per frame. Copy cheap immutable
+    // handles in priority order, then let the caller publish without the lock.
+    std::vector<std::pair<TileKey,Payload>> collect(const std::vector<TileKey>& keys) {
+        std::vector<std::pair<TileKey,Payload>> ready;
+        const std::scoped_lock lock(mutex);
+        if(cache.size()==delivered.size()) return ready;
+        for(const auto key:keys) {
+            const auto it=cache.find(key);
+            if(it!=cache.end() && delivered.insert(key).second) ready.emplace_back(key,it->second);
+        }
+        return ready;
     }
 
     void resetDelivery() {
@@ -456,19 +507,26 @@ public:
         if(!delivered.erase(tile)) return;
         cache.erase(tile);
         if(wanted.contains(tile))
-            retryAfter[tile]=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+            retryAfter[tile]=std::chrono::steady_clock::now()+retryDelay;
     }
 
     // Drop payloads and queued work outside the active bubble. An in-flight
     // request cannot be interrupted safely, but its result is discarded unless
     // it is still wanted when the worker finishes.
-    void retain(const std::vector<TileKey>& tiles) {
+    // Optional warm envelope: drop delivery state on demotion, but a
+    // promotion in the same neighbourhood can reuse the decoded payload.
+    void retain(const std::vector<TileKey>& tiles,const std::vector<TileKey>& warm={}) {
         const std::unordered_set<TileKey, TileKeyHash> next(tiles.begin(), tiles.end());
+        const std::unordered_set<TileKey, TileKeyHash> envelope(warm.begin(),warm.end());
         {
             const std::scoped_lock lock(mutex);
             wanted = next;
-            std::erase_if(retryAfter, [&next](const auto& entry) { return !next.contains(entry.first); });
-            std::erase_if(cache, [&next](const auto& entry) { return !next.contains(entry.first); });
+            std::erase_if(retryAfter, [&](const auto& entry) {
+                return !next.contains(entry.first) && !(envelope.contains(entry.first) && cache.contains(entry.first));
+            });
+            std::erase_if(cache, [&](const auto& entry) {
+                return !next.contains(entry.first) && !envelope.contains(entry.first);
+            });
             std::erase_if(delivered, [&next](const TileKey& tile) { return !next.contains(tile); });
             std::erase_if(queued, [&next](const TileKey& tile) { return !next.contains(tile); });
             requests.clear();
@@ -511,12 +569,25 @@ private:
             } catch (...) {
                 received = false;
             }
+            bool restored=false;
+            if(!received && fallback) {
+                bool needed;
+                {
+                    const std::scoped_lock lock(mutex);
+                    needed=!stopRequested && wanted.contains(tile) && !cache.contains(tile);
+                }
+                if(needed) try {
+                    payload={};
+                    restored=fallback(tile,payload);
+                } catch (...) { restored=false; }
+            }
             const std::scoped_lock lock(mutex);
             inFlight.erase(tile);
-            if (!received && wanted.contains(tile))
-                retryAfter[tile] = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-            if (received && wanted.contains(tile)) {
-                retryAfter.erase(tile);
+            if(!wanted.contains(tile)) continue;
+            if (!received) retryAfter[tile] = std::chrono::steady_clock::now() + retryDelay;
+            if (received || restored) {
+                if(received) retryAfter.erase(tile);
+                delivered.erase(tile);
                 cache[tile] = std::move(payload);
                 while (cache.size() > maxCached) {
                     const auto evicted = cache.begin()->first;
@@ -530,7 +601,8 @@ private:
     mutable std::mutex mutex;
     std::condition_variable changed;
     std::vector<std::thread> workers;
-    Fetcher fetcher;
+    Fetcher fetcher,fallback;
+    std::chrono::milliseconds retryDelay;
     std::size_t maxCached;
     bool stopRequested = false;
     std::deque<TileKey> requests;
@@ -620,6 +692,7 @@ public:
     const FloatingOrigin& floatingOrigin() const { return origin; }
     std::size_t workshopIndex() const { return locationIndex; }
     const WorkshopLocation& workshop() const { return workshopLocation(locationIndex); }
+    RealTimeClock clock; // Shared across changes of workshop and floating origin.
     RealTimeClock::TimePoint now() const { return clock.now(); }
     double unixSeconds() const { return clock.unixSeconds(); }
     SolarPosition solarPosition() const { return sunAt(location(), now()); }
@@ -651,7 +724,6 @@ public:
     }
 
 private:
-    RealTimeClock clock;
     LocalFrame frame;
     FloatingOrigin origin;
     TileStreamPlanner tilePlanner;

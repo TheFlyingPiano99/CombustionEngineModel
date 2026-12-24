@@ -2,6 +2,8 @@
 #include "ui/navigation_map.hpp"
 #include "ui/dialogue_ui.hpp"
 #include "render/camera_motion.hpp"
+#include "world/star_catalog.hpp"
+#include "world/celestial.hpp"
 #include "render/shutter_sampling.hpp"
 #include "audio/dialogue_voice.hpp"
 #include "workshop/workshop_layout.hpp"
@@ -18,6 +20,49 @@
 namespace {
     void require(bool condition, const char* message) {
         if (!condition) throw std::runtime_error(message);
+    }
+
+    void catalogSky() {
+        using namespace std::chrono;
+        using namespace world::stars;
+        constexpr double deg=180/std::numbers::pi;
+        const auto epoch=sys_days{year{2000}/1/1}+hours{12};
+        const auto catalog=load("truncated",ENGINE_SKY_DIR "/yale-v50.tsv",epoch);
+        const auto find=[&](int hr) {
+            const auto it=std::ranges::find(catalog,hr,&Star::hr);
+            require(it!=catalog.end(),"Missing navigation star");
+            return *it;
+        };
+        const auto sirius=find(2491),polaris=find(424);
+        require(std::abs(sirius.ra*deg-101.287)<.001 && std::abs(sirius.dec*deg+16.716)<.001 &&
+                sirius.magnitude<polaris.magnitude && color(sirius.bv)[2]>color(polaris.bv)[2],
+                "Parse sexagesimal J2000 positions, magnitude and B-V colour");
+        const auto shifted=parseCatalog("2491\t06 45 08.9\t-16 42 58\t-1.46\t0.00\t-0.553\t-1.205\n",epoch+days{36525});
+        require(shifted.size()==1 && std::abs((shifted.front().dec-sirius.dec)*deg*3600+120.5)<.05,
+                "Proper motion advances on the fixed catalogue axes");
+        const auto sky=world::skyAt({47.4318,19.0686,0},sys_days{year{2026}/12/22}+hours{22});
+        const auto local=[&](Star star,int axis) {
+            return std::cos(star.dec)*(std::cos(star.ra)*sky.equatorX[axis]+std::sin(star.ra)*sky.equatorY[axis])
+                   +std::sin(star.dec)*sky.pole[axis];
+        };
+        require(std::abs(std::atan2(local(polaris,0),local(polaris,1))*deg)<1 &&
+                std::abs(std::asin(local(polaris,2))*deg-47.4318)<.7 &&
+                local(sirius,0)>0 && local(sirius,1)<0 && local(sirius,2)>0,
+                "Polaris marks north at observer latitude; winter Sirius rises southeast");
+        const auto south=world::skyAt({-35,151,0},epoch);
+        const auto turn=world::skyAt({-35,151,0},epoch+seconds{21541});
+        const auto east=world::skyAt({-35,-119,0},epoch);
+        require(south.pole[2]<-.57 && std::abs(south.equatorX[2]-turn.equatorX[2])>.25,
+                "The north celestial pole is below the southern horizon and the sky rotates with time");
+        for(int i=0;i<3;++i)
+            require(std::abs(turn.equatorX[i]-east.equatorX[i])<.0001,
+                    "One quarter sidereal day matches travelling 90 degrees east across the date line");
+        const Panorama map({sirius,Star{1,std::numbers::pi,0,1,1}});
+        const int row=map.width*(map.height/2);
+        const int x=int((.5-sirius.ra/(2*std::numbers::pi))*map.width);
+        const int y=int((.5-sirius.dec/std::numbers::pi)*map.height);
+        require((map.pixels[y*map.width+x]&255)>128 && (map.pixels[row]&255)>0 &&
+                map.pixels[row]==map.pixels[row+map.width-1],"Subpixel star placement wraps at the RA seam");
     }
 
     void workshopDestinations() {
@@ -46,6 +91,41 @@ namespace {
         require(click(965,190+28*16).workshopLocationChange==-1,"Previous works on its right half too");
         gui.toggleWorkshopMenu(GUI::WorkshopMenu::world);
         require(click(820,190+28*17).workshopLocationChange==1,"Next works on its left half too");
+    }
+
+    void worldTimeControls() {
+        using namespace workshop_ui;
+        GUI gui;
+        Canvas canvas;
+        Input input;
+        canvas.start(width,height);
+        Frame frame(canvas,input);
+        EngineDashboardData data;
+        data.world.clock={15*60+27,3600,false,false};
+        gui.update(data,0);
+        gui.toggleWorkshopMenu(GUI::WorkshopMenu::world);
+        auto click=[&](int row,float x=881.f) {
+            EngineControlInput change,release;
+            input.mouse={x,190.f+28*row};
+            input.clicked[0]=input.buttons[0]=true;
+            require(gui.readWorkshopMenus(change),"Clock controls must capture the pointer");
+            input={};
+            gui.readWorkshopMenus(release);
+            gui.drawWorkshopMenus(data);
+            return change;
+        };
+        click(8);
+        require(!click(2,822).localTimeMinutes && !click(3,940).localTimeMinutes,
+                "Dragging time sliders must not trigger intermediate lighting jumps");
+        require(click(4).localTimeMinutes==59,"Apply the selected 00:59");
+        data.world.freeCamera=true;
+        data.world.clock={59,3600,true,false};
+        gui.update(data,0);
+        click(6);
+        require(!click(6).useRealTime,"Back cancels the draft without resetting the clock");
+        click(6);
+        const auto live=click(5);
+        require(live.useRealTime && !live.localTimeMinutes,"Return to real time in free flight");
     }
 
     void worldSearch() {
@@ -218,6 +298,26 @@ namespace {
         require(shifted.fresh() && requests==2 && locations==7,"Pan reuses all but one weather column");
         const auto broken=WeatherGrid::download(region,[](auto&,auto& out){out="[{}]";return true;},{});
         require(!broken.fresh(),"Reject partial observations rather than showing clear skies");
+        {
+            const auto globe=CloudForecast::region({},true);
+            const auto weather=WeatherGrid::download(globe,batch,{});
+            const auto east=weather.at({1,.5}),west=weather.at({0,.5});
+            require(weather.fresh() && locations==63 && east && west && east->clouds==west->clouds &&
+                    weather.at({.5,0}) && weather.at({.5,1}),"Orbital forecast covers both poles and wraps at 180 degrees");
+            CloudForecast forecast;
+            const auto now=std::chrono::steady_clock::now();
+            auto field=forecast.update(globe,batch,now);
+            for(int i=0;i<500 && !field.grid.x;++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                field=forecast.update(globe,batch,now);
+            }
+            require(field.grid.x==9 && field.grid.w==0 && field.cover[0]==weather.samples.front().cloudCover &&
+                    field.cover[62]==weather.samples.back().cloudCover &&
+                    forecast.update(globe,batch,now+std::chrono::seconds(4)).grid.w==.5f,
+                    "The worker publishes a packed forecast that fades in rather than popping");
+            require(requests==4,"The forecast cache must not redownload on each rendered frame");
+        }
+        const int beforeMap=requests;
 
         Map map;
         const world::Geodetic site{47.5,19,0};
@@ -271,13 +371,13 @@ namespace {
             canvas.start(width,height);
             regional=map.weather.drawField(canvas,map.view,{100,400},map.view.center,live);
         }
-        require(regional && regional->temperature<=20 && requests==3,
+        require(regional && regional->temperature<=20 && requests==beforeMap+1,
                 "Regional readings must arrive off-thread without extending the local sample");
         require(draw()->temperature==26,"Loaded grid must still match simulation at the player");
         map.controls(input,{1215,88},{},site);
         const auto precip=draw();
         require(map.weather.layer==MapWeather::Layer::precipitation && precip &&
-                precip->precipitation==4 && tint()!=cloudRed && requests==3,
+                precip->precipitation==4 && tint()!=cloudRed && requests==beforeMap+1,
                 "Precipitation uses the live rate and the shared weather batch");
         map.controls(input,{1190,22},{},site);
         require(!map.weather.enabled && !draw() && canvas.vertices.empty(),"Disabled overlay emits no field");
@@ -288,6 +388,42 @@ namespace {
         GUI gui;
         auto& monitor = gui.frameMonitor;
         const auto start = performance::FrameMonitor::Clock::time_point{};
+        // An exact ten-second window, including rates with fractional frame periods.
+        const auto firstScale=[&](int fps,float target=40) {
+            performance::AdaptiveRange range;
+            for(int i=0;i<=fps*10;++i)
+                range.presented(target,start+std::chrono::milliseconds(1000*i/fps));
+            return range.quality();
+        };
+        require(std::abs(firstScale(39)-.998f)<.0001f && std::abs(firstScale(35)-.99f)<.0001f &&
+                std::abs(firstScale(35,50)-.976f)<.0001f,"Scale cuts follow the relative FPS deficit");
+        require(firstScale(40)==1 && firstScale(60)==1,"Both edges of the neutral band hold detail");
+        require(std::abs(firstScale(75)-1.01f)<.0001f && std::abs(firstScale(90)-1.02f)<.0001f,
+                "Faster recovery with more FPS headroom");
+        require(std::abs(firstScale(5)-.95f)<.0001f && std::abs(firstScale(180)-1.025f)<.0001f,
+                "Bound the response to extreme frame rates");
+
+        performance::AdaptiveRange adaptive;
+        auto tick=start;
+        adaptive.presented(40,tick);
+        for(int i=1;i<200;++i) adaptive.presented(40,tick+=std::chrono::milliseconds(50));
+        require(adaptive.quality()==1,"Wait for ten full seconds of presentation data");
+        adaptive.presented(40,tick+=std::chrono::milliseconds(50));
+        require(std::abs(adaptive.quality()-.96f)<.001f,"A 50 percent deficit reduces the scale by four percentage points");
+        for(int i=0;i<500;++i) adaptive.presented(40,tick+=std::chrono::milliseconds(20));
+        const auto recovered=adaptive.quality();
+        for(int i=0;i<100;++i) adaptive.presented(40,tick+=std::chrono::milliseconds(20));
+        require(adaptive.quality()==recovered,"Steady 50 FPS holds range");
+        for(int i=0;i<1000;++i) adaptive.presented(40,tick+=std::chrono::milliseconds(10));
+        require(adaptive.quality()>recovered && adaptive.quality()<=performance::AdaptiveRange::maxScale,
+                "Sustained high FPS restores detail");
+        for(int i=0;i<2000;++i) adaptive.presented(40,tick+=std::chrono::milliseconds(10));
+        require(adaptive.quality()>1 && adaptive.quality()<=performance::AdaptiveRange::maxScale,
+                "High FPS can exceed nominal ranges within the preloaded envelope");
+        view_settings::Scenery ranges;
+        ranges.quality=.2f;
+        require(ranges.buildingTransition()==250 && ranges.treeTransition()==250 &&
+                ranges.grassTransition()==250 && ranges.buildingReach()==5760,"Adaptive floors and independent reach");
         require(!monitor.presented(start) && !monitor.presented(start), "First presentation only sets the baseline");
         for (int i = 1; i <= 20; ++i)
             require(!monitor.presented(start + i*20ms), "Do not poll memory or update the display every frame");
@@ -809,21 +945,38 @@ namespace {
                 "Live radio must expose both receiver coordinates");
         gui.drawWorkshopMenus(data);
         gui.toggleWorkshopMenu(GUI::WorkshopMenu::world);
-        for (int row=0; row<3; ++row) {
+        for (int row:{0,1,2,18,19}) {
             pointer.mouse={881.f,190.f+28*row};
             pointer.buttons[MOUSE_BUTTON_LEFT]=pointer.clicked[MOUSE_BUTTON_LEFT]=true;
             EngineControlInput change;
             require(gui.readWorkshopMenus(change) && change.viewSettings,"World slider must update view settings");
             const auto& ranges=change.viewSettings->scenery;
-            require(std::abs(ranges.trees_m-7000)<100 && (row<1 || std::abs(ranges.treeMesh_m-500)<25) &&
+            if(row==18) require(std::abs(ranges.minimumFps-37)<2,"World FPS floor slider");
+            else if(row==19) require(std::abs(ranges.minimumMesh_m-500)<25,"World 3D floor slider");
+            else require(std::abs(ranges.trees_m-7000)<100 && (row<1 || std::abs(ranges.treeMesh_m-500)<25) &&
                 (row<2 || std::abs(ranges.buildings_m-28000)<200),"Independent scenery distance sliders");
             pointer.buttons[MOUSE_BUTTON_LEFT]=pointer.clicked[MOUSE_BUTTON_LEFT]=false;
             EngineControlInput release;
             gui.readWorkshopMenus(release);
         }
+        const auto toggleElevation=[&](int row) {
+            for(bool enabled:{true,false}) {
+                pointer.mouse={960.f,190.f+28*row};
+                pointer.buttons[MOUSE_BUTTON_LEFT]=pointer.clicked[MOUSE_BUTTON_LEFT]=true;
+                EngineControlInput change;
+                require(gui.readWorkshopMenus(change) && change.switchClicked && change.viewSettings &&
+                        change.viewSettings->scenery.rawElevation==enabled,
+                        "World must toggle the native elevation comparison on and off");
+                pointer.buttons[MOUSE_BUTTON_LEFT]=pointer.clicked[MOUSE_BUTTON_LEFT]=false;
+                EngineControlInput release;
+                gui.readWorkshopMenus(release);
+            }
+        };
+        toggleElevation(20);
         data.world.freeCamera=true;
         gui.update(data,0);
-        for (int row : {4,15,16,17,3}) {
+        toggleElevation(15);
+        for (int row : {4,16,17,3}) {
             pointer.mouse={881.f,190.f+28*row};
             pointer.buttons[MOUSE_BUTTON_LEFT]=pointer.clicked[MOUSE_BUTTON_LEFT]=true;
             EngineControlInput action;
@@ -895,6 +1048,16 @@ namespace {
     }
 
     void smoothStationChanges() {
+        workshop::FlightSpeed speed;
+        require(speed.effective(true,false)==175,"Shift still boosts low flight speeds");
+        speed.scroll(40);
+        require(speed.effective(false,false)>10000 && speed.effective(true,false)==100000,
+                "Only the boosted speed is capped partway through the flight range");
+        speed.scroll(10);
+        require(speed.effective(false,false)==100000 && speed.effective(true,false)==100000 &&
+                speed.effective(false,true)==25000,"Cap boosted and normal flight at 100000 m/s");
+        speed.scroll(-80);
+        require(speed.effective(false,false)==3,"Keep the slow end of the flight speed range");
         workshop::ChaseCamera chase{9.4f};
         chase.advance(.016f,true,{210,80},-1);
         const auto orbit=chase.yaw, zoom=chase.zoom;
@@ -1168,8 +1331,9 @@ namespace {
 
 int main() {
     try {
-        for (auto path : {ENGINE_SKY_DIR "/starmap_4k.jpg", ENGINE_SKY_DIR "/lroc_color_2k.jpg"}) {
-            Image image=LoadImage(path);
+        catalogSky();
+        {
+            Image image=LoadImage(ENGINE_SKY_DIR "/lroc_color_2k.jpg");
             require(image.data && image.width==image.height*2 && image.width>=2048,
                     "Sky maps must decode as equirectangular textures");
             UnloadImage(image);
@@ -1177,6 +1341,7 @@ int main() {
         navigationChart();
         chartWeather();
         worldSearch();
+        worldTimeControls();
         workshopDestinations();
         frameCounterTracksPresentations();
         nestedFrameRestoresConsole();

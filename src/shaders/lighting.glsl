@@ -13,6 +13,10 @@ struct Beam {
     vec4 color;    // w: headlight reflector
     vec4 tile;     // shadow atlas pixels
 };
+struct CloudField {
+    vec4 grid;              // divisions, left, top, confidence
+    vec4 cover[16];         // 9 x 7 observations, row-major
+};
 layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
     mat4 lampViewProjection;
     vec4 lampPosition;      // w: range
@@ -47,6 +51,11 @@ layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
     vec4 plants[36];        // two elevation bands: 16 species, meadow and forest floor
     vec4 ranges;            // xy: detail fade, z: split metres, w: split depth
     vec4 arrivals[256];     // 32 x 32 z13 footprint tiles, four opacities per vector
+    vec4 aerial;            // observer latitude/longitude, horizon / local mesh radius, last building card (m)
+    vec4 flight;            // globe + roof offsets, local altitude (m), orbital blend
+    vec4 lod;               // FPS scale, cloud reach (m), local weather, synoptic drift
+    uvec4 tileMask;         // resident z11 and z13 slots
+    CloudField globalClouds,regionalClouds;
 } lighting;
 
 #ifdef MAPPED_WATER
@@ -213,26 +222,36 @@ vec2 cloudPath(int layer,vec3 origin,vec3 ray,float limit,bool shade,float glow)
     origin.xy-=lighting.wind.xy;
     float dz=abs(ray.z)<.0001 ? (ray.z<0. ? -.0001 : .0001) : ray.z;
     vec2 t=(vec2(deck.x,deck.x+deck.y)-origin.z)/dz;
-    float horizontalScale=lighting.skyColor.w*max(.0001,length(ray.xy));
-    float reach=lighting.skyDirection.w/horizontalScale;
-    float start=max(0.,min(t.x,t.y)), end=min(min(limit,reach),max(t.x,t.y));
+    float reach=lighting.lod.y/max(.0001,length(ray.xy));
+    float start=max(0.,min(t.x,t.y)), end=min(min(min(limit,reach),42000.),max(t.x,t.y));
     if (end<=start) return vec2(1,0);
-    float stride=(end-start)/8.;
-    float extinction=deck.z*min(stride/deck.y,.65)*smoothstep(0.,.08,coverage);
+    // Merge adjacent midpoint pairs continuously (8 -> 4 -> 2). Weight
+    // the surviving samples by the length they represent, not their count.
+    float radial=.5*(start+end);
+    float medium=smoothstep(5000.,11000.,radial);
+    float coarse=smoothstep(15000.,26000.,radial);
+    int stepCount=coarse>=1. ? 2 : medium>=1. ? 4 : 8;
+    float merge=stepCount==8 ? medium : stepCount==4 ? coarse : 0.;
+    float stride=(end-start)/float(stepCount);
+    float extinction=deck.z*min(stride/deck.y,5.2/float(stepCount))*smoothstep(0.,.08,coverage);
     // Coverage describes the projected footprint. Eight overlapping noise
     // samples would otherwise close most gaps at only half coverage.
     float bias=mix(coverage*(.36+.07*coverage),.66,smoothstep(.7,1.,coverage));
     float optical=0.,sunlit=0.;
-    for(int i=0;i<8;i++) {
-        float distance=start+(float(i)+.5)*stride;
+    for(int i=0;i<stepCount;i++) {
+        float weight=(i&1)==0 ? 1.+merge : 1.-merge;
+        float distance=start+(float(i)+.5*weight)*stride;
         vec3 p=origin+ray*distance;
         float h=(p.z-deck.x)/deck.y;
         vec3 q=vec3(p.xy/deck.w,p.z/deck.y*.74);
-        float n=.66*cloudNoise(q)+.24*cloudNoise(q*2.7+14.)+.1*cloudNoise(q*6.9-35.);
+        float n=.66*cloudNoise(q)+.17;
+        if(coarse<1.) n+=.24*(1.-coarse)*(cloudNoise(q*2.7+14.)-.5);
+        if(medium<1.) n+=.10*(1.-medium)*(cloudNoise(q*6.9-35.)-.5);
         float profile=smoothstep(0.,.16,h)*(1.-smoothstep(.47,1.,h));
         float density=smoothstep(.64,.86,n+bias-.15*(1.-profile))*profile;
-        density*=1.-smoothstep(lighting.fadeStart/horizontalScale,reach,distance);
-        float segment=density*extinction;
+        density*=1.-smoothstep(reach/1.2,reach,distance);
+        density*=1.-smoothstep(20000.,42000.,distance);
+        float segment=density*extinction*weight;
         if (shade) {
             float lit=clamp(.24+.78*h-.29*density+.19*glow,0.,1.);
             sunlit+=exp(-optical)*(1.-exp(-segment))*lit;

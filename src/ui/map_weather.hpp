@@ -28,6 +28,7 @@ struct WeatherGrid {
     // panning. At street zoom don't request sub-kilometre forecasts.
     struct Region {
         int divisions=0,left=0,top=0;
+        bool globe=false; // equal latitude bands instead of the chart's Mercator spacing
         bool operator==(const Region&) const = default;
         int width() const { return std::min(divisions,9); }
         static Region forView(const world::chart::View& view) {
@@ -42,6 +43,24 @@ struct WeatherGrid {
     std::optional<Conditions> at(world::chart::Point p) const;
     bool fresh() const;
     static WeatherGrid download(Region region,const Fetch& fetch,const WeatherGrid& cached);
+};
+
+// Two small forecast windows for the 3D sky. Four scalar readings pack
+// into each vec4 in the lighting uniform. No planet-sized cloud texture.
+struct CloudField {
+    Vector4 grid{}; // divisions, left, top, confidence
+    std::array<float,64> cover{};
+};
+class CloudForecast {
+    using Clock=std::chrono::steady_clock;
+    WeatherGrid current,previous;
+    WeatherGrid::Region wanted;
+    std::future<WeatherGrid> pending;
+    Clock::time_point settled{},nextRequest{},received{};
+public:
+    static WeatherGrid::Region region(world::Geodetic eye,bool global);
+    CloudField update(WeatherGrid::Region request,const WeatherGrid::Fetch& fetch,
+                      Clock::time_point now=Clock::now());
 };
 
 class MapWeather {

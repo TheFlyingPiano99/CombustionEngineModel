@@ -5,6 +5,17 @@
 #include <raymath.h>
 
 namespace workshop {
+    struct FlightSpeed {
+        static constexpr float limit_m_s=100'000.f;
+        float setting_m_s=35.f;
+        void scroll(float wheel) {
+            setting_m_s=std::clamp(setting_m_s*std::exp(.18f*wheel),3.f,limit_m_s);
+        }
+        float effective(bool boost,bool slow) const {
+            return std::min(limit_m_s,setting_m_s*(boost ? 5.f : 1.f)*(slow ? .25f : 1.f));
+        }
+    };
+
     // Heading-relative boom shared by the launch and the truck. Keep wheel
     // zoom independent of the orbit so recentering never changes distance.
     struct ChaseCamera {

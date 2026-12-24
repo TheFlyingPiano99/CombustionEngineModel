@@ -1,0 +1,46 @@
+\paperpage{Results and limitations}
+\section{Evaluation and conclusion}
+\startcols
+\subsection{What does one climb cost?}
+We analyzed a diagnostic flight over Budapest recorded before the persistent cache was added. The Windows x64 Release build used MSVC and Vulkan on a Ryzen 5 6600H with a GeForce RTX 3050 Ti Laptop GPU at $1920\times1080$. Validation and frame capture were enabled. The camera sampled seven heights at local horizontal offset $(-640,-380)$ m, with local time set to 11:50. A diagnostic scenery quality of 0.25 exposed transitions near the viewer. This is not a run of the default feedback policy.
+
+The trace contains 2,791 presentations in 55 windows of roughly half a second. We excluded windows starting before presentation 183, the eight windows containing captures and the six crossing pose boundaries. Rules overlap. The remaining 35 complete windows contain 2,087 presentations. We report medians of the logged window statistics, weighting windows equally. The largest frame in a window is available, not the distribution of individual frames.
+
+\captionof{table}{\textbf{Single-flight trace.} Height $z$ is local, not sea-level altitude. $n$ counts windows. CPU is scene construction. GPU columns isolate scenery and postprocessing. Last column: worst individual frame. Times in ms.}\label{tab:flight}
+\noindent\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrrrrr@{}}
+\toprule
+$z$ (m)&$n$&FPS&CPU&Scenery&Post&Max\\\midrule
+68&7&117.4&2.35&0.75&0.84&31.28\\
+160&4&113.9&2.35&0.73&0.61&29.03\\
+360&4&118.2&2.33&0.52&0.43&121.08\\
+1,200&5&119.9&2.23&0.17&0.87&27.11\\
+8,500&6&119.9&2.21&0.00&1.61&26.16\\
+22,000&4&119.9&1.87&0.00&2.53&24.46\\
+51,000&5&120.0&1.85&0.00&2.58&25.46\\
+\bottomrule
+\end{tabular*}\par\smallskip
+
+\noindent Scenery time declines from 0.75 ms to below reporting precision while postprocessing increases from 0.84 to 2.58 ms between the endpoints. This is consistent with the growing importance of sky and aerial effects, but the views also change orientation and residency. The columns are not a decomposition of frame time. Peak sampled process residency was 920 MiB, not a measure of graphics memory.
+
+\lead{The tail matters.} At 40 Hz a frame has 25 ms. Nineteen of 35 retained windows contained a frame longer than this budget. The maximum was 121.08 ms at 360 m despite a median rate of 118.2 Hz there. The eight capture windows had maxima of 747.02--1,008.91 ms. Eliminating their influence does not establish smooth play. The trace cannot distinguish a synchronization stall from allocation, driver or scheduling effects. Nor does it isolate the cost of the new shader.
+
+\subsection{What can be recovered offline?}
+A dedicated worker accepts a fine tile only after its online zoom-15 elevation, zoom-13 surface and zoom-14 detail inputs are complete and in the active fine region. It stores original source bytes, sharing repeated parents. Atomic SQLite transactions \cite{sqlite}, checksums and re-decoding reduce the risk of publishing partial or invalid data. The queue is bounded at 64 pending writes and 64 MiB. Under pressure it can forgo caching rather than stall presentation. Least-recently-used eviction targets a two-billion-byte database, including free pages but not temporary journal overhead. This is not a guarantee against storage failure.
+
+\lead{Paired probe.} A separate headless run timed five neighboring triplets around Budapest, first via serial online requests and then through the cache worker after database reopen. Both paths decode. The same parent can be requested repeatedly.
+\captionof{table}{Retrieval and decode (ms). Center tile $(18117,11467)$, then east, west, south and north at zoom 15.}
+\noindent\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+Source&C&E&W&S&N\\\midrule
+Online&692.58&219.03&350.72&215.00&249.70\\
+Cache&26.06&24.29&24.44&23.56&26.19\\
+\bottomrule
+\end{tabular*}\par\smallskip
+
+\noindent The ratio of medians is $249.70/24.44=10.22$; the median paired ratio is 9.53. The order was fixed, the OS cache was not flushed, and five neighbors are not independent samples of global network latency. Online data retain priority. A failed request can therefore add its timeout to disk latency. This experiment measures the retrieval paths, not a tenfold improvement to ordinary play.
+
+\subsection{Conclusion}
+The strongest result is narrow: an otherwise perfect intermediate view cannot remove a visibility error imposed by fixed side and pole weights. For flat buildings a slab entry supplies precisely the missing information. Keeping window addressing procedural then lets coarse representations participate in the same lighting changes as nearby meshes. In the water solver a related distinction is between waves to integrate and waves to shade. In both cases an explicit decision about what a sample represents comes before filtering.
+
+The remaining question is how much that distinction buys in a moving city. A decisive next comparison would freeze tile delivery and illumination, replay identical paths against a supersampled mesh reference, label roof and wall pixels separately and measure temporal error, GPU time and worst-frame latency. Concave buildings and stepped towers are the critical cases: their visibility is exactly what a box cannot describe.
+\stopcols

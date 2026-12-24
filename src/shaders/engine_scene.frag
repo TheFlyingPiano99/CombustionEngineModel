@@ -268,7 +268,7 @@ vec3 roofPaint(vec3 data) {
     return color*(1.-(form==2u ? 0. : .14*seam.x+.22*seam.y));
 }
 
-vec4 facade(vec3 data,bool tower,uint face) {
+vec4 facade(vec3 data,bool tower,uint face,vec2 footprint) {
     // Glazing, trim and plaster are masks on one opaque wall. No offset
     // decals or second coplanar surface, even when viewed edge-on.
     uint region=(buildingID>>10)&15u,kind=(buildingID>>14)&7u;
@@ -279,7 +279,6 @@ vec4 facade(vec3 data,bool tower,uint face) {
     bool alpine=(buildingID&(1u<<17))!=0u;
     bool coast=(buildingID&(1u<<18))!=0u;
     vec2 p=fract(data.xy)-.5;
-    vec2 footprint=fwidth(data.xy);
     vec2 aa=clamp(.55*footprint,.001,.35);
     float span=max(footprint.x,footprint.y);
     float visibility=1.-smoothstep(.6,1.15,span);
@@ -416,19 +415,56 @@ Views cardViews(int low,int high,float view,float pitch) {
     return Views(low,high,int(floor(view))&7,smoothstep(.26,.74,fract(view)),
                  smoothstep(.16,.62,pitch),smoothstep(.80,.98,pitch));
 }
-vec4 ringPlane(Views v,int plane,int base,vec2 uv,float lod) {
-    if(v.turn>=1.) return plantPlane(plane,base+((v.sector+1)&7),uv,lod);
-    vec4 a=plantPlane(plane,base+v.sector,uv,lod);
-    if(v.turn<=0.) return a;
-    return mix(a,plantPlane(plane,base+((v.sector+1)&7),uv,lod),v.turn);
+vec4 capturePlane(int plane,int frame,vec3 point,float lod,bool skyline) {
+    if(!skyline) return plantPlane(plane,frame,point.xy,lod);
+    // Project the same unit-box hit into each capture's own camera, as
+    // in rasterPlant. A common screen UV blends unrelated walls and roofs.
+    const float d=.70710678;
+    const vec2 axes[8]=vec2[](vec2(1,0),vec2(d,d),vec2(0,1),vec2(-d,d),
+                              vec2(-1,0),vec2(-d,-d),vec2(0,-1),vec2(d,-d));
+    int view=(frame-buildingStart)%17;
+    vec2 side=axes[view&7];
+    float radius=abs(side.x)+abs(side.y);
+    float toward=dot(point.xy,vec2(side.y,-side.x));
+    float y=view<8 ? -point.z : (toward-point.z)/(1.+radius);
+    return plantPlane(plane,frame,.5+.5*vec2(dot(side,point.xy)/radius,y),lod);
 }
-vec4 viewPlane(Views v,int plane,vec2 uv,vec2 topUV,float lod) {
+vec4 ringPlane(Views v,int plane,int base,vec3 point,float lod,bool skyline) {
+    int next=base+((v.sector+1)&7);
+    if(v.turn>=1.) return capturePlane(plane,next,point,lod,skyline);
+    vec4 a=capturePlane(plane,base+v.sector,point,lod,skyline);
+    if(v.turn<=0.) return a;
+    return mix(a,capturePlane(plane,next,point,lod,skyline),v.turn);
+}
+vec4 viewPlane(Views v,int plane,vec3 point,vec2 topUV,float lod,bool skyline) {
     if(v.pole>=1.) return plantPlane(plane,v.high+8,topUV,lod);
-    if(v.tilt<=0.) return ringPlane(v,plane,v.low,uv,lod);
-    vec4 high=ringPlane(v,plane,v.high,uv,lod);
-    if(v.tilt<1.) return mix(ringPlane(v,plane,v.low,uv,lod),high,v.tilt);
+    if(v.tilt<=0.) return ringPlane(v,plane,v.low,point,lod,skyline);
+    vec4 high=ringPlane(v,plane,v.high,point,lod,skyline);
+    if(v.tilt<1.) return mix(ringPlane(v,plane,v.low,point,lod,skyline),high,v.tilt);
     if(v.pole<=0.) return high;
     return mix(high,plantPlane(plane,v.high+8,topUV,lod),v.pole);
+}
+vec4 viewPlane(Views v,int plane,vec2 uv,vec2 topUV,float lod) {
+    return viewPlane(v,plane,vec3(uv,0),topUV,lod,false);
+}
+
+// A ray can enter the bounding box above the eaves and still meet
+// solid roof. Intersect the two slopes (four on a hip) before looking
+// up detail, rather than punching holes wherever a side view sees sky.
+const float roofRise=2.*.26/1.2; // skylineGeometry, in unit-box coordinates
+float roofEntry(int form,vec3 hit,vec3 dir,float lengthInside) {
+    float ridge=form==0 ? 1. : form==3 ? .70 : .52;
+    vec4 slopes=vec4(1.,-1.,1.,-1.)*roofRise;
+    slopes.xy*=form==0 ? 0. : 1./(1.-ridge);
+    vec4 gap=(1.-hit.z)-slopes*hit.xxyy;
+    gap.xy+=abs(slopes.xy)*ridge;
+    vec4 rate=dir.z+slopes*dir.xxyy;
+    vec4 dist=gap*mix(vec4(-1.),vec4(1.),greaterThanEqual(rate,vec4(0)))/max(abs(rate),vec4(.000001));
+    vec4 enter=mix(vec4(0),dist,lessThan(rate,vec4(0)));
+    vec4 leave=mix(vec4(lengthInside),dist,greaterThanEqual(rate,vec4(0)));
+    float t=max(0.,max(max(enter.x,enter.y),max(enter.z,enter.w)));
+    if(t>min(lengthInside,min(min(leave.x,leave.y),min(leave.z,leave.w)))) discard;
+    return t;
 }
 
 // Keep the exact rotated footprint as a conservative clip, then sample
@@ -441,38 +477,76 @@ vec4 skylineCard(out vec3 normal) {
     ray.xy=ray.xy*rotation;
     vec3 extent=max(worldNormal,vec3(.00001));
     vec3 origin=surfaceColor.xyz;
+    // Use derivatives of the continuous card plane, not of room IDs or
+    // the discontinuous choice of wall at a silhouette or corner.
+    vec3 dx=dFdx(origin),dy=dFdy(origin);
     vec3 inv=mix(vec3(-1.),vec3(1.),greaterThanEqual(ray,vec3(0)))/max(abs(ray),vec3(.00001));
     vec3 mid=-origin*inv,span=extent*abs(inv);
     vec3 entry=mid-span,exitPoint=mid+span;
     float t=max(max(entry.x,entry.y),entry.z);
-    if(t>min(min(exitPoint.x,exitPoint.y),exitPoint.z)) discard;
+    float leave=min(min(exitPoint.x,exitPoint.y),exitPoint.z);
+    if(t>leave) discard;
     vec3 hit=(origin+t*ray)/extent;
-    vec3 face=normalize(-ray);
-    float horizontal=length(face.xy),pitch=max(0.,face.z);
-    vec2 side=horizontal>.00001 ? vec2(-face.y,face.x)/horizontal : vec2(1,0);
-    float bearing=fract(atan(side.y,side.x)*.15915494309)*8.;
-    float radius=abs(side.x)+abs(side.y);
-    float toward=dot(hit.xy,vec2(side.y,-side.x));
-    float vertical=(horizontal*hit.z-pitch*toward)/max(.001,horizontal+pitch*radius);
-    vec2 uv=.5+.5*vec2(dot(hit.xy,side)/radius,-vertical);
-    vec2 topUV=.5+.5*vec2(hit.x,-hit.y);
-    int base=buildingStart+17*(tower ? 5 : int((buildingID>>19)&7u));
-    Views views=cardViews(base,base+8,bearing,pitch);
-    vec4 mat=viewPlane(views,0,uv,topUV,2.);
-    if(mat.a<.32) discard;
-    vec3 n=(2.*viewPlane(views,1,uv,topUV,2.).xyz/mat.a-1.)/extent;
-    normal=normalize(vec3(rotation*n.xy,n.z));
-    vec3 roof=tower ? vec3(.29,.36,.42) : roofPaint(vec3(0));
+    bool endWall=entry.x>entry.y;
+    bool top=entry.z>=max(entry.x,entry.y) && ray.z<0.;
+    vec2 wallNormal=endWall ? vec2(-sign(inv.x),0) : vec2(0,-sign(inv.y));
+    normal=vec3(rotation*wallNormal,0);
+    int form=tower ? 5 : int((buildingID>>19)&7u);
+    float roofWeight=0.;
+    // A flat terrace has an exact planar roof. Its parapet and window
+    // rows must not leak into each other even at grazing angles.
+    if(form==2) {
+        if(top) {
+            normal=vec3(0,0,1);
+            return vec4(roofPaint(vec3(0)),0);
+        }
+    } else if(tower || hit.z>1.-roofRise) {
+        vec3 point;
+        if(tower) {
+            // Look inside the stepped silhouette, not at an empty corner
+            // of the box surrounding the upper storeys.
+            point=(origin+.5*(t+leave)*ray)/extent;
+        } else {
+            float offset=roofEntry(form,hit,ray/extent,leave-t);
+            if(form==0 && endWall && !top && offset==0.)
+                return vec4(roofPaint(vec3(0,0,1)),0); // solid gable end
+            point=hit+offset*(ray/extent);
+        }
+        // One bearing per instance in the same scaled space as the bake.
+        // The 64px packed frames start at logical mip 1, not mip 2.
+        vec3 face=normalize((origin-ray)/extent);
+        float bearing=length(face.xy)>.00001 ? fract(atan(face.x,-face.y)*.15915494309)*8. : 0.;
+        int base=buildingStart+17*form;
+        Views views=cardViews(base,base+8,bearing,max(0.,face.z));
+        float texels=64.*max(length(dx/extent),length(dy/extent));
+        float lod=clamp(log2(max(texels,1.)),1.,5.);
+        vec2 topUV=.5+.5*vec2(point.x,-point.y);
+        if(!tower) {
+            vec4 slope=viewPlane(views,1,point,topUV,lod,true);
+            // Neutral lateral components round to byte 128. Remove
+            // that bias before scaling by the building aspect ratio.
+            vec3 n=(255.*slope.xyz-128.*slope.a)/extent;
+            normal=slope.a>.2 && dot(n,ray)<0. ? normalize(vec3(rotation*n.xy,n.z)) : vec3(0,0,1);
+            return vec4(roofPaint(vec3(0)),0);
+        }
+        vec4 mat=viewPlane(views,0,point,topUV,lod,true);
+        if(mat.a<.32) discard;
+        roofWeight=clamp(mat.r/mat.a,0.,1.);
+        normal=normalize(mix(normal,vec3(0,0,1),roofWeight));
+    }
     // Recover the visible wall and its room coordinates from the box hit.
     // Use the same face IDs, room keys and pixel filtering as solid walls.
     float skirt=(buildingID&(1u<<22))!=0u ? 0. : tower ? .04 : .20;
-    bool endWall=entry.x>entry.y;
     uint id=endWall ? (hit.x>0. ? 0u : 1u) : (hit.y>0. ? 2u : 3u);
     float bays=endWall ? cardGrid.y : cardGrid.x;
     float column=.5+.5*(endWall ? hit.y : hit.x);
     float row=(.5*(1.+hit.z)*(1.+skirt)-skirt)*cardGrid.z;
-    vec4 wall=facade(vec3(column*bays,row,bays),tower,id);
-    return mix(wall,vec4(roof,0.),mat.r/mat.a);
+    // Differentiate the ray/plane intersection for this wall alone.
+    int axis=endWall ? 0 : 1;
+    vec3 footprint=(abs(dx-ray*(dx[axis]*inv[axis]))+abs(dy-ray*(dy[axis]*inv[axis])))*(.5*(1.+t))/extent;
+    vec2 pixels=vec2(footprint[1-axis]*bays,footprint.z*(1.+skirt)*cardGrid.z);
+    vec4 wall=facade(vec3(column*bays,row,bays),tower,id,pixels);
+    return mix(wall,vec4(.29,.36,.42,0.),roofWeight);
 }
 
 // Eight by eight land/water tiles follow the 64 full-detail atlas slots.
@@ -659,12 +733,28 @@ bool puddleSite(float u,float v) {
     return (h^(h>>16))%20u==0u;
 }
 
+vec4 roofPixel(ivec2 p) {
+    p&=ivec2(2047);
+    int tile=(p.y>>6)*32+(p.x>>6);
+    return unpackUnorm4x8(atlas.cells[int(lighting.flight.y)+4096*tile+(p.y&63)*64+(p.x&63)]);
+}
+
+vec4 roofLayer(vec2 uv) {
+    vec2 p=uv*64.-.5;
+    ivec2 i=ivec2(floor(p));
+    vec2 f=fract(p);
+    return mix(mix(roofPixel(i),roofPixel(i+ivec2(1,0)),f.x),
+               mix(roofPixel(i+ivec2(0,1)),roofPixel(i+ivec2(1)),f.x),f.y);
+}
+
 void main() {
     bool terrain=scenePass==0u && surfaceColor.a < -7.5;
     bool tree=scenePass==2u;
-    float range=length(worldPosition.xy-camera.eye.xy);
+    float horizontal=length(worldPosition.xy-camera.eye.xy);
+    float range=length(worldPosition-camera.eye.xyz);
     bool building=scenePass==1u && buildingSlot>=0;
-    if (terrain || building ? range>=lighting.terrainRange.y : outsideWindow(worldPosition,camera.eye.xyz)) discard;
+    if(lighting.flight.w>=1.) discard;
+    if (terrain || building ? horizontal>=lighting.terrainRange.y : outsideWindow(worldPosition,camera.eye.xyz)) discard;
     if(building) {
         // Only newly arrived tiles dissolve in. Keep full coverage all the
         // way to the configured per-instance cutoff, even for one-pixel cards.
@@ -678,7 +768,7 @@ void main() {
     // Preserve slant range before perspective depth loses precision at km
     // distances. Magnitudes above one use the outer terrain window, below
     // one the detail window. A negative sign still identifies mapped water.
-    float km=length(worldPosition-camera.eye.xyz)*.001/lighting.skyColor.w;
+    float km=range*.001/lighting.skyColor.w;
     // Give distant crowns the same atmospheric fade as the ridge behind
     // them. Fading them to sky at the edge of the detail map makes holes.
     bool plant=tree || scenePass==3u || (scenePass==1u && !building &&
@@ -743,13 +833,22 @@ void main() {
     }
     if(scenePass==1u && abs(surfaceColor.a+5.25)<.01) paint=vec4(roofPaint(surfaceColor.xyz),0);
     if(building && surfaceColor.a < -5.5 && surfaceColor.a > -6.5) {
-        paint=facade(surfaceColor.xyz,surfaceColor.a < -6.125,buildingID>>23);
+        paint=facade(surfaceColor.xyz,surfaceColor.a < -6.125,buildingID>>23,fwidth(surfaceColor.xy));
         pixel=vec4(shadeFacade(n,paint),tag);
         return;
     }
     if (terrain) {
         ivec2 c = ivec2(floor(surfaceColor.xy*512.));
         uint slot=mapSlot(c);
+        // A shorter adaptive range must not replace a resident river with
+        // an empty horizon tile. Only fall back inside the z13 footprint.
+        if(detailFade>0. && range<.5*lighting.skyDirection.w) {
+            ivec2 parent=ivec2(floor(surfaceColor.xy*.25))&7;
+            int h=parent.y*8+parent.x,d=int(slot>>18u);
+            if((lighting.tileMask[h/32]&(1u<<(h%32)))==0u &&
+               (lighting.tileMask[2+d/32]&(1u<<(d%32)))!=0u)
+                detailFade=smoothstep(lighting.skyDirection.w/2.4,.5*lighting.skyDirection.w,range);
+        }
         // Cross-fade resolutions, not materials. Only transport ends at
         // the near atlas boundary. Keep both sets of taps for dry land.
         uvec4 cells=uvec4(0u),coarseCells=uvec4(0u);
@@ -790,6 +889,11 @@ void main() {
             vec3 dirt=mix(vec3(.43,.32,.205),vec3(.36,.31,.26),surfaceColor.z)
                      +.085*mottling+.07*grain;
             vec3 concrete=(vec3(.51,.505,.48)+.043*mottling+.05*grain)*(1.-.19*lighting.ambient.w);
+            float beyond=km*1000.-lighting.aerial.w;
+            if(paved>0. && lighting.aerial.w>0. && beyond>0.) {
+                vec4 roofs=roofLayer(surfaceColor.xy);
+                concrete+=smoothstep(0.,250.,beyond)*(roofs.rgb-roofs.a*concrete);
+            }
             base+=cover.x*dirt+paved*concrete;
         }
         vec2 mudSlope=vec2(0.);

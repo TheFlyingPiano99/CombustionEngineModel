@@ -60,7 +60,11 @@ std::vector<PlantVertex> skylineGeometry(const Mesh& mesh,int form) {
             auto* t=out.data()+out.size()-3;
             const auto ab=Vector3Subtract(t[1].position,t[0].position);
             const auto ac=Vector3Subtract(t[2].position,t[0].position);
-            t[0].normal=t[1].normal=t[2].normal=Vector3Normalize(Vector3CrossProduct(ab,ac));
+            const auto normal=Vector3Normalize(Vector3CrossProduct(ab,ac));
+            // The shader knows the exact wall plane. Only store roof
+            // slopes here: a vertical wall, trim or chimney side mixed
+            // into a roof mip would make it appear almost edge-on.
+            t[0].normal=t[1].normal=t[2].normal=roof && normal.z>0 ? normal : Vector3{0,0,1};
         }
     }
     return out;
@@ -92,7 +96,9 @@ void rasterPlant(std::span<const PlantVertex> mesh,Texel* dst,float angle,float 
             for(int x=std::max(0,int(std::min({a.x,b.x,d.x})));x<=right;++x) {
                 const float dx=x+.5f-a.x,dy=y+.5f-a.y;
                 const float u=(dx*ad.y-dy*ad.x)/det,t=(dy*ab.x-dx*ab.y)/det;
-                if(u<0 || t<0 || u+t>1) continue;
+                // Include shared edges even when both triangles round
+                // their barycentric coordinate slightly outside the edge.
+                if(u< -1.e-6f || t< -1.e-6f || u+t>1.000001f) continue;
                 const float depth=a.z+u*ab.z+t*ad.z;
                 auto& z=zBuffer[y*n+x];
                 if(depth<=z) continue;
@@ -131,6 +137,78 @@ void plantMips(Texel* src,bool packed) {
 }
 } // namespace
 
+// A small orthographic render target per z13 tile, never a second set of
+// instances. Reuse the pole-view projection and detailed source geometry
+// from the live atlas; leave incident light to the terrain shader.
+world::RoofData EngineScene::bakeRoofs(const world::SkylineTile& tile) {
+    if(!tile.parent) return {};
+    constexpr int n=Atlas::side/2,stride=Atlas::side*Atlas::planes;
+    static const auto views=[] {
+        const auto models=sceneryModels();
+        std::array<std::vector<CardPixel>,Atlas::buildings> result;
+        for(int form=0;form<Atlas::buildings;++form) {
+            const auto& mesh=models[form==architecture::roofCount ? int(detailedTower) : detailedHouse+form];
+            result[form].resize(n*stride);
+            rasterPlant(skylineGeometry(mesh,form),result[form].data(),0,1,1,false,false,1,n);
+        }
+        return result;
+    }();
+    const auto key=tile.parent->key;
+    const auto site=world::tileCenter(key);
+    const auto climate=foliage::climateAt(site);
+    const auto region=architecture::regionAt(site);
+    const float width=float(40075016.686*std::cos(site.latitude_deg*std::numbers::pi/180.)/world::tileSide(key.zoom));
+    const unsigned seed=world::mixBits(unsigned(key.y*8192+key.x));
+    constexpr int side=512,step=side/world::RoofTile::side;
+    std::vector<CardPixel> image;
+    std::vector<float> depth;
+    architecture::forBuildings(*tile.parent,{},[&](const auto& b) {
+        if(b.width<=0 || b.length<=0) return;
+        if(image.empty()) {
+            image.resize(side*side);
+            depth.resize(side*side);
+        }
+        const unsigned id=world::mixBits(seed+int(b.u*4096)+4096*int(b.v*4096));
+        const auto style=architecture::design(region,climate,0,{},b,width,id);
+        const auto& view=views[style.tower ? architecture::roofCount : int(style.roof)];
+        const float cx=b.u*side,cy=b.v*side;
+        const float angle=b.angle+(b.width>b.length ? .25f*tau : 0);
+        const float c=std::cos(angle),s=std::sin(angle);
+        const float a=.5f*side*std::max(b.length,b.width),d=.5f*side*std::min(b.length,b.width);
+        const float r=a+d;
+        const bool slate=style.tower || style.roof==architecture::terrace || (id&3)==0;
+        for(int y=std::max(0,int(cy-r));y<side && y<cy+r;++y)
+            for(int x=std::max(0,int(cx-r));x<side && x<cx+r;++x) {
+                const int i=y*side+x;
+                if(depth[i]>=style.height) continue;
+                const float dx=x+.5f-cx,dy=cy-y-.5f;
+                const int u=int(std::floor(.5f*n*(1+(dx*c+dy*s)/a)));
+                const int v=int(std::floor(.5f*n*(1+(dx*s-dy*c)/d)));
+                if(u<0 || v<0 || u>=n || v>=n) continue;
+                const auto* p=&view[v*stride+u];
+                if(!p->a) continue;
+                depth[i]=style.height;
+                const auto normal=p[Atlas::side];
+                const float shade=.68f+.22f*normal.b/255.f+.14f*normal.g/255.f+.12f*(id%31)/30.f;
+                const auto channel=[&](int value){return static_cast<unsigned char>(value*shade);};
+                image[i]={channel(slate ? 100 : 154),channel(slate ? 108 : 83),channel(slate ? 115 : 56),255};
+            }
+    },tile);
+    if(image.empty()) return {};
+    auto result=std::make_shared<world::RoofTile>();
+    result->key=key;
+    for(int y=0;y<side;y+=step) for(int x=0;x<side;x+=step) {
+        unsigned r=0,g=0,b=0,a=0;
+        for(int j=y;j<y+step;++j) for(int i=x;i<x+step;++i) {
+            const auto p=image[j*side+i];
+            r+=p.r; g+=p.g; b+=p.b; a+=p.a;
+        }
+        const auto avg=[](unsigned sum){return (sum+step*step/2)/(step*step);};
+        result->texels[y/step*world::RoofTile::side+x/step]=avg(r)|(avg(g)<<8)|(avg(b)<<16)|(avg(a)<<24);
+    }
+    return result;
+}
+
 EngineScene::PlantAtlas EngineScene::foliageAtlas(const std::array<Mesh,lodCount>& models,float lightUp) {
     PlantAtlas result;
     result.lightUp=std::clamp(lightUp,0.f,1.f);
@@ -141,7 +219,7 @@ EngineScene::PlantAtlas EngineScene::foliageAtlas(const std::array<Mesh,lodCount
         const float span=grass ? models[grassTuft+i-foliage::count].front().normal.y : 0.f;
         const float halfHeight=building ? 1.f : grass ? .25f : .55f;
         const auto mesh=building ? skylineGeometry(models[form==architecture::roofCount ?
-                                      int(steppedTower) : roofHouse+form],form)
+                                      int(detailedTower) : detailedHouse+form],form)
                                  : plantGeometry(models[grass ? int(grassClose) : solidTree+i],i,span);
         for(int view=0;view<Atlas::views;++view) {
             const int frame=Atlas::frame(i,view);

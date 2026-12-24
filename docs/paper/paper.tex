@@ -1,0 +1,60 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=17mm,top=19mm,bottom=18mm,headheight=16pt,headsep=6mm,footskip=10mm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,txfonts,microtype}
+\usepackage{graphicx,booktabs,multicol,titlesec,fancyhdr,caption,cite}
+\usepackage{tikz,pgfplots}
+\usetikzlibrary{arrows.meta,positioning,calc,backgrounds}
+\pgfplotsset{compat=1.18}
+\definecolor{ink}{HTML}{182E40}
+\definecolor{teal}{HTML}{006D69}
+\definecolor{rust}{HTML}{B0401F}
+\definecolor{pale}{HTML}{E8F3F0}
+\definecolor{mist}{HTML}{EDF1F5}
+\definecolor{slate}{HTML}{496171}
+\usepackage[colorlinks,linkcolor=teal,citecolor=teal,urlcolor=teal,
+ pdfauthor={CombustionEngineModel project},pdftitle={Visibility before filtering: Architectural impostors in a planet-scale vehicle simulator}]{hyperref}
+\pagestyle{fancy}\fancyhf{}
+\newcommand{\running}{Overview}
+\newcommand{\tagline}[1]{{\sffamily\bfseries\footnotesize\color{teal}\MakeUppercase{#1}}}
+\fancyhead[L]{\tagline{Visibility before filtering}}
+\fancyhead[R]{\small\sffamily\color{slate}\running}
+\fancyfoot[L]{\footnotesize\sffamily\color{slate}CombustionEngineModel\quad / \quad Graphics systems study\quad / \quad December 2026}
+\fancyfoot[R]{\sffamily\bfseries\color{teal}\thepage}
+\renewcommand{\headrule}{{\color{teal!55}\hrule width\headwidth height.5pt\vskip-.5pt}}
+\titleformat{\section}{\sffamily\Large\bfseries\color{ink}}{\color{teal}\thesection}{.65em}{}
+\titleformat{\subsection}{\sffamily\bfseries\large\color{teal}}{}{0pt}{}
+\titlespacing*{\section}{0pt}{0pt}{5pt}
+\titlespacing*{\subsection}{0pt}{6pt plus 1pt minus 1pt}{2pt}
+\captionsetup{hypcap=false,font={small},labelfont={bf,sf,color=teal},skip=4pt,justification=raggedright,singlelinecheck=false}
+\captionsetup[table]{position=top}
+\setlength{\columnsep}{6.5mm}\setlength{\multicolsep}{6pt}
+\setlength{\parindent}{1em}\setlength{\emergencystretch}{1.2em}
+\newcommand{\lead}[1]{\par\noindent\textbf{#1}\enspace\ignorespaces}
+\newcommand{\paperpage}[1]{\clearpage\renewcommand{\running}{#1}}
+\newcommand{\startcols}{\begin{multicols}{2}\raggedcolumns}
+\newcommand{\stopcols}{\end{multicols}}
+\newcommand{\panel}[1]{{\sffamily\bfseries\color{teal}#1}}
+\newcommand{\clipop}{\operatorname{clip}}
+\newcommand{\fig}[1]{Fig.~\ref{#1}}
+\tikzset{flow/.style={-{Stealth[length=2mm]},line width=.85pt,teal},
+ backflow/.style={flow,rust},box/.style={rounded corners=2pt,align=center,inner sep=4pt,
+ font=\small\sffamily,text=ink,minimum height=11mm,fill=mist},accent/.style={box,fill=pale},
+ note/.style={font=\footnotesize\sffamily,align=center,text=slate,inner sep=1.5pt}}
+\begin{document}
+\color{ink}
+\setlength{\abovedisplayskip}{5pt plus 1pt minus 2pt}
+\setlength{\belowdisplayskip}{5pt plus 1pt minus 2pt}
+\setlength{\abovedisplayshortskip}{3pt}
+\setlength{\belowdisplayshortskip}{4pt}
+\input{introduction}
+\input{context}
+\input{terrain}
+\input{impostors}
+\input{analysis}
+\input{water}
+\input{simulation}
+\input{lighting}
+\input{evaluation}
+\input{references}
+\end{document}

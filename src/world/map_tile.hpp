@@ -173,7 +173,7 @@ struct MapPlan {
 };
 
 inline MapPlan planMaps(const std::vector<TileKey>& terrain,Geodetic eye,
-                        std::optional<Geodetic> ahead,float buildings_m) {
+                        std::optional<Geodetic> ahead,float buildings_m,bool bakeGround=false) {
     MapPlan result;
     constexpr int zoom=StreamPolicy{}.localZoom-2;
     if(terrain.empty() || terrain.front().zoom!=zoom+2) return result;
@@ -217,19 +217,25 @@ inline MapPlan planMaps(const std::vector<TileKey>& terrain,Geodetic eye,
     // Keep terrain-planner order for ties beyond the two central tiles.
     std::stable_sort(result.local.begin(),result.local.end(),[&](TileKey a,TileKey b){return rank(a)<rank(b);});
     for(auto key:terrain) if(key.zoom==zoom-2) result.local.push_back(key);
-    if(buildings_m<=0) return result;
+    if(buildings_m<=0 && !bakeGround) return result;
     const double width=40075016.686*std::cos(tileCenter(centre).latitude_deg*std::numbers::pi/180.)/side;
     const double radius=std::min(buildings_m/width,double(StreamPolicy::outerRadiusTiles)*StreamPolicy::horizonScale/4.);
     // Prefetch one fine DEM tile beyond visibility; this ring has its
     // own low-priority workers and cannot occupy a local map worker.
     const double reach=radius+.27;
-    const int extent=int(std::ceil(reach));
+    const double ground=bakeGround ? StreamPolicy::outerRadiusTiles*StreamPolicy::horizonScale/4.+.27 : reach;
+    const int extent=int(std::ceil(ground));
     for(int y=-extent;y<=extent;++y) for(int x=-extent;x<=extent;++x) {
         if(centre.y+y<0 || centre.y+y>=side) continue;
         TileKey k{zoom,(centre.x+x+side)%side,centre.y+y};
-        if(rank(k)<=reach && std::ranges::find(result.local,k)==result.local.end()) result.skyline.push_back(k);
+        if(rank(k)<=ground && std::ranges::find(result.local,k)==result.local.end()) result.skyline.push_back(k);
     }
     std::stable_sort(result.skyline.begin(),result.skyline.end(),[&](TileKey a,TileKey b){return rank(a)<rank(b);});
+    if(buildings_m<=0) return result; // overhead ground only, no card refinement
+    // The ground-only ring must never delay a visible facade or its
+    // full-resolution replacement, especially on a slow connection.
+    const auto firstGround=std::find_if(result.skyline.begin(),result.skyline.end(),
+                                        [&](auto key){return rank(key)>reach;})-result.skyline.begin();
     // Cover the skyline quickly first, then refine *every* visible quadrant
     // to the same source zoom as the local buildings. Nearest first. Don't
     // duplicate requests owned by the airport/detail stream.
@@ -242,6 +248,7 @@ inline MapPlan planMaps(const std::vector<TileKey>& terrain,Geodetic eye,
     }
     std::stable_sort(result.skyline.begin()+firstFine,result.skyline.end(),
                      [&](TileKey a,TileKey b){return rank(a)<rank(b);});
+    std::rotate(result.skyline.begin()+firstGround,result.skyline.begin()+firstFine,result.skyline.end());
     return result;
 }
 // The terrain's unwrapped UV repeats every 32 z13 tiles (64 z14).

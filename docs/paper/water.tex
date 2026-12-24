@@ -1,0 +1,54 @@
+\paperpage{Method / Local water and global waves}
+\section{Moving the solver without moving the sea}
+\startcols
+\subsection{Which waves belong on the grid?}
+A mapped river can run for hundreds of kilometres; a 25 cm grid follows only the immediate vehicle. The solver represents the incoming field analytically and stores a local disturbance. This distinction matters visually. Repeated, grid-aligned ripples near the boat led to a review of which frequencies entered the grid. A smoother interpolant cannot recover a wave that has already aliased.
+
+Let $D$ be an estimated water depth, $\mathbf{k}_j$ a fixed horizontal wave vector and $k_j$ its length. Three long modes and five short modes define the incident height
+\begin{align}
+ \eta_I(x,t)&=\sum_j A_j\sin(\mathbf{k}_j^\top x+\phi_j-\omega_jt),\\
+ \omega_j^2&=(g+7.2\,10^{-5} k_j^2)k_j\tanh(k_jD).
+\end{align}
+The second equation is finite-depth gravity--capillary dispersion in SI units \cite{waves}. Wind changes amplitudes over fixed bearings rather than rotating the surface around the origin. Fetch is estimated from depth, not integrated upwind across the map. A depth change at $t_0$ adds $(\omega'_j-\omega_j)t_0$ to phase. Reduction modulo $2\pi$ in double precision prevents loss of the time increment at epoch-scale times.
+
+A cell average of a plane wave multiplies its amplitude by $\prod_{i=x,y}\operatorname{sinc}(k_i\Delta/2)$, where $\operatorname{sinc}(x)=\sin(x)/x$. This is not a band limit. The grid also drops modes with $k\Delta\ge\pi$, a conservative radial test. For $\Delta=0.25$ m, wavelengths of 11--16 cm belong in the analytic detail, not in interpolated mesh displacement. The physical query for immersed elements combines the disturbance with the resolved incident field. Fine detail can still perturb optical normals.
+
+\subsection{A translating residual}
+The $57^2$ grid keeps world orientation. Translation by whole cells copies just the overlap and zeroes newly exposed disturbance. A turn does not turn the wake. Let $q=(u,v,\eta)$ be the disturbance and $I$ the resolved incident field at the start of a step. Bilinear semi-Lagrangian transport \cite{fluid} uses the combined velocity:
+\begin{equation}
+ q^*(x)=(q+I)\big(x-\delta t\,(\mathbf{u}+\mathbf{u}_I)(x)\big)-I(x).
+\end{equation}
+The subtraction uses the current, not future, incident value. The analytic clock subsequently advances independently. In particular, nonlinear advection of $I$ can contribute to the residual even in the absence of a hull.
+
+\lead{A diagnostic consequence.} With no wind modes, no applied sources and a zero disturbance, the backtrace is stationary and the gradient and divergence vanish. A shift brings in zeros. This is a fixed point even at a masked bank. A visible ripple in that test would implicate display reconstruction or a nonzero input. With wind enabled, suppressing the high modes in both the optical and physical branches would instead hide the distinction the test is intended to expose.
+\stopcols
+\begingroup\noindent\begin{tikzpicture}[x=1cm,y=1cm]
+\path[use as bounding box] (0,0) rectangle (17.55,3.54);
+\node[box,text width=2.92cm] (a) at (1.7,2.52) {Incident modes\\wind and depth};
+\node[accent,text width=3.12cm] (b) at (6.14,2.52) {Cell average\\and band limit};
+\node[box,text width=3.35cm] (c) at (10.91,2.52) {Resolved surface\\wet hull elements};
+\node[accent,text width=3.28cm] (d) at (15.67,2.52) {Rigid body\\force and torque};
+\node[box,text width=2.92cm] (e) at (1.7,.74) {Optical surface\\fine ripples};
+\node[accent,text width=3.12cm] (f) at (6.14,.74) {Moving patch\\residual update};
+\node[box,text width=3.35cm] (g) at (10.91,.74) {Signed displacement\\reaction impulses};
+\draw[flow](a)--(b);\draw[flow](b)--(c);\draw[flow](c)--(d);\draw[flow](a)--(e);
+\draw[flow](f)--(e);\draw[flow](b)--(f);
+\draw[flow](f.east) -- (8.55,.74) -- (8.55,1.66) -- (10,1.66) -- (10,1.95);
+\draw[backflow](d.south) |- (g.east);\draw[backflow](g)--(f);
+\node[note,above] at (14.33,.79){after evaluation};
+\end{tikzpicture}
+\captionof{figure}{\textbf{Two bandwidths, one feedback loop.} The upper path supplies the force samples. The return path writes wake sources after evaluating all elements. The left branch retains wavelengths the solver cannot represent.}\par\endgroup
+\startcols
+For active column $H=\clipop_{[0.4,3.5]}(D)$, face gradient $G$, divergence $B$ and edge damping $\gamma$, the correction is
+\begin{align}
+ \mathbf{u}'&=\gamma(\mathbf{u}^*-g\delta t\,G\eta^*),\\
+ \eta'&=\clipop_{[-.25,.25]}(\eta^*-\delta t\,H B\mathbf{u}').
+\end{align}
+Dry faces close. The step is limited by 20 ms and $\Delta/(2\sqrt{2gH})$. Advection, height clipping and damping are dissipative. Unlike volumetric water solvers \cite{river} or wavelet transport \cite{spray}, this inexpensive model cannot overturn waves or retain a long wake outside the patch.
+
+\lead{Coupling.} The launch mesh and the solver share one loft through eleven hull stations. Clip each wet exterior triangle to the waterline. For submerged area $A_i$, mean vertex depth $d_i$, outward normal $n_i$ and pressure-centroid lever arm $r_i$, the pressure contribution takes the form
+\[
+  F_i=-\rho g d_i A_i n_i,\qquad \tau_i=r_i\times F_i .
+\]
+Relative flow adds form drag, skin friction and crossflow forces. Static buoyancy is not injected as horizontal momentum. Element forces and moments are accumulated before signed swept volume and reaction impulses are distributed to nearby cells. Propeller loading adds a localized jet. The truck uses immersed elements near wet ground and can lose engine power through intake flooding. This is partitioned coupling, not a simultaneous variational solve \cite{batty}. It avoids dependence on which triangle writes first, but finite supports, explicit stepping and limiting preclude a claim of exact energy conservation.
+\stopcols

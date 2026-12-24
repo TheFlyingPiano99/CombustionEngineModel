@@ -29,6 +29,7 @@
 #include "render/water_surface.hpp"
 #include "world/planet_world.hpp"
 #include "world/map_tile.hpp"
+#include "world/aerial.hpp"
 #include "world/level_crossing.hpp"
 #include "world/bathymetry.hpp"
 #include "world/weather_service.hpp"
@@ -95,6 +96,9 @@ public:
         if(depthWindow!=depths) { depthWindow=depths; bedDepths.clear(); terrainMeshDirty=true; }
     }
     world::SolarPosition getSolarPosition() const;
+    const world::RealTimeClock& worldClock() const { return planetWorld.clock; }
+    world::LocalTime localTime() const;
+    void setLocalTime(std::optional<int> minuteOfDay);
     const world::CelestialSky& sky() const { return celestial; }
     const world::WorkshopLocation& getWorkshopLocation() const { return planetWorld.workshop(); }
     std::size_t getWorkshopLocationIndex() const { return planetWorld.workshopIndex(); }
@@ -151,6 +155,8 @@ public:
     void enableTerrainWorker();
     void evictTerrainTiles(const std::vector<world::TileKey>& visible);
     void setTerrainLod(int lod);
+    void setTerrainQuality(float quality);
+    void setRawElevation(bool enabled);
     void setTerrainBase(float base_m);
     // Returns the best currently streamed ground height in local scene units.
     // Inside the grid, gaps use parent data or interpolated neighbours.
@@ -165,16 +171,17 @@ public:
     struct RainSurface { float height_m; bool water; };
     RainSurface rainSurfaceAt(float east_m, float north_m) const;
     float rainIntensity() const;
-    double weatherSeconds() const { return planetWorld.unixSeconds(); }
+    double weatherSeconds() const { return world::weatherUnixNow(); }
     world::Geodetic locationAt(Vector3 position) const;
     bool terrainCalibrated() const { return terrainReferenceSet; }
     const auto& terrainVertices() const { return terrainMesh; }
-    enum SceneryLod { detailedHouse, roofHouse=detailedHouse+architecture::roofCount,
-                      blockHouse=roofHouse+architecture::roofCount, detailedTower, steppedTower, distantTower,
+    std::span<const EngineSceneVertex> nativeVertices() const;
+    std::span<const uint32_t> terrainIndices() const;
+    enum SceneryLod { detailedHouse, detailedTower=detailedHouse+architecture::roofCount,
                       houseCard, towerCard, solidTree, treeCard=solidTree+foliage::count, shadowTree,
                       bridgeDeck, bridgePier, bridgeSteel, bridgeGuard, bridgeRail, roadStripe,
                       crossingGate, crossingCard,
-                      grassClose, grassBlade, grassTuft, grassCard, grassFarEdge, grassFar, lodCount };
+                      grassClose, grassBlade, grassBunch, grassCluster, grassTuft, grassCard, grassFarEdge, grassFar, lodCount };
     using CrossingId=std::uint64_t;
     struct CrossingSite {
         CrossingId id;
@@ -232,6 +239,7 @@ public:
         static float elevation(Vector3 direction) { return std::clamp(direction.z,0.f,1.f); }
     };
     static PlantAtlas foliageAtlas(const std::array<std::vector<EngineSceneVertex>,lodCount>& models,float lightUp);
+    static world::RoofData bakeRoofs(const world::SkylineTile& tile);
     void selectScenery(Vector3 eye, view_settings::Scenery ranges, const Matrix* viewProjection=nullptr);
     std::size_t shadowCardCount() const { return shadowCards; }
     const Batches& instances() const { return batches; }
@@ -428,9 +436,11 @@ private:
     void advanceBoatExhaust(float dt);
     void buildWeatherEffects();
     void buildTerrain(float frameSeconds);
+    void buildNativeTerrain(float radius);
     struct TerrainOnly {};
     explicit EngineScene(TerrainOnly);
-    void submitTerrain(float elapsed);
+    enum class TerrainJob { full, buildings, bridges };
+    void submitTerrain(float elapsed,TerrainJob job);
     void publishTerrain();
     void resetTerrainFrame();
     void carryTruck(float before);
@@ -603,7 +613,6 @@ private:
     std::unique_ptr<CFD_simulation> hallAir;
     std::uint64_t hallAirFollows = 0;    // the instance of the stand's airflow whose propeller loads drive it
     std::vector<EngineSceneVertex> hangarStatic;
-    std::size_t foundationStart=0, foundationEnd=0;
     Lighting lighting;
     std::size_t shadowCasterStart = 0;
     world::PlanetWorld planetWorld;
@@ -695,14 +704,20 @@ private:
     Vector4 wakeRect{}; // XY bounds in metres, empty outside the active patch
     std::array<float,workshop::CanalWater::side*workshop::CanalWater::side> wakeGrid{};
     bool detailedWorkshop = true;
+    bool workshopInterior = true;
     world::MapWindow mapWindow{};
     world::HorizonWindow horizonWindow{};
     world::MapWindow buildingWindow{};
     world::SkylineWindow skylineWindow{};
-    bool buildingsOnlyJob=false;
+    TerrainJob terrainJob=TerrainJob::full;
     bool buildingsDirty=false;
     std::unordered_map<world::TileKey, world::ElevationData, world::TileKeyHash> terrainTiles;
     std::vector<EngineSceneVertex> terrainMesh;
+    // The survey mesh and its contact surface travel together between the
+    // worker and renderer, including on footprint-only jobs.
+    struct NativeTerrain;
+    std::shared_ptr<const NativeTerrain> nativeTerrain;
+    bool rawElevation=false;
     std::uint64_t terrainGeneration = 0;
     std::uint64_t terrainFullRevision = 0;
     int dirtyFirstRow=0,dirtyEndRow=0;
@@ -711,6 +726,7 @@ private:
     terrain::WaterSurface waterSurface;
     std::optional<world::TileKey> terrainCenter;
     std::vector<float> terrainGrid;
+    std::vector<float> surfaceHeights; // previous inner mesh heights, no duplicated triangle corners
     int terrainCells = 0;
     int innerCells = 0, middleCells = 0;
     float terrainSpacing = 0, outerSpacing = 0, horizonSpacing = 0;
@@ -723,12 +739,15 @@ private:
     bool terrainReferenceSet = false;
     bool terrainMeshDirty = true;
     int terrainLod = 0;
+    terrain::Lod terrainDetail;
+    int terrainAltitudeBand = 0;
     bool planetOverview = false;
     // One reusable back buffer. Only the worker touches it between launch
     // and future completion. The future must be destroyed before the buffer.
     std::optional<world::TileKey> meshOrigin;
     std::uint64_t terrainEpoch=0;
     float terrainElapsed=0;
+    float blendElapsed=0;
     std::unique_ptr<EngineScene> terrainBack;
     std::future<void> terrainWork;
 };

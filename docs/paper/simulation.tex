@@ -1,0 +1,41 @@
+\paperpage{Method / Mechanical and visual feedback}
+\section{From cylinder pressure to visible motion}
+\startcols
+\subsection{An engine is a source of observable signals}
+The workshop, launch and truck couple an engine assembly to different loads. They do not all advance at once. Each workshop retains its own vehicles; a parked truck does not consume engine integration time. The fictional 1937 Danube T4 shares its workshop design with the drivable truck, replacing the test propeller by a driveline and adding exhaust silencers and a lighting harness.
+
+\lead{Gas exchange.} As in control-volume engine modeling \cite{engine}, timed opening areas connect a network of volumes. For a passive passage choose the higher-pressure state as upstream. Let $p_u,T_u$ denote absolute SI values, $R_g$ the mixture gas constant, $\gamma=c_p/(c_p-R_g)$ and $C_d A$ the effective area. Write
+\[
+ r=\max\left(\frac{p_d}{p_u},
+          \left[\frac{2}{\gamma+1}\right]^{\gamma/(\gamma-1)}\right).
+\]
+The transfer magnitude before limiting is
+\begin{equation}
+ \dot m=\frac{C_d A p_u}{\sqrt{R_gT_u}}
+ \sqrt{\frac{2\gamma}{\gamma-1}r^{2/\gamma}
+             (1-r^{(\gamma-1)/\gamma})}.
+\end{equation}
+The critical ratio caps flow at choking \cite{choke}. The implementation evaluates the near-equal pressure difference with a logarithm and \texttt{expm1}; a passive transfer limit based on adiabatic pressure change guards against an artificial reversal. A driven impeller can add specific work $\psi U^2$ at tip speed $U$ before the passage, charging the shaft for work delivered.
+
+The cylinder energy balance can be read schematically as $\Delta U=Q_{\rm burn}-Q_{\rm wall}-\int p\,dV+\sum h_j\Delta m_j$ with signed transfers and additional fuel phase change. The throttle meters air; a carburettor, float bowl, check valves and pumps constrain available fuel. Cam or port timing, oxygen availability and ignition determine the pressure history. The model includes heat-driven ignition. It does not resolve an in-cylinder flame front.
+
+\lead{Secondary circuits.} Coolant and lubricant balance flow through junctions and resistive paths. Bypass valves alter heat rejection; hot oil and reduced clearance can raise friction. A battery, generator where fitted, switches and wired returns drive electrical loads. Lamp emission follows filament heating rather than the switch alone. An open return can therefore leave voltage but no light, and starter demand can dim a projected beam. A visual artifact here may originate in the circuit rather than the shader.
+
+\subsection{Shaft, axle and soil}
+For locked, lossless ratios, equal rotational energy gives the shaft-equivalent inertia
+\[
+ J_{\rm eq}=J_s+\sum_j J_j(\omega_j/\omega_s)^2 .
+\]
+This is a useful check on ratio direction, not a locked-clutch assumption throughout a shift. The wheel model includes a hollow-cylinder tire term $J_t=m(r_i^2+r_o^2)/2$. The 34 kg casing with radii 0.255 and 0.48 m contributes about $5.02\ {\rm kg\,m^2}$ before the rim. The low range multiplies engine speed by 1.87 at fixed wheel speed in the same gear. The truck takes up to 2 ms mechanical steps with 16 finer engine intervals. Compliant mounts pass reaction loads to the sprung body. Fixed-length live axles, dampers and tire compression determine wheel orientation and load.
+
+For loaded radius $R_t$, define $s=(R_t\omega-v_x,-0.82v_y)$, $u=\|s\|$ and $V$ the speed scale floored at 1.6 m/s. Before rolling resistance, shear acts along $s$ with nominal magnitude
+\[
+ G\tanh(10u/V)\,[1-0.13\min(1,u/V)] .
+\]
+The update limits the impulse that would spin the wheel through road speed. On pavement, normal force $N$ and wetness $w$ give $G=(0.88-0.32w)N$ before tread fouling. Off road, the dry strength term is $11{,}500 A_c+N\tan(0.46)$ for contact area $A_c$ in square metres, modified by saturation and capped. A larger flattened patch lowers contact pressure. Mud pickup and shedding further reduce grip.
+
+A rolling $128^2$ array at 0.25 m spacing stores rut depth, displaced berms and churn. Pressure relative to a wetness-dependent yield scale drives sinkage. Puddles use a stable 5\% eligibility test per hollow. This is a local, empirical tire--soil model \cite{soil}; there is no conservation guarantee for displaced soil. At obstacles the contact response removes inward normal motion while permitting tangential slip. It must not constrain the vehicle to remain near the ground in free flight.
+
+\subsection{Airflow and acoustic feedback}
+Blade elements sample relative inflow and return torque and momentum. A local projected velocity field with semi-Lagrangian transport and vorticity confinement \cite{fluid,smoke} couples the stand to a coarser hall. Emitted tracers alone are advected; cubic tube interpolation does not create solver particles. Outdoor exhaust can use relative wind instead. At the audio boundary smoothed changes of signed exhaust flow are high-pass filtered and resampled to 48 kHz. A trajectory, a lamp and a pressure pulse thus retain separate clocks and bandwidths. None of these signals alone establishes physical fidelity.
+\stopcols

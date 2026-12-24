@@ -14,6 +14,7 @@
 #include "mechanics/propeller.hpp"
 #include "layout/gauge_ranges.hpp"
 #include "workshop/view_settings.hpp"
+#include "world/world_clock.hpp"
 #include "electrical/workshop_power.hpp"
 #include "editor/engine_schematic.hpp"
 #include "editor/engine_toolbox.hpp"
@@ -119,7 +120,7 @@ struct EngineDashboardData {
         std::string location = "Budapest / Danube shipyard";
         double latitude = 47.4979;
         double longitude = 19.0402;
-        double utcUnixSeconds = 0;
+        world::LocalTime clock;
         float solarElevation_deg = 0;
         float temperature_C = 15;
         float relativeHumidity = 0.5f;
@@ -224,6 +225,8 @@ struct EngineControlInput {
     int workshopLocationChange = 0;
     bool showWorkshops = false, returnToWorkshop = false;
     bool openPlaceSearch = false;
+    std::optional<int> localTimeMinutes;
+    bool useRealTime = false;
 #ifdef ENGINE_VULKAN_VIEW
     std::optional<navigation::Place> flyTo;
 #endif
@@ -413,6 +416,7 @@ private:
     AudioReading shownAudio;
     EngineDashboardData::WorldReading shownWorld;
     bool choosingWorkshop = false;
+    std::optional<int> clockDraft;
     std::array<DialogState, dialogCount> dialogs{};
     std::vector<Dialog> dialogOrder;              // open dialogs, the topmost last
     int draggedDialog = -1;                       // dialog dragged by its title bar

@@ -13,6 +13,8 @@
 #include "workshop/workshop_layout.hpp"
 #include "workshop/component_comments.hpp"
 #include "audio/workshop_radio.hpp"
+#include "audio/radio_http.hpp"
+#include "world/star_catalog.hpp"
 #include "ui/workshop_ui.hpp"
 #include "ui/navigation_map.hpp"
 #include "ui/dialogue_ui.hpp"
@@ -178,9 +180,14 @@ namespace {
         foliage::Palette plants;
         Vector4 ranges; // xy detail atlas fade, z split (m), w depth at split
         EngineScene::BuildingFades arrivals;
+        Vector4 aerial; // latitude, longitude (rad), cone radius and building cutoff (m)
+        Vector4 flight; // atlas word offsets, altitude above datum, globe blend
+        Vector4 lod; // adaptive quality, horizontal cloud reach (m), local weather, synoptic drift
+        std::array<uint32_t,4> tileMask; // two 64-bit masks: horizon and detailed ground
+        navigation::CloudField globalClouds,regionalClouds;
     };
-    static_assert(sizeof(BeamUniform)==112 && sizeof(SunUniform)==80 &&
-        sizeof(LightingUniform)==736+14*112+16+3*80+5*16+sizeof(foliage::Palette)+sizeof(EngineScene::BuildingFades));
+    static_assert(sizeof(BeamUniform)==112 && sizeof(SunUniform)==80 && sizeof(navigation::CloudField)==17*16 &&
+        sizeof(LightingUniform)==736+14*112+16+3*80+43*16+sizeof(foliage::Palette)+sizeof(EngineScene::BuildingFades));
     static_assert(EngineScene::maxFlameLights == maxFlameLights);
 
     struct GpuTexture {
@@ -215,6 +222,29 @@ namespace {
 }
 
 struct VulkanEngineView::Impl {
+    // Both jobs start before window/scene construction. Only the final
+    // immutable mip chain goes to the graphics queue during preload.
+    std::shared_future<std::string> starDownload=std::async(std::launch::async,[] {
+        std::string body;
+        const bool ok=workshop_radio::download(world::stars::url,{
+            [] {return false;},[&](workshop_radio::Bytes bytes) {
+                if(body.size()+bytes.size()>1024*1024) return false;
+                body.append(reinterpret_cast<const char*>(bytes.data()),bytes.size());
+                return true;
+            }});
+        if(!ok) body.clear();
+        return body;
+    }).share();
+    std::future<world::stars::Panorama> starBake=std::async(std::launch::async,[source=starDownload] {
+        // A DNS/proxy timeout must not hold up the menu. The fallback
+        // contains the same measurements, never a photographic sky.
+        std::string_view data;
+        if(source.wait_for(std::chrono::seconds(4))==std::future_status::ready) data=source.get();
+        const auto catalog=world::stars::load(data,std::filesystem::path(ENGINE_SHADER_DIR)/"yale-v50.tsv",
+                                              std::chrono::system_clock::now());
+        std::fprintf(stderr,"[sky] %zu catalogue stars, %zu online bytes\n",catalog.size(),data.size());
+        return world::stars::Panorama(catalog);
+    });
     GlfwSession glfw;
     std::unique_ptr<GLFWwindow, decltype(&glfwDestroyWindow)> window{nullptr, glfwDestroyWindow};
     vk::UniqueInstance instance;
@@ -251,9 +281,37 @@ struct VulkanEngineView::Impl {
     struct FrameCosts {
         double sceneMs=0,waitMs=0,sceneryMs=0;
         unsigned frames=0,uploads=0;
+        std::array<double,5> gpuMs{};
+        unsigned samples=0;
     } frameCosts;
+    vk::UniqueQueryPool gpuTiming;
+    double tickMs=0;
+    uint64_t tickMask=0;
+    bool timingPending=false;
+
+    // Called after the existing frame fence. Never wait for profiling data.
+    void readTimings() {
+        if(tickMs<0) return;
+        if(!gpuTiming) {
+            const auto info=adapter.getProperties();
+            const auto bits=adapter.getQueueFamilyProperties()[queueFamily].timestampValidBits;
+            std::fprintf(stderr,"[render] GPU: %s\n",info.deviceName.data());
+            if(!bits) {tickMs=-1;return;}
+            tickMs=info.limits.timestampPeriod*1e-6;
+            tickMask=~uint64_t{}>>(64-bits);
+            gpuTiming=device->createQueryPoolUnique({{},vk::QueryType::eTimestamp,6});
+        }
+        if(!timingPending) return;
+        timingPending=false;
+        std::array<uint64_t,6> t{};
+        if(device->getQueryPoolResults(*gpuTiming,0,6,sizeof(t),t.data(),sizeof(t[0]),
+                                       vk::QueryResultFlagBits::e64)!=vk::Result::eSuccess) return;
+        for(size_t i=0;i<5;++i) frameCosts.gpuMs[i]+=((t[i+1]-t[i])&tickMask)*tickMs;
+        ++frameCosts.samples;
+    }
     std::optional<Vector3> uploadedLantern;
     view_settings::Scenery scenery;
+    performance::AdaptiveRange adaptiveRange;
     GpuTexture starsTexture, moonTexture;
     using PlantAtlas=EngineScene::PlantAtlas;
     using BakeClock=std::chrono::steady_clock;
@@ -262,6 +320,7 @@ struct VulkanEngineView::Impl {
     vk::UniqueBuffer plantStaging;
     void* plantMapped=nullptr;
     std::future<float> plantBake;
+    std::uint64_t bakeGeneration=0;
     BakeClock::time_point nextBake{};
     float plantUp=0, pendingUp=0;
     int activePlants=0, nextPlantLayer=-1;
@@ -284,12 +343,74 @@ struct VulkanEngineView::Impl {
     // Keep the small wake coefficient grid last: the water shader indexes
     // it relative to the end of the storage buffer.
     static_assert(workshop::CanalWater::side==57 && workshop::CanalWater::dx==.25f);
-    static constexpr std::size_t wakeOffset=trackOffset+trackBytes;
+    world::AerialWindow aerial{},uploadedAerial{};
+    world::RoofWindow roofs{},uploadedRoofs{};
+    world::SkylineWindow roofSources{};
+    struct RoofJob {
+        size_t slot;
+        world::SkylineTile source;
+        world::RoofData output;
+    };
+    std::future<std::vector<RoofJob>> bakingRoofs;
+    std::chrono::steady_clock::time_point nextRoofs{};
+    static constexpr std::size_t aerialOffset=trackOffset+trackBytes;
+    static constexpr std::size_t roofOffset=aerialOffset+world::AerialTile::count*
+        (1+world::AerialTile::pixels)*sizeof(uint32_t);
+    static constexpr std::size_t wakeOffset=roofOffset+std::tuple_size_v<world::RoofWindow>*
+        world::RoofTile::pixels*sizeof(uint32_t);
     static constexpr std::size_t wakeBytes=57*57*sizeof(float);
     static constexpr std::size_t atlasBytes=wakeOffset+wakeBytes;
+    static_assert(atlasBytes<=128*1024*1024 && aerialOffset%16==0 && roofOffset%16==0);
+
+    void updateRoofs(const world::MapWindow& maps,const world::MapWindow& detail,
+                     const world::SkylineWindow& skyline) {
+        using namespace std::chrono;
+        const auto now=steady_clock::now();
+        if(now<nextRoofs) return;
+        if(bakingRoofs.valid()) {
+            if(bakingRoofs.wait_for(seconds(0))!=std::future_status::ready) return;
+            for(auto& job:bakingRoofs.get()) {
+                roofSources[job.slot]=std::move(job.source);
+                roofs[job.slot]=std::move(job.output);
+            }
+        }
+        nextRoofs=now+milliseconds(100);
+        std::vector<RoofJob> jobs;
+        for(size_t i=0;i<skyline.size();++i) {
+            auto source=skyline[i];
+            const auto& local=maps[world::MapTile::slot({13,int(i%32),int(i/32)})];
+            if(local && world::skylineSlot(local->key)==i) source.parent=local;
+            if(!source.parent) {
+                roofSources[i]={};
+                roofs[i].reset();
+                continue;
+            }
+            const auto key=source.parent->key;
+            for(int j=0;j<4;++j) {
+                const world::TileKey child{key.zoom+1,2*key.x+j%2,2*key.y+j/2};
+                const auto& fine=detail[world::MapTile::slot(child)];
+                if(fine && fine->key==child) source.children[j]=fine;
+            }
+            if(source==roofSources[i]) continue;
+            if(roofs[i] && roofs[i]->key!=key) roofs[i].reset();
+            if(source.parent->buildings.empty() && std::ranges::none_of(source.children,[](const auto& t) {
+                    return t && !t->buildings.empty();
+                })) {
+                roofs[i].reset();
+                roofSources[i]=std::move(source);
+                continue;
+            }
+            if(jobs.size()<12) jobs.push_back({i,std::move(source),{}});
+        }
+        if(!jobs.empty()) bakingRoofs=std::async(std::launch::async,[jobs=std::move(jobs)]() mutable {
+            for(auto& job:jobs) job.output=EngineScene::bakeRoofs(job.source);
+            return std::move(jobs);
+        });
+    }
     Vector2 cloudDrift{};
     float grassPhase=0;
     vk::DeviceSize terrainCapacity = 0;
+    bool terrainIndexed = false;
     std::uint64_t uploadedTerrain = 0;
     vk::DeviceSize vertexCapacity{};
     vk::UniquePipelineLayout pipelineLayout;
@@ -352,12 +473,20 @@ struct VulkanEngineView::Impl {
     float standZoom = 13.0f;     // the default distance for the current engine's stand
     bool planetMode = false;
     bool freeCamera = false;
+    struct FlightPose { Vector3 eye; float yaw,pitch; };
+    std::optional<FlightPose> orbitReturn;
+    Vector3 flightResidual{};
     Vector3 freeEye{0, -8.0f * test_stand::unitsPerMeter, 3.0f * test_stand::unitsPerMeter};
     Vector3 freeLead{};
     Vector3 freeForward{1, 0, 0};
     float freeYaw = 0;
     float freePitch = 0;
-    float freeSpeed_m_s = 35.0f;
+    workshop::FlightSpeed freeSpeed;
+    float flightSpeed() const {
+        const auto& key=uiInput.keys;
+        return freeSpeed.effective(key[GLFW_KEY_LEFT_SHIFT] || key[GLFW_KEY_RIGHT_SHIFT],
+                                   key[GLFW_KEY_LEFT_CONTROL] || key[GLFW_KEY_RIGHT_CONTROL]);
+    }
     EngineSceneModel viewModel = EngineSceneModel::v8;
     // What the camera orbits; F steps to the next one that is in the scene.
     enum class Anchor { engine, engineer, obstacle, console, desk, radio };
@@ -398,6 +527,7 @@ struct VulkanEngineView::Impl {
     bool mainMenu = true, enteredWorkshop = false, overlaysVisible = true, chromeCapture = false;
     std::size_t preloadLoaded = 0, preloadTotal = 0;
     navigation::Map chart;
+    navigation::CloudForecast globalForecast,regionalForecast;
     world::Geodetic chartPosition() const {
         return scene.locationAt(freeCamera ? freeEye : scene.truck.driving ? scene.truckPosition() : scene.boatPosition());
     }
@@ -415,6 +545,8 @@ struct VulkanEngineView::Impl {
     Vector2 lastWindowMouse{}, windowMouse{};
     Vector3 rayEye{}, rayForward{}, rayRight{}, rayUp{};
     float cameraFar = 0;
+    float cameraNear=.10f;
+    float cloudRadius_m=0;
     scene_depth::Partition partition=scene_depth::fixed;
     float rayAspect = 1;
     int windowWidth = 0, windowHeight = 0;
@@ -485,7 +617,15 @@ struct VulkanEngineView::Impl {
         VkSurfaceKHR rawSurface{};
         check(vk::Result(glfwCreateWindowSurface(*instance, window.get(), nullptr, &rawSurface)), "Create Vulkan surface");
         surface = vk::UniqueSurfaceKHR(rawSurface, {*instance});
+        // The first present-capable device on hybrid laptops is often
+        // the display controller rather than the discrete renderer.
+        int best=-1;
         for (const auto candidate : instance->enumeratePhysicalDevices()) {
+            const auto type=candidate.getProperties().deviceType;
+            const int score=type==vk::PhysicalDeviceType::eDiscreteGpu ? 3 :
+                            type==vk::PhysicalDeviceType::eIntegratedGpu ? 2 :
+                            type==vk::PhysicalDeviceType::eCpu ? 0 : 1;
+            if(score<=best) continue;
             const auto extensions = candidate.enumerateDeviceExtensionProperties();
             if (std::none_of(extensions.begin(), extensions.end(), [](const auto& extension) {
                     return std::strcmp(extension.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0;
@@ -497,11 +637,9 @@ struct VulkanEngineView::Impl {
                 if ((families[i].queueFlags & vk::QueueFlagBits::eGraphics) && candidate.getSurfaceSupportKHR(i, *surface)) {
                     adapter = candidate;
                     queueFamily = i;
+                    best=score;
                     break;
                 }
-            }
-            if (adapter) {
-                break;
             }
         }
         if (!adapter) {
@@ -650,6 +788,8 @@ struct VulkanEngineView::Impl {
     }
 
     void toggleFreeCamera() {
+        orbitReturn.reset();
+        flightResidual={};
         chromeCapture=panelCapture=dragging=clickCandidate=false;
         floorDrag.reset();
         tuningRadio=adjustingVolume=false;
@@ -671,7 +811,7 @@ struct VulkanEngineView::Impl {
             }
             freeYaw = std::atan2(freeForward.y, freeForward.x);
             freePitch = std::asin(std::clamp(freeForward.z, -1.0f, 1.0f));
-            freeSpeed_m_s = 35.0f;
+            freeSpeed = {};
             cameraReady = true;
         } else {
             if (scene.remoteFlight()) scene.setFlightOrigin(std::nullopt);
@@ -1285,14 +1425,27 @@ struct VulkanEngineView::Impl {
                     applyCursor();
                     return {};
                 }
+                if(uiInput.pressed[GLFW_KEY_O]) {
+                    if(orbitReturn) {
+                        freeEye=orbitReturn->eye;
+                        freeYaw=orbitReturn->yaw;
+                        freePitch=orbitReturn->pitch;
+                        orbitReturn.reset();
+                    } else {
+                        orbitReturn=FlightPose{freeEye,freeYaw,freePitch};
+                        freeEye.z=18'000'000.f*test_stand::unitsPerMeter;
+                        freeYaw=PI/2;
+                        freePitch=-1.5706f;
+                    }
+                    flightResidual=freeLead={};
+                    adaptiveRange.restartWindow();
+                }
                 if (rightHeld && !uiInput.clicked[GLFW_MOUSE_BUTTON_RIGHT]) {
                     freeYaw -= (windowMouse.x - lastWindowMouse.x) * 0.006f;
                     freePitch = std::clamp(freePitch - (windowMouse.y - lastWindowMouse.y) * 0.006f,
-                                           -1.40f, 1.40f);
+                                           -1.5706f, 1.5706f);
                 }
-                if (uiInput.wheel) {
-                    freeSpeed_m_s = std::clamp(freeSpeed_m_s * std::exp(0.18f * uiInput.wheel), 3.0f, 500.0f);
-                }
+                if (uiInput.wheel) freeSpeed.scroll(uiInput.wheel);
                 freeForward = {std::cos(freePitch) * std::cos(freeYaw),
                                std::cos(freePitch) * std::sin(freeYaw), std::sin(freePitch)};
                 const Vector3 worldUp{0, 0, 1};
@@ -1302,11 +1455,12 @@ struct VulkanEngineView::Impl {
                                           Vector3Scale(right, float(key[KEY_D] - key[KEY_A])));
                 move.z += float(key[KEY_E] - key[KEY_Q]);
                 if (Vector3Length(move) > 1e-4f) {
-                    float speed = freeSpeed_m_s;
-                    if (key[GLFW_KEY_LEFT_SHIFT] || key[GLFW_KEY_RIGHT_SHIFT]) speed *= 5.0f;
-                    if (key[GLFW_KEY_LEFT_CONTROL] || key[GLFW_KEY_RIGHT_CONTROL]) speed *= 0.25f;
+                    const float speed=flightSpeed();
                     const auto direction=Vector3Normalize(move);
-                    freeEye=Vector3Add(freeEye,Vector3Scale(direction,speed*test_stand::unitsPerMeter*seconds));
+                    const auto step=Vector3Add(flightResidual,Vector3Scale(direction,speed*test_stand::unitsPerMeter*seconds));
+                    const auto next=Vector3Add(freeEye,step);
+                    flightResidual=Vector3Subtract(step,Vector3Subtract(next,freeEye));
+                    freeEye=next;
                     freeLead=Vector3Scale(direction,std::min(1800.f,3*speed)*test_stand::unitsPerMeter);
                 }
             }
@@ -1743,8 +1897,8 @@ struct VulkanEngineView::Impl {
                 if (freeCamera) {
                     const auto geo = scene.locationAt(freeEye);
                     std::snprintf(streamTip, sizeof(streamTip),
-                        "FREE CAMERA   M: MAP   %.5f  %.5f    %.0f M/S    TERRAIN %zu/%zu   MAP %zu   %s   C: RETURN",
-                        geo.latitude_deg, geo.longitude_deg, freeSpeed_m_s,
+                        "FREE CAMERA   M: MAP   O: ORBIT   %.5f  %.5f    %.0f M/S    TERRAIN %zu/%zu   MAP %zu   %s   C: RETURN",
+                        geo.latitude_deg, geo.longitude_deg, flightSpeed(),
                         scene.terrainTileCount(), terrainRequested,
                         std::size_t(std::ranges::count_if(scene.getMapWindow(),[](const auto& m){ return bool(m); })),
                         data.world.weatherStatus.c_str());
@@ -1821,7 +1975,7 @@ struct VulkanEngineView::Impl {
 
     void updateTitle() {
         if (freeCamera) {
-            glfwSetWindowTitle(window.get(), "Free camera: Click truck, boat or hangar to switch, WASD/QE move, Shift boost, RMB look, M map, C return");
+            glfwSetWindowTitle(window.get(), "Free camera: Click truck, boat or hangar to switch, WASD/QE move, Shift boost, RMB look, M map, O orbit, C return");
             return;
         }
         if(scene.truck.driving) {
@@ -1863,9 +2017,9 @@ struct VulkanEngineView::Impl {
     vk::UniqueDeviceMemory allocate(vk::MemoryRequirements requirements, vk::MemoryPropertyFlags flags,
                                     bool preferLocal=false) const {
         const auto memory = adapter.getMemoryProperties();
-        // Static and infrequently updated world data is read on every
-        // draw, including the shadow passes. Prefer directly writable
-        // VRAM so these reads don't repeatedly cross the PCIe bus.
+        // Multi-pass geometry is written once and read by the camera,
+        // shadow cascades and each local light. Prefer directly writable
+        // VRAM so those reads don't repeatedly cross the PCIe bus.
         if(preferLocal) {
             const auto local=flags | vk::MemoryPropertyFlagBits::eDeviceLocal;
             for(uint32_t i=0;i<memory.memoryTypeCount;++i) {
@@ -1979,7 +2133,7 @@ struct VulkanEngineView::Impl {
         vertexBuffer.reset();
         vertexMemory.reset();
         vertexCapacity = std::max(bytes + bytes / 2, vk::DeviceSize(400'000 * sizeof(EngineSceneVertex)));
-        std::tie(vertexBuffer, vertexMemory) = hostBuffer(vertexCapacity, vk::BufferUsageFlagBits::eVertexBuffer);
+        std::tie(vertexBuffer, vertexMemory) = hostBuffer(vertexCapacity, vk::BufferUsageFlagBits::eVertexBuffer,nullptr,true);
     }
 
     void createBlurLayout() {
@@ -2083,6 +2237,7 @@ struct VulkanEngineView::Impl {
     // The worker writes only its own coherent transfer buffer. No device,
     // descriptor or command pool access, and no references into the scene.
     void startPlantBake(float up) {
+        bakeGeneration=scene.worldClock().generation();
         nextBake=BakeClock::now()+PlantAtlas::interval;
         plantBake=std::async(std::launch::async,[dst=plantMapped,up] {
             const auto atlas=EngineScene::foliageAtlas(EngineScene::sceneryModels(),up);
@@ -2095,7 +2250,7 @@ struct VulkanEngineView::Impl {
         constexpr auto bytes=PlantAtlas::layerPixels*PlantAtlas::layers*sizeof(EngineScene::CardPixel);
         std::tie(plantStaging,plantStagingMemory)=hostBuffer(bytes,vk::BufferUsageFlagBits::eTransferSrc);
         plantMapped=device->mapMemory(*plantStagingMemory,0,bytes);
-        const auto sky=world::skyAt(scene.getGlobalLocation(),world::RealTimeClock{}.now());
+        const auto sky=world::skyAt(scene.getGlobalLocation(),scene.worldClock().now());
         startPlantBake(PlantAtlas::elevation(sky_light::evaluate(sky,0).direction));
         constexpr auto format=vk::Format::eR8G8B8A8Unorm;
         for(auto& image:plantImages) {
@@ -2140,6 +2295,20 @@ struct VulkanEngineView::Impl {
     // Called after the previous submission fence. Keep the old image bound
     // until the last slice has landed. No queue drain for periodic updates.
     void refreshPlants() {
+        // A manual jump can change the light source without changing its
+        // elevation. Never publish an obsolete bake, even mid-upload. Wait
+        // asynchronously for the staging writer and coalesce further jumps.
+        if(bakeGeneration!=scene.worldClock().generation()) {
+            if(plantBake.valid()) {
+                if(plantBake.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return;
+                plantBake.get();
+            }
+            nextPlantLayer=-1;
+            const auto light=planetMode ? sky_light::evaluate(scene.sky(),0).direction
+                                        : scene.getLighting().lightDirection;
+            startPlantBake(PlantAtlas::elevation(light));
+            return;
+        }
         if(nextPlantLayer==PlantAtlas::layers) {
             activePlants^=1;
             plantUp=pendingUp;
@@ -2187,8 +2356,9 @@ struct VulkanEngineView::Impl {
             UnloadImage(image);
             return texture;
         };
-        starsTexture=loadSky("starmap_4k.jpg");
         moonTexture=loadSky("lroc_color_2k.jpg");
+        const auto starMap=starBake.get();
+        starsTexture=uploadTexture(starMap.width,starMap.height,starMap.pixels.data());
     }
 
     void createLighting() {
@@ -2324,13 +2494,23 @@ struct VulkanEngineView::Impl {
         const auto& light = scene.getLighting();
         LightingUniform u{};
         if(!planetMode) u.immersion=scene.immersion(rayEye);
-        const auto& sky=scene.sky();
+        auto location=scene.locationAt(rayEye);
+        float altitude=freeCamera ? rayEye.z/test_stand::unitsPerMeter : 0;
+        if(planetMode) {
+            // The overview trackball uses Earth-fixed coordinates, 50 units
+            // per radius. Use the same physical sky as orbital free flight.
+            location={std::atan2(double(rayEye.z),std::hypot(rayEye.x,rayEye.y))*RAD2DEG,
+                      std::atan2(double(rayEye.y),double(rayEye.x))*RAD2DEG,
+                      6371000.*(Vector3Length(rayEye)/50.-1.)};
+            altitude=float(location.height_m);
+        }
+        const auto sky=planetMode ? world::skyAt(location,scene.worldClock().now()) : scene.sky();
         const auto direction=[](world::Axis3 a) { return Vector4{float(a[0]),float(a[1]),float(a[2]),0}; };
         u.equatorX=direction(sky.equatorX);
         u.equatorY=direction(sky.equatorY);
         u.pole=direction(sky.pole);
-        u.pole.w=scene.terrainDatum_m(); // Local z=0 in metres above sea level
-        if(!planetMode) u.plants=foliage::palette(foliage::climateAt(scene.locationAt(rayEye)),scene.weatherSeconds());
+        u.pole.w=planetMode ? 0.f : scene.terrainDatum_m(); // Local z=0 in metres above sea level
+        if(!planetMode) u.plants=foliage::palette(foliage::climateAt(location),scene.worldClock().unixSeconds());
         u.moon=direction(sky.moon);
         u.moon.w=float(sky.angularRadius);
         u.lunarNorth=direction(sky.lunarNorth);
@@ -2387,9 +2567,28 @@ struct VulkanEngineView::Impl {
         u.wind.z=plantUp;
         u.wind.w=std::sqrt(std::max(0.f,1-plantUp*plantUp));
         u.fadeStart = planetMode ? 0.f : scene.fadeStart();
-        u.ranges={scene.loadRadius()/world::StreamPolicy::fadeScale,scene.loadRadius(),
+        const auto band=terrain::Lod::regional(scene.loadRadius()/test_stand::unitsPerMeter,adaptiveRange.quality());
+        u.ranges={band.start*test_stand::unitsPerMeter,band.end*test_stand::unitsPerMeter,
                   planetMode ? cameraFar/test_stand::unitsPerMeter : partition.split_m,partition.boundary};
         u.arrivals=scene.buildingFades();
+        auto ranges=scenery;
+        ranges.quality=adaptiveRange.quality();
+        u.lod={ranges.quality,planetMode ? altitude+6371000.f : cloudRadius_m,
+               weather.valid && !planetMode ? 1.f : 0.f,
+               float(std::fmod(scene.weatherSeconds(),2000000.)*(2*std::numbers::pi/2000000.))};
+        for(size_t i=0;i<horizonMaps.size();++i) {
+            if(horizonMaps[i]) u.tileMask[i/32]|=1u<<(i%32);
+            if(scene.getMapWindow()[i]) u.tileMask[2+i/32]|=1u<<(i%32);
+        }
+        if(altitude>2000)
+            u.globalClouds=globalForecast.update(navigation::CloudForecast::region(location,true),chart.weather.fetch);
+        if(altitude>1000 && altitude<600000)
+            u.regionalClouds=regionalForecast.update(navigation::CloudForecast::region(location,false),chart.weather.fetch);
+        const float horizonRatio=planetMode ? 1.f : freeCamera ?
+            scene_depth::horizon(altitude+u.pole.w)*test_stand::unitsPerMeter/scene.terrainRadius() : 0.f;
+        u.aerial={float(location.latitude_deg*DEG2RAD),float(location.longitude_deg*DEG2RAD),horizonRatio,
+                  std::min(ranges.buildingReach(),scene.buildingRadiusLimit()/test_stand::unitsPerMeter)};
+        u.flight={float(aerialOffset/4),float(roofOffset/4),altitude,std::clamp((altitude-55000)/20000,0.f,1.f)};
         u.terrainRange = {scene.terrainRadius()/world::StreamPolicy::fadeScale,scene.terrainRadius(),
                           scene.localSnowLine_m(),0};
         // The frame fence has signalled. Update only the 256 KiB local
@@ -2453,9 +2652,9 @@ struct VulkanEngineView::Impl {
 
         characterVertexCapacity = model.vertices.size() * sizeof(CharacterVertex);
         std::tie(characterVertexBuffer, characterVertexMemory) =
-            hostBuffer(characterVertexCapacity, vk::BufferUsageFlagBits::eVertexBuffer);
+            hostBuffer(characterVertexCapacity, vk::BufferUsageFlagBits::eVertexBuffer,nullptr,true);
         std::tie(characterIndexBuffer, characterIndexMemory) =
-            hostBuffer(model.indices.size() * sizeof(uint32_t), vk::BufferUsageFlagBits::eIndexBuffer, model.indices.data());
+            hostBuffer(model.indices.size() * sizeof(uint32_t), vk::BufferUsageFlagBits::eIndexBuffer, model.indices.data(),true);
 
         const uint32_t white = 0xFFFFFFFFu, black = 0xFF000000u;
         characterTextures.push_back(uploadTexture(1, 1, &white));
@@ -2836,7 +3035,10 @@ struct VulkanEngineView::Impl {
     // Called after the previous frame fence. LOD changes replace only compact
     // instance attributes, never the shared meshes or terrain vertex buffer.
     void uploadScenery(const Matrix& viewProjection) {
-        scene.selectScenery(rayEye,scenery,&viewProjection);
+        auto ranges=scenery;
+        ranges.quality=adaptiveRange.quality();
+        ranges.grassProjection=float(frame->extent.height)/(2.f*std::tan(halfFov));
+        scene.selectScenery(rayEye,ranges,&viewProjection);
         const auto& lantern=scene.getLighting().lantern;
         const auto sun=scene.getLighting().lightDirection;
         const auto bulb=lantern ? lantern->front().position : Vector3{};
@@ -2976,10 +3178,6 @@ struct VulkanEngineView::Impl {
             if(casters && !celestial && i==EngineScene::treeCard) model=EngineScene::shadowTree;
             if(lod>0) {
                 if(i>=EngineScene::solidTree && i<EngineScene::treeCard) model=EngineScene::treeCard;
-                if(i<EngineScene::roofHouse) model=EngineScene::roofHouse+i;
-                if(i==EngineScene::detailedTower) model=EngineScene::steppedTower;
-                if(lod==2 && model>=EngineScene::roofHouse && model<EngineScene::blockHouse) model=EngineScene::blockHouse;
-                if(lod==2 && model==EngineScene::steppedTower) model=EngineScene::distantTower;
             }
             if (visible && (casters || (batchDistances[i].y>=from && batchDistances[i].x<=to))) {
                 const bool card=model==EngineScene::treeCard,grass=model>=EngineScene::grassClose;
@@ -3056,12 +3254,20 @@ struct VulkanEngineView::Impl {
 
     CameraPush cameraPush(Matrix& viewProjection) {
         const double aspect = double(frame->extent.width) / frame->extent.height;
+        constexpr float unit=test_stand::unitsPerMeter;
+        const auto base=partition.boundary==scene_depth::fixed.boundary ? scene_depth::fixed : scene_depth::floating;
+        // A tile can arrive after input but before this frame's draw.
+        if(freeCamera) freeEye.z=std::max(freeEye.z,scene.cameraFloor(freeEye,1));
+        const auto planes=scene_depth::flight(base,freeCamera ? freeEye.z/unit : 0,scene.terrainRadius()/unit,
+                                             .25f/unit,freeCamera ? scene.terrainDatum_m() : 0);
+        if(partition.split_m!=planes.split_m) uploadedInstances=~std::uint64_t{};
+        partition.split_m=planes.split_m;
+        cameraNear=freeCamera ? planes.near_m*unit : .10f;
+        cloudRadius_m=planes.cloudRadius_m;
         // Keep the entire horizontal fade in front of the clip plane,
         // with room for vertical relief and depth rounding at sea level.
         const float reach=std::max(64000.f,1.25f*scene.terrainRadius());
         if (freeCamera) {
-            // A tile can arrive after input but before this frame's draw.
-            freeEye.z = std::max(freeEye.z, scene.cameraFloor(freeEye,1));
             const Vector3 up{0, 0, 1};
             const Vector3 forward = Vector3Normalize(freeForward);
             rayEye = freeEye;
@@ -3071,10 +3277,11 @@ struct VulkanEngineView::Impl {
             rayUp = Vector3CrossProduct(rayRight, forward);
             rayAspect = float(aspect);
             cameraUp = up;
-            const auto view = MatrixLookAt(freeEye, Vector3Add(freeEye, forward), up);
-            // Leave room beyond the horizontal fade for altitude and relief.
-            cameraFar = reach + std::abs(freeEye.z);
-            const auto projection = MatrixPerspective(2 * halfFov, aspect, 0.25, cameraFar);
+            // eye + forward loses the whole direction at orbital distances.
+            const auto view=MatrixMultiply(MatrixTranslate(-freeEye.x,-freeEye.y,-freeEye.z),
+                                           MatrixLookAt({},forward,up));
+            cameraFar=std::max(reach+std::abs(freeEye.z),planes.far_m*unit);
+            const auto projection = MatrixPerspective(2 * halfFov, aspect, cameraNear, cameraFar);
             viewProjection = MatrixMultiply(view, projection);
             cameraReady = true;
             return {MatrixToFloatV(viewProjection), {freeEye.x, freeEye.y, freeEye.z, 1}};
@@ -3254,6 +3461,7 @@ struct VulkanEngineView::Impl {
         surfaces = {workshop::surface(workshop::Station::console, stand, floor),
                     workshop::surface(workshop::Station::desk, stand, floor),
                     workshop::surface(workshop::Station::radio, stand, floor)};
+        scene.setTerrainQuality(adaptiveRange.quality());
         scene.setObserver(freeCamera ? freeEye : scene.truck.driving ? scene.truckPosition() :
                           scene.boat.aboard ? scene.boatPosition() :
                           cameraReady ? rayEye : Vector3{});
@@ -3378,6 +3586,7 @@ struct VulkanEngineView::Impl {
         const auto waitStart=timing ? glfwGetTime() : 0.;
         check(device->waitForFences(*finished, VK_TRUE, forever), "Wait for Vulkan render");
         const auto waited=timing ? glfwGetTime() : 0.;
+        if(timing) readTimings();
         uint32_t index = 0;
         const auto acquisition = device->acquireNextImageKHR(*frame->swapchain, forever, *acquired, {}, &index);
         if (acquisition == vk::Result::eErrorOutOfDateKHR) {
@@ -3399,9 +3608,13 @@ struct VulkanEngineView::Impl {
         // Trees use quarter-speed harmonics of the grass gust clock.
         grassPhase=std::fmod(grassPhase+uiInput.seconds*(1.9f+.48f*std::hypot(east,north)),8.f*PI);
         camera.grassWind={east,north,grassPhase,test_stand::unitsPerMeter};
+        auto ranges=scenery;
+        ranges.quality=adaptiveRange.quality();
+        const float reach=ranges.grassReach();
+        camera.grassVehicle={0,0,reach,0};
         if(!planetMode && !scene.remoteFlight() && scene.vehicleCasterEnd()>scene.vehicleCasterStart()) {
             const auto& t=scene.truck;
-            camera.grassVehicle={t.x,t.y,std::cos(t.heading),std::sin(t.heading)};
+            camera.grassVehicle={t.x,t.y,reach*std::cos(t.heading),reach*std::sin(t.heading)};
             camera.grassAxles={.5f*Car::wheelbase,t.axles[0].halfSpan(),t.speed,t.body.z};
         }
         const auto selectionStart=timing ? glfwGetTime() : 0.;
@@ -3414,7 +3627,7 @@ struct VulkanEngineView::Impl {
             frameCosts.uploads+=beforeSelection!=uploadedInstances;
             ++frameCosts.frames;
         }
-        camera.eye.w = freeCamera ? .25f : .10f; // perspective near plane for water
+        camera.eye.w = cameraNear; // perspective near plane for water
         const float split=planetMode ? cameraFar : partition.split_m*test_stand::unitsPerMeter;
         auto distant=camera;
         if(!planetMode) distant.viewProjection=MatrixToFloatV(scene_depth::projection(viewProjection,split,cameraFar));
@@ -3445,8 +3658,23 @@ struct VulkanEngineView::Impl {
         // across frames instead of copying it through the moving scene mesh.
         const auto& terrain = scene.terrainVertices();
         const auto& maps = scene.getMapWindow();
-        if (uploadedMaps != maps || uploadedHorizon != horizonMaps || uploadedAirports!=airports.tiles) {
+        if (uploadedMaps != maps || uploadedHorizon != horizonMaps || uploadedAirports!=airports.tiles ||
+            uploadedAerial!=aerial || uploadedRoofs!=roofs) {
             auto* dst = static_cast<unsigned char*>(device->mapMemory(*mapMemory,0,atlasBytes));
+            for(size_t i=0;i<aerial.size();++i) if(aerial[i]!=uploadedAerial[i]) {
+                auto* words=reinterpret_cast<uint32_t*>(dst+aerialOffset);
+                const auto& tile=aerial[i];
+                words[i]=tile ? world::AerialTile::tag(tile->key) : 0;
+                if(tile) std::memcpy(words+aerial.size()+i*tile->pixels,tile->texels.data(),sizeof(tile->texels));
+                uploadedAerial[i]=tile;
+            }
+            for(size_t i=0;i<roofs.size();++i) if(roofs[i]!=uploadedRoofs[i]) {
+                constexpr size_t bytes=world::RoofTile::pixels*sizeof(uint32_t);
+                auto* slot=dst+roofOffset+i*bytes;
+                if(roofs[i]) std::memcpy(slot,roofs[i]->texels.data(),bytes);
+                else std::memset(slot,0,bytes);
+                uploadedRoofs[i]=roofs[i];
+            }
             for (std::size_t i=0;i<maps.size();++i) {
                 if (uploadedMaps[i]==maps[i]) continue;
                 auto* slot=dst+i*mapBytes;
@@ -3483,15 +3711,25 @@ struct VulkanEngineView::Impl {
             uploadedMaps=maps;
             uploadedHorizon=horizonMaps;
         }
+        const auto native=scene.nativeVertices();
+        const auto terrainIndices=scene.terrainIndices();
+        const vk::DeviceSize terrainIndexOffset=(terrain.size()+native.size())*stride;
         if (!planetMode && !terrain.empty() && uploadedTerrain != scene.terrainRevision()) {
-            const auto size = terrain.size() * stride;
-            if (size > terrainCapacity) {
-                std::tie(terrainBuffer, terrainMemory) = hostBuffer(size, vk::BufferUsageFlagBits::eVertexBuffer,nullptr,true);
+            const auto size = terrainIndexOffset + terrainIndices.size_bytes();
+            const bool allocate=size>terrainCapacity || (terrainIndexed && terrainIndices.empty());
+            if (allocate) {
+                const auto usage=vk::BufferUsageFlagBits::eVertexBuffer | vk::BufferUsageFlagBits::eIndexBuffer;
+                std::tie(terrainBuffer, terrainMemory) = hostBuffer(size,usage,nullptr,true);
                 terrainCapacity = size;
             }
-            const auto [first,count]=scene.terrainUpload(uploadedTerrain);
-            std::memcpy(device->mapMemory(*terrainMemory,first*stride,count*stride),
-                        terrain.data()+first,count*stride);
+            terrainIndexed=!terrainIndices.empty();
+            const auto [first,count]=scene.terrainUpload(allocate ? 0 : uploadedTerrain);
+            auto* dst=static_cast<std::byte*>(device->mapMemory(*terrainMemory,0,size));
+            std::memcpy(dst+first*stride,terrain.data()+first,count*stride);
+            if(terrainIndexed && count==terrain.size()) {
+                std::memcpy(dst+terrain.size()*stride,native.data(),native.size_bytes());
+                std::memcpy(dst+terrainIndexOffset,terrainIndices.data(),terrainIndices.size_bytes());
+            }
             device->unmapMemory(*terrainMemory);
             uploadedTerrain = scene.terrainRevision();
         }
@@ -3543,6 +3781,14 @@ struct VulkanEngineView::Impl {
         const CameraPush lampCamera{scene_depth::shadow(lighting.lampViewProjection), camera.eye};
         command->reset();
         command->begin({vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+        const auto timestamp=[&](uint32_t slot) {
+            if(timing && gpuTiming)
+                command->writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,*gpuTiming,slot);
+        };
+        if(timing && gpuTiming) {
+            command->resetQueryPool(*gpuTiming,0,6);
+            timestamp(0);
+        }
         if(nextPlantLayer>=0) {
             const int count=std::min(4,PlantAtlas::layers-nextPlantLayer);
             copyPlantLayers(*command,1-activePlants,nextPlantLayer,count);
@@ -3573,16 +3819,23 @@ struct VulkanEngineView::Impl {
                 command->drawIndexed(primitive.indexCount, 1, primitive.firstIndex, 0, 0);
             }
         };
-        shadowView(0,0,shadowMapSize*lighting.lampAxis.w,lampCamera);
-        const auto casterStart = uint32_t(std::min<std::size_t>(scene.getShadowCasterStart(), meshCount));
-        command->draw(dustStart - casterStart, 1, casterStart, 0);
-        shadowCharacter(lampCamera);
         const auto& lights=scene.getLighting();
-        const auto shadowGround=[&](float y,float reach) {
-            if(const auto [row,count]=scene.shadowTerrain(y,reach); count) {
-                command->bindVertexBuffers(0,*terrainBuffer,vk::DeviceSize(0));
-                command->draw(count,1,row,0);
+        if(Vector3LengthSqr(lights.lamp.color)>0) {
+            shadowView(0,0,shadowMapSize*lighting.lampAxis.w,lampCamera);
+            const auto casterStart = uint32_t(std::min<std::size_t>(scene.getShadowCasterStart(), meshCount));
+            command->draw(dustStart - casterStart, 1, casterStart, 0);
+            shadowCharacter(lampCamera);
+        }
+        const auto drawGround=[&](uint32_t first,uint32_t count) {
+            command->bindVertexBuffers(0,*terrainBuffer,vk::DeviceSize(0));
+            if(terrainIndices.empty()) command->draw(count,1,first,0);
+            else {
+                command->bindIndexBuffer(*terrainBuffer,terrainIndexOffset,vk::IndexType::eUint32);
+                command->drawIndexed(count,1,first,0,0);
             }
+        };
+        const auto shadowGround=[&](float y,float reach) {
+            if(const auto [row,count]=scene.shadowTerrain(y,reach); count) drawGround(row,count);
         };
         const auto drawBeam=[&](const EngineScene::ShadowBeam& beam,const BeamUniform& u,bool lantern) {
             // Negative eye.w selects light-relative vertices in the three caster shaders.
@@ -3604,13 +3857,26 @@ struct VulkanEngineView::Impl {
             const auto first=uint32_t(lantern ? scene.boatCasterStart() : scene.vehicleCasterStart());
             const bool nearTruck=Vector3Distance(scene.truckPosition(),p)<beam.reach+pad;
             const auto end=uint32_t(lantern && !nearTruck ? scene.vehicleCasterStart() : scene.vehicleCasterEnd());
+            // The six lantern faces see the mooring and parts of the
+            // hangar, but normally not the truck parked behind the hall.
             if(!nearHall) command->draw(end-first,1,first,0);
-            else if(Vector3Length(p)<beam.reach+pad && Vector3DotProduct(p,beam.axis)<pad)
-                command->draw(dustStart,1,0,0);
-            else command->draw(propellerStart-first,1,first,0);
+            else {
+                const bool engine=Vector3Length(p)<beam.reach+pad && Vector3DotProduct(p,beam.axis)<pad;
+                const auto begin=engine ? 0u : first;
+                const auto stop=engine ? dustStart : propellerStart;
+                const auto truckEnd=uint32_t(scene.vehicleCasterEnd());
+                if(lantern && !nearTruck && truckEnd>end) {
+                    command->draw(end-begin,1,begin,0);
+                    command->draw(stop-truckEnd,1,truckEnd,0);
+                } else command->draw(stop-begin,1,begin,0);
+            }
             shadowGround(p.y,beam.reach);
             drawScenery(&beamInstances);
-            if(nearHall) shadowCharacter(view);
+            if(nearHall && drawCharacter) {
+                const auto feet=scene.getEngineerFeet_m();
+                const float dx=p.x-feet[0]*test_stand::unitsPerMeter,dy=p.y-feet[1]*test_stand::unitsPerMeter;
+                if(dx*dx+dy*dy<(beam.reach+pad)*(beam.reach+pad)) shadowCharacter(view);
+            }
         };
         for(size_t i=0;i<lights.beams.size();++i) drawBeam(lights.beams[i],lighting.beams[i],false);
         if(lights.lantern) for(size_t i=0;i<lights.lantern->size();++i)
@@ -3648,6 +3914,7 @@ struct VulkanEngineView::Impl {
             if(detailed) shadowCharacter(view);
         }
         command->endRenderPass();
+        timestamp(1);
         // Two compatible render passes, one colour/depth pair. Hardware clips
         // crossing triangles to complementary frusta. The near pass loads the
         // far result and wins every depth test against it without clearing it.
@@ -3674,25 +3941,26 @@ struct VulkanEngineView::Impl {
                 const auto first=uint32_t(scene.boatCasterStart());
                 const auto end=std::max(scene.vehicleCasterStart(),scene.vehicleCasterEnd());
                 command->draw(uint32_t(end)-first,1,first,0);
-            } else command->draw(blurring ? propellerStart+solidRotor : meshCount,1,0,0);
+            } else if(!planetMode) command->draw(blurring ? propellerStart+solidRotor : meshCount,1,0,0);
             if(dustStart>meshCount) command->draw(dustStart-meshCount,1,meshCount,0);
             if(!planetMode && !terrain.empty()) {
-                command->bindVertexBuffers(0,*terrainBuffer,vk::DeviceSize(0));
-                if(far) command->draw(uint32_t(terrain.size()),1,0,0);
-                else if(const auto [row,count]=scene.shadowTerrain(rayEye.y,nearReach);count)
-                    command->draw(count,1,row,0);
+                if(far) drawGround(0,uint32_t(terrainIndices.empty()?terrain.size():terrainIndices.size()));
+                else shadowGround(rayEye.y,nearReach);
             }
             if(bedCount) {
                 command->bindVertexBuffers(0,*bedBuffer,vk::DeviceSize(0));
                 command->draw(bedCount,1,0,0);
             }
+            if(!far) timestamp(3);
             if(far) drawScenery(nullptr,0,split);
             else if(!planetMode) drawScenery(nullptr,0,0,nearReach);
+            if(!far) timestamp(4);
         };
         if(!planetMode) {
             drawWorld(true);
             command->endRenderPass();
         }
+        timestamp(2);
         drawWorld(false);
         if (drawCharacter) {
             drawCharacterPasses(*model, camera);
@@ -3833,6 +4101,8 @@ struct VulkanEngineView::Impl {
                                      0, 0, 0, 0, 0, 0, 0, 1};
         drawUi(*frame->chromePipeline, chromeTransform, uiFirst, chromeCanvas.vertices.size());
         command->endRenderPass();
+        timestamp(5);
+        timingPending=timing && bool(gpuTiming);
         command->end();
         device->resetFences(*finished);
         const vk::PipelineStageFlags waitStage = vk::PipelineStageFlagBits::eColorAttachmentOutput;
@@ -3841,10 +4111,24 @@ struct VulkanEngineView::Impl {
         const vk::PresentInfoKHR present(1, &*frame->rendered[index], 1, &*frame->swapchain, &index);
         const auto presentation = queue.presentKHR(&present);
         if (presentation == vk::Result::eSuccess || presentation == vk::Result::eSuboptimalKHR) {
+            if(planetMode || (freeCamera && freeEye.z>80000*test_stand::unitsPerMeter)) adaptiveRange.restartWindow();
+            else adaptiveRange.presented(scenery.minimumFps);
             if(gui.frameMonitor.presented() && timing) {
                 const double n=frameCosts.frames;
-                std::fprintf(stderr,"[render] CPU scene %.2f ms | scenery %.2f ms (%u/%u reselections) | GPU fence wait %.2f ms\n",
-                             frameCosts.sceneMs/n,frameCosts.sceneryMs/n,frameCosts.uploads,frameCosts.frames,frameCosts.waitMs/n);
+                std::fprintf(stderr,"[render] CPU scene %.2f ms | scenery %.2f ms (%u/%u reselections) | GPU fence wait %.2f ms | buildings: mesh %.0f m, cards to %.0f m\n",
+                             frameCosts.sceneMs/n,frameCosts.sceneryMs/n,frameCosts.uploads,frameCosts.frames,frameCosts.waitMs/n,
+                             std::min(ranges.buildingTransition(),ranges.buildingReach()),
+                             std::min(ranges.buildingReach(),scene.buildingRadiusLimit()/test_stand::unitsPerMeter));
+                if(frameCosts.samples) {
+                    auto ms=frameCosts.gpuMs;
+                    for(auto& cost:ms) cost/=frameCosts.samples;
+                    const auto& groups=scene.instances();
+                    uint64_t grass=0;
+                    for(size_t i=EngineScene::grassClose;i<groups.size();++i)
+                        grass+=groups[i].size()*modelSizes[i]/3;
+                    std::fprintf(stderr,"[gpu] shadow %.2f far %.2f near %.2f scenery %.2f post %.2f ms | grass %llu triangles | scene %u vertices\n",
+                        ms[0],ms[1],ms[2],ms[3],ms[4],static_cast<unsigned long long>(grass),total);
+                }
                 frameCosts={};
             }
         }
@@ -3967,6 +4251,8 @@ world::Geodetic VulkanEngineView::terrainOrigin() const { return impl->scene.ter
 bool VulkanEngineView::remoteFlight() const { return impl->scene.remoteFlight(); }
 void VulkanEngineView::flyTo(world::Geodetic location) {
     if (!location.valid()) return;
+    impl->orbitReturn.reset();
+    impl->flightResidual={};
     if (!impl->freeCamera) impl->toggleFreeCamera();
     if(remoteFlight()) impl->scene.setFlightOrigin(std::nullopt);
     const auto local=impl->scene.terrainFrame().toLocal(location);
@@ -4006,6 +4292,7 @@ void VulkanEngineView::setDepthWindow(const world::DepthWindow& depths) { impl->
 void VulkanEngineView::setMapWindow(const world::MapWindow& maps,const world::MapWindow& detail,
                                     const world::HorizonWindow& horizon,const world::SkylineWindow& skyline) {
     impl->scene.setMapWindow(maps,detail,horizon,skyline);
+    impl->updateRoofs(maps,detail,skyline);
     impl->airports.select(detail);
     impl->horizonMaps=horizon;
 }
@@ -4019,6 +4306,9 @@ world::TerrainTile VulkanEngineView::decodeElevationTile(world::TileKey tile, co
 void VulkanEngineView::setElevationTile(world::ElevationData tile) {
     impl->scene.setElevationData(std::move(tile));
 }
+void VulkanEngineView::setAerialWindow(const world::AerialWindow& tiles) {
+    impl->aerial=tiles;
+}
 void VulkanEngineView::evictTerrainTiles(const std::vector<world::TileKey>& visible) {
     impl->terrainRequested = visible.size();
     impl->scene.evictTerrainTiles(visible);
@@ -4030,7 +4320,14 @@ world::Geodetic VulkanEngineView::terrainCenter() const {
     if (impl->scene.boat.aboard) return impl->scene.locationAt(impl->scene.boatPosition());
     return workshopLocation();
 }
-float VulkanEngineView::buildingRange_m() const { return impl->scenery.buildings_m; }
+terrain::Lod VulkanEngineView::streamingLod() const {
+    return terrain::Lod::forQuality(impl->adaptiveRange.quality());
+}
+float VulkanEngineView::buildingRange_m() const {
+    auto ranges=impl->scenery;
+    ranges.quality=streamingLod().preloadScale();
+    return ranges.buildingReach();
+}
 std::optional<world::Geodetic> VulkanEngineView::terrainLookahead() const {
     if(impl->planetMode) return {};
     if(impl->freeCamera) {
@@ -4052,9 +4349,22 @@ std::optional<world::Geodetic> VulkanEngineView::terrainLookahead() const {
     return {};
 }
 void VulkanEngineView::setTerrainLod(int lod) { impl->scene.setTerrainLod(lod); }
+double VulkanEngineView::aerialAltitude_m() const {
+    if(impl->planetMode) return 10'000'000.;
+    if(!impl->freeCamera) return 0.;
+    // Prime the spherical clipmaps before the horizon reaches the local
+    // mesh fade. A camera just above a mountain can already see very far.
+    constexpr float unit=test_stand::unitsPerMeter;
+    const float h=impl->freeEye.z/unit+impl->scene.terrainDatum_m();
+    return scene_depth::horizon(h)*unit>=.5f*impl->scene.terrainRadius() ? h : 0.;
+}
 double VulkanEngineView::terrainCameraDistance_m() const {
-    if (impl->freeCamera) return std::clamp(double(impl->freeEye.z / test_stand::unitsPerMeter), 1.0,
-                                          world::StreamPolicy{}.localRadius_m);
+    if (impl->freeCamera) {
+        const auto eye=impl->freeEye;
+        if(eye.z>12000*test_stand::unitsPerMeter) return eye.z/test_stand::unitsPerMeter;
+        const float ground=impl->scene.terrainHeightAt(eye);
+        return std::max(double((eye.z-ground)/test_stand::unitsPerMeter),1.0);
+    }
     if(impl->scene.truck.driving) return impl->truckCamera.zoom;
     if(impl->scene.boat.aboard && !impl->planetMode) return impl->boatCamera.zoom;
     return impl->planetMode ? 10'000'000.0
@@ -4067,6 +4377,8 @@ std::size_t VulkanEngineView::workshopLocationIndex() const { return impl->scene
 std::size_t VulkanEngineView::workshopLocationCount() const { return impl->scene.getWorkshopLocationCount(); }
 world::Geodetic VulkanEngineView::workshopLocation() const { return impl->scene.getGlobalLocation(); }
 world::SolarPosition VulkanEngineView::solarPosition() const { return impl->scene.getSolarPosition(); }
+world::LocalTime VulkanEngineView::localTime() const { return impl->scene.localTime(); }
+void VulkanEngineView::setLocalTime(std::optional<int> minuteOfDay) { impl->scene.setLocalTime(minuteOfDay); }
 std::string VulkanEngineView::workshopLocationName() const { return std::string(impl->scene.getWorkshopLocation().name); }
 EngineControlInput VulkanEngineView::readControls(GUI& gui, std::size_t magnetos, bool hasCooling, float frameTime) {
     return impl->readControls(gui, magnetos, hasCooling, frameTime);
@@ -4090,6 +4402,7 @@ void VulkanEngineView::setSettings(const view_settings::Settings& settings) {
     auto& scene = impl->scene;
     const auto before = getSettings();
     impl->scenery=settings.scenery;
+    scene.setRawElevation(settings.scenery.rawElevation);
     impl->camera = {std::clamp(settings.camera.exposure_s, 0.0f, view_settings::maxExposure_s),
                     std::clamp(settings.camera.readout_s, 0.0f, view_settings::maxReadout_s),
                     std::clamp(settings.camera.definition, 0.0f, 1.0f)};

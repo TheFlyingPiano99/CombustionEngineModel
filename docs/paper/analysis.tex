@@ -1,0 +1,60 @@
+\paperpage{Analysis / Visibility and registration}
+\section{An error floor for view blending}\label{sec:bound}
+\begingroup\noindent\begin{minipage}{.494\linewidth}
+\panel{A\enspace Earlier shader}\par\vspace{2pt}
+\includegraphics[viewport=1260 92 1905 469,clip,width=\linewidth]{figures/before.png}
+\end{minipage}\hfill
+\begin{minipage}{.494\linewidth}
+\panel{B\enspace Revised shader}\par\vspace{2pt}
+\includegraphics[viewport=1260 92 1905 469,clip,width=\linewidth]{figures/after.png}
+\end{minipage}
+\captionof{figure}{\textbf{Oblique diagnostic views, local height 160 m.} Compare the pale roof edges with the blue walls below. The revision changes surface classification, slope filtering and room footprints together. These matched crops illustrate the symptom; they are neither a single-variable ablation nor a reference rendering. Map attribution as in \fig{fig:flight}.}\label{fig:pair}
+\par\endgroup
+\startcols
+\subsection{Controlled problem}
+Consider an opaque unit cube, orthographic projection and a view perpendicular in plan to a side. Measure elevation $\theta\in[0,\pi/2]$ in normalized object space. Its projected width is constant. Roof and wall heights are proportional to $\sin\theta$ and $\cos\theta$. Along screen coordinate $y\in[0,1]$ measured down from the top, the correct roof label is
+\[
+ M(y)=\mathbf{1}_{y<r},\qquad
+ r=\sin\theta/(\sin\theta+\cos\theta).
+\]
+Ignore edge antialiasing. The ideal side capture is wall everywhere, the pole is roof everywhere and the middle capture is roof above $y=1/2$. Let $S_{a,b}(x)$ apply the cubic ease to $(x-a)/(b-a)$ clamped to $[0,1]$. The implementation's elevation gates give
+\[
+ T=S_{.16,.62}(\sin\theta),\qquad P=S_{.80,.98}(\sin\theta).
+\]
+Since the transitions are disjoint, the three nonnegative weights are $l=1-T,\ m=T-P,\ p=P$.
+
+\lead{Proposition.} For any middle-view predictor $A(y)\in[0,1]$ with the endpoint labels and weights fixed, the integrated absolute error satisfies
+\begin{equation}
+ \int_0^1 |M(y)-(mA(y)+p)|\,dy
+ \ \ge\ rl+(1-r)p=:E_* .
+\end{equation}
+\emph{Proof.} On the roof the largest prediction is $m+p=1-l$; on the wall the smallest is $p$. Integrate these errors over lengths $r$ and $1-r$. Choosing $A=M$ attains both bounds. For shared screen coordinates, $A=\mathbf{1}_{y<1/2}$ differs from $M$ on an interval of length $|r-1/2|$. Its additional error there is exactly $m$, so
+\begin{equation}
+ E_{\rm shared}=E_*+m\,|r-1/2|.\quad\blacksquare
+\end{equation}
+
+\subsection{Separating two sources of error}
+\noindent\begin{tikzpicture}
+\begin{axis}[width=\linewidth,height=44mm,scale only axis=false,
+ xmin=0,xmax=90,ymin=-.012,ymax=.30,
+ xtick={0,15,30,45,60,75,90},ytick={0,.1,.2,.3},
+ xlabel={Normalized elevation (degrees)},ylabel={Mask error},
+ grid=major,grid style={slate!17},axis lines=left,axis line style={slate},
+ tick label style={font=\footnotesize\sffamily},label style={font=\footnotesize\sffamily},
+ legend style={at={(.5,1.04)},anchor=south,draw=none,font=\scriptsize\sffamily},
+ legend columns=3,legend cell align=left]
+\addplot[rust,thick] table[col sep=comma,x=angle,y=shared]{data/masks.csv};
+\addplot[teal,thick,dashed] table[col sep=comma,x=angle,y=registered]{data/masks.csv};
+\addplot[ink,thick,densely dotted] table[col sep=comma,x=angle,y=analytic]{data/masks.csv};
+\legend{Shared UV,Perfect middle,Slab}
+\end{axis}
+\end{tikzpicture}
+\captionof{figure}{Integrated absolute mask error. The dashed curve is the bound, not a second shader.}\label{fig:error}
+\smallskip
+
+\noindent We evaluated both expressions at integer degrees from 0 to 90 inclusive and independently summed the absolute residuals over 16,384 midpoint rows per angle. The discrepancy was below one row ($6.11\times10^{-5}$). With equal weight per angle the mean falls from 0.1428 to 0.0990 when the middle label is made perfect. The peaks are 0.2735 at $67^\circ$ and 0.2327 at $70^\circ$, respectively. Both curves vanish at $45^\circ$; testing only at capture angles would miss the problem.
+
+The analytic top-face decision gives zero error by construction for this proxy. The important result is the positive floor for the alternative: better coordinate registration alone cannot remove it. A visibility-conditioned weight could also escape the bound. The result is not an error rate for general buildings, a perceptual metric or a measurement of the earlier shader. Perspective, tower silhouettes, lighting and temporal stability require separate tests.
+
+\stopcols
+\lead{Independent geometry check.} We traced $128^2$ orthographic rays per pose against 12 triangles and, separately, the slab classifier. Seven azimuths ($0{:}7.5{:}45^\circ$) and nine elevations ($5{:}10{:}85^\circ$) produced 1,032,192 rays and 460,800 hits. All miss, roof and wall labels agreed. The maximum difference between sampled roof fraction and the projected-area prediction $|n_z|/\|n\|_1$ for direction $n$ was 0.0093. This CPU check tests geometry, not GPU precision.

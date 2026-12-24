@@ -178,6 +178,14 @@ void EngineScene::buildFishingBoat(Mesh& mesh) {
     rod(mesh,top,bottom,.083f,amber);
     for(float z:{1.44f,1.61f})rod(mesh,{.12f,0,z},{.12f,0,z+.022f},.092f,dark);
 
+    // Beyond the lantern's reach the engine is a few pixels across.
+    // Keep the hull, rigging and motor silhouette, not the internal fittings.
+    if(Vector3Distance(observer,boatPosition())>125*unitsPerMeter) {
+        block(mesh,{-2.03f,0,.65f},{.16f,.14f,.16f},dark);
+        place(first,boat.rotation(),boatPosition());
+        return;
+    }
+
     // Gimbal and long-tail drive. The XML casting, fins, intake and expansion
     // chamber use exactly the same mesh path as the bench engine.
     block(mesh,{-2.03f,0,.51f},{.07f,.13f,.065f},dark);
@@ -334,7 +342,8 @@ void EngineScene::buildWake(Mesh& mesh,const workshop::CanalWater& patch,float d
             const auto wake=knot(i,j);
             const float swell=patch.surfaceCell(i,j).height-patch.disturbanceCell(i,j).height;
             const float fade=smooth((radius-std::hypot(i*Water::dx-radius,j*Water::dx-radius))/1.5f);
-            p.z=interpolate(cell[0].position.z,cell[1].position.z,cell[2].position.z,cell[5].position.z)
+            const float ground=interpolate(cell[0].position.z,cell[1].position.z,cell[2].position.z,cell[5].position.z);
+            p.z=(nativeTerrain ? nativeTerrain->surface(p.x,p.y).value_or(ground) : ground)
                 +unitsPerMeter*(wake.z+fade*swell);
             const EngineSceneVertex point{p,uv,{wake.x,wake.y,foam[j*n+i],-5}};
             if (i && j)

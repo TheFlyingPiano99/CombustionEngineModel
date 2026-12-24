@@ -1,0 +1,45 @@
+\paperpage{Method / Illumination, sampling and control}
+\section{Allocating space, light and frame time}
+\startcols
+\subsection{Directional storage}
+The atlas holds 16 tree assets, four grass groups, six architectural forms and a railway crossing. Each has eight equally spaced bearings at each of two elevations plus a pole: $27(8+8+1)=459$ captures. The 160 lower plant views retain $128^2$ samples. The other 299 occupy $64^2$ quadrants, giving $160+\lceil299/4\rceil=235$ array layers. This fits a 256-layer budget without assigning a separate array to every family.
+
+Three RGBA8 planes sit side by side. With eight levels per full plane the payload is
+\[
+ 235\cdot4\cdot3\sum_{j=0}^7 4^j
+ =61{,}602{,}900\ {\rm bytes}\simeq58.75\ {\rm MiB}.
+\]
+Uniform full layers would take 114.75 MiB. This count excludes device alignment, staging and simultaneous copies. Mipmapping \cite{tex} must not blend unrelated neighbors. For logical building level
+\[
+ \lambda=\clipop_{[1,5]}\log_2\max(1,64\max_{i=x,y}
+                      \|\partial_i O\oslash s\|),
+\]
+the packed view uses level $\lambda-1$. UVs are inset by half a texel at the coarser of the two mip levels used in filtering. Selecting a fixed mip instead would confuse roof detail at one range with undersampling at another.
+
+\lead{Vegetation.} Latitude, region, height and seasonal phase affect plant selection and tint. Crown shape, limbs and fronds are carried into offscreen captures. A worker refreshes views at five-minute intervals or after a manual time jump. Live shading still responds to light between updates. The vertex stage weights wind bending away from roots and applies local truck interaction to grass. Clumps replace blades at distance. Vegetation receives light and shadow without the ink edges used on machines; grass does not enter the caster pass.
+
+\subsection{A shared light field}
+Analytic daylight \cite{sky}, atmospheric ray integration \cite{fog} and precomputed scattering \cite{sun,hillaire} trade evaluation cost against angular and altitude coverage. Our shader approximates a single-scattering contribution of the form
+\begin{equation}
+ L=\int T_v(s)T_l(s)L_l
+       \sum_{j=R,M}\beta_j e^{-h(s)/H_j}P_j(\mu)\,ds .
+\end{equation}
+Here $T_v,T_l$ attenuate the eye and light paths, and $\mu$ is the scattering cosine. Rayleigh has $P_R\propto1+\mu^2$; the forward Mie approximation varies as $(1-g^2)/(1+g^2-2g\mu)^{3/2}$ with $g=0.76$. Scale heights are 8 and 1.2 km. Short quadrature and twilight approximations are not full multiple scattering. The atmosphere tapers inside a 140 km shell.
+
+A worker rasterizes 9,096 catalogue stars \cite{stars} into an $8192\times4096$ panorama using magnitude, color index and proper motion. Precession, sidereal time \cite{sidereal}, longitude and latitude orient it. UTC substitutes for UT1. A truncated lunar model uses parallax and a sunlit terminator. Weather readings are interpolated, not sampled independently per pixel. Cloud decks reduce eight density samples to four, then two, before a curved layer takes over at 20--42 km. Regional and global grids of at most 63 samples each constrain coverage, not cloud shape. Wind, precipitation, ground impacts and roof interception create local cues \cite{cloud2,rain}.
+
+\lead{Visibility and exposure.} Directional depth maps \cite{shadow,pcf,gpgpu} use texel-stabilized cascade scales of 24, 120 and 600 m at 1024, 640 and 384 pixels. Smaller distant maps accept wider penumbrae. Local lamps use their own shadow views. Water combines depth tint with screen-space reflection; submerged views add attenuation, scattered light and wave-normal distortion. Missing off-screen radiance cannot be recovered by screen-space tracing. Temporal sampling \cite{motion} uses jittered exposure times and row-dependent weights for moving layers, reusing static work rather than integrating the entire scene at every shutter sample.
+
+\subsection{Regulating the working set}
+Following the objective of adaptive display \cite{crowd}, the controller estimates $F=(N-1)/(t_N-t_1)$ over ten seconds of presentations. Once per second it adds the following increment to quality $q$ and clips to $[0.2,1.1]$:
+\[
+ \Delta q=\begin{cases}
+ -\min(.05,.08(1-F/F_0))&F<F_0,\\
+ +\min(.025,.04(F/60-1))&F>60,\\
+ 0&\text{otherwise}.
+ \end{cases}
+\]
+The default floor $F_0$ is 40 Hz. Recovery is slower because the window still contains cheaper frames. Instance ranges respond continuously, with a configurable 250 m minimum mesh range. Terrain instead uses $k=\operatorname{round}(10q)$ and fine radius $\max(560,100k)$ m. The margin protects a 500 m core. A band change replans tiles even at rest. The horizon is unchanged. This feedback can reduce demand; it cannot guarantee a deadline when postprocessing, fixed simulation costs or I/O dominate.
+
+At 20 Hz with the default target, $q$ falls by 0.04 per update. At 90 Hz it recovers by 0.02. Thus a sustained deficit can cross a terrain band in two or three checks, whereas a single slow frame is diluted by the window. Any assessment of stability must span several such bands and include the delayed cost of rebuilding them.
+\stopcols

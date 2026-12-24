@@ -1,20 +1,68 @@
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <numbers>
 #include <optional>
+#include <stdexcept>
 #include "world/global_coordinates.hpp"
 
 namespace world {
 
+// Until the weather service supplies a civil offset, use local solar
+// time. The clock editor and the window lights must agree on midnight.
+inline int localOffsetSeconds(double longitude, std::optional<int> utcOffset) {
+    return utcOffset.value_or(int(std::lround(longitude*240.)));
+}
+
+struct LocalTime {
+    int minuteOfDay = 0;
+    int offsetSeconds = 0;
+    bool manual = false;
+    bool approximate = false;
+};
+
 class RealTimeClock {
 public:
     using TimePoint = std::chrono::system_clock::time_point;
-    TimePoint now() const { return std::chrono::system_clock::now(); }
+    TimePoint now(TimePoint wall = std::chrono::system_clock::now()) const {
+        return wall + shift.value_or(TimePoint::duration::zero());
+    }
     double unixSeconds() const {
         return std::chrono::duration<double>(now().time_since_epoch()).count();
     }
+    LocalTime localTime(double longitude, std::optional<int> utcOffset,
+                        TimePoint wall = std::chrono::system_clock::now()) const {
+        using namespace std::chrono;
+        const int offset = localOffsetSeconds(longitude,utcOffset);
+        const auto local = now(wall) + seconds{offset};
+        return {int(duration_cast<minutes>(local-floor<days>(local)).count()),
+                offset,shift.has_value(),!utcOffset};
+    }
+
+    // Set today's local HH:MM, then keep one running UTC timeline even
+    // when the observer flies or teleports to another time zone.
+    void setLocalTime(std::optional<int> minuteOfDay, int offsetSeconds,
+                      TimePoint wall = std::chrono::system_clock::now()) {
+        using namespace std::chrono;
+        if (minuteOfDay) {
+            if (*minuteOfDay < 0 || *minuteOfDay >= 24*60)
+                throw std::invalid_argument("Local time outside 00:00-23:59");
+            const auto offset = seconds{offsetSeconds};
+            const auto date = floor<days>(now(wall) + offset);
+            shift = date + minutes{*minuteOfDay} - offset - wall;
+        } else {
+            if (!shift) return;
+            shift.reset();
+        }
+        ++revision;
+    }
+    std::uint64_t generation() const { return revision; }
+private:
+    std::optional<TimePoint::duration> shift;
+    std::uint64_t revision = 0;
 };
 
 struct SolarPosition {
@@ -33,7 +81,7 @@ inline RoomLighting roomLighting(RealTimeClock::TimePoint time, double longitude
                                  std::optional<int> utcOffset, double sunUp, float clouds) {
     // Approximate solar time only until the local civil offset arrives.
     const double seconds=std::chrono::duration<double>(time.time_since_epoch()).count()
-                        +(utcOffset ? double(*utcOffset) : longitude*240.);
+                        +localOffsetSeconds(longitude,utcOffset);
     const double day=std::floor(seconds/86400.);
     const float hour=float((seconds-day*86400.)/3600.);
     const bool morning=hour>=5 && hour<10;

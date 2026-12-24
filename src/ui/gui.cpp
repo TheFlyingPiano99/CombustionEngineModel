@@ -1014,7 +1014,8 @@ namespace {
                                               const view_settings::Ranges& ranges, const std::string& avatarName,
                                               const AudioReading& audio, Atmosphere air,
                                               const EngineDashboardData::WorldReading& world,
-                                              const std::optional<EditorReading>& editor, bool choosingWorkshop) {
+                                              const std::optional<EditorReading>& editor, bool choosingWorkshop,
+                                              std::optional<int>& clockDraft) {
         if (dialog == atmosphereDialog) {
             return {
                 {DialogKind::slider, "ISA ALTITUDE", format("%.0f M", air.pressureAltitude()),
@@ -1068,6 +1069,40 @@ namespace {
             return controls;
         }
         if (dialog == worldDialog) {
+            const auto time=world.clock;
+            const std::string current=format("%02d:%02d  %s",time.minuteOfDay/60,time.minuteOfDay%60,
+                                             time.manual ? "MANUAL" : "LIVE");
+            if (clockDraft) {
+                const int hour=*clockDraft/60, minute=*clockDraft%60;
+                const int offset=std::abs(time.offsetSeconds)/60;
+                // Edit a draft. Dragging either slider never changes the
+                // sky or schedules a billboard bake until the user applies.
+                return {
+                    {DialogKind::readout, "LOCAL NOW", current, 1, 0, 1, {}},
+                    {DialogKind::readout, "TIME ZONE", time.approximate ? "SOLAR ESTIMATE" :
+                        format("UTC%c%02d:%02d",time.offsetSeconds<0 ? '-' : '+',offset/60,offset%60), 0, 0, 1, {}},
+                    {DialogKind::slider, "HOUR (24H)", format("%02d",hour), float(hour), 0, 23,
+                        [&clockDraft,minute](Settings&, EngineControlInput&, float v) {
+                            clockDraft=int(std::lround(v))*60+minute;
+                        }, 1},
+                    {DialogKind::slider, "MINUTE", format("%02d",minute), float(minute), 0, 59,
+                        [&clockDraft,hour](Settings&, EngineControlInput&, float v) {
+                            clockDraft=hour*60+int(std::lround(v));
+                        }, 1},
+                    {DialogKind::button, "", format("SET LOCAL TIME   %02d:%02d",hour,minute), 0, 0, 1,
+                        [&clockDraft](Settings&, EngineControlInput& input, float) {
+                            input.localTimeMinutes=clockDraft;
+                            clockDraft.reset();
+                        }},
+                    {DialogKind::button, "", "RETURN TO REAL-WORLD TIME", 0, 0, 1,
+                        [&clockDraft](Settings&, EngineControlInput& input, float) {
+                            input.useRealTime=true;
+                            clockDraft.reset();
+                        }},
+                    {DialogKind::button, "", "< BACK", 0, 0, 1,
+                        [&clockDraft](Settings&, EngineControlInput&, float) { clockDraft.reset(); }}
+                };
+            }
             if (choosingWorkshop && !world.freeCamera) {
                 std::vector<DialogControl> rows;
                 for (std::size_t i=0;i<::world::workshopLocations.size();++i) {
@@ -1105,7 +1140,8 @@ namespace {
             rows.insert(rows.end(),{
                 {DialogKind::readout, "LATITUDE", format("%.5f DEG", world.latitude), 0, 0, 1, {}},
                 {DialogKind::readout, "LONGITUDE", format("%.5f DEG", world.longitude), 0, 0, 1, {}},
-                {DialogKind::readout, "REAL TIME", format("UTC %.0f", world.utcUnixSeconds), 0, 0, 1, {}},
+                {DialogKind::button, "LOCAL TIME", current+"  >", 0, 0, 1,
+                    [&clockDraft,time](Settings&, EngineControlInput&, float) { clockDraft=time.minuteOfDay; }},
                 {DialogKind::readout, "SUN ELEVATION", format("%.1f DEG", world.solarElevation_deg),
                     world.solarElevation_deg, -90, 90, {}},
                 {DialogKind::readout, "AIR", world.weatherValid ? format("%.1f C  %.0f %% RH", world.temperature_C,
@@ -1129,6 +1165,17 @@ namespace {
                     [](Settings&, EngineControlInput& input, float) {
                         input.workshopLocationChange = 1;
                     }},
+            });
+            rows.insert(rows.end(),{
+                {DialogKind::slider, "MINIMUM FPS", format("%.0f", settings.scenery.minimumFps),
+                    settings.scenery.minimumFps, 15, 59,
+                    [](Settings& s, EngineControlInput&, float v) { s.scenery.minimumFps=v; }, 1},
+                {DialogKind::slider, "MIN 3D RANGE", format("%.0f M", settings.scenery.minimumMesh_m),
+                    settings.scenery.minimumMesh_m, 0, 1000,
+                    [](Settings& s, EngineControlInput&, float v) { s.scenery.minimumMesh_m=v; }, 25},
+                {DialogKind::toggle, "RAW ELEVATION", settings.scenery.rawElevation ? "ON" : "OFF",
+                    settings.scenery.rawElevation ? 1.f : 0.f, 0, 1,
+                    [](Settings& s, EngineControlInput&, float) { s.scenery.rawElevation=!s.scenery.rawElevation; }},
             });
             return rows;
         }
@@ -3306,6 +3353,7 @@ void GUI::drawConsolePage(const EngineDashboardData& data) {
 #ifdef ENGINE_VULKAN_VIEW
 void GUI::toggleWorkshopMenu(WorkshopMenu menu) {
     choosingWorkshop=false;
+    clockDraft.reset();
     placeSearch.active = false;
     cancelInteraction();
     const std::size_t index = menu == WorkshopMenu::world ? worldDialog : std::size_t(menu);
@@ -3422,7 +3470,7 @@ bool GUI::readDialogInput(EngineControlInput& input, bool desk, bool workshop) {
         const auto controls =
             dialogControls(std::size_t(activeDialog), settings, shownRanges, shownAvatarName, shownAudio, shownAir,
                            shownWorld,
-                           shownEditor,choosingWorkshop);
+                           shownEditor,choosingWorkshop,clockDraft);
         if (state.open && std::size_t(activeControl) < controls.size()) {
             const auto& control = controls[std::size_t(activeControl)];
             const Rectangle row =
@@ -3441,7 +3489,7 @@ bool GUI::readDialogInput(EngineControlInput& input, bool desk, bool workshop) {
         if (!desk && dialog == std::size_t(Dialog::editor)) continue;
         const auto& state = dialogs[dialog];
         const auto controls =
-            dialogControls(dialog, settings, shownRanges, shownAvatarName, shownAudio, shownAir, shownWorld, shownEditor,choosingWorkshop);
+            dialogControls(dialog, settings, shownRanges, shownAvatarName, shownAudio, shownAir, shownWorld, shownEditor,choosingWorkshop,clockDraft);
         const Rectangle area = dialogArea(dialog, state.x, state.y, controls.size());
         if (!state.open || !CheckCollisionPointRec(mouse, area)) {
             continue;
@@ -3518,7 +3566,7 @@ void GUI::drawDialogs(const EngineDashboardData& data, bool desk, bool workshop)
         }
         const bool topmost = workshop || dialog == dialogOrder.back() || isWorkshopDialog(std::size_t(dialogOrder.back()));
         const auto controls = dialogControls(index, data.viewSettings.value_or(Settings{}), data.viewRanges,
-                                             data.avatarName, data.audio, data.air, data.world, data.editor,choosingWorkshop);
+                                             data.avatarName, data.audio, data.air, data.world, data.editor,choosingWorkshop,clockDraft);
         const Rectangle area = dialogArea(index, state.x, state.y, controls.size());
         DrawRectangleRec({area.x + 6, area.y + 8, area.width, area.height}, Fade(BLACK, 0.35f));
         drawPlate(area);
@@ -3526,7 +3574,9 @@ void GUI::drawDialogs(const EngineDashboardData& data, bool desk, bool workshop)
         const Rectangle title{area.x + 16, area.y + 4, area.width - 32, dialogTitleHeight - 6};
         DrawRectangleRec(title, {18, 18, 16, 255});
         DrawRectangleLinesEx(title, 1, brassDark);
-        drawEngraved(index==worldDialog && data.world.freeCamera ? "WORLD" : dialogTitles[index],
+        const char* heading=index!=worldDialog ? dialogTitles[index] :
+                            clockDraft ? "WORLD / LOCAL TIME" : data.world.freeCamera ? "WORLD" : dialogTitles[index];
+        drawEngraved(heading,
                      title.x + 8, title.y + title.height / 2 - 5, 10,
                      topmost ? cream : dimCream);
         if (dialog != Dialog::editor) {

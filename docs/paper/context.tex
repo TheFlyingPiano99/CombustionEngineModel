@@ -1,0 +1,37 @@
+\paperpage{Prior work and system boundary}
+\section{Related work and architecture}
+\startcols
+\subsection{Which representation should change?}
+Progressive meshes and view-dependent refinement encode a sequence of geometric approximations \cite{progressive,view}. Continuous height-field LOD \cite{lod} and nested grids \cite{geom,gpugeom} exploit stronger assumptions about the domain. Texture clipmaps \cite{virtual} bound the resident working set; ellipsoidal clipmaps address the geometry of the planet itself \cite{clip}. These approaches motivate keeping a dense local patch and a cheaper global surface. Here a separate spherical intersection closes the horizon rather than expanding every mesh ring to the limb. A tile hierarchy such as 3D Tiles \cite{tiles} can communicate geometric error; our sources instead have independent zooms, units and feature coverage. A finer height tile need not supply a single additional building.
+
+Procedural city and building models \cite{urban,shape} separate layout from architectural grammar. We start with map features, not synthesized streets, and constrain the grammar to parameters that survive instancing. Vector features can also modify the terrain \cite{planet}. This is necessary where a wheel and the image of the road must agree about slope.
+
+\subsection{What may be interpolated?}
+View-dependent architectural texturing \cite{texview}, layered depth images \cite{imp} and relief mapping \cite{relief,prism} show distinct ways to retain geometric information in images. True impostors \cite{risser} trace rays against stored depth. Billboard clouds approximate a shape with several planes \cite{bill,tree}; stochastic foliage, multiscale forest shading and wind animation exploit statistical or repeated structure \cite{leaf,forest,wind}. A lit window requires different treatment from a leaf: its location and on/off schedule are keyed to a particular wall. We use a single raster footprint and resolve an inexpensive analytic proxy inside it. The directional images supply residual attributes.
+
+Sillion et al.\ partition the urban scene into local geometry and distant impostors \cite{sillion}. Krecklau et al.\ instantiate visible facade details in a second pass \cite{krecklau}. Chandler et al.\ address procedural window lighting \cite{chandler}. Our narrower question is how a single card can preserve the wall address used by a lamp when a changing view exposes its roof.
+
+Recent work on Gaussian splatting \cite{gs}, hierarchical and city-scale representations \cite{lodgs,citygs}, scale-aware filtering \cite{aa} and out-of-core rendering \cite{windisch} addresses related problems of support, bandwidth and scale. The input here lacks calibrated photographs, and the renderer must change individual rooms at runtime. We therefore ask what can be recovered from known generative parameters. The experiments below do not compare image quality or speed against learned scene representations.
+\stopcols
+\begingroup\noindent\begin{tikzpicture}[x=1cm,y=1cm]
+\path[use as bounding box] (0,-.08) rectangle (17.55,4.99);
+\foreach \x/\n in {2/Inputs,6.45/Processing,11/Resident state,15.48/Frame consumers}
+\node[note,font=\sffamily\bfseries\footnotesize,text=teal] at (\x,4.71){\n};
+\foreach \y/\a/\b/\c/\d in {
+3.86/{DEM, vector tiles\\bathymetry}/{Fetch and decode\\map workers}/{Tile snapshots\\terrain rebuild}/{Ground, depth\\and collisions},
+2.33/{Footprints, assets\\clock, weather}/{Instance selection\\atlas bake}/{Design keys\\directional images}/{Mesh or card\\shadow and light},
+.8/{Controls, engine\\vehicle geometry}/{Physical steps\\local fields}/{Pose, forces\\surface residuals}/{Motion, water\\sound and smoke}}{
+\node[box,text width=3.50cm] (a) at (2,\y) {\a};
+\node[accent,text width=3.60cm] (b) at (6.45,\y) {\b};
+\node[box,text width=3.60cm] (c) at (11,\y) {\c};
+\node[accent,text width=3.54cm] (d) at (15.48,\y) {\d};
+\draw[flow] (a)--(b);\draw[flow] (b)--(c);\draw[flow] (c)--(d);}
+\end{tikzpicture}
+\captionof{figure}{\textbf{Data dependencies.} Rows describe responsibilities rather than one thread each. The terrain snapshot also supplies the vehicle contact surface. Presented-frame timing feeds back to tile planning and instance ranges, not to the local equations of motion.}
+\par\endgroup
+\startcols
+\subsection{A development record as evidence}
+The C++23 implementation uses Vulkan for the 3D view. We reviewed the working tree based on revision \texttt{5fae671}, including subsequent uncommitted changes. The history records the move to a streamed world (\texttt{3a0f02c}), truck integration (\texttt{33d1e5a}), water filtering (\texttt{66953f2}), tree cards (\texttt{581bfbc}) and menu preloading (\texttt{557e03e}). The log records symptoms, not ground truth. We used reports of ripples, ravines and dark roof patches to locate code paths, then checked what each path actually computes.
+
+\lead{Three rates.} Weather and ephemerides respond to civil time. Mechanical steps advance simulation time. The display samples their most recent state while loading continues even in the pause menu. This distinction matters experimentally: a static viewpoint does not guarantee a stationary set of visible features. Likewise a newly decoded tile must not reset wheel travel, blade phase or light schedules. The rest of the study follows the data from global coverage to one pixel, then back to the physical quantities visible in that pixel.
+\stopcols

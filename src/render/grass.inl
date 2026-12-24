@@ -56,10 +56,30 @@ void EngineScene::selectGrass(Vector3 eye,const std::array<Vector4,4>& planes,bo
         const auto* v=&terrainMesh[6*(int(y)*terrainCells+int(x))];
         const float fx=x-int(x),fy=y-int(y);
         const auto point=[&](int i){return Vector3{v[i].material.x,v[i].material.y,v[i].position.z};};
-        return Vector3Add(Vector3Scale(point(0),1-std::max(fx,fy)),
+        auto result=Vector3Add(Vector3Scale(point(0),1-std::max(fx,fy)),
             Vector3Add(Vector3Scale(point(2),std::min(fx,fy)),Vector3Scale(point(fx>fy?1:5),std::abs(fx-fy))));
+        const float dx=x-terrainCells/2,dy=y-terrainCells/2;
+        if(nativeTerrain && std::abs(dx)<=innerCells && std::abs(dy)<=innerCells)
+            result.z=nativeTerrain->surface(gridCenter.x+dx*terrainSpacing,gridCenter.y+dy*terrainSpacing).value_or(result.z);
+        return result;
     };
     const float snow=localSnowLine_m()*u;
+    // A 32 mm blade projects to ~1.5 pixels at the first transition,
+    // half a pixel at the next. The geometric mesh/card floor stays intact.
+    const float bladeScale=std::clamp(lastRanges.grassProjection*.032f/67.5f*
+                                      std::min(1.f,lastRanges.quality),.25f,1.f);
+    // Project the frustum onto the ground plane without assuming a ground
+    // height. Pair each lower bound on Z with each upper bound to eliminate
+    // Z. Looking straight down (no upper bounds) correctly keeps every row.
+    std::array<Vector4,6> horizontalPlanes{};
+    int planeCount=0;
+    if(!warm) for(const auto& a:planes) {
+        if(a.z==0) horizontalPlanes[planeCount++]=a;
+        if(a.z>0) for(const auto& b:planes) if(b.z<0) {
+            const float t=a.z/(a.z-b.z);
+            horizontalPlanes[planeCount++]=Vector4Add(Vector4Scale(a,1-t),Vector4Scale(b,t));
+        }
+    }
     // The outer ring uses sixteen times fewer instances per square metre.
     // Warm both caches on the terrain worker, including a grid-snap margin.
     for(int layer=0;layer<2;++layer) {
@@ -67,10 +87,10 @@ void EngineScene::selectGrass(Vector3 eye,const std::array<Vector4,4>& planes,bo
         auto& cache=grassCaches[layer];
         auto& masks=cache.masks;
         constexpr auto unknown=~std::uint64_t{0};
-        constexpr int outerSide=672;
+        constexpr int outerSide=704;
         const int cacheSide=coarse ? outerSide : 512;
         const float metres=coarse ? 20.f : 5.f,step=metres*u;
-        const float reach=coarse ? (warm ? 6220.f : 6020.f) : (warm ? 1250.f : 1070.f);
+        const float reach=coarse ? (warm ? 6820.f : lastRanges.grassReach()+20) : (warm ? 1250.f : 1070.f);
         const int radius=int(reach/metres);
         const int cx=int(std::floor(eye.x/step)),cy=int(std::floor(eye.y/step));
         if(terrainBack && masks.empty()) continue;
@@ -100,7 +120,19 @@ void EngineScene::selectGrass(Vector3 eye,const std::array<Vector4,4>& planes,bo
             const int y=cy+j-radius,my=y-int(cache.origin.y)+cacheSide/2;
             if(my<0 || my>=cacheSide) continue;
             const float py=y*step,dy=py+.5f*step-eye.y;
-            for(int i=0;i<=2*radius;++i) {
+            // Clip the whole row before reading coverage masks or sampling
+            // triangle heights. Retain the same guard as the exact 3D test.
+            int begin=0,end=2*radius;
+            const float slack=(2*metres+.06f*reach)*u;
+            for(int k=0;k<planeCount;++k) {
+                const auto p=horizontalPlanes[k];
+                const float start=p.x*((cx-radius)*step)+p.y*py+p.w+slack;
+                const float slope=p.x*step;
+                if(start<0 && start+slope*end<0) { end=-1; break; }
+                if(start<0) begin=std::max(begin,int(-start/slope));
+                else if(start+slope*end<0) end=std::min(end,int(-start/slope)+1);
+            }
+            for(int i=begin;i<=end;++i) {
                 if(xs[i]<0 || xs[i+1]>=terrainCells) continue;
                 const int x=cx+i-radius,mx=x-int(cache.origin.x)+cacheSide/2;
                 if(mx<0 || mx>=cacheSide) continue;
@@ -145,9 +177,11 @@ void EngineScene::selectGrass(Vector3 eye,const std::array<Vector4,4>& planes,bo
                 const bool uniform=bits==0x6db6db6db6dbULL || bits==0xffffffffffffULL;
                 const float ribbonRange=38.f+2*(stagger&7);
                 const auto model=coarse ? (uniform ? grassFar : grassFarEdge) :
-                                 distance<ribbonRange ? grassClose :
-                                 distance<3*ribbonRange ? grassBlade :
-                                 distance<250 || !uniform ? grassTuft : grassCard;
+                                 distance<ribbonRange*bladeScale ? grassClose :
+                                 distance<3*ribbonRange*bladeScale ? grassBlade :
+                                 distance<3*ribbonRange ? grassBunch :
+                                 distance<lastRanges.grassTransition() ? grassCluster :
+                                 distance<400 || !uniform ? grassTuft : grassCard;
                 batches[model].push_back(patch);
             }
         }
@@ -172,6 +206,18 @@ void EngineScene::grassModels(std::array<Mesh,lodCount>& models) {
         // wider base matches the projected area of the articulated ribbon.
         auto& simple=models[grassBlade];
         simple.insert(simple.end(),{v(-1.17f,0),v(1.17f,0),v(0,1)});
+        // Keep 25 animated groups in every stratum when individual blades
+        // become subpixel, before the larger 4-per-stratum clumps.
+        if(i<400) {
+            auto& bunch=models[grassBunch];
+            bunch.insert(bunch.end(),{v(-3,0),v(3,0),v(0,1)});
+        }
+        // A clump shares a bending tip between neighbouring blades in
+        // the last geometric band, before transitioning to atlas views.
+        if(i<64) {
+            auto& cluster=models[grassCluster];
+            cluster.insert(cluster.end(),{v(-7,0),v(7,0),v(0,1)});
+        }
     }
     const auto cards=[&](SceneryLod model,int count,float span) {
         for(int y=0;y<count;++y) for(int x=0;x<count;++x) {

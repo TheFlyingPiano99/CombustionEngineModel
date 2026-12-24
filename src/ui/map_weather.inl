@@ -4,7 +4,9 @@ std::optional<Conditions> WeatherGrid::at(world::chart::Point p) const {
     const int n=region.divisions,w=region.width();
     double x=p.x*n-region.left;
     x-=std::floor(x/n)*n;
-    const double y=p.y*n-region.top;
+    const double y=region.globe ?
+        std::clamp(3.-std::atan(std::sinh((.5-p.y)*2*std::numbers::pi))*180./(25*std::numbers::pi),0.,6.) :
+        p.y*n-region.top;
     if((w<n && x>w-1) || y<0 || y>6) return {};
     const int i=int(x),j=std::min(int(y),5);
     const auto row=[&](int k) {
@@ -33,14 +35,15 @@ WeatherGrid WeatherGrid::download(Region region,const Fetch& fetch,const Weather
     const double cutoff=world::weatherUnixNow()-600;
     for(int j=0;j<7;++j) for(int i=0;i<w;++i) {
         const int x=(region.left+i)%n,y=region.top+j,k=j*w+i;
-        if(cached.region.divisions==n) {
+        if(cached.region.divisions==n && cached.region.globe==region.globe) {
             const int a=(x-cached.region.left+n)%n,b=y-cached.region.top;
             if(a<w && b>=0 && b<7) {
                 const auto& s=cached.samples[b*w+a];
                 if(s.observedUnixSeconds>cutoff) { result.samples[k]=s; continue; }
             }
         }
-        const auto geo=world::tileCoordinate({},double(x)/n,double(y)/n);
+        auto geo=world::tileCoordinate({},double(x)/n,double(y)/n);
+        if(region.globe) geo.latitude_deg=75.-25.*j;
         if(!missing.empty()) { lat<<','; lon<<','; }
         lat<<geo.latitude_deg;
         lon<<geo.longitude_deg;
@@ -66,6 +69,52 @@ WeatherGrid WeatherGrid::download(Region region,const Fetch& fetch,const Weather
         result.samples[missing[id]]=reading;
     }
     return result;
+}
+
+WeatherGrid::Region CloudForecast::region(world::Geodetic eye,bool global) {
+    if(global) return {9,0,0,true};
+    constexpr int n=256;
+    const auto p=world::chart::project(eye);
+    return {n,(int(std::round(p.x*n))+n-4)%n,std::clamp(int(std::round(p.y*n))-3,0,n-6)};
+}
+
+CloudField CloudForecast::update(WeatherGrid::Region request,const WeatherGrid::Fetch& fetch,
+                                 Clock::time_point now) {
+    using namespace std::chrono_literals;
+    if(wanted!=request) {
+        wanted=request;
+        settled=now+(request.globe ? 0ms : 600ms);
+    }
+    if(pending.valid() && pending.wait_for(0s)==std::future_status::ready) {
+        WeatherGrid result;
+        try { result=pending.get(); } catch(const std::exception&) {}
+        if(result.samples.empty()) nextRequest=now+60s;
+        else {
+            previous=std::move(current);
+            current=std::move(result);
+            received=now;
+        }
+    }
+    if(fetch && !pending.valid() && now>=settled && now>=nextRequest &&
+       (current.region!=request || !current.fresh())) {
+        nextRequest=now+30s;
+        pending=std::async(std::launch::async,WeatherGrid::download,request,fetch,current);
+    }
+    CloudField out;
+    if(current.samples.empty()) return out;
+    const auto r=current.region;
+    const float t=std::clamp(std::chrono::duration<float>(now-received).count()/8.f,0.f,1.f);
+    out.grid={float(r.divisions),float(r.left),float(r.top),previous.samples.empty()?t:1.f};
+    for(int k=0;k<int(current.samples.size());++k) {
+        float c=current.samples[k].cloudCover;
+        if(t<1 && !previous.samples.empty()) {
+            if(r==previous.region) c=std::lerp(previous.samples[k].cloudCover,c,t);
+            else if(auto old=previous.at({double(r.left+k%9)/r.divisions,double(r.top+k/9)/r.divisions}))
+                c=std::lerp(old->clouds,c,t);
+        }
+        out.cover[k]=c;
+    }
+    return out;
 }
 
 void MapWeather::update(const world::chart::View& view) {

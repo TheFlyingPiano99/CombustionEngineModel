@@ -138,10 +138,10 @@ public:
 
     // Orthogonal projections change only excess crossfall, not the
     // along-road grade. Shared vertices reconcile bends and intersections.
-    void solve(std::vector<float> z,float maxCut,int shiftX,int shiftY,bool retain) {
+    void solve(std::vector<float> z,float maxCut,int shiftX,int shiftY,bool retain,int inner=Spline::half) {
         pending=false;
         if(cells.empty() && (!retain || offsets.empty())) { offsets.clear(); return; }
-        if(offsets.size()!=z.size()) offsets.clear();
+        const int oldRow=int(std::sqrt(offsets.size()));
         const auto base=z;
         // A projection may be poorly conditioned at a LOD seam. Constrain
         // every iterate to the original dry neighbourhood and a physical
@@ -221,12 +221,12 @@ public:
         // Solve once on the final DEM, not on every animation frame.
         // Rebase the overlap in whole cells just like the terrain spline.
         std::vector<ElevationBlend> next(z.size());
-        const int half=Spline::half;
         for(int i=0;i<int(z.size());++i) {
             const int x=i%row-row/2,y=i/row-row/2;
-            const bool overlap=retain && row>2*half && !locked[i] &&
-                std::max({std::abs(x),std::abs(y),std::abs(x+shiftX),std::abs(y+shiftY)})<half;
-            if(overlap && !offsets.empty()) next[i]=offsets[i+shiftY*row+shiftX];
+            const int a=x+shiftX,b=y+shiftY;
+            const bool overlap=retain && !locked[i] && std::max(std::abs(x),std::abs(y))<inner &&
+                std::max(std::abs(a),std::abs(b))<std::min(inner,oldRow/2);
+            if(overlap) next[i]=offsets[(oldRow/2+b)*oldRow+oldRow/2+a];
             next[i].delta=0;
             next[i].target(correction[i],overlap);
             pending|=next[i].phase<1;

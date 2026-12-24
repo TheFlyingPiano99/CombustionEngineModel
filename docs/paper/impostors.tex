@@ -1,0 +1,53 @@
+\paperpage{Method / Architectural impostors}
+\section{Classify the surface before filtering its appearance}
+\startcols
+\subsection{Preserving an address, not just a silhouette}
+The map supplies placement and, when available, heights. Footprint extent, aspect ratio, local density, climate, elevation and regional rules choose building proportions, roof family, facade palette and bay counts. A tall, narrow footprint can select a tower. This is inference, not a reconstruction of actual architectural details. Procedural bridges span detected water crossings; level crossings have a distinct gated design.
+
+At nominal quality a building changes directly from its detailed mesh to a two-triangle instance near 1 km. There is no intervening low-poly house. One card represents each selected building; the system reduces range rather than thinning blocks. A finer footprint quadrant \emph{replaces} its parent, with a 650 ms arrival fade. Beyond the last cards, overhead roof stamps rendered into $512^2$ tiles are reduced to $64^2$ and tint built ground. At this scale individual room identity is intentionally lost.
+
+\subsection{A bounded visibility query}
+Let $O$ be a point on the rasterized card, $E$ the eye, both relative to the building center in its yaw-aligned frame, and $d=O-E$. For half-extents $s_i>0$, intersect $O+t d$ with the slabs $[-s_i,s_i]$. The largest lower bound $t_0$ identifies the entry face; discard if it exceeds the smallest upper bound $t_1$. The shader guards divisions at near-zero ray components. The normalized entry is $P=(O+t_0d)\oslash s$, where $\oslash$ is componentwise division.
+
+\noindent\begin{tikzpicture}[x=1cm,y=1cm]
+\fill[mist] (.7,.3)--(5.3,.3)--(5.3,1.8)--(3,2.95)--(.7,1.8)--cycle;
+\draw[slate,dashed] (.7,1.8)--(.7,2.95)--(5.3,2.95)--(5.3,1.8);
+\draw[teal,line width=1.2pt] (.7,.3)--(5.3,.3)--(5.3,1.8)--(3,2.95)--(.7,1.8)--cycle;
+\draw[slate] (.7,1.8)--(5.3,1.8);
+\draw[backflow] (7.5,3.04)--(1.3,1.49);
+\fill[rust] (5.3,2.49) circle(1.6pt) (4.38,2.26) circle(1.6pt);
+\node[note,above] at (5.55,2.61){box entry};
+\node[note] at (7.5,3.24){eye};
+\node[note,below] at (4.08,1.73){wall};
+\node[note] at (2.47,2.19){roof hit};
+\draw[flow] (3.13,2.23)--(4.23,2.26);
+\draw[flow] (7.5,1.55)--(5.3,1.04);
+\node[note] at (6.79,.93){wall hit};
+\end{tikzpicture}
+\captionof{figure}{A ray entering empty space above the eaves can still hit a roof. Rejecting that first sample on atlas alpha alone would create a hole.}\label{fig:hit}
+\smallskip
+A downward top entry on a flat terrace returns roof paint and an upward normal directly. A pitched form above the eaves clips the remaining interval against two gable or four hip half-spaces. In normalized coordinates their rise is $2(0.26)/1.2$. For each constraint $n^\top P\le c$, the sign of $n^\top(d\oslash s)$ determines whether the crossing tightens the lower or upper limit. The first surviving point is the roof sample (\fig{fig:hit}). A solid gable end is handled separately. Swept and stepped forms are approximate. For towers the shader samples the chord midpoint and tests atlas coverage; the guarantee for flat terraces does not extend to towers.
+
+\subsection{Register only the residual}
+For a pitched roof, project the \emph{same} normalized hit $P$ into each selected orthographic capture. Write $a=(\cos\phi,\sin\phi)$, $b=(\sin\phi,-\cos\phi)$, $r=\|a\|_1$. At elevation $e=0$ or $\pi/4$ use
+\begin{equation}
+ \begin{aligned}
+ 2u-1&=a^\top P_{xy}/r,\\
+ 2v-1&=\frac{\sin e\,b^\top P_{xy}-\cos e\,P_z}{\cos e+r\sin e}.
+ \end{aligned}
+\end{equation}
+The top image uses $(1+P_x,1-P_y)/2$. The bearing comes from the scaled eye position, not a different view choice at every pixel. A smooth gate over sector fractions 0.26--0.74 blends adjacent azimuths. View elevation weights are given in Section~\ref{sec:bound}.
+
+Filtering a roof normal together with a vertical facade normal reintroduces dark blocks at coarse levels. The bake substitutes an upward vector for non-slope contributions in the roof field. For filtered, coverage-weighted encoded components $C$ and coverage $\alpha$, decode $(255C-128\alpha)\oslash s$ before rotating and normalizing. This removes the neutral-byte bias before anisotropic scaling. Weak coverage or a back-facing result falls back to up. The lookup is not a visibility oracle.
+
+\subsection{Filter the room grid in its own coordinates}
+For a wall hit on axis $i$, hold the face fixed and differentiate $H=O+td$ using $d=O-E$ and $\partial H_i=0$:
+\begin{equation}
+ \partial H=(1+t)\left(\partial O-d\,\partial O_i/d_i\right).
+\end{equation}
+Compute screen derivatives of $O$ \emph{before} branches. Sum absolute horizontal and vertical derivatives, then scale by wall dimensions, bays and floors. Unlike differences of room indices, this footprint does not explode when a neighboring fragment selects another wall. The mesh and proxy use the same face and room keys, varying lamp schedules with time and darkness. Subpixel windows approach mean emission.
+
+Depth remains a compromise. A bounded forward bias helps the card clear small terrain irregularities while preserving distant occlusion. It does not write the analytic hit depth. Buildings near a ridge, concave footprints and overlapping cards remain failure cases.
+
+\lead{Cost per fragment.} The wall path needs no image query for roof shape. In a ring transition, a pitched roof reads at most two azimuths on each of two rings for its slope field; in a pole transition it reads at most two azimuths and one top sample. The number of lookups is independent of the number of storeys. The number of fragments is not: expanding a card to cover a rotated footprint trades vertex work for possible overdraw, especially in overlapping skylines.
+\stopcols

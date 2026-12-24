@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <string>
 #include <vector>
+#include "common/frame_monitor.hpp"
 
 // The 3D view's settings the dashboard's configuration dialogs edit.
 namespace view_settings {
@@ -71,13 +72,32 @@ namespace view_settings {
     };
 
     struct Scenery {
-        static constexpr float detailedBuilding_m = 450;
-        static constexpr float midBuilding_m = 800;
-        static constexpr float buildingCard_m = 1000;
         static constexpr float maxBuilding_m = 56000;
         float trees_m = 9600;
         float treeMesh_m = 300;
         float buildings_m = 28800;
+        float minimumFps = 40;
+        float minimumMesh_m = 250;
+        float quality = 1; // runtime only; never rewrite the user's range settings
+        bool rawElevation = false;
+        float grassProjection = 2400; // runtime focal length in pixels
+
+        float transition(float nominal) const {
+            return std::max(minimumMesh_m,nominal*quality);
+        }
+        float treeTransition() const { return treeMesh_m>0 ? transition(treeMesh_m) : 0; }
+        float buildingTransition() const { return transition(1000); }
+        float grassTransition() const { return transition(300); }
+        // Absolute bounds for generation. The streaming window can move
+        // within these limits without changing the configured distances.
+        float treeBudget() const { return std::min(14000.f,trees_m*performance::AdaptiveRange::maxScale); }
+        float buildingBudget() const { return std::min(maxBuilding_m,buildings_m*performance::AdaptiveRange::maxScale); }
+        float reach(float nominal,float mesh,float budget) const {
+            return std::min(budget,std::max(std::min(mesh,nominal),nominal*quality));
+        }
+        float treeReach() const { return reach(trees_m,treeTransition(),treeBudget()); }
+        float buildingReach() const { return reach(buildings_m,buildingTransition(),buildingBudget()); }
+        float grassReach() const { return reach(6000,grassTransition(),6600); }
         bool operator==(const Scenery&) const = default;
     };
 
