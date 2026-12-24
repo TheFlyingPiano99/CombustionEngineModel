@@ -2574,6 +2574,24 @@ int main(int argc, char** argv) try {
                 auto crossing=std::make_shared<world::MapTile>();
                 crossing->key=tile->key;
                 constexpr float cx=256,cy=256;
+                {
+                    auto tileWithBranch=std::make_shared<world::MapTile>();
+                    tileWithBranch->key=tile->key;
+                    world::mvt::Routes network(tile->key);
+                    int remaining=100000;
+                    network.add(*tileWithBranch,{{80,cy},{330,cy},{420,cy}},8,false,true,remaining);
+                    // One real T, a near miss, a road below the deck, a
+                    // split four-way crossing and an unrelated railway.
+                    network.add(*tileWithBranch,{{140,100},{140,cy}},6,false,false,remaining);
+                    network.add(*tileWithBranch,{{190,100},{190,cy-1}},6,false,false,remaining);
+                    network.add(*tileWithBranch,{{240,100},{240,cy}},6,false,false,remaining,0,{},-1);
+                    network.add(*tileWithBranch,{{330,100},{330,cy},{330,400}},6,false,true,remaining);
+                    network.add(*tileWithBranch,{{370,100},{370,cy}},4,true,true,remaining);
+                    network.finish(*tileWithBranch);
+                    require(tileWithBranch->roadJunctions.size()==1 &&
+                            tileWithBranch->roadJunctions.front().centre.x==140,
+                            "Require a terminating road on a matching layer, not just intersecting pavement");
+                }
                 const auto center=scene->terrainFrame().toLocal(world::tileCenter(tile->key));
                 {
                     auto level=std::make_shared<world::MapTile>();
@@ -2745,6 +2763,102 @@ int main(int argc, char** argv) try {
                     }
                     require(std::abs(overIsland-8*road.metersPerPixel)<12,
                             "Join the river spans over the island with one continuous deck");
+                    scene->setTerrainTile({moved.front(),2,{155,155,155,155}});
+                }
+                {
+                    // A bend split into separate features with a side arm
+                    // listed BETWEEN the halves, as at Margit-hid. The arm
+                    // leaves over water and continues on an island.
+                    const auto junction=std::make_shared<world::MapTile>();
+                    junction->key=tile->key;
+                    for(int y=0;y<side;++y) for(int x=216;x<296;++x) {
+                        if(y>=248 || x<236 || x>=276)
+                            junction->cover[y*side+x]=world::MapTile::water;
+                    }
+                    world::mvt::Routes network(junction->key);
+                    int remaining=100000;
+                    network.add(*junction,{{30,cy},{cx,cy}},9,false,true,remaining);
+                    network.add(*junction,{{cx,cy},{cx,cy-3}},9,false,true,remaining);
+                    network.add(*junction,{{cx,cy-3},{cx,cy-15}},9,false,true,remaining);
+                    network.add(*junction,{{cx,175},{cx,cy-15}},6,false,false,remaining);
+                    network.add(*junction,{{cx,cy},{cx+18,cy+5},{480,cy+5}},9,false,true,remaining);
+                    // A dry-side connection to the approach, a dead end
+                    // in the river, and a narrow parallel service lane.
+                    network.add(*junction,{{209,175},{209,cy}},6,false,false,remaining);
+                    network.add(*junction,{{232,cy},{232,cy-4}},6,false,true,remaining);
+                    network.add(*junction,{{30,cy+.5f},{cx,cy+.5f},{cx+18,cy+5.5f},{480,cy+5.5f}},4,false,true,remaining);
+                    network.finish(*junction);
+                    network.crossings(*junction,remaining);
+                    require(junction->roadJunctions.size()==3,"Recognize the T despite split and reversed ways");
+                    scene->setTerrainTile({moved.front(),2,{130,130,130,130}});
+                    maps[world::MapTile::slot(junction->key)]=junction;
+                    scene->setMapWindow(maps);
+                    scene->build(state);
+                    const Vector3 origin{float(center.east_m)*u,float(center.north_m)*u,0};
+                    scene->selectScenery(origin,{});
+                    const auto& panels=batches[EngineScene::bridgeDeck];
+                    const auto localY=[&](const auto& beam){ return (beam.positionAngle.y-origin.y)/u; };
+                    const auto localX=[&](const auto& beam){ return (beam.positionAngle.x-origin.x)/u; };
+                    float top=-1e5f,reach=0;
+                    for(const auto& beam:panels) {
+                        if(std::abs(localX(beam))>3) continue;
+                        const float y=localY(beam);
+                        if(y>0 && y<7) top=(beam.positionAngle.z+beam.sizeTint.z)/u;
+                        reach=std::max(reach,y);
+                        require(std::abs(beam.sizeTint.w)<=.1201f,"Side approach must obey the road grade limit");
+                    }
+                    const auto spur=[&](float x,float y) {
+                        return std::ranges::any_of(panels,[&](const auto& beam) {
+                            return std::abs(localX(beam)-(x-cx)*network.metersPerPixel)<3 && localY(beam)>y;
+                        });
+                    };
+                    require(spur(209,80),"Build a dry ramp at a T on an elevated approach");
+                    require(!spur(232,10),"Do not build an unfinished branch into open water");
+                    require(reach>140 && top>5,"Extend over the channel and down onto the island");
+                    const auto guarded=[&](float x,float sign) {
+                        return std::ranges::any_of(batches[EngineScene::bridgeGuard],[&](const auto& beam) {
+                            return std::abs(localX(beam)-(x-cx)*network.metersPerPixel)<6 &&
+                                   sign*localY(beam)>4 && std::abs(std::cos(beam.positionAngle.w))>.9f;
+                        });
+                    };
+                    require(guarded(cx,-1),"Keep the opposite side of the host protected");
+                    require(guarded(232,1),"Leave the guard intact at an unlanded spur");
+                    auto& car=scene->truck;
+                    car.park();
+                    car.driving=true;
+                    car.parking=false;
+                    car.heading=PI*.5f;
+                    car.x=origin.x/u;
+                    car.y=origin.y/u;
+                    car.settle(top);
+                    scene->selectScenery(origin,{});
+                    const auto corner=scene->truckSurface(car.x-5.8f,car.y+5.6f);
+                    require(corner.paved && std::abs(corner.height-top)<.05f,"Support the inside wheel on a turn");
+                    car.speed=9;
+                    for(int i=0;i<40;++i) {
+                        scene->advanceTruck(.04f,{});
+                        require(!car.blocked && !car.water && std::abs(car.body.z-top)<.2f,
+                                "The truck must cross the junction without striking a guard or falling in");
+                    }
+                    require(car.y-origin.y/u>9,"The junction opening must be drivable");
+                    // Walk both wheel lines, refreshing the collision cache
+                    // as the truck advances from the deck to dry pavement.
+                    float previous[2]={top,top};
+                    for(int i=0;i<=int(reach+14);++i) {
+                        car.y=origin.y/u+i;
+                        scene->selectScenery(origin,{});
+                        for(int j=0;j<2;++j) {
+                            auto g=scene->truckSurface(car.x+(j?1.f:-1.f),car.y);
+                            require(g.paved && std::abs(g.height-previous[j])<=.122f,
+                                    "Continuous wheel support down the side arm and through its buried toe");
+                            previous[j]=g.height;
+                        }
+                    }
+                    car.park();
+                    scene->selectScenery(Vector3Add(origin,{0,0,1800*u}),{});
+                    require(std::ranges::any_of(batches[EngineScene::deckCard],[&](const auto& b) {
+                        return std::abs(localX(b))<3 && localY(b)>100;
+                    }),"Side spans share the distant bridge impostor pass");
                     scene->setTerrainTile({moved.front(),2,{155,155,155,155}});
                 }
                 // A disconnected road and a taxiway beyond each bank must

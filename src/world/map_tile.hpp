@@ -135,6 +135,11 @@ struct MapTile {
         bool rail, tagged;
     };
     std::vector<Crossing> crossings;
+    struct RoadJunction {
+        Point centre,along,out; // tile pixels, through and departing unit vectors
+        unsigned width;        // departing road, metres
+    };
+    std::vector<RoadJunction> roadJunctions;
     struct LevelCrossing {
         Point centre,road; // tile pixels; unit road direction, positive Y south
         float width,approach; // metres, including clearance for oblique tracks
@@ -433,6 +438,7 @@ struct Routes {
     const aviation::Catalog* catalog;
     std::vector<std::vector<unsigned>> index=std::vector<std::vector<unsigned>>(bins*bins);
     std::vector<unsigned> segments;
+    std::vector<unsigned> wayStarts;
     std::unordered_map<unsigned,int> routeLayers; // sparse, worker only
     unsigned entries=0;
     float metersPerPixel;
@@ -488,7 +494,11 @@ struct Routes {
                         Point p=at(start),q=at(h);
                         bool rail=flags&256,tag=flags&512;
                         auto& spans=tile.crossings;
-                        if(!spans.empty() && spans.back().rail==rail && spans.back().width==(flags&255) &&
+                        // Never concatenate different ways by feature order. In
+                        // particular a side arm may start at the last through
+                        // vertex. The bridge planner joins aligned ways later.
+                        if(!spans.empty() && !std::binary_search(wayStarts.begin(),wayStarts.end(),unsigned(i-3)) &&
+                           spans.back().rail==rail && spans.back().width==(flags&255) &&
                            std::hypot(spans.back().line.back().x-p.x,spans.back().line.back().y-p.y)<.01f) {
                             spans.back().line.push_back(q);
                             spans.back().tagged|=tag;
@@ -503,6 +513,7 @@ struct Routes {
 
     void add(MapTile& tile, const Path& path, int width, bool rail, bool bridge, int& budget,
              unsigned air=0,aviation::Paint paint={},int layer=0) {
+        wayStarts.push_back(unsigned(segments.size()));
         float along=0;
         const float reach=(width*.5f+1.f)/metersPerPixel;
         const auto bin=[](float x){ return int(std::floor(x*bins/side)); };
@@ -611,6 +622,71 @@ struct Routes {
         });
     }
 
+    // A branch must terminate on a through road. A simple intersection
+    // of two polylines is not enough: it might be an underpass. Work in
+    // the existing segment bins before discarding the MVT layer tags.
+    void findRoadJunctions(MapTile& tile) const {
+        auto& sites=tile.roadJunctions;
+        sites.clear();
+        if(tile.roads<2) return;
+        const auto& data=tile.transport;
+        const auto layer=[&](unsigned at) {
+            const auto it=routeLayers.find(at);
+            return it==routeLayers.end() ? 0 : it->second;
+        };
+        const auto dot=[](Point a,Point b){return a.x*b.x+a.y*b.y;};
+        const auto sub=[](Point a,Point b){return Point{a.x-b.x,a.y-b.y};};
+        const auto unit=[](Point d) {
+            const float length=std::max(.0001f,std::hypot(d.x,d.y));
+            return Point{d.x/length,d.y/length};
+        };
+        const auto bin=[](float x){return std::min(int(x*bins/side),bins-1);};
+        constexpr unsigned skip=256|runway|taxi;
+        const float slack=std::min(.09f,.75f/metersPerPixel);
+        const auto endpoint=[&](unsigned branch,Point p,Point q) {
+            if(p.x<0 || p.y<0 || p.x>side || p.y>side) return;
+            const auto& cell=index[bin(p.y)*bins+bin(p.x)];
+            if(cell.size()<2) return;
+            const auto out=unit(sub(q,p));
+            if(dot(out,out)<.99f) return;
+            Point arms[2]{};
+            float score[2]={.78f,.78f};
+            const int z=layer(branch);
+            for(unsigned k:cell) {
+                if(k==branch || (data[k+2]&skip) || layer(k)!=z) continue;
+                const auto a=unpack(data[k]),b=unpack(data[k+1]);
+                const auto ab=sub(b,a),ap=sub(p,a);
+                const float t=std::clamp(dot(ap,ab)/std::max(.0001f,dot(ab,ab)),0.f,1.f);
+                if(std::hypot(ap.x-t*ab.x,ap.y-t*ab.y)>slack) continue;
+                // Both arms can belong to one unsplit way, or to separate
+                // features on either side of a bend in the bridge.
+                for(auto end:{a,b}) {
+                    const auto delta=sub(end,p);
+                    if(dot(delta,delta)<=slack*slack) continue;
+                    const auto d=unit(delta);
+                    const float cosine=dot(d,out);
+                    if(cosine<-.78f) return; // the side road continues across
+                    const int i=d.x*out.y>d.y*out.x;
+                    if(std::abs(cosine)<score[i]) {
+                        arms[i]=d;
+                        score[i]=std::abs(cosine);
+                    }
+                }
+            }
+            if(dot(arms[0],arms[1])<-.78f)
+                sites.push_back({p,unit(sub(arms[1],arms[0])),out,data[branch+2]&255});
+        };
+        for(unsigned k=header;k<data.size();) {
+            const auto flags=data[k+2];
+            if(!(flags&skip)) {
+                const auto a=unpack(data[k]),b=unpack(data[k+1]);
+                endpoint(k,a,b);
+                endpoint(k,b,a);
+            }
+            k+=flags&(taxi|runway) ? 7 : 3;
+        }
+    }
+
     // Intersect finite way segments in their existing spatial bins on the
     // tile worker. Only the half-open bin containing the hit owns it, even
     // when both routes end at a shared node or the tile has a buffer.
@@ -696,6 +772,7 @@ struct Routes {
         data.resize(header);
         data[header-2]=std::bit_cast<unsigned>(metersPerPixel);
         data.insert(data.end(),segments.begin(),segments.end());
+        findRoadJunctions(tile);
         findLevelCrossings(tile);
         for (std::size_t i=0;i<index.size();++i) {
             const auto& cell=index[i];

@@ -1,3 +1,5 @@
+#include "render/bridge_junctions.hpp"
+
 // Centre lines and elevations here are local metres. Only the final
 // instance transforms are in renderer units.
 void EngineScene::buildBridges() {
@@ -23,6 +25,9 @@ void EngineScene::buildBridges() {
     }
     // Rejoin way splits and tile seams before choosing a navigation span.
     // Parallel tracks must not become one another's approaches.
+    // Resolve through carriageways before shorter service links that
+    // share one of their nodes, independent of provider feature order.
+    std::stable_sort(spans.begin(),spans.end(),[](const auto& a,const auto& b){return a.width>b.width;});
     using Key=std::pair<int,int>;
     auto key=[](Vector2 p){return Key{int(std::floor(p.x/2)),int(std::floor(p.y/2))};};
     std::multimap<Key,size_t> ends;
@@ -30,7 +35,8 @@ void EngineScene::buildBridges() {
         ends.emplace(key(spans[i].line.front()),i);
         ends.emplace(key(spans[i].line.back()),i);
     }
-    auto direction=[](Vector2 a,Vector2 b){return Vector2Normalize(Vector2Subtract(b,a));};
+    using bridge_layout::direction;
+    using bridge_layout::miter;
     auto height=[&](Vector2 p){return terrainHeightAt(meters(p.x,p.y,0))/unitsPerMeter;};
     auto wet=[&](Vector2 p){return mappedWater(p.x,p.y);};
     // Walk the indexed route from the current point, not the nearest
@@ -92,11 +98,16 @@ void EngineScene::buildBridges() {
         auto half=meters(.5f*l,.5f*w,.5f*h);
         bridges[type].push_back({{pos.x,pos.y,pos.z,angle},{half.x,half.y,half.z,grade}});
     };
+    std::vector<bridge_layout::Panel> panels;
     auto panel=[&](float width,bool rail,float girder,bool truss,
                    Vector2 a,Vector2 b,float za,float zb,int number,
                    float extendA=0.f,float extendB=0.f) {
+        if(Vector2DistanceSqr(a,b)<.05f*.05f) return;
+        panels.push_back({width,rail,girder,truss,a,b,za,zb,number,extendA,extendB});
+    };
+    const auto emitPanel=[&](const bridge_layout::Panel& part) {
+        const auto& [width,rail,girder,truss,a,b,za,zb,number,extendA,extendB,gaps,apron]=part;
         float len=Vector2Distance(a,b);
-        if(len<.05f) return;
         auto d=direction(a,b);
         float angle=std::atan2(d.y,d.x),grade=(zb-za)/len,z=(za+zb)*.5f;
         auto across=[&](float y){return Vector2Add(Vector2Lerp(a,b,.5f),{-d.y*y,d.x*y});};
@@ -104,25 +115,26 @@ void EngineScene::buildBridges() {
         // bend. Extend to the miter, continuing the same grade.
         const float shift=.5f*(extendB-extendA);
         member(bridgeDeck,Vector2Add(across(0),Vector2Scale(d,shift)),angle,
-               z+grade*shift-.23f,len+.08f+extendA+extendB,width,.46f,grade);
+               z+grade*shift-.23f,len+.08f+extendA+extendB,width+2*apron,.46f,grade);
         for(float sign:{-1.f,1.f}) {
             auto p=across(sign*(width*.5f-.24f));
             member(bridgeSteel,p,angle,z-.5f*(girder+.4f),len+.10f,.43f,girder-.4f,grade);
-            // Only the continuous side barriers stop vehicles. The
-            // bridgeRail pair below represents running rails for trains.
-            member(bridgeGuard,p,angle,z+.31f,len+.06f,.34f,.62f,grade);
-            if(truss) {
+            // Visible railings and truck colliders use the same cut pieces.
+            // Omit truss bays at the mouth, including their upright posts.
+            part.guard(sign,len,[&](float lo,float hi) {
+                if(hi-lo<.05f) return;
+                const float along=.5f*(lo+hi-len);
+                member(bridgeGuard,Vector2Add(p,Vector2Scale(d,along)),angle,
+                       z+grade*along+.31f,hi-lo+.06f,.34f,.62f,grade);
+            });
+            if(truss && std::ranges::none_of(gaps,[&](const auto& g){return g.side==sign;})) {
                 member(bridgeSteel,p,angle,z+3.7f,len+.12f,.29f,.32f);
                 member(bridgeSteel,p,angle,z+2.1f,len,.22f,.40f,(number%2?3.2f:-3.2f)/len);
                 member(bridgeSteel,Vector2Subtract(p,Vector2Scale(d,len*.5f)),angle,z+2.1f,.26f,.26f,3.2f);
             }
             if(rail) member(bridgeRail,across(.72f*sign),angle,z+.082f,len+.05f,.14f,.164f,grade);
         }
-        if(!rail && width>=7.2f) member(roadStripe,across(0),angle,z+.018f,len*.62f,.14f,.035f,grade);
-    };
-    const auto miter=[&](float width,Vector2 a,Vector2 b) {
-        const float dot=std::clamp(Vector2DotProduct(a,b),0.f,1.f);
-        return .5f*width*std::sqrt((1-dot)/(1+dot));
+        if(!rail && width>=7.2f && gaps.empty()) member(roadStripe,across(0),angle,z+.018f,len*.62f,.14f,.035f,grade);
     };
     struct Station { Vector2 p; float z,ground,join,run,low; };
     struct Approach {
@@ -445,5 +457,11 @@ void EngineScene::buildBridges() {
             z=next;
         }
     }
+    bridge_layout::joinRoads(panels,mapWindow,terrainFrame(),advance,height,wet,
+        [&](Vector2 p,Vector2 d,float width,float ground,float top,float girder) {
+            const float bottom=ground-1.5f,cap=top-girder;
+            member(bridgePier,p,std::atan2(d.y,d.x),.5f*(bottom+cap),2.1f,width*.75f,cap-bottom);
+        });
+    for(const auto& part:panels) emitPanel(part);
     buildLevelCrossings();
 }
