@@ -203,7 +203,7 @@ namespace {
     enum class SceneBlend { opaque, cutout, translucent, alphaLayer, depthOnly, premultiplied };
     // Specialization ID 0 in scenery.vert and engine_scene.frag. The
     // shadow-only vertex stage defaults to opaque scenery.
-    enum class ScenePass : uint32_t { general=0, scenery=1, cards=2, grass=3, plantShadow=4 };
+    enum class ScenePass : uint32_t { general=0, scenery=1, cards=2, grass=3, plantShadow=4, canopy=5 };
 
     struct Swapchain {
         vk::Extent2D extent;
@@ -213,7 +213,7 @@ namespace {
         GpuTexture glassColor, glassDepth;
         vk::UniqueRenderPass sceneRenderPass, nearRenderPass, propellerRenderPass, presentRenderPass;
         vk::UniquePipeline pipeline;
-        vk::UniquePipeline sceneryPipeline, treeCardPipeline, grassPipeline;
+        vk::UniquePipeline sceneryPipeline, treeCardPipeline, grassPipeline, canopyPipeline;
         vk::UniquePipeline characterPipeline, outlinePipeline;
         vk::UniquePipeline glassPipeline, glassDepthPipeline;
         vk::UniquePipeline propellerDepthPipeline, propellerPipeline;
@@ -275,6 +275,19 @@ struct VulkanEngineView::Impl {
     vk::UniqueBuffer leafBuffer;
     size_t leafCapacity=0;
     uint32_t leafCount=0;
+    // Each asset has a single immutable leaf stream. The other vertex
+    // input is a batch of indexed quads (one per visible tree), with the
+    // same transform on all four corners. This instances every leaf
+    // without uploading thousands of copies for each tree.
+    static constexpr uint32_t crownGroup=256;
+    vk::UniqueDeviceMemory bladeMemory;
+    vk::UniqueBuffer bladeBuffer;
+    uint32_t crownIndices=0;
+    struct CrownBatch {
+        vk::DeviceSize bladeOffset=0,treeOffset=0;
+        uint32_t woodStart=0,trees=0,blades=0,retained=0;
+    };
+    std::array<CrownBatch,foliage::assets> crowns{};
     std::uint64_t uploadedInstances=0;
     using ModelCounts=std::array<uint32_t,EngineScene::lodCount>;
     ModelCounts modelSizes{}, modelStarts{}, beamInstances{};
@@ -471,6 +484,7 @@ struct VulkanEngineView::Impl {
     vk::UniqueRenderPass shadowRenderPass;
     vk::UniqueFramebuffer shadowFramebuffer;
     vk::UniquePipeline shadowPipeline, characterShadowPipeline, sceneryShadowPipeline, plantShadowPipeline;
+    vk::UniquePipeline canopyShadowPipeline;
     std::unique_ptr<Swapchain> frame;
     EngineScene scene;
     std::filesystem::path stockLaunch;
@@ -2365,6 +2379,18 @@ struct VulkanEngineView::Impl {
             modelSizes[i]=uint32_t(models[i].size());
             geometry.append(models[i]);
         }
+        crownIndices=uint32_t(geometry.indices.size());
+        for(uint32_t i=0;i<4*crownGroup;i+=4)
+            geometry.indices.insert(geometry.indices.end(),{i,i+1,i+2,i,i+2,i+3});
+        std::vector<EngineScene::Leaf> blades;
+        for(int i=0;i<foliage::assets;++i) {
+            const auto layout=EngineScene::leafLayout(i);
+            crowns[i].bladeOffset=blades.size()*sizeof(EngineScene::Leaf);
+            crowns[i].blades=uint32_t(layout.size());
+            blades.insert(blades.end(),layout.begin(),layout.end());
+        }
+        std::tie(bladeBuffer,bladeMemory)=hostBuffer(blades.size()*sizeof(EngineScene::Leaf),
+            vk::BufferUsageFlagBits::eVertexBuffer,blades.data(),true);
         std::tie(modelBuffer,modelMemory)=hostBuffer(geometry.vertices.size()*sizeof(EngineSceneVertex),
             vk::BufferUsageFlagBits::eVertexBuffer,geometry.vertices.data(),true);
         std::tie(modelIndexBuffer,modelIndexMemory)=hostBuffer(geometry.indices.size()*sizeof(uint32_t),
@@ -2432,6 +2458,7 @@ struct VulkanEngineView::Impl {
             {{}, 1, &sceneBinding, uint32_t(sceneAttributes.size()), sceneAttributes.data()});
         sceneryShadowPipeline=createSceneryPipeline(nullptr);
         plantShadowPipeline=createSceneryPipeline(nullptr,ScenePass::plantShadow);
+        canopyShadowPipeline=createSceneryPipeline(nullptr,ScenePass::canopy);
         const vk::VertexInputBindingDescription characterBinding(0, sizeof(CharacterVertex), vk::VertexInputRate::eVertex);
         const std::array characterAttributes{
             vk::VertexInputAttributeDescription(0, 0, vk::Format::eR32G32B32Sfloat, offsetof(CharacterVertex, position)),
@@ -2487,8 +2514,8 @@ struct VulkanEngineView::Impl {
     // Depth only: both faces cast (thin sheets have one), biased against acne.
     vk::UniquePipeline createShadowPipeline(vk::ShaderModule vertex, vk::PipelineLayout layout,
                                             const vk::PipelineVertexInputStateCreateInfo& inputs,
-                                            bool plants=false) const {
-        const auto pass=ScenePass::plantShadow;
+                                            ScenePass pass=ScenePass::general) const {
+        const bool plants=pass==ScenePass::plantShadow || pass==ScenePass::canopy;
         const vk::SpecializationMapEntry entry{0,0,sizeof(pass)};
         const vk::SpecializationInfo specialization{1,&entry,sizeof(pass),&pass};
         const std::array stages{
@@ -2534,6 +2561,13 @@ struct VulkanEngineView::Impl {
         u.pole=direction(sky.pole);
         u.pole.w=planetMode ? 0.f : scene.terrainDatum_m(); // Local z=0 in metres above sea level
         if(!planetMode) u.plants=foliage::palette(foliage::climateAt(location),scene.worldClock().unixSeconds());
+        for(int i=0;i<foliage::assets;++i) {
+            const int s=foliage::speciesOf(i);
+            // Elevation interpolation cannot exceed either band. The
+            // vertex shader trims the remaining prefix at the tree root.
+            const float keep=planetMode ? 0.f : std::max(u.plants[s].w,u.plants[s+foliage::stride].w);
+            crowns[i].retained=uint32_t(std::ceil(std::clamp(keep,0.f,1.f)*crowns[i].blades));
+        }
         u.impacts=scene.treeImpulses();
         u.impactAge=scene.impulseAge();
         u.moon=direction(sky.moon);
@@ -2876,6 +2910,7 @@ struct VulkanEngineView::Impl {
                                              *next->sceneRenderPass, *pipelineLayout);
         next->sceneryPipeline = createSceneryPipeline(next.get());
         next->treeCardPipeline = createSceneryPipeline(next.get(),ScenePass::cards);
+        next->canopyPipeline = createSceneryPipeline(next.get(),ScenePass::canopy);
         next->grassPipeline = createSceneryPipeline(next.get(),ScenePass::grass);
         next->characterPipeline = createCharacterPipeline(*next, *characterVertexShader, *characterFragmentShader,
                                                           vk::CullModeFlagBits::eNone);
@@ -3043,19 +3078,22 @@ struct VulkanEngineView::Impl {
     }
 
     vk::UniquePipeline createSceneryPipeline(const Swapchain* target, ScenePass pass=ScenePass::scenery) const {
+        const bool leaves=pass==ScenePass::canopy;
+        using Blade=EngineScene::Leaf;
+        const auto perVertex=vk::VertexInputRate::eVertex,perInstance=vk::VertexInputRate::eInstance;
         const std::array bindings{
-            vk::VertexInputBindingDescription(0,sizeof(EngineSceneVertex),vk::VertexInputRate::eVertex),
-            vk::VertexInputBindingDescription(1,sizeof(EngineScene::Instance),vk::VertexInputRate::eInstance)};
+            vk::VertexInputBindingDescription(0,leaves ? sizeof(Blade) : sizeof(EngineSceneVertex),leaves ? perInstance : perVertex),
+            vk::VertexInputBindingDescription(1,sizeof(EngineScene::Instance),leaves ? perVertex : perInstance)};
         constexpr auto xyz=vk::Format::eR32G32B32Sfloat, xyzw=vk::Format::eR32G32B32A32Sfloat;
         const std::array attributes{
-            vk::VertexInputAttributeDescription(0,0,xyz,offsetof(EngineSceneVertex,position)),
-            vk::VertexInputAttributeDescription(1,0,xyz,offsetof(EngineSceneVertex,normal)),
-            vk::VertexInputAttributeDescription(2,0,xyzw,offsetof(EngineSceneVertex,material)),
+            vk::VertexInputAttributeDescription(0,0,xyz,leaves ? offsetof(Blade,stem) : offsetof(EngineSceneVertex,position)),
+            vk::VertexInputAttributeDescription(1,0,xyz,leaves ? offsetof(Blade,axis) : offsetof(EngineSceneVertex,normal)),
+            vk::VertexInputAttributeDescription(2,0,xyzw,leaves ? offsetof(Blade,acrossTint) : offsetof(EngineSceneVertex,material)),
             vk::VertexInputAttributeDescription(3,1,xyzw,offsetof(EngineScene::Instance,positionAngle)),
             vk::VertexInputAttributeDescription(4,1,xyzw,offsetof(EngineScene::Instance,sizeTint))};
         const vk::PipelineVertexInputStateCreateInfo inputs({},uint32_t(bindings.size()),bindings.data(),
                                                             uint32_t(attributes.size()),attributes.data());
-        if(!target) return createShadowPipeline(*sceneryShader,*pipelineLayout,inputs,pass==ScenePass::plantShadow);
+        if(!target) return createShadowPipeline(*sceneryShader,*pipelineLayout,inputs,pass);
         const auto mode=pass==ScenePass::scenery ? SceneBlend::opaque : SceneBlend::cutout;
         const auto cull=mode==SceneBlend::cutout ? vk::CullModeFlags{} : vk::CullModeFlags{vk::CullModeFlagBits::eBack};
         return createPipeline(*target,*target->sceneRenderPass,*sceneryShader,*fragmentShader,*pipelineLayout,
@@ -3075,10 +3113,7 @@ struct VulkanEngineView::Impl {
             std::tie(leafBuffer,leafMemory)=hostBuffer(leafCapacity,vk::BufferUsageFlagBits::eVertexBuffer);
         }
         auto* dst=static_cast<EngineScene::Instance*>(device->mapMemory(*leafMemory,0,bytes));
-        for(auto leaf:leaves) {
-            leaf.sizeTint.w=-leaf.sizeTint.w; // distinguish falling from attached leaves
-            *dst++=leaf;
-        }
+        std::copy(leaves.begin(),leaves.end(),dst);
         device->unmapMemory(*leafMemory);
     }
 
@@ -3108,12 +3143,36 @@ struct VulkanEngineView::Impl {
         uploadedInstances=scene.instanceRevision();
         vk::DeviceSize bytes=0;
         for (const auto& batch:scene.instances()) bytes+=batch.size()*sizeof(EngineScene::Instance);
+        for(auto& batch:crowns) batch.trees=0;
         if (!bytes) return;
+        const auto crownBegin=bytes;
+        for(int i=0;i<foliage::assets;++i)
+            bytes+=5*scene.instances()[EngineScene::solidTree+i].size()*sizeof(EngineScene::Instance);
         if (bytes>instanceCapacity) {
             instanceCapacity=bytes+bytes/2;
             std::tie(instanceBuffer,instanceMemory)=hostBuffer(instanceCapacity,vk::BufferUsageFlagBits::eVertexBuffer,nullptr,true);
         }
         auto* dst=static_cast<EngineScene::Instance*>(device->mapMemory(*instanceMemory,0,bytes));
+        auto* const dstBase=dst;
+        auto* nextCrown=dst+crownBegin/sizeof(EngineScene::Instance);
+        const auto addCrowns=[&](size_t i,std::span<const EngineScene::Instance> items) {
+            if(i<EngineScene::solidTree || i>=EngineScene::treeCard) return;
+            auto& batch=crowns[i-EngineScene::solidTree];
+            // The original list still serves every shadow cascade. Reuse
+            // the tighter crown selection for the colour pass's wood too.
+            batch.woodStart=uint32_t(nextCrown-dstBase);
+            auto* wood=nextCrown;
+            nextCrown+=items.size();
+            batch.treeOffset=(nextCrown-dstBase)*sizeof(EngineScene::Instance);
+            const auto required=std::max(beamInstances[i],sunInstances[0][i]);
+            for(auto tree:items) {
+                // Preserve both shadow prefixes exactly, even behind the viewer.
+                if(batch.trees>=required && !scene.crownInView(tree)) continue;
+                wood[batch.trees++]=tree;
+                tree.sizeTint.y=1.f/batch.blades;
+                nextCrown=std::fill_n(nextCrown,4,tree);
+            }
+        };
         // Nested prefixes in the ordinary instance buffer: local lights,
         // then near, middle and far sun. Never read back mapped GPU memory.
         const auto truck=scene.truckPosition();
@@ -3177,6 +3236,7 @@ struct VulkanEngineView::Impl {
             if(grass || i==EngineScene::leafQuad || (sun.z<=0 && !local) || i==EngineScene::roadStripe ||
                (i>=EngineScene::deckCard && i<=EngineScene::steelCard) || i==EngineScene::crossingCard ||
                (i>=EngineScene::signPost && i<=EngineScene::boatCard)) {
+                addCrowns(i,batch);
                 dst=std::copy(batch.begin(),batch.end(),dst);
                 continue;
             }
@@ -3208,6 +3268,7 @@ struct VulkanEngineView::Impl {
                 });
                 sunInstances[j][i]=uint32_t(end-first);
             }
+            addCrowns(i,casterScratch);
             dst=std::copy(first,casterScratch.end(),dst);
             dst=std::copy(casterEnd,batch.end(),dst);
         }
@@ -3227,7 +3288,13 @@ struct VulkanEngineView::Impl {
         for (std::size_t i=0;i<modelSizes.size();++i) {
             const auto count=uint32_t(scene.instances()[i].size());
             const auto skip=!casters && from>0 ? nearOnly[i] : 0u;
-            const auto visible=casters ? (*casters)[i] : count-skip-(from>0 ? 0u : farOnly[i]);
+            auto visible=casters ? (*casters)[i] : count-skip-(from>0 ? 0u : farOnly[i]);
+            auto first=instance+skip;
+            if(!casters && i>=EngineScene::solidTree && i<EngineScene::treeCard) {
+                const auto& batch=crowns[i-EngineScene::solidTree];
+                first=batch.woodStart;
+                visible=batch.trees;
+            }
             auto model=i;
             if(casters && !celestial && i==EngineScene::treeCard) model=EngineScene::shadowTree;
             if(lod>0) {
@@ -3235,7 +3302,7 @@ struct VulkanEngineView::Impl {
             }
             if (visible && (casters || (batchDistances[i].y>=from && batchDistances[i].x<=to))) {
                 // The two-sided cutout pipeline serves instanced branches,
-                // leaf sprays, individual leaves and directional cards.
+                // loose leaves and directional cards.
                 const bool plant=(model>=EngineScene::solidTree && model<=EngineScene::treeCard) ||
                                  model==EngineScene::leafQuad;
                 const bool grass=model>=EngineScene::grassClose;
@@ -3245,11 +3312,34 @@ struct VulkanEngineView::Impl {
                     command->bindPipeline(vk::PipelineBindPoint::eGraphics,pipeline);
                     bound=pipeline;
                 }
-                command->drawIndexed(modelSizes[model],visible,modelStarts[model],0,instance+skip);
+                command->drawIndexed(modelSizes[model],visible,modelStarts[model],0,first);
             }
             instance+=count;
         }
+        // Coarser sun cascades already draw the complete light-facing
+        // tree card. Near and local shadows use the same individual blades.
+        if(lod==0) {
+            for(size_t id=0;id<crowns.size();++id) {
+                const auto& batch=crowns[id];
+                const size_t model=EngineScene::solidTree+id;
+                const uint32_t trees=casters ? (*casters)[model] : batch.trees;
+                if(!trees || !batch.retained) continue;
+                if(!casters && (batchDistances[model].y<from || batchDistances[model].x>to)) continue;
+                const auto pipeline=casters ? *canopyShadowPipeline : *frame->canopyPipeline;
+                if(bound!=pipeline) {
+                    command->bindPipeline(vk::PipelineBindPoint::eGraphics,pipeline);
+                    bound=pipeline;
+                }
+                command->bindVertexBuffers(0,*bladeBuffer,batch.bladeOffset);
+                command->bindVertexBuffers(1,*instanceBuffer,batch.treeOffset);
+                for(uint32_t first=0;first<trees;first+=crownGroup) {
+                    const uint32_t count=std::min(crownGroup,trees-first);
+                    command->drawIndexed(6*count,batch.retained,crownIndices,int32_t(first*4),0);
+                }
+            }
+        }
         if(!casters && from==0 && leafCount) {
+            command->bindVertexBuffers(0,*modelBuffer,vk::DeviceSize(0));
             command->bindPipeline(vk::PipelineBindPoint::eGraphics,*frame->treeCardPipeline);
             command->bindVertexBuffers(1,*leafBuffer,vk::DeviceSize(0));
             command->drawIndexed(modelSizes[EngineScene::leafQuad],leafCount,modelStarts[EngineScene::leafQuad],0,0);
@@ -4493,7 +4583,7 @@ std::size_t VulkanEngineView::workshopLocationCount() const { return impl->scene
 world::Geodetic VulkanEngineView::workshopLocation() const { return impl->scene.getGlobalLocation(); }
 world::SolarPosition VulkanEngineView::solarPosition() const { return impl->scene.getSolarPosition(); }
 world::LocalTime VulkanEngineView::localTime() const { return impl->scene.localTime(); }
-void VulkanEngineView::setLocalTime(std::optional<int> minuteOfDay) { impl->scene.setLocalTime(minuteOfDay); }
+void VulkanEngineView::setLocalTime(std::optional<world::LocalDateTime> value) { impl->scene.setLocalTime(value); }
 std::string VulkanEngineView::workshopLocationName() const { return std::string(impl->scene.getWorkshopLocation().name); }
 EngineControlInput VulkanEngineView::readControls(GUI& gui, std::size_t magnetos, bool hasCooling, float frameTime) {
     return impl->readControls(gui, magnetos, hasCooling, frameTime);

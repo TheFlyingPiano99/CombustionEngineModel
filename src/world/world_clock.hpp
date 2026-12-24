@@ -17,8 +17,12 @@ inline int localOffsetSeconds(double longitude, std::optional<int> utcOffset) {
     return utcOffset.value_or(int(std::lround(longitude*240.)));
 }
 
-struct LocalTime {
+struct LocalDateTime {
+    std::chrono::year_month_day date{std::chrono::year{1970}/1/1};
     int minuteOfDay = 0;
+};
+
+struct LocalTime : LocalDateTime {
     int offsetSeconds = 0;
     bool manual = false;
     bool approximate = false;
@@ -38,21 +42,29 @@ public:
         using namespace std::chrono;
         const int offset = localOffsetSeconds(longitude,utcOffset);
         const auto local = now(wall) + seconds{offset};
-        return {int(duration_cast<minutes>(local-floor<days>(local)).count()),
+        const auto day = floor<days>(local);
+        return {{year_month_day{day},int(duration_cast<minutes>(local-day).count())},
                 offset,shift.has_value(),!utcOffset};
     }
 
-    // Set today's local HH:MM, then keep one running UTC timeline even
-    // when the observer flies or teleports to another time zone.
-    void setLocalTime(std::optional<int> minuteOfDay, int offsetSeconds,
+    // A time-only edit retains the current simulated local calendar day.
+    void setLocalTime(int minuteOfDay, int offsetSeconds,
+                      TimePoint wall = std::chrono::system_clock::now()) {
+        const auto date = localTime(0,offsetSeconds,wall).date;
+        setLocalTime(LocalDateTime{date,minuteOfDay},offsetSeconds,wall);
+    }
+
+    // Apply date and time together. The resulting UTC timeline keeps
+    // running even when the observer travels to another time zone.
+    void setLocalTime(std::optional<LocalDateTime> value, int offsetSeconds,
                       TimePoint wall = std::chrono::system_clock::now()) {
         using namespace std::chrono;
-        if (minuteOfDay) {
-            if (*minuteOfDay < 0 || *minuteOfDay >= 24*60)
+        if (value) {
+            if (!value->date.ok())
+                throw std::invalid_argument("Invalid local calendar date");
+            if (value->minuteOfDay < 0 || value->minuteOfDay >= 24*60)
                 throw std::invalid_argument("Local time outside 00:00-23:59");
-            const auto offset = seconds{offsetSeconds};
-            const auto date = floor<days>(now(wall) + offset);
-            shift = date + minutes{*minuteOfDay} - offset - wall;
+            shift = sys_days{value->date} + minutes{value->minuteOfDay} - seconds{offsetSeconds} - wall;
         } else {
             if (!shift) return;
             shift.reset();

@@ -79,7 +79,7 @@ public:
     world::Geodetic workshopLocation() const;
     world::SolarPosition solarPosition() const;
     world::LocalTime localTime() const;
-    void setLocalTime(std::optional<int> minuteOfDay);
+    void setLocalTime(std::optional<world::LocalDateTime> value);
     std::string workshopLocationName() const;
     EngineControlInput readControls(GUI& gui, std::size_t magnetos, bool hasCooling, float frameTime);
     // The airflow, if given, blows the engineer's clothes.

@@ -102,7 +102,7 @@ public:
     world::SolarPosition getSolarPosition() const;
     const world::RealTimeClock& worldClock() const { return planetWorld.clock; }
     world::LocalTime localTime() const;
-    void setLocalTime(std::optional<int> minuteOfDay);
+    void setLocalTime(std::optional<world::LocalDateTime> value);
     const world::CelestialSky& sky() const { return celestial; }
     const world::WorkshopLocation& getWorkshopLocation() const { return planetWorld.workshop(); }
     std::size_t getWorkshopLocationIndex() const { return planetWorld.workshopIndex(); }
@@ -211,6 +211,19 @@ public:
     bool setCrossingClosed(CrossingId id,bool close);
     void toggleNearestCrossing();
     struct Instance { Vector4 positionAngle, sizeTint; };
+    // Per-form Vulkan instance stream, also used by the CPU card baker.
+    // Coordinates use tree height as the unit in all three dimensions.
+    struct Leaf {
+        Vector3 stem,axis;
+        Vector4 acrossTint; // half-width vector and pigment multiplier
+        Vector3 corner(float side,float tip) const {
+            return {stem.x+tip*axis.x+side*acrossTint.x,
+                    stem.y+tip*axis.y+side*acrossTint.y,
+                    stem.z+tip*axis.z+side*acrossTint.z};
+        }
+    };
+    static std::span<const Leaf> leafLayout(int asset);
+    bool crownInView(const Instance& tree) const;
     using Batches = std::array<std::vector<Instance>,lodCount>;
     static std::array<std::vector<EngineSceneVertex>,lodCount> sceneryModels();
     struct IndexedScenery {
@@ -699,7 +712,7 @@ private:
     };
     std::vector<TreePatch> treePatches;
     void shakeTree(planar_contact::VegetationImpact hit);
-    void shed(const Instance& tree,int count);
+    void shed(const Instance& tree,int count,float retained);
     static constexpr int leafLimit=640;
     std::array<Vector4,4> impulses{};
     std::array<float,4> ages{};

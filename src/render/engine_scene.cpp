@@ -10,12 +10,14 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <map>
 #include <numbers>
 #include <set>
 #include <string>
+#include <thread>
 #include <tuple>
 
 namespace {
@@ -3931,6 +3933,16 @@ EngineScene::BuildingFades EngineScene::buildingFades() const {
     return fades;
 }
 
+bool EngineScene::crownInView(const Instance& tree) const {
+    const auto p=tree.positionAngle;
+    const auto h=tree.sizeTint.z;
+    const Vector3 centre{p.x,p.y,p.z+.5f*h};
+    const float guard=1.35f*h+4*unitsPerMeter+.06f*Vector3Distance(lastEye,centre);
+    for(const auto& plane:grassPlanes)
+        if(plane.x*centre.x+plane.y*centre.y+plane.z*centre.z+plane.w < -guard) return false;
+    return true;
+}
+
 void EngineScene::selectScenery(Vector3 eye,view_settings::Scenery ranges,const Matrix* viewProjection) {
     if(truck.driving) refreshBarriers({truck.x,truck.y},false);
     if(terrainBack && (ranges.trees_m>lastRanges.trees_m || ranges.buildings_m>lastRanges.buildings_m))
@@ -4061,18 +4073,7 @@ void EngineScene::selectScenery(Vector3 eye,view_settings::Scenery ranges,const 
                 if(distance2>square(nearby+extent) &&
                    outside({p.x,p.y,p.z},extent,std::sqrt(distance2))) continue;
             }
-            if(model==solidTree) {
-                const int id=int(item.sizeTint.w);
-                model+=id;
-                // Individual terminal leaves share one quad across all
-                // species. Cache their transforms with the static forest.
-                if(distance2<square(52*unitsPerMeter)) {
-                    const auto s=item.sizeTint;
-                    for(auto bud:treeAsset(id).buds)
-                        batches[leafQuad].push_back({{p.x,p.y,p.z,8.f*id+p.w},
-                            {bud.x*s.x,bud.y*s.y,bud.z*s.z,s.z}});
-                }
-            }
+            if(model==solidTree) model+=int(item.sizeTint.w);
             if(model==detailedHouse) model+=architecture::roofIndex(item.sizeTint.w);
             batches[model].push_back(item);
             // Only the GPU copy carries the arrival slot. Building yaw
@@ -4260,7 +4261,7 @@ std::array<std::vector<EngineSceneVertex>,EngineScene::lodCount> EngineScene::sc
     // two-triangle card in scenery.vert, not a texture per building.
     quad(models[houseCard],{-1,0,-1},{1,0,-1},{1,0,1},{-1,0,1},{0,0,0,-14});
     quad(models[towerCard],{-1,0,-1},{1,0,-1},{1,0,1},{-1,0,1},{0,0,0,-15});
-    const Vector4 bark{.24f,.122f,.064f,woodTag};
+
     for(int i=0;i<foliage::assets;++i)
         models[solidTree+i]=treeAsset(i).mesh;
     quad(models[leafQuad],{-1,0,0},{1,0,0},{1,0,1},{-1,0,1},{0,0,0,-4.375f});
@@ -4268,9 +4269,9 @@ std::array<std::vector<EngineSceneVertex>,EngineScene::lodCount> EngineScene::sc
     // A card has no silhouette in a depth-only pass. Give distant trees
     // a small, view-independent crown instead of casting rectangular quads.
     auto& crown=models[shadowTree];
-    tube(crown,{0,0,0},{0,0,.52f},.074f,.04f,bark,false,4);
-    tube(crown,{0,0,.57f},{0,0,.32f},.85f,0.f,bark,false,6);
-    tube(crown,{0,0,.57f},{0,0,1},.85f,0.f,bark,false,6);
+    tube(crown,{0,0,0},{0,0,.52f},.074f,.04f,endWood,false,4);
+    tube(crown,{0,0,.57f},{0,0,.32f},.85f,0.f,endWood,false,6);
+    tube(crown,{0,0,.57f},{0,0,1},.85f,0.f,endWood,false,6);
     // Same linear albedos as transportation() in engine_scene.frag.
     // Impostors below inherit the deck material without a tint.
     box(models[bridgeDeck],{},{1,1,1},{.24f,.25f,.26f,-9.25f});
@@ -5864,8 +5865,8 @@ world::LocalTime EngineScene::localTime() const {
     return worldClock().localTime(site.longitude_deg,weather.utcOffsetSeconds);
 }
 
-void EngineScene::setLocalTime(std::optional<int> minuteOfDay) {
-    planetWorld.clock.setLocalTime(minuteOfDay,localTime().offsetSeconds);
+void EngineScene::setLocalTime(std::optional<world::LocalDateTime> value) {
+    planetWorld.clock.setLocalTime(value,localTime().offsetSeconds);
 }
 
 world::SolarPosition EngineScene::getSolarPosition() const {

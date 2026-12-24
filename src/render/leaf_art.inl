@@ -1,6 +1,6 @@
 // Vector stamps in petiole-to-tip coordinates, rasterized on the atlas
-// worker. Each sheet has a single leaf, a fan of shoots and a lateral spray.
-// Red: value, green: warm/cool variation, blue: shedding order, alpha: mask.
+// worker. Three variations per species, each with exactly one blade.
+// The actual aspect ratio and orientation come from the leaf instance.
 namespace leaf_art {
 using namespace foliage;
 constexpr int side=Atlas::side,row=side*Atlas::planes;
@@ -46,70 +46,27 @@ bool mapleLobes(float t,float w) {
 }
 
 void sheet(Texel* dst,Species species,int mode) {
-    // Stamp narrow blades individually on a rachis for pinnate leaves
-    // and conifer sprays. Broad leaves use radial or alternate phyllotaxy.
-    const bool needle=needles(species);
-    const bool feather=needle || species==acacia || species==thorn ||
-                       species==palm || species==datePalm;
-    const bool palmate=species==kapok || species==baobab;
-    const auto blade=[&](Vector2 root,Vector2 tip,float radius,int id,bool stem=false) {
-        const auto axis=Vector2Subtract(tip,root);
-        const float len=Vector2Length(axis);
-        const float light=.76f+.22f*float(world::mixBits(id+71)&255)/255.f;
-        const int seed=int(world::mixBits(997u*id+species)&255);
-        const auto limit=[](float x){ return std::clamp(int(x*side),0,side-1); };
-        const int left=limit(std::min(root.x,tip.x)-radius),right=limit(std::max(root.x,tip.x)+radius);
-        const int top=limit(std::min(root.y,tip.y)-radius),bottom=limit(std::max(root.y,tip.y)+radius);
-        for(int y=top;y<=bottom;++y) for(int x=left;x<=right;++x) {
-            const float dx=(x+.5f)/side-root.x,dy=(y+.5f)/side-root.y;
-            const float t=(dx*axis.x+dy*axis.y)/(len*len);
-            if(t<0 || t>1) continue;
-            const float bend=species==eucalyptus && !stem ? .21f*std::sin(t*tau) : 0.f;
-            const float signedWidth=(dx*axis.y-dy*axis.x)/(len*radius)-bend;
-            const float w=std::abs(signedWidth);
-            if(stem ? w>1.f : species==maple ? !mapleLobes(t,w) : w>outline(species,t)) continue;
-            const bool vein=w<.035f || (!feather && std::abs(std::remainder(t*7-1.6f*w,1.f))<.035f);
-            const float v=stem ? .49f : light*(.72f+.19f*t+.075f*signedWidth+(vein?.15f:0.f));
-            dst[y*row+x]={static_cast<unsigned char>(std::min(255.f,255*v)),
-                static_cast<unsigned char>((seed*37)&255),static_cast<unsigned char>(seed),255};
-        }
-    };
-    const auto shoot=[&](Vector2 root,Vector2 end,int seed) {
-        const auto d=Vector2Subtract(end,root);
-        const auto at=[&](float t,float x){return Vector2Add(root,{t*d.x+x*d.y,t*d.y-x*d.x});};
-        const float len=Vector2Length(d);
-        blade(root,end,.011f*len,seed,true);
-        if(species==larch) {
-            // Needles radiate in rosettes from short shoots.
-            for(int j=0;j<6;++j) for(int k=-4;k<=4;++k) {
-                const float f=.055f+.14f*j,a=k*.43f,r=.31f-.15f*f;
-                blade(at(f,0),at(f+r*std::cos(a),r*std::sin(a)),.11f*len,seed+j*9+k);
-            }
-        } else if(feather) {
-            const bool pine=species==scotsPine || species==stonePine;
-            const int pairs=species==dawnRedwood ? 15 : species==datePalm ? 13 :
-                            pine ? 8 : species==heather ? 6 : needle ? 11 : 9;
-            for(int j=0;j<pairs;++j) for(int sign:{-1,1}) {
-                const float f=j/float(pairs);
-                const float reach=(species==cypress?.18f:species==fir?.37f:.44f)*(1-.70f*f);
-                const float lean=species==dawnRedwood?.085f:species==spruce?.26f:
-                                 pine?.36f:species==coastRedwood?.12f:.19f;
-                blade(at(.055f+.81f*f,0),at(.055f+.81f*f+lean*(1-.57f*f),sign*reach),
-                      len*(needle?.176f:species==acacia || species==thorn?.058f:.12f),seed+2*j+sign);
-            }
-        } else if(palmate) {
-            for(int k=-3;k<=3;++k) blade(at(.16f,0),at(.96f-.059f*k*k,.155f*k),.234f*len,seed+k);
-        } else blade(at(.085f,0),end,.49f*len,seed);
-    };
-    if(!mode) { shoot({.5f,.01f},{.5f,.99f},19); return; }
-    blade({.5f,0},{.5f,.86f},.009f,0,true);
-    const int pairs=feather?3:mode==1?4:6;
-    for(int i=0;i<pairs;++i) for(int sign:{-1,1}) {
-        const float t=(i+(sign>0?.29f:0.f))/pairs;
-        const float spread=(mode==1?.36f:.43f)*(1-.42f*t);
-        const float z=.05f+.64f*t;
-        shoot({.5f,z},{.5f+sign*spread,z+(mode==1?.30f:.18f)},103*i+sign*29);
+    // Normalize the silhouette to use most of the sheet, even for
+    // needles. Otherwise their last few mip levels become transparent.
+    float radius=0;
+    for(int i=0;i<=side;++i) radius=std::max(radius,outline(species,float(i)/side));
+    const bool feather=needles(species) || species==palm || species==datePalm;
+    const float warmth=.27f+.22f*mode;
+    for(int y=0;y<side;++y) for(int x=0;x<side;++x) {
+        const float t=((y+.5f)/side-.065f)/.93f;
+        const float lateral=(2.f*(x+.5f)/side-1.f);
+        const float curve=(species==eucalyptus?.17f:.048f*(mode-1))*std::sin(t*tau);
+        const float signedWidth=(lateral-curve)*radius/.94f;
+        const float w=std::abs(signedWidth);
+        const bool stem=t<0;
+        if(stem ? std::abs(lateral)>.055f : t>1 ||
+           (species==maple ? !mapleLobes(t,w) : w>outline(species,t))) continue;
+        const float transverse=w/radius;
+        const bool vein=transverse<.036f ||
+            (!feather && std::abs(std::remainder(t*7-1.6f*transverse,1.f))<.035f);
+        const float value=stem ? .49f : .68f+.17f*t+.055f*lateral+(vein?.13f:0.f);
+        dst[y*row+x]={static_cast<unsigned char>(255*std::min(value,1.f)),
+                      static_cast<unsigned char>(255*warmth),0,255};
     }
-    shoot({.5f,.63f},{.5f,.99f},97);
 }
 } // namespace leaf_art

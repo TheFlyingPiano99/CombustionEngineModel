@@ -13,6 +13,8 @@
 #include <chrono>
 #include <iostream>
 #include <future>
+#include <map>
+#include <tuple>
 
 namespace {
     constexpr float u = test_stand::unitsPerMeter;
@@ -360,7 +362,7 @@ int main(int argc, char** argv) try {
         world::RealTimeClock clock;
         constexpr int east=5*3600+45*60;
         const auto live=clock.localTime(85,east,wall);
-        require(!live.manual && !live.approximate && live.minuteOfDay==3*60+45,
+        require(!live.manual && !live.approximate && live.date==2027y/January/1 && live.minuteOfDay==3*60+45,
                 "Civil offsets include fractional hours and local calendar rollover");
         clock.setLocalTime(23*60+59,east,wall);
         require(clock.now(wall)==sys_days{year{2027}/1/1}+hours{18}+minutes{14} &&
@@ -368,14 +370,26 @@ int main(int argc, char** argv) try {
                 "Manual time keeps the local date, clears seconds and ticks through midnight");
         require(clock.localTime(-74,-5*3600,wall).minuteOfDay==13*60+14,
                 "Travel converts the same manual instant into the destination's time");
+        const auto before=clock.generation();
+        clock.setLocalTime(world::LocalDateTime{2027y/July/1,30},east,wall);
+        require(clock.generation()==before+1 && clock.now(wall)==sys_days{2027y/June/30}+hours{18}+minutes{45} &&
+                clock.localTime(85,east,wall).date==2027y/July/1 &&
+                clock.localTime(-74,-5*3600,wall).date==2027y/June/30,
+                "A single date edit refreshes billboards and crosses local midnight correctly");
+        bool rejected=false;
+        try { clock.setLocalTime(world::LocalDateTime{2027y/February/29,30},east,wall); }
+        catch(const std::invalid_argument&) { rejected=true; }
+        require(rejected && clock.generation()==before+1 && clock.localTime(85,east,wall).date==2027y/July/1,
+                "Invalid dates must not roll into another month or change the clock");
         const auto generation=clock.generation();
         clock.setLocalTime(0,-5*3600,wall);
         require(generation && clock.generation()!=generation && clock.localTime(-74,-5*3600,wall).manual &&
-                clock.now(wall)==sys_days{year{2027}/1/1}+hours{5},"Midnight is a valid second edit");
+                clock.now(wall)==sys_days{2027y/June/30}+hours{5},"A time-only edit retains the chosen local date");
         clock.setLocalTime(std::nullopt,0,wall);
         const auto solar=clock.localTime(-90,{},wall);
         require(clock.now(wall)==wall && !solar.manual && solar.approximate && solar.minuteOfDay==16*60 &&
-                clock.generation()==generation+2,"Going live invalidates billboards and restores the wall clock");
+                solar.date==2026y/December/31 && clock.generation()==generation+2,
+                "Going live invalidates billboards and restores the wall clock and date");
     }
     {
         using namespace std::chrono;
@@ -2764,8 +2778,15 @@ int main(int argc, char** argv) try {
                     const auto root=pine->positionAngle;
                     const Vector3 eye{root.x,root.y,root.z+3*u};
                     scene->selectScenery(eye,{});
-                    const auto attached=batches[EngineScene::leafQuad].size();
-                    require(attached>100,"Close trees use individual instanced leaves");
+                    const auto attachedCount=[&] {
+                        size_t n=0;
+                        for(int id=0;id<foliage::assets;++id)
+                            n+=batches[EngineScene::solidTree+id].size()*EngineScene::leafLayout(id).size();
+                        return n;
+                    };
+                    const auto attached=attachedCount();
+                    require(attached>500 && batches[EngineScene::leafQuad].empty(),
+                            "Close trees reference shared leaf instances, not a second near-only canopy");
                     auto parked=std::move(scene->truck);
                     auto& t=scene->truck;
                     t=Car{};
@@ -2789,7 +2810,7 @@ int main(int argc, char** argv) try {
                     require(!leaves.empty() && leaves.front().positionAngle.x>first.x &&
                             leaves.front().positionAngle.z<first.z,"Leaves descend and accelerate downwind");
                     for(int i=0;i<60;++i) scene->advanceLeaves(.25f,eye,{});
-                    require(leaves.empty() && batches[EngineScene::leafQuad].size()==attached &&
+                    require(leaves.empty() && attachedCount()==attached &&
                             std::ranges::all_of(scene->treeImpulses(),[](Vector4 v){return !v.z && !v.w;}),
                             "Impact particles and shake expire without detaching permanent leaves");
                     for(int i=0;i<240 && leaves.empty();++i) scene->advanceLeaves(.25f,eye,{10,0});
@@ -2822,18 +2843,73 @@ int main(int argc, char** argv) try {
                         "Both skyline models need just two triangles");
                 for(int species=0;species<foliage::assets;++species) {
                     const auto& tree=models[EngineScene::solidTree+species];
-                    size_t leaves=0,wood=0;
-                    for(const auto& v:tree) {
+                    // Check each side-to-side and cap seam of the central
+                    // stem, not just nearby endpoints of independent tubes.
+                    std::map<std::array<float,6>,int> edges;
+                    std::map<std::array<float,3>,Vector2> stemUV;
+                    int openEdges=0,downhill=0,wraps=0,outward=0,descending=0;
+                    float stemTop=-1,stemBase=1;
+                    for(size_t j=0;j<tree.size();++j) {
+                        const auto& v=tree[j];
                         const auto p=v.position;
-                        if(!(p.z>=-.05f && p.z<=1.05f && p.x*p.x+p.y*p.y<=1.1f*1.1f))
-                            throw std::runtime_error("Tree "+std::to_string(species)+" exceeds billboard bounds at "+
-                                std::to_string(p.x)+", "+std::to_string(p.y)+", "+std::to_string(p.z));
-                        require(std::abs(Vector3LengthSqr(v.normal)-1.f)<.001f,"Tree normals must be finite unit vectors");
-                        leaves+=v.material.w==-4.25f;
-                        wood+=v.material.w==-4.125f;
+                        require(p.z>=-.251f && p.z<=1.05f && p.x*p.x+p.y*p.y<=1.1f*1.1f,
+                                "Root and crown must fit the billboard");
+                        require(v.material.w==-4.125f && std::abs(Vector3LengthSqr(v.normal)-1.f)<.001f,
+                                "Wood only, with finite unit normals");
+                        if(p.z<-.16f && std::hypot(p.x,p.y)>.30f) ++downhill;
+                        if(j%3==0 && v.material.z>0) {
+                            const auto a=v.material,b=tree[j+1].material,c=tree[j+2].material;
+                            const float du=b.x-a.x,dw=c.x-a.x;
+                            require(du*(c.y-a.y)-dw*(b.y-a.y)>0 && std::max(std::abs(du),std::abs(dw))<.334f,
+                                    "Unwrapped bark coordinates must not fold or jump across the seam");
+                            // Recover dP/dV. A world-up projection misses lateral branches and dangling roots.
+                            const auto along=Vector3Normalize(Vector3Subtract(
+                                Vector3Scale(Vector3Subtract(tree[j+2].position,p),du),
+                                Vector3Scale(Vector3Subtract(tree[j+1].position,p),dw)));
+                            outward+=p.z>.1f && std::abs(along.z)<.55f;
+                            descending+=p.z<.05f && along.z<-.05f;
+                        }
+                        // The trunk is the first closed component, before
+                        // the eight spreading roots and the finer branches.
+                        if(j && !openEdges) continue;
+                        if(v.material.z>0) {
+                            const auto [it,inserted]=stemUV.try_emplace({p.x,p.y,p.z},Vector2{v.material.x,v.material.y});
+                            if(!inserted) {
+                                const float du=v.material.x-it->second.x;
+                                require(std::abs(std::remainder(du,1.f))<1.e-5f && v.material.y==it->second.y,
+                                        "Adjacent trunk rings must agree on both bark coordinates");
+                                wraps+=std::abs(du)>.9f;
+                            }
+                        }
+                        stemTop=std::max(stemTop,p.z);
+                        stemBase=std::min(stemBase,p.z);
+                        const auto q=tree[j-j%3+(j+1)%3].position;
+                        std::array<float,6> edge{p.x,p.y,p.z,q.x,q.y,q.z};
+                        if(std::tie(p.x,p.y,p.z)>std::tie(q.x,q.y,q.z))
+                            std::rotate(edge.begin(),edge.begin()+3,edge.end());
+                        const int uses=++edges[edge];
+                        openEdges+=uses==1 ? 1 : -1;
                     }
-                    require(wood>0 && leaves>0 && wood+leaves==tree.size() && tree.size()<=3200*3,
-                            "Every tree uses plant materials and stays within the instanced mesh budget");
+                    require(!openEdges && stemBase<-.23f && stemTop>.45f &&
+                            std::ranges::all_of(edges,[](const auto& e){return e.second==2;}),
+                            "Every trunk edge must belong to exactly two triangles");
+                    require(wraps>=3 && outward>10 && descending>10,"Bark wraps stems and follows branches and roots");
+                    require(downhill>=24 && tree.size()<=13000,"Descending roots within the wood budget");
+                    const auto layout=EngineScene::leafLayout(species);
+                    const auto kind=foliage::speciesOf(species);
+                    const float radius=1.1f*foliage::forms[kind].width;
+                    require(layout.size()>=(kind==foliage::banana ? 600u : 2400u) && layout.size()<14000,
+                            "Dense individual leaf stream within a bounded instance budget");
+                    for(const auto& leaf:layout) {
+                        const auto w=leaf.acrossTint;
+                        require(Vector3LengthSqr(Vector3CrossProduct(leaf.axis,{w.x,w.y,w.z}))>1.e-16f &&
+                                w.w>0 && w.w<1.6f,"Each leaf needs a non-degenerate blade and pigment");
+                        for(float x:{-1.f,1.f}) for(float y:{0.f,1.f}) {
+                            const auto p=leaf.corner(x,y);
+                            require(p.z>=-.25f && p.z<=1.05f && p.x*p.x+p.y*p.y<=radius*radius,
+                                    "Entire blade inside the capture, including rolled tips");
+                        }
+                    }
                 }
                 EngineScene::IndexedScenery indexed;
                 for(int i=0;i<EngineScene::lodCount;++i) {
@@ -2900,19 +2976,41 @@ int main(int argc, char** argv) try {
                 for(int s=0;s<foliage::count;++s) {
                     const auto* layer=atlas.pixels.data()+s*Atlas::layerPixels;
                     for(int mode=3;mode<Atlas::planes;++mode) {
-                        int ink=0;
-                        for(int y=0;y<n;++y) for(int x=0;x<n;++x)
-                            ink+=layer[(y*Atlas::planes+mode)*n+x].a!=0;
-                        require(ink>200 && ink<n*n*9/10,"Single leaves and sprays must be perforated cutouts");
+                        int ink=0,low=255,high=0,across=0,along=0;
+                        constexpr int period=n-16;
+                        for(int y=0;y<n;++y) for(int x=0;x<n;++x) {
+                            const auto* p=layer+(y*Atlas::planes+mode)*n+x;
+                            ink+=p->a!=0;
+                            low=std::min(low,int(p->b));
+                            high=std::max(high,int(p->b));
+                            if(x && y && mode==3) {
+                                across+=std::abs(p->b-p[-1].b);
+                                along+=std::abs(p->b-p[-n*Atlas::planes].b);
+                            }
+                            if(x+period<n) require(p->b==p[period].b,"Bark must wrap around the branch");
+                            if(y+period<n) require(p->b==p[period*n*Atlas::planes].b,"Bark must tile along the branch");
+                        }
+                        require(high-low>5,"Species bark must have both tone and relief");
+                        if(mode==3 && s==foliage::palm) require(along>across,"Palm scars ring the stem");
+                        if(mode==3 && s==foliage::coastRedwood) require(across>along,"Redwood fibres grow lengthwise");
+                        require(ink>200 && ink<n*n*9/10,"Single leaf cutout with a transparent border");
+                        int starts=0;
+                        for(int x=1;x<n;++x) {
+                            const auto* p=layer+(n/2*Atlas::planes+mode)*n+x;
+                            starts+=p->a && !p[-1].a;
+                        }
+                        require(starts==1,"Each stamp has a single blade, not a spray");
                     }
                     const auto first=Atlas::frame(s,0),second=Atlas::frame(s+foliage::count,0);
                     const auto* a=atlas.pixels.data()+Atlas::layer(first)*Atlas::layerPixels+Atlas::offset(first);
                     const auto* b=atlas.pixels.data()+Atlas::layer(second)*Atlas::layerPixels+Atlas::offset(second);
-                    int different=0;
+                    int different=0,patterned=0;
                     for(int y=0;y<n/2;++y) for(int x=0;x<n/2;++x) {
                         const int k=y*n*Atlas::planes+x;
                         different+=a[k].a!=b[k].a;
+                        patterned+=a[k].a==255 && !a[k].r && std::abs(int(a[k].g)-170)>2;
                     }
+                    if(s==foliage::oak) require(patterned>10,"Tree captures must include the bark markings");
                     require(different>50,"Each species needs distinct silhouettes for its two variants");
                 }
                 for(int frame=Atlas::objectStart;frame<Atlas::frames;++frame) {
@@ -2950,12 +3048,17 @@ int main(int argc, char** argv) try {
                         const bool packed=frame>=Atlas::fullLayers;
                         const int width=packed ? n/2 : n;
                         const auto* p=capture(view);
-                        int opaque=0,up=0,roof=0,invalidSlopes=0;
+                        int opaque=0,up=0,roof=0,invalidSlopes=0,canopy=0;
                         for(int y=0;y<width;++y) for(int x=0;x<width;++x) {
                             const int k=y*n*Atlas::planes+x;
                             opaque+=p[k].a>0;
                             up+=p[k].r && p[k+n].b>150;
                             roof+=p[k].a && p[k].r;
+                            if(asset<foliage::assets) {
+                                const int leaf=p[k+2*n].b;
+                                require(leaf<=p[k].a,"Leaf persistence stays within the silhouette");
+                                canopy+=leaf>0;
+                            }
                             if(asset>=Atlas::assets && p[k].a) {
                                 const auto slope=p[k+n];
                                 // The shader supplies wall normals. Only roof
@@ -2965,6 +3068,8 @@ int main(int argc, char** argv) try {
                             }
                         }
                         require(opaque>40,"Every capture must contain geometry");
+                        if(asset<foliage::assets) require(canopy>width*width/32,
+                            "The full foliage must appear in every side, oblique and overhead capture");
                         require(!invalidSlopes,"Wall and trim normals must not darken filtered roof texels");
                         if(view==16 && asset>=Atlas::assets) {
                             require(up>200 && roof>200,"Aerial buildings must expose their actual roof geometry");
@@ -4178,11 +4283,20 @@ int main(int argc, char** argv) try {
                 require(std::abs(scene->terrainHeightAt({})/u-scene->localSnowLine_m()-
                                  (4700-world::mountainSnowLine_m(summit.latitude_deg)))<.1f,
                         "Snow follows absolute elevation after fine tile calibration");
-                scene->setLocalTime(0);
+                const auto winterDate=std::chrono::year{2026}/1/15;
+                const auto summerDate=std::chrono::year{2026}/7/15;
+                const auto mapleDensity=[&] {
+                    return foliage::palette(foliage::climateAt(summit),scene->worldClock().unixSeconds())[foliage::maple].w;
+                };
+                scene->setLocalTime(world::LocalDateTime{winterDate,0});
                 scene->build(state);
                 require(scene->localTime().manual && scene->getSolarPosition().up<0 &&
                         scene->getLighting().rooms.hour<.1f,"Midnight drives both sky and room schedules");
-                scene->setLocalTime(12*60);
+                require(scene->localTime().date==winterDate && mapleDensity()<.1f,"Winter edit sheds maple leaves");
+                scene->setLocalTime(world::LocalDateTime{summerDate,0});
+                require(scene->localTime().date==summerDate && mapleDensity()>.95f,
+                        "Changing just the date restores the summer canopy");
+                scene->setLocalTime(world::LocalDateTime{summerDate,12*60});
                 scene->build(state);
                 require(scene->getSolarPosition().up>0 && std::abs(scene->getLighting().rooms.hour-12)<.1f &&
                         std::abs(scene->weatherSeconds()-world::weatherUnixNow())<1,

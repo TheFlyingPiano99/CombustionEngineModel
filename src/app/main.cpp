@@ -1038,7 +1038,7 @@ int main(int argc, char** argv) {
             if (input.atmosphere) air = *input.atmosphere;
 #ifdef ENGINE_VULKAN_VIEW
             if (input.planetViewToggle) engineView->togglePlanetOverview();
-            if (input.useRealTime || input.localTimeMinutes) engineView->setLocalTime(input.localTimeMinutes);
+            if (input.useRealTime || input.localTime) engineView->setLocalTime(input.localTime);
             if (input.returnToWorkshop) engineView->teleportWorkshop(engineView->workshopLocationIndex());
             if (input.flyTo) {
                 engineView->flyTo(input.flyTo->location);

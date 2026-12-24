@@ -7,25 +7,42 @@ using Texel=EngineScene::CardPixel;
 static_assert(sizeof(Texel)==4 && (1<<(Atlas::levels-1))==Atlas::side);
 
 #include "leaf_art.inl"
+#include "bark_art.inl"
 
 struct PlantVertex {
     Vector3 position,normal;
     float pigment,woodOrSeed,tint,blue=0;
-    Vector2 uv{};
     int sheet=-1;
+    unsigned char survival=0;
 };
 
 std::vector<PlantVertex> plantGeometry(const Mesh& mesh,int asset,float span) {
     std::vector<PlantVertex> out;
-    out.reserve(mesh.size());
     if(asset<foliage::assets) {
         const float radius=foliage::forms[foliage::speciesOf(asset)].width;
+        const auto blades=EngineScene::leafLayout(asset);
+        out.reserve(mesh.size()+3*blades.size());
         for(const auto& v:mesh) {
-            const bool leaf=v.material.w==leafTag;
             const auto p=v.position,n=v.normal;
-            out.push_back({{p.x*radius,p.y*radius,p.z-.5f},Vector3Normalize({n.x,n.y,n.z*radius}),
-                           leaf ? std::fmod(v.material.x,2.f)/1.5f : 0.f,leaf ? 0.f : 1.f,1.f,0.f,
-                           {v.material.y,v.material.z},leaf ? int(.5f*v.material.x) : -1});
+            // Retain the stem's UVs and relief weight for the card rasterizer.
+            out.push_back({{p.x*radius,p.y*radius,p.z-.40f},Vector3Normalize({n.x,n.y,n.z*radius}),
+                           v.material.x,v.material.y,v.material.z});
+        }
+        // Expand precisely the same stem, tip and half-width vectors as
+        // the Vulkan instance shader, in the resting pose. No leaf LOD.
+        for(size_t j=0;j<blades.size();++j) {
+            const auto& leaf=blades[j];
+            const auto w=leaf.acrossTint;
+            const auto n=Vector3Normalize(Vector3CrossProduct({w.x,w.y,w.z},leaf.axis));
+            const auto corner=[&](float x,float y) {
+                auto p=leaf.corner(2*x-1,y);
+                p.z-=.40f;
+                const auto key=static_cast<unsigned char>(255-(j*255)/blades.size());
+                return PlantVertex{p,n,w.w/1.5f,0,1,0,int(j%3),key};
+            };
+            // An orthographic projection preserves parallelograms. Three
+            // corners give the full two-triangle leaf and its UV basis.
+            out.insert(out.end(),{corner(0,0),corner(1,0),corner(0,1)});
         }
     } else {
         // Cover the actual footprint of each LOD at the original root
@@ -75,7 +92,8 @@ std::vector<PlantVertex> skylineGeometry(const Mesh& mesh,int form) {
 }
 
 void rasterPlant(std::span<const PlantVertex> mesh,Texel* dst,float angle,float radius,float halfHeight,
-                 bool grass,bool shadow,float pitch,int n,bool colour=false,const Texel* sheet=nullptr) {
+                 bool grass,bool shadow,float pitch,int n,bool colour=false,const Texel* sheet=nullptr,
+                 const bark_art::Tile* bark=nullptr) {
     const float s=std::sin(angle),c=std::cos(angle);
     const float horizontal=std::sqrt(std::max(0.f,1-pitch*pitch));
     const auto project=[&](Vector3 p) {
@@ -93,16 +111,21 @@ void rasterPlant(std::span<const PlantVertex> mesh,Texel* dst,float angle,float 
         const auto a=project(v.position),b=project(w.position),d=project(q.position);
         const auto ab=Vector3Subtract(b,a),ad=Vector3Subtract(d,a);
         const float det=ab.x*ad.y-ab.y*ad.x;
-        if(std::abs(det)<1.e-6f || (!shadow && !grass && det>0 && v.sheet<0)) continue;
-        const int right=std::min(n-1,int(std::max({a.x,b.x,d.x})));
-        const int bottom=std::min(n-1,int(std::max({a.y,b.y,d.y})));
-        for(int y=std::max(0,int(std::min({a.y,b.y,d.y})));y<=bottom;++y)
-            for(int x=std::max(0,int(std::min({a.x,b.x,d.x})));x<=right;++x) {
+        const bool blade=v.sheet>=0;
+        if(std::abs(det)<1.e-6f || (!shadow && !grass && det>0 && !blade)) continue;
+        const float inv=1.f/det;
+        const auto fourth=blade ? Vector3Add(b,ad) : a;
+        const int right=std::min(n-1,int(std::max({a.x,b.x,d.x,fourth.x})+.5f)-1);
+        const int bottom=std::min(n-1,int(std::max({a.y,b.y,d.y,fourth.y})+.5f)-1);
+        const int left=std::max(0,int(std::min({a.x,b.x,d.x,fourth.x})));
+        const int top=std::max(0,int(std::min({a.y,b.y,d.y,fourth.y})));
+        for(int y=top;y<=bottom;++y)
+            for(int x=left;x<=right;++x) {
                 const float dx=x+.5f-a.x,dy=y+.5f-a.y;
-                const float u=(dx*ad.y-dy*ad.x)/det,t=(dy*ab.x-dx*ab.y)/det;
+                const float u=(dx*ad.y-dy*ad.x)*inv,t=(dy*ab.x-dx*ab.y)*inv;
                 // Include shared edges even when both triangles round
                 // their barycentric coordinate slightly outside the edge.
-                if(u< -1.e-6f || t< -1.e-6f || u+t>1.000001f) continue;
+                if(u< -1.e-6f || t< -1.e-6f || (blade ? std::max(u,t) : u+t)>1.000001f) continue;
                 const float depth=a.z+u*ab.z+t*ad.z;
                 auto& z=zBuffer[y*n+x];
                 auto* p=dst+y*Atlas::side*Atlas::planes+x;
@@ -112,31 +135,52 @@ void rasterPlant(std::span<const PlantVertex> mesh,Texel* dst,float angle,float 
                     if(shadow) p[2*Atlas::side].g=255;
                     else p[Atlas::side].a=255;
                 }
-                if(depth<=z) continue;
+                // Earlier leaves in the shuffled stream survive longer.
+                // Keep their union even when hidden behind a summer leaf.
+                auto& persistence=p[2*Atlas::side].b;
+                if(depth<=z && (shadow || v.survival<=persistence)) continue;
                 float value=1;
-                if(v.sheet>=0) {
-                    const auto texel=[&](float a,float b,float c) {
-                        return std::clamp(int(Atlas::side*((1-u-t)*a+u*b+t*c)),0,Atlas::side-1);
-                    };
-                    const auto sample=sheet[v.sheet*Atlas::side+texel(v.uv.x,w.uv.x,q.uv.x)+
-                                            texel(v.uv.y,w.uv.y,q.uv.y)*leaf_art::row];
+                if(blade) {
+                    const auto texel=[](float a){return std::clamp(int(Atlas::side*a),0,Atlas::side-1);};
+                    const auto sample=sheet[v.sheet*Atlas::side+texel(u)+texel(t)*leaf_art::row];
                     if(!sample.a) continue;
+                    if(!shadow) persistence=std::max(persistence,v.survival);
+                    if(depth<=z) continue;
                     value=sample.r/204.f;
                 }
                 z=depth;
                 if(shadow) {
-                    p[2*Atlas::side]={byte(depth),p[2*Atlas::side].g,0,255};
+                    p[2*Atlas::side]={byte(depth),p[2*Atlas::side].g,persistence,255};
                     continue;
                 }
-                const float pigment=(1-u-t)*v.pigment+u*w.pigment+t*q.pigment;
-                const auto normal=Vector3Normalize(Vector3Add(Vector3Scale(v.normal,1-u-t),
+                float pigment=(1-u-t)*v.pigment+u*w.pigment+t*q.pigment;
+                float wood=v.woodOrSeed;
+                if(bark && !blade) {
+                    const auto wrap=[](float x) {
+                        return std::min(int((x-std::floor(x))*bark_art::period),bark_art::period-1);
+                    };
+                    const float along=(1-u-t)*v.woodOrSeed+u*w.woodOrSeed+t*q.woodOrSeed;
+                    const float strength=(1-u-t)*v.tint+u*w.tint+t*q.tint;
+                    const auto texel=(*bark)[wrap(along)*bark_art::period+wrap(pigment)];
+                    wood=std::lerp(170.f,float(texel.filtered),strength)/255.f;
+                    pigment=0;
+                }
+                const auto normal=blade ? v.normal : Vector3Normalize(Vector3Add(Vector3Scale(v.normal,1-u-t),
                     Vector3Add(Vector3Scale(w.normal,u),Vector3Scale(q.normal,t))));
-                p[0]={byte(pigment*value),byte(v.woodOrSeed),byte(colour ? v.blue : depth),255};
+                p[0]={byte(pigment*value),byte(wood),byte(colour ? v.blue : depth),255};
                 const float sign=v.sheet>=0 && det>0 ? -1.f : 1.f;
                 p[Atlas::side]={byte(.5f+.5f*sign*normal.x),byte(.5f+.5f*sign*normal.y),
                                 byte(.5f+.5f*sign*normal.z),sheet ? p[Atlas::side].a : byte(v.tint)};
             }
     }
+}
+
+Texel boxFilter(const Texel* p,int stride) {
+    const auto avg=[&](unsigned char Texel::*channel) {
+        return static_cast<unsigned char>((p[0].*channel+p[1].*channel+
+            p[stride].*channel+p[stride+1].*channel+2)/4);
+    };
+    return {avg(&Texel::r),avg(&Texel::g),avg(&Texel::b),avg(&Texel::a)};
 }
 
 // Coverage-premultiplied attributes, downsampled independently for each
@@ -148,11 +192,7 @@ void plantMips(Texel* src,bool packed) {
         auto* dst=src+n*n*planes;
         for(int y=0;y<n/2;++y) for(int x=0;x<n/2*planes;++x) {
             const auto* p=src+2*(y*n*planes+x);
-            const auto avg=[&](unsigned char Texel::*channel) {
-                return static_cast<unsigned char>((p[0].*channel+p[1].*channel+
-                    p[n*planes].*channel+p[n*planes+1].*channel+2)/4);
-            };
-            dst[y*n/2*planes+x]={avg(&Texel::r),avg(&Texel::g),avg(&Texel::b),avg(&Texel::a)};
+            dst[y*n/2*planes+x]=boxFilter(p,n*planes);
         }
         src=dst;
     }
@@ -238,15 +278,22 @@ EngineScene::PlantAtlas EngineScene::foliageAtlas(const std::array<Mesh,lodCount
     const auto leaves=[&](int species) {
         return result.pixels.data()+species*Atlas::layerPixels+3*Atlas::side;
     };
-    for(int s=0;s<foliage::count;++s) for(int mode=0;mode<3;++mode)
-        leaf_art::sheet(leaves(s)+mode*Atlas::side,foliage::Species(s),mode);
-    for(int i=0;i<Atlas::assets+Atlas::buildings;++i) {
+    for(int s=0;s<foliage::count;++s) {
+        for(int mode=0;mode<3;++mode)
+            leaf_art::sheet(leaves(s)+mode*Atlas::side,foliage::Species(s),mode);
+        bark_art::write(leaves(s),foliage::Species(s));
+    }
+    // Supersample the foliage before packing it. A single 64px point
+    // sample often misses small leaves and fine winter branches altogether.
+    constexpr int stride=Atlas::side*Atlas::planes;
+    const auto bake=[&](int i,std::vector<Texel>& scratch) {
         const bool building=i>=Atlas::assets,grass=!building && i>=foliage::assets;
         const auto species=foliage::speciesOf(i);
         const auto* sheet=i<foliage::assets ? leaves(species) : nullptr;
+        const auto* bark=sheet ? &bark_art::tile(species) : nullptr;
         const int form=i-Atlas::assets;
         const float span=grass ? models[grassTuft+i-foliage::assets].front().normal.y : 0.f;
-        const float halfHeight=building ? 1.f : grass ? .25f : .55f;
+        const float halfHeight=building ? 1.f : grass ? .25f : .65f;
         const auto mesh=building ? skylineGeometry(models[form==architecture::roofCount ?
                                       int(detailedTower) : detailedHouse+form],form)
                                  : plantGeometry(models[grass ? int(grassClose) : solidTree+i],i,span);
@@ -258,12 +305,32 @@ EngineScene::PlantAtlas EngineScene::foliageAtlas(const std::array<Mesh,lodCount
             const float pitch=view<Atlas::bearings ? 0.f : view==Atlas::views-1 ? 1.f : .70710678f;
             const float radius=building ? std::abs(std::cos(angle))+std::abs(std::sin(angle)) :
                                grass ? .74f*span+.12f : 1.1f*foliage::forms[species].width;
-            const int size=packed ? Atlas::side/2 : Atlas::side;
-            rasterPlant(mesh,p,angle,radius,halfHeight,grass,false,pitch,size,false,sheet);
+            const int size=sheet || !packed ? Atlas::side : Atlas::side/2;
+            auto* target=sheet ? scratch.data() : p;
+            if(sheet) std::fill(scratch.begin(),scratch.end(),Texel{});
+            rasterPlant(mesh,target,angle,radius,halfHeight,grass,false,pitch,size,false,sheet,bark);
             if(!building && view<Atlas::bearings)
-                rasterPlant(mesh,p,angle,radius,halfHeight,grass,true,result.lightUp,size,false,sheet);
+                rasterPlant(mesh,target,angle,radius,halfHeight,grass,true,result.lightUp,size,false,sheet);
+            if(sheet) {
+                for(int plane=0;plane<3;++plane) for(int y=0;y<size/2;++y) for(int x=0;x<size/2;++x) {
+                    const auto* src=target+plane*size+2*(y*stride+x);
+                    p[plane*size+y*stride+x]=boxFilter(src,stride);
+                }
+            }
         }
-    }
+    };
+    // Each asset writes separate tiles; all read the completed blade
+    // sheets. Limit CPU contention with the terrain streamer. Join before
+    // generating any mips, which span multiple tiles on the same layer.
+    const int workers=int(std::clamp(std::thread::hardware_concurrency()/3,1u,3u));
+    const auto lane=[&](int first) {
+        std::vector<Texel> scratch(Atlas::side*stride);
+        for(int i=first;i<Atlas::assets+Atlas::buildings;i+=workers) bake(i,scratch);
+    };
+    std::vector<std::future<void>> tasks;
+    for(int i=1;i<workers;++i) tasks.emplace_back(std::async(std::launch::async,lane,i));
+    lane(0);
+    for(auto& task:tasks) task.get();
     // Keep the pivoting arm out of the bake. Its ribbon follows the
     // live gate angle without needing an atlas for each stage of travel.
     std::vector<PlantVertex> post;

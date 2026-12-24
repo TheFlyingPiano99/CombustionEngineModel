@@ -101,7 +101,8 @@ namespace {
         canvas.start(width,height);
         Frame frame(canvas,input);
         EngineDashboardData data;
-        data.world.clock={15*60+27,3600,false,false};
+        using namespace std::chrono;
+        data.world.clock={{2024y/January/31,15*60+27},3600,false,false};
         gui.update(data,0);
         gui.toggleWorkshopMenu(GUI::WorkshopMenu::world);
         auto click=[&](int row,float x=881.f) {
@@ -115,17 +116,32 @@ namespace {
             return change;
         };
         click(8);
-        require(!click(2,822).localTimeMinutes && !click(3,940).localTimeMinutes,
-                "Dragging time sliders must not trigger intermediate lighting jumps");
-        require(click(4).localTimeMinutes==59,"Apply the selected 00:59");
+        require(!click(2,833).localTime && !click(4,822).localTime && !click(5,940).localTime,
+                "Dragging date and time sliders must not trigger intermediate lighting jumps");
+        const auto leap=click(6).localTime;
+        require(leap && leap->date==2024y/February/29 && leap->minuteOfDay==59,
+                "Clamp January 31 to leap day and apply the selected 00:59");
         data.world.freeCamera=true;
-        data.world.clock={59,3600,true,false};
+        data.world.clock={{2025y/January/31,15*60+27},3600,true,false};
         gui.update(data,0);
         click(6);
-        require(!click(6).useRealTime,"Back cancels the draft without resetting the clock");
+        click(2,940);
+        click(3,822);
+        const auto back=click(8);
+        require(!back.useRealTime && !back.localTime,"Back cancels the draft without resetting the clock");
         click(6);
-        const auto live=click(5);
-        require(live.useRealTime && !live.localTimeMinutes,"Return to real time in free flight");
+        click(2,833);
+        const auto feb=click(6).localTime;
+        require(feb && feb->date==2025y/February/28 && feb->minuteOfDay==15*60+27,
+                "A date-only edit preserves the time and respects a non-leap February");
+        click(6);
+        click(2,940);
+        click(3,822);
+        const auto dec=click(6).localTime;
+        require(dec && dec->date==2025y/December/1,"Month and day sliders reach December and the first day");
+        click(6);
+        const auto live=click(7);
+        require(live.useRealTime && !live.localTime,"Return to real date and time in free flight");
     }
 
     void worldSearch() {

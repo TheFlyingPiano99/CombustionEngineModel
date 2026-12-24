@@ -1015,7 +1015,7 @@ namespace {
                                               const AudioReading& audio, Atmosphere air,
                                               const EngineDashboardData::WorldReading& world,
                                               const std::optional<EditorReading>& editor, bool choosingWorkshop,
-                                              std::optional<int>& clockDraft) {
+                                              std::optional<world::LocalDateTime>& clockDraft) {
         if (dialog == atmosphereDialog) {
             return {
                 {DialogKind::slider, "ISA ALTITUDE", format("%.0f M", air.pressureAltitude()),
@@ -1070,28 +1070,46 @@ namespace {
         }
         if (dialog == worldDialog) {
             const auto time=world.clock;
-            const std::string current=format("%02d:%02d  %s",time.minuteOfDay/60,time.minuteOfDay%60,
-                                             time.manual ? "MANUAL" : "LIVE");
+            static constexpr const char* months[]{"JAN","FEB","MAR","APR","MAY","JUN",
+                                                  "JUL","AUG","SEP","OCT","NOV","DEC"};
+            const auto stamp=[](const world::LocalDateTime& value) -> std::string {
+                const auto date=value.date;
+                return format("%02u %s %04d  %02d:%02d",unsigned(date.day()),months[unsigned(date.month())-1],
+                              int(date.year()),value.minuteOfDay/60,value.minuteOfDay%60);
+            };
+            const std::string current=stamp(time)+(time.manual ? "  MANUAL" : "  LIVE");
             if (clockDraft) {
-                const int hour=*clockDraft/60, minute=*clockDraft%60;
+                const auto date=clockDraft->date;
+                const unsigned month=unsigned(date.month()),day=unsigned(date.day());
+                const auto lastDay=(date.year()/date.month()/std::chrono::last).day();
+                const int hour=clockDraft->minuteOfDay/60, minute=clockDraft->minuteOfDay%60;
                 const int offset=std::abs(time.offsetSeconds)/60;
-                // Edit a draft. Dragging either slider never changes the
-                // sky or schedules a billboard bake until the user applies.
+                // Keep edits local until Apply so one date/time change
+                // schedules only one refresh of the sky and billboards.
                 return {
                     {DialogKind::readout, "LOCAL NOW", current, 1, 0, 1, {}},
                     {DialogKind::readout, "TIME ZONE", time.approximate ? "SOLAR ESTIMATE" :
                         format("UTC%c%02d:%02d",time.offsetSeconds<0 ? '-' : '+',offset/60,offset%60), 0, 0, 1, {}},
+                    {DialogKind::slider, "MONTH", months[month-1], float(month), 1, 12,
+                        [&clockDraft,date](Settings&, EngineControlInput&, float v) {
+                            const auto target=date.year()/int(std::lround(v));
+                            clockDraft->date=target/std::min(date.day(),(target/std::chrono::last).day());
+                        }, 1},
+                    {DialogKind::slider, "DAY", format("%02u",day), float(day), 1, float(unsigned(lastDay)),
+                        [&clockDraft,date](Settings&, EngineControlInput&, float v) {
+                            clockDraft->date=date.year()/date.month()/int(std::lround(v));
+                        }, 1},
                     {DialogKind::slider, "HOUR (24H)", format("%02d",hour), float(hour), 0, 23,
                         [&clockDraft,minute](Settings&, EngineControlInput&, float v) {
-                            clockDraft=int(std::lround(v))*60+minute;
+                            clockDraft->minuteOfDay=int(std::lround(v))*60+minute;
                         }, 1},
                     {DialogKind::slider, "MINUTE", format("%02d",minute), float(minute), 0, 59,
                         [&clockDraft,hour](Settings&, EngineControlInput&, float v) {
-                            clockDraft=hour*60+int(std::lround(v));
+                            clockDraft->minuteOfDay=hour*60+int(std::lround(v));
                         }, 1},
-                    {DialogKind::button, "", format("SET LOCAL TIME   %02d:%02d",hour,minute), 0, 0, 1,
+                    {DialogKind::button, "", "SET LOCAL TIME   "+stamp(*clockDraft), 0, 0, 1,
                         [&clockDraft](Settings&, EngineControlInput& input, float) {
-                            input.localTimeMinutes=clockDraft;
+                            input.localTime=clockDraft;
                             clockDraft.reset();
                         }},
                     {DialogKind::button, "", "RETURN TO REAL-WORLD TIME", 0, 0, 1,
@@ -1141,7 +1159,7 @@ namespace {
                 {DialogKind::readout, "LATITUDE", format("%.5f DEG", world.latitude), 0, 0, 1, {}},
                 {DialogKind::readout, "LONGITUDE", format("%.5f DEG", world.longitude), 0, 0, 1, {}},
                 {DialogKind::button, "LOCAL TIME", current+"  >", 0, 0, 1,
-                    [&clockDraft,time](Settings&, EngineControlInput&, float) { clockDraft=time.minuteOfDay; }},
+                    [&clockDraft,time](Settings&, EngineControlInput&, float) { clockDraft=time; }},
                 {DialogKind::readout, "SUN ELEVATION", format("%.1f DEG", world.solarElevation_deg),
                     world.solarElevation_deg, -90, 90, {}},
                 {DialogKind::readout, "AIR", world.weatherValid ? format("%.1f C  %.0f %% RH", world.temperature_C,

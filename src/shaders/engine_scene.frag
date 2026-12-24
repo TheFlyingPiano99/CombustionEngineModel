@@ -738,6 +738,52 @@ float canopyVisibility(int asset,vec3 point,vec2 extent,float yaw,float lod) {
     return 1.-blocker*smoothstep(bias,3.*bias,gap);
 }
 
+// Linear albedos in foliage::Species order. Both live wood and its
+// orthographic captures modulate this palette with the same bark tiles.
+const vec3 barkColor[32]=vec3[](
+    vec3(.217,.128,.077),vec3(.69,.64,.53),  vec3(.235,.161,.112),vec3(.17,.098,.064),  // oak to spruce
+    vec3(.218,.168,.132),vec3(.227,.112,.063),vec3(.27,.118,.059),vec3(.29,.145,.087),
+    vec3(.167,.112,.08), vec3(.289,.137,.076),vec3(.252,.205,.135),vec3(.37,.242,.127), // cypress to palm
+    vec3(.329,.355,.125),vec3(.174,.092,.047),vec3(.295,.223,.171),vec3(.25,.234,.148),
+    vec3(.304,.268,.227),vec3(.194,.135,.087),vec3(.365,.175,.087),vec3(.338,.14,.08), // beech to dawn redwood
+    vec3(.308,.096,.047),vec3(.524,.427,.309),vec3(.173,.109,.081),vec3(.281,.178,.1),
+    vec3(.31,.18,.079),  vec3(.185,.126,.093),vec3(.284,.184,.117),vec3(.211,.125,.082), // date palm to hawthorn
+    vec3(.183,.082,.043),vec3(.308,.154,.082),vec3(.214,.112,.066),vec3(.269,.192,.11));
+
+vec3 barkSurface(int species,vec3 chart,inout vec3 n) {
+    // Differentiate the unwrapped chart, never fract(uv). The 8px
+    // periodic apron remains at least half a texel through mip four.
+    vec2 dx=dFdx(chart.xy),dy=dFdy(chart.xy);
+    vec3 px=dFdx(worldPosition),py=dFdy(worldPosition);
+    float footprint=112.*max(length(dx),length(dy));
+    float strength=chart.z*(1.-smoothstep(10.,24.,footprint));
+    vec3 base=barkColor[species];
+    if(strength<=.001) return base;
+    float lod=clamp(log2(max(footprint,1.)),0.,4.);
+    vec2 uv=(8.+112.*fract(chart.xy))/128.;
+    float tone=plantPlane(3,species,uv,lod).b*1.5;
+    if(footprint<3.) {
+        // A second, finer layer of longitudinal fibres breaks up tiling
+        // close to the camera. Integer turns preserve the angular seam.
+        vec2 fine=(8.+112.*fract(chart.xy*vec2(4.,2.71)))/128.;
+        float fineLod=clamp(log2(max(4.*footprint,1.)),0.,4.);
+        float grain=plantPlane(3,6,fine,fineLod).b*1.5; // cedar fibres
+        tone*=1.+.32*(grain-1.)*(1.-smoothstep(1.,3.,footprint));
+    }
+    // Recover the direction of increasing V on the deformed surface.
+    // Avoid a tangent stream and avoid dividing by degenerate cap UVs.
+    vec3 along=(dx.x*py-dy.x*px)*sign(dx.x*dy.y-dx.y*dy.x);
+    along-=n*dot(along,n);
+    float l2=dot(along,along);
+    if(l2>1.e-24 && footprint<12.) {
+        along*=inversesqrt(l2);
+        vec2 slopes=vec2(plantPlane(4,species,uv,lod).b,plantPlane(5,species,uv,lod).b);
+        slopes=(slopes-128./255.)*1.6*strength*(1.-smoothstep(5.,12.,footprint));
+        n=normalize(n+cross(along,n)*slopes.x+along*slopes.y);
+    }
+    return base*mix(1.,tone,strength);
+}
+
 // Use the same shadows and ambient/local lighting as painted surfaces,
 // without an ink edge or rim on every leaf and blade.
 vec3 plantSurface(vec3 p,vec3 n,vec3 pigment,float visibility) {
@@ -764,10 +810,19 @@ vec4 shadePlant(bool tree,vec3 eye) {
     if(mat.a<threshold) discard;
     vec4 detail=viewPlane(views,1,uv,topUV,lod);
     vec4 foliage=tree ? vegetation(asset%32,worldPosition.z) : vec4(1.);
-    // Test and shade the same retained pixels: a surviving autumn leaf
-    // stays golden rather than turning brown as its neighbours disappear.
-    float keep=tree ? retainedCoverage(1.,0.,foliage.w,uv) : 1.;
-    if(tree && mix(detail.a,mat.a,keep)<threshold) discard;
+    // Each sightline can cross many leaves. Sample its longest-lived
+    // blade, not an unrelated per-pixel coin toss that punches holes
+    // straight through deep crowns at partial seasonal density.
+    float keep=1.;
+    if(tree && cardGrid.y<1.) {
+        if(cardGrid.y<=0.) keep=0.;
+        else {
+            float persistence=viewPlane(views,2,uv,topUV,lod).b/mat.a;
+            float band=mix(.035,.22,smoothstep(1.,5.,lod));
+            keep=smoothstep(1.-persistence-band,1.-persistence+band,cardGrid.y);
+        }
+        if(mix(detail.a,mat.a,keep)<threshold) discard;
+    }
     detail/=mat.a;
     mat.rgb/=mat.a;
     vec3 n=detail.xyz*2.-1.;
@@ -788,9 +843,15 @@ vec4 shadePlant(bool tree,vec3 eye) {
     vec3 pigment;
     if(tree) {
         int species=asset%32;
-        vec3 wood=species==1 ? vec3(.67,.60,.47) : species==19 || species==20 ?
-                  vec3(.32,.11,.058) : vec3(.24,.122,.064);
-        pigment=mix(wood,foliage.rgb*mat.r*1.5+wood*mat.g,keep)*(.84+.32*fract(surfaceColor.z));
+        // R and G carry the coverage-weighted pigments of the leaf and
+        // bark respectively. Preserve exposed bark when winter reveals
+        // branches that were occluded in the full summer projection.
+        vec3 wood=barkColor[species];
+        float leaf=smoothstep(0.,.42,mat.r);
+        n=normalize(n+vec3(0,0,.38*keep*leaf));
+        vec3 summer=1.5*(foliage.rgb*mat.r+wood*mat.g);
+        vec3 exposed=wood*mix(1.5*mat.g,1.,leaf);
+        pigment=mix(exposed,summer,keep)*(.84+.32*fract(surfaceColor.z));
     } else {
         pigment=bladeColor(mat.r,mat.g)*detail.a*1.2*(2.*fract(surfaceColor.z));
     }
@@ -996,7 +1057,7 @@ void main() {
     float km=range*.001/lighting.skyColor.w;
     // Give distant crowns the same atmospheric fade as the ridge behind
     // them. Fading them to sky at the edge of the detail map makes holes.
-    bool plant=scenePass==2u || scenePass==3u || (scenePass==1u && !building &&
+    bool plant=scenePass==2u || scenePass==3u || scenePass==5u || (scenePass==1u && !building &&
                surfaceColor.a < -4.1 && surfaceColor.a > -4.3);
     float tag=plant ? plantRangeBase+km*plantRangeScale :
               longRange ? min(1.+km,wetBase) : 1./(1.+km);
@@ -1073,6 +1134,8 @@ void main() {
     }
     if(scenePass==1u && buildingSlot==-4 && step(.5,fract(lighting.hallMin.w))==cardGrid.x)
         paint=vec4(1.,.045,.012,1.);
+    if(plant && abs(surfaceColor.a+4.125)<.01)
+        paint=vec4(barkSurface(int(buildingID),surfaceColor.xyz,n)*cardGrid.x,0);
     if(plant && abs(surfaceColor.a+4.25)<.01) {
         int species=int(buildingID);
         vec3 ink=leafPaint(species,surfaceColor.xy,cardGrid);

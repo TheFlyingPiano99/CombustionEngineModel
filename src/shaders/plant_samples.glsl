@@ -18,15 +18,14 @@ vec4 plantPlane(int plane,int frame,vec2 uv,float lod) {
     return textureLod(plantAtlas,vec3((float(plane)+p.x)/6.,p.y,float(frame)),lod);
 }
 
-// Each stamp has its own shedding key. Lower mips converge to the
-// density of the whole shoot instead of blinking out as a group.
+// The model is thinned by instance, not by fragment. One stamp is
+// exactly one leaf, including on narrow conifers and at coarse mips.
 vec3 leafPaint(int species,vec2 uv,vec3 info) {
     float lod=clamp(log2(128.*max(length(dFdx(uv)),length(dFdy(uv)))),0.,7.);
     vec4 stamp=plantPlane(3+int(info.x),species,uv,lod);
-    vec3 ink=stamp.rgb/max(stamp.a,.001);
-    float order=fract(ink.b+info.z);
-    float keep=mix(float(info.y>order),info.y,smoothstep(1.,4.,lod));
-    if(stamp.a*keep<mix(.39,.14,smoothstep(0.,5.,lod))) discard;
+    // Blue carries independent bark data, not premultiplied leaf ink.
+    vec2 ink=stamp.rg/max(stamp.a,.001);
+    if(stamp.a<mix(.46,.29,smoothstep(2.,6.,lod))) discard;
     return ink.r*1.25*(vec3(1.)+vec3(.43,.11,-.27)*(ink.g-.5));
 }
 

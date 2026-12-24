@@ -225,7 +225,7 @@ struct EngineControlInput {
     int workshopLocationChange = 0;
     bool showWorkshops = false, returnToWorkshop = false;
     bool openPlaceSearch = false;
-    std::optional<int> localTimeMinutes;
+    std::optional<world::LocalDateTime> localTime;
     bool useRealTime = false;
 #ifdef ENGINE_VULKAN_VIEW
     std::optional<navigation::Place> flyTo;
@@ -416,7 +416,7 @@ private:
     AudioReading shownAudio;
     EngineDashboardData::WorldReading shownWorld;
     bool choosingWorkshop = false;
-    std::optional<int> clockDraft;
+    std::optional<world::LocalDateTime> clockDraft;
     std::array<DialogState, dialogCount> dialogs{};
     std::vector<Dialog> dialogOrder;              // open dialogs, the topmost last
     int draggedDialog = -1;                       // dialog dragged by its title bar

@@ -1,12 +1,56 @@
 namespace {
-// Coordinates are in crown radii (XY) and tree heights (Z). Every fork,
-// terminal shoot and textured fan is shared by all instances of a form.
-constexpr float leafTag=-4.25f,woodTag=-4.125f;
+// Wood is expressed in crown radii (XY) and tree heights (Z).
+// The scenery material stores unwrapped U (turns), V (axial distance
+// in bark tiles) and relief strength. Flat ends have no directional grain.
+constexpr float woodTag=-4.125f;
+constexpr Vector4 endWood{0,0,0,woodTag};
+float barkLength(Vector3 d,float aspect) {
+    return Vector3Length({d.x*aspect,d.y*aspect,d.z});
+}
 Vector3 sprig(float angle,float radius,float height) {
     return {std::cos(angle)*radius,std::sin(angle)*radius,height};
 }
 
-void growTree(Mesh& mesh,int asset) {
+// Horizontal sections reuse the exact same rim on both sides of every
+// trunk joint, even where the centreline bends or the taper changes.
+struct TrunkRing { Vector3 centre; float radius; };
+void trunk(Mesh& mesh,float aspect,float pitch,float phase,std::initializer_list<TrunkRing> sections) {
+    constexpr int sides=10;
+    std::array<EngineSceneVertex,sides+1> previous;
+    float v=phase;
+    for(auto it=sections.begin();it!=sections.end();++it) {
+        const auto& a=it==sections.begin()?*it:it[-1];
+        const auto& b=it+1==sections.end()?*it:it[1];
+        const auto axis=Vector3Subtract(b.centre,a.centre);
+        v+=barkLength(Vector3Subtract(it->centre,a.centre),aspect)/pitch;
+        std::array<EngineSceneVertex,sides+1> rim;
+        for(int j=0;j<sides;++j) {
+            const auto spoke=sprig(tau*j/sides,1,0);
+            auto normal=spoke;
+            normal.z=(a.radius-b.radius-Vector3DotProduct(axis,spoke))/axis.z;
+            rim[j]={Vector3Add(it->centre,Vector3Scale(spoke,it->radius)),Vector3Normalize(normal),
+                    {phase+float(j)/sides,v,1,woodTag}};
+        }
+        // Split only the UV at the seam. Both positions and normals must
+        // match exactly, including after wind deformation.
+        rim[sides]=rim[0];
+        rim[sides].material.x+=1;
+        for(int j=0;j<sides;++j) {
+            const int k=j+1;
+            if(it==sections.begin()) tri(mesh,it->centre,rim[k].position,rim[j].position,endWood);
+            else smoothQuad(mesh,previous[j],previous[k],rim[k],rim[j]);
+            if(it+1==sections.end()) tri(mesh,it->centre,rim[j].position,rim[k].position,endWood);
+        }
+        previous=rim;
+    }
+}
+
+struct TreeAsset {
+    Mesh mesh;
+    std::vector<EngineScene::Leaf> leaves;
+};
+void growTree(TreeAsset& tree,int asset) {
+    auto& mesh=tree.mesh;
     using namespace foliage;
     const auto species=speciesOf(asset);
     const bool alternate=asset>=count,white=species==birch;
@@ -17,56 +61,160 @@ void growTree(Mesh& mesh,int asset) {
     const auto noise=[&](unsigned i) {
         return float(world::mixBits(i+173u*unsigned(asset))&1023u)/1023.f;
     };
-    const Vector4 bark=white ? Vector4{.67f,.60f,.47f,woodTag} :
-                       redwood ? Vector4{.32f,.11f,.058f,woodTag} : Vector4{.24f,.122f,.064f,woodTag};
-    const auto limb=[&](Vector3 a,Vector3 b,float base,float tip,int sides=5) {
-        tube(mesh,a,b,base,tip,bark,false,sides);
+    // Continue the angular seam and longitudinal phase through an elbow.
+    // A branch fork starts a new chart; a change in direction alone does not.
+    struct Frame {
+        Vector3 axis{},seam{};
+        float u=0,v=0;
     };
-    // Two-sided, stem-anchored cutouts. Tilt each spray around its axis
-    // instead of stacking three planes on the same centre.
-    const auto fan=[&](Vector3 root,Vector3 tip,float angle,float width,float twist,float tint,int sheet) {
-        const auto across=sprig(angle+.25f*tau,width*std::cos(twist),aspect*width*std::sin(twist));
-        auto n=Vector3Normalize(Vector3CrossProduct(across,Vector3Subtract(tip,root)));
-        if(Vector3LengthSqr(n)<.9f) return;
-        const auto vertex=[&](Vector3 p,float x,float y) {
-            p=Vector3Add(p,Vector3Scale(across,2*x-1));
-            const float scale=1.085f/std::max(1.085f,std::hypot(p.x,p.y));
-            p={p.x*scale,p.y*scale,std::clamp(p.z,.012f,1.04f)};
-            return EngineSceneVertex{p,n,{sheet*2.f+tint,x,y,leafTag}};
+    unsigned branch=0;
+    const auto limb=[&](Vector3 a,Vector3 b,float base,float tip,int sides=5,Frame frame={}) {
+        const auto delta=Vector3Subtract(b,a);
+        const float length=Vector3Length(delta);
+        if(length<1.e-7f) return frame;
+        const auto d=Vector3Scale(delta,1/length);
+        const float bend=1+Vector3DotProduct(frame.axis,d);
+        if(Vector3LengthSqr(frame.seam)==0 || bend<.0001f) {
+            frame.seam=Vector3Normalize(Vector3Perpendicular(d));
+            frame.u=noise(4217+2*branch);
+            frame.v=noise(4218+2*branch++);
+        } else {
+            // Shortest rotation between the two axes (parallel transport).
+            const auto bisector=Vector3Add(frame.axis,d);
+            const auto rotated=Vector3Subtract(frame.seam,Vector3Scale(bisector,Vector3DotProduct(frame.seam,d)/bend));
+            frame.seam=Vector3Normalize(Vector3Subtract(rotated,Vector3Scale(d,Vector3DotProduct(rotated,d))));
+        }
+        frame.axis=d;
+        const auto tangent=Vector3CrossProduct(d,frame.seam);
+        // Keep the original overlap at the socket but don't count the
+        // buried part twice when continuing the grain along the next limb.
+        const float inset=.52f*base;
+        const auto start=Vector3Subtract(a,Vector3Scale(d,inset));
+        const float pitch=std::clamp(tau*base*std::sqrt(aspect),.045f,.24f);
+        const float rate=barkLength(d,aspect)/pitch;
+        const float v0=frame.v-inset*rate;
+        frame.v+=length*rate;
+        const auto edge=[&](int i) {
+            const float angle=tau*i/sides;
+            const auto spoke=i==0 || i==sides ? frame.seam :
+                Vector3Add(Vector3Scale(frame.seam,std::cos(angle)),Vector3Scale(tangent,std::sin(angle)));
+            const auto n=Vector3Normalize(Vector3Add(Vector3Scale(spoke,length+inset),Vector3Scale(d,base-tip)));
+            const float u=frame.u+float(i)/sides;
+            return std::array<EngineSceneVertex,2>{{
+                {Vector3Add(start,Vector3Scale(spoke,base)),n,{u,v0,std::min(1.f,base*70),woodTag}},
+                {Vector3Add(b,Vector3Scale(spoke,tip)),n,{u,frame.v,std::min(1.f,tip*70),woodTag}}}};
         };
-        smoothQuad(mesh,vertex(root,0,0),vertex(root,1,0),vertex(tip,1,1),vertex(tip,0,1));
+        auto prev=edge(0);
+        for(int i=1;i<=sides;++i) {
+            const auto next=edge(i);
+            if(tip>0) {
+                smoothQuad(mesh,prev[0],next[0],next[1],prev[1]);
+                tri(mesh,start,next[0].position,prev[0].position,endWood);
+                tri(mesh,b,prev[1].position,next[1].position,endWood);
+            } else {
+                prev[1].material.x+=.5f/sides;
+                mesh.insert(mesh.end(),{prev[0],next[0],prev[1]});
+            }
+            prev=next;
+        }
+        return frame;
+    };
+    // Each shoot carries separate blades, not an alpha card of a whole
+    // branch. Keep the transforms immutable and in physical aspect ratio.
+    unsigned sequence=0;
+    const auto shoot=[&](Vector3 start,Vector3 end,float width,float twist,float tint,int row,bool hasStem=false) {
+        const float clampRadius=1.04f/std::max(1.04f,std::hypot(end.x,end.y));
+        end={end.x*clampRadius,end.y*clampRadius,std::clamp(end.z,.02f,1.02f)};
+        const auto metric=[&](Vector3 p){return Vector3{aspect*p.x,aspect*p.y,p.z};};
+        const auto root=metric(start),axis=Vector3Subtract(metric(end),root);
+        const float length=Vector3Length(axis);
+        if(length<.0001f) return;
+        const auto forward=Vector3Scale(axis,1/length);
+        const auto across=Vector3Normalize(Vector3CrossProduct(forward,std::abs(forward.z)>.999f ? Vector3{1,0,0} : Vector3{0,0,1}));
+        const auto up=Vector3CrossProduct(across,forward);
+        const bool fine=needles(species),slim=species==willow || species==olive || species==eucalyptus || species==maquis;
+        const int blades=species==banana ? 3 : palmTree ? 12 : fine ? 26 : slim ? 22 : row==1 ? 16 : 18;
+        // An actual woody midrib supports the individual attachment sites.
+        if(!hasStem) limb(start,end,.0029f,0,3);
+        const float reach=aspect*width;
+        for(int j=0;j<blades;++j) {
+            const unsigned key=10000+(sequence++)*7;
+            const float t=(j+.2f+.58f*noise(key))/blades;
+            const auto stem=Vector3Add(root,Vector3Scale(axis,t));
+            const float spin=twist+(j%2 ? .5f*tau:0.f)+
+                (fine && species!=dawnRedwood ? 2.4f*j : (noise(key+1)-.5f)*1.76f);
+            const auto radial=Vector3Add(Vector3Scale(across,std::cos(spin)),Vector3Scale(up,std::sin(spin)));
+            const float lateral=reach*(.78f+.52f*noise(key+2))*(1-.46f*t);
+            const float ahead=std::min(length*(1.12f-t),(.19f+.23f*noise(key+3))*length+.23f*reach);
+            auto along=Vector3Add(Vector3Scale(radial,lateral),Vector3Scale(forward,ahead));
+            if(species==willow) along.z-=.026f;
+            // Tilt about each blade independently. A stem stays attached
+            // when the fan twists or the shader flutters the tip.
+            const auto direction=Vector3Normalize(along);
+            const auto binormal=Vector3Normalize(Vector3CrossProduct(forward,radial));
+            const auto side=Vector3CrossProduct(binormal,direction);
+            const float roll=1.96f*(noise(key+4)-.5f);
+            const float ratio=fine ? .145f : palmTree && species!=banana ? .18f :
+                slim ? .235f : species==acacia || species==thorn ? .28f : .43f;
+            auto wide=Vector3Scale(Vector3Add(Vector3Scale(side,std::cos(roll)),Vector3Scale(binormal,std::sin(roll))),
+                                   ratio*Vector3Length(along)*(.82f+.36f*noise(key+5)));
+            // Fit the entire blade, not four independently clamped corners.
+            // Scaling around its stem also preserves the live/baked normals.
+            const float space=std::min(1.09f*aspect-std::hypot(stem.x,stem.y),std::min(1.045f-stem.z,stem.z+.23f));
+            const float fit=std::min(1.f,space/(Vector3Length(along)+Vector3Length(wide)));
+            if(fit<.08f) continue;
+            along=Vector3Scale(along,fit);
+            wide=Vector3Scale(wide,fit);
+            tree.leaves.push_back({stem,along,{wide.x,wide.y,wide.z,tint*(.85f+.30f*noise(key+6))}});
+        }
     };
     const float radius=thick?.215f:bush?.048f:redwood?.102f:white?.049f:palmTree?.062f:.074f;
     const Vector3 foot{0,0,.052f};
-    limb({0,0,-.045f},foot,1.64f*radius,radius,9);
-    for(int i=0;i<7;++i) {
-        const float a=i*2.399963f,r=radius*(1.9f+noise(i));
-        const auto knee=sprig(a,r,.013f);
+    const TrunkRing toe{{0,0,-.24f},.80f*radius},flare{{0,0,.002f},1.64f*radius},collar{foot,radius};
+    const auto rootedTrunk=[&](std::initializer_list<TrunkRing> rings) {
+        // Thin birches need a longer repeat so the large lenticels
+        // don't recur in rows on the exposed stem below the crown.
+        const float pitch=white ? .33f : std::clamp(tau*radius*aspect,redwood ? .17f:.12f,.28f);
+        trunk(mesh,aspect,pitch,noise(4081),rings);
+        // Start on the actual trunk centreline, even on bent stems and
+        // high prop roots. Each buttress runs outwards and then dives.
         const bool prop=species==mangrove;
-        limb({0,0,prop?.32f:species==kapok?.29f:thick?.14f:.068f},knee,.61f*radius,.22f*radius,5);
-        limb(knee,sprig(a+.16f,prop?.55f:r*1.52f,-.021f),.23f*radius,0,4);
-    }
+        const float h=prop?.32f:species==kapok?.29f:thick?.14f:.068f;
+        auto upper=rings.begin()+1;
+        while(upper+1!=rings.end() && upper->centre.z<h) ++upper;
+        const auto lo=upper[-1].centre,hi=upper->centre;
+        const auto start=Vector3Lerp(lo,hi,std::clamp((h-lo.z)/(hi.z-lo.z),0.f,1.f));
+        for(int i=0;i<8;++i) {
+            const float a=i*2.399963f,r=std::min(.41f,radius*(1.9f+noise(i)));
+            const auto knee=sprig(a,r,.013f);
+            const auto heel=sprig(a+.16f,prop?.55f:r+.13f+.09f*noise(i+17),-.038f);
+            const auto end=sprig(a+.21f,prop?.66f:r+.31f,-.175f-.06f*noise(i+43));
+            auto root=limb(start,knee,.61f*radius,.29f*radius);
+            root=limb(knee,heel,.32f*radius,.21f*radius,5,root);
+            limb(heel,end,.23f*radius,0,4,root);
+        }
+    };
 
     if(palmTree) {
         const bool broad=species==banana;
         const Vector3 bend{alternate?.14f:-.098f,0,.32f},top{.03f,0,broad?.48f:.72f};
-        limb(foot,bend,radius,.052f,8);
-        limb(bend,top,.053f,.037f,8);
+        rootedTrunk({toe,flare,collar,{bend,.052f},{top,.037f}});
         const int leaves=alternate?18:15;
         for(int i=0;i<leaves;++i) {
             const float angle=i*2.399963f+.25f*noise(i),r=.89f-.46f*i/leaves;
             const auto path=[&](float t) {
                 return Vector3Add(top,sprig(angle,r*t,((broad?.68f:.34f)+.41f*i/leaves)*t-(broad?.73f:.47f)*t*t));
             };
+            Frame frond;
             for(int j=0;j<7;++j) {
                 const float t=j/7.f;
                 const auto a=path(t),b=path(t+1/7.f);
-                limb(a,b,.013f-.01f*t,.012f-.01f*t,3);
+                frond=limb(a,b,.013f-.01f*t,.012f-.01f*t,3,frond);
                 const float width=(broad?.24f:.19f)*std::sin((t+.071f)*tau*.5f);
                 for(float sign:{-1.f,1.f}) {
                     const float heading=angle+sign*(broad?1.46f:1.04f);
                     const auto edge=sprig(heading,width,-.035f-.04f*noise(i*10+j));
-                    fan(a,Vector3Add(b,edge),heading,.11f,.35f*sign,.74f+.017f*i+.05f*sign,broad?0:1);
+                    shoot(a,Vector3Add(b,edge), .11f,.35f*sign,.74f+.017f*i+.05f*sign,broad?0:1);
                 }
             }
         }
@@ -75,7 +223,7 @@ void growTree(Mesh& mesh,int asset) {
     if(needles(species) && !bush && species!=stonePine) {
         const bool column=species==cypress,flat=species==cedar || species==scotsPine;
         const int tiers=(flat?6:8)+int(alternate);
-        limb(foot,{0,0,.986f},radius,.007f,9);
+        rootedTrunk({toe,flare,collar,{{0,0,.986f},.007f}});
         for(int j=0;j<tiers;++j) {
             const float t=j/float(tiers);
             const float base=std::lerp(flat?.42f:species==spruce?.13f:redwood?.28f:.19f,.96f,t);
@@ -89,23 +237,23 @@ void growTree(Mesh& mesh,int asset) {
                 const float slope=(column?.052f:flat?.015f:species==fir?.002f:-.038f)*(1-t);
                 const auto joint=sprig(angle,.46f*r,z+slope);
                 const auto tip=sprig(angle,r,z+2*slope+.032f);
-                limb({0,0,z},joint,.021f,.012f,4);
-                limb(joint,tip,.013f,.003f,3);
+                const auto arm=limb({0,0,z},joint,.021f,.012f,4);
+                limb(joint,tip,.013f,.003f,3,arm);
                 for(int h=0;h<4;++h) {
                     const float side=h%2 ? 1.f:-1.f;
                     const auto a=Vector3Lerp({0,0,z},joint,h<2?.37f:1.f);
                     const float heading=angle+side*(h<2?.95f:.59f);
                     const auto twig=Vector3Add(a,sprig(heading,r*.45f,slope-.026f*(1-t)));
                     limb(a,twig,.009f,0,3);
-                    fan(a,twig,heading,.30f*r+.06f,side*.5f,.78f+.36f*t,1);
-                    fan(twig,Vector3Add(twig,sprig(heading,.19f*r,(column?.116f:.066f)*(1-.62f*t))),
-                        heading,.22f*r+.05f,side*.91f,.86f+.30f*t,2);
+                    shoot(a,twig,.30f*r+.06f,side*.5f,.78f+.36f*t,1,true);
+                    shoot(twig,Vector3Add(twig,sprig(heading,.19f*r,(column?.116f:.066f)*(1-.62f*t))),
+                        .22f*r+.05f,side*.91f,.86f+.30f*t,2);
                 }
-                fan(joint,tip,angle,.21f*r+.048f,.31f,1.f,1);
-                fan(joint,Vector3Add(tip,{0,0,-.066f}),angle,.24f*r+.04f,1.13f,.87f,2);
+                shoot(joint,tip,.21f*r+.048f,.31f,1.f,1,true);
+                shoot(joint,Vector3Add(tip,{0,0,-.066f}),.24f*r+.04f,1.13f,.87f,2);
             }
         }
-        for(int i=0;i<5;++i) fan({0,0,.89f},sprig(i*2.4f,.12f,1.01f),i*2.4f,.14f,0,1.12f,1);
+        for(int i=0;i<5;++i) shoot({0,0,.89f},sprig(i*2.4f,.12f,1.01f),.14f,0,1.12f,1);
         return;
     }
 
@@ -115,9 +263,7 @@ void growTree(Mesh& mesh,int asset) {
                      species==acacia?.38f:umbrella?.54f:thick?.52f:white?.31f:.23f;
     const Vector3 joint{alternate?-.074f:.025f,0,fork},leader{alternate?.11f:-.05f,.046f,.80f};
     const auto bend=Vector3Add(Vector3Lerp(foot,joint,.52f),{.027f,-.018f,0});
-    limb(foot,bend,radius,radius*(thick?1.11f:.86f),9);
-    limb(bend,joint,radius*(thick?1.12f:.88f),radius*.69f,9);
-    limb(joint,leader,radius*.7f,.011f,7);
+    rootedTrunk({toe,flare,collar,{bend,radius*(thick?1.11f:.86f)},{joint,.69f*radius},{leader,.011f}});
     const int arms=(bush?9:thick?10:13)+int(alternate);
     for(int i=0;i<arms;++i) {
         const float t=i/float(arms-1),angle=2.399963f*i+.47f*noise(i);
@@ -127,15 +273,15 @@ void growTree(Mesh& mesh,int asset) {
                       bush?.29f+.51f*t:std::lerp(fork+.19f,.85f,t);
         const auto start=bush ? foot : Vector3Lerp(joint,leader,t*.86f);
         const auto elbow=sprig(angle-.18f,r*(thick?.74f:.52f),std::lerp(start.z,z,.51f));
-        limb(start,elbow,(thick?.066f:.036f)*(1-.5f*t),.017f);
+        const auto arm=limb(start,elbow,(thick?.066f:.036f)*(1-.5f*t),.017f);
         for(int k=-1;k<=1;++k) {
             const int seed=3*i+k+1;
             const float a=angle+k*.46f;
             const float reach=r*(1-.13f*noise(3*seed));
             const auto twig=sprig(a,reach,z-.072f*noise(3*seed+1)*std::abs(k));
             const auto crook=Vector3Add(Vector3Lerp(elbow,twig,.59f),{0,.023f,white?.078f:.017f});
-            limb(elbow,crook,.018f,.011f,4);
-            limb(crook,twig,.012f,.004f,3);
+            const auto forkFrame=limb(elbow,crook,.018f,.011f,4,k==0 ? arm : Frame{});
+            limb(crook,twig,.012f,.004f,3,forkFrame);
             // Fork again into fine perennial spurs. Foliage alone thins
             // in winter; the winter silhouette still has terminal twigs.
             for(int j=0;j<4;++j) {
@@ -150,33 +296,29 @@ void growTree(Mesh& mesh,int asset) {
                     const float rise=weeping && m!=1 ? -.32f*noise(id+57)-.11f : (m==0?-.79f:.85f)*dz;
                     auto end=Vector3Add(spur,sprig(dir,weeping?.097f:.22f,rise));
                     const float light=(.69f+.32f*t)+.18f*noise(id*3+m);
-                    fan(spur,end,dir,weeping?.108f:.165f,(m-1)*.92f,light,1+(id+m)%2);
+                    shoot(spur,end,weeping?.108f:.165f,(m-1)*.92f,light,1+(id+m)%2);
                 }
             }
         }
     }
 }
-// Sample the same petioles for nearby individual leaf instances and
-// emission. Keep the immutable meshes shared across atlas refresh jobs.
-struct TreeAsset {
-    Mesh mesh;
-    std::vector<Vector3> buds;
-};
 const TreeAsset& treeAsset(int id) {
     static const auto assets=[] {
         std::array<TreeAsset,foliage::assets> result;
         for(int i=0;i<foliage::assets;++i) {
             auto& tree=result[i];
-            growTree(tree.mesh,i);
-            for(size_t j=0;j<tree.mesh.size();) {
-                const auto* v=tree.mesh.data()+j;
-                if(v->material.w!=leafTag) { j+=3; continue; }
-                tree.buds.push_back(Vector3Lerp(v[0].position,v[2].position,.5f));
-                j+=6;
-            }
+            growTree(tree,i);
+            // Stable random order lets a season retain a prefix of whole
+            // blades rather than stripping branches in construction order.
+            for(size_t n=tree.leaves.size();n>1;--n)
+                std::swap(tree.leaves[n-1],tree.leaves[world::mixBits(unsigned(n)+271u*i)%n]);
         }
         return result;
     }();
     return assets[id];
 }
 } // namespace
+
+std::span<const EngineScene::Leaf> EngineScene::leafLayout(int asset) {
+    return treeAsset(asset).leaves;
+}

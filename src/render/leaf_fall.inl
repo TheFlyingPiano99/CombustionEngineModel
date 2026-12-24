@@ -13,15 +13,16 @@ LeafSeason seasonAt(const foliage::Palette& palette,foliage::Species species,flo
 // Instances contain position and age, then wind drift, release height
 // above the root (metres) and species + random phase. No persistent leaf
 // state on trees: both kinds of events just sample the immutable shoots.
-void EngineScene::shed(const Instance& tree,int count) {
+void EngineScene::shed(const Instance& tree,int count,float retained) {
     const auto p=tree.positionAngle,s=tree.sizeTint;
     const int asset=int(s.w);
-    const auto& buds=treeAsset(asset).buds;
+    const auto layout=leafLayout(asset);
+    const auto leaves=layout.first(size_t(std::clamp(retained,0.f,1.f)*layout.size()+.5f));
     const float c=std::cos(p.w),sn=std::sin(p.w);
-    for(int i=0;i<count && litter.size()<leafLimit && !buds.empty();++i) {
-        const auto b=buds[world::mixBits(++leafSeed)%buds.size()];
+    for(int i=0;i<count && litter.size()<leafLimit && !leaves.empty();++i) {
+        const auto b=leaves[world::mixBits(++leafSeed)%leaves.size()].stem;
         const float dz=b.z*s.z;
-        litter.push_back({{p.x+c*b.x*s.x-sn*b.y*s.y,p.y+sn*b.x*s.x+c*b.y*s.y,p.z+dz,0},
+        litter.push_back({{p.x+(c*b.x-sn*b.y)*s.z,p.y+(sn*b.x+c*b.y)*s.z,p.z+dz,0},
                           {0,0,dz/unitsPerMeter,float(foliage::speciesOf(asset))+.01f+.98f*leafRandom()}});
     }
 }
@@ -50,7 +51,7 @@ void EngineScene::shakeTree(planar_contact::VegetationImpact hit) {
     const auto palette=foliage::palette(foliage::climateAt(locationAt({p.x,p.y,p.z})),worldClock().unixSeconds());
     const auto season=seasonAt(palette,species,terrainDatum_m()+p.z/unitsPerMeter);
     const float amount=(foliage::shrub(species)?12.f:28.f)*strength*season.density;
-    shed(tree,int(amount*(1+4*season.fall)+leafRandom()));
+    shed(tree,int(amount*(1+4*season.fall)+leafRandom()),season.density);
 }
 
 void EngineScene::advanceLeaves(float dt,Vector3 eye,Vector2 wind) {
@@ -96,7 +97,7 @@ void EngineScene::advanceLeaves(float dt,Vector3 eye,Vector2 wind) {
             const auto season=seasonAt(palette,species,terrainDatum_m()+p.z/u);
             const float rate=foliage::deciduous(species)?.48f:.10f;
             const float events=interval*rate*gust*season.density*(1+15*season.fall);
-            if(const int n=int(events+leafRandom());n>0) shed(tree,n);
+            if(const int n=int(events+leafRandom());n>0) shed(tree,n,season.density);
             if(litter.size()>=leafLimit) return;
         }
     }
