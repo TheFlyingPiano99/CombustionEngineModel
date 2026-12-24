@@ -48,12 +48,11 @@ std::vector<PlantVertex> skylineGeometry(const Mesh& mesh,int form) {
     std::vector<PlantVertex> out;
     out.reserve(mesh.size());
     const bool tower=form==architecture::roofCount;
-    const float skirt=tower?.04f:.2f;
     const float rise=form==architecture::terrace?.06f:.26f;
     for(const auto& v:mesh) {
         auto p=v.position;
         if(!tower) p.z=p.z<=1 ? p.z*(1-rise) : 1+(p.z-2)*rise;
-        p.z=2*(p.z+skirt)/(1+skirt)-1;
+        p.z=2*p.z-1; // z=0 is the threshold, never the bottom of a basement
         const bool roof=tower ? v.material.w==-11 : v.material.w==-5 && v.material.y!=1;
         out.push_back({p,{},float(roof),0,1});
         if(out.size()%3==0) {
@@ -209,7 +208,7 @@ world::RoofData EngineScene::bakeRoofs(const world::SkylineTile& tile) {
     return result;
 }
 
-EngineScene::PlantAtlas EngineScene::foliageAtlas(const std::array<Mesh,lodCount>& models,float lightUp) {
+EngineScene::PlantAtlas EngineScene::foliageAtlas(const std::array<Mesh,lodCount>& models,float lightUp,const CardSources& objects) {
     PlantAtlas result;
     result.lightUp=std::clamp(lightUp,0.f,1.f);
     result.pixels.resize(Atlas::layers*Atlas::layerPixels);
@@ -248,6 +247,21 @@ EngineScene::PlantAtlas EngineScene::foliageAtlas(const std::array<Mesh,lodCount
         const float angle=tau*(view%Atlas::bearings)/Atlas::bearings;
         const float pitch=view<Atlas::bearings ? 0.f : view==Atlas::views-1 ? 1.f : .70710678f;
         rasterPlant(post,p,angle,1.f,2.1f,false,false,pitch,Atlas::side/2,true);
+    }
+    // The real dock and vehicles are not variations of a skyline roof.
+    // Preserve albedo and local normals, then light them at draw time.
+    for(size_t i=0;i<objects.size();++i) if(const auto& src=objects[i]) {
+        std::vector<PlantVertex> mesh;
+        mesh.reserve(src->mesh.size());
+        for(const auto& v:src->mesh)
+            mesh.push_back({v.position,v.normal,v.material.x,v.material.y,0,v.material.z});
+        for(int view=0;view<Atlas::views;++view) {
+            const int frame=Atlas::objectStart+int(i)*Atlas::views+view;
+            auto* p=result.pixels.data()+Atlas::layer(frame)*Atlas::layerPixels+Atlas::offset(frame);
+            const float angle=tau*(view%8)/8;
+            const float pitch=view<8 ? 0.f : view==16 ? 1.f : .70710678f;
+            rasterPlant(mesh,p,angle,src->radius,src->halfHeight,false,false,pitch,Atlas::side/2,true);
+        }
     }
     for(int layer=0;layer<Atlas::layers;++layer)
         plantMips(result.pixels.data()+layer*Atlas::layerPixels,layer>=Atlas::fullLayers);

@@ -4,6 +4,9 @@
 struct EngineScene::NativeTerrain {
     std::vector<EngineSceneVertex> vertices;
     std::vector<uint32_t> indices,rows;
+    // Lowest native or stitch triangle touching each outer mesh cell.
+    // Built on the terrain worker, independent of building density.
+    std::vector<float> cellFloor;
     int width=0,height=0,padding=0;
     Vector2 origin{},east{},north{};
 
@@ -237,14 +240,32 @@ void EngineScene::buildNativeTerrain(float radius) {
     indices.reserve(6*(size_t(w)*h+terrainCells*terrainCells));
     const auto fine=[&](int i,int j){return uint32_t(terrainMesh.size()+j*w+i);};
     const auto tri=[&](uint32_t a,uint32_t b,uint32_t c){indices.insert(indices.end(),{a,b,c});};
+    patch->cellFloor.assign(terrainCells*terrainCells,std::numeric_limits<float>::infinity());
+    const auto record=[&](Vector3 lo,Vector3 hi) {
+        // The entire replacement mesh is inside the uniform inner band.
+        const int x0=int(mid+(lo.x-gridCenter.x)/terrainSpacing),x1=int(mid+(hi.x-gridCenter.x)/terrainSpacing);
+        const int y0=int(mid+(lo.y-gridCenter.y)/terrainSpacing),y1=int(mid+(hi.y-gridCenter.y)/terrainSpacing);
+        for(int y=y0;y<=y1;++y) for(int x=x0;x<=x1;++x) {
+            auto& z=patch->cellFloor[y*terrainCells+x];
+            z=std::min(z,lo.z);
+        }
+    };
+    const auto stitch=[&](uint32_t a,uint32_t b,uint32_t c) {
+        tri(a,b,c);
+        const auto point=[&](uint32_t k) {
+            return k<terrainMesh.size() ? terrainMesh[k].position : vertices[k-terrainMesh.size()].position;
+        };
+        const auto p=point(a),q=point(b),r=point(c);
+        record(Vector3Min(Vector3Min(p,q),r),Vector3Max(Vector3Max(p,q),r));
+    };
     const auto join=[&](int row,int inner,bool south) {
         int i=l,j=0;
         while(i<e || j<w-1) {
             const auto a=base(i,row),d=fine(j,inner);
             const bool outer=i<e && (j==w-1 || (i+1-l)*(w-1)<=(j+1)*(e-l));
             const auto next=outer ? base(++i,row) : fine(++j,inner);
-            if(south) tri(a,next,d);
-            else tri(a,d,next);
+            if(south) stitch(a,next,d);
+            else stitch(a,d,next);
         }
     };
     patch->padding=4+int(std::ceil(std::abs(dy.y)/terrainSpacing));
@@ -263,13 +284,16 @@ void EngineScene::buildNativeTerrain(float radius) {
                 const auto a=fine(i,j);
                 tri(a,a+1,a+w+1);
                 tri(a,a+w+1,a+w);
+                const auto* v=vertices.data()+j*w+i;
+                const auto p=v->position,q=v[1].position,r=v[w].position,s=v[w+1].position;
+                record(Vector3Min(Vector3Min(p,q),Vector3Min(r,s)),Vector3Max(Vector3Max(p,q),Vector3Max(r,s)));
             }
-            tri(base(l,y),fine(0,j),fine(0,j+1));
-            tri(base(e,y),fine(w-1,j+1),fine(w-1,j));
+            stitch(base(l,y),fine(0,j),fine(0,j+1));
+            stitch(base(e,y),fine(w-1,j+1),fine(w-1,j));
             ++j;
         }
-        tri(base(l,y),fine(0,j),base(l,y+1));
-        tri(base(e,y),base(e,y+1),fine(w-1,j));
+        stitch(base(l,y),fine(0,j),base(l,y+1));
+        stitch(base(e,y),base(e,y+1),fine(w-1,j));
         if(y+1==t) join(t,h-1,false);
     }
     patch->rows.push_back(uint32_t(indices.size()));

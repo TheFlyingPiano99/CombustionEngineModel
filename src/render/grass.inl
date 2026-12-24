@@ -41,9 +41,11 @@ void EngineScene::selectGrass(Vector3 eye,const std::array<Vector4,4>& planes,bo
             if(kind==Tile::trees) forest+=wx[i]*wy[j];
             wet|=kind==Tile::water;
         }
-        const unsigned density=unsigned(std::clamp((grass+forest-.20f)*5.f+.5f,0.f,3.f));
-        if(!density || (wet && world::waterCoverage(mapWindow,*tile,p.x,p.y)>.25f) ||
-           routeAt(*tile,p,.9f)) return 0;
+        float densityMask=grass+forest;
+        if(wet && densityMask>.2f)
+            densityMask*=1-Mud::gravelFraction((world::waterCoverage(mapWindow,*tile,p.x,p.y)-.5f)*63);
+        const unsigned density=unsigned(std::clamp((densityMask-.20f)*5.f+.5f,0.f,3.f));
+        if(!density || routeAt(*tile,p,.9f)) return 0;
         const int i=p.x>=n/2,j=p.y>=n/2;
         const world::TileKey child{14,2*key.x+i,2*key.y+j};
         cache.detail[Tile::slot(child)]=true;

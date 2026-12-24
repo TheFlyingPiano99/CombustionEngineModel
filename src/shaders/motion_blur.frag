@@ -638,7 +638,9 @@ void main() {
         float along=dot(ray,vec3(blend.forwardX,blend.forwardY,blend.forwardZ));
         vec3 metres=vec3(blend.eyeX,blend.eyeY,blend.eyeZ)+ray*(z/along);
         vec3 pWorld=metres*lighting.skyColor.w;
-        background=waterLight(pWorld,ray,n,floor(packed/64.)/31.,hit,mod(packed,64.)/63.);
+        float pixelAngle=2.*blend.tanHalfFov/float(textureSize(scene,0).y);
+        float footprint=pixelAngle*(z/along)/max(.08,abs(ray.z));
+        background=waterLight(pWorld,ray,n,floor(packed/64.)/31.,hit,mod(packed,64.)/63.,footprint);
         if(lighting.truck.w>0. || lighting.lantern[0].position.w>0.) {
             background+=.16*(truckLight(pWorld,n)+lanternLight(pWorld,n));
         }

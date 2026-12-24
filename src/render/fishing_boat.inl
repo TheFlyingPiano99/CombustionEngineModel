@@ -6,6 +6,8 @@ Vector3 EngineScene::boatPosition() const {
     return p;
 }
 
+static std::optional<float> pickSurface(Vector3 eye,Vector3 direction,std::span<const EngineSceneVertex> vertices);
+
 std::optional<float> EngineScene::pickBoat(Vector3 eye, Vector3 direction) const {
     if(boat.aboard || truck.driving) return {};
     return pickMesh(eye,direction,boatStart,boatEnd);
@@ -32,6 +34,19 @@ std::optional<EngineScene::FlightHit> EngineScene::pickFlightTarget(Vector3 eye,
     // follow them. Use the actual meshes so open doors remain clickable through.
     test(FlightTarget::hangar,0,boatStart);
     test(FlightTarget::hangar,hangarStart,meshVertexCount);
+    // Test the same captured geometry even when only the card is drawn.
+    for(int card=hangarCard;card<=boatCard;++card) if(!batches[card].empty()) {
+        const auto& item=batches[card].front();
+        const auto p=item.positionAngle;
+        const auto back=MatrixRotateZ(-p.w);
+        const auto& src=captures[card-hangarCard];
+        if(!src) continue;
+        const auto hit=pickSurface(Vector3Transform(Vector3Subtract(eye,{p.x,p.y,p.z}),back),
+                                   Vector3Transform(direction,back),src->mesh);
+        if(hit && (!closest || *hit<closest->distance))
+            closest=FlightHit{card==hangarCard ? FlightTarget::hangar : card==truckCard ? FlightTarget::truck :
+                              FlightTarget::boat,*hit};
+    }
     return closest;
 }
 
@@ -47,7 +62,10 @@ void EngineScene::takeControl(FlightTarget target) {
 }
 
 std::optional<float> EngineScene::pickMesh(Vector3 eye,Vector3 direction,size_t first,size_t end) const {
-    if(first==end) return {};
+    return pickSurface(eye,direction,std::span(vertices).subspan(first,end-first));
+}
+
+static std::optional<float> pickSurface(Vector3 eye,Vector3 direction,std::span<const EngineSceneVertex> vertices) {
     // Ray/triangle intersection on click only. Empty space under the awning
     // and around the mast must not behave like an invisible boarding panel.
     const auto distance = [&](std::size_t i) {
@@ -65,7 +83,7 @@ std::optional<float> EngineScene::pickMesh(Vector3 eye,Vector3 direction,size_t 
         return v >= 0 && u+v <= 1 ? Vector3DotProduct(ac, q) / det : 0.f;
     };
     float nearest = std::numeric_limits<float>::infinity();
-    for (auto i = first; i < end; i += 3) {
+    for (size_t i=0;i<vertices.size();i+=3) {
         const float t = distance(i);
         if (t > 0) nearest = std::min(nearest,t);
     }
@@ -180,7 +198,7 @@ void EngineScene::buildFishingBoat(Mesh& mesh) {
 
     // Beyond the lantern's reach the engine is a few pixels across.
     // Keep the hull, rigging and motor silhouette, not the internal fittings.
-    if(Vector3Distance(observer,boatPosition())>125*unitsPerMeter) {
+    if(captures[boatCard-hangarCard] && Vector3Distance(observer,boatPosition())>125*unitsPerMeter) {
         block(mesh,{-2.03f,0,.65f},{.16f,.14f,.16f},dark);
         place(first,boat.rotation(),boatPosition());
         return;
@@ -247,6 +265,7 @@ void EngineScene::buildFishingBoat(Mesh& mesh) {
         tube(mesh,meters(x+.04f,y,z),meters(x+.039f,y,z),.87f*r,.87f*r,{.016f,.011f,.009f,0});
     }
 
+    if(!captures[boatCard-hangarCard]) capture(boatCard,std::span(mesh).subspan(first));
     fishingGear(mesh,fishing,boat);
     const auto pose=boat.rotation();
     const auto origin=boatPosition();

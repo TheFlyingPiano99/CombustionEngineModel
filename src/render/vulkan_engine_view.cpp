@@ -323,6 +323,7 @@ struct VulkanEngineView::Impl {
     void* plantMapped=nullptr;
     std::future<float> plantBake;
     std::uint64_t bakeGeneration=0;
+    EngineScene::CardSources bakingObjects{};
     BakeClock::time_point nextBake{};
     float plantUp=0, pendingUp=0;
     int activePlants=0, nextPlantLayer=-1;
@@ -330,6 +331,7 @@ struct VulkanEngineView::Impl {
     vk::UniqueDeviceMemory mapMemory;
     vk::UniqueBuffer mapBuffer;
     world::MapWindow uploadedMaps{};
+    bridge_layout::RoadPaintWindow uploadedPaint{};
     world::HorizonWindow horizonMaps{}, uploadedHorizon{};
     static constexpr std::size_t mapBytes = world::MapTile::slotWords*sizeof(std::uint32_t);
     static constexpr std::size_t coverBytes = world::MapTile::coverWords*sizeof(std::uint32_t);
@@ -2251,8 +2253,9 @@ struct VulkanEngineView::Impl {
     void startPlantBake(float up) {
         bakeGeneration=scene.worldClock().generation();
         nextBake=BakeClock::now()+PlantAtlas::interval;
-        plantBake=std::async(std::launch::async,[dst=plantMapped,up] {
-            const auto atlas=EngineScene::foliageAtlas(EngineScene::sceneryModels(),up);
+        bakingObjects=scene.cardSources();
+        plantBake=std::async(std::launch::async,[dst=plantMapped,up,objects=bakingObjects] {
+            const auto atlas=EngineScene::foliageAtlas(EngineScene::sceneryModels(),up,objects);
             std::memcpy(dst,atlas.pixels.data(),atlas.pixels.size()*sizeof(EngineScene::CardPixel));
             return atlas.lightUp;
         });
@@ -2310,7 +2313,7 @@ struct VulkanEngineView::Impl {
         // A manual jump can change the light source without changing its
         // elevation. Never publish an obsolete bake, even mid-upload. Wait
         // asynchronously for the staging writer and coalesce further jumps.
-        if(bakeGeneration!=scene.worldClock().generation()) {
+        if(bakeGeneration!=scene.worldClock().generation() || bakingObjects!=scene.cardSources()) {
             if(plantBake.valid()) {
                 if(plantBake.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return;
                 plantBake.get();
@@ -3129,7 +3132,8 @@ struct VulkanEngineView::Impl {
                 const float d2=Vector3DistanceSqr(rayEye,{p.x,p.y,z});
                 closest=std::min(closest,d2);
                 farthest=std::max(farthest,d2);
-                if(grass) extent=std::max(extent,32*test_stand::unitsPerMeter+
+                if(i==EngineScene::signPost || i==EngineScene::signCard) extent=5*test_stand::unitsPerMeter;
+                else if(grass) extent=std::max(extent,32*test_stand::unitsPerMeter+
                     std::max({std::abs(s.y-z),std::abs(s.z-z),std::abs(s.w-z)}));
                 else extent=std::max(extent,2*(std::abs(s.x)+std::abs(s.y)+std::abs(s.z)));
             }
@@ -3138,7 +3142,8 @@ struct VulkanEngineView::Impl {
             // Grass receives light and shadows in the colour pass only.
             // Leave all its beam and cascade counts at zero, even nearby.
             if(grass || (sun.z<=0 && !local) || i==EngineScene::roadStripe ||
-               (i>=EngineScene::deckCard && i<=EngineScene::steelCard) || i==EngineScene::crossingCard) {
+               (i>=EngineScene::deckCard && i<=EngineScene::steelCard) || i==EngineScene::crossingCard ||
+               (i>=EngineScene::signPost && i<=EngineScene::boatCard)) {
                 dst=std::copy(batch.begin(),batch.end(),dst);
                 continue;
             }
@@ -3478,6 +3483,9 @@ struct VulkanEngineView::Impl {
                     workshop::surface(workshop::Station::desk, stand, floor),
                     workshop::surface(workshop::Station::radio, stand, floor)};
         scene.setTerrainQuality(adaptiveRange.quality());
+        auto objectRanges=scenery;
+        objectRanges.quality=adaptiveRange.quality();
+        scene.setObjectRanges(objectRanges);
         scene.setObserver(freeCamera ? freeEye : scene.truck.driving ? scene.truckPosition() :
                           scene.boat.aboard ? scene.boatPosition() :
                           cameraReady ? rayEye : Vector3{});
@@ -3674,7 +3682,8 @@ struct VulkanEngineView::Impl {
         // across frames instead of copying it through the moving scene mesh.
         const auto& terrain = scene.terrainVertices();
         const auto& maps = scene.getMapWindow();
-        if (uploadedMaps != maps || uploadedHorizon != horizonMaps || uploadedAirports!=airports.tiles ||
+        const auto& paint=scene.roadPaint();
+        if (uploadedMaps != maps || uploadedPaint!=paint || uploadedHorizon != horizonMaps || uploadedAirports!=airports.tiles ||
             uploadedAerial!=aerial || uploadedRoofs!=roofs) {
             auto* dst = static_cast<unsigned char*>(device->mapMemory(*mapMemory,0,atlasBytes));
             for(size_t i=0;i<aerial.size();++i) if(aerial[i]!=uploadedAerial[i]) {
@@ -3692,8 +3701,20 @@ struct VulkanEngineView::Impl {
                 uploadedRoofs[i]=roofs[i];
             }
             for (std::size_t i=0;i<maps.size();++i) {
-                if (uploadedMaps[i]==maps[i]) continue;
+                const bool changed=uploadedMaps[i]!=maps[i];
+                if(!changed && uploadedPaint[i]==paint[i]) continue;
                 auto* slot=dst+i*mapBytes;
+                using Paint=bridge_layout::RoadPaint;
+                std::span<uint32_t,Paint::capacity> words{reinterpret_cast<uint32_t*>(slot+coverBytes),Paint::capacity};
+                // A regrade need only update the sparse flag edits. Never
+                // apply cuts from a pending worker's previous tile version.
+                const auto& old=uploadedPaint[i];
+                const auto& patch=paint[i];
+                if(!changed) {
+                    if(old && old->source==maps[i]) old->restore(words);
+                    if(patch && patch->source==maps[i]) patch->apply(words);
+                    continue;
+                }
                 if (maps[i] && !maps[i]->surface.empty()) std::memcpy(slot,maps[i]->surface.data(),coverBytes);
                 else if (maps[i]) std::transform(maps[i]->cover.begin(),maps[i]->cover.end(),slot,
                     [](unsigned char c){ return c==world::MapTile::water ? 255 : int(c); });
@@ -3701,6 +3722,7 @@ struct VulkanEngineView::Impl {
                 if (maps[i] && !maps[i]->transport.empty()) {
                     const auto& routes=maps[i]->transport;
                     std::memcpy(slot+coverBytes,routes.data(),routes.size()*sizeof(std::uint32_t));
+                    if(patch && patch->source==maps[i]) patch->apply(words);
                 } else {
                     // Clearing the bin table makes all previous segment data unreachable.
                     std::memset(slot+coverBytes,0,world::mvt::Routes::header*sizeof(std::uint32_t));
@@ -3725,6 +3747,7 @@ struct VulkanEngineView::Impl {
             }
             device->unmapMemory(*mapMemory);
             uploadedMaps=maps;
+            uploadedPaint=paint;
             uploadedHorizon=horizonMaps;
         }
         const auto native=scene.nativeVertices();
@@ -3953,8 +3976,8 @@ struct VulkanEngineView::Impl {
             command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics,*pipelineLayout,0,lightingSet,{});
             command->bindVertexBuffers(0,*vertexBuffer,vk::DeviceSize(0));
             setRange(*pipelineLayout,far);
-            if(far && scene.workshopDetailed()) {
-                // Machinery, panels, and the engineer live within 300 m.
+            if(far && scene.workshopDetailed() && Vector3Length(rayEye)+60*test_stand::unitsPerMeter<split) {
+                // A distant workshop shell can straddle the depth split.
                 const auto first=uint32_t(scene.boatCasterStart());
                 const auto end=std::max(scene.vehicleCasterStart(),scene.vehicleCasterEnd());
                 command->draw(uint32_t(end)-first,1,first,0);
@@ -4278,7 +4301,11 @@ void VulkanEngineView::flyTo(world::Geodetic location) {
     if(remoteFlight()) impl->scene.setFlightOrigin(std::nullopt);
     const auto local=impl->scene.terrainFrame().toLocal(location);
     constexpr float u=test_stand::unitsPerMeter;
-    if (std::hypot(local.east_m,local.north_m,local.up_m)<world::StreamPolicy{}.localRadius_m) {
+    // Keep the workshop coordinate frame while its billboard can be in
+    // range, including later increases to the adaptive draw distance.
+    const double localRange=std::max(world::StreamPolicy{}.localRadius_m,
+        double(std::min(impl->scenery.buildingBudget(),impl->scene.buildingRadiusLimit()/u)));
+    if (std::hypot(local.east_m,local.north_m,local.up_m)<localRange) {
         impl->freeEye = {local.east_m*u,local.north_m*u,120*u};
     } else {
         impl->scene.setFlightOrigin(location);

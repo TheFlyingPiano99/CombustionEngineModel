@@ -1,6 +1,7 @@
 #pragma once
 #include "world/planet_world.hpp"
 #include "world/airport.hpp"
+#include <algorithm>
 #include <bit>
 #include <charconv>
 #include <memory>
@@ -119,6 +120,9 @@ struct MapTile {
     // spatial index into the vector line segments (see engine_scene.frag).
     static constexpr int bins = 128, slotWords = 262144;
     static constexpr int coverWords = side*side/4;
+    // Keep room at the end of each transport slot for the renderer's
+    // partial-segment cuts at bridge approaches (not part of map data).
+    static constexpr int rampWords = 1024;
     std::vector<std::uint32_t> transport;
     unsigned roads = 0, rails = 0;
     struct Point { float x,y; };
@@ -135,6 +139,17 @@ struct MapTile {
         bool rail, tagged;
     };
     std::vector<Crossing> crossings;
+    struct Place { Point centre; std::string name; float radius; };
+    std::vector<Place> places;
+    struct TrafficSign {
+        enum Kind { yield,stop,speed,enter,exit,usSpeed };
+        Point centre,travel; // centreline anchor and incoming unit direction, tile axes
+        Kind kind;
+        unsigned width;
+        int limit=0; // signed mph if negative; zero selects the regional default
+        bool builtUp=false,boundarySpeed=false,motorway=false;
+    };
+    std::vector<TrafficSign> signs;
     struct RoadJunction {
         Point centre,along,out; // tile pixels, through and departing unit vectors
         unsigned width;        // departing road, metres
@@ -428,6 +443,10 @@ inline void building(MapTile& tile, const Path& path, float height,float bottom=
 
 // Index centerlines in small bins on the download worker. Keeping vectors
 // instead of painting the cover pixels preserves narrow rails at low altitude.
+struct RoadRule {
+    int direction=0,limit=0;
+    bool circle=false,motorway=false,ramp=false;
+};
 struct Routes {
     static constexpr int bins=MapTile::bins;
     static constexpr int header=bins*bins+2;
@@ -439,6 +458,11 @@ struct Routes {
     std::vector<std::vector<unsigned>> index=std::vector<std::vector<unsigned>>(bins*bins);
     std::vector<unsigned> segments;
     std::vector<unsigned> wayStarts;
+    std::unordered_map<unsigned,RoadRule> traffic;
+    RoadRule rule(unsigned offset) const {
+        auto it=traffic.find(offset);
+        return it==traffic.end() ? RoadRule{} : it->second;
+    }
     std::unordered_map<unsigned,int> routeLayers; // sparse, worker only
     unsigned entries=0;
     float metersPerPixel;
@@ -512,7 +536,7 @@ struct Routes {
     }
 
     void add(MapTile& tile, const Path& path, int width, bool rail, bool bridge, int& budget,
-             unsigned air=0,aviation::Paint paint={},int layer=0) {
+             unsigned air=0,aviation::Paint paint={},int layer=0,RoadRule flow={}) {
         wayStarts.push_back(unsigned(segments.size()));
         float along=0;
         const float reach=(width*.5f+1.f)/metersPerPixel;
@@ -530,10 +554,11 @@ struct Routes {
             if (x1<x0 || y1<y0) continue;
             const unsigned offset=header+unsigned(segments.size());
             // Reserve room for an optional two-bit apron/taxi/runway mask.
-            constexpr int limit=MapTile::slotWords-MapTile::coverWords-side*side/16;
+            constexpr int limit=MapTile::slotWords-MapTile::coverWords-side*side/16-MapTile::rampWords;
             const unsigned words=air ? 7 : 3;
             if (offset+words+entries>=limit) return;
             if(layer) routeLayers.emplace(offset,layer);
+            if(flow.direction || flow.limit || flow.circle || flow.motorway || flow.ramp) traffic.emplace(offset,flow);
             segments.insert(segments.end(),{pack(a),pack(b),unsigned(width)|(rail?256u:0u)|
                 (bridge?512u:0u)|air|(paint.unpaved ? soft : 0u)|(paint.lighted ? lighted : 0u)|
                 (unsigned(phase*256)<<16)});
@@ -627,6 +652,7 @@ struct Routes {
     // the existing segment bins before discarding the MVT layer tags.
     void findRoadJunctions(MapTile& tile) const {
         auto& sites=tile.roadJunctions;
+        tile.signs.clear();
         sites.clear();
         if(tile.roads<2) return;
         const auto& data=tile.transport;
@@ -643,13 +669,15 @@ struct Routes {
         const auto bin=[](float x){return std::min(int(x*bins/side),bins-1);};
         constexpr unsigned skip=256|runway|taxi;
         const float slack=std::min(.09f,.75f/metersPerPixel);
-        const auto endpoint=[&](unsigned branch,Point p,Point q) {
+        const auto endpoint=[&](unsigned branch,Point p,Point q,int travel) {
             if(p.x<0 || p.y<0 || p.x>side || p.y>side) return;
             const auto& cell=index[bin(p.y)*bins+bin(p.x)];
             if(cell.size()<2) return;
             const auto out=unit(sub(q,p));
             if(dot(out,out)<.99f) return;
             Point arms[2]{};
+            unsigned widths[2]{};
+            bool crosses=false,circle=false;
             float score[2]={.78f,.78f};
             const int z=layer(branch);
             for(unsigned k:cell) {
@@ -665,23 +693,39 @@ struct Routes {
                     if(dot(delta,delta)<=slack*slack) continue;
                     const auto d=unit(delta);
                     const float cosine=dot(d,out);
-                    if(cosine<-.78f) return; // the side road continues across
+                    if(cosine<-.78f) crosses=true;
                     const int i=d.x*out.y>d.y*out.x;
                     if(std::abs(cosine)<score[i]) {
                         arms[i]=d;
+                        widths[i]=data[k+2]&255;
+                        circle|=rule(k).circle;
                         score[i]=std::abs(cosine);
                     }
                 }
             }
-            if(dot(arms[0],arms[1])<-.78f)
-                sites.push_back({p,unit(sub(arms[1],arms[0])),out,data[branch+2]&255});
+            if(dot(arms[0],arms[1])>=-.78f) return;
+            const auto along=unit(sub(arms[1],arms[0]));
+            const unsigned width=data[branch+2]&255,major=std::min(widths[0],widths[1]);
+            if(!crosses) sites.push_back({p,along,out,width});
+            // Only the minor incoming leg yields. An X needs a real
+            // shared vertex; grade-separated ways never qualify.
+            const auto flow=rule(branch);
+            if((flow.direction && flow.direction!=travel) || flow.circle ||
+               (!circle && major<=width) || width>=14 || (data[branch+2]&512)) return;
+            const float sine=std::abs(along.x*out.y-along.y*out.x);
+            const float setBack=(major*.5f+2.f+.5f*width*std::abs(dot(out,along)))/std::max(.5f,sine);
+            const Point at{p.x+out.x*setBack/metersPerPixel,p.y+out.y*setBack/metersPerPixel};
+            using Sign=MapTile::TrafficSign;
+            if(p.x>=side || p.y>=side || tile.signs.size()>=4096) return;
+            const bool stop=!circle && (sine<.82f || (major>=11 && width<=9));
+            tile.signs.push_back({at,{-out.x,-out.y},stop ? Sign::stop : Sign::yield,width});
         };
         for(unsigned k=header;k<data.size();) {
             const auto flags=data[k+2];
             if(!(flags&skip)) {
                 const auto a=unpack(data[k]),b=unpack(data[k+1]);
-                endpoint(k,a,b);
-                endpoint(k,b,a);
+                endpoint(k,a,b,-1);
+                endpoint(k,b,a,1);
             }
             k+=flags&(taxi|runway) ? 7 : 3;
         }
@@ -819,6 +863,7 @@ struct Feature {
     Reader geometry{};
     int type=0, extent=0, rank=0, admin=0, width=0, routeLayer=0;
     bool bridge=false,tunnel=false,hidden=false;
+    RoadRule flow;
     float height=0,renderHeight=0,levels=0,bottom=0;
     MapTile::BuildingUse use=MapTile::BuildingUse::unknown;
 };
@@ -867,6 +912,23 @@ inline void visitLayer(Reader input,auto accept,auto visit) {
                         f.use=use;
                 }
                 else if (k=="surface") f.surface=v.text;
+                else if(k=="oneway") {
+                    if(v.text=="-1" || v.number==-1) f.flow.direction=-1;
+                    else if(v.text=="yes" || v.text=="1" || v.number==1) f.flow.direction=1;
+                } else if(k=="junction" && v.text=="roundabout") f.flow.circle=true;
+                else if(k=="ramp" && (v.number==1 || v.text=="yes" || v.text=="1")) f.flow.ramp=true;
+                else if(k=="maxspeed") {
+                    int speed=0;
+                    if(!v.text.empty()) {
+                        const char* end=v.text.data()+v.text.size();
+                        const auto result=std::from_chars(v.text.data(),end,speed);
+                        if(result.ec!=std::errc{} || speed<=0 || speed>160) continue;
+                        const std::string_view suffix(result.ptr,end);
+                        if(suffix==" mph" || suffix=="mph") speed=-speed;
+                        else if(!suffix.empty() && suffix!=" km/h") continue;
+                    } else if(v.number>0 && v.number<=160) speed=int(v.number);
+                    if(speed>=-100 && speed<=160) f.flow.limit=speed;
+                }
                 else if (k=="layer" && name=="transportation") {
                     if(!v.text.empty()) std::from_chars(v.text.data(),v.text.data()+v.text.size(),f.routeLayer);
                     else if(v.number>=-100 && v.number<=100) f.routeLayer=int(v.number);
@@ -903,8 +965,8 @@ inline void visitLayer(Reader input,auto accept,auto visit) {
                     }
                 }
                 else if (k=="name" || k=="housenumber") f.local=v.text;
-                else if (k=="name:latin") f.latin=v.text;
-                else if (k=="name:en") f.english=v.text;
+                else if (k=="name:latin" || (name=="place" && k=="name_int" && f.latin.empty())) f.latin=v.text;
+                else if (k=="name:en" || (name=="place" && k=="name_en")) f.english=v.text;
                 else if (k=="ref") f.ref=v.text;
                 else if (k=="icao") f.icao=v.text;
                 else if (k=="iata") f.iata=v.text;
@@ -972,6 +1034,70 @@ struct Ground {
     }
 };
 
+// Sample land-use and building density on the tile worker, before the
+// scratch zoning raster is released. Require sustained development on
+// one side and open land on the other, not the edge of a single garden.
+inline void signLimits(MapTile& tile,const Routes& routes,const Ground& ground) {
+    using Sign=MapTile::TrafficSign;
+    if(!tile.roads) return;
+    const auto& data=tile.transport;
+    const float scale=routes.metersPerPixel;
+    const auto urban=[&](Point p) {
+        const int x=std::clamp(int(p.x),0,side-1),y=std::clamp(int(p.y),0,side-1);
+        return ground.paved(y*side+x);
+    };
+    for(unsigned k=0;k<routes.segments.size() && tile.signs.size()<4096;) {
+        const unsigned at=k+Routes::header,flags=data[at+2],width=flags&255;
+        k+=(flags&(Routes::taxi|Routes::runway)) ? 7 : 3;
+        if(flags&(256|512|Routes::taxi|Routes::runway|Routes::soft)) continue;
+        const auto flow=routes.rule(at);
+        if(flow.circle || ((width<9 || flow.ramp) && !flow.limit)) continue;
+        const auto a=Routes::unpack(data[at]),b=Routes::unpack(data[at+1]);
+        const float dx=b.x-a.x,dy=b.y-a.y,len=std::hypot(dx,dy)*scale;
+        if(len<5) continue;
+        const Point d{dx*scale/len,dy*scale/len};
+        const auto point=[&](float t){return Point{a.x+t*dx/len,a.y+t*dy/len};};
+        const auto inside=[](Point p){return p.x>=0 && p.x<side && p.y>=0 && p.y<side;};
+        const auto add=[&](Point p,int sign,Sign::Kind kind,bool town,bool boundarySpeed=false) {
+            if(!inside(p) || (flow.direction && flow.direction!=sign) || tile.signs.size()>=4096) return;
+            tile.signs.push_back({p,{d.x*sign,d.y*sign},kind,width,flow.limit,town,boundarySpeed,flow.motorway});
+        };
+        bool boundary=false;
+        if(width>=9 && !flow.motorway && !flow.ramp && (ground.bins || !ground.zones.empty())) {
+            // Include end vertices: road features often split at the town line.
+            const int count=1+int(len/18);
+            for(int j=0;j<=count;++j) {
+                const float t=len*j/count;
+                if(!inside(point(t-90)) || !inside(point(t+90))) continue;
+                const bool before=urban(point(t-10)),after=urban(point(t+10));
+                if(before==after || before!=urban(point(t-45)) || before!=urban(point(t-90)) ||
+                   after!=urban(point(t+45)) || after!=urban(point(t+90))) continue;
+                float lo=t-10,hi=t+10;
+                for(int n=0;n<5;++n) {
+                    const float mid=.5f*(lo+hi);
+                    if(urban(point(mid))==before) lo=mid; else hi=mid;
+                }
+                const float line=.5f*(lo+hi);
+                const int in=after ? 1 : -1;
+                add(point(line),in,Sign::enter,true);
+                add(point(line),-in,Sign::exit,false);
+                add(point(line+in*18),in,Sign::speed,true,true);
+                add(point(line-in*18),-in,Sign::speed,false,true);
+                boundary=true;
+                j+=int(120.f*count/len);
+            }
+        }
+        // Repeaters on long stretches, not at every tessellation vertex.
+        if(!boundary && (flow.limit || len>=(width>=10 ? 125.f : 220.f))) {
+            for(float t=std::min(24.f,len*.3f);t<len;t+=650.f) {
+                add(point(t),1,Sign::speed,urban(point(t)));
+                if(!flow.motorway || flow.direction<0)
+                    add(point(len-t),-1,Sign::speed,urban(point(len-t)));
+            }
+        }
+    }
+}
+
 // Both map resolutions paint the same dry materials. Water has higher
 // scan-conversion priority; concrete is assigned only after finishWater.
 inline void paintLand(MapTile& tile,Ground& ground,const Feature& feature,int& budget) {
@@ -1002,13 +1128,26 @@ inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,Groun
         if(detailOnly) return name=="building" || name=="aeroway";
         return name=="water" || name=="waterway" || name=="building" || name=="landcover" ||
                name=="landuse" || name=="park" || name=="transportation" ||
-               name=="aeroway" || name=="aerodrome_label";
+               name=="aeroway" || name=="aerodrome_label" || name=="place";
     },[&](const Feature& feature) {
         const auto name=feature.layer,kind=feature.kind,subclass=feature.subclass;
         const int type=feature.type;
         const bool skip=feature.hidden || feature.tunnel, bridge=feature.bridge;
         const float height=feature.height;
         const bool transport=name=="transportation";
+        if(name=="place") {
+            const float radius=kind=="city" ? 18000.f : kind=="town" ? 7000.f : kind=="village" ? 3500.f : 0.f;
+            auto label=!feature.latin.empty() ? feature.latin : feature.local;
+            // Use an English label when the source has no Latin transcription.
+            if(!feature.english.empty() && std::ranges::none_of(label,[](unsigned char c){
+                return (c>='a' && c<='z') || (c>='A' && c<='Z');
+            })) label=feature.english;
+            if(type==1 && radius && !label.empty()) for(const auto& path:readPaths(feature.geometry,feature.extent,budget)) {
+                if(!path.empty() && tile.places.size()<256)
+                    tile.places.push_back({path.front(),std::string(label.substr(0,128)),radius});
+            }
+            return;
+        }
         if(name=="aerodrome_label" && type==1) {
             for(auto& path:readPaths(feature.geometry,feature.extent,budget)) {
                 auto p=path.front();
@@ -1040,16 +1179,21 @@ inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,Groun
         if (skip || (type!=3 && !(type==2 && (name=="waterway" || transport)))) return;
         int width=0;
         bool rail=false;
+        const auto s=feature.surface;
+        const bool dirt=s=="unpaved" || s=="gravel" || s=="dirt" || s=="ground" ||
+                        s=="grass" || s=="sand" || (s.empty() && kind=="track");
         if (transport) {
             if (type!=2) return;
             rail=kind=="rail" || kind=="minor_rail" || kind=="transit" || subclass=="rail"
                 || subclass=="light_rail" || subclass=="tram" || subclass=="narrow_gauge";
+            // Full carriageway metres. Width also breaks ties between
+            // overlapping road classes in the terrain shader.
             if (rail) width=4;
-            else if (kind=="motorway" || kind=="trunk") width=12;
-            else if (kind=="primary" || kind=="secondary") width=9;
-            else if (kind=="tertiary" || kind=="busway") width=7;
-            else if (kind=="minor" || kind=="residential" || kind=="street") width=6;
-            else if (kind=="service" || kind=="track") width=4;
+            else if (kind=="motorway" || kind=="trunk") width=14;
+            else if (kind=="primary" || kind=="secondary") width=11;
+            else if (kind=="tertiary" || kind=="busway") width=10;
+            else if (kind=="minor" || kind=="residential" || kind=="street") width=dirt ? 6 : 9;
+            else if (kind=="service" || kind=="track") width=dirt ? 4 : 7;
             else return;
         } else if (name!="water" && name!="waterway" && name!="building") {
             paintLand(tile,ground,feature,budget);
@@ -1057,11 +1201,10 @@ inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,Groun
         }
         const auto paths=readPaths(feature.geometry,feature.extent,budget);
         if (transport) {
-            const auto s=feature.surface;
-            const bool dirt=!rail && (s=="unpaved" || s=="gravel" || s=="dirt" || s=="ground" ||
-                                      s=="grass" || s=="sand" || (s.empty() && kind=="track"));
+            auto flow=feature.flow;
+            flow.motorway=kind=="motorway"; // trunks have the same mesh width, not the same rules
             for (const auto& path:paths)
-                routes.add(tile,path,width,rail,bridge,budget,0,{.unpaved=dirt},feature.routeLayer);
+                routes.add(tile,path,width,rail,bridge,budget,0,{.unpaved=!rail && dirt},feature.routeLayer,flow);
         } else if (name=="building") {
             auto use=feature.use;
             if(use==MapTile::BuildingUse::unknown) use=buildingUse(subclass);
@@ -1159,6 +1302,7 @@ inline MapData decodeMap(TileKey key, std::string_view bytes,bool detailOnly=fal
             tile->surface[i]=static_cast<unsigned char>(material |
                 ((cover==MapTile::water ? 32+d : 31-d)<<2));
         }
+        signLimits(*tile,routes,ground);
         routes.crossings(*tile,budget);
         return valid ? tile : MapData{};
     } catch (const std::exception&) { return {}; }

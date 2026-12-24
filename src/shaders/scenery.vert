@@ -19,7 +19,7 @@ layout(location=1) out vec3 worldNormal;
 layout(location=2) out vec4 surfaceColor;
 layout(location=3) flat out uint buildingID;
 layout(location=4) flat out int buildingSlot;
-layout(location=5) flat out vec3 cardGrid; // long/short bay counts, storeys
+layout(location=5) flat out vec3 cardGrid; // cards: counts; walls: bay count and bay size in metres
 
 // Bearing in the model's frame. View 0 looks from -Y, increasing toward
 // +X. Keep the fractional sector to blend adjacent captures at the seam.
@@ -230,10 +230,64 @@ void levelCrossing() {
     projectVertex();
 }
 
+// Local +X is the driver's right and -Y is the face of the plate.
+// In the distance the same payload drives a single cylindrical card.
+void roadSign() {
+    float c=cos(positionAngle.w),s=sin(positionAngle.w);
+    vec3 X=vec3(c,s,0),Y=vec3(-s,c,0),Z=vec3(0,0,1);
+    float unit=camera.wind.w;
+    if(material.a==-23.) {
+        worldPosition=positionAngle.xyz+unit*(mat3(X,Y,Z)*position);
+        worldNormal=mat3(X,Y,Z)*normal;
+        surfaceColor=vec4(material.rgb,0);
+    } else {
+        uvec4 data=floatBitsToUint(sizeTint);
+        int kind=int(data.x>>24)-1,count=int(data.y>>24)-1;
+        float width=kind==3 || kind==4 ? .17+.12*float(max(count,4)) : .54;
+        vec3 delta=camera.eye.xyz-positionAngle.xyz;
+        float front=dot(-Y,delta);
+        vec2 uv=position.xz;
+        bool card=material.a==-25.;
+        if(card) {
+            vec3 right=length(delta.xy)>.001 ? normalize(vec3(-delta.y,delta.x,0)) : X;
+            float radius=max(.085,width*abs(dot(right,X)));
+            float z=1.30+position.z*1.36;
+            worldPosition=positionAngle.xyz+unit*(right*radius*position.x+Z*z);
+            uv=vec2(position.x,(z-2.)/.54);
+            front=dot(right,X);
+        } else {
+            worldPosition=positionAngle.xyz+unit*(X*position.x*width+Y*position.y+Z*(2.+.54*position.z));
+            front=material.x;
+        }
+        worldNormal=front<0. ? Y : -Y;
+        surfaceColor=vec4(uv,float(kind),float(count));
+        cardGrid=vec3(data.xyz&0xffffffu);
+        buildingID=data.w&0xffffffu;
+        buildingSlot=(card ? -9 : -7)-(front<0. ? 1 : 0);
+    }
+    projectVertex();
+}
+
 void main() {
     buildingID=0u;
     buildingSlot=-1;
     cardGrid=vec3(0.);
+    if(material.a<=-23.) { roadSign(); return; }
+    if(material.a==-22.) {
+        vec3 face=normalize(camera.eye.xyz-positionAngle.xyz);
+        vec3 right=length(face.xy)>.0001 ? normalize(vec3(-face.y,face.x,0)) : vec3(1,0,0);
+        float pitch=max(0.,face.z),yaw=positionAngle.w;
+        vec3 delta=right*position.x*sizeTint.x+cross(face,right)*position.z*
+                   (sizeTint.y*length(face.xy)+sizeTint.x*abs(face.z));
+        worldPosition=positionAngle.xyz+delta;
+        mat2 local=mat2(cos(yaw),sin(yaw),-sin(yaw),cos(yaw));
+        worldNormal=vec3(delta.xy*local/sizeTint.x,0);
+        surfaceColor=vec4(.5+.5*position.x,.5-.5*position.z,bearing(face.xy,yaw),pitch);
+        cardGrid=vec3(local[0],material.r);
+        buildingSlot=-6;
+        projectVertex();
+        return;
+    }
     if(material.a==-21.) {
         // Bound the projected sloping beam by a single camera-facing quad.
         // Pass relative coordinates to avoid subtracting two far positions.
@@ -261,7 +315,7 @@ void main() {
         grass(material.a==-13.);
         return;
     }
-    // Building parts above ground don't need the buried foundation skirt.
+    // Raised building parts have no ground-floor entrance or depth relief.
     bool elevated=sizeTint.w<0. && material.a!=-9.;
     float tint=.84+.32*sizeTint.w;
     if (scenePass==2u || scenePass==4u) {
@@ -284,8 +338,9 @@ void main() {
     } else {
         bool house=material.a==-6. || material.a==-5. || material.a==-14.;
         bool tower=material.a==-10. || material.a==-11. || material.a==-15.;
+        bool foundation=material.a==-6.5;
         float yaw=positionAngle.w;
-        if(house || tower) {
+        if(house || tower || foundation) {
             buildingSlot=int(round(yaw/16.));
             yaw-=16.*float(buildingSlot);
         }
@@ -297,19 +352,18 @@ void main() {
             p.z+=p.x*sizeTint.w;
             tint=1.;
         }
-        if(house || tower) {
+        if(house || tower || foundation) {
             buildingID=uint(elevated ? -1.-sizeTint.w : sizeTint.w) | (elevated ? 1u<<22 : 0u);
             tint=.88+.24*float(buildingID&1023u)/1023.;
-        }
-        float variation=float(buildingID&1023u)/1023.;
-        // Adjacent mapped parts often share a wall plane. Recess each
-        // shell by a stable few centimetres, including its caster geometry.
-        // Move whole rings together, never individual windows or faces.
-        if(house || tower) {
-            uint hash=buildingID*2654435761u ^ floatBitsToUint(sizeTint.z)*19349663u;
+            // Recess adjacent mapped parts by a stable few centimetres.
+            // Hash the footprint, not Z: the foundation is a different
+            // height but must meet the wall exactly, including in shadows.
+            uint hash=buildingID*2654435761u ^ floatBitsToUint(sizeTint.x)*19349663u
+                                            ^ floatBitsToUint(sizeTint.y)*73856093u;
             float inset=(.008+.032*float(hash>>16u)/65535.)*camera.wind.w;
             p.xy*=1.-min(vec2(.02),inset/max(sizeTint.xy,vec2(.0001)));
         }
+        float variation=float(buildingID&1023u)/1023.;
         uint region=(buildingID>>10)&15u,kind=(buildingID>>14)&7u;
         float bayWidth=tower ? 2.45 : kind==3u ? 2.25 : kind==4u ? 4.8 :
                        kind==2u ? 2.9 : 2.8+variation;
@@ -330,11 +384,10 @@ void main() {
             // Project the footprint, including its depth when viewed from
             // above, onto one eye-facing quad. The fragment pass cuts out
             // the silhouette and shades its roof and visible walls.
-            float skirt=elevated ? 0. : tower ? .04 : .20;
-            vec3 halfSize=vec3(sizeTint.xy,.5*(1.+skirt)*sizeTint.z);
+            vec3 halfSize=vec3(sizeTint.xy,.5*sizeTint.z);
             cardGrid=max(vec3(1.),round(vec3(2.*halfSize.xy,wallHeight)/
                          (camera.wind.w*vec3(bayWidth,bayWidth,storey))));
-            vec3 center=positionAngle.xyz+vec3(0,0,.5*(1.-skirt)*sizeTint.z);
+            vec3 center=positionAngle.xyz+vec3(0,0,halfSize.z);
             vec3 toEye=camera.eye.xyz-center;
             float range=max(length(toEye),.0001);
             vec3 facing=toEye/range;
@@ -362,7 +415,8 @@ void main() {
             gl_Position.z+=B*pull/(range-pull);
             return;
         }
-        float row=0.;
+        float floors=max(1.,round(wallHeight/(camera.wind.w*storey)));
+        float row=position.z*floors;
         if(tower) {
             // Vary setbacks, moving both edges of each terrace with their
             // matching storeys. The base still occupies the mapped footprint.
@@ -371,14 +425,9 @@ void main() {
             p.xy*=(1.-(1.-radius)*setback)/radius;
             // Both the glazing and the terrace share the exact same floor
             // line. Keep the top of the mechanical crown at mapped height.
-            float floors=max(1.,round(sizeTint.z/(material.r*storey)));
-            row=position.z*floors;
-            if(position.z>=0.) {
-                row=round(row);
-                p.z=row*sizeTint.z/floors;
-            }
+            row=round(row);
+            p.z=row*sizeTint.z/floors;
         }
-        if(elevated) p.z=max(0.,p.z);
         worldPosition=positionAngle.xyz+vec3(rotation*p.xy,p.z);
         vec3 n=normal/vec3(sizeTint.xy,verticalScale);
         if(material.a==-9.) n.x-=n.z*sizeTint.w;
@@ -406,13 +455,12 @@ void main() {
             if(tower) halfWidth*=1.-(1.-radius)*mix(.25,1.15,variation);
             float bays=max(1.,round(2.*halfWidth/(material.r*bayWidth)));
             float column=.5+.5*(endWall ? position.y : position.x)/radius;
-            if(!tower) row=position.z*max(1.,round(wallHeight/(material.r*storey)));
-            if(elevated) row=max(0.,row);
             // Integer local face IDs don't change with perspective, mesh
             // LOD or the orientation of a building in world coordinates.
             uint face=endWall ? (normal.x>0. ? 0u : 1u) : (normal.y>0. ? 2u : 3u);
             buildingID|=face<<23;
-            surfaceColor=vec4(column*bays,row,bays,tower ? -6.25 : -6.);
+            cardGrid=vec3(bays,2.*halfWidth/(material.r*bays),wallHeight/(material.r*floors));
+            surfaceColor=vec4(column*bays,row,0.,tower ? -6.25 : -6.);
         }
     }
     projectVertex();

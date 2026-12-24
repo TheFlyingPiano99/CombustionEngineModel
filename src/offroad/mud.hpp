@@ -14,6 +14,7 @@ public:
         // On mapped water height is the bed, not the free surface.
         float waterDepth=0;
         bool nearWater=false;
+        float gravel=0, puddleDepth=0; // gravel fraction and standing rain (m)
     };
     struct Cell {
         int x = 0, y = 0;
@@ -27,29 +28,55 @@ public:
     static constexpr float density_kgpm3 = 1650, yieldStress_Pa = 45000, cohesion_Pa = 11500;
     static constexpr float internalFrictionAngle_rad = .46f, thixotropyTime_s = 18;
 
-    // Metre-space height field; its analytic gradient is used in engine_scene.frag.
-    static float roughness(float x,float y) {
-        return .022f*std::sin(.85f*x+1.31f*y)*std::sin(1.76f*x-.63f*y)
-             + .008f*std::sin(3.41f*x+2.17f*y);
-    }
-    static float moisture(float x, float y, float rain) {
-        // Also used by the near-field surface painter.
-        const float hollows = std::sin(.23f*x + .18f*y) * std::cos(.29f*y - .07f*x);
-        return std::clamp(.39f + .47f*hollows + .10f*std::sin(.77f*x-.38f*y) + .28f*rain, .08f, 1.f);
-    }
-    // One stable draw per positive sin(u)*cos(v) hollow, not per pixel
-    // or tire sample. The two phase indices change only on dry ridges.
-    // Keep the unsigned hash identical to puddleSite in engine_scene.frag.
-    static bool puddleSite(float x,float y) {
-        const float u=.23f*x+.18f*y,v=.29f*y-.07f*x;
-        const auto band=[](float phase){return std::uint32_t(int(std::floor(phase/6.2831853f+.25f)));};
-        auto h=band(u+v)*0x9e3779b9u+band(u-v)*0x85ebca6bu+0x68bc21ebu;
+private:
+    // Same rotated, metre-space lattices and unsigned arithmetic as the
+    // terrain shader. No tile-local seeds: crossing a tile cannot reset it.
+    static std::uint32_t hash(int x,int y,std::uint32_t seed) {
+        auto h=std::uint32_t(x)*0x9e3779b9u+std::uint32_t(y)*0x85ebca6bu+seed;
         h=(h^(h>>16))*0x7feb352du;
         h=(h^(h>>15))*0x846ca68bu;
-        return (h^(h>>16))%20u==0;
+        return h^(h>>16);
     }
-    static float puddle(float x,float y,float saturation) {
-        return saturation>.77f && puddleSite(x,y) ? (saturation-.77f)*.50f : 0.f;
+    static float ease(float t) { return t*t*(3-2*t); }
+    static float noise(float x,float y,float a,float b,std::uint32_t seed,float* pools=nullptr) {
+        const float u=a*x+b*y,v=a*y-b*x;
+        const int i=int(std::floor(u)),j=int(std::floor(v));
+        const float s=ease(u-i),t=ease(v-j);
+        const auto h00=hash(i,j,seed),h10=hash(i+1,j,seed),h01=hash(i,j+1,seed),h11=hash(i+1,j+1,seed);
+        const auto blend=[&](auto value) {
+            return std::lerp(std::lerp(value(h00),value(h10),s),std::lerp(value(h01),value(h11),s),t);
+        };
+        // Independent high bits select 5% of basin sites. Interpolate the
+        // influence, not a thresholded mask with hard cell borders.
+        if(pools) *pools=blend([](unsigned h){return float((h>>16)%20u==0);});
+        return blend([](unsigned h){return float(h&65535u)*(2.f/65535.f)-1.f;});
+    }
+public:
+    // Signed shore units are sixteenths of a map pixel. The inner apron
+    // and submerged bed are gravel, fading to the native ground inland.
+    static float gravelFraction(float bank) {
+        return ease(std::clamp((bank+18.f)/14.f,0.f,1.f));
+    }
+    // Bounded to +/-32 mm. Different orientations and non-harmonic scales
+    // keep the suspension from being excited at one repeating frequency.
+    static float roughness(float x,float y) {
+        const float broad=noise(x,y,.31f,.17f,11);
+        const float mid=noise(x+.52f*broad,y-.41f*broad,.832f,-.126f,23);
+        const float fine=noise(x+.14f*mid,y+.226f*mid,1.43f,-1.16f,37);
+        return .018f*broad+.010f*mid+.004f*fine;
+    }
+    struct Moisture { float saturation,puddleDepth; };
+    static Moisture moisture(float x,float y,float rain) {
+        const float valley=noise(x,y,.039f,.019f,41);
+        const float edge=noise(x,y,.216f,.34f,53);
+        // Warp the middle scale with both the broad drainage pattern
+        // and local irregularities so neighbouring patches can merge.
+        float pools;
+        const float hollow=noise(x+5*valley,y+1.15f*edge,.106f,-.063f,67,&pools);
+        const float grain=noise(x,y,-.71f,.89f,79);
+        const float wet=std::clamp(.34f+.28f*rain+.27f*valley+.38f*hollow+.18f*edge+.065f*grain,.08f,1.f);
+        const float pool=ease(std::clamp((pools-.19f)/.50f,0.f,1.f));
+        return {wet,.5f*std::max(0.f,wet-.77f)*pool};
     }
     static int index(float metres) { return int(std::floor(metres/spacing)); }
     static unsigned slot(int x, int y) { return (unsigned(y)&(side-1))*side+(unsigned(x)&(side-1)); }

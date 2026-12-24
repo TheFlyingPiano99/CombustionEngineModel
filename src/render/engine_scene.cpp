@@ -15,6 +15,7 @@
 #include <numbers>
 #include <set>
 #include <string>
+#include <tuple>
 
 namespace {
     constexpr float tau = 2 * std::numbers::pi_v<float>;
@@ -24,6 +25,7 @@ namespace {
     constexpr Vector4 brass{0.70f, 0.395f, 0.11f, -.75f};
 
     using Mesh = std::vector<EngineSceneVertex>;
+    void wallPlateMesh(Mesh&,const std::vector<hangar::WallPlate>&);
     using Group = view_settings::XRayGroup;
     using Groups = view_settings::XRayGroups;
 
@@ -2399,13 +2401,21 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     if (renderWorkshop!=visible) terrainMeshDirty=true;
     renderWorkshop=visible;
     const float workshopDistance=Vector3Length(observer)/unitsPerMeter;
-    const bool detailed=visible && workshopDistance<300;
+    const bool detailed=visible && workshopDistance<objectRanges.buildingTransition();
     if (detailed!=detailedWorkshop) selectedTerrain=~std::uint64_t{};
     detailedWorkshop=detailed;
     // Keep the hangar silhouette and picking, but don't tessellate the
     // machinery, cables, cloth and particles inside it from across town.
     workshopInterior=detailed && workshopDistance<80;
-    const bool renderBoat=boat.layout && inRange(boatPosition());
+    if(capturedLaunch!=boat.layout) {
+        capturedLaunch=boat.layout;
+        captures[boatCard-hangarCard].reset();
+        selectedTerrain=~std::uint64_t{};
+    }
+    const bool renderBoat=boat.layout && inRange(boatPosition()) &&
+        Vector3Distance(observer,boatPosition())<objectRanges.transition(260)*unitsPerMeter;
+    if(renderBoat!=detailedBoat) selectedTerrain=~std::uint64_t{};
+    detailedBoat=renderBoat;
     if (workshopInterior) {
         // The lamp first: it casts no shadow of its own light.
         buildLamp(vertices, state);
@@ -2434,10 +2444,16 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     buildTerrain(frameSeconds);
     advanceCrossings(frameSeconds);
     boatStart = vertices.size();
-    if (renderBoat) buildFishingBoat(vertices);
+    if(renderBoat) buildFishingBoat(vertices);
+    else if(boat.layout && !captures[boatCard-hangarCard] && !remoteFlight()) {
+        Mesh snapshot;
+        buildFishingBoat(snapshot);
+    }
     boatEnd = vertices.size();
     const bool renderTruck=truck.engine && !sailingFrame && inRange(truckPosition()) &&
-                           Vector3Distance(observer,truckPosition())<450*unitsPerMeter;
+                           Vector3Distance(observer,truckPosition())<objectRanges.transition(350)*unitsPerMeter;
+    if(renderTruck!=detailedTruck) selectedTerrain=~std::uint64_t{};
+    detailedTruck=renderTruck;
     if(renderTruck) {
         const auto pad=meters(Car::homeX,Car::homeY,0);
         const float h=terrainHeightAt(pad);
@@ -2458,10 +2474,23 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
             vertices.insert(vertices.end(),parkedTruck.begin(),parkedTruck.end());
         }
         truckEnd=vertices.size();
+        if(!captures[truckCard-hangarCard])
+            capture(truckCard,std::span(vertices).subspan(truckStart),truckPosition(),truck.heading);
+    } else {
+        truckStart=truckEnd=boatEnd;
+        if(truck.engine && !captures[truckCard-hangarCard] && !remoteFlight()) {
+            Mesh snapshot;
+            buildTruck(snapshot);
+            capture(truckCard,snapshot,truckPosition(),truck.heading);
+            lighting.beams.clear();
+        }
     }
     hangarStart=vertices.size();
     if (workshopInterior) buildHangar(vertices, state);
-    else if(detailedWorkshop) vertices.insert(vertices.end(),hangarStatic.begin(),hangarStatic.end());
+    else if(detailedWorkshop) {
+        vertices.insert(vertices.end(),hangarStatic.begin(),hangarStatic.end());
+        wallPlateMesh(vertices,plates);
+    }
     propellerVertexStart = vertices.size();
     if (workshopInterior) getMovingPartTransforms(state, partTransforms);
     for (auto vertex : propellerVertices) {
@@ -2946,6 +2975,26 @@ float EngineScene::terrainIndex(float offset) const {
     return terrainCells/2+std::copysign(index,offset);
 }
 
+float EngineScene::foundationDepth(const Instance& building) const {
+    if(terrainMesh.empty()) return 0;
+    const auto p=building.positionAngle,s=building.sizeTint;
+    const float c=std::abs(std::cos(p.w)),sn=std::abs(std::sin(p.w));
+    const float rx=c*s.x+sn*s.y,ry=sn*s.x+c*s.y;
+    const auto cell=[&](float d) { return std::clamp(int(terrainIndex(d)),0,terrainCells-1); };
+    const int left=cell(p.x-gridCenter.x-rx),right=cell(p.x-gridCenter.x+rx);
+    const int bottom=cell(p.y-gridCenter.y-ry),top=cell(p.y-gridCenter.y+ry);
+    // The minimum of each rendered triangle bounds the entire surface,
+    // including hollows halfway along a long wall, not just its corners.
+    float low=p.z;
+    for(int y=bottom;y<=top;++y) for(int x=left;x<=right;++x) {
+        const int i=y*terrainCells+x;
+        const auto* v=terrainMesh.data()+6*i;
+        low=std::min({low,v[0].position.z,v[1].position.z,v[2].position.z,v[5].position.z});
+        if(nativeTerrain) low=std::min(low,nativeTerrain->cellFloor[i]);
+    }
+    return low<p.z ? p.z-low+.25f*unitsPerMeter : 0.f;
+}
+
 namespace {
 // Pull valid samples into successively smaller grids, then interpolate back
 // only into holes. A few relaxation sweeps at each scale meet the measured
@@ -3083,7 +3132,11 @@ void EngineScene::submitTerrain(float elapsed,TerrainJob job) {
         for(auto& cache:b.grassCaches) cache.masks.clear();
     b.terrainEpoch=terrainEpoch;
     b.terrainCenter=terrainCenter;
-    b.flightFrame=terrainFrame();
+    // Preserve frame identity too: a borrowed local frame must not look
+    // like a remote search flight and repopulate the real hangar footprint.
+    b.planetWorld.setLocation(getGlobalLocation());
+    b.flightFrame=flightFrame;
+    b.sailingFrame=sailingFrame;
     b.observer=observer;
     b.renderWorkshop=renderWorkshop;
     b.hall=hall;
@@ -3155,6 +3208,8 @@ void EngineScene::publishTerrain() {
     selectedTerrain=~std::uint64_t{};
     if(b.terrainJob==TerrainJob::bridges) {
         std::swap(bridges,b.bridges);
+        rampPaint.swap(b.rampPaint);
+        roadSigns.swap(b.roadSigns);
         std::swap(crossingSites,b.crossingSites);
         truckDecks.clear();
         barriers.clear();
@@ -3179,6 +3234,8 @@ void EngineScene::publishTerrain() {
     std::swap(trees,b.trees);
     std::swap(treePatches,b.treePatches);
     std::swap(bridges,b.bridges);
+    rampPaint.swap(b.rampPaint);
+    roadSigns.swap(b.roadSigns);
     std::swap(crossingSites,b.crossingSites);
     grassCaches.swap(b.readyGrass);
     terrainCells=b.terrainCells;
@@ -3349,6 +3406,8 @@ void EngineScene::buildTerrain(float frameSeconds) {
     houses.clear();
     towers.clear();
     for(auto& batch:bridges) batch.clear();
+    rampPaint={};
+    roadSigns.clear();
     crossingSites.clear();
     truckDecks.clear();
     barriers.clear();
@@ -3760,7 +3819,7 @@ void EngineScene::buildMapObjects(bool buildingsOnly) {
             const float d2=dx*dx+dy*dy;
             const float radius=house ? buildingRadius : treeRadius;
             if (radius<=0 || d2>radius*radius) return;
-            if (renderWorkshop) {
+            if (!remoteFlight() && !sailingFrame) {
                 const float margin=house ? .5f*parentWidth*std::hypot(house->length,house->width) : 4.f;
                 if(std::abs(p.x-Car::homeX*unitsPerMeter)<(6+margin)*unitsPerMeter &&
                    std::abs(p.y-Car::homeY*unitsPerMeter)<(4+margin)*unitsPerMeter) return;
@@ -3784,7 +3843,7 @@ void EngineScene::buildMapObjects(bool buildingsOnly) {
                     {x*parentWidth*.5f*unitsPerMeter,y*parentWidth*.5f*unitsPerMeter,
                      (style.height-house->bottom)*unitsPerMeter,style.identity(seed,house->bottom>0)}});
                 const float pad=.6f*(x+y)*parentWidth*unitsPerMeter;
-                const auto lower=Vector3Subtract(p,{pad,pad,.2f*style.height*unitsPerMeter});
+                const auto lower=Vector3Subtract(p,{pad,pad,pad});
                 const auto upper=Vector3Add(p,{pad,pad,style.height*unitsPerMeter});
                 const bool first=houses.size()+towers.size()==firstHouse+firstTower+1;
                 lo=first ? lower : Vector3Min(lo,lower);
@@ -3830,7 +3889,8 @@ void EngineScene::buildMapObjects(bool buildingsOnly) {
                 if (map->nearRoute(px,py)) continue;
                 const auto jitter=[](unsigned value){return .25f+.5f*float(value&255)/255.f;};
                 const float tx=px+jitter(bits>>16), ty=py+jitter(bits>>24);
-                if (world::waterCoverage(mapWindow,*map,tx,ty)<.5f) place(tx/side,ty/side,nullptr,bits);
+                const float bank=(world::waterCoverage(mapWindow,*map,tx,ty)-.5f)*63;
+                if (Mud::gravelFraction(bank)<.5f) place(tx/side,ty/side,nullptr,bits);
             }
             if (trees.size()==first) continue;
             treePatches.push_back({first,trees.size()-first,{},0});
@@ -3839,6 +3899,7 @@ void EngineScene::buildMapObjects(bool buildingsOnly) {
     }
 }
 
+#include "traffic_signs.inl"
 #include "bridges.inl"
 #include "level_crossings.inl"
 
@@ -3885,12 +3946,40 @@ void EngineScene::selectScenery(Vector3 eye,view_settings::Scenery ranges,const 
         const auto d=Vector4Subtract(sides[i],grassPlanes[i]);
         changed|=d.x*d.x+d.y*d.y+d.z*d.z>.0025f;
     }
+    const float buildingRange=std::min(buildingRadiusLimit(),ranges.buildingReach()*unitsPerMeter);
+    // A stationary free camera can still see a moving or sinking vehicle.
+    // Refresh just these three entries inside the scenery reuse guard.
+    const auto selectObjects=[&] {
+        bool moved=false;
+        const auto object=[&](SceneryLod card,Vector3 pos,float yaw,float reach) {
+            const auto& src=captures[card-hangarCard];
+            auto& batch=batches[card];
+            if(!src || Vector3DistanceSqr(eye,pos)>=reach*reach) {
+                moved|=!batch.empty();
+                batch.clear();
+                return;
+            }
+            const auto p=Vector3Add(pos,Vector3Transform(src->centre,MatrixRotateZ(yaw)));
+            if(!batch.empty()) {
+                const auto old=batch.front().positionAngle;
+                if(std::abs(yaw-old.w)<.03f &&
+                   Vector3DistanceSqr(p,{old.x,old.y,old.z})<.25f*unitsPerMeter*unitsPerMeter) return;
+            }
+            batch.assign(1,Instance{{p.x,p.y,p.z,yaw},{src->radius,src->halfHeight,0,0}});
+            moved=true;
+        };
+        if(!planetOverview && !remoteFlight()) {
+            if(!sailingFrame && !detailedWorkshop) object(hangarCard,{},0,buildingRange);
+            const float reach=std::min(cameraRadius(),buildingRange);
+            if(!sailingFrame && truck.engine && !detailedTruck) object(truckCard,truckPosition(),truck.heading,reach);
+            if(boat.layout && !detailedBoat) object(boatCard,boatPosition(),boat.heading,reach);
+        }
+        return moved;
+    };
     if (!changed && selectedTerrain==terrainGeneration && lastRanges==ranges &&
         Vector3DistanceSqr(lastEye,eye)<4*unitsPerMeter*unitsPerMeter) {
-        if(gatesChanged) {
-            selectCrossings(eye);
-            ++instanceGeneration;
-        }
+        if(selectObjects() || gatesChanged) ++instanceGeneration;
+        if(gatesChanged) selectCrossings(eye);
         return;
     }
     const auto outside=[&](Vector3 p,float radius,float distance) {
@@ -3922,7 +4011,6 @@ void EngineScene::selectScenery(Vector3 eye,view_settings::Scenery ranges,const 
     selectedTerrain=terrainGeneration;
     ++instanceGeneration;
     for (auto& batch:batches) batch.clear();
-    const float buildingRange=std::min(buildingRadiusLimit(),ranges.buildingReach()*unitsPerMeter);
     const auto select=[&](std::span<const Instance> source,SceneryLod nearModel,
                           SceneryLod card,int fadeSlot=0) {
         const bool vegetation=nearModel==solidTree;
@@ -3936,23 +4024,31 @@ void EngineScene::selectScenery(Vector3 eye,view_settings::Scenery ranges,const 
             const float vertical=nearModel==detailedTower ? dz-std::clamp(dz,0.f,item.sizeTint.z) : dz;
             const float distance2=square(eye.x-p.x)+square(eye.y-p.y)+square(vertical);
             if (distance2>=range*range) continue;
+            const float transition=vegetation ? ranges.treeTransition() : ranges.buildingTransition();
+            int model=distance2<square(transition*unitsPerMeter) ? nearModel : card;
+            const float depth=model<=detailedTower && item.sizeTint.w>=0 ? foundationDepth(item) : 0.f;
             // Cull before copying city blocks into the upload and shadow
-            // partitions. Include the rotated eaves and foundation skirt;
+            // partitions. Include the rotated eaves and downhill supports;
             // nearby casters must survive a camera turn.
             if(!vegetation && viewProjection && distance2>square(nearby)) {
                 const auto size=item.sizeTint;
-                const float extent=1.2f*(size.x+size.y)+size.z;
+                const float extent=1.2f*(size.x+size.y)+std::max(size.z,depth);
                 if(distance2>square(nearby+extent) &&
                    outside({p.x,p.y,p.z},extent,std::sqrt(distance2))) continue;
             }
-            const float transition=vegetation ? ranges.treeTransition() : ranges.buildingTransition();
-            int model=distance2<square(transition*unitsPerMeter) ? nearModel : card;
             if(model==solidTree) model+=int(item.sizeTint.w);
             if(model==detailedHouse) model+=architecture::roofIndex(item.sizeTint.w);
             batches[model].push_back(item);
             // Only the GPU copy carries the arrival slot. Building yaw
             // lies in [-pi, 1.5*pi], leaving disjoint 16-radian bands.
             if(fadeSlot) batches[model].back().positionAngle.w+=16.f*fadeSlot;
+            if(depth>0) {
+                // Share the wall footprint, identity and arrival fade, but
+                // never add the below-grade band to a skyline instance.
+                auto base=batches[model].back();
+                base.sizeTint.z=depth;
+                batches[buildingBase].push_back(base);
+            }
         }
     };
     const auto now=std::chrono::steady_clock::now();
@@ -3996,15 +4092,8 @@ void EngineScene::selectScenery(Vector3 eye,view_settings::Scenery ranges,const 
             }
         }
     }
-    if (renderWorkshop && !detailedWorkshop) {
-        // Never keep a generic house or a separate foundation beneath
-        // the workshop card once the interactive mesh has gone away.
-        const auto center=meters(.5f*(hall.fore_m+hall.aft_m),0,hall.floor_m);
-        if (Vector3Distance(eye,center)<buildingRange)
-            batches[houseCard].push_back({{center.x,0,center.z,0},
-                {(.5f*(hall.fore_m-hall.aft_m))*unitsPerMeter,hall.halfWidth_m*unitsPerMeter,
-                 hall.eaves_m*unitsPerMeter,256.f}});
-    }
+    selectSigns(eye,ranges);
+    selectObjects();
 }
 
 #include "render/trees.inl"
@@ -4029,7 +4118,7 @@ Mesh buildingModel(architecture::Roof form) {
         }
     };
     auto edge=ring(1,1,1);
-    band(ring(1,1,-.2f),edge,facade);
+    band(ring(1,1,0),edge,facade);
     if(form==architecture::terrace) {
         const auto rim=ring(1,1,2);
         band(edge,rim,trim);
@@ -4101,7 +4190,14 @@ std::array<std::vector<EngineSceneVertex>,EngineScene::lodCount> EngineScene::sc
             return std::array<Vector3,4>{{{-r,-r,z},{r,-r,z},{r,r,z},{-r,r,z}}};
         };
         float radius=1.f;
-        auto base=ring(radius,-.04f);
+        auto base=ring(radius,0);
+        // Open-ended: the top rim meets the walls at z=0. No overlapping
+        // wall faces or horizontal slab fighting the terrain at grade.
+        const auto foot=ring(1,-1);
+        for(int i=0;i<4;++i) {
+            const int j=(i+1)%4;
+            quad(models[buildingBase],foot[i],foot[j],base[j],base[i],{.34f,.30f,.26f,-6.5f});
+        }
         const auto tier=[&](float top,float inset) {
             const auto upper=ring(radius,top),next=ring(inset,top);
             const Vector4 glass{unitsPerMeter,radius,0,-10};
@@ -4138,12 +4234,14 @@ std::array<std::vector<EngineSceneVertex>,EngineScene::lodCount> EngineScene::sc
     tube(crown,{0,0,0},{0,0,.52f},.074f,.04f,bark,false,4);
     tube(crown,{0,0,.57f},{0,0,.32f},.85f,0.f,bark,false,6);
     tube(crown,{0,0,.57f},{0,0,1},.85f,0.f,bark,false,6);
-    box(models[bridgeDeck],{},{1,1,1},{.205f,.218f,.23f,-9});
+    // Same linear albedos as transportation() in engine_scene.frag.
+    // Impostors below inherit the deck material without a tint.
+    box(models[bridgeDeck],{},{1,1,1},{.24f,.25f,.26f,-9});
     box(models[bridgePier],{},{1,1,1},{.56f,.52f,.45f,-9});
     box(models[bridgeSteel],{},{1,1,1},{.42f,.17f,.095f,-9});
     models[bridgeGuard]=models[bridgeSteel];
     box(models[bridgeRail],{},{1,1,1},{.53f,.57f,.59f,-9});
-    box(models[roadStripe],{},{1,1,1},{.92f,.78f,.42f,-9});
+    box(models[roadStripe],{},{1,1,1},{.94f,.83f,.56f,-9});
     for(auto [card,mesh]:{std::pair{deckCard,bridgeDeck},std::pair{pierCard,bridgePier},
                           std::pair{steelCard,bridgeSteel}}) {
         auto paint=models[mesh].front().material;
@@ -4151,6 +4249,9 @@ std::array<std::vector<EngineSceneVertex>,EngineScene::lodCount> EngineScene::sc
         quad(models[card],{-1,0,-1},{1,0,-1},{1,0,1},{-1,0,1},paint);
     }
     crossingModels(models[crossingGate],models[crossingCard]);
+    for(int i=hangarCard;i<=boatCard;++i)
+        quad(models[i],{-1,0,-1},{1,0,-1},{1,0,1},{-1,0,1},{float(i-hangarCard),0,0,-22});
+    trafficModels(models[signPost],models[signCard]);
     grassModels(models);
     return models;
 }
@@ -4906,8 +5007,9 @@ void EngineScene::refreshBarriers(Vector2 center,bool launch) {
         for(const auto& item:items) {
             const auto p=item.positionAngle,s=item.sizeTint;
             if(!near(p,trunk ? .38f*u : s.x+s.y)) continue;
-            barriers.push_back({p.x/u,p.y/u,(p.z+.5f*s.z)/u,std::cos(p.w),std::sin(p.w),
-                                trunk ? .19f : s.x/u,trunk ? .19f : s.y/u,.5f*s.z/u,0});
+            const float depth=trunk || s.w<0 ? 0.f : foundationDepth(item);
+            barriers.push_back({p.x/u,p.y/u,(p.z+.5f*(s.z-depth))/u,std::cos(p.w),std::sin(p.w),
+                                trunk ? .19f : s.x/u,trunk ? .19f : s.y/u,.5f*(s.z+depth)/u,0});
         }
     };
     for(const auto& patch:buildingPatches) if(near(patch.center,patch.radius)) {
@@ -5481,20 +5583,19 @@ world::Geodetic EngineScene::locationAt(Vector3 position) const {
 }
 
 float EngineScene::waterDepthAt(Vector3 p) const {
-    bool nearBank;
-    return bottomDepth(locationAt(p),nearBank);
+    float bank;
+    return bottomDepth(locationAt(p),bank);
 }
 
-float EngineScene::bottomDepth(world::Geodetic geo,bool& nearBank) const {
-    nearBank=false;
+float EngineScene::bottomDepth(world::Geodetic geo,float& bank) const {
+    bank=-31.5f;
     const auto key=world::tileFor(geo,13);
     const auto& map=mapWindow[world::MapTile::slot(key)];
     if(!map || map->key!=key) return 0;
     constexpr int n=world::MapTile::side;
     const auto uv=world::tileUv(key,geo);
     const float u=float(uv[0]),v=float(uv[1]);
-    const float bank=(world::waterCoverage(mapWindow,*map,u*n,v*n)-.5f)*63;
-    nearBank=bank>=-20;
+    bank=(world::waterCoverage(mapWindow,*map,u*n,v*n)-.5f)*63;
     if(bank<0) return 0;
     const float cell=float(world::DepthTile::circumference*std::cos(geo.latitude_deg*std::numbers::pi/180)
                            /(world::tileSide(key.zoom)*n));
@@ -5680,6 +5781,8 @@ void EngineScene::resetTerrainFrame() {
     trees.clear();
     treePatches.clear();
     for(auto& batch:bridges) batch.clear();
+    rampPaint={};
+    roadSigns.clear();
     crossingSites.clear();
     gateStates.clear();
     barrierCenter.reset();
@@ -6287,6 +6390,28 @@ std::array<float, 3> EngineScene::cableEngineEnd(const EngineSceneState<float>& 
     return {p.x / unitsPerMeter, p.y / unitsPerMeter, p.z / unitsPerMeter};
 }
 
+void EngineScene::capture(SceneryLod card,std::span<const EngineSceneVertex> mesh,Vector3 position,float yaw) {
+    if(mesh.empty()) return;
+    auto source=std::make_shared<CardSource>();
+    source->mesh.assign(mesh.begin(),mesh.end());
+    const auto turn=MatrixRotateZ(-yaw);
+    Vector3 lo{1e9f,1e9f,1e9f},hi=Vector3Negate(lo);
+    for(auto& v:source->mesh) {
+        v.position=Vector3Transform(Vector3Subtract(v.position,position),turn);
+        v.normal=Vector3Transform(v.normal,turn);
+        lo=Vector3Min(lo,v.position);
+        hi=Vector3Max(hi,v.position);
+    }
+    source->centre=Vector3Lerp(lo,hi,.5f);
+    source->halfHeight=.51f*(hi.z-lo.z);
+    for(auto& v:source->mesh) {
+        v.position=Vector3Subtract(v.position,source->centre);
+        source->radius=std::max(source->radius,1.02f*std::hypot(v.position.x,v.position.y));
+    }
+    captures[card-hangarCard]=std::move(source);
+    selectedTerrain=~std::uint64_t{};
+}
+
 void EngineScene::resetHangar(const EngineSceneState<float>& state, float propellerDiameter_m) {
     hangarReady = true;
     hangarModel = state.model;
@@ -6303,6 +6428,10 @@ void EngineScene::resetHangar(const EngineSceneState<float>& state, float propel
     lamp.reset({stand.propellerHubX_m + 0.6f * r, 0.9f * r, anchorZ}, anchorZ - bulbZ);
 
     buildHangarStatic(state);
+    const auto size=hangarStatic.size();
+    wallPlateMesh(hangarStatic,plates);
+    capture(hangarCard,hangarStatic);
+    hangarStatic.resize(size);
 }
 
 void EngineScene::resetCables(const EngineSceneState<float>& state, float propellerDiameter_m) {

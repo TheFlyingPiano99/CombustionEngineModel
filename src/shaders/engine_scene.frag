@@ -45,6 +45,73 @@ float stencil(uint code,vec2 uv) {
     return float((rows[cell.y/4]>>((cell.y%4)*5+cell.x))&1u);
 }
 
+// The same enamel artwork is evaluated on the solid board and its
+// billboard. Codes 40..63 extend the runway stencil with Latin accents.
+float roadGlyph(uint code,vec2 p) {
+    if(code<=36u) return stencil(code,p);
+    if(code==37u) return float(abs(p.x)<.38 && abs(p.y)<.06);
+    if(code==38u) return float(abs(p.x)<.09 && abs(p.y-.38)<.13);
+    if(code==39u) return float(length(p-vec2(0,-.42))<.10);
+    const uint bases[24]=uint[](11,15,19,25,25,25,31,31,31,11,11,15,
+                                19,25,31,11,15,19,25,31,13,24,11,11);
+    uint k=code-40u;
+    if(p.y<.51) return stencil(bases[k],p);
+    p.y-=.67;
+    if(k==4u || k==7u || k==9u) return float(length(vec2(abs(p.x)-.24,p.y))<.105);
+    if(k==5u || k==8u) p.x=abs(p.x)-.23;
+    if(k>=10u && k<=14u) p.x=-p.x;
+    if(k>=15u && k<=19u) p.x=.18-abs(p.x);
+    return float(abs(p.x-p.y)<.11 && abs(p.y)<.115);
+}
+float boardText(vec2 p,int count,uvec4 words) {
+    float x=(p.x*.5+.5)*float(count);
+    if(x<0. || x>=float(count) || count==0) return 0.;
+    int i=int(x);
+    uint code=(words[i/4]>>(6*(i%4)))&63u;
+    return roadGlyph(code,vec2(1.25*(fract(x)-.5),p.y));
+}
+vec3 roadSignPaint() {
+    int kind=int(round(surfaceColor.z)),count=int(round(surfaceColor.w));
+    vec2 p=surfaceColor.xy,a=abs(p);
+    bool town=kind==3 || kind==4;
+    float w=town ? .17+.12*float(max(count,4)) : .54;
+    float edge=kind==0 ? max(p.y-.71,.8660254*a.x-.5*p.y-.47) :
+               kind==1 ? max(max(a.x,a.y),.7071068*(a.x+a.y))-.91 :
+               kind==2 ? length(p)-.91 : max((a.x-(town ? .98 : .72))*w/.54,a.y-(town ? .69 : .94));
+    const vec3 red=vec3(.82,.065,.044),cream=vec3(.98,.917,.71),ink=vec3(.027,.073,.079);
+    const vec3 bronze=vec3(.68,.4,.14),teal=vec3(.065,.24,.21);
+    float aa=clamp(fwidth(edge),.01,.22);
+    if(edge>0.) {
+        if(buildingSlot>-9 || a.x*w>.065 || p.y< -3.72 || p.y>1.08) discard;
+        return p.y>.87 ? bronze : p.y< -2.78 ? teal : vec3(.38,.21,.095);
+    }
+    bool back=buildingSlot==-8 || buildingSlot==-10;
+    if(back) return edge>-.045 ? bronze : mix(teal,vec3(.32,.38,.34),.6+.22*p.y);
+    vec3 paint=cream;
+    if(kind==0 || kind==2) paint=mix(cream,red,smoothstep(-.18-aa,-.18+aa,edge));
+    if(kind==1) paint=edge>-.086 && edge<-.02 ? cream : red;
+    if(town || kind==5) paint=edge>-.102 && edge<-.045 ? ink : cream;
+    if(kind!=0) {
+        uvec4 letters=uvec4(uvec3(cardGrid),buildingID);
+        float textWidth=town ? .89 : kind==1 ? .81 : count==3 ? .71 : .54;
+        float textHeight=town ? .47 : kind==1 ? .42 : .70;
+        float label=boardText(vec2(p.x/textWidth,(p.y+(kind==5 ? .31 : 0.))/textHeight),count,letters);
+        if(kind==5) {
+            // SPEED / LIMIT
+            label=max(label,boardText(vec2(p.x/.55,(p.y-.59)/.21),5,
+                uvec4(29u|(26u<<6)|(15u<<12)|(15u<<18),14,0,0)));
+            label=max(label,boardText(vec2(p.x/.55,(p.y-.31)/.21),5,
+                uvec4(22u|(19u<<6)|(23u<<12)|(19u<<18),30,0,0)));
+        }
+        paint=mix(paint,kind==1 ? cream : ink,label);
+    }
+    if(kind==4 && abs(p.y-.64*p.x)<.082) paint=red;
+    // Raised brass edging, enamel highlight and two rivets.
+    if(edge>-.021) paint=bronze;
+    if(kind!=0 && length(vec2(p.x*w,a.y-(town ? .52 : .79)))<.017) paint=bronze;
+    return paint*(.96+.045*p.y+.035*smoothstep(-.15,.06,p.y-.26*p.x));
+}
+
 // x is right of track, y is distance down the runway from the landing
 // threshold. Mirror both coordinates at the reciprocal approach.
 vec3 airfield(uint s,uint flags,float x,float y,float len,float w,float aa,float footprint,out float emission) {
@@ -138,11 +205,11 @@ vec3 transportation(uint start, vec2 p, vec3 base, float footprint,uint replaced
     float edge=1e6, lateral=0., along=0., width=0.;
     uint best=0u, bestPriority=0u, record=0u;
     float trackX=0.,trackY=0.,segmentLength=0.;
-    float taxiDistance=1e6,crossingEdge=1e6;
+    float taxiDistance=1e6,crossingEdge=1e6,roadEdge=1e6;
     for (uint j=0u; j<(range&255u); ++j) {
         uint s=start+atlas.cells[start+(range>>8)+j];
         uint flags=atlas.cells[s+2];
-        if((flags&3072u&(replaced<<7u))!=0u) continue;
+        if(flags==32768u || (flags&3072u&(replaced<<7u))!=0u) continue;
         vec2 a=endpoint(atlas.cells[s]), d=endpoint(atlas.cells[s+1])-a;
         float t=clamp(dot(p-a,d)/max(dot(d,d),.0001),0.,1.);
         float dist=length(p-a-t*d)*scale;
@@ -155,12 +222,33 @@ vec3 transportation(uint start, vec2 p, vec3 base, float footprint,uint replaced
             margin=max(abs(dot(p-a,vec2(-axis.y,axis.x)))*scale-halfWidth,
                        max(-y,y-length(d))*scale);
         }
-        // Bridges cross above ordinary routes; preserve tracks at crossings.
         if (margin>.95) continue;
+        // RoadPaint moves the dash phase into the slot tail for partial
+        // ramp cuts. Suppress only this segment, not a road underpassing it.
+        if((flags&32768u)!=0u) {
+            uint at=start+196608u-(flags>>16);
+            uint header=atlas.cells[at];
+            bool hidden=false;
+            for(uint k=1u;k<=(header&65535u);++k) {
+                vec2 bounds=unpackUnorm2x16(atlas.cells[at-k]);
+                if(t>=bounds.x && t<=bounds.y) { hidden=true; break; }
+            }
+            if(hidden) continue;
+            flags=(flags&32767u)|(header&0xffff0000u);
+        }
         if((flags&16640u)==16384u) crossingEdge=min(crossingEdge,margin);
         if((flags&1024u)!=0u) taxiDistance=min(taxiDistance,dist);
         // A solid surface always wins over a neighboring antialias fringe.
-        uint priority=(flags&3840u)+(margin<=0. ? 4096u : 0u);
+        // Rank road interiors by carriageway width BEFORE distance.
+        // Otherwise the rounded end of a side street wins a wedge of
+        // the main road, cutting its divider. Rails and airfields retain
+        // their own priority; a bridge tag alone is not a wider road.
+        uint priority=flags&3328u;
+        if(priority==0u) {
+            priority=flags&255u;
+            if((flags&4096u)==0u) roadEdge=min(roadEdge,margin);
+        }
+        if(margin<=0.) priority+=4096u;
         if (priority<bestPriority || (priority==bestPriority && margin>=edge)) continue;
         bestPriority=priority;
         best=flags;
@@ -178,6 +266,8 @@ vec3 transportation(uint start, vec2 p, vec3 base, float footprint,uint replaced
     }
     if (best==0u) return base;
     float aa=clamp(footprint*.55,.035,.94);
+    // Draw the shoulder only around the union of paved carriageways.
+    if((best&7424u)==0u) edge=roadEdge;
     mudSlope*=smoothstep(-aa,aa,edge);
     if((best&3072u)!=0u) {
         // Use the nearest finite segment, not its infinite tangent, at
@@ -205,13 +295,12 @@ vec3 transportation(uint start, vec2 p, vec3 base, float footprint,uint replaced
     } else if ((best&4096u)!=0u) {
         paint=vec3(.43,.34,.23);
     } else {
-        paint=width>=3.5 ? vec3(.24,.25,.26) : vec3(.37,.35,.32);
-        if (width>=3.5) {
-            float stripe=step(3.,mod(along,6.))*(1.-smoothstep(.08,.08+aa,lateral));
-            paint=mix(paint,vec3(.94,.83,.56),detail*stripe);
-        }
+        // Same albedo and center paint as the bridge deck and its cards.
+        paint=vec3(.24,.25,.26);
+        float stripe=step(3.,mod(along,6.))*(1.-smoothstep(.08,.08+aa,lateral));
+        paint=mix(paint,vec3(.94,.83,.56),detail*stripe);
     }
-    vec3 rim=(best&512u)!=0u ? vec3(.74,.69,.59) : vec3(.48,.43,.35);
+    vec3 rim=vec3(.48,.43,.35);
     paint=mix(paint,rim,smoothstep(-.30-aa,-.30+aa,edge));
     return mix(paint,base,smoothstep(-aa,aa,edge));
 }
@@ -268,7 +357,7 @@ vec3 roofPaint(vec3 data) {
     return color*(1.-(form==2u ? 0. : .14*seam.x+.22*seam.y));
 }
 
-vec4 facade(vec3 data,bool tower,uint face,vec2 footprint) {
+vec4 facade(vec2 data,bool tower,uint face,vec2 footprint,vec3 grid) {
     // Glazing, trim and plaster are masks on one opaque wall. No offset
     // decals or second coplanar surface, even when viewed edge-on.
     uint region=(buildingID>>10)&15u,kind=(buildingID>>14)&7u;
@@ -278,7 +367,7 @@ vec4 facade(vec3 data,bool tower,uint face,vec2 footprint) {
     bool shed=!tower && kind==industrial;
     bool alpine=(buildingID&(1u<<17))!=0u;
     bool coast=(buildingID&(1u<<18))!=0u;
-    vec2 p=fract(data.xy)-.5;
+    vec2 p=fract(data)-.5;
     vec2 aa=clamp(.55*footprint,.001,.35);
     float span=max(footprint.x,footprint.y);
     float visibility=1.-smoothstep(.6,1.15,span);
@@ -287,6 +376,31 @@ vec4 facade(vec3 data,bool tower,uint face,vec2 footprint) {
     if(glassFront) wall=mix(wall,mix(vec3(.15,.23,.29),vec3(.38,.48,.54),variation),tower ? .83 : .64);
     if(shed) wall=mix(wall,vec3(.48,.51,.51),.6);
     if(data.y<0.) return vec4(wall,0.);
+    // Both representations reserve one whole ground-floor bay on +Y.
+    // Never interpolate the count: on a two-bay wall even a one-ulp
+    // error could switch between a window and a door within a triangle.
+    // For an even count pick one of the two central bays, not their seam.
+    int bays=int(grid.x);
+    int entry=(bays-1+int(buildingID&1u))/2;
+    ivec2 cell=ivec2(floor(data));
+    if(face==2u && (buildingID&(1u<<22))==0u && cell.y==0 && cell.x==entry &&
+       grid.y>=1.45 && grid.z>=2.15) {
+        // Keep the frame inside the opening's bay even on narrow fronts.
+        // The sill is at the threshold; nothing in this cell can light
+        // up or acquire shutters, including the subpixel room fallback.
+        vec2 metres=shed ? vec2(3.6,3.8) : glassFront ? vec2(1.8,2.4) : vec2(1.04,2.12);
+        vec2 halfDoor=min(.5*metres/grid.yz,vec2(.405,.445));
+        vec2 q=vec2(data.x-float(entry)-.5,data.y-halfDoor.y);
+        float frame=windowRect(q,halfDoor+.095/grid.yz,aa);
+        float door=windowRect(q,halfDoor,aa);
+        vec3 timber=mix(vec3(.20,.095,.044),vec3(.11,.23,.22),variation);
+        vec3 jamb=mix(wall,vec3(.11,.075,.05),frame);
+        float panel=windowRect(q,halfDoor*vec2(.79,.86),aa);
+        vec3 entrance=mix(jamb,timber*(.8+.2*panel),door);
+        float knob=windowRect(q-vec2(halfDoor.x-.11/grid.y,-.02),.04/grid.yz,aa);
+        entrance=mix(entrance,vec3(.9,.65,.26),knob*fine);
+        return vec4(mix(wall,entrance,visibility),0.);
+    }
     vec2 outer=glassFront ? vec2(.48,.355+.064*variation) : shed ? vec2(.407,.16)
                : region==arid ? vec2(.22,.255) : vec2(.245+.08*variation,.31);
     vec2 inner=outer-(glassFront ? vec2(.021,.017) : vec2(.036,.031));
@@ -316,22 +430,6 @@ vec4 facade(vec3 data,bool tower,uint face,vec2 footprint) {
     } else if(kind==apartments || glassFront) {
         wall*=1.-.24*fine*smoothstep(.436,.47,abs(p.y));
     }
-    // Reserve the entire entrance bay before applying any glazing, trim,
-    // shutters, lamps or high industrial windows. y=0 is the threshold.
-    if(face==2u && (buildingID&(1u<<22))==0u && data.y<1. && data.z>=2. &&
-       floor(data.x)==floor(.5*round(data.z))) {
-        vec2 halfDoor=shed ? vec2(.40,.40) : vec2(glassFront ? .31 : .18,.35);
-        vec2 q=vec2(p.x,data.y-halfDoor.y);
-        float frame=windowRect(q,halfDoor+vec2(.035,.025),aa);
-        float door=windowRect(q,halfDoor,aa);
-        vec3 timber=mix(vec3(.20,.095,.044),vec3(.11,.23,.22),variation);
-        vec3 jamb=mix(wall,vec3(.11,.075,.05),frame);
-        float panel=windowRect(q,halfDoor-vec2(.04,.06),aa);
-        vec3 entrance=mix(jamb,timber*(.8+.2*panel),door);
-        float knob=windowRect(q-vec2(halfDoor.x-.028,-.02),vec2(.011,.015),aa);
-        entrance=mix(entrance,vec3(.9,.65,.26),knob*fine);
-        return vec4(mix(filtered,entrance,visibility),0.);
-    }
     if(shed) p.y-=.17;
     float surround=windowRect(p,outer,aa);
     float pane=windowRect(p,inner,aa);
@@ -357,7 +455,7 @@ vec4 facade(vec3 data,bool tower,uint face,vec2 footprint) {
     }
 
     // All uses and all mesh LODs share the same local-time occupancy schedule.
-    uvec2 bayId=uvec2(max(floor(data.xy),vec2(0)));
+    uvec2 bayId=uvec2(max(cell,ivec2(0)));
     uint key=faceSeed
             ^ (bayId.x*73856093u+bayId.y*19349663u);
     uint date=uint(clock.w)*1664525u+uint(clock.z)*1013904223u;
@@ -451,7 +549,7 @@ vec4 viewPlane(Views v,int plane,vec2 uv,vec2 topUV,float lod) {
 // A ray can enter the bounding box above the eaves and still meet
 // solid roof. Intersect the two slopes (four on a hip) before looking
 // up detail, rather than punching holes wherever a side view sees sky.
-const float roofRise=2.*.26/1.2; // skylineGeometry, in unit-box coordinates
+const float roofRise=2.*.26; // skylineGeometry, in unit-box coordinates
 float roofEntry(int form,vec3 hit,vec3 dir,float lengthInside) {
     float ridge=form==0 ? 1. : form==3 ? .70 : .52;
     vec4 slopes=vec4(1.,-1.,1.,-1.)*roofRise;
@@ -536,16 +634,18 @@ vec4 skylineCard(out vec3 normal) {
     }
     // Recover the visible wall and its room coordinates from the box hit.
     // Use the same face IDs, room keys and pixel filtering as solid walls.
-    float skirt=(buildingID&(1u<<22))!=0u ? 0. : tower ? .04 : .20;
+    float wallFraction=tower ? 1. : form==2 ? .94 : 1.-.5*roofRise;
+    if(form==2 && hit.z>2.*wallFraction-1.) return vec4(roofPaint(vec3(0,0,2)),0.);
     uint id=endWall ? (hit.x>0. ? 0u : 1u) : (hit.y>0. ? 2u : 3u);
     float bays=endWall ? cardGrid.y : cardGrid.x;
     float column=.5+.5*(endWall ? hit.y : hit.x);
-    float row=(.5*(1.+hit.z)*(1.+skirt)-skirt)*cardGrid.z;
+    float row=.5*(1.+hit.z)*cardGrid.z/wallFraction;
     // Differentiate the ray/plane intersection for this wall alone.
     int axis=endWall ? 0 : 1;
     vec3 footprint=(abs(dx-ray*(dx[axis]*inv[axis]))+abs(dy-ray*(dy[axis]*inv[axis])))*(.5*(1.+t))/extent;
-    vec2 pixels=vec2(footprint[1-axis]*bays,footprint.z*(1.+skirt)*cardGrid.z);
-    vec4 wall=facade(vec3(column*bays,row,bays),tower,id,pixels);
+    vec2 pixels=vec2(footprint[1-axis]*bays,footprint.z*cardGrid.z/wallFraction);
+    vec2 baySize=2.*vec2(extent[1-axis],extent.z*wallFraction)/(lighting.skyColor.w*vec2(bays,cardGrid.z));
+    vec4 wall=facade(vec2(column*bays,row),tower,id,pixels,vec3(bays,baySize));
     return mix(wall,vec4(.29,.36,.42,0.),roofWeight);
 }
 
@@ -724,13 +824,54 @@ vec3 trackRelief(vec2 metres) {
     return (127.*.003)*vec3(dot(h,wy),16.*dot(gradient,wy),16.*dot(h,dy));
 }
 
-// Match Mud::puddleSite: one five-percent draw per natural hollow.
-bool puddleSite(float u,float v) {
-    ivec2 band=ivec2(floor(vec2(u+v,u-v)/6.2831853+.25));
-    uint h=uint(band.x)*0x9e3779b9u+uint(band.y)*0x85ebca6bu+0x68bc21ebu;
-    h=(h^(h>>16))*0x7feb352du;
-    h=(h^(h>>15))*0x846ca68bu;
-    return (h^(h>>16))%20u==0u;
+vec2 soilCoordinates(vec2 p,vec2 axis) {
+    return vec2(dot(p,axis),dot(p,vec2(-axis.y,axis.x)));
+}
+
+// Differentiate the interpolant in Mud::roughness directly. No new
+// triangles or screen-space differences across the edges of vehicles.
+vec2 soilSlope(vec2 p,vec2 axis,uint seed,out float height) {
+    vec2 q=soilCoordinates(p,axis);
+    vec4 v=groundValues(groundHashes(ivec2(floor(q)),seed));
+    vec2 f=fract(q),t=f*f*(3.-2.*f);
+    height=groundBlend(v,t);
+    vec2 gradient=6.*f*(1.-f)*vec2(mix(v.y-v.x,v.w-v.z,t.y),mix(v.z-v.x,v.w-v.y,t.x));
+    return axis*gradient.x+vec2(-axis.y,axis.x)*gradient.y;
+}
+
+vec2 offroadSlope(vec2 p,float footprint) {
+    if(footprint>=1.1) return vec2(0.);
+    float h;
+    vec2 broad=soilSlope(p,vec2(.31,.17),11u,h);
+    vec2 slope=.018*broad*(1.-smoothstep(.45,1.1,footprint));
+    if(footprint>=.56) return slope;
+    // Each preceding octave bends the next. Include the chain rule
+    // in the normal and stop when an octave becomes subpixel.
+    const vec2 a=vec2(.52,-.41),b=vec2(.14,.226);
+    vec2 mid=soilSlope(p+a*h,vec2(.832,-.126),23u,h);
+    mid+=dot(mid,a)*broad;
+    slope+=.010*mid*(1.-smoothstep(.18,.56,footprint));
+    if(footprint>=.26) return slope;
+    vec2 fine=soilSlope(p+b*h,vec2(1.43,-1.16),37u,h);
+    fine+=dot(fine,b)*mid;
+    return slope+.004*fine*(1.-smoothstep(.07,.26,footprint));
+}
+
+// Match Mud::moisture. The warped hollow's hash supplies an independent
+// pool decision, softly weighted all the way through the basin margins.
+float soilMoisture(vec2 p,float rain,out float pond,out float grain) {
+    float valley=groundNoise(soilCoordinates(p,vec2(.039,.019)),41u);
+    float edge=groundNoise(soilCoordinates(p,vec2(.216,.34)),53u);
+    vec2 q=soilCoordinates(p+vec2(5.*valley,1.15*edge),vec2(.106,-.063));
+    uvec4 h=groundHashes(ivec2(floor(q)),67u);
+    vec2 f=smoothstep(vec2(0.),vec2(1.),fract(q));
+    float hollow=groundBlend(groundValues(h),f);
+    grain=groundNoise(soilCoordinates(p,vec2(-.71,.89)),79u);
+    float wet=clamp(.34+.28*rain+.27*valley+.38*hollow+.18*edge+.065*grain,.08,1.);
+    float pools=groundBlend(vec4(equal((h>>16)%20u,uvec4(0))),f);
+    float depth=.5*max(0.,wet-.77)*smoothstep(.19,.69,pools);
+    pond=smoothstep(0.,.022,depth);
+    return wet;
 }
 
 vec4 roofPixel(ivec2 p) {
@@ -753,8 +894,9 @@ void main() {
     float horizontal=length(worldPosition.xy-camera.eye.xy);
     float range=length(worldPosition-camera.eye.xyz);
     bool building=scenePass==1u && buildingSlot>=0;
+    bool longRange=terrain || building || (scenePass==1u && buildingSlot==-6);
     if(lighting.flight.w>=1.) discard;
-    if (terrain || building ? horizontal>=lighting.terrainRange.y : outsideWindow(worldPosition,camera.eye.xyz)) discard;
+    if (longRange ? horizontal>=lighting.terrainRange.y : outsideWindow(worldPosition,camera.eye.xyz)) discard;
     if(building) {
         // Only newly arrived tiles dissolve in. Keep full coverage all the
         // way to the configured per-instance cutoff, even for one-pixel cards.
@@ -774,7 +916,12 @@ void main() {
     bool plant=tree || scenePass==3u || (scenePass==1u && !building &&
                surfaceColor.a < -4.1 && surfaceColor.a > -4.3);
     float tag=plant ? plantRangeBase+km*plantRangeScale :
-              (terrain || building) ? min(1.+km,plantRangeBase-1.) : 1./(1.+km);
+              longRange ? min(1.+km,plantRangeBase-1.) : 1./(1.+km);
+    if(scenePass==1u && buildingSlot<=-7) {
+        vec3 enamel=roadSignPaint();
+        pixel=vec4(paintedSurface(worldPosition,normalize(worldNormal),camera.eye.xyz,vec4(enamel,0.),true),tag);
+        return;
+    }
     if(scenePass==1u && buildingSlot==-5) {
         // Analytic impostor: trim the quad to the inclined prism and light
         // the actual visible face, including when seen almost end-on.
@@ -793,18 +940,20 @@ void main() {
         pixel=vec4(paintedSurface(worldPosition+hit*ray,normal,camera.eye.xyz,vec4(cardGrid,0.),true),tag);
         return;
     }
-    if(scenePass==1u && buildingSlot==-2) {
-        const int start=buildingStart+6*17;
+    if(scenePass==1u && (buildingSlot==-2 || buildingSlot==-6)) {
+        bool objectCard=buildingSlot==-6;
+        int start=buildingStart+(objectCard ? 7+int(cardGrid.z) : 6)*17;
         Views v=cardViews(start,start+8,surfaceColor.z,surfaceColor.w);
         vec2 uv=surfaceColor.xy,top=.5+.5*vec2(worldNormal.x,-worldNormal.y);
-        vec4 mat=viewPlane(v,0,uv,top,2.);
+        float lod=objectCard ? clamp(log2(max(.01,128.*length(fwidth(uv)))),1.,3.5) : 2.;
+        vec4 mat=viewPlane(v,0,uv,top,lod);
         if(mat.a<.2) discard;
-        vec4 detail=viewPlane(v,1,uv,top,2.)/mat.a;
+        vec4 detail=viewPlane(v,1,uv,top,lod)/mat.a;
         vec3 local=2.*detail.xyz-1.;
         mat2 rotation=mat2(cardGrid.xy,vec2(-cardGrid.y,cardGrid.x));
         vec3 normal=normalize(vec3(rotation*local.xy,local.z));
         vec3 color=mat.rgb/mat.a;
-        float signal=step(.5,fract(lighting.hallMin.w))==step(0.,worldNormal.x) ? cardGrid.z*detail.a : 0.;
+        float signal=objectCard ? 0. : step(.5,fract(lighting.hallMin.w))==step(0.,worldNormal.x) ? cardGrid.z*detail.a : 0.;
         color=mix(color,vec3(1.,.045,.012),signal);
         pixel=vec4(paintedSurface(worldPosition,normal,camera.eye.xyz,vec4(color,signal),true),tag);
         return;
@@ -826,13 +975,11 @@ void main() {
         // The separate bottom mesh is only drawn on a dive.
         if(surfaceColor.x<=0.) discard;
         vec2 p=worldPosition.xy/lighting.skyColor.w;
-        float silt=ridgeNoise(p*.0625,5.);
-        float grain=ridgeNoise(p,12.)*(1.-smoothstep(.02,.16,length(fwidth(p))));
-        float ripple=sin(dot(p,vec2(4.,16.))+3.*ridgeNoise(p,1.))*(1.-smoothstep(.04,.3,length(fwidth(p))));
-        vec3 sand=mix(vec3(.12,.17,.12),vec3(.52,.435,.28),.5+silt);
-        sand*=1.+.36*grain+.07*ripple;
+        vec2 slope;
+        vec3 gravel=gravelMaterial(p,length(fwidth(p)),1.,slope);
+        n=normalize(n-vec3(slope*n.z,0.));
         vec3 light=lighting.ambient.rgb+lighting.skyColor.rgb*max(0.,dot(n,lighting.source.xyz));
-        pixel=vec4(sand*(light+truckLight(worldPosition,n)+lanternLight(worldPosition,n)),tag);
+        pixel=vec4(gravel*(light+truckLight(worldPosition,n)+lanternLight(worldPosition,n)),tag);
         return;
     }
     vec4 paint = surfaceColor;
@@ -851,7 +998,7 @@ void main() {
     }
     if(scenePass==1u && abs(surfaceColor.a+5.25)<.01) paint=vec4(roofPaint(surfaceColor.xyz),0);
     if(building && surfaceColor.a < -5.5 && surfaceColor.a > -6.5) {
-        paint=facade(surfaceColor.xyz,surfaceColor.a < -6.125,buildingID>>23,fwidth(surfaceColor.xy));
+        paint=facade(surfaceColor.xy,surfaceColor.a < -6.125,buildingID>>23,fwidth(surfaceColor.xy),cardGrid);
         pixel=vec4(shadeFacade(n,paint),tag);
         return;
     }
@@ -918,24 +1065,18 @@ void main() {
         // Same workshop-metre hollows and precipitation as the wheel solver.
         // No texture allocation or state on the streaming tiles. Transport
         // draws afterwards, leaving concrete and asphalt free of soil.
-        if(range<180.*lighting.skyColor.w && distanceToBank<0. && paved<1.) {
-            float u=dot(local,vec2(.23,.18)),v=dot(local,vec2(-.07,.29));
-            float hollows=sin(u)*cos(v);
-            float moisture=.39+.47*hollows+.10*sin(dot(local,vec2(.77,-.38)))+.28*lighting.ambient.w;
+        float gravel=smoothstep(-18.,-4.,distanceToBank);
+        if(range<180.*lighting.skyColor.w && gravel<1. && paved<1.) {
+            float pond,grain;
+            float moisture=soilMoisture(local,lighting.ambient.w,pond,grain);
             float nearFade=(1.-paved)*(1.-smoothstep(80.,180.,range/lighting.skyColor.w));
-            // Gradient of Mud::roughness in metres. Avoid extra DEM triangles
-            // and filter out the shorter wavelengths before they can shimmer.
-            const vec2 a=vec2(.85,1.31),b=vec2(1.76,-.63),c=vec2(3.41,2.17);
-            float pa=dot(local,a),pb=dot(local,b);
-            mudSlope=nearFade*(1.-smoothstep(.2,.7,footprint))*
-                (.022*(a*cos(pa)*sin(pb)+b*sin(pa)*cos(pb))+.008*c*cos(dot(local,c)));
-            float grain=ridgeNoise(local,2.)*(1.-smoothstep(.15,.55,footprint));
+            mudSlope=offroadSlope(local,footprint)*nearFade*(1.-.85*pond);
+            grain*=.5*(1.-smoothstep(.15,.55,footprint));
             vec3 soil=mix(vec3(.35,.235,.145),vec3(.155,.096,.065),clamp(moisture,0.,1.))+.065*grain;
-            float pond=puddleSite(u,v) ? smoothstep(.77,.802,moisture+.024*grain) : 0.;
             vec3 reflection=mix(vec3(.20,.15,.11),vec3(.51,.58,.60),
                 pow(1.-abs(dot(n,normalize(camera.eye.xyz-worldPosition))),3.));
             if(pond>0.) reflection+=.19*rainRings(local);
-            base=mix(base,mix(soil,reflection,pond),nearFade*smoothstep(.33,.69,moisture));
+            base=mix(base,mix(soil,reflection,pond),nearFade*smoothstep(.31,.77,moisture));
             float radius=length(local-lighting.truck.xy/lighting.skyColor.w);
             if(lighting.terrainRange.w>0. && radius<15. && footprint<.3) {
                 vec3 relief=trackRelief(local);
@@ -949,6 +1090,15 @@ void main() {
                 base=mix(base,mix(packedSoil,reflection,.42*pond),fade*groove);
                 mudSlope+=fade*relief.yz*(1.-.75*pond*groove);
             }
+        }
+        // Use the signed shoreline, including narrow streams and islands.
+        // Transport and snow are applied later, as on other natural ground.
+        if(gravel>0.) {
+            vec2 slope;
+            float wet=max(lighting.ambient.w,smoothstep(-8.,0.,distanceToBank));
+            vec3 stones=gravelMaterial(local,footprint,wet,slope);
+            base=mix(base,stones,gravel);
+            mudSlope=mix(mudSlope,slope,gravel);
         }
         // Paint both LODs before transport so snow never hides pavement.
         // Steep faces shed snow, revealing cool rock between snowfields.
@@ -986,7 +1136,8 @@ void main() {
         n=normalize(n-vec3(mudSlope*n.z,0.));
         if(distanceToBank > -aa) {
             vec3 bank=paintedSurface(worldPosition,n,camera.eye.xyz,vec4(base,emission),true);
-            vec3 wet=waterLight(worldPosition,normalize(worldPosition-camera.eye.xyz),waterNormal(worldPosition,depth),0.,vec4(0),depthTint(depth));
+            vec3 wet=waterLight(worldPosition,normalize(worldPosition-camera.eye.xyz),waterNormal(worldPosition,depth),
+                                0.,vec4(0),depthTint(depth),footprint);
             pixel=vec4(mix(bank,wet,smoothstep(-aa,aa,distanceToBank)),tag);
             return;
         }

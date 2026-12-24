@@ -623,7 +623,67 @@ vec4 traceWater(sampler2D colorMap, sampler2D depthMap, float z, vec3 delta, flo
     return traceWater(colorMap,depthMap,z,delta,nearM,travel);
 }
 
-vec3 waterLight(vec3 p,vec3 incident, vec3 n, float foam, vec4 hit,float tint) {
+// Hash four neighbours at once, in (00,10,01,11) order. Must match Mud::hash,
+// including the conversion of negative lattice coordinates to unsigned.
+uvec4 groundHashes(ivec2 cell,uint seed) {
+    uint base=uint(cell.x)*0x9e3779b9u+uint(cell.y)*0x85ebca6bu+seed;
+    uvec4 h=base+uvec4(0u,0x9e3779b9u,0x85ebca6bu,0x9e3779b9u+0x85ebca6bu);
+    h=(h^(h>>16))*0x7feb352du;
+    h=(h^(h>>15))*0x846ca68bu;
+    return h^(h>>16);
+}
+float groundBlend(vec4 samples,vec2 t) {
+    vec2 rows=mix(samples.xz,samples.yw,t.x);
+    return mix(rows.x,rows.y,t.y);
+}
+vec4 groundValues(uvec4 h) {
+    return vec4(h&65535u)*(2./65535.)-1.;
+}
+float groundNoise(vec2 p,uint seed) {
+    vec4 values=groundValues(groundHashes(ivec2(floor(p)),seed));
+    return groundBlend(values,smoothstep(vec2(0.),vec2(1.),fract(p)));
+}
+
+// Rounded stones embedded in finer aggregate. A radius below .65 plus
+// at most .33 of jitter means only the four adjacent centres can contribute.
+void pebbles(vec2 p,vec2 axis,uint seed,float fade,inout vec3 albedo,inout vec2 slope) {
+    mat2 basis=mat2(axis,vec2(-axis.y,axis.x));
+    vec2 q=p*basis;
+    uvec4 h=groundHashes(ivec2(floor(q)),seed);
+    vec4 x=fract(q.x)-vec4(0,1,0,1)+.33-.66*vec4(h&255u)/255.;
+    vec4 y=fract(q.y)-vec4(0,0,1,1)+.33-.66*vec4((h>>8)&255u)/255.;
+    vec4 radius=.25+.36*vec4((h>>16)&255u)/255.;
+    vec4 skew=vec4((h>>5)&15u)*.044-.33;
+    vec4 aspect=1.+.045*vec4((h>>12)&15u);
+    x+=skew*y;
+    vec4 d2=(x*x+aspect*y*y)/(radius*radius);
+    int i=d2.x<d2.y ? 0 : 1;
+    int j=d2.z<d2.w ? 2 : 3;
+    if(d2[j]<d2[i]) i=j;
+    float tone=float(h[i]>>24)/255.;
+    float cover=fade*(1.-smoothstep(.60,1.,d2[i]));
+    vec3 stone=mix(vec3(.215,.225,.245),vec3(.69,.626,.52),tone);
+    stone*=1.08-.26*min(1.,d2[i]);
+    albedo=mix(albedo,stone,cover);
+    vec2 radial=basis*vec2(x[i],aspect[i]*y[i]+skew[i]*x[i])/(length(axis)*radius[i]);
+    slope=mix(slope,-.42*radial,cover);
+}
+vec3 gravelMaterial(vec2 p,float footprint,float wet,out vec2 slope) {
+    slope=vec2(0.);
+    vec3 color=vec3(.415,.395,.36);
+    if(footprint<4.) color+=.085*groundNoise(p*.31,83u)*(1.-smoothstep(1.,4.,footprint));
+    if(footprint<.12) {
+        float detail=1.-smoothstep(.018,.12,footprint);
+        color-=detail*.075;
+        if(footprint<.046)
+            pebbles(p,vec2(-9.8,16.9),97u,1.-smoothstep(.009,.046,footprint),color,slope);
+        pebbles(p,vec2(7.5,2.1),101u,detail,color,slope);
+        color+=.067*(1.-smoothstep(.008,.04,footprint))*groundNoise(p*32.,89u);
+    }
+    return color*mix(vec3(1.),vec3(.60,.64,.68),wet);
+}
+
+vec3 waterLight(vec3 p,vec3 incident,vec3 n,float foam,vec4 hit,float tint,float footprint) {
     vec3 sun=lighting.source.xyz;
     vec3 r=reflect(incident,n);
     float grazing=1.-clamp(dot(-incident,n),0.,1.);
@@ -631,6 +691,20 @@ vec3 waterLight(vec3 p,vec3 incident, vec3 n, float foam, vec4 hit,float tint) {
     vec3 direct=directLight(p,vec3(0,0,1));
     vec3 diffuse=lighting.ambient.rgb+direct*max(.15,sun.z);
     vec3 body=mix(vec3(.14,.46,.39),vec3(.012,.112,.225),tint);
+    // Reveal the same bed through the shallows in both the mapped-water
+    // composite and the boat wake, without drawing a second mesh from above.
+    float transmission=.68*(1.-smoothstep(.04,.31,tint))*(1.-grazing);
+    if(transmission>.01) {
+        // The composite only stores six bits of depth tint. Use the
+        // continuous wave deflection for parallax, not discrete depth
+        // steps that would slice the gravel into bands.
+        vec3 ray=refract(incident,n,.75);
+        vec2 bed=p.xy/lighting.skyColor.w+.25*ray.xy/max(.5,-ray.z);
+        bed+=(ray.xy-.75*incident.xy)*max(0.,5.8*tint-.25);
+        vec2 slope;
+        vec3 gravel=gravelMaterial(bed,max(footprint,.48*tint),1.,slope);
+        body=mix(body,gravel*(1.-.4*dot(slope,sun.xy)),transmission);
+    }
     body=mix(body,vec3(.07,.36,.38),grazing*.48)*diffuse;
     vec3 sky=mix(vec3(.68,.81,.89),vec3(.21,.46,.74),smoothstep(0.,.65,r.z))*diffuse;
     float shine=max(dot(r,sun),0.);

@@ -1,4 +1,5 @@
 #include "render/bridge_junctions.hpp"
+#include "render/ramp_cuts.hpp"
 
 // Centre lines and elevations here are local metres. Only the final
 // instance transforms are in renderer units.
@@ -415,6 +416,7 @@ void EngineScene::buildBridges() {
         if(nativeTerrain && nativeTerrain->surface(x,y)) continue;
         spanDip({x/unitsPerMeter,y/unitsPerMeter},dip);
     }
+    const auto firstApproach=panels.size();
     for(auto& approach:approaches) {
         auto& ramp=approach.steps;
         if(ramp.size()<2) continue;
@@ -462,6 +464,29 @@ void EngineScene::buildBridges() {
             const float bottom=ground-1.5f,cap=top-girder;
             member(bridgePier,p,std::atan2(d.y,d.x),.5f*(bottom+cap),2.1f,width*.75f,cap-bottom);
         });
+    // Ground paint follows the map until the deck actually rises clear.
+    // Use the finished panels, including joined viaducts and side ramps,
+    // never a speculative trace that failed to find a landing.
+    bridge_layout::RampCuts cuts;
+    for(size_t i=firstApproach;i<panels.size();++i) {
+        const auto& part=panels[i];
+        if(part.rail) continue;
+        // On cambered ground one side can already be exposed while the
+        // centre is still under the slab. Keep the paint until the full
+        // carriageway is clear so no grass shows through on the high side.
+        const auto side=Vector2Scale(bridge_layout::normal(direction(part.a,part.b)),.5f*part.width);
+        const auto clearance=[&](Vector2 p,float z) {
+            return z-.05f-std::max({height(p),height(Vector2Add(p,side)),height(Vector2Subtract(p,side))});
+        };
+        const float a=clearance(part.a,part.za),b=clearance(part.b,part.zb);
+        if(a<=0 && b<=0) continue;
+        const auto start=a>0 ? part.a : Vector2Lerp(part.a,part.b,a/(a-b));
+        const auto end=b>0 ? part.b : Vector2Lerp(part.a,part.b,a/(a-b));
+        const auto mid=Vector2Lerp(start,end,.5f);
+        cuts.add(mapWindow,locationAt(meters(mid.x,mid.y,0)),Vector2Scale(Vector2Subtract(end,start),.5f));
+    }
+    rampPaint=cuts.finish(mapWindow);
     for(const auto& part:panels) emitPanel(part);
     buildLevelCrossings();
+    buildSigns();
 }

@@ -26,6 +26,7 @@
 #include "render/architecture.hpp"
 #include "render/foliage.hpp"
 #include "render/road_grade.hpp"
+#include "render/road_paint.hpp"
 #include "render/water_surface.hpp"
 #include "world/planet_world.hpp"
 #include "world/map_tile.hpp"
@@ -107,6 +108,7 @@ public:
     void setWeather(world::WeatherSample reading) { weather = std::move(reading); }
     const world::WeatherSample& getWeather() const { return weather; }
     void setObserver(Vector3 position) { observer = position; }
+    void setObjectRanges(view_settings::Scenery ranges) { objectRanges=ranges; }
     float loadRadius() const { return localRadius; } // detail atlas, scene units
     float cameraRadius() const { return localRadius*world::StreamPolicy::cameraScale; }
     float fadeStart() const { return cameraRadius()/world::StreamPolicy::fadeScale; }
@@ -148,6 +150,7 @@ public:
         }
     }
     const auto& getMapWindow() const { return mapWindow; }
+    const auto& roadPaint() const { return rampPaint; }
     using BuildingFades=std::array<float,std::tuple_size_v<world::SkylineWindow>>;
     BuildingFades buildingFades() const;
     void setTerrainTile(world::TerrainTile tile);
@@ -177,10 +180,10 @@ public:
     std::span<const EngineSceneVertex> nativeVertices() const;
     std::span<const uint32_t> terrainIndices() const;
     enum SceneryLod { detailedHouse, detailedTower=detailedHouse+architecture::roofCount,
-                      houseCard, towerCard, solidTree, treeCard=solidTree+foliage::count, shadowTree,
+                      houseCard, towerCard, buildingBase, solidTree, treeCard=solidTree+foliage::count, shadowTree,
                       bridgeDeck, bridgePier, bridgeSteel, bridgeGuard, bridgeRail, roadStripe,
                       deckCard, pierCard, steelCard,
-                      crossingGate, crossingCard,
+                      crossingGate, crossingCard, signPost, signCard, hangarCard, truckCard, boatCard,
                       grassClose, grassTuft, grassCard, grassFarEdge, grassFar, lodCount };
     using CrossingId=std::uint64_t;
     struct CrossingSite {
@@ -215,7 +218,8 @@ public:
         static constexpr int fullLayers=bearings*assets;
         static constexpr int buildingStart=views*assets;
         static constexpr int crossingStart=views*(assets+buildings);
-        static constexpr int frames=crossingStart+views;
+        static constexpr int objectStart=crossingStart+views;
+        static constexpr int frames=objectStart+3*views;
         static constexpr int layers=fullLayers+(frames-fullLayers+3)/4;
         static_assert(layers<=256);
         static constexpr int side=128,levels=8,planes=3;
@@ -238,7 +242,16 @@ public:
         float lightUp=0;
         static float elevation(Vector3 direction) { return std::clamp(direction.z,0.f,1.f); }
     };
-    static PlantAtlas foliageAtlas(const std::array<std::vector<EngineSceneVertex>,lodCount>& models,float lightUp);
+    // Immutable local-space snapshots can be baked while the simulation moves.
+    struct CardSource {
+        std::vector<EngineSceneVertex> mesh;
+        Vector3 centre{};
+        float radius=0,halfHeight=0;
+    };
+    using CardSources=std::array<std::shared_ptr<const CardSource>,3>;
+    const CardSources& cardSources() const { return captures; }
+    static PlantAtlas foliageAtlas(const std::array<std::vector<EngineSceneVertex>,lodCount>& models,
+                                   float lightUp,const CardSources& objects={});
     static world::RoofData bakeRoofs(const world::SkylineTile& tile);
     void selectScenery(Vector3 eye, view_settings::Scenery ranges, const Matrix* viewProjection=nullptr);
     std::size_t shadowCardCount() const { return shadowCards; }
@@ -449,6 +462,7 @@ private:
     void selectGrass(Vector3 eye,const std::array<Vector4,4>& planes,bool warm=false);
     static void grassModels(std::array<std::vector<EngineSceneVertex>,lodCount>& models);
     float terrainIndex(float offset) const;
+    float foundationDepth(const Instance& building) const;
     void buildBridges();
     void buildLevelCrossings();
     void advanceCrossings(float dt);
@@ -632,7 +646,7 @@ private:
     std::optional<world::LocalFrame> flightFrame;
     std::optional<world::LocalFrame> sailingFrame;
     world::DepthWindow depthWindow{};
-    float bottomDepth(world::Geodetic geo,bool& nearBank) const;
+    float bottomDepth(world::Geodetic geo,float& bank) const;
     std::vector<EngineSceneVertex> bedMesh;
     std::vector<float> bedDepths;
     Vector2 bedCenter{};
@@ -697,6 +711,7 @@ private:
     bool launchBarriers=false;
     Batches batches;
     Batches bridges;
+    bridge_layout::RoadPaintWindow rampPaint{};
     std::vector<CrossingSite> crossingSites;
     std::unordered_map<CrossingId,world::CrossingGate> gateStates;
     bool gatesChanged=false;
@@ -710,6 +725,14 @@ private:
     Vector4 wakeRect{}; // XY bounds in metres, empty outside the active patch
     std::array<float,workshop::CanalWater::side*workshop::CanalWater::side> wakeGrid{};
     bool detailedWorkshop = true;
+    bool detailedTruck=false,detailedBoat=false;
+    view_settings::Scenery objectRanges{};
+    CardSources captures{};
+    decltype(boat.layout) capturedLaunch;
+    void capture(SceneryLod card,std::span<const EngineSceneVertex> mesh,Vector3 position={},float yaw=0);
+    std::vector<Instance> roadSigns;
+    void buildSigns();
+    void selectSigns(Vector3 eye,const view_settings::Scenery& ranges);
     bool workshopInterior = true;
     world::MapWindow mapWindow{};
     world::HorizonWindow horizonWindow{};

@@ -15,7 +15,10 @@ bool routeAt(const world::MapTile& tile,Vector2 p,float clearance=0,bool* onRout
     if(data.empty()) return paved;
     auto mask=data[Routes::header-1];
     unsigned cell=y*Tile::side+x;
-    if(mask && ((data[mask+cell/16]>>(2*(cell%16)))&3)) return true;
+    if(mask && ((data[mask+cell/16]>>(2*(cell%16)))&3)) {
+        if(onRoute) *onRoute=true;
+        return true;
+    }
     unsigned bin=data[(y/4)*Tile::bins+x/4];
     float scale=std::bit_cast<float>(data[Routes::header-2]);
     for(unsigned i=0;i<(bin&255);++i) {
@@ -71,11 +74,16 @@ Car::Ground EngineScene::truckSurface(float x,float y) const {
         if(zoom==13) mapped=true;
         return routeAt(*tile,{float(uv[0]*world::MapTile::side),float(uv[1]*world::MapTile::side)},0,&onRoute);
     };
-    bool near=false;
-    if(const float depth=bottomDepth(geo,near);depth>0) return {h-depth,.62f,false,false,depth,true};
-    if(pavement(mapWindow,13) || pavement(buildingWindow,14)) return {h,rain,true,false,0,near};
-    const float bump=mapped && !onRoute ? Mud::roughness(x,y) : 0.f;
-    return {h+bump,Mud::moisture(x,y,rain),false,false,0,near};
+    float bank;
+    if(const float depth=bottomDepth(geo,bank);depth>0) return {h-depth,1,false,false,depth,true,1};
+    const bool near=bank>=-20;
+    const bool paved=pavement(mapWindow,13) || pavement(buildingWindow,14);
+    const float gravel=onRoute ? 0.f : Mud::gravelFraction(bank);
+    const float damp=gravel>0 ? std::max(rain,std::clamp((bank+8.f)/8.f,0.f,1.f)) : rain;
+    if(paved || gravel==1) return {h,damp,paved && gravel<1,false,0,near,gravel};
+    const float bump=mapped && !onRoute ? Mud::roughness(x,y)*(1-gravel) : 0.f;
+    const auto wet=Mud::moisture(x,y,rain);
+    return {h+bump,std::lerp(wet.saturation,damp,gravel),false,false,0,near,gravel,wet.puddleDepth};
 }
 
 namespace {

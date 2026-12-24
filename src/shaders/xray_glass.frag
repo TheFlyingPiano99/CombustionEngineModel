@@ -27,9 +27,9 @@ void main() {
         float depth=localDepth(worldNormal.z,bank);
         vec3 n=waterNormal(worldPosition,depth);
         float foam=rainRings(worldPosition.xy/lighting.skyColor.w);
+        float footprint=max(length(dFdx(delta)),length(dFdy(delta)));
         if(surfaceColor.a < -4.5) {
             // Once a pixel spans most of a cell the vertex slopes suffice.
-            float footprint=max(length(dFdx(delta)),length(dFdy(delta)));
             vec2 slope=surfaceColor.xy;
             if(footprint<.2) slope=mix(wakeSlope(delta),slope,smoothstep(.08,.2,footprint));
             n=normalize(vec3(n.xy/n.z+slope,1.));
@@ -40,7 +40,7 @@ void main() {
         float z=1./gl_FragCoord.w;
         vec4 hit=traceWater(sceneColor,sceneDepth,z/lighting.skyColor.w,vec3(dir.x,-dir.y,dir.w),
                             camera.eye.w/lighting.skyColor.w);
-        vec3 paint=waterLight(worldPosition,incident,n,foam,hit,depthTint(depth));
+        vec3 paint=waterLight(worldPosition,incident,n,foam,hit,depthTint(depth),footprint);
         paint+=.16*(truckLight(worldPosition,n)+lanternLight(worldPosition,n));
         float bottom=viewDepth(opaqueDepth,camera.eye.w/lighting.skyColor.w)*lighting.skyColor.w;
         float path=length(worldPosition-camera.eye.xyz)*max(0.,bottom/z-1.);
