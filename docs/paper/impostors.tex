@@ -4,7 +4,7 @@
 \subsection{Preserving an address, not just a silhouette}
 The map supplies placement and, when available, heights. Footprint extent, aspect ratio, local density, climate, elevation and regional rules choose building proportions, roof family, facade palette and bay counts. A tall, narrow footprint can select a tower. This is inference, not a reconstruction of actual architectural details. Procedural bridges span detected water crossings; level crossings have a distinct gated design.
 
-At nominal quality a building changes directly from its detailed mesh to a two-triangle instance near 1 km. There is no intervening low-poly house. One card represents each selected building; the system reduces range rather than thinning blocks. A finer footprint quadrant \emph{replaces} its parent, with a 650 ms arrival fade. Beyond the last cards, overhead roof stamps rendered into $512^2$ tiles are reduced to $64^2$ and tint built ground. At this scale individual room identity is intentionally lost.
+At nominal quality a building changes directly from its detailed mesh to a two-triangle instance near 1 km, subject to a size guard. There is no intervening low-poly house. One card represents each selected building; the system reduces range rather than thinning blocks. A finer footprint quadrant \emph{replaces} its parent, with a 650 ms arrival fade. Beyond the last cards, overhead roof stamps rendered into $512^2$ tiles are reduced to $64^2$ and tint built ground. At this scale individual room identity is intentionally lost.
 
 \subsection{A bounded visibility query}
 Let $O$ be a point on the rasterized card, $E$ the eye, both relative to the building center in its yaw-aligned frame, and $d=O-E$. For half-extents $s_i>0$, intersect $O+t d$ with the slabs $[-s_i,s_i]$. The largest lower bound $t_0$ identifies the entry face; discard if it exceeds the smallest upper bound $t_1$. The shader guards divisions at near-zero ray components. The normalized entry is $P=(O+t_0d)\oslash s$, where $\oslash$ is componentwise division.
@@ -47,7 +47,7 @@ For a wall hit on axis $i$, hold the face fixed and differentiate $H=O+td$ using
 \end{equation}
 Compute screen derivatives of $O$ \emph{before} branches. Sum absolute horizontal and vertical derivatives, then scale by wall dimensions, bays and floors. Unlike differences of room indices, this footprint does not explode when a neighboring fragment selects another wall. The mesh and proxy use the same face and room keys, varying lamp schedules with time and darkness. Subpixel windows approach mean emission.
 
-Depth remains a compromise. A bounded forward bias helps the card clear small terrain irregularities while preserving distant occlusion. It does not write the analytic hit depth. Buildings near a ridge, concave footprints and overlapping cards remain failure cases.
+The shader classifies the hit but does not write its depth. Section~\ref{sec:support} derives what the depth buffer sees instead, and why the distinction matters even for a perfect box.
 
 \lead{Cost per fragment.} The wall path needs no image query for roof shape. In a ring transition, a pitched roof reads at most two azimuths on each of two rings for its slope field; in a pole transition it reads at most two azimuths and one top sample. The number of lookups is independent of the number of storeys. The number of fragments is not: expanding a card to cover a rotated footprint trades vertex work for possible overdraw, especially in overlapping skylines.
 \stopcols

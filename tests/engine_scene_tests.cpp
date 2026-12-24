@@ -1,4 +1,6 @@
 #include "editor/engine_document.hpp"
+#include "audio/tire_sound.hpp"
+#include <raylib.h>
 #include "car/frame_pacing.hpp"
 #include "app/workshop_session.hpp"
 #include "render/engine_scene.hpp"
@@ -17,6 +19,77 @@ namespace {
 
     void require(bool condition, const char* message) {
         if (!condition) throw std::runtime_error(message);
+    }
+
+    void checkTireSounds(const std::filesystem::path& directory) {
+        using namespace tire_audio;
+        using Ground=Mud::Ground;
+        Contact c{.ground={.paved=true},.treadSpeed=8,.travelSpeed=8,.load_N=7500};
+        const auto clean=levels(c);
+        c.treadSpeed=-8;
+        require(clean.gain[asphalt]>0 && levels(c).gain==clean.gain,"Reverse rolls at the same volume");
+        c.treadSpeed=14;
+        require(levels(c).rollingRate>clean.rollingRate && levels(c).gain[asphalt]>clean.gain[asphalt],
+                "Speed must affect pitch and volume");
+        c.treadSpeed=8;
+        c.ground.finish=Ground::concrete;
+        require(levels(c).gain[concrete]>0 && !levels(c).gain[asphalt],"Concrete has its own tread loop");
+        c.ground.finish=Ground::rail;
+        require(levels(c).gain[rail]>0,"Raised rails clatter");
+        c.ground={.saturation=1,.paved=true};
+        require(levels(c).gain[wet]>0 && levels(c).gain[asphalt]<clean.gain[asphalt],"Wet pavement spray");
+        c.ground.saturation=0;
+        c.coating=.7f;
+        require(levels(c).gain[mud]>0 && levels(c).gain[asphalt]<clean.gain[asphalt],"Mud carried onto pavement");
+        c.coating=0;
+        c.treadSpeed=0;
+        c.slip=8;
+        require(levels(c).gain[skid]>0 && !levels(c).gain[asphalt],"Locked tire squeals without rolling");
+        c.ground={.gravel=.6f,.finish=Ground::grass};
+        c.treadSpeed=8;
+        c.travelSpeed=0;
+        const auto spin=levels(c);
+        require(spin.gain[slide]>0 && !spin.gain[skid] && spin.gain[grass]>0 && spin.gain[gravel]>0,
+                "Wheelspin on mixed ground must scuff both materials");
+        c.ground={.saturation=.95f,.puddleDepth=.04f};
+        require(levels(c).gain[water]>0 && levels(c).gain[mud]>0 && levels(c).gain[dirt]>0,"Muddy puddle");
+        c.load_N=0;
+        require(levels(c).gain==Mix{}.gain,"Airborne tires and uncontacted puddles must be silent");
+        c.immersion_m=.25f;
+        const auto splash=levels(c);
+        c.immersion_m=1.5f;
+        require(splash.gain[water]>0 && levels(c).gain[water]<splash.gain[water],
+                "Water contact without bed contact, muffled below the surface");
+
+        Mixer mixer(directory,[](const std::filesystem::path& file) {
+            Wave wave=LoadWave(file.string().c_str());
+            require(wave.data && wave.channels==1 && wave.sampleSize==16 &&
+                    wave.sampleRate==sampleRate && wave.frameCount>sampleRate,"Missing or invalid tire loop");
+            auto* p=static_cast<const std::int16_t*>(wave.data);
+            std::vector<std::int16_t> pcm(p,p+wave.frameCount);
+            UnloadWave(wave);
+            return pcm;
+        });
+        Frame frame{};
+        spatial::Listener ears;
+        ears.eye={0,0,0};
+        for(int i=0;i<4;++i) {
+            float side=i%2 ? 1.f : -1.f;
+            frame[i]={.position={side*2,0,0},.ground={.paved=true},.treadSpeed=12,.travelSpeed=12,.load_N=7500};
+            mixer.update(ears,frame);
+            double left=0,right=0;
+            for(unsigned k=0;k<sampleRate;++k) {
+                const auto x=mixer.process();
+                left+=x.left*x.left;
+                right+=x.right*x.right;
+            }
+            require(left+right>.001 && side*(right-left)>0,"Each tire must reach the correct ear independently");
+            frame[i]={};
+            mixer.update(ears,frame);
+            for(unsigned k=0;k<sampleRate;++k) mixer.process();
+            const auto silence=mixer.process();
+            require(silence.left==0 && silence.right==0,"No tire sound after parking");
+        }
     }
 
     // Look for a continuous shaft wall in the opaque hub geometry. The case,
@@ -54,6 +127,49 @@ namespace {
 }
 
 int main(int argc, char** argv) try {
+    checkTireSounds(std::filesystem::path(argv[1]).parent_path()/"assets"/"ambience"/"tires");
+    {
+        const Vector2 way[]={{-40,0},{0,0},{24,9},{44,10}};
+        const auto parts=railway::curve(way,false);
+        require(parts.size()==5,"Both railway corners need circular fillets");
+        for(size_t i=1;i<parts.size();++i) {
+            const auto a=parts[i-1].at(1),b=parts[i].at(0);
+            require(Vector2Distance(a.p,b.p)<.001f && Vector2Distance(a.forward,b.forward)<.0001f,
+                    "Railway arcs must match both adjacent tangents without a kink");
+        }
+        railway::Network network;
+        auto& line=network.lines.emplace_back();
+        railway::sample(parts,{},[&](int,railway::Station s){line.push_back(s);});
+        network.index();
+        const auto incline=[](Vector2 p){
+            return std::max(0.f,p.x*.07f)+(p.x< -18 ? -.08f : .08f)*p.y;
+        };
+        network.profile(incline,2.5f); // enough engineered fill to meet the full grade target
+        for(size_t i=1;i<line.size();++i) {
+            const auto& a=line[i-1];
+            const auto& b=line[i];
+            const float length=Vector2Distance(a.p,b.p);
+            require(length>.63f && length<.67f && std::abs(b.z-a.z)<=.04f*length+.0001f,
+                    "Keep uniform sleeper spacing and a bounded rail grade through bends");
+            for(float side:{-railway::axis,railway::axis})
+                require(std::abs((b.z-a.z)+side*(b.bank-a.bank))<=.04f*length+.0002f,
+                        "Changing cant cannot spend the same grade budget twice");
+        }
+        network.profile([](Vector2 p){return p.x*.3f;});
+        for(const auto& s:line)
+            require(s.z<=s.p.x*.3f+2*railway::bed+.001f,
+                    "Unsupported track cannot climb away from the hillside");
+        network.profile([](Vector2){return 0.f;});
+        const auto height=[&](Vector2 p){return network.support(p,0,1,Tire::outerRadius_m);};
+        for(const auto& a:line) for(float side:{-1.f,1.f}) {
+            const auto p=Vector2Add(a.p,Vector2Scale(railway::left(a.forward),side*railway::axis));
+            require(std::abs(height(p)-railway::crown)<.001f,
+                    "A tire on either rail must not drop through a curved joint");
+        }
+        const auto sleeper=Vector2Lerp(line[3].p,line[4].p,.5f);
+        require(height(sleeper)>height(line[3].p)+.025f && height(sleeper)<railway::crown,
+                "Sleepers have lower, separate impacts between rail heads");
+    }
     {
         truck_view::FramePacing pacing;
         float elapsed=0,sim=0;
@@ -402,6 +518,19 @@ int main(int argc, char** argv) try {
         const double jan=duration<double>(sys_days{2024y/January/1}.time_since_epoch()).count();
         const auto winter=palette(mild,jan),summer=palette(mild,jan+184*86400.);
         const auto autumn=palette(mild,jan+295*86400.);
+        require(census(climateAt({30,109,0}),550)[dawnRedwood]>100 &&
+                census(climateAt({40,-123.8,0}),200)[coastRedwood]>900 &&
+                woods[coastRedwood]+woods[dawnRedwood]==0 && woods[hazel]+woods[hawthorn]>120,
+                "Distinct redwood habitats and a mixed temperate understory");
+        require(winter[dawnRedwood].w==0 && summer[dawnRedwood].w==1 && winter[coastRedwood].w==1 &&
+                winter[larch].w==0 && winter[fir].w==1 && palette(south,jan)[maple].w>.98f &&
+                autumn[maple].w>0 && autumn[maple].w<1 && autumn[stride+maple].w<autumn[maple].w &&
+                autumn[woodland].w>.9f && summer[woodland].w==0,
+                "Crown density, alpine senescence and autumn shedding follow the local season");
+        for(int day=250;day<364;++day) {
+            const float a=palette(mild,jan+day*86400.)[oak].w,b=palette(mild,jan+(day+1)*86400.)[oak].w;
+            require(a>=b && a-b<.02f,"Autumn leaf loss must be gradual and monotone");
+        }
         const auto diff=[](Vector4 a,Vector4 b){return std::abs(a.x-b.x)+std::abs(a.y-b.y)+std::abs(a.z-b.z);};
         require(autumn[maple].x>2*autumn[maple].y && summer[maple].y>winter[maple].y &&
                 diff(winter[meadow],summer[meadow])>.15f && diff(summer[meadow],summer[stride+meadow])>.08f,
@@ -463,10 +592,31 @@ int main(int argc, char** argv) try {
         }
         terrain::RoadGrade grade;
         grade.build(maps,budapestTile,atlas,axis,[](int i){return i/n<4;});
-        grade.solve(heights,6,0,0,false);
+        const auto original=heights;
+        grade.solve(heights,6);
         require(grade.active(),"Exercise mapped road grading beside a fixed bank");
-        for(int i=0;i<n*n;++i)
-            require(grade.offset(i)==0,"A fixed bank must not create pits in a flat dry road");
+        require(heights==original,"A fixed bank must not create pits in a flat dry road");
+        // A 60% climb used to trigger the unbounded network-wide fallback,
+        // raising the bottom and cutting a trench into the top of the hill.
+        auto incline=std::make_shared<world::MapTile>();
+        incline->key=tile->key;
+        world::mvt::Routes road(incline->key);
+        road.add(*incline,{{246,256},{266,256}},8,false,false,budget);
+        road.finish(*incline);
+        maps[world::MapTile::slot(tile->key)]=incline;
+        grade.build(maps,budapestTile,atlas,axis,[](int){return false;});
+        for(int y=0;y<n;++y) for(int x=0;x<n;++x) heights[y*n+x]=6.f*x;
+        const auto hill=heights;
+        grade.solve(heights,6);
+        require(heights==hill,"Crossfall correction cannot flatten a steep climb or change its surroundings");
+        for(int y=0;y<n;++y) for(int x=0;x<n;++x) heights[y*n+x]+=3.f*(y-4);
+        grade.solve(heights,6);
+        for(int x=0;x<n;++x) {
+            require(heights[4*n+x]==hill[4*n+x] && std::abs(heights[5*n+x]-heights[3*n+x])<=2,
+                    "Bank about the original centreline, not a lengthwise height envelope");
+            for(int y=1;y<n;++y) require(heights[y*n+x]>=heights[(y-1)*n+x],
+                    "The shoulder of a planar hillside must not develop a ridge or ditch");
+        }
     }
     {
         const world::Geodetic here{.0001,179.9999,0}, ahead{-.0001,-179.9999,0};
@@ -606,6 +756,37 @@ int main(int argc, char** argv) try {
         require(patch.sample(26,0,0)==started,"A moving mesh must retain in-progress world heights");
         for(int i=0;i<19;++i) patch.advance(.05f);
         require(std::abs(patch.sample(26,0,0)-h-5)<.001f,"Shifting the patch must not reset blend time");
+    }
+    {
+        // A diagonal road has three pinned corners and one high shoulder
+        // in the same quad. The fourth tap must never bend the road half.
+        terrain::Spline patch;
+        const auto pinned=[](int x,int y){return x>=y;};
+        const auto bed=[&](int x,int y){return .5f*x-.25f*y+(pinned(x,y) ? 0.f : 18.f);};
+        patch.retarget(0,0,bed,false,16,pinned);
+        const float shoulder=patch.sample(0,1,0);
+        require(shoulder>10 && shoulder<bed(0,1) && shoulder==patch.atKnot(0,1,0),
+                "Smooth only the unpinned side of the graded strip");
+        patch.retarget(0,0,[&](int x,int y){return bed(x,y)+4;},true,16,pinned);
+        for(int frame=0;frame<20;++frame) {
+            patch.advance(.05f);
+            const float datum=patch.atKnot(0,0,0);
+            for(int i=0;i<=10;++i) for(int j=0;j<=i;++j) {
+                const float x=i*.1f,y=j*.1f;
+                require(std::abs(patch.sample(x,y,0)-datum-(.5f*x-.25f*y))<.00001f,
+                        "A streaming grade stays planar right up to a diagonal edge");
+            }
+        }
+        require(std::abs(patch.atKnot(0,0,0)-2)<.0001f,"Graded knots share the terrain clock");
+        // A later tile changes only the far edge. Independently restarting
+        // that row would steepen the road while the other row moved ahead.
+        patch.retarget(0,0,[&](int x,int y){return bed(x,y)+4+(y==1 ? .1f : 0.f);},true,16,pinned);
+        for(int frame=0;frame<40;++frame) {
+            patch.advance(.05f);
+            const float across=patch.atKnot(1,1,0)-patch.atKnot(1,0,0);
+            require(across>=-.251f && across<=-.149f,"A late edge edit must not twist a moving road");
+        }
+        require(std::abs(patch.atKnot(1,1,0)-4.35f)<.0001f,"Reach the corrected edge height");
     }
     std::array<bool,std::tuple_size_v<world::MapWindow>> seen{};
     for (auto k:window) if (k.zoom==13) {
@@ -1187,6 +1368,24 @@ int main(int argc, char** argv) try {
             }
         }
         require(t.speed*3.6f>=60,"Truck must reach road speed under its own power");
+        for(int gear=5;gear<=7;++gear) {
+            const float previous=t.gearbox.ratio(false);
+            for(int i=0;i<50;++i)
+                t.advance(.02f,{.throttle=.5f,.shift=i==0},pavement);
+            const float ratio=t.gearbox.ratio(false);
+            const float crank=t.engine->getCrankshaft()->getSpeed_rad_s();
+            const float shaft=t.engine->getDriveshaft()->getSpeed_rad_s();
+            require(t.gearbox.currentGear==gear && ratio>0 && ratio<previous &&
+                    t.engine->isClutchEngaged() && shaft>0 && std::abs(crank-ratio*shaft)<.01f,
+                    "Each overdrive must lock the running engine to the new shaft ratio");
+        }
+        t.advance(.02f,{.shift=1},pavement);
+        require(t.gearbox.currentGear==7 && t.engine->isClutchEngaged(),
+                "Shifting above seventh must not interrupt drive");
+        for(int gear=6;gear>=4;--gear) {
+            t.advance(.02f,{.shift=-1,.clutch=true},pavement);
+            require(t.gearbox.currentGear==gear,"Downshift through the overdrives to direct fourth");
+        }
         // A sloped railing must catch the bumper before either front tire,
         // without blocking the road beneath it or beyond the end of the ramp.
         const std::array guards{Car::Barrier{0,0,3.8f,0,1,6,.17f,.31f,-.05f}};
@@ -1243,6 +1442,16 @@ int main(int argc, char** argv) try {
         t.driving=true;
         auto pavement=[](float,float){return Car::Ground{0,0,true};};
         const auto initial=t.fuel;
+        // Select the full range with the manual clutch while parked.
+        t.advance(.02f,{.range=true},pavement);
+        for(int gear=1;gear<=7;++gear) {
+            t.advance(.02f,{.shift=1,.clutch=true},pavement);
+            require(t.gearbox.currentGear==gear && t.drive.locked &&
+                    std::abs(t.gearbox.ratio(true)-1.87f*t.gearbox.ratio(false))<1e-5f,
+                    "All seven manual gears are available in low range");
+        }
+        for(int gear=6;gear>=0;--gear) t.advance(.02f,{.shift=-1,.clutch=true},pavement);
+        t.advance(.02f,{.range=true},pavement);
         const auto started=std::chrono::steady_clock::now();
         for(int i=0;i<200;++i) {
             Car::Controls keys;
@@ -1317,6 +1526,9 @@ int main(int argc, char** argv) try {
         require(!t.blocked && !t.drowned && t.ignition && t.rpm>400 && t.intakeDepth<0 &&
                 t.displaced_m3>.03f && wake>.0001f && t.speed<-.1f,
                 "Shallow water must admit a running truck and receive tire displacement");
+        for(int k=0;k<4;++k)
+            require(t.contacts[k].waterDepth==depth && t.immersion_m[k]>.05f,
+                    "Each tire should report its own water contact in a ford");
         depth=2.2f;
         t.advance(.04f,{},ford);
         require(t.intakeDepth>0 && !t.drowned,"A brief splash should not drown the intake");
@@ -1909,6 +2121,44 @@ int main(int argc, char** argv) try {
                     boat.sway=-1;
                     scene->advanceLaunch(.04f,{});
                     require(boat.x>contact,"The launch must be free to turn away from the bank");
+                    // Wooded banks may put the outer roots of water-tolerant
+                    // trees within reach of the hull, but never plant offshore.
+                    auto bankTrees=std::make_shared<world::MapTile>(*river);
+                    const int column=int(bank[0]*512)-1;
+                    require(column>=0,"Shoreline fixture must include the last dry column");
+                    for(int j=0;j<512;++j) bankTrees->cover[j*512+column]=world::MapTile::trees;
+                    auto wooded=harbor;
+                    wooded[world::MapTile::slot(river->key)]=bankTrees;
+                    scene->setMapWindow(wooded);
+                    scene->build(state);
+                    scene->selectScenery({},{});
+                    bool brushed=false;
+                    for(int i=EngineScene::solidTree;i<=EngineScene::treeCard && !brushed;++i) {
+                        for(const auto& tree:scene->instances()[i]) {
+                            const auto species=foliage::speciesOf(int(tree.sizeTint.w));
+                            if(species!=foliage::willow && species!=foliage::alder) continue;
+                            const auto p=tree.positionAngle;
+                            const auto uv=world::tileUv(river->key,scene->locationAt({p.x,p.y,p.z}));
+                            const auto bankPoint=scene->terrainFrame().toLocal(world::tileCoordinate(
+                                river->key,(column+1)/512.,uv[1]));
+                            const float gap=float(bankPoint.east_m)-p.x/u;
+                            if(gap<0 || gap>.07f*tree.sizeTint.x/u || std::abs(p.y)<40*u) continue;
+                            boat.x=float(bankPoint.east_m)-18+.96f;
+                            boat.y=p.y/u;
+                            boat.speed=boat.yaw=0;
+                            boat.heading=PI/2;
+                            boat.sway=3;
+                            scene->advanceLaunch(.04f,{});
+                            brushed=std::ranges::any_of(scene->treeImpulses(),[&](Vector4 j) {
+                                return j.x==p.x && j.y==p.y && j.z<0;
+                            });
+                            if(brushed) break;
+                        }
+                    }
+                    require(brushed,"A sideways hull impact should shake a riverside tree");
+                    scene->setMapWindow(harbor);
+                    scene->build(state);
+                    scene->advanceLeaves(.25f,{},{});
                     boat.x=x;
                     boat.y=y;
                     boat.heading=heading;
@@ -2107,9 +2357,27 @@ int main(int argc, char** argv) try {
                     scene->setMapWindow(basin);
                     const auto roadbed=scene->truckSurface(east,north);
                     require(roadbed.gravel==0 && roadbed.paved,"A riverside road retains asphalt over gravel");
+                    world::WeatherSample shower{};
+                    shower.valid=true;
+                    shower.precipitation_mm_h=2;
+                    scene->setWeather(shower);
+                    const auto slick=scene->truckSurface(east,north);
+                    require(slick.paved && slick.gravel==0 && slick.saturation==scene->groundWetness().film &&
+                            slick.saturation>roadbed.saturation+.6f && slick.height==roadbed.height,
+                            "Ordinary rain wets asphalt without changing the grade");
+                    Mud surface;
+                    Tire tread;
+                    tread.support(Tire::loadedRadius_m,0);
+                    const auto dryForce=tread.contact(surface,roadbed,0,0,0,.002f,12,2,0,1,0);
+                    const auto wetForce=tread.contact(surface,slick,0,0,0,.002f,12,2,0,1,0);
+                    require(std::abs(wetForce.x)<.85f*std::abs(dryForce.x) &&
+                            std::abs(wetForce.y)<.85f*std::abs(dryForce.y) && !surface.hasTracks(),
+                            "Rain reduces braking and lateral grip without digging into asphalt");
                     basin[world::MapTile::slot(plaza->key)]=plaza;
                     scene->setMapWindow(basin);
-                    require(scene->truckSurface(east,north).paved,"Concrete uses paved tire contact even away from roads");
+                    const auto concrete=scene->truckSurface(east,north);
+                    require(concrete.paved && concrete.saturation==slick.saturation,
+                            "Concrete uses wet paved tire contact even away from roads");
                     auto track=std::make_shared<world::MapTile>(*plaza);
                     world::mvt::Routes network(track->key);
                     int budget=10000;
@@ -2120,7 +2388,33 @@ int main(int argc, char** argv) try {
                     require(!scene->truckSurface(east,north).paved,"An explicit dirt track overrides urban ground");
                     basin[world::MapTile::slot(dry->key)]=dry;
                     scene->setMapWindow(basin);
-                    require(!scene->truckSurface(east,north).paved,"Unmarked rural ground remains soft");
+                    const auto soaked=scene->truckSurface(east,north);
+                    require(!soaked.paved && soaked.saturation==Mud::moisture(east,north,.5f).saturation,
+                            "Tire contact uses the retained rainfall on unmarked rural ground");
+                    shower.precipitation_mm_h=0;
+                    scene->setWeather(shower);
+                    auto residual=scene->groundWetness();
+                    require(scene->rainIntensity()==0 && residual.film==slick.saturation && residual.soil==.5f,
+                            "Stopping rainfall stops impacts without instantly drying the ground");
+                    residual.advance(120,0);
+                    require(residual.film>0 && residual.film<.15f && residual.soil>.25f && residual.soil<.5f,
+                            "Pavement dries sooner than soil");
+                    residual.advance(1,15000);
+                    require(residual.soil<.001f,"Fast travel must not carry a storm across weather cells");
+                    scene->setWeather({});
+                    const auto drained=scene->truckSurface(east,north);
+                    require(drained.saturation<soaked.saturation && drained.height==soaked.height &&
+                            scene->groundWetness().film==0,
+                            "Resetting local weather drops retained rain");
+                    Mud dampField,dryField;
+                    require(dampField.compress(0,0,0,.1f,soaked.saturation,220000,2)>
+                            dryField.compress(0,0,0,.1f,drained.saturation,220000,2),
+                            "The same tire pressure and slip dig deeper in rain-soaked soil");
+                    shower.precipitation_mm_h=shower.snowfall_mm_h=3;
+                    scene->setWeather(shower);
+                    require(scene->groundWetness().film==0 && scene->groundWetness().soil==0,
+                            "Snow alone must not produce liquid wetness");
+                    scene->setWeather({});
                     const float bump=Mud::roughness(east,north);
                     require(std::abs(scene->truckSurface(east,north).height-scene->terrainHeightAt(flight)/u-bump)<.001f,
                             "Natural ground must include the same relief as the shader");
@@ -2185,13 +2479,12 @@ int main(int argc, char** argv) try {
                         for(int j=-20;j<=20;++j) for(int k=-3;k<3;++k)
                             require(std::abs(section(j,(k+1)*.5f)-section(j,k*.5f))<=.0501f,
                                     "Road and rail crossfall must not exceed ten percent");
-                        for(int j=-40;j<40;++j) for(int k=-3;k<=3;++k)
-                            require(std::abs(section((j+1)*.5f,k*.5f)-section(j*.5f,k*.5f))<=
-                                    (rail?.0201f:.0601f),"Excessive longitudinal ramp gradient");
+                        const float expected=diagonal ? (along-10*cross)*.70710678f : along;
+                        require(std::abs(section(20,0)-section(-20,0)-expected)<.08f,
+                                "Crossfall adjustment must preserve the uphill component even on an oblique way");
                         if(diagonal) continue;
-                        require(h(20,0)>h(-20,0) && h(20,0)-h(-20,0)<along &&
-                                std::abs(h(0,90)-hillside)<.01f && std::abs(h(0,20)-shoulder)>.01f,
-                                "Limit longitudinal grade and blend the shoulder back to unmodified terrain");
+                        require(std::abs(h(0,90)-hillside)<.01f && std::abs(h(0,20)-shoulder)>.01f,
+                                "Blend the shoulder back to unmodified terrain");
                         require(std::abs(scene->truckSurface(east,north).height-h(0,0))<.001f,
                                 "Tires must use the graded surface");
                         for(const auto& v:scene->terrainVertices())
@@ -2451,6 +2744,59 @@ int main(int argc, char** argv) try {
                 }
                 viewHouse(9700);
                 require(cards.empty(),"Default card range ends at 9600 metres");
+                {
+                    // Use a year-round species so the test doesn't depend on the host's calendar.
+                    auto grove=std::make_shared<world::MapTile>();
+                    grove->key=tile->key;
+                    const int x0=std::clamp(cell%side-16,0,side-32),y0=std::clamp(cell/side-16,0,side-32);
+                    for(int y=y0;y<y0+32;++y) for(int x=x0;x<x0+32;++x)
+                        grove->cover[y*side+x]=world::MapTile::trees;
+                    auto field=maps;
+                    field[world::MapTile::slot(tile->key)]=grove;
+                    scene->setMapWindow(field);
+                    scene->build(state);
+                    scene->selectScenery(flight,{});
+                    const auto stand=nearTrees();
+                    const auto pine=std::ranges::find_if(stand,[](const auto& t) {
+                        return foliage::speciesOf(int(t.sizeTint.w))==foliage::scotsPine;
+                    });
+                    require(pine!=stand.end(),"Woodland includes evergreen trees in winter");
+                    const auto root=pine->positionAngle;
+                    const Vector3 eye{root.x,root.y,root.z+3*u};
+                    scene->selectScenery(eye,{});
+                    const auto attached=batches[EngineScene::leafQuad].size();
+                    require(attached>100,"Close trees use individual instanced leaves");
+                    auto parked=std::move(scene->truck);
+                    auto& t=scene->truck;
+                    t=Car{};
+                    t.install(std::filesystem::path(argv[1])/"danube-t4.xml");
+                    t.driving=true;
+                    t.parking=false;
+                    t.x=root.x/u-3.4f;
+                    t.y=root.y/u;
+                    t.heading=0;
+                    t.speed=16;
+                    t.settle(root.z/u);
+                    scene->advanceTruck(.06f,{});
+                    const auto& leaves=scene->fallingLeaves();
+                    require(t.vegetationImpact.joules>100 && !leaves.empty() &&
+                            std::ranges::any_of(scene->treeImpulses(),[&](Vector4 j) {
+                                return j.x==root.x && j.y==root.y && j.z>0;
+                            }),"Truck contact must shake and shed from the struck tree");
+                    scene->truck=std::move(parked);
+                    const auto first=leaves.front().positionAngle;
+                    scene->advanceLeaves(.1f,eye,{5,0});
+                    require(!leaves.empty() && leaves.front().positionAngle.x>first.x &&
+                            leaves.front().positionAngle.z<first.z,"Leaves descend and accelerate downwind");
+                    for(int i=0;i<60;++i) scene->advanceLeaves(.25f,eye,{});
+                    require(leaves.empty() && batches[EngineScene::leafQuad].size()==attached &&
+                            std::ranges::all_of(scene->treeImpulses(),[](Vector4 v){return !v.z && !v.w;}),
+                            "Impact particles and shake expire without detaching permanent leaves");
+                    for(int i=0;i<240 && leaves.empty();++i) scene->advanceLeaves(.25f,eye,{10,0});
+                    require(!leaves.empty(),"Wind alone should occasionally shed leaves");
+                    scene->setMapWindow(maps);
+                    scene->build(state);
+                }
                 const auto empty=[](const auto& batch){return batch.empty();};
                 scene->selectScenery(flight,{0,0,0});
                 require(std::ranges::all_of(batches,empty),"Zero range hides all scenery");
@@ -2474,7 +2820,7 @@ int main(int argc, char** argv) try {
                 require(models[EngineScene::treeCard].size()==6,"A tree card needs just two triangles");
                 require(models[EngineScene::houseCard].size()==6 && models[EngineScene::towerCard].size()==6,
                         "Both skyline models need just two triangles");
-                for(int species=0;species<foliage::count;++species) {
+                for(int species=0;species<foliage::assets;++species) {
                     const auto& tree=models[EngineScene::solidTree+species];
                     size_t leaves=0,wood=0;
                     for(const auto& v:tree) {
@@ -2547,10 +2893,28 @@ int main(int argc, char** argv) try {
                 using Atlas=EngineScene::PlantAtlas;
                 const auto atlas=EngineScene::foliageAtlas(models,.36f,scene->cardSources());
                 require(atlas.pixels.size()==Atlas::layerPixels*Atlas::layers && Atlas::views==17 &&
-                        Atlas::bearings==8 && Atlas::assets==20 && Atlas::buildings==6 && Atlas::layers<=256 &&
+                        Atlas::bearings==8 && Atlas::assets==68 && Atlas::buildings==6 && Atlas::layers<=256 &&
                         Atlas::interval==std::chrono::minutes(5),"Two rings plus a pole per asset, refreshed off-thread");
                 constexpr int n=Atlas::side;
                 std::array<bool,Atlas::frames> seen{};
+                for(int s=0;s<foliage::count;++s) {
+                    const auto* layer=atlas.pixels.data()+s*Atlas::layerPixels;
+                    for(int mode=3;mode<Atlas::planes;++mode) {
+                        int ink=0;
+                        for(int y=0;y<n;++y) for(int x=0;x<n;++x)
+                            ink+=layer[(y*Atlas::planes+mode)*n+x].a!=0;
+                        require(ink>200 && ink<n*n*9/10,"Single leaves and sprays must be perforated cutouts");
+                    }
+                    const auto first=Atlas::frame(s,0),second=Atlas::frame(s+foliage::count,0);
+                    const auto* a=atlas.pixels.data()+Atlas::layer(first)*Atlas::layerPixels+Atlas::offset(first);
+                    const auto* b=atlas.pixels.data()+Atlas::layer(second)*Atlas::layerPixels+Atlas::offset(second);
+                    int different=0;
+                    for(int y=0;y<n/2;++y) for(int x=0;x<n/2;++x) {
+                        const int k=y*n*Atlas::planes+x;
+                        different+=a[k].a!=b[k].a;
+                    }
+                    require(different>50,"Each species needs distinct silhouettes for its two variants");
+                }
                 for(int frame=Atlas::objectStart;frame<Atlas::frames;++frame) {
                     seen[frame]=true;
                     const auto* p=atlas.pixels.data()+Atlas::layer(frame)*Atlas::layerPixels+Atlas::offset(frame);
@@ -2607,9 +2971,9 @@ int main(int argc, char** argv) try {
                             require(opaque==width*width,"No cracks along the shared edges of a top-down building");
                         }
                         if(packed) {
-                            const int tile=(frame-Atlas::fullLayers)&3;
-                            const auto* last=atlas.pixels.data()+(Atlas::layer(frame)+1)*Atlas::layerPixels-15;
-                            require(last[6*(tile/2)+tile%2].a,"Every packed view survives to its own 1x1 mip");
+                            const auto* last=atlas.pixels.data()+(Atlas::layer(frame)+1)*Atlas::layerPixels-5*Atlas::planes;
+                            require(last[Atlas::offset(frame,2)].a,
+                                    "Every packed view survives to its own 1x1 mip");
                         }
                     }
                     // Equal opaque counts need not mean identical views.
@@ -2626,22 +2990,31 @@ int main(int argc, char** argv) try {
                     }
                 }
                 for(int asset=0;asset<Atlas::assets;++asset) for(int view=0;view<8;++view) {
-                    const auto* p=atlas.pixels.data()+(asset*8+view)*Atlas::layerPixels;
-                    const auto* next=atlas.pixels.data()+(asset*8+(view+1)%8)*Atlas::layerPixels;
+                    const auto sideView=[&](int angle) {
+                        const int frame=Atlas::frame(asset,angle);
+                        return atlas.pixels.data()+Atlas::layer(frame)*Atlas::layerPixels+Atlas::offset(frame);
+                    };
+                    const auto* p=sideView(view);
+                    const auto* next=sideView((view+1)%8);
+                    const bool tree=asset<foliage::assets;
+                    const int width=tree?n/2:n;
                     int opaque=0,wood=0,leaves=0,casters=0,different=0,sloped=0;
-                    for(int y=0;y<n;++y) for(int x=0;x<n;++x) {
+                    for(int y=0;y<width;++y) for(int x=0;x<width;++x) {
                         const int k=y*n*Atlas::planes+x;
                         opaque+=p[k].a>0;
-                        wood+=p[k].a && p[k].g;
+                        wood+=tree ? p[k+n].a>0 : p[k].a && p[k].g;
                         leaves+=p[k].a && p[k].r;
                         sloped+=p[k].a && std::abs(int(p[k+n].r)-128)>4;
                         casters+=p[k+2*n].a && p[k+2*n].r;
                         different+=p[k].b!=next[k].b;
                     }
-                    require(opaque>300 && opaque<n*n && leaves>100 && wood>0 && sloped>10,
+                    require(opaque>width*width/55 && opaque<width*width && leaves>width*width/165 && wood>0 && sloped>10,
                             "Capture cutouts with distinct materials and surface normals");
-                    require(different>100 && casters>100,"Each direction must capture geometry and light-space depth");
-                    require(p[Atlas::layerPixels-3].a && p[Atlas::layerPixels-1].a,
+                    require(different>width*width/165 && casters>width*width/165,"Each direction must capture geometry and light-space depth");
+                    const int frame=Atlas::frame(asset,view);
+                    const auto* last=atlas.pixels.data()+(Atlas::layer(frame)+1)*Atlas::layerPixels-(tree?5:1)*Atlas::planes;
+                    if(tree) last+=Atlas::offset(frame,2);
+                    require(last[0].a && last[tree?4:2].a,
                             "Coverage must survive down to the last view and shadow mip");
                 }
                 const auto overhead=EngineScene::foliageAtlas(models,1.f);
@@ -2674,6 +3047,28 @@ int main(int argc, char** argv) try {
                 require(before==scene->terrainRevision() && raised.size()==1 && raised.front().sizeTint.w<0 &&
                         std::abs(raised.front().sizeTint.z-40*u)<.01f,
                         "Detailed parts replace parent buildings without rebuilding terrain");
+                {
+                    auto warehouse=std::make_shared<world::MapTile>(*detail);
+                    warehouse->buildings.front().length=.24f;
+                    warehouse->buildings.front().bottom=0;
+                    parts[world::MapTile::slot(warehouse->key)]=warehouse;
+                    scene->setMapWindow(maps,parts);
+                    scene->build(state);
+                    scene->selectScenery(flight,reduced);
+                    const auto hall=housesAt(EngineScene::detailedHouse).at(0);
+                    const auto p=hall.positionAngle,s=hall.sizeTint;
+                    const Vector3 center{p.x,p.y,p.z+.5f*s.z};
+                    const auto inspect=[&](float distance) {
+                        scene->selectScenery(Vector3Add(center,{distance*std::cos(p.w),distance*std::sin(p.w),0}),reduced);
+                    };
+                    require(s.x>130*u,"Warehouse must extend well into the adaptive billboard band");
+                    inspect(255*u);
+                    require(housesAt(EngineScene::detailedHouse).size()==1 && batches[EngineScene::houseCard].empty(),
+                            "An end-on warehouse still close to the eye needs its solid footprint");
+                    inspect(2.2f*s.x);
+                    require(housesAt(EngineScene::detailedHouse).empty() && batches[EngineScene::houseCard].size()==1 &&
+                            batches[EngineScene::buildingBase].empty(),"Return to just one quad once the footprint fits");
+                }
                 auto high=std::make_shared<world::MapTile>(*detail);
                 high->buildings.front().height=365;
                 parts[world::MapTile::slot(high->key)]=high;
@@ -2681,8 +3076,9 @@ int main(int argc, char** argv) try {
                 scene->build(state);
                 scene->selectScenery(flight,{});
                 require(housesAt(EngineScene::detailedHouse).empty() && batches[EngineScene::detailedTower].size()==1 &&
+                        batches[EngineScene::buildingBase].empty() &&
                         std::abs(batches[EngineScene::detailedTower].front().sizeTint.z-360*u)<.01f,
-                        "A streamed height change must replace rather than overlay the parent house");
+                        "A raised tower replaces the parent without a basement spanning its open ground floor");
                 const auto foot=batches[EngineScene::detailedTower].front().positionAngle;
                 const Vector3 crown{foot.x,foot.y,foot.z+360*u};
                 scene->selectScenery(crown,{});
@@ -2714,10 +3110,15 @@ int main(int argc, char** argv) try {
                     network.add(*tileWithGaps,{{40,240},{400,240}},6,false,false,remaining);
                     network.add(*tileWithGaps,{{60,237},{240,243}},4,true,false,remaining);
                     network.add(*tileWithGaps,{{365,160},{365,239.9375f}},4,true,false,remaining);
+                    network.add(*tileWithGaps,{{300,160},{300,239.75f}},4,true,false,remaining);
+                    network.add(*tileWithGaps,{{280,160},{280,239.625f},{280,270}},4,true,false,remaining);
                     network.add(*tileWithGaps,{{320,160},{320,239}},4,true,false,remaining);
                     network.finish(*tileWithGaps);
-                    require(tileWithGaps->levelCrossings.size()==2,
-                            "Recover shallow and quantized crossings, not a road-width near miss");
+                    require(tileWithGaps->levelCrossings.size()==4 &&
+                            std::ranges::all_of(tileWithGaps->levelCrossings,[](const auto& s) {
+                                return s.centre.x!=320 && std::abs(s.centre.y-240)<.001f;
+                            }),
+                            "Recover shallow, quantized and in-pavement endpoints, not a road-width near miss");
                 }
                 auto crossing=std::make_shared<world::MapTile>();
                 crossing->key=tile->key;
@@ -2786,6 +3187,79 @@ int main(int argc, char** argv) try {
                     require(posts.empty() && entry && exit,"Separate approach sides survive the billboard switch");
                 }
                 {
+                    // Neither tile alone sees a junction. Two different
+                    // approaches share one node, with no provider buffer.
+                    using Tile=world::MapTile;
+                    auto west=std::make_shared<Tile>(),east=std::make_shared<Tile>();
+                    east->key=west->key=tile->key;
+                    ++east->key.x;
+                    world::mvt::Routes roads(west->key),rails(east->key);
+                    int remaining=100000;
+                    roads.add(*west,{{460,cy},{512,cy}},7,false,false,remaining);
+                    roads.add(*west,{{512,cy},{460,cy-52}},4,false,false,remaining,0,{.unpaved=true});
+                    roads.add(*west,{{460,cy+12},{512,cy+12}},9,false,false,remaining,0,{},-1);
+                    roads.add(*west,{{460,cy+18},{512,cy+18}},9,false,true,remaining);
+                    rails.add(*east,{{0,cy-50},{0,cy},{0,cy+50}},4,true,false,remaining);
+                    roads.finish(*west);
+                    rails.finish(*east);
+                    world::MapWindow both{};
+                    both[Tile::slot(west->key)]=west;
+                    both[Tile::slot(east->key)]=east;
+                    const auto seam=scene->terrainFrame().toLocal(world::tileCoordinate(east->key,0,.5));
+                    const Vector3 eye{float(seam.east_m)*u,float(seam.north_m)*u,10*u};
+                    scene->setObserver(eye);
+                    scene->setMapWindow(both);
+                    scene->build(state);
+                    scene->selectScenery(eye,{});
+                    const auto& sites=scene->levelCrossings();
+                    require(sites.size()==2 && sites[0].id!=sites[1].id &&
+                            Vector2Distance(sites[0].centre,sites[1].centre)<.1f &&
+                            batches[EngineScene::crossingGate].size()==4 &&
+                            !batches[EngineScene::trackCrossing].empty(),
+                            "Both streets at a shared seam node need gates and infill, not the bridge or underpass");
+                    both[Tile::slot(west->key)].reset();
+                    scene->setMapWindow(both);
+                    scene->build(state);
+                    scene->selectScenery(eye,{});
+                    require(sites.empty() && batches[EngineScene::trackCrossing].empty(),
+                            "Unload inferred seam crossings with the neighbouring road");
+                    // Opposite digitisation and one packed sample of seam
+                    // disagreement must not place a second set of gates.
+                    auto buffered=std::make_shared<Tile>();
+                    buffered->key=east->key;
+                    world::mvt::Routes overlap(buffered->key);
+                    overlap.add(*buffered,{{.0625f,cy-50},{.0625f,cy+50}},4,true,false,remaining);
+                    overlap.add(*buffered,{{52,cy},{-1,cy}},7,false,false,remaining);
+                    overlap.finish(*buffered);
+                    both[Tile::slot(east->key)]=buffered;
+                    both[Tile::slot(west->key)]=west;
+                    scene->setMapWindow(both);
+                    scene->build(state);
+                    require(sites.size()==2,"Deduplicate the buffered road while retaining the other road axis");
+                }
+                {
+                    auto skew=std::make_shared<world::MapTile>();
+                    skew->key=tile->key;
+                    world::mvt::Routes network(skew->key);
+                    int remaining=100000;
+                    network.add(*skew,{{100,cy},{400,cy}},9,false,false,remaining);
+                    network.add(*skew,{{cx-40,cy-2},{cx+40,cy+2}},4,true,false,remaining);
+                    network.add(*skew,{{cx,200},{cx,300}},4,true,false,remaining,0,{},1);
+                    network.finish(*skew);
+                    maps[world::MapTile::slot(tile->key)]=skew;
+                    const Vector3 eye{float(center.east_m)*u,float(center.north_m)*u,10*u};
+                    scene->setObserver(eye);
+                    scene->setMapWindow(maps);
+                    scene->build(state);
+                    scene->selectScenery(eye,{});
+                    const auto& panels=batches[EngineScene::trackCrossing];
+                    require(std::ranges::any_of(panels,[&](const auto& b) {
+                                return std::abs(b.positionAngle.x-eye.x)>85*u;
+                            }) && std::ranges::all_of(panels,[&](const auto& b) {
+                                return std::abs(b.positionAngle.x-b.sizeTint.x)>.4f*u;
+                            }),"Embed the full oblique crossing, never the nearby track on another layer");
+                }
+                {
                     auto level=std::make_shared<world::MapTile>();
                     level->key=tile->key;
                     world::mvt::Routes network(level->key);
@@ -2807,6 +3281,45 @@ int main(int argc, char** argv) try {
                     require(scene->levelCrossings().size()==1,"Place the crossing on the terrain");
                     const auto site=scene->levelCrossings().front();
                     const Vector3 eye{site.centre.x*u,site.centre.y*u,site.posts[0].foot.z*u};
+                    scene->setObserver(eye);
+                    scene->build(state);
+                    scene->selectScenery(eye,{});
+                    const auto& plain=batches[EngineScene::trackBed];
+                    const auto& inset=batches[EngineScene::trackCrossing];
+                    require(!plain.empty() && !inset.empty(),"Generate both open and embedded track sections");
+                    for(auto model:{EngineScene::trackBed,EngineScene::trackCrossing}) {
+                        for(float side:{-1.f,1.f}) {
+                            float face=1;
+                            for(const auto& v:models[model]) {
+                                const float y=side*v.position.y;
+                                if(v.position.z>=railway::crown-.0061f && y>0)
+                                    face=std::min(face,y);
+                            }
+                            require(std::abs(face-.7175f)<.0001f,"Both swept profiles use 1435 mm inside gauge");
+                        }
+                    }
+                    require(std::ranges::any_of(plain,[&](const auto& bed) {
+                        return Vector4Equals(bed.sizeTint,inset.front().positionAngle);
+                    }),"Crossing panels start on exactly the same ring where the open track stops");
+                    const auto& bay=inset[inset.size()/2];
+                    const Vector2 middle{(bay.positionAngle.x+bay.sizeTint.x)/(2*u),
+                                         (bay.positionAngle.y+bay.sizeTint.y)/(2*u)};
+                    const float datum=(bay.positionAngle.z+bay.sizeTint.z)/(2*u);
+                    scene->truck.settle(datum);
+                    const float deck=scene->truckSurface(middle.x,middle.y).height;
+                    require(std::abs(deck-datum-railway::panel)<.01f &&
+                            std::abs(scene->truckSurface(middle.x+railway::axis,middle.y).height-deck)<.025f,
+                            "Panel infill carries a tire nearly flush with the rails");
+                    const auto& run=plain[plain.size()/4];
+                    const float rx=run.positionAngle.x/u,ry=run.positionAngle.y/u;
+                    scene->truck.settle(run.positionAngle.z/u);
+                    const auto bump=scene->truckSurface(rx+railway::axis,ry).height;
+                    require(bump>scene->truckSurface(rx,ry).height+.10f,
+                            "Unprotected steel rail must lift the tire above the ties");
+                    scene->selectScenery(Vector3Add(eye,{0,0,400*u}),{});
+                    require(plain.empty() && inset.empty() &&
+                            scene->truckSurface(rx+railway::axis,ry).height==bump,
+                            "Switch to ground paint without unloading physical rails");
                     scene->selectScenery(Vector3Add(eye,{995*u,0,0}),{});
                     require(batches[EngineScene::crossingGate].size()==2 && batches[EngineScene::crossingCard].empty(),
                             "Both approaches have gate meshes within 1 km");
@@ -2837,6 +3350,21 @@ int main(int argc, char** argv) try {
                     scene->build(state,nullptr,4.f);
                     drive();
                     require(!car.blocked && car.speed>8,"An open gate must clear the traffic lane");
+                    // Begin with the front axle between the ballast edge and
+                    // first rail. A single slow frame spans the whole head.
+                    car.park();
+                    car.driving=true;
+                    car.parking=false;
+                    car.heading=0;
+                    car.x=rx-1.28f-Car::longitudinal(0);
+                    car.y=ry;
+                    car.settle(scene->terrainHeightAt({rx*u,ry*u,0})/u);
+                    const float startZ=car.body.z;
+                    car.speed=19;
+                    scene->advanceTruck(.04f,{});
+                    require(!car.blocked && car.axles[0].wheels[0].groundZ>startZ+.08f &&
+                            car.axles[0].wheels[1].groundZ>startZ+.08f,
+                            "A fast truck must load both front tires even between presentation frames");
                     car.park();
                 }
                 for(int y=0;y<side;++y) for(int x=216;x<296;++x)
@@ -2845,6 +3373,7 @@ int main(int argc, char** argv) try {
                 world::mvt::Routes track(tile->key);
                 track.add(*crossing,{{40,cy},{cx,cy}},4,true,true,budget);
                 track.add(*crossing,{{472,cy},{cx,cy}},4,true,true,budget);
+                track.add(*crossing,{{211,200},{211,300}},4,true,false,budget);
                 track.finish(*crossing);
                 track.crossings(*crossing,budget);
                 require(crossing->crossings.size()==2,"The two rail ways should meet midstream");
@@ -2867,6 +3396,38 @@ int main(int argc, char** argv) try {
                     require(grade<.023f,"Railway ramps should be gentle");
                 }
                 require(slope,"Bridge approaches must descend to land");
+                {
+                    using Paint=bridge_layout::RoadPaint;
+                    const auto& patch=scene->roadPaint()[world::MapTile::slot(crossing->key)];
+                    require(patch && patch->source==crossing,"Rail approaches need terrain paint cuts");
+                    auto gpu=crossing->transport;
+                    gpu.resize(Paint::capacity);
+                    patch->apply(std::span<uint32_t,Paint::capacity>{gpu});
+                    constexpr unsigned at=world::mvt::Routes::header+2;
+                    require(gpu[at+6]==crossing->transport[at+6],"Leave the independent track below the ramp visible");
+                    // Oppositely digitised ways both end at midspan.
+                    const auto hidden=[&](float x) {
+                        const unsigned record=x<cx ? at : at+3;
+                        const float t=1-std::abs(x-cx)/216.f;
+                        if(!(gpu[record]&Paint::clipped)) return false;
+                        const auto header=Paint::capacity-(gpu[record]>>16);
+                        if(header==Paint::capacity) return true;
+                        for(unsigned i=1;i<=(gpu[header]&65535);++i) {
+                            const auto interval=gpu[header-i];
+                            if(t>=(interval&65535)/65535.f && t<=(interval>>16)/65535.f) return true;
+                        }
+                        return false;
+                    };
+                    require(!hidden(50) && hidden(211) && hidden(cx) && hidden(301) && !hidden(462),
+                            "Replace ground track on both ramps and across the span, not beyond the landings");
+                    for(const auto& beam:batches[EngineScene::bridgeDeck]) {
+                        const auto a=beam.positionAngle;
+                        const Vector3 p{a.x,a.y,0};
+                        if(a.z+beam.sizeTint.z<=scene->terrainHeightAt(p)) continue;
+                        const auto uv=world::tileUv(crossing->key,scene->locationAt(p));
+                        require(hidden(float(uv[0]*side)),"Every exposed rail panel should replace the track below");
+                    }
+                }
                 {
                     const auto toe=batches[EngineScene::bridgeDeck].back();
                     const auto p=toe.positionAngle,s=toe.sizeTint;
@@ -2893,6 +3454,36 @@ int main(int argc, char** argv) try {
                 }
                 for(auto& pier:batches[EngineScene::bridgePier])
                     require(std::abs(pier.positionAngle.x-center.east_m*u)>74*u,"Keep the central fairway clear");
+                {
+                    const Vector3 midspan{center.east_m*u,center.north_m*u,nearDeck.z};
+                    scene->setObserver(midspan);
+                    scene->build(state);
+                    scene->selectScenery(midspan,{});
+                    const auto& rail=batches[EngineScene::trackBed];
+                    require(std::ranges::any_of(rail,[&](const auto& bay) {
+                        const auto a=bay.positionAngle;
+                        return std::abs(a.x-midspan.x)<u && std::abs(a.y-midspan.y)<u &&
+                               std::abs(a.z-midspan.z-.23f*u)<.03f*u;
+                    }),"Swept track follows the bridge deck across the wet way split");
+                    const auto below=scene->terrainFrame().toLocal(world::tileCoordinate(crossing->key,211./side,cy/double(side)));
+                    const Vector3 eye{float(below.east_m)*u,float(below.north_m)*u,nearDeck.z};
+                    scene->setObserver(eye);
+                    scene->build(state);
+                    scene->selectScenery(eye,{});
+                    bool upper=false,lower=false;
+                    for(const auto& bay:rail) {
+                        const auto a=bay.positionAngle,b=bay.sizeTint;
+                        if(std::abs(a.x-eye.x)>3*u || std::abs(a.y-eye.y)>3*u) continue;
+                        const bool along=std::abs(a.x-b.x)>std::abs(a.y-b.y);
+                        const float lift=(a.z-scene->terrainHeightAt({a.x,a.y,0}))/u;
+                        require(along ? lift>.5f : std::abs(lift)<.1f,
+                                "Only the approach track should climb the rail bridge");
+                        upper|=along;
+                        lower|=!along;
+                    }
+                    require(upper && lower,"Keep both the ramp rails and the perpendicular track under them");
+                    scene->setObserver(flight);
+                }
                 {
                     // Exercise the real suspension and obstacle cache, not
                     // just a height query at the end of the slab.
@@ -3093,7 +3684,7 @@ int main(int argc, char** argv) try {
                 }
                 // A disconnected road and a taxiway beyond each bank must
                 // not turn a short mapped road into miles of elevated highway.
-                auto roadCrossing=[&](int spanPixels,int riverExtent,bool tagged) {
+                auto roadCrossing=[&](int spanPixels,int riverExtent,bool tagged,int approach=2) {
                     auto map=std::make_shared<world::MapTile>();
                     map->key=tile->key;
                     int left=256-spanPixels/2,right=left+spanPixels;
@@ -3101,7 +3692,7 @@ int main(int argc, char** argv) try {
                         for(int x=left;x<right;++x)
                             map->cover[y*side+x]=world::MapTile::water;
                     world::mvt::Routes road(map->key);
-                    float a=left-2,b=right+2;
+                    float a=left-approach,b=right+approach;
                     road.add(*map,{{a,cy},{b,cy}},6,false,tagged,budget);
                     road.add(*map,{{0,cy},{a-1,cy}},6,false,false,budget);
                     road.add(*map,{{b,cy},{512,cy}},6,false,false,budget,world::mvt::Routes::taxi);
@@ -3150,9 +3741,79 @@ int main(int argc, char** argv) try {
                 require(batches[EngineScene::bridgeDeck].empty(),"Do not promote a drain to an inferred river bridge");
                 roadCrossing(1,40,true);
                 require(!batches[EngineScene::bridgeDeck].empty(),"Keep a tagged stream bridge");
-                for(auto& beam:batches[EngineScene::bridgeSteel])
-                    require(beam.positionAngle.z<scene->terrainHeightAt({beam.positionAngle.x,beam.positionAngle.y,0})+2*u,
-                            "Stream bridges need a low slab, not river-height trusses");
+                require(batches[EngineScene::stoneArch].size()==1 && !batches[EngineScene::stoneGuard].empty() &&
+                        batches[EngineScene::bridgeSteel].empty(),"Use one stone vault with parapets over a stream");
+                {
+                    scene->setTerrainTile({moved.front(),2,{130,130,130,130}});
+                    roadCrossing(4,40,true,0);
+                    const auto& isolated=batches[EngineScene::bridgeDeck];
+                    require(!batches[EngineScene::stoneArch].empty() &&
+                            std::ranges::any_of(isolated,[](const auto& beam){ return beam.sizeTint.w>.01f; }) &&
+                            std::ranges::any_of(isolated,[](const auto& beam){ return beam.sizeTint.w<-.01f; }),
+                            "Round the road over the arches even when the mapped way stops at the banks");
+                    roadCrossing(4,40,true,30);
+                    const auto& vaults=batches[EngineScene::stoneArch];
+                    require(vaults.size()>1 && batches[EngineScene::bridgePier].size()==vaults.size()+1,
+                            "Adjacent round arches share piers");
+                    float west=1e9f,east=-1e9f;
+                    for(const auto& v:vaults) {
+                        require(v.sizeTint.x==v.sizeTint.z,"Stone vault dimensions preserve the circular profile");
+                        west=std::min(west,(v.positionAngle.x-v.sizeTint.x)/u);
+                        east=std::max(east,(v.positionAngle.x+v.sizeTint.x)/u);
+                    }
+                    auto roadway=batches[EngineScene::bridgeDeck];
+                    std::ranges::sort(roadway,{},[](const auto& beam){ return beam.positionAngle.x; });
+                    require(!roadway.empty(),"Stone crossing needs a road");
+                    float lastZ=0,lastGrade=0;
+                    bool uphill=false,downhill=false;
+                    for(const auto& beam:roadway) {
+                        const auto p=beam.positionAngle,s=beam.sizeTint;
+                        const float x=p.x/u,z=(p.z+s.z)/u,grade=s.w*std::cos(p.w);
+                        const float half=s.x/u-.04f; // remove panel seam overlap
+                        require(z<=scene->terrainHeightAt({p.x,p.y,0})/u+2 && std::abs(s.w)<=.12f,
+                                "Keep the stone bridge low and within the road grade limit");
+                        if(&beam!=&roadway.front())
+                            require(std::abs(z-grade*half-lastZ)<.01f,"No step at either bank or the crest");
+                        require(std::abs(grade-lastGrade)<.03f,"Ease the grade through the whole crossing");
+                        if(x>west && x<east) {
+                            uphill|=grade>.025f;
+                            downhill|=grade<-.025f;
+                        }
+                        lastZ=z+grade*half;
+                        lastGrade=grade;
+                    }
+                    require(uphill && downhill && std::abs(lastGrade)<.02f,"Rise and fall over the actual arches");
+                    const auto& a=roadway.front();
+                    const auto& b=roadway.back();
+                    const float left=west-(a.positionAngle.x-a.sizeTint.x)/u-.04f;
+                    const float right=(b.positionAngle.x+b.sizeTint.x)/u-east-.04f;
+                    require(left>13.9f && left<18.1f && right>13.9f && right<18.1f,
+                            "Each masonry approach should use one third of the original 42-54 m run");
+                    auto& car=scene->truck;
+                    car.park();
+                    car.driving=true;
+                    car.parking=false;
+                    car.heading=0;
+                    car.x=west-left-4;
+                    car.y=a.positionAngle.y/u;
+                    const float ground=scene->terrainHeightAt({car.x*u,car.y*u,0})/u;
+                    car.settle(ground);
+                    car.speed=10;
+                    float peak=ground;
+                    for(int i=0;i<260 && car.x<east+right+4;++i) {
+                        scene->advanceTruck(.04f,{});
+                        peak=std::max(peak,car.body.z);
+                        require(!car.blocked && !car.water,"The truck must cross both abutments without impact");
+                    }
+                    require(peak>ground+1 && car.x>east+right+3 && std::abs(car.body.z-ground)<.2f,
+                            "Drive up the arch and settle back on the road across the river");
+                    car.park();
+                    scene->selectScenery(Vector3Add(flight,{0,0,1800*u}),{});
+                    require(vaults.empty() && batches[EngineScene::stoneGuard].empty() &&
+                            !batches[EngineScene::deckCard].empty() && !batches[EngineScene::pierCard].empty(),
+                            "Use cheap span and support impostors beyond the masonry detail range");
+                    scene->setTerrainTile({moved.front(),2,{155,155,155,155}});
+                }
                 roadCrossing(512,40,true);
                 require(batches[EngineScene::bridgeDeck].empty(),"An open-ended route in water has no banks");
                 scene->setMapWindow({});
@@ -3440,8 +4101,8 @@ int main(int argc, char** argv) try {
                             "Native patch is not built for coarser LODs");
                     scene->setTerrainLod(0);
                     // A dry, continuous route across a V with overlapping
-                    // ramps. Both the original DEM grid and deck must meet
-                    // the grade limits. No bridge on a flat road.
+                    // ramps. The deck spans the original valley rather than
+                    // filling it in. No bridge on a flat road.
                     auto valley=std::make_shared<world::MapTile>();
                     valley->key=world::tileFor(world::tileCenter(key),13);
                     world::mvt::Routes road(valley->key);
@@ -3453,6 +4114,34 @@ int main(int argc, char** argv) try {
                     world::MapWindow corridor{};
                     corridor[world::MapTile::slot(valley->key)]=valley;
                     scene->setMapWindow(corridor);
+                    // A shelf one row outside the road used to bleed into
+                    // the grade solver. Exercise the fallback spline and
+                    // the native pixel grid, including their edge normals.
+                    scene->evictTerrainTiles({key});
+                    for(int size:{120,n}) {
+                        std::vector<float> shelf(size*size,100);
+                        std::fill_n(shelf.begin(),(size/2-2)*size,140.f);
+                        scene->setTerrainTile({key,size,std::move(shelf)});
+                        scene->build(state);
+                        const bool native=size==n;
+                        require(scene->nativeVertices().empty()!=native,"Check both terrain representations");
+                        const auto zAt=[&](float y){return scene->terrainHeightAt({0,y*u,0})/u+scene->terrainDatum_m();};
+                        const float edgeY=native ? scene->terrainFrame().toLocal(
+                            world::tileCoordinate(key,.5,(size/2-1.5)/size)).north_m : terrain::Spline::spacing_m;
+                        require(zAt(35)>135,"The road must not remove the hillside");
+                        for(int j=-20;j<=20;++j)
+                            require(std::abs(zAt(edgeY*j/20)-100)<.01f,native ?
+                                "No bend at the native road edge" : "No bend at the fallback road edge");
+                        const std::span<const EngineSceneVertex> vertices=native ? scene->nativeVertices() :
+                            std::span<const EngineSceneVertex>(scene->terrainVertices());
+                        int checked=0;
+                        for(const auto& v:vertices) {
+                            if(std::abs(v.position.x)>20*u || std::abs(v.position.y/u-edgeY)>.1f) continue;
+                            require(v.normal.z>.9999f,"Road lighting must not borrow a normal from the cliff");
+                            ++checked;
+                        }
+                        require(checked>0,"Test the uphill edge of the road");
+                    }
                     std::vector<float> profile(n*n,100);
                     scene->setTerrainTile({key,n,profile});
                     scene->build(state);
@@ -3467,11 +4156,10 @@ int main(int argc, char** argv) try {
                     require(!roadDeck.empty(),"Span a dry depression when two approach ramps overlap");
                     for(const auto& beam:roadDeck)
                         require(std::abs(beam.sizeTint.w)<=.1201f,"The viaduct itself must meet the road grade");
-                    for(int i=-100;i<100;++i) {
-                        auto h=[&](float x,float y){return scene->terrainHeightAt({x*u,y*u,0})/u;};
-                        require(std::abs(h(i,0)-h(i+1,0))<=.1202f && std::abs(h(i,-1)-h(i,1))<=.2002f,
-                                "Native DEM grading must preserve along and cross limits together");
-                    }
+                    auto h=[&](float x,float y){return scene->terrainHeightAt({x*u,y*u,0})/u;};
+                    require(h(80,0)-h(0,0)>14,"Keep the valley floor below the viaduct");
+                    for(int i=-100;i<100;++i)
+                        require(std::abs(h(i,-1)-h(i,1))<=.2002f,"Keep the native crossfall under the viaduct");
                     scene->setMapWindow({});
                 }
                 // A mountain that becomes the flight origin has a local

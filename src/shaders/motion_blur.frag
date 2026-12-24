@@ -61,7 +61,8 @@ float inkDepth(ivec2 p) {
 // Reciprocal depth is affine across a projected plane. Opposing taps cancel its slope,
 // leaving an ink edge on the near side and a short contact shade in recesses.
 // Run once, before glass and shutter accumulation, not per moving sub-frame.
-vec3 inkAndContact(ivec2 p, vec4 surface) {
+vec3 inkAndContact(ivec2 p, vec4 surface,out vec2 depthSlope) {
+    depthSlope=vec2(0.);
     vec3 base=surface.rgb;
     if(surface.a>=plantRangeBase) return base;
     float z = inkDepth(p);
@@ -72,6 +73,9 @@ vec3 inkAndContact(ivec2 p, vec4 surface) {
         ivec2 d = i == 0 ? ivec2(1,0) : ivec2(0,1);
         float a = inkDepth(min(p+d,last));
         float b = inkDepth(max(p-d,ivec2(0)));
+        // Use the one-sided derivative least likely to cross a silhouette.
+        // These taps are already needed for contact shading.
+        depthSlope[i]=(abs(a-z)<abs(z-b) ? a-z : z-b)*scale;
         edge = max(edge, (2.0*z-a-b)*scale);
         float c = inkDepth(min(p+4*d,last));
         float e = inkDepth(max(p-4*d,ivec2(0)));
@@ -202,9 +206,8 @@ vec3 celestialLight(vec3 ray,vec3 sun,float pixelAngle,float visibility) {
     return background;
 }
 
-vec3 atmosphereSky(vec3 ray) {
+vec3 atmosphereSky(vec3 ray,float pixelAngle) {
     vec3 sun=normalize(lighting.skyDirection.xyz);
-    float pixelAngle=2.*blend.tanHalfFov/float(textureSize(scene,0).y);
     if (lighting.skyDirection.w==0.) return 1.-exp(-celestialLight(ray,sun,pixelAngle,1.));
     float altitude=eyeAltitude();
     float horizon=-sqrt(altitude*(2.*earth+altitude))/(earth+altitude);
@@ -218,6 +221,10 @@ vec3 atmosphereSky(vec3 ray) {
         sky+=trans*celestialLight(ray,sun,pixelAngle,visibility);
     }
     return 1.-exp(-sky-vec3(.001,.002,.006));
+}
+
+vec3 atmosphereSky(vec3 ray) {
+    return atmosphereSky(ray,2.*blend.tanHalfFov/float(textureSize(scene,0).y));
 }
 
 vec3 aerialPerspective(vec3 surface,vec3 ray,float km) {
@@ -502,11 +509,109 @@ vec3 cloudLayer(vec3 background,vec3 ray,float limit,int layer) {
 // Follow a secondary ray starting at the wave interface through the
 // opaque colour/depth pair. The air-side fallback is the procedural sky,
 // never a clamped copy of the last pixel on the edge of the screen.
-vec4 interfaceHit(vec3 ray,float z,out float travel) {
-    vec3 dir=vec3(dot(ray,vec3(blend.rightX,blend.rightY,blend.rightZ))/(blend.aspect*blend.tanHalfFov),
+vec3 projectedDirection(vec3 ray) {
+    return vec3(dot(ray,vec3(blend.rightX,blend.rightY,blend.rightZ))/(blend.aspect*blend.tanHalfFov),
                  -dot(ray,vec3(blend.upX,blend.upY,blend.upZ))/blend.tanHalfFov,
                   dot(ray,vec3(blend.forwardX,blend.forwardY,blend.forwardZ)));
-    return traceWater(scene,sceneDepth,z,dir,blend.nearMeters,travel);
+}
+// The scene sampler is nearest because alpha and depth carry data. Filter
+// colour explicitly in texel-centre coordinates. Clear pixels contribute
+// sky coverage, not black; never blend foreground or water data into a hit.
+vec4 interfaceSample(vec2 px,ivec2 size,float hitZ,vec3 center) {
+    vec2 p=clamp(px-.5,vec2(0),vec2(size-1));
+    ivec2 base=ivec2(p);
+    vec2 f=fract(p);
+    vec4 sum=vec4(0);
+    float tolerance=.025+.012*hitZ;
+    for(int i=0;i<4;i++) {
+        ivec2 off=ivec2(i&1,i>>1);
+        ivec2 at=min(base+off,size-1);
+        float depth=texelFetch(sceneDepth,at,0).r;
+        vec4 tap=texelFetch(scene,at,0);
+        if(depth<=0. || tap.a<0.) continue;
+        vec2 w=mix(1.-f,f,vec2(off));
+        float gap=abs(viewDepth(depth,blend.nearMeters)-hitZ);
+        float edge=smoothstep(tolerance,2.*tolerance,gap);
+        sum+=w.x*w.y*vec4(mix(tap.rgb,center,edge),1.);
+    }
+    return sum;
+}
+
+vec4 interfaceHit(vec3 dir,float z,vec3 dx,vec3 dy,out float travel) {
+    vec4 hit=traceWater(scene,sceneDepth,z,dir,blend.nearMeters,travel);
+    if(hit.a<=0.) return vec4(0);
+    ivec2 size=textureSize(scene,0);
+    vec3 q=vec3(2.*gl_FragCoord.xy/vec2(size)-1.,1.)*z+travel*dir;
+    vec2 ndc=q.xy/q.z;
+    vec2 px=(.5+.5*ndc)*vec2(size);
+
+    // Project the refracted pixel footprint at the hit. When a ripple
+    // compresses several scene texels into a pixel, integrate four small
+    // sub-footprints with the same ray hit, not four more ray marches.
+    vec2 scale=.5*vec2(size)*travel/q.z;
+    vec2 x=scale*(dx.xy-ndc*dx.z);
+    vec2 y=scale*(dy.xy-ndc*dy.z);
+    float span=max(length(x),length(y));
+    vec4 sampleSum;
+    if(span<=1.25) {
+        sampleSum=interfaceSample(px,size,q.z,hit.rgb);
+    } else {
+        // A rotated grid gives four distinct samples even when the
+        // distortion is almost entirely along a single screen axis.
+        float radius=min(.125,.5/span)*smoothstep(1.25,2.,span);
+        vec2 a=radius*(3.*x+y),b=radius*(x-3.*y);
+        sampleSum=.25*(interfaceSample(px+a,size,q.z,hit.rgb)+interfaceSample(px-a,size,q.z,hit.rgb)
+                      +interfaceSample(px+b,size,q.z,hit.rgb)+interfaceSample(px-b,size,q.z,hit.rgb));
+    }
+    return vec4(sampleSum.rgb/max(sampleSum.a,1.e-5),sampleSum.a*hit.a);
+}
+
+vec3 wetGround(vec3 base,vec3 ray,vec2 slope,float z,float distanceM,float film) {
+    // d(P/z) is one pixel along the camera basis. Correct for perspective
+    // with the relative reciprocal-depth derivative to follow banked roads.
+    vec2 size=vec2(textureSize(scene,0));
+    vec2 pitch=2.*blend.tanHalfFov*vec2(blend.aspect,1.)/size;
+    vec3 axis=ray*(distanceM/z);
+    vec3 dx=vec3(blend.rightX,blend.rightY,blend.rightZ)-axis*slope.x/pitch.x;
+    vec3 dy=vec3(blend.upX,blend.upY,blend.upZ)+axis*slope.y/pitch.y;
+    vec3 n=cross(dx,dy);
+    n*=inversesqrt(max(1.e-12,dot(n,n)));
+    if(n.z<0.) n=-n;
+    float facing=clamp(-dot(ray,n),0.,1.);
+    float fresnel=.055+.52*pow(1.-facing,4.);
+    float weight=film*fresnel*smoothstep(.62,.95,n.z)*(1.-smoothstep(50.,95.,distanceM));
+    if(weight<.003 || facing<=0.) return base;
+    vec3 r=reflect(ray,n);
+    // Low-frequency sky fallback follows the weather and night lighting.
+    // Do not integrate the clouds a second time for every wet fragment.
+    vec3 sky=lighting.ambient.rgb*mix(vec3(1.38,1.42,1.50),vec3(.86,1.05,1.32),max(r.z,0.));
+    sky+=lighting.skyColor.rgb*(1.-lighting.source.w)*.48*pow(max(dot(r,lighting.source.xyz),0.),32.);
+    vec3 reflected=sky;
+    if(weight>.009 && r.z>-.12) {
+        vec3 dir=projectedDirection(r);
+        float travel;
+        vec4 hit=traceScreen(scene,sceneDepth,z,dir,blend.nearMeters,travel,true);
+        if(hit.a>0.) {
+            // A rough film scatters more than a puddle. Filter only actual
+            // hits, never sky clears or encoded water normals.
+            vec3 q=vec3(2.*gl_FragCoord.xy/size-1.,1.)*z+travel*dir;
+            vec2 uv=.5+.5*q.xy/q.z;
+            float radius=clamp((1.-film)*travel*10./q.z,.75,3.);
+            vec3 sum=2.*hit.rgb;
+            float taps=2.;
+            for(int i=0;i<4;i++) {
+                vec2 offset=vec2((i&1)==0 ? -1. : 1.,(i&2)==0 ? -1. : 1.)*radius;
+                ivec2 at=clamp(ivec2(uv*size+offset),ivec2(0),ivec2(size)-1);
+                vec4 sampleColor=texelFetch(scene,at,0);
+                if(sampleColor.a>=0. && texelFetch(sceneDepth,at,0).r>0.) {
+                    sum+=sampleColor.rgb;
+                    taps+=1.;
+                }
+            }
+            reflected=mix(sky,sum/taps,hit.a*(1.-smoothstep(16.,45.,travel)));
+        }
+    }
+    return mix(base,reflected,weight);
 }
 
 // Project a submerged point back along the refracted sunlight. Convergence
@@ -534,12 +639,25 @@ vec3 underwater(ivec2 p,vec3 ray,vec4 surface,float depth) {
     float forward=dot(ray,vec3(blend.forwardX,blend.forwardY,blend.forwardZ));
     float hit=depth>0. ? viewDepth(depth,blend.nearMeters)/forward : 1.e6;
     float exitM=ascent>0. ? below/ascent : 1.e6;
-    vec3 crossing=eye+ray*min(exitM,90.);
-    vec3 n=waterNormal(crossing*lighting.skyColor.w,lighting.immersion.y);
+    vec3 offset=ray*min(exitM,90.);
+    vec2 anchor=floor(eye.xy/16.)*16.;
+    vec3 local=vec3((eye.xy-anchor)+offset.xy,0.);
+    vec3 n=waterNormal(local*lighting.skyColor.w,lighting.immersion.y,anchor*lighting.skyColor.w);
     vec2 slope=n.xy/n.z-lighting.immersion.zw;
-    vec2 delta=crossing.xy-.5*(lighting.wakeBounds.xy+lighting.wakeBounds.zw);
+    vec2 delta=(eye.xy-.5*(lighting.wakeBounds.xy+lighting.wakeBounds.zw))+offset.xy;
     if(length(delta)<.5*(lighting.wakeBounds.z-lighting.wakeBounds.x)) slope+=wakeSlope(delta);
     n=normalize(vec3(slope,1.));
+
+    // Take derivatives before any divergent depth or total-reflection
+    // tests. The apparent angular size of a pixel varies across a wave.
+    vec3 air=refract(ray,-n,ior);
+    vec3 dir=projectedDirection(air);
+    vec3 dx=dFdx(dir),dy=dFdy(dir);
+    float pixelAngle=2.*blend.tanHalfFov/float(textureSize(scene,0).y);
+    float airAngle=clamp(max(length(dFdx(air)),length(dFdy(air))),pixelAngle,8.*pixelAngle);
+    float cosI=dot(ray,n);
+    float critical=sqrt(1.-1./(ior*ior));
+    float windowEdge=smoothstep(0.,max(1.e-5,fwidth(cosI)),cosI-critical);
 
     // Beer-Lambert extinction in metres. Red is absorbed much sooner
     // than blue/green. Scattering and caustics follow sun/moon and clouds.
@@ -554,29 +672,28 @@ vec3 underwater(ivec2 p,vec3 ray,vec4 surface,float depth) {
     if(exitM<hit && exitM<90.) {
         // Snell's window and total internal reflection outside the
         // critical cone. Orient the normal against the incident ray.
-        float cosI=dot(ray,n);
-        vec3 air=refract(ray,-n,ior);
         float fresnel=1.;
         if(cosI>0. && dot(air,air)>.5 && air.z>0.) {
             float travel;
-            vec4 object=interfaceHit(air,exitM*forward,travel);
-            vec3 sky=atmosphereSky(air);
+            vec4 object=interfaceHit(dir,exitM*forward,dx,dy,travel);
+            vec3 sky=atmosphereSky(air,airAngle);
             for(int i=2;i>=0;--i) sky=cloudLayer(sky,air,36000.,i);
             color=mix(sky,object.rgb,object.a);
             float cosT=dot(air,n);
             float rs=(ior*cosI-cosT)/(ior*cosI+cosT);
             float rp=(cosI-ior*cosT)/(cosI+ior*cosT);
-            fresnel=.5*(rs*rs+rp*rp);
+            fresnel=mix(1.,.5*(rs*rs+rp*rp),windowEdge*smoothstep(0.,airAngle,air.z));
         }
         vec3 reflection=veil;
         if(fresnel>.08) {
             float travel;
-            vec4 bounced=interfaceHit(reflect(ray,n),exitM*forward,travel);
+            vec4 bounced=interfaceHit(projectedDirection(reflect(ray,n)),exitM*forward,vec3(0),vec3(0),travel);
             reflection=mix(veil,bounced.rgb,bounced.a*exp(-extinction*travel));
         }
         color=mix(color,reflection,fresnel);
     } else if(hit<90.) {
-        color=inkAndContact(p,surface);
+        vec2 ignored;
+        color=inkAndContact(p,surface,ignored);
         if(blend.hasGlass!=0u) {
             vec4 glass=texelFetch(glassLayer,p,0);
             color=glass.rgb+(1.-glass.a)*color;
@@ -623,15 +740,14 @@ void main() {
     }
     vec3 background;
     float range=lighting.farMeters;
+    bool wet=surface.a>wetBase && surface.a<plantRangeBase;
     if(depth<=0.) background=globeBackground(ray,range);
     else if(surface.a<0.) {
         // Floating-point scene target stores a normal and rain coverage
         // for mapped water. Resolve once the opaque pass is complete.
         vec3 n=normalize(vec3(surface.xy,sqrt(max(0.,1.-dot(surface.xy,surface.xy)))));
         vec3 r=reflect(ray,n);
-        vec3 dir=vec3(dot(r,vec3(blend.rightX,blend.rightY,blend.rightZ))/(blend.aspect*blend.tanHalfFov),
-                      -dot(r,vec3(blend.upX,blend.upY,blend.upZ))/blend.tanHalfFov,
-                      dot(r,vec3(blend.forwardX,blend.forwardY,blend.forwardZ)));
+        vec3 dir=projectedDirection(r);
         float z=viewDepth(depth,blend.nearMeters);
         vec4 hit=traceWater(scene,sceneDepth,z,dir,blend.nearMeters);
         float packed=round(surface.z);
@@ -644,13 +760,21 @@ void main() {
         if(lighting.truck.w>0. || lighting.lantern[0].position.w>0.) {
             background+=.16*(truckLight(pWorld,n)+lanternLight(pWorld,n));
         }
-    } else background=inkAndContact(p,surface);
+    } else {
+        vec2 slope;
+        background=inkAndContact(p,surface,slope);
+        if(wet) {
+            float z=viewDepth(depth,blend.nearMeters);
+            range=z/dot(ray,vec3(blend.forwardX,blend.forwardY,blend.forwardZ));
+            background=wetGround(background,ray,slope,z,range,(surface.a-wetBase)*(wetSteps/(wetSteps-1.)));
+        }
+    }
     if (depth>0. && lighting.skyDirection.w>0.) {
         // Decode engine_scene.frag's distance tag. Character pixels have
         // unit alpha and are confined to the immediate workshop.
         float tag=abs(surface.a);
         bool terrain=tag>1.;
-        float km=surface.a>=plantRangeBase ? (tag-plantRangeBase)/plantRangeScale :
+        float km=wet ? .001*range : surface.a>=plantRangeBase ? (tag-plantRangeBase)/plantRangeScale :
                  terrain ? tag-1. : 1./max(tag,.0001)-1.;
         range=1000.*km;
         // Leave the workshop untouched, including the moving layers below.

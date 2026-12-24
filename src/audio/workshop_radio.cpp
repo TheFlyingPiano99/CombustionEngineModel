@@ -95,6 +95,7 @@ namespace workshop_radio {
             bool live = false, isFM = false;
             Location position;
             spatial::LaunchSound launch;
+            tire_audio::Frame tires{};
         };
 
         explicit Impl(std::filesystem::path path) : directory(std::move(path)), worker([this](std::stop_token stop) {
@@ -123,6 +124,8 @@ namespace workshop_radio {
             auto lastState = RadioStream::State::off;
             const auto ambient = directory.parent_path() / "ambience";
             Ambience harbor(ambient / "harbor.mp3", .058f), shop(ambient / "metalshop.mp3", .032f);
+            static_assert(Receiver::sampleRate==tire_audio::sampleRate);
+            tire_audio::Mixer tires(ambient / "tires",decode);
             float ambientGain = 0, targetGain = 0;
             spatial::Voice speaker(Receiver::sampleRate), engineer(Receiver::sampleRate);
             spatial::Voice outboard(Receiver::sampleRate);
@@ -151,7 +154,8 @@ namespace workshop_radio {
                                          +.28f*std::sin(25.13274f*phase);
                         mix += outboard.process(motorGain*pulse);
                     }
-                    const auto ears = room.process(mix);
+                    auto ears = room.process(mix);
+                    ears += tires.process();
                     for (float ear : {ears.left, ears.right})
                         stereo[index++] = static_cast<std::int16_t>(32767 * std::clamp(ear, -1.f, 1.f));
                 }
@@ -196,6 +200,7 @@ namespace workshop_radio {
                     targetFiring=std::min(1800.f,current.launch.firingHz);
                 }
                 targetMotor=current.audible && current.launch.firingHz>5 ? .13f+.24f*current.launch.load : 0;
+                tires.update(current.listener,current.audible ? current.tires : tire_audio::Frame{});
                 harbor.place(current.listener, current.listener.quay);
                 shop.place(current.listener, current.listener.bench);
                 targetGain = current.audible ? current.ambience : 0;
@@ -286,9 +291,11 @@ namespace workshop_radio {
     Player::~Player() = default;
     void Player::update(bool on, bool audible, float frequency_kHz, float supply, float volume,
                         spatial::Listener listener, float ambience, workshop::SpeechCue speech,
-                        bool live, bool isFM, Location location, spatial::LaunchSound launch) {
+                        bool live, bool isFM, Location location, spatial::LaunchSound launch,
+                        const tire_audio::Frame& tires) {
         const std::scoped_lock lock(impl->mutex);
-        impl->controls = {on, audible, frequency_kHz, supply, volume, listener, ambience, speech, live, isFM, location, launch};
+        impl->controls = {on, audible, frequency_kHz, supply, volume, listener, ambience, speech,
+                          live, isFM, location, launch, tires};
     }
     Dial Player::directory(Location receiver) const { return impl->stream.directory(receiver); }
     std::string Player::message() const {

@@ -13,13 +13,13 @@ class RampCuts {
     using Cuts=std::map<unsigned,std::vector<Interval>>;
     std::array<Cuts,std::tuple_size_v<world::MapWindow>> cuts;
 
-    void cover(const Tile& tile,Vector2 mid,Vector2 half,float scale) {
+    void cover(const Tile& tile,Vector2 mid,Vector2 half,float scale,bool rail) {
         const auto& data=tile.transport;
         const auto bin=[](float v){return std::clamp(int(v*Tile::bins/Tile::side),0,Tile::bins-1);};
         const auto range=data[bin(mid.y)*Tile::bins+bin(mid.x)];
         for(unsigned j=0;j<(range&255);++j) {
             const unsigned k=data[(range>>8)+j];
-            if(data[k+2]&(256|Routes::taxi|Routes::runway)) continue;
+            if((data[k+2]&(Routes::taxi|Routes::runway)) || bool(data[k+2]&256)!=rail) continue;
             const auto a=Routes::unpack(data[k]),b=Routes::unpack(data[k+1]);
             const Vector2 line{b.x-a.x,b.y-a.y},q{mid.x-a.x,mid.y-a.y};
             const float length=Vector2Length(line);
@@ -39,7 +39,7 @@ class RampCuts {
     }
 
 public:
-    void add(const world::MapWindow& maps,const world::Geodetic& centre,Vector2 half) {
+    void add(const world::MapWindow& maps,const world::Geodetic& centre,Vector2 half,bool rail) {
         const auto key=world::tileFor(centre,world::StreamPolicy{}.localZoom-2);
         const auto uv=world::tileUv(key,centre);
         const auto& map=maps[Tile::slot(key)];
@@ -55,7 +55,7 @@ public:
                 const world::TileKey k{key.zoom,(key.x+x+n)%n,key.y+y};
                 const auto& tile=maps[Tile::slot(k)];
                 if(tile && tile->key==k && !tile->transport.empty())
-                    cover(*tile,{mid.x-x*Tile::side,mid.y-y*Tile::side},offset,scale);
+                    cover(*tile,{mid.x-x*Tile::side,mid.y-y*Tile::side},offset,scale,rail);
             }
     }
 

@@ -410,7 +410,11 @@ namespace {
         require(adaptive.quality()==1,"Wait for ten full seconds of presentation data");
         adaptive.presented(40,tick+=std::chrono::milliseconds(50));
         require(std::abs(adaptive.quality()-.96f)<.001f,"A 50 percent deficit reduces the scale by four percentage points");
-        for(int i=0;i<500;++i) adaptive.presented(40,tick+=std::chrono::milliseconds(20));
+        for(int i=0;i<249;++i) adaptive.presented(40,tick+=20ms);
+        require(std::abs(adaptive.quality()-.96f)<.001f,"Hold LOD for five seconds between adjustments");
+        adaptive.presented(40,tick+=20ms);
+        require(std::abs(adaptive.quality()-.95f)<.001f,"At 15 s use the rolling ten seconds (35 FPS)");
+        for(int i=0;i<250;++i) adaptive.presented(40,tick+=20ms);
         const auto recovered=adaptive.quality();
         for(int i=0;i<100;++i) adaptive.presented(40,tick+=std::chrono::milliseconds(20));
         require(adaptive.quality()==recovered,"Steady 50 FPS holds range");

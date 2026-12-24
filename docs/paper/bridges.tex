@@ -1,0 +1,67 @@
+\paperpage{Method / Spans and junctions}
+\section{When a change in elevation needs a structure}
+\startcols
+\subsection{Connectivity before decoration}
+A drivable road network needs more than polylines \cite{wilkie}. Two strokes may meet, pass at different heights, or represent a deck and its approach. Painting them all onto the terrain can put a second route under a ramp. Deleting every nearby stroke instead destroys genuine underpasses.
+
+The planner follows connected mapped segments. At a T-junction such as the branch toward Margaret Island, a side road may need to reach a deck, not the bank below. A candidate branch follows the deck level over wet ground, then seeks a dry landing with room for a descent. Only a viable connection opens the corresponding side barrier. The opposite guard stays intact. The example motivates the topology test; this is not a survey reconstruction of the Budapest bridge.
+
+\lead{Ownership of the pavement.} Major strokes cover minor ends. Both use common pavement colors and center markings, with wider principal carriageways. Finished approaches mask the corresponding underlying paint. A road needs coverage across its width, whereas the rail test follows its center. At a crossing a separate surface may still be needed. Procedural signs draw on priority, settlement boundaries and regional conventions. They are visual inferences, not legal instructions.
+
+\subsection{When two ramps meet}
+The frozen grid also supplies viaduct candidates. At a local minimum of height $z(s)$ along the tangent, test
+\[
+ \min\{z(-t),z(t)\}-z(0) > .5+g t
+\]
+for runs up to 120 m, with $g=.12$ for roads and $.04$ for rail. The grid retains the largest excess and skips ambiguous junction cells. A connected dry route must still be traced. A level crossing cannot simply be lifted off its other route. Overlapping approaches can share an elevated continuation rather than produce a short artificial dip.
+
+\lead{Scale matters.} For wet spans up to 40 m the renderer replaces industrial members with masonry. The arch uses a circular inner profile and 21 wedge stones. The nominal rise for length $\ell$ is $\min(1.95,.95+.033\ell)$ m. A compressed search aims for one third of the approach run; it cannot force a landing when available length is inadequate. Larger spans retain piers and a navigation opening. No clearance certification is implied.
+
+\subsection{A short, differentiable descent}
+On a stone bridge, include the half-span in the run $L$ from crown to toe. Given drop $D>0$ and design grade $g=.119$ or $.0395$, require $D<gL$. Let
+\[
+ e=\min(L/2,L-D/g),\qquad v=D/(L-e).
+\]
+Ramp the grade linearly from zero to $v$ over $e$, keep it constant, then ramp it back to zero. The integral of this trapezoid is $v(L-e)=D$ and $v\le g$. For $0\le s\le L/2$ the drop is
+\[
+ d(s)=v\begin{cases}
+ s^2/(2e),& s<e,\\
+ s-e/2,& s\ge e .
+ \end{cases}
+\]
+Reflect with $d(L-s)=D-d(s)$. The road is tangent at the crown and toe. A chord slope is an average of the continuous grade and obeys the same bound, although adjacent chords need not have identical slopes. Short deck panels limit the visible breaks. Without a feasible trace the profile can round off at the abutment rather than invent a mapped road.
+
+\begin{tikzpicture}
+\begin{axis}[width=.96\linewidth,height=5.45cm,xmin=0,xmax=24,ymin=-.12,ymax=2.2,xtick={0,7.19,16.81,24},xticklabels={0,$e$,$L-e$,24},
+ xlabel={Run from crown (m)},ylabel={Height (m)},tick label style={font=\small},
+ axis line style={slate},ymajorgrids,grid style={mist}]
+\addplot[rust,dashed] coordinates {(0,2)(24,0)};
+\addplot[teal,very thick,samples=101,domain=0:24] {2-.119*(x*x-max(0,x-7.193277)^2-max(0,x-16.806723)^2)/(2*7.193277)};
+\end{axis}
+\end{tikzpicture}
+\captionof{figure}{\textbf{Same endpoints, different entry.} A 2 m drop over 24 m. The dashed straight grade introduces tangent jumps. The eased case reaches 11.9\% with about 7.19 m at either end for transition.}
+\stopcols
+\medskip\noindent\begin{minipage}{\linewidth}
+\begin{tikzpicture}[x=.98cm]
+\foreach \x/\name in {0/Planar map,5.9/Rejected connection,11.8/Accepted branch}{
+\begin{scope}[shift={(\x,0)}]
+\node[note,anchor=west,font=\small\sffamily\bfseries,text=ink] at (0,2.85){\name};
+\fill[teal!11] (0,.55) rectangle (5.35,2.55);
+\fill[mist] (1.3,0)--(1.7,.78)--(3.85,.78)--(4.23,0)--cycle;
+\draw[slate!35,line width=4.8mm] (0,1.88)--(5.35,1.88);
+\draw[slate!35,line width=3.1mm] (2.7,1.88)--(2.7,0);
+\draw[white,dashed] (0,1.88)--(5.35,1.88);
+\draw[white,dashed] (2.7,1.87)--(2.7,0);
+\end{scope}}
+\foreach \x in {5.9,11.8}{
+\draw[ink,thick] (\x,2.12)--++(5.35,0);}
+\draw[rust,very thick] (5.9,1.64)--++(5.35,0);
+\draw[teal,very thick] (11.8,1.64)--++(2.31,0) (14.89,1.64)--++(2.26,0);
+\draw[flow] (14.5,.1)--(14.5,1.33) to[out=90,in=180] (15.25,1.88)--(16.37,1.88);
+\node[note] at (1.22,1.09){water};
+\node[note] at (4.28,.26){land};
+\node[note] at (7.06,1.01){guard stays};
+\node[note] at (16.15,1.01){gap on one side};
+\end{tikzpicture}
+\captionof{figure}{\textbf{Opening a lateral approach.} Schematic alternatives for the same projected T. The branch must be constructible before cutting the main barrier. The accepted layout leaves turn clearance beside the branch.}
+\end{minipage}\par

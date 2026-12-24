@@ -1,5 +1,6 @@
 #pragma once
 #include "audio/spatial_audio.hpp"
+#include "audio/tire_sound.hpp"
 #include "audio/radio_stations.hpp"
 #include "workshop/dialogue.hpp"
 
@@ -63,7 +64,8 @@ namespace workshop_radio {
         ~Player();
         void update(bool on, bool audible, float frequency_kHz, float supply, float volume = 1,
                     spatial::Listener listener = {}, float ambience = 1, workshop::SpeechCue speech = {},
-                    bool live = false, bool isFM = false, Location location = {}, spatial::LaunchSound launch = {});
+                    bool live = false, bool isFM = false, Location location = {}, spatial::LaunchSound launch = {},
+                    const tire_audio::Frame& tires = {});
         Dial directory(Location receiver) const;
         std::string message() const;
     private:

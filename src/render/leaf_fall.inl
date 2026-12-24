@@ -1,0 +1,103 @@
+namespace {
+struct LeafSeason {
+    float density,fall;
+};
+LeafSeason seasonAt(const foliage::Palette& palette,foliage::Species species,float altitude) {
+    using namespace foliage;
+    const float h=ramp(palette[meadow].w,palette[stride+meadow].w,altitude);
+    const auto sample=[&](int i){return std::lerp(palette[i].w,palette[stride+i].w,h);};
+    return {sample(species),sample(woodland)};
+}
+}
+
+// Instances contain position and age, then wind drift, release height
+// above the root (metres) and species + random phase. No persistent leaf
+// state on trees: both kinds of events just sample the immutable shoots.
+void EngineScene::shed(const Instance& tree,int count) {
+    const auto p=tree.positionAngle,s=tree.sizeTint;
+    const int asset=int(s.w);
+    const auto& buds=treeAsset(asset).buds;
+    const float c=std::cos(p.w),sn=std::sin(p.w);
+    for(int i=0;i<count && litter.size()<leafLimit && !buds.empty();++i) {
+        const auto b=buds[world::mixBits(++leafSeed)%buds.size()];
+        const float dz=b.z*s.z;
+        litter.push_back({{p.x+c*b.x*s.x-sn*b.y*s.y,p.y+sn*b.x*s.x+c*b.y*s.y,p.z+dz,0},
+                          {0,0,dz/unitsPerMeter,float(foliage::speciesOf(asset))+.01f+.98f*leafRandom()}});
+    }
+}
+
+void EngineScene::shakeTree(planar_contact::VegetationImpact hit) {
+    if(!hit.vegetation || hit.vegetation>trees.size() || hit.joules<20) return;
+    const auto& tree=trees[hit.vegetation-1];
+    const auto p=tree.positionAngle,s=tree.sizeTint;
+    const auto species=foliage::speciesOf(int(s.w));
+    const float height=s.z/unitsPerMeter;
+    const float strength=std::sqrt(hit.joules/(hit.joules+85.f*height*height));
+    size_t slot=0;
+    float oldest=-1;
+    for(size_t i=0;i<impulses.size();++i) {
+        const auto v=impulses[i];
+        if(v.x==p.x && v.y==p.y && (v.z || v.w)) {
+            if(ages[i]<.38f && strength<=1.2f*std::hypot(v.z,v.w)) return;
+            slot=i;
+            break;
+        }
+        const float age=(!v.z && !v.w) ? 4.f : ages[i];
+        if(age>oldest) { slot=i; oldest=age; }
+    }
+    impulses[slot]={p.x,p.y,hit.direction.x*strength,hit.direction.y*strength};
+    ages[slot]=0;
+    const auto palette=foliage::palette(foliage::climateAt(locationAt({p.x,p.y,p.z})),worldClock().unixSeconds());
+    const auto season=seasonAt(palette,species,terrainDatum_m()+p.z/unitsPerMeter);
+    const float amount=(foliage::shrub(species)?12.f:28.f)*strength*season.density;
+    shed(tree,int(amount*(1+4*season.fall)+leafRandom()));
+}
+
+void EngineScene::advanceLeaves(float dt,Vector3 eye,Vector2 wind) {
+    dt=std::clamp(dt,0.f,.25f);
+    if(dt<=0) return;
+    for(size_t i=0;i<impulses.size();++i) {
+        if(!impulses[i].z && !impulses[i].w) continue;
+        ages[i]+=dt;
+        if(ages[i]>3.f) impulses[i]={};
+    }
+    constexpr float u=unitsPerMeter;
+    const float response=1-std::exp(-2.6f*dt);
+    std::erase_if(litter,[&](Instance& leaf) {
+        auto& p=leaf.positionAngle;
+        auto& s=leaf.sizeTint;
+        const float seed=s.w-std::floor(s.w);
+        p.w+=dt;
+        const float drift=.33f+.41f*seed;
+        s.x+=response*(drift*wind.x-s.x);
+        s.y+=response*(drift*wind.y-s.y);
+        p.x+=dt*u*s.x;
+        p.y+=dt*u*s.y;
+        const float drop=dt*(.73f+.62f*seed);
+        p.z-=drop*u;
+        s.z-=drop;
+        if(p.w>14 || Vector3DistanceSqr(eye,{p.x,p.y,p.z})>14400*u*u) return true;
+        // A low cadence terrain check is enough for fluttering particles.
+        return (int(p.w*6)!=int((p.w-dt)*6) || s.z<0) &&
+            p.z<=terrainHeightAt({p.x,p.y,0})+.045f*u;
+    });
+    leafSampleTime+=dt;
+    if(leafSampleTime<.2f) return;
+    const float interval=std::exchange(leafSampleTime,0.f);
+    const float speed=Vector2Length(wind);
+    if(speed<.15f || litter.size()>=leafLimit || lastRanges.trees_m<=0) return;
+    const auto palette=foliage::palette(foliage::climateAt(locationAt(eye)),worldClock().unixSeconds());
+    const float gust=speed*speed/(speed*speed+55.f);
+    for(int id=0;id<foliage::assets;++id) {
+        const auto species=foliage::speciesOf(id);
+        for(const auto& tree:batches[solidTree+id]) {
+            const auto p=tree.positionAngle;
+            if(Vector3DistanceSqr(eye,{p.x,p.y,p.z})>55*55*u*u) continue;
+            const auto season=seasonAt(palette,species,terrainDatum_m()+p.z/u);
+            const float rate=foliage::deciduous(species)?.48f:.10f;
+            const float events=interval*rate*gust*season.density*(1+15*season.fall);
+            if(const int n=int(events+leafRandom());n>0) shed(tree,n);
+            if(litter.size()>=leafLimit) return;
+        }
+    }
+}

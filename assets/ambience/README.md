@@ -8,3 +8,9 @@ Both recordings are [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/
 | [metalshop.mp3](metalshop.mp3) | [General Atmosphere of Metal Fabrication Workshop](https://freesound.org/people/iankath/sounds/189817/) by iankath | Brisbane: industrial workshop, approximately 1:15–2:30, cut at MP3 frame boundaries |
 
 The mixer converts each recording to mono before positioning it in the scene. The loops overlap their last and first seconds to avoid clicks.
+
+## Truck tires
+
+The [tire effects](tires/) are separate from the field recordings above. They were generated with OpenAI Sound, edited into loops with 200 ms crossfades, and level-matched at 24 kHz, mono, 16-bit PCM. The audio worker shares the decoded loops across the four wheels. Each wheel has independent playback positions, playback rates, material gains and spatial filtering.
+
+The rolling layers are asphalt, concrete, grass, dirt, gravel and rails. Wet pavement, mud, hard-surface skids, loose-surface slides and water spray blend with those layers as contact conditions change.

@@ -179,6 +179,8 @@ namespace {
         Vector4 wind;   // xy horizontal cloud drift in metres
         Vector4 immersion; // surface m, depth m (zero in air), east/north grade
         foliage::Palette plants;
+        std::array<Vector4,4> impacts;
+        std::array<float,4> impactAge;
         Vector4 ranges; // xy detail atlas fade, z split (m), w depth at split
         EngineScene::BuildingFades arrivals;
         Vector4 aerial; // latitude, longitude (rad), cone radius and building cutoff (m)
@@ -186,9 +188,10 @@ namespace {
         Vector4 lod; // adaptive quality, horizontal cloud reach (m), local weather, synoptic drift
         std::array<uint32_t,4> tileMask; // two 64-bit masks: horizon and detailed ground
         navigation::CloudField globalClouds,regionalClouds;
+        Vector4 wetness; // surface film, retained soil moisture
     };
     static_assert(sizeof(BeamUniform)==112 && sizeof(SunUniform)==80 && sizeof(navigation::CloudField)==17*16 &&
-        sizeof(LightingUniform)==736+14*112+16+3*80+43*16+sizeof(foliage::Palette)+sizeof(EngineScene::BuildingFades));
+        sizeof(LightingUniform)==736+14*112+16+3*80+49*16+sizeof(foliage::Palette)+sizeof(EngineScene::BuildingFades));
     static_assert(EngineScene::maxFlameLights == maxFlameLights);
 
     struct GpuTexture {
@@ -268,6 +271,10 @@ struct VulkanEngineView::Impl {
     vk::UniqueDeviceMemory modelMemory, modelIndexMemory, instanceMemory;
     vk::UniqueBuffer modelBuffer, modelIndexBuffer, instanceBuffer;
     vk::DeviceSize instanceCapacity=0;
+    vk::UniqueDeviceMemory leafMemory;
+    vk::UniqueBuffer leafBuffer;
+    size_t leafCapacity=0;
+    uint32_t leafCount=0;
     std::uint64_t uploadedInstances=0;
     using ModelCounts=std::array<uint32_t,EngineScene::lodCount>;
     ModelCounts modelSizes{}, modelStarts{}, beamInstances{};
@@ -1079,17 +1086,18 @@ struct VulkanEngineView::Impl {
             const float scale=std::min(1.f,(width-30)/std::max(1.f,float(textWidth(value,size))));
             text(value,{32,y},size*scale,color);
         };
-        const char* gear[]={"REV","N","1","2","3","4"};
+        const int gear=t.gearbox.currentGear;
+        const auto gearText=gear>0 ? std::to_string(gear) : gear<0 ? "REV" : "N";
         char line[160];
         const char* hint=t.drowned?"FLOODED - HOME TO RECOVER":t.intakeDepth>0?"INTAKE UNDER WATER":
             t.blocked?"OBSTRUCTION":t.rpm<400?"HOLD P TO START":t.parking?"SPACE: RELEASE BRAKE":
-            t.gearbox.currentGear==0?(t.clutchAssist?"E: FIRST   Q: REVERSE":"HOLD SHIFT + E: FIRST  /  Q: REVERSE"):
-            t.gearbox.currentGear>0 && t.gearbox.currentGear<4 && t.rpm>=2600 && t.engine->isClutchEngaged()
+            gear==0?(t.clutchAssist?"E: FIRST   Q: REVERSE":"HOLD SHIFT + E: FIRST  /  Q: REVERSE"):
+            gear>0 && gear<ManualGear::topGear && t.rpm>=2600 && t.engine->isClutchEngaged()
                 ? (t.clutchAssist?"E: SHIFT UP":"SHIFT + E: SHIFT UP") : "";
         constexpr float width=540;
         rectangle({18,18,width,*hint ? 90.f : 64.f},ink);
         std::snprintf(line,sizeof(line),"%.1f KM/H    %.0f RPM    %s    %s%s%s",t.speed*3.6f,t.rpm,
-            gear[t.gearbox.currentGear+1],t.drive.locked?"LOW LOCK":"HIGH",
+            gearText.c_str(),t.drive.locked?"LOW LOCK":"HIGH",
             t.parking?"    PARK":t.braking?"    BRAKE":"",t.lights?"    LIGHTS":"");
         row(line,28,width,18,gold);
         std::snprintf(line,sizeof(line),"FUEL %.1f L    %.1f V    %.0f C    CLUTCH %s %.0f%%",
@@ -2526,6 +2534,8 @@ struct VulkanEngineView::Impl {
         u.pole=direction(sky.pole);
         u.pole.w=planetMode ? 0.f : scene.terrainDatum_m(); // Local z=0 in metres above sea level
         if(!planetMode) u.plants=foliage::palette(foliage::climateAt(location),scene.worldClock().unixSeconds());
+        u.impacts=scene.treeImpulses();
+        u.impactAge=scene.impulseAge();
         u.moon=direction(sky.moon);
         u.moon.w=float(sky.angularRadius);
         u.lunarNorth=direction(sky.lunarNorth);
@@ -2623,6 +2633,7 @@ struct VulkanEngineView::Impl {
         u.farMeters = cameraFar/test_stand::unitsPerMeter;
         u.skyColor = {light.skyColor.x, light.skyColor.y, light.skyColor.z, test_stand::unitsPerMeter};
         u.ambient = {light.ambient.x, light.ambient.y, light.ambient.z, scene.rainIntensity()};
+        u.wetness={scene.groundWetness().film,scene.groundWetness().soil,0,0};
         u.hallMin = {light.hallMin.x, light.hallMin.y, light.hallMin.z - 1, float(std::fmod(scene.weatherSeconds(),1000.))};
         const bool ford=scene.truck.driving && scene.truck.water && !scene.remoteFlight();
         const auto& water = ford ? *scene.truck.water : scene.boat.water;
@@ -3053,6 +3064,24 @@ struct VulkanEngineView::Impl {
 
     // Called after the previous frame fence. LOD changes replace only compact
     // instance attributes, never the shared meshes or terrain vertex buffer.
+    void uploadLeaves(float dt,Vector2 wind) {
+        scene.advanceLeaves(dt,rayEye,wind);
+        const auto& leaves=scene.fallingLeaves();
+        leafCount=scenery.trees_m>0 ? uint32_t(leaves.size()) : 0;
+        if(!leafCount) return;
+        const size_t bytes=leafCount*sizeof(EngineScene::Instance);
+        if(bytes>leafCapacity) {
+            leafCapacity=std::max(bytes*2,size_t(4096));
+            std::tie(leafBuffer,leafMemory)=hostBuffer(leafCapacity,vk::BufferUsageFlagBits::eVertexBuffer);
+        }
+        auto* dst=static_cast<EngineScene::Instance*>(device->mapMemory(*leafMemory,0,bytes));
+        for(auto leaf:leaves) {
+            leaf.sizeTint.w=-leaf.sizeTint.w; // distinguish falling from attached leaves
+            *dst++=leaf;
+        }
+        device->unmapMemory(*leafMemory);
+    }
+
     void uploadScenery(const Matrix& viewProjection) {
         auto ranges=scenery;
         ranges.quality=adaptiveRange.quality();
@@ -3092,6 +3121,9 @@ struct VulkanEngineView::Impl {
             const auto& batch=scene.instances()[i];
             if(batch.empty()) continue;
             const bool grass=i>=EngineScene::grassClose;
+            // Track instances pack two end rings, not centre and radii.
+            const bool track=i==EngineScene::trackBed || i==EngineScene::trackCrossing;
+            constexpr float trackBound=5*test_stand::unitsPerMeter;
             // These long-range batches have no shadow prefixes. Write
             // [near only | straddling | far only] once, without reading
             // mapped GPU memory. Only the middle slice needs both draws.
@@ -3132,7 +3164,8 @@ struct VulkanEngineView::Impl {
                 const float d2=Vector3DistanceSqr(rayEye,{p.x,p.y,z});
                 closest=std::min(closest,d2);
                 farthest=std::max(farthest,d2);
-                if(i==EngineScene::signPost || i==EngineScene::signCard) extent=5*test_stand::unitsPerMeter;
+                if(track) extent=trackBound;
+                else if(i==EngineScene::signPost || i==EngineScene::signCard) extent=5*test_stand::unitsPerMeter;
                 else if(grass) extent=std::max(extent,32*test_stand::unitsPerMeter+
                     std::max({std::abs(s.y-z),std::abs(s.z-z),std::abs(s.w-z)}));
                 else extent=std::max(extent,2*(std::abs(s.x)+std::abs(s.y)+std::abs(s.z)));
@@ -3141,7 +3174,7 @@ struct VulkanEngineView::Impl {
             const bool local=(uploadedDriving || lantern) && i!=EngineScene::treeCard;
             // Grass receives light and shadows in the colour pass only.
             // Leave all its beam and cascade counts at zero, even nearby.
-            if(grass || (sun.z<=0 && !local) || i==EngineScene::roadStripe ||
+            if(grass || i==EngineScene::leafQuad || (sun.z<=0 && !local) || i==EngineScene::roadStripe ||
                (i>=EngineScene::deckCard && i<=EngineScene::steelCard) || i==EngineScene::crossingCard ||
                (i>=EngineScene::signPost && i<=EngineScene::boatCard)) {
                 dst=std::copy(batch.begin(),batch.end(),dst);
@@ -3157,7 +3190,7 @@ struct VulkanEngineView::Impl {
             if(local) localEnd=std::partition(first,end,[&](const auto& item) {
                 const auto p=item.positionAngle;
                 const auto nearby=[&](Vector3 source,float radius) {
-                    const float extent=item.sizeTint.x+item.sizeTint.y+radius;
+                    const float extent=(track ? trackBound : item.sizeTint.x+item.sizeTint.y)+radius;
                     return std::abs(p.x-source.x)<extent && std::abs(p.y-source.y)<extent;
                 };
                 return (uploadedDriving && nearby(truck,56*test_stand::unitsPerMeter)) ||
@@ -3170,7 +3203,7 @@ struct VulkanEngineView::Impl {
                 const float margin=slack+.02f*level.halfDepth();
                 end=std::partition(localEnd,end,[&](const auto& item) {
                     const auto p=item.positionAngle, size=item.sizeTint;
-                    const float extent=size.x+size.y+size.z+margin;
+                    const float extent=(track ? trackBound : size.x+size.y+size.z)+margin;
                     return level.casts({p.x-rayEye.x,p.y-rayEye.y,p.z-rayEye.z},sun,extent);
                 });
                 sunInstances[j][i]=uint32_t(end-first);
@@ -3185,7 +3218,7 @@ struct VulkanEngineView::Impl {
                      float to=std::numeric_limits<float>::max()) {
         if (!instanceBuffer) return;
         const bool celestial=casters && casters!=&beamInstances;
-        if(celestial) command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics,*pipelineLayout,0,lightingSet,{});
+        if(casters) command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics,*pipelineLayout,0,lightingSet,{});
         command->bindVertexBuffers(0,*modelBuffer,vk::DeviceSize(0));
         command->bindIndexBuffer(*modelIndexBuffer,0,vk::IndexType::eUint32);
         command->bindVertexBuffers(1,*instanceBuffer,vk::DeviceSize(0));
@@ -3201,9 +3234,13 @@ struct VulkanEngineView::Impl {
                 if(i>=EngineScene::solidTree && i<EngineScene::treeCard) model=EngineScene::treeCard;
             }
             if (visible && (casters || (batchDistances[i].y>=from && batchDistances[i].x<=to))) {
-                const bool card=model==EngineScene::treeCard,grass=model>=EngineScene::grassClose;
-                const auto pipeline=casters ? (card ? *plantShadowPipeline : *sceneryShadowPipeline)
-                                            : (card ? *frame->treeCardPipeline : grass ? *frame->grassPipeline : *frame->sceneryPipeline);
+                // The two-sided cutout pipeline serves instanced branches,
+                // leaf sprays, individual leaves and directional cards.
+                const bool plant=(model>=EngineScene::solidTree && model<=EngineScene::treeCard) ||
+                                 model==EngineScene::leafQuad;
+                const bool grass=model>=EngineScene::grassClose;
+                const auto pipeline=casters ? (plant ? *plantShadowPipeline : *sceneryShadowPipeline)
+                                            : (plant ? *frame->treeCardPipeline : grass ? *frame->grassPipeline : *frame->sceneryPipeline);
                 if(bound!=pipeline) {
                     command->bindPipeline(vk::PipelineBindPoint::eGraphics,pipeline);
                     bound=pipeline;
@@ -3211,6 +3248,11 @@ struct VulkanEngineView::Impl {
                 command->drawIndexed(modelSizes[model],visible,modelStarts[model],0,instance+skip);
             }
             instance+=count;
+        }
+        if(!casters && from==0 && leafCount) {
+            command->bindPipeline(vk::PipelineBindPoint::eGraphics,*frame->treeCardPipeline);
+            command->bindVertexBuffers(1,*leafBuffer,vk::DeviceSize(0));
+            command->drawIndexed(modelSizes[EngineScene::leafQuad],leafCount,modelStarts[EngineScene::leafQuad],0,0);
         }
     }
 
@@ -3643,7 +3685,10 @@ struct VulkanEngineView::Impl {
         }
         const auto selectionStart=timing ? glfwGetTime() : 0.;
         const auto beforeSelection=uploadedInstances;
-        if (!planetMode) uploadScenery(viewProjection);
+        if (!planetMode) {
+            uploadScenery(viewProjection);
+            uploadLeaves(data.paused ? 0.f : uiInput.seconds,{east,north});
+        }
         if(timing) {
             frameCosts.sceneMs+=1000*(built-start);
             frameCosts.waitMs+=1000*(waited-waitStart);
@@ -4237,6 +4282,28 @@ spatial::LaunchSound VulkanEngineView::launchSound() const {
     const auto source=Vector3Add(centre,Vector3Transform(boat.motorPosition(),boat.rotation()));
     return {{source.x,source.y,source.z},
             boat.rpm*boat.firingsPerRev/60,boat.throttle};
+}
+
+tire_audio::Frame VulkanEngineView::tireSounds() const {
+    tire_audio::Frame frame{};
+    const auto& t=impl->scene.truck;
+    // Physics is suspended in free flight. Coasting with ignition off
+    // or a flooded engine, on the other hand, still makes tire noise.
+    if(!t.driving || impl->mainMenu || impl->freeCamera || remoteFlight() ||
+       !glfwGetWindowAttrib(impl->window.get(),GLFW_FOCUSED)) return frame;
+    const float c=std::cos(t.heading),s=std::sin(t.heading);
+    for(int k=0;k<4;++k) {
+        const auto& axle=t.axles[k/2];
+        const auto& w=axle.wheels[k%2];
+        const auto& tire=w.tire;
+        const float dx=Car::longitudinal(k/2),dy=axle.lateral(k%2);
+        frame[k]={.position={t.x+c*dx-s*dy,t.y+s*dx+c*dy,w.z-tire.radius()},
+                  .ground=t.contacts[k],.treadSpeed=w.omega*tire.radius(),
+                  .travelSpeed=std::hypot(t.speed-t.yaw*dy,t.sway+t.yaw*dx),
+                  .slip=tire.slip,.load_N=tire.normal,.coating=tire.mudDepth_m/Tire::treadDepth_m,
+                  .sink_m=tire.sink,.immersion_m=t.immersion_m[k],.verticalSpeed=w.vz};
+    }
+    return frame;
 }
 
 spatial::Listener VulkanEngineView::audioListener() const {

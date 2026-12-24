@@ -1,0 +1,57 @@
+\paperpage{Analysis / An optimal one-axis control}
+\section{Can the plane be chosen without sampling rays?}\label{sec:opt}
+\startcols
+\subsection{An image-space objective}
+The 22 regressions raise a practical question. If one plane is all the depth buffer should see, how much improvement is left in its orientation? We derive an \emph{offline comparator}, not a change to the running simulator. We keep the support family, the horizontal tilt limit and the terrain allowance fixed. Instead of distance in metres, measure bias in reciprocal depth, the quantity the rasterizer interpolates.
+
+Let $P$ be the true projected box on the center plane, with $x=r\cdot O$. Denote uniform area means over $P$ by bars. On a hit define $q_h=1/t_h$, $q_p=1/t_p$. For a centered pinhole camera, normalized hardware depth is affine in $q$ because forward distance is $Rt$. For a given pose minimize the dimensionless excess
+\begin{equation}
+ J(\tau)=\frac{\overline{q_p}}{\overline{q_h}}-1
+ =\frac{R-\tau\bar x}{[R-b-H(f+\tau r)]\,\overline{q_h}}-1 .
+\end{equation}
+The support property gives $J\ge0$. This is a ratio of means, \emph{not} the mean of per-pixel relative errors. The slope minimizing it need not minimize the mean lead in metres or the number of ordering mistakes.
+
+\subsection{A finite candidate set}
+Start with the tilt interval $[-l,l]$ in Section~\ref{sec:support}. Require $|\tau|kw\le .99R$ for a positive numerator across the quad. For each of the eight corners $V$, impose
+\[
+  \tau(r\cdot V)\le .75R-b-f\cdot V .
+\]
+These linear constraints keep the depth guard inactive. Their intersection is an interval containing both the front and production choices in all test poses.
+
+Between successive zeros of $f_i+\tau r_i$, the support function has fixed signs and is affine, say $A+B\tau$. On such an interval,
+\[
+ \frac{d}{d\tau}\frac{R-\tau\bar x}{R-b-A-B\tau}
+ =\frac{BR-\bar x(R-b-A)}{(R-b-A-B\tau)^2}.
+\]
+The sign cannot change. It suffices to test the two endpoints and the feasible component zeros $-f_i/r_i$ for nonzero $r_i$. With a horizontal right vector there are at most four candidates. Even the reference mean cancels when comparing slopes; the only image statistic needed is the silhouette's horizontal centroid.
+
+\subsection{Integrate on faces, not a grid}
+Project each eye-facing box face and divide its projected quadrilateral into two triangles. Their interiors are disjoint because the box is convex. A plane projects to affine reciprocal depth. On each triangle, both $x$ and $q_h$ therefore average to the arithmetic mean of their three vertex values. An area-weighted sum gives both moments exactly up to roundoff. No texture, numerical differentiation or image resolution enters this calculation.
+
+\smallskip
+\captionof{table}{\textbf{Continuous projected-area test.} Mean $100J$ over 285 poses per row. All three columns use the same allowance, either zero or the grounded rule.}\label{tab:opt}
+\noindent\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrr@{}}
+\toprule
+Allowance & $X$ (m) & Front & Shader & Optimal\\\midrule
+None&10&10.756&9.658&9.010\\
+&40&9.837&5.796&5.685\\
+&120&9.918&4.066&4.048\\\midrule
+Ground&10&17.505&16.217&15.454\\
+&40&11.893&7.629&7.511\\
+&120&11.946&5.765&5.745\\\bottomrule
+\end{tabular*}\par\smallskip
+
+\lead{Cross-check.} We sampled 1,025 uniform slopes in each of 1,710 intervals. None beat enumeration beyond numerical tolerance. The largest grid excess was 0.050 percentage point. At every visible vertex the selected plane was conservative. The exact projected area fraction differed from the $128^2$ occupancy estimate by at most 0.78 percentage point.
+
+\lead{Interpretation.} With terrain allowance the mean drops from 9.870 to 9.570\%. Only 30 of 285 wide-box views improve by more than $10^{-7}$ percentage point, versus 210 small-box views. For wide boxes the heuristic already captures most of the available benefit. Whether to apply a terrain allowance is the more consequential decision. The comparator assumes a full opaque box and a centered view, not clipped, gabled or partially occluded geometry.
+\stopcols
+\medskip\noindent\begin{minipage}{\linewidth}
+\begin{tikzpicture}
+\node[accent,minimum width=3.45cm] (a) at (1.85,0) {Project visible faces\\accumulate area and $\bar x$};
+\node[box,minimum width=3.45cm] (b) at (6.25,0) {Clip tilt interval\\against eight corners};
+\node[box,minimum width=3.45cm] (c) at (10.65,0) {Add feasible roots\\of $f_i+\tau r_i=0$};
+\node[accent,minimum width=3.45cm] (d) at (15.05,0) {Minimize mean $q_p$\\over candidates};
+\draw[flow] (a)--(b);\draw[flow] (b)--(c);\draw[flow] (c)--(d);
+\end{tikzpicture}
+\captionof{figure}{\textbf{Offline comparator.} No iterative fit is needed. The reciprocal-depth moment of the true faces is used only to report normalized error, not to choose the plane.}
+\end{minipage}\par

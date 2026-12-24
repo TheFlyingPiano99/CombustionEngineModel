@@ -22,6 +22,7 @@ struct Panel {
     struct Gap { float side,begin,end; };
     std::vector<Gap> gaps{};
     float apron=0;
+    bool stone=false;
 
     // Distances along the side, not fractions of a long curved span.
     // Keep the opposite rail intact and union overlapping openings.

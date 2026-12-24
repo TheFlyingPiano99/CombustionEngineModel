@@ -1,0 +1,59 @@
+\paperpage{Experiment / Simulation scheduling}
+\section{How much work follows a slow frame?}
+\noindent\begin{minipage}{.59\linewidth}
+\begin{tikzpicture}
+\begin{axis}[width=\linewidth,height=6.4cm,xmin=-2,xmax=24,ymin=0,ymax=44,xtick={0,5,10,15,20,24},
+ xlabel={Presentation index relative to change},ylabel={Deferred time (ms)},tick label style={font=\small},
+ axis line style={slate},ymajorgrids,grid style={mist}]
+\addplot[slate,dashed,very thick,restrict x to domain=-2:24] table[col sep=comma,x=frame,y=periodicDebt]{data/pacing.csv};
+\addplot[rust,thick,mark=*,mark size=1.2pt,restrict x to domain=-2:24] table[col sep=comma,x=frame,y=debt]{data/pacing.csv};
+\addplot[teal,thick,mark=square*,mark size=1pt,restrict x to domain=-2:24] table[col sep=comma,x=frame,y=stepDebt]{data/pacing.csv};
+\end{axis}
+\end{tikzpicture}
+\end{minipage}\hfill
+\begin{minipage}{.38\linewidth}
+\panel{Three synthetic inputs}\par\smallskip
+\textcolor{rust}{\textbf{Single:}} one 120 ms interval, then return to 60 Hz.\par\smallskip
+\textcolor{teal}{\textbf{Step:}} switch from 60 to 30 Hz and stay there.\par\smallskip
+\textcolor{slate}{\textbf{Periodic:}} one 65 ms interval every 12 presentations, otherwise 60 Hz.
+\captionof{figure}{\textbf{Production truck policy.} Each case starts with 60 regular intervals. The single and periodic curves coincide until index 12 because the policy admits at most 65 ms. Lines join discrete updates.}\label{fig:debt}
+\end{minipage}
+\startcols
+\subsection{Feedback on two time scales}
+Scene quality changes over seconds. A separate policy limits the much faster coupling between presentation and simulation: a long frame admits more engine steps, which can make the next frame long too. The truck policy changes how much time is submitted to the integrator, not the size of its mechanical step.
+
+Write $x_i=\min(\Delta t_i,65)$ in milliseconds, $a_i$ for a moving average and $d_i$ for outstanding time. For positive intervals, starting with $d_{-1}=0$ and $a_{-1}=\min(x_0,25)$,
+\begin{align*}
+ a_i&=.88a_{i-1}+.12x_i,\\
+ u_i&=\min(65,1.10a_i+.12d_{i-1},x_i+d_{i-1}),\\
+ d_i&=x_i+d_{i-1}-u_i .
+\end{align*}
+Here $u_i$ is the issued interval. The available-time term guarantees nonnegative debt. Summing yields
+\[
+ \sum_{i=0}^N(\Delta t_i-u_i)=
+ d_N+\sum_{i=0}^N\max(0,\Delta t_i-65).
+\]
+The two terms have different consequences. The first is deferred; the second is \emph{lost}. For a sustained 65 ms input, even positive debt cannot be reduced while the issue cap binds. Smoothness is not synchronization.
+
+\subsection{Deterministic policy replay}
+We called the C++ policy directly on three sequences (\fig{fig:debt}). For a single 120 ms stall it issues 24.71 ms at index zero and peaks at 28.78 ms one update later. The 40.29 ms backlog clears at index five. The other 55 ms are never submitted. A step to 30 Hz instead accumulates 36.21 ms by index five, peaks at 36.34 ms \emph{issued} at index 14 and clears the backlog at index 21. In the periodic test the first five backlogs clear before the next spike.
+
+These are requested simulation intervals, not timings of the engine, graphics driver or scheduler. A real system may change its next input in response to $u_i$. That loop is open here, so the experiment cannot establish an improvement in displayed frame pacing.
+
+\subsection{Another asynchronous consumer}
+Audio uses a value snapshot for each wheel rather than pointers into mutable terrain. Four voices share eleven loop layers but not cursors or spatial delays. For slip speed $s$ and the larger of absolute tread and travel speeds $v$, in m/s, the sliding weight includes
+\[
+ \clipop_{[0,1]}\left(\frac{s-.28-.035v}{.95+.22v}\right).
+\]
+This suppresses elastic creep without silencing a locked sliding tire. Load scales contact, coating changes the mix, and immersion can produce spray even without bed support. A single vehicle-wide material flag would lose the case of two tires on pavement and two in mud.
+\stopcols
+\medskip\noindent\begin{minipage}{\linewidth}
+\captionof{table}{\textbf{Policy replay in milliseconds.} First update at index 0 after warm-up. Recovery means the first return to zero backlog, not the recovery of a measured display rate. Periodic values describe the first 12 updates only.}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+Input & First issue & Peak issue & Peak deferred & Discarded & Recovery index\\\midrule
+Single stall &24.71&28.78&40.29&55.00&5\\
+Sustained step &20.53&36.34&36.21&0&21\\
+Periodic stalls &24.71&28.78&40.29&0&5\\\bottomrule
+\end{tabular*}
+\end{minipage}\par

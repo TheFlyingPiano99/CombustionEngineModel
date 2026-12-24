@@ -35,10 +35,15 @@ public:
     static constexpr float longitudinal(int a) { return (a?-.5f:.5f)*wheelbase; }
     static constexpr float lateral(int i) { return (i?-.5f:.5f)*Axle::trackWidth_m; }
     CarBody body;
+    planar_contact::VegetationImpact vegetationImpact;
     ManualGear gearbox;
     bool clutchAssist=false;
     DriveConnection drive;
     std::array<Axle,2> axles;
+    // Last terrain probes and wave-resolved depth above the bottom of
+    // each tire, in front-left, front-right, rear-left, rear-right order.
+    std::array<Ground,4> contacts{};
+    std::array<float,4> immersion_m{};
     Mud soil;
     std::unique_ptr<workshop::CanalWater> water;
     float displaced_m3=0, intakeDepth=0;
@@ -74,7 +79,8 @@ public:
     void parkInPlace();
     void park();
     void advance(float dt,Controls keys,const Surface& surface,Atmosphere air={},
-                 const WaterEnvironment* environment=nullptr,std::span<const Barrier> barriers={});
+                 const WaterEnvironment* environment=nullptr,std::span<const Barrier> barriers={},
+                 bool fineContact=false);
 private:
     struct WaterLoad {
         float forward=0,left=0,up=0,roll=0,pitch=0,yaw=0;

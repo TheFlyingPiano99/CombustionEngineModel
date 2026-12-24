@@ -124,6 +124,14 @@ struct MapTile {
     // partial-segment cuts at bridge approaches (not part of map data).
     static constexpr int rampWords = 1024;
     std::vector<std::uint32_t> transport;
+    // Bits 16..27 hold the 12 m dash phase. The remaining nibble
+    // identifies the layer even across tile seams (8 denotes overflow).
+    std::unordered_map<unsigned,int> routeLayers;
+    int routeLayer(unsigned offset) const {
+        const int tag=int(transport[offset+2]>>28);
+        if(tag==8) return routeLayers.at(offset);
+        return tag>8 ? tag-16 : tag;
+    }
     unsigned roads = 0, rails = 0;
     struct Point { float x,y; };
     struct Airport { Point position; std::string name,icao,iata; };
@@ -158,6 +166,8 @@ struct MapTile {
     struct LevelCrossing {
         Point centre,road; // tile pixels; unit road direction, positive Y south
         float width,approach; // metres, including clearance for oblique tracks
+        Point rail; // track tangent, used to distinguish ramps from unrelated flyovers
+        int layer;
     };
     std::vector<LevelCrossing> levelCrossings;
     bool nearRoute(int x, int y) const {
@@ -463,7 +473,6 @@ struct Routes {
         auto it=traffic.find(offset);
         return it==traffic.end() ? RoadRule{} : it->second;
     }
-    std::unordered_map<unsigned,int> routeLayers; // sparse, worker only
     unsigned entries=0;
     float metersPerPixel;
 
@@ -557,11 +566,12 @@ struct Routes {
             constexpr int limit=MapTile::slotWords-MapTile::coverWords-side*side/16-MapTile::rampWords;
             const unsigned words=air ? 7 : 3;
             if (offset+words+entries>=limit) return;
-            if(layer) routeLayers.emplace(offset,layer);
+            const unsigned tag=layer>=-7 && layer<=7 ? unsigned(layer)&15 : 8;
+            if(tag==8) tile.routeLayers.emplace(offset,layer);
             if(flow.direction || flow.limit || flow.circle || flow.motorway || flow.ramp) traffic.emplace(offset,flow);
             segments.insert(segments.end(),{pack(a),pack(b),unsigned(width)|(rail?256u:0u)|
                 (bridge?512u:0u)|air|(paint.unpaved ? soft : 0u)|(paint.lighted ? lighted : 0u)|
-                (unsigned(phase*256)<<16)});
+                (unsigned(phase*256)<<16)|(tag<<28)});
             if(air) {
                 float before=along-len*metersPerPixel;
                 segments.insert(segments.end(),{paint.first,paint.second,std::bit_cast<unsigned>(paint.fromStart+before),
@@ -649,17 +659,13 @@ struct Routes {
 
     // A branch must terminate on a through road. A simple intersection
     // of two polylines is not enough: it might be an underpass. Work in
-    // the existing segment bins before discarding the MVT layer tags.
+    // the existing segment bins and compare the MVT layer tags.
     void findRoadJunctions(MapTile& tile) const {
         auto& sites=tile.roadJunctions;
         tile.signs.clear();
         sites.clear();
         if(tile.roads<2) return;
         const auto& data=tile.transport;
-        const auto layer=[&](unsigned at) {
-            const auto it=routeLayers.find(at);
-            return it==routeLayers.end() ? 0 : it->second;
-        };
         const auto dot=[](Point a,Point b){return a.x*b.x+a.y*b.y;};
         const auto sub=[](Point a,Point b){return Point{a.x-b.x,a.y-b.y};};
         const auto unit=[](Point d) {
@@ -679,9 +685,9 @@ struct Routes {
             unsigned widths[2]{};
             bool crosses=false,circle=false;
             float score[2]={.78f,.78f};
-            const int z=layer(branch);
+            const int z=tile.routeLayer(branch);
             for(unsigned k:cell) {
-                if(k==branch || (data[k+2]&skip) || layer(k)!=z) continue;
+                if(k==branch || (data[k+2]&skip) || tile.routeLayer(k)!=z) continue;
                 const auto a=unpack(data[k]),b=unpack(data[k+1]);
                 const auto ab=sub(b,a),ap=sub(p,a);
                 const float t=std::clamp(dot(ap,ab)/std::max(.0001f,dot(ab,ab)),0.f,1.f);
@@ -731,52 +737,80 @@ struct Routes {
         }
     }
 
+    static constexpr unsigned routeClass=256|512|taxi|runway;
+    static Point sub(Point a,Point b) { return {a.x-b.x,a.y-b.y}; }
+    static float cross(Point a,Point b) { return a.x*b.y-a.y*b.x; }
+
+    // Work in the rail tile's coordinates, even if the approaching road
+    // terminates on the opposite side of an unbuffered tile edge.
+    static std::optional<MapTile::LevelCrossing> intersection(
+        const MapTile& tracks,unsigned rail,const MapTile& roads,unsigned road,
+        float scale,Point offset={}) {
+        const auto& line=tracks.transport;
+        const auto& street=roads.transport;
+        if((street[road+2]&routeClass) || tracks.routeLayer(rail)!=roads.routeLayer(road)) return {};
+        const auto a=unpack(line[rail]),r=sub(unpack(line[rail+1]),a);
+        auto b=unpack(street[road]);
+        const auto d=sub(unpack(street[road+1]),b);
+        b.x+=offset.x; b.y+=offset.y;
+        const float det=cross(r,d);
+        if(det==0) return {}; // parallel tracks are not crossings
+        const float t=cross(sub(b,a),d)/det,u=cross(sub(b,a),r)/det;
+        const float len=std::hypot(d.x,d.y),railLen=std::hypot(r.x,r.y);
+        const float width=float(street[road+2]&255);
+        const float slack=std::min(.75f,.09f*scale);
+        const float pastRail=std::max(-t,t-1)*railLen*scale;
+        const float pastRoad=std::max(-u,u-1)*len*scale;
+        // A way can stop inside the other surface rather than reaching
+        // its centreline. Require the finite ends to actually overlap;
+        // don't extend two unrelated approaches into a fictitious junction.
+        if(pastRail>slack || pastRoad>slack) {
+            if(std::min(pastRail,pastRoad)>slack || std::max(pastRail,pastRoad)>width*.5f) return {};
+        }
+        // Anchor the gate pair on the road axis even if a split in
+        // the railway lies just inside the pavement. Otherwise the two
+        // halves of one track could generate two offset pairs of gates.
+        const Point p{a.x+t*r.x,a.y+t*r.y};
+        const float sine=std::abs(det)/(len*railLen);
+        const float cosine=std::sqrt(std::max(0.f,1-sine*sine));
+        const float reach=(3.5f+(.5f*width+.8f)*cosine)/std::max(.03f,sine);
+        return MapTile::LevelCrossing{p,{d.x/len,d.y/len},width,reach,
+                                      {r.x/railLen,r.y/railLen},tracks.routeLayer(rail)};
+    }
+
+    static unsigned binAt(Point p) {
+        const auto cell=[](float v){return std::clamp(int(v*bins/side),0,bins-1);};
+        return cell(p.y)*bins+cell(p.x);
+    }
+
     // Intersect finite way segments in their existing spatial bins on the
     // tile worker. Only the half-open bin containing the hit owns it, even
     // when both routes end at a shared node or the tile has a buffer.
     void findLevelCrossings(MapTile& tile) const {
-        tile.levelCrossings.clear();
+        auto& sites=tile.levelCrossings;
+        sites.clear();
         if(!tile.rails || !tile.roads) return;
         auto& data=tile.transport;
-        const auto layer=[&](unsigned at) {
-            const auto it=routeLayers.find(at);
-            return it==routeLayers.end() ? 0 : it->second;
-        };
-        const auto sub=[](Point a,Point b){return Point{a.x-b.x,a.y-b.y};};
-        const auto cross=[](Point a,Point b){return a.x*b.y-a.y*b.x;};
-        constexpr unsigned classes=256|512|taxi|runway;
         // Separate 10 m buckets keep shared-node and parallel-track
         // merging local even on tiles with large railway yards.
         std::unordered_multimap<unsigned,size_t> nearby;
         const auto bucket=[](int x,int y){return (unsigned(y)<<16)|(unsigned(x)&65535u);};
-        auto& sites=tile.levelCrossings;
         for(unsigned bin=0;bin<index.size();++bin) {
             const auto& cell=index[bin];
             if(cell.size()<2) continue;
             for(unsigned rail:cell) {
-                if((data[rail+2]&classes)!=256) continue;
-                const auto a=unpack(data[rail]),r=sub(unpack(data[rail+1]),a);
+                if((data[rail+2]&routeClass)!=256) continue;
                 for(unsigned road:cell) {
-                    if(data[road+2]&classes || layer(rail)!=layer(road)) continue;
-                    const auto b=unpack(data[road]),d=sub(unpack(data[road+1]),b);
-                    const float det=cross(r,d);
-                    if(det==0) continue;
-                    const float t=cross(sub(b,a),d)/det,u=cross(sub(b,a),r)/det;
-                    // Quantised endpoints on separately clipped ways can fall
-                    // just short. Allow one packed sample, never a lane width.
-                    const float len=std::hypot(d.x,d.y),railLen=std::hypot(r.x,r.y);
-                    const float slack=std::min(.75f/metersPerPixel,.09f);
-                    if(t*railLen< -slack || (t-1)*railLen>slack ||
-                       u*len< -slack || (u-1)*len>slack) continue;
-                    Point p{a.x+t*r.x,a.y+t*r.y};
-                    if(p.x<0 || p.y<0 || p.x>side || p.y>side ||
-                       std::min(unsigned(p.y/4),unsigned(bins-1))*bins+
-                       std::min(unsigned(p.x/4),unsigned(bins-1))!=bin) continue;
-                    const float sine=std::abs(det)/(len*railLen);
-                    if(tile.wetness(p.x,p.y)>=.5f) continue;
-                    const Point axis{d.x/len,d.y/len};
-                    const float width=float(data[road+2]&255);
-                    const float reach=(3.5f+(.5f*width+.8f)*std::sqrt(std::max(0.f,1-sine*sine)))/std::max(.12f,sine);
+                    const auto hit=intersection(tile,rail,tile,road,metersPerPixel);
+                    if(!hit) continue;
+                    const auto p=hit->centre;
+                    if(p.x<0 || p.y<0 || p.x>side || p.y>side) continue;
+                    // The end of a stub can be in a different bin from
+                    // the projected centreline, especially on wide roads.
+                    const auto a=unpack(data[rail]),b=unpack(data[rail+1]);
+                    const Point contact{std::clamp(p.x,std::min(a.x,b.x),std::max(a.x,b.x)),
+                                        std::clamp(p.y,std::min(a.y,b.y),std::max(a.y,b.y))};
+                    if(binAt(contact)!=bin || tile.wetness(p.x,p.y)>=.5f) continue;
                     data[road+2]|=levelCrossing;
                     data[rail+2]|=levelCrossing;
                     const int x=int(p.x*metersPerPixel/10),y=int(p.y*metersPerPixel/10);
@@ -787,23 +821,59 @@ struct Routes {
                         for(;it!=end;++it) {
                             const auto& site=sites[it->second];
                             const auto gap=sub(p,site.centre);
-                            if(std::abs(cross(axis,site.road))>=.32f ||
-                               std::abs(cross(axis,gap))*metersPerPixel>=1.6f) continue;
+                            if(hit->layer!=site.layer || std::abs(cross(hit->road,site.road))>=.32f ||
+                               std::abs(cross(hit->road,gap))*metersPerPixel>=1.6f) continue;
                             const float distance=std::hypot(gap.x,gap.y)*metersPerPixel;
                             if(distance<nearest) { match=it->second; nearest=distance; }
                         }
                     }
                     if(match==sites.size()) {
                         nearby.emplace(bucket(x,y),sites.size());
-                        sites.push_back({p,axis,width,reach});
+                        sites.push_back(*hit);
                     } else {
                         auto& site=sites[match];
-                        site.approach=std::max(site.approach,reach+nearest);
-                        site.width=std::max(site.width,width);
+                        site.approach=std::max(site.approach,hit->approach+nearest);
+                        site.width=std::max(site.width,hit->width);
                     }
                 }
             }
         }
+    }
+
+    // Only visit paired boundary bins when the neighbouring map arrives.
+    // Includes corner-only neighbours; never modify a shared decoded tile.
+    static void seamCrossings(const MapTile& tile,const MapTile& other,int dx,int dy,auto emit) {
+        const auto& tracks=tile.transport;
+        const auto& roads=other.transport;
+        if(!tile.rails || !other.roads || tracks.empty() || roads.empty()) return;
+        const float scale=std::bit_cast<float>(tracks[header-2]);
+        const Point offset{float(dx*side),float(dy*side)};
+        const auto edge=[](float& v,int step) {
+            if(!step) return v>=0 && v<=side;
+            const float boundary=step>0 ? float(side) : 0.f;
+            if(std::abs(v-boundary)>.09f) return false;
+            v=boundary;
+            return true;
+        };
+        for(int y=dy>0 ? bins-1 : 0;y<(dy<0 ? 1 : bins);++y)
+            for(int x=dx>0 ? bins-1 : 0;x<(dx<0 ? 1 : bins);++x) {
+                const unsigned bin=y*bins+x;
+                const auto a=tracks[bin],b=roads[(y-dy*(bins-1))*bins+x-dx*(bins-1)];
+                if(!a || !b) continue;
+                for(unsigned i=0;i<(a&255);++i) {
+                    const unsigned rail=tracks[(a>>8)+i];
+                    if((tracks[rail+2]&routeClass)!=256) continue;
+                    for(unsigned j=0;j<(b&255);++j) {
+                        const unsigned road=roads[(b>>8)+j];
+                        auto hit=intersection(tile,rail,other,road,scale,offset);
+                        if(!hit) continue;
+                        auto& p=hit->centre;
+                        if(!edge(p.x,dx) || !edge(p.y,dy) || binAt(p)!=bin) continue;
+                        if(tile.wetness(p.x,p.y)<.5f && other.wetness(p.x-offset.x,p.y-offset.y)<.5f)
+                            emit(*hit);
+                    }
+                }
+            }
     }
 
     void finish(MapTile& tile) const {

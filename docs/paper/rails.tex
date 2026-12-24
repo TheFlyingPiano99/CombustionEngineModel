@@ -1,0 +1,51 @@
+\paperpage{Method / Track and contact}
+\section{One railway for three consumers}
+\noindent\begin{minipage}{\linewidth}
+\noindent\begin{tikzpicture}[x=3.45cm,y=11.4cm]
+\fill[mist] (0,0) rectangle (4.9,.035);
+\fill[ink!40] (.22,.035) rectangle (4.68,.11);
+\foreach \x in {1.6975,3.2025}{
+\begin{scope}[shift={(\x,0)}]
+\fill[ink] (-.067,.11)--(.067,.11)--(.067,.121)--(.009,.128)--(.009,.183)--(.035,.186)--(.035,.21)--(-.035,.21)--(-.035,.186)--(-.009,.183)--(-.009,.128)--(-.067,.121)--cycle;
+\end{scope}}
+\fill[pale] (.07,.11) rectangle (1.657,.201) (1.7975,.11) rectangle (3.1025,.201) (3.243,.11) rectangle (4.83,.201);
+\draw[teal,thick] (.07,.201)--(1.657,.201) (1.7975,.201)--(3.1025,.201) (3.243,.201)--(4.83,.201);
+\draw[rust] (1.7325,.21)--(1.7325,.272) (3.1675,.21)--(3.1675,.272);
+\draw[<->,rust] (1.7325,.252)--node[above,note]{1.435 m between running faces}(3.1675,.252);
+\node[note] at (.7,.155){apron panel};
+\node[note] at (2.45,.155){infill};
+\node[note,text=ink] at (2.45,.07){support (schematic)};
+\draw[flow] (1.16,.27) node[note,anchor=east]{rail head: 210 mm}--(1.6975,.213);
+\draw[backflow] (3.78,.27) node[note,anchor=west]{65 mm flangeway}--(3.135,.173);
+\node[note] at (4,.154){top: 201 mm};
+\end{tikzpicture}
+\captionof{figure}{\textbf{Section through a level crossing.} Elevations above the formation; vertical scale exaggerated. The rail projects only 9 mm above the panel. Outside the crossing, a tire meets the exposed rail and sleepers.}
+\end{minipage}
+\startcols
+\subsection{Plan geometry}
+Paint is adequate at a distance, but a narrow steel head must have a consistent position under the wheel. The system prepares stations out to 520 m and draws detailed track within 300 m. The vector representation remains at distance. A spatial index, not the current visual representation, selects contact spans.
+
+For a nondegenerate turn of magnitude $\alpha$ between links of lengths $L_1,L_2$, trim both by
+\[
+ t=\min\{.47L_1,.47L_2,32,.65/\tan(\alpha/4)\}
+\]
+in metres. A circular fillet of radius $t/\tan(\alpha/2)$ joins the tangents. The trim fractions leave room for a second bend at the other end of a link. The tangent is continuous, curvature generally is not. Divide arc length $\ell$ into $\max(1,\operatorname{round}(\ell/.65))$ intervals for approximately uniform pitch.
+
+\lead{Offset a common frame.} The two head centers are $1.435/2+.035=.7525$ m either side of the axis. Cant and bearing are shared by neighboring end rings. A 16-bit direction and a signed bank in thousandths offset by 128 occupy one exactly representable 24-bit integer in a float. Normalizing the banked lateral vector avoids changing gauge just because the track tilts.
+
+\lead{A geometric limit.} Even exact rings cannot deliver exact gauge throughout a straight chord on a bend. For constant zero cant and a heading change $\theta$, the midpoint of two linearly interpolated unit side vectors has length $\cos(\theta/2)$. The gauge loss is $1.435(1-\cos(\theta/2))$ m. At a 20 m radius and 0.65 m step this gives 0.19 mm before quantization. It is not a bound for sharp map corners. A future train should follow the analytic path, not infer a trajectory from triangles.
+
+\subsection{Vertical profile and crossings}
+The vertical pass seeks a 4\% grade locally. It limits formation adjustment to 7 cm and accounts for changes in cant with the remaining grade budget. Smoothing with weights $(1,2,3,4,3,2,1)/16$ must respect available support. Steep source data can dominate this target: a distant summit must not raise a whole railway.
+
+At-grade intersections assign a crossing interval to the track, add infill and an apron and place independent hinged barriers. The crossing can be represented by a directional card at distance. Grade separation matters: a rail deck above the contact ceiling must not support a vehicle underneath it. An articulated gate is not a train scheduler.
+
+\lead{Contact envelope.} End tangent planes delimit spans to avoid holes on the outside of curves. A narrow edge at lateral separation $d$ from a tire of radius $R$ supports the wheel with a height discount
+\[
+ R-\sqrt{R^2-d^2},\qquad 0\le d\le R.
+\]
+The tire can bridge the flangeway. It approaches the crossing via a 3.45 m apron instead of climbing an exposed 21 cm step. At 19 m/s a truck moves 3.8 cm per 2 ms step; testing just once per 40 ms frame would span 76 cm, more than ten head widths. This is a reason to decouple contact from rendering, not evidence that discrete contact cannot tunnel.
+\lead{A quantitative contact check.} At the middle of a sleeper on open track the timber top is .075 m above formation, versus .035 m for the level ballast. A wheel over the rail center instead meets the .210 m crown. The crossing panel sits at .201 m. For an illustrative circular tire with $R=.48$ m, an edge 65 mm away costs only 4.42 mm in height, less than the 9 mm panel recess. The model therefore lets the tire span a channel without filling it visually. This estimate ignores local carcass deflection.
+
+\lead{Model limits.} Gauge alone says little about ride quality. The lateral acceleration required at a bend is $v^2/R_c$ for centerline radius $R_c$ and speed $v$. At a straight-to-circle join it changes abruptly despite continuous tangents. The fillets remove an angular kink in the mesh, not this acceleration step. Transition curves, switch geometry, wheel-flange contact and speed restrictions would all be necessary before treating the track as a validated train model.
+\stopcols

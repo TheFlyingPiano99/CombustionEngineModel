@@ -55,6 +55,8 @@ void Car::install(const std::filesystem::path& file) {
 
 void Car::settle(float height) {
     travelRemainder={};
+    contacts={};
+    immersion_m={};
     body.z=height;
     body.pitch=body.roll=body.vz=body.pitchRate=body.rollRate=0;
     for(auto& axle:axles) for(auto& wheel:axle.wheels) {
@@ -93,6 +95,8 @@ void Car::park() {
 
 void Car::parkInPlace() {
     travelRemainder={};
+    contacts={};
+    immersion_m={};
     driving=ignition=lights=braking=false;
     water.reset();
     displaced_m3=intakeDepth=wetTime=flooding=0;
@@ -119,7 +123,8 @@ void Car::parkInPlace() {
 }
 
 void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
-                  const WaterEnvironment* environment,std::span<const Barrier> barriers) {
+                  const WaterEnvironment* environment,std::span<const Barrier> barriers,bool fineContact) {
+    vegetationImpact={};
     if(!engine || !driving || !(dt>0)) return;
     auto& e=*engine;
     if(k.start && !drowned) ignition=true;
@@ -129,12 +134,14 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
     if(k.refuel && nearBay() && !ignition) e.refuel(e.getFuelTankCapacity_kg()-e.getFuelTank_kg());
     if(k.toggleAssist) clutchAssist=!clutchAssist;
     const int shiftGear=(clutchAssist || k.clutch) ? k.shift : 0;
-    if(shiftGear || (k.range && std::abs(speed)<.5f)) {
+    const int gear=std::clamp(gearbox.currentGear+shiftGear,-1,ManualGear::topGear);
+    const bool changeRange=k.range && std::abs(speed)<.5f;
+    const bool changeGear=gear!=gearbox.currentGear && (gear>=0 || speed<.5f) && (gear<=0 || speed>-.5f);
+    if(changeGear || changeRange) {
         e.setClutchEngaged(false);
         gearbox.clutchEngagement=0;
-        if(k.range && std::abs(speed)<.5f) drive.locked=!drive.locked;
-        int gear=std::clamp(gearbox.currentGear+shiftGear,-1,4);
-        if((gear>=0 || speed<.5f) && (gear<=0 || speed>-.5f)) gearbox.currentGear=gear;
+        if(changeRange) drive.locked=!drive.locked;
+        if(changeGear) gearbox.currentGear=gear;
         if(gearbox.currentGear) e.setTransmissionGearRatio(gearbox.ratio(drive.locked));
     }
     braking=k.brake>0 || parking;
@@ -151,9 +158,9 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
     // Belt fan and forward motion supply airflow without a propeller.
     e.setRadiatorRamAirSpeed_m_s(std::hypot(std::max(0.f,speed),rpm*.0035f));
     body.weigh(*e.getBlockMassProperties(),engineX,engineZ,e.getFuelTank_kg());
-    // Sample road contact once per wheel per frame; only a nearby
-    // shoreline needs the additional immersed-body probes.
-    std::array<Ground,4> ground;
+    // Sample once per wheel on ordinary ground. Narrow raised features
+    // can request extra probes inside the existing integration loop.
+    auto& ground=contacts;
     const float c=std::cos(heading),s=std::sin(heading);
     blocked=false;
     float lift=std::numeric_limits<float>::max();
@@ -226,12 +233,14 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
     }
     if(!shore && water) {
         water.reset();
+        immersion_m={};
         flooding=0;
         displaced_m3=intakeDepth=0;
         hydro={};
     }
     remainder+=std::min(dt,.065f);
     bool wallContact=false;
+    float probeTravel=0;
     constexpr float step_s=.002f;
     while(remainder>=step_s) {
         const int steps=std::min(5,int(remainder/step_s));
@@ -252,7 +261,22 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
         }
         if(wetTime==0) drowned=false;
         for(int i=0;i<steps;++i) {
+            if(fineContact && probeTravel>=.10f && !blocked) {
+                const float cs=std::cos(heading),sn=std::sin(heading);
+                for(int j=0;j<4;++j) {
+                    const auto& axle=axles[j/2];
+                    const auto& wheel=axle.wheels[j%2];
+                    const float dx=longitudinal(j/2),dy=axle.lateral(j%2);
+                    const auto g=surface(x+cs*dx-sn*dy,y+sn*dx+cs*dy);
+                    // Leave large steps and wall classification to the
+                    // normal four-hub check, never inject a map jump.
+                    if(!wheel.aboveHub && !g.blocked && g.height-wheel.tire.sink<=wheel.z &&
+                       std::abs(g.height-ground[j].height)<.25f) ground[j]=g;
+                }
+                probeTravel=0;
+            }
             step(step_s,k,ground,ledgeNormal);
+            if(fineContact) probeTravel+=step_s*(std::abs(speed)+std::abs(sway)+2*std::abs(yaw));
             if(!barriers.empty()) wallContact|=resolveBarriers(barriers);
         }
         if(water) water->advance(interval);
@@ -276,6 +300,7 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
 void Car::waterForces(float dt,const std::array<Ground,4>& ground,const Surface& surface,
                       const WaterEnvironment* environment) {
     hydro={};
+    immersion_m={};
     displaced_m3=0;
     const float c=std::cos(heading),s=std::sin(heading);
     auto east=[&](float a,float b){return x+c*a-s*b;};
@@ -370,6 +395,7 @@ void Car::waterForces(float dt,const std::array<Ground,4>& ground,const Surface&
         const float r=wheel.tire.radius(),width=Tire::outerWidth_m;
         const float h=level(a,b,ground[k])-wheel.z;
         const float verticalRadius=r*std::hypot(frame.forward.z,frame.up.z);
+        immersion_m[k]=std::max(0.f,h+verticalRadius);
         const float f=std::clamp(h/verticalRadius,-1.f,1.f);
         const float area=r*r*(std::acos(-f)+f*std::sqrt(1-f*f));
         const float volume=.76f*area*width;
@@ -625,6 +651,8 @@ bool Car::resolveBarriers(std::span<const Barrier> barriers) {
         x+=hit.normal.x*(hit.depth+.002f);
         y+=hit.normal.y*(hit.depth+.002f);
         const auto n=planar_contact::localNormal(hit.normal,forward);
+        const float inward=-(n.x*speed+n.y*sway+planar_contact::lever(chassis,n)*yaw);
+        vegetationImpact.record(hit,inward,body.mass_kg);
         planar_contact::slide(n,speed,sway);
         planar_contact::limitTurn(planar_contact::lever(chassis,n),std::max(0.f,n.x*speed+n.y*sway),yaw);
     }

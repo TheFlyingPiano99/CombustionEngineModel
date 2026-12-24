@@ -44,20 +44,45 @@ public:
 
     // x,y identify the centre in whole knots. Carry overlapping knots,
     // including their clocks, through window shifts and unrelated arrivals.
-    template<class Height>
-    void retarget(int x,int y,Height height,bool realtime,int radius=half) {
+    template<class Height,class Pinned=decltype([](int,int){return false;})>
+    void retarget(int x,int y,Height height,bool realtime,int radius=half,Pinned pinned={}) {
         const int width=2*radius+1,oldWidth=2*extent+1;
         std::vector<Knot> next(width*width);
+        const bool updating=realtime && pending;
+        std::vector<int> restarted;
         pending=false;
         for(int j=0;j<width;++j) for(int i=0;i<width;++i) {
             const float goal=height(i-radius,j-radius);
+            const bool fixed=pinned(i-radius,j-radius);
             const int a=i-radius+x-originX+extent,b=j-radius+y-originY+extent;
             auto& k=next[j*width+i];
-            if(realtime && active() && a>=0 && a<oldWidth && b>=0 && b<oldWidth) {
+            if(realtime && active() && a>=0 && a<oldWidth && b>=0 && b<oldWidth &&
+               (!fixed || std::max(std::abs(i-radius),std::abs(j-radius))<radius-2)) {
                 k=knots[b*oldWidth+a];
+                // A newly mapped road should start at the old visible
+                // surface, not jump to a previously hidden control point.
+                if(fixed && !k.pinned) k.target(atKnot(a-extent,b-extent,k.value),false);
                 k.target(goal,true);
             } else k.target(goal,false);
+            k.pinned=fixed;
+            if(updating && fixed && k.phase==0) restarted.push_back(j*width+i);
             pending|=k.phase<1;
+        }
+        // A second DEM can change just one corner halfway through a
+        // transition. The endpoints obey the grade bounds, but blending
+        // each with a different factor need not. Restart only the moving
+        // road triangles connected to that edit, from their current heights.
+        // Two fixed outer rings above keep this walk within the lattice.
+        while(!restarted.empty()) {
+            const int i=restarted.back();
+            restarted.pop_back();
+            for(int d:{-width-1,-width,-1,1,width,width+1}) {
+                auto& k=next[i+d];
+                if(!k.pinned || k.phase<=0 || k.phase>=1) continue;
+                k.start=k.value;
+                k.phase=0;
+                restarted.push_back(i+d);
+            }
         }
         knots.swap(next);
         extent=radius;
@@ -80,6 +105,7 @@ public:
         if(!active() || edge>=extent-2) return fallback;
         const int width=2*extent+1;
         const auto* p=&knots[(y+extent)*width+x+extent];
+        if(p->pinned) return p->value;
         const auto blend=[](float a,float b,float c){return b+((a-b)+(c-b))/6;};
         const auto row=[&](int i){return blend(p[i-1].value,p[i].value,p[i+1].value);};
         const float h=blend(row(-width),row(0),row(width));
@@ -95,6 +121,22 @@ public:
         y+=extent;
         const int width=2*extent+1;
         const int i=std::min(int(x),width-3),j=std::min(int(y),width-3);
+        // Use the very same ABC/ACD diagonal as the rendered triangles.
+        // A graded triangle is exactly planar all the way to its edges.
+        // Only the adjacent shoulder blends back into the cubic surface.
+        const auto* a=&knots[j*width+i];
+        const float u=x-i,v=y-j;
+        const auto& b=a[u>v ? 1 : width];
+        const auto& c=a[width+1];
+        float plane=0,weight=0;
+        if(a->pinned || b.pinned || c.pinned) {
+            const float s=std::abs(u-v),t=std::min(u,v);
+            const auto read=[&](const Knot& k){ return target ? k.goal : displacement ? k.delta : k.value; };
+            const float z=read(*a);
+            plane=z+s*(read(b)-z)+t*(read(c)-z);
+            if(a->pinned && b.pinned && c.pinned) return plane;
+            weight=Knot::ease(a->pinned+s*(b.pinned-a->pinned)+t*(c.pinned-a->pinned));
+        }
         const auto row=[&](int dy) {
             const auto* p=&knots[(j+dy)*width+i];
             if(target) return cubic(p[-1].goal,p[0].goal,p[1].goal,p[2].goal,x-i);
@@ -102,10 +144,11 @@ public:
                                 : cubic(p[-1].value,p[0].value,p[1].value,p[2].value,x-i);
         };
         const float height=cubic(row(-1),row(0),row(1),row(2),y-j);
-        return std::lerp(height,fallback,Knot::ease(std::max(0.f,(edge-(extent-8))/6)));
+        const float smooth=std::lerp(height,fallback,Knot::ease(std::max(0.f,(edge-(extent-8))/6)));
+        return weight>0 ? std::lerp(smooth,plane,weight) : smooth;
     }
 private:
-    using Knot=ElevationBlend;
+    struct Knot : ElevationBlend { bool pinned=false; };
     std::vector<Knot> knots;
     int originX=0,originY=0,extent=half;
     bool pending=false;

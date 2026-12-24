@@ -1,0 +1,55 @@
+\paperpage{Method / Constrained terrain}
+\section{Correct crossfall before reconstructing height}\label{sec:grade}
+\noindent\begin{minipage}{.54\linewidth}
+\begin{tikzpicture}
+\begin{axis}[width=\linewidth,height=6.1cm,xmin=0,xmax=85,ymin=0,ymax=85,
+ xlabel={Input crossfall (\%)},ylabel={Residual (\%)},tick label style={font=\small},
+ axis line style={slate},ymajorgrids,grid style={mist},legend style={font=\footnotesize,draw=none,at={(.02,.98)},anchor=north west}]
+\addplot[slate,dashed] coordinates {(0,0)(85,85)};
+\addplot[teal,very thick] coordinates {(0,0)(9.8,9.8)(49.8,9.8)(85,45)};
+\addplot[only marks,rust,mark=*] coordinates {(30,9.8)(70,30)};
+\legend{Unmodified,Local correction,Examples}
+\end{axis}
+\end{tikzpicture}
+\end{minipage}\hfill
+\begin{minipage}{.43\linewidth}
+\panel{A limiting case}\par\smallskip
+On a plane $z=as+px$ with along-road coordinate $s$ and lateral coordinate $x$, a section through $x$ samples the axis at the \emph{same} $s$. For $d=|x|\in(0,15]$ m the resulting crossfall magnitude is
+\[
+ |p'|=\max\{\min(|p|,.098),\,|p|-.40\}.
+\]
+\captionof{figure}{\textbf{What a local bound buys.} The curve is analytic, not fitted to a drive. A 30\% bank can reach the target. At 70\% the displacement cap binds. Neither edit changes the longitudinal slope $a$.}\label{fig:grade}
+\end{minipage}
+\startcols
+\subsection{The failure of route-wide constraints}
+A path generator can choose a less expensive alignment \cite{galin}. Here a mapped street is already in place. Enforcing limits by passing new heights between successive samples can propagate one bad bank far along a route. The revised solver separates crossfall from the decision to insert a bridge. It reads a frozen terrain $z_0$ and never uses an edited vertex as the next centerline reference.
+
+\lead{Finding the section.} The CPU visits the same tile bins as the map shader. It intersects buffered segments with cells rather than testing only corners. For a line through $a$ with normal $n$ in tile space, let $q$ denote the tile coordinate of a vertex and $J$ the local mapping Jacobian. The offset to the axis is
+\[
+ \delta=-\frac{n^\top(q-a)}{\|J^\top n\|^2}J^\top n .
+\]
+Finite-segment distance chooses between candidates, but the displacement remains transverse even at an endpoint. Cells wider than 20 m do not drive edits. Water margins and protected foundations are locked. An unavailable or locked reference triangle produces no correction.
+
+\lead{Excess rise only.} Evaluate $z_0$ on the actual triangle at the projected foot. Let $d=\|\delta\|$, $r=z_0(X+\delta)-z_0(X)$ and $C_b(v)=\max(-b,\min(b,v))$. In metres,
+\[
+ \Delta z=C_{\min(6,.40d)}(r-C_{.098d}(r)).
+\]
+Axis points cannot move. The shoulder solver diffuses $\Delta z$, not height: eight alternating checkerboard passes use 0.22 times the sum of four adjacent corrections. The resulting height is clamped to the original range of the point and its unlocked neighbors. Road points stay pinned.
+
+\subsection{Contact is not a second grader}
+After grading, let $h$ denote the planar height on the selected native triangle. For four consecutive values $a,b,c,d$ and fraction $t$ between $b,c$, form
+\[
+ Q(t)=(1-t)b+tc-\tfrac12 t(1-t)
+ \operatorname{mm}(a-2b+c,b-2c+d).
+\]
+Here $\operatorname{mm}$ returns the smaller magnitude with common sign, or zero for opposing signs. Clamp to the interval spanned by $b,c$, then repeat along the other axis to obtain $Q_{xy}$. With barycentric road weight $p$ and local range $r$ in metres, add
+\[
+ (1-S(p))S\left(\frac{120^2-r^2}{120^2-60^2}\right)
+ C_{.04}(Q_{xy}-h).
+\]
+A fully pinned triangle receives no smoothing. Four centimetres bounds only this residual, not tire motion or separate roughness. At joins, neighboring vertices can select different axes. Neither the planar argument nor the shoulder passes certify a global grade limit.
+\subsection{Independent checks on the edit}
+The terrain regression uses a straight road on a grid with 10 m spacing. First set $z_{ij}=6i$ m; the entire field must be unchanged. Next add $3(j-4)$ m. Row 4 must still equal the initial centerline, the height difference between rows 3 and 5 must not exceed 2 m, and every column must remain monotone across the road. These are three distinct checks: preserving the climb, controlling the bank and avoiding a false ditch. The oblique contact test additionally samples the rendered route's transverse sections at 0.5 m intervals.
+
+\lead{Locality.} The shoulder stencil has a useful bound. With pinned values fixed, an update of an unpinned point is at most $.88$ times the largest neighboring absolute correction. Its allowed interval includes zero, so clipping cannot increase this magnitude. Starting from zero outside the road, eight half-sweeps cannot affect a vertex more than eight grid edges away. This statement concerns the diffusion stage alone, not interpolation support or the physical width of a cell. It explains why diffusing displacements does not transport an absolute mountain elevation into a valley.
+\stopcols

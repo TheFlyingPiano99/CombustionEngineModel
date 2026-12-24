@@ -149,7 +149,8 @@ if(ENGINE_VULKAN_VIEW)
         set(source "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/${name}")
         set(shader "${engine_shader_dir}/${name}.spv")
         add_custom_command(OUTPUT "${shader}" COMMAND "${ENGINE_GLSLC}" "${source}" -o "${shader}"
-                           DEPENDS "${source}" "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/lighting.glsl" VERBATIM)
+                           DEPENDS "${source}" "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/lighting.glsl"
+                                   "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/plant_samples.glsl" VERBATIM)
         list(APPEND engine_shaders "${shader}")
     endforeach()
     foreach(name IN ITEMS yale-v50.tsv lroc_color_2k.jpg)
@@ -190,6 +191,9 @@ if(ENGINE_VULKAN_VIEW)
             "${CMAKE_CURRENT_SOURCE_DIR}/assets/ambience/harbor.mp3"
             "${CMAKE_CURRENT_SOURCE_DIR}/assets/ambience/metalshop.mp3"
             "$<TARGET_FILE_DIR:CombustionEngineModel>/ambience"
+        COMMAND "${CMAKE_COMMAND}" -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/ambience/tires"
+            "$<TARGET_FILE_DIR:CombustionEngineModel>/ambience/tires"
         COMMAND "${CMAKE_COMMAND}" -E make_directory
             "$<TARGET_FILE_DIR:CombustionEngineModel>/music/650"
             "$<TARGET_FILE_DIR:CombustionEngineModel>/music/950"
@@ -222,7 +226,7 @@ if(BUILD_TESTING)
         add_executable(boat_tests tests/boat_tests.cpp)
         target_link_libraries(boat_tests PRIVATE engine_scene)
         add_test(NAME boat COMMAND boat_tests "${CMAKE_CURRENT_SOURCE_DIR}/engines/canal-launch.xml")
-        target_link_libraries(engine_scene_tests PRIVATE engine_scene engine_document)
+        target_link_libraries(engine_scene_tests PRIVATE engine_scene engine_document engine_audio)
         add_test(NAME engine_scene COMMAND engine_scene_tests "${CMAKE_CURRENT_SOURCE_DIR}/engines")
         add_executable(workshop_ui_tests tests/workshop_ui_tests.cpp)
         target_link_libraries(workshop_ui_tests PRIVATE engine_gui raylib)

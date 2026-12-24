@@ -56,14 +56,16 @@ struct EngineScene::NativeTerrain {
             return curve(a[-1].position.z,a[0].position.z,a[1].position.z,a[2].position.z,u);
         };
         const auto weight=[&](int k) {return graded.empty()?0.f:float(graded[j*width+i+k]);};
-        const float road=std::lerp(std::lerp(weight(0),weight(1),u),
-                                   std::lerp(weight(width),weight(width+1),u),t);
+        // Keep the entire graded triangle fixed, including a diagonal
+        // shared with a shoulder whose fourth corner is unconstrained.
+        const float road=weight(0)+std::abs(u-t)*(weight(u>t ? 1 : width)-weight(0))
+                        +std::min(u,t)*(weight(width+1)-weight(0));
         if(road>=1) return h;
         const float smooth=curve(row(-1),row(0),row(1),row(2),t);
         // Keep contact within 4 cm of the raster plane. The original
         // measurements, engineered grades and index count don't change.
         const float blend=terrain::ElevationBlend::ease(std::clamp((14400-r2)/10800,0.f,1.f));
-        return h+(1-road)*blend*std::clamp(smooth-h,-.04f*unitsPerMeter,.04f*unitsPerMeter);
+        return h+(1-terrain::ElevationBlend::ease(road))*blend*std::clamp(smooth-h,-.04f*unitsPerMeter,.04f*unitsPerMeter);
     }
 };
 
@@ -209,19 +211,20 @@ void EngineScene::buildNativeTerrain(float radius) {
         const auto p=vertices[i].position;
         return renderWorkshop && std::max(std::abs(p.x),std::abs(p.y))<40*unitsPerMeter;
     },northAxis);
-    grade.solve(std::move(elevations),6*unitsPerMeter,0,0,false,0,unitsPerMeter);
+    grade.solve(elevations,6*unitsPerMeter,unitsPerMeter);
     patch->dips=std::move(grade.dips);
     if(grade.active()) {
         patch->graded.resize(vertices.size());
         for(int i=0;i<w*h;++i) {
-            vertices[i].position.z+=grade.offset(i);
+            vertices[i].position.z=elevations[i];
             patch->graded[i]=grade.onRoute(i);
         }
     }
     for(int y=0;y<h;++y) for(int x=0;x<w;++x) {
         auto* v=&vertices[y*w+x];
-        const auto east=Vector3Subtract(v[x<w-1 ? 1 : 0].position,v[x>0 ? -1 : 0].position);
-        const auto up=Vector3Subtract(v[y<h-1 ? w : 0].position,v[y>0 ? -w : 0].position);
+        const auto [left,right,down,upward]=grade.stencil(y*w+x);
+        const auto east=Vector3Subtract(v[right].position,v[-left].position);
+        const auto up=Vector3Subtract(v[upward*w].position,v[-down*w].position);
         v->normal=Vector3Normalize(Vector3CrossProduct(east,up));
         v->material.z=std::min(.75f,.45f*std::sqrt(v->normal.x*v->normal.x+v->normal.y*v->normal.y)/
                                        std::max(.0001f,v->normal.z));

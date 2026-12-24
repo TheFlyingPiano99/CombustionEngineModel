@@ -49,40 +49,58 @@ void crossingModels(Mesh& gate,Mesh& card) {
 }
 }
 
-void EngineScene::buildLevelCrossings() {
+void EngineScene::buildLevelCrossings(std::span<const bridge_layout::Panel> panels) {
+    using Tile=world::MapTile;
+    using Routes=world::mvt::Routes;
     crossingSites.clear();
-    std::set<CrossingId> placed;
+    std::unordered_multimap<CrossingId,Vector2> placed;
     for(const auto& tile:mapWindow) {
-        if(!tile || tile->levelCrossings.empty()) continue;
-        const auto local=[&](world::MapTile::Point p) {
-            const auto geo=world::tileCoordinate(tile->key,p.x/world::MapTile::side,p.y/world::MapTile::side);
+        if(!tile || !tile->rails) continue;
+        const auto key=tile->key;
+        const int n=world::tileSide(key.zoom);
+        const auto local=[&](Tile::Point p) {
+            const auto geo=world::tileCoordinate(key,p.x/Tile::side,p.y/Tile::side);
             const auto v=terrainFrame().toLocal(geo);
             return Vector2{float(v.east_m),float(v.north_m)};
         };
-        for(const auto& site:tile->levelCrossings) {
+        const auto place=[&](const Tile::LevelCrossing& site) {
             const auto p=site.centre;
             const auto centre=local(p);
-            const auto forward=Vector2Normalize(Vector2Subtract(local({p.x+site.road.x,p.y+site.road.y}),centre));
-            // OSM can mark a crossing at grade where a generated river
-            // approach is now elevated. Never put gates across that ramp.
-            const auto base=meters(centre.x,centre.y,0);
-            const float floor=terrainHeightAt(base);
-            if(std::ranges::any_of(bridges[bridgeDeck],[&](const Instance& deck) {
-                const auto a=deck.positionAngle,b=deck.sizeTint;
-                const float dx=base.x-a.x,dy=base.y-a.y;
-                if(std::max(std::abs(dx),std::abs(dy))>b.x+b.y) return false;
-                const float c=std::cos(a.w),s=std::sin(a.w),along=dx*c+dy*s;
-                return std::abs(along)<=b.x && std::abs(dy*c-dx*s)<=b.y &&
-                       a.z+b.z+along*b.w>floor+.2f*unitsPerMeter;
-            })) continue;
-            // Both neighbouring tiles can own a buffered endpoint. Use
-            // the same identity even when just one tile has arrived.
-            const int dx=p.x==world::MapTile::side,dy=p.y==world::MapTile::side;
-            const auto id=(CrossingId((tile->key.x+dx)%world::tileSide(tile->key.zoom))<<48)|
-                (CrossingId(tile->key.y+dy)<<32)|
-                world::mvt::Routes::pack({dx?0.f:p.x,dy?0.f:p.y});
-            if(!placed.insert(id).second) continue;
-            CrossingSite crossing{id,centre,{}};
+            const auto tangent=[&](Tile::Point axis) {
+                return Vector2Normalize(Vector2Subtract(local({p.x+axis.x,p.y+axis.y}),centre));
+            };
+            // Canonicalise one quantisation step at the seam. A buffered
+            // crossing and its clipped neighbour can round to opposite
+            // sides of the edge. Keep distinct road axes at the same node.
+            constexpr int extent=Tile::side*16;
+            const auto coord=[=](int tileIndex,float pixel) {
+                const int v=int(std::lround(pixel*16));
+                return tileIndex*extent+(v<=1 ? 0 : v>=extent-1 ? extent : v);
+            };
+            const auto x=coord(key.x,p.x)%(n*extent),y=coord(key.y,p.y);
+            static_assert(world::StreamPolicy{}.localZoom-2+13<=26);
+            const CrossingId node=(CrossingId(x)<<38)|(CrossingId(y)<<12)|((unsigned(site.layer)&255)<<4);
+            auto [it,end]=placed.equal_range(node);
+            for(;it!=end;++it)
+                if(std::abs(Vector2DotProduct(it->second,{site.road.x,site.road.y}))>.947f) return;
+            const auto forward=tangent(site.road),rail=tangent(site.rail);
+            // Reject only a generated ramp carrying one of these two ways,
+            // not an unrelated viaduct passing above an at-grade crossing.
+            const float floor=terrainHeightAt(meters(centre.x,centre.y,0))/unitsPerMeter;
+            for(const auto& deck:panels) {
+                if(std::max(deck.za,deck.zb)<=floor+.2f) continue;
+                const auto v=Vector2Subtract(deck.b,deck.a);
+                const auto delta=Vector2Subtract(centre,deck.a);
+                const float length2=Vector2LengthSqr(v);
+                if(std::abs(delta.x)>std::abs(v.x)+1 || std::abs(delta.y)>std::abs(v.y)+1) continue;
+                const float t=std::clamp(Vector2DotProduct(delta,v)/length2,0.f,1.f);
+                if(Vector2DistanceSqr(centre,Vector2Lerp(deck.a,deck.b,t))<1.f &&
+                   std::abs(Vector2DotProduct(v,deck.rail ? rail : forward))>.96f*std::sqrt(length2) &&
+                   std::lerp(deck.za,deck.zb,t)>floor+.2f) return;
+            }
+            placed.emplace(node,Vector2{site.road.x,site.road.y});
+            const unsigned axis=unsigned(std::lround(std::atan2(site.road.y,site.road.x)*16/PI))&15;
+            CrossingSite crossing{node|axis,centre,{},forward,site.width,site.approach,site.layer};
             const float reach=site.width+.95f;
             for(int i=0;i<2;++i) {
                 const Vector2 road=Vector2Scale(forward,i ? -1.f : 1.f);
@@ -96,6 +114,14 @@ void EngineScene::buildLevelCrossings() {
                 crossing.posts[i]={{foot.x,foot.y,h},std::atan2(arm.y,arm.x),reach/std::cos(pitch),pitch};
             }
             crossingSites.push_back(crossing);
+        };
+        for(const auto& site:tile->levelCrossings) place(site);
+        for(int dy=-1;dy<=1;++dy) for(int dx=-1;dx<=1;++dx) {
+            if(!dx && !dy) continue;
+            const world::TileKey k{key.zoom,(key.x+dx+n)%n,key.y+dy};
+            const auto& neighbour=mapWindow[Tile::slot(k)];
+            if(neighbour && neighbour->key==k)
+                Routes::seamCrossings(*tile,*neighbour,dx,dy,place);
         }
     }
 }
@@ -116,7 +142,11 @@ void EngineScene::toggleNearestCrossing() {
     const CrossingSite* nearest=nullptr;
     float best=80*80;
     for(const auto& site:crossingSites) {
-        const float d=Vector2DistanceSqr(site.centre,{truck.x,truck.y});
+        // At multi-road nodes the centres coincide. Measure distance
+        // to the actual stop lines, including long skewed approaches.
+        const auto delta=Vector2Subtract({truck.x,truck.y},site.centre);
+        const float along=std::abs(Vector2DotProduct(delta,site.road));
+        const float d=Vector2LengthSqr(delta)+site.approach*(site.approach-2*along);
         if(d<best) { best=d; nearest=&site; }
     }
     if(nearest) setCrossingClosed(nearest->id,!crossingState(nearest->id).requested);

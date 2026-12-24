@@ -25,7 +25,7 @@ namespace performance {
             frames.push_back(now);
             while(frames.size()>1 && frames[1]<=now-seconds(10)) frames.pop_front();
             if(now<next) return;
-            next=now+seconds(1);
+            next=now+seconds(5);
             const double fps=(frames.size()-1)/duration<double>(now-frames.front()).count();
             // Proportional to the fractional miss at the active edge of the
             // neutral band. Recover more slowly: the window still contains

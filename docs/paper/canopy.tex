@@ -1,0 +1,47 @@
+\paperpage{Experiment / Vegetation coverage}
+\section{Is a tree still visible for the right reason?}
+\noindent\begin{minipage}{.70\linewidth}
+\centering
+\includegraphics[width=\linewidth]{figures/canopy.png}
+\end{minipage}\hfill
+\begin{minipage}{.275\linewidth}
+\panel{Inside the atlas}\par\smallskip
+\small Left to right: oak, maple, willow, dawn redwood, palm and hazel.\par\smallskip
+Top to bottom: rasterized leaf artwork; wood alone, including hidden branches; full side view; view from $45^\circ$ above with a quarter-turn in azimuth.
+\captionof{figure}{\textbf{Production bake.} False colors identify material, not final lighting. The lower rows enlarge $64^2$ tiles by nearest sampling. Isolating palm wood is a diagnostic, not a winter state.}\label{fig:plate}
+\end{minipage}
+\startcols
+\subsection{A test on the actual asset bank}
+A single color-alpha texture cannot expose a branch hidden behind a summer leaf. The bake retains wood coverage separately. The shader tests retained coverage and uses the same decision to shade the material. This seasonal decision is distinct from varying an alpha threshold to preserve detail under minification \cite{hashed}.
+
+We linked a standalone probe to the scene library. For 64 forms and 17 directions we read all seven mip levels from $64^2$ to one texel. At texel centers count samples passing a fixed .30 threshold or the tree shader's
+\[
+ \theta=.30-.225S_{3,6}(1+\log_2(64/n))
+\]
+for a tile of side $n$. At the bare endpoint both the full and wood masks must pass. Each view is its own reference: $A$ is its binary area fraction at $64^2$. If $k$ samples survive, the error is $|k/n^2-A|$. We average over views, not occupied pixels. This measures area, not silhouette registration.
+
+\lead{A discrete control.} Among nonempty binary masks the optimum count is
+\[
+ k^*=\max(1,\operatorname{round}(n^2 A)).
+\]
+Nearest-integer rounding minimizes the distance on this lattice. Shape is unconstrained, so this is a lower bound, not a practical reconstruction rule.
+
+\captionof{table}{\textbf{Full-canopy test, 1,088 views.} Mean absolute error in percentage points of tile area. Last column: empty masks, fixed/adaptive.}\label{tab:mask}
+\noindent\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrrr@{}}
+\toprule
+$n$ & Fixed & Adaptive & Bound & Empty\\\midrule
+16&5.08&5.08&0.10&0/0\\
+8&6.46&9.14&0.39&0/0\\
+4&8.24&25.89&1.54&0/0\\
+2&27.97&65.27&5.70&183/0\\
+1&43.07&69.70&69.70&545/0\\\bottomrule
+\end{tabular*}
+
+\subsection{Where adaptation costs too much}
+At $4^2$ neither policy loses a full crown, yet lowering the threshold more than triples the error. At $2^2$ the adaptive policy keeps all crowns, but its 65.27 point error is well above the 5.70 point floor. At one texel the floor is finally binding: a nonempty binary mask must cover the entire tile. The fixed rule can beat this bound only by allowing empty masks.
+
+Winter changes the tradeoff. Among 340 bare deciduous views, the fixed test loses all 340 at $2^2$ and the adaptive test loses seven. A single threshold curve therefore serves very different silhouettes. A next test should vary the cutoff by wood fraction or compare stochastic coverage at equal temporal noise. These counts omit directional blending, fractional texture coordinates, temporal sampling and final lighting. They are not frame captures or a perceptual study.
+\lead{Direction of bias.} Absolute errors alone do not show whether the canopy grows or thins. At $2^2$ the fixed rule's mean signed error is $+21.38$ points, even though 183 views disappear. Surviving views more than compensate. The adaptive error is $+65.27$ points, equal to its absolute error to displayed precision. At the bare endpoint the sign changes from $-10.33$ to $+59.67$ points. Counting only vanishing trees would reverse the engineering diagnosis.
+
+\lead{A useful baseline.} The nonempty bound lets us separate representational loss from a threshold choice. At $2^2$ an oracle limited to binary area could still improve by roughly 60 points. At $1^2$ the same oracle has no freedom. A fractional contribution or stochastic sample would be needed to improve the latter without permanently dropping a view.
+\stopcols

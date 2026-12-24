@@ -1,0 +1,68 @@
+\paperpage{Method / Surface transport}
+\section{Rain on land, refraction below water}
+\startcols
+\subsection{Two reservoirs, not one wet flag}
+Physical wet-material models distinguish surface reflection from changes in subsurface transport \cite{jensenwet}. Here a cheaper model lets a road dry before nearby soil. For rain rate $r$ in mm/h, target film and soil values are
+\[
+ w_f^*=1-\exp(-.65r),\qquad
+ w_s^*=\sqrt{\min(1,r/8)}.
+\]
+For a fresh, wetter observation the state can rise immediately. Relaxation toward a target multiplies the remaining difference by
+\[
+ \exp(-\Delta t/T-\Delta x/1500)
+\]
+with seconds and metres, $T=65$ for film and $420$ for soil. After 65 dry seconds at rest, an initially saturated surface retains 37\% film but 86\% soil moisture. Travel reduces carry-over between weather regions. This is local memory, not a spatial hydrology solver.
+
+\lead{Substrate.} Soil moisture adds up to .34 to the mud field. Warped, rotated variations break up hollow repetition. Dry grass and dirt receive shallow irregular relief, shared with wheel contact rather than represented only by a normal map. A band in the signed shore field introduces gravel on banks and beds. A smooth transition in the upward normal component between .50 and .76 exposes cliff material on steep slopes. Slope does not identify rock composition.
+
+\lead{A visible film.} The material code retains 15 nonzero wet levels. At full film the diffuse loss and reflection coefficients are .38 and .76 for asphalt, .27 and .46 for concrete. With facing cosine $\mu$, upward normal $n_z$, distance $x$ and $S_{a,b}(p)=S((p-a)/(b-a))$, the reflection weight includes
+\[
+ w_f[.055+.52(1-\mu)^4]S_{.62,.95}(n_z)
+ [1-S_{50,95}(x)].
+\]
+The grazing boost is empirical, not a calibrated Fresnel law. Screen-space tracing \cite{mcguire} cannot supply disoccluded radiance. Film also reduces the truck's traction, so visual wetness has mechanical consequences.
+
+\subsection{Do not smooth across a depth edge}
+Looking up through waves magnifies the source pixel grid. Interpolating a depth buffer can invent a surface in the gap between a nearby hull and a distant building. The submerged path keeps the ray search separate from reconstruction: find one hit, then gather color around it.
+
+\begin{center}
+\begin{tikzpicture}[x=.79cm,y=.69cm]
+\fill[pale] (0,0) rectangle (2,3);
+\fill[mist] (2,0) rectangle (5,3);
+\draw[white,thick] (0,0) grid (5,3);
+\foreach \x in {.5,1.5,2.5,3.5,4.5}\foreach \y in {.5,1.5,2.5}
+\fill[slate] (\x,\y) circle (.045);
+\draw[rust,thick] (2,0)--(2,3);
+\draw[teal,thick] (1.5,.5) rectangle (2.5,1.5);
+\fill[teal] (1.82,1.15) circle (.1);
+\draw[flow] (5.45,2.65) node[note,anchor=west]{anchor}--(1.87,1.2);
+\draw[backflow] (5.45,.65) node[note,anchor=west]{depth jump}--(2,.35);
+\end{tikzpicture}
+\end{center}
+\captionof{figure}{\textbf{Reconstruct radiance, not geometry.} A bilinear footprint straddles a depth discontinuity. A distant tap should not tint the near surface just because it has a large interpolation weight.}
+
+\lead{Four taps.} Gather nearest texels with bilinear weights. Reject invalid depths and negative alpha. For hit depth $z_h$, set $T=.025+.012z_h$. As a valid tap's depth gap grows from $T$ to $2T$, replace its color smoothly by the anchor color. Renormalize by valid weight, retaining the coverage for compositing. A missing tap and an opaque black sample must have different meanings.
+
+\lead{A stretched footprint.} Let $a,b$ be projected offsets for adjacent screen samples and $p$ their footprint span in texels. Above 1.25 texels, use the four offsets
+\[
+ \begin{gathered}
+ \pm k(3a+b),\quad\pm k(a-3b),\\
+ k=\min(.125,.5/p)S_{1.25,2}(p).
+ \end{gathered}
+\]
+The additional gathers spread across the footprint without repeating the full trace. Unlike a blur after compositing, the test still knows which hit supplied the color. It cannot resolve several refracted paths or recover high frequencies absent from the source image.
+\lead{A diagnostic edge.} At $z_h=5$ m the tolerance is 8.5 cm. Imagine four equal weights, two on the anchor surface and two on a wall one metre farther away. Ordinary bilinear filtering gives the wall half the color. Here both far taps instead contribute the anchor color. If the two taps have no depth at all, the remaining color is renormalized but coverage falls to one half. This difference is essential near a screen boundary. The threshold is imperfect: a genuinely continuous slanted surface can also exceed it.
+\stopcols
+\medskip\noindent\begin{minipage}{.54\linewidth}
+\begin{tikzpicture}
+\begin{axis}[width=.975\linewidth,height=5.1cm,xmin=0,xmax=600,ymin=0,ymax=1,xtick distance=120,
+xlabel={Dry time at rest (s)},ylabel={Retained fraction},tick label style={font=\small},
+axis line style={slate},ymajorgrids,grid style={mist}]
+\addplot[rust,thick,samples=60,domain=0:600]{exp(-x/65)};
+\addplot[teal,thick,dashed,samples=60,domain=0:600]{exp(-x/420)};
+\end{axis}
+\end{tikzpicture}
+\end{minipage}\hfill
+\begin{minipage}{.425\linewidth}
+\captionof{figure}{\textbf{One shower, two decay rates.} Analytic responses from saturation with no further rain or travel. Film (solid) has a half-life of 45 s, soil (dashed) 291 s. At five minutes the film is below 1\% while soil still retains about 49\%. The model can therefore support a muddy shoulder beside a visually dry road.}
+\end{minipage}

@@ -58,4 +58,4 @@ console.log("capture windows worst ms",tr.filter(r=>r[19]).map(r=>r[3]));
 const samples=csv("cache"), [net,disk]=[2,3].map(i=>median(samples.map(a=>a[i])));
 console.log("medians",net,disk,"ratio",net/disk,"paired median",median(samples.map(r=>r[2]/r[3])));
 for(const z of [1.2,8.5,22,51])console.log("km",z,"tangent",Math.sqrt(z*(2*6371+z)));
-console.log("MiB for packed and uniform layers",[235,459].map(n=>n*4*65535/2**20));
+console.log("MiB for packed atlas (six RGBA8 planes)",194*6*4*21845/2**20);

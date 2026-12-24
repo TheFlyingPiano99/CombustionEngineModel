@@ -1,5 +1,6 @@
 #pragma once
 #include "audio/spatial_audio.hpp"
+#include "audio/tire_sound.hpp"
 #include "audio/radio_stations.hpp"
 #include "electrical/workshop_power.hpp"
 #include <filesystem>
@@ -40,6 +41,7 @@ public:
     const WorkshopPower& workshopPower() const;
     spatial::Listener audioListener() const;
     spatial::LaunchSound launchSound() const;
+    tire_audio::Frame tireSounds() const;
     workshop::SpeechCue speechCue() const;
     void restoreReceiver(bool on, WorkshopPower power, const workshop_radio::Tuning& tuning);
     const workshop_radio::Tuning& radioTuning() const;

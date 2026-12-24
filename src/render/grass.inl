@@ -222,7 +222,7 @@ void EngineScene::grassModels(std::array<Mesh,lodCount>& models) {
             const float seed=float(world::mixBits(y*count+x+173u)&65535)/65536.f;
             const auto v=[&](float side,float z) {
                 return EngineSceneVertex{{(x+.5f)/count,(y+.5f)/count,z},{side,span/count,seed},
-                                         {float(foliage::count+model-grassTuft),span,0,-13}};
+                                         {float(foliage::assets+model-grassTuft),span,0,-13}};
             };
             smoothQuad(models[model],v(-1,0),v(1,0),v(1,1),v(-1,1));
         }

@@ -24,18 +24,17 @@ A Terrarium texel \cite{dem} decodes in metres as $256r+g+b/256-32768$ for byte 
 
 Separate pools service elevation (4 workers), base maps (3), outlines (2), depths (2) and aerial data (3). Queued obsolete requests can be removed; a completed request is checked against current demand. Batching arrivals avoids rebuilding for every response. A terrain worker prepares replacements from retained snapshots while the old mesh remains visible. This bounds concurrent fetches, not latency. At a permitted flight speed of 100 km/s a 1.12 km lead buys just 11.2 ms. Coarser coverage is unavoidable.
 
-\subsection{Continuity at the wheel}
-A rolling lattice snaps in 240 m increments, carrying overlapping 10 m knots forward. A changed target starts from the current height. A cubic ease $S(p)=3p^2-2p^3$ blends to the new value with $p$ advancing by $\min(\Delta t,0.05)/2$ up to one (seconds). Nearby drawing and contact sample a tensor product of four uniform cubic B-spline weights per axis:
+\subsection{Two meanings of continuity}
+A rolling lattice snaps in 240 m increments, carrying overlapping 10 m knots forward. On retargeting it starts from the current height. Write $S(p)=3p^2-2p^3$ after clamping $p$ to $[0,1]$. The lattice blends to the new target with weight $S(p)$, advancing $p$ by $\min(\Delta t,0.05)/2$ up to one (seconds). Joint retargeting of graded knots limits transient differences. This is temporal continuity within the lattice, not a guarantee about a switch of data source.
+
+Away from constrained routes, the spatial reconstruction uses a tensor product of four uniform cubic B-spline weights per axis:
 \[
  6B(t)=\big((1-t)^3,\ 4-6t^2+3t^3,\
              1+3t+3t^2-3t^3,\ t^3\big).
 \]
-The nonnegative weights sum to one, so knot extremes bound the surface. The interior is $C^2$ for a fixed regular grid, not necessarily across representation boundaries. The finest diagnostic mode instead exposes source samples. Smoothness is not evidence of survey accuracy.
+The nonnegative weights sum to one. The interior is $C^2$ on a fixed regular grid. It need not pass through each knot, a drawback when the knot represents a surveyed road.
 
-\lead{Roads and rails.} For a triangle with elevations $z$, let $a=(-x,x-y,y)$ encode its transverse slope functional from projected edge coefficients. With normalized bound $b_s$ the local correction is
-\[
- z\leftarrow\clipop_{\rm bounds}\!\left(z-a\,
- \frac{a^\top z-\clipop_{[-b_s,b_s]}(a^\top z)}{a^\top a}\right).
-\]
-The projection removes only excess cross-slope. A 9.8\% target leaves margin below 10\%. Cut/fill and dry-neighbor limits constrain displacement, wet samples are protected and corrections spread to shoulders. Neighboring triangles share variables: bounded iterations do not certify every slope. Attempts to level connected water globally produced ravines at banks and are disabled. Narrow diagonal wet connections are preserved during shore smoothing instead.
+\lead{The finest surface.} The previous selectable diagnostic path is now the default at full detail. Where available, source pixel centers become vertices. An index cutout replaces overlapping coarse triangles; a transition strip joins the perimeter. Coarse data remain a fallback. Native spacing is not native accuracy: source resampling, water masks, the workshop apron and road edits still matter. Section~\ref{sec:grade} distinguishes constrained vertices from interpolation between them.
+
+\lead{Banks.} Enforcing common heights over large connected wet regions caused cuts into rising banks. Global leveling is disabled. Diagonal wet connections survive shoreline smoothing, but a river following imperfect elevations can still show local slopes. The solver in Section~\ref{sec:water} cannot repair an erroneous base elevation.
 \stopcols

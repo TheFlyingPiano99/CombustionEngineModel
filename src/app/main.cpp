@@ -1760,7 +1760,8 @@ int main(int argc, char** argv) {
             preferences.tuning = engineView->radioTuning();
             radio.update(radioOn, !engineView->inMainMenu(), engineView->getRadioFrequency_kHz(), radioSupply,
                          workshopPower.volume*listener.radioReach(), listener, ambience * ambience, engineView->speechCue(),
-                         liveRadio, engineView->isRadioFM(), radioLocation, engineView->launchSound());
+                         liveRadio, engineView->isRadioFM(), radioLocation, engineView->launchSound(),
+                         engineView->tireSounds());
             if (input.viewSettings) engineView->setSettings(*input.viewSettings);
             data.viewSettings = engineView->getSettings();
             data.viewRanges = engineView->getRanges();

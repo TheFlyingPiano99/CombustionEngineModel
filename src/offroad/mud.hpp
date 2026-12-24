@@ -8,6 +8,24 @@
 // quarter-metre cells require state; distant terrain has no simulation cost.
 class Mud {
 public:
+    // The local weather feed already interpolates rain rates. A film
+    // forms on sealed surfaces even in light rain, while the soil holds
+    // moisture longer. No per-tile state or updates on individual tires.
+    struct Rain {
+        float film=0,soil=0;
+        float filmTarget=0,soilTarget=0;
+        void observe(float mmPerHour) {
+            filmTarget=1-std::exp(-.65f*mmPerHour);
+            soilTarget=std::sqrt(std::min(1.f,mmPerHour/8));
+            film=std::max(film,filmTarget);
+            soil=std::max(soil,soilTarget);
+        }
+        void advance(float seconds,float travel) {
+            // Forget the previous weather cell on a fast flight.
+            if(film>filmTarget) film=filmTarget+(film-filmTarget)*std::exp(-seconds/65-travel/1500);
+            if(soil>soilTarget) soil=soilTarget+(soil-soilTarget)*std::exp(-seconds/240-travel/1500);
+        }
+    };
     struct Ground {
         float height = 0, saturation = 0;
         bool paved = false, blocked = false;
@@ -15,6 +33,8 @@ public:
         float waterDepth=0;
         bool nearWater=false;
         float gravel=0, puddleDepth=0; // gravel fraction and standing rain (m)
+        // Distinguish finishes that share a tire friction model.
+        enum Finish { standard, grass, concrete, rail } finish=standard;
     };
     struct Cell {
         int x = 0, y = 0;
@@ -74,7 +94,8 @@ public:
         float pools;
         const float hollow=noise(x+5*valley,y+1.15f*edge,.106f,-.063f,67,&pools);
         const float grain=noise(x,y,-.71f,.89f,79);
-        const float wet=std::clamp(.34f+.28f*rain+.27f*valley+.38f*hollow+.18f*edge+.065f*grain,.08f,1.f);
+        const float dry=std::clamp(.34f+.27f*valley+.38f*hollow+.18f*edge+.065f*grain,.08f,1.f);
+        const float wet=std::min(1.f,dry+.34f*rain);
         const float pool=ease(std::clamp((pools-.19f)/.50f,0.f,1.f));
         return {wet,.5f*std::max(0.f,wet-.77f)*pool};
     }

@@ -26,6 +26,7 @@
 #include "render/architecture.hpp"
 #include "render/foliage.hpp"
 #include "render/road_grade.hpp"
+#include "render/railway.hpp"
 #include "render/road_paint.hpp"
 #include "render/water_surface.hpp"
 #include "world/planet_world.hpp"
@@ -35,6 +36,8 @@
 #include "world/bathymetry.hpp"
 #include "world/weather_service.hpp"
 #include "world/celestial.hpp"
+
+namespace bridge_layout { struct Panel; }
 
 struct EngineSceneVertex {
     Vector3 position;
@@ -105,7 +108,12 @@ public:
     std::size_t getWorkshopLocationIndex() const { return planetWorld.workshopIndex(); }
     std::size_t getWorkshopLocationCount() const { return world::workshopLocations.size(); }
     void teleportWorkshop(std::size_t index, const std::filesystem::path& stockLaunch = {});
-    void setWeather(world::WeatherSample reading) { weather = std::move(reading); }
+    void setWeather(world::WeatherSample reading) {
+        weather=std::move(reading);
+        if(!weather.valid) groundRain={};
+        else groundRain.observe(rainIntensity()>0 ? weather.precipitation_mm_h : 0.f);
+    }
+    const Mud::Rain& groundWetness() const { return groundRain; }
     const world::WeatherSample& getWeather() const { return weather; }
     void setObserver(Vector3 position) { observer = position; }
     void setObjectRanges(view_settings::Scenery ranges) { objectRanges=ranges; }
@@ -180,9 +188,9 @@ public:
     std::span<const EngineSceneVertex> nativeVertices() const;
     std::span<const uint32_t> terrainIndices() const;
     enum SceneryLod { detailedHouse, detailedTower=detailedHouse+architecture::roofCount,
-                      houseCard, towerCard, buildingBase, solidTree, treeCard=solidTree+foliage::count, shadowTree,
-                      bridgeDeck, bridgePier, bridgeSteel, bridgeGuard, bridgeRail, roadStripe,
-                      deckCard, pierCard, steelCard,
+                      houseCard, towerCard, buildingBase, solidTree, treeCard=solidTree+foliage::assets, shadowTree, leafQuad,
+                      bridgeDeck, bridgePier, bridgeSteel, bridgeGuard, stoneGuard, stoneArch, bridgeRail, roadStripe,
+                      deckCard, pierCard, steelCard, trackBed, trackCrossing,
                       crossingGate, crossingCard, signPost, signCard, hangarCard, truckCard, boatCard,
                       grassClose, grassTuft, grassCard, grassFarEdge, grassFar, lodCount };
     using CrossingId=std::uint64_t;
@@ -194,6 +202,9 @@ public:
             float yaw,length,lowered;
         };
         std::array<Post,2> posts;
+        Vector2 road;
+        float width,approach;
+        int layer;
     };
     const auto& levelCrossings() const { return crossingSites; }
     world::CrossingGate crossingState(CrossingId id) const;
@@ -208,33 +219,34 @@ public:
         void append(std::span<const EngineSceneVertex> triangles);
     };
     struct CardPixel { unsigned char r,g,b,a; };
-    // Three linear-data planes: material + depth, normals, light-space
-    // depth + coverage. The eight original plant views retain full layers.
-    // Pack four aerial/skyline captures per layer, including separate mips.
+    // First 32 layers pair grass side views with hand-drawn leaf sheets;
+    // subsequent layers hold eight independent 64px views per layer.
     struct PlantAtlas {
         static constexpr int bearings=8,views=2*bearings+1;
-        static constexpr int grasses=4,assets=foliage::count+grasses;
+        static constexpr int grasses=4,assets=foliage::assets+grasses;
         static constexpr int buildings=architecture::roofCount+1;
-        static constexpr int fullLayers=bearings*assets;
+        static constexpr int fullLayers=bearings*grasses;
+        static_assert(fullLayers==foliage::count);
         static constexpr int buildingStart=views*assets;
         static constexpr int crossingStart=views*(assets+buildings);
         static constexpr int objectStart=crossingStart+views;
         static constexpr int frames=objectStart+3*views;
-        static constexpr int layers=fullLayers+(frames-fullLayers+3)/4;
+        static constexpr int layers=fullLayers+(frames-fullLayers+7)/8;
         static_assert(layers<=256);
-        static constexpr int side=128,levels=8,planes=3;
+        static constexpr int side=128,levels=8,planes=6;
         static constexpr int frame(int asset,int view) {
             if(asset>=assets) return buildingStart+(asset-assets)*views+view;
-            if(view<bearings) return asset*bearings+view;
-            return fullLayers+(views-bearings)*asset+view-bearings;
+            if(view<bearings) return (asset<foliage::assets ? fullLayers+asset*bearings :
+                                      (asset-foliage::assets)*bearings)+view;
+            return assets*bearings+(views-bearings)*asset+view-bearings;
         }
         static constexpr int layer(int frame) {
-            return frame<fullLayers ? frame : fullLayers+(frame-fullLayers)/4;
+            return frame<fullLayers ? frame : fullLayers+(frame-fullLayers)/8;
         }
-        static constexpr int offset(int frame) {
+        static constexpr int offset(int frame,int mipSide=side) {
             if(frame<fullLayers) return 0;
-            const int tile=(frame-fullLayers)%4;
-            return (side/2)*((tile%2)+(tile/2)*side*planes);
+            const int tile=(frame-fullLayers)%8;
+            return (mipSide/2)*((tile%2)+planes*(tile/4)+(tile/2%2)*mipSide*planes);
         }
         static constexpr size_t layerPixels=planes*(4*side*side-1)/3;
         static constexpr std::chrono::minutes interval{5};
@@ -255,6 +267,10 @@ public:
     static world::RoofData bakeRoofs(const world::SkylineTile& tile);
     void selectScenery(Vector3 eye, view_settings::Scenery ranges, const Matrix* viewProjection=nullptr);
     std::size_t shadowCardCount() const { return shadowCards; }
+    void advanceLeaves(float dt,Vector3 eye,Vector2 wind);
+    const auto& fallingLeaves() const { return litter; }
+    const auto& treeImpulses() const { return impulses; }
+    const auto& impulseAge() const { return ages; }
     const Batches& instances() const { return batches; }
     std::uint64_t instanceRevision() const { return instanceGeneration; }
     std::uint64_t terrainRevision() const { return terrainGeneration; }
@@ -464,7 +480,10 @@ private:
     float terrainIndex(float offset) const;
     float foundationDepth(const Instance& building) const;
     void buildBridges();
-    void buildLevelCrossings();
+    void buildLevelCrossings(std::span<const bridge_layout::Panel> panels);
+    void buildRailways(std::span<const bridge_layout::Panel> panels);
+    void gradeRailways();
+    void selectRailways(Vector3 eye);
     void advanceCrossings(float dt);
     void selectCrossings(Vector3 eye);
     void crossingBarriers(Vector2 centre);
@@ -652,6 +671,8 @@ private:
     Vector2 bedCenter{};
     std::uint64_t bedGeneration=0,bedTerrain=0;
     world::WeatherSample weather;
+    Mud::Rain groundRain;
+    Vector2 lastRainPosition{};
     world::CelestialSky celestial{};
     std::vector<Instance> houses, towers, trees;
     struct BuildingPatch {
@@ -677,6 +698,17 @@ private:
         void updateBounds(std::span<const Instance> trees);
     };
     std::vector<TreePatch> treePatches;
+    void shakeTree(planar_contact::VegetationImpact hit);
+    void shed(const Instance& tree,int count);
+    static constexpr int leafLimit=640;
+    std::array<Vector4,4> impulses{};
+    std::array<float,4> ages{};
+    std::vector<Instance> litter;
+    unsigned leafSeed=95731;
+    float leafSampleTime=0;
+    float leafRandom() {
+        return float(world::mixBits(++leafSeed)>>8)/16777216.f;
+    }
     // Streaming a map several kilometres away must not rebuild the local
     // grass masks. Track consulted atlas slots, including missing tiles.
     using GrassSlots=std::array<bool,std::tuple_size_v<world::MapWindow>>;
@@ -711,6 +743,7 @@ private:
     bool launchBarriers=false;
     Batches batches;
     Batches bridges;
+    railway::Network tracks;
     bridge_layout::RoadPaintWindow rampPaint{};
     std::vector<CrossingSite> crossingSites;
     std::unordered_map<CrossingId,world::CrossingGate> gateStates;

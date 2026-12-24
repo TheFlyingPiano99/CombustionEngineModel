@@ -1,5 +1,8 @@
 #version 450
-// ScenePass: 1 solid meshes, 2 tree cards, 3 grass, 4 sun/moon tree cutouts.
+#extension GL_GOOGLE_include_directive : require
+#define PLANT_UNIFORMS_ONLY
+#include "lighting.glsl"
+// ScenePass: 1 solid meshes, 2 tree meshes/leaves/cards, 3 grass, 4 tree shadows.
 layout(constant_id=0) const uint scenePass=1u;
 layout(location=0) in vec3 position;
 layout(location=1) in vec3 normal;
@@ -32,28 +35,86 @@ void projectVertex() {
     vec4 clip=camera.viewProjection*vec4(local,1);
     gl_Position=vec4(clip.x,-clip.y,clip.z,clip.w);
 }
-// A travelling gust moves neighbouring crowns together. Individual trees
-// lag and sway sideways at different phases. All frequencies wrap at 8 pi.
-vec2 treeLean(bool solid) {
-    float speed2=dot(camera.wind.xy,camera.wind.xy);
-    if(speed2<.0001 || camera.wind.w<=0.) return vec2(0);
-    vec2 delta=(camera.eye.xy-positionAngle.xy)/camera.wind.w;
+// Coherent bending at shared branch joints. Wind phase is integrated
+// by the renderer so gusts don't jump when speed changes.
+vec2 treeLean(vec3 local,float yaw,int species) {
+    vec2 root=positionAngle.xy;
+    float unit=max(.00001,camera.wind.w);
+    vec2 delta=(camera.eye.xy-root)/unit;
     float distance2=dot(delta,delta);
     if(distance2>1200.*1200.) return vec2(0);
+    vec2 lean=vec2(0);
+    for(int i=0;i<4;i++) {
+        vec4 impulse=lighting.impacts[i];
+        if(all(equal(impulse.xy,root))) {
+            float t=lighting.impactAge[i];
+            lean+=impulse.zw*(.19*exp(-1.75*t)*sin(t*12.));
+        }
+    }
+    float speed2=dot(camera.wind.xy,camera.wind.xy);
+    if(speed2<.0001) return lean;
     float weight=1.-smoothstep(450.*450.,1200.*1200.,distance2);
     vec2 wind=camera.wind.xy*inversesqrt(speed2);
     float phase=.25*camera.wind.z;
-    float wave=dot(positionAngle.xy/camera.wind.w,vec2(.082,.045))-phase;
-    float seed=fract(sizeTint.w)*6.2831853+positionAngle.w;
+    float wave=dot(root/unit,vec2(.082,.045))-phase;
+    float seed=yaw+dot(root/unit,vec2(.128,.07));
     float gust=.62+.28*sin(wave)+.14*sin(2.*phase+seed);
     float crossWind=.18*cos(phase+seed);
-    // Sample by position, not vertex ID or material: forks, leaves and
-    // bark at a common joint must always move together.
-    if(solid) gust+=.085*sin(5.*phase+seed+dot(position,vec3(5.,3.,7.)));
-    int species=int(sizeTint.w);
-    float flex=species==14 ? .4 : species==1 || species==11 ? 1.35 : 1.;
+    float branch=sin(5.*phase+seed+dot(local,vec3(13.,9.,7.)));
+    gust+=.22*branch*min(1.,3.*length(local.xy));
+    float flex=species==14 || species==20 ? .4 : species==1 || species==11 || species==17 ? 1.35 : 1.;
     float amplitude=.105*flex*weight*speed2/(speed2+110.);
-    return amplitude*(wind*gust+vec2(-wind.y,wind.x)*crossWind);
+    return lean+amplitude*(wind*gust+vec2(-wind.y,wind.x)*crossWind);
+}
+
+float flutter(float seed) {
+    float speed=length(camera.wind.xy);
+    return speed/(speed+6.)*(sin(2.*camera.wind.z+seed)+.4*sin(3.75*camera.wind.z+seed*3.));
+}
+
+// A single indexed leaf, instanced either at a live petiole or in flight.
+// The particle stream negates W; its age drives flutter even in still air.
+void individualLeaf() {
+    bool loose=sizeTint.w<0.;
+    float unit=camera.wind.w;
+    float yaw=mod(positionAngle.w,8.);
+    int species=loose ? int(-sizeTint.w) : int(positionAngle.w/8.)%32;
+    float retention=loose ? 1. : vegetation(species,positionAngle.z).w;
+    if(retention<=.001) { gl_Position=vec4(0,0,-1,1); return; }
+    float seed=loose ? fract(-sizeTint.w) : fract(dot(sizeTint.xyz/unit,vec3(.712,1.173,.349)));
+    vec3 root=positionAngle.xyz;
+    float t=loose ? positionAngle.w : 0.;
+    float phase=seed*6.2831853;
+    float rocking=sin(t*(3.3+seed*2.7)+phase);
+    float breeze=flutter(phase);
+    float angle=phase+t*(1.3+seed)+.35*breeze;
+    float pitch=loose ? .65*rocking : .9*sin(phase*7.)+.39*breeze;
+    vec2 axis=vec2(cos(angle),sin(angle));
+    vec3 wide=vec3(-axis.y,axis.x,0);
+    vec3 along=vec3(axis*cos(pitch),sin(pitch));
+    if(loose) {
+        vec2 drift=vec2(cos(phase),sin(phase));
+        root.xy+=unit*.29*drift*(rocking-sin(phase));
+        root.z+=unit*.054*sin(2.*t*4.+phase);
+        wide=wide*cos(rocking)+cross(along,wide)*sin(rocking);
+    } else {
+        // Bend the tip downwind while the leaf base follows the branch.
+        along.xy+=.32*camera.wind.xy/(6.+length(camera.wind.xy));
+        along=normalize(along);
+        vec3 local=sizeTint.xyz/sizeTint.w;
+        root.xy+=mat2(cos(yaw),sin(yaw),-sin(yaw),cos(yaw))*sizeTint.xy;
+        root.xy+=treeLean(local,yaw,species)*local.z*local.z*sizeTint.w;
+        root.z+=sizeTint.z;
+    }
+    float len=unit*(.107+.135*seed);
+    if(loose) len*=1.-smoothstep(13.,14.,t);
+    else len*=1.-smoothstep(37.,50.,length(camera.eye.xyz-root)/unit);
+    worldPosition=root+len*(along*position.z+.47*wide*position.x);
+    worldNormal=normalize(cross(wide,along));
+    buildingID=uint(species);
+    surfaceColor=vec4(.5+.5*position.x,position.z,.88+.32*seed,-4.25);
+    cardGrid=vec3(0.,retention,seed);
+    projectVertex();
 }
 void plantShadow(vec3 center,vec2 corner,vec2 extent,float yaw,float asset) {
     // The light push replaces the vehicle fields only in the shadow pass.
@@ -63,7 +124,8 @@ void plantShadow(vec3 center,vec2 corner,vec2 extent,float yaw,float asset) {
     float height=dot(extent,camera.axles.xy);
     float depth=dot(extent,camera.axles.yx);
     worldPosition=center+corner.x*extent.x*right+corner.y*height*up;
-    worldPosition.xy+=treeLean(false)*position.z*sizeTint.z;
+    worldPosition.xy+=treeLean(vec3(0),yaw,int(asset)%32)*position.z*sizeTint.z;
+    cardGrid.y=vegetation(int(asset)%32,positionAngle.z).w;
     float layer=asset*8.+mod(floor(bearing(light.xy,yaw)+.5),8.);
     surfaceColor=vec4(.5+.5*corner.x,.5-.5*corner.y,layer,depth*camera.vehicle.w);
     projectVertex();
@@ -101,6 +163,11 @@ void grass(bool card) {
     vec2 uv=card ? position.xy+(hash.xy-.5)*(.94*normal.y/span)
                  : .25*(floor(position.xy*4.)+fract(position.xy*4.+hash.xy));
     vec2 cover=grassCover(uv);
+    // Thin the roots on exposed rock without changing the map coverage
+    // cache. Use the same triangle and slope band for blades and cards.
+    vec2 elevationDelta=uv.x>uv.y ? sizeTint.yz-sizeTint.xy : sizeTint.zw-sizeTint.wx;
+    float spanSquared=span*unit*span*unit;
+    cover*=1.-smoothstep(.73*spanSquared,3.*spanSquared,dot(elevationDelta,elevationDelta));
     float z=sizeTint.x*(1.-max(uv.x,uv.y))+sizeTint.z*min(uv.x,uv.y)
            +abs(uv.x-uv.y)*(uv.x>uv.y ? sizeTint.y : sizeTint.w);
     vec3 root=vec3(positionAngle.xy+span*unit*uv,z);
@@ -268,10 +335,33 @@ void roadSign() {
     projectVertex();
 }
 
+// A pair of shared track sections, each with a packed 16-bit bearing
+// and 8-bit crossfall. Extrude along their chord; never stretch across
+// the track. Both the depth passes and the colour pass use this sweep.
+vec3 railSide(float frame) {
+    float yaw=mod(frame,65536.)*(6.28318530718/65536.);
+    float bank=(floor(frame/65536.)-128.)*.001;
+    return normalize(vec3(-sin(yaw),cos(yaw),bank));
+}
+void railway() {
+    vec3 a=railSide(positionAngle.w),b=railSide(sizeTint.w);
+    vec3 lateral=mix(a,b,position.x);
+    vec3 tangent=sizeTint.xyz-positionAngle.xyz+(b-a)*position.y*camera.wind.w;
+    tangent*=inversesqrt(max(dot(tangent,tangent),.000001));
+    worldPosition=mix(positionAngle.xyz,sizeTint.xyz,position.x)
+                  +camera.wind.w*(position.y*lateral+vec3(0,0,position.z));
+    worldNormal=normal.x*vec3(lateral.y,-lateral.x,0)
+               +normal.y*vec3(-tangent.y,tangent.x,0)+normal.z*cross(tangent,lateral);
+    surfaceColor=vec4(material.rgb,-3.5);
+    projectVertex();
+}
+
 void main() {
     buildingID=0u;
     buildingSlot=-1;
     cardGrid=vec3(0.);
+    if(material.a==-4.375) { individualLeaf(); return; }
+    if(material.a==-26.) { railway(); return; }
     if(material.a<=-23.) { roadSign(); return; }
     if(material.a==-22.) {
         vec3 face=normalize(camera.eye.xyz-positionAngle.xyz);
@@ -316,9 +406,10 @@ void main() {
         return;
     }
     // Raised building parts have no ground-floor entrance or depth relief.
-    bool elevated=sizeTint.w<0. && material.a!=-9.;
+    bool bridge=material.a==-9. || material.a==-9.25;
+    bool elevated=sizeTint.w<0. && !bridge;
     float tint=.84+.32*sizeTint.w;
-    if (scenePass==2u || scenePass==4u) {
+    if ((scenePass==2u || scenePass==4u) && material.a==-7.) {
         vec3 center=positionAngle.xyz+vec3(0,0,.5*sizeTint.z);
         vec2 extent=vec2(1.1*sizeTint.x,.55*sizeTint.z);
         if(scenePass==4u) {
@@ -331,7 +422,7 @@ void main() {
         float pitch=max(0.,facing.z);
         float projectedHeight=extent.y*length(facing.xy)+extent.x*pitch;
         worldPosition=center+right*position.x*extent.x+up*(2.*position.z-1.)*projectedHeight;
-        worldPosition.xy+=treeLean(false)*position.z*sizeTint.z;
+        worldPosition.xy+=treeLean(vec3(0),positionAngle.w,int(sizeTint.w)%32)*position.z*sizeTint.z;
         worldNormal=vec3(bearing(facing.xy,positionAngle.w),extent);
         buildingID=floatBitsToUint(positionAngle.w);
         surfaceColor=vec4(.5+.5*position.x,1.-position.z,sizeTint.w,pitch);
@@ -348,10 +439,11 @@ void main() {
         mat2 rotation=mat2(c,s,-s,c);
         vec3 p=position*sizeTint.xyz;
         // Bridge beams use the fourth component for longitudinal grade.
-        if(material.a==-9.) {
+        if(bridge) {
             p.z+=p.x*sizeTint.w;
             tint=1.;
         }
+        if(material.a==-9.5) tint=1.; // ungraded stone arch below the sloping spandrel
         if(house || tower || foundation) {
             buildingID=uint(elevated ? -1.-sizeTint.w : sizeTint.w) | (elevated ? 1u<<22 : 0u);
             tint=.88+.24*float(buildingID&1023u)/1023.;
@@ -380,42 +472,65 @@ void main() {
             p.z=min(position.z,1.)*wallHeight+max(0.,position.z-1.)*rise;
             verticalScale=material.a==-5. ? rise : wallHeight;
         }
+        if(house || tower) {
+            // Decide entrance eligibility once from the actual ground
+            // storey, never from a billboard's approximate roof pitch.
+            cardGrid=max(vec3(1.),round(vec3(2.*sizeTint.xy,wallHeight)/
+                         (camera.wind.w*vec3(bayWidth,bayWidth,storey))));
+            if(2.*sizeTint.x<1.45*camera.wind.w*cardGrid.x || wallHeight<2.15*camera.wind.w*cardGrid.z)
+                buildingID|=1u<<22; // no entrance, as for raised parts
+        }
         if(material.a==-14. || material.a==-15.) {
             // Project the footprint, including its depth when viewed from
             // above, onto one eye-facing quad. The fragment pass cuts out
             // the silhouette and shades its roof and visible walls.
             vec3 halfSize=vec3(sizeTint.xy,.5*sizeTint.z);
-            cardGrid=max(vec3(1.),round(vec3(2.*halfSize.xy,wallHeight)/
-                         (camera.wind.w*vec3(bayWidth,bayWidth,storey))));
             vec3 center=positionAngle.xyz+vec3(0,0,halfSize.z);
             vec3 toEye=camera.eye.xyz-center;
             float range=max(length(toEye),.0001);
             vec3 facing=toEye/range;
             vec3 right=length(facing.xy)>.0001 ? normalize(vec3(-facing.y,facing.x,0)) : vec3(1,0,0);
             vec3 up=cross(facing,right);
-            float w=dot(abs(vec3(right.xy*rotation,right.z)),halfSize);
+            vec3 localRight=vec3(right.xy*rotation,0);
+            vec3 localFacing=vec3(facing.xy*rotation,facing.z);
+            float w=dot(abs(localRight),halfSize);
             float h=dot(abs(vec3(up.xy*rotation,up.z)),halfSize);
             vec3 delta=right*(position.x*w)+up*(position.z*h);
+            // A corner on the near side subtends more pixels than the
+            // orthographic bounds. Project its worst-case magnification
+            // back onto the centre plane; skylineCard trims the excess.
+            float front=dot(abs(localFacing),halfSize);
+            if(camera.eye.w>=0.) delta*=range/max(range-front,.25*range);
             worldPosition=center+delta;
             worldNormal=halfSize;
             surfaceColor=vec4(delta.xy*rotation,delta.z,yaw);
             // Low eleven bits carry zero or a one-based 32x32 tile index.
             buildingSlot|=tower ? 4096 : 2048;
             projectVertex();
-            // Test the front of the rotated building, not the plane through
-            // its centre. Allow a little relief at grounded foundations, but
-            // never pull a long, end-on block through a foreground ridge.
-            float front=dot(abs(vec3(facing.xy*rotation,facing.z)),halfSize);
-            float relief=elevated ? 0. : min(.25*min(w,h),2.*camera.wind.w);
-            float pull=min(front+relief,min(length(vec2(w,h)),.10*range));
-            // In either reversed-Z frustum clip.z = A*clip.w + B, where
-            // B is clip.z at the eye. Scale range by (range-pull)/range
-            // for depth only, preserving XY, interpolation and early Z.
+            if(camera.eye.w<0.) return;
+            // Depth-test a supporting plane of the actual box. When its
+            // long axis dominates the view, tilt along that wall so the
+            // far end doesn't come forward through intervening terrain.
+            float x=localRight.x;
+            // The nearer corner can advance by at most twice the short
+            // axis projection times the tilt. Keep it inside the bounding
+            // sphere's near plane, even when looking nearly end-on.
+            float shortWidth=abs(localRight.y)*halfSize.y;
+            float limit=clamp((length(halfSize)-front)/max(2.*shortWidth,.00001),0.,1.);
+            float tilt=clamp(-localFacing.x*x/max(x*x,.000001),-limit,limit)
+                      *smoothstep(.5,.8,abs(x)*halfSize.x/max(w,.00001));
+            vec3 plane=localFacing+tilt*localRight;
+            float base=min(.25*min(w,h),2.*camera.wind.w);
+            float relief=elevated ? 0. : min(6.*camera.wind.w,max(.05*halfSize.x,base));
+            float support=dot(abs(plane),halfSize)+relief;
+            // Ray/plane intersection in reciprocal depth. Both reversed-Z
+            // frusta use clip.z = A*clip.w + B. The correction is affine
+            // on the quad, preserving interpolation and early depth tests.
             float B=(camera.viewProjection*vec4(camera.eye.xyz,1.)).z;
-            gl_Position.z+=B*pull/(range-pull);
+            gl_Position.z+=B*(support-dot(plane,surfaceColor.xyz))/max(range-support,.25*range);
             return;
         }
-        float floors=max(1.,round(wallHeight/(camera.wind.w*storey)));
+        float floors=cardGrid.z;
         float row=position.z*floors;
         if(tower) {
             // Vary setbacks, moving both edges of each terrace with their
@@ -430,21 +545,38 @@ void main() {
         }
         worldPosition=positionAngle.xyz+vec3(rotation*p.xy,p.z);
         vec3 n=normal/vec3(sizeTint.xy,verticalScale);
-        if(material.a==-9.) n.x-=n.z*sizeTint.w;
+        if(bridge) n.x-=n.z*sizeTint.w;
         worldNormal=normalize(vec3(rotation*n.xy,n.z));
+        if(material.a==-4.25) {
+            buildingID=uint(sizeTint.w)%32u;
+            cardGrid.y=vegetation(int(buildingID),positionAngle.z).w;
+            if(cardGrid.y<=.001) { gl_Position=vec4(0,0,-1,1); return; }
+        }
         if(material.a==-4.25 || material.a==-4.125) {
             // Quadratic bending fixes the roots and the base tangent.
             // Apply the inverse transpose of the bend to the shading normal.
             float t=max(0.,position.z);
-            vec2 lean=treeLean(true);
+            int species=int(sizeTint.w)%32;
+            vec2 lean=treeLean(p/sizeTint.z,yaw,species);
             worldPosition.xy+=sizeTint.z*t*t*lean;
             worldNormal.z-=2.*t*dot(lean,worldNormal.xy);
             worldNormal=normalize(worldNormal);
         }
         vec3 color=material.a==-11. ? vec3(.29,.36,.42) : material.rgb;
-        surfaceColor=vec4(color*tint,0);
+        surfaceColor=vec4(color*tint,material.a==-9.25 ? -3.375 : 0.);
         if(material.a==-5.) surfaceColor=vec4(p.xy/material.r,material.g,-5.25);
-        if(material.a==-4.25) surfaceColor=vec4(sizeTint.w,material.r,0,-4.25);
+        if(material.a==-4.25) {
+            float light=mod(material.r,2.);
+            float seed=fract(light*9.37+sizeTint.w);
+            float motion=material.z*flutter(seed*6.2831853);
+            // Petiole fixed, tip flutters at a higher frequency than its branch.
+            float reach=min(.085*camera.wind.w,.011*sizeTint.z);
+            worldPosition.xy+=reach*material.z*camera.wind.xy/(6.+length(camera.wind.xy));
+            worldPosition.z+=motion*reach;
+            worldNormal=normalize(worldNormal+vec3(.13*motion,0,.24*motion));
+            surfaceColor=vec4(material.yz,light*(.84+.32*fract(sizeTint.w)),-4.25);
+            cardGrid.xz=vec2(floor(.5*material.r),seed);
+        }
         if(material.a==-4.125) surfaceColor=vec4(color*(.84+.32*fract(sizeTint.w)),-4.125);
         if(material.a==-6. || material.a==-10.) {
             bool endWall=abs(normal.x)>.5;
@@ -452,8 +584,11 @@ void main() {
             // Count bays on the mapped footprint, as on the distant card;
             // a centimetre of anti-overlap inset must not remove a column.
             float halfWidth=endWall ? sizeTint.y : sizeTint.x;
-            if(tower) halfWidth*=1.-(1.-radius)*mix(.25,1.15,variation);
-            float bays=max(1.,round(2.*halfWidth/(material.r*bayWidth)));
+            float bays=endWall ? cardGrid.y : cardGrid.x;
+            if(tower && radius<1.) {
+                halfWidth*=1.-(1.-radius)*mix(.25,1.15,variation);
+                bays=max(1.,round(2.*halfWidth/(material.r*bayWidth)));
+            }
             float column=.5+.5*(endWall ? position.y : position.x)/radius;
             // Integer local face IDs don't change with perspective, mesh
             // LOD or the orientation of a building in world coordinates.

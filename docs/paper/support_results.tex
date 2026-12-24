@@ -1,0 +1,57 @@
+\paperpage{Experiment / Perspective and occlusion}
+\section{Trading false burial for premature occlusion}
+\noindent\begin{minipage}{.59\linewidth}
+\begin{tikzpicture}
+\begin{axis}[width=\linewidth,height=6.9cm,xmin=0,xmax=90,ymin=0,xtick distance=15,
+ xlabel={Azimuth (degrees)},ylabel={Mean depth lead (m)},tick label style={font=\small},
+ axis line style={slate},ymajorgrids,grid style={mist},legend style={font=\footnotesize,draw=none,at={(.02,.98)},anchor=north west}]
+\addplot+[ink,mark=*,mark size=1.3pt,thick] table[col sep=comma,x=az,y=front]{data/aspect.csv};
+\addplot+[teal,mark=square*,mark size=1.2pt,thick] table[col sep=comma,x=az,y=tilted]{data/aspect.csv};
+\addplot+[rust,mark=triangle*,mark size=1.7pt,thick] table[col sep=comma,x=az,y=relief]{data/aspect.csv};
+\legend{Front plane,Tilt only,Tilt and allowance}
+\end{axis}
+\end{tikzpicture}
+\end{minipage}\hfill
+\begin{minipage}{.385\linewidth}
+\begin{tikzpicture}[scale=.84]
+\fill[mist] (1,1.5) rectangle (6.2,2.7);
+\draw[ink,thick] (1,1.5) rectangle (6.2,2.7);
+\draw[teal,very thick] (.6,1.5)--(6.7,1.5);
+\draw[rust,thick,dashed] (.6,1.17)--(6.7,1.17);
+\draw[slate,thick] (3.3,-.84)--(6.7,1.904);
+\draw[flow] (6.45,-1.43) node[below,note]{eye}--(2.4,1.5);
+\fill[ink] (2.4,1.5) circle(.065);
+\node[note] at (3.6,2.1) {long footprint};
+\node[note,anchor=west] at (.6,.88) {allowance};
+\node[note,anchor=east] at (3.1,-.77) {front plane};
+\end{tikzpicture}
+\captionof{figure}{\textbf{View dependence.} Left: a $240\times16\times12$ m box at $R=4\rho$, elevation $10^\circ$. Right: plan-view schematic. Tilting the support toward the facade helps at oblique views; the allowance spends some of that gain.}\label{fig:tilt}
+\end{minipage}
+\startcols
+\subsection{Independent intersection test}
+We used centered perspective cameras and half-extents $(X,8,6)$ m with $X=10,40,120$. For each of three ranges, $a=0^\circ,5^\circ,\ldots,90^\circ$ and $e\in\{2,10,30,60,85\}^\circ$, set $f=(\sin a\cos e,-\cos a\cos e,\sin e)$. A $128^2$ midpoint grid covers the expanded rectangle. A binary64 slab test supplies the entry $t_h$ independently of the support calculation.
+
+For each hit we measure the distance advanced along the camera axis, $L=R(t_h-t_p)$. We average over hits, then over poses with equal weights. Controls use $\tau=b=0$ (front) or only $b=0$ (tilt). Crop counts the fraction of hit rays lost without expansion. Area is $k^2$, not a GPU cost measurement.
+
+\captionof{table}{\textbf{Perspective sweep.} Each row covers 285 poses. Last three columns: mean $L$ in metres.}\label{tab:support}
+\noindent\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrrrr@{}}
+\toprule
+$R/\rho$ & Crop & Area & Front & Tilt & Tilt $+b$\\\midrule
+2.1 &17.96\%&2.22&15.78&7.66&10.89\\
+4 &7.45\%&1.42&19.24&9.92&13.20\\
+10 &2.20\%&1.14&21.79&11.60&14.91\\\bottomrule
+\end{tabular*}
+
+\subsection{A bound is not an optimum}
+Of 14,008,320 rays, 6,717,926 hit. None of the three variants fell behind entry by more than $10^{-7}$ m. At $256^2$ the test gives 26,870,162 hits and again no violation. Group means in Table~\ref{tab:support} change by less than 0.008 m and crop by less than 0.081 percentage point. This checks quadrature sensitivity, not floating-point rasterization.
+
+Tilt alone improves 608 poses, ties 225 and worsens 22 (differences rounded to a micrometre). The support bound holds in all three cases. For the smallest boxes mean lead goes from 4.25 to 3.89 m, then to 5.80 m after the allowance. For the largest it goes from 39.62 to 17.33 to 23.25 m. The gain therefore depends strongly on aspect.
+
+\lead{An occluder test.} Imagine a competing depth sample exactly 5 m ahead of each true entry. For the widest boxes the pose-mean fraction with $L>5$ m is 79.74\% for front, 44.00\% for tilt and 99.41\% with the allowance. This is a sensitivity test, not the prevalence of false visibility in a city. In particular, a 6 m allowance alone can defeat a thin foreground obstacle. Terrain-specific depth comparisons deserve study before increasing a global bias.
+\subsection{Why do the means rise with distance?}
+At first this seems backwards: a far card looks smaller. But $L$ is a length in the scene. The nearest corner sets the front plane. At close range the projection gives that end a disproportionate share of the image. Moving back redistributes weight toward the far end without shortening the box. In the parallel-ray limit a front support still precedes almost every wall sample. The image shrinks; the distance between those surfaces does not.
+
+\lead{The opposite control.} Assigning depth at the card center instead would sometimes test \emph{behind} the box. The pose-mean fractions of entries in front of that plane are 96.02, 84.65 and 74.64\% for increasing $X$. None is a direct estimate of burial. A false rejection additionally requires intervening terrain in the interval. Likewise, an advance matters only when another surface competes for the same pixel.
+
+\lead{Sampling scope.} The sweep emphasizes near, wide proxies rather than estimating typical range in a streamed city. Ratios normalize for model size and the grid gives grazing angles the same weight as overhead views. On an actual path, terrain and building orientation correlate. A per-pixel histogram collected during a flight would answer a different question.
+\stopcols

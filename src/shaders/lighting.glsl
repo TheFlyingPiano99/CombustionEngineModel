@@ -48,7 +48,9 @@ layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
     vec4 clouds;            // xyz: layer coverage, w: low cloud base in metres
     vec4 wind;              // xy: cloud displacement in local metres, zw: plant bake sin/cos elevation
     vec4 immersion;         // local water plane: height m, depth m (zero in air), dz/dx, dz/dy
-    vec4 plants[36];        // two elevation bands: 16 species, meadow and forest floor
+    vec4 plants[68];        // two elevation bands: 32 species, meadow and forest floor
+    vec4 impacts[4];        // root XY, impulse XY
+    vec4 impactAge;
     vec4 ranges;            // xy: detail fade, z: split metres, w: split depth
     vec4 arrivals[256];     // 32 x 32 z13 footprint tiles, four opacities per vector
     vec4 aerial;            // observer latitude/longitude, horizon / local mesh radius, last building card (m)
@@ -56,7 +58,16 @@ layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
     vec4 lod;               // FPS scale, cloud reach (m), local weather, synoptic drift
     uvec4 tileMask;         // resident z11 and z13 slots
     CloudField globalClouds,regionalClouds;
+    vec4 wetness;           // x: water film on paving, y: retained soil moisture
 } lighting;
+
+vec4 vegetation(int species,float z) {
+    float altitude=z/lighting.skyColor.w+lighting.pole.w;
+    float high=smoothstep(lighting.plants[32].w,lighting.plants[66].w,altitude);
+    return mix(lighting.plants[species],lighting.plants[34+species],high);
+}
+
+#ifndef PLANT_UNIFORMS_ONLY
 
 #ifdef MAPPED_WATER
 // Both opaque terrain and transparent wake sample the same shoreline.
@@ -468,6 +479,12 @@ vec3 localLight(vec3 p, vec3 n, bool shadowed) {
 // distance as well as the offset keeps ~2 m precision nearby in FP16.
 const float plantRangeBase=128.;
 const float plantRangeScale=64.;
+// Exactly fifteen unused FP16 values between the last range tag and
+// the first plant tag. Wet pixels are near enough to recover range from Z.
+const float wetBase=plantRangeBase-1.;
+const float wetSteps=16.;
+const vec2 asphaltRain=vec2(.38,.76);  // diffuse loss, reflected fraction
+const vec2 concreteRain=vec2(.27,.46);
 
 // Shared by the static and rolling-shutter passes: a narrow ink edge, a
 // directional rim and two painted highlight shapes, not a continuous gloss.
@@ -536,16 +553,26 @@ float localDepth(float gridDepth,float bank) {
 }
 float depthTint(float depth) { return 1.-exp(-.19*depth); }
 
+// Keep subpixel offsets out of the large world-space part of the phase.
+// In particular, just below the surface a pixel can span less than a
+// millimetre even when the camera is kilometres from the local origin.
+float wavePhase(vec4 mode,vec2 p,vec2 anchor) {
+    float phase=mode.z;
+    if(any(notEqual(anchor,vec2(0))))
+        phase=mod(dot(mode.xy,anchor)+phase,6.28318530718);
+    return dot(mode.xy,p)+phase;
+}
+
 // The resolved swell is shared with the solver. Short wind waves are
 // optical detail: render them as packets rather than endless parallel
 // crests, using the same field on either side of the wake boundary.
-vec3 waterNormal(vec3 p,float depth) {
+vec3 waterNormal(vec3 p,float depth,vec2 anchor) {
     vec2 slope=vec2(0);
     float gain=.55+.65*(1.-exp(-.32*depth));
     vec3 swell;
     for (int i=0;i<3;i++) {
         vec4 m=lighting.canalWaves[i];
-        float phase=dot(m.xy,p.xy)+m.z;
+        float phase=wavePhase(m,p.xy,anchor);
         swell[i]=phase;
         float shoal=sqrt(tanh(length(m.xy)*lighting.skyColor.w*depth));
         slope+=m.xy*m.w*gain*shoal*cos(phase)*(1.-smoothstep(.65,2.7,fwidth(phase)));
@@ -564,60 +591,92 @@ vec3 waterNormal(vec3 p,float depth) {
             // angles a single pixel can cover several ripple wavelengths.
             float span=length(m.xy)*lighting.skyColor.w*pixelM;
             float resolved=1.-smoothstep(.38,2.,span);
-            float phase=dot(m.xy,p.xy+bend)+m.z;
+            float phase=wavePhase(m,p.xy+bend,anchor);
             slope+=m.xy*m.w*gain*envelope*resolved*cos(phase);
         }
     }
     return normalize(vec3(-slope*lighting.skyColor.w,1));
 }
 
+vec3 waterNormal(vec3 p,float depth) {
+    return waterNormal(p,depth,vec2(0));
+}
+
+// Underwater the colour resolve covers the four neighbouring texels.
+// If the nearest one is clear, keep tracing the closest occupied one
+// until its bilinear weight vanishes instead of cutting to sky at 50%.
+float traceDepth(sampler2D depthMap,vec2 uv,vec2 size,out ivec2 at) {
+    at=clamp(ivec2(uv*size),ivec2(0),ivec2(size)-1);
+    if(lighting.immersion.y<=0.) return texelFetch(depthMap,at,0).r;
+    vec2 p=uv*size-.5;
+    ivec2 base=ivec2(floor(p));
+    // Gather at the centre of the block. Reorder to 00,10,01,11.
+    vec4 depths=textureGather(depthMap,(vec2(base)+1.)/size).wzxy;
+    ivec2 corner=at-base;
+    int k=corner.x+2*corner.y;
+    if(depths[k]>0. || !any(greaterThan(depths,vec4(0.)))) return depths[k];
+    vec2 d=abs(fract(p)-.5);
+    int first=d.x<d.y ? 1 : 2;
+    int other=3-first;
+    k^=depths[k^first]>0. ? first : depths[k^other]>0. ? other : 3;
+    at=clamp(base+ivec2(k&1,k>>1),ivec2(0),ivec2(size)-1);
+    return depths[k];
+}
+
 // Projected ray in (NDC.x*z, NDC.y*z, view depth), in metres. Only
 // sample the opaque pass; reject water, sky and depth discontinuities.
-vec4 traceWater(sampler2D colorMap, sampler2D depthMap, float z, vec3 delta, float nearM,out float travel) {
+vec4 traceScreen(sampler2D colorMap, sampler2D depthMap, float z, vec3 delta, float nearM,
+                 out float travel,bool film) {
     travel=0.;
     if (z>420.) return vec4(0);
     vec2 size=vec2(textureSize(depthMap,0));
     vec3 origin=vec3(2.*gl_FragCoord.xy/size-1.,1.)*z;
-    float stepM=max(.12,z*.009);
+    float stepM=film ? max(.18,z*.014) : max(.12,z*.009);
     float t=stepM, previous=0.;
-    for(int i=0;i<24;i++) {
+    for(int i=0;i<(film ? 12 : 24);i++) {
         vec3 q=origin+delta*t;
         if(q.z<=nearM || any(greaterThanEqual(abs(q.xy),vec2(q.z)))) break;
         vec2 uv=.5+.5*q.xy/q.z;
-        ivec2 at=min(ivec2(uv*size),ivec2(size)-1);
-        float depth=texelFetch(depthMap,at,0).r;
+        ivec2 at;
+        float depth=traceDepth(depthMap,uv,size,at);
         float gap=q.z-viewDepth(depth,nearM);
         if(gap>0. && depth>0. && texelFetch(colorMap,at,0).a>=0.) {
             float lo=previous,hi=t;
-            for(int j=0;j<5;j++) {
+            for(int j=0;j<(film ? 3 : 5);j++) {
                 float mid=(lo+hi)*.5;
                 q=origin+delta*mid;
                 uv=.5+.5*q.xy/q.z;
-                at=clamp(ivec2(uv*size),ivec2(0),ivec2(size)-1);
-                depth=texelFetch(depthMap,at,0).r;
+                depth=traceDepth(depthMap,uv,size,at);
                 if(q.z-viewDepth(depth,nearM)>0.) hi=mid; else lo=mid;
             }
             q=origin+delta*hi;
             uv=.5+.5*q.xy/q.z;
-            at=clamp(ivec2(uv*size),ivec2(0),ivec2(size)-1);
+            depth=traceDepth(depthMap,uv,size,at);
             vec4 hit=texelFetch(colorMap,at,0);
-            depth=texelFetch(depthMap,at,0).r;
             gap=q.z-viewDepth(depth,nearM);
-            if(hit.a>=0. && depth>0. && gap<.35+.016*q.z && hi>.08) {
+            if(hit.a>=0. && depth>0. && gap<.35+.016*q.z && hi>(film ? .16 : .08)) {
                 travel=hi;
+                // A fixed number of bisections leaves discrete travel
+                // bands. Intersect the sampled surface depth inside the
+                // final bracket, never extrapolating past a silhouette.
+                if(lighting.immersion.y>0. && delta.z>1.e-4)
+                    travel=clamp(hi-gap/delta.z,lo,hi);
                 vec2 edge=min(uv,1.-uv);
                 float fade=smoothstep(.0,.08,min(edge.x,edge.y))*(1.-smoothstep(220.,420.,z));
                 return vec4(hit.rgb,fade);
             }
         }
         previous=t;
-        stepM*=1.24;
+        stepM*=film ? 1.48 : 1.24;
         t+=stepM;
         if(t>350.) break;
     }
     return vec4(0);
 }
 
+vec4 traceWater(sampler2D colorMap, sampler2D depthMap, float z, vec3 delta, float nearM,out float travel) {
+    return traceScreen(colorMap,depthMap,z,delta,nearM,travel,false);
+}
 vec4 traceWater(sampler2D colorMap, sampler2D depthMap, float z, vec3 delta, float nearM) {
     float travel;
     return traceWater(colorMap,depthMap,z,delta,nearM,travel);
@@ -712,3 +771,4 @@ vec3 waterLight(vec3 p,vec3 incident,vec3 n,float foam,vec4 hit,float tint,float
     vec3 reflected=mix(sky,hit.rgb,hit.a);
     return mix(mix(body,reflected,.09+.84*fresnel),vec3(.86,.95,.93)*diffuse,clamp(foam,0.,1.));
 }
+#endif

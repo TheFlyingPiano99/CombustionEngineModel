@@ -6,21 +6,26 @@ using Atlas=EngineScene::PlantAtlas;
 using Texel=EngineScene::CardPixel;
 static_assert(sizeof(Texel)==4 && (1<<(Atlas::levels-1))==Atlas::side);
 
+#include "leaf_art.inl"
+
 struct PlantVertex {
     Vector3 position,normal;
     float pigment,woodOrSeed,tint,blue=0;
+    Vector2 uv{};
+    int sheet=-1;
 };
 
 std::vector<PlantVertex> plantGeometry(const Mesh& mesh,int asset,float span) {
     std::vector<PlantVertex> out;
     out.reserve(mesh.size());
-    if(asset<foliage::count) {
-        const float radius=foliage::forms[asset].width;
+    if(asset<foliage::assets) {
+        const float radius=foliage::forms[foliage::speciesOf(asset)].width;
         for(const auto& v:mesh) {
             const bool leaf=v.material.w==leafTag;
             const auto p=v.position,n=v.normal;
             out.push_back({{p.x*radius,p.y*radius,p.z-.5f},Vector3Normalize({n.x,n.y,n.z*radius}),
-                           leaf ? v.material.x/1.5f : 0.f,leaf ? 0.f : 1.f,1.f});
+                           leaf ? std::fmod(v.material.x,2.f)/1.5f : 0.f,leaf ? 0.f : 1.f,1.f,0.f,
+                           {v.material.y,v.material.z},leaf ? int(.5f*v.material.x) : -1});
         }
     } else {
         // Cover the actual footprint of each LOD at the original root
@@ -70,7 +75,7 @@ std::vector<PlantVertex> skylineGeometry(const Mesh& mesh,int form) {
 }
 
 void rasterPlant(std::span<const PlantVertex> mesh,Texel* dst,float angle,float radius,float halfHeight,
-                 bool grass,bool shadow,float pitch,int n,bool colour=false) {
+                 bool grass,bool shadow,float pitch,int n,bool colour=false,const Texel* sheet=nullptr) {
     const float s=std::sin(angle),c=std::cos(angle);
     const float horizontal=std::sqrt(std::max(0.f,1-pitch*pitch));
     const auto project=[&](Vector3 p) {
@@ -88,7 +93,7 @@ void rasterPlant(std::span<const PlantVertex> mesh,Texel* dst,float angle,float 
         const auto a=project(v.position),b=project(w.position),d=project(q.position);
         const auto ab=Vector3Subtract(b,a),ad=Vector3Subtract(d,a);
         const float det=ab.x*ad.y-ab.y*ad.x;
-        if(std::abs(det)<1.e-6f || (!shadow && !grass && det>0)) continue;
+        if(std::abs(det)<1.e-6f || (!shadow && !grass && det>0 && v.sheet<0)) continue;
         const int right=std::min(n-1,int(std::max({a.x,b.x,d.x})));
         const int bottom=std::min(n-1,int(std::max({a.y,b.y,d.y})));
         for(int y=std::max(0,int(std::min({a.y,b.y,d.y})));y<=bottom;++y)
@@ -100,18 +105,36 @@ void rasterPlant(std::span<const PlantVertex> mesh,Texel* dst,float angle,float 
                 if(u< -1.e-6f || t< -1.e-6f || u+t>1.000001f) continue;
                 const float depth=a.z+u*ab.z+t*ad.z;
                 auto& z=zBuffer[y*n+x];
-                if(depth<=z) continue;
-                z=depth;
                 auto* p=dst+y*Atlas::side*Atlas::planes+x;
+                // Retain bark coverage even behind a nearer leaf. Winter
+                // can then reveal wood without a second atlas or rebake.
+                if(sheet && v.sheet<0) {
+                    if(shadow) p[2*Atlas::side].g=255;
+                    else p[Atlas::side].a=255;
+                }
+                if(depth<=z) continue;
+                float value=1;
+                if(v.sheet>=0) {
+                    const auto texel=[&](float a,float b,float c) {
+                        return std::clamp(int(Atlas::side*((1-u-t)*a+u*b+t*c)),0,Atlas::side-1);
+                    };
+                    const auto sample=sheet[v.sheet*Atlas::side+texel(v.uv.x,w.uv.x,q.uv.x)+
+                                            texel(v.uv.y,w.uv.y,q.uv.y)*leaf_art::row];
+                    if(!sample.a) continue;
+                    value=sample.r/204.f;
+                }
+                z=depth;
                 if(shadow) {
-                    p[2*Atlas::side]={byte(depth),0,0,255};
+                    p[2*Atlas::side]={byte(depth),p[2*Atlas::side].g,0,255};
                     continue;
                 }
                 const float pigment=(1-u-t)*v.pigment+u*w.pigment+t*q.pigment;
                 const auto normal=Vector3Normalize(Vector3Add(Vector3Scale(v.normal,1-u-t),
                     Vector3Add(Vector3Scale(w.normal,u),Vector3Scale(q.normal,t))));
-                p[0]={byte(pigment),byte(v.woodOrSeed),byte(colour ? v.blue : depth),255};
-                p[Atlas::side]={byte(.5f+.5f*normal.x),byte(.5f+.5f*normal.y),byte(.5f+.5f*normal.z),byte(v.tint)};
+                p[0]={byte(pigment*value),byte(v.woodOrSeed),byte(colour ? v.blue : depth),255};
+                const float sign=v.sheet>=0 && det>0 ? -1.f : 1.f;
+                p[Atlas::side]={byte(.5f+.5f*sign*normal.x),byte(.5f+.5f*sign*normal.y),
+                                byte(.5f+.5f*sign*normal.z),sheet ? p[Atlas::side].a : byte(v.tint)};
             }
     }
 }
@@ -212,10 +235,17 @@ EngineScene::PlantAtlas EngineScene::foliageAtlas(const std::array<Mesh,lodCount
     PlantAtlas result;
     result.lightUp=std::clamp(lightUp,0.f,1.f);
     result.pixels.resize(Atlas::layers*Atlas::layerPixels);
+    const auto leaves=[&](int species) {
+        return result.pixels.data()+species*Atlas::layerPixels+3*Atlas::side;
+    };
+    for(int s=0;s<foliage::count;++s) for(int mode=0;mode<3;++mode)
+        leaf_art::sheet(leaves(s)+mode*Atlas::side,foliage::Species(s),mode);
     for(int i=0;i<Atlas::assets+Atlas::buildings;++i) {
-        const bool building=i>=Atlas::assets,grass=!building && i>=foliage::count;
+        const bool building=i>=Atlas::assets,grass=!building && i>=foliage::assets;
+        const auto species=foliage::speciesOf(i);
+        const auto* sheet=i<foliage::assets ? leaves(species) : nullptr;
         const int form=i-Atlas::assets;
-        const float span=grass ? models[grassTuft+i-foliage::count].front().normal.y : 0.f;
+        const float span=grass ? models[grassTuft+i-foliage::assets].front().normal.y : 0.f;
         const float halfHeight=building ? 1.f : grass ? .25f : .55f;
         const auto mesh=building ? skylineGeometry(models[form==architecture::roofCount ?
                                       int(detailedTower) : detailedHouse+form],form)
@@ -227,10 +257,11 @@ EngineScene::PlantAtlas EngineScene::foliageAtlas(const std::array<Mesh,lodCount
             const float angle=tau*(view%Atlas::bearings)/Atlas::bearings;
             const float pitch=view<Atlas::bearings ? 0.f : view==Atlas::views-1 ? 1.f : .70710678f;
             const float radius=building ? std::abs(std::cos(angle))+std::abs(std::sin(angle)) :
-                               grass ? .74f*span+.12f : 1.1f*foliage::forms[i].width;
-            rasterPlant(mesh,p,angle,radius,halfHeight,grass,false,pitch,packed ? Atlas::side/2 : Atlas::side);
-            // A camera elevation never needs its own light-space map.
-            if(!packed) rasterPlant(mesh,p,angle,radius,halfHeight,grass,true,result.lightUp,Atlas::side);
+                               grass ? .74f*span+.12f : 1.1f*foliage::forms[species].width;
+            const int size=packed ? Atlas::side/2 : Atlas::side;
+            rasterPlant(mesh,p,angle,radius,halfHeight,grass,false,pitch,size,false,sheet);
+            if(!building && view<Atlas::bearings)
+                rasterPlant(mesh,p,angle,radius,halfHeight,grass,true,result.lightUp,size,false,sheet);
         }
     }
     // Keep the pivoting arm out of the bake. Its ribbon follows the

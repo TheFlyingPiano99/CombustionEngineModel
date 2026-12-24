@@ -40,11 +40,14 @@ bool routeAt(const world::MapTile& tile,Vector2 p,float clearance=0,bool* onRout
 
 
 Car::Ground EngineScene::truckSurface(float x,float y) const {
+    using Ground=Car::Ground;
     const auto pos=meters(x,y,0);
     const float h=terrainHeightAt(pos)/unitsPerMeter;
-    const float rain=rainIntensity();
+    const bool sheltered=renderWorkshop && !remoteFlight() && x>=hall.aft_m &&
+                         x<=hall.fore_m && std::abs(y)<=hall.halfWidth_m;
+    const float rain=sheltered ? 0.f : groundRain.film;
     if(std::abs(x-Car::homeX)<4.2f && std::abs(y-Car::homeY)<2.9f)
-        return {h+.04f,rain,true};
+        return {.height=h+.04f,.saturation=rain,.paved=true,.finish=Ground::concrete};
     // The renderer shows the upper envelope of terrain and overlapping
     // panels. Follow that same envelope through bends and buried toes.
     // Only reject an overhead deck, not one a falling truck can land on.
@@ -63,16 +66,27 @@ Car::Ground EngineScene::truckSurface(float x,float y) const {
             onDeck=true;
         }
     }
-    if(onDeck) return {support,rain,true};
+    const float railTop=tracks.support({x,y},support,truck.body.z+1.2f,Tire::outerRadius_m);
+    if(onDeck || railTop>support) return {.height=railTop,.saturation=rain,.paved=true,
+                                         .finish=railTop>support ? Ground::rail : Ground::standard};
     auto geo=locationAt(pos);
-    bool mapped=false,onRoute=false;
+    bool mapped=false,onRoute=false,vegetated=false;
     const auto pavement=[&](const world::MapWindow& maps,int zoom) {
         auto key=world::tileFor(geo,zoom);
         const auto& tile=maps[world::MapTile::slot(key)];
         if(!tile || tile->key!=key) return false;
         const auto uv=world::tileUv(key,geo);
-        if(zoom==13) mapped=true;
-        return routeAt(*tile,{float(uv[0]*world::MapTile::side),float(uv[1]*world::MapTile::side)},0,&onRoute);
+        using Tile=world::MapTile;
+        const Vector2 p{float(uv[0]*Tile::side),float(uv[1]*Tile::side)};
+        if(zoom==13) {
+            mapped=true;
+            if(!tile->cover.empty()) {
+                const auto cover=tile->cover[std::clamp(int(p.y),0,Tile::side-1)*Tile::side+
+                                             std::clamp(int(p.x),0,Tile::side-1)];
+                vegetated=cover==Tile::grass || cover==Tile::trees;
+            }
+        }
+        return routeAt(*tile,p,0,&onRoute);
     };
     float bank;
     if(const float depth=bottomDepth(geo,bank);depth>0) return {h-depth,1,false,false,depth,true,1};
@@ -80,10 +94,12 @@ Car::Ground EngineScene::truckSurface(float x,float y) const {
     const bool paved=pavement(mapWindow,13) || pavement(buildingWindow,14);
     const float gravel=onRoute ? 0.f : Mud::gravelFraction(bank);
     const float damp=gravel>0 ? std::max(rain,std::clamp((bank+8.f)/8.f,0.f,1.f)) : rain;
-    if(paved || gravel==1) return {h,damp,paved && gravel<1,false,0,near,gravel};
+    if(paved || gravel==1) return {h,damp,paved && gravel<1,false,0,near,gravel,0,
+                                   paved && !onRoute ? Ground::concrete : Ground::standard};
     const float bump=mapped && !onRoute ? Mud::roughness(x,y)*(1-gravel) : 0.f;
-    const auto wet=Mud::moisture(x,y,rain);
-    return {h+bump,std::lerp(wet.saturation,damp,gravel),false,false,0,near,gravel,wet.puddleDepth};
+    const auto wet=Mud::moisture(x,y,sheltered ? 0.f : groundRain.soil);
+    return {h+bump,std::lerp(wet.saturation,damp,gravel),false,false,0,near,gravel,wet.puddleDepth,
+            vegetated && !onRoute ? Ground::grass : Ground::standard};
 }
 
 namespace {
@@ -106,7 +122,9 @@ void EngineScene::advanceTruck(float seconds,Car::Controls keys) {
         [&](float x,float y){return mappedCoverage(x,y).value_or(0.f);},
         [&](float x,float y){return terrainHeightAt(meters(x,y,0))/unitsPerMeter;}};
     const float before=truck.time;
-    truck.advance(seconds,keys,[&](float x,float y){return truckSurface(x,y);},air,&water,barriers);
+    truck.advance(seconds,keys,[&](float x,float y){return truckSurface(x,y);},air,&water,barriers,
+                  tracks.nearby({truck.x,truck.y}));
+    shakeTree(truck.vegetationImpact);
     if(truck.time>before) advanceTruckExhaust(truck.time-before);
 }
 

@@ -1,0 +1,67 @@
+\paperpage{Method / Building depth}
+\section{How far forward should a building be drawn?}\label{sec:support}
+\startcols
+\subsection{Two failures with the same symptom}
+On a slope a facade can end abruptly at the ground. First check the mesh. The builder bounds the lowest terrain under the footprint using overlapping cells, including native data and the transition strip. When necessary it extends a foundation below this bound by a further 0.25 m. Raised structures are exempt. The extension is not baked into the impostor: a skirt drawn at an artificial depth could hide the street.
+
+A second symptom, flickering entrances, involved conflicting surfaces. Rather than lay a separate rectangle across windows, the facade generator reserves a ground-floor bay on face 2 for an opaque entrance. A bay narrower than 1.45 m or a storey shorter than 2.15 m does not qualify. Raised structures are excluded. This solves an ownership problem before depth testing.
+
+Now consider a card with no gaps in its mask. At the near end of a long building the ground may lie \emph{behind the wall but ahead of the card center}. A depth test at the center rejects a visible wall. A fixed depth offset cannot account for aspect or viewpoint.
+
+\subsection{Cover the projection first}
+Work in the building frame. Write the eye as $C=R f$ with $f$ a unit vector toward the eye; $r,u$ span the perpendicular card through the origin. For a box with half-extents $s$, set
+\[
+ \begin{gathered}
+ H(n)=\sum_i |n_i|s_i,\quad \rho=\|s\|_2,\\
+ (w,h,F)=(H(r),H(u),H(f)).
+ \end{gathered}
+\]
+A point $X$ projects to horizontal coordinate $R(r\cdot X)/(R-f\cdot X)$. Its magnitude is at most $kw$ with $k=R/(R-F)$, and similarly $kh$ vertically. The shader floors the denominator at $R/4$. Retaining a mesh inside $2\rho$ makes this floor inactive for ordinary cards. The expanded rectangle bounds the projection but pays for empty corners.
+
+\subsection{Move depth, not the silhouette}
+Choose $n=f+\tau r$, $D=H(n)+b$, $b\ge0$. Every box point satisfies $n\cdot X\le D$. For a card point $O$, the ray $C+t(O-C)$ meets this plane at
+\begin{equation}
+ t_p=\frac{R-D}{R-n\cdot O}.
+\end{equation}
+If $R>D$ and the ray hits the box at $t_h>0$, then $R-n\cdot O>0$ and $t_p\le t_h$. This is a one-sided guarantee: the box cannot get ahead of its proxy, but the proxy may hide an intervening object.
+
+\lead{Hardware interpolation.} With clip coordinates $z=A w_c+B$ and eye at $w_c=0$, a point at $t_p$ has $w'_c=t_p w_c$. To produce that normalized depth while rasterizing $O$, add to its clip $z$:
+\begin{equation}
+ B(1/t_p-1)=B\,\frac{D-n\cdot O}{R-D}.
+\end{equation}
+This expression is affine in $O$. Vertex evaluation and ordinary raster depth interpolation therefore suffice. The derivation assumes an unclipped projection with the denominator guard $R-D\ge R/4$ inactive; it does not depend on a per-fragment depth write.
+
+\lead{Choosing tilt.} For a facade long in local $x$, cancelling $n_x$ makes the plane parallel to its long edge. The implementation uses
+\[
+ \tau=S\left(\frac{|r_x|s_x/w-.5}{.3}\right)
+ \clipop_{[-l,l]}\left(\frac{-f_x r_x}{\max(r_x^2,10^{-6})}\right),
+\]
+where $l=\min(1,(\rho-F)/\max(2|r_y|s_y,10^{-5}))$. Thus a nearly end-on view does not force an unstable slope. Grounded buildings receive an additional allowance in metres,
+\[
+ b=\min(6,\max(.05s_x,\min(.25\min(w,h),2))).
+\]
+Raised structures use $b=0$. The allowance addresses terrain mismatch, not a geometric necessity. Since increasing $b$ always reduces $t_p$ on a hit ray, it has a measurable occlusion cost.
+\stopcols
+\medskip\noindent\begin{minipage}{\linewidth}
+\begin{tikzpicture}[x=1cm,y=1cm]
+\foreach \x/\title in {0/Center depth,5.9/Front support,11.8/Intervening object}{
+\begin{scope}[shift={(\x,0)}]
+\node[note,anchor=west,text=ink,font=\small\sffamily\bfseries] at (0,2.95){\title};
+\fill[pale] (2,1.15) rectangle (4.8,2.47);
+\draw[ink,semithick] (2,1.15) rectangle (4.8,2.47);
+\draw[slate,dashed] (3.4,.38)--(3.4,2.7);
+\fill[slate!23] (0,.34)--(5.3,.34)--(5.3,1.8)--(2.7,1.8)--(1.6,.89)--(0,.82)--cycle;
+\draw[slate] (0,.82)--(1.6,.89)--(2.7,1.8)--(5.3,1.8);
+\draw[->,ink] (.25,1.49)--(5.2,1.49);
+\fill[ink] (.25,1.49) circle(.06);
+\end{scope}}
+\draw[rust,very thick] (3.4,1.16)--(3.4,2.46);
+\draw[teal,very thick] (7.9,1.16)--(7.9,2.46);
+\draw[rust,very thick] (13.19,1.16)--(13.19,2.46);
+\draw[ink,line width=2pt] (13.51,.91)--(13.51,1.97);
+\node[note] at (2.65,.04){terrain wins incorrectly};
+\node[note] at (8.55,.04){wall wins correctly};
+\node[note] at (14.45,.04){biased wall hides a post};
+\end{tikzpicture}
+\captionof{figure}{\textbf{Three depth tests along one horizontal ray.} The dashed line marks the center plane, the colored stroke the tested depth. The actual wall stays fixed. The last case adds a foreground post and a terrain allowance.}
+\end{minipage}\par

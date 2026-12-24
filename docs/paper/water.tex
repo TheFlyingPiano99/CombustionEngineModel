@@ -1,5 +1,5 @@
 \paperpage{Method / Local water and global waves}
-\section{Moving the solver without moving the sea}
+\section{Moving the solver without moving the sea}\label{sec:water}
 \startcols
 \subsection{Which waves belong on the grid?}
 A mapped river can run for hundreds of kilometres; a 25 cm grid follows only the immediate vehicle. The solver represents the incoming field analytically and stores a local disturbance. This distinction matters visually. Repeated, grid-aligned ripples near the boat led to a review of which frequencies entered the grid. A smoother interpolant cannot recover a wave that has already aliased.

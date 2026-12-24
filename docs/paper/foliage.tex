@@ -1,0 +1,58 @@
+\paperpage{Method / Seasonal vegetation}
+\section{Keep the branch, sample the leaves}
+\noindent\begin{minipage}{.60\linewidth}
+\begin{tikzpicture}
+\begin{axis}[width=.97\linewidth,height=5.8cm,xmin=0,xmax=365,ymin=0,ymax=1.04,
+ xtick={0,91,182,274,365},xticklabels={Jan,Apr,Jul,Oct,Jan},
+ ylabel={Maple density},tick label style={font=\small},axis line style={slate},ymajorgrids,grid style={mist}]
+\addplot[ink,very thick] table[col sep=comma,x=day,y=maple]{data/phenology.csv};
+\addplot[teal,dashed,very thick] table[col sep=comma,x=day,y=high_maple]{data/phenology.csv};
+\addplot[rust,dotted,very thick] table[col sep=comma,x=day,y=south_maple]{data/phenology.csv};
+\end{axis}
+\end{tikzpicture}
+\end{minipage}\hfill
+\begin{minipage}{.385\linewidth}
+\panel{Calendar sweep}\par\smallskip
+\textcolor{ink}{\rule[.25em]{4mm}{1pt}} Northern low band\\
+\textcolor{teal}{\textbf{-- --}} Northern high band\\
+\textcolor{rust}{\textbf{\,\dots\,}} Southern low band
+\captionof{figure}{\textbf{Production palette, not field data.} Daily UTC samples for 2024 at $(47.5^\circ\mathrm{N},19^\circ\mathrm{E})$ and $(47^\circ\mathrm{S},169^\circ\mathrm{E})$. Elevation blends the northern endpoints. The southern curve tests phase reversal, not the local occurrence of maple.}\label{fig:season}
+\end{minipage}
+\startcols
+\subsection{Which state belongs to a tree?}
+Growth models can synthesize branching from competition for space \cite{palubicki}. Here the objective is a repeatable silhouette after streaming, including leafless winter views. Thirty-two plant types each have two reusable forms. Soft geographic masks combine climatic zones, local regions and elevation. A choice of species and form fixes branch topology; the calendar changes tint and density without replacing the tree. These rules describe a visual mixture, not a vegetation inventory.
+
+The assets span broadleaf crowns, conifers, palms and shrubs such as hazel and hawthorn. Dawn redwood and larch lose foliage; coast redwood stays green. Each form stores perennial forks, terminal twigs and shoots. Stem-anchored fans carry rasterized leaf drawings, not photographs. Nearby individual leaves reuse attachment sites. Modulating pigment independently of density lets a retained leaf turn yellow without also becoming translucent.
+
+\lead{GPU deformation.} As in layered vegetation animation \cite{sousa}, coherent bending and fast local flutter have different spatial weights. For speed $v$ in m/s the branch amplitude factor is
+\[
+ .105\,k_{\rm flex}\,w\,v^2/(v^2+110).
+\]
+The root remains fixed; tip motion is stronger. Range attenuates fine motion. Local leaves follow branch displacement at the stem and flutter at the tip. Grass uses full mesh blades up to its card transition. It can receive shadows without casting a separate shadow per blade.
+
+\subsection{Impact without topology mutation}
+A contact supplies normal approach energy $E$ based on relative speed at the contact, including rotation. For $E\ge20$ J and tree height $H$ in metres, a bounded strength and damped response are
+\[
+ a=\sqrt{E/(E+85H^2)},\qquad
+ I(t)=.19a\,e^{-1.75t}\sin(12t).
+\]
+Four slots hold recent directional impulses. Repeated weak contacts are suppressed. This is a visual response, not a modal analysis or a fracture model.
+
+\lead{Two release processes.} Let $d$ be seasonal density and $f$ the autumn factor. An impact emits a stochastically rounded $28ad(1+4f)$ leaves, replacing 28 by 12 for shrubs. Wind within 55 m contributes an expected rate
+\[
+ \lambda=c\,\frac{v^2}{v^2+55}d(1+15f),
+\]
+with $c=.48$ for deciduous plants and $.10$ otherwise. At 8 m/s the northern low-band maple reaches 2.83 events/s on day index 284, before the pool limit. The peak precedes complete thinning: large $f$ cannot shed absent leaves.
+
+Particles start on sampled shoots. Horizontal velocity relaxes toward 33--74\% of wind at $2.6\,\mathrm{s}^{-1}$, with descent at 0.73--1.35 m/s and shader rocking. Ground contact, 14 s or 120 m cull the instance. The 640-slot cap bounds work but can bias releases toward earlier batches. The attached mesh is never edited.
+\subsection{What the leaf texture encodes}
+The same sheet carries a single leaf, a fan of shoots and a lateral spray. In stem-to-tip coordinates $t\in[0,1]$, many outlines begin with $a(t)=\sqrt{4t(1-t)}$. The oak half-width uses
+\[
+ a(t)[.51+.38t+.16\cos(10\pi t)] .
+\]
+An outline specified by one width at each longitudinal station cannot express every re-entrant lobe. Maple therefore uses a polygon. Narrow conifer profiles, by contrast, can be grouped into sprays without painting photographs onto each needle.
+
+The channels store value, warm/cool variation, shedding order and coverage. Keeping the order tied to the drawing gives the seasonal filter a stable spatial pattern. Two adjacent leaves can have different colors and different thinning dates without an independent simulation clock for either one. The branch and particle passes share the artwork, but a particle crossing the eye is not evidence that a specific leaf disappeared from the canopy.
+
+\lead{Limits of the calendar.} In the sampled palette, northern maple density on day index 129 is .997 in the low band and .545 in the high band. On day 284 it is .797 and .281. The model shifts spring and autumn without changing the map. No local phenology observations were used to fit these values.
+\stopcols

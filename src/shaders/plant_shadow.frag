@@ -1,15 +1,23 @@
 #version 450
-// A sun/moon facing card carries the model's light-space front depth.
-// Write the actual canopy depth, never a flat rectangular blocker.
+#extension GL_GOOGLE_include_directive : require
 layout(set=0,binding=3) uniform sampler2DArray plantAtlas;
 layout(location=2) in vec4 surfaceColor;
+layout(location=3) flat in uint buildingID;
+layout(location=5) flat in vec3 cardGrid;
+#include "plant_samples.glsl"
 void main() {
+    gl_FragDepth=gl_FragCoord.z;
+    // Near and local lights see the actual bark and perforated leaves.
+    if(abs(surfaceColor.a+4.125)<.01) return;
+    if(abs(surfaceColor.a+4.25)<.01) {
+        leafPaint(int(buildingID),surfaceColor.xy,cardGrid);
+        return;
+    }
+    // A light-facing card carries the model's light-space front depth.
     vec2 uv=surfaceColor.xy;
     float lod=clamp(log2(128.*max(length(dFdx(uv)),length(dFdy(uv)))),0.,7.);
-    float border=.5*exp2(ceil(lod))/128.;
-    vec2 p=clamp(uv,border,1.-border);
-    vec4 depth=textureLod(plantAtlas,vec3((2.+p.x)/3.,p.y,surfaceColor.z),lod);
-    if(depth.a<.32) discard;
-    float offset=(2.*depth.r/depth.a-1.)*surfaceColor.w;
+    vec4 depth=plantPlane(2,fullLayers+int(round(surfaceColor.z)),uv,lod);
+    if(retainedCoverage(depth.a,depth.g,cardGrid.y,uv)<.32) discard;
+    float offset=(2.*depth.r/max(depth.a,.001)-1.)*surfaceColor.w;
     gl_FragDepth=clamp(gl_FragCoord.z-offset+.016*surfaceColor.w,0.,1.);
 }

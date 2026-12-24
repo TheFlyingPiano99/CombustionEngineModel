@@ -10,6 +10,7 @@ namespace planar_contact {
 // per metre along the unit direction (dx,dy).
 struct Barrier {
     float x,y,z,dx,dy,halfLength,halfWidth,halfHeight,grade;
+    unsigned vegetation=0; // one-based index in the current terrain snapshot
 };
 
 struct Footprint {
@@ -36,6 +37,20 @@ inline void limitTurn(float lever,float separating,float& yaw) {
 struct Contact {
     Vector2 normal{};
     float depth=0;
+    unsigned vegetation=0;
+};
+
+// Retain the strongest incoming normal impact during substeps. No
+// momentum from a tangential slide or from overlap correction at rest.
+struct VegetationImpact {
+    unsigned vegetation=0;
+    float joules=0;
+    Vector2 direction{};
+    void record(Contact hit,float inward,float mass) {
+        if(!hit.vegetation || inward<=0) return;
+        const float energy=.5f*mass*inward*inward;
+        if(energy>joules) *this={hit.vegetation,energy,Vector2Negate(hit.normal)};
+    }
 };
 
 // The four separating axes of the two rectangles include the finite ends
@@ -67,7 +82,7 @@ inline Contact deepest(std::span<const Barrier> barriers,Footprint body,
            axis(along,l+body.halfLength*cosine+body.halfWidth*sine,wall.dx,wall.dy) &&
            axis(rx*c+ry*s,body.halfLength+l*cosine+w*sine,c,s) &&
            axis(ry*c-rx*s,body.halfWidth+l*sine+w*cosine,-s,c))
-            best=hit;
+            best={hit.normal,hit.depth,wall.vegetation};
     }
     return best;
 }
