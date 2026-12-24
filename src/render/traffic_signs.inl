@@ -58,7 +58,7 @@ inline Vector4 payload(Sign::Kind kind,std::string_view text) {
 } // namespace traffic
 
 namespace {
-bool routeAt(const world::MapTile&,Vector2,float,bool*);
+bool routeAt(const world::MapTile&,Vector2,float=0,bool* =nullptr,float=0);
 
 void trafficModels(Mesh& post,Mesh& card) {
     constexpr Vector4 oak{.38f,.21f,.095f,-23},jade{.055f,.225f,.21f,-23},

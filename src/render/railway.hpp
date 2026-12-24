@@ -136,11 +136,10 @@ struct Network {
         }
     }
 
-    // Target a 4% grade within the available formation. The ground no
-    // longer moves lengthwise to meet these rails, so a distant summit
-    // must not lift a whole line (or an underpass) above its ballast.
+    // Ordinary track pivots on the measured centreline or bridge deck.
+    // Only an explicitly engineered formation may raise that profile.
     template<class Height>
-    void profile(Height height,float availableFill=2*bed) {
+    void profile(Height height,float availableFill=0) {
         std::vector<Vector2> elevations;
         for(auto& line:lines) {
             const int n=int(line.size());
@@ -150,12 +149,14 @@ struct Network {
                 const auto& s=line[i];
                 const auto side=left(s.forward);
                 const float a=height(Vector2Subtract(s.p,side)),b=height(Vector2Add(s.p,side));
-                elevations[i]={std::max(.5f*(a+b),s.deck),
+                // The side samples determine cant only. Averaging them
+                // would lift the centre of a hollow or shave off a crest.
+                elevations[i]={std::max(height(s.p),s.deck),
                                std::clamp(.5f*(std::max(b,s.deck)-std::max(a,s.deck)),-.10f,.10f)};
                 line[i].z=elevations[i].x; // unfiltered formation or deck
             }
             const bool loop=Vector2DistanceSqr(line.front().p,line.back().p)<.0001f;
-            for(int pass=0;pass<1+int(loop);++pass) {
+            if(availableFill>0) for(int pass=0;pass<1+int(loop);++pass) {
                 if(loop) elevations.front().x=elevations.back().x=std::max(elevations.front().x,elevations.back().x);
                 for(int sign:{1,-1}) for(int i=sign>0 ? 1 : n-2;i>=0 && i<n;i+=sign) {
                     const float target=elevations[i-sign].x-.04f*Vector2Distance(line[i].p,line[i-sign].p);
@@ -179,8 +180,8 @@ struct Network {
                     const int j=loop ? (i+k+3*(n-1))%(n-1) : std::clamp(i+k,0,n-1);
                     sum=Vector2Add(sum,Vector2Scale(elevations[j],float(4-std::abs(k))));
                 }
-                // The vertical filter must obey the same support budget.
-                line[i].z=std::clamp(sum.x/16,line[i].z-bed,line[i].z+availableFill);
+                if(availableFill>0)
+                    line[i].z=std::clamp(sum.x/16,line[i].z-bed,line[i].z+availableFill);
                 line[i].bank=sum.y/16;
             }
         }

@@ -60,8 +60,8 @@ void Car::settle(float height) {
     body.z=height;
     body.pitch=body.roll=body.vz=body.pitchRate=body.rollRate=0;
     for(auto& axle:axles) for(auto& wheel:axle.wheels) {
-        wheel.z=height+Tire::loadedRadius_m;
-        wheel.vz=0;
+        wheel.hubZ=Tire::loadedRadius_m;
+        wheel.hubRate=0;
         wheel.groundZ=height;
         wheel.aboveHub=false;
         wheel.tire.sink=0;
@@ -72,7 +72,6 @@ void Car::settle(float height) {
 void Car::translateGround(float dz) {
     body.z+=dz;
     for(auto& axle:axles) for(auto& wheel:axle.wheels) {
-        wheel.z+=dz;
         wheel.groundZ+=dz;
     }
 }
@@ -163,16 +162,31 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
     auto& ground=contacts;
     const float c=std::cos(heading),s=std::sin(heading);
     blocked=false;
+    const auto pose=tilt();
+    const Vec3 up=pose*Vec3{0,0,1};
+    probingShell=up.z<.87f || std::hypot(body.rollRate,body.pitchRate)>3;
     float lift=std::numeric_limits<float>::max();
     bool buriedLastFrame=true;
+    std::array<Vec3,4> hubs;
     for(int a=0;a<2;++a) for(int i=0;i<2;++i) {
         auto& g=ground[2*a+i];
         const auto& w=axles[a].wheels[i];
-        float dx=longitudinal(a),dy=axles[a].lateral(i);
-        g=surface(x+c*dx-s*dy,y+s*dx+c*dy);
+        const auto p=hubs[2*a+i]=pose*localHub(a,i);
+        g=surface(x+c*p.x-s*p.y,y+s*p.x+c*p.y);
         if(!std::isfinite(g.height)) g={w.groundZ+w.tire.sink,0,true};
-        lift=std::min(lift,g.height-w.tire.sink-w.z);
+        lift=std::min(lift,g.height-w.tire.sink-body.z-p.z);
         buriedLastFrame&=w.aboveHub;
+    }
+    if(probingShell) {
+        for(size_t j=0;j<shellGround.size();++j) {
+            auto point=shell[j/2];
+            if(j%2) point.y=-point.y;
+            const auto p=pose*point;
+            const float h=surface(x+c*p.x-s*p.y,y+s*p.x+c*p.y).height;
+            // Do not yank the chassis up a cliff on a single bad probe.
+            shellGround[j]=std::isfinite(h) && h<=body.z+p.z+.6f ? h :
+                           -std::numeric_limits<float>::infinity();
+        }
     }
     // Only a persistent overlap of ALL four hubs warrants a datum
     // correction. Never teleport down into a hole or up to the mean
@@ -183,7 +197,7 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
         auto& g=ground[k];
         // A step above the spindle is a wall, not a loaded spring.
         // Keep the previous support; ignore a one-frame map outlier.
-        const bool high=g.height-w.tire.sink>w.z;
+        const bool high=g.height-w.tire.sink>body.z+hubs[k].z;
         g.blocked|=high && w.aboveHub;
         w.aboveHub=high;
         blocked|=g.blocked;
@@ -203,10 +217,10 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
         if(count==1) {
             const auto& axle=axles[last/2];
             const auto& wheel=axle.wheels[last%2];
-            const float dx=longitudinal(last/2),dy=axle.lateral(last%2);
+            const float dx=hubs[last].x,dy=hubs[last].y;
             const auto clear=[&](float a,float b) {
                 const auto g=surface(x+c*a-s*b,y+s*a+c*b);
-                return !g.blocked && g.height-wheel.tire.sink<=wheel.z;
+                return !g.blocked && g.height-wheel.tire.sink<=body.z+hubs[last].z;
             };
             const bool along=clear(dx+.6f*ledgeNormal.x,dy);
             const bool across=clear(dx,dy+.6f*ledgeNormal.y);
@@ -262,15 +276,13 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
         if(wetTime==0) drowned=false;
         for(int i=0;i<steps;++i) {
             if(fineContact && probeTravel>=.10f && !blocked) {
-                const float cs=std::cos(heading),sn=std::sin(heading);
                 for(int j=0;j<4;++j) {
-                    const auto& axle=axles[j/2];
-                    const auto& wheel=axle.wheels[j%2];
-                    const float dx=longitudinal(j/2),dy=axle.lateral(j%2);
-                    const auto g=surface(x+cs*dx-sn*dy,y+sn*dx+cs*dy);
+                    const auto& wheel=axles[j/2].wheels[j%2];
+                    const auto hub=hubPosition(j/2,j%2);
+                    const auto g=surface(hub.x,hub.y);
                     // Leave large steps and wall classification to the
                     // normal four-hub check, never inject a map jump.
-                    if(!wheel.aboveHub && !g.blocked && g.height-wheel.tire.sink<=wheel.z &&
+                    if(!wheel.aboveHub && !g.blocked && g.height-wheel.tire.sink<=hub.z &&
                        std::abs(g.height-ground[j].height)<.25f) ground[j]=g;
                 }
                 probeTravel=0;
@@ -320,10 +332,12 @@ void Car::waterForces(float dt,const std::array<Ground,4>& ground,const Surface&
         if(environment->coverage(ex,ny)<.5f) return -std::numeric_limits<float>::infinity();
         return environment->elevation(ex,ny)+pool.resolved(ex,ny).height;
     };
-    const float intakeX=engineX+mount.position_m[0],intakeY=mount.position_m[1];
-    const float inlet=sample(intakeX,intakeY);
-    intakeDepth=std::isfinite(inlet) ? inlet-
-        (body.z+intakeZ+intakeX*body.pitch+intakeY*body.roll+mount.position_m[2]) : 0;
+    const auto pose=tilt();
+    const auto cg=pose*Vec3{body.cgX,0,body.cgZ};
+    const Vec3 omega{body.rollRate,-body.pitchRate,yaw};
+    const auto intake=pose*Vec3{engineX+mount.position_m[0],mount.position_m[1],intakeZ+mount.position_m[2]};
+    const float inlet=sample(intake.x,intake.y);
+    intakeDepth=std::isfinite(inlet) ? inlet-body.z-intake.z : 0;
     // Air escapes through the door seams, engine bay and open timber
     // tray. Flooded cavities still resist motion but provide no lift.
     flooding+=std::clamp(std::clamp((intakeDepth+.35f)/.8f,0.f,1.f)-flooding,-dt*.4f,dt*.8f);
@@ -335,15 +349,14 @@ void Car::waterForces(float dt,const std::array<Ground,4>& ground,const Surface&
     auto load=[&](float a,float b,float z,float fx,float fy,float fz,int wheel=-1) {
         hydro.forward+=fx;
         hydro.left+=fy;
-        hydro.yaw+=(a-body.cgX)*fy-b*fx;
-        // step() already applies the road-plane moment of horizontal force.
-        hydro.pitch-=(z-body.z)*fx;
-        hydro.roll-=(z-body.z)*fy;
+        hydro.yaw+=(a-cg.x)*fy-(b-cg.y)*fx;
+        hydro.pitch-=(z-body.z-cg.z)*fx;
+        hydro.roll-=(z-body.z-cg.z)*fy;
         if(wheel>=0) hydro.hubLift[wheel]+=fz;
         else {
             hydro.up+=fz;
-            hydro.pitch+=(a-body.cgX)*fz;
-            hydro.roll+=b*fz;
+            hydro.pitch+=(a-cg.x)*fz;
+            hydro.roll+=(b-cg.y)*fz;
         }
     };
     constexpr float rho=1000,g=9.81f;
@@ -360,21 +373,27 @@ void Car::waterForces(float dt,const std::array<Ground,4>& ground,const Surface&
         {-1.68f,.36f,.18f,1.42f,.18f,.76f,.91f,.76f}
     };
     for(const auto& part:sections) for(float side:{-1.f,1.f}) {
-        const float a=part.x,b=side*part.width*.25f;
-        const float bottom=body.z+part.z+body.pitch*a+body.roll*b;
-        const float h=std::clamp(sample(a,b)-bottom,0.f,part.height);
-        if(h<=0) continue;
         const float width=part.width*.5f;
+        const auto centre=pose*Vec3{part.x,side*width*.5f,part.z+part.height*.5f};
+        const float a=centre.x,b=centre.y;
+        // Project the box onto world up. Preserve its total volume at
+        // every attitude, even when its local vertical is horizontal.
+        const float extent=std::abs(pose.m[2])*part.length+std::abs(pose.m[5])*width+
+                           std::abs(pose.m[8])*part.height;
+        const float fraction=std::clamp(.5f+(sample(a,b)-body.z-centre.z)/extent,0.f,1.f);
+        const float h=part.height*fraction;
+        if(h<=0) continue;
         const float solid=std::lerp(part.solid,part.flooded,flooding);
         const float plan=width*part.length*solid;
         displaced_m3+=plan*h;
         const auto w=pool.resolved(east(a,b),north(a,b));
-        const float u=speed-yaw*b,v=sway+yaw*a,vz=body.vz+a*body.pitchRate+b*body.rollRate;
+        const auto velocity=Vec3{speed,sway,body.vz}+cross(omega,centre-cg);
+        const float u=velocity.x,v=velocity.y,vz=velocity.z;
         const float du=u-w.u*c-w.v*s,dv=v+w.u*s-w.v*c;
         const float q=-.5f*rho*part.drag*h;
         const float fx=q*width*du*std::abs(du),fy=q*part.length*.5f*dv*std::abs(dv);
         const float lift=rho*(plan*g*h-.8f*width*part.length*part.solid*vz*std::abs(vz)*std::min(1.f,h/.1f));
-        load(a,b,bottom+.5f*h,fx,fy,lift);
+        load(a,b,body.z+centre.z-.5f*extent*(1-fraction),fx,fy,lift);
         sources[count++]={a,b,fx,fy,h<part.height?-plan*vz:0};
         for(float end:{-1.f,1.f}) {
             sources[count++]={a+end*.5f*part.length,b,0,0,end*u*width*h*solid};
@@ -390,11 +409,14 @@ void Car::waterForces(float dt,const std::array<Ground,4>& ground,const Surface&
     for(int k=0;k<4;++k) {
         if(ground[k].waterDepth<=0) continue;
         const auto& wheel=axles[k/2].wheels[k%2];
-        const auto frame=axles[k/2].wheelFrame(k%2);
-        const float a=longitudinal(k/2),b=axles[k/2].lateral(k%2);
+        auto frame=axles[k/2].wheelFrame(k%2);
+        frame={pose*frame.forward,pose*frame.axis,pose*frame.up};
+        const auto hub=pose*localHub(k/2,k%2);
+        const float a=hub.x,b=hub.y;
         const float r=wheel.tire.radius(),width=Tire::outerWidth_m;
-        const float h=level(a,b,ground[k])-wheel.z;
-        const float verticalRadius=r*std::hypot(frame.forward.z,frame.up.z);
+        const float h=level(a,b,ground[k])-body.z-hub.z;
+        const float verticalRadius=std::hypot(r*std::hypot(frame.forward.z,frame.up.z),.5f*width*frame.axis.z);
+        const auto hubSpeed=hubVelocity(pose,hub-cg,wheel);
         immersion_m[k]=std::max(0.f,h+verticalRadius);
         const float f=std::clamp(h/verticalRadius,-1.f,1.f);
         const float area=r*r*(std::acos(-f)+f*std::sqrt(1-f*f));
@@ -409,8 +431,7 @@ void Car::waterForces(float dt,const std::array<Ground,4>& ground,const Surface&
             const auto tangent=frame.forward*nz-frame.up*nx;
             const float px=a+r*radial.x,py=b+r*radial.y;
             const auto w=pool.resolved(east(px,py),north(px,py));
-            const float u=speed-yaw*py,v=sway+yaw*px;
-            const linearalgebra::Vec3 velocity{u-c*w.u-s*w.v,v+s*w.u-c*w.v,wheel.vz};
+            const Vec3 velocity=hubSpeed-Vec3{c*w.u+s*w.v,c*w.v-s*w.u,0};
             const float across=dot(velocity,frame.axis);
             const float vn=dot(velocity,radial);
             const float vt=dot(velocity,tangent)+wheel.omega*r;
@@ -420,8 +441,8 @@ void Car::waterForces(float dt,const std::array<Ground,4>& ground,const Surface&
             const float lateral=-.5f*rho*strip*across*std::abs(across);
             const auto force=radial*normal+tangent*shear+frame.axis*lateral;
             hydro.torque[k]+=r*shear;
-            load(px,py,wheel.z+r*radial.z,force.x,force.y,force.z,k);
-            sources[count++]={px,py,force.x,force.y,.76f*strip*dot(radial,{u,v,wheel.vz})};
+            load(px,py,body.z+hub.z+r*radial.z,force.x,force.y,force.z,k);
+            sources[count++]={px,py,force.x,force.y,.76f*strip*dot(radial,hubSpeed)};
         }
     }
     // Motions well below the surface no longer drive a shallow-water wake.
@@ -462,9 +483,13 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground,Vecto
     // Once locked, use the simulator's momentum-conserving transmission.
     const float autoClutch=parking ? 0.f : std::clamp((rpm-480)/460,0.f,1.f);
     float& engagement=gearbox.clutchEngagement;
-    const float target=ratio && !keys.clutch && !drowned ? (clutchAssist ? autoClutch : 1.f) : 0.f;
+    // K cuts spark and fuel, not the mechanical link. Anti-stall assist
+    // must not open the clutch as the unpowered crank winds down. The
+    // gear then reflects cylinder compression, pumping and oil friction.
+    const bool antiStall=clutchAssist && ignition;
+    const float target=ratio && !keys.clutch && !drowned ? (antiStall ? autoClutch : 1.f) : 0.f;
     engagement+=std::clamp(target-engagement,-dt*12,dt*2);
-    if(e.isClutchEngaged() && ((clutchAssist && rpm<520) || target==0)) e.setClutchEngaged(false);
+    if(e.isClutchEngaged() && ((antiStall && rpm<520) || target==0)) e.setClutchEngaged(false);
     // Two friction faces, 5 kN clamp force, 0.11 m mean radius, mu=0.36.
     const float capacity=engagement*2*.36f*5000*.11f;
     const float crankInertia=e.getCrankshaft()->getEffectiveMomentOfInertia_kgm2();
@@ -483,60 +508,75 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground,Vecto
     const float c=std::cos(heading),s=std::sin(heading);
     float fx=hydro.forward-2.2f*speed*std::abs(speed),fy=hydro.left,fz=hydro.up-g*body.mass_kg;
     float pitch=hydro.pitch,roll=hydro.roll,turn=hydro.yaw,torque=0,mass=body.mass_kg;
-    // Spread upward steps over the fixed 2 ms ticks instead of loading
-    // a whole frame of travel into the tire at once. Air gaps are free:
-    // the limiter starts at the tread, not at the bottom of a pothole.
-    const float climb=speed*body.pitch+sway*body.roll;
+    const auto pose=tilt();
+    const auto up=pose*Vec3{0,0,1};
+    const Vec3 localCG{body.cgX,0,body.cgZ};
+    const auto cg=pose*localCG;
+    const Vec3 omega{body.rollRate,-body.pitchRate,yaw};
+    // World vertical contact, but springs and rigid axle articulation
+    // are measured in the rotating chassis. There is no small-angle
+    // height term that can stretch the suspension as the truck tips.
+    const float climb=speed*pose.m[2]+sway*pose.m[5];
     const float rise=dt*std::clamp(std::max(.20f*std::abs(speed),climb+1.f),2.f,8.f);
     float normalLoad=0;
-    std::array<float,4> reaction{};
+    std::array<float,4> reaction{},hubMass{},suspensionForce{},minRadius{};
+    const auto apply=[&](Vec3 arm,Vec3 force) {
+        fx+=force.x; fy+=force.y; fz+=force.z;
+        const auto m=cross(arm,force);
+        roll+=m.x; pitch-=m.y; turn+=m.z;
+    };
+    std::array<Vec3,4> guideLoads{};
     for(int a=0;a<2;++a) {
         auto& axle=axles[a];
         const float dx=longitudinal(a);
-        std::array<float,2> vertical{};
-        float axleMass=0, axleRoll=axle.inertiaTensor.m[0]+2*ShockAbsorber::momentOfInertia_kgm2;
         for(int i=0;i<2;++i) {
-            const float dy=axle.lateral(i);
+            const int j=2*a+i;
             auto& w=axle.wheels[i];
             auto& tire=w.tire;
             auto& shock=axle.shocks[i];
-            const auto road=ground[2*a+i];
-            const float hubMass=Wheel::mass_kg+Tire::mass_kg+.5f*Axle::mass_kg+ShockAbsorber::mass_kg+tire.mudMass();
-            mass+=hubMass;
-            axleMass+=hubMass;
-            axleRoll+=(hubMass-.5f*Axle::mass_kg)*lateral(i)*lateral(i)+w.inertiaTensor.m[0]+tire.inertiaTensor.m[0];
-            // Relative wheel travel about the static laden position.
-            const float attach=body.z+body.pitch*dx+body.roll*dy;
-            const float rate=w.vz-body.vz-body.pitchRate*dx-body.rollRate*dy;
+            const auto road=ground[j];
+            hubMass[j]=Wheel::mass_kg+Tire::mass_kg+.5f*Axle::mass_kg+ShockAbsorber::mass_kg+tire.mudMass();
+            mass+=hubMass[j];
+            const auto local=localHub(a,i);
+            const auto hub=pose*local;
+            const auto arm=hub-cg;
+            const auto motion=hubVelocity(pose,arm,w);
             const float preload=(1+body.cgX/dx)*body.mass_kg*g/(4*shock.springConstant_N_per_m);
-            const float spring=shock.load(preload+w.z-Tire::loadedRadius_m-attach,rate);
+            const float spring=shock.load(preload+w.hubZ-Tire::loadedRadius_m,w.hubRate);
+            w.steer=a?0:std::atan2(wheelbase*std::tan(steering),wheelbase-local.y*std::tan(steering));
+            const auto frame=axle.wheelFrame(i);
+            const auto axis=pose*frame.axis;
+            const float radius=std::hypot(Tire::outerRadius_m*std::hypot(axis.x,axis.y),
+                                          Tire::outerWidth_m*.5f*axis.z);
+            minRadius[j]=radius*(1-Tire::maxCompression_m/Tire::outerRadius_m);
+            const float z=body.z+hub.z;
             if(!w.aboveHub)
-                w.groundZ=std::min(road.height-tire.sink,std::max(w.groundZ,w.z-Tire::outerRadius_m)+rise);
-            const float normal=tire.support(w.z-w.groundZ,w.vz);
+                w.groundZ=std::min(road.height-tire.sink,std::max(w.groundZ,z-radius)+rise);
+            const float normal=tire.support(z-w.groundZ+Tire::outerRadius_m-radius,motion.z);
             normalLoad+=normal;
-            vertical[i]=normal+hydro.hubLift[2*a+i]-spring-hubMass*g;
-            fz+=spring;
-            pitch+=spring*(dx-body.cgX);
-            roll+=spring*dy;
-            w.steer=a?0:std::atan2(wheelbase*std::tan(steering),wheelbase-dy*std::tan(steering));
-            // The tire brush and mud grid operate in the horizontal plane.
-            const auto rolling=axle.wheelFrame(i).forward;
-            const float horizontal=std::sqrt(rolling.x*rolling.x+rolling.y*rolling.y);
-            const float cs=rolling.x/horizontal,sn=rolling.y/horizontal;
-            const float u=speed-yaw*dy,v=sway+yaw*dx;
-            auto force=tire.contact(soil,road,x+c*dx-s*dy,y+s*dx+c*dy,time,dt,
-                                    u*cs+v*sn,v*cs-u*sn,w.omega,c*cs-s*sn,s*cs+c*sn);
-            const float forward=cs*force.x-sn*force.y,left=sn*force.x+cs*force.y;
-            fx+=forward; fy+=left; turn+=(dx-body.cgX)*left-dy*forward;
-            reaction[2*a+i]=force.z+hydro.torque[2*a+i];
-            torque+=reaction[2*a+i];
+            const float vertical=normal+hydro.hubLift[j];
+            // Only the component parallel to the guide can compress the
+            // spring. The rest goes directly into the frame via the links.
+            suspensionForce[j]=vertical*up.z-spring;
+            guideLoads[j]=Vec3{0,0,vertical}-up*suspensionForce[j];
+            // A sidewall can slide, but cannot drive like tread. Use the
+            // tangent at the lowest point of the rotated tire.
+            const float span=std::hypot(axis.x,axis.y);
+            const float cs=span>.001f ? axis.y/span : 1.f,sn=span>.001f ? -axis.x/span : 0.f;
+            const float grip=std::clamp((span-.1f)*2,0.f,1.f);
+            const float u=motion.x+body.pitchRate*radius,v=motion.y+body.rollRate*radius;
+            const auto force=tire.contact(soil,road,x+c*hub.x-s*hub.y,y+s*hub.x+c*hub.y,time,dt,
+                                    u*cs+v*sn,v*cs-u*sn,w.omega*grip,c*cs-s*sn,s*cs+c*sn);
+            apply(arm-Vec3{0,0,radius},{cs*force.x-sn*force.y,sn*force.x+cs*force.y,0});
+            reaction[j]=Axle::resistedTorque(w,grip*force.z+hydro.torque[j],dt);
+            torque+=reaction[j];
         }
-        // A live axle heaves and rolls as one beam, coupling the hubs.
-        const float heave=(vertical[0]+vertical[1])/axleMass;
-        const float angular=(vertical[0]-vertical[1])*axle.halfSpan()/axleRoll;
-        axle.integrate(dt,heave,angular);
-        axle.stopAtGround();
     }
+    // With no external support, spring and guide loads are internal.
+    // Let the axles extend, but do not accelerate the airborne assembly
+    // with an unbalanced reaction from a droop stop.
+    if(normalLoad>0 || displaced_m3>0)
+        for(int j=0;j<4;++j) apply(pose*localHub(j/2,j%2)-cg,guideLoads[j]);
     const float brake=std::max(parking?1.f:0.f,keys.brake)*6800/diff;
     float shaftTorque=clutch*ratio+torque/diff;
     shaftTorque-=std::clamp(shaftTorque+shaftSpeed*inertia/dt,-brake,brake);
@@ -548,12 +588,11 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground,Vecto
     rpm=e.getCranckshaftRPM();
     mount=*e.getEngineBlockPose();
     const auto load=e.mountReaction();
-    fx+=load.force[0];
-    fy+=load.force[1];
-    fz+=load.force[2];
-    pitch+=(engineX-body.cgX)*load.force[2]-load.torque[1];
-    roll+=load.torque[0];
-    turn+=load.torque[2]+(engineX-body.cgX)*load.force[1];
+    apply(pose*Vec3{engineX,0,engineZ}-cg,pose*Vec3{load.force[0],load.force[1],load.force[2]});
+    const auto twist=pose*Vec3{load.torque[0],load.torque[1],load.torque[2]};
+    roll+=twist.x;
+    pitch-=twist.y;
+    turn+=twist.z;
     for(size_t i=0;i<outlets.size();++i) {
         const float flow=e.getPipeConnectionFlowRate(outlets[i]);
         tailpipeFlow[i]+=dt*12*(std::max(0.f,flow)-tailpipeFlow[i]);
@@ -581,47 +620,45 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground,Vecto
     const auto& rear=axles[1].wheels;
     const float frontSpan=axles[0].halfSpan(),rearSpan=axles[1].halfSpan();
     const float supported=std::min(mass*g,normalLoad);
-    fx-=supported*std::clamp((slope(front[0],rear[0])+slope(front[1],rear[1]))/(2*wheelbase),-.8f,.8f);
-    fy-=supported*std::clamp((slope(front[0],front[1])+slope(rear[0],rear[1]))/
+    const float gradeX=-supported*std::clamp((slope(front[0],rear[0])+slope(front[1],rear[1]))/(2*wheelbase),-.8f,.8f);
+    const float gradeY=-supported*std::clamp((slope(front[0],front[1])+slope(rear[0],rear[1]))/
                             (2*(frontSpan+rearSpan)),-.8f,.8f);
-    body.vz+=dt*fz/body.mass_kg;
-    body.z+=dt*body.vz;
-    body.pitchRate+=dt*(pitch+.84f*fx)/body.inertiaTensor.m[4];
-    body.rollRate+=dt*(roll+.84f*fy)/body.inertiaTensor.m[0];
-    body.pitch+=dt*body.pitchRate;
-    body.roll+=dt*body.rollRate;
-    // Road-plane lever arms are not a tumbling six-DOF chassis. Respect
-    // the articulation stops on dry banks as well as submerged ones.
-    const auto limit=[](float& angle,float& rate) {
-        if(std::abs(angle)<=Axle::maxRoll) return;
-        angle=std::copysign(Axle::maxRoll,angle);
-        if(rate*angle>0) rate=0;
+    apply({0,0,-.84f},{gradeX,gradeY,0});
+    const Vec3 acceleration{fx/mass,fy/mass,fz/body.mass_kg};
+    const auto inverseInertia=[&](const linearalgebra::Mat3& orientation,Vec3 m) {
+        const auto local=orientation.transpose()*m;
+        return orientation*Vec3{local.x/body.inertiaTensor.m[0],local.y/body.inertiaTensor.m[4],
+                         local.z/(body.inertiaTensor.m[8]+(mass-body.mass_kg)*3.54f)};
     };
-    limit(body.pitch,body.pitchRate);
-    limit(body.roll,body.rollRate);
-
-    // At full tire crush plus 14 cm of laden suspension jounce the
-    // frame bottoms out. Do not feed any remaining penetration back
-    // through the springs. Clip only motion into the stop, never add
-    // a separating speed or disturb horizontal motion.
-    constexpr float maxDrop=Tire::maxCompression_m-Tire::staticCompression_m+.14f;
-    float correction=0;
-    for(int a=0;a<2;++a) for(int i=0;i<2;++i) {
-        const float dx=longitudinal(a),dy=(a?rearSpan:frontSpan)*(i?-1.f:1.f);
-        const float depth=axles[a].wheels[i].groundZ-(body.z+body.pitch*dx+body.roll*dy)-maxDrop;
-        if(depth<=0) continue;
-        correction=std::max(correction,depth);
-        if(body.vz+body.pitchRate*dx+body.rollRate*dy>=0) continue;
-        body.vz=std::max(0.f,body.vz);
-        if(body.pitchRate*dx<0) body.pitchRate=0;
-        if(body.rollRate*dy<0) body.rollRate=0;
+    const auto alpha=inverseInertia(pose,{roll,-pitch,turn});
+    // Relative hub acceleration subtracts the moving guide acceleration.
+    // In free fall gravity cancels; no wheel is pinned to the terrain.
+    for(int a=0;a<2;++a) {
+        auto& axle=axles[a];
+        float vertical[2];
+        float axleRoll=axle.inertiaTensor.m[0]+2*ShockAbsorber::momentOfInertia_kgm2;
+        for(int i=0;i<2;++i) {
+            const int j=2*a+i;
+            const auto arm=pose*localHub(a,i)-cg;
+            const auto guide=acceleration+cross(alpha,arm)+cross(omega,cross(omega,arm));
+            vertical[i]=suspensionForce[j]-hubMass[j]*(g*up.z+dot(guide,up));
+            const auto& w=axle.wheels[i];
+            axleRoll+=(hubMass[j]-.5f*Axle::mass_kg)*lateral(i)*lateral(i)+w.inertiaTensor.m[0]+w.tire.inertiaTensor.m[0];
+        }
+        axle.integrate(dt,(vertical[0]+vertical[1])/(hubMass[2*a]+hubMass[2*a+1]),
+                          (vertical[0]-vertical[1])*axle.halfSpan()/axleRoll);
     }
-    body.z+=correction;
-    yaw+=dt*turn/(body.inertiaTensor.m[8]+(mass-body.mass_kg)*3.54f);
-    speed+=dt*(fx/mass+yaw*sway);
-    sway+=dt*(fy/mass-yaw*speed);
+    body.vz+=dt*acceleration.z;
+    body.rollRate+=dt*alpha.x;
+    body.pitchRate-=dt*alpha.y;
+    yaw+=dt*alpha.z;
+    speed+=dt*acceleration.x;
+    sway+=dt*acceleration.y;
     if(braking && std::hypot(speed,sway)<.06f && std::abs(yaw)<.04f) speed=sway=yaw=0;
     if(blocked) {
+        planar_contact::tip(ledgeNormal,speed,sway,(body.cgZ-Tire::loadedRadius_m)*up.z,
+                            body.mass_kg,body.inertiaTensor.m[0],body.inertiaTensor.m[4],
+                            body.rollRate,body.pitchRate);
         planar_contact::slide(ledgeNormal,speed,sway);
         const float separating=std::max(0.f,speed*ledgeNormal.x+sway*ledgeNormal.y);
         for(int i=0;i<4;++i) if(ground[i].blocked) {
@@ -629,11 +666,100 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground,Vecto
             planar_contact::limitTurn(lever,separating,yaw);
         }
     }
-    heading=std::remainder(heading+dt*yaw,6.2831853f);
+    const float angle=vehicle_rotation::advance(dt,heading,body.roll,body.pitch,body.rollRate,body.pitchRate,yaw);
+    const float cs=std::cos(angle),sn=std::sin(angle);
+    const auto nextPose=tilt();
+    const auto nextCG=nextPose*localCG;
+    // Keep the centre of mass on its trajectory, not the unladen ground
+    // datum used to author the coachwork.
+    const float du=dt*speed+cg.x-cs*nextCG.x+sn*nextCG.y;
+    const float dv=dt*sway+cg.y-sn*nextCG.x-cs*nextCG.y;
+    body.z+=dt*body.vz+(cg.z-nextCG.z);
+    const float forward=cs*speed+sn*sway;
+    sway=cs*sway-sn*speed;
+    speed=forward;
+
+    // Project penetrations out without turning them into launch velocity.
+    // Let the suspension use its jounce travel before a hard chassis stop.
+    float correction=0;
+    // On a catastrophic impact the excess energy goes into crushing
+    // the casing/coachwork, not a spring or a catapulting corner impulse.
+    // Only at actual hard contact, never during the fall.
+    const auto absorbCrush=[&] {
+        constexpr float crushSpeed=4.f;
+        if(body.vz>=-crushSpeed) return;
+        body.vz=-crushSpeed;
+        for(auto& axle:axles) for(auto& w:axle.wheels)
+            w.hubRate=std::clamp(w.hubRate,-crushSpeed,crushSpeed);
+    };
+    const auto support=[&](Vec3 r) {
+        const float vz=body.vz+body.pitchRate*r.x+body.rollRate*r.y;
+        if(vz>=0) return 0.f;
+        const Vec3 lever{r.y,-r.x,0};
+        const auto spin=inverseInertia(nextPose,lever);
+        const float push=-vz/(1/body.mass_kg+dot(lever,spin));
+        body.vz+=push/body.mass_kg;
+        body.rollRate+=push*spin.x;
+        body.pitchRate-=push*spin.y;
+        yaw+=push*spin.z;
+        return push;
+    };
+    const float guideZ=nextPose.m[8];
+    for(int j=0;j<4;++j) {
+        auto& w=axles[j/2].wheels[j%2];
+        constexpr float top=Tire::loadedRadius_m+.14f,bottom=Tire::loadedRadius_m-.22f;
+        w.hubZ=std::clamp(w.hubZ,bottom,top);
+        if(w.hubZ==top) w.hubRate=std::min(0.f,w.hubRate);
+        if(w.hubZ==bottom) w.hubRate=std::max(0.f,w.hubRate);
+        const auto hub=nextPose*localHub(j/2,j%2);
+        float depth=w.groundZ+minRadius[j]-body.z-hub.z;
+        if(depth<=0) continue;
+        absorbCrush();
+        const auto r=hub-nextCG;
+        const float vz=body.vz+body.pitchRate*r.x+body.rollRate*r.y;
+        if(guideZ>.25f) {
+            const float jounce=std::min(top-w.hubZ,depth/guideZ);
+            w.hubZ+=jounce;
+            depth-=jounce*guideZ;
+            if(w.hubZ<top) {
+                w.hubRate=std::max(w.hubRate,-vz/guideZ);
+                continue;
+            }
+            w.hubRate=0;
+        }
+        correction=std::max(correction,depth);
+        if(guideZ<.87f) support(r);
+        else if(vz<0) {
+            body.vz=std::max(0.f,body.vz);
+            if(body.pitchRate*r.x<0) body.pitchRate=0;
+            if(body.rollRate*r.y<0) body.rollRate=0;
+        }
+    }
+    if(probingShell) {
+        // Inelastic point contacts on the side, ends and roof. The impulse
+        // changes both heave and spin, so the body can rock onto a new face.
+        float impulse=0;
+        for(size_t j=0;j<shellGround.size();++j) {
+            auto point=shell[j/2];
+            if(j%2) point.y=-point.y;
+            const auto p=nextPose*point;
+            const float depth=shellGround[j]-body.z-p.z;
+            if(depth<0) continue;
+            correction=std::max(correction,depth);
+            absorbCrush();
+            impulse+=support(p-nextCG);
+        }
+        const float friction=.48f*impulse/mass;
+        const float drag=std::max(0.f,1-friction/std::max(.001f,std::hypot(speed,sway)));
+        speed*=drag;
+        sway*=drag;
+        yaw-=std::clamp(yaw,-friction*.5f,friction*.5f);
+    }
+    body.z+=correction;
     // Keep slow tangential travel even far from the local origin, where
     // one 2 ms step can be smaller than a float coordinate increment.
-    const float dx=dt*(c*speed-s*sway)+travelRemainder.x;
-    const float dy=dt*(s*speed+c*sway)+travelRemainder.y;
+    const float dx=c*du-s*dv+travelRemainder.x;
+    const float dy=s*du+c*dv+travelRemainder.y;
     const float nextX=x+dx,nextY=y+dy;
     travelRemainder={dx-(nextX-x),dy-(nextY-y)};
     x=nextX;
@@ -642,17 +768,35 @@ void Car::step(float dt, Controls keys, const std::array<Ground,4>& ground,Vecto
 
 bool Car::resolveBarriers(std::span<const Barrier> barriers) {
     // Bumper to tailboard, including the tray overhang beyond the tires.
-    constexpr planar_contact::Footprint chassis{-.21f,2.97f,1.08f};
+    // Project the whole box continuously: never switch collision shapes
+    // mid-roll. The authoring origin swings away from a guard as the
+    // side of the cab rolls into it.
+    const auto pose=tilt();
+    // The full-length box starts at the underframe, not tire contact.
+    // Rotating a box down to the road would bury its downhill corner
+    // and make the uphill bumper strike piers underneath the deck.
+    constexpr float base=.45f,roof=2.44f;
+    const auto centreOffset=pose*Vec3{-.21f,0,.5f*(base+roof)};
+    const auto extent=[&](int row) {
+        return 2.97f*std::abs(pose.m[row])+1.08f*std::abs(pose.m[row+3])+.5f*(roof-base)*std::abs(pose.m[row+6]);
+    };
+    const planar_contact::Footprint chassis{centreOffset.x,extent(0),extent(1)};
+    const float side=centreOffset.y;
+    const float bottom=body.z+centreOffset.z-extent(2);
+    const float top=body.z+centreOffset.z+extent(2);
     const Vector2 forward{std::cos(heading),std::sin(heading)};
     // A second wall may become active after separating from the first.
     for(int pass=0;pass<3;++pass) {
-        const auto hit=planar_contact::deepest(barriers,chassis,{x,y},forward,body.z,body.z+2.42f);
+        const Vector2 centre{x-side*forward.y,y+side*forward.x};
+        const auto hit=planar_contact::deepest(barriers,chassis,centre,forward,bottom,top);
         if(hit.depth<=0) return pass!=0;
         x+=hit.normal.x*(hit.depth+.002f);
         y+=hit.normal.y*(hit.depth+.002f);
         const auto n=planar_contact::localNormal(hit.normal,forward);
         const float inward=-(n.x*speed+n.y*sway+planar_contact::lever(chassis,n)*yaw);
         vegetationImpact.record(hit,inward,body.mass_kg);
+        planar_contact::tip(n,speed,sway,(body.cgZ-.68f)*pose.m[8],body.mass_kg,
+                            body.inertiaTensor.m[0],body.inertiaTensor.m[4],body.rollRate,body.pitchRate);
         planar_contact::slide(n,speed,sway);
         planar_contact::limitTurn(planar_contact::lever(chassis,n),std::max(0.f,n.x*speed+n.y*sway),yaw);
     }

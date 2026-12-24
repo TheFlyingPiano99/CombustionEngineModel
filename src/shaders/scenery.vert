@@ -31,6 +31,9 @@ float bearing(vec2 axis,float yaw) {
     return fract((angle-yaw)*.15915494309)*8.;
 }
 void projectVertex() {
+    // In the relative camera pass grass already expanded from a
+    // camera-relative patch, before adding any centimetre-sized offsets.
+    if(camera.eye.w==0. && scenePass!=3u) worldPosition-=camera.eye.xyz;
     vec3 local=camera.eye.w<0. ? worldPosition-camera.eye.xyz : worldPosition;
     vec4 clip=camera.viewProjection*vec4(local,1);
     gl_Position=vec4(clip.x,-clip.y,clip.z,clip.w);
@@ -185,8 +188,10 @@ void grass(bool card) {
     cover*=1.-smoothstep(.73*spanSquared,3.*spanSquared,dot(elevationDelta,elevationDelta));
     float z=sizeTint.x*(1.-max(uv.x,uv.y))+sizeTint.z*min(uv.x,uv.y)
            +abs(uv.x-uv.y)*(uv.x>uv.y ? sizeTint.y : sizeTint.w);
-    vec3 root=vec3(positionAngle.xy+span*unit*uv,z);
-    vec3 eye=(camera.eye.xyz-root)/unit;
+    vec3 patchEye=vec3(positionAngle.xy,z)-camera.eye.xyz;
+    vec3 offset=vec3(span*unit*uv,0.);
+    vec3 eye=-(patchEye+offset)/unit;
+    vec3 root=(camera.eye.w==0. ? patchEye : vec3(positionAngle.xy,z))+offset;
     float d=length(eye);
     float seed=fract(normal.z+hash.z);
     float reach=length(camera.vehicle.zw);
@@ -250,15 +255,18 @@ void grass(bool card) {
         vec2 q=uv+(right*(.5*width*normal.x)+shift)/span;
         float ground=sizeTint.x*(1.-max(q.x,q.y))+sizeTint.z*min(q.x,q.y)
                     +abs(q.x-q.y)*(q.x>q.y ? sizeTint.y : sizeTint.w);
-        worldPosition=vec3(root.xy+unit*(x+shift),ground+unit*(h*rise-.006));
+        worldPosition=root+vec3(unit*(x+shift),(ground-z)+unit*(h*rise-.006));
         worldNormal=vec3(bearing(eye.xy,yaw),.5*width*unit,.5*h*unit);
         buildingID=floatBitsToUint(yaw);
         surfaceColor=vec4(.5+.5*normal.x,1.-t,material.x+.5*tint,pitch);
     } else {
         worldPosition=root+unit*(vec3(x,-.018)+up*h*rise);
         worldNormal=normalize(vec3(-bend*.65+lean*.27,1.));
+        // A negative side coordinate distinguishes ribbons from cards.
+        // Its derivative measures the projected width without a new varying.
+        cardGrid.x=.96*tint;
         tint*=.77+.38*fract(seed*7.);
-        surfaceColor=vec4(t,seed,tint,-4.75);
+        surfaceColor=vec4(t,seed,tint,.5*normal.x-2.);
     }
     projectVertex();
 }
@@ -371,12 +379,71 @@ void railway() {
     projectVertex();
 }
 
+// Shared ring at either end of the sweep (bridge_surface.hpp). Decode
+// the half-turn separately so a reversed approach has identical corners.
+void bridgeRing(vec4 ring,out vec3 p,out vec3 n) {
+    uint bits=floatBitsToUint(ring.w);
+    float angle=float(bits&1023u)*(3.14159265359/1024.);
+    vec2 d=vec2(cos(angle),sin(angle))*((bits&1024u)==0u ? 1. : -1.);
+    vec2 side=vec2(-d.y,d.x);
+    float y=position.y*float((bits>>11u)&1023u)*.01;
+    vec2 slope=(vec2((bits>>21u)&31u,bits>>26u)-16.)*.008;
+    p=ring.xyz+camera.wind.w*vec3(side*y,position.z+y*slope.y);
+    n=vec3(d*(normal.x-normal.z*slope.x)+side*(normal.y-normal.z*slope.y),normal.z);
+}
+// Match Masonry::edge. Interpolate the arch coordinates, not the
+// polar angle: radial joints then converge on the true spring centre.
+void masonryEdge(vec4 edge) {
+    uint bits=floatBitsToUint(edge.w);
+    float drop=.004*float(bits&4095u);
+    float s=float((bits>>12u)&1023u)-500.;
+    float radius=.01*(float(bits>>22u)-4.);
+    vec2 arc=vec2(0.);
+    if(radius>0.) {
+        float angle=clamp(s,-400.,400.)*(3.14159265359/800.);
+        arc=radius*vec2(sin(angle),cos(angle));
+        arc.x+=.01*(s-clamp(s,-400.,400.));
+    }
+    worldPosition=edge.xyz+vec3(0.,0.,position.z*drop*camera.wind.w);
+    vec2 d=sizeTint.xy-positionAngle.xy;
+    worldNormal=vec3(vec2(d.y,-d.x)/max(.000001,length(d)),0.);
+    // The radius is constant over the entire face. Keep the third
+    // interpolant for the course height relative to the road edge.
+    cardGrid.x=radius;
+    float offset=radius==0. ? .01*(s+500.) : 0.;
+    surfaceColor=vec4(arc+vec2(0.,(1.+position.z)*drop),position.z*drop-offset,-7.);
+    projectVertex();
+}
+void bridgeSweep() {
+    vec3 a,b,na,nb;
+    bridgeRing(positionAngle,a,na);
+    bridgeRing(sizeTint,b,nb);
+    worldPosition=mix(a,b,position.x);
+    worldNormal=normalize(mix(na,nb,position.x));
+    surfaceColor=vec4(material.rgb,material.a==-27. ? -3.375 : 0.);
+    if(material.a==-30.) {
+        // The underside follows the circular opening, not the road grade.
+        vec3 span=sizeTint.xyz-positionAngle.xyz;
+        float run=max(.000001,length(span.xy));
+        worldNormal=normalize(vec3(span.xy*(span.z/run),-run));
+    }
+    if(material.a==-31.) {
+        // Coping and parapet use the same stone finish as the spandrel.
+        vec2 axis=abs(sizeTint.xy-positionAngle.xy);
+        float along=axis.x>axis.y ? worldPosition.x : worldPosition.y;
+        surfaceColor=vec4(along/camera.wind.w,position.z,position.y*.22,-7.25);
+    }
+    projectVertex();
+}
+
 void main() {
     buildingID=0u;
     buildingSlot=-1;
     cardGrid=vec3(0.);
     if(scenePass==5u) { attachedLeaf(); return; }
     if(material.a==-4.375) { fallingLeaf(); return; }
+    if(material.a==-29.) { masonryEdge(position.x==0. ? positionAngle : sizeTint); return; }
+    if(material.a<=-27.) { bridgeSweep(); return; }
     if(material.a==-26.) { railway(); return; }
     if(material.a<=-23.) { roadSign(); return; }
     if(material.a==-22.) {
@@ -463,7 +530,6 @@ void main() {
             p.z+=p.x*sizeTint.w;
             tint=1.;
         }
-        if(material.a==-9.5) tint=1.; // ungraded stone arch below the sloping spandrel
         if(house || tower || foundation) {
             buildingID=uint(elevated ? -1.-sizeTint.w : sizeTint.w) | (elevated ? 1u<<22 : 0u);
             tint=.88+.24*float(buildingID&1023u)/1023.;
@@ -546,7 +612,8 @@ void main() {
             // Ray/plane intersection in reciprocal depth. Both reversed-Z
             // frusta use clip.z = A*clip.w + B. The correction is affine
             // on the quad, preserving interpolation and early depth tests.
-            float B=(camera.viewProjection*vec4(camera.eye.xyz,1.)).z;
+            float B=camera.eye.w==0. ? camera.viewProjection[3].z :
+                    (camera.viewProjection*vec4(camera.eye.xyz,1.)).z;
             gl_Position.z+=B*(support-dot(plane,surfaceColor.xyz))/max(range-support,.25*range);
             return;
         }

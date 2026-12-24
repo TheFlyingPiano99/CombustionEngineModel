@@ -141,7 +141,7 @@ void rasterPlant(std::span<const PlantVertex> mesh,Texel* dst,float angle,float 
                 if(depth<=z && (shadow || v.survival<=persistence)) continue;
                 float value=1;
                 if(blade) {
-                    const auto texel=[](float a){return std::clamp(int(Atlas::side*a),0,Atlas::side-1);};
+                    const auto texel=[](float a){return std::clamp(int(Atlas::leafSide*a),0,Atlas::leafSide-1);};
                     const auto sample=sheet[v.sheet*Atlas::side+texel(u)+texel(t)*leaf_art::row];
                     if(!sample.a) continue;
                     if(!shadow) persistence=std::max(persistence,v.survival);

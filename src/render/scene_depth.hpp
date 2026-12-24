@@ -48,6 +48,13 @@ namespace scene_depth {
         return vp;
     }
 
+    // For positions already relative to the eye. Do not recover the
+    // reverse-Z constant by multiplying a rounded VP by a distant eye.
+    inline Matrix eyeRelative(Matrix vp,float nearPlane,float farPlane) {
+        vp.m12=vp.m13=vp.m15=0;
+        return projection(vp,nearPlane,farPlane);
+    }
+
     // Lights still use conventional depth. Their receiver matrices stay in
     // [-w,w]; convert only the push constants sent to the caster shaders.
     inline float16 shadow(float16 vp) {

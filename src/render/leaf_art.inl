@@ -3,7 +3,7 @@
 // The actual aspect ratio and orientation come from the leaf instance.
 namespace leaf_art {
 using namespace foliage;
-constexpr int side=Atlas::side,row=side*Atlas::planes;
+constexpr int side=Atlas::leafSide,row=Atlas::side*Atlas::planes;
 float outline(Species s,float t) {
     const float arc=std::sqrt(std::max(0.f,4*t*(1-t)));
     const float tooth=std::abs(std::remainder(15*t,1.f));

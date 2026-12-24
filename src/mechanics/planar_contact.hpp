@@ -28,6 +28,21 @@ inline void slide(Vector2 n,float& vx,float& vy) {
     vy+=inward*n.y-drag*n.x;
 }
 
+// A normal stop below the CG (bumper, waterline) can trip a vehicle.
+// Use the effective mass at that height. Separating, tangential and
+// overlap-only contacts must never feed energy back into the tumble.
+inline void tip(Vector2 n,float vx,float vy,float arm,float mass,float ix,float iy,
+                float& rollRate,float& pitchRate) {
+    const float inward=-(n.x*vx+n.y*vy);
+    if(inward<=0 || mass<=0) return;
+    const float separating=arm*(n.x*pitchRate+n.y*rollRate);
+    const float closing=inward-std::max(0.f,separating);
+    if(closing<=0) return;
+    const float impulse=closing/(1/mass+arm*arm*(n.x*n.x/iy+n.y*n.y/ix));
+    rollRate+=impulse*arm*n.y/ix;
+    pitchRate+=impulse*arm*n.x/iy;
+}
+
 // Only constrain rotation if it drives the contact point farther in.
 // The lever is the signed moment arm of the outward normal about the body.
 inline void limitTurn(float lever,float separating,float& yaw) {

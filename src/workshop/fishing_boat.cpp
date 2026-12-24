@@ -1,4 +1,5 @@
 #include "workshop/fishing_boat.hpp"
+#include "mechanics/vehicle_rotation.hpp"
 #include "editor/engine_document.hpp"
 #include <numbers>
 
@@ -300,8 +301,10 @@ void FishingBoat::stepHull(float dt, float paddle) {
         addedYaw+=entrained*centre.x*centre.x;
         wetted+=planArea;
     };
-    // Subdivide the actual exterior once, retaining its exact winding
-    // and seams. Long chine panels must not skip whole water cells.
+    // Close the pressure envelope at the sheer. Normally dry, this models
+    // trapped air when capsized. Without it an inverted hull has only
+    // downward pressure on its bottom and accelerates deeper indefinitely.
+    // Subdivide once so long panels cannot skip whole water cells.
     static const auto elements=[] {
         std::vector<LaunchHull::Panel> result;
         const auto split=[&](auto& self,LaunchHull::Panel p)->void {
@@ -317,9 +320,19 @@ void FishingBoat::stepHull(float dt, float paddle) {
             self(self,{ab,bc,ca,p.finish});
         };
         for(const auto& p:LaunchHull::panels()) if(p.exterior()) split(split,p);
+        for(size_t i=1;i<std::size(LaunchHull::lines);++i) {
+            const auto a=LaunchHull::lines[i-1],b=LaunchHull::lines[i];
+            const Vector3 portA{a.x,a.width,a.sheer},portB{b.x,b.width,b.sheer};
+            const Vector3 starA{a.x,-a.width,a.sheer},starB{b.x,-b.width,b.sheer};
+            split(split,{starA,starB,portB,LaunchHull::Finish::cover});
+            split(split,{starA,portB,portA,LaunchHull::Finish::cover});
+        }
         return result;
     }();
+    bool wetRail=false;
     for (const auto& panel : elements) {
+        // The virtual cover is last. Skip its probes at normal trim.
+        if(panel.finish==LaunchHull::Finish::cover && !wetRail) break;
         const Vertex points[]{vertex(panel.a),vertex(panel.b),vertex(panel.c)};
         Vertex wet[4];
         int n=0;
@@ -330,6 +343,7 @@ void FishingBoat::stepHull(float dt, float paddle) {
             if (v.depth>0) wet[n++]=v;
             prev=v;
         }
+        if(n && panel.finish==LaunchHull::Finish::rail) wetRail=true;
         for (int i=2;i<n;++i) loadPanel(wet[0],wet[i-1],wet[i]);
     }
 
@@ -347,11 +361,10 @@ void FishingBoat::stepHull(float dt, float paddle) {
     pitchRate-=dt*moment.y/(hull.pitchInertia+1.25f*addedHeave);
     yaw+=dt*moment.z/(hull.yawInertia+addedYaw);
     heave+=dt*heaveRate;
-    roll+=dt*rollRate;
-    pitch+=dt*pitchRate;
+    const float turn=vehicle_rotation::advance(dt,heading,roll,pitch,rollRate,pitchRate,yaw);
     speed+=dt*force.x/(mass*1.05f);
     sway+=dt*force.y/(mass+addedSway);
-    const float turn=yaw*dt, cs=std::cos(turn), sn=std::sin(turn);
+    const float cs=std::cos(turn), sn=std::sin(turn);
     const auto newCg=Vector3Transform(hull.cg,attitude());
     const float du=speed*dt+cg.x-cs*newCg.x+sn*newCg.y;
     const float dv=sway*dt+cg.y-sn*newCg.x-cs*newCg.y;
@@ -365,6 +378,5 @@ void FishingBoat::stepHull(float dt, float paddle) {
     const float forward=speed*cs+sway*sn;
     sway=sway*cs-speed*sn;
     speed=forward;
-    heading=std::remainder(heading+turn,2*pi);
 }
 }

@@ -1143,7 +1143,7 @@ namespace {
                     [](Settings& s, EngineControlInput&, float v) { s.scenery.trees_m=v; }, 100},
                 {DialogKind::slider, "3D TREES", format("%.0f M", settings.scenery.treeMesh_m),
                     settings.scenery.treeMesh_m, 0, 1000,
-                    [](Settings& s, EngineControlInput&, float v) { s.scenery.treeMesh_m=v; }, 25},
+                    [](Settings& s, EngineControlInput&, float v) { s.scenery.treeMesh_m=v; }, 50},
                 {DialogKind::slider, "BUILDING RANGE", format("%.0f M", settings.scenery.buildings_m),
                     settings.scenery.buildings_m, 0, view_settings::Scenery::maxBuilding_m,
                     [](Settings& s, EngineControlInput&, float v) { s.scenery.buildings_m=v; }, 100},

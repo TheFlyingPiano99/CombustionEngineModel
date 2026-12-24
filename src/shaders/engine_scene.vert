@@ -14,10 +14,12 @@ layout(location = 4) flat out int buildingSlot;
 layout(location = 5) flat out vec3 cardGrid;
 
 void main() {
-    vec3 local=camera.eye.w<0. ? position-camera.eye.xyz : position;
+    vec3 local=camera.eye.w<=0. ? position-camera.eye.xyz : position;
     vec4 clip = camera.viewProjection * vec4(local, 1.0);
     gl_Position = vec4(clip.x, -clip.y, clip.z, clip.w);
-    worldPosition = position;
+    // Interpolate small offsets while travelling. Adjacent ground pixels
+    // can be much closer together than the ULP of the absolute position.
+    worldPosition = camera.eye.w==0. ? local : position;
     worldNormal = normal;
     surfaceColor = material;
     buildingID = 0u;

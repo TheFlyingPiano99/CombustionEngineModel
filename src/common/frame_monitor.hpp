@@ -16,7 +16,7 @@ namespace performance {
         Clock::time_point next{};
         float scale=1;
     public:
-        static constexpr float maxScale=1.10f;
+        static constexpr float minScale=.20f,maxScale=1.10f;
         float quality() const { return scale; }
         void restartWindow() { frames.clear(); }
         void presented(float minimumFps, Clock::time_point now=Clock::now()) {
@@ -33,7 +33,7 @@ namespace performance {
             constexpr double recoveryFps=60;
             if(fps<minimumFps) {
                 const double deficit=(minimumFps-fps)/minimumFps;
-                scale=std::max(.20f,scale-float(std::min(.05,.08*deficit)));
+                scale=std::max(minScale,scale-float(std::min(.05,.08*deficit)));
             } else if(fps>recoveryFps) {
                 const double surplus=(fps-recoveryFps)/recoveryFps;
                 scale=std::min(maxScale,scale+float(std::min(.025,.04*surplus)));

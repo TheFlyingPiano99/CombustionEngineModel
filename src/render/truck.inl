@@ -3,7 +3,7 @@ Vector3 EngineScene::truckPosition() const {
 }
 
 namespace {
-bool routeAt(const world::MapTile& tile,Vector2 p,float clearance=0,bool* onRoute=nullptr) {
+bool routeAt(const world::MapTile& tile,Vector2 p,float clearance,bool* onRoute,float bank) {
     using Routes=world::mvt::Routes;
     using Tile=world::MapTile;
     const auto& data=tile.transport;
@@ -21,14 +21,23 @@ bool routeAt(const world::MapTile& tile,Vector2 p,float clearance=0,bool* onRout
     }
     unsigned bin=data[(y/4)*Tile::bins+x/4];
     float scale=std::bit_cast<float>(data[Routes::header-2]);
+    // The map's metres/pixel is measured eastward. On WGS-84, one
+    // Mercator pixel north is M/N times as long (also in transportation).
+    const float relative=std::ldexp(scale/9.55462854f,tile.key.zoom-13);
+    const float north=1-.00669438f*relative*relative;
     for(unsigned i=0;i<(bin&255);++i) {
         unsigned at=data[(bin>>8)+i],flags=data[at+2];
         const bool soft=(flags&(256|Routes::soft))!=0;
         if(!onRoute && clearance==0 && soft && !paved) continue;
         auto a=Routes::unpack(data[at]),b=Routes::unpack(data[at+1]);
         Vector2 d{b.x-a.x,b.y-a.y},q{p.x-a.x,p.y-a.y};
+        const bool air=flags&(Routes::taxi|Routes::runway);
+        if(!air) { q.y*=north; d.y*=north; }
         float t=std::clamp(Vector2DotProduct(q,d)/std::max(.0001f,Vector2LengthSqr(d)),0.f,1.f);
-        if(Vector2Distance(q,Vector2Scale(d,t))*scale<=(flags&255)*.5f+clearance) {
+        // Width is measured across the tilted surface, not its map projection.
+        const float radius=.5f*(flags&255);
+        const float width=air || bank==0 ? radius : terrain::RoadGrade::Bank{0,bank,radius}.projected();
+        if(Vector2Distance(q,Vector2Scale(d,t))*scale<=width+clearance) {
             if(onRoute) *onRoute=true;
             if(clearance>0 || !soft) return true;
             paved=false;
@@ -42,7 +51,8 @@ bool routeAt(const world::MapTile& tile,Vector2 p,float clearance=0,bool* onRout
 Car::Ground EngineScene::truckSurface(float x,float y) const {
     using Ground=Car::Ground;
     const auto pos=meters(x,y,0);
-    const float h=terrainHeightAt(pos)/unitsPerMeter;
+    float crossSlope=0;
+    const float h=groundHeight(pos,&crossSlope)/unitsPerMeter;
     const bool sheltered=renderWorkshop && !remoteFlight() && x>=hall.aft_m &&
                          x<=hall.fore_m && std::abs(y)<=hall.halfWidth_m;
     const float rain=sheltered ? 0.f : groundRain.film;
@@ -54,15 +64,9 @@ Car::Ground EngineScene::truckSurface(float x,float y) const {
     float support=h;
     bool onDeck=false;
     for(const auto& deck:truckDecks) {
-        const auto& p=deck.positionAngle;
-        const auto& size=deck.sizeTint;
-        float dx=pos.x-p.x,dy=pos.y-p.y;
-        if(std::abs(dx)>size.x+size.y || std::abs(dy)>size.x+size.y) continue;
-        float c=std::cos(p.w),s=std::sin(p.w),along=dx*c+dy*s;
-        float top=(p.z+size.z+along*size.w)/unitsPerMeter;
-        if(std::abs(along)<=size.x && std::abs(dy*c-dx*s)<=size.y &&
-           top<=truck.body.z+1.2f && top>=support) {
-            support=top;
+        const auto top=deck.height({x,y});
+        if(top && *top<=truck.body.z+1.2f && *top>=support) {
+            support=*top;
             onDeck=true;
         }
     }
@@ -86,7 +90,7 @@ Car::Ground EngineScene::truckSurface(float x,float y) const {
                 vegetated=cover==Tile::grass || cover==Tile::trees;
             }
         }
-        return routeAt(*tile,p,0,&onRoute);
+        return routeAt(*tile,p,0,&onRoute,crossSlope);
     };
     float bank;
     if(const float depth=bottomDepth(geo,bank);depth>0) return {h-depth,1,false,false,depth,true,1};
@@ -142,8 +146,7 @@ void EngineScene::buildTruck(Mesh& mesh) {
     const auto& b=t.body;
     constexpr auto paint=Coachwork::green,trim=Coachwork::brass,iron=Coachwork::iron;
     constexpr Vector4 earth{.225f,.119f,.058f,0};
-    const auto yaw=MatrixRotateZ(t.heading);
-    const auto tilt=MatrixMultiply(MatrixRotateX(b.roll),MatrixRotateY(-b.pitch));
+    // Suspension coordinates are chassis-local, including while inverted.
     const auto attitude=truckAttitude(t);
     auto place=[&](size_t first,Matrix turn,Vector3 position) {
         for(size_t i=first;i<mesh.size();++i) {
@@ -228,23 +231,15 @@ void EngineScene::buildTruck(Mesh& mesh) {
         const float span=axle.halfSpan();
         bar({dx,span,axle.heightAt(span)},{dx,-span,axle.heightAt(-span)},.064f,iron);
         bar({dx,.14f,axle.heightAt(.14f)},{dx,-.14f,axle.heightAt(-.14f)},.161f,iron);
-        const auto chassis=[&](Vector3 local) {
-            return Vector3Add(Vector3Transform(local,tilt),{0,0,b.z});
-        };
-        bar(chassis({0,0,.68f}),{dx,0,z},.046f,steel);
+        bar({0,0,.68f},{dx,0,z},.046f,steel);
         for(int i=0;i<2;++i) {
             const float dy=i ? -.37f : .37f;
             const float seat=axle.lateral(i)*.76f;
-            const Vector3 hub{dx,seat,axle.heightAt(seat)};
-            // Limit only the visible hardware, never the wheel travel. Clip
-            // against the *tilted* chassis underside even at full bump.
-            auto lower=Vector3Transform(Vector3Subtract(hub,{0,0,b.z}),MatrixTranspose(tilt));
-            lower.z=std::min(lower.z,.625f);
-            auto foot=chassis(lower);
+            const Vector3 foot{dx,seat,std::min(.625f,axle.heightAt(seat))};
             for(float end:{-1.f,1.f})
-                bar(foot,chassis({dx+end*.59f,dy,.68f}),.034f,steel);
-            auto eye=chassis({dx+.14f,dy,.64f});
-            bar(eye,chassis({dx+.14f,dy,.695f}),.048f,iron);
+                bar(foot,{dx+end*.59f,dy,.68f},.034f,steel);
+            const Vector3 eye{dx+.14f,dy,.64f};
+            bar(eye,{dx+.14f,dy,.695f},.048f,iron);
             const float length=Vector3Distance(foot,eye);
             if(length>.005f) {
                 auto collar=Vector3Lerp(foot,eye,std::min(.72f,.30f/length));
@@ -252,20 +247,19 @@ void EngineScene::buildTruck(Mesh& mesh) {
                 bar(collar,eye,.023f,steel);
             }
         }
-        place(first,yaw,{t.x,t.y,0});
+        place(first,attitude,{t.x,t.y,b.z});
         for(int i=0;i<2;++i) {
             const auto& w=axle.wheels[i];
             const auto& tire=w.tire;
             float side=i?-1.f:1.f;
-            const float y=axle.lateral(i);
-            const auto offset=Vector3Transform({dx,y,axle.heightAt(y)},yaw);
-            const auto centre=Vector3Add({t.x,t.y,0},offset);
+            const auto p=t.hubPosition(a,i);
+            const Vector3 centre{p.x,p.y,p.z};
             const auto [forward,axis,up]=axle.wheelFrame(i);
             const Matrix wheel{forward.x,axis.x,up.x,0,
                                forward.y,axis.y,up.y,0,
                                forward.z,axis.z,up.z,0,
                                0,0,0,1};
-            const auto turn=MatrixMultiply(wheel,yaw);
+            const auto turn=MatrixMultiply(wheel,attitude);
             first=mesh.size();
             float mud=tire.mudDepth_m/Tire::treadDepth_m;
             Vector4 tread{.056f+.24f*mud,.053f+.114f*mud,.049f+.035f*mud,0};
@@ -289,7 +283,7 @@ void EngineScene::buildTruck(Mesh& mesh) {
                     {.017f,.012f,.017f},trim,MatrixRotateY(angle));
             }
             place(first,turn,centre);
-            if(t.driving && tire.sink>.009f && tire.slip>.4f &&
+            if(t.driving && tire.normal>0 && tire.sink>.009f && tire.slip>.4f &&
                !(t.water && mappedWater(centre.x,centre.y).value_or(false))) {
                 first=mesh.size();
                 for(int j=0;j<6;++j) {

@@ -152,6 +152,24 @@ int main(int argc,char** argv) try {
         for(int i=0;i<15;++i) reverse.advance(.04f,{.backPaddle=true});
         require(reverse.y<-.01f,"Back rowing must let the launch pull away from shore");
     }
+    {
+        Boat capsize;
+        capsize.install(d);
+        capsize.board();
+        capsize.heave=5;
+        capsize.pitchRate=5;
+        for(int i=0;i<32;++i) capsize.advance(.02f,{});
+        require(Vector3Transform({0,0,1},capsize.rotation()).z<-.99f,
+                "The launch must pitch through vertical without a stop");
+        capsize.pitch=capsize.pitchRate=0;
+        capsize.roll=3.12f;
+        capsize.rollRate=1;
+        capsize.heave=capsize.heaveRate=0;
+        for(int i=0;i<150;++i) capsize.advance(.02f,{});
+        require(Vector3Transform({0,0,1},capsize.rotation()).z<-.7f &&
+                std::abs(capsize.heave)<1 && std::abs(capsize.heaveRate)<1,
+                "A capsized hull should remain afloat without snapping upright");
+    }
     b.install(d);
     auto bench=d.assemble(d.design);
     bench.setStarterEngaged(true);

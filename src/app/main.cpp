@@ -38,10 +38,11 @@
 #include <future>
 
 namespace {
-    bool downloadLimited(const std::string& url, std::string& body,std::size_t limit) {
+    bool downloadLimited(const std::string& url, std::string& body,std::size_t limit,
+                         std::stop_token token={}) {
         body.clear();
         return workshop_radio::download(url, {
-            [] { return false; },
+            [token] { return token.stop_requested(); },
             [&body,limit](workshop_radio::Bytes bytes) {
                 if (body.size() + bytes.size() > limit) return false;
                 body.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
@@ -53,7 +54,7 @@ namespace {
         return downloadLimited(url,body,2*1024*1024);
     }
 
-    bool downloadVectorTile(world::TileKey key, std::string& body) {
+    bool downloadVectorTile(world::TileKey key,std::string& body,std::stop_token token={}) {
         // Resolve the current snapshot from TileJSON, never a hard-coded release.
         static const std::string prefix = [] {
             // C++ retries a failed local-static initializer on the next
@@ -74,7 +75,8 @@ namespace {
                 throw std::runtime_error("Unknown map catalog");
             return json.substr(start, end-start);
         }();
-        return downloadLimited(std::format("{}{}/{}/{}.pbf",prefix,key.zoom,key.x,key.y),body,world::maxVectorBytes);
+        return downloadLimited(std::format("{}{}/{}/{}.pbf",prefix,key.zoom,key.x,key.y),body,world::maxVectorBytes,token)
+               && !token.stop_requested();
     }
 
     bool decodeLocalMap(world::TileKey key,const std::string& body,world::MapData& out,bool online) {
@@ -105,13 +107,14 @@ namespace {
     }
 
     bool loadElevation(world::TileKey key,world::SourcedTile<world::ElevationData>& out,
-                       world::TerrainCache* fallback=nullptr) {
+                       world::TerrainCache* fallback=nullptr,std::stop_token token={}) {
         const bool fine=key.zoom==world::TerrainCache::zoom;
         std::string bytes;
         if(fallback) {
             if(!fine) return false; // z13 on disk is a vector tile, never a coarse DEM.
             bytes=fallback->read(key);
-        } else if(!downloadWorldData(world::terrariumElevationTileUrl(key),bytes)) return false;
+        } else if(!downloadLimited(world::terrariumElevationTileUrl(key),bytes,2*1024*1024,token) ||
+                  token.stop_requested()) return false;
         auto dem=VulkanEngineView::decodeElevationTile(key,bytes);
         if(!dem.valid()) return false;
         out.decoded=std::make_shared<const world::TerrainTile>(std::move(dem));
@@ -120,26 +123,27 @@ namespace {
     }
 
     bool loadGround(world::TileKey key,world::SourcedTile<world::MapData>& out,
-                    world::TerrainCache* fallback=nullptr) {
+                    world::TerrainCache* fallback=nullptr,std::stop_token token={}) {
         const bool local=key.zoom==world::TerrainCache::zoom-2 || key.zoom==world::TerrainCache::zoom-1;
         std::string bytes;
         if(fallback) {
             if(!local) return false;
             bytes=fallback->read(key);
-        } else if(!downloadVectorTile(key,bytes)) return false;
+        } else if(!downloadVectorTile(key,bytes,token)) return false;
         if(!decodeLocalMap(key,bytes,out.decoded,!fallback)) return false;
         if(local && !fallback) out.online=std::make_shared<const std::string>(std::move(bytes));
         return true;
     }
 
-    bool downloadDepth(world::TileKey key,world::DepthData& out) {
+    bool downloadDepth(world::TileKey key,world::DepthData& out,std::stop_token token={}) {
         auto tile=std::make_shared<world::DepthTile>();
         tile->key=key;
         std::string body;
-        if(downloadWorldData(world::terrariumElevationTileUrl(key),body))
+        if(downloadLimited(world::terrariumElevationTileUrl(key),body,2*1024*1024,token) && !token.stop_requested())
             tile->bed=VulkanEngineView::decodeElevationTile(key,body);
         body.clear();
-        const bool lakes=downloadWorldData(tile->lakeUrl(),body) && tile->readLakes(body);
+        const bool lakes=downloadLimited(tile->lakeUrl(),body,2*1024*1024,token) &&
+                         !token.stop_requested() && tile->readLakes(body);
         if(!tile->bed.valid() && !lakes) return false;
         out=std::move(tile);
         return true;
@@ -698,40 +702,41 @@ int main(int argc, char** argv) {
         workshop_radio::Player radio(executableDirectory / "music");
         auto engineView = std::make_unique<VulkanEngineView>(avatarOptions.avatar, avatarOptions.clothSkirt,
             executableDirectory / "engines" / "canal-launch.xml");
-        engineView->setChartSource(downloadVectorTile,downloadWorldData);
+        engineView->setChartSource([](auto k,auto& out){return downloadVectorTile(k,out);},downloadWorldData);
         gui.placeSearch.fetch = downloadWorldData;
-        bool wasRemote = false;
         std::string destination;
         world::WeatherService weather;
         weather.start(engineView->workshopLocation(), downloadWorldData);
         // Declared first so download workers stop before the cache drains.
         world::TerrainCache terrainCache;
-        world::ElevationStream elevationTiles([](auto k,auto& out){return loadElevation(k,out);},
+        world::ElevationStream elevationTiles([](auto k,auto& out,std::stop_token stop){return loadElevation(k,out,nullptr,stop);},
             world::StreamPolicy{}.maxVisibleTiles+1,4,
             [&](auto k,auto& out){return loadElevation(k,out,&terrainCache);});
         const world::TileStreamPlanner tilePlanner;
         // Independent queue: orbital imagery must not delay the road,
         // bathymetry or elevation requests under a moving vehicle.
-        world::TileStream<world::AerialData> globe([](world::TileKey key,world::AerialData& data) {
+        world::TileStream<world::AerialData> globe([](world::TileKey key,world::AerialData& data,std::stop_token stop) {
             std::string bytes;
-            if(!downloadWorldData(world::terrariumElevationTileUrl(key),bytes)) return false;
+            if(!downloadLimited(world::terrariumElevationTileUrl(key),bytes,2*1024*1024,stop) ||
+               stop.stop_requested()) return false;
             const auto dem=VulkanEngineView::decodeElevationTile(key,bytes);
             if(!dem.valid()) return false;
             bytes.clear();
             world::MapData map;
-            if(downloadVectorTile(key,bytes)) map=world::decodeHorizon(key,bytes);
+            if(downloadVectorTile(key,bytes,stop)) map=world::decodeHorizon(key,bytes);
+            if(stop.stop_requested()) return false;
             data=world::aerialTile(dem,map);
             return bool(data);
         },world::AerialTile::count,3);
         world::AerialWindow aerial{};
         std::vector<world::TileKey> aerialKeys;
         std::chrono::steady_clock::time_point nextAerial{};
-        world::GroundStream maps([](auto k,auto& out){return loadGround(k,out);},
+        world::GroundStream maps([](auto k,auto& out,std::stop_token stop){return loadGround(k,out,nullptr,stop);},
             tilePlanner.settings().maxVisibleTiles,3,
             [&](auto k,auto& out){return loadGround(k,out,&terrainCache);});
-        world::TileStream<world::MapData> outlines([](world::TileKey key,world::MapData& out) {
+        world::TileStream<world::MapData> outlines([](world::TileKey key,world::MapData& out,std::stop_token stop) {
             std::string bytes;
-            if(!downloadVectorTile(key,bytes)) return false;
+            if(!downloadVectorTile(key,bytes,stop)) return false;
             out=world::decodeMap(key,bytes,false,nullptr,true);
             return bool(out);
         },5*std::tuple_size_v<world::SkylineWindow>,2);
@@ -755,7 +760,7 @@ int main(int argc, char** argv) {
         std::chrono::steady_clock::time_point nextPoll{},nextRetry{};
         world::Geodetic lastPoll{};
         double lastHeight=0;
-        bool wasSpace=false;
+        bool wasSpace=false,wasFast=false;
         // Stream the actual waterfront during the main menu as well as play.
         const auto streamTerrain = [&] {
             const double terrainDistance_m = engineView->terrainCameraDistance_m();
@@ -764,36 +769,40 @@ int main(int argc, char** argv) {
             const bool flight=engineView->inFreeCamera();
             const bool overview=engineView->planetOverview();
             const bool space=overview || (flight && terrainDistance_m>=80000);
+            const bool fast=!space && ahead && tilePlanner.fastFlight(eye,engineView->horizontalFlightSpeed_m_s(),wasFast);
+            const bool modeChanged=space!=wasSpace || fast!=wasFast || plannedStep<0;
             const auto lod=engineView->streamingLod();
             const auto frameTime=std::chrono::steady_clock::now();
             // Batch completions. A fast flight, teleport, change of detail
             // band or return from orbit must not wait for the next poll.
-            if(frameTime<nextPoll && space==wasSpace && lod.step==plannedStep &&
+            if(frameTime<nextPoll && !modeChanged && lod.step==plannedStep &&
                std::abs(eye.latitude_deg-lastPoll.latitude_deg)<.0008 &&
                std::abs(eye.longitude_deg-lastPoll.longitude_deg)<.0008 &&
                std::abs(terrainDistance_m-lastHeight)<80) return;
+            const bool jump=world::bearingTo(lastPoll,eye).distance_m>tilePlanner.settings().localRadius_m;
             wasSpace=space;
+            wasFast=fast;
             lastPoll=eye;
             lastHeight=terrainDistance_m;
             nextPoll=frameTime+std::chrono::milliseconds(ahead ? 50 : 100);
             const bool retry=frameTime>=nextRetry;
             if(retry) nextRetry=frameTime+std::chrono::seconds(1);
-            if(frameTime>=nextAerial && (flight || overview || !aerialKeys.empty())) {
+            if((jump || modeChanged || frameTime>=nextAerial) && (flight || overview || !aerialKeys.empty())) {
                 nextAerial=frameTime+std::chrono::milliseconds(200);
                 auto keys=world::aerialPlan(eye,engineView->aerialAltitude_m(),lod);
                 if(keys!=aerialKeys) {
-                    globe.retain(keys);
+                    globe.retarget(keys);
                     for(auto& tile:aerial)
                         if(tile && std::ranges::find(keys,tile->key)==keys.end()) tile.reset();
                     aerialKeys=std::move(keys);
-                }
-                globe.request(aerialKeys);
+                } else globe.request(aerialKeys);
                 for(auto& [key,data]:globe.collect(aerialKeys))
                     aerial[world::AerialTile::slot(key)]=std::move(data);
                 engineView->setAerialWindow(aerial);
             }
             const double localRadius = tilePlanner.settings().localRadius_m;
-            auto visibleTerrain = space ? std::vector<world::TileKey>{} :
+            auto transit=fast ? tilePlanner.transitTiles(eye,*ahead) : world::TileStreamPlanner::Transit{};
+            auto visibleTerrain = space ? std::vector<world::TileKey>{} : fast ? std::move(transit.elevation) :
                 tilePlanner.streamTiles(eye,flight ? std::min(localRadius,terrainDistance_m) : terrainDistance_m,ahead);
             if(flight && terrainDistance_m>5000 && !visibleTerrain.empty()) {
                 // Keep the z15 address as the common origin of every UV,
@@ -802,14 +811,14 @@ int main(int argc, char** argv) {
                 std::erase_if(visibleTerrain,[&](auto k){return k.zoom==centre.zoom && k!=centre;});
             }
             const float buildingRange=engineView->buildingRange_m();
-            const bool roofs=buildingRange>0 && !space;
-            const float range=flight && terrainDistance_m>buildingRange+10000 ? 0.f : buildingRange;
-            const bool moved=visibleTerrain!=previousVisibleTerrain;
+            const bool roofs=buildingRange>0 && !space && !fast;
+            const float range=fast || (flight && terrainDistance_m>buildingRange+10000) ? 0.f : buildingRange;
+            const bool moved=modeChanged || visibleTerrain!=previousVisibleTerrain;
             const bool replan=moved || lod.step!=plannedStep || plannedLead!=ahead.has_value();
             if(replan) {
                 plannedStep=lod.step;
                 plannedLead=ahead.has_value();
-                auto active=tilePlanner.elevationPlan(visibleTerrain,lod,plannedLead);
+                auto active=fast ? visibleTerrain : tilePlanner.elevationPlan(visibleTerrain,lod,plannedLead);
                 // Don't drop the only available height source during a
                 // downgrade if its lower-resolution replacement is late.
                 for(auto key:elevationKeys) {
@@ -822,27 +831,45 @@ int main(int argc, char** argv) {
                 // Keep the dock datum available even if the player flies away immediately.
                 if(!space && !engineView->terrainCalibrated()) {
                     const auto dock=world::tileFor(engineView->terrainOrigin(),tilePlanner.settings().localZoom);
-                    if(std::ranges::find(active,dock)==active.end()) active.push_back(dock);
+                    if(std::ranges::find(active,dock)==active.end())
+                        active.insert(active.begin()+std::min<size_t>(2,active.size()),dock);
                 }
                 elevationKeys=std::move(active);
-                elevationTiles.retain(elevationKeys,visibleTerrain);
+                // The observer's z15 key is the renderer's UV origin, not
+                // necessarily the tile most likely to arrive before we pass.
                 engineView->evictTerrainTiles(elevationKeys);
+                auto priority=elevationKeys;
+                if(fast) {
+                    // Start with the broad coverage corridor, then the
+                    // current native tile, before neighbouring parents.
+                    const auto end=std::find_if(priority.begin()+1,priority.end(),[&](auto key) {
+                        return key.zoom!=tilePlanner.settings().localZoom-4;
+                    });
+                    std::rotate(priority.begin(),priority.begin()+1,end);
+                } else if(priority.size()>2) {
+                    const auto broad=world::tileFor(eye,tilePlanner.settings().localZoom-4);
+                    const auto it=std::find(priority.begin()+2,priority.end(),broad);
+                    if(it!=priority.end()) std::rotate(priority.begin()+2,it,it+1);
+                }
+                elevationTiles.retarget(priority,visibleTerrain);
             }
-            const bool mapChanged=moved || range!=plannedRange || roofs!=plannedRoofs;
+            const bool mapChanged=modeChanged || range!=plannedRange || roofs!=plannedRoofs ||
+                                  (fast ? transit.ground!=mapKeys : moved);
             if (mapChanged) {
                 plannedRange=range;
                 plannedRoofs=roofs;
-                auto plan=world::planMaps(visibleTerrain,eye,ahead,range,roofs);
+                auto plan=fast ? world::MapPlan{std::move(transit.ground),{}} :
+                    world::planMaps(visibleTerrain,eye,ahead,range,roofs);
                 mapKeys=std::move(plan.local);
                 depthKeys.clear();
                 for(auto key:mapKeys) if(key.zoom==tilePlanner.settings().localZoom-2) {
                     const auto parent=world::DepthTile::parent(key);
                     if(std::ranges::find(depthKeys,parent)==depthKeys.end()) depthKeys.push_back(parent);
                 }
-                depths.retain(depthKeys);
+                depths.retarget(depthKeys);
                 for(auto& d:depthWindow)
                     if(d && std::ranges::find(depthKeys,d->key)==depthKeys.end()) d.reset();
-                maps.retain(mapKeys);
+                maps.retarget(mapKeys);
                 const auto local=[&](auto key){return std::ranges::find(mapKeys,key)!=mapKeys.end();};
                 const std::unordered_set<world::TileKey,world::TileKeyHash> distant(plan.skyline.begin(),plan.skyline.end());
                 // Keep a skyline proxy until its full tile arrives. In the
@@ -868,12 +895,11 @@ int main(int argc, char** argv) {
                     const auto& proxy=world::footprintSlot(skyline,key);
                     if(!proxy || proxy->key!=key) skylineKeys.push_back(key);
                 }
-                outlines.retain(skylineKeys);
-                outlines.request(skylineKeys);
-                previousVisibleTerrain = visibleTerrain;
+                outlines.retarget(skylineKeys);
             }
-            if(replan || retry) elevationTiles.request(elevationKeys);
-            if(mapChanged || retry) {
+            if(moved) previousVisibleTerrain=std::move(visibleTerrain);
+            if(!replan && retry) elevationTiles.request(elevationKeys);
+            if(!mapChanged && retry) {
                 depths.request(depthKeys);
                 maps.request(mapKeys);
             }
@@ -919,7 +945,9 @@ int main(int argc, char** argv) {
                 engineView->setMapPreload(elevationTiles.deliveredCount() + maps.deliveredCount() + depths.deliveredCount(),
                                          elevationKeys.size() + mapKeys.size() + depthKeys.size());
             }
-            engineView->setTerrainLod(space || engineView->planetOverview() ? 4 :
+            // Use the existing lightweight landscape with local trees and
+            // buildings during transit. Restore the native mesh on release.
+            engineView->setTerrainLod(space ? 4 : fast ? 1 :
                 terrainDistance_m < localRadius * .35 ? 0 : range>0 ? 1 : 2);
         };
         streamTerrain();
@@ -1018,6 +1046,10 @@ int main(int argc, char** argv) {
             previousFrame = now;
 #ifdef ENGINE_VULKAN_VIEW
             const bool wasInMenu = engineView->inMainMenu();
+            // Only a jump during input invalidates deliveries. A floating
+            // origin change during rendering keeps the geographic window.
+            const auto priorOrigin = engineView->terrainOrigin();
+            const bool wasRemote = engineView->remoteFlight();
             auto input = engineView->readControls(gui, engine.getMagnetoCount(),
                                                   engine.getCoolantState().has_value(), frameTime_s);
             if (!engineView->isOpen()) break;
@@ -1102,16 +1134,22 @@ int main(int argc, char** argv) {
                 input.workshopLocationChange=0;
                 status=std::string("Workshop transfer failed: ")+error.what();
             }
-            if (input.workshopLocationChange || input.returnToWorkshop || input.flyTo || wasRemote != engineView->remoteFlight()) {
-                wasRemote = engineView->remoteFlight();
+            const auto origin = engineView->terrainOrigin();
+            if (!engineView->remoteFlight()) destination.clear();
+            if (input.workshopLocationChange || input.returnToWorkshop || input.flyTo ||
+                wasRemote != engineView->remoteFlight() ||
+                (wasRemote && (priorOrigin.latitude_deg!=origin.latitude_deg || priorOrigin.longitude_deg!=origin.longitude_deg))) {
                 weather.setLocation(engineView->terrainCenter());
                 engineView->setWeather({});
                 elevationTiles.resetDelivery();
                 maps.resetDelivery();
                 outlines.resetDelivery();
+                depths.resetDelivery();
                 skyline.fill({});
                 mapWindow = {};
                 buildingWindow = {};
+                depthWindow = {};
+                horizonWindow = {};
                 previousVisibleTerrain.clear();
                 plannedStep=-1;
             }
@@ -1640,7 +1678,8 @@ int main(int argc, char** argv) {
             {
                 const auto location = engineView->terrainCenter();
                 const auto sun = engineView->solarPosition();
-                data.world.location = engineView->remoteFlight() ? destination : engineView->workshopLocationName();
+                data.world.location = engineView->remoteFlight() ? (destination.empty() ? "Free flight" : destination)
+                                                                 : engineView->workshopLocationName();
                 data.world.latitude = location.latitude_deg;
                 data.world.longitude = location.longitude_deg;
                 data.world.clock = engineView->localTime();

@@ -10,11 +10,11 @@ struct EngineScene::NativeTerrain {
     int width=0,height=0,padding=0;
     Vector2 origin{},east{},north{};
 
-    std::vector<unsigned char> graded;
-    std::vector<terrain::RoadGrade::Dip> dips;
+    terrain::RoadGrade grade;
+    std::vector<float> elevations;
 
     // Invert the local projection, correcting for the scale change within a tile.
-    std::optional<float> surface(float x,float y,std::optional<Vector3> focus={}) const {
+    std::optional<float> surface(float x,float y,std::optional<Vector3> focus={},float* slope=nullptr) const {
         const auto coordinates=[&](float dx,float dy) {
             return Vector2{east.x*dx+east.y*dy,north.x*dx+north.y*dy};
         };
@@ -36,14 +36,28 @@ struct EngineScene::NativeTerrain {
         if(q.x< -eps || q.y< -eps || q.x>width-1+eps || q.y>height-1+eps) return {};
         q.x=std::clamp(q.x,0.f,float(width-1));
         q.y=std::clamp(q.y,0.f,float(height-1));
-        const float h=plane(q).z;
-        if(!focus) return h;
-        const float r2=Vector3DistanceSqr({x,y,h},*focus)/(unitsPerMeter*unitsPerMeter);
-        if(r2>=120*120) return h;
-        const int i=int(q.x),j=int(q.y);
-        if(i<1 || j<1 || i+2>=width || j+2>=height) return h;
+        if(!focus) return plane(q).z; // grass and water follow the rendered triangles
+        const auto terrain=[&](float a,float b){ return interpolated(a,b,focus); };
+        const float h=terrain(q.x,q.y);
+        return grade.sample(q.x,q.y,h,terrain,slope);
+    }
+
+    // Always reconstruct from the original measurements. A corrected
+    // shoulder must never become an input tap at the road centre.
+    float interpolated(float x,float y,std::optional<Vector3> focus) const {
+        const int i=std::min(int(x),width-2),j=std::min(int(y),height-2);
         const auto* v=vertices.data()+j*width+i;
-        const float u=q.x-i,t=q.y-j;
+        const auto z=[&](int k) {
+            return elevations.empty() ? v[k].position.z : elevations[j*width+i+k];
+        };
+        const float u=x-i,t=y-j;
+        const float h=z(0)+std::abs(u-t)*(z(u>t ? 1 : width)-z(0))+std::min(u,t)*(z(width+1)-z(0));
+        if(!focus || i<1 || j<1 || i+2>=width || j+2>=height) return h;
+        const auto p=Vector3Lerp(v->position,v[1].position,u);
+        const auto s=Vector3Lerp(v[width].position,v[width+1].position,u);
+        const float r2=Vector3DistanceSqr({std::lerp(p.x,s.x,t),std::lerp(p.y,s.y,t),h},*focus)/
+                       (unitsPerMeter*unitsPerMeter);
+        if(r2>=120*120) return h;
         // A tensor quadratic through both endpoints. Use only curvature
         // supported on both sides; do not ring around a single bad pixel.
         const auto curve=[](float a,float b,float c,float d,float s) {
@@ -51,21 +65,13 @@ struct EngineScene::NativeTerrain {
             const float k=p*q>0 ? std::copysign(std::min(std::abs(p),std::abs(q)),p) : 0;
             return std::clamp(std::lerp(b,c,s)-.5f*s*(1-s)*k,std::min(b,c),std::max(b,c));
         };
-        const auto row=[&](int k) {
-            const auto* a=v+k*width;
-            return curve(a[-1].position.z,a[0].position.z,a[1].position.z,a[2].position.z,u);
+        const auto row=[&](int j) {
+            const int a=j*width;
+            return curve(z(a-1),z(a),z(a+1),z(a+2),u);
         };
-        const auto weight=[&](int k) {return graded.empty()?0.f:float(graded[j*width+i+k]);};
-        // Keep the entire graded triangle fixed, including a diagonal
-        // shared with a shoulder whose fourth corner is unconstrained.
-        const float road=weight(0)+std::abs(u-t)*(weight(u>t ? 1 : width)-weight(0))
-                        +std::min(u,t)*(weight(width+1)-weight(0));
-        if(road>=1) return h;
         const float smooth=curve(row(-1),row(0),row(1),row(2),t);
-        // Keep contact within 4 cm of the raster plane. The original
-        // measurements, engineered grades and index count don't change.
         const float blend=terrain::ElevationBlend::ease(std::clamp((14400-r2)/10800,0.f,1.f));
-        return h+(1-terrain::ElevationBlend::ease(road))*blend*std::clamp(smooth-h,-.04f*unitsPerMeter,.04f*unitsPerMeter);
+        return h+blend*std::clamp(smooth-h,-.04f*unitsPerMeter,.04f*unitsPerMeter);
     }
 };
 
@@ -130,6 +136,7 @@ void EngineScene::buildNativeTerrain(float radius) {
     std::vector<Vector2> atlas(size_t(w)*h);
     std::vector<float> elevations(atlas.size());
     for(int j=0;j<h;++j) {
+        if(terrainCancel.stop_requested()) return;
         const int y=y1-1-j;
         for(int x=x0;x<x1;) {
             const world::TileKey key{zoom,(west+x/n+side)%side,north+y/n};
@@ -201,23 +208,23 @@ void EngineScene::buildNativeTerrain(float radius) {
     patch->origin={first.x,first.y};
     patch->east={dy.y/det,-dy.x/det};
     patch->north={-dx.y/det,dx.x/det};
-    // Apply the same longitudinal and transverse constraints on the
-    // triangles that actually replace the coarse mesh, not below them.
+    // Resolve the cross-section in the local frame of the native grid.
     std::vector<float> eastAxis(w),northAxis(h);
     for(int i=0;i<w;++i) eastAxis[i]=i*Vector3Length({dx.x,dx.y,0});
     for(int i=0;i<h;++i) northAxis[i]=i*Vector3Length({dy.x,dy.y,0});
-    terrain::RoadGrade grade;
+    auto& grade=patch->grade;
     grade.build(mapWindow,*terrainCenter,atlas,eastAxis,[&](int i) {
         const auto p=vertices[i].position;
         return renderWorkshop && std::max(std::abs(p.x),std::abs(p.y))<40*unitsPerMeter;
-    },northAxis);
-    grade.solve(elevations,6*unitsPerMeter,unitsPerMeter);
-    patch->dips=std::move(grade.dips);
+    },northAxis,unitsPerMeter);
+    if(terrainCancel.stop_requested()) return;
     if(grade.active()) {
-        patch->graded.resize(vertices.size());
+        grade.findValleys(elevations);
+        patch->elevations=std::move(elevations);
+        const auto read=[&](float x,float y){return patch->interpolated(x,y,observer);};
         for(int i=0;i<w*h;++i) {
-            vertices[i].position.z=elevations[i];
-            patch->graded[i]=grade.onRoute(i);
+            if((i&4095)==0 && terrainCancel.stop_requested()) return;
+            vertices[i].position.z=grade.sample(i%w,i/w,patch->elevations[i],read);
         }
     }
     for(int y=0;y<h;++y) for(int x=0;x<w;++x) {
@@ -274,6 +281,7 @@ void EngineScene::buildNativeTerrain(float radius) {
     patch->padding=4+int(std::ceil(std::abs(dy.y)/terrainSpacing));
     int j=0;
     for(int y=0;y<terrainCells;++y) {
+        if(terrainCancel.stop_requested()) return;
         patch->rows.push_back(uint32_t(indices.size()));
         const auto original=[&](int start,int end) {
             for(auto k=base(start,y);k<base(end,y);++k) indices.push_back(k);

@@ -67,6 +67,7 @@ public:
     double aerialAltitude_m() const;
     world::Geodetic terrainCenter() const;
     std::optional<world::Geodetic> terrainLookahead() const;
+    float horizontalFlightSpeed_m_s() const;
     world::Geodetic terrainOrigin() const;
     bool remoteFlight() const;
     void flyTo(world::Geodetic location);

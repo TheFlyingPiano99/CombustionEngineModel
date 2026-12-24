@@ -9,6 +9,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <compare>
+#include <concepts>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -18,6 +19,7 @@
 #include <numbers>
 #include <optional>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -109,6 +111,13 @@ inline std::string terrariumElevationTileUrl(TileKey tile) {
 
 inline int tileSide(int zoom) {
     return 1 << std::clamp(zoom, 0, 22);
+}
+
+// Chebyshev distance, wrapping only longitude at the date line.
+inline int tileSteps(TileKey a,TileKey b) {
+    if(a.zoom!=b.zoom) return std::numeric_limits<int>::max();
+    const int dx=std::abs(a.x-b.x);
+    return std::max(std::min(dx,tileSide(a.zoom)-dx),std::abs(a.y-b.y));
 }
 
 inline TileKey tileFor(Geodetic point, int zoom) {
@@ -377,6 +386,62 @@ public:
         return tiles;
     }
 
+    // When the camera crosses a fine tile in less time than a normal
+    // fetch + mesh build, cover the moving corridor first. Do not rank
+    // thousands of distant footprints at every tile boundary.
+    bool fastFlight(Geodetic eye,double horizontal_m_s,bool active) const {
+        const double metres=40075016.686*std::cos(std::clamp(eye.latitude_deg,-85.,85.)*
+                                                  std::numbers::pi/180.)/tileSide(policy.localZoom);
+        return horizontal_m_s>std::max(350.,metres*(active ? .85 : 1.5));
+    }
+    struct Transit {
+        std::vector<TileKey> elevation,ground;
+    };
+    Transit transitTiles(Geodetic eye,Geodetic ahead) const {
+        const int zoom=policy.localZoom;
+        const auto centre=tileFor(eye,zoom);
+        const auto parent=tileFor(eye,zoom-2);
+        const auto horizon=tileFor(eye,zoom-4);
+        const auto detail=tileFor(eye,zoom-1);
+        // Keep the z15 address first for the mesh UV origin. Both
+        // downloads and decoding are otherwise ordered broad to narrow.
+        Transit plan{{centre,horizon},{horizon,parent}};
+        const auto add=[](auto& list,TileKey key) {
+            if(std::ranges::find(list,key)==list.end()) list.push_back(key);
+        };
+        const auto shared=[&](TileKey key) { add(plan.elevation,key); add(plan.ground,key); };
+
+        // One step along the heading at each scale, even when the
+        // predicted position is already several tiles away.
+        const auto step=[&](TileKey key,int radius) {
+            const auto future=tileFor(ahead,key.zoom);
+            const int n=tileSide(key.zoom);
+            const int dx=(future.x-key.x+n+n/2)%n-n/2,dy=future.y-key.y;
+            const double scale=double(radius)/std::max({radius,std::abs(dx),std::abs(dy)});
+            return TileKey{key.zoom,(key.x+int(std::round(scale*dx))+n)%n,key.y+int(std::round(scale*dy))};
+        };
+        // Cover the intervening tile too when the predicted point
+        // is several horizon cells ahead. Never fold on the 8x8 atlas.
+        shared(step(horizon,1));
+        shared(step(horizon,2));
+        shared(step(horizon,3));
+        shared(parent);
+        add(plan.ground,detail);
+        shared(step(parent,2));
+        add(plan.ground,step(detail,1));
+        const auto neighbours=[&](TileKey key,int radius,auto visit) {
+            const int n=tileSide(key.zoom);
+            for(int y=-radius;y<=radius;++y) for(int x=-radius;x<=radius;++x)
+                if(key.y+y>=0 && key.y+y<n) visit(TileKey{key.zoom,(key.x+x+n)%n,key.y+y});
+        };
+        neighbours(horizon,1,shared);
+        shared(step(parent,1));
+        neighbours(parent,1,shared);
+        neighbours(detail,1,[&](TileKey k){add(plan.ground,k);});
+        neighbours(horizon,3,shared);
+        return plan;
+    }
+
     // The full envelope also drives coastlines, transport, and roofs. Only
     // refine DEMs inside the active bands; keep the horizon as a fallback.
     // Measure to the whole observer tile, not its centre, so a walk within
@@ -418,10 +483,18 @@ template<class Payload>
 class TileStream {
 public:
     using Fetcher = std::function<bool(TileKey, Payload&)>;
+    using CancellableFetcher = std::function<bool(TileKey, Payload&, std::stop_token)>;
 
     explicit TileStream(Fetcher fetcher = {}, std::size_t maxCached = 32, std::size_t workerCount = 4,
                         Fetcher fallback = {},std::chrono::milliseconds retry=std::chrono::seconds(10))
-        : fetcher(std::move(fetcher)), fallback(std::move(fallback)), retryDelay(retry),
+        : TileStream([fetch=std::move(fetcher)](TileKey key,Payload& out,std::stop_token) {
+              return fetch && fetch(key,out);
+          },maxCached,workerCount,std::move(fallback),retry) {}
+
+    template<class Fetch> requires std::invocable<Fetch&,TileKey,Payload&,std::stop_token>
+    explicit TileStream(Fetch fetch,std::size_t maxCached=32,std::size_t workerCount=4,
+                        Fetcher fallback={},std::chrono::milliseconds retry=std::chrono::seconds(10))
+        : fetcher(std::move(fetch)), fallback(std::move(fallback)), retryDelay(retry),
           maxCached(std::max<std::size_t>(1, maxCached)) {
         workerCount = std::clamp<std::size_t>(workerCount, 1, 8);
         workers.reserve(workerCount);
@@ -439,12 +512,7 @@ public:
             const bool hadBacklog=!requests.empty();
             for (const auto tile : tiles) {
                 wanted.insert(tile);
-                if (queued.contains(tile) || inFlight.contains(tile)) continue;
-                // A fallback remains usable during a retry. Only a fresh
-                // online result clears the deadline and replaces it.
-                const auto it=retryAfter.find(tile);
-                if (it==retryAfter.end() ? cache.contains(tile) : now<it->second) continue;
-                queued.insert(tile);
+                if (!due(tile,now) || !queued.insert(tile).second) continue;
                 requests.push_back(tile);
                 added = true;
             }
@@ -510,29 +578,13 @@ public:
             retryAfter[tile]=std::chrono::steady_clock::now()+retryDelay;
     }
 
-    // Drop payloads and queued work outside the active bubble. An in-flight
-    // request cannot be interrupted safely, but its result is discarded unless
-    // it is still wanted when the worker finishes.
-    // Optional warm envelope: drop delivery state on demotion, but a
-    // promotion in the same neighbourhood can reuse the decoded payload.
+    // Change priority and queue newly visible tiles under the same lock.
+    // No worker should pick a distant old job in between these operations.
+    void retarget(const std::vector<TileKey>& tiles,const std::vector<TileKey>& warm={}) {
+        setWindow(tiles,warm,true);
+    }
     void retain(const std::vector<TileKey>& tiles,const std::vector<TileKey>& warm={}) {
-        const std::unordered_set<TileKey, TileKeyHash> next(tiles.begin(), tiles.end());
-        const std::unordered_set<TileKey, TileKeyHash> envelope(warm.begin(),warm.end());
-        {
-            const std::scoped_lock lock(mutex);
-            wanted = next;
-            std::erase_if(retryAfter, [&](const auto& entry) {
-                return !next.contains(entry.first) && !(envelope.contains(entry.first) && cache.contains(entry.first));
-            });
-            std::erase_if(cache, [&](const auto& entry) {
-                return !next.contains(entry.first) && !envelope.contains(entry.first);
-            });
-            std::erase_if(delivered, [&next](const TileKey& tile) { return !next.contains(tile); });
-            std::erase_if(queued, [&next](const TileKey& tile) { return !next.contains(tile); });
-            requests.clear();
-            for (auto tile : tiles) if (queued.contains(tile)) requests.push_back(tile);
-        }
-        changed.notify_all();
+        setWindow(tiles,warm,false);
     }
 
     std::size_t size() const {
@@ -541,11 +593,58 @@ public:
     }
 
 private:
+    bool due(TileKey tile,std::chrono::steady_clock::time_point now) const {
+        if(inFlight.contains(tile)) return false;
+        // An offline fallback is usable while awaiting an online retry.
+        const auto it=retryAfter.find(tile);
+        return it==retryAfter.end() ? !cache.contains(tile) : now>=it->second;
+    }
+
+    // Obsolete transfers stop cooperatively. Remove their flight records
+    // before signalling: a rapid A -> B -> A can immediately request A
+    // again, and the original worker no longer owns that tile.
+    // Optional warm envelope: drop delivery state on demotion, but a
+    // promotion in the same neighbourhood can reuse the decoded payload.
+    void setWindow(const std::vector<TileKey>& tiles,const std::vector<TileKey>& warm,bool schedule) {
+        const std::unordered_set<TileKey, TileKeyHash> next(tiles.begin(), tiles.end());
+        const std::unordered_set<TileKey, TileKeyHash> envelope(warm.begin(),warm.end());
+        std::vector<std::stop_source> retired;
+        {
+            const std::scoped_lock lock(mutex);
+            wanted = next;
+            std::erase_if(inFlight,[&](const auto& job) {
+                if(next.contains(job.first)) return false;
+                retired.push_back(job.second);
+                return true;
+            });
+            std::erase_if(retryAfter, [&](const auto& entry) {
+                return !next.contains(entry.first) && !(envelope.contains(entry.first) && cache.contains(entry.first));
+            });
+            std::erase_if(cache, [&](const auto& entry) {
+                return !next.contains(entry.first) && !envelope.contains(entry.first);
+            });
+            std::erase_if(delivered, [&next](const TileKey& tile) { return !next.contains(tile); });
+            const auto now=std::chrono::steady_clock::now();
+            requests.clear();
+            const auto prior=std::move(queued);
+            queued.clear();
+            for(auto tile:tiles) {
+                const bool enqueue=schedule ? due(tile,now) : prior.contains(tile);
+                if(enqueue && queued.insert(tile).second) requests.push_back(tile);
+            }
+        }
+        for(auto& job:retired) job.request_stop();
+        changed.notify_all();
+    }
+
     void stop() {
+        decltype(inFlight) retired;
         {
             const std::scoped_lock lock(mutex);
             stopRequested = true;
+            retired.swap(inFlight);
         }
+        for(auto& [key,job]:retired) job.request_stop();
         changed.notify_all();
         for (auto& worker : workers) if (worker.joinable()) worker.join();
     }
@@ -553,6 +652,7 @@ private:
     void run() {
         for (;;) {
             TileKey tile;
+            std::stop_token token;
             {
                 std::unique_lock lock(mutex);
                 changed.wait(lock, [this] { return stopRequested || !requests.empty(); });
@@ -560,12 +660,12 @@ private:
                 tile = requests.front();
                 requests.pop_front();
                 queued.erase(tile);
-                inFlight.insert(tile);
+                token=inFlight.try_emplace(tile).first->second.get_token();
             }
             Payload payload{};
             bool received = false;
             try {
-                received = fetcher && fetcher(tile, payload);
+                received = fetcher && fetcher(tile, payload, token);
             } catch (...) {
                 received = false;
             }
@@ -574,7 +674,7 @@ private:
                 bool needed;
                 {
                     const std::scoped_lock lock(mutex);
-                    needed=!stopRequested && wanted.contains(tile) && !cache.contains(tile);
+                    needed=!stopRequested && owns(tile,token) && !cache.contains(tile);
                 }
                 if(needed) try {
                     payload={};
@@ -582,8 +682,8 @@ private:
                 } catch (...) { restored=false; }
             }
             const std::scoped_lock lock(mutex);
+            if(!owns(tile,token)) continue;
             inFlight.erase(tile);
-            if(!wanted.contains(tile)) continue;
             if (!received) retryAfter[tile] = std::chrono::steady_clock::now() + retryDelay;
             if (received || restored) {
                 if(received) retryAfter.erase(tile);
@@ -598,16 +698,24 @@ private:
         }
     }
 
+    // Called with mutex held. Checking just the key would allow a stale
+    // completion (or failure deadline) to replace a newer download.
+    bool owns(TileKey tile,const std::stop_token& token) const {
+        const auto it=inFlight.find(tile);
+        return it!=inFlight.end() && it->second.get_token()==token;
+    }
+
     mutable std::mutex mutex;
     std::condition_variable changed;
     std::vector<std::thread> workers;
-    Fetcher fetcher,fallback;
+    CancellableFetcher fetcher;
+    Fetcher fallback;
     std::chrono::milliseconds retryDelay;
     std::size_t maxCached;
     bool stopRequested = false;
     std::deque<TileKey> requests;
     std::unordered_set<TileKey, TileKeyHash> queued;
-    std::unordered_set<TileKey, TileKeyHash> inFlight;
+    std::unordered_map<TileKey,std::stop_source,TileKeyHash> inFlight;
     std::unordered_set<TileKey, TileKeyHash> wanted;
     std::unordered_set<TileKey, TileKeyHash> delivered;
     std::unordered_map<TileKey, std::chrono::steady_clock::time_point, TileKeyHash> retryAfter;

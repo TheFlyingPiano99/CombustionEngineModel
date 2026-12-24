@@ -246,7 +246,12 @@ inline MapPlan planMaps(const std::vector<TileKey>& terrain,Geodetic eye,
     }
     // Keep terrain-planner order for ties beyond the two central tiles.
     std::stable_sort(result.local.begin(),result.local.end(),[&](TileKey a,TileKey b){return rank(a)<rank(b);});
-    for(auto key:terrain) if(key.zoom==zoom-2) result.local.push_back(key);
+    // The third local map worker can cover the entire destination
+    // region while the first two deliver its exact shore and streets.
+    const auto coarse=tileFor(eye,zoom-2);
+    if(std::ranges::find(terrain,coarse)!=terrain.end())
+        result.local.insert(result.local.begin()+std::min<size_t>(2,result.local.size()),coarse);
+    for(auto key:terrain) if(key.zoom==zoom-2 && key!=coarse) result.local.push_back(key);
     if(buildings_m<=0 && !bakeGround) return result;
     const double width=40075016.686*std::cos(tileCenter(centre).latitude_deg*std::numbers::pi/180.)/side;
     const double radius=std::min(buildings_m/width,double(StreamPolicy::outerRadiusTiles)*StreamPolicy::horizonScale/4.);

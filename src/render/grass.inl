@@ -126,6 +126,7 @@ void EngineScene::selectGrass(Vector3 eye,const std::array<Vector4,4>& planes,bo
             ys[i]=terrainIndex((cy+i-radius)*step-gridCenter.y);
         }
         for(int j=0;j<=2*radius;++j) {
+            if(warm && terrainCancel.stop_requested()) { masks.clear(); return; }
             if(ys[j]<0 || ys[j+1]>=terrainCells) continue;
             const int y=cy+j-radius,my=y-int(cache.origin.y)+cacheSide/2;
             if(my<0 || my>=cacheSide) continue;

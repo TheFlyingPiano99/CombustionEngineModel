@@ -442,8 +442,14 @@ namespace {
                 "High FPS can exceed nominal ranges within the preloaded envelope");
         view_settings::Scenery ranges;
         ranges.quality=.2f;
-        require(ranges.buildingTransition()==250 && ranges.treeTransition()==250 &&
+        require(ranges.buildingTransition()==250 && ranges.treeTransition()==50 &&
                 ranges.grassTransition()==250 && ranges.buildingReach()==5760,"Adaptive floors and independent reach");
+        ranges.quality=1;
+        require(ranges.treeTransition()==300,"Normal tree mesh distance stays unchanged");
+        ranges.treeMesh_m=50;
+        require(ranges.treeTransition()==50,"3D trees can switch at 50 m even with a higher general floor");
+        ranges.treeMesh_m=0;
+        require(ranges.treeTransition()==0,"Keep billboard-only mode");
         require(!monitor.presented(start) && !monitor.presented(start), "First presentation only sets the baseline");
         for (int i = 1; i <= 20; ++i)
             require(!monitor.presented(start + i*20ms), "Do not poll memory or update the display every frame");

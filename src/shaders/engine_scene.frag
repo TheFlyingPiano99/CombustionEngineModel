@@ -2,7 +2,8 @@
 #extension GL_GOOGLE_include_directive : require
 // ScenePass: 0 ordinary scene/terrain, 1 opaque scenery, 2 tree cards, 3 grass.
 layout(constant_id=0) const uint scenePass=0u;
-layout(location = 0) in vec3 worldPosition;
+layout(location = 0) in vec3 interpolatedPosition;
+vec3 worldPosition;
 layout(location = 1) in vec3 worldNormal;
 layout(location = 2) in vec4 surfaceColor;
 layout(location = 3) flat in uint buildingID;
@@ -209,7 +210,7 @@ float seamPanel(vec2 p,ivec2 stepTile,vec2 track,uint layer,float scale) {
 
 // Evaluate the actual centerlines on the elevation mesh. This keeps painted
 // lines and track beds flush with slopes without extra geometry or z fighting.
-vec3 transportation(uint start, vec2 p, vec3 base, float footprint,uint replaced,inout float emission,
+vec3 transportation(uint start, vec2 p, vec2 rise, float equator, vec3 base, float footprint,uint replaced,inout float emission,
                     inout vec2 mudSlope,vec2 rain,inout vec2 response) {
     uvec2 bin=uvec2(p*.25);
     uint range=atlas.cells[start+bin.y*128u+bin.x];
@@ -228,6 +229,8 @@ vec3 transportation(uint start, vec2 p, vec3 base, float footprint,uint replaced
     }
     if (range==0u) return base;
     float scale=uintBitsToFloat(atlas.cells[start+16384u]);
+    // WGS-84 meridional / prime-vertical radius ratio (see routeAt).
+    float north=1.-.00669438*(scale/equator)*(scale/equator);
     float edge=1e6, lateral=0., along=0., width=0.;
     uint best=0u, bestPriority=0u, record=0u;
     float trackX=0.,trackY=0.,segmentLength=0.;
@@ -242,6 +245,14 @@ vec3 transportation(uint start, vec2 p, vec3 base, float footprint,uint replaced
         float t=clamp(dot(p-a,d)/max(dot(d,d),.0001),0.,1.);
         float dist=length(p-a-t*d)*scale;
         float halfWidth=.5*float(flags&255u);
+        // flags encode the width along the banked cross-section. Convert
+        // horizontal distances to surface metres for edges and markings.
+        if((flags&3072u)==0u) {
+            vec2 across=vec2(-d.y,d.x/north);
+            float run2=max(dot(across,across),.0001);
+            float dz=dot(rise,vec2(across.x,across.y/north))/scale;
+            dist*=sqrt(max(dot(d,d),.0001)/run2*(1.+min(.01,dz*dz/run2)));
+        }
         float margin=dist-halfWidth;
         if((flags&2048u)!=0u) {
             // Square runway ends instead of the rounded joins used by roads.
@@ -1032,11 +1043,81 @@ vec4 roofLayer(vec2 uv) {
                mix(roofPixel(i+ivec2(0,1)),roofPixel(i+ivec2(1)),f.x),f.y);
 }
 
+// A single continuous face carries the courses and dressed arch stones.
+// Round each stone in its own chart, then perturb the lighting normal
+// from the shallow bevel. No coplanar trim or individual floating boxes.
+vec3 masonryFinish(inout vec3 n) {
+    vec2 p=worldPosition.xy/lighting.skyColor.w;
+    vec3 dx=dFdx(interpolatedPosition)/lighting.skyColor.w;
+    vec3 dy=dFdy(interpolatedPosition)/lighting.skyColor.w;
+    float pixelSize=max(length(dx),length(dy));
+    bool parapet=surfaceColor.w < -7.125;
+    bool coping=parapet && surfaceColor.y>=.62;
+    vec3 body=vec3(.466,.421,.35);
+    vec3 trim=vec3(.61,.55,.45);
+    if(pixelSize>.32) return coping ? trim : body;
+
+    // Project the bond across sweep boundaries, never restarting at
+    // short panels. Use the same stone size on wide and narrow roads.
+    float along=abs(n.x)>abs(n.y) ? p.y : p.x;
+    vec2 uv=parapet ? surfaceColor.xy : vec2(along,surfaceColor.z);
+    vec2 size=vec2(.73,.31);
+    // A small, continuous warp softens the coursing without shifting
+    // its boundary at the road. Vary lengths within each staggered row.
+    uv.y+=.012*groundNoise(uv*vec2(1.8,2.),173u)*smoothstep(0.,.20,abs(uv.y));
+    float row=floor(uv.y/size.y);
+    uv.x+=.365*mod(row,2.)+.07*sin(2.4*row)+.095*groundNoise(vec2(uv.x,row),179u);
+    float band=0.;
+    if(coping) {
+        // Continue each cap over both rolled edges; its vertical sides
+        // are stone faces too, not a mortar joint along the entire rail.
+        size=vec2(.81,.60);
+        uv=vec2(surfaceColor.x,surfaceColor.z+.32);
+        band=1.;
+    } else if(!parapet && cardGrid.x>0.) {
+        vec2 arc=surfaceColor.xy;
+        float r=cardGrid.x,depth=min(.34,.19*r);
+        float h=length(arc)-r;
+        if(h<depth) {
+            // An odd stone count puts the keystone at the crown.
+            float count=2.*ceil(3.2*r)+1.;
+            float stepAngle=3.14159265/count;
+            float sector=atan(arc.x,arc.y)/stepAngle+.5*count;
+            size=vec2(stepAngle*(r+.5*depth),depth);
+            uv=vec2(sector*size.x,max(.0,h));
+            band=abs(sector-.5*count)<.5 ? 1. : .78;
+        }
+    }
+
+    vec2 cell=uv/size;
+    vec2 seed=groundValues(groundHashes(ivec2(floor(cell)),167u)).xy;
+    vec2 local=(fract(cell)-.5)*size;
+    float radius=min(.33*size.y,.057+.016*seed.y);
+    vec2 q=abs(local)-.5*size+radius;
+    float inset=radius-length(max(q,0.))-min(max(q.x,q.y),0.);
+    float aa=max(.002,.48*pixelSize);
+    float face=smoothstep(.008-aa,.008+aa,inset);
+    float bevel=smoothstep(.004,.045,inset);
+    float relief=.014*bevel;
+    vec3 a=cross(dy,n),b=cross(n,dx);
+    float det=dot(dx,a);
+    vec3 gradient=dFdx(relief)*a+dFdy(relief)*b;
+    float detail=1.-smoothstep(.035,.18,pixelSize);
+    n=normalize(n-detail*sign(det)*gradient/max(abs(det),1e-10));
+    vec3 color=mix(body,trim,band)*(1.+.094*seed.x);
+    color+=vec3(.018,.004,-.012)*seed.y+.021*groundNoise(uv*8.,181u);
+    color*=.81+.19*bevel;
+    return mix(mix(body,trim,band),mix(vec3(.255,.236,.205),color,face),detail);
+}
+
 void main() {
     bool terrain=scenePass==0u && surfaceColor.a < -7.5;
     bool tree=scenePass==2u && surfaceColor.a>=0.;
-    float horizontal=length(worldPosition.xy-camera.eye.xy);
-    float range=length(worldPosition-camera.eye.xyz);
+    bool relative=camera.eye.w==0.;
+    worldPosition=relative ? interpolatedPosition+camera.eye.xyz : interpolatedPosition;
+    vec3 deltaEye=relative ? interpolatedPosition : worldPosition-camera.eye.xyz;
+    float horizontal=length(deltaEye.xy);
+    float range=length(deltaEye);
     bool building=scenePass==1u && buildingSlot>=0;
     bool longRange=terrain || building || (scenePass==1u && buildingSlot==-6);
     if(lighting.flight.w>=1.) discard;
@@ -1128,6 +1209,8 @@ void main() {
         return;
     }
     vec4 paint = surfaceColor;
+    if(scenePass==1u && paint.a < -6.99 && paint.a > -7.26)
+        paint=vec4(masonryFinish(n),0.);
     if(scenePass==1u && buildingSlot==-3) {
         float stripe=mix(step(.5,fract(6.*paint.x)),.5,smoothstep(.035,.12,fwidth(paint.x)));
         paint=vec4(mix(vec3(.97,.88,.66),vec3(.79,.135,.065),stripe),0.);
@@ -1143,7 +1226,16 @@ void main() {
         if(!gl_FrontFacing) n=-n;
         n=normalize(n+vec3(0,0,.38));
     }
-    if(scenePass==3u) paint=vec4(bladeColor(surfaceColor.x,surfaceColor.y)*surfaceColor.z,0);
+    if(scenePass==3u) {
+        // Subpixel ribbons otherwise alternate between a dark root and a
+        // bright tip as the wind moves them across the pixel centre. Filter
+        // toward the mean visible blade: the ribbon centroid is at .36
+        // but overlapping blades hide more roots than tips. Keep woodland
+        // tint, weather and live shadows without changing density.
+        float unresolved=smoothstep(.45,1.8,fwidth(surfaceColor.a));
+        vec3 blade=mix(surfaceColor.xyz,vec3(.42,.5,cardGrid.x),unresolved);
+        paint=vec4(bladeColor(blade.x,blade.y)*blade.z,0);
+    }
     if(plant) {
         pixel=vec4(plantSurface(worldPosition,n,paint.rgb,1.),tag);
         return;
@@ -1166,21 +1258,31 @@ void main() {
     if (terrain) {
         // Include actual face grade: smooth normals alone can miss a
         // narrow cliff between two plateaux. Keep a soft material edge.
-        vec3 dx=dFdx(worldPosition),dy=dFdy(worldPosition);
+        // Derive the cliff mask and texture footprint *before* adding
+        // the eye back, or a level meadow can acquire speckled cliffs.
+        vec3 dx=dFdx(interpolatedPosition),dy=dFdy(interpolatedPosition);
         vec3 face=cross(dx,dy);
+        // Height gradient per map pixel. Use unwrapped UVs so the
+        // projected width is continuous even at the date line.
+        vec2 ux=dFdx(surfaceColor.xy),uy=dFdy(surfaceColor.xy);
+        float det=ux.x*uy.y-ux.y*uy.x;
+        vec2 rise=abs(det)>1.e-24 ? vec2(dx.z*uy.y-dy.z*ux.y,dy.z*ux.x-dx.z*uy.x)/
+                                  (det*512.*lighting.skyColor.w) : vec2(0.);
         float area2=dot(face,face);
         float faceZ=area2>1.e-20 ? abs(face.z)*inversesqrt(area2) : n.z;
         float cliff=1.-smoothstep(.50,.76,mix(n.z,faceZ,.55));
         vec3 pixelSpan=(abs(dx)+abs(dy))/lighting.skyColor.w;
         ivec2 c = ivec2(floor(surfaceColor.xy*512.));
         uint slot=mapSlot(c);
-        // A shorter adaptive range must not replace a resident river with
-        // an empty horizon tile. Only fall back inside the z13 footprint.
-        if(detailFade>0. && range<.5*lighting.skyDirection.w) {
+        // Use the available cover at either resolution. During fast flight
+        // a single z11 tile can span several still-pending local maps.
+        if(range<.5*lighting.skyDirection.w) {
             ivec2 parent=ivec2(floor(surfaceColor.xy*.25))&7;
             int h=parent.y*8+parent.x,d=int(slot>>18u);
-            if((lighting.tileMask[h/32]&(1u<<(h%32)))==0u &&
-               (lighting.tileMask[2+d/32]&(1u<<(d%32)))!=0u)
+            bool coarseReady=(lighting.tileMask[h/32]&(1u<<(h%32)))!=0u;
+            bool localReady=(lighting.tileMask[2+d/32]&(1u<<(d%32)))!=0u;
+            if(coarseReady && !localReady) detailFade=1.;
+            if(!coarseReady && localReady && detailFade>0.)
                 detailFade=smoothstep(lighting.skyDirection.w/2.4,.5*lighting.skyDirection.w,range);
         }
         // Cross-fade resolutions, not materials. Only transport ends at
@@ -1309,10 +1411,10 @@ void main() {
             vec2 fine=surfaceColor.xy*2.;
             ivec2 key=ivec2(floor(fine))&31;
             uint entry=atlas.cells[directory+uint(key.y*32+key.x)];
-            base=transportation(slot+65536u,fract(surfaceColor.xy)*512.,base,footprint,entry&31u,emission,mudSlope,rain,response);
+            base=transportation(slot+65536u,fract(surfaceColor.xy)*512.,rise,9.55462854,base,footprint,entry&31u,emission,mudSlope,rain,response);
             if(entry!=0u) {
                 uint start=directory+1024u+(entry>>5u)*196608u;
-                base=transportation(start,fract(fine)*512.,base,footprint,0u,emission,mudSlope,rain,response);
+                base=transportation(start,fract(fine)*512.,.5*rise,4.77731427,base,footprint,0u,emission,mudSlope,rain,response);
             }
             base=mix(base,ground,detailFade);
             response=mix(response,groundResponse,detailFade);

@@ -54,11 +54,14 @@ namespace workshop_radio {
             // Weather JSON is tiny, and PNG/MP3 are already compressed.
             // WinHTTP's automatic decompressor can abort before the first JSON byte.
             constexpr wchar_t headers[] = L"Accept-Encoding: identity\r\nIcy-MetaData: 0\r\n";
-            if (sink.cancelled() || !WinHttpSendRequest(request.value, headers, DWORD(-1),
-                    WINHTTP_NO_REQUEST_DATA, 0, 0, 0) || !WinHttpReceiveResponse(request.value, nullptr)) {
+            if (sink.cancelled()) return false;
+            if (!WinHttpSendRequest(request.value, headers, DWORD(-1),
+                    WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+                (!sink.cancelled() && !WinHttpReceiveResponse(request.value, nullptr))) {
                 std::fprintf(stderr, "WinHTTP send/receive error: %lu\n", GetLastError());
                 return false;
             }
+            if (sink.cancelled()) return false;
             DWORD code = 0, length = sizeof(code);
             if (!WinHttpQueryHeaders(request.value, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                     WINHTTP_HEADER_NAME_BY_INDEX, &code, &length, WINHTTP_NO_HEADER_INDEX) || code != 200) {
@@ -78,7 +81,7 @@ namespace workshop_radio {
         // Respect configured proxies first, but public weather/elevation APIs
         // must still work on machines with a stale or broken PAC setting.
         if (attempt(WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY)) return true;
-        return delivered ? false : attempt(WINHTTP_ACCESS_TYPE_NO_PROXY);
+        return !delivered && !sink.cancelled() && attempt(WINHTTP_ACCESS_TYPE_NO_PROXY);
 #else
         struct Curl {
             CURLcode status = curl_global_init(CURL_GLOBAL_DEFAULT);

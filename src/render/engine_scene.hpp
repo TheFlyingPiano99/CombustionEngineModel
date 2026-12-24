@@ -8,6 +8,7 @@
 #include <optional>
 #include <random>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -27,6 +28,7 @@
 #include "render/foliage.hpp"
 #include "render/road_grade.hpp"
 #include "render/railway.hpp"
+#include "render/bridge_surface.hpp"
 #include "render/road_paint.hpp"
 #include "render/water_surface.hpp"
 #include "world/planet_world.hpp"
@@ -115,7 +117,9 @@ public:
     }
     const Mud::Rain& groundWetness() const { return groundRain; }
     const world::WeatherSample& getWeather() const { return weather; }
-    void setObserver(Vector3 position) { observer = position; }
+    void setObserver(Vector3 position,bool freeFlight=false);
+    // A terrain worker can publish a new tangent frame during build().
+    Vector3 observerPosition() const { return observer; }
     void setObjectRanges(view_settings::Scenery ranges) { objectRanges=ranges; }
     float loadRadius() const { return localRadius; } // detail atlas, scene units
     float cameraRadius() const { return localRadius*world::StreamPolicy::cameraScale; }
@@ -189,10 +193,15 @@ public:
     std::span<const uint32_t> terrainIndices() const;
     enum SceneryLod { detailedHouse, detailedTower=detailedHouse+architecture::roofCount,
                       houseCard, towerCard, buildingBase, solidTree, treeCard=solidTree+foliage::assets, shadowTree, leafQuad,
-                      bridgeDeck, bridgePier, bridgeSteel, bridgeGuard, stoneGuard, stoneArch, bridgeRail, roadStripe,
-                      deckCard, pierCard, steelCard, trackBed, trackCrossing,
+                      bridgeDeck, bridgePier, bridgeSteel, bridgeGuard, stoneGuard, stoneArch, stoneWall, bridgeSlab, bridgeRail, roadStripe,
+                      deckCard, guardCard, stoneGuardCard, pierCard, steelCard, trackBed, trackCrossing,
                       crossingGate, crossingCard, signPost, signCard, hangarCard, truckCard, boatCard,
                       grassClose, grassTuft, grassCard, grassFarEdge, grassFar, lodCount };
+    static constexpr bool bridgeSweep(int kind) {
+        return kind==bridgeDeck || kind==deckCard || kind==bridgeGuard || kind==stoneGuard ||
+               kind==guardCard || kind==stoneGuardCard || kind==bridgeRail || kind==roadStripe ||
+               kind==stoneArch || kind==stoneWall || kind==bridgeSlab;
+    }
     using CrossingId=std::uint64_t;
     struct CrossingSite {
         CrossingId id;
@@ -247,6 +256,7 @@ public:
         static constexpr int layers=fullLayers+(frames-fullLayers+7)/8;
         static_assert(layers<=256);
         static constexpr int side=128,levels=8,planes=6;
+        static constexpr int leafSide=side/4; // top-left of each shared bark plane
         static constexpr int frame(int asset,int view) {
             if(asset>=assets) return buildingStart+(asset-assets)*views+view;
             if(view<bearings) return (asset<foliage::assets ? fullLayers+asset*bearings :
@@ -485,8 +495,13 @@ private:
     void submitTerrain(float elapsed,TerrainJob job);
     void publishTerrain();
     void resetTerrainFrame();
+    enum class FlightShift { none, away, home };
+    FlightShift flightShift=FlightShift::none;
+    void changeFlightFrame(std::optional<world::LocalFrame> next);
     void carryTruck(float before);
     void refreshLocalSurface();
+    float interpolatedHeight(float x,float y) const;
+    float groundHeight(Vector3 p,float* slope) const;
     void buildMapObjects(bool buildingsOnly=false);
     void selectGrass(Vector3 eye,const std::array<Vector4,4>& planes,bool warm=false);
     static void grassModels(std::array<std::vector<EngineSceneVertex>,lodCount>& models);
@@ -750,7 +765,7 @@ private:
     }
     std::array<Vector4,4> grassPlanes{};
     std::size_t shadowCards=0;
-    std::vector<Instance> truckDecks;
+    std::vector<bridge_layout::ContactDeck> truckDecks;
     std::vector<planar_contact::Barrier> barriers;
     std::optional<Vector2> barrierCenter;
     bool launchBarriers=false;
@@ -796,7 +811,7 @@ private:
     std::uint64_t terrainFullRevision = 0;
     int dirtyFirstRow=0,dirtyEndRow=0;
     terrain::Spline terrainSpline;
-    terrain::RoadGrade roadGrade;
+    std::shared_ptr<const terrain::RoadGrade> roadGrade;
     terrain::WaterSurface waterSurface;
     std::optional<world::TileKey> terrainCenter;
     std::vector<float> terrainGrid;
@@ -822,6 +837,9 @@ private:
     std::uint64_t terrainEpoch=0;
     float terrainElapsed=0;
     float blendElapsed=0;
+    std::optional<world::TileKey> submittedCenter;
+    std::stop_source terrainStop{std::nostopstate};
+    std::stop_token terrainCancel; // worker snapshot only
     std::unique_ptr<EngineScene> terrainBack;
     std::future<void> terrainWork;
 };

@@ -1,5 +1,6 @@
 #pragma once
 #include "car/car_body.hpp"
+#include "mechanics/vehicle_rotation.hpp"
 #include "car/manual_gear.hpp"
 #include "mechanics/planar_contact.hpp"
 #include "suspension/drive_connection.hpp"
@@ -40,6 +41,22 @@ public:
     bool clutchAssist=false;
     DriveConnection drive;
     std::array<Axle,2> axles;
+    using Vec3=linearalgebra::Vec3;
+    linearalgebra::Mat3 tilt() const {
+        return linearalgebra::Mat3::from(vehicle_rotation::tilt(body.roll,body.pitch));
+    }
+    Vec3 localHub(int a,int i) const {
+        return {longitudinal(a),axles[a].lateral(i),axles[a].wheels[i].hubZ};
+    }
+    Vec3 hubPosition(int a,int i) const {
+        const auto rotation=linearalgebra::rotateZ(heading)*vehicle_rotation::tilt(body.roll,body.pitch);
+        return Vec3{x,y,body.z}+rotation*localHub(a,i);
+    }
+    // Velocity in horizontal heading axes, arm measured from the sprung CG.
+    Vec3 hubVelocity(const linearalgebra::Mat3& pose,Vec3 arm,const Wheel& wheel) const {
+        return Vec3{speed,sway,body.vz}+cross(Vec3{body.rollRate,-body.pitchRate,yaw},arm)
+               +pose*Vec3{0,0,wheel.hubRate};
+    }
     // Last terrain probes and wave-resolved depth above the bottom of
     // each tire, in front-left, front-right, rear-left, rear-right order.
     std::array<Ground,4> contacts{};
@@ -92,6 +109,18 @@ private:
     void switchLamps(bool brakePedal);
     bool resolveBarriers(std::span<const Barrier> barriers);
     Vector2 travelRemainder{};
+public:
+    // Contact probes for bumper, hood, steps, tray, cab shoulders and roof.
+    // Sample only while tipping; ordinary driving keeps four terrain queries.
+    static constexpr Vec3 shell[]={
+        {2.76f,.79f,.54f},{2.48f,.64f,1.52f},{.98f,1.09f,.65f},
+        {-.50f,1.09f,.65f},{-3.16f,1.09f,.72f},{-3.07f,1.12f,1.78f},
+        {-.46f,1.12f,1.78f},{1.17f,.91f,2.28f},{-.42f,.93f,2.29f},
+        { .85f,.65f,2.44f},{-.24f,.65f,2.44f}
+    };
+private:
+    std::array<float,2*std::size(shell)> shellGround{};
+    bool probingShell=false;
     void step(float dt,Controls keys,const std::array<Ground,4>& ground,Vector2 ledgeNormal);
     float remainder=0;
 };

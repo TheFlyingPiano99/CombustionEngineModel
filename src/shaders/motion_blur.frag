@@ -58,6 +58,14 @@ float inkDepth(ivec2 p) {
     return inverseDepth(texelFetch(sceneDepth,p,0).r,blend.nearMeters)*blend.nearMeters;
 }
 
+// A swaying blade isn't a crease in the surface behind it. Reject the
+// pair, not just the nearer depth, so a sloping plane still cancels out.
+// Only read the extra tags where a tap would actually darken the ground.
+bool plantPair(ivec2 p,ivec2 d,ivec2 last) {
+    return texelFetch(scene,min(p+d,last),0).a>=plantRangeBase ||
+           texelFetch(scene,max(p-d,ivec2(0)),0).a>=plantRangeBase;
+}
+
 // Reciprocal depth is affine across a projected plane. Opposing taps cancel its slope,
 // leaving an ink edge on the near side and a short contact shade in recesses.
 // Run once, before glass and shutter accumulation, not per moving sub-frame.
@@ -76,11 +84,13 @@ vec3 inkAndContact(ivec2 p, vec4 surface,out vec2 depthSlope) {
         // Use the one-sided derivative least likely to cross a silhouette.
         // These taps are already needed for contact shading.
         depthSlope[i]=(abs(a-z)<abs(z-b) ? a-z : z-b)*scale;
-        edge = max(edge, (2.0*z-a-b)*scale);
+        float ridge=(2.0*z-a-b)*scale;
+        if(ridge>max(.004,edge) && (surface.a<=1. || !plantPair(p,d,last))) edge=ridge;
         float c = inkDepth(min(p+4*d,last));
         float e = inkDepth(max(p-4*d,ivec2(0)));
         float recess = (c+e-2.0*z)*scale;
-        contact += smoothstep(0.004,0.05,recess) * (1.0-smoothstep(0.10,0.32,recess));
+        if(recess>.004 && recess<.32 && (surface.a<=1. || !plantPair(p,4*d,last)))
+            contact += smoothstep(0.004,0.05,recess) * (1.0-smoothstep(0.10,0.32,recess));
     }
     vec3 shaded = base * (1.0 - vec3(0.15,0.17,0.145)*contact);
     return mix(shaded, shaded * vec3(0.32,0.28,0.31), smoothstep(0.004,0.04,edge));

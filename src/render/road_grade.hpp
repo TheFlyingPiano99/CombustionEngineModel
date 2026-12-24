@@ -1,107 +1,119 @@
 #pragma once
 #include "world/map_tile.hpp"
 #include <raymath.h>
-#include <array>
 #include <limits>
+#include <optional>
 #include <span>
 
 namespace terrain {
-// Roads share the DEM's triangles. Correct crossfall in a section through
-// each vertex, never by propagating height limits down a connected road.
+// The road is painted on the terrain, not a second mesh laid over it.
+// Sample a *single* rigid cross-section at each station of the mapped way.
+// Positions here are in metres (or scaled renderer units), not DEM pixels.
 class RoadGrade {
-    struct Section {
-        Vector2 toAxis{};
-        float distance2=std::numeric_limits<float>::infinity();
+public:
+    // Leave two millimetres per metre for Mercator/ENU skew and
+    // rounding of the distant local-frame coordinates.
+    static constexpr float maxBank=.098f;
+    struct Bank {
+        float centre,slope,halfWidth;
+        float projected() const { return halfWidth/std::sqrt(1+slope*slope); }
+        float at(float lateral) const { return centre+slope*lateral; }
+    };
+
+    struct Dip { int index; Vector2 axis; float run; bool rail; };
+    std::vector<Dip> dips;
+private:
+    struct Strip {
+        Vector2 a,normal;
+        float length,halfWidth;
+        bool rail;
     };
     struct Cell {
         int i;
         float sx,sy;
-        Section corner[4]{};
         Vector2 normal{};
         bool mapped=false,junction=false,rail=false;
     };
+    // Only the local, uniform part of the lattice has road-scale detail.
+    // Each entry points at a short list of strips, including the shoulders.
+    struct Range { unsigned first=0,count=0; };
+    std::vector<Range> index;
+    std::vector<Strip> strips;
+    std::vector<unsigned> candidates;
+    struct Cached { unsigned id; int cell=-1; };
+    using Cache=std::array<std::vector<Cached>,std::tuple_size_v<world::MapWindow>>;
     std::vector<float> eastAxis,northAxis;
     std::vector<Cell> cells;
     std::vector<unsigned char> road,locked;
     int row=0;
+    float scale=1;
 
-    // Use the GPU's tile coordinates and segment bins, including buffered
-    // lines at tile boundaries. A narrow track can miss all four corners.
-    static void routes(Cell& cell,const world::MapTile& tile,Vector2 lo,Vector2 hi,
-                       Vector2 du,Vector2 dv,const std::array<Vector2,4>& corners) {
+    static float ease(float t) {
+        t=std::clamp(t,0.f,1.f);
+        return t*t*(3-2*t);
+    }
+    // A one-cell apron keeps the grade through the last pavement triangle.
+    // Fade back into the original hillside, not the next road's elevation.
+    static float apron(float radius,float step) { return radius+1.415f*step; }
+    static float shoulder(float step) { return 1.5f*step; }
+
+    // Project each source segment just once. Rebuilding the normal
+    // from per-cell UV differences introduces small steps at grid lines,
+    // amplified by steep longitudinal grades. The native pixel lattice
+    // is affine in tile space; the fallback grid uses the actual ENU frame.
+    void routes(Cell& cell,const world::MapTile& tile,Vector2 lo,Vector2 hi,
+                float pad,Cache& cache,const auto& local) {
         using R=world::mvt::Routes;
         const auto& data=tile.transport;
         if(data.empty() || !(tile.roads || tile.rails)) return;
+        auto& table=cache[world::MapTile::slot(tile.key)];
+        if(table.empty()) table.resize(tile.roads+tile.rails+3*(tile.taxiSegments+tile.runwaySegments));
         const auto bin=[](float x){ return std::clamp(int(x/4),0,R::bins-1); };
-        const float scale=std::bit_cast<float>(data[R::header-2]);
-        const auto centre=Vector2Scale(Vector2Add(lo,hi),.5f);
-        const auto half=Vector2Scale(Vector2Subtract(hi,lo),.5f);
-        for(int y=bin(lo.y);y<=bin(hi.y);++y) for(int x=bin(lo.x);x<=bin(hi.x);++x) {
+        const int i=cell.i;
+        const float step=std::max(cell.sx,cell.sy);
+        const Vector2 centre{eastAxis[i%row]+.5f*cell.sx,northAxis[i/row]+.5f*cell.sy};
+        const int x0=bin(lo.x-pad),y0=bin(lo.y-pad);
+        for(int y=y0;y<=bin(hi.y+pad);++y) for(int x=x0;x<=bin(hi.x+pad);++x) {
             const unsigned range=data[y*R::bins+x];
             for(unsigned j=0;j<(range&255);++j) {
                 const unsigned k=data[(range>>8)+j], flags=data[k+2];
                 if(flags&(R::taxi|R::runway)) continue;
-                const auto a=R::unpack(data[k]),b=R::unpack(data[k+1]);
-                const float r=.5f*(flags&255)/scale;
-                if(std::max(a.x,b.x)+r<lo.x || std::min(a.x,b.x)-r>hi.x ||
-                   std::max(a.y,b.y)+r<lo.y || std::min(a.y,b.y)-r>hi.y) continue;
-                const Vector2 n{a.y-b.y,b.x-a.x};
-                if(Vector2LengthSqr(n)==0 || std::abs((centre.x-a.x)*n.x+(centre.y-a.y)*n.y)>
-                   half.x*std::abs(n.x)+half.y*std::abs(n.y)+r*Vector2Length(n)) continue;
-                // Convert signed pixel offsets to the local lattice using
-                // the UV Jacobian. Compare finite segments at joins, but
-                // never move a sample along the tangent beyond an endpoint.
-                const Vector2 gradient{Vector2DotProduct(n,du),Vector2DotProduct(n,dv)};
-                const float norm2=Vector2LengthSqr(gradient);
-                if(norm2<=0) continue;
-                const auto normal=Vector2Normalize(gradient);
-                if(cell.mapped && std::abs(Vector2DotProduct(cell.normal,normal))<.99999f)
+                auto& item=table[(k-R::header)/3];
+                if(item.cell==i) continue; // Same segment in several bins.
+                if(item.cell<0) {
+                    const auto a=local(R::unpack(data[k])),b=local(R::unpack(data[k+1]));
+                    const auto d=Vector2Subtract(b,a);
+                    const float length=Vector2Length(d);
+                    if(!length || !(flags&255)) continue;
+                    item.id=unsigned(strips.size());
+                    strips.push_back({a,{-d.y/length,d.x/length},length,.5f*(flags&255)*scale,bool(flags&256)});
+                }
+                item.cell=i;
+                const auto& [a,n,length,r,rail]=strips[item.id];
+                const Vector2 tangent{n.y,-n.x};
+                const auto delta=Vector2Subtract(centre,a);
+                const float t=Vector2DotProduct(delta,tangent);
+                const float end=t-std::clamp(t,0.f,length);
+                const float side=std::abs(Vector2DotProduct(delta,n));
+                const float reach=apron(r,step)+shoulder(step)+.5f*std::hypot(cell.sx,cell.sy);
+                if(side*side+end*end>reach*reach) continue;
+                candidates.push_back(item.id);
+                if(side>r+.5f*(cell.sx*std::abs(n.x)+cell.sy*std::abs(n.y)) ||
+                   std::abs(end)>r+.5f*(cell.sx*std::abs(n.y)+cell.sy*std::abs(n.x))) continue;
+                if(cell.mapped && std::abs(Vector2DotProduct(cell.normal,n))<.99999f)
                     cell.junction=true;
                 cell.mapped=true;
-                cell.normal=normal;
-                cell.rail|=bool(flags&256u);
-                const Vector2 line{n.y,-n.x};
-                const float len2=Vector2LengthSqr(line);
-                for(int h=0;h<4;++h) {
-                    const Vector2 q{corners[h].x-a.x,corners[h].y-a.y};
-                    const float t=std::clamp(Vector2DotProduct(q,line)/len2,0.f,1.f);
-                    const float distance2=Vector2DistanceSqr(q,Vector2Scale(line,t));
-                    if(distance2<cell.corner[h].distance2)
-                        cell.corner[h]={Vector2Scale(gradient,-Vector2DotProduct(q,n)/norm2),distance2};
-                }
+                cell.normal=n;
+                cell.rail|=rail;
             }
         }
     }
 
-    // Sample the original ABC/ACD triangles at the foot of the normal.
-    // Axis spacing changes at LOD boundaries; never extrapolate from a
-    // different cell size or pull a water/foundation height onto a road.
-    float reference(const std::vector<float>& base,int i,Vector2 offset) const {
-        int x=i%row,y=i/row;
-        const float px=eastAxis[x]+offset.x,py=northAxis[y]+offset.y;
-        const auto locate=[](const auto& axis,int& j,float value) {
-            if(value<axis.front() || value>axis.back()) return false;
-            while(j>0 && axis[j]>value) --j;
-            while(j+1<int(axis.size()) && axis[j+1]<value) ++j;
-            if(j+1==int(axis.size())) --j;
-            return true;
-        };
-        if(!locate(eastAxis,x,px) || !locate(northAxis,y,py)) return base[i];
-        const float u=(px-eastAxis[x])/(eastAxis[x+1]-eastAxis[x]);
-        const float v=(py-northAxis[y])/(northAxis[y+1]-northAxis[y]);
-        const int a=y*row+x,b=a+(u>=v ? 1 : row),c=a+row+1;
-        if(locked[a] || locked[b] || locked[c]) return base[i];
-        return base[a]+std::abs(u-v)*(base[b]-base[a])+std::min(u,v)*(base[c]-base[a]);
-    }
-
 public:
-    // On the unmodified DEM find valleys where the two required ramp
-    // lengths overlap. The grid only supplies candidates. The bridge
-    // planner must still trace a connected dry way through each one.
-    struct Dip { int index; Vector2 axis; float run; bool rail; };
-    std::vector<Dip> dips;
-private:
-    void findDips(const std::vector<float>& base,float unit) {
+    // Look for overlapping longitudinal approaches on the original DEM.
+    void findValleys(const std::vector<float>& base) {
+        dips.clear();
+        const float unit=scale;
         const int rows=int(base.size())/row;
         for(const auto& cell:cells) {
             if(cell.junction || std::max(cell.sx,cell.sy)>20*unit) continue;
@@ -127,8 +139,7 @@ private:
             if(run>0) dips.push_back({i,axis,run,cell.rail});
         }
     }
-public:
-    bool active() const { return !cells.empty(); }
+    bool active() const { return !candidates.empty(); }
     bool onRoute(int i) const { return road[i]!=0; }
 
     // At a cut, derive the road normal from the pavement side only.
@@ -142,7 +153,13 @@ public:
                 i>=row && (!pinned || road[i-row]), i+row<int(road.size()) && (!pinned || road[i+row])};
     }
     void build(const world::MapWindow& maps,world::TileKey origin,std::span<const Vector2> atlas,
-               std::span<const float> axis,auto fixed,std::span<const float> north={}) {
+               std::span<const float> axis,auto fixed,std::span<const float> north={},float unit=1,
+               const world::LocalFrame* frame=nullptr,Vector2 centre={}) {
+        scale=unit;
+        strips.clear();
+        candidates.clear();
+        dips.clear();
+        index.clear();
         if(north.empty()) north=axis;
         cells.clear();
         eastAxis.assign(axis.begin(),axis.end());
@@ -153,11 +170,16 @@ public:
         for(int i=0;i<int(atlas.size());++i) locked[i]=fixed(i);
         if(origin.zoom!=world::StreamPolicy{}.localZoom ||
            std::ranges::none_of(maps,[](const auto& t){return t && (t->roads || t->rails);})) return;
+        Cache cache;
+        index.resize(atlas.size());
         constexpr int mask=world::StreamPolicy::horizonSpan*16-1;
         const int baseX=(origin.x&~mask)/4,baseY=(origin.y&~mask)/4;
         for(int y=0;y<int(north.size())-1;++y) for(int x=0;x<row-1;++x) {
             const int i=y*row+x;
             Cell cell{i,axis[x+1]-axis[x],north[y+1]-north[y]};
+            const float step=std::max(cell.sx,cell.sy);
+            if(step>20*unit) continue;
+            const auto first=unsigned(candidates.size());
             Vector2 lo=atlas[i],hi=lo;
             for(int k:{i+1,i+row,i+row+1}) {
                 lo=Vector2Min(lo,atlas[k]);
@@ -165,11 +187,12 @@ public:
             }
             const auto du=Vector2Scale(Vector2Subtract(atlas[i+1],atlas[i]),1/cell.sx);
             const auto dv=Vector2Scale(Vector2Subtract(atlas[i+row],atlas[i]),1/cell.sy);
+            if(!frame && du.x*dv.y==du.y*dv.x) continue;
             // Protect water from road cut/fill independently of water
             // leveling. A narrow stream can miss all four corners. Include
             // the half-pixel support of the interpolated shoreline.
             constexpr int side=world::MapTile::side;
-            constexpr float pad=.5f/side;
+            const float pad=std::max(.5f/side,(apron(0,step)+shoulder(step))*std::max(Vector2Length(du),Vector2Length(dv)));
             bool wet=false;
             for(int v=int(std::floor(lo.y-pad));v<=hi.y+pad && !wet;++v)
                 for(int u=int(std::floor(lo.x-pad));u<=hi.x+pad;++u) {
@@ -178,17 +201,36 @@ public:
                     if(!tile || tile->key!=key) continue;
                     const auto pixel=[&](Vector2 p){return Vector2{(p.x-u)*side,(p.y-v)*side};};
                     const auto a=pixel(lo),b=pixel(hi);
-                    if(tile->waterIn(std::max(0,int(a.x-.5f)),std::max(0,int(a.y-.5f)),
+                    if(b.x>=-.5f && b.y>=-.5f && a.x<side+.5f && a.y<side+.5f &&
+                       tile->waterIn(std::max(0,int(a.x-.5f)),std::max(0,int(a.y-.5f)),
                                      std::min(side-1,int(b.x+.5f)),std::min(side-1,int(b.y+.5f)))>=0) {
                         wet=true;
                         break;
                     }
-                    if(b.x>=0 && b.y>=0 && a.x<side && a.y<side)
-                        routes(cell,*tile,a,b,Vector2Scale(du,side),Vector2Scale(dv,side),
-                               {pixel(atlas[i]),pixel(atlas[i+1]),pixel(atlas[i+row]),pixel(atlas[i+row+1])});
+                    routes(cell,*tile,a,b,pad*side,cache,[&](auto p) {
+                        if(frame) {
+                            // Buffered endpoints can lie outside this tile.
+                            // tileCoordinate clamps UVs: carry the integer
+                            // part first or the line turns at the seam.
+                            const int x=int(std::floor(p.x/side)),y=int(std::floor(p.y/side));
+                            const int n=world::tileSide(key.zoom);
+                            const world::TileKey owner{key.zoom,(key.x+x+n)%n,key.y+y};
+                            const auto q=frame->toLocal(world::tileCoordinate(owner,p.x/side-x,p.y/side-y));
+                            return Vector2{float(q.east_m*unit-centre.x),float(q.north_m*unit-centre.y)};
+                        }
+                        const auto uv=pixel(atlas[i]);
+                        const float dx=(p.x-uv.x)/side,dy=(p.y-uv.y)/side;
+                        const float det=du.x*dv.y-du.y*dv.x;
+                        return Vector2{axis[x]+(dx*dv.y-dy*dv.x)/det,north[y]+(dy*du.x-dx*du.y)/det};
+                    });
                 }
-            if(wet) for(int k:{i,i+1,i+row,i+row+1}) locked[k]=1;
-            else if(cell.mapped) cells.push_back(cell);
+            if(wet) {
+                for(int k:{i,i+1,i+row,i+row+1}) locked[k]=1;
+                candidates.resize(first);
+            } else {
+                index[i]={first,unsigned(candidates.size())-first};
+                if(cell.mapped) cells.push_back(cell);
+            }
         }
         // A later quad may lock a corner shared by an earlier route.
         std::erase_if(cells,[&](const Cell& cell) {
@@ -201,60 +243,85 @@ public:
         }
     }
 
-    // Clamp only the rise away from the mapped centreline. Read a frozen
-    // surface so one cut cannot cause another, even on a long steep hill.
-    void solve(std::vector<float>& z,float maxCut,float unit=1) {
-        dips.clear();
-        if(cells.empty()) return;
-        const auto base=z;
-        findDips(base,unit);
-        const int rows=int(z.size())/row;
-        std::vector<Section> sections(z.size());
-        for(const auto& cell:cells) {
-            // A distant coarse quad can cover an entire neighbourhood.
-            if(std::max(cell.sx,cell.sy)>20*unit) continue;
-            int k=0;
-            for(int i:{cell.i,cell.i+1,cell.i+row,cell.i+row+1}) {
-                const auto& section=cell.corner[k++];
-                if(section.distance2<sections[i].distance2) sections[i]=section;
+    // Fractional grid coordinates. The callback reads only ungraded
+    // elevations, including the current streaming interpolation phase.
+    template<class Height>
+    float sample(float x,float y,float original,const Height& height,float* slope=nullptr) const {
+        if(!active()) return original;
+        const int col=std::min(int(x),row-2),line=std::min(int(y),int(northAxis.size())-2);
+        const int i=line*row+col;
+        const auto [first,count]=index[i];
+        if(!count) return original;
+        const float u=x-col,v=y-line;
+        const auto mix=[&](float a,float b,float c,float d) {
+            return std::lerp(std::lerp(a,b,u),std::lerp(c,d,u),v);
+        };
+        const float protect=mix(locked[i],locked[i+1],locked[i+row],locked[i+row+1]);
+        if(protect>=1) return original;
+        const float sx=eastAxis[col+1]-eastAxis[col],sy=northAxis[line+1]-northAxis[line];
+        const float step=std::max(sx,sy);
+        const Vector2 p{eastAxis[col]+u*sx,northAxis[line]+v*sy};
+        // Blending is local to competing footprints. A hard switch to
+        // another tangent at a bend (or between two parallel roads)
+        // would create a step, even with both banks individually legal.
+        // Penalise shoulders so they never win over a nearby centreline.
+        struct Hit { float side,distance,score; };
+        const auto project=[&](const Strip& s) {
+            const auto q=Vector2Subtract(p,s.a);
+            const float t=q.x*s.normal.y-q.y*s.normal.x;
+            const float end=t-std::clamp(t,0.f,s.length);
+            const float side=Vector2DotProduct(q,s.normal);
+            const float d=std::sqrt(side*side+end*end);
+            return Hit{side,d,d+4*std::max(0.f,d-s.halfWidth)};
+        };
+        unsigned best=first;
+        auto nearest=project(strips[candidates[first]]);
+        for(unsigned j=first+1;j<first+count;++j) {
+            const auto hit=project(strips[candidates[j]]);
+            if(hit.score<nearest.score) {
+                best=j;
+                nearest=hit;
             }
         }
-        bool changed=false;
-        for(int i=0;i<int(z.size());++i) if(road[i]) {
-            const auto offset=sections[i].toAxis;
-            const float distance=Vector2Length(offset);
-            if(distance<.001f*unit) continue;
-            const float rise=reference(base,i,offset)-base[i];
-            const float limit=.098f*distance;
-            // Keep a hard local budget, including at a cliff or tile seam.
-            // A sample on the centreline has no cut/fill allowance at all.
-            const float budget=std::min(maxCut,.40f*distance);
-            z[i]+=std::clamp(rise-std::clamp(rise,-limit,limit),-budget,budget);
-            changed|=z[i]!=base[i];
+        // Preserve the pivot exactly, even at a junction.
+        if(nearest.distance<1.e-5f*step) return original;
+        const auto section=[&](const Strip& route,float side) -> std::optional<Bank> {
+            const float dx=route.normal.x/sx,dy=route.normal.y/sy;
+            const float cx=x-side*dx,cy=y-side*dy;
+            const auto read=[&](float offset) -> std::optional<float> {
+                const float a=cx+offset*dx,b=cy+offset*dy;
+                if(a<0 || b<0 || a>row-1 || b>northAxis.size()-1) return {};
+                const int j=std::min(int(b),int(northAxis.size())-2)*row+std::min(int(a),row-2);
+                if(locked[j] || locked[j+1] || locked[j+row] || locked[j+row+1]) return {};
+                return height(a,b);
+            };
+            const auto centre=read(0);
+            if(!centre) return {};
+            // Estimate the tangent of the interpolant at the pivot, not the
+            // secant across two shoulders that may lie on different terraces.
+            const float probe=std::min(.2f*scale,route.halfWidth);
+            const auto minus=read(-probe),plus=read(probe);
+            const float gradient=minus && plus ? (*plus-*minus)/(2*probe) :
+                (plus.value_or(*centre)-minus.value_or(*centre))/probe;
+            return Bank{*centre,std::clamp(gradient,-maxBank,maxBank),route.halfWidth};
+        };
+        float sum=0,weights=0,cover=0;
+        for(unsigned j=first;j<first+count;++j) {
+            const auto& route=strips[candidates[j]];
+            const auto hit=j==best ? nearest : project(route);
+            if(hit.score>=1.6f*nearest.score || hit.distance>=apron(route.halfWidth,step)+shoulder(step)) continue;
+            const auto bank=section(route,hit.side);
+            if(!bank) continue;
+            if(j==best && slope) *slope=bank->slope;
+            const float fade=1-ease((hit.distance-apron(bank->projected(),step))/shoulder(step));
+            if(count==1) return std::lerp(original,bank->at(hit.side),fade*(1-ease(protect)));
+            const float w=fade*(1-ease((hit.score-nearest.score)/(.6f*nearest.score)));
+            sum+=w*(bank->at(hit.side)-original);
+            weights+=w;
+            cover=std::max(cover,w);
         }
-        if(!changed) return;
-        // Diffuse cut/fill, not absolute height, into the shoulders. The
-        // road edges stay pinned and unaffected terrain remains unchanged.
-        std::vector<float> correction(z.size());
-        for(size_t i=0;i<z.size();++i) correction[i]=z[i]-base[i];
-        for(int pass=0;pass<8;++pass) {
-            for(int y=1;y<rows-1;++y) for(int x=1+(y+pass)%2;x<row-1;x+=2) {
-                const int i=y*row+x;
-                if(road[i] || locked[i]) continue;
-                const float fill=.22f*(correction[i-1]+correction[i+1]+correction[i-row]+correction[i+row]);
-                if(fill==0) { correction[i]=0; continue; }
-                // Fade over the hillside without growing a new local
-                // extremum on a flat terrace beside a steep cut.
-                float lo=base[i],hi=base[i];
-                for(int j:{i-1,i+1,i-row,i+row}) if(!locked[j]) {
-                    lo=std::min(lo,base[j]);
-                    hi=std::max(hi,base[j]);
-                }
-                correction[i]=std::clamp(fill,lo-base[i],hi-base[i]);
-            }
-        }
-        for(size_t i=0;i<z.size();++i)
-            if(!road[i]) z[i]=base[i]+correction[i];
+        return weights>0 ? original+(1-ease(protect))*cover*(sum/weights) : original;
     }
+
 };
 }

@@ -12,53 +12,45 @@ struct Axle {
     std::array<ShockAbsorber,2> shocks;
     float steeringAngle_rad=0;
 
+    // Wheel-end losses, before reflection through the final drive. NTN
+    // 9013E table 1.2: tapered roller bearings, mu = 0.0017..0.0025.
+    // Seal preload and oil shear are lumped estimates per hub, separate
+    // from the existing prop shaft bearing and tire rolling resistance.
+    static float resistedTorque(const Wheel& w,float torque,float dt) {
+        constexpr float mu=.002f,journalRadius_m=.035f;
+        constexpr float seal_Nm=.85f,oil_Nms=.045f;
+        const float resistance=seal_Nm+mu*journalRadius_m*w.tire.normal+oil_Nms*std::abs(w.omega);
+        // Static friction holds below breakaway. A stopping impulse
+        // cannot reverse the wheel or start an oscillation at rest.
+        const float stop=torque+w.inertia()*w.omega/dt;
+        return torque-std::clamp(stop,-resistance,resistance);
+    }
+
     // Track is the physical length, not the horizontal projection. Limit
-    // articulation before the beam can go vertical on a bad height sample.
+    // articulation relative to the frame, never the attitude of the vehicle.
     static constexpr float maxRoll=.60f;
     float roll() const {
-        return std::asin(std::clamp((wheels[0].z-wheels[1].z)/trackWidth_m,
+        return std::asin(std::clamp((wheels[0].hubZ-wheels[1].hubZ)/trackWidth_m,
                                     -std::sin(maxRoll),std::sin(maxRoll)));
     }
     float halfSpan() const { return .5f*trackWidth_m*std::cos(roll()); }
     float lateral(int i) const { return i ? -halfSpan() : halfSpan(); }
     float heightAt(float y) const {
-        return .5f*(wheels[0].z+wheels[1].z)+y*std::tan(roll());
+        return .5f*(wheels[0].hubZ+wheels[1].hubZ)+y*std::tan(roll());
     }
     void integrate(float dt,float heaveAcceleration,float angularAcceleration) {
         const float angle=roll();
-        const float speed=.5f*(wheels[0].vz+wheels[1].vz)+dt*heaveAcceleration;
-        const float centre=.5f*(wheels[0].z+wheels[1].z)+dt*speed;
-        float rate=(wheels[0].vz-wheels[1].vz)/(trackWidth_m*std::cos(angle))+dt*angularAcceleration;
+        const float speed=.5f*(wheels[0].hubRate+wheels[1].hubRate)+dt*heaveAcceleration;
+        const float centre=.5f*(wheels[0].hubZ+wheels[1].hubZ)+dt*speed;
+        float rate=(wheels[0].hubRate-wheels[1].hubRate)/(trackWidth_m*std::cos(angle))+dt*angularAcceleration;
         const float next=std::clamp(angle+dt*rate,-maxRoll,maxRoll);
         if(std::abs(next)>=maxRoll && rate*next>0) rate=0;
         const float rise=.5f*trackWidth_m*std::sin(next);
         const float vertical=.5f*trackWidth_m*std::cos(next)*rate;
-        wheels[0].z=centre+rise;
-        wheels[1].z=centre-rise;
-        wheels[0].vz=speed+vertical;
-        wheels[1].vz=speed-vertical;
-    }
-
-    // At full tire crush, resolve overlap as position error, never as
-    // upward velocity. A correction at one end must still respect the
-    // rigid beam's articulation limit.
-    void stopAtGround() {
-        constexpr float radius=Tire::outerRadius_m-Tire::maxCompression_m;
-        if(wheels[0].z>=wheels[0].groundZ+radius && wheels[1].z>=wheels[1].groundZ+radius) return;
-        for(auto& wheel:wheels) {
-            const float floor=wheel.groundZ+radius;
-            if(wheel.z>=floor) continue;
-            wheel.z=floor;
-            wheel.vz=std::max(0.f,wheel.vz);
-        }
-        const int high=wheels[0].z>wheels[1].z?0:1;
-        auto& upper=wheels[high];
-        auto& low=wheels[1-high];
-        const float limit=upper.z-trackWidth_m*std::sin(maxRoll);
-        if(low.z<limit) {
-            low.z=limit;
-            if(low.vz<upper.vz) low.vz=upper.vz=std::max(0.f,.5f*(low.vz+upper.vz));
-        }
+        wheels[0].hubZ=centre+rise;
+        wheels[1].hubZ=centre-rise;
+        wheels[0].hubRate=speed+vertical;
+        wheels[1].hubRate=speed-vertical;
     }
 
     struct WheelFrame {

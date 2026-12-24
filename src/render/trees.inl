@@ -163,8 +163,10 @@ void growTree(TreeAsset& tree,int asset) {
             const float space=std::min(1.09f*aspect-std::hypot(stem.x,stem.y),std::min(1.045f-stem.z,stem.z+.23f));
             const float fit=std::min(1.f,space/(Vector3Length(along)+Vector3Length(wide)));
             if(fit<.08f) continue;
-            along=Vector3Scale(along,fit);
-            wide=Vector3Scale(wide,fit);
+            // Halve both dimensions about the stem. The 3D instances
+            // and all billboard captures share these exact vectors.
+            along=Vector3Scale(along,.5f*fit);
+            wide=Vector3Scale(wide,.5f*fit);
             tree.leaves.push_back({stem,along,{wide.x,wide.y,wide.z,tint*(.85f+.30f*noise(key+6))}});
         }
     };
@@ -312,6 +314,10 @@ const TreeAsset& treeAsset(int id) {
             // blades rather than stripping branches in construction order.
             for(size_t n=tree.leaves.size();n>1;--n)
                 std::swap(tree.leaves[n-1],tree.leaves[world::mixBits(unsigned(n)+271u*i)%n]);
+            // Trim only after shuffling so every branch has the same
+            // chance of keeping its leaves. Seasonal thinning follows.
+            tree.leaves.resize(tree.leaves.size()*3/4);
+            tree.leaves.shrink_to_fit();
         }
         return result;
     }();

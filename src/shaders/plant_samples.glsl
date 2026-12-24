@@ -21,11 +21,16 @@ vec4 plantPlane(int plane,int frame,vec2 uv,float lod) {
 // The model is thinned by instance, not by fragment. One stamp is
 // exactly one leaf, including on narrow conifers and at coarse mips.
 vec3 leafPaint(int species,vec2 uv,vec3 info) {
-    float lod=clamp(log2(128.*max(length(dFdx(uv)),length(dFdy(uv)))),0.,7.);
-    vec4 stamp=plantPlane(3+int(info.x),species,uv,lod);
+    // Leaf ink occupies 32x32 in a 128px plane. Stop at its own 1x1
+    // mip and inset both edges before filtering, including shadow taps.
+    const float side=32.;
+    float lod=clamp(log2(side*max(length(dFdx(uv)),length(dFdy(uv)))),0.,5.);
+    float border=.5*exp2(ceil(lod))/side;
+    vec2 p=clamp(uv,border,1.-border)*(side/128.);
+    vec4 stamp=textureLod(plantAtlas,vec3((3.+info.x+p.x)/6.,p.y,float(species)),lod);
     // Blue carries independent bark data, not premultiplied leaf ink.
     vec2 ink=stamp.rg/max(stamp.a,.001);
-    if(stamp.a<mix(.46,.29,smoothstep(2.,6.,lod))) discard;
+    if(stamp.a<mix(.46,.29,smoothstep(0.,4.,lod))) discard;
     return ink.r*1.25*(vec3(1.)+vec3(.43,.11,-.27)*(ink.g-.5));
 }
 
