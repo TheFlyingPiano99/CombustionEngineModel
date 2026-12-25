@@ -104,6 +104,11 @@ struct LaunchHull {
 
     static constexpr vehicle_mass::Tank tank{{-.13f,0,.06f},{.128f,.19f,.108f}};
     static constexpr std::array<float,3> tillerMount{.026f,-.125f,.045f},tillerEnd{-.76f,-.22f,.045f};
+    static Vector3 exhaustRim(size_t index) {
+        const float side=index%2 ? -1.f : 1.f;
+        return {transom-.16f,side*(.46f-.065f*float(index/2)),.36f};
+    }
+
     static constexpr float posts[]{.08f,1.30f};
     static float postY(float x,float side) {
         return side*(x>1 ? seatHalfWidth(seats[2])-.045f : .62f);

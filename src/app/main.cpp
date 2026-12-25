@@ -127,15 +127,20 @@ namespace {
         return true;
     }
 
-    bool downloadDepth(world::TileKey key,world::DepthData& out,std::stop_token token={}) {
+    bool downloadDepth(world::TileKey key,world::DepthData& out,std::stop_token token={},
+                       world::TerrainCache* cache=nullptr) {
         auto tile=std::make_shared<world::DepthTile>();
         tile->key=key;
         std::string body;
+        bool lakes=cache && tile->readLakes(cache->readLakes(key));
+        if(!lakes && !token.stop_requested() && downloadLimited(tile->lakeUrl(),body,world::maxVectorBytes,token) &&
+           !token.stop_requested() && tile->readLakes(body)) {
+            lakes=true;
+            if(cache) cache->enqueueLakes(key,std::move(body));
+        }
+        body.clear();
         if(downloadLimited(world::terrariumElevationTileUrl(key),body,2*1024*1024,token) && !token.stop_requested())
             tile->bed=VulkanEngineView::decodeElevationTile(key,body);
-        body.clear();
-        const bool lakes=downloadLimited(tile->lakeUrl(),body,2*1024*1024,token) &&
-                         !token.stop_requested() && tile->readLakes(body);
         if(!tile->bed.valid() && !lakes) return false;
         out=std::move(tile);
         return true;
@@ -752,7 +757,9 @@ int main(int argc, char** argv) {
         std::chrono::steady_clock::time_point nextOutlines{};
         float plannedRange=-1;
         bool plannedRoofs=false;
-        world::TileStream<world::DepthData> depths(downloadDepth,4,2);
+        world::TileStream<world::DepthData> depths([&terrainCache](auto key,auto& out,std::stop_token stop) {
+            return downloadDepth(key,out,stop,&terrainCache);
+        },4,2);
         std::vector<world::TileKey> depthKeys;
         world::DepthWindow depthWindow{};
         std::vector<world::TileKey> mapKeys;
@@ -1806,7 +1813,7 @@ int main(int argc, char** argv) {
             radio.update(radioOn, !engineView->inMainMenu(), engineView->getRadioFrequency_kHz(), radioSupply,
                          workshopPower.volume*listener.radioReach(), listener, ambience * ambience, engineView->speechCue(),
                          liveRadio, engineView->isRadioFM(), radioLocation, engineView->launchSound(),
-                         engineView->tireSounds(),engineView->winchSound(listener));
+                         engineView->tireSounds(),engineView->winchSound(listener),engineView->splashSounds(listener));
             if (input.viewSettings) engineView->setSettings(*input.viewSettings);
             data.viewSettings = engineView->getSettings();
             data.viewRanges = engineView->getRanges();

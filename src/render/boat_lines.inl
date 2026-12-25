@@ -1,32 +1,122 @@
-// The hangar owns a permanent pile on the bank side of the berth, even
-// without streamed buildings. Sample the water under the hull, not the bank.
+// Search from the two flanks of the slipway, not from a fixed river
+// coordinate. Keep a usable berth stable as finer surveys arrive.
+std::optional<EngineScene::LaunchSite> EngineScene::findBerth(const Launch& b) const {
+    const auto& home=launches.front();
+    const float start=hall.fore_m+12.f,offset=hall.rampHalfWidth_m+4.5f;
+    const auto candidate=[](Vector2 p,float heading,float side) {
+        const size_t cleat=side>0 ? 5 : 3;
+        const float aft=workshop::BoatRig::eyes[cleat].x;
+        const auto pile=Vector2Add(p,Vector2Rotate({aft,-side*1.8f},heading));
+        return LaunchSite{p,pile,heading,cleat};
+    };
+    // Preserve the launch preview while the map is unknown, but do not
+    // treat a confirmed stretch of dry ground as provisional open water.
+    const auto preferred=candidate({start,offset},60.f*DEG2RAD,1);
+    const auto previous=home.berth.value_or(preferred);
+    if(!mappedWater(previous.center.x,previous.center.y).has_value()) {
+        if(home.waitingForBerth) return {};
+        return previous;
+    }
+
+    const auto wet=[&](Vector2 p,float draft) {
+        if(hall.rampFootprint(p.x,p.y,.45f) || hall.inside(p.x,p.y) ||
+           !mappedWater(p.x,p.y).value_or(false)) return false;
+        const auto q=meters(p.x,p.y,0);
+        // A simplified bed is for distant rendering only. Its omission
+        // must not turn a navigable berth into dry land during a flight.
+        if(waterDepthAt(q)<draft) return false;
+        const float z=terrainHeightAt(q);
+        return !terrainSpline.active() || shoreDetailAt({q.x,q.y,z})<1 ||
+               z-solidHeightAt(q)>=draft*unitsPerMeter;
+    };
+    const auto fits=[&](const LaunchSite& site) {
+        const auto p=site.center;
+        if(!wet(site.post,.25f)) return false;
+        const auto at=[&](float x,float y) {
+            return Vector2Add(p,Vector2Rotate({x,y},site.heading));
+        };
+        // Include the chines, projecting screw and a short run out from
+        // the bow. A single wet centre pixel is not a navigable berth.
+        if(!wet(at(workshop::LaunchHull::transom-b.shaft,0),.5f) ||
+           !wet(at(3.5f,0),.45f)) return false;
+        for(const auto& section:workshop::LaunchHull::lines)
+            for(float side:{-1.f,1.f})
+                if(!wet(at(section.x,side*(section.width+.15f)),.45f)) return false;
+        return true;
+    };
+    // A passing truck or another launch must not evict an already moored
+    // boat when a tile refreshes. Check traffic only for a new placement.
+    if(home.berth && wet(previous.center,.55f) && fits(previous)) return previous;
+    // Two-metre rings, checking both banks at the same distance. Prefer
+    // pointing away from the ramp; fall back to lying parallel to it.
+    for(int ring=0;ring<=28;++ring) {
+        for(int dx=ring;dx>=-ring;--dx) for(int dy=-ring;dy<=ring;++dy) {
+            if(std::max(std::abs(dx),std::abs(dy))!=ring) continue;
+            const float x=start+2*dx,y=offset+2*dy;
+            if(x<hall.fore_m+4.5f || y<0 || y>50) continue;
+            for(float side:{1.f,-1.f}) {
+                const Vector2 p{x,side*y};
+                if(!wet(p,.55f)) continue;
+                for(float angle:{60.f,30.f,0.f,90.f,-30.f,-60.f,-90.f}) {
+                    const auto site=candidate(p,side*angle*DEG2RAD,side);
+                    if(fits(site) && launchSiteClear(p,site.heading,0)) return site;
+                }
+            }
+        }
+    }
+    return {};
+}
+
+static constexpr float mooringEyeHeight_m=.87f;
+
 Winch::Vec3 EngineScene::hangarPost() const {
-    const float x=boatDatumX()+Launch::dockX;
-    return {x-2.f,-.55f,launchWaterline(meters(x,0,0))/unitsPerMeter+.87f};
+    const auto p=launches.front().berth->post;
+    return {p.x,p.y,launchWaterline(meters(p.x,p.y,0))/unitsPerMeter+mooringEyeHeight_m};
 }
 
 void EngineScene::prepareHangarLaunch() {
-    if(remoteFlight() || sailingFrame || launches.front().distant) return;
+    auto& home=launches.front();
+    if(remoteFlight() || sailingFrame || home.distant || home.berthRevision==terrainGeneration) return;
+    if(home.berth && !detailedWorkshop) return;
     auto& b=launchAt(0);
-    // Only the stock boat in its initial idle pose. Leaving the helm sets
-    // adrift, so casting off and returning to the berth never re-ties it.
-    if(!b.layout || b.aboard || b.adrift || b.tow || b.x!=Launch::dockX || b.y!=0) return;
-    // Due north runs into the Budapest bank; depart along the channel.
-    if(getWorkshopLocationIndex()==0) b.heading=60.f*DEG2RAD;
-    const auto post=hangarPost();
+    // Never move a boat the player has taken out, towed or secured.
+    if(!b.layout || b.aboard || b.adrift || b.secured || b.tow || b.rig.winch.connected() ||
+       b.rig.anchor.deployed() || std::hypot(b.x-home.spawn.x,b.y-home.spawn.y)>.01f) return;
+    home.berthRevision=terrainGeneration;
+    const auto site=findBerth(b);
     auto& rope=b.rig.mooring;
-    if(rope.deployed()) {
-        // The first terrain tile can replace the provisional water level.
-        // Move the entire idle line with it, without introducing tension.
-        const auto delta=post-rope.goal;
-        if(length(delta)<.001f) return;
-        rope.line.translate(delta);
-        rope.tip=rope.goal=post;
-    } else {
-        constexpr auto cleat=workshop::BoatRig::eyes[3]; // port quarter
-        rope.tie(boatEye(b,cleat),cleat,post);
+    if(!site) {
+        home.waitingForBerth=true;
+        home.berth.reset();
+        rope.stow();
+        postCentre.reset();
+        return;
     }
-    postCentre.reset();
+    home.waitingForBerth=false;
+    const Vector2 spawn{site->center.x-boatDatumX(),site->center.y};
+    const bool moved=!home.berth || home.spawn.x!=spawn.x || home.spawn.y!=spawn.y ||
+                     home.spawnHeading!=site->heading;
+    home.berth=site;
+    if(moved) {
+        home.spawn=spawn;
+        home.spawnHeading=site->heading;
+        for(size_t id=0;id<launches.size();++id) launchAt(id).dockPoint=spawn;
+        b.x=spawn.x;
+        b.y=spawn.y;
+        b.heading=site->heading;
+        b.water.follow(b.x,b.y);
+        home.bed.reset();
+        barrierCenter.reset();
+        selectedTerrain=~std::uint64_t{};
+    }
+    const auto p=meters(site->center.x,site->center.y,0);
+    if(const float depth=waterDepthAt(p);depth>0) b.water.setDepth(depth);
+    const auto post=hangarPost();
+    if(moved || !rope.deployed() || length(post-rope.goal)>.001f) {
+        const auto cleat=workshop::BoatRig::eyes[site->cleat];
+        rope.tie(boatEye(b,cleat),cleat,post,post.z-mooringEyeHeight_m);
+        postCentre.reset();
+    }
 }
 
 // The shore probe runs on streamed residential-sized footprints, not on
@@ -100,11 +190,12 @@ void EngineScene::buildMoorings(Mesh& mesh) {
                         break;
                     }
                 }
-                if(!best || std::ranges::any_of(posts,[&](auto v){
+                if(!best || (!sailingFrame && hall.rampFootprint(best->x,best->y,.5f)) ||
+                   std::ranges::any_of(posts,[&](auto v){
                     return std::hypot(v.x-best->x,v.y-best->y)<10;
                 })) continue;
                 const float surface=terrainHeightAt(meters(best->x,best->y,0))/u;
-                posts.push_back({best->x,best->y,surface+.87f});
+                posts.push_back({best->x,best->y,surface+mooringEyeHeight_m});
             }
         }
         // A caught line pins its pile even during map tile replacement.
@@ -113,7 +204,7 @@ void EngineScene::buildMoorings(Mesh& mesh) {
             for(auto& q:posts) if(std::hypot(q.x-p.x,q.y-p.y)<2) { q=p; return; }
             posts.push_back(p);
         };
-        if(!remoteFlight() && !sailingFrame && launchAt(0).layout) keep(hangarPost());
+        if(!remoteFlight() && !sailingFrame && launches.front().berth) keep(hangarPost());
         const auto pinned=[&](const Winch& w) { if(w.target.kind==Kind::post) keep(w.target.point); };
         for(size_t id=0;id<fleet.size();++id)
             if(truckLocal(id)) pinned(truckAt(id).winch);
@@ -161,7 +252,7 @@ bool EngineScene::toggleMooring() {
     const auto target=nearestPost();
     if(!target) return false;
     const auto [eye,post]=*target;
-    rope.start(boatEye(boat,eye),eye,post,true);
+    rope.start(boatEye(boat,eye),eye,post,true,post.z-mooringEyeHeight_m);
     return true;
 }
 
@@ -178,11 +269,30 @@ bool EngineScene::toggleAnchor() {
     const auto p=meters(goal.x,goal.y,0);
     const float depth=waterDepthAt(p);
     if(!(depth>0)) return false;
-    goal.z=terrainHeightAt(p)/unitsPerMeter-depth+.13f;
-    rope.start(from,eye,goal,false);
+    const float surface=launchWaterline(p)/unitsPerMeter;
+    goal.z=surface-depth+.13f;
+    rope.start(from,eye,goal,false,surface);
     // Clear the stem before the anchor starts descending past the hull.
     rope.velocity+=Winch::Vec3{1.6f*std::cos(boat.heading),1.6f*std::sin(boat.heading),0};
     return true;
+}
+
+// A returning hull is already relative to the newly published waterline.
+// Carry its fixed fittings and line solver into that same frame before
+// drawing OR applying tension. The local nodes retain their sag and velocity.
+void EngineScene::alignLaunchRopes(size_t id) {
+    auto& slot=launches[id];
+    if(slot.ropeRevision==terrainGeneration) return;
+    auto& rig=launchAt(id).rig;
+    for(auto* rope:{&rig.anchor,&rig.mooring}) if(rope->deployed()) {
+        const auto p=meters(rope->goal.x,rope->goal.y,0);
+        // Use the hull's fallback too: the chart can arrive before the DEM.
+        const float dz=launchWaterline(p)/unitsPerMeter-rope->datum;
+        if(std::abs(dz)<.0001f) continue;
+        rope->translate({0,0,dz});
+        if(rope==&rig.mooring) postCentre.reset();
+    }
+    slot.ropeRevision=terrainGeneration;
 }
 
 void EngineScene::stepRig(Launch& b,float dt,const Launch::Controls& controls) {
@@ -232,11 +342,12 @@ void EngineScene::buildLaunches(Mesh& mesh) {
     if(remoteFlight()) return;
     for(size_t id=0;id<launches.size();++id) {
         auto& b=launchAt(id);
-        if(!b.layout || launches[id].distant) continue;
+        if(!b.layout || launches[id].distant || launches[id].waitingForBerth) continue;
         const auto pos=boatPosition(b);
         if(Vector3Distance(observer,pos)>cameraRadius()) continue;
         const auto first=mesh.size();
         if(boatInMeshRange(observer,b)) {
+            alignLaunchRopes(id);
             if(id!=activeLaunch) {
                 b.updateWeather(weatherSeconds(),boat.water.breeze);
                 const float depth=waterDepthAt(pos);

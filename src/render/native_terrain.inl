@@ -14,7 +14,9 @@ struct EngineScene::NativeTerrain {
     std::vector<float> elevations;
 
     // Invert the local projection, correcting for the scale change within a tile.
-    std::optional<float> surface(float x,float y,std::optional<Vector3> focus={},float* slope=nullptr) const {
+    enum class Field { terrain, solid, shore };
+    std::optional<float> surface(float x,float y,std::optional<Vector3> focus={},float* slope=nullptr,
+                                 Field field=Field::terrain) const {
         const auto coordinates=[&](float dx,float dy) {
             return Vector2{east.x*dx+east.y*dy,north.x*dx+north.y*dy};
         };
@@ -23,7 +25,13 @@ struct EngineScene::NativeTerrain {
         const auto plane=[&](Vector2 p) {
             const int i=std::clamp(int(p.x),0,width-2),j=std::clamp(int(p.y),0,height-2);
             const auto* v=vertices.data()+j*width+i;
-            const auto a=v->position,b=v[1].position,c=v[width+1].position,d=v[width].position;
+            const auto at=[&](int k) {
+                auto p=v[k].position;
+                if(field==Field::solid) p.z=v[k].solidHeight();
+                if(field==Field::shore) p.z=float(v[k].shoreCorner());
+                return p;
+            };
+            const auto a=at(0),b=at(1),c=at(width+1),d=at(width);
             const float u=p.x-i,t=p.y-j;
             return Vector3Add(a,Vector3Add(Vector3Scale(Vector3Subtract(c,a),std::min(u,t)),
                 Vector3Scale(Vector3Subtract(u>t ? b : d,a),std::abs(u-t))));
@@ -178,23 +186,42 @@ void EngineScene::buildNativeTerrain(float radius) {
                            terrain::coreDistance_m((p.x-gridCenter.x)/unitsPerMeter,(p.y-gridCenter.y)/unitsPerMeter,
                                                    dz/unitsPerMeter)>terrain::Lod::core_m) z=world::missingElevation;
                     } else z=world::missingElevation;
-                    if(std::isfinite(z)) measured=true;
-                    else {
-                        const float s=gx-int(gx),t=gy-int(gy);
-                        z=cell[0].position.z*(1-std::max(s,t))+cell[2].position.z*std::min(s,t)
+                    const float s=gx-int(gx),t=gy-int(gy);
+                    const auto coarse=[&] {
+                        return cell[0].position.z*(1-std::max(s,t))+cell[2].position.z*std::min(s,t)
                             +cell[s>t ? 1 : 5].position.z*std::abs(s-t);
-                    }
+                    };
+                    if(std::isfinite(z)) {
+                        measured=true;
+                        // The coarse fallback already includes the mouth
+                        // grade. A sharper native DEM step must not poke
+                        // back through the channel between those knots.
+                        const int a=int(gy)*(terrainCells+1)+int(gx);
+                        const auto cut=[&](int i){return waterSurface.mouthCut(i);};
+                        const float lowering=(1-std::max(s,t))*cut(a)+std::min(s,t)*cut(a+terrainCells+2)+
+                                             std::abs(s-t)*cut(a+(s>t ? 1 : terrainCells+1));
+                        if(lowering>0) {
+                            const float mix=terrain::ElevationBlend::ease(std::min(1.f,lowering/.5f));
+                            z=std::min(z,std::lerp(z-lowering*unitsPerMeter,coarse(),mix));
+                        }
+                    } else z=coarse();
                     // Keep the workshop floor and the apron on the same datum
                     // as the outer mesh. The native DEM never overrides them.
                     if(renderWorkshop) {
                         const float r=std::max(std::abs(p.x),std::abs(p.y))/unitsPerMeter;
                         const float a=terrain::ElevationBlend::ease(std::clamp((r-72.f)/60.f,0.f,1.f));
-                        z=std::lerp((hall.floor_m-1.2f)*unitsPerMeter,z,a);
+                        z=std::lerp(hall.yardHeight_m()*unitsPerMeter,z,a);
                     }
                     const int k=j*w+x-x0;
+                    // Water uses a second instance of this XY lattice. Do
+                    // not feed its elevation into road grades or contacts.
+                    bool spill=false;
+                    const float plane=waterPlane(gx,gy,nullptr,&spill).value_or(noWaterPlane);
                     elevations[k]=z;
                     atlas[k]={u,v};
-                    vertices[k]={{p.x,p.y,z},{0,0,1},{u,v,0,cell->material.w}};
+                    const float tint=cell[0].material.w*(1-std::max(s,t))+cell[2].material.w*std::min(s,t)
+                                     +cell[s>t ? 1 : 5].material.w*std::abs(s-t);
+                    vertices[k]={{p.x,p.y,z},{0,0,1},{u,v,plane,tint},uint32_t(spill)};
                 }
             }
         }
@@ -227,14 +254,26 @@ void EngineScene::buildNativeTerrain(float radius) {
             vertices[i].position.z=grade.sample(i%w,i/w,patch->elevations[i],read);
         }
     }
+    world::BedCache bedCache;
+    BedLattice bed(w,h);
+    for(int i=0;i<w*h;++i) {
+        if((i&4095)==0 && terrainCancel.stop_requested()) return;
+        auto& v=vertices[i];
+        const float detail=shoreDetailAt(v.position);
+        bed.set(i,v.position.z,detail>0 ? bedDrop(v.position,atlas[i],bedCache) : std::nullopt,v.part!=0,detail);
+    }
+    for(int i=0;i<w*h;++i) vertices[i].part=bed.part(i);
     for(int y=0;y<h;++y) for(int x=0;x<w;++x) {
         auto* v=&vertices[y*w+x];
         const auto [left,right,down,upward]=grade.stencil(y*w+x);
-        const auto east=Vector3Subtract(v[right].position,v[-left].position);
-        const auto up=Vector3Subtract(v[upward*w].position,v[-down*w].position);
+        const auto solid=[&](int k) {
+            auto p=v[k].position;
+            p.z=v[k].solidHeight();
+            return p;
+        };
+        const auto east=Vector3Subtract(solid(right),solid(-left));
+        const auto up=Vector3Subtract(solid(upward*w),solid(-down*w));
         v->normal=Vector3Normalize(Vector3CrossProduct(east,up));
-        v->material.z=std::min(.75f,.45f*std::sqrt(v->normal.x*v->normal.x+v->normal.y*v->normal.y)/
-                                       std::max(.0001f,v->normal.z));
     }
 
     // One indexed draw. Walk the two perimeters in order so the seam

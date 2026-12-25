@@ -70,6 +70,25 @@ void completion() {
             !cache.enqueue({15,-1,0},data) && cache.read(c).empty(),"only complete fine inputs");
 }
 
+void lakeRecovery() {
+    Temporary temp;
+    constexpr TileKey key{10,512,512};
+    const std::string body=R"({"features":[{"attributes":{"Elevation":-28,"Depth_avg":null},"geometry":{"rings":[[[0,0],[2000,0],[2000,-2000],[0,-2000],[0,0]]]}}]})";
+    {
+        TerrainCache cache(temp.root);
+        require(cache.enqueueLakes(key,body) && !cache.enqueueLakes(a,body),"lake cache accepts only survey keys");
+    }
+    TerrainCache cache(temp.root);
+    DepthTile tile;
+    tile.key=key;
+    require(tile.readLakes(cache.readLakes(key)) && tile.level(.02f,.02f)==-28 &&
+            !std::isfinite(tile.level(.3f,.3f)) && !tile.sample(.02f,.02f,false),
+            "offline lake level is independent of depth, including negative surfaces");
+    require(!tile.readLakes(R"({"features":[],"exceededTransferLimit":true})") &&
+            !tile.readLakes(R"({"error":{"code":400}})") && tile.level(.02f,.02f)==-28 &&
+            cache.readLakes({10,513,512}).empty(),"partial or unrelated surveys cannot erase a lake");
+}
+
 void eviction() {
     Temporary temp;
     constexpr auto limit=512*1024;
@@ -281,6 +300,7 @@ void recovery() {
 }
 int main() try {
     completion();
+    lakeRecovery();
     eviction();
     failures();
     recovery();

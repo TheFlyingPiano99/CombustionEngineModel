@@ -31,28 +31,38 @@ struct BoatRig {
         Winch line;
         Vec3 tip{},velocity{},goal{},eye{};
         float remaining=0,stop=0;
+        // Local waterline at the fixed cast site, not at the moving hull.
+        float datum=0;
         bool deployed() const { return state!=State::stowed; }
         bool adjustable() const { return state==State::hauling || state==State::holding; }
         void stow() { *this={}; }
-        void prepare(Vec3 local,Vec3 destination,bool hook) {
+        void translate(Vec3 delta) {
+            if(!deployed()) return;
+            line.translate(delta);
+            tip+=delta;
+            goal+=delta;
+            datum+=delta.z;
+        }
+        void prepare(Vec3 local,Vec3 destination,bool hook,float waterline) {
             stow();
             eye=local;
             goal=destination;
+            datum=waterline;
             line.capacity=hook ? throwRange : anchorLength;
             line.density=hook ? hookDensity : rodeDensity;
             line.stiffnessLimit=hook ? 5000.f : 8000.f;
         }
         // Already made fast at the berth: span the two fittings with the
         // normal line slack, without simulating a throw or hauling the boat.
-        void tie(Winch::End from,Vec3 local,Vec3 post) {
-            prepare(local,post,true);
+        void tie(Winch::End from,Vec3 local,Vec3 post,float waterline=0) {
+            prepare(local,post,true,waterline);
             state=State::holding;
             tip=goal;
             line.begin({Winch::Kind::post,0,goal},from.position,tip);
             stop=line.paid;
         }
-        void start(Winch::End from,Vec3 local,Vec3 destination,bool hook) {
-            prepare(local,destination,hook);
+        void start(Winch::End from,Vec3 local,Vec3 destination,bool hook,float waterline=0) {
+            prepare(local,destination,hook,waterline);
             state=State::casting;
             tip=from.position;
             line.begin({Winch::Kind::post,0,goal},tip,tip);
@@ -137,11 +147,8 @@ struct BoatRig {
     }
     void translate(Vec3 delta) {
         winch.translate(delta);
-        for(auto* rope:{&anchor,&mooring}) if(rope->deployed()) {
-            rope->line.translate(delta);
-            rope->tip+=delta;
-            rope->goal+=delta;
-        }
+        anchor.translate(delta);
+        mooring.translate(delta);
     }
 };
 }

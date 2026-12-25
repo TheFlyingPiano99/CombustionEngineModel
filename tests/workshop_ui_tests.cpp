@@ -4,6 +4,7 @@
 #include "render/camera_motion.hpp"
 #include "render/inventory_compass.hpp"
 #include "render/inventory.hpp"
+#include "render/sky_lighting.hpp"
 #include "world/star_catalog.hpp"
 #include "world/celestial.hpp"
 #include "render/shutter_sampling.hpp"
@@ -210,20 +211,20 @@ namespace {
         auto advance=[&](int frames,Vector3 direction) {
             for(int i=0;i<frames;++i) compass.advance(1.f/60,direction);
         };
-        require(!compass.visible(),"Compass starts stowed");
+        require(!compass.visible() && compass.lid()==0,"Compass starts stowed with its cover closed");
         compass.toggle();
         float peakSwing=0, peakRock=0;
         for(int i=0;i<25;++i) {
             advance(1,north);
-            peakSwing=std::max(peakSwing,std::abs(compass.azimuth()+compass.wrist()));
+            peakSwing=std::max(peakSwing,std::abs(compass.azimuth()));
             peakRock=std::max(peakRock,std::hypot(compass.rock(),compass.roll()));
         }
-        const float lift=compass.lift(), lid=compass.lid();
+        const float lift=compass.lift(),lid=compass.lid();
         require(lift>0 && lift<1 && lid>0 && lid<PI/2 && peakSwing>.05f && peakRock>.02f,
-                "The moving case excites the needle before the lid opens fully");
+                "Picking up the compass excites the needle on its pin");
         compass.toggle();
         advance(5,north);
-        require(compass.lift()<lift && compass.lid()<lid,"Toggle reverses both animations in flight");
+        require(compass.lift()<lift && compass.lid()<lid,"Toggle reverses the lift and hinge in flight");
         compass.toggle();
         advance(300,north);
         require(compass.lift()==1 && compass.lid()>PI/2 && std::abs(compass.azimuth())<.005f,
@@ -235,7 +236,26 @@ namespace {
         const Vector3 hinge{0,Model::hingeY,Model::hingeZ};
         require(Vector3Distance(Vector3Transform(hinge,transforms[Model::lid]),
                                 Vector3Transform(hinge,transforms[Model::casework]))<1e-5f,
-                "Lid remains attached to the hinge");
+                "The open lid remains attached at the hinge");
+        const auto cover=mesh.parts[Model::lid];
+        for(auto i=cover.first;i<cover.first+cover.size;++i) {
+            const auto v=mesh.vertices[i].position;
+            if(std::hypot(v.x,v.y)<.79f) require(v.z>=.22f,"No relief on the inside of the lid");
+        }
+        const auto blade=mesh.parts[Model::needle];
+        bool redTip=false;
+        for(std::size_t i=0;i<mesh.vertices.size();i+=3) {
+            bool north=false;
+            if(i>=blade.first && i<blade.first+blade.size)
+                for(int j=0;j<3;++j) north|=mesh.vertices[i+j].position.y>Model::capRadius;
+            for(int j=0;j<3;++j) {
+                const auto paint=mesh.vertices[i+j].paint;
+                if(north) require(paint.r>3*std::max(paint.g,paint.b),"North blade is red");
+                else require(paint.r==paint.g && paint.r==paint.b,"Only the north blade is coloured");
+            }
+            redTip|=north;
+        }
+        require(redTip,"Compass has a red north tip");
         std::size_t next=0;
         for(int i=0;i<Model::count;++i) {
             const auto part=mesh.parts[i];
@@ -246,6 +266,50 @@ namespace {
         advance(6,east);
         require(compass.azimuth()<PI/2-.15f && std::abs(compass.roll())>.001f,
                 "Pivot drag and rocking respond to a camera turn");
+        const auto turning=Model::transforms(compass);
+        const auto transform=[](Vector3 p,Matrix m) {return Vector3Transform(p,m);};
+        for(auto part:{Model::casework,Model::lid,Model::card})
+            require(Vector3Distance(transform(north,turning[part]),transform(north,transforms[part]))<1e-6f,
+                    "The case and scale must not follow the needle");
+        require(Vector3Distance(transform({},turning[Model::needle]),
+                                transform({0,0,Model::pivotZ},turning[Model::card]))<1e-6f,
+                "The moving needle stays on the pin");
+        world::CelestialSky sky{};
+        sky.sun={.8,0,.6};
+        const auto sun=sky_light::evaluate(sky,0);
+        const Vector3 up{0,0,1},south{0,-1,0},west{-1,0,0};
+        const auto facingNorth=inventory::viewLight(sun.direction,sun.direct,east,up,north);
+        const auto facingEast=inventory::viewLight(sun.direction,sun.direct,south,up,east);
+        const auto pitched=inventory::viewLight(sun.direction,sun.direct,east,{0,-.6f,.8f},{0,.8f,.6f});
+        require(facingNorth.x>.79f && facingNorth.y>.59f && facingEast.z<-.79f &&
+                std::abs(pitched.y-.48f)<1e-5f && std::abs(pitched.z+.36f)<1e-5f,
+                "The world sun moves across the inventory as the camera turns and pitches");
+        sky.sun={0,0,-1};
+        sky.moon={-.8,0,.6};
+        sky.angularRadius=.0045;
+        sky.illuminated=1;
+        const auto moon=sky_light::evaluate(sky,0);
+        const auto night=inventory::viewLight(moon.direction,moon.direct,south,up,east);
+        require(night.z>.79f && night.w>0 && night.w<facingEast.w &&
+                inventory::viewLight(moon.direction,{},south,up,east).w==0,
+                "Moonlight comes from the scene moon, with no beam on a dark night");
+        // Trace parallel rays through each tip to the backplate. The shadow
+        // transform must recover the tip even during a rocking turn.
+        const auto pointerPose=turning[Model::needle];
+        const auto inverse=Model::toBlade(pointerPose);
+        const auto pivot=transform({},pointerPose);
+        const auto local=[&](Vector3 p){return Vector3RotateByQuaternion(Vector3Subtract(p,pivot),inverse);};
+        const auto day=inventory::viewLight(sun.direction,sun.direct,north,up,west);
+        const auto normal=transform({0,0,1},turning[Model::card]);
+        for(auto light:{day,facingNorth}) for(float sign:{-1.f,1.f}) {
+            const Vector3 tip{0,sign*Model::bladeLength,0};
+            const auto end=transform(tip,pointerPose);
+            const Vector3 dir{light.x,light.y,light.z};
+            const auto hit=Vector3Subtract(end,Vector3Scale(dir,Vector3DotProduct(end,normal)/Vector3DotProduct(dir,normal)));
+            const auto p=local(hit),ray=Vector3RotateByQuaternion(dir,inverse);
+            require(Vector3Distance(Vector3Subtract(p,Vector3Scale(ray,p.z/ray.z)),tip)<1e-5f,
+                    "The projected shadow follows both tilting tips");
+        }
         advance(30,east);
         require(compass.azimuth()>PI/2,"The underdamped needle should cross north before settling");
         advance(240,east);
@@ -289,9 +353,50 @@ namespace {
         for(int i=0;i<45 && !used;++i) used=ring.controls(keys);
         require(!ring.open && used==Item::map && ring.nearest()==Item::map,
                 "Enter during a turn uses the new item at the front");
+        const auto thumbnail=ring.pose(Item::map,1280,800);
+        const ChartView start({},1280,800,ring);
+        require(Vector2Distance(thumbnail.center,start.pose.center)<.001f && thumbnail.scale==start.pose.scale,
+                "Opening the map starts at the selected thumbnail");
+        ring.open=true;
+        const auto offCentre=ring.pose(Item::compass,1280,800);
+        keys.pressed[KEY_N]=true;
+        require(ring.controls(keys,true)==Item::compass,"Select the off-centre compass");
+        keys.pressed[KEY_N]=false;
+        const Pose held{{640,590},116};
+        const auto first=ring.present(Item::compass,1280,800,0,held);
+        const auto middle=ring.present(Item::compass,1280,800,.5f,held);
+        require(Vector2Distance(first.center,offCentre.center)<.001f && first.scale==offCentre.scale &&
+                Vector2Distance(middle.center,Vector2Lerp(first.center,held.center,.5f))<.001f &&
+                middle.scale>first.scale && middle.scale<held.scale,"Shortcut expands from its current slot");
         ring.open=true;
         turn(KEY_TAB);
         require(!ring.open,"Tab dismisses the ring without using anything");
+        ring.open=true;
+        const auto click=[&](std::optional<Item> hovered) {
+            keys.clicked[MOUSE_BUTTON_LEFT]=true;
+            const auto used=ring.controls(keys,false,hovered);
+            keys.clicked[MOUSE_BUTTON_LEFT]=false;
+            return used;
+        };
+        require(!click({}) && ring.open,"A click off the items leaves the inventory open");
+        const auto rear=ring.pose(Item::map,1280,800);
+        Picker pick{rear.center};
+        std::vector<workshop_ui::Vertex> paper;
+        ChartView::mesh({},paper);
+        pick.test(Item::map,rear,MatrixRotateZ(-.13f),std::span<const workshop_ui::Vertex>(paper));
+        require(pick.hit==Item::map && !click(pick.hit) && ring.open &&
+                ring.pose(Item::map,1280,800).depth>rear.depth,"Clicking the folded paper starts the shortest turn");
+        for(int i=0;i<45 && ring.open;++i) used=ring.controls(keys);
+        const auto startPose=ring.present(Item::map,1280,800,0,held);
+        require(used==Item::map && !ring.open && startPose.depth==thumbnail.depth &&
+                Vector2Distance(startPose.center,thumbnail.center)<.001f,"Click expands only after reaching the front");
+        ring.open=true;
+        require(click(Item::map)==Item::map && !ring.open,"Click the front item without another turn");
+        ring.open=true;
+        click(Item::bible);
+        click(Item::compass);
+        for(int i=0;i<45 && ring.open;++i) used=ring.controls(keys);
+        require(used==Item::compass && !ring.open,"Retarget an in-flight turn to the last clicked item");
     }
 
     void inventoryShortcuts() {
@@ -638,9 +743,13 @@ namespace {
         view_settings::Scenery ranges;
         ranges.quality=.2f;
         require(ranges.buildingTransition()==250 && ranges.treeTransition()==250 &&
-                ranges.grassTransition()==250 && ranges.buildingReach()==5760,"Adaptive floors and independent reach");
+                ranges.grassTransition()==200 && ranges.buildingReach()==5760,"Adaptive floors and independent reach");
+        ranges.quality=.75f;
+        require(ranges.grassTransition()==225 && ranges.treeTransition()==250,
+                "Only grass can switch to billboards between 200 and 250 m");
         ranges.quality=1;
-        require(ranges.treeTransition()==300,"Normal tree mesh distance stays unchanged");
+        require(ranges.treeTransition()==300 && ranges.grassTransition()==300,
+                "Normal tree and grass mesh distances stay unchanged");
         ranges.minimumMesh_m=0;
         ranges.treeMesh_m=50;
         require(ranges.treeTransition()==250,"Tree billboards cannot start below 250 m");

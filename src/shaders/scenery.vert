@@ -23,6 +23,7 @@ layout(location=2) out vec4 surfaceColor;
 layout(location=3) flat out uint buildingID;
 layout(location=4) flat out int buildingSlot;
 layout(location=5) flat out vec3 cardGrid; // cards: counts; walls: bay count and bay size in metres
+layout(location=6) out float shoreDetail;
 
 // Bearing in the model's frame. View 0 looks from -Y, increasing toward
 // +X. Keep the fractional sector to blend adjacent captures at the seam.
@@ -273,11 +274,12 @@ void grass(bool card) {
     } else {
         worldPosition=root+unit*(vec3(x,-.018)+up*h*rise);
         worldNormal=normalize(vec3(-bend*.65+lean*.27,1.));
-        // A negative side coordinate distinguishes ribbons from cards.
-        // Its derivative measures the projected width without a new varying.
-        cardGrid.x=.96*tint;
+        // Keep the material tag and the low-pass meadow sample flat. A
+        // subpixel triangle must never interpolate into the atlas path.
+        buildingSlot=-12;
+        cardGrid=vec3(.96*tint,-elevationDelta/(span*unit));
         tint*=.77+.38*fract(seed*7.);
-        surfaceColor=vec4(t,seed,tint,.5*normal.x-2.);
+        surfaceColor=vec4(t,seed,tint,.5*normal.x);
     }
     projectVertex();
 }
@@ -448,6 +450,7 @@ void bridgeSweep() {
 }
 
 void main() {
+    shoreDetail=0.;
     buildingID=0u;
     buildingSlot=-1;
     cardGrid=vec3(0.);

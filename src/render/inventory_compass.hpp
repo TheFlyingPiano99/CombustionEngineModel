@@ -21,18 +21,26 @@ struct Compass {
     std::array<Range, count> parts{};
     std::vector<Vertex> vertices;
 
-    static constexpr float hingeY = .99f, hingeZ = .165f, pivotZ = .085f;
+    static constexpr float hingeY=.99f, hingeZ=.165f, pivotZ=.085f;
+    static constexpr float bladeWidth=.086f, bladeLength=.534f, capRadius=.053f;
+    static constexpr float capBase=-.014f, capTop=.043f;
 
-    // Raymath composes in application order. The face follows the
-    // magnetic bearing, but only the needle can wobble on its pivot.
+    // The card shader traces the light ray in the blade's own frame. Use
+    // the same rotation as the mesh, including pitch and both pivot axes.
+    static Quaternion toBlade(Matrix pointer) {
+        return QuaternionInvert(QuaternionFromMatrix(pointer));
+    }
+
+    // The graduated face is part of the case. Both rocking axes go
+    // through the pin *before* the needle swings about local north.
     static std::array<Matrix, count> transforms(const workshop::PocketCompass& motion) {
-        const auto body = MatrixMultiply(MatrixRotateZ(motion.wrist()), MatrixRotateX(motion.pitch()));
-        auto cover = MatrixMultiply(MatrixTranslate(0,-hingeY,-hingeZ), MatrixRotateX(-motion.lid()));
-        cover = MatrixMultiply(cover, MatrixTranslate(0,hingeY,hingeZ));
-        const auto dial = MatrixMultiply(MatrixRotateZ(motion.azimuth()), body);
+        const auto body = MatrixRotateX(motion.pitch());
+        auto cover = MatrixMultiply(MatrixTranslate(0,-hingeY,-hingeZ),MatrixRotateX(-motion.lid()));
+        cover = MatrixMultiply(cover,MatrixTranslate(0,hingeY,hingeZ));
         auto pointer = MatrixMultiply(MatrixRotateY(motion.roll()), MatrixRotateX(motion.rock()));
-        pointer = MatrixMultiply(pointer, MatrixTranslate(0,0,pivotZ));
-        return {body, MatrixMultiply(cover,body), dial, MatrixMultiply(pointer,dial)};
+        pointer = MatrixMultiply(pointer,MatrixRotateZ(motion.azimuth()));
+        pointer = MatrixMultiply(pointer,MatrixTranslate(0,0,pivotZ));
+        return {body,MatrixMultiply(cover,body),body,MatrixMultiply(pointer,body)};
     }
 
     Compass() {
@@ -48,9 +56,11 @@ struct Compass {
     }
 
 private:
-    static constexpr Color bronze{128,68,35,135}, brass{212,143,62,220}, gold{255,210,119,240};
-    static constexpr Color patina{54,85,81,75}, ink{27,48,55,12}, leather{95,46,32,28};
-    static constexpr Color cream{255,239,189,25}, red{204,48,32,80}, umber{62,33,25,48};
+    static constexpr Color graphite{58,58,58,32}, steel{125,125,125,62}, edge{161,161,161,75};
+    static constexpr Color charcoal{43,43,43,32}, leather{68,68,68,21}, slate{91,91,91,67};
+    static constexpr Color gunmetal{97,97,97,122}, satin{152,152,152,168}, silver{211,211,211,218};
+    static constexpr Color lining{133,133,133,64};
+    static constexpr Color face{214,214,214,8}, ink{30,30,30,10};
 
     void finish(Part part) {
         const uint32_t start = part == casework ? 0 : parts[part-1].first + parts[part-1].size;
@@ -92,117 +102,142 @@ private:
     }
 
     void makeCase() {
-        // Rolled, reeded brass over an oxblood leather case.
-        band(0,-.22f,.92f,-.22f,umber);
-        band(.92f,-.22f,.995f,-.16f,bronze);
-        band(.995f,-.16f,.995f,-.12f,brass);
-        band(.995f,-.12f,.982f,-.1f,gold);
+        // Rolled, reeded steel over a charcoal leather case.
+        band(0,-.22f,.92f,-.22f,charcoal);
+        band(.92f,-.22f,.995f,-.16f,gunmetal);
+        band(.995f,-.16f,.995f,-.12f,satin);
+        band(.995f,-.12f,.982f,-.1f,silver);
         band(.982f,-.1f,.982f,.035f,leather);
-        band(.982f,.035f,1,.05f,bronze);
-        band(1,.05f,1,.1f,brass);
-        band(1,.1f,.97f,.134f,gold);
-        band(.97f,.134f,.924f,.134f,brass);
-        band(.924f,.134f,.913f,.125f,bronze);
-        band(.913f,.125f,.87f,.125f,patina);
-        band(.87f,.125f,.855f,.135f,gold);
-        band(.855f,.135f,.834f,.1f,brass);
-        band(.834f,.1f,.834f,-.02f,umber);
+        band(.982f,.035f,1,.05f,gunmetal);
+        band(1,.05f,1,.1f,satin);
+        band(1,.1f,.97f,.134f,silver);
+        band(.97f,.134f,.924f,.134f,satin);
+        band(.924f,.134f,.913f,.125f,gunmetal);
+        band(.913f,.125f,.87f,.125f,slate);
+        band(.87f,.125f,.855f,.135f,silver);
+        band(.855f,.135f,.834f,.1f,satin);
+        band(.834f,.1f,.834f,-.02f,charcoal);
         band(.834f,-.02f,0,-.02f,ink);
         for(int i=0;i<96;++i) {
             const float t=2*PI*i/96;
             quad(polar(t,1.001f,.05f),polar(t,1.001f,.1f),
-                 polar(t+.019f,1.001f,.1f),polar(t+.019f,1.001f,.05f),bronze);
+                 polar(t+.019f,1.001f,.1f),polar(t+.019f,1.001f,.05f),gunmetal);
             if(i%12==6) {
                 const auto p=polar(t,.946f,.136f);
-                band(.026f,0,.019f,.012f,bronze,p,12);
-                disk(Vector3Add(p,{0,0,.012f}),.019f,gold,12);
-                stroke(polar(t,.932f,.15f),polar(t,.96f,.15f),.009f,umber);
+                band(.026f,0,.019f,.012f,gunmetal,p,12);
+                disk(Vector3Add(p,{0,0,.012f}),.019f,silver,12);
+                stroke(polar(t,.932f,.15f),polar(t,.96f,.15f),.009f,charcoal);
             }
         }
         // Fixed lubber mark at the front sight (camera forward).
-        tri({-.065f,.93f,.14f},{.065f,.93f,.14f},{0,.8f,.14f},red);
+        tri({-.065f,.93f,.14f},{.065f,.93f,.14f},{0,.8f,.14f},ink);
         for(int i=-2;i<=2;++i) {
             const Vector3 axis{.132f*i,hingeY,hingeZ};
-            band(.08f,-.066f,.08f,.066f,i%2 ? bronze : brass,axis,24,true);
-            band(.083f,-.066f,.083f,-.052f,gold,axis,24,true);
-            if(std::abs(i)==2) band(0,.033f*i,.08f,.033f*i,bronze,axis,24,true);
+            band(.08f,-.066f,.08f,.066f,i%2 ? gunmetal : satin,axis,24,true);
+            band(.083f,-.066f,.083f,-.052f,silver,axis,24,true);
+            if(std::abs(i)==2) band(0,.033f*i,.08f,.033f*i,gunmetal,axis,24,true);
         }
         // Side crown and bow.
         const Vector3 crown{1.04f,0,-.047f};
-        band(.11f,-.09f,.11f,.08f,bronze,crown,24,true);
+        band(.11f,-.09f,.11f,.08f,gunmetal,crown,24,true);
         for(int i=0;i<5;++i)
-            band(.12f,-.046f+i*.026f,.12f,-.031f+i*.026f,brass,crown,24,true);
-        band(.11f,.08f,0,.08f,gold,crown,24,true);
+            band(.12f,-.046f+i*.026f,.12f,-.031f+i*.026f,satin,crown,24,true);
+        band(.11f,.08f,0,.08f,silver,crown,24,true);
         const Vector3 bow{1.24f,0,-.047f};
-        band(.135f,0,.161f,.025f,gold,bow,40);
-        band(.161f,.025f,.187f,0,brass,bow,40);
-        band(.187f,0,.161f,-.025f,bronze,bow,40);
-        band(.161f,-.025f,.135f,0,bronze,bow,40);
+        band(.135f,0,.161f,.025f,silver,bow,40);
+        band(.161f,.025f,.187f,0,satin,bow,40);
+        band(.187f,0,.161f,-.025f,gunmetal,bow,40);
+        band(.161f,-.025f,.135f,0,gunmetal,bow,40);
     }
 
     void makeLid() {
-        band(0,.293f,.83f,.293f,patina);
-        band(.59f,.295f,.613f,.295f,brass);
+        band(0,.293f,.83f,.293f,slate);
+        band(.59f,.295f,.613f,.295f,satin);
         for(int i=0;i<8;++i) {
             const float a=i*PI/4;
             const auto tip=polar(a,i%2 ? .4f : .691f,.298f);
-            tri({0,0,.298f},tip,polar(a-.39f,.17f,.298f),gold);
-            tri({0,0,.298f},tip,polar(a+.39f,.17f,.298f),brass);
+            tri({0,0,.298f},tip,polar(a-.39f,.17f,.298f),silver);
+            tri({0,0,.298f},tip,polar(a+.39f,.17f,.298f),satin);
         }
-        disk({0,0,.3f},.081f,bronze);
-        disk({0,0,.302f},.057f,gold);
-        band(.83f,.293f,.93f,.274f,brass);
-        band(.93f,.274f,.986f,.24f,gold);
-        band(.986f,.24f,.986f,.181f,bronze);
-        band(.986f,.181f,.944f,.155f,brass);
-        band(.944f,.155f,.885f,.155f,gold);
-        band(.885f,.155f,.84f,.21f,bronze);
-        band(.84f,.21f,.815f,.207f,brass);
-        band(.815f,.207f,.80f,.22f,gold);
-        band(.80f,.22f,0,.22f,ink);
-        // Enamel miniature on the inside. Invert Y because the lid
-        // folds away from the viewer about the back hinge.
-        disk({0,-.21f,.217f},.28f,{247,143,73,28},48);
-        disk({0,-.21f,.216f},.237f,gold,48);
-        tri({-.72f,.19f,.214f},{-.3f,-.33f,.214f},{.17f,.19f,.214f},patina);
-        tri({-.46f,-.132f,.213f},{-.3f,-.33f,.213f},{-.176f,-.193f,.213f},cream);
-        tri({-.23f,.22f,.212f},{.35f,-.23f,.212f},{.73f,.22f,.212f},{70,119,113,24});
-        tri({.184f,-.102f,.211f},{.35f,-.23f,.211f},{.454f,-.107f,.211f},cream);
-        for(int i=0;i<5;++i) {
-            const float r=.66f-.115f*i,y=.225f+.078f*i;
-            stroke({-r,y,.209f},{r,y,.209f},.025f,i%2 ? patina : brass);
-        }
-        for(int i=0;i<24;++i)
-            disk(polar(i*PI/12,.744f,.208f),i%3 ? .011f : .024f,gold,8);
-        for(int side:{-1,1}) {
-            const float x=side*.19f;
-            stroke({x,-.52f,.213f},{x+side*.08f,-.61f,.213f},.02f,gold);
-            stroke({x,-.52f,.213f},{x-side*.11f,-.56f,.213f},.02f,gold);
+        disk({0,0,.3f},.081f,gunmetal);
+        disk({0,0,.302f},.057f,silver);
+        band(.83f,.293f,.93f,.274f,satin);
+        band(.93f,.274f,.986f,.24f,silver);
+        band(.986f,.24f,.986f,.181f,gunmetal);
+        band(.986f,.181f,.944f,.155f,satin);
+        band(.944f,.155f,.885f,.155f,silver);
+        band(.885f,.155f,.84f,.21f,gunmetal);
+        band(.84f,.21f,.815f,.207f,satin);
+        band(.815f,.207f,.80f,.22f,silver);
+        // Plain recessed metal inside the cover.
+        band(.80f,.22f,0,.22f,lining);
+    }
+
+    // Follow the scale tangentially so even three digits fit between
+    // the rings. Reverse the baseline below the equator for readability.
+    void bearing(int degrees,float angle) {
+        const auto centre=polar(angle,.636f,.008f);
+        const auto up=polar(angle,centre.y>0 ? 1.f : -1.f,0);
+        const int digits=degrees<100 ? 2 : 3;
+        for(int i=0;i<digits;++i,degrees/=10) {
+            const float x=.072f*(.5f*(digits-1)-i);
+            const auto trace=[&](std::initializer_list<Vector2> path) {
+                const auto point=[&](Vector2 v) {
+                    const float u=x+v.x*.024f,h=v.y*.022f;
+                    return Vector3{centre.x+u*up.y+h*up.x,centre.y-u*up.x+h*up.y,centre.z};
+                };
+                auto a=point(*path.begin());
+                for(auto it=path.begin()+1;it!=path.end();++it) {
+                    const auto b=point(*it);
+                    stroke(a,b,.013f,graphite);
+                    a=b;
+                }
+            };
+            switch(degrees%10) {
+                case 0: trace({{0,2},{1,1.4f},{1,-1.4f},{0,-2},{-1,-1.4f},{-1,1.4f},{0,2}}); break;
+                case 1: trace({{-.8f,1},{0,2},{0,-2}}); trace({{-.8f,-2},{.8f,-2}}); break;
+                case 2: trace({{-1,1},{-.5f,2},{.5f,2},{1,1.3f},{1,.6f},{-1,-2},{1,-2}}); break;
+                case 3: trace({{-1,2},{1,2},{-.3f,.2f},{.6f,.2f},{1,-.5f},{1,-1.4f},{.4f,-2},{-1,-2}}); break;
+                case 4: trace({{.6f,-2},{.6f,2},{-1,-.6f},{1,-.6f}}); break;
+                case 5: trace({{1,2},{-1,2},{-1,.2f},{.5f,.2f},{1,-.5f},{1,-1.4f},{.4f,-2},{-1,-2}}); break;
+                case 6: trace({{.8f,2},{-.3f,1.7f},{-1,.4f},{-1,-1.4f},{0,-2},{1,-1.4f},{1,-.4f},{0,.2f},{-1,-.2f}}); break;
+            }
         }
     }
 
     void makeDial() {
-        band(0,0,.833f,0,cream);
-        band(.772f,.002f,.833f,.002f,{226,190,126,22});
-        band(.533f,.002f,.545f,.002f,bronze);
-        band(.392f,.002f,.402f,.002f,brass);
-        for(int i=0;i<120;++i) {
-            const float a=2*PI*i/120;
-            const float end=i%10==0 ? .755f : i%5==0 ? .643f : .761f;
-            stroke(polar(a,.814f,.004f),polar(a,end,.004f),i%5 ? .008f : .019f,ink);
+        // Keep the engraving subdued behind the moving blade.
+        constexpr Color pewter{175,175,175,18}, etched{115,115,115,12};
+        band(0,0,.833f,0,face);
+        band(.739f,.001f,.833f,.001f,pewter);
+        band(.723f,.002f,.732f,.002f,graphite);
+        band(.545f,.002f,.555f,.002f,etched);
+        band(.517f,.002f,.522f,.002f,etched);
+        band(.372f,.002f,.38f,.002f,pewter);
+        for(int i=0;i<180;++i) {
+            const float a=2*PI*i/180;
+            const float end=i%15==0 ? .723f : i%5==0 ? .743f : .779f;
+            stroke(polar(a,.821f,.004f),polar(a,end,.004f),i%5 ? .007f : .015f,ink);
+            if(i%15==0 && i%45) bearing(i*2,a);
         }
-        // Two-tone compass rose and eight small fleur tips.
+        // Sixteen split points, pierced lozenges between the cardinal
+        // letters and a fine engraved ring around the central pin.
         for(int i=0;i<16;++i) {
             const float a=i*PI/8;
-            const auto tip=polar(a,i%2 ? .305f : .456f,.006f);
-            tri({0,0,.006f},tip,polar(a-.19f,.126f,.006f),i%2 ? brass : patina);
-            tri({0,0,.006f},tip,polar(a+.19f,.126f,.006f),i%2 ? bronze : ink);
+            const auto tip=polar(a,i%2 ? .316f : i%4 ? .425f : .502f,.005f);
+            tri({0,0,.005f},tip,polar(a-PI/16,.153f,.005f),i%2 ? pewter : satin);
+            tri({0,0,.005f},tip,polar(a+PI/16,.153f,.005f),i%2 ? etched : slate);
             if(i%4==2) {
-                tri(polar(a,.515f,.006f),polar(a-.058f,.568f,.006f),polar(a,.62f,.006f),bronze);
-                tri(polar(a,.515f,.006f),polar(a+.058f,.568f,.006f),polar(a,.62f,.006f),brass);
+                const auto diamond=[&](float radius,float width,float z,Color paint) {
+                    quad(polar(a,.63f-radius,z),polar(a-width,.63f,z),
+                         polar(a,.63f+radius,z),polar(a+width,.63f,z),paint);
+                };
+                diamond(.072f,.057f,.006f,graphite);
+                diamond(.038f,.024f,.007f,face);
             }
         }
-        // Stroke lettering stays sharp when the card swings under the sight.
+        band(.114f,.006f,.128f,.006f,graphite);
+        band(.075f,.007f,.114f,.007f,pewter);
         const auto letter=[&](float x,float y,Color color,std::initializer_list<Vector2> path) {
             auto prev=*path.begin();
             for(auto p:path) {
@@ -211,31 +246,29 @@ private:
                 prev=p;
             }
         };
-        letter(0,.652f,red,{{-.048f,-.076f},{-.048f,.076f},{.048f,-.076f},{.048f,.076f}});
+        letter(0,.636f,ink,{{-.048f,-.068f},{-.048f,.068f},{.048f,-.068f},{.048f,.068f}});
         letter(.652f,0,ink,{{.048f,.072f},{-.045f,.072f},{-.045f,-.072f},{.048f,-.072f}});
         letter(.652f,0,ink,{{-.045f,0},{.035f,0}});
-        letter(0,-.652f,ink,{{.052f,.072f},{-.049f,.072f},{-.049f,.013f},{.049f,-.013f},
-                            {.049f,-.072f},{-.052f,-.072f}});
-        letter(-.652f,0,ink,{{-.079f,.072f},{-.044f,-.072f},{0,.017f},{.044f,-.072f},{.079f,.072f}});
-        band(.056f,.01f,.041f,pivotZ,bronze,{},32);
+        letter(0,-.636f,ink,{{.052f,.064f},{-.049f,.064f},{-.049f,.013f},{.049f,-.013f},
+                            {.049f,-.064f},{-.052f,-.064f}});
+        letter(-.636f,0,ink,{{-.065f,.072f},{-.036f,-.072f},{0,.017f},{.036f,-.072f},{.065f,.072f}});
+        band(.032f,0,.016f,pivotZ,graphite,{},32);
     }
 
     void makeNeedle() {
         // Tapered ridges pick up a moving highlight as the needle tips.
+        constexpr Color red{222,36,32,32}, deepRed{173,20,24,24};
         for(int sign:{-1,1}) {
             const float y=float(sign);
-            const Vector3 tip{0,.534f*y,0},mid{0,0,.036f};
-            const Vector3 left{-.086f,0,0},right{.086f,0,0};
-            tri(left,tip,mid,sign>0 ? Color{255,75,43,118} : Color{133,184,184,155});
-            tri(right,mid,tip,sign>0 ? red : patina);
-            tri(left,right,tip,umber);
+            const Vector3 tip{0,bladeLength*y,0},mid{0,0,.036f};
+            const Vector3 left{-bladeWidth,0,0},right{bladeWidth,0,0};
+            // Red enamel on the north half, bare steel on the south half.
+            tri(left,tip,mid,sign>0 ? red : edge);
+            tri(right,mid,tip,sign>0 ? deepRed : steel);
+            tri(left,right,tip,sign>0 ? deepRed : graphite);
         }
-        band(.108f,-.016f,.108f,.026f,umber,{},36);
-        band(.108f,.026f,.089f,.047f,gold,{},36);
-        band(.089f,.047f,.052f,.047f,brass,{},36);
-        band(.052f,.047f,.033f,.066f,bronze,{},24);
-        disk({0,0,.066f},.033f,ink);
-        disk({-.01f,.01f,.067f},.012f,cream,12);
+        band(capRadius,capBase,capRadius,capTop,graphite,{},32);
+        disk({0,0,capTop},capRadius,steel,32);
     }
 };
 

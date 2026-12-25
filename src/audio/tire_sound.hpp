@@ -12,6 +12,10 @@ struct Contact {
     float load_N=0, coating=0, sink_m=0, immersion_m=0, verticalSpeed=0;
 };
 using Frame=std::array<Contact,4>;
+// Transient water impacts have their own voices, independent of sustained
+// tire churn, engine ignition and which vehicle the player is driving.
+struct Splash { spatial::Point position{}; float strength=0; };
+using SplashFrame=std::array<Splash,2>; // launch and truck
 
 enum Layer { asphalt, concrete, grass, dirt, gravel, rail, wet, mud, skid, slide, water, count };
 inline constexpr std::array<const char*,count> files{
@@ -77,7 +81,7 @@ class Mixer {
         std::array<float,count> cursor{},gain{},rate{};
         bool active=false;
     };
-    std::array<Channel,4> channels;
+    std::array<Channel,Frame{}.size()+SplashFrame{}.size()> channels;
 public:
     Mixer(const std::filesystem::path& directory,auto decode) {
         for(int i=0;i<count;++i) {
@@ -89,8 +93,8 @@ public:
         }
     }
 
-    void update(const spatial::Listener& listener,const Frame& frame) {
-        for(size_t w=0;w<channels.size();++w) {
+    void update(const spatial::Listener& listener,const Frame& frame,const SplashFrame& splashes={}) {
+        for(size_t w=0;w<frame.size();++w) {
             auto& ch=channels[w];
             const auto& c=frame[w];
             ch.target=levels(c);
@@ -101,6 +105,20 @@ public:
                 ch.voice.place(listener,c.position);
                 ch.active=true;
             }
+        }
+        for(size_t i=0;i<splashes.size();++i) {
+            auto& ch=channels[frame.size()+i];
+            const auto& hit=splashes[i];
+            ch.target={};
+            if(hit.strength<=0) continue;
+            const float level=hit.strength*listener.proximity(hit.position,20,75);
+            if(level<=0) continue;
+            // Faster, finer spray for light impacts; deeper rush for a
+            // large displacement. The droplet cloud supplies the envelope.
+            ch.target.gain[water]=3.8f*level;
+            ch.target.splashRate=1.38f-.73f*hit.strength;
+            ch.voice.place(listener,hit.position);
+            ch.active=true;
         }
     }
 

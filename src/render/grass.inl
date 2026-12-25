@@ -18,7 +18,7 @@ void EngineScene::selectGrass(Vector3 eye,const std::array<Vector4,4>& planes,bo
         const Vector2 p{(uv.x-x)*n,(uv.y-y)*n};
         const int ix=int(p.x),iy=int(p.y);
         if(renderWorkshop && ((east>hall.aft_m-1 && east<hall.fore_m+1 && std::abs(north)<hall.halfWidth_m+1) ||
-            (std::abs(east-Car::homeX)<5 && std::abs(north-Car::homeY)<3.7f))) return 0;
+            hall.rampFootprint(east,north,1))) return 0;
 
         // A tensor quadratic B-spline on cell centres, as in landWeights.
         // Interpolate *membership*, never the numeric class identifiers.

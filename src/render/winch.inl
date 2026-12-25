@@ -69,7 +69,7 @@ std::vector<EngineScene::WinchTarget> EngineScene::winchTargets() const {
     }
     if(!remoteFlight()) for(size_t id=0;id<launches.size();++id) {
         const auto& b=launchAt(id);
-        if(launches[id].distant || b.aboard || !b.layout || b.tow || Winch::vehicle(b.rig.winch.target.kind)) continue;
+        if(launches[id].distant || launches[id].waitingForBerth || b.aboard || !b.layout || b.tow || Winch::vehicle(b.rig.winch.target.kind)) continue;
         for(auto point:workshop::BoatRig::eyes) add({Kind::boat,id,point});
     }
     return result;

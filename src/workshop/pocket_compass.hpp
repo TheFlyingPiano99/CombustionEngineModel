@@ -17,12 +17,11 @@ public:
     bool visible() const { return travel > 0; }
     float lift() const { return travel * travel * (3 - 2 * travel); }
     float lid() const {
-        const float t = std::clamp((travel - .32f) / .68f, 0.f, 1.f);
-        return 1.83f * t * t * (3 - 2 * t);
+        const float t=std::clamp((travel-.32f)/.68f,0.f,1.f);
+        return 1.83f*t*t*(3-2*t);
     }
-    float pitch() const { return -.32f - .35f * (1 - lift()); }
-    float wrist() const { return .32f * std::sin(pi * travel); }
-    float azimuth() const { return heading - wrist() + error; }
+    float pitch() const { return -.32f-.35f*(1-lift()); }
+    float azimuth() const { return heading + error; }
     float rock() const { return tilt; }
     float roll() const { return bank; }
 
@@ -39,7 +38,7 @@ public:
         const float h = dt / steps;
         const float turn = std::remainder(yaw - heading, 2 * pi) / steps;
         for (int i = 0; i < steps; ++i) {
-            const float twist = wrist(), height = lift();
+            const float height = lift();
             travel = std::clamp(travel + (raised ? h : -h) / .74f, 0.f, 1.f);
             heading += turn;
 
@@ -48,7 +47,7 @@ public:
             const float velocity = .30f * (lift() - height) / h;
             const float impulse = velocity - handSpeed;
             handSpeed = velocity;
-            const float delta = turn - (wrist() - twist);
+            const float delta = turn;
             const float side = std::sin(azimuth()), along = std::cos(azimuth());
 
             // I*w' = -mu*B*sin(error) - c*(w - w_case) + inertial torque.
@@ -59,6 +58,17 @@ public:
 
             // Two quicker, softly damped modes on the loose pivot. Limit
             // travel at the glass and dial, without clipping the tips.
+            // Resolve the previous lean in the blade's new basis: a
+            // swinging needle precesses rather than rocking in a fixed plane.
+            const float spin=delta+speed*h;
+            const float c=std::cos(spin),s=std::sin(spin);
+            const auto rotate=[&](float& x,float& y) {
+                const float next=c*x+s*y;
+                y=c*y-s*x;
+                x=next;
+            };
+            rotate(tilt,bank);
+            rotate(tiltSpeed,bankSpeed);
             rockAxis(tilt, tiltSpeed, (4.8f * along + 1.2f) * impulse + 4 * side * delta, h, .115f);
             rockAxis(bank, bankSpeed, 6 * side * impulse - 6 * along * delta, h, .26f);
         }

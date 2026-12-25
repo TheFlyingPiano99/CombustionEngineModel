@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <raymath.h>
 #include <cmath>
 #include <random>
 
@@ -9,6 +10,20 @@ struct FishingGame {
     State state = State::stowed;
     float tension = 0, line = 0, timer = 0, weight = 0, fight = 0;
     int species = 0, caught = 0;
+    // The bent rod is both visible equipment and part of the launch's
+    // collision envelope. Coordinates are local to the hull, in metres.
+    struct Rod {
+        bool cast;
+        float bend;
+        Vector3 point(float t) const {
+            return {-.62f+.37f*t,-.64f-(cast ? 1.95f : .32f)*t,.21f+(cast ? 1.55f : 2.f)*t-bend*t*t};
+        }
+        Vector3 reel() const { return {-.55f,cast ? -.97f : -.71f,.52f}; }
+    };
+    Rod rod() const {
+        return {state==State::waiting || state==State::bite || state==State::fighting,
+                state==State::fighting ? tension : state==State::bite ? .6f : 0};
+    }
     void advance(float dt, float speed, bool cast, bool strike, bool reel);
     void stow() { state = State::stowed; }
 private:

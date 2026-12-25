@@ -25,6 +25,12 @@ Id id(TileKey key) {
     return (Id(key.zoom)<<32)|(Id(key.x)<<16)|key.y;
 }
 
+// The auxiliary object table (historically named flow) shares the LRU
+// with terrain. Negative IDs cannot overlap either forecast product.
+Id lakeId(TileKey key) {
+    return key.zoom==10 && key.x>=0 && key.x<1024 && key.y>=0 && key.y<1024 ? -id(key) : 0;
+}
+
 // Forecast key, ordered by product, latitude, longitude. Microdegrees
 // preserve the request location to ~10 cm. A latitude band is one indexed
 // range even at the poles or across the antimeridian.
@@ -222,8 +228,7 @@ public:
         transaction.commit();
     }
 
-    void writeFlow(Geodetic site,bool marine,const std::string& body) {
-        const auto key=flowId(site,marine);
+    void writeAux(Id key,const std::string& body) {
         Transaction transaction(db);
         // Free the old payload before reserving pages for a refresh. A
         // failed replacement rolls back, retaining the last good forecast.
@@ -238,6 +243,29 @@ public:
         put.bind(4,nextUse());
         put.step();
         transaction.commit();
+    }
+
+    std::string readLakes(Id key) {
+        std::string result;
+        {
+            Statement get(db,"SELECT hash,data FROM flow WHERE id=?");
+            get.bind(1,key);
+            if(!get.step()) return {};
+            const auto body=get.blob(1);
+            if(body.empty() || body.size()>maxVectorBytes || checksum(key,body)!=get.number()) return {};
+            result.assign(body);
+        }
+        touchAux(key);
+        return result;
+    }
+
+    void touchAux(Id key) {
+        try {
+            Statement touch(db,"UPDATE flow SET used=? WHERE id=?");
+            touch.bind(1,nextUse());
+            touch.bind(2,key);
+            touch.step();
+        } catch(const Failure&) {}
     }
 
     TerrainCache::FlowSnapshot readFlow(Geodetic site,bool marine) {
@@ -262,12 +290,7 @@ public:
                 result={origin,std::string(body)};
             }
         }
-        if(found) try {
-            Statement touch(db,"UPDATE flow SET used=? WHERE id=?");
-            touch.bind(1,nextUse());
-            touch.bind(2,found);
-            touch.step();
-        } catch(const Failure&) {}
+        if(found) touchAux(found);
         return result;
     }
 };
@@ -389,11 +412,24 @@ bool TerrainCache::enqueue(TileKey dem,const Sources& sources) {
     return worker->submit({[dem,sources](Store& store){store.write(dem,sources);},bytes,{}});
 }
 
+bool TerrainCache::enqueueLakes(TileKey key,std::string body) {
+    const auto k=lakeId(key);
+    if(!worker || !k || body.empty() || body.size()>maxVectorBytes) return false;
+    const auto bytes=body.size();
+    return worker->submit({[k,body=std::move(body)](Store& store){store.writeAux(k,body);},bytes,{}});
+}
+
+std::string TerrainCache::readLakes(TileKey key) {
+    const auto k=lakeId(key);
+    if(!worker || !k) return {};
+    return worker->lookup([k](Store& store){return store.readLakes(k);});
+}
+
 bool TerrainCache::enqueueFlow(Geodetic site,bool marine,std::string body) {
     if(!worker || !site.valid() || body.empty() || body.size()>maxFlowBytes) return false;
     const auto bytes=body.size();
     return worker->submit({[site,marine,body=std::move(body)](Store& store){
-        store.writeFlow(site,marine,body);
+        store.writeAux(flowId(site,marine),body);
     },bytes,{}});
 }
 

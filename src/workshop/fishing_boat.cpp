@@ -116,6 +116,7 @@ void FishingBoat::dock() {
 }
 
 void FishingBoat::leave() {
+    rowing={};
     aboard=secured=false;
     adrift=true;
     throttle=pull=0;
@@ -127,7 +128,9 @@ void FishingBoat::leave() {
 }
 
 void FishingBoat::moor() {
-    aground=false;
+    rowing={};
+    aground=onLand=false;
+    splashes={};
     tow.reset();
     rig.winch.disconnect();
     rig.anchor.stow();
@@ -156,6 +159,10 @@ void FishingBoat::moor() {
 
 void FishingBoat::advance(float dt, Controls k,const LaunchBed* bed) {
     if (!motor || (!aboard && !tow && !adrift) || !(dt > 0)) return;
+    if(bed) {
+        const auto center=bed->at({x,y});
+        onLand=center.coverage<.5f || center.depth<=0;
+    }
     dt = std::min(dt,.1f);
     auto& e = motor->engine;
     if(k.lamp) lantern=!lantern;
@@ -172,7 +179,7 @@ void FishingBoat::advance(float dt, Controls k,const LaunchBed* bed) {
     e.setThrottle(throttle);
     weigh(); // steering and trim move the entire long-tail assembly
     while (dt>0) {
-        const float step=std::min(dt,.02f);
+        const float step=std::min(dt,bed && (aground || onLand || tow) ? .008f : .02f);
         time+=step;
         const float east=x,north=y,bearing=heading;
         stepHull(step,k.backPaddle ? -1.f : float(k.paddle),bed);
@@ -187,47 +194,190 @@ void FishingBoat::advance(float dt, Controls k,const LaunchBed* bed) {
     weigh(); // publish fuel burn and the final elastic mount pose
 }
 
+// Convex pieces in boat metres, independent of render LOD. The bed tests
+// the actual vertices; planar obstacles use their tilted projected bounds.
+namespace {
+using Piece=std::array<Vector3,8>;
+Piece boxCorners(Vector3 p,Vector3 half) {
+    Piece result;
+    for(int i=0;i<8;++i)
+        result[i]=Vector3Add(p,{i&1 ? half.x : -half.x,i&2 ? half.y : -half.y,i&4 ? half.z : -half.z});
+    return result;
+}
+
+const auto& launchStructure() {
+    static const auto parts=[] {
+        std::vector<Piece> result;
+        const auto box=[&](Vector3 p,Vector3 half){result.push_back(boxCorners(p,half));};
+        // Half sections preserve the V bottom, the stem and the flared
+        // gunwales even when the boat is lying on its beam ends.
+        for(float side:{-1.f,1.f}) {
+            const auto pin=Rowing::lock(side);
+            box({pin.x,pin.y,pin.z-.023f},{.048f,.031f,.07f});
+            for(size_t i=1;i<std::size(LaunchHull::lines);++i) {
+                const auto a=LaunchHull::section(LaunchHull::lines[i-1],side);
+                const auto b=LaunchHull::section(LaunchHull::lines[i],side);
+                result.push_back({a[0],a[1],a[6],a[7],b[0],b[1],b[6],b[7]});
+                if(i==1 || i>LaunchHull::fore)
+                    result.push_back({a[7],{a[7].x,0,a[7].z},a[6],a[1],b[7],{b[7].x,0,b[7].z},b[6],b[1]});
+                else result.push_back({a[7],a[8],a[9],a[1],b[7],b[8],b[9],b[1]});
+            }
+            for(float x:LaunchHull::posts) {
+                const float y=LaunchHull::postY(x,side);
+                const float start=x>1 ? .455f : LaunchHull::floor,end=1.87f-.215f*std::abs(y);
+                box({x,y,(start+end)*.5f},{.029f,.029f,(end-start)*.5f});
+            }
+            // Pitched canvas, rafters and the hanging valance.
+            auto roof=boxCorners({.70f,.40f*side,1.88f},{.76f,.40f,.02f});
+            for(auto& p:roof) p.z-=.2125f*std::abs(p.y);
+            result.push_back(roof);
+            box({.70f,.80f*side,1.67f},{.76f,.009f,.065f});
+            for(float x:{-.93f,.58f}) {
+                const auto rail=LaunchHull::station(x);
+                const float y=side*(rail.width+.08f);
+                box({x,y,.25f},{.102f,.102f,.102f});
+                box({x,y-side*.05f,.5f*(rail.sheer+.325f)},{.055f,.065f,.5f*(rail.sheer-.325f)});
+            }
+        }
+        for(float x:LaunchHull::seats) {
+            const float reach=LaunchHull::seatHalfWidth(x);
+            box({x,0,.42f},{.145f,reach,.035f});
+            for(float side:{-1.f,1.f}) box({x,side*.78f*reach,.27f},{.11f,.031f,.12f});
+        }
+        box({.65f,.12f,.365f},{.37f,.39f,.215f}); // chest and lid
+        box({1.65f,0,1.33f},{.028f,.028f,1.19f});
+        box({1.65f,0,2.51f},{.055f,.055f,.055f});
+        box({.12f,0,1.525f},{.092f,.092f,.095f});
+        box({.12f,0,1.74f},{.009f,.009f,.13f});
+        for(auto eye:BoatRig::eyes)
+            box({eye.x,eye.y,eye.z-.078f},{.089f,.031f,.102f});
+        box({-1.96f,.44f,.53f},{.18f,.255f,.044f});
+        box({-2.f,.47f,.67f},{.17f,.24f,.105f}); // transom winch
+        box({-2.03f,0,.51f},{.07f,.13f,.065f});
+        return result;
+    }();
+    return parts;
+}
+
+void visitLaunchParts(const FishingBoat& b,auto visit) {
+    const auto body=b.attitude();
+    const auto emit=[&](Piece piece,Matrix rotation,Vector3 translation={}) {
+        for(auto& p:piece) p=Vector3Add(translation,Vector3Transform(p,rotation));
+        visit(piece);
+    };
+    for(const auto& part:launchStructure()) emit(part,body);
+    if(b.rowing.visible) for(float side:{-1.f,1.f}) {
+        const auto oar=b.rowing.pose(side,b.steer);
+        const auto section=[&](float a,float c,float width,float depth) {
+            Piece p;
+            for(int i=0;i<8;++i)
+                p[i]=oar.point(i&1 ? a : c,i&2 ? width : -width,i&4 ? depth : -depth);
+            emit(p,body);
+        };
+        section(Rowing::grip,0,.027f,.027f);
+        section(0,Rowing::shoulder,.027f,.027f);
+        section(Rowing::shoulder,Rowing::tip,.092f,.018f);
+    }
+    const auto span=[&](Vector3 a,Vector3 c,float radius) {
+        const auto delta=Vector3Scale(Vector3Subtract(c,a),.5f);
+        emit(boxCorners(Vector3Lerp(a,c,.5f),{std::abs(delta.x)+radius,std::abs(delta.y)+radius,
+                                              std::abs(delta.z)+radius}),body);
+    };
+    if(b.rod) {
+        for(int i=1;i<=12;++i)
+            span(b.rod->point((i-1)/12.f),b.rod->point(i/12.f),.021f-.014f*i/12);
+        emit(boxCorners(b.rod->reel(),{.068f,.068f,.068f}),body);
+    }
+    const float flutter=.10f*std::sin(b.time*5);
+    emit(boxCorners({1.325f,.5f*flutter,2.285f},{.325f,.5f*std::abs(flutter)+.004f,.165f}),body);
+    const auto swivel=MatrixMultiply(b.motorRotation(),body);
+    const auto pivot=Vector3Transform(b.motorPosition(),body);
+    const auto motor=[&](Vector3 p,Vector3 half){emit(boxCorners(p,half),swivel,pivot);};
+    motor({0,0,.065f},{.14f,.145f,.155f}); // casting, recoil starter and carburettor
+    constexpr auto tank=LaunchHull::tank;
+    motor({tank.centre.x,tank.centre.y,tank.centre.z},{tank.size.x*.5f,tank.size.y*.5f,.07f});
+    motor({-.38f,-.175f,.045f},{.446f,.076f,.026f}); // tiller and grip
+    size_t outlet=0;
+    for(const auto& route:b.layout->pipes) if(route.exterior) {
+        for(size_t i=1;i<route.path_m.size();++i) {
+            const auto& a=route.path_m[i-1];
+            const auto& c=route.path_m[i];
+            const float r=.5f*std::max(route.diameterAt_m(i-1),route.diameterAt_m(i));
+            motor({.5f*(a[0]+c[0]),.5f*(a[1]+c[1]),.5f*(a[2]+c[2])},
+                  {.5f*std::abs(a[0]-c[0])+r,.5f*std::abs(a[1]-c[1])+r,.5f*std::abs(a[2]-c[2])+r});
+        }
+        if(route.outlet && route.path_m.size()>1) {
+            const auto stub=[&](size_t k) {
+                const auto& p=route.path_m[k];
+                return Vector3Add(b.motorPosition(),Vector3Transform({p[0],p[1],p[2]},b.motorRotation()));
+            };
+            const size_t last=route.path_m.size()-1;
+            const auto tip=stub(last),rim=LaunchHull::exhaustRim(outlet++);
+            const auto bend=Vector3Add(tip,Vector3Scale(Vector3Normalize(Vector3Subtract(tip,stub(last-1))),.06f));
+            const float r=std::max(.014f,.5f*route.diameterAt_m(last));
+            const Vector3 low{bend.x,bend.y,rim.z},socket{-1.67f,rim.y,rim.z};
+            span(tip,bend,r);
+            span(bend,low,r);
+            span(low,socket,r);
+            span(socket,rim,r);
+        }
+    }
+    const int spans=std::max(1,int(std::ceil(b.shaft/.35f)));
+    const float half=b.shaft/(2*spans);
+    for(int i=0;i<spans;++i) motor({(2*i+1)*half,0,0},{half,.022f,.022f});
+    const float radius=.5f*b.propeller.diameter_m;
+    motor({b.shaft,0,0},{.035f,radius,radius});
+}
+}
+
+// Project once per sweep in heading-aligned metres. Both moving launches
+// and vehicles approaching a stationary boat use the same colliders.
+std::vector<planar_contact::Barrier> FishingBoat::colliders() const {
+    std::vector<planar_contact::Barrier> result;
+    if(!layout) return result;
+    result.reserve(launchStructure().size()+32);
+    visitLaunchParts(*this,[&](const Piece& part) {
+        auto lo=part.front(),hi=lo;
+        for(auto p:part) { lo=Vector3Min(lo,p); hi=Vector3Max(hi,p); }
+        const auto centre=Vector3Scale(Vector3Add(lo,hi),.5f);
+        const auto half=Vector3Scale(Vector3Subtract(hi,lo),.5f);
+        result.push_back({centre.x,centre.y,centre.z,1,0,half.x,half.y,half.z,0});
+    });
+    return result;
+}
+
 void FishingBoat::groundContact(float dt,const LaunchBed& bed,Vector3 invM,Vector3 invI) {
     // Work about the loaded CG in the same heading frame as stepHull.
     // Multiple simultaneous keel/chine contacts share the weight instead
     // of each applying a full spring force when a tile changes elevation.
-    struct Contact {
-        Vector3 arm,normal;
-        float target,friction;
-        float load=0;
-        Vector3 drag{};
-    };
-    std::array<Contact,5*std::size(LaunchHull::lines)> contacts;
-    size_t count=0;
+    contacts.clear();
+    float penetration=0;
     const auto body=attitude();
     const auto cg=Vector3Transform(hull.cg,body);
     const float top=bed.at({x,y}).surface+heave+hull.cg.z;
     const float c=std::cos(heading),s=std::sin(heading);
-    const auto probe=[&](Vector3 local) {
-        const auto p=Vector3Transform(local,body);
+    const auto probe=[&](Vector3 p) {
         const auto r=Vector3Subtract(p,cg);
         const auto column=bed.at({x+c*p.x-s*p.y,y+s*p.x+c*p.y});
         const float gap=top+r.z-column.floor();
         if(gap>.15f) return;
         const auto g=column.gradient;
         const auto n=Vector3Normalize({-c*g.x-s*g.y,s*g.x-c*g.y,1});
-        // Speculative non-bouncing constraint. Limit depenetration speed
-        // even if a streamed height refinement puts rock inside the hull.
-        const float target=gap>0 ? -gap*n.z/dt : std::min(.45f,-.2f*gap*n.z/dt);
+        // Correct overlap separately from the contact velocity. A positive
+        // restitution target here repeatedly spun the hull when a winch
+        // pulled a chine through uneven ground on short final substeps.
+        penetration=std::max(penetration,-gap);
+        const float target=-std::max(0.f,gap)*n.z/dt;
         const float mu=std::lerp(.42f,.18f,std::clamp(column.depth/.18f,0.f,1.f));
-        contacts[count++]={r,n,target,mu};
+        contacts.push_back({r,n,target,mu});
     };
-    for(auto line:LaunchHull::lines) {
-        probe({line.x,0,line.keel});
-        for(float sign:{-1.f,1.f}) {
-            probe({line.x,sign*.85f*line.width,line.chine});
-            probe({line.x,sign*line.width,line.sheer});
-        }
-    }
-    if(!count) return;
+    visitLaunchParts(*this,[&](const Piece& part) {
+        for(auto p:part) probe(p);
+    });
+    if(contacts.empty()) return;
+    heave+=std::min(.45f*dt,.2f*penetration);
     Vector3 v{speed,sway,heaveRate},w{rollRate,-pitchRate,yaw};
-    for(int pass=0;pass<6;++pass) for(size_t i=0;i<count;++i) {
-        auto& hit=contacts[i];
+    for(int pass=0;pass<6;++pass) for(auto& hit:contacts) {
         const auto r=hit.arm,n=hit.normal;
         const auto atPoint=[&]{return Vector3Add(v,Vector3CrossProduct(w,r));};
         const auto apply=[&](Vector3 impulse) {
@@ -256,7 +406,13 @@ void FishingBoat::groundContact(float dt,const LaunchBed& bed,Vector3 invM,Vecto
         hit.drag=drag;
     }
     float support=0;
-    for(size_t i=0;i<count;++i) support+=contacts[i].load*contacts[i].normal.z;
+    for(const auto& hit:contacts) support+=hit.load*hit.normal.z;
+    // A sliding keel has a finite contact patch, not a frictionless
+    // bearing about X. Bound rolling resistance by the normal impulse
+    // times a 55 mm pressure offset; never reverse spin or right a wreck.
+    const float resistance=.055f*support;
+    w.x-=std::clamp(w.x,-resistance*invI.x,resistance*invI.x);
+    w.y-=std::clamp(w.y,-resistance*invI.y,resistance*invI.y);
     aground=support>.01f*dt*hull.mass*9.81f;
     speed=v.x; sway=v.y; heaveRate=v.z;
     rollRate=w.x; pitchRate=-w.y; yaw=w.z;
@@ -281,11 +437,12 @@ void FishingBoat::stepHull(float dt, float paddle,const LaunchBed* bed) {
     };
     // Clip the wetted height to the remaining water column. The wave
     // field still exists on dry cells, but can't drive a beached launch.
+    const float datum=bed ? bed->at({x,y}).surface : 0.f;
     const auto immersion=[&](Vector2 p,float height,float z) {
         if(!bed) return height-z;
         const auto column=bed->at(p);
-        if(column.coverage<.5f) return -1.f;
-        return std::min(height-z,column.depth);
+        if(column.coverage<.5f || column.depth<=0) return -1.f;
+        return std::min(height+(column.surface-datum)-z,column.depth);
     };
     const auto velocity=[&](Vector3 r) {
         return Vector3{speed-yaw*r.y-pitchRate*r.z, sway+yaw*r.x-rollRate*r.z,
@@ -363,6 +520,14 @@ void FishingBoat::stepHull(float dt, float paddle,const LaunchBed* bed) {
         }
 
         const float omega=e.getDriveshaftSpeed_rad_s();
+        if(load.wet>0 && load.wet<1) {
+            // Only a surface-piercing disc flings a rooster tail.
+            const float tipSpeed=.5f*propeller.diameter_m*std::abs(omega);
+            const float jet=std::min(5.f,.19f*tipSpeed);
+            splashes.eject(step,{hubXY.x,hubXY.y,z0+hub.z+h},
+                           {-jet*(fx*axis.x-fy*axis.y),-jet*(fy*axis.x+fx*axis.y)},
+                           .28f*tipSpeed,4*load.wet*(1-load.wet)*propeller.diameter_m);
+        }
         if (pull>0) {
             pull=std::max(0.f,pull-step);
             if (pull==0) e.setStarterEngaged(false);
@@ -399,8 +564,35 @@ void FishingBoat::stepHull(float dt, float paddle,const LaunchBed* bed) {
         });
     }
     rotor.propellerPitchOffset_rad=screw->getPitchOffset_rad();
-    if (paddle && (!bed || bed->at(world({-1.6f,0,-z0})).coverage>=.5f))
-        apply({-1.6f,0,-z0},{62*paddle*std::cos(steer),-62*paddle*std::sin(steer),0});
+    // Load the actual moving blades, not a constant thrust at the stern.
+    // A shorter inside stroke steers the boat. Reversing time on the same
+    // path reverses the drive without teleporting the sculls between ends.
+    const auto previous=rowing;
+    if(!aboard || (bed && !bed->nearWater)) paddle=0;
+    rowing.advance(dt,paddle);
+    if(previous.visible && rowing.visible) for(float side:{-1.f,1.f}) {
+        const auto oar=rowing.pose(side,steer);
+        constexpr float centre=.5f*(Rowing::shoulder+Rowing::tip);
+        const auto blade=oar.point(centre);
+        const auto r=Vector3Subtract(Vector3Transform(blade,body),cg);
+        const auto p=world(r);
+        const auto w=current(p);
+        const float h=immersion(p,w.z,z0+r.z);
+        const float wet=std::clamp(.5f+h/.32f,0.f,1.f);
+        if(!wet) continue;
+        const auto change=Vector3Subtract(blade,previous.pose(side,steer).point(centre));
+        const auto motion=Vector3Add(velocity(r),Vector3Transform(Vector3Scale(change,1/dt),body));
+        const auto rel=Vector3Subtract(motion,{w.x,w.y,0});
+        if(paddle && rowing.phase<=Rowing::drive) {
+            const auto normal=Vector3Transform(oar.normal,body);
+            const float slip=Vector3DotProduct(rel,normal);
+            // 0.085 m² spoon, bounded by the rower's pull at the grip.
+            const float pull=std::clamp(-.5f*rho*1.3f*.085f*slip*std::abs(slip),-110.f,110.f);
+            apply(r,Vector3Scale(normal,wet*pull*(1-1.45f*std::max(0.f,side*steer))));
+        }
+        if(wet<1) splashes.eject(dt,{p.x,p.y,w.z},
+            {.3f*(fx*rel.x-fy*rel.y),.3f*(fy*rel.x+fx*rel.y)},std::abs(rel.z),.16f);
+    }
 
     // The swept volume is relative to the ambient through-flow, not
     // the hull's own wake (already represented by the CFD reactions).
@@ -496,6 +688,29 @@ void FishingBoat::stepHull(float dt, float paddle,const LaunchBed* bed) {
             prev=v;
         }
         if(n && panel.finish==LaunchHull::Finish::rail) wetRail=true;
+        if(n>=3 && panel.exterior()) {
+            // Intersections with the waterplane are the two zero-depth
+            // vertices of a clipped triangle. Integrate along that edge so
+            // subdividing the bow plating doesn't multiply the spray.
+            Vector3 edge[2];
+            int hits=0;
+            for(int i=0;i<n && hits<2;++i) if(wet[i].depth==0) edge[hits++]=wet[i].r;
+            if(hits==2) {
+                const auto r=Vector3Lerp(edge[0],edge[1],.5f);
+                const auto p=world(r);
+                const auto w=water.resolved(p.x,p.y);
+                const auto rel=Vector3Subtract(velocity(r),{fx*w.u+fy*w.v,fx*w.v-fy*w.u,0});
+                const auto normal=Vector3Normalize(Vector3CrossProduct(
+                    Vector3Subtract(points[1].r,points[0].r),Vector3Subtract(points[2].r,points[0].r)));
+                const float entry=Vector3DotProduct(normal,rel);
+                if(entry>0 && (!bed || (bed->at(p).coverage>=.5f && bed->at(p).depth>0))) {
+                    const float impact=1.6f*entry+.85f*std::max(0.f,-rel.z);
+                    const float u=.34f*rel.x+entry*normal.x,v=.34f*rel.y+entry*normal.y;
+                    splashes.eject(dt,{p.x,p.y,w.height},{fx*u-fy*v,fy*u+fx*v},
+                                   impact,Vector3Distance(edge[0],edge[1]));
+                }
+            }
+        }
         for (int i=2;i<n;++i) loadPanel(wet[0],wet[i-1],wet[i]);
     }
 
@@ -532,7 +747,7 @@ void FishingBoat::stepHull(float dt, float paddle,const LaunchBed* bed) {
     travelRemainder={dx-(nextX-x),dy-(nextY-y)};
     // The renderer adds the terrain datum at the new location. Account
     // for the climb only once: the normal impulse already lifted the CG.
-    if(bed && aground) heave+=bed->at({x,y}).surface-bed->at({nextX,nextY}).surface;
+    if(bed) heave+=bed->at({x,y}).surface-bed->at({nextX,nextY}).surface;
     x=nextX;
     y=nextY;
     const float forward=speed*cs+sway*sn;

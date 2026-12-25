@@ -11,7 +11,7 @@ The mixer converts each recording to mono before positioning it in the scene. Th
 
 ## Truck tires
 
-The [tire effects](tires/) are separate from the field recordings above. They were generated with OpenAI Sound, edited into loops with 200 ms crossfades, and level-matched at 24 kHz, mono, 16-bit PCM. The audio worker shares the decoded loops across the four wheels. Each wheel has independent playback positions, playback rates, material gains and spatial filtering.
+The [tire effects](tires/) are separate from the field recordings above. They were generated with OpenAI Sound, edited into loops with 200 ms crossfades, and level-matched at 24 kHz, mono, 16-bit PCM. The audio worker shares the decoded loops across the four wheels. Each wheel has independent playback positions, playback rates, material gains and spatial filtering. Two additional voices reuse the water recording for launch and truck impacts. Fresh airborne spray controls their level, pitch and source position, separately from tire churn.
 
 The rolling layers are asphalt, concrete, grass, dirt, gravel and rails. Wet pavement, mud, hard-surface skids, loose-surface slides and water spray blend with those layers as contact conditions change.
 

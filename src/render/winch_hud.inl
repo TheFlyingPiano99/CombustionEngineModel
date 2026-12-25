@@ -15,6 +15,11 @@
         Rectangle outButton() const { return {349,y,145,34}; }
     };
     static constexpr RopeRow moorRow{230,GLFW_KEY_1,GLFW_KEY_2}, anchorRow{265,GLFW_KEY_3,GLFW_KEY_4};
+    RopeRow anchorControls() const {
+        auto row=anchorRow;
+        if(!scene.boat.rig.mooring.deployed()) row.y=moorRow.y;
+        return row;
+    }
     int mouseRopeKey=0;
     int ropeTrim(const RopeRow& row) const {
         const auto down=[&](int key){return uiInput.keys[key] || mouseRopeKey==key;};
@@ -50,7 +55,8 @@
                 return 0;
             };
             const auto& rig=scene.boat.rig;
-            const int moorKey=trimHit(moorRow),anchorKey=trimHit(anchorRow);
+            const int moorKey=rig.mooring.deployed() ? trimHit(moorRow) : 0;
+            const int anchorKey=rig.anchor.deployed() ? trimHit(anchorControls()) : 0;
             const int key=moorKey && rig.mooring.adjustable() ? moorKey :
                           anchorKey && rig.anchor.adjustable() ? anchorKey : 0;
             if(click) mouseRopeKey=key;
@@ -177,9 +183,9 @@
                 if(rope.adjustable() && trim) status=trim>0 ? "HAUL IN" : "LET OUT";
                 hudText(full ? "LIMIT" : status,{507,row.y+10},14,full ? amber : cream);
             };
-            drawRope(moorRow,"MOORING",m,workshop::BoatRig::throwRange);
-            drawRope(anchorRow,"ANCHOR",a,workshop::BoatRig::anchorLength);
-            if(lineHint>0) hudText(lineMessage,{30,306},14,amber);
+            if(m.deployed()) drawRope(moorRow,"MOORING",m,workshop::BoatRig::throwRange);
+            if(a.deployed()) drawRope(anchorControls(),"ANCHOR",a,workshop::BoatRig::anchorLength);
+            if(lineHint>0) hudText(lineMessage,{30,236.f+35*(m.deployed()+a.deployed())},14,amber);
         }
         if(attached) {
             button(haul,"REEL IN [I]",winding>0,15);

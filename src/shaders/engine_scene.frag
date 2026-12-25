@@ -9,6 +9,7 @@ layout(location = 2) in vec4 surfaceColor;
 layout(location = 3) flat in uint buildingID;
 layout(location = 4) flat in int buildingSlot;
 layout(location = 5) flat in vec3 cardGrid;
+layout(location = 6) in float shoreDetail;
 layout(push_constant) uniform Camera {
     mat4 viewProjection;
     vec4 eye;
@@ -1112,6 +1113,7 @@ vec3 masonryFinish(inout vec3 n) {
 
 void main() {
     bool terrain=scenePass==0u && surfaceColor.a < -7.5;
+    bool waterLayer=terrain && buildingSlot==-2;
     bool tree=scenePass==2u && surfaceColor.a>=0.;
     bool relative=camera.eye.w==0.;
     worldPosition=relative ? interpolatedPosition+camera.eye.xyz : interpolatedPosition;
@@ -1200,24 +1202,27 @@ void main() {
         pixel=vec4(shadeFacade(n,paint),tag);
         return;
     }
-    if(tree || (scenePass==3u && surfaceColor.a>=0.)) {
+    if(tree || (scenePass==3u && buildingSlot!=-12)) {
         pixel=vec4(shadePlant(tree,camera.eye.xyz).rgb,tag);
+        return;
+    }
+    if(scenePass==3u) {
+        // Measure both axes: foreshortening can hide the tip even when
+        // the width still resolves. Filter the lighting normal as well as
+        // the pigment, or wind drives individual ribbons across the sharp
+        // sunlight bands and leaves bright moving dots in the distance.
+        float footprint=max(fwidth(surfaceColor.a),fwidth(surfaceColor.x));
+        float unresolved=smoothstep(.45,1.5,footprint);
+        vec3 meadow=normalize(vec3(cardGrid.yz,1.));
+        vec3 n=normalize(mix(worldNormal,meadow,unresolved));
+        vec3 blade=mix(surfaceColor.xyz,vec3(.42,.5,cardGrid.x),unresolved);
+        vec3 pigment=bladeColor(blade.x,blade.y)*blade.z;
+        pixel=vec4(plantSurface(worldPosition,n,pigment,1.),tag);
         return;
     }
     // Keep fine roads and shoreline samples inside the original z13 atlas.
     float detailFade=smoothstep(lighting.ranges.x,lighting.ranges.y,range);
-    vec3 n = normalize(worldNormal);
-    if(scenePass==0u && surfaceColor.a < -115.) {
-        // The separate bottom mesh is only drawn on a dive.
-        if(surfaceColor.x<=0.) discard;
-        vec2 p=worldPosition.xy/lighting.skyColor.w;
-        vec2 slope;
-        vec3 gravel=gravelMaterial(p,length(fwidth(p)),1.,slope);
-        n=normalize(n-vec3(slope*n.z,0.));
-        vec3 light=lighting.ambient.rgb+lighting.skyColor.rgb*max(0.,dot(n,lighting.source.xyz));
-        pixel=vec4(gravel*(light+vehicleLight(worldPosition,n)),tag);
-        return;
-    }
+    vec3 n = waterLayer ? vec3(0.,0.,1.) : normalize(worldNormal);
     vec4 paint = surfaceColor;
     if(scenePass==1u && paint.a < -6.99 && paint.a > -7.26)
         paint=vec4(masonryFinish(n),0.);
@@ -1235,16 +1240,6 @@ void main() {
         paint=vec4(plantColor(species)*ink*surfaceColor.z,0);
         if(!gl_FrontFacing) n=-n;
         n=normalize(n+vec3(0,0,.38));
-    }
-    if(scenePass==3u) {
-        // Subpixel ribbons otherwise alternate between a dark root and a
-        // bright tip as the wind moves them across the pixel centre. Filter
-        // toward the mean visible blade: the ribbon centroid is at .36
-        // but overlapping blades hide more roots than tips. Keep woodland
-        // tint, weather and live shadows without changing density.
-        float unresolved=smoothstep(.45,1.8,fwidth(surfaceColor.a));
-        vec3 blade=mix(surfaceColor.xyz,vec3(.42,.5,cardGrid.x),unresolved);
-        paint=vec4(bladeColor(blade.x,blade.y)*blade.z,0);
     }
     if(plant) {
         pixel=vec4(plantSurface(worldPosition,n,paint.rgb,1.),tag);
@@ -1303,15 +1298,32 @@ void main() {
         if(detailFade<1.) distanceToBank=shore(surfaceColor.xy,cells,cellFraction);
         if(detailFade>0.)
             distanceToBank=mix(distanceToBank,horizonShore(surfaceColor.xy,coarseCells,coarseFraction),detailFade);
-        if(lighting.immersion.y>0. && distanceToBank>=0.) discard;
+        // Keep the original terrain under inundated land. Projected
+        // water ends at the intersection with it, not at the map outline.
+        bool chartWet=distanceToBank>=0.;
+        // CPU overbank queries require a solved plane at all three corners.
+        bool spill=waterLayer && worldNormal.z>=.99999 && worldNormal.x>0. && worldNormal.y>0.;
+        if(waterLayer && !chartWet && !spill) discard;
+        // Never clip the solid at the chart contour. A receding surface
+        // exposes the same gravel and interpolated normals as the bank;
+        // it must not reveal a hole or a second, flat-shaded bed material.
+        if(spill) distanceToBank=max(distanceToBank,clamp(16.*worldNormal.y/lighting.skyColor.w,0.,31.5));
+        if(waterLayer && lighting.immersion.y>0.) discard;
         float aa=clamp(.65*fwidth(distanceToBank),.25,12.);
         float footprint=length(pixelSpan.xy);
         vec2 local = worldPosition.xy/lighting.skyColor.w;
         vec2 delta=local-.5*(lighting.wakeBounds.xy+lighting.wakeBounds.zw);
         bool wake=length(delta)<.5*(lighting.wakeBounds.z-lighting.wakeBounds.x);
-        if (wake && distanceToBank>=0.) discard;
+        if (waterLayer && wake && chartWet) discard;
         float depth=localDepth(-8.-surfaceColor.a,distanceToBank);
-        if (distanceToBank>=aa) {
+        if(spill && !chartWet) depth=worldNormal.y/lighting.skyColor.w;
+        // A coarse DEM facet can stand above the solved river. Back the
+        // projected layer with the same mapped water colour there, instead
+        // of exposing a moving triangle of gravel or cutting a hole. Only
+        // the fine mesh resolves an exposed bed. Keep wakes and dives clear.
+        float waterCover=waterLayer ? 1. :
+            (distanceToBank>-aa && !wake && lighting.immersion.y<=0. ? 1.-smoothstep(.15,.95,shoreDetail) : 0.);
+        if (waterCover==1. && distanceToBank>=aa) {
             // Eleven integer bits are exact even on a half-float target.
             float packed=64.*round(31.*rainRings(local))+round(63.*depthTint(depth));
             pixel=vec4(waterNormal(worldPosition,depth).xy,packed,-tag);
@@ -1334,7 +1346,8 @@ void main() {
             float mottling=0.,grain=0.;
             if(footprint<15.) mottling=ridgeNoise(surfaceColor.xy,128.)*(1.-smoothstep(4.,15.,footprint));
             if(footprint<.55) grain=ridgeNoise(surfaceColor.xy,4096.)*(1.-smoothstep(.15,.55,footprint));
-            vec3 dirt=mix(vec3(.43,.32,.205),vec3(.36,.31,.26),surfaceColor.z)
+            float tone=min(.75,.45*length(n.xy)/max(.0001,n.z));
+            vec3 dirt=mix(vec3(.43,.32,.205),vec3(.36,.31,.26),tone)
                      +.085*mottling+.07*grain;
             vec3 concrete=vec3(.51,.505,.48)+.043*mottling+.05*grain;
             float beyond=km*1000.-lighting.aerial.w;
@@ -1388,7 +1401,8 @@ void main() {
         // Transport and snow are applied later, as on other natural ground.
         if(gravel>0.) {
             vec2 slope;
-            float wet=max(rain.x,smoothstep(-8.,0.,distanceToBank));
+            float damp=1.-smoothstep(0.,1.5,-surfaceColor.z/lighting.skyColor.w);
+            float wet=max(rain.x,damp*smoothstep(-8.,0.,distanceToBank));
             vec3 stones=gravelMaterial(local,footprint,wet,slope);
             base=mix(base,stones,gravel);
             response=mix(response,vec2(0.,.12*rain.x),gravel);
@@ -1431,11 +1445,11 @@ void main() {
             emission*=1.-detailFade;
         }
         n=normalize(n-vec3(mudSlope*n.z,0.));
-        if(distanceToBank > -aa) {
+        if(waterCover>0.) {
             vec3 bank=paintedSurface(worldPosition,n,camera.eye.xyz,vec4(base*(1.-response.x),emission),true);
             vec3 wet=waterLight(worldPosition,normalize(worldPosition-camera.eye.xyz),waterNormal(worldPosition,depth),
                                 0.,vec4(0),depthTint(depth),footprint);
-            pixel=vec4(mix(bank,wet,smoothstep(-aa,aa,distanceToBank)),tag);
+            pixel=vec4(mix(bank,wet,waterCover*smoothstep(-aa,aa,distanceToBank)),tag);
             return;
         }
         paint = vec4(base,emission);

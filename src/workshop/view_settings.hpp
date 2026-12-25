@@ -85,7 +85,7 @@ namespace view_settings {
         }
         float treeTransition() const { return std::max(250.f,transition(treeMesh_m)); }
         float buildingTransition() const { return transition(1000); }
-        float grassTransition() const { return transition(300); }
+        float grassTransition() const { return std::max(200.f,300.f*quality); }
         // Absolute bounds for generation. The streaming window can move
         // within these limits without changing the configured distances.
         float treeBudget() const { return std::min(14000.f,trees_m*performance::AdaptiveRange::maxScale); }

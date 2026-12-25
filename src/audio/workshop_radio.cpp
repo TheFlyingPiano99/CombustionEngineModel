@@ -97,6 +97,7 @@ namespace workshop_radio {
             spatial::LaunchSound launch;
             tire_audio::Frame tires{};
             spatial::WinchSound winch{};
+            tire_audio::SplashFrame splashes{};
         };
 
         explicit Impl(std::filesystem::path path) : directory(std::move(path)), worker([this](std::stop_token stop) {
@@ -228,7 +229,8 @@ namespace workshop_radio {
                     targetFiring=std::min(1800.f,current.launch.firingHz);
                 }
                 targetMotor=current.audible && current.launch.firingHz>5 ? .13f+.24f*current.launch.load : 0;
-                tires.update(current.listener,current.audible ? current.tires : tire_audio::Frame{});
+                tires.update(current.listener,current.audible ? current.tires : tire_audio::Frame{},
+                             current.audible ? current.splashes : tire_audio::SplashFrame{});
                 const auto& w=current.winch;
                 const bool broken=w.breaks!=breaks;
                 breaks=w.breaks;
@@ -328,10 +330,11 @@ namespace workshop_radio {
     void Player::update(bool on, bool audible, float frequency_kHz, float supply, float volume,
                         spatial::Listener listener, float ambience, workshop::SpeechCue speech,
                         bool live, bool isFM, Location location, spatial::LaunchSound launch,
-                        const tire_audio::Frame& tires, spatial::WinchSound winch) {
+                        const tire_audio::Frame& tires, spatial::WinchSound winch,
+                        const tire_audio::SplashFrame& splashes) {
         const std::scoped_lock lock(impl->mutex);
         impl->controls = {on, audible, frequency_kHz, supply, volume, listener, ambience, speech,
-                          live, isFM, location, launch, tires, winch};
+                          live, isFM, location, launch, tires, winch, splashes};
     }
     Dial Player::directory(Location receiver) const { return impl->stream.directory(receiver); }
     std::string Player::message() const {

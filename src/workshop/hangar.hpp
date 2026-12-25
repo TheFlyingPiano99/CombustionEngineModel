@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <vector>
 #include "airflow/CFD_simulation.hpp"
 #include "workshop/breeze.hpp"
@@ -41,6 +42,46 @@ namespace hangar {
         float ridge_m;          // the arched roof's crown above the floor
         float bay_m;            // between the roof trusses
 
+        static constexpr float yardDrop_m=1.2f, rampHalfWidth_m=5.f;
+        static constexpr float entryRun_m=14.f, slipRun_m=48.f;
+        // The approach spans dry bank before the launching rails descend
+        // into the channel. Distances are measured out from the front door.
+        struct Slipway {
+            float approach_m=0, grade=2.6f/16;
+            bool operator==(const Slipway&) const = default;
+        } slipway{};
+
+        float yardHeight_m() const { return floor_m-yardDrop_m; }
+        // The open leaves hang outside the end walls. Their lower edges
+        // must agree for rendering and collisions over a descending bank.
+        struct DoorLeaf { Vec3 centre,half; };
+        DoorLeaf doorLeaf(float end,float side,int leaf) const {
+            const float x=end>0 ? fore_m : aft_m;
+            return {{x+end*(.5f+.14f*leaf),side*(halfWidth_m+3.95f+.15f*leaf),floor_m+.5f*eaves_m},
+                    {.05f,3.5f,.5f*eaves_m-.05f}};
+        }
+        bool inside(float x,float y) const {
+            return x>=aft_m && x<=fore_m && std::abs(y)<=halfWidth_m;
+        }
+        bool rampFootprint(float x,float y,float margin=0) const {
+            return std::abs(y)<=rampHalfWidth_m+margin &&
+                ((x>=aft_m-entryRun_m-margin && x<=aft_m+margin) ||
+                 (x>=fore_m-margin && x<=fore_m+slipRun_m+margin));
+        }
+        float slipHeight_m(float run) const {
+            if(slipway.approach_m>0) {
+                const float end=yardHeight_m()+.06f;
+                if(run<=slipway.approach_m) return std::lerp(floor_m,end,run/slipway.approach_m);
+                return end-slipway.grade*(run-slipway.approach_m);
+            }
+            return floor_m-slipway.grade*run;
+        }
+        std::optional<float> rampHeight_m(float x,float y) const {
+            if(!rampFootprint(x,y)) return {};
+            if(x<=aft_m) return std::lerp(floor_m,yardHeight_m(),(aft_m-x)/entryRun_m);
+            return slipHeight_m(x-fore_m);
+        }
+
         // The roof's height above the floor across the hall: a segmental arch through the eaves and the ridge.
         float roofHeight_m(float y) const {
             const float rise = ridge_m - eaves_m;
@@ -48,6 +89,18 @@ namespace hangar {
             const float clamped = std::clamp(y, -halfWidth_m, halfWidth_m);
             return eaves_m + std::sqrt(radius * radius - clamped * clamped) - (radius - rise);
         }
+    };
+
+    // Three longitudinal rows of round piles, tied by a transverse cap
+    // under each four-metre bay of the slipway. Lengths include embedment.
+    struct Footings {
+        static constexpr float spacing=4.f, capDrop=.32f, radius=.16f;
+        static constexpr std::array<float,3> rows{-4.4f,0.f,4.4f};
+        static constexpr int bays=int(Hall::slipRun_m/spacing);
+        static constexpr float run(int bay) { return spacing*(bay+.5f); }
+        float foundationDepth=1.6f;
+        std::array<std::array<float,rows.size()>,bays> lengths{};
+        bool operator==(const Footings&) const = default;
     };
 
     // The same hall for every engine, its floor under the stand's deck.

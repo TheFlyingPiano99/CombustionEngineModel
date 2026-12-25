@@ -1,9 +1,13 @@
 #pragma once
 #include "engine/engine_scene_state.hpp"
 #include "workshop/canal_water.hpp"
+#include "workshop/water_splash.hpp"
 #include "workshop/launch_hull.hpp"
+#include "workshop/rowing.hpp"
+#include "mechanics/planar_contact.hpp"
 #include "workshop/launch_bed.hpp"
 #include "workshop/boat_rig.hpp"
+#include "workshop/fishing_game.hpp"
 #include <filesystem>
 #include <memory>
 #include <vector>
@@ -43,13 +47,17 @@ struct FishingBoat {
     float tilt = .14f, steer = 0, throttle = 0, rpm = 0, spin = 0, pull = 0, time = 0;
     bool aboard = false, ignition = false, adrift = false;
     bool lantern=true,secured=false;
-    bool aground=false;
+    bool aground=false, onLand=false;
+    std::vector<planar_contact::Barrier> colliders() const;
     BoatRig rig;
+    Rowing rowing;
+    std::optional<FishingGame::Rod> rod;
     std::optional<Winch::Tow> tow;
     struct DeckLoad { Winch::Vec3 eye,worldForce; };
     std::array<DeckLoad,3> lines{};
     Load load{};
     CanalWater water;
+    SplashEmitter splashes;
     float inletSpeed = 0;
     std::shared_ptr<const EngineLayout<float>> layout;
     FishingBoat();
@@ -68,7 +76,10 @@ struct FishingBoat {
     Vector3 screwPosition() const {
         return Vector3Add(motorPosition(),Vector3Transform({shaft,0,0},motorRotation()));
     }
-    float dockDistance() const { return std::hypot(x-dockX,y); }
+    // In the workshop's boat frame. All local launches return to the
+    // same surveyed berth, independently of their own recovery points.
+    Vector2 dockPoint{dockX,0};
+    float dockDistance() const { return std::hypot(x-dockPoint.x,y-dockPoint.y); }
     static constexpr float dockRadius = 6;
     bool nearDock() const { return dockDistance() <= dockRadius; }
     void leave();
@@ -80,6 +91,13 @@ private:
     void weigh();
     void stepHull(float dt, float paddle,const LaunchBed* bed);
     void groundContact(float dt,const LaunchBed& bed,Vector3 inverseMass,Vector3 inverseInertia);
+    struct BedContact {
+        Vector3 arm,normal;
+        float target,friction;
+        float load=0;
+        Vector3 drag{};
+    };
+    std::vector<BedContact> contacts;
     struct Reaction { Vector2 position, impulse; float volume=0; };
     std::vector<Reaction> reactions;
     struct Motor;

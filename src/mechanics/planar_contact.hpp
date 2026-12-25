@@ -72,7 +72,7 @@ struct VegetationImpact {
 // of a railing. Prefer the deepest overlap first: at a panel joint the
 // continuous side face must win over the next panel's shallow end cap.
 inline Contact deepest(std::span<const Barrier> barriers,Footprint body,
-                       Vector2 origin,Vector2 forward,float bottom,float top) {
+                       Vector2 origin,Vector2 forward,float bottom,float top,const auto& overlaps) {
     const Vector2 centre=Vector2Add(origin,Vector2Scale(forward,body.offset));
     const float c=forward.x,s=forward.y;
     Contact best;
@@ -96,10 +96,15 @@ inline Contact deepest(std::span<const Barrier> barriers,Footprint body,
         if(axis(across,w+body.halfLength*sine+body.halfWidth*cosine,-wall.dy,wall.dx) &&
            axis(along,l+body.halfLength*cosine+body.halfWidth*sine,wall.dx,wall.dy) &&
            axis(rx*c+ry*s,body.halfLength+l*cosine+w*sine,c,s) &&
-           axis(ry*c-rx*s,body.halfWidth+l*sine+w*cosine,-s,c))
+           axis(ry*c-rx*s,body.halfWidth+l*sine+w*cosine,-s,c) && overlaps(wall))
             best={hit.normal,hit.depth,wall.vegetation};
     }
     return best;
+}
+
+inline Contact deepest(std::span<const Barrier> barriers,Footprint body,
+                       Vector2 origin,Vector2 forward,float bottom,float top) {
+    return deepest(barriers,body,origin,forward,bottom,top,[](const Barrier&){return true;});
 }
 
 // Vehicle-local normal and the corner with minimum projection on it.

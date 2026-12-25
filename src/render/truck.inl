@@ -54,14 +54,12 @@ Car::Ground EngineScene::truckSurface(float x,float y) const {
 
 Car::Ground EngineScene::truckSurface(float x,float y,float chassisZ) const {
     using Ground=Car::Ground;
+    const bool local=hangarReady && !remoteFlight() && !sailingFrame;
+    if(local && hall.inside(x,y)) return {.height=hall.floor_m,.paved=true};
     const auto pos=meters(x,y,0);
     float crossSlope=0;
     const float h=groundHeight(pos,&crossSlope)/unitsPerMeter;
-    const bool sheltered=renderWorkshop && !remoteFlight() && x>=hall.aft_m &&
-                         x<=hall.fore_m && std::abs(y)<=hall.halfWidth_m;
-    const float rain=sheltered ? 0.f : groundRain.film;
-    if(!remoteFlight() && !sailingFrame && std::abs(x-Car::homeX)<4.2f && std::abs(y-Car::homeY)<2.9f)
-        return {.height=h+.04f,.saturation=rain,.paved=true,.finish=Ground::concrete};
+    const float rain=groundRain.film;
     // The renderer shows the upper envelope of terrain and overlapping
     // panels. Follow that same envelope through bends and buried toes.
     // Only reject an overhead deck, not one a falling truck can land on.
@@ -97,7 +95,16 @@ Car::Ground EngineScene::truckSurface(float x,float y,float chassisZ) const {
         return routeAt(*tile,p,0,&onRoute,crossSlope);
     };
     float bank;
-    if(const float depth=bottomDepth(geo,bank);depth>0) return {h-depth,1,false,false,depth,true,1};
+    const float reference=bottomDepth(geo,bank);
+    const auto water=waterColumn(pos,reference,h*unitsPerMeter,bank);
+    if(local) {
+        const auto deck=hall.rampHeight_m(x,y);
+        if(deck && *deck>=water.floor()-.0001f)
+            return {.height=*deck,.saturation=water.depth>0 ? 1.f : rain,.paved=true,
+                    .waterDepth=water.depth,.nearWater=water.depth>0};
+    }
+    if(reference>0 || water.depth>0)
+        return {water.floor(),1,false,false,water.depth,water.depth>0,1};
     const bool near=bank>=-20;
     const bool paved=pavement(mapWindow,13) || pavement(buildingWindow,14);
     const float gravel=onRoute ? 0.f : Mud::gravelFraction(bank);
@@ -105,7 +112,7 @@ Car::Ground EngineScene::truckSurface(float x,float y,float chassisZ) const {
     if(paved || gravel==1) return {h,damp,paved && gravel<1,false,0,near,gravel,0,
                                    paved && !onRoute ? Ground::concrete : Ground::standard};
     const float bump=mapped && !onRoute ? Mud::roughness(x,y)*(1-gravel) : 0.f;
-    const auto wet=Mud::moisture(x,y,sheltered ? 0.f : groundRain.soil);
+    const auto wet=Mud::moisture(x,y,groundRain.soil);
     return {h+bump,std::lerp(wet.saturation,damp,gravel),false,false,0,near,gravel,wet.puddleDepth,
             vegetated && !onRoute ? Ground::grass : Ground::standard};
 }
@@ -158,6 +165,7 @@ void EngineScene::stepTruck(size_t id,float seconds,Car::Controls keys) {
     const bool paired=Winch::vehicle(target.kind);
     if(paired) tow.end=winchEndpoint(target);
     t.advance(seconds,keys,surface,air,&water,barriers,tracks.nearby({t.x,t.y}),paired ? &tow : nullptr);
+    waterSpray[1].collect(t.splashes);
     if(paired && tow.elapsed>0 && inbound(target)) inbound(target)->worldForce=tow.impulse*(1/tow.elapsed);
     if(target.kind!=Kind::none) finishLine(t.winch,target);
     if(!t.driving) rememberParkedTruck(id);

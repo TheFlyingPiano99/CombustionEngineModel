@@ -4,6 +4,54 @@
 #include <sstream>
 
 namespace world {
+bool DepthTile::readLakes(std::string_view input) {
+    // The feature service may reorder fields, return null depth, or return
+    // a valid JSON error/partial page. Publish both rasters atomically.
+    if(input.empty() || input.size()>maxVectorBytes) return false;
+    std::vector<unsigned char> depths;
+    std::vector<int16_t> heights;
+    int budget=16'000'000;
+    try {
+        const auto json=nlohmann::json::parse(input);
+        if(json.contains("error") || json.value("exceededTransferLimit",false) ||
+           !json.at("features").is_array()) return false;
+        for(const auto& item:json.at("features")) {
+            const auto& attrs=item.at("attributes");
+            const auto number=[&](const char* key) {
+                if(!attrs.contains(key) || attrs.at(key).is_null()) return missingElevation;
+                return attrs.at(key).get<float>();
+            };
+            const float depth=number("Depth_avg"),height=number("Elevation");
+            const bool hasDepth=depth>0 && depth<=2000,hasLevel=height>=-500 && height<=6500;
+            if(!hasDepth && !hasLevel) continue;
+            const auto& rings=item.at("geometry").at("rings");
+            if(!rings.is_array() || rings.empty()) return false;
+            std::vector<mvt::Path> paths;
+            for(const auto& ring:rings) {
+                if(!ring.is_array() || ring.size()<3) return false;
+                auto& path=paths.emplace_back();
+                for(const auto& point:ring) {
+                    const double x=point.at(0).get<double>(),y=point.at(1).get<double>();
+                    if(!(std::abs(x)<21'000'000 && std::abs(y)<21'000'000)) return false;
+                    path.push_back({float((x-west())*side/span),float((north()-y)*side/span)});
+                }
+            }
+            if(hasDepth) {
+                if(depths.empty()) depths.resize(side*side);
+                mvt::fill(depths,paths,static_cast<unsigned char>(std::max(1L,std::lround(32*std::log1p(depth)))),budget);
+            }
+            if(hasLevel) {
+                if(heights.empty()) heights.resize(side*side,noLevel);
+                mvt::fill(heights,paths,int16_t(std::lround(height)),budget);
+            }
+        }
+    } catch(const nlohmann::json::exception&) { return false; }
+      catch(const std::invalid_argument&) { return false; }
+    lakes=std::move(depths);
+    levels=std::move(heights);
+    return true;
+}
+
 namespace {
 constexpr float rad=std::numbers::pi_v<float>/180.f;
 

@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <filesystem>
 #include <future>
@@ -46,7 +47,20 @@ struct EngineSceneVertex {
     Vector3 position;
     Vector3 normal;
     Vector4 material;       // w: emissivity or negative gloss (-2 to -3: across plank); opacity (blended)
-    uint32_t part = 0;      // the moving part it belongs to (see MovingPart); 0 for the propeller and fixed parts
+    uint32_t part = 0;      // MovingPart on machinery; packed bed offset and spill bit on terrain
+
+    // The undisturbed height also drives road grading and stream levels.
+    // The low byte holds the spill and weld flags and the shore LOD blend.
+    // Retain 15 mantissa bits for the drop (sub-mm resolution at 30 m).
+    // Keep in sync with engine_scene.vert.
+    static uint32_t terrainPart(float drop,bool spill,bool border,float detail) {
+        const auto band=uint32_t(detail*63.f+.5f);
+        return (std::bit_cast<uint32_t>(drop)&~255u)|(band<<2)|uint32_t(spill)|(border ? 2u : 0u);
+    }
+    bool shoreCorner() const { return (part&2u)!=0; }
+    float shoreDetail() const { return float((part>>2)&63u)/63.f; }
+    float bedOffset() const { return std::bit_cast<float>(part&~255u); }
+    float solidHeight() const { return position.z-bedOffset(); }
 };
 
 /*
@@ -84,6 +98,8 @@ public:
     workshop::FishingBoat boat;
     Car truck;
     workshop::FishingGame fishing;
+    // Keep launch and truck impacts spatially distinct during a tow.
+    std::array<workshop::SplashCloud,2> waterSpray;
     // Global WGS-84 location of the current workshop. Geometry remains in the
     // precise local hangar frame; this coordinate drives world time, weather,
     // solar lighting and future streamed terrain tiles.
@@ -151,8 +167,12 @@ public:
             skylineWindow=skyline;
             buildingsDirty=true;
         }
-        if(horizonWindow!=horizon) {
-            horizonWindow=horizon;
+        // A newly downloaded shoreline on the old, unsolved mesh would
+        // briefly show hills of water. With a worker, publish both together.
+        if(sourceHorizon!=horizon) {
+            for(size_t i=0;i<horizon.size();++i)
+                if(sourceHorizon[i]!=horizon[i]) horizonWindow[i]=terrainBack ? nullptr : horizon[i];
+            sourceHorizon=horizon;
             terrainMeshDirty=true;
         }
         if(buildingWindow!=detail) {
@@ -160,14 +180,17 @@ public:
             buildingWindow=detail;
             buildingsDirty=true;
         }
-        if (mapWindow != maps) {
-            if(!terrainBack) invalidateGrass(mapWindow,maps,false);
-            mapWindow = maps;
+        if (sourceMaps != maps) {
+            if(!terrainBack) invalidateGrass(sourceMaps,maps,false);
+            for(size_t i=0;i<maps.size();++i)
+                if(sourceMaps[i]!=maps[i]) mapWindow[i]=terrainBack ? nullptr : maps[i];
+            sourceMaps=maps;
             invalidateBed();
             terrainMeshDirty = true;
         }
     }
     const auto& getMapWindow() const { return mapWindow; }
+    const auto& getHorizonWindow() const { return horizonWindow; }
     const auto& roadPaint() const { return rampPaint; }
     using BuildingFades=std::array<float,std::tuple_size_v<world::SkylineWindow>>;
     BuildingFades buildingFades() const;
@@ -186,8 +209,6 @@ public:
     float cameraFloor(Vector3 p,float dryClearance_m) const;
     // Surface elevation (m), depth (m, zero when dry), east/north grade.
     Vector4 immersion(Vector3 eye) const;
-    const std::vector<EngineSceneVertex>& submergedBed(Vector3 eye);
-    std::uint64_t bedRevision() const { return bedGeneration; }
     struct RainSurface { float height_m; bool water; };
     RainSurface rainSurfaceAt(float east_m, float north_m) const;
     float rainIntensity() const;
@@ -195,6 +216,10 @@ public:
     world::Geodetic locationAt(Vector3 position) const;
     bool terrainCalibrated() const { return terrainReferenceSet; }
     const auto& terrainVertices() const { return terrainMesh; }
+    bool hasWaterLayer() const {
+        const auto loaded=[](const auto& m){return bool(m);};
+        return waterSurface.active() || std::ranges::any_of(mapWindow,loaded) || std::ranges::any_of(horizonWindow,loaded);
+    }
     std::span<const EngineSceneVertex> nativeVertices() const;
     std::span<const uint32_t> terrainIndices() const;
     enum SceneryLod { detailedHouse, detailedTower=detailedHouse+architecture::roofCount,
@@ -547,6 +572,7 @@ private:
     void advanceExhaust(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow);
     void advanceBoatExhaust(float dt);
     void buildWeatherEffects();
+    void buildSplashes();
     void buildTerrain(float frameSeconds);
     void buildNativeTerrain(float radius);
     struct TerrainOnly {};
@@ -561,6 +587,10 @@ private:
     void carryTruck(float before);
     void refreshLocalSurface();
     float interpolatedHeight(float x,float y) const;
+    std::optional<float> waterPlane(float x,float y,float* basis=nullptr,bool* spill=nullptr,
+                                    float bank=0) const;
+    workshop::LaunchBed::Column naturalColumn(Vector3 p,float reference,float ground,float bank) const;
+    workshop::LaunchBed::Column waterColumn(Vector3 p,float reference,float ground,float bank) const;
     float groundHeight(Vector3 p,float* slope) const;
     void buildMapObjects(bool buildingsOnly=false);
     void selectGrass(Vector3 eye,const std::array<Vector4,4>& planes,bool warm=false);
@@ -602,6 +632,7 @@ private:
     std::optional<float> spawnFloor(Vector3 eye,float heading);
     std::optional<Vector2> truckLocal(size_t id) const;
     void truckBarriers(Vector2 center,bool includeTrucks);
+    void launchObstacles(Vector2 center,std::optional<size_t> skip={});
     void advanceTraffic(float seconds,Vector3 eye,bool drive,Car::Controls keys={});
     void rememberParkedTruck(size_t id);
     void leaveTruck();
@@ -620,14 +651,20 @@ private:
     void stepLaunch(size_t id,float seconds,Launch::Controls controls);
     const workshop::LaunchBed* launchBed(size_t id);
     void invalidateBed() {
-        bedDepths.clear();
         for(auto& slot:launches) slot.bed.reset();
     }
     void stepRig(Launch& b,float seconds,const Launch::Controls& controls);
+    void alignLaunchRopes(size_t id);
     void buildCable(std::vector<EngineSceneVertex>& mesh,const Winch& w,Winch::Vec3 source,
                     Winch::Vec3 tip,bool rope=false) const;
     void buildWinch(std::vector<EngineSceneVertex>& mesh,const Winch& w,Winch::Vec3 from) const;
     float launchWaterline(Vector3 p) const;
+    struct LaunchSite {
+        Vector2 center,post; // workshop metres, not relative to the boat datum
+        float heading;
+        size_t cleat;
+    };
+    std::optional<LaunchSite> findBerth(const Launch& b) const;
     Winch::Vec3 hangarPost() const;
     void prepareHangarLaunch();
     void buildMoorings(std::vector<EngineSceneVertex>& mesh);
@@ -647,6 +684,8 @@ private:
     void setSailingFrame(std::optional<world::LocalFrame> frame);
     bool launchSiteClear(Vector2 p,float heading,std::optional<size_t> skip={}) const;
     float boatDatumX() const { return hall.fore_m+2; }
+    void updateSlipway(const EngineSceneState<float>& state);
+    void rebuildHangarMesh(const EngineSceneState<float>& state);
     void buildHangarStatic(const EngineSceneState<float>& state);
     void buildHangar(std::vector<EngineSceneVertex>& mesh, const EngineSceneState<float>& state) const;
     void resetFuelSupply(const EngineSceneState<float>& state);
@@ -736,6 +775,11 @@ private:
         std::optional<world::LocalFrame> spawnFrame;
         std::optional<workshop::LaunchBed> bed;
         std::uint64_t bedRevision=0;
+        std::uint64_t ropeRevision=~std::uint64_t{};
+        // Only the stock slot has an automatically selected workshop berth.
+        std::optional<LaunchSite> berth;
+        std::uint64_t berthRevision=~std::uint64_t{};
+        bool waitingForBerth=false;
     };
     using Launches=std::vector<LaunchSlot>;
     Launches launches=Launches(1);
@@ -801,6 +845,8 @@ private:
     EngineSceneModel hangarModel = EngineSceneModel::v8;
     float hangarDiameter_m = 0;
     hangar::Hall hall{};
+    hangar::Footings footings{};
+    std::uint64_t slipRevision=~std::uint64_t{};
     std::vector<hangar::WallPlate> plates;
     hangar::Lamp lamp;
     std::vector<Cable> cables;
@@ -844,10 +890,10 @@ private:
     std::optional<world::LocalFrame> sailingFrame;
     world::DepthWindow depthWindow{};
     float bottomDepth(world::Geodetic geo,float& bank) const;
-    std::vector<EngineSceneVertex> bedMesh;
-    std::vector<float> bedDepths;
-    Vector2 bedCenter{};
-    std::uint64_t bedGeneration=0,bedTerrain=0;
+    float shoreDetailAt(Vector3 p) const;
+    std::optional<float> bedDrop(Vector3 p,Vector2 uv,world::BedCache& cache) const;
+    float shoreWeight(Vector3 p) const;
+    float solidHeightAt(Vector3 p) const;
     world::WeatherSample weather;
     Mud::Rain groundRain;
     Vector2 lastRainPosition{};
@@ -948,9 +994,9 @@ private:
     void buildSigns();
     void selectSigns(Vector3 eye,const view_settings::Scenery& ranges);
     bool workshopInterior = true;
-    world::MapWindow mapWindow{};
+    world::MapWindow sourceMaps{},mapWindow{};
     std::unique_ptr<world::CurrentService> currents;
-    world::HorizonWindow horizonWindow{};
+    world::HorizonWindow sourceHorizon{},horizonWindow{};
     world::MapWindow buildingWindow{};
     world::SkylineWindow skylineWindow{};
     TerrainJob terrainJob=TerrainJob::full;

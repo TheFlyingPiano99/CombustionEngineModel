@@ -41,11 +41,17 @@ void binding() {
     ring.controls(keys);
     keys.pressed[KEY_LEFT]=false;
     for(int i=0;i<20;++i) ring.controls(keys);
+    const auto selected=ring.pose(inventory::Item::bible,1280,800);
     keys.pressed[KEY_ENTER]=true;
     check(ring.controls(keys)==inventory::Item::bible && !ring.open,"Bible not usable from inventory");
     Bible bible;
     auto& b=bible.book;
     b.raised=true;
+    inventory::BookMesh start;
+    std::vector<workshop_ui::Vertex> first;
+    start.build(first,bible,ring,1280,800);
+    check(Vector2Distance(selected.center,start.pose.center)<.001f && selected.scale==start.pose.scale,
+          "The book should open from its inventory position and size");
     b.advance(.1f);
     check(b.lift()>0 && b.opening()==0,"Book should lift closed first");
     for(int i=0;i<11;++i) b.advance(.1f);

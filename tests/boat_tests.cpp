@@ -165,6 +165,86 @@ void testWater() {
     require(water.sample(55,40).u==0,"Incoming water must have no residual wake");
 }
 
+void testLaunchContacts(const engine_document::Document& drawing) {
+    Boat b;
+    b.install(drawing);
+    b.heading=0;
+    b.tilt=.45f;
+    b.steer=.35f;
+    b.rod=workshop::FishingGame::Rod{true,.4f};
+    const auto contains=[&](Vector3 local) {
+        const auto p=Vector3Transform(local,b.attitude());
+        return std::ranges::any_of(b.colliders(),[&](const auto& box) {
+            return std::abs(p.x-box.x)<=box.halfLength+.0001f &&
+                std::abs(p.y-box.y)<=box.halfWidth+.0001f && std::abs(p.z-box.z)<=box.halfHeight+.0001f;
+        });
+    };
+    for(float angle:{0.f,1.3f,3.14f}) {
+        b.roll=angle;
+        require(contains(b.screwPosition()) && contains(b.rod->point(1)) && contains({1.65f,0,2.54f}) && contains({.7f,.8f,1.68f}) &&
+                contains({-.93f,.97f,.25f}) && contains({-2.1f,.44f,.67f}) && contains({.12f,0,1.51f}),
+                "Outfit and trimmed, steering drive have colliders through a capsize");
+        for(const auto& panel:workshop::LaunchHull::panels())
+            require(contains(panel.a),"No panel outside launch collision geometry");
+    }
+    b.rod.reset();
+    b.roll=.14f;
+    b.tilt=.14f;
+    b.heave=.28f;
+    b.rollRate=1.5f;
+    b.adrift=true;
+    b.tow=Winch::Tow{{Winch::Kind::truck},workshop::BoatRig::eyes[0],{1950,180,0}};
+    workshop::LaunchBed bed;
+    float peak=0;
+    for(int i=0;i<600;++i) {
+        bed.fill(b.x,b.y,[](float x,float y) {
+            return workshop::LaunchBed::Column{.055f*std::sin(1.7f*x+.8f*y),0,0};
+        });
+        if(i==320) b.tow.reset();
+        b.advance(.008f,{},&bed);
+        peak=std::max(peak,std::abs(b.rollRate));
+    }
+    std::cout<<"Dry tow: x "<<b.x<<" peak roll speed "<<peak<<" final "<<b.rollRate<<std::endl;
+    require(b.x>Boat::dockX+1 && peak<4 && b.onLand && b.aground && std::abs(b.rollRate)<.15f &&
+            b.splashes.pending.empty(),"Towing over dry ground must dissipate rolling motion after release");
+
+    Boat inverted;
+    inverted.install(drawing);
+    inverted.adrift=true;
+    inverted.roll=PI;
+    inverted.heave=2.4f;
+    bed.fill(inverted.x,inverted.y,[](float,float){return workshop::LaunchBed::Column{0,0,0};});
+    for(int i=0;i<350;++i) inverted.advance(.008f,{},&bed);
+    const auto mast=Vector3Transform({1.65f,0,2.565f},inverted.attitude());
+    require(inverted.aground && inverted.originHeight()+mast.z>-.03f,
+            "The mast must contact the ground instead of passing through it during a rollover");
+}
+
+void testSpray(const engine_document::Document& drawing) {
+    Boat b;
+    b.install(drawing);
+    b.water=workshop::CanalWater({0,0});
+    b.board();
+    b.advance(.02f,{});
+    require(b.splashes.pending.empty(),"A resting hull makes no spray");
+    b.speed=6;
+    for(int i=0;i<5;++i) b.advance(.02f,{});
+    require(!b.splashes.pending.empty(),"A fast bow wave breaks into spray without a vertical drop");
+    b.splashes.pending.clear();
+    b.heaveRate=-1.8f;
+    b.advance(.02f,{});
+    workshop::SplashCloud cloud;
+    cloud.collect(b.splashes,{18,0,2});
+    const auto hit=cloud.sound({28,0,2});
+    require(!cloud.drops.empty() && hit.strength>0 && Vector3Length(hit.offset)<4 &&
+            b.splashes.pending.empty(),"Hull impact creates a localized splash and sound once");
+    const auto z=cloud.drops.front().position.z;
+    cloud.advance(.02f);
+    require(cloud.drops.front().position.z>z,"Water leaves the surface");
+    cloud.advance(1.5f);
+    require(cloud.drops.empty() && !cloud.sound({}).strength,"Spray and sound expire");
+}
+
 void testGrounding(const engine_document::Document& drawing) {
     const auto step=[](Boat& b,float slope) {
         workshop::LaunchBed bed;
@@ -209,6 +289,10 @@ void testGrounding(const engine_document::Document& drawing) {
     for(int i=0;i<70;++i) fast.advance(.02f,{.paddle=true},&dry);
     require(fast.aground && fast.load.wet==0 && std::abs(fast.x-stop)<.1f,
             "No phantom paddling, propeller immersion or water thrust on land");
+    dry.fill(fast.x,fast.y,[](float,float){return workshop::LaunchBed::Column{0,0,1};});
+    fast.advance(.02f,{.paddle=true},&dry);
+    require(fast.onLand && fast.load.wet==0 && !fast.rowing.visible,
+            "An exposed chart polygon with zero remaining water cannot wet a shaft or blade");
 }
 
 int main(int argc,char** argv) try {
@@ -219,6 +303,30 @@ int main(int argc,char** argv) try {
     Boat b;
     auto d=engine_document::load<float>(argv[1]);
     testGrounding(d);
+    testLaunchContacts(d);
+    testSpray(d);
+    {
+        Boat rowboat;
+        rowboat.install(d);
+        rowboat.board();
+        const auto stowed=rowboat.colliders().size();
+        rowboat.water.weather(0,true,workshop::Breeze{0,0});
+        for(int i=0;i<15;++i) rowboat.advance(.02f,{.paddle=true});
+        const auto first=rowboat.rowing.pose(1,0);
+        require(rowboat.rowing.visible && first.point(workshop::Rowing::tip).z<0 &&
+                first.normal.x>.8f && rowboat.colliders().size()>stowed,"Square and immerse the sculls at the catch");
+        for(int i=0;i<30;++i) rowboat.advance(.02f,{.paddle=true});
+        const auto last=rowboat.rowing.pose(1,0);
+        require(last.point(1.7f).x<first.point(1.7f).x-1 && last.point(-.8f).x>first.point(-.8f).x &&
+                Vector3Distance(first.pin,last.pin)<1e-5f && rowboat.speed>.05f,
+                "The grip and blade move oppositely about the lock during the drive");
+        for(int i=0;i<30;++i) rowboat.advance(.02f,{.paddle=true});
+        const auto recovery=rowboat.rowing.pose(-1,0);
+        require(recovery.point(workshop::Rowing::tip).z>.1f && std::abs(recovery.normal.z)>.9f &&
+                !rowboat.splashes.pending.empty(),"Recover with feathered blades after splashing at the waterline");
+        for(int i=0;i<12;++i) rowboat.advance(.02f,{});
+        require(!rowboat.rowing.visible && rowboat.colliders().size()==stowed,"Stow the oars after release");
+    }
     {
         Boat drifting;
         drifting.install(d);
@@ -478,7 +586,7 @@ int main(int argc,char** argv) try {
              <<maxPitch<<" rad"<<std::endl;
     require(maxHeave-minHeave>.02f && maxRoll>.01f && maxPitch>.01f, "Wave-driven heave, roll and pitch");
 
-    bool partial=false;
+    bool partial=false,screwSpray=false;
     for(int i=0;i<450;++i){
         Boat::Controls k;
         k.pull=i==0;
@@ -488,10 +596,17 @@ int main(int argc,char** argv) try {
         b.advance(.02f,k);
 
         partial |= b.load.wet>0 && b.load.wet<1;
+        if(b.load.wet>0 && b.load.wet<1) {
+            const auto screw=Vector3Transform(b.screwPosition(),b.rotation());
+            for(const auto& drop:b.splashes.pending)
+                screwSpray|=std::hypot(drop.position.x-b.x-screw.x,drop.position.y-b.y-screw.y)<.2f;
+        }
+        b.splashes.pending.clear();
         if(i==90) require(b.rpm>1000 && b.load.wet==0,"Dry pull start");
     }
     std::cout<<"RPM "<<b.rpm<<" speed "<<b.speed<<" m/s, thrust "<<b.load.thrust<<" N, inlet "<<b.inletSpeed
              <<", heading "<<b.heading<<std::endl;
+    require(screwSpray,"Lowering the spinning long-tail through the surface must throw spray at the screw");
     require(partial && b.load.wet==1 && b.load.torque>0 && b.speed>1 && b.rpm>1000,"Sustained propulsion");
 
     require(b.heading<1.4f && b.heading>.85f,"Turn under helm without pivoting in place");

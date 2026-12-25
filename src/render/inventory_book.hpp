@@ -27,14 +27,10 @@ struct BookMesh {
             return Vector3{p.x*c+p.z*s,p.y,-p.x*s+p.z*c};
         };
         model=MatrixTranslate(-width*.5f*(1-open),0,0);
-        if(ring.open) {
-            pose=ring.pose(Item::bible,w,h);
-            pose.scale*=1.24f;
-            model=MatrixMultiply(model,MatrixRotateXYZ({-.21f,.31f,.10f}));
-        } else {
-            pose={{w*.5f,h*std::lerp(1.48f,.5f,book.lift())},reader.scale(w,h)};
-            model=MatrixMultiply(model,MatrixRotateX(-.32f*(1-open)));
-        }
+        const float lift=ring.open ? 0.f : book.lift();
+        pose=ring.present(Item::bible,w,h,lift,{{w*.5f,h*.5f},reader.scale(w,h)});
+        model=MatrixMultiply(model,MatrixRotateXYZ({std::lerp(-.21f,-.32f*(1-open),lift),
+                                                    .31f*(1-lift),.10f*(1-lift)}));
         const auto quad=[&](Vector3 a,Vector3 b,Vector3 d,Vector3 e,Color ca,Color cb,Color cd,Color ce) {
             out.insert(out.end(),{{a,ca},{b,cb},{d,cd},{a,ca},{d,cd},{e,ce}});
         };

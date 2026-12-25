@@ -100,6 +100,22 @@ struct MapTile {
         return interpolateWater(waterSample(i,j),waterSample(i+1,j),
                                 waterSample(i,j+1),waterSample(i+1,j+1),x-i,y-j);
     }
+    // Test the shortest contiguous cross-section, not the length of a
+    // connected component. A creek joining a wide river stays a creek.
+    bool wideChannel(int x,int y,float cell_m) const {
+        if(flowing.empty() || !flowing[y*side+x]) return false;
+        for(auto [dx,dy]:{std::pair{1,0},{0,1},{1,1},{1,-1}}) {
+            const int need=std::clamp(int(std::ceil(40.f/(cell_m*(dx && dy ? 1.4142f : 1.f)))),3,32);
+            int width=1;
+            for(int sign:{-1,1}) for(int i=1;width<need;++i) {
+                const int u=x+sign*i*dx,v=y+sign*i*dy;
+                if(u<0 || v<0 || u>=side || v>=side || !flowing[v*side+u]) break;
+                ++width;
+            }
+            if(width<need) return false;
+        }
+        return true;
+    }
     enum class BuildingUse : unsigned char { unknown, house, apartments, office, industrial };
     struct Building {
         float u, v, length, width, angle, height, bottom=0;
@@ -390,8 +406,8 @@ inline void shoreline(MapTile& tile,Point a,Point b,int& budget) {
 
 // Even-odd scan conversion handles islands, lakes with holes and multipart
 // features. Work in tile pixels, clipping the provider's buffered margins.
-inline void fill(std::vector<unsigned char>& output, const std::vector<Path>& paths,
-                 unsigned char value, int& budget,MapTile* waterTile=nullptr) {
+template<class T> inline void fill(std::vector<T>& output, const std::vector<Path>& paths,
+                 std::type_identity_t<T> value, int& budget,MapTile* waterTile=nullptr) {
     std::array<std::vector<float>,side> rows;
     int first=side, last=0;
     for (const auto& path : paths) {

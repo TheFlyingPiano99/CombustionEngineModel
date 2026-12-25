@@ -92,6 +92,7 @@ planar_contact::Barrier parkedBody(Vector2 p,float heading,float floor) {
 }
 
 void EngineScene::truckBarriers(Vector2 center,bool includeTrucks) {
+    if(!launchBarriers) launchObstacles(center);
     for(auto p:posts) if(std::hypot(p.x-center.x,p.y-center.y)<18)
         barriers.push_back({p.x,p.y,p.z-1,1,0,.135f,.135f,1.25f,0});
     if(!includeTrucks) return;
@@ -282,11 +283,6 @@ bool EngineScene::spawnTruck(Vector3 eye,float heading,const std::filesystem::pa
 
 void EngineScene::buildTrucks(Mesh& mesh) {
     constexpr float u=unitsPerMeter;
-    const auto pad=meters(Car::homeX,Car::homeY,0);
-    if(detailedWorkshop && truckInMeshRange(observer,pad) && (activeTruck || truck.engine)) {
-        const float h=terrainHeightAt(pad);
-        box(mesh,{pad.x,pad.y,h-.08f*u},meters(4.2f,2.9f,.12f),{.42f,.421f,.39f,-3.25f});
-    }
     detailedTruck=false;
     for(size_t id=0;id<fleet.size();++id) {
         auto& slot=fleet[id];

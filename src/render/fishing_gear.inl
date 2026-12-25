@@ -4,17 +4,16 @@ void fishingGear(Mesh& mesh, const workshop::FishingGame& game, const workshop::
     constexpr Vector4 jade{.065f,.29f,.30f,-.35f}, ivory{.89f,.78f,.56f,0},
         red{.73f,.13f,.065f,0}, teak{.34f,.17f,.083f,0};
     const auto mode=game.state;
-    const bool cast=mode==Fish::waiting || mode==Fish::bite || mode==Fish::fighting;
-    const float bend=mode==Fish::fighting ? game.tension : mode==Fish::bite ? .6f : 0;
-    Vector3 tip=meters(-.62f,-.64f,.21f);
+    const auto rod=game.rod();
+    Vector3 tip=Vector3Scale(rod.point(0),unitsPerMeter);
     for(int i=1;i<=12;++i) {
         const float t=i/12.f;
-        const auto next=meters(-.62f+.37f*t,-.64f-(cast?1.95f:.32f)*t,.21f+(cast?1.55f:2.f)*t-bend*t*t);
+        const auto next=Vector3Scale(rod.point(t),unitsPerMeter);
         tube(mesh,tip,next,(.021f-.014f*t)*unitsPerMeter,(.020f-.014f*t)*unitsPerMeter,i<4?teak:dark);
         tip=next;
     }
-    sphere(mesh,meters(-.55f,cast?-.97f:-.71f,.52f),.068f*unitsPerMeter,brass,10,6);
-    if(cast) {
+    sphere(mesh,Vector3Scale(rod.reel(),unitsPerMeter),.068f*unitsPerMeter,brass,10,6);
+    if(rod.cast) {
         // The float rides the water, not the boat's rolling coordinate frame.
         const auto rotation=boat.rotation();
         auto offset=Vector3Transform({-.24f,-2.62f-2.6f*game.line,0},rotation);

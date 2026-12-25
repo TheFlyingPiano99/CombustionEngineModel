@@ -38,6 +38,10 @@ public:
     // Consumers: download workers only, after the primary source failed.
     std::string read(TileKey key);
 
+    // Static HydroLAKES v1 responses are reusable across visits and DEM LODs.
+    bool enqueueLakes(TileKey key,std::string body);
+    std::string readLakes(TileKey key);
+
     // Flow forecasts have their own sampling positions and refresh rates,
     // independent of DEM coverage. They share the worker, size cap and LRU.
     struct FlowSnapshot {

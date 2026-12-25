@@ -2,7 +2,9 @@
 // pose the screw inside the motor frame, then place the whole launch.
 Vector3 EngineScene::boatPosition() const { return boatPosition(boat); }
 float EngineScene::launchWaterline(Vector3 p) const {
-    return terrainGrid.empty() ? (hall.floor_m-1.2f)*unitsPerMeter : terrainHeightAt(p);
+    if(terrainGrid.empty() && !hall.rampFootprint(p.x/unitsPerMeter,p.y/unitsPerMeter))
+        return hall.yardHeight_m()*unitsPerMeter;
+    return terrainHeightAt(p);
 }
 Vector3 EngineScene::boatPosition(const Launch& b) const {
     auto p=meters(boatDatumX()+b.x,b.y,b.originHeight());
@@ -36,7 +38,8 @@ bool EngineScene::launchSiteClear(Vector2 p,float heading,std::optional<size_t> 
     for(size_t id=0;id<launches.size();++id) {
         if(skip==id) continue;
         const auto& b=launchAt(id);
-        if(!launches[id].distant && b.layout && std::hypot(b.x+boatDatumX()-p.x,b.y-p.y)<5) return false;
+        if(!launches[id].distant && !launches[id].waitingForBerth && b.layout &&
+           std::hypot(b.x+boatDatumX()-p.x,b.y-p.y)<5) return false;
     }
     for(size_t id=0;id<fleet.size();++id)
         if(auto t=truckLocal(id);t && std::hypot(t->x-p.x,t->y-p.y)<6) return false;
@@ -51,6 +54,7 @@ bool EngineScene::spawnBoat(Vector3 eye,float heading,const std::filesystem::pat
     b->x=eye.x/unitsPerMeter-boatDatumX();
     b->y=eye.y/unitsPerMeter;
     b->heading=heading;
+    b->dockPoint=launchAt(0).dockPoint;
     b->water.setDepth(waterDepthAt(eye));
     const Vector2 spawn{b->x,b->y};
     launches.push_back({std::move(b),{},spawn,heading,sailingFrame});
@@ -61,7 +65,7 @@ bool EngineScene::spawnBoat(Vector3 eye,float heading,const std::filesystem::pat
 bool EngineScene::recoverBoat() {
     if(!boat.aboard || remoteFlight() || planetOverview) return false;
     const auto& slot=launches[activeLaunch];
-    const float heading=!activeLaunch && getWorkshopLocationIndex()==0 ? 60.f*DEG2RAD : slot.spawnHeading;
+    const float heading=slot.spawnHeading;
     const auto& frame=slot.spawnFrame ? *slot.spawnFrame : planetWorld.localFrame();
     const auto& origin=frame.origin();
     const bool rebase=bool(sailingFrame)!=bool(slot.spawnFrame) ||
@@ -76,6 +80,7 @@ bool EngineScene::recoverBoat() {
         for(int ring=1;ring<=16 && !found;++ring) for(int j=0;j<16;++j) {
             const float a=j*tau/16;
             site={home.x+2*ring*std::cos(a),home.y+2*ring*std::sin(a)};
+            if(!sailingFrame && hall.rampFootprint(site.x,site.y,2.5f)) continue;
             if(launchSiteClear(site,heading,activeLaunch)) { found=true; break; }
         }
         if(!found) return false;
@@ -170,6 +175,10 @@ std::optional<EngineScene::FlightHit> EngineScene::pickFlightTarget(Vector3 eye,
 }
 
 void EngineScene::takeControl(FlightTarget target,size_t id) {
+    if(target==FlightTarget::boat) {
+        if(id==0) prepareHangarLaunch();
+        if(id>=launches.size() || launches[id].waitingForBerth) return;
+    }
     // A click is not a request to recover either vehicle to its home berth.
     switchTruck(target==FlightTarget::truck ? id : 0);
     barrierCenter.reset();
@@ -180,7 +189,6 @@ void EngineScene::takeControl(FlightTarget target,size_t id) {
     }
     if(target==FlightTarget::boat && !boat.aboard) {
         switchLaunch(id);
-        if(id==0) prepareHangarLaunch();
         boat.board();
     }
     if(target==FlightTarget::truck) truck.board();
@@ -280,6 +288,13 @@ void EngineScene::buildFishingBoat(Mesh& mesh,const Launch& vessel) {
     mesh.insert(mesh.end(),shell.begin(),shell.end());
 
     for(float side : {-1.f,1.f}) {
+        const auto pin=workshop::Rowing::lock(side);
+        const auto post=Vector3Scale(pin,unitsPerMeter);
+        tube(mesh,Vector3Subtract(post,meters(0,0,.098f)),Vector3Subtract(post,meters(0,0,.026f)),
+             .018f*unitsPerMeter,.014f*unitsPerMeter,brass);
+        for(float ear:{-1.f,1.f})
+            tube(mesh,Vector3Add(post,meters(ear*.029f,0,-.04f)),Vector3Add(post,meters(ear*.049f,0,.043f)),
+                 .012f*unitsPerMeter,.009f*unitsPerMeter,brass);
         // Striped sun awning over the forward bench, hardwood stanchions.
         for(float x:Hull::posts) {
             const bool onBench=x>1;
@@ -414,6 +429,46 @@ void EngineScene::buildFishingBoat(Mesh& mesh,const Launch& vessel) {
         capture(boatCard,std::span(mesh).subspan(first));
         for(auto i=lensStart;i<lensEnd;++i) mesh[i].material=lens;
     }
+    // Keep moving equipment out of the cached distant boat silhouette.
+    if(vessel.rowing.visible) for(float side:{-1.f,1.f}) {
+        using Row=workshop::Rowing;
+        const auto oar=vessel.rowing.pose(side,vessel.steer);
+        const auto point=[&](float s,float edge=0,float offset=0) {
+            return Vector3Scale(oar.point(s,edge,offset),unitsPerMeter);
+        };
+        const auto turn=[&](float a,float b,float r,float t,Vector4 paint) {
+            tube(mesh,point(a),point(b),r*unitsPerMeter,t*unitsPerMeter,paint);
+        };
+        turn(Row::grip,-.63f,.019f,.017f,teak);
+        turn(-.63f,0,.019f,.026f,honey);
+        turn(0,Row::shoulder+.05f,.026f,.018f,honey);
+        turn(-.13f,.12f,.029f,.029f,teak);
+        turn(-.092f,-.062f,.042f,.042f,brass);
+        // Loft the spoon through lenticular sections, with a curved face,
+        // reinforced spine and painted tip. Both faces are solid geometry.
+        struct Section { float s,width,thick,cup; };
+        constexpr Section blade[]={{Row::shoulder,.019f,.018f,0},{1.50f,.063f,.016f,.007f},
+            {1.70f,.084f,.011f,.019f},{1.85f,.092f,.009f,.016f},{1.89f,.092f,.008f,.013f},
+            {1.96f,.089f,.007f,.005f},{Row::tip,.066f,.006f,0}};
+        const auto edge=[&](Section p,int i) {
+            const float a=(i%12)*tau/12;
+            return point(p.s,p.width*std::cos(a),p.cup+p.thick*std::sin(a));
+        };
+        for(size_t j=1;j<std::size(blade);++j) {
+            const auto a=blade[j-1],b=blade[j];
+            const auto inside=Vector3Lerp(point(a.s,0,a.cup),point(b.s,0,b.cup),.5f);
+            for(int i=0;i<12;++i) {
+                const auto color=j==4 ? ivory : j>4 ? jade : i%6==2 ? teak : honey;
+                outwardQuad(mesh,edge(a,i),edge(a,i+1),edge(b,i+1),edge(b,i),inside,color);
+            }
+        }
+        for(auto end:{blade[0],blade[std::size(blade)-1]}) for(int i=0;i<12;++i) {
+            const bool outer=end.s==Row::tip;
+            auto a=edge(end,i),b=edge(end,i+1);
+            if(outer!=(side>0)) std::swap(a,b);
+            tri(mesh,point(end.s),a,b,outer ? jade : honey);
+        }
+    }
     if(&vessel==&boat) fishingGear(mesh,fishing,vessel);
     const auto pose=vessel.rotation();
     const auto origin=boatPosition(vessel);
@@ -510,7 +565,8 @@ void EngineScene::buildWake(Mesh& mesh,const workshop::CanalWater& patch,float d
             const float swell=patch.surfaceCell(i,j).height-patch.disturbanceCell(i,j).height;
             const float fade=smooth((radius-std::hypot(i*Water::dx-radius,j*Water::dx-radius))/1.5f);
             const float ground=interpolate(cell[0].position.z,cell[1].position.z,cell[2].position.z,cell[5].position.z);
-            p.z=(nativeTerrain ? nativeTerrain->surface(p.x,p.y).value_or(ground) : ground)
+            const auto plane=waterPlane(x,y);
+            p.z=(plane ? *plane : nativeTerrain ? nativeTerrain->surface(p.x,p.y).value_or(ground) : ground)
                 +unitsPerMeter*(wake.z+fade*swell);
             const EngineSceneVertex point{p,uv,{wake.x,wake.y,foam[j*n+i],-5}};
             if (i && j)

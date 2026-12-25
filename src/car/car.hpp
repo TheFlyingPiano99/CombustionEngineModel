@@ -7,6 +7,7 @@
 #include "suspension/road_contact.hpp"
 #include "engine/combustion_engine.hpp"
 #include "workshop/canal_water.hpp"
+#include "workshop/water_splash.hpp"
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -33,7 +34,7 @@ public:
         bool toggleAssist=false;
         int winch=0; // +1 haul, -1 pay out
     };
-    static constexpr float homeX=-34, homeY=0, wheelbase=3.36f;
+    static constexpr float homeX=-17, homeY=0, wheelbase=3.36f;
     static constexpr auto stockDrawing="om352.xml";
     static constexpr float engineX=1.56f, engineZ=.96f;
     static constexpr float pipeEnd=-3.14f;
@@ -77,6 +78,7 @@ public:
     // each tire, in front-left, front-right, rear-left, rear-right order.
     std::array<Ground,4> contacts{};
     std::array<float,4> immersion_m{};
+    workshop::SplashEmitter splashes;
     Mud soil;
     std::unique_ptr<workshop::CanalWater> water;
     float displaced_m3=0, intakeDepth=0;
@@ -131,6 +133,7 @@ private:
                      const WaterEnvironment* environment);
     void switchLamps(bool brakePedal);
     struct Chassis {
+        static constexpr float base=.45f,roof=2.44f;
         planar_contact::Footprint footprint;
         float side,bottom,top;
     };
@@ -146,7 +149,11 @@ public:
         { .85f,.65f,2.44f},{-.24f,.65f,2.44f}
     };
 private:
-    std::array<float,2*std::size(shell)> shellGround{};
+    // Sampled tangent planes in world axes, relative to the frame's XY
+    // origin so the contacts remain accurate far from the workshop.
+    struct ShellPlane { Vec3 normal; float level; };
+    std::array<ShellPlane,2*std::size(shell)> shellGround{};
+    Vector2 shellOrigin{};
     bool probingShell=false;
     struct ContactFrame { RoadContact road; Vector2 ledge; };
     ContactFrame prepareContacts(const Surface& surface,const WaterEnvironment* environment);

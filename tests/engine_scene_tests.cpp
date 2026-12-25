@@ -249,6 +249,23 @@ namespace {
             const auto silence=mixer.process();
             require(silence.left==0 && silence.right==0,"No tire sound after parking");
         }
+        for(int i=0;i<2;++i) {
+            SplashFrame hits{};
+            const float side=i ? 1.f : -1.f;
+            hits[i]={{side*2,0,0},.8f};
+            mixer.update(ears,{},hits);
+            double left=0,right=0;
+            for(unsigned k=0;k<sampleRate/4;++k) {
+                const auto x=mixer.process();
+                left+=x.left*x.left;
+                right+=x.right*x.right;
+            }
+            require(left+right>.001 && side*(right-left)>0,"Positioned launch and truck impacts without tire noise");
+            mixer.update(ears,{});
+            for(unsigned k=0;k<sampleRate;++k) mixer.process();
+            const auto silence=mixer.process();
+            require(!silence.left && !silence.right,"A splash must not loop after water contact ends");
+        }
     }
 
     void checkVehicleMass() {
@@ -453,6 +470,85 @@ namespace {
         }
         require(b.x>6.25f && b.axles[0].wheels[0].omega>.5f,
                 "A slow neutral push rolls the wheels rather than sliding a frozen body");
+    }
+
+    void checkTruckBank(const std::filesystem::path& file) {
+        Car t;
+        t.install(file);
+        // Spin about a mixed axis while already tilted. With no contact,
+        // axle articulation must not feed an accelerating tumble.
+        t.park();
+        t.settle(80);
+        t.coasting=true;
+        t.parking=false;
+        t.body.roll=-.72f;
+        t.body.pitch=-.83f;
+        t.body.rollRate=3;
+        t.body.pitchRate=4;
+        const auto rotationEnergy=[&] {
+            const auto& b=t.body;
+            const auto w=t.tilt().transpose()*Car::Vec3{b.rollRate,-b.pitchRate,t.yaw};
+            return .5f*(b.inertia.x*w.x*w.x+b.inertia.y*w.y*w.y+b.inertia.z*w.z*w.z);
+        };
+        const float initial=rotationEnergy();
+        for(int i=0;i<60;++i) {
+            t.advance(.05f,{},[](float,float){return Car::Ground{0,0,true};});
+            require(std::abs(rotationEnergy()-initial)<.05f*initial,
+                    "No self-acceleration in a tilted, airborne truck");
+        }
+
+        // Looking from the water, the left-hand open door overhangs
+        // the bank. The nose passes underneath while the tail is higher.
+        const auto hall=hangar::hall({},2.1f);
+        std::array<Car::Barrier,2> doors;
+        for(int i=0;i<2;++i) {
+            const auto [p,r]=hall.doorLeaf(1,-1,i);
+            doors[i]={p[0],p[1],p[2],1,0,r[0],r[1],r[2],0};
+        }
+        t.park();
+        t.x=hall.fore_m-2.55f;
+        t.y=-19;
+        t.heading=0;
+        t.settle(hall.floor_m-1.6f);
+        t.body.pitch=-.7f;
+        require(!t.resolveBarriers(doors),"An uphill tail must not catch the downhill nose on an overhead door");
+        t.body.pitch=0;
+        t.x=hall.fore_m-2;
+        require(t.resolveBarriers(doors),"A level cab still strikes the visible door");
+
+        // Approximate the oblique Budapest bank at one-metre intervals.
+        // No network or local terrain cache is required for this replay.
+        const auto bank=[&](float x,float y) {
+            constexpr float drop[]={0,.14f,.54f,1.44f,2.83f,4.44f,5.62f,6.48f,6.90f,7.25f,7.58f,7.90f,8.07f};
+            const float d=std::max(0.f,x-9-.6f*(y+20));
+            constexpr int last=int(std::size(drop))-1;
+            const int i=std::min(int(d),last);
+            const float fall=i<last ? std::lerp(drop[i],drop[i+1],d-i) :
+                             std::min(10.5f,drop[i]+.17f*(d-i));
+            const float depth=std::max(0.f,fall-8.15f);
+            return Car::Ground{hall.yardHeight_m()-fall,1,false,false,depth,depth>0,1};
+        };
+        for(float speed:{5.f,9.f}) {
+            t.park();
+            t.x=1; t.y=-19; t.heading=0;
+            t.settle(bank(t.x,t.y).height);
+            t.coasting=true;
+            t.parking=false;
+            t.speed=speed;
+            const float spin=speed/Tire::loadedRadius_m;
+            t.engine->getDriveshaft()->setSpeed_rad_s(spin*DriveConnection::differentialRatio);
+            for(auto& axle:t.axles) for(auto& w:axle.wheels) w.omega=spin;
+            float lowest=t.body.z;
+            for(int i=0;i<230;++i) {
+                t.advance(i%2?.02f:.065f,{},bank,{},nullptr,doors);
+                const auto& b=t.body;
+                lowest=std::min(lowest,b.z);
+                require(std::hypot(b.rollRate,b.pitchRate,t.yaw)<8 && b.vz<4 &&
+                        b.z+(t.tilt()*b.cg).z<hall.floor_m+1,
+                        "A bank or door impact must not spin up or launch the truck");
+            }
+            require(lowest<hall.yardHeight_m()-2,"The truck still drops down the steep bank");
+        }
     }
 
     void checkTruckBalance(const std::filesystem::path& file) {
@@ -967,8 +1063,32 @@ int main(int argc, char** argv) try {
                 && std::abs(depth.sample(.01f,.01f,false)-3.3f)<.1f &&
                 depth.sample(.2f,.2f,false)==0 && depth.sample(.01f,.01f,true)==5800,
                 "Clip lake depths to the right water body; never apply negative land heights as inland depth");
+        require(depth.readLakes(R"({"features":[{"attributes":{"Depth_avg":3.3,"Elevation":100},"geometry":{"rings":[[[0,0],[2000,0],[2000,-2000],[0,-2000],[0,0]],[[500,-500],[1500,-500],[1500,-1500],[500,-1500],[500,-500]]]}}]})") &&
+                depth.level(.01f,.01f)==100 && !std::isfinite(depth.level(.025f,.025f)) &&
+                std::abs(depth.sample(.01f,.01f,false)-3.3f)<.1f,"Lake surfaces and depths respect islands");
         require(!depth.readLakes(R"({"features":[{"attributes":{"Depth_avg":7},"geometry":{"rings":[[[0,0]})"),
                 "Reject truncated lake polygons");
+    }
+    {
+        using Tile=world::MapTile;
+        auto map=std::make_shared<Tile>();
+        map->key={13,4529,2866};
+        for(int y=0;y<512;++y) {
+            std::fill_n(map->cover.begin()+y*512+200,48,Tile::channel);
+            std::fill_n(map->cover.begin()+y*512+30,3,Tile::channel);
+        }
+        map->finishWater(false);
+        require(!map->wideChannel(31,80,6.5f) && map->wideChannel(215,80,6.5f),
+                "A narrow tributary and a broad river need different surface treatment");
+        auto lake=std::make_shared<world::DepthTile>();
+        lake->key=world::DepthTile::parent(map->key);
+        lake->lakes.assign(512*512,100);
+        world::DepthWindow surveys{};
+        surveys[world::DepthTile::slot(lake->key)]=lake;
+        world::MapWindow maps{};
+        maps[Tile::slot(map->key)]=map;
+        require(world::sounding(surveys,maps,map->key,215.f/512,80.f/512,6.5f).source==world::Sounding::estimated,
+                "A coarse lake texel may not replace a classified river's sounding");
     }
     const auto localTiles = world::TileStreamPlanner{}.visibleTiles(planet.location(), 0);
     require(localTiles.size() == 9 && localTiles.front() == world::tileFor(planet.location(), 15),
@@ -1338,9 +1458,9 @@ int main(int argc, char** argv) try {
         }
         data[90*n+9]={Water::lake,3,10};
         surface.solve(data,axis,0,0,0,0,false);
-        require(surface.height(10*n+10)>19 && surface.height(90*n+10)==10 &&
+        require(surface.height(10*n+10)>19 && std::abs(surface.height(90*n+10)-10.f)<.001f &&
                 surface.height(10*n+90)>surface.height(90*n+90)+2 &&
-                !surface.wet(50*n+50),"River stations must follow bends and meet the receiving lake");
+                !surface.wet(50*n+50),"River stations must follow bends and meet the receiving lake at its elevation");
 
         // The middle tile arrives last, joining two reaches whose old DEMs
         // disagreed. New stations must not make steps at either tile edge.
@@ -1364,7 +1484,7 @@ int main(int argc, char** argv) try {
         data[50*n+45].berth=true;
         surface.solve(data,axis,0,90,0,0,false);
         for(int x=0;x<n;++x)
-            require(std::abs(surface.height(50*n+x)-90)<.001f,
+            require(data[50*n+x].kind==Water::lake || std::abs(surface.height(50*n+x)-90)<.001f,
                     "A noisy lake contact cannot lift a level river off its berth");
 
         std::ranges::fill(data,Water::Sample{});
@@ -1379,8 +1499,73 @@ int main(int argc, char** argv) try {
             require(surface.height(10*n+x)==32 && surface.height(11*n+x)==75,
                     "Water support corners on opposite sides of a dry quad must stay independent");
         require(surface.height(50*n)==12 && surface.height(51*n-1)==12 &&
-                surface.height(50*n+1)==12 && surface.height(51*n-2)==12,
-                "Both mouths of a coastal channel must meet the same sea datum");
+                surface.height(51*n-2)==12 && surface.height(50*n+50)>13.5f,
+                "Tidal mouths join the ocean without flattening the inland channel");
+        std::ranges::fill(data,Water::Sample{});
+        for(int x=0;x<n;++x) data[50*n+x]={x<=10 || x>=90 ? Water::lake : Water::river,7,-6.f-.01f*x};
+        data[50*n+50].berth=true;
+        data[50*n].level_m=145;
+        data[50*n+100].level_m=102;
+        surface.solve(data,axis,-100,4,0,0,false);
+        require(surface.height(50*n)==45 && surface.height(50*n+100)==2 &&
+                std::abs(surface.height(50*n+15)+6.15f)<.01f && surface.height(50*n+89)==2,
+                "Reject a grossly mismatched lake and keep the upstream channel independent of the dock");
+        for(int x=0;x<n;++x) data[49*n+x]={Water::dry,3,2};
+        surface.solve(data,axis,-100,4,0,0,false);
+        require(surface.height(50*n)<0 && surface.height(50*n+100)==2,
+                "Reject lake elevations high above independent bank measurements");
+        // Changing the downstream level and the optical depth must not move any
+        // sounding, including at a mouth being eased to the sea.
+        std::ranges::fill(data,Water::Sample{});
+        std::vector<float> tint(n*n,1);
+        for(int x=0;x<n;++x) {
+            data[50*n+x]={x<=10 ? Water::sea : Water::river,7,4};
+            data[70*n+x]={x<=10 ? Water::lake : Water::stream,7,x<=10 ? 2.f : 3.f};
+            if(x<=10) tint[50*n+x]=12;
+        }
+        surface.solve(data,axis,-1,0,0,0,false,&tint);
+        require(surface.height(50*n+10)==-1 && surface.height(50*n+11)==-1 &&
+                surface.height(50*n+71)==4 && surface.height(50*n+12)<-.99f &&
+                tint[50*n+11]>11 && tint[50*n+41]>5 && tint[50*n+41]<8 && tint[50*n+80]==1 &&
+                surface.height(70*n+11)==2 && !surface.wet(70*n+28),
+                "Mouth elevation and colour ease over wet distance; narrow streams recover their native grade");
+        require(surface.mouthCut(50*n+11)==5 && surface.mouthCut(50*n+71)==0 &&
+                surface.mouthCut(50*n+10)==0 && surface.mouthCut(70*n+11)==1 &&
+                surface.mouthCut(70*n+28)==0 && surface.mouthCut(49*n+11)>surface.mouthCut(48*n+11) &&
+                surface.mouthCut(48*n+11)>0 && surface.mouthCut(47*n+11)==0,
+                "Lower the approach and feather both banks without changing the basin or upstream grade");
+        for(int x=12;x<n;++x) {
+            require(std::abs(4-surface.mouthCut(50*n+x)-surface.height(50*n+x))<.001f,
+                    "The channel reference must follow the same smooth confluence as the water");
+            const float rise=surface.height(50*n+x)-surface.height(50*n+x-1);
+            require(rise>=0 && rise<.13f,"No abrupt steps on a five metre river-to-sea transition");
+        }
+        surface.solve(data,axis,1,0,0,0,false);
+        require(surface.height(50*n)==1 && surface.height(50*n+11)==1 &&
+                surface.soundingDatum(50*n+11)==4 &&
+                surface.height(70*n)==2 && surface.height(50*n+90)==4,
+                "Changing the downstream boundary leaves inland bed and freshwater lake unchanged");
+        data[70*n].level_m=2; // at this datum, lake level 3 rather than 2
+        surface.solve(data,axis,1,0,0,0,false);
+        require(surface.height(70*n+11)==3 && surface.mouthCut(70*n+11)==1 &&
+                surface.bedGrade(70*n+11,3.f)==2 && surface.bedGrade(70*n+28,3.f)==3,
+                "A new lake reading does not pull the tributary bed or shoulders up with the water");
+        // Two different receiving surfaces are closer than the normal
+        // easing length. The fronts must not meet in a new midpoint step.
+        std::ranges::fill(data,Water::Sample{});
+        for(int x=0;x<n;++x) {
+            data[20*n+x]={x<=30 || x>=70 ? Water::lake : Water::river,7,x<=30 ? 6.f : x>=70 ? 2.f : 4.f};
+            data[30*n+x]={x<=10 ? Water::sea : Water::lake,7,3.f};
+        }
+        surface.solve(data,axis,0,0,0,0,false);
+        require(surface.height(20*n+31)==6 && surface.height(20*n+69)==2 &&
+                std::abs(surface.height(20*n+50)-4)<.001f &&
+                surface.height(30*n+11)==0 && surface.height(30*n+71)==1.5f,
+                "Overlapping mouths meet both basins and a large-water step eases over 1.2 km");
+        for(int x=32;x<=69;++x) {
+            const float fall=surface.height(20*n+x-1)-surface.height(20*n+x);
+            require(fall>=0 && fall<.22f,"A short connection must not snap between competing levels");
+        }
     }
     {
         terrain::Spline patch;
@@ -1905,6 +2090,7 @@ int main(int argc, char** argv) try {
     checkVehicleMass();
     checkWinch(std::filesystem::path(argv[1])/"danube-t4.xml");
     checkTruckPush(std::filesystem::path(argv[1])/Car::stockDrawing);
+    checkTruckBank(std::filesystem::path(argv[1])/Car::stockDrawing);
     checkTruckBalance(std::filesystem::path(argv[1])/"danube-t4.xml");
     {
         Car t;
@@ -2270,7 +2456,7 @@ int main(int argc, char** argv) try {
         require(t.speed<-.5f && t.drive.locked && std::abs(std::remainder(t.heading-initialAngle,6.2831853f))>.01f &&
                 std::abs(t.body.roll)<.25f && t.axles[0].wheels[0].steer>t.axles[0].wheels[1].steer,
                 "Low reverse should steer over an uneven road with more lock on the inside wheel");
-        require(!t.water,"Dry roads must not allocate a CFD grid");
+        require(!t.water && t.splashes.pending.empty(),"Dry roads need neither a CFD grid nor water spray");
         float depth=0;
         auto ford=[&](float,float){return Car::Ground{0,.62f,false,false,depth,true};};
         workshop::CanalWater ambient({0,0});
@@ -2292,6 +2478,8 @@ int main(int argc, char** argv) try {
         for(int k=0;k<4;++k)
             require(t.contacts[k].waterDepth==depth && t.immersion_m[k]>.05f,
                     "Each tire should report its own water contact in a ford");
+        require(!t.splashes.pending.empty(),"Treads cutting the ford surface throw water");
+        t.splashes.pending.clear();
         depth=2.2f;
         t.advance(.04f,{},ford);
         require(t.intakeDepth>0 && !t.drowned,"A brief splash should not drown the intake");
@@ -2300,7 +2488,14 @@ int main(int argc, char** argv) try {
         require(t.drowned && !t.ignition && !t.engine->isClutchEngaged() && std::abs(t.rpm)<30 &&
                 t.displaced_m3>.8f,"Sustained submersion must arrest the crank and inhibit restart");
         auto deep=[](float,float){return Car::Ground{-5,.62f,false,false,7.2f,true};};
-        for(int i=0;i<300;++i) t.advance(.02f,{},deep);
+        t.splashes.pending.clear();
+        // The cab roof is initially still above the surface. Its plunge
+        // should throw spray; only test for silence once it is underwater.
+        for(int i=0;i<200;++i) t.advance(.02f,{},deep);
+        require(t.intakeDepth>3 && !t.splashes.pending.empty(),"The sinking cab displaces water at the surface");
+        t.splashes.pending.clear();
+        for(int i=0;i<100;++i) t.advance(.02f,{},deep);
+        require(t.splashes.pending.empty(),"Fully submerged truck must not throw airborne spray");
         require(t.drowned && t.intakeDepth>5 && std::abs(t.body.z+5)<.2f && std::abs(t.body.vz)<.25f &&
                 std::abs(t.body.pitch)<.15f && std::abs(t.body.roll)<.15f,
                 "A flooded truck must sink completely and settle on the submerged bed");
@@ -2441,20 +2636,26 @@ int main(int argc, char** argv) try {
                     return scene->pickBoat(eye, Vector3Normalize(Vector3Subtract(point, eye))).has_value();
                 };
                 require(pick({0,0,.30f}), "Clicking the visible hull should board the launch");
-                const auto cab=Vector3Add(scene->truckPosition(),{0,0,1.3f*u});
+                const auto& lighting=scene->getLighting();
+                const auto parkedAt=scene->truckPosition();
+                require(parkedAt.x>lighting.hallMin.x+3.2f*u && parkedAt.x<-8*u && std::abs(parkedAt.y)<u &&
+                        std::abs(parkedAt.z-lighting.hallMin.z)<.001f*u && std::cos(scene->truck.heading)<-.99f,
+                        "The workshop truck starts on the floor, clear of the test stand and facing the rear doors");
+                const auto cab=Vector3Add(parkedAt,{0,0,1.3f*u});
                 require(scene->pickTruck(eye,Vector3Normalize(Vector3Subtract(cab,eye))).has_value(),
                         "A click on the parked truck should hit its cab");
                 require(pick({0,.6f,1.8f}), "Clicking the striped canopy should board the launch");
                 require(!pick({0,-1.45f,1.6f}), "Empty space above the stern must not board the launch");
                 using Target=EngineScene::FlightTarget;
                 const auto clickAbove=[&](Vector3 point,Target expected) {
-                    const auto above=Vector3Add(point,{0,0,30*u});
+                    const auto above=Vector3Add(point,{0,0,(expected==Target::truck ? 4.f : 30.f)*u});
                     const auto hit=scene->pickFlightTarget(above,{0,0,-1});
                     require(hit && hit->target==expected && hit->distance>0,
                             "Free camera should select the closest rendered target");
                     scene->takeControl(hit->target);
                 };
                 require(!scene->pickFlightTarget({0,0,30*u},{0,0,1}),"Empty sky does not switch cameras");
+                clickAbove(cab,Target::hangar);
                 clickAbove(cab,Target::truck);
                 scene->truck.x-=25;
                 scene->truck.speed=3;
@@ -2526,7 +2727,7 @@ int main(int argc, char** argv) try {
                 scene->build(state);
                 require(!scene->truck.driving && !scene->boat.aboard && scene->boat.y==40 &&
                         scene->boat.heading==.7f,"Returning to the workshop moors the boat where it was left");
-                scene->boat.y=0;
+                scene->boat.y=scene->boat.dockPoint.y;
                 scene->boat.dock();
                 scene->truck.park();
                 scene->takeControl(Target::truck);
@@ -2534,7 +2735,7 @@ int main(int argc, char** argv) try {
                 scene->build(state);
                 require(!scene->pickTruck(eye,Vector3Normalize(Vector3Subtract(cab,eye))) &&
                         scene->truckSurface(Car::homeX,Car::homeY).paved,
-                        "A driving truck cannot be boarded again and should start on concrete");
+                        "A driving truck cannot be boarded again and should start on the firm hangar floor");
                 auto& truck=scene->truck;
                 const auto truckBeams=[&]() -> std::span<const EngineScene::ShadowBeam> {
                     for(const auto& rig:scene->getLighting().vehicles)
@@ -2852,6 +3053,23 @@ int main(int argc, char** argv) try {
                 scene->selectScenery({},{});
                 require(!scene->rainSurfaceAt(28,0).water && !scene->rainSurfaceAt(65,0).water,
                         "A dry map must not be overwritten with a rectangular launch basin");
+                // With a wider dry bank a straight extension would vanish
+                // under the yard several metres short of the water.
+                {
+                    auto inlet=std::make_shared<world::MapTile>();
+                    inlet->key=dock[1];
+                    const auto edge=world::tileUv(inlet->key,scene->locationAt({38*u,0,0}));
+                    for(int y=0;y<512;++y) for(int x=int(edge[0]*512);x<512;++x)
+                        inlet->cover[y*512+x]=world::MapTile::water;
+                    harbor[world::MapTile::slot(inlet->key)]=inlet;
+                    scene->setMapWindow(harbor);
+                    scene->build(state);
+                    const auto approach=scene->truckSurface(29,0);
+                    require(approach.paved && !approach.waterDepth &&
+                            approach.height>scene->rainSurfaceAt(29,8).height_m &&
+                            scene->rainSurfaceAt(52,0).water,
+                            "Slipway spans a dry bank without regrading the adjacent shore");
+                }
                 auto river=std::make_shared<world::MapTile>();
                 river->key=dock[1];
                 const auto bank=world::tileUv(river->key,scene->locationAt({18*u,0,0}));
@@ -2859,10 +3077,48 @@ int main(int argc, char** argv) try {
                     river->cover[y*512+x]=world::MapTile::water;
                 harbor[world::MapTile::slot(river->key)]=river;
                 scene->setMapWindow(harbor);
-                scene->build(state);
+                const auto& dockMesh=scene->build(state);
+                {
+                    const auto hall=hangar::hall(state.model,state.propellerDiameter_m);
+                    const float toe=hall.fore_m+hall.slipRun_m;
+                    using Base=hangar::Footings;
+                    std::array<int,3> piles{};
+                    bool frontPlanks=false,rearPlanks=false,foundation=false;
+                    for(const auto& v:dockMesh) {
+                        const auto p=Vector3Scale(v.position,1/u);
+                        const auto m=v.material;
+                        if(m.x==.34f && m.y==.30f && m.z==.26f && p.z<hall.yardHeight_m() &&
+                           std::abs(p.x-hall.fore_m)<.001f && std::abs(p.y-hall.halfWidth_m)<.001f)
+                            foundation=true;
+                        if(m.x==.36f && m.y==.25f && m.z==.16f && p.z<hall.yardHeight_m()) {
+                            for(int i=0;i<Base::bays;++i) for(size_t j=0;j<Base::rows.size();++j)
+                                if(std::hypot(p.x-hall.fore_m-Base::run(i),p.y-Base::rows[j])<.17f)
+                                    piles[j]|=1<<i;
+                        }
+                        if((m.w==-2 || m.w==-3) && v.normal.z>.9f && std::abs(p.y)<.001f &&
+                           m.x>.36f && m.x<.45f && m.z>.17f && m.z<.25f) {
+                            frontPlanks|=p.x>hall.fore_m && p.x<toe;
+                            rearPlanks|=p.x<hall.aft_m && p.x>hall.aft_m-hall.entryRun_m;
+                        }
+                    }
+                    require(foundation && frontPlanks && rearPlanks &&
+                            std::ranges::all_of(piles,[](int row){return row==(1<<Base::bays)-1;}),
+                            "Grounded plinth, full rows of timber piles and matching caulked decks at both doors");
+                    const auto water=scene->rainSurfaceAt(toe,0);
+                    require(water.water && std::ranges::any_of(dockMesh,[&](const auto& v) {
+                        return std::abs(v.position.x/u-toe)<.001f &&
+                               std::abs(v.position.y/u-hall.rampHalfWidth_m)<.001f &&
+                               v.normal.z>.9f && v.position.z/u<water.height_m-1.49f;
+                    }),"The extended slipway has a submerged deck beyond the old end");
+                    const auto upper=scene->truckSurface(19,0);
+                    require(upper.paved && upper.waterDepth==0 &&
+                            std::abs(upper.height-scene->rainSurfaceAt(19,0).height_m)<.001f,
+                            "Dry slipway planks support tires and shelter the water underneath");
+                }
                 require(!scene->terrainVertices().empty() && !scene->terrainCalibrated() &&
                         scene->rainSurfaceAt(28,0).water && scene->rainSurfaceAt(120,0).water &&
-                        !scene->rainSurfaceAt(-35,0).water,"Mapped water must extend through the former wharf");
+                        !scene->rainSurfaceAt(-35,0).water && !scene->rainSurfaceAt(19,0).water,
+                        "Provisional water extends through the former wharf but the upper ramp is dry");
                 scene->setTerrainTile({dock.front(),2,{-32768,-9999,world::missingElevation,32767}});
                 scene->build(state);
                 require(!scene->terrainCalibrated() && std::isfinite(scene->terrainHeightAt({})),
@@ -2968,6 +3224,54 @@ int main(int argc, char** argv) try {
                     window[world::MapTile::slot(reach->key)]=reach;
                     port->setMapWindow(window);
                     port->build(state);
+                    const auto hall=hangar::hall(state.model,state.propellerDiameter_m);
+                    const auto checkBerth=[&] {
+                        const auto center=Vector3Scale(port->boatPosition(),1.f/u);
+                        require(b.nearDock() && port->berthBearing().distance_m<.001f &&
+                                port->waterDepthAt(port->boatPosition())>.5f &&
+                                !hall.rampFootprint(center.x,center.y,1) &&
+                                !hall.rampFootprint(berth.goal.x,berth.goal.y,.15f) &&
+                                port->waterDepthAt({berth.goal.x*u,berth.goal.y*u,0})>.2f &&
+                                berth.line.connected() && berth.line.paid<1.5f,
+                                "Launch and mooring pile occupy nearby open water clear of the slipway");
+                    };
+                    checkBerth();
+                    const auto initial=port->boatPosition();
+                    port->setTerrainLod(1);
+                    port->build(state);
+                    require(berth.line.connected() && port->launchVisible() &&
+                            Vector2Distance({initial.x,initial.y},{port->boatPosition().x,port->boatPosition().y})<.001f,
+                            "A simplified shoreline cannot evict the moored launch");
+                    port->setTerrainLod(0);
+                    port->build(state);
+                    checkBerth();
+                    auto dry=std::make_shared<world::MapTile>();
+                    dry->key=river->key;
+                    dry->finishWater(false);
+                    window[world::MapTile::slot(dry->key)]=dry;
+                    port->setMapWindow(window);
+                    port->build(state);
+                    port->takeControl(Target::boat);
+                    require(!port->launchVisible() && !berth.deployed() && !b.aboard,
+                            "No launch or mooring on a surveyed dry bank");
+                    // Move the bank past the original berth and retain only
+                    // the south side. The whole boat and its pile must move.
+                    auto cove=std::make_shared<world::MapTile>();
+                    cove->key=river->key;
+                    const auto corner=world::tileUv(cove->key,port->locationAt({45*u,-14*u,0}));
+                    for(int j=int(corner[1]*512);j<512;++j)
+                        for(int i=int(corner[0]*512);i<512;++i) cove->cover[j*512+i]=world::MapTile::water;
+                    cove->finishWater(false);
+                    window[world::MapTile::slot(cove->key)]=cove;
+                    port->setMapWindow(window);
+                    port->build(state);
+                    checkBerth();
+                    require(port->boatPosition().x>initial.x+10*u && b.y<-10 &&
+                            port->waterDepthAt(initial)==0,"Adapt to a different shoreline, not a fixed dock offset");
+                    window[world::MapTile::slot(reach->key)]=reach;
+                    port->setMapWindow(window);
+                    port->build(state);
+                    checkBerth();
                     port->takeControl(Target::boat);
                     require(std::abs(berth.tip.z-port->boatPosition().z/u-.87f)<.05f &&
                             length(berth.line.origin+berth.line.nodes.back()-berth.tip)<.001f,
@@ -3011,6 +3315,59 @@ int main(int argc, char** argv) try {
                     require(b.rig.anchor.line.paid>rode && b.rig.mooring.deployed() && b.rig.winch.connected(),
                             "Manual anchor payout preserves both other lines");
                     port->disconnectWinch();
+                    {
+                        port->advanceLaunch(.016f,{.mooring=-1});
+                        const auto anchor=b.rig.anchor,mooring=b.rig.mooring;
+                        const auto nearEye=port->boatPosition();
+                        const float waterline=nearEye.z/u-b.originHeight();
+                        const auto farEye=Vector3Add(nearEye,{0,0,900*u});
+                        port->takeControl(Target::hangar);
+                        port->setObserver(farEye);
+                        port->build(state);
+                        port->selectScenery(farEye,{});
+                        port->advanceUncontrolled(.1f);
+                        require(!port->launchVisible() && port->instances()[EngineScene::boatCard].size()==1 &&
+                                b.rig.anchor.line.paid==anchor.line.paid && berth.line.paid==mooring.line.paid,
+                                "The boat billboard suspends both lines without winding them in");
+                        // Evict the local relief, then publish a different elevation
+                        // at the same chart position before the first physics tick.
+                        port->evictTerrainTiles({});
+                        port->evictTerrainTiles(dock);
+                        port->setTerrainTile({dock.front(),2,{124,124,124,124}});
+                        port->setObserver(nearEye);
+                        port->build(state);
+                        const auto rise=[&]{return port->boatPosition().z/u-b.originHeight()-waterline;};
+                        require(port->launchVisible() && rise()>12,"Return to a raised local water surface");
+                        const auto preserved=[&](const auto& now,const auto& before) {
+                            const Winch::Vec3 shift{0,0,rise()};
+                            return now.state==before.state && now.line.connected() &&
+                                   now.line.paid==before.line.paid && now.stop==before.stop &&
+                                   length(now.tip-before.tip-shift)<.01f &&
+                                   length(now.goal-before.goal-shift)<.01f &&
+                                   length(now.line.target.point-before.line.target.point-shift)<.01f &&
+                                   length(now.line.origin-before.line.origin-shift)<.01f;
+                        };
+                        require(preserved(b.rig.anchor,anchor) && preserved(berth,mooring),
+                                "The first mesh frame restores both attachments before drawing their cables");
+                        port->advanceUncontrolled(.016f);
+                        require(preserved(b.rig.anchor,anchor) && preserved(berth,mooring),
+                                "Streaming terrain must not snap or reset either belayed rope on return");
+                        // This time wake physics first, with water coverage
+                        // still resident but no elevation mesh yet.
+                        port->setObserver(farEye);
+                        port->build(state);
+                        port->evictTerrainTiles({});
+                        port->setObserver(nearEye);
+                        port->advanceUncontrolled(.016f);
+                        require(preserved(b.rig.anchor,anchor) && preserved(berth,mooring),
+                                "Physics can wake before the first mesh without breaking either rope");
+                        port->evictTerrainTiles(dock);
+                        port->setTerrainTile({dock.front(),2,{100,100,100,100}});
+                        port->build(state);
+                        require(std::abs(rise())<.01f && preserved(b.rig.anchor,anchor) && preserved(berth,mooring),
+                                "Repeated returns do not accumulate drift at the anchor or pile");
+                        port->takeControl(Target::boat);
+                    }
                     require(port->toggleMooring() && !b.rig.mooring.deployed() && b.rig.anchor.deployed(),
                             "Casting off does not affect the anchor");
                     const auto p=Vector3Add(port->boatPosition(),{11*u,0,4*u});
@@ -3234,9 +3591,13 @@ int main(int argc, char** argv) try {
                 }
                 harbor[world::MapTile::slot(shore->key)]=shore;
                 scene->setMapWindow(harbor);
+                // A fully dry map has no shoreline gradient. It must still
+                // supply real ground support, not the open-water fallback.
+                for(int i=0;i<60;++i) scene->advanceLaunch(.04f,{.paddle=true});
+                require(scene->boat.onLand && scene->boat.aground && scene->boat.load.wet==0 &&
+                        !scene->boat.rowing.visible && scene->boat.groundSpeed()<.1f &&
+                        !scene->waitingForWater(),"The hull settles on dry land without rowing or propeller loads");
                 const auto stop=scene->boat.y;
-                scene->advanceLaunch(.04f,{});
-                require(scene->boat.y==stop && !scene->waitingForWater(),"Mapped land blocks the hull");
                 scene->setMapWindow({});
                 scene->advanceLaunch(.04f,{});
                 require(scene->boat.y==stop && scene->waitingForWater(),"Wait for unloaded shoreline data");
@@ -3346,8 +3707,8 @@ int main(int argc, char** argv) try {
                             scene->berthBearing().distance_m>23000 && scene->boatDepth().meters>2299,
                             "Rebase at sea without losing position, bathymetry or bearing home");
                     auto home=scene->terrainFrame().toLocal(scene->getGlobalLocation());
-                    scene->boat.x=home.east_m-18+28;
-                    scene->boat.y=home.north_m;
+                    scene->boat.x=home.east_m+scene->boat.dockPoint.x;
+                    scene->boat.y=home.north_m+scene->boat.dockPoint.y;
                     scene->setMapWindow(harbor);
                     scene->advanceLaunch(0,{});
                     require(!scene->offshoreFrame() && scene->boat.nearDock(),"Rejoin the actual berth on return");
@@ -3358,8 +3719,8 @@ int main(int argc, char** argv) try {
                             "Home recovery restores the workshop frame after a long voyage");
                     scene->setDepthWindow({});
                 }
-                scene->boat.x=workshop::FishingBoat::dockX;
-                scene->boat.y=0;
+                scene->boat.x=scene->boat.dockPoint.x;
+                scene->boat.y=scene->boat.dockPoint.y;
                 scene->boat.dock();
                 scene->setObserver(flight);
                 scene->setMapWindow({});
@@ -3684,6 +4045,14 @@ int main(int argc, char** argv) try {
                     scene->selectScenery(eye,{});
                     require(close.size()==population && grass[EngineScene::grassTuft].empty(),
                             "Keep the same full ribbon patches right up to the card band");
+                    view_settings::Scenery reduced;
+                    reduced.quality=.2f;
+                    const Vector3 overhead{flight.x,flight.y,eye.z+205*u};
+                    scene->selectScenery(overhead,reduced);
+                    require(close.empty() && !grass[EngineScene::grassTuft].empty(),
+                            "Under load, the meadow switches to tufts just beyond 200 m");
+                    scene->selectScenery({flight.x,flight.y,eye.z+190*u},reduced);
+                    require(!close.empty(),"Keep mesh blades inside the 200 m grass floor");
                     eye.x=flight.x+400*u;
                     scene->selectScenery(eye,{});
                     require(!grass[EngineScene::grassCard].empty() &&
@@ -5120,10 +5489,12 @@ int main(int argc, char** argv) try {
                 scene->build(state);
                 require(scene->workshopVisible() && pick({0,0,.3f}),"Returning must restore dock geometry and picking");
                 const auto roof=scene->rainSurfaceAt(0,0), edge=scene->rainSurfaceAt(16.35f,15);
-                const auto yard=scene->rainSurfaceAt(-35,0), canal=scene->rainSurfaceAt(40,0);
+                // Sample beside the ramp here: the planks now stand above the yard at (-35,0).
+                const auto yard=scene->rainSurfaceAt(-35,8), canal=scene->rainSurfaceAt(40,0);
                 require(!roof.water && roof.height_m>yard.height_m+13 && edge.height_m>yard.height_m+8 &&
                         !yard.water && canal.water && canal.height_m<roof.height_m &&
-                        !scene->rainSurfaceAt(19,0).water,"Rain must land on the arch, overhang, ramp, yard or water");
+                        scene->rainSurfaceAt(19,0).water && std::abs(scene->rainSurfaceAt(19,0).height_m-canal.height_m)<.001f,
+                        "Rain lands on the arch, overhang, yard or water above the now submerged ramp");
                 shower.precipitation_mm_h=8;
                 shower.windEast_m_s=11;
                 shower.windNorth_m_s=-9;
@@ -5366,6 +5737,235 @@ int main(int argc, char** argv) try {
                     scene->setTerrainQuality(1.f);
                     scene->build(state);
                     require(scene->terrainVertices().size()==base,"Recover the original terrain lattice");
+                    // This tile is centred on a 100 m plateau. The lake
+                    // includes a 152 m DEM spike. Changing its level must
+                    // never move that measurement, even when it spills west.
+                    auto water=std::make_shared<world::MapTile>();
+                    water->key=world::tileFor(world::tileCenter(key),13);
+                    const auto centre=world::tileUv(water->key,world::tileCenter(key));
+                    const int col=int(centre[0]*512),line=int(centre[1]*512);
+                    for(int j=line-20;j<line+20;++j)
+                        std::fill_n(water->cover.begin()+j*512+col,22,world::MapTile::basin);
+                    water->finishWater(false);
+                    world::MapWindow window{};
+                    window[world::MapTile::slot(water->key)]=water;
+                    auto chart=std::make_shared<world::DepthTile>();
+                    chart->key=world::DepthTile::parent(water->key);
+                    chart->levels.assign(512*512,101);
+                    world::DepthWindow surveys{};
+                    surveys[world::DepthTile::slot(chart->key)]=chart;
+                    std::vector<float> shore(n*n,100);
+                    shore[y*n+x]=152.5f;
+                    for(int j=0;j<n;++j) std::fill_n(shore.begin()+j*n+88,8,115.f);
+                    scene->setTerrainTile({key,n,std::move(shore)});
+                    scene->setMapWindow(window);
+                    scene->setDepthWindow(surveys);
+                    scene->build(state,nullptr,.02f);
+                    const Vector3 inside{64*u,0,0},outside{-70*u,0,0},behindRidge{-260*u,0,0};
+                    const auto msl=[&](Vector3 q){return scene->terrainHeightAt(q)/u+scene->terrainDatum_m();};
+                    const float bed=msl(inside)-scene->waterDepthAt(inside);
+                    // The native stitch now includes part of the eastern
+                    // tile, so the first patch's row stride no longer applies.
+                    const auto& patch=scene->nativeVertices();
+                    const auto peakCell=std::ranges::min_element(patch,{},[&](const auto& v) {
+                        return std::hypot(v.position.x-peak.x,v.position.y-peak.y);
+                    });
+                    require(!scene->nativeVertices().empty() && std::abs(msl(inside)-101)<.001f &&
+                            std::abs(msl(outside)-101)<.001f && std::abs(scene->waterDepthAt(outside)-1)<.001f &&
+                            scene->rainSurfaceAt(-70,0).water && scene->getMapWindow()==window &&
+                            std::abs(msl(behindRidge)-100)<.001f && scene->waterDepthAt(behindRidge)==0 &&
+                            std::abs(peakCell->position.z/u+scene->terrainDatum_m()-152.5f)<.001f &&
+                            std::abs(peakCell->material.z/u+scene->terrainDatum_m()-101)<.001f,
+                            "Spill over connected low ground without crossing a ridge or changing the native DEM");
+                    const auto nativeCount=patch.size(),indexCount=scene->terrainIndices().size();
+                    // The two candidate borders have the same XY. The one
+                    // shared vertex there must split the vertical difference
+                    // equally, including in the vehicle contact query.
+                    int welded=0;
+                    for(const auto& v:patch) {
+                        if(!v.shoreCorner() || std::abs(v.position.y)>50*u ||
+                           v.position.x<0 || v.position.x>15*u) continue;
+                        const float px=v.material.x-std::floor(v.material.x);
+                        const float py=v.material.y-std::floor(v.material.y);
+                        const float distance=(world::waterCoverage(window,*water,px*512,py*512)-.5f)*63;
+                        const auto geo=scene->locationAt(v.position);
+                        const float cell=float(world::DepthTile::circumference*
+                            std::cos(geo.latitude_deg*std::numbers::pi/180)/(8192*512));
+                        const float depth=world::fordDepth(surveys,window,water->key,px,py,cell,distance);
+                        const float midpoint=v.position.z-.5f*depth*u;
+                        const auto tire=scene->truckSurface(v.position.x/u,v.position.y/u);
+                        require(depth>0 && std::abs(v.solidHeight()-midpoint)<.002f*u &&
+                                std::abs(tire.height-midpoint/u)<.005f && v.normal.x>0,
+                                "The first wet ring shares a midpoint and a bank-facing normal with the dry slope");
+                        ++welded;
+                    }
+                    require(welded>10,"Weld the shore on both sides of the native grid diagonal");
+                    const auto bedIndex=std::ranges::min_element(patch,{},[&](const auto& v) {
+                        return std::hypot(v.position.x-inside.x,v.position.y-inside.y);
+                    })-patch.begin();
+                    const float solid=patch[bedIndex].solidHeight();
+                    require(solid<patch[bedIndex].material.z && solid<patch[bedIndex].position.z,
+                            "The submerged bed uses the same native vertices as the banks");
+                    auto lower=std::make_shared<world::DepthTile>(*chart);
+                    lower->levels.assign(512*512,100);
+                    surveys[world::DepthTile::slot(chart->key)]=lower;
+                    scene->setDepthWindow(surveys);
+                    scene->build(state,nullptr,.02f);
+                    require(std::abs(msl(inside)-100)<.001f &&
+                            std::abs(msl(inside)-scene->waterDepthAt(inside)-bed)<.001f &&
+                            std::abs(msl(outside)-100)<.001f && scene->waterDepthAt(outside)==0 &&
+                            !scene->rainSurfaceAt(-70,0).water,"Falling water changes depth, not the bed or bank");
+                    auto low=std::make_shared<world::DepthTile>(*chart);
+                    low->levels.assign(512*512,80);
+                    surveys[world::DepthTile::slot(chart->key)]=low;
+                    scene->setDepthWindow(surveys);
+                    scene->build(state,nullptr,.02f);
+                    const auto dryPatch=scene->nativeVertices();
+                    require(dryPatch.size()==nativeCount && scene->terrainIndices().size()==indexCount &&
+                            std::abs(dryPatch[bedIndex].solidHeight()-solid)<.001f &&
+                            dryPatch[bedIndex].solidHeight()>dryPatch[bedIndex].material.z &&
+                            scene->waterDepthAt(inside)==0 &&
+                            !scene->rainSurfaceAt(64,0).water &&
+                            std::abs(msl(inside)-bed)<.001f,
+                            "A lower survey exposes the same solid bed rather than dragging it down");
+                    surveys[world::DepthTile::slot(chart->key)]=chart;
+                    scene->setDepthWindow(surveys);
+                    scene->build(state,nullptr,.02f);
+                    require(std::abs(msl(inside)-scene->waterDepthAt(inside)-bed)<.001f &&
+                            scene->rainSurfaceAt(-70,0).water,"Rewetting restores the same bed and inundated bank");
+                    auto ocean=std::make_shared<world::MapTile>();
+                    ocean->key=world::tileFor(world::tileCenter(key),11);
+                    std::ranges::fill(ocean->cover,world::MapTile::sea);
+                    ocean->finishWater(true);
+                    world::HorizonWindow horizon{};
+                    horizon[world::horizonSlot(ocean->key)]=ocean;
+                    scene->setMapWindow({},{},horizon);
+                    scene->build(state,nullptr,.02f);
+                    require(std::abs(scene->terrainHeightAt(peak)/u+scene->terrainDatum_m())<.001f,
+                            "A coarse ocean mask arriving first pins even positive native heights to zero MSL");
+                    scene->setDepthWindow({});
+                    // A two-pixel tributary descends from a higher floodplain.
+                    // Test the actual native triangles as well as the solver:
+                    // a level water plane alone can disappear under this bank.
+                    auto mouth=std::make_shared<world::MapTile>();
+                    mouth->key=water->key;
+                    for(int j=line-20;j<line+20;++j)
+                        std::fill_n(mouth->cover.begin()+j*512+col-30,30,world::MapTile::basin);
+                    for(int j=line-1;j<line+1;++j)
+                        std::fill_n(mouth->cover.begin()+j*512+col,42,world::MapTile::channel);
+                    mouth->finishWater(false);
+                    window[world::MapTile::slot(mouth->key)]=mouth;
+                    std::vector<float> floodplain(n*n,100);
+                    for(int j=0;j<n;++j) std::fill_n(floodplain.begin()+j*n+n/2,n/2,105.f);
+                    scene->setTerrainTile({key,n,std::move(floodplain)});
+                    scene->setMapWindow(window);
+                    scene->build(state,nullptr,.02f);
+                    for(int a=-10;a<=140;a+=2)
+                        require(scene->waterDepthAt({a*u,0,0})>.05f,
+                                "A descending tributary remains open through the native bank and bed");
+                    int channelCorners=0;
+                    for(const auto& v:scene->nativeVertices()) {
+                        if(std::abs(v.position.y)>3*u || v.position.x<0 || v.position.x>100*u) continue;
+                        require(v.solidHeight()<v.material.z-.05f*u,
+                                "The native bed must stay below the projected water all the way to the lake");
+                        ++channelCorners;
+                    }
+                    require(channelCorners>20,"The mouth must be covered by both sides of the native lattice");
+                    int mouthJoins=0;
+                    for(const auto& v:scene->nativeVertices()) {
+                        if(!v.shoreCorner() || std::abs(v.position.y)>12*u ||
+                           v.position.x<25*u || v.position.x>70*u) continue;
+                        const float px=v.material.x-std::floor(v.material.x);
+                        const float py=v.material.y-std::floor(v.material.y);
+                        const float bank=(world::waterCoverage(window,*mouth,px*512,py*512)-.5f)*63;
+                        const auto geo=scene->locationAt(v.position);
+                        const float cell=float(world::DepthTile::circumference*
+                            std::cos(geo.latitude_deg*std::numbers::pi/180)/(8192*512));
+                        const float depth=world::fordDepth({},window,mouth->key,px,py,cell,bank);
+                        // No survey offset in this fixture: the graded channel
+                        // datum coincides with the finished water plane.
+                        const float bottom=std::min(v.position.z,v.material.z)-depth*u;
+                        const float midpoint=.5f*(v.position.z+bottom);
+                        require(v.position.z/u+scene->terrainDatum_m()<104.5f &&
+                                std::abs(v.solidHeight()-midpoint)<.004f*u &&
+                                std::abs(scene->truckSurface(v.position.x/u,v.position.y/u).height-midpoint/u)<.008f,
+                                "Weld the finished bank to the leveled riverbed, not the upstream DEM");
+                        ++mouthJoins;
+                    }
+                    require(mouthJoins>10,"Check both banks along the descent into the lake");
+                    require(msl({30*u,24*u,0})<105 && std::abs(msl({30*u,90*u,0})-105)<.01f &&
+                            std::abs(msl({180*u,0,0})-105)<.01f,
+                            "Grade only the mouth and its nearby shoulder, not the upstream or surrounding land");
+                    {
+                        // Run a bank right through the native/regular stitch.
+                        // At this altitude that join also crosses the fine
+                        // slant-range limit, including its dry outer corners.
+                        auto flood=std::make_shared<world::MapTile>();
+                        flood->key=water->key;
+                        for(int j=0;j<512;++j)
+                            std::fill_n(flood->cover.begin()+j*512,col,world::MapTile::basin);
+                        flood->finishWater(false);
+                        window[world::MapTile::slot(flood->key)]=flood;
+                        scene->setMapWindow(window);
+                        scene->setTerrainTile({key,n,std::vector<float>(n*n,100)});
+                        const Vector3 eye{0,0,720*u};
+                        scene->setObserver(eye);
+                        scene->build(state);
+                        const auto& grid=scene->terrainVertices();
+                        const auto fine=scene->nativeVertices();
+                        const auto triangles=scene->terrainIndices();
+                        int full=0,partial=0,coarseWet=0;
+                        const auto check=[&](const EngineSceneVertex& v) {
+                            const float r=Vector3Distance(eye,v.position)/u;
+                            if(r>=1000) {
+                                require(!v.shoreCorner() && v.bedOffset()==0 && v.shoreDetail()==0,
+                                        "No bed displacement outside the finest terrain band");
+                                if(v.material.w<-8) ++coarseWet;
+                            } else if(v.bedOffset()>0) {
+                                if(v.shoreDetail()==1) ++full;
+                                else if(v.shoreDetail()>0) ++partial;
+                            }
+                        };
+                        for(const auto& v:grid) check(v);
+                        for(const auto& v:fine) check(v);
+                        require(full && partial && coarseWet,"Resolve, feather, then retire the bed, not the water map");
+
+                        // Each edge crossing from one lattice to the other
+                        // must be shared by two oppositely wound faces.
+                        std::vector<std::pair<uint32_t,uint32_t>> inward,outward;
+                        int joins=0;
+                        for(size_t i=0;i<triangles.size();i+=3) for(int j=0;j<3;++j) {
+                            auto a=triangles[i+j],b=triangles[i+(j+1)%3];
+                            if((a<grid.size())==(b<grid.size())) continue;
+                            if(a<grid.size()) inward.emplace_back(a,b);
+                            else { std::swap(a,b); outward.emplace_back(a,b); }
+                            const auto& outer=grid[a];
+                            const auto& inner=fine[b-grid.size()];
+                            require(std::abs(outer.shoreDetail()-inner.shoreDetail())<.35f,
+                                    "Both sides of the stitch use one continuous detail ramp");
+                            if(outer.bedOffset()>0 && inner.bedOffset()>0) ++joins;
+                        }
+                        std::ranges::sort(inward);
+                        std::ranges::sort(outward);
+                        require(joins>20 && inward==outward,"Watertight indexed join across the wet bed");
+
+                        const auto flatBed=[&] {
+                            const auto& mesh=scene->terrainVertices();
+                            return scene->nativeVertices().empty() && std::ranges::any_of(mesh,[](const auto& v) {
+                                return v.material.w<-8 && v.material.z>-1.e19f;
+                            }) && std::ranges::all_of(mesh,[](const auto& v) {
+                                return v.shoreDetail()==0 && !v.shoreCorner() && v.solidHeight()==v.position.z;
+                            });
+                        };
+                        scene->setObserver({0,0,1800*u});
+                        scene->build(state);
+                        require(flatBed(),"High flight keeps mapped water without cutting the fallback grid");
+                        scene->setObserver({});
+                        scene->setTerrainLod(1);
+                        scene->build(state);
+                        require(flatBed(),"Transit LOD must not carve a sparse bed even at ground level");
+                    }
+                    scene->setMapWindow({});
                     scene->setTerrainLod(1);
                     scene->build(state);
                     const auto coarse=scene->terrainRevision();
@@ -5660,7 +6260,38 @@ int main(int argc, char** argv) try {
                     require(!yard->canSpawnTruck(eye(0,6),0) && !yard->canSpawnTruck(eye(Car::homeX,6),0),
                             "The workshop and its existing truck block the drop");
                     yard->takeControl(Target::truck);
-                    const auto cab=Vector3Add(yard->truckPosition(),{0,0,9*u});
+                    {
+                        const auto hall=hangar::hall(state.model,state.propellerDiameter_m);
+                        const float toe=hall.aft_m-hall.entryRun_m;
+                        for(float x=toe;x<=hall.aft_m;x+=.5f) {
+                            const auto ground=yard->truckSurface(x,0);
+                            const float target=std::lerp(hall.yardHeight_m(),hall.floor_m,(x-toe)/hall.entryRun_m);
+                            require(ground.paved && !ground.waterDepth && std::abs(ground.height-target)<.001f &&
+                                    std::abs(yard->terrainHeightAt({x*u,0,0})/u-target)<.001f,
+                                    "Tires and the camera follow the rear ramp from the yard to the sill");
+                        }
+                        auto& t=yard->truck;
+                        const auto coast=[&](float heading,float target) {
+                            t.heading=heading;
+                            t.parking=false;
+                            t.speed=7;
+                            const float spin=t.speed/Tire::loadedRadius_m;
+                            t.engine->getDriveshaft()->setSpeed_rad_s(spin*DriveConnection::differentialRatio);
+                            for(auto& axle:t.axles) for(auto& w:axle.wheels) w.omega=spin;
+                            for(int i=0;i<150 && (target-t.x)*std::cos(heading)>0;++i)
+                                yard->advanceTruck(.04f,{});
+                            require((target-t.x)*std::cos(heading)<=0 && std::abs(t.y)<1 &&
+                                    std::abs(t.body.roll)<.1f && !t.blocked,
+                                    "A truck can roll through the rear doorway and over the ramp in both directions");
+                        };
+                        yard->recoverTruck();
+                        coast(t.heading,toe-5);
+                        t.settle(yard->truckSurface(t.x,t.y).height);
+                        coast(0,Car::homeX);
+                        yard->recoverTruck();
+                        yard->build(state);
+                    }
+                    const auto cab=Vector3Add(yard->truckPosition(),{0,0,5*u});
                     require(yard->spawnTruck(eye(-60,6),0,drawing),"Spawn in the workshop frame while driving");
                     yard->build(state);
                     const auto original=yard->pickFlightTarget(cab,{0,0,-1});
@@ -5712,36 +6343,44 @@ int main(int argc, char** argv) try {
                 for(const auto& v:scene->terrainVertices()) {
                     if(std::hypot(v.position.x,v.position.y)>300*u ||
                        !world::tileContains(lake->key,scene->locationAt(v.position))) continue;
-                    relief=std::max(relief,std::abs(v.position.z-surface));
-                    require(std::abs(scene->terrainHeightAt(v.position)-v.position.z)<.002f,
+                    relief=std::max(relief,std::abs(v.material.z-surface));
+                    require(std::abs(scene->terrainHeightAt(v.position)-v.material.z)<.002f,
                             "During a DEM blend lake rendering and contacts share the same spline knots");
                     ++wetCorners;
                 }
-                require(wetCorners>100 && relief>.1f*u,"A wet mask must not flatten the local elevation samples");
+                require(wetCorners>100 && relief<.001f*u,"A lake must stay flat while its provisional survey blends");
                 const Vector3 dive{0,0,surface-2*u};
                 const float bottom=surface-scene->waterDepthAt(dive)*u;
-                const auto& bed=scene->submergedBed(dive);
-                const auto generation=scene->bedRevision();
-                require(scene->immersion(dive).y>2 && std::ranges::any_of(bed,[&](const auto& v){
-                    return v.position.x==0 && v.position.y==0 && std::abs(v.position.z-bottom)<.001f;
-                }),"The rendered bed shares the vehicle and camera depth at a mapped lake");
-                scene->submergedBed({u,0,dive.z});
-                require(scene->bedRevision()==generation,"Small underwater movements reuse the same bed mesh");
+                const auto bedAtOrigin=[&](float height) {
+                    int copies=0;
+                    for(const auto& v:scene->terrainVertices()) if(v.position.x==0 && v.position.y==0) {
+                        if(std::abs(v.solidHeight()-height)>.003f*u) return false;
+                        ++copies;
+                    }
+                    return copies==6;
+                };
+                require(scene->immersion(dive).y>2 && bedAtOrigin(bottom),
+                        "All six terrain corners share the same chart bottom as vehicle and camera");
+                const auto generation=scene->terrainRevision();
+                const auto originalSize=scene->terrainVertices().size();
                 auto lakeSurvey=std::make_shared<world::DepthTile>();
                 lakeSurvey->key=world::DepthTile::parent(lake->key);
                 lakeSurvey->lakes.assign(side*side,64);
                 world::DepthWindow surveyed{};
                 surveyed[world::DepthTile::slot(lakeSurvey->key)]=lakeSurvey;
+                const float originalDepth=scene->waterDepthAt(dive);
+                const float referenceDepth=world::sounding({},window,lake->key,
+                    float(world::tileUv(lake->key,target)[0]),float(world::tileUv(lake->key,target)[1]),
+                    float(world::DepthTile::circumference*std::cos(target.latitude_deg*std::numbers::pi/180)/(8192*side))).meters;
                 scene->setDepthWindow(surveyed);
-                const auto& revised=scene->submergedBed(dive);
-                require(scene->bedRevision()>generation && std::abs(scene->waterDepthAt(dive)-std::expm1(2.f))<.001f &&
-                        std::ranges::any_of(revised,[&](const auto& v){
-                            return v.position.x==0 && v.position.y==0 &&
-                                std::abs(v.position.z-(surface-std::expm1(2.f)*u))<.001f;
-                        }),"A late lake survey must replace the estimated bottom without changing the surface");
+                scene->build(state,nullptr,0);
+                require(scene->terrainRevision()>generation && scene->terrainVertices().size()==originalSize &&
+                        std::abs(scene->waterDepthAt(dive)-originalDepth+referenceDepth-std::expm1(2.f))<.01f &&
+                        bedAtOrigin(surface-scene->waterDepthAt(dive)*u),
+                        "A late chart updates the shared terrain bottom without adding geometry or changing the surface");
                 scene->setDepthWindow({});
                 scene->setMapWindow({});
-                require(scene->immersion(dive).y==0 && scene->cameraFloor(dive,1)>=surface+.99f*u,
+                require(scene->immersion(dive).y==0 && scene->cameraFloor(dive,1)>=scene->terrainHeightAt(dive)+.99f*u,
                         "A missing shoreline must not let the camera go underground");
                 scene->setFlightOrigin(std::nullopt);
                 scene->build(state);

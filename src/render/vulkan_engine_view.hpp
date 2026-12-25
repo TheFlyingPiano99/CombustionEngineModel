@@ -43,6 +43,7 @@ public:
     spatial::Listener audioListener() const;
     spatial::LaunchSound launchSound() const;
     tire_audio::Frame tireSounds() const;
+    tire_audio::SplashFrame splashSounds(const spatial::Listener& listener) const;
     spatial::WinchSound winchSound(const spatial::Listener& listener) const;
     workshop::SpeechCue speechCue() const;
     void restoreReceiver(bool on, WorkshopPower power, const workshop_radio::Tuning& tuning);
