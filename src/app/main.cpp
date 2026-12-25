@@ -751,9 +751,9 @@ int main(int argc, char** argv) {
             if(!downloadVectorTile(key,bytes,stop)) return false;
             out=world::decodeMap(key,bytes,false,nullptr,true);
             return bool(out);
-        },4*std::tuple_size_v<world::SkylineWindow>,2,
+        },5*std::tuple_size_v<world::SkylineWindow>,2,
             [&terrainCache](world::TileKey key,world::MapData& out) {
-                if(key.zoom!=14) return false;
+                if(key.zoom!=13 && key.zoom!=14) return false;
                 out=world::decodeMap(key,terrainCache.read(key),false,nullptr,true);
                 return bool(out);
             });
@@ -890,12 +890,13 @@ int main(int argc, char** argv) {
                 maps.retarget(mapKeys);
                 const auto local=[&](auto key){return std::ranges::find(mapKeys,key)!=mapKeys.end();};
                 const std::unordered_set<world::TileKey,world::TileKeyHash> distant(plan.skyline.begin(),plan.skyline.end());
-                // Transfer the same full-density placements between streams.
-                // Only the local ground and airport payloads need replacing.
+                // Retain full-resolution footprints across stream handoffs,
+                // with a parent fallback only until each child arrives.
                 const auto evict=[&](world::MapData& tile) {
                     if(tile && !distant.contains(tile->key) && !local(tile->key)) tile.reset();
                 };
                 for(auto& slot:skyline) {
+                    evict(slot.parent);
                     for(auto& child:slot.children) evict(child);
                 }
                 for(auto* window:{&mapWindow,&buildingWindow}) {
@@ -932,7 +933,7 @@ int main(int argc, char** argv) {
                 }
                 auto& window=key.zoom==tilePlanner.settings().localZoom-1 ? buildingWindow : mapWindow;
                 window[world::MapTile::slot(key)]=std::move(tile);
-                if(key.zoom==tilePlanner.settings().localZoom-1) world::footprintSlot(skyline,key).reset();
+                world::footprintSlot(skyline,key).reset();
             }
             // Batch completions and retries. Do not lock hundreds of
             // individual tile handles on every rendered frame.

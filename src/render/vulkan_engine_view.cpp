@@ -406,7 +406,8 @@ struct VulkanEngineView::Impl {
     static constexpr std::size_t atlasBytes=wakeOffset+wakeBytes;
     static_assert(atlasBytes<=128*1024*1024 && aerialOffset%16==0 && roofOffset%16==0);
 
-    void updateRoofs(const world::MapWindow& detail,const world::SkylineWindow& skyline) try {
+    void updateRoofs(const world::MapWindow& maps,const world::MapWindow& detail,
+                     const world::SkylineWindow& skyline) try {
         using namespace std::chrono;
         const auto now=steady_clock::now();
         if(now<nextRoofs) return;
@@ -419,10 +420,11 @@ struct VulkanEngineView::Impl {
         }
         nextRoofs=now+milliseconds(100);
         std::vector<RoofJob> jobs;
-        auto sources=skyline;
-        for(const auto& local:detail) if(local) world::footprintSlot(sources,local->key)=local;
-        for(size_t i=0;i<sources.size();++i) {
-            auto& source=sources[i];
+        auto sources=std::make_unique<world::SkylineWindow>(skyline);
+        for(const auto& local:maps) if(local) world::footprintSlot(*sources,local->key)=local;
+        for(const auto& local:detail) if(local) world::footprintSlot(*sources,local->key)=local;
+        for(size_t i=0;i<sources->size();++i) {
+            auto& source=(*sources)[i];
             if(source==roofSources[i]) continue;
             const auto key=source.key();
             if(!key) {
@@ -431,7 +433,8 @@ struct VulkanEngineView::Impl {
                 continue;
             }
             if(roofs[i] && roofs[i]->key!=*key) roofs[i].reset();
-            if(std::ranges::none_of(source.children,[](const auto& t) {
+            if((!source.parent || source.parent->buildings.empty()) &&
+               std::ranges::none_of(source.children,[](const auto& t) {
                     return t && !t->buildings.empty();
                 })) {
                 roofs[i].reset();
@@ -5180,7 +5183,7 @@ void VulkanEngineView::setDepthWindow(const world::DepthWindow& depths) { impl->
 void VulkanEngineView::setMapWindow(const world::MapWindow& maps,const world::MapWindow& detail,
                                     const world::HorizonWindow& horizon,const world::SkylineWindow& skyline) {
     impl->scene.setMapWindow(maps,detail,horizon,skyline);
-    impl->updateRoofs(detail,skyline);
+    impl->updateRoofs(maps,detail,skyline);
     impl->airports.select(detail);
 }
 void VulkanEngineView::setChartSource(world::TileStreamService::Fetcher fetch,world::WeatherService::Fetcher weather,

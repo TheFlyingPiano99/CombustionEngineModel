@@ -267,7 +267,7 @@ world::RoofData EngineScene::bakeRoofs(const world::SkylineTile& tile) {
                 const auto channel=[&](int value){return static_cast<unsigned char>(value*shade);};
                 image[i]={channel(slate ? 100 : 154),channel(slate ? 108 : 83),channel(slate ? 115 : 56),255};
             }
-    },tile);
+    },tile,tile.parent.get());
     if(image.empty()) return {};
     auto result=std::make_shared<world::RoofTile>();
     result->key=key;

@@ -208,12 +208,13 @@ struct MapTile {
 };
 using MapData = std::shared_ptr<const MapTile>;
 using MapWindow = std::array<MapData,MapTile::atlasSide*MapTile::atlasSide>;
-// A skyline bucket groups four original-resolution footprint tiles.
-// The z13 key is only a spatial index, never an alternate population.
+// The parent supplies temporary coverage only in missing quadrants.
 struct SkylineTile {
+    MapData parent;
     std::array<MapData,4> children{};
     bool operator==(const SkylineTile&) const = default;
     std::optional<TileKey> key() const {
+        if(parent) return parent->key;
         for(const auto& child:children) if(child) {
             const auto k=child->key;
             return TileKey{k.zoom-1,k.x/2,k.y/2};
@@ -222,10 +223,11 @@ struct SkylineTile {
     }
 };
 using SkylineWindow = std::array<SkylineTile,32*32>;
-// Avoid materializing 4,096 temporary handles on the stack.
+// Avoid materializing 5,120 temporary handles on the stack.
 inline const SkylineWindow emptySkyline{};
 inline int skylineSlot(TileKey key) { return (key.y&31)*32+(key.x&31); }
 inline MapData& footprintSlot(SkylineWindow& window,TileKey key) {
+    if(key.zoom==StreamPolicy{}.localZoom-2) return window[skylineSlot(key)].parent;
     const TileKey parent{key.zoom-1,key.x/2,key.y/2};
     return window[skylineSlot(parent)].children[2*(key.y&1)+(key.x&1)];
 }
@@ -291,16 +293,22 @@ inline MapPlan planMaps(const std::vector<TileKey>& terrain,Geodetic eye,
     // own low-priority workers and cannot occupy a local map worker.
     const double reach=radius+.27;
     const double ground=bakeGround ? StreamPolicy::outerRadiusTiles*StreamPolicy::horizonScale/4.+.27 : reach;
-    // Never queue a generalized building layer, even as a temporary
-    // placeholder. Both the skyline and distant roof bake consume z14.
-    // Sort the visible tiles first so roof-only work cannot delay them.
-    const int extent=int(std::ceil(2*ground));
-    for(int y=-extent;y<=extent;++y) for(int x=-extent;x<=extent;++x) {
-        if(fine.y+y<0 || fine.y+y>=2*side) continue;
-        const TileKey k{zoom+1,(fine.x+x+2*side)%(2*side),fine.y+y};
-        if(rank(k)<=ground && std::ranges::find(result.local,k)==result.local.end()) result.skyline.push_back(k);
+    // Cover the skyline quickly, then refine every visible quadrant.
+    // Roof-only tiles beyond the card range come after both passes.
+    for(auto origin:{centre,fine}) {
+        const int scale=1<<(origin.zoom-zoom);
+        const int span=side*scale,extent=int(std::ceil(ground*scale));
+        const auto first=result.skyline.size();
+        for(int y=-extent;y<=extent;++y) for(int x=-extent;x<=extent;++x) {
+            if(origin.y+y<0 || origin.y+y>=span) continue;
+            const TileKey k{origin.zoom,(origin.x+x+span)%span,origin.y+y};
+            if(rank(k)<=ground && std::ranges::find(result.local,k)==result.local.end()) result.skyline.push_back(k);
+        }
+        std::stable_sort(result.skyline.begin()+first,result.skyline.end(),
+                         [&](TileKey a,TileKey b){return rank(a)<rank(b);});
     }
-    std::stable_sort(result.skyline.begin(),result.skyline.end(),[&](TileKey a,TileKey b){return rank(a)<rank(b);});
+    if(bakeGround && buildings_m>0)
+        std::stable_partition(result.skyline.begin(),result.skyline.end(),[&](TileKey k){return rank(k)<=reach;});
     return result;
 }
 // The terrain's unwrapped UV repeats every 32 z13 tiles (64 z14).

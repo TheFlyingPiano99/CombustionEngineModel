@@ -1388,7 +1388,9 @@ int main(int argc, char** argv) try {
         auto roof=std::make_shared<world::MapTile>();
         roof->key={14,8889,5777};
         roof->buildings.push_back({.02f,.02f,.2f,.08f,.6f,12});
-        const auto image=EngineScene::bakeRoofs({{{{},{},{},roof}}});
+        world::SkylineTile original;
+        original.children[3]=roof;
+        const auto image=EngineScene::bakeRoofs(original);
         require(image && (image->texels[32*64+32]>>24)>0 && image->texels.front()==0,
                 "Downsampled top views cover only the rotated roof footprint");
     }
@@ -2258,14 +2260,14 @@ int main(int argc, char** argv) try {
             require(!target,"No duplicate local tiles or aliased skyline slots across the date line");
             target=std::make_shared<world::MapTile>(world::MapTile{.key=key,.cover={}});
         };
-        for(auto key:plan.local) if(key.zoom==14) mark(key);
+        for(auto key:plan.local) if(key.zoom==13 || key.zoom==14) mark(key);
         require(!plan.skyline.empty() && world::planMaps(keys,location,{},0).skyline.empty(),
                 "Only request the extra skyline ring when buildings are enabled");
         const auto overhead=world::planMaps(keys,location,{},0,true);
-        require(!overhead.skyline.empty() &&
-                std::ranges::all_of(overhead.skyline,[](auto k){return k.zoom==14;}) &&
-                std::ranges::all_of(plan.skyline,[](auto k){return k.zoom==14;}),
-                "Only original footprint tiles supply billboard and ground-roof placements");
+        for(const auto& stream:{&overhead.skyline,&plan.skyline})
+            require(!stream->empty() && stream->front().zoom==13 && stream->back().zoom==14 &&
+                    std::ranges::is_sorted(*stream,{},&world::TileKey::zoom),
+                    "Cover missing buildings first, then refine the entire skyline and ground-roof bake");
         const auto normal=world::planMaps(keys,location,{},15000);
         const auto withRoofs=world::planMaps(keys,location,{},15000,true);
         require(withRoofs.skyline.size()>normal.skyline.size() &&
@@ -3998,7 +4000,7 @@ int main(int argc, char** argv) try {
                     const auto home=world::tileUv(village->key,port->locationAt({6*u,60*u,0}));
                     village->buildings.push_back({float(home[0]),float(home[1]),.003f,.002f,0,6});
                     window[world::MapTile::slot(village->key)]=village;
-                port->setMapWindow(window,fullFootprints(*village));
+                    port->setMapWindow(window,fullFootprints(*village));
                     port->build(state);
                     const auto find=[](const auto& items,Winch::Kind kind) {
                         return std::ranges::find_if(items,[&](const auto& t){return t.anchor.kind==kind;});
@@ -4572,7 +4574,7 @@ int main(int argc, char** argv) try {
                         const auto uv=world::tileUv(lot->key,scene->locationAt(flight));
                         lot->buildings.push_back({float(uv[0]),float(uv[1]),.024f,.009f,.54f,6});
                         basin[world::MapTile::slot(lot->key)]=lot;
-                scene->setMapWindow(basin,fullFootprints(*lot));
+                        scene->setMapWindow(basin,fullFootprints(*lot));
                         scene->build(state);
                         scene->selectScenery({flight.x,flight.y,h(0,0)*u},{});
                         const auto& draws=scene->instances();
@@ -5393,7 +5395,7 @@ int main(int argc, char** argv) try {
                 scene->build(state);
                 scene->selectScenery(flight,{});
                 require(batches[EngineScene::detailedTower].empty() && housesAt(EngineScene::detailedHouse).size()==1,
-                        "Unloading height detail must remove the tower and restore only the fallback footprint");
+                        "Only the temporary parent footprint remains when detail is unavailable");
                 {
                     auto tileWithGaps=std::make_shared<world::MapTile>();
                     tileWithGaps->key=tile->key;
@@ -6148,6 +6150,45 @@ int main(int argc, char** argv) try {
                             }
                         require(landed==4,"Both halves of a divided stone bridge need two road landings");
                     }
+                    {
+                        // A one-cell creek bends underneath a divided highway. One
+                        // tagged carriageway has a vertex inside the channel.
+                        auto twin=std::make_shared<world::MapTile>();
+                        twin->key=tile->key;
+                        for(int x=245;x<272;++x)
+                            twin->cover[(x<255 || x>=264 ? 254 : 255)*side+x]=world::MapTile::water;
+                        twin->finishWater(false);
+                        world::mvt::Routes network(twin->key);
+                        network.add(*twin,{{251.625f,257.875f},{254.625f,257.625f}},9,false,false,budget);
+                        network.add(*twin,{{270.375f,256.5f},{261.5f,258},{257.875f,258}},9,false,false,budget);
+                        network.add(*twin,{{255.625f,260.125f},{257.125f,270.5f},{259.125f,277.25f}},11,false,false,budget);
+                        network.add(*twin,{{259.125f,277.25f},{257.25f,260.125f}},11,false,false,budget);
+                        network.add(*twin,{{258,248.5f},{261.875f,232.625f}},11,false,false,budget);
+                        network.add(*twin,{{257.375f,252.125f},{258,248.5f}},11,false,false,budget);
+                        network.add(*twin,{{258,240.875f},{255.75f,251.75f}},11,false,false,budget);
+                        network.add(*twin,{{255.75f,251.75f},{255.625f,260.125f}},11,false,true,budget,0,{},1);
+                        network.add(*twin,{{257.25f,260.125f},{257,255.75f},{257.375f,252.125f}},11,false,true,budget,0,{},1);
+                        network.finish(*twin);
+                        network.crossings(*twin,budget);
+                        maps[world::MapTile::slot(twin->key)]=twin;
+                        scene->setMapWindow(maps);
+                        scene->build(state);
+                        scene->selectScenery(flight,{});
+                        for(const auto& item:batches[EngineScene::bridgeDeck]) {
+                            auto [a,b]=bridge_layout::Strip::unpack(item,u);
+                            std::cerr<<"stone bay "<<a.p.x-center.east_m<<","<<a.p.y-center.north_m<<","<<a.z<<" -> "<<b.p.x-center.east_m<<","<<b.p.y-center.north_m<<","<<b.z<<"\n";
+                        }
+                        int landed=0;
+                        for(const auto& line:scene->roadMesh().lines) {
+                            for(const auto& s:line.rings) {
+                                if(s.deck!=railway::noDeck) ++landed;
+                                if(std::abs(s.p.y-center.north_m)<20)
+                                    std::cerr<<" road "<<s.p.x-center.east_m<<","<<s.p.y-center.north_m<<","<<s.elevation<<" deck "<<s.deck<<"\n";
+                            }
+                            std::cerr<<"end road\n";
+                        }
+                        require(landed==4,"Both halves of a divided stone bridge must meet the approaches at a bend");
+                    }
                     roadCrossing(4,40,true,30);
                     const auto& vaults=batches[EngineScene::stoneArch];
                     const auto arcs=openings();
@@ -6335,8 +6376,8 @@ int main(int argc, char** argv) try {
                     const auto site=scene->locationAt({0,-28000*u,0});
                     const auto key=world::tileFor(site,13);
                     const auto plan=world::planMaps(shores,balaton,{},28800);
-                    require(std::ranges::find(plan.skyline,key)==plan.skyline.end(),
-                            "Do not stream a second, generalized skyline at Balaton");
+                    require(std::ranges::find(plan.skyline,key)!=plan.skyline.end(),
+                            "Stream provisional footprints beyond the ground atlas at Balaton");
                     auto farTile=std::make_shared<world::MapTile>();
                     farTile->key=key;
                     farTile->cover.clear();
@@ -6346,13 +6387,14 @@ int main(int argc, char** argv) try {
                                                       .0009f,.0008f,0,6});
                     auto skylineStorage=std::make_unique<world::SkylineWindow>();
                     auto& skyline=*skylineStorage;
-                    world::MapWindow groundOnly{};
-                    groundOnly[world::MapTile::slot(key)]=farTile;
-                    scene->setMapWindow(groundOnly);
+                    world::footprintSlot(skyline,key)=farTile;
+                    scene->setMapWindow({},{},{},skyline);
                     scene->build(state);
                     scene->selectScenery({0,0,level},{});
                     const auto& cards=scene->instances()[EngineScene::houseCard];
-                    require(cards.empty(),"Never display sparse ground-tile substitutes while waiting for footprints");
+                    require(cards.size()==farTile->buildings.size() &&
+                            std::abs(cards.front().positionAngle.z-level-40*u)<.1f*u,
+                            "Show terrain-anchored parent billboards while original footprints load");
                     auto fine=std::make_shared<world::MapTile>();
                     fine->key=world::tileFor(site,14);
                     fine->cover.clear();
@@ -6366,9 +6408,16 @@ int main(int argc, char** argv) try {
                     scene->setMapWindow({},{},{},skyline);
                     scene->build(state);
                     scene->selectScenery({0,0,level},{});
-                    require(cards.size()==fine->buildings.size() &&
-                            std::abs(cards.front().positionAngle.z-level-40*u)<.1f*u,
-                            "Every original footprint gets one terrain-anchored billboard");
+                    require(cards.size()==fine->buildings.size(),
+                            "Every original footprint replaces the provisional billboards without duplication");
+                    auto vacant=std::make_shared<world::MapTile>();
+                    vacant->key=fine->key;
+                    vacant->cover.clear();
+                    world::footprintSlot(skyline,vacant->key)=vacant;
+                    scene->setMapWindow({},{},{},skyline);
+                    scene->build(state);
+                    scene->selectScenery({0,0,level},{});
+                    require(cards.empty(),"An empty full-resolution quadrant suppresses parent buildings");
                 }
                 for(int i=0;i<32;++i) {
                     const float r=.99f*scene->terrainRadius(),a=i*PI/16;

@@ -32,21 +32,25 @@ inline Region regionAt(world::Geodetic site) {
     return continental;
 }
 
-// Local meshes, billboard instances and roof bakes share exactly one set
-// of placements. An unloaded (or genuinely empty) tile has no substitutes.
+// One owner per quadrant for local meshes, billboards and roof bakes.
+// A loaded child is authoritative even when it contains no buildings.
 inline void forBuildings(world::TileKey key,const world::MapWindow& detail,auto visit,
-                         const world::SkylineTile& skyline) {
+                         const world::SkylineTile& skyline,const world::MapTile* parent) {
+    std::array<bool,4> loaded{};
     for(int y=0;y<2;++y) for(int x=0;x<2;++x) {
         const world::TileKey child{key.zoom+1,key.x*2+x,key.y*2+y};
         const auto& local=detail[world::MapTile::slot(child)];
         const auto& fine=local && local->key==child ? local : skyline.children[y*2+x];
-        if(!fine || fine->key!=child || fine->buildings.empty()) continue;
+        if(!fine || fine->key!=child) continue;
+        loaded[y*2+x]=true;
         for(auto b:fine->buildings) {
             b.u=(x+b.u)*.5f; b.v=(y+b.v)*.5f;
             b.length*=.5f; b.width*=.5f;
             visit(b);
         }
     }
+    if(parent && parent->key==key) for(const auto& b:parent->buildings)
+        if(!loaded[2*(b.v>=.5f)+(b.u>=.5f)]) visit(b);
 }
 
 struct District { float urban=0; bool seaside=false; };
@@ -76,7 +80,7 @@ public:
         for(const auto& map:maps) if(map) {
             forBuildings(map->key,detail,[&](const Building& b) {
                 at(map->key,bin(b.u),bin(b.v)).development+=b.developedArea(width);
-            },skyline[world::skylineSlot(map->key)]);
+            },skyline[world::skylineSlot(map->key)],map.get());
             if(map->ocean.empty()) continue;
             constexpr int pixels=world::MapTile::side;
             const int stride=std::max(1,pixels/(side*4));

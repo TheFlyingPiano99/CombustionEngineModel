@@ -3961,6 +3961,7 @@ void EngineScene::buildMapObjects(bool buildingsOnly) {
     // Exactly one owner per z13 tile. Fine footprints may beat their
     // shoreline to the camera; don't wait for the other HTTP response.
     std::array<world::MapData,std::tuple_size_v<world::SkylineWindow>> sources{};
+    for(size_t i=0;i<sources.size();++i) sources[i]=skylineWindow[i].parent;
     for(const auto& map:mapWindow) if(map) sources[world::skylineSlot(map->key)]=map;
     const auto includeChild=[&](const world::MapData& child) {
         if(!child || child->buildings.empty()) return;
@@ -4057,7 +4058,7 @@ void EngineScene::buildMapObjects(bool buildingsOnly) {
                 const int cell=int(b.u*4096)+4096*int(b.v*4096);
                 if (!local || world::waterCoverage(mapWindow,*map,b.u*side,b.v*side)<.5f)
                     place(b.u,b.v,&b,world::mixBits(seed+cell));
-            },skylineWindow[world::skylineSlot(map->key)]);
+            },skylineWindow[world::skylineSlot(map->key)],map.get());
             if(houses.size()!=firstHouse || towers.size()!=firstTower)
                 buildingPatches.push_back({map->key,firstHouse,firstTower,houses.size()-firstHouse,
                     towers.size()-firstTower,Vector3Lerp(lo,hi,.5f),.5f*Vector3Distance(lo,hi)+5*unitsPerMeter});
