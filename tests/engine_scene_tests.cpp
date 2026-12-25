@@ -24,6 +24,71 @@ namespace {
         if (!condition) throw std::runtime_error(message);
     }
 
+    void checkCurrents() {
+        using namespace world;
+        const Geodetic site{47.4318,19.0452,0};
+        const auto key=tileFor(site,13);
+        const auto centre=tileCenter(key);
+        const std::string sea=R"({"latitude":54.04,"longitude":3.95,"current_units":{"ocean_current_velocity":"km/h"},"current":{"ocean_current_velocity":3.6,"ocean_current_direction":90}})";
+        auto reading=CurrentService::decode(sea,{54,4,0},true);
+        require(reading && std::abs(reading->marine_m_s.x-1)<.001f && std::abs(reading->marine_m_s.y)<.001f,
+                "Marine velocities are km/h towards the bearing, not wind from a bearing");
+        require(!CurrentService::decode(sea,site,true) && !CurrentService::decode("bad",site,false),
+                "Discard distant or malformed forecast cells");
+        auto river=std::make_shared<MapTile>();
+        river->key=key;
+        for(int y=251;y<261;++y) for(int x=0;x<512;++x) river->cover[y*512+x]=MapTile::channel;
+        river->finishWater(false);
+        MapWindow maps{};
+        maps[MapTile::slot(key)]=river;
+        const auto down=[](float x,float){return -.0004f*x;};
+        auto polygon=waterCurrent(maps,{},centre,down,{});
+        require(polygon.x>.2f && std::abs(polygon.y)<.5f*polygon.x,
+                "Polygon-only river runs downhill along the banks");
+        river->reaches.push_back({0,256,512,256,false,false});
+        const auto flat=waterCurrent(maps,{},centre,{},{});
+        const auto sloped=waterCurrent(maps,{},centre,down,{});
+        const auto reversed=waterCurrent(maps,{},centre,[](float x,float){return x*.002f;},{});
+        require(flat.x>0 && flat.y==0 && sloped.x>flat.x && reversed.x<0,
+                "Prefer way order on flat terrain and correct a demonstrably reversed reach");
+        require(waterCurrent(maps,{},tileCoordinate(key,.5,.1),down,{}).x==0,
+                "No current on a dry bank");
+        const auto forecast=[&](std::string q) {
+            std::atomic<int> requests{};
+            CurrentService service([&](const std::string& url,std::string& body) {
+                ++requests;
+                body=R"({"latitude":47.425,"longitude":19.025,"daily_units":{"river_discharge":"m\u00b3/s"},"daily":{"river_discharge":[)"+q+"]}}";
+                return url.starts_with("https://flood-api.open-meteo.com/") && url.find("daily=river_discharge")!=std::string::npos;
+            });
+            std::optional<FlowReading> sample;
+            for(int i=0;i<1000 && !sample;++i) {
+                sample=service.sample(centre,false);
+                if(!sample) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            require(sample && requests==1 && !service.sample({54,4,0},false),
+                    "One cached asynchronous discharge sample, isolated from other locations");
+            return waterCurrent(maps,{},centre,{}, {},&service).x;
+        };
+        const float low=forecast("45"),high=forecast("90");
+        require(low>0 && std::abs(high-2*low)<.001f && forecast("90000")==flat.x,
+                "Q/A scales with discharge; reject an adjacent much larger river");
+        river->flowing.clear();
+        require(waterCurrent(maps,{},centre,down,{}).x==0,"A stream through a lake cannot drive its entire surface");
+        auto brook=std::make_shared<MapTile>();
+        brook->key=key;
+        for(int x=250;x<512;++x) brook->cover[256*512+x]=MapTile::channel;
+        brook->finishWater(false);
+        brook->reaches={{250,256.5f,254,256.5f,true,false,true},{254,256.5f,512,256.5f,true,false}};
+        maps[MapTile::slot(key)]=brook;
+        const auto speedAt=[&](double x) {
+            return waterCurrent(maps,{},tileCoordinate(key,x/512,256.5/512),{},{}).x;
+        };
+        require(speedAt(256)>0 && speedAt(256)<speedAt(400),
+                "A mapped spring should feed a smaller section near the source, even around a way vertex");
+        brook->reaches.front().start=false;
+        require(std::abs(speedAt(256)-speedAt(400))<.001f,"An arbitrary way vertex is not a spring");
+    }
+
     void checkBridgeSweeps() {
         using namespace bridge_layout;
         using Item=EngineScene::Instance;
@@ -216,8 +281,38 @@ namespace {
         auto& w=tug.winch;
         const auto from=tug.anchor(Winch::fairlead).position;
         const auto p=from-Car::Vec3{12,0,0};
-        require(!w.attach({Winch::Kind::tree,0,p},from,p-Car::Vec3{19,0,0}) &&
-                w.attach({Winch::Kind::tree,0,p},from,p),"Fairlead range gates hookup");
+        {
+            Winch test;
+            const auto tip=from-Car::Vec3{20,0,0};
+            require(!test.attach({Winch::Kind::tree,0,tip},from,tip-Car::Vec3{.01f,0,0}) &&
+                    test.attach({Winch::Kind::tree,0,tip},from,tip) && test.paid==20 && !test.command(-1),
+                    "A 20 m hookup is valid but neither hookup nor payout can exceed 20 m");
+            // Compare at fixed motor terminal voltages, independently of
+            // the battery's state of charge and the vehicle's traction.
+            const auto power=[&](float volts) {
+                test.wind(.002f,1,std::max(0.f,(volts-test.backEmf(1))/Winch::armature));
+            };
+            test.tension=33000;
+            power(8);
+            require(test.rate>0,"Motor should start a 33 kN pull at 8 V");
+            test.tension=0;
+            for(int i=0;i<200;++i) power(12);
+            require(test.rate>.15f && test.rate<.16f,"Unloaded line speed at 12 V");
+        }
+        require(w.attach({Winch::Kind::tree,0,p},from,p),"Fairlead range gates hookup");
+        {
+            auto line=w;
+            line.paid=11.94f;
+            for(int i=0;i<200;++i) line.advance(.002f,{from,{}},{p,{}});
+            require(line.trunk.offset.x>.01f && line.trunk.offset.x<.03f && line.trunk.offset.z==0 &&
+                    std::abs(line.trunk.offset.x*Winch::Trunk::stiffness-line.tension)<10 &&
+                    line.trunk.shakeEnergy()>0,"The tree balances the cable reaction towards the fairlead");
+            for(int i=0;i<250;++i) line.advance(.002f,{from,{}},{p,{}});
+            require(line.trunk.shakeEnergy()==0,"Steady load must not repeatedly shake the tree");
+            line.paid=w.paid;
+            for(int i=0;i<200;++i) line.advance(.002f,{from,{}},{p,{}});
+            require(length(line.trunk.offset)<.001f && !line.trunk.shakeEnergy(),"Slack releases the trunk");
+        }
         {
             auto ridge=w;
             ridge.sampleGround(.02f,from,p,[&](float x,float) {
@@ -262,8 +357,13 @@ namespace {
         const auto eye=tug.anchor(Winch::fairlead).position;
         require(w.attach({Winch::Kind::tree,0,p},eye,p),"Reconnect after manual release");
         const float before=tug.x;
-        for(int i=0;i<95;++i) tug.advance(.02f,{.winch=1},dry);
+        float excitation=0;
+        for(int i=0;i<95;++i) {
+            tug.advance(.02f,{.winch=1},dry);
+            excitation=std::max(excitation,w.trunk.shakeEnergy());
+        }
         require(w.connected() && tug.x<before-.06f,"A tree can pull the unbraked truck backwards");
+        require(excitation>0,"A powered pull on an unbraked truck should also excite the crown");
         tug.x+=1;
         tug.advance(.02f,{.winch=1},dry);
         require(!w.connected() && w.snaps==1 && w.current==0 && w.paid==0 &&
@@ -389,6 +489,7 @@ namespace {
 
 int main(int argc, char** argv) try {
     checkTireSounds(std::filesystem::path(argv[1]).parent_path()/"assets"/"ambience"/"tires");
+    checkCurrents();
     {
         const Vector2 way[]={{-40,0},{0,0},{24,9},{44,10}};
         const auto parts=railway::curve(way,false);
@@ -458,6 +559,17 @@ int main(int argc, char** argv) try {
         }
         const auto mountain=scene_depth::flight(band,20,40000,.07f,2800);
         const auto flight=scene_depth::flight(band,2820,40000,.07f);
+        const scene_depth::LocalView highland{20,2800,40000},coast{20,0,40000};
+        const auto local=highland.planes(band,10);
+        require(local.near_m==.025f && local.split_m==band.split_m && local.cloudRadius_m==flight.cloudRadius_m &&
+                local.far_m==mountain.far_m && highland.aerialAltitude_m()==2820 && coast.aerialAltitude_m()==0,
+                "All local cameras must use flight clipping, lighting and spherical terrain at the same sea altitude");
+        require(highland.groundDistance_m([]{return 17.f;})==3 && coast.groundDistance_m([]{return 25.f;})==1 &&
+                highland.lookahead_m(10)==30 && highland.lookahead_m(100000)==22000,
+                "Terrain LOD uses camera clearance, not boom length, with one bounded travel prediction");
+        const scene_depth::LocalView orbit{18000000,0,40000};
+        require(orbit.groundDistance_m([]()->float {throw std::runtime_error("No ground in orbit");})==18000000,
+                "Orbit must not query unloaded terrain");
         require(mountain.groundRadius_m==flight.groundRadius_m && mountain.far_m>190000 &&
                 mountain.near_m==.07f && mountain.split_m==band.split_m,
                 "Sea-level altitude sets the horizon without moving the local near plane");
@@ -1514,6 +1626,8 @@ int main(int argc, char** argv) try {
             maps[world::MapTile::slot(stream->key)]=stream;
             require(world::sounding({},maps,stream->key,257.1f/512,256.9f/512,6).meters>0,
                     "The channel has depth even on the dry side of a cell boundary");
+            const auto v=world::waterCurrent(maps,{},world::tileCoordinate(stream->key,257.1/512,256.9/512),{},{});
+            require(v.x>0 && std::abs(v.x+v.y)<.001f,"Directed MVT stream survives diagonal smoothing and south-to-north conversion");
         }
         {
             // Opposite diagonal, unequal packed bank distances, four tiles
@@ -2072,8 +2186,12 @@ int main(int argc, char** argv) try {
         require(!t.water,"Dry roads must not allocate a CFD grid");
         float depth=0;
         auto ford=[&](float,float){return Car::Ground{0,.62f,false,false,depth,true};};
-        t.advance(.02f,{},ford);
+        workshop::CanalWater ambient({0,0});
+        const Car::WaterEnvironment current{ambient,0,[](float,float){return 1.f;},
+            [&](float,float){return depth;},[](float,float){return Vector2{.3f,-.2f};}};
+        t.advance(.02f,{},ford,{},&current);
         require(t.water && t.displaced_m3==0,"Approaching a bank should prime the water grid without lift");
+        require(t.water->current().y==-.2f,"A ford must sample the current into the truck's own patch");
         for(int i=1;i<=35;++i) {
             depth=.01f*i;
             t.advance(.02f,{.throttle=.6f},ford);
@@ -2478,6 +2596,14 @@ int main(int argc, char** argv) try {
                 scene->advanceTruck(.04f,crank);
                 require(truck.bulbs[0].light<runningLight*.9f && truck.bulbs[4].current_A==0 &&
                         truck.bulbs[6].current_A==0,"Cranking should dim headlights; neutral and pedal release open rear circuits");
+                scene->parkTruck();
+                const auto parkedTime=truck.time;
+                scene->advanceUncontrolled(.02f);
+                scene->build(state);
+                require(!truck.driving && truck.time>parkedTime && truck.lights && truck.ignition &&
+                        truck.bulbs.front().light>0 && !scene->getLighting().beams.empty(),
+                        "Leaving the cab must not open the ignition or headlight circuits");
+                scene->takeControl(Target::truck);
                 truck.engine->setBatteryCharge(0);
                 Car::Controls cut;
                 cut.stop=true;
@@ -2542,6 +2668,16 @@ int main(int argc, char** argv) try {
                         distant[EngineScene::hangarCard].size()==1 && distant[EngineScene::truckCard].size()==1 &&
                         distant[EngineScene::boatCard].size()==1 && scene->getMeshVertexCount()==0 &&
                         scene->getPropellerVertices().empty(),"Switch directly from three actual meshes to unique cards");
+                require(distant[EngineScene::boatCard].front().sizeTint.z>0 &&
+                        distant[EngineScene::truckCard].front().sizeTint.z==0,"Per-instance lamp power on cards");
+                scene->boat.lantern=false;
+                scene->truck.bulbs.front().light=.7f;
+                scene->selectScenery(above,{});
+                require(distant[EngineScene::boatCard].front().sizeTint.z==0 &&
+                        distant[EngineScene::truckCard].front().sizeTint.z==.7f,
+                        "Card lamps update even when the camera and atlas stay still");
+                scene->truck.bulbs.front().light=0;
+                scene->boat.lantern=true;
                 const float parked=distant[EngineScene::truckCard].front().positionAngle.x;
                 scene->truck.x+=4;
                 scene->selectScenery(above,{});
@@ -2635,6 +2771,11 @@ int main(int argc, char** argv) try {
                     hull.x=12;
                     hull.y=tug.y;
                     hull.heading=tug.heading;
+                    require(std::ranges::none_of(scene->winchTargets(),[](const auto& a) {
+                        return a.anchor.kind==Winch::Kind::boat;
+                    }),"Do not offer boat anchors beyond the 20 m fairlead reach");
+                    tug.x=8;
+                    tug.settle(scene->truckSurface(tug.x,tug.y).height);
                     const auto hooks=scene->winchTargets();
                     const auto bow=std::ranges::find_if(hooks,[](const auto& a) {
                         return a.anchor.kind==Winch::Kind::boat && a.anchor.point.x>0;
@@ -2649,6 +2790,14 @@ int main(int argc, char** argv) try {
                     std::cout<<"Winch launch: "<<12-hull.x<<" m, "<<tug.winch.tension<<" N"<<std::endl;
                     require(!hull.aboard && hull.tow && hull.x<11.98f && tug.winch.connected(),
                             "Recovery must pull an uncrewed launch through the water");
+                    scene->takeControl(Target::boat);
+                    const auto truckClock=tug.time;
+                    scene->advanceUncontrolled(.016f);
+                    scene->advanceLaunch(.016f,{});
+                    require(tug.winch.connected() && hull.tow && hull.aboard && !tug.driving &&
+                            std::abs(tug.time-truckClock-.016f)<.003f,
+                            "Switching into the target preserves the tow and advances the pair only once");
+                    scene->takeControl(Target::truck);
                     scene->disconnectWinch();
                     require(!hull.tow && hull.adrift && !tug.winch.connected(),"Releasing the line frees the launch");
                     const auto releaseTime=hull.time;
@@ -2661,6 +2810,72 @@ int main(int argc, char** argv) try {
                     hull.moor();
                     tug.park();
                     hull.x=x; hull.y=y; hull.heading=heading;
+                }
+                {
+                    auto port=std::make_unique<EngineScene>();
+                    const auto drawing=std::filesystem::path(argv[1])/"canal-launch.xml";
+                    port->boat.install(drawing);
+                    port->truck.install(drawing.parent_path()/"danube-t4.xml");
+                    port->evictTerrainTiles(dock);
+                    port->setTerrainTile({dock.front(),2,{100,100,100,100}});
+                    auto reach=std::make_shared<world::MapTile>(*river);
+                    reach->finishWater(false);
+                    world::MapWindow window{};
+                    window[world::MapTile::slot(reach->key)]=reach;
+                    port->setMapWindow(window);
+                    port->build(state);
+                    port->takeControl(Target::boat);
+                    auto& b=port->boat;
+                    const float datum=port->boatPosition().x/u-b.x;
+                    b.x=24-datum; b.y=60; b.heading=0;
+                    port->setObserver(port->boatPosition());
+                    port->build(state);
+                    require(!port->canMoor(),"No posts along uninhabited stretches of river");
+                    auto village=std::make_shared<world::MapTile>(*reach);
+                    const auto home=world::tileUv(village->key,port->locationAt({6*u,60*u,0}));
+                    village->buildings.push_back({float(home[0]),float(home[1]),.003f,.002f,0,6});
+                    window[world::MapTile::slot(village->key)]=village;
+                    port->setMapWindow(window);
+                    port->build(state);
+                    const auto find=[](const auto& items,Winch::Kind kind) {
+                        return std::ranges::find_if(items,[&](const auto& t){return t.anchor.kind==kind;});
+                    };
+                    const auto targets=port->winchTargets();
+                    const auto pile=find(targets,Winch::Kind::post);
+                    require(pile!=targets.end() && port->connectWinch(pile->anchor) &&
+                            port->toggleMooring() && port->toggleAnchor(),"A riverside home supplies a post for both lines");
+                    for(int i=0;i<60;++i) port->advanceLaunch(.016f,{.winch=1});
+                    require(b.rig.winch.paid>0 && b.rig.winch.current>0 && b.rig.chargeAh<65 &&
+                            b.rig.anchor.deployed() && b.rig.mooring.deployed(),"Three independent lines on one launch");
+                    port->disconnectWinch();
+                    require(port->toggleMooring() && !b.rig.mooring.deployed() && b.rig.anchor.deployed(),
+                            "Casting off does not affect the anchor");
+                    const auto p=Vector3Add(port->boatPosition(),{11*u,0,4*u});
+                    require(port->spawnBoat(p,0,drawing),"Spawn a second launch over open water");
+                    const auto eyes=port->winchTargets();
+                    require(std::ranges::count_if(eyes,[](const auto& t){return t.anchor.kind==Winch::Kind::boat;})==6,
+                            "Each other launch exposes a bow, stern and four side eyes");
+                    require(port->connectWinch(find(eyes,Winch::Kind::boat)->anchor),"Launch to launch tow");
+                    port->advanceLaunch(.02f,{.winch=1,.lamp=true});
+                    port->takeControl(Target::boat,0);
+                    require(b.tow && b.rig.anchor.deployed() && b.lantern,"Winch and anchor survive a launch swap");
+                    port->advanceLaunch(.016f,{});
+                    port->setObserver({0,0,900*u});
+                    port->build(state);
+                    port->selectScenery({0,0,900*u},{});
+                    const auto& cards=port->instances()[EngineScene::boatCard];
+                    require(cards.size()==2 && cards.front().sizeTint.z>0 && cards.back().sizeTint.z==0,
+                            "Boats sharing an atlas retain independent lanterns");
+                    port->takeControl(Target::boat,1);
+                    port->disconnectWinch();
+                    port->truck.x=port->boatPosition().x/u-9;
+                    port->truck.y=b.y;
+                    port->truck.settle(port->boatPosition().z/u);
+                    const auto cars=port->winchTargets();
+                    const auto bumper=find(cars,Winch::Kind::truck);
+                    require(bumper!=cars.end() && port->connectWinch(bumper->anchor) && port->truck.incoming,
+                            "Deck winch can also tow the stock truck");
+                    port->disconnectWinch();
                 }
                 scene->boat.board();
                 scene->boat.x=120;
@@ -3391,11 +3606,9 @@ int main(int argc, char** argv) try {
                     t=Car{};
                     t.install(std::filesystem::path(argv[1])/"danube-t4.xml");
                     t.driving=true;
-                    t.parking=false;
-                    t.x=root.x/u-3.4f;
+                    t.x=root.x/u-7;
                     t.y=root.y/u;
-                    t.heading=0;
-                    t.speed=16;
+                    t.heading=3.14159265f;
                     t.settle(root.z/u);
                     const auto anchors=scene->winchTargets();
                     const auto trunk=std::ranges::find_if(anchors,[&](auto& a) {
@@ -3404,7 +3617,27 @@ int main(int argc, char** argv) try {
                     });
                     require(trunk!=anchors.end() && scene->connectWinch(trunk->anchor) &&
                             scene->winchTargets().empty(),"Tree hookup grabs the trunk and hides other markers");
+                    scene->advanceTruck(.002f,{});
+                    const auto pulled=[&] {
+                        return std::ranges::any_of(scene->treeImpulses(),[&](Vector4 j) {
+                            return j.x==root.x && j.y==root.y && j.z<0;
+                        });
+                    };
+                    require(!pulled() && t.winch.tension==0,"Slack hookup should not shake the trunk");
+                    for(int i=0;i<70 && !pulled();++i) scene->advanceTruck(.02f,{.winch=1});
+                    require(t.winch.tension>0 && scene->winchEnd().x<root.x && pulled(),
+                            "Winching excites the hooked tree towards the truck without a collision");
                     scene->disconnectWinch();
+                    require(length(t.winch.trunk.offset)==0,"Disconnect must not carry trunk motion to another anchor");
+                    for(int i=0;i<60;++i) scene->advanceLeaves(.25f,eye,{});
+                    t.parkInPlace();
+                    t.board();
+                    t.parking=false;
+                    t.x=root.x/u-3.4f;
+                    t.y=root.y/u;
+                    t.heading=0;
+                    t.speed=16;
+                    t.settle(root.z/u);
                     scene->advanceTruck(.06f,{});
                     const auto& leaves=scene->fallingLeaves();
                     require(t.vegetationImpact.joules>100 && !leaves.empty() &&
@@ -5058,7 +5291,7 @@ int main(int argc, char** argv) try {
                     terrain(480);
                     require(!yard->canSpawnTruck(eye(0,6),0),"Reject steep ground");
                     terrain(0);
-                    const auto first=eye(0,6),second=eye(16,6);
+                    const auto first=eye(0,6),second=eye(12,6);
                     require(!yard->canSpawnTruck(eye(0,25),0) && !yard->canSpawnTruck(eye(0,-1),0),
                             "Spawning is only for low, above-ground flight");
                     maps(true);
@@ -5100,7 +5333,7 @@ int main(int argc, char** argv) try {
                     require(std::abs(yard->truck.body.z-floor)<.25f && !yard->canSpawnTruck(first,0),
                             "Truck lands and prevents another spawn on top of it");
                     require(yard->spawnTruck(second,1.1f,drawing) && yard->truck.engine.get()!=engine &&
-                            std::abs(yard->truck.x-16)<.001f && std::abs(yard->truck.heading-1.1f)<.001f,
+                            std::abs(yard->truck.x-second.x/u)<.001f && std::abs(yard->truck.heading-1.1f)<.001f,
                             "A second truck follows the camera position and yaw");
                     yard->build(state);
                     const auto hit=yard->pickFlightTarget(first,{0,0,-1});

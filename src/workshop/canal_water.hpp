@@ -3,6 +3,7 @@
 #include <cmath>
 #include <optional>
 #include <vector>
+#include <raymath.h>
 #include "workshop/canal_waves.hpp"
 
 namespace workshop {
@@ -19,6 +20,19 @@ public:
     Breeze breeze = Breeze::at(0);
     CanalWaves waves;
     double time = 0;
+    Vector2 current() const { return drift; }
+    // A reach is much larger than the 14 m patch. Don't resample the
+    // map (or poll a download) for every panel or CFD substep.
+    void updateCurrent(float x,float y,const auto& lookup) {
+        const float distance2=(x-query.x)*(x-query.x)+(y-query.y)*(y-query.y);
+        if(queried && time>=queryTime && time-queryTime<.5 && distance2<9) return;
+        target=lookup(x,y);
+        if(!std::isfinite(target.x) || !std::isfinite(target.y)) target={};
+        if(!queried || distance2>side*dx*side*dx) drift=target;
+        query={x,y};
+        queryTime=time;
+        queried=true;
+    }
 
     // At Unix-epoch magnitudes float seconds skip entire minutes. Reduce
     // the phase in double before adding local coordinates or uploading it.
@@ -37,7 +51,10 @@ public:
         const auto wind=measured.value_or(Breeze::at(seconds));
         const bool changed=wind.x!=breeze.x || wind.y!=breeze.y;
         breeze=wind;
-        if(moored) time=seconds;
+        if(moored) {
+            if(seconds>time && seconds-time<1) transportCurrent(float(seconds-time));
+            time=seconds;
+        }
         if(moored || (measured && changed)) {
             waves.drive(breeze,1);
             // A stationary patch does not necessarily shift on boarding.
@@ -60,17 +77,22 @@ public:
         float a=(x-left())/dx,b=(y-bottom())/dx;
         if(a<0 || b<0 || a>side-1 || b>side-1) return surface(x,y);
         const auto w=interpolate(a,b), wave=interpolate(a,b,&incident);
-        return {w.u+wave.u,w.v+wave.v,w.height+wave.height};
+        const auto flow=localCurrent(int(a+.5f),int(b+.5f));
+        return {w.u+wave.u+flow.x,w.v+wave.v+flow.y,w.height+wave.height};
     }
     Cell disturbanceCell(int i,int j) const { return at(i,j); }
     Cell surfaceCell(int i,int j) const {
         const auto w=at(i,j), a=incident[j*side+i];
-        return {w.u+a.u,w.v+a.v,w.height+a.height};
+        const auto flow=localCurrent(i,j);
+        return {w.u+a.u+flow.x,w.v+a.v+flow.y,w.height+a.height};
     }
 
     // Reconstruct even sub-cell wind ripples at the hull, float and screw.
     Cell surface(float x,float y) const {
         auto w=sample(x,y);
+        const auto flow=bounded ? localCurrent(int(std::round((x-left())/dx)),int(std::round((y-bottom())/dx))) : drift;
+        w.u+=flow.x;
+        w.v+=flow.y;
         for (const auto& m : waves.modes) {
             const float eta=m.amplitude*m.depthGain*std::sin(m.kx*x+m.ky*y+phaseAt(m));
             w.height+=eta;
@@ -125,6 +147,8 @@ public:
             float u=float(i)/stride-x,v=float(j)/stride-y;
             dry[j*side+i]=std::lerp(std::lerp(bank[y][x],bank[y][x+1],u),
                                     std::lerp(bank[y+1][x],bank[y+1][x+1],u),v)<.5f;
+            // The hull can sample a newly dry cell before the next step.
+            if(dry[j*side+i]) water[j*side+i]={};
         }
     }
 
@@ -164,10 +188,11 @@ public:
             const float column=activeDepth();
             const float step=std::min({dt,.02f,.5f*dx/std::sqrt(2*9.81f*column)});
             dt-=step;
-            // Split the linear wave evolution from the nonlinear transport.
-            // Advect the TOTAL velocity and elevation, including the waves.
-            // Subtract the unadvected reference before solving pressure and
-            // continuity: its dispersive linear evolution is already exact.
+            transportCurrent(step);
+            // Store only perturbations, so open edges admit the background
+            // current without damping it or making a step in water height.
+            // Transport incident waves analytically (phase) and subtract
+            // that same, current-only departure from the nonlinear solve.
             for (int n=0;n<side*side;++n) {
                 auto& w=water[n];
                 if(bounded && dry[n]) { w={}; continue; }
@@ -176,9 +201,12 @@ public:
             }
             for (int j=0;j<side;++j) for (int i=0;i<side;++i) {
                 if(bounded && dry[j*side+i]) { next[j*side+i]={}; continue; }
-                const auto w=at(i,j), a=incident[j*side+i];
-                const auto moved=interpolate(std::clamp(i-w.u*step/dx,0.f,float(side-1)),
-                                             std::clamp(j-w.v*step/dx,0.f,float(side-1)));
+                const auto w=at(i,j);
+                const auto flow=localCurrent(i,j);
+                const auto back=[&](float x,float u){return std::clamp(x-u*step/dx,0.f,float(side-1));};
+                const auto moved=interpolate(back(i,w.u+flow.x),back(j,w.v+flow.y));
+                const auto a=flow.x==0 && flow.y==0 ? incident[j*side+i] :
+                    interpolate(back(i,flow.x),back(j,flow.y),&incident);
                 next[j*side+i]={moved.u-a.u,moved.v-a.v,moved.height-a.height};
             }
             water.swap(next);
@@ -208,6 +236,26 @@ public:
     }
 private:
     bool bounded=false;
+    Vector2 drift{},target{},query{};
+    bool queried=false;
+    double queryTime=0;
+    Vector2 localCurrent(int i,int j) const {
+        if(!bounded || i<0 || j<0 || i>=side || j>=side) return drift;
+        const int k=j*side+i;
+        if(dry[k]) return {};
+        // Suppress only the normal component next to a solid bank.
+        return {(i && dry[k-1]) || (i+1<side && dry[k+1]) ? 0.f : drift.x,
+                (j && dry[k-side]) || (j+1<side && dry[k+side]) ? 0.f : drift.y};
+    }
+    void transportCurrent(float dt) {
+        const float blend=1-std::exp(-dt/1.5f);
+        drift.x=std::lerp(drift.x,target.x,blend);
+        drift.y=std::lerp(drift.y,target.y,blend);
+        if(drift.x==0 && drift.y==0) return;
+        for(auto& m:waves.modes)
+            m.phase=float(std::remainder(m.phase-(double(m.kx)*drift.x+double(m.ky)*drift.y)*dt,
+                                         6.283185307179586));
+    }
     std::array<unsigned char,side*side> dry{},nextDry{};
     Cell at(int i,int j) const { return water[j*side+i]; }
     std::vector<Cell> incident=std::vector<Cell>(side*side);

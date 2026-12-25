@@ -36,6 +36,7 @@
 #include "world/aerial.hpp"
 #include "world/level_crossing.hpp"
 #include "world/bathymetry.hpp"
+#include "world/water_flow.hpp"
 #include "world/weather_service.hpp"
 #include "world/celestial.hpp"
 
@@ -98,6 +99,9 @@ public:
     bool offshoreFrame() const { return sailingFrame.has_value(); }
     world::WorkshopBearing berthBearing() const;
     world::Sounding boatDepth() const;
+    void setCurrentSource(world::CurrentService::Fetcher fetch) {
+        currents=std::make_unique<world::CurrentService>(std::move(fetch));
+    }
     void setDepthWindow(const world::DepthWindow& depths) {
         if(depthWindow!=depths) { depthWindow=depths; bedDepths.clear(); terrainMeshDirty=true; }
     }
@@ -313,12 +317,21 @@ public:
     bool connectWinch(Winch::Anchor anchor);
     void disconnectWinch();
     Vector3 winchEnd() const;
+    const Winch& activeWinch() const { return boat.aboard ? boat.rig.winch : truck.winch; }
+    Winch::End winchSource() const;
+    bool toggleAnchor();
+    bool toggleMooring();
+    bool canMoor() const;
+    bool canSpawnBoat(Vector3 eye,float heading) const;
+    bool spawnBoat(Vector3 eye,float heading,const std::filesystem::path& drawing);
     unsigned lineBreaks=0;
     std::optional<float> pickTruck(Vector3 eye,Vector3 direction) const;
     // Distance in scene units to a visible launch triangle in the last frame.
     std::optional<float> pickBoat(Vector3 eye, Vector3 direction) const;
     enum class FlightTarget { hangar, truck, boat };
     struct FlightHit { FlightTarget target; float distance; size_t truckId=0; };
+    std::optional<FlightHit> pickLaunchTarget(Vector3 eye,Vector3 direction) const;
+    bool isActiveLaunch(size_t id) const { return activeLaunch==id; }
     std::optional<FlightHit> pickTruckTarget(Vector3 eye,Vector3 direction) const;
     std::optional<FlightHit> pickFlightTarget(Vector3 eye,Vector3 direction) const;
     void takeControl(FlightTarget target,size_t truckId=0);
@@ -541,21 +554,52 @@ private:
     void resetCables(const EngineSceneState<float>& state, float propellerDiameter_m);
     void resetHangar(const EngineSceneState<float>& state, float propellerDiameter_m);
     void advanceHangar(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow);
-    void buildFishingBoat(std::vector<EngineSceneVertex>& mesh);
-    void buildTruck(std::vector<EngineSceneVertex>& mesh,const Car& t,std::vector<EngineSceneVertex>& panes);
-    bool boatInMeshRange(Vector3 eye) const;
+    using Launch=workshop::FishingBoat;
+    void buildFishingBoat(std::vector<EngineSceneVertex>& mesh,const Launch& b);
+    void buildLaunches(std::vector<EngineSceneVertex>& mesh);
+    Vector3 boatPosition(const Launch& b) const;
+    void switchLaunch(size_t id);
+    Launch& launchAt(size_t id) { return id==activeLaunch ? boat : *launches[id].parked; }
+    const Launch& launchAt(size_t id) const { return id==activeLaunch ? boat : *launches[id].parked; }
+    Car& truckAt(size_t id) { return id==activeTruck ? truck : *fleet[id].parked; }
+    const Car& truckAt(size_t id) const { return id==activeTruck ? truck : *fleet[id].parked; }
+    void buildTruck(std::vector<EngineSceneVertex>& mesh,const Car& t,std::vector<EngineSceneVertex>& panes,bool portrait=false);
+    bool boatInMeshRange(Vector3 eye,const Launch& b) const;
+    bool boatInMeshRange(Vector3 eye) const { return boatInMeshRange(eye,boat); }
     bool truckInMeshRange(Vector3 eye,Vector3 position) const;
     void buildTrucks(std::vector<EngineSceneVertex>& mesh);
-    bool selectTruckCards(Vector3 eye,float reach);
+    bool selectVehicleCards(Vector3 eye,float reach,SceneryLod card);
     void rememberTruckSite();
     void switchTruck(size_t id);
     std::optional<float> spawnFloor(Vector3 eye,float heading);
     std::optional<Vector2> truckLocal(size_t id) const;
     void truckBarriers(Vector2 center,std::optional<size_t> exclude);
     void leaveTruck();
-    Winch::End winchEndpoint(Winch::Anchor anchor) const;
-    void buildCable(std::vector<EngineSceneVertex>& mesh) const;
+    using Hook=Winch::Anchor;
+    using Kind=Winch::Kind;
+    Winch::End boatEye(const Launch& b,Winch::Vec3 p) const;
+    Winch::End winchEndpoint(Hook anchor) const;
+    Winch& drumFor(Hook vehicle);
+    std::optional<Winch::Tow>& inbound(Hook vehicle);
+    void releaseLine(Hook source);
+    void finishLine(Winch& w,Hook before);
+    bool pairAwake(Hook vehicle,Vector3 eye);
+    void advancePair(Hook vehicle,float seconds,Car::Controls keys={},Launch::Controls helm={});
+    void stepTruck(size_t id,float seconds,Car::Controls keys);
+    void stepLaunch(size_t id,float seconds,Launch::Controls controls);
+    void stepRig(Launch& b,float seconds,int winding);
+    void buildCable(std::vector<EngineSceneVertex>& mesh,const Winch& w,Winch::Vec3 source,
+                    Winch::Vec3 tip,bool rope=false) const;
+    void buildWinch(std::vector<EngineSceneVertex>& mesh,const Winch& w,Winch::Vec3 from) const;
+    void buildMoorings(std::vector<EngineSceneVertex>& mesh);
+    std::optional<std::pair<Winch::Vec3,Winch::Vec3>> nearestPost() const;
+    std::vector<Winch::Vec3> posts;
+    std::optional<Vector2> postCentre;
+    std::uint64_t postRevision=0;
     void advanceTruckExhaust(float dt);
+    Car::WaterEnvironment truckWater();
+    Vector2 currentAt(float east,float north);
+    void updateLaunchCurrent();
     std::optional<float> pickMesh(Vector3 eye,Vector3 direction,size_t first,size_t end) const;
     void buildWake(std::vector<EngineSceneVertex>& mesh,const workshop::CanalWater& patch,float datumX);
     std::optional<bool> mappedWater(float east_m,float north_m) const;
@@ -642,16 +686,25 @@ private:
         std::vector<EngineSceneVertex> mesh,panes;
     };
     std::vector<TruckSlot> fleet=std::vector<TruckSlot>(1);
+    struct LaunchSlot {
+        std::unique_ptr<Launch> parked;
+        // Outside the local sailing frame keep a double-precision site.
+        std::optional<world::Geodetic> distant;
+    };
+    using Launches=std::vector<LaunchSlot>;
+    Launches launches=Launches(1);
+    size_t activeLaunch=0;
+    std::optional<size_t> beamTruck;
     size_t activeTruck=0;
     std::optional<world::Geodetic> truckFlightOrigin;
     float truckDatum_m=0;
-    struct TruckDraw {
+    struct VehicleDraw {
         size_t id,first,end,glassFirst,glassEnd;
         Vector3 position;
         float heading;
         std::optional<Vector3> cardCentre;
     };
-    std::vector<TruckDraw> truckDraws;
+    std::vector<VehicleDraw> truckDraws,boatDraws;
     std::vector<EngineSceneVertex> truckGlass;
     std::size_t hubVertexCount = 0, propellerVertexStart = 0, meshVertexCount = 0, dustVertexStart = 0;
     std::vector<Dust> dust;
@@ -730,6 +783,9 @@ private:
         std::optional<world::LocalFrame> sailingFrame;
         workshop::FishingBoat launch;
         Car truck;
+        Launches launches=Launches(1);
+        size_t activeLaunch=0;
+        std::vector<TruckSlot> fleet=std::vector<TruckSlot>(1);
         workshop::FishingGame game;
         std::optional<std::array<float,2>> feet;
         std::optional<float> heading;
@@ -848,6 +904,7 @@ private:
     void selectSigns(Vector3 eye,const view_settings::Scenery& ranges);
     bool workshopInterior = true;
     world::MapWindow mapWindow{};
+    std::unique_ptr<world::CurrentService> currents;
     world::HorizonWindow horizonWindow{};
     world::MapWindow buildingWindow{};
     world::SkylineWindow skylineWindow{};

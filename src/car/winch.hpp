@@ -8,8 +8,10 @@
 struct Winch {
     using Vec3=linearalgebra::Vec3;
     static constexpr Vec3 drum{-3.016f,0,.718f}, fairlead{-3.237f,0,.70f};
-    static constexpr float limit=30, minimum=.6f, breakingLoad=47000, kgPerMeter=.38f;
-    static constexpr float armature=.017f, gearing=84; // ohms, V per m/s at mean drum radius
+    static constexpr float limit=20, minimum=.6f, breakingLoad=47000, kgPerMeter=.38f;
+    // The faster reduction applies to both torque and back EMF. Lower
+    // winding resistance and drivetrain losses retain more pull under load.
+    static constexpr float armature=.015f, gearing=78, efficiency=.88f; // ohms, V per m/s, fraction
     static constexpr int links=32;
     static constexpr std::array<Vec3,11> eyes{{
         {2.80f,0,.61f},{-3.22f,0,.51f},
@@ -17,14 +19,48 @@ struct Winch {
         {2.64f,-1.13f,.61f},{0,-1.125f,.68f},{-2.67f,-1.07f,.88f},
         {2.1f,0,.54f},{0,0,.48f},{-2.45f,0,.54f}
     }};
-    enum class Kind { none, tree, truck, boat };
+    enum class Kind { none, tree, truck, boat, post };
+    static bool vehicle(Kind k) { return k==Kind::boat || k==Kind::truck; }
+    float capacity=limit,density=kgPerMeter;
+    float stiffnessLimit=1.6e6f; // N/m; softer for fibre lines and deck fittings
     struct Anchor {
         Kind kind=Kind::none;
-        size_t id=0; // fleet slot for trucks; never retain a scene pointer
-        Vec3 point{}; // body coordinates, or fixed world metres for a tree
+        size_t id=0; // stable vehicle slot, never a scene pointer
+        Vec3 point{}; // local eye, or world metres for a tree or post
     } target;
+    struct Tow {
+        Anchor source; // owner of the other drum, by stable fleet slot
+        Vec3 eye,worldForce{};
+    };
     struct End { Vec3 position,velocity; };
     struct Pull { Vec3 source,other; };
+
+    // Only the hooked tree needs a mechanical state. Its roots stay fixed;
+    // the low attachment flexes laterally under the actual end reaction.
+    struct Trunk {
+        static constexpr float stiffness=600000, damping=16000, mass=220; // N/m, N s/m, kg
+        Vec3 offset{},velocity{};
+        float lastShake=0;
+        End end(Vec3 rest) const { return {rest+offset,velocity}; }
+        void step(float dt,Vec3 force) {
+            force.z=0;
+            velocity+=(force-offset*stiffness-velocity*damping)*(dt/mass);
+            offset+=velocity*dt;
+        }
+        // Excite the crown on take-up or a substantial increase in load,
+        // not every render frame while the brake holds constant tension.
+        float shakeEnergy() {
+            // The collision animation expects incident vehicle energy,
+            // not just the portion stored in the trunk. Assume 10% goes
+            // into bending for this visual mapping only.
+            constexpr float bendingFraction=.10f;
+            const float energy=.5f*stiffness*dot(offset,offset)/bendingFraction;
+            if(energy<.25f*lastShake) lastShake=energy;
+            if(energy<20 || energy<4*lastShake) return 0;
+            lastShake=energy;
+            return energy;
+        }
+    } trunk;
     size_t device=0;
     float paid=0,tension=0,current=0,rate=0;
     int direction=0;
@@ -35,29 +71,40 @@ struct Winch {
     float probeIn=0;
     Vec3 sampledStart{},sampledEnd{};
     bool connected() const { return target.kind!=Kind::none; }
-    bool reaches(float d) const { return d>=minimum && d<=limit; }
+    void translate(Vec3 delta) {
+        if(!connected()) return;
+        origin+=delta;
+        if(!vehicle(target.kind)) target.point+=delta;
+        probeIn=0;
+    }
+    bool reaches(float d) const { return d>=minimum && d<=capacity; }
     void disconnect() {
         target={};
+        trunk={};
         paid=tension=current=rate=0;
         direction=0;
     }
     bool attach(Anchor to,Vec3 from,Vec3 end) {
         const float distance=length(end-from);
         if(connected() || to.kind==Kind::none || !reaches(distance)) return false;
+        begin(to,from,end);
+        return true;
+    }
+    void begin(Anchor to,Vec3 from,Vec3 end) {
+        const float distance=length(end-from);
         target=to;
-        paid=std::min(limit,distance+.08f);
+        paid=std::min(capacity,distance+.08f);
         origin=from;
         for(int i=0;i<=links;++i) nodes[i]=previous[i]=(end-from)*(float(i)/links);
         floor.fill(-1e6f);
         probeIn=0;
-        return true;
     }
 
     // The automatic brake holds with the switch open. Reflected armature
     // inertia smooths starting current. A load brake meters assisted payout.
     int command(int input) const {
         if(!connected()) return 0;
-        return input>0 && paid>minimum ? 1 : input<0 && paid<limit ? -1 : 0;
+        return input>0 && paid>minimum ? 1 : input<0 && paid<capacity ? -1 : 0;
     }
     float backEmf(int cmd) const { return direction==cmd ? rate*gearing : 0; }
     void wind(float dt,int cmd,float amps) {
@@ -65,10 +112,10 @@ struct Winch {
         direction=cmd;
         current=cmd ? amps : 0;
         if(!cmd || current<=0) { rate=0; return; }
-        const float drive=.81f*gearing*current;
+        const float drive=efficiency*gearing*current;
         const float resistance=830+(cmd>0 ? tension : .025f*tension);
         rate=std::max(0.f,rate+dt*(drive-resistance)/11500);
-        paid=std::clamp(paid-dt*cmd*rate,minimum,limit);
+        paid=std::clamp(paid-dt*cmd*rate,minimum,capacity);
     }
 
     // Shortest taut path in the vertical section between the two hooks.
@@ -107,6 +154,7 @@ struct Winch {
 
     template<class Ground>
     void sampleGround(float dt,Vec3 from,Vec3 to,const Ground& ground) {
+        if(target.kind==Kind::tree) to+=trunk.offset;
         const auto start=from-origin,end=to-origin;
         probeIn-=dt;
         if(probeIn>0 && length(start-sampledStart)<.35f && length(end-sampledEnd)<.35f) return;
@@ -122,22 +170,30 @@ struct Winch {
         if(initial) {
             const auto path=guide(start,end);
             nodes=previous=path.point;
-            paid=std::min(limit,std::max(paid,path.distance+.08f));
+            paid=std::min(capacity,std::max(paid,path.distance+.08f));
         }
     }
 
+    Pull advance(float dt,End a,End b) {
+        if(target.kind!=Kind::tree) return solve(dt,a,b);
+        const auto pull=solve(dt,a,trunk.end(b.position));
+        if(connected()) trunk.step(dt,pull.other);
+        return pull;
+    }
+
+private:
     // Gravity and bend memory for the slack wire. Alternate the constraint
     // sweep to avoid a preferred end. The axial mode is solved separately:
     // relying on iterative link stretch for recovery loads would turn a
     // long steel rope into a rubber band and make failure iteration-dependent.
-    Pull advance(float dt,End a,End b) {
+    Pull solve(float dt,End a,End b) {
         if(!connected()) return {};
         const Vec3 start=a.position-origin,end=b.position-origin;
         const auto path=guide(start,end);
         const float distance=path.distance;
         const float extension=distance-paid;
         const float separating=direction*rate-dot(a.velocity,path.first)-dot(b.velocity,path.last);
-        const float stiffness=3.2e6f/std::max(2.f,paid);
+        const float stiffness=std::min(stiffnessLimit,3.2e6f/std::max(2.f,paid));
         const float damping=std::min(12000.f,14*std::sqrt(stiffness));
         tension=extension>0 ? std::max(0.f,extension*stiffness+separating*damping) : 0;
         if(tension>breakingLoad || !std::isfinite(distance)) {
@@ -145,7 +201,7 @@ struct Winch {
             disconnect();
             return {};
         }
-        const float weight=paid*kgPerMeter*9.81f;
+        const float weight=paid*density*9.81f;
         const Vec3 load{0,0,-.5f*weight};
         if(extension>=0) {
             previous=nodes;
@@ -187,7 +243,7 @@ struct Winch {
         const float taut=std::clamp(1+extension/.035f,0.f,1.f);
         if(taut>0) for(int i=1;i<links;++i) nodes[i]=lerp(nodes[i],path.point[i],taut);
         const auto support=[&](float error,Vec3 tangent) {
-            const float impulse=kgPerMeter*link*error/(dt*dt);
+            const float impulse=density*link*error/(dt*dt);
             return lerp(normalize(tangent)*std::clamp(impulse,0.f,6*weight),load,taut);
         };
         return {support(first,nodes[1]-start),support(last,nodes[links-1]-end)};

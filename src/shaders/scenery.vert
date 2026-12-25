@@ -468,6 +468,7 @@ void main() {
         worldNormal=vec3(delta.xy*local/sizeTint.x,0);
         surfaceColor=vec4(.5+.5*position.x,.5-.5*position.z,bearing(face.xy,yaw),pitch);
         cardGrid=vec3(local[0],material.r);
+        buildingID=floatBitsToUint(sizeTint.z); // per-vehicle lamp power
         buildingSlot=-6;
         projectVertex();
         return;

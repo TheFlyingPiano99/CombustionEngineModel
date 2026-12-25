@@ -151,12 +151,18 @@ struct LaunchHull {
             vehicle_mass::box(m,kg,{.7f,.45f*side,1.79f},{1.52f,.8f,.3f});
         }
         m.add(1.3f,{.12f,0,1.53f}); // lantern and hanger
+        // The chest includes the house battery. Paid-out cable and the
+        // deployed anchor leave the on-board mass budget in weigh().
         vehicle_mass::box(m,26,{.65f,.12f,.34f},{.7f,.76f,.38f}); // chest and gear
+        vehicle_mass::box(m,12,{-1.96f,.44f,.60f},{.36f,.51f,.20f}); // motor, drum and shelf
         return m;
     }
 
-    void weigh(const vehicle_mass::Parts& drive,Vector3 position,Matrix rotation,float fuel,float capacity,bool aboard) {
+    void weigh(const vehicle_mass::Parts& drive,Vector3 position,Matrix rotation,float fuel,float capacity,bool aboard,
+               float sternKg=0,float lockerKg=0) {
         auto m=vehicle_mass::crewed(dry,{-.65f,0,.72f},aboard);
+        m.add(sternKg,{-2.f,.44f,.68f});
+        m.add(lockerKg,{1.9f,0,.43f});
         auto motor=drive;
         tank.addFuel(motor,fuel,capacity);
         vehicle_mass::attach(m,motor,{position.x,position.y,position.z},

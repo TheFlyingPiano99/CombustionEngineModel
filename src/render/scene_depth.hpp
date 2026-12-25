@@ -36,6 +36,34 @@ namespace scene_depth {
         return {nearPlane,split,std::max(h+radius+12000,h+1.25f*meshRadius),radius,clouds};
     }
 
+    // Every local camera supplies the same physical inputs in metres.
+    // Zoom, vehicle origin and camera mode are deliberately not inputs.
+    struct LocalView {
+        float altitude_m, datum_m, meshRadius_m;
+        static constexpr float space_m=80000;
+
+        float horizonRatio() const { return horizon(altitude_m+datum_m)/meshRadius_m; }
+        float aerialAltitude_m() const {
+            // Prime spherical tiles before the local mesh starts fading.
+            return horizonRatio()>=.5f ? altitude_m+datum_m : 0.f;
+        }
+        float groundDistance_m(const auto& sampleGround_m) const {
+            // The local mesh may no longer be resident from high altitude.
+            return altitude_m>12000 ? altitude_m : std::max(1.f,altitude_m-sampleGround_m());
+        }
+        float lookahead_m(float speed_m_s) const {
+            return std::min({3.f*speed_m_s,std::max(1800.f,.4f*speed_m_s),.55f*meshRadius_m});
+        }
+        Flight planes(Partition base,float unitsPerMeter) const {
+            auto result=flight(base,altitude_m,meshRadius_m,.25f/unitsPerMeter,datum_m);
+            // Keep the entire horizontal fade inside the frustum, even
+            // below the local datum or at latitudes with narrow tiles.
+            const float reach=std::max(64000.f/unitsPerMeter,1.25f*meshRadius_m);
+            result.far_m=std::max(result.far_m,reach+std::abs(altitude_m));
+            return result;
+        }
+    };
+
     // Preserve the exact same x, y and w rows for both passes. Vulkan clip
     // space is [0,w]. Form z directly, not by subtracting two nearly equal
     // large floats in the vertex shader. w is forward distance in scene units.

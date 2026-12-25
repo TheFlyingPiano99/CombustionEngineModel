@@ -2,6 +2,7 @@
 #include "engine/engine_scene_state.hpp"
 #include "workshop/canal_water.hpp"
 #include "workshop/launch_hull.hpp"
+#include "workshop/boat_rig.hpp"
 #include <filesystem>
 #include <memory>
 #include <vector>
@@ -33,12 +34,17 @@ struct FishingBoat {
     struct Controls {
         float throttle = 0, steer = 0, trim = 0;
         bool pull = false, kill = false, paddle = false, backPaddle = false;
+        int winch=0;
+        bool lamp=false;
     };
     float x = dockX, y = 0, heading = 1.5707963f, speed = 0, yaw = 0;
     float tilt = .14f, steer = 0, throttle = 0, rpm = 0, spin = 0, pull = 0, time = 0;
     bool aboard = false, ignition = false, adrift = false;
-    struct Tow { Vector3 eye,worldForce; };
-    std::optional<Tow> tow;
+    bool lantern=true,secured=false;
+    BoatRig rig;
+    std::optional<Winch::Tow> tow;
+    struct DeckLoad { Winch::Vec3 eye,worldForce; };
+    std::array<DeckLoad,3> lines{};
     Load load{};
     CanalWater water;
     float inletSpeed = 0;

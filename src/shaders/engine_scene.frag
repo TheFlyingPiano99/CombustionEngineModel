@@ -1179,8 +1179,18 @@ void main() {
         mat2 rotation=mat2(cardGrid.xy,vec2(-cardGrid.y,cardGrid.x));
         vec3 normal=normalize(vec3(rotation*local.xy,local.z));
         vec3 color=mat.rgb/mat.a;
-        float signal=objectCard ? 0. : step(.5,fract(lighting.hallMin.w))==step(0.,worldNormal.x) ? cardGrid.z*detail.a : 0.;
-        color=mix(color,vec3(1.,.045,.012),signal);
+        // The normal atlas alpha carries only the lamp glass mask. The
+        // instance carries live brightness, independent of the captured vehicle.
+        float signal;
+        if(objectCard) {
+            signal=clamp(3.*detail.a*uintBitsToFloat(buildingID),0.,1.);
+            vec3 bulb=cardGrid.z>1.5 ? vec3(1.,.57,.14) :
+                      color.r>2.*color.g ? vec3(1.,.035,.01) : vec3(1.,.83,.5);
+            color=mix(color,bulb,signal);
+        } else {
+            signal=step(.5,fract(lighting.hallMin.w))==step(0.,worldNormal.x) ? cardGrid.z*detail.a : 0.;
+            color=mix(color,vec3(1.,.045,.012),signal);
+        }
         pixel=vec4(paintedSurface(worldPosition,normal,camera.eye.xyz,vec4(color,signal),true),tag);
         return;
     }

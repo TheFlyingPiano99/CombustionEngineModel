@@ -305,7 +305,7 @@ struct VulkanEngineView::Impl {
     std::array<ModelCounts,sun_shadow::levels.size()> sunInstances{};
     std::vector<EngineScene::Instance> casterScratch;
     Vector3 uploadedSun{},uploadedForward{};
-    bool uploadedDriving=false;
+    std::optional<Vector3> uploadedTruckLight;
     // Only collected with --debug-fps. The fence is CPU wait time, not
     // total GPU time: the previous frame runs concurrently with the CPU.
     struct FrameCosts {
@@ -582,8 +582,25 @@ struct VulkanEngineView::Impl {
     navigation::Map chart;
     navigation::CloudForecast globalForecast,regionalForecast;
     bool canNavigate() const { return freeCamera || scene.truck.driving || scene.boat.aboard; }
+    Vector3 vehiclePosition() const {
+        if(scene.truck.driving) return scene.truckPosition();
+        if(scene.boat.aboard) return scene.boatPosition();
+        return {};
+    }
     world::Geodetic chartPosition() const {
-        return scene.locationAt(freeCamera ? freeEye : scene.truck.driving ? scene.truckPosition() : scene.boatPosition());
+        return scene.locationAt(freeCamera ? freeEye : vehiclePosition());
+    }
+    // Streaming is polled after input, before the next scene build.
+    // Use the last resolved boom/glide, not the vehicle or its zoom.
+    Vector3 streamEye() const { return freeCamera ? freeEye : scene.observerPosition(); }
+    Vector2 travelVelocity() const {
+        if(freeCamera) return {freeVelocity.x,freeVelocity.y};
+        const auto velocity=[](const auto& vehicle) {
+            return Vector2Rotate({vehicle.speed,vehicle.sway},vehicle.heading);
+        };
+        if(scene.truck.driving) return velocity(scene.truck);
+        if(scene.boat.aboard) return velocity(scene.boat);
+        return {};
     }
     bool panelCapture = false;
     bool cameraReady = false;
@@ -596,7 +613,7 @@ struct VulkanEngineView::Impl {
     Vector3 cameraUp{0,0,1};
     Rectangle dockButton() const { return {chromeWidth-246,25,232,52}; }
     static constexpr Rectangle spawnButton{102,18,151,34};
-    bool spawnAvailable=false;
+    bool spawnAvailable=false,spawnLaunch=false;
     Rectangle stopCapture() const { return {chromeWidth / 2 + 196, chromeHeight - 82, 100, 34}; }
     Vector2 lastWindowMouse{}, windowMouse{};
     Vector3 rayEye{}, rayForward{}, rayRight{}, rayUp{};
@@ -870,9 +887,8 @@ struct VulkanEngineView::Impl {
                 freeEye = rayEye;
                 freeForward = Vector3Normalize(rayForward);
             } else {
-                freeEye = scene.truck.driving ? scene.truckPosition() : scene.boat.aboard ? scene.boatPosition()
-                                            : Vector3{0, -8.0f * test_stand::unitsPerMeter,
-                                                      3.0f * test_stand::unitsPerMeter};
+                freeEye = scene.truck.driving || scene.boat.aboard ? vehiclePosition() :
+                          Vector3{0,-8.f*test_stand::unitsPerMeter,3.f*test_stand::unitsPerMeter};
                 freeForward = {1, 0, 0};
             }
             freeYaw = std::atan2(freeForward.y, freeForward.x);
@@ -881,6 +897,7 @@ struct VulkanEngineView::Impl {
             cameraReady = true;
         } else {
             scene.returnFromFlight();
+            scene.setObserver(vehiclePosition()); // discard the detached eye before the next stream poll
             cameraReady = false;
             // The boat may have travelled far from the last chase pose.
             if(scene.boat.aboard || scene.truck.driving) cameraMotion={};
@@ -1090,10 +1107,10 @@ struct VulkanEngineView::Impl {
         return true;
     }
 
-    void updateChase(workshop::ChaseCamera& chase,float seconds,bool orbit) {
+    void updateChase(workshop::ChaseCamera& chase,float seconds,float forward_m_s,bool orbit) {
         const auto delta=uiInput.clicked[GLFW_MOUSE_BUTTON_RIGHT] ? Vector2{} :
                          Vector2Subtract(windowMouse,lastWindowMouse);
-        chase.advance(seconds,orbit,delta,uiInput.wheel);
+        chase.advance(seconds,forward_m_s,orbit,delta,uiInput.wheel);
     }
 
 #include "render/winch_hud.inl"
@@ -1119,7 +1136,6 @@ struct VulkanEngineView::Impl {
             cameraMotion={};
             return;
         }
-        updateChase(truckCamera,seconds,orbit);
         Car::Controls controls;
         controls.start=key[KEY_P]; controls.stop=hit[KEY_K];
         controls.throttle=key[KEY_W]; controls.brake=key[KEY_S];
@@ -1131,8 +1147,10 @@ struct VulkanEngineView::Impl {
         controls.park=hit[KEY_SPACE]; controls.refuel=hit[KEY_F] && scene.atTruckBay();
         controls.winch=winding;
         if(hit[GLFW_KEY_G]) scene.toggleNearestCrossing();
+        const float step=drivingClock.advance(seconds);
         const auto start=gui.frameMonitor.debug ? glfwGetTime() : 0.;
-        scene.advanceTruck(drivingClock.advance(seconds),controls);
+        scene.advanceTruck(step,controls);
+        updateChase(truckCamera,step,t.speed,orbit);
         if(gui.frameMonitor.debug) {
             const double cost=1000*(glfwGetTime()-start);
             frameCosts.drivingMs+=cost;
@@ -1182,10 +1200,10 @@ struct VulkanEngineView::Impl {
             chromeHeight-43,controls,14,gold);
     }
 
-    void transferToBoat(bool board, GUI& gui) {
+    void transferToBoat(bool board, GUI& gui,size_t id=0) {
         if (board) {
             boatCamera.resetOrbit();
-            scene.takeControl(EngineScene::FlightTarget::boat);
+            scene.takeControl(EngineScene::FlightTarget::boat,id);
         } else {
             scene.boat.dock();
             scene.fishing.stow();
@@ -1216,9 +1234,9 @@ struct VulkanEngineView::Impl {
             return;
         }
         if (anchor == Anchor::engine) {
-            const auto hit = scene.pickBoat(ray.position,ray.direction);
-            if (hit && *hit < stationDistance) {
-                transferToBoat(true,gui);
+            const auto hit = scene.pickLaunchTarget(ray.position,ray.direction);
+            if (hit && hit->distance < stationDistance) {
+                transferToBoat(true,gui,hit->truckId);
                 return;
             }
         }
@@ -1265,11 +1283,16 @@ struct VulkanEngineView::Impl {
         uiInput.seconds = seconds;
         freeVelocity={}; // Also stop predicting on pause, map open and lost focus.
         if(!scene.truck.driving || freeCamera || mainMenu || chart.open) drivingClock={};
-        if(!scene.truck.driving || freeCamera || mainMenu || chart.open || !cameraReady) {
+        if(mainMenu || chart.open || freeCamera || !cameraReady) {
+            boatCamera.interruptFollow();
+            truckCamera.interruptFollow();
+        }
+        if((!scene.truck.driving && !scene.boat.aboard) || freeCamera || mainMenu || chart.open || !cameraReady) {
             selectingLine=false;
             lineMarkers.clear();
             winding=mouseWinding=0;
         }
+        lineHint=std::max(0.f,lineHint-seconds);
         breakNotice=std::max(0.f,breakNotice-seconds);
         if(seenBreaks!=scene.lineBreaks) {
             seenBreaks=scene.lineBreaks;
@@ -1392,13 +1415,17 @@ struct VulkanEngineView::Impl {
         }
         const bool dockVisible=(scene.truck.driving && scene.atTruckBay()) ||
                                (scene.boat.aboard && !scene.offshoreFrame() && scene.boat.nearDock());
-        const bool winchClick=!freeCamera && cameraReady && scene.truck.driving &&
+        const bool winchClick=!freeCamera && cameraReady && (scene.truck.driving || scene.boat.aboard) &&
                               lineInput(mouse,leftClick,leftHeld);
         if(!winchClick && !freeCamera && leftClick && cameraReady && !cameraMotion.moving() &&
            (scene.truck.driving || scene.boat.aboard) && !(dockVisible && CheckCollisionPointRec(mouse,dockButton()))) {
             const auto ray=pointerRay(windowMouse);
-            const auto hit=scene.pickTruckTarget(ray.position,ray.direction);
-            if(hit && (!scene.truck.driving || !scene.isActiveTruck(hit->truckId))) {
+            auto hit=scene.pickTruckTarget(ray.position,ray.direction);
+            if(hit && scene.truck.driving && scene.isActiveTruck(hit->truckId)) hit.reset();
+            const auto launch=scene.pickLaunchTarget(ray.position,ray.direction);
+            if(launch && !(scene.boat.aboard && scene.isActiveLaunch(launch->truckId)) &&
+               (!hit || launch->distance<hit->distance)) hit=launch;
+            if(hit) {
                 scene.takeControl(hit->target,hit->truckId);
                 glideToSelection(gui,hit->distance);
                 applyCursor();
@@ -1418,18 +1445,18 @@ struct VulkanEngineView::Impl {
             const bool near = !scene.offshoreFrame() && scene.boat.nearDock();
             const bool dock = near && CheckCollisionPointRec(mouse,dockButton());
             if (dock) uiInput.cursor = MOUSE_CURSOR_POINTING_HAND;
-            if (near && ((dock && leftClick) || uiInput.pressed[KEY_ENTER] || uiInput.pressed[KEY_KP_ENTER])) {
+            if (near && ((dock && leftClick && !winchClick) || uiInput.pressed[KEY_ENTER] || uiInput.pressed[KEY_KP_ENTER])) {
                 transferToBoat(false,gui);
                 chromeCapture = true;
             } else {
-                updateChase(boatCamera,seconds,rightHeld);
                 const auto& key = uiInput.keys;
                 const auto& hit = uiInput.pressed;
                 scene.advanceLaunch(seconds, {float(key[KEY_W]-key[KEY_S]),float(key[KEY_A]-key[KEY_D]),
                     float(key[KEY_E]-key[KEY_Q]),hit[KEY_P],hit[KEY_K],key[KEY_R],
-                    key[KEY_R] && (key[KEY_LEFT_SHIFT] || key[KEY_RIGHT_SHIFT])});
-                scene.fishing.advance(seconds,scene.boat.groundSpeed(),hit[KEY_F],hit[KEY_SPACE] || leftClick,
-                                      key[KEY_SPACE] || leftHeld);
+                    key[KEY_R] && (key[KEY_LEFT_SHIFT] || key[KEY_RIGHT_SHIFT]),winding,hit[KEY_L]});
+                updateChase(boatCamera,std::min(seconds,.1f),scene.boat.speed,rightHeld);
+                scene.fishing.advance(seconds,scene.boat.groundSpeed(),hit[KEY_F],hit[KEY_SPACE] || (leftClick && !winchClick),
+                                      key[KEY_SPACE] || (leftHeld && !winchClick));
             }
             applyCursor();
             return {};
@@ -1536,9 +1563,9 @@ struct VulkanEngineView::Impl {
                 if(overlaysVisible && spawnAvailable && CheckCollisionPointRec(mouse,spawnButton)) {
                     uiInput.cursor=MOUSE_CURSOR_POINTING_HAND;
                     if(leftClick && cameraReady) {
-                        if(scene.spawnTruck(freeEye,freeYaw,truckDrawing))
+                        if(spawnLaunch ? scene.spawnBoat(freeEye,freeYaw,stockLaunch) : scene.spawnTruck(freeEye,freeYaw,truckDrawing))
                             glideToSelection(gui,std::max(3*test_stand::unitsPerMeter,
-                                                         Vector3Distance(rayEye,scene.truckPosition())));
+                                                         Vector3Distance(rayEye,vehiclePosition())));
                         applyCursor();
                         return {};
                     }
@@ -1938,7 +1965,10 @@ struct VulkanEngineView::Impl {
             };
             if(cameraReady) {
                 if(scene.truck.driving) drawTruckHud(action);
-                else drawBoatHud(action,caption);
+                else {
+                    drawBoatHud(action,caption);
+                    drawWinch(action);
+                }
             }
         } else {
             const auto nav = navigation();
@@ -1982,9 +2012,10 @@ struct VulkanEngineView::Impl {
                                 : "WORKSHOP / DRAG TO ORBIT  -  SCROLL TO ZOOM";
                 char streamTip[160];
                 if (freeCamera) {
-                    spawnAvailable=cameraReady && !truckDrawing.empty() && !gui.workshopMenuOpen(GUI::WorkshopMenu::world)
-                                   && scene.canSpawnTruck(freeEye,freeYaw);
-                    if(spawnAvailable) button(spawnButton,"SPAWN TRUCK",true,15);
+                    const bool allowSpawn=cameraReady && !gui.workshopMenuOpen(GUI::WorkshopMenu::world);
+                    spawnLaunch=allowSpawn && !stockLaunch.empty() && scene.canSpawnBoat(freeEye,freeYaw);
+                    spawnAvailable=spawnLaunch || (allowSpawn && !truckDrawing.empty() && scene.canSpawnTruck(freeEye,freeYaw));
+                    if(spawnAvailable) button(spawnButton,spawnLaunch ? "SPAWN BOAT" : "SPAWN TRUCK",true,15);
                     const auto geo = scene.locationAt(freeEye);
                     std::snprintf(streamTip, sizeof(streamTip),
                         "FREE CAMERA   M: MAP   N: COMPASS   O: ORBIT   %.5f  %.5f    %.0f M/S    TERRAIN %zu/%zu   MAP %zu   %s   C: RETURN",
@@ -2599,12 +2630,12 @@ struct VulkanEngineView::Impl {
     }
 
     // The frame's light: the lamp where the scene swung it, its shadow camera looking down the shade, the flames.
-    LightingUniform writeLighting() {
+    LightingUniform writeLighting(const view_settings::Scenery& ranges) {
         const auto& light = scene.getLighting();
         LightingUniform u{};
         if(!planetMode) u.immersion=scene.immersion(rayEye);
         auto location=scene.locationAt(rayEye);
-        float altitude=freeCamera ? rayEye.z/test_stand::unitsPerMeter : 0;
+        float altitude=localView(rayEye).altitude_m;
         if(planetMode) {
             // The overview trackball uses Earth-fixed coordinates, 50 units
             // per radius. Use the same physical sky as orbital free flight.
@@ -2643,7 +2674,7 @@ struct VulkanEngineView::Impl {
         // The truck uses the right strip; the lantern's six faces fit
         // side by side below the workshop without a second depth image.
         u.lampAxis = {axis.x, axis.y, axis.z, light.beams.empty() && !light.lantern ? 1.f:.75f};
-        const auto centre=scene.truckPosition();
+        const auto centre=light.beams.empty() ? Vector3{} : light.beams.front().position;
         u.truck={centre.x,centre.y,centre.z,float(light.beams.size())};
         const auto writeBeam=[](BeamUniform& out,const EngineScene::ShadowBeam& beam) {
             const auto p=beam.position;
@@ -2685,12 +2716,10 @@ struct VulkanEngineView::Impl {
         u.wind.z=plantUp;
         u.wind.w=std::sqrt(std::max(0.f,1-plantUp*plantUp));
         u.fadeStart = planetMode ? 0.f : scene.fadeStart();
-        const auto band=terrain::Lod::regional(scene.loadRadius()/test_stand::unitsPerMeter,adaptiveRange.quality());
+        const auto band=terrain::Lod::regional(scene.loadRadius()/test_stand::unitsPerMeter,ranges.quality);
         u.ranges={band.start*test_stand::unitsPerMeter,band.end*test_stand::unitsPerMeter,
                   planetMode ? cameraFar/test_stand::unitsPerMeter : partition.split_m,partition.boundary};
         u.arrivals=scene.buildingFades();
-        auto ranges=scenery;
-        ranges.quality=adaptiveRange.quality();
         u.lod={ranges.quality,planetMode ? altitude+6371000.f : cloudRadius_m,
                weather.valid && !planetMode ? 1.f : 0.f,
                float(std::fmod(scene.weatherSeconds(),2000000.)*(2*std::numbers::pi/2000000.))};
@@ -2702,8 +2731,7 @@ struct VulkanEngineView::Impl {
             u.globalClouds=globalForecast.update(navigation::CloudForecast::region(location,true),chart.weather.fetch);
         if(altitude>1000 && altitude<600000)
             u.regionalClouds=regionalForecast.update(navigation::CloudForecast::region(location,false),chart.weather.fetch);
-        const float horizonRatio=planetMode ? 1.f : freeCamera ?
-            scene_depth::horizon(altitude+u.pole.w)*test_stand::unitsPerMeter/scene.terrainRadius() : 0.f;
+        const float horizonRatio=planetMode ? 1.f : localView(rayEye).horizonRatio();
         u.aerial={float(location.latitude_deg*DEG2RAD),float(location.longitude_deg*DEG2RAD),horizonRatio,
                   std::min(ranges.buildingReach(),scene.buildingRadiusLimit()/test_stand::unitsPerMeter)};
         u.flight={float(aerialOffset/4),float(roofOffset/4),altitude,std::clamp((altitude-55000)/20000,0.f,1.f)};
@@ -3227,16 +3255,17 @@ struct VulkanEngineView::Impl {
         device->unmapMemory(*leafMemory);
     }
 
-    void uploadScenery(const Matrix& viewProjection) {
-        auto ranges=scenery;
-        ranges.quality=adaptiveRange.quality();
+    void uploadScenery(const Matrix& viewProjection,const view_settings::Scenery& ranges) {
         scene.selectScenery(rayEye,ranges,&viewProjection);
         const auto& lantern=scene.getLighting().lantern;
         const auto sun=scene.getLighting().lightDirection;
         const auto bulb=lantern ? lantern->front().position : Vector3{};
         const float slack=4*test_stand::unitsPerMeter;
         constexpr float turnSlack=.05f;
-        if (uploadedInstances==scene.instanceRevision() && uploadedDriving==scene.truck.driving &&
+        const auto& beams=scene.getLighting().beams;
+        const auto truck=beams.empty() ? Vector3{} : beams.front().position;
+        if (uploadedInstances==scene.instanceRevision() && bool(uploadedTruckLight)==!beams.empty() &&
+            (!uploadedTruckLight || Vector3DistanceSqr(*uploadedTruckLight,truck)<slack*slack) &&
             Vector3DistanceSqr(rayForward,uploadedForward)<=turnSlack*turnSlack &&
             (sun.z>0)==(uploadedSun.z>0) && (sun.z<=0 || Vector3DistanceSqr(sun,uploadedSun)<.0001f) &&
             bool(lantern)==bool(uploadedLantern) &&
@@ -3245,7 +3274,8 @@ struct VulkanEngineView::Impl {
         uploadedForward=rayForward;
         if(lantern) uploadedLantern=bulb;
         else uploadedLantern.reset();
-        uploadedDriving=scene.truck.driving;
+        if(beams.empty()) uploadedTruckLight.reset();
+        else uploadedTruckLight=truck;
         beamInstances.fill(0);
         nearOnly.fill(0);
         farOnly.fill(0);
@@ -3285,7 +3315,6 @@ struct VulkanEngineView::Impl {
         };
         // Nested prefixes in the ordinary instance buffer: local lights,
         // then near, middle and far sun. Never read back mapped GPU memory.
-        const auto truck=scene.truckPosition();
         for(size_t i=0;i<modelSizes.size();++i) {
             const auto& batch=scene.instances()[i];
             if(batch.empty()) continue;
@@ -3341,7 +3370,7 @@ struct VulkanEngineView::Impl {
                 else extent=std::max(extent,2*(std::abs(s.x)+std::abs(s.y)+std::abs(s.z)));
             }
             batchDistances[i]={std::sqrt(closest)-extent-slack,std::sqrt(farthest)+extent+slack};
-            const bool local=(uploadedDriving || lantern) && i!=EngineScene::treeCard;
+            const bool local=(uploadedTruckLight || lantern) && i!=EngineScene::treeCard;
             // Grass receives light and shadows in the colour pass only.
             // Leave all its beam and cascade counts at zero, even nearby.
             if(grass || i==EngineScene::leafQuad || (sun.z<=0 && !local) || i==EngineScene::roadStripe ||
@@ -3364,7 +3393,7 @@ struct VulkanEngineView::Impl {
                     const float extent=(sweep ? sweepBound : item.sizeTint.x+item.sizeTint.y)+radius;
                     return std::abs(p.x-source.x)<extent && std::abs(p.y-source.y)<extent;
                 };
-                return (uploadedDriving && nearby(truck,56*test_stand::unitsPerMeter)) ||
+                return (uploadedTruckLight && nearby(truck,56*test_stand::unitsPerMeter)) ||
                        (lantern && nearby(bulb,lantern->front().reach+slack));
             });
             beamInstances[i]=uint32_t(localEnd-first);
@@ -3516,140 +3545,127 @@ struct VulkanEngineView::Impl {
         return createPipeline(target, *target.sceneRenderPass, vertex, fragment, *characterPipelineLayout, inputs, cull);
     }
 
-    CameraPush cameraPush(Matrix& viewProjection) {
-        const double aspect = double(frame->extent.width) / frame->extent.height;
-        constexpr float unit=test_stand::unitsPerMeter;
-        const auto base=partition.boundary==scene_depth::fixed.boundary ? scene_depth::fixed : scene_depth::floating;
-        // A tile can arrive after input but before this frame's draw.
-        if(freeCamera) freeEye.z=std::max(freeEye.z,scene.cameraFloor(freeEye,1));
-        const auto planes=scene_depth::flight(base,freeCamera ? freeEye.z/unit : 0,scene.terrainRadius()/unit,
-                                             .25f/unit,freeCamera ? scene.terrainDatum_m() : 0);
-        if(partition.split_m!=planes.split_m) uploadedInstances=~std::uint64_t{};
-        partition.split_m=planes.split_m;
-        cameraNear=freeCamera ? planes.near_m*unit : .10f;
-        cloudRadius_m=planes.cloudRadius_m;
-        // Keep the entire horizontal fade in front of the clip plane,
-        // with room for vertical relief and depth rounding at sea level.
-        const float reach=std::max(64000.f,1.25f*scene.terrainRadius());
-        if (freeCamera) {
-            const Vector3 up{0, 0, 1};
-            const Vector3 forward = Vector3Normalize(freeForward);
-            rayEye = freeEye;
-            rayForward = forward;
-            rayRight = Vector3Normalize(Vector3CrossProduct(forward, up));
-            if (Vector3Length(rayRight) < 1e-4f) rayRight = {1, 0, 0};
-            rayUp = Vector3CrossProduct(rayRight, forward);
-            rayAspect = float(aspect);
-            cameraUp = up;
-            // eye + forward loses the whole direction at orbital distances.
-            const auto view=MatrixMultiply(MatrixTranslate(-freeEye.x,-freeEye.y,-freeEye.z),
-                                           MatrixLookAt({},forward,up));
-            cameraFar=std::max(reach+std::abs(freeEye.z),planes.far_m*unit);
-            const auto projection = MatrixPerspective(2 * halfFov, aspect, cameraNear, cameraFar);
-            viewProjection = MatrixMultiply(view, projection);
-            cameraReady = true;
-            return {MatrixToFloatV(viewProjection), {freeEye.x, freeEye.y, freeEye.z, 1}};
+    scene_depth::LocalView localView(Vector3 eye) const {
+        constexpr float u=test_stand::unitsPerMeter;
+        return {eye.z/u,scene.terrainDatum_m(),scene.terrainRadius()/u};
+    }
+
+    // Only the pose depends on the mount. Resolve it before building the
+    // scene so its LOD tests see the same eye as the GPU, even mid-glide.
+    void positionCamera(const EngineSceneState<float>& state,const hangar::Hall& hall) {
+        constexpr float units=test_stand::unitsPerMeter;
+        rayAspect=float(frame->extent.width)/frame->extent.height;
+        if(freeCamera) {
+            rayEye=freeEye;
+            cameraUp={0,0,1};
+            cameraReady=true;
+            return;
         }
-        const auto standTarget = previousState.layout ? test_stand::blockCentre_m(*previousState.layout)
-                                                      : LayoutPoint<float>{};
-        if (!anchorAvailable(anchor)) {
-            // What the camera looked at has left the scene: on to the next thing that is there.
-            setAnchor(nextAnchor(anchor));
-        }
-        Vector3 goal = Vector3Scale({standTarget[0], standTarget[1], standTarget[2]}, test_stand::unitsPerMeter);
-        if (anchor == Anchor::engineer) {
-            goal = scene.getEngineerFocus();
-        } else if (anchor == Anchor::obstacle) {
-            goal = scene.getFlowObstacleFocus().value_or(goal);
-        }
-        float distance = zoom / float(std::min(1.0, aspect));
-        Vector3 eye;
-        if (planetMode) {
-            target = {};
-            eye = Vector3Add(target, {distance * std::cos(elevation) * std::cos(azimuth),
-                                      distance * std::cos(elevation) * std::sin(azimuth),
-                                      distance * std::sin(elevation)});
-        } else if (const auto active = station()) {
-            const auto& surface = surfaces[*active];
-            target = surface.center;
-            const auto normal = surface.normal();
-            const float fit = std::max(surface.height, surface.width / float(aspect));
-            distance = fit / (2 * std::tan(halfFov) * 0.83f);
-            const Vector3 direction = Vector3Normalize(Vector3Add(normal, {0, -0.07f, 0.10f}));
-            eye = Vector3Add(target, Vector3Scale(direction, distance));
-        } else {
-            if (!floorDrag) target = cameraReady
-                ? Vector3Lerp(target, goal, 1 - std::exp(-uiInput.seconds / .1f)) : goal;
-            eye = Vector3Add(target, {distance * std::cos(elevation) * std::cos(azimuth),
-                                      distance * std::cos(elevation) * std::sin(azimuth),
-                                      distance * std::sin(elevation)});
-        }
-        // The camera stays under the hangar's roof and inside its walls: it slides in towards the target.
-        if (havePreviousState && !planetMode) {
-            const auto& light = scene.getLighting();
-            const float margin = 0.5f * test_stand::unitsPerMeter;
-            const std::array<float, 3> low{light.hallMin.x + margin, light.hallMin.y + margin,
-                                           light.hallMin.z + 0.3f * test_stand::unitsPerMeter};
-            const std::array<float, 3> high{light.hallMax.x - margin, light.hallMax.y - margin,
-                                            light.hallMax.z - 0.3f * test_stand::unitsPerMeter};
-            const std::array<float, 3> from{target.x, target.y, target.z}, to{eye.x, eye.y, eye.z};
-            float reach = 1;
-            for (int a = 0; a < 3; ++a) {
-                const float run = to[a] - from[a];
-                if (high[a] > low[a] && from[a] > low[a] && from[a] < high[a]) {
-                    if (to[a] > high[a] && run > 0) {
-                        reach = std::min(reach, (high[a] - from[a]) / run);
-                    } else if (to[a] < low[a] && run < 0) {
-                        reach = std::min(reach, (low[a] - from[a]) / run);
-                    }
-                }
-            }
-            eye = Vector3Lerp(target, eye, std::max(reach, 0.05f));
-        }
-        Vector3 up{0,0,1};
-        if(scene.truck.driving) {
-            const float units=test_stand::unitsPerMeter;
+
+        Vector3 eye, up{0,0,1};
+        if(!planetMode && scene.truck.driving) {
             target=Vector3Add(scene.truckPosition(),{0,0,1.22f*units});
-            distance=truckCamera.zoom*units;
-            eye=Vector3Add(target,Vector3Scale(truckCamera.arm(scene.truck.heading),distance));
-            const auto& hall=scene.getLighting();
-            const float wall=hall.hallMin.x-.45f*units;
-            if(scene.workshopVisible() && target.x<wall && eye.x>wall && std::abs(eye.y)<hall.hallMax.y)
+            eye=Vector3Add(target,Vector3Scale(truckCamera.arm(scene.truck.heading),truckCamera.zoom*units));
+            const float wall=(hall.aft_m-.45f)*units;
+            if(scene.workshopVisible() && target.x<wall && eye.x>wall && std::abs(eye.y)<hall.halfWidth_m*units)
                 eye=Vector3Lerp(target,eye,(wall-target.x)/(eye.x-target.x));
             eye.z=std::max(eye.z,scene.cameraFloor(eye,.55f));
             target.z+=truckCamera.focusLift()*Vector3Distance(eye,target);
-        } else if (scene.boat.aboard) {
+        } else if(!planetMode && scene.boat.aboard) {
             const auto& b=scene.boat;
-            // Keep the focus aboard, with a damped fraction of deck roll
-            // on the longer chase boom so it cannot dive through the water.
+            // Keep the focus aboard, with a damped fraction of deck roll.
             const auto mount=b.rotation(.42f);
             up=Vector3Transform({0,0,1},mount);
-            // Include the lowered long-tail drive in the default view.
-            const float aft=std::min(.9f,.38f*scene.boat.shaft);
-            const auto focus=Vector3Transform({-aft,0,.53f},mount);
-            target=Vector3Add(scene.boatPosition(),Vector3Scale(focus,test_stand::unitsPerMeter));
-            distance=boatCamera.zoom*test_stand::unitsPerMeter;
-            const auto arm=Vector3Transform(boatCamera.arm(),mount);
-            eye=Vector3Add(target,Vector3Scale(arm,distance));
-            eye.z=std::max(eye.z,scene.boatPosition().z+.32f*test_stand::unitsPerMeter);
+            const auto boat=scene.boatPosition();
+            const auto focus=Vector3Transform({-std::min(.9f,.38f*b.shaft),0,.53f},mount);
+            target=Vector3Add(boat,Vector3Scale(focus,units));
+            const float distance=boatCamera.zoom*units;
+            eye=Vector3Add(target,Vector3Scale(Vector3Transform(boatCamera.arm(),mount),distance));
+            eye.z=std::max(eye.z,boat.z+.32f*units);
             target.z+=boatCamera.focusLift()*distance;
+        } else {
+            if (!anchorAvailable(anchor)) setAnchor(nextAnchor(anchor));
+            const auto active=station();
+            if (!planetMode && active) {
+                const auto& surface=surfaces[*active];
+                target=surface.center;
+                const float fit=std::max(surface.height,surface.width/rayAspect);
+                const auto direction=Vector3Normalize(Vector3Add(surface.normal(),{0,-.07f,.10f}));
+                eye=Vector3Add(target,Vector3Scale(direction,fit/(2*std::tan(halfFov)*.83f)));
+            } else {
+                if(planetMode) target={};
+                else if(!floorDrag) {
+                    const auto center=state.layout ? test_stand::blockCentre_m(*state.layout) : LayoutPoint<float>{};
+                    Vector3 goal=Vector3Scale({center[0],center[1],center[2]},units);
+                    if(anchor==Anchor::engineer) goal=scene.getEngineerFocus();
+                    if(anchor==Anchor::obstacle) goal=scene.getFlowObstacleFocus().value_or(goal);
+                    target=cameraReady ? Vector3Lerp(target,goal,1-std::exp(-uiInput.seconds/.1f)) : goal;
+                }
+                const float distance=zoom/std::min(1.f,rayAspect);
+                eye=Vector3Add(target,{distance*std::cos(elevation)*std::cos(azimuth),
+                                       distance*std::cos(elevation)*std::sin(azimuth),
+                                       distance*std::sin(elevation)});
+            }
+            // Slide the hangar camera in towards its focus at walls and roof.
+            if(!planetMode) {
+                const std::array<float,3> low{(hall.aft_m+.5f)*units,(-hall.halfWidth_m+.5f)*units,
+                                              (hall.floor_m+.3f)*units};
+                const std::array<float,3> high{(hall.fore_m-.5f)*units,(hall.halfWidth_m-.5f)*units,
+                                               (hall.floor_m+hall.eaves_m-.3f)*units};
+                const std::array<float, 3> from{target.x, target.y, target.z}, to{eye.x, eye.y, eye.z};
+                float reach = 1;
+                for (int a = 0; a < 3; ++a) {
+                    const float run = to[a] - from[a];
+                    if (high[a] > low[a] && from[a] > low[a] && from[a] < high[a]) {
+                        if (to[a] > high[a] && run > 0) {
+                            reach = std::min(reach, (high[a] - from[a]) / run);
+                        } else if (to[a] < low[a] && run < 0) {
+                            reach = std::min(reach, (low[a] - from[a]) / run);
+                        }
+                    }
+                }
+                eye = Vector3Lerp(target, eye, std::max(reach, 0.05f));
+            }
         }
         cameraUp=Vector3Normalize(Vector3Lerp(cameraUp,up,1-std::exp(-uiInput.seconds*12.f)));
-        const auto pose = cameraMotion.advance({eye, target}, uiInput.seconds);
-        eye = pose.eye;
-        target = pose.focus;
-        if(scene.truck.driving) eye.z=std::max(eye.z,scene.cameraFloor(eye,.55f));
-        rayEye = eye;
-        rayForward = Vector3Normalize(Vector3Subtract(target, eye));
-        rayRight = Vector3Normalize(Vector3CrossProduct(rayForward, cameraUp));
-        rayUp = Vector3CrossProduct(rayRight, rayForward);
-        rayAspect = float(aspect);
-        cameraReady = !cameraMotion.moving();
-        const auto view = MatrixLookAt(eye, target, cameraUp);
-        cameraFar = distance + (planetMode ? 1400.f : reach + std::abs(eye.z));
-        const auto projection = MatrixPerspective(2 * halfFov, aspect, 0.10, cameraFar);
-        viewProjection = MatrixMultiply(view, projection);
-        return {MatrixToFloatV(viewProjection), {eye.x, eye.y, eye.z, 1}};
+        const auto pose=cameraMotion.advance({eye,target},uiInput.seconds);
+        rayEye=pose.eye;
+        target=pose.focus;
+        cameraReady=!cameraMotion.moving();
+    }
+
+    CameraPush cameraPush(Matrix& viewProjection) {
+        constexpr float unit=test_stand::unitsPerMeter;
+        // A terrain worker can publish new ground or rebase a flight in build().
+        if(freeCamera) {
+            rayEye=scene.observerPosition();
+            rayEye.z=std::max(rayEye.z,scene.cameraFloor(rayEye,1));
+            freeEye=rayEye;
+        } else if(scene.truck.driving && !planetMode)
+            rayEye.z=std::max(rayEye.z,scene.cameraFloor(rayEye,.55f));
+        rayForward=Vector3Normalize(freeCamera ? freeForward : Vector3Subtract(target,rayEye));
+        rayRight=Vector3Normalize(Vector3CrossProduct(rayForward,cameraUp));
+        if(Vector3Length(rayRight)<1e-4f) rayRight={1,0,0};
+        rayUp=Vector3CrossProduct(rayRight,rayForward);
+
+        const auto base=partition.boundary==scene_depth::fixed.boundary ? scene_depth::fixed : scene_depth::floating;
+        if(planetMode) {
+            // The overview trackball is in miniature Earth units, not the local frame.
+            cameraNear=.10f;
+            cameraFar=Vector3Distance(rayEye,target)+1400.f;
+        } else {
+            const auto planes=localView(rayEye).planes(base,unit);
+            if(partition.split_m!=planes.split_m) uploadedInstances=~std::uint64_t{};
+            partition.split_m=planes.split_m;
+            cameraNear=planes.near_m*unit;
+            cameraFar=planes.far_m*unit;
+            cloudRadius_m=planes.cloudRadius_m;
+        }
+        // Form the orientation at the origin: eye + forward loses precision at long range.
+        const auto view=MatrixMultiply(MatrixTranslate(-rayEye.x,-rayEye.y,-rayEye.z),
+                                       MatrixLookAt({},rayForward,cameraUp));
+        viewProjection=MatrixMultiply(view,MatrixPerspective(2*halfFov,rayAspect,cameraNear,cameraFar));
+        return {MatrixToFloatV(viewProjection),{rayEye.x,rayEye.y,rayEye.z,1}};
     }
 
     // The toon-shaded avatar, then its outlines as inverted hulls.
@@ -3719,21 +3735,31 @@ struct VulkanEngineView::Impl {
                 zoom = anchorZoom(anchor);
             }
         }
+        int width, height;
+        glfwGetFramebufferSize(window.get(), &width, &height);
+        if (width <= 0 || height <= 0) {
+            return;
+        }
+        if (!frame || width != framebufferWidth || height != framebufferHeight) {
+            resize(width, height);
+            if (!frame) {
+                return;
+            }
+        }
         const float diameter = state.propellerDiameter_m > 0 ? state.propellerDiameter_m : 2.1f;
-        const float floor = hangar::hall(state.model, diameter).floor_m;
+        const auto hall = hangar::hall(state.model, diameter);
+        const float floor = hall.floor_m;
         const auto stand = test_stand::layout(state.model);
         surfaces = {workshop::surface(workshop::Station::console, stand, floor),
                     workshop::surface(workshop::Station::desk, stand, floor),
                     workshop::surface(workshop::Station::radio, stand, floor)};
-        scene.setTerrainQuality(adaptiveRange.quality());
-        auto objectRanges=scenery;
-        objectRanges.quality=adaptiveRange.quality();
-        scene.setObjectRanges(objectRanges);
-        scene.setObserver(freeCamera ? freeEye : scene.truck.driving ? scene.truckPosition() :
-                          scene.boat.aboard ? scene.boatPosition() :
-                          cameraReady ? rayEye : Vector3{},freeCamera);
+        positionCamera(state,hall);
+        auto ranges=scenery;
+        ranges.quality=adaptiveRange.quality();
+        scene.setTerrainQuality(ranges.quality);
+        scene.setObjectRanges(ranges);
+        scene.setObserver(planetMode ? Vector3{} : rayEye,freeCamera);
         const auto& vertices = scene.build(state, airflow,uiInput.seconds);
-        if(freeCamera) freeEye=scene.observerPosition();
         const auto built=timing ? glfwGetTime() : 0.;
         const auto propellerStart = uint32_t(scene.getPropellerVertexStart());
         const auto meshCount = uint32_t(scene.getMeshVertexCount());
@@ -3840,17 +3866,6 @@ struct VulkanEngineView::Impl {
         const bool blurring = samples.rotor || samples.internals;
         previousState = state;
         havePreviousState = true;
-        int width, height;
-        glfwGetFramebufferSize(window.get(), &width, &height);
-        if (width <= 0 || height <= 0) {
-            return;
-        }
-        if (!frame || width != framebufferWidth || height != framebufferHeight) {
-            resize(width, height);
-            if (!frame) {
-                return;
-            }
-        }
         const auto waitStart=timing ? glfwGetTime() : 0.;
         check(device->waitForFences(*finished, VK_TRUE, forever), "Wait for Vulkan render");
         const auto waited=timing ? glfwGetTime() : 0.;
@@ -3876,8 +3891,6 @@ struct VulkanEngineView::Impl {
         // Trees use quarter-speed harmonics of the grass gust clock.
         grassPhase=std::fmod(grassPhase+uiInput.seconds*(1.9f+.48f*std::hypot(east,north)),8.f*PI);
         camera.grassWind={east,north,grassPhase,test_stand::unitsPerMeter};
-        auto ranges=scenery;
-        ranges.quality=adaptiveRange.quality();
         const float reach=ranges.grassReach();
         camera.grassVehicle={0,0,reach,0};
         if(!planetMode && scene.activeTruckVisible()) {
@@ -3888,7 +3901,7 @@ struct VulkanEngineView::Impl {
         const auto selectionStart=timing ? glfwGetTime() : 0.;
         const auto beforeSelection=uploadedInstances;
         if (!planetMode) {
-            uploadScenery(viewProjection);
+            uploadScenery(viewProjection,ranges);
             uploadLeaves(data.paused ? 0.f : uiInput.seconds,{east,north});
         }
         if(timing) {
@@ -4055,7 +4068,7 @@ struct VulkanEngineView::Impl {
         }
         const auto cameraStages = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment;
         refreshPlants();
-        const auto lighting=writeLighting();
+        const auto lighting=writeLighting(ranges);
         uint32_t bedCount=0;
         if(lighting.immersion.y>0) {
             const auto& bed=scene.submergedBed(rayEye);
@@ -4232,7 +4245,7 @@ struct VulkanEngineView::Impl {
             command->bindPipeline(vk::PipelineBindPoint::eGraphics,*frame->pipeline);
             command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics,*pipelineLayout,0,lightingSet,{});
             command->bindVertexBuffers(0,*vertexBuffer,vk::DeviceSize(0));
-            setRange(*pipelineLayout,far,!planetMode && (freeCamera || scene.truck.driving || scene.boat.aboard));
+            setRange(*pipelineLayout,far,!planetMode);
             if(far && scene.workshopDetailed() && Vector3Length(rayEye)+60*test_stand::unitsPerMeter<split) {
                 // A distant workshop shell can straddle the depth split.
                 const auto first=uint32_t(scene.boatCasterStart());
@@ -4416,7 +4429,7 @@ struct VulkanEngineView::Impl {
         const vk::PresentInfoKHR present(1, &*frame->rendered[index], 1, &*frame->swapchain, &index);
         const auto presentation = queue.presentKHR(&present);
         if (presentation == vk::Result::eSuccess || presentation == vk::Result::eSuboptimalKHR) {
-            if(planetMode || (freeCamera && freeEye.z>80000*test_stand::unitsPerMeter)) adaptiveRange.restartWindow();
+            if(planetMode || localView(rayEye).altitude_m>=scene_depth::LocalView::space_m) adaptiveRange.restartWindow();
             else adaptiveRange.presented(scenery.minimumFps);
             if(gui.frameMonitor.presented() && timing) {
                 const double n=frameCosts.frames;
@@ -4495,13 +4508,13 @@ void VulkanEngineView::setMapPreload(std::size_t loaded, std::size_t total) {
 bool VulkanEngineView::inFreeCamera() const { return impl->freeCamera; }
 spatial::LaunchSound VulkanEngineView::launchSound() const {
     const auto& t=impl->scene.truck;
-    if(t.driving && t.ignition && impl->scene.activeTruckVisible() && impl->scene.truckInFrame()) {
+    if((!impl->scene.boat.aboard || !impl->scene.boat.ignition) && t.ignition && impl->scene.activeTruckVisible() && impl->scene.truckInFrame()) {
         auto p=Vector3Scale(impl->scene.truckPosition(),1.f/test_stand::unitsPerMeter);
         return {{p.x+Car::pipeEnd*std::cos(t.heading),p.y+Car::pipeEnd*std::sin(t.heading),p.z+.51f},
                 t.rpm*4/60,t.throttle};
     }
     const auto& boat=impl->scene.boat;
-    if (!boat.aboard || !boat.ignition || !impl->scene.launchVisible() || remoteFlight()) return {};
+    if (!boat.ignition || !impl->scene.launchVisible() || remoteFlight()) return {};
     const auto centre=Vector3Scale(impl->scene.boatPosition(),1.f/test_stand::unitsPerMeter);
     const auto source=Vector3Add(centre,Vector3Transform(boat.motorPosition(),boat.rotation()));
     return {{source.x,source.y,source.z},
@@ -4509,18 +4522,19 @@ spatial::LaunchSound VulkanEngineView::launchSound() const {
 }
 
 spatial::WinchSound VulkanEngineView::winchSound(const spatial::Listener& listener) const {
-    const auto& t=impl->scene.truck;
+    const auto& scene=impl->scene;
     spatial::WinchSound sound{};
-    sound.breaks=impl->scene.lineBreaks;
-    if(!t.driving || impl->mainMenu || impl->freeCamera || !impl->scene.truckInFrame() ||
-       !glfwGetWindowAttrib(impl->window.get(),GLFW_FOCUSED)) return sound;
-    const auto p=t.anchor(Winch::drum).position;
+    sound.breaks=scene.lineBreaks;
+    if((!scene.boat.aboard && (!scene.truck.driving || !scene.truckInFrame())) ||
+       impl->mainMenu || impl->freeCamera || !glfwGetWindowAttrib(impl->window.get(),GLFW_FOCUSED)) return sound;
+    const auto p=scene.winchSource().position;
+    const auto& w=scene.activeWinch();
     const auto eye=Vector3Scale(impl->cameraMotion.listener().eye,1.f/test_stand::unitsPerMeter);
     // Remote flight's listener can be in workshop coordinates.
     sound.position={listener.eye[0]+(p.x-eye.x),listener.eye[1]+(p.y-eye.y),listener.eye[2]+(p.z-eye.z)};
-    sound.running=t.winch.connected() && t.winch.current>.1f;
-    sound.rate=t.winch.rate;
-    sound.load=std::min(1.f,t.winch.current/400.f);
+    sound.running=w.connected() && w.current>.1f;
+    sound.rate=w.rate;
+    sound.load=std::min(1.f,w.current/400.f);
     return sound;
 }
 
@@ -4654,6 +4668,7 @@ void VulkanEngineView::setMapWindow(const world::MapWindow& maps,const world::Ma
 }
 void VulkanEngineView::setChartSource(world::TileStreamService::Fetcher fetch,world::WeatherService::Fetcher weather) {
     impl->chart.fetch=std::move(fetch);
+    impl->scene.setCurrentSource(weather);
     impl->chart.weather.fetch=std::move(weather);
 }
 world::TerrainTile VulkanEngineView::decodeElevationTile(world::TileKey tile, const std::string& png) {
@@ -4671,69 +4686,35 @@ void VulkanEngineView::evictTerrainTiles(const std::vector<world::TileKey>& visi
 }
 bool VulkanEngineView::terrainCalibrated() const { return impl->scene.terrainCalibrated(); }
 world::Geodetic VulkanEngineView::terrainCenter() const {
-    if (impl->freeCamera) return impl->scene.locationAt(impl->freeEye);
-    if (impl->scene.truck.driving) return impl->scene.locationAt(impl->scene.truckPosition());
-    if (impl->scene.boat.aboard) return impl->scene.locationAt(impl->scene.boatPosition());
-    return workshopLocation();
+    return impl->planetMode ? workshopLocation() : impl->scene.locationAt(impl->streamEye());
 }
-terrain::Lod VulkanEngineView::streamingLod() const {
-    return terrain::Lod::forQuality(impl->adaptiveRange.quality());
-}
-float VulkanEngineView::buildingRange_m() const {
+VulkanEngineView::StreamingView VulkanEngineView::streamingView() const {
+    StreamingView result{};
+    result.center=terrainCenter();
+    result.lod=terrain::Lod::forQuality(impl->adaptiveRange.quality());
     auto ranges=impl->scenery;
-    ranges.quality=streamingLod().preloadScale();
-    return ranges.buildingReach();
-}
-float VulkanEngineView::horizontalFlightSpeed_m_s() const {
-    return impl->freeCamera ? std::hypot(impl->freeVelocity.x,impl->freeVelocity.y) : 0.f;
-}
-std::optional<world::Geodetic> VulkanEngineView::terrainLookahead() const {
-    if(impl->planetMode) return {};
-    if(impl->freeCamera) {
-        const auto speed=horizontalFlightSpeed_m_s();
-        if(speed<=0) return {};
-        // Predict about one round trip at cruise speed, inside the horizon.
-        const float reach=.55f*impl->scene.terrainRadius()/test_stand::unitsPerMeter;
-        const float lead=std::min({3.f*speed,std::max(1800.f,.4f*speed),reach});
-        return impl->scene.locationAt(Vector3Add(impl->freeEye,
-            Vector3Scale(impl->freeVelocity,test_stand::unitsPerMeter*lead/speed)));
+    ranges.quality=result.lod.preloadScale();
+    result.buildingRange_m=ranges.buildingReach();
+    if(impl->planetMode) {
+        result.distance_m=result.aerialAltitude_m=10'000'000;
+        result.space=true;
+        return result;
     }
-    const auto& scene=impl->scene;
-    const auto predict=[&](Vector3 p,const auto& vehicle) -> std::optional<world::Geodetic> {
-        const float speed=std::hypot(vehicle.speed,vehicle.sway);
-        if(speed<.5f) return {};
-        const float c=std::cos(vehicle.heading),s=std::sin(vehicle.heading);
-        const float lead=std::min(12.f,350.f/speed)*test_stand::unitsPerMeter;
-        p.x+=lead*(c*vehicle.speed-s*vehicle.sway);
-        p.y+=lead*(s*vehicle.speed+c*vehicle.sway);
-        return scene.locationAt(p);
-    };
-    if(scene.truck.driving) return predict(scene.truckPosition(),scene.truck);
-    if(scene.boat.aboard) return predict(scene.boatPosition(),scene.boat);
-    return {};
+    constexpr float u=test_stand::unitsPerMeter;
+    const auto eye=impl->streamEye();
+    const auto view=impl->localView(eye);
+    result.distance_m=view.groundDistance_m([&]{return impl->scene.terrainHeightAt(eye)/u;});
+    result.aerialAltitude_m=view.aerialAltitude_m();
+    result.space=result.distance_m>=scene_depth::LocalView::space_m;
+    const auto velocity=impl->travelVelocity();
+    result.speed_m_s=std::hypot(velocity.x,velocity.y);
+    if(!result.space && result.speed_m_s>0) {
+        const float lead=u*view.lookahead_m(result.speed_m_s)/result.speed_m_s;
+        result.ahead=impl->scene.locationAt({eye.x+lead*velocity.x,eye.y+lead*velocity.y,eye.z});
+    }
+    return result;
 }
 void VulkanEngineView::setTerrainLod(int lod) { impl->scene.setTerrainLod(lod); }
-double VulkanEngineView::aerialAltitude_m() const {
-    if(impl->planetMode) return 10'000'000.;
-    if(!impl->freeCamera) return 0.;
-    // Prime the spherical clipmaps before the horizon reaches the local
-    // mesh fade. A camera just above a mountain can already see very far.
-    constexpr float unit=test_stand::unitsPerMeter;
-    const float h=impl->freeEye.z/unit+impl->scene.terrainDatum_m();
-    return scene_depth::horizon(h)*unit>=.5f*impl->scene.terrainRadius() ? h : 0.;
-}
-double VulkanEngineView::terrainCameraDistance_m() const {
-    if (impl->freeCamera) {
-        const auto eye=impl->freeEye;
-        if(eye.z>12000*test_stand::unitsPerMeter) return eye.z/test_stand::unitsPerMeter;
-        const float ground=impl->scene.terrainHeightAt(eye);
-        return std::max(double((eye.z-ground)/test_stand::unitsPerMeter),1.0);
-    }
-    if(impl->scene.truck.driving) return impl->truckCamera.zoom;
-    if(impl->scene.boat.aboard && !impl->planetMode) return impl->boatCamera.zoom;
-    return impl->planetMode ? 10'000'000.0
-                            : std::max(1.0, double(impl->zoom / test_stand::unitsPerMeter));
-}
 void VulkanEngineView::setPlanetOverview(bool enabled) { impl->setPlanetMode(enabled); }
 void VulkanEngineView::togglePlanetOverview() { impl->setPlanetMode(!impl->planetMode); }
 bool VulkanEngineView::planetOverview() const { return impl->planetMode; }

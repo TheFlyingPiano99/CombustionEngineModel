@@ -55,24 +55,19 @@ void EngineScene::returnFromFlight() {
 }
 
 void EngineScene::leaveTruck() {
-    disconnectWinch();
     truck.parkedClearance=truck.body.z-truckSurface(truck.x,truck.y).height;
     truck.leave();
 }
 
 void EngineScene::parkTruck() {
-    disconnectWinch();
-    if(activeTruck) {
-        truck.parking=true;
-        switchTruck(0);
-    }
-    else truck.park();
-    fleet[0].mesh.clear();
-    barrierCenter.reset();
+    if(!truck.driving) return;
+    truck.parking=true;
+    takeControl(FlightTarget::hangar);
 }
 
 void EngineScene::recoverTruck() {
-    disconnectWinch();
+    if(truck.incoming) releaseLine(truck.incoming->source);
+    releaseLine({Kind::truck,activeTruck});
     truck.park();
     if(activeTruck) {
         auto& slot=fleet[activeTruck];
@@ -97,9 +92,10 @@ planar_contact::Barrier parkedBody(Vector2 p,float heading,float floor) {
 }
 
 void EngineScene::truckBarriers(Vector2 center,std::optional<size_t> exclude) {
+    for(auto p:posts) if(std::hypot(p.x-center.x,p.y-center.y)<18)
+        barriers.push_back({p.x,p.y,p.z-1,1,0,.135f,.135f,1.25f,0});
     for(size_t id=0;id<fleet.size();++id) {
         if(id==exclude) continue;
-        if(truck.winch.target.kind==Winch::Kind::truck && truck.winch.target.id==id) continue;
         const auto p=truckLocal(id);
         const float reach=24+(truck.winch.connected() ? Winch::limit : 0);
         if(!p || Vector2DistanceSqr(center,*p)>reach*reach) continue;
@@ -110,9 +106,9 @@ void EngineScene::truckBarriers(Vector2 center,std::optional<size_t> exclude) {
 
 // Rendering and simulation share the same 3D distance and adaptive
 // thresholds. A billboard retains its exact state; no elapsed time is banked.
-bool EngineScene::boatInMeshRange(Vector3 eye) const {
-    if(planetOverview || remoteFlight() || !boat.layout) return false;
-    const auto distance=Vector3Distance(eye,boatPosition());
+bool EngineScene::boatInMeshRange(Vector3 eye,const Launch& b) const {
+    if(planetOverview || remoteFlight() || !b.layout) return false;
+    const auto distance=Vector3Distance(eye,boatPosition(b));
     return distance<=cameraRadius() && distance<objectRanges.transition(260)*unitsPerMeter;
 }
 
@@ -123,48 +119,27 @@ bool EngineScene::truckInMeshRange(Vector3 eye,Vector3 position) const {
 
 void EngineScene::advanceUncontrolled(float seconds,Vector3* freeEye) {
     if(!(seconds>0) || planetOverview) return;
-    if(freeEye) observeLaunch(seconds,*freeEye); // may rebase both the launch and the eye
+    const auto playerAtOtherEnd=[&](Hook target) {
+        return (target.kind==Kind::boat && launchAt(target.id).aboard) ||
+               (target.kind==Kind::truck && truckAt(target.id).driving);
+    };
+    if(freeEye && boat.aboard && pairAwake({Kind::boat,activeLaunch},*freeEye))
+        observeLaunch(seconds,*freeEye);
     const auto eye=freeEye ? *freeEye : observer;
-    // Towed bodies are integrated in the tug's substeps instead. An
-    // uncrewed boat must never rebase the active vehicle's world frame.
-    if(boat.adrift && !boat.tow && boatInMeshRange(eye) && mappedWater(boatDatumX()+boat.x,boat.y).has_value())
-        advanceLaunch(seconds,{});
+    for(size_t id=0;id<launches.size();++id) {
+        const auto& b=launchAt(id);
+        const Hook v{Kind::boat,id};
+        if(b.adrift && !b.tow && !playerAtOtherEnd(b.rig.winch.target) && pairAwake(v,eye))
+            advancePair(v,seconds);
+    }
     for(size_t id=0;id<fleet.size();++id) {
-        auto& t=id==activeTruck ? truck : *fleet[id].parked;
-        if(!t.coasting || (truck.winch.target.kind==Winch::Kind::truck && truck.winch.target.id==id)) continue;
-        const auto p=truckLocal(id);
-        if(!p || (id && terrainGrid.empty()) || !truckInMeshRange(eye,meters(p->x,p->y,t.body.z))) continue;
-        const auto surface=[&](float x,float y){return truckSurface(x,y,t.body.z);};
-        refreshBarriers(*p,false,id);
-        // Rebase once on returning to this truck's map, not every frame.
-        const float dx=p->x-t.x,dy=p->y-t.y;
-        if(std::hypot(dx,dy)>.01f) {
-            t.x=p->x;
-            t.y=p->y;
-            if(t.water) t.water->translate(dx,dy);
-            if(t.parkedClearance) t.translateGround(surface(t.x,t.y).height+*t.parkedClearance-t.body.z);
-        }
-        const Car::WaterEnvironment water{boat.water,boatDatumX(),
-            [&](float x,float y){return mappedCoverage(x,y).value_or(0.f);},
-            [&](float x,float y){return terrainHeightAt(meters(x,y,0))/unitsPerMeter;}};
-        t.advance(seconds,{},surface,{},&water,barriers,tracks.nearby(*p));
-        t.parkedClearance=t.body.z-surface(t.x,t.y).height;
-        if(id) fleet[id].site=locationAt(meters(t.x,t.y,t.body.z));
-        fleet[id].mesh.clear();
-        shakeTree(t.vegetationImpact);
+        const auto& t=truckAt(id);
+        const Hook v{Kind::truck,id};
+        if(t.coasting && !t.incoming && !playerAtOtherEnd(t.winch.target) && (!id || !terrainGrid.empty()) &&
+           pairAwake(v,eye)) advancePair(v,seconds);
     }
-    if(freeEye && truck.driving && truckInFrame() && truckInMeshRange(eye,truckPosition())) {
-        // A taut line couples the two bodies. Sleep the whole assembly
-        // rather than stretching the line against a frozen endpoint.
-        const auto hook=truck.winch.target;
-        bool awake=true;
-        if(hook.kind==Winch::Kind::boat) awake=boatInMeshRange(eye);
-        if(hook.kind==Winch::Kind::truck) {
-            const auto& t=*fleet[hook.id].parked;
-            awake=truckInMeshRange(eye,meters(t.x,t.y,t.body.z));
-        }
-        if(awake) advanceTruck(seconds,{});
-    }
+    if(freeEye && truck.driving && truckInFrame() && pairAwake({Kind::truck,activeTruck},eye))
+        advanceTruck(seconds,{});
 }
 
 // Use the same projected land and shoreline as driving. The centre, full
@@ -245,6 +220,18 @@ bool EngineScene::spawnTruck(Vector3 eye,float heading,const std::filesystem::pa
 
 void EngineScene::buildTrucks(Mesh& mesh) {
     constexpr float u=unitsPerMeter;
+    // Eight fixed shadow tiles: prefer the nearest illuminated truck.
+    beamTruck.reset();
+    float closest=std::numeric_limits<float>::max();
+    for(size_t id=0;id<fleet.size();++id) {
+        const auto& t=truckAt(id);
+        if(std::ranges::none_of(t.bulbs,[](const auto& b){return b.light>=.003f;})) continue;
+        const auto p=truckLocal(id);
+        if(!p) continue;
+        const auto pos=meters(p->x,p->y,t.body.z);
+        const float d=Vector3DistanceSqr(observer,pos);
+        if(d<closest && truckInMeshRange(observer,pos)) { closest=d; beamTruck=id; }
+    }
     const auto pad=meters(Car::homeX,Car::homeY,0);
     if(detailedWorkshop && truckInMeshRange(observer,pad) && (activeTruck || truck.engine)) {
         const float h=terrainHeightAt(pad);
@@ -274,12 +261,13 @@ void EngineScene::buildTrucks(Mesh& mesh) {
             t.y=p->y;
             if(t.water) t.water->translate(dx,dy);
             // Preserve clearance, including during a jump or while submerged.
+            t.winch.translate({dx,dy,truckDatum_m-terrainDatum_m()});
             t.translateGround(truckDatum_m-terrainDatum_m());
             truckFlightOrigin=flightFrame ? std::optional{flightFrame->origin()} : std::nullopt;
             truckExhaustLines={};
             barrierCenter.reset();
         }
-        const bool towing=truck.winch.target.kind==Winch::Kind::truck && truck.winch.target.id==id;
+        const bool towing=t.incoming.has_value();
         const float floor=t.driving || t.coasting || towing ? t.body.z : truckSurface(p->x,p->y).height+t.parkedClearance.value_or(0);
         const auto pos=meters(p->x,p->y,floor);
         const float distance=Vector3Distance(observer,pos);
@@ -304,28 +292,24 @@ void EngineScene::buildTrucks(Mesh& mesh) {
             truckGlass.insert(truckGlass.end(),slot.panes.begin(),slot.panes.end());
         } else release();
         if(!captures[truckCard-hangarCard]) {
-            if(first<mesh.size()) capture(truckCard,std::span(mesh).subspan(first),pos,t.heading);
-            else {
-                Mesh snapshot,panes;
-                buildTruck(snapshot,t,panes);
-                capture(truckCard,snapshot,pos,t.heading);
-                lighting.beams.clear();
-            }
+            Mesh snapshot,panes;
+            buildTruck(snapshot,t,panes,true);
+            capture(truckCard,snapshot,pos,t.heading);
         }
         truckDraws.push_back({id,first,mesh.size(),glassFirst,truckGlass.size(),pos,t.heading,{}});
+        if(first<mesh.size() && t.winch.connected()) buildWinch(mesh,t.winch,t.anchor(Winch::fairlead).position);
     }
-    if(detailedTruck && truck.winch.connected()) buildCable(mesh);
     truckEnd=mesh.size();
 }
 
-bool EngineScene::selectTruckCards(Vector3 eye,float reach) {
-    const auto& src=captures[truckCard-hangarCard];
-    auto& batch=batches[truckCard];
+bool EngineScene::selectVehicleCards(Vector3 eye,float reach,SceneryLod card) {
+    const auto& src=captures[card-hangarCard];
+    auto& batch=batches[card];
     size_t count=0;
     bool changed=false;
-    for(auto& draw:truckDraws) {
+    for(auto& draw:card==boatCard ? boatDraws : truckDraws) {
         draw.cardCentre.reset();
-        if(draw.id==activeTruck && truckInFrame()) {
+        if(card==truckCard && draw.id==activeTruck && truckInFrame()) {
             draw.position=truckPosition();
             draw.heading=truck.heading;
         }
@@ -338,8 +322,13 @@ bool EngineScene::selectTruckCards(Vector3 eye,float reach) {
         }
         auto& item=batch[count++];
         const auto old=item.positionAngle;
-        if(changed || old.x!=p.x || old.y!=p.y || old.z!=p.z || old.w!=draw.heading) {
-            item=Instance{{p.x,p.y,p.z,draw.heading},{src->radius,src->halfHeight,0,0}};
+        float emission=0;
+        if(card==boatCard) emission=launchAt(draw.id).lantern ? 1.f : 0.f;
+        else for(const auto& bulb:truckAt(draw.id).bulbs)
+            if(bulb.kind==Car::Lamp::head || bulb.kind==Car::Lamp::tail)
+                emission=std::max(emission,bulb.light);
+        if(item.sizeTint.z!=emission || changed || old.x!=p.x || old.y!=p.y || old.z!=p.z || old.w!=draw.heading) {
+            item=Instance{{p.x,p.y,p.z,draw.heading},{src->radius,src->halfHeight,emission,0}};
             changed=true;
         }
     }

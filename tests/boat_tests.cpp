@@ -52,6 +52,33 @@ void testFishing() {
 
 void testWater() {
     {
+        workshop::CanalWater flow({0,0});
+        flow.follow(0,0);
+        flow.updateCurrent(0,0,[](float,float){return Vector2{1.5f,-.5f};});
+        flow.advance(.5f);
+        flow.follow(2,-1);
+        const auto water=flow.resolved(2,-1);
+        require(water.u==1.5f && water.v==-.5f && water.height==0 &&
+                flow.sample(2,-1).u==0 && flow.surfaceCell(0,0).u==1.5f,
+                "Uniform inflow must survive damping and grid shifts without creating a wake");
+        flow.displace(2,-1,.0005f);
+        flow.advance(.1f);
+        float mass=0,east=0,north=0;
+        for(int j=0;j<flow.side;++j) for(int i=0;i<flow.side;++i) {
+            const float h=flow.disturbanceCell(i,j).height;
+            mass+=h;
+            east+=h*(flow.left()+i*flow.dx-2);
+            north+=h*(flow.bottom()+j*flow.dx+1);
+        }
+        require(mass>0 && std::abs(east/mass-.15f)<.015f && std::abs(north/mass+.05f)<.015f,
+                "The disturbance must drift downstream, not just report current in a velocity getter");
+        flow.setBanks([](float x,float){return x>2 ? 0.f : 1.f;});
+        require(flow.surfaceCell(36,28).u==0,"Dry cells cannot carry a prescribed current");
+        flow.updateCurrent(2,-1,[](float,float){return Vector2{-1,0};});
+        flow.advance(.1f);
+        require(flow.current().x>0 && flow.current().x<1.5f,"Forecast updates must blend, not snap");
+    }
+    {
         workshop::CanalWater calm;
         calm.follow(0,0);
         calm.weather(1800000000.,true,workshop::Breeze{0,0});
@@ -145,6 +172,15 @@ int main(int argc,char** argv) try {
     testWater();
     Boat b;
     auto d=engine_document::load<float>(argv[1]);
+    {
+        Boat drifting;
+        drifting.install(d);
+        drifting.board();
+        drifting.water.weather(0,true,workshop::Breeze{0,0});
+        drifting.water.updateCurrent(0,0,[](float,float){return Vector2{0,1.2f};});
+        for(int i=0;i<25;++i) drifting.advance(.02f,{});
+        require(drifting.y>.01f && drifting.speed>0,"A northward current should carry the unpowered launch");
+    }
     {
         Boat reverse;
         reverse.install(d);
@@ -242,6 +278,35 @@ int main(int argc,char** argv) try {
         require(coast.load.wet==0 && coast.rpm==0 && crest>.001f && trough<-.001f,
                 "The hull alone must produce a bow wave and drawdown with the screw dry");
     }
+    {
+        using Rig=workshop::BoatRig;
+        using State=Rig::Rope::State;
+        Rig rig;
+        const Winch::End bow{{0,0,1},{}};
+        auto& a=rig.anchor;
+        a.start(bow,Rig::eyes[0],{0,0,-5},false);
+        for(int i=0;i<800;++i) a.step(.008f,bow,false,{});
+        require(a.state==State::holding && std::abs(a.tip.z+5)<.001f &&
+                a.line.paid>6 && a.line.paid<6.1f,"Anchor sinks, lands and takes up only slack");
+        const auto paid=a.line.paid;
+        const auto pull=a.step(.008f,{{2,0,1},{}},false,{});
+        require(pull.x<0 && a.line.paid==paid,"Fixed rode resists drift without more payout");
+        auto& m=rig.mooring;
+        m.start(bow,Rig::eyes[2],{4,0,1},true);
+        m.step(.008f,bow,true,{});
+        require(m.tip.z>bow.position.z && m.tip.x>0,"Hook begins on a ballistic arc");
+        Winch::Vec3 force{};
+        for(int i=0;i<175;++i) force=m.step(.008f,bow,true,{});
+        require(m.state==State::hauling && m.tip.x==4 && force.x>0 && a.line.connected(),
+                "Caught hook draws the cleat toward the post independently of the anchor");
+        a.start(bow,Rig::eyes[0],{0,0,-60},false);
+        for(int i=0;i<5000 && a.deployed();++i) {
+            a.step(.008f,bow,false,{});
+            require(a.line.paid<=Rig::anchorLength && a.state!=State::holding,
+                    "No fictitious bottom beyond the end of the rode");
+        }
+        require(!a.deployed(),"Recover the anchor if the bed is out of reach");
+    }
     const auto empty=b.hull;
     {
         auto heavy=d;
@@ -318,6 +383,12 @@ int main(int argc,char** argv) try {
     require(idle.hull.mass<fullMass,"Fuel consumed by the marine engine must leave the boat's mass budget");
     require(minRoll<0 && maxRollAtIdle>0 && maxRollAtIdle-minRoll<.2f &&
             idle.water.time>14,"Elastic engine twist and live CFD must take over after boarding");
+    idle.leave();
+    const float uncrewedTime=idle.time;
+    idle.advance(.02f,{});
+    require(idle.ignition && idle.rpm>500 && idle.time>uncrewedTime && idle.lantern,
+            "The launch idles with the lantern burning after leaving the helm");
+    idle.board();
     // A heavier stern changes the still-water equilibrium. Isolate wave
     // response from settling, engine vibration and that static trim.
     const auto motion=[&](workshop::Breeze wind) {
@@ -382,8 +453,11 @@ int main(int argc,char** argv) try {
     b.x=Boat::dockX; b.y=Boat::dockRadius-.1f;
     require(b.nearDock(),"Mooring must be available on approach without a hidden speed gate");
     b.dock();
-    require(!b.aboard && !b.ignition && b.rpm==0,"Secure launch and stop engine");
-    require(!b.groundSpeed() && !b.roll && !b.pitch && !b.heave && !b.yaw,"Dock clears residual motion");
+    require(!b.aboard && b.secured && b.ignition && b.rpm>0,"Dock lines secure the boat without cutting the engine");
+    const auto dockTime=b.time;
+    b.advance(.02f,{});
+    require(b.time>dockTime && !b.groundSpeed() && !b.yaw,"Docked engine runs without drifting");
+    b.moor();
     const auto originalYaw=b.hull.yawInertia;
     d.propeller.bladeCount=4;
     d.hubX_m=2;

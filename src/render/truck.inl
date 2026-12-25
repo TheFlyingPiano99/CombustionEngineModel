@@ -121,53 +121,52 @@ Vector3 tailpipeRim(size_t bank) {
 constexpr float tailpipeRadius=.031f;
 }
 
+Car::WaterEnvironment EngineScene::truckWater() {
+    return {boat.water,boatDatumX(),
+        [this](float x,float y){return mappedCoverage(x,y).value_or(0.f);},
+        [this](float x,float y){return terrainHeightAt(meters(x,y,0))/unitsPerMeter;},
+        [this](float x,float y){return currentAt(x,y);}};
+}
+
 void EngineScene::advanceTruck(float seconds,Car::Controls keys) {
-    // Returning from a distant search may still be rebuilding this frame.
     if(!truck.driving || !truckInFrame() || (activeTruck && terrainGrid.empty())) return;
-    refreshBarriers({truck.x,truck.y},false);
-    const auto air=weather.valid ? weather.atmosphere() : Atmosphere{};
-    const Car::WaterEnvironment water{boat.water,boatDatumX(),
-        [&](float x,float y){return mappedCoverage(x,y).value_or(0.f);},
-        [&](float x,float y){return terrainHeightAt(meters(x,y,0))/unitsPerMeter;}};
-    const float before=truck.time;
-    const auto target=truck.winch.target;
-    Car::Tow tow;
-    if(target.kind==Winch::Kind::truck) tow.other=fleet[target.id].parked.get();
-    const auto surface=[&](float x,float y){return truckSurface(x,y);};
-    const bool fine=tracks.nearby({truck.x,truck.y});
-    const auto breaks=truck.winch.snaps;
-    if(target.kind==Winch::Kind::boat) {
-        // Keep the light hull's feedback closely coupled to the steel
-        // line. Integrate the equal/opposite impulse on the launch clock.
-        float remaining=std::min(seconds,.065f);
-        while(remaining>0) {
-            const float dt=std::min(remaining,.008f);
-            tow={};
-            tow.boat=winchEndpoint(target);
-            truck.advance(dt,keys,surface,air,&water,barriers,fine,&tow);
-            if(tow.elapsed>0 && boat.tow) {
-                const auto f=tow.boatImpulse*(1/tow.elapsed);
-                boat.tow->worldForce={f.x,f.y,f.z};
-                advanceLaunch(tow.elapsed,{});
-            }
-            keys.shift=0;
-            keys.lamp=keys.range=keys.toggleAssist=keys.park=false;
-            remaining-=dt;
+    advancePair({Kind::truck,activeTruck},seconds,keys);
+}
+
+void EngineScene::stepTruck(size_t id,float seconds,Car::Controls keys) {
+    auto& t=truckAt(id);
+    const auto surface=[&](float x,float y){return truckSurface(x,y,t.body.z);};
+    if(!t.driving && id) {
+        const auto p=truckLocal(id);
+        if(!p) return;
+        // Rebase once on returning to this truck's map, not every frame.
+        const float dx=p->x-t.x,dy=p->y-t.y,beforeZ=t.body.z;
+        if(std::hypot(dx,dy)>.01f) {
+            t.x=p->x;
+            t.y=p->y;
+            if(t.water) t.water->translate(dx,dy);
+            if(t.parkedClearance) t.translateGround(surface(t.x,t.y).height+*t.parkedClearance-t.body.z);
+            t.winch.translate({dx,dy,t.body.z-beforeZ});
         }
-    } else truck.advance(seconds,keys,surface,air,&water,barriers,fine,tow.other ? &tow : nullptr);
-    if(auto* t=tow.other) {
-        if(target.id) fleet[target.id].site=locationAt(meters(t->x,t->y,t->body.z));
-        t->parkedClearance=t->body.z-surface(t->x,t->y).height;
-        fleet[target.id].mesh.clear();
-        shakeTree(t->vegetationImpact);
     }
-    if(breaks!=truck.winch.snaps) {
-        ++lineBreaks;
-        if(tow.other) tow.other->leave();
-        disconnectWinch();
+    refreshBarriers({t.x,t.y},false,id);
+    const auto air=weather.valid ? weather.atmosphere() : Atmosphere{};
+    const auto water=truckWater();
+    const float before=t.time;
+    const auto target=t.winch.target;
+    Car::Tow tow;
+    const bool paired=Winch::vehicle(target.kind);
+    if(paired) tow.end=winchEndpoint(target);
+    t.advance(seconds,keys,surface,air,&water,barriers,tracks.nearby({t.x,t.y}),paired ? &tow : nullptr);
+    if(paired && tow.elapsed>0 && inbound(target)) inbound(target)->worldForce=tow.impulse*(1/tow.elapsed);
+    if(target.kind!=Kind::none) finishLine(t.winch,target);
+    if(!t.driving) {
+        t.parkedClearance=t.body.z-surface(t.x,t.y).height;
+        if(id) fleet[id].site=locationAt(meters(t.x,t.y,t.body.z));
+        fleet[id].mesh.clear();
     }
-    shakeTree(truck.vegetationImpact);
-    if(truck.time>before) advanceTruckExhaust(truck.time-before);
+    shakeTree(t.vegetationImpact);
+    if(id==activeTruck && t.time>before) advanceTruckExhaust(t.time-before);
 }
 
 Matrix EngineScene::ShadowBeam::shadowMatrix(bool relative) const {
@@ -180,7 +179,7 @@ Matrix EngineScene::ShadowBeam::shadowMatrix(bool relative) const {
 #include "render/truck_coachwork.inl"
 #include "render/winch_drum.inl"
 
-void EngineScene::buildTruck(Mesh& mesh,const Car& t,Mesh& panes) {
+void EngineScene::buildTruck(Mesh& mesh,const Car& t,Mesh& panes,bool portrait) {
     const auto& b=t.body;
     constexpr auto paint=Coachwork::green,trim=Coachwork::brass,iron=Coachwork::iron;
     constexpr Vector4 earth{.225f,.119f,.058f,0};
@@ -216,10 +215,10 @@ void EngineScene::buildTruck(Mesh& mesh,const Car& t,Mesh& panes) {
         const Vector3 socket=Vector3Subtract(face,Vector3Scale(outward,.026f));
         if(front) bar(Vector3Subtract(face,{.226f,0,0}),socket,.147f,iron,18);
         const Vector3 tint=front ? Vector3{1,.81f,.49f} : reverse ? Vector3{1,.90f,.71f} : Vector3{1,.023f,.009f};
-        const float glow=std::min(1.f,bulb.light*(tail?.24f:.82f));
+        const float glow=portrait ? 0.f : std::min(1.f,bulb.light*(tail?.24f:.82f));
         const auto glassColor=Vector3Scale(tint,((front||reverse)?.52f:.33f)+.67f*glow);
-        bar(socket,face,front?.123f:.059f,{glassColor.x,glassColor.y,glassColor.z,glow},16);
-        if(!t.driving || bulb.light<.003f) continue;
+        bar(socket,face,front?.123f:.059f,{glassColor.x,glassColor.y,glassColor.z,portrait && (front || tail) ? -18.f : glow},16);
+        if(portrait || !beamTruck || &truckAt(*beamTruck)!=&t || bulb.light<.003f) continue;
         const auto axis=Vector3Normalize(Vector3Add(outward,{0,0,front?-.085f:reverse?-.25f:-.12f}));
         const auto origin=Vector3Add(face,Vector3Scale(outward,.025f));
         const float intensity=front?6.f:reverse?2.45f:tail?.38f:1.75f;
@@ -229,7 +228,7 @@ void EngineScene::buildTruck(Mesh& mesh,const Car& t,Mesh& panes) {
         const Vector4 tile=front ? Vector4{1536,512*side,512,0}
             : Vector4{1536+256*side,tail?1024.f:reverse?1536.f:1280.f,256,0};
         lighting.beams.push_back({
-            Vector3Add(truckPosition(),Vector3Scale(Vector3Transform(origin,attitude),unitsPerMeter)),
+            Vector3Add(meters(t.x,t.y,t.body.z),Vector3Scale(Vector3Transform(origin,attitude),unitsPerMeter)),
             Vector3Transform(axis,attitude),Vector3Transform({0,0,1},attitude),
             Vector3Scale(tint,intensity*bulb.light),
             (front?48.f:reverse?12.f:tail?4.f:7.f)*unitsPerMeter,

@@ -1,32 +1,47 @@
-// Fleet IDs survive mesh rebuilds. A tree is a fixed point, never a pointer
-// into an instance buffer that background terrain streaming can replace.
-Winch::End EngineScene::winchEndpoint(Winch::Anchor a) const {
-    if(a.kind==Winch::Kind::truck) return fleet[a.id].parked->anchor(a.point);
-    if(a.kind==Winch::Kind::boat) {
-        const auto p=Vector3Scale(boatPosition(),1.f/unitsPerMeter);
-        const auto r=Vector3Transform({a.point.x,a.point.y,a.point.z},boat.attitude());
-        const auto cg=Vector3Transform(boat.hull.cg,boat.attitude());
-        const auto offset=Vector3Subtract(r,cg);
-        const auto spin=Vector3CrossProduct({boat.rollRate,-boat.pitchRate,boat.yaw},offset);
-        const auto turn=linearalgebra::rotateZ(boat.heading);
-        return {Car::Vec3{p.x,p.y,p.z}+turn*Car::Vec3{r.x,r.y,r.z},
-                turn*Car::Vec3{boat.speed+spin.x,boat.sway+spin.y,boat.heaveRate+spin.z}};
-    }
+// Fleet slots survive changes of driver and streaming. Never keep pointers
+// to the selected vehicle or to geometry in a replaceable instance buffer.
+Winch::End EngineScene::boatEye(const Launch& b,Winch::Vec3 point) const {
+    const auto p=Vector3Scale(boatPosition(b),1.f/unitsPerMeter);
+    const auto r=Vector3Transform({point.x,point.y,point.z},b.attitude());
+    const auto offset=Vector3Subtract(r,Vector3Transform(b.hull.cg,b.attitude()));
+    const auto spin=Vector3CrossProduct({b.rollRate,-b.pitchRate,b.yaw},offset);
+    const auto turn=linearalgebra::rotateZ(b.heading);
+    return {Car::Vec3{p.x,p.y,p.z}+turn*Car::Vec3{r.x,r.y,r.z},
+            turn*Car::Vec3{b.speed+spin.x,b.sway+spin.y,b.heaveRate+spin.z}};
+}
+
+Winch::End EngineScene::winchEndpoint(Hook a) const {
+    if(a.kind==Kind::truck) return truckAt(a.id).anchor(a.point);
+    if(a.kind==Kind::boat) return boatEye(launchAt(a.id),a.point);
     return {a.point,{}};
 }
 
+Winch::End EngineScene::winchSource() const {
+    return boat.aboard ? boatEye(boat,workshop::BoatRig::roller) : truck.anchor(Winch::fairlead);
+}
+
 Vector3 EngineScene::winchEnd() const {
-    const auto p=winchEndpoint(truck.winch.target).position;
+    const auto& w=activeWinch();
+    const auto p=winchEndpoint(w.target).position+w.trunk.offset;
     return meters(p.x,p.y,p.z);
+}
+
+Winch& EngineScene::drumFor(Hook v) {
+    return v.kind==Kind::boat ? launchAt(v.id).rig.winch : truckAt(v.id).winch;
+}
+
+std::optional<Winch::Tow>& EngineScene::inbound(Hook v) {
+    return v.kind==Kind::boat ? launchAt(v.id).tow : truckAt(v.id).incoming;
 }
 
 std::vector<EngineScene::WinchTarget> EngineScene::winchTargets() const {
     std::vector<WinchTarget> result;
-    if(!truck.driving || !truckInFrame() || truck.winch.connected()) return result;
-    const auto from=truck.anchor(Winch::fairlead).position;
-    const auto add=[&](Winch::Anchor a) {
+    const auto& w=activeWinch();
+    if((!boat.aboard && (!truck.driving || !truckInFrame())) || w.connected()) return result;
+    const auto from=winchSource().position;
+    const auto add=[&](Hook a) {
         const auto p=winchEndpoint(a).position;
-        if(truck.winch.reaches(length(p-from))) result.push_back({a,meters(p.x,p.y,p.z)});
+        if(w.reaches(length(p-from))) result.push_back({a,meters(p.x,p.y,p.z)});
     };
     constexpr float u=unitsPerMeter;
     for(const auto& patch:treePatches) {
@@ -38,57 +53,132 @@ std::vector<EngineScene::WinchTarget> EngineScene::winchTargets() const {
             add({Winch::Kind::tree,0,{p.x/u,p.y/u,p.z/u+std::min(.91f,.22f*s.z/u)}});
         }
     }
+    for(auto p:posts) add({Kind::post,0,p});
+    // One two-body tow per hull/chassis. Either end can still have an
+    // independent shore line, anchor or mooring. No cyclic tow chains.
+    if(boat.aboard ? bool(boat.tow) : bool(truck.incoming)) return result;
     for(size_t id=0;id<fleet.size();++id) {
-        if(id==activeTruck) continue;
+        if(id==activeTruck && truck.driving) continue;
         const auto pos=truckLocal(id);
         if(!pos || std::hypot(pos->x-from.x,pos->y-from.y)>Winch::limit+4) continue;
-        const auto& t=*fleet[id].parked;
+        const auto& t=truckAt(id);
+        if(t.incoming || Winch::vehicle(t.winch.target.kind)) continue;
         const bool flipped=t.tilt().m[8]<.45f;
         for(size_t i=0;i<(flipped ? Winch::eyes.size() : 8u);++i)
-            add({Winch::Kind::truck,id,Winch::eyes[i]});
+            add({Kind::truck,id,Winch::eyes[i]});
     }
-    if(boat.layout && !remoteFlight() && !boat.aboard) {
-        add({Winch::Kind::boat,0,{2.32f,0,.75f}});
-        for(float side:{-1.f,1.f}) add({Winch::Kind::boat,0,{-1.94f,side*.63f,.47f}});
+    if(!remoteFlight()) for(size_t id=0;id<launches.size();++id) {
+        const auto& b=launchAt(id);
+        if(launches[id].distant || b.aboard || !b.layout || b.tow || Winch::vehicle(b.rig.winch.target.kind)) continue;
+        for(auto point:workshop::BoatRig::eyes) add({Kind::boat,id,point});
     }
     return result;
 }
 
-bool EngineScene::connectWinch(Winch::Anchor a) {
-    // Revalidate last frame's marker, including its object, not just range.
-    for(const auto& target:winchTargets()) {
-        const auto& b=target.anchor;
+bool EngineScene::connectWinch(Hook a) {
+    const Hook owner=boat.aboard ? Hook{Kind::boat,activeLaunch} : Hook{Kind::truck,activeTruck};
+    auto& w=drumFor(owner);
+    for(const auto& marker:winchTargets()) {
+        const auto& b=marker.anchor;
         if(a.kind!=b.kind || a.id!=b.id || length(a.point-b.point)>.01f) continue;
-        if(!truck.winch.attach(b,truck.anchor(Winch::fairlead).position,winchEndpoint(b).position)) return false;
+        if(!w.attach(b,winchSource().position,winchEndpoint(b).position)) return false;
+        w.stiffnessLimit=boat.aboard || b.kind==Kind::boat ? 45000.f : 1.6e6f;
+        if(Winch::vehicle(b.kind)) inbound(b)=Winch::Tow{owner,b.point};
+        if(b.kind==Kind::boat) {
+            launchAt(b.id).secured=false;
+            launchAt(b.id).adrift=true;
+        }
+        if(b.kind==Kind::truck) {
+            auto& t=truckAt(b.id);
+            t.parking=false;
+            t.coasting=true;
+            fleet[b.id].mesh.clear();
+        }
         barrierCenter.reset();
-        if(b.kind==Winch::Kind::boat) boat.tow=workshop::FishingBoat::Tow{{b.point.x,b.point.y,b.point.z},{}};
         return true;
     }
     return false;
 }
 
-void EngineScene::disconnectWinch() {
-    const auto a=truck.winch.target;
-    if(a.kind==Winch::Kind::truck) {
-        fleet[a.id].parked->leave();
-        fleet[a.id].mesh.clear();
-    }
-    if(boat.tow) boat.leave();
-    if(truck.winch.connected()) truck.disconnectWinch();
+void EngineScene::releaseLine(Hook source) {
+    auto& w=drumFor(source);
+    if(Winch::vehicle(w.target.kind)) inbound(w.target).reset();
+    if(source.kind==Kind::truck) truckAt(source.id).disconnectWinch();
+    else w.disconnect();
     barrierCenter.reset();
 }
 
-void EngineScene::buildCable(Mesh& mesh) const {
-    const auto& w=truck.winch;
-    const auto source=truck.anchor(Winch::fairlead).position;
+void EngineScene::disconnectWinch() {
+    releaseLine(boat.aboard ? Hook{Kind::boat,activeLaunch} : Hook{Kind::truck,activeTruck});
+}
+
+void EngineScene::finishLine(Winch& w,Hook before) {
+    if(!w.connected()) {
+        if(Winch::vehicle(before.kind)) inbound(before).reset();
+        ++lineBreaks;
+        barrierCenter.reset();
+    } else if(before.kind==Kind::tree) {
+        auto& trunk=w.trunk;
+        if(const float energy=trunk.shakeEnergy();energy>0) {
+            for(const auto& wall:barriers) {
+                if(!wall.vegetation || wall.x!=before.point.x || wall.y!=before.point.y) continue;
+                const auto bend=normalize(trunk.offset);
+                shakeTree({wall.vegetation,energy,{bend.x,bend.y}});
+                break;
+            }
+        }
+    }
+}
+
+bool EngineScene::pairAwake(Hook vehicle,Vector3 eye) {
+    const auto visible=[&](Hook v) {
+        if(v.kind==Kind::boat) return !launches[v.id].distant && boatInMeshRange(eye,launchAt(v.id));
+        const auto p=truckLocal(v.id);
+        return p && truckInMeshRange(eye,meters(p->x,p->y,truckAt(v.id).body.z));
+    };
+    if(!visible(vehicle)) return false;
+    const auto& tow=inbound(vehicle);
+    const auto other=tow ? tow->source : drumFor(vehicle).target;
+    return !Winch::vehicle(other.kind) || visible(other);
+}
+
+// The drum always leads the solve, even if the driver has boarded the
+// target. Feed its end reaction to the second body on the same short clock.
+void EngineScene::advancePair(Hook vehicle,float seconds,Car::Controls keys,Launch::Controls helm) {
+    const auto& tow=inbound(vehicle);
+    const auto owner=tow ? tow->source : vehicle;
+    const auto target=drumFor(owner).target;
+    const bool paired=Winch::vehicle(target.kind);
+    const auto step=[&](Hook v,float dt) {
+        const bool driver=vehicle.kind==v.kind && vehicle.id==v.id;
+        if(v.kind==Kind::boat) stepLaunch(v.id,dt,driver ? helm : Launch::Controls{});
+        else stepTruck(v.id,dt,driver ? keys : Car::Controls{});
+    };
+    if(!paired) return step(owner,seconds);
+    for(float left=std::min(seconds,.065f);left>0;) {
+        const float dt=std::min(left,.008f);
+        step(owner,dt);
+        step(target,dt);
+        keys.shift=0;
+        keys.lamp=keys.range=keys.toggleAssist=keys.park=false;
+        helm.pull=helm.lamp=false;
+        left-=dt;
+    }
+}
+
+void EngineScene::buildWinch(Mesh& mesh,const Winch& w,Winch::Vec3 from) const {
+    if(w.connected()) buildCable(mesh,w,from,winchEndpoint(w.target).position+w.trunk.offset);
+}
+
+void EngineScene::buildCable(Mesh& mesh,const Winch& w,Winch::Vec3 source,Winch::Vec3 end,bool rope) const {
     Vector3 p=meters(source.x,source.y,source.z);
-    const auto tip=winchEnd();
+    const auto tip=meters(end.x,end.y,end.z);
     constexpr float r=.008f*unitsPerMeter;
-    constexpr Vector4 wire{.34f,.32f,.27f,0},gold{.88f,.47f,.12f,0};
+    constexpr Vector4 wire{.34f,.32f,.27f,0},gold{.88f,.47f,.12f,0},hemp{.73f,.55f,.29f,0};
     for(int i=1;i<=Winch::links;++i) {
         const auto node=w.origin+w.nodes[i];
         const auto q=i==Winch::links ? tip : meters(node.x,node.y,node.z);
-        if(Vector3DistanceSqr(p,q)>r*r) tube(mesh,p,q,r,r,wire,false,6);
+        if(Vector3DistanceSqr(p,q)>r*r) tube(mesh,p,q,r,r,rope ? hemp : wire,false,6);
         if(i==Winch::links) {
             const auto tail=Vector3Normalize(Vector3Subtract(p,q));
             if(Vector3LengthSqr(tail)>.5f) tube(mesh,q,Vector3Add(q,Vector3Scale(tail,15*r)),4*r,2*r,gold,true,8);

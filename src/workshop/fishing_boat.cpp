@@ -66,7 +66,7 @@ void FishingBoat::install(const engine_document::Document& document) {
 
 void FishingBoat::weigh() {
     if(motor) hull.weigh(motor->drive,motorPosition(),motorRotation(),motor->engine.getFuelTank_kg(),
-                         motor->engine.getFuelTankCapacity_kg(),aboard);
+                         motor->engine.getFuelTankCapacity_kg(),aboard,rig.sternKg(),rig.lockerKg());
 }
 
 Matrix FishingBoat::swivel() const {
@@ -100,19 +100,23 @@ void FishingBoat::updateWeather(double seconds,std::optional<Breeze> measured) {
 void FishingBoat::board() {
     water.follow(x,y);
     aboard=true;
-    adrift=false;
+    secured=adrift=false;
     weigh();
 }
 
 void FishingBoat::dock() {
     if (!nearDock()) return;
-    x = dockX; y = 0; heading = pi/2; tilt = .14f;
-    moor();
+    leave();
+    // Secure at the actual docking point, never teleport a cable end.
+    secured=!tow && !rig.winch.connected() && !rig.anchor.deployed() && !rig.mooring.deployed();
+    if(secured) {
+        speed=sway=yaw=0;
+        travelRemainder={};
+    }
 }
 
 void FishingBoat::leave() {
-    tow.reset();
-    aboard=ignition=false;
+    aboard=secured=false;
     adrift=true;
     throttle=pull=0;
     if(motor) {
@@ -124,7 +128,11 @@ void FishingBoat::leave() {
 
 void FishingBoat::moor() {
     tow.reset();
-    adrift=false;
+    rig.winch.disconnect();
+    rig.anchor.stow();
+    rig.mooring.stow();
+    lines={};
+    secured=adrift=false;
     aboard = ignition = false;
     speed = sway = yaw = steer = throttle = pull = 0;
     heave = pitch = roll = heaveRate = pitchRate = rollRate = 0;
@@ -149,6 +157,7 @@ void FishingBoat::advance(float dt, Controls k) {
     if (!motor || (!aboard && !tow && !adrift) || !(dt > 0)) return;
     dt = std::min(dt,.1f);
     auto& e = motor->engine;
+    if(k.lamp) lantern=!lantern;
     if (k.pull && pull <= 0 && rpm < 600) {
         ignition = true;
         pull = pullDuration;
@@ -164,7 +173,13 @@ void FishingBoat::advance(float dt, Controls k) {
     while (dt>0) {
         const float step=std::min(dt,.02f);
         time+=step;
+        const float east=x,north=y,bearing=heading;
         stepHull(step,k.backPaddle ? -1.f : float(k.paddle));
+        if(secured) {
+            x=east; y=north; heading=bearing;
+            speed=sway=yaw=0;
+            travelRemainder={};
+        }
         water.advance(step);
         dt-=step;
     }
@@ -206,11 +221,15 @@ void FishingBoat::stepHull(float dt, float paddle) {
         moment=Vector3Add(moment,Vector3CrossProduct(r,push));
         if (reaction) react(r,push);
     };
-    if(tow) {
-        const auto f=tow->worldForce;
-        apply(Vector3Subtract(Vector3Transform(tow->eye,body),cg),
+    const auto cable=[&](const auto& line) {
+        const auto f=line.worldForce;
+        if(dot(f,f)==0) return;
+        const auto p=line.eye;
+        apply(Vector3Subtract(Vector3Transform({p.x,p.y,p.z},body),cg),
               {fx*f.x+fy*f.y,fx*f.y-fy*f.x,f.z},false);
-    }
+    };
+    if(tow) cable(*tow);
+    for(const auto& line:lines) cable(line);
     // Couple the spring-mounted screw to the incoming water at the
     // hydrodynamic substep, not at the (much slower) render rate.
     const int steps=std::max(1,int(std::ceil(dt/.002f)));
@@ -297,6 +316,10 @@ void FishingBoat::stepHull(float dt, float paddle) {
     rotor.propellerPitchOffset_rad=screw->getPitchOffset_rad();
     if (paddle) apply({-1.6f,0,-z0},{62*paddle*std::cos(steer),-62*paddle*std::sin(steer),0});
 
+    // The swept volume is relative to the ambient through-flow, not
+    // the hull's own wake (already represented by the CFD reactions).
+    const auto drift=water.current();
+    const Vector3 ambient{fx*drift.x+fy*drift.y,fx*drift.y-fy*drift.x,0};
     // Clip the rendered exterior triangles against the local free surface.
     // The projected area and mean depth give displaced volume; the lateral
     // projection replaces the old full-depth strips in the crossflow model.
@@ -338,7 +361,7 @@ void FishingBoat::stepHull(float dt, float paddle) {
         dynamic.y-=.5f*rho*sideArea*rel.y*(1.1f*std::abs(rel.y)+.95f*std::abs(rel.x));
         dynamic.z-=rho*planArea*std::min(1.f,depth/.06f)*rel.z*.82f;
         apply(centre,dynamic,false);
-        react(centre,dynamic,dt*Vector3DotProduct(area,motion));
+        react(centre,dynamic,dt*Vector3DotProduct(area,Vector3Subtract(motion,ambient)));
         const float entrained=pi*rho*depth*sideArea;
         addedSway+=entrained;
         addedYaw+=entrained*centre.x*centre.x;

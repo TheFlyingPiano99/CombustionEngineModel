@@ -41,6 +41,10 @@ struct MapTile {
     // sea level. Keep the provider's classification separate from cover.
     std::vector<bool> ocean;
     std::vector<bool> flowing;
+    // Preserve downstream way order, which the raster water mask loses.
+    // Tile pixels, east and SOUTH. Only needed on local waterway tiles.
+    struct Reach { float ax,ay,bx,by; bool stream,canal,start=false; };
+    std::vector<Reach> reaches;
     // Built on the tile worker. A distant terrain quad can cover thousands
     // of texels; skip 64 dry cells at a time instead of sparsely probing it.
     std::vector<std::uint64_t> waterRows;
@@ -1057,7 +1061,7 @@ inline void visitLayer(Reader input,auto accept,auto visit) {
 inline unsigned char waterClass(const Feature& feature) {
     if(feature.kind=="ocean" || feature.kind=="sea") return MapTile::sea;
     if(feature.kind=="river" || feature.kind=="stream" || feature.kind=="drain" ||
-       (feature.layer=="waterway" && feature.kind!="canal")) return MapTile::channel;
+       feature.kind=="canal" || feature.layer=="waterway") return MapTile::channel;
     return MapTile::basin;
 }
 
@@ -1291,6 +1295,8 @@ inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,Groun
         else for (const auto& path:paths) {
             for (std::size_t i=1; i<path.size(); ++i) {
                 auto a=path[i-1], b=path[i];
+                if(tile.reaches.size()<4096 && (a.x!=b.x || a.y!=b.y))
+                    tile.reaches.push_back({a.x,a.y,b.x,b.y,kind=="stream" || kind=="drain",kind=="canal",i==1});
                 const int steps=1+int(std::max(std::abs(a.x-b.x),std::abs(a.y-b.y)));
                 for (int j=0; j<=steps; ++j) {
                     if (--budget<0) throw std::invalid_argument("Tile too complex");

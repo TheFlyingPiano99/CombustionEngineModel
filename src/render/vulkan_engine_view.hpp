@@ -56,19 +56,22 @@ public:
     void setMapPreload(std::size_t loaded, std::size_t total);
     void setMapWindow(const world::MapWindow& maps,const world::MapWindow& detail,
                        const world::HorizonWindow& horizon,const world::SkylineWindow& skyline);
-    float buildingRange_m() const;
-    terrain::Lod streamingLod() const;
+    struct StreamingView {
+        world::Geodetic center;
+        std::optional<world::Geodetic> ahead;
+        terrain::Lod lod;
+        float speed_m_s, buildingRange_m;
+        double distance_m, aerialAltitude_m;
+        bool space;
+    };
+    StreamingView streamingView() const;
     void setChartSource(world::TileStreamService::Fetcher fetch,world::WeatherService::Fetcher weather);
     static world::TerrainTile decodeElevationTile(world::TileKey tile, const std::string& png);
     void setElevationTile(world::ElevationData tile);
     void setAerialWindow(const world::AerialWindow& tiles);
     void evictTerrainTiles(const std::vector<world::TileKey>& visible);
     void setTerrainLod(int lod);
-    double terrainCameraDistance_m() const;
-    double aerialAltitude_m() const;
     world::Geodetic terrainCenter() const;
-    std::optional<world::Geodetic> terrainLookahead() const;
-    float horizontalFlightSpeed_m_s() const;
     world::Geodetic terrainOrigin() const;
     bool remoteFlight() const;
     void flyTo(world::Geodetic location);

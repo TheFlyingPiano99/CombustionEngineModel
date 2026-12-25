@@ -91,7 +91,7 @@ void Car::settle(float height) {
         wheel.tire.sink=0;
         wheel.tire.compression=Tire::staticCompression_m;
     }
-    body.load(fuel,driving);
+    body.load(fuel,driving,winch.paid);
     body.weigh(axles,wheelbase);
 }
 
@@ -115,7 +115,7 @@ void Car::board() {
     driving=true;
     coasting=false;
     parkedClearance.reset();
-    body.load(fuel,true);
+    body.load(fuel,true,winch.paid);
     body.weigh(axles,wheelbase);
 }
 
@@ -129,30 +129,32 @@ void Car::park() {
 }
 
 void Car::leave() {
-    // Shut down and leave the transmission in neutral, but never erase
-    // chassis, suspension, wheel or fluid momentum on a change of driver.
-    disconnectWinch();
+    // Release the pedals and select neutral. The ignition, lamp switches,
+    // automatic winch brake and both ends of a tow belong to the vehicle.
     coasting=true;
     quietSeconds=0;
-    driving=ignition=lights=braking=false;
-    body.load(fuel,false);
+    driving=braking=false;
+    body.load(fuel,false,winch.paid);
     body.weigh(axles,wheelbase);
     drive.locked=false;
-    throttle=rpm=exhaust=0;
-    tailpipeFlow={};
-    for(auto& bulb:bulbs) bulb.current_A=bulb.light=0;
     gearbox={};
     engine->setClutchEngaged(false);
     engine->setStarterEngaged(false);
+}
+
+void Car::parkInPlace() {
+    leave();
+    disconnectWinch();
+    incoming.reset();
+    ignition=lights=false;
+    throttle=rpm=exhaust=0;
+    tailpipeFlow={};
+    for(auto& bulb:bulbs) bulb.current_A=bulb.light=0;
     engine->setBatteryMaster(false);
     engine->setGeneratorField(false);
     switchLamps(false);
     engine->getCrankshaft()->setSpeed_rad_s(0);
     for(std::size_t m=0;m<engine->getMagnetoCount();++m) engine->setMagnetoEnabled(m,false);
-}
-
-void Car::parkInPlace() {
-    leave();
     coasting=false;
     travelRemainder={};
     contacts={};
@@ -258,6 +260,14 @@ Car::ContactFrame Car::prepareContacts(const Surface& surface,const WaterEnviron
         water->breeze=environment->ambient.breeze;
         water->follow(x,y);
         water->setBanks(environment->coverage);
+        if(environment->current) {
+            // When entering a ford the centre may still be on dry land.
+            const auto deepest=std::max_element(ground.begin(),ground.end(),
+                [](const auto& a,const auto& b){return a.waterDepth<b.waterDepth;});
+            const auto p=hubs[deepest-ground.begin()];
+            const bool wet=deepest->waterDepth>0;
+            water->updateCurrent(wet ? x+c*p.x-s*p.y : x,wet ? y+s*p.x+c*p.y : y,environment->current);
+        }
     }
     if(!shore && water) {
         water.reset();
@@ -295,38 +305,29 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
             if(gearbox.currentGear) e.setTransmissionGearRatio(gearbox.ratio(drive.locked));
         }
         braking=k.brake>0 || parking;
-        e.setAtmosphere(air);
-        e.setBatteryMaster(true);
-        e.setGeneratorField(ignition);
-        e.setElectricLoadSwitch(ElectricDeviceRole::instruments,ignition);
-        e.setElectricLoadSwitch(ElectricDeviceRole::fuelPump,ignition);
-        e.setElectricLoadSwitch(ElectricDeviceRole::primingPump,k.start && ignition);
-        e.setElectricLoadSwitch(ElectricDeviceRole::coolantPump,ignition && coolant>95);
-        e.setFuelPumpEnabled(ignition);
-        switchLamps(k.brake>0);
-        e.setRadiatorOpening(std::clamp((coolant-65)/20,.12f,1.f));
-        // Belt fan and forward motion supply airflow without a propeller.
-        e.setRadiatorRamAirSpeed_m_s(std::hypot(std::max(0.f,speed),rpm*.0035f));
-        body.load(e.getFuelTank_kg(),true,winch.paid);
-        body.weigh(axles,wheelbase);
     } else {
         k={};
         braking=parking;
         k.brake=parking ? 1.f : 0.f;
     }
+    e.setAtmosphere(air);
+    e.setBatteryMaster(true);
+    e.setGeneratorField(ignition);
+    e.setElectricLoadSwitch(ElectricDeviceRole::instruments,ignition);
+    e.setElectricLoadSwitch(ElectricDeviceRole::fuelPump,ignition);
+    e.setElectricLoadSwitch(ElectricDeviceRole::primingPump,k.start && ignition);
+    e.setElectricLoadSwitch(ElectricDeviceRole::coolantPump,ignition && coolant>95);
+    e.setFuelPumpEnabled(ignition);
+    switchLamps(driving && k.brake>0);
+    e.setRadiatorOpening(std::clamp((coolant-65)/20,.12f,1.f));
+    // Belt fan and forward motion supply airflow without a propeller.
+    e.setRadiatorRamAirSpeed_m_s(std::hypot(std::max(0.f,speed),rpm*.0035f));
+    body.load(e.getFuelTank_kg(),driving,winch.paid);
+    body.weigh(axles,wheelbase);
     auto frame=prepareContacts(surface,environment);
     auto& ground=contacts;
-    Car* other=tow ? tow->other : nullptr;
-    ContactFrame passive{};
-    if(other) {
-        other->vegetationImpact={};
-        other->braking=false; // release the parking brake during recovery
-        passive=other->prepareContacts(surface,environment);
-    }
     if(winch.connected()) {
-        const auto a=winch.target;
-        const auto end=other ? other->anchor(a.point).position :
-                       tow && a.kind==Winch::Kind::boat ? tow->boat.position : a.point;
+        const auto end=tow ? tow->end.position : winch.target.point;
         winch.sampleGround(dt,anchor(Winch::fairlead).position,end,surface);
     }
     remainder+=std::min(dt,.065f);
@@ -337,7 +338,7 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
         const int steps=std::min(5,int(remainder/step_s));
         const float interval=steps*step_s;
         if(water) waterForces(interval,ground,surface,environment);
-        if(other && other->water) other->waterForces(interval,other->contacts,surface,environment);
+
         if(intakeDepth>0) wetTime=std::min(.12f,wetTime+interval);
         else wetTime=std::max(0.f,wetTime-interval*(drowned?.06f:1.f));
         if(wetTime>=.12f && !drowned) {
@@ -375,9 +376,8 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
             if(winch.connected()) {
                 const auto from=anchor(Winch::fairlead);
                 Winch::End end{eye,{}};
-                if(other) end=other->anchor(eye);
-                else if(tow && winch.target.kind==Winch::Kind::boat) {
-                    end=tow->boat;
+                if(tow) {
+                    end=tow->end;
                     end.position+=end.velocity*tow->elapsed;
                 }
                 pull=winch.advance(step_s,from,end);
@@ -387,36 +387,22 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
             }
             step(step_s,k,frame,Winch::fairlead,pull.source);
             if(winch.connected()) winch.wind(step_s,cmd,cmd ? e.motorDraw(winch.device) : 0);
-            if(other) {
-                other->step(step_s,{},passive,eye,pull.other);
-                if(!barriers.empty()) other->resolveBarriers(barriers);
-                // Both trucks are excluded from the static obstacle cache.
-                const auto wall=[](const Car& t) {
-                    const auto mid=t.anchor({-.21f,0,1.35f}).position;
-                    return Barrier{mid.x,mid.y,mid.z,std::cos(t.heading),std::sin(t.heading),2.97f,1.08f,1.f,0};
-                };
-                const auto towed=wall(*other);
-                if(resolveBarriers(std::span(&towed,1))) {
-                    const auto tug=wall(*this);
-                    other->resolveBarriers(std::span(&tug,1));
-                    wallContact=true;
-                }
-            } else if(tow) {
-                tow->boatImpulse+=pull.other*step_s;
+            if(tow) {
+                tow->impulse+=pull.other*step_s;
                 tow->elapsed+=step_s;
             }
             if(fineContact) probeTravel+=step_s*(std::abs(speed)+std::abs(sway)+2*std::abs(yaw));
             if(!barriers.empty()) wallContact|=resolveBarriers(barriers);
         }
         if(water) water->advance(interval);
-        if(other && other->water) other->water->advance(interval);
         remainder-=interval;
     }
     blocked|=wallContact;
     if(!driving) {
         // Only sleep a braked, settled chassis on dry support. A free
         // roller, falling vehicle or flooded truck still needs its solver.
-        const bool quiet=parking && !water && speed==0 && sway==0 && yaw==0 &&
+        const bool quiet=!ignition && !lights && !winch.connected() && !incoming &&
+            parking && !water && speed==0 && sway==0 && yaw==0 &&
             std::abs(body.vz)<.008f && std::hypot(body.rollRate,body.pitchRate)<.008f &&
             std::ranges::all_of(axles,[](const auto& a) {
                 return std::ranges::all_of(a.wheels,[](const auto& w) {
@@ -425,7 +411,6 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
             });
         quietSeconds=quiet ? quietSeconds+std::min(dt,.065f) : 0.f;
         if(quietSeconds>=1) coasting=false;
-        return;
     }
     const auto status=*e.getElectricalStatus();
     volts=status.busVoltage_V;
@@ -437,7 +422,7 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
         bulb.light=device.filamentLight;
     }
     fuel=e.getFuelTank_kg();
-    body.load(fuel,true,winch.paid);
+    body.load(fuel,driving,winch.paid);
     body.weigh(axles,wheelbase);
     coolant=e.getCoolantState()->temperature_K-273.15f;
     oil=e.getLubricationState()->oilPressure_kPa;
@@ -453,6 +438,8 @@ void Car::waterForces(float dt,const std::array<Ground,4>& ground,const Surface&
     auto north=[&](float a,float b){return y+s*a+c*b;};
     auto& pool=*water;
     pool.follow(x,y);
+    const auto drift=pool.current();
+    const Vec3 ambient{c*drift.x+s*drift.y,c*drift.y-s*drift.x,0};
     float depth=0;
     for(auto g:ground) depth=std::max(depth,g.waterDepth);
     pool.setDepth(std::max(.4f,depth));
@@ -531,8 +518,8 @@ void Car::waterForces(float dt,const std::array<Ground,4>& ground,const Surface&
         load(a,b,body.z+centre.z-.5f*extent*(1-fraction),fx,fy,lift);
         sources[count++]={a,b,fx,fy,h<part.height?-plan*vz:0};
         for(float end:{-1.f,1.f}) {
-            sources[count++]={a+end*.5f*part.length,b,0,0,end*u*width*h*solid};
-            sources[count++]={a,b+end*.5f*width,0,0,end*v*part.length*h*solid};
+            sources[count++]={a+end*.5f*part.length,b,0,0,end*(u-ambient.x)*width*h*solid};
+            sources[count++]={a,b+end*.5f*width,0,0,end*(v-ambient.y)*part.length*h*solid};
         }
     }
     // Rotating tread elements act as short paddles. The section pressure
@@ -577,7 +564,7 @@ void Car::waterForces(float dt,const std::array<Ground,4>& ground,const Surface&
             const auto force=radial*normal+tangent*shear+frame.axis*lateral;
             hydro.torque[k]+=r*shear;
             load(px,py,body.z+hub.z+r*radial.z,force.x,force.y,force.z,k);
-            sources[count++]={px,py,force.x,force.y,.76f*strip*dot(radial,hubSpeed)};
+            sources[count++]={px,py,force.x,force.y,.76f*strip*dot(radial,hubSpeed-ambient)};
         }
     }
     // Motions well below the surface no longer drive a shallow-water wake.
@@ -714,9 +701,13 @@ void Car::step(float dt,Controls keys,ContactFrame& contactFrame,Vec3 eye,Vec3 p
     float shaftTorque=clutch*ratio+torque/diff;
     shaftTorque-=std::clamp(shaftTorque+shaftSpeed*inertia/dt,-brake,brake);
     if(dot(pull,pull)>0) apply(pose*eye-cg,{c*pull.x+s*pull.y,c*pull.y-s*pull.x,pull.z});
-    if(!driving) {
-        // The recovered truck is unoccupied, in neutral with brake released.
-        // Spin just the running gear; don't run a second combustion solver.
+    if(incoming) {
+        const auto f=incoming->worldForce;
+        apply(pose*incoming->eye-cg,{c*f.x+s*f.y,c*f.y-s*f.x,f.z});
+    }
+    if(!driving && !ignition && !lights && rpm<1 && !winch.connected() &&
+       std::ranges::none_of(bulbs,[](const auto& b){return b.light>.001f;})) {
+        // Cold parked vehicles only need the rolling gear.
         shaft.setSpeed_rad_s(shaftSpeed+dt*shaftTorque/inertia);
     } else {
         e.setDriveshaftExternalTorque_Nm(shaftTorque);

@@ -779,15 +779,14 @@ int main(int argc, char** argv) {
         bool wasSpace=false,wasFast=false;
         // Stream the actual waterfront during the main menu as well as play.
         const auto streamTerrain = [&] {
-            const double terrainDistance_m = engineView->terrainCameraDistance_m();
-            const auto eye=engineView->terrainCenter();
-            const auto ahead=engineView->terrainLookahead();
-            const bool flight=engineView->inFreeCamera();
-            const bool overview=engineView->planetOverview();
-            const bool space=overview || (flight && terrainDistance_m>=80000);
-            const bool fast=!space && ahead && tilePlanner.fastFlight(eye,engineView->horizontalFlightSpeed_m_s(),wasFast);
+            const auto view=engineView->streamingView();
+            const auto eye=view.center;
+            const auto ahead=view.ahead;
+            const double terrainDistance_m=view.distance_m;
+            const bool space=view.space;
+            const bool fast=!space && ahead && tilePlanner.fastFlight(eye,view.speed_m_s,wasFast);
             const bool modeChanged=space!=wasSpace || fast!=wasFast || plannedStep<0;
-            const auto lod=engineView->streamingLod();
+            const auto lod=view.lod;
             const auto frameTime=std::chrono::steady_clock::now();
             // Batch completions. A fast flight, teleport, change of detail
             // band or return from orbit must not wait for the next poll.
@@ -803,9 +802,9 @@ int main(int argc, char** argv) {
             nextPoll=frameTime+std::chrono::milliseconds(ahead ? 50 : 100);
             const bool retry=frameTime>=nextRetry;
             if(retry) nextRetry=frameTime+std::chrono::seconds(1);
-            if((jump || modeChanged || frameTime>=nextAerial) && (flight || overview || !aerialKeys.empty())) {
+            if((jump || modeChanged || frameTime>=nextAerial) && (view.aerialAltitude_m>0 || !aerialKeys.empty())) {
                 nextAerial=frameTime+std::chrono::milliseconds(200);
-                auto keys=world::aerialPlan(eye,engineView->aerialAltitude_m(),lod);
+                auto keys=world::aerialPlan(eye,view.aerialAltitude_m,lod);
                 if(keys!=aerialKeys) {
                     globe.retarget(keys);
                     for(auto& tile:aerial)
@@ -819,16 +818,16 @@ int main(int argc, char** argv) {
             const double localRadius = tilePlanner.settings().localRadius_m;
             auto transit=fast ? tilePlanner.transitTiles(eye,*ahead) : world::TileStreamPlanner::Transit{};
             auto visibleTerrain = space ? std::vector<world::TileKey>{} : fast ? std::move(transit.elevation) :
-                tilePlanner.streamTiles(eye,flight ? std::min(localRadius,terrainDistance_m) : terrainDistance_m,ahead);
-            if(flight && terrainDistance_m>5000 && !visibleTerrain.empty()) {
+                tilePlanner.streamTiles(eye,std::min(localRadius,terrainDistance_m),ahead);
+            if(terrainDistance_m>5000 && !visibleTerrain.empty()) {
                 // Keep the z15 address as the common origin of every UV,
                 // but don't stream the dense vehicle grid from high up.
                 const auto centre=visibleTerrain.front();
                 std::erase_if(visibleTerrain,[&](auto k){return k.zoom==centre.zoom && k!=centre;});
             }
-            const float buildingRange=engineView->buildingRange_m();
+            const float buildingRange=view.buildingRange_m;
             const bool roofs=buildingRange>0 && !space && !fast;
-            const float range=fast || (flight && terrainDistance_m>buildingRange+10000) ? 0.f : buildingRange;
+            const float range=fast || terrainDistance_m>buildingRange+10000 ? 0.f : buildingRange;
             const bool moved=modeChanged || visibleTerrain!=previousVisibleTerrain;
             const bool replan=moved || lod.step!=plannedStep || plannedLead!=ahead.has_value();
             if(replan) {

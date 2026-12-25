@@ -24,6 +24,7 @@ public:
         float datumX;
         std::function<float(float,float)> coverage;
         std::function<float(float,float)> elevation;
+        std::function<Vector2(float,float)> current{};
     };
     struct Controls {
         float throttle=0, steer=0, brake=0;
@@ -40,11 +41,10 @@ public:
     using Vec3=linearalgebra::Vec3;
     Winch winch;
     std::optional<float> parkedClearance; // preserve an overturned pose across terrain rebases
-    // Valid only during one advance. The fleet owns both vehicles.
+    std::optional<Winch::Tow> incoming;
     struct Tow {
-        Car* other=nullptr;
-        Winch::End boat{};
-        Vec3 boatImpulse{};
+        Winch::End end{};
+        Vec3 impulse{};
         float elapsed=0;
     };
     Winch::End anchor(Vec3 point) const;

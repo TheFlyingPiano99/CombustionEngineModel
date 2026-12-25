@@ -363,7 +363,7 @@ EngineScene::PlantAtlas EngineScene::foliageAtlas(const std::array<Mesh,lodCount
         std::vector<PlantVertex> mesh;
         mesh.reserve(src->mesh.size());
         for(const auto& v:src->mesh)
-            mesh.push_back({v.position,v.normal,v.material.x,v.material.y,0,v.material.z});
+            mesh.push_back({v.position,v.normal,v.material.x,v.material.y,float(i!=0 && v.material.w==-18),v.material.z});
         for(int view=0;view<Atlas::views;++view) {
             const int frame=Atlas::objectStart+int(i)*Atlas::views+view;
             auto* p=result.pixels.data()+Atlas::layer(frame)*Atlas::layerPixels+Atlas::offset(frame);

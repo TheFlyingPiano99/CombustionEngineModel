@@ -1139,16 +1139,33 @@ namespace {
         speed.scroll(-80);
         require(speed.effective(false,false)==3,"Keep the slow end of the flight speed range");
         workshop::ChaseCamera chase{9.4f};
-        chase.advance(.016f,true,{210,80},-1);
-        const auto orbit=chase.yaw, zoom=chase.zoom;
-        chase.advance(1,false,{},0);
-        require(orbit!=0 && chase.yaw==orbit && std::abs(zoom-9.4f*std::exp(.1f))<.001f,
-                "Right drag should hold briefly and preserve the wheel response");
-        for(int i=0;i<300;++i) chase.advance(.016f,false,{},0);
+        chase.advance(.016f,8,true,{210,80},-1);
+        const auto orbit=chase.yaw, pitch=chase.pitch, zoom=chase.zoom;
+        require(orbit!=0 && std::abs(zoom-9.4f*std::exp(.1f))<.001f,
+                "Right drag should preserve the wheel response");
+        for(float speed:{0.f,-10.f,1.f,5.f/3.6f}) {
+            chase.advance(.75f,8,false,{},0);
+            chase.advance(2,speed,false,{},0);
+            require(chase.yaw==orbit && chase.pitch==pitch,
+                    "Stopping, reversing or slowing to 5 km/h must reset the continuous forward interval");
+        }
+        chase.advance(.8f,8,false,{},0);
+        chase.advance(.5f,8,true,{},0);
+        chase.advance(1,8,false,{},0);
+        require(chase.yaw==orbit && chase.pitch==pitch,"Releasing orbit needs a fresh second of forward travel");
+        chase.advance(.1f,8,false,{},0);
+        require(std::abs(chase.yaw-orbit*std::exp(-.3f))<1e-5f,"Ease back only after the threshold");
+        const auto partial=chase.yaw;
+        chase.advance(.1f,-8,false,{},0);
+        chase.advance(.75f,8,false,{},0);
+        require(chase.yaw==partial,"Reversing interrupts an ongoing recenter");
+        chase.advance(.5f,8,false,{},0);
+        require(std::abs(chase.yaw-partial*std::exp(-.75f))<1e-5f,"Only ease for time past one second");
+        for(int i=0;i<300;++i) chase.advance(.016f,8,false,{},0);
         const auto arm=chase.arm(1.57079633f);
         require(std::abs(arm.x)<.001f && arm.y<-.9f && arm.z-chase.focusLift()<.2f && chase.zoom==zoom,
                 "Chase camera must face ahead from behind without resetting zoom");
-        chase.advance(.016f,false,{},-40);
+        chase.advance(.016f,0,false,{},-40);
         require(chase.zoom==40,"Extended chase zoom limit");
         workshop::CameraMotion motion;
         const workshop::CameraPose a{{5,0,1},{0,0,1}}, b{{-5,0,1},{0,0,1}};
