@@ -1,4 +1,5 @@
 #include "world/terrain_cache.hpp"
+#include "world/weather_service.hpp"
 #include <atomic>
 #include <fstream>
 #include <iostream>
@@ -123,6 +124,53 @@ void failures() {
     require(blocked.read(a).empty(),"filesystem failure is a cache miss");
 }
 
+void weatherRecovery() {
+    Temporary temp;
+    const auto here=workshopLocations.front().coordinate;
+    const auto down=[](const auto&,auto&) -> bool { throw std::runtime_error("offline"); };
+    WeatherService service;
+    const auto offline=[&] {
+        service.start(here,down,30s,temp.root);
+        waitFor([&]{return service.status().find("RETRYING")!=std::string::npos;});
+    };
+    offline();
+    const auto initial=service.sample();
+    require(initial.valid && initial.temperature_C==15 && initial.pressure_kPa==101.325f &&
+            initial.windSpeed_m_s==2 && !initial.precipitation_mm_h,"safe cold start without network");
+    const auto online=[](const auto&,std::string& body) {
+        body=R"({"current":{"temperature_2m":21,"relative_humidity_2m":68,"surface_pressure":1004,
+              "wind_speed_10m":4,"wind_direction_10m":90,"cloud_cover":30,"precipitation":2}})";
+        return true;
+    };
+    service.start(here,online,30s,temp.root);
+    waitFor([&]{return service.status()=="LIVE WEATHER";});
+    const auto stamp=service.sample().observedUnixSeconds;
+    offline();
+    require(service.status()=="CACHED WEATHER / RETRYING" && service.sample().temperature_C==21 &&
+            service.sample().observedUnixSeconds==stamp && service.sample().precipitation_mm_h==2,
+            "offline restart recovers original local observation");
+    auto far=here;
+    far.latitude_deg-=5.12; // same slot, outside the cached area
+    service.setLocation(far);
+    waitFor([&]{return service.status()=="DEFAULT WEATHER / RETRYING";});
+    require(service.sample().temperature_C==15,"do not carry weather into another region");
+    service.stop();
+    for(const auto& item:fs::directory_iterator(temp.root))
+        std::ofstream(item.path(),std::ios::trunc)<<"corrupt";
+    offline();
+    require(service.status()=="DEFAULT WEATHER / RETRYING","corrupt snapshot is a cache miss");
+    service.start(here,online,30s,temp.root);
+    waitFor([&]{return service.status()=="LIVE WEATHER";});
+    require(service.sample().temperature_C==21,"online recovery replaces corrupt cache");
+    require(!parseOpenMeteo(R"({"current":{"temperature_2m":21,"relative_humidity_2m":68,
+        "surface_pressure":1004,"wind_speed_10m":1e30,"wind_direction_10m":0}})").valid,
+        "reject unsafe wind before physics and particle generation");
+    const auto polar=parseOpenMeteo(R"({"current":{"temperature_2m":-78,"relative_humidity_2m":60,
+        "surface_pressure":670,"wind_speed_10m":2,"wind_direction_10m":45}})");
+    require(polar.valid && polar.temperature_C==-78 && polar.atmosphere().temperature_C==-70,
+            "polar weather stays readable without exceeding engine limits");
+}
+
 void recovery() {
     Temporary temp;
     TerrainCache cache(temp.root);
@@ -159,6 +207,7 @@ int main() try {
     eviction();
     failures();
     recovery();
+    weatherRecovery();
     return 0;
 } catch(const std::exception& e) {
     std::cerr<<e.what()<<'\n';

@@ -498,7 +498,19 @@ public:
           maxCached(std::max<std::size_t>(1, maxCached)) {
         workerCount = std::clamp<std::size_t>(workerCount, 1, 8);
         workers.reserve(workerCount);
-        for (std::size_t i = 0; i < workerCount; ++i) workers.emplace_back([this] { run(); });
+        for (std::size_t i = 0; i < workerCount; ++i) {
+            try {
+                workers.emplace_back([this] { run(); });
+            } catch(const std::system_error&) {
+                // A partially constructed pool must not unwind through
+                // joinable std::threads (which would call terminate).
+                if(workers.empty()) throw;
+                break; // continue at reduced parallelism
+            } catch(...) {
+                stop();
+                throw;
+            }
+        }
     }
     ~TileStream() { stop(); }
     TileStream(const TileStream&) = delete;

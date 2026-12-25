@@ -2,6 +2,7 @@
 #include "ui/navigation_map.hpp"
 #include "ui/dialogue_ui.hpp"
 #include "render/camera_motion.hpp"
+#include "render/inventory_compass.hpp"
 #include "world/star_catalog.hpp"
 #include "world/celestial.hpp"
 #include "render/shutter_sampling.hpp"
@@ -202,6 +203,63 @@ namespace {
                 "A new search must accept offline coordinates and keyboard selection");
     }
 
+    void pocketCompass() {
+        workshop::PocketCompass compass;
+        const Vector3 north{0,1,0}, east{1,0,0};
+        auto advance=[&](int frames,Vector3 direction) {
+            for(int i=0;i<frames;++i) compass.advance(1.f/60,direction);
+        };
+        require(!compass.visible(),"Compass starts stowed");
+        compass.toggle();
+        float peakSwing=0, peakRock=0;
+        for(int i=0;i<25;++i) {
+            advance(1,north);
+            peakSwing=std::max(peakSwing,std::abs(compass.azimuth()+compass.wrist()));
+            peakRock=std::max(peakRock,std::hypot(compass.rock(),compass.roll()));
+        }
+        const float lift=compass.lift(), lid=compass.lid();
+        require(lift>0 && lift<1 && lid>0 && lid<PI/2 && peakSwing>.05f && peakRock>.02f,
+                "The moving case excites the needle before the lid opens fully");
+        compass.toggle();
+        advance(5,north);
+        require(compass.lift()<lift && compass.lid()<lid,"Toggle reverses both animations in flight");
+        compass.toggle();
+        advance(300,north);
+        require(compass.lift()==1 && compass.lid()>PI/2 && std::abs(compass.azimuth())<.005f,
+                "The raised needle must settle pointing forward at north");
+
+        using Model=inventory::Compass;
+        const Model mesh;
+        const auto transforms=Model::transforms(compass);
+        const Vector3 hinge{0,Model::hingeY,Model::hingeZ};
+        require(Vector3Distance(Vector3Transform(hinge,transforms[Model::lid]),
+                                Vector3Transform(hinge,transforms[Model::casework]))<1e-5f,
+                "Lid remains attached to the hinge");
+        std::size_t next=0;
+        for(int i=0;i<Model::count;++i) {
+            const auto part=mesh.parts[i];
+            require(part.first==next && part.size && part.size%3==0,"Inventory mesh uses complete triangle ranges");
+            next+=part.size;
+        }
+        require(next==mesh.vertices.size(),"Each part is drawn once");
+        advance(6,east);
+        require(compass.azimuth()<PI/2-.15f && std::abs(compass.roll())>.001f,
+                "Pivot drag and rocking respond to a camera turn");
+        advance(30,east);
+        require(compass.azimuth()>PI/2,"The underdamped needle should cross north before settling");
+        advance(240,east);
+        const auto pointer=Model::transforms(compass)[Model::needle];
+        require(Vector3Transform({0,.5f,0},pointer).x<-.499f,"North is left when looking east");
+        advance(3,{0,0,1});
+        require(std::abs(compass.azimuth()-PI/2)<.005f,"Vertical view must retain the last heading");
+        advance(300,{.001f,-1,0});
+        advance(6,{-.001f,-1,0});
+        require(std::abs(std::abs(compass.azimuth())-PI)<.01f,"Crossing south must not impart a full turn");
+        compass.toggle();
+        advance(50,north);
+        require(!compass.visible() && compass.lift()==0 && compass.lid()==0,"Closing stows the entire item");
+    }
+
     void navigationChart() {
         using namespace world::chart;
         View view{project({0,179.999,0}),12};
@@ -279,6 +337,21 @@ namespace {
             if(!uploaded) std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         require(uploaded && downloads==1,"Opening the preloaded chart should reuse the worker's sheet");
+
+        // Icons are an overlay, independent of tile availability or zoom.
+        navigation::Map offline;
+        offline.fetch=[](auto,std::string&){return false;};
+        offline.toggle(site);
+        const auto badges=[&](double zoom) {
+            offline.view.zoom=zoom;
+            canvas.start(1280,800);
+            offline.draw(canvas,1280,800,site,[](const auto&){});
+            return std::ranges::count_if(canvas.vertices,[](const auto& v) {
+                return v.color.r==176 && v.color.g==68 && v.color.b==33;
+            })/3; // one roof triangle per hangar
+        };
+        require(badges(0)==world::workshopLocations.size() && badges(16)==1,
+                "All hangars appear at world scale; the local one remains visible under the player marker");
     }
 
     void chartWeather() {
@@ -1345,6 +1418,7 @@ int main() {
                     "Sky maps must decode as equirectangular textures");
             UnloadImage(image);
         }
+        pocketCompass();
         navigationChart();
         chartWeather();
         worldSearch();

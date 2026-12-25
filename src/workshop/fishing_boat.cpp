@@ -84,8 +84,8 @@ Vector3 FishingBoat::motorPosition() const {
 }
 
 void FishingBoat::updateWeather(double seconds,std::optional<Breeze> measured) {
-    water.weather(seconds,!aboard && !tow,measured);
-    if (aboard || tow) return;
+    water.weather(seconds,!aboard && !tow && !adrift,measured);
+    if (aboard || tow || adrift) return;
     // The lines hold position and heading. No water-grid steps at the
     // mooring. Hand the pose and its derivatives straight to the hull solver.
     const float exposure=std::min(1.f,std::sqrt(water.breeze.speedSquared()));
@@ -100,6 +100,7 @@ void FishingBoat::updateWeather(double seconds,std::optional<Breeze> measured) {
 void FishingBoat::board() {
     water.follow(x,y);
     aboard=true;
+    adrift=false;
     weigh();
 }
 
@@ -109,8 +110,21 @@ void FishingBoat::dock() {
     moor();
 }
 
+void FishingBoat::leave() {
+    tow.reset();
+    aboard=ignition=false;
+    adrift=true;
+    throttle=pull=0;
+    if(motor) {
+        motor->engine.setStarterEngaged(false);
+        motor->engine.cancelStarterPull();
+        weigh();
+    }
+}
+
 void FishingBoat::moor() {
     tow.reset();
+    adrift=false;
     aboard = ignition = false;
     speed = sway = yaw = steer = throttle = pull = 0;
     heave = pitch = roll = heaveRate = pitchRate = rollRate = 0;
@@ -132,7 +146,7 @@ void FishingBoat::moor() {
 }
 
 void FishingBoat::advance(float dt, Controls k) {
-    if (!motor || (!aboard && !tow) || !(dt > 0)) return;
+    if (!motor || (!aboard && !tow && !adrift) || !(dt > 0)) return;
     dt = std::min(dt,.1f);
     auto& e = motor->engine;
     if (k.pull && pull <= 0 && rpm < 600) {

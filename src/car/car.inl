@@ -113,6 +113,8 @@ void Car::switchLamps(bool brakePedal) {
 void Car::board() {
     if(driving) return;
     driving=true;
+    coasting=false;
+    parkedClearance.reset();
     body.load(fuel,true);
     body.weigh(axles,wheelbase);
 }
@@ -126,36 +128,46 @@ void Car::park() {
     parkInPlace();
 }
 
-void Car::parkInPlace() {
+void Car::leave() {
+    // Shut down and leave the transmission in neutral, but never erase
+    // chassis, suspension, wheel or fluid momentum on a change of driver.
     disconnectWinch();
-    travelRemainder={};
-    contacts={};
-    immersion_m={};
+    coasting=true;
+    quietSeconds=0;
     driving=ignition=lights=braking=false;
     body.load(fuel,false);
     body.weigh(axles,wheelbase);
-    water.reset();
-    displaced_m3=intakeDepth=wetTime=flooding=0;
-    hydro={};
-    parking=true;
-    blocked=false;
     drive.locked=false;
-    throttle=speed=sway=yaw=rpm=exhaust=0;
+    throttle=rpm=exhaust=0;
     tailpipeFlow={};
     for(auto& bulb:bulbs) bulb.current_A=bulb.light=0;
     gearbox={};
-    for(auto& axle:axles) {
-        axle.steeringAngle_rad=0;
-        for(auto& wheel:axle.wheels) wheel.steer=wheel.omega=0;
-    }
     engine->setClutchEngaged(false);
     engine->setStarterEngaged(false);
     engine->setBatteryMaster(false);
     engine->setGeneratorField(false);
     switchLamps(false);
-    engine->getDriveshaft()->setSpeed_rad_s(0);
     engine->getCrankshaft()->setSpeed_rad_s(0);
     for(std::size_t m=0;m<engine->getMagnetoCount();++m) engine->setMagnetoEnabled(m,false);
+}
+
+void Car::parkInPlace() {
+    leave();
+    coasting=false;
+    travelRemainder={};
+    contacts={};
+    immersion_m={};
+    water.reset();
+    displaced_m3=intakeDepth=wetTime=flooding=0;
+    hydro={};
+    parking=true;
+    blocked=false;
+    speed=sway=yaw=0;
+    for(auto& axle:axles) {
+        axle.steeringAngle_rad=0;
+        for(auto& wheel:axle.wheels) wheel.steer=wheel.omega=0;
+    }
+    engine->getDriveshaft()->setSpeed_rad_s(0);
 }
 
 Car::ContactFrame Car::prepareContacts(const Surface& surface,const WaterEnvironment* environment) {
@@ -262,46 +274,53 @@ Car::ContactFrame Car::prepareContacts(const Surface& surface,const WaterEnviron
 void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
                   const WaterEnvironment* environment,std::span<const Barrier> barriers,bool fineContact,Tow* tow) {
     vegetationImpact={};
-    if(!engine || !driving || !(dt>0)) return;
+    if(!engine || (!driving && !coasting) || !(dt>0)) return;
     auto& e=*engine;
-    if(k.start && !drowned) ignition=true;
-    if(k.stop) ignition=false;
-    if(k.park) parking=!parking;
-    if(k.lamp) lights=!lights;
-    if(k.refuel && nearBay() && !ignition) e.refuel(e.getFuelTankCapacity_kg()-e.getFuelTank_kg());
-    if(k.toggleAssist) clutchAssist=!clutchAssist;
-    const int shiftGear=(clutchAssist || k.clutch) ? k.shift : 0;
-    const int gear=std::clamp(gearbox.currentGear+shiftGear,-1,ManualGear::topGear);
-    const bool changeRange=k.range && std::abs(speed)<.5f;
-    const bool changeGear=gear!=gearbox.currentGear && (gear>=0 || speed<.5f) && (gear<=0 || speed>-.5f);
-    if(changeGear || changeRange) {
-        e.setClutchEngaged(false);
-        gearbox.clutchEngagement=0;
-        if(changeRange) drive.locked=!drive.locked;
-        if(changeGear) gearbox.currentGear=gear;
-        if(gearbox.currentGear) e.setTransmissionGearRatio(gearbox.ratio(drive.locked));
+    if(driving) {
+        if(k.start && !drowned) ignition=true;
+        if(k.stop) ignition=false;
+        if(k.park) parking=!parking;
+        if(k.lamp) lights=!lights;
+        if(k.refuel && nearBay() && !ignition) e.refuel(e.getFuelTankCapacity_kg()-e.getFuelTank_kg());
+        if(k.toggleAssist) clutchAssist=!clutchAssist;
+        const int shiftGear=(clutchAssist || k.clutch) ? k.shift : 0;
+        const int gear=std::clamp(gearbox.currentGear+shiftGear,-1,ManualGear::topGear);
+        const bool changeRange=k.range && std::abs(speed)<.5f;
+        const bool changeGear=gear!=gearbox.currentGear && (gear>=0 || speed<.5f) && (gear<=0 || speed>-.5f);
+        if(changeGear || changeRange) {
+            e.setClutchEngaged(false);
+            gearbox.clutchEngagement=0;
+            if(changeRange) drive.locked=!drive.locked;
+            if(changeGear) gearbox.currentGear=gear;
+            if(gearbox.currentGear) e.setTransmissionGearRatio(gearbox.ratio(drive.locked));
+        }
+        braking=k.brake>0 || parking;
+        e.setAtmosphere(air);
+        e.setBatteryMaster(true);
+        e.setGeneratorField(ignition);
+        e.setElectricLoadSwitch(ElectricDeviceRole::instruments,ignition);
+        e.setElectricLoadSwitch(ElectricDeviceRole::fuelPump,ignition);
+        e.setElectricLoadSwitch(ElectricDeviceRole::primingPump,k.start && ignition);
+        e.setElectricLoadSwitch(ElectricDeviceRole::coolantPump,ignition && coolant>95);
+        e.setFuelPumpEnabled(ignition);
+        switchLamps(k.brake>0);
+        e.setRadiatorOpening(std::clamp((coolant-65)/20,.12f,1.f));
+        // Belt fan and forward motion supply airflow without a propeller.
+        e.setRadiatorRamAirSpeed_m_s(std::hypot(std::max(0.f,speed),rpm*.0035f));
+        body.load(e.getFuelTank_kg(),true,winch.paid);
+        body.weigh(axles,wheelbase);
+    } else {
+        k={};
+        braking=parking;
+        k.brake=parking ? 1.f : 0.f;
     }
-    braking=k.brake>0 || parking;
-    e.setAtmosphere(air);
-    e.setBatteryMaster(true);
-    e.setGeneratorField(ignition);
-    e.setElectricLoadSwitch(ElectricDeviceRole::instruments,ignition);
-    e.setElectricLoadSwitch(ElectricDeviceRole::fuelPump,ignition);
-    e.setElectricLoadSwitch(ElectricDeviceRole::primingPump,k.start && ignition);
-    e.setElectricLoadSwitch(ElectricDeviceRole::coolantPump,ignition && coolant>95);
-    e.setFuelPumpEnabled(ignition);
-    switchLamps(k.brake>0);
-    e.setRadiatorOpening(std::clamp((coolant-65)/20,.12f,1.f));
-    // Belt fan and forward motion supply airflow without a propeller.
-    e.setRadiatorRamAirSpeed_m_s(std::hypot(std::max(0.f,speed),rpm*.0035f));
-    body.load(e.getFuelTank_kg(),true,winch.paid);
-    body.weigh(axles,wheelbase);
     auto frame=prepareContacts(surface,environment);
     auto& ground=contacts;
     Car* other=tow ? tow->other : nullptr;
     ContactFrame passive{};
     if(other) {
         other->vegetationImpact={};
+        other->braking=false; // release the parking brake during recovery
         passive=other->prepareContacts(surface,environment);
     }
     if(winch.connected()) {
@@ -394,6 +413,20 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
         remainder-=interval;
     }
     blocked|=wallContact;
+    if(!driving) {
+        // Only sleep a braked, settled chassis on dry support. A free
+        // roller, falling vehicle or flooded truck still needs its solver.
+        const bool quiet=parking && !water && speed==0 && sway==0 && yaw==0 &&
+            std::abs(body.vz)<.008f && std::hypot(body.rollRate,body.pitchRate)<.008f &&
+            std::ranges::all_of(axles,[](const auto& a) {
+                return std::ranges::all_of(a.wheels,[](const auto& w) {
+                    return w.tire.normal>0 && std::abs(w.hubRate)<.01f && std::abs(w.omega)<.02f;
+                });
+            });
+        quietSeconds=quiet ? quietSeconds+std::min(dt,.065f) : 0.f;
+        if(quietSeconds>=1) coasting=false;
+        return;
+    }
     const auto status=*e.getElectricalStatus();
     volts=status.busVoltage_V;
     battery=status.batteryCharge;

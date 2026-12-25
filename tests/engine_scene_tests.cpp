@@ -1870,10 +1870,9 @@ int main(int argc, char** argv) try {
         auto pavement=[](float,float){return Car::Ground{0,0,true};};
         // Keep the accelerator down across all upshifts. An undersized
         // clutch used to leave the engine at ignition cut even in fourth.
-        require(!t.clutchAssist,"A new truck must default to a manual clutch");
+        require(t.clutchAssist,"A new truck must default to clutch assist");
         for(int i=0;i<760;++i) {
             Car::Controls keys;
-            keys.toggleAssist=i==0;
             keys.start=i<55;
             keys.range=i==80 || i==90 || i==275;
             keys.park=i==200;
@@ -2001,7 +2000,8 @@ int main(int argc, char** argv) try {
         auto pavement=[](float,float){return Car::Ground{0,0,true};};
         const auto initial=t.fuel;
         // Select the full range with the manual clutch while parked.
-        t.advance(.02f,{.range=true},pavement);
+        t.advance(.02f,{.range=true,.toggleAssist=true},pavement);
+        require(!t.clutchAssist,"V disables assist independently on this truck");
         for(int gear=1;gear<=7;++gear) {
             t.advance(.02f,{.shift=1,.clutch=true},pavement);
             require(t.gearbox.currentGear==gear && t.drive.locked &&
@@ -2259,6 +2259,16 @@ int main(int argc, char** argv) try {
                 clickAbove(scene->boatPosition(),Target::boat);
                 require(scene->boat.aboard && !scene->truck.driving && scene->truck.parking &&
                         scene->truck.x==Car::homeX-25,"Boarding leaves the truck in place");
+                const auto beforeRelease=scene->truck.x;
+                const auto nearObserver=scene->observerPosition();
+                scene->setObserver(Vector3Add(scene->truckPosition(),{0,0,400*u}));
+                scene->advanceUncontrolled(.04f);
+                require(scene->truck.x==beforeRelease && scene->truck.speed==3,
+                        "A truck billboard freezes without erasing momentum");
+                scene->setObserver(nearObserver);
+                scene->advanceUncontrolled(.04f);
+                require(scene->truck.coasting && scene->truck.x<beforeRelease && !scene->truck.driving,
+                        "The unattended truck keeps moving under its existing brake and inertia");
                 scene->boat.y=40;
                 scene->boat.heading=.7f;
                 scene->boat.throttle=.4f;
@@ -2630,12 +2640,25 @@ int main(int argc, char** argv) try {
                         return a.anchor.kind==Winch::Kind::boat && a.anchor.point.x>0;
                     });
                     require(bow!=hooks.end() && scene->connectWinch(bow->anchor),"Pick the bow without boarding");
+                    auto scout=Vector3Add(scene->boatPosition(),{0,0,275*u});
+                    const float tugTime=tug.time, hullTime=hull.time;
+                    scene->advanceUncontrolled(.04f,&scout);
+                    require(tug.time==tugTime && hull.time==hullTime && tug.winch.connected(),
+                            "Freeze both ends of a tow when just the launch is a billboard");
                     for(int i=0;i<100;++i) scene->advanceTruck(.016f,{.winch=1});
                     std::cout<<"Winch launch: "<<12-hull.x<<" m, "<<tug.winch.tension<<" N"<<std::endl;
                     require(!hull.aboard && hull.tow && hull.x<11.98f && tug.winch.connected(),
                             "Recovery must pull an uncrewed launch through the water");
                     scene->disconnectWinch();
-                    require(!hull.tow && !tug.winch.connected(),"Releasing the line moors the recovered launch");
+                    require(!hull.tow && hull.adrift && !tug.winch.connected(),"Releasing the line frees the launch");
+                    const auto releaseTime=hull.time;
+                    scene->setObserver(scout);
+                    scene->advanceUncontrolled(.02f);
+                    require(hull.time==releaseTime,"A distant drifting launch freezes");
+                    scene->setObserver({});
+                    scene->advanceUncontrolled(.02f);
+                    require(hull.time>releaseTime && !hull.aboard,"Uncrewed hull and water keep stepping");
+                    hull.moor();
                     tug.park();
                     hull.x=x; hull.y=y; hull.heading=heading;
                 }
@@ -5055,12 +5078,22 @@ int main(int argc, char** argv) try {
                             "A dry centre is insufficient when the front overhang crosses the shoreline");
                     maps(false);
                     const float floor=yard->truckSurface(0,0).height;
-                    require(yard->spawnTruck(first,0,drawing) && yard->truck.driving && yard->truckInFrame() &&
+                    require(yard->spawnTruck(first,0,drawing) && yard->truck.clutchAssist && yard->truck.driving && yard->truckInFrame() &&
                             yard->truck.engine.get()!=stock && std::abs(yard->truck.body.z-floor-1)<.001f,
                             "Remote truck has its own engine and starts one metre above the surface");
                     const auto* engine=yard->truck.engine.get();
                     yard->build(state);
-                    for(int i=0;i<10;++i) yard->advanceTruck(.01f,{});
+                    auto scoutEye=Vector3Add(yard->truckPosition(),{0,0,300*u});
+                    const auto dropTime=yard->truck.time;
+                    view_settings::Scenery reduced;
+                    reduced.quality=.5f;
+                    yard->setObjectRanges(reduced);
+                    yard->advanceUncontrolled(.01f,&scoutEye);
+                    require(yard->truck.time==dropTime,"Adaptive billboard cutoff freezes a detached truck");
+                    yard->setObjectRanges({});
+                    yard->advanceUncontrolled(.01f,&scoutEye);
+                    require(yard->truck.time>dropTime,"A detached mesh resumes falling without driver input");
+                    for(int i=1;i<10;++i) yard->advanceTruck(.01f,{});
                     require(yard->truck.body.z<floor+.99f && yard->truck.body.z>floor+.8f && yard->truck.body.vz<0,
                             "Gravity, not a snap to terrain, lowers a new truck during the glide");
                     for(int i=0;i<140;++i) yard->advanceTruck(.01f,{});

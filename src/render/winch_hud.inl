@@ -3,6 +3,7 @@
     std::vector<LineMarker> lineMarkers;
     bool selectingLine=false;
     int winding=0;
+    int mouseWinding=0;
     unsigned seenBreaks=0;
     float breakNotice=0;
     static constexpr Rectangle lineButton{18,118,138,39}, haul{165,118,116,39}, payout{290,118,116,39};
@@ -24,11 +25,18 @@
     // must not fall through to boarding the vehicle behind it.
     bool lineInput(Vector2 mouse,bool click,bool held) {
         const bool attached=scene.truck.winch.connected();
+        if(uiInput.pressed[GLFW_KEY_X] || (!attached && uiInput.pressed[GLFW_KEY_B])) {
+            if(attached) scene.disconnectWinch();
+            selectingLine=!uiInput.pressed[GLFW_KEY_X] && !selectingLine;
+            lineMarkers.clear();
+            winding=mouseWinding=0;
+            return true;
+        }
         const bool primary=CheckCollisionPointRec(mouse,lineButton);
         const int request=!attached ? 0 : CheckCollisionPointRec(mouse,haul) ? 1 :
                           CheckCollisionPointRec(mouse,payout) ? -1 : 0;
         const auto* marker=attached || selectingLine ? closestMarker(mouse) : nullptr;
-        if(!held || !attached || request!=winding) winding=0;
+        if(!held || !attached || request!=mouseWinding) mouseWinding=0;
         if(primary || request || marker) uiInput.cursor=MOUSE_CURSOR_POINTING_HAND;
         const bool consumes=selectingLine || primary || request || marker;
         if(click) {
@@ -36,13 +44,16 @@
                 if(attached) scene.disconnectWinch();
                 else selectingLine=!selectingLine;
                 lineMarkers.clear();
-                winding=0;
-            } else if(request) winding=request;
+                mouseWinding=0;
+            } else if(request) mouseWinding=request;
             else if(marker && scene.connectWinch(marker->anchor)) {
                 selectingLine=false;
                 lineMarkers.clear();
             }
         }
+        const bool reel=uiInput.keys[GLFW_KEY_I] || mouseWinding>0;
+        const bool pay=uiInput.keys[GLFW_KEY_O] || mouseWinding<0;
+        winding=scene.truck.winch.connected() ? int(reel)-int(pay) : 0;
         return consumes;
     }
 
@@ -69,27 +80,24 @@
             const auto p=m.pixel;
             const bool hot=&m==hover;
             if(attached) {
-                circle(p,15,shadow);
+                for(float s:{-7.f,7.f}) line({p.x-7,p.y-s},{p.x+7,p.y+s},5,shadow);
                 for(float s:{-7.f,7.f}) line({p.x-7,p.y-s},{p.x+7,p.y+s},3,hot?cream:red);
             } else {
                 ring(p,6,12,0,360,24,shadow);
                 ring(p,8,hot?12.f:10.f,0,360,24,hot?amber:cream);
             }
         }
-        button(lineButton,attached?"DETACH  X":selectingLine?"CANCEL":"WINCH",attached || selectingLine,16);
+        button(lineButton,attached?"DETACH [X]":selectingLine?"CANCEL [B]":"WINCH [B]",attached || selectingLine,16);
         if(attached) {
-            button(haul,"REEL IN",winding>0,15);
-            button(payout,"PAY OUT",winding<0,15);
+            button(haul,"REEL IN [I]",winding>0,15);
+            button(payout,"PAY OUT [O]",winding<0,15);
             char status[96];
             std::snprintf(status,sizeof(status),"%.1f / %.0f M     %.1f KN     %.0f A%s",
                 w.paid,Winch::limit,.001f*w.tension,w.current,
                 w.paid>=Winch::limit ? "    LIMIT" : winding && w.current<.1f ? "    STOPPED" : "");
-            rectangle({18,161,388,36},shadow);
-            text(status,{30,169},14,w.tension>.7f*Winch::breakingLoad ? red : cream);
-            rectangle({18,194,388*std::min(1.f,w.tension/Winch::breakingLoad),3},amber);
+            hudText(status,{30,169},14,w.tension>.7f*Winch::breakingLoad ? red : cream);
         } else if(selectingLine || breakNotice>0) {
             const char* hint=selectingLine ? "SELECT AN ANCHOR  /  30 M   -   RMB TO LOOK" : "CABLE SNAPPED";
-            rectangle({161,118,textWidth(hint,14)+26,39},shadow);
-            text(hint,{174,130},14,selectingLine ? cream : red);
+            hudText(hint,{174,130},14,selectingLine ? cream : red);
         }
     }

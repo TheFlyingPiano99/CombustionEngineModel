@@ -1,5 +1,6 @@
 #include "ui/navigation_map.hpp"
 #include "ui/place_search.hpp"
+#include "world/planet_world.hpp"
 #include <nlohmann/json.hpp>
 #include <cstdio>
 #include <fstream>
@@ -94,6 +95,9 @@ struct Painter {
     int w,h;
     Box clip{};
     std::vector<Label> labels;
+    // Labels and occupied name views borrow feature storage until the
+    // lettering pass finishes, even if a download evicts a tile meanwhile.
+    std::vector<Data> pinned;
     std::vector<std::vector<float>> rows;
     explicit Painter(Sheet& s):sheet(s),w(s.view.width),h(s.view.height),rows(h) {
         sheet.pixels.assign(w*h,empty);
@@ -270,6 +274,60 @@ struct Painter {
         sheet.names=int(occupied.size());
     }
 };
+
+void drawHangars(const View& view,Vector2 player,Vector2 mouse) {
+    using namespace workshop_ui;
+    // Keep each pin at the surveyed coordinate. Fan out only the badges
+    // when several ports share a few pixels on the world chart.
+    if(view.width<30 || view.height<138) return;
+    struct Pin { Vector2 badge; std::string_view name; };
+    std::array<Pin,world::workshopLocations.size()> pins{};
+    std::size_t count=0;
+    for(const auto& site:world::workshopLocations) {
+        const auto p=view.screen(project(site.coordinate));
+        if(p.x<0 || p.x>=view.width || p.y<48 || p.y>=view.height-54) continue;
+        const Vector2 base{float(p.x),float(p.y)};
+        Vector2 badge{};
+        for(int i=0;i<24;++i) {
+            const float dx=float((i%3+1)/2)*(i%3==1 ? -31.f : 31.f);
+            const float dy=(i%6<3 ? -1.f : 1.f)*(27.f+30.f*(i/6));
+            badge={std::clamp(base.x+dx,15.f,view.width-15.f),
+                   std::clamp(base.y+dy,63.f,view.height-69.f)};
+            if(std::hypot(player.x-badge.x,player.y-badge.y)<26) continue;
+            bool available=true;
+            for(std::size_t j=0;j<count;++j)
+                if(std::hypot(pins[j].badge.x-badge.x,pins[j].badge.y-badge.y)<30) available=false;
+            if(available) break;
+        }
+        pins[count++]={badge,site.name};
+        line(base,badge,4,ink);
+        line(base,badge,1.5f,paper);
+        circle(base,4,ink);
+        circle(base,2,accent);
+    }
+    const Pin* hover=nullptr;
+    for(std::size_t i=0;i<count;++i) {
+        const auto& pin=pins[i];
+        const auto [x,y]=pin.badge;
+        const bool hot=std::hypot(mouse.x-x,mouse.y-y)<=14;
+        if(hot) hover=&pin;
+        circle({x,y},14,ink);
+        circle({x,y},12.5f,hot ? accent : paper);
+        rectangle({x-8,y-2,16,10},ink);
+        rectangle({x-6,y,12,8},{65,124,121,255});
+        rectangle({x-.65f,y,1.3f,8},paper);
+        triangle({x-11,y-2},{x,y-10},{x+11,y-2},{176,68,33,255});
+        rectangle({x-2,y-6,4,2},paper);
+    }
+    if(hover) {
+        const std::string name=std::string("HANGAR / ").append(hover->name);
+        const float width=textWidth(name.c_str(),15)+16;
+        const float x=std::clamp(hover->badge.x-width*.5f,0.f,std::max(0.f,view.width-width));
+        const float y=hover->badge.y+(hover->badge.y>100 ? -46.f : 18.f);
+        rectangle({x,y,width,27},ink);
+        text(name.c_str(),{x+8,y+6},15,paper);
+    }
+}
 }
 
 #include "ui/map_weather.inl"
@@ -300,7 +358,19 @@ Renderer::Renderer(Fetch fetch)
         if (!fetch || !fetch(k,bytes)) return false;
         data=decode(bytes);
         return bool(data);
-    },48,3),worker([this]{run();}) {}
+    },48,3),worker([this] {
+        for(;;) {
+            try {
+                run();
+                return;
+            } catch(const std::exception& e) {
+                std::fprintf(stderr,"[chart] Unable to render map: %s\n",e.what());
+                std::unique_lock lock(mutex);
+                if(changed.wait_for(lock,std::chrono::seconds(2),[&]{return stop;})) return;
+                dirty=true;
+            }
+        }
+    }) {}
 
 Renderer::~Renderer() {
     {
@@ -358,8 +428,10 @@ void Renderer::run() {
         next->loaded=int(count);
         if (count) {
             Painter painter(*next);
-            for (auto p:positions)
-                if (auto t=tiles.get(p.key)) painter.tile(p,**t);
+            for(auto p:positions) if(auto tile=tiles.get(p.key)) {
+                painter.pinned.push_back(std::move(*tile));
+                painter.tile(p,*painter.pinned.back());
+            }
             painter.lettering(fonts,regions);
         }
         lock.lock();
@@ -476,6 +548,7 @@ void Map::draw(workshop_ui::Canvas& canvas,float w,float h,world::Geodetic posit
     const auto reading=weather.drawField(canvas,view,pointer,here,live);
     const auto player=view.screen(here);
     const Vector2 marker{float(player.x),float(player.y)};
+    drawHangars(view,marker,pointer);
     if(marker.x>=0 && marker.x<w && marker.y>=48 && marker.y<h-54) {
         circle(marker,11,ink); circle(marker,9,paper); circle(marker,6,{213,73,43,255});
     }

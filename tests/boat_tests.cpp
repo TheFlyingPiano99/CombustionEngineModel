@@ -272,6 +272,15 @@ int main(int argc,char** argv) try {
             std::abs(steering.hull.cg.y-straight.cg.y)>.0001f &&
             std::abs(steering.hull.rollInertia-straight.rollInertia)>.01f,
             "The live motor transform must move the CG and rotate its inertia");
+    steering.speed=2;
+    steering.roll=.18f;
+    steering.leave();
+    steering.updateWeather(3);
+    const auto drift=steering.time;
+    require(!steering.aboard && steering.adrift && steering.speed==2 && steering.roll==.18f,
+            "Leaving the helm does not reset a moving hull or pin it to the mooring");
+    steering.advance(.02f,{});
+    require(steering.time>drift && steering.groundSpeed()>0,"An uncrewed boat coasts");
     steering.moor();
     require(std::abs(steering.hull.mass-empty.mass)<.001f &&
             Vector3Distance(steering.hull.cg,empty.cg)<.0001f,"Mooring removes the operator and centres the motor");

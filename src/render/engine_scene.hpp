@@ -138,6 +138,7 @@ public:
     const auto& wakeHeights() const { return wakeGrid; }
     void advanceLaunch(float seconds, workshop::FishingBoat::Controls controls);
     void observeLaunch(float seconds, Vector3& freeEye);
+    void advanceUncontrolled(float seconds,Vector3* freeEye=nullptr);
     bool workshopDetailed() const { return !planetOverview && detailedWorkshop; }
     void setMapWindow(const world::MapWindow& maps,const world::MapWindow& detail={},
                       const world::HorizonWindow& horizon={},const world::SkylineWindow& skyline=world::emptySkyline) {
@@ -324,7 +325,8 @@ public:
     bool canSpawnTruck(Vector3 eye,float heading);
     bool spawnTruck(Vector3 eye,float heading,const std::filesystem::path& engineFile);
     bool truckInFrame() const;
-    bool activeTruckVisible() const { return detailedTruck; }
+    bool activeTruckVisible() const { return !planetOverview && detailedTruck; }
+    bool launchVisible() const { return !planetOverview && detailedBoat; }
     bool hasExtraTrucks() const { return fleet.size()>1; }
     bool isActiveTruck(size_t id) const { return activeTruck==id; }
     bool atTruckBay() const { return !remoteFlight() && !sailingFrame && truck.nearBay(); }
@@ -533,20 +535,23 @@ private:
     void advanceCrossings(float dt);
     void selectCrossings(Vector3 eye);
     void crossingBarriers(Vector2 centre);
-    void refreshBarriers(Vector2 center,bool launch);
+    void refreshBarriers(Vector2 center,bool launch,std::optional<size_t> passive={});
+    Car::Ground truckSurface(float x,float y,float chassisZ) const;
     void buildPlanetGlobe();
     void resetCables(const EngineSceneState<float>& state, float propellerDiameter_m);
     void resetHangar(const EngineSceneState<float>& state, float propellerDiameter_m);
     void advanceHangar(float dt, const EngineSceneState<float>& state, CFD_simulation* airflow);
     void buildFishingBoat(std::vector<EngineSceneVertex>& mesh);
     void buildTruck(std::vector<EngineSceneVertex>& mesh,const Car& t,std::vector<EngineSceneVertex>& panes);
+    bool boatInMeshRange(Vector3 eye) const;
+    bool truckInMeshRange(Vector3 eye,Vector3 position) const;
     void buildTrucks(std::vector<EngineSceneVertex>& mesh);
     bool selectTruckCards(Vector3 eye,float reach);
     void rememberTruckSite();
     void switchTruck(size_t id);
     std::optional<float> spawnFloor(Vector3 eye,float heading);
     std::optional<Vector2> truckLocal(size_t id) const;
-    void truckBarriers(Vector2 center);
+    void truckBarriers(Vector2 center,std::optional<size_t> exclude);
     void leaveTruck();
     Winch::End winchEndpoint(Winch::Anchor anchor) const;
     void buildCable(std::vector<EngineSceneVertex>& mesh) const;
@@ -813,6 +818,7 @@ private:
     std::vector<bridge_layout::ContactDeck> truckDecks;
     std::vector<planar_contact::Barrier> barriers;
     std::optional<Vector2> barrierCenter;
+    size_t staticBarrierCount=0;
     bool launchBarriers=false;
     Batches batches;
     Batches bridges;
@@ -887,5 +893,7 @@ private:
     std::stop_source terrainStop{std::nostopstate};
     std::stop_token terrainCancel; // worker snapshot only
     std::unique_ptr<EngineScene> terrainBack;
+    std::chrono::steady_clock::time_point terrainRetry{};
+    void terrainJobFailed(const char* reason);
     std::future<void> terrainWork;
 };

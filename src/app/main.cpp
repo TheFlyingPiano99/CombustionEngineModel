@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <format>
 #include <limits>
+#include <fstream>
 #include <memory>
 #include <numbers>
 #include <optional>
@@ -80,6 +81,7 @@ namespace {
     }
 
     bool decodeLocalMap(world::TileKey key,const std::string& body,world::MapData& out,bool online) {
+        if(body.empty() || body.size()>world::maxVectorBytes) return false;
         if(key.zoom==world::StreamPolicy{}.localZoom-4) {
             out=world::decodeHorizon(key,body);
             return bool(out);
@@ -700,15 +702,24 @@ int main(int argc, char** argv) {
         std::string status = audio.isPlaybackAvailable() ? "" : "No audio output device available, running silently";
 #ifdef ENGINE_VULKAN_VIEW
         workshop_radio::Player radio(executableDirectory / "music");
+        // Chart workers belong to the view. Join them, as well as the
+        // terrain streams, before draining the shared disk cache.
+        world::TerrainCache terrainCache;
         auto engineView = std::make_unique<VulkanEngineView>(avatarOptions.avatar, avatarOptions.clothSkirt,
             executableDirectory / "engines" / "canal-launch.xml");
-        engineView->setChartSource([](auto k,auto& out){return downloadVectorTile(k,out);},downloadWorldData);
+        engineView->setChartSource([&terrainCache](auto k,auto& out) {
+            try {
+                if(downloadVectorTile(k,out)) return true;
+            } catch(const std::exception&) { /* catalog unavailable */ }
+            if(k.zoom!=13 && k.zoom!=14) return false;
+            out=terrainCache.read(k);
+            return !out.empty();
+        },downloadWorldData);
         gui.placeSearch.fetch = downloadWorldData;
         std::string destination;
         world::WeatherService weather;
-        weather.start(engineView->workshopLocation(), downloadWorldData);
-        // Declared first so download workers stop before the cache drains.
-        world::TerrainCache terrainCache;
+        weather.start(engineView->workshopLocation(), downloadWorldData, std::chrono::minutes(10),
+                      world::TerrainCache::directory());
         world::ElevationStream elevationTiles([](auto k,auto& out,std::stop_token stop){return loadElevation(k,out,nullptr,stop);},
             world::StreamPolicy{}.maxVisibleTiles+1,4,
             [&](auto k,auto& out){return loadElevation(k,out,&terrainCache);});
@@ -739,7 +750,12 @@ int main(int argc, char** argv) {
             if(!downloadVectorTile(key,bytes,stop)) return false;
             out=world::decodeMap(key,bytes,false,nullptr,true);
             return bool(out);
-        },5*std::tuple_size_v<world::SkylineWindow>,2);
+        },5*std::tuple_size_v<world::SkylineWindow>,2,
+            [&terrainCache](world::TileKey key,world::MapData& out) {
+                if(key.zoom!=13 && key.zoom!=14) return false;
+                out=world::decodeMap(key,terrainCache.read(key),false,nullptr,true);
+                return bool(out);
+            });
         auto skylineStorage=std::make_unique<world::SkylineWindow>();
         auto& skyline=*skylineStorage;
         std::vector<world::TileKey> skylineKeys;
@@ -1851,6 +1867,18 @@ int main(int argc, char** argv) {
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "Error: %s\n", error.what());
+#ifdef ENGINE_VULKAN_VIEW
+        // Windowed launches may have no console. Keep the last fatal C++
+        // exception without making error reporting depend on writable storage.
+        try {
+            const auto directory=world::TerrainCache::directory();
+            if(!directory.empty()) {
+                std::filesystem::create_directories(directory);
+                std::ofstream(directory/"last-error.txt")<<std::chrono::system_clock::now()
+                    <<" UTC: "<<error.what()<<'\n';
+            }
+        } catch(...) {}
+#endif
         return 1;
     }
     return 0;

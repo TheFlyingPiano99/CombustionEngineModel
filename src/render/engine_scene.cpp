@@ -2416,8 +2416,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         captures[boatCard-hangarCard].reset();
         selectedTerrain=~std::uint64_t{};
     }
-    const bool renderBoat=boat.layout && inRange(boatPosition()) &&
-        Vector3Distance(observer,boatPosition())<objectRanges.transition(260)*unitsPerMeter;
+    const bool renderBoat=boatInMeshRange(observer);
     if(renderBoat!=detailedBoat) selectedTerrain=~std::uint64_t{};
     detailedBoat=renderBoat;
     if (workshopInterior) {
@@ -2435,7 +2434,8 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     // the sky must not step the boat simulation by several hours.
     std::optional<workshop::Breeze> measured;
     if(weather.valid) measured=workshop::Breeze{weather.windEast_m_s,weather.windNorth_m_s};
-    boat.updateWeather(weatherSeconds(),measured);
+    if(renderBoat) boat.updateWeather(weatherSeconds(),measured);
+    else boat.water.weather(weatherSeconds(),!boat.aboard && !boat.tow && !boat.adrift,measured);
     const Vector2 here{observer.x/unitsPerMeter,observer.y/unitsPerMeter};
     groundRain.advance(std::max(0.f,frameSeconds),Vector2Distance(here,lastRainPosition));
     lastRainPosition=here;
@@ -2445,7 +2445,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     }
     // At the Budapest mooring due north runs into the bank in ~12 m.
     // Point northeast along the surveyed channel on departure.
-    if(!boat.aboard && !boat.tow && boat.x==boat.dockX && boat.y==0 && getWorkshopLocationIndex()==0)
+    if(renderBoat && !boat.aboard && !boat.tow && !boat.adrift && boat.x==boat.dockX && boat.y==0 && getWorkshopLocationIndex()==0)
         boat.heading=60.f*DEG2RAD;
     // Sample the current streamed surface before placing the hull and wake.
     buildTerrain(frameSeconds);
@@ -2501,7 +2501,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     buildWeatherEffects();
     glassVertexStart = vertices.size();
     wakeRect={};
-    if (renderBoat && boat.aboard && !terrainMesh.empty() &&
+    if (renderBoat && (boat.aboard || boat.adrift || boat.tow) && !terrainMesh.empty() &&
         mappedWater(boatDatumX()+boat.x,boat.y).value_or(false)) buildWake(vertices,boat.water,boatDatumX());
     else if(renderTruck && truck.driving && truck.water && !terrainMesh.empty())
         buildWake(vertices,*truck.water,0);
@@ -3074,7 +3074,7 @@ void EngineScene::enableTerrainWorker() {
 
 void EngineScene::carryTruck(float before) {
     const auto p=truckPosition();
-    if(!truck.driving || !truckInFrame() || truck.displaced_m3>0 || std::abs(p.z-before)>=unitsPerMeter) return;
+    if(!truck.driving || !truckInFrame() || !truckInMeshRange(observer,p) || truck.displaced_m3>0 || std::abs(p.z-before)>=unitsPerMeter) return;
     // A changed terrain datum can carry a supported vehicle, never
     // one taking off, in flight or straddling a drop.
     for(int a=0;a<2;++a) for(int i=0;i<2;++i)
@@ -3096,7 +3096,7 @@ namespace {
     }
 }
 
-void EngineScene::submitTerrain(float elapsed,TerrainJob job) {
+void EngineScene::submitTerrain(float elapsed,TerrainJob job) try {
     // Snapshot input handles, not tile pixels or the live simulation.
     // The back scene has no avatar, graphics resources or worker of its own.
     auto& b=*terrainBack;
@@ -3179,6 +3179,18 @@ void EngineScene::submitTerrain(float elapsed,TerrainJob job) {
             if(!b.terrainCancel.stop_requested()) b.readyGrass=b.grassCaches;
         } else b.readyGrass={};
     });
+} catch(const std::exception& e) {
+    terrainJobFailed(e.what());
+}
+
+void EngineScene::terrainJobFailed(const char* reason) {
+    // Don't publish partially rebuilt indices or reuse scratch state from
+    // a failed job. The current terrain remains live during the backoff.
+    std::cerr<<"[terrain] Background build failed; retrying: "<<reason<<'\n';
+    terrainBack.reset();
+    terrainElapsed=0;
+    terrainMeshDirty=true;
+    terrainRetry=std::chrono::steady_clock::now()+std::chrono::seconds(2);
 }
 
 void EngineScene::publishTerrain() {
@@ -3254,10 +3266,28 @@ void EngineScene::publishTerrain() {
 
 void EngineScene::buildTerrain(float frameSeconds) {
     using Patch=terrain::Spline;
+    if(terrainRetry!=std::chrono::steady_clock::time_point{}) {
+        if(std::chrono::steady_clock::now()<terrainRetry) return;
+        try {
+            enableTerrainWorker();
+            terrainRetry={};
+        } catch(const std::exception& e) {
+            terrainJobFailed(e.what());
+            return;
+        }
+    }
     if(terrainWork.valid()) {
         terrainElapsed+=std::max(0.f,frameSeconds);
         if(terrainWork.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return;
-        terrainWork.get();
+        try {
+            terrainWork.get();
+        } catch(const std::exception& e) {
+            terrainJobFailed(e.what());
+            return;
+        } catch(...) {
+            terrainJobFailed("unknown exception");
+            return;
+        }
         publishTerrain();
         frameSeconds=terrainElapsed;
         terrainElapsed=0;
@@ -5043,7 +5073,7 @@ void EngineScene::recenterLaunch() {
 void EngineScene::observeLaunch(float seconds, Vector3& freeEye) {
     // Let the launch coast under its existing throttle while scouting.
     // Don't run it on a remote search destination's shoreline or weather.
-    if(!boat.aboard || remoteFlight() || !mappedWater(boatDatumX()+boat.x,boat.y).has_value()) return;
+    if(!boat.aboard || !boatInMeshRange(freeEye) || !mappedWater(boatDatumX()+boat.x,boat.y).has_value()) return;
     const auto frame=terrainFrame();
     advanceLaunch(seconds,{});
     fishing.advance(seconds,boat.groundSpeed(),false,false,false);
@@ -5061,8 +5091,14 @@ void EngineScene::observeLaunch(float seconds, Vector3& freeEye) {
 
 // The vehicle, not the camera or the selected render LOD, owns this
 // small collision list. Refresh on a map change or after 8 m of travel.
-void EngineScene::refreshBarriers(Vector2 center,bool launch) {
-    if(barrierCenter && launch==launchBarriers && Vector2DistanceSqr(center,*barrierCenter)<64) return;
+void EngineScene::refreshBarriers(Vector2 center,bool launch,std::optional<size_t> passive) {
+    // Scenery can be reused, but the other vehicles can move every tick.
+    const auto exclude=passive ? passive : (!launch && truck.driving ? std::optional{activeTruck} : std::nullopt);
+    if(barrierCenter && launch==launchBarriers && Vector2DistanceSqr(center,*barrierCenter)<64) {
+        barriers.resize(staticBarrierCount);
+        truckBarriers(center,exclude);
+        return;
+    }
     barrierCenter=center;
     launchBarriers=launch;
     truckDecks.clear();
@@ -5072,7 +5108,6 @@ void EngineScene::refreshBarriers(Vector2 center,bool launch) {
         const float reach=radius+(truck.winch.connected() ? Winch::limit+21 : 18)*u;
         return std::abs(p.x-center.x*u)<reach && std::abs(p.y-center.y*u)<reach;
     };
-    truckBarriers(center);
     if(!sailingFrame && !remoteFlight()) {
         const float z=hall.floor_m;
         barriers.push_back({.5f*(hall.aft_m+hall.fore_m),0,z,1,0,
@@ -5110,12 +5145,14 @@ void EngineScene::refreshBarriers(Vector2 center,bool launch) {
     }
     for(const auto& patch:treePatches) if(near(patch.center,patch.radius))
         solids(std::span(trees).subspan(patch.first,patch.count),true);
+    staticBarrierCount=barriers.size();
+    truckBarriers(center,exclude);
 }
 
 void EngineScene::advanceLaunch(float seconds, workshop::FishingBoat::Controls controls) {
     waitingForMap=false;
-    if(!boat.aboard && !boat.tow) return;
-    if(!boat.tow) recenterLaunch();
+    if(!boat.aboard && !boat.tow && !boat.adrift) return;
+    if(boat.aboard && !boat.tow) recenterLaunch();
     const float x=boat.x,y=boat.y,heading=boat.heading;
     boat.water.follow(x-2*std::cos(heading),y-2*std::sin(heading));
     boat.water.setBanks([&](float a,float b){return mappedCoverage(boatDatumX()+a,b).value_or(1.f);});

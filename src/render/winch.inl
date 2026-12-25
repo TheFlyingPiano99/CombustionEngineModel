@@ -70,10 +70,10 @@ bool EngineScene::connectWinch(Winch::Anchor a) {
 void EngineScene::disconnectWinch() {
     const auto a=truck.winch.target;
     if(a.kind==Winch::Kind::truck) {
-        fleet[a.id].parked->parkInPlace();
+        fleet[a.id].parked->leave();
         fleet[a.id].mesh.clear();
     }
-    if(boat.tow) boat.moor();
+    if(boat.tow) boat.leave();
     if(truck.winch.connected()) truck.disconnectWinch();
     barrierCenter.reset();
 }

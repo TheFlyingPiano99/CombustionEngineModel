@@ -49,6 +49,10 @@ bool routeAt(const world::MapTile& tile,Vector2 p,float clearance,bool* onRoute,
 
 
 Car::Ground EngineScene::truckSurface(float x,float y) const {
+    return truckSurface(x,y,truck.body.z);
+}
+
+Car::Ground EngineScene::truckSurface(float x,float y,float chassisZ) const {
     using Ground=Car::Ground;
     const auto pos=meters(x,y,0);
     float crossSlope=0;
@@ -65,12 +69,12 @@ Car::Ground EngineScene::truckSurface(float x,float y) const {
     bool onDeck=false;
     for(const auto& deck:truckDecks) {
         const auto top=deck.height({x,y});
-        if(top && *top<=truck.body.z+1.2f && *top>=support) {
+        if(top && *top<=chassisZ+1.2f && *top>=support) {
             support=*top;
             onDeck=true;
         }
     }
-    const float railTop=tracks.support({x,y},support,truck.body.z+1.2f,Tire::outerRadius_m);
+    const float railTop=tracks.support({x,y},support,chassisZ+1.2f,Tire::outerRadius_m);
     if(onDeck || railTop>support) return {.height=railTop,.saturation=rain,.paved=true,
                                          .finish=railTop>support ? Ground::rail : Ground::standard};
     auto geo=locationAt(pos);
@@ -121,8 +125,7 @@ void EngineScene::advanceTruck(float seconds,Car::Controls keys) {
     // Returning from a distant search may still be rebuilding this frame.
     if(!truck.driving || !truckInFrame() || (activeTruck && terrainGrid.empty())) return;
     refreshBarriers({truck.x,truck.y},false);
-    auto air=weather.valid ? weather.atmosphere() : Atmosphere{};
-    air.temperature_C=std::max(-70.f,air.temperature_C);
+    const auto air=weather.valid ? weather.atmosphere() : Atmosphere{};
     const Car::WaterEnvironment water{boat.water,boatDatumX(),
         [&](float x,float y){return mappedCoverage(x,y).value_or(0.f);},
         [&](float x,float y){return terrainHeightAt(meters(x,y,0))/unitsPerMeter;}};
@@ -160,7 +163,7 @@ void EngineScene::advanceTruck(float seconds,Car::Controls keys) {
     }
     if(breaks!=truck.winch.snaps) {
         ++lineBreaks;
-        if(tow.other) tow.other->parkInPlace();
+        if(tow.other) tow.other->leave();
         disconnectWinch();
     }
     shakeTree(truck.vegetationImpact);

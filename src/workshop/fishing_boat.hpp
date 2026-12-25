@@ -36,7 +36,7 @@ struct FishingBoat {
     };
     float x = dockX, y = 0, heading = 1.5707963f, speed = 0, yaw = 0;
     float tilt = .14f, steer = 0, throttle = 0, rpm = 0, spin = 0, pull = 0, time = 0;
-    bool aboard = false, ignition = false;
+    bool aboard = false, ignition = false, adrift = false;
     struct Tow { Vector3 eye,worldForce; };
     std::optional<Tow> tow;
     Load load{};
@@ -62,6 +62,7 @@ struct FishingBoat {
     float dockDistance() const { return std::hypot(x-dockX,y); }
     static constexpr float dockRadius = 6;
     bool nearDock() const { return dockDistance() <= dockRadius; }
+    void leave();
     void moor();
     void dock();
 private:

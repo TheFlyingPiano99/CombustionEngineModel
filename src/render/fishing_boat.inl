@@ -53,7 +53,7 @@ void EngineScene::takeControl(FlightTarget target,size_t truckId) {
     barrierCenter.reset();
     if(truck.driving && target!=FlightTarget::truck) leaveTruck();
     if(boat.aboard && target!=FlightTarget::boat) {
-        boat.moor();
+        boat.leave();
         fishing.stow();
     }
     if(target==FlightTarget::boat && !boat.aboard) boat.board();

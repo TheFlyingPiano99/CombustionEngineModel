@@ -52,7 +52,7 @@ public:
     CarBody body;
     planar_contact::VegetationImpact vegetationImpact;
     ManualGear gearbox;
-    bool clutchAssist=false;
+    bool clutchAssist=true;
     DriveConnection drive;
     std::array<Axle,2> axles;
     linearalgebra::Mat3 tilt() const {
@@ -109,6 +109,9 @@ public:
     void settle(float height);
     void translateGround(float dz);
     void board();
+    // Driver state is independent of rigid-body motion.
+    bool coasting=false;
+    void leave();
     void parkInPlace();
     void park();
     void advance(float dt,Controls keys,const Surface& surface,Atmosphere air={},
@@ -140,5 +143,5 @@ private:
     struct ContactFrame { RoadContact road; Vector2 ledge; };
     ContactFrame prepareContacts(const Surface& surface,const WaterEnvironment* environment);
     void step(float dt,Controls keys,ContactFrame& frame,Vec3 eye,Vec3 pull);
-    float remainder=0;
+    float remainder=0,quietSeconds=0;
 };
