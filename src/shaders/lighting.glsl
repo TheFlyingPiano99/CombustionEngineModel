@@ -58,6 +58,7 @@ layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
     CloudField globalClouds,regionalClouds;
     vec2 wetness;           // x: water film on paving, y: retained soil moisture
     vec2 pixelSize;         // inverse colour viewport extent
+    vec4 roadPatch;         // published LOD0 road mesh centre and slant radius
 } lighting;
 
 vec4 vegetation(int species,float z) {

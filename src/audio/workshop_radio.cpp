@@ -98,6 +98,7 @@ namespace workshop_radio {
             tire_audio::Frame tires{};
             spatial::WinchSound winch{};
             tire_audio::SplashFrame splashes{};
+            spatial::TrafficSounds traffic{};
         };
 
         explicit Impl(std::filesystem::path path) : directory(std::move(path)), worker([this](std::stop_token stop) {
@@ -157,6 +158,24 @@ namespace workshop_radio {
             float ambientGain = 0, targetGain = 0;
             spatial::Voice speaker(Receiver::sampleRate), engineer(Receiver::sampleRate);
             spatial::Voice outboard(Receiver::sampleRate);
+            // Same four-stroke exhaust cadence as the player's vehicle.
+            // Keep phase and spatial delay attached to a car, not its rank
+            // in the nearest-three list as two cars pass the listener.
+            struct RoadVoice {
+                spatial::Voice sound{Receiver::sampleRate};
+                std::uint64_t id=0;
+                float phase=0,hz=0,targetHz=0,gain=0,target=0;
+                spatial::Stereo sample() {
+                    if(!target && gain<.00001f) { id=0; return sound.process(0); }
+                    hz+=.002f*(targetHz-hz);
+                    gain+=.002f*(target-gain);
+                    phase+=hz/Receiver::sampleRate;
+                    phase-=std::floor(phase);
+                    const float x=6.2831853f*phase,wave=std::sin(x);
+                    return sound.process(gain*(wave*(1.9f-1.2f*wave*wave)+.55f*std::sin(2*x)+.28f*std::sin(4*x)));
+                }
+            };
+            std::array<RoadVoice,std::tuple_size_v<spatial::TrafficSounds>> motors{};
             float firing=0, targetFiring=0, motorGain=0, targetMotor=0, phase=0;
             DialogueVoice voice(Receiver::sampleRate);
             spatial::Room room(Receiver::sampleRate);
@@ -182,6 +201,7 @@ namespace workshop_radio {
                                          +.28f*std::sin(25.13274f*phase);
                         mix += outboard.process(motorGain*pulse);
                     }
+                    for(auto& motor:motors) mix+=motor.sample();
                     auto ears = room.process(mix);
                     ears += tires.process();
                     ears += winchSample();
@@ -229,6 +249,17 @@ namespace workshop_radio {
                     targetFiring=std::min(1800.f,current.launch.firingHz);
                 }
                 targetMotor=current.audible && current.launch.firingHz>5 ? .13f+.24f*current.launch.load : 0;
+                for(auto& motor:motors) motor.target=0;
+                if(current.audible) for(const auto& src:current.traffic) if(src.id) {
+                    auto it=std::ranges::find(motors,src.id,&RoadVoice::id);
+                    if(it==motors.end()) it=std::ranges::find(motors,0,&RoadVoice::id);
+                    if(it==motors.end()) continue; // wait for the departing voice to fade
+                    if(!it->id) it->hz=src.firingHz;
+                    it->id=src.id;
+                    it->sound.place(current.listener,src.position);
+                    it->targetHz=src.firingHz;
+                    it->target=src.gain*(.13f+.24f*src.load);
+                }
                 tires.update(current.listener,current.audible ? current.tires : tire_audio::Frame{},
                              current.audible ? current.splashes : tire_audio::SplashFrame{});
                 const auto& w=current.winch;
@@ -331,10 +362,10 @@ namespace workshop_radio {
                         spatial::Listener listener, float ambience, workshop::SpeechCue speech,
                         bool live, bool isFM, Location location, spatial::LaunchSound launch,
                         const tire_audio::Frame& tires, spatial::WinchSound winch,
-                        const tire_audio::SplashFrame& splashes) {
+                        const tire_audio::SplashFrame& splashes, spatial::TrafficSounds traffic) {
         const std::scoped_lock lock(impl->mutex);
         impl->controls = {on, audible, frequency_kHz, supply, volume, listener, ambience, speech,
-                          live, isFM, location, launch, tires, winch, splashes};
+                          live, isFM, location, launch, tires, winch, splashes, traffic};
     }
     Dial Player::directory(Location receiver) const { return impl->stream.directory(receiver); }
     std::string Player::message() const {

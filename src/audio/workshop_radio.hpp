@@ -66,7 +66,7 @@ namespace workshop_radio {
                     spatial::Listener listener = {}, float ambience = 1, workshop::SpeechCue speech = {},
                     bool live = false, bool isFM = false, Location location = {}, spatial::LaunchSound launch = {},
                     const tire_audio::Frame& tires = {}, spatial::WinchSound winch = {},
-                    const tire_audio::SplashFrame& splashes = {});
+                    const tire_audio::SplashFrame& splashes = {}, spatial::TrafficSounds traffic = {});
         Dial directory(Location receiver) const;
         std::string message() const;
     private:

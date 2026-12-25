@@ -11,6 +11,7 @@ struct Axle {
     std::array<Wheel,2> wheels;
     std::array<ShockAbsorber,2> shocks;
     float steeringAngle_rad=0;
+    float track=trackWidth_m,massScale=1;
 
     // Wheel-end losses, before reflection through the final drive. NTN
     // 9013E table 1.2: tapered roller bearings, mu = 0.0017..0.0025.
@@ -30,10 +31,10 @@ struct Axle {
     // articulation relative to the frame, never the attitude of the vehicle.
     static constexpr float maxRoll=.60f;
     float roll() const {
-        return std::asin(std::clamp((wheels[0].hubZ-wheels[1].hubZ)/trackWidth_m,
+        return std::asin(std::clamp((wheels[0].hubZ-wheels[1].hubZ)/track,
                                     -std::sin(maxRoll),std::sin(maxRoll)));
     }
-    float halfSpan() const { return .5f*trackWidth_m*std::cos(roll()); }
+    float halfSpan() const { return .5f*track*std::cos(roll()); }
     float lateral(int i) const { return i ? -halfSpan() : halfSpan(); }
     float heightAt(float y) const {
         return .5f*(wheels[0].hubZ+wheels[1].hubZ)+y*std::tan(roll());
@@ -42,11 +43,11 @@ struct Axle {
         const float angle=roll();
         const float speed=.5f*(wheels[0].hubRate+wheels[1].hubRate)+dt*heaveAcceleration;
         const float centre=.5f*(wheels[0].hubZ+wheels[1].hubZ)+dt*speed;
-        float rate=(wheels[0].hubRate-wheels[1].hubRate)/(trackWidth_m*std::cos(angle))+dt*angularAcceleration;
+        float rate=(wheels[0].hubRate-wheels[1].hubRate)/(track*std::cos(angle))+dt*angularAcceleration;
         const float next=std::clamp(angle+dt*rate,-maxRoll,maxRoll);
         if(std::abs(next)>=maxRoll && rate*next>0) rate=0;
-        const float rise=.5f*trackWidth_m*std::sin(next);
-        const float vertical=.5f*trackWidth_m*std::cos(next)*rate;
+        const float rise=.5f*track*std::sin(next);
+        const float vertical=.5f*track*std::cos(next)*rate;
         wheels[0].hubZ=centre+rise;
         wheels[1].hubZ=centre-rise;
         wheels[0].hubRate=speed+vertical;

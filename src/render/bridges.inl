@@ -1,4 +1,5 @@
 #include "render/ramp_cuts.hpp"
+#include "render/ramp_survey.hpp"
 
 // Centre lines and elevations here are local metres. Only the final
 // instance transforms are in renderer units.
@@ -38,7 +39,17 @@ void EngineScene::buildBridges() {
     using bridge_layout::direction;
 
     auto height=[&](Vector2 p){return terrainHeightAt(meters(p.x,p.y,0))/unitsPerMeter;};
-    auto wet=[&](Vector2 p){return mappedWater(p.x,p.y);};
+    // Crossings were cut against the vector shoreline. Use that same
+    // boundary for route tracing: a water-level change or a DEM blend
+    // can submerge an abutment, but must not delete or move a bridge.
+    const auto wet=[&](Vector2 p)->std::optional<bool> {
+        const auto geo=locationAt(meters(p.x,p.y,0));
+        const auto key=world::tileFor(geo,world::StreamPolicy{}.localZoom-2);
+        const auto& map=mapWindow[Tile::slot(key)];
+        if(!map || map->key!=key) return {};
+        const auto uv=world::tileUv(key,geo);
+        return world::waterCoverage(mapWindow,*map,float(uv[0]*Tile::side),float(uv[1]*Tile::side))>=.5f;
+    };
     // Walk the indexed route from the current point, not the nearest
     // road to a projected ramp tip. Stop at vertices so a bend, dead end
     // or a gap in the stream cannot turn into an invented straight road.
@@ -203,6 +214,7 @@ void EngineScene::buildBridges() {
         // Plan the landings before emitting the span. On stone bridges the
         // road starts its descent at midspan, not at a flat deck's edge.
         bridge_layout::DeckDescent descents[2];
+        bool bareBank[2]{};
         const float halfSpan=.5f*length;
         for(int end=0;end<2;++end) {
             const auto start=end?path.back():path.front();
@@ -258,8 +270,13 @@ void EngineScene::buildBridges() {
                 const float drop=std::clamp(deck-height(start),0.f,.5f*maxGrade*halfSpan);
                 descents[end]={halfSpan,drop,.5f*halfSpan};
             }
-            if(ramp.empty()) continue;
             const float bankZ=deck-descents[end].fall(halfSpan);
+            if(ramp.empty()) {
+                // A low span can meet a T directly. An exposed high end
+                // without a descent is not a landing on the road below.
+                bareBank[end]=std::abs(bankZ-height(start))<.85f;
+                continue;
+            }
             ramp.insert(ramp.begin(),Station{start,bankZ,height(start),0,0});
             approaches.push_back({width,girder,s.rail,landed,false,std::move(ramp),stone});
         }
@@ -306,6 +323,9 @@ void EngineScene::buildBridges() {
                 za=zb;
             }
         }
+        if(panels.size()==first) continue;
+        panels[first].landingA=bareBank[0];
+        panels.back().landingB=bareBank[1];
         if(stone) masonrySpans.push_back({first,panels.size(),int(std::ceil(length/9.f))});
     }
     // Each approach owns its full trace, including an unlanded end. Where
@@ -363,7 +383,7 @@ void EngineScene::buildBridges() {
             }
         }
     }
-    // Crossfall correction leaves the original longitudinal profile intact.
+    // Detect valleys in the original DEM before fitting the road mesh.
     // Replace a genuine double ramp with a short deck, not a second road
     // over a hillside. Never bridge a gap in map data or an at-grade gate.
     std::set<Key> occupied;
@@ -396,9 +416,10 @@ void EngineScene::buildBridges() {
                 line.push_back({*start,base,base,0,base});
             }
         }
-        // Bury each end under the lower shoulder. The deck and terrain
-        // meet via their upper envelope, just as on river approaches.
+        // The fine road mesh has its own wearing course. Do not start
+        // its deck below ground just because one shoulder falls away.
         const auto toe=[&](const Station& a,const Station& b) {
+            if(!dip.rail && terrainLod==0) return a.ground+roads::lift;
             const auto d=direction(a.p,b.p);
             const auto delta=Vector2Scale({-d.y,d.x},width*.5f);
             return std::min({a.ground,height(Vector2Add(a.p,delta)),height(Vector2Subtract(a.p,delta))})-.04f;
@@ -429,6 +450,14 @@ void EngineScene::buildBridges() {
         if(nativeTerrain && nativeTerrain->surface(x,y)) continue;
         spanDip({x/unitsPerMeter,y/unitsPerMeter},dip);
     }
+    roads::RampSurvey survey;
+    const Vector2 centre{observer.x/unitsPerMeter,observer.y/unitsPerMeter};
+    const float reach=terrainDetail.fine_m()+64;
+    if(terrainLod==0 && !approaches.empty()) for(const auto& map:mapWindow) if(map && map->roads)
+        railway::mappedWays(*map,terrainFrame(),centre,reach,false,
+            [&](Vector2 a,Vector2 b,bool,bool,unsigned,unsigned flags) {
+                if(!(flags&512)) survey.add(a,b,.5f*(flags&255));
+            });
     const auto firstApproach=panels.size();
     for(auto& approach:approaches) {
         auto& ramp=approach.steps;
@@ -451,13 +480,54 @@ void EngineScene::buildBridges() {
             const bridge_layout::DeckDescent descent{length,drop,ease};
             for(auto& step:ramp) step.z=deck-descent.fall(step.run);
         }
+        std::vector<bool> open;
+        const bool valley=ramp.front().run<0;
+        if(!approach.rail && terrainLod==0 && (!approach.joined || valley)) {
+            open=survey.fit(ramp,width,approach.girder,valley,height,[&](Vector2 a,Vector2 d) {
+                auto q=advance(a,d,false,nullptr,true);
+                return q && wet(*q)==false ? q : std::optional<Vector2>{};
+            });
+            // Keep the crossing, rails and parapets off the at-grade
+            // apron. Stop at an exposed ring and spend the remaining
+            // descent on the matching road arm, including at a tight T.
+            // A valley has two free ends; a river ramp has only one.
+            const auto trim=[&](bool reverse) {
+                if(reverse) { std::ranges::reverse(ramp); std::reverse(open.begin(),open.end()); }
+                float free=0;
+                while(ramp.size()>2 && !open.back() && !open[ramp.size()-2]) {
+                    const auto& end=ramp.back();
+                    const auto& prev=ramp[ramp.size()-2];
+                    if(Vector2Distance(centre,end.p)>reach-32) break;
+                    const auto axis=direction(prev.p,end.p);
+                    const auto side=Vector2Scale(bridge_layout::normal(axis),width*.5f);
+                    const float high=std::max({end.ground,height(Vector2Add(end.p,side)),height(Vector2Subtract(end.p,side))});
+                    if(end.z>high+.18f && (free>=.85f*width || end.z>high+.75f)) break;
+                    free+=Vector2Distance(prev.p,end.p);
+                    open.pop_back();
+                    ramp.pop_back();
+                }
+                if(reverse) { std::ranges::reverse(ramp); std::reverse(open.begin(),open.end()); }
+            };
+            trim(false);
+            if(valley) {
+                trim(true);
+                survey.levelSpan(ramp,width,height,[&](Vector2 a,Vector2 d) {
+                    auto q=advance(a,d,false,nullptr,true,2.f);
+                    return q && wet(*q)==false ? q : std::optional<Vector2>{};
+                });
+            }
+            p=ramp.front().p;
+            z=ramp.front().z;
+        }
+        const auto first=panels.size();
         float spacing=0;
         for(size_t i=1;i<ramp.size();++i) {
             const auto& step=ramp[i];
             float next=step.z;
-            panel(width,approach.rail,approach.girder,false,p,step.p,z,next,0,approach.stone);
+            const bool overhead=!open.empty() && (open[i-1] || open[i]);
+            panel(width,approach.rail,approach.girder,false,p,step.p,z,next,0,approach.stone && !overhead);
             spacing+=Vector2Distance(p,step.p);
-            if(!approach.stone && spacing>=36 && next>step.ground+1.6f) {
+            if(!overhead && !approach.stone && spacing>=36 && next>step.ground+1.6f) {
                 auto axis=direction(p,step.p);
                 member(bridgePier,step.p,std::atan2(axis.y,axis.x),(step.ground+next-2)*.5f,
                        2.1f,width*.75f,next-step.ground+1.1f);
@@ -466,12 +536,16 @@ void EngineScene::buildBridges() {
             p=step.p;
             z=next;
         }
+        if(panels.size()>first) {
+            panels[first].landingA=valley;
+            panels.back().landingB=valley || !approach.joined;
+        }
     }
     const auto groundTurns=bridge_layout::joinRoads(panels,mapWindow,terrainFrame(),advance,height,wet,
         [&](Vector2 p,Vector2 d,float width,float ground,float top,float girder) {
             const float bottom=ground-1.5f,cap=top-girder;
             member(bridgePier,p,std::atan2(d.y,d.x),.5f*(bottom+cap),2.1f,width*.75f,cap-bottom);
-        });
+        },[&](Vector2 p){return terrainLod==0 && Vector2Distance(p,centre)<reach-32;});
     // Ground paint follows the map until the deck actually rises clear.
     // Use the finished panels, including joined viaducts and side ramps,
     // never a speculative trace that failed to find a landing.
@@ -502,6 +576,7 @@ void EngineScene::buildBridges() {
     panels.insert(panels.end(),groundTurns.begin(),groundTurns.end());
     if(terrainCancel.stop_requested()) return;
     auto bays=bridge_layout::smoothDecks(panels);
+    if(masonrySpans.size()>1) bridge_layout::pairStoneDecks(bays,panels);
     auto edges=bridge_layout::perimeter(bays,panels);
     const bridge_layout::Masonry masonry{bridges[stoneWall],bridges[stoneArch],bridges[pierCard],unitsPerMeter};
     // smoothDecks preserves panel order. Group the finished sweep back
@@ -526,11 +601,21 @@ void EngineScene::buildBridges() {
         if(edge.prev<0) masonry.guardEnd(edge.a,1);
         if(edge.next<0) masonry.guardEnd(edge.b,-1);
     }
+    std::vector<Strip> roadDecks;
+    std::vector<Ring> landings;
     for(const auto& bay:bays) {
         if(bay.panel>=solidCount) break;
         const auto& part=panels[bay.panel];
         const auto& [a,b]=bay.deck;
         deck(bay.deck,bay.panel);
+        // Use the *finished*, quantised road cross-sections, including
+        // stone crowns, valley spans and the approaches of side branches.
+        if(!part.rail && terrainLod==0) {
+            roadDecks.push_back(Strip::unpack(bridges[bridgeDeck].back(),unitsPerMeter));
+            const auto& road=roadDecks.back();
+            if(part.landingA && bay.start==0) landings.push_back(road.a.reverse());
+            if(part.landingB && bay.end==1) landings.push_back(road.b);
+        }
         if(part.stone && bay.panel>=firstApproach)
             masonry.bank(Strip::unpack(bridges[bridgeDeck].back(),unitsPerMeter),height);
         for(int side:{0,1}) {
@@ -572,6 +657,7 @@ void EngineScene::buildBridges() {
     }
     if(terrainCancel.stop_requested()) return;
     panels.resize(solidCount);
+    buildRoads(roadDecks,landings);
     buildLevelCrossings(panels);
     buildRailways(panels);
     buildSigns();

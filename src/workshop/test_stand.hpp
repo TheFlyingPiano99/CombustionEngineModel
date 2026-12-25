@@ -33,6 +33,9 @@ namespace test_stand {
     inline Layout layout(EngineSceneModel model) {
         constexpr float u = unitsPerMeter;
         switch (model) {
+        case EngineSceneModel::inlineFour:
+            return {.4f, .72f, {.16f, .085f, -.06f}, {-.88f,-.35f}, -.52f, -2.6f,
+                    {-1.35f,.7f},1.2f,3.2f};
         case EngineSceneModel::inlineSix:
             return {.62f, 1.f, {.28f, .11f, -.085f}, {-1.1f, -.36f}, -.52f, -2.9f,
                     {-1.55f, .8f}, 1.3f, 4.f};
@@ -297,6 +300,7 @@ namespace test_stand {
             switch (model) {
             case EngineSceneModel::v12: engineAftX_m = -0.87f; gap_m = 1.0f; chord_m = 1.0f; break;
             case EngineSceneModel::singleTwoStroke: engineAftX_m = -0.30f; gap_m = 0.25f; chord_m = 0.32f; break;
+            case EngineSceneModel::inlineFour: engineAftX_m = -.28f; gap_m = .65f; chord_m = .54f; break;
             case EngineSceneModel::inlineSix: engineAftX_m = -.47f; gap_m = .75f; chord_m = .65f; break;
             case EngineSceneModel::v8:
             default: engineAftX_m = -0.29f; gap_m = 0.75f; chord_m = 0.65f; break;

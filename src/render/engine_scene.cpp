@@ -1,5 +1,6 @@
 #include "electrical/workshop_power.hpp"
 #include "render/engine_scene.hpp"
+#include "car/traffic.hpp"
 #include "render/sky_lighting.hpp"
 #include "render/sun_shadows.hpp"
 #include "workshop/workshop_layout.hpp"
@@ -2433,6 +2434,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     buildTerrain(frameSeconds);
     updateSlipway(state);
     advanceCrossings(frameSeconds);
+    updateRoadTraffic(frameSeconds);
     prepareHangarLaunch();
     const bool renderBoat=!launches[activeLaunch].waitingForBerth && boatInMeshRange(observer);
     if(renderBoat!=detailedBoat) selectedTerrain=~std::uint64_t{};
@@ -2467,6 +2469,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     boatEnd = vertices.size();
     buildMoorings(vertices);
     buildTrucks(vertices);
+    buildTraffic(vertices);
     const bool renderTruck=detailedTruck;
     hangarStart=vertices.size();
     if (workshopInterior) buildHangar(vertices, state);
@@ -3181,6 +3184,7 @@ void EngineScene::submitTerrain(float elapsed,TerrainJob job) try {
     b.hall=hall;
     b.localRadius=localRadius;
     b.terrainLod=terrainLod;
+    b.limitRoadSlope=limitRoadSlope;
     b.terrainDetail=terrainDetail;
     b.lastRanges=lastRanges;
     b.terrainTiles=terrainTiles;
@@ -3282,6 +3286,14 @@ void EngineScene::publishTerrain() {
     if(b.terrainJob==TerrainJob::bridges) {
         std::swap(bridges,b.bridges);
         std::swap(tracks,b.tracks);
+        std::swap(streets,b.streets);
+        trafficRoads=std::move(b.trafficRoads);
+        trafficScenery.reset();
+        if(!streets.lines.empty() || !b.streets.lines.empty()) {
+            gradeRoads();
+            gradeRailways();
+            ++terrainGeneration;
+        }
         rampPaint.swap(b.rampPaint);
         roadSigns.swap(b.roadSigns);
         std::swap(crossingSites,b.crossingSites);
@@ -3292,6 +3304,7 @@ void EngineScene::publishTerrain() {
     std::swap(houses,b.houses);
     std::swap(towers,b.towers);
     std::swap(buildingPatches,b.buildingPatches);
+    trafficScenery.reset();
     generatedBuildings_m=b.generatedBuildings_m;
     if(b.terrainJob==TerrainJob::buildings) return;
     blendElapsed=0;
@@ -3315,6 +3328,8 @@ void EngineScene::publishTerrain() {
     std::swap(treePatches,b.treePatches);
     std::swap(bridges,b.bridges);
     std::swap(tracks,b.tracks);
+    std::swap(streets,b.streets);
+    trafficRoads=std::move(b.trafficRoads);
     rampPaint.swap(b.rampPaint);
     roadSigns.swap(b.roadSigns);
     std::swap(crossingSites,b.crossingSites);
@@ -3433,6 +3448,7 @@ void EngineScene::buildTerrain(float frameSeconds) {
                 // retaining offsets for elevated parts without respawning it.
                 if(landMoved) {
                     barrierCenter.reset();
+                    gradeRoads();
                     gradeRailways();
                     const auto lift=[&](std::span<Instance> items) {
                         for(auto& instance:items) {
@@ -3493,6 +3509,9 @@ void EngineScene::buildTerrain(float frameSeconds) {
     roadSigns.clear();
     crossingSites.clear();
     tracks={};
+    streets={};
+    trafficRoads.reset();
+    trafficScenery.reset();
     truckDecks.clear();
     barriers.clear();
     barrierCenter.reset();
@@ -3842,7 +3861,7 @@ void EngineScene::buildTerrain(float frameSeconds) {
         return renderWorkshop && std::max(std::abs(p.x),std::abs(p.y))<40*unitsPerMeter;
     },{},unitsPerMeter,&terrainFrame(),gridCenter);
     if(terrainCancel.stop_requested()) return;
-    grade->findValleys(terrainGrid);
+    grade->findValleys(terrainGrid,limitRoadSlope);
     roadGrade=std::move(grade);
     // The local zoom can still be in transit LOD or viewed from several
     // kilometres up. Coarse triangles carry the map, never a bed cut.
@@ -3942,7 +3961,6 @@ void EngineScene::buildMapObjects(bool buildingsOnly) {
     // Exactly one owner per z13 tile. Fine footprints may beat their
     // shoreline to the camera; don't wait for the other HTTP response.
     std::array<world::MapData,std::tuple_size_v<world::SkylineWindow>> sources{};
-    for(size_t i=0;i<sources.size();++i) sources[i]=skylineWindow[i].parent;
     for(const auto& map:mapWindow) if(map) sources[world::skylineSlot(map->key)]=map;
     const auto includeChild=[&](const world::MapData& child) {
         if(!child || child->buildings.empty()) return;
@@ -4035,7 +4053,7 @@ void EngineScene::buildMapObjects(bool buildingsOnly) {
         };
         const auto seed = world::mixBits(unsigned(map->key.y*8192+map->key.x));
         if (buildingRadius>0 && nearest<=buildingRadius) {
-            architecture::forBuildings(*map,buildingWindow,[&](const auto& b) {
+            architecture::forBuildings(map->key,buildingWindow,[&](const auto& b) {
                 const int cell=int(b.u*4096)+4096*int(b.v*4096);
                 if (!local || world::waterCoverage(mapWindow,*map,b.u*side,b.v*side)<.5f)
                     place(b.u,b.v,&b,world::mixBits(seed+cell));
@@ -4087,9 +4105,10 @@ void EngineScene::buildMapObjects(bool buildingsOnly) {
 #include "render/leaf_fall.inl"
 #include "traffic_signs.inl"
 #include "stone_bridge.inl"
+#include "railways.inl"
 #include "bridges.inl"
 #include "level_crossings.inl"
-#include "railways.inl"
+#include "roads.inl"
 
 EngineScene::BuildingFades EngineScene::buildingFades() const {
     BuildingFades fades{};
@@ -4174,6 +4193,7 @@ void EngineScene::selectScenery(Vector3 eye,view_settings::Scenery ranges,const 
         const float reach=std::min(cameraRadius(),buildingRange);
         moved|=selectVehicleCards(eye,reach,boatCard);
         moved|=selectVehicleCards(eye,reach,truckCard);
+        moved|=selectTrafficCards(eye,reach);
         return moved;
     };
     if (!changed && selectedTerrain==terrainGeneration && lastRanges==ranges &&
@@ -4492,7 +4512,7 @@ std::array<std::vector<EngineSceneVertex>,EngineScene::lodCount> EngineScene::sc
         quad(models[card],{-1,0,-1},{1,0,-1},{1,0,1},{-1,0,1},paint);
     }
     crossingModels(models[crossingGate],models[crossingCard]);
-    for(int i=hangarCard;i<=boatCard;++i)
+    for(int i=hangarCard;i<=saloonCard;++i)
         quad(models[i],{-1,0,-1},{1,0,-1},{1,0,1},{-1,0,1},{float(i-hangarCard),0,0,-22});
     trafficModels(models[signPost],models[signCard]);
     grassModels(models);
@@ -6031,6 +6051,13 @@ void EngineScene::setTerrainLod(int lod) {
     }
 }
 
+void EngineScene::setRoadSlopeLimit(bool enabled) {
+    if(limitRoadSlope==enabled) return;
+    if(terrainWork.valid()) terrainStop.request_stop();
+    limitRoadSlope=enabled;
+    terrainMeshDirty=true;
+}
+
 void EngineScene::setTerrainQuality(float quality) {
     const auto next=terrain::Lod::forQuality(quality);
     if(next.step==terrainDetail.step) return;
@@ -6441,7 +6468,12 @@ void EngineScene::resetTerrainFrame() {
     roadSigns.clear();
     crossingSites.clear();
     tracks={};
+    streets={};
     gateStates.clear();
+    trafficRoads.reset();
+    trafficScenery.reset();
+    trafficPoses.clear();
+    trafficWorker.reset();
     truckDecks.clear();
     barriers.clear();
     posts.clear();
@@ -7307,6 +7339,7 @@ void EngineScene::Lighting::addVehicle(VehicleLights rig) {
 #include "render/grass.inl"
 #include "render/fishing_boat.inl"
 #include "render/truck_fleet.inl"
+#include "render/traffic.inl"
 #include "render/winch.inl"
 #include "render/boat_lines.inl"
 

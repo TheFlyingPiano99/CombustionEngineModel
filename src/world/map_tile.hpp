@@ -24,6 +24,13 @@ inline float interpolateWater(float a,float b,float c,float d,float x,float y) {
     return wet+paired*(2*.625f-(mainWet ? b+c : a+d));
 }
 
+namespace mvt {
+struct RoadRule {
+    int direction=0,limit=0;
+    bool circle=false,motorway=false,ramp=false;
+};
+}
+
 struct MapTile {
     static constexpr int side = 512;
     enum Cover : unsigned char { land, grass, trees, water };
@@ -147,6 +154,7 @@ struct MapTile {
     // Bits 16..27 hold the 12 m dash phase. The remaining nibble
     // identifies the layer even across tile seams (8 denotes overflow).
     std::unordered_map<unsigned,int> routeLayers;
+    std::unordered_map<unsigned,mvt::RoadRule> roadRules; // keyed by transport word offset
     int routeLayer(unsigned offset) const {
         const int tag=int(transport[offset+2]>>28);
         if(tag==8) return routeLayers.at(offset);
@@ -200,20 +208,24 @@ struct MapTile {
 };
 using MapData = std::shared_ptr<const MapTile>;
 using MapWindow = std::array<MapData,MapTile::atlasSide*MapTile::atlasSide>;
-// Each z13 slot holds a quick fallback and up to four full-resolution
-// footprint-only children. No distant roads, DEMs or GPU map slots.
+// A skyline bucket groups four original-resolution footprint tiles.
+// The z13 key is only a spatial index, never an alternate population.
 struct SkylineTile {
-    MapData parent;
     std::array<MapData,4> children{};
     bool operator==(const SkylineTile&) const = default;
+    std::optional<TileKey> key() const {
+        for(const auto& child:children) if(child) {
+            const auto k=child->key;
+            return TileKey{k.zoom-1,k.x/2,k.y/2};
+        }
+        return {};
+    }
 };
 using SkylineWindow = std::array<SkylineTile,32*32>;
-// Avoid materializing 5,120 temporary handles on the stack at every
-// call site that doesn't supply a skyline.
+// Avoid materializing 4,096 temporary handles on the stack.
 inline const SkylineWindow emptySkyline{};
 inline int skylineSlot(TileKey key) { return (key.y&31)*32+(key.x&31); }
 inline MapData& footprintSlot(SkylineWindow& window,TileKey key) {
-    if(key.zoom==StreamPolicy{}.localZoom-2) return window[skylineSlot(key)].parent;
     const TileKey parent{key.zoom-1,key.x/2,key.y/2};
     return window[skylineSlot(parent)].children[2*(key.y&1)+(key.x&1)];
 }
@@ -279,31 +291,16 @@ inline MapPlan planMaps(const std::vector<TileKey>& terrain,Geodetic eye,
     // own low-priority workers and cannot occupy a local map worker.
     const double reach=radius+.27;
     const double ground=bakeGround ? StreamPolicy::outerRadiusTiles*StreamPolicy::horizonScale/4.+.27 : reach;
-    const int extent=int(std::ceil(ground));
+    // Never queue a generalized building layer, even as a temporary
+    // placeholder. Both the skyline and distant roof bake consume z14.
+    // Sort the visible tiles first so roof-only work cannot delay them.
+    const int extent=int(std::ceil(2*ground));
     for(int y=-extent;y<=extent;++y) for(int x=-extent;x<=extent;++x) {
-        if(centre.y+y<0 || centre.y+y>=side) continue;
-        TileKey k{zoom,(centre.x+x+side)%side,centre.y+y};
+        if(fine.y+y<0 || fine.y+y>=2*side) continue;
+        const TileKey k{zoom+1,(fine.x+x+2*side)%(2*side),fine.y+y};
         if(rank(k)<=ground && std::ranges::find(result.local,k)==result.local.end()) result.skyline.push_back(k);
     }
     std::stable_sort(result.skyline.begin(),result.skyline.end(),[&](TileKey a,TileKey b){return rank(a)<rank(b);});
-    if(buildings_m<=0) return result; // overhead ground only, no card refinement
-    // The ground-only ring must never delay a visible facade or its
-    // full-resolution replacement, especially on a slow connection.
-    const auto firstGround=std::find_if(result.skyline.begin(),result.skyline.end(),
-                                        [&](auto key){return rank(key)>reach;})-result.skyline.begin();
-    // Cover the skyline quickly first, then refine *every* visible quadrant
-    // to the same source zoom as the local buildings. Nearest first. Don't
-    // duplicate requests owned by the airport/detail stream.
-    const auto firstFine=result.skyline.size();
-    const int fineExtent=int(std::ceil(2*reach));
-    for(int y=-fineExtent;y<=fineExtent;++y) for(int x=-fineExtent;x<=fineExtent;++x) {
-        if(fine.y+y<0 || fine.y+y>=2*side) continue;
-        const TileKey k{zoom+1,(fine.x+x+2*side)%(2*side),fine.y+y};
-        if(rank(k)<=reach && std::ranges::find(result.local,k)==result.local.end()) result.skyline.push_back(k);
-    }
-    std::stable_sort(result.skyline.begin()+firstFine,result.skyline.end(),
-                     [&](TileKey a,TileKey b){return rank(a)<rank(b);});
-    std::rotate(result.skyline.begin()+firstGround,result.skyline.begin()+firstFine,result.skyline.end());
     return result;
 }
 // The terrain's unwrapped UV repeats every 32 z13 tiles (64 z14).
@@ -478,10 +475,6 @@ inline void building(MapTile& tile, const Path& path, float height,float bottom=
 
 // Index centerlines in small bins on the download worker. Keeping vectors
 // instead of painting the cover pixels preserves narrow rails at low altitude.
-struct RoadRule {
-    int direction=0,limit=0;
-    bool circle=false,motorway=false,ramp=false;
-};
 struct Routes {
     static constexpr int bins=MapTile::bins;
     static constexpr int header=bins*bins+2;
@@ -1401,6 +1394,7 @@ inline MapData decodeMap(TileKey key, std::string_view bytes,bool detailOnly=fal
         }
         signLimits(*tile,routes,ground);
         routes.crossings(*tile,budget);
+        tile->roadRules=std::move(routes.traffic);
         return valid ? tile : MapData{};
     } catch (const std::exception&) { return {}; }
 }

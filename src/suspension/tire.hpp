@@ -14,13 +14,14 @@ struct Tire {
     static constexpr float polar=.5f*mass_kg*(innerRadius_m*innerRadius_m+outerRadius_m*outerRadius_m);
     static constexpr float transverse=.5f*polar+mass_kg*outerWidth_m*outerWidth_m/12;
     linearalgebra::Mat3 inertiaTensor{{transverse,0,0,0,polar,0,0,0,transverse}};
+    float outer=outerRadius_m,width=outerWidth_m,rate=stiffness;
     float mudDepth_m=0, sink=0, compression=staticCompression_m, normal=0, slip=0;
-    float radius() const { return outerRadius_m-compression; }
+    float radius() const { return outer-compression; }
     float mudMass() const {
-        return 6.2831853f*outerRadius_m*outerWidth_m*mudDepth_m*Mud::density_kgpm3*.48f;
+        return 6.2831853f*outer*width*mudDepth_m*Mud::density_kgpm3*.48f;
     }
     float support(float gap,float verticalSpeed) {
-        compression=std::clamp(outerRadius_m-gap,0.f,maxCompression_m);
+        compression=std::clamp(outer-gap,0.f,maxCompression_m*outer/outerRadius_m);
         // Beyond normal running deflection, dissipate energy progressively.
         // Limit rebound damping so deeper crush always gives more support,
         // even while the wheel is travelling uphill.
@@ -29,11 +30,11 @@ struct Tire {
         const float rebound=std::clamp(verticalSpeed*2,0.f,1.f);
         const float casing=950000.f*std::max(0.f,compression-.085f)*(1-.85f*rebound);
         const float damping=1500*verticalSpeed+240000*std::max(0.f,compression-.04f)*std::min(1.f,verticalSpeed);
-        normal=compression>0 ? std::clamp(stiffness*compression+casing-damping,0.f,65000.f) : 0;
+        normal=compression>0 ? std::clamp(rate*compression+(casing-damping)*(rate/stiffness),0.f,65000.f) : 0;
         return normal;
     }
     float area() const {
-        return outerWidth_m*1.35f*std::sqrt(compression*(2*outerRadius_m-compression));
+        return width*1.35f*std::sqrt(compression*(2*outer-compression));
     }
     // Combined-slip brush with a friction circle, a small post-peak
     // decline on pavement, and cohesive shear + compaction drag in mud.
@@ -68,11 +69,11 @@ struct Tire {
         const float scale=std::max(1.6f,speed);
         const float shear=std::hypot(dv,.82f*vy);
         // Bound the impulse by that needed to spin the wheel to road speed.
-        const float f=std::min((polar+1.3f)/(dt*radius()*radius()),
+        const float f=std::min((inertiaTensor.m[4]*(1+1.3f/polar))/(dt*radius()*radius()),
             grip*std::tanh(10*shear/scale)/std::max(.001f,shear)*(1-.13f*std::min(1.f,shear/scale)));
         const float depth=earth*g.puddleDepth;
         const float drag=normal*(std::lerp(g.paved?.015f:.035f,.04f,gravel)+.52f*std::max(0.f,sink)*earth+.25f*depth)
-                         +.5f*1000*.8f*outerWidth_m*depth*vx*vx;
+                         +.5f*1000*.8f*width*depth*vx*vx;
         return {f*dv-drag*std::tanh(vx*3),-f*.82f*vy,-f*dv*radius()};
     }
 };

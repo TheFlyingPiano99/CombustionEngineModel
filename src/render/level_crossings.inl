@@ -108,8 +108,13 @@ void EngineScene::buildLevelCrossings(std::span<const bridge_layout::Panel> pane
                 const auto foot=Vector2Subtract(Vector2Subtract(centre,Vector2Scale(road,site.approach)),
                                                 Vector2Scale(arm,.5f*site.width+.75f));
                 const auto tip=Vector2Add(foot,Vector2Scale(arm,reach));
-                const float h=terrainHeightAt(meters(foot.x,foot.y,0))/unitsPerMeter;
-                const float dh=terrainHeightAt(meters(tip.x,tip.y,0))/unitsPerMeter-h;
+                const auto support=[&](Vector2 p) {
+                    const float ground=terrainHeightAt(meters(p.x,p.y,0))/unitsPerMeter;
+                    const auto mesh=streets.contact(p,unitsPerMeter);
+                    return mesh ? std::max(ground,mesh->height) : ground;
+                };
+                const float h=support(foot);
+                const float dh=support(tip)-h;
                 const float pitch=std::clamp(std::atan2(dh,reach),-.15f,.15f);
                 crossing.posts[i]={{foot.x,foot.y,h},std::atan2(arm.y,arm.x),reach/std::cos(pitch),pitch};
             }

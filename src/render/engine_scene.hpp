@@ -21,6 +21,7 @@
 #include "workshop/hangar.hpp"
 #include "workshop/fishing_boat.hpp"
 #include "car/car.hpp"
+#include "car/traffic_driver.hpp"
 #include "workshop/fishing_game.hpp"
 #include "workshop/test_stand.hpp"
 #include "workshop/view_settings.hpp"
@@ -28,6 +29,7 @@
 #include "render/architecture.hpp"
 #include "render/foliage.hpp"
 #include "render/road_grade.hpp"
+#include "render/road_mesh.hpp"
 #include "render/railway.hpp"
 #include "render/bridge_surface.hpp"
 #include "render/road_paint.hpp"
@@ -42,6 +44,7 @@
 #include "world/celestial.hpp"
 
 namespace bridge_layout { struct Panel; }
+namespace traffic { struct Roads; struct Scenery; class Worker; }
 
 struct EngineSceneVertex {
     Vector3 position;
@@ -199,6 +202,7 @@ public:
     void enableTerrainWorker();
     void evictTerrainTiles(const std::vector<world::TileKey>& visible);
     void setTerrainLod(int lod);
+    void setRoadSlopeLimit(bool enabled);
     void setTerrainQuality(float quality);
     void setTerrainBase(float base_m);
     // Returns the best currently streamed ground height in local scene units.
@@ -222,11 +226,13 @@ public:
     }
     std::span<const EngineSceneVertex> nativeVertices() const;
     std::span<const uint32_t> terrainIndices() const;
+    const auto& roadMesh() const { return streets; }
     enum SceneryLod { detailedHouse, detailedTower=detailedHouse+architecture::roofCount,
                       houseCard, towerCard, buildingBase, solidTree, treeCard=solidTree+foliage::assets, shadowTree, leafQuad,
                       bridgeDeck, bridgePier, bridgeSteel, bridgeGuard, stoneGuard, stoneArch, stoneWall, bridgeSlab, bridgeRail, roadStripe,
                       deckCard, guardCard, stoneGuardCard, pierCard, steelCard, trackBed, trackCrossing,
                       crossingGate, crossingCard, signPost, signCard, hangarCard, truckCard, boatCard,
+                      sevenCard, balillaCard, saloonCard,
                       grassClose, grassTuft, grassCard, grassFarEdge, grassFar, lodCount };
     static constexpr bool bridgeSweep(int kind) {
         return kind==bridgeDeck || kind==deckCard || kind==bridgeGuard || kind==stoneGuard ||
@@ -284,7 +290,21 @@ public:
         static constexpr int buildingStart=views*assets;
         static constexpr int crossingStart=views*(assets+buildings);
         static constexpr int objectStart=crossingStart+views;
-        static constexpr int frames=objectStart+3*views;
+        // Moving vehicles use one actual projection, never a crossfade
+        // of unrelated silhouettes. Three rings at 0, 30 and 60 degrees
+        // plus one yaw-independent overhead image.
+        static constexpr int trafficStart=objectStart+(sevenCard-hangarCard)*views;
+        static constexpr int trafficBearings=24,trafficViews=3*trafficBearings+1;
+        static constexpr int frames=trafficStart+(saloonCard-sevenCard+1)*trafficViews;
+        static int trafficView(Vector3 toEye,float yaw) {
+            constexpr float turn=6.283185307f;
+            const float tilt=std::atan2(std::max(0.f,toEye.z),std::hypot(toEye.x,toEye.y));
+            const int ring=int(std::round(tilt*12/turn));
+            if(ring>=3) return trafficViews-1;
+            const float bearing=std::atan2(toEye.x,-toEye.y)-yaw;
+            const int sector=int(std::round(bearing*trafficBearings/turn))%trafficBearings;
+            return ring*trafficBearings+(sector+trafficBearings)%trafficBearings;
+        }
         static constexpr int layers=fullLayers+(frames-fullLayers+7)/8;
         static_assert(layers<=256);
         static constexpr int side=128,levels=8,planes=6;
@@ -315,7 +335,7 @@ public:
         Vector3 centre{};
         float radius=0,halfHeight=0;
     };
-    using CardSources=std::array<std::shared_ptr<const CardSource>,3>;
+    using CardSources=std::array<std::shared_ptr<const CardSource>,saloonCard-hangarCard+1>;
     const CardSources& cardSources() const { return captures; }
     static PlantAtlas foliageAtlas(const std::array<std::vector<EngineSceneVertex>,lodCount>& models,
                                    float lightUp,const CardSources& objects={});
@@ -328,6 +348,7 @@ public:
     const auto& impulseAge() const { return ages; }
     const Batches& instances() const { return batches; }
     std::uint64_t instanceRevision() const { return instanceGeneration; }
+    std::uint64_t trafficRevision() const { return trafficGeneration; }
     std::uint64_t terrainRevision() const { return terrainGeneration; }
     // Only the central rows change while an elevation update settles.
     std::pair<size_t,size_t> terrainUpload(std::uint64_t uploaded) const;
@@ -364,6 +385,14 @@ public:
     std::optional<FlightHit> pickFlightTarget(Vector3 eye,Vector3 direction) const;
     void takeControl(FlightTarget target,size_t truckId=0);
     bool canSpawnTruck(Vector3 eye,float heading);
+    bool spawnInHangar(garage::Livery finish,const std::filesystem::path& directory);
+    size_t vehicleCount() const { return fleet.size(); }
+    std::span<const traffic::Pose> roadTraffic() const { return trafficPoses; }
+    void setTrafficView(Vector3 forward,float coneCos) {
+        trafficForward=forward;
+        trafficConeCos=coneCos;
+    }
+    size_t selectedVehicle() const;
     bool spawnTruck(Vector3 eye,float heading,const std::filesystem::path& engineFile);
     bool truckInFrame() const;
     bool activeTruckVisible() const { return !planetOverview && detailedTruck; }
@@ -600,6 +629,8 @@ private:
     void buildBridges();
     void buildLevelCrossings(std::span<const bridge_layout::Panel> panels);
     void buildRailways(std::span<const bridge_layout::Panel> panels);
+    void buildRoads(std::span<const bridge_layout::Strip> decks,std::span<const bridge_layout::Ring> landings);
+    void gradeRoads();
     void gradeRailways();
     void selectRailways(Vector3 eye);
     void advanceCrossings(float dt);
@@ -626,6 +657,17 @@ private:
     bool boatInMeshRange(Vector3 eye) const { return boatInMeshRange(eye,boat); }
     bool truckInMeshRange(Vector3 eye,Vector3 position) const;
     void buildTrucks(std::vector<EngineSceneVertex>& mesh);
+    void updateRoadTraffic(float seconds);
+    void buildTrafficRoads(const roads::Mesh<EngineSceneVertex>& network);
+    void buildTraffic(std::vector<EngineSceneVertex>& mesh);
+    bool selectTrafficCards(Vector3 eye,float reach);
+    std::unique_ptr<traffic::Worker> trafficWorker;
+    std::shared_ptr<const traffic::Roads> trafficRoads;
+    std::shared_ptr<const traffic::Scenery> trafficScenery;
+    std::vector<traffic::Pose> trafficPoses;
+    Vector3 trafficForward{1,0,0};
+    float trafficConeCos=.65f;
+    std::unique_ptr<Car> trafficProxy; // one unpowered drawing jig, not a simulated vehicle
     bool selectVehicleCards(Vector3 eye,float reach,SceneryLod card);
     void rememberTruckSite();
     void switchTruck(size_t id);
@@ -763,9 +805,13 @@ private:
         std::unique_ptr<Car> parked;
         world::Geodetic site{},spawn{};
         float spawnHeading=0;
+        bool hangarSpawn=false;
         std::vector<EngineSceneVertex> mesh,panes;
     };
     std::vector<TruckSlot> fleet=std::vector<TruckSlot>(1);
+    bool vehicleGroundReady(size_t id) const {
+        return !id || !terrainGrid.empty() || (fleet[id].hangarSpawn && !remoteFlight() && !sailingFrame);
+    }
     struct LaunchSlot {
         std::unique_ptr<Launch> parked;
         // Outside the local sailing frame keep a double-precision site.
@@ -970,6 +1016,7 @@ private:
     Batches batches;
     Batches bridges;
     railway::Network tracks;
+    roads::Mesh<EngineSceneVertex> streets;
     bridge_layout::RoadPaintWindow rampPaint{};
     std::vector<CrossingSite> crossingSites;
     std::unordered_map<CrossingId,world::CrossingGate> gateStates;
@@ -977,6 +1024,7 @@ private:
     Vector3 lastEye{};
     view_settings::Scenery lastRanges{};
     std::uint64_t instanceGeneration = 0, selectedTerrain = ~std::uint64_t{};
+    std::uint64_t trafficGeneration = 0;
     Vector3 observer{};
     bool flightObserver=false;
     float localRadius = float(world::StreamPolicy{}.localRadius_m)*world::StreamPolicy::fadeScale*test_stand::unitsPerMeter;
@@ -1027,6 +1075,7 @@ private:
     float terrainBase_m = 0;
     bool terrainReferenceSet = false;
     bool terrainMeshDirty = true;
+    bool limitRoadSlope = false;
     int terrainLod = 0;
     terrain::Lod terrainDetail;
     int terrainAltitudeBand = 0;

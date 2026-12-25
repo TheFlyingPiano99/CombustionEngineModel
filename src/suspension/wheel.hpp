@@ -10,6 +10,6 @@ struct Wheel {
     float groundZ=0; // last resolved contact plane, including rut depth
     bool aboveHub=false;
     float inertia() const {
-        return inertiaTensor.m[4]+tire.inertiaTensor.m[4]+tire.mudMass()*Tire::outerRadius_m*Tire::outerRadius_m;
+        return inertiaTensor.m[4]+tire.inertiaTensor.m[4]+tire.mudMass()*tire.outer*tire.outer;
     }
 };

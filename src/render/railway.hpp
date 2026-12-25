@@ -54,7 +54,7 @@ struct Piece {
     }
 };
 
-inline std::vector<Piece> curve(std::span<const Vector2> points,bool loop) {
+inline std::vector<Piece> curve(std::span<const Vector2> points,bool loop,float deviation=.65f) {
     std::vector<Piece> result;
     if(points.size()<2) return result;
     auto last=points.front();
@@ -70,7 +70,7 @@ inline std::vector<Piece> curve(std::span<const Vector2> points,bool loop) {
         if(std::abs(angle)<.0001f) { if(i) straight(p,i-1); continue; }
         const float half=.5f*std::abs(angle);
         const float trim=std::min({.47f*Vector2Distance(a,p),.47f*Vector2Distance(p,b),
-                                   32.f,.65f/std::tan(.5f*half)});
+                                   32.f,deviation/std::tan(.5f*half)});
         const auto start=Vector2Subtract(p,Vector2Scale(u,trim));
         const auto end=Vector2Add(p,Vector2Scale(v,trim));
         if(i) straight(start,i-1);
@@ -84,25 +84,25 @@ inline std::vector<Piece> curve(std::span<const Vector2> points,bool loop) {
 // Keep pitch uniform in arc length even through short map segments.
 // The callback can skip whole pieces outside the streaming window.
 template<class Emit>
-void sample(const std::vector<Piece>& pieces,Vector2 centre,Emit emit) {
+void sample(const std::vector<Piece>& pieces,Vector2 centre,Emit emit,float spacing=pitch,float reach=preload) {
     float length=0;
     for(const auto& part:pieces) length+=part.length;
     if(length<.1f) return;
-    const int count=std::max(1,int(std::round(length/pitch)));
+    const int count=std::max(1,int(std::round(length/spacing)));
     const float step=length/count;
     double start=0;
     int index=0;
     for(const auto& part:pieces) {
         const double end=start+part.length;
         const int stop=&part==&pieces.back() ? count+1 : std::min(count,int(std::ceil(end/step)));
-        if(Vector2Distance(centre,part.a)>preload+part.length) index=stop;
+        if(Vector2Distance(centre,part.a)>reach+part.length) index=stop;
         for(;index<stop;++index) {
             const float t=std::clamp(float((double(index)*step-start)/part.length),0.f,1.f);
             auto station=part.at(index==count ? 1.f : t);
             station.segment=part.segment;
             if(part.turn!=0 && t<.5f)
                 station.segment=part.segment ? part.segment-1 : pieces.back().segment;
-            if(Vector2DistanceSqr(station.p,centre)<=preload*preload) emit(index,station);
+            if(Vector2DistanceSqr(station.p,centre)<=reach*reach) emit(index,station);
         }
         start=end;
     }

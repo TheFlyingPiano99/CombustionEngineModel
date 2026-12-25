@@ -9,7 +9,7 @@
 #include "layout/engine_layout.hpp"
 
 // 3D model the engine view draws for the engine.
-enum class EngineSceneModel { v8, v12, singleTwoStroke, inlineSix };
+enum class EngineSceneModel { v8, v12, singleTwoStroke, inlineSix, inlineFour };
 
 template<class T>
 struct EngineSceneState {

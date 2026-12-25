@@ -35,6 +35,13 @@ namespace spatial {
         float firingHz{}, load{};
     };
 
+    struct RoadMotor {
+        std::uint64_t id=0;
+        Point position{};
+        float firingHz=0,load=0,gain=0;
+    };
+    using TrafficSounds=std::array<RoadMotor,3>;
+
     enum Source { exhaustA, exhaustB, propeller, starter, blower, boost, primer, auxiliary,
                   fuel, oil, water, contact, oilSpray, coolantSpray, sourceCount };
     using Positions = std::array<Point, sourceCount>;

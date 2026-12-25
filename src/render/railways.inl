@@ -1,4 +1,44 @@
 namespace railway {
+// Buffered vector tiles overlap. Both road and rail networks take only
+// the owned interval and weld its projected ends at the tile boundary.
+void mappedWays(const world::MapTile& tile,const world::LocalFrame& frame,
+                Vector2 centre,float reach,bool rail,auto emit) {
+    using R=world::mvt::Routes;
+    constexpr float side=world::MapTile::side;
+    const auto& data=tile.transport;
+    if(!(rail ? tile.rails : tile.roads) || data.empty()) return;
+    const auto local=[&](float x,float y) {
+        const auto v=frame.toLocal(world::tileCoordinate(tile.key,x/side,y/side));
+        return Vector2{float(v.east_m),float(v.north_m)};
+    };
+    const float scale=std::bit_cast<float>(data[R::header-2]);
+    if(Vector2Distance(centre,local(side/2,side/2))>reach+side*scale) return;
+    const size_t stop=R::header+3*(tile.roads+tile.rails)+7*(tile.taxiSegments+tile.runwaySegments);
+    for(size_t k=R::header;k<stop && k+2<data.size();) {
+        const auto a=R::unpack(data[k]),b=R::unpack(data[k+1]);
+        const unsigned offset=unsigned(k),flags=data[k+2];
+        k+=(flags&(R::taxi|R::runway)) ? 7 : 3;
+        if((flags&(R::taxi|R::runway)) || bool(flags&256)!=rail) continue;
+        float lo=0,hi=1;
+        const auto clip=[&](float start,float delta) {
+            if(!delta) return start>=0 && start<side;
+            const float s=-start/delta,t=(side-start)/delta;
+            lo=std::max(lo,std::min(s,t));
+            hi=std::min(hi,std::max(s,t));
+            return lo<hi;
+        };
+        if(!clip(a.x,b.x-a.x) || !clip(a.y,b.y-a.y)) continue;
+        const auto at=[&](float t) {
+            const float x=std::lerp(a.x,b.x,t),y=std::lerp(a.y,b.y,t);
+            return std::pair{local(x,y),std::min({x,y,side-x,side-y})<.001f};
+        };
+        const auto [p,seamA]=at(lo);
+        const auto [q,seamB]=at(hi);
+        if(Vector2Distance(centre,p)>reach+Vector2Distance(p,q)) continue;
+        emit(p,q,seamA,seamB,offset,flags);
+    }
+}
+
 // Split buffered vector ways on the tile boundary and pair incident
 // half-edges. Reverse digitisation and way breaks must not break a rail.
 // At a turnout keep the straightest through route continuous.
@@ -28,44 +68,16 @@ struct Routes {
         return id;
     }
     void add(const world::MapTile& tile,const world::LocalFrame& frame,Vector2 centre) {
-        using R=world::mvt::Routes;
-        constexpr float side=world::MapTile::side;
-        const auto& data=tile.transport;
-        if(!tile.rails || data.empty()) return;
-        const auto local=[&](float x,float y) {
-            const auto v=frame.toLocal(world::tileCoordinate(tile.key,x/side,y/side));
-            return Vector2{float(v.east_m),float(v.north_m)};
-        };
-        const float scale=std::bit_cast<float>(data[R::header-2]);
-        if(Vector2Distance(centre,local(side/2,side/2))>preload+side*scale) return;
-        const size_t stop=R::header+3*(tile.roads+tile.rails)+7*(tile.taxiSegments+tile.runwaySegments);
-        for(size_t k=R::header;k<stop && k+2<data.size();) {
-            const auto a=R::unpack(data[k]),b=R::unpack(data[k+1]);
-            const unsigned offset=unsigned(k),flags=data[k+2];
-            k+=(flags&(R::taxi|R::runway)) ? 7 : 3;
-            if(!(flags&256)) continue;
-            float lo=0,hi=1;
-            const auto clip=[&](float start,float delta) {
-                if(!delta) return start>=0 && start<side;
-                const float s=-start/delta,t=(side-start)/delta;
-                lo=std::max(lo,std::min(s,t));
-                hi=std::min(hi,std::max(s,t));
-                return lo<hi;
-            };
-            if(!clip(a.x,b.x-a.x) || !clip(a.y,b.y-a.y)) continue;
-            const auto at=[&](float t) {
-                const float x=std::lerp(a.x,b.x,t),y=std::lerp(a.y,b.y,t);
-                return node(local(x,y),std::min({x,y,side-x,side-y})<.001f);
-            };
-            const int i=at(lo),j=at(hi);
-            if(i==j || std::ranges::any_of(nodes[i].ends,[&](int e){return ends[e^1].node==j;})) continue;
+        mappedWays(tile,frame,centre,preload,true,[&](Vector2 a,Vector2 b,bool seamA,bool seamB,unsigned offset,unsigned flags) {
+            const int i=node(a,seamA),j=node(b,seamB);
+            if(i==j || std::ranges::any_of(nodes[i].ends,[&](int e){return ends[e^1].node==j;})) return;
             std::optional<int> layer;
             if(!(flags&512)) layer=tile.routeLayer(offset);
             for(int id:{i,j}) {
                 nodes[id].ends.push_back(int(ends.size()));
                 ends.push_back({id,layer});
             }
-        }
+        });
     }
     void trace(auto emit) {
         for(const auto& n:nodes) {
@@ -192,6 +204,37 @@ void models(Mesh& open,Mesh& embedded) {
 
 void EngineScene::gradeRailways() {
     tracks.profile([&](Vector2 p){return terrainHeightAt(meters(p.x,p.y,0))/unitsPerMeter;});
+    // At an actual at-grade crossing the embedded slab, not the ballast
+    // datum, meets the road. Sample its plane on both sides of the rails.
+    // Ease back to the open formation outside each embedded section.
+    if(streets.indices.empty()) return;
+    for(auto& line:tracks.lines) {
+        std::vector<Vector2> correction(line.size());
+        std::vector<float> weight(line.size());
+        for(int i=0;i<int(line.size());++i) {
+            const auto& s=line[i];
+            if(!(s.crossing || (i && line[i-1].crossing))) continue;
+            const auto street=streets.contact(s.p,unitsPerMeter);
+            if(!street || street->material==roads::shoulder) continue;
+            const auto side=railway::left(s.forward);
+            const auto l=streets.contact(Vector2Add(s.p,side),unitsPerMeter);
+            const auto r=streets.contact(Vector2Subtract(s.p,side),unitsPerMeter);
+            const float slope=l && r && l->material!=roads::shoulder && r->material!=roads::shoulder ?
+                std::clamp(.5f*(l->height-r->height),-.1f,.1f) : s.bank;
+            const float dz=street->height+.006f-railway::panel*std::hypot(1.f,slope)-s.z;
+            const int reach=std::max(10,int(std::ceil(std::abs(dz)/(.026f*railway::pitch))));
+            for(int j=std::max(0,i-reach);j<=std::min(int(line.size())-1,i+reach);++j) {
+                const float f=1-std::abs(i-j)/float(reach);
+                if(f<=weight[j]) continue;
+                weight[j]=f;
+                correction[j]=Vector2Scale({dz,slope-s.bank},f*f*(3-2*f));
+            }
+        }
+        for(size_t i=0;i<line.size();++i) {
+            line[i].z+=correction[i].x;
+            line[i].bank=std::clamp(line[i].bank+correction[i].y,-.1f,.1f);
+        }
+    }
 }
 
 void EngineScene::buildRailways(std::span<const bridge_layout::Panel> panels) {

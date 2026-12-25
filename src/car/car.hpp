@@ -1,5 +1,6 @@
 #pragma once
 #include "car/car_body.hpp"
+#include "car/catalogue.hpp"
 #include "mechanics/vehicle_rotation.hpp"
 #include "car/manual_gear.hpp"
 #include "mechanics/planar_contact.hpp"
@@ -41,6 +42,14 @@ public:
     static constexpr float longitudinal(int a) { return (a?-.5f:.5f)*wheelbase; }
     static constexpr float lateral(int i) { return (i?-.5f:.5f)*Axle::trackWidth_m; }
     using Vec3=linearalgebra::Vec3;
+    garage::Livery livery;
+    const garage::Specification& spec() const { return livery.spec(); }
+    bool hasWinch() const { return livery.commercial(); }
+    float axleX(int axle) const { return (axle ? -.5f : .5f)*spec().wheelbase; }
+    float motorX() const { return hasWinch() ? engineX : .37f*spec().wheelbase; }
+    float motorZ() const { return hasWinch() ? engineZ : spec().radius+.16f; }
+    float exhaustX() const { return hasWinch() ? pipeEnd : spec().centre-.5f*spec().length; }
+    float rideRadius() const { return hasWinch() ? Tire::loadedRadius_m : spec().radius-.018f; }
     Winch winch;
     std::optional<float> parkedClearance; // preserve an overturned pose across terrain rebases
     std::optional<Winch::Tow> incoming;
@@ -61,7 +70,7 @@ public:
         return linearalgebra::Mat3::from(vehicle_rotation::tilt(body.roll,body.pitch));
     }
     Vec3 localHub(int a,int i) const {
-        return {longitudinal(a),axles[a].lateral(i),axles[a].wheels[i].hubZ};
+        return {axleX(a),axles[a].lateral(i),axles[a].wheels[i].hubZ};
     }
     Vec3 hubPosition(int a,int i) const {
         const auto rotation=linearalgebra::rotateZ(heading)*vehicle_rotation::tilt(body.roll,body.pitch);
@@ -94,12 +103,13 @@ public:
         std::size_t device=0;
         float current_A=0, light=0;
     };
-    std::array<Bulb,8> bulbs{{
+    static constexpr std::array<Bulb,8> stockLamps{{
         {Lamp::head,42,{2.406f,.797f,1.20f}}, {Lamp::head,42,{2.406f,-.797f,1.20f}},
         {Lamp::tail,5,{-3.17f,.99f,.956f}}, {Lamp::tail,5,{-3.17f,-.99f,.956f}},
         {Lamp::stop,18,{-3.17f,.847f,.956f}}, {Lamp::stop,18,{-3.17f,-.847f,.956f}},
         {Lamp::reverse,21,{-3.17f,.704f,.956f}}, {Lamp::reverse,21,{-3.17f,-.704f,.956f}}
     }};
+    std::array<Bulb,8> bulbs=stockLamps;
     float time=0,exhaust=0;
     std::array<float,2> tailpipeFlow{}; // smoothed outward kg/s, per bank
     bool diesel=false;
@@ -109,7 +119,8 @@ public:
     std::array<std::size_t,2> outlets{};
     std::array<std::array<float,3>,2> collectors{};
     bool nearBay() const { return std::hypot(x-homeX,y-homeY)<9 && std::hypot(speed,sway)<.6f; }
-    void install(const std::filesystem::path& file);
+    void install(const std::filesystem::path& file,garage::Livery finish={});
+    void configureChassis(garage::Livery finish);
     void settle(float height);
     void translateGround(float dz);
     void board();
@@ -151,6 +162,15 @@ public:
 private:
     // Sampled tangent planes in world axes, relative to the frame's XY
     // origin so the contacts remain accurate far from the workshop.
+    Vec3 shellProbe(size_t index) const {
+        auto p=shell[index];
+        if(!hasWinch()) {
+            p.x=spec().centre+(p.x+.21f)*spec().length/5.94f;
+            p.y*=spec().width/2.24f;
+            p.z*=spec().height/2.44f;
+        }
+        return p;
+    }
     struct ShellPlane { Vec3 normal; float level; };
     std::array<ShellPlane,2*std::size(shell)> shellGround{};
     Vector2 shellOrigin{};

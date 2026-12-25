@@ -85,6 +85,9 @@ namespace view_settings {
         }
         float treeTransition() const { return std::max(250.f,transition(treeMesh_m)); }
         float buildingTransition() const { return transition(1000); }
+        float vehicleTransition() const { return std::max(500.f,transition(500)); }
+        // Traffic has its own floor; the general scenery minimum starts at 250 m.
+        float trafficTransition() const { return 150.f*std::max(1.f,quality); }
         float grassTransition() const { return std::max(200.f,300.f*quality); }
         // Absolute bounds for generation. The streaming window can move
         // within these limits without changing the configured distances.

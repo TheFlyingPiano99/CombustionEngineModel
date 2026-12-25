@@ -18,6 +18,21 @@ std::optional<Vector2> EngineScene::truckLocal(size_t id) const {
     return Vector2{p.east_m,p.north_m};
 }
 
+// Returning to the bench can reselect slot zero. Prefer the actual
+// occupant of the bay, even if the original truck is now parked outside.
+size_t EngineScene::selectedVehicle() const {
+    if(truck.driving || remoteFlight() || sailingFrame) return activeTruck;
+    float best=9.f;
+    size_t result=activeTruck;
+    for(size_t id=0;id<fleet.size();++id) {
+        const auto p=truckLocal(id);
+        if(!p) continue;
+        const float distance=std::hypot(p->x-Car::homeX,p->y-Car::homeY);
+        if(distance<best) { best=distance; result=id; }
+    }
+    return result;
+}
+
 // A geographic conversion is only needed when leaving a vehicle or
 // changing the map projection, not in every driving substep.
 void EngineScene::rememberTruckSite() {
@@ -85,13 +100,16 @@ void EngineScene::recoverTruck() {
 }
 
 namespace {
-planar_contact::Barrier parkedBody(Vector2 p,float heading,float floor) {
+planar_contact::Barrier parkedBody(Vector2 p,float heading,float floor,const garage::Specification& spec) {
     const float c=std::cos(heading),s=std::sin(heading);
-    return {p.x-.21f*c,p.y-.21f*s,floor+1.22f,c,s,2.97f,1.08f,1.22f,0};
+    return {p.x+spec.centre*c,p.y+spec.centre*s,floor+.5f*spec.height,c,s,
+            .5f*spec.length,.5f*spec.width,.5f*spec.height,0};
 }
 }
 
 void EngineScene::truckBarriers(Vector2 center,bool includeTrucks) {
+    if(includeTrucks) for(const auto& car:trafficPoses)
+        if(Vector2DistanceSqr(center,car.p)<30*30) barriers.push_back(car.bounds());
     if(!launchBarriers) launchObstacles(center);
     for(auto p:posts) if(std::hypot(p.x-center.x,p.y-center.y)<18)
         barriers.push_back({p.x,p.y,p.z-1,1,0,.135f,.135f,1.25f,0});
@@ -101,7 +119,7 @@ void EngineScene::truckBarriers(Vector2 center,bool includeTrucks) {
         const float reach=24+(truck.winch.connected() ? Winch::limit : 0);
         if(!p || Vector2DistanceSqr(center,*p)>reach*reach) continue;
         const auto& t=id==activeTruck ? truck : *fleet[id].parked;
-        barriers.push_back(parkedBody(*p,t.heading,t.body.z));
+        barriers.push_back(parkedBody(*p,t.heading,t.body.z,t.spec()));
     }
 }
 
@@ -110,12 +128,12 @@ void EngineScene::truckBarriers(Vector2 center,bool includeTrucks) {
 bool EngineScene::boatInMeshRange(Vector3 eye,const Launch& b) const {
     if(planetOverview || remoteFlight() || !b.layout) return false;
     const auto distance=Vector3Distance(eye,boatPosition(b));
-    return distance<=cameraRadius() && distance<objectRanges.transition(260)*unitsPerMeter;
+    return distance<=cameraRadius() && distance<objectRanges.vehicleTransition()*unitsPerMeter;
 }
 
 bool EngineScene::truckInMeshRange(Vector3 eye,Vector3 position) const {
     const auto distance=Vector3Distance(eye,position);
-    return !planetOverview && distance<=cameraRadius() && distance<objectRanges.transition(350)*unitsPerMeter;
+    return !planetOverview && distance<=cameraRadius() && distance<objectRanges.vehicleTransition()*unitsPerMeter;
 }
 
 bool EngineScene::playerAtOtherEnd(Hook target) const {
@@ -137,7 +155,7 @@ void EngineScene::advanceUncontrolled(float seconds,Vector3* freeEye) {
     // At the wheel, wait for the driver's input and use the same paced
     // clock for both bumpers. In detached flight there is no later call.
     if(!truck.driving || freeEye) {
-        const bool drive=truck.driving && truckInFrame() && (!activeTruck || !terrainGrid.empty()) &&
+        const bool drive=truck.driving && truckInFrame() && vehicleGroundReady(activeTruck) &&
                          pairAwake({Kind::truck,activeTruck},eye);
         advanceTraffic(seconds,eye,drive);
     }
@@ -162,7 +180,7 @@ void EngineScene::advanceTraffic(float seconds,Vector3 eye,bool drive,Car::Contr
     const float duration=std::min(seconds,.065f);
     for(size_t id=0;id<fleet.size();++id) {
         const auto& t=truckAt(id);
-        if((t.driving && !drive) || (id && terrainGrid.empty())) continue;
+        if((t.driving && !drive) || !vehicleGroundReady(id)) continue;
         const auto p=truckLocal(id);
         if(!p) continue;
         if(!t.driving && !truckInMeshRange(eye,meters(p->x,p->y,t.body.z))) continue;
@@ -281,6 +299,58 @@ bool EngineScene::spawnTruck(Vector3 eye,float heading,const std::filesystem::pa
     return true;
 }
 
+bool EngineScene::spawnInHangar(garage::Livery finish,const std::filesystem::path& directory) {
+    if(remoteFlight() || sailingFrame || truck.driving || boat.aboard ||
+       size_t(finish.model)>=garage::catalogue.size() || size_t(finish.body)>=garage::paints.size() ||
+       size_t(finish.wings)>=garage::paints.size()) return false;
+    const auto& spec=finish.spec();
+    const float floor=truckSurface(Car::homeX,Car::homeY).height;
+    size_t id=fleet.size();
+    // Replace only a vehicle whose oriented footprint occupies this bay.
+    // Keep slot identities stable: tow endpoints elsewhere refer to them.
+    for(size_t k=0;k<fleet.size();++k) {
+        const auto p=truckLocal(k);
+        if(!p) continue;
+        const auto& t=truckAt(k);
+        const auto parked=parkedBody(*p,t.heading,t.body.z,t.spec());
+        if(planar_contact::deepest(std::span(&parked,1),{-spec.centre,.5f*spec.length,.5f*spec.width},
+                {Car::homeX,Car::homeY},{1,0},floor-.2f,floor+spec.height).depth<=0) continue;
+        if(std::hypot(t.speed,t.sway)>.5f || id!=fleet.size()) return false;
+        id=k;
+    }
+    auto fresh=std::make_unique<Car>();
+    try {
+        fresh->install(directory/spec.drawing,finish);
+        fresh->settle(floor);
+    } catch(const std::exception& e) {
+        std::cerr<<"Cannot install "<<spec.name<<": "<<e.what()<<'\n';
+        return false;
+    }
+    if(id==fleet.size()) {
+        fleet.emplace_back();
+        fleet.back().parked=std::move(fresh);
+    } else {
+        if(auto tow=truckAt(id).incoming) releaseLine(tow->source);
+        releaseLine({Kind::truck,id});
+        if(id==activeTruck) truck=std::move(*fresh);
+        else fleet[id].parked=std::move(fresh);
+    }
+    auto& slot=fleet[id];
+    slot.spawn=slot.site=locationAt(meters(Car::homeX,Car::homeY,floor));
+    slot.spawnHeading=PI;
+    slot.hangarSpawn=true;
+    slot.mesh.clear();
+    slot.panes.clear();
+    switchTruck(id);
+    truck.x=Car::homeX;
+    truck.y=Car::homeY;
+    truck.parkedClearance=0.f;
+    truckExhaustLines={};
+    barrierCenter.reset();
+    selectedTerrain=~std::uint64_t{};
+    return true;
+}
+
 void EngineScene::buildTrucks(Mesh& mesh) {
     constexpr float u=unitsPerMeter;
     detailedTruck=false;
@@ -326,7 +396,7 @@ void EngineScene::buildTrucks(Mesh& mesh) {
             slot.mesh.clear();
         }
         const size_t first=mesh.size(),glassFirst=truckGlass.size();
-        if(truckInMeshRange(observer,pos)) {
+        if(truckInMeshRange(observer,pos) || !t.hasWinch() || t.livery.body || t.livery.wings!=1) {
             if(id==activeTruck) detailedTruck=true;
             // Geometry can be cached for a parked chassis; lights are per frame.
             collectTruckLights(t);
@@ -339,7 +409,7 @@ void EngineScene::buildTrucks(Mesh& mesh) {
             }
             truckGlass.insert(truckGlass.end(),slot.panes.begin(),slot.panes.end());
         } else release();
-        if(!captures[truckCard-hangarCard]) {
+        if(t.hasWinch() && !t.livery.body && t.livery.wings==1 && !captures[truckCard-hangarCard]) {
             Mesh snapshot,panes;
             buildTruck(snapshot,t,panes,true);
             capture(truckCard,snapshot,pos,t.heading);

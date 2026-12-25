@@ -197,9 +197,10 @@ namespace {
         navigation::CloudField globalClouds,regionalClouds;
         Vector2 wetness; // surface film, retained soil moisture
         Vector2 pixelSize; // inverse render extent
+        Vector4 roadPatch; // published mesh centre and radius, in scene units
     };
     static_assert(sizeof(BeamUniform)==112 && sizeof(SunUniform)==80 && sizeof(navigation::CloudField)==17*16 &&
-        sizeof(LightingUniform)==736+16+3*80+49*16+sizeof(foliage::Palette)+sizeof(EngineScene::BuildingFades));
+        sizeof(LightingUniform)==736+32+3*80+49*16+sizeof(foliage::Palette)+sizeof(EngineScene::BuildingFades));
     static_assert(EngineScene::maxFlameLights == maxFlameLights);
 
     struct GpuTexture {
@@ -306,7 +307,7 @@ struct VulkanEngineView::Impl {
         uint32_t woodStart=0,trees=0,blades=0,retained=0;
     };
     std::array<CrownBatch,foliage::assets> crowns{};
-    std::uint64_t uploadedInstances=0;
+    std::uint64_t uploadedInstances=0,uploadedTraffic=0;
     using ModelCounts=std::array<uint32_t,EngineScene::lodCount>;
     ModelCounts modelSizes{}, modelStarts{}, beamInstances{};
     ModelCounts nearOnly{},farOnly{};
@@ -405,8 +406,7 @@ struct VulkanEngineView::Impl {
     static constexpr std::size_t atlasBytes=wakeOffset+wakeBytes;
     static_assert(atlasBytes<=128*1024*1024 && aerialOffset%16==0 && roofOffset%16==0);
 
-    void updateRoofs(const world::MapWindow& maps,const world::MapWindow& detail,
-                     const world::SkylineWindow& skyline) try {
+    void updateRoofs(const world::MapWindow& detail,const world::SkylineWindow& skyline) try {
         using namespace std::chrono;
         const auto now=steady_clock::now();
         if(now<nextRoofs) return;
@@ -419,24 +419,19 @@ struct VulkanEngineView::Impl {
         }
         nextRoofs=now+milliseconds(100);
         std::vector<RoofJob> jobs;
-        for(size_t i=0;i<skyline.size();++i) {
-            auto source=skyline[i];
-            const auto& local=maps[world::MapTile::slot({13,int(i%32),int(i/32)})];
-            if(local && world::skylineSlot(local->key)==i) source.parent=local;
-            if(!source.parent) {
+        auto sources=skyline;
+        for(const auto& local:detail) if(local) world::footprintSlot(sources,local->key)=local;
+        for(size_t i=0;i<sources.size();++i) {
+            auto& source=sources[i];
+            if(source==roofSources[i]) continue;
+            const auto key=source.key();
+            if(!key) {
                 roofSources[i]={};
                 roofs[i].reset();
                 continue;
             }
-            const auto key=source.parent->key;
-            for(int j=0;j<4;++j) {
-                const world::TileKey child{key.zoom+1,2*key.x+j%2,2*key.y+j/2};
-                const auto& fine=detail[world::MapTile::slot(child)];
-                if(fine && fine->key==child) source.children[j]=fine;
-            }
-            if(source==roofSources[i]) continue;
-            if(roofs[i] && roofs[i]->key!=key) roofs[i].reset();
-            if(source.parent->buildings.empty() && std::ranges::none_of(source.children,[](const auto& t) {
+            if(roofs[i] && roofs[i]->key!=*key) roofs[i].reset();
+            if(std::ranges::none_of(source.children,[](const auto& t) {
                     return t && !t->buildings.empty();
                 })) {
                 roofs[i].reset();
@@ -519,6 +514,51 @@ struct VulkanEngineView::Impl {
     std::unique_ptr<Swapchain> frame;
     EngineScene scene;
     std::filesystem::path stockLaunch,truckDrawing;
+    bool showroom=false,spawnFailed=false;
+    garage::Livery order{};
+    Rectangle garageButton() const { return {chromeWidth-198,chromeHeight-94,178,36}; }
+    Rectangle garageControl(int row,int column=0) const {
+        const float x=chromeWidth/2-260,y=chromeHeight/2-222;
+        if(row<4) return {x+22,y+58+row*42,476,36};
+        if(row<6) return {x+130+column*46,y+248+(row-4)*50,38,34};
+        return {x+22+column*194,y+382,column ? 282.f : 180.f,42};
+    }
+    bool garageAvailable() const {
+        return !mainMenu && !profiling && !freeCamera && !planetMode && !scene.truck.driving &&
+               !scene.boat.aboard && anchor==Anchor::engine && !browsing() && !truckDrawing.empty();
+    }
+    bool garageInput(Vector2 mouse,bool click) {
+        if(!garageAvailable()) { showroom=false; return false; }
+        const auto pressed=[&](Rectangle r) {
+            if(!CheckCollisionPointRec(mouse,r)) return false;
+            uiInput.cursor=MOUSE_CURSOR_POINTING_HAND;
+            return click;
+        };
+        if(!showroom) {
+            if(!((overlaysVisible && pressed(garageButton())) || uiInput.pressed[KEY_B])) return false;
+            showroom=true;
+            spawnFailed=false;
+            return true;
+        }
+        if(uiInput.pressed[KEY_ESCAPE] || uiInput.pressed[KEY_B] || pressed(garageControl(6))) {
+            showroom=false;
+            return true;
+        }
+        for(int i=0;i<int(garage::catalogue.size());++i) if(pressed(garageControl(i))) {
+            const auto& car=garage::catalogue[i];
+            if(order.model!=car.model) order={car.model,car.body,car.wings};
+            spawnFailed=false;
+        }
+        for(int i=0;i<int(garage::paints.size());++i) {
+            if(pressed(garageControl(4,i))) order.body=i;
+            if(pressed(garageControl(5,i))) order.wings=i;
+        }
+        if(pressed(garageControl(6,1)) || uiInput.pressed[KEY_ENTER] || uiInput.pressed[KEY_KP_ENTER]) {
+            spawnFailed=!scene.spawnInHangar(order,truckDrawing.parent_path());
+            showroom=spawnFailed;
+        }
+        return true;
+    }
     int framebufferWidth{}, framebufferHeight{};
     bool dragging = false;
     bool clickCandidate = false;
@@ -1119,6 +1159,7 @@ struct VulkanEngineView::Impl {
         if(enter) {
             truckCamera.resetOrbit();
             scene.takeControl(EngineScene::FlightTarget::truck,truckId);
+            truckCamera.zoom=scene.truck.hasWinch() ? 8.6f : 6.3f;
         } else scene.parkTruck();
         using Focus=workshop::CameraMotion::Focus;
         beginTransfer(gui,enter ? Focus::arrival : Focus::departure);
@@ -1188,7 +1229,7 @@ struct VulkanEngineView::Impl {
         controls.toggleAssist=hit[KEY_V];
         controls.range=hit[KEY_R]; controls.lamp=hit[KEY_L];
         controls.park=hit[KEY_SPACE]; controls.refuel=hit[KEY_F] && scene.atTruckBay();
-        controls.winch=winding;
+        controls.winch=t.hasWinch() ? winding : 0;
         if(hit[GLFW_KEY_G]) scene.toggleNearestCrossing();
         const float step=drivingClock.advance(seconds);
         const auto start=gui.frameMonitor.debug ? glfwGetTime() : 0.;
@@ -1223,11 +1264,11 @@ struct VulkanEngineView::Impl {
         const char* hint=t.drowned?"FLOODED - HOME TO RECOVER":t.intakeDepth>0?"INTAKE UNDER WATER":
             t.blocked?"OBSTRUCTION":t.rpm<400?"HOLD P TO START":t.parking?"SPACE: RELEASE BRAKE":
             gear==0?(t.clutchAssist?"E: FIRST   Q: REVERSE":"HOLD SHIFT + E: FIRST  /  Q: REVERSE"):
-            gear>0 && gear<ManualGear::topGear && t.rpm>=2600 && t.engine->isClutchEngaged()
+            gear>0 && gear<t.gearbox.highest && t.rpm>=2600 && t.engine->isClutchEngaged()
                 ? (t.clutchAssist?"E: SHIFT UP":"SHIFT + E: SHIFT UP") : "";
         constexpr float width=540;
         std::snprintf(line,sizeof(line),"%.1f KM/H    %.0f RPM    %s    %s%s%s",t.speed*3.6f,t.rpm,
-            gearText.c_str(),t.drive.locked?"LOW LOCK":"HIGH",
+            gearText.c_str(),!t.hasWinch()?"RWD":t.drive.locked?"LOW LOCK":"HIGH",
             t.parking?"    PARK":t.braking?"    BRAKE":"",t.lights?"    LIGHTS":"");
         row(line,28,width,18,gold);
         std::snprintf(line,sizeof(line),"FUEL %.1f L    %.1f V    %.0f C    CLUTCH %s %.0f%%",
@@ -1235,9 +1276,10 @@ struct VulkanEngineView::Impl {
         row(line,56,width,14,cream);
         if(*hint) row(hint,81,width,14,gold);
         if(scene.atTruckBay()) button(dockButton(),"PARK  [ENTER]",true,17);
-        drawWinch(button);
+        if(t.hasWinch()) drawWinch(button);
         constexpr float controls=1010;
-        row("W/S  GAS/BRAKE    A/D  STEER    SHIFT  CLUTCH    Q/E  GEAR    R  RANGE    SPACE  PARK",
+        row(t.hasWinch() ? "W/S  GAS/BRAKE    A/D  STEER    SHIFT  CLUTCH    Q/E  GEAR    R  RANGE    SPACE  PARK" :
+                           "W/S  GAS/BRAKE    A/D  STEER    SHIFT  CLUTCH    Q/E  GEAR    SPACE  PARK",
             chromeHeight-68,controls,14,cream);
         std::snprintf(line,sizeof(line),"P/K START/STOP   V CLUTCH ASSIST   L LIGHTS   F REFUEL   HOME RECOVER   %s   C FLY",
                       carousel.navigationHint());
@@ -1441,6 +1483,12 @@ struct VulkanEngineView::Impl {
             applyCursor();
             return input;
         }
+        if((showroom || !uiInput.escapeReserved) && garageInput(mouse,leftClick)) {
+            chromeCapture=true;
+            dragging=clickCandidate=false;
+            applyCursor();
+            return {};
+        }
         const bool tab=uiInput.pressed[KEY_TAB];
         const bool wasBrowsing=browsing();
         // M/N belong to the engine in the workshop. The ring and map
@@ -1515,7 +1563,7 @@ struct VulkanEngineView::Impl {
         }
         const bool dockVisible=(scene.truck.driving && scene.atTruckBay()) ||
                                (scene.boat.aboard && !scene.offshoreFrame() && scene.boat.nearDock());
-        const bool winchClick=!freeCamera && cameraReady && (scene.truck.driving || scene.boat.aboard) &&
+        const bool winchClick=!freeCamera && cameraReady && ((scene.truck.driving && scene.truck.hasWinch()) || scene.boat.aboard) &&
                               lineInput(mouse,leftClick,leftHeld);
         if(!winchClick && !freeCamera && leftClick && cameraReady && !cameraMotion.moving() &&
            (scene.truck.driving || scene.boat.aboard) && !(dockVisible && CheckCollisionPointRec(mouse,dockButton()))) {
@@ -1577,7 +1625,7 @@ struct VulkanEngineView::Impl {
         if (!uiInput.escapeReserved && !freeCamera) {
             if(!profiling && !planetMode && anchor==Anchor::engine && scene.truck.engine &&
                uiInput.pressed[GLFW_KEY_T] && cameraReady) {
-                transferTruck(true,gui);
+                transferTruck(true,gui,scene.selectedVehicle());
                 return {};
             }
             if (uiInput.pressed[GLFW_KEY_F]) newAnchor = nextAnchor(anchor);
@@ -2182,7 +2230,7 @@ struct VulkanEngineView::Impl {
                                 : anchor == Anchor::engine && scene.getXRay()
                                     ? "ENGINE / CLICK A PART TO INSPECT IT AT THE DESK"
                                 : anchor == Anchor::radio ? "RADIO / AUDIO: SOURCE - CLICK AM/FM - DRAG OR SCROLL KNOBS"
-                                : anchor == Anchor::engine ? "ENGINE / CLICK A STATION OR THE TRUCK INSIDE THE HANGAR [T]"
+                                : anchor == Anchor::engine ? "ENGINE / CLICK A STATION OR VEHICLE    [T] DRIVE    [B] VEHICLE BAY"
                                 : "WORKSHOP / DRAG TO ORBIT  -  SCROLL TO ZOOM";
                 char streamTip[192];
                 if (freeCamera) {
@@ -2224,6 +2272,39 @@ struct VulkanEngineView::Impl {
             if (!freeCamera && overlaysVisible && !dialogue.active() && anchor == Anchor::radio && radioOn && !radioMessage.empty()) {
                 text(radioMessage.c_str(), {28, chromeHeight - 68}, 14, ivory);
             }
+        }
+        if(garageAvailable() && overlaysVisible && !showroom) button(garageButton(),"VEHICLE BAY  [B]",false,15);
+        if(showroom) {
+            const float x=chromeWidth/2-260,y=chromeHeight/2-222;
+            rectangle({0,0,chromeWidth,chromeHeight},{8,14,18,125});
+            rectangle({x,y,520,444},{30,40,44,255});
+            border({x,y,520,444},2,copper);
+            text("VEHICLE BAY",{x+22,y+18},23,ivory);
+            text("HANGAR",{x+414,y+24},14,copper);
+            for(int i=0;i<int(garage::catalogue.size());++i) {
+                const auto& model=garage::catalogue[i];
+                const auto r=garageControl(i);
+                button(r,"",order.model==model.model,16);
+                text(model.name,{r.x+12,r.y+10},16,ivory);
+                text(model.description,{r.x+219,r.y+12},12,mutedIvory);
+            }
+            for(int row:{4,5}) {
+                const int selected=row==4 ? order.body : order.wings;
+                const auto r=garageControl(row,0);
+                text(row==4 ? "BODY" : "WINGS",{x+24,r.y+1},13,copper);
+                text(garage::paints[selected].name,{x+24,r.y+18},13,ivory);
+                for(int i=0;i<int(garage::paints.size());++i) {
+                    const auto swatch=garageControl(row,i);
+                    const auto& p=garage::paints[i];
+                    rectangle(swatch,{uint8_t(255*p.r),uint8_t(255*p.g),uint8_t(255*p.b),255});
+                    border(swatch,i==selected ? 3 : 1,i==selected ? copper :
+                           CheckCollisionPointRec(chromeMouse(),swatch) ? ivory : Color{13,22,25,255});
+                }
+            }
+            centered(spawnFailed ? "BAY BLOCKED OR ENGINE UNAVAILABLE" : "REPLACES ONLY THE VEHICLE PARKED IN THE BAY",
+                     chromeWidth/2,y+351,14,spawnFailed ? copper : mutedIvory);
+            button(garageControl(6),"CANCEL  [ESC]",false,15);
+            button(garageControl(6,1),"SPAWN VEHICLE  [ENTER]",true,16);
         }
         if (profiling && !mainMenu && !freeCamera) {
             const auto& run = data.capture;
@@ -2278,7 +2359,8 @@ struct VulkanEngineView::Impl {
             return;
         }
         if(scene.truck.driving) {
-            glfwSetWindowTitle(window.get(),"Danube T4 - P start, Q/E shift, Space parking brake, WASD drive, Tab inventory, C free camera");
+            const auto title=std::string(scene.truck.spec().name)+" - P start, Q/E shift, Space parking brake, WASD drive, Tab inventory, C free camera";
+            glfwSetWindowTitle(window.get(),title.c_str());
             return;
         }
         if(scene.boat.aboard) {
@@ -2990,6 +3072,7 @@ struct VulkanEngineView::Impl {
         u.flight={float(aerialOffset/4),float(roofOffset/4),altitude,std::clamp((altitude-55000)/20000,0.f,1.f)};
         u.terrainRange = {scene.terrainRadius()/world::StreamPolicy::fadeScale,scene.terrainRadius(),
                           scene.localSnowLine_m(),0};
+        u.roadPatch=scene.roadMesh().patch;
         // The frame fence has signalled. Update only the 256 KiB local
         // contact field, not the terrain mesh or streamed map tiles.
         const auto& truck=scene.truck;
@@ -3587,7 +3670,22 @@ struct VulkanEngineView::Impl {
         });
         if (uploadedInstances==scene.instanceRevision() && sameLights &&
             Vector3DistanceSqr(rayForward,uploadedForward)<=turnSlack*turnSlack &&
-            (sun.z>0)==(uploadedSun.z>0) && (sun.z<=0 || Vector3DistanceSqr(sun,uploadedSun)<.0001f)) return;
+            (sun.z>0)==(uploadedSun.z>0) && (sun.z<=0 || Vector3DistanceSqr(sun,uploadedSun)<.0001f)) {
+            // Same batch lengths and shadow prefixes: only overwrite the
+            // three contiguous car batches, not every tree in the region.
+            if(uploadedTraffic!=scene.trafficRevision() && instanceMemory) {
+                auto* dst=static_cast<EngineScene::Instance*>(device->mapMemory(*instanceMemory,0,instanceCapacity));
+                for(int i=0;i<EngineScene::sevenCard;++i) dst+=scene.instances()[i].size();
+                for(int i=EngineScene::sevenCard;i<=EngineScene::saloonCard;++i) {
+                    const auto& cars=scene.instances()[i];
+                    dst=std::copy(cars.begin(),cars.end(),dst);
+                    batchDistances[i]={0,std::numeric_limits<float>::max()};
+                }
+                device->unmapMemory(*instanceMemory);
+                uploadedTraffic=scene.trafficRevision();
+            }
+            return;
+        }
         uploadedSun=sun;
         uploadedForward=rayForward;
         uploadedLights.clear();
@@ -3597,6 +3695,7 @@ struct VulkanEngineView::Impl {
         farOnly.fill(0);
         sunInstances={};
         uploadedInstances=scene.instanceRevision();
+        uploadedTraffic=scene.trafficRevision();
         vk::DeviceSize bytes=0;
         for (const auto& batch:scene.instances()) bytes+=batch.size()*sizeof(EngineScene::Instance);
         for(auto& batch:crowns) batch.trees=0;
@@ -3691,7 +3790,7 @@ struct VulkanEngineView::Impl {
             // Leave all its beam and cascade counts at zero, even nearby.
             if(grass || i==EngineScene::leafQuad || (sun.z<=0 && !local) || i==EngineScene::roadStripe ||
                (i>=EngineScene::deckCard && i<=EngineScene::steelCard) || i==EngineScene::crossingCard ||
-               (i>=EngineScene::signPost && i<=EngineScene::boatCard)) {
+               (i>=EngineScene::signPost && i<=EngineScene::saloonCard)) {
                 addCrowns(i,batch);
                 dst=std::copy(batch.begin(),batch.end(),dst);
                 continue;
@@ -3882,7 +3981,7 @@ struct VulkanEngineView::Impl {
 
         Vector3 eye, up{0,0,1};
         if(!planetMode && scene.truck.driving) {
-            target=Vector3Add(scene.truckPosition(),{0,0,1.22f*units});
+            target=Vector3Add(scene.truckPosition(),{0,0,.5f*scene.truck.spec().height*units});
             eye=Vector3Add(target,Vector3Scale(truckCamera.arm(scene.truck.heading),truckCamera.zoom*units));
             const float wall=(hall.aft_m-.45f)*units;
             if(scene.workshopVisible() && target.x<wall && eye.x>wall && std::abs(eye.y)<hall.halfWidth_m*units)
@@ -4077,6 +4176,9 @@ struct VulkanEngineView::Impl {
         scene.setTerrainQuality(ranges.quality);
         scene.setObjectRanges(ranges);
         scene.setObserver(planetMode ? Vector3{} : rayEye,freeCamera);
+        const float diagonal=std::tan(halfFov)*std::hypot(1.f,rayAspect);
+        scene.setTrafficView(Vector3Normalize(freeCamera ? freeForward : Vector3Subtract(target,rayEye)),
+                             1.f/std::hypot(1.f,diagonal));
         const auto& vertices = scene.build(state, airflow,uiInput.seconds);
         const auto built=timing ? glfwGetTime() : 0.;
         const auto propellerStart = uint32_t(scene.getPropellerVertexStart());
@@ -4214,7 +4316,7 @@ struct VulkanEngineView::Impl {
         if(!planetMode && scene.activeTruckVisible()) {
             const auto& t=scene.truck;
             camera.grassVehicle={t.x,t.y,reach*std::cos(t.heading),reach*std::sin(t.heading)};
-            camera.grassAxles={.5f*Car::wheelbase,t.axles[0].halfSpan(),t.speed,t.body.z};
+            camera.grassAxles={t.axleX(0),t.axles[0].halfSpan(),t.speed,t.body.z};
         }
         const auto selectionStart=timing ? glfwGetTime() : 0.;
         const auto beforeSelection=uploadedInstances;
@@ -4358,8 +4460,11 @@ struct VulkanEngineView::Impl {
         const auto native=scene.nativeVertices();
         const auto terrainIndices=scene.terrainIndices();
         const vk::DeviceSize terrainIndexOffset=(terrain.size()+native.size())*stride;
+        const auto& roads=scene.roadMesh();
+        const auto roadOffset=terrainIndexOffset+terrainIndices.size_bytes();
+        const auto roadIndexOffset=roadOffset+roads.vertices.size()*stride;
         if (!planetMode && !terrain.empty() && uploadedTerrain != scene.terrainRevision()) {
-            const auto size = terrainIndexOffset + terrainIndices.size_bytes();
+            const auto size = roadIndexOffset+roads.indices.size()*sizeof(uint32_t);
             const bool rebuild=terrainIndexed && terrainIndices.empty();
             const bool allocate=size>terrainCapacity;
             if (allocate) {
@@ -4374,6 +4479,10 @@ struct VulkanEngineView::Impl {
             if(terrainIndexed && count==terrain.size()) {
                 std::memcpy(dst+terrain.size()*stride,native.data(),native.size_bytes());
                 std::memcpy(dst+terrainIndexOffset,terrainIndices.data(),terrainIndices.size_bytes());
+            }
+            if(!roads.indices.empty()) {
+                std::memcpy(dst+roadOffset,roads.vertices.data(),roads.vertices.size()*stride);
+                std::memcpy(dst+roadIndexOffset,roads.indices.data(),roads.indices.size()*sizeof(uint32_t));
             }
             device->unmapMemory(*terrainMemory);
             uploadedTerrain = scene.terrainRevision();
@@ -4487,6 +4596,14 @@ struct VulkanEngineView::Impl {
             shadowCharacter(lampCamera);
         }
         const auto drawGround=[&](uint32_t first,uint32_t count,bool surface=false) {
+            // Strict depth compares keep the first fragment on a tie.
+            // Give the thin road priority even on fixed-point depth buffers,
+            // without projecting a second water instance onto it.
+            if(!roads.indices.empty()) {
+                command->bindVertexBuffers(0,*terrainBuffer,roadOffset);
+                command->bindIndexBuffer(*terrainBuffer,roadIndexOffset,vk::IndexType::eUint32);
+                command->drawIndexed(uint32_t(roads.indices.size()),1,0,0,0);
+            }
             // The colour pass can project water independently; only the
             // original solid terrain belongs in the shadow maps.
             const uint32_t instances=surface && scene.hasWaterLayer() ? 2 : 1;
@@ -4876,8 +4993,8 @@ spatial::LaunchSound VulkanEngineView::launchSound() const {
     const auto& t=impl->scene.truck;
     if((!impl->scene.boat.aboard || !impl->scene.boat.ignition) && t.ignition && impl->scene.activeTruckVisible() && impl->scene.truckInFrame()) {
         auto p=Vector3Scale(impl->scene.truckPosition(),1.f/test_stand::unitsPerMeter);
-        return {{p.x+Car::pipeEnd*std::cos(t.heading),p.y+Car::pipeEnd*std::sin(t.heading),p.z+.51f},
-                t.rpm*4/60,t.throttle};
+        return {{p.x+t.exhaustX()*std::cos(t.heading),p.y+t.exhaustX()*std::sin(t.heading),p.z+(t.hasWinch() ? .51f : .24f)},
+                t.rpm*float(t.engine->getEngineLayout()->cylinders.size())/120,t.throttle};
     }
     const auto& boat=impl->scene.boat;
     if (!boat.ignition || !impl->scene.launchVisible() || remoteFlight()) return {};
@@ -4887,11 +5004,34 @@ spatial::LaunchSound VulkanEngineView::launchSound() const {
             boat.rpm*boat.firingsPerRev/60,boat.throttle};
 }
 
+spatial::TrafficSounds VulkanEngineView::trafficSounds(const spatial::Listener& listener) const {
+    spatial::TrafficSounds result{};
+    if(impl->mainMenu || impl->planetMode || !glfwGetWindowAttrib(impl->window.get(),GLFW_FOCUSED)) return result;
+    const auto eye=Vector3Scale(impl->freeCamera ? impl->freeEye : impl->cameraMotion.listener().eye,
+                                1.f/test_stand::unitsPerMeter);
+    std::array<float,std::tuple_size_v<spatial::TrafficSounds>> ranges;
+    ranges.fill(55.f);
+    for(const auto& car:impl->scene.roadTraffic()) {
+        const auto& c=car.spec();
+        const float rear=c.centre-.5f*c.length;
+        const Vector3 delta{car.p.x+car.forward.x*rear-eye.x,car.p.y+car.forward.y*rear-eye.y,car.z+.24f-eye.z};
+        const float distance=Vector3Length(delta);
+        const auto slot=std::ranges::max_element(ranges);
+        if(distance>=*slot) continue;
+        *slot=distance;
+        const spatial::Point source{listener.eye[0]+delta.x,listener.eye[1]+delta.y,listener.eye[2]+delta.z};
+        const float approach=-car.speed*(delta.x*car.forward.x+delta.y*car.forward.y)/std::max(1.f,distance);
+        result[slot-ranges.begin()]={car.id,source,car.rpm/30.f*343.f/(343.f-approach),car.load,
+                                     listener.proximity(source,25,55)};
+    }
+    return result;
+}
+
 spatial::WinchSound VulkanEngineView::winchSound(const spatial::Listener& listener) const {
     const auto& scene=impl->scene;
     spatial::WinchSound sound{};
     sound.breaks=scene.lineBreaks;
-    if((!scene.boat.aboard && (!scene.truck.driving || !scene.truckInFrame())) ||
+    if((!scene.boat.aboard && (!scene.truck.driving || !scene.truck.hasWinch() || !scene.truckInFrame())) ||
        impl->mainMenu || impl->freeCamera || !glfwGetWindowAttrib(impl->window.get(),GLFW_FOCUSED)) return sound;
     const auto p=scene.winchSource().position;
     const auto& w=scene.activeWinch();
@@ -5040,7 +5180,7 @@ void VulkanEngineView::setDepthWindow(const world::DepthWindow& depths) { impl->
 void VulkanEngineView::setMapWindow(const world::MapWindow& maps,const world::MapWindow& detail,
                                     const world::HorizonWindow& horizon,const world::SkylineWindow& skyline) {
     impl->scene.setMapWindow(maps,detail,horizon,skyline);
-    impl->updateRoofs(maps,detail,skyline);
+    impl->updateRoofs(detail,skyline);
     impl->airports.select(detail);
 }
 void VulkanEngineView::setChartSource(world::TileStreamService::Fetcher fetch,world::WeatherService::Fetcher weather,
@@ -5093,6 +5233,7 @@ VulkanEngineView::StreamingView VulkanEngineView::streamingView() const {
     return result;
 }
 void VulkanEngineView::setTerrainLod(int lod) { impl->scene.setTerrainLod(lod); }
+void VulkanEngineView::setRoadSlopeLimit(bool enabled) { impl->scene.setRoadSlopeLimit(enabled); }
 void VulkanEngineView::setPlanetOverview(bool enabled) { impl->setPlanetMode(enabled); }
 void VulkanEngineView::togglePlanetOverview() { impl->setPlanetMode(!impl->planetMode); }
 bool VulkanEngineView::planetOverview() const { return impl->planetMode; }

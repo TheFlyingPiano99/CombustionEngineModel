@@ -214,7 +214,8 @@ void plantMips(Texel* src,bool packed) {
 // instances. Reuse the pole-view projection and detailed source geometry
 // from the live atlas; leave incident light to the terrain shader.
 world::RoofData EngineScene::bakeRoofs(const world::SkylineTile& tile) {
-    if(!tile.parent) return {};
+    const auto parent=tile.key();
+    if(!parent) return {};
     constexpr int n=Atlas::side/2,stride=Atlas::side*Atlas::planes;
     static const auto views=[] {
         const auto models=sceneryModels();
@@ -226,7 +227,7 @@ world::RoofData EngineScene::bakeRoofs(const world::SkylineTile& tile) {
         }
         return result;
     }();
-    const auto key=tile.parent->key;
+    const auto key=*parent;
     const auto site=world::tileCenter(key);
     const auto climate=foliage::climateAt(site);
     const auto region=architecture::regionAt(site);
@@ -235,7 +236,7 @@ world::RoofData EngineScene::bakeRoofs(const world::SkylineTile& tile) {
     constexpr int side=512,step=side/world::RoofTile::side;
     std::vector<CardPixel> image;
     std::vector<float> depth;
-    architecture::forBuildings(*tile.parent,{},[&](const auto& b) {
+    architecture::forBuildings(key,{},[&](const auto& b) {
         if(b.width<=0 || b.length<=0) return;
         if(image.empty()) {
             image.resize(side*side);
@@ -364,11 +365,15 @@ EngineScene::PlantAtlas EngineScene::foliageAtlas(const std::array<Mesh,lodCount
         mesh.reserve(src->mesh.size());
         for(const auto& v:src->mesh)
             mesh.push_back({v.position,v.normal,v.material.x,v.material.y,float(i!=0 && v.material.w==-18),v.material.z});
-        for(int view=0;view<Atlas::views;++view) {
-            const int frame=Atlas::objectStart+int(i)*Atlas::views+view;
+        const int car=int(i)-(sevenCard-hangarCard);
+        const int first=car<0 ? Atlas::objectStart+int(i)*Atlas::views : Atlas::trafficStart+car*Atlas::trafficViews;
+        const int bearings=car<0 ? Atlas::bearings : Atlas::trafficBearings;
+        const int views=car<0 ? Atlas::views : Atlas::trafficViews;
+        for(int view=0;view<views;++view) {
+            const int frame=first+view;
             auto* p=result.pixels.data()+Atlas::layer(frame)*Atlas::layerPixels+Atlas::offset(frame);
-            const float angle=tau*(view%8)/8;
-            const float pitch=view<8 ? 0.f : view==16 ? 1.f : .70710678f;
+            const float angle=tau*(view%bearings)/bearings;
+            const float pitch=view==views-1 ? 1.f : std::sin((view/bearings)*tau/(car<0 ? 8 : 12));
             rasterPlant(mesh,p,angle,src->radius,src->halfHeight,false,false,pitch,Atlas::side/2,true);
         }
     }

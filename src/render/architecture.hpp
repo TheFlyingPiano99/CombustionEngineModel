@@ -32,25 +32,21 @@ inline Region regionAt(world::Geodetic site) {
     return continental;
 }
 
-// Visit exactly the footprints that participate in this generation. A z14
-// quadrant replaces, rather than adds to, the corresponding z13 population.
-inline void forBuildings(const world::MapTile& map,const world::MapWindow& detail,auto visit,
+// Local meshes, billboard instances and roof bakes share exactly one set
+// of placements. An unloaded (or genuinely empty) tile has no substitutes.
+inline void forBuildings(world::TileKey key,const world::MapWindow& detail,auto visit,
                          const world::SkylineTile& skyline) {
-    std::array<bool,4> replaced{};
     for(int y=0;y<2;++y) for(int x=0;x<2;++x) {
-        const world::TileKey child{map.key.zoom+1,map.key.x*2+x,map.key.y*2+y};
+        const world::TileKey child{key.zoom+1,key.x*2+x,key.y*2+y};
         const auto& local=detail[world::MapTile::slot(child)];
         const auto& fine=local && local->key==child ? local : skyline.children[y*2+x];
         if(!fine || fine->key!=child || fine->buildings.empty()) continue;
-        replaced[y*2+x]=true;
         for(auto b:fine->buildings) {
             b.u=(x+b.u)*.5f; b.v=(y+b.v)*.5f;
             b.length*=.5f; b.width*=.5f;
             visit(b);
         }
     }
-    for(const auto& b:map.buildings)
-        if(!replaced[2*(b.v>=.5f)+(b.u>=.5f)]) visit(b);
 }
 
 struct District { float urban=0; bool seaside=false; };
@@ -78,7 +74,7 @@ public:
         if(width<=0) return;
         cells.resize(maps.size()*side*side);
         for(const auto& map:maps) if(map) {
-            forBuildings(*map,detail,[&](const Building& b) {
+            forBuildings(map->key,detail,[&](const Building& b) {
                 at(map->key,bin(b.u),bin(b.v)).development+=b.developedArea(width);
             },skyline[world::skylineSlot(map->key)]);
             if(map->ocean.empty()) continue;

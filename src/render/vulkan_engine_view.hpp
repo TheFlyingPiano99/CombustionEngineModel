@@ -42,6 +42,7 @@ public:
     const WorkshopPower& workshopPower() const;
     spatial::Listener audioListener() const;
     spatial::LaunchSound launchSound() const;
+    spatial::TrafficSounds trafficSounds(const spatial::Listener& listener) const;
     tire_audio::Frame tireSounds() const;
     tire_audio::SplashFrame splashSounds(const spatial::Listener& listener) const;
     spatial::WinchSound winchSound(const spatial::Listener& listener) const;
@@ -74,6 +75,7 @@ public:
     void setAerialWindow(const world::AerialWindow& tiles);
     void evictTerrainTiles(const std::vector<world::TileKey>& visible);
     void setTerrainLod(int lod);
+    void setRoadSlopeLimit(bool enabled);
     world::Geodetic terrainCenter() const;
     world::Geodetic terrainOrigin() const;
     bool remoteFlight() const;

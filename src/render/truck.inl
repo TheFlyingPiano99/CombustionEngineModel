@@ -3,7 +3,7 @@ Vector3 EngineScene::truckPosition() const {
 }
 
 namespace {
-bool routeAt(const world::MapTile& tile,Vector2 p,float clearance,bool* onRoute,float bank) {
+bool routeAt(const world::MapTile& tile,Vector2 p,float clearance,bool* onRoute,float bank,bool meshRoads) {
     using Routes=world::mvt::Routes;
     using Tile=world::MapTile;
     const auto& data=tile.transport;
@@ -27,6 +27,7 @@ bool routeAt(const world::MapTile& tile,Vector2 p,float clearance,bool* onRoute,
     const float north=1-.00669438f*relative*relative;
     for(unsigned i=0;i<(bin&255);++i) {
         unsigned at=data[(bin>>8)+i],flags=data[at+2];
+        if(meshRoads && !(flags&(256|Routes::taxi|Routes::runway))) continue;
         const bool soft=(flags&(256|Routes::soft))!=0;
         if(!onRoute && clearance==0 && soft && !paved) continue;
         auto a=Routes::unpack(data[at]),b=Routes::unpack(data[at+1]);
@@ -63,7 +64,8 @@ Car::Ground EngineScene::truckSurface(float x,float y,float chassisZ) const {
     // The renderer shows the upper envelope of terrain and overlapping
     // panels. Follow that same envelope through bends and buried toes.
     // Only reject an overhead deck, not one a falling truck can land on.
-    float support=h;
+    const auto street=streets.contact({x,y},unitsPerMeter);
+    float support=street ? std::max(solidHeightAt(pos)/unitsPerMeter,street->height) : h;
     bool onDeck=false;
     for(const auto& deck:truckDecks) {
         const auto top=deck.height({x,y});
@@ -92,7 +94,10 @@ Car::Ground EngineScene::truckSurface(float x,float y,float chassisZ) const {
                 vegetated=cover==Tile::grass || cover==Tile::trees;
             }
         }
-        return routeAt(*tile,p,0,&onRoute,crossSlope);
+        const auto patch=streets.patch;
+        const bool meshRoads=patch.w>0 && Vector3DistanceSqr({pos.x,pos.y,h*unitsPerMeter},
+            {patch.x,patch.y,patch.z})<patch.w*patch.w;
+        return routeAt(*tile,p,0,&onRoute,crossSlope,meshRoads);
     };
     float bank;
     const float reference=bottomDepth(geo,bank);
@@ -106,6 +111,14 @@ Car::Ground EngineScene::truckSurface(float x,float y,float chassisZ) const {
     if(reference>0 || water.depth>0)
         return {water.floor(),1,false,false,water.depth,water.depth>0,1};
     const bool near=bank>=-20;
+    if(street && street->material==roads::asphalt)
+        return {.height=support,.saturation=rain,.paved=true,.nearWater=near};
+    if(street && street->material==roads::shoulder)
+        return {.height=support,.saturation=rain,.nearWater=near,.gravel=1};
+    if(street) {
+        const auto wet=Mud::moisture(x,y,groundRain.soil);
+        return {support,wet.saturation,false,false,0,near,0,wet.puddleDepth};
+    }
     const bool paved=pavement(mapWindow,13) || pavement(buildingWindow,14);
     const float gravel=onRoute ? 0.f : Mud::gravelFraction(bank);
     const float damp=gravel>0 ? std::max(rain,std::clamp((bank+8.f)/8.f,0.f,1.f)) : rain;
@@ -122,7 +135,8 @@ Matrix truckAttitude(const Car& t) {
     const auto tilt=MatrixMultiply(MatrixRotateX(t.body.roll),MatrixRotateY(-t.body.pitch));
     return MatrixMultiply(tilt,MatrixRotateZ(t.heading));
 }
-Vector3 tailpipeRim(size_t bank) {
+Vector3 tailpipeRim(const Car& t,size_t bank) {
+    if(!t.hasWinch()) return {t.exhaustX(),bank ? .224f : .184f,.24f};
     return {Car::pipeEnd,bank ? .486f : -.486f,.506f};
 }
 constexpr float tailpipeRadius=.031f;
@@ -136,7 +150,7 @@ Car::WaterEnvironment EngineScene::truckWater() {
 }
 
 void EngineScene::advanceTruck(float seconds,Car::Controls keys) {
-    if(!truck.driving || !truckInFrame() || (activeTruck && terrainGrid.empty())) return;
+    if(!truck.driving || !truckInFrame() || !vehicleGroundReady(activeTruck)) return;
     advanceTraffic(seconds,observer,true,keys);
 }
 
@@ -188,6 +202,7 @@ Matrix EngineScene::ShadowBeam::shadowMatrix(bool relative) const {
 }
 
 #include "render/truck_coachwork.inl"
+#include "render/passenger.inl"
 #include "render/winch_drum.inl"
 
 static Vector3 lensTint(Car::Lamp kind) {
@@ -237,10 +252,17 @@ void EngineScene::buildTruck(Mesh& mesh,const Car& t,Mesh& panes,bool portrait) 
         tube(mesh,a,d,r,r,color,true,sides);
     };
     const size_t start=mesh.size();
-    static const Coachwork coach;
+    const auto& coach=[&]() -> const Coachwork& {
+        if(t.hasWinch()) { static const Coachwork truckBody; return truckBody; }
+        static const Passenger seven(garage::catalogue[1]),spider(garage::catalogue[2]),saloon(garage::catalogue[3]);
+        return t.livery.model==garage::Model::seven ? seven : t.livery.model==garage::Model::balilla ? spider : saloon;
+    }();
     mesh.insert(mesh.end(),coach.body.begin(),coach.body.end());
-    Coachwork::controls(mesh,t);
-    buildDrum(mesh,t.winch);
+    if(!t.hasWinch() || t.livery.body || t.livery.wings!=1) Passenger::paint(mesh,start,t);
+    if(t.hasWinch()) {
+        Coachwork::controls(mesh,t);
+        buildDrum(mesh,t.winch);
+    } else Passenger::controls(mesh,t);
     panes=coach.panes;
     for(auto& pane:panes) {
         pane.position=Vector3Scale(Vector3Add(Vector3Transform(pane.position,attitude),{t.x,t.y,b.z}),unitsPerMeter);
@@ -254,17 +276,23 @@ void EngineScene::buildTruck(Mesh& mesh,const Car& t,Mesh& panes,bool portrait) 
         const Vector3 face{bulb.lens[0],bulb.lens[1],bulb.lens[2]};
         const Vector3 outward{front?1.f:-1.f,0,0};
         const Vector3 socket=Vector3Subtract(face,Vector3Scale(outward,.026f));
-        if(front) bar(Vector3Subtract(face,{.226f,0,0}),socket,.147f,iron,18);
+        if(t.hasWinch() && front) bar(Vector3Subtract(face,{.226f,0,0}),socket,.147f,iron,18);
+        if(!t.hasWinch()) {
+            const float size=front ? .099f : .036f;
+            tube(mesh,Vector3Subtract(face,Vector3Scale(outward,front ? .16f : .07f)),socket,
+                 size*.44f,size,iron,true,20);
+            bar(socket,Vector3Subtract(face,Vector3Scale(outward,.012f)),size,Passenger::nickel,20);
+        }
         const auto tint=lensTint(bulb.kind);
         const float glow=portrait ? 0.f : std::min(1.f,bulb.light*(tail?.24f:.82f));
         const auto glassColor=Vector3Scale(tint,((front||reverse)?.52f:.33f)+.67f*glow);
-        bar(socket,face,front?.123f:.059f,{glassColor.x,glassColor.y,glassColor.z,portrait && (front || tail) ? -18.f : glow},16);
+        bar(socket,face,t.hasWinch() ? (front?.123f:.059f) : (front?.086f:.032f),{glassColor.x,glassColor.y,glassColor.z,portrait && (front || tail) ? -18.f : glow},16);
     }
     // The intake, heads and manifolds ride on the engine solver's elastic pose.
     auto motor=[&](Vector3 v) {
         const auto& a=t.mount.orientation_rad;
         const auto& p=t.mount.position_m;
-        return Vector3Add({Car::engineX+p[0],p[1],Car::engineZ+p[2]},
+        return Vector3Add({t.motorX()+p[0],p[1],t.motorZ()+p[2]},
                           Vector3Transform(v,MatrixRotateXYZ({a[0],a[1],a[2]})));
     };
     // Keep the installed drawing's cylinder arrangement and collector routes
@@ -272,7 +300,7 @@ void EngineScene::buildTruck(Mesh& mesh,const Car& t,Mesh& panes,bool portrait) 
     if(t.engine) {
         const auto layout=t.engine->getEngineLayout();
         const auto point=[&](const LayoutPoint<float>& p){return motor({p[0],p[1],p[2]});};
-        box(mesh,motor({}),{.36f,.118f,.11f},casting);
+        box(mesh,motor({}),{t.hasWinch() ? .36f : .18f,.118f,.11f},casting);
         for(const auto& c:layout->cylinders) {
             const auto rotation=MatrixRotateX(-c.bankAngle_rad);
             const float head=c.headDistance_m();
@@ -288,7 +316,14 @@ void EngineScene::buildTruck(Mesh& mesh,const Car& t,Mesh& panes,bool portrait) 
     for(int i=0;i<2;++i) {
         auto port=t.collectors[i];
         Vector3 from=motor({port[0],port[1],port[2]});
-        const auto rim=tailpipeRim(i);
+        const auto rim=tailpipeRim(t,i);
+        if(!t.hasWinch()) {
+            const Vector3 joint{.45f,rim.y,rim.z};
+            bar(from,joint,.016f,steel);
+            bar(joint,rim,.016f,steel);
+            if(i==0) bar({-.3f,.20f,.24f},{-.77f,.20f,.24f},.062f,iron);
+            continue;
+        }
         Vector3 elbow{.79f,rim.y,rim.z};
         bar(from,elbow,.035f,steel);
         bar(elbow,rim,tailpipeRadius,steel);
@@ -298,26 +333,37 @@ void EngineScene::buildTruck(Mesh& mesh,const Car& t,Mesh& panes,bool portrait) 
 
     for(int a=0;a<2;++a) {
         const auto& axle=t.axles[a];
-        const float dx=Car::longitudinal(a);
+        const float dx=t.axleX(a);
         const float z=axle.heightAt(0);
         auto first=mesh.size();
         const float span=axle.halfSpan();
-        bar({dx,span,axle.heightAt(span)},{dx,-span,axle.heightAt(-span)},.064f,iron);
-        bar({dx,.14f,axle.heightAt(.14f)},{dx,-.14f,axle.heightAt(-.14f)},.161f,iron);
-        bar({0,0,.68f},{dx,0,z},.046f,steel);
-        for(int i=0;i<2;++i) {
-            const float dy=i ? -.37f : .37f;
-            const float seat=axle.lateral(i)*.76f;
-            const Vector3 foot{dx,seat,std::min(.625f,axle.heightAt(seat))};
-            for(float end:{-1.f,1.f})
-                bar(foot,{dx+end*.59f,dy,.68f},.034f,steel);
-            const Vector3 eye{dx+.14f,dy,.64f};
-            bar(eye,{dx+.14f,dy,.695f},.048f,iron);
-            const float length=Vector3Distance(foot,eye);
-            if(length>.005f) {
-                auto collar=Vector3Lerp(foot,eye,std::min(.72f,.30f/length));
-                bar(foot,collar,.047f,iron);
-                bar(collar,eye,.023f,steel);
+        if(!t.hasWinch()) {
+            bar({dx,span,axle.heightAt(span)},{dx,-span,axle.heightAt(-span)},.035f,iron);
+            if(a) {
+                bar({dx,.085f,z},{dx,-.085f,z},.095f,iron);
+                bar({0,0,.32f},{dx,0,z},.026f,steel);
+            }
+            for(float sign:{-1.f,1.f}) for(float end:{-1.f,1.f}) for(int leaf=0;leaf<3;++leaf)
+                bar({dx,sign*.29f,axle.heightAt(sign*.29f)-.047f+.011f*leaf},
+                    {dx+end*(.35f-.05f*leaf),sign*.29f,.30f},.012f,iron);
+        } else {
+            bar({dx,span,axle.heightAt(span)},{dx,-span,axle.heightAt(-span)},.064f,iron);
+            bar({dx,.14f,axle.heightAt(.14f)},{dx,-.14f,axle.heightAt(-.14f)},.161f,iron);
+            bar({0,0,.68f},{dx,0,z},.046f,steel);
+            for(int i=0;i<2;++i) {
+                const float dy=i ? -.37f : .37f;
+                const float seat=axle.lateral(i)*.76f;
+                const Vector3 foot{dx,seat,std::min(.625f,axle.heightAt(seat))};
+                for(float end:{-1.f,1.f})
+                    bar(foot,{dx+end*.59f,dy,.68f},.034f,steel);
+                const Vector3 eye{dx+.14f,dy,.64f};
+                bar(eye,{dx+.14f,dy,.695f},.048f,iron);
+                const float length=Vector3Distance(foot,eye);
+                if(length>.005f) {
+                    auto collar=Vector3Lerp(foot,eye,std::min(.72f,.30f/length));
+                    bar(foot,collar,.047f,iron);
+                    bar(collar,eye,.023f,steel);
+                }
             }
         }
         place(first,attitude,{t.x,t.y,b.z});
@@ -336,24 +382,27 @@ void EngineScene::buildTruck(Mesh& mesh,const Car& t,Mesh& panes,bool portrait) 
             first=mesh.size();
             float mud=tire.mudDepth_m/Tire::treadDepth_m;
             Vector4 tread{.056f+.24f*mud,.053f+.114f*mud,.049f+.035f*mud,0};
-            const float width=.11f+.16f*tire.compression;
-            bar({0,-width,0},{0,width,0},.454f,tread,24);
-            for(int j=0;j<20;++j) {
-                float angle=w.spin+tau*j/20;
-                box(mesh,{.461f*std::sin(angle),0,.461f*std::cos(angle)},
-                    {.045f,width+.009f,.019f},j%3 || mud<.17f?tread:earth,MatrixRotateY(angle));
-            }
-            // Flatten after spin, before tipping the whole wheel onto
-            // the axle plane. The contact patch must not rotate with the lugs.
-            for(size_t j=first;j<mesh.size();++j)
-                mesh[j].position.z=std::max(-tire.radius(),mesh[j].position.z);
-            bar({0,0,0},{0,side*(width+.012f),0},.261f,iron,18);
-            bar({0,side*width,0},{0,side*(width+.035f),0},.212f,paint,18);
-            bar({0,side*width,0},{0,side*(width+.095f),0},.095f,steel);
-            for(int j=0;j<6;++j) {
-                float angle=w.spin+tau*j/6;
-                box(mesh,{.152f*std::cos(angle),side*(width+.041f),-.152f*std::sin(angle)},
-                    {.017f,.012f,.017f},trim,MatrixRotateY(angle));
+            if(!t.hasWinch()) Passenger::wheel(mesh,t,w,side,tread);
+            else {
+                const float width=.11f+.16f*tire.compression;
+                bar({0,-width,0},{0,width,0},.454f,tread,24);
+                for(int j=0;j<20;++j) {
+                    float angle=w.spin+tau*j/20;
+                    box(mesh,{.461f*std::sin(angle),0,.461f*std::cos(angle)},
+                        {.045f,width+.009f,.019f},j%3 || mud<.17f?tread:earth,MatrixRotateY(angle));
+                }
+                // Flatten after spin, before tipping the whole wheel onto
+                // the axle plane. The contact patch must not rotate with the lugs.
+                for(size_t j=first;j<mesh.size();++j)
+                    mesh[j].position.z=std::max(-tire.radius(),mesh[j].position.z);
+                bar({0,0,0},{0,side*(width+.012f),0},.261f,iron,18);
+                bar({0,side*width,0},{0,side*(width+.035f),0},.212f,paint,18);
+                bar({0,side*width,0},{0,side*(width+.095f),0},.095f,steel);
+                for(int j=0;j<6;++j) {
+                    float angle=w.spin+tau*j/6;
+                    box(mesh,{.152f*std::cos(angle),side*(width+.041f),-.152f*std::sin(angle)},
+                        {.017f,.012f,.017f},trim,MatrixRotateY(angle));
+                }
             }
             place(first,turn,centre);
             if(t.driving && tire.normal>0 && tire.sink>.009f && tire.slip>.4f &&
@@ -383,7 +432,7 @@ void EngineScene::advanceTruckExhaust(float dt) {
     constexpr size_t limit=160;
     for(size_t bank=0;bank<truckExhaustLines.size();++bank) {
         auto& line=truckExhaustLines[bank];
-        const auto rim=Vector3Add({truck.x,truck.y,truck.body.z},Vector3Transform(tailpipeRim(bank),pose));
+        const auto rim=Vector3Add({truck.x,truck.y,truck.body.z},Vector3Transform(tailpipeRim(truck,bank),pose));
         if(truck.water) {
             const auto bed=truckSurface(rim.x,rim.y);
             if(bed.waterDepth>0 && rim.z<bed.height+bed.waterDepth) {
@@ -398,7 +447,7 @@ void EngineScene::advanceTruckExhaust(float dt) {
         const auto velocity=line.radius_m>0 ? Vector3Scale(delta,1/dt) : Vector3{};
         const auto relative=Vector3Subtract(wind,velocity);
         line.nozzle_m={rim.x,rim.y,rim.z};
-        line.radius_m=tailpipeRadius;
+        line.radius_m=truck.hasWinch() ? tailpipeRadius : .016f;
         const float fade=smokeFadeRate(Vector3Length(relative));
         const auto move=[&](SmokePuff& puff,Vector3 air,float step) {
             const float impulse=exhaustJetDecay_s*std::exp(-puff.age_s/exhaustJetDecay_s)*

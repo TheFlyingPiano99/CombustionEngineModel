@@ -22,6 +22,7 @@ struct Panel {
     bool stone=false;
     bool arm=false;
     float bankA=0,bankB=0;
+    bool landingA=false,landingB=false;
 };
 
 struct Station { Vector2 p; float run,ground,low; };
@@ -29,7 +30,7 @@ struct Station { Vector2 p; float run,ground,low; };
 // Trace outwards from a source node. Don't open the host railing until
 // the entire route is known, including dry ground under both shoulders.
 inline bool connect(std::vector<Panel>& panels,Vector2 start,Vector2 out,float width,
-                    float deck,float throat,Vector2 hostGrade,auto& advance,auto& height,auto& wet,auto& pier) {
+                    float deck,float throat,Vector2 hostGrade,auto& advance,auto& height,auto& wet,auto& pier,bool meshRoad) {
     constexpr float preferred=.055f,limit=.118f;
     const auto water=wet(start);
     if(!water) return false;
@@ -102,6 +103,9 @@ inline bool connect(std::vector<Panel>& panels,Vector2 start,Vector2 out,float w
         const float step=.119f*(b.run-a.run),remaining=.119f*(path.back().run-b.run);
         const float z=std::clamp(std::clamp(fit,deck-drop-remaining,deck-drop+remaining),lastZ-step,lastZ+step);
         const float crossfall=w*std::clamp(Vector2DotProduct(hostGrade,normal(direction(a.p,b.p))),-.096f,.096f);
+        // As on a through ramp, hand off while the whole deck is still
+        // exposed. The street solver owns the remaining dry descent.
+        if(meshRoad && a.run>flat && b.run>bank && z<=b.ground+.36f && lastZ>a.ground+.14f) break;
         const bool overWater=b.run<=bank;
         panels.push_back({width,false,girder,overWater && bank>=60 && a.run>=throat,
                           a.p,b.p,lastZ,z,int(i),false,true,lastBank,crossfall});
@@ -115,13 +119,16 @@ inline bool connect(std::vector<Panel>& panels,Vector2 start,Vector2 out,float w
             lastPier=b.run;
         }
     }
+    // The other end is on the host deck, not an invitation to lift
+    // another street underneath the turn.
+    panels.back().landingB=true;
     return true;
 }
 
 // The sparse source junctions are reusable across terrain rebuilds. Index
 // only generated road panels, never roads below an overpass or rail decks.
 inline std::vector<Panel> joinRoads(std::vector<Panel>& panels,const world::MapWindow& maps,const world::LocalFrame& frame,
-                      auto& advance,auto& height,auto& wet,auto pier) {
+                      auto& advance,auto& height,auto& wet,auto pier,auto meshRoad) {
     // Panels are <=10 m long. Query just the bins that could contain
     // their midpoint, not every nearby road for each node of a city.
     const auto bin=[](float x){ return int(std::floor(x/32)); };
@@ -172,12 +179,16 @@ inline std::vector<Panel> joinRoads(std::vector<Panel>& panels,const world::MapW
                 throat=(.5f*part.width+turnClearance+.5f*site.width*std::abs(Vector2DotProduct(axis,out)))/sine;
             });
             if(!throat || deck<height(p)-.3f) continue;
+            // Low, dry turns belong to the shared road apron. Adding a
+            // second bank ramp or a radial deck fan here draws a spurious
+            // curb across the mouth and obscures the through markings.
+            if(meshRoad(p) && wet(p)==false && deck-height(p)<.85f) continue;
             // Buffered MVT seams and split ways can report the same arm.
             if(std::ranges::any_of(accepted,[&](const auto& a) {
                 return Vector2DistanceSqr(a.first,p)<1 && Vector2DotProduct(a.second,out)>.96f;
             })) continue;
             if(best<1 && deck>=height(p)-.1f &&
-               connect(panels,p,out,width,deck,throat,hostGrade,advance,height,wet,pier)) {
+               connect(panels,p,out,width,deck,throat,hostGrade,advance,height,wet,pier,meshRoad(p))) {
                 accepted.emplace_back(p,out);
                 continue;
             }

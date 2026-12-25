@@ -537,6 +537,7 @@ namespace {
 // "--engine <stock XML stem>" picks the engine the simulation starts with.
 struct AvatarOptions {
     bool debugFps = false;
+    bool limitRoadSlope = false;
     std::filesystem::path avatar;
     std::optional<bool> clothSkirt;
     std::size_t engine = 0;   // index into engine_document::stockNames
@@ -561,6 +562,10 @@ AvatarOptions parseAvatarOptions(int argc, char** argv) {
             }
         } else if (argument == "--debug-fps") {
             options.debugFps = true;
+        } else if (argument == "--limit-road-slope") {
+            options.limitRoadSlope = true;
+        } else if (argument == "--no-limit-road-slope") {
+            options.limitRoadSlope = false;
         } else if (argument == "--cloth-skirt") {
             options.clothSkirt = true;
         } else if (argument == "--no-cloth-skirt") {
@@ -570,7 +575,7 @@ AvatarOptions parseAvatarOptions(int argc, char** argv) {
         } else {
             std::fprintf(stderr,
                          "Unknown option %s (use --avatar <file.vrm>, --engine <stock XML stem>, --cloth-skirt, "
-                         "--no-cloth-skirt, --debug-fps)\n",
+                         "--no-cloth-skirt, --limit-road-slope, --no-limit-road-slope, --debug-fps)\n",
                          argument.c_str());
         }
     }
@@ -702,6 +707,7 @@ int main(int argc, char** argv) {
         world::TerrainCache terrainCache;
         auto engineView = std::make_unique<VulkanEngineView>(avatarOptions.avatar, avatarOptions.clothSkirt,
             executableDirectory / "engines" / "canal-launch.xml");
+        engineView->setRoadSlopeLimit(avatarOptions.limitRoadSlope);
         engineView->setChartSource([&terrainCache](auto k,auto& out) {
             try {
                 if(downloadVectorTile(k,out)) return true;
@@ -745,9 +751,9 @@ int main(int argc, char** argv) {
             if(!downloadVectorTile(key,bytes,stop)) return false;
             out=world::decodeMap(key,bytes,false,nullptr,true);
             return bool(out);
-        },5*std::tuple_size_v<world::SkylineWindow>,2,
+        },4*std::tuple_size_v<world::SkylineWindow>,2,
             [&terrainCache](world::TileKey key,world::MapData& out) {
-                if(key.zoom!=13 && key.zoom!=14) return false;
+                if(key.zoom!=14) return false;
                 out=world::decodeMap(key,terrainCache.read(key),false,nullptr,true);
                 return bool(out);
             });
@@ -884,13 +890,12 @@ int main(int argc, char** argv) {
                 maps.retarget(mapKeys);
                 const auto local=[&](auto key){return std::ranges::find(mapKeys,key)!=mapKeys.end();};
                 const std::unordered_set<world::TileKey,world::TileKeyHash> distant(plan.skyline.begin(),plan.skyline.end());
-                // Keep a skyline proxy until its full tile arrives. In the
-                // other direction retain footprints, not the entire atlas.
+                // Transfer the same full-density placements between streams.
+                // Only the local ground and airport payloads need replacing.
                 const auto evict=[&](world::MapData& tile) {
                     if(tile && !distant.contains(tile->key) && !local(tile->key)) tile.reset();
                 };
                 for(auto& slot:skyline) {
-                    evict(slot.parent);
                     for(auto& child:slot.children) evict(child);
                 }
                 for(auto* window:{&mapWindow,&buildingWindow}) {
@@ -927,7 +932,7 @@ int main(int argc, char** argv) {
                 }
                 auto& window=key.zoom==tilePlanner.settings().localZoom-1 ? buildingWindow : mapWindow;
                 window[world::MapTile::slot(key)]=std::move(tile);
-                world::footprintSlot(skyline,key).reset();
+                if(key.zoom==tilePlanner.settings().localZoom-1) world::footprintSlot(skyline,key).reset();
             }
             // Batch completions and retries. Do not lock hundreds of
             // individual tile handles on every rendered frame.
@@ -1813,7 +1818,8 @@ int main(int argc, char** argv) {
             radio.update(radioOn, !engineView->inMainMenu(), engineView->getRadioFrequency_kHz(), radioSupply,
                          workshopPower.volume*listener.radioReach(), listener, ambience * ambience, engineView->speechCue(),
                          liveRadio, engineView->isRadioFM(), radioLocation, engineView->launchSound(),
-                         engineView->tireSounds(),engineView->winchSound(listener),engineView->splashSounds(listener));
+                         engineView->tireSounds(),engineView->winchSound(listener),engineView->splashSounds(listener),
+                         engineView->trafficSounds(listener));
             if (input.viewSettings) engineView->setSettings(*input.viewSettings);
             data.viewSettings = engineView->getSettings();
             data.viewRanges = engineView->getRanges();

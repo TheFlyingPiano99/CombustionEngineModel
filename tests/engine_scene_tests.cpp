@@ -2,9 +2,12 @@
 #include "audio/tire_sound.hpp"
 #include <raylib.h>
 #include "car/frame_pacing.hpp"
+#include "car/traffic.hpp"
 #include "app/workshop_session.hpp"
 #include "render/engine_scene.hpp"
 #include "render/bridge_sweep.hpp"
+#include "render/road_decks.hpp"
+#include "render/ramp_survey.hpp"
 #include "render/sun_shadows.hpp"
 #include "render/scene_depth.hpp"
 #include "render/sky_lighting.hpp"
@@ -14,6 +17,7 @@
 #include <chrono>
 #include <iostream>
 #include <future>
+#include <fstream>
 #include <map>
 #include <tuple>
 
@@ -22,6 +26,182 @@ namespace {
 
     void require(bool condition, const char* message) {
         if (!condition) throw std::runtime_error(message);
+    }
+
+    // Synthetic fixture coordinates are in the terrain tile's UVs. Send
+    // them down the same full-resolution path as the streamed footprints.
+    world::MapWindow fullFootprints(const world::MapTile& tile) {
+        std::array<std::shared_ptr<world::MapTile>,4> children{};
+        for(auto b:tile.buildings) {
+            const int x=b.u>=.5f,y=b.v>=.5f;
+            auto& fine=children[2*y+x];
+            if(!fine) {
+                fine=std::make_shared<world::MapTile>();
+                fine->key={tile.key.zoom+1,2*tile.key.x+x,2*tile.key.y+y};
+                fine->cover.clear();
+            }
+            b.u=2*b.u-x; b.v=2*b.v-y;
+            b.width*=2; b.length*=2;
+            fine->buildings.push_back(b);
+        }
+        world::MapWindow result{};
+        for(const auto& child:children) if(child) result[world::MapTile::slot(child->key)]=child;
+        return result;
+    }
+
+    void checkTraffic() {
+        struct Listener : traffic::ArrivalListener {
+            std::uint64_t last=0;
+            int calls=0;
+            void arrived(std::uint64_t id) override { last=id; ++calls; }
+        };
+        auto listener=std::make_shared<Listener>();
+        auto roads=std::make_shared<traffic::Roads>();
+        roads->exits.resize(1);
+        roads->add({-1,0,{{{-80,0},0,0,8},{{-7,0},0,0,8}}});
+        roads->add({0,-1,{{{0,7},0,0,6},{{0,90},0,0,6}}});
+        roads->connect();
+        std::mt19937 rng{1};
+        traffic::Driver driver;
+        driver.pose.id=27;
+        driver.assign(roads->plan(0,rng,1),listener);
+        require(driver.route.crossings.size()==1,"Follow the assigned lane through its junction");
+        const traffic::Barrier barrier{-44,0,1,0,1,3,.08f,1,0};
+        for(int i=0;i<600;++i) {
+            driver.advance(.02f,{&barrier,1},false,false,true);
+            require(driver.pose.speed<=8.001f,"Respect the approach limit");
+            if(i==49) require(driver.pose.speed>.4f && driver.pose.speed<2.5f &&
+                driver.pose.spin>0 && driver.pose.lights,"Finite acceleration, rolling wheels and headlights");
+        }
+        require(driver.pose.braking && driver.pose.speed==0 && driver.pose.p.x< -46 &&
+                driver.pose.p.x> -51 && !listener->calls,"Stop short of a thin barrier without arriving");
+        for(int i=0;i<650;++i) driver.advance(.02f,{},true,false,false);
+        require(driver.pose.speed==0 && driver.pose.p.x< -9 && driver.pose.p.x> -12 &&
+                !driver.pose.lights,"Give way before entering a reserved crossroads");
+        bool turned=false;
+        for(int i=0;i<1300;++i) {
+            driver.advance(.02f,{},false,false,false);
+            turned|=driver.pose.steer>.1f && std::abs(driver.pose.roll)>.001f;
+            if(driver.pose.p.y>8) require(driver.pose.speed<=6.01f,"Respect the departure limit");
+        }
+        require(turned && driver.finished && driver.pose.speed==0 && driver.pose.p.y>89.99f &&
+                listener->calls==1 && listener->last==27,"Steer, lean, stop and notify exactly once");
+        driver.assign(roads->plan(0,rng,1));
+        for(int i=0;i<650;++i) driver.advance(.02f,{},false,true,false);
+        require(driver.pose.card && driver.pose.forward.y>.95f && driver.pose.p.y>7,
+                "A billboard keeps following the turn");
+        const auto leader=driver.pose.bounds();
+        traffic::Driver follower;
+        follower.assign(roads->plan(0,rng,1));
+        for(int i=0;i<1000;++i) follower.advance(.02f,{&leader,1},false,true,false);
+        require(follower.pose.speed==0 && driver.pose.p.y-follower.pose.p.y>4,
+                "Billboards stop behind another vehicle");
+        traffic::Simulation population;
+        traffic::Input input{roads,{}, {0,0,2},.05f,25,1};
+        require(population.advance(input).empty(),"Do not pick a short trip on an isolated road");
+        population.drive(roads->plan(0,rng,1),listener);
+        auto cars=population.advance(input);
+        require(!cars.empty() && cars.front().card,"External plans also run at billboard distances");
+        const auto before=cars.front();
+        input.eye={before.p.x,before.p.y,1};
+        cars=population.advance(input);
+        require(cars.front().id==before.id && !cars.front().card && cars.front().speed>0 &&
+                Vector2Distance(before.p,cars.front().p)<1,"Switch LOD without resetting the route");
+        input.quality=.2f;
+        require(population.advance(input).size()>=cars.size() &&
+                traffic::Input::budget(.2f)<traffic::Input::budget(1),"Quality changes do not evict residents");
+        traffic::Simulation impact;
+        impact.drive(roads->plan(0,rng,1),listener);
+        traffic::Input push;
+        push.seconds=.02f;
+        push.player={{-80,-1.7f,.8f,0,1,1.6f,.85f,.8f,0},{0,8},2500,2};
+        push.obstacles={push.player.box};
+        auto moving=impact.advance(push);
+        require(moving.front().displaced && impact.takeReaction().velocity.y<0,
+                "An impact transfers momentum to the car and back to the player");
+        push.player={};
+        push.obstacles.clear();
+        float verge=0;
+        for(int i=0;i<800;++i) {
+            moving=impact.advance(push);
+            verge=std::max(verge,moving.front().p.y);
+        }
+        require(verge>4 && !moving.front().displaced && std::abs(moving.front().p.y)<.2f &&
+                moving.front().p.x>-70,"Slide onto the verge and drive back onto the assigned lane");
+        traffic::Roads fork;
+        fork.exits.resize(2);
+        fork.add({-1,0,{{{-40,0}},{{-5,0}}}});
+        fork.add({0,1,{{{0,5}},{{0,30}},{{40,30}},{{40,5}}}});
+        fork.add({0,1,{{{5,0}},{{35,0}}}});
+        fork.add({1,-1,{{{45,0}},{{70,0}}}});
+        fork.connect();
+        const auto shortest=fork.plan(0,rng,3);
+        require(shortest.destination==3 && std::abs(shortest.length()-110)<.01f &&
+                fork.plan(3,rng,0).points.empty(),"Shortest legal route, no wrong-way shortcuts");
+
+        traffic::Simulation jam;
+        jam.drive(shortest,{});
+        traffic::Input block;
+        block.roads=std::make_shared<traffic::Roads>(fork);
+        // Block the outgoing mouth, not the common inbound lane.
+        block.obstacles={{8,0,.8f,0,1,1.5f,.5f,.8f,0}};
+        block.seconds=.1f;
+        auto queued=jam.advance(block);
+        for(int i=0;i<580;++i) queued=jam.advance(block);
+        require(queued.front().speed==0 && queued.front().p.y==0,"A brief queue is not a detour");
+        bool changedRoute=false;
+        for(int i=0;i<400;++i) {
+            queued=jam.advance(block);
+            changedRoute|=queued.front().p.y>4;
+        }
+        require(changedRoute,"After a minute without progress replan around the blocked exit");
+
+        traffic::Driver rescue;
+        rescue.assign(roads->plan(0,rng,1));
+        rescue.pose.p.y=9;
+        rescue.pose.displaced=true;
+        const traffic::Barrier fence{-72,5,1,1,0,2,.4f,1,0};
+        require(traffic::rejoin(rescue,{&fence,1}) && rescue.mergeUntil>20,
+                "A blocked straight return path requires a way around the fence");
+        for(int i=0;i<1000 && rescue.pose.displaced;++i)
+            rescue.advance(.02f,{&fence,1},false,false,false);
+        require(!rescue.pose.displaced && std::abs(rescue.pose.p.y)<.1f,
+                "Follow the collision-free recovery path back to the lane");
+
+        auto avenues=std::make_shared<traffic::Roads>();
+        avenues->exits.resize(160);
+        for(int i=0;i<80;++i) {
+            const float y=(i-40)*24.f;
+            avenues->add({2*i,2*i+1,{{{-5700,y}},{{-700,y}}}});
+            avenues->add({2*i+1,2*i,{{{-700,y+4}},{{-5700,y+4}}}});
+        }
+        avenues->connect();
+        const auto longTrip=avenues->plan(0,rng,-1,{-1900,-960});
+        require(!longTrip.points.empty() && Vector2Distance(longTrip.points.back().p,{-1900,-960})>=2000,
+                "Destinations must be at least two kilometres from the actual spawn");
+        traffic::Simulation city;
+        view_settings::Scenery ranges;
+        require(ranges.trafficTransition()==150 && traffic::Input{}.detail==150,
+                "Both the scene and traffic worker start billboarding at 150 metres");
+        ranges.quality=.25f;
+        require(ranges.trafficTransition()==150 && ranges.vehicleTransition()==500,
+                "Traffic and player vehicles have separate minimum billboard distances");
+        traffic::Input view{avenues,{}, {0,0,2},.01f,ranges.trafficTransition(),1};
+        view.reach=6500;
+        require(!view.canSpawn({500,0,0}) && !view.canSpawn({-20,0,0}) &&
+                !view.canSpawn({-6600,0,0}) && !view.canSpawn({-149,0,0}) && view.canSpawn({-160,0,0}),
+                "Only populate off-screen in the billboard annulus");
+        for(int i=0;i<50;++i) cars=city.advance(view);
+        require(cars.size()==500 && std::ranges::all_of(cars,[](const auto& c){return c.card && c.p.x<0;}),
+                "Refill a road network to five hundred moving cards");
+        view.quality=.2f;
+        view.forward={-1,0,0};
+        view.roads.reset();
+        const auto residents=city.advance(view);
+        require(residents.size()==500 && residents.front().id==cars.front().id,
+                "Do not despawn in range on a quality drop, camera turn or map handoff");
+        view.eye.x=7500;
+        require(city.advance(view).empty(),"Retire only beyond the billboard range");
     }
 
     void checkCurrents() {
@@ -89,12 +269,401 @@ namespace {
         require(std::abs(speedAt(256)-speedAt(400))<.001f,"An arbitrary way vertex is not a spring");
     }
 
+    void checkRoadMeshes() {
+        using namespace roads;
+        const auto dry=[](Vector2,Vector2){return false;};
+        // No common vertex at this X, a T terminating on one of its
+        // arms and an oppositely digitised way at a buffered tile seam.
+        Plan plan;
+        plan.add({-70,0},{33,0},5);
+        plan.add({75,0},{33.2f,0},5,0,false,false,true);
+        plan.add({0,55},{0,-55},4);
+        plan.add({-34,-40},{-34,-.16f},3.5f);
+        plan.add({18,-40},{18,40},3,1);
+        roads::Mesh<EngineSceneVertex> mesh;
+        mesh.patch={0,0,0,100*u};
+        mesh.layout(plan,{},100,dry);
+        require(mesh.joints.size()==2 && mesh.lines.size()==7,"Split at a T and X, not at a seam or overpass");
+        const auto hill=[](Vector2 p){return std::max(0.f,p.x-42)*.32f+.075f*p.y;};
+        mesh.grade(hill,u,nullptr,true);
+        require(!mesh.indices.empty() && mesh.indices.size()%3==0,"Roads need a drawable, indexed mesh");
+        for(auto& j:mesh.joints) {
+            const auto centre=mesh.contact(j.p,u);
+            require(centre && centre->material==asphalt,"Every junction has a paved centre");
+            for(auto arm:j.arms) {
+                const auto& end=mesh.mouth(arm);
+                require(end.roll==0,"Rotate both edges into the crossing plane");
+                for(float f:{-.98f,0.f,.98f}) for(int i=0;i<=12;++i) {
+                    const auto p=Vector2Lerp(j.p,Vector2Add(end.p,Vector2Scale(railway::left(end.forward),f*end.half)),i/12.f);
+                    const auto hit=mesh.contact(p,u);
+                    require(hit && hit->material==asphalt && std::abs(hit->height-centre->height)<.001f,
+                            "The full mouth must join the same apron without lips, seams or holes");
+                }
+            }
+        }
+        bool twisted=false,fill=false;
+        for(const auto& l:mesh.lines) {
+            const Section* prev=nullptr;
+            for(const auto& s:l.rings) {
+                require(std::abs(s.roll)<=.0981f*s.leftward,"Road bank budget");
+                if(std::abs(s.roll)>.1f && std::abs(s.roll)<.35f) twisted=true;
+                const auto mid=mesh.contact(s.p,u);
+                if(!mid || (l.start<0 && l.end<0)) continue;
+                if(mid->height>hill(s.p)+1) fill=true;
+                if(prev && std::abs(s.p.x-18)>6 && std::abs(prev->p.x-18)>6) {
+                    for(int sign:{-1,1}) {
+                        const auto a=prev->edge(sign),b=s.edge(sign);
+                        const auto x=mesh.contact(a,u),y=mesh.contact(b,u);
+                        require(x && y && std::abs(y->height-x->height)<=.1201f*Vector2Distance(a,b)+.001f,
+                                "Limit longitudinal grade on both edges during a twist");
+                    }
+                }
+                prev=&s;
+            }
+        }
+        require(twisted && fill,"Exercise changing cant and a grade-limited embankment");
+        // A planar hillside is steep in both directions. The optional
+        // longitudinal cap must not affect the independent bank limit.
+        Plan incline;
+        incline.add({-30,0},{30,0},4);
+        roads::Mesh<EngineSceneVertex> slope;
+        slope.layout(incline,{},80,dry);
+        const auto hillside=[](Vector2 p){return .32f*p.x+.4f*p.y;};
+        const auto checkSlope=[&](float expected) {
+            const auto& rings=slope.lines.front().rings;
+            const float rise=rings.back().elevation-rings.front().elevation;
+            require(std::abs(rise-60*expected)<.002f,"Only constrain longitudinal grade when requested");
+            for(const auto& r:rings)
+                require(std::abs(r.roll/r.leftward-terrain::RoadGrade::maxBank)<.0001f,
+                        "Keep cross slope limited in both modes");
+        };
+        slope.grade(hillside,u);
+        checkSlope(.32f);
+        slope.grade(hillside,u,nullptr,true);
+        checkSlope(gradeLimit);
+        slope.grade(hillside,u,nullptr,false);
+        checkSlope(.32f);
+        Plan approach;
+        const bridge_layout::Strip bridge{{{-7.3f,0},{1,0},.06f,4,0},{{7.3f,0},{1,0},.06f,4,0}};
+        DeckIndex spans(std::span(&bridge,1),{},80);
+        approach.ports={bridge.a.reverse(),bridge.b};
+        spans.add(approach,{-45,.25f},{45,.25f},3,0,false,false,false);
+        spans.add(approach,{0,-30},{0,30},3,0,false,false,false);
+        roads::Mesh<EngineSceneVertex> crossing;
+        crossing.patch={0,0,0,80*u};
+        crossing.layout(approach,{},80,dry);
+        crossing.grade([](Vector2){return 0.f;},u);
+        require(crossing.lines.size()==3 && crossing.joints.empty(),"Keep the crossing under a ramp independent");
+        for(const auto& end:{bridge.a,bridge.b}) for(float offset:{-4.f,0.f,4.f}) {
+            const auto h=crossing.contact(end.offset(offset),u);
+            require(h && std::abs(h->height-end.z)<.001f,"Attach the full deck ring, not a nearby pitch sample");
+        }
+        require(std::abs(crossing.contact({},u)->height-lift)<.001f && !crossing.contact({5,0},u),
+                "Preserve the ground road without duplicating the elevated deck");
+        Plan boundary;
+        boundary.add({5,0},{-25,0},4,std::numeric_limits<int>::max());
+        boundary.add({5,0},{30,1},4);
+        boundary.add({-12,-20},{-12,20},3);
+        roads::Mesh<EngineSceneVertex> tagged;
+        tagged.layout(boundary,{},60,dry);
+        require(tagged.lines.size()==2 && tagged.joints.empty(),
+                "A bridge tag ending midway down a road is not two capped roads or a junction below");
+        // Two carriageways digitised in opposite directions, with staggered
+        // ramp ends and different road and deck widths. Neither throat may
+        // grow a cap or borrow the other carriageway's elevation or extent.
+        Plan divided;
+        const std::array<bridge_layout::Strip,2> pair{{
+            {{{-32,-9},{1,0},3,6.1f,0},{{7,-9},{1,0},.52f,6.1f,-.064f}},
+            {{{11,9},{-1,0},.34f,6.1f,.048f},{{-32,9},{-1,0},3,6.1f,0}}
+        }};
+        DeckIndex dual(pair,{},100);
+        divided.ports={pair[0].b,pair[1].a.reverse()};
+        dual.add(divided,{57,9.3f},{-32,9.3f},5.5f,0,false,false,false);
+        dual.add(divided,{-32,-9.2f},{57,-9.2f},5.5f,0,false,false,false);
+        dual.add(divided,{-15,30},{-15,-30},4,0,false,false,false);
+        roads::Mesh<EngineSceneVertex> approaches;
+        approaches.patch={0,0,0,100*u};
+        approaches.layout(divided,{},100,dry);
+        approaches.grade([](Vector2){return 0.f;},u);
+        require(approaches.lines.size()==3 && approaches.joints.empty(),
+                "Two independent landings and an independent road below");
+        for(const auto& end:{pair[0].b,pair[1].a}) {
+            for(float w:{-.99f,0.f,.99f}) {
+                const auto p=end.offset(w*end.half);
+                const auto contact=approaches.contact(p,u);
+                require(contact && contact->material==asphalt && std::abs(contact->height-end.z)<.001f &&
+                        !approaches.contact({p.x-.1f,p.y},u),"Match each ramp edge once without overlapping the deck");
+            }
+            require(!approaches.contact({end.p.x,0},u),"Keep the median open at both staggered ends");
+        }
+        // A slip lane separates slowly from the same deck. A cut through
+        // the fork leaves an extra tip just 1.4 m off the centreline.
+        // Also exercise a mapped split a few metres beyond the deck.
+        for(bool clipped:{false,true}) {
+            Plan fork;
+            fork.ports.push_back({{0,0},{1,0},.52f,6.1f,-.064f});
+            const Vector2 throat=clipped ? Vector2{} : Vector2{11,0};
+            if(!clipped) fork.add({0,0},throat,5.5f);
+            fork.add(throat,{180,0},5.5f);
+            fork.add({180,-34},clipped ? Vector2{0,-1.4f} : throat,5.5f);
+            roads::Mesh<EngineSceneVertex> forkMesh;
+            forkMesh.patch={0,0,0,200*u};
+            forkMesh.layout(fork,{},200,dry);
+            forkMesh.grade([](Vector2){return 0.f;},u);
+            int mouths=0;
+            for(const auto& l:forkMesh.lines) for(const auto* s:{&l.rings.front(),&l.rings.back()})
+                if(s->p.x<.1f) { ++mouths; require(s->deck!=railway::noDeck,"No loose cap alongside a ramp"); }
+            require(mouths==1 && std::ranges::any_of(forkMesh.joints,[](const auto& j){
+                return j.p.x>35 && j.arms.size()==3;
+            }),"Keep one widening road until the slip lane has room to separate");
+            for(int x=0;x<160;++x) for(float y:{0.f,clipped ? -1.4f-32.6f*x/180 : -34.f*std::max(0,x-11)/169}) {
+                const auto h=forkMesh.contact({float(x),y},u);
+                require(h && h->material==asphalt,"Both lanes drive continuously through the fork");
+            }
+        }
+        // A narrow slip road ends inside the through pavement, 15 m
+        // short of the centreline. Its first station is trimmed much
+        // less than the highway's. Neither mapping order should matter.
+        for(bool reverse:{false,true}) {
+            Plan merge;
+            if(reverse) {
+                merge.add({15,1.5f},{180,18},2.5f);
+                merge.add({180,0},{-60,0},5.5f);
+            } else {
+                merge.add({-60,0},{180,0},5.5f);
+                merge.add({180,18},{15,1.5f},2.5f);
+            }
+            roads::Mesh<EngineSceneVertex> road;
+            road.patch={0,0,0,200*u};
+            road.layout(merge,{},200,dry);
+            road.grade([](Vector2){return 0.f;},u);
+            require(std::ranges::count_if(road.joints,[](const auto& j) {
+                return j.fork && j.arms.size()==3 && j.divider==0 && j.p.x>80;
+            })==1,"Make a single unstriped island nose only after the two roads separate");
+            for(int x=0;x<=145;++x) for(float y:{-5.f,0.f,.1f*x,.1f*x+2.f}) {
+                const auto hit=road.contact({float(x),y},u);
+                require(hit && hit->material==asphalt,"Keep both wheel paths paved throughout the taper");
+            }
+            for(int x=12;x<80;++x) {
+                int strips=0;
+                for(const auto& l:road.lines)
+                    if(std::min(l.rings.front().p.x,l.rings.back().p.x)<=x &&
+                       std::max(l.rings.front().p.x,l.rings.back().p.x)>x) ++strips;
+                require(strips==1,"Only one surface, shoulder pair and dash run in the overlap");
+            }
+            require(!road.contact({140,8},u),"Retain the real median beyond the split");
+        }
+        // A very gradual Y can overlap for more than 200 m. It still
+        // has to leave the stem on its tangent, without an instant kink.
+        Plan gradual;
+        gradual.add({-70,0},{350,0},5.5f);
+        gradual.add({0,0},{350,17.5f},5.5f);
+        roads::Mesh<EngineSceneVertex> taper;
+        taper.layout(gradual,{},400,dry);
+        const auto trunk=std::ranges::find_if(taper.lines,[&](const auto& l) {
+            return l.end>=0 && taper.joints[l.end].fork;
+        });
+        require(trunk!=taper.lines.end() && trunk->rings.back().p.x>220 &&
+                std::abs(trunk->rings.front().p.y)<.001f && trunk->rings.front().half==5.5f &&
+                std::abs(trunk->rings.front().forward.y)<.001f,
+                "A gradual merge starts at the original road width and follows its heading");
+        for(size_t i=1;i<trunk->rings.size();++i) {
+            const auto& r=trunk->rings[i];
+            const auto& prev=trunk->rings[i-1];
+            require(r.half>=prev.half-.001f && r.half-prev.half<.15f,
+                    "Widen gradually without steps or pinching the through road");
+        }
+        // Two close junctions with a short link and a slip road that
+        // turns sharply out of the first mouth (as at a loop ramp).
+        Plan loopRamp;
+        loopRamp.add({-70,0},{70,0},3);
+        loopRamp.add({0,0},{9,2},3);
+        loopRamp.add({9,2},{40,26},3);
+        loopRamp.add({-10,0},{-40,-18},3);
+        roads::Mesh<EngineSceneVertex> compact;
+        compact.patch={0,0,0,100*u};
+        compact.layout(loopRamp,{},100,dry);
+        compact.grade([](Vector2){return 0.f;},u);
+        require(compact.joints.size()==2 && std::ranges::all_of(compact.joints,[](const auto& j) {
+            return j.compact && j.divider==0;
+        }),"Don't draw a crooked divider through a compact merge");
+        for(const auto& v:compact.vertices) {
+            const auto p=Vector3Scale(v.position,1/u);
+            if(v.material.w==asphalt && p.x>=-6 && p.x<=-4 && std::abs(p.y)<=3.01f)
+                require(v.material.z==0,"No shoulder or compressed dash fragments on a short connector");
+        }
+        for(int i=-35;i<=32;++i) {
+            const float x=i+.17f;
+            const float y=x< -10 ? .6f*(x+10) : x<0 ? 0 : x<9 ? x*2/9 : 2+(x-9)*24/31;
+            for(float lane:{0.f,y}) for(float wheel:{-1.f,1.f}) {
+                const auto hit=compact.contact({x,lane+wheel},u);
+                require(hit && hit->material==asphalt,"Continuous wheel paths across both turning mouths");
+            }
+        }
+        // Count actual top triangles rather than accepting whichever of
+        // two overlapping, differently marked surfaces won the depth test.
+        for(float x=.31f;x<19;x+=.5f) for(float y=-2.83f;y<9;y+=.5f) {
+            int faces=0;
+            for(size_t t=0;t<compact.indices.size();t+=3) {
+                if(compact.vertices[compact.indices[t]].material.w!=asphalt) continue;
+                bool inside=true;
+                for(int e=0;e<3;++e) {
+                    const auto a=compact.vertices[compact.indices[t+e]].position;
+                    const auto b=compact.vertices[compact.indices[t+(e+1)%3]].position;
+                    if(cross({b.x-a.x,b.y-a.y},{x*u-a.x,y*u-a.y})<=1e-6f*u*u) inside=false;
+                }
+                faces+=inside;
+            }
+            require(faces<=1,"A curved fork must not double-pave its inner wedge");
+        }
+        struct Sample { Vector2 p; float z,ground,run,low; };
+        std::vector<Sample> ramp;
+        for(int i=-10;i<=10;++i) ramp.push_back({{6.f*i,0},.05f,0,6.f*i,0});
+        RampSurvey survey;
+        survey.add({0,-50},{0,0},3);
+        survey.add({0,0},{0,50},3);
+        const auto open=survey.fit(ramp,8,.65f,true,[](Vector2){return 0.f;},
+            [](Vector2,Vector2){return std::optional<Vector2>{};});
+        require(open[10] && ramp[10].z>4 && ramp[9].z>4 && ramp.front().z<.1f && ramp.back().z<.1f,
+                "Give a split through street headroom without raising the street itself");
+        std::vector<Sample> shortRamp;
+        for(int i=-2;i<=2;++i) shortRamp.push_back({{6.f*i,0},.05f,0,6.f*i,0});
+        const auto failed=survey.fit(shortRamp,8,.65f,true,[](Vector2){return 0.f;},
+            [](Vector2 p,Vector2 d)->std::optional<Vector2> {
+                if(p.x>=18 || d.x<0) return {};
+                return Vector2{p.x+6,0};
+            });
+        require(shortRamp.size()==5 && failed.size()==5 && std::ranges::count(failed,true)==0 &&
+                std::ranges::all_of(shortRamp,[](const auto& s){return s.z==.05f;}),
+                "Undo both the elevation and the extension when an overpass cannot land");
+        // The deck starts in a cut: the outside shoulders of the two
+        // roads are at different levels and both are above the centre.
+        RampSurvey::levelSpan(shortRamp,8,[](Vector2 p){return .5f*std::abs(p.y)+p.x/24;},
+            [](Vector2,Vector2){return std::optional<Vector2>{};});
+        for(const auto& s:shortRamp)
+            require(std::abs(s.z-(2+lift+s.p.x/24))<.001f,
+                    "Carry the two road levels across the depression without sagging");
+        Plan tee;
+        tee.ports.push_back({{0,0},{1,0},.48f,3.5f,-.05f});
+        tee.add({8,-35},{8,35},3);
+        roads::Mesh<EngineSceneVertex> entrance;
+        entrance.patch={0,0,0,65*u};
+        entrance.layout(tee,{},65,dry);
+        entrance.grade([](Vector2){return 0.f;},u);
+        require(entrance.joints.size()==1 && entrance.joints[0].arms.size()==3,
+                "A stone bridge meeting an unsplit through street creates one T");
+        for(float x=0;x<=8;x+=.25f) for(float y:{-2.f,0.f,2.f}) {
+            const auto h=entrance.contact({x,y},u);
+            require(h && h->material==asphalt,"No dead-end bevel or hole across a stone bridge entrance");
+        }
+        Plan bend;
+        bend.add({-45,0},{0,0},4);
+        bend.add({0,45},{0,0},4);
+        roads::Mesh<EngineSceneVertex> curved;
+        curved.patch={0,0,0,40*u};
+        curved.layout(bend,{},60,dry);
+        curved.grade([](Vector2){return 0.f;},u);
+        require(curved.lines.size()==1 && curved.joints.empty(),"Round reversed ways as one continuous sweep");
+        const auto& r=curved.lines.front().rings;
+        require(r[r.size()/2].p.x<-1 && r[r.size()/2].p.y>1,"Round the corner instead of following the map kink");
+        for(size_t i=1;i<r.size();++i) if(Vector2Length(r[i].p)<34) {
+            for(int sign:{-1,1}) {
+                const auto p=Vector2Lerp(r[i].edge(sign),r[i-1].edge(sign),.5f);
+                const auto h=curved.contact(p,u);
+                require(h && std::abs(h->height-lift)<.001f,"Unbroken edges through the bend");
+            }
+        }
+        const auto lip=curved.contact({-24,4.2f},u);
+        require(lip && lip->material==shoulder && lip->height>0 && lip->height<lift &&
+                !curved.contact({-24,5},u) && !curved.contact({-41,0},u),
+                "A thin bevel reaches ground and contact ends at the painted LOD boundary");
+        curved.patch.w=60*u;
+        const auto cap=curved.contact({-45.15f,0},u);
+        require(cap && cap->material==shoulder && cap->height<lift,"Close the road end with a drivable bevel");
+        Plan circle;
+        circle.add({0,0},{32,0},3,0,true);
+        circle.add({32,32},{32,0},3,0,true);
+        circle.add({32,32},{0,32},3,0,true);
+        circle.add({0,32},{0,0},3,0,true);
+        roads::Mesh<EngineSceneVertex> loop;
+        loop.patch={0,0,0,80*u};
+        loop.layout(circle,{},80,dry);
+        loop.grade([](Vector2 p){return -.04f*p.x+.08f*p.y;},u);
+        require(loop.lines.size()==1 && loop.closed(loop.lines.front()),"Keep the closing arc of a loop");
+        const auto& rings=loop.lines.front().rings;
+        const auto seam=loop.contact(rings.front().p,u);
+        require(rings.front().roll==rings.back().roll && rings.front().level==rings.back().level &&
+                seam && seam->material==dirt,"A closed dirt road shares its seam and stays unpaved");
+        Plan repeated;
+        repeated.add({-20,0},{20,0},4);
+        repeated.add({20,0},{0,0},4);
+        repeated.add({0,0},{-20,0},4);
+        roads::Mesh<EngineSceneVertex> crest;
+        crest.patch={0,0,0,50*u};
+        crest.layout(repeated,{},50,dry);
+        require(crest.lines.size()==1 && crest.joints.empty() && crest.lines[0].rings.size()==21,
+                "Differently segmented duplicates cannot generate coplanar pavement");
+        crest.grade([](Vector2 p){return std::max(0.f,.13f*(1-std::abs(p.x-1)));},u);
+        const auto summit=crest.contact({1,0},u);
+        require(summit && summit->height>=.13f+lift-.0001f,"The diagonal must clear an inter-station crest");
+        // Two T nodes and a short way break describe a single crossing.
+        Plan stagger;
+        stagger.add({-34,0},{0,0},5.5f);
+        stagger.add({0,0},{34,0},5.5f);
+        stagger.add({-2,-30},{-2,0},3.5f);
+        stagger.add({2,0},{2,30},3.5f);
+        roads::Mesh<EngineSceneVertex> merged;
+        merged.patch={0,0,0,100*u};
+        merged.layout(stagger,{},100,dry);
+        require(merged.joints.size()==1 && merged.lines.size()==4 && merged.joints[0].arms.size()==4 &&
+                Vector2Length(merged.joints[0].p)<.001f,"One graph node and one crossing for staggered arms");
+        const auto& hub=merged.joints[0];
+        require(hub.divider==5.5f && std::abs(hub.axis.x)>.999f &&
+                std::abs(hub.markings({4,0},asphalt).x)<.001f && hub.markings({0,3},asphalt).z<0,
+                "Continue only the main divider, without painting a rim through the junction");
+        // A small peak strictly inside the apron misses the centre, all
+        // sampled rings and their diagonals. The clipped triangle must lift
+        // the entire junction and propagate the correction down every arm.
+        merged.grade([](Vector2){return 0.f;},u,[&](std::vector<float>& raise) {
+            merged.clearTerrain({2*u,u,.25f*u},{2.5f*u,u,0},{2*u,1.5f*u,0},u,raise);
+        });
+        const auto high=merged.contact({2,1},u);
+        require(high && high->height>.26f,"Clear the exact terrain triangles between road profile taps");
+        for(const auto arm:hub.arms) {
+            const auto h=merged.contact(merged.mouth(arm).p,u);
+            require(h && std::abs(h->height-high->height)<.001f,"An apron correction cannot introduce seams");
+        }
+        Plan gaps;
+        gaps.add({-45,0},{45,0},5);
+        gaps.add({0,35},{0,4},4);
+        gaps.add({0,-3},{0,-35},4);
+        gaps.add({-35,8},{-15,8},3); // close, but running parallel
+        gaps.add({20,4},{20,35},4,1); // different layer
+        gaps.add({-42,-23},{-27,-23},3);
+        gaps.add({-12,-23},{-23,-23},3);
+        roads::Mesh<EngineSceneVertex> welded;
+        welded.patch={0,0,0,100*u};
+        welded.layout(gaps,{},100,dry);
+        welded.grade([](Vector2 p){return p.y*.06f;},u);
+        require(welded.joints.size()==1 && welded.joints.front().arms.size()==4 && welded.lines.size()==7,
+                "Weld two loose approaches onto one centre, not the parallel street or another layer");
+        for(int i=-24;i<=24;++i) {
+            const auto h=welded.contact({0,float(i)},u);
+            require(h && h->material==asphalt,"No missing pavement across a snapped crossing");
+        }
+        require(welded.contact({-25,-23},u).has_value(),"Join opposing dead ends across a short gap");
+    }
+
     void checkBridgeSweeps() {
         using namespace bridge_layout;
         using Item=EngineScene::Instance;
         const auto road=[](Vector2 a,Vector2 b,float w=10,float z=8,bool arm=false) {
             return Panel{w,false,1,false,a,b,z,z,0,false,arm};
         };
+        auto climb=road({0,0},{10,0});
+        climb.zb+=1;
+        for(const auto& bay:smoothDecks(std::vector<Panel>{road({-10,0},{0,0}),climb}))
+            require(bay.deck.a.z>=8 && bay.deck.b.z>=8,"Rounding a grade change cannot sag below a flat landing");
         // A reversed approach at a bend shares both corners with the
         // main span. A short intervening segment should not fold the deck.
         const std::vector<Panel> bend{road({0,0},{-10,0}),road({0,0},{.4f,.1f}),
@@ -121,6 +690,27 @@ namespace {
             }
             previous=s.b;
         }
+
+        // A narrow stream crosses two touching carriageways obliquely.
+        // The second way runs backwards and its abutments are staggered.
+        std::vector<Panel> twins{road({-12,0},{0,0},10,2),road({0,0},{10,0},10,2),
+                                 road({13,9},{0,9},10,1.6f),road({0,9},{-9,9},10,1.6f)};
+        for(auto& panel:twins) panel.stone=true;
+        auto paired=smoothDecks(twins);
+        pairStoneDecks(paired,twins);
+        const auto coping=perimeter(paired,twins);
+        require(coping.size()==4 && std::ranges::all_of(coping,[](const Edge& e) {
+            return e.a.p.y<0 || e.a.p.y>9;
+        }),"No masonry stubs along the median of staggered stone bridges");
+        for(const auto& bay:paired) {
+            const auto& r=bay.deck.a.p.x==0 ? bay.deck.a : bay.deck.b;
+            require(std::abs(r.offset(r.half).y-4.5f)<.001f && std::abs(r.z-2)<.001f,
+                    "Both carriageways meet on the same seam at the same height");
+        }
+        for(auto& panel:twins) if(panel.a.y>0) { panel.a.y+=3; panel.b.y+=3; }
+        paired=smoothDecks(twins);
+        pairStoneDecks(paired,twins);
+        require(perimeter(paired,twins).size()==8,"Keep the inner walls across a real median gap");
 
         // Two entrances just a few metres apart. One bends immediately;
         // the road below the span must not open either railing.
@@ -168,7 +758,7 @@ namespace {
         auto ground=[](Vector2){return 0.f;};
         auto dry=[](Vector2)->std::optional<bool>{return false;};
         auto pier=[](Vector2,Vector2,float,float,float,float){};
-        require(connect(spur,{0,0},{0,1},8,3,6,{.055f,0},advance,ground,dry,pier),"Land a graded junction");
+        require(connect(spur,{0,0},{0,1},8,3,6,{.055f,0},advance,ground,dry,pier,true),"Land a graded junction");
         const auto turn=smoothDecks(spur);
         for(float x:{-3.f,3.f}) {
             bool supported=false;
@@ -670,6 +1260,23 @@ namespace {
 int main(int argc, char** argv) try {
     checkTireSounds(std::filesystem::path(argv[1]).parent_path()/"assets"/"ambience"/"tires");
     checkCurrents();
+    checkTraffic();
+    checkRoadMeshes();
+    for(const auto& model:garage::catalogue) {
+        if(model.model==garage::Model::truck) continue;
+        Car car;
+        car.install(std::filesystem::path(argv[1])/model.drawing,{model.model,model.body,model.wings});
+        require(!car.hasWinch() && !car.diesel && car.engine->getEngineLayout()->cylinders.size()==4 &&
+                car.engine->getMagnetoCount()==1 && car.gearbox.highest==4,"Civilian running gear and ignition");
+        car.board();
+        const Car::Surface road=[](float,float){return Car::Ground{0,0,true};};
+        for(int i=0;i<65;++i) car.advance(.02f,{.throttle=.2f,.start=true,.range=i==0},road);
+        std::cerr<<model.name<<" start "<<car.rpm<<" rpm, "<<car.body.mass_kg<<" kg\n";
+        require(car.rpm>500 && !car.drive.locked,"Each petrol four must self-start without a low range");
+        for(int i=0;i<100;++i) car.advance(.02f,{.throttle=.8f,.shift=i==0,.park=i==0},road);
+        std::cerr<<model.name<<" road "<<car.rpm<<" rpm, "<<car.speed<<" m/s\n";
+        require(car.speed>1 && car.rpm>450 && std::abs(car.body.roll)<.2f,"Rear drive launch on level pavement");
+    }
     {
         const Vector2 way[]={{-40,0},{0,0},{24,9},{44,10}};
         const auto parts=railway::curve(way,false);
@@ -779,9 +1386,9 @@ int main(int argc, char** argv) try {
     }
     {
         auto roof=std::make_shared<world::MapTile>();
-        roof->key={13,4444,2888};
-        roof->buildings.push_back({.5f,.5f,.1f,.04f,.6f,12});
-        const auto image=EngineScene::bakeRoofs({roof,{}});
+        roof->key={14,8889,5777};
+        roof->buildings.push_back({.02f,.02f,.2f,.08f,.6f,12});
+        const auto image=EngineScene::bakeRoofs({{{{},{},{},roof}}});
         require(image && (image->texels[32*64+32]>>24)>0 && image->texels.front()==0,
                 "Downsampled top views cover only the rotated roof footprint");
     }
@@ -1204,7 +1811,7 @@ int main(int argc, char** argv) try {
             for(int i=0;i<n*n;++i) heights[i]=grade.sample(i%n,i/n,base[i],original);
         };
         solve();
-        require(grade.active(),"Exercise mapped road grading beside a fixed bank");
+        require(!grade.active(),"Mapped roads must not run a terrain correction beside a fixed bank");
         require(heights==original,"A fixed bank must not create pits in a flat dry road");
         // A 60% climb used to trigger the unbounded network-wide fallback,
         // raising the bottom and cutting a trench into the top of the hill.
@@ -1220,13 +1827,9 @@ int main(int argc, char** argv) try {
         solve();
         require(heights==hill,"Crossfall correction cannot flatten a steep climb or change its surroundings");
         for(int y=0;y<n;++y) for(int x=0;x<n;++x) heights[y*n+x]+=3.f*(y-4);
+        const auto ungraded=heights;
         solve();
-        for(int x=0;x<n;++x) {
-            require(heights[4*n+x]==hill[4*n+x] && std::abs(heights[5*n+x]-heights[3*n+x])<=2,
-                    "Bank about the original centreline, not a lengthwise height envelope");
-            for(int y=1;y<n;++y) require(heights[y*n+x]>=heights[(y-1)*n+x],
-                    "The shoulder of a planar hillside must not develop a ridge or ditch");
-        }
+        require(heights==ungraded,"The terrain must retain both gradients under a road");
         // Sub-cell centreline; neither original edge has the same
         // height offset from the pivot. Rotate, never average or clip
         // the two displacements separately, even in a very steep cut.
@@ -1258,11 +1861,17 @@ int main(int argc, char** argv) try {
                     const float expected=std::clamp(tilt,-limit,limit);
                     const float projected=width*.5f/std::hypot(1.f,expected);
                     const float lo=h(-projected),hi=h(projected);
+                    if(!rail) {
+                        require(std::abs((hi-lo)/(2*projected)-tilt)<.0001f &&
+                                std::abs(.5f*(lo+hi)-centre-.12f*projected*projected)<.0001f,
+                                "Roads must leave terrain curvature and cross slope intact");
+                        continue;
+                    }
                     require(std::abs(h(0)-centre)<.0001f && std::abs(.5f*(lo+hi)-centre)<.0001f,
                             "Preserve the interpolated pivot, not the midpoint of the old edge heights");
                     require(std::abs(std::hypot(hi-lo,2*projected)-width)<.0001f &&
                             std::abs((hi-lo)/(2*projected)-expected)<.0001f,
-                            "Rotate the full road or rail width with one bounded, signed bank");
+                            "Rotate the full rail width with one bounded, signed bank");
                 }
             }
         }
@@ -1295,8 +1904,8 @@ int main(int argc, char** argv) try {
         for(int y=0;y<n;++y) for(int x=0;x<n;++x)
             atlas[y*n+x]={(seam->key.x&mask)+(511+x-4)/512.f,(seam->key.y&mask)+(255-y+4)/512.f};
         grade.build(maps,world::tileFor(frame.origin(),15),atlas,axis,[](int){return false;},{},1,&frame,{-40,-40});
-        require(grade.active() && std::abs(h(4)-24)<.001f && std::abs(h(4.1f)-plane(4,4.1f))>.1f,
-                "Preserve the true pivot on an unwrapped buffered road segment");
+        require(!grade.active() && h(4)==24 && h(4.1f)==plane(4,4.1f),
+                "A buffered road must not edit the terrain across the date line");
     }
     {
         const world::Geodetic here{.0001,179.9999,0}, ahead{-.0001,-179.9999,0};
@@ -1649,13 +2258,14 @@ int main(int argc, char** argv) try {
             require(!target,"No duplicate local tiles or aliased skyline slots across the date line");
             target=std::make_shared<world::MapTile>(world::MapTile{.key=key,.cover={}});
         };
-        for(auto key:plan.local) if(key.zoom==13 || key.zoom==14) mark(key);
+        for(auto key:plan.local) if(key.zoom==14) mark(key);
         require(!plan.skyline.empty() && world::planMaps(keys,location,{},0).skyline.empty(),
                 "Only request the extra skyline ring when buildings are enabled");
         const auto overhead=world::planMaps(keys,location,{},0,true);
         require(!overhead.skyline.empty() &&
-                std::ranges::all_of(overhead.skyline,[](auto k){return k.zoom==13;}),
-                "Ground alone needs no full-resolution skyline refinement");
+                std::ranges::all_of(overhead.skyline,[](auto k){return k.zoom==14;}) &&
+                std::ranges::all_of(plan.skyline,[](auto k){return k.zoom==14;}),
+                "Only original footprint tiles supply billboard and ground-roof placements");
         const auto normal=world::planMaps(keys,location,{},15000);
         const auto withRoofs=world::planMaps(keys,location,{},15000,true);
         require(withRoofs.skyline.size()>normal.skyline.size() &&
@@ -1991,6 +2601,7 @@ int main(int argc, char** argv) try {
         maps[world::MapTile::slot(west->key)]=west;
         maps[world::MapTile::slot(east->key)]=east;
         west->buildings.push_back({.99f,.5f,.04f,.04f,0,10});
+        detail=fullFootprints(*west);
         east->cover.assign(512*512,world::MapTile::basin);
         east->finishWater(false);
         auto sample=[&] { return Neighbourhoods(maps,detail,1200).sample(west->key,.99f,.5f); };
@@ -1998,13 +2609,14 @@ int main(int argc, char** argv) try {
         east->cover.assign(512*512,world::MapTile::sea);
         east->finishWater(false);
         for(int i=0;i<30;++i) west->buildings.push_back({.91f+.01f*(i%6),.51f+.018f*(i/6),.01f,.016f,0,18});
+        detail=fullFootprints(*west);
         const auto city=sample();
         require(city.seaside && city.urban>.7f,"Count developed land and see the ocean across the date line");
         auto fine=std::make_shared<world::MapTile>();
         fine->key={14,16383,8001};
         fine->buildings.push_back({.98f,0,.08f,.08f,0,10});
         detail[world::MapTile::slot(fine->key)]=fine;
-        require(sample().urban==0,"Replacement footprints do not double-count the coarse district");
+        require(sample().urban==0,"Do not count generalized ground-tile buildings alongside real placements");
     }
     require(world::tileCenter(budapestTile).valid(), "A streamed tile must have a valid globe centre");
     for (std::size_t i = 0; i < world::workshopLocations.size(); ++i) {
@@ -2603,11 +3215,100 @@ int main(int argc, char** argv) try {
         const auto doc = engine_document::load<float>(std::filesystem::path(argv[1]) / (std::string(name) + ".xml"));
         auto engine = doc.assemble(doc.design);
         auto state = engine.getEngineSceneState(doc.exhaustPipes, doc.tailpipes, true);
+        if(name=="v8" && std::filesystem::exists("landing-13-4529-2866.bin")) {
+            std::ofstream out("landing-results.log");
+            for(const auto site:{world::Geodetic{47.43025,19.04186,0},world::Geodetic{47.46807,19.07263,0}}) {
+                auto sample=std::make_unique<EngineScene>();
+                sample->setFlightOrigin(site);
+                sample->setObserver({});
+                world::MapWindow maps{};
+                for(int zoom:{13,15}) {
+                    auto key=world::tileFor(site,zoom);
+                    for(int i=-1;i<=1;i++) for(int j=-1;j<=1;j++) {
+                        auto k=key; k.x+=i; k.y+=j;
+                        std::ifstream in("landing-"+std::to_string(zoom)+"-"+std::to_string(k.x)+"-"+std::to_string(k.y)+".bin",std::ios::binary);
+                        if(!in) continue;
+                        if(zoom==15) {
+                            world::TerrainTile t{k,256,std::vector<float>(65536)};
+                            in.read(reinterpret_cast<char*>(t.elevation_m.data()),262144);
+                            sample->setTerrainTile(std::move(t));
+                        } else {
+                            std::string b((std::istreambuf_iterator<char>(in)),{});
+                            maps[world::MapTile::slot(k)]=world::decodeMap(k,b);
+                        }
+                    }
+                }
+                sample->setMapWindow(maps);
+                sample->build(state);
+                sample->selectScenery({},{});
+                const auto& mesh=sample->roadMesh();
+                out<<"site "<<site.latitude_deg<<" mesh "<<mesh.lines.size()<<" z "<<sample->terrainHeightAt({})/u<<std::endl;
+                std::map<std::pair<float,float>,std::vector<bridge_layout::Ring>> ends;
+                for(auto& d:sample->instances()[EngineScene::bridgeDeck]){
+                    const auto s=bridge_layout::Strip::unpack(d,u);
+                    for(const auto& r:{s.a.reverse(),s.b}) ends[{r.p.x,r.p.y}].push_back(r);
+                }
+                out<<"deck nodes: "<<ends.size()<<std::endl;
+                for(auto& map:maps) if(map) for(const auto& c:map->crossings) if(!c.rail) {
+                    const auto position=[&](auto v){auto l=sample->terrainFrame().toLocal(world::tileCoordinate(map->key,v.x/512.,v.y/512.));return Vector2{float(l.east_m),float(l.north_m)};};
+                    auto a=position(c.line.front()),b=position(c.line.back());
+                    if(std::min(Vector2Length(a),Vector2Length(b))<720)out<<"cross "<<a.x<<" "<<a.y<<" to "<<b.x<<" "<<b.y<<" tag "<<c.tagged<<std::endl;
+                }
+                for(const auto& [key,rs]:ends) if(rs.size()==1) {
+                    const auto& r=rs[0];
+                    if(Vector2Length(r.p)>1000)continue;
+                    out<<"deck "<<r.p.x<<" "<<r.p.y<<" dir "<<r.forward.x<<" "<<r.forward.y<<" half "<<r.half<<" z "<<r.z<<" ground "<<sample->terrainHeightAt({r.p.x*u,r.p.y*u,0})/u<<" road";
+                    for(float w:{-.99f,0.f,.99f}) {const auto h=mesh.contact(r.offset(w*r.half),u);out<<" "<<(h?h->height:-9999);}
+                    out<<std::endl;
+                }
+                for(const auto& l:mesh.lines) {
+                    const auto& a=l.rings.front();const auto& b=l.rings.back();
+                    if(std::min(Vector2Length(a.p),Vector2Length(b.p))>155)continue;
+                    out<<"way "<<a.p.x<<" "<<a.p.y<<" to "<<b.p.x<<" "<<b.p.y<<" joints "<<l.start<<" "<<l.end<<" width "<<a.half<<" "<<b.half<<std::endl;
+                }
+            }
+        }
+
         state.model = doc.model;
         const auto& layout = *state.layout;
         const auto shaft = std::ranges::find(layout.shafts, ShaftRole::propeller, &ShaftLayout<float>::role);
         require(shaft != layout.shafts.end(), "Missing stock output shaft");
         checkStand(layout, name == "continental-r975-c4");
+        if(name=="v8") {
+            auto bay=std::make_unique<EngineScene>();
+            const auto directory=std::filesystem::path(argv[1]);
+            bay->truck.install(directory/Car::stockDrawing);
+            bay->build(state);
+            for(const auto model:{garage::Model::seven,garage::Model::balilla,garage::Model::saloon}) {
+                require(bay->spawnInHangar({model,7,5},directory) && bay->vehicleCount()==1 &&
+                        bay->truck.livery.model==model,"Replace an occupied hangar slot in place");
+                const auto& vertices=bay->build(state);
+                const auto finish=[&](int index) {
+                    const auto& c=garage::paints[index];
+                    return std::ranges::count_if(vertices,[&](const auto& v) {
+                        return v.material.x==c.r && v.material.y==c.g && v.material.z==c.b;
+                    });
+                };
+                require(finish(7)>160 && finish(5)>160,"Both vehicle paint channels reach the coachwork mesh");
+                const auto origin=Vector3Add(bay->truckPosition(),{0,3*u,.65f*u});
+                require(bay->pickTruckTarget(origin,{0,-1,0}).has_value(),"Click a parked civilian car");
+                bay->takeControl(EngineScene::FlightTarget::truck,bay->selectedVehicle());
+                require(bay->winchTargets().empty(),"No civilian winch even when piloting");
+                bay->parkTruck();
+            }
+            const auto saved=bay->truck.engine.get();
+            require(!bay->spawnInHangar({},directory/"missing") && bay->truck.engine.get()==saved,
+                    "A failed install must keep the original vehicle");
+            bay->truck.y+=10;
+            require(bay->spawnInHangar({},directory) && bay->vehicleCount()==2 && bay->truck.hasWinch(),
+                    "A car outside the bay survives spawning a truck");
+            require(bay->spawnInHangar({garage::Model::seven,2,1},directory) && bay->vehicleCount()==2,
+                    "Reuse occupied nonzero bay slots too");
+            bay->takeControl(EngineScene::FlightTarget::truck,bay->selectedVehicle());
+            bay->parkTruck();
+            bay->takeControl(EngineScene::FlightTarget::truck,bay->selectedVehicle());
+            require(bay->truck.livery.model==garage::Model::seven,"Return to the car in the bay, not the original slot");
+        }
 
         state.propellerAngle_rad = 1.2f;
         const Vector3 hub{state.propellerHubX_m * u, 0, 0};
@@ -2669,7 +3370,7 @@ int main(int argc, char** argv) try {
                         "Boarding keeps the hangar boat tied until the player casts off");
                 const auto beforeRelease=scene->truck.x;
                 const auto nearObserver=scene->observerPosition();
-                scene->setObserver(Vector3Add(scene->truckPosition(),{0,0,400*u}));
+                scene->setObserver(Vector3Add(scene->truckPosition(),{0,0,510*u}));
                 scene->advanceUncontrolled(.04f);
                 require(scene->truck.x==beforeRelease && scene->truck.speed==3,
                         "A truck billboard freezes without erasing momentum");
@@ -3174,11 +3875,11 @@ int main(int argc, char** argv) try {
                         return a.anchor.kind==Winch::Kind::boat && a.anchor.point.x>0;
                     });
                     require(bow!=hooks.end() && scene->connectWinch(bow->anchor),"Pick the bow without boarding");
-                    auto scout=Vector3Add(scene->boatPosition(),{0,0,275*u});
+                    auto scout=Vector3Add(scene->boatPosition(),{0,0,510*u});
                     const float tugTime=tug.time, hullTime=hull.time;
                     scene->advanceUncontrolled(.04f,&scout);
                     require(tug.time==tugTime && hull.time==hullTime && tug.winch.connected(),
-                            "Freeze both ends of a tow when just the launch is a billboard");
+                            "Freeze the tow beyond vehicle mesh range");
                     for(int i=0;i<100;++i) scene->advanceTruck(.016f,{.winch=1});
                     std::cout<<"Winch launch: "<<12-hull.x<<" m, "<<tug.winch.tension<<" N"<<std::endl;
                     require(!hull.aboard && hull.tow && hull.x<11.98f && tug.winch.connected(),
@@ -3297,7 +3998,7 @@ int main(int argc, char** argv) try {
                     const auto home=world::tileUv(village->key,port->locationAt({6*u,60*u,0}));
                     village->buildings.push_back({float(home[0]),float(home[1]),.003f,.002f,0,6});
                     window[world::MapTile::slot(village->key)]=village;
-                    port->setMapWindow(window);
+                port->setMapWindow(window,fullFootprints(*village));
                     port->build(state);
                     const auto find=[](const auto& items,Winch::Kind kind) {
                         return std::ranges::find_if(items,[&](const auto& t){return t.anchor.kind==kind;});
@@ -3871,7 +4572,7 @@ int main(int argc, char** argv) try {
                         const auto uv=world::tileUv(lot->key,scene->locationAt(flight));
                         lot->buildings.push_back({float(uv[0]),float(uv[1]),.024f,.009f,.54f,6});
                         basin[world::MapTile::slot(lot->key)]=lot;
-                        scene->setMapWindow(basin);
+                scene->setMapWindow(basin,fullFootprints(*lot));
                         scene->build(state);
                         scene->selectScenery({flight.x,flight.y,h(0,0)*u},{});
                         const auto& draws=scene->instances();
@@ -3911,18 +4612,21 @@ int main(int argc, char** argv) try {
                         };
                         for(int j=-20;j<=20;++j) for(int k=-3;k<3;++k) {
                             const float rise=section(j,(k+1)*.5f)-section(j,k*.5f);
-                            if(std::abs(rise)>.0501f)
-                                std::cerr<<"route "<<kind<<" at "<<j<<","<<k<<": "<<rise/.5f<<" bank\n";
-                            require(std::abs(rise)<=.0501f,"Road and rail crossfall must not exceed ten percent");
+                            if(rail) require(std::abs(rise)<=.0501f,"Rail crossfall must not exceed ten percent");
+                            else require(std::abs(rise-cross/8)<.003f,"Keep the original hillside under a road");
                         }
                         const float expected=diagonal ? (along-10*cross)*.70710678f : along;
                         require(std::abs(section(20,0)-section(-20,0)-expected)<.08f,
                                 "Crossfall adjustment must preserve the uphill component even on an oblique way");
                         if(diagonal) continue;
-                        require(std::abs(h(0,90)-hillside)<.01f && std::abs(h(0,20)-shoulder)>.01f,
-                                "Blend the shoulder back to unmodified terrain");
-                        require(std::abs(scene->truckSurface(east,north).height-h(0,0))<.001f,
-                                "Tires must use the graded surface");
+                        require(std::abs(h(0,90)-hillside)<.01f && (rail ? std::abs(h(0,20)-shoulder)>.01f :
+                                std::abs(h(0,20)-shoulder)<.001f),"Only the railway has a graded terrain shoulder");
+                        const auto street=scene->roadMesh().contact({east,north},u);
+                        require(rail ? !street : street && street->height>h(0,0),
+                                "Only road ways add a wearing course above the graded surface");
+                        const auto support=street ? street->height : h(0,0);
+                        require(std::abs(scene->truckSurface(east,north).height-support)<.001f,
+                                "Tires must use the rendered road where present, otherwise the graded surface");
                         for(const auto& v:scene->terrainVertices())
                             if(std::abs(v.position.x-flight.x)<25*u && std::abs(v.position.y-flight.y)<25*u)
                                 require(std::abs(v.position.z-scene->terrainHeightAt(v.position))<.002f,
@@ -4095,7 +4799,7 @@ int main(int argc, char** argv) try {
                         scene->terrainVertices()[firstShadow].position.y<=flight.y &&
                         scene->terrainVertices()[firstShadow+countShadow-1].position.y>=flight.y,
                         "A near sun pass should draw only the terrain rows around the moving camera");
-                scene->setMapWindow(maps);
+                scene->setMapWindow(maps,fullFootprints(*tile));
                 scene->build(state);
                 scene->selectScenery(flight,{});
                 const auto& batches=scene->instances();
@@ -4276,7 +4980,7 @@ int main(int argc, char** argv) try {
                             "Impact particles and shake expire without detaching permanent leaves");
                     for(int i=0;i<240 && leaves.empty();++i) scene->advanceLeaves(.25f,eye,{10,0});
                     require(!leaves.empty(),"Wind alone should occasionally shed leaves");
-                    scene->setMapWindow(maps);
+                    scene->setMapWindow(maps,fullFootprints(*tile));
                     scene->build(state);
                 }
                 const auto empty=[](const auto& batch){return batch.empty();};
@@ -4444,6 +5148,12 @@ int main(int argc, char** argv) try {
                         Atlas::bearings==8 && Atlas::assets==68 && Atlas::buildings==6 && Atlas::layers<=256 &&
                         Atlas::interval==std::chrono::minutes(5),"Two rings plus a pole per asset, refreshed off-thread");
                 constexpr int n=Atlas::side;
+                require(Atlas::trafficView({0,-1,0},0)==0 &&
+                        Atlas::trafficView({1,0,0},0)==Atlas::trafficBearings/4 &&
+                        Atlas::trafficView({1,0,0},1.57079633f)==0 &&
+                        Atlas::trafficView({-.01f,-1,0},0)==0 &&
+                        Atlas::trafficView({0,0,1},2)==Atlas::trafficViews-1,
+                        "A single car view in model space, including the wrap seam and pole");
                 std::array<bool,Atlas::frames> seen{};
                 for(int s=0;s<foliage::count;++s) {
                     const auto* layer=atlas.pixels.data()+s*Atlas::layerPixels;
@@ -4889,6 +5599,9 @@ int main(int argc, char** argv) try {
                     const float datum=(bay.positionAngle.z+bay.sizeTint.z)/(2*u);
                     scene->truck.settle(datum);
                     const float deck=scene->truckSurface(middle.x,middle.y).height;
+                    const auto crossingRoad=scene->roadMesh().contact(middle,u);
+                    require(crossingRoad && std::abs(crossingRoad->height-deck)<.025f,
+                            "Embed the crossing slab in the road rather than leaving a step above it");
                     require(std::abs(deck-datum-railway::panel)<.01f &&
                             std::abs(scene->truckSurface(middle.x+railway::axis,middle.y).height-deck)<.025f,
                             "Panel infill carries a tire nearly flush with the rails");
@@ -5144,6 +5857,9 @@ int main(int argc, char** argv) try {
                     car.speed=10;
                     for(int i=0;i<160 && (car.x-p.x/u)*c+(car.y-p.y/u)*sn<s.x/u+4;++i) {
                         scene->advanceTruck(.04f,{});
+                        if(car.blocked || car.water) std::cerr<<"Toe "<<i<<" blocked "<<car.blocked<<" water "<<bool(car.water)
+                            <<" distance "<<(car.x-p.x/u)*c+(car.y-p.y/u)*sn-s.x/u<<" z "<<car.body.z<<" end "<<(p.z+s.z)/u
+                            <<" contact "<<scene->truckSurface(car.x,car.y).height<<" front "<<car.contacts[0].height<<","<<car.contacts[1].height<<" pitch "<<car.body.pitch<<"\n";
                         require(!car.blocked && !car.water,"No impact or falling through at the bridge toe");
                     }
                     require((car.x-p.x/u)*c+(car.y-p.y/u)*sn>s.x/u+3 && car.speed>5,
@@ -5263,6 +5979,9 @@ int main(int argc, char** argv) try {
                         scene->selectScenery(origin,{});
                         for(int j=0;j<2;++j) {
                             auto g=scene->truckSurface(car.x+(j?1.f:-1.f),car.y);
+                            if(!g.paved || std::abs(g.height-previous[j])>.122f)
+                                std::cerr<<"Side landing at "<<i<<" / "<<reach<<" lane "<<j<<" paved "<<g.paved
+                                         <<" from "<<previous[j]<<" to "<<g.height<<"\n";
                             require(g.paved && std::abs(g.height-previous[j])<=.122f,
                                     "Continuous wheel support down the side arm and through its buried toe");
                             previous[j]=g.height;
@@ -5297,9 +6016,15 @@ int main(int argc, char** argv) try {
                     scene->build(state);
                     scene->selectScenery(flight,{});
                 };
+                scene->setObserver({float(center.east_m)*u,float(center.north_m)*u,flight.z});
                 roadCrossing(80,40,false);
                 require(!scene->roadPaint()[world::MapTile::slot(tile->key)],"Do not erase roads for discarded ramps");
                 require(!batches[EngineScene::bridgeDeck].empty(),"Infer an untagged crossing of a broad river");
+                require(!scene->roadMesh().lines.empty() &&
+                        std::ranges::all_of(scene->roadMesh().lines,[](const auto& line) {
+                            return line.rings.front().deck==railway::noDeck && line.rings.back().deck==railway::noDeck;
+                        }),"An unlanded span must not pin nearby streets to the exposed deck ends");
+                scene->setObserver(flight);
                 {
                     const auto panels=bridgeBounds(EngineScene::bridgeDeck);
                     require(batches[EngineScene::bridgeGuard].size()==2*panels.size(),
@@ -5384,6 +6109,45 @@ int main(int argc, char** argv) try {
                             }),"Both wall tops must meet every corner of the curved and graded road");
                         }
                     }
+                    scene->setObserver({float(center.east_m)*u,float(center.north_m)*u,10*u});
+                    {
+                        // The stream shifts by one cell between opposite carriageways.
+                        // Both stone decks must still land on their own dry approach.
+                        auto twin=std::make_shared<world::MapTile>();
+                        twin->key=tile->key;
+                        for(int y=216;y<296;++y) {
+                            const int left=y<256 ? 253 : 254;
+                            for(int x=left;x<left+4;++x) twin->cover[y*side+x]=world::MapTile::water;
+                        }
+                        world::mvt::Routes network(twin->key);
+                        const float offset=3.25f/network.metersPerPixel;
+                        network.add(*twin,{{220,cy-offset},{292,cy-offset}},6,false,true,budget);
+                        network.add(*twin,{{292,cy+offset},{220,cy+offset}},6,false,true,budget);
+                        network.finish(*twin);
+                        network.crossings(*twin,budget);
+                        maps[world::MapTile::slot(twin->key)]=twin;
+                        scene->setMapWindow(maps);
+                        scene->build(state);
+                        scene->selectScenery(flight,{});
+                        const auto& guards=batches[EngineScene::stoneGuard];
+                        require(!guards.empty() && std::ranges::all_of(guards,[&](const auto& item) {
+                            const auto s=bridge_layout::Strip::unpack(item,u);
+                            return std::abs(s.a.p.y-center.north_m)>4 && std::abs(s.b.p.y-center.north_m)>4;
+                        }),"Staggered stone decks need only the two exterior parapets");
+                        int landed=0;
+                        for(const auto& line:scene->roadMesh().lines)
+                            for(const auto* s:{&line.rings.front(),&line.rings.back()}) {
+                                if(s->deck==railway::noDeck) continue;
+                                ++landed;
+                                for(int sign:{-1,1}) {
+                                    const auto p=Vector2Lerp(s->p,s->edge(sign),.98f);
+                                    const auto hit=scene->roadMesh().contact(p,u);
+                                    require(hit && hit->material==roads::asphalt && std::abs(hit->height-s->deck)<.003f,
+                                            "Neither carriageway can end in an exposed wall above the road");
+                                }
+                            }
+                        require(landed==4,"Both halves of a divided stone bridge need two road landings");
+                    }
                     roadCrossing(4,40,true,30);
                     const auto& vaults=batches[EngineScene::stoneArch];
                     const auto arcs=openings();
@@ -5415,7 +6179,7 @@ int main(int argc, char** argv) try {
                                 "Keep the stone bridge low and within the road grade limit");
                         if(&beam!=&roadway.front())
                             require(std::abs(z-grade*half-lastZ)<.01f,"No step at either bank or the crest");
-                        require(std::abs(grade-lastGrade)<.03f,"Ease the grade through the whole crossing");
+                        if(&beam!=&roadway.front()) require(std::abs(grade-lastGrade)<.03f,"Ease the grade through the whole crossing");
                         if(x>west && x<east) {
                             uphill|=grade>.025f;
                             downhill|=grade<-.025f;
@@ -5423,13 +6187,36 @@ int main(int argc, char** argv) try {
                         lastZ=z+grade*half;
                         lastGrade=grade;
                     }
-                    require(uphill && downhill && std::abs(lastGrade)<.02f,"Rise and fall over the actual arches");
+                    require(uphill && downhill && std::abs(lastGrade)<.12f,"Rise and fall over the actual arches");
+                    // The stone work stops on a slope; the shared edge and
+                    // the final easing now belong to the approach mesh.
+                    for(int sign:{-1,1}) {
+                        bridge_layout::Ring end{};
+                        float farthest=-1e9f;
+                        for(const auto& item:batches[EngineScene::bridgeDeck]) {
+                            const auto s=bridge_layout::Strip::unpack(item,u);
+                            for(const auto& r:{s.a.reverse(),s.b}) if(sign*r.p.x>farthest) {
+                                farthest=sign*r.p.x;
+                                end=r;
+                            }
+                        }
+                        for(float side:{-.98f,0.f,.98f}) {
+                            const auto hit=scene->roadMesh().contact(end.offset(side*end.half),u);
+                            if(!hit || hit->material!=roads::asphalt || std::abs(hit->height-end.z)>=.003f)
+                                std::cerr<<"Stone end "<<end.p.x<<" "<<end.p.y<<" "<<end.z<<" at "<<side<<" road "<<(hit ? hit->height : -9999.f)<<" lines "<<scene->roadMesh().lines.size()<<"\n";
+                            require(hit && hit->material==roads::asphalt && std::abs(hit->height-end.z)<.003f,
+                                    "Each stone abutment meets the road at both corners and the centre");
+                        }
+                        const auto next=scene->roadMesh().contact(Vector2Add(end.p,end.forward),u);
+                        require(next && std::abs(next->height-end.z-end.grade)<.03f,
+                                "Continue the stone bridge grade onto the dry approach");
+                    }
                     const auto& a=roadway.front();
                     const auto& b=roadway.back();
                     const float left=west-(a.positionAngle.x-a.sizeTint.x)/u;
                     const float right=(b.positionAngle.x+b.sizeTint.x)/u-east;
-                    require(left>13.9f && left<18.1f && right>13.9f && right<18.1f,
-                            "Each masonry approach should use one third of the original 42-54 m run");
+                    require(left>3 && left<18.1f && right>3 && right<18.1f,
+                            "End masonry before the paved apron, retaining both graded approaches");
                     auto& car=scene->truck;
                     car.park();
                     car.driving=true;
@@ -5449,6 +6236,7 @@ int main(int argc, char** argv) try {
                     require(peak>ground+1 && car.x>east+right+3 && std::abs(car.body.z-ground)<.2f,
                             "Drive up the arch and settle back on the road across the river");
                     car.park();
+                    scene->setObserver(flight);
                     scene->selectScenery(Vector3Add(flight,{0,0,1800*u}),{});
                     require(vaults.empty() && batches[EngineScene::stoneWall].empty() && batches[EngineScene::stoneGuard].empty() &&
                             !batches[EngineScene::deckCard].empty() && !batches[EngineScene::stoneGuardCard].empty() &&
@@ -5464,6 +6252,8 @@ int main(int argc, char** argv) try {
                 for(int i=0;i<EngineScene::lodCount;++i) {
                     if(i>=EngineScene::hangarCard && i<=EngineScene::boatCard)
                         require(batches[i].size()==1,"Each local object retains its own billboard after tile eviction");
+                    else if(i>=EngineScene::sevenCard && i<=EngineScene::saloonCard)
+                        require(batches[i].size()<=scene->roadTraffic().size(),"Moving residents are not tile scenery");
                     else require(batches[i].empty(),"Eviction must unload the scenery");
                 }
                 const Vector3 beyondDock=Vector3Scale(flight,1.5f);
@@ -5545,8 +6335,8 @@ int main(int argc, char** argv) try {
                     const auto site=scene->locationAt({0,-28000*u,0});
                     const auto key=world::tileFor(site,13);
                     const auto plan=world::planMaps(shores,balaton,{},28800);
-                    require(std::ranges::find(plan.skyline,key)!=plan.skyline.end(),
-                            "Request buildings beyond the ground-detail window at Balaton");
+                    require(std::ranges::find(plan.skyline,key)==plan.skyline.end(),
+                            "Do not stream a second, generalized skyline at Balaton");
                     auto farTile=std::make_shared<world::MapTile>();
                     farTile->key=key;
                     farTile->cover.clear();
@@ -5556,14 +6346,13 @@ int main(int argc, char** argv) try {
                                                       .0009f,.0008f,0,6});
                     auto skylineStorage=std::make_unique<world::SkylineWindow>();
                     auto& skyline=*skylineStorage;
-                    world::footprintSlot(skyline,key)=farTile;
-                    scene->setMapWindow({},{},{},skyline);
+                    world::MapWindow groundOnly{};
+                    groundOnly[world::MapTile::slot(key)]=farTile;
+                    scene->setMapWindow(groundOnly);
                     scene->build(state);
                     scene->selectScenery({0,0,level},{});
                     const auto& cards=scene->instances()[EngineScene::houseCard];
-                    require(cards.size()==farTile->buildings.size() &&
-                            std::abs(cards.front().positionAngle.z-level-40*u)<.1f*u,
-                            "Every distant footprint gets an instanced card anchored to the terrain");
+                    require(cards.empty(),"Never display sparse ground-tile substitutes while waiting for footprints");
                     auto fine=std::make_shared<world::MapTile>();
                     fine->key=world::tileFor(site,14);
                     fine->cover.clear();
@@ -5577,8 +6366,9 @@ int main(int argc, char** argv) try {
                     scene->setMapWindow({},{},{},skyline);
                     scene->build(state);
                     scene->selectScenery({0,0,level},{});
-                    require(cards.size()==fine->buildings.size(),
-                            "Distant fine footprints replace coarse cards without thinning or double drawing");
+                    require(cards.size()==fine->buildings.size() &&
+                            std::abs(cards.front().positionAngle.z-level-40*u)<.1f*u,
+                            "Every original footprint gets one terrain-anchored billboard");
                 }
                 for(int i=0;i<32;++i) {
                     const float r=.99f*scene->terrainRadius(),a=i*PI/16;
@@ -5700,7 +6490,7 @@ int main(int argc, char** argv) try {
                         lot->buildings.push_back({float(uv[0]),float(uv[1]),.008f,.002f,0,6});
                         world::MapWindow lots{};
                         lots[world::MapTile::slot(lot->key)]=lot;
-                        scene->setMapWindow(lots);
+                    scene->setMapWindow(lots,fullFootprints(*lot));
                         scene->build(state);
                         scene->selectScenery({},{});
                         const auto& bases=scene->instances()[EngineScene::buildingBase];
@@ -5994,6 +6784,7 @@ int main(int argc, char** argv) try {
                     for(int size:{120,n}) {
                         std::vector<float> shelf(size*size,100);
                         std::fill_n(shelf.begin(),(size/2-2)*size,140.f);
+                        scene->setMapWindow({});
                         scene->setTerrainTile({key,size,std::move(shelf)});
                         scene->build(state);
                         const bool native=size==n;
@@ -6001,19 +6792,21 @@ int main(int argc, char** argv) try {
                         const auto zAt=[&](float y){return scene->terrainHeightAt({0,y*u,0})/u+scene->terrainDatum_m();};
                         const float edgeY=native ? scene->terrainFrame().toLocal(
                             world::tileCoordinate(key,.5,(size/2-1.5)/size)).north_m : terrain::Spline::spacing_m;
-                        require(zAt(35)>135,"The road must not remove the hillside");
-                        for(int j=-20;j<=20;++j)
-                            require(std::abs(zAt(edgeY*j/20)-100)<.01f,native ?
-                                "No bend at the native road edge" : "No bend at the fallback road edge");
-                        const std::span<const EngineSceneVertex> vertices=native ? scene->nativeVertices() :
-                            std::span<const EngineSceneVertex>(scene->terrainVertices());
-                        int checked=0;
-                        for(const auto& v:vertices) {
-                            if(std::abs(v.position.x)>20*u || std::abs(v.position.y/u-edgeY)>.1f) continue;
-                            require(v.normal.z>.9999f,"Road lighting must not borrow a normal from the cliff");
-                            ++checked;
-                        }
-                        require(checked>0,"Test the uphill edge of the road");
+                        const auto samples=[&] {
+                            std::vector<float> result;
+                            const auto vertices=native ? scene->nativeVertices() :
+                                std::span<const EngineSceneVertex>(scene->terrainVertices());
+                            for(const auto& v:vertices) {
+                                if(std::abs(v.position.x)>20*u || std::abs(v.position.y/u-edgeY)>.1f) continue;
+                                result.insert(result.end(),{v.position.z,v.normal.x,v.normal.y,v.normal.z});
+                            }
+                            return result;
+                        };
+                        const auto shelfBefore=samples();
+                        scene->setMapWindow(corridor);
+                        scene->build(state);
+                        require(zAt(35)>135 && !shelfBefore.empty() && samples()==shelfBefore,
+                                "Inserting a road cannot edit terrain vertices or their lighting normals");
                         // The native grid has no row exactly through this interpolated
                         // pivot. The two sides of the hill
                         // rise at different rates; the edge average is not ground truth.
@@ -6029,29 +6822,56 @@ int main(int argc, char** argv) try {
                         scene->setMapWindow(corridor);
                         scene->build(state);
                         require(std::abs(zAt(0)-pivot)<.002f,"Grading must follow interpolation without moving the centre");
-                        for(int j=1;j<=16;++j) {
-                            const float r=.25f*j,hi=zAt(r),lo=zAt(-r);
-                            require(hi>lo && hi-lo<=.20f*r+.001f && std::abs(hi+lo-2*pivot)<.003f,
-                                    "Both road edges must rotate together on a steep, asymmetric hillside");
-                        }
                         const float edge=4/std::hypot(1.f,terrain::RoadGrade::maxBank);
+                        for(int j=1;j<=16;++j) {
+                            const float r=(edge-.005f)*j/16,hi=zAt(r),lo=zAt(-r);
+                            const auto a=scene->roadMesh().contact({0,-r},u),b=scene->roadMesh().contact({0,r},u);
+                            require(hi-lo>.20f*r && a && b && std::abs(b->height-a->height)<=.20f*r+.002f &&
+                                    b->height+scene->terrainDatum_m()>=hi-.01f,
+                                    "The road limits its own bank without altering the hillside");
+                        }
                         require(scene->truckSurface(24,edge-.005f).paved && !scene->truckSurface(24,edge+.005f).paved,
-                                "Tire contact uses projected width, not the flat-map footprint");
+                                "Tire contact uses the actual road surface width");
                     }
                     std::vector<float> profile(n*n,100);
                     scene->setTerrainTile({key,n,profile});
                     scene->build(state);
                     scene->selectScenery({},{});
                     require(scene->instances()[EngineScene::bridgeDeck].empty(),"Do not bridge level dry ground");
+                    require(!scene->roadMesh().indices.empty() && scene->roadMesh().patch.w>0 &&
+                            scene->roadMesh().contact({0,0},u).has_value(),"Fine roads replace map paint at the observer");
+                    scene->setTerrainLod(1);
+                    scene->build(state);
+                    require(scene->roadMesh().indices.empty() && scene->roadMesh().patch.w==0 &&
+                            scene->truckSurface(0,0).paved,"Transit LOD restores the map route without a road mesh");
+                    scene->setTerrainLod(0);
                     for(int j=0;j<n;++j) for(int i=0;i<n;++i)
                         profile[j*n+i]+=std::min(16.f,std::abs(i-128)*1.5f);
                     scene->setTerrainTile({key,n,std::move(profile)});
                     scene->build(state);
                     scene->selectScenery({},{});
+                    require(scene->instances()[EngineScene::bridgeDeck].empty() &&
+                            scene->roadMesh().contact({0,0},u).has_value(),
+                            "By default a road follows the dip without a slope-induced viaduct");
+                    scene->setRoadSlopeLimit(true);
+                    scene->build(state);
+                    scene->selectScenery({},{});
                     const auto& roadDeck=scene->instances()[EngineScene::bridgeDeck];
                     require(!roadDeck.empty(),"Span a dry depression when two approach ramps overlap");
+                    require(!scene->roadMesh().contact({0,0},u),"Do not build a second road or fill under a viaduct");
+                    int landings=0;
+                    float lowerRoad=std::numeric_limits<float>::infinity();
+                    for(const auto& l:scene->roadMesh().lines) for(const auto* s:{&l.rings.front(),&l.rings.back()}) {
+                        if(s->deck==railway::noDeck) continue;
+                        const auto road=scene->roadMesh().contact(s->p,u);
+                        require(road && std::abs(road->height-s->deck)<.002f,"Weld road height to the finished bridge ring");
+                        lowerRoad=std::min(lowerRoad,road->height);
+                        ++landings;
+                    }
+                    require(landings==2,"Rejoin the swept road on both banks of a valley bridge");
                     for(const auto& beam:roadDeck) {
                         const auto s=bridge_layout::Strip::unpack(beam,u);
+                        require(std::min(s.a.z,s.b.z)>=lowerRoad-.002f,"No dip below both roads across the valley");
                         require(std::abs(s.b.z-s.a.z)<=.1201f*Vector2Distance(s.a.p,s.b.p),
                                 "The viaduct itself must meet the road grade");
                     }
@@ -6059,6 +6879,12 @@ int main(int argc, char** argv) try {
                     require(h(80,0)-h(0,0)>14,"Keep the valley floor below the viaduct");
                     for(int i=-100;i<100;++i)
                         require(std::abs(h(i,-1)-h(i,1))<=.2002f,"Keep the native crossfall under the viaduct");
+                    scene->setRoadSlopeLimit(false);
+                    scene->build(state);
+                    scene->selectScenery({},{});
+                    require(scene->instances()[EngineScene::bridgeDeck].empty() &&
+                            scene->roadMesh().contact({0,0},u).has_value(),
+                            "Turning off the limit restores the original road without reloading tiles");
                     scene->setMapWindow({});
                 }
                 // A mountain that becomes the flight origin has a local
@@ -6163,13 +6989,14 @@ int main(int argc, char** argv) try {
                             "Remote truck has its own engine and starts one metre above the surface");
                     const auto* engine=yard->truck.engine.get();
                     yard->build(state);
-                    auto scoutEye=Vector3Add(yard->truckPosition(),{0,0,300*u});
+                    auto scoutEye=Vector3Add(yard->truckPosition(),{0,0,510*u});
                     const auto dropTime=yard->truck.time;
                     view_settings::Scenery reduced;
                     reduced.quality=.5f;
                     yard->setObjectRanges(reduced);
                     yard->advanceUncontrolled(.01f,&scoutEye);
-                    require(yard->truck.time==dropTime,"Adaptive billboard cutoff freezes a detached truck");
+                    require(yard->truck.time==dropTime,"A detached truck beyond the 500 m floor is a billboard");
+                    scoutEye.z-=20*u;
                     yard->setObjectRanges({});
                     yard->advanceUncontrolled(.01f,&scoutEye);
                     require(yard->truck.time>dropTime,"A detached mesh resumes falling without driver input");
@@ -6562,7 +7389,7 @@ int main(int argc, char** argv) try {
                 homes->buildings.push_back({bx+(bx>.5f ? -.1f : .1f),by,.006f,.004f,0,9});
                 world::MapWindow port{};
                 port[world::MapTile::slot(homes->key)]=homes;
-                scene->setMapWindow(port);
+                scene->setMapWindow(port,fullFootprints(*homes));
                 scene->setObserver(above);
                 scene->evictTerrainTiles(dock);
                 scene->setTerrainTile({dock.front(),2,{30,30,30,30}});

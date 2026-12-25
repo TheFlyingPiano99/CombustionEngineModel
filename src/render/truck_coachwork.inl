@@ -81,7 +81,8 @@ struct Coachwork {
         }
     }
 
-    Coachwork() {
+    explicit Coachwork(bool truck=true) {
+        if(!truck) return;
         auto bar=[&](Vector3 a,Vector3 b,float r,Vector4 color,int sides=8) {
             tube(body,a,b,r,r,color,true,sides);
         };

@@ -245,8 +245,8 @@ void EngineScene::buildNativeTerrain(float radius) {
         return renderWorkshop && std::max(std::abs(p.x),std::abs(p.y))<40*unitsPerMeter;
     },northAxis,unitsPerMeter);
     if(terrainCancel.stop_requested()) return;
+    grade.findValleys(elevations,limitRoadSlope);
     if(grade.active()) {
-        grade.findValleys(elevations);
         patch->elevations=std::move(elevations);
         const auto read=[&](float x,float y){return patch->interpolated(x,y,observer);};
         for(int i=0;i<w*h;++i) {

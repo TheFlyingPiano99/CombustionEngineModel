@@ -30,6 +30,12 @@ void main() {
     else p.z-=bedDrop;
     vec3 local=camera.eye.w<=0. ? p-camera.eye.xyz : p;
     vec4 clip = camera.viewProjection * vec4(local, 1.0);
+    // Reversed Z: separate nearly coincident fragments by a few floating
+    // point depth codes, NOT a world-space height offset. Leave shadow
+    // cameras (conventional depth), wheel contacts and silhouettes alone.
+    // Pavement also wins over the gravel bevel at shared lips.
+    if(camera.eye.w==0. && material.w<=-3.625 && material.w>=-3.875)
+        clip.z+=max(clip.z,clip.w/65536.)*(material.w==-3.875 ? 1.e-6 : 2.e-6);
     gl_Position = vec4(clip.x, -clip.y, clip.z, clip.w);
     // Interpolate small offsets while travelling. Adjacent ground pixels
     // can be much closer together than the ULP of the absolute position.

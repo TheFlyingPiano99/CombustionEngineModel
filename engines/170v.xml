@@ -1,0 +1,2465 @@
+<?xml version="1.0"?>
+<engine version="1">
+  <assembly name="1937 MERCEDES-BENZ 170 V / M 136" model="inlineFour" intake="2" throttle="10" throttleOpening="0.06" mixture="0.8" crankInertia=".215" crankFriction="0.029624664976807" crankAngle_rad="0" crankSpeed_rad_s="0" hubShaftInertia="0.024" shaftFriction="0.008" ratio="1" hubX_m="0.4" pitchMode="manual" governorRPM="3100" commandedOffset_rad="0">
+    <ranges tachometerMaximum_rpm="5500" tachometerStep_rpm="500" tachometerGreenFrom_rpm="800" tachometerGreenTo_rpm="3100" tachometerRedFrom_rpm="3600" overspeedWarning_rpm="3900" powerMaximum_kW="50" powerStep_kW="5" fuelFlowMaximum_kg_h="25" fuelFlowStep_kg_h="5" governorMaximum_rpm="5000" />
+    <exhaustPipes>
+      <item value="0" />
+      <item value="1" />
+    </exhaustPipes>
+    <tailpipes>
+      <item value="0" />
+      <item value="1" />
+    </tailpipes>
+    <volumes>
+      <item>
+        <value volume_m3="0.00108348243825686" wall_K="298.15" capacity_J_K="2000" conductance_W_K="12" ambient_K="298.15" reservoir="false">
+          <charge octaneRating="95" liquidFuelFraction="0" vaporisedFuelFraction="0" gasFuelFraction="0" exhaustGasFraction="0" liquidFuelTemperature_Kelvin="298.15" vaporisedFuelTemperature_Kelvin="298.15" gasFuelTemperature_Kelvin="298.15" exhaustGasTemperature_Kelvin="298.15" oxygenFraction="0.23" inertGasFraction="0.77" oxidizerTemperature_Kelvin="298.15" autoignitionIntegral="0" flameIgnited="false" mass_kg="0.00132726598686465" />
+        </value>
+      </item>
+      <item>
+        <value volume_m3="0.00108348243825686" wall_K="298.15" capacity_J_K="2000" conductance_W_K="12" ambient_K="298.15" reservoir="false">
+          <charge octaneRating="95" liquidFuelFraction="0" vaporisedFuelFraction="0" gasFuelFraction="0" exhaustGasFraction="0" liquidFuelTemperature_Kelvin="298.15" vaporisedFuelTemperature_Kelvin="298.15" gasFuelTemperature_Kelvin="298.15" exhaustGasTemperature_Kelvin="298.15" oxygenFraction="0.23" inertGasFraction="0.77" oxidizerTemperature_Kelvin="298.15" autoignitionIntegral="0" flameIgnited="false" mass_kg="0.00132726598686465" />
+        </value>
+      </item>
+      <item>
+        <value volume_m3="0.00173357190121098" wall_K="298.15" capacity_J_K="0" conductance_W_K="0" ambient_K="298.15" reservoir="false">
+          <charge octaneRating="95" liquidFuelFraction="0" vaporisedFuelFraction="0" gasFuelFraction="0.064573936" exhaustGasFraction="0" liquidFuelTemperature_Kelvin="298.15" vaporisedFuelTemperature_Kelvin="298.15" gasFuelTemperature_Kelvin="298.15" exhaustGasTemperature_Kelvin="298.15" oxygenFraction="0.215148" inertGasFraction="0.720278" oxidizerTemperature_Kelvin="298.15" autoignitionIntegral="0" flameIgnited="false" mass_kg="0.00223106993841984" />
+        </value>
+      </item>
+      <item>
+        <value volume_m3="1000000" wall_K="298.15" capacity_J_K="0" conductance_W_K="0" ambient_K="298.15" reservoir="false">
+          <charge octaneRating="95" liquidFuelFraction="0" vaporisedFuelFraction="0" gasFuelFraction="0" exhaustGasFraction="0" liquidFuelTemperature_Kelvin="298.15" vaporisedFuelTemperature_Kelvin="298.15" gasFuelTemperature_Kelvin="298.15" exhaustGasTemperature_Kelvin="298.15" oxygenFraction="0.23" inertGasFraction="0.77" oxidizerTemperature_Kelvin="298.15" autoignitionIntegral="0" flameIgnited="false" mass_kg="1225000" />
+        </value>
+      </item>
+      <item>
+        <value volume_m3="8.48583445642773E-05" wall_K="350" capacity_J_K="3000" conductance_W_K="120" ambient_K="298.15" reservoir="false">
+          <charge octaneRating="95" liquidFuelFraction="0" vaporisedFuelFraction="0" gasFuelFraction="0.064573936" exhaustGasFraction="0" liquidFuelTemperature_Kelvin="298.15" vaporisedFuelTemperature_Kelvin="298.15" gasFuelTemperature_Kelvin="298.15" exhaustGasTemperature_Kelvin="298.15" oxygenFraction="0.215148" inertGasFraction="0.720278" oxidizerTemperature_Kelvin="298.15" autoignitionIntegral="0" flameIgnited="false" mass_kg="0.000109210856666711" />
+        </value>
+      </item>
+      <item>
+        <value volume_m3="0.000509150067385664" wall_K="350" capacity_J_K="3000" conductance_W_K="120" ambient_K="298.15" reservoir="false">
+          <charge octaneRating="95" liquidFuelFraction="0" vaporisedFuelFraction="0" gasFuelFraction="0.064573936" exhaustGasFraction="0" liquidFuelTemperature_Kelvin="298.15" vaporisedFuelTemperature_Kelvin="298.15" gasFuelTemperature_Kelvin="298.15" exhaustGasTemperature_Kelvin="298.15" oxygenFraction="0.215148" inertGasFraction="0.720278" oxidizerTemperature_Kelvin="298.15" autoignitionIntegral="0" flameIgnited="false" mass_kg="0.000655265178093472" />
+        </value>
+      </item>
+      <item>
+        <value volume_m3="0.000509150067385664" wall_K="350" capacity_J_K="3000" conductance_W_K="120" ambient_K="298.15" reservoir="false">
+          <charge octaneRating="95" liquidFuelFraction="0" vaporisedFuelFraction="0" gasFuelFraction="0.064573936" exhaustGasFraction="0" liquidFuelTemperature_Kelvin="298.15" vaporisedFuelTemperature_Kelvin="298.15" gasFuelTemperature_Kelvin="298.15" exhaustGasTemperature_Kelvin="298.15" oxygenFraction="0.215148" inertGasFraction="0.720278" oxidizerTemperature_Kelvin="298.15" autoignitionIntegral="0" flameIgnited="false" mass_kg="0.000655265191548482" />
+        </value>
+      </item>
+      <item>
+        <value volume_m3="8.48583445642773E-05" wall_K="350" capacity_J_K="3000" conductance_W_K="120" ambient_K="298.15" reservoir="false">
+          <charge octaneRating="95" liquidFuelFraction="0" vaporisedFuelFraction="0" gasFuelFraction="0.064573936" exhaustGasFraction="0" liquidFuelTemperature_Kelvin="298.15" vaporisedFuelTemperature_Kelvin="298.15" gasFuelTemperature_Kelvin="298.15" exhaustGasTemperature_Kelvin="298.15" oxygenFraction="0.215148" inertGasFraction="0.720278" oxidizerTemperature_Kelvin="298.15" autoignitionIntegral="0" flameIgnited="false" mass_kg="0.000109210856578397" />
+        </value>
+      </item>
+      <item>
+        <value volume_m3="0.001" wall_K="298.15" capacity_J_K="0" conductance_W_K="0" ambient_K="298.15" reservoir="true">
+          <charge octaneRating="95" liquidFuelFraction="0" vaporisedFuelFraction="0" gasFuelFraction="0" exhaustGasFraction="0" liquidFuelTemperature_Kelvin="298.15" vaporisedFuelTemperature_Kelvin="298.15" gasFuelTemperature_Kelvin="298.15" exhaustGasTemperature_Kelvin="298.15" oxygenFraction="0.23" inertGasFraction="0.77" oxidizerTemperature_Kelvin="298.15" autoignitionIntegral="0" flameIgnited="false" mass_kg="0.001184" />
+        </value>
+      </item>
+    </volumes>
+    <passages>
+      <item>
+        <value from="0" to="3" area_m2="0.00184331248744577" discharge="0.7" />
+      </item>
+      <item>
+        <value from="1" to="3" area_m2="0.00184331248744577" discharge="0.7" />
+      </item>
+      <item>
+        <value from="2" to="4" area_m2="0" discharge="0.7" />
+      </item>
+      <item>
+        <value from="4" to="0" area_m2="0" discharge="0.7" />
+      </item>
+      <item>
+        <value from="2" to="5" area_m2="0" discharge="0.7" />
+      </item>
+      <item>
+        <value from="5" to="0" area_m2="0" discharge="0.7" />
+      </item>
+      <item>
+        <value from="2" to="6" area_m2="0" discharge="0.7" />
+      </item>
+      <item>
+        <value from="6" to="1" area_m2="0" discharge="0.7" />
+      </item>
+      <item>
+        <value from="2" to="7" area_m2="0" discharge="0.7" />
+      </item>
+      <item>
+        <value from="7" to="1" area_m2="0" discharge="0.7" />
+      </item>
+      <item>
+        <value from="8" to="2" area_m2="0.000706858347057703" discharge="0.8" />
+      </item>
+    </passages>
+    <cams>
+      <item>
+        <value passage="2" diameter_m="0.031605" lift_m="0.0077175" opening_rad="6.12" duration_rad="4.02" offset_rad="-0" ratio="0.5" />
+      </item>
+      <item>
+        <value passage="3" diameter_m="0.02793" lift_m="0.0077175" opening_rad="2.38" duration_rad="4.12" offset_rad="-0" ratio="0.5" />
+      </item>
+      <item>
+        <value passage="4" diameter_m="0.031605" lift_m="0.0077175" opening_rad="6.12" duration_rad="4.02" offset_rad="-9.42477796076938" ratio="0.5" />
+      </item>
+      <item>
+        <value passage="5" diameter_m="0.02793" lift_m="0.0077175" opening_rad="2.38" duration_rad="4.12" offset_rad="-9.42477796076938" ratio="0.5" />
+      </item>
+      <item>
+        <value passage="6" diameter_m="0.031605" lift_m="0.0077175" opening_rad="6.12" duration_rad="4.02" offset_rad="-3.14159265358979" ratio="0.5" />
+      </item>
+      <item>
+        <value passage="7" diameter_m="0.02793" lift_m="0.0077175" opening_rad="2.38" duration_rad="4.12" offset_rad="-3.14159265358979" ratio="0.5" />
+      </item>
+      <item>
+        <value passage="8" diameter_m="0.031605" lift_m="0.0077175" opening_rad="6.12" duration_rad="4.02" offset_rad="-6.28318530717959" ratio="0.5" />
+      </item>
+      <item>
+        <value passage="9" diameter_m="0.02793" lift_m="0.0077175" opening_rad="2.38" duration_rad="4.12" offset_rad="-6.28318530717959" ratio="0.5" />
+      </item>
+    </cams>
+    <scavenging absent="true" />
+    <carburettor tankCapacity_kg="23.76" initialTankFuel_kg="19.8" fuelTemperature_Kelvin="298.15" fuelDensity_kg_m3="720" octaneRating="95" pumpMaxFlowRate_kg_s="0.018" floatBowlCapacity_kg="0.14" mechanicalShutoffHead_Pa="35000" boostShutoffHead_Pa="45000" tankHoseLength_m="2" tankToCrankLift_m="0.9" throttleBoreDiameter_m=".030" throttleDischargeCoefficient="0.8" idleThrottleOpening="0.016" venturiDiameter_m="0.02268" mainJetDiameter_m="0.001566" jetDischargeCoefficient="0.75" />
+    <blower absent="true" />
+    <block mass_kg="104" mountFrequency_Hz="19" mountDampingRatio="0.46">
+      <momentOfInertia_kgm2>
+        <item value="2.912" />
+        <item value="2.912" />
+        <item value="2.912" />
+      </momentOfInertia_kgm2>
+    </block>
+    <design bore_m=".0735" stroke_m=".100" rodRatio="1.75" compressionRatio="6" pistonMass_kg=".39">
+      <bankAngle_rad absent="true" />
+    </design>
+    <ignition magnetos="1" cycle_rad="12.566371" advance_rad="0.32" duration_rad="0.34906584" voltage_V="20000" corner_rad_s="36" drag_Nm="0.48" />
+    <starter>
+      <value stallTorque_Nm="157.998213209637" noLoadSpeed_rpm="520" />
+    </starter>
+    <inertiaStarter absent="true" />
+    <propeller diameter_m="1.31131814812999" bladeCount="2" pitchToDiameter="0.8" chordScale="1" rootFraction="0.2" stationCount="12" airDensity_kg_m3="1.225" speedOfSound_m_s="340" flightSpeed_m_s="0" bladeType="naca10" spinner="ogive" variablePitch="true" material="dural">
+      <airfoil liftSlope_per_rad="5.7" zeroLiftAngle_rad="-0.05" stallAngle_rad="0.24" stallWidth_rad="0.03" minimumDrag="0.009" dragPolarFactor="0.012" flatPlateDrag="1.28" criticalMach="0.72" dragRiseFactor="20" />
+      <pitchControl featheredAngle_rad="1.5009831" actuatorRate_rad_s="0.20943952" governorGain="0.02" />
+    </propeller>
+    <oil>
+      <value oilMass_kg="3.29162944186745" initialTemperature_K="298.15" pumpDisplacement_m3_per_rad="2.65e-06" primingPumpFlow_m3_s="0.00015" galleryConductance_m3="3.9e-11" reliefPressure_kPa="550" coolerConductance_W_K="250" coolerTemperature_K="298.15" crankcaseConductance_W_K="10" ambientTemperature_K="298.15" supplyMargin="30" filmBuildUp_rad="40" residualFilm="0.3" drainTime_s="600">
+        <oil viscosity40C_Pas="0.194" viscosity100C_Pas="0.0172" vogelTemperature_K="150" density_kg_m3="880" specificHeat_J_kgK="2000" breakdownTemperature_K="470" scuffingTemperature_K="545" />
+        <boundary oiled="0.1" dry="0.45" />
+        <piston ringTension_N="130" ringHeight_m="0.0025" ringCount="3" ringHydrodynamic="0.2" ringTransition="0.02" skirtArea_m2="0.005" coldClearance_m="2e-04" pistonExpansion_per_K="1.7e-05" linerExpansion_per_K="1.2e-05" pistonTemperatureRise_K="40" contactClearance_m="1e-05" skirtStiffness_N_m="2e+08" crankcasePressure_kPa="101.325" oilShare="0.025" linerHeatShare="0.6" jetCoolingEffectiveness="0.3" />
+        <mainBearings>
+          <value radius_m="0.03" length_m="0.035" clearance_m="3.5e-05" count="5" oilShare="0.25" transition="0.004">
+            <thermal heatCapacity_J_K="400" bathConductance_W_K="4" />
+          </value>
+        </mainBearings>
+        <rodBearing>
+          <value radius_m="0.027" length_m="0.03" clearance_m="3e-05" count="1" oilShare="0.06" transition="0.004">
+            <thermal heatCapacity_J_K="250" bathConductance_W_K="2.5" />
+          </value>
+        </rodBearing>
+        <valveTrain>
+          <value springPreload_N="250" springRate_N_m="35000" camBaseRadius_m="0.018" followerWidth_m="0.016" traction="0.03" transition="3e-06" oilShare="0.009">
+            <thermal heatCapacity_J_K="150" bathConductance_W_K="1.5" />
+          </value>
+        </valveTrain>
+        <propellerBearing>
+          <value pitchDiameter_m="0.09" viscousFactor="2" loadFactor="0.0015" oilShare="0.05">
+            <thermal heatCapacity_J_K="1500" bathConductance_W_K="6" />
+          </value>
+        </propellerBearing>
+        <reductionGear absent="true" />
+      </value>
+    </oil>
+    <coolant>
+      <value coolantMass_kg="7.97668438904206" coolantSpecificHeat_J_kgK="3600" coolantDensity_kg_m3="1040" blockHeatCapacity_J_K="21840" initialTemperature_K="298.15" pumpDisplacement_m3_per_rad="1.5e-05" auxiliaryPumpFlow_m3_s="0.0012" radiatorFaceArea_m2="0.210664284279517" radiatorConductance_W_K="1974.97766512047" referenceAirSpeed_m_s="25" slipstreamFactor="1.5" coreSpeedRatio="0.45" minimumAirSpeed_m_s="4" airDensity_kg_m3="1.2" airSpecificHeat_J_kgK="1005" ambientTemperature_K="298.15" surfaceConductance_W_K="15" boilingTemperature_K="390" boilingJacketConductance="0.3" />
+    </coolant>
+    <electrical>
+      <value nominalVoltage_V="6" batteryCells="3" batteryCapacity_Ah="65" batteryInternalResistance_Ohm="0.0027" batteryInitialCharge="0.9" groundPowerVoltage_V="7" groundPowerResistance_Ohm="0.008" generatorRegulatedVoltage_V="7.15" generatorRegulationSpeed_rpm="2400" generatorMaxCurrent_A="22" generatorArmatureResistance_Ohm="0.015" generatorEfficiency="0.7" generatorDriveRatio="2" cutOutCloseMargin_V="0.2" cutOutReverseCurrent_A="2" instrumentsLoad_W="8" fuelPumpPower_W="12" primingPumpPower_W="380" coolantPumpPower_W="260" pumpSpinUpTime_s="0.35" groundPowerCableResistance_Ohm="0.008" hangarLampPower_W="200" lampFilamentTime_s="0.06" generatorFieldTime_s="0.05" regulatorHysteresis_V="0.25" regulatorWeakField="0.35" />
+    </electrical>
+    <layout castingDensity_kg_m3="3100" plumeSize="1" exhaustFlowScale="1" separateEjectors="false">
+      <cylinders>
+        <item>
+          <value chamberPipe="4" axialPosition_m="-0.13575" bankAngle_rad="0" bore_m=".0735" stroke_m=".100" rodLength_m="0.175" crankOffset_rad="-0" clearanceHeight_m="0.02" number="1" />
+        </item>
+        <item>
+          <value chamberPipe="5" axialPosition_m="-0.04525" bankAngle_rad="0" bore_m=".0735" stroke_m=".100" rodLength_m="0.175" crankOffset_rad="-9.42477796076938" clearanceHeight_m="0.02" number="2" />
+        </item>
+        <item>
+          <value chamberPipe="6" axialPosition_m="0.04525" bankAngle_rad="0" bore_m=".0735" stroke_m=".100" rodLength_m="0.175" crankOffset_rad="-3.14159265358979" clearanceHeight_m="0.02" number="3" />
+        </item>
+        <item>
+          <value chamberPipe="7" axialPosition_m="0.13575" bankAngle_rad="0" bore_m=".0735" stroke_m=".100" rodLength_m="0.175" crankOffset_rad="-6.28318530717959" clearanceHeight_m="0.02" number="4" />
+        </item>
+      </cylinders>
+      <pipes>
+        <item>
+          <value role="exhaust" diameter_m="0.0295515463917526" exterior="true" outlet="false">
+            <pipeId value="0" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="-0.13575" />
+                  <item value="-0.0454639175257732" />
+                  <item value="0.240958762886598" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.13575" />
+                  <item value="-0.0909278350515464" />
+                  <item value="0.238685567010309" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.13575" />
+                  <item value="-0.124268041237113" />
+                  <item value="0.212164948453608" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.13575" />
+                  <item value="-0.124268041237113" />
+                  <item value="0.174278350515464" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m>
+              <item value="0.0272783505154639" />
+              <item value="0.0295515463917526" />
+              <item value="0.0295515463917526" />
+              <item value="0.0325824742268041" />
+            </diameters_m>
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="exhaust" diameter_m="0.0295515463917526" exterior="true" outlet="false">
+            <pipeId value="0" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="-0.04525" />
+                  <item value="-0.0454639175257732" />
+                  <item value="0.240958762886598" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.04525" />
+                  <item value="-0.0909278350515464" />
+                  <item value="0.238685567010309" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.04525" />
+                  <item value="-0.124268041237113" />
+                  <item value="0.212164948453608" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.04525" />
+                  <item value="-0.124268041237113" />
+                  <item value="0.174278350515464" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m>
+              <item value="0.0272783505154639" />
+              <item value="0.0295515463917526" />
+              <item value="0.0295515463917526" />
+              <item value="0.0325824742268041" />
+            </diameters_m>
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="exhaust" diameter_m="0.0295515463917526" exterior="true" outlet="false">
+            <pipeId value="1" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="0.04525" />
+                  <item value="-0.0454639175257732" />
+                  <item value="0.240958762886598" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.04525" />
+                  <item value="-0.0909278350515464" />
+                  <item value="0.238685567010309" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.04525" />
+                  <item value="-0.171247422680412" />
+                  <item value="0.212164948453608" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.04525" />
+                  <item value="-0.171247422680412" />
+                  <item value="0.174278350515464" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m>
+              <item value="0.0272783505154639" />
+              <item value="0.0295515463917526" />
+              <item value="0.0295515463917526" />
+              <item value="0.0325824742268041" />
+            </diameters_m>
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="exhaust" diameter_m="0.0295515463917526" exterior="true" outlet="false">
+            <pipeId value="1" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="0.13575" />
+                  <item value="-0.0454639175257732" />
+                  <item value="0.240958762886598" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.13575" />
+                  <item value="-0.0909278350515464" />
+                  <item value="0.238685567010309" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.13575" />
+                  <item value="-0.171247422680412" />
+                  <item value="0.212164948453608" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.13575" />
+                  <item value="-0.171247422680412" />
+                  <item value="0.174278350515464" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m>
+              <item value="0.0272783505154639" />
+              <item value="0.0295515463917526" />
+              <item value="0.0295515463917526" />
+              <item value="0.0325824742268041" />
+            </diameters_m>
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="exhaust" diameter_m="0.0454639175257732" exterior="true" outlet="true">
+            <pipeId value="0" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="-0.04525" />
+                  <item value="-0.124268041237113" />
+                  <item value="0.174278350515464" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.26135775862069" />
+                  <item value="-0.124268041237113" />
+                  <item value="0.174278350515464" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.30426724137931" />
+                  <item value="-0.124268041237113" />
+                  <item value="0.0909278350515464" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m>
+              <item value="0.0318247422680412" />
+              <item value="0.046979381443299" />
+              <item value="0.0454639175257732" />
+            </diameters_m>
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="exhaust" diameter_m="0.0454639175257732" exterior="true" outlet="true">
+            <pipeId value="1" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="0.13575" />
+                  <item value="-0.171247422680412" />
+                  <item value="0.174278350515464" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.26135775862069" />
+                  <item value="-0.171247422680412" />
+                  <item value="0.174278350515464" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.30426724137931" />
+                  <item value="-0.171247422680412" />
+                  <item value="0.0909278350515464" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m>
+              <item value="0.0318247422680412" />
+              <item value="0.046979381443299" />
+              <item value="0.0454639175257732" />
+            </diameters_m>
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="intake" diameter_m="0.0560721649484536" exterior="false" outlet="false">
+            <pipeId value="2" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="-0.234051724137931" />
+                  <item value="0.113659793814433" />
+                  <item value="0.276572164948454" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.234051724137931" />
+                  <item value="0.113659793814433" />
+                  <item value="0.276572164948454" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m />
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="intake" diameter_m="0.0242474226804124" exterior="true" outlet="false">
+            <pipeId value="2" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="-0.13575" />
+                  <item value="0.113659793814433" />
+                  <item value="0.276572164948454" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.13575" />
+                  <item value="0.0795618556701031" />
+                  <item value="0.268994845360825" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.13575" />
+                  <item value="0.0454639175257732" />
+                  <item value="0.250051546391753" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m />
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="intake" diameter_m="0.0242474226804124" exterior="true" outlet="false">
+            <pipeId value="2" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="-0.04525" />
+                  <item value="0.113659793814433" />
+                  <item value="0.276572164948454" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.04525" />
+                  <item value="0.0795618556701031" />
+                  <item value="0.268994845360825" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.04525" />
+                  <item value="0.0454639175257732" />
+                  <item value="0.250051546391753" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m />
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="intake" diameter_m="0.0242474226804124" exterior="true" outlet="false">
+            <pipeId value="2" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="0.04525" />
+                  <item value="0.113659793814433" />
+                  <item value="0.276572164948454" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.04525" />
+                  <item value="0.0795618556701031" />
+                  <item value="0.268994845360825" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.04525" />
+                  <item value="0.0454639175257732" />
+                  <item value="0.250051546391753" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m />
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="intake" diameter_m="0.0242474226804124" exterior="true" outlet="false">
+            <pipeId value="2" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="0.13575" />
+                  <item value="0.113659793814433" />
+                  <item value="0.276572164948454" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.13575" />
+                  <item value="0.0795618556701031" />
+                  <item value="0.268994845360825" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.13575" />
+                  <item value="0.0454639175257732" />
+                  <item value="0.250051546391753" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m />
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="airInlet" diameter_m="0.0560721649484536" exterior="true" outlet="false">
+            <pipeId value="8" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="0" />
+                  <item value="0.204587628865979" />
+                  <item value="0.295515463917526" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0" />
+                  <item value="0.113659793814433" />
+                  <item value="0.276572164948454" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m>
+            </diameters_m>
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="coolant" diameter_m="0.0227319587628866" exterior="false" outlet="false">
+            <pipeId absent="true" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="0.280862068965517" />
+                  <item value="0.0909278350515464" />
+                  <item value="0.151546391752577" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.280862068965517" />
+                  <item value="0.0909278350515464" />
+                  <item value="-0.0681958762886598" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.241853448275862" />
+                  <item value="0" />
+                  <item value="-0.068195873257732" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m />
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="coolant" diameter_m="0.0212164948453608" exterior="false" outlet="false">
+            <pipeId absent="true" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="0.241853448275862" />
+                  <item value="0" />
+                  <item value="-0.0454639175257732" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.210646551724138" />
+                  <item value="-0.0757731958762887" />
+                  <item value="0.0151546391752577" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.202025685560345" />
+                  <item value="-0.090630129742268" />
+                  <item value="0.0165293543814433" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.202025662155172" />
+                  <item value="-0.090630129742268" />
+                  <item value="0.0165293543814433" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m />
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="coolantJacket" diameter_m="0.0212164948453608" exterior="false" outlet="false">
+            <pipeId absent="true" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="-0.202025662155172" />
+                  <item value="-0.090630129742268" />
+                  <item value="0.0165293543814433" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.194223922413793" />
+                  <item value="-0.0621340206185567" />
+                  <item value="0.212164948453608" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m />
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="coolant" diameter_m="0.0227319587628866" exterior="false" outlet="false">
+            <pipeId absent="true" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="-0.194223922413793" />
+                  <item value="-0.0621340206185567" />
+                  <item value="0.212164948453608" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.194223914612069" />
+                  <item value="-0.0621340206185567" />
+                  <item value="0.212164948453608" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.202844827586207" />
+                  <item value="-0.0757731958762887" />
+                  <item value="0.106082474226804" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.280862068965517" />
+                  <item value="0" />
+                  <item value="0.106082474226804" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m />
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="coolant" diameter_m="0.0212164948453608" exterior="false" outlet="false">
+            <pipeId absent="true" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="0.241853448275862" />
+                  <item value="0" />
+                  <item value="-0.0454639175257732" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.210646551724138" />
+                  <item value="0.0757731958762887" />
+                  <item value="0.0151546391752577" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.202025646551724" />
+                  <item value="0.090630129742268" />
+                  <item value="0.0165293543814433" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.202025662155172" />
+                  <item value="0.090630129742268" />
+                  <item value="0.0165293543814433" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m />
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="coolantJacket" diameter_m="0.0212164948453608" exterior="false" outlet="false">
+            <pipeId absent="true" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="-0.202025662155172" />
+                  <item value="0.090630129742268" />
+                  <item value="0.0165293543814433" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.194223922413793" />
+                  <item value="0.0621340206185567" />
+                  <item value="0.212164948453608" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m />
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="coolant" diameter_m="0.0227319587628866" exterior="false" outlet="false">
+            <pipeId absent="true" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="-0.194223922413793" />
+                  <item value="0.0621340206185567" />
+                  <item value="0.212164948453608" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.194223938017241" />
+                  <item value="0.0621340206185567" />
+                  <item value="0.212164948453608" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.202844827586207" />
+                  <item value="0.0757731958762887" />
+                  <item value="0.106082474226804" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.280862068965517" />
+                  <item value="0" />
+                  <item value="0.106082474226804" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m />
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="coolant" diameter_m="0.0227319587628866" exterior="false" outlet="false">
+            <pipeId absent="true" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="0.280862068965517" />
+                  <item value="0" />
+                  <item value="0.106082474226804" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.230150862068966" />
+                  <item value="0.0568298969072165" />
+                  <item value="0.106082474226804" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.230150862068966" />
+                  <item value="0.0568298969072165" />
+                  <item value="0.484948453608247" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.280862068965517" />
+                  <item value="0" />
+                  <item value="0.484948453608247" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.280862068965517" />
+                  <item value="0" />
+                  <item value="0.454639175257732" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m />
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="coolantBypass" diameter_m="0.0181855670103093" exterior="false" outlet="false">
+            <pipeId absent="true" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="0.280862068965517" />
+                  <item value="0" />
+                  <item value="0.106082474226804" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.280862068965517" />
+                  <item value="0" />
+                  <item value="-0.0681958762886598" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.241853448275862" />
+                  <item value="0" />
+                  <item value="-0.068195873257732" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m />
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="oil" diameter_m="0.0121237113402062" exterior="false" outlet="false">
+            <pipeId absent="true" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="-0.132629310344828" />
+                  <item value="0" />
+                  <item value="-0.0909278350515464" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.183340517241379" />
+                  <item value="0" />
+                  <item value="-0.0909278350515464" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.183340517241379" />
+                  <item value="0" />
+                  <item value="-0.0757731958762887" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m />
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="oil" diameter_m="0.0106082474226804" exterior="false" outlet="false">
+            <pipeId absent="true" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="-0.183340517241379" />
+                  <item value="0" />
+                  <item value="-0.0757731958762887" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.183340517241379" />
+                  <item value="0" />
+                  <item value="-0.113659793814433" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.234051724137931" />
+                  <item value="0" />
+                  <item value="-0.113659793814433" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m />
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="oil" diameter_m="0.0121237113402062" exterior="false" outlet="false">
+            <pipeId absent="true" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="0.257456896551724" />
+                  <item value="-0.0454639175257732" />
+                  <item value="-0.0795618556701031" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.2715" />
+                  <item value="-0.0454639175257732" />
+                  <item value="-0.0606185567010309" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.2715" />
+                  <item value="-0.0454639175257732" />
+                  <item value="-0.0606185567010309" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m />
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="oil" diameter_m="0.00681958762886598" exterior="false" outlet="false">
+            <pipeId absent="true" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="-0.181" />
+                  <item value="-0.0454639175257732" />
+                  <item value="-0.0606185567010309" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.181" />
+                  <item value="0" />
+                  <item value="-0.0227319587628866" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m />
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="oil" diameter_m="0.00681958762886598" exterior="false" outlet="false">
+            <pipeId absent="true" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="-0.0905" />
+                  <item value="-0.0454639175257732" />
+                  <item value="-0.0606185567010309" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0905" />
+                  <item value="0" />
+                  <item value="-0.0227319587628866" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m />
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="oil" diameter_m="0.00681958762886598" exterior="false" outlet="false">
+            <pipeId absent="true" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="0" />
+                  <item value="-0.0454639175257732" />
+                  <item value="-0.0606185567010309" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0" />
+                  <item value="0" />
+                  <item value="-0.0227319587628866" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m />
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="oil" diameter_m="0.00681958762886598" exterior="false" outlet="false">
+            <pipeId absent="true" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="0.0905" />
+                  <item value="-0.0454639175257732" />
+                  <item value="-0.0606185567010309" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.0905" />
+                  <item value="0" />
+                  <item value="-0.0227319587628866" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m />
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="oil" diameter_m="0.00681958762886598" exterior="false" outlet="false">
+            <pipeId absent="true" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="0.217629094827586" />
+                  <item value="-0.0454639175257732" />
+                  <item value="-0.0606185567010309" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.312068965517241" />
+                  <item value="0" />
+                  <item value="-0.0340979381443299" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m />
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="oil" diameter_m="0.00681958762886598" exterior="false" outlet="false">
+            <pipeId absent="true" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="-0.2715" />
+                  <item value="-0.0454639175257732" />
+                  <item value="-0.0606185567010309" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.296465517241379" />
+                  <item value="-0.0757731958762887" />
+                  <item value="0" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.30426724137931" />
+                  <item value="0" />
+                  <item value="0.329613402061856" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m />
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="oil" diameter_m="0.0106082474226804" exterior="false" outlet="false">
+            <pipeId absent="true" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="0.265258620689655" />
+                  <item value="0" />
+                  <item value="0.329613402061856" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.187241379310345" />
+                  <item value="-0.0606185567010309" />
+                  <item value="0" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.140431034482759" />
+                  <item value="-0.0303092783505155" />
+                  <item value="-0.0681958762886598" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m />
+            <oilCasePorts>
+              <item value="drain" />
+              <item value="drain" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="fuelSupply" diameter_m="0.00454639175257732" exterior="true" outlet="false">
+            <pipeId absent="true" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="-0.195043103448276" />
+                  <item value="-0.13639175257732" />
+                  <item value="0.0606185567010309" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.195043103448276" />
+                  <item value="0.113659793814433" />
+                  <item value="0.0606185567010309" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0" />
+                  <item value="0.113659793814433" />
+                  <item value="0.276572164948454" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m>
+            </diameters_m>
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+        <item>
+          <value role="oil" diameter_m="0.00681958762886598" exterior="false" outlet="false">
+            <pipeId absent="true" />
+            <path_m>
+              <item>
+                <value>
+                  <item value="0.181" />
+                  <item value="-0.0454639175257732" />
+                  <item value="-0.0606185567010309" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="0.181" />
+                  <item value="0" />
+                  <item value="-0.0227319587628866" />
+                </value>
+              </item>
+            </path_m>
+            <diameters_m />
+            <oilCasePorts>
+              <item value="gallery" />
+              <item value="gallery" />
+            </oilCasePorts>
+          </value>
+        </item>
+      </pipes>
+      <shafts>
+        <item>
+          <value role="crankshaft" radius_m="0.019701030927835" speedRatio="1">
+            <from_m>
+              <item value="-0.315969827586207" />
+              <item value="0" />
+              <item value="0" />
+            </from_m>
+            <to_m>
+              <item value="0.288663793103448" />
+              <item value="0" />
+              <item value="0" />
+            </to_m>
+          </value>
+        </item>
+        <item>
+          <value role="propeller" radius_m="0.0242474226804124" speedRatio="1">
+            <from_m>
+              <item value="0.288663793103448" />
+              <item value="0" />
+              <item value="0" />
+            </from_m>
+            <to_m>
+              <item value="0.4" />
+              <item value="0" />
+              <item value="0" />
+            </to_m>
+          </value>
+        </item>
+        <item>
+          <value role="camshaft" radius_m="0.00909278350515464" speedRatio="0.5">
+            <from_m>
+              <item value="-0.30426724137931" />
+              <item value="0" />
+              <item value="0.329613402061856" />
+            </from_m>
+            <to_m>
+              <item value="0.265258620689655" />
+              <item value="0" />
+              <item value="0.329613402061856" />
+            </to_m>
+          </value>
+        </item>
+        <item>
+          <value role="accessory" radius_m="0.00606185567010309" speedRatio="1.6">
+            <from_m>
+              <item value="-0.257534913793103" />
+              <item value="0.0681958762886598" />
+              <item value="-0.0530412371134021" />
+            </from_m>
+            <to_m>
+              <item value="-0.366759067327586" />
+              <item value="0.0681958762886598" />
+              <item value="-0.0530412371134021" />
+            </to_m>
+          </value>
+        </item>
+      </shafts>
+      <bearings>
+        <item>
+          <value radius_m="0.0227319587628866" length_m="0.026520618556701">
+            <centre_m>
+              <item value="-0.181" />
+              <item value="0" />
+              <item value="0" />
+            </centre_m>
+          </value>
+        </item>
+        <item>
+          <value radius_m="0.0227319587628866" length_m="0.026520618556701">
+            <centre_m>
+              <item value="-0.0905" />
+              <item value="0" />
+              <item value="0" />
+            </centre_m>
+          </value>
+        </item>
+        <item>
+          <value radius_m="0.0227319587628866" length_m="0.026520618556701">
+            <centre_m>
+              <item value="0" />
+              <item value="0" />
+              <item value="0" />
+            </centre_m>
+          </value>
+        </item>
+        <item>
+          <value radius_m="0.0227319587628866" length_m="0.026520618556701">
+            <centre_m>
+              <item value="0.0905" />
+              <item value="0" />
+              <item value="0" />
+            </centre_m>
+          </value>
+        </item>
+        <item>
+          <value radius_m="0.0227319587628866" length_m="0.026520618556701">
+            <centre_m>
+              <item value="0.181" />
+              <item value="0" />
+              <item value="0" />
+            </centre_m>
+          </value>
+        </item>
+        <item>
+          <value radius_m="0.0340979381443299" length_m="0.0378865979381443">
+            <centre_m>
+              <item value="0.312068965517241" />
+              <item value="0" />
+              <item value="0" />
+            </centre_m>
+          </value>
+        </item>
+      </bearings>
+      <vessels>
+        <item>
+          <value role="carburettor">
+            <centre_m>
+              <item value="0" />
+              <item value="0.113659793814433" />
+              <item value="0.276572164948454" />
+            </centre_m>
+            <halfSize_m>
+              <item value="0.028" />
+              <item value="0.028" />
+              <item value="0.028" />
+            </halfSize_m>
+          </value>
+        </item>
+        <item>
+          <value role="fuelPump">
+            <centre_m>
+              <item value="-0.195043103448276" />
+              <item value="-0.13639175257732" />
+              <item value="0.0606185567010309" />
+            </centre_m>
+            <halfSize_m>
+              <item value="0.0195043103448276" />
+              <item value="0.0166701030927835" />
+              <item value="0.0166701030927835" />
+            </halfSize_m>
+          </value>
+        </item>
+        <item>
+          <value role="coolantPump">
+            <centre_m>
+              <item value="0.241853448275862" />
+              <item value="0" />
+              <item value="-0.0454639175257732" />
+            </centre_m>
+            <halfSize_m>
+              <item value="0.0234051724137931" />
+              <item value="0.0227319587628866" />
+              <item value="0.0227319587628866" />
+            </halfSize_m>
+          </value>
+        </item>
+        <item>
+          <value role="oilTank">
+            <centre_m>
+              <item value="0" />
+              <item value="0" />
+              <item value="-0.0795618556701031" />
+            </centre_m>
+            <halfSize_m>
+              <item value="0.156034482758621" />
+              <item value="0.0530412371134021" />
+              <item value="0.0227319587628866" />
+            </halfSize_m>
+          </value>
+        </item>
+        <item>
+          <value role="oilPump">
+            <centre_m>
+              <item value="-0.183340517241379" />
+              <item value="0" />
+              <item value="-0.0757731958762887" />
+            </centre_m>
+            <halfSize_m>
+              <item value="0.0195043103448276" />
+              <item value="0.0189432989690722" />
+              <item value="0.0189432989690722" />
+            </halfSize_m>
+          </value>
+        </item>
+        <item>
+          <value role="oilCooler">
+            <centre_m>
+              <item value="0.257456896551724" />
+              <item value="0" />
+              <item value="-0.106082474226804" />
+            </centre_m>
+            <halfSize_m>
+              <item value="0.0234051724137931" />
+              <item value="0.0757731958762887" />
+              <item value="0.026520618556701" />
+            </halfSize_m>
+          </value>
+        </item>
+        <item>
+          <value role="radiator">
+            <centre_m>
+              <item value="0.280862068965517" />
+              <item value="0" />
+              <item value="0.303092783505155" />
+            </centre_m>
+            <halfSize_m>
+              <item value="0.0273060344827586" />
+              <item value="0.284149484536082" />
+              <item value="0.151546391752577" />
+            </halfSize_m>
+          </value>
+        </item>
+      </vessels>
+      <reductionGear absent="true" />
+      <starter>
+        <value flywheelRadius_m="0.0687025564948454" flywheelWidth_m="0.0181855670103093">
+          <flywheelCentre_m>
+            <item value="-0.331573275862069" />
+            <item value="0" />
+            <item value="0" />
+          </flywheelCentre_m>
+          <jaw_m>
+            <item value="-0.315969827586207" />
+            <item value="0" />
+            <item value="0" />
+          </jaw_m>
+        </value>
+      </starter>
+      <supercharger absent="true" />
+      <gears>
+        <item>
+          <value radius_m="0.0366216667268041" width_m="0.0121237113402062" teeth="20" speedRatio="1">
+            <centre_m>
+              <item value="-0.294125" />
+              <item value="0" />
+              <item value="0" />
+            </centre_m>
+          </value>
+        </item>
+        <item>
+          <value radius_m="0.0366216667268041" width_m="0.0121237113402062" teeth="20" speedRatio="-1">
+            <centre_m>
+              <item value="-0.294125" />
+              <item value="0" />
+              <item value="0.0732423711340206" />
+            </centre_m>
+          </value>
+        </item>
+        <item>
+          <value radius_m="0.0366216667268041" width_m="0.0121237113402062" teeth="20" speedRatio="1">
+            <centre_m>
+              <item value="-0.294125" />
+              <item value="0" />
+              <item value="0.146484742268041" />
+            </centre_m>
+          </value>
+        </item>
+        <item>
+          <value radius_m="0.0366216667268041" width_m="0.0121237113402062" teeth="20" speedRatio="-1">
+            <centre_m>
+              <item value="-0.294125" />
+              <item value="0" />
+              <item value="0.219727113402062" />
+            </centre_m>
+          </value>
+        </item>
+        <item>
+          <value radius_m="0.0732433334536082" width_m="0.0121237113402062" teeth="40" speedRatio="0.5">
+            <centre_m>
+              <item value="-0.294125" />
+              <item value="0" />
+              <item value="0.329613402061856" />
+            </centre_m>
+          </value>
+        </item>
+      </gears>
+      <shell>
+        <item>
+          <value shape="cylinder" radiusA_m="0.0484923903092783" radiusB_m="0.0484923903092783" roll_rad="0" finish="casting" mount="timingGears">
+            <a_m>
+              <item value="-0.305827586206897" />
+              <item value="0" />
+              <item value="0" />
+            </a_m>
+            <b_m>
+              <item value="-0.282422413793103" />
+              <item value="0" />
+              <item value="0" />
+            </b_m>
+          </value>
+        </item>
+        <item>
+          <value shape="cylinder" radiusA_m="0.0484923903092783" radiusB_m="0.0484923903092783" roll_rad="0" finish="casting" mount="timingGears">
+            <a_m>
+              <item value="-0.305827586206897" />
+              <item value="0" />
+              <item value="0.0732423711340206" />
+            </a_m>
+            <b_m>
+              <item value="-0.282422413793103" />
+              <item value="0" />
+              <item value="0.0732423711340206" />
+            </b_m>
+          </value>
+        </item>
+        <item>
+          <value shape="cylinder" radiusA_m="0.0484923903092783" radiusB_m="0.0484923903092783" roll_rad="0" finish="casting" mount="timingGears">
+            <a_m>
+              <item value="-0.305827586206897" />
+              <item value="0" />
+              <item value="0.146484742268041" />
+            </a_m>
+            <b_m>
+              <item value="-0.282422413793103" />
+              <item value="0" />
+              <item value="0.146484742268041" />
+            </b_m>
+          </value>
+        </item>
+        <item>
+          <value shape="cylinder" radiusA_m="0.0484923903092783" radiusB_m="0.0484923903092783" roll_rad="0" finish="casting" mount="timingGears">
+            <a_m>
+              <item value="-0.305827586206897" />
+              <item value="0" />
+              <item value="0.219727113402062" />
+            </a_m>
+            <b_m>
+              <item value="-0.282422413793103" />
+              <item value="0" />
+              <item value="0.219727113402062" />
+            </b_m>
+          </value>
+        </item>
+        <item>
+          <value shape="cylinder" radiusA_m="0.0851140608247423" radiusB_m="0.0851140608247423" roll_rad="0" finish="casting" mount="timingGears">
+            <a_m>
+              <item value="-0.305827586206897" />
+              <item value="0" />
+              <item value="0.329613402061856" />
+            </a_m>
+            <b_m>
+              <item value="-0.282422413793103" />
+              <item value="0" />
+              <item value="0.329613402061856" />
+            </b_m>
+          </value>
+        </item>
+        <item>
+          <value shape="box" radiusA_m="0" radiusB_m="0" roll_rad="0" finish="casting" mount="block">
+            <a_m>
+              <item value="0" />
+              <item value="0" />
+              <item value="0" />
+            </a_m>
+            <b_m>
+              <item value="0.280862068965517" />
+              <item value="0.0886546391752577" />
+              <item value="0.0795618556701031" />
+            </b_m>
+          </value>
+        </item>
+        <item>
+          <value shape="box" radiusA_m="0" radiusB_m="0" roll_rad="0" finish="dark" mount="block">
+            <a_m>
+              <item value="0" />
+              <item value="0" />
+              <item value="-0.106082474226804" />
+            </a_m>
+            <b_m>
+              <item value="0.202844827586207" />
+              <item value="0.0727422680412371" />
+              <item value="0.0492525773195876" />
+            </b_m>
+          </value>
+        </item>
+        <item>
+          <value shape="box" radiusA_m="0" radiusB_m="0" roll_rad="0" finish="casting" mount="block">
+            <a_m>
+              <item value="0" />
+              <item value="0" />
+              <item value="0.143969072164948" />
+            </a_m>
+            <b_m>
+              <item value="0.276961206896552" />
+              <item value="0.0795618556701031" />
+              <item value="0.0795618556701031" />
+            </b_m>
+          </value>
+        </item>
+        <item>
+          <value shape="box" radiusA_m="0" radiusB_m="0" roll_rad="0" finish="steel" mount="block">
+            <a_m>
+              <item value="0" />
+              <item value="0" />
+              <item value="0.248536082474227" />
+            </a_m>
+            <b_m>
+              <item value="0.276961206896552" />
+              <item value="0.0788041237113402" />
+              <item value="0.026520618556701" />
+            </b_m>
+          </value>
+        </item>
+        <item>
+          <value shape="box" radiusA_m="0" radiusB_m="0" roll_rad="0" finish="dark" mount="block">
+            <a_m>
+              <item value="0" />
+              <item value="0" />
+              <item value="0.307639175257732" />
+            </a_m>
+            <b_m>
+              <item value="0.273060344827586" />
+              <item value="0.0575876288659794" />
+              <item value="0.0378865979381443" />
+            </b_m>
+          </value>
+        </item>
+        <item>
+          <value shape="cylinder" radiusA_m="0.0790079384536082" radiusB_m="0.0790079384536082" roll_rad="0" finish="dark" mount="starter">
+            <a_m>
+              <item value="-0.351623940948276" />
+              <item value="0" />
+              <item value="0" />
+            </a_m>
+            <b_m>
+              <item value="-0.311678676465517" />
+              <item value="0" />
+              <item value="0" />
+            </b_m>
+          </value>
+        </item>
+        <item>
+          <value shape="cylinder" radiusA_m="0.0240458962886598" radiusB_m="0.0240458962886598" roll_rad="0" finish="dark" mount="starter">
+            <a_m>
+              <item value="-0.331651308706897" />
+              <item value="0" />
+              <item value="0" />
+            </a_m>
+            <b_m>
+              <item value="-0.32010474137931" />
+              <item value="0" />
+              <item value="0" />
+            </b_m>
+          </value>
+        </item>
+        <item>
+          <value shape="cylinder" radiusA_m="0.0240458962886598" radiusB_m="0.0240458962886598" roll_rad="0" finish="dark" mount="starter">
+            <a_m>
+              <item value="-0.343822216810345" />
+              <item value="0" />
+              <item value="0" />
+            </a_m>
+            <b_m>
+              <item value="-0.303876936724138" />
+              <item value="0" />
+              <item value="0" />
+            </b_m>
+          </value>
+        </item>
+        <item>
+          <value shape="cylinder" radiusA_m="0.0166701030927835" radiusB_m="0.0166701030927835" roll_rad="0" finish="casting" mount="generatorDrive">
+            <a_m>
+              <item value="-0.245832327586207" />
+              <item value="0.0681958762886598" />
+              <item value="-0.0530412371134021" />
+            </a_m>
+            <b_m>
+              <item value="-0.288741810344828" />
+              <item value="0.0681958762886598" />
+              <item value="-0.0530412371134021" />
+            </b_m>
+          </value>
+        </item>
+      </shell>
+      <electricDevices>
+        <item>
+          <value role="bus">
+            <centre_m>
+              <item value="-0.0936206896551724" />
+              <item value="-0.106082474226804" />
+              <item value="-0.0606185567010309" />
+            </centre_m>
+            <halfSize_m>
+              <item value="0.0312068965517241" />
+              <item value="0.0189432989690722" />
+              <item value="0.026520618556701" />
+            </halfSize_m>
+          </value>
+        </item>
+        <item>
+          <value role="battery">
+            <centre_m>
+              <item value="0.0390086206896552" />
+              <item value="-0.151546391752577" />
+              <item value="-0.151546391752577" />
+            </centre_m>
+            <halfSize_m>
+              <item value="0.0702155172413793" />
+              <item value="0.0454639175257732" />
+              <item value="0.0530412371134021" />
+            </halfSize_m>
+          </value>
+        </item>
+        <item>
+          <value role="groundPower">
+            <centre_m>
+              <item value="0.0390086206896552" />
+              <item value="-0.206103092783505" />
+              <item value="-0.121237113402062" />
+            </centre_m>
+            <halfSize_m>
+              <item value="0.0156034482758621" />
+              <item value="0.00909278350515464" />
+              <item value="0.0151546391752577" />
+            </halfSize_m>
+          </value>
+        </item>
+        <item>
+          <value role="generator">
+            <centre_m>
+              <item value="-0.327750431034483" />
+              <item value="0.0681958762886598" />
+              <item value="-0.0530412371134021" />
+            </centre_m>
+            <halfSize_m>
+              <item value="0.0390086206896552" />
+              <item value="0.026520618556701" />
+              <item value="0.026520618556701" />
+            </halfSize_m>
+          </value>
+        </item>
+        <item>
+          <value role="instruments">
+            <centre_m>
+              <item value="0.0936206896551724" />
+              <item value="0.113659793814433" />
+              <item value="-0.0757731958762887" />
+            </centre_m>
+            <halfSize_m>
+              <item value="0.0234051724137931" />
+              <item value="0.0151546391752577" />
+              <item value="0.0189432989690722" />
+            </halfSize_m>
+          </value>
+        </item>
+        <item>
+          <value role="fuelPump">
+            <centre_m>
+              <item value="-0.0780172413793103" />
+              <item value="-0.166701030927835" />
+              <item value="-0.151546391752577" />
+            </centre_m>
+            <halfSize_m>
+              <item value="0.0234051724137931" />
+              <item value="0.0189432989690722" />
+              <item value="0.0189432989690722" />
+            </halfSize_m>
+          </value>
+        </item>
+        <item>
+          <value role="primingPump">
+            <centre_m>
+              <item value="-0.183340517241379" />
+              <item value="0.0530412371134021" />
+              <item value="-0.0985051546391753" />
+            </centre_m>
+            <halfSize_m>
+              <item value="0.0234051724137931" />
+              <item value="0.0189432989690722" />
+              <item value="0.0189432989690722" />
+            </halfSize_m>
+          </value>
+        </item>
+        <item>
+          <value role="coolantPump">
+            <centre_m>
+              <item value="0.202844827586207" />
+              <item value="-0.0909278350515464" />
+              <item value="-0.0757731958762887" />
+            </centre_m>
+            <halfSize_m>
+              <item value="0.0195043103448276" />
+              <item value="0.0151546391752577" />
+              <item value="0.0151546391752577" />
+            </halfSize_m>
+          </value>
+        </item>
+        <item>
+          <value role="starterMotor">
+            <centre_m>
+              <item value="-0.30434525862069" />
+              <item value="0" />
+              <item value="0" />
+            </centre_m>
+            <halfSize_m>
+              <item value="0.0195043103448276" />
+              <item value="0.0227319587628866" />
+              <item value="0.0227319587628866" />
+            </halfSize_m>
+          </value>
+        </item>
+      </electricDevices>
+      <wires>
+        <item>
+          <value from="1" to="0" crossSection_m2="2.5e-05" fromPin="a" toPin="a">
+            <path_m>
+              <item>
+                <value>
+                  <item value="0.0390086206896552" />
+                  <item value="-0.151546391752577" />
+                  <item value="-0.119721641907217" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.151546391752577" />
+                  <item value="-0.119721641907217" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.119721641907217" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.0447061832938144" />
+                </value>
+              </item>
+            </path_m>
+          </value>
+        </item>
+        <item>
+          <value from="1" to="0" crossSection_m2="2.5e-05" fromPin="b" toPin="b">
+            <path_m>
+              <item>
+                <value>
+                  <item value="0.0390086206896552" />
+                  <item value="-0.151546391752577" />
+                  <item value="-0.183371141597938" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.151546391752577" />
+                  <item value="-0.183371141597938" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.183371141597938" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.0765309248041237" />
+                </value>
+              </item>
+            </path_m>
+          </value>
+        </item>
+        <item>
+          <value from="2" to="0" crossSection_m2="2.5e-05" fromPin="a" toPin="a">
+            <path_m>
+              <item>
+                <value>
+                  <item value="0.0390086206896552" />
+                  <item value="-0.206103092783505" />
+                  <item value="-0.112144329896907" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.206103092783505" />
+                  <item value="-0.112144329896907" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.112144329896907" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.0447061832938144" />
+                </value>
+              </item>
+            </path_m>
+          </value>
+        </item>
+        <item>
+          <value from="2" to="0" crossSection_m2="2.5e-05" fromPin="b" toPin="b">
+            <path_m>
+              <item>
+                <value>
+                  <item value="0.0390086206896552" />
+                  <item value="-0.206103092783505" />
+                  <item value="-0.130329889329897" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.206103092783505" />
+                  <item value="-0.130329889329897" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.130329889329897" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.0765309248041237" />
+                </value>
+              </item>
+            </path_m>
+          </value>
+        </item>
+        <item>
+          <value from="3" to="0" crossSection_m2="1e-05" fromPin="a" toPin="a">
+            <path_m>
+              <item>
+                <value>
+                  <item value="-0.327750431034483" />
+                  <item value="0.0681958762886598" />
+                  <item value="-0.0371288659793814" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="0.0681958762886598" />
+                  <item value="-0.0371288659793814" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.0371288659793814" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.0447061832938144" />
+                </value>
+              </item>
+            </path_m>
+          </value>
+        </item>
+        <item>
+          <value from="3" to="0" crossSection_m2="1e-05" fromPin="b" toPin="b">
+            <path_m>
+              <item>
+                <value>
+                  <item value="-0.327750431034483" />
+                  <item value="0.0681958762886598" />
+                  <item value="-0.0689536127938144" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="0.0681958762886598" />
+                  <item value="-0.0689536127938144" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.0689536127938144" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.0765309248041237" />
+                </value>
+              </item>
+            </path_m>
+          </value>
+        </item>
+        <item>
+          <value from="4" to="0" crossSection_m2="1.5e-06" fromPin="a" toPin="a">
+            <path_m>
+              <item>
+                <value>
+                  <item value="0.0936206896551724" />
+                  <item value="0.113659793814433" />
+                  <item value="-0.0644072164948454" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="0.113659793814433" />
+                  <item value="-0.0644072164948454" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.0644072164948454" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.0447061832938144" />
+                </value>
+              </item>
+            </path_m>
+          </value>
+        </item>
+        <item>
+          <value from="4" to="0" crossSection_m2="1.5e-06" fromPin="b" toPin="b">
+            <path_m>
+              <item>
+                <value>
+                  <item value="0.0936206896551724" />
+                  <item value="0.113659793814433" />
+                  <item value="-0.087139175257732" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="0.113659793814433" />
+                  <item value="-0.087139175257732" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.087139175257732" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.0765309248041237" />
+                </value>
+              </item>
+            </path_m>
+          </value>
+        </item>
+        <item>
+          <value from="5" to="0" crossSection_m2="4e-06" fromPin="a" toPin="a">
+            <path_m>
+              <item>
+                <value>
+                  <item value="-0.0780172413793103" />
+                  <item value="-0.166701030927835" />
+                  <item value="-0.140180412371134" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.166701030927835" />
+                  <item value="-0.140180412371134" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.140180412371134" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.0447061832938144" />
+                </value>
+              </item>
+            </path_m>
+          </value>
+        </item>
+        <item>
+          <value from="5" to="0" crossSection_m2="4e-06" fromPin="b" toPin="b">
+            <path_m>
+              <item>
+                <value>
+                  <item value="-0.0780172413793103" />
+                  <item value="-0.166701030927835" />
+                  <item value="-0.162912371134021" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.166701030927835" />
+                  <item value="-0.162912371134021" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.162912371134021" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.0765309248041237" />
+                </value>
+              </item>
+            </path_m>
+          </value>
+        </item>
+        <item>
+          <value from="6" to="0" crossSection_m2="1e-05" fromPin="a" toPin="a">
+            <path_m>
+              <item>
+                <value>
+                  <item value="-0.183340517241379" />
+                  <item value="0.0530412371134021" />
+                  <item value="-0.0871391714690722" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="0.0530412371134021" />
+                  <item value="-0.0871391714690722" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.0871391714690722" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.0447061832938144" />
+                </value>
+              </item>
+            </path_m>
+          </value>
+        </item>
+        <item>
+          <value from="6" to="0" crossSection_m2="1e-05" fromPin="b" toPin="b">
+            <path_m>
+              <item>
+                <value>
+                  <item value="-0.183340517241379" />
+                  <item value="0.0530412371134021" />
+                  <item value="-0.109871134020619" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="0.0530412371134021" />
+                  <item value="-0.109871134020619" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.109871134020619" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.0765309248041237" />
+                </value>
+              </item>
+            </path_m>
+          </value>
+        </item>
+        <item>
+          <value from="7" to="0" crossSection_m2="6e-06" fromPin="a" toPin="a">
+            <path_m>
+              <item>
+                <value>
+                  <item value="0.202844827586207" />
+                  <item value="-0.0909278350515464" />
+                  <item value="-0.066680412371134" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.0909278350515464" />
+                  <item value="-0.066680412371134" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.066680412371134" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.0447061832938144" />
+                </value>
+              </item>
+            </path_m>
+          </value>
+        </item>
+        <item>
+          <value from="7" to="0" crossSection_m2="6e-06" fromPin="b" toPin="b">
+            <path_m>
+              <item>
+                <value>
+                  <item value="0.202844827586207" />
+                  <item value="-0.0909278350515464" />
+                  <item value="-0.0848659793814433" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.0909278350515464" />
+                  <item value="-0.0848659793814433" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.0848659793814433" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.0765309248041237" />
+                </value>
+              </item>
+            </path_m>
+          </value>
+        </item>
+        <item>
+          <value from="8" to="0" crossSection_m2="1.6e-05" fromPin="a" toPin="a">
+            <path_m>
+              <item>
+                <value>
+                  <item value="-0.30434525862069" />
+                  <item value="0" />
+                  <item value="0.0136391760154639" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="0" />
+                  <item value="0.0136391760154639" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="0.0136391760154639" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.0447061832938144" />
+                </value>
+              </item>
+            </path_m>
+          </value>
+        </item>
+        <item>
+          <value from="8" to="0" crossSection_m2="1.6e-05" fromPin="b" toPin="b">
+            <path_m>
+              <item>
+                <value>
+                  <item value="-0.30434525862069" />
+                  <item value="0" />
+                  <item value="-0.0136391760154639" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="0" />
+                  <item value="-0.0136391760154639" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.0136391760154639" />
+                </value>
+              </item>
+              <item>
+                <value>
+                  <item value="-0.0936206896551724" />
+                  <item value="-0.106082474226804" />
+                  <item value="-0.0765309248041237" />
+                </value>
+              </item>
+            </path_m>
+          </value>
+        </item>
+      </wires>
+    </layout>
+    <drawing />
+  </assembly>
+</engine>

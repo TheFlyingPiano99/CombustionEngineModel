@@ -464,13 +464,22 @@ void main() {
         vec3 face=normalize(camera.eye.xyz-positionAngle.xyz);
         vec3 right=length(face.xy)>.0001 ? normalize(vec3(-face.y,face.x,0)) : vec3(1,0,0);
         float pitch=max(0.,face.z),yaw=positionAngle.w;
-        vec3 delta=right*position.x*sizeTint.x+cross(face,right)*position.z*
-                   (sizeTint.y*length(face.xy)+sizeTint.x*abs(face.z));
+        bool traffic=material.r>=3.;
+        float height=traffic ? sizeTint.y : sizeTint.y*length(face.xy)+sizeTint.x*abs(face.z);
+        vec3 delta=right*position.x*sizeTint.x+cross(face,right)*position.z*height;
         worldPosition=positionAngle.xyz+delta;
         mat2 local=mat2(cos(yaw),sin(yaw),-sin(yaw),cos(yaw));
         worldNormal=vec3(delta.xy*local/sizeTint.x,0);
         surfaceColor=vec4(.5+.5*position.x,.5-.5*position.z,bearing(face.xy,yaw),pitch);
         cardGrid=vec3(local[0],material.r);
+        if(traffic) {
+            // Flat, exact atlas address for both colour and normal/mask.
+            cardGrid.z=abs(sizeTint.w);
+            if(sizeTint.w<0.) {
+                vec2 top=(right.xy*position.x+vec2(-right.y,right.x)*position.z)*local;
+                surfaceColor.xy=.5+.5*vec2(top.x,-top.y);
+            }
+        }
         buildingID=floatBitsToUint(sizeTint.z); // per-vehicle lamp power
         buildingSlot=-6;
         projectVertex();

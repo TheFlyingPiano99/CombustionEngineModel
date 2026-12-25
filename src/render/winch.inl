@@ -37,7 +37,7 @@ std::optional<Winch::Tow>& EngineScene::inbound(Hook v) {
 std::vector<EngineScene::WinchTarget> EngineScene::winchTargets() const {
     std::vector<WinchTarget> result;
     const auto& w=activeWinch();
-    if((!boat.aboard && (!truck.driving || !truckInFrame())) || w.connected()) return result;
+    if((!boat.aboard && (!truck.driving || !truck.hasWinch() || !truckInFrame())) || w.connected()) return result;
     const auto from=winchSource().position;
     const auto add=[&](Hook a) {
         const auto p=winchEndpoint(a).position;
@@ -63,9 +63,14 @@ std::vector<EngineScene::WinchTarget> EngineScene::winchTargets() const {
         if(!pos || std::hypot(pos->x-from.x,pos->y-from.y)>Winch::limit+4) continue;
         const auto& t=truckAt(id);
         if(t.incoming || Winch::vehicle(t.winch.target.kind)) continue;
-        const bool flipped=t.tilt().m[8]<.45f;
-        for(size_t i=0;i<(flipped ? Winch::eyes.size() : 8u);++i)
-            add({Kind::truck,id,Winch::eyes[i]});
+        if(t.hasWinch()) {
+            const bool flipped=t.tilt().m[8]<.45f;
+            for(size_t i=0;i<(flipped ? Winch::eyes.size() : 8u);++i)
+                add({Kind::truck,id,Winch::eyes[i]});
+        } else {
+            for(float end:{-1.f,1.f}) for(float side:{-1.f,1.f})
+                add({Kind::truck,id,{t.spec().centre+end*.48f*t.spec().length,side*.34f*t.spec().width,.35f}});
+        }
     }
     if(!remoteFlight()) for(size_t id=0;id<launches.size();++id) {
         const auto& b=launchAt(id);

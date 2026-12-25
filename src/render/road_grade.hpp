@@ -6,8 +6,8 @@
 #include <span>
 
 namespace terrain {
-// The road is painted on the terrain, not a second mesh laid over it.
-// Sample a *single* rigid cross-section at each station of the mapped way.
+// The valley detector sees both road and rail routes. Only a railway
+// formation may change the DEM. Roads solve grade on the separate sweep.
 // Positions here are in metres (or scaled renderer units), not DEM pixels.
 class RoadGrade {
 public:
@@ -97,7 +97,7 @@ private:
                 const float side=std::abs(Vector2DotProduct(delta,n));
                 const float reach=apron(r,step)+shoulder(step)+.5f*std::hypot(cell.sx,cell.sy);
                 if(side*side+end*end>reach*reach) continue;
-                candidates.push_back(item.id);
+                if(rail) candidates.push_back(item.id);
                 if(side>r+.5f*(cell.sx*std::abs(n.x)+cell.sy*std::abs(n.y)) ||
                    std::abs(end)>r+.5f*(cell.sx*std::abs(n.y)+cell.sy*std::abs(n.x))) continue;
                 if(cell.mapped && std::abs(Vector2DotProduct(cell.normal,n))<.99999f)
@@ -111,11 +111,13 @@ private:
 
 public:
     // Look for overlapping longitudinal approaches on the original DEM.
-    void findValleys(const std::vector<float>& base) {
+    void findValleys(const std::vector<float>& base,bool limitRoadSlope) {
         dips.clear();
         const float unit=scale;
         const int rows=int(base.size())/row;
         for(const auto& cell:cells) {
+            // A dry road can follow the dip when there is no grade cap.
+            if(!cell.rail && !limitRoadSlope) continue;
             if(cell.junction || std::max(cell.sx,cell.sy)>20*unit) continue;
             const auto n=cell.normal;
             const Vector2 axis{n.y,-n.x};
@@ -237,7 +239,7 @@ public:
             const int i=cell.i;
             return locked[i] || locked[i+1] || locked[i+row] || locked[i+row+1];
         });
-        for(const auto& cell:cells) {
+        for(const auto& cell:cells) if(cell.rail) {
             const int i=cell.i;
             for(int k:{i,i+1,i+row,i+row+1}) road[k]=1;
         }

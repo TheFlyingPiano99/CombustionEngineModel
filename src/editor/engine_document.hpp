@@ -85,9 +85,9 @@ namespace engine_document {
     template<class T = float>
     BasicDocument<T> load(const std::filesystem::path& path);
     // Only the order and file names are built in. Never cache a drawing between desk selections.
-    inline constexpr std::array<std::string_view, 11> stockNames{
+    inline constexpr std::array<std::string_view, 14> stockNames{
         "v8", "v12", "two-stroke", "ford-gaa", "allison-v1710-f3r", "continental-r975-c4", "jacobsen-ge12b",
-        "packard-v1650-7", "canal-launch", "danube-t4", "om352"};
+        "packard-v1650-7", "canal-launch", "danube-t4", "om352", "seven", "balilla", "170v"};
     inline Document loadStock(const std::filesystem::path& directory, std::size_t index) {
         return load(directory / (std::string(stockNames.at(index)) + ".xml"));
     }

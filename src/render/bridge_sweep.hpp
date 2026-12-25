@@ -10,6 +10,7 @@ struct Bay {
     size_t panel,path;
     float start,end; // fractions of the original bay (for painted dashes)
     bool cut[2]{};
+    int median=-1; // shared edge of touching stone carriageways
 };
 
 inline auto node(Vector2 p) { return std::pair{std::lround(p.x*100),std::lround(p.y*100)}; }
@@ -71,7 +72,11 @@ inline std::vector<Bay> smoothDecks(std::span<const Panel> panels) {
         float grade=(panel.zb-panel.za)/length,half=.5f*panel.width;
         const int j=next[i+(t==1)];
         if((t==0 || t==1) && j>=0) {
-            grade=.5f*(grade+(t==0 ? -1.f : 1.f)*(z(j^1)-z(j))/Vector2Distance(point(j),point(j^1)));
+            const float other=(t==0 ? -1.f : 1.f)*(z(j^1)-z(j))/Vector2Distance(point(j),point(j^1));
+            // A flat bay next to a climb must stay flat. A centred
+            // tangent there would put a dip below both road levels.
+            grade=grade*other<=0 ? 0.f : std::copysign(
+                std::min(.5f*std::abs(grade+other),3*std::min(std::abs(grade),std::abs(other))),grade);
             half=.5f*(half+.5f*panels[j/2].width);
         }
         return Ring{Vector2Add(origin,Vector2Scale(sum,.5f/radius)),direction(back,front),
@@ -123,6 +128,89 @@ inline std::vector<Bay> smoothDecks(std::span<const Panel> panels) {
 }
 
 inline constexpr float inset=.24f;
+
+// Two halves of a divided road can cross the same stream at slightly
+// different stations. Treat touching, parallel stone sweeps as a single
+// crossing. Clipping their guards bay by bay leaves stubs in the median.
+inline void pairStoneDecks(std::span<Bay> bays,std::span<const Panel> panels) {
+    using Path=std::vector<Bay*>;
+    std::map<size_t,Path> paths;
+    for(auto& bay:bays) if(panels[bay.panel].stone && !panels[bay.panel].rail)
+        paths[bay.path].push_back(&bay);
+    // Never move only part of a sweep: a steel overpass in the middle
+    // of an approach would otherwise split away at its shared rings.
+    for(const auto& bay:bays) if(!panels[bay.panel].stone) paths.erase(bay.path);
+    if(paths.size()<2) return;
+    const auto dot=Vector2DotProduct;
+    const auto pair=[&](Path& a,Path& b) {
+        const auto r=a.front()->deck.a;
+        const auto& s=b.front()->deck.a;
+        if(a.front()->median>=0 || b.front()->median>=0 || std::abs(dot(r.forward,s.forward))<.98f) return;
+        const auto axis=Vector2Normalize(Vector2Add(r.forward,dot(r.forward,s.forward)<0 ?
+                                                   Vector2Negate(s.forward) : s.forward));
+        auto across=normal(axis);
+        if(dot(across,Vector2Subtract(s.p,r.p))<0) across=Vector2Negate(across);
+        const float spacing=dot(across,Vector2Subtract(s.p,r.p));
+        if(spacing<std::max(r.half,s.half) || spacing>r.half+s.half+inset) return;
+        const float seam=.5f*(spacing+r.half-s.half);
+        const auto along=[&](Vector2 p){return dot(axis,Vector2Subtract(p,r.p));};
+        const auto distance=[&](const Ring& v){return seam-dot(across,Vector2Subtract(v.p,r.p));};
+        // Check the whole run, including reversed ramps. Diverging roads,
+        // a real median and a deck on another level keep their own walls.
+        float low=-1e9f,high=1e9f;
+        for(const auto* path:{&a,&b}) {
+            float lo=1e9f,hi=-1e9f;
+            for(const auto* bay:*path) for(const auto& v:{bay->deck.a,bay->deck.b}) {
+                const float side=distance(v)*(path==&a ? 1.f : -1.f);
+                if(std::abs(dot(axis,v.forward))<.97f || side>v.half+inset || side<.65f*v.half) return;
+                lo=std::min(lo,along(v.p));
+                hi=std::max(hi,along(v.p));
+            }
+            low=std::max(low,lo);
+            high=std::min(high,hi);
+        }
+        if(high-low<2) return;
+        // Sample both crowns before changing either. Beyond a staggered
+        // end, carry only the rise needed to keep the approach drivable.
+        std::vector<Strip> profile;
+        for(auto* path:{&a,&b}) for(auto* bay:*path) profile.push_back(bay->deck);
+        const auto top=[&](float x) {
+            float z=-1e9f;
+            for(const auto& [p,q]:profile) {
+                const float u=along(p.p),v=along(q.p);
+                if(std::abs(v-u)<.001f) continue;
+                const float t=std::clamp((x-u)/(v-u),0.f,1.f);
+                z=std::max(z,std::lerp(p.z,q.z,t)-.119f*std::abs(x-std::lerp(u,v,t)));
+            }
+            return z;
+        };
+        for(const auto& [p,q]:profile)
+            if(top(along(p.p))-p.z>1.1f || top(along(q.p))-q.z>1.1f) return;
+        for(auto* path:{&a,&b}) for(auto* bay:*path) {
+            for(auto* v:{&bay->deck.a,&bay->deck.b}) {
+                const auto n=normal(v->forward);
+                const float x=along(v->p),offset=distance(*v)/dot(across,n);
+                bay->median=offset>0;
+                const float shift=.5f*(offset-std::copysign(v->half,offset));
+                v->p=Vector2Add(v->p,Vector2Scale(n,shift));
+                v->half=.5f*(v->half+std::abs(offset));
+                const float z=top(x);
+                if(z>v->z+.001f) v->grade=dot(v->forward,axis)*(top(x+.1f)-top(x-.1f))/.2f;
+                v->z=std::max(v->z,z);
+            }
+        }
+    };
+    std::multimap<std::pair<int,int>,Path*> nearby;
+    for(auto& [id,path]:paths) {
+        const auto p=path.front()->deck.a.p;
+        const int x=int(std::floor(p.x/64)),y=int(std::floor(p.y/64));
+        for(int i=x-1;i<=x+1;++i) for(int j=y-1;j<=y+1;++j) {
+            auto [it,end]=nearby.equal_range({i,j});
+            for(;it!=end;++it) pair(*it->second,path);
+        }
+        nearby.emplace(std::pair{x,y},&path);
+    }
+}
 struct Edge {
     Ring a,b;
     size_t bay;
@@ -178,6 +266,7 @@ inline std::vector<Edge> perimeter(std::span<Bay> bays,std::span<const Panel> pa
         auto& bay=bays[i];
         const auto& panel=panels[bay.panel];
         for(int side:{0,1}) {
+            if(bay.median==side) continue;
             // Orient the entire boundary with pavement on the left.
             const auto edgeRing=[&](Ring r) {
                 if(side) r=r.reverse();

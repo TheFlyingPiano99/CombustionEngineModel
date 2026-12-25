@@ -236,6 +236,7 @@ vec3 transportation(uint start, vec2 p, vec2 rise, float equator, vec3 base, flo
     uint best=0u, bestPriority=0u, record=0u;
     float trackX=0.,trackY=0.,segmentLength=0.;
     float taxiDistance=1e6,crossingEdge=1e6,roadEdge=1e6;
+    bool meshRoads=distance(worldPosition,lighting.roadPatch.xyz)<lighting.roadPatch.w;
     uint crossingRoad=0u;
     vec2 trackDirection=vec2(0.);
     for (uint j=0u; j<(range&255u); ++j) {
@@ -282,6 +283,9 @@ vec3 transportation(uint start, vec2 p, vec2 rise, float equator, vec3 base, flo
             crossingEdge=margin;
             crossingRoad=flags;
         }
+        // Keep the crossing metadata for rails, and the airfield layer.
+        // Suppress *only* road paint inside the resident fine mesh.
+        if(meshRoads && (flags&3328u)==0u) continue;
         if((flags&1024u)!=0u) taxiDistance=min(taxiDistance,dist);
         // A solid surface always wins over a neighboring antialias fringe.
         // Rank road interiors by carriageway width BEFORE distance.
@@ -1170,13 +1174,16 @@ void main() {
     }
     if(scenePass==1u && (buildingSlot==-2 || buildingSlot==-6)) {
         bool objectCard=buildingSlot==-6;
-        int start=buildingStart+(objectCard ? 7+int(cardGrid.z) : 6)*17;
+        bool traffic=objectCard && cardGrid.z>=3.;
+        int start=buildingStart+(objectCard && !traffic ? 7+int(cardGrid.z) : 6)*17;
         Views v=cardViews(start,start+8,surfaceColor.z,surfaceColor.w);
         vec2 uv=surfaceColor.xy,top=.5+.5*vec2(worldNormal.x,-worldNormal.y);
         float lod=objectCard ? clamp(log2(max(.01,128.*length(fwidth(uv)))),1.,3.5) : 2.;
-        vec4 mat=viewPlane(v,0,uv,top,lod);
+        // Never blend different camera angles on a car. Bilinear and mip
+        // filtering stay within a single packed orthographic capture.
+        vec4 mat=traffic ? plantPlane(0,int(cardGrid.z),uv,lod) : viewPlane(v,0,uv,top,lod);
         if(mat.a<.2) discard;
-        vec4 detail=viewPlane(v,1,uv,top,lod)/mat.a;
+        vec4 detail=(traffic ? plantPlane(1,int(cardGrid.z),uv,lod) : viewPlane(v,1,uv,top,lod))/mat.a;
         vec3 local=2.*detail.xyz-1.;
         mat2 rotation=mat2(cardGrid.xy,vec2(-cardGrid.y,cardGrid.x));
         vec3 normal=normalize(vec3(rotation*local.xy,local.z));
@@ -1186,7 +1193,7 @@ void main() {
         float signal;
         if(objectCard) {
             signal=clamp(3.*detail.a*uintBitsToFloat(buildingID),0.,1.);
-            vec3 bulb=cardGrid.z>1.5 ? vec3(1.,.57,.14) :
+            vec3 bulb=cardGrid.z==2. ? vec3(1.,.57,.14) :
                       color.r>2.*color.g ? vec3(1.,.035,.01) : vec3(1.,.83,.5);
             color=mix(color,bulb,signal);
         } else {
@@ -1253,6 +1260,26 @@ void main() {
     }
     vec2 rain=lighting.wetness.xy*(1.-shelter(worldPosition));
     vec2 response=vec2(0.);
+    if(scenePass==0u && paint.a< -3.60 && paint.a> -3.90) {
+        if(distance(worldPosition,lighting.roadPatch.xyz)>=lighting.roadPatch.w) discard;
+        // Signed lateral metres, arc length and half width are interpolated
+        // on the sweep, so dashes turn with it rather than with the map.
+        bool paved=paint.a> -3.69;
+        bool fill=paint.a< -3.81;
+        float width=paint.z;
+        float aa=clamp(.55*fwidth(paint.x),.025,.65);
+        float detail=1.-smoothstep(.2,1.4,max(fwidth(paint.y),aa));
+        vec3 rim=vec3(.48,.43,.35);
+        vec3 tint=paved ? vec3(.24,.25,.26) : fill ? rim : vec3(.43,.34,.23);
+        if(abs(width)>.01) {
+            float dash=abs(mod(paint.y+3.,6.)-3.);
+            float stripe=(1.-smoothstep(1.5-aa,1.5+aa,dash))*(1.-smoothstep(.08,.08+aa,abs(paint.x)));
+            if(paved) tint=mix(tint,vec3(.94,.83,.56),detail*stripe);
+            if(width>0.) tint=mix(tint,rim,smoothstep(width-.30-aa,width-.30+aa,abs(paint.x)));
+        }
+        response=paved ? asphaltRain*rain.x : vec2(.43,.23)*rain.y;
+        paint=vec4(tint,0.);
+    }
     // Separate meshes use the same coating as their mapped counterparts.
     if((scenePass==0u && paint.a==-3.25) ||
        (scenePass==1u && (paint.a==-3.375 || paint.a==-3.5))) {
