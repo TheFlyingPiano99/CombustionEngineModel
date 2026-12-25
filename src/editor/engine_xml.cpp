@@ -81,6 +81,7 @@ namespace {
                         return;
                     } else {
                         if constexpr (reading) {
+                            if (key == "diesel" && !node.child("diesel")) return;
                             if ((key == "densityCompensated" || key == "fullBoost_kPa" || key == "boostDatum_kPa"
                                  || key == "forkBank" || key == "gasWallRate_per_s" || key == "pinionTeeth" || key == "drivenTeeth" || key == "additionalAdvance_rad"
                                  || key == "fullAdvanceThrottle" || key == "permanentDrive" || key == "steamSeparator"

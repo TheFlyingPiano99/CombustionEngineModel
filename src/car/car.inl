@@ -50,6 +50,7 @@ void Car::install(const std::filesystem::path& file) {
         doc.layout.wires.push_back({junction,winch.device,
             {origin,{-.51f,.31f,-.19f},{motor[0],.31f,-.19f},motor},50e-6f,pin,pin});
     engine.reset(new CombustionEngine<float>(doc.assemble(doc.design)));
+    diesel=doc.diesel.has_value();
     disconnectWinch();
     engine->setClutchEngaged(false);
     engine->getDriveshaft()->setPropeller(std::nullopt);
@@ -129,21 +130,21 @@ void Car::park() {
 }
 
 void Car::leave() {
-    // Release the pedals and select neutral. The ignition, lamp switches,
-    // automatic winch brake and both ends of a tow belong to the vehicle.
+    // Release the pedals, not the gear lever, transfer case or handbrake.
+    // A push can back-drive this engine even after the driver gets out.
     coasting=true;
     quietSeconds=0;
     driving=braking=false;
     body.load(fuel,false,winch.paid);
     body.weigh(axles,wheelbase);
-    drive.locked=false;
-    gearbox={};
-    engine->setClutchEngaged(false);
     engine->setStarterEngaged(false);
 }
 
 void Car::parkInPlace() {
     leave();
+    drive.locked=false;
+    gearbox={};
+    engine->setClutchEngaged(false);
     disconnectWinch();
     incoming.reset();
     ignition=lights=false;
@@ -152,6 +153,7 @@ void Car::parkInPlace() {
     for(auto& bulb:bulbs) bulb.current_A=bulb.light=0;
     engine->setBatteryMaster(false);
     engine->setGeneratorField(false);
+    engine->setFuelPumpEnabled(false);
     switchLamps(false);
     engine->getCrankshaft()->setSpeed_rad_s(0);
     for(std::size_t m=0;m<engine->getMagnetoCount();++m) engine->setMagnetoEnabled(m,false);
@@ -590,13 +592,14 @@ void Car::step(float dt,Controls keys,ContactFrame& contactFrame,Vec3 eye,Vec3 p
     const float mismatch=e.getCrankshaft()->getSpeed_rad_s()-ratio*shaftSpeed;
     // The assisted clutch also lifts the accelerator during shifts. Let
     // the driver blip the throttle when holding the clutch manually.
-    float limitRPM=3100; // the last 300 RPM progressively close the throttle
+    // Diesel high idle is governed by its injection pump, not the petrol throttle stop.
+    float limitRPM=diesel ? std::numeric_limits<float>::max() : 3100.f;
     if(clutchAssist && ratio && !keys.clutch && !parking && !e.isClutchEngaged()) {
         const float syncRPM=ratio*shaftSpeed*(60.f/6.2831853f);
         limitRPM=std::min(limitRPM,std::max(1450.f,syncRPM+400.f));
     }
     const float pedal=keys.throttle*std::clamp((limitRPM-rpm)/300,0.f,1.f);
-    const float demand=ignition ? std::max(pedal,std::clamp((720-rpm)*.00032f,0.f,.14f)) : 0;
+    const float demand=!ignition ? 0 : diesel ? pedal : std::max(pedal,std::clamp((720-rpm)*.00032f,0.f,.14f));
     throttle+=(demand-throttle)*dt*10;
     e.setThrottle(throttle);
     e.setStarterEngaged(keys.start && ignition && rpm<450 && intakeDepth<=0);
@@ -705,9 +708,9 @@ void Car::step(float dt,Controls keys,ContactFrame& contactFrame,Vec3 eye,Vec3 p
         const auto f=incoming->worldForce;
         apply(pose*incoming->eye-cg,{c*f.x+s*f.y,c*f.y-s*f.x,f.z});
     }
-    if(!driving && !ignition && !lights && rpm<1 && !winch.connected() &&
+    if(!driving && !ratio && !ignition && !lights && rpm<1 && !winch.connected() &&
        std::ranges::none_of(bulbs,[](const auto& b){return b.light>.001f;})) {
-        // Cold parked vehicles only need the rolling gear.
+        // Only neutral can bypass the cold engine's compression and friction.
         shaft.setSpeed_rad_s(shaftSpeed+dt*shaftTorque/inertia);
     } else {
         e.setDriveshaftExternalTorque_Nm(shaftTorque);
@@ -914,12 +917,11 @@ void Car::step(float dt,Controls keys,ContactFrame& contactFrame,Vec3 eye,Vec3 p
     y=nextY;
 }
 
-bool Car::resolveBarriers(std::span<const Barrier> barriers) {
+Car::Chassis Car::chassisBounds(const linearalgebra::Mat3& pose) const {
     // Bumper to tailboard, including the tray overhang beyond the tires.
     // Project the whole box continuously: never switch collision shapes
     // mid-roll. The authoring origin swings away from a guard as the
     // side of the cab rolls into it.
-    const auto pose=tilt();
     // The full-length box starts at the underframe, not tire contact.
     // Rotating a box down to the road would bury its downhill corner
     // and make the uphill bumper strike piers underneath the deck.
@@ -928,10 +930,73 @@ bool Car::resolveBarriers(std::span<const Barrier> barriers) {
     const auto extent=[&](int row) {
         return 2.97f*std::abs(pose.m[row])+1.08f*std::abs(pose.m[row+3])+.5f*(roof-base)*std::abs(pose.m[row+6]);
     };
-    const planar_contact::Footprint chassis{centreOffset.x,extent(0),extent(1)};
-    const float side=centreOffset.y;
-    const float bottom=body.z+centreOffset.z-extent(2);
-    const float top=body.z+centreOffset.z+extent(2);
+    return {{centreOffset.x,extent(0),extent(1)},centreOffset.y,
+            body.z+centreOffset.z-extent(2),body.z+centreOffset.z+extent(2)};
+}
+
+bool Car::resolveTruck(Car& other) {
+    using namespace planar_contact;
+    if(this==&other || body.mass_kg<=0 || other.body.mass_kg<=0) return false;
+    // Work relative to the first axle datum, even far from the map origin.
+    const auto box=[&](const Car& car) {
+        const auto [shape,side,bottom,top]=car.chassisBounds(car.tilt());
+        const float c=std::cos(car.heading),s=std::sin(car.heading);
+        return Barrier{(car.x-x)+shape.offset*c-side*s,(car.y-y)+shape.offset*s+side*c,
+                       .5f*(bottom+top),c,s,shape.halfLength,shape.halfWidth,.5f*(top-bottom),0};
+    };
+    const auto a=box(*this),b=box(other);
+    const auto hit=deepest(std::span(&b,1),{0,a.halfLength,a.halfWidth},{a.x,a.y},{a.dx,a.dy},
+                           a.z-a.halfHeight,a.z+a.halfHeight);
+    if(hit.depth<=0) return false;
+    const auto point=patchCentre(a,b,hit);
+    const float invA=1/body.mass_kg,invB=1/other.body.mass_kg;
+    // Resolve point velocities, including spin about each actual CG.
+    // The drivetrain is not bolted to the bumper: tire forces spin up
+    // the axles and feed any brake or compression torque back next step.
+    const auto arm=[&](Car& car,const Barrier& box) {
+        const auto cg=car.tilt()*car.body.cg;
+        const auto p=localNormal({point.x-(car.x-x),point.y-(car.y-y)},{box.dx,box.dy});
+        return Vector2{p.x-cg.x,p.y-cg.y};
+    };
+    const auto ra=arm(*this,a),rb=arm(other,b);
+    const auto impulse=[&](Vector2 axis,float low,float high) {
+        const auto u=localNormal(axis,{a.dx,a.dy}),v=localNormal(axis,{b.dx,b.dy});
+        const float ha=ra.x*u.y-ra.y*u.x,hb=rb.x*v.y-rb.y*v.x;
+        const float relative=speed*u.x+sway*u.y+ha*yaw
+                            -(other.speed*v.x+other.sway*v.y+hb*other.yaw);
+        const float inverseMass=invA+invB+ha*ha/body.inertia.z+hb*hb/other.body.inertia.z;
+        const float j=std::clamp(-relative/inverseMass,low,high);
+        speed+=u.x*j*invA;
+        sway+=u.y*j*invA;
+        yaw+=ha*j/body.inertia.z;
+        other.speed-=v.x*j*invB;
+        other.sway-=v.y*j*invB;
+        other.yaw-=hb*j/other.body.inertia.z;
+        return j;
+    };
+    const auto n=hit.normal;
+    const float normal=impulse(n,0,std::numeric_limits<float>::max());
+    if(normal>0) impulse({-n.y,n.x},-.18f*normal,.18f*normal);
+
+    // Split overlap by inverse mass without adding any rebound velocity.
+    const float overlap=std::clamp(hit.depth-.001f,0.f,.25f);
+    if(normal==0 && overlap==0) return false;
+    const auto move=[&](Car& car,float weight) {
+        car.x+=n.x*weight*overlap;
+        car.y+=n.y*weight*overlap;
+        if(!car.driving && !car.coasting) {
+            car.coasting=true;
+            car.quietSeconds=0;
+        }
+    };
+    move(*this,invA/(invA+invB));
+    move(other,-invB/(invA+invB));
+    return true;
+}
+
+bool Car::resolveBarriers(std::span<const Barrier> barriers) {
+    const auto pose=tilt();
+    const auto [chassis,side,bottom,top]=chassisBounds(pose);
     const Vector2 forward{std::cos(heading),std::sin(heading)};
     // A second wall may become active after separating from the first.
     for(int pass=0;pass<3;++pass) {

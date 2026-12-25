@@ -13,6 +13,7 @@ namespace workshop {
 class PocketCompass {
 public:
     void toggle() { raised = !raised; }
+    bool isRaised() const { return raised; }
     bool visible() const { return travel > 0; }
     float lift() const { return travel * travel * (3 - 2 * travel); }
     float lid() const {

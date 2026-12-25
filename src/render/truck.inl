@@ -130,7 +130,7 @@ Car::WaterEnvironment EngineScene::truckWater() {
 
 void EngineScene::advanceTruck(float seconds,Car::Controls keys) {
     if(!truck.driving || !truckInFrame() || (activeTruck && terrainGrid.empty())) return;
-    advancePair({Kind::truck,activeTruck},seconds,keys);
+    advanceTraffic(seconds,observer,true,keys);
 }
 
 void EngineScene::stepTruck(size_t id,float seconds,Car::Controls keys) {
@@ -149,7 +149,7 @@ void EngineScene::stepTruck(size_t id,float seconds,Car::Controls keys) {
             t.winch.translate({dx,dy,t.body.z-beforeZ});
         }
     }
-    refreshBarriers({t.x,t.y},false,id);
+    refreshBarriers({t.x,t.y},false);
     const auto air=weather.valid ? weather.atmosphere() : Atmosphere{};
     const auto water=truckWater();
     const float before=t.time;
@@ -160,13 +160,16 @@ void EngineScene::stepTruck(size_t id,float seconds,Car::Controls keys) {
     t.advance(seconds,keys,surface,air,&water,barriers,tracks.nearby({t.x,t.y}),paired ? &tow : nullptr);
     if(paired && tow.elapsed>0 && inbound(target)) inbound(target)->worldForce=tow.impulse*(1/tow.elapsed);
     if(target.kind!=Kind::none) finishLine(t.winch,target);
-    if(!t.driving) {
-        t.parkedClearance=t.body.z-surface(t.x,t.y).height;
-        if(id) fleet[id].site=locationAt(meters(t.x,t.y,t.body.z));
-        fleet[id].mesh.clear();
-    }
+    if(!t.driving) rememberParkedTruck(id);
     shakeTree(t.vegetationImpact);
     if(id==activeTruck && t.time>before) advanceTruckExhaust(t.time-before);
+}
+
+void EngineScene::rememberParkedTruck(size_t id) {
+    auto& t=truckAt(id);
+    t.parkedClearance=t.body.z-truckSurface(t.x,t.y,t.body.z).height;
+    if(id) fleet[id].site=locationAt(meters(t.x,t.y,t.body.z));
+    fleet[id].mesh.clear();
 }
 
 Matrix EngineScene::ShadowBeam::shadowMatrix(bool relative) const {
@@ -178,6 +181,36 @@ Matrix EngineScene::ShadowBeam::shadowMatrix(bool relative) const {
 
 #include "render/truck_coachwork.inl"
 #include "render/winch_drum.inl"
+
+static Vector3 lensTint(Car::Lamp kind) {
+    if(kind==Car::Lamp::head) return {1,.81f,.49f};
+    if(kind==Car::Lamp::reverse) return {1,.90f,.71f};
+    return {1,.023f,.009f};
+}
+
+void EngineScene::collectTruckLights(const Car& t) {
+    const auto attitude=truckAttitude(t);
+    VehicleLights rig{meters(t.x,t.y,t.body.z)};
+    for(const auto& bulb:t.bulbs) {
+        if(bulb.light<.003f) continue;
+        const bool front=bulb.kind==Car::Lamp::head;
+        const bool reverse=bulb.kind==Car::Lamp::reverse;
+        const bool tail=bulb.kind==Car::Lamp::tail;
+        const Vector3 outward{front?1.f:-1.f,0,0};
+        const auto axis=Vector3Normalize(Vector3Add(outward,{0,0,front?-.085f:reverse?-.25f:-.12f}));
+        const Vector3 lens{bulb.lens[0],bulb.lens[1],bulb.lens[2]};
+        const auto origin=Vector3Add(lens,Vector3Scale(outward,.025f));
+        const float intensity=front?6.f:reverse?2.45f:tail?.38f:1.75f;
+        const float reach=(front?48.f:reverse?12.f:tail?4.f:7.f)*unitsPerMeter;
+        rig.radius=std::max(rig.radius,reach+Vector3Length(origin)*unitsPerMeter);
+        rig.faces[rig.count++]={
+            Vector3Add(rig.center,Vector3Scale(Vector3Transform(origin,attitude),unitsPerMeter)),
+            Vector3Transform(axis,attitude),Vector3Transform({0,0,1},attitude),
+            Vector3Scale(lensTint(bulb.kind),intensity*bulb.light),reach,
+            (front?29.f:reverse?50.f:65.f)*DEG2RAD,front,{}};
+    }
+    lighting.addVehicle(rig);
+}
 
 void EngineScene::buildTruck(Mesh& mesh,const Car& t,Mesh& panes,bool portrait) {
     const auto& b=t.body;
@@ -214,47 +247,41 @@ void EngineScene::buildTruck(Mesh& mesh,const Car& t,Mesh& panes,bool portrait) 
         const Vector3 outward{front?1.f:-1.f,0,0};
         const Vector3 socket=Vector3Subtract(face,Vector3Scale(outward,.026f));
         if(front) bar(Vector3Subtract(face,{.226f,0,0}),socket,.147f,iron,18);
-        const Vector3 tint=front ? Vector3{1,.81f,.49f} : reverse ? Vector3{1,.90f,.71f} : Vector3{1,.023f,.009f};
+        const auto tint=lensTint(bulb.kind);
         const float glow=portrait ? 0.f : std::min(1.f,bulb.light*(tail?.24f:.82f));
         const auto glassColor=Vector3Scale(tint,((front||reverse)?.52f:.33f)+.67f*glow);
         bar(socket,face,front?.123f:.059f,{glassColor.x,glassColor.y,glassColor.z,portrait && (front || tail) ? -18.f : glow},16);
-        if(portrait || !beamTruck || &truckAt(*beamTruck)!=&t || bulb.light<.003f) continue;
-        const auto axis=Vector3Normalize(Vector3Add(outward,{0,0,front?-.085f:reverse?-.25f:-.12f}));
-        const auto origin=Vector3Add(face,Vector3Scale(outward,.025f));
-        const float intensity=front?6.f:reverse?2.45f:tail?.38f:1.75f;
-        // Fixed slots keep every independent shadow camera in its own tile
-        // even while another filament is fading out.
-        const float side=face.y>0?0.f:1.f;
-        const Vector4 tile=front ? Vector4{1536,512*side,512,0}
-            : Vector4{1536+256*side,tail?1024.f:reverse?1536.f:1280.f,256,0};
-        lighting.beams.push_back({
-            Vector3Add(meters(t.x,t.y,t.body.z),Vector3Scale(Vector3Transform(origin,attitude),unitsPerMeter)),
-            Vector3Transform(axis,attitude),Vector3Transform({0,0,1},attitude),
-            Vector3Scale(tint,intensity*bulb.light),
-            (front?48.f:reverse?12.f:tail?4.f:7.f)*unitsPerMeter,
-            (front?29.f:reverse?50.f:65.f)*DEG2RAD,front,tile});
     }
-    // The intake and two heads ride on the engine solver's elastic pose.
+    // The intake, heads and manifolds ride on the engine solver's elastic pose.
     auto motor=[&](Vector3 v) {
         const auto& a=t.mount.orientation_rad;
         const auto& p=t.mount.position_m;
         return Vector3Add({Car::engineX+p[0],p[1],Car::engineZ+p[2]},
                           Vector3Transform(v,MatrixRotateXYZ({a[0],a[1],a[2]})));
     };
-    box(mesh,motor({}),{.39f,.23f,.23f},casting);
-    bar(motor({0,0,.21f}),motor({0,0,Car::intakeZ-Car::engineZ}),.067f,iron);
+    // Keep the installed drawing's cylinder arrangement and collector routes
+    // even in the simplified under-bonnet mesh.
+    if(t.engine) {
+        const auto layout=t.engine->getEngineLayout();
+        const auto point=[&](const LayoutPoint<float>& p){return motor({p[0],p[1],p[2]});};
+        box(mesh,motor({}),{.36f,.118f,.11f},casting);
+        for(const auto& c:layout->cylinders) {
+            const auto rotation=MatrixRotateX(-c.bankAngle_rad);
+            const float head=c.headDistance_m();
+            box(mesh,point(c.point(.5f*head)),{.61f*c.bore_m,.105f,.5f*head},casting,rotation);
+            box(mesh,point(c.point(head+.035f)),{.61f*c.bore_m,.095f,.035f},iron,rotation);
+        }
+        for(const auto& route:layout->pipes) {
+            if(!isGasPipe(route.role) && route.role!=PipeRole::fuelSupply) continue;
+            for(size_t j=1;j<route.path_m.size();++j)
+                bar(point(route.path_m[j-1]),point(route.path_m[j]),.5f*route.diameter_m,steel);
+        }
+    }
     for(int i=0;i<2;++i) {
-        float side=i?1.f:-1.f;
-        box(mesh,motor({0,side*.21f,.206f}),{.354f,.132f,.115f},iron,MatrixRotateX(-side*.785f));
         auto port=t.collectors[i];
         Vector3 from=motor({port[0],port[1],port[2]});
         const auto rim=tailpipeRim(i);
         Vector3 elbow{.79f,rim.y,rim.z};
-        for(int j=0;j<4;++j) {
-            float x=-.22f+.144f*j;
-            bar(motor({x,side*.246f,.19f}),motor({x,port[1],port[2]}),.026f,steel);
-        }
-        bar(motor({.245f,port[1],port[2]}),from,.036f,steel);
         bar(from,elbow,.035f,steel);
         bar(elbow,rim,tailpipeRadius,steel);
         bar({-.47f,elbow.y,elbow.z},{-1.23f,elbow.y,elbow.z},.093f,iron);

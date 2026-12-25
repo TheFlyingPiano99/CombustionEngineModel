@@ -2,6 +2,7 @@
 #include "engine/engine_scene_state.hpp"
 #include "workshop/canal_water.hpp"
 #include "workshop/launch_hull.hpp"
+#include "workshop/launch_bed.hpp"
 #include "workshop/boat_rig.hpp"
 #include <filesystem>
 #include <memory>
@@ -36,11 +37,13 @@ struct FishingBoat {
         bool pull = false, kill = false, paddle = false, backPaddle = false;
         int winch=0;
         bool lamp=false;
+        int mooring=0, anchor=0; // held: +1 haul in, -1 let out
     };
     float x = dockX, y = 0, heading = 1.5707963f, speed = 0, yaw = 0;
     float tilt = .14f, steer = 0, throttle = 0, rpm = 0, spin = 0, pull = 0, time = 0;
     bool aboard = false, ignition = false, adrift = false;
     bool lantern=true,secured=false;
+    bool aground=false;
     BoatRig rig;
     std::optional<Winch::Tow> tow;
     struct DeckLoad { Winch::Vec3 eye,worldForce; };
@@ -57,7 +60,7 @@ struct FishingBoat {
     void install(const engine_document::BasicDocument<float>& document);
     void updateWeather(double seconds,std::optional<Breeze> measured={});
     void board();
-    void advance(float dt, Controls keys);
+    void advance(float dt, Controls keys,const LaunchBed* bed=nullptr);
     // Motor-local +X runs down the shaft, aft. The elastic block pose
     // moves the complete long-tail assembly relative to its swivel.
     Matrix motorRotation() const;
@@ -75,7 +78,8 @@ private:
     Vector2 travelRemainder{};
     Matrix swivel() const;
     void weigh();
-    void stepHull(float dt, float paddle);
+    void stepHull(float dt, float paddle,const LaunchBed* bed);
+    void groundContact(float dt,const LaunchBed& bed,Vector3 inverseMass,Vector3 inverseInertia);
     struct Reaction { Vector2 position, impulse; float volume=0; };
     std::vector<Reaction> reactions;
     struct Motor;

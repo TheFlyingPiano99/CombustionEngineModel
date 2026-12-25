@@ -219,13 +219,14 @@ struct ReductionGearLayout {
     T ratio() const { return pinionTeeth ? T(drivenTeeth) / pinionTeeth : T(1) + ringRadius_m / sunRadius_m; }
 };
 
-enum class VesselRole { oilTank, oilPump, oilCooler, coolantPump, radiator, headerTank, carburettor, fuelPump };
+enum class VesselRole { oilTank, oilPump, oilCooler, coolantPump, radiator, headerTank, carburettor, fuelPump, injectionPump };
 
 inline engine_components::Hardware hardwareOf(VesselRole role) {
     using namespace engine_components;
     switch (role) {
     case VesselRole::oilPump: return Pump{Pump::Drive::shaft, Pump::Fluid::oil};
     case VesselRole::coolantPump: return Pump{Pump::Drive::shaft, Pump::Fluid::coolant};
+    case VesselRole::injectionPump: return Pump::symbol;
     case VesselRole::fuelPump: return Pump{Pump::Drive::shaft, Pump::Fluid::fuel};
     case VesselRole::oilTank: case VesselRole::headerTank: return Symbol::reservoir;
     case VesselRole::oilCooler: case VesselRole::radiator: return Symbol::exchanger;
@@ -559,7 +560,9 @@ struct FuelSupplyRoutes {
 template<class T>
 std::optional<FuelSupplyRoutes<T>> fuelSupplyRoutes(const EngineLayout<T>& layout) {
     const auto pump = std::ranges::find(layout.vessels, VesselRole::fuelPump, &VesselLayout<T>::role);
-    const auto bowl = std::ranges::find(layout.vessels, VesselRole::carburettor, &VesselLayout<T>::role);
+    const auto bowl = std::ranges::find_if(layout.vessels, [](const auto& vessel) {
+        return vessel.role == VesselRole::carburettor || vessel.role == VesselRole::injectionPump;
+    });
     if (pump == layout.vessels.end() || bowl == layout.vessels.end()) {
         return std::nullopt;
     }

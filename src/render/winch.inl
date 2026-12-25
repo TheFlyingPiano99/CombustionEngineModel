@@ -75,6 +75,27 @@ std::vector<EngineScene::WinchTarget> EngineScene::winchTargets() const {
     return result;
 }
 
+std::optional<Winch::Anchor> EngineScene::pickWinchAnchor(Vector3 eye,Vector3 direction) const {
+    const auto ray=Vector3Normalize(direction);
+    const auto hit=pickOtherVehicle(eye,ray);
+    if(!hit) return {};
+    const auto point=Vector3Add(eye,Vector3Scale(ray,hit->distance));
+    const auto kind=hit->target==FlightTarget::boat ? Kind::boat : Kind::truck;
+    // Truck and launch slots are independent. Snap only to reachable eyes
+    // on the actual hull/chassis hit, never to a neighbouring vehicle.
+    std::optional<Hook> closest;
+    float best=std::numeric_limits<float>::infinity();
+    for(const auto& marker:winchTargets()) {
+        if(marker.anchor.kind!=kind || marker.anchor.id!=hit->truckId) continue;
+        const float d=Vector3DistanceSqr(point,marker.position);
+        if(d<best) {
+            closest=marker.anchor;
+            best=d;
+        }
+    }
+    return closest;
+}
+
 bool EngineScene::connectWinch(Hook a) {
     const Hook owner=boat.aboard ? Hook{Kind::boat,activeLaunch} : Hook{Kind::truck,activeTruck};
     auto& w=drumFor(owner);

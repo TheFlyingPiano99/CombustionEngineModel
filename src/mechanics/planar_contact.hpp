@@ -107,6 +107,32 @@ inline Vector2 localNormal(Vector2 n,Vector2 forward) {
     return {Vector2DotProduct(n,forward),n.y*forward.x-n.x*forward.y};
 }
 
+// Clip the common contact plane to both footprints. Use the middle of
+// the resulting patch, not an arbitrary bumper corner: a straight push
+// should not alternate between left and right yaw impulses.
+inline Vector2 patchCentre(const Barrier& a,const Barrier& b,Contact hit) {
+    const auto n=hit.normal;
+    const Vector2 t{-n.y,n.x};
+    const auto local=localNormal(n,{a.dx,a.dy});
+    const float radius=a.halfLength*std::abs(local.x)+a.halfWidth*std::abs(local.y);
+    const Vector2 plane=Vector2Add({a.x,a.y},Vector2Scale(n,hit.depth*.5f-radius));
+    float lo=-std::numeric_limits<float>::max(),hi=-lo;
+    for(const auto* box:{&a,&b}) {
+        const Vector2 forward{box->dx,box->dy};
+        const auto p=localNormal({plane.x-box->x,plane.y-box->y},forward);
+        const auto d=localNormal(t,forward);
+        const auto clip=[&](float x,float dx,float half) {
+            if(std::abs(dx)<1e-6f) return;
+            const float centre=-x/dx,span=(half+.003f)/std::abs(dx);
+            lo=std::max(lo,centre-span);
+            hi=std::min(hi,centre+span);
+        };
+        clip(p.x,d.x,box->halfLength);
+        clip(p.y,d.y,box->halfWidth);
+    }
+    return Vector2Add(plane,Vector2Scale(t,.5f*(lo+hi)));
+}
+
 inline float lever(Footprint body,Vector2 n) {
     const float x=body.offset-std::copysign(body.halfLength,n.x);
     const float y=-std::copysign(body.halfWidth,n.y);

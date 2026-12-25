@@ -1,3 +1,34 @@
+// The hangar owns a permanent pile on the bank side of the berth, even
+// without streamed buildings. Sample the water under the hull, not the bank.
+Winch::Vec3 EngineScene::hangarPost() const {
+    const float x=boatDatumX()+Launch::dockX;
+    return {x-2.f,-.55f,launchWaterline(meters(x,0,0))/unitsPerMeter+.87f};
+}
+
+void EngineScene::prepareHangarLaunch() {
+    if(remoteFlight() || sailingFrame || launches.front().distant) return;
+    auto& b=launchAt(0);
+    // Only the stock boat in its initial idle pose. Leaving the helm sets
+    // adrift, so casting off and returning to the berth never re-ties it.
+    if(!b.layout || b.aboard || b.adrift || b.tow || b.x!=Launch::dockX || b.y!=0) return;
+    // Due north runs into the Budapest bank; depart along the channel.
+    if(getWorkshopLocationIndex()==0) b.heading=60.f*DEG2RAD;
+    const auto post=hangarPost();
+    auto& rope=b.rig.mooring;
+    if(rope.deployed()) {
+        // The first terrain tile can replace the provisional water level.
+        // Move the entire idle line with it, without introducing tension.
+        const auto delta=post-rope.goal;
+        if(length(delta)<.001f) return;
+        rope.line.translate(delta);
+        rope.tip=rope.goal=post;
+    } else {
+        constexpr auto cleat=workshop::BoatRig::eyes[3]; // port quarter
+        rope.tie(boatEye(b,cleat),cleat,post);
+    }
+    postCentre.reset();
+}
+
 // The shore probe runs on streamed residential-sized footprints, not on
 // every map pixel. A post needs both a dry bank and a mapped river cell.
 void EngineScene::buildMoorings(Mesh& mesh) {
@@ -7,6 +38,21 @@ void EngineScene::buildMoorings(Mesh& mesh) {
         posts.clear();
         postCentre=here;
         postRevision=terrainGeneration;
+        // Reject inland homes with one query against the tile's packed
+        // water rows. Do the finer bank search only near water or a seam.
+        const auto inland=[&](Vector2 p,float reach) {
+            const auto geo=locationAt(meters(p.x,p.y,0));
+            const auto key=world::tileFor(geo,13);
+            const auto& map=mapWindow[world::MapTile::slot(key)];
+            if(!map || map->key!=key || map->cover.empty()) return true;
+            const auto uv=world::tileUv(key,geo);
+            constexpr int n=world::MapTile::side;
+            const float cell=float(world::DepthTile::circumference*std::cos(geo.latitude_deg*std::numbers::pi/180)
+                                   /(world::tileSide(key.zoom)*n));
+            const int r=2+int(reach/std::max(.1f,cell)),x=int(uv[0]*n),y=int(uv[1]*n);
+            if(x<r || y<r || x+r>=n || y+r>=n) return false;
+            return map->flowing.empty() || map->waterIn(x-r,y-r,x+r,y+r)<0;
+        };
         const auto river=[&](Vector2 p) {
             const auto geo=locationAt(meters(p.x,p.y,0));
             const auto key=world::tileFor(geo,13);
@@ -25,7 +71,8 @@ void EngineScene::buildMoorings(Mesh& mesh) {
                 if(use!=architecture::Use::house && use!=architecture::Use::apartments) continue;
                 const Vector2 centre{p.x/u,p.y/u};
                 if(Vector2DistanceSqr(centre,here)>185*185 || s.w<0 || s.x>22*u || s.y>14*u ||
-                   s.z<2*u || s.z>21*u || mappedWater(centre.x,centre.y).value_or(true)) continue;
+                   s.z<2*u || s.z>21*u || inland(centre,22+std::hypot(s.x,s.y)/u) ||
+                   mappedWater(centre.x,centre.y).value_or(true)) continue;
                 // At most one pile per house, within 18 m of its wall.
                 std::optional<Vector2> best;
                 float closest=18;
@@ -66,8 +113,10 @@ void EngineScene::buildMoorings(Mesh& mesh) {
             for(auto& q:posts) if(std::hypot(q.x-p.x,q.y-p.y)<2) { q=p; return; }
             posts.push_back(p);
         };
+        if(!remoteFlight() && !sailingFrame && launchAt(0).layout) keep(hangarPost());
         const auto pinned=[&](const Winch& w) { if(w.target.kind==Kind::post) keep(w.target.point); };
-        for(size_t id=0;id<fleet.size();++id) pinned(truckAt(id).winch);
+        for(size_t id=0;id<fleet.size();++id)
+            if(truckLocal(id)) pinned(truckAt(id).winch);
         for(size_t id=0;id<launches.size();++id) {
             if(launches[id].distant || remoteFlight()) continue;
             const auto& rig=launchAt(id).rig;
@@ -77,6 +126,7 @@ void EngineScene::buildMoorings(Mesh& mesh) {
     }
     for(auto p:posts) {
         const auto at=[&](float z){return meters(p.x,p.y,p.z+z);};
+        if(Vector3Distance(observer,at(0))>180*u) continue;
         const float depth=waterDepthAt(at(0));
         tube(mesh,at(-1.1f-depth),at(.24f),.15f*u,.118f*u,{.34f,.19f,.087f,0},true,10);
         tube(mesh,at(.24f),at(.26f),.118f*u,.095f*u,{.64f,.43f,.23f,0},true,10);
@@ -130,10 +180,12 @@ bool EngineScene::toggleAnchor() {
     if(!(depth>0)) return false;
     goal.z=terrainHeightAt(p)/unitsPerMeter-depth+.13f;
     rope.start(from,eye,goal,false);
+    // Clear the stem before the anchor starts descending past the hull.
+    rope.velocity+=Winch::Vec3{1.6f*std::cos(boat.heading),1.6f*std::sin(boat.heading),0};
     return true;
 }
 
-void EngineScene::stepRig(Launch& b,float dt,int winding) {
+void EngineScene::stepRig(Launch& b,float dt,const Launch::Controls& controls) {
     using Rig=workshop::BoatRig;
     auto& rig=b.rig;
     b.lines={};
@@ -154,7 +206,7 @@ void EngineScene::stepRig(Launch& b,float dt,int winding) {
                                         {to.position+to.velocity*elapsed,to.velocity});
             impulse.source+=pull.source*h;
             impulse.other+=pull.other*h;
-            rig.motor(h,winding);
+            rig.motor(h,controls.winch);
             elapsed+=h;
         }
         b.lines[0]={Rig::roller,impulse.source*(1/dt)};
@@ -170,7 +222,8 @@ void EngineScene::stepRig(Launch& b,float dt,int winding) {
             if(depth>0) rope->goal.z=terrainHeightAt(p)/unitsPerMeter-depth+.13f;
         }
         const auto eye=rope->eye;
-        const auto force=rope->step(dt,boatEye(b,eye),hook,{flow.x,flow.y,0});
+        const auto force=rope->step(dt,boatEye(b,eye),hook,{flow.x,flow.y,0},
+                                    hook ? controls.mooring : controls.anchor);
         b.lines[hook ? 2 : 1]={eye,force};
     }
 }

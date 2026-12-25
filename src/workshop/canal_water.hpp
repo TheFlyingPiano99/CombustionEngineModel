@@ -130,6 +130,8 @@ public:
         updateIncident();
     }
 
+    bool hasBanks() const { return bounded; }
+
     // Sample the signed map mask more finely than a map texel without
     // projecting every 25 cm cell to geodetic coordinates each frame.
     void setBanks(const auto& coverage) {

@@ -99,6 +99,7 @@ namespace detail {
         case VesselRole::coolantPump: return "coolant pump";
         case VesselRole::radiator: return "radiator";
         case VesselRole::headerTank: return "header tank";
+        case VesselRole::injectionPump: return "injection pump";
         case VesselRole::carburettor: return "carburettor";
         }
         return "vessel";

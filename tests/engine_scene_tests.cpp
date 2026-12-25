@@ -371,6 +371,90 @@ namespace {
                 "Shock overload parts the line once and opens the motor circuit");
     }
 
+    void checkTruckPush(const std::filesystem::path& file) {
+        const auto dry=[](float,float){return Car::Ground{0,0,true};};
+        const auto push=[&](int gear,bool brake) {
+            Car rear,front;
+            rear.install(file);
+            front.install(file);
+            rear.board();
+            front.board();
+            rear.heading=front.heading=0;
+            rear.x=0; front.x=5.93f;
+            rear.parking=false;
+            front.parking=brake;
+            if(gear) {
+                front.gearbox.currentGear=gear;
+                front.engine->setTransmissionGearRatio(front.gearbox.ratio(false));
+                front.gearbox.clutchEngagement=1;
+                front.engine->setClutchEngaged(true);
+            }
+            front.leave();
+            require(front.gearbox.currentGear==gear && front.parking==brake,
+                    "Changing drivers must preserve the gear and handbrake");
+            rear.speed=4;
+            const float p=rear.speed*rear.body.mass_kg;
+            require(rear.resolveTruck(front) && front.speed>1.8f && rear.speed<2.2f &&
+                    std::abs(rear.speed*rear.body.mass_kg+front.speed*front.body.mass_kg-p)<.01f &&
+                    std::abs(front.yaw)<.03f,"Bumpers share momentum without a sideways kick");
+            const float start=front.x;
+            for(int i=0;i<80;++i) {
+                rear.advance(.008f,{},dry);
+                front.advance(.008f,{},dry);
+                rear.resolveTruck(front);
+                require(front.x-rear.x>5.85f && std::abs(front.yaw)<.1f,"Stable sustained bumper contact");
+            }
+            if(gear) require(front.engine->isClutchEngaged() &&
+                std::abs(front.engine->getCrankshaft()->getSpeed_rad_s()-
+                         front.gearbox.ratio(false)*front.engine->getDriveshaft()->getSpeed_rad_s())<.01f,
+                "A push back-drives an unattended truck's crankshaft");
+            return front.x-start;
+        };
+        const float neutral=push(0,false),first=push(1,false),braked=push(0,true);
+        std::cout<<"Push travel: neutral "<<neutral<<" first "<<first<<" braked "<<braked<<std::endl;
+        require(neutral>1 && first>0 && first<neutral && braked>0 && braked<neutral,
+                "Neutral rolls farther than compression or brake-limited sliding");
+
+        Car a,b;
+        a.install(file); b.install(file);
+        a.heading=b.heading=0;
+        a.x=0; b.x=5.93f; b.y=.95f;
+        a.speed=3;
+        b.translateGround(4);
+        require(!a.resolveTruck(b),"No impact between overpass and ground");
+        b.translateGround(-4);
+        require(a.resolveTruck(b) && b.coasting && b.speed>0 && std::abs(b.yaw)>.05f,
+                "Off-centre push wakes and turns a sleeping truck");
+        a.x=0; b.x=5.93f;
+        a.speed=-2; b.speed=a.yaw=b.yaw=0;
+        require(a.resolveTruck(b) && a.speed==-2 && b.speed==0,"Separating bumpers must not stick");
+        b.x=.5f; b.y=2.15f;
+        a.speed=5; a.sway=.25f; b.sway=0;
+        require(a.resolveTruck(b) && b.sway>.06f && a.speed-b.speed>4.8f,
+                "A glancing sideswipe transfers normal momentum without grabbing the other truck");
+
+        for(auto* car:{&a,&b}) {
+            car->park();
+            car->heading=car->y=0;
+            car->settle(0);
+            car->parking=false;
+            car->leave();
+        }
+        a.x=0; b.x=5.94f;
+        for(int i=0;i<200;++i) {
+            const float previous=b.speed;
+            // A steady 2.7 kN shove from rest, not an impact at road speed.
+            a.speed+=.008f*2700/a.body.mass_kg;
+            a.advance(.008f,{},dry);
+            b.advance(.008f,{},dry);
+            a.resolveTruck(b);
+            require(std::abs(b.speed-previous)<.03f && b.speed>-.01f && b.x-a.x>5.9f,
+                    "Gentle sustained pressure must not chatter or interpenetrate");
+        }
+        require(b.x>6.25f && b.axles[0].wheels[0].omega>.5f,
+                "A slow neutral push rolls the wheels rather than sliding a frozen body");
+    }
+
     void checkTruckBalance(const std::filesystem::path& file) {
         const auto dry=[](float,float){return Car::Ground{0,0,true};};
         Car t;
@@ -1762,7 +1846,7 @@ int main(int argc, char** argv) try {
             b.path_m.front()[1]>.01f && b.path_m.front()[1]<.02f,"Elbow must replace both square ends");
     auto scene = std::make_unique<EngineScene>();
     scene->boat.install(std::filesystem::path(argv[1]) / "canal-launch.xml");
-    scene->truck.install(std::filesystem::path(argv[1])/"danube-t4.xml");
+    scene->truck.install(std::filesystem::path(argv[1])/Car::stockDrawing);
     {
         // Sample widely spaced sites, including negative coordinates. Pool
         // margins are continuous, so count fractional coverage, not pixels.
@@ -1820,6 +1904,7 @@ int main(int argc, char** argv) try {
     }
     checkVehicleMass();
     checkWinch(std::filesystem::path(argv[1])/"danube-t4.xml");
+    checkTruckPush(std::filesystem::path(argv[1])/Car::stockDrawing);
     checkTruckBalance(std::filesystem::path(argv[1])/"danube-t4.xml");
     {
         Car t;
@@ -1979,7 +2064,9 @@ int main(int argc, char** argv) try {
     }
     {
         Car t;
-        t.install(std::filesystem::path(argv[1])/"danube-t4.xml");
+        t.install(std::filesystem::path(argv[1])/Car::stockDrawing);
+        require(t.engine->getMagnetoCount()==0 && t.engine->getEngineLayout()->cylinders.size()==6,
+                "Truck must have the six-cylinder diesel");
         t.driving=true;
         auto pavement=[](float,float){return Car::Ground{0,0,true};};
         // Keep the accelerator down across all upshifts. An undersized
@@ -2377,6 +2464,8 @@ int main(int argc, char** argv) try {
                 clickAbove(scene->boatPosition(),Target::boat);
                 require(scene->boat.aboard && !scene->truck.driving && scene->truck.parking &&
                         scene->truck.x==Car::homeX-25,"Boarding leaves the truck in place");
+                require(scene->boat.rig.mooring.deployed() && scene->toggleMooring(),
+                        "Boarding keeps the hangar boat tied until the player casts off");
                 const auto beforeRelease=scene->truck.x;
                 const auto nearObserver=scene->observerPosition();
                 scene->setObserver(Vector3Add(scene->truckPosition(),{0,0,400*u}));
@@ -2447,7 +2536,12 @@ int main(int argc, char** argv) try {
                         scene->truckSurface(Car::homeX,Car::homeY).paved,
                         "A driving truck cannot be boarded again and should start on concrete");
                 auto& truck=scene->truck;
-                require(scene->getLighting().beams.empty(),"The parking brake is not a stop-light switch");
+                const auto truckBeams=[&]() -> std::span<const EngineScene::ShadowBeam> {
+                    for(const auto& rig:scene->getLighting().vehicles)
+                        if(!rig.lantern) return {rig.faces.data(),rig.count};
+                    return {};
+                };
+                require(truckBeams().empty(),"The parking brake is not a stop-light switch");
                 {
                     // Crossed axles: the front left and rear right wheels
                     // ride high. Check the actual tire and hub cap centres
@@ -2494,8 +2588,7 @@ int main(int argc, char** argv) try {
                 scene->advanceTruck(.02f,night);
                 for(int i=0;i<12;++i) scene->advanceTruck(.02f,{});
                 scene->build(state);
-                const auto& beams=scene->getLighting().beams;
-                require(beams.size()==4 && truck.battery<initialCharge && truck.amps>7 &&
+                require(truckBeams().size()==4 && truck.battery<initialCharge && truck.amps>7 &&
                         truck.bulbs[0].current_A>3 && truck.bulbs[2].current_A>.3f &&
                         truck.bulbs[4].current_A==0 && truck.bulbs[6].current_A==0,
                         "Head and tail pairs should drain the battery with ignition off");
@@ -2509,16 +2602,18 @@ int main(int argc, char** argv) try {
                 backing.shift=0;
                 for(int i=0;i<10;++i) scene->advanceTruck(.02f,backing);
                 scene->build(state);
+                const auto beams=truckBeams();
                 require(beams.size()==8 && truck.amps>runningAmps+5 && truck.bulbs[0].light<runningLight,
                         "Stop and reverse pairs should load the bus and dim the other lamps");
                 const auto checkLantern=[&] {
-                    const auto& lantern=scene->getLighting().lantern;
-                    require(lantern && scene->boatCasterStart()<scene->vehicleCasterStart(),
+                    const auto& rigs=scene->getLighting().vehicles;
+                    const auto lantern=std::ranges::find(rigs,true,&EngineScene::VehicleLights::lantern);
+                    require(lantern!=rigs.end() && lantern->count==6 && scene->boatCasterStart()<scene->vehicleCasterStart(),
                             "A nearby launch needs shadow casters and an independent lantern");
                     const auto centre=Vector3Add(scene->boatPosition(),Vector3Transform(
                         Vector3Scale({.12f,0,1.525f},u),scene->boat.rotation()));
                     for(size_t i=0;i<6;++i) {
-                        const auto& face=(*lantern)[i];
+                        const auto& face=lantern->faces[i];
                         Vector3 direction{};
                         const float sign=i%2 ? -1.f : 1.f;
                         if(i<2) direction.x=sign;
@@ -2527,7 +2622,7 @@ int main(int argc, char** argv) try {
                         const auto tile=face.shadowTile;
                         require(Vector3Distance(face.position,centre)<.001f*u &&
                                 face.color.x>face.color.y && face.color.y>face.color.z && face.color.z>0 &&
-                                tile.x==256.f*i && tile.z==256 && tile.y>=1536 && tile.y+tile.z<=2048,
+                                tile.x==256.f*(i%4) && tile.z==256 && tile.y==256.f*(i/4) && tile.w==0,
                                 "All lantern faces must share one warm source and separate atlas tiles");
                         auto project=[&](Vector3 offset) {
                             auto p=Vector3Add(centre,Vector3Scale(offset,u));
@@ -2547,6 +2642,32 @@ int main(int argc, char** argv) try {
                     }
                 };
                 checkLantern();
+                {
+                    // Replay real rigs across a paired and an unpaired layer,
+                    // then two fully lit trucks. No clear can erase a peer.
+                    const auto& source=scene->getLighting().vehicles;
+                    require(source.size()==2 && source[0].lantern && !source[1].lantern,
+                            "The nearby launch and truck both cast shadows");
+                    EngineScene::Lighting mixed;
+                    mixed.addVehicle({});
+                    require(mixed.vehicleLayerCount()==0,"No shadow layers for unpowered vehicles");
+                    for(int i=0;i<3;++i) mixed.addVehicle(source[0]);
+                    for(int i=0;i<2;++i) mixed.addVehicle(source[1]);
+                    require(mixed.vehicleLayerCount()==4 && mixed.vehicles.size()==5,
+                            "Three lanterns and two trucks use four independent shadow layers");
+                    std::vector<Vector4> tiles;
+                    for(const auto& rig:mixed.vehicles) for(unsigned j=0;j<rig.count;++j) {
+                        const auto tile=rig.faces[j].shadowTile;
+                        require(tile.w==rig.layer() && tile.w<4 && tile.x+tile.z<=1024 && tile.y+tile.z<=1024,
+                                "All faces of one rig fit in the same layer");
+                        for(auto prev:tiles)
+                            require(tile.w!=prev.w || tile.x>=prev.x+prev.z || prev.x>=tile.x+tile.z ||
+                                    tile.y>=prev.y+prev.z || prev.y>=tile.y+tile.z,
+                                    "No two fleet lights may write the same depth texel");
+                        tiles.push_back(tile);
+                    }
+                    require(tiles.size()==34,"All 18 cube faces and 16 truck beams get shadow maps");
+                }
                 const auto circuit=*truck.engine->getElectricalStatus();
                 float current=0;
                 for(size_t i=0;i<truck.bulbs.size();++i) {
@@ -2576,7 +2697,8 @@ int main(int argc, char** argv) try {
                     };
                     const float blocker=depth(.2f),receiver=depth(.8f);
                     require(blocker>0 && blocker<receiver && receiver<1 &&
-                            tile.x>=1536 && tile.x+tile.z<=2048 && tile.y>=0 && tile.y+tile.z<=2048,
+                            tile.x>=0 && tile.x+tile.z<=1024 && tile.y>=0 && tile.y+tile.z<=1024 &&
+                            tile.z==(i<2 ? 512.f : 256.f) && tile.w==1,
                             "Closer occluders must shadow farther receivers inside a valid atlas tile");
                     for(size_t j=0;j<i;++j) {
                         const auto other=beams[j].shadowTile;
@@ -2601,15 +2723,19 @@ int main(int argc, char** argv) try {
                 scene->advanceUncontrolled(.02f);
                 scene->build(state);
                 require(!truck.driving && truck.time>parkedTime && truck.lights && truck.ignition &&
-                        truck.bulbs.front().light>0 && !scene->getLighting().beams.empty(),
+                        truck.bulbs.front().light>0 && !truckBeams().empty(),
                         "Leaving the cab must not open the ignition or headlight circuits");
+                truck.coasting=false;
+                scene->build(state);
+                scene->build(state);
+                require(!truckBeams().empty(),"Reusing a parked truck mesh must not drop its beams");
                 scene->takeControl(Target::truck);
                 truck.engine->setBatteryCharge(0);
                 Car::Controls cut;
                 cut.stop=true;
                 for(int i=0;i<14;++i) scene->advanceTruck(.02f,cut);
                 scene->build(state);
-                require(beams.empty() && truck.bulbs[0].current_A==0,"No headlights on a depleted battery without generation");
+                require(truckBeams().empty() && truck.bulbs[0].current_A==0,"No headlights on a depleted battery without generation");
                 truck.engine->setBatteryCharge(initialCharge);
                 scene->truck.park();
                 truck.driving=true;
@@ -2661,7 +2787,7 @@ int main(int argc, char** argv) try {
                 // A fresh launch may first be seen outside its mesh range.
                 scene->boat.install(std::filesystem::path(argv[1]) / "canal-launch.xml");
                 scene->build(state);
-                require(!scene->getLighting().lantern,"Cull distant lantern shadow passes");
+                require(scene->getLighting().vehicles.empty(),"Cull distant vehicle shadow passes");
                 scene->selectScenery(above,{});
                 const auto& distant=scene->instances();
                 require(distant[EngineScene::houseCard].empty() && distant[EngineScene::detailedHouse].empty() &&
@@ -2670,6 +2796,11 @@ int main(int argc, char** argv) try {
                         scene->getPropellerVertices().empty(),"Switch directly from three actual meshes to unique cards");
                 require(distant[EngineScene::boatCard].front().sizeTint.z>0 &&
                         distant[EngineScene::truckCard].front().sizeTint.z==0,"Per-instance lamp power on cards");
+                for(const auto card:{EngineScene::truckCard,EngineScene::boatCard}) {
+                    const auto& source=scene->cardSources()[card-EngineScene::hangarCard];
+                    require(source && std::ranges::any_of(source->mesh,[](const auto& v){return v.material.w==-18;}),
+                            "Each vehicle atlas source includes lamp glass even when captured unlit");
+                }
                 scene->boat.lantern=false;
                 scene->truck.bulbs.front().light=.7f;
                 scene->selectScenery(above,{});
@@ -2771,6 +2902,12 @@ int main(int argc, char** argv) try {
                     hull.x=12;
                     hull.y=tug.y;
                     hull.heading=tug.heading;
+                    scene->setObserver(scene->boatPosition());
+                    scene->build(state);
+                    const auto aboveHull=Vector3Add(scene->boatPosition(),{0,0,6*u});
+                    require(scene->pickLaunchTarget(aboveHull,{0,0,-1}) &&
+                            !scene->pickWinchAnchor(aboveHull,{0,0,-1}),
+                            "Clicking a visible hull cannot bypass the 20 m cable limit");
                     require(std::ranges::none_of(scene->winchTargets(),[](const auto& a) {
                         return a.anchor.kind==Winch::Kind::boat;
                     }),"Do not offer boat anchors beyond the 20 m fairlead reach");
@@ -2816,6 +2953,13 @@ int main(int argc, char** argv) try {
                     const auto drawing=std::filesystem::path(argv[1])/"canal-launch.xml";
                     port->boat.install(drawing);
                     port->truck.install(drawing.parent_path()/"danube-t4.xml");
+                    port->build(state);
+                    auto& b=port->boat;
+                    const auto& berth=b.rig.mooring;
+                    require(berth.state==workshop::BoatRig::Rope::State::holding &&
+                            berth.line.connected() && berth.line.target.kind==Winch::Kind::post &&
+                            length(berth.tip-berth.goal)<.001f && berth.line.paid<1.5f,
+                            "Hangar launch starts made fast even without map tiles");
                     port->evictTerrainTiles(dock);
                     port->setTerrainTile({dock.front(),2,{100,100,100,100}});
                     auto reach=std::make_shared<world::MapTile>(*river);
@@ -2825,7 +2969,21 @@ int main(int argc, char** argv) try {
                     port->setMapWindow(window);
                     port->build(state);
                     port->takeControl(Target::boat);
-                    auto& b=port->boat;
+                    require(std::abs(berth.tip.z-port->boatPosition().z/u-.87f)<.05f &&
+                            length(berth.line.origin+berth.line.nodes.back()-berth.tip)<.001f,
+                            "Initial rope and pile follow the loaded waterline");
+                    const float tied=berth.line.paid;
+                    port->advanceLaunch(.016f,{.mooring=-1});
+                    require(berth.line.paid>tied && !b.rig.anchor.deployed() && !b.rig.winch.connected(),
+                            "Helm can ease the initial mooring without activating other lines");
+                    require(port->canMoor() && port->toggleMooring() && !berth.deployed(),
+                            "Cast off the working starter line with the normal mooring control");
+                    port->takeControl(Target::hangar);
+                    port->build(state);
+                    port->takeControl(Target::boat);
+                    require(!berth.deployed() && port->canMoor() && port->toggleMooring() &&
+                            port->toggleMooring() && !berth.deployed(),
+                            "Reboarding leaves the boat free and the hangar pile available for reuse");
                     const float datum=port->boatPosition().x/u-b.x;
                     b.x=24-datum; b.y=60; b.heading=0;
                     port->setObserver(port->boatPosition());
@@ -2847,11 +3005,32 @@ int main(int argc, char** argv) try {
                     for(int i=0;i<60;++i) port->advanceLaunch(.016f,{.winch=1});
                     require(b.rig.winch.paid>0 && b.rig.winch.current>0 && b.rig.chargeAh<65 &&
                             b.rig.anchor.deployed() && b.rig.mooring.deployed(),"Three independent lines on one launch");
+                    for(int i=0;i<200 && !b.rig.anchor.adjustable();++i) port->advanceLaunch(.016f,{});
+                    const float rode=b.rig.anchor.line.paid;
+                    port->advanceLaunch(.016f,{.anchor=-1});
+                    require(b.rig.anchor.line.paid>rode && b.rig.mooring.deployed() && b.rig.winch.connected(),
+                            "Manual anchor payout preserves both other lines");
                     port->disconnectWinch();
                     require(port->toggleMooring() && !b.rig.mooring.deployed() && b.rig.anchor.deployed(),
                             "Casting off does not affect the anchor");
                     const auto p=Vector3Add(port->boatPosition(),{11*u,0,4*u});
                     require(port->spawnBoat(p,0,drawing),"Spawn a second launch over open water");
+                    port->build(state);
+                    require(!port->boat.rig.mooring.deployed(),"An open-water launch has no starter line");
+                    const auto& lamps=port->getLighting().vehicles;
+                    require(lamps.size()==2 && lamps[0].lantern && lamps[1].lantern &&
+                            lamps[0].count==6 && lamps[1].count==6 &&
+                            Vector3Distance(lamps[0].center,lamps[1].center)>9*u &&
+                            lamps[0].layer()==lamps[1].layer(),
+                            "Both launches keep six shadow faces at their own lanterns");
+                    for(size_t j=0;j<6;++j) {
+                        const auto& a=lamps[0].faces[j];
+                        const auto& b2=lamps[1].faces[j];
+                        require(a.color.x==b2.color.x && a.reach==b2.reach &&
+                                a.shadowTile.z==256 && b2.shadowTile.z==256 &&
+                                a.shadowTile.y+256<=512 && b2.shadowTile.y>=512 && b2.shadowTile.y+256<=1024,
+                                "Parked and controlled lanterns have equal, non-overlapping shadow tiles");
+                    }
                     const auto eyes=port->winchTargets();
                     require(std::ranges::count_if(eyes,[](const auto& t){return t.anchor.kind==Winch::Kind::boat;})==6,
                             "Each other launch exposes a bow, stern and four side eyes");
@@ -2859,6 +3038,9 @@ int main(int argc, char** argv) try {
                     port->advanceLaunch(.02f,{.winch=1,.lamp=true});
                     port->takeControl(Target::boat,0);
                     require(b.tow && b.rig.anchor.deployed() && b.lantern,"Winch and anchor survive a launch swap");
+                    port->build(state);
+                    require(lamps.size()==1 && lamps.front().lantern && lamps.front().count==6,
+                            "Switching one lantern off removes only its shadow faces");
                     port->advanceLaunch(.016f,{});
                     port->setObserver({0,0,900*u});
                     port->build(state);
@@ -2871,11 +3053,71 @@ int main(int argc, char** argv) try {
                     port->truck.x=port->boatPosition().x/u-9;
                     port->truck.y=b.y;
                     port->truck.settle(port->boatPosition().z/u);
+                    port->setObserver(port->boatPosition());
+                    port->build(state);
                     const auto cars=port->winchTargets();
-                    const auto bumper=find(cars,Winch::Kind::truck);
-                    require(bumper!=cars.end() && port->connectWinch(bumper->anchor) && port->truck.incoming,
-                            "Deck winch can also tow the stock truck");
+                    require(std::ranges::count_if(cars,[](const auto& t){return t.anchor.kind==Winch::Kind::truck;})==8,
+                            "Boat can choose either bumper or any of the six side eyes on an upright truck");
+                    const auto aboveTruck=Vector3Add(port->truckPosition(),{0,0,6*u});
+                    const auto chassis=port->pickWinchAnchor(aboveTruck,{0,0,-1});
+                    require(chassis && chassis->kind==Winch::Kind::truck && chassis->id==0 && chassis->point.x==0 &&
+                            port->connectWinch(*chassis) && b.aboard && port->truck.incoming &&
+                            port->truck.incoming->source.kind==Winch::Kind::boat && port->truck.incoming->source.id==1,
+                            "Clicking the truck centre hooks the nearest side eye without leaving the second boat");
                     port->disconnectWinch();
+                    require(!port->truck.incoming,"Detaching the boat winch frees the truck");
+                    port->takeControl(Target::truck);
+                    port->build(state);
+                    const auto aboveBow=Vector3Add(port->boatPosition(),{2*u,0,6*u});
+                    const auto cleat=port->pickWinchAnchor(aboveBow,{0,0,-1});
+                    require(cleat && cleat->kind==Winch::Kind::boat && cleat->id==1 &&
+                            length(cleat->point-workshop::BoatRig::eyes.front())<.001f &&
+                            port->connectWinch(*cleat) && port->truck.driving && b.tow &&
+                            b.tow->source.kind==Winch::Kind::truck && b.tow->source.id==0,
+                            "The reverse click hooks the second boat's bow, not the nearer boat or the truck itself");
+                    port->takeControl(Target::boat,1);
+                    b.roll=3.14f;
+                    b.x+=6;
+                    b.yaw=.75f;
+                    require(port->recoverBoat() && b.aboard && !b.tow && !port->truck.winch.connected() &&
+                            !b.lantern && b.roll==0 && b.yaw==0 && b.heading==0 &&
+                            std::hypot(b.x+datum-p.x/u,b.y-p.y/u)<.01f,
+                            "Recover the same spawned boat upright at its launch point and free the towing truck");
+                    port->takeControl(Target::boat,0);
+                    require(b.rig.anchor.deployed() && port->recoverBoat() && b.nearDock() && b.aboard &&
+                            !b.rig.anchor.deployed() && b.lantern,"Stock recovery stows the anchor at the home berth");
+                    const auto nearBank=port->terrainFrame().toLocal(world::tileCoordinate(
+                        river->key,double(int(bank[0]*512))/512.,bank[1]));
+                    const float edgeX=nearBank.east_m-datum;
+                    b.x=edgeX+3.6f;
+                    b.y=210;
+                    b.heading=PI;
+                    b.speed=7;
+                    for(int i=0;i<70;++i) port->advanceLaunch(.04f,{});
+                    std::cout<<"Mapped beach: "<<edgeX-b.x<<" m inland at "<<b.groundSpeed()<<" m/s"<<std::endl;
+                    require(!port->waitingForWater() && b.x<edgeX && b.aground &&
+                            b.groundSpeed()<.15f && b.heave>.15f,
+                            "The launch coasts over a mapped gentle bank, lifts onto its keel and comes to rest");
+                    require(port->recoverBoat() && !b.aground && b.nearDock() && b.groundSpeed()==0 &&
+                            !b.ignition && b.heave==0 && b.pitch==0 && !port->waitingForWater(),
+                            "Home refloats a beached launch without starting the motor or leaving the helm");
+                    // Same shoreline and approach speed, but now the DEM
+                    // rises steeply westward into the bank.
+                    b.x=edgeX+2.2f;
+                    b.y=210;
+                    b.heading=PI;
+                    const auto cliff=world::tileFor(port->locationAt(port->boatPosition()),15);
+                    port->setTerrainTile({cliff,2,{700,100,700,100}});
+                    port->setObserver(port->boatPosition());
+                    port->build(state);
+                    const auto height=[&](float dx) {
+                        return port->terrainHeightAt({(edgeX+datum+dx)*u,b.y*u,0})/u;
+                    };
+                    require(height(-1)-height(1)>.8f,"Steep bank fixture needs a rising shore");
+                    b.speed=7;
+                    for(int i=0;i<8;++i) port->advanceLaunch(.04f,{});
+                    require(b.x>=edgeX+2 && b.speed<1 && std::abs(b.heave)<1,
+                            "A steep bank must still arrest forward travel without throwing the launch");
                 }
                 scene->boat.board();
                 scene->boat.x=120;
@@ -3109,6 +3351,11 @@ int main(int argc, char** argv) try {
                     scene->setMapWindow(harbor);
                     scene->advanceLaunch(0,{});
                     require(!scene->offshoreFrame() && scene->boat.nearDock(),"Rejoin the actual berth on return");
+                    scene->boat.x=25000;
+                    scene->advanceLaunch(0,{});
+                    require(scene->offshoreFrame() && scene->recoverBoat() && !scene->offshoreFrame() &&
+                            scene->boat.nearDock() && scene->boat.aboard,
+                            "Home recovery restores the workshop frame after a long voyage");
                     scene->setDepthWindow({});
                 }
                 scene->boat.x=workshop::FishingBoat::dockX;
@@ -5329,7 +5576,7 @@ int main(int argc, char** argv) try {
                     for(int i=1;i<10;++i) yard->advanceTruck(.01f,{});
                     require(yard->truck.body.z<floor+.99f && yard->truck.body.z>floor+.8f && yard->truck.body.vz<0,
                             "Gravity, not a snap to terrain, lowers a new truck during the glide");
-                    for(int i=0;i<140;++i) yard->advanceTruck(.01f,{});
+                    for(int i=0;i<140;++i) yard->advanceTruck(.01f,{.lamp=i==0});
                     require(std::abs(yard->truck.body.z-floor)<.25f && !yard->canSpawnTruck(first,0),
                             "Truck lands and prevents another spawn on top of it");
                     require(yard->spawnTruck(second,1.1f,drawing) && yard->truck.engine.get()!=engine &&
@@ -5339,7 +5586,24 @@ int main(int argc, char** argv) try {
                     const auto hit=yard->pickFlightTarget(first,{0,0,-1});
                     require(hit && hit->target==Target::truck && !yard->isActiveTruck(hit->truckId) &&
                             !yard->canSpawnTruck(first,0),"Parked truck is pickable and occupies its own site");
-                    for(int i=0;i<70;++i) yard->advanceTruck(.02f,{});
+                    for(int i=0;i<70;++i) yard->advanceTruck(.02f,{.lamp=i==0});
+                    yard->build(state);
+                    const auto checkTruckLights=[&] {
+                        const auto& rigs=yard->getLighting().vehicles;
+                        require(rigs.size()==2 && rigs[0].count==4 && rigs[1].count==4 &&
+                                !rigs[0].lantern && !rigs[1].lantern && rigs[0].layer()!=rigs[1].layer() &&
+                                Vector3Distance(rigs[0].center,rigs[1].center)>5*u,
+                                "Two lit trucks keep independent head and tail beams");
+                        for(unsigned j=0;j<4;++j) {
+                            const auto& a=rigs[0].faces[j];
+                            const auto& b2=rigs[1].faces[j];
+                            require(a.headlight==(j<2) && a.headlight==b2.headlight &&
+                                    a.shadowTile.z==b2.shadowTile.z && a.reach==b2.reach &&
+                                    a.color.x>0 && b2.color.x>0 && Vector3DotProduct(a.axis,b2.axis)<.9f,
+                                    "Uncontrolled headlights and tails retain resolution, throw and vehicle pose");
+                        }
+                    };
+                    checkTruckLights();
                     const auto points=yard->winchTargets();
                     require(points.size()==8 && points.front().anchor.id==hit->truckId &&
                             yard->connectWinch(points.front().anchor),"Two bumper and six side anchors, no self hookup");
@@ -5356,6 +5620,7 @@ int main(int argc, char** argv) try {
                     yard->takeControl(hit->target,hit->truckId);
                     require(yard->truck.engine.get()==engine && yard->truck.driving,"Pick the exact parked truck");
                     yard->build(state);
+                    checkTruckLights();
                     const auto inverted=yard->winchTargets();
                     require(inverted.size()==11 && inverted.back().position.z>(floor+1.5f)*u,
                             "An overturned truck retains its pose and exposes three chassis eyes");
@@ -5404,6 +5669,25 @@ int main(int argc, char** argv) try {
                     yard->takeControl(original->target,original->truckId);
                     require(yard->truck.engine.get()==stock && yard->truck.driving && yard->atTruckBay(),
                             "Picking the workshop truck restores the original vehicle");
+                    const auto pusher=yard->pickFlightTarget(eye(-60,8),{0,0,-1});
+                    require(pusher && pusher->target==Target::truck,"Select the second local truck");
+                    yard->truck.x=-53;
+                    yard->truck.heading=0;
+                    yard->truck.settle(yard->truckSurface(-53,0).height);
+                    yard->truck.parking=false;
+                    const auto clock=yard->truck.time;
+                    yard->takeControl(Target::truck,pusher->truckId);
+                    yard->truck.settle(yard->truckSurface(-60,0).height);
+                    yard->truck.parking=false;
+                    yard->truck.speed=4;
+                    for(int i=0;i<40;++i) {
+                        yard->advanceUncontrolled(.016f);
+                        yard->advanceTruck(.016f,{});
+                    }
+                    yard->takeControl(Target::truck);
+                    require(yard->truck.x>-52.7f && yard->truck.speed>.5f &&
+                            std::abs(yard->truck.time-clock-.64f)<.004f,
+                            "Driving into a neutral truck pushes it and advances its clock only once");
                 }
                 scene->evictTerrainTiles(remote);
                 scene->setTerrainTile({remote.front(),2,{22,22,22,22}});

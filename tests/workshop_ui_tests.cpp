@@ -3,6 +3,7 @@
 #include "ui/dialogue_ui.hpp"
 #include "render/camera_motion.hpp"
 #include "render/inventory_compass.hpp"
+#include "render/inventory.hpp"
 #include "world/star_catalog.hpp"
 #include "world/celestial.hpp"
 #include "render/shutter_sampling.hpp"
@@ -260,6 +261,113 @@ namespace {
         require(!compass.visible() && compass.lift()==0 && compass.lid()==0,"Closing stows the entire item");
     }
 
+    void rotatingInventory() {
+        using namespace inventory;
+        Carousel ring;
+        ring.open=true;
+        workshop_ui::Input keys;
+        keys.seconds=1.f/60;
+        const auto turn=[&](int key) {
+            keys.pressed[key]=true;
+            ring.controls(keys);
+            keys.pressed[key]=false;
+        };
+        require(ring.nearest()==Item::compass && ring.pose(Item::compass,1280,800).depth>
+                ring.pose(Item::map,1280,800).depth,"The nearest item starts selected");
+        turn(KEY_D);
+        const float side=ring.pose(Item::map,1280,800).center.x;
+        require(side>640,"Scroll should move the map along the ring");
+        turn(KEY_A);
+        for(int i=0;i<30;++i) ring.controls(keys);
+        turn(KEY_LEFT);
+        require(ring.pose(Item::bible,1280,800).center.x<640,"Left brings the Bible forward from the other side");
+        turn(KEY_RIGHT);
+        for(int i=0;i<30;++i) ring.controls(keys);
+        turn(KEY_D);
+        turn(KEY_ENTER);
+        std::optional<Item> used;
+        for(int i=0;i<45 && !used;++i) used=ring.controls(keys);
+        require(!ring.open && used==Item::map && ring.nearest()==Item::map,
+                "Enter during a turn uses the new item at the front");
+        ring.open=true;
+        turn(KEY_TAB);
+        require(!ring.open,"Tab dismisses the ring without using anything");
+    }
+
+    void inventoryShortcuts() {
+        using namespace inventory;
+        Carousel ring;
+        workshop_ui::Input input;
+        input.seconds=1.f/60;
+        const auto press=[&](int key,bool navigation=true) {
+            input.pressed[key]=true;
+            const auto used=ring.controls(input,navigation);
+            input.pressed[key]=false;
+            return used;
+        };
+        require(!press(KEY_M,false) && !press(KEY_N,false),"Workshop engine keys are not navigation shortcuts");
+        input.escapeReserved=true;
+        require(!press(KEY_M) && !press(KEY_N),"Text entry must not activate tools");
+        input.escapeReserved=false;
+        require(press(KEY_M)==Item::map && !ring.open && ring.nearest()==Item::map &&
+                press(KEY_N)==Item::compass,"Direct keys select the carried tools without opening the ring");
+        ring.open=true;
+        press(KEY_RIGHT);
+        press(KEY_ENTER);
+        ring.setAvailable(Item::map,false);
+        for(int i=0;i<30;++i)
+            require(!ring.controls(input),"Removing a pending selection must cancel it, not use a different tool");
+        require(!press(KEY_M) && ring.open && !std::string_view(ring.navigationHint()).contains("M MAP"),
+                "Missing map has no shortcut or hint");
+        ring.setAvailable(Item::bible,false);
+        press(KEY_LEFT);
+        require(ring.nearest()==Item::compass && press(KEY_ENTER)==Item::compass && !ring.open,
+                "One carried item is always at the front");
+        ring.setAvailable(Item::compass,false);
+        require(!press(KEY_M) && !press(KEY_N) && !ring.nearest(),"An empty inventory has no shortcuts");
+        ring.open=true;
+        require(!press(KEY_D) && !press(KEY_ENTER) && ring.open,"An empty ring cannot use an item");
+        ring.setAvailable(Item::map,true);
+        require(!press(KEY_N) && ring.nearest()==Item::map && ring.pose(Item::map,1280,800).depth>0 &&
+                press(KEY_M)==Item::map && !ring.open,"The map alone works on the ring and by shortcut");
+        ring.setAvailable(Item::compass,true);
+        require(press(KEY_N)==Item::compass,"Returning the compass restores its binding");
+    }
+
+    void foldingMap() {
+        using Paper=workshop::PaperChart;
+        Paper calm,windy;
+        const auto span=[](const Paper& p) {
+            return p.point(Paper::index(Paper::cols,7)).x-p.point(Paper::index(0,7)).x;
+        };
+        const float closed=span(calm);
+        require(!calm.visible() && closed<.4f*Paper::width,"The stowed chart folds into a narrow packet");
+        calm.raised=windy.raised=true;
+        for(int i=0;i<120;++i) {
+            calm.advance(1.f/60,{});
+            windy.advance(1.f/60,{2,0,6});
+            if(i==32) require(span(calm)>closed && span(calm)<.99f*Paper::width,
+                              "The map must unfold progressively");
+        }
+        require(calm.lift()==1 && span(calm)>.96f*Paper::width,"Chart opens to a readable width");
+        require(std::abs(calm.point(4).z-calm.point(8).z)>.002f,"The crease relief survives opening");
+        require(Vector3Distance(calm.point(12),windy.point(12))>.005f,
+                "Wind pressure must deflect the sheet");
+        const inventory::ChartView view(windy,1280,800);
+        std::vector<workshop_ui::Vertex> mesh;
+        view.mesh(windy,mesh);
+        require(mesh.size()==6*Paper::cols*Paper::rows && !view.pick(windy,{0,0}),
+                "Shared sheet mesh covers the chart but not the outside");
+        const int node=Paper::index(10,6);
+        const auto p=windy.point(node);
+        const auto hit=view.pick(windy,{view.pose.center.x+p.x*view.pose.scale,view.pose.center.y-p.y*view.pose.scale});
+        require(hit && std::abs(hit->x-view.width*Paper::uv(node).x)<.05f &&
+                std::abs(hit->y-view.height*Paper::uv(node).y)<.05f,"Pick the ink through the deformed cloth");
+        windy.raised=false;
+        for(int i=0;i<12;++i) windy.advance(.1f,{-15,0,-12});
+        require(!windy.visible() && span(windy)==closed && !windy.lift(),"Closing restores the folded preview");
+    }
+
     void navigationChart() {
         using namespace world::chart;
         View view{project({0,179.999,0}),12};
@@ -311,6 +419,13 @@ namespace {
         input.pressed[KEY_HOME]=true;
         map.controls(input,{},{},site);
         require(map.following && map.view.center.x==project(site).x,"Home resumes tracking");
+        input={};
+        input.wheel=1;
+        const auto initial=map.view.zoom;
+        map.controls(input,{-1,-1},{},site);
+        require(map.view.zoom==initial,"Scrolling off the paper must not zoom it");
+        map.controls(input,{360,241},{},site);
+        require(map.view.zoom>initial && !map.following,"Wheel still zooms around the point on the unfolded map");
         map.toggle(site);
         require(!map.open,"Toggle closes navigation");
 
@@ -347,8 +462,8 @@ namespace {
             canvas.start(1280,800);
             offline.draw(canvas,1280,800,site,[](const auto&){});
             return std::ranges::count_if(canvas.vertices,[](const auto& v) {
-                return v.color.r==176 && v.color.g==68 && v.color.b==33;
-            })/3; // one roof triangle per hangar
+                return v.position.y<800-54 && v.color.r==176 && v.color.g==68 && v.color.b==33;
+            })/3; // one roof triangle per hangar, excluding the printed legend
         };
         require(badges(0)==world::workshopLocations.size() && badges(16)==1,
                 "All hangars appear at world scale; the local one remains visible under the player marker");
@@ -412,10 +527,16 @@ namespace {
         const world::Geodetic site{47.5,19,0};
         map.toggle(site);
         Input input;
-        input.buttons[0]=input.clicked[0]=true;
+        const auto press=[&](int key) {
+            input.pressed[key]=true;
+            map.controls(input,{100,100},{},site);
+            input.pressed[key]=false;
+        };
+        input.clicked[0]=true;
         map.controls(input,{1190,22},{},site);
         input.clicked[0]=false;
-        map.controls(input,{100,100},{70,80},site);
+        require(!map.weather.enabled,"No weather button remains on the paper");
+        press(KEY_W);
         require(map.weather.enabled && map.following && map.weather.layer==MapWeather::Layer::clouds,
                 "The weather toggle opens clouds without starting a drag");
         Canvas canvas;
@@ -442,12 +563,11 @@ namespace {
             return static_cast<unsigned char>(0);
         };
         const auto cloudRed=tint();
-        input.clicked[0]=true;
-        map.controls(input,{1065,88},{},site);
+        press(KEY_TWO);
         const auto wind=draw();
         require(map.weather.layer==MapWeather::Layer::wind && wind && wind->north==7 &&
                 canvas.vertices.size()>cloudCount,"Wind mode must add arrow geometry");
-        map.controls(input,{1140,88},{},site);
+        press(KEY_THREE);
         const auto temp=draw();
         require(map.weather.layer==MapWeather::Layer::temperature && temp && temp->temperature==26 &&
                 tint()!=cloudRed,"Temperature uses its own heatmap");
@@ -463,12 +583,14 @@ namespace {
         require(regional && regional->temperature<=20 && requests==beforeMap+1,
                 "Regional readings must arrive off-thread without extending the local sample");
         require(draw()->temperature==26,"Loaded grid must still match simulation at the player");
-        map.controls(input,{1215,88},{},site);
+        press(KEY_FOUR);
         const auto precip=draw();
         require(map.weather.layer==MapWeather::Layer::precipitation && precip &&
                 precip->precipitation==4 && tint()!=cloudRed && requests==beforeMap+1,
                 "Precipitation uses the live rate and the shared weather batch");
-        map.controls(input,{1190,22},{},site);
+        press(KEY_ONE);
+        require(map.weather.layer==MapWeather::Layer::clouds,"1 returns to the cloud layer");
+        press(KEY_W);
         require(!map.weather.enabled && !draw() && canvas.vertices.empty(),"Disabled overlay emits no field");
     }
 
@@ -1436,6 +1558,9 @@ int main() {
             UnloadImage(image);
         }
         pocketCompass();
+        rotatingInventory();
+        inventoryShortcuts();
+        foldingMap();
         navigationChart();
         chartWeather();
         worldSearch();

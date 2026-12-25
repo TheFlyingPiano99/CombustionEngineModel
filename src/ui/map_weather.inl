@@ -144,10 +144,8 @@ void MapWeather::update(const world::chart::View& view) {
 
 namespace {
 using Layer=MapWeather::Layer;
-Rectangle weatherButton(float w) { return {w-166,7,146,34}; }
 Rectangle weatherPanel(float w) { return {w-334,62,314,148}; }
-constexpr const char* labels[]={"CLOUDS","WIND","TEMP","PRECIP"};
-Rectangle layerButton(float w,int i) { return {w-324+i*74.f,72,71,31}; }
+constexpr const char* labels[]={"CLOUD COVER","WIND","TEMPERATURE","PRECIPITATION"};
 
 // Each ramp is shared by the map and its key.
 Color weatherColor(Layer layer,float t) {
@@ -180,16 +178,6 @@ void windArrow(Vector2 center,const Conditions& value) {
         triangle(point(half+rim,0),point(half-head-rim,wing),point(half-head-rim,-wing),color);
     }
 }
-}
-
-bool MapWeather::click(Vector2 mouse,float width) {
-    if(CheckCollisionPointRec(mouse,weatherButton(width))) {
-        enabled=!enabled;
-        return true;
-    }
-    if(!enabled || !CheckCollisionPointRec(mouse,weatherPanel(width))) return false;
-    for(int i=0;i<int(std::size(labels));++i) if(CheckCollisionPointRec(mouse,layerButton(width,i))) layer=Layer(i);
-    return true;
 }
 
 std::optional<Conditions> MapWeather::drawField(workshop_ui::Canvas& canvas,const world::chart::View& view,
@@ -269,20 +257,13 @@ std::optional<Conditions> MapWeather::drawField(workshop_ui::Canvas& canvas,cons
     return sample(mouse.x,mouse.y);
 }
 
-void MapWeather::drawPanel(float w,Vector2 mouse,std::optional<Conditions> reading) const {
+void MapWeather::drawPanel(float w,std::optional<Conditions> reading) const {
     using namespace workshop_ui;
-    const auto button=[&](Rectangle r,const char* label,bool selected) {
-        const bool hover=CheckCollisionPointRec(mouse,r);
-        rectangle(r,selected ? accent : hover ? Color{77,108,119,255} : Color{49,74,81,255});
-        if(hover || !enabled) border(r,1,paper);
-        text(label,{r.x+(r.width-textWidth(label,15))*.5f,r.y+(r.height-11)*.5f},15,selected ? ink : paper);
-    };
-    button(weatherButton(w),enabled ? "WEATHER  ON" : "WEATHER  OFF",enabled);
     if(!enabled) return;
     const auto panel=weatherPanel(w);
     rectangle(panel,ink);
-    for(int i=0;i<int(std::size(labels));++i) button(layerButton(w,i),labels[i],int(layer)==i);
     const int x=int(panel.x)+13;
+    text(labels[int(layer)],{float(x),80},19,accent);
     for(int i=0;i<4;++i)
         gradientH(x+i*72,115,72,10,weatherColor(layer,i*.25f),weatherColor(layer,(i+1)*.25f));
     constexpr const char* ticks[][3]={{"0%","50%","100%"},{"0 M/S","10 M/S","20+ M/S"},

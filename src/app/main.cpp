@@ -39,17 +39,7 @@
 #include <future>
 
 namespace {
-    bool downloadLimited(const std::string& url, std::string& body,std::size_t limit,
-                         std::stop_token token={}) {
-        body.clear();
-        return workshop_radio::download(url, {
-            [token] { return token.stop_requested(); },
-            [&body,limit](workshop_radio::Bytes bytes) {
-                if (body.size() + bytes.size() > limit) return false;
-                body.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-                return true;
-            }});
-    }
+    using workshop_radio::downloadLimited;
 
     bool downloadWorldData(const std::string& url,std::string& body) {
         return downloadLimited(url,body,2*1024*1024);
@@ -702,7 +692,7 @@ int main(int argc, char** argv) {
         std::string status = audio.isPlaybackAvailable() ? "" : "No audio output device available, running silently";
 #ifdef ENGINE_VULKAN_VIEW
         workshop_radio::Player radio(executableDirectory / "music");
-        // Chart workers belong to the view. Join them, as well as the
+        // Chart and current workers belong to the view. Join them and the
         // terrain streams, before draining the shared disk cache.
         world::TerrainCache terrainCache;
         auto engineView = std::make_unique<VulkanEngineView>(avatarOptions.avatar, avatarOptions.clothSkirt,
@@ -714,7 +704,7 @@ int main(int argc, char** argv) {
             if(k.zoom!=13 && k.zoom!=14) return false;
             out=terrainCache.read(k);
             return !out.empty();
-        },downloadWorldData);
+        },downloadWorldData,terrainCache);
         gui.placeSearch.fetch = downloadWorldData;
         std::string destination;
         world::WeatherService weather;
@@ -1677,6 +1667,7 @@ int main(int argc, char** argv) {
             }
             data.coolantTemperature_K = coolant ? coolant->temperature_K : std::numeric_limits<float>::quiet_NaN();
             data.throttle = engine.getThrottle();
+            data.diesel = profile.diesel.has_value();
             data.mixture = engine.getMixture();
             data.audio.volume = volume;
             data.audio.ambience = ambience;

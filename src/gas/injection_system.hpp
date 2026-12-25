@@ -3,6 +3,8 @@
 #include <array>
 #include <cmath>
 #include <numbers>
+#include <optional>
+#include <vector>
 #include <stdexcept>
 #include <type_traits>
 #include "common/constants.hpp"
@@ -57,6 +59,52 @@ class InjectionSystem {
     using Inventory = std::common_type_t<T, double>;
 
 public:
+    // The existing low-pressure tank, lift pump and small fuel inventory
+    // supply the injection gallery instead of the float bowl on a diesel.
+    void configureDiesel(const DieselParameters<T>& settings, T initialAngle) {
+        settings.validate();
+        diesel = settings;
+        previousAngle = initialAngle;
+        updateThrottleArea();
+    }
+    const DieselParameters<T>* dieselSettings() const { return diesel ? &*diesel : nullptr; }
+    void addInjector(PipeComponent<T>& chamber, T offset) {
+        if (!diesel || chamber.hasFixedState())
+            throw std::invalid_argument("Injector requires a diesel cylinder");
+        injectors.push_back({&chamber, offset});
+    }
+
+    // Integrate the part of each pump stroke actually traversed. Use the
+    // valve train's 720-degree phase, not elapsed time or the wrapped crank.
+    void deliverDiesel(T angle, T rpm) {
+        constexpr T cycle = T(4) * std::numbers::pi_v<T>;
+        const T travel = std::remainder(angle - previousAngle, cycle);
+        previousAngle = angle;
+        if (!diesel || travel <= 0 || rpm <= 0 || !pumpEnabled || mixture == 0) {
+            lastRatio = 0;
+            return;
+        }
+        const auto& d = *diesel;
+        const T idle = std::clamp((d.idle_rpm - rpm) / (d.idle_rpm * T(.4)), T(0), T(1));
+        const T governor = std::clamp((d.cutoff_rpm - rpm) / (d.cutoff_rpm - d.rated_rpm), T(0), T(1));
+        const T rack = std::max(throttle, idle) * governor * mixture;
+        for (const auto& nozzle : injectors) {
+            const T end = std::remainder(angle + nozzle.offset + d.advance_rad, cycle);
+            const T overlap = std::min(end, d.duration_rad) - std::max(T(0), end - travel);
+            if (overlap <= 0) continue;
+            const auto& charge = nozzle.chamber->getComposition();
+            const T air = charge.mass_kg * charge.oxygenFraction / T(.23);
+            const T dose = std::min(d.fullDose_kg * rack, air / d.minimumAirFuelRatio);
+            const T fraction = overlap / d.duration_rad;
+            const T fuel = T(std::min(floatBowlFuel_kg, Inventory(dose * fraction)));
+            lastRatio = air > 0 ? fuel / (fraction * air) : T(0);
+            if (fuel <= 0) continue;
+            nozzle.chamber->injectLiquidFuel(fuel, parameters.fuelTemperature_Kelvin, parameters.octaneRating);
+            floatBowlFuel_kg = std::max(Inventory(0), floatBowlFuel_kg - fuel);
+            totalFuelConsumed_kg += fuel;
+        }
+    }
+
     InjectionSystem(GasConnection<T>& throttleConnection, const InjectionSystemParameters<T>& parameters = {})
         : throttleConnection(&throttleConnection), parameters(parameters),
           tankFuel_kg(parameters.initialTankFuel_kg), floatBowlFuel_kg(parameters.floatBowlCapacity_kg) {
@@ -106,6 +154,7 @@ public:
                 boostVolume_m3 += volume * (feed[1] / requested_m3_s);
             }
         }
+        if (diesel) return;
         const T airFlow_kg_s = getAirFlowRate_kg_s();
         if (airFlow_kg_s <= T(0) || floatBowlFuel_kg <= 0) {
             return;
@@ -191,6 +240,7 @@ public:
     // Fuel-air mass ratio the main jet meters at the current inlet air density and mixture setting
     // (while the float bowl holds fuel).
     T getMeteredFuelAirRatio() const {
+        if (diesel) return lastRatio;
         const auto& inlet = throttleConnection->getFirstComponent();
         const auto& air = inlet.getComposition();
         const T airDensity_kg_m3 = air.mass_kg * (T(1) - air.liquidFuelFraction) / inlet.getVolume_m3();
@@ -242,9 +292,13 @@ private:
 
     void updateThrottleArea() {
         const T opening = parameters.idleThrottleOpening + (T(1) - parameters.idleThrottleOpening) * (throttle - T(boostTrim));
-        throttleConnection->setOpeningArea_m2(circleArea(parameters.throttleBoreDiameter_m) * opening);
+        throttleConnection->setOpeningArea_m2(circleArea(parameters.throttleBoreDiameter_m) * (diesel ? T(1) : opening));
     }
 
+    struct Injector { PipeComponent<T>* chamber; T offset; };
+    std::vector<Injector> injectors;
+    std::optional<DieselParameters<T>> diesel;
+    T previousAngle{}, lastRatio{};
     double boostTrim{};
     GasConnection<T>* throttleConnection;
     InjectionSystemParameters<T> parameters;

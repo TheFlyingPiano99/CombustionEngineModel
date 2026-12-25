@@ -1,4 +1,5 @@
 #include "world/water_flow.hpp"
+#include "world/terrain_cache.hpp"
 #include <nlohmann/json.hpp>
 #include <sstream>
 
@@ -107,7 +108,7 @@ struct Channel {
 } // namespace
 
 std::optional<FlowReading> CurrentService::decode(std::string_view input,Geodetic site,bool marine) {
-    if(input.empty() || input.size()>16384) return {};
+    if(input.empty() || input.size()>TerrainCache::maxFlowBytes) return {};
     try {
         const auto json=nlohmann::json::parse(input);
         const Geodetic grid{json.at("latitude").get<double>(),json.at("longitude").get<double>(),0};
@@ -131,15 +132,17 @@ std::optional<FlowReading> CurrentService::decode(std::string_view input,Geodeti
 
 std::optional<FlowReading> CurrentService::sample(Geodetic site,bool marine) {
     using namespace std::chrono_literals;
-    if(!fetch) return {};
+    if(!site.valid() || (!fetch && !disk)) return {};
     const auto now=Clock::now();
     if(pending.valid() && pending.wait_for(0s)==std::future_status::ready) {
         cache.push_front(pending.get());
         if(cache.size()>12) cache.pop_back();
     }
+    std::optional<Entry> last;
     for(const auto& entry:cache) {
-        if(entry.marine==marine && bearingTo(site,entry.site).distance_m<(marine ? 3000 : 1200)) {
+        if(entry.marine==marine && bearingTo(site,entry.site).distance_m<TerrainCache::flowRadius_m(marine)) {
             if(now<entry.retry) return entry.reading;
+            if(entry.reading) last=entry;
             break;
         }
     }
@@ -148,17 +151,32 @@ std::optional<FlowReading> CurrentService::sample(Geodetic site,bool marine) {
     if(!pending.valid() && now>=nextRequest) {
         nextRequest=now+5s;
         try {
-            pending=std::async(std::launch::async,[site,marine,download=fetch] {
+            pending=std::async(std::launch::async,[site,marine,download=fetch,storage=disk,last] {
                 std::optional<FlowReading> value;
+                std::string body;
                 try {
-                    std::string body;
-                    if(download(url(site,marine),body)) value=decode(body,site,marine);
-                } catch(const std::exception&) {}
-                return Entry{site,marine,value,Clock::now()+(value ? (marine ? 15min : 3h) : 1min)};
+                    if(download && download(url(site,marine),body)) value=decode(body,site,marine);
+                } catch(...) {}
+                if(value) {
+                    // Store the verified source, never a velocity derived from
+                    // a particular boat's depth, channel width or bank offset.
+                    if(storage) try { storage->enqueueFlow(site,marine,std::move(body)); } catch(...) {}
+                    return Entry{site,marine,value,Clock::now()+(marine ? 15min : 3h)};
+                }
+                // A failed refresh must neither erase a good reading nor
+                // postpone the next live attempt for a full forecast period.
+                if(last) return Entry{last->site,marine,last->reading,Clock::now()+1min};
+                auto origin=site;
+                if(storage) try {
+                    const auto saved=storage->readFlow(site,marine);
+                    value=decode(saved.body,site,marine);
+                    if(value) origin=saved.site; // Don't migrate a sample on successive cache hits.
+                } catch(...) {}
+                return Entry{origin,marine,value,Clock::now()+1min};
             });
         } catch(const std::system_error&) { nextRequest=now+1min; }
     }
-    return {};
+    return last ? last->reading : std::nullopt;
 }
 
 Vector2 waterCurrent(const MapWindow& maps,const DepthWindow& depths,Geodetic site,

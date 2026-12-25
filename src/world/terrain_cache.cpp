@@ -1,7 +1,9 @@
 #include "world/terrain_cache.hpp"
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <future>
+#include <type_traits>
 #ifdef _WIN32
 #include <winsqlite/winsqlite3.h>
 #else
@@ -23,11 +25,27 @@ Id id(TileKey key) {
     return (Id(key.zoom)<<32)|(Id(key.x)<<16)|key.y;
 }
 
+// Forecast key, ordered by product, latitude, longitude. Microdegrees
+// preserve the request location to ~10 cm. A latitude band is one indexed
+// range even at the poles or across the antimeridian.
+constexpr Id longitudeSpan=360'000'001, latitudeSpan=180'000'001;
+Id flowId(Geodetic site,bool marine) {
+    const Id lat=std::llround((site.latitude_deg+90)*1e6);
+    const Id lon=std::llround((site.longitude_deg+180)*1e6);
+    const Id product=marine ? 2 : 1;
+    return (product*latitudeSpan+lat)*longitudeSpan+lon;
+}
+Geodetic flowSite(Id key) {
+    return {double(key/longitudeSpan%latitudeSpan)*1e-6-90,double(key%longitudeSpan)*1e-6-180,0};
+}
+
 // Detect accidental damage and records returned under the wrong coordinates.
 // Never deserialize native structs, pointers or unbounded size fields.
 Id checksum(Id key,std::string_view bytes) {
     std::uint32_t h=2166136261u;
-    for(int i=0;i<5;++i) h=(h^std::uint8_t(key>>(8*i)))*16777619u;
+    // Keep the five-byte input of existing terrain-v1 tile checksums.
+    const int keyBytes=(key>>40) ? 8 : 5;
+    for(int i=0;i<keyBytes;++i) h=(h^std::uint8_t(key>>(8*i)))*16777619u;
     for(unsigned char c:bytes) h=(h^c)*16777619u;
     return h;
 }
@@ -83,12 +101,26 @@ class Store {
     sqlite3* db=nullptr;
     Id pages;
 
+    Id nextUse() const {
+        return scalar(db,"SELECT max(coalesce((SELECT max(used) FROM area),0),"
+                         "coalesce((SELECT max(used) FROM flow),0))+1");
+    }
+
     void evict(Id keep) {
         Id dem,ground,detail;
         {
-            Statement oldest(db,"SELECT dem,ground,detail FROM area WHERE dem<>? ORDER BY used,dem LIMIT 1");
+            Statement oldest(db,"SELECT dem,ground,detail,used FROM area WHERE dem<>? ORDER BY used,dem LIMIT 1");
             oldest.bind(1,keep);
-            if(!oldest.step()) throw Failure{SQLITE_FULL};
+            const bool hasArea=oldest.step();
+            Statement flow(db,"SELECT id,used FROM flow WHERE id<>? ORDER BY used,id LIMIT 1");
+            flow.bind(1,keep);
+            if(flow.step() && (!hasArea || flow.number(1)<oldest.number(3))) {
+                Statement drop(db,"DELETE FROM flow WHERE id=?");
+                drop.bind(1,flow.number());
+                drop.step();
+                return;
+            }
+            if(!hasArea) throw Failure{SQLITE_FULL};
             dem=oldest.number(); ground=oldest.number(1); detail=oldest.number(2);
         }
         Statement drop(db,"DELETE FROM area WHERE dem=?");
@@ -99,6 +131,12 @@ class Store {
                            "(id=?3 AND NOT EXISTS(SELECT 1 FROM area WHERE detail=?3))");
         prune.bind(1,dem); prune.bind(2,ground); prune.bind(3,detail);
         prune.step();
+    }
+
+    void reserve(Id needed,Id keep) {
+        if(needed>=pages) throw Failure{SQLITE_FULL};
+        while(scalar(db,"PRAGMA page_count")-scalar(db,"PRAGMA freelist_count")+needed>pages)
+            evict(keep);
     }
 
 public:
@@ -120,7 +158,9 @@ public:
                    "CREATE TABLE IF NOT EXISTS area(dem INTEGER PRIMARY KEY,ground INTEGER,detail INTEGER,used INTEGER);"
                    "CREATE INDEX IF NOT EXISTS lru ON area(used);"
                    "CREATE INDEX IF NOT EXISTS surface ON area(ground);"
-                   "CREATE INDEX IF NOT EXISTS fine ON area(detail);");
+                   "CREATE INDEX IF NOT EXISTS fine ON area(detail);"
+                   "CREATE TABLE IF NOT EXISTS flow(id INTEGER PRIMARY KEY,hash INTEGER,data BLOB,used INTEGER);"
+                   "CREATE INDEX IF NOT EXISTS flow_lru ON flow(used);");
     }
     std::string read(TileKey key) {
         std::string bytes;
@@ -137,10 +177,11 @@ public:
         try {
             // A shared map read must not give sixteen siblings the same
             // timestamp, erasing the access order of their individual DEMs.
-            Statement touch(db,"UPDATE area SET used=(SELECT max(used)+1 FROM area) WHERE dem=("
+            Statement touch(db,"UPDATE area SET used=?2 WHERE dem=("
                                "SELECT dem FROM area WHERE dem=?1 OR ground=?1 OR detail=?1 "
                                "ORDER BY used DESC LIMIT 1)");
             touch.bind(1,id(key));
+            touch.bind(2,nextUse());
             touch.step();
         } catch(const Failure&) {}
         return bytes;
@@ -166,13 +207,11 @@ public:
             changed[i]=true;
             needed+=1+std::max<Id>(0,Id(sources[i]->size())-previous)/(page-4);
         }
-        if(needed>=pages) throw Failure{SQLITE_FULL};
-        Statement area(db,"INSERT OR REPLACE INTO area(dem,ground,detail,used) "
-                          "VALUES(?,?,?,(SELECT coalesce(max(used),0)+1 FROM area))");
+        Statement area(db,"INSERT OR REPLACE INTO area(dem,ground,detail,used) VALUES(?,?,?,?)");
         for(int i=0;i<3;++i) area.bind(i+1,id(keys[i]));
+        area.bind(4,nextUse());
         area.step();
-        while(scalar(db,"PRAGMA page_count")-scalar(db,"PRAGMA freelist_count")+needed>pages)
-            evict(id(dem));
+        reserve(needed,id(dem));
         for(int i=0;i<3;++i) if(changed[i]) {
             Statement put(db,"INSERT OR REPLACE INTO tile(id,hash,data) VALUES(?,?,?)");
             put.bind(1,id(keys[i]));
@@ -182,15 +221,63 @@ public:
         }
         transaction.commit();
     }
+
+    void writeFlow(Geodetic site,bool marine,const std::string& body) {
+        const auto key=flowId(site,marine);
+        Transaction transaction(db);
+        // Free the old payload before reserving pages for a refresh. A
+        // failed replacement rolls back, retaining the last good forecast.
+        Statement remove(db,"DELETE FROM flow WHERE id=?");
+        remove.bind(1,key);
+        remove.step();
+        reserve(6+Id(body.size())/(page-4),key);
+        Statement put(db,"INSERT INTO flow(id,hash,data,used) VALUES(?,?,?,?)");
+        put.bind(1,key);
+        put.bind(2,checksum(key,body));
+        put.bind(3,body);
+        put.bind(4,nextUse());
+        put.step();
+        transaction.commit();
+    }
+
+    TerrainCache::FlowSnapshot readFlow(Geodetic site,bool marine) {
+        TerrainCache::FlowSnapshot result;
+        Id found=0;
+        double nearest=TerrainCache::flowRadius_m(marine);
+        const double band=nearest/110000.;
+        {
+            Statement get(db,"SELECT id,hash,data FROM flow WHERE id BETWEEN ? AND ?");
+            get.bind(1,flowId({std::max(-90.,site.latitude_deg-band),-180,0},marine));
+            get.bind(2,flowId({std::min(90.,site.latitude_deg+band),180,0},marine));
+            while(get.step()) {
+                const Id key=get.number();
+                const auto origin=flowSite(key);
+                const double distance=bearingTo(site,origin).distance_m;
+                if(distance>=nearest) continue;
+                const auto body=get.blob(2);
+                if(body.empty() || body.size()>TerrainCache::maxFlowBytes || checksum(key,body)!=get.number(1))
+                    continue;
+                nearest=distance;
+                found=key;
+                result={origin,std::string(body)};
+            }
+        }
+        if(found) try {
+            Statement touch(db,"UPDATE flow SET used=? WHERE id=?");
+            touch.bind(1,nextUse());
+            touch.bind(2,found);
+            touch.step();
+        } catch(const Failure&) {}
+        return result;
+    }
 };
 } // namespace
 
 struct TerrainCache::Worker {
     struct Job {
-        TileKey key;
-        Sources sources;
-        std::shared_ptr<std::promise<std::string>> reply;
+        std::function<void(Store&)> run;
         std::size_t bytes=0;
+        std::shared_ptr<std::promise<void>> done;
     };
     std::mutex mutex;
     std::condition_variable wake;
@@ -229,15 +316,13 @@ struct TerrainCache::Worker {
                 jobs.pop_front();
                 pending-=job.bytes;
             }
-            std::string result;
             if(store) try {
-                if(job.reply) result=store->read(job.key);
-                else store->write(job.key,job.sources);
+                job.run(*store);
             } catch(...) {
                 if(!reported) std::fprintf(stderr,"[terrain] Disk cache operation failed; continuing.\n");
                 reported=true;
             }
-            if(job.reply) job.reply->set_value(std::move(result));
+            if(job.done) job.done->set_value();
         }
     }) {}
     ~Worker() {
@@ -251,12 +336,21 @@ struct TerrainCache::Worker {
     bool submit(Job job) {
         {
             std::scoped_lock lock(mutex);
-            if(stopping || (!job.reply && (pending+job.bytes>64*1024*1024 || jobs.size()>=64))) return false;
+            if(stopping || (!job.done && (pending+job.bytes>64*1024*1024 || jobs.size()>=64))) return false;
             jobs.push_back(std::move(job));
             pending+=jobs.back().bytes;
         }
         wake.notify_one();
         return true;
+    }
+    // Only a download worker waits for a lookup. Complete the request even
+    // when the database couldn't open or reading the record failed.
+    template<class Read> auto lookup(Read read) {
+        std::invoke_result_t<Read,Store&> result{};
+        auto done=std::make_shared<std::promise<void>>();
+        auto ready=done->get_future();
+        if(submit({[&](Store& store){result=read(store);},0,done})) ready.wait();
+        return result;
     }
 };
 
@@ -281,10 +375,7 @@ TerrainCache::~TerrainCache()=default;
 
 std::string TerrainCache::read(TileKey key) {
     if(!worker || !byteLimit(key)) return {};
-    auto reply=std::make_shared<std::promise<std::string>>();
-    auto result=reply->get_future();
-    if(!worker->submit({key,{},reply})) return {};
-    return result.get();
+    return worker->lookup([key](Store& store){return store.read(key);});
 }
 
 bool TerrainCache::enqueue(TileKey dem,const Sources& sources) {
@@ -295,7 +386,20 @@ bool TerrainCache::enqueue(TileKey dem,const Sources& sources) {
         if(!sources[i] || sources[i]->empty() || sources[i]->size()>byteLimit(area[i])) return false;
         bytes+=sources[i]->size();
     }
-    return worker->submit({dem,sources,{},bytes});
+    return worker->submit({[dem,sources](Store& store){store.write(dem,sources);},bytes,{}});
+}
+
+bool TerrainCache::enqueueFlow(Geodetic site,bool marine,std::string body) {
+    if(!worker || !site.valid() || body.empty() || body.size()>maxFlowBytes) return false;
+    const auto bytes=body.size();
+    return worker->submit({[site,marine,body=std::move(body)](Store& store){
+        store.writeFlow(site,marine,body);
+    },bytes,{}});
+}
+
+TerrainCache::FlowSnapshot TerrainCache::readFlow(Geodetic site,bool marine) {
+    if(!worker || !site.valid()) return {};
+    return worker->lookup([site,marine](Store& store){return store.readFlow(site,marine);});
 }
 
 void TerrainCache::publish(const std::vector<TileKey>& active,Geodetic eye,double height,terrain::Lod lod,

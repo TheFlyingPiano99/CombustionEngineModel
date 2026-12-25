@@ -106,6 +106,7 @@ T vesselDensity_kg_m3(VesselRole role) {
     case VesselRole::radiator: return T(700);       // tubes, fins and coolant
     case VesselRole::headerTank: return T(450);
     case VesselRole::carburettor: return T(2200);
+    case VesselRole::injectionPump: return T(3500);
     case VesselRole::fuelPump: return T(2300);
     }
     return T(1000);

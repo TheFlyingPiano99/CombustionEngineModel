@@ -165,6 +165,52 @@ void testWater() {
     require(water.sample(55,40).u==0,"Incoming water must have no residual wake");
 }
 
+void testGrounding(const engine_document::Document& drawing) {
+    const auto step=[](Boat& b,float slope) {
+        workshop::LaunchBed bed;
+        const auto coverage=[](float x,float){return std::clamp(.5f-x*.1f,0.f,1.f);};
+        bed.fill(b.x,b.y,[&](float x,float y) {
+            return workshop::LaunchBed::Column{slope*std::max(x,0.f),.14f*std::max(-x,0.f),coverage(x,y)};
+        });
+        b.water.setBanks(coverage);
+        b.advance(.02f,{},&bed);
+    };
+    const auto run=[&](float speed,float slope) {
+        Boat b;
+        b.install(drawing);
+        b.x=-3.6f;
+        b.heading=0;
+        b.speed=speed;
+        b.water=workshop::CanalWater({0,0});
+        b.board();
+        for(int i=0;i<150;++i) step(b,slope);
+        std::cout<<"Beach run "<<speed<<" m/s, grade "<<slope<<": "<<b.x<<" m, speed "<<b.groundSpeed()
+                 <<", lift "<<b.originHeight()<<", pitch "<<b.pitch<<", grounded "<<b.aground<<std::endl;
+        require(std::isfinite(b.x) && std::abs(b.heave)<1 && std::abs(b.pitch)<.7f,
+                "Bed contact must not launch or bury the hull");
+        return b;
+    };
+    const auto slow=run(1.f,.06f);
+    auto cruise=run(2.8f,.06f);
+    auto fast=run(7.f,.06f);
+    const auto flat=run(7.f,0.f);
+    require(slow.x<0 && cruise.aground && cruise.x+2.4f>0 && cruise.x>slow.x &&
+            fast.x>0 && fast.x>cruise.x+1 && flat.x>fast.x,
+            "Momentum carries the hull up a beach; climbing costs kinetic energy");
+    require(fast.aground && fast.groundSpeed()<.1f && fast.originHeight()>.18f,
+            "A beached hull rests on the bed and loses speed to friction");
+    cruise.tow=Winch::Tow{{Winch::Kind::truck},{-2,0,.4f},{-1800,0,0}};
+    for(int i=0;i<120 && cruise.x>-5;++i) step(cruise,.06f);
+    require(cruise.x<-4 && !cruise.aground,"A stern tow must refloat the boat without recovery");
+    const auto stop=fast.x;
+    workshop::LaunchBed dry;
+    dry.fill(fast.x,fast.y,[](float,float){return workshop::LaunchBed::Column{0,0,0};});
+    fast.tilt=.48f;
+    for(int i=0;i<70;++i) fast.advance(.02f,{.paddle=true},&dry);
+    require(fast.aground && fast.load.wet==0 && std::abs(fast.x-stop)<.1f,
+            "No phantom paddling, propeller immersion or water thrust on land");
+}
+
 int main(int argc,char** argv) try {
     require(argc==2,"Expected a launch drawing");
     testHull();
@@ -172,6 +218,7 @@ int main(int argc,char** argv) try {
     testWater();
     Boat b;
     auto d=engine_document::load<float>(argv[1]);
+    testGrounding(d);
     {
         Boat drifting;
         drifting.install(d);
@@ -299,9 +346,24 @@ int main(int argc,char** argv) try {
         for(int i=0;i<175;++i) force=m.step(.008f,bow,true,{});
         require(m.state==State::hauling && m.tip.x==4 && force.x>0 && a.line.connected(),
                 "Caught hook draws the cleat toward the post independently of the anchor");
+        const float hauling=m.line.paid;
+        m.step(.008f,bow,true,{},-1);
+        const float eased=m.line.paid;
+        m.step(.008f,bow,true,{});
+        require(eased>hauling && m.line.paid==eased && m.state==State::holding && a.line.paid==paid,
+                "Letting out the mooring overrides automatic haul; release holds the new length");
+        for(int i=0;i<1000;++i) m.step(.008f,bow,true,{},-1);
+        require(m.line.paid==Rig::throwRange,"Manual payout stops at the end of the mooring rope");
+        m.step(.008f,bow,true,{},1);
+        require(m.line.paid<Rig::throwRange && m.tip.x==4,"Haul in without unhooking the post");
+        a.step(.008f,bow,false,{},-1);
+        require(a.line.paid>paid,"Anchor payout works independently of the mooring");
+        for(int i=0;i<100;++i) a.step(.008f,bow,false,{},1);
+        require(a.line.paid==6 && a.tip.z==-5 && a.state==State::holding,
+                "Hauling in slack stops at the bed depth without weighing the anchor");
         a.start(bow,Rig::eyes[0],{0,0,-60},false);
         for(int i=0;i<5000 && a.deployed();++i) {
-            a.step(.008f,bow,false,{});
+            a.step(.008f,bow,false,{},-1);
             require(a.line.paid<=Rig::anchorLength && a.state!=State::holding,
                     "No fictitious bottom beyond the end of the rode");
         }

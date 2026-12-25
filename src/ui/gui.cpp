@@ -1770,7 +1770,7 @@ void GUI::update(const EngineDashboardData& data, float seconds) {
     // Instrument needles have some inertia, including when a powered gauge falls back to its stop.
     const std::array<float, 12> needleTargets{
         data.crankshaftRPM, data.propellerRPM, data.manifoldPressure_kPa, power_kW, fuelFlow_kg_h,
-        mixtureCut ? 20.0f : airFuelRatio, data.exhaustTemperature_K, data.cylinderHeadTemperature_K,
+        mixtureCut ? (data.diesel ? 120.f : 20.f) : airFuelRatio, data.exhaustTemperature_K, data.cylinderHeadTemperature_K,
         data.oilTemperature_K, data.coolantTemperature_K,
         data.supercharger ? data.supercharger->interstagePressure_kPa : 0.0f, blowerRPM};
     const float needleResponse = std::min(1.0f, seconds * 10);
@@ -1910,9 +1910,9 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
     const float blowerRPM = powered && data.supercharger ? data.supercharger->impellerRPM : 0.0f;
     {
         drawPlate(layout.quadrantPlate);
-        drawLever(layout.leverSlots[0], data.throttle, {32, 32, 30, 255}, "THROTTLE", "OPEN", "IDLE",
+        drawLever(layout.leverSlots[0], data.throttle, {32, 32, 30, 255}, data.diesel ? "RACK" : "THROTTLE", "OPEN", "IDLE",
                   format("%3.0f%%", data.throttle * 100));
-        drawLever(layout.leverSlots[1], data.mixture, {170, 38, 28, 255}, "MIXTURE", "RICH", "CUT-OFF",
+        drawLever(layout.leverSlots[1], data.mixture, {170, 38, 28, 255}, data.diesel ? "FUEL" : "MIXTURE", data.diesel ? "RUN" : "RICH", "CUT-OFF",
                   format("%3.0f%%", data.mixture * 100));
         if (data.hasCoolingSystem) {
             drawLever(layout.leverSlots[2], data.radiatorOpening, {37, 97, 154, 255}, "COOLANT", "OPEN", "SHUT",
@@ -1958,9 +1958,9 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
     {
         const Rectangle& plate = layout.switchPlate;
         drawPlate(plate);
-        drawEngraved("MAGNETOS", plate.x + 18, plate.y + 8, 10, cream);
-        drawEngraved("ON", plate.x + 18, plate.y + 26, 10, dimCream);
-        drawEngraved("OFF", plate.x + 18, plate.y + 56, 10, dimCream);
+        drawEngraved(data.diesel ? "DIESEL" : "MAGNETOS", plate.x + 18, plate.y + 8, 10, cream);
+        if (!data.diesel) drawEngraved("ON", plate.x + 18, plate.y + 26, 10, dimCream);
+        if (!data.diesel) drawEngraved("OFF", plate.x + 18, plate.y + 56, 10, dimCream);
         for (std::size_t magneto = 0; magneto < layout.magnetoSwitches.size(); ++magneto) {
             const Vector2 base = layout.magnetoSwitches[magneto];
             drawToggle(base, data.magnetosEnabled[magneto]);
@@ -2033,8 +2033,10 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
         });
         gauges.push_back([&](Vector2 c, float r) {
             drawGauge(c, r, "AIR/FUEL", "RATIO",
-                      {.minimum = 8, .maximum = 20, .majorStep = 2, .minorDivisions = 2, .greenFrom = 12,
-                       .greenTo = 16},
+                      data.diesel ? Dial{.minimum = 0, .maximum = 120, .majorStep = 20, .minorDivisions = 4,
+                                         .greenFrom = 18, .greenTo = 100}
+                                  : Dial{.minimum = 8, .maximum = 20, .majorStep = 2, .minorDivisions = 2,
+                                         .greenFrom = 12, .greenTo = 16},
                       needles[5], mixtureCut ? "CUT" : format("%.1f", airFuelRatio));
         });
         gauges.push_back([&](Vector2 c, float r) {

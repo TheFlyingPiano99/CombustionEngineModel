@@ -167,6 +167,7 @@ struct EngineDashboardData {
     bool coolantBoiling = false;
     std::optional<EngineBlockPose<float>> engineBlockPose;
     float throttle = 0;
+    bool diesel = false;
     float mixture = 0;
     float gearRatio = 1;                          // crankshaft speed / propeller speed
     float fuelReserve_kg = 0;                     // fuel left in the tank

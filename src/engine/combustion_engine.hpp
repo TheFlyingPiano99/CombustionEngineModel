@@ -2516,8 +2516,10 @@ public:
     }
 
     void evolveThermodynamicsUnlocked(T timeStep_s) {
+        const auto* diesel = injectionSystem ? injectionSystem->dieselSettings() : nullptr;
         for (auto& pipe : pipeComponents) {
-            pipe.evolve(timeStep_s);
+            if (diesel) pipe.evolveDiesel(timeStep_s, *diesel);
+            else pipe.evolve(timeStep_s);
         }
     }
 
@@ -2562,6 +2564,11 @@ public:
             const T boost = electrics ? electrics->pumpSpeed(ElectricDeviceRole::fuelPump).value_or(T(0)) : T(0);
             injectionSystem->setFuelPumpDelivery(mechanical, boost);
             injectionSystem->update(timeStep_s);
+            if (injectionSystem->dieselSettings() && crankshaft && !valveConnections.empty()) {
+                const auto& cam = *valveConnections.front();
+                injectionSystem->deliverDiesel(cam.getCycleAngle_rad() - cam.getCrankshaftAngleOffset_rad(),
+                                               crankshaft->getSpeed_rad_s() * T(30) / std::numbers::pi_v<T>);
+            }
             if (supercharger && injectionSystem->getParameters().fullBoost_kPa > 0)
                 injectionSystem->regulateBoost(connections[superchargerStages.back()].getSecondComponent().getPressure_kPa(),
                                                timeStep_s);

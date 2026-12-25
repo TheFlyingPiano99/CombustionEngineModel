@@ -11,7 +11,7 @@ struct Beam {
     mat4 viewProjection;
     vec4 position; // w: reach
     vec4 color;    // w: headlight reflector
-    vec4 tile;     // shadow atlas pixels
+    vec4 tile;     // xy: pixel origin, z: side, w: depth array layer
 };
 struct CloudField {
     vec4 grid;              // divisions, left, top, confidence
@@ -39,9 +39,7 @@ layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
     vec4 wakeBounds;        // moving solver patch, min.xy and max.xy in metres
     vec4 rooms;             // local hour, darkness, evening flag, local day
     vec4 terrainRange;      // xy: coarse terrain fade, z: snowline, w: mud atlas word offset or zero
-    vec4 truck;             // xyz: centre, w: active emitters
-    Beam beams[8];
-    Beam lantern[6];        // +X, -X, +Y, -Y, +Z, -Z; zero reach when culled
+    vec4 fleet;             // xy: mud track centre (m), w: number of illuminated vehicle rigs
     vec4 sunEye;            // w: caster padding, zero when cascades are disabled
     SunCascade sun[3];
     vec4 source;            // xyz: active Sun or Moon direction, w: total cloud cover
@@ -145,6 +143,13 @@ float shore(vec2 uv) {
 #endif
 layout(set = LIGHTING_SET, binding = 1) uniform sampler2DShadow lampShadow;
 layout(set = LIGHTING_SET, binding = 6) uniform sampler2D blockerDepth;
+struct VehicleRig {
+    vec4 bounds; // influence sphere in scene units
+    ivec4 meta;  // face count, omnidirectional flag
+    Beam faces[8];
+};
+layout(std430,set=LIGHTING_SET,binding=7) readonly buffer VehicleLights { VehicleRig rigs[]; };
+layout(set=LIGHTING_SET,binding=8) uniform sampler2DArrayShadow vehicleShadow;
 
 bool outsideWindow(vec3 p, vec3 eye) {
     vec2 delta=p.xy-eye.xy;
@@ -400,11 +405,17 @@ float lampVisibility(vec3 p, vec3 n) {
 float beamVisibility(Beam b,vec3 q) {
     // Keep comparison taps inside this face, including along cube edges.
     vec2 uv=b.tile.xy+clamp((.5+vec2(.5,-.5)*q.xy)*b.tile.z,vec2(1.),vec2(b.tile.z-1.));
-    return shadowBox(uv,q.z);
+    vec2 t=1./vec2(textureSize(vehicleShadow,0).xy);
+    vec4 where=vec4(uv*t,b.tile.w,q.z);
+    vec4 dx=vec4(.5*t.x,0,0,0),dy=vec4(0,.5*t.y,0,0);
+    return .25*(textureGrad(vehicleShadow,where-dx-dy,vec2(0),vec2(0))
+               +textureGrad(vehicleShadow,where+dx-dy,vec2(0),vec2(0))
+               +textureGrad(vehicleShadow,where-dx+dy,vec2(0),vec2(0))
+               +textureGrad(vehicleShadow,where+dx+dy,vec2(0),vec2(0)));
 }
 
-vec3 lanternLight(vec3 p,vec3 n) {
-    vec4 bulb=lighting.lantern[0].position;
+vec3 lanternLight(int rig,vec3 p,vec3 n) {
+    vec4 bulb=rigs[rig].faces[0].position;
     vec3 ray=p-bulb.xyz;
     float d2=dot(ray,ray);
     float facing=-dot(n,ray);
@@ -412,10 +423,10 @@ vec3 lanternLight(vec3 p,vec3 n) {
     // One point source, not six additive cones. Select the face after
     // applying the normal bias so even corner samples stay in bounds.
     float d=sqrt(d2);
-    vec3 v=ray+n*(.003*lighting.skyColor.w+1.6*d/lighting.lantern[0].tile.z);
+    vec3 v=ray+n*(.003*lighting.skyColor.w+1.6*d/rigs[rig].faces[0].tile.z);
     vec3 a=abs(v);
     int axis=a.x>=max(a.y,a.z) ? 0 : (a.y>=a.z ? 1 : 2);
-    Beam b=lighting.lantern[2*axis+(v[axis]<0. ? 1 : 0)];
+    Beam b=rigs[rig].faces[2*axis+(v[axis]<0. ? 1 : 0)];
     vec4 clip=b.viewProjection*vec4(v,1.);
     if(clip.z<0. || clip.z>clip.w) return vec3(0.);
     float r2=d2/(bulb.w*bulb.w);
@@ -423,14 +434,10 @@ vec3 lanternLight(vec3 p,vec3 n) {
     return b.color.rgb*(facing/d)*attenuation*beamVisibility(b,clip.xyz/clip.w);
 }
 
-vec3 truckLight(vec3 p, vec3 n) {
+vec3 truckLight(int rig,vec3 p, vec3 n) {
     vec3 sum=vec3(0.);
-    if(lighting.truck.w==0.) return sum;
-    vec3 delta=p-lighting.truck.xyz;
-    float reach=53.*lighting.skyColor.w;
-    if(dot(delta,delta)>reach*reach) return sum;
-    for(int i=0;i<int(lighting.truck.w);++i) {
-        Beam b=lighting.beams[i];
+    for(int i=0;i<rigs[rig].meta.x;++i) {
+        Beam b=rigs[rig].faces[i];
         vec3 toBulb=b.position.xyz-p;
         float facing=dot(n,toBulb);
         float d2=dot(toBulb,toBulb);
@@ -454,14 +461,27 @@ vec3 truckLight(vec3 p, vec3 n) {
     return sum;
 }
 
-// The lamp's and the flames' light at p, banded like the sun's.
+vec3 vehicleLight(vec3 p,vec3 n) {
+    vec3 sum=vec3(0.);
+    for(int i=0;i<int(lighting.fleet.w);++i) {
+        // Reject the whole rig before reading individual shadow matrices.
+        vec4 bounds=rigs[i].bounds;
+        vec3 delta=p-bounds.xyz;
+        if(dot(delta,delta)>=bounds.w*bounds.w) continue;
+        if(rigs[i].meta.y!=0) sum+=lanternLight(i,p,n);
+        else sum+=truckLight(i,p,n);
+    }
+    return sum;
+}
+
+// Shadowed vehicle lamps plus the workshop lamp and exhaust flames.
 vec3 localLight(vec3 p, vec3 n, bool shadowed) {
     vec3 toLamp = lighting.lampPosition.xyz - p;
     float d = length(toLamp);
     vec3 l = toLamp / max(d, 1e-4);
     float cone = smoothstep(0.34, 0.57, dot(-l, lighting.lampAxis.xyz));   // the shade's 70 degrees, softened
     float r = d / lighting.lampPosition.w;
-    vec3 result = truckLight(p,n)+lanternLight(p,n);
+    vec3 result = vehicleLight(p,n);
     if (cone > 0.0 && dot(n, l) > 0.0) {
         float visible = shadowed ? lampVisibility(p, n) : 1.0;
         result += lighting.lampColor.rgb * toonStep(dot(n, l) / (1.0 + r * r)) * cone * visible;

@@ -34,6 +34,7 @@ public:
         int winch=0; // +1 haul, -1 pay out
     };
     static constexpr float homeX=-34, homeY=0, wheelbase=3.36f;
+    static constexpr auto stockDrawing="om352.xml";
     static constexpr float engineX=1.56f, engineZ=.96f;
     static constexpr float pipeEnd=-3.14f;
     static constexpr float longitudinal(int a) { return (a?-.5f:.5f)*wheelbase; }
@@ -99,6 +100,7 @@ public:
     }};
     float time=0,exhaust=0;
     std::array<float,2> tailpipeFlow{}; // smoothed outward kg/s, per bank
+    bool diesel=false;
     bool driving=false,ignition=false,parking=true,lights=false,braking=false,blocked=false;
     EngineBlockPose<float> mount{};
     std::unique_ptr<CombustionEngine<float>> engine;
@@ -114,6 +116,8 @@ public:
     void leave();
     void parkInPlace();
     void park();
+    bool resolveTruck(Car& other);
+    bool resolveBarriers(std::span<const Barrier> barriers);
     void advance(float dt,Controls keys,const Surface& surface,Atmosphere air={},
                  const WaterEnvironment* environment=nullptr,std::span<const Barrier> barriers={},
                  bool fineContact=false,Tow* tow=nullptr);
@@ -126,7 +130,11 @@ private:
     void waterForces(float dt,const std::array<Ground,4>& ground,const Surface& surface,
                      const WaterEnvironment* environment);
     void switchLamps(bool brakePedal);
-    bool resolveBarriers(std::span<const Barrier> barriers);
+    struct Chassis {
+        planar_contact::Footprint footprint;
+        float side,bottom,top;
+    };
+    Chassis chassisBounds(const linearalgebra::Mat3& pose) const;
     Vector2 travelRemainder{};
 public:
     // Contact probes for bumper, hood, steps, tray, cab shoulders and roof.

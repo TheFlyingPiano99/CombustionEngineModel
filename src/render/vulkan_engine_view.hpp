@@ -19,6 +19,7 @@
 #include "world/bathymetry.hpp"
 
 namespace engine_document { struct MeasuredAssembly; template<class T> struct BasicDocument; }
+namespace world { class TerrainCache; }
 class CFD_simulation;
 class GUI;
 struct EngineControlInput;
@@ -65,7 +66,8 @@ public:
         bool space;
     };
     StreamingView streamingView() const;
-    void setChartSource(world::TileStreamService::Fetcher fetch,world::WeatherService::Fetcher weather);
+    void setChartSource(world::TileStreamService::Fetcher fetch,world::WeatherService::Fetcher weather,
+                        world::TerrainCache& cache);
     static world::TerrainTile decodeElevationTile(world::TileKey tile, const std::string& png);
     void setElevationTile(world::ElevationData tile);
     void setAerialWindow(const world::AerialWindow& tiles);

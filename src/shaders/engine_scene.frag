@@ -1215,7 +1215,7 @@ void main() {
         vec3 gravel=gravelMaterial(p,length(fwidth(p)),1.,slope);
         n=normalize(n-vec3(slope*n.z,0.));
         vec3 light=lighting.ambient.rgb+lighting.skyColor.rgb*max(0.,dot(n,lighting.source.xyz));
-        pixel=vec4(gravel*(light+truckLight(worldPosition,n)+lanternLight(worldPosition,n)),tag);
+        pixel=vec4(gravel*(light+vehicleLight(worldPosition,n)),tag);
         return;
     }
     vec4 paint = surfaceColor;
@@ -1361,7 +1361,7 @@ void main() {
             float mud=nearFade*smoothstep(.31,.77,moisture);
             base=mix(base,mix(soil,pondBed,pond),mud);
             response=mix(response,mix(vec2(.18,.28)*rain.y,vec2(0.,1.),pond),mud);
-            float radius=length(local-lighting.truck.xy/lighting.skyColor.w);
+            float radius=length(local-lighting.fleet.xy);
             if(lighting.terrainRange.w>0. && radius<15. && footprint<.3) {
                 vec3 relief=trackRelief(local);
                 float fade=(1.-paved)*(1.-smoothstep(12.,15.,radius))*(1.-smoothstep(.06,.3,footprint));

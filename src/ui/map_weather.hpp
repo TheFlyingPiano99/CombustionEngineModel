@@ -69,10 +69,9 @@ public:
     Layer layer=Layer::clouds;
     bool enabled=false;
     WeatherGrid::Fetch fetch;
-    bool click(Vector2 mouse,float width);
     std::optional<Conditions> drawField(workshop_ui::Canvas& canvas,const world::chart::View& view,
               Vector2 mouse,world::chart::Point player,const world::WeatherSample& live);
-    void drawPanel(float width,Vector2 mouse,std::optional<Conditions> reading) const;
+    void drawPanel(float width,std::optional<Conditions> reading) const;
 private:
     using Clock=std::chrono::steady_clock;
     WeatherGrid grid,previous;

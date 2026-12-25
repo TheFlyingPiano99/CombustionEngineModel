@@ -593,6 +593,112 @@ void checkPropellerDrawings() {
     }
 }
 
+void checkInjection(const Document& d) {
+    const auto& spec = *d.diesel;
+    PipeComponent<float> inlet, manifold;
+    GasConnection<float> duct(inlet, manifold, 0);
+    InjectionSystem<float> pump(duct, d.carburettor);
+    constexpr float cycle = 4 * std::numbers::pi_v<float>;
+    pump.configureDiesel(spec, cycle - .5f);
+    const auto air = FuelComposition<float>::createEnvironmentAir(298, .001f);
+    PipeComponent<float> chamber(air);
+    pump.addInjector(chamber, 0);
+    pump.setThrottle(1);
+    pump.deliverDiesel(cycle - .4f, 1600);
+    require(pump.getTotalFuelConsumed_kg() == 0, "Injection before the pump window");
+    pump.deliverDiesel(0, 1600);
+    const auto partial = pump.getTotalFuelConsumed_kg();
+    require(partial > 0 && partial < spec.fullDose_kg, "Injection should span TDC");
+    pump.deliverDiesel(.3f, 1600);
+    pump.deliverDiesel(.3f, 1600);
+    pump.deliverDiesel(.1f, -100);
+    require(std::abs(pump.getTotalFuelConsumed_kg() - spec.fullDose_kg) < 1e-9f &&
+            std::abs(chamber.getComposition().mass_kg - air.mass_kg - spec.fullDose_kg) < 1e-9f,
+            "One metered dose across wrap; no delivery at rest or in reverse");
+    chamber.setSpark(true);
+    chamber.evolveDiesel(.005f, spec);
+    require(chamber.getTotalFuelBurned_kg() == 0, "A cold diesel must not fire from a spark");
+    chamber.changeVolume_m3(.001f / d.design.compressionRatio);
+    chamber.evolveDiesel(.005f, spec);
+    require(chamber.getTotalFuelBurned_kg() > 0, "Hot compressed air must ignite the spray");
+}
+
+void checkDiesel(const std::filesystem::path& dir) {
+    auto d = load<float>(dir / "om352.xml");
+    require(d.diesel && d.layout.cylinders.size() == 6, "Missing inline diesel");
+    checkInjection(d);
+    const auto precise = load<double>(dir / "om352.xml");
+    require(precise.assemble(precise.design).getMagnetoCount() == 0, "Double precision diesel assembly");
+    auto invalid = d;
+    invalid.diesel->cutoff_rpm = invalid.diesel->rated_rpm;
+    bool rejected = false;
+    try { invalid.assemble(invalid.design); } catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected, "Zero-width governor band must be rejected");
+    const auto file = std::filesystem::current_path() / "diesel-test.xml";
+    save(d, file);
+    auto saved = load<float>(file);
+    std::filesystem::remove(file);
+    require(saved.diesel && saved.diesel->fullDose_kg == d.diesel->fullDose_kg, "Lost diesel calibration");
+    auto e = saved.assemble(saved.design);
+    const auto inlet = e.getGasConnection(d.throttle).getOpeningArea_m2();
+    e.setThrottle(1);
+    require(inlet > .004f && e.getGasConnection(d.throttle).getOpeningArea_m2() == inlet,
+            "Diesel rack must not throttle the air");
+    e.setThrottle(0);
+    require(e.getMagnetoCount() == 0, "Diesel has spark ignition");
+    e.switchOffElectricalSystems();
+    e.setGroundPower(false);
+    e.setBatteryMaster(true);
+    e.setGeneratorField(true);
+    e.setFuelPumpEnabled(true);
+    e.setElectricLoadSwitch(ElectricDeviceRole::starterMotor, true);
+    e.setElectricLoadSwitch(ElectricDeviceRole::primingPump, true);
+    e.setStarterEngaged(true);
+    auto advance = [&](int steps) {
+        for (int i=0; i<steps; ++i) e.evolveState(.00002f);
+        std::cout << "OM352 " << e.getCranckshaftRPM() << " rpm, " << e.getTotalFuelConsumed_kg()
+                  << " kg, block " << e.getBlockMassProperties()->mass_kg << std::endl;
+    };
+    advance(50000);
+    e.setElectricLoadSwitch(ElectricDeviceRole::primingPump, false);
+    e.setStarterEngaged(false);
+    advance(50000);
+    require(e.getCranckshaftRPM() > 450 && e.getCranckshaftRPM() < 900, "Diesel failed to idle");
+    for (const auto& c : d.layout.cylinders)
+        require(e.getPipeComponent(c.chamberPipe).getTotalFuelBurned_kg() > 0, "Dead injector");
+    e.setThrottle(1);
+    advance(100000);
+    require(e.getDriveshaftLoadPower_W() > 10000, "Diesel cannot pull the stand propeller");
+    e.setClutchEngaged(false);
+    advance(75000);
+    require(e.getCranckshaftRPM() > 2800 && e.getCranckshaftRPM() < 3150, "Diesel speed governor");
+    // A speed-controlled brake: restore shaft speed each step and sum
+    // reaction impulses over complete cycles, after clearing transients.
+    auto* crank = e.getCrankshaft();
+    bool inRange = true;
+    for (float rpm : {1600.f, 2800.f}) {
+        const float omega = rpm * std::numbers::pi_v<float> / 30;
+        constexpr int perCycle = 3000;
+        const float dt = 120 / (rpm * perCycle);
+        double torque = 0;
+        for (int i = 0; i < 10 * perCycle; ++i) {
+            crank->setSpeed_rad_s(omega);
+            const auto inertia = crank->getEffectiveMomentOfInertia_kgm2();
+            e.evolveState(dt);
+            if (i >= 5 * perCycle) torque += (crank->getSpeed_rad_s() - omega) * inertia / dt;
+        }
+        torque /= 5 * perCycle;
+        const double reference = rpm == 1600 ? 363 : 96000 / omega;
+        inRange &= std::abs(torque / reference - 1) < .12;
+        std::cout << "OM352 brake at " << rpm << " rpm: " << torque << " Nm, " << torque*omega/1000 << " kW" << std::endl;
+    }
+    require(inRange, "OM352 brake curve outside reference range");
+    e.setFuelPumpEnabled(false);
+    const auto fuel = e.getTotalFuelConsumed_kg();
+    advance(10000);
+    require(e.getTotalFuelConsumed_kg() == fuel, "Diesel stop lever must cut fuel immediately");
+}
+
 int main(int argc, char** argv) try {
     checkPropellerDrawings();
     const auto slender = spinnerProfile(SpinnerShape::tapered);
@@ -605,6 +711,7 @@ int main(int argc, char** argv) try {
     checkMasterVolume();
     checkWorkshopSound();
     const std::filesystem::path dir(argv[1]);
+    checkDiesel(dir);
     checkMeasuredDrawings(dir);
     CFD_simulation flow({.targetCellCount = 1000});
     const auto air = Atmosphere::altitude(3000);

@@ -1460,6 +1460,9 @@ namespace {
     */
     void cylinderParts(Mesh& solid, Mesh& glass, const EngineSceneState<float>& state, float time) {
         const auto& cylinders = state.layout->cylinders;
+        const bool diesel = std::ranges::any_of(state.layout->vessels, [](const auto& vessel) {
+            return vessel.role == VesselRole::injectionPump;
+        });
         for (std::size_t i = 0; i < cylinders.size(); ++i) {
             const auto& c = cylinders[i];
             const float bore = c.bore_m;
@@ -1478,7 +1481,11 @@ namespace {
                 tube(solid, at(c,head-.004f,side*.31f*bore), at(terminal), .005f*unitsPerMeter,
                      .008f*unitsPerMeter, plugTip);
             }
-            if (!wired)
+            if (diesel) {
+                const auto nozzle = at(c, head - .001f);
+                const auto unionEnd = at(c, head + .039f, -.038f);
+                tube(solid, nozzle, unionEnd, .003f*unitsPerMeter, .009f*unitsPerMeter, steel);
+            } else if (!wired)
                 tube(solid, at(c, head - 0.004f, 0.18f * bore), at(c, head + 0.05f, 0.18f * bore),
                      0.05f * bore * unitsPerMeter, 0.05f * bore * unitsPerMeter, plugTip);
             const float gasRadius = 0.48f * bore * unitsPerMeter;
@@ -1735,6 +1742,10 @@ namespace {
         }
         for (std::size_t i = 0; i < layout.vessels.size(); ++i) {
             const auto& vessel = layout.vessels[i];
+            if (vessel.role == VesselRole::injectionPump) {
+                if (groups[Group::fuel]) castBox(solid, at(vessel.centre_m), at(vessel.halfSize_m), steel);
+                continue;
+            }
             if (vessel.role == VesselRole::carburettor) {
                 continue;
             }
@@ -2374,8 +2385,8 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     truckDraws.clear();
     boatDraws.clear();
     truckGlass.clear();
-    lighting.beams.clear();
-    lighting.lantern.reset();
+    lighting.vehicles.clear();
+    lighting.flames.clear();
     auto site=planetOverview ? getGlobalLocation() : locationAt(observer);
     site.height_m=observer.z/unitsPerMeter;
     const auto now=planetWorld.now();
@@ -2445,13 +2456,10 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         const auto d=boatDepth();
         if(d.meters>0) boat.water.setDepth(d.meters);
     }
-    // At the Budapest mooring due north runs into the bank in ~12 m.
-    // Point northeast along the surveyed channel on departure.
-    if(renderBoat && !boat.aboard && !boat.tow && !boat.adrift && boat.x==boat.dockX && boat.y==0 && getWorkshopLocationIndex()==0)
-        boat.heading=60.f*DEG2RAD;
     // Sample the current streamed surface before placing the hull and wake.
     buildTerrain(frameSeconds);
     advanceCrossings(frameSeconds);
+    prepareHangarLaunch();
     boatStart = vertices.size();
     buildLaunches(vertices);
     boatEnd = vertices.size();
@@ -4528,6 +4536,8 @@ void EngineScene::buildMesh(const EngineSceneState<float>& state, std::vector<En
                 fuelLine(mesh, *fuelRoutes->boost, fuel.boostVolume_m3, spacing_m);
             }
             fuelLine(mesh, fuelRoutes->delivery, fuel.pumpedVolume_m3, spacing_m);
+            for (const auto& pipe : state.layout->pipes)
+                if (pipe.role == PipeRole::fuelSupply) routeTube(mesh, pipe, 1, fuelGreen);
         } else {
             routeTube(mesh, fuelRoutes->mechanical, 1, steel);
             if (fuelRoutes->boost) routeTube(mesh, *fuelRoutes->boost, 1, steel);
@@ -5069,11 +5079,20 @@ void EngineScene::recenterLaunch() {
     const bool far=std::hypot(east,north)>18000;
     if(!far && !sailingFrame) return;
     const auto geo=locationAt(meters(east,north,0));
-    const auto prior=terrainFrame();
     if(sailingFrame && world::bearingTo(geo,getGlobalLocation()).distance_m<16000)
-        sailingFrame.reset();
-    else if(far) sailingFrame.emplace(geo);
+        setSailingFrame(std::nullopt);
+    else if(far) setSailingFrame(world::LocalFrame(geo));
     else return;
+    const auto local=terrainFrame().toLocal(geo);
+    boat.x=local.east_m-boatDatumX();
+    boat.y=local.north_m;
+    boat.water.translate(local.east_m-east,local.north_m-north);
+    observer=meters(local.east_m,local.north_m,0);
+}
+
+void EngineScene::setSailingFrame(std::optional<world::LocalFrame> frame) {
+    const auto prior=terrainFrame();
+    sailingFrame=std::move(frame);
     // Every launch and its ropes share one tangent frame. Keep far-away
     // hulls out of local physics until the camera returns to their region.
     for(size_t id=0;id<launches.size();++id) {
@@ -5091,11 +5110,6 @@ void EngineScene::recenterLaunch() {
         b.rig.translate({dx,dy,0});
         site.reset();
     }
-    const auto local=terrainFrame().toLocal(geo);
-    boat.x=local.east_m-boatDatumX();
-    boat.y=local.north_m;
-    boat.water.translate(local.east_m-east,local.north_m-north);
-    observer=meters(local.east_m,local.north_m,0);
     resetTerrainFrame();
     bedDepths.clear();
     terrainMeshDirty=true;
@@ -5122,12 +5136,12 @@ void EngineScene::observeLaunch(float seconds, Vector3& freeEye) {
 
 // The vehicle, not the camera or the selected render LOD, owns this
 // small collision list. Refresh on a map change or after 8 m of travel.
-void EngineScene::refreshBarriers(Vector2 center,bool launch,std::optional<size_t> passive) {
-    // Scenery can be reused, but the other vehicles can move every tick.
-    const auto exclude=passive ? passive : (!launch && truck.driving ? std::optional{activeTruck} : std::nullopt);
+void EngineScene::refreshBarriers(Vector2 center,bool launch,bool spawning) {
+    // Boats and placement probes need truck footprints. Truck physics
+    // resolves both moving bodies together, never as fixed scenery.
     if(barrierCenter && launch==launchBarriers && Vector2DistanceSqr(center,*barrierCenter)<64) {
         barriers.resize(staticBarrierCount);
-        truckBarriers(center,exclude);
+        truckBarriers(center,launch || spawning);
         return;
     }
     barrierCenter=center;
@@ -5177,7 +5191,7 @@ void EngineScene::refreshBarriers(Vector2 center,bool launch,std::optional<size_
     for(const auto& patch:treePatches) if(near(patch.center,patch.radius))
         solids(std::span(trees).subspan(patch.first,patch.count),true);
     staticBarrierCount=barriers.size();
-    truckBarriers(center,exclude);
+    truckBarriers(center,launch || spawning);
 }
 
 void EngineScene::advanceLaunch(float seconds,Launch::Controls controls) {
@@ -5187,13 +5201,35 @@ void EngineScene::advanceLaunch(float seconds,Launch::Controls controls) {
     advancePair({Kind::boat,activeLaunch},seconds,{},controls);
 }
 
+const workshop::LaunchBed* EngineScene::launchBed(size_t id) {
+    const auto& b=launchAt(id);
+    if(!b.water.hasBanks() && !b.aground) return nullptr;
+    // Share soundings across all tow/winch substeps. Rebuild only on
+    // crossing a metre boundary or receiving new map, depth or DEM data.
+    auto& slot=launches[id];
+    auto& bed=slot.bed;
+    if(!bed || slot.bedRevision!=terrainGeneration || !bed->centered(b.x,b.y)) {
+        bed.emplace().fill(b.x,b.y,[&](float a,float north) {
+            const auto p=meters(boatDatumX()+a,north,0);
+            float bank;
+            const float depth=bottomDepth(locationAt(p),bank);
+            return workshop::LaunchBed::Column{launchWaterline(p)/unitsPerMeter,depth,.5f+bank/63.f};
+        });
+        slot.bedRevision=terrainGeneration;
+    }
+    // An entirely dry replacement map is not evidence that a
+    // previously floating hull travelled onto a beach.
+    return b.aground || bed->nearWater ? &*bed : nullptr;
+}
+
 void EngineScene::stepLaunch(size_t id,float seconds,Launch::Controls controls) {
     auto& b=launchAt(id);
     const bool savedWaiting=waitingForMap;
     waitingForMap=false;
     const float x=b.x,y=b.y,heading=b.heading;
     b.water.follow(x-2*std::cos(heading),y-2*std::sin(heading));
-    b.water.setBanks([&](float a,float b){return mappedCoverage(boatDatumX()+a,b).value_or(1.f);});
+    b.water.setBanks([&](float a,float north){return mappedCoverage(boatDatumX()+a,north).value_or(1.f);});
+    const auto* bottom=launchBed(id);
     b.water.updateCurrent(b.x,b.y,[this](float a,float y){return currentAt(boatDatumX()+a,y);});
     refreshBarriers({boatDatumX()+x,y},true);
     for(size_t other=0;other<launches.size();++other) {
@@ -5206,14 +5242,14 @@ void EngineScene::stepLaunch(size_t id,float seconds,Launch::Controls controls) 
     if(rig.winch.connected() || rig.anchor.deployed() || rig.mooring.deployed()) {
         for(float left=std::min(seconds,.1f);left>0;) {
             const float dt=std::min(left,.008f);
-            stepRig(b,dt,controls.winch);
-            b.advance(dt,controls);
+            stepRig(b,dt,controls);
+            b.advance(dt,controls,bottom);
             controls.lamp=controls.pull=false;
             left-=dt;
         }
     } else {
         b.lines={};
-        b.advance(seconds,controls);
+        b.advance(seconds,controls,bottom);
     }
     using namespace planar_contact;
     constexpr Footprint hull{.03f,2.03f,.92f};
@@ -5281,13 +5317,32 @@ void EngineScene::stepLaunch(size_t id,float seconds,Launch::Controls controls) 
             constexpr float h=.35f;
             const Vector2 gradient{sample(h,0)-sample(-h,0),sample(0,h)-sample(0,-h)};
             const float length=Vector2Length(gradient);
-            if(length<.0001f) break; // all land, no usable shoreline
+            if(bottom) {
+                // A gentle bank is a contact surface, not a vertical wall.
+                // Test the land grade separately from the submerged bed.
+                // On an entirely dry footprint the bed solve still applies.
+                if(length<.0001f) { clear=true; break; }
+                const Vector2 inward=Vector2Scale(gradient,1/length);
+                const auto top=[&](float d) {
+                    return launchWaterline(meters(point.x+d*inward.x,point.y+d*inward.y,0))/unitsPerMeter;
+                };
+                const float rise=top(-1.f)-top(.5f);
+                // A glancing scrape with too little transverse energy to
+                // lift the keel slides along the bank, not into it.
+                const float into=-Vector2DotProduct(velocity,inward);
+                constexpr float draft=-workshop::LaunchHull::lines[4].keel;
+                const bool graze=std::abs(Vector2DotProduct(inward,forward))<.4f &&
+                    into>0 && into*into<2*9.81f*draft && !b.tow && !rig.winch.connected() &&
+                    (.5f-wet)*2*h/length<.18f;
+                if(rise<=1.5f*.35f && !graze) { clear=true; break; }
+            }
+            if(length<.0001f) break;
             const Vector2 n=Vector2Scale(gradient,1/length);
             separate({n,std::min(.75f,(.5f-wet)*2*h/length)},offset.x*n.y-offset.y*n.x);
         }
         if(!clear) {
-            // Missing data or a fully dry replacement tile: retain the
-            // last known navigable pose rather than inventing a normal.
+            // Unknown coverage, an unrelated dry replacement or a trapped
+            // hull: retain the last safe pose rather than inventing a normal.
             if(waitingForMap || !touched) velocity={};
             b.yaw=0;
             touched=true;
@@ -5937,7 +5992,7 @@ void EngineScene::teleportWorkshop(std::size_t index, const std::filesystem::pat
         if (!next) {
             auto fresh = std::make_unique<Berth>();
             if (!stockLaunch.empty()) fresh->launch.install(stockLaunch);
-            if (truck.engine && !stockLaunch.empty()) fresh->truck.install(stockLaunch.parent_path()/"danube-t4.xml");
+            if (truck.engine && !stockLaunch.empty()) fresh->truck.install(stockLaunch.parent_path()/Car::stockDrawing);
             next = std::move(fresh);
         }
         std::swap(boat,next->launch);
@@ -6834,6 +6889,28 @@ void EngineScene::buildLamp(std::vector<EngineSceneVertex>& mesh, const EngineSc
 
 #include "render/fishing_gear.inl"
 #include "car/car.inl"
+// Each truck fits two 512 px headlights above six 256 px rear emitters.
+// Each launch needs only half a layer: six 256 px cube faces in two rows.
+// All positions are in layer-local pixels; lights never share a depth tile.
+void EngineScene::Lighting::addVehicle(VehicleLights rig) {
+    if(!rig.count) return;
+    const bool paired=rig.lantern && !vehicles.empty() && vehicles.back().lantern &&
+                      vehicles.back().faces.front().shadowTile.y==0;
+    const float layer=float(paired ? vehicles.back().layer() : vehicleLayerCount());
+    constexpr float large=VehicleLights::side/2,small=large/2;
+    const float row=rig.lantern && !paired ? 0.f : large;
+    unsigned head=0,other=0;
+    for(unsigned i=0;i<rig.count;++i) {
+        auto& beam=rig.faces[i];
+        if(beam.headlight) beam.shadowTile={large*head++,0,large,layer};
+        else {
+            beam.shadowTile={small*(other%4),row+small*(other/4),small,layer};
+            ++other;
+        }
+    }
+    vehicles.push_back(rig);
+}
+
 #include "render/truck.inl"
 #include "render/grass.inl"
 #include "render/fishing_boat.inl"
@@ -6928,7 +7005,6 @@ void EngineScene::updateLighting(const EngineSceneState<float>& state) {
     lighting.lamp = {toScene(lamp.getBulb_m()), Vector3Scale({1.0f, 0.78f, 0.52f}, 1.05f * light), 6.5f * unitsPerMeter};
     lighting.lampAxis = {axis[0], axis[1], axis[2]};
     // The flames light their surroundings blue and pink, flickering with them.
-    lighting.flames.clear();
     lighting.hallMin = meters(hall.aft_m, -hall.halfWidth_m, hall.floor_m);
     lighting.hallMax = meters(hall.fore_m, hall.halfWidth_m, hall.floor_m + hall.eaves_m);
     if (!workshopInterior) {

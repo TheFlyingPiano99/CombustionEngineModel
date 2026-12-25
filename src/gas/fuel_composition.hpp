@@ -12,6 +12,22 @@
 template<class T>
 class GasConnection;
 
+// Single-zone direct injection. The transported fractions and their sensible
+// heat/latent energy remain common to all pipes; reaction kinetics do not.
+template<class T>
+struct DieselParameters {
+    T cetane, advance_rad, duration_rad, fullDose_kg, idle_rpm, rated_rpm, cutoff_rpm;
+    T minimumAirFuelRatio, sprayTime_s, burnTime_s, hotWallRate_per_s;
+
+    void validate() const {
+        if (!(cetane >= 20 && cetane <= 100 && advance_rad >= 0 && advance_rad < 1 &&
+              duration_rad > 0 && duration_rad < 2 && fullDose_kg > 0 && fullDose_kg < 1 &&
+              idle_rpm > 0 && rated_rpm > idle_rpm && cutoff_rpm > rated_rpm &&
+              minimumAirFuelRatio >= 14.5 && sprayTime_s > 0 && burnTime_s > 0 && hotWallRate_per_s >= 0))
+            throw std::invalid_argument("Invalid diesel fuel, injection timing or governor");
+    }
+};
+
 template<class T>
 struct FuelComposition {
     static_assert(std::is_floating_point_v<T>, "Thermodynamics requires a floating-point type");
@@ -98,7 +114,7 @@ public:
     // overshoots. Zero treats the wall as an ideal reservoir at a fixed temperature.
     T evolve(T deltaTime, T wallTemperature_Kelvin, T volume_m3, bool spark = false,
              T heatTransferRate_per_s = T(10), T* heatFromWall_J = nullptr, T wallHeatCapacity_J_K = T(0),
-             T* fuelBurned_kg = nullptr) {
+             T* fuelBurned_kg = nullptr, const DieselParameters<T>* diesel = nullptr) {
         if (!std::isfinite(deltaTime) || deltaTime < T(0) || deltaTime > T(10)
             || !std::isfinite(wallTemperature_Kelvin) || wallTemperature_Kelvin <= T(0)
             || !std::isfinite(heatTransferRate_per_s) || heatTransferRate_per_s < T(0)
@@ -121,7 +137,7 @@ public:
             return getPressure_kPa(volume_m3);
         }
         return integrate(deltaTime, wallTemperature_Kelvin, volume_m3, spark, heatTransferRate_per_s,
-                         heatFromWall_J, wallHeatCapacity_J_K, fuelBurned_kg);
+                         heatFromWall_J, wallHeatCapacity_J_K, fuelBurned_kg, diesel);
     }
 
     // Instantaneous reversible adiabatic compression or expansion of the gas.
@@ -352,7 +368,8 @@ private:
     }
 
     T integrate(T deltaTime, T ambientTemperature_Kelvin, T volume_m3, bool spark,
-                T heatTransferRate_per_s, T* heatFromWall_J, T wallHeatCapacity_J_K, T* fuelBurned_kg) {
+                T heatTransferRate_per_s, T* heatFromWall_J, T wallHeatCapacity_J_K, T* fuelBurned_kg,
+                const DieselParameters<T>* diesel) {
         auto mass = massFractions();
         const auto kelvinByPhase = temperatures();
         const auto steps = static_cast<unsigned int>(std::ceil(deltaTime / T(0.0001)));
@@ -361,9 +378,9 @@ private:
         const auto& cp = p.cp;
         const auto& gasConstants = p.gasConstants;
         const T isoMole = p.isoMole;
-        const T oxygenPerFuel = p.oxygenPerFuel;
+        const T oxygenPerFuel = diesel ? T(14.5 * .23) : p.oxygenPerFuel;
         const T latentHeat = p.latentHeat;
-        const T heatingValue = p.heatingValue;
+        const T heatingValue = diesel ? T(42.6e6) : p.heatingValue;
         const T referenceTemperature = T(Constants::roomTemperature_Kelvin);
         T energy = (mass[1] + mass[2]) * latentHeat;
         for (std::size_t i = 0; i < mass.size(); ++i) {
@@ -411,25 +428,39 @@ private:
         T fuelBurnedFraction = T(0);
         for (unsigned int step = 0; step < steps; ++step) {
             const T capacity = heatCapacity();
+            // Hot, dense combustion gas increases head/liner heat flux.
+            // Unlike a fixed efficiency loss this transfers energy to the
+            // jacket and leaves less time for heat rejection at high rpm.
+            T rate = heatTransferRate_per_s;
+            if (diesel && kelvin > T(1000)) {
+                const T hot = std::min(T(1), (kelvin - T(1000)) / T(500));
+                rate += diesel->hotWallRate_per_s * hot * std::min(T(1), pressure(kelvin) / T(5000));
+            }
             T stepWallHeat_J;
             if (wallHeatCapacity_J_K > T(0)) {
                 // Exact two-body relaxation: the temperature difference decays at rate*(1 + Cgas/Cwall).
                 const T gasCapacity_J_K = capacity * mass_kg;
                 const T equilibrium = (gasCapacity_J_K * kelvin + wallHeatCapacity_J_K * wallKelvin)
                                       / (gasCapacity_J_K + wallHeatCapacity_J_K);
-                const T relaxation = -std::expm1(-dt * heatTransferRate_per_s
+                const T relaxation = -std::expm1(-dt * rate
                                                  * (T(1) + gasCapacity_J_K / wallHeatCapacity_J_K));
                 stepWallHeat_J = gasCapacity_J_K * (equilibrium - kelvin) * relaxation;
                 wallKelvin -= stepWallHeat_J / wallHeatCapacity_J_K;
             } else {
                 stepWallHeat_J = capacity * mass_kg * (ambientTemperature_Kelvin - kelvin)
-                                 * -std::expm1(-dt * heatTransferRate_per_s);
+                                 * -std::expm1(-dt * rate);
             }
             energy += stepWallHeat_J / mass_kg;
             wallHeat_J += stepWallHeat_J;
 
             const T condensable = mass[0] + mass[1];
-            if (condensable > T(0)) {
+            if (diesel) {
+                // Atomized spray evaporates rapidly in hot compressed air.
+                const T hot = std::clamp((temperature() - T(400)) / T(300), T(0), T(1));
+                const T vapor = mass[0] * -std::expm1(-dt * hot / diesel->sprayTime_s);
+                mass[0] -= vapor;
+                mass[1] += vapor;
+            } else if (condensable > T(0)) {
                 const auto phaseResidual = [&](T vapor) {
                     const T candidateCapacity = capacity + (vapor - mass[1])
                         * (cp[1] - cp[0] - gasConstants[1]);
@@ -468,12 +499,16 @@ private:
             }
             kelvin = temperature();
             const T combustible = mass[1] + mass[2];
-            if (combustible > T(0) && mass[4] > T(0)) {
-                burning = burning || spark || induction == T(1);
+            if (combustible > T(0) && mass[4] > T(0) && (!diesel || pressure(kelvin) > T(400))) {
+                burning = burning || (!diesel && spark) || induction == T(1);
                 T burnTime = burning ? dt : T(0);
                 if (!burning && kelvin >= T(650)) {
                     // Douaud-Eyzat delay, seconds and atmospheres (octane term precomputed in properties()).
-                    const T logDelay = p.logIgnitionDelayScale
+                    // Diesel Arrhenius approximation: 1 ms at 800 K, 30 bar, CN 50.
+                    const T logDelay = diesel
+                        ? std::log(T(.001) * T(50) / diesel->cetane * T(3000) / pressure(kelvin))
+                            + T(4800) * (T(1) / kelvin - T(1) / T(800))
+                        : p.logIgnitionDelayScale
                         - T(1.7) * std::log(pressure(kelvin) / T(101.325))
                         + T(3800) / kelvin;
                     const T delay = std::exp(logDelay);
@@ -487,7 +522,8 @@ private:
                     }
                 }
                 if (burning) {
-                    const T burned = std::min(combustible * -std::expm1(-burnTime / T(0.002)),
+                    const T tau = diesel ? diesel->burnTime_s : T(.002);
+                    const T burned = std::min(combustible * -std::expm1(-burnTime / tau),
                                               mass[4] / oxygenPerFuel);
                     fuelBurnedFraction += burned;
                     const T vaporBurned = burned * (mass[1] / combustible);
@@ -503,8 +539,10 @@ private:
                     // fresh charge. Near stoichiometric, fuel and oxygen burn down together, and only the
                     // dilution limit ends the flame.
                     const T burnable = std::min(mass[1] + mass[2], mass[4] / oxygenPerFuel);
-                    if (mass[4] == T(0) || (mass[1] + mass[2]) * oxygenPerFuel < T(0.5) * mass[4]
-                        || burnable * oxygenPerFuel < T(0.05) * T(0.23)) {   // air is 23 % oxygen
+                    // A diffusion flame burns locally even with a very lean bulk charge.
+                    if (mass[4] == T(0) || (diesel ? burnable < T(1e-8) :
+                        (mass[1] + mass[2]) * oxygenPerFuel < T(0.5) * mass[4]
+                        || burnable * oxygenPerFuel < T(0.05) * T(0.23))) {
                         burning = false;
                         induction = T(0);
                     }

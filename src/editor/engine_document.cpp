@@ -160,6 +160,22 @@ CombustionEngine<T> BasicDocument<T>::assemble(const engine_editor::Design<T>& d
         if (scavenging && scavenging->reed == i) connection.setOneWay(true);
     }
     auto& metering = engine.configureInjectionSystem(throttle, carburettor);
+    if (diesel) {
+        require(!ignition.magnetos && ignition.distributors.empty() && !scavenging &&
+                !cams.empty() && std::ranges::all_of(cams, [](const auto& cam) { return cam.ratio == T(.5); }),
+                "Direct injection requires four-stroke cams and no magnetos");
+        require(carburettor.floatBowlCapacity_kg > 0 && carburettor.fullBoost_kPa == 0,
+                "Diesel requires a fuel gallery and an unthrottled intake");
+        const auto& inlet = volumes.at(passages.at(throttle).from).charge;
+        require(inlet.liquidFuelFraction == 0 && inlet.vaporisedFuelFraction == 0 && inlet.gasFuelFraction == 0,
+                "Diesel inlet must supply air, not premixed fuel");
+        for (const auto& c : layout.cylinders) {
+            require(std::ranges::count(layout.cylinders, c.chamberPipe, &CylinderLayout<T>::chamberPipe) == 1 &&
+                    c.chamberPipe != intake && c.chamberPipe != passages[throttle].to,
+                    "Each injector needs its own combustion chamber");
+        }
+        metering.configureDiesel(*diesel, crankAngle_rad);
+    }
     metering.setThrottle(throttleOpening);
     metering.setMixture(mixture);
     if (blower) engine.configureSupercharger(blower->parameters, blower->first, blower->second);
@@ -192,6 +208,7 @@ CombustionEngine<T> BasicDocument<T>::assemble(const engine_editor::Design<T>& d
             : c.bankAngle_rad;
         engine.connectPiston(cylinder, c.crankOffset_rad, dimensions.rodRatio, bank, c.axialPosition_m, c.knuckleRadius_m);
         numbers.push_back(c.number);
+        if (diesel) metering.addInjector(engine.getPipeComponent(c.chamberPipe), c.crankOffset_rad);
         jackets.push_back(c.chamberPipe);
         firing.push_back(-c.crankOffset_rad - ignition.advance_rad);
         // Initial charges are specified at the stored volume. Preserve density

@@ -37,6 +37,17 @@ public:
     bool enqueue(TileKey dem,const Sources& sources);
     // Consumers: download workers only, after the primary source failed.
     std::string read(TileKey key);
+
+    // Flow forecasts have their own sampling positions and refresh rates,
+    // independent of DEM coverage. They share the worker, size cap and LRU.
+    struct FlowSnapshot {
+        Geodetic site;
+        std::string body;
+    };
+    static constexpr std::size_t maxFlowBytes=16384;
+    static constexpr double flowRadius_m(bool marine) { return marine ? 3000. : 1200.; }
+    bool enqueueFlow(Geodetic site,bool marine,std::string body);
+    FlowSnapshot readFlow(Geodetic site,bool marine);
 private:
     struct Worker;
     std::unique_ptr<Worker> worker;

@@ -127,6 +127,7 @@ void FishingBoat::leave() {
 }
 
 void FishingBoat::moor() {
+    aground=false;
     tow.reset();
     rig.winch.disconnect();
     rig.anchor.stow();
@@ -153,7 +154,7 @@ void FishingBoat::moor() {
     }
 }
 
-void FishingBoat::advance(float dt, Controls k) {
+void FishingBoat::advance(float dt, Controls k,const LaunchBed* bed) {
     if (!motor || (!aboard && !tow && !adrift) || !(dt > 0)) return;
     dt = std::min(dt,.1f);
     auto& e = motor->engine;
@@ -174,7 +175,7 @@ void FishingBoat::advance(float dt, Controls k) {
         const float step=std::min(dt,.02f);
         time+=step;
         const float east=x,north=y,bearing=heading;
-        stepHull(step,k.backPaddle ? -1.f : float(k.paddle));
+        stepHull(step,k.backPaddle ? -1.f : float(k.paddle),bed);
         if(secured) {
             x=east; y=north; heading=bearing;
             speed=sway=yaw=0;
@@ -186,7 +187,82 @@ void FishingBoat::advance(float dt, Controls k) {
     weigh(); // publish fuel burn and the final elastic mount pose
 }
 
-void FishingBoat::stepHull(float dt, float paddle) {
+void FishingBoat::groundContact(float dt,const LaunchBed& bed,Vector3 invM,Vector3 invI) {
+    // Work about the loaded CG in the same heading frame as stepHull.
+    // Multiple simultaneous keel/chine contacts share the weight instead
+    // of each applying a full spring force when a tile changes elevation.
+    struct Contact {
+        Vector3 arm,normal;
+        float target,friction;
+        float load=0;
+        Vector3 drag{};
+    };
+    std::array<Contact,5*std::size(LaunchHull::lines)> contacts;
+    size_t count=0;
+    const auto body=attitude();
+    const auto cg=Vector3Transform(hull.cg,body);
+    const float top=bed.at({x,y}).surface+heave+hull.cg.z;
+    const float c=std::cos(heading),s=std::sin(heading);
+    const auto probe=[&](Vector3 local) {
+        const auto p=Vector3Transform(local,body);
+        const auto r=Vector3Subtract(p,cg);
+        const auto column=bed.at({x+c*p.x-s*p.y,y+s*p.x+c*p.y});
+        const float gap=top+r.z-column.floor();
+        if(gap>.15f) return;
+        const auto g=column.gradient;
+        const auto n=Vector3Normalize({-c*g.x-s*g.y,s*g.x-c*g.y,1});
+        // Speculative non-bouncing constraint. Limit depenetration speed
+        // even if a streamed height refinement puts rock inside the hull.
+        const float target=gap>0 ? -gap*n.z/dt : std::min(.45f,-.2f*gap*n.z/dt);
+        const float mu=std::lerp(.42f,.18f,std::clamp(column.depth/.18f,0.f,1.f));
+        contacts[count++]={r,n,target,mu};
+    };
+    for(auto line:LaunchHull::lines) {
+        probe({line.x,0,line.keel});
+        for(float sign:{-1.f,1.f}) {
+            probe({line.x,sign*.85f*line.width,line.chine});
+            probe({line.x,sign*line.width,line.sheer});
+        }
+    }
+    if(!count) return;
+    Vector3 v{speed,sway,heaveRate},w{rollRate,-pitchRate,yaw};
+    for(int pass=0;pass<6;++pass) for(size_t i=0;i<count;++i) {
+        auto& hit=contacts[i];
+        const auto r=hit.arm,n=hit.normal;
+        const auto atPoint=[&]{return Vector3Add(v,Vector3CrossProduct(w,r));};
+        const auto apply=[&](Vector3 impulse) {
+            v=Vector3Add(v,Vector3Multiply(invM,impulse));
+            w=Vector3Add(w,Vector3Multiply(invI,Vector3CrossProduct(r,impulse)));
+        };
+        const auto inverse=[&](Vector3 axis) {
+            const auto arm=Vector3CrossProduct(r,axis);
+            return Vector3DotProduct(axis,Vector3Multiply(invM,axis))+
+                   Vector3DotProduct(arm,Vector3Multiply(invI,arm));
+        };
+        const float load=std::max(0.f,hit.load+(hit.target-Vector3DotProduct(atPoint(),n))/inverse(n));
+        if(load==0 && hit.load==0) continue;
+        apply(Vector3Scale(n,load-hit.load));
+        hit.load=load;
+        // Coulomb friction acts along the actual bed. Cap the accumulated
+        // tangent impulse, not the force per iteration or the boat speed.
+        const auto vel=atPoint();
+        const auto slip=Vector3Subtract(vel,Vector3Scale(n,Vector3DotProduct(vel,n)));
+        auto drag=hit.drag;
+        if(Vector3LengthSqr(slip)>1.e-10f)
+            drag=Vector3Subtract(drag,Vector3Scale(slip,1/inverse(Vector3Normalize(slip))));
+        const float magnitude=Vector3Length(drag);
+        if(magnitude>hit.friction*load) drag=Vector3Scale(drag,hit.friction*load/magnitude);
+        apply(Vector3Subtract(drag,hit.drag));
+        hit.drag=drag;
+    }
+    float support=0;
+    for(size_t i=0;i<count;++i) support+=contacts[i].load*contacts[i].normal.z;
+    aground=support>.01f*dt*hull.mass*9.81f;
+    speed=v.x; sway=v.y; heaveRate=v.z;
+    rollRate=w.x; pitchRate=-w.y; yaw=w.z;
+}
+
+void FishingBoat::stepHull(float dt, float paddle,const LaunchBed* bed) {
     auto& e=motor->engine;
     auto* screw=e.getDriveshaft()->getPropeller();
     const float fx=std::cos(heading),fy=std::sin(heading);
@@ -202,6 +278,14 @@ void FishingBoat::stepHull(float dt, float paddle) {
     const auto current=[&](Vector2 p) {
         const auto w=water.surface(p.x,p.y);
         return Vector3{w.u*fx+w.v*fy,w.v*fx-w.u*fy,w.height};
+    };
+    // Clip the wetted height to the remaining water column. The wave
+    // field still exists on dry cells, but can't drive a beached launch.
+    const auto immersion=[&](Vector2 p,float height,float z) {
+        if(!bed) return height-z;
+        const auto column=bed->at(p);
+        if(column.coverage<.5f) return -1.f;
+        return std::min(height-z,column.depth);
     };
     const auto velocity=[&](Vector3 r) {
         return Vector3{speed-yaw*r.y-pitchRate*r.z, sway+yaw*r.x-rollRate*r.z,
@@ -239,7 +323,8 @@ void FishingBoat::stepHull(float dt, float paddle) {
         const auto axis=Vector3Transform(Vector3Transform({-1,0,0},motorRotation()),body);
         const auto localHub=screwPosition();
         const auto hub=Vector3Subtract(Vector3Transform(localHub,body),cg);
-        const float h=current(world(hub)).z-z0-hub.z;
+        const auto hubXY=world(hub);
+        const float h=immersion(hubXY,current(hubXY).z,z0+hub.z);
         const float discVertical=std::max(.01f,std::hypot(axis.x,axis.y));
         const float f=std::clamp(2*h/(propeller.diameter_m*discVertical),-1.f,1.f);
         load.wet=(std::acos(-f)+f*std::sqrt(1-f*f))/pi;
@@ -269,7 +354,7 @@ void FishingBoat::stepHull(float dt, float paddle) {
             const auto r=Vector3Add(hub,Vector3Scale(axis,distance));
             const auto p=world(r);
             const auto w=water.resolved(p.x,p.y);
-            const float wet=std::clamp(.5f+(w.height-z0-r.z)/std::max(.026f,ds*std::abs(axis.z)),0.f,1.f);
+            const float wet=std::clamp(.5f+immersion(p,w.height,z0+r.z)/std::max(.026f,ds*std::abs(axis.z)),0.f,1.f);
             if(!wet) continue;
             const auto motion=Vector3Add(velocity(r),Vector3Scale(Vector3Transform(motor->hubVelocity,body),1-(i+.5f)/spans));
             const auto slip=Vector3Subtract(motion,{w.u*fx+w.v*fy,w.v*fx-w.u*fy,0});
@@ -314,7 +399,8 @@ void FishingBoat::stepHull(float dt, float paddle) {
         });
     }
     rotor.propellerPitchOffset_rad=screw->getPitchOffset_rad();
-    if (paddle) apply({-1.6f,0,-z0},{62*paddle*std::cos(steer),-62*paddle*std::sin(steer),0});
+    if (paddle && (!bed || bed->at(world({-1.6f,0,-z0})).coverage>=.5f))
+        apply({-1.6f,0,-z0},{62*paddle*std::cos(steer),-62*paddle*std::sin(steer),0});
 
     // The swept volume is relative to the ambient through-flow, not
     // the hull's own wake (already represented by the CFD reactions).
@@ -328,7 +414,7 @@ void FishingBoat::stepHull(float dt, float paddle) {
     const auto vertex=[&](Vector3 point) {
         const auto r=Vector3Subtract(Vector3Transform(point,body),cg);
         const auto p=world(r);
-        return Vertex{r,water.resolved(p.x,p.y).height-z0-r.z};
+        return Vertex{r,immersion(p,water.resolved(p.x,p.y).height,z0+r.z)};
     };
     const auto loadPanel=[&](Vertex a,Vertex b,Vertex c) {
         const auto area=Vector3Scale(Vector3CrossProduct(Vector3Subtract(b.r,a.r),Vector3Subtract(c.r,a.r)),.5f);
@@ -422,14 +508,19 @@ void FishingBoat::stepHull(float dt, float paddle) {
     // into the new heading instead of snapping its direction to the keel.
     const float mass=hull.mass;
     const float addedHeave=.12f*rho*wetted;
-    heaveRate+=dt*force.z/(mass+addedHeave);
-    rollRate+=dt*moment.x/(hull.rollInertia+.12f*addedHeave);
-    pitchRate-=dt*moment.y/(hull.pitchInertia+1.25f*addedHeave);
-    yaw+=dt*moment.z/(hull.yawInertia+addedYaw);
+    const Vector3 invM{1/(mass*1.05f),1/(mass+addedSway),1/(mass+addedHeave)};
+    const Vector3 invI{1/(hull.rollInertia+.12f*addedHeave),1/(hull.pitchInertia+1.25f*addedHeave),
+                       1/(hull.yawInertia+addedYaw)};
+    heaveRate+=dt*force.z*invM.z;
+    rollRate+=dt*moment.x*invI.x;
+    pitchRate-=dt*moment.y*invI.y;
+    yaw+=dt*moment.z*invI.z;
+    speed+=dt*force.x*invM.x;
+    sway+=dt*force.y*invM.y;
+    aground=false;
+    if(bed) groundContact(dt,*bed,invM,invI);
     heave+=dt*heaveRate;
     const float turn=vehicle_rotation::advance(dt,heading,roll,pitch,rollRate,pitchRate,yaw);
-    speed+=dt*force.x/(mass*1.05f);
-    sway+=dt*force.y/(mass+addedSway);
     const float cs=std::cos(turn), sn=std::sin(turn);
     const auto newCg=Vector3Transform(hull.cg,attitude());
     const float du=speed*dt+cg.x-cs*newCg.x+sn*newCg.y;
@@ -439,6 +530,9 @@ void FishingBoat::stepHull(float dt, float paddle) {
     const float dx=fx*du-fy*dv+travelRemainder.x,dy=fy*du+fx*dv+travelRemainder.y;
     const float nextX=x+dx,nextY=y+dy;
     travelRemainder={dx-(nextX-x),dy-(nextY-y)};
+    // The renderer adds the terrain datum at the new location. Account
+    // for the climb only once: the normal impulse already lifted the CG.
+    if(bed && aground) heave+=bed->at({x,y}).surface-bed->at({nextX,nextY}).surface;
     x=nextX;
     y=nextY;
     const float forward=speed*cs+sway*sn;

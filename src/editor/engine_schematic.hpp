@@ -334,7 +334,12 @@ namespace engine_schematic {
                 link(tank, boostNode, Group::fuel, Signal::fuelBoost);
                 link(boostNode, tee, Group::fuel, Signal::fuelBoost);
             }
-            link(tee, vessel(VesselRole::carburettor), Group::fuel, Signal::fuelDelivery);
+            if (std::ranges::find(layout.vessels, VesselRole::injectionPump, &VesselLayout<float>::role) != layout.vessels.end()) {
+                const auto injection = vessel(VesselRole::injectionPump);
+                link(tee, injection, Group::fuel, Signal::fuelDelivery);
+                for (std::size_t i = 0; i < layout.cylinders.size(); ++i)
+                    link(injection, id(PartKind::cylinder, i), Group::fuel);
+            } else link(tee, vessel(VesselRole::carburettor), Group::fuel, Signal::fuelDelivery);
         }
         for (std::size_t s = 0; s < layout.shafts.size(); ++s) {
             if (layout.shafts[s].role == ShaftRole::camshaft) {

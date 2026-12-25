@@ -32,16 +32,29 @@ struct BoatRig {
         Vec3 tip{},velocity{},goal{},eye{};
         float remaining=0,stop=0;
         bool deployed() const { return state!=State::stowed; }
+        bool adjustable() const { return state==State::hauling || state==State::holding; }
         void stow() { *this={}; }
-        void start(Winch::End from,Vec3 local,Vec3 destination,bool hook) {
+        void prepare(Vec3 local,Vec3 destination,bool hook) {
             stow();
-            state=State::casting;
             eye=local;
-            tip=from.position;
             goal=destination;
             line.capacity=hook ? throwRange : anchorLength;
             line.density=hook ? hookDensity : rodeDensity;
             line.stiffnessLimit=hook ? 5000.f : 8000.f;
+        }
+        // Already made fast at the berth: span the two fittings with the
+        // normal line slack, without simulating a throw or hauling the boat.
+        void tie(Winch::End from,Vec3 local,Vec3 post) {
+            prepare(local,post,true);
+            state=State::holding;
+            tip=goal;
+            line.begin({Winch::Kind::post,0,goal},from.position,tip);
+            stop=line.paid;
+        }
+        void start(Winch::End from,Vec3 local,Vec3 destination,bool hook) {
+            prepare(local,destination,hook);
+            state=State::casting;
+            tip=from.position;
             line.begin({Winch::Kind::post,0,goal},tip,tip);
             if(hook) {
                 remaining=.35f+length(goal-tip)*.065f;
@@ -54,7 +67,7 @@ struct BoatRig {
         }
         // An 8 kg steel anchor pays out freely until the flukes land.
         // Set the brake once, rather than continuously paying out with drift.
-        Vec3 step(float dt,Winch::End from,bool hook,Vec3 current) {
+        Vec3 step(float dt,Winch::End from,bool hook,Vec3 current,int trim=0) {
             if(!deployed()) return {};
             if(state==State::casting) {
                 if(hook) {
@@ -84,10 +97,22 @@ struct BoatRig {
                     state=State::hauling;
                     stop=hook ? std::min(span,1.25f) : std::min(line.capacity,span+.055f);
                 }
-            } else if(state==State::hauling) {
-                const float speed=hook ? .68f : 1.35f;
-                if(line.tension<1300) line.paid=std::max(stop,line.paid-speed*dt);
-                if(line.paid<=stop) state=State::holding;
+            } else if(adjustable()) {
+                // Taking the line by hand cancels automatic take-up. Releasing
+                // the control belays it at the new length, even under load.
+                const float travel=(hook ? .68f : 1.35f)*dt;
+                if(trim) state=State::holding;
+                if(trim<0) {
+                    line.paid=std::min(line.capacity,line.paid+travel);
+                } else if(trim>0 || state==State::hauling) {
+                    // Never haul the bow down to a fixed point on the bed.
+                    // Weighing the anchor is a separate retrieval action.
+                    const float minimum=hook ? Winch::minimum : std::max(Winch::minimum,from.position.z-tip.z);
+                    const float target=trim ? minimum : std::max(minimum,stop);
+                    if(line.paid>target && line.tension<1300)
+                        line.paid=std::max(target,line.paid-travel);
+                    if(line.paid<=target) state=State::holding;
+                }
             }
             if(state==State::raising) {
                 const auto delta=from.position-tip;

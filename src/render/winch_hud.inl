@@ -7,7 +7,19 @@
     unsigned seenBreaks=0;
     float breakNotice=0;
     static constexpr Rectangle lineButton{18,118,138,39}, haul{165,118,116,39}, payout{290,118,116,39};
-    static constexpr Rectangle anchorButton{18,190,154,38}, moorButton{177,190,165,38}, lanternButton{347,190,153,38};
+    static constexpr Rectangle moorButton{18,190,138,38}, anchorButton{160,190,177,38}, lanternButton{347,190,153,38};
+    struct RopeRow {
+        float y;
+        int inKey,outKey;
+        Rectangle inButton() const { return {200,y,145,34}; }
+        Rectangle outButton() const { return {349,y,145,34}; }
+    };
+    static constexpr RopeRow moorRow{230,GLFW_KEY_1,GLFW_KEY_2}, anchorRow{265,GLFW_KEY_3,GLFW_KEY_4};
+    int mouseRopeKey=0;
+    int ropeTrim(const RopeRow& row) const {
+        const auto down=[&](int key){return uiInput.keys[key] || mouseRopeKey==key;};
+        return int(down(row.inKey))-int(down(row.outKey));
+    }
     float lineHint=0;
     const char* lineMessage="";
 
@@ -24,14 +36,29 @@
         return best;
     }
 
-    // Hit-test what was actually shown. In selection mode a missed circle
-    // must not fall through to boarding the vehicle behind it.
+    // Rings take priority over vehicle surfaces. Even a miss in selection
+    // mode must not fall through to boarding or fishing.
     bool lineInput(Vector2 mouse,bool click,bool held) {
+        bool overDeck=false;
         if(scene.boat.aboard) {
             const bool anchorHit=CheckCollisionPointRec(mouse,anchorButton);
             const bool moorHit=CheckCollisionPointRec(mouse,moorButton);
             const bool lampHit=CheckCollisionPointRec(mouse,lanternButton);
-            if(anchorHit || moorHit || lampHit) uiInput.cursor=MOUSE_CURSOR_POINTING_HAND;
+            const auto trimHit=[&](const RopeRow& row) {
+                if(CheckCollisionPointRec(mouse,row.inButton())) return row.inKey;
+                if(CheckCollisionPointRec(mouse,row.outButton())) return row.outKey;
+                return 0;
+            };
+            const auto& rig=scene.boat.rig;
+            const int moorKey=trimHit(moorRow),anchorKey=trimHit(anchorRow);
+            const int key=moorKey && rig.mooring.adjustable() ? moorKey :
+                          anchorKey && rig.anchor.adjustable() ? anchorKey : 0;
+            if(click) mouseRopeKey=key;
+            if(!held || mouseRopeKey!=key) mouseRopeKey=0;
+            // Dimmed controls still cover the scene: don't fish or switch
+            // vehicles through a rope button while the hook is in flight.
+            overDeck=anchorHit || moorHit || lampHit || moorKey || anchorKey;
+            if(anchorHit || moorHit || lampHit || key) uiInput.cursor=MOUSE_CURSOR_POINTING_HAND;
             if((click && anchorHit) || uiInput.pressed[GLFW_KEY_J]) {
                 lineHint=scene.toggleAnchor() ? 0.f : 2.f;
                 lineMessage="NO WATER UNDER BOW";
@@ -41,7 +68,6 @@
                 lineMessage="NO POST IN THROWING RANGE (8 M)";
             }
             if(click && lampHit) scene.boat.lantern=!scene.boat.lantern;
-            if(anchorHit || moorHit || lampHit) { mouseWinding=winding=0; return true; }
         }
         const bool attached=scene.activeWinch().connected();
         if(uiInput.pressed[GLFW_KEY_X] || (!attached && uiInput.pressed[GLFW_KEY_B])) {
@@ -57,17 +83,25 @@
         const auto* marker=attached || selectingLine ? closestMarker(mouse) : nullptr;
         if(!held || !attached || request!=mouseWinding) mouseWinding=0;
         if(primary || request || marker) uiInput.cursor=MOUSE_CURSOR_POINTING_HAND;
-        const bool consumes=selectingLine || primary || request || marker;
-        if(click) {
+        const bool consumes=overDeck || selectingLine || primary || request || marker;
+        if(click && !overDeck) {
             if(primary || (attached && marker)) {
                 if(attached) scene.disconnectWinch();
                 else selectingLine=!selectingLine;
                 lineMarkers.clear();
                 mouseWinding=0;
             } else if(request) mouseWinding=request;
-            else if(marker && scene.connectWinch(marker->anchor)) {
-                selectingLine=false;
-                lineMarkers.clear();
+            else if(selectingLine) {
+                std::optional<Winch::Anchor> hook;
+                if(marker) hook=marker->anchor;
+                else {
+                    const auto ray=pointerRay(windowMouse);
+                    hook=scene.pickWinchAnchor(ray.position,ray.direction);
+                }
+                if(hook && scene.connectWinch(*hook)) {
+                    selectingLine=false;
+                    lineMarkers.clear();
+                }
             }
         }
         const bool reel=uiInput.keys[GLFW_KEY_I] || mouseWinding>0;
@@ -103,7 +137,8 @@
                 for(float s:{-7.f,7.f}) line({p.x-7,p.y-s},{p.x+7,p.y+s},3,hot?cream:red);
             } else {
                 ring(p,6,12,0,360,24,shadow);
-                ring(p,8,hot?12.f:10.f,0,360,24,hot?amber:cream);
+                const Color tint=Winch::vehicle(m.anchor.kind) ? Color{125,233,255,255} : cream;
+                ring(p,8,hot?12.f:10.f,0,360,24,hot?amber:tint);
             }
         }
         button(lineButton,attached?"DETACH [X]":selectingLine?"CANCEL [B]":"WINCH [B]",attached || selectingLine,16);
@@ -112,7 +147,7 @@
             const auto& rig=scene.boat.rig;
             const auto& a=rig.anchor;
             const auto& m=rig.mooring;
-            button(anchorButton,a.deployed() ? "WEIGH [J]" : "ANCHOR [J]",a.deployed(),15);
+            button(anchorButton,a.deployed() ? "RAISE ANCHOR [J]" : "DROP ANCHOR [J]",a.deployed(),15);
             button(moorButton,m.deployed() ? "CAST OFF [H]" : "MOOR [H]",scene.canMoor(),15);
             button(lanternButton,scene.boat.lantern ? "LAMP ON [L]" : "LAMP OFF [L]",scene.boat.lantern,15);
             const auto label=[](State state) {
@@ -124,10 +159,27 @@
                 default: return "STOWED";
                 }
             };
-            char info[112];
-            std::snprintf(info,sizeof(info),"ANCHOR %s %.1f / %.0f M     HOOK %s %.1f M",
-                label(a.state),a.line.paid,workshop::BoatRig::anchorLength,label(m.state),m.line.paid);
-            hudText(lineHint>0 ? lineMessage : info,{30,233},14,lineHint>0 ? amber : cream);
+            const auto drawRope=[&](const RopeRow& row,const char* name,const workshop::BoatRig::Rope& rope,float limit) {
+                char info[64];
+                std::snprintf(info,sizeof(info),"%-7s %4.1f / %.0f M",name,rope.line.paid,limit);
+                hudText(info,{30,row.y+10},14,cream);
+                const int trim=ropeTrim(row);
+                const auto control=[&](Rectangle r,int key,const char* action,bool active) {
+                    char hint[24];
+                    std::snprintf(hint,sizeof(hint),"HOLD [%c] %s",key,action);
+                    if(rope.adjustable()) button(r,hint,active,14);
+                    else hudText(hint,{r.x+(r.width-textWidth(hint,14))/2,r.y+10},14,{185,185,173,225});
+                };
+                control(row.inButton(),row.inKey,"HAUL IN",trim>0);
+                control(row.outButton(),row.outKey,"LET OUT",trim<0);
+                const bool full=rope.adjustable() && rope.line.paid>=limit;
+                const char* status=label(rope.state);
+                if(rope.adjustable() && trim) status=trim>0 ? "HAUL IN" : "LET OUT";
+                hudText(full ? "LIMIT" : status,{507,row.y+10},14,full ? amber : cream);
+            };
+            drawRope(moorRow,"MOORING",m,workshop::BoatRig::throwRange);
+            drawRope(anchorRow,"ANCHOR",a,workshop::BoatRig::anchorLength);
+            if(lineHint>0) hudText(lineMessage,{30,306},14,amber);
         }
         if(attached) {
             button(haul,"REEL IN [I]",winding>0,15);
@@ -139,8 +191,12 @@
             hudText(status,{30,169},14,w.tension>.7f*Winch::breakingLoad ? red : cream);
         } else if(selectingLine || breakNotice>0) {
             char hint[64];
-            if(selectingLine)
-                std::snprintf(hint,sizeof(hint),"SELECT AN ANCHOR  /  %.0f M   -   RMB TO LOOK",Winch::limit);
+            if(selectingLine) {
+                const char* target=hover && hover->anchor.kind==Winch::Kind::boat ? "BOAT CLEAT" :
+                                   hover && hover->anchor.kind==Winch::Kind::truck ? "TRUCK TOW POINT" :
+                                   "RING OR VEHICLE";
+                std::snprintf(hint,sizeof(hint),"CLICK %s  /  %.0f M  -  RMB LOOK",target,Winch::limit);
+            }
             hudText(selectingLine ? hint : "CABLE SNAPPED",{174,130},14,selectingLine ? cream : red);
         }
     }

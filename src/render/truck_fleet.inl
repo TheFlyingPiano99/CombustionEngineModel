@@ -91,11 +91,11 @@ planar_contact::Barrier parkedBody(Vector2 p,float heading,float floor) {
 }
 }
 
-void EngineScene::truckBarriers(Vector2 center,std::optional<size_t> exclude) {
+void EngineScene::truckBarriers(Vector2 center,bool includeTrucks) {
     for(auto p:posts) if(std::hypot(p.x-center.x,p.y-center.y)<18)
         barriers.push_back({p.x,p.y,p.z-1,1,0,.135f,.135f,1.25f,0});
+    if(!includeTrucks) return;
     for(size_t id=0;id<fleet.size();++id) {
-        if(id==exclude) continue;
         const auto p=truckLocal(id);
         const float reach=24+(truck.winch.connected() ? Winch::limit : 0);
         if(!p || Vector2DistanceSqr(center,*p)>reach*reach) continue;
@@ -117,12 +117,13 @@ bool EngineScene::truckInMeshRange(Vector3 eye,Vector3 position) const {
     return !planetOverview && distance<=cameraRadius() && distance<objectRanges.transition(350)*unitsPerMeter;
 }
 
+bool EngineScene::playerAtOtherEnd(Hook target) const {
+    return (target.kind==Kind::boat && launchAt(target.id).aboard) ||
+           (target.kind==Kind::truck && truckAt(target.id).driving);
+}
+
 void EngineScene::advanceUncontrolled(float seconds,Vector3* freeEye) {
     if(!(seconds>0) || planetOverview) return;
-    const auto playerAtOtherEnd=[&](Hook target) {
-        return (target.kind==Kind::boat && launchAt(target.id).aboard) ||
-               (target.kind==Kind::truck && truckAt(target.id).driving);
-    };
     if(freeEye && boat.aboard && pairAwake({Kind::boat,activeLaunch},*freeEye))
         observeLaunch(seconds,*freeEye);
     const auto eye=freeEye ? *freeEye : observer;
@@ -132,14 +133,79 @@ void EngineScene::advanceUncontrolled(float seconds,Vector3* freeEye) {
         if(b.adrift && !b.tow && !playerAtOtherEnd(b.rig.winch.target) && pairAwake(v,eye))
             advancePair(v,seconds);
     }
+    // At the wheel, wait for the driver's input and use the same paced
+    // clock for both bumpers. In detached flight there is no later call.
+    if(!truck.driving || freeEye) {
+        const bool drive=truck.driving && truckInFrame() && (!activeTruck || !terrainGrid.empty()) &&
+                         pairAwake({Kind::truck,activeTruck},eye);
+        advanceTraffic(seconds,eye,drive);
+    }
+}
+
+void EngineScene::advanceTraffic(float seconds,Vector3 eye,bool drive,Car::Controls keys) {
+    if(!(seconds>0)) return;
+    const auto step=[&](size_t id,float dt) {
+        const auto& t=truckAt(id);
+        if(t.driving) advancePair({Kind::truck,id},dt,keys);
+        else if(t.coasting && !t.incoming && !playerAtOtherEnd(t.winch.target))
+            advancePair({Kind::truck,id},dt);
+    };
+    if(fleet.size()==1) {
+        if(drive || (truck.coasting && pairAwake({Kind::truck,0},eye))) step(0,seconds);
+        return;
+    }
+    // Cull before testing pairs. Include sleeping bodies but don't start
+    // their engine/suspension clocks merely because another truck is near.
+    struct Nearby { size_t id; Vector2 p; float reach; bool moving; };
+    std::vector<Nearby> nearby;
+    const float duration=std::min(seconds,.065f);
     for(size_t id=0;id<fleet.size();++id) {
         const auto& t=truckAt(id);
-        const Hook v{Kind::truck,id};
-        if(t.coasting && !t.incoming && !playerAtOtherEnd(t.winch.target) && (!id || !terrainGrid.empty()) &&
-           pairAwake(v,eye)) advancePair(v,seconds);
+        if((t.driving && !drive) || (id && terrainGrid.empty())) continue;
+        const auto p=truckLocal(id);
+        if(!p) continue;
+        if(!t.driving && !truckInMeshRange(eye,meters(p->x,p->y,t.body.z))) continue;
+        if(!t.driving && (t.incoming || Winch::vehicle(t.winch.target.kind)) &&
+           !pairAwake({Kind::truck,id},eye)) continue;
+        // Even tilted, the farthest corner is within 4.4 m of the datum.
+        nearby.push_back({id,*p,4.4f+duration*std::hypot(t.speed,t.sway),t.driving || t.coasting});
     }
-    if(freeEye && truck.driving && truckInFrame() && pairAwake({Kind::truck,activeTruck},eye))
-        advanceTruck(seconds,{});
+    if(std::ranges::none_of(nearby,&Nearby::moving)) return;
+    // Sweep bounds along east so distant parked trucks don't generate
+    // quadratic work or force a lone driver onto the short contact clock.
+    std::ranges::sort(nearby,{},[](const Nearby& v){return v.p.x-v.reach;});
+    std::vector<std::pair<size_t,size_t>> pairs;
+    for(size_t i=0;i<nearby.size();++i) for(size_t j=i+1;j<nearby.size();++j) {
+        const auto& a=nearby[i];
+        const auto& b=nearby[j];
+        if(b.p.x-b.reach>a.p.x+a.reach) break;
+        if(!a.moving && !b.moving) continue;
+        const float reach=a.reach+b.reach;
+        if(Vector2DistanceSqr(a.p,b.p)<reach*reach) pairs.emplace_back(a.id,b.id);
+    }
+    // Interleave only when footprints can meet. A winched pair already
+    // advances on a shared clock, owned by its driver or cable source.
+    for(float left=duration;left>0;) {
+        const float dt=pairs.empty() ? left : std::min(left,.008f);
+        for(const auto& item:nearby) step(item.id,dt);
+        for(const auto& [a,b]:pairs) {
+            auto& first=truckAt(a);
+            auto& second=truckAt(b);
+            if(!first.driving && !second.driving && !first.coasting && !second.coasting) continue;
+            if(!first.resolveTruck(second)) continue;
+            for(auto id:{a,b}) {
+                auto& t=truckAt(id);
+                // A push against a wall must not put the recipient inside
+                // scenery, nor leave its cached mesh at the old location.
+                refreshBarriers({t.x,t.y},false);
+                if(!barriers.empty()) t.blocked|=t.resolveBarriers(barriers);
+                if(!t.driving) rememberParkedTruck(id);
+            }
+        }
+        keys.shift=0;
+        keys.range=keys.toggleAssist=keys.park=keys.lamp=keys.refuel=false;
+        left-=dt;
+    }
 }
 
 // Use the same projected land and shoreline as driving. The centre, full
@@ -176,15 +242,11 @@ std::optional<float> EngineScene::spawnFloor(Vector3 eye,float heading) {
         }
         std::copy_n(row,3,previous);
     }
-    refreshBarriers(p,false);
+    refreshBarriers(p,false,true);
     const auto blocked=[&](std::span<const Car::Barrier> obstacles) {
         return planar_contact::deepest(obstacles,{-.21f,2.97f,halfWidth},p,forward,floor-.2f,floor+3.5f).depth>0;
     };
     if(blocked(barriers)) return {};
-    if(truck.driving && truckInFrame()) {
-        const auto body=parkedBody({truck.x,truck.y},truck.heading,truck.body.z);
-        if(blocked(std::span(&body,1))) return {};
-    }
     const auto surface=truckSurface(p.x,p.y);
     if(surface.waterDepth>0 || !std::isfinite(surface.height) || std::abs(surface.height-floor)>.35f) return {};
     return surface.height;
@@ -220,18 +282,6 @@ bool EngineScene::spawnTruck(Vector3 eye,float heading,const std::filesystem::pa
 
 void EngineScene::buildTrucks(Mesh& mesh) {
     constexpr float u=unitsPerMeter;
-    // Eight fixed shadow tiles: prefer the nearest illuminated truck.
-    beamTruck.reset();
-    float closest=std::numeric_limits<float>::max();
-    for(size_t id=0;id<fleet.size();++id) {
-        const auto& t=truckAt(id);
-        if(std::ranges::none_of(t.bulbs,[](const auto& b){return b.light>=.003f;})) continue;
-        const auto p=truckLocal(id);
-        if(!p) continue;
-        const auto pos=meters(p->x,p->y,t.body.z);
-        const float d=Vector3DistanceSqr(observer,pos);
-        if(d<closest && truckInMeshRange(observer,pos)) { closest=d; beamTruck=id; }
-    }
     const auto pad=meters(Car::homeX,Car::homeY,0);
     if(detailedWorkshop && truckInMeshRange(observer,pad) && (activeTruck || truck.engine)) {
         const float h=terrainHeightAt(pad);
@@ -282,6 +332,8 @@ void EngineScene::buildTrucks(Mesh& mesh) {
         const size_t first=mesh.size(),glassFirst=truckGlass.size();
         if(truckInMeshRange(observer,pos)) {
             if(id==activeTruck) detailedTruck=true;
+            // Geometry can be cached for a parked chassis; lights are per frame.
+            collectTruckLights(t);
             if(t.driving || t.coasting || towing) {
                 slot.mesh.clear();
                 buildTruck(mesh,t,slot.panes);

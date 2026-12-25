@@ -1,4 +1,5 @@
 #include "ui/navigation_map.hpp"
+#include "ui/typeface.hpp"
 #include "ui/place_search.hpp"
 #include "world/planet_world.hpp"
 #include <nlohmann/json.hpp>
@@ -19,41 +20,7 @@ Color blend(Color a,Color b,float t) {
             static_cast<unsigned char>(a.b+(b.b-a.b)*t+.5f),255};
 }
 
-// Only CPU glyph bitmaps are used. No OpenGL context or device access on the worker.
-class Typeface {
-    std::unordered_map<int,GlyphInfo> glyphs;
-    GlyphInfo* data=nullptr;
-    int count=0;
-public:
-    Typeface(const std::vector<unsigned char>& file,int size) {
-        std::vector<int> codes;
-        for (int c=32;c<=0x52f;++c) codes.push_back(c);
-        for (int c=0x1e00;c<=0x1eff;++c) codes.push_back(c);
-        for (int c:{0x2013,0x2014,0x2018,0x2019,0x201c,0x201d}) codes.push_back(c);
-        count=int(codes.size());
-        if (!file.empty()) data=LoadFontData(file.data(),int(file.size()),size,codes.data(),count,FONT_DEFAULT);
-        if (data) for (int i=0;i<count;++i)
-            if (data[i].advanceX>0 || data[i].image.data) glyphs.emplace(codes[i],data[i]);
-    }
-    ~Typeface(){if (data) UnloadFontData(data,count);}
-    Typeface(const Typeface&)=delete;
-    Typeface& operator=(const Typeface&)=delete;
-    int layout(const std::string& name,auto visit) const {
-        int x=0;
-        for (auto p=name.c_str();*p;) {
-            int length=0;
-            const int c=GetCodepointNext(p,&length);
-            p+=std::max(1,length);
-            auto it=glyphs.find(c);
-            if (it==glyphs.end()) it=glyphs.find('?');
-            if (it==glyphs.end()) continue;
-            const auto& g=it->second;
-            if (g.image.data) visit(x+g.offsetX,g.offsetY,g.image);
-            x+=g.advanceX;
-        }
-        return x;
-    }
-};
+using workshop_ui::Typeface;
 struct Fonts {
     static std::vector<unsigned char> load(){
         std::ifstream in(MAP_DATA_DIR "/NotoSans-SemiBold.ttf",std::ios::binary);
@@ -275,6 +242,18 @@ struct Painter {
     }
 };
 
+void hangarBadge(Vector2 point,bool hot) {
+    using namespace workshop_ui;
+    const auto [x,y]=point;
+    circle({x,y},14,ink);
+    circle({x,y},12.5f,hot ? accent : paper);
+    rectangle({x-8,y-2,16,10},ink);
+    rectangle({x-6,y,12,8},{65,124,121,255});
+    rectangle({x-.65f,y,1.3f,8},paper);
+    triangle({x-11,y-2},{x,y-10},{x+11,y-2},{176,68,33,255});
+    rectangle({x-2,y-6,4,2},paper);
+}
+
 void drawHangars(const View& view,Vector2 player,Vector2 mouse) {
     using namespace workshop_ui;
     // Keep each pin at the surveyed coordinate. Fan out only the badges
@@ -311,13 +290,7 @@ void drawHangars(const View& view,Vector2 player,Vector2 mouse) {
         const auto [x,y]=pin.badge;
         const bool hot=std::hypot(mouse.x-x,mouse.y-y)<=14;
         if(hot) hover=&pin;
-        circle({x,y},14,ink);
-        circle({x,y},12.5f,hot ? accent : paper);
-        rectangle({x-8,y-2,16,10},ink);
-        rectangle({x-6,y,12,8},{65,124,121,255});
-        rectangle({x-.65f,y,1.3f,8},paper);
-        triangle({x-11,y-2},{x,y-10},{x+11,y-2},{176,68,33,255});
-        rectangle({x-2,y-6,4,2},paper);
+        hangarBadge(pin.badge,hot);
     }
     if(hover) {
         const std::string name=std::string("HANGAR / ").append(hover->name);
@@ -454,15 +427,17 @@ void Map::toggle(world::Geodetic position) {
 
 void Map::controls(const workshop_ui::Input& input,Vector2 mouse,Vector2 delta,world::Geodetic position) {
     pointer=mouse;
-    if(input.clicked[0] && weather.click(mouse,float(view.width))) {
-        dragging=false;
-        return;
+    if(input.pressed[KEY_W]) weather.enabled=!weather.enabled;
+    for(int i=0;i<4;++i) if(input.pressed[KEY_ONE+i]) {
+        weather.enabled=true;
+        weather.layer=MapWeather::Layer(i);
     }
     if (input.pressed[KEY_HOME]) {
         following=true;
         view.center=project(position);
     }
-    dragging=input.buttons[0] && (dragging || input.clicked[0]);
+    const bool inside=mouse.x>=0 && mouse.y>=0 && mouse.x<view.width && mouse.y<view.height;
+    dragging=inside && input.buttons[0] && (dragging || input.clicked[0]);
     const double speed=std::min(input.seconds,.1f)*560;
     const double dx=speed*(input.keys[KEY_LEFT]-input.keys[KEY_RIGHT]);
     const double dy=speed*(input.keys[KEY_UP]-input.keys[KEY_DOWN]);
@@ -470,7 +445,7 @@ void Map::controls(const workshop_ui::Input& input,Vector2 mouse,Vector2 delta,w
         view.move(dx+(dragging?delta.x:0),dy+(dragging?delta.y:0));
         following=false;
     }
-    if (input.wheel) {
+    if (inside && input.wheel) {
         view.zoomAt(.5*input.wheel,mouse.x,mouse.y);
         following=false;
     }
@@ -480,7 +455,7 @@ void Map::controls(const workshop_ui::Input& input,Vector2 mouse,Vector2 delta,w
 
 void Map::preload(float w,float h,world::Geodetic position) {
     // Warm just the opening sheet on the existing worker. Leave the image
-    // there until M is pressed; the menu needs neither a GPU upload nor a draw.
+    // there until the chart is used; the menu needs neither a GPU upload nor a draw.
     if (!open && fetch && w>0 && h>0) requestSheet(w,h,position);
 }
 
@@ -533,18 +508,35 @@ void Map::draw(workshop_ui::Canvas& canvas,float w,float h,world::Geodetic posit
     std::snprintf(status,sizeof(status),"NORTH UP    /    Z %.1f    /    %.5f   %.5f    /    %s    /    %s %d OF %d",
         view.zoom,geo.latitude_deg,geo.longitude_deg,following?"FOLLOW":"PAN",
         total && loaded==total?"TILES":"LOADING",loaded,total);
-    rectangle({0,0,w,48},ink);
-    text("MAP",{21,12},23,accent);
-    text(status,{90,16},15,paper);
-    rectangle({0,h-54,w,54},ink);
-    text("DRAG / ARROWS  PAN     WHEEL / +/-  ZOOM     HOME  FOLLOW     M / ESC  CLOSE",{21,h-35},15,paper);
+    rectangle({0,0,w,48},paper);
+    text("FIELD ATLAS",{24,15},21,ink);
+    text(status,{210,17},16,ink);
+    rectangle({0,h-54,w,54},paper);
+    line({12,46},{w-12,46},2,ink);
+    line({12,h-53},{w-12,h-53},2,ink);
+    circle({40,h-27},10,ink);
+    circle({40,h-27},7,{213,73,43,255});
+    text("POSITION",{62,h-35},16,ink);
+    hangarBadge({210,h-27},false);
+    text("HANGAR",{235,h-35},16,ink);
+    // A little two-tone wind rose in the lower margin.
+    const Vector2 centre{w*.5f,h-27};
+    circle({centre.x,centre.y},13,ink);
+    circle({centre.x,centre.y},11,paper);
+    for(int i=0;i<8;++i) {
+        const float a=i*PI/4, reach=i%2 ? 10.f : 18.f;
+        const Vector2 tip{centre.x+reach*std::sin(a),centre.y-reach*std::cos(a)};
+        const Vector2 d{3*std::cos(a),3*std::sin(a)};
+        triangle(centre,tip,{centre.x+d.x,centre.y+d.y},i ? ink : Color{176,68,33,255});
+        triangle(centre,tip,{centre.x-d.x,centre.y-d.y},accent);
+    }
     const double meters=40075016.69*std::cos(geo.latitude_deg*std::numbers::pi/180.)/view.scale();
     double length=std::pow(10.,std::floor(std::log10(150*meters)));
     if (5*length<=150*meters) length*=5;
     else if (2*length<=150*meters) length*=2;
     std::snprintf(status,sizeof(status),length>=1000?"%.0f KM":"%.0f M",length>=1000?length/1000:length);
-    text(status,{w-176,h-43},15,paper);
-    rectangle({w-176,h-19,float(length/meters),3},accent);
+    text(status,{w-180,h-43},15,ink);
+    rectangle({w-180,h-21,float(length/meters),3},ink);
     const auto reading=weather.drawField(canvas,view,pointer,here,live);
     const auto player=view.screen(here);
     const Vector2 marker{float(player.x),float(player.y)};
@@ -552,6 +544,6 @@ void Map::draw(workshop_ui::Canvas& canvas,float w,float h,world::Geodetic posit
     if(marker.x>=0 && marker.x<w && marker.y>=48 && marker.y<h-54) {
         circle(marker,11,ink); circle(marker,9,paper); circle(marker,6,{213,73,43,255});
     }
-    weather.drawPanel(w,pointer,reading);
+    weather.drawPanel(w,reading);
 }
 } // namespace navigation

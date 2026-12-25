@@ -57,6 +57,7 @@ namespace workshop {
             case VesselRole::coolantPump: return {"Here's the coolant pump.", "Without circulation, hot spots can form."};
             case VesselRole::radiator: return {"That's the radiator.", "A good breeze helps carry the heat away."};
             case VesselRole::headerTank: return {"That's the coolant header tank.", "Warm coolant needs room to expand."};
+            case VesselRole::injectionPump: return {"Mechanical injection pump.", "It meters a timed shot into each cylinder."};
             case VesselRole::carburettor: return {"Here's the carburettor.", "It meters fuel into the incoming air."};
             case VesselRole::fuelPump: return {"Here's the engine's fuel pump.", "It has to keep up when we open the throttle."};
             }

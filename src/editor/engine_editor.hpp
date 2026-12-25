@@ -403,6 +403,7 @@ namespace engine_editor {
         case VesselRole::radiator: return "RADIATOR";
         case VesselRole::headerTank: return "HEADER TANK";
         case VesselRole::carburettor: return "CARBURETTOR";
+        case VesselRole::injectionPump: return "INJECTION PUMP";
         case VesselRole::fuelPump: return "ENGINE FUEL PUMP";
         }
         return "VESSEL";
@@ -479,7 +480,7 @@ namespace engine_editor {
             const T fit = fluid_circuit::joinTolerance_m(route);
             if (part.kind == vessel) {
                 const auto& v = layout.vessels[i];
-                return (v.role == VesselRole::carburettor || v.role == VesselRole::fuelPump)
+                return (v.role == VesselRole::carburettor || v.role == VesselRole::fuelPump || v.role == VesselRole::injectionPump)
                     && (route.role == PipeRole::fuelSupply || (v.role == VesselRole::carburettor &&
                         (route.role == PipeRole::airInlet || route.role == PipeRole::intake)))
                     && fluid_circuit::detail::insideBox(p,v.centre_m,v.halfSize_m,fit);
@@ -1340,7 +1341,8 @@ namespace engine_editor {
         case DesignParameter::compressionRatio:
             next.compressionRatio = design.compressionRatio + T(0.25) * T(steps);
             detail::requireWithin(next.compressionRatio, double(T(0.75) * reference.compressionRatio),
-                                  double(std::min(T(1.5) * reference.compressionRatio, T(12))),
+                                  double(std::min(T(1.5) * reference.compressionRatio,
+                                                  reference.compressionRatio > T(12) ? T(30) : T(12))),
                                   "The compression ratio is");
             break;
         case DesignParameter::pistonMass:

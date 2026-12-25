@@ -7,6 +7,8 @@
 #include "render/sky_lighting.hpp"
 #include "render/camera_motion.hpp"
 #include "render/inventory_compass.hpp"
+#include "render/inventory.hpp"
+#include "render/inventory_book.hpp"
 #include "render/shutter_sampling.hpp"
 #include "layout/propeller_geometry.hpp"
 #include <span>
@@ -150,8 +152,14 @@ namespace {
     struct BeamUniform {
         float16 viewProjection;
         Vector4 position, color; // w: range, headlamp flag
-        Vector4 tile;            // pixel origin, side length, unused
+        Vector4 tile;            // pixel origin, side length, array layer
     };
+    struct VehicleUniform {
+        Vector4 bounds;
+        std::array<int32_t,4> meta;
+        std::array<BeamUniform,8> faces;
+    };
+    static_assert(sizeof(VehicleUniform)==32+8*112);
     struct LightingUniform {
         float16 lampViewProjection;
         Vector4 lampPosition;    // w: range
@@ -170,9 +178,7 @@ namespace {
         Vector4 equatorX, equatorY, pole, moon, lunarNorth, wakeBounds;
         Vector4 rooms;
         Vector4 terrainRange; // xy: coarse fade, z: snowline, w: active mud atlas word offset
-        Vector4 truck; // xyz centre, w active lamp count
-        BeamUniform beams[8];
-        BeamUniform lantern[6];
+        Vector4 fleet; // xy: mud track centre (m), w: number of illuminated vehicle rigs
         Vector4 sunEye; // w: additional light-space depth for offscreen casters
         std::array<SunUniform,sun_shadow::levels.size()> sun;
         Vector4 source; // xyz direction to the shadow caster's light, w total cloud cover
@@ -193,7 +199,7 @@ namespace {
         Vector2 pixelSize; // inverse render extent
     };
     static_assert(sizeof(BeamUniform)==112 && sizeof(SunUniform)==80 && sizeof(navigation::CloudField)==17*16 &&
-        sizeof(LightingUniform)==736+14*112+16+3*80+49*16+sizeof(foliage::Palette)+sizeof(EngineScene::BuildingFades));
+        sizeof(LightingUniform)==736+16+3*80+49*16+sizeof(foliage::Palette)+sizeof(EngineScene::BuildingFades));
     static_assert(EngineScene::maxFlameLights == maxFlameLights);
 
     struct GpuTexture {
@@ -208,20 +214,26 @@ namespace {
     enum class ScenePass : uint32_t { general=0, scenery=1, cards=2, grass=3, plantShadow=4, canopy=5 };
 
     struct Swapchain {
+        // Match the source artwork. A larger window shouldn't allocate
+        // another full-resolution, potentially ultrawide render target.
+        static constexpr vk::Extent2D printExtent{uint32_t(inventory::ChartView::width),
+                                                  uint32_t(inventory::ChartView::height)};
         vk::Extent2D extent;
         vk::UniqueSwapchainKHR swapchain;
         std::vector<vk::UniqueImageView> colors;
         GpuTexture sceneColor, sceneDepth, propellerSum, internalSum, propellerDepth;
         GpuTexture glassColor, glassDepth;
         vk::UniqueRenderPass sceneRenderPass, nearRenderPass, propellerRenderPass, presentRenderPass;
-        vk::UniqueRenderPass inventoryRenderPass;
+        GpuTexture chartPrint;
+        vk::UniqueRenderPass inventoryRenderPass, printRenderPass;
         vk::UniquePipeline pipeline;
         vk::UniquePipeline sceneryPipeline, treeCardPipeline, grassPipeline, canopyPipeline;
         vk::UniquePipeline characterPipeline, outlinePipeline;
         vk::UniquePipeline glassPipeline, glassDepthPipeline;
         vk::UniquePipeline propellerDepthPipeline, propellerPipeline;
         vk::UniquePipeline blurPipeline, hubDepthPipeline, presentDustPipeline, panelPipeline, chromePipeline;
-        vk::UniquePipeline inventoryPipeline, inventoryChromePipeline;
+        vk::UniquePipeline inventoryPipeline, inventoryChromePipeline, printPipeline;
+        vk::UniqueFramebuffer printFramebuffer;
         vk::UniqueFramebuffer sceneFramebuffer, glassFramebuffer, propellerFramebuffer, internalFramebuffer;
         std::vector<vk::UniqueFramebuffer> framebuffers;        // per swapchain image
         std::vector<vk::UniqueFramebuffer> inventoryFramebuffers;
@@ -305,7 +317,8 @@ struct VulkanEngineView::Impl {
     std::array<ModelCounts,sun_shadow::levels.size()> sunInstances{};
     std::vector<EngineScene::Instance> casterScratch;
     Vector3 uploadedSun{},uploadedForward{};
-    std::optional<Vector3> uploadedTruckLight;
+    struct LightBounds { Vector3 center; float radius; };
+    std::vector<LightBounds> uploadedLights;
     // Only collected with --debug-fps. The fence is CPU wait time, not
     // total GPU time: the previous frame runs concurrently with the CPU.
     struct FrameCosts {
@@ -340,7 +353,6 @@ struct VulkanEngineView::Impl {
         for(size_t i=0;i<5;++i) frameCosts.gpuMs[i]+=((t[i+1]-t[i])&tickMask)*tickMs;
         ++frameCosts.samples;
     }
-    std::optional<Vector3> uploadedLantern;
     view_settings::Scenery scenery;
     performance::AdaptiveRange adaptiveRange;
     GpuTexture starsTexture, moonTexture;
@@ -495,6 +507,16 @@ struct VulkanEngineView::Impl {
     vk::UniqueSampler shadowSampler;
     vk::UniqueRenderPass shadowRenderPass;
     vk::UniqueFramebuffer shadowFramebuffer;
+    struct FleetShadows {
+        vk::UniqueDeviceMemory memory;
+        vk::UniqueBuffer buffer;
+        GpuTexture depth;
+        std::vector<vk::UniqueImageView> layers;
+        std::vector<vk::UniqueFramebuffer> targets;
+        bool fresh=true;
+    } fleetShadows;
+    std::vector<VehicleUniform> vehicleUniforms;
+    uint32_t spareFrames=0;
     vk::UniquePipeline shadowPipeline, characterShadowPipeline, sceneryShadowPipeline, plantShadowPipeline;
     vk::UniquePipeline canopyShadowPipeline;
     std::unique_ptr<Swapchain> frame;
@@ -539,15 +561,19 @@ struct VulkanEngineView::Impl {
     std::string avatarError;
     workshop_ui::Input uiInput;
     workshop::Dialogue dialogue;
-    workshop_ui::Canvas consoleCanvas, deskCanvas, radioCanvas, chromeCanvas;
+    workshop_ui::Canvas consoleCanvas, deskCanvas, radioCanvas, chromeCanvas, printCanvas;
+    std::vector<workshop_ui::Vertex> paperVertices;
+    uint32_t printFirst=0, paperFirst=0, inventoryBackdrop=0;
     std::optional<AssemblyDesk> assemblyDesk;
     int loadedPlate = -1;
     float plateAspect = 1;
     bool plateReady = false;
-    GpuTexture plateTexture;
+    GpuTexture plateTexture,bookCover,bookPages;
+    vk::UniqueDeviceMemory inkMemory;
+    vk::UniqueBuffer inkStaging;
     vk::UniqueDescriptorSetLayout plateLayout;
     vk::UniqueDescriptorPool platePool;
-    vk::DescriptorSet plateSet;
+    vk::DescriptorSet plateSet, printSet,coverSet,pagesSet;
     vk::UniquePipelineLayout uiLayout;
     vk::UniqueShaderModule uiVertexShader, uiFragmentShader;
     vk::UniqueDeviceMemory uiMemory;
@@ -555,8 +581,12 @@ struct VulkanEngineView::Impl {
     vk::DeviceSize uiCapacity = 0;
     struct ItemPush {
         float16 model;
-        Vector4 placement;
+        Vector4 placement, origin;
     };
+    inventory::Carousel carousel;
+    scripture::Bible bible;
+    inventory::BookMesh bookMesh;
+    workshop::PaperChart paperChart;
     workshop::PocketCompass compass;
     std::array<inventory::Compass::Range,inventory::Compass::count> compassParts{};
     vk::UniquePipelineLayout inventoryLayout;
@@ -581,7 +611,7 @@ struct VulkanEngineView::Impl {
     std::size_t preloadLoaded = 0, preloadTotal = 0;
     navigation::Map chart;
     navigation::CloudForecast globalForecast,regionalForecast;
-    bool canNavigate() const { return freeCamera || scene.truck.driving || scene.boat.aboard; }
+    bool browsing() const { return carousel.open || chart.open || bible.book.visible(); }
     Vector3 vehiclePosition() const {
         if(scene.truck.driving) return scene.truckPosition();
         if(scene.boat.aboard) return scene.boatPosition();
@@ -629,6 +659,9 @@ struct VulkanEngineView::Impl {
 
     Impl(const std::filesystem::path& avatarPath, std::optional<bool> clothSkirt) : scene(avatarPath, clothSkirt) {
         scene.enableTerrainWorker();
+        bible.fetch=[](const std::string& url,std::string& bytes,std::stop_token stop) {
+            return workshop_radio::downloadLimited(url,bytes,8*1024*1024,stop);
+        };
         if (glfwVulkanSupported() == GLFW_FALSE) {
             throw std::runtime_error("GLFW could not find a Vulkan loader and display backend");
         }
@@ -745,6 +778,10 @@ struct VulkanEngineView::Impl {
             vk::DescriptorSetLayoutBinding(5, vk::DescriptorType::eCombinedImageSampler, 1,
                                            vk::ShaderStageFlagBits::eFragment),
             vk::DescriptorSetLayoutBinding(6, vk::DescriptorType::eCombinedImageSampler, 1,
+                                           vk::ShaderStageFlagBits::eFragment),
+            vk::DescriptorSetLayoutBinding(7, vk::DescriptorType::eStorageBuffer, 1,
+                                           vk::ShaderStageFlagBits::eFragment),
+            vk::DescriptorSetLayoutBinding(8, vk::DescriptorType::eCombinedImageSampler, 1,
                                            vk::ShaderStageFlagBits::eFragment)};
         lightingSetLayout = device->createDescriptorSetLayoutUnique(
             {{}, uint32_t(lightingBindings.size()), lightingBindings.data()});
@@ -772,7 +809,6 @@ struct VulkanEngineView::Impl {
         inventoryVertexShader = load("inventory.vert.spv");
         inventoryFragmentShader = load("inventory.frag.spv");
         const vk::PushConstantRange itemTransform(vk::ShaderStageFlagBits::eVertex, 0, sizeof(ItemPush));
-        inventoryLayout = device->createPipelineLayoutUnique({{}, 0, nullptr, 1, &itemTransform});
         {
             const inventory::Compass model;
             compassParts = model.parts;
@@ -783,9 +819,13 @@ struct VulkanEngineView::Impl {
         const vk::DescriptorSetLayoutBinding plateBinding(0, vk::DescriptorType::eCombinedImageSampler, 1,
                                                           vk::ShaderStageFlagBits::eFragment);
         plateLayout = device->createDescriptorSetLayoutUnique({{}, 1, &plateBinding});
-        const vk::DescriptorPoolSize plateSize(vk::DescriptorType::eCombinedImageSampler, 1);
-        platePool = device->createDescriptorPoolUnique({{}, 1, 1, &plateSize});
+        inventoryLayout = device->createPipelineLayoutUnique({{}, 1, &*plateLayout, 1, &itemTransform});
+        const vk::DescriptorPoolSize plateSize(vk::DescriptorType::eCombinedImageSampler, 4);
+        platePool = device->createDescriptorPoolUnique({{}, 4, 1, &plateSize});
         plateSet = device->allocateDescriptorSets({*platePool, 1, &*plateLayout}).front();
+        printSet = device->allocateDescriptorSets({*platePool, 1, &*plateLayout}).front();
+        coverSet = device->allocateDescriptorSets({*platePool, 1, &*plateLayout}).front();
+        pagesSet = device->allocateDescriptorSets({*platePool, 1, &*plateLayout}).front();
         uiLayout = device->createPipelineLayoutUnique({{}, 1, &*plateLayout, 1, &uiTransform});
         createBlurLayout();
         createCharacterLayout();
@@ -1066,6 +1106,10 @@ struct VulkanEngineView::Impl {
         updateTitle();
         cameraMotion.redirect(2.2f,2.f*test_stand::unitsPerMeter,focus);
         cameraReady=false;
+        selectingLine=false;
+        lineMarkers.clear();
+        winding=mouseWinding=mouseRopeKey=0;
+        lineHint=0;
         dialogue.dismiss();
         gui.cancelInteraction();
         chromeCapture=panelCapture=dragging=clickCandidate=false;
@@ -1196,8 +1240,9 @@ struct VulkanEngineView::Impl {
         constexpr float controls=1010;
         row("W/S  GAS/BRAKE    A/D  STEER    SHIFT  CLUTCH    Q/E  GEAR    R  RANGE    SPACE  PARK",
             chromeHeight-68,controls,14,cream);
-        row("P/K  START/STOP    V  CLUTCH ASSIST    L  LIGHTS    F  REFUEL    HOME  RECOVER    M  MAP    N  COMPASS    C  FLY",
-            chromeHeight-43,controls,14,gold);
+        std::snprintf(line,sizeof(line),"P/K START/STOP   V CLUTCH ASSIST   L LIGHTS   F REFUEL   HOME RECOVER   %s   C FLY",
+                      carousel.navigationHint());
+        row(line,chromeHeight-43,controls,14,gold);
     }
 
     void transferToBoat(bool board, GUI& gui,size_t id=0) {
@@ -1282,15 +1327,15 @@ struct VulkanEngineView::Impl {
         uiInput.wheel = 0;
         uiInput.seconds = seconds;
         freeVelocity={}; // Also stop predicting on pause, map open and lost focus.
-        if(!scene.truck.driving || freeCamera || mainMenu || chart.open) drivingClock={};
-        if(mainMenu || chart.open || freeCamera || !cameraReady) {
+        if(!scene.truck.driving || freeCamera || mainMenu || browsing()) drivingClock={};
+        if(mainMenu || browsing() || freeCamera || !cameraReady) {
             boatCamera.interruptFollow();
             truckCamera.interruptFollow();
         }
-        if((!scene.truck.driving && !scene.boat.aboard) || freeCamera || mainMenu || chart.open || !cameraReady) {
+        if((!scene.truck.driving && !scene.boat.aboard) || freeCamera || mainMenu || browsing() || !cameraReady) {
             selectingLine=false;
             lineMarkers.clear();
-            winding=mouseWinding=0;
+            winding=mouseWinding=mouseRopeKey=0;
         }
         lineHint=std::max(0.f,lineHint-seconds);
         breakNotice=std::max(0.f,breakNotice-seconds);
@@ -1304,7 +1349,7 @@ struct VulkanEngineView::Impl {
         glfwGetWindowSize(window.get(), &windowWidth, &windowHeight);
         if (windowWidth <= 0 || windowHeight <= 0 || !glfwGetWindowAttrib(window.get(), GLFW_FOCUSED)) {
             workshop_ui::Frame scope(consoleCanvas, uiInput);
-            winding=mouseWinding=0;
+            winding=mouseWinding=mouseRopeKey=0;
             gui.cancelInteraction();
             chromeCapture = panelCapture = dragging = clickCandidate = false;
             floorDrag.reset();
@@ -1334,7 +1379,7 @@ struct VulkanEngineView::Impl {
             applyCursor();
             return input;
         }
-        if (profiling && !mainMenu && !freeCamera && (escape || CheckCollisionPointRec(mouse, stopCapture()))) {
+        if (profiling && !mainMenu && !freeCamera && !browsing() && (escape || CheckCollisionPointRec(mouse, stopCapture()))) {
             uiInput.cursor = MOUSE_CURSOR_POINTING_HAND;
             if (escape || leftClick) {
                 EngineControlInput input;
@@ -1375,16 +1420,48 @@ struct VulkanEngineView::Impl {
             applyCursor();
             return input;
         }
-        if (chart.open || (canNavigate() && uiInput.pressed[GLFW_KEY_M])) {
-            if (escape || uiInput.pressed[GLFW_KEY_M]) {
-                chart.toggle(chartPosition());
+        const bool tab=uiInput.pressed[KEY_TAB];
+        const bool wasBrowsing=browsing();
+        // M/N belong to the engine in the workshop. The ring and map
+        // already own keyboard input, even when opened at the workbench.
+        const bool navigationKeys=freeCamera || scene.truck.driving || scene.boat.aboard;
+        // The reader owns all typing, including M and N in search terms.
+        const auto selected=bible.book.visible() ? std::nullopt : carousel.controls(uiInput,navigationKeys || wasBrowsing);
+        if(selected==inventory::Item::bible) {
+            bible.open();
+        } else if(selected==inventory::Item::map) {
+            if(compass.isRaised()) compass.toggle();
+            if(!chart.open) chart.toggle(chartPosition());
+            paperChart.raised=!paperChart.raised;
+        } else if(selected==inventory::Item::compass) {
+            paperChart.raised=false;
+            compass.toggle();
+        }
+        // A direct compass toggle leaves steering and flight input live.
+        // Enter from the ring must still be consumed before docking/parking.
+        if (wasBrowsing || chart.open || (!uiInput.escapeReserved && (tab || (escape && compass.isRaised())))) {
+            if (!wasBrowsing) {
+                if(compass.isRaised()) compass.toggle();
+                carousel.open=tab;
                 chromeCapture=panelCapture=dragging=clickCandidate=false;
+                tuningRadio=adjustingVolume=selectingLine=false;
+                winding=mouseWinding=mouseRopeKey=0;
                 floorDrag.reset();
                 gui.cancelInteraction();
-            } else {
-                const Vector2 delta{(windowMouse.x-lastWindowMouse.x)*chromeWidth/windowWidth,
-                                    (windowMouse.y-lastWindowMouse.y)*chromeHeight/windowHeight};
-                chart.controls(uiInput,mouse,delta,chartPosition());
+            } else if(bible.book.visible() && !selected) {
+                bible.controls(uiInput,mouse,chromeWidth,chromeHeight);
+            } else if (chart.open && !selected) {
+                if (escape || tab) paperChart.raised=false;
+                else if(paperChart.raised) {
+                    // Pick both endpoints against the same snapshot. Flutter
+                    // under a stationary cursor must not drag the world.
+                    const inventory::ChartView view(paperChart,chromeWidth,chromeHeight);
+                    const float scale=chromeHeight/windowHeight;
+                    const auto p=view.pick(paperChart,mouse);
+                    const auto last=view.pick(paperChart,Vector2Scale(lastWindowMouse,scale));
+                    const auto delta=p && last ? Vector2Subtract(*p,*last) : Vector2{};
+                    chart.controls(uiInput,p.value_or(Vector2{-1,-1}),delta,chartPosition());
+                }
             }
             if(scene.truck.driving && !freeCamera) scene.advanceTruck(seconds,{});
             if (scene.boat.aboard && !freeCamera) {
@@ -1402,7 +1479,6 @@ struct VulkanEngineView::Impl {
             gui.cancelInteraction();
             return {};
         }
-        if (canNavigate() && !uiInput.escapeReserved && uiInput.pressed[GLFW_KEY_N]) compass.toggle();
         // Flight owns the movement keys regardless of where it began.
         // Leave the boarding state and chase camera settings intact.
         if(!uiInput.escapeReserved && uiInput.pressed[GLFW_KEY_C]) {
@@ -1420,12 +1496,7 @@ struct VulkanEngineView::Impl {
         if(!winchClick && !freeCamera && leftClick && cameraReady && !cameraMotion.moving() &&
            (scene.truck.driving || scene.boat.aboard) && !(dockVisible && CheckCollisionPointRec(mouse,dockButton()))) {
             const auto ray=pointerRay(windowMouse);
-            auto hit=scene.pickTruckTarget(ray.position,ray.direction);
-            if(hit && scene.truck.driving && scene.isActiveTruck(hit->truckId)) hit.reset();
-            const auto launch=scene.pickLaunchTarget(ray.position,ray.direction);
-            if(launch && !(scene.boat.aboard && scene.isActiveLaunch(launch->truckId)) &&
-               (!hit || launch->distance<hit->distance)) hit=launch;
-            if(hit) {
+            if(const auto hit=scene.pickOtherVehicle(ray.position,ray.direction)) {
                 scene.takeControl(hit->target,hit->truckId);
                 glideToSelection(gui,hit->distance);
                 applyCursor();
@@ -1442,6 +1513,20 @@ struct VulkanEngineView::Impl {
                 scene.advanceLaunch(seconds, {});
                 return {};
             }
+            if(uiInput.pressed[GLFW_KEY_HOME]) {
+                const auto& b=scene.boat;
+                const bool ready=b.aground || b.groundSpeed()<.6f || b.attitude().m10<.5f || scene.waitingForWater();
+                if(ready && scene.recoverBoat()) {
+                    selectingLine=false;
+                    lineMarkers.clear();
+                    lineHint=0;
+                    cameraMotion={};
+                    boatCamera.resetOrbit();
+                    return {};
+                }
+                lineHint=2;
+                lineMessage=ready ? "NO CLEAR WATER NEAR LAUNCH SITE" : "SLOW DOWN TO RECOVER";
+            }
             const bool near = !scene.offshoreFrame() && scene.boat.nearDock();
             const bool dock = near && CheckCollisionPointRec(mouse,dockButton());
             if (dock) uiInput.cursor = MOUSE_CURSOR_POINTING_HAND;
@@ -1451,9 +1536,11 @@ struct VulkanEngineView::Impl {
             } else {
                 const auto& key = uiInput.keys;
                 const auto& hit = uiInput.pressed;
-                scene.advanceLaunch(seconds, {float(key[KEY_W]-key[KEY_S]),float(key[KEY_A]-key[KEY_D]),
-                    float(key[KEY_E]-key[KEY_Q]),hit[KEY_P],hit[KEY_K],key[KEY_R],
-                    key[KEY_R] && (key[KEY_LEFT_SHIFT] || key[KEY_RIGHT_SHIFT]),winding,hit[KEY_L]});
+                scene.advanceLaunch(seconds, {
+                    .throttle=float(key[KEY_W]-key[KEY_S]), .steer=float(key[KEY_A]-key[KEY_D]),
+                    .trim=float(key[KEY_E]-key[KEY_Q]), .pull=hit[KEY_P], .kill=hit[KEY_K],
+                    .paddle=key[KEY_R], .backPaddle=key[KEY_R] && (key[KEY_LEFT_SHIFT] || key[KEY_RIGHT_SHIFT]),
+                    .winch=winding, .lamp=hit[KEY_L], .mooring=ropeTrim(moorRow), .anchor=ropeTrim(anchorRow)});
                 updateChase(boatCamera,std::min(seconds,.1f),scene.boat.speed,rightHeld);
                 scene.fishing.advance(seconds,scene.boat.groundSpeed(),hit[KEY_F],hit[KEY_SPACE] || (leftClick && !winchClick),
                                       key[KEY_SPACE] || (leftHeld && !winchClick));
@@ -1809,14 +1896,46 @@ struct VulkanEngineView::Impl {
         circle({710, 695}, 12, radioOn && radioSupply > 0.35f ? Color{222, 139, 54, 255} : bakelite);
     }
 
-    void setPlate(uint32_t w, uint32_t h, const void* rgba) {
-        // uploadTexture completes its transfer before the old image is retired.
-        auto next = uploadTexture(w,h,rgba);
-        const vk::DescriptorImageInfo image(*characterSampler, *next.view, vk::ImageLayout::eShaderReadOnlyOptimal);
-        const vk::WriteDescriptorSet write(plateSet, 0, 0, 1, vk::DescriptorType::eCombinedImageSampler, &image);
+    void bindArtwork(const GpuTexture& texture,vk::DescriptorSet set) {
+        const vk::DescriptorImageInfo image(*characterSampler, *texture.view, vk::ImageLayout::eShaderReadOnlyOptimal);
+        const vk::WriteDescriptorSet write(set, 0, 0, 1, vk::DescriptorType::eCombinedImageSampler, &image);
         device->updateDescriptorSets(write, {});
+    }
+
+    void setPlate(uint32_t w, uint32_t h, const void* rgba) {
+        auto next=uploadTexture(w,h,rgba);
+        bindArtwork(next,plateSet);
         std::swap(plateTexture,next);
         plateAspect = float(w)/h;
+    }
+
+    // The prior frame fence has signalled. Reuse a single image and record
+    // dirty ink in this frame, without draining the queue between turns.
+    void recordBookPrint(const scripture::Print& ink) {
+        using Stage=vk::PipelineStageFlagBits;
+        using Access=vk::AccessFlagBits;
+        using Layout=vk::ImageLayout;
+        constexpr auto color=vk::ImageAspectFlagBits::eColor;
+        const auto w=uint32_t(ink.width),h=uint32_t(ink.height);
+        const auto bytes=ink.pixels.size()*sizeof(Color);
+        if(!inkStaging) {
+            std::tie(inkStaging,inkMemory)=hostBuffer(bytes,vk::BufferUsageFlagBits::eTransferSrc);
+            bookPages=flatImage(vk::Format::eR8G8B8A8Srgb,
+                vk::ImageUsageFlagBits::eTransferDst|vk::ImageUsageFlagBits::eSampled,color,{w,h});
+            bindArtwork(bookPages,pagesSet);
+        }
+        std::memcpy(device->mapMemory(*inkMemory,0,bytes),ink.pixels.data(),bytes);
+        device->unmapMemory(*inkMemory);
+        const auto image=*bookPages.image;
+        const vk::ImageSubresourceRange range(color,0,1,0,1);
+        const vk::ImageMemoryBarrier write({},Access::eTransferWrite,Layout::eUndefined,Layout::eTransferDstOptimal,
+            VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,image,range);
+        command->pipelineBarrier(Stage::eTopOfPipe,Stage::eTransfer,{},{},{},write);
+        command->copyBufferToImage(*inkStaging,image,Layout::eTransferDstOptimal,
+            vk::BufferImageCopy(0,0,0,{color,0,0,1},{0,0,0},{w,h,1}));
+        const vk::ImageMemoryBarrier read(Access::eTransferWrite,Access::eShaderRead,Layout::eTransferDstOptimal,
+            Layout::eShaderReadOnlyOptimal,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,image,range);
+        command->pipelineBarrier(Stage::eTransfer,Stage::eFragmentShader,{},{},{},read);
     }
 
     void drawBoatHud(const auto& button, const auto& centered) {
@@ -1835,12 +1954,13 @@ struct VulkanEngineView::Impl {
         hudText(label,{32,29},17,paper);
         if (scene.waitingForWater()) {
             hudText("Shoreline unavailable - position held",{32,69},17,gold);
-        }
+        } else if(b.aground) hudText("AGROUND   HOME RECOVER",{32,69},17,gold);
         if(!scene.offshoreFrame() && b.nearDock()) button(dockButton(),"DOCK  [ENTER]",true,17);
         centered("P  START   K  STOP   W/S  THROTTLE   A/D  STEER   E/Q  SHAFT   R  ROW   SHIFT+R  BACK ROW",
                  cx,bottom+12,16,paper);
-        centered("F  CAST / CANCEL    SPACE  REEL    RIGHT DRAG  LOOK    WHEEL  ZOOM    M  MAP    N  COMPASS    C  FLY",
-                 cx,bottom+41,15,gold);
+        std::snprintf(label,sizeof(label),"F CAST / CANCEL   SPACE REEL   RIGHT DRAG LOOK   WHEEL ZOOM   HOME RECOVER   %s   C FLY",
+                      carousel.navigationHint());
+        centered(label,cx,bottom+41,15,gold);
         if (game.state == Fish::stowed) return;
         const float y=bottom-104;
         if (game.state == Fish::fighting) {
@@ -1858,6 +1978,15 @@ struct VulkanEngineView::Impl {
     }
 
     void createUi(const EngineDashboardData& data, GUI& gui) {
+        inventoryBackdrop=0;
+        printCanvas.vertices.clear();
+        paperVertices.clear();
+        bookMesh={};
+        if(!bible.book.visible() && inkStaging) {
+            inkStaging.reset();
+            inkMemory.reset();
+            bookPages=GpuTexture{};
+        }
         if (assemblyDesk) {
             if (loadedPlate != assemblyDesk->index) {
                 const auto bytes = assemblyDesk->model.plates[assemblyDesk->index].png();
@@ -1875,7 +2004,7 @@ struct VulkanEngineView::Impl {
             assemblyDesk->draw(chromeCanvas,chromeWidth,chromeHeight,plateAspect,plateReady);
             return;
         }
-        const auto active = freeCamera ? std::nullopt : station();
+        const auto active = freeCamera || browsing() ? std::nullopt : station();
         if (!scene.workshopDetailed()) {
             consoleCanvas.vertices.clear();
             deskCanvas.vertices.clear();
@@ -1902,11 +2031,30 @@ struct VulkanEngineView::Impl {
         chromeCanvas.start(chromeWidth, chromeHeight);
         workshop_ui::Frame scope(chromeCanvas, uiInput);
         using namespace workshop_ui;
-        if (chart.open) {
-            chart.draw(chromeCanvas,chromeWidth,chromeHeight,chartPosition(),[&](const navigation::Sheet& sheet){
-                loadedPlate=-1;
-                setPlate(sheet.view.width,sheet.view.height,sheet.pixels.data());
-            },scene.getWeather());
+        if (browsing()) {
+            using View=inventory::ChartView;
+            if(chart.open) {
+                printCanvas.start(View::width,View::height);
+                workshop_ui::Frame printFrame(printCanvas,uiInput);
+                chart.draw(printCanvas,View::width,View::height,chartPosition(),[&](const navigation::Sheet& sheet){
+                    loadedPlate=-1;
+                    setPlate(sheet.view.width,sheet.view.height,sheet.pixels.data());
+                },scene.getWeather());
+            }
+            if(!bible.book.visible() && carousel.contains(inventory::Item::map))
+                View::mesh(paperChart,paperVertices);
+            if(!chart.open && carousel.contains(inventory::Item::bible)) {
+                if(!bookCover.image) {
+                    const auto cover=scripture::Volume::cover();
+                    bookCover=uploadTexture(cover.width,cover.height,cover.pixels.data());
+                    bindArtwork(bookCover,coverSet);
+                }
+                bookMesh.build(paperVertices,bible,carousel,chromeWidth,chromeHeight);
+            }
+            inventory::drawBackdrop(chart.open || bible.book.visible(),chromeWidth,chromeHeight);
+            inventoryBackdrop=uint32_t(chromeCanvas.vertices.size());
+            if(bible.book.visible()) bible.draw(chromeWidth,chromeHeight,chromeMouse());
+            else inventory::drawInventoryHints(carousel,chart.open,chromeWidth,chromeHeight);
             return;
         }
         const auto centered = [](const char* label, float x, float y, float size, Color color) {
@@ -1922,7 +2070,8 @@ struct VulkanEngineView::Impl {
             centered(label, r.x + r.width / 2, r.y + (r.height - size) / 2, size, ivory);
         };
         if (mainMenu) {
-            chart.preload(chromeWidth,chromeHeight,chartPosition());
+            if(carousel.contains(inventory::Item::map))
+                chart.preload(inventory::ChartView::width,inventory::ChartView::height,chartPosition());
             gradientV(0, 0, int(std::ceil(chromeWidth)), int(std::ceil(chromeHeight)),
                       {24, 42, 48, 240}, {24, 30, 29, 248});
             border({21, 21, chromeWidth - 42, chromeHeight - 42}, 1, copper);
@@ -2010,7 +2159,7 @@ struct VulkanEngineView::Impl {
                                 : anchor == Anchor::radio ? "RADIO / AUDIO: SOURCE - CLICK AM/FM - DRAG OR SCROLL KNOBS"
                                 : anchor == Anchor::engine ? "ENGINE / CLICK A STATION OR THE TRUCK BEHIND THE HANGAR [T]"
                                 : "WORKSHOP / DRAG TO ORBIT  -  SCROLL TO ZOOM";
-                char streamTip[160];
+                char streamTip[192];
                 if (freeCamera) {
                     const bool allowSpawn=cameraReady && !gui.workshopMenuOpen(GUI::WorkshopMenu::world);
                     spawnLaunch=allowSpawn && !stockLaunch.empty() && scene.canSpawnBoat(freeEye,freeYaw);
@@ -2018,8 +2167,8 @@ struct VulkanEngineView::Impl {
                     if(spawnAvailable) button(spawnButton,spawnLaunch ? "SPAWN BOAT" : "SPAWN TRUCK",true,15);
                     const auto geo = scene.locationAt(freeEye);
                     std::snprintf(streamTip, sizeof(streamTip),
-                        "FREE CAMERA   M: MAP   N: COMPASS   O: ORBIT   %.5f  %.5f    %.0f M/S    TERRAIN %zu/%zu   MAP %zu   %s   C: RETURN",
-                        geo.latitude_deg, geo.longitude_deg, flightSpeed(),
+                        "FREE CAMERA   %s   O: ORBIT   %.5f  %.5f    %.0f M/S    TERRAIN %zu/%zu   MAP %zu   %s   C: RETURN",
+                        carousel.navigationHint(),geo.latitude_deg, geo.longitude_deg, flightSpeed(),
                         scene.terrainTileCount(), terrainRequested,
                         std::size_t(std::ranges::count_if(scene.getMapWindow(),[](const auto& m){ return bool(m); })),
                         data.world.weatherStatus.c_str());
@@ -2027,8 +2176,8 @@ struct VulkanEngineView::Impl {
                     if(column.y>0) {
                         const float depth=column.x-freeEye.z/test_stand::unitsPerMeter;
                         std::snprintf(streamTip,sizeof(streamTip),
-                            "UNDERWATER   DEPTH %.1f M   BED %.1f M BELOW   Q: DIVE   E: RISE   M: MAP   N: COMPASS   C: RETURN",
-                            depth,std::max(0.f,column.y-depth));
+                            "UNDERWATER   DEPTH %.1f M   BED %.1f M BELOW   Q: DIVE   E: RISE   %s   C: RETURN",
+                            depth,std::max(0.f,column.y-depth),carousel.navigationHint());
                     }
                     tip = streamTip;
                 }
@@ -2036,9 +2185,14 @@ struct VulkanEngineView::Impl {
                     dialogue_ui::draw(dialogue, dialogue_ui::panel(chromeWidth, chromeHeight), chromeMouse(),
                                       !scene.getCharacterModel());
                 } else if (freeCamera || !profiling) {
-                    const float tipWidth = textWidth(tip, 14);
+                    if(!freeCamera) {
+                        std::snprintf(streamTip,sizeof(streamTip),"%s    TAB: INVENTORY",tip);
+                        tip=streamTip;
+                    }
+                    const float size=14*std::min(1.f,(chromeWidth-56)/std::max(1.f,textWidth(tip,14)));
+                    const float tipWidth = textWidth(tip,size);
                     rectangle({18, chromeHeight - 43, tipWidth + 20, 27}, {29, 36, 38, 222});
-                    text(tip, {28, chromeHeight - 36}, 14, ivory);
+                    text(tip, {28, chromeHeight - 36},size,ivory);
                 }
             }
             button(nav[std::size_t(Toolbar::visibility)], overlaysVisible ? "HIDE GUI" : "SHOW GUI", overlaysVisible, 15);
@@ -2095,15 +2249,15 @@ struct VulkanEngineView::Impl {
 
     void updateTitle() {
         if (freeCamera) {
-            glfwSetWindowTitle(window.get(), "Free camera: Click truck, boat or hangar to switch, WASD/QE move, Shift boost, RMB look, M map, O orbit, C return");
+            glfwSetWindowTitle(window.get(), "Free camera: Click truck, boat or hangar to switch, WASD/QE move, Shift boost, RMB look, Tab inventory, O orbit, C return");
             return;
         }
         if(scene.truck.driving) {
-            glfwSetWindowTitle(window.get(),"Danube T4 - P start, Q/E shift, Space parking brake, WASD drive, C free camera");
+            glfwSetWindowTitle(window.get(),"Danube T4 - P start, Q/E shift, Space parking brake, WASD drive, Tab inventory, C free camera");
             return;
         }
         if(scene.boat.aboard) {
-            glfwSetWindowTitle(window.get(),"Fishing boat - WASD throttle and steer, M map, C free camera");
+            glfwSetWindowTitle(window.get(),"Fishing boat - WASD throttle and steer, Tab inventory, C free camera");
             return;
         }
         std::string title = "Combustion Engine Model - F: camera stations, O: flow obstacle "
@@ -2164,6 +2318,19 @@ struct VulkanEngineView::Impl {
 
     vk::UniqueImageView imageView(vk::Image image, vk::Format format, vk::ImageAspectFlagBits aspect) const {
         return device->createImageViewUnique({{}, image, vk::ImageViewType::e2D, format, {}, {aspect, 0, 1, 0, 1}});
+    }
+
+    GpuTexture flatImage(vk::Format format,vk::ImageUsageFlags usage,vk::ImageAspectFlagBits aspect,
+                         vk::Extent2D size) const {
+        GpuTexture result;
+        result.image = device->createImageUnique(
+            {{}, vk::ImageType::e2D, format, {size.width, size.height, 1}, 1, 1,
+             vk::SampleCountFlagBits::e1, vk::ImageTiling::eOptimal, usage});
+        result.memory = allocate(device->getImageMemoryRequirements(*result.image),
+                                 vk::MemoryPropertyFlagBits::eDeviceLocal);
+        device->bindImageMemory(*result.image, *result.memory, 0);
+        result.view = imageView(*result.image, format, aspect);
+        return result;
     }
 
     std::pair<vk::UniqueBuffer, vk::UniqueDeviceMemory> hostBuffer(vk::DeviceSize size, vk::BufferUsageFlags usage,
@@ -2564,8 +2731,8 @@ struct VulkanEngineView::Impl {
         device->unmapMemory(*mapMemory);
         const vk::DescriptorBufferInfo atlas(*mapBuffer,0,bytes);
         const std::array poolSizes{vk::DescriptorPoolSize(vk::DescriptorType::eUniformBuffer, 1),
-                                   vk::DescriptorPoolSize(vk::DescriptorType::eStorageBuffer, 1),
-                                   vk::DescriptorPoolSize(vk::DescriptorType::eCombinedImageSampler, 5)};
+                                   vk::DescriptorPoolSize(vk::DescriptorType::eStorageBuffer, 2),
+                                   vk::DescriptorPoolSize(vk::DescriptorType::eCombinedImageSampler, 6)};
         lightingPool = device->createDescriptorPoolUnique({{}, 1, uint32_t(poolSizes.size()), poolSizes.data()});
         lightingSet = device->allocateDescriptorSets({*lightingPool, 1, &*lightingSetLayout}).front();
         const vk::DescriptorBufferInfo uniforms(*lightingBuffer, 0, sizeof(LightingUniform));
@@ -2630,6 +2797,45 @@ struct VulkanEngineView::Impl {
     }
 
     // The frame's light: the lamp where the scene swung it, its shadow camera looking down the shade, the flames.
+    // Called after the previous submission fence. Keep spare layers for brief
+    // switch/visibility changes, then give back the memory after a quiet spell.
+    void prepareFleetShadows(uint32_t needed) {
+        const auto capacity=uint32_t(fleetShadows.targets.size());
+        if(needed<=capacity) {
+            spareFrames=needed*2<=capacity ? spareFrames+1 : 0;
+            if(spareFrames<180) return;
+        }
+        spareFrames=0;
+        constexpr auto side=EngineScene::VehicleLights::side;
+        const auto count=std::min(needed+needed/4,adapter.getProperties().limits.maxImageArrayLayers);
+        if(count<needed) throw std::runtime_error("Vehicle shadow layers exceed device limit");
+        FleetShadows next;
+        auto& depth=next.depth;
+        depth.image=device->createImageUnique(
+            {{},vk::ImageType::e2D,depthFormat,{side,side,1},1,count,vk::SampleCountFlagBits::e1,
+             vk::ImageTiling::eOptimal,vk::ImageUsageFlagBits::eDepthStencilAttachment|vk::ImageUsageFlagBits::eSampled});
+        depth.memory=allocate(device->getImageMemoryRequirements(*depth.image),vk::MemoryPropertyFlagBits::eDeviceLocal);
+        device->bindImageMemory(*depth.image,*depth.memory,0);
+        depth.view=device->createImageViewUnique({{},*depth.image,vk::ImageViewType::e2DArray,depthFormat,{},
+            {vk::ImageAspectFlagBits::eDepth,0,1,0,count}});
+        for(uint32_t layer=0;layer<count;++layer) {
+            next.layers.push_back(device->createImageViewUnique({{},*depth.image,vk::ImageViewType::e2D,
+                depthFormat,{},{vk::ImageAspectFlagBits::eDepth,0,1,layer,1}}));
+            next.targets.push_back(device->createFramebufferUnique(
+                {{},*shadowRenderPass,1,&*next.layers.back(),side,side,1}));
+        }
+        // At most two lanterns (or one truck) per depth layer.
+        const auto bytes=2*count*sizeof(VehicleUniform);
+        std::tie(next.buffer,next.memory)=hostBuffer(bytes,vk::BufferUsageFlagBits::eStorageBuffer);
+        const vk::DescriptorBufferInfo rigs(*next.buffer,0,bytes);
+        const vk::DescriptorImageInfo maps(*shadowSampler,*depth.view,vk::ImageLayout::eDepthStencilReadOnlyOptimal);
+        const std::array writes{
+            vk::WriteDescriptorSet(lightingSet,7,0,1,vk::DescriptorType::eStorageBuffer,nullptr,&rigs),
+            vk::WriteDescriptorSet(lightingSet,8,0,1,vk::DescriptorType::eCombinedImageSampler,&maps)};
+        device->updateDescriptorSets(writes,{});
+        std::swap(fleetShadows,next);
+    }
+
     LightingUniform writeLighting(const view_settings::Scenery& ranges) {
         const auto& light = scene.getLighting();
         LightingUniform u{};
@@ -2671,11 +2877,9 @@ struct VulkanEngineView::Impl {
         u.lampViewProjection = MatrixToFloatV(MatrixMultiply(lampView, lampProjection));
         u.lampPosition = {bulb.x, bulb.y, bulb.z, light.lamp.range};
         u.lampColor = {light.lamp.color.x, light.lamp.color.y, light.lamp.color.z, 1.0f / float(shadowMapSize)};
-        // The truck uses the right strip; the lantern's six faces fit
-        // side by side below the workshop without a second depth image.
-        u.lampAxis = {axis.x, axis.y, axis.z, light.beams.empty() && !light.lantern ? 1.f:.75f};
-        const auto centre=light.beams.empty() ? Vector3{} : light.beams.front().position;
-        u.truck={centre.x,centre.y,centre.z,float(light.beams.size())};
+        u.lampAxis = {axis.x, axis.y, axis.z, 1.f};
+        u.fleet={scene.truck.x,scene.truck.y,0,float(light.vehicles.size())};
+        prepareFleetShadows(std::max(1u,light.vehicleLayerCount()));
         const auto writeBeam=[](BeamUniform& out,const EngineScene::ShadowBeam& beam) {
             const auto p=beam.position;
             // Both the caster and receiver use this exact [0,w] projection.
@@ -2686,9 +2890,19 @@ struct VulkanEngineView::Impl {
             out.color={beam.color.x,beam.color.y,beam.color.z,beam.headlight?1.f:0.f};
             out.tile=beam.shadowTile;
         };
-        for(size_t i=0;i<light.beams.size();++i) writeBeam(u.beams[i],light.beams[i]);
-        if(light.lantern) for(size_t i=0;i<light.lantern->size();++i)
-            writeBeam(u.lantern[i],(*light.lantern)[i]);
+        vehicleUniforms.resize(light.vehicles.size());
+        for(size_t i=0;i<light.vehicles.size();++i) {
+            const auto& rig=light.vehicles[i];
+            auto& out=vehicleUniforms[i];
+            out.bounds={rig.center.x,rig.center.y,rig.center.z,rig.radius};
+            out.meta={int32_t(rig.count),int32_t(rig.lantern),0,0};
+            for(uint32_t j=0;j<rig.count;++j) writeBeam(out.faces[j],rig.faces[j]);
+        }
+        if(!vehicleUniforms.empty()) {
+            const auto bytes=vehicleUniforms.size()*sizeof(VehicleUniform);
+            std::memcpy(device->mapMemory(*fleetShadows.memory,0,bytes),vehicleUniforms.data(),bytes);
+            device->unmapMemory(*fleetShadows.memory);
+        }
         const auto& source = light.lightDirection;
         if(!planetMode && source.z>0 && light.skyColor.z>0) {
             u.sunEye={rayEye.x,rayEye.y,rayEye.z,sun_shadow::casterPadding};
@@ -2902,16 +3116,10 @@ struct VulkanEngineView::Impl {
             {{}, *surface, imageCount, color.format, color.colorSpace, next->extent, 1,
              vk::ImageUsageFlagBits::eColorAttachment, vk::SharingMode::eExclusive, 0, nullptr,
              capabilities.currentTransform, alpha, vk::PresentModeKHR::eFifo, VK_TRUE});
-        const auto image = [&](vk::Format format, vk::ImageUsageFlags usage, vk::ImageAspectFlagBits aspect) {
-            GpuTexture result;
-            result.image = device->createImageUnique(
-                {{}, vk::ImageType::e2D, format, {next->extent.width, next->extent.height, 1}, 1, 1,
-                 vk::SampleCountFlagBits::e1, vk::ImageTiling::eOptimal, usage});
-            result.memory = allocate(device->getImageMemoryRequirements(*result.image),
-                                     vk::MemoryPropertyFlagBits::eDeviceLocal);
-            device->bindImageMemory(*result.image, *result.memory, 0);
-            result.view = imageView(*result.image, format, aspect);
-            return result;
+        const auto image = [&](vk::Format format, vk::ImageUsageFlags usage, vk::ImageAspectFlagBits aspect,
+                               vk::Extent2D size={}) {
+            if(!size.width) size=next->extent;
+            return flatImage(format,usage,aspect,size);
         };
         using Usage = vk::ImageUsageFlagBits;
         next->sceneColor = image(sceneFormat, Usage::eColorAttachment | Usage::eSampled, vk::ImageAspectFlagBits::eColor);
@@ -3007,6 +3215,26 @@ struct VulkanEngineView::Impl {
             attachmentWrites, attachmentWrites | Access::eColorAttachmentRead);
         next->inventoryRenderPass = device->createRenderPassUnique(
             {{}, uint32_t(inventoryAttachments.size()), inventoryAttachments.data(), 1, &subpass, 1, &inventoryReady});
+
+        // Print the complete chart (including vector weather, lettering and
+        // moving markers) before the inspection pass bends it over the mesh.
+        constexpr auto printFormat=vk::Format::eR8G8B8A8Srgb;
+        const vk::AttachmentDescription printAttachment({},printFormat,vk::SampleCountFlagBits::e1,
+            vk::AttachmentLoadOp::eDontCare,vk::AttachmentStoreOp::eStore,vk::AttachmentLoadOp::eDontCare,
+            vk::AttachmentStoreOp::eDontCare,Layout::eUndefined,Layout::eShaderReadOnlyOptimal);
+        const vk::SubpassDescription printPass({},vk::PipelineBindPoint::eGraphics,0,nullptr,1,&colorRef);
+        const vk::SubpassDependency inkReady(0,VK_SUBPASS_EXTERNAL,Stage::eColorAttachmentOutput,
+            Stage::eFragmentShader,Access::eColorAttachmentWrite,Access::eShaderRead);
+        next->printRenderPass=device->createRenderPassUnique({{},1,&printAttachment,1,&printPass,1,&inkReady});
+        const auto printSize=Swapchain::printExtent;
+        next->chartPrint=image(printFormat,Usage::eColorAttachment | Usage::eSampled,vk::ImageAspectFlagBits::eColor,
+                               printSize);
+        next->printFramebuffer=device->createFramebufferUnique({{},*next->printRenderPass,1,&*next->chartPrint.view,
+            printSize.width,printSize.height,1});
+        const vk::DescriptorImageInfo printImage(*characterSampler,*next->chartPrint.view,Layout::eShaderReadOnlyOptimal);
+        device->updateDescriptorSets(vk::WriteDescriptorSet(printSet,0,0,1,
+            vk::DescriptorType::eCombinedImageSampler,&printImage),{});
+        next->printPipeline=createUiPipeline(*next,*next->printRenderPass,false);
 
         next->pipeline = createScenePipeline(*next, *fragmentShader, SceneBlend::opaque,
                                              *next->sceneRenderPass, *pipelineLayout);
@@ -3117,8 +3345,10 @@ struct VulkanEngineView::Impl {
         const bool ranged=vertex==*vertexShader || vertex==*sceneryShader;
         const vk::DynamicState dynamicViewport=vk::DynamicState::eViewport;
         const vk::PipelineDynamicStateCreateInfo dynamic({},1,&dynamicViewport);
-        const vk::Viewport viewport(0, 0, float(target.extent.width), float(target.extent.height), partition.boundary, 1);
-        const vk::Rect2D scissor({0, 0}, target.extent);
+        const auto size=target.printRenderPass && renderPass==*target.printRenderPass ?
+                        Swapchain::printExtent : target.extent;
+        const vk::Viewport viewport(0, 0, float(size.width), float(size.height), partition.boundary, 1);
+        const vk::Rect2D scissor({0, 0}, size);
         const vk::PipelineViewportStateCreateInfo region({}, 1, &viewport, 1, &scissor);
         const vk::PipelineRasterizationStateCreateInfo raster(
             {}, VK_FALSE, VK_FALSE, vk::PolygonMode::eFill, cull,
@@ -3163,9 +3393,10 @@ struct VulkanEngineView::Impl {
     }
 
     void uploadUi() {
-        const auto bytes = (consoleCanvas.vertices.size() + deskCanvas.vertices.size() + radioCanvas.vertices.size()
-                            + chromeCanvas.vertices.size())
-                           * sizeof(workshop_ui::Vertex);
+        printFirst=uint32_t(consoleCanvas.vertices.size()+deskCanvas.vertices.size()+radioCanvas.vertices.size()
+                            +chromeCanvas.vertices.size());
+        paperFirst=printFirst+uint32_t(printCanvas.vertices.size());
+        const auto bytes=(paperFirst+paperVertices.size())*sizeof(workshop_ui::Vertex);
         if (!bytes) return;
         if (bytes > uiCapacity) {
             auto [buffer, memory] = hostBuffer(bytes * 2, vk::BufferUsageFlagBits::eVertexBuffer);
@@ -3174,15 +3405,16 @@ struct VulkanEngineView::Impl {
             uiCapacity = bytes * 2;
         }
         auto* destination = static_cast<workshop_ui::Vertex*>(device->mapMemory(*uiMemory, 0, bytes));
-        for (const auto* canvas : {&consoleCanvas, &deskCanvas, &radioCanvas, &chromeCanvas}) {
-            if (canvas->vertices.empty()) continue;
-            std::memcpy(destination, canvas->vertices.data(), canvas->vertices.size() * sizeof(*destination));
-            destination += canvas->vertices.size();
+        for (const auto* vertices : {&consoleCanvas.vertices, &deskCanvas.vertices, &radioCanvas.vertices,
+                                     &chromeCanvas.vertices, &printCanvas.vertices, &paperVertices}) {
+            if (vertices->empty()) continue;
+            std::memcpy(destination, vertices->data(), vertices->size() * sizeof(*destination));
+            destination += vertices->size();
         }
         device->unmapMemory(*uiMemory);
     }
 
-    void drawCompass() {
+    inventory::Pose heldCompass() const {
         // Leave the bottom two control rows (and any fishing prompt)
         // readable. Cap by height on wide displays to fit the open lid.
         float margin = freeCamera ? 54.f : 94.f;
@@ -3192,14 +3424,55 @@ struct VulkanEngineView::Impl {
         }
         const float radius = std::min(.095f * chromeWidth, .145f * chromeHeight);
         const float y = std::lerp(-1.35f * radius, margin + 1.08f * radius, compass.lift());
-        const auto transforms = inventory::Compass::transforms(compass);
-        command->bindPipeline(vk::PipelineBindPoint::eGraphics, *frame->inventoryPipeline);
+        return {{chromeWidth*.5f,chromeHeight-y},radius};
+    }
+
+    void itemTransform(Matrix model,inventory::Pose pose,float material) {
+        const ItemPush item{MatrixToFloatV(model),
+            {2*pose.scale/chromeWidth,2*pose.scale/chromeHeight,1-2*pose.center.y/chromeHeight,material},
+            {2*pose.center.x/chromeWidth-1,pose.depth,0,0}};
+        command->pushConstants(*inventoryLayout,vk::ShaderStageFlagBits::eVertex,0,sizeof(item),&item);
+    }
+
+    void drawInventory() {
+        using namespace inventory;
+        command->bindPipeline(vk::PipelineBindPoint::eGraphics,*frame->inventoryPipeline);
+        command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics,*inventoryLayout,0,
+                                    chart.open ? printSet : plateSet,{});
+        const auto mapCount=bookMesh.end ? bookMesh.first : uint32_t(paperVertices.size());
+        if(mapCount) {
+            static_assert(sizeof(workshop_ui::Vertex)==sizeof(Vertex) &&
+                          offsetof(workshop_ui::Vertex,color)==offsetof(Vertex,paint));
+            const auto pose=chart.open ? ChartView(paperChart,chromeWidth,chromeHeight).pose :
+                                         carousel.pose(Item::map,chromeWidth,chromeHeight);
+            itemTransform(chart.open ? MatrixIdentity() : MatrixRotateZ(-.13f),pose,chart.open ? -1.f : -2.f);
+            command->bindVertexBuffers(0,*uiBuffer,vk::DeviceSize(0));
+            command->draw(mapCount,1,paperFirst,0);
+            if(chart.open) return;
+        }
+        if(bookMesh.end) {
+            command->bindVertexBuffers(0,*uiBuffer,vk::DeviceSize(0));
+            const auto part=[&](uint32_t first,uint32_t end,float material) {
+                if(end<=first) return;
+                itemTransform(bookMesh.model,bookMesh.pose,material);
+                command->draw(end-first,1,paperFirst+first,0);
+            };
+            command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics,*inventoryLayout,0,coverSet,{});
+            part(bookMesh.first,bookMesh.cover,0);
+            part(bookMesh.cover,bookMesh.pages,-6);
+            if(bible.book.visible() && bible.readable()) {
+                command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics,*inventoryLayout,0,pagesSet,{});
+                part(bookMesh.pages,bookMesh.leaf,-3);
+                part(bookMesh.leaf,bookMesh.end,bible.book.next>bible.book.spread ? -4.f : -5.f);
+            } else part(bookMesh.pages,bookMesh.leaf,-7);
+            if(bible.book.visible()) return;
+        }
+        if(!carousel.contains(Item::compass)) return;
+        const auto pose=carousel.open ? carousel.pose(Item::compass,chromeWidth,chromeHeight) : heldCompass();
+        const auto transforms=Compass::transforms(carousel.open ? workshop::PocketCompass{} : compass);
         command->bindVertexBuffers(0, *compassBuffer, vk::DeviceSize(0));
         for (std::size_t part=0; part<compassParts.size(); ++part) {
-            const ItemPush item{MatrixToFloatV(transforms[part]),
-                {2*radius/chromeWidth, 2*radius/chromeHeight, 2*y/chromeHeight-1,
-                 part == inventory::Compass::card ? 1.f : 0.f}};
-            command->pushConstants(*inventoryLayout, vk::ShaderStageFlagBits::eVertex, 0, sizeof(item), &item);
+            itemTransform(transforms[part],pose,part==Compass::card ? 1.f : 0.f);
             const auto range = compassParts[part];
             command->draw(range.size, 1, range.first, 0);
         }
@@ -3257,25 +3530,20 @@ struct VulkanEngineView::Impl {
 
     void uploadScenery(const Matrix& viewProjection,const view_settings::Scenery& ranges) {
         scene.selectScenery(rayEye,ranges,&viewProjection);
-        const auto& lantern=scene.getLighting().lantern;
+        const auto& rigs=scene.getLighting().vehicles;
         const auto sun=scene.getLighting().lightDirection;
-        const auto bulb=lantern ? lantern->front().position : Vector3{};
         const float slack=4*test_stand::unitsPerMeter;
         constexpr float turnSlack=.05f;
-        const auto& beams=scene.getLighting().beams;
-        const auto truck=beams.empty() ? Vector3{} : beams.front().position;
-        if (uploadedInstances==scene.instanceRevision() && bool(uploadedTruckLight)==!beams.empty() &&
-            (!uploadedTruckLight || Vector3DistanceSqr(*uploadedTruckLight,truck)<slack*slack) &&
+        const bool sameLights=std::ranges::equal(uploadedLights,rigs,[&](const LightBounds& a,const EngineScene::VehicleLights& b) {
+            return a.radius==b.radius && Vector3DistanceSqr(a.center,b.center)<slack*slack;
+        });
+        if (uploadedInstances==scene.instanceRevision() && sameLights &&
             Vector3DistanceSqr(rayForward,uploadedForward)<=turnSlack*turnSlack &&
-            (sun.z>0)==(uploadedSun.z>0) && (sun.z<=0 || Vector3DistanceSqr(sun,uploadedSun)<.0001f) &&
-            bool(lantern)==bool(uploadedLantern) &&
-            (!lantern || Vector3DistanceSqr(*uploadedLantern,bulb)<slack*slack)) return;
+            (sun.z>0)==(uploadedSun.z>0) && (sun.z<=0 || Vector3DistanceSqr(sun,uploadedSun)<.0001f)) return;
         uploadedSun=sun;
         uploadedForward=rayForward;
-        if(lantern) uploadedLantern=bulb;
-        else uploadedLantern.reset();
-        if(beams.empty()) uploadedTruckLight.reset();
-        else uploadedTruckLight=truck;
+        uploadedLights.clear();
+        for(const auto& rig:rigs) uploadedLights.push_back({rig.center,rig.radius});
         beamInstances.fill(0);
         nearOnly.fill(0);
         farOnly.fill(0);
@@ -3370,7 +3638,7 @@ struct VulkanEngineView::Impl {
                 else extent=std::max(extent,2*(std::abs(s.x)+std::abs(s.y)+std::abs(s.z)));
             }
             batchDistances[i]={std::sqrt(closest)-extent-slack,std::sqrt(farthest)+extent+slack};
-            const bool local=(uploadedTruckLight || lantern) && i!=EngineScene::treeCard;
+            const bool local=!uploadedLights.empty() && i!=EngineScene::treeCard;
             // Grass receives light and shadows in the colour pass only.
             // Leave all its beam and cascade counts at zero, even nearby.
             if(grass || i==EngineScene::leafQuad || (sun.z<=0 && !local) || i==EngineScene::roadStripe ||
@@ -3393,8 +3661,9 @@ struct VulkanEngineView::Impl {
                     const float extent=(sweep ? sweepBound : item.sizeTint.x+item.sizeTint.y)+radius;
                     return std::abs(p.x-source.x)<extent && std::abs(p.y-source.y)<extent;
                 };
-                return (uploadedTruckLight && nearby(truck,56*test_stand::unitsPerMeter)) ||
-                       (lantern && nearby(bulb,lantern->front().reach+slack));
+                return std::ranges::any_of(uploadedLights,[&](const auto& light) {
+                    return nearby(light.center,light.radius+slack);
+                });
             });
             beamInstances[i]=uint32_t(localEnd-first);
             if(sun.z>0) for(size_t j=sunInstances.size();j-- > 0;) {
@@ -3581,7 +3850,7 @@ struct VulkanEngineView::Impl {
             target=Vector3Add(boat,Vector3Scale(focus,units));
             const float distance=boatCamera.zoom*units;
             eye=Vector3Add(target,Vector3Scale(Vector3Transform(boatCamera.arm(),mount),distance));
-            eye.z=std::max(eye.z,boat.z+.32f*units);
+            eye.z=std::max({eye.z,boat.z+.32f*units,scene.terrainHeightAt(eye)+.32f*units});
             target.z+=boatCamera.focusLift()*distance;
         } else {
             if (!anchorAvailable(anchor)) setAnchor(nextAnchor(anchor));
@@ -3917,10 +4186,34 @@ struct VulkanEngineView::Impl {
         if(!planetMode) distant.viewProjection=MatrixToFloatV(scene_depth::projection(viewProjection,split,cameraFar));
         viewProjection=scene_depth::projection(viewProjection,camera.eye.w,split);
         camera.viewProjection=MatrixToFloatV(viewProjection);
-        if (!canNavigate()) compass = {};
-        const bool inspect = canNavigate() && !mainMenu && !chart.open && !assemblyDesk && !gui.placeSearch.active;
-        if (inspect) compass.advance(uiInput.seconds, rayForward);
+        const bool inspect = !mainMenu && !assemblyDesk && !gui.placeSearch.active;
+        if (inspect) {
+            if(!carousel.contains(inventory::Item::compass)) compass={};
+            if(!carousel.contains(inventory::Item::bible)) bible.book={};
+            else bible.advance(uiInput.seconds);
+            if(chart.open && !carousel.contains(inventory::Item::map)) {
+                paperChart={};
+                chart.toggle(chartPosition());
+            }
+            // When switching directly from the map, wait for the paper
+            // to fold away before raising the compass.
+            if(!chart.open || !compass.isRaised()) compass.advance(uiInput.seconds,rayForward);
+            if(chart.open) {
+                const auto velocity=travelVelocity();
+                const Vector3 flow{east-velocity.x,north-velocity.y,0};
+                paperChart.advance(uiInput.seconds,{Vector3DotProduct(flow,rayRight),
+                    Vector3DotProduct(flow,rayUp),-Vector3DotProduct(flow,rayForward)});
+                // Keep the live print until the last fold leaves the screen.
+                if(!paperChart.visible()) chart.toggle(chartPosition());
+            }
+        }
         createUi(data, gui);
+        if(inspect && compass.isRaised() && !browsing() && overlaysVisible) {
+            workshop_ui::Frame scope(chromeCanvas,uiInput);
+            const float x=chromeWidth*.5f-54;
+            workshop_ui::text("ESC  STOW",{x+2,79},16,{15,29,30,225});
+            workshop_ui::text("ESC  STOW",{x,77},16,{255,238,200,255});
+        }
         if (overlaysVisible || mainMenu || assemblyDesk) {
             workshop_ui::Frame scope(chromeCanvas, uiInput);
             gui.drawFrameStats();
@@ -4081,9 +4374,27 @@ struct VulkanEngineView::Impl {
                 uploadedBed=scene.bedRevision();
             }
         }
+        const auto& lights=scene.getLighting();
         const CameraPush lampCamera{scene_depth::shadow(lighting.lampViewProjection), camera.eye};
         command->reset();
         command->begin({vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+        if(fleetShadows.fresh) {
+            // Every subresource in the sampled view needs a valid layout,
+            // including the spare layers not cleared by a render pass.
+            const auto used=lights.vehicleLayerCount();
+            const auto capacity=uint32_t(fleetShadows.targets.size());
+            if(used<capacity) {
+                const vk::ImageMemoryBarrier readable({},vk::AccessFlagBits::eShaderRead,vk::ImageLayout::eUndefined,
+                    vk::ImageLayout::eDepthStencilReadOnlyOptimal,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,
+                    *fleetShadows.depth.image,{vk::ImageAspectFlagBits::eDepth,0,1,used,capacity-used});
+                command->pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe,vk::PipelineStageFlagBits::eFragmentShader,
+                                         {},{},{},readable);
+            }
+            fleetShadows.fresh=false;
+        }
+        if(bookMesh.end) {
+            if(const auto* ink=bible.updatePrint()) recordBookPrint(*ink);
+        }
         const auto timestamp=[&](uint32_t slot) {
             if(timing && gpuTiming)
                 command->writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,*gpuTiming,slot);
@@ -4091,6 +4402,16 @@ struct VulkanEngineView::Impl {
         if(timing && gpuTiming) {
             command->resetQueryPool(*gpuTiming,0,6);
             timestamp(0);
+        }
+        const auto canvasProjection=[](float w,float h) {
+            return Matrix{2/w,0,0,-1, 0,-2/h,0,1, 0,0,0,0, 0,0,0,1};
+        };
+        if(!printCanvas.vertices.empty()) {
+            command->beginRenderPass({*frame->printRenderPass,*frame->printFramebuffer,{{0,0},Swapchain::printExtent}},
+                                     vk::SubpassContents::eInline);
+            drawUi(*frame->printPipeline,canvasProjection(inventory::ChartView::width,inventory::ChartView::height),
+                   printFirst,printCanvas.vertices.size());
+            command->endRenderPass();
         }
         if(nextPlantLayer>=0) {
             const int count=std::min(4,PlantAtlas::layers-nextPlantLayer);
@@ -4122,7 +4443,6 @@ struct VulkanEngineView::Impl {
                 command->drawIndexed(primitive.indexCount, 1, primitive.firstIndex, 0, 0);
             }
         };
-        const auto& lights=scene.getLighting();
         if(Vector3LengthSqr(lights.lamp.color)>0) {
             shadowView(0,0,shadowMapSize*lighting.lampAxis.w,lampCamera);
             const auto casterStart = uint32_t(std::min<std::size_t>(scene.getShadowCasterStart(), meshCount));
@@ -4140,7 +4460,10 @@ struct VulkanEngineView::Impl {
         const auto shadowGround=[&](float y,float reach) {
             if(const auto [row,count]=scene.shadowTerrain(y,reach); count) drawGround(row,count);
         };
-        const auto drawBeam=[&](const EngineScene::ShadowBeam& beam,const BeamUniform& u,bool lantern) {
+        const auto drawVehicles=[&](size_t first,size_t count) {
+            command->draw(uint32_t(count),1,uint32_t(first),0);
+        };
+        const auto drawBeam=[&](const EngineScene::ShadowBeam& beam,const BeamUniform& u) {
             // Negative eye.w selects light-relative vertices in the three caster shaders.
             const CameraPush view{u.viewProjection,{u.position.x,u.position.y,u.position.z,-1},camera.grassWind};
             shadowView(u.tile.x,u.tile.y,u.tile.z,view);
@@ -4157,21 +4480,17 @@ struct VulkanEngineView::Impl {
                 Vector3DotProduct(beam.axis,Vector3Subtract(farCorner,p))>=-pad &&
                 p.x+beam.reach>=lights.hallMin.x-pad && p.x-beam.reach<=lights.hallMax.x+pad &&
                 std::abs(p.y)<=lights.hallMax.y+pad+beam.reach;
-            const auto first=uint32_t(lantern ? scene.boatCasterStart() : scene.vehicleCasterStart());
-            const bool nearTruck=scene.hasExtraTrucks() || Vector3Distance(scene.truckPosition(),p)<beam.reach+pad;
-            const auto end=uint32_t(lantern && !nearTruck ? scene.vehicleCasterStart() : scene.vehicleCasterEnd());
-            // The six lantern faces see the mooring and parts of the
-            // hangar, but normally not the truck parked behind the hall.
-            if(!nearHall) command->draw(end-first,1,first,0);
-            else {
+            scene.vehicleCasters([&](Vector3 center,float radius) {
+                const float range=beam.reach+radius;
+                return Vector3DistanceSqr(center,p)<=range*range &&
+                       Vector3DotProduct(beam.axis,Vector3Subtract(center,p))>=-radius;
+            },drawVehicles);
+            if(nearHall) {
                 const bool engine=Vector3Length(p)<beam.reach+pad && Vector3DotProduct(p,beam.axis)<pad;
-                const auto begin=engine ? 0u : first;
+                if(engine && scene.boatCasterStart()) command->draw(uint32_t(scene.boatCasterStart()),1,0,0);
+                const auto begin=uint32_t(scene.vehicleCasterEnd());
                 const auto stop=engine ? dustStart : propellerStart;
-                const auto truckEnd=uint32_t(scene.vehicleCasterEnd());
-                if(lantern && !nearTruck && truckEnd>end) {
-                    command->draw(end-begin,1,begin,0);
-                    command->draw(stop-truckEnd,1,truckEnd,0);
-                } else command->draw(stop-begin,1,begin,0);
+                if(stop>begin) command->draw(stop-begin,1,begin,0);
             }
             shadowGround(p.y,beam.reach);
             drawScenery(&beamInstances);
@@ -4181,9 +4500,6 @@ struct VulkanEngineView::Impl {
                 if(dx*dx+dy*dy<(beam.reach+pad)*(beam.reach+pad)) shadowCharacter(view);
             }
         };
-        for(size_t i=0;i<lights.beams.size();++i) drawBeam(lights.beams[i],lighting.beams[i],false);
-        if(lights.lantern) for(size_t i=0;i<lights.lantern->size();++i)
-            drawBeam((*lights.lantern)[i],lighting.lantern[i],true);
         if(sunshine) for(size_t i=0;i<lighting.sun.size();++i) {
             const auto& u=lighting.sun[i];
             const auto& level=sun_shadow::levels[i];
@@ -4198,12 +4514,8 @@ struct VulkanEngineView::Impl {
                 return level.casts(Vector3Subtract(center,rayEye),lights.lightDirection,extent);
             };
             const auto boatStart=uint32_t(scene.boatCasterStart());
-            const auto truckStart=uint32_t(scene.vehicleCasterStart());
-            const auto hallStart=std::max(truckStart,uint32_t(scene.vehicleCasterEnd()));
-            if(truckStart>boatStart && casts(scene.boatPosition(),9*unit))
-                command->draw(truckStart-boatStart,1,boatStart,0);
-            if(hallStart>truckStart && (scene.hasExtraTrucks() || casts(scene.truckPosition(),7*unit)))
-                command->draw(hallStart-truckStart,1,truckStart,0);
+            const auto hallStart=uint32_t(scene.vehicleCasterEnd());
+            scene.vehicleCasters(casts,drawVehicles);
             const auto hallCenter=Vector3Lerp(lights.hallMin,lights.hallMax,.5f);
             const float hallRadius=Vector3Distance(lights.hallMax,hallCenter)+18*unit; // slipway
             if(propellerStart>hallStart && casts(hallCenter,hallRadius))
@@ -4217,6 +4529,19 @@ struct VulkanEngineView::Impl {
             if(detailed) shadowCharacter(view);
         }
         command->endRenderPass();
+        // Clear once per array layer, never between two launches sharing it.
+        for(size_t i=0;i<lights.vehicles.size();++i) {
+            const auto& rig=lights.vehicles[i];
+            const auto layer=rig.layer();
+            if(!i || layer!=lights.vehicles[i-1].layer()) {
+                if(i) command->endRenderPass();
+                constexpr auto side=EngineScene::VehicleLights::side;
+                command->beginRenderPass({*shadowRenderPass,*fleetShadows.targets[layer],{{0,0},{side,side}},1,
+                                          &shadowClear},vk::SubpassContents::eInline);
+            }
+            for(uint32_t j=0;j<rig.count;++j) drawBeam(rig.faces[j],vehicleUniforms[i].faces[j]);
+        }
+        if(!lights.vehicles.empty()) command->endRenderPass();
         timestamp(1);
         // Two compatible render passes, one colour/depth pair. Hardware clips
         // crossing triangles to complementary frusta. The near pass loads the
@@ -4407,17 +4732,18 @@ struct VulkanEngineView::Impl {
             }
             command->draw(glassStart - dustStart, 1, dustStart, 0);
         }
-        const Matrix chromeTransform{2 / chromeWidth, 0, 0, -1, 0, -2 / chromeHeight, 0, 1,
-                                     0, 0, 0, 0, 0, 0, 0, 1};
+        const auto chromeTransform=canvasProjection(chromeWidth,chromeHeight);
         auto chromePipeline = *frame->chromePipeline;
-        if (inspect && compass.visible()) {
+        if (inspect && (browsing() || compass.visible())) {
             command->endRenderPass();
             command->beginRenderPass({*frame->inventoryRenderPass, *frame->inventoryFramebuffers[index],
                                       {{0, 0}, frame->extent}, transparentClear}, vk::SubpassContents::eInline);
-            drawCompass();
             chromePipeline = *frame->inventoryChromePipeline;
+            drawUi(chromePipeline,chromeTransform,uiFirst,inventoryBackdrop);
+            drawInventory();
+            uiFirst+=inventoryBackdrop;
         }
-        drawUi(chromePipeline, chromeTransform, uiFirst, chromeCanvas.vertices.size());
+        drawUi(chromePipeline,chromeTransform,uiFirst,printFirst-uiFirst);
         command->endRenderPass();
         timestamp(5);
         timingPending=timing && bool(gpuTiming);
@@ -4472,7 +4798,7 @@ VulkanEngineView::VulkanEngineView(const std::filesystem::path& avatarPath, std:
         }
         catch (const std::exception& e) { std::cerr << "Boat unavailable: " << e.what() << '\n'; }
         try {
-            const auto drawing=boatEngine.parent_path()/"danube-t4.xml";
+            const auto drawing=boatEngine.parent_path()/Car::stockDrawing;
             impl->scene.truck.install(drawing);
             impl->truckDrawing=drawing;
         }
@@ -4666,9 +4992,10 @@ void VulkanEngineView::setMapWindow(const world::MapWindow& maps,const world::Ma
     impl->airports.select(detail);
     impl->horizonMaps=horizon;
 }
-void VulkanEngineView::setChartSource(world::TileStreamService::Fetcher fetch,world::WeatherService::Fetcher weather) {
+void VulkanEngineView::setChartSource(world::TileStreamService::Fetcher fetch,world::WeatherService::Fetcher weather,
+                                      world::TerrainCache& cache) {
     impl->chart.fetch=std::move(fetch);
-    impl->scene.setCurrentSource(weather);
+    impl->scene.setCurrentSource(weather,cache);
     impl->chart.weather.fetch=std::move(weather);
 }
 world::TerrainTile VulkanEngineView::decodeElevationTile(world::TileKey tile, const std::string& png) {

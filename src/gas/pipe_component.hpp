@@ -114,7 +114,10 @@ public:
         gasWallRate_per_s = rate;
     }
     T evolve(T timeStep) { return evolve(timeStep, gasWallRate_per_s); }
-    T evolve(T timeStep, T heatTransferRate_per_s) {
+    T evolveDiesel(T timeStep, const DieselParameters<T>& diesel) {
+        return evolve(timeStep, gasWallRate_per_s, &diesel);
+    }
+    T evolve(T timeStep, T heatTransferRate_per_s, const DieselParameters<T>* diesel = nullptr) {
         if (fixedState) {
             restoreFixedState();
             return pressure_kPa;
@@ -123,7 +126,7 @@ public:
         T fuelBurned_kg = T(0);
         pressure_kPa = composition.evolve(timeStep, T(pipeTemperature_Kelvin), volume_m3, isSpark,
                                           heatTransferRate_per_s, &heatFromWall_J, wallHeatCapacity_J_K,
-                                          &fuelBurned_kg);
+                                          &fuelBurned_kg, diesel);
         totalFuelBurned_kg += double(fuelBurned_kg);
         if (wallHeatCapacity_J_K > T(0)) {
             // The coupled integration never takes the wall past the gas temperature, so the wall receives

@@ -5,6 +5,7 @@
 #include <optional>
 
 namespace world {
+class TerrainCache;
 // Marine forecasts give a vector. Inland forecasts give volume per second,
 // NOT velocity; convert at the actual cross section, not in the downloader.
 struct FlowReading {
@@ -15,7 +16,10 @@ struct FlowReading {
 class CurrentService {
 public:
     using Fetcher=std::function<bool(const std::string&,std::string&)>;
-    explicit CurrentService(Fetcher download) : fetch(std::move(download)) {}
+    // The application owns the disk cache and drains it after the scene's
+    // last outstanding forecast request has joined.
+    explicit CurrentService(Fetcher download,TerrainCache* storage=nullptr)
+        : fetch(std::move(download)),disk(storage) {}
     // Nonblocking. Called only when a wet vehicle patch needs a refresh.
     std::optional<FlowReading> sample(Geodetic site,bool marine);
     static std::optional<FlowReading> decode(std::string_view json,Geodetic site,bool marine);
@@ -28,6 +32,7 @@ private:
         Clock::time_point retry;
     };
     Fetcher fetch;
+    TerrainCache* disk;
     std::future<Entry> pending;
     std::deque<Entry> cache;
     Clock::time_point nextRequest{};
