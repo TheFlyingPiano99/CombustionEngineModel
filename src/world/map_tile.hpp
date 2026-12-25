@@ -536,6 +536,21 @@ struct Routes {
             if(!clip(a.x,b.x-a.x) || !clip(a.y,b.y-a.y)) continue;
             auto at=[&](float t){return Point{std::lerp(a.x,b.x,t),std::lerp(a.y,b.y,t)};};
             auto wet=[&](float t){auto p=at(t);return tile.wetness(p.x,p.y)>=.5f;};
+            const auto appendCrossing=[&](float start,float end) {
+                const Point p=at(start),q=at(end);
+                if(p.x==q.x && p.y==q.y) return;
+                const bool rail=flags&256,tag=flags&512;
+                auto& spans=tile.crossings;
+                // Never concatenate different ways by feature order. In
+                // particular a side arm may start at the last through
+                // vertex. The bridge planner joins aligned ways later.
+                if(!spans.empty() && !std::binary_search(wayStarts.begin(),wayStarts.end(),unsigned(i-3)) &&
+                   spans.back().rail==rail && spans.back().width==(flags&255) &&
+                   std::hypot(spans.back().line.back().x-p.x,spans.back().line.back().y-p.y)<.01f) {
+                    spans.back().line.push_back(q);
+                    spans.back().tagged|=tag;
+                } else if(spans.size()<4096) spans.push_back({{p,q},flags&255,rail,tag});
+            };
             const int n=1+int(3*(hi-lo)*std::hypot(b.x-a.x,b.y-a.y));
             bool inside=wet(lo);
             float start=lo,prev=lo;
@@ -543,30 +558,21 @@ struct Routes {
                 if(--budget<0) throw std::invalid_argument("Excessive route length");
                 float t=std::lerp(lo,hi,float(j)/n);
                 bool now=wet(t);
-                if(inside!=now || (j==n && inside)) {
+                if(inside!=now) {
                     float l=prev,h=t;
-                    if(inside!=now) for(int k=0;k<6;++k) {
+                    for(int k=0;k<6;++k) {
                         float m=(l+h)*.5f;
                         if(wet(m)==inside) l=m; else h=m;
                     }
-                    if(inside) {
-                        Point p=at(start),q=at(h);
-                        bool rail=flags&256,tag=flags&512;
-                        auto& spans=tile.crossings;
-                        // Never concatenate different ways by feature order. In
-                        // particular a side arm may start at the last through
-                        // vertex. The bridge planner joins aligned ways later.
-                        if(!spans.empty() && !std::binary_search(wayStarts.begin(),wayStarts.end(),unsigned(i-3)) &&
-                           spans.back().rail==rail && spans.back().width==(flags&255) &&
-                           std::hypot(spans.back().line.back().x-p.x,spans.back().line.back().y-p.y)<.01f) {
-                            spans.back().line.push_back(q);
-                            spans.back().tagged|=tag;
-                        } else if(spans.size()<4096) spans.push_back({{p,q},flags&255,rail,tag});
-                    } else start=h;
+                    if(inside) appendCrossing(start,h);
+                    else start=h;
                     inside=now;
                 }
                 prev=t;
             }
+            // Entry can occur in the very last sampling interval. Keep
+            // the wet tail up to the bend so the ramp starts at the bank.
+            if(inside) appendCrossing(start,hi);
         }
     }
 

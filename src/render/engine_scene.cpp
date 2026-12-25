@@ -2386,6 +2386,8 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     boatDraws.clear();
     truckGlass.clear();
     lighting.vehicles.clear();
+    lighting.traffic.clear();
+    trafficDraws.clear();
     lighting.flames.clear();
     auto site=planetOverview ? getGlobalLocation() : locationAt(observer);
     site.height_m=observer.z/unitsPerMeter;
@@ -2469,7 +2471,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     boatEnd = vertices.size();
     buildMoorings(vertices);
     buildTrucks(vertices);
-    buildTraffic(vertices);
+    buildTraffic();
     const bool renderTruck=detailedTruck;
     hangarStart=vertices.size();
     if (workshopInterior) buildHangar(vertices, state);
@@ -4194,7 +4196,7 @@ void EngineScene::selectScenery(Vector3 eye,view_settings::Scenery ranges,const 
         const float reach=std::min(cameraRadius(),buildingRange);
         moved|=selectVehicleCards(eye,reach,boatCard);
         moved|=selectVehicleCards(eye,reach,truckCard);
-        moved|=selectTrafficCards(eye,reach);
+        selectTrafficCards(eye,reach);
         return moved;
     };
     if (!changed && selectedTerrain==terrainGeneration && lastRanges==ranges &&

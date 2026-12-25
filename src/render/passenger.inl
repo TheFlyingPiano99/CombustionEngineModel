@@ -2,6 +2,11 @@
 // local to the axle midpoint; the same gauges and suspension move when driven.
 namespace {
 struct Passenger : Coachwork {
+    bool streamlined;
+    static const Passenger& stock(garage::Model model) {
+        static const Passenger seven(garage::catalogue[1]),spider(garage::catalogue[2]),saloon(garage::catalogue[3]);
+        return model==garage::Model::seven ? seven : model==garage::Model::balilla ? spider : saloon;
+    }
     static constexpr Vector4 nickel{.67f,.69f,.65f,-.78f},rubber{.039f,.036f,.033f,0},
         seam{.018f,.022f,.023f,0},cream{.87f,.78f,.56f,0},hide{.27f,.10f,.048f,-.16f};
     static Vector4 enamel(int index,float shine) {
@@ -18,7 +23,7 @@ struct Passenger : Coachwork {
         }
     }
     void rod(Vector3 a,Vector3 b,float r,Vector4 c,int n=8) {
-        tube(body,a,b,r,r,c,true,n);
+        tube(body,a,b,r,r,c,!streamlined,streamlined ? 5 : n);
     }
     // Sweep each wing around its tire with a crowned top, rolled edge
     // and turned-in skirt. Longer tails flow down to the running boards.
@@ -27,7 +32,7 @@ struct Passenger : Coachwork {
         const float y=.5f*car.track;
         const bool front=x>0;
         const bool flowing=car.model==garage::Model::saloon;
-        constexpr int count=24;
+        const int count=streamlined ? 10 : 24;
         std::array<Vector3,7> prev{};
         for(int i=0;i<=count;++i) {
             const float a=std::lerp(front ? -1.79f : -1.31f,front ? 1.28f : 1.78f,float(i)/count);
@@ -39,17 +44,19 @@ struct Passenger : Coachwork {
             const std::array ring{at(-1,-.064f),at(-1,0),at(-.68f,.018f),at(.40f,.026f),
                                   at(.89f,.011f),at(1,-.012f),at(1,flowing ? -.09f : -.044f)};
             if(i) {
-                for(int j=0;j<6;++j) {
+                for(int j=0;j<6;) {
+                    const int next=streamlined && j==1 ? 5 : j+1;
                     const auto color=j==0 ? rubber : dark;
-                    quad(body,prev[j],ring[j],ring[j+1],prev[j+1],color);
-                    quad(body,prev[j+1],ring[j+1],ring[j],prev[j],color);
+                    quad(body,prev[j],ring[j],ring[next],prev[next],color);
+                    quad(body,prev[next],ring[next],ring[j],prev[j],color);
+                    j=next;
                 }
-                rod(prev[5],ring[5],.006f,flowing ? nickel : dark,6);
+                if(!streamlined) rod(prev[5],ring[5],.006f,flowing ? nickel : dark,6);
             }
             prev=ring;
         }
     }
-    explicit Passenger(const garage::Specification& c) : Coachwork(false) {
+    explicit Passenger(const garage::Specification& c,bool light=false) : Coachwork(false),streamlined(light) {
         const bool seven=c.model==garage::Model::seven,spider=c.model==garage::Model::balilla;
         const float axle=c.wheelbase*.5f,front=c.centre+.5f*c.length,rear=front-c.length;
         const float sill=seven ? .325f : .34f,belt=spider ? .83f : seven ? 1.00f : .97f;
@@ -63,7 +70,7 @@ struct Passenger : Coachwork {
             box(body,{c.centre,s*.29f,.285f},{.48f*c.length,.034f,.064f},iron);
             const float step=axle-c.radius-.045f;
             box(body,{0,s*(w+.014f),sill-.055f},{step,.116f,.025f},dark);
-            for(int j=0;j<4;++j) box(body,{0,s*(w-.045f+.04f*j),sill-.026f},{step,.008f,.005f},rubber);
+            if(!light) for(int j=0;j<4;++j) box(body,{0,s*(w-.045f+.04f*j),sill-.026f},{step,.008f,.005f},rubber);
             rod({-step,s*(w+.13f),sill-.052f},{step,s*(w+.13f),sill-.052f},.011f,nickel);
             for(float x:{axle,-axle}) wing(x,s,c);
         }
@@ -75,7 +82,7 @@ struct Passenger : Coachwork {
                 box(body,{x+.021f*sign,s*.35f,.34f},{.018f,.024f,.08f},nickel,MatrixRotateY(.11f*sign));
             }
             box(body,{x+.026f*sign,0,.362f},{.006f,.169f,.048f},seam);
-            for(int j=0;j<6;++j) {
+            if(!light) for(int j=0;j<6;++j) {
                 const float y=(j-2.5f)*.046f;
                 box(body,{x+.033f*sign,y,.362f},{.002f,.004f,.026f},cream);
                 box(body,{x+.033f*sign,y+.011f,.387f},{.002f,.013f,.004f},cream);
@@ -88,7 +95,7 @@ struct Passenger : Coachwork {
             {rad-.08f,hood,.222f,.082f},{rad,hood-.012f,.211f,.075f}},forward);
         rod({dash,0,belt+.012f},{rad,0,z+.219f},.009f,nickel);
         for(float s:{-1.f,1.f}) {
-            for(int i=0;i<(seven ? 9 : 17);++i) {
+            if(!light) for(int i=0;i<(seven ? 9 : 17);++i) {
                 const float f=.29f+.52f*i/(seven ? 8 : 16);
                 const float x=dash+f*run,y=s*std::lerp(w-.078f,hood,(f*run-.09f)/(run-.17f));
                 box(body,{x,y,z+.016f},{.009f,.009f,.108f},iron,MatrixRotateY(-.1f));
@@ -99,12 +106,12 @@ struct Passenger : Coachwork {
         const float face=rad+.044f;
         press({0,0,z},nickel,{{rad-.018f,hood,.243f,.084f},{face,hood-.006f,.237f,.08f}},forward);
         press({0,0,z},seam,{{face,hood-.027f,.215f,.065f},{face+.008f,hood-.03f,.213f,.064f}},forward);
-        for(int k=-13;k<=13;++k) {
+        for(int k=-13;k<=13;k+=light ? 4 : 1) {
             const float y=k*(hood-.04f)/13,h=std::abs(k)>11 ? .177f : .207f;
             rod({face+.01f,y,z-h},{face+.01f,y,z+h},k ? .004f : .009f,k ? iron : nickel,6);
         }
         rod({face-.027f,0,z+.23f},{face-.027f,0,z+.272f},.026f,nickel,12);
-        if(c.model==garage::Model::saloon) {
+        if(!light && c.model==garage::Model::saloon) {
             // Upright three-spoke radiator mascot and chromed grille rails.
             const auto star=[&](float a) {
                 return Vector3{face-.027f,.051f*std::sin(a),z+.322f+.051f*std::cos(a)};
@@ -158,7 +165,7 @@ struct Passenger : Coachwork {
                 box(body,{post,y,.5f*(belt+top)},{.032f,.026f,.5f*(top-belt)},green);
                 rod({rearRoof,y,top-.038f},{screen,y,top-.038f},.008f,nickel);
             }
-            for(int i=0;i<(seven || spider ? 1 : 2);++i) {
+            if(!light) for(int i=0;i<(seven || spider ? 1 : 2);++i) {
                 const float x=i ? back+.12f : spider ? back+.07f : seven ? -.51f : -.415f;
                 const float stop=i ? -.415f : dash-.075f;
                 const float faceY=y+.006f*s;
@@ -173,7 +180,7 @@ struct Passenger : Coachwork {
                 const float ySeat=s*.46f*w,seat=sill+.21f;
                 box(body,{x,ySeat,seat},{.205f,w*.395f,.057f},hide);
                 box(body,{x-.19f,ySeat,seat+.205f},{.052f,w*.401f,.215f},leather,MatrixRotateY(-.13f));
-                for(int j=-3;j<=3;++j) {
+                if(!light) for(int j=-3;j<=3;++j) {
                     const float u=ySeat+j*w*.097f;
                     rod({x-.166f,u,seat+.078f},{x-.20f,u,seat+.385f},.021f,hide,8);
                     rod({x-.1f,u,seat+.05f},{x+.17f,u,seat+.05f},.014f,leather,7);
@@ -190,9 +197,9 @@ struct Passenger : Coachwork {
         }
         if(seven) {
             const float x=rear+.086f;
-            rod({x-.06f,0,.808f},{x+.05f,0,.808f},.323f,rubber,28);
-            rod({x-.065f,0,.808f},{x,0,.808f},.225f,dark,28);
-            for(int i=0;i<28;++i) {
+            tube(body,{x-.06f,0,.808f},{x+.05f,0,.808f},.323f,.323f,rubber,true,light ? 14 : 28);
+            tube(body,{x-.065f,0,.808f},{x,0,.808f},.225f,.225f,dark,true,light ? 14 : 28);
+            if(!light) for(int i=0;i<28;++i) {
                 const float a=tau*i/28,b=a+(i%2 ? .4f : -.4f);
                 const auto edge=[&](float angle) {return Vector3{x-.069f,.225f*std::sin(angle),.808f+.225f*std::cos(angle)};};
                 rod({x-.075f,.058f*std::sin(b),.808f+.058f*std::cos(b)},edge(a),.003f,nickel,5);
@@ -202,7 +209,7 @@ struct Passenger : Coachwork {
         }
     }
 
-    static void controls(Mesh& m,const Car& t) {
+    static void controls(Mesh& m,const Car& t,bool light=false) {
         const auto& c=t.spec();
         const bool seven=c.model==garage::Model::seven,spider=c.model==garage::Model::balilla;
         const float dash=spider ? .145f : seven ? .36f : .49f,belt=spider ? .83f : seven ? 1.f : .97f;
@@ -212,6 +219,13 @@ struct Passenger : Coachwork {
         const auto rim=[&](float a) {
             return Vector3Add(hub,Vector3Scale(Vector3Add(Vector3Scale(up,std::cos(a)),{0,std::sin(a),0}),.176f));
         };
+        if(light) {
+            const float x=t.body.seat.x,z=spider ? .966f : 1.06f;
+            tube(m,{x,y,.67f},{x-.025f,y,z},.135f,.16f,{.14f,.155f,.13f,0},true,7);
+            sphere(m,{x+.01f,y,z+.165f},.106f,{.64f,.39f,.245f,0},7,4);
+            tube(m,{x,y,z+.208f},{x-.018f,y,z+.288f},.119f,.079f,hide,true,7);
+            return;
+        }
         tube(m,{dash,y,.57f},hub,.022f,.018f,iron,true,10);
         for(int i=0;i<32;++i) tube(m,rim(tau*i/32),rim(tau*(i+1)/32),.013f,.013f,oak,false,7);
         for(int i=0;i<3;++i) tube(m,hub,rim(tau*i/3+13*t.axles[0].steeringAngle_rad),.014f,.007f,nickel,true,7);
@@ -256,12 +270,22 @@ struct Passenger : Coachwork {
         sphere(m,knob,.028f,seam,10,6);
     }
 
-    static void wheel(Mesh& m,const Car& t,const Wheel& w,float side,Vector4 tread) {
+    static void wheel(Mesh& m,const Car& t,const Wheel& w,float side,Vector4 tread,bool light=false) {
         const float r=w.tire.outer,b=.5f*w.tire.width,lip=r-.86f*w.tire.width;
         const auto finish=enamel(t.livery.wings,-.48f);
         const auto at=[&](float a,float radius,float y) {
             return Vector3{radius*std::sin(a),y,radius*std::cos(a)};
         };
+        if(light) {
+            tube(m,{0,-b,0},{0,b,0},r,r,tread,true,16);
+            tube(m,{0,b,0},{0,b+.006f,0},lip,lip,finish,true,14);
+            tube(m,{0,b+.006f,0},{0,b+.02f,0},.072f,.058f,nickel,true,8);
+            for(int i=0;i<8;++i) {
+                const float a=tau*i/8;
+                tube(m,at(a,.06f,b+.01f),at(a,lip,b+.008f),.009f,.007f,nickel,false,3);
+            }
+            return;
+        }
         const auto start=m.size();
         // Rounded sidewalls, two circumferential tread grooves and bead.
         constexpr int facets=32;

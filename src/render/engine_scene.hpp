@@ -257,6 +257,24 @@ public:
     bool setCrossingClosed(CrossingId id,bool close);
     void toggleNearestCrossing();
     struct Instance { Vector4 positionAngle, sizeTint; };
+    // Two 3D meshes per design. Each rigid part uses the existing 32-byte
+    // instance layout: translation + lamp flags, then a unit quaternion.
+    static constexpr int trafficDesigns=saloonCard-sevenCard+1;
+    static constexpr float trafficClose_m=24;
+    struct TrafficModel {
+        std::vector<EngineSceneVertex> body,wheel,panes;
+    };
+    using TrafficModels=std::array<TrafficModel,2*trafficDesigns>;
+    static const TrafficModels& trafficModels();
+    struct TrafficDraw {
+        Instance body;
+        std::array<Instance,4> wheels;
+        int model;
+        bool visible;
+    };
+    static TrafficDraw trafficDraw(const traffic::Pose& car,Vector3 eye,Vector3 forward,float coneCos,
+                                   const std::array<float,4>& stroke={});
+    const auto& trafficInstances() const { return trafficDraws; }
     // Per-form Vulkan instance stream, also used by the CPU card baker.
     // Only the attachment point scales with tree height. Blade vectors
     // are in metres, including the transparent margin of the cutout.
@@ -348,7 +366,6 @@ public:
     const auto& impulseAge() const { return ages; }
     const Batches& instances() const { return batches; }
     std::uint64_t instanceRevision() const { return instanceGeneration; }
-    std::uint64_t trafficRevision() const { return trafficGeneration; }
     std::uint64_t terrainRevision() const { return terrainGeneration; }
     // Only the central rows change while an elevation update settles.
     std::pair<size_t,size_t> terrainUpload(std::uint64_t uploaded) const;
@@ -544,6 +561,9 @@ public:
         Vector3 ambient{0.30f, 0.32f, 0.36f};
         std::vector<PointLight> flames;
         std::vector<VehicleLights> vehicles;
+        // Ambient beams use the existing light cones, without shadow maps.
+        static constexpr size_t maxTrafficLights=2;
+        std::vector<VehicleLights> traffic;
         void addVehicle(VehicleLights rig);
         uint32_t vehicleLayerCount() const { return vehicles.empty() ? 0u : vehicles.back().layer()+1; }
         Vector3 hallMin{}, hallMax{};
@@ -651,7 +671,7 @@ private:
     const Launch& launchAt(size_t id) const { return id==activeLaunch ? boat : *launches[id].parked; }
     Car& truckAt(size_t id) { return id==activeTruck ? truck : *fleet[id].parked; }
     const Car& truckAt(size_t id) const { return id==activeTruck ? truck : *fleet[id].parked; }
-    void collectTruckLights(const Car& t);
+    void collectTruckLights(const Car& t,bool ambient=false);
     void buildTruck(std::vector<EngineSceneVertex>& mesh,const Car& t,std::vector<EngineSceneVertex>& panes,bool portrait=false);
     bool boatInMeshRange(Vector3 eye,const Launch& b) const;
     bool boatInMeshRange(Vector3 eye) const { return boatInMeshRange(eye,boat); }
@@ -659,8 +679,9 @@ private:
     void buildTrucks(std::vector<EngineSceneVertex>& mesh);
     void updateRoadTraffic(float seconds);
     void buildTrafficRoads(const roads::Mesh<EngineSceneVertex>& network);
-    void buildTraffic(std::vector<EngineSceneVertex>& mesh);
-    bool selectTrafficCards(Vector3 eye,float reach);
+    void buildTraffic();
+    void selectTrafficCards(Vector3 eye,float reach);
+    std::vector<TrafficDraw> trafficDraws;
     std::unique_ptr<traffic::Worker> trafficWorker;
     std::shared_ptr<const traffic::Roads> trafficRoads;
     std::shared_ptr<const traffic::Scenery> trafficScenery;
@@ -1024,7 +1045,6 @@ private:
     Vector3 lastEye{};
     view_settings::Scenery lastRanges{};
     std::uint64_t instanceGeneration = 0, selectedTerrain = ~std::uint64_t{};
-    std::uint64_t trafficGeneration = 0;
     Vector3 observer{};
     bool flightObserver=false;
     float localRadius = float(world::StreamPolicy{}.localRadius_m)*world::StreamPolicy::fadeScale*test_stand::unitsPerMeter;

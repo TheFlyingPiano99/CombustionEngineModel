@@ -429,6 +429,54 @@ vec3 roofPaint(vec3 data) {
     return color*(1.-(form==2u ? 0. : .14*seam.x+.22*seam.y));
 }
 
+vec2 roomLighting(uint faceSeed,ivec2 cell,float night) {
+    // All uses and all mesh LODs share the same local-time occupancy schedule.
+    vec4 clock=lighting.rooms;
+    uvec2 bayId=uvec2(max(cell,ivec2(0)));
+    uint key=faceSeed^(bayId.x*73856093u+bayId.y*19349663u);
+    float room=float((key*2654435761u)>>8u)/16777216.;
+    // Night workers keep the same rooms when the daily schedule rolls over.
+    float late=night*step(.96,room);
+    if(clock.y<=0.) return vec2(room,late);
+    uint date=uint(clock.w)*1664525u+uint(clock.z)*1013904223u;
+    uvec4 h=(key^date)+uvec4(3u,19u,51u,104u);
+    h=(h^(h>>16u))*0x7feb352du;
+    h=(h^(h>>15u))*0x846ca68bu;
+    vec4 schedule=vec4(h>>8u)/16777216.;
+    float start=mix(5.+2.5*schedule.x,16.+3.*schedule.x,clock.z);
+    float end=mix(7.6+2.35*schedule.y,20.+2.95*schedule.y,clock.z);
+    float occupied=step(schedule.z,mix(.45,.69,clock.z))*smoothstep(start,start+.025,clock.x)
+                  *(1.-smoothstep(end,end+.025,clock.x));
+    float lit=occupied*smoothstep(.72*schedule.w,.72*schedule.w+.26,clock.y);
+    return vec2(room,max(lit,late));
+}
+
+// Represent a group of unresolved bays with one small, filtered light.
+// Use the central bay's schedule and keep dark space between groups.
+float windowGroup(vec2 data,vec2 footprint,vec2 inner,float pitch,uint faceSeed,float night) {
+    vec2 uv=data/pitch;
+    vec2 pixel=max(footprint/pitch,vec2(.001));
+    vec2 radius=min(inner*.7,min(vec2(.20,.17),.8*pixel));
+    // Integrate the rectangle over the pixel, even when it is narrower
+    // than one sample. The filter cannot reach into the next group.
+    vec2 overlap=clamp((radius-abs(fract(uv)-.5))/pixel+.5,vec2(0),min(vec2(1),2.*radius/pixel));
+    ivec2 cell=ivec2(round((floor(uv)+.5)*pitch));
+    return overlap.x*overlap.y*roomLighting(faceSeed,cell,night).y;
+}
+
+// Crossfade powers of two so moving the camera never slides the lights
+// along the building. Fade the last group before it, too, aliases.
+float distantWindows(vec2 data,vec2 footprint,vec2 inner,float span,uint faceSeed,float night) {
+    const float maxPitch=16.;
+    if(span>=.6*maxPitch) return 0.;
+    float pitch=max(2.,exp2(floor(log2(span/.3))));
+    float blend=smoothstep(.3,.6,span/pitch);
+    float a=windowGroup(data,footprint,inner,pitch,faceSeed,night);
+    if(blend==0.) return a;
+    float b=pitch<maxPitch ? windowGroup(data,footprint,inner,2.*pitch,faceSeed,night) : 0.;
+    return mix(a,b,blend);
+}
+
 vec4 facade(vec2 data,bool tower,uint face,vec2 footprint,vec3 grid) {
     // Glazing, trim and plaster are masks on one opaque wall. No offset
     // decals or second coplanar surface, even when viewed edge-on.
@@ -459,19 +507,17 @@ vec4 facade(vec2 data,bool tower,uint face,vec2 footprint,vec3 grid) {
     vec2 outer=glassFront ? vec2(.48,.355+.064*variation) : shed ? vec2(.407,.16)
                : region==arid ? vec2(.22,.255) : vec2(.245+.08*variation,.31);
     vec2 inner=outer-(glassFront ? vec2(.021,.017) : vec2(.036,.031));
-    // At subpixel sizes skip all the trim and per-room hashing. Use mean
-    // occupancy to avoid sparkling lamps or blacking out distant blocks.
-    vec4 clock=lighting.rooms;
     vec3 unlit=glassFront ? mix(vec3(.065,.16,.24),vec3(.23,.41,.53),variation) : vec3(.08,.16,.21);
-    float mean=clock.y*mix(.45,.69,clock.z)*smoothstep(mix(5.,16.,clock.z),mix(7.5,19.,clock.z),clock.x)
-              *(1.-smoothstep(mix(7.6,20.,clock.z),mix(9.95,22.95,clock.z),clock.x));
-    // A small fixed set of night workers/late occupants, independent of
-    // the daily schedule so they don't all switch rooms at midnight.
     float night=(glassFront || kind==apartments) ? 1.-smoothstep(-.10,-.02,lighting.skyDirection.z) : 0.;
-    mean+=.04*night*(1.-mean);
     float coverage=4.*inner.x*inner.y;
     vec3 filtered=mix(wall,unlit+.045,coverage);
-    if(visibility==0.) return entranceBay ? vec4(wall,0.) : vec4(filtered,coverage*mean*.72);
+    // Average only the unlit materials. Averaging occupancy into every
+    // pixel turns the entire wall into a light, especially on offices.
+    float grouped=smoothstep(.35,.6,span);
+    float lights=0.;
+    if(!entranceBay && grouped>0. && (lighting.rooms.y>0. || night>0.))
+        lights=distantWindows(data,footprint,inner,span,faceSeed,night);
+    if(visibility==0.) return entranceBay ? vec4(wall,0.) : vec4(filtered,.72*lights);
     // Boards, vertical ribs, exposed beams and floor bands use the
     // existing bay coordinates and disappear before they alias.
     bool boards=region==nordic || region==pacific || region==northAmerican || alpine;
@@ -526,28 +572,12 @@ vec4 facade(vec2 data,bool tower,uint face,vec2 footprint,vec3 grid) {
         casing=mix(casing,wall*1.14,fine*sill);
     }
 
-    // All uses and all mesh LODs share the same local-time occupancy schedule.
-    uvec2 bayId=uvec2(max(cell,ivec2(0)));
-    uint key=faceSeed
-            ^ (bayId.x*73856093u+bayId.y*19349663u);
-    uint date=uint(clock.w)*1664525u+uint(clock.z)*1013904223u;
-    uvec4 h=(key^date)+uvec4(3u,19u,51u,104u);
-    h=(h^(h>>16u))*0x7feb352du;
-    h=(h^(h>>15u))*0x846ca68bu;
-    vec4 schedule=vec4(h>>8u)/16777216.;
-    float room=float((key*2654435761u)>>8u)/16777216.;
-    float start=mix(5.+2.5*schedule.x,16.+3.*schedule.x,clock.z);
-    float end=mix(7.6+2.35*schedule.y,20.+2.95*schedule.y,clock.z);
-    float occupied=step(schedule.z,mix(.45,.69,clock.z))*smoothstep(start,start+.025,clock.x)
-                  *(1.-smoothstep(end,end+.025,clock.x));
-    float lit=occupied*smoothstep(.72*schedule.w,.72*schedule.w+.26,clock.y);
-    lit=max(lit,night*step(.96,room));
-    vec3 glass=unlit+room*.09;
-    return vec4(mix(filtered,mix(casing,glass,glazing),visibility),mix(coverage*mean,glazing*lit,visibility)*.72);
+    vec2 room=roomLighting(faceSeed,cell,night);
+    vec3 glass=unlit+room.x*.09;
+    return vec4(mix(filtered,mix(casing,glass,glazing),visibility),.72*mix(glazing*room.y,lights,grouped));
 }
 
-// Filter emitted radiance separately from wall albedo. Tinting the wall
-// first and then multiplying by coverage again loses distant window light.
+// The emission mask is already filtered; apply it once, after shading.
 vec3 shadeFacade(vec3 n,vec4 paint) {
     vec3 wall=paintedSurface(worldPosition,n,camera.eye.xyz,vec4(paint.rgb,0.),true);
     float warmth=float(buildingID&1023u)/1023.;

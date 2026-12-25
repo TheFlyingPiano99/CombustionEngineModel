@@ -211,7 +211,7 @@ static Vector3 lensTint(Car::Lamp kind) {
     return {1,.023f,.009f};
 }
 
-void EngineScene::collectTruckLights(const Car& t) {
+void EngineScene::collectTruckLights(const Car& t,bool ambient) {
     const auto attitude=truckAttitude(t);
     VehicleLights rig{meters(t.x,t.y,t.body.z)};
     for(const auto& bulb:t.bulbs) {
@@ -232,7 +232,8 @@ void EngineScene::collectTruckLights(const Car& t) {
             Vector3Scale(lensTint(bulb.kind),intensity*bulb.light),reach,
             (front?29.f:reverse?50.f:65.f)*DEG2RAD,front,{}};
     }
-    lighting.addVehicle(rig);
+    if(ambient) lighting.traffic.push_back(rig);
+    else lighting.addVehicle(rig);
 }
 
 void EngineScene::buildTruck(Mesh& mesh,const Car& t,Mesh& panes,bool portrait) {
@@ -254,8 +255,7 @@ void EngineScene::buildTruck(Mesh& mesh,const Car& t,Mesh& panes,bool portrait) 
     const size_t start=mesh.size();
     const auto& coach=[&]() -> const Coachwork& {
         if(t.hasWinch()) { static const Coachwork truckBody; return truckBody; }
-        static const Passenger seven(garage::catalogue[1]),spider(garage::catalogue[2]),saloon(garage::catalogue[3]);
-        return t.livery.model==garage::Model::seven ? seven : t.livery.model==garage::Model::balilla ? spider : saloon;
+        return Passenger::stock(t.livery.model);
     }();
     mesh.insert(mesh.end(),coach.body.begin(),coach.body.end());
     if(!t.hasWinch() || t.livery.body || t.livery.wings!=1) Passenger::paint(mesh,start,t);

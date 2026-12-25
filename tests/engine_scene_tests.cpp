@@ -2619,6 +2619,22 @@ int main(int argc, char** argv) try {
         fine->buildings.push_back({.98f,0,.08f,.08f,0,10});
         detail[world::MapTile::slot(fine->key)]=fine;
         require(sample().urban==0,"Do not count generalized ground-tile buildings alongside real placements");
+        // The local stream owns the southeast quadrant. A completed,
+        // empty skyline tile covers the northwest, but not the northeast.
+        west->buildings.push_back({.2f,.2f,.01f,.01f,0,6});
+        west->buildings.push_back({.8f,.2f,.01f,.01f,0,7});
+        world::SkylineTile partial;
+        partial.parent=west;
+        auto empty=std::make_shared<world::MapTile>();
+        empty->key={14,16382,8000};
+        partial.children[0]=empty;
+        std::vector<Building> placed;
+        forBuildings(west->key,detail,[&](Building b){placed.push_back(b);},partial,west.get());
+        require(placed.size()==2 && std::ranges::count_if(placed,[](const Building& b){
+                    return b.u==.8f && b.v==.2f;
+                })==1 && std::ranges::count_if(placed,[](const Building& b){
+                    return std::abs(b.u-.99f)<.00001f && b.v==.5f;
+                })==1,"Mix only uncovered parent buildings with the matching full-resolution quadrants");
     }
     require(world::tileCenter(budapestTile).valid(), "A streamed tile must have a valid globe centre");
     for (std::size_t i = 0; i < world::workshopLocations.size(); ++i) {
@@ -6151,43 +6167,41 @@ int main(int argc, char** argv) try {
                         require(landed==4,"Both halves of a divided stone bridge need two road landings");
                     }
                     {
-                        // A one-cell creek bends underneath a divided highway. One
-                        // tagged carriageway has a vertex inside the channel.
+                        // A one-cell creek under a divided road. The second way
+                        // enters the water in the last sample before its bend.
                         auto twin=std::make_shared<world::MapTile>();
                         twin->key=tile->key;
-                        for(int x=245;x<272;++x)
-                            twin->cover[(x<255 || x>=264 ? 254 : 255)*side+x]=world::MapTile::water;
-                        twin->finishWater(false);
+                        std::fill_n(twin->cover.begin()+255*side+245,24,world::MapTile::water);
                         world::mvt::Routes network(twin->key);
-                        network.add(*twin,{{251.625f,257.875f},{254.625f,257.625f}},9,false,false,budget);
-                        network.add(*twin,{{270.375f,256.5f},{261.5f,258},{257.875f,258}},9,false,false,budget);
-                        network.add(*twin,{{255.625f,260.125f},{257.125f,270.5f},{259.125f,277.25f}},11,false,false,budget);
-                        network.add(*twin,{{259.125f,277.25f},{257.25f,260.125f}},11,false,false,budget);
-                        network.add(*twin,{{258,248.5f},{261.875f,232.625f}},11,false,false,budget);
-                        network.add(*twin,{{257.375f,252.125f},{258,248.5f}},11,false,false,budget);
-                        network.add(*twin,{{258,240.875f},{255.75f,251.75f}},11,false,false,budget);
-                        network.add(*twin,{{255.75f,251.75f},{255.625f,260.125f}},11,false,true,budget,0,{},1);
-                        network.add(*twin,{{257.25f,260.125f},{257,255.75f},{257.375f,252.125f}},11,false,true,budget,0,{},1);
+                        network.add(*twin,{{255.75f,251.75f},{255.625f,260.125f}},11,false,true,budget);
+                        network.add(*twin,{{257.25f,260.125f},{257,255.75f},{257.375f,252.125f}},11,false,true,budget);
                         network.finish(*twin);
                         network.crossings(*twin,budget);
+                        require(twin->crossings.size()==2 && twin->crossings[1].line.size()==3 &&
+                                std::abs(twin->crossings[1].line.front().y-256)<.01f &&
+                                std::abs(twin->crossings[1].line.back().y-255)<.01f,
+                                "Keep the whole wet interval on both sides of a bend");
                         maps[world::MapTile::slot(twin->key)]=twin;
                         scene->setMapWindow(maps);
                         scene->build(state);
                         scene->selectScenery(flight,{});
-                        for(const auto& item:batches[EngineScene::bridgeDeck]) {
-                            auto [a,b]=bridge_layout::Strip::unpack(item,u);
-                            std::cerr<<"stone bay "<<a.p.x-center.east_m<<","<<a.p.y-center.north_m<<","<<a.z<<" -> "<<b.p.x-center.east_m<<","<<b.p.y-center.north_m<<","<<b.z<<"\n";
-                        }
-                        int landed=0;
-                        for(const auto& line:scene->roadMesh().lines) {
-                            for(const auto& s:line.rings) {
-                                if(s.deck!=railway::noDeck) ++landed;
-                                if(std::abs(s.p.y-center.north_m)<20)
-                                    std::cerr<<" road "<<s.p.x-center.east_m<<","<<s.p.y-center.north_m<<","<<s.elevation<<" deck "<<s.deck<<"\n";
+                        for(bool east:{false,true}) for(int sign:{-1,1}) {
+                            std::optional<bridge_layout::Ring> end;
+                            for(const auto& item:batches[EngineScene::bridgeDeck]) {
+                                const auto s=bridge_layout::Strip::unpack(item,u);
+                                for(const auto& r:{s.a.reverse(),s.b})
+                                    if((r.p.x>center.east_m)==east && (!end || sign*r.p.y>sign*end->p.y)) end=r;
                             }
-                            std::cerr<<"end road\n";
+                            require(end.has_value(),"Both stone decks must be present");
+                            for(float side:{-.98f,0.f,.98f}) {
+                                const auto hit=scene->roadMesh().contact(end->offset(side*end->half),u);
+                                require(hit && hit->material==roads::asphalt && std::abs(hit->height-end->z)<.003f,
+                                        "Each bank must have a full-width road at the stone deck height");
+                            }
+                            const auto next=scene->roadMesh().contact(Vector2Add(end->p,end->forward),u);
+                            require(next && std::abs(next->height-end->z)<.13f,
+                                    "The road must descend from the abutment without a step");
                         }
-                        require(landed==4,"Both halves of a divided stone bridge must meet the approaches at a bend");
                     }
                     roadCrossing(4,40,true,30);
                     const auto& vaults=batches[EngineScene::stoneArch];
