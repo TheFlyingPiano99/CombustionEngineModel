@@ -1,0 +1,49 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define FORWARD_CULL
+#include "lighting.glsl"
+
+// Each group owns a complete mask for one column, row or depth interval.
+// The three intersecting masks represent the six planes of a cluster.
+// No depth prepass, global counters, fixed-size tile lists or overflow.
+layout(local_size_x=32) in;
+layout(std430,set=0,binding=10) writeonly buffer ClusterMasks { uint masks[]; };
+shared uint occupied;
+
+void main() {
+    uint slab=gl_WorkGroupID.x,block=gl_WorkGroupID.y,lane=gl_LocalInvocationID.x;
+    if(lane==0u) occupied=0u;
+    barrier();
+    uvec4 grid=lighting.lightGrid;
+    bool column=slab<grid.x,depth=slab>=grid.x+grid.y;
+    vec3 forward=lighting.lightForward.xyz;
+    vec3 left=vec3(0),right=vec3(0);
+    if(!depth) {
+        vec4 axis=column ? lighting.lightRight : lighting.lightDown;
+        float pixel=column ? lighting.pixelSize.x : lighting.pixelSize.y;
+        float start=float(column ? slab : slab-grid.x)*lighting.lightEye.w;
+        // Pad by one pixel for subpixel rasterization and projection error.
+        float lo=((start-1.)*pixel*2.-1.)*axis.w;
+        float hi=((start+lighting.lightEye.w+1.)*pixel*2.-1.)*axis.w;
+        left=normalize(axis.xyz-lo*forward);
+        right=normalize(hi*forward-axis.xyz);
+    }
+
+    uint word=0u,first=block*1024u+lane*32u;
+    for(uint i=first;i<min(first+32u,grid.w);++i) {
+        vec4 sphere=sources[i].sphere;
+        vec3 p=sphere.xyz-lighting.lightEye.xyz;
+        float r=sphere.w+.025*lighting.unit;
+        if(depth) {
+            uint slice=slab-grid.x-grid.y;
+            float z=dot(p,forward);
+            if(z+r<0. || slice<lightSlice(z-r) || slice>lightSlice(z+r)) continue;
+        } else if(dot(p,left)<-r || dot(p,right)<-r) continue;
+        word|=1u<<(i-first);
+    }
+    uint base=maskOffset(slab,block);
+    masks[base+1u+lane]=word;
+    if(word!=0u) atomicOr(occupied,1u<<lane);
+    barrier();
+    if(lane==0u) masks[base]=occupied;
+}

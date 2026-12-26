@@ -1,4 +1,5 @@
 #include "world/terrain_cache.hpp"
+#include "world/terrain_memory.hpp"
 #include "world/water_flow.hpp"
 #include "world/weather_service.hpp"
 #include <atomic>
@@ -30,6 +31,103 @@ template<class Predicate> void waitFor(Predicate ready) {
         require(std::chrono::steady_clock::now()<end,"stream timed out");
         std::this_thread::sleep_for(2ms);
     }
+}
+
+void residencyBudget() {
+    static_assert(TileMemory::capacity==8ull*1024*1024*1024);
+    auto memory=std::make_shared<TileMemory>(40);
+    const TileKey eye{15,32765,16384},front{15,7,16384},back{15,32760,16384},
+                  nearby{15,32763,16384},incoming{15,32764,16384},next{15,32766,16384};
+    std::atomic<int> fetched=0;
+    TileStreamService heights([&](TileKey,std::string& value) {
+        ++fetched;
+        value="elevation";
+        return true;
+    },1,1);
+    heights.useMemory(memory,[](const std::string&)->TileMemory::Bytes {return 10;});
+    TileStream<MapData> buildings([](TileKey key,MapData& out) {
+        out=std::make_shared<MapTile>(MapTile{.key=key,.cover={}});
+        return true;
+    },1,1);
+    buildings.useMemory(memory,[](const MapData&)->TileMemory::Bytes {return 10;});
+    const TileMemory::Camera east{tileCenter(eye),1,0,.5f};
+    memory->observe(east);
+    heights.retarget({eye,back,front,nearby});
+    waitFor([&]{return heights.size()==4;});
+    require(heights.collect({eye,back,front,nearby}).size()==4,"byte budget replaces per-stream count limit");
+    heights.retarget({});
+    require(memory->stats().used==40 && heights.deliveredCount()==0 && heights.resident(back),
+            "an empty render window parks rather than purges");
+    heights.retarget({eye,nearby});
+    require(heights.collect({eye,nearby}).size()==2 && heights.collect({eye,nearby}).empty() &&
+            fetched==4 && memory->stats().used==40,"instant redelivery without a second fetch or charge");
+    heights.retarget({eye});
+    buildings.retarget({incoming});
+    waitFor([&]{return buildings.size()==1;});
+    require(memory->stats().used==40 && !heights.resident(back) && heights.resident(nearby) &&
+            heights.resident(front) && heights.get(eye),
+            "shared pressure displaces just the farthest off-camera patch, across the date line");
+    memory->observe({tileCenter(eye),-1,0,.5f},90);
+    require(memory->stats().used==40 && heights.resident(front),"a turn or a RAM sample is not an eviction");
+    buildings.retarget({incoming,next});
+    waitFor([&]{return buildings.size()==2;});
+    require(!heights.resident(front) && heights.resident(nearby) && heights.get(eye) && memory->stats().used==40,
+            "use the new heading and keep active inputs pinned");
+    heights.retarget({eye,front});
+    waitFor([&]{return heights.get(front).has_value();});
+    require(fetched==5 && !heights.resident(nearby) && memory->stats().used==40,"only evicted inputs refetch");
+}
+
+void revisit() {
+    auto pool=std::make_shared<TileMemory>();
+    std::atomic<int> fetched=0;
+    ElevationStream elevations([&](TileKey k,auto& out) {
+        ++fetched;
+        out.decoded=std::make_shared<TerrainTile>(TerrainTile{k,2,{1,2,3,4}});
+        out.online=bytes("png");
+        return true;
+    },1,1);
+    elevations.useMemory(pool,residency::cost);
+    elevations.retarget({a,b});
+    waitFor([&]{return elevations.size()==2;});
+    const auto original=elevations.takeReady(a).value();
+    const auto used=pool->stats().used;
+    elevations.retarget({});
+    std::vector<TileKey> active{c};
+    residency::includeFine(active,elevations);
+    require(active.size()==3 && active.front()==c && pool->stats().used==used,
+            "sample previously visited native DEMs beyond the download ring");
+    elevations.retarget(active);
+    auto again=elevations.takeReady(a);
+    require(again && again->decoded==original.decoded && again->online==original.online,
+            "reactivation preserves native measurements and disk cache inputs");
+    waitFor([&]{return elevations.size()==3;});
+    require(fetched==3 && used==2*residency::cost(original),"charge actual sample and source storage once");
+
+    auto window=std::make_unique<SkylineWindow>();
+    std::atomic<int> downloads=0;
+    GroundStream maps([&](TileKey key,auto& out) {
+        ++downloads;
+        auto tile=std::make_shared<MapTile>();
+        tile->key=key;
+        tile->buildings.resize(40);
+        out.decoded=tile;
+        return true;
+    },1,1);
+    TileStream<MapData> outlines([&](TileKey,MapData&) {++downloads; return false;},1,1);
+    maps.useMemory(pool,residency::cost);
+    outlines.useMemory(pool,residency::cost);
+    const auto k=keys[2];
+    maps.retarget({k});
+    waitFor([&]{return maps.size()==1;});
+    const auto full=maps.takeReady(k)->decoded;
+    const auto total=pool->stats().used;
+    residency::handoff(maps,outlines,{},{},*window);
+    require(residency::handoff(maps,outlines,{},{k},*window).empty() && footprintSlot(*window,k)==full,
+            "the skyline can reuse complete local footprints after a jump");
+    residency::handoff(maps,outlines,{k},{},*window);
+    require(!footprintSlot(*window,k) && maps.takeReady(k)->decoded==full && downloads==1 && pool->stats().used==total,
+            "the original full map returns to the atlas without copies, thinning or new downloads");
 }
 
 void completion() {
@@ -299,6 +397,8 @@ void recovery() {
 }
 }
 int main() try {
+    residencyBudget();
+    revisit();
     completion();
     lakeRecovery();
     eviction();

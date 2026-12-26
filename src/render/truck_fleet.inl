@@ -396,10 +396,13 @@ void EngineScene::buildTrucks(Mesh& mesh) {
             slot.mesh.clear();
         }
         const size_t first=mesh.size(),glassFirst=truckGlass.size();
-        if(truckInMeshRange(observer,pos) || !t.hasWinch() || t.livery.body || t.livery.wings!=1) {
+        const bool drawMesh=truckInMeshRange(observer,pos) || !t.hasWinch() || t.livery.body || t.livery.wings!=1;
+        // A parked truck can still illuminate the road as a billboard.
+        const float shadowRange=objectRanges.vehicleTransition()*u;
+        if(drawMesh || distance<shadowRange*Lighting::drawScale)
+            collectTruckLights(t,Lighting::rangeFade(distance,shadowRange));
+        if(drawMesh) {
             if(id==activeTruck) detailedTruck=true;
-            // Geometry can be cached for a parked chassis; lights are per frame.
-            collectTruckLights(t);
             if(t.driving || t.coasting || towing) {
                 slot.mesh.clear();
                 buildTruck(mesh,t,slot.panes);

@@ -743,7 +743,9 @@ namespace {
         view_settings::Scenery ranges;
         ranges.quality=.2f;
         require(ranges.buildingTransition()==250 && ranges.treeTransition()==250 &&
-                ranges.grassTransition()==200 && ranges.buildingReach()==5760,"Adaptive floors and independent reach");
+                ranges.grassTransition()==200 && ranges.buildingReach()==28800 &&
+                ranges.treeReach()==9600 && ranges.grassReach()==6000,
+                "Low FPS shortens mesh distances without shrinking billboard coverage");
         ranges.quality=.75f;
         require(ranges.grassTransition()==225 && ranges.treeTransition()==250,
                 "Only grass can switch to billboards between 200 and 250 m");

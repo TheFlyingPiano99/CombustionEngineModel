@@ -354,11 +354,34 @@ void EngineScene::buildFishingBoat(Mesh& mesh,const Launch& vessel) {
         p=meters(r.x+.5f*(p.x-d.x),r.y+.5f*p.y,r.z+.5f*(p.z-d.z));
     }
 
-    // Beyond the lantern's reach the engine is a few pixels across.
+    const auto pose=vessel.rotation();
+    const auto origin=boatPosition(vessel);
+
+    // Keep the source on the rocking launch, but the cube axes fixed in
+    // world space. A small overlap leaves room for filtered taps at seams.
+    const auto centre=Vector3Add(origin,Vector3Transform(Vector3Lerp(toScene(top),toScene(bottom),.5f),pose));
+    const float distance=Vector3Distance(observer,centre)/unitsPerMeter;
+    if(&mesh==&vertices && vessel.lantern && distance<Lighting::lanternDistance_m) {
+        const float fade=Lighting::rangeFade(distance,Lighting::lanternDistance_m);
+        const auto color=Vector3Scale({1.f,.55f,.19f},1.7f*fade);
+        constexpr Vector3 axes[]={{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
+        VehicleLights rig{centre,8*unitsPerMeter,true,6};
+        rig.shadowStrength=Lighting::rangeFade(distance,Lighting::lanternShadow_m);
+        if(!rig.shadowStrength) rig.count=1; // Just the point source, no cube faces.
+        for(size_t i=0;i<rig.count;++i) {
+            const Vector3 up=i<4 ? Vector3{0,0,1} : Vector3{0,1,0};
+            // Start beyond the luminous glass and its end fittings so the
+            // lantern cannot occlude its own light, even when heeled.
+            rig.faces[i]={centre,axes[i],up,color,rig.radius,46*DEG2RAD,false,{},.15f};
+        }
+        lighting.addVehicle(rig);
+    }
+
+    // At this distance the engine is only a few pixels across.
     // Keep the hull, rigging and motor silhouette, not the internal fittings.
-    if(captures[boatCard-hangarCard] && Vector3Distance(observer,boatPosition(vessel))>125*unitsPerMeter) {
+    if(captures[boatCard-hangarCard] && Vector3Distance(observer,origin)>125*unitsPerMeter) {
         block(mesh,{-2.03f,0,.65f},{.16f,.14f,.16f},dark);
-        place(first,vessel.rotation(),boatPosition(vessel));
+        place(first,pose,origin);
         return;
     }
 
@@ -470,27 +493,7 @@ void EngineScene::buildFishingBoat(Mesh& mesh,const Launch& vessel) {
         }
     }
     if(&vessel==&boat) fishingGear(mesh,fishing,vessel);
-    const auto pose=vessel.rotation();
-    const auto origin=boatPosition(vessel);
     place(first,pose,origin);
-
-    // Keep the source on the rocking launch, but the cube axes fixed in
-    // world space. A small overlap leaves room for filtered taps at seams.
-    const auto centre=Vector3Add(origin,Vector3Transform(Vector3Lerp(toScene(top),toScene(bottom),.5f),pose));
-    const float distance=Vector3Distance(observer,centre)/unitsPerMeter;
-    if(&mesh==&vertices && vessel.lantern && distance<120) {
-        const float fade=std::min(1.f,(120-distance)/24);
-        const auto color=Vector3Scale({1.f,.55f,.19f},1.7f*fade);
-        constexpr Vector3 axes[]={{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
-        VehicleLights rig{centre,8*unitsPerMeter,true,6};
-        for(size_t i=0;i<rig.count;++i) {
-            const Vector3 up=i<4 ? Vector3{0,0,1} : Vector3{0,1,0};
-            // Start beyond the luminous glass and its end fittings so the
-            // lantern cannot occlude its own light, even when heeled.
-            rig.faces[i]={centre,axes[i],up,color,rig.radius,46*DEG2RAD,false,{},.15f};
-        }
-        lighting.addVehicle(rig);
-    }
 }
 
 // Replace just the moving solver footprint on the mapped surface.

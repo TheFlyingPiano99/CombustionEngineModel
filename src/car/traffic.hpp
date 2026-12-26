@@ -197,10 +197,10 @@ struct Input {
     float coneCos=.65f,reach=28000;
     std::shared_ptr<const Scenery> scenery;
     Player player;
-    static constexpr size_t target=500;
+    static constexpr size_t minimum=250,target=750;
     static size_t budget(float quality) {
-        const float q=std::clamp(quality,.2f,1.f);
-        return size_t(std::round(target*q*q));
+        const float q=std::clamp(quality,0.f,1.f);
+        return std::max(minimum,size_t(std::round(target*q*q)));
     }
     bool canSpawn(Vector3 p) const {
         const auto v=Vector3Subtract(p,eye);
@@ -227,7 +227,10 @@ class Simulation {
         return Vector3DistanceSqr(eye,{car.p.x,car.p.y,car.z});
     }
     void index() {
-        for(auto& [key,items]:cars.cells) items.clear();
+        // Reuse occupied buckets but don't revisit the entire history
+        // of a long drive on every traffic tick.
+        if(cars.cells.size()>4*drivers.size()+64) cars.cells.clear();
+        else for(auto& [key,items]:cars.cells) items.clear();
         for(size_t i=0;i<drivers.size();++i) cars.put(drivers[i].pose.p,i);
     }
     void nextTrip(Resident& d) {
@@ -460,7 +463,10 @@ public:
             const float dt=std::min(time,1.f/30);
             step(in,dt);
             time-=dt;
-            if(time>0) index();
+            // A batch of whole ticks can leave a rounding residue. Don't
+            // run another grid rebuild and full-fleet step for a few ns.
+            if(time<=1e-6f) break;
+            index();
         }
         std::vector<Pose> result;
         result.reserve(drivers.size());
@@ -469,26 +475,64 @@ public:
     }
 };
 
-// One producer, one simulation worker. Coalesce obsolete camera/obstacle
-// snapshots without queuing a render frame per simulation tick.
+// Render between two completed worker ticks. Residents are appended in
+// increasing ID order and erased stably; a linear merge survives refills
+// without ever blending an old car into a different one.
+struct Playback {
+    static constexpr float tick=1.f/30;
+    std::vector<Pose> previous,current;
+    void receive(std::vector<Pose>& published) {
+        previous.swap(current);
+        current.swap(published);
+    }
+    void sample(float fraction,std::vector<Pose>& out) const {
+        out=current;
+        if(fraction>=1 || previous.empty()) return;
+        auto it=previous.begin();
+        for(auto& car:out) {
+            while(it!=previous.end() && it->id<car.id) ++it;
+            if(it==previous.end()) break;
+            if(it->id!=car.id || car.displaced!=it->displaced) continue;
+            car.p=Vector2Lerp(it->p,car.p,fraction);
+            car.z=std::lerp(it->z,car.z,fraction);
+            if(Vector2DotProduct(it->forward,car.forward)>0)
+                car.forward=Vector2Normalize(Vector2Lerp(it->forward,car.forward,fraction));
+            if(car.card) continue;
+            car.pitch=std::lerp(it->pitch,car.pitch,fraction);
+            car.roll=std::lerp(it->roll,car.roll,fraction);
+            car.steer=std::lerp(it->steer,car.steer,fraction);
+            car.spin=it->spin+fraction*std::remainder(car.spin-it->spin,6.2831853f);
+        }
+    }
+};
+
+// Coalesce camera and obstacle submissions. Do not wake the worker at
+// render frequency, or hold the lock while interpolating the fleet.
 class Worker {
     std::mutex mutex;
     std::condition_variable_any wake;
     Input pending;
     std::vector<Pose> poses;
     Reaction reaction;
+    Playback playback;
+    bool ready=false;
+    float elapsed=0;
     std::jthread thread{[this](std::stop_token stop) {
         Simulation simulation;
         while(!stop.stop_requested()) {
             Input input;
             {
                 std::unique_lock lock(mutex);
-                if(!wake.wait(lock,stop,[&]{return pending.seconds>0;})) return;
+                if(!wake.wait(lock,stop,[&]{return pending.seconds>=Playback::tick;})) return;
                 input=std::exchange(pending,{});
+                const int ticks=int(input.seconds/Playback::tick);
+                pending.seconds=std::max(0.f,input.seconds-ticks*Playback::tick);
+                input.seconds=ticks*Playback::tick;
             }
             auto frame=simulation.advance(input);
             std::scoped_lock lock(mutex);
             poses=std::move(frame);
+            ready=true;
             const auto push=simulation.takeReaction();
             if(Vector2LengthSqr(push.velocity)>0) {
                 if(reaction.id!=push.id) reaction={push.id,{}};
@@ -498,12 +542,23 @@ class Worker {
     }};
 public:
     Reaction submit(Input input,std::vector<Pose>& output) {
-        std::scoped_lock lock(mutex);
-        output=poses;
-        input.seconds=std::min(.25f,input.seconds+pending.seconds);
-        pending=std::move(input);
-        wake.notify_one();
-        return std::exchange(reaction,{});
+        Reaction result;
+        const float dt=input.seconds;
+        {
+            std::scoped_lock lock(mutex);
+            if(ready) {
+                playback.receive(poses);
+                ready=false;
+                elapsed=pending.seconds;
+            }
+            input.seconds=std::min(.25f,dt+pending.seconds);
+            pending=std::move(input);
+            if(pending.seconds>=Playback::tick) wake.notify_one();
+            result=std::exchange(reaction,{});
+        }
+        elapsed+=dt;
+        playback.sample(elapsed/Playback::tick,output);
+        return result;
     }
 };
 } // namespace traffic

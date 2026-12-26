@@ -95,29 +95,33 @@ struct Driver {
     // Sweep the actual lane, not a ray through the inside of a bend. A
     // short forward strip also catches thin lowered crossing arms.
     float clearance(std::span<const Barrier> obstacles,float range) const {
+        if(obstacles.empty() || progress>=route.length()) return range;
         const auto& c=pose.spec();
-        float free=range;
-        for(const auto& wall:obstacles) {
-            const float reach=free+c.length+wall.halfLength+wall.halfWidth;
-            if(Vector2DistanceSqr(pose.p,{wall.x,wall.y})>reach*reach) continue;
-            const float nose=.5f*c.length+c.centre;
-            float s=progress;
-            auto a=route.at(s);
-            while(s<progress+free+nose && s<route.length()) {
-                const float end=std::min(s+1.5f,route.length());
-                const auto b=route.at(end);
-                const auto axis=Vector2Normalize(Vector2Subtract(b.p,a.p));
-                const float half=.5f*(end-s);
-                if(planar_contact::deepest(std::span(&wall,1),{half,half+.02f,.5f*c.width+.18f},
-                        a.p,axis,a.z+.09f,a.z+c.height).depth>0) {
-                    free=std::max(0.f,s-progress-nose-1.6f);
-                    break;
-                }
-                a=b;
-                s=end;
+        const float nose=.5f*c.length+c.centre,width=.5f*c.width+.18f;
+        // Walk from near to far once. Previously every neighbour replayed
+        // the whole curve, including a binary search at each sample.
+        auto next=std::ranges::upper_bound(route.points,progress,{},&Route::Point::distance);
+        auto a=route.at(progress);
+        for(float s=progress;s<progress+range+nose && s<route.length();) {
+            const float end=std::min(s+1.5f,route.length());
+            while(next->distance<end) ++next;
+            const auto& prev=next[-1];
+            const float t=(end-prev.distance)/(next->distance-prev.distance);
+            const auto b=Vector2Lerp(prev.p,next->p,t);
+            const auto axis=Vector2Normalize(Vector2Subtract(b,a.p));
+            const float half=.5f*(end-s);
+            for(const auto& wall:obstacles) {
+                const float bound=wall.halfLength+wall.halfWidth+width+1.52f;
+                if(std::abs(a.p.x-wall.x)>bound || std::abs(a.p.y-wall.y)>bound) continue;
+                if(planar_contact::deepest(std::span(&wall,1),{half,half+.02f,width},
+                        a.p,axis,a.z+.09f,a.z+c.height).depth>0)
+                    return std::max(0.f,s-progress-nose-1.6f);
             }
+            a.p=b;
+            a.z=std::lerp(prev.z,next->z,t);
+            s=end;
         }
-        return free;
+        return range;
     }
     // Approximate wide-open torque at the crank, reflected through the
     // installed four-speed box. A shift interrupts traction for 300 ms.

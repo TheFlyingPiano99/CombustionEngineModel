@@ -18,20 +18,27 @@ struct CloudField {
     vec4 cover[16];         // 9 x 7 observations, row-major
 };
 layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
+    uvec4 lightGrid;        // columns, rows, 1024-light blocks, source count
+    vec4 lightEye;          // w: tile side in pixels
+    vec4 lightRight;        // w: horizontal half-FOV tangent
+    vec4 lightDown;         // w: vertical half-FOV tangent (Vulkan Y down)
+    vec4 lightForward;      // w: number of logarithmic depth slices
+    vec2 pixelSize;         // inverse colour viewport extent
+    float unit;
+    int workshop;
+#ifndef FORWARD_CULL
     mat4 lampViewProjection;
     vec4 lampPosition;      // w: range
     vec4 lampColor;         // w: a shadow map texel
-    vec4 lampAxis;          // xyz: down the cable, w: workshop atlas fraction
+    vec4 lampAxis;          // xyz: down the cable, w: workshop shadow strength
     vec4 skyDirection;      // w: horizontal load radius in scene units (zero for globe)
     vec4 skyColor;          // w: scene units per metre
     vec4 ambient;           // w: liquid rain intensity
     vec4 hallMin;           // w: precipitation time in seconds
     vec4 hallMax;           // w: how much of the sky reaches under the roof
-    ivec2 counts;           // flames, workshop resident
+    vec2 wetness;           // x: water film on paving, y: retained soil moisture
     float fadeStart;        // horizontal scene units
     float farMeters;        // current perspective projection
-    vec4 flamePosition[8];  // w: range
-    vec4 flameColor[8];
     vec4 canalWaves[8];     // xy: wave vector, z: phase, w: amplitude in metres
     vec4 equatorX, equatorY, pole; // pole.w: local elevation datum in metres
     vec4 moon;              // xyz: topocentric direction, w: angular radius
@@ -39,7 +46,7 @@ layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
     vec4 wakeBounds;        // moving solver patch, min.xy and max.xy in metres
     vec4 rooms;             // local hour, darkness, evening flag, local day
     vec4 terrainRange;      // xy: coarse terrain fade, z: snowline, w: mud atlas word offset or zero
-    vec4 fleet;             // xy: mud track centre (m), w: number of illuminated vehicle rigs
+    vec4 fleet;             // xy: mud track centre (m), z: farthest local light depth, w: lit vehicle rigs
     vec4 sunEye;            // w: caster padding, zero when cascades are disabled
     SunCascade sun[3];
     vec4 source;            // xyz: active Sun or Moon direction, w: total cloud cover
@@ -53,21 +60,40 @@ layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
     vec4 arrivals[256];     // 32 x 32 z13 footprint tiles, four opacities per vector
     vec4 aerial;            // observer latitude/longitude, horizon / local mesh radius, last building card (m)
     vec4 flight;            // globe + roof offsets, local altitude (m), orbital blend
-    vec4 lod;               // FPS scale, cloud reach (m), local weather, synoptic drift
+    vec4 lod;               // aerial scale, cloud reach (m), local weather, synoptic drift
     uvec4 tileMask;         // resident z11 and z13 slots
     CloudField globalClouds,regionalClouds;
-    vec2 wetness;           // x: water film on paving, y: retained soil moisture
-    vec2 pixelSize;         // inverse colour viewport extent
     vec4 roadPatch;         // published LOD0 road mesh centre and slant radius
+#endif
 } lighting;
 
+#ifndef FORWARD_CULL
 vec4 vegetation(int species,float z) {
     float altitude=z/lighting.skyColor.w+lighting.pole.w;
     float high=smoothstep(lighting.plants[32].w,lighting.plants[66].w,altitude);
     return mix(lighting.plants[species],lighting.plants[34+species],high);
 }
 
+#endif
 #ifndef PLANT_UNIFORMS_ONLY
+
+struct LocalLight {
+    vec4 sphere;
+    vec3 color;
+    uint source;
+};
+layout(std430,set=LIGHTING_SET,binding=9) readonly buffer LocalLights { LocalLight sources[]; };
+// Logarithmic view-space depth, independent of the two reversed-Z
+// projections. Both transparent surfaces and the water resolve use this.
+uint lightSlice(float z) {
+    return uint(min(lighting.lightForward.w-1.,10.*log2(1.+max(0.,z)/lighting.unit)));
+}
+uint maskOffset(uint slab,uint block) {
+    return (slab*lighting.lightGrid.z+block)*33u;
+}
+
+#ifndef FORWARD_CULL
+layout(std430,set=LIGHTING_SET,binding=10) readonly buffer ClusterMasks { uint masks[]; };
 
 #ifdef MAPPED_WATER
 // Both opaque terrain and transparent wake sample the same shoreline.
@@ -145,8 +171,9 @@ float shore(vec2 uv) {
 layout(set = LIGHTING_SET, binding = 1) uniform sampler2DShadow lampShadow;
 layout(set = LIGHTING_SET, binding = 6) uniform sampler2D blockerDepth;
 struct VehicleRig {
-    vec4 bounds; // influence sphere in scene units
-    ivec4 meta;  // face count, omnidirectional flag
+    int lantern;
+    float shadowStrength;
+    vec2 padding;
     Beam faces[8];
 };
 layout(std430,set=LIGHTING_SET,binding=7) readonly buffer VehicleLights { VehicleRig rigs[]; };
@@ -182,7 +209,7 @@ float toonStep(float x) {
 
 // 1 under the roof, 0 outside.
 float shelter(vec3 p) {
-    return lighting.counts.y!=0 && all(greaterThan(p, lighting.hallMin.xyz)) && all(lessThan(p, lighting.hallMax.xyz)) ? 1.0 : 0.0;
+    return lighting.workshop!=0 && all(greaterThan(p, lighting.hallMin.xyz)) && all(lessThan(p, lighting.hallMax.xyz)) ? 1.0 : 0.0;
 }
 
 // Atlas coordinates are in pixels until the final lookup: the local lights
@@ -399,7 +426,7 @@ float lampVisibility(vec3 p, vec3 n) {
         return 0.0;
     }
     float depth = 0.5 + 0.5 * ndc.z;
-    float side=lighting.lampAxis.w/lighting.lampColor.w;
+    float side=1./lighting.lampColor.w;
     return shadowBox(clamp(uv*side,vec2(1.),vec2(side-1.)),depth);
 }
 
@@ -421,82 +448,102 @@ vec3 lanternLight(int rig,vec3 p,vec3 n) {
     float d2=dot(ray,ray);
     float facing=-dot(n,ray);
     if(d2>=bulb.w*bulb.w || facing<=0.) return vec3(0.);
+    float d=sqrt(d2),r2=d2/(bulb.w*bulb.w);
+    float attenuation=(1.-smoothstep(.45,1.,r2))/(1.+32.*r2);
+    vec3 light=rigs[rig].faces[0].color.rgb*(facing/d)*attenuation;
+    float strength=rigs[rig].shadowStrength;
+    if(strength<=0.) return light;
     // One point source, not six additive cones. Select the face after
     // applying the normal bias so even corner samples stay in bounds.
-    float d=sqrt(d2);
     vec3 v=ray+n*(.003*lighting.skyColor.w+1.6*d/rigs[rig].faces[0].tile.z);
     vec3 a=abs(v);
     int axis=a.x>=max(a.y,a.z) ? 0 : (a.y>=a.z ? 1 : 2);
     Beam b=rigs[rig].faces[2*axis+(v[axis]<0. ? 1 : 0)];
     vec4 clip=b.viewProjection*vec4(v,1.);
-    if(clip.z<0. || clip.z>clip.w) return vec3(0.);
+    float visible=clip.z<0. || clip.z>clip.w ? 0. : beamVisibility(b,clip.xyz/clip.w);
+    return light*mix(1.,visible,strength);
+}
+
+vec3 spotLight(int rig,int face,vec3 p,vec3 n) {
+    vec4 bulb=rigs[rig].faces[face].position;
+    vec3 toBulb=bulb.xyz-p;
+    float facing=dot(n,toBulb);
+    float d2=dot(toBulb,toBulb);
     float r2=d2/(bulb.w*bulb.w);
-    float attenuation=(1.-smoothstep(.45,1.,r2))/(1.+32.*r2);
-    return b.color.rgb*(facing/d)*attenuation*beamVisibility(b,clip.xyz/clip.w);
+    if(facing<=0. || r2>=1.) return vec3(0.);
+    float d=sqrt(d2);
+    Beam b=rigs[rig].faces[face];
+    vec4 clip=b.viewProjection*vec4(-toBulb+n*(.004*lighting.skyColor.w+1.6*d/b.tile.z),1.);
+    if(clip.z<0. || clip.z>clip.w) return vec3(0.);
+    vec3 q=clip.xyz/clip.w;
+    // Low beams have a broad horizontal fan and a softer upper cutoff.
+    vec2 fan=q.xy;
+    if(b.color.w>.5) fan.y*=q.y>0.?3.6:1.55;
+    float cone=1.-smoothstep(.10,.94,dot(fan,fan));
+    if(cone<=0.) return vec3(0.);
+    float strength=rigs[rig].shadowStrength;
+    float visible=strength>0. ? mix(1.,beamVisibility(b,q),strength) : 1.;
+    float attenuation=(1.-smoothstep(.40,1.,r2))/(1.+10.*r2);
+    return b.color.rgb*(facing/d)*cone*attenuation*visible;
 }
 
-vec3 truckLight(int rig,vec3 p, vec3 n) {
+vec3 workshopLight(vec3 p,vec3 n,bool shadowed) {
+    vec3 toLamp=lighting.lampPosition.xyz-p;
+    float d=length(toLamp);
+    vec3 l=toLamp/max(d,1e-4);
+    float cone=smoothstep(.34,.57,dot(-l,lighting.lampAxis.xyz));
+    if(cone<=0. || dot(n,l)<=0.) return vec3(0.);
+    float r=d/lighting.lampPosition.w;
+    float strength=lighting.lampAxis.w;
+    float visible=shadowed && strength>0. ? mix(1.,lampVisibility(p,n),strength) : 1.;
+    return lighting.lampColor.rgb*toonStep(dot(n,l)/(1.+r*r))*cone*visible;
+}
+
+vec3 clusteredLight(vec3 p,vec3 n,bool shadowed,bool vehiclesOnly) {
+    uvec4 grid=lighting.lightGrid;
+    if(grid.w==0u) return vec3(0.);
+    float depth=dot(p-lighting.lightEye.xyz,lighting.lightForward.xyz);
+    if(depth>lighting.fleet.z) return vec3(0.);
+    uvec2 tile=uvec2(gl_FragCoord.xy/lighting.lightEye.w);
+    uint z=lightSlice(depth);
     vec3 sum=vec3(0.);
-    for(int i=0;i<rigs[rig].meta.x;++i) {
-        Beam b=rigs[rig].faces[i];
-        vec3 toBulb=b.position.xyz-p;
-        float facing=dot(n,toBulb);
-        float d2=dot(toBulb,toBulb);
-        float r2=d2/(b.position.w*b.position.w);
-        if(facing<=0. || r2>=1.) continue;
-        float d=sqrt(d2);
-        // Normal bias scales with the footprint of a shadow texel.
-        vec4 clip=b.viewProjection*vec4(-toBulb+n*(.004*lighting.skyColor.w+1.6*d/b.tile.z),1.);
-        if(clip.z<0. || clip.z>clip.w) continue;
-        vec3 q=clip.xyz/clip.w;
-        // Low beams have a broad horizontal fan and a softer upper cutoff.
-        // The red and reversing lenses use wider circular reflectors.
-        vec2 fan=q.xy;
-        if(b.color.w>.5) fan.y*=q.y>0.?3.6:1.55;
-        float cone=1.-smoothstep(.10,.94,dot(fan,fan));
-        if(cone<=0.) continue;
-        float visible=beamVisibility(b,q);
-        float attenuation=(1.-smoothstep(.40,1.,r2))/(1.+10.*r2);
-        sum+=b.color.rgb*(facing/d)*cone*attenuation*visible;
+    for(uint block=0u;block<grid.z;++block) {
+        uint xBase=maskOffset(tile.x,block);
+        uint yBase=maskOffset(grid.x+tile.y,block);
+        uint zBase=maskOffset(grid.x+grid.y+z,block);
+        // Skip empty 32-light chunks before touching any source records.
+        uint words=masks[xBase]&masks[yBase]&masks[zBase];
+        while(words!=0u) {
+            uint word=uint(findLSB(words));
+            words&=words-1u;
+            uint at=word+1u;
+            uint bits=masks[xBase+at]&masks[yBase+at]&masks[zBase+at];
+            while(bits!=0u) {
+                uint i=block*1024u+word*32u+uint(findLSB(bits));
+                bits&=bits-1u;
+                uint id=sources[i].source;
+                if(id==0xffffffffu) {
+                    if(!vehiclesOnly) sum+=workshopLight(p,n,shadowed);
+                } else if(id==0xfffffffeu) {
+                    if(vehiclesOnly) continue;
+                    vec4 s=sources[i].sphere;
+                    vec3 v=s.xyz-p;
+                    float d=length(v),r=5.*d/s.w;
+                    float facing=max(0.,dot(n,v)/max(d,1e-4));
+                    sum+=sources[i].color*toonStep(facing/(1.+2.*r*r));
+                } else {
+                    int rig=int(id>>3u);
+                    if(rigs[rig].lantern!=0) sum+=lanternLight(rig,p,n);
+                    else sum+=spotLight(rig,int(id&7u),p,n);
+                }
+            }
+        }
     }
     return sum;
 }
 
-vec3 vehicleLight(vec3 p,vec3 n) {
-    vec3 sum=vec3(0.);
-    for(int i=0;i<int(lighting.fleet.w);++i) {
-        // Reject the whole rig before reading individual shadow matrices.
-        vec4 bounds=rigs[i].bounds;
-        vec3 delta=p-bounds.xyz;
-        if(dot(delta,delta)>=bounds.w*bounds.w) continue;
-        if(rigs[i].meta.y!=0) sum+=lanternLight(i,p,n);
-        else sum+=truckLight(i,p,n);
-    }
-    return sum;
-}
-
-// Shadowed vehicle lamps plus the workshop lamp and exhaust flames.
-vec3 localLight(vec3 p, vec3 n, bool shadowed) {
-    vec3 toLamp = lighting.lampPosition.xyz - p;
-    float d = length(toLamp);
-    vec3 l = toLamp / max(d, 1e-4);
-    float cone = smoothstep(0.34, 0.57, dot(-l, lighting.lampAxis.xyz));   // the shade's 70 degrees, softened
-    float r = d / lighting.lampPosition.w;
-    vec3 result = vehicleLight(p,n);
-    if (cone > 0.0 && dot(n, l) > 0.0) {
-        float visible = shadowed ? lampVisibility(p, n) : 1.0;
-        result += lighting.lampColor.rgb * toonStep(dot(n, l) / (1.0 + r * r)) * cone * visible;
-    }
-    for (int i = 0; i < lighting.counts.x && i < 8; ++i) {
-        vec3 toFlame = lighting.flamePosition[i].xyz - p;
-        float fd = length(toFlame);
-        float fr = fd / lighting.flamePosition[i].w;
-        float facing = dot(n, toFlame / max(fd, 1e-4));
-        result += lighting.flameColor[i].rgb * toonStep(max(facing, 0.0) / (1.0 + 2.0 * fr * fr));
-    }
-    return result;
-}
-
+vec3 vehicleLight(vec3 p,vec3 n) { return clusteredLight(p,n,false,true); }
+vec3 localLight(vec3 p,vec3 n,bool shadowed) { return clusteredLight(p,n,shadowed,false); }
 // Reserve a positive range above terrain for uninked plants. Scaling
 // distance as well as the offset keeps ~2 m precision nearby in FP16.
 const float plantRangeBase=128.;
@@ -793,4 +840,5 @@ vec3 waterLight(vec3 p,vec3 incident,vec3 n,float foam,vec4 hit,float tint,float
     vec3 reflected=mix(sky,hit.rgb,hit.a);
     return mix(mix(body,reflected,.09+.84*fresnel),vec3(.86,.95,.93)*diffuse,clamp(foam,0.,1.));
 }
+#endif
 #endif

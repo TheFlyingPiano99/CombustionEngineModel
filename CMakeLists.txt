@@ -148,7 +148,7 @@ if(ENGINE_VULKAN_VIEW)
     foreach(name IN ITEMS engine_scene.vert scenery.vert plant_shadow.frag engine_scene.frag xray_glass.frag character.vert character.frag
                           character_outline.vert character_outline.frag dust.frag fullscreen.vert motion_blur.frag
                           propeller_blur.vert propeller_blur.frag workshop_ui.vert workshop_ui.frag
-                          inventory.vert inventory.frag)
+                          inventory.vert inventory.frag forward_plus.comp)
         set(source "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/${name}")
         set(shader "${engine_shader_dir}/${name}.spv")
         add_custom_command(OUTPUT "${shader}" COMMAND "${ENGINE_GLSLC}" "${source}" -o "${shader}"
@@ -225,6 +225,12 @@ if(BUILD_TESTING)
     target_compile_definitions(fuel_composition_tests PRIVATE ENGINE_CHARACTER_MODEL="${ENGINE_CHARACTER_MODEL}")
     add_test(NAME fuel_composition COMMAND fuel_composition_tests)
     if(ENGINE_VULKAN_VIEW)
+        add_executable(forward_plus_tests tests/forward_plus_tests.cpp)
+        target_include_directories(forward_plus_tests PRIVATE src)
+        target_link_libraries(forward_plus_tests PRIVATE Vulkan::Vulkan raylib)
+        add_dependencies(forward_plus_tests engine_view_shaders)
+        add_test(NAME forward_plus COMMAND forward_plus_tests "${engine_shader_dir}/forward_plus.comp.spv")
+        set_tests_properties(forward_plus PROPERTIES SKIP_RETURN_CODE 77)
         add_executable(engine_scene_tests tests/engine_scene_tests.cpp)
         add_executable(terrain_cache_tests tests/terrain_cache_tests.cpp)
         target_link_libraries(terrain_cache_tests PRIVATE engine_scene)

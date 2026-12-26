@@ -4,6 +4,7 @@
 #include "world/terrain_lod.hpp"
 #include "world/world_clock.hpp"
 #include <algorithm>
+#include <any>
 #include <array>
 #include <cmath>
 #include <chrono>
@@ -337,7 +338,7 @@ public:
         const auto uv=tileUv(middle,center);
         const double metres=40075016.686*std::cos(std::clamp(center.latitude_deg,-85.,85.)*
                                                   std::numbers::pi/180.)/side;
-        constexpr double preload_m=1120.; // full 1.10x FPS headroom plus neighbour taps
+        constexpr double preload_m=1120.; // native mesh plus the recentering margin
         const int radius=std::min(6,int(std::ceil(preload_m/metres)));
         if(radius>1) {
             std::vector<std::pair<double,TileKey>> extra;
@@ -387,8 +388,7 @@ public:
     }
 
     // When the camera crosses a fine tile in less time than a normal
-    // fetch + mesh build, cover the moving corridor first. Do not rank
-    // thousands of distant footprints at every tile boundary.
+    // fetch + mesh build, cover the moving corridor first.
     bool fastFlight(Geodetic eye,double horizontal_m_s,bool active) const {
         const double metres=40075016.686*std::cos(std::clamp(eye.latitude_deg,-85.,85.)*
                                                   std::numbers::pi/180.)/tileSide(policy.localZoom);
@@ -442,38 +442,155 @@ public:
         return plan;
     }
 
-    // The full envelope also drives coastlines, transport, and roofs. Only
-    // refine DEMs inside the active bands; keep the horizon as a fallback.
-    // Measure to the whole observer tile, not its centre, so a walk within
-    // the same tile never needs another plan. Keep the vehicle lead strip.
-    std::vector<TileKey> elevationPlan(const std::vector<TileKey>& envelope,
-                                       terrain::Lod lod,bool moving) const {
-        if(envelope.empty() || envelope.front().zoom!=policy.localZoom || lod.step>=10)
-            return envelope;
-        const auto centre=envelope.front();
-        const int side=tileSide(centre.zoom);
-        const double width=40075016.686*std::cos(tileCenter(centre).latitude_deg*std::numbers::pi/180.)/side;
-        const float radius=std::min(float(policy.localRadius_m)*StreamPolicy::fadeScale,
-                                    float(width)*StreamPolicy::outerRadiusTiles);
-        const double regional=terrain::Lod::regional(radius,lod.preloadScale()).end+width;
-        const double fine=lod.fine_m()+lod.blend_m()+200.;
-        auto active=envelope;
-        std::erase_if(active,[&](TileKey key) {
-            if(key.zoom==centre.zoom && moving) return false;
-            if(key.zoom!=centre.zoom && key.zoom!=centre.zoom-2) return false;
-            const int span=1<<(centre.zoom-key.zoom);
-            const int dx=(span*key.x-centre.x+side+side/2)%side-side/2;
-            const int dy=span*key.y-centre.y;
-            const auto gap=[&](int d){return std::max({0,d-1,-d-span});};
-            return std::hypot(gap(dx),gap(dy))*width>(span==1 ? fine : regional);
-        });
-        return active;
-    }
-
     const StreamPolicy& settings() const { return policy; }
 
 private:
     StreamPolicy policy;
+};
+
+// The render windows are views, not cache expiration policies. Only inactive
+// payloads live here. Active payloads remain charged to the same budget while
+// pinned by a stream. No callbacks into streams while holding this lock.
+class TileMemory {
+public:
+    using Bytes=std::uint64_t;
+    static constexpr Bytes capacity=8ull*1024*1024*1024;
+    struct Camera {
+        Geodetic eye;
+        float east=0,north=0; // horizontal unit look direction, not travel direction
+        float halfFov=0;
+    };
+    explicit TileMemory(Bytes limit=capacity) : limit(limit),available(limit) {}
+    void observe(Camera view,std::optional<Bytes> workingSet={}) {
+        const std::scoped_lock lock(mutex);
+        if(camera.eye.latitude_deg!=view.eye.latitude_deg || camera.eye.longitude_deg!=view.eye.longitude_deg ||
+           camera.east!=view.east || camera.north!=view.north || camera.halfFov!=view.halfFov) {
+            camera=view;
+            stale=true;
+        }
+        // Account for meshes, the simulation and other process allocations.
+        // A sample alone never evicts anything. If the process is already
+        // over target, trade old bytes for new, not an entire neighbourhood.
+        if(workingSet) available=*workingSet>=limit ? used : used+std::min(limit-used,limit-*workingSet);
+    }
+    struct Stats { Bytes used,parked,reused,evicted; };
+    Stats stats() const { const std::scoped_lock lock(mutex); return {used,parked,reused,evicted}; }
+
+private:
+    template<class> friend class TileStream;
+    using Time=std::chrono::steady_clock::time_point;
+    struct Id {
+        const void* owner;
+        TileKey tile;
+        bool operator==(const Id&) const=default;
+    };
+    struct Hash {
+        std::size_t operator()(Id id) const {
+            return TileKeyHash{}(id.tile)^std::hash<const void*>{}(id.owner);
+        }
+    };
+    struct Entry {
+        std::any payload;
+        Time retry;
+        Bytes bytes;
+        Ecef centre;
+        double radius;
+    };
+    struct Victim {
+        Id id;
+        bool outside;
+        double distance;
+        bool operator<(const Victim& b) const {
+            if(outside!=b.outside) return !outside;
+            if(distance!=b.distance) return distance<b.distance;
+            return id.tile<b.id.tile;
+        }
+    };
+    mutable std::mutex mutex;
+    Camera camera{};
+    Bytes limit,available,used=0,parked=0,reused=0,evicted=0;
+    std::unordered_map<Id,Entry,Hash> inactive;
+    bool stale=true;
+    std::vector<Victim> order;
+
+    // ECEF chord distances wrap naturally at the date line. Use the near
+    // edge and guard the view cone by the tile radius, not just its centre.
+    void rank() {
+        order.clear();
+        order.reserve(inactive.size());
+        const LocalFrame frame({camera.eye.latitude_deg,camera.eye.longitude_deg,0});
+        const float sine=std::sin(camera.halfFov),cosine=std::cos(camera.halfFov);
+        for(const auto& [id,entry]:inactive) {
+            const auto p=frame.toLocal(entry.centre);
+            const double x=p.east_m,y=p.north_m,z=p.up_m;
+            const double along=x*camera.east+y*camera.north;
+            const double across=std::abs(x*camera.north-y*camera.east);
+            const bool outside=across*cosine-along*sine>entry.radius || along < -entry.radius;
+            order.push_back({id,outside,std::sqrt(x*x+y*y+z*z)-entry.radius});
+        }
+        std::make_heap(order.begin(),order.end());
+        stale=false;
+    }
+
+    // Only a successful decode can displace an old record. Count the
+    // replaced payload as free first, including disk-to-live refreshes.
+    bool replace(Bytes old,Bytes incoming) {
+        const std::scoped_lock lock(mutex);
+        if(incoming>limit-(used-parked-old)) return false;
+        const auto next=used-old+incoming;
+        const auto target=std::max(available,used-parked);
+        if(parked && next>target && incoming>old) {
+            if(stale) rank();
+            const auto release=std::min({next-target,incoming-old,parked});
+            const auto before=parked;
+            while(before-parked<release) {
+                std::pop_heap(order.begin(),order.end());
+                auto victim=inactive.extract(order.back().id);
+                order.pop_back();
+                parked-=victim.mapped().bytes;
+                used-=victim.mapped().bytes;
+                ++evicted;
+            }
+        }
+        used=used-old+incoming;
+        return true;
+    }
+
+    template<class Payload>
+    void park(Id id,Payload data,Time retry,Bytes cost) {
+        const auto at=tileCenter(id.tile);
+        const double radius=.72*40075016.686*std::cos(at.latitude_deg*std::numbers::pi/180.)/tileSide(id.tile.zoom);
+        const std::scoped_lock lock(mutex);
+        inactive.emplace(id,Entry{std::move(data),retry,cost,LocalFrame::toEcef(at),radius});
+        parked+=cost;
+        stale=true;
+    }
+    template<class Payload>
+    std::optional<Payload> lookup(Id id,Time* activate=nullptr) {
+        const std::scoped_lock lock(mutex);
+        const auto i=inactive.find(id);
+        if(i==inactive.end()) return {};
+        auto data=std::any_cast<Payload>(i->second.payload);
+        if(activate) {
+            ++reused;
+            *activate=i->second.retry;
+            parked-=i->second.bytes;
+            inactive.erase(i);
+            stale=true;
+        }
+        return data;
+    }
+    void detach(const void* owner,Bytes active) {
+        const std::scoped_lock lock(mutex);
+        used-=active;
+        std::erase_if(inactive,[&](const auto& pair) {
+            if(pair.first.owner!=owner) return false;
+            used-=pair.second.bytes;
+            parked-=pair.second.bytes;
+            return true;
+        });
+        stale=true;
+    }
 };
 
 // Network-backed tile cache. Requests are queued by the render/application
@@ -512,9 +629,43 @@ public:
             }
         }
     }
-    ~TileStream() { stop(); }
+    ~TileStream() {
+        stop();
+        if(memory) {
+            TileMemory::Bytes active=0;
+            for(const auto& [key,value]:cache) active+=measure(value);
+            memory->detach(this,active);
+        }
+    }
     TileStream(const TileStream&) = delete;
     TileStream& operator=(const TileStream&) = delete;
+
+    // Opt in before the first request. The chart and other non-terrain
+    // streams retain their independent, count-limited behaviour.
+    void useMemory(std::shared_ptr<TileMemory> pool,TileMemory::Bytes (*cost)(const Payload&)) {
+        const std::scoped_lock lock(mutex);
+        if(!pool || !cost || memory || !wanted.empty() || !cache.empty())
+            throw std::logic_error("Attach tile memory once, before streaming");
+        memory=std::move(pool);
+        measure=cost;
+    }
+
+    // A cached full map also supplies skyline footprints outside the GPU
+    // ground atlas, without scheduling a second download or redecoding it.
+    std::optional<Payload> resident(TileKey key) const {
+        const std::scoped_lock lock(mutex);
+        const auto it=cache.find(key);
+        if(it!=cache.end()) return it->second;
+        if(memory) return memory->lookup<Payload>({this,key});
+        return {};
+    }
+
+    // Include warm handles without marking them as delivered. One lock for
+    // a whole atlas handoff; callers only copy the immutable handles.
+    void forCached(auto visit) const {
+        const std::scoped_lock lock(mutex);
+        for(const auto& [key,value]:cache) visit(key,value);
+    }
 
     void request(const std::vector<TileKey>& tiles) {
         bool added = false;
@@ -523,7 +674,7 @@ public:
             const auto now = std::chrono::steady_clock::now();
             const bool hadBacklog=!requests.empty();
             for (const auto tile : tiles) {
-                wanted.insert(tile);
+                if(wanted.insert(tile).second) restore(tile);
                 if (!due(tile,now) || !queued.insert(tile).second) continue;
                 requests.push_back(tile);
                 added = true;
@@ -585,6 +736,7 @@ public:
     void rejectDelivery(TileKey tile) {
         const std::scoped_lock lock(mutex);
         if(!delivered.erase(tile)) return;
+        if(memory) memory->replace(measure(cache.at(tile)),0);
         cache.erase(tile);
         if(wanted.contains(tile))
             retryAfter[tile]=std::chrono::steady_clock::now()+retryDelay;
@@ -605,6 +757,15 @@ public:
     }
 
 private:
+    void restore(TileKey tile) {
+        if(!memory || cache.contains(tile)) return;
+        TileMemory::Time retry{};
+        if(auto data=memory->lookup<Payload>({this,tile},&retry)) {
+            cache.emplace(tile,std::move(*data));
+            if(retry!=TileMemory::Time{}) retryAfter[tile]=retry;
+        }
+    }
+
     bool due(TileKey tile,std::chrono::steady_clock::time_point now) const {
         if(inFlight.contains(tile)) return false;
         // An offline fallback is usable while awaiting an online retry.
@@ -615,8 +776,8 @@ private:
     // Obsolete transfers stop cooperatively. Remove their flight records
     // before signalling: a rapid A -> B -> A can immediately request A
     // again, and the original worker no longer owns that tile.
-    // Optional warm envelope: drop delivery state on demotion, but a
-    // promotion in the same neighbourhood can reuse the decoded payload.
+    // Warm handles are needed by another atlas but do not need downloads.
+    // Inactive handles outside both windows move to shared RAM, if enabled.
     void setWindow(const std::vector<TileKey>& tiles,const std::vector<TileKey>& warm,bool schedule) {
         const std::unordered_set<TileKey, TileKeyHash> next(tiles.begin(), tiles.end());
         const std::unordered_set<TileKey, TileKeyHash> envelope(warm.begin(),warm.end());
@@ -629,18 +790,27 @@ private:
                 retired.push_back(job.second);
                 return true;
             });
-            std::erase_if(retryAfter, [&](const auto& entry) {
-                return !next.contains(entry.first) && !(envelope.contains(entry.first) && cache.contains(entry.first));
-            });
             std::erase_if(cache, [&](const auto& entry) {
-                return !next.contains(entry.first) && !envelope.contains(entry.first);
+                const auto key=entry.first;
+                if(next.contains(key) || envelope.contains(key)) return false;
+                if(memory) {
+                    const auto it=retryAfter.find(key);
+                    memory->park({this,key},entry.second,it==retryAfter.end() ? TileMemory::Time{} : it->second,
+                                 measure(entry.second));
+                }
+                return true;
+            });
+            std::erase_if(retryAfter, [&](const auto& entry) {
+                return !next.contains(entry.first) && !cache.contains(entry.first);
             });
             std::erase_if(delivered, [&next](const TileKey& tile) { return !next.contains(tile); });
+            if(memory) for(auto tile:warm) restore(tile);
             const auto now=std::chrono::steady_clock::now();
             requests.clear();
             const auto prior=std::move(queued);
             queued.clear();
             for(auto tile:tiles) {
+                restore(tile);
                 const bool enqueue=schedule ? due(tile,now) : prior.contains(tile);
                 if(enqueue && queued.insert(tile).second) requests.push_back(tile);
             }
@@ -698,10 +868,14 @@ private:
             inFlight.erase(tile);
             if (!received) retryAfter[tile] = std::chrono::steady_clock::now() + retryDelay;
             if (received || restored) {
+                if(memory && !memory->replace(cache.contains(tile) ? measure(cache.at(tile)) : 0,measure(payload))) {
+                    retryAfter[tile]=std::chrono::steady_clock::now()+retryDelay;
+                    continue;
+                }
                 if(received) retryAfter.erase(tile);
                 delivered.erase(tile);
                 cache[tile] = std::move(payload);
-                while (cache.size() > maxCached) {
+                while (!memory && cache.size() > maxCached) {
                     const auto evicted = cache.begin()->first;
                     delivered.erase(evicted);
                     cache.erase(cache.begin());
@@ -724,6 +898,8 @@ private:
     Fetcher fallback;
     std::chrono::milliseconds retryDelay;
     std::size_t maxCached;
+    std::shared_ptr<TileMemory> memory;
+    TileMemory::Bytes (*measure)(const Payload&)=nullptr;
     bool stopRequested = false;
     std::deque<TileKey> requests;
     std::unordered_set<TileKey, TileKeyHash> queued;

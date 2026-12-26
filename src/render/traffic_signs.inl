@@ -186,7 +186,7 @@ void EngineScene::buildSigns() {
 
 void EngineScene::selectSigns(Vector3 eye,const view_settings::Scenery& ranges) {
     const float detailed=ranges.transition(160)*unitsPerMeter;
-    const float reach=std::min(localRadius,std::max(detailed,1800*ranges.quality*unitsPerMeter));
+    const float reach=std::min(localRadius,std::max(detailed,1800*unitsPerMeter));
     for(const auto& item:roadSigns) {
         const auto p=item.positionAngle;
         const float d=Vector3DistanceSqr(eye,{p.x,p.y,p.z});

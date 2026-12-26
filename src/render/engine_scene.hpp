@@ -203,7 +203,6 @@ public:
     void evictTerrainTiles(const std::vector<world::TileKey>& visible);
     void setTerrainLod(int lod);
     void setRoadSlopeLimit(bool enabled);
-    void setTerrainQuality(float quality);
     void setTerrainBase(float base_m);
     // Returns the best currently streamed ground height in local scene units.
     // Inside the grid, gaps use parent data or interpolated neighbours.
@@ -263,9 +262,10 @@ public:
     static constexpr float trafficClose_m=24;
     struct TrafficModel {
         std::vector<EngineSceneVertex> body,wheel,panes;
+        std::array<Car::Bulb,8> bulbs;
     };
     using TrafficModels=std::array<TrafficModel,2*trafficDesigns>;
-    static const TrafficModels& trafficModels();
+    static const TrafficModels& trafficCarModels();
     struct TrafficDraw {
         Instance body;
         std::array<Instance,4> wheels;
@@ -545,6 +545,7 @@ public:
         bool lantern=false;
         uint32_t count=0;
         std::array<ShadowBeam,8> faces{};
+        float shadowStrength=1;
         uint32_t layer() const { return uint32_t(faces.front().shadowTile.w); }
     };
     /*
@@ -553,22 +554,30 @@ public:
         outlets, the individual vehicle lamps and the hall bounds.
     */
     struct Lighting {
+        // Camera cutoffs only; beam lengths and physical falloff stay local.
+        static constexpr float drawScale=4.f;
+        static constexpr float trafficDistance_m=48*drawScale;
+        static constexpr float lanternShadow_m=120,workshopShadow_m=80;
+        static constexpr float lanternDistance_m=lanternShadow_m*drawScale;
+        static constexpr float workshopDistance_m=workshopShadow_m*drawScale;
+        static float rangeFade(float distance,float limit) {
+            return std::clamp((limit-distance)/(.2f*limit),0.f,1.f);
+        }
         PointLight lamp;
         Vector3 lampAxis{0, 0, -1};
+        float lampShadow=0;
         Vector3 lightDirection{0, 0, 1}; // Sun by day, Moon at night
         world::RoomLighting rooms{};
         Vector3 skyColor{0.62f, 0.62f, 0.60f};
         Vector3 ambient{0.30f, 0.32f, 0.36f};
         std::vector<PointLight> flames;
-        std::vector<VehicleLights> vehicles;
-        // Ambient beams use the existing light cones, without shadow maps.
-        static constexpr size_t maxTrafficLights=2;
-        std::vector<VehicleLights> traffic;
+        // Only the first group needs atlas space or caster selection.
+        std::vector<VehicleLights> vehicles,unshadowed;
         void addVehicle(VehicleLights rig);
+        void addTraffic(const traffic::Pose& car,Vector3 eye);
         uint32_t vehicleLayerCount() const { return vehicles.empty() ? 0u : vehicles.back().layer()+1; }
         Vector3 hallMin{}, hallMax{};
     };
-    static constexpr std::size_t maxFlameLights = 8;
     const Lighting& getLighting() const { return lighting; }
     // The vertices from here on cast the lamp's shadow; those before are the lamp itself.
     std::size_t getShadowCasterStart() const { return shadowCasterStart; }
@@ -671,7 +680,7 @@ private:
     const Launch& launchAt(size_t id) const { return id==activeLaunch ? boat : *launches[id].parked; }
     Car& truckAt(size_t id) { return id==activeTruck ? truck : *fleet[id].parked; }
     const Car& truckAt(size_t id) const { return id==activeTruck ? truck : *fleet[id].parked; }
-    void collectTruckLights(const Car& t,bool ambient=false);
+    void collectTruckLights(const Car& t,float shadowStrength);
     void buildTruck(std::vector<EngineSceneVertex>& mesh,const Car& t,std::vector<EngineSceneVertex>& panes,bool portrait=false);
     bool boatInMeshRange(Vector3 eye,const Launch& b) const;
     bool boatInMeshRange(Vector3 eye) const { return boatInMeshRange(eye,boat); }
@@ -1097,7 +1106,7 @@ private:
     bool terrainMeshDirty = true;
     bool limitRoadSlope = false;
     int terrainLod = 0;
-    terrain::Lod terrainDetail;
+    static constexpr terrain::Lod terrainDetail{};
     int terrainAltitudeBand = 0;
     bool planetOverview = false;
     // One reusable back buffer. Only the worker touches it between launch

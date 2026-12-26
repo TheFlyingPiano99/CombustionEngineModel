@@ -18,11 +18,11 @@ struct AerialTile {
 using AerialData=std::shared_ptr<const AerialTile>;
 using AerialWindow=std::array<AerialData,AerialTile::count>;
 
-inline std::vector<TileKey> aerialPlan(Geodetic eye,double altitude,terrain::Lod lod={}) {
+inline std::vector<TileKey> aerialPlan(Geodetic eye,double altitude) {
     std::vector<TileKey> result;
     if(altitude<=0) return result;
     for(const int z:{3,6,9}) {
-        if((z==9 && altitude>250000*lod.preloadScale()) || (z==6 && altitude>2500000*lod.preloadScale())) break;
+        if((z==9 && altitude>262500) || (z==6 && altitude>2625000)) break;
         const int side=tileSide(z),radius=z==9 ? 3 : z==6 ? 2 : 4;
         const auto centre=tileFor(eye,z);
         const auto uv=tileUv(centre,eye);

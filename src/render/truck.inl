@@ -211,10 +211,10 @@ static Vector3 lensTint(Car::Lamp kind) {
     return {1,.023f,.009f};
 }
 
-void EngineScene::collectTruckLights(const Car& t,bool ambient) {
-    const auto attitude=truckAttitude(t);
-    VehicleLights rig{meters(t.x,t.y,t.body.z)};
-    for(const auto& bulb:t.bulbs) {
+static EngineScene::VehicleLights carLights(Vector3 center,Matrix attitude,std::span<const Car::Bulb> bulbs,
+                                            float shadowStrength) {
+    EngineScene::VehicleLights rig{center};
+    for(const auto& bulb:bulbs) {
         if(bulb.light<.003f) continue;
         const bool front=bulb.kind==Car::Lamp::head;
         const bool reverse=bulb.kind==Car::Lamp::reverse;
@@ -232,8 +232,12 @@ void EngineScene::collectTruckLights(const Car& t,bool ambient) {
             Vector3Scale(lensTint(bulb.kind),intensity*bulb.light),reach,
             (front?29.f:reverse?50.f:65.f)*DEG2RAD,front,{}};
     }
-    if(ambient) lighting.traffic.push_back(rig);
-    else lighting.addVehicle(rig);
+    rig.shadowStrength=shadowStrength;
+    return rig;
+}
+
+void EngineScene::collectTruckLights(const Car& t,float shadowStrength) {
+    lighting.addVehicle(carLights(meters(t.x,t.y,t.body.z),truckAttitude(t),t.bulbs,shadowStrength));
 }
 
 void EngineScene::buildTruck(Mesh& mesh,const Car& t,Mesh& panes,bool portrait) {

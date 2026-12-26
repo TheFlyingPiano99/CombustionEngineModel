@@ -181,10 +181,9 @@ void EngineScene::buildNativeTerrain(float radius) {
                             if(map->ocean[int((v-std::floor(v))*dim)*dim+int((u-std::floor(u))*dim)]) z=0;
                         }
                         z=(z-datum)*unitsPerMeter;
-                        const float dz=z-observer.z;
-                        if(dx*dx+dy*dy+dz*dz>radius*radius &&
+                        if(dx*dx+dy*dy>radius*radius &&
                            terrain::coreDistance_m((p.x-gridCenter.x)/unitsPerMeter,(p.y-gridCenter.y)/unitsPerMeter,
-                                                   dz/unitsPerMeter)>terrain::Lod::core_m) z=world::missingElevation;
+                                                   0)>terrain::Lod::core_m) z=world::missingElevation;
                     } else z=world::missingElevation;
                     const float s=gx-int(gx),t=gy-int(gy);
                     const auto coarse=[&] {

@@ -136,70 +136,151 @@ void EngineScene::updateRoadTraffic(float seconds) {
     }
 }
 
-void EngineScene::buildTraffic(Mesh& mesh) {
+// Bake each coach and a single outward-facing wheel once, not once per
+// car per frame. The road version omits subpixel trim and interior hardware.
+const EngineScene::TrafficModels& EngineScene::trafficCarModels() {
+    static const auto assets=[] {
+        TrafficModels result;
+        auto jig=std::make_unique<Car>();
+        for(int i=0;i<int(result.size());++i) {
+            const bool light=i>=trafficDesigns;
+            const auto& c=garage::catalogue[1+i%trafficDesigns];
+            jig->configureChassis({c.model,c.body,c.wings});
+            auto& out=result[i];
+            out.bulbs=jig->bulbs;
+            if(light) {
+                Passenger road(c,true);
+                out.body=std::move(road.body);
+                out.panes=std::move(road.panes);
+            } else {
+                const auto& coach=Passenger::stock(c.model);
+                out.body=coach.body;
+                out.panes=coach.panes;
+            }
+            Passenger::paint(out.body,0,*jig);
+            Passenger::controls(out.body,*jig,light);
+            for(float x:{-.5f*c.wheelbase,.5f*c.wheelbase})
+                tube(out.body,{x,-.5f*c.track,jig->rideRadius()},{x,.5f*c.track,jig->rideRadius()},
+                     .035f,.035f,Coachwork::iron,false,6);
+            for(const auto& bulb:jig->bulbs) {
+                const bool head=bulb.kind==Car::Lamp::head;
+                const float sign=head ? 1.f : -1.f,r=head ? .099f : .036f;
+                const auto at=[&](float d) {return Vector3{bulb.lens[0]-sign*d,bulb.lens[1],bulb.lens[2]};};
+                const int n=light ? 8 : 18;
+                tube(out.body,at(head ? .16f : .07f),at(.026f),.44f*r,r,Coachwork::iron,true,n);
+                tube(out.body,at(.026f),at(.012f),r,r,Passenger::nickel,true,n);
+                const auto rgb=lensTint(bulb.kind);
+                // The traffic vertex pass supplies the live emissive values.
+                const float mask=head ? -30.f : bulb.kind==Car::Lamp::tail ? -31.f :
+                                 bulb.kind==Car::Lamp::stop ? -32.f : -33.f;
+                tube(out.body,at(.012f),at(0),.88f*r,.88f*r,{rgb.x,rgb.y,rgb.z,mask},true,n);
+            }
+            Passenger::wheel(out.wheel,*jig,jig->axles[0].wheels[0],1,{.056f,.053f,.049f,0},light);
+            for(auto* mesh:{&out.body,&out.wheel,&out.panes})
+                for(auto& v:*mesh) v.position=Vector3Scale(v.position,unitsPerMeter);
+        }
+        return result;
+    }();
+    return assets;
+}
+
+EngineScene::TrafficDraw EngineScene::trafficDraw(const traffic::Pose& car,Vector3 eye,Vector3 forward,
+                                                  float coneCos,const std::array<float,4>& stroke) {
+    const auto& c=car.spec();
+    const auto origin=meters(car.p.x,car.p.y,car.z);
+    const auto delta=Vector3Subtract(origin,eye);
+    const float distance=Vector3Length(delta);
+    const float yaw=std::atan2(car.forward.y,car.forward.x);
+    const auto tilt=MatrixMultiply(MatrixRotateX(car.roll),MatrixRotateY(-car.pitch));
+    const auto attitude=MatrixMultiply(tilt,MatrixRotateZ(yaw));
+    TrafficDraw draw;
+    draw.model=int(car.model)-1+(distance<trafficClose_m*unitsPerMeter ? 0 : trafficDesigns);
+    // Keep off-screen bodies for shadow casters, but not the colour pass.
+    draw.visible=Vector3DotProduct(delta,forward)>=distance*coneCos-3.2f*unitsPerMeter;
+    draw.body={{origin.x,origin.y,origin.z,float(int(car.lights)+2*int(car.braking))},
+               QuaternionFromMatrix(attitude)};
+    const auto spin=MatrixRotateY(car.spin);
+    for(int axle=0;axle<2;++axle) {
+        const float x=(axle ? -.5f : .5f)*c.wheelbase;
+        const auto turn=MatrixMultiply(spin,MatrixRotateZ(axle ? 0.f : car.steer));
+        const auto wheel=MatrixMultiply(turn,attitude);
+        for(int side=0;side<2;++side) {
+            const int i=2*axle+side;
+            const float y=(side ? -.5f : .5f)*c.track;
+            const auto p=Vector3Add(origin,Vector3Transform(meters(x,y,c.radius-.018f+stroke[i]),attitude));
+            // Turn the same wheel outward before applying the common spin.
+            const auto q=QuaternionFromMatrix(side ? MatrixMultiply(MatrixRotateZ(PI),wheel) : wheel);
+            draw.wheels[i]={{p.x,p.y,p.z,0},q};
+        }
+    }
+    return draw;
+}
+
+void EngineScene::Lighting::addTraffic(const traffic::Pose& car,Vector3 eye) {
+    if(!car.lights && !car.braking) return;
+    const auto pos=meters(car.p.x,car.p.y,car.z);
+    constexpr float range=trafficDistance_m*unitsPerMeter;
+    if(Vector3DistanceSqr(eye,pos)>=range*range) return;
+    // Reuse the lens layout; never configure a chassis per moving light.
+    auto bulbs=trafficCarModels()[int(car.model)-1].bulbs;
+    for(auto& bulb:bulbs)
+        bulb.light=bulb.kind==Car::Lamp::stop ? float(car.braking) : float(car.lights && bulb.kind!=Car::Lamp::reverse);
+    const auto tilt=MatrixMultiply(MatrixRotateX(car.roll),MatrixRotateY(-car.pitch));
+    const auto attitude=MatrixMultiply(tilt,MatrixRotateZ(std::atan2(car.forward.y,car.forward.x)));
+    addVehicle(carLights(pos,attitude,bulbs,0.f));
+}
+
+void EngineScene::buildTraffic() {
     if(trafficPoses.empty() && captures[sevenCard-hangarCard]) return;
     if(!trafficProxy) trafficProxy=std::make_unique<Car>();
     auto& t=*trafficProxy;
-    Mesh panes;
-    // Bake three separate front/side/rear silhouettes with real lamp masks.
     for(int k=sevenCard;k<=saloonCard;++k) if(!captures[k-hangarCard]) {
         const auto& c=garage::catalogue[1+k-sevenCard];
         t.configureChassis({c.model,c.body,c.wings});
-        t.x=t.y=t.heading=t.body.z=t.body.pitch=t.body.roll=0;
+        // Capture in axle-midpoint coordinates, not the parked car's
+        // hangar pose or the last light rig's pose. The instance supplies yaw.
+        t.x=t.y=t.heading=0;
+        t.body.z=t.body.pitch=t.body.roll=0;
         for(auto& axle:t.axles) for(auto& wheel:axle.wheels) {
             wheel.hubZ=t.rideRadius();
             wheel.tire.compression=.018f;
         }
-        Mesh portrait;
+        Mesh portrait,panes;
         buildTruck(portrait,t,panes,true);
         capture(SceneryLod(k),portrait);
     }
-    int beams=0;
+    constexpr float u=unitsPerMeter;
     for(const auto& car:trafficPoses) {
+        lighting.addTraffic(car,observer);
         if(car.card) continue;
+        const float d2=Vector3DistanceSqr(observer,meters(car.p.x,car.p.y,car.z));
         const auto& c=car.spec();
-        t.configureChassis({c.model,c.body,c.wings});
-        t.x=car.p.x;
-        t.y=car.p.y;
-        t.heading=std::atan2(car.forward.y,car.forward.x);
-        t.body.z=car.z;
-        t.body.pitch=car.pitch;
-        t.body.roll=car.roll;
-        t.speed=car.speed;
-        t.rpm=car.rpm;
-        t.volts=6.4f;
-        t.axles[0].steeringAngle_rad=car.steer;
-        for(int a=0;a<2;++a) for(int i=0;i<2;++i) {
-            auto& wheel=t.axles[a].wheels[i];
-            wheel.spin=car.spin;
-            wheel.steer=a ? 0 : car.steer;
-            wheel.tire.compression=.018f;
-            const float x=t.axleX(a),y=t.axles[a].lateral(i);
-            const auto p=Vector2Add(car.p,Vector2Rotate({x,y},t.heading));
-            const auto ground=streets.contact(p,unitsPerMeter);
-            const float stroke=ground ? ground->height-car.z-x*car.pitch-y*car.roll : 0;
-            wheel.hubZ=t.rideRadius()+std::clamp(stroke,-.09f,.09f);
+        std::array<float,4> stroke{};
+        // Only the close mesh needs four extra triangle-contact queries.
+        if(d2<trafficClose_m*trafficClose_m*u*u) for(int i=0;i<4;++i) {
+            const float x=(i<2 ? .5f : -.5f)*c.wheelbase,y=(i%2 ? -.5f : .5f)*c.track;
+            const auto p=Vector2Add(car.p,{x*car.forward.x-y*car.forward.y,x*car.forward.y+y*car.forward.x});
+            if(const auto ground=streets.contact(p,u))
+                stroke[i]=std::clamp(ground->height-car.z-x*car.pitch-y*car.roll,-.09f,.09f);
         }
-        for(auto& bulb:t.bulbs)
-            bulb.light=bulb.kind==Car::Lamp::stop ? float(car.braking) :
-                       bulb.kind==Car::Lamp::reverse ? 0.f : float(car.lights);
-        if(car.lights && beams<2 && Vector3Distance(observer,meters(t.x,t.y,t.body.z))<48*unitsPerMeter) {
-            collectTruckLights(t);
-            ++beams;
+        const auto& draw=trafficDraws.emplace_back(trafficDraw(car,observer,trafficForward,trafficConeCos,stroke));
+        if(draw.visible) {
+            // Keep the few transparent window quads in the sorted glass pass.
+            const auto p=draw.body.positionAngle;
+            for(auto pane:trafficCarModels()[draw.model].panes) {
+                pane.position=Vector3Add({p.x,p.y,p.z},Vector3RotateByQuaternion(pane.position,draw.body.sizeTint));
+                pane.normal=Vector3RotateByQuaternion(pane.normal,draw.body.sizeTint);
+                truckGlass.push_back(pane);
+            }
         }
-        buildTruck(mesh,t,panes);
-        truckGlass.insert(truckGlass.end(),panes.begin(),panes.end());
     }
-    truckEnd=mesh.size();
 }
 
-bool EngineScene::selectTrafficCards(Vector3 eye,float reach) {
-    bool changed=false,resized=false;
+void EngineScene::selectTrafficCards(Vector3 eye,float reach) {
     for(int k=sevenCard;k<=saloonCard;++k) {
         auto& batch=batches[k];
-        const auto previousSize=batch.size();
+        batch.clear();
         const auto& src=captures[k-hangarCard];
-        size_t count=0;
         if(src && !planetOverview) for(const auto& car:trafficPoses) {
             if(!car.card || int(car.model)!=k-sevenCard+1) continue;
             const auto pos=meters(car.p.x,car.p.y,car.z);
@@ -215,16 +296,7 @@ bool EngineScene::selectTrafficCards(Vector3 eye,float reach) {
             const float address=float(ring==3 ? -frame : frame);
             const float light=car.lights || (car.braking && Vector2DotProduct(car.forward,
                 {eye.x-pos.x,eye.y-pos.y})<0) ? 1.f : 0.f;
-            if(count==batch.size()) batch.emplace_back();
-            auto& item=batch[count++];
-            const auto old=item.positionAngle;
-            changed|=old.x!=p.x || old.y!=p.y || old.z!=p.z || old.w!=yaw ||
-                     item.sizeTint.z!=light || item.sizeTint.w!=address;
-            item={{p.x,p.y,p.z,yaw},{src->radius,height,light,address}};
+            batch.push_back({{p.x,p.y,p.z,yaw},{src->radius,height,light,address}});
         }
-        resized|=previousSize!=count;
-        batch.resize(count);
     }
-    if(changed || resized) ++trafficGeneration;
-    return resized;
 }

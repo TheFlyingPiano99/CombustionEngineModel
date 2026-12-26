@@ -35,6 +35,7 @@
 #include "audio/radio_http.hpp"
 #include "world/planet_world.hpp"
 #include "world/terrain_cache.hpp"
+#include "world/terrain_memory.hpp"
 #include "world/weather_service.hpp"
 #include <future>
 
@@ -766,6 +767,12 @@ int main(int argc, char** argv) {
         world::TileStream<world::DepthData> depths([&terrainCache](auto key,auto& out,std::stop_token stop) {
             return downloadDepth(key,out,stop,&terrainCache);
         },4,2);
+        auto tileMemory=std::make_shared<world::TileMemory>();
+        elevationTiles.useMemory(tileMemory,world::residency::cost);
+        maps.useMemory(tileMemory,world::residency::cost);
+        outlines.useMemory(tileMemory,world::residency::cost);
+        depths.useMemory(tileMemory,world::residency::cost);
+        globe.useMemory(tileMemory,world::residency::cost);
         std::vector<world::TileKey> depthKeys;
         world::DepthWindow depthWindow{};
         std::vector<world::TileKey> mapKeys;
@@ -774,8 +781,7 @@ int main(int argc, char** argv) {
         world::HorizonWindow horizonWindow{};
         std::vector<world::TileKey> previousVisibleTerrain;
         std::vector<world::TileKey> elevationKeys;
-        int plannedStep=-1;
-        bool plannedLead=false;
+        bool planned=false;
         std::chrono::steady_clock::time_point nextPoll{},nextRetry{};
         world::Geodetic lastPoll{};
         double lastHeight=0;
@@ -788,12 +794,10 @@ int main(int argc, char** argv) {
             const double terrainDistance_m=view.distance_m;
             const bool space=view.space;
             const bool fast=!space && ahead && tilePlanner.fastFlight(eye,view.speed_m_s,wasFast);
-            const bool modeChanged=space!=wasSpace || fast!=wasFast || plannedStep<0;
-            const auto lod=view.lod;
+            const bool modeChanged=space!=wasSpace || fast!=wasFast || !planned;
             const auto frameTime=std::chrono::steady_clock::now();
-            // Batch completions. A fast flight, teleport, change of detail
-            // band or return from orbit must not wait for the next poll.
-            if(frameTime<nextPoll && !modeChanged && lod.step==plannedStep &&
+            // Fast flight, teleports and returns from orbit bypass batching.
+            if(frameTime<nextPoll && !modeChanged &&
                std::abs(eye.latitude_deg-lastPoll.latitude_deg)<.0008 &&
                std::abs(eye.longitude_deg-lastPoll.longitude_deg)<.0008 &&
                std::abs(terrainDistance_m-lastHeight)<80) return;
@@ -805,9 +809,20 @@ int main(int argc, char** argv) {
             nextPoll=frameTime+std::chrono::milliseconds(ahead ? 50 : 100);
             const bool retry=frameTime>=nextRetry;
             if(retry) nextRetry=frameTime+std::chrono::seconds(1);
+            std::optional<world::TileMemory::Bytes> workingSet;
+            if(retry) if(const auto mib=gui.frameMonitor.stats().residentMiB)
+                workingSet=world::TileMemory::Bytes(*mib*1024*1024);
+            tileMemory->observe(view.camera,workingSet);
+            if(retry && gui.frameMonitor.debug) {
+                const auto stats=tileMemory->stats();
+                constexpr double mib=1024.*1024.;
+                std::fprintf(stderr,"[terrain] %.1f MiB active, %.1f MiB retained | %llu reuses, %llu evictions total\n",
+                    (stats.used-stats.parked)/mib,stats.parked/mib,
+                    static_cast<unsigned long long>(stats.reused),static_cast<unsigned long long>(stats.evicted));
+            }
             if((jump || modeChanged || frameTime>=nextAerial) && (view.aerialAltitude_m>0 || !aerialKeys.empty())) {
                 nextAerial=frameTime+std::chrono::milliseconds(200);
-                auto keys=world::aerialPlan(eye,view.aerialAltitude_m,lod);
+                auto keys=world::aerialPlan(eye,view.aerialAltitude_m);
                 if(keys!=aerialKeys) {
                     globe.retarget(keys);
                     for(auto& tile:aerial)
@@ -819,33 +834,16 @@ int main(int argc, char** argv) {
                 engineView->setAerialWindow(aerial);
             }
             const double localRadius = tilePlanner.settings().localRadius_m;
-            auto transit=fast ? tilePlanner.transitTiles(eye,*ahead) : world::TileStreamPlanner::Transit{};
-            auto visibleTerrain = space ? std::vector<world::TileKey>{} : fast ? std::move(transit.elevation) :
+            auto visibleTerrain = space ? std::vector<world::TileKey>{} :
                 tilePlanner.streamTiles(eye,std::min(localRadius,terrainDistance_m),ahead);
-            if(terrainDistance_m>5000 && !visibleTerrain.empty()) {
-                // Keep the z15 address as the common origin of every UV,
-                // but don't stream the dense vehicle grid from high up.
-                const auto centre=visibleTerrain.front();
-                std::erase_if(visibleTerrain,[&](auto k){return k.zoom==centre.zoom && k!=centre;});
-            }
-            const float buildingRange=view.buildingRange_m;
-            const bool roofs=buildingRange>0 && !space && !fast;
-            const float range=fast || terrainDistance_m>buildingRange+10000 ? 0.f : buildingRange;
-            const bool moved=modeChanged || visibleTerrain!=previousVisibleTerrain;
-            const bool replan=moved || lod.step!=plannedStep || plannedLead!=ahead.has_value();
+            const float range=view.buildingRange_m;
+            const bool roofs=range>0 && !space;
+            const bool replan=modeChanged || visibleTerrain!=previousVisibleTerrain;
+            const auto transit=fast && replan ? tilePlanner.transitTiles(eye,*ahead) : world::TileStreamPlanner::Transit{};
             if(replan) {
-                plannedStep=lod.step;
-                plannedLead=ahead.has_value();
-                auto active=fast ? visibleTerrain : tilePlanner.elevationPlan(visibleTerrain,lod,plannedLead);
-                // Don't drop the only available height source during a
-                // downgrade if its lower-resolution replacement is late.
-                for(auto key:elevationKeys) {
-                    if(key.zoom<tilePlanner.settings().localZoom-2 ||
-                       std::ranges::find(active,key)!=active.end() ||
-                       std::ranges::find(visibleTerrain,key)==visibleTerrain.end()) continue;
-                    if(elevationTiles.get(key) && !elevationTiles.get({key.zoom-2,key.x/4,key.y/4}))
-                        active.push_back(key);
-                }
+                planned=true;
+                auto active=visibleTerrain;
+                world::residency::includeFine(active,elevationTiles);
                 // Keep the dock datum available even if the player flies away immediately.
                 if(!space && !engineView->terrainCalibrated()) {
                     const auto dock=world::tileFor(engineView->terrainOrigin(),tilePlanner.settings().localZoom);
@@ -857,28 +855,21 @@ int main(int argc, char** argv) {
                 // necessarily the tile most likely to arrive before we pass.
                 engineView->evictTerrainTiles(elevationKeys);
                 auto priority=elevationKeys;
-                if(fast) {
-                    // Start with the broad coverage corridor, then the
-                    // current native tile, before neighbouring parents.
-                    const auto end=std::find_if(priority.begin()+1,priority.end(),[&](auto key) {
-                        return key.zoom!=tilePlanner.settings().localZoom-4;
-                    });
-                    std::rotate(priority.begin(),priority.begin()+1,end);
-                } else if(priority.size()>2) {
+                if(fast) world::residency::prioritize(priority,transit.elevation);
+                else if(priority.size()>2) {
                     const auto broad=world::tileFor(eye,tilePlanner.settings().localZoom-4);
                     const auto it=std::find(priority.begin()+2,priority.end(),broad);
                     if(it!=priority.end()) std::rotate(priority.begin()+2,it,it+1);
                 }
-                elevationTiles.retarget(priority,visibleTerrain);
+                elevationTiles.retarget(priority);
             }
-            const bool mapChanged=modeChanged || range!=plannedRange || roofs!=plannedRoofs ||
-                                  (fast ? transit.ground!=mapKeys : moved);
+            const bool mapChanged=replan || range!=plannedRange || roofs!=plannedRoofs;
             if (mapChanged) {
                 plannedRange=range;
                 plannedRoofs=roofs;
-                auto plan=fast ? world::MapPlan{std::move(transit.ground),{}} :
-                    world::planMaps(visibleTerrain,eye,ahead,range,roofs);
+                auto plan=world::planMaps(visibleTerrain,eye,ahead,range,roofs);
                 mapKeys=std::move(plan.local);
+                if(fast) world::residency::prioritize(mapKeys,transit.ground);
                 depthKeys.clear();
                 for(auto key:mapKeys) if(key.zoom==tilePlanner.settings().localZoom-2) {
                     const auto parent=world::DepthTile::parent(key);
@@ -887,35 +878,13 @@ int main(int argc, char** argv) {
                 depths.retarget(depthKeys);
                 for(auto& d:depthWindow)
                     if(d && std::ranges::find(depthKeys,d->key)==depthKeys.end()) d.reset();
-                maps.retarget(mapKeys);
+                skylineKeys=world::residency::handoff(maps,outlines,mapKeys,plan.skyline,skyline);
+                nextOutlines={};
                 const auto local=[&](auto key){return std::ranges::find(mapKeys,key)!=mapKeys.end();};
-                const std::unordered_set<world::TileKey,world::TileKeyHash> distant(plan.skyline.begin(),plan.skyline.end());
-                // Retain full-resolution footprints across stream handoffs,
-                // with a parent fallback only until each child arrives.
-                const auto evict=[&](world::MapData& tile) {
-                    if(tile && !distant.contains(tile->key) && !local(tile->key)) tile.reset();
-                };
-                for(auto& slot:skyline) {
-                    evict(slot.parent);
-                    for(auto& child:slot.children) evict(child);
-                }
-                for(auto* window:{&mapWindow,&buildingWindow}) {
-                    for(auto& tile:*window) if(tile && !local(tile->key)) {
-                        if(distant.contains(tile->key))
-                            world::footprintSlot(skyline,tile->key)=std::make_shared<world::MapTile>(
-                                world::MapTile{.key=tile->key,.cover={},.buildings=tile->buildings});
-                        tile.reset();
-                    }
-                }
-                for(auto& tile:horizonWindow) if(tile && !local(tile->key)) tile.reset();
-                skylineKeys.clear();
-                for(auto key:plan.skyline) {
-                    const auto& proxy=world::footprintSlot(skyline,key);
-                    if(!proxy || proxy->key!=key) skylineKeys.push_back(key);
-                }
-                outlines.retarget(skylineKeys);
+                for(auto* window:{&mapWindow,&buildingWindow,&horizonWindow})
+                    for(auto& tile:*window) if(tile && !local(tile->key)) tile.reset();
             }
-            if(moved) previousVisibleTerrain=std::move(visibleTerrain);
+            if(replan) previousVisibleTerrain=std::move(visibleTerrain);
             if(!replan && retry) elevationTiles.request(elevationKeys);
             if(!mapChanged && retry) {
                 depths.request(depthKeys);
@@ -938,15 +907,11 @@ int main(int argc, char** argv) {
             // Batch completions and retries. Do not lock hundreds of
             // individual tile handles on every rendered frame.
             const auto now=std::chrono::steady_clock::now();
-            if(!skylineKeys.empty() && now>=nextOutlines) {
+            if(!skylineKeys.empty() && (retry || now>=nextOutlines)) {
                 nextOutlines=now+std::chrono::milliseconds(200);
-                outlines.request(skylineKeys);
+                if(retry) outlines.request(skylineKeys);
                 for(auto& [key,tile]:outlines.collect(skylineKeys))
                     world::footprintSlot(skyline,key)=std::move(tile);
-                std::erase_if(skylineKeys,[&](auto key) {
-                    const auto& tile=world::footprintSlot(skyline,key);
-                    return tile && tile->key==key;
-                });
             }
             engineView->setMapWindow(mapWindow,buildingWindow,horizonWindow,skyline);
             // Only transfer immutable handles here, including during play.
@@ -958,15 +923,12 @@ int main(int argc, char** argv) {
             // The one-second retry covers motion within the same tile plan
             // and submissions deferred by a saturated disk queue.
             if(replan || retry || !readyMaps.empty() || !readyElevations.empty())
-                terrainCache.publish(elevationKeys,eye,terrainDistance_m,lod,elevationTiles,maps);
+                terrainCache.publish(elevationKeys,eye,terrainDistance_m,{},elevationTiles,maps);
             if (menu) {
                 engineView->setMapPreload(elevationTiles.deliveredCount() + maps.deliveredCount() + depths.deliveredCount(),
                                          elevationKeys.size() + mapKeys.size() + depthKeys.size());
             }
-            // Use the existing lightweight landscape with local trees and
-            // buildings during transit. Restore the native mesh on release.
-            engineView->setTerrainLod(space ? 4 : fast ? 1 :
-                terrainDistance_m < localRadius * .35 ? 0 : range>0 ? 1 : 2);
+            engineView->setTerrainLod(space ? 4 : 0);
         };
         streamTerrain();
         auto& workshopPower = active.power;
@@ -1169,7 +1131,7 @@ int main(int argc, char** argv) {
                 depthWindow = {};
                 horizonWindow = {};
                 previousVisibleTerrain.clear();
-                plannedStep=-1;
+                planned=false;
             }
 #endif
 #ifdef ENGINE_VULKAN_VIEW

@@ -5,6 +5,7 @@
 #include "car/traffic.hpp"
 #include "app/workshop_session.hpp"
 #include "render/engine_scene.hpp"
+#include "render/forward_plus.hpp"
 #include "render/bridge_sweep.hpp"
 #include "render/road_decks.hpp"
 #include "render/ramp_survey.hpp"
@@ -49,7 +50,147 @@ namespace {
         return result;
     }
 
+    void checkTrafficRendering() {
+        using Scene=EngineScene;
+        const auto& models=Scene::trafficCarModels();
+        require(&models==&Scene::trafficCarModels(),"Reuse the same immutable fleet geometry across frames");
+        size_t full=0,light=0;
+        for(int i=0;i<Scene::trafficDesigns;++i) {
+            const auto& near=models[i];
+            const auto& road=models[i+Scene::trafficDesigns];
+            const auto cost=[](const auto& model){return model.body.size()+4*model.wheel.size();};
+            full+=cost(near);
+            light+=cost(road);
+            require(!road.body.empty() && !road.wheel.empty() && road.panes.size()==near.panes.size() &&
+                    cost(road)*4<cost(near),"Road mesh keeps wheels and glazing at under a quarter of the triangles");
+            for(const auto* model:{&near,&road}) for(float mask:{-30.f,-31.f,-32.f})
+                require(std::ranges::any_of(model->body,[&](const auto& v){return v.material.w==mask;}),
+                        "Instanced cars retain separate head, tail and stop lenses");
+            traffic::Pose car;
+            car.model=garage::Model(i+1);
+            car.p={10,0};
+            car.lights=car.braking=true;
+            car.steer=.3f;
+            car.spin=PI/2;
+            const auto draw=Scene::trafficDraw(car,{},{1,0,0},.65f,{.04f,0,0,0});
+            const auto front=Vector3RotateByQuaternion({0,0,1},draw.wheels[0].sizeTint);
+            const auto rear=Vector3RotateByQuaternion({0,0,1},draw.wheels[3].sizeTint);
+            require(draw.model==i && draw.visible && draw.body.positionAngle.w==3 &&
+                    std::abs(draw.wheels[0].positionAngle.z-draw.wheels[1].positionAngle.z-.04f*u)<.001f*u &&
+                    std::abs(front.y-std::sin(.3f))<.001f && rear.x>.999f,
+                    "Front steering, wheel spin, independent spring stroke and lights survive instancing");
+            car.p={120,0};
+            const auto distant=Scene::trafficDraw(car,{},{1,0,0},.65f);
+            require(distant.model==i+Scene::trafficDesigns && distant.visible &&
+                    !Scene::trafficDraw(car,{}, {-1,0,0},.65f).visible,
+                    "Keep real 3D geometry down the road, skipping off-camera colour draws");
+        }
+        std::cout<<"Traffic triangles across three models: "<<full/3<<" close, "<<light/3
+                 <<" road; transform bytes/car: "<<5*sizeof(Scene::Instance)<<'\n';
+        traffic::Playback playback;
+        std::vector<traffic::Pose> poses(2),shown;
+        poses[0].id=1;
+        poses[1].id=2;
+        poses[1].spin=6.2f;
+        playback.receive(poses);
+        poses.resize(2);
+        poses[0].id=2;
+        poses[0].p.x=1;
+        poses[0].spin=.1f;
+        poses[1].id=3;
+        poses[1].p.x=50;
+        playback.receive(poses);
+        playback.sample(.5f,shown);
+        require(shown.size()==2 && shown[0].id==2 && shown[0].p.x==.5f && shown[0].spin>6.28f &&
+                shown[1].p.x==50,"Interpolate by resident ID through spin wrap without blending a refill");
+    }
+
+    void checkDenseTraffic() {
+        // Keep the entire fleet in mesh range instead of testing only
+        // the cheap billboard population. No map loading or route searches.
+        traffic::Simulation simulation;
+        traffic::Input input;
+        input.eye={0,0,2};
+        input.seconds=traffic::Playback::tick;
+        constexpr int lanes=30,columns=25,steps=60;
+        static_assert(lanes*columns==traffic::Input::target);
+        for(int lane=0;lane<lanes;++lane) for(int i=0;i<columns;++i) {
+            const float y=(lane-.5f*(lanes-1))*3.3f,x=-90.f+7.5f*i;
+            traffic::Route route;
+            route.add({{x,y},0,0,9});
+            route.add({{300,y},0,0,9});
+            simulation.drive(std::move(route),{});
+        }
+        auto cars=simulation.advance(input);
+        std::vector<EngineScene::TrafficDraw> draws;
+        draws.reserve(cars.size());
+        const auto start=std::chrono::steady_clock::now();
+        for(int n=0;n<steps;++n) {
+            cars=simulation.advance(input);
+            draws.clear();
+            for(const auto& car:cars)
+                draws.push_back(EngineScene::trafficDraw(car,Vector3Scale(input.eye,u),input.forward,input.coneCos));
+        }
+        const auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        std::cout<<"Dense traffic: "<<cars.size()<<" cars, "<<ms/steps<<" ms per simulation tick + transforms\n";
+        require(cars.size()==lanes*columns && cars.front().p.x>-90.f &&
+                std::ranges::none_of(cars,[](const auto& car){return car.card;}),
+                "Fully 3D traffic advances without thinning the fleet");
+        for(size_t i=1;i<cars.size();++i) if(i%columns)
+            require(cars[i].p.x-cars[i-1].p.x>4,"Keep separation within dense queues");
+        const auto visible=std::ranges::count_if(draws,[](const auto& draw){return draw.visible;});
+        require(visible>150 && visible<450,"Cull off-camera traffic while retaining a dense visible queue");
+
+        EngineScene::Lighting lighting;
+        std::vector<forward_plus::Light> sources;
+        forward_plus::collect(sources,lighting,u);
+        require(sources.empty() && forward_plus::Grid(1920,1080,0).bytes()==0,
+                "Empty scenes skip the Forward+ pass");
+        for(auto car:cars) {
+            car.lights=car.braking=true;
+            lighting.addTraffic(car,{});
+        }
+        forward_plus::collect(sources,lighting,u);
+        require(lighting.vehicleLayerCount()==0 && lighting.unshadowed.size()==cars.size() &&
+                sources.size()==6*cars.size() && sources.back().source==8*(cars.size()-1)+5,
+                "Every head, tail and brake lamp reaches Forward+ without allocating traffic shadow maps");
+        for(const auto& source:sources) {
+            const auto& beam=lighting.unshadowed[source.source/8].faces[source.source%8];
+            const auto s=source.sphere;
+            const Vector3 center{s.x,s.y,s.z};
+            const auto side=Vector3Normalize(Vector3CrossProduct(beam.axis,beam.up));
+            const auto edge=Vector3Add(Vector3Scale(beam.axis,std::cos(beam.halfAngle)),
+                                       Vector3Scale(side,std::sin(beam.halfAngle)));
+            for(auto dir:{Vector3{},beam.axis,edge})
+                require(Vector3Distance(center,Vector3Add(beam.position,Vector3Scale(dir,beam.reach)))<=s.w,
+                        "A spot's culling sphere contains the lens, tip and outer cone edge");
+        }
+
+        lighting.unshadowed.clear();
+        auto car=cars.front();
+        car.card=car.lights=true;
+        car.braking=false;
+        car.p={180,0};
+        lighting.addTraffic(car,{});
+        car.p={193,0};
+        lighting.addTraffic(car,{});
+        car.p={0,0};
+        car.lights=false;
+        car.braking=true;
+        lighting.addTraffic(car,{});
+        lighting.addVehicle({{},8*u,true,6});
+        lighting.lamp.color={1,1,1};
+        lighting.flames.resize(12,{{},{1,1,1},u});
+        forward_plus::collect(sources,lighting,u);
+        require(lighting.unshadowed.size()==2 && sources.size()==1+4+2+1+12 &&
+                sources[0].source==0 && sources[1].source==8 && sources[5].source==16 &&
+                sources[7].source==forward_plus::Light::workshop && sources.back().source==forward_plus::Light::flame,
+                "One point per shadow cube, in-range billboards, daytime braking, workshop and all flames");
+    }
+
     void checkTraffic() {
+        checkTrafficRendering();
+        checkDenseTraffic();
         struct Listener : traffic::ArrivalListener {
             std::uint64_t last=0;
             int calls=0;
@@ -191,14 +332,20 @@ namespace {
         require(!view.canSpawn({500,0,0}) && !view.canSpawn({-20,0,0}) &&
                 !view.canSpawn({-6600,0,0}) && !view.canSpawn({-149,0,0}) && view.canSpawn({-160,0,0}),
                 "Only populate off-screen in the billboard annulus");
-        for(int i=0;i<50;++i) cars=city.advance(view);
-        require(cars.size()==500 && std::ranges::all_of(cars,[](const auto& c){return c.card && c.p.x<0;}),
-                "Refill a road network to five hundred moving cards");
+        require(traffic::Input::budget(.2f)==250 && traffic::Input::budget(.8f)==480 &&
+                traffic::Input::budget(1.1f)==750,"Clamp the FPS-adjusted traffic target to 250-750");
+        view.quality=.2f;
+        for(int i=0;i<40;++i) cars=city.advance(view);
+        require(cars.size()==250,"Populate to the minimum even at the lowest quality");
+        view.quality=1;
+        for(int i=0;i<60;++i) cars=city.advance(view);
+        require(cars.size()==750 && std::ranges::all_of(cars,[](const auto& c){return c.card && c.p.x<0;}),
+                "Refill a road network to 750 moving cards");
         view.quality=.2f;
         view.forward={-1,0,0};
         view.roads.reset();
         const auto residents=city.advance(view);
-        require(residents.size()==500 && residents.front().id==cars.front().id,
+        require(residents.size()==750 && residents.front().id==cars.front().id,
                 "Do not despawn in range on a quality drop, camera turn or map handoff");
         view.eye.x=7500;
         require(city.advance(view).empty(),"Retire only beyond the billboard range");
@@ -1361,9 +1508,9 @@ int main(int argc, char** argv) try {
                 mountain.near_m==.07f && mountain.split_m==band.split_m,
                 "Sea-level altitude sets the horizon without moving the local near plane");
     }
-    for(int i=2;i<=11;++i) {
-        const auto detail=terrain::Lod::forQuality(i*.1f);
-        const auto band=terrain::Lod::regional(10000,i*.1f);
+    {
+        constexpr terrain::Lod detail{};
+        const auto band=terrain::Lod::regional(10000);
         require(detail.fine_m()>=500 && detail.inner()%8==0 &&
                 detail.inner()*10>=detail.fine_m()+200 && band.start>=500 &&
                 band.end>band.start && band.end<=10000,"Protect the terrain core and bound the atlas blend");
@@ -1379,10 +1526,9 @@ int main(int argc, char** argv) try {
             used[i]=true;
         }
         require(plan.size()==116 && world::aerialPlan({47,lon,0},18000000).size()==64,
-                "Only the global level stays resident in orbit");
-        require(world::aerialPlan({47,lon,0},75000,terrain::Lod::forQuality(.2f)).size()==80 &&
-                world::aerialPlan({47,lon,0},75000).size()==116,
-                "A stationary high-altitude view can release and reload its finest aerial tiles");
+                "Only the global level needs to be drawn in orbit");
+        require(world::aerialPlan({47,lon,0},75000).size()==116,
+                "High-altitude flight keeps fine aerial coverage regardless of frame time");
     }
     {
         auto roof=std::make_shared<world::MapTile>();
@@ -1768,12 +1914,12 @@ int main(int argc, char** argv) try {
         const world::Geodetic arctic{85.,179.9999,0};
         const world::LocalFrame polar(arctic);
         const world::TileStreamPlanner planner;
-        const auto cold=planner.elevationPlan(planner.streamTiles(arctic,0),terrain::Lod::forQuality(.2f),false);
+        const auto cold=planner.streamTiles(arctic,0);
         for(int i=0;i<64;++i) {
             const float a=2*PI*i/64;
             const auto p=world::FloatingOrigin::fromEcef(polar.toEcef(world::LocalPosition{500*std::cos(a),500*std::sin(a),0}));
             require(std::ranges::find(cold,world::tileFor(p,15))!=cold.end(),
-                    "At high latitudes even minimum FPS quality must cover the 500 m core across the date line");
+                    "At high latitudes cover the 500 m core across the date line");
         }
     }
     {
@@ -2241,14 +2387,11 @@ int main(int argc, char** argv) try {
         const int side=world::tileSide(15);
         require(keys.size()<=world::StreamPolicy{}.maxVisibleTiles && keys[1]==world::tileFor(location,13),
                 "Keep the fine window bounded and prioritize the central parent");
-        const world::TileStreamPlanner planner;
-        const auto reduced=planner.elevationPlan(keys,terrain::Lod::forQuality(.2f),false);
-        require(reduced.size()<keys.size() && reduced.front()==center && reduced[1]==keys[1] &&
-                planner.elevationPlan(keys,terrain::Lod::forQuality(1.f),false)==keys,
-                "A stationary camera replans elevation requests on LOD changes");
-        for(auto key:keys) if(key.zoom==11 || (key.zoom==15 && std::abs(key.y-center.y)<=1 &&
-            std::min(std::abs(key.x-center.x),side-std::abs(key.x-center.x))<=1))
-            require(std::ranges::find(reduced,key)!=reduced.end(),"Protect the camera and every horizon fallback");
+        view_settings::Scenery low;
+        low.quality=.2f;
+        require(world::planMaps(keys,location,{},low.buildingBudget()).skyline==
+                world::planMaps(keys,location,{},view_settings::Scenery{}.buildingBudget()).skyline,
+                "Frame pressure cannot remove footprint requests");
         const auto plan=world::planMaps(keys,location,{},view_settings::Scenery::maxBuilding_m);
         require(plan.local.size()>=3 && plan.local[0]==keys[1] && plan.local[1]==world::tileFor(location,14) &&
                 plan.local[2]==world::tileFor(location,11),
@@ -3649,6 +3792,54 @@ int main(int argc, char** argv) try {
                 scene->build(state);
                 scene->build(state);
                 require(!truckBeams().empty(),"Reusing a parked truck mesh must not drop its beams");
+                {
+                    const auto savedEye=scene->observerPosition();
+                    const auto savedPower=state.hangarLampLight;
+                    state.hangarLampLight=1;
+                    const auto distantLantern=[&] {
+                        return std::ranges::any_of(lighting.unshadowed,[](const auto& rig){
+                            return rig.lantern && rig.count==1 && rig.shadowStrength==0 && rig.faces[0].color.x>0;
+                        });
+                    };
+                    scene->setObserver({0,0,72*u});
+                    scene->build(state);
+                    require(std::abs(lighting.lampShadow-.5f)<.001f,"Fade workshop shadows before dropping the pass");
+                    scene->setObserver(Vector3Add(scene->boatPosition(),{0,0,110*u}));
+                    scene->build(state);
+                    checkLantern();
+                    require(lighting.vehicles.front().shadowStrength>0 && lighting.vehicles.front().shadowStrength<1,
+                            "Lantern shadows fade independently of lamp power");
+                    scene->setObserver({0,0,315*u});
+                    scene->build(state);
+                    require(lighting.lamp.color.x>0 && !lighting.lampShadow && scene->getPropellerVertices().empty() &&
+                            distantLantern() && lighting.vehicleLayerCount()==1 && !truckBeams().empty(),
+                            "Only the truck still casts shadows; the workshop and launch stay lit");
+                    scene->setObserver(Vector3Add(scene->boatPosition(),{0,0,475*u}));
+                    scene->build(state);
+                    require(distantLantern() && lighting.lamp.color.x==0,"The boat light outlasts the workshop light");
+                    scene->setObserver(Vector3Add(scene->boatPosition(),{0,0,490*u}));
+                    scene->build(state);
+                    require(!distantLantern() && std::ranges::none_of(lighting.vehicles,[](const auto& rig){return rig.lantern;}),
+                            "Cull launch lanterns beyond 480 m");
+                    scene->setObserver(Vector3Add(scene->truckPosition(),{0,0,450*u}));
+                    scene->build(state);
+                    require(std::ranges::any_of(lighting.vehicles,[](const auto& rig){
+                                return !rig.lantern && std::abs(rig.shadowStrength-.5f)<.001f;
+                            }),"Truck shadows fade before the billboard transition");
+                    scene->setObserver(Vector3Add(scene->truckPosition(),{0,0,1990*u}));
+                    scene->build(state);
+                    require(!lighting.vehicleLayerCount() && !scene->activeTruckVisible() &&
+                            std::ranges::any_of(lighting.unshadowed,[](const auto& rig){
+                                return !rig.lantern && rig.faces[0].headlight && rig.faces[0].color.x>0;
+                            }),"A truck billboard lights the road without shadow passes");
+                    scene->setObserver(Vector3Add(scene->truckPosition(),{0,0,2010*u}));
+                    scene->build(state);
+                    require(truckBeams().empty() && lighting.unshadowed.empty(),
+                            "Cull truck beams beyond four times mesh range");
+                    state.hangarLampLight=savedPower;
+                    scene->setObserver(savedEye);
+                    scene->build(state);
+                }
                 scene->takeControl(Target::truck);
                 truck.engine->setBatteryCharge(0);
                 Car::Controls cut;
@@ -3742,7 +3933,7 @@ int main(int argc, char** argv) try {
                 lodBudget.quality=.5f;
                 scene->setObjectRanges(lodBudget);
                 scene->selectScenery({lodBudget.buildingReach()*u+u,0,0},lodBudget);
-                require(distant[EngineScene::hangarCard].empty(),"Adaptive building cutoff includes the hangar");
+                require(distant[EngineScene::hangarCard].empty(),"Configured building cutoff includes the hangar");
                 scene->selectScenery({lodBudget.buildingReach()*u-u,0,0},lodBudget);
                 require(distant[EngineScene::hangarCard].size()==1,"Retain the hall to the building range");
                 scene->setObserver({0,0,540*u});
@@ -4893,7 +5084,10 @@ int main(int argc, char** argv) try {
                 adaptiveHouse(255);
                 require(housesAt(EngineScene::detailedHouse).empty() && homeCards()==1,"Only a card above adaptive floor");
                 adaptiveHouse(5770);
-                require(housesAt(EngineScene::detailedHouse).empty() && homeCards()==0,"No object beyond adaptive reach");
+                require(housesAt(EngineScene::detailedHouse).empty() && homeCards()==1,
+                        "A low FPS target keeps distant footprints as billboards");
+                adaptiveHouse(28795);
+                require(homeCards()==1,"The skyline keeps its configured reach even at minimum quality");
                 viewHouse(28795);
                 require(batches[EngineScene::houseCard].size()==1,"Keep the skyline to 28800 m by default");
                 viewHouse(28805);
@@ -5172,6 +5366,20 @@ int main(int argc, char** argv) try {
                         Atlas::trafficView({-.01f,-1,0},0)==0 &&
                         Atlas::trafficView({0,0,1},2)==Atlas::trafficViews-1,
                         "A single car view in model space, including the wrap seam and pole");
+                for(int i=0;i<EngineScene::trafficDesigns;++i) {
+                    const auto& src=scene->cardSources()[EngineScene::sevenCard-EngineScene::hangarCard+i];
+                    const auto& body=EngineScene::trafficCarModels()[i].body;
+                    require(src && !src->mesh.empty(),"Traffic billboard has a captured model");
+                    // Undo the atlas crop. The front and rear of the shared
+                    // coachwork must be in the same frame as the mesh.
+                    const auto byX=[](const auto& v){return v.position.x;};
+                    const auto [rear,front]=std::ranges::minmax_element(body,{},byX);
+                    for(auto it:{rear,front}) {
+                        const auto& v=src->mesh.at(it-body.begin());
+                        require(Vector3Distance(Vector3Add(v.position,src->centre),it->position)<.001f*u,
+                                "Traffic cards and meshes share an origin and heading");
+                    }
+                }
                 std::array<bool,Atlas::frames> seen{};
                 for(int s=0;s<foliage::count;++s) {
                     const auto* layer=atlas.pixels.data()+s*Atlas::layerPixels;
@@ -6570,15 +6778,19 @@ int main(int argc, char** argv) try {
                             "Across longitude 180 keep both measurements one pixel apart");
                     scene->setObserver({0,0,1100*u});
                     scene->build(state);
-                    require(scene->nativeVertices().empty(),"Climbing out of the fine band restores the blended DEM");
+                    require(scene->nativeVertices().size()==fullCount && std::abs(scene->terrainHeightAt(peak)-z)<.05f*u,
+                            "Climbing above a resident patch keeps native measurements and contact heights");
                     scene->setObserver({-115*u,0,0});
-                    scene->setTerrainQuality(.2f);
+                    view_settings::Scenery low;
+                    low.quality=.2f;
+                    scene->setObjectRanges(low);
                     scene->build(state);
-                    require(scene->terrainVertices().size()<base/2 && std::abs(scene->terrainHeightAt(peak)-z)<.05f*u,
-                            "Low FPS cuts the triangle budget without degrading nearby ground");
+                    require(scene->terrainVertices().size()==base && std::abs(scene->terrainHeightAt(peak)-z)<.05f*u,
+                            "Low FPS keeps the ground lattice and native contact heights");
+                    const auto lowCount=scene->nativeVertices().size();
                     scene->build(state);
-                    require(scene->nativeVertices().size()<fullCount && std::abs(scene->terrainHeightAt(peak)-z)<.05f*u,
-                            "Adaptive terrain still resolves individual measurements near the observer");
+                    require(lowCount>n*n && scene->nativeVertices().size()==lowCount,
+                            "Native terrain remains resident at minimum scenery quality");
                     const auto beforeMove=scene->terrainRevision();
                     scene->setObserver({115*u,0,0});
                     scene->build(state);
@@ -6587,7 +6799,7 @@ int main(int argc, char** argv) try {
                     require(scene->terrainRevision()==beforeMove && std::abs(edgeHeight/u+scene->terrainDatum_m()-132)<.05f,
                             "Moving to the far edge of a snap cell keeps full detail within 500 m without a rebuild");
                     scene->setObserver({});
-                    scene->setTerrainQuality(1.f);
+                    scene->setObjectRanges({});
                     scene->build(state);
                     require(scene->terrainVertices().size()==base,"Recover the original terrain lattice");
                     // This tile is centred on a 100 m plateau. The lake
@@ -6804,7 +7016,7 @@ int main(int argc, char** argv) try {
 
                         const auto flatBed=[&] {
                             const auto& mesh=scene->terrainVertices();
-                            return scene->nativeVertices().empty() && std::ranges::any_of(mesh,[](const auto& v) {
+                            return std::ranges::any_of(mesh,[](const auto& v) {
                                 return v.material.w<-8 && v.material.z>-1.e19f;
                             }) && std::ranges::all_of(mesh,[](const auto& v) {
                                 return v.shoreDetail()==0 && !v.shoreCorner() && v.solidHeight()==v.position.z;
@@ -6812,11 +7024,12 @@ int main(int argc, char** argv) try {
                         };
                         scene->setObserver({0,0,1800*u});
                         scene->build(state);
-                        require(flatBed(),"High flight keeps mapped water without cutting the fallback grid");
+                        require(flatBed() && !scene->nativeVertices().empty(),
+                                "High flight keeps native terrain while fading subpixel shoreline cuts");
                         scene->setObserver({});
                         scene->setTerrainLod(1);
                         scene->build(state);
-                        require(flatBed(),"Transit LOD must not carve a sparse bed even at ground level");
+                        require(flatBed() && scene->nativeVertices().empty(),"An explicit coarse LOD must not carve a sparse bed");
                     }
                     scene->setMapWindow({});
                     scene->setTerrainLod(1);
@@ -7352,24 +7565,17 @@ int main(int argc, char** argv) try {
                         "Late buildings must not replace native terrain");
                 require(!scene->instances()[EngineScene::grassClose].empty(),"Keep grass when adding buildings");
                 const auto fullSize=scene->terrainVertices().size();
-                const auto waitForReplacement=[&](float quality) {
-                    const auto old=scene->terrainRevision();
-                    const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(10);
-                    scene->setTerrainQuality(quality);
-                    do {
-                        scene->build(state,nullptr,.016f);
-                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                    } while(scene->terrainRevision()==old && std::chrono::steady_clock::now()<until);
-                    require(scene->terrainRevision()>old,"A stationary terrain chunk must be replaced on an LOD change");
-                };
-                scene->setTerrainQuality(.8f);
-                scene->build(state,nullptr,.016f);
-                require(scene->terrainRevision()==groundRevision,"Keep the resident LOD visible during worker reload");
-                waitForReplacement(.2f);
-                require(scene->terrainVertices().size()<fullSize/2 && !scene->nativeVertices().empty(),
-                        "A superseded terrain job must not overwrite the latest requested LOD");
-                waitForReplacement(1.f);
-                require(scene->terrainVertices().size()==fullSize,"Restore cached high detail without camera motion");
+                const auto nativeCount=scene->nativeVertices().size();
+                for(float quality:{.8f,.2f,1.1f,1.f}) {
+                    view_settings::Scenery ranges;
+                    ranges.quality=quality;
+                    scene->setObjectRanges(ranges);
+                    scene->selectScenery({0,0,base+u},ranges);
+                    scene->build(state,nullptr,.016f);
+                    require(scene->terrainRevision()==groundRevision && scene->terrainVertices().size()==fullSize &&
+                            scene->nativeVertices().size()==nativeCount && hasHouse(),
+                            "Changing the billboard threshold keeps the worker mesh and resident footprints");
+                }
                 {
                     // A loaded meadow stays on screen while the worker moves
                     // the grid. Camera motion after submission must survive.

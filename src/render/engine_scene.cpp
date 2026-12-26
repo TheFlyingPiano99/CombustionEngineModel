@@ -2386,7 +2386,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     boatDraws.clear();
     truckGlass.clear();
     lighting.vehicles.clear();
-    lighting.traffic.clear();
+    lighting.unshadowed.clear();
     trafficDraws.clear();
     lighting.flames.clear();
     auto site=planetOverview ? getGlobalLocation() : locationAt(observer);
@@ -2425,7 +2425,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     detailedWorkshop=detailed;
     // Keep the hangar silhouette and picking, but don't tessellate the
     // machinery, cables, cloth and particles inside it from across town.
-    workshopInterior=detailed && workshopDistance<80;
+    workshopInterior=detailed && workshopDistance<Lighting::workshopShadow_m;
     if(capturedLaunch!=boat.layout) {
         capturedLaunch=boat.layout;
         captures[boatCard-hangarCard].reset();
@@ -3187,7 +3187,6 @@ void EngineScene::submitTerrain(float elapsed,TerrainJob job) try {
     b.localRadius=localRadius;
     b.terrainLod=terrainLod;
     b.limitRoadSlope=limitRoadSlope;
-    b.terrainDetail=terrainDetail;
     b.lastRanges=lastRanges;
     b.terrainTiles=terrainTiles;
     b.setMapWindow(sourceMaps,buildingWindow,sourceHorizon,skylineWindow);
@@ -3268,7 +3267,6 @@ void EngineScene::publishTerrain() {
     auto& b=*terrainBack;
     if(b.terrainCancel.stop_requested() || b.terrainEpoch!=terrainEpoch || b.terrainLod!=terrainLod ||
        !coversObserver(b.terrainCenter,terrainCenter,terrainLod) ||
-       (terrainLod==0 && b.terrainDetail.step!=terrainDetail.step) ||
        (b.flightShift!=FlightShift::none && b.flightShift!=flightShift)) {
         terrainMeshDirty=true;
         return;
@@ -3380,14 +3378,14 @@ void EngineScene::buildTerrain(float frameSeconds) {
         frameSeconds=terrainElapsed;
         terrainElapsed=0;
     }
-    // A vertical ascent may not cross a single map tile. Resample only
-    // while passing through a DEM blend band, not on every camera frame.
+    // A vertical ascent may not cross a single map tile. Refresh shoreline
+    // cuts through their fade, not the terrain lattice on every camera frame.
     const float h=std::abs(observer.z)/unitsPerMeter;
     const float radius=localRadius/unitsPerMeter;
     const float fineRadius=terrainDetail.fine_m();
-    const auto regional=terrain::Lod::regional(radius,terrainDetail.step*.1f);
+    const auto regional=terrain::Lod::regional(radius);
     const bool localPatch=terrainCenter && terrainCenter->zoom==world::StreamPolicy{}.localZoom && terrainLod==0;
-    const int altitudeBand=int(std::min(h,localPatch ? 10000.f : 1800.f)/150)+int(12*std::min(h/radius,1.f))+
+    const int altitudeBand=int(std::min(h,localPatch ? fineRadius : 1800.f)/150)+
         int(localPatch && h>=fineRadius);
     if(terrainCenter && terrainAltitudeBand!=altitudeBand) {
         terrainAltitudeBand=altitudeBand;
@@ -3660,32 +3658,21 @@ void EngineScene::buildTerrain(float frameSeconds) {
                 if(map->ocean[y*dim+x]) height=0;
             }
         }
-        // Slant range to the actual DEM, not to the zero-datum plane:
-        // a driver on a high pass is still close to the ground.
-        const float dz=observer.z/unitsPerMeter-(std::isfinite(height) ? height-datum : 0.f);
+        // The native patch follows the ground footprint. Altitude and FPS
+        // must not replace a resident measurement with a parent sample.
         const float x=(gridCenter.x+dx-observer.x)/unitsPerMeter,y=(gridCenter.y+dy-observer.y)/unitsPerMeter;
-        float radial=std::sqrt(x*x+y*y+dz*dz);
+        float radial=std::hypot(x,y);
         if(localPatch && radial>fineRadius && std::max(std::abs(dx),std::abs(dy))<=innerSpan)
-            radial=std::min(radial,terrain::coreDistance_m(dx/unitsPerMeter,dy/unitsPerMeter,dz)
+            radial=std::min(radial,terrain::coreDistance_m(dx/unitsPerMeter,dy/unitsPerMeter,0)
                                       +fineRadius-terrain::Lod::core_m);
         if(quality==Water::fine && radial<=fineRadius) fineVisible=true;
-        if(local && radial>fineRadius && quality==Water::fine) {
-            const float coarse=sample(parent,u,v);
-            if(std::isfinite(coarse))
-                height=std::lerp(height,coarse,terrain::ElevationBlend::ease(std::min(1.f,(radial-fineRadius)/terrainDetail.blend_m())));
-        }
-        if(local && (!std::isfinite(height) || radial>regional.start)) {
+        if(local && !std::isfinite(height)) {
             const world::TileKey horizon{key.zoom-4,key.x/16,key.y/16};
             const float coarse=sample(horizon,((parent.x&3)+u)*.25f,((parent.y&3)+v)*.25f);
             // This LOD has no bathymetric classification. Don't
             // reveal the ocean floor while the local tiles stream.
-            if(!std::isfinite(height)) {
-                quality=1;
-                height=coarse<0 ? 0 : coarse;
-            } else if(std::isfinite(coarse)) {
-                const float f=terrain::ElevationBlend::ease(std::clamp((radial-regional.start)/(regional.end-regional.start),0.f,1.f));
-                height=std::lerp(height,std::max(0.f,coarse),f);
-            }
+            quality=1;
+            height=coarse<0 ? 0 : coarse;
         }
         if(!std::isfinite(height)) quality=0;
         return height-datum;
@@ -3977,7 +3964,7 @@ void EngineScene::buildMapObjects(bool buildingsOnly) {
     for (const auto& map : sources) {
         if(terrainCancel.stop_requested()) return;
         if (!map) continue;
-        const bool local=!map->cover.empty();
+        const bool local=mapWindow[world::MapTile::slot(map->key)]==map && !map->cover.empty();
         const size_t firstHouse=houses.size(),firstTower=towers.size();
         Vector3 lo{},hi{};
         const auto corner = [&](float u,float v) {
@@ -6061,14 +6048,6 @@ void EngineScene::setRoadSlopeLimit(bool enabled) {
     terrainMeshDirty=true;
 }
 
-void EngineScene::setTerrainQuality(float quality) {
-    const auto next=terrain::Lod::forQuality(quality);
-    if(next.step==terrainDetail.step) return;
-    terrainDetail=next;
-    if(terrainCenter && terrainCenter->zoom==world::StreamPolicy{}.localZoom && terrainLod<4)
-        terrainMeshDirty=true;
-}
-
 void EngineScene::setTerrainBase(float base_m) {
     if (std::abs(base_m - terrainBase_m) < 1e-5f) return;
     terrainBase_m = base_m;
@@ -6145,9 +6124,8 @@ float EngineScene::bottomDepth(world::Geodetic geo,float& bank) const {
 }
 
 float EngineScene::shoreDetailAt(Vector3 p) const {
-    // Both the native raster and its 10 m fallback use the same slant
-    // range and protected core as the fine DEM. Finish the fade *inside*
-    // that footprint, so its outer edge meets the untouched coarse mesh.
+    // Fade shoreline cuts within the native footprint. Slant range here
+    // affects the visible bed, never which elevation measurements we keep.
     const float radius=terrainDetail.fine_m();
     const float range=Vector3Distance(p,observer)/unitsPerMeter;
     const float fade=std::min(160.f,radius-500.f);
@@ -7321,6 +7299,10 @@ void EngineScene::buildLamp(std::vector<EngineSceneVertex>& mesh, const EngineSc
 // All positions are in layer-local pixels; lights never share a depth tile.
 void EngineScene::Lighting::addVehicle(VehicleLights rig) {
     if(!rig.count) return;
+    if(rig.shadowStrength<=0) {
+        unshadowed.push_back(rig);
+        return;
+    }
     const bool paired=rig.lantern && !vehicles.empty() && vehicles.back().lantern &&
                       vehicles.back().faces.front().shadowTile.y==0;
     const float layer=float(paired ? vehicles.back().layer() : vehicleLayerCount());
@@ -7435,7 +7417,10 @@ void EngineScene::updateLighting(const EngineSceneState<float>& state) {
     // The flames light their surroundings blue and pink, flickering with them.
     lighting.hallMin = meters(hall.aft_m, -hall.halfWidth_m, hall.floor_m);
     lighting.hallMax = meters(hall.fore_m, hall.halfWidth_m, hall.floor_m + hall.eaves_m);
-    if (!workshopInterior) {
+    // Keep the spotlight and flame lights without rebuilding the interior.
+    const float distance=Vector3Length(observer)/unitsPerMeter;
+    lighting.lampShadow=workshopInterior && light>0 ? Lighting::rangeFade(distance,Lighting::workshopShadow_m) : 0;
+    if (!renderWorkshop || distance>=Lighting::workshopDistance_m) {
         lighting.lamp.color={};
         return;
     }
@@ -7444,7 +7429,6 @@ void EngineScene::updateLighting(const EngineSceneState<float>& state) {
     }
     const auto [rotation, offset] = blockPose(state);
     const float time = float(std::fmod(state.time_s, 1000.0));
-    std::vector<std::pair<float, PointLight>> flames;
     for (const auto& outlet : exhaustOutlets(state)) {
         const float flame = outlet.route < outletPlumes.size() ? outletPlumes[outlet.route].flame : 0.0f;
         if (flame < 0.02f) {
@@ -7453,12 +7437,8 @@ void EngineScene::updateLighting(const EngineSceneState<float>& state) {
         const float flicker = 0.75f + 0.25f * std::sin(time * 83 + 3.1f * outlet.seed) * std::sin(time * 37 + outlet.seed);
         const Vector3 local = Vector3Add(outlet.rim, Vector3Scale(outlet.axis, 0.25f * outlet.size));
         const Vector3 at = Vector3Add(Vector3Transform(local, rotation), offset);
-        flames.push_back({flame, {at, Vector3Scale({0.78f, 0.50f, 1.0f}, 1.4f * std::sqrt(flame) * flicker),
-                                  (0.5f + 1.5f * std::sqrt(flame)) * unitsPerMeter}});
-    }
-    std::sort(flames.begin(), flames.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-    for (std::size_t i = 0; i < flames.size() && lighting.flames.size()<maxFlameLights; ++i) {
-        lighting.flames.push_back(flames[i].second);
+        lighting.flames.push_back({at,Vector3Scale({0.78f,0.50f,1.0f},1.4f*std::sqrt(flame)*flicker),
+                                   (0.5f+1.5f*std::sqrt(flame))*unitsPerMeter});
     }
 }
 

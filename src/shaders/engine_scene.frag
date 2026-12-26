@@ -451,30 +451,37 @@ vec2 roomLighting(uint faceSeed,ivec2 cell,float night) {
     return vec2(room,max(lit,late));
 }
 
-// Represent a group of unresolved bays with one small, filtered light.
-// Use the central bay's schedule and keep dark space between groups.
-float windowGroup(vec2 data,vec2 footprint,vec2 inner,float pitch,uint faceSeed,float night) {
+// Sample one room per group of unresolved bays. Only coarsen the axes
+// that need it: a foreshortened wall can still have distinct floors.
+float windowGroup(vec2 data,vec2 footprint,vec2 inner,vec2 pitch,uint faceSeed,float night) {
     vec2 uv=data/pitch;
-    vec2 pixel=max(footprint/pitch,vec2(.001));
-    vec2 radius=min(inner*.7,min(vec2(.20,.17),.8*pixel));
-    // Integrate the rectangle over the pixel, even when it is narrower
-    // than one sample. The filter cannot reach into the next group.
-    vec2 overlap=clamp((radius-abs(fract(uv)-.5))/pixel+.5,vec2(0),min(vec2(1),2.*radius/pixel));
-    ivec2 cell=ivec2(round((floor(uv)+.5)*pitch));
+    vec2 width=max(footprint/pitch,vec2(.001));
+    vec2 radius=mix(inner,min(inner*.7,vec2(.20,.17)),greaterThan(pitch,vec2(1)));
+    // Integrate the rectangle over the pixel, even for subpixel windows.
+    vec2 overlap=clamp((radius-abs(fract(uv)-.5))/width+.5,vec2(0),min(vec2(1),2.*radius/width));
+    ivec2 cell=ivec2(floor(uv)*pitch+floor(.5*pitch));
     return overlap.x*overlap.y*roomLighting(faceSeed,cell,night).y;
 }
 
-// Crossfade powers of two so moving the camera never slides the lights
-// along the building. Fade the last group before it, too, aliases.
+// Pixel footprint in bays, shared by the detailed and grouped lights.
+const float groupStart=.35,groupEnd=.6;
+
+// Blend fixed grids in bay space, not screen space. Split the transition
+// into the current grid, the more compressed axis doubled, and both doubled.
 float distantWindows(vec2 data,vec2 footprint,vec2 inner,float span,uint faceSeed,float night) {
     const float maxPitch=16.;
-    if(span>=.6*maxPitch) return 0.;
-    float pitch=max(2.,exp2(floor(log2(span/.3))));
-    float blend=smoothstep(.3,.6,span/pitch);
-    float a=windowGroup(data,footprint,inner,pitch,faceSeed,night);
-    if(blend==0.) return a;
-    float b=pitch<maxPitch ? windowGroup(data,footprint,inner,2.*pitch,faceSeed,night) : 0.;
-    return mix(a,b,blend);
+    if(span>=groupEnd*maxPitch) return 0.;
+    ivec2 level=ivec2(log2(max(2.*footprint/groupEnd,vec2(1))));
+    vec2 pitch=vec2(ivec2(1)<<level);
+    vec2 t=smoothstep(groupStart,groupEnd,footprint/pitch);
+    float lo=min(t.x,t.y),hi=max(t.x,t.y);
+    vec2 mid=pitch*(t.x>t.y ? vec2(2,1) : vec2(1,2));
+    float result=0.;
+    // The full-resolution term comes from the actual glazing in facade().
+    if(any(greaterThan(level,ivec2(0)))) result+=(1.-hi)*windowGroup(data,footprint,inner,pitch,faceSeed,night);
+    if(hi>lo) result+=(hi-lo)*windowGroup(data,footprint,inner,mid,faceSeed,night);
+    if(lo>0.) result+=lo*windowGroup(data,footprint,inner,2.*pitch,faceSeed,night);
+    return result*(1.-smoothstep(groupStart,groupEnd,span/maxPitch));
 }
 
 vec4 facade(vec2 data,bool tower,uint face,vec2 footprint,vec3 grid) {
@@ -513,10 +520,10 @@ vec4 facade(vec2 data,bool tower,uint face,vec2 footprint,vec3 grid) {
     vec3 filtered=mix(wall,unlit+.045,coverage);
     // Average only the unlit materials. Averaging occupancy into every
     // pixel turns the entire wall into a light, especially on offices.
-    float grouped=smoothstep(.35,.6,span);
+    float sillOffset=shed ? .17 : 0.;
     float lights=0.;
-    if(!entranceBay && grouped>0. && (lighting.rooms.y>0. || night>0.))
-        lights=distantWindows(data,footprint,inner,span,faceSeed,night);
+    if(!entranceBay && span>groupStart && (lighting.rooms.y>0. || night>0.))
+        lights=distantWindows(data-vec2(0.,sillOffset),footprint,inner,span,faceSeed,night);
     if(visibility==0.) return entranceBay ? vec4(wall,0.) : vec4(filtered,.72*lights);
     // Boards, vertical ribs, exposed beams and floor bands use the
     // existing bay coordinates and disappear before they alias.
@@ -548,7 +555,7 @@ vec4 facade(vec2 data,bool tower,uint face,vec2 footprint,vec3 grid) {
         entrance=mix(entrance,vec3(.9,.65,.26),knob*fine);
         return vec4(mix(wall,entrance,visibility),0.);
     }
-    if(shed) p.y-=.17;
+    p.y-=sillOffset;
     float surround=windowRect(p,outer,aa);
     float pane=windowRect(p,inner,aa);
     vec3 trim=glassFront ? vec3(.08,.13,.17) : mix(vec3(.23,.135,.09),vec3(.92,.85,.68),variation);
@@ -574,7 +581,8 @@ vec4 facade(vec2 data,bool tower,uint face,vec2 footprint,vec3 grid) {
 
     vec2 room=roomLighting(faceSeed,cell,night);
     vec3 glass=unlit+room.x*.09;
-    return vec4(mix(filtered,mix(casing,glass,glazing),visibility),.72*mix(glazing*room.y,lights,grouped));
+    lights+=glazing*room.y*(1.-smoothstep(groupStart,groupEnd,span));
+    return vec4(mix(filtered,mix(casing,glass,glazing),visibility),.72*lights);
 }
 
 // The emission mask is already filtered; apply it once, after shading.

@@ -61,8 +61,8 @@ public:
                        const world::HorizonWindow& horizon,const world::SkylineWindow& skyline);
     struct StreamingView {
         world::Geodetic center;
+        world::TileMemory::Camera camera;
         std::optional<world::Geodetic> ahead;
-        terrain::Lod lod;
         float speed_m_s, buildingRange_m;
         double distance_m, aerialAltitude_m;
         bool space;

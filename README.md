@@ -16,7 +16,9 @@ An interactive engine test stand with a vintage instrument panel, a Vulkan cutaw
 | [Fiat 508 S](engines/balilla.xml) | 995 cc petrol four, 65 × 75 mm | 1934 Balilla Sport Spider; also available on the stand |
 | [Mercedes-Benz 170 V](engines/170v.xml) | 1,697 cc M 136 petrol four, 73.5 × 100 mm | 1937 four-door saloon; also available on the stand |
 
-The top-right counter shows presented frames per second and resident RAM in MiB, refreshed every half second. Run with `--debug-fps` to log these values, mean and worst frame times, peak sampled RAM and the chosen GPU. Vulkan prefers a presentation-capable discrete GPU on hybrid systems. On queues supporting timestamps, the log breaks GPU time down by shadow, far, near, scenery and post-processing passes, alongside grass triangle counts. The CPU log separates scene construction, scenery selection/upload and waiting on the previous frame's GPU fence. Fence wait is not total GPU time: CPU and GPU work can overlap. Timing continues while paused. RAM excludes dedicated GPU memory.
+The top-right counter shows presented frames per second and resident RAM in MiB, refreshed every half second. Run with `--debug-fps` to log these values, mean and worst frame times, peak sampled RAM and the chosen GPU. Vulkan prefers a presentation-capable discrete GPU on hybrid systems. On queues supporting timestamps, the log breaks GPU time down by Forward+ light culling, shadow, far, near, scenery and post-processing passes. It also reports the current local light count, the size of the light masks in bytes and grass triangle counts. The CPU log separates scene construction, scenery selection/upload and waiting on the previous frame's GPU fence. Fence wait is not total GPU time: CPU and GPU work can overlap. Timing continues while paused. RAM excludes dedicated GPU memory.
+
+The Vulkan renderer uses clustered Forward+ lighting. A [compute pass](src/shaders/forward_plus.comp) builds light masks for 16-pixel columns, 16-pixel rows and 128 logarithmic depth bands. Each [shaded fragment](src/shaders/lighting.glsl) intersects the three masks for its position and evaluates only the matching lights. This works for opaque surfaces, glass, smoke and water without a depth prepass or a fixed light limit per tile. Shadow maps have their own shorter draw distances.
 
 ## Hangar vehicle bay
 
@@ -28,11 +30,15 @@ The models use the [Austin Seven saloon booklet](https://www.austin7.org/DataPag
 
 ## Road traffic
 
-The simulator aims for **500 civilian cars** at full quality, separate from the vehicles you can drive. The traffic worker fills vacancies gradually on loaded roads, outside the camera frustum and within the billboard band. Sparse road networks and a lack of clear, hidden spawn sites can leave the population below target. The FPS controller scales the refill target without removing existing cars: cars leave the population only beyond billboard range.
+The simulator aims for **750 civilian cars** at full quality, separate from the vehicles you can drive. The FPS controller can lower the refill target to **250** without removing existing cars: cars leave the population only beyond billboard range. The traffic worker fills vacancies gradually on loaded roads, outside the camera frustum and within the billboard band. Sparse road networks and a lack of clear, hidden spawn sites can leave the population below target.
 
 Each driver chooses a reachable destination at least 2 km away in a straight line and uses Dijkstra's algorithm to find the shortest legal path by lane and turn length. Drivers keep to the local side, observe mapped speed and direction restrictions, slow for bends, wait at occupied junctions and closed railway barriers, and stop for obstacles. Unsigned roads use conservative regional defaults. After a minute stuck in traffic a driver looks for a detour. A player impact can push a car onto the verge; it coasts to a stop and searches for a clear path back to its route. At the destination the car stops before choosing another trip. A [driver](src/car/traffic_driver.hpp) can also receive an explicit route and an arrival listener.
 
 Nearby traffic uses the passenger coachwork with rolling and steering wheels, spring-damped body pitch and roll, headlights and brake lights. A torque and drag model drives the four-speed gearbox and spatial exhaust sound without solving combustion or vehicle wiring. The AI billboard distance starts at 150 m and never falls below it, independently of the 500 m minimum for player vehicles. Each AI billboard uses one of 73 directional views, travelling at cruising speed while still respecting queues, junctions and lower limits.
+
+The traffic worker runs at 30 Hz and the renderer interpolates between poses. Cars share indexed 3D meshes, with one body transform and four wheel transforms per car. Within 24 m they use the detailed coachwork and individual wheel-to-road contacts. Beyond that, lighter 3D meshes retain the driver, glazing, lamps and moving wheels until the billboard transition. All active headlights, tail lamps and brake lights on traffic cars within 192 m illuminate their surroundings, even on billboards. They do not allocate shadow maps.
+
+With `--debug-fps`, the `[traffic]` line reports the resident population, close and lighter 3D cars submitted for colour rendering, their triangle count, billboards, and the total size of the traffic instance upload including shadows.
 
 ## Driving the 1937 Danube T4
 
@@ -70,7 +76,16 @@ Each tire has its own spatial audio source at the tread. Rolling speed and wheel
 
 **L** switches the 42 W headlights and 5 W red tail lamps together. **S** lights the separate 18 W stop lamps even with the headlights off; the parking brake alone does not. Selecting reverse (**Shift+Q** from neutral) lights the white 21 W reversing lamps. Each bulb has its own copper feed and return. Its brightness and projected beam follow the power heating its filament, so cranking can dim the lights. Leaving them on with the engine stopped drains the battery while in drive mode.
 
-Leaving a truck or boat does not downgrade its lighting. Within the usual light and mesh ranges, each powered truck bulb casts its own shadow and each lit boat lantern casts shadows in all directions. Nearby vehicles can illuminate and shadow one another. Distant vehicle billboards still show whether the lights were left on.
+Leaving a truck or boat does not switch off its lighting. Local shadows fade out over the last 20% of their range, then the lights continue without shadow passes. The distances below are measured from the camera; they do not change beam length or bulb brightness.
+
+| Light | Shadow cutoff | Light cutoff |
+| --- | ---: | ---: |
+| Workshop lamp | 80 m | 320 m |
+| Boat lantern | 120 m | 480 m |
+| Stock truck lamps | Mesh distance (normally 500 m) | Four times mesh distance (normally 2 km) |
+| AI car lamps | No shadow passes | 192 m |
+
+Exhaust flames light the workshop up to 320 m from the camera without casting shadows. Distant vehicle billboards still show whether the lights were left on.
 
 **Rear winch.** While driving or sailing, press **B** or click **WINCH** to select a target (press **B** again to cancel), turn the camera with the right mouse button and click an empty ring within 20 m of the rear rollers. A truck can tow a boat and a boat can tow a truck. Click a blue ring to choose an exact fitting, or click the hull or chassis to hook the reachable fitting nearest the click. A taut line bends the hooked trunk toward the vehicle. Increasing the pull can shake the crown and shed leaves, just like a vehicle impact. Holding a steady load lets the crown settle. Other trucks have a front and rear tow point, three on each side and three under the frame when tipped over. Boats have bow and stern eyes and two cleats on each side. Both winches can also grab wooden river posts. Each vehicle can be in one vehicle-to-vehicle tow at a time. Hold **I** (reel in) or **O** (pay out), or hold the matching on-screen control; release to hold the line. Press **X** or click the **X** at the attachment or **DETACH** to stow it. Use the parking brake to hold the pulling truck, or release it to recover yourself against a tree. Attaching to another truck releases its parking brake but does not change its gear.
 
@@ -688,7 +703,7 @@ CMake uses [src/](src/) as the include root. Include project headers by subsyste
 
 ## Build and test
 
-Use a C++23 compiler and CMake 3.20 or newer. The 3D view requires the Vulkan SDK (`glslc`) and a Vulkan-capable driver. CMake uses installed raylib 5.5 or downloads it. It also fetches pinned versions of pugixml, Boost.PFR and magic_enum. Windows uses native file dialogs; other platforms use portable-file-dialogs. On Linux, install Zenity or KDialog for the file picker. Keep the copied `engines` directory beside the executable when moving the build. If that raylib package does not provide GLFW, install a GLFW 3.3+ CMake package. On Linux, raylib needs the X11 and OpenGL development packages; install ALSA development headers for audio. The workshop build fetches a pinned dr_mp3 decoder. Windows uses WinHTTP for live radio and the Windows SDK's WinSQLite3 for terrain caching. Other platforms require libcurl and SQLite3 development headers.
+Use a C++23 compiler and CMake 3.20 or newer. The 3D view requires the Vulkan SDK (`glslc`) and a Vulkan driver with a queue that supports graphics, compute and presentation. CMake uses installed raylib 5.5 or downloads it. It also fetches pinned versions of pugixml, Boost.PFR and magic_enum. Windows uses native file dialogs; other platforms use portable-file-dialogs. On Linux, install Zenity or KDialog for the file picker. Keep the copied `engines` directory beside the executable when moving the build. If that raylib package does not provide GLFW, install a GLFW 3.3+ CMake package. On Linux, raylib needs the X11 and OpenGL development packages; install ALSA development headers for audio. The workshop build fetches a pinned dr_mp3 decoder. Windows uses WinHTTP for live radio and the Windows SDK's WinSQLite3 for terrain caching. Other platforms require libcurl and SQLite3 development headers.
 
 ```text
 cmake -S . -B build

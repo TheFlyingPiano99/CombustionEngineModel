@@ -2,7 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #define PLANT_UNIFORMS_ONLY
 #include "lighting.glsl"
-// ScenePass: 1 solid meshes, 2 wood/cards/particles, 3 grass, 4 tree shadows, 5 attached leaves.
+// ScenePass: 1 solid meshes, 2 wood/cards/particles, 3 grass, 4 tree shadows, 5 attached leaves, 6 traffic.
 layout(constant_id=0) const uint scenePass=1u;
 layout(location=0) in vec3 position;
 layout(location=1) in vec3 normal;
@@ -449,11 +449,30 @@ void bridgeSweep() {
     projectVertex();
 }
 
+vec3 rigidRotate(vec3 v) {
+    vec3 t=2.*cross(sizeTint.xyz,v);
+    return v+sizeTint.w*t+cross(sizeTint.xyz,t);
+}
+
 void main() {
     shoreDetail=0.;
     buildingID=0u;
     buildingSlot=-1;
     cardGrid=vec3(0.);
+    if(scenePass==6u) {
+        worldPosition=positionAngle.xyz+rigidRotate(position);
+        worldNormal=rigidRotate(normal);
+        surfaceColor=material;
+        if(material.w<=-30.) {
+            int flags=int(positionAngle.w);
+            bool on=material.w==-32. ? (flags&2)!=0 : material.w!=-33. && (flags&1)!=0;
+            float glow=on ? (material.w==-31. ? .24 : .82) : 0.;
+            float base=material.w==-30. || material.w==-33. ? .52 : .33;
+            surfaceColor=vec4(material.rgb*(base+.67*glow),glow);
+        }
+        projectVertex();
+        return;
+    }
     if(scenePass==5u) { attachedLeaf(); return; }
     if(material.a==-4.375) { fallingLeaf(); return; }
     if(material.a==-29.) { masonryEdge(position.x==0. ? positionAngle : sizeTint); return; }

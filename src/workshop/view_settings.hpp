@@ -93,12 +93,10 @@ namespace view_settings {
         // within these limits without changing the configured distances.
         float treeBudget() const { return std::min(14000.f,trees_m*performance::AdaptiveRange::maxScale); }
         float buildingBudget() const { return std::min(maxBuilding_m,buildings_m*performance::AdaptiveRange::maxScale); }
-        float reach(float nominal,float mesh,float budget) const {
-            return std::min(budget,std::max(std::min(mesh,nominal),nominal*quality));
-        }
-        float treeReach() const { return reach(trees_m,treeTransition(),treeBudget()); }
-        float buildingReach() const { return reach(buildings_m,buildingTransition(),buildingBudget()); }
-        float grassReach() const { return reach(6000,grassTransition(),6600); }
+        // Adapt the mesh/card boundary, never the population or its range.
+        float treeReach() const { return std::min(trees_m,treeBudget()); }
+        float buildingReach() const { return std::min(buildings_m,buildingBudget()); }
+        float grassReach() const { return 6000; }
         bool operator==(const Scenery&) const = default;
     };
 
