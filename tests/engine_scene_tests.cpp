@@ -6781,9 +6781,9 @@ int main(int argc, char** argv) try {
                     require(scene->nativeVertices().size()==fullCount && std::abs(scene->terrainHeightAt(peak)-z)<.05f*u,
                             "Climbing above a resident patch keeps native measurements and contact heights");
                     scene->setObserver({-115*u,0,0});
-                    view_settings::Scenery low;
-                    low.quality=.2f;
-                    scene->setObjectRanges(low);
+                    view_settings::Scenery lowFps;
+                    lowFps.quality=.2f;
+                    scene->setObjectRanges(lowFps);
                     scene->build(state);
                     require(scene->terrainVertices().size()==base && std::abs(scene->terrainHeightAt(peak)-z)<.05f*u,
                             "Low FPS keeps the ground lattice and native contact heights");
@@ -7575,6 +7575,22 @@ int main(int argc, char** argv) try {
                     require(scene->terrainRevision()==groundRevision && scene->terrainVertices().size()==fullSize &&
                             scene->nativeVertices().size()==nativeCount && hasHouse(),
                             "Changing the billboard threshold keeps the worker mesh and resident footprints");
+                }
+                {
+                    // A disk fallback may be refreshed even when the camera is stationary.
+                    const auto slot=world::MapTile::slot(lawn->key);
+                    const auto solved=scene->getMapWindow()[slot];
+                    window[slot]=std::make_shared<world::MapTile>(*lawn);
+                    scene->setMapWindow(window,closeWindow);
+                    require(solved && scene->getMapWindow()[slot]==solved,
+                            "Keep the last solved map until its same-key refresh can be published");
+                    const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+                    while(scene->terrainRevision()==groundRevision && std::chrono::steady_clock::now()<until) {
+                        scene->build(state,nullptr,.016f);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                    require(scene->getMapWindow()[slot]==window[slot],
+                            "Publish the refreshed ground and its mesh together");
                 }
                 {
                     // A loaded meadow stays on screen while the worker moves

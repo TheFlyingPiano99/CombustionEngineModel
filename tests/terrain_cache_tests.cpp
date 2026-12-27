@@ -78,6 +78,37 @@ void residencyBudget() {
     require(fetched==5 && !heights.resident(nearby) && memory->stats().used==40,"only evicted inputs refetch");
 }
 
+void admissionPressure() {
+    auto memory=std::make_shared<TileMemory>(100);
+    {
+        const TileKey failed{15,12004,10000},tooBig{15,12005,10000},fits{15,12006,10000},larger{15,12007,10000};
+        // A single worker makes the last successful delivery a barrier for the two rejected inputs.
+        TileStreamService stream([&](TileKey k,std::string& value) {
+            if(k==failed) return false;
+            value.assign(k==tooBig ? 100 : k==fits ? 5 : k==larger ? 12 : 10,'x');
+            return true;
+        },1,1);
+        stream.useMemory(memory,[](const std::string& value)->TileMemory::Bytes {return value.size();});
+        stream.retarget({a,b,c});
+        waitFor([&]{return stream.size()==3;});
+        stream.retarget({a});
+        memory->observe({tileCenter(a),1,0,.5f},95);
+        stream.retarget({a,failed,tooBig,fits});
+        waitFor([&]{return stream.get(fits).has_value();});
+        const auto full=memory->stats();
+        require(full.used==35 && full.parked==20 && !full.evicted && !stream.get(tooBig) &&
+                stream.resident(b) && stream.resident(c),
+                "Failed and oversized inputs cannot evict useful data; measured headroom is usable");
+        stream.retarget({a,fits,larger});
+        waitFor([&]{return stream.get(larger).has_value();});
+        const auto replaced=memory->stats();
+        require(replaced.used==27 && !replaced.parked && replaced.evicted==2 && stream.get(a),
+                "Evict only enough whole tiles to admit a larger payload under process memory pressure");
+        stream.retarget({a});
+    }
+    require(!memory->stats().used && !memory->stats().parked,"Stream teardown releases active and parked charges");
+}
+
 void revisit() {
     auto pool=std::make_shared<TileMemory>();
     std::atomic<int> fetched=0;
@@ -398,6 +429,7 @@ void recovery() {
 }
 int main() try {
     residencyBudget();
+    admissionPressure();
     revisit();
     completion();
     lakeRecovery();

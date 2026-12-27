@@ -170,12 +170,18 @@ public:
             skylineWindow=skyline;
             buildingsDirty=true;
         }
-        // A newly downloaded shoreline on the old, unsolved mesh would
-        // briefly show hills of water. With a worker, publish both together.
+        // Keep a solved shoreline visible during a same-key refresh. New
+        // tiles, unlike refreshes, must never inherit an aliased atlas slot.
+        const auto stage=[&](auto& sources,auto& visible,const auto& incoming) {
+            for(size_t i=0;i<incoming.size();++i) {
+                if(sources[i]==incoming[i]) continue;
+                if(!terrainBack) visible[i]=incoming[i];
+                else if(!incoming[i] || (visible[i] && visible[i]->key!=incoming[i]->key)) visible[i].reset();
+            }
+            sources=incoming;
+        };
         if(sourceHorizon!=horizon) {
-            for(size_t i=0;i<horizon.size();++i)
-                if(sourceHorizon[i]!=horizon[i]) horizonWindow[i]=terrainBack ? nullptr : horizon[i];
-            sourceHorizon=horizon;
+            stage(sourceHorizon,horizonWindow,horizon);
             terrainMeshDirty=true;
         }
         if(buildingWindow!=detail) {
@@ -185,9 +191,7 @@ public:
         }
         if (sourceMaps != maps) {
             if(!terrainBack) invalidateGrass(sourceMaps,maps,false);
-            for(size_t i=0;i<maps.size();++i)
-                if(sourceMaps[i]!=maps[i]) mapWindow[i]=terrainBack ? nullptr : maps[i];
-            sourceMaps=maps;
+            stage(sourceMaps,mapWindow,maps);
             invalidateBed();
             terrainMeshDirty = true;
         }
