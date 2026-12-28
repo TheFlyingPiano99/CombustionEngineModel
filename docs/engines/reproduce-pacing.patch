@@ -1,0 +1,367 @@
+--- a/src/render/vulkan_engine_view.cpp
++++ b/src/render/vulkan_engine_view.cpp
+@@ -21,7 +21,6 @@
+ #include "audio/workshop_radio.hpp"
+ #include "audio/radio_http.hpp"
+ #include "world/star_catalog.hpp"
+-#include "world/terrain_cache.hpp"
+ #include "ui/workshop_ui.hpp"
+ #include "ui/navigation_map.hpp"
+ #include "ui/dialogue_ui.hpp"
+@@ -59,7 +58,6 @@
+     constexpr auto sceneFormat = vk::Format::eR16G16B16A16Sfloat;
+ 
+     void check(vk::Result result, const char* operation) {
+-        if (result == vk::Result::eErrorDeviceLost) throw vk::DeviceLostError(operation);
+         if (result != vk::Result::eSuccess) {
+             throw std::runtime_error(std::string(operation) + ": " + vk::to_string(result));
+         }
+@@ -278,29 +276,6 @@
+     uint32_t queueFamily{};
+     vk::UniqueDevice device;
+     vk::Queue queue;
+-    PFN_vkCmdSetCheckpointNV markPass{};
+-    PFN_vkGetQueueCheckpointDataNV readPasses{};
+-    static constexpr std::array passNames{"begin", "lights", "shadows", "far", "ground", "scenery", "present"};
+-    void logDeviceLoss(const char* operation) const noexcept {
+-        try {
+-            const auto directory=world::TerrainCache::directory();
+-            if(directory.empty()) return;
+-            std::filesystem::create_directories(directory);
+-            std::ofstream out(directory/"truck-render.log",std::ios::app);
+-            const auto gpu=adapter.getProperties();
+-            out<<std::chrono::system_clock::now()<<" UTC "<<gpu.deviceName.data()<<" driver "<<gpu.driverVersion
+-               <<" frame "<<presentedFrames<<" rpm "<<scene.truck.rpm<<" "<<operation<<'\n';
+-            if(!readPasses) return;
+-            uint32_t count=0;
+-            readPasses(queue,&count,nullptr);
+-            std::vector<VkCheckpointDataNV> checkpoints(count,{VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV});
+-            if(count) readPasses(queue,&count,checkpoints.data());
+-            for(const auto& item:checkpoints)
+-                for(const auto& label:passNames)
+-                    if(item.pCheckpointMarker==&label)
+-                        out<<"stage "<<item.stage<<" reached "<<label<<'\n';
+-        } catch(...) {} // Diagnostics must never prevent recovery.
+-    }
+     vk::UniqueCommandPool commandPool;
+     vk::UniqueCommandBuffer command;
+     vk::UniqueSemaphore acquired;
+@@ -749,8 +724,7 @@
+     std::uint64_t presentedFrames{};
+     bool shifted=false;
+ 
+-    Impl(EngineScene& worldScene, bool baseline,
+-         const vk::PhysicalDeviceProperties* failed=nullptr) : scene(worldScene), engineBaseline(baseline) {
++    Impl(EngineScene& worldScene, bool baseline) : scene(worldScene), engineBaseline(baseline) {
+         scene.enableTerrainWorker();
+         bible.fetch=[](const std::string& url,std::string& bytes,std::stop_token stop) {
+             return workshop_radio::downloadLimited(url,bytes,8*1024*1024,stop);
+@@ -768,11 +742,8 @@
+         glfwWindowHint(GLFW_BLUE_BITS, mode->blueBits);
+         glfwWindowHint(GLFW_REFRESH_RATE, mode->refreshRate);
+         if (engineBaseline) glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+-        const bool reduced=failed!=nullptr;
+-        window.reset(glfwCreateWindow(reduced ? std::min(mode->width,1280) : mode->width,
+-                                      reduced ? std::min(mode->height,720) : mode->height,
+-                                      "Combustion Engine Model",
+-                                      engineBaseline || reduced ? nullptr : monitor, nullptr));
++        window.reset(glfwCreateWindow(mode->width, mode->height, "Combustion Engine Model",
++                                      engineBaseline ? nullptr : monitor, nullptr));
+         if (!window) {
+             throw std::runtime_error("Could not open the Vulkan engine window");
+         }
+@@ -817,27 +788,19 @@
+         if (!extensions || extensionCount == 0) {
+             throw std::runtime_error("GLFW did not provide Vulkan surface extensions");
+         }
+-        std::vector<const char*> requested(extensions,extensions+extensionCount);
+-        const auto instanceExtensions=vk::enumerateInstanceExtensionProperties();
+-        const auto supports=[](const auto& list,const char* name) {
+-            return std::ranges::any_of(list,[&](const auto& e){ return !std::strcmp(e.extensionName,name); });
+-        };
+-        const auto props2=VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
+-        const bool diagnosticSupport=supports(instanceExtensions,props2);
+-        if(diagnosticSupport && !std::ranges::any_of(requested,[&](const char* n){return !std::strcmp(n,props2);}))
+-            requested.push_back(props2);
+-        instance = vk::createInstanceUnique(vk::InstanceCreateInfo({}, &app, 0, nullptr,
+-                                            uint32_t(requested.size()), requested.data()));
++        instance = vk::createInstanceUnique(vk::InstanceCreateInfo({}, &app, 0, nullptr, extensionCount, extensions));
+         VkSurfaceKHR rawSurface{};
+         check(vk::Result(glfwCreateWindowSurface(*instance, window.get(), nullptr, &rawSurface)), "Create Vulkan surface");
+         surface = vk::UniqueSurfaceKHR(rawSurface, {*instance});
+         // The first present-capable device on hybrid laptops is often
+         // the display controller rather than the discrete renderer.
++        int best=-1;
+         for (const auto candidate : instance->enumeratePhysicalDevices()) {
+-            const auto info=candidate.getProperties();
+-            if(info.deviceType!=vk::PhysicalDeviceType::eDiscreteGpu) continue;
+-            if(failed && (info.vendorID!=failed->vendorID || info.deviceID!=failed->deviceID ||
+-                          std::strcmp(info.deviceName,failed->deviceName))) continue;
++            const auto type=candidate.getProperties().deviceType;
++            const int score=type==vk::PhysicalDeviceType::eDiscreteGpu ? 3 :
++                            type==vk::PhysicalDeviceType::eIntegratedGpu ? 2 :
++                            type==vk::PhysicalDeviceType::eCpu ? 0 : 1;
++            if(score<=best) continue;
+             const auto extensions = candidate.enumerateDeviceExtensionProperties();
+             if (std::none_of(extensions.begin(), extensions.end(), [](const auto& extension) {
+                     return std::strcmp(extension.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0;
+@@ -850,31 +813,18 @@
+                 if ((families[i].queueFlags & required)==required && candidate.getSurfaceSupportKHR(i, *surface)) {
+                     adapter = candidate;
+                     queueFamily = i;
+-
++                    best=score;
+                     break;
+                 }
+             }
+-            if(adapter) break;
+         }
+         if (!adapter) {
+-            throw std::runtime_error("No suitable dedicated Vulkan GPU for graphics, compute and presentation");
++            throw std::runtime_error("No Vulkan queue supports graphics, Forward+ compute and presentation to the engine window");
+         }
+         const float priority = 1;
+         const vk::DeviceQueueCreateInfo queueInfo({}, queueFamily, 1, &priority);
+-        std::vector<const char*> deviceExtensions{VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+-        const auto diagnostic=VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME;
+-        const bool checkpoints=diagnosticSupport && supports(adapter.enumerateDeviceExtensionProperties(),diagnostic);
+-        if(checkpoints) deviceExtensions.push_back(diagnostic);
+-        const auto info=adapter.getProperties();
+-        std::fprintf(stderr,"[render] Vulkan adapter %s, driver %u\n",info.deviceName.data(),info.driverVersion);
+-        vk::PhysicalDeviceFeatures enabled{};
+-        enabled.robustBufferAccess=adapter.getFeatures().robustBufferAccess;
+-        device = adapter.createDeviceUnique(vk::DeviceCreateInfo({}, 1, &queueInfo, 0, nullptr,
+-                                            uint32_t(deviceExtensions.size()),deviceExtensions.data(),&enabled));
+-        if(checkpoints) {
+-            markPass=reinterpret_cast<PFN_vkCmdSetCheckpointNV>(device->getProcAddr("vkCmdSetCheckpointNV"));
+-            readPasses=reinterpret_cast<PFN_vkGetQueueCheckpointDataNV>(device->getProcAddr("vkGetQueueCheckpointDataNV"));
+-        }
++        const char* swapExtension = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
++        device = adapter.createDeviceUnique(vk::DeviceCreateInfo({}, 1, &queueInfo, 0, nullptr, 1, &swapExtension));
+         queue = device->getQueue(queueFamily, 0);
+         commandPool = device->createCommandPoolUnique({vk::CommandPoolCreateFlagBits::eResetCommandBuffer, queueFamily});
+         auto commands = device->allocateCommandBuffersUnique({*commandPool, vk::CommandBufferLevel::ePrimary, 1});
+@@ -1296,8 +1246,7 @@
+         const float span=drivingClock.live(seconds);
+         const auto start=glfwGetTime();
+         scene.advanceTruck(span,controls);
+-        drivingClock.observe(span,glfwGetTime()-start,seconds,
+-                             controls.start && scene.truck.roadDrive() && scene.truck.rpm<450);
++        drivingClock.observe(span,glfwGetTime()-start,seconds);
+         return span;
+     }
+     void driveTruck(GUI& gui,float seconds,bool orbit,bool click,Vector2 mouse) {
+@@ -1523,23 +1472,15 @@
+             if (scriptedDriving && baselineTime>=(liveEntry ? 1 : 20)) {
+                 if (!scene.truck.driving) {
+                     if (!scene.truck.engine) throw std::runtime_error("Missing benchmark truck");
+-                    if(liveEntry) {
+-                        workshop_ui::Frame scope(consoleCanvas,uiInput);
+-                        transferTruck(true,gui);
+-                    } else scene.takeControl(EngineScene::FlightTarget::truck,0);
++                    scene.takeControl(EngineScene::FlightTarget::truck,0);
+                     scene.truck.measureEngine=true;
+                 }
+                 Car::Controls keys;
+                 // The predictive preflight may lag far behind wall time.
+                 // Wait for two physical seconds before engaging first.
+                 const auto* drive=scene.truck.roadDrive();
+-                if (liveEntry && (cameraMotion.moving() || drive->resting<std::chrono::milliseconds(100) ||
+-                                  drive->total.elapsed-drive->resting<std::chrono::milliseconds(1800))) {
+-                    // Exercise the same keyboard mapping and camera handoff as a driver.
+-                    uiInput.keys[GLFW_KEY_P]=!cameraMotion.moving() && drive->resting>=std::chrono::milliseconds(100);
+-                    workshop_ui::Frame scope(consoleCanvas,uiInput);
+-                    driveTruck(gui,seconds,false,false,{});
+-                    uiInput.keys[GLFW_KEY_P]=false;
++                if (liveEntry && (baselineTime<2 || drive->resting<std::chrono::milliseconds(100))) {
++                    advanceLiveTruck(seconds,{});
+                     return {};
+                 }
+                 const double elapsed=drive ? std::chrono::duration<double>(drive->total.elapsed-drive->resting).count()
+@@ -3552,50 +3493,43 @@
+         const vk::DescriptorImageInfo printImage(*characterSampler,*next->chartPrint.view,Layout::eShaderReadOnlyOptimal);
+         device->updateDescriptorSets(vk::WriteDescriptorSet(printSet,0,0,1,
+             vk::DescriptorType::eCombinedImageSampler,&printImage),{});
+-        // A cold driver cache can take seconds per pipeline. Keep GLFW
+-        // callbacks on this thread while the worker only builds pipelines.
+-        auto compile=std::async(std::launch::async,[&] {
+-            next->printPipeline=createUiPipeline(*next,*next->printRenderPass,false);
+-
+-            next->pipeline = createScenePipeline(*next, *fragmentShader, SceneBlend::opaque,
+-                                                 *next->sceneRenderPass, *pipelineLayout);
+-            next->sceneryPipeline = createSceneryPipeline(next.get());
+-            next->trafficPipeline = createSceneryPipeline(next.get(),ScenePass::traffic);
+-            next->treeCardPipeline = createSceneryPipeline(next.get(),ScenePass::cards);
+-            next->canopyPipeline = createSceneryPipeline(next.get(),ScenePass::canopy);
+-            next->grassPipeline = createSceneryPipeline(next.get(),ScenePass::grass);
+-            next->characterPipeline = createCharacterPipeline(*next, *characterVertexShader, *characterFragmentShader,
+-                                                              vk::CullModeFlagBits::eNone);
+-            next->outlinePipeline = createCharacterPipeline(*next, *outlineVertexShader, *outlineFragmentShader,
+-                                                            vk::CullModeFlagBits::eFront);
+-            next->propellerDepthPipeline = createPropellerPipeline(*next, false);
+-            next->propellerPipeline = createPropellerPipeline(*next, true);
+-            const vk::PipelineVertexInputStateCreateInfo noInputs;
+-            next->blurPipeline = createPipeline(*next, *next->presentRenderPass, *fullscreenShader, *blurShader,
+-                                                *blurPipelineLayout, noInputs, vk::CullModeFlagBits::eNone, false);
+-            next->hubDepthPipeline = createScenePipeline(*next, {}, SceneBlend::depthOnly,
+-                                                         *next->presentRenderPass, *pipelineLayout, 1);
+-            next->presentDustPipeline = createScenePipeline(*next, *dustFragmentShader, SceneBlend::translucent,
+-                                                            *next->presentRenderPass, *pipelineLayout, 1);
+-            next->panelPipeline = createUiPipeline(*next, *next->sceneRenderPass, true);
+-            next->chromePipeline = createUiPipeline(*next, *next->presentRenderPass, false, 1);
+-            next->inventoryChromePipeline = createUiPipeline(*next, *next->inventoryRenderPass, false);
+-            const vk::VertexInputBindingDescription itemBinding(0, sizeof(inventory::Vertex), vk::VertexInputRate::eVertex);
+-            const std::array itemAttributes{
+-                vk::VertexInputAttributeDescription(0, 0, vk::Format::eR32G32B32Sfloat, offsetof(inventory::Vertex, position)),
+-                vk::VertexInputAttributeDescription(1, 0, vk::Format::eR8G8B8A8Unorm, offsetof(inventory::Vertex, paint))};
+-            const vk::PipelineVertexInputStateCreateInfo items({}, 1, &itemBinding, uint32_t(itemAttributes.size()),
+-                                                               itemAttributes.data());
+-            next->inventoryPipeline = createPipeline(*next, *next->inventoryRenderPass, *inventoryVertexShader,
+-                *inventoryFragmentShader, *inventoryLayout, items, vk::CullModeFlagBits::eNone);
+-            next->glassPipeline = createScenePipeline(*next, *glassFragmentShader, SceneBlend::alphaLayer,
+-                                                      *next->sceneRenderPass, *glassPipelineLayout);
+-            next->glassDepthPipeline = createScenePipeline(*next, *glassFragmentShader, SceneBlend::depthOnly,
+-                                                           *next->sceneRenderPass, *glassPipelineLayout);
+-        });
+-        while(compile.wait_for(std::chrono::milliseconds(30))!=std::future_status::ready)
+-            glfwPollEvents();
+-        compile.get();
++        next->printPipeline=createUiPipeline(*next,*next->printRenderPass,false);
++
++        next->pipeline = createScenePipeline(*next, *fragmentShader, SceneBlend::opaque,
++                                             *next->sceneRenderPass, *pipelineLayout);
++        next->sceneryPipeline = createSceneryPipeline(next.get());
++        next->trafficPipeline = createSceneryPipeline(next.get(),ScenePass::traffic);
++        next->treeCardPipeline = createSceneryPipeline(next.get(),ScenePass::cards);
++        next->canopyPipeline = createSceneryPipeline(next.get(),ScenePass::canopy);
++        next->grassPipeline = createSceneryPipeline(next.get(),ScenePass::grass);
++        next->characterPipeline = createCharacterPipeline(*next, *characterVertexShader, *characterFragmentShader,
++                                                          vk::CullModeFlagBits::eNone);
++        next->outlinePipeline = createCharacterPipeline(*next, *outlineVertexShader, *outlineFragmentShader,
++                                                        vk::CullModeFlagBits::eFront);
++        next->propellerDepthPipeline = createPropellerPipeline(*next, false);
++        next->propellerPipeline = createPropellerPipeline(*next, true);
++        const vk::PipelineVertexInputStateCreateInfo noInputs;
++        next->blurPipeline = createPipeline(*next, *next->presentRenderPass, *fullscreenShader, *blurShader,
++                                            *blurPipelineLayout, noInputs, vk::CullModeFlagBits::eNone, false);
++        next->hubDepthPipeline = createScenePipeline(*next, {}, SceneBlend::depthOnly,
++                                                     *next->presentRenderPass, *pipelineLayout, 1);
++        next->presentDustPipeline = createScenePipeline(*next, *dustFragmentShader, SceneBlend::translucent,
++                                                        *next->presentRenderPass, *pipelineLayout, 1);
++        next->panelPipeline = createUiPipeline(*next, *next->sceneRenderPass, true);
++        next->chromePipeline = createUiPipeline(*next, *next->presentRenderPass, false, 1);
++        next->inventoryChromePipeline = createUiPipeline(*next, *next->inventoryRenderPass, false);
++        const vk::VertexInputBindingDescription itemBinding(0, sizeof(inventory::Vertex), vk::VertexInputRate::eVertex);
++        const std::array itemAttributes{
++            vk::VertexInputAttributeDescription(0, 0, vk::Format::eR32G32B32Sfloat, offsetof(inventory::Vertex, position)),
++            vk::VertexInputAttributeDescription(1, 0, vk::Format::eR8G8B8A8Unorm, offsetof(inventory::Vertex, paint))};
++        const vk::PipelineVertexInputStateCreateInfo items({}, 1, &itemBinding, uint32_t(itemAttributes.size()),
++                                                           itemAttributes.data());
++        next->inventoryPipeline = createPipeline(*next, *next->inventoryRenderPass, *inventoryVertexShader,
++            *inventoryFragmentShader, *inventoryLayout, items, vk::CullModeFlagBits::eNone);
++        next->glassPipeline = createScenePipeline(*next, *glassFragmentShader, SceneBlend::alphaLayer,
++                                                  *next->sceneRenderPass, *glassPipelineLayout);
++        next->glassDepthPipeline = createScenePipeline(*next, *glassFragmentShader, SceneBlend::depthOnly,
++                                                       *next->sceneRenderPass, *glassPipelineLayout);
+         const auto framebuffer = [&](vk::RenderPass pass, const GpuTexture& color, const GpuTexture& depth) {
+             const std::array views{*color.view, *depth.view};
+             return device->createFramebufferUnique({{}, pass, uint32_t(views.size()), views.data(), next->extent.width,
+@@ -4827,7 +4761,6 @@
+             if(const auto* ink=bible.updatePrint()) recordBookPrint(*ink);
+         }
+         const auto timestamp=[&](uint32_t slot) {
+-            if(markPass && scene.truck.driving) markPass(*command,&passNames[slot]);
+             if(timing && gpuTiming)
+                 command->writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,*gpuTiming,slot);
+         };
+@@ -5607,15 +5540,12 @@
+             throw vk::DeviceLostError("Simulated truck entry device loss");
+         }
+         impl->draw(state, gui, data, airflow);
+-    } catch (const vk::DeviceLostError& error) {
+-        if(!exerciseDeviceLoss && !impl->engineBaseline && worldScene->truck.driving)
+-            impl->logDeviceLoss(error.what());
++    } catch (const vk::DeviceLostError&) {
+         // A lost logical device cannot be used again. Recreate it once
+         // without repeating a physics step or reinstalling the vehicle.
+         if (recoveredDevice || !worldScene->truck.driving || (impl->engineBaseline && !impl->liveEntry))
+             throw;
+         recoveredDevice=true;
+-        const auto failed=impl->adapter.getProperties();
+         const auto hidden=impl->engineBaseline;
+         const auto elapsed=impl->baselineTime;
+         const auto shifted=impl->shifted;
+@@ -5637,7 +5567,7 @@
+             gui.cancelInteraction();
+         }
+         impl.reset();
+-        impl=std::make_unique<Impl>(*worldScene,hidden,&failed);
++        impl=std::make_unique<Impl>(*worldScene,hidden);
+         impl->liveEntry=hidden;
+         impl->baselineTime=elapsed;
+         impl->shifted=shifted;
+--- a/src/car/frame_pacing.hpp
++++ b/src/car/frame_pacing.hpp
+@@ -20,12 +20,9 @@
+         skipped_s+=double(elapsed)-span;
+         return span;
+     }
+-    void observe(float span,double busy,float frame,bool cranking=false) {
++    void observe(float span,double busy,float frame) {
+         if (!(span>0 && busy>0)) return;
+-        // While the driver holds the starter, let the full-resolution
+-        // solver use more of a slow frame. Keep the same chassis cap.
+-        const float budget=cranking ? std::clamp(frame*.65f,.012f,.080f)
+-                                    : std::clamp(frame/3,.012f,.040f);
++        const float budget=std::clamp(frame/3,.012f,.040f);
+         const float target=float(budget*span/busy);
+         liveLimit=std::clamp(target,.002f,std::min(.065f,1.25f*liveLimit));
+     }
+--- a/tests/engine_scene_tests.cpp
++++ b/tests/engine_scene_tests.cpp
+@@ -1610,11 +1610,6 @@
+                 std::abs(live.skipped_s+first+next-.300)<1e-7,"Live overload must shed and report wall debt");
+         live.observe(next,.001,.010f);
+         require(live.live(.010f)>next && pacing.skipped_s==0,"Only the live clock can skip and recover");
+-        truck_view::FramePacing starter;
+-        starter.observe(.012f,.080,.2f,true);
+-        require(std::abs(starter.live(.2f)-.012f)<1e-6f,"Starter must use the additional slow-frame budget");
+-        starter.observe(.012f,.080,.2f,false);
+-        require(std::abs(starter.live(.2f)-.006f)<1e-6f,"Release must restore normal driving limits");
+     }
+     for(auto band:{scene_depth::floating,scene_depth::fixed}) {
+         float previous=0;
+--- a/tests/Test-LiveRoad.ps1
++++ b/tests/Test-LiveRoad.ps1
+@@ -20,10 +20,6 @@
+     & $app --engine-road-recover > $path 2> $log
+     if ($LASTEXITCODE -ne 0 -or @(Select-String -Path $log -SimpleMatch '[T4] Vulkan renderer restored').Count -ne 1) {
+         throw 'Missing renderer recovery during cranking'
+-    }
+-    $gpu = @(Get-Content $log | Where-Object { $_.StartsWith('[render] Vulkan adapter ') })
+-    if ($gpu.Count -ne 2 -or $gpu[0] -ne $gpu[1]) {
+-        throw 'Renderer recovery must retain the dedicated GPU'
+     }
+     & $measure -Path $path -PredictiveRoad -LiveEntry | Tee-Object -Variable restored | Out-Host
+     $restored | Export-Csv (Join-Path $Build '../truck-recovery-summary.csv')
+--- a/tests/Measure-EngineBaseline.ps1
++++ b/tests/Measure-EngineBaseline.ps1
+@@ -70,18 +70,13 @@
+     }
+     if ($LiveEntry) {
+         $peak = ($frames | Measure-Object road_rpm -Maximum).Maximum
+-        $crank = $frames | Where-Object { [long]$_.road_steps -gt 0 } | Select-Object -First 1
+-        $caught = $frames | Where-Object { [double]$_.road_rpm -ge 500 } | Select-Object -First 1
+         if (!$stall -or $priorRest -le 0 -or $peak -lt 500 -or
+-            !$crank -or !$caught -or [double]$crank.road_rpm -ge 500 -or
+             [double]$frames[-1].road_fuel_kg -ge [double]$frames[0].road_fuel_kg) {
+             throw 'Live entry did not exercise rest, start and overload'
+         }
+         [pscustomobject]@{
+             Mode='LiveEntry'; Wall_s=$priorWall; RoadSim_s=$frames[-1].road_sim_s; Rest_s=$priorRest
+             RoadSkipped_s=$priorSkip; StandSkipped_s=$priorStandSkip; PeakRPM=$peak
+-            FirstCrank_s=[double]$crank.wall_s; Reached500_s=[double]$caught.wall_s
+-            CrankingWall_s=[double]$caught.wall_s-[double]$crank.wall_s
+             PeakTraffic=($frames|Measure-Object traffic -Maximum).Maximum
+             FrameP95_ms=(@($frames.frame_ms | ForEach-Object { [double]$_ } | Sort-Object))[[Math]::Ceiling(.95*$frames.Count)-1]
+         }

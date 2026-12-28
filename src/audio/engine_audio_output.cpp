@@ -1,5 +1,19 @@
 // Platform audio backends for AudioOutput (see engine_audio_synthesis.hpp).
 #include "audio/engine_audio_synthesis.hpp"
+#include <cstdio>
+
+namespace {
+    std::atomic<std::uint64_t> deviceUnderruns{0};
+    std::atomic<bool> measureOutput{false};
+}
+
+void AudioOutput::measurePlayback(bool enabled) {
+    measureOutput.store(enabled,std::memory_order_relaxed);
+}
+
+std::uint64_t AudioOutput::underruns() {
+    return deviceUnderruns.load(std::memory_order_relaxed);
+}
 
 namespace spatial {
     namespace {
@@ -66,7 +80,7 @@ namespace spatial {
 */
 struct AudioOutput::Implementation {
     static constexpr std::size_t blockCount = 8;
-    static constexpr std::size_t primeBlocks = 5;   // about 60 % of the buffer is queued before playback starts
+    static constexpr std::size_t primeBlocks = 6;   // 75% reserve and two free refill blocks
 
     HWAVEOUT device = nullptr;
     HANDLE blockDone = nullptr;
@@ -75,10 +89,16 @@ struct AudioOutput::Implementation {
     std::size_t current = 0;
     std::size_t fill = 0;
     std::size_t blockSize = 0;
+    const unsigned rate;
+    std::uint64_t dropouts = 0;
+    // Measure final, gain-adjusted WinMM blocks without recording audio.
+    std::uint64_t frames{},clipped{};
+    double energy{};
+    int peak{},joinStep{},insideStep{},last[2]{};
     bool paused = false;
     bool open = false;
 
-    Implementation(unsigned sampleRate_Hz, double bufferLatency_s) {
+    Implementation(unsigned sampleRate_Hz, double bufferLatency_s) : rate(sampleRate_Hz) {
         blockSize = std::max<std::size_t>(
             64, static_cast<std::size_t>(sampleRate_Hz * bufferLatency_s / blockCount));
         WAVEFORMATEX format{};
@@ -111,11 +131,28 @@ struct AudioOutput::Implementation {
         open = true;
     }
 
+    void fadeBlock(bool fadeIn) {
+        const auto frames=fill/2;
+        const auto ramp=std::min(frames,std::max(std::size_t(1),std::size_t(rate/200)));
+        for(std::size_t i=0;i<ramp;++i) {
+            const double x=double(i)/ramp;
+            const auto frame=fadeIn ? i : frames-1-i;
+            for(int c=0;c<2;++c) {
+                auto& sample=blocks[current][2*frame+c];
+                sample=std::int16_t(sample*x*x*(3-2*x));
+            }
+        }
+    }
+
     ~Implementation() {
         if (!open) {
             return;
         }
-        if (fill > 0) {
+        // The mixer can stop long before the window and terrain workers
+        // finish shutting down. Never restart a drained device to play an
+        // old partial block. If playback is still active, taper its tail.
+        if (fill && (paused || blocksInFlight())) {
+            fadeBlock(false);
             submit();
         }
         if (paused) {
@@ -132,6 +169,14 @@ struct AudioOutput::Implementation {
         }
         waveOutClose(device);
         CloseHandle(blockDone);
+        if(frames) std::fprintf(stderr,
+            "[pcm] hz=%u frames=%llu rms=%.6f peak=%d clipped=%llu max_join_step=%d max_inside_step=%d\n",
+            rate,static_cast<unsigned long long>(frames),std::sqrt(energy/(2.*frames))/32768.,peak,
+            static_cast<unsigned long long>(clipped),joinStep,insideStep);
+        // Report off the refill path. The engine and the workshop use
+        // separate devices, so a healthy exhaust queue can mask a dry mix.
+        if(dropouts) std::fprintf(stderr,"[audio] %u Hz waveOut stream, %llu underruns\n",
+            rate,static_cast<unsigned long long>(dropouts));
     }
 
     void waitUntilFree(WAVEHDR& header) {
@@ -150,8 +195,26 @@ struct AudioOutput::Implementation {
     void submit() {
         if (!paused && blocksInFlight() == 0) {
             // The device ran dry: hold the new audio back until the buffer is primed again.
+            deviceUnderruns.fetch_add(1, std::memory_order_relaxed);
+            ++dropouts;
+            // Restart from silence after a real gap. Preserve stereo phase.
+            fadeBlock(true);
             waveOutPause(device);
             paused = true;
+        }
+        if(measureOutput.load(std::memory_order_relaxed)) {
+            for(std::size_t i=0;i<fill;++i) {
+                const int value=blocks[current][i];
+                energy+=double(value)*value;
+                peak=std::max(peak,std::abs(value));
+                clipped+=std::abs(value)>=32767;
+                if(frames || i>=2) {
+                    auto& step=i<2 ? joinStep : insideStep;
+                    step=std::max(step,std::abs(value-last[i%2]));
+                }
+                last[i%2]=value;
+            }
+            frames+=fill/2;
         }
         WAVEHDR& header = headers[current];
         header.dwBufferLength = static_cast<DWORD>(fill * sizeof(std::int16_t));
@@ -166,7 +229,9 @@ struct AudioOutput::Implementation {
     }
 
     std::size_t queuedSamples() const {
-        std::size_t queued = fill;
+        // Partial blocks have not been submitted to waveOut yet. Counting
+        // them hides starvation while the mixer is still assembling a block.
+        std::size_t queued = 0;
         for (const auto& header : headers) {
             if (!(header.dwFlags & WHDR_DONE)) {
                 queued += header.dwBufferLength / sizeof(std::int16_t);
@@ -247,6 +312,7 @@ struct AudioOutput::Implementation {
             const snd_pcm_sframes_t written = snd_pcm_writei(device, samples, static_cast<snd_pcm_uframes_t>(count));
             if (written < 0) {
                 // Recover from underruns (simulation slower than real time) and suspends.
+                if (written == -EPIPE) deviceUnderruns.fetch_add(1, std::memory_order_relaxed);
                 if (snd_pcm_recover(device, static_cast<int>(written), 1) < 0) {
                     return;
                 }
@@ -271,8 +337,15 @@ struct AudioOutput::Implementation {
 
 #endif
 
+void AudioOutput::prioritizeMixer() {
+#if defined(_WIN32)
+    SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
+#endif
+}
+
 AudioOutput::AudioOutput(unsigned sampleRate_Hz, double bufferLatency_s)
-    : implementation(std::make_unique<Implementation>(sampleRate_Hz, bufferLatency_s)), master(sampleRate_Hz) {}
+    : implementation(std::make_unique<Implementation>(sampleRate_Hz, bufferLatency_s)),
+      master(sampleRate_Hz), seam(sampleRate_Hz) {}
 
 AudioOutput::~AudioOutput() = default;
 
@@ -281,6 +354,7 @@ bool AudioOutput::isOpen() const { return implementation->open; }
 void AudioOutput::write(std::int16_t* samples, std::size_t count) {
     if (implementation->open) {
         master.apply(samples, count);
+        seam.apply(samples,count);
         implementation->write(samples, count);
     }
 }

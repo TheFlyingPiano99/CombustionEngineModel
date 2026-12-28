@@ -1,0 +1,440 @@
+--- a/src/gas/state_batch.hpp
++++ b/src/gas/state_batch.hpp
+@@ -9,8 +9,7 @@
+ 
+ namespace detail {
+ #ifdef CYCLE_AVX_RECOVERY
+-bool recoverBatch(GasCell<double>* const* group,bool hot);
+-bool recoverBatch(GasCell<float>* const* group,bool hot);
++bool recoverFour(GasCell<double>* const* group,bool hot);
+ 
+ inline bool canBatch() {
+ #ifdef _MSC_VER
+@@ -34,27 +33,26 @@
+ template<class T>
+ class StateBatch {
+     using Cell = GasCell<T>;
+-    static constexpr unsigned width = 32/sizeof(T);
+-    Cell* pending[2][width];
++    Cell* pending[2][4];
+     unsigned count[2]{};
+     bool enabled;
+     static void scalar(Cell& c) {
+         c.gas = decltype(c.gas)::read(c.parcel,c.volume,c.gas.kelvin);
+     }
+ public:
+-    explicit StateBatch(bool useBatch = true) : enabled(useBatch && canBatch()) {}
++    explicit StateBatch(bool useBatch = true) : enabled(useBatch && std::is_same_v<T,double> && canBatch()) {}
+     void add(Cell& c) {
+ #ifdef CYCLE_AVX_RECOVERY
+-        if constexpr (std::is_same_v<T,double> || std::is_same_v<T,float>) {
++        if constexpr (std::is_same_v<T,double>) {
+             const T t = c.gas.kelvin;
+             if (enabled && t > Mixture<T>::minimum && t < Mixture<T>::maximum) {
+                 const bool hot = t >= Mixture<T>::split;
+                 auto& group = pending[hot];
+                 auto& size = count[hot];
+                 group[size++] = &c;
+-                if (size == width) {
++                if (size == 4) {
+                     size = 0;
+-                    if (!recoverBatch(group,hot))
++                    if (!recoverFour(group,hot))
+                         for (auto cell : group) scalar(*cell);
+                 }
+                 return;
+--- a/src/gas/state_batch.cpp
++++ b/src/gas/state_batch.cpp
+@@ -16,109 +16,74 @@
+     friend Four operator&(Four a,Four b) { return _mm256_and_pd(a.v,b.v); }
+     friend Four operator|(Four a,Four b) { return _mm256_or_pd(a.v,b.v); }
+     bool all() const { return _mm256_movemask_pd(v) == 15; }
+-    bool any() const { return _mm256_movemask_pd(v) != 0; }
+-    Four nonnegative() const { return _mm256_cmp_pd(v,_mm256_setzero_pd(),_CMP_GE_OQ); }
+-    Four within(Four tol) const {
+-        return _mm256_cmp_pd(_mm256_andnot_pd(_mm256_set1_pd(-0.),v),tol.v,_CMP_LE_OQ);
+-    }
+-    Four root() const { return _mm256_sqrt_pd(v); }
+-    void store(double* out) const { _mm256_store_pd(out,v); }
+     Four choose(Four yes,Four no) const { return _mm256_blendv_pd(no.v,yes.v,v); }
+-};
+-
+-struct Eight {
+-    __m256 v;
+-    Eight() = default;
+-    Eight(__m256 x) : v(x) {}
+-    Eight(float x) : v(_mm256_set1_ps(x)) {}
+-    friend Eight operator+(Eight a,Eight b) { return _mm256_add_ps(a.v,b.v); }
+-    friend Eight operator-(Eight a,Eight b) { return _mm256_sub_ps(a.v,b.v); }
+-    friend Eight operator*(Eight a,Eight b) { return _mm256_mul_ps(a.v,b.v); }
+-    friend Eight operator/(Eight a,Eight b) { return _mm256_div_ps(a.v,b.v); }
+-    friend Eight operator<(Eight a,Eight b) { return _mm256_cmp_ps(a.v,b.v,_CMP_LT_OQ); }
+-    friend Eight operator&(Eight a,Eight b) { return _mm256_and_ps(a.v,b.v); }
+-    friend Eight operator|(Eight a,Eight b) { return _mm256_or_ps(a.v,b.v); }
+-    bool all() const { return _mm256_movemask_ps(v) == 255; }
+-    bool any() const { return _mm256_movemask_ps(v) != 0; }
+-    Eight nonnegative() const { return _mm256_cmp_ps(v,_mm256_setzero_ps(),_CMP_GE_OQ); }
+-    Eight within(Eight tol) const {
+-        return _mm256_cmp_ps(_mm256_andnot_ps(_mm256_set1_ps(-0.f),v),tol.v,_CMP_LE_OQ);
+-    }
+-    Eight root() const { return _mm256_sqrt_ps(v); }
+-    void store(float* out) const { _mm256_store_ps(out,v); }
+-    Eight choose(Eight yes,Eight no) const { return _mm256_blendv_ps(no.v,yes.v,v); }
+ };
+ 
+ // A group commits only after every lane passes. A branch crossing, invalid
+ // inventory or a failed Newton step replays the original cells individually.
+-template<bool hot,class T>
+-bool invert(GasCell<T>* const* p) {
+-    using Cell = GasCell<T>;
+-    using M = Mixture<T>;
+-    using Pack = std::conditional_t<std::is_same_v<T,double>,Four,Eight>;
+-    constexpr int width = 32/sizeof(T);
+-    const auto gather = [&](auto field) -> Pack {
+-        if constexpr (width == 4)
+-            return _mm256_setr_pd(field(*p[0]),field(*p[1]),field(*p[2]),field(*p[3]));
+-        else
+-            return _mm256_setr_ps(field(*p[0]),field(*p[1]),field(*p[2]),field(*p[3]),
+-                                  field(*p[4]),field(*p[5]),field(*p[6]),field(*p[7]));
++template<bool hot>
++bool invert(GasCell<double>* const* p) {
++    using Cell = GasCell<double>;
++    using M = Mixture<double>;
++    const auto gather = [&](auto field) -> Four {
++        return _mm256_setr_pd(field(*p[0]),field(*p[1]),field(*p[2]),field(*p[3]));
+     };
+-    std::array<Pack,speciesCount> kg;
+-    Pack mass(0.), valid = Pack(0.) < 1.;
++    std::array<Four,speciesCount> kg;
++    Four mass(0.), valid = Four(0.) < 1.;
+     for (unsigned i=0; i<speciesCount; ++i) {
+         kg[i] = gather([i](const Cell& c) { return c.parcel.kg[i]; });
+-        valid = valid & kg[i].nonnegative();
++        valid = valid & Four(_mm256_cmp_pd(kg[i].v,_mm256_setzero_pd(),_CMP_GE_OQ));
+         mass = mass+kg[i];
+     }
+-    if (!(valid & (0. < mass) & (mass < std::numeric_limits<T>::infinity())).all()) return false;
+-    const Pack volume = gather([](const Cell& c) { return c.volume; });
+-    const Pack speed = gather([](const Cell& c) { return c.parcel.momentum_Ns; })/mass;
+-    const Pack energy = gather([](const Cell& c) { return c.parcel.energy_J; })/mass-.5*speed*speed;
+-    Pack t = gather([](const Cell& c) { return c.gas.kelvin; });
+-    Pack r(0.);
+-    std::array<Pack,5> low{}, high{};
++    if (!(valid & (0. < mass) & (mass < std::numeric_limits<double>::infinity())).all()) return false;
++    const Four volume = gather([](const Cell& c) { return c.volume; });
++    const Four speed = gather([](const Cell& c) { return c.parcel.momentum_Ns; })/mass;
++    const Four energy = gather([](const Cell& c) { return c.parcel.energy_J; })/mass-.5*speed*speed;
++    Four t = gather([](const Cell& c) { return c.gas.kelvin; });
++    Four r(0.);
++    std::array<Four,5> low{}, high{};
+     for (unsigned i=0; i<liquidIsoOctane; ++i) {
+-        if (!(0. < kg[i]).any()) continue;
++        if (!_mm256_movemask_pd((0. < kg[i]).v)) continue;
+         const auto& data = species[i];
+-        const Pack weight = kg[i]/mass*T(data.R);
++        const Four weight = kg[i]/mass*data.R;
+         r = r+weight;
+         for (unsigned j=0; j<5; ++j) {
+-            low[j] = low[j]+weight*T(data.low[j]);
+-            if constexpr (hot) high[j] = high[j]+weight*T(data.high[j]);
++            low[j] = low[j]+weight*data.low[j];
++            if constexpr (hot) high[j] = high[j]+weight*data.high[j];
+         }
+     }
+-    const Pack liquid = (kg[liquidIsoOctane]*2120+kg[liquidHeptane]*2240)/mass;
++    const Four liquid = (kg[liquidIsoOctane]*2120+kg[liquidHeptane]*2240)/mass;
+     low[0] = low[0]+liquid;
+-    Pack base = (kg[isoOctane]*307000+kg[heptane]*365000)/mass-integral(low,Pack(M::reference));
++    Four base = (kg[isoOctane]*307000+kg[heptane]*365000)/mass-integral(low,Four(M::reference));
+     if constexpr (hot) {
+         high[0] = high[0]+liquid;
+-        base = base+integral(low,Pack(M::split))-integral(high,Pack(M::split));
++        base = base+integral(low,Four(M::split))-integral(high,Four(M::split));
+     }
+     const auto& poly = hot ? high : low;
+-    constexpr T lower = hot ? M::split : M::minimum, upper = hot ? M::maximum : M::split;
+-    Pack lo(lower), hi(upper);
++    constexpr double lower = hot ? M::split : M::minimum, upper = hot ? M::maximum : M::split;
++    Four lo(lower), hi(upper);
+     for (int i=0; i<6; ++i) {
+-        const Pack residual = base+integral(poly,t)-r*t-energy;
+-        const Pack cp = heatCapacity(poly,t);
+-        const Pack delta = residual/(cp-r);
+-        const Pack tolerance = (8*std::numeric_limits<T>::epsilon())*t;
+-        const Pack done = delta.within(tolerance);
++        const Four residual = base+integral(poly,t)-r*t-energy;
++        const Four cp = heatCapacity(poly,t);
++        const Four delta = residual/(cp-r);
++        const Four tolerance = (8*std::numeric_limits<double>::epsilon())*t;
++        const Four done = _mm256_cmp_pd(_mm256_andnot_pd(_mm256_set1_pd(-0.),delta.v),tolerance.v,_CMP_LE_OQ);
+         if (done.all()) {
+-            const Pack rt = r*t, gamma = cp/(cp-r), density = mass/volume;
++            const Four rt = r*t, gamma = cp/(cp-r), density = mass/volume;
+             if (!((lower+1 < t) & (t < upper-1) & (0. < rt) & (0. < volume)).all()) return false;
+-            alignas(32) T out[6][width];
+-            density.store(out[0]);
+-            speed.store(out[1]);
+-            (density*rt).store(out[2]);
+-            t.store(out[3]);
+-            (gamma*rt).root().store(out[4]);
+-            gamma.store(out[5]);
+-            for (int j=0; j<width; ++j)
++            const Four pressure = density*rt, sound = _mm256_sqrt_pd((gamma*rt).v);
++            alignas(32) double out[6][4];
++            _mm256_store_pd(out[0],density.v);
++            _mm256_store_pd(out[1],speed.v);
++            _mm256_store_pd(out[2],pressure.v);
++            _mm256_store_pd(out[3],t.v);
++            _mm256_store_pd(out[4],sound.v);
++            _mm256_store_pd(out[5],gamma.v);
++            for (int j=0; j<4; ++j)
+                 p[j]->gas = {out[0][j],out[1][j],out[2][j],out[3][j],out[4][j],out[5][j]};
+             return true;
+         }
+-        const Pack below = residual < 0.;
++        const Four below = residual < 0.;
+         lo = below.choose(t,lo);
+         hi = below.choose(hi,t);
+         // Freeze converged lanes at the first acceptable iterate.
+@@ -129,10 +94,7 @@
+ }
+ }
+ 
+-bool recoverBatch(GasCell<double>* const* group,bool hot) {
+-    return hot ? invert<true>(group) : invert<false>(group);
+-}
+-bool recoverBatch(GasCell<float>* const* group,bool hot) {
++bool recoverFour(GasCell<double>* const* group,bool hot) {
+     return hot ? invert<true>(group) : invert<false>(group);
+ }
+ }
+--- a/src/app/main.cpp
++++ b/src/app/main.cpp
+@@ -663,8 +663,6 @@
+ #ifdef ENGINE_VULKAN_VIEW
+         if (argc == 2 && std::string_view(argv[1]) == "--engine-flight-rig")
+             return flight_rig::render(std::filesystem::absolute(std::filesystem::u8path(argv[0])).parent_path()/"engines");
+-        if (argc == 2 && std::string_view(argv[1]) == "--engine-flight-rig-float")
+-            return flight_rig::render<float>(std::filesystem::absolute(std::filesystem::u8path(argv[0])).parent_path()/"engines");
+         if (argc == 2 && std::string_view(argv[1]) == "--check-world-data") return checkWorldData();
+         if (argc == 2 && std::string_view(argv[1]) == "--check-terrain-cache")
+             return std::async(std::launch::async,checkTerrainCache).get();
+--- a/src/app/flight_rig.hpp
++++ b/src/app/flight_rig.hpp
+@@ -6,13 +6,13 @@
+ 
+ namespace flight_rig {
+ using namespace std::chrono_literals;
++using Motor = cycle::TimedShaft<double>;
+ using Scheduler = cycle::EngineScheduler;
+ 
+ // The cold drawing supplies the view geometry only. All motion and
+ // combustion readings come from the selected predictive shaft.
+-template<class T>
+-inline void present(const cycle::TimedShaft<T>& motor, const typename cycle::TimedShaft<T>::Input& input,
+-                    const cycle::Exchange& loads, const engine_document::BasicDocument<T>& d, EngineSceneState<float>& scene,
++inline void present(const Motor& motor, const Motor::Input& input, const cycle::Exchange& loads,
++                    const engine_document::BasicDocument<double>& d, EngineSceneState<float>& scene,
+                     EngineDashboardData& dash) {
+     const auto& shaft = motor.state();
+     const auto& gas = shaft.charge();
+@@ -66,10 +66,8 @@
+ 
+ // Pressure and inflow are independent laboratory boundary steps. There
+ // is no aircraft trajectory or assumption of real-time performance.
+-template<class T = double>
+ inline int render(const std::filesystem::path& dir) {
+-    using Motor = cycle::TimedShaft<T>;
+-    const auto d = engine_document::load<T>(dir/"v12.xml");
++    const auto d = engine_document::load<double>(dir/"v12.xml");
+     const auto geometry = engine_document::load<float>(dir/"v12.xml");
+     auto cold = geometry.assemble(geometry.design);
+     auto scene = cold.getEngineSceneState(geometry.exhaustPipes,geometry.tailpipes,false);
+@@ -82,18 +80,17 @@
+     dash.viewRanges = view.getRanges();
+     std::array<std::unique_ptr<Motor>,4> motors;
+     std::array<Scheduler::Request,4> requests{};
+-    std::array<typename Motor::Input,4> inputs{};
++    std::array<Motor::Input,4> inputs{};
+     std::array<cycle::Exchange,4> loads{};
+     std::array<double,4> before{};
+     Scheduler scheduler(50,65,100ms);
+-    cycle::EngineWorkers<T> workers(4);
++    cycle::EngineWorkers<double> workers(4);
+     for (std::size_t i = 0; i < motors.size(); ++i) {
+         auto& m = motors[i];
+-        m = std::make_unique<Motor>(d,T(.025),180,true,20us,cycle::FiredCycle<T>::Initial::motored,true);
++        m = std::make_unique<Motor>(d,.025,180,true,20us,cycle::FiredCycle<double>::Initial::motored,true);
+         m->handoff(m->owner(),cycle::Owner::vehicle);
+         requests[i].controlled = true;
+     }
+-    std::printf("Flight load rig gas precision %zu bits\n",8*sizeof(T));
+     std::puts("rig,frame,engine,time_ms,altitude_m,pressure_kPa,inflow_m_s,pitch_rad,throttle,ignition,"
+               "rpm,propeller_Nms,thrust_Ns,absorbed_J,metered_mg,worker_us,protected_deficit_us,presents");
+     const auto first = view.presentedFrames();
+@@ -109,8 +106,7 @@
+             auto& m = *motors[i];
+             const bool cut = i == 1 && stage == 2;
+             const double flow = cut ? 95 : 20+10*stage+2*i;
+-            inputs[i] = {{T(cut ? 0 : .45+.12*i),T(cut ? 0 : .85),!cut,!cut},
+-                         {0,0,flow},T(flow),false,air,T(.04*stage)};
++            inputs[i] = {{cut ? 0 : .45+.12*i,cut ? 0 : .85,!cut,!cut},{0,0,flow},flow,false,air,.04*stage};
+             before[i] = m.state().charge().totals.metered_kg;
+             m.submit(m.owner(),at,inputs[i]);
+         }
+--- a/tests/engine_replay_tests.cpp
++++ b/tests/engine_replay_tests.cpp
+@@ -527,57 +527,6 @@
+     verify();
+ }
+ 
+-void checkFloatTransport() {
+-    using namespace cycle;
+-    std::array<GasCell<float>,19> cells{};
+-    for (unsigned i=0; i<cells.size(); ++i) {
+-        auto& c = cells[i];
+-        c.volume = .001f+i*.00001f;
+-        const float kelvin = (i%2 ? 1100.f : 310.f)+20*i;
+-        Masses<float> kg{.0007f,.0002f};
+-        kg[carbonDioxide+i%6] = .00001f*(i+1);
+-        c.parcel = Parcel<float>::from(Charge<float>(kg,c.volume,kelvin),float(i)*9-60);
+-        c.gas.kelvin = i < 16 ? kelvin+i*.25f : 1250.f;
+-    }
+-    const auto check = [&](const auto& result) {
+-        for (unsigned i=0; i<result.size(); ++i) {
+-            const auto& c = cells[i];
+-            const auto a = GasState<float>::read(c.parcel,c.volume,c.gas.kelvin);
+-            const auto& b = result[i].gas;
+-            if (a.density != b.density || a.speed != b.speed || a.pressure != b.pressure ||
+-                a.kelvin != b.kelvin || a.sound != b.sound || a.gamma != b.gamma)
+-                throw std::runtime_error("Single-precision transport differs from scalar recovery");
+-        }
+-    };
+-#ifdef CYCLE_AVX_RECOVERY
+-    if (cycle::detail::canBatch()) {
+-        auto probe = cells;
+-        for (unsigned j=0; j<2; ++j) {
+-            GasCell<float>* group[8];
+-            for (unsigned k=0; k<8; ++k) group[k] = &probe[2*k+j];
+-            if (!cycle::detail::recoverBatch(group,j != 0))
+-                throw std::runtime_error("Ordinary eight-cell group fell back");
+-        }
+-        check(std::span(probe).first<16>());
+-    }
+-#endif
+-    const auto test = [&] {
+-        auto result = cells;
+-        cycle::detail::StateBatch<float> batch;
+-        for (auto& c : result) batch.add(c);
+-        batch.finish();
+-        check(result);
+-    };
+-    test();
+-    cells[0].gas.kelvin = 1001.f; // Mixed interval crossing in a complete group.
+-    test();
+-    cells[2].parcel.kg[steam] = -1.e-10f;
+-    try {
+-        test();
+-        throw std::runtime_error("Single-precision transport accepted negative mass");
+-    } catch (const std::invalid_argument&) {}
+-}
+-
+ void checkBatchedTransport() {
+     using namespace cycle;
+     const auto compare = [](const GasCell<double>& a,const GasCell<double>& b) {
+@@ -609,7 +558,7 @@
+         auto probe = cells;
+         for (int j=0; j<2; ++j) {
+             GasCell<double>* group[]{&probe[j],&probe[j+2],&probe[j+4],&probe[j+6]};
+-            if (!cycle::detail::recoverBatch(group,j != 0))
++            if (!cycle::detail::recoverFour(group,j != 0))
+                 throw std::runtime_error("Ordinary four-cell group fell back");
+             for (int k=j; k<8; k+=2) compare(probe[k],expected[k]);
+         }
+@@ -2935,7 +2884,6 @@
+     checkResolution();
+     checkDuctTransitions<float>();
+     checkDuctTransitions<double>();
+-    checkFloatTransport();
+     checkBatchedTransport();
+     checkNetwork();
+     checkDuctOutlet();
+--- a/tests/engine_cost.cpp
++++ b/tests/engine_cost.cpp
+@@ -5,7 +5,6 @@
+ #include <fstream>
+ #include <filesystem>
+ #include <stdexcept>
+-#include <string_view>
+ using Clock = std::chrono::steady_clock;
+ using namespace std::chrono_literals;
+ #ifdef PROFILE_ENGINE_PHASES
+@@ -28,14 +27,8 @@
+ // One full-detail engine on one thread. Repeat the first engine's
+ // prescribed flight disturbances. Never include assembly in tick time.
+ int main(int argc, char** argv) try {
+-    const bool hold = argc == 4 && std::string_view(argv[3]) == "--hold";
+-    if (argc != 3 && !hold) throw std::invalid_argument("Expected drawings directory, output trace and optional --hold");
+-#ifdef ENGINE_COST_FLOAT
+-    using T = float;
+-#else
+-    using T = double;
+-#endif
+-    const auto d = engine_document::load<T>(std::filesystem::path(argv[1])/"v12.xml");
++    if (argc != 3) throw std::invalid_argument("Expected drawings directory and output trace");
++    const auto d = engine_document::load<double>(std::filesystem::path(argv[1])/"v12.xml");
+     std::ofstream trace;
+     trace.exceptions(std::ios::badbit | std::ios::failbit);
+     trace.open(argv[2]);
+@@ -45,20 +38,19 @@
+     std::cout << ",other_ms,cylinders_ms,limits_ms,nozzles_ms,ducts_ms,posting_ms,states_ms";
+ #endif
+     std::cout << '\n';
+-    // The longer trace checks drift. Exclude it from the timed trials.
+-    for (int trial = 0; trial <= (hold ? 0 : 5); ++trial) {
+-        cycle::TimedShaft<T> motor(d,T(.025),180,true,20us,cycle::FiredCycle<T>::Initial::motored,true);
++    for (int trial = 0; trial <= 5; ++trial) {
++        cycle::TimedShaft<double> motor(d,.025,180,true,20us,cycle::FiredCycle<double>::Initial::motored,true);
+         const auto owner = motor.handoff(motor.owner(),cycle::Owner::vehicle);
+         double ms = 0;
+ #ifdef PROFILE_ENGINE_PHASES
+         meter = {};
+ #endif
+-        for (int frame = 0; frame < (hold ? 500 : 36); ++frame) {
+-            const int stage = std::min(frame/12,2);
++        for (int frame = 0; frame < 36; ++frame) {
++            const int stage = frame/12;
+             const double flow = 20+10*stage;
+             const auto time = 2ms*frame;
+-            motor.submit(owner,time,{{T(.45),T(.85),true,true},{0,0,flow},T(flow),false,
+-                         Atmosphere::altitude(1000.f*stage),T(.04*stage)});
++            motor.submit(owner,time,{{.45,.85,true,true},{0,0,flow},flow,false,
++                         Atmosphere::altitude(1000.f*stage),.04*stage});
+             const auto start = Clock::now();
+ #ifdef PROFILE_ENGINE_PHASES
+             meter.enter(1);
+--- a/tests/Measure-EngineCost.ps1
++++ b/tests/Measure-EngineCost.ps1
+@@ -1,5 +1,5 @@
+ # From the repository root in PowerShell 7 after building engine_replay_tests in Release.
+-param([switch]$Instrument,[switch]$Scalar,[switch]$Float)
++param([switch]$Instrument,[switch]$Scalar)
+ $ErrorActionPreference = 'Stop'
+ if (!(Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+     $locator = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+@@ -7,7 +7,6 @@
+     & "$vs/Common7/Tools/Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+ }
+ $name = if ($Scalar) { 'build/engine-scalar' } else { 'build/engine-batch' }
+-if ($Float) { $name += '-float' }
+ $flags = @()
+ if ($Instrument) {
+     $name += '-phases'
+@@ -39,7 +38,6 @@
+     $flags = '/DPROFILE_ENGINE_PHASES',"/I$include"
+ }
+ if (!$Scalar) { $flags += '/DCYCLE_AVX_RECOVERY' }
+-if ($Float) { $flags += '/DENGINE_COST_FLOAT' }
+ cl.exe /nologo /std:c++latest /MD /O2 /Ob2 /DNDEBUG /EHsc @flags /Isrc "/Fo:$name.obj" "/Fe:$name.exe" tests/engine_cost.cpp build/Release/engine_document.lib build/Release/engine_audio.lib build/Release/engine_xml.lib comdlg32.lib ole32.lib shell32.lib winmm.lib
+ if ($LASTEXITCODE) { throw 'Could not build engine cost probe' }
+ & "$name.exe" engines "$name-trace.csv" | Tee-Object -FilePath "$name.csv"

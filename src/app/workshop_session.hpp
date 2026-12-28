@@ -51,13 +51,14 @@ struct Stand {
     CombustionEngine<float> engine;
     std::vector<engine_schematic::CardEdit> drawing;
     bool paused = false, failed = false;
+    bool stockDrawing = true;
     Atmosphere air;
     performance::Run capture;
     WorkshopPower power;
     Radio radio;
 
     Stand(std::size_t index,engine_document::Document document,Radio receiver)
-        :engineIndex(index),profile(std::move(document)),reference(profile),editor(profile.design),
+        :engineIndex(index),profile(std::move(document)),reference(profile),editor(profile.design,profile.physical),
          drawing(profile.drawing),radio(std::move(receiver)) {
         power.volume=radio.volume;
     }

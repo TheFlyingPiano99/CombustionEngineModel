@@ -14,6 +14,7 @@
 #include "mechanics/propeller.hpp"
 
 namespace engine_document { template<class T> struct BasicDocument; }
+namespace vehicle_audio { class Feed; }
 
 namespace workshop {
 // Horizontal metres from the slipway datum; +x east. Local +x points
@@ -46,6 +47,7 @@ struct FishingBoat {
     float x = dockX, y = 0, heading = 1.5707963f, speed = 0, yaw = 0;
     float tilt = .14f, steer = 0, throttle = 0, rpm = 0, spin = 0, pull = 0, time = 0;
     bool aboard = false, ignition = false, adrift = false;
+    std::shared_ptr<vehicle_audio::Feed> audioFeed;
     bool lantern=true,secured=false;
     bool aground=false, onLand=false;
     std::vector<planar_contact::Barrier> colliders() const;
@@ -66,6 +68,7 @@ struct FishingBoat {
     ~FishingBoat();
     void install(const std::filesystem::path& file);
     void install(const engine_document::BasicDocument<float>& document);
+    bool predictiveInstalled() const;
     void updateWeather(double seconds,std::optional<Breeze> measured={});
     void board();
     void advance(float dt, Controls keys,const LaunchBed* bed=nullptr);

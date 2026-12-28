@@ -1,0 +1,240 @@
+--- a/src/gas/duct.hpp
++++ b/src/gas/duct.hpp
+@@ -129,13 +129,6 @@
+         return sum;
+     }
+     T stableStep() const { return limits().dt; }
+-    // The network posts advected mass, momentum and enthalpy after this
+-    // step. Only the closed part of an end face reflects the stream.
+-    void setOpenArea(bool inlet, T section) {
+-        const auto side = inlet ? 0u : 1u;
+-        const T bore = inlet ? area.front() : area.back();
+-        open[side] = std::clamp(section/bore,T(0),T(1));
+-    }
+ private:
+     static bool proportional(T actual,T expected) {
+         return std::abs(actual-expected) <= 8*std::numeric_limits<T>::epsilon()*expected;
+@@ -259,7 +252,6 @@
+ 
+ private:
+     Ends ends;
+-    std::array<T,2> open{};
+     T dx, wallImpulse{};
+     T effectiveLength = std::numeric_limits<T>::max();
+     bool uniformArea{};
+@@ -319,17 +311,9 @@
+         const auto corrected = [&](std::size_t i, Flow left, Flow right) {
+             return acoustic[i].base + (acoustic[i].upwind*T(2)-left-right)*correction;
+         };
+-        auto inlet = corrected(0,closed ? acoustic[1].upwind.reflected() : acoustic[n-1].upwind,
+-                               acoustic[1].upwind);
+-        auto outlet = closed ? corrected(n,acoustic[n-1].upwind,acoustic[n-1].upwind.reflected()) : inlet;
+-        if (closed) {
+-            inlet.momentum = std::lerp(inlet.momentum,cells.front().gas.pressure*area.front()*dt,open[0]);
+-            outlet.momentum = std::lerp(outlet.momentum,cells.back().gas.pressure*area.back()*dt,open[1]);
+-            // The adjacent interior face's correction also samples the
+-            // end flux. Extend a free stream through the opening.
+-            acoustic[0].upwind = acoustic[0].upwind*(1-open[0])+firstFlux*(r*open[0]);
+-            acoustic[n].upwind = acoustic[n].upwind*(1-open[1])+prevFlux*(r*open[1]);
+-        }
++        const auto inlet = corrected(0,closed ? acoustic[1].upwind.reflected() : acoustic[n-1].upwind,
++                                     acoustic[1].upwind);
++        const auto outlet = closed ? corrected(n,acoustic[n-1].upwind,acoustic[n-1].upwind.reflected()) : inlet;
+         wallImpulse += inlet.momentum-outlet.momentum;
+         auto left = inlet;
+         for (std::size_t i = 0; i < n; ++i) {
+@@ -377,10 +361,6 @@
+             };
+             flux.front() = face(ghost(cells.front()),cells.front(),area.front()*dt);
+             flux.back() = face(cells.back(),ghost(cells.back()),area.back()*dt);
+-            flux.front().momentum_Ns = std::lerp(flux.front().momentum_Ns,
+-                cells.front().gas.pressure*area.front()*dt,open[0]);
+-            flux.back().momentum_Ns = std::lerp(flux.back().momentum_Ns,
+-                cells.back().gas.pressure*area.back()*dt,open[1]);
+             wallImpulse += flux.front().momentum_Ns - flux.back().momentum_Ns;
+         }
+         for (std::size_t i = 0; i < cells.size(); ++i) {
+--- a/src/gas/exchange_network.hpp
++++ b/src/gas/exchange_network.hpp
+@@ -186,7 +186,7 @@
+         while (elapsed < duration) {
+             T dt = duration-elapsed;
+             if (!phase) for (const auto& duct : ducts) dt = std::min(dt,duct.stableStep());
+-            for (auto& n : nodes) { n.outgoing = n.activeArea = 0; n.net = {}; n.receivedFlux = false; }
++            for (auto& n : nodes) { n.outgoing = 0; n.net = {}; n.receivedFlux = false; }
+             for (auto& link : links) {
+                 link.last = {};
+                 link.choked = false;
+@@ -219,37 +219,20 @@
+                     delivered *= std::pow(1+link.efficiency*heating,exponent);
+                     compression = delivered/a.pressure/(1+heating);
+                 }
+-                // A stream approaching an exit can still discharge at
+-                // equal static pressures. Recover only outward velocity
+-                // head, never that of a jet travelling away from the face.
+-                const auto total = [&](Id id, T pressure) {
+-                    const auto& node = nodes[id];
+-                    const auto& u = node.state.gas;
+-                    if (node.direction*u.speed >= 0) return pressure;
+-                    const T factor = 1+(u.gamma-1)*u.speed*u.speed/(2*u.sound*u.sound);
+-                    return pressure*std::pow(factor,u.gamma/(u.gamma-1));
+-                };
+-                const T left = total(link.a,delivered), right = total(link.b,b.pressure);
+-                const bool reverse = right > left;
+-                if (reverse && link.oneWay) continue;
+-                const T throat = link.area_m2*std::min(nodes[link.a].scale,nodes[link.b].scale);
+-                nodes[link.a].activeArea += throat*link.discharge;
+-                nodes[link.b].activeArea += throat*link.discharge;
+-                if (left == right) continue;
++                const bool reverse = b.pressure > delivered;
++                if ((reverse && link.oneWay) || delivered == b.pressure) continue;
+                 auto& donor = nodes[reverse ? link.b : link.a];
+                 const auto& up = donor.state.gas;
+-                const T down = reverse ? left : right;
++                const T down = reverse ? delivered : b.pressure;
+                 // Frozen local gamma, ideal isentropic nozzle, sonic throat
+                 // below the critical static-to-stagnation pressure ratio.
+                 const T g = up.gamma;
+-                const T factor = donor.direction*up.speed < 0 ?
+-                    1+(g-1)*up.speed*up.speed/(2*up.sound*up.sound) : T(1);
+-                const T p0 = reverse ? right : left;
++                const T factor = 1+(g-1)*up.speed*up.speed/(2*up.sound*up.sound);
++                const T p0 = (reverse ? b.pressure : delivered)*std::pow(factor,g/(g-1));
+                 const T rho0 = up.density*(reverse ? T(1) : compression)*std::pow(factor,T(1)/(g-1));
+                 const T critical = std::pow(2/(g+1),g/(g-1));
+                 const T ratio = std::max(critical,down/p0);
+-                const bool supersonic = donor.direction*up.speed <= -up.sound;
+-                link.choked = supersonic || down/p0 <= critical;
++                link.choked = down/p0 <= critical;
+                 // Near equilibrium, a finite plug of gas cannot flow past
+                 // zero head in an inertia-free nozzle. Bound the common
+                 // posting using dp/dm = gamma R T / V on each finite side.
+@@ -260,18 +243,13 @@
+                     };
+                     const T slope = (inverse(link.a)+inverse(link.b))*p0/rho0;
+                     if (slope > 0) {
+-                        link.head_Pa = left-right;
++                        link.head_Pa = delivered-b.pressure;
+                         link.compliance_kg_Pa = 1/slope;
+                     }
+                 }
+-                // At a supersonic exit all characteristics point out of
+-                // the duct. Extrapolate the incident stream. Expanding it
+-                // through a second sonic throat removes too much mass
+-                // and too little momentum from the last cell.
+-                const T jet = supersonic ? std::abs(up.speed) :
+-                    std::sqrt(2*g/(g-1)*p0/rho0*(1-std::pow(ratio,(g-1)/g)));
+-                const T density = supersonic ? up.density : rho0*std::pow(ratio,T(1)/g);
+-                const T rate = throat*link.discharge*density*jet;
++                const T jet = std::sqrt(2*g/(g-1)*p0/rho0*(1-std::pow(ratio,(g-1)/g)));
++                const T throat = link.area_m2*std::min(nodes[link.a].scale,nodes[link.b].scale);
++                const T rate = throat*link.discharge*rho0*std::pow(ratio,T(1)/g)*jet;
+                 if (!std::isfinite(rate)) throw std::runtime_error("Invalid nozzle flow");
+                 donor.outgoing += rate;
+                 const T signedRate = reverse ? -rate : rate;
+@@ -286,11 +264,7 @@
+                 if (n.outgoing > 0 && !n.fixed)
+                     dt = std::min(dt,T(.08)*n.state.parcel.mass()/n.outgoing);
+             if (!(elapsed+dt > elapsed)) throw std::runtime_error("Network substep underflow");
+-            if (!phase) {
+-                for (const auto& n : nodes) if (n.direction)
+-                    ducts[n.duct].setOpenArea(n.direction > 0,n.activeArea);
+-                for (auto& duct : ducts) duct.advance(dt);
+-            }
++            if (!phase) for (auto& duct : ducts) duct.advance(dt);
+             // The interior wave may supply or remove pressure head during
+             // this same interval. Include it before limiting the nozzle.
+             const auto wave = [&](Id id) {
+@@ -371,7 +345,7 @@
+         int direction{}; // positive means incoming jet travels along +x
+         T section = std::numeric_limits<T>::infinity();
+         T openArea{}, scale{};
+-        T outgoing{}, activeArea{};
++        T outgoing{};
+         Parcel<T> net{};
+         bool receivedFlux{};
+     };
+--- a/src/engine/contact_loss.hpp
++++ b/src/engine/contact_loss.hpp
+@@ -86,15 +86,6 @@
+     double linerShare() const { return circulating() ? p.piston.linerHeatShare : 1.; }
+     double mainTorque(double load,double speed) const { return journal(main,load,speed); }
+     double rodTorque(double load,double speed) const { return journal(rod,load,speed); }
+-    double radialClearance_m(T liner) const {
+-        const auto& q = p.piston;
+-        // coldClearance_m is radial. Expand each radius about the
+-        // common reference temperature before taking the difference.
+-        const double radius = bore/2;
+-        const double piston = radius-q.coldClearance_m;
+-        return q.coldClearance_m + radius*q.linerExpansion_per_K*(liner-293.15)
+-            - piston*q.pistonExpansion_per_K*(liner+q.pistonTemperatureRise_K-293.15);
+-    }
+     double pistonForce(double pressure, double speed, T liner) const {
+         const auto& q = p.piston;
+         const double wet = film*(1-p.oil.degradation(liner));
+@@ -103,7 +94,8 @@
+         const double duty = eta*speed*circumference*q.ringCount/std::max(load,1.);
+         const double mu = boundary(wet)*std::exp(-duty*wet/q.ringTransition)
+                           +q.ringHydrodynamic*std::sqrt(duty*wet);
+-        const double gap = radialClearance_m(liner);
++        const double gap = q.coldClearance_m-bore*(q.pistonExpansion_per_K*(liner+q.pistonTemperatureRise_K-293.15)
++                                                  -q.linerExpansion_per_K*(liner-293.15));
+         const double contact = q.skirtStiffness_N_m*std::max(0.,q.contactClearance_m-gap);
+         const double shear = eta*speed*q.skirtArea_m2*wet/std::max(gap,double(q.contactClearance_m));
+         return (mu*load+boundary(wet)*contact+shear)*blend(speed,.02);
+--- a/tests/engine_replay_tests.cpp
++++ b/tests/engine_replay_tests.cpp
+@@ -14,7 +14,6 @@
+ #include "engine/engine_scheduler.hpp"
+ #include "engine_comparison.hpp"
+ #include "naca_bench.hpp"
+-#include "duct_outlet.hpp"
+ #include "engine/cycle_average.hpp"
+ #include "engine/scene_playback.hpp"
+ #include "car/catalogue.hpp"
+@@ -1594,14 +1593,11 @@
+         state.insert(state.end(),parcel.kg.begin(),parcel.kg.end());
+         return state;
+     };
+-    // Keep the 3000 rpm single and separately exercise alternating
+-    // combustion at 4000 rpm. These are imposed speeds on a test rig.
+-    struct Point { const char* file; bool alternating; };
+-    for (auto [file,alternating] : {Point{"jacobsen-ge12b.xml",false},Point{"jacobsen-ge12b.xml",true},
+-                                   Point{"two-stroke.xml",false},Point{"om352.xml",false}}) {
++    for (auto file : {"jacobsen-ge12b.xml","two-stroke.xml","om352.xml"}) {
+         const auto d = engine_document::load<double>(dir/file);
+-        const auto period = alternating ? 15ms : d.scavenging ? 20ms : 80ms;
+-        const double speed = (d.scavenging ? 2 : 4)*std::numbers::pi / std::chrono::duration<double>(period).count();
++        const bool alternating = std::string_view(file) == "jacobsen-ge12b.xml";
++        const auto period = d.scavenging ? 20ms : 80ms;
++        const double speed = (d.scavenging ? 100 : 50)*std::numbers::pi;
+         Motor motor(d,.025,speed,true,20us,FiredCycle<double>::Initial::motored);
+         motor.trackCycles();
+         auto lease = motor.owner();
+@@ -1795,18 +1791,6 @@
+ void checkContactLoss(const std::filesystem::path& dir) {
+     using namespace cycle;
+     using Rig = ShaftCycle<double>;
+-    {
+-        const auto packard = engine_document::load<double>(dir/"packard-v1650-7.xml");
+-        const auto& piston = packard.oil->piston;
+-        const ContactLoss<double> model(packard);
+-        for (double t : {293.15,500.,550.,950.}) {
+-            const double liner = packard.design.bore_m*(1+piston.linerExpansion_per_K*(t-293.15));
+-            const double skirt = (packard.design.bore_m-2*piston.coldClearance_m)*
+-                                 (1+piston.pistonExpansion_per_K*(t+piston.pistonTemperatureRise_K-293.15));
+-            if (std::abs(model.radialClearance_m(t)-(liner-skirt)/2) > 1e-15)
+-                throw std::runtime_error("Incorrect hot radial clearance");
+-        }
+-    }
+     auto d = engine_document::load<double>(dir/"om352.xml");
+     d.crankAngle_rad = 3*std::numbers::pi;
+     const DieselRig::Controls cut{0,0,false,false};
+@@ -2792,7 +2776,6 @@
+     checkDuctTransitions<float>();
+     checkDuctTransitions<double>();
+     checkNetwork();
+-    checkDuctOutlet();
+     checkRunners(argv[1],false);
+     checkExhaustGeometry(argv[1]);
+     checkRunners(argv[1],true);

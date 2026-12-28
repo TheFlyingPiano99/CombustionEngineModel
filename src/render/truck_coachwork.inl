@@ -269,7 +269,7 @@ struct Coachwork {
         };
         needle(.474f,.066f,std::hypot(t.speed,t.sway)*3.6f/100);
         needle(.25f,.066f,t.rpm/4000);
-        needle(.052f,.037f,t.fuel/std::max(.001f,t.engine->getFuelTankCapacity_kg()));
+        needle(.052f,.037f,t.fuel/std::max(.001f,t.body.tankCapacity_kg));
         needle(-.073f,.037f,t.volts/16);
     }
 };

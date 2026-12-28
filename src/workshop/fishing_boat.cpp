@@ -1,6 +1,8 @@
 #include "workshop/fishing_boat.hpp"
 #include "mechanics/vehicle_rotation.hpp"
 #include "editor/engine_document.hpp"
+#include "engine/mounted_drive.hpp"
+#include "audio/vehicle_exhaust.hpp"
 #include <numbers>
 
 namespace workshop {
@@ -10,10 +12,14 @@ constexpr float pi = std::numbers::pi_v<float>;
 struct FishingBoat::Motor {
     CombustionEngine<float> engine;
     const float overspeed;
+    const std::array<std::size_t,2> tailpipes;
+    const std::size_t pipe;
+    const double cycleRevolutions;
     vehicle_mass::Parts drive;
     Vector3 hubVelocity{}; // relative to the transom, from the elastic mounts
     explicit Motor(engine_document::Document& d)
-        : engine(d.assemble(d.design)), overspeed(d.ranges.overspeedWarning_rpm) {
+        : engine(cycle::MountedDrive<float>::assemble(d)), overspeed(d.ranges.overspeedWarning_rpm),
+          tailpipes(d.tailpipes),pipe(d.exhaustPipes[0]),cycleRevolutions(d.ignition.cycle_rad/(2*pi)) {
         engine.setFuelPumpEnabled(true); // crank-driven diaphragm pump
         engine.getDriveshaft()->setPusher(true);
     }
@@ -22,6 +28,10 @@ FishingBoat::FishingBoat() = default;
 FishingBoat::FishingBoat(FishingBoat&&) noexcept = default;
 FishingBoat& FishingBoat::operator=(FishingBoat&&) noexcept = default;
 FishingBoat::~FishingBoat() = default;
+
+bool FishingBoat::predictiveInstalled() const {
+    return motor && motor->engine.predictiveInstalled();
+}
 
 void FishingBoat::install(const std::filesystem::path& file) {
     install(engine_document::load<float>(file));
@@ -33,12 +43,17 @@ void FishingBoat::install(const engine_document::Document& document) {
         throw std::invalid_argument("Launch requires a marine propeller and independent ignition");
     if (!d.starter) d.starter = StarterMotorParameters<float>{};
     if (d.starter->pullDuration_s <= 0) d.starter->pullDuration_s = .38f;
+    // The predictive scavenging model needs a little more bypass air to
+    // sustain a wet idle. Respect a wider stop on a refitted carburettor.
+    d.carburettor.idleThrottleOpening=std::max(.004f,d.carburettor.idleThrottleOpening);
     auto candidate = std::make_unique<Motor>(d);
+    if (!candidate->engine.predictiveInstalled()) throw std::invalid_argument("Incomplete launch assembly");
     auto scene = candidate->engine.getEngineSceneState(d.exhaustPipes,d.tailpipes);
     if (!scene.layout || !candidate->engine.getDriveshaft()->getPropeller())
         throw std::invalid_argument("Missing output shaft or propeller");
     rotor = std::move(scene);
     motor = std::move(candidate);
+    audioFeed.reset();
     firingsPerRev = float(rotor.layout->cylinders.size())*2*pi/std::max(.01f,d.ignition.cycle_rad);
     ignition = false;
     rpm = spin = throttle = pull = 0;
@@ -128,6 +143,8 @@ void FishingBoat::leave() {
 }
 
 void FishingBoat::moor() {
+    if(audioFeed && motor) motor->engine.stopPressureRecording();
+    audioFeed.reset();
     rowing={};
     aground=onLand=false;
     splashes={};
@@ -172,6 +189,14 @@ void FishingBoat::advance(float dt, Controls k,const LaunchBed* bed) {
         e.setStarterEngaged(true);
     }
     if (k.kill) { ignition = false; pull = 0; e.cancelStarterPull(); }
+    if(ignition && !audioFeed) {
+        audioFeed=std::make_shared<vehicle_audio::Feed>(motor->cycleRevolutions);
+        e.startExhaustRecording({motor->pipe},{motor->tailpipes[0],motor->tailpipes[1]},
+            vehicle_audio::Feed::period,vehicle_audio::Feed::capacity);
+    } else if(!ignition && audioFeed) {
+        e.stopPressureRecording();
+        audioFeed.reset();
+    }
     throttle = std::clamp(throttle + dt*k.throttle*.55f,0.f,1.f);
     steer += (k.steer*.45f-steer)*(1-std::exp(-dt*3.2f));
     tilt = std::clamp(tilt+dt*k.trim*.42f,-.08f,.48f);
@@ -191,6 +216,7 @@ void FishingBoat::advance(float dt, Controls k,const LaunchBed* bed) {
         water.advance(step);
         dt-=step;
     }
+    if(audioFeed) audioFeed->collect(e);
     weigh(); // publish fuel burn and the final elastic mount pose
 }
 
@@ -535,7 +561,7 @@ void FishingBoat::stepHull(float dt, float paddle,const LaunchBed* bed) {
         if (ignition || std::abs(rpm)>5 || (load.wet>0 && std::abs(inletSpeed)>.05f)) {
             for (std::size_t m=0;m<e.getMagnetoCount();++m)
                 e.setMagnetoEnabled(m, ignition && (motor->overspeed<=0 || rpm<motor->overspeed));
-            const int count = int(std::ceil(step/.00002f));
+            const int count = int(std::ceil(step/.00008f));
             for (int i=0;i<count;++i) e.evolveState(step/count);
             spin = std::remainder(spin + omega*step,2*pi);
             rpm=e.getCranckshaftRPM();

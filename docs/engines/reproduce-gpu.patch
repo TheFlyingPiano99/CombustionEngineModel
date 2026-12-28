@@ -1,0 +1,423 @@
+--- a/src/car/predictive_drive.hpp
++++ b/src/car/predictive_drive.hpp
+@@ -18,19 +18,6 @@
+     Timeline<Input> clock;
+     TickBudget ticks;
+     bool interactive;
+-    bool fastRoad{};
+-    int roadStride=25;
+-    Time spare{};
+-    // A long step must divide a chassis exchange and stay within
+-    // 9 degrees at the current speed. Valve and injection events and
+-    // gas CFL substeps are still resolved within this mechanical step.
+-    int drivingStride() const {
+-        const double speed=shaft.speed_rad_s();
+-        if(speed<1.) return 1;
+-        for(int n:{25,20,10,5,4,2})
+-            if(n<=roadStride && speed*n*20e-6 <= 9*std::numbers::pi/180) return n;
+-        return 1;
+-    }
+     Lease lease;
+     std::optional<Atmosphere> air;
+     double wind{};
+@@ -56,12 +43,6 @@
+     }
+     PredictiveDrive(const PredictiveDrive&) = delete; // Shaft retains drawing references.
+     const Shaft& state() const { return shaft; }
+-    void prioritizeDriving() {
+-        if(!interactive || fastRoad) return;
+-        shaft.remesh(.025f,shaft.ductCells());
+-        shaft.multirate(true);
+-        fastRoad=true;
+-    }
+     ElectricalSystem<float>& circuit() { return shaft.vehicleCircuit(); }
+     void fillTank() { shaft.fillTank(); }
+     void recover() {
+@@ -72,8 +53,6 @@
+         previous={};
+         flow={};
+         ticks.reset();
+-        roadStride=25;
+-        spare={};
+     }
+     void ambient(Atmosphere value, float speed) {
+         if (air != value) shaft.setAtmosphere(value);
+@@ -130,11 +109,10 @@
+         }
+         const bool eligible = interactive && !input.load.starter && (!fire || pump) &&
+                               shaft.speed_rad_s() > 0;
+-        const bool changed = active.controls.ignition != fire || active.load.starter != input.load.starter ||
++        if (!eligible || active.controls.ignition != fire || active.load.starter != input.load.starter ||
+             locked != shaft.outputConnected() || (locked && ratio != shaft.outputRatio()) ||
+-            (active.controls.throttle==0) != (input.controls.throttle==0);
+-        if (!eligible || changed) ticks.reset();
+-        const int stride=fastRoad ? (changed ? 1 : drivingStride()) : ticks.stride();
++            (active.controls.throttle==0) != (input.controls.throttle==0))
++            ticks.reset();
+         clock.submit(lease,start,input);
+         const auto result = clock.advanceTo(lease,start+duration,[&](Input in) {
+             active = in;
+@@ -158,27 +136,14 @@
+             out.crank_Nms += dt*active.load.drive_Nm;
+             out.shaft_Nms -= dt*active.load.output_Nm;
+             out.work_J += work.output_J;
+-        },[&]{ return stride; });
+-        if(fastRoad) shaft.finishElectrical();
++        },[&]{ return ticks.stride(); });
+         lastTick = result.longestTick;
+         total.add(result);
+         const auto after = shaft.charge().exhaust().discharged_kg;
+         for (int i=0; i<2; ++i)
+             flow[i] = float((after[i]-before[i])/std::chrono::duration<double>(duration).count());
+-        const auto cost=std::chrono::duration_cast<Time>(Clock::now()-started);
+-        if(fastRoad) {
+-            // Leave room for tyre contact, traffic and rendering. Tighten only
+-            // after sustained spare capacity, release on the first overrun.
+-            if(changed || cost>duration*2/5) { roadStride=25; spare={}; }
+-            else if(cost<duration/5 && stride==roadStride) {
+-                spare+=duration;
+-                if(spare>=std::chrono::milliseconds(100)) {
+-                    roadStride=roadStride==25 ? 20 : 10;
+-                    spare={};
+-                }
+-            } else spare={};
+-        } else if (eligible && shaft.speed_rad_s()>0)
+-            ticks.observe(cost,duration,duration,shaft.speed_rad_s());
++        if (eligible && shaft.speed_rad_s()>0)
++            ticks.observe(std::chrono::duration_cast<Time>(Clock::now()-started),duration,duration,shaft.speed_rad_s());
+         else ticks.reset();
+         return result;
+     }
+--- a/src/car/frame_pacing.hpp
++++ b/src/car/frame_pacing.hpp
+@@ -16,26 +16,18 @@
+     // Drop excess wall time before the chassis, never an engine substep.
+     float live(float elapsed) {
+         if (!(elapsed>0)) return 0;
+-        const double available=double(elapsed)+deferred;
+-        const float span=std::min(float(available),liveLimit);
+-        // A healthy solver can repay a short scheduling hiccup. Bound
+-        // the debt even if a driver or window stalls for seconds.
+-        const double left=std::max(0.,available-span);
+-        deferred=float(std::min(left,liveLimit>=.04f ? .05 : 0.));
+-        skipped_s+=std::max(0.,left-deferred);
++        const float span=std::min(elapsed,liveLimit);
++        skipped_s+=double(elapsed)-span;
+         return span;
+     }
+     void observe(float span,double busy,float frame,bool cranking=false) {
+         if (!(span>0 && busy>0)) return;
+-        // While the driver holds the starter, let the predictive
++        // While the driver holds the starter, let the full-resolution
+         // solver use more of a slow frame. Keep the same chassis cap.
+         const float budget=cranking ? std::clamp(frame*.65f,.012f,.080f)
+                                     : std::clamp(frame/3,.012f,.040f);
+-        // When an exchange costs substantially less than its duration,
+-        // permit a whole presentation interval even on a slow renderer.
+-        const bool healthy=busy<=.8*span;
+-        const float target=healthy ? .065f : float(budget*span/busy);
+-        liveLimit=std::clamp(target,.002f,std::min(.065f,(healthy ? 2.f : 1.25f)*liveLimit));
++        const float target=float(budget*span/busy);
++        liveLimit=std::clamp(target,.002f,std::min(.065f,1.25f*liveLimit));
+     }
+ 
+     // Protected diagnostics retain the entire debt, including stalls.
+--- a/src/car/car.hpp
++++ b/src/car/car.hpp
+@@ -127,7 +127,6 @@
+     enum class Physics { legacy, predictiveRoad, predictiveRoadFixed };
+     void install(const std::filesystem::path& file,garage::Livery finish={},Physics physics=Physics::legacy);
+     const cycle::PredictiveDrive* roadDrive() const { return predictive.get(); }
+-    void prioritizeDriving();
+     void configureChassis(garage::Livery finish);
+     void settle(float height);
+     void translateGround(float dz);
+--- a/src/car/car.inl
++++ b/src/car/car.inl
+@@ -4,10 +4,6 @@
+ #include "car/predictive_drive.hpp"
+ 
+ void Car::DeleteDrive::operator()(cycle::PredictiveDrive* drive) const { delete drive; }
+-
+-void Car::prioritizeDriving() {
+-    if(predictive) predictive->prioritizeDriving();
+-}
+ 
+ void Car::clutchLocked(bool locked) {
+     if(predictive) predictive->locked=locked;
+--- a/src/render/engine_scene.cpp
++++ b/src/render/engine_scene.cpp
+@@ -2214,16 +2214,7 @@
+ }
+ 
+ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<float>& state,
+-                                                       CFD_simulation* airflow,float frameSeconds,bool drivingView) {
+-    // In the chase camera, keep the building but avoid simulating and
+-    // tessellating the stand's visual effects behind the driver.
+-    const bool road=drivingView && truck.driving && !flightObserver && !planetOverview;
+-    const auto outsideView=[&](Vector3 center,float radius_m) {
+-        const auto delta=Vector3Subtract(center,observer);
+-        return Vector3DotProduct(delta,trafficForward) <
+-            trafficConeCos*Vector3Length(delta)-radius_m*unitsPerMeter;
+-    };
+-    const bool background=road && outsideView({},4.f);
++                                                       CFD_simulation* airflow,float frameSeconds) {
+     const float propellerDiameter_m = state.propellerDiameter_m > 0 ? state.propellerDiameter_m : 2.1f;
+     if (!sampled || state.time_s < previous.time_s || !engineer
+         || propellerDiameter_m != engineerPropellerDiameter_m || state.model != engineerModel) {
+@@ -2331,18 +2322,16 @@
+         syncedObstacleVersion = obstacleVersion;
+     }
+     if (sampled && state.time_s > previous.time_s) {
+-        if (engineerEnabled && !background) {
++        if (engineerEnabled) {
+             advanceAirflow(float(state.time_s - previous.time_s), airflow);
+         } else if (airflow) {
+             airflow->setBodyForces({});
+             hallAir->setBodyForces({});
+         }
+-        if (!background) {
+-            advanceDust(float(state.time_s - previous.time_s), airflow);
+-            advanceSmoke(float(state.time_s - previous.time_s), state, airflow);
+-            if (flowDt > 0) advanceSpray(float(flowDt), state, airflow);
+-            advanceHangar(float(state.time_s - previous.time_s), state, airflow);
+-        }
++        advanceDust(float(state.time_s - previous.time_s), airflow);
++        advanceSmoke(float(state.time_s - previous.time_s), state, airflow);
++        if (flowDt > 0) advanceSpray(float(flowDt), state, airflow);
++        advanceHangar(float(state.time_s - previous.time_s), state, airflow);
+     }
+     if (!sampled || state.time_s < previous.time_s || previous.model != state.model) {
+         plumes = {};
+@@ -2375,8 +2364,7 @@
+             own.smoke += response * (bank.smoke - own.smoke);
+             own.flame += response * (flame - own.flame);
+         }
+-        if(!background) advanceExhaust(float(dt), state, airflow);
+-        else exhaustLines.clear();
++        advanceExhaust(float(dt), state, airflow);
+     }
+     // The boat is advanced by the boat-control loop, which has its own clock
+     // and may be running while the workshop state is paused.
+@@ -2437,7 +2425,7 @@
+     detailedWorkshop=detailed;
+     // Keep the hangar silhouette and picking, but don't tessellate the
+     // machinery, cables, cloth and particles inside it from across town.
+-    workshopInterior=!background && detailed && workshopDistance<Lighting::workshopShadow_m;
++    workshopInterior=detailed && workshopDistance<Lighting::workshopShadow_m;
+     if(capturedLaunch!=boat.layout) {
+         capturedLaunch=boat.layout;
+         captures[boatCard-hangarCard].reset();
+@@ -2479,11 +2467,7 @@
+         if(d.meters>0) boat.water.setDepth(d.meters);
+     }
+     boatStart = vertices.size();
+-    // Only cull a solitary docked launch. Moving boats, tow lines and
+-    // the dock still participate in the world independently of the view.
+-    if(!road || launches.size()!=1 || !boat.layout || boat.aboard || boat.adrift || boat.tow ||
+-       boat.rig.winch.connected() || !outsideView(boatPosition(),12.f))
+-        buildLaunches(vertices);
++    buildLaunches(vertices);
+     boatEnd = vertices.size();
+     buildMoorings(vertices);
+     buildTrucks(vertices);
+--- a/src/render/engine_scene.hpp
++++ b/src/render/engine_scene.hpp
+@@ -502,8 +502,7 @@
+     // end with the moving parts (getPropellerVertexStart() to getMeshVertexCount()).
+     const std::vector<EngineSceneVertex>& build(const EngineSceneState<float>& state,
+                                                 CFD_simulation* airflow = nullptr,
+-                                                float frameSeconds = -1, // negative: immediate snapshot
+-                                                bool drivingView = false);
++                                                float frameSeconds = -1); // negative: immediate snapshot
+     std::size_t getMeshVertexCount() const { return meshVertexCount; }
+     std::size_t getDustVertexStart() const { return dustVertexStart; }
+     std::size_t getPropellerVertexStart() const { return propellerVertexStart; }
+--- a/src/render/vulkan_engine_view.cpp
++++ b/src/render/vulkan_engine_view.cpp
+@@ -280,8 +280,7 @@
+     vk::Queue queue;
+     PFN_vkCmdSetCheckpointNV markPass{};
+     PFN_vkGetQueueCheckpointDataNV readPasses{};
+-    static constexpr std::array passNames{"begin", "lights", "shadows", "far", "ground", "scenery", "present",
+-                                          "near mesh", "near roads"};
++    static constexpr std::array passNames{"begin", "lights", "shadows", "far", "ground", "scenery", "present"};
+     void logDeviceLoss(const char* operation) const noexcept {
+         try {
+             const auto directory=world::TerrainCache::directory();
+@@ -1290,11 +1289,10 @@
+ 
+     truck_view::FramePacing drivingClock;
+     float advanceLiveTruck(float seconds,Car::Controls controls) {
+-        scene.truck.prioritizeDriving();
+         // Sleeping used almost no CPU. Re-measure under starter load
+-        // before granting a long first batch under starter load.
++        // before granting a long first batch at full cranking resolution.
+         if (controls.start && !scene.truck.ignition && scene.truck.roadDrive())
+-            drivingClock.liveLimit=.012f;
++            drivingClock.liveLimit=.002f;
+         const float span=drivingClock.live(seconds);
+         const auto start=glfwGetTime();
+         scene.advanceTruck(span,controls);
+@@ -2232,7 +2230,7 @@
+             return;
+         }
+         const auto active = freeCamera || browsing() ? std::nullopt : station();
+-        if (!scene.workshopDetailed() || (scene.truck.driving && !freeCamera && (!engineBaseline || liveEntry))) {
++        if (!scene.workshopDetailed()) {
+             consoleCanvas.vertices.clear();
+             deskCanvas.vertices.clear();
+             radioCanvas.vertices.clear();
+@@ -4462,8 +4460,7 @@
+         const float diagonal=std::tan(halfFov)*std::hypot(1.f,rayAspect);
+         scene.setTrafficView(Vector3Normalize(freeCamera ? freeForward : Vector3Subtract(target,rayEye)),
+                              1.f/std::hypot(1.f,diagonal));
+-        const auto& vertices = scene.build(state, airflow,uiInput.seconds,
+-            (!engineBaseline || liveEntry) && !freeCamera && !cameraMotion.moving());
++        const auto& vertices = scene.build(state, airflow,uiInput.seconds);
+         const auto built=timing ? glfwGetTime() : 0.;
+         const auto propellerStart = uint32_t(scene.getPropellerVertexStart());
+         const auto meshCount = uint32_t(scene.getMeshVertexCount());
+@@ -4886,7 +4883,7 @@
+             command->draw(dustStart - casterStart, 1, casterStart, 0);
+             shadowCharacter(lampCamera);
+         }
+-        const auto drawGround=[&](uint32_t first,uint32_t count,bool surface=false,bool nearField=false) {
++        const auto drawGround=[&](uint32_t first,uint32_t count,bool surface=false) {
+             // Strict depth compares keep the first fragment on a tie.
+             // Give the thin road priority even on fixed-point depth buffers,
+             // without projecting a second water instance onto it.
+@@ -4897,7 +4894,6 @@
+             }
+             // The colour pass can project water independently; only the
+             // original solid terrain belongs in the shadow maps.
+-            if(nearField && markPass && scene.truck.driving) markPass(*command,&passNames[8]);
+             const uint32_t instances=surface && scene.hasWaterLayer() ? 2 : 1;
+             command->bindVertexBuffers(0,*terrainBuffer,vk::DeviceSize(0));
+             // Single-instance draws stay solid (0). With strict depth
+@@ -5031,10 +5027,9 @@
+                 command->draw(uint32_t(end)-first,1,first,0);
+             } else if(!planetMode) command->draw(blurring ? propellerStart+solidRotor : meshCount,1,0,0);
+             if(dustStart>meshCount) command->draw(dustStart-meshCount,1,meshCount,0);
+-            if(!far && markPass && scene.truck.driving) markPass(*command,&passNames[7]);
+             if(!planetMode && !terrain.empty()) {
+                 if(far) drawGround(0,uint32_t(terrainIndices.empty()?terrain.size():terrainIndices.size()),true);
+-                else if(const auto [row,count]=scene.shadowTerrain(rayEye.y,nearReach); count) drawGround(row,count,true,true);
++                else if(const auto [row,count]=scene.shadowTerrain(rayEye.y,nearReach); count) drawGround(row,count,true);
+             }
+             if(!far) timestamp(4);
+             if(far) drawScenery(nullptr,0,split);
+@@ -5292,7 +5287,6 @@
+     if (!impl->engineBaseline || !impl->scene.truck.roadDrive())
+         throw std::logic_error("Live entry check requires a hidden predictive T4");
+     impl->liveEntry=true;
+-    impl->scene.truck.prioritizeDriving();
+     exerciseDeviceLoss=exerciseRecovery;
+ }
+ std::uint64_t VulkanEngineView::presentedFrames() const { return impl->presentedFrames; }
+--- a/tests/engine_scene_tests.cpp
++++ b/tests/engine_scene_tests.cpp
+@@ -1154,7 +1154,6 @@
+         if(!fixed) {
+             Car cab;
+             cab.install(file,{},Car::Physics::predictiveRoad);
+-            cab.prioritizeDriving();
+             cab.board();
+             const auto& drive=*cab.roadDrive();
+             const auto angle=drive.state().charge().angle();
+@@ -1166,7 +1165,7 @@
+                     cab.volts>0 && cab.lights && cab.rpm==0,"Entry must retain a stopped crank and powered wiring");
+             for(int i=0;i<100;++i) cab.advance(.002f,{.start=true},pavement,air);
+             require(cab.rpm>0 && drive.resting==1s && drive.total.elapsed==1200ms &&
+-                    drive.total.steps<10000 && drive.total.longestTick==500us && !cab.engine->getSimulatedTime_s(),
++                    drive.total.steps==10000 && !cab.engine->getSimulatedTime_s(),
+                     "Starter must wake the engine on the first input after boarding");
+             std::cout<<"predictive_entry,"<<cab.rpm<<','<<drive.total.steps<<std::endl;
+         }
+@@ -1175,9 +1174,6 @@
+             const auto label=!tow ? "drive" : direction>0 ? "tow" : "backward";
+             Car t;
+             t.install(file,{},fixed ? Car::Physics::predictiveRoadFixed : Car::Physics::predictiveRoad);
+-            t.prioritizeDriving();
+-            require(t.roadDrive()->state().ductCells()==(fixed ? 72 : 24),
+-                    "Only interactive driving should use two cells per duct");
+             t.heading=t.x=0;
+             t.measureEngine=true;
+             const auto& drive=*t.roadDrive();
+@@ -1201,9 +1197,9 @@
+                 t.advance(.002f,keys,pavement);
+                 const auto steps=drive.total.steps-before.steps;
+                 require(drive.total.elapsed-before.elapsed==2ms &&
+-                        steps*drive.lastTick==2ms && drive.lastTick>=20us && drive.lastTick<=500us,
++                        steps*drive.lastTick==2ms && drive.lastTick>=20us && drive.lastTick<=200us,
+                         "A scaled engine step crossed a chassis boundary");
+-                if(fixed || i==0 || (!tow && i==1000))
++                if(fixed || i==0 || (!tow && (i<300 || i==1000)))
+                     require(steps==100,"Qualification, initial cranking and throttle changes must stay on the base tick");
+                 peakRoll=std::max(peakRoll,std::abs(double(t.mount.orientation_rad[0])));
+                 peakPitch=std::max(peakPitch,std::abs(double(t.mount.orientation_rad[1])));
+@@ -1619,13 +1615,6 @@
+         require(std::abs(starter.live(.2f)-.012f)<1e-6f,"Starter must use the additional slow-frame budget");
+         starter.observe(.012f,.080,.2f,false);
+         require(std::abs(starter.live(.2f)-.006f)<1e-6f,"Release must restore normal driving limits");
+-        for(int i=0;i<20;++i) starter.observe(.010f,.004,.050f);
+-        require(starter.live(.05f)==.05f,"A fast solver must be allowed to cover the full frame");
+-        const double skippedBefore=starter.skipped_s;
+-        const float delayed=starter.live(.085f);
+-        const float caught=starter.live(.025f);
+-        require(std::abs(delayed+caught-.110f)<1e-6f && starter.skipped_s-skippedBefore<1e-6 && starter.deferred<1e-6f,
+-                "Repay a short presentation delay with the available spare capacity");
+     }
+     for(auto band:{scene_depth::floating,scene_depth::fixed}) {
+         float previous=0;
+--- a/tests/Measure-EngineBaseline.ps1
++++ b/tests/Measure-EngineBaseline.ps1
+@@ -17,9 +17,6 @@
+ if ($PredictiveRoad) {
+     if ($HistoricalDiscard) { throw 'Predictive road tests require the current clock' }
+     $cells = [int]$frames[0].road_cells
+-    $validTicks = @(0,20,40,80,100,200)
+-    if ($LiveEntry) { $validTicks += 400,500 }
+-    $maxTick = $validTicks[-1]
+     $variable = $null -ne $frames[0].PSObject.Properties['road_scaled_us']
+     $previousSteps = $previousScaled = $previousTime = $previousMax = 0L
+     $priorSkip = $priorRest = $priorWall = $priorClock = $priorStandSkip = 0.
+@@ -31,9 +28,9 @@
+         $newSteps = $scaled - $previousScaled
+         $advanced = $duration - $previousTime
+         if ($variable -and ($newSteps -lt 0 -or $newSteps -gt ($count-$previousSteps) -or
+-            $advanced -lt (40*$newSteps) -or $advanced -gt ($maxTick*$newSteps) -or
+-            [long]$row.road_tick_us -notin $validTicks -or
+-            [long]$row.road_max_tick_us -notin $validTicks -or
++            $advanced -lt (40*$newSteps) -or $advanced -gt (200*$newSteps) -or
++            [long]$row.road_tick_us -notin 0,20,40,80,100,200 -or
++            [long]$row.road_max_tick_us -notin 0,20,40,80,100,200 -or
+             [long]$row.road_max_tick_us -lt $previousMax -or
+             [long]$row.road_max_tick_us -lt [long]$row.road_tick_us -or
+             (($count -eq 0) -ne ([long]$row.road_tick_us -eq 0)))) {
+@@ -80,25 +77,11 @@
+             [double]$frames[-1].road_fuel_kg -ge [double]$frames[0].road_fuel_kg) {
+             throw 'Live entry did not exercise rest, start and overload'
+         }
+-        # A fixed wall window makes runs comparable even if one truck
+-        # travels much further. Include overloads and stalls within it.
+-        $late = @($frames | Where-Object { [double]$_.wall_s -ge 12 })
+-        if ($late.Count -lt 2) { throw 'Insufficient driving samples' }
+-        $wall = [double]$late[-1].wall_s - [double]$late[0].wall_s
+-        if ($wall -le 0) { throw 'Empty driving window' }
+-        $sim = [double]$late[-1].road_sim_s - [double]$late[0].road_sim_s
+-        $ms = @($late | Select-Object -Skip 1 | ForEach-Object { [double]$_.frame_ms } | Sort-Object)
+         [pscustomobject]@{
+             Mode='LiveEntry'; Wall_s=$priorWall; RoadSim_s=$frames[-1].road_sim_s; Rest_s=$priorRest
+             RoadSkipped_s=$priorSkip; StandSkipped_s=$priorStandSkip; PeakRPM=$peak
+             FirstCrank_s=[double]$crank.wall_s; Reached500_s=[double]$caught.wall_s
+             CrankingWall_s=[double]$caught.wall_s-[double]$crank.wall_s
+-            Cells=$cells; MaxTick_us=$previousMax
+-            LateWall_s=$wall; LateSim_s=$sim; LateRealtime=$sim/$wall
+-            LateFPS=$ms.Count/$wall; LateP95_ms=$ms[[Math]::Ceiling(.95*$ms.Count)-1]
+-            LateSkipped_s=$priorSkip-[double]$late[0].road_skip_s
+-            LateEngine_s=[double]$late[-1].road_busy_s-[double]$late[0].road_busy_s
+-            LateUnderruns=[long]$late[-1].underruns-[long]$late[0].underruns
+             PeakTraffic=($frames|Measure-Object traffic -Maximum).Maximum
+             FrameP95_ms=(@($frames.frame_ms | ForEach-Object { [double]$_ } | Sort-Object))[[Math]::Ceiling(.95*$frames.Count)-1]
+         }

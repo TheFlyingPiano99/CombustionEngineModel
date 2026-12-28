@@ -497,9 +497,13 @@ public:
     // it or taken out. The vertices are the engine and stand, then the engineer's extras (procedural engineer,
     // cloth skirt), then the alpha-blended effects and the X-ray glass. The engine and stand
     // end with the moving parts (getPropellerVertexStart() to getMeshVertexCount()).
+    struct BuildTimes {
+        double setup{},terrain{},roads{},machinery{},boats{},trucks{},traffic{},hangar{},effects{},lighting{};
+    };
     const std::vector<EngineSceneVertex>& build(const EngineSceneState<float>& state,
                                                 CFD_simulation* airflow = nullptr,
-                                                float frameSeconds = -1); // negative: immediate snapshot
+                                                float frameSeconds = -1, // negative: immediate snapshot
+                                                bool drivingView = false, BuildTimes* times = nullptr);
     std::size_t getMeshVertexCount() const { return meshVertexCount; }
     std::size_t getDustVertexStart() const { return dustVertexStart; }
     std::size_t getPropellerVertexStart() const { return propellerVertexStart; }
@@ -619,7 +623,7 @@ private:
     void buildMesh(const EngineSceneState<float>& state, std::vector<EngineSceneVertex>& mesh,
                    std::vector<EngineSceneVertex>& translucent, std::vector<EngineSceneVertex>& glass,
                    std::vector<EngineSceneVertex>& moving,
-                   std::vector<MovingPart>& parts) const;
+                   std::vector<MovingPart>& parts);
     std::size_t buildPropeller(const EngineSceneState<float>& state, std::vector<EngineSceneVertex>& mesh) const;
     void buildDust(const EngineSceneState<float>& state);
     void buildEngineer();
@@ -698,6 +702,7 @@ private:
     std::unique_ptr<traffic::Worker> trafficWorker;
     std::shared_ptr<const traffic::Roads> trafficRoads;
     std::shared_ptr<const traffic::Scenery> trafficScenery;
+    std::shared_ptr<const traffic::Scenery> buildTrafficScenery(std::span<const Instance> forest) const;
     std::vector<traffic::Pose> trafficPoses;
     Vector3 trafficForward{1,0,0};
     float trafficConeCos=.65f;
@@ -827,6 +832,9 @@ private:
     EngineSceneModel engineerModel = EngineSceneModel::v8;
     float engineerPropellerDiameter_m = 0;
     std::vector<EngineSceneVertex> vertices;
+    // Local geometry, before applying this frame's elastic block motion.
+    std::vector<EngineSceneVertex> shellMesh,outerPipes,hangarServices;
+    std::vector<float> outerWallTemperatures;
     std::vector<EngineSceneVertex> propellerVertices;   // every moving part at rest, the propeller first
     std::vector<MovingPart> movingParts;
     std::vector<Matrix> partTransforms;
@@ -978,7 +986,10 @@ private:
     Mud::Rain groundRain;
     Vector2 lastRainPosition{};
     world::CelestialSky celestial{};
-    std::vector<Instance> houses, towers, trees;
+    std::vector<Instance> houses, towers;
+    // Footprint jobs borrow the resident forest read-only. Replacing the
+    // local frame can retire that forest before the worker acknowledges cancellation.
+    std::shared_ptr<std::vector<Instance>> trees=std::make_shared<std::vector<Instance>>();
     struct BuildingPatch {
         world::TileKey key;
         size_t firstHouse,firstTower,houseCount,towerCount;
@@ -986,6 +997,8 @@ private:
         float radius;
     };
     std::vector<BuildingPatch> buildingPatches;
+    bool buildingPatchVisible(const BuildingPatch& patch) const;
+    void invalidateChangedBuildings(const EngineScene& next);
     struct Arrival {
         world::TileKey key{};
         std::chrono::steady_clock::time_point time{};

@@ -8,6 +8,23 @@
 #include <deque>
 
 namespace performance {
+    inline constexpr std::uint64_t processLimitBytes = 6'000'000'000ull;
+    struct ProcessMemory {
+        std::uint64_t committed, peakCommitted, resident;
+    };
+    std::optional<ProcessMemory> processMemory() noexcept;
+#ifdef _WIN32
+    bool installProcessLimit() noexcept;
+#endif
+
+    // Per-thread measurements. CPU time can be quantized by the OS.
+    // A cycle count is a work counter, not a duration.
+    struct WorkerCounters {
+        std::uint64_t cycles{}, cpu_ns{};
+    };
+    WorkerCounters workerCounters();
+    bool prioritizeWorker();
+
     // Keep the frame straddling the cutoff so the rate is measured over
     // elapsed wall time, not the arithmetic mean of instantaneous rates.
     class AdaptiveRange {
@@ -21,17 +38,21 @@ namespace performance {
         void restartWindow() { frames.clear(); }
         void presented(float minimumFps, Clock::time_point now=Clock::now()) {
             using namespace std::chrono;
-            if(frames.empty()) next=now+seconds(10);
+            // React within a drive-off when targeting real time. Keep
+            // the longer averaging window for lower user-selected floors.
+            const bool responsive=minimumFps>=60;
+            const auto window=seconds(responsive ? 2 : 10);
+            if(frames.empty()) next=now+window;
             frames.push_back(now);
-            while(frames.size()>1 && frames[1]<=now-seconds(10)) frames.pop_front();
+            while(frames.size()>1 && frames[1]<=now-window) frames.pop_front();
             if(now<next) return;
-            next=now+seconds(5);
+            next=now+seconds(responsive ? 1 : 5);
             const double fps=(frames.size()-1)/duration<double>(now-frames.front()).count();
             // Proportional to the fractional miss at the active edge of the
             // neutral band. Recover more slowly: the window still contains
             // frames rendered at the previous, cheaper settings.
-            constexpr double recoveryFps=60;
-            if(fps<minimumFps) {
+            const double recoveryFps=responsive ? 62 : 60;
+            if(fps<minimumFps-(responsive ? 1 : 0)) {
                 const double deficit=(minimumFps-fps)/minimumFps;
                 scale=std::max(minScale,scale-float(std::min(.05,.08*deficit)));
             } else if(fps>recoveryFps) {

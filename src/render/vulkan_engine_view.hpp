@@ -31,16 +31,38 @@ public:
     // The engineer is the VRM avatar at avatarPath (the bundled one when empty); see EngineScene. Dropping a
     // .vrm file onto the window swaps her for that avatar.
     explicit VulkanEngineView(const std::filesystem::path& avatarPath = {}, std::optional<bool> clothSkirt = {},
-                              const std::filesystem::path& boatEngine = {});
+                              const std::filesystem::path& boatEngine = {}, bool engineBaseline = false,
+                              bool scriptedDriving = true, bool visibleBenchmark = false);
+    struct BaselineFrame {
+        double roadSim_s, roadBusy_s, roadSkipped_s, roadBacklog_s;
+        std::uint64_t roadSteps, terrainRevision;
+        std::size_t traffic;
+        float roadRPM, speed;
+        bool driving;
+        bool predictive;
+        double fuel_kg,roll_rad,vertical_Ns,roll_Nms,output_J;
+        std::size_t cells;
+        std::uint64_t tick_us, maxTick_us, scaledSteps, scaled_us;
+        double resting_s;
+        double inputAge_ms;
+        float detail;
+        float presentationCredit_s;
+    };
+    BaselineFrame baselineFrame() const;
+    void testLiveTruckEntry(bool exerciseRecovery = false);
+    std::uint64_t presentedFrames() const;
     ~VulkanEngineView();
     void fitBoat(const engine_document::BasicDocument<float>& document);
     bool isOpen() const;
     bool inMainMenu() const;
     bool inFreeCamera() const;
+    bool drivingTruck() const;
+    bool standInBackground() const;
     void inspect(engine_document::MeasuredAssembly drawing, bool resumeStand);
     std::optional<std::filesystem::path> chooseEngineFile(bool save);
     const WorkshopPower& workshopPower() const;
     spatial::Listener audioListener() const;
+    spatial::Listener vehicleListener(const spatial::Listener& workshop) const;
     spatial::LaunchSound launchSound() const;
     spatial::TrafficSounds trafficSounds(const spatial::Listener& listener) const;
     tire_audio::Frame tireSounds() const;
@@ -111,5 +133,12 @@ public:
 
 private:
     struct Impl;
+    struct Display;
+    std::unique_ptr<Display> display;
+    // Truck, engine and terrain lifetimes are independent of the GPU.
+    std::unique_ptr<class EngineScene> worldScene;
     std::unique_ptr<Impl> impl;
+    std::optional<std::uint64_t> previousLoss, earlierLoss;
+    bool exerciseDeviceLoss=false;
+    bool secondLoss=false;
 };

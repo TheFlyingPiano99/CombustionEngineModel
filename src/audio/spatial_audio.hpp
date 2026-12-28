@@ -3,9 +3,11 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <numbers>
 #include <vector>
 
+namespace vehicle_audio { class Feed; }
 namespace spatial {
     using Point = std::array<float, 3>;
     struct Listener {
@@ -21,6 +23,16 @@ namespace spatial {
             return t*t*(3-2*t);
         }
         float radioReach() const { return proximity(radio,25,120); }
+
+        // A remote vehicle shares the camera's terrain origin. Keep the
+        // workshop emitters at their existing offsets from the listener.
+        Listener inTerrainFrame(Point camera) const {
+            auto local=*this;
+            local.eye=camera;
+            for(auto* emitter:{&local.switches,&local.radio,&local.quay,&local.bench,&local.engineer})
+                for(int i=0;i<3;++i) (*emitter)[i]=camera[i]+((*emitter)[i]-eye[i]);
+            return local;
+        }
     };
 
     struct WinchSound {
@@ -32,7 +44,10 @@ namespace spatial {
 
     struct LaunchSound {
         Point position{};
-        float firingHz{}, load{};
+        std::shared_ptr<vehicle_audio::Feed> exhaust;
+        float rpm{};
+        bool allowBridge=false;
+        bool unattended=false;
     };
 
     struct RoadMotor {

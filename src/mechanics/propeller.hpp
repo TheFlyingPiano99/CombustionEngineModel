@@ -341,7 +341,9 @@ public:
     T getBladeInertia_kgm2() const { return bladeProperties.polar_kgm2; }
     const PropellerParameters<T>& getParameters() const { return p; }
 
-    void setAirflowCoupling(std::shared_ptr<PropellerAirflowCoupling> coupling) {
+    void setAirflowCoupling(std::shared_ptr<PropellerAirflowCoupling> coupling, T interval_s=T(.002)) {
+        if (!(interval_s>0 && std::isfinite(interval_s))) throw std::invalid_argument("Invalid wake interval");
+        exchangeInterval_s=interval_s;
         airflow = std::move(coupling);
         flowVersion = 0;
         flow = {};
@@ -629,7 +631,7 @@ private:
         T meanTangential_Ns{};
     };
 
-    static constexpr T exchangeInterval_s = T(0.002);
+    T exchangeInterval_s = T(0.002);
     static constexpr T airflowFollowTime_s = T(0.01);
     static constexpr double airflowTimeout_s = 0.3;
 

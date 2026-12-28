@@ -80,6 +80,18 @@ namespace {
                         // Sibling of the live assembly, not part of its solver state.
                         return;
                     } else {
+                        if constexpr (std::is_same_v<T, PipeRoute<float>> || std::is_same_v<T, PipeRoute<double>>)
+                            if (key == "wallThickness_m") return; // derived from physical inputs at assembly
+                        // Lift remains a scalar attribute on legacy cams.
+                        // An omitted lift requests a traceable design estimate.
+                        if constexpr (std::is_same_v<T, Document::Cam> || std::is_same_v<T, BasicDocument<double>::Cam>) {
+                            if constexpr (requires { member.has_value(); }) {
+                                if constexpr (reading) {
+                                    if (node.attribute(key.data())) field<true>(node, key.data(), member.emplace());
+                                } else if (member) field<false>(node, key.data(), *member);
+                                return;
+                            }
+                        }
                         if constexpr (reading) {
                             if (key == "diesel" && !node.child("diesel")) return;
                             if ((key == "densityCompensated" || key == "fullBoost_kPa" || key == "boostDatum_kPa"
@@ -91,6 +103,9 @@ namespace {
                         }
                         if constexpr (std::is_same_v<std::remove_cvref_t<decltype(member)>, std::vector<DistributorCircuit>>) {
                             if (reading ? !node.child(key.data()) : member.empty()) return;
+                        }
+                        if constexpr (std::is_same_v<std::remove_cvref_t<decltype(member)>, PhysicalDrawing>) {
+                            if (reading ? !node.child(key.data()) : member.inputs.empty()) return;
                         }
                         // Only a running assembly can derive its valves and governor from the solver.
                         if constexpr (std::is_same_v<T, EngineLayout<float>> || std::is_same_v<T, EngineLayout<double>>) {
@@ -154,6 +169,7 @@ static BasicDocument<T> readAssembly(pugi::xml_node root) {
     }
     BasicDocument<T> result{};
     field<true>(root, "assembly", result);
+    if (result.physical.version != 1) throw std::invalid_argument("Unsupported physical drawing version");
     if (root.child("measuredAssembly")) {
         auto reference = std::make_shared<MeasuredAssembly>();
         field<true>(root,"measuredAssembly",*reference);
@@ -181,15 +197,42 @@ static BasicDocument<T> readAssembly(pugi::xml_node root) {
     return result;
 }
 
+// Optional evidence beside a legacy drawing. Saving the result embeds
+// the observations so a copy remains self-contained when moved elsewhere.
+template<class T>
+static BasicDocument<T> withInputs(BasicDocument<T> d, const std::filesystem::path& path) {
+    const auto companion = path.parent_path() / "inputs" / path.filename();
+    if (!std::filesystem::exists(companion)) return d;
+    std::ifstream input(companion,std::ios::binary | std::ios::ate);
+    if (!input || input.tellg() > 1024*1024) throw std::invalid_argument("Invalid engine input file");
+    input.seekg(0);
+    pugi::xml_document xml;
+    if (!xml.load(input)) throw std::invalid_argument("Invalid engine input XML");
+    const auto root = xml.child("observations");
+    if (root.attribute("assembly").value() != d.name || root.next_sibling())
+        throw std::invalid_argument("Input observations belong to another assembly");
+    PhysicalDrawing observations;
+    field<true>(root,"physical",observations);
+    if (observations.version != 1) throw std::invalid_argument("Unsupported observation version");
+    for (const auto& entry : observations.inputs) {
+        const auto found = std::ranges::find(d.physical.inputs,entry.id,&PhysicalInput::id);
+        if (found == d.physical.inputs.end()) d.physical.inputs.push_back(entry);
+        else if (found->origin == Origin::estimated &&
+                 (entry.origin == Origin::measured || entry.origin == Origin::documented) &&
+                 entry.source.find_first_not_of(" \t\r\n") != std::string::npos) *found = entry;
+    }
+    return d;
+}
+
 template<class T>
 BasicDocument<T> load(const std::filesystem::path& path) {
-    return readAssembly<T>(readXml(path).document_element());
+    return withInputs(readAssembly<T>(readXml(path).document_element()),path);
 }
 
 Drawing loadDrawing(const std::filesystem::path& path, bool inspect) {
     auto xml = readXml(path);
     auto root = xml.document_element();
-    if (root.child("assembly") && !inspect) return readAssembly<float>(root);
+    if (root.child("assembly") && !inspect) return withInputs(readAssembly<float>(root),path);
     if (!root.child("measuredAssembly")) throw std::invalid_argument("No reference plates in this engine");
     MeasuredAssembly drawing{};
     field<true>(root, "measuredAssembly", drawing);

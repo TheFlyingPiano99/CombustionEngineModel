@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 #include "audio/engine_audio_synthesis.hpp"
+#include "audio/vehicle_engine_sound.hpp"
 
 namespace workshop_radio {
     namespace {
@@ -99,6 +100,7 @@ namespace workshop_radio {
             spatial::WinchSound winch{};
             tire_audio::SplashFrame splashes{};
             spatial::TrafficSounds traffic{};
+            std::chrono::steady_clock::time_point updated{};
         };
 
         explicit Impl(std::filesystem::path path) : directory(std::move(path)), worker([this](std::stop_token stop) {
@@ -157,8 +159,12 @@ namespace workshop_radio {
             };
             float ambientGain = 0, targetGain = 0;
             spatial::Voice speaker(Receiver::sampleRate), engineer(Receiver::sampleRate);
-            spatial::Voice outboard(Receiver::sampleRate);
-            // Same four-stroke exhaust cadence as the player's vehicle.
+            static_assert(Receiver::sampleRate==vehicle_audio::Feed::rate);
+            vehicle_audio::Mixer vehicle;
+            spatial::LaunchSound active;
+            bool frameSuspended=false;
+            spatial::Listener ear;
+            // Only ambient traffic uses the approximate exhaust cadence.
             // Keep phase and spatial delay attached to a car, not its rank
             // in the nearest-three list as two cars pass the listener.
             struct RoadVoice {
@@ -176,33 +182,26 @@ namespace workshop_radio {
                 }
             };
             std::array<RoadVoice,std::tuple_size_v<spatial::TrafficSounds>> motors{};
-            float firing=0, targetFiring=0, motorGain=0, targetMotor=0, phase=0;
             DialogueVoice voice(Receiver::sampleRate);
             spatial::Room room(Receiver::sampleRate);
             std::array<float, Receiver::sampleRate / 100> block{};
             std::array<std::int16_t, 2 * block.size()> stereo{};
             const auto playBlock = [&] {
                 std::size_t index = 0;
+                vehicle.render(ear,active,frameSuspended);
+                fresh=vehicle.measured;
+                bridged=vehicle.replayed;
+                dropped=vehicle.overwritten;
+                missing=vehicle.unfilled;
                 for (float value : block) {
                     ambientGain += .001f * (targetGain - ambientGain);
                     auto mix = cabinet(speaker.process(value));
                     mix += harbor.process(ambientGain);
                     mix += shop.process(ambientGain);
                     mix += engineer.process(voice.sample());
-                    // Band-limited exhaust pulse train, phase-continuous
-                    // across simulation frames and camera transitions.
-                    if (targetMotor>0 || motorGain>.00001f) {
-                        firing += .002f*(targetFiring-firing);
-                        motorGain += .001f*(targetMotor-motorGain);
-                        phase += firing/Receiver::sampleRate;
-                        phase -= std::floor(phase);
-                        const float wave=std::sin(6.2831853f*phase);
-                        const float pulse=wave*(1.9f-1.2f*wave*wave)+.55f*std::sin(12.56637f*phase)
-                                         +.28f*std::sin(25.13274f*phase);
-                        mix += outboard.process(motorGain*pulse);
-                    }
                     for(auto& motor:motors) mix+=motor.sample();
                     auto ears = room.process(mix);
+                    ears += vehicle.output[index/2];
                     ears += tires.process();
                     ears += winchSample();
                     for (float ear : {ears.left, ears.right})
@@ -210,6 +209,7 @@ namespace workshop_radio {
                 }
                 output->write(stereo.data(), block.size());
             };
+            AudioOutput::prioritizeMixer();
             while (!stop.stop_requested()) {
                 Controls current;
                 {
@@ -244,11 +244,10 @@ namespace workshop_radio {
                 speaker.place(current.listener, current.listener.radio);
                 engineer.place(current.listener, current.listener.engineer);
                 voice.setCue(current.speech);
-                if (current.launch.firingHz>0) {
-                    outboard.place(current.listener,current.launch.position);
-                    targetFiring=std::min(1800.f,current.launch.firingHz);
-                }
-                targetMotor=current.audible && current.launch.firingHz>5 ? .13f+.24f*current.launch.load : 0;
+                ear=current.listener;
+                active=current.audible ? current.launch : spatial::LaunchSound{};
+                const auto sinceFrame=std::chrono::steady_clock::now()-current.updated;
+                frameSuspended=sinceFrame>=std::chrono::milliseconds(100) && sinceFrame<std::chrono::minutes(2);
                 for(auto& motor:motors) motor.target=0;
                 if(current.audible) for(const auto& src:current.traffic) if(src.id) {
                     auto it=std::ranges::find(motors,src.id,&RoadVoice::id);
@@ -285,7 +284,7 @@ namespace workshop_radio {
                     continue;
                 }
                 if (!output) {
-                    output.emplace(Receiver::sampleRate, 0.08);
+                    output.emplace(Receiver::sampleRate, 0.10);
                     if (!output->isOpen()) throw std::runtime_error("no audio output device is available");
                 }
                 playing = true;
@@ -349,6 +348,7 @@ namespace workshop_radio {
         Controls controls;
         std::string status;
         RadioStream stream;
+        std::atomic<std::uint64_t> fresh{},bridged{},dropped{},missing{};
         std::jthread worker;
     };
 
@@ -358,6 +358,9 @@ namespace workshop_radio {
         if (error) impl->report("Radio music folder: " + error.message());
     }
     Player::~Player() = default;
+    Player::ExhaustStats Player::exhaustStats() const {
+        return {impl->fresh.load(),impl->bridged.load(),impl->dropped.load(),impl->missing.load()};
+    }
     void Player::update(bool on, bool audible, float frequency_kHz, float supply, float volume,
                         spatial::Listener listener, float ambience, workshop::SpeechCue speech,
                         bool live, bool isFM, Location location, spatial::LaunchSound launch,
@@ -365,7 +368,7 @@ namespace workshop_radio {
                         const tire_audio::SplashFrame& splashes, spatial::TrafficSounds traffic) {
         const std::scoped_lock lock(impl->mutex);
         impl->controls = {on, audible, frequency_kHz, supply, volume, listener, ambience, speech,
-                          live, isFM, location, launch, tires, winch, splashes, traffic};
+                          live, isFM, location, launch, tires, winch, splashes, traffic,std::chrono::steady_clock::now()};
     }
     Dial Player::directory(Location receiver) const { return impl->stream.directory(receiver); }
     std::string Player::message() const {

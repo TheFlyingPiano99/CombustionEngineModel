@@ -1,0 +1,2 @@
+budget_mesh,initial_cells,minimum_cells,final_cells,within_v12_limits,adaptive,replay_us,entries,refreshes,rejections,wall_updates,pre_replay_peak_p,peak_p,work,fuel,heat,thermal_residual_J,strict_ms,learning_ms,replay_ms,adaptive_ms
+budget_mesh,180,48,48,0,adaptive,240160,2,2,0,2745,0.0173169,0.0247968,-0.00282803,-0.00409361,-0.000664635,2.67755e-09,14.8134,4.97842,2.24671,4.47505

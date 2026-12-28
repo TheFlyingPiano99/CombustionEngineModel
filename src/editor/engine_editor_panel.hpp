@@ -12,6 +12,7 @@
 #include "engine/combustion_engine.hpp"
 #include "editor/engine_editor.hpp"
 #include "editor/engine_toolbox.hpp"
+#include "editor/physical_input.hpp"
 #include "ui/gui.hpp"
 
 /*
@@ -25,9 +26,13 @@ namespace engine_editor {
     public:
         struct ResetDesign {};
         // What a row's arrows or button ask for; monostate for a reading.
-        using Action = std::variant<std::monostate, Adjustment, DesignParameter, ResetDesign>;
+        enum class PhysicsAction { page, strict, field, finding, value, restore, source, dependency };
+        using Action = std::variant<std::monostate, Adjustment, DesignParameter, ResetDesign, PhysicsAction>;
 
-        explicit Panel(const Design<float>& reference = {}) { reset(reference); }
+        explicit Panel(const Design<float>& reference = {}, const engine_document::PhysicalDrawing& inputs = {}) {
+            reset(reference);
+            original = physical = inputs;
+        }
 
         // A new engine type: its loaded design, no layout changes and nothing selected.
         void reset(const Design<float>& loadedDesign) {
@@ -35,8 +40,64 @@ namespace engine_editor {
             edits.clear();
             key.reset();
             shown.reset();
+            physical = original = {};
+            report.reset();
+            physicsPage = strict = false;
+            cursor = 0;
         }
         const Design<float>& getDesign() const { return design; }
+        const auto& getPhysical() const { return physical; }
+        void setResolution(engine_document::ResolvedDrawing resolved) {
+            report = std::make_shared<const engine_document::ResolvedDrawing>(std::move(resolved));
+            if (cursor >= report->fields.size()) cursor = 0;
+            findings = std::ranges::count(report->fields, false, &engine_document::ResolvedInput::supported);
+            sourcePage = dependency = 0;
+        }
+        // Navigation and strict review never rebuild or advance the engine.
+        bool physicsAction(PhysicsAction choice, int step) {
+            using namespace engine_document;
+            if (!report || report->fields.empty()) return false;
+            const auto& fields = report->fields;
+            const auto& current = fields[cursor];
+            const auto& input = current.input;
+            const auto advance = [&](std::size_t& index, std::size_t count) {
+                if (count) index = (index + (step < 0 ? count - 1 : 1)) % count;
+            };
+            switch (choice) {
+            case PhysicsAction::page: physicsPage = !physicsPage; break;
+            case PhysicsAction::strict: strict = !strict; break;
+            case PhysicsAction::source: advance(sourcePage, sourcePages(input.source)); break;
+            case PhysicsAction::dependency: advance(dependency, current.dependencies.size()); break;
+            case PhysicsAction::finding:
+                if (!findings) break;
+                [[fallthrough]];
+            case PhysicsAction::field:
+                do { advance(cursor, fields.size()); }
+                while (choice == PhysicsAction::finding && fields[cursor].supported);
+                sourcePage = dependency = 0;
+                break;
+            case PhysicsAction::value: {
+                if (input.origin != Origin::estimated && !input.overrideValue) break;
+                auto next = input;
+                const double quantum = input.unit == "m2/s" ? 1e-8 :
+                    input.unit == "m" ? .00001 : input.unit == "m2" ? .000001 : .01;
+                next.value += step * std::max(quantum, .05 * std::abs(input.value));
+                next.origin = Origin::userDefined;
+                next.source = "desk adjustment";
+                next.overrideValue = true;
+                auto it = std::ranges::find(physical.inputs, input.id, &PhysicalInput::id);
+                if (it == physical.inputs.end()) physical.inputs.push_back(next);
+                else *it = next;
+                return true;
+            }
+            case PhysicsAction::restore:
+                std::erase_if(physical.inputs, [&](const auto& entry) { return entry.id == input.id; });
+                if (auto it = std::ranges::find(original.inputs, input.id, &PhysicalInput::id); it != original.inputs.end())
+                    physical.inputs.push_back(*it);
+                return true;
+            }
+            return false;
+        }
         std::size_t editCount() const { return edits.size(); }
 
         // A fresh assembly for the current design with the layout changes replayed onto it; changes that no
@@ -111,6 +172,7 @@ namespace engine_editor {
         void stepDesign(DesignParameter parameter, int steps) { step(design, reference, parameter, steps); }
         void resetDesign() {
             design = reference;
+            physical = original;
             edits.clear();
         }
         void record(const ToolboxEdit& edit) { edits.push_back(edit); }
@@ -138,6 +200,15 @@ namespace engine_editor {
             }
             const auto part = key ? resolve(layout, *key) : std::nullopt;
             EditorReading reading;
+            if (report && !report->fields.empty()) {
+                row("", physicsPage ? "BACK TO PARTS" : "PHYSICAL INPUTS", EditorRow::Kind::button, PhysicsAction::page);
+                if (physicsPage) {
+                    physicsRows();
+                    reading.title = strict ? "STRICT INPUT REVIEW" : "DESIGN INPUTS";
+                    reading.rows = rows;
+                    return reading;
+                }
+            }
             reading.title = part ? partName(layout, *part) : "ENGINE BLOCK";
             if (part) {
                 partRows(engine, layout, *part, state);
@@ -168,6 +239,44 @@ namespace engine_editor {
 
     private:
         Design<float> reference, design;
+        engine_document::PhysicalDrawing original, physical;
+        std::shared_ptr<const engine_document::ResolvedDrawing> report;
+        bool physicsPage = false, strict = false;
+        std::size_t cursor = 0, findings = 0, sourcePage = 0, dependency = 0;
+        static constexpr std::size_t pageSize = 20;
+        static std::size_t sourcePages(const std::string& s) { return (s.size()+pageSize-1)/pageSize; }
+
+        void physicsRows() {
+            using namespace engine_document;
+            constexpr auto button = EditorRow::Kind::button, stepper = EditorRow::Kind::stepper;
+            row("", strict ? "RETURN TO DESIGN" : "REVIEW STRICT INPUTS", button, PhysicsAction::strict);
+            if (strict) {
+                if (findings) row("EXPLORATORY", std::format("{} FLAGS", findings), stepper, PhysicsAction::finding);
+                else readout("INPUTS", "ELIGIBLE TO COMPARE");
+            }
+            const auto& field = report->fields[cursor];
+            const auto& input = field.input;
+            row("INPUT", std::format("{} / {}", cursor+1, report->fields.size()), stepper, PhysicsAction::field);
+            readout("", inputName(input.id), strict && !field.supported);
+            const auto value = std::format("{:.6g} {}", input.value, input.unit);
+            if (input.origin == Origin::estimated || input.overrideValue)
+                row("EDIT", value, stepper, PhysicsAction::value);
+            else readout("VALUE", value);
+            static constexpr const char* names[]{"MEASURED","DOCUMENTED","DERIVED","ESTIMATED","USER DEFINED"};
+            readout("ORIGIN", names[std::size_t(input.origin)]);
+            if (input.source.size() > pageSize)
+                row(std::format("SRC {}",sourcePage+1), input.source.substr(sourcePage*pageSize,pageSize),
+                    stepper, PhysicsAction::source);
+            else readout("SOURCE", input.source.empty() ? "MISSING" : input.source);
+            if (!field.dependencies.empty()) {
+                const auto key = field.dependencies.at(dependency);
+                row("USES", inputName(key), stepper, PhysicsAction::dependency);
+                readout("PARENT",report->at(key).supported ? "SUPPORTED" : "UNVERIFIED");
+            }
+            if (strict) readout("EVIDENCE", field.supported ? "SUPPORTED" :
+                input.origin == Origin::derived ? "CHECK PARENTS" : "UNVERIFIED", !field.supported);
+            if (input.overrideValue) row("", "RESTORE LOADED VALUE", button, PhysicsAction::restore);
+        }
         std::vector<std::variant<LayoutEdit, ToolboxEdit, DeleteEdit>> edits;
         std::optional<PartKey> key;
         std::optional<PartRef> shown;

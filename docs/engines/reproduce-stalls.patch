@@ -1,0 +1,340 @@
+--- a/src/app/main.cpp
++++ b/src/app/main.cpp
+@@ -541,8 +541,7 @@
+ struct AvatarOptions {
+     bool debugFps = false;
+     bool engineBaseline = false;
+-    bool checkRoadHost = false;
+-    bool predictiveRoad = true;
++    bool predictiveRoad = false;
+     bool limitRoadSlope = false;
+     std::filesystem::path avatar;
+     std::optional<bool> clothSkirt;
+@@ -551,7 +550,6 @@
+ 
+ AvatarOptions parseAvatarOptions(int argc, char** argv) {
+     AvatarOptions options;
+-    bool roadModeSelected = false;
+     for (int i = 1; i < argc; ++i) {
+         const std::string argument = argv[i];
+         if (argument == "--avatar" && i + 1 < argc) {
+@@ -568,13 +566,8 @@
+                 std::fprintf(stderr, "\n");
+             }
+ #ifdef ENGINE_VULKAN_VIEW
+-        } else if (argument == "--check-road-host") {
+-            options.checkRoadHost = true;
+-        } else if (argument == "--engine-baseline" || argument == "--engine-road-predictive" ||
+-                   argument == "--legacy-road") {
+-            if (roadModeSelected) throw std::invalid_argument("Choose only one road solver or benchmark");
+-            roadModeSelected = true;
+-            options.engineBaseline = argument != "--legacy-road";
++        } else if (argument == "--engine-baseline" || argument == "--engine-road-predictive") {
++            options.engineBaseline = true;
+             options.predictiveRoad = argument == "--engine-road-predictive";
+ #endif
+         } else if (argument == "--debug-fps") {
+@@ -592,12 +585,10 @@
+         } else {
+             std::fprintf(stderr,
+                          "Unknown option %s (use --avatar <file.vrm>, --engine <stock XML stem>, --cloth-skirt, "
+-                         "--no-cloth-skirt, --limit-road-slope, --no-limit-road-slope, --legacy-road, --debug-fps)\n",
++                         "--no-cloth-skirt, --limit-road-slope, --no-limit-road-slope, --debug-fps)\n",
+                          argument.c_str());
+         }
+     }
+-    if (options.engineBaseline && options.checkRoadHost)
+-        throw std::invalid_argument("Check the live road solver separately from a benchmark");
+     return options;
+ }
+ }  // namespace
+@@ -695,20 +686,6 @@
+         std::error_code pathError;
+         const auto executableDirectory =
+             std::filesystem::absolute(std::filesystem::u8path(argv[0]), pathError).parent_path();
+-#ifdef ENGINE_VULKAN_VIEW
+-        if (avatarOptions.checkRoadHost) {
+-            // Exercise the same cold installation in a hidden window, before starting any world streams.
+-            VulkanEngineView view(avatarOptions.avatar, avatarOptions.clothSkirt,
+-                executableDirectory / "engines" / "canal-launch.xml", true, avatarOptions.predictiveRoad);
+-            const auto truck = view.baselineFrame();
+-            if (truck.predictive != avatarOptions.predictiveRoad || truck.roadSim_s != 0 ||
+-                !(truck.fuel_kg > 0) || truck.predictive != (truck.cells > 0))
+-                throw std::runtime_error("Unexpected cold T4 installation");
+-            std::printf("road_host,%s,%zu,%.6f\n",truck.predictive ? "predictive" : "legacy",
+-                        truck.cells,truck.roadSim_s);
+-            return 0;
+-        }
+-#endif
+         std::filesystem::create_directories(executableDirectory / "avatars", pathError);
+         const auto stockEngine = [&](std::size_t index) {
+             return engine_document::loadStock(executableDirectory / "engines", index);
+--- a/src/car/car.inl
++++ b/src/car/car.inl
+@@ -223,7 +223,6 @@
+     throttle=rpm=exhaust=0;
+     tailpipeFlow={};
+     for(auto& bulb:bulbs) bulb.current_A=bulb.light=0;
+-    if(predictive) predictive->recover();
+     engine->setBatteryMaster(false);
+     engine->setGeneratorField(false);
+     engine->setFuelPumpEnabled(false);
+--- a/src/car/predictive_drive.hpp
++++ b/src/car/predictive_drive.hpp
+@@ -44,15 +44,6 @@
+     const Shaft& state() const { return shaft; }
+     ElectricalSystem<float>& circuit() { return shaft.vehicleCircuit(); }
+     void fillTank() { shaft.fillTank(); }
+-    void recover() {
+-        shaft.recoverRoadDrive();
+-        circuit().setBatteryMaster(false);
+-        circuit().setGeneratorField(false);
+-        locked=false;
+-        previous={};
+-        flow={};
+-        ticks.reset();
+-    }
+     void ambient(Atmosphere value, float speed) {
+         if (air != value) shaft.setAtmosphere(value);
+         air = value;
+--- a/src/engine/shaft_cycle.hpp
++++ b/src/engine/shaft_cycle.hpp
+@@ -164,14 +164,6 @@
+     double impellerSpeed_rad_s() const { return rotor; }
+     double speed_rad_s() const { return omega; }
+     double outputSpeed_rad_s() const { return connected ? omega/ratio : freeSpeed; }
+-    // Explicit vehicle recovery stops the crank and wheels together.
+-    // Keep charge, crank phase, temperatures and consumed fuel.
+-    void recoverRoadDrive() {
+-        if (d.blower) throw std::logic_error("Cannot recover a geared blower as a road drive");
+-        finishElectrical();
+-        disconnectOutput();
+-        omega = freeSpeed = 0;
+-    }
+     // Fit blades before recording initial energy. The stand's bare
+     // dynamometer and external vehicle gearbox do not carry blade mass.
+     void fitPropeller() {
+--- a/src/render/engine_scene.cpp
++++ b/src/render/engine_scene.cpp
+@@ -5955,8 +5955,7 @@
+ #endif
+ }
+ 
+-EngineScene::EngineScene(const std::filesystem::path& avatarPath, std::optional<bool> clothSkirt,
+-                         Car::Physics roadPhysics) : truckPhysics(roadPhysics) {
++EngineScene::EngineScene(const std::filesystem::path& avatarPath, std::optional<bool> clothSkirt) {
+     const std::filesystem::path path = avatarPath.empty() ? bundledAvatar : avatarPath;
+     if (path.empty()) {
+         return;
+@@ -6325,8 +6324,7 @@
+         if (!next) {
+             auto fresh = std::make_unique<Berth>();
+             if (!stockLaunch.empty()) fresh->launch.install(stockLaunch);
+-            if (truck.engine && !stockLaunch.empty())
+-                fresh->truck.install(stockLaunch.parent_path()/Car::stockDrawing,{},truckPhysics);
++            if (truck.engine && !stockLaunch.empty()) fresh->truck.install(stockLaunch.parent_path()/Car::stockDrawing);
+             next = std::move(fresh);
+         }
+         std::swap(boat,next->launch);
+--- a/src/render/engine_scene.hpp
++++ b/src/render/engine_scene.hpp
+@@ -426,10 +426,7 @@
+     // Loads the engineer's VRM avatar - the given file, or the bundled one when empty; without an avatar a
+     // procedural engineer stands on the test stand. The avatar's own clothes are blown by the wind; the extra
+     // simulated cloth skirt is only sewn to her hips when clothSkirt asks for it.
+-    explicit EngineScene(const std::filesystem::path& avatarPath = {}, std::optional<bool> clothSkirt = {},
+-                         Car::Physics roadPhysics = Car::Physics::legacy);
+-    // The session policy survives changing drivers, vehicle models and hangars.
+-    const Car::Physics truckPhysics = Car::Physics::legacy;
++    explicit EngineScene(const std::filesystem::path& avatarPath = {}, std::optional<bool> clothSkirt = {});
+     ~EngineScene();
+ 
+     // Swaps in another VRM 0.x or 1.0 avatar; on failure keeps the current one and returns the error.
+--- a/src/render/truck_fleet.inl
++++ b/src/render/truck_fleet.inl
+@@ -283,7 +283,7 @@
+     TruckSlot fresh;
+     fresh.parked=std::make_unique<Car>();
+     try {
+-        fresh.parked->install(engineFile,{},truckPhysics);
++        fresh.parked->install(engineFile);
+     } catch(const std::exception& e) {
+         std::cerr<<"Cannot spawn T4: "<<e.what()<<'\n';
+         return false;
+@@ -320,7 +320,7 @@
+     }
+     auto fresh=std::make_unique<Car>();
+     try {
+-        fresh->install(directory/spec.drawing,finish,finish.commercial() ? truckPhysics : Car::Physics::legacy);
++        fresh->install(directory/spec.drawing,finish);
+         fresh->settle(floor);
+     } catch(const std::exception& e) {
+         std::cerr<<"Cannot install "<<spec.name<<": "<<e.what()<<'\n';
+--- a/src/render/vulkan_engine_view.cpp
++++ b/src/render/vulkan_engine_view.cpp
+@@ -723,9 +723,8 @@
+     std::uint64_t presentedFrames{};
+     bool shifted=false;
+ 
+-    Impl(const std::filesystem::path& avatarPath, std::optional<bool> clothSkirt, bool baseline, bool predictiveRoad)
+-        : scene(avatarPath, clothSkirt, predictiveRoad ? Car::Physics::predictiveRoad : Car::Physics::legacy),
+-          engineBaseline(baseline) {
++    Impl(const std::filesystem::path& avatarPath, std::optional<bool> clothSkirt, bool baseline)
++        : scene(avatarPath, clothSkirt), engineBaseline(baseline) {
+         scene.enableTerrainWorker();
+         bible.fetch=[](const std::string& url,std::string& bytes,std::stop_token stop) {
+             return workshop_radio::downloadLimited(url,bytes,8*1024*1024,stop);
+@@ -1303,17 +1302,15 @@
+         const char* hint=t.drowned?"FLOODED - HOME TO RECOVER":t.intakeDepth>0?"INTAKE UNDER WATER":
+             t.blocked?"OBSTRUCTION":t.rpm<400?"HOLD P TO START":t.parking?"SPACE: RELEASE BRAKE":
+             gear==0?(t.clutchAssist?"E: FIRST   Q: REVERSE":"HOLD SHIFT + E: FIRST  /  Q: REVERSE"):
+-            gear>0 && gear<t.gearbox.highest && t.rpm>=2600 &&
+-                (t.roadDrive() ? t.roadDrive()->locked : t.engine->isClutchEngaged())
++            gear>0 && gear<t.gearbox.highest && t.rpm>=2600 && t.engine->isClutchEngaged()
+                 ? (t.clutchAssist?"E: SHIFT UP":"SHIFT + E: SHIFT UP") : "";
+         constexpr float width=540;
+         std::snprintf(line,sizeof(line),"%.1f KM/H    %.0f RPM    %s    %s%s%s",t.speed*3.6f,t.rpm,
+             gearText.c_str(),!t.hasWinch()?"RWD":t.drive.locked?"LOW LOCK":"HIGH",
+             t.parking?"    PARK":t.braking?"    BRAKE":"",t.lights?"    LIGHTS":"");
+         row(line,28,width,18,gold);
+-        std::snprintf(line,sizeof(line),"FUEL %.1f L    %.1f V    %.0f C    CLUTCH %s %.0f%%%s",
+-            t.fuel/.72f,t.volts,t.coolant,t.clutchAssist?"AUTO":"MANUAL",100*t.gearbox.clutchEngagement,
+-            t.roadDrive() ? "    PREDICTIVE" : t.livery.commercial() ? "    LEGACY" : "");
++        std::snprintf(line,sizeof(line),"FUEL %.1f L    %.1f V    %.0f C    CLUTCH %s %.0f%%",
++            t.fuel/.72f,t.volts,t.coolant,t.clutchAssist?"AUTO":"MANUAL",100*t.gearbox.clutchEngagement);
+         row(line,56,width,14,cream);
+         if(*hint) row(hint,81,width,14,gold);
+         if(scene.atTruckBay()) button(dockButton(),"PARK  [ENTER]",true,17);
+@@ -5157,10 +5154,10 @@
+ VulkanEngineView::VulkanEngineView(const std::filesystem::path& avatarPath, std::optional<bool> clothSkirt,
+                                    const std::filesystem::path& boatEngine, bool engineBaseline, bool predictiveRoad,
+                                    bool scriptedDriving)
+-    : impl(std::make_unique<Impl>(avatarPath, clothSkirt, engineBaseline, predictiveRoad)) {
++    : impl(std::make_unique<Impl>(avatarPath, clothSkirt, engineBaseline)) {
+     impl->scriptedDriving=scriptedDriving;
+-    if (predictiveRoad && (boatEngine.empty() || (engineBaseline && !scriptedDriving)))
+-        throw std::invalid_argument("Predictive truck requires a vehicle drawing and a driving host");
++    if (predictiveRoad && (!engineBaseline || boatEngine.empty() || !scriptedDriving))
++        throw std::invalid_argument("Predictive truck requires the road benchmark");
+     if (engineBaseline) {
+         impl->mainMenu=false;
+         impl->enteredWorkshop=true;
+@@ -5174,10 +5171,7 @@
+         catch (const std::exception& e) { std::cerr << "Boat unavailable: " << e.what() << '\n'; }
+         try {
+             const auto drawing=boatEngine.parent_path()/Car::stockDrawing;
+-            impl->scene.truck.install(drawing,{},impl->scene.truckPhysics);
+-            if (bool(impl->scene.truck.roadDrive()) != predictiveRoad)
+-                throw std::logic_error("Installed T4 solver differs from the requested solver");
+-            std::fprintf(stderr,"[T4] %s\n",predictiveRoad ? "predictive (experimental)" : "legacy");
++            impl->scene.truck.install(drawing,{},predictiveRoad ? Car::Physics::predictiveRoad : Car::Physics::legacy);
+             impl->truckDrawing=drawing;
+         }
+         catch (const std::exception& e) {
+--- a/tests/engine_scene_tests.cpp
++++ b/tests/engine_scene_tests.cpp
+@@ -1212,12 +1212,6 @@
+                         drive.total.work_J<0,"Towed truck must absorb wheel work in gear without fuel");
+             } else require(drive.state().tank_kg()<cold && t.exhaust>0 && t.rpm>500,
+                            "Powered truck must draw fuel and discharge through the installed exhaust");
+-            const auto fuel = drive.state().tank_kg();
+-            t.park();
+-            require(!drive.locked && !drive.state().outputConnected() && drive.state().speed_rad_s()==0 &&
+-                    drive.state().outputSpeed_rad_s()==0 && drive.state().tank_kg()==fuel &&
+-                    drive.total.elapsed==count*2ms && t.engine->getSimulatedTime_s()==0,
+-                    "Recovery must stop both predictive shafts without resetting time or refilling");
+         }
+     }
+ 
+@@ -3539,22 +3533,13 @@
+         require(shaft != layout.shafts.end(), "Missing stock output shaft");
+         checkStand(layout, name == "continental-r975-c4");
+         if(name=="v8") {
+-            auto bay=std::make_unique<EngineScene>(std::filesystem::path{},std::nullopt,Car::Physics::predictiveRoad);
++            auto bay=std::make_unique<EngineScene>();
+             const auto directory=std::filesystem::path(argv[1]);
+-            bay->truck.install(directory/Car::stockDrawing,{},bay->truckPhysics);
+-            const auto original=bay->truck.roadDrive();
+-            require(original,"Live T4 must have a predictive drive");
+-            const auto home=bay->getWorkshopLocationIndex();
+-            bay->teleportWorkshop(home+1,directory/"canal-launch.xml");
+-            require(bay->truck.roadDrive() && bay->truck.roadDrive()!=original,
+-                    "A new workshop must honour the session road solver");
+-            bay->teleportWorkshop(home,directory/"canal-launch.xml");
+-            require(bay->truck.roadDrive()==original,"Returning must preserve the original T4 drive");
++            bay->truck.install(directory/Car::stockDrawing);
+             bay->build(state);
+             for(const auto model:{garage::Model::seven,garage::Model::balilla,garage::Model::saloon}) {
+                 require(bay->spawnInHangar({model,7,5},directory) && bay->vehicleCount()==1 &&
+-                        bay->truck.livery.model==model && !bay->truck.roadDrive(),
+-                        "A passenger car retains its own engine in a predictive truck session");
++                        bay->truck.livery.model==model,"Replace an occupied hangar slot in place");
+                 const auto& vertices=bay->build(state);
+                 const auto finish=[&](int index) {
+                     const auto& c=garage::paints[index];
+@@ -3573,8 +3558,7 @@
+             require(!bay->spawnInHangar({},directory/"missing") && bay->truck.engine.get()==saved,
+                     "A failed install must keep the original vehicle");
+             bay->truck.y+=10;
+-            require(bay->spawnInHangar({},directory) && bay->vehicleCount()==2 && bay->truck.hasWinch() &&
+-                    bay->truck.roadDrive(),
++            require(bay->spawnInHangar({},directory) && bay->vehicleCount()==2 && bay->truck.hasWinch(),
+                     "A car outside the bay survives spawning a truck");
+             require(bay->spawnInHangar({garage::Model::seven,2,1},directory) && bay->vehicleCount()==2,
+                     "Reuse occupied nonzero bay slots too");
+--- a/tests/Measure-EngineBaseline.ps1
++++ b/tests/Measure-EngineBaseline.ps1
+@@ -44,9 +44,8 @@
+             [double]$_.road_mount_roll_rad -ne 0 -and [double]$_.road_roll_Nms -ne 0 })) {
+         throw 'Missing predictive fuel use, shaft work or mount reaction'
+     }
+-} elseif ($frames[0].PSObject.Properties['road_solver'] -and
+-          ($frames | Where-Object { $_.road_solver -ne 'legacy' })) {
+-    throw 'Legacy trace contains a different solver. Use -PredictiveRoad for predictive truck traces'
++} elseif ($frames[0].road_solver -eq 'predictive') {
++    throw 'Use -PredictiveRoad to check a predictive truck trace'
+ }
+ 
+ # The 150 ms sleep happens after the first frame starting at or after 44 s.
+diff --git a/tests/Test-LiveRoad.ps1 b/tests/Test-LiveRoad.ps1
+deleted file mode 100644
+--- a/tests/Test-LiveRoad.ps1
++++ /dev/null
+@@ -1,37 +0,0 @@
+-# Smoke-test both cold installations in a hidden Vulkan window.
+-param([string]$Build = "$PSScriptRoot/../build/Release", [switch]$World)
+-$ErrorActionPreference = 'Stop'
+-$app = Join-Path $Build 'CombustionEngineModel.exe'
+-foreach ($solver in 'predictive','legacy') {
+-    $options = @('--check-road-host')
+-    if ($solver -eq 'legacy') { $options += '--legacy-road' }
+-    $rows = @(& $app @options | Where-Object { $_ -like 'road_host,*' })
+-    if ($LASTEXITCODE -ne 0 -or $rows.Count -ne 1 -or $rows[0].Split(',')[1] -ne $solver) {
+-        throw "Unexpected cold T4 solver for $solver launch"
+-    }
+-    $rows[0] | Write-Host
+-}
+-& (Join-Path $Build 'engine_scene_tests.exe') "$PSScriptRoot/../engines" --predictive-road | Out-Host
+-if ($LASTEXITCODE -ne 0) { throw 'Driving, towing or recovery failed' }
+-if (!$World) { return }
+-$path = Join-Path $Build '../live-road.csv'
+-& $app --engine-road-predictive > $path
+-if ($LASTEXITCODE -ne 0) { throw 'Rendered road smoke test failed' }
+-$measure = Join-Path $PSScriptRoot 'Measure-EngineBaseline.ps1'
+-& $measure -Path $path -PredictiveRoad
+-# An otherwise valid report must fail if even one frame used the wrong engine.
+-$trace = Get-Content -LiteralPath $path
+-$indices = @(for ($i=0; $i -lt $trace.Count; ++$i) {
+-    if ($trace[$i] -like 'baseline,*,predictive,*') { $i }
+-})
+-$index = $indices[[int]($indices.Count/2)]
+-$trace[$index] = $trace[$index].Replace(',predictive,',',legacy,')
+-$mixed = Join-Path $Build '../live-road-mixed.csv'
+-$trace | Set-Content -LiteralPath $mixed
+-try {
+-    & $measure -Path $mixed -PredictiveRoad | Out-Null
+-    throw 'Mixed solver trace accepted'
+-} catch {
+-    if ($_.Exception.Message -notlike 'Unexpected truck solver*') { throw }
+-}
+-Write-Host 'Mixed solver trace rejected'

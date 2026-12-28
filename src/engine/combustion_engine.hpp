@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cmath>
 #include <deque>
 #include <exception>
@@ -29,6 +30,10 @@
 #include "mechanics/driveshaft.hpp"
 #include "mechanics/engine_block.hpp"
 #include "engine/engine_scene_state.hpp"
+#include "engine/engine_timeline.hpp"
+#include "engine/stand_budget.hpp"
+#include "engine/exhaust_stream.hpp"
+#include "engine/cycle_geometry.hpp"
 #include "gas/injection_system.hpp"
 #include "mechanics/inertia_starter.hpp"
 #include "gas/supercharger.hpp"
@@ -73,8 +78,20 @@ struct StarterMotorParameters {
     are only allowed while the work thread is stopped; use the snapshot getters (getPipeComponentState) instead.
     A running engine cannot be moved.
 */
+namespace cycle { template<class T> class MountedDrive; }
 template<class T>
 class CombustionEngine {
+    friend class cycle::MountedDrive<T>;
+    // The predictive installation owns its drawing and shaft. Never keep
+    // pointers back into the movable stand or launch.
+    struct Mounted {
+        cycle::ExhaustPoint exhaust{};
+        T tank{},bowl{},consumed{},oilK{},waterK{},oilPa{};
+        virtual ~Mounted() = default;
+        virtual void step(CombustionEngine&,T)=0;
+        virtual void pose(EngineSceneState<T>&) const=0;
+        virtual void readPipe(std::size_t,PipeComponent<T>&) const=0;
+    };
 
 public:
     explicit CombustionEngine(const FuelComposition<T>& initialComposition = {},
@@ -93,6 +110,21 @@ public:
     CombustionEngine& operator=(CombustionEngine&&) = default;
 
     ~CombustionEngine() { stopWorkThreadNoThrow(); }
+
+    bool predictiveInstalled() const {
+        const auto lock=lockState();
+        return bool(mounted);
+    }
+
+    void setCycleGeometry(CycleGeometry<T> data) {
+        const auto lock = lockStopped("setCycleGeometry");
+        geometry = std::make_shared<const CycleGeometry<T>>(std::move(data));
+    }
+
+    std::shared_ptr<const CycleGeometry<T>> getCycleGeometry() const {
+        const auto lock = lockState();
+        return geometry;
+    }
 
     T getExhaustTemperature() const {
         const auto lock = lockState();
@@ -355,6 +387,7 @@ public:
             state.primary_A = status.primary_A;
             state.secondary_A = status.secondary_A;
         }
+        if(mounted && !state.layout->incomplete) mounted->pose(state);
         return state;
     }
 
@@ -564,7 +597,9 @@ public:
     // Consistent copy of a pipe's gas, wall and volume state; safe while the work thread runs.
     PipeComponent<T> getPipeComponentState(std::size_t pipeId) const {
         const auto lock = lockState();
-        return pipeComponents.at(pipeId);
+        auto result=pipeComponents.at(pipeId);
+        if(mounted) mounted->readPipe(pipeId,result);
+        return result;
     }
 
     std::size_t addPipeComponent(const PipeComponent<T>& pipe) {
@@ -733,29 +768,58 @@ public:
         evolveThermodynamicsUnlocked(timeStep_s);
     }
 
+    // The one-step laboratory API accepts arbitrary intervals. Return to
+    // the host grid at the end of that interval, with the same live state.
     void evolveState(T timeStep_s) {
         const auto lock = lockStopped("evolveState");
         if (layoutParts.incomplete) throw std::logic_error("Cannot run a dismantled engine");
-        evolveStateUnlocked(timeStep_s);
+        acquireOwner(cycle::Owner::replay);
+        evolveStateUnlocked(timeStep_s, double(timeStep_s));
+        timeline.synchronize(timeline.owner(), clockTime(simulatedTime_s), timeline.interval());
     }
 
-    /*
-        The work thread accumulates elapsed wall time and consumes whole simulation steps. The
-        remainder carries over, so thread scheduling cannot modulate the gas solver's timestep.
-        The catch-up backlog is limited to maxCatchUp_s. Excess wall time is counted by
-        getSkippedRealTime_s() rather than building up unbounded latency.
-        With maxStepStretch > 1 the step adapts to the machine: when one step costs more than about 75 % of the
-        real time it simulates (a heavy engine, other threads competing for the CPU), the step limit grows up to
-        maxStepStretch * maxTimeStep_s, so the simulation keeps up with real time (and the exhaust sound does
-        not run dry) at slightly lower accuracy; it shrinks back once the steps become cheap again.
-        Assemble the engine completely first: the assembly methods are rejected while the thread runs.
-    */
-    void startWorkThread(T maxTimeStep_s = T(1e-5), T maxCatchUp_s = T(0.02), T maxStepStretch = T(1)) {
-        if (!std::isfinite(maxTimeStep_s) || maxTimeStep_s <= T(0) || !std::isfinite(maxStepStretch)
-            || maxStepStretch < T(1) || !std::isfinite(maxCatchUp_s)
-            || maxCatchUp_s < maxTimeStep_s * maxStepStretch) {
-            throw std::invalid_argument("Work thread needs a positive time step, a stretch of at least 1 and a "
-                                        "catch-up limit at least as long as the longest step");
+    struct HostInput {
+        std::optional<T> throttle, mixture, crank_Nm, shaft_Nm, airSpeed_m_s;
+        std::optional<bool> starter, ignition;
+        std::optional<Atmosphere> air;
+    };
+
+    // Stamp a live control change at the first unconsumed boundary, even
+    // while paused. A batch cannot straddle a simulation tick.
+    cycle::Time setHostInput(const HostInput& input) {
+        const auto lock = lockState();
+        return submitUnlocked(input);
+    }
+
+    cycle::Exchange advanceVehicle(cycle::Time duration, const HostInput& input) {
+        const auto lock = lockStopped("advanceVehicle");
+        if (layoutParts.incomplete || !crankshaft || pipeComponents.empty())
+            throw std::logic_error("Assemble the engine before driving");
+        if (duration <= cycle::Time{} || duration % timeline.interval() != cycle::Time{})
+            throw std::invalid_argument("Chassis interval must cover whole engine ticks");
+        const auto owner = acquireOwner(cycle::Owner::vehicle);
+        const auto at = submitUnlocked(input);
+        return advanceUnlocked(owner,at+duration);
+    }
+
+    cycle::Exchange takeStandExchange() {
+        const auto lock = lockState();
+        return std::exchange(standExchange,{});
+    }
+
+    // The host grid stays fixed even when a live stand combines ticks.
+    void setHostInterval(cycle::Time tick) {
+        const auto lock = lockStopped("setHostInterval");
+        if (simulatedTime_s != 0) throw std::logic_error("Set the integration grid at assembly");
+        timeline.synchronize(timeline.owner(), timeline.simulated(), tick);
+    }
+
+    void startWorkThread() { startWorkThread(T(getWorkTimeStepLimit_s())); }
+    void startWorkThread(T maxTimeStep_s, T maxCatchUp_s = T(0.02), bool allowSkip = false,
+                         bool adaptiveV12 = false, void (*prepareWorker)() = nullptr) {
+        if (!std::isfinite(maxTimeStep_s) || maxTimeStep_s < T(1e-9)
+            || !std::isfinite(maxCatchUp_s) || maxCatchUp_s < maxTimeStep_s) {
+            throw std::invalid_argument("Invalid physical step or work budget");
         }
         std::scoped_lock lifecycle(control.lifecycleMutex);
         if (control.thread.joinable()) {
@@ -767,17 +831,24 @@ public:
             if (!crankshaft || pipeComponents.empty()) {
                 throw std::logic_error("Assemble the engine (pipes and crankshaft) before starting its work thread");
             }
-            maxWorkTimeStep_s = maxTimeStep_s;
-            maxWorkCatchUp_s = maxCatchUp_s;
-            maxWorkStepStretch = maxStepStretch;
-            workTimeStepLimit_s = double(maxTimeStep_s);
+            const auto tick = clockTime(maxTimeStep_s);
+            timeline.synchronize(timeline.owner(), timeline.simulated(), tick);
+            acquireOwner(cycle::Owner::stand);
+            // Amortize reader handoffs when a mounted shaft falls behind.
+            // Bound lock ownership to at most one 2 ms chassis exchange.
+            const cycle::Time limit=mounted ? std::chrono::microseconds(2000) : std::chrono::microseconds(500);
+            workBatch = std::clamp(clockTime(maxCatchUp_s), tick, std::max(tick,limit));
+            control.adaptiveV12 = adaptiveV12 && allowSkip && tick==std::chrono::microseconds(40);
             control.error = nullptr;
             control.stopRequested = false;
             control.running = true;
         }
         try {
-            control.thread = std::thread(&CombustionEngine::workThreadLoop, this);
+            control.thread = std::thread(&CombustionEngine::workThreadLoop, this, timeline.owner(),
+                                         allowSkip ? clockTime(maxCatchUp_s) : cycle::Time{},prepareWorker);
         } catch (...) {
+            const auto lock = lockState();
+            acquireOwner(cycle::Owner::replay);
             control.running = false;
             throw;
         }
@@ -795,6 +866,7 @@ public:
             }
             control.running = false;
             const auto lock = lockState();
+            if (timeline.owner().owner == cycle::Owner::stand) acquireOwner(cycle::Owner::replay);
             error = std::exchange(control.error, nullptr);
         }
         if (error) {
@@ -811,16 +883,32 @@ public:
         return simulatedTime_s;
     }
 
-    // Current step limit of the work thread (s); above maxTimeStep_s while the adaptive step is stretched.
+    // Base grid of the work thread (s). Live timing reports combined ticks separately.
     double getWorkTimeStepLimit_s() const {
         const auto lock = lockState();
-        return workTimeStepLimit_s;
+        return std::chrono::duration<double>(timeline.interval()).count();
     }
 
     // Real time the work thread could not keep up with and skipped.
     double getSkippedRealTime_s() const {
         const auto lock = lockState();
         return skippedRealTime_s;
+    }
+
+    // Benchmark only. Measure batches, not individual microsecond-scale ticks.
+    struct WorkerTiming {
+        double simulated_s = 0, skipped_s = 0, busy_s = 0, backlog_s = 0;
+        std::uint64_t steps = 0;
+        std::uint64_t scaledSteps = 0, changes = 0;
+        int tick_us = 0;
+    };
+    void enableWorkerTiming() {
+        const auto lock = lockStopped("enableWorkerTiming");
+        measureWorker = true;
+    }
+    WorkerTiming workerTiming() const {
+        const auto lock = lockState();
+        return timing;
     }
 
     // Applies the torque for the next step only.
@@ -903,6 +991,11 @@ public:
 
     void setStarterEngaged(bool engaged) {
         const auto lock = lockState();
+        starterUnlocked(engaged);
+    }
+
+private:
+    void starterUnlocked(bool engaged) {
         if (engaged && !crankshaft) {
             throw std::logic_error("No crankshaft for the starter to turn!");
         }
@@ -910,6 +1003,7 @@ public:
         starterEngaged = engaged;
     }
 
+public:
     void cancelStarterPull() {
         const auto lock = lockState();
         starterEngaged = false;
@@ -1179,7 +1273,13 @@ public:
 
     std::optional<LubricationState<T>> getLubricationState() const {
         const auto lock = lockState();
-        return lubrication ? std::optional(lubrication->getState()) : std::nullopt;
+        if(!lubrication) return {};
+        auto oil=lubrication->getState();
+        if(mounted) {
+            oil.oilTemperature_K=mounted->oilK;
+            oil.oilPressure_kPa=mounted->oilPa/T(1000);
+        }
+        return oil;
     }
 
     // Independent low-temperature circuit: the walls of the stage discharge
@@ -1207,7 +1307,10 @@ public:
 
     std::optional<CoolantState<T>> getCoolantState() const {
         const auto lock = lockState();
-        return coolant ? std::optional(coolant->getState()) : std::nullopt;
+        if(!coolant) return {};
+        auto water=coolant->getState();
+        if(mounted) water.temperature_K=mounted->waterK;
+        return water;
     }
 
     void replenishFluids(bool oil, bool water) {
@@ -1230,10 +1333,15 @@ public:
     }
 
     void setAtmosphere(Atmosphere air) {
+        const auto lock = lockState();
+        atmosphereUnlocked(air);
+    }
+
+private:
+    void atmosphereUnlocked(Atmosphere air) {
         if (!(air.pressure_kPa >= 20 && air.pressure_kPa <= 115 &&
               air.temperature_C >= -70 && air.temperature_C <= 65))
             throw std::invalid_argument("Atmosphere outside workshop range");
-        const auto lock = lockState();
         if (outsideAir == air) return;
         // Forced convection at the same air speed scales with Reynolds number.
         const T scale = T(std::pow(air.density() / outsideAir.value_or(Atmosphere{}).density(), .8f));
@@ -1256,6 +1364,7 @@ public:
         outsideAir = air;
     }
 
+public:
     void setRadiatorRamAirSpeed_m_s(T speed) {
         const auto lock = lockState();
         if (coolant) coolant->setRamAirSpeed_m_s(speed);
@@ -1433,10 +1542,15 @@ public:
     }
 
     void setThrottle(T throttle) {
+        const auto lock = lockState();
+        throttleUnlocked(throttle);
+    }
+
+private:
+    void throttleUnlocked(T throttle) {
         if (!isFraction(throttle)) {
             throw std::invalid_argument("Throttle position must be in [0, 1]");
         }
-        const auto lock = lockState();
         if (injectionSystem) {
             injectionSystem->setThrottle(throttle);
             for (auto& m : magnetos)
@@ -1447,6 +1561,7 @@ public:
         applyThrottle();
     }
 
+public:
     T getThrottle() const {
         const auto lock = lockState();
         return injectionSystem ? injectionSystem->getThrottle() : requireThrottle().position;
@@ -1483,10 +1598,15 @@ public:
 
     // 1 is full rich, 0 is idle cut-off.
     void setMixture(T mixture) {
+        const auto lock = lockState();
+        mixtureUnlocked(mixture);
+    }
+
+private:
+    void mixtureUnlocked(T mixture) {
         if (!isFraction(mixture)) {
             throw std::invalid_argument("Mixture setting must be in [0, 1]");
         }
-        const auto lock = lockState();
         if (injectionSystem) {
             injectionSystem->setMixture(mixture);
             return;
@@ -1495,6 +1615,7 @@ public:
         applyMixture();
     }
 
+public:
     T getMixture() const {
         const auto lock = lockState();
         return injectionSystem ? injectionSystem->getMixture() : requireMixture().setting;
@@ -1546,6 +1667,7 @@ public:
 
     T getFuelTank_kg() const {
         const auto lock = lockState();
+        if(mounted) return mounted->tank;
         return requireInjectionSystem().getTankFuel_kg();
     }
 
@@ -1556,12 +1678,14 @@ public:
 
     T getFloatBowlFuel_kg() const {
         const auto lock = lockState();
+        if(mounted) return mounted->bowl;
         return requireInjectionSystem().getFloatBowlFuel_kg();
     }
 
     // Total fuel the main jet has sprayed; differences over an interval give the mean fuel flow.
     T getTotalFuelConsumed_kg() const {
         const auto lock = lockState();
+        if(mounted) return mounted->consumed;
         return requireInjectionSystem().getTotalFuelConsumed_kg();
     }
 
@@ -1616,7 +1740,8 @@ public:
         const auto lock = lockState();
         auto result = dyno;
         result.time = simulatedTime_s;
-        if (injectionSystem) result.fuel = injectionSystem->getTotalFuelConsumed_kg();
+        if (mounted) result.fuel=mounted->consumed;
+        else if (injectionSystem) result.fuel = injectionSystem->getTotalFuelConsumed_kg();
         return result;
     }
 
@@ -1676,6 +1801,7 @@ public:
         if (shaft && (!std::isfinite(shaft->first) || !std::isfinite(shaft->second) || shaft->second <= 0))
             throw std::invalid_argument("Invalid output shaft");
         requirePropeller().reconfigure(parameters);
+        control.adaptiveV12=false;
         if (shaft) {
             requirePropeller().setHubPosition_m(shaft->first);
             driveshaft->setBareInertia_kgm2(shaft->second);
@@ -1748,17 +1874,15 @@ public:
                 throw std::out_of_range("Invalid pipe ID for pressure recording");
             }
         }
-        PressureRecording recording{std::move(pipeIds), samplePeriod_s, simulatedTime_s, 0, maxBufferedSamples};
+        PressureRecording recording{std::move(pipeIds), {}, {simulatedTime_s,samplePeriod_s,maxBufferedSamples}};
         for (auto id : outlets) {
             if (id >= connections.size()) throw std::out_of_range("Invalid exhaust outlet");
             auto& ids = recording.outlets;
             if (std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
         }
-        if (!outlets.empty()) recording.flow.reserve(std::min<std::size_t>(maxBufferedSamples, 65536));
-        if (recording.outlets.size() == 2) recording.firstBank.reserve(std::min<std::size_t>(maxBufferedSamples, 65536));
-        recording.samples.reserve(std::min<std::size_t>(maxBufferedSamples, 65536));
         pressureRecording = std::move(recording);
-        recordPressureSamples(T(0), meanRecordedPressure(), T(0));
+        const auto initial = exhaustPoint();
+        pressureRecording->stream.capture(initial,initial);
     }
 
     void stopPressureRecording() {
@@ -1770,26 +1894,22 @@ public:
     std::size_t takeRecordedPressureSamples(std::vector<float>& destination,
                                             std::vector<float>* outletFlow_kg_s = nullptr,
                                             std::vector<float>* firstBank_kg_s = nullptr) {
-        const auto lock = lockState();
-        if (!pressureRecording) {
-            return 0;
-        }
-        auto& samples = pressureRecording->samples;
-        destination.insert(destination.end(), samples.begin(), samples.end());
-        const std::size_t count = samples.size();
-        samples.clear();
-        auto& flow = pressureRecording->flow;
-        if (outletFlow_kg_s) outletFlow_kg_s->insert(outletFlow_kg_s->end(), flow.begin(), flow.end());
-        flow.clear();
-        auto& first = pressureRecording->firstBank;
-        if (firstBank_kg_s) firstBank_kg_s->insert(firstBank_kg_s->end(), first.begin(), first.end());
-        first.clear();
-        return count;
+        auto lock = lockState();
+        if (!pressureRecording) return 0;
+        const auto outlets = pressureRecording->outlets.size();
+        const auto batch = pressureRecording->stream.take();
+        lock.unlock();
+        batch.render([&](const cycle::ExhaustPoint& point) {
+            destination.push_back(float(point.pressure_kPa));
+            if (outletFlow_kg_s && outlets) outletFlow_kg_s->push_back(float(point.flow_kg_s));
+            if (firstBank_kg_s && outlets == 2) firstBank_kg_s->push_back(float(point.firstBank_kg_s));
+        });
+        return batch.count;
     }
 
     std::size_t getDroppedPressureSampleCount() const {
         const auto lock = lockState();
-        return pressureRecording ? pressureRecording->droppedSamples : 0;
+        return pressureRecording ? pressureRecording->stream.dropped() : 0;
     }
 
     private:
@@ -1801,6 +1921,7 @@ public:
         mutable std::atomic<int> waitingCallers{0};
         std::atomic<bool> stopRequested{false};
         std::atomic<bool> running{false};
+        bool adaptiveV12=false; // protected by stateMutex
         std::thread thread;
         std::exception_ptr error;
 
@@ -1821,15 +1942,8 @@ public:
 
     struct PressureRecording {
         std::vector<std::size_t> pipeIds;
-        double samplePeriod_s;
-        double startTime_s;
-        std::size_t nextSampleIndex;
-        std::size_t maxBufferedSamples;
-        std::size_t droppedSamples = 0;
-        std::vector<float> samples;
         std::vector<std::size_t> outlets;
-        std::vector<float> flow;
-        std::vector<float> firstBank; // optional synchronized stem, total flow remains unchanged
+        cycle::ExhaustStream stream;
     };
 
     struct ThrottleControl {
@@ -1915,65 +2029,106 @@ public:
         }
     }
 
-    void workThreadLoop() {
+    static cycle::Time clockTime(double seconds) {
+        return std::chrono::round<cycle::Time>(std::chrono::duration<double>(seconds));
+    }
+
+    cycle::Lease acquireOwner(cycle::Owner owner) {
+        const auto lease = timeline.owner();
+        return lease.owner == owner ? lease : timeline.handoff(lease,owner);
+    }
+
+    cycle::Time submitUnlocked(const HostInput& input) {
+        const auto at = timeline.requested();
+        timeline.submit(timeline.owner(),at,input);
+        advanceUnlocked(timeline.owner(),at);
+        return at;
+    }
+
+    void applyUnlocked(const HostInput& input) {
+        if (input.crank_Nm && (!crankshaft || !std::isfinite(*input.crank_Nm)))
+            throw std::invalid_argument("Invalid crank boundary");
+        if (input.shaft_Nm && (!driveshaft || !std::isfinite(*input.shaft_Nm)))
+            throw std::invalid_argument("Invalid shaft boundary");
+        if (input.air) atmosphereUnlocked(*input.air);
+        if (input.airSpeed_m_s && coolant) coolant->setRamAirSpeed_m_s(*input.airSpeed_m_s);
+        if (input.throttle) throttleUnlocked(*input.throttle);
+        if (input.mixture) mixtureUnlocked(*input.mixture);
+        if (input.starter) starterUnlocked(*input.starter);
+        if (input.ignition)
+            for (auto& magneto : magnetos) magneto->setEnabled(*input.ignition);
+        if (input.crank_Nm) crankshaftExternalTorque_Nm = *input.crank_Nm;
+        if (input.shaft_Nm) driveshaftExternalTorque_Nm = *input.shaft_Nm;
+    }
+
+    cycle::Exchange advanceUnlocked(cycle::Lease owner, cycle::Time target, int stride=1) {
+        return timeline.advanceTo(owner,target,
+            [this](const HostInput& input) { applyUnlocked(input); },
+            [this](double dt, cycle::Exchange& out) {
+                evolveStateUnlocked(T(dt),dt);
+                out.crank_Nms += crankshaftExternalTorque_Nm*dt;
+                out.shaft_Nms += driveshaftExternalTorque_Nm*dt;
+                if (driveshaft) {
+                    out.propeller_Nms += driveshaft->getAerodynamicTorque_Nm()*dt;
+                    out.thrust_Ns += driveshaft->getThrust_N()*dt;
+                    out.work_J += driveshaft->getLoadPower_W()*dt;
+                }
+                if (engineBlock) {
+                    const auto load = engineBlock->mountReaction();
+                    for (int i = 0; i < 3; ++i) {
+                        out.force_Ns[i] += load.force[i]*dt;
+                        out.moment_Nms[i] += load.torque[i]*dt;
+                    }
+                }
+            },[stride]{return stride;});
+    }
+
+    void workThreadLoop(cycle::Lease lease, cycle::Time catchUpLimit,void (*prepareWorker)()) {
         using Clock = std::chrono::steady_clock;
-        auto previous = Clock::now();
-        // Adaptive step: wall time per step, averaged over about adaptationSteps steps.
-        constexpr double targetLoad = 0.75;
-        constexpr std::size_t adaptationSteps = 2000;
-        const double baseStep_s = double(maxWorkTimeStep_s);
-        double stepLimit_s = baseStep_s;
-        double measuredWall_s = 0;
-        double pending_s = 0;
-        std::size_t measuredSteps = 0;
+        const auto tick = timeline.interval();
+        cycle::StandBudget budget;
+        cycle::Time done{};
         try {
+            if(prepareWorker) prepareWorker();
+            const auto origin = Clock::now();
             while (!control.stopRequested) {
                 const auto now = Clock::now();
-                pending_s += std::chrono::duration<double>(now - previous).count();
-                previous = now;
-                // The old loop divided each scheduling interval into different-sized
-                // steps. A tiny remainder could cost a whole extra engine update.
-                const T timeStep_s = T(stepLimit_s);
-                if (pending_s < double(timeStep_s)) {
-                    // Batch short steps instead of spinning for every audio sample.
+                auto due = std::chrono::duration_cast<cycle::Time>(now-origin)-done;
+                // A short wake-up must not turn a 120 us request into a
+                // sequence of expensive 40 us ticks. Carry the remainder.
+                const auto group=std::min(tick*budget.stride(),tick*(workBatch/tick));
+                if (due < group) {
                     std::this_thread::sleep_for(std::chrono::microseconds(500));
                     continue;
                 }
-                if (pending_s > double(maxWorkCatchUp_s)) {
-                    const auto lock = lockState();
-                    skippedRealTime_s += pending_s - double(maxWorkCatchUp_s);
-                    pending_s = double(maxWorkCatchUp_s);
-                }
-                const auto substeps = static_cast<std::size_t>(pending_s / double(timeStep_s));
-                pending_s -= double(substeps) * double(timeStep_s);
-                const auto batchStart = Clock::now();
-                std::size_t stepsTaken = 0;
-                for (std::size_t substep = 0; substep < substeps && !control.stopRequested; ++substep) {
-                    {
-                        std::scoped_lock lock(control.stateMutex);
-                        evolveStateUnlocked(timeStep_s);
+                // Discard only wall-clock demand. The physical timeline and
+                // timed outputs advance solely by completed integration.
+                const auto skipped = catchUpLimit.count() && due > catchUpLimit ?
+                    tick*((due-catchUpLimit)/tick) : cycle::Time{};
+                due -= skipped;
+                const auto span = group*(std::min(due,workBatch)/group);
+                {
+                    std::scoped_lock lock(control.stateMutex);
+                    const int stride=control.adaptiveV12 ? budget.stride() : 1;
+                    const auto batch = advanceUnlocked(lease,timeline.requested()+span,stride);
+                    done += batch.elapsed+skipped;
+                    skippedRealTime_s += std::chrono::duration<double>(skipped).count();
+                    standExchange.add(batch);
+                    const auto busy = Clock::now()-now;
+                    if(control.adaptiveV12) {
+                        const double rpm=crankshaft->getSpeed_rad_s()*30/std::numbers::pi;
+                        budget.observe(batch.elapsed,std::chrono::duration_cast<cycle::Time>(busy),rpm);
                     }
-                    ++stepsTaken;
-                    while (control.waitingCallers > 0 && !control.stopRequested) {
-                        std::this_thread::yield();
-                    }
-                }
-                if (maxWorkStepStretch > T(1)) {
-                    // The waits for other threads count too: they take real time from the simulation as well.
-                    measuredWall_s += std::chrono::duration<double>(Clock::now() - batchStart).count();
-                    measuredSteps += stepsTaken;
-                    if (measuredSteps >= adaptationSteps) {
-                        const double stepCost_s = measuredWall_s / double(measuredSteps);
-                        stepLimit_s = std::clamp(stepCost_s / targetLoad, baseStep_s,
-                                                 baseStep_s * double(maxWorkStepStretch));
-                        {
-                            const auto lock = lockState();
-                            workTimeStepLimit_s = stepLimit_s;
-                        }
-                        measuredWall_s = 0;
-                        measuredSteps = 0;
+                    if (measureWorker) {
+                        const int us=int(std::chrono::duration_cast<std::chrono::microseconds>(tick*stride).count());
+                        timing = {simulatedTime_s, skippedRealTime_s,
+                                  timing.busy_s + std::chrono::duration<double>(busy).count(),
+                                  std::chrono::duration<double>(due-span+busy).count(),
+                                  timing.steps + batch.steps,timing.scaledSteps+batch.scaledSteps,
+                                  timing.changes+(timing.tick_us!=0 && timing.tick_us!=us),us};
                     }
                 }
+                while (control.waitingCallers > 0 && !control.stopRequested) std::this_thread::yield();
             }
         } catch (...) {
             std::scoped_lock lock(control.stateMutex);
@@ -2047,7 +2202,7 @@ public:
         The generator's load brakes the crankshaft (its stator reacts on the block through the crankshaft's own
         reaction); the bus voltage at the winding motor sets the inertia starter's torque line.
     */
-    void stepElectricsUnlocked(T timeStep_s) {
+    T stepElectricsUnlocked(T timeStep_s) {
         // A direct starter's torque and no-load speed are already referred to the crank.
         // Its back EMF and stall current must use the same reference as its torque.
         const bool winding = inertiaStarter ? inertiaStarter->getPhase() == InertiaStarterPhase::winding
@@ -2061,7 +2216,7 @@ public:
         const T motorSpeed = inertiaStarter ? inertiaStarter->getFlywheelSpeed_rad_s()
                                             : std::max(T(0), crankshaft->getSpeed_rad_s());
         const T torque_Nm = electrics->step(timeStep_s, crankshaft->getSpeed_rad_s(), winding, motorSpeed);
-        if (torque_Nm != T(0)) {
+        if (!mounted && torque_Nm != T(0)) {
             crankshaft->applyTorque_Nm(torque_Nm);
         }
         if (inertiaStarter && electrics->hasStarterMotor()) {
@@ -2074,6 +2229,7 @@ public:
         if (coolant) {
             coolant->setAuxiliaryPumpSpeed(electrics->pumpSpeed(ElectricDeviceRole::coolantPump).value_or(T(0)));
         }
+        return torque_Nm;
     }
     static constexpr T engineFuelPumpRatedSpeed_rad_s = T(1200) * std::numbers::pi_v<T> / T(30);
 
@@ -2523,9 +2679,13 @@ public:
         }
     }
 
-    void evolveStateUnlocked(T timeStep_s) {
-        const auto flowBefore = pressureRecording ? recordedFlow() : OutletFlow{};
-        const T pressureBefore = pressureRecording ? meanRecordedPressure() : T(0);
+    void evolveStateUnlocked(T timeStep_s, double clockStep_s) {
+        const auto before = pressureRecording ? exhaustPoint() : cycle::ExhaustPoint{};
+        if(mounted) {
+            mounted->step(*this,timeStep_s);
+            finishTick(timeStep_s,clockStep_s,before);
+            return;
+        }
         if (crankshaft && crankshaftExternalTorque_Nm != T(0)) {
             crankshaft->applyTorque_Nm(crankshaftExternalTorque_Nm);
         }
@@ -2581,10 +2741,16 @@ public:
         for (auto& component : mechanicalComponents) {
             component->updateConfiguration(timeStep_s);
         }
-        simulatedTime_s += double(timeStep_s);
+        finishTick(timeStep_s,clockStep_s,before);
+    }
+
+    void finishTick(T timeStep_s,double clockStep_s,cycle::ExhaustPoint before) {
+        simulatedTime_s += clockStep_s;
         if (dynoIntake) {
             const double dt = timeStep_s;
-            dyno.manifold += pipeComponents[*dynoIntake].getPressure_kPa() * dt;
+            auto pipe=pipeComponents[*dynoIntake];
+            if(mounted) mounted->readPipe(*dynoIntake,pipe);
+            dyno.manifold += pipe.getPressure_kPa() * dt;
             dyno.crank += crankshaft->getSpeed_rad_s() * dt;
             if (driveshaft) {
                 dyno.prop += driveshaft->getSpeed_rad_s() * dt;
@@ -2593,57 +2759,25 @@ public:
                 if (const auto* prop = driveshaft->getPropeller()) dyno.pitch += prop->getBladeAngle75_rad() * dt;
             }
         }
-        if (pressureRecording) {
-            recordPressureSamples(pressureBefore, meanRecordedPressure(), timeStep_s, flowBefore);
-        }
+        if (pressureRecording) pressureRecording->stream.capture(before,exhaustPoint());
     }
 
-    T meanRecordedPressure() const {
-        T sum = T(0);
-        for (const auto pipeId : pressureRecording->pipeIds) {
-            sum += pipeComponents[pipeId].getPressure_kPa();
+    cycle::ExhaustPoint exhaustPoint() const {
+        if(mounted) {
+            auto point=mounted->exhaust;
+            point.time_s=simulatedTime_s;
+            return point;
         }
-        return sum / T(pressureRecording->pipeIds.size());
-    }
-
-    struct OutletFlow { T total{}, first{}; };
-    OutletFlow recordedFlow() const {
-        OutletFlow result;
+        cycle::ExhaustPoint result{simulatedTime_s};
+        for (auto id : pressureRecording->pipeIds)
+            result.pressure_kPa += pipeComponents[id].getPressure_kPa();
+        result.pressure_kPa /= double(pressureRecording->pipeIds.size());
         for (auto id : pressureRecording->outlets) {
             const T value = connections[id].getMassFlowRate_kg_s();
-            if (id == pressureRecording->outlets.front()) result.first = value;
-            result.total += value;
+            if (id == pressureRecording->outlets.front()) result.firstBank_kg_s = value;
+            result.flow_kg_s += value;
         }
         return result;
-    }
-
-    // Emits the samples falling into the step that just ended at simulatedTime_s.
-    void recordPressureSamples(T pressureBefore, T pressureAfter, T timeStep_s, OutletFlow flowBefore = {}) {
-        const auto flowAfter = recordedFlow();
-        auto& recording = *pressureRecording;
-        const double stepStart_s = simulatedTime_s - double(timeStep_s);
-        while (true) {
-            const double sampleTime_s = recording.startTime_s
-                                        + double(recording.nextSampleIndex) * recording.samplePeriod_s;
-            if (sampleTime_s > simulatedTime_s) {
-                break;
-            }
-            const double fraction = timeStep_s > T(0)
-                ? std::clamp((sampleTime_s - stepStart_s) / double(timeStep_s), 0.0, 1.0) : 1.0;
-            const double pressure = double(pressureBefore) + (double(pressureAfter) - double(pressureBefore)) * fraction;
-            if (recording.samples.size() < recording.maxBufferedSamples) {
-                recording.samples.push_back(static_cast<float>(pressure));
-                if (!recording.outlets.empty()) {
-                    recording.flow.push_back(float(flowBefore.total + (flowAfter.total - flowBefore.total) * fraction));
-                    if (recording.outlets.size() == 2) {
-                        recording.firstBank.push_back(float(flowBefore.first + (flowAfter.first - flowBefore.first) * fraction));
-                    }
-                }
-            } else {
-                ++recording.droppedSamples;
-            }
-            ++recording.nextSampleIndex;
-        }
     }
 
     ElectricalSystem<T>& requireElectrics() {
@@ -2681,6 +2815,7 @@ public:
     }
 
     WorkThreadControl control;
+    std::unique_ptr<Mounted> mounted;
 
     std::deque<PipeComponent<T>> pipeComponents;
     std::deque<GasConnection<T>> connections;
@@ -2688,6 +2823,7 @@ public:
     std::vector<std::unique_ptr<MechanicalComponent<T>>> mechanicalComponents;
     std::vector<std::unique_ptr<CrankshaftConnection<T>>> crankshaftConnections;
     std::vector<std::unique_ptr<ValveConnection<T>>> valveConnections;
+    std::shared_ptr<const CycleGeometry<T>> geometry;
     std::vector<std::unique_ptr<SparkplugConnection<T>>> sparkplugConnections;
     T throttleAdvance_rad{}, fullAdvanceThrottle = T(1);
     std::vector<std::unique_ptr<Magneto<T>>> magnetos;
@@ -2730,10 +2866,11 @@ public:
     DynoTotals dyno;
     double simulatedTime_s = 0;
     double skippedRealTime_s = 0;
-    T maxWorkTimeStep_s = T(1e-5);
-    T maxWorkCatchUp_s = T(0.02);
-    T maxWorkStepStretch = T(1);
-    double workTimeStepLimit_s = 1e-5;
+    bool measureWorker = false;
+    WorkerTiming timing;
+    cycle::Timeline<HostInput> timeline;
+    cycle::Exchange standExchange;
+    cycle::Time workBatch{};
     std::optional<PressureRecording> pressureRecording;
     std::optional<ThrottleControl> throttleControl;
     std::optional<MixtureControl> mixtureControl;

@@ -1,0 +1,234 @@
+--- a/src/engine/timed_shaft.hpp
++++ b/src/engine/timed_shaft.hpp
+@@ -43,14 +43,17 @@
+     Time requested() const { return timeline.requested(); }
+     Time interval() const { return timeline.interval(); }
+     Lease owner() const { return timeline.owner(); }
+-    // At 25 mm the first level targets 38 cells per metre. Retain the
+-    // same proportional change on other meshes. Subsequent levels remove
+-    // one cell per runner, independently stopping at two.
+-    void meshBudget(Lease lease, Time elapsed, Time budget, Time interval) {
++    // Optional interactive policy. The host supplies measured cost for
++    // the previous interval and the first coarser spacing. Later levels
++    // remove one cell per runner, independently stopping at two.
++    void meshBudget(Lease lease, T firstSpacing, Time elapsed, Time budget, Time interval) {
+         if (lease != owner()) throw std::logic_error("Stale engine owner");
+         if (!automatic || simulated() != requested()) throw std::logic_error("Expected completed adaptive interval");
+-        if (elapsed < Time{} || budget <= Time{} || interval <= Time{})
++        if (!(firstSpacing > originalSpacing && std::isfinite(firstSpacing)) ||
++            (meshLevel && firstSpacing != meshSpacing) ||
++            elapsed < Time{} || budget <= Time{} || interval <= Time{})
+             throw std::invalid_argument("Invalid mesh budget");
++        meshSpacing = firstSpacing;
+         const bool demand = elapsed > budget && active.controls.pump && active.controls.ignition &&
+                             shaft.speed_rad_s() > 0 && shaft.ductCells() > shaft.minimumDuctCells();
+         const bool spare = meshLevel && elapsed < budget*4/5;
+@@ -197,11 +200,11 @@
+     Shaft shaft;
+     std::optional<Propeller<T>> prop;
+     Timeline<Input> timeline;
+-    T originalSpacing;
++    T originalSpacing, meshSpacing{};
+     Time sustained{};
+     std::size_t meshLevel{};
+     void setMeshLevel(std::size_t level) {
+-        if (level) shaft.remesh(originalSpacing*T(40)/T(38),level-1);
++        if (level) shaft.remesh(meshSpacing,level-1);
+         else if (meshLevel) shaft.remesh(originalSpacing);
+         meshLevel = level;
+         sustained = {};
+--- a/src/engine/engine_scheduler.hpp
++++ b/src/engine/engine_scheduler.hpp
+@@ -28,7 +28,7 @@
+         double distance_m{};
+         bool controlled{}, stand{}, coupled{}, traffic{};
+         bool inactive{}, stopped{}, isolated{}, averageReady{};
+-        bool adaptive{true};
++        bool adaptive{};
+         bool required() const { return controlled || stand || coupled; }
+     };
+     struct Plan {
+@@ -56,19 +56,10 @@
+     // Use this for a running individual shaft. Inactive groups cool
+     // separately and mechanically coupled groups always use full steps.
+     template<class T>
+-    static Exchange runMotor(TimedShaft<T>& motor, Lease lease, Mode mode, Time target, Time budget = {}) {
++    static Exchange runMotor(TimedShaft<T>& motor, Lease lease, Mode mode, Time target) {
+         if (mode == Mode::adaptive) {
+-            using Clock = std::chrono::steady_clock;
+-            const auto start = Clock::now();
+             motor.adaptive(lease);
+-            auto result = motor.advanceTo(lease,target);
+-            // Only completed physical intervals contribute to the dwell.
+-            // The next tick applies any change after its input events.
+-            if (result.elapsed > Time{} && motor.simulated() == target) {
+-                const auto cost = std::chrono::duration_cast<Time>(Clock::now()-start);
+-                motor.meshBudget(lease,cost,budget == Time{} ? result.elapsed : budget,result.elapsed);
+-            }
+-            return result;
++            return motor.advanceTo(lease,target);
+         }
+         if (mode != Mode::full && mode != Mode::average)
+             throw std::invalid_argument("Expected a running engine");
+--- a/tests/engine_replay_tests.cpp
++++ b/tests/engine_replay_tests.cpp
+@@ -1498,52 +1498,6 @@
+         throw std::runtime_error("Stand handoff skipped or repeated an interval");
+ }
+ 
+-void checkColdRollback(const std::filesystem::path& dir) {
+-    using namespace std::chrono_literals;
+-    for (const char* file : {"om352.xml","v12.xml"}) {
+-        const auto path = dir/file;
+-        const auto original = engine_document::load<float>(path);
+-        auto reference = original.assemble(original.design);
+-        {
+-            cycle::TimedShaft<> motor(original,.025f,180,true,20us,cycle::FiredCycle<float>::Initial::motored);
+-            const auto lease = motor.owner();
+-            motor.submit(lease,0ns,{{.65f,.85f,true,true},{0,0,20},{},true});
+-            cycle::EngineScheduler::Request request;
+-            request.controlled = true;
+-            cycle::EngineScheduler scheduler(50,65,100ms);
+-            const auto plan = scheduler.plan(std::span{&request,1},0ns,2ms,1ns,1);
+-            const auto initial = motor.state().ductCells();
+-            // An impossible deadline exercises the production default
+-            // independently of scheduling noise or processor speed.
+-            for (int i=1; i<=61; ++i)
+-                cycle::EngineScheduler::runMotor(motor,lease,plan.modes[0],i*2ms,1ns);
+-            if (motor.state().ductCells() >= initial || !motor.state().charge().totals.metered_kg)
+-                throw std::runtime_error("Default interactive scheduling did not scale a running engine");
+-        }
+-        // Rollback starts with the original file. Never transfer hot
+-        // charges or learned history into the legacy assembly.
+-        const auto drawing = engine_document::load<float>(path);
+-        auto restored = drawing.assemble(drawing.design);
+-        const auto compare = [&] {
+-            if (restored.getCranckshaftRPM() != reference.getCranckshaftRPM() ||
+-                restored.getFuelTank_kg() != reference.getFuelTank_kg() ||
+-                restored.getSimulatedTime_s() != reference.getSimulatedTime_s())
+-                throw std::runtime_error("Cold rollback changed shaft, tank or time");
+-            for (std::size_t i=0; i<original.volumes.size(); ++i)
+-                if (restored.getPipeComponentState(i).getPressure_kPa() !=
+-                    reference.getPipeComponentState(i).getPressure_kPa())
+-                    throw std::runtime_error("Cold rollback changed gas state");
+-        };
+-        compare();
+-        for (auto* engine : {&reference,&restored}) {
+-            engine->setCrankingDrive(25.f,4000.f);
+-            for (int i=0; i<2500; ++i) engine->evolveState(.00002f);
+-        }
+-        compare();
+-        std::cout << "cold_rollback," << file << ',' << restored.getCranckshaftRPM() << std::endl;
+-    }
+-}
+-
+ void checkPresentation(const std::filesystem::path& dir) {
+     using namespace cycle;
+     using namespace std::chrono_literals;
+@@ -1736,7 +1690,6 @@
+     // current speed to choose which engines should fit in the budget.
+     std::array<Request,12> field{};
+     for (auto& r : field) {
+-        r.adaptive = false; // qualification workload
+         r.distance_m = 100;
+         r.averageReady = true;
+         r.history.observe(Mode::full,400us,2ms);
+@@ -1848,7 +1801,7 @@
+     EngineScheduler scheduler(50,65,100ms);
+     if (motor.state().ductCells() != 180) throw std::runtime_error("Unexpected stock V12 mesh");
+     std::array<EngineScheduler::Request,2> requests{};
+-    for (auto& r : requests) r.controlled = true;
++    for (auto& r : requests) r.controlled = r.adaptive = true;
+     requests[1].coupled = true;
+     const auto plan = scheduler.plan(requests,0ns,2ms,2ms,2);
+     if (plan.protectedCount != 2 || plan.modes[0] != Mode::adaptive || plan.modes[1] != Mode::full)
+@@ -1858,15 +1811,15 @@
+     std::array<double,3> ms{};
+     double adaptiveCost = 0;
+     std::array<int,3> counts{};
++    Time previousCost{};
+     const auto run = [&](Motor& m, Mode mode, Time end) {
+         const auto before = m.averaged();
+         const auto start = Clock::now();
+-        // Isolate phase reuse at fixed resolution in the numerical
+-        // control. The budget benchmark uses the normal scheduler.
+-        const bool fixedReplay = !mesh && mode == Mode::adaptive;
+-        if (fixedReplay) m.adaptive(lease);
+-        const auto x = fixedReplay ? m.advanceTo(lease,end) : EngineScheduler::runMotor(m,lease,mode,end);
++        if (mesh && mode == Mode::adaptive && end > 2ms)
++            m.meshBudget(lease,1.f/38,previousCost,2ms,2ms);
++        const auto x = EngineScheduler::runMotor(m,lease,mode,end);
+         const auto elapsed = Clock::now()-start;
++        if (mode == Mode::adaptive) previousCost = std::chrono::duration_cast<Time>(elapsed);
+         const double cost = std::chrono::duration<double,std::milli>(elapsed).count();
+         if (x.elapsed != 2ms || m.simulated() != end) throw std::runtime_error("Adaptive time gap");
+         const auto replay = m.averaged()-before;
+@@ -1913,7 +1866,7 @@
+         const auto dwell = [&](Time cost,std::size_t expected) {
+             const auto prior = budgeted.state().ductCells();
+             for (int n=1; n<=30; ++n) {
+-                budgeted.meshBudget(lease,cost,2ms,2ms);
++                budgeted.meshBudget(lease,1.f/38,cost,2ms,2ms);
+                 budgeted.advanceTo(lease,budgeted.simulated()+2ms);
+                 if (budgeted.state().ductCells() != (n==30 ? expected : prior))
+                     throw std::runtime_error("Incorrect mesh level or dwell");
+@@ -3182,7 +3135,6 @@
+     checkDieselStart(argv[1]);
+     checkOverrun(argv[1]);
+     checkTimeline(argv[1]);
+-    checkColdRollback(argv[1]);
+     checkPresentation(argv[1]);
+     checkWorkers(argv[1]);
+     checkScheduling(argv[1]);
+--- a/src/app/main.cpp
++++ b/src/app/main.cpp
+@@ -665,8 +665,8 @@
+             const auto dir = std::filesystem::absolute(std::filesystem::u8path(argv[0])).parent_path()/"engines";
+             const std::string_view mode(argv[1]);
+             if (mode == "--engine-flight-rig") return flight_rig::render(dir);
+-            if (mode == "--engine-flight-rig-cruise" || mode == "--engine-flight-rig-mesh")
+-                return flight_rig::render(dir,true,true);
++            if (mode == "--engine-flight-rig-cruise") return flight_rig::render(dir,true,true);
++            if (mode == "--engine-flight-rig-mesh") return flight_rig::render(dir,true,true,true);
+             if (mode == "--engine-flight-rig-cruise-full") return flight_rig::render<float>(dir,false,true);
+             if (mode == "--engine-flight-rig-float") return flight_rig::render<float>(dir,false);
+             if (mode == "--engine-flight-rig-double") return flight_rig::render<double>(dir,false);
+--- a/src/app/flight_rig.hpp
++++ b/src/app/flight_rig.hpp
+@@ -67,7 +67,7 @@
+ // Pressure and inflow are independent laboratory boundary steps. There
+ // is no aircraft trajectory or assumption of real-time performance.
+ template<class T = float>
+-inline int render(const std::filesystem::path& dir, bool adaptive = true, bool cruise = false) {
++inline int render(const std::filesystem::path& dir, bool adaptive = true, bool cruise = false, bool mesh = false) {
+     using Motor = cycle::TimedShaft<T>;
+     const auto d = engine_document::load<T>(dir/"v12.xml");
+     const auto geometry = engine_document::load<float>(dir/"v12.xml");
+@@ -84,6 +84,7 @@
+     std::array<Scheduler::Request,4> requests{};
+     std::array<typename Motor::Input,4> inputs{};
+     std::array<cycle::Exchange,4> loads{};
++    std::array<cycle::Time,4> previousCost{};
+     std::array<double,4> before{};
+     Scheduler scheduler(50,65,100ms);
+     cycle::EngineWorkers<T> workers(4);
+@@ -119,7 +120,10 @@
+         }
+         const auto report = scheduler.advance(workers,requests,at,dt,dt,[&](std::size_t i, auto mode) {
+             auto& m = *motors[i];
+-            loads[i] = Scheduler::runMotor(m,m.owner(),mode,at+dt,dt);
++            // Use the previous measured worker cost. Include mesh changes
++            // in the timed work, with one independent decision per shaft.
++            if (mesh && n) m.meshBudget(m.owner(),T(1)/38,previousCost[i],dt,dt);
++            loads[i] = Scheduler::runMotor(m,m.owner(),mode,at+dt);
+         });
+         view.readControls(gui,d.ignition.magnetos,bool(d.coolant),.002f);
+         present(*motors[0],inputs[0],loads[0],d,scene,dash);
+@@ -128,6 +132,7 @@
+         view.draw(scene,gui,dash);
+         for (std::size_t i = 0; i < motors.size(); ++i) {
+             const auto& m = *motors[i];
++            previousCost[i] = report.costs[i];
+             const auto& x = loads[i];
+             const auto& in = inputs[i];
+             const double fuel = (m.state().charge().totals.metered_kg-before[i])*1e6;

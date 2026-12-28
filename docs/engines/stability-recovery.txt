@@ -1,0 +1,11 @@
+[display] handle=00000188C108D970 fullscreen=0 visible=0 size=1920x1080 rebuild=0
+[T4] predictive (experimental)
+[recovery] first frame 94.750 s
+2026-12-28 10:16:21.2304959 UTC session 17984528673412775 engine failure frame 25 tick 0 sim 1.56799 rpm 0 sampled 113.644 span 0.012 starter 1 stop 0 throttle 0 brake 0 clutch 0 shift 0 predictive 1 Injected startup failure
+[T4] cold restart predictive=1
+[graphics] session=17984528673412775 frame=31 tick=424 sim=0.218000 Simulated truck entry device loss: ErrorDeviceLost
+[display] handle=00000188C108D970 fullscreen=0 visible=0 size=1920x1080 rebuild=1
+[T4] Vulkan renderer restored at 141.4 rpm
+[graphics] session=17984528673412775 frame=57 tick=4720 sim=2.269994 Simulated driving device loss: ErrorDeviceLost
+[display] handle=00000188C108D970 fullscreen=0 visible=0 size=1920x1080 rebuild=1
+[T4] Vulkan renderer restored at 701.0 rpm

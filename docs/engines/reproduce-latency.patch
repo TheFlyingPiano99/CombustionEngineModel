@@ -1,0 +1,404 @@
+--- a/src/common/frame_monitor.cpp
++++ b/src/common/frame_monitor.cpp
+@@ -8,44 +8,12 @@
+ #include <windows.h>
+ #include <psapi.h>
+ #elif defined(__linux__)
+-#include <time.h>
+ #include <unistd.h>
+ #elif defined(__APPLE__)
+ #include <mach/mach.h>
+ #endif
+ 
+ namespace performance {
+-    WorkerCounters workerCounters() {
+-        WorkerCounters result;
+-#if defined(_WIN32)
+-        const auto thread=GetCurrentThread();
+-        ULONG64 cycles{};
+-        if (QueryThreadCycleTime(thread,&cycles)) result.cycles=cycles;
+-        FILETIME created{},exited{},kernel{},user{};
+-        if (GetThreadTimes(thread,&created,&exited,&kernel,&user)) {
+-            const auto ticks=[](FILETIME t) {
+-                return (std::uint64_t(t.dwHighDateTime)<<32) | t.dwLowDateTime;
+-            };
+-            result.cpu_ns=100*(ticks(kernel)+ticks(user));
+-        }
+-#elif defined(__linux__)
+-        timespec t{};
+-        if (clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t)==0)
+-            result.cpu_ns=std::uint64_t(t.tv_sec)*1000000000+t.tv_nsec;
+-#endif
+-        return result;
+-    }
+-
+-    bool prioritizeWorker() {
+-#if defined(_WIN32)
+-        // One step above the renderer, restricted to this worker's
+-        // lifetime. Leave process priority, power plan and affinity alone.
+-        return SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL)!=0;
+-#else
+-        return false;
+-#endif
+-    }
+-
+     // Current physical memory resident in this process, not virtual address
+     // space, total system memory or dedicated GPU memory.
+     static std::optional<double> residentMiB() {
+--- a/src/common/frame_monitor.hpp
++++ b/src/common/frame_monitor.hpp
+@@ -8,14 +8,6 @@
+ #include <deque>
+ 
+ namespace performance {
+-    // Per-thread measurements. CPU time can be quantized by the OS.
+-    // A cycle count is a work counter, not a duration.
+-    struct WorkerCounters {
+-        std::uint64_t cycles{}, cpu_ns{};
+-    };
+-    WorkerCounters workerCounters();
+-    bool prioritizeWorker();
+-
+     // Keep the frame straddling the cutoff so the rate is measured over
+     // elapsed wall time, not the arithmetic mean of instantaneous rates.
+     class AdaptiveRange {
+--- a/src/app/main.cpp
++++ b/src/app/main.cpp
+@@ -669,8 +669,6 @@
+             const std::string_view mode(argv[1]);
+             if (mode == "--engine-flight-rig-single" || mode == "--engine-flight-rig-single-long")
+                 return flight_rig::single(dir,mode.ends_with("-long"),decodeLocalMap);
+-            if (mode == "--engine-flight-rig-single-normal" || mode == "--engine-flight-rig-single-long-normal")
+-                return flight_rig::single(dir,mode.ends_with("-long-normal"),decodeLocalMap,false);
+             if (mode == "--engine-flight-rig") return flight_rig::render(dir);
+             if (mode == "--engine-flight-rig-cruise" || mode == "--engine-flight-rig-mesh")
+                 return flight_rig::render(dir,true,true);
+--- a/src/app/single_flight_rig.hpp
++++ b/src/app/single_flight_rig.hpp
+@@ -3,7 +3,6 @@
+ #include "airflow/CFD_simulation.hpp"
+ #include "audio/exhaust_audio_pump.hpp"
+ #include "audio/master_volume.hpp"
+-#include "common/frame_monitor.hpp"
+ #include "workshop/test_stand.hpp"
+ #include "world/terrain_cache.hpp"
+ #include <atomic>
+@@ -49,7 +48,7 @@
+     view.setMapWindow(surface,detail,{},*std::make_unique<world::SkylineWindow>());
+ }
+ 
+-inline int single(const std::filesystem::path& dir, bool longRun, auto decodeMap, bool prioritize=true) {
++inline int single(const std::filesystem::path& dir, bool longRun, auto decodeMap) {
+     using Clock=std::chrono::steady_clock;
+     using Motor=cycle::TimedShaft<float>;
+     const auto d=engine_document::load<float>(dir/"v12.xml");
+@@ -97,9 +96,6 @@
+         std::size_t cells;
+         cycle::Exchange loads;
+         std::uint64_t samples;
+-        double start_s, solve_us, audio_us, blocked_us, snapshot_us;
+-        std::uint64_t cycles, cpu_ns;
+-        std::size_t depth;
+     };
+     std::vector<Step> steps;
+     steps.reserve(duration/dt);
+@@ -112,7 +108,6 @@
+     std::condition_variable_any ready;
+     std::uint64_t submitted=0, rendered=0;
+     std::size_t peakQueue=0;
+-    bool promoted=false;
+     // The device can block for an entire PCM block. Keep those waits off
+     // the crank clock. Limit outstanding exhaust to 64 ms and never drop it.
+     std::jthread playback([&](std::stop_token stop) {
+@@ -149,10 +144,6 @@
+     // can advance the engine or force it to discard accumulated lag.
+     std::jthread worker([&](std::stop_token stop) {
+         try {
+-            promoted=prioritize && performance::prioritizeWorker();
+-            const auto micros=[](auto elapsed) {
+-                return std::chrono::duration<double,std::micro>(elapsed).count();
+-            };
+             PropellerAirflowCoupling::DiscLoads loads;
+             std::uint64_t version=0;
+             while (!stop.stop_requested()) {
+@@ -174,36 +165,22 @@
+                 const auto fuel=motor.state().charge().totals.metered_kg;
+                 // Include inherited lag in the measured demand. Do not
+                 // spend the catch-up margin refining a late engine.
+-                const auto solveStart=Clock::now();
+-                const auto counterStart=performance::workerCounters();
+                 motor.adaptive(lease);
+                 const auto x=motor.advanceTo(lease,at+dt);
+-                const auto counterEnd=performance::workerCounters();
+-                const auto solveEnd=Clock::now();
+                 if (x.elapsed!=dt || x.scaledTime+20us*(x.steps-x.scaledSteps)!=dt ||
+                     motor.simulated()!=at+dt || !std::isfinite(x.work_J+x.thrust_Ns+x.propeller_Nms))
+                     throw std::runtime_error("Invalid single-engine exchange");
+                 if (blades->readLoads(loads,version)) air->getCoupling()->publishLoads(loads);
+                 const double rpm=motor.state().speed_rad_s()*30/std::numbers::pi;
+                 auto batch=motor.takeExhaust();
+-                const auto audioStart=Clock::now();
+-                double blocked=0;
+-                std::size_t depth;
+                 {
+                     std::unique_lock lock(audioGuard);
+-                    if (queue.size()==32) {
+-                        const auto waitStart=Clock::now();
+-                        if (!ready.wait(lock,stop,[&]{return failed || queue.size()<32;})) break;
+-                        blocked=micros(Clock::now()-waitStart);
+-                    }
+-                    if (failed || stop.stop_requested()) break;
++                    if (!ready.wait(lock,stop,[&]{return failed || queue.size()<32;}) || failed) break;
+                     submitted+=batch.count;
+                     queue.push_back({std::move(batch),rpm,x.work_J/.002});
+-                    depth=queue.size();
+-                    peakQueue=std::max(peakQueue,depth);
++                    peakQueue=std::max(peakQueue,queue.size());
+                 }
+                 ready.notify_one();
+-                const auto audioEnd=Clock::now();
+                 motor.meshBudget(lease,std::chrono::duration_cast<cycle::Time>(Clock::now()-(start+at)),dt,dt);
+                 const auto finish=Clock::now();
+                 if (finish>end) break; // No credit for a late completion.
+@@ -215,18 +192,12 @@
+                 const double used=(motor.state().charge().totals.metered_kg-fuel)*1e6;
+                 steps.push_back({std::chrono::duration<double>(released-start).count(),
+                     std::chrono::duration<double,std::micro>(finish-before).count(),rpm,motor.pitchOffset_rad(),
+-                    used,motor.averaged().count()*.001,stage,motor.state().ductCells(),x,submitted,
+-                    std::chrono::duration<double>(before-start).count(),micros(solveEnd-solveStart),
+-                    micros(audioEnd-audioStart),blocked,0,
+-                    counterEnd.cycles>=counterStart.cycles ? counterEnd.cycles-counterStart.cycles : 0,
+-                    counterEnd.cpu_ns>=counterStart.cpu_ns ? counterEnd.cpu_ns-counterStart.cpu_ns : 0,depth});
++                    used,motor.averaged().count()*.001,stage,motor.state().ductCells(),x,submitted});
+                 if (requested.exchange(false)) {
+-                    const auto snapshotStart=Clock::now();
+                     const std::scoped_lock lock(guard);
+                     present(motor,in,x,d,scene,dash);
+                     dash.engineName="FLIGHT LOAD RIG / SINGLE V12";
+                     dash.fuelFlow_kg_h=float(used*1.8);
+-                    steps.back().snapshot_us=micros(Clock::now()-snapshotStart);
+                 }
+             }
+         } catch (...) { error=std::current_exception(); failed=true; }
+@@ -265,17 +236,14 @@
+     if (rendered!=submitted) throw std::runtime_error("Missing exhaust samples");
+     std::printf("single_audio,%llu,%llu,%zu\n",static_cast<unsigned long long>(submitted),
+                 static_cast<unsigned long long>(rendered),peakQueue);
+-    std::printf("single_worker,%d,%d\n",int(prioritize),int(promoted));
+-    std::puts("single_step,wall_s,sim_ms,cost_us,altitude_m,inflow_m_s,pitch_rad,rpm,fuel_mg,work_J,thrust_Ns,propeller_Nms,cells,tick_us,steps,replay_us,samples,start_s,solve_us,audio_us,blocked_us,snapshot_us,solve_cycles,solve_cpu_ns,queue_depth");
++    std::puts("single_step,wall_s,sim_ms,cost_us,altitude_m,inflow_m_s,pitch_rad,rpm,fuel_mg,work_J,thrust_Ns,propeller_Nms,cells,tick_us,steps,replay_us,samples");
+     int ms=0;
+     for (const auto& s : steps) {
+         ms+=2;
+-        std::printf("single_step,%.9f,%d,%.3f,%d,%d,%.8f,%.5f,%.8f,%.8f,%.8f,%.8f,%zu,%lld,%llu,%.3f,%llu,%.9f,%.3f,%.3f,%.3f,%.3f,%llu,%llu,%zu\n",
++        std::printf("single_step,%.9f,%d,%.3f,%d,%d,%.8f,%.5f,%.8f,%.8f,%.8f,%.8f,%zu,%lld,%llu,%.3f,%llu\n",
+             s.wall,ms,s.cost,1000*s.stage,20+10*s.stage,s.pitch,s.rpm,s.fuel,s.loads.work_J,
+             s.loads.thrust_Ns,s.loads.propeller_Nms,s.cells,static_cast<long long>(s.loads.longestTick.count()/1000),
+-            static_cast<unsigned long long>(s.loads.steps),s.replay,static_cast<unsigned long long>(s.samples),
+-            s.start_s,s.solve_us,s.audio_us,s.blocked_us,s.snapshot_us,
+-            static_cast<unsigned long long>(s.cycles),static_cast<unsigned long long>(s.cpu_ns),s.depth);
++            static_cast<unsigned long long>(s.loads.steps),s.replay,static_cast<unsigned long long>(s.samples));
+     }
+     return 0;
+ }
+--- a/tests/Measure-SingleFlight.ps1
++++ b/tests/Measure-SingleFlight.ps1
+@@ -1,6 +1,6 @@
+ # Analyze completed exchanges within a wall-clock window, including any
+ # backlog inherited from warm-up. Never extrapolate unfinished work.
+-param([Parameter(Mandatory)][string[]]$Path, [switch]$Long, [string]$StallPath)
++param([Parameter(Mandatory)][string[]]$Path, [switch]$Long)
+ $ErrorActionPreference = 'Stop'
+ $start = if ($Long) { 30 } else { 0 }
+ $end = if ($Long) { 150 } else { 20 }
+@@ -16,7 +16,6 @@
+     }
+ }
+ $fixture = $null
+-$events = [Collections.Generic.List[object]]::new()
+ foreach ($file in $Path) {
+     $raw = Get-Content -LiteralPath $file
+     $world = @($raw -like 'single_world,*')
+@@ -44,11 +43,6 @@
+     $submitted=[long]$Matches[1]
+     $rendered=[long]$Matches[2]
+     $peakQueue=[int]$Matches[3]
+-    $worker=@($raw -like 'single_worker,*')
+-    if ($worker.Count -ne 1 -or $worker[0] -notmatch '^single_worker,([01]),([01])$' -or
+-        [int]$Matches[2] -gt [int]$Matches[1]) { throw 'Invalid worker scheduling trace' }
+-    $requested=[bool][int]$Matches[1]
+-    $promoted=[bool][int]$Matches[2]
+     # One last batch may have been submitted before its deadline was missed.
+     if ($submitted -ne $rendered -or $peakQueue -gt 32 -or
+         ($submitted-[long]$steps[-1].samples) -notin 0,49,50,51) {
+@@ -77,11 +71,6 @@
+     $stages = [Collections.Generic.HashSet[int]]::new()
+     $recovery = [Collections.Generic.List[double]]::new()
+     $changes = $unsettled = $changeAt = $earlyPeak = 0
+-    $solveSum = $audioSum = $blockedSum = $blockedCount = $cpuSum = $cycleSum = 0
+-    $maxSolve = $maxWait = $maxGap = $maxSnapshot = $maxLateRelease = $previousSnapshot = 0
+-    $peakCoarseSolve = $peakCoarseCycles = $longSolves = $peakCoarseAt = 0
+-    $coarseCycles=[Collections.Generic.List[long]]::new()
+-    $tracePeak=0
+     foreach ($s in $steps) {
+         Assert-FlightNumber $s wall_s,sim_ms,cost_us,altitude_m,inflow_m_s,pitch_rad,rpm,fuel_mg,work_J,thrust_Ns,propeller_Nms,cells,tick_us,steps,replay_us,samples
+         $stage = [int][Math]::Floor($sim/$stageLength)%3
+@@ -99,70 +88,9 @@
+             $reused -lt 0 -or $reused -gt 2000.001 -or ([long]$s.samples-$sim*25) -notin 0,1) {
+             throw "Invalid time, load or resolution at $sim ms"
+         }
+-        Assert-FlightNumber $s start_s,solve_us,audio_us,blocked_us,snapshot_us,solve_cycles,solve_cpu_ns,queue_depth
+-        $solve=[double]$s.solve_us
+-        $audioCost=[double]$s.audio_us
+-        $blocked=[double]$s.blocked_us
+-        $snapshot=[double]$s.snapshot_us
+-        $cycles=[long]$s.solve_cycles
+-        $cpu=[long]$s.solve_cpu_ns
+-        $depth=[int]$s.queue_depth
+-        $gap=([double]$s.start_s-$priorWall)*1e6
+-        $lateRelease=1e6*([double]$s.wall_s-[Math]::Max($sim/1000.,[double]$s.start_s+[double]$s.cost_us/1e6))
+-        # Snapshot publication follows release, so it belongs in the
+-        # gap before the next start. The CPU clock can tick in large jumps.
+-        if ($solve -le 0 -or $blocked -lt 0 -or $blocked -gt $audioCost -or $snapshot -lt 0 -or
+-            $solve+$audioCost -gt [double]$s.cost_us+.01 -or $cycles -lt 0 -or $cpu -lt 0 -or
+-            $depth -lt 1 -or $depth -gt $peakQueue -or $gap+.01 -lt $previousSnapshot -or $lateRelease -lt -.01) {
+-            throw "Inconsistent worker timing at $sim ms"
+-        }
+-        $tracePeak=[Math]::Max([int]$tracePeak,$depth)
+-        $priorSnapshot=$previousSnapshot
+-        $previousSnapshot=$snapshot
+         $priorWall=[double]$s.wall_s
+         $priorReplay=[double]$s.replay_us
+         if ($priorWall -le $start) { $warm=$sim; $warmReplay=$priorReplay; continue }
+-        $solveSum+=$solve
+-        $audioSum+=$audioCost
+-        $blockedSum+=$blocked
+-        $cpuSum+=$cpu
+-        $cycleSum+=$cycles
+-        if ($blocked -gt 0) { ++$blockedCount }
+-        $maxSolve=[Math]::Max([double]$maxSolve,$solve)
+-        $maxWait=[Math]::Max([double]$maxWait,$blocked)
+-        $maxSnapshot=[Math]::Max([double]$maxSnapshot,$priorSnapshot)
+-        $maxGap=[Math]::Max([double]$maxGap,$gap)
+-        $maxLateRelease=[Math]::Max([double]$maxLateRelease,$lateRelease)
+-        if ([int]$s.cells -eq 48 -and $reused -eq 0) {
+-            $coarseCycles.Add($cycles)
+-            if ($solve -gt 4000) { ++$longSolves }
+-            if ($solve -gt $peakCoarseSolve) {
+-                $peakCoarseSolve=$solve
+-                $peakCoarseCycles=$cycles
+-                $peakCoarseAt=$sim
+-            }
+-        }
+-        if ($StallPath -and ([double]$s.cost_us -gt 4000 -or $gap -gt 2000 -or $lateRelease -gt 2000 -or $blocked -gt 1000)) {
+-            $events.Add([pscustomobject]@{
+-                File=Split-Path -Leaf $file
+-                Sim_ms=$sim
+-                Wall_s=$priorWall
+-                Lag_ms=$lag
+-                Change=$reset
+-                Cells=$s.cells
+-                Steps=$s.steps
+-                Replay_us=$reused
+-                Gap_us=$gap
+-                PriorSnapshot_us=$priorSnapshot
+-                Cost_us=$s.cost_us
+-                Solve_us=$solve
+-                SolveCycles=$cycles
+-                AudioSubmit_us=$audioCost
+-                Blocked_us=$blocked
+-                QueueDepth=$depth
+-                LateRelease_us=$lateRelease
+-            })
+-        }
+         # Include the time spent on the change itself. Keep missed
+         # recoveries visible when a later change or the window ends.
+         if ($reset -and $sim -gt 2) {
+@@ -199,10 +127,6 @@
+     [array]::Sort($cost)
+     [array]::Sort($frameTimes)
+     if ($changeAt) { ++$unsettled }
+-    if ($tracePeak -ne $peakQueue -and $submitted -eq [long]$steps[-1].samples) {
+-        throw 'Exhaust queue peak differs from completed submissions'
+-    }
+-    $coarseCycles.Sort()
+     $recovery.Sort()
+     $first=$fWindow[0]
+     $last=$fWindow[-1]
+@@ -232,24 +156,6 @@
+         Intervals = $window.Count
+         PhysicsSteps = ($window | Measure-Object steps -Sum).Sum
+         Busy_s = ($cost | Measure-Object -Sum).Sum/1e6
+-        PriorityRequested = $requested
+-        PriorityApplied = $promoted
+-        SolveWall_s = $solveSum/1e6
+-        SolveCPU_s = if ($cpuSum) { $cpuSum/1e9 }
+-        SolveCycles = if ($cycleSum) { $cycleSum }
+-        MaxSolve_ms = $maxSolve/1000
+-        FreshMinimumOver4ms = $longSolves
+-        FreshMinimumMax_ms = $peakCoarseSolve/1000
+-        FreshMinimumMaxAt_ms = $peakCoarseAt
+-        FreshMinimumMaxCostCycles = $peakCoarseCycles
+-        FreshMinimumMedianCycles = if ($coarseCycles.Count) { $coarseCycles[[int][Math]::Floor(($coarseCycles.Count-1)/2)] }
+-        Submit_ms = $audioSum/1000
+-        FullQueueWaits = $blockedCount
+-        FullQueueWait_ms = $blockedSum/1000
+-        MaxQueueWait_ms = $maxWait/1000
+-        MaxStartGap_ms = $maxGap/1000
+-        MaxSnapshot_ms = $maxSnapshot/1000
+-        MaxLateRelease_ms = $maxLateRelease/1000
+         OverBudget = $missed
+         Mean_ms = ($cost | Measure-Object -Average).Average/1000
+         P95_ms = (Get-FlightPercentile $cost .95)/1000
+@@ -285,4 +191,3 @@
+         WithinTime = $Long -and $active -and $varied -and $priorSkipped -eq 0 -and $lagEnd -le 2 -and [Math]::Abs($lagEnd-$lagStart) -le 2
+     }
+ }
+-if ($StallPath) { $events | Export-Csv -LiteralPath $StallPath -NoTypeInformation }
+diff --git a/tests/Test-FlightStalls.ps1 b/tests/Test-FlightStalls.ps1
+deleted file mode 100644
+--- a/tests/Test-FlightStalls.ps1
++++ /dev/null
+@@ -1,42 +0,0 @@
+-# Synthetic timing records exercise the analyzer without a GPU or audio device.
+-$ErrorActionPreference='Stop'
+-$root=Join-Path $PSScriptRoot '../build'
+-$name=Join-Path $root "timing-fixture-$([guid]::NewGuid().ToString('N'))"
+-$trace="$name.csv"
+-$events="$name-events.csv"
+-$rows=@(
+-    'single_world,1,1,123'
+-    'single_air,1000,10,10,10,1'
+-    'single_frame,wall_s,frame_ms,presents,airflow_s,traffic,terrain,audio,underruns,shown_s,air_skipped_s'
+-    'single_frame,0.001,1,1,0,1,1,1,0,0,0'
+-    'single_frame,0.010,9,2,0.004,1,1,1,0,0.002,0'
+-    'single_frame,20,19990,3,0.008,1,1,1,0,0.006,0'
+-    'single_audio,151,151,2'
+-    'single_worker,1,1'
+-    'single_step,wall_s,sim_ms,cost_us,altitude_m,inflow_m_s,pitch_rad,rpm,fuel_mg,work_J,thrust_Ns,propeller_Nms,cells,tick_us,steps,replay_us,samples,start_s,solve_us,audio_us,blocked_us,snapshot_us,solve_cycles,solve_cpu_ns,queue_depth'
+-    'single_step,0.005,2,5000,0,20,0,1800,1,1,1,-1,180,20,100,0,51,0,4900,50,0,200,9500,0,1'
+-    'single_step,0.009,4,3700,0,20,0,1800,1,1,1,-1,48,200,10,0,101,0.0053,1500,2150,2100,0,7500,15625000,2'
+-    'single_step,0.011,6,1500,0,20,0,1800,1,1,1,-1,48,200,10,0,151,0.009,1400,50,0,0,6000,0,1'
+-)
+-$analyzer=Join-Path $PSScriptRoot 'Measure-SingleFlight.ps1'
+-$rows | Set-Content -LiteralPath $trace
+-$result=& $analyzer -Path $trace -StallPath $events
+-$details=@(Import-Csv $events)
+-if (!$result.PriorityApplied -or $result.WithinTime -or $result.FullQueueWaits -ne 1 -or
+-    $result.MaxQueueWait_ms -ne 2.1 -or $result.MaxSnapshot_ms -ne .2 -or
+-    $result.SolveCycles -ne 23000 -or $result.SolveCPU_s -ne .015625 -or
+-    $details.Count -ne 2 -or $details[1].PriorSnapshot_us -ne '200') {
+-    throw 'Worker timing attribution changed'
+-}
+-$baseline=$rows[-2]
+-foreach ($case in @(@(17,.0051),@(18,1600),@(19,2000),@(20,-1),@(21,900),@(22,-1),@(23,-1),@(24,3))) {
+-    $parts=$baseline.Split(',')
+-    $parts[$case[0]]=[string]$case[1]
+-    $rows[-2]=$parts -join ','
+-    $rows | Set-Content -LiteralPath $trace
+-    try {
+-        & $analyzer -Path $trace | Out-Null
+-        throw "Missed corrupt worker field $($case[0])"
+-    } catch { if ($_.Exception.Message -notlike 'Inconsistent worker timing*') { throw } }
+-}
+-'Worker stall attribution and eight invalid traces checked'

@@ -13,6 +13,7 @@
 #include <vector>
 #include "audio/atmospheric_propagation.hpp"
 #include "audio/master_volume.hpp"
+#include "audio/playback_seam.hpp"
 #include "audio/exhaust_resampler.hpp"
 #include "audio/propeller_sound.hpp"
 #include "audio/starter_sound.hpp"
@@ -62,6 +63,13 @@ public:
     AudioOutput(const AudioOutput&) = delete;
     AudioOutput& operator=(const AudioOutput&) = delete;
 
+    // Across all devices, including the workshop mix and reopened streams.
+    static std::uint64_t underruns();
+    static void measurePlayback(bool enabled);
+    // Call once on a dedicated, blocking playback thread only.
+    static void prioritizeMixer();
+    void restartStream() { seam.restart(); }
+
     bool isOpen() const;
     // Count and queue levels are stereo frames (two interleaved samples per frame).
     // Queues the samples; blocks while the device already holds about bufferLatency_s of audio. Playback waits
@@ -69,7 +77,7 @@ public:
     // Applies the application master gain in place before handing frames to the device.
     void write(std::int16_t* samples, std::size_t count);
 
-    // Samples queued but not yet played, and the level the queue is primed to (a jitter buffer around 60 % full).
+    // Samples queued but not yet played, and the backend's priming level.
     std::size_t getQueuedSamples() const;
     std::size_t getTargetQueuedSamples() const;
 
@@ -77,6 +85,7 @@ private:
     struct Implementation;
     std::unique_ptr<Implementation> implementation;
     MasterVolume master;
+    PlaybackSeam seam;
 };
 
 /*
@@ -242,7 +251,9 @@ public:
     }
 
     // Called with playback worker stopped before switching engines or rates.
+    void smoothBoundary() { if(output) output->restartStream(); }
     void restartExhaust() {
+        smoothBoundary();
         voices.clear();
         workshop = WorkshopSound{};
         room.reset();
@@ -419,6 +430,15 @@ public:
     */
     float takeLowestQueueFill() {
         return lowestQueueFill.exchange(std::numeric_limits<float>::infinity(), std::memory_order_relaxed);
+    }
+
+    // Mixer thread only. Keep some room for the fresh samples that follow
+    // a replayed cycle. A closed device needs no extra samples.
+    bool needsBackgroundAudio() const {
+        return output && output->getQueuedSamples()*4 < output->getTargetQueuedSamples()*3;
+    }
+    double queuedMilliseconds() const {
+        return output ? 1000.*output->getQueuedSamples()/settings.sampleRate_Hz : -1.;
     }
 
     // Current compressor gain reduction in dB (0 or negative); read it from the synthesizing thread.

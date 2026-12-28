@@ -1,6 +1,17 @@
 // The workshop drawing supplies the complete cold engine. Only the test
 // propeller, vehicle harness and downstream exhaust differ in the truck.
 #include "editor/engine_document.hpp"
+#include "car/predictive_drive.hpp"
+
+void Car::DeleteDrive::operator()(cycle::PredictiveDrive* drive) const { delete drive; }
+
+void Car::prioritizeDriving() {
+    if(engine) engine->prioritizeDriving();
+}
+
+void Car::clutchLocked(bool locked) {
+    if(engine) engine->locked=locked;
+}
 
 void Car::configureChassis(garage::Livery finish) {
     livery=finish;
@@ -38,11 +49,17 @@ void Car::configureChassis(garage::Livery finish) {
     else body.seat=truck_structure::driverSeat;
 }
 
-void Car::install(const std::filesystem::path& file,garage::Livery finish) {
+void Car::install(const std::filesystem::path& file,garage::Livery finish,Timing timing) {
+    install(engine_document::load<float>(file),finish,timing);
+}
+
+void Car::install(engine_document::Document doc,garage::Livery finish,Timing timing) {
+    if(doc.layout.incomplete) throw std::invalid_argument("Incomplete road assembly");
+    engine.reset();
+    audioFeed.reset();
     configureChassis(finish);
     const auto& car=spec();
     const float base=car.wheelbase;
-    auto doc=engine_document::load<float>(file);
     if(!doc.electrical || !doc.starter || doc.inertiaStarter || !doc.coolant || !doc.oil)
         throw std::invalid_argument("T4 requires the liquid-cooled DC starter drawing");
     for(int i=0;i<2;++i) {
@@ -63,7 +80,6 @@ void Car::install(const std::filesystem::path& file,garage::Livery finish) {
         connection.to=doc.volumes.size();
         connection.area_m2=bore;
         doc.volumes.push_back(muffler);
-        outlets[i]=doc.passages.size();
         doc.passages.push_back({connection.to,freeAir,bore,.72f});
     }
     auto& devices=doc.layout.electricDevices;
@@ -90,19 +106,16 @@ void Car::install(const std::filesystem::path& file,garage::Livery finish) {
             doc.layout.wires.push_back({junction,winch.device,
                 {origin,{-.51f,.31f,-.19f},{motor[0],.31f,-.19f},motor},50e-6f,pin,pin});
     }
-    engine.reset(new CombustionEngine<float>(doc.assemble(doc.design)));
+    // Assemble once for the physical layout and chassis mass. The drive owns all running state.
+    auto assembly=doc.assemble(doc.design);
+    motorLayout=assembly.getEngineLayout();
     diesel=doc.diesel.has_value();
-    disconnectWinch();
-    engine->setClutchEngaged(false);
-    engine->getDriveshaft()->setPropeller(std::nullopt);
-    engine->setGroundPower(false);
-    fuel=engine->getFuelTank_kg();
-    body.tankCapacity_kg=engine->getFuelTankCapacity_kg();
+    body.tankCapacity_kg=assembly.getFuelTankCapacity_kg();
     body.hasDrum=hasWinch();
     body.dry=hasWinch() ? truck_structure::structure(base,pipeEnd) : vehicle_mass::Parts{};
     body.tank=truck_structure::tank;
-    vehicle_mass::attach(body.dry,vehicle_mass::engine(*engine->getBlockMassProperties(),
-                         *engine->getEngineLayout(),doc.design.pistonMass_kg),{motorX(),0,motorZ()});
+    vehicle_mass::attach(body.dry,vehicle_mass::engine(*assembly.getBlockMassProperties(),
+                         *motorLayout,doc.design.pistonMass_kg),{motorX(),0,motorZ()});
     if(!hasWinch()) {
         body.tank={{-.48f*base,0,.37f},{.4f,.78f,.145f}};
         const float rest=car.kerb-body.dry.mass_kg-body.tankCapacity_kg-520*axles.front().massScale;
@@ -110,7 +123,10 @@ void Car::install(const std::filesystem::path& file,garage::Livery finish) {
         vehicle_mass::box(body.dry,.36f*rest,{-.18f*base,0,.73f},{.86f*base,.87f*car.width,car.height-.54f});
         vehicle_mass::box(body.dry,.14f*rest,{-.4f*base,0,.52f},{.44f*base,.8f*car.width,.4f});
     }
-    battery=engine->getElectricalStatus()->batteryCharge;
+    engine.reset(new cycle::PredictiveDrive(std::move(doc),*assembly.getBlockMassProperties(),
+                                               timing==Timing::interactive,assembly.getCycleGeometry()));
+    fuel=float(engine->state().tank_kg());
+    battery=engine->circuit().getStatus().batteryCharge;
     settle(0);
     park();
 }
@@ -125,7 +141,7 @@ Winch::End Car::anchor(Vec3 point) const {
 
 void Car::disconnectWinch() {
     winch.disconnect();
-    if(engine && hasWinch()) engine->setAccessoryMotor(winch.device,Winch::armature,0,false);
+    if(engine && hasWinch()) engine->circuit().setAccessoryMotor(winch.device,Winch::armature,0,false);
 }
 
 void Car::settle(float height) {
@@ -158,7 +174,7 @@ void Car::switchLamps(bool brakePedal) {
     for(const auto& bulb:bulbs) {
         const bool closed=bulb.kind==Lamp::stop ? brakePedal :
                           bulb.kind==Lamp::reverse ? gearbox.currentGear<0 : lights;
-        engine->setFilament(bulb.device,bulb.watts,closed);
+        if(engine) engine->circuit().setFilament(bulb.device,bulb.watts,closed);
     }
 }
 
@@ -188,10 +204,10 @@ void Car::leave() {
     driving=braking=false;
     body.load(fuel,false,winch.paid);
     body.weigh(axles,spec().wheelbase);
-    engine->setStarterEngaged(false);
 }
 
 void Car::parkInPlace() {
+    audioFeed.reset();
     leave();
     drive.locked=false;
     gearbox={};
@@ -200,19 +216,15 @@ void Car::parkInPlace() {
         gearbox.speeds[0]=spec().gears[0];
         std::copy_n(spec().gears.begin()+1,4,gearbox.speeds.begin()+2);
     }
-    engine->setClutchEngaged(false);
+    clutchLocked(false);
     disconnectWinch();
     incoming.reset();
     ignition=lights=false;
     throttle=rpm=exhaust=0;
     tailpipeFlow={};
     for(auto& bulb:bulbs) bulb.current_A=bulb.light=0;
-    engine->setBatteryMaster(false);
-    engine->setGeneratorField(false);
-    engine->setFuelPumpEnabled(false);
+    if(engine) engine->recover();
     switchLamps(false);
-    engine->getCrankshaft()->setSpeed_rad_s(0);
-    for(std::size_t m=0;m<engine->getMagnetoCount();++m) engine->setMagnetoEnabled(m,false);
     coasting=false;
     travelRemainder={};
     contacts={};
@@ -228,7 +240,6 @@ void Car::parkInPlace() {
         axle.steeringAngle_rad=0;
         for(auto& wheel:axle.wheels) wheel.steer=wheel.omega=0;
     }
-    engine->getDriveshaft()->setSpeed_rad_s(0);
 }
 
 Car::ContactFrame Car::prepareContacts(const Surface& surface,const WaterEnvironment* environment) {
@@ -357,24 +368,24 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
                   const WaterEnvironment* environment,std::span<const Barrier> barriers,bool fineContact,Tow* tow) {
     vegetationImpact={};
     if(!engine || (!driving && !coasting) || !(dt>0)) return;
-    auto& e=*engine;
     if(driving) {
         if(k.start && !drowned) ignition=true;
         if(k.stop) ignition=false;
         if(k.park) parking=!parking;
         if(k.lamp) lights=!lights;
-        if(k.refuel && nearBay() && !ignition) e.refuel(e.getFuelTankCapacity_kg()-e.getFuelTank_kg());
+        if(k.refuel && nearBay() && !ignition) {
+            engine->fillTank();
+        }
         if(k.toggleAssist) clutchAssist=!clutchAssist;
         const int shiftGear=(clutchAssist || k.clutch) ? k.shift : 0;
         const int gear=std::clamp(gearbox.currentGear+shiftGear,-1,gearbox.highest);
         const bool changeRange=hasWinch() && k.range && std::abs(speed)<.5f;
         const bool changeGear=gear!=gearbox.currentGear && (gear>=0 || speed<.5f) && (gear<=0 || speed>-.5f);
         if(changeGear || changeRange) {
-            e.setClutchEngaged(false);
+            clutchLocked(false);
             gearbox.clutchEngagement=0;
             if(changeRange) drive.locked=!drive.locked;
             if(changeGear) gearbox.currentGear=gear;
-            if(gearbox.currentGear) e.setTransmissionGearRatio(gearbox.ratio(drive.locked));
         }
         braking=k.brake>0 || parking;
     } else {
@@ -382,19 +393,23 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
         braking=parking;
         k.brake=parking ? 1.f : 0.f;
     }
-    e.setAtmosphere(air);
-    e.setBatteryMaster(true);
-    e.setGeneratorField(ignition);
-    e.setElectricLoadSwitch(ElectricDeviceRole::instruments,ignition);
-    e.setElectricLoadSwitch(ElectricDeviceRole::fuelPump,ignition);
-    e.setElectricLoadSwitch(ElectricDeviceRole::primingPump,k.start && ignition);
-    e.setElectricLoadSwitch(ElectricDeviceRole::coolantPump,ignition && coolant>95);
-    e.setFuelPumpEnabled(ignition);
-    switchLamps(driving && k.brake>0);
-    e.setRadiatorOpening(std::clamp((coolant-65)/20,.12f,1.f));
+    if(ignition && !audioFeed) {
+        audioFeed=std::make_shared<vehicle_audio::Feed>(2);
+    } else if(!ignition && audioFeed) {
+        audioFeed.reset();
+    }
     // Belt fan and forward motion supply airflow without a propeller.
-    e.setRadiatorRamAirSpeed_m_s(std::hypot(std::max(0.f,speed),rpm*.0035f));
-    body.load(e.getFuelTank_kg(),driving,winch.paid);
+    const float airflow=std::hypot(std::max(0.f,speed),rpm*.0035f);
+    {
+        engine->ambient(air,airflow);
+        auto& circuit=engine->circuit();
+        circuit.setBatteryMaster(true);
+        circuit.setLoadSwitch(ElectricDeviceRole::instruments,ignition);
+        circuit.setLoadSwitch(ElectricDeviceRole::primingPump,k.start && ignition);
+        circuit.setLoadSwitch(ElectricDeviceRole::coolantPump,ignition && coolant>95);
+    }
+    switchLamps(driving && k.brake>0);
+    body.load(float(engine->state().tank_kg()),driving,winch.paid);
     body.weigh(axles,spec().wheelbase);
     auto frame=prepareContacts(surface,environment);
     auto& ground=contacts;
@@ -416,13 +431,10 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
         if(wetTime>=.12f && !drowned) {
             drowned=true;
             ignition=false;
-            e.setStarterEngaged(false);
-            e.setClutchEngaged(false);
+            clutchLocked(false);
             gearbox.clutchEngagement=0;
-            e.setFuelPumpEnabled(false);
-            e.setElectricLoadSwitch(ElectricDeviceRole::fuelPump,false);
-            e.setElectricLoadSwitch(ElectricDeviceRole::primingPump,false);
-            e.setGeneratorField(false);
+            engine->circuit().setLoadSwitch(ElectricDeviceRole::primingPump,false);
+            engine->circuit().setGeneratorField(false);
         }
         if(wetTime==0) drowned=false;
         for(int i=0;i<steps;++i) {
@@ -454,11 +466,15 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
                 }
                 pull=winch.advance(step_s,from,end);
                 if(!winch.connected()) disconnectWinch();
-                else if(cmd || winch.direction)
-                    e.setAccessoryMotor(winch.device,Winch::armature,winch.backEmf(cmd),cmd!=0);
+                else if(cmd || winch.direction) {
+                    engine->circuit().setAccessoryMotor(winch.device,Winch::armature,winch.backEmf(cmd),cmd!=0);
+                }
             }
             step(step_s,k,frame,Winch::fairlead,pull.source);
-            if(winch.connected()) winch.wind(step_s,cmd,cmd ? e.motorDraw(winch.device) : 0);
+            if(winch.connected()) {
+                const float current=engine->circuit().motorDraw(winch.device);
+                winch.wind(step_s,cmd,cmd ? current : 0);
+            }
             if(tow) {
                 tow->impulse+=pull.other*step_s;
                 tow->elapsed+=step_s;
@@ -484,7 +500,8 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
         quietSeconds=quiet ? quietSeconds+std::min(dt,.065f) : 0.f;
         if(quietSeconds>=1) coasting=false;
     }
-    const auto status=*e.getElectricalStatus();
+    if(audioFeed) audioFeed->publish();
+    const auto status=engine->circuit().getStatus();
     volts=status.busVoltage_V;
     battery=status.batteryCharge;
     amps=status.batteryCurrent_A;
@@ -493,11 +510,11 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
         bulb.current_A=-device.current_A;
         bulb.light=device.filamentLight;
     }
-    fuel=e.getFuelTank_kg();
+    fuel=float(engine->state().tank_kg());
     body.load(fuel,driving,winch.paid);
     body.weigh(axles,spec().wheelbase);
-    coolant=e.getCoolantState()->temperature_K-273.15f;
-    oil=e.getLubricationState()->oilPressure_kPa;
+    coolant=float(engine->state().temperatures().coolant_K())-273.15f;
+    oil=float(.001*engine->state().oilPressure_Pa());
 }
 
 void Car::waterForces(float dt,const std::array<Ground,4>& ground,const Surface& surface,
@@ -680,30 +697,29 @@ void Car::step(float dt,Controls keys,ContactFrame& contactFrame,Vec3 eye,Vec3 p
     auto& roadPatch=contactFrame.road;
     const auto ledgeNormal=contactFrame.ledge;
     const auto& ground=contacts;
-    auto& e=*engine;
     time+=dt;
     const float g=9.81f, diff=drive.finalDrive;
     const float ratio=gearbox.ratio(drive.locked);
-    auto& shaft=*e.getDriveshaft();
-    const float shaftSpeed=shaft.getSpeed_rad_s();
-    const float mismatch=e.getCrankshaft()->getSpeed_rad_s()-ratio*shaftSpeed;
+    const float shaftSpeed=float(engine->state().outputSpeed_rad_s());
+    const float crankSpeed=float(engine->state().speed_rad_s());
+    const auto locked=[&]{return engine->locked;};
+    const float mismatch=crankSpeed-ratio*shaftSpeed;
     // The assisted clutch also lifts the accelerator during shifts. Let
     // the driver blip the throttle when holding the clutch manually.
     // Diesel high idle is governed by its injection pump, not the petrol throttle stop.
     float limitRPM=diesel ? std::numeric_limits<float>::max() : spec().limit;
-    if(clutchAssist && ratio && !keys.clutch && !parking && !e.isClutchEngaged()) {
+    if(clutchAssist && ratio && !keys.clutch && !parking && !locked()) {
         const float syncRPM=ratio*shaftSpeed*(60.f/6.2831853f);
         limitRPM=std::min(limitRPM,std::max(1450.f,syncRPM+400.f));
     }
     const float pedal=keys.throttle*std::clamp((limitRPM-rpm)/300,0.f,1.f);
     const float demand=!ignition ? 0 : diesel ? pedal : std::max(pedal,std::clamp((720-rpm)*.00032f,0.f,.14f));
     throttle+=(demand-throttle)*dt*10;
-    e.setThrottle(throttle);
-    e.setStarterEngaged(keys.start && ignition && rpm<450 && intakeDepth<=0);
-    for(std::size_t m=0;m<e.getMagnetoCount();++m)
-        e.setMagnetoEnabled(m,ignition && rpm<spec().limit+500);
+    CombustionEngine<float>::HostInput command;
+    command.throttle=throttle;
+    command.starter=keys.start && ignition && rpm<450 && intakeDepth<=0;
+    command.ignition=ignition && rpm<spec().limit+500;
     const float inertia=drive.reflected(axles);
-    shaft.setBareInertia_kgm2(inertia);
     // Dry clutch: limit friction torque until the two sides synchronise.
     // Once locked, use the simulator's momentum-conserving transmission.
     const float autoClutch=parking ? 0.f : std::clamp((rpm-480)/460,0.f,1.f);
@@ -714,19 +730,19 @@ void Car::step(float dt,Controls keys,ContactFrame& contactFrame,Vec3 eye,Vec3 p
     const bool antiStall=clutchAssist && ignition;
     const float target=ratio && !keys.clutch && !drowned ? (antiStall ? autoClutch : 1.f) : 0.f;
     engagement+=std::clamp(target-engagement,-dt*12,dt*2);
-    if(e.isClutchEngaged() && ((antiStall && rpm<520) || target==0)) e.setClutchEngaged(false);
+    if(locked() && ((antiStall && rpm<520) || target==0)) clutchLocked(false);
     // Two friction faces, 5 kN clamp force, 0.11 m mean radius, mu=0.36.
     const float capacity=engagement*spec().clutch;
-    const float crankInertia=e.getCrankshaft()->getEffectiveMomentOfInertia_kgm2();
+    const float crankInertia=float(engine->state().crankInertia());
     // Lock when friction can actually close the gap in one timestep.
     // A fixed shaft-speed tolerance leaves a loaded clutch slipping.
     const float syncTorque=mismatch/(dt*(1/crankInertia+ratio*ratio/inertia));
-    if(!e.isClutchEngaged() && target>0 && engagement>.9f && std::abs(syncTorque)<=capacity)
-        e.setClutchEngaged(true);
-    const float clutch=e.isClutchEngaged()?0:std::clamp(syncTorque,-capacity,capacity);
+    if(!locked() && target>0 && engagement>.9f && std::abs(syncTorque)<=capacity)
+        clutchLocked(true);
+    const float clutch=locked()?0:std::clamp(syncTorque,-capacity,capacity);
     // Ingested water arrests the crank, not the wheels of a coasting truck.
-    const float lock=drowned ? std::clamp(e.getCrankshaft()->getSpeed_rad_s()*crankInertia/dt,-550.f,550.f) : 0;
-    e.setCrankshaftExternalTorque_Nm(-clutch-lock);
+    const float lock=drowned ? std::clamp(crankSpeed*crankInertia/dt,-550.f,550.f) : 0;
+    command.crank_Nm=-clutch-lock;
 
     auto& steering=axles[0].steeringAngle_rad;
     steering+=std::clamp(keys.steer*.55f-steering,-dt*1.35f,dt*1.35f);
@@ -815,31 +831,35 @@ void Car::step(float dt,Controls keys,ContactFrame& contactFrame,Vec3 eye,Vec3 p
         const auto f=incoming->worldForce;
         apply(pose*incoming->eye-cg,{c*f.x+s*f.y,c*f.y-s*f.x,f.z});
     }
-    if(!driving && !ratio && !ignition && !lights && rpm<1 && !winch.connected() &&
-       std::ranges::none_of(bulbs,[](const auto& b){return b.light>.001f;})) {
-        // Only neutral can bypass the cold engine's compression and friction.
-        shaft.setSpeed_rad_s(shaftSpeed+dt*shaftTorque/inertia);
-    } else {
-        e.setDriveshaftExternalTorque_Nm(shaftTorque);
-        // The engine and the motor circuit share the solver clock.
-        constexpr int steps=16;
-        for(int i=0;i<steps;++i) e.evolveState(dt/steps);
-        rpm=e.getCranckshaftRPM();
-        mount=*e.getEngineBlockPose();
-        const auto load=e.mountReaction();
-        apply(pose*Vec3{motorX(),0,motorZ()}-cg,pose*Vec3{load.force[0],load.force[1],load.force[2]});
-        const auto twist=pose*Vec3{load.torque[0],load.torque[1],load.torque[2]};
+    {
+        command.shaft_Nm=shaftTorque;
+        using Clock=std::chrono::steady_clock;
+        const auto start=measureEngine ? Clock::now() : Clock::time_point{};
+        const auto duration=std::chrono::round<cycle::Time>(std::chrono::duration<float>(dt));
+        const auto reaction=engine->advance(duration,command,ratio,inertia,clutch,audioFeed.get());
+        if(measureEngine) {
+            engineBusy_s+=std::chrono::duration<double>(Clock::now()-start).count();
+            engineSteps+=reaction.steps;
+        }
+        rpm=float(engine->state().speed_rad_s()*30/std::numbers::pi);
+        mount=engine->pose();
+        const auto mean=[dt](const auto& impulse) {
+            return Vec3{float(impulse[0]/dt),float(impulse[1]/dt),float(impulse[2]/dt)};
+        };
+        apply(pose*Vec3{motorX(),0,motorZ()}-cg,pose*mean(reaction.force_Ns));
+        const auto twist=pose*mean(reaction.moment_Nms);
         roll+=twist.x;
         pitch-=twist.y;
         turn+=twist.z;
-        for(size_t i=0;i<outlets.size();++i) {
-            const float flow=e.getPipeConnectionFlowRate(outlets[i]);
+        for(size_t i=0;i<tailpipeFlow.size();++i) {
+            const float flow=engine->flow[i];
             tailpipeFlow[i]+=dt*12*(std::max(0.f,flow)-tailpipeFlow[i]);
         }
         exhaust=tailpipeFlow[0]+tailpipeFlow[1];
     }
     // The transfer case fixes the mean speed. Open differentials allow
     // opposite deviations on each axle, not a second copy of shaft inertia.
+    const float outputSpeed=float(engine->state().outputSpeed_rad_s());
     for(int a=0;a<2;++a) {
         auto& pair=axles[a].wheels;
         float delta=.5f*(pair[0].omega-pair[1].omega);
@@ -851,7 +871,7 @@ void Car::step(float dt,Controls keys,ContactFrame& contactFrame,Vec3 eye,Vec3 p
                 w.omega+=dt*reaction[i]/w.inertia();
                 const float stop=.5f*brake*diff*dt/w.inertia();
                 w.omega-=std::clamp(w.omega,-stop,stop);
-            } else w.omega=shaft.getSpeed_rad_s()/diff+(i?-delta:delta);
+            } else w.omega=outputSpeed/diff+(i?-delta:delta);
             w.spin=std::remainder(w.spin+w.omega*dt,6.2831853f);
         }
     }

@@ -1,0 +1,378 @@
+--- a/src/engine/timed_shaft.hpp
++++ b/src/engine/timed_shaft.hpp
+@@ -54,12 +54,6 @@
+         // A free propeller can shed one level per completed 2 ms
+         // interval under load. Refinement still requires sustained spare time.
+         const bool flight = prop && !active.holdSpeed && !active.load.starter;
+-        // A control change forces a fresh full-resolution exchange. If
+-        // it also missed its deadline, reuse only the previous budget
+-        // settings. Never restore pre-change parcels or replay samples.
+-        const bool resume = prior && interval==std::chrono::milliseconds(2) &&
+-                            simulated()-prior->at==interval && flight && elapsed>budget;
+-        if (resume) ticks=prior->ticks;
+         if (timeline.interval()==TickBudget::base && active.controls.pump && active.controls.ignition &&
+             !active.load.starter && shaft.speed_rad_s()>0)
+             ticks.observe(elapsed,budget,interval,shaft.speed_rad_s(),flight ? 10 : 4,flight);
+@@ -70,12 +64,10 @@
+         // A direction change starts a fresh dwell window.
+         if (demand) {
+             sustained = std::max(Time{},sustained)+interval;
+-            if (flight && sustained>=std::chrono::milliseconds(2))
+-                nextMesh=resume ? prior->level : meshLevel+1;
++            if (flight && sustained>=std::chrono::milliseconds(2)) coarsen=true;
+         }
+         else if (spare) sustained = std::min(Time{},sustained)-interval;
+         else sustained = {};
+-        prior.reset();
+     }
+     Lease handoff(Lease previous, Owner to) {
+         const auto lease = timeline.handoff(previous,to);
+@@ -161,10 +153,7 @@
+                     active.inflow_m_s != input.inflow_m_s || active.holdSpeed != input.holdSpeed ||
+                     active.load.output_Nm != input.load.output_Nm || active.load.drive_Nm != input.load.drive_Nm ||
+                     active.load.starter != input.load.starter) {
+-                    const auto previous=Resolution{simulated(),meshLevel,ticks};
+                     restoreMesh();
+-                    if (automatic && prop && previous.level && !active.holdSpeed && !active.load.starter)
+-                        prior=previous;
+                     shaft.resetHistory();
+                 }
+                 active = input;
+@@ -183,8 +172,7 @@
+                     // Same-time control events run first and cancel a
+                     // pending reduction before any gas field is touched.
+                     constexpr auto dwell = std::chrono::milliseconds(60);
+-                    if (nextMesh) setMeshLevel(nextMesh);
+-                    else if (sustained >= dwell) setMeshLevel(meshLevel+1);
++                    if (coarsen || sustained >= dwell) setMeshLevel(meshLevel+1);
+                     else if (sustained <= -dwell) setMeshLevel(meshLevel-1);
+                     if (shaft.usingAverage() && shaft.charge().angle() >= refreshAngle) {
+                         shaft.resetHistory();
+@@ -233,9 +221,7 @@
+     T originalSpacing;
+     Time sustained{};
+     TickBudget ticks;
+-    struct Resolution { Time at; std::size_t level; TickBudget ticks; };
+-    std::optional<Resolution> prior;
+-    std::size_t nextMesh{};
++    bool coarsen{};
+     int tickStride() const {
+         const int stride = ticks.stride();
+         if (stride == 1 || active.holdSpeed) return stride;
+@@ -253,10 +239,10 @@
+         if (level) shaft.remesh(originalSpacing*T(40)/T(38),level-1);
+         else if (meshLevel) shaft.remesh(originalSpacing);
+         meshLevel = level;
+-        nextMesh=0;
++        coarsen=false;
+         sustained = {};
+     }
+-    void restoreMesh() { setMeshLevel(0); ticks.reset(); prior.reset(); }
++    void restoreMesh() { setMeshLevel(0); ticks.reset(); }
+     bool automatic{};
+     double refreshAngle{};
+     Statistics stats{};
+--- a/src/gas/state_batch.hpp
++++ b/src/gas/state_batch.hpp
+@@ -65,18 +65,6 @@
+     }
+     void finish() {
+         for (int i=0; i<2; ++i) {
+-#ifdef CYCLE_AVX_RECOVERY
+-            // A partial float packet often contains most of a runner
+-            // bank. Pad with an existing lane. Recovery gathers before
+-            // scattering, so duplicate lanes commit the same state and
+-            // failure still falls back once per distinct cell.
+-            if constexpr (std::is_same_v<T,float>) {
+-                if (count[i]>=3) {
+-                    for (unsigned j=count[i]; j<width; ++j) pending[i][j]=pending[i][0];
+-                    if (recoverBatch(pending[i],i!=0)) count[i]=0;
+-                }
+-            }
+-#endif
+             for (unsigned j=0; j<count[i]; ++j) scalar(*pending[i][j]);
+             count[i] = 0;
+         }
+--- a/src/gas/exchange_network.hpp
++++ b/src/gas/exchange_network.hpp
+@@ -221,13 +221,11 @@
+         // wave and summed donor bounds independent, including during replay.
+         const bool coarse=fast && !ducts.empty() && cellCount()==2*ducts.size();
+         const T withdrawal=coarse ? T(.12) : T(.08);
+-        bool compressing=false;
+         bool accepted = true;
+         // Parallel valves share the physical section of their runner.
+         for (auto& n : nodes) n.openArea = 0;
+         for (auto& link : links) {
+             link.net = {};
+-            compressing |= link.head_J_kg>0;
+             link.forward_kg = link.forwardImpulse_Ns = link.shaft_J = 0;
+             nodes[link.a].openArea += link.area_m2;
+             nodes[link.b].openArea += link.area_m2;
+@@ -366,50 +364,14 @@
+                 const auto& duct = ducts[n.duct];
+                 return duct.cell(n.direction > 0 ? 0 : duct.size()-1).gas.pressure-n.state.gas.pressure;
+             };
+-            const auto capacity = [&](const Link& link) {
+-                const T head = link.head_Pa+wave(link.a)-wave(link.b);
+-                return std::max(T(0),link.head_Pa>0 ? head : -head)*link.compliance_kg_Pa;
+-            };
+-            // A long step can see both an inlet and an outlet flow in
+-            // each compressor chamber. Predict the simultaneous exchange
+-            // before posting anything, using the original head limits.
+-            const bool predict=coarse && compressing && !phase && dt>=T(20e-6);
+-            if (predict) {
+-                for (auto& n : nodes) n.predicted_kg=0;
+-                for (const auto& link : links) {
+-                    if (!link.area_m2 || (nodes[link.a].direction && nodes[link.b].direction)) continue;
+-                    T moved=dt*link.last.mass();
+-                    if (link.compliance_kg_Pa) {
+-                        const T cap=capacity(link);
+-                        moved=std::clamp(moved,-cap,cap);
+-                    }
+-                    nodes[link.a].predicted_kg-=moved;
+-                    nodes[link.b].predicted_kg+=moved;
+-                }
+-            }
+             for (auto& link : links) {
+                 if (!link.area_m2) continue;
+                 Parcel<T> transfer;
+                 T interval = dt;
+                 if (link.compliance_kg_Pa) {
+-                    T available=capacity(link);
++                    const T head = link.head_Pa+wave(link.a)-wave(link.b);
++                    const T available = std::max(T(0),link.head_Pa > 0 ? head : -head)*link.compliance_kg_Pa;
+                     const T rate = std::abs(link.last.mass());
+-                    const auto& a=nodes[link.a];
+-                    const auto& b=nodes[link.b];
+-                    if (predict && link.head_J_kg>0 && link.head_Pa>0 && !a.direction && !b.direction) {
+-                        // Remove this link's own contribution. Only other
+-                        // flows change its incident pressure at mid-step.
+-                        // Under-relax the midpoint estimate by 15% (see
+-                        // the convergence sweep in worker-latency.md).
+-                        // The actual nozzle rate and donor bounds still apply.
+-                        const T own=std::min(dt*rate,available);
+-                        const auto slope=[](const Node& n) {
+-                            const auto& g=n.state.gas;
+-                            return n.fixed ? T(0) : g.gamma*g.pressure/(n.state.volume*g.density);
+-                        };
+-                        const T change=slope(a)*(a.predicted_kg+own)-slope(b)*(b.predicted_kg-own);
+-                        available=std::max(T(0),available+T(.425)*change*link.compliance_kg_Pa);
+-                    }
+                     if (rate*dt > available) interval = available/rate;
+                 }
+                 transfer.add(link.last,interval);
+@@ -498,7 +460,7 @@
+         int direction{}; // positive means incoming jet travels along +x
+         T section = std::numeric_limits<T>::infinity();
+         T openArea{}, scale{};
+-        T outgoing{}, activeArea{}, predicted_kg{};
++        T outgoing{}, activeArea{};
+         Parcel<T> net{};
+         bool receivedFlux{};
+     };
+--- a/tests/engine_replay_tests.cpp
++++ b/tests/engine_replay_tests.cpp
+@@ -635,12 +635,6 @@
+         for (auto& c : result) batch.add(c);
+         batch.finish();
+         check(result);
+-        for (unsigned count=1; count<8; ++count) {
+-            result=cells;
+-            for (unsigned i=0; i<2*count; ++i) batch.add(result[i]);
+-            batch.finish();
+-            check(std::span(result).first(2*count));
+-        }
+     };
+     test();
+     cells[0].gas.kelvin = 1001.f; // Mixed interval crossing in a complete group.
+@@ -735,45 +729,6 @@
+ 
+ void checkNetwork() {
+     using namespace cycle;
+-    // A pressure-limited compressor between two small chambers with
+-    // simultaneous filling and discharge. The coarse prediction must
+-    // converge toward the two reference steps in either link order.
+-    const auto chamberFlow=[](bool adaptive,bool reverse,int steps) {
+-        ExchangeNetwork<float> circuit;
+-        const auto air=[](float density,float volume=.001f) {
+-            return Charge<float>({density*volume*.77f,density*volume*.23f},volume,300.f);
+-        };
+-        const auto inlet=circuit.volume(air(1.15f)),a=circuit.volume(air(1));
+-        const auto b=circuit.volume(air(1)),outlet=circuit.volume(air(.85f));
+-        Duct<float> runner(1,.001f,.001f,2);
+-        for (int j=0;j<2;++j) runner.set(j,Parcel<float>::from(air(1,runner.cell(j).volume)));
+-        circuit.attach(std::move(runner));
+-        if (!reverse) circuit.connect(inlet,a,.0005f);
+-        if (!reverse) circuit.connect(b,outlet,.0005f);
+-        const auto stage=circuit.connect(a,b,.005f);
+-        if (reverse) circuit.connect(b,outlet,.0005f);
+-        if (reverse) circuit.connect(inlet,a,.0005f);
+-        circuit.compressor(stage,1000,.72f);
+-        const auto start=circuit.inventory();
+-        DuctPhase<float> phase;
+-        phase.combineTransfers=phase.fastNozzles=adaptive;
+-        double work=0;
+-        for (int i=0;i<steps;++i) {
+-            circuit.advance(40e-6f/steps,phase);
+-            work+=circuit.link(stage).shaft_J;
+-        }
+-        const auto end=circuit.inventory();
+-        const auto moved=circuit.link(stage).transferred_kg;
+-        if (!(moved>0 && std::abs(end.mass()-start.mass())<2e-9f &&
+-              std::abs(work-1000*moved)<1e-9 &&
+-              std::abs(end.energy_J-start.energy_J-work)<3*std::numeric_limits<float>::epsilon()*std::abs(start.energy_J)))
+-            throw std::runtime_error("Compressor exchange lost mass or shaft work");
+-        return moved;
+-    };
+-    const auto regular=chamberFlow(false,false,1), split=chamberFlow(false,false,2);
+-    const auto predicted=chamberFlow(true,false,1);
+-    if (predicted!=chamberFlow(true,true,1) || std::abs(predicted-split)>=std::abs(regular-split))
+-        throw std::runtime_error("Compressor prediction depended on link order or worsened the split-step error");
+     using Network = ExchangeNetwork<double>;
+     const auto charge = [](double density,double volume = .001) {
+         return Charge<double>({density*volume*.77,density*volume*.23},volume,480);
+@@ -1528,18 +1483,12 @@
+         engine.getCranckshaftRPM() != direct.getCranckshaftRPM() ||
+         std::abs(roadLoad.shaft_Nms+.04) > 1e-12)
+         throw std::runtime_error("Chassis load does not integrate each mount sample");
+-    const auto atHandoff=engine.getSimulatedTime_s();
+     engine.startWorkThread();
+     try {
+         engine.advanceVehicle(2ms,input);
+         throw std::runtime_error("Stand and chassis stepped simultaneously");
+     } catch (const std::logic_error&) {}
+-    // Thread launch can take longer than a fixed sleep on a loaded
+-    // host. Wait for observed progress, keeping the step checks below.
+-    const auto deadline=std::chrono::steady_clock::now()+2s;
+-    while (engine.isWorkThreadRunning() && engine.getSimulatedTime_s()==atHandoff &&
+-           std::chrono::steady_clock::now()<deadline)
+-        std::this_thread::sleep_for(1ms);
++    std::this_thread::sleep_for(15ms);
+     engine.stopWorkThread();
+     const auto stand = engine.takeStandExchange();
+     const auto after = engine.advanceVehicle(2ms,input);
+@@ -2015,25 +1964,6 @@
+               std::abs(status.busVoltage_V-expected.busVoltage_V)<.1f &&
+               std::abs(freeShaft.state().speed_rad_s()/strict.state().speed_rad_s()-1)<.01))
+             throw std::runtime_error("Flight electrical or shaft state drift");
+-        // The first exchange after an input always gets the full mesh.
+-        // Reuse a previous cost decision only after renewed overload.
+-        for (const bool overloaded : {false,true}) {
+-            auto probe=freeShaft;
+-            auto changed=freeInput;
+-            changed.inflow_m_s=30.f;
+-            changed.pitchOffset_rad=.04f;
+-            probe.submit(lease,140ms,changed);
+-            const auto prior=probe.averaged();
+-            const auto event=probe.advanceTo(lease,142ms);
+-            if (event.steps!=100 || probe.state().ductCells()!=180 || probe.averaged()!=prior)
+-                throw std::runtime_error("Flight change did not force fresh integration");
+-            probe.meshBudget(lease,overloaded ? 3ms : 1ms,2ms,2ms);
+-            const auto next=probe.advanceTo(lease,144ms);
+-            if (next.elapsed!=2ms || probe.averaged()!=prior ||
+-                probe.state().ductCells()!=(overloaded ? 48 : 180) ||
+-                next.longestTick!=(overloaded ? 200us : 20us))
+-                throw std::runtime_error("Stale flight budget or unnecessary mesh ramp");
+-        }
+         freeInput.controls.generator=false;
+         freeShaft.submit(lease,140ms+57us,freeInput);
+         freeShaft.advanceTo(lease,142ms);
+--- a/tests/Measure-SingleFlight.ps1
++++ b/tests/Measure-SingleFlight.ps1
+@@ -69,8 +69,6 @@
+     $atMinimum = $scaled = $fullCost = $full = $minimumCost = 0
+     $replayCount = $replayCost = $freshCount = $freshCost = 0
+     $stages = [Collections.Generic.HashSet[int]]::new()
+-    $recovery = [Collections.Generic.List[double]]::new()
+-    $changes = $unsettled = $changeAt = $earlyPeak = 0
+     foreach ($s in $steps) {
+         Assert-FlightNumber $s wall_s,sim_ms,cost_us,altitude_m,inflow_m_s,pitch_rad,rpm,fuel_mg,work_J,thrust_Ns,propeller_Nms,cells,tick_us,steps,replay_us,samples
+         $stage = [int][Math]::Floor($sim/$stageLength)%3
+@@ -91,20 +89,6 @@
+         $priorWall=[double]$s.wall_s
+         $priorReplay=[double]$s.replay_us
+         if ($priorWall -le $start) { $warm=$sim; $warmReplay=$priorReplay; continue }
+-        # Include the time spent on the change itself. Keep missed
+-        # recoveries visible when a later change or the window ends.
+-        if ($reset -and $sim -gt 2) {
+-            if ($changeAt) { ++$unsettled }
+-            ++$changes
+-            $changeAt=$sim-2
+-        }
+-        if ($sim -gt $stageLength -and (($sim-2)%$stageLength) -lt 100) {
+-            $earlyPeak=[Math]::Max([double]$earlyPeak,$lag)
+-        }
+-        if ($changeAt -and $lag -le 2) {
+-            $recovery.Add($priorWall*1000-$changeAt)
+-            $changeAt=0
+-        }
+         $null=$stages.Add($stage)
+         if ([int]$s.cells -eq 48) {
+             ++$atMinimum
+@@ -126,8 +110,6 @@
+     $frameTimes = [double[]]$fWindow.frame_ms
+     [array]::Sort($cost)
+     [array]::Sort($frameTimes)
+-    if ($changeAt) { ++$unsettled }
+-    $recovery.Sort()
+     $first=$fWindow[0]
+     $last=$fWindow[-1]
+     $active = [int]$last.presents -gt [int]$first.presents -and [double]$last.airflow_s -gt [double]$first.airflow_s -and
+@@ -147,11 +129,6 @@
+         StartLag_ms = $lagStart
+         EndLag_ms = $lagEnd
+         PeakLag_ms = [Math]::Max($peakLag,[double]$lagEnd)
+-        InputChanges = $changes
+-        First100msPeakLag_ms = $earlyPeak
+-        UnrecoveredChanges = $unsettled
+-        MedianRecovery_ms = if ($recovery.Count) { Get-FlightPercentile $recovery.ToArray() .5 }
+-        P95Recovery_ms = if ($recovery.Count) { Get-FlightPercentile $recovery.ToArray() .95 }
+         Skipped_ms = 0
+         Intervals = $window.Count
+         PhysicsSteps = ($window | Measure-Object steps -Sum).Sum
+--- a/tests/interactive_cost.cpp
++++ b/tests/interactive_cost.cpp
+@@ -64,17 +64,10 @@
+     double work=0,thrust=0;
+     for (int i=0;i<3750;i++) {
+         const int stage=i/1250;
+-#ifdef ALTERNATE_FLIGHT_STAGES
+-        // Independent of the three stages used for numerical selection.
+-        const float speed=25+10*stage;
+-        const float throttle=.60f, mixture=.80f, altitude=500+1000*stage, pitch=.02f+.04f*stage;
+-#else
+         const float speed=20+10*stage;
+-        const float throttle=.45f, mixture=.85f, altitude=1000.f*stage, pitch=.04f*stage;
+-#endif
+         if (i%1250==0)
+-            motor.submit(lease,i*2ms,{{throttle,mixture,true,true},{0,0,speed},speed,false,
+-                                      Atmosphere::altitude(altitude),pitch});
++            motor.submit(lease,i*2ms,{{.45f,.85f,true,true},{0,0,speed},speed,false,
++                                      Atmosphere::altitude(1000.f*stage),.04f*stage});
+         const auto replay=motor.averaged();
+         meter={};
+         const auto start=Clock::now();
+--- a/tests/Measure-EngineCost.ps1
++++ b/tests/Measure-EngineCost.ps1
+@@ -1,8 +1,7 @@
+ # From the repository root in PowerShell 7 after building engine_replay_tests in Release.
+-param([switch]$Instrument,[switch]$Scalar,[switch]$Float,[switch]$Interactive,[switch]$CompareFull,[switch]$Alternate)
++param([switch]$Instrument,[switch]$Scalar,[switch]$Float,[switch]$Interactive,[switch]$CompareFull)
+ $ErrorActionPreference = 'Stop'
+ if ($CompareFull -and !$Interactive) { throw 'Use -Interactive for the free V12 comparison' }
+-if ($Alternate -and !$Interactive) { throw 'The alternate flight stages require -Interactive' }
+ if (!(Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+     $locator = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+     $vs = & $locator -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+@@ -64,10 +63,6 @@
+     }
+     $flags = '/DPROFILE_ENGINE_PHASES',"/I$include"
+ }
+-if ($Alternate) {
+-    $name += '-alternate'
+-    $flags += '/DALTERNATE_FLIGHT_STAGES'
+-}
+ if (!$Scalar) { $flags += '/DCYCLE_AVX_RECOVERY' }
+ if ($Float) { $flags += '/DENGINE_COST_FLOAT' }
+ cl.exe /nologo /std:c++latest /MD /O2 /Ob2 /DNDEBUG /EHsc @flags /Isrc "/Fo:$name.obj" "/Fe:$name.exe" $source build/Release/engine_document.lib build/Release/engine_audio.lib build/Release/engine_xml.lib comdlg32.lib ole32.lib shell32.lib winmm.lib

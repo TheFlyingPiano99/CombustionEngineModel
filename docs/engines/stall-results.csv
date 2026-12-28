@@ -1,0 +1,5 @@
+File,PriorityApplied,Sim_s,StartLag_ms,EndLag_ms,PeakLag_ms,Mean_ms,P95_ms,MaxSolve_ms,FreshMinimumMax_ms,FreshMinimumMaxCostCycles,FreshMinimumMedianCycles,FullQueueWaits,FullQueueWait_ms,MaxQueueWait_ms,MaxSnapshot_ms,MaxStartGap_ms,MaxLateRelease_ms,Underruns,AirflowSkipped_s
+stalls-normal-1.csv,0,120.0,2.0,2.0,125.0812,1.69747,2.2041999999999997,20.7422,20.7422,5432135,5484839,0,0.0,0.0,0.42660000000000003,0.428,2.9199,0,0.0
+stalls-normal-2.csv,0,119.948,2.0,54.0,249.7007,1.76007,2.3529,17.4749,10.8946,6117950,5554342,177,717.3922,12.264100000000001,0.2469,0.2482,2.3193,0,0.0
+stalls-protected-1.csv,1,120.0,2.0,2.0,14.7878,1.60929,2.0681,16.2879,14.0711,44233151,5318492,0,0.0,0.0,0.0706,0.5719,2.0485,0,0.0
+stalls-protected-2.csv,1,120.0,2.0,2.0,14.7498,1.66395,2.1513,16.1311,10.0701,4567461,5418960,0,0.0,0.0,0.1281,0.3574,3.3086,0,0.0

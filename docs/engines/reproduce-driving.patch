@@ -1,0 +1,285 @@
+--- a/src/car/frame_pacing.hpp
++++ b/src/car/frame_pacing.hpp
+@@ -10,7 +10,6 @@
+     float average=0, deferred=0;
+     double skipped_s=0;
+     float liveLimit=.012f;
+-    double spare_s=0;
+ 
+     // Interactive only. Allow more work when presentation itself is
+     // slow, but never let a long frame grant unlimited catch-up work.
+@@ -34,12 +33,7 @@
+                                     : std::clamp(frame/3,.012f,.040f);
+         // When an exchange costs substantially less than its duration,
+         // permit a whole presentation interval even on a slow renderer.
+-        // A single descheduled frame used to cut the next grant and
+-        // discard its delay. Require sustained overload before cutting
+-        // back, bounded by 30 ms of recently unused solver time.
+-        const double balance=spare_s+.8*span-busy;
+-        const bool healthy=balance>=0;
+-        spare_s=std::clamp(balance,0.,.030);
++        const bool healthy=busy<=.8*span;
+         const float target=healthy ? .065f : float(budget*span/busy);
+         liveLimit=std::clamp(target,.002f,std::min(.065f,(healthy ? 2.f : 1.25f)*liveLimit));
+     }
+--- a/src/audio/exhaust_audio_pump.hpp
++++ b/src/audio/exhaust_audio_pump.hpp
+@@ -15,7 +15,6 @@
+ #include "engine/combustion_engine.hpp"
+ 
+ #include "audio/audio_presets.hpp"
+-#include "audio/stand_exhaust_loop.hpp"
+ 
+ constexpr double pressureHistoryTime_s = 0.05;            // 50 ms of exhaust pressure
+ 
+@@ -69,9 +68,6 @@
+ public:
+     ~ExhaustAudioPump() { stop(); }
+ 
+-    void setBackgroundDriving(bool active) { backgroundDriving=active; }
+-    double replayedSeconds() const { return replayed_s.load(); }
+-
+     void setListener(spatial::Listener pose) {
+         const std::scoped_lock lock(mutex);
+         listener = pose;
+@@ -134,7 +130,6 @@
+ private:
+     void run(Engine& engine) {
+         ExhaustRadiation radiation(samplePeriod_s), other(samplePeriod_s);
+-        StandExhaustLoop loop(samplePeriod_s);
+         std::vector<float> samples, flow, firstBank;
+         const auto pressureHistorySamples = std::size_t(pressureHistoryTime_s / samplePeriod_s);
+         try {
+@@ -199,10 +194,6 @@
+                 for (std::size_t i = 0; i < magnetos && !ignition; ++i)
+                     ignition = engine.getMagnetoEnabled(i);
+                 audio.setCoasting(!ignition && std::abs(rpm) > 100);
+-                if (backgroundDriving) {
+-                    const auto extra=loop.process(flow,firstBank,rpm,audio.needsBackgroundAudio());
+-                    if (extra) replayed_s.fetch_add(extra*samplePeriod_s);
+-                } else loop.clear();
+                 if (firstBank.empty()) audio.synthesizeAudio(flow, samplePeriod_s, rpm);
+                 else audio.synthesizeAudio(firstBank, samplePeriod_s, rpm, flow);
+             }
+@@ -221,8 +212,6 @@
+     std::atomic<unsigned> pendingBlades{0};
+     std::atomic<float> propellerX{0};
+     std::atomic<bool> pausedClick{false};
+-    std::atomic<bool> backgroundDriving{false};
+-    std::atomic<double> replayed_s{0};
+     std::atomic<bool> stopRequested{false};
+     double samplePeriod_s = 1e-5;   // set before the thread starts
+     mutable std::mutex mutex;
+--- a/src/audio/engine_audio_synthesis.hpp
++++ b/src/audio/engine_audio_synthesis.hpp
+@@ -422,12 +422,6 @@
+     */
+     float takeLowestQueueFill() {
+         return lowestQueueFill.exchange(std::numeric_limits<float>::infinity(), std::memory_order_relaxed);
+-    }
+-
+-    // Mixer thread only. Keep some room for the fresh samples that follow
+-    // a replayed cycle. A closed device needs no extra samples.
+-    bool needsBackgroundAudio() const {
+-        return output && output->getQueuedSamples()*4 < output->getTargetQueuedSamples()*3;
+     }
+ 
+     // Current compressor gain reduction in dB (0 or negative); read it from the synthesizing thread.
+--- a/src/app/main.cpp
++++ b/src/app/main.cpp
+@@ -1091,7 +1091,7 @@
+             "road_steps,road_rpm,speed_m_s,driving,airflow_s,traffic,terrain_revision,audio_open,underruns,"
+             "sample_wall_s,audio_rate_Hz,after_stall,road_solver,road_fuel_kg,road_mount_roll_rad,"
+             "road_vertical_Ns,road_roll_Nms,road_output_J,road_cells,road_tick_us,road_max_tick_us,"
+-            "road_scaled_steps,road_scaled_us,road_rest_s,stand_replay_s,road_policy");
++            "road_scaled_steps,road_scaled_us,road_rest_s,road_policy");
+         while (engineView->isOpen()) {
+ #else
+         while (gui.isOpen()) {
+@@ -1214,8 +1214,6 @@
+             weather.follow(engineView->terrainCenter());
+             const auto listener = engineView->audioListener();
+             audio.setListener(listener);
+-            audio.setBackgroundDriving((!baseline || avatarOptions.liveEntry) &&
+-                                       engineView->drivingTruck() && !paused && !failed);
+             const auto weatherNow = weather.sample();
+             if (weatherNow.valid) {
+                 engineView->setWeather(weatherNow);
+@@ -1889,7 +1887,7 @@
+                 const auto road = engineView->baselineFrame();
+                 std::printf("baseline,%.6f,%.3f,%.6f,%.6f,%.6f,%.6f,%llu,%.1f,%.6f,%.6f,%.6f,%.6f,"
+                             "%llu,%.1f,%.3f,%d,%.6f,%zu,%llu,%d,%llu,%.6f,%.0f,%d,%s,%.9f,%.9g,%.9g,%.9g,%.9g,%zu,"
+-                            "%llu,%llu,%llu,%llu,%.6f,%.6f,%s\n",
++                            "%llu,%llu,%llu,%llu,%.6f,%s\n",
+                     wall,1000*frameTime_s,stand.simulated_s,stand.skipped_s,stand.backlog_s,stand.busy_s,
+                     static_cast<unsigned long long>(stand.steps),engine.getCranckshaftRPM(),
+                     road.roadSim_s,road.roadSkipped_s,road.roadBacklog_s,road.roadBusy_s,
+@@ -1901,7 +1899,7 @@
+                     road.vertical_Ns,road.roll_Nms,road.output_J,road.cells,
+                     static_cast<unsigned long long>(road.tick_us),static_cast<unsigned long long>(road.maxTick_us),
+                     static_cast<unsigned long long>(road.scaledSteps),static_cast<unsigned long long>(road.scaled_us),
+-                    road.resting_s,audio.replayedSeconds(),avatarOptions.liveEntry ? "live" : "protected");
++                    road.resting_s,avatarOptions.liveEntry ? "live" : "protected");
+                 recoveringFromStall=false;
+                 if (!injectedStall && wall>=(avatarOptions.liveEntry ? 3 : 44)) {
+                     injectedStall=recoveringFromStall=true;
+--- a/src/render/vulkan_engine_view.hpp
++++ b/src/render/vulkan_engine_view.hpp
+@@ -53,7 +53,6 @@
+     bool isOpen() const;
+     bool inMainMenu() const;
+     bool inFreeCamera() const;
+-    bool drivingTruck() const;
+     void inspect(engine_document::MeasuredAssembly drawing, bool resumeStand);
+     std::optional<std::filesystem::path> chooseEngineFile(bool save);
+     const WorkshopPower& workshopPower() const;
+--- a/src/render/vulkan_engine_view.cpp
++++ b/src/render/vulkan_engine_view.cpp
+@@ -5341,7 +5341,6 @@
+     impl->preloadTotal=total;
+ }
+ bool VulkanEngineView::inFreeCamera() const { return impl->freeCamera; }
+-bool VulkanEngineView::drivingTruck() const { return impl->scene.truck.driving; }
+ spatial::LaunchSound VulkanEngineView::launchSound() const {
+     const auto& t=impl->scene.truck;
+     if((!impl->scene.boat.aboard || !impl->scene.boat.ignition) && t.ignition && impl->scene.activeTruckVisible() && impl->scene.truckInFrame()) {
+--- a/tests/engine_scene_tests.cpp
++++ b/tests/engine_scene_tests.cpp
+@@ -1,7 +1,6 @@
+ #include "editor/engine_document.hpp"
+ #include "car/predictive_drive.hpp"
+ #include "audio/tire_sound.hpp"
+-#include "audio/stand_exhaust_loop.hpp"
+ #include <raylib.h>
+ #include "car/frame_pacing.hpp"
+ #include "car/traffic.hpp"
+@@ -1597,31 +1596,6 @@
+                 "Sleepers have lower, separate impacts between rail heads");
+     }
+     {
+-        StandExhaustLoop loop(.001);
+-        std::vector<float> main(40,1),other(40,-1);
+-        require(loop.process(main,other,3000,true)==0,"No invented exhaust during priming");
+-        main.assign(5,2);
+-        other.assign(5,-2);
+-        require(loop.process(main,other,3000,true)==40 && main.size()==45 && other.size()==45 &&
+-                main.front()==2 && other.front()==-2 && main[39]==1 && other[39]==-1 &&
+-                main[40]==2 && other[40]==-2,"Crossfade one full cycle and retain both fresh banks");
+-        main.assign(5,3);
+-        other.assign(5,-3);
+-        require(loop.process(main,other,1500,true)==0 && main.size()==5,
+-                "Replayed samples cannot become new engine history");
+-        for (int i=0;i<100;++i)
+-            require(loop.process(main,other,3000,false)==0 && main.size()==5,
+-                    "Do not repeat a cycle into a healthy queue");
+-        loop.clear();
+-        require(loop.process(main,other,3000,true)==0,"Leaving the cab must discard old exhaust");
+-        other.clear();
+-        main.assign(200,1);
+-        loop.process(main,other,3000,false);
+-        main.assign(4,2);
+-        require(loop.process(main,other,3000,true)==40 && other.empty(),"Single bank playback");
+-        require(loop.process(main,other,0,true)==0,"Stopped engine must not loop");
+-    }
+-    {
+         truck_view::FramePacing pacing;
+         float elapsed=0,sim=0;
+         for(int i=0;i<60;++i) {
+@@ -1647,16 +1621,11 @@
+         require(std::abs(starter.live(.2f)-.006f)<1e-6f,"Release must restore normal driving limits");
+         for(int i=0;i<20;++i) starter.observe(.010f,.004,.050f);
+         require(starter.live(.05f)==.05f,"A fast solver must be allowed to cover the full frame");
+-        starter.observe(.025f,.034,.025f);
+-        require(starter.live(.05f)==.05f,"One preempted frame must not discard the next grant");
+         const double skippedBefore=starter.skipped_s;
+         const float delayed=starter.live(.085f);
+         const float caught=starter.live(.025f);
+         require(std::abs(delayed+caught-.110f)<1e-6f && starter.skipped_s-skippedBefore<1e-6 && starter.deferred<1e-6f,
+                 "Repay a short presentation delay with the available spare capacity");
+-        for(int i=0;i<4;++i) starter.observe(.025f,.034,.025f);
+-        require(starter.live(.05f)<.012f && starter.skipped_s>skippedBefore,
+-                "Persistent overload must exhaust the bounded spare time and shed demand");
+     }
+     for(auto band:{scene_depth::floating,scene_depth::fixed}) {
+         float previous=0;
+--- a/tests/Measure-EngineBaseline.ps1
++++ b/tests/Measure-EngineBaseline.ps1
+@@ -6,17 +6,6 @@
+ $end = if ($LiveEntry) { 32 } else { 48 }
+ if ($frames.Count -lt 3 -or [double]$frames[-1].wall_s -lt $end) { throw 'Incomplete baseline trace' }
+ if ($LiveEntry -and !$PredictiveRoad) { throw 'Entry check requires -PredictiveRoad' }
+-$priorReplay = 0.
+-if ($frames[0].PSObject.Properties['stand_replay_s']) {
+-    foreach ($row in $frames) {
+-        $replay = [double]$row.stand_replay_s
+-        if ([string]::IsNullOrWhiteSpace($row.stand_replay_s) -or ![double]::IsFinite($replay) -or
+-            $replay -lt $priorReplay -or (!$LiveEntry -and $replay -ne 0)) {
+-            throw "Invalid stand audio replay at $($row.wall_s) s"
+-        }
+-        $priorReplay = $replay
+-    }
+-}
+ if (!$LiveEntry -and $frames[0].PSObject.Properties['road_policy'] -and
+     ($frames | Where-Object { $_.road_policy -ne 'protected' -or [double]$_.stand_skip_s -ne 0 -or
+         [double]$_.road_skip_s -ne 0 -or [double]$_.road_rest_s -ne 0 })) {
+@@ -109,8 +98,6 @@
+             LateFPS=$ms.Count/$wall; LateP95_ms=$ms[[Math]::Ceiling(.95*$ms.Count)-1]
+             LateSkipped_s=$priorSkip-[double]$late[0].road_skip_s
+             LateEngine_s=[double]$late[-1].road_busy_s-[double]$late[0].road_busy_s
+-            LateReplay_s=$priorReplay-[double]$late[0].stand_replay_s
+-            LateStand_s=[double]$late[-1].stand_sim_s-[double]$late[0].stand_sim_s
+             LateUnderruns=[long]$late[-1].underruns-[long]$late[0].underruns
+             PeakTraffic=($frames|Measure-Object traffic -Maximum).Maximum
+             FrameP95_ms=(@($frames.frame_ms | ForEach-Object { [double]$_ } | Sort-Object))[[Math]::Ceiling(.95*$frames.Count)-1]
+diff --git a/src/audio/stand_exhaust_loop.hpp b/src/audio/stand_exhaust_loop.hpp
+deleted file mode 100644
+--- a/src/audio/stand_exhaust_loop.hpp
++++ /dev/null
+@@ -1,47 +0,0 @@
+-#pragma once
+-#include <algorithm>
+-#include <cmath>
+-#include <vector>
+-
+-// Playback only. Insert one recent four-stroke exhaust cycle ahead of
+-// the incoming samples. Keep both banks in phase, and never cache a copy
+-// of a replayed sample. The recorder always sees the original pressure.
+-class StandExhaustLoop {
+-    std::vector<float> mainBank, otherBank;
+-    const double dt;
+-    const std::size_t capacity;
+-public:
+-    explicit StandExhaustLoop(double period)
+-        : dt(period), capacity(std::size_t(std::ceil(.12/period))) {}
+-
+-    void clear() { mainBank.clear(); otherBank.clear(); }
+-
+-    std::size_t process(std::vector<float>& main, std::vector<float>& other,
+-                        double rpm, bool needsAudio) {
+-        if (main.empty() || !(rpm>=1000 && rpm<=12000) ||
+-            (!other.empty() && other.size()!=main.size())) {
+-            clear();
+-            return 0;
+-        }
+-        if (!mainBank.empty() && otherBank.empty()!=other.empty()) clear();
+-        const auto period=std::size_t(std::round(120/(rpm*dt)));
+-        const auto extra=needsAudio && mainBank.size()>=period ? period : 0;
+-        const auto update=[&](std::vector<float>& bank,std::vector<float>& samples) {
+-            if (extra) {
+-                samples.insert(samples.begin(),bank.end()-extra,bank.end());
+-                // Crossfade from the new signal into its previous cycle.
+-                // The end already joins the untouched input at the seam.
+-                const auto fade=std::min({samples.size()-extra,extra,std::size_t(.003/dt)});
+-                for (std::size_t i=0;i<fade;++i)
+-                    samples[i]=std::lerp(samples[extra+i],samples[i],float(i)/float(fade));
+-            }
+-            const auto count=std::min(capacity,samples.size()-extra);
+-            if (bank.size()+count>2*capacity)
+-                bank.erase(bank.begin(),bank.end()-capacity);
+-            bank.insert(bank.end(),samples.end()-count,samples.end());
+-        };
+-        update(mainBank,main);
+-        if (!other.empty()) update(otherBank,other);
+-        return extra;
+-    }
+-};

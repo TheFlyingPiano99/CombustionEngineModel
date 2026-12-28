@@ -1,0 +1,623 @@
+--- a/src/engine/phase_history.hpp
++++ b/src/engine/phase_history.hpp
+@@ -30,8 +30,7 @@
+ public:
+     enum class Rejection { none, changed, speed, interval, inventory, pressure, field };
+     Rejection lastRejection{};
+-    static constexpr double sampleSpacing(double period) { return period/samples; }
+-    explicit PhaseHistory(double period) : frames(window), spacing(sampleSpacing(period)) {}
++    explicit PhaseHistory(double period) : frames(window), spacing(period/samples) {}
+     bool ready() const { return matches >= window; }
+     bool usingMean() const { return reduced; }
+     bool select(bool requested) {
+--- a/src/engine/engine_timeline.hpp
++++ b/src/engine/engine_timeline.hpp
+@@ -23,14 +23,9 @@
+     std::uint64_t steps{};
+     std::array<double,3> force_Ns{}, moment_Nms{};
+     double crank_Nms{}, shaft_Nms{}, propeller_Nms{}, thrust_Ns{}, work_J{};
+-    Time longestTick{}, scaledTime{};
+-    std::uint64_t scaledSteps{};
+     void add(const Exchange& b) {
+         elapsed += b.elapsed;
+         steps += b.steps;
+-        longestTick = std::max(longestTick,b.longestTick);
+-        scaledTime += b.scaledTime;
+-        scaledSteps += b.scaledSteps;
+         for (int i = 0; i < 3; ++i) {
+             force_Ns[i] += b.force_Ns[i];
+             moment_Nms[i] += b.moment_Nms[i];
+@@ -92,13 +87,6 @@
+     // original owner. Equal timestamps preserve submission order.
+     template<class Apply, class Step>
+     Exchange advanceTo(Lease lease, Time target, Apply&& apply, Step&& step) {
+-        return advanceTo(lease,target,apply,step,[]{return 1;});
+-    }
+-
+-    // Interactive engines may combine whole grid intervals. Keep the
+-    // original grid anchor when an event cuts through a longer step.
+-    template<class Apply, class Step, class Stride>
+-    Exchange advanceTo(Lease lease, Time target, Apply&& apply, Step&& step, Stride&& stride) {
+         require(lease);
+         if (target < horizon) throw std::invalid_argument("Engine time moved backwards");
+         Exchange result;
+@@ -108,26 +96,14 @@
+                 pending.pop_front();
+                 apply(input);
+             }
+-            auto limit = next;
+-            if (next-time == period && next <= target) {
+-                const int count = stride();
+-                if (count < 1) throw std::invalid_argument("Invalid physics stride");
+-                if (count > 1)
+-                    limit = time+period*std::min<Time::rep>(count,(target-time)/period);
+-            }
+-            const auto finish = pending.empty() ? limit : std::min(limit,pending.front().time);
++            const auto finish = pending.empty() ? next : std::min(next,pending.front().time);
+             if (finish > target) break;
+             const auto span = finish-time;
+             step(std::chrono::duration<double>(span).count(),result);
+             time = finish;
+-            if (time >= next) next = time == limit ? time+period : next+period*(1+(time-next)/period);
++            if (time == next) next += period;
+             result.elapsed += span;
+             ++result.steps;
+-            result.longestTick = std::max(result.longestTick,span);
+-            if (span > period) {
+-                result.scaledTime += span;
+-                ++result.scaledSteps;
+-            }
+         }
+         horizon = target;
+         return result;
+--- a/src/engine/timed_shaft.hpp
++++ b/src/engine/timed_shaft.hpp
+@@ -1,5 +1,5 @@
+ #pragma once
+-#include "engine/tick_budget.hpp"
++#include "engine/engine_timeline.hpp"
+ #include "engine/exhaust_stream.hpp"
+ #include "engine/shaft_cycle.hpp"
+ #include <optional>
+@@ -51,10 +51,6 @@
+         if (!automatic || simulated() != requested()) throw std::logic_error("Expected completed adaptive interval");
+         if (elapsed < Time{} || budget <= Time{} || interval <= Time{})
+             throw std::invalid_argument("Invalid mesh budget");
+-        if (timeline.interval()==TickBudget::base && active.controls.pump && active.controls.ignition &&
+-            !active.load.starter && shaft.speed_rad_s()>0)
+-            ticks.observe(elapsed,budget,interval,shaft.speed_rad_s(),4);
+-        else ticks.reset();
+         const bool demand = elapsed > budget && active.controls.pump && active.controls.ignition &&
+                             shaft.speed_rad_s() > 0 && shaft.ductCells() > shaft.minimumDuctCells();
+         const bool spare = meshLevel && elapsed < budget*4/5;
+@@ -137,8 +133,7 @@
+                 if (active.air != input.air || active.pitchOffset_rad != input.pitchOffset_rad ||
+                     active.controls != input.controls || active.load.airSpeed_m_s != input.load.airSpeed_m_s ||
+                     active.inflow_m_s != input.inflow_m_s || active.holdSpeed != input.holdSpeed ||
+-                    active.load.output_Nm != input.load.output_Nm || active.load.drive_Nm != input.load.drive_Nm ||
+-                    active.load.starter != input.load.starter) {
++                    active.load.output_Nm != input.load.output_Nm || active.load.drive_Nm != input.load.drive_Nm) {
+                     restoreMesh();
+                     shaft.resetHistory();
+                 }
+@@ -178,7 +173,7 @@
+                     ++stats.rejections;
+                     restoreMesh();
+                 }
+-                if (automatic && shaft.speed_rad_s() <= 0) restoreMesh();
++                if (meshLevel && shaft.speed_rad_s() <= 0) restoreMesh();
+                 if (prop) prop->advance(T(dt));
+                 // The load convention in ShaftCycle is positive resistance.
+                 // Exchange reports signed impulses applied to the engine.
+@@ -196,7 +191,7 @@
+                     previous = current;
+                     previousMass = mass;
+                 }
+-            },[this] { return tickStride(); });
++            });
+     }
+ private:
+     Shaft shaft;
+@@ -204,19 +199,6 @@
+     Timeline<Input> timeline;
+     T originalSpacing;
+     Time sustained{};
+-    TickBudget ticks;
+-    int tickStride() const {
+-        const int stride = ticks.stride();
+-        if (stride == 1 || active.holdSpeed) return stride;
+-        // A free shaft drifts relative to the time grid. End at the first
+-        // base tick past each predicted phase sample so successive cycles
+-        // compare pressures at nearly the same angle, even during replay.
+-        const double spacing = PhaseHistory<T>::sampleSpacing(shaft.period_rad());
+-        const double phase = shaft.charge().angle()/spacing;
+-        const double remaining = (std::floor(phase)+1-phase)*spacing;
+-        const double delta = shaft.speed_rad_s()*std::chrono::duration<double>(TickBudget::base).count();
+-        return remaining < stride*delta ? std::max(1,int(std::ceil(remaining/delta))) : stride;
+-    }
+     std::size_t meshLevel{};
+     void setMeshLevel(std::size_t level) {
+         if (level) shaft.remesh(originalSpacing*T(40)/T(38),level-1);
+@@ -224,7 +206,7 @@
+         meshLevel = level;
+         sustained = {};
+     }
+-    void restoreMesh() { setMeshLevel(0); ticks.reset(); }
++    void restoreMesh() { setMeshLevel(0); }
+     bool automatic{};
+     double refreshAngle{};
+     Statistics stats{};
+--- a/src/car/predictive_drive.hpp
++++ b/src/car/predictive_drive.hpp
+@@ -1,10 +1,10 @@
+ #pragma once
+-#include "engine/tick_budget.hpp"
++#include "engine/engine_timeline.hpp"
+ #include "engine/shaft_cycle.hpp"
+ 
+ namespace cycle {
+ // Cold road installation. The chassis owns the tyres and gearing decisions.
+-// One engine owns the crank, reflected wheel speed and electrics.
++// One fixed-grid engine owns the crank, reflected wheel speed and electrics.
+ class PredictiveDrive {
+     using Shaft = ShaftCycle<float>;
+     struct Input {
+@@ -16,8 +16,6 @@
+     Shaft shaft;
+     EngineBlock<double> block;
+     Timeline<Input> clock;
+-    TickBudget ticks;
+-    bool interactive;
+     Lease lease;
+     std::optional<Atmosphere> air;
+     double wind{};
+@@ -28,14 +26,12 @@
+     Exchange total;
+     double clutchHeat_J{};
+     bool locked{};
+-    Time lastTick{};
+-    explicit PredictiveDrive(engine_document::Document doc, const MassProperties<float>& mass,
+-                             bool scaleTicks = true)
++    explicit PredictiveDrive(engine_document::Document doc, const MassProperties<float>& mass)
+         : drawing(std::move(doc)), shaft(drawing,.025f,0,false),
+           block({mass.mass_kg,{mass.momentOfInertia_kgm2[0],mass.momentOfInertia_kgm2[1],
+                               mass.momentOfInertia_kgm2[2]},
+                  drawing.block.mountFrequency_Hz,drawing.block.mountDampingRatio}),
+-          interactive(scaleTicks),lease(clock.handoff(clock.owner(),Owner::vehicle)) {
++          lease(clock.handoff(clock.owner(),Owner::vehicle)) {
+         if (!drawing.diesel || drawing.blower || !drawing.starter || drawing.inertiaStarter)
+             throw std::invalid_argument("Road test requires a direct-start naturally aspirated diesel");
+         circuit().setGroundPower(false);
+@@ -62,8 +58,6 @@
+                      double ratio, double inertia, double clutch) {
+         if (duration <= Time{} || duration % clock.interval() != Time{})
+             throw std::invalid_argument("Road interval must cover whole engine ticks");
+-        using Clock = std::chrono::steady_clock;
+-        const auto started = Clock::now();
+         const auto start = clock.simulated();
+         const auto before = shaft.charge().exhaust().discharged_kg;
+         const bool fire = command.ignition.value();
+@@ -76,12 +70,6 @@
+         const bool pump = fire && shaft.charge().angle()-drawing.crankAngle_rad >= shaft.period_rad();
+         const Input input{{command.crank_Nm.value(),-torque,wind,command.starter.value()},
+                           {command.throttle.value(),1,fire,pump,0,fire},torque-clutch*ratio};
+-        const bool eligible = interactive && !input.load.starter && (!fire || pump) &&
+-                              shaft.speed_rad_s() > 0;
+-        if (!eligible || active.controls.ignition != fire || active.load.starter != input.load.starter ||
+-            locked != shaft.outputConnected() || (locked && ratio != shaft.outputRatio()) ||
+-            (active.controls.throttle==0) != (input.controls.throttle==0))
+-            ticks.reset();
+         clock.submit(lease,start,input);
+         const auto result = clock.advanceTo(lease,start+duration,[&](Input in) {
+             active = in;
+@@ -105,15 +93,11 @@
+             out.crank_Nms += dt*active.load.drive_Nm;
+             out.shaft_Nms -= dt*active.load.output_Nm;
+             out.work_J += work.output_J;
+-        },[&]{ return ticks.stride(); });
+-        lastTick = result.longestTick;
++        });
+         total.add(result);
+         const auto after = shaft.charge().exhaust().discharged_kg;
+         for (int i=0; i<2; ++i)
+             flow[i] = float((after[i]-before[i])/std::chrono::duration<double>(duration).count());
+-        if (eligible && shaft.speed_rad_s()>0)
+-            ticks.observe(std::chrono::duration_cast<Time>(Clock::now()-started),duration,duration,shaft.speed_rad_s());
+-        else ticks.reset();
+         return result;
+     }
+ };
+--- a/src/render/vulkan_engine_view.hpp
++++ b/src/render/vulkan_engine_view.hpp
+@@ -42,7 +42,6 @@
+         bool predictive;
+         double fuel_kg,roll_rad,vertical_Ns,roll_Nms,output_J;
+         std::size_t cells;
+-        std::uint64_t tick_us, maxTick_us, scaledSteps, scaled_us;
+     };
+     BaselineFrame baselineFrame() const;
+     std::uint64_t presentedFrames() const;
+--- a/src/render/vulkan_engine_view.cpp
++++ b/src/render/vulkan_engine_view.cpp
+@@ -5191,11 +5191,7 @@
+             t.rpm,t.speed,t.driving,drive!=nullptr,drive ? drive->state().tank_kg() : t.fuel,
+             t.mount.orientation_rad[0],drive ? drive->total.force_Ns[2] : 0,
+             drive ? drive->total.moment_Nms[0] : 0,drive ? drive->total.work_J : 0,
+-            drive ? drive->state().ductCells() : 0,
+-            drive ? std::uint64_t(drive->lastTick.count()/1000) : 0,
+-            drive ? std::uint64_t(drive->total.longestTick.count()/1000) : 0,
+-            drive ? drive->total.scaledSteps : 0,
+-            drive ? std::uint64_t(drive->total.scaledTime.count()/1000) : 0};
++            drive ? drive->state().ductCells() : 0};
+ }
+ void VulkanEngineView::fitBoat(const engine_document::BasicDocument<float>& document) {
+     impl->scene.boat.install(document);
+--- a/src/app/main.cpp
++++ b/src/app/main.cpp
+@@ -1057,8 +1057,7 @@
+             "stand_busy_s,stand_steps,stand_rpm,road_sim_s,road_skip_s,road_backlog_s,road_busy_s,"
+             "road_steps,road_rpm,speed_m_s,driving,airflow_s,traffic,terrain_revision,audio_open,underruns,"
+             "sample_wall_s,audio_rate_Hz,after_stall,road_solver,road_fuel_kg,road_mount_roll_rad,"
+-            "road_vertical_Ns,road_roll_Nms,road_output_J,road_cells,road_tick_us,road_max_tick_us,"
+-            "road_scaled_steps,road_scaled_us");
++            "road_vertical_Ns,road_roll_Nms,road_output_J,road_cells");
+         while (engineView->isOpen()) {
+ #else
+         while (gui.isOpen()) {
+@@ -1853,8 +1852,7 @@
+                     std::chrono::steady_clock::now()-baselineStart).count();
+                 const auto road = engineView->baselineFrame();
+                 std::printf("baseline,%.6f,%.3f,%.6f,%.6f,%.6f,%.6f,%llu,%.1f,%.6f,%.6f,%.6f,%.6f,"
+-                            "%llu,%.1f,%.3f,%d,%.6f,%zu,%llu,%d,%llu,%.6f,%.0f,%d,%s,%.9f,%.9g,%.9g,%.9g,%.9g,%zu,"
+-                            "%llu,%llu,%llu,%llu\n",
++                            "%llu,%.1f,%.3f,%d,%.6f,%zu,%llu,%d,%llu,%.6f,%.0f,%d,%s,%.9f,%.9g,%.9g,%.9g,%.9g,%zu\n",
+                     wall,1000*frameTime_s,stand.simulated_s,stand.skipped_s,stand.backlog_s,stand.busy_s,
+                     static_cast<unsigned long long>(stand.steps),engine.getCranckshaftRPM(),
+                     road.roadSim_s,road.roadSkipped_s,road.roadBacklog_s,road.roadBusy_s,
+@@ -1863,9 +1861,7 @@
+                     int(audio.isPlaybackAvailable()),static_cast<unsigned long long>(AudioOutput::underruns()),
+                     sampleWall,1./samplePeriod_s,int(recoveringFromStall),
+                     road.predictive ? "predictive" : "legacy",road.fuel_kg,road.roll_rad,
+-                    road.vertical_Ns,road.roll_Nms,road.output_J,road.cells,
+-                    static_cast<unsigned long long>(road.tick_us),static_cast<unsigned long long>(road.maxTick_us),
+-                    static_cast<unsigned long long>(road.scaledSteps),static_cast<unsigned long long>(road.scaled_us));
++                    road.vertical_Ns,road.roll_Nms,road.output_J,road.cells);
+                 recoveringFromStall=false;
+                 if (!injectedStall && wall>=44) {
+                     injectedStall=recoveringFromStall=true;
+--- a/src/app/flight_rig.hpp
++++ b/src/app/flight_rig.hpp
+@@ -97,7 +97,7 @@
+     std::printf("Flight load rig gas precision %zu bits\n",8*sizeof(T));
+     std::printf("rig,frame,engine,time_ms,altitude_m,pressure_kPa,inflow_m_s,pitch_rad,throttle,ignition,"
+                 "rpm,propeller_Nms,thrust_Ns,absorbed_J,metered_mg,worker_us,protected_deficit_us,presents%s\n",
+-                adaptive ? ",replayed_us,entries,refreshes,rejections,wall_updates_1,duct_cells,tick_us,steps" : "");
++                adaptive ? ",replayed_us,entries,refreshes,rejections,wall_updates_1,duct_cells" : "");
+     const auto first = view.presentedFrames();
+     constexpr auto dt = 2ms;
+     const int steady = cruise ? 1250 : 12;
+@@ -131,9 +131,7 @@
+             const auto& x = loads[i];
+             const auto& in = inputs[i];
+             const double fuel = (m.state().charge().totals.metered_kg-before[i])*1e6;
+-            if (m.simulated() != at+dt || x.elapsed != dt || !x.steps ||
+-                x.scaledTime+20us*(x.steps-x.scaledSteps) != dt ||
+-                (!adaptive && (x.steps != 100 || m.averaged() != 0ns)) ||
++            if (m.simulated() != at+dt || x.elapsed != dt || x.steps != 100 || (!adaptive && m.averaged() != 0ns) ||
+                 !std::isfinite(x.work_J+x.propeller_Nms+x.thrust_Ns+fuel) ||
+                 (!in.controls.ignition && fuel != 0))
+                 throw std::runtime_error("Invalid flight load rig interval");
+@@ -145,10 +143,9 @@
+                         static_cast<unsigned long long>(view.presentedFrames()-first));
+             if (adaptive) {
+                 const auto& stats = m.replayStats();
+-                std::printf(",%.3f,%u,%u,%u,%llu,%zu,%lld,%llu",m.averaged().count()*.001,stats.entries,
++                std::printf(",%.3f,%u,%u,%u,%llu,%zu",m.averaged().count()*.001,stats.entries,
+                             stats.refreshes,stats.rejections,m.state().charge().cylinder(0).wall.updates(),
+-                            m.state().ductCells(),static_cast<long long>(x.longestTick.count()/1000),
+-                            static_cast<unsigned long long>(x.steps));
++                            m.state().ductCells());
+             }
+             std::putchar('\n');
+         }
+--- a/tests/engine_scene_tests.cpp
++++ b/tests/engine_scene_tests.cpp
+@@ -1126,7 +1126,7 @@
+                 "Shock overload parts the line once and opens the motor circuit");
+     }
+ 
+-    void checkPredictiveTruck(const std::filesystem::path& file,bool fixed=false) {
++    void checkPredictiveTruck(const std::filesystem::path& file) {
+         using namespace std::chrono_literals;
+         const auto pavement=[](float,float){return Car::Ground{0,0,true};};
+         {
+@@ -1153,7 +1153,7 @@
+         }
+         for(bool tow:{false,true}) {
+             Car t;
+-            t.install(file,{},fixed ? Car::Physics::predictiveRoadFixed : Car::Physics::predictiveRoad);
++            t.install(file,{},Car::Physics::predictiveRoad);
+             t.heading=t.x=0;
+             t.measureEngine=true;
+             const auto& drive=*t.roadDrive();
+@@ -1175,12 +1175,6 @@
+                 keys.shift=keys.park ? 1 : 0;
+                 keys.throttle=i>=1000 ? .75f : 0.f;
+                 t.advance(.002f,keys,pavement);
+-                const auto steps=drive.total.steps-before.steps;
+-                require(drive.total.elapsed-before.elapsed==2ms &&
+-                        steps*drive.lastTick==2ms && drive.lastTick>=20us && drive.lastTick<=200us,
+-                        "A scaled engine step crossed a chassis boundary");
+-                if(fixed || i==0 || (!tow && (i<300 || i==1000)))
+-                    require(steps==100,"Qualification, initial cranking and throttle changes must stay on the base tick");
+                 peakRoll=std::max(peakRoll,std::abs(double(t.mount.orientation_rad[0])));
+                 peakPitch=std::max(peakPitch,std::abs(double(t.mount.orientation_rad[1])));
+                 peakForce=std::max(peakForce,std::abs(drive.total.force_Ns[2]-before.force_Ns[2])/.002);
+@@ -1194,13 +1188,9 @@
+                      <<','<<t.rpm<<','<<t.speed<<','<<t.x<<','<<cold-drive.state().tank_kg()
+                      <<','<<peakRoll<<','<<peakPitch<<','<<peakForce<<','<<peakTorque
+                      <<','<<drive.total.work_J<<','<<drive.locked<<','<<t.exhaust<<std::endl;
+-            std::cout<<"road_ticks,"<<(fixed?"fixed":"interactive")<<','<<(tow?"tow":"drive")<<','
+-                     <<drive.total.longestTick.count()/1000<<','<<drive.total.scaledSteps<<','
+-                     <<drive.total.scaledTime.count()/1000<<std::endl;
+-            require(t.engine->getSimulatedTime_s()==0 && drive.total.elapsed==count*2ms &&
+-                    drive.total.steps==t.engineSteps &&
+-                    drive.total.scaledTime+(drive.total.steps-drive.total.scaledSteps)*20us==drive.total.elapsed,
+-                    "Only the predictive engine must advance and every microsecond must be accounted for");
++            require(t.engine->getSimulatedTime_s()==0 && t.engineSteps==count*100 &&
++                    drive.total.elapsed==count*2ms && drive.total.steps==t.engineSteps,
++                    "Only the predictive engine must advance, with 100 ticks per chassis step");
+             require(peakRoll>0 && peakPitch<peakRoll && peakForce>0 && peakTorque>0 && std::isfinite(t.body.roll) &&
+                     t.mount.orientation_rad==drive.pose().orientation_rad &&
+                     t.mount.position_m==drive.pose().position_m,"Truck must receive the moving block and loads");
+@@ -1495,10 +1485,8 @@
+ }
+ 
+ int main(int argc, char** argv) try {
+-    if(argc==3 && (std::string_view(argv[2])=="--predictive-road" ||
+-                   std::string_view(argv[2])=="--predictive-road-fixed")) {
+-        checkPredictiveTruck(std::filesystem::path(argv[1])/Car::stockDrawing,
+-                             std::string_view(argv[2])=="--predictive-road-fixed");
++    if(argc==3 && std::string_view(argv[2])=="--predictive-road") {
++        checkPredictiveTruck(std::filesystem::path(argv[1])/Car::stockDrawing);
+         return 0;
+     }
+     checkTireSounds(std::filesystem::path(argv[1]).parent_path()/"assets"/"ambience"/"tires");
+--- a/tests/engine_replay_tests.cpp
++++ b/tests/engine_replay_tests.cpp
+@@ -1834,50 +1834,7 @@
+         throw std::runtime_error("Scheduled overload lost work, heat or simulation time");
+ }
+ 
+-void checkTickBudget() {
+-    using namespace cycle;
+-    using namespace std::chrono_literals;
+-    TickBudget ticks;
+-    for (int expected : {2,4,5,10}) {
+-        const auto initial=ticks.stride();
+-        for (int i=0; i<29; ++i) ticks.observe(3ms,2ms,2ms,180);
+-        if (ticks.stride()!=initial) throw std::runtime_error("Premature tick increase");
+-        ticks.observe(3ms,2ms,2ms,180);
+-        if (ticks.stride()!=expected) throw std::runtime_error("Overload did not increase tick");
+-    }
+-    for (int i=0; i<60; ++i) ticks.observe(1800us,2ms,2ms,180);
+-    if (ticks.stride()!=10) throw std::runtime_error("Tick changed in dead band");
+-    auto fast=ticks;
+-    fast.observe(3ms,2ms,2ms,400);
+-    if (fast.stride()!=5) throw std::runtime_error("Crank angle bound ignored");
+-    for (int expected : {5,4,2,1}) {
+-        for (int i=0; i<30; ++i) ticks.observe(1ms,2ms,2ms,180);
+-        if (ticks.stride()!=expected) throw std::runtime_error("Spare capacity did not refine tick");
+-    }
+-    Timeline<int> clock;
+-    auto lease=clock.owner();
+-    clock.submit(lease,57us,1);
+-    clock.submit(lease,57us,2);
+-    int control=0;
+-    Time at{};
+-    const auto advance=[&](Time target) {
+-        return clock.advanceTo(lease,target,[&](int value) {
+-            if (at!=57us || value!=control+1) throw std::runtime_error("Tick lost an ordered control");
+-            control=value;
+-        },[&](double dt,Exchange&) {
+-            at+=std::chrono::round<Time>(std::chrono::duration<double>(dt));
+-        },[&]{ return control ? 1 : 10; });
+-    };
+-    const auto first=advance(199us);
+-    lease=clock.handoff(lease,Owner::vehicle);
+-    const auto last=advance(2ms);
+-    if (control!=2 || first.longestTick!=57us || first.elapsed!=180us || last.longestTick!=20us ||
+-        first.elapsed+last.elapsed!=2ms || at!=2ms || clock.simulated()!=at)
+-        throw std::runtime_error("Adaptive clock shifted an event or discarded fractional time");
+-}
+-
+ void checkAdaptive(const std::filesystem::path& dir, bool mesh = false) {
+-    checkTickBudget();
+     using namespace cycle;
+     using namespace std::chrono_literals;
+     using Motor = TimedShaft<>;
+@@ -1896,25 +1853,6 @@
+     const auto plan = scheduler.plan(requests,0ns,2ms,2ms,2);
+     if (plan.protectedCount != 2 || plan.modes[0] != Mode::adaptive || plan.modes[1] != Mode::full)
+         throw std::runtime_error("Adaptive scheduling lost protection or coupled integration");
+-
+-    // At variable speed, keep the 80 us ceiling but shorten individual
+-    // ticks to sample the same phase on successive revolutions.
+-    {
+-        auto freeShaft = motor;
+-        auto freeInput = input;
+-        freeInput.holdSpeed = false;
+-        freeShaft.submit(lease,0ns,freeInput);
+-        freeShaft.adaptive(lease);
+-        Exchange trace;
+-        for (int i=1; i<=70; ++i) {
+-            const auto part = freeShaft.advanceTo(lease,i*2ms);
+-            if (i>60) trace.add(part);
+-            freeShaft.meshBudget(lease,3ms,2ms,2ms);
+-        }
+-        if (trace.elapsed!=20ms || trace.longestTick!=80us || trace.steps<=250 || trace.steps>=500 ||
+-            trace.scaledTime+20us*(trace.steps-trace.scaledSteps)!=trace.elapsed)
+-            throw std::runtime_error("Free shaft lost phase sampling or skipped time");
+-    }
+ 
+     using Clock = std::chrono::steady_clock;
+     std::array<double,3> ms{};
+@@ -1991,15 +1929,12 @@
+         auto cut = input;
+         cut.controls = {0,0,false,false};
+         cutoff.submit(lease,cutoff.simulated()+57us,cut);
+-        const auto split=cutoff.advanceTo(lease,cutoff.simulated()+100us);
+-        if (cutoff.state().ductCells()!=180 || split.longestTick!=57us || split.steps!=4 ||
+-            cutoff.advanceTo(lease,cutoff.simulated()+2ms).steps!=100)
+-            throw std::runtime_error("Cutoff failed to restore base tick and full ducts at the event");
++        cutoff.advanceTo(lease,cutoff.simulated()+100us);
++        if (cutoff.state().ductCells() != 180) throw std::runtime_error("Cutoff left coarse ducts");
+         for (std::size_t j=levels.size()-1; j>0; --j) dwell(1ms,levels[j-1]);
+         auto strict = motor;
+-        const auto qualified=EngineScheduler::runMotor(strict,lease,Mode::full,now+2ms);
+-        if (qualified.steps!=100 || strict.averaged()!=motor.averaged() ||
+-            strict.state().usingAverage() || strict.state().ductCells()!=180)
++        EngineScheduler::runMotor(strict,lease,Mode::full,now+2ms);
++        if (strict.averaged() != motor.averaged() || strict.state().usingAverage() || strict.state().ductCells()!=180)
+             throw std::runtime_error("Explicit full mode continued replay");
+         auto moved = motor;
+         moved.handoff(lease,Owner::vehicle);
+--- a/tests/Measure-EngineBaseline.ps1
++++ b/tests/Measure-EngineBaseline.ps1
+@@ -10,27 +10,10 @@
+ if ($PredictiveRoad) {
+     if ($HistoricalDiscard) { throw 'Predictive road tests require the current clock' }
+     $cells = [int]$frames[0].road_cells
+-    $variable = $null -ne $frames[0].PSObject.Properties['road_scaled_us']
+-    $previousSteps = $previousScaled = $previousTime = $previousMax = 0L
+     foreach ($row in $frames) {
+-        $count = [long]$row.road_steps
+-        $scaled = [long]$row.road_scaled_steps
+-        $duration = [long]$row.road_scaled_us
+-        $newSteps = $scaled - $previousScaled
+-        $advanced = $duration - $previousTime
+-        if ($variable -and ($newSteps -lt 0 -or $newSteps -gt ($count-$previousSteps) -or
+-            $advanced -lt (40*$newSteps) -or $advanced -gt (200*$newSteps) -or
+-            [long]$row.road_tick_us -notin 0,20,40,80,100,200 -or
+-            [long]$row.road_max_tick_us -notin 0,20,40,80,100,200 -or
+-            [long]$row.road_max_tick_us -lt $previousMax -or
+-            [long]$row.road_max_tick_us -lt [long]$row.road_tick_us -or
+-            (($count -eq 0) -ne ([long]$row.road_tick_us -eq 0)))) {
+-            throw "Invalid road tick accounting at $($row.wall_s) s"
+-        }
+-        $previousSteps,$previousScaled,$previousTime,$previousMax = $count,$scaled,$duration,[long]$row.road_max_tick_us
+         if ($row.road_solver -ne 'predictive' -or $cells -le 0 -or [int]$row.road_cells -ne $cells -or
+             [double]$row.road_skip_s -ne 0 -or
+-            [Math]::Abs((($count-$scaled)*20+$duration)*1e-6 - [double]$row.road_sim_s) -gt .000001) {
++            [Math]::Abs([long]$row.road_steps * .00002 - [double]$row.road_sim_s) -gt .000001) {
+             throw "Unexpected truck solver, mesh or clock at $($row.wall_s) s"
+         }
+         foreach ($field in 'road_fuel_kg','road_mount_roll_rad','road_vertical_Ns','road_roll_Nms','road_output_J') {
+@@ -110,11 +93,6 @@
+     if ($PredictiveRoad) {
+         $result.Solver = if ($Engine -eq 'road') { 'predictive' } else { 'legacy' }
+         $result.RoadCells = $cells
+-        if ($variable) {
+-            $result.RoadPeakTick_us = ($rows | Measure-Object -Property road_tick_us -Maximum).Maximum
+-            $result.RoadScaled_s = ([long]$last.road_scaled_us - [long]$first.road_scaled_us)*1e-6
+-            $result.RoadSteps = [long]$last.road_steps - [long]$first.road_steps
+-        }
+         $result.RoadFuelUsed_kg = [double]$first.road_fuel_kg - [double]$last.road_fuel_kg
+         $result.RoadOutput_J = [double]$last.road_output_J - [double]$first.road_output_J
+         $result.RoadVertical_Ns = [double]$last.road_vertical_Ns - [double]$first.road_vertical_Ns
+--- a/tests/Measure-FlightRig.ps1
++++ b/tests/Measure-FlightRig.ps1
+@@ -36,11 +36,6 @@
+     for ($i = 0; $i -lt 4; ++$i) {
+         $r = $rows[4*$n+$i]
+         $cut = $stage -eq 2 -and $i -eq 1
+-        if ($null -ne $r.tick_us -and ([int]$r.tick_us -notin 20,40,60,80 -or
+-            [int]$r.steps -lt (2000/[int]$r.tick_us) -or [int]$r.steps -gt 100 -or
+-            (($n -lt 30 -or $stage -gt 0) -and [int]$r.tick_us -ne 20))) {
+-            throw "Unexpected physics tick on engine $($r.engine) at frame $n"
+-        }
+         if ($null -ne $r.duct_cells -and ([int]$r.duct_cells -notin 48,60,72,96,120,144,168,180 -or
+             (($n -lt 30 -or $stage -gt 0) -and [int]$r.duct_cells -ne 180))) {
+             throw "Unexpected duct resolution on engine $($r.engine) at frame $n"
+@@ -80,11 +75,6 @@
+         [int]$shaft[-25].presents -le 0 -or [int]$shaft[-13].presents -le [int]$shaft[-25].presents -or
+         [int]$shaft[-1].presents -le [int]$shaft[-13].presents) { throw 'An air or display stage was skipped' }
+     $result = [ordered]@{ Engine = $id; FramesPresented = $last; Misses = $misses }
+-    if ($null -ne $tail[-1].tick_us) {
+-        $result.MaxTick_us = ($shaft | Measure-Object -Property tick_us -Maximum).Maximum
+-        $result.Steps = ($shaft | Measure-Object -Property steps -Sum).Sum
+-        $result.ScaledFrames = @($shaft | Where-Object { [int]$_.tick_us -gt 20 }).Count
+-    }
+     if ($null -ne $tail[-1].duct_cells) {
+         $result.MinimumCells = ($shaft | Measure-Object -Property duct_cells -Minimum).Minimum
+         $result.CoarseFrames = @($shaft | Where-Object { [int]$_.duct_cells -lt 180 }).Count
+diff --git a/src/engine/tick_budget.hpp b/src/engine/tick_budget.hpp
+deleted file mode 100644
+--- a/src/engine/tick_budget.hpp
++++ /dev/null
+@@ -1,40 +0,0 @@
+-#pragma once
+-#include "engine/engine_timeline.hpp"
+-#include <cmath>
+-#include <numbers>
+-
+-namespace cycle {
+-// Measured cost is supplied by the host. Dwell is in simulation time.
+-// Each level divides a 2 ms coupling window on the 20 us engine grid.
+-class TickBudget {
+-    static constexpr std::array levels{1,2,4,5,10};
+-    std::size_t level{};
+-    Time sustained{};
+-public:
+-    static constexpr Time base = std::chrono::microseconds(20);
+-    void reset() { level = 0; sustained = {}; }
+-    int stride() const { return levels[level]; }
+-
+-    void observe(Time cost, Time budget, Time elapsed, double omega, int maximum = 10) {
+-        if (cost < Time{} || budget <= Time{} || elapsed <= Time{} || !std::isfinite(omega))
+-            throw std::invalid_argument("Invalid engine tick budget");
+-        constexpr auto dwell = std::chrono::milliseconds(60);
+-        // Bound predicted crank travel at the current speed. The cycle
+-        // schedule still splits at every valve, spark and injection edge.
+-        const auto allowed = [&](int n) {
+-            return n <= maximum && std::abs(omega)*n*std::chrono::duration<double>(base).count()
+-                                   <= 2.5*std::numbers::pi/180;
+-        };
+-        if (level && !allowed(stride())) {
+-            do { --level; } while (level && !allowed(stride()));
+-            sustained = {};
+-        } else if (cost > budget && level+1 < levels.size() && allowed(levels[level+1])) {
+-            sustained = std::max(Time{},sustained)+elapsed;
+-            if (sustained >= dwell) { ++level; sustained = {}; }
+-        } else if (level && cost < budget*4/5) {
+-            sustained = std::min(Time{},sustained)-elapsed;
+-            if (sustained <= -dwell) { --level; sustained = {}; }
+-        } else sustained = {};
+-    }
+-};
+-}
+--- a/src/car/car.hpp
++++ b/src/car/car.hpp
+@@ -124,7 +124,7 @@
+     std::array<std::size_t,2> outlets{};
+     std::array<std::array<float,3>,2> collectors{};
+     bool nearBay() const { return std::hypot(x-homeX,y-homeY)<9 && std::hypot(speed,sway)<.6f; }
+-    enum class Physics { legacy, predictiveRoad, predictiveRoadFixed };
++    enum class Physics { legacy, predictiveRoad };
+     void install(const std::filesystem::path& file,garage::Livery finish={},Physics physics=Physics::legacy);
+     const cycle::PredictiveDrive* roadDrive() const { return predictive.get(); }
+     void configureChassis(garage::Livery finish);
+--- a/src/car/car.inl
++++ b/src/car/car.inl
+@@ -124,9 +124,8 @@
+     battery=engine->getElectricalStatus()->batteryCharge;
+     settle(0);
+     park();
+-    if(physics!=Physics::legacy)
+-        predictive.reset(new cycle::PredictiveDrive(std::move(doc),*engine->getBlockMassProperties(),
+-                                                   physics==Physics::predictiveRoad));
++    if(physics==Physics::predictiveRoad)
++        predictive.reset(new cycle::PredictiveDrive(std::move(doc),*engine->getBlockMassProperties()));
+ }
+ 
+ Winch::End Car::anchor(Vec3 point) const {

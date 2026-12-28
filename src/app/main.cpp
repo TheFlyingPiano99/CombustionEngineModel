@@ -15,10 +15,13 @@
 #include <string>
 #include <vector>
 #include "engine/combustion_engine.hpp"
+#include "engine/scene_playback.hpp"
 #include "airflow/CFD_simulation.hpp"
 #include "audio/exhaust_audio_pump.hpp"
 #include "editor/engine_editor_panel.hpp"
 #include "editor/engine_document.hpp"
+#include "engine/mounted_drive.hpp"
+#include "common/frame_monitor.hpp"
 #include "editor/engine_dialog.hpp"
 #include "ui/gui.hpp"
 #include "app/propeller_controls.hpp"
@@ -30,6 +33,8 @@
 #include "workshop/test_stand.hpp"
 #ifdef ENGINE_VULKAN_VIEW
 #include "render/vulkan_engine_view.hpp"
+#include "app/flight_rig.hpp"
+#include "app/single_flight_rig.hpp"
 #include "workshop/launch_hull.hpp"
 #include "audio/workshop_radio.hpp"
 #include "audio/radio_http.hpp"
@@ -327,10 +332,6 @@ namespace {
 
 
 namespace {
-    // The work thread steps one sample period, stretched up to 30 us when the machine cannot keep up in real
-    // time (the V12 on a busy CPU); a simulation slower than real time would starve the exhaust sound.
-    constexpr float workMaxStretchedStep_s = 3e-5f;
-    constexpr float workCatchUp_s = 0.02f;
     constexpr double flowAveragingTime_s = 0.25;
     constexpr float displaySmoothingTime_s = 0.3f;         // damping of the pulsating pressure/temperature readouts
     constexpr float overspeedAveragingTime_s = 0.25f;       // of simulated time
@@ -353,22 +354,27 @@ namespace {
         createAirflow couples its propeller to the air. Changes that no longer fit are dropped and reported.
     */
     Engine createEngine(const EngineProfile& profile, engine_editor::Panel& editor, double samplePeriod_s,
-                        std::string* status = nullptr) {
-        auto [engine, dropped] = editor.build<Engine>([&](const auto& design) {
-            return profile.assemble(design);
-        });
+                        std::string* status = nullptr, bool motored=false) {
+        using Drive=cycle::MountedDrive<float>;
+        std::size_t dropped=0;
+        auto engine=Drive::assemble(profile,motored ? Drive::Initial::motored : Drive::Initial::cold,
+            [&](EngineProfile& drawing) {
+                auto [host, count]=editor.build<Engine>([&](const auto& design) {
+                    return drawing.assemble(design);
+                });
+                drawing.design=editor.getDesign();
+                dropped=count;
+                return std::move(host);
+            });
+        editor.setResolution(profile.resolve(editor.getDesign()));
         if (dropped > 0 && status) {
             *status = std::format("{} layout change(s) no longer fit and were dropped", dropped);
         }
         engine.switchOffElectricalSystems();
+        const bool incomplete=engine.getEngineLayout()->incomplete;
+        std::fprintf(stderr,"[stand] %s\n",incomplete ? "dismantled" : "predictive");
         startExhaustRecording(engine, profile, samplePeriod_s);
         return std::move(engine);
-    }
-
-    // Runs the engine in real time, stepping one audio sample period (stretched while the CPU is too busy).
-    void startEngine(Engine& engine, double samplePeriod_s) {
-        const float step_s = float(samplePeriod_s);
-        engine.startWorkThread(step_s, workCatchUp_s, std::max(1.0f, workMaxStretchedStep_s / step_s));
     }
 
     /*
@@ -427,15 +433,16 @@ namespace {
     constexpr float slowCrankTorque_Nm = 4000;
 
     void applyControls(Engine& engine, const EngineControlInput& input, int& starterSwitch, EngineProfile& profile) {
+        Engine::HostInput command;
         if (input.throttlePosition) {
-            engine.setThrottle(*input.throttlePosition);
+            command.throttle = *input.throttlePosition;
         } else if (input.throttleChange != 0) {
-            engine.setThrottle(std::clamp(engine.getThrottle() + input.throttleChange, 0.0f, 1.0f));
+            command.throttle = std::clamp(engine.getThrottle() + input.throttleChange, 0.0f, 1.0f);
         }
         if (input.mixturePosition) {
-            engine.setMixture(*input.mixturePosition);
+            command.mixture = *input.mixturePosition;
         } else if (input.mixtureChange != 0) {
-            engine.setMixture(std::clamp(engine.getMixture() + input.mixtureChange, 0.0f, 1.0f));
+            command.mixture = std::clamp(engine.getMixture() + input.mixtureChange, 0.0f, 1.0f);
         }
         if (input.replenishOil || input.replenishCoolant)
             engine.replenishFluids(input.replenishOil, input.replenishCoolant);
@@ -452,9 +459,10 @@ namespace {
                                                : starterSwitch < 0 ? InertiaStarterSwitch::wind
                                                                    : InertiaStarterSwitch::neutral);
             } else {
-                engine.setStarterEngaged(starterSwitch != 0);
+                command.starter = starterSwitch != 0;
             }
         }
+        if (command.throttle || command.mixture || command.starter) engine.setHostInput(command);
         const std::size_t magnetoCount = engine.getMagnetoCount();
         if (input.toggleAllMagnetos) {
             bool anyEnabled = false;
@@ -538,6 +546,13 @@ namespace {
 // "--engine <stock XML stem>" picks the engine the simulation starts with.
 struct AvatarOptions {
     bool debugFps = false;
+    bool engineBaseline = false;
+    bool visibleBenchmark = false;
+    bool benchmarkAudio = false;
+    bool checkRoadHost = false;
+    bool liveEntry = false;
+    bool checkRecovery = false;
+    bool measureLive = false,standOnly = false;
     bool limitRoadSlope = false;
     std::filesystem::path avatar;
     std::optional<bool> clothSkirt;
@@ -546,6 +561,7 @@ struct AvatarOptions {
 
 AvatarOptions parseAvatarOptions(int argc, char** argv) {
     AvatarOptions options;
+    bool roadModeSelected = false;
     for (int i = 1; i < argc; ++i) {
         const std::string argument = argv[i];
         if (argument == "--avatar" && i + 1 < argc) {
@@ -561,6 +577,25 @@ AvatarOptions parseAvatarOptions(int argc, char** argv) {
                 for (auto name : names) std::fprintf(stderr, " %s", name.data());
                 std::fprintf(stderr, "\n");
             }
+#ifdef ENGINE_VULKAN_VIEW
+        } else if (argument == "--check-road-host") {
+            options.checkRoadHost = true;
+        } else if (argument == "--visible-benchmark") {
+            options.visibleBenchmark = true;
+        } else if (argument == "--benchmark-audio") {
+            options.benchmarkAudio = true;
+        } else if (argument == "--engine-baseline" || argument == "--engine-road-predictive" ||
+                   argument == "--engine-road-live" ||
+                   argument == "--engine-road-recover" || argument == "--measure-live-road" ||
+                   argument == "--measure-live-stand") {
+            if (roadModeSelected) throw std::invalid_argument("Choose only one benchmark");
+            roadModeSelected = true;
+            options.engineBaseline = true;
+            options.checkRecovery = argument == "--engine-road-recover";
+            options.standOnly = argument == "--measure-live-stand";
+            options.measureLive = options.standOnly || argument == "--measure-live-road";
+            options.liveEntry = options.checkRecovery || argument == "--engine-road-live" || argument == "--measure-live-road";
+#endif
         } else if (argument == "--debug-fps") {
             options.debugFps = true;
         } else if (argument == "--limit-road-slope") {
@@ -580,6 +615,12 @@ AvatarOptions parseAvatarOptions(int argc, char** argv) {
                          argument.c_str());
         }
     }
+    if (options.visibleBenchmark && !options.engineBaseline)
+        throw std::invalid_argument("--visible-benchmark requires a scripted benchmark");
+    if (options.benchmarkAudio && !options.engineBaseline)
+        throw std::invalid_argument("--benchmark-audio requires a scripted benchmark");
+    if (options.engineBaseline && options.checkRoadHost)
+        throw std::invalid_argument("Check the live road solver separately from a benchmark");
     return options;
 }
 }  // namespace
@@ -654,7 +695,33 @@ std::vector<std::filesystem::path> findAvatars(const std::filesystem::path& exec
 
 int main(int argc, char** argv) {
     try {
+#ifdef _WIN32
+        if (!performance::installProcessLimit())
+            throw std::runtime_error("Unable to enforce the 6 GB process memory limit. Startup cancelled.");
+        if (argc==2 && std::string_view(argv[1])=="--check-memory-limit") {
+            const auto sample=performance::processMemory();
+            if (!sample || sample->committed>performance::processLimitBytes) return 1;
+            std::printf("process_limit_bytes,%llu,committed_bytes,%llu\n",
+                static_cast<unsigned long long>(performance::processLimitBytes),
+                static_cast<unsigned long long>(sample->committed));
+            return 0;
+        }
+#endif
 #ifdef ENGINE_VULKAN_VIEW
+        if (argc == 2 && std::string_view(argv[1]).starts_with("--engine-flight-rig")) {
+            const auto dir = std::filesystem::absolute(std::filesystem::u8path(argv[0])).parent_path()/"engines";
+            const std::string_view mode(argv[1]);
+            if (mode == "--engine-flight-rig-single" || mode == "--engine-flight-rig-single-long")
+                return flight_rig::single(dir,mode.ends_with("-long"),decodeLocalMap);
+            if (mode == "--engine-flight-rig-single-normal" || mode == "--engine-flight-rig-single-long-normal")
+                return flight_rig::single(dir,mode.ends_with("-long-normal"),decodeLocalMap,false);
+            if (mode == "--engine-flight-rig") return flight_rig::render(dir);
+            if (mode == "--engine-flight-rig-cruise" || mode == "--engine-flight-rig-mesh")
+                return flight_rig::render(dir,true,true);
+            if (mode == "--engine-flight-rig-cruise-full") return flight_rig::render<float>(dir,false,true);
+            if (mode == "--engine-flight-rig-float") return flight_rig::render<float>(dir,false);
+            if (mode == "--engine-flight-rig-double") return flight_rig::render<double>(dir,false);
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--check-world-data") return checkWorldData();
         if (argc == 2 && std::string_view(argv[1]) == "--check-terrain-cache")
             return std::async(std::launch::async,checkTerrainCache).get();
@@ -663,6 +730,27 @@ int main(int argc, char** argv) {
         std::error_code pathError;
         const auto executableDirectory =
             std::filesystem::absolute(std::filesystem::u8path(argv[0]), pathError).parent_path();
+#ifdef ENGINE_VULKAN_VIEW
+        if (avatarOptions.checkRoadHost) {
+            // Exercise the same cold installation in a hidden window, before starting any world streams.
+            VulkanEngineView view(avatarOptions.avatar, avatarOptions.clothSkirt,
+                executableDirectory / "engines" / "canal-launch.xml", true);
+            const auto truck = view.baselineFrame();
+            if (!truck.predictive || truck.roadSim_s != 0 ||
+                !(truck.fuel_kg > 0) || !truck.cells)
+                throw std::runtime_error("Unexpected cold T4 installation");
+            std::printf("road_host,predictive,%zu,%.6f\n",
+                        truck.cells,truck.roadSim_s);
+            for(std::size_t i=0;i<engine_document::stockNames.size();++i) {
+                const auto drawing=engine_document::loadStock(executableDirectory/"engines",i);
+                engine_editor::Panel panel(drawing.design,drawing.physical);
+                auto stand=createEngine(drawing,panel,1./48000);
+                std::printf("stand_host,%s,%s,%zu\n",engine_document::stockNames[i].data(),
+                            stand.predictiveInstalled() ? "predictive" : "dismantled",drawing.layout.cylinders.size());
+            }
+            return 0;
+        }
+#endif
         std::filesystem::create_directories(executableDirectory / "avatars", pathError);
         const auto stockEngine = [&](std::size_t index) {
             return engine_document::loadStock(executableDirectory / "engines", index);
@@ -670,14 +758,36 @@ int main(int argc, char** argv) {
         // The airflow runs on its own thread, following the engine's simulated time; a reset engine restarts
         // it from still air.
         const auto preferencesPath = executableDirectory / "audio-settings.cfg";
-        auto preferences = AudioPreferences::load(preferencesPath);
+        const bool baseline = avatarOptions.engineBaseline;
+        auto preferences = baseline ? AudioPreferences{} : AudioPreferences::load(preferencesPath);
+        if (baseline) {
+            preferences.muted = !avatarOptions.benchmarkAudio;
+            AudioOutput::measurePlayback(avatarOptions.benchmarkAudio);
+            std::fprintf(stderr,"[benchmark-audio] muted=%d master=%.2f\n",int(preferences.muted),preferences.master);
+        }
         auto lastPreferences = preferences;
         bool savePending = false;
         auto saveAfter = std::chrono::steady_clock::now();
         AudioRateGovernor audioRate;
         audioRate.setCeiling(preferences.ceiling);
         double samplePeriod_s = 1 / audioSampleRates_Hz[audioRate.getLevel()];
-        workshops::Stand active(avatarOptions.engine,stockEngine(avatarOptions.engine),workshops::Radio::from(preferences));
+        const auto initialEngine = baseline ? std::size_t(1) : avatarOptions.engine;
+        workshops::Stand active(initialEngine,stockEngine(initialEngine),workshops::Radio::from(preferences));
+        const auto startEngine = [&active,skip=!baseline || avatarOptions.liveEntry || avatarOptions.measureLive,
+                                  measureStand=avatarOptions.standOnly](Engine& engine) {
+            if(!engine.predictiveInstalled()) throw std::logic_error("Cannot run an unassembled engine");
+            const bool mountedV12=active.profile.layout.cylinders.size()==12;
+            void (*prepare)()=nullptr;
+#ifdef ENGINE_VULKAN_VIEW
+            if(mountedV12) prepare=[] {
+                std::fprintf(stderr,"[stand] above_normal=%d\n",int(performance::prioritizeWorker()));
+            };
+#endif
+            // The measured V12 must carry all real-time demand. The live
+            // driving host still bounds catch-up when the stand is in the background.
+            engine.startWorkThread(float(engine.getWorkTimeStepLimit_s()),.020f,
+                                   skip && !(mountedV12 && measureStand),false,prepare);
+        };
         auto& engineIndex = active.engineIndex;
         auto& profile = active.profile;
         auto& referencePropeller = active.reference;
@@ -688,7 +798,7 @@ int main(int argc, char** argv) {
         auto& capture = active.capture;
         auto& paused = active.paused;
         auto& failed = active.failed;
-        engine = createEngine(profile, editor, samplePeriod_s);
+        engine = createEngine(profile, editor, samplePeriod_s,nullptr,baseline);
         auto airflow = createAirflow(profile, engine);
         performance::Archive profiles(executableDirectory / "profiles");
         engine.setAtmosphere(air);
@@ -707,8 +817,10 @@ int main(int argc, char** argv) {
         // terrain streams, before draining the shared disk cache.
         world::TerrainCache terrainCache;
         auto engineView = std::make_unique<VulkanEngineView>(avatarOptions.avatar, avatarOptions.clothSkirt,
-            executableDirectory / "engines" / "canal-launch.xml");
+            executableDirectory / "engines" / "canal-launch.xml", baseline,
+            !avatarOptions.standOnly,avatarOptions.visibleBenchmark);
         engineView->setRoadSlopeLimit(avatarOptions.limitRoadSlope);
+        if (avatarOptions.liveEntry) engineView->testLiveTruckEntry(avatarOptions.checkRecovery);
         engineView->setChartSource([&terrainCache](auto k,auto& out) {
             try {
                 if(downloadVectorTile(k,out)) return true;
@@ -809,10 +921,15 @@ int main(int argc, char** argv) {
             nextPoll=frameTime+std::chrono::milliseconds(ahead ? 50 : 100);
             const bool retry=frameTime>=nextRetry;
             if(retry) nextRetry=frameTime+std::chrono::seconds(1);
-            std::optional<world::TileMemory::Bytes> workingSet;
-            if(retry) if(const auto mib=gui.frameMonitor.stats().residentMiB)
-                workingSet=world::TileMemory::Bytes(*mib*1024*1024);
-            tileMemory->observe(view.camera,workingSet);
+            std::optional<world::TileMemory::Bytes> footprint;
+            if(retry) {
+                if(const auto sample=performance::processMemory()) {
+                    footprint=sample->committed;
+                    if(*footprint>=world::TileMemory::capacity) tileMemory->trimInactive();
+                } else if(const auto mib=gui.frameMonitor.stats().residentMiB)
+                    footprint=world::TileMemory::Bytes(*mib*1024*1024);
+            }
+            tileMemory->observe(view.camera,footprint);
             if(retry && gui.frameMonitor.debug) {
                 const auto stats=tileMemory->stats();
                 constexpr double mib=1024.*1024.;
@@ -938,6 +1055,7 @@ int main(int argc, char** argv) {
             return executableDirectory / ("radio-" + std::string(world::workshopLocation(site).id) + ".cfg");
         };
         const auto saveAudio = [&] {
+            if (baseline) return true;
             const auto site = engineView->workshopLocationIndex();
             if (!site) return preferences.save(preferencesPath);
             // The startup file always contains the home receiver, even when
@@ -984,9 +1102,22 @@ int main(int argc, char** argv) {
 #endif
 
         // The engine is fully assembled: from here on it runs in real time on its own work thread.
+        if (baseline) {
+            engine.enableWorkerTiming();
+            engine.setFuelPumpEnabled(true);
+            engine.setThrottle(.75f);
+            engine.setMixture(.8f);
+            engine.setRadiatorOpening(1);
+            for (std::size_t i=0; i<engine.getMagnetoCount(); ++i) engine.setMagnetoEnabled(i,true);
+            const float omega=1200.f*std::numbers::pi_v<float>/30;
+            engine.getCrankshaft()->setSpeed_rad_s(omega);
+            engine.getDriveshaft()->setSpeed_rad_s(omega/profile.ratio);
+        }
         airflow->start();
         paused = engine.getEngineLayout()->incomplete;
-        if (!paused) startEngine(engine, samplePeriod_s);
+        if (!paused) startEngine(engine);
+        const bool interactiveAudio=!baseline || avatarOptions.liveEntry || avatarOptions.measureLive;
+        audio.setLiveContinuity(interactiveAudio && !paused);
         audio.start(engine, samplePeriod_s, profile.exhaustPipes, profile.hubX_m);
 #ifdef ENGINE_VULKAN_VIEW
         bool resumeAfterMenu = false;
@@ -1017,6 +1148,19 @@ int main(int argc, char** argv) {
         auto previousFrame = std::chrono::steady_clock::now();
 
 #ifdef ENGINE_VULKAN_VIEW
+        auto baselineStart = previousFrame;
+        const bool hangarTest = baseline && std::getenv("ENGINE_TEST_HANGAR_EXIT") != nullptr;
+        cycle::ScenePlayback<float> scenePlayback;
+        bool injectedStall = false, recoveringFromStall = false;
+        if (baseline) std::puts("baseline,wall_s,frame_ms,stand_sim_s,stand_skip_s,stand_backlog_s,"
+            "stand_busy_s,stand_steps,stand_rpm,road_sim_s,road_skip_s,road_backlog_s,road_busy_s,"
+            "road_steps,road_rpm,speed_m_s,driving,airflow_s,traffic,terrain_revision,audio_open,underruns,"
+            "sample_wall_s,audio_rate_Hz,after_stall,road_solver,road_fuel_kg,road_mount_roll_rad,"
+            "road_vertical_Ns,road_roll_Nms,road_output_J,road_cells,road_tick_us,road_max_tick_us,"
+            "road_scaled_steps,road_scaled_us,road_rest_s,stand_replay_s,road_policy,stand_solver,road_credit_s");
+        if(avatarOptions.measureLive || avatarOptions.liveEntry)
+            std::puts("live,wall_s,frame_id,deadline_miss,queue_ms,min_queue_ms,starvations,input_dispatch_ms,detail,"
+                      "stand_tick_us,stand_scaled_steps,stand_changes,vehicle_bridged_samples");
         while (engineView->isOpen()) {
 #else
         while (gui.isOpen()) {
@@ -1025,6 +1169,7 @@ int main(int argc, char** argv) {
             const float frameTime_s = std::chrono::duration<float>(now - previousFrame).count();
             previousFrame = now;
 #ifdef ENGINE_VULKAN_VIEW
+            const double frameSimulation_s = engine.getSimulatedTime_s();
             const bool wasInMenu = engineView->inMainMenu();
             // Only a jump during input invalidates deliveries. A floating
             // origin change during rendering keeps the geographic window.
@@ -1095,7 +1240,7 @@ int main(int argc, char** argv) {
                 engine.setWorkshopPower(workshopPower);
                 engine.setAtmosphere(air);
                 airflow->start();
-                if (!paused && !failed) startEngine(engine,samplePeriod_s);
+                if (!paused && !failed) startEngine(engine);
                 audio.start(engine,samplePeriod_s,profile.exhaustPipes,profile.hubX_m);
                 audioRate.settle();
                 gui.restoreDrawing(profile.name,active.drawing);
@@ -1136,8 +1281,11 @@ int main(int argc, char** argv) {
 #endif
 #ifdef ENGINE_VULKAN_VIEW
             weather.follow(engineView->terrainCenter());
-            const auto listener = engineView->audioListener();
-            audio.setListener(listener);
+            const auto workshopListener = engineView->audioListener();
+            audio.setListener(workshopListener);
+            const auto listener = engineView->vehicleListener(workshopListener);
+            audio.setLiveContinuity(interactiveAudio && !paused && !failed && !inMenu,
+                                    engineView->standInBackground());
             const auto weatherNow = weather.sample();
             if (weatherNow.valid) {
                 engineView->setWeather(weatherNow);
@@ -1147,11 +1295,12 @@ int main(int argc, char** argv) {
                 const float precipitation = std::max(weatherNow.precipitation_mm_h, weatherNow.snowfall_mm_h);
                 const float rainLevel = std::clamp(precipitation / 8.0f, 0.0f, 1.0f);
                 audio.setWeatherSound({.groundRain = rainLevel,
-                    .roofRain = std::min(1.0f,1.15f*rainLevel)*listener.proximity({},15,65)});
+                    .roofRain = std::min(1.0f,1.15f*rainLevel)*workshopListener.proximity({},15,65)});
             } else {
                 audio.setWeatherSound({});
             }
-            streamTerrain();
+            // Exercise the first turn with startup geometry, then repeat with streamed scenery.
+            if (!hangarTest || now-baselineStart >= std::chrono::seconds(8)) streamTerrain();
 #endif
             if (input.profileStep) profiles.cycle(input.profileStep);
             if (input.deleteProfile) profiles.eraseSelected();
@@ -1170,6 +1319,12 @@ int main(int argc, char** argv) {
                         auto document = profile;
                         document.design = editor.getDesign();
                         document.layout = *engine.getEngineLayout();
+                        // Keep estimated routes separate from the fitted scene.
+                        // The saved physical inputs reproduce the fit on load.
+                        if (!document.layout.incomplete && document.layout.pipes.size() == profile.layout.pipes.size())
+                            for (std::size_t i = 0; i < document.layout.pipes.size(); ++i)
+                                if (isGasPipe(document.layout.pipes[i].role))
+                                    document.layout.pipes[i] = profile.layout.pipes[i];
                         document.drawing = gui.drawing();
                         document.ratio = engine.getTransmissionGearRatio();
                         document.throttleOpening = engine.getThrottle();
@@ -1222,6 +1377,11 @@ int main(int argc, char** argv) {
                         before->kind = Kind::design;
                         editor.stepDesign(*parameter, step);
                         rebuild = true;
+                    } else if (const auto* review = std::get_if<engine_editor::Panel::PhysicsAction>(&action)) {
+                        if (editor.physicsAction(*review, step)) {
+                            before->kind = Kind::design;
+                            rebuild = true;
+                        }
                     } else if (std::holds_alternative<engine_editor::Panel::ResetDesign>(action)) {
                         before->kind = Kind::design;
                         editor.resetDesign();
@@ -1249,6 +1409,7 @@ int main(int argc, char** argv) {
                 }
                 if (moved) engine.reconfigurePropeller(next,std::pair{hubX,inertia});
                 else engine.reconfigurePropeller(next);
+                active.stockDrawing=false;
                 propeller_controls::setShaft(profile,hubX,inertia);
                 if (resized) {
                     engine.setPropellerAirflowCoupling(resized->getCoupling());
@@ -1317,11 +1478,12 @@ int main(int argc, char** argv) {
                     const auto nextIndex = std::size_t((std::ptrdiff_t(engineIndex) + input.engineChange + count) % count);
                     const bool replace = file || input.engineChange;
                     auto candidate = file ? std::get<EngineProfile>(std::move(*drawing)) : input.engineChange ? stockEngine(nextIndex) : profile;
-                    auto nextEditor = replace ? engine_editor::Panel(candidate.design) : target ? target->panel : editor;
+                    auto nextEditor = replace ? engine_editor::Panel(candidate.design, candidate.physical) : target ? target->panel : editor;
+                    candidate.physical = nextEditor.getPhysical();
                     if (target) target->propeller.restore(candidate);
                     auto message = replace ? candidate.name + " on the test stand"
                         : std::string(input.reset ? "Engine reset" : "Engine rebuilt to the new design");
-                    auto nextEngine = createEngine(candidate, nextEditor, samplePeriod_s, &message);
+                    auto nextEngine = createEngine(candidate, nextEditor, samplePeriod_s,&message);
                     nextEngine.setAtmosphere(air);
                     auto nextAirflow = createAirflow(candidate, nextEngine);
                     nextAirflow->setAtmosphere(air);
@@ -1329,6 +1491,8 @@ int main(int argc, char** argv) {
                     stopEngine(engine);
                     airflow->stop();
                     engineIndex = nextIndex;
+                    if(replace) active.stockDrawing=!file;
+                    else if(rebuild || target) active.stockDrawing=false;
                     profile = std::move(candidate);
                     editor = std::move(nextEditor);
                     engine = std::move(nextEngine);
@@ -1349,7 +1513,7 @@ int main(int argc, char** argv) {
 #endif
                     if (target) gui.restoreDrawing(profile.name, target->drawing);
                     paused = engine.getEngineLayout()->incomplete || (target && target->paused);
-                    if (!paused) startEngine(engine, samplePeriod_s);
+                    if (!paused) startEngine(engine);
                     audio.start(engine, samplePeriod_s, profile.exhaustPipes, profile.hubX_m);
                     audioRate.settle();
                     changed = rebuild && !replace;
@@ -1395,6 +1559,7 @@ int main(int argc, char** argv) {
                     const auto removed = deletion ? engine_editor::apply(layout, *deletion)
                                                   : std::vector<engine_editor::PartRef>{};
                     const auto vessels = engine.setLayout(std::move(layout));
+                    active.stockDrawing=false;
                     if (restoreLayout) {
                         editor = target->panel;
                         gui.restoreDrawing(profile.name, target->drawing);
@@ -1419,7 +1584,7 @@ int main(int argc, char** argv) {
                     status = error.what();
                 }
                 if (!paused && !failed) {
-                    startEngine(engine, samplePeriod_s);
+                    startEngine(engine);
                 }
                 audio.start(engine, samplePeriod_s, profile.exhaustPipes, profile.hubX_m);
                 audioRate.settle();
@@ -1459,7 +1624,7 @@ int main(int argc, char** argv) {
 #endif
             if (input.togglePause && !failed && !data.incomplete) {
                 if (paused) {
-                    startEngine(engine, samplePeriod_s);
+                    startEngine(engine);
                     audioRate.settle();
                 } else {
                     status = stopEngine(engine);
@@ -1513,23 +1678,15 @@ int main(int argc, char** argv) {
                         std::ptrdiff_t(audioSampleRates_Hz.size()) - 1);
                     audioRate.setCeiling(std::size_t(ceiling));
                 } else if (!paused && !failed) {
-                    change = audioRate.update(frameTime_s, audio.takeLowestQueueFill(), engine.getSkippedRealTime_s());
+                    const float reserve=audio.takeLowestQueueFill();
+                    change = interactiveAudio ? audioRate.updateLive(frameTime_s,reserve) :
+                        audioRate.update(frameTime_s,reserve,engine.getSkippedRealTime_s());
                 }
                 if (audioRate.getLevel() != previousLevel) {
-                    // The recording, the engine's step and the sound all switch to the new period together.
+                    // Switch the consumer clock without stopping or retiming the stand.
                     samplePeriod_s = 1 / audioSampleRates_Hz[audioRate.getLevel()];
                     audio.stop();
-                    const bool running = !paused && !failed;
-                    if (running) {
-                        if (auto error = stopEngine(engine); !error.empty()) {
-                            status = std::move(error);
-                            failed = true;
-                        }
-                    }
                     startExhaustRecording(engine, profile, samplePeriod_s);
-                    if (running && !failed) {
-                        startEngine(engine, samplePeriod_s);
-                    }
                     audio.start(engine, samplePeriod_s, profile.exhaustPipes, profile.hubX_m);
                     data.exhaustPressureSamplePeriod_s = samplePeriod_s;
                     if (!failed) {
@@ -1798,8 +1955,63 @@ int main(int argc, char** argv) {
             data.avatarName = engineView->getAvatarName().empty() ? std::string("PROCEDURAL ENGINEER")
                               : displayName(engineView->getAvatarName(), currentAvatar);
             gui.update(data, frameTime_s);
+            scenePlayback.present(viewScene,frameSimulation_s);
             engineView->draw(viewScene, gui, data, airflow.get());
             data.schematicScene = nullptr;
+            if (baseline) {
+                const double wall = std::chrono::duration<double>(now-baselineStart).count();
+                const auto stand = engine.workerTiming();
+                const double sampleWall = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now()-baselineStart).count();
+                const auto road = engineView->baselineFrame();
+                if((avatarOptions.checkRecovery || hangarTest) &&
+                   !road.driving && engineView->presentedFrames()==1) {
+                    // Run the full scripted route even when the first draw compiles shaders.
+                    std::fprintf(stderr,"[%s] first frame %.3f s\n",hangarTest?"exit":"recovery",sampleWall);
+                    previousFrame=baselineStart=std::chrono::steady_clock::now();
+                    continue;
+                }
+                std::printf("baseline,%.6f,%.3f,%.6f,%.6f,%.6f,%.6f,%llu,%.1f,%.6f,%.6f,%.6f,%.6f,"
+                            "%llu,%.1f,%.3f,%d,%.6f,%zu,%llu,%d,%llu,%.6f,%.0f,%d,%s,%.9f,%.9g,%.9g,%.9g,%.9g,%zu,"
+                            "%llu,%llu,%llu,%llu,%.6f,%.6f,%s,%s,%.6f\n",
+                    wall,1000*frameTime_s,stand.simulated_s,stand.skipped_s,stand.backlog_s,stand.busy_s,
+                    static_cast<unsigned long long>(stand.steps),engine.getCranckshaftRPM(),
+                    road.roadSim_s,road.roadSkipped_s,road.roadBacklog_s,road.roadBusy_s,
+                    static_cast<unsigned long long>(road.roadSteps),road.roadRPM,road.speed,int(road.driving),
+                    airflow->getSimulatedTime_s(),road.traffic,static_cast<unsigned long long>(road.terrainRevision),
+                    int(audio.isPlaybackAvailable()),static_cast<unsigned long long>(AudioOutput::underruns()),
+                    sampleWall,1./samplePeriod_s,int(recoveringFromStall),
+                    road.predictive ? "predictive" : "absent",road.fuel_kg,road.roll_rad,
+                    road.vertical_Ns,road.roll_Nms,road.output_J,road.cells,
+                    static_cast<unsigned long long>(road.tick_us),static_cast<unsigned long long>(road.maxTick_us),
+                    static_cast<unsigned long long>(road.scaledSteps),static_cast<unsigned long long>(road.scaled_us),
+                    road.resting_s,audio.replayedSeconds(),interactiveAudio ? "live" : "protected",
+                    engine.predictiveInstalled() ? "predictive" : "dismantled",road.presentationCredit_s);
+                recoveringFromStall=false;
+                if(avatarOptions.measureLive || avatarOptions.liveEntry) {
+                    std::printf("live,%.6f,%llu,%d,%.3f,%.3f,%llu,%.3f,%.3f,%d,%llu,%llu,%llu\n",sampleWall,
+                        static_cast<unsigned long long>(engineView->presentedFrames()),int(frameTime_s>1./60),
+                        audio.queuedMilliseconds(),audio.takeMinimumQueue(),
+                        static_cast<unsigned long long>(audio.starvationEvents()),road.inputAge_ms,road.detail,
+                        stand.tick_us,static_cast<unsigned long long>(stand.scaledSteps),
+                        static_cast<unsigned long long>(stand.changes),
+                        static_cast<unsigned long long>(radio.exhaustStats().bridged));
+                }
+                if(avatarOptions.measureLive) {
+                    if(sampleWall>=390 || failed) break;
+                    continue;
+                }
+                if (!injectedStall && wall>=(avatarOptions.liveEntry ? 3 : 44)) {
+                    injectedStall=recoveringFromStall=true;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                }
+                // Allow slow test hosts to reach both injection points. A
+                // regular smoke run retains its original wall-clock cutoff.
+                const bool repeated=avatarOptions.checkRecovery && std::getenv("ENGINE_TEST_REPEAT_LOSS");
+                if(repeated) {
+                    if(road.roadSim_s-road.resting_s>=3.0 || wall>=180 || failed) break;
+                } else if (wall>=(avatarOptions.liveEntry ? 32 : 48) || failed) break;
+            }
 #else
             gui.update(data, frameTime_s);
             gui.draw(data);
@@ -1823,6 +2035,14 @@ int main(int argc, char** argv) {
             }
         }
 
+#ifdef ENGINE_VULKAN_VIEW
+        if(baseline) {
+            const auto stats=radio.exhaustStats();
+            std::fprintf(stderr,"[vehicle-audio] 24000 Hz | fresh %llu | bridged %llu | overwritten %llu | unfilled %llu\n",
+                static_cast<unsigned long long>(stats.fresh),static_cast<unsigned long long>(stats.bridged),
+                static_cast<unsigned long long>(stats.dropped),static_cast<unsigned long long>(stats.missing));
+        }
+#endif
         if (savePending && !saveAudio())
             std::fprintf(stderr, "Unable to save audio settings\n");
         audio.stop();

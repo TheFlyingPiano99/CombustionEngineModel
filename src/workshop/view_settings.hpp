@@ -76,7 +76,7 @@ namespace view_settings {
         float trees_m = 9600;
         float treeMesh_m = 300;
         float buildings_m = 28800;
-        float minimumFps = 40;
+        float minimumFps = 60;
         float minimumMesh_m = 250;
         float quality = 1; // runtime only; never rewrite the user's range settings
 

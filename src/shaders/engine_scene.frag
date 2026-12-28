@@ -1,6 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// ScenePass: 0 ordinary scene/terrain, 1 opaque scenery, 2 tree cards, 3 grass.
+// ScenePass: 0 ordinary scene, 1 opaque scenery, 2 tree cards, 3 grass, 7 terrain.
 layout(constant_id=0) const uint scenePass=0u;
 layout(location = 0) in vec3 interpolatedPosition;
 vec3 worldPosition;
@@ -1154,7 +1154,7 @@ vec3 masonryFinish(inout vec3 n) {
 }
 
 void main() {
-    bool terrain=scenePass==0u && surfaceColor.a < -7.5;
+    const bool terrain=scenePass==7u;
     bool waterLayer=terrain && buildingSlot==-2;
     bool tree=scenePass==2u && surfaceColor.a>=0.;
     bool relative=camera.eye.w==0.;
@@ -1359,9 +1359,12 @@ void main() {
         // the near atlas boundary. Keep both sets of taps for dry land.
         uvec4 cells=uvec4(0u),coarseCells=uvec4(0u);
         vec2 cellFraction=vec2(0.),coarseFraction=vec2(0.);
-        float distanceToBank=0.;
-        if(detailFade<1.) distanceToBank=shore(surfaceColor.xy,cells,cellFraction);
-        if(detailFade>0.)
+        // Before the first map upload the entire atlas represents dry soil.
+        // Do not fetch cover or transport records from an empty window.
+        bool mapped=any(notEqual(lighting.tileMask,uvec4(0u)));
+        float distanceToBank=-31.5;
+        if(mapped && detailFade<1.) distanceToBank=shore(surfaceColor.xy,cells,cellFraction);
+        if(mapped && detailFade>0.)
             distanceToBank=mix(distanceToBank,horizonShore(surfaceColor.xy,coarseCells,coarseFraction),detailFade);
         // Keep the original terrain under inundated land. Projected
         // water ends at the intersection with it, not at the map outline.
@@ -1394,9 +1397,9 @@ void main() {
             pixel=vec4(waterNormal(worldPosition,depth).xy,packed,-tag);
             return;
         }
-        vec4 cover=vec4(0.);
-        if(detailFade<1.) cover=landWeights(cells,cellFraction,c);
-        if(detailFade>0.) {
+        vec4 cover=vec4(1.,0.,0.,0.);
+        if(mapped && detailFade<1.) cover=landWeights(cells,cellFraction,c);
+        if(mapped && detailFade>0.) {
             vec2 f=smoothstep(vec2(0.),vec2(1.),coarseFraction);
             vec4 coarse=classes(coarseCells,vec4(1.-f.x,f.x,1.-f.x,f.x)*vec4(1.-f.y,1.-f.y,f.y,f.y));
             cover=mix(cover,coarse/max(dot(coarse,vec4(1.)),1.e-6),detailFade);
@@ -1500,7 +1503,7 @@ void main() {
             vec2 fine=surfaceColor.xy*2.;
             ivec2 key=ivec2(floor(fine))&31;
             uint entry=atlas.cells[directory+uint(key.y*32+key.x)];
-            base=transportation(slot+65536u,fract(surfaceColor.xy)*512.,rise,9.55462854,base,footprint,entry&31u,emission,mudSlope,rain,response);
+            if(mapped) base=transportation(slot+65536u,fract(surfaceColor.xy)*512.,rise,9.55462854,base,footprint,entry&31u,emission,mudSlope,rain,response);
             if(entry!=0u) {
                 uint start=directory+1024u+(entry>>5u)*196608u;
                 base=transportation(start,fract(fine)*512.,.5*rise,4.77731427,base,footprint,0u,emission,mudSlope,rain,response);

@@ -62,6 +62,8 @@ namespace workshop_radio {
     public:
         explicit Player(std::filesystem::path directory);
         ~Player();
+        struct ExhaustStats { std::uint64_t fresh,bridged,dropped,missing; };
+        ExhaustStats exhaustStats() const;
         void update(bool on, bool audible, float frequency_kHz, float supply, float volume = 1,
                     spatial::Listener listener = {}, float ambience = 1, workshop::SpeechCue speech = {},
                     bool live = false, bool isFM = false, Location location = {}, spatial::LaunchSound launch = {},

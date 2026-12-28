@@ -1,7 +1,11 @@
 #include "editor/engine_document.hpp"
+#include "car/predictive_drive.hpp"
 #include "audio/tire_sound.hpp"
+#include "audio/stand_exhaust_loop.hpp"
+#include "audio/vehicle_engine_sound.hpp"
 #include <raylib.h>
 #include "car/frame_pacing.hpp"
+#include "car/presentation_worker.hpp"
 #include "car/traffic.hpp"
 #include "app/workshop_session.hpp"
 #include "render/engine_scene.hpp"
@@ -50,7 +54,109 @@ namespace {
         return result;
     }
 
+    void checkVehicleExhaust(const std::shared_ptr<vehicle_audio::Feed>& feed,float rpm) {
+        require(feed && rpm>400,"Running installation has no exhaust");
+        vehicle_audio::Mixer mixer;
+        spatial::Listener workshop;
+        workshop.eye={850000,-120000,3000};
+        const auto listener=workshop.inTerrainFrame({120,-53,7});
+        require(listener.radioReach()==0 && listener.eye==spatial::Point{120,-53,7},
+                "A remote listener must stay near the car and far from the workshop");
+        spatial::LaunchSound source{{120,-50,7},feed,rpm,true};
+        double energy=0;
+        constexpr auto samples=vehicle_audio::Feed::capacity;
+        static_assert(samples%vehicle_audio::Mixer::frames==0);
+        for(unsigned i=0;i<samples/vehicle_audio::Mixer::frames;++i) {
+            mixer.render(listener,source);
+            for(auto s:mixer.output) {
+                require(std::isfinite(s.left+s.right) && std::max(std::abs(s.left),std::abs(s.right))<=1,
+                        "Invalid workshop exhaust output");
+                energy+=s.left*s.left+s.right*s.right;
+            }
+        }
+        require(mixer.measured==samples && !mixer.replayed && !mixer.unfilled && energy>1e-8,
+                "Fresh vehicle exhaust must reach both ears without replay");
+        std::cout<<"exhaust_rms,"<<rpm<<','<<std::sqrt(energy/(2*samples))<<std::endl;
+        mixer.render(listener,source);
+        require(mixer.measured==samples && mixer.replayed==240 && !mixer.unfilled,
+                "Bridge the first absent block after the last fresh sample");
+        const auto previous=mixer.output.back();
+        mixer.render(listener,{});
+        require(mixer.output.front().left==previous.left && mixer.output.back().left==0 &&
+                mixer.output.back().right==0,"Stopping did not fade out the previous vehicle");
+    }
+
+    void checkExhaustGaps() {
+        using vehicle_audio::Feed;
+        auto source=std::make_shared<Feed>(2);
+        const auto send=[&](unsigned n) {
+            for(unsigned i=0;i<n;++i) source->observe(Feed::period,.01*std::sin(.03*i));
+            source->publish();
+        };
+        vehicle_audio::Mixer mixer;
+        spatial::LaunchSound active{{},source,150,true};
+        send(1440);
+        for(int i=0;i<6;++i) mixer.render({},active);
+        require(mixer.measured==1440 && !mixer.replayed && !mixer.unfilled,"Fresh exhaust has priority");
+        mixer.render({},active);
+        require(mixer.replayed==240 && !mixer.unfilled,"Cover a short starvation with measured history");
+        send(120);
+        mixer.render({},active);
+        require(mixer.measured==1560 && mixer.replayed==360,"Resume real exhaust immediately");
+        active.allowBridge=false;
+        mixer.render({},active);
+        require(mixer.replayed==360 && mixer.unfilled==240,"Protected audio must never replay");
+        send(Feed::capacity+24);
+        mixer.render({},active);
+        require(mixer.overwritten==24,"Bound vehicle audio latency during a stalled mixer");
+        active.exhaust=std::make_shared<Feed>(1);
+        active.allowBridge=true;
+        mixer.render({},active);
+        require(mixer.replayed==360 && mixer.output.back().left==0 && mixer.output.back().right==0,
+                "A new installation must not replay old engine audio");
+        for(bool unattended:{false,true}) {
+            vehicle_audio::Mixer test;
+            source=std::make_shared<Feed>(2);
+            spatial::LaunchSound running{{},source,2400,true,unattended};
+            send(1440);
+            for(unsigned i=0;i<6;++i) test.render({},running);
+            const unsigned blocks=unattended ? 200 : 25;
+            for(unsigned i=0;i<500;++i) test.render({},running,true);
+            require(test.replayed==500*240 && !test.unfilled,"Renderer downtime exhausted the audio bridge");
+            for(unsigned i=0;i<=blocks;++i) test.render({},running);
+            require(test.replayed==(500+blocks)*240 && test.unfilled==240,"Wrong replay cutoff for vehicle control");
+            send(240);
+            test.render({},running);
+            require(test.measured==1680 && test.replayed==(500+blocks)*240,"Replay delayed fresh exhaust");
+        }
+    }
+
+    void checkTrafficObstacles() {
+        traffic::Grid<traffic::Barrier> reference;
+        std::vector<traffic::Barrier> input;
+        // Different heights at the same XY, negative cells and both edges
+        // of the streamed region. Collision resolution depends on order.
+        for(float y:{-4300.f,-24.f,-.01f,0.f,24.f,4300.f})
+            for(float x:{4300.f,24.f,0.f,-24.f,-4300.f,23.99f,-.01f,0.f}) {
+                input.push_back({x,y,float(input.size()),1,0,1,1,1,0});
+                reference.put({x,y},input.back());
+            }
+        const traffic::Scenery snapshot(std::move(input));
+        const traffic::Scenery empty({});
+        const auto hits=[](const auto& grid,Vector2 p,float radius) {
+            std::vector<float> ids;
+            grid.visit(p,radius,[&](const auto& b) { ids.push_back(b.z); });
+            return ids;
+        };
+        for(Vector2 p:std::array<Vector2,6>{{{0,0},{-24,24},{-4300,-4300},{4300,4300},{4400,0},{0,-4400}}})
+            for(float radius:{0.f,20.f,45.f,125.f}) {
+                require(hits(empty,p,radius).empty(),"Empty traffic scenery has no obstructions");
+                require(hits(snapshot,p,radius)==hits(reference,p,radius),"Preserve ordered traffic contacts");
+            }
+    }
+
     void checkTrafficRendering() {
+        checkTrafficObstacles();
         using Scene=EngineScene;
         const auto& models=Scene::trafficCarModels();
         require(&models==&Scene::trafficCarModels(),"Reuse the same immutable fleet geometry across frames");
@@ -1088,7 +1194,7 @@ namespace {
             tug.advance(.02f,{.winch=1},dry);
             peak=std::max(peak,w.tension);
         }
-        const auto status=*tug.engine->getElectricalStatus();
+        const auto status=tug.engine->circuit().getStatus();
         const auto& m=status.devices.at(w.device);
         std::cout<<"Winch: paid "<<w.paid<<" m, "<<w.current<<" A, "<<tug.volts<<" V, "
                  <<peak<<" N, travel "<<tug.x-x<<std::endl;
@@ -1098,11 +1204,11 @@ namespace {
         const float wound=w.paid;
         for(int i=0;i<16;++i) tug.advance(.02f,{.winch=-1},dry);
         require(w.paid>wound && w.current>0,"Powered payout reverses the motor");
-        tug.engine->setBatteryCharge(0);
+        tug.engine->circuit().setBatteryCharge(0);
         const float held=w.paid;
         tug.advance(.02f,{.winch=-1},dry);
         require(w.paid==held && w.current==0,"A flat battery cannot power payout");
-        tug.engine->setBatteryCharge(.9f);
+        tug.engine->circuit().setBatteryCharge(.9f);
         w.paid=Winch::limit-.0001f;
         tug.advance(.04f,{.winch=-1},dry);
         require(w.paid==Winch::limit && !w.current,"Payout limit switch");
@@ -1121,8 +1227,165 @@ namespace {
         tug.x+=1;
         tug.advance(.02f,{.winch=1},dry);
         require(!w.connected() && w.snaps==1 && w.current==0 && w.paid==0 &&
-                !tug.engine->getElectricalStatus()->devices[w.device].switchedOn,
+                !tug.engine->circuit().getStatus().devices[w.device].switchedOn,
                 "Shock overload parts the line once and opens the motor circuit");
+    }
+
+    void checkPredictiveTruck(const std::filesystem::path& file,bool fixed=false) {
+        using namespace std::chrono_literals;
+        const auto pavement=[](float,float){return Car::Ground{0,0,true};};
+        if(!fixed) {
+            // Hold the numerical grid fixed to isolate scheduling from the
+            // interactive governor. Replay precisely the accepted intervals.
+            auto asyncCar=std::make_unique<Car>();
+            auto reference=std::make_unique<Car>();
+            for(auto* car:{asyncCar.get(),reference.get()}) {
+                car->install(file,{},Car::Timing::fixed);
+                car->board();
+            }
+            const auto advance=[&](Car& car,float interval,bool first) {
+                car.advance(interval,{.throttle=.2f,.start=true,.lamp=first},pavement);
+            };
+            truck_view::PresentationWorker worker;
+            std::vector<float> accepted;
+            std::atomic<int> completed{};
+            worker.begin(.002f,[&](float interval,bool first) {
+                advance(*asyncCar,interval,first);
+                accepted.push_back(interval);
+                ++completed;
+            });
+            std::this_thread::sleep_for(100ms);
+            const int during=completed.load();
+            worker.finish();
+            for(std::size_t i=0;i<accepted.size();++i) advance(*reference,accepted[i],i==0);
+            const auto& a=*asyncCar->roadDrive();
+            const auto& b=*reference->roadDrive();
+            require(during>0 && a.total.elapsed==b.total.elapsed && a.total.steps==b.total.steps &&
+                    asyncCar->lights && asyncCar->rpm==reference->rpm && asyncCar->speed==reference->speed &&
+                    a.state().tank_kg()==b.state().tank_kg() && a.state().charge().angle()==b.state().charge().angle() &&
+                    a.total.work_J==b.total.work_J,"Presentation stall changed a fixed-grid predictive truck replay");
+            std::cout<<"predictive_stall,"<<during<<','<<a.total.steps<<std::endl;
+        }
+        {
+            // A single step from rest makes the block velocity observable
+            // directly from the implicit position update. Account for the
+            // complete output inertia once, in its own angular coordinates.
+            auto doc=engine_document::load<float>(file);
+            const auto mass=*doc.assemble(doc.design).getBlockMassProperties();
+            const double polar=doc.crankInertia, inertia=5., ratio=3., torque=240.;
+            cycle::PredictiveDrive test(std::move(doc),mass);
+            test.locked=true;
+            CombustionEngine<float>::HostInput input;
+            input.throttle=0.f;
+            input.ignition=input.starter=false;
+            input.crank_Nm=0.f;
+            input.shaft_Nm=float(torque);
+            const auto out=test.advance(20us,input,ratio,inertia,0);
+            const double dt=20e-6;
+            const double block=mass.momentOfInertia_kgm2[0]*test.pose().orientation_rad[0]/dt;
+            const double rotors=polar*test.state().speed_rad_s()+inertia*test.state().outputSpeed_rad_s();
+            require(out.steps==1 && out.moment_Nms[0]>0 &&
+                    std::abs(block+rotors+out.moment_Nms[0]-torque*dt)<1e-9,
+                    "Gearbox, block and mount must balance the applied shaft impulse");
+        }
+        if(!fixed) {
+            Car cab;
+            cab.install(file,{},Car::Timing::interactive);
+            cab.prioritizeDriving();
+            cab.board();
+            const auto& drive=*cab.roadDrive();
+            const auto angle=drive.state().charge().angle();
+            const auto fuel=drive.state().tank_kg();
+            const Atmosphere air{100.075f,15};
+            for(int i=0;i<500;++i) cab.advance(.002f,{.lamp=i==0},pavement,air);
+            require(drive.resting==1s && drive.total.elapsed==1s && !drive.total.steps &&
+                    drive.state().charge().angle()==angle && drive.state().tank_kg()==fuel &&
+                    cab.volts>0 && cab.lights && cab.rpm==0,"Entry must retain a stopped crank and powered wiring");
+            for(int i=0;i<100;++i) cab.advance(.002f,{.start=true},pavement,air);
+            require(cab.rpm>0 && drive.resting==1s && drive.total.elapsed==1200ms &&
+                    drive.total.steps<10000 && drive.total.longestTick==500us && drive.total.elapsed>0ms,
+                    "Starter must wake the engine on the first input after boarding");
+            std::cout<<"predictive_entry,"<<cab.rpm<<','<<drive.total.steps<<std::endl;
+        }
+        for(int direction:{0,1,-1}) {
+            const bool tow=direction!=0;
+            const auto label=!tow ? "drive" : direction>0 ? "tow" : "backward";
+            Car t;
+            t.install(file,{},fixed ? Car::Timing::fixed : Car::Timing::interactive);
+            t.prioritizeDriving();
+            require(t.roadDrive()->state().ductCells()==(fixed ? 72 : 24),
+                    "Only interactive driving should use two cells per duct");
+            t.heading=t.x=0;
+            t.measureEngine=true;
+            const auto& drive=*t.roadDrive();
+            const auto cold=drive.state().tank_kg();
+            if(tow) {
+                t.gearbox.currentGear=3;
+                t.gearbox.clutchEngagement=1;
+                t.parking=false;
+                t.leave();
+                t.incoming=Winch::Tow{{},Winch::eyes.front(),{12000.f*direction,0,0}};
+            } else t.board();
+            double peakRoll=0,peakPitch=0,peakForce=0,peakTorque=0;
+            const int count=tow ? 400 : 1500;
+            for(int i=0;i<count;++i) {
+                const auto before=drive.total;
+                Car::Controls keys;
+                keys.start=i<900;
+                keys.park=i==1000;
+                keys.shift=keys.park ? 1 : 0;
+                keys.throttle=i>=1000 ? .75f : 0.f;
+                t.advance(.002f,keys,pavement);
+                const auto steps=drive.total.steps-before.steps;
+                require(drive.total.elapsed-before.elapsed==2ms &&
+                        steps*drive.lastTick==2ms && drive.lastTick>=20us && drive.lastTick<=500us,
+                        "A scaled engine step crossed a chassis boundary");
+                if(fixed || i==0 || (!tow && i==1000))
+                    require(steps==100,"Qualification, initial cranking and throttle changes must stay on the base tick");
+                peakRoll=std::max(peakRoll,std::abs(double(t.mount.orientation_rad[0])));
+                peakPitch=std::max(peakPitch,std::abs(double(t.mount.orientation_rad[1])));
+                peakForce=std::max(peakForce,std::abs(drive.total.force_Ns[2]-before.force_Ns[2])/.002);
+                peakTorque=std::max(peakTorque,std::abs(drive.total.moment_Nms[0]-before.moment_Nms[0])/.002);
+                if(i==999 && !tow) {
+                    std::cout<<"predictive_idle,"<<t.rpm<<','<<t.volts<<','<<t.amps<<','<<t.oil<<std::endl;
+                    require(t.rpm>500 && t.volts>0 && t.oil>0,"Predictive diesel must start from rest on its battery");
+                }
+            }
+            if(!tow) {
+                require(drive.state().charge().replaySeconds()==0,"Player physics replayed gas history");
+                checkVehicleExhaust(t.audioFeed,t.rpm);
+            }
+            std::cout<<"predictive_road,"<<label<<','<<t.engineSteps<<','<<t.engineBusy_s
+                     <<','<<t.rpm<<','<<t.speed<<','<<t.x<<','<<cold-drive.state().tank_kg()
+                     <<','<<peakRoll<<','<<peakPitch<<','<<peakForce<<','<<peakTorque
+                     <<','<<drive.total.work_J<<','<<drive.locked<<','<<t.exhaust<<std::endl;
+            std::cout<<"road_ticks,"<<(fixed?"fixed":"interactive")<<','<<label<<','
+                     <<drive.total.longestTick.count()/1000<<','<<drive.total.scaledSteps<<','
+                     <<drive.total.scaledTime.count()/1000<<std::endl;
+            require(drive.total.elapsed==count*2ms &&
+                    drive.total.steps==t.engineSteps &&
+                    drive.total.scaledTime+(drive.total.steps-drive.total.scaledSteps)*20us==drive.total.elapsed,
+                    "Only the predictive engine must advance and every microsecond must be accounted for");
+            require(peakRoll>0 && peakPitch<peakRoll && peakForce>0 && peakTorque>0 && std::isfinite(t.body.roll) &&
+                    t.mount.orientation_rad==drive.pose().orientation_rad &&
+                    t.mount.position_m==drive.pose().position_m,"Truck must receive the moving block and loads");
+            const int sign=tow ? direction : 1;
+            require(sign*t.x>0 && sign*t.speed>0 && sign*t.rpm>0 &&
+                    sign*drive.state().outputSpeed_rad_s()>0 && !drive.resting.count(),
+                    "In a forward gear both shafts must follow the direction of travel");
+            if(tow) {
+                require(!t.ignition && !t.driving && drive.locked && drive.state().outputConnected() &&
+                        drive.state().tank_kg()==cold && !drive.state().charge().totals.metered_kg &&
+                        drive.total.work_J<0,"Towed truck must absorb wheel work in gear without fuel");
+            } else require(drive.state().tank_kg()<cold && t.exhaust>0 && t.rpm>500,
+                           "Powered truck must draw fuel and discharge through the installed exhaust");
+            const auto fuel = drive.state().tank_kg();
+            t.park();
+            require(!drive.locked && !drive.state().outputConnected() && drive.state().speed_rad_s()==0 &&
+                    drive.state().outputSpeed_rad_s()==0 && drive.state().tank_kg()==fuel &&
+                    drive.total.elapsed==count*2ms,
+                    "Recovery must stop both predictive shafts without resetting time or refilling");
+        }
     }
 
     void checkTruckPush(const std::filesystem::path& file) {
@@ -1139,9 +1402,8 @@ namespace {
             front.parking=brake;
             if(gear) {
                 front.gearbox.currentGear=gear;
-                front.engine->setTransmissionGearRatio(front.gearbox.ratio(false));
                 front.gearbox.clutchEngagement=1;
-                front.engine->setClutchEngaged(true);
+                front.engine->locked=true;
             }
             front.leave();
             require(front.gearbox.currentGear==gear && front.parking==brake,
@@ -1158,9 +1420,9 @@ namespace {
                 rear.resolveTruck(front);
                 require(front.x-rear.x>5.85f && std::abs(front.yaw)<.1f,"Stable sustained bumper contact");
             }
-            if(gear) require(front.engine->isClutchEngaged() &&
-                std::abs(front.engine->getCrankshaft()->getSpeed_rad_s()-
-                         front.gearbox.ratio(false)*front.engine->getDriveshaft()->getSpeed_rad_s())<.01f,
+            if(gear) require(front.engine->locked &&
+                std::abs(front.engine->state().speed_rad_s()-
+                         front.gearbox.ratio(false)*front.engine->state().outputSpeed_rad_s())<.01f,
                 "A push back-drives an unattended truck's crankshaft");
             return front.x-start;
         };
@@ -1273,7 +1535,7 @@ namespace {
             t.parking=false;
             t.speed=speed;
             const float spin=speed/Tire::loadedRadius_m;
-            t.engine->getDriveshaft()->setSpeed_rad_s(spin*DriveConnection::differentialRatio);
+            t.engine->recover(0,spin*DriveConnection::differentialRatio);
             for(auto& axle:t.axles) for(auto& w:axle.wheels) w.omega=spin;
             float lowest=t.body.z;
             for(int i=0;i<230;++i) {
@@ -1339,7 +1601,7 @@ namespace {
             t.parking=false;
             t.speed=60/3.6f;
             const float spin=t.speed/Tire::loadedRadius_m;
-            t.engine->getDriveshaft()->setSpeed_rad_s(spin*DriveConnection::differentialRatio);
+            t.engine->recover(0,spin*DriveConnection::differentialRatio);
             for(auto& axle:t.axles) for(auto& w:axle.wheels) w.omega=spin;
             float peakG=0,roll=0,inside=weight;
             for(int i=0;i<125;++i) {
@@ -1404,8 +1666,324 @@ namespace {
     }
 }
 
+static void checkRoadTransmission(const std::filesystem::path& directory) {
+    {
+        Car t;
+        t.install(directory/Car::stockDrawing);
+        require(t.engine->ignition().magnetos==0 && t.motorLayout->cylinders.size()==6,
+                "Truck must have the six-cylinder diesel");
+        t.prioritizeDriving();
+        t.driving=true;
+        auto pavement=[](float,float){return Car::Ground{0,0,true};};
+        // Keep the accelerator down across all upshifts. An undersized
+        // clutch used to leave the engine at ignition cut even in fourth.
+        require(t.clutchAssist,"A new truck must default to clutch assist");
+        // Allow the predictive diesel time to pull through fourth at full load.
+        for(int i=0;i<900;++i) {
+            Car::Controls keys;
+            keys.start=i<55;
+            keys.range=i==80 || i==90 || i==275;
+            keys.park=i==200;
+            keys.throttle=i>=200;
+            keys.shift=i==200 || i==300 || i==450 || i==620;
+            t.advance(.02f,keys,pavement);
+            require(t.drive.locked==(i>=80 && i<90),"Range must toggle at rest but not at road speed");
+            if(i==199) require(t.rpm>600 && t.rpm<950,"T4 idle must settle below fast idle");
+            if(i==340 || i==490 || i==660)
+                require(t.engine->locked && t.rpm<2700,"Assisted upshift must drop RPM and lock");
+            if(t.speed*3.6f>=60) {
+                require(t.gearbox.currentGear==4 && t.engine->locked &&
+                        t.rpm>1950 && t.rpm<2200,"Direct fourth should turn about 2070 RPM at 60 km/h");
+                break;
+            }
+        }
+        std::cout<<"predictive_acceleration,"<<t.time<<','<<t.speed*3.6f<<','<<t.rpm<<std::endl;
+        require(t.speed*3.6f>=60,"Truck must reach road speed under its own power");
+        for(int gear=5;gear<=7;++gear) {
+            const float previous=t.gearbox.ratio(false);
+            for(int i=0;i<50;++i)
+                t.advance(.02f,{.throttle=.5f,.shift=i==0},pavement);
+            const float ratio=t.gearbox.ratio(false);
+            const float crank=t.engine->state().speed_rad_s();
+            const float shaft=t.engine->state().outputSpeed_rad_s();
+            require(t.gearbox.currentGear==gear && ratio>0 && ratio<previous &&
+                    t.engine->locked && shaft>0 && std::abs(crank-ratio*shaft)<.01f,
+                    "Each overdrive must lock the running engine to the new shaft ratio");
+        }
+        t.advance(.02f,{.shift=1},pavement);
+        require(t.gearbox.currentGear==7 && t.engine->locked,
+                "Shifting above seventh must not interrupt drive");
+        for(int gear=6;gear>=4;--gear) {
+            t.advance(.02f,{.shift=-1,.clutch=true},pavement);
+            require(t.gearbox.currentGear==gear,"Downshift through the overdrives to direct fourth");
+        }
+        // With the tires in the air there is no road drag to hide an
+        // open clutch. Test the assisted low-RPM cutoff in both directions.
+        const auto freeSpin=[&](int gear,bool pedal) {
+            Car coast;
+            coast.install(directory/Car::stockDrawing);
+            coast.driving=coast.ignition=coast.clutchAssist=true;
+            coast.parking=false;
+            coast.settle(20);
+            coast.gearbox.currentGear=gear;
+            const float ratio=gear ? coast.gearbox.ratio(false) : 6.f;
+            const float shaft=45.f/ratio;
+            coast.engine->recover(45,shaft);
+            if(gear) {
+                coast.gearbox.clutchEngagement=1;
+                coast.engine->locked=true;
+            }
+            for(auto& axle:coast.axles) for(auto& wheel:axle.wheels)
+                wheel.omega=shaft/DriveConnection::differentialRatio;
+            for(int i=0;i<15;++i) coast.advance(.02f,{.stop=i==0,.clutch=pedal},pavement);
+            require(!coast.ignition && coast.engine->locked==(gear!=0 && !pedal),
+                    "K must not disengage an assisted gearbox, but Shift and neutral must");
+            const float output=coast.engine->state().outputSpeed_rad_s();
+            if(gear && !pedal)
+                require(std::abs(coast.engine->state().speed_rad_s()-ratio*output)<.01f,
+                        "The wheels must back-drive the unpowered crank below idle");
+            std::cout<<"T4 coast: gear "<<gear<<" clutch pedal "<<pedal<<" retained "<<output/shaft<<std::endl;
+            return output/shaft;
+        };
+        const float neutral=freeSpin(0,false);
+        require(neutral>.5f && neutral<.97f && freeSpin(1,true)>.5f,
+                "Unloaded neutral and declutched axles should coast with bearing losses");
+        require(std::abs(freeSpin(1,false))<neutral && std::abs(freeSpin(-1,false))<neutral,
+                "Compression must slow both forward and reverse more than neutral");
+        // A sloped railing must catch the bumper before either front tire,
+        // without blocking the road beneath it or beyond the end of the ramp.
+        const std::array guards{Car::Barrier{0,0,3.8f,0,1,6,.17f,.31f,-.05f}};
+        const auto driveAtRail=[&](float y,float height) {
+            t.park();
+            t.driving=true;
+            t.parking=false;
+            t.settle(height);
+            t.x=-3.3f;
+            t.y=y;
+            t.heading=0;
+            t.speed=22;
+            t.advance(.06f,{},[&](float,float){return Car::Ground{height,0,true};},{},nullptr,guards);
+        };
+        driveAtRail(4,3.3f);
+        require(t.blocked && t.x<=-2.92f && std::abs(t.speed)<.5f,"Fast bumper impact must stop at the guard");
+        t.speed=-4;
+        t.advance(.04f,{},[](float,float){return Car::Ground{3.3f,0,true};},{},nullptr,guards);
+        require(!t.blocked && t.x<-3,"Truck must be free to reverse away from a guard");
+        driveAtRail(4,0);
+        require(!t.blocked && t.x>-2.5f,"Elevated guard must not block an underpass");
+        driveAtRail(8,3.3f);
+        require(!t.blocked && t.x>-2.5f,"Guard must end with the bridge panel");
+        // Slide along connected panels under repeated pressure, including
+        // the instant the bumper reaches the next panel's end cap.
+        const std::array wall{Car::Barrier{-6,0,1,1,0,6,.2f,2,0},
+                              Car::Barrier{6,0,1,1,0,6,.2f,2,0}};
+        t.park();
+        t.driving=true;
+        t.parking=false;
+        t.settle(0);
+        t.heading=0;
+        t.x=-3;
+        t.y=1.285f;
+        t.speed=7;
+        for(int k=0;k<8;++k) {
+            t.sway=-1;
+            t.advance(.04f,{},pavement,{},nullptr,wall);
+            require(t.y>=1.279f && t.speed>4,"A long wall must not trap a truck pressed against its side");
+        }
+        require(t.x>-1.5f,"The truck must travel along the wall across a joint");
+        const Vector2 n{.6f,.8f};
+        Vector2 v{-5,0}; // -3 inward, +4 tangent
+        planar_contact::slide(n,v.x,v.y);
+        require(std::abs(Vector2DotProduct(n,v))<1e-5f && std::abs(Vector2Length(v)-3.82f)<1e-5f,
+                "Cancel only normal approach plus load-limited sliding friction");
+        v={1,2};
+        planar_contact::slide(n,v.x,v.y);
+        require(v.x==1 && v.y==2,"A separating velocity must not be damped");
+    }
+    {
+        Car t;
+        t.install(directory/"danube-t4.xml");
+        t.prioritizeDriving();
+        t.driving=true;
+        auto pavement=[](float,float){return Car::Ground{0,0,true};};
+        const auto initial=t.fuel;
+        // Select the full range with the manual clutch while parked.
+        t.advance(.02f,{.range=true,.toggleAssist=true},pavement);
+        require(!t.clutchAssist,"V disables assist independently on this truck");
+        for(int gear=1;gear<=7;++gear) {
+            t.advance(.02f,{.shift=1,.clutch=true},pavement);
+            require(t.gearbox.currentGear==gear && t.drive.locked &&
+                    std::abs(t.gearbox.ratio(true)-1.87f*t.gearbox.ratio(false))<1e-5f,
+                    "All seven manual gears are available in low range");
+        }
+        for(int gear=6;gear>=0;--gear) t.advance(.02f,{.shift=-1,.clutch=true},pavement);
+        t.advance(.02f,{.range=true},pavement);
+        const auto started=std::chrono::steady_clock::now();
+        for(int i=0;i<200;++i) {
+            Car::Controls keys;
+            keys.start=i<55;
+            keys.shift=i==58 || i==60;
+            keys.clutch=i>=59 && i<65;
+            keys.park=i==60;
+            keys.throttle=i>=60?.65f:0;
+            keys.lamp=i==8;
+            t.advance(.02f,keys,pavement);
+            if(i==0) require(t.amps>100 && t.volts<12,"DC starter must draw battery current");
+            if(i==58) require(t.gearbox.currentGear==0,"Manual shifts require the clutch pedal");
+            if(i==64) require(t.gearbox.currentGear==1 && t.gearbox.clutchEngagement==0,
+                             "Holding the pedal keeps first gear disconnected");
+        }
+        require(t.fuel<initial && t.speed>1 && t.rpm>400 && t.rpm<3400 && t.bulbs[0].light>.5f,
+                "The installed engine must start from its battery, burn fuel and drive the loaded wheels");
+        const auto elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-started);
+        std::cout<<"T4: "<<t.time<<" simulated seconds in "<<elapsed.count()<<" s (physics only), "
+                 <<t.speed<<" m/s, "<<t.rpm<<" rpm\n";
+        require(t.engine->airSpeed()>4.f,"Fan and road motion should cool the radiator");
+        const auto bare=t.drive.reflected(t.axles);
+        require(t.engine->locked && std::abs(t.engine->state().outputInertia_kgm2()-bare)<.001f
+                && t.exhaust>0 && t.oil>0,
+                "The road transmission must reflect running gear, not test propeller inertia");
+        Car::Controls brake;
+        brake.brake=1;
+        brake.clutch=true;
+        for(int i=0;i<100;++i) t.advance(.02f,brake,pavement);
+        require(std::abs(t.speed)<.25f,"Drum brakes should stop the truck");
+        auto bog=[](float,float){return Car::Ground{0,1,false};};
+        for(int i=0;i<65;++i) t.advance(.02f,brake,bog);
+        const auto& tire=t.axles[0].wheels[0].tire;
+        require(tire.sink>.06f && tire.mudDepth_m>0 && t.drive.reflected(t.axles)>bare &&
+                t.body.z<-.04f,"Soft soil must deform, stick, increase inertia and lower the body");
+        Tire casing;
+        casing.support(.46f,0);
+        float area=casing.area();
+        casing.support(.41f,0);
+        require(casing.area()>area && casing.normal>15000,"Tire footprint should grow under load");
+        t.park();
+        float fuel=t.fuel;
+        t.advance(.05f,{},pavement);
+        require(t.fuel==fuel && !t.driving && t.rpm==0,"Parked trucks should sleep");
+        t.driving=true;
+        t.settle(0);
+        const float initialAngle=t.heading;
+        for(int i=0;i<140;++i) {
+            Car::Controls keys;
+            keys.start=i<55;
+            if(i==60) {keys.shift=-1; keys.range=true; keys.park=true; keys.clutch=true;}
+            if(i>=60) {keys.throttle=.6f; keys.steer=.55f;}
+            t.advance(.02f,keys,[](float x,float y) {
+                return Car::Ground{.06f*std::sin(x*1.6f+y),0,true};
+            });
+        }
+        require(t.speed<-.5f && t.drive.locked && std::abs(std::remainder(t.heading-initialAngle,6.2831853f))>.01f &&
+                std::abs(t.body.roll)<.25f && t.axles[0].wheels[0].steer>t.axles[0].wheels[1].steer,
+                "Low reverse should steer over an uneven road with more lock on the inside wheel");
+        require(!t.water && t.splashes.pending.empty(),"Dry roads need neither a CFD grid nor water spray");
+        float depth=0;
+        auto ford=[&](float,float){return Car::Ground{0,.62f,false,false,depth,true};};
+        workshop::CanalWater ambient({0,0});
+        const Car::WaterEnvironment current{ambient,0,[](float,float){return 1.f;},
+            [&](float,float){return depth;},[](float,float){return Vector2{.3f,-.2f};}};
+        t.advance(.02f,{},ford,{},&current);
+        require(t.water && t.displaced_m3==0,"Approaching a bank should prime the water grid without lift");
+        require(t.water->current().y==-.2f,"A ford must sample the current into the truck's own patch");
+        for(int i=1;i<=35;++i) {
+            depth=.01f*i;
+            t.advance(.02f,{.throttle=.6f},ford);
+        }
+        float wake=0;
+        for(int i=0;i<t.water->side;++i) for(int j=0;j<t.water->side;++j)
+            wake=std::max(wake,std::abs(t.water->disturbanceCell(i,j).height));
+        require(!t.blocked && !t.drowned && t.ignition && t.rpm>400 && t.intakeDepth<0 &&
+                t.displaced_m3>.03f && wake>.0001f && t.speed<-.1f,
+                "Shallow water must admit a running truck and receive tire displacement");
+        for(int k=0;k<4;++k)
+            require(t.contacts[k].waterDepth==depth && t.immersion_m[k]>.05f,
+                    "Each tire should report its own water contact in a ford");
+        require(!t.splashes.pending.empty(),"Treads cutting the ford surface throw water");
+        t.splashes.pending.clear();
+        depth=2.2f;
+        t.advance(.04f,{},ford);
+        require(t.intakeDepth>0 && !t.drowned,"A brief splash should not drown the intake");
+        for(int i=0;i<70;++i) t.advance(.02f,{.start=true},ford);
+        std::cout<<"Flooded truck: "<<t.rpm<<" rpm, displacement "<<t.displaced_m3<<" m3"<<std::endl;
+        require(t.drowned && !t.ignition && !t.engine->locked && std::abs(t.rpm)<30 &&
+                t.displaced_m3>.8f,"Sustained submersion must arrest the crank and inhibit restart");
+        auto deep=[](float,float){return Car::Ground{-5,.62f,false,false,7.2f,true};};
+        t.splashes.pending.clear();
+        // The cab roof is initially still above the surface. Its plunge
+        // should throw spray; only test for silence once it is underwater.
+        for(int i=0;i<200;++i) t.advance(.02f,{},deep);
+        require(t.intakeDepth>3 && !t.splashes.pending.empty(),"The sinking cab displaces water at the surface");
+        t.splashes.pending.clear();
+        for(int i=0;i<100;++i) t.advance(.02f,{},deep);
+        require(t.splashes.pending.empty(),"Fully submerged truck must not throw airborne spray");
+        require(t.drowned && t.intakeDepth>5 && std::abs(t.body.z+5)<.2f && std::abs(t.body.vz)<.25f &&
+                std::abs(t.body.pitch)<.15f && std::abs(t.body.roll)<.15f,
+                "A flooded truck must sink completely and settle on the submerged bed");
+        t.advance(.02f,{},pavement);
+        require(!t.water && t.drowned,"Leaving water releases the patch before the intake drains");
+        t.park();
+        require(!t.drowned && !t.water && !t.ignition,"Recovery must clear flooding without starting the engine");
+    }
+}
+
 int main(int argc, char** argv) try {
+    if(argc==3 && std::string_view(argv[2])=="--transmission") {
+        checkRoadTransmission(argv[1]);
+        return 0;
+    }
+    if(argc==3 && std::string_view(argv[2])=="--predictive-petrol") {
+        const Car::Surface road=[](float,float){return Car::Ground{0,0,true};};
+        unsigned failures=0;
+        for(const auto& model:garage::catalogue) {
+            if(model.model==garage::Model::truck) continue;
+            for(bool live:{false,true})
+            try {
+                Car car;
+                const garage::Livery finish{model.model,model.body,model.wings};
+                const auto file=std::filesystem::path(argv[1])/model.drawing;
+                car.install(file,finish,live ? Car::Timing::interactive : Car::Timing::fixed);
+                car.board();
+                if(live) car.prioritizeDriving();
+                const auto* drive=car.roadDrive();
+                require(drive && !car.diesel,"Missing predictive petrol installation");
+                const auto fuel=drive->state().tank_kg();
+                for(int i=0;i<65;++i) car.advance(.02f,{.throttle=.2f,.start=true},road);
+                std::cout<<"predictive_petrol_start,"<<model.drawing<<','<<car.rpm<<','
+                         <<drive->state().charge().totals.sparks<<std::endl;
+                require(car.rpm>500 && drive->state().charge().totals.sparks>0,
+                        "Petrol engine did not start under its own ignition");
+                for(int i=0;i<100;++i)
+                    car.advance(.02f,{.throttle=.8f,.shift=i==0,.park=i==0},road);
+                std::cout<<"predictive_petrol_drive,"<<model.drawing<<','<<car.rpm<<','<<car.speed
+                         <<','<<fuel-drive->state().tank_kg()<<std::endl;
+                require(car.speed>1 && car.rpm>450 && std::abs(car.body.roll)<.2f &&
+                        drive->state().tank_kg()<fuel && drive->total.steps>0 &&
+                        (live ? drive->total.longestTick>std::chrono::microseconds(20) :
+                                drive->total.longestTick==std::chrono::microseconds(20)),
+                        "Invalid predictive petrol launch, fuel use or solver identity");
+                checkVehicleExhaust(car.audioFeed,car.rpm);
+                Car restored;
+                restored.install(file,finish);
+                require(restored.roadDrive() && restored.engine->total.elapsed.count()==0,
+                        "Passenger car refit must create a cold predictive drive");
+            } catch(const std::exception& e) {
+                std::cerr<<model.drawing<<": "<<e.what()<<'\n';
+                ++failures;
+            }
+        }
+        return failures ? 1 : 0;
+    }
+    if(argc==3 && (std::string_view(argv[2])=="--predictive-road" ||
+                   std::string_view(argv[2])=="--predictive-road-fixed")) {
+        checkExhaustGaps();
+        checkPredictiveTruck(std::filesystem::path(argv[1])/Car::stockDrawing,
+                             std::string_view(argv[2])=="--predictive-road-fixed");
+        return 0;
+    }
+    checkRoadTransmission(argv[1]);
     checkTireSounds(std::filesystem::path(argv[1]).parent_path()/"assets"/"ambience"/"tires");
+    checkExhaustGaps();
     checkCurrents();
     checkTraffic();
     checkRoadMeshes();
@@ -1413,8 +1991,8 @@ int main(int argc, char** argv) try {
         if(model.model==garage::Model::truck) continue;
         Car car;
         car.install(std::filesystem::path(argv[1])/model.drawing,{model.model,model.body,model.wings});
-        require(!car.hasWinch() && !car.diesel && car.engine->getEngineLayout()->cylinders.size()==4 &&
-                car.engine->getMagnetoCount()==1 && car.gearbox.highest==4,"Civilian running gear and ignition");
+        require(!car.hasWinch() && !car.diesel && car.motorLayout->cylinders.size()==4 &&
+                car.engine->ignition().magnetos==1 && car.gearbox.highest==4,"Civilian running gear and ignition");
         car.board();
         const Car::Surface road=[](float,float){return Car::Ground{0,0,true};};
         for(int i=0;i<65;++i) car.advance(.02f,{.throttle=.2f,.start=true,.range=i==0},road);
@@ -1423,6 +2001,7 @@ int main(int argc, char** argv) try {
         for(int i=0;i<100;++i) car.advance(.02f,{.throttle=.8f,.shift=i==0,.park=i==0},road);
         std::cerr<<model.name<<" road "<<car.rpm<<" rpm, "<<car.speed<<" m/s\n";
         require(car.speed>1 && car.rpm>450 && std::abs(car.body.roll)<.2f,"Rear drive launch on level pavement");
+        checkVehicleExhaust(car.audioFeed,car.rpm);
     }
     {
         const Vector2 way[]={{-40,0},{0,0},{24,9},{44,10}};
@@ -1468,6 +2047,36 @@ int main(int argc, char** argv) try {
                 "Sleepers have lower, separate impacts between rail heads");
     }
     {
+        StandExhaustLoop loop(.001);
+        std::vector<float> main(40,1),other(40,-1);
+        loop.fresh(main,other,3000);
+        main.assign(5,2);
+        other.assign(5,-2);
+        loop.fresh(main,other,3000);
+        require(main.size()==5 && other.size()==5 && main.front()==2 && other.front()==-2 &&
+            !loop.bridge(main,other,5),"Do not prepend replay to available exhaust");
+        main.clear(); other.clear();
+        require(loop.bridge(main,other,5) && main.front()==2 && other.front()==-2 && main.back()==1,
+                "Crossfade both banks on a short gap");
+        main.assign(5,3); other.assign(5,-3);
+        loop.fresh(main,other,1500);
+        require(main.size()==5 && main.front()==1 && main.back()==3 && other.back()==-3,
+                "Smooth the return to fresh pressure without adding time");
+        main.clear(); other.clear();
+        require(loop.bridge(main,other,5) && main.size()==5 && other.size()==5,
+                "Use a short measured fragment before an entire cycle is available");
+        main.clear(); other.clear();
+        loop.clear();
+        require(!loop.bridge(main,other,5),"Leaving the cab must discard old exhaust");
+        main.assign(200,1);
+        loop.fresh(main,other,3000);
+        main.clear();
+        require(loop.bridge(main,other,40) && other.empty(),"Single bank playback");
+        loop.fresh(main,other,0);
+        main.clear();
+        require(!loop.bridge(main,other,5),"Stopped engine must not loop");
+    }
+    {
         truck_view::FramePacing pacing;
         float elapsed=0,sim=0;
         for(int i=0;i<60;++i) {
@@ -1478,6 +2087,31 @@ int main(int argc, char** argv) try {
             sim+=step;
         }
         require(std::abs(elapsed-sim)<.00001f,"Pay back a presentation stall without slowing the truck");
+        truck_view::FramePacing live;
+        const auto first=live.live(.150f);
+        live.observe(first,.240,.150f);
+        const auto next=live.live(.150f);
+        require(first<=.012f && next<=.002001f && live.deferred==0 &&
+                std::abs(live.skipped_s+first+next-.300)<1e-7,"Live overload must shed and report wall debt");
+        live.observe(next,.001,.010f);
+        require(live.live(.010f)>next && pacing.skipped_s==0,"Only the live clock can skip and recover");
+        truck_view::FramePacing starter;
+        starter.observe(.012f,.080,.2f,true);
+        require(std::abs(starter.live(.2f)-.012f)<1e-6f,"Starter must use the additional slow-frame budget");
+        starter.observe(.012f,.080,.2f,false);
+        require(std::abs(starter.live(.2f)-.006f)<1e-6f,"Release must restore normal driving limits");
+        for(int i=0;i<20;++i) starter.observe(.010f,.004,.050f);
+        require(starter.live(.05f)==.05f,"A fast solver must be allowed to cover the full frame");
+        starter.observe(.025f,.034,.025f);
+        require(starter.live(.05f)==.05f,"One preempted frame must not discard the next grant");
+        const double skippedBefore=starter.skipped_s;
+        const float delayed=starter.live(.085f);
+        const float caught=starter.live(.025f);
+        require(std::abs(delayed+caught-.110f)<1e-6f && starter.skipped_s-skippedBefore<1e-6 && starter.deferred<1e-6f,
+                "Repay a short presentation delay with the available spare capacity");
+        for(int i=0;i<4;++i) starter.observe(.025f,.034,.025f);
+        require(starter.live(.05f)<.012f && starter.skipped_s>skippedBefore,
+                "Persistent overload must exhaust the bounded spare time and shed demand");
     }
     for(auto band:{scene_depth::floating,scene_depth::fixed}) {
         float previous=0;
@@ -2863,6 +3497,7 @@ int main(int argc, char** argv) try {
     checkVehicleMass();
     checkWinch(std::filesystem::path(argv[1])/"danube-t4.xml");
     checkTruckPush(std::filesystem::path(argv[1])/Car::stockDrawing);
+    checkPredictiveTruck(std::filesystem::path(argv[1])/Car::stockDrawing);
     checkTruckBank(std::filesystem::path(argv[1])/Car::stockDrawing);
     checkTruckBalance(std::filesystem::path(argv[1])/"danube-t4.xml");
     {
@@ -3022,260 +3657,6 @@ int main(int argc, char** argv) try {
                 "Even a high fall should end in ground contact without a second launch");
     }
     {
-        Car t;
-        t.install(std::filesystem::path(argv[1])/Car::stockDrawing);
-        require(t.engine->getMagnetoCount()==0 && t.engine->getEngineLayout()->cylinders.size()==6,
-                "Truck must have the six-cylinder diesel");
-        t.driving=true;
-        auto pavement=[](float,float){return Car::Ground{0,0,true};};
-        // Keep the accelerator down across all upshifts. An undersized
-        // clutch used to leave the engine at ignition cut even in fourth.
-        require(t.clutchAssist,"A new truck must default to clutch assist");
-        for(int i=0;i<760;++i) {
-            Car::Controls keys;
-            keys.start=i<55;
-            keys.range=i==80 || i==90 || i==275;
-            keys.park=i==200;
-            keys.throttle=i>=200;
-            keys.shift=i==200 || i==300 || i==450 || i==620;
-            t.advance(.02f,keys,pavement);
-            require(t.drive.locked==(i>=80 && i<90),"Range must toggle at rest but not at road speed");
-            if(i==199) require(t.rpm>600 && t.rpm<950,"T4 idle must settle below fast idle");
-            if(i==340 || i==490 || i==660)
-                require(t.engine->isClutchEngaged() && t.rpm<2700,"Assisted upshift must drop RPM and lock");
-            if(t.speed*3.6f>=60) {
-                require(t.gearbox.currentGear==4 && t.engine->isClutchEngaged() &&
-                        t.rpm>1950 && t.rpm<2200,"Direct fourth should turn about 2070 RPM at 60 km/h");
-                break;
-            }
-        }
-        require(t.speed*3.6f>=60,"Truck must reach road speed under its own power");
-        for(int gear=5;gear<=7;++gear) {
-            const float previous=t.gearbox.ratio(false);
-            for(int i=0;i<50;++i)
-                t.advance(.02f,{.throttle=.5f,.shift=i==0},pavement);
-            const float ratio=t.gearbox.ratio(false);
-            const float crank=t.engine->getCrankshaft()->getSpeed_rad_s();
-            const float shaft=t.engine->getDriveshaft()->getSpeed_rad_s();
-            require(t.gearbox.currentGear==gear && ratio>0 && ratio<previous &&
-                    t.engine->isClutchEngaged() && shaft>0 && std::abs(crank-ratio*shaft)<.01f,
-                    "Each overdrive must lock the running engine to the new shaft ratio");
-        }
-        t.advance(.02f,{.shift=1},pavement);
-        require(t.gearbox.currentGear==7 && t.engine->isClutchEngaged(),
-                "Shifting above seventh must not interrupt drive");
-        for(int gear=6;gear>=4;--gear) {
-            t.advance(.02f,{.shift=-1,.clutch=true},pavement);
-            require(t.gearbox.currentGear==gear,"Downshift through the overdrives to direct fourth");
-        }
-        // With the tires in the air there is no road drag to hide an
-        // open clutch. Test the assisted low-RPM cutoff in both directions.
-        const auto freeSpin=[&](int gear,bool pedal) {
-            Car coast;
-            coast.install(std::filesystem::path(argv[1])/"danube-t4.xml");
-            coast.driving=coast.ignition=coast.clutchAssist=true;
-            coast.parking=false;
-            coast.settle(20);
-            coast.gearbox.currentGear=gear;
-            const float ratio=gear ? coast.gearbox.ratio(false) : 6.f;
-            const float shaft=45.f/ratio;
-            coast.engine->setTransmissionGearRatio(ratio);
-            coast.engine->getCrankshaft()->setSpeed_rad_s(45);
-            coast.engine->getDriveshaft()->setSpeed_rad_s(shaft);
-            if(gear) {
-                coast.gearbox.clutchEngagement=1;
-                coast.engine->setClutchEngaged(true);
-            }
-            for(auto& axle:coast.axles) for(auto& wheel:axle.wheels)
-                wheel.omega=shaft/DriveConnection::differentialRatio;
-            for(int i=0;i<15;++i) coast.advance(.02f,{.stop=i==0,.clutch=pedal},pavement);
-            require(!coast.ignition && coast.engine->isClutchEngaged()==(gear!=0 && !pedal),
-                    "K must not disengage an assisted gearbox, but Shift and neutral must");
-            const float output=coast.engine->getDriveshaft()->getSpeed_rad_s();
-            if(gear && !pedal)
-                require(std::abs(coast.engine->getCrankshaft()->getSpeed_rad_s()-ratio*output)<.01f,
-                        "The wheels must back-drive the unpowered crank below idle");
-            std::cout<<"T4 coast: gear "<<gear<<" clutch pedal "<<pedal<<" retained "<<output/shaft<<std::endl;
-            return output/shaft;
-        };
-        const float neutral=freeSpin(0,false);
-        require(neutral>.5f && neutral<.97f && freeSpin(1,true)>.5f,
-                "Unloaded neutral and declutched axles should coast with bearing losses");
-        require(std::abs(freeSpin(1,false))<neutral && std::abs(freeSpin(-1,false))<neutral,
-                "Compression must slow both forward and reverse more than neutral");
-        // A sloped railing must catch the bumper before either front tire,
-        // without blocking the road beneath it or beyond the end of the ramp.
-        const std::array guards{Car::Barrier{0,0,3.8f,0,1,6,.17f,.31f,-.05f}};
-        const auto driveAtRail=[&](float y,float height) {
-            t.park();
-            t.driving=true;
-            t.parking=false;
-            t.settle(height);
-            t.x=-3.3f;
-            t.y=y;
-            t.heading=0;
-            t.speed=22;
-            t.advance(.06f,{},[&](float,float){return Car::Ground{height,0,true};},{},nullptr,guards);
-        };
-        driveAtRail(4,3.3f);
-        require(t.blocked && t.x<=-2.92f && std::abs(t.speed)<.5f,"Fast bumper impact must stop at the guard");
-        t.speed=-4;
-        t.advance(.04f,{},[](float,float){return Car::Ground{3.3f,0,true};},{},nullptr,guards);
-        require(!t.blocked && t.x<-3,"Truck must be free to reverse away from a guard");
-        driveAtRail(4,0);
-        require(!t.blocked && t.x>-2.5f,"Elevated guard must not block an underpass");
-        driveAtRail(8,3.3f);
-        require(!t.blocked && t.x>-2.5f,"Guard must end with the bridge panel");
-        // Slide along connected panels under repeated pressure, including
-        // the instant the bumper reaches the next panel's end cap.
-        const std::array wall{Car::Barrier{-6,0,1,1,0,6,.2f,2,0},
-                              Car::Barrier{6,0,1,1,0,6,.2f,2,0}};
-        t.park();
-        t.driving=true;
-        t.parking=false;
-        t.settle(0);
-        t.heading=0;
-        t.x=-3;
-        t.y=1.285f;
-        t.speed=7;
-        for(int k=0;k<8;++k) {
-            t.sway=-1;
-            t.advance(.04f,{},pavement,{},nullptr,wall);
-            require(t.y>=1.279f && t.speed>4,"A long wall must not trap a truck pressed against its side");
-        }
-        require(t.x>-1.5f,"The truck must travel along the wall across a joint");
-        const Vector2 n{.6f,.8f};
-        Vector2 v{-5,0}; // -3 inward, +4 tangent
-        planar_contact::slide(n,v.x,v.y);
-        require(std::abs(Vector2DotProduct(n,v))<1e-5f && std::abs(Vector2Length(v)-3.82f)<1e-5f,
-                "Cancel only normal approach plus load-limited sliding friction");
-        v={1,2};
-        planar_contact::slide(n,v.x,v.y);
-        require(v.x==1 && v.y==2,"A separating velocity must not be damped");
-    }
-    {
-        Car t;
-        t.install(std::filesystem::path(argv[1])/"danube-t4.xml");
-        t.driving=true;
-        auto pavement=[](float,float){return Car::Ground{0,0,true};};
-        const auto initial=t.fuel;
-        // Select the full range with the manual clutch while parked.
-        t.advance(.02f,{.range=true,.toggleAssist=true},pavement);
-        require(!t.clutchAssist,"V disables assist independently on this truck");
-        for(int gear=1;gear<=7;++gear) {
-            t.advance(.02f,{.shift=1,.clutch=true},pavement);
-            require(t.gearbox.currentGear==gear && t.drive.locked &&
-                    std::abs(t.gearbox.ratio(true)-1.87f*t.gearbox.ratio(false))<1e-5f,
-                    "All seven manual gears are available in low range");
-        }
-        for(int gear=6;gear>=0;--gear) t.advance(.02f,{.shift=-1,.clutch=true},pavement);
-        t.advance(.02f,{.range=true},pavement);
-        const auto started=std::chrono::steady_clock::now();
-        for(int i=0;i<200;++i) {
-            Car::Controls keys;
-            keys.start=i<55;
-            keys.shift=i==58 || i==60;
-            keys.clutch=i>=59 && i<65;
-            keys.park=i==60;
-            keys.throttle=i>=60?.65f:0;
-            keys.lamp=i==8;
-            t.advance(.02f,keys,pavement);
-            if(i==0) require(t.amps>100 && t.volts<12,"DC starter must draw battery current");
-            if(i==58) require(t.gearbox.currentGear==0,"Manual shifts require the clutch pedal");
-            if(i==64) require(t.gearbox.currentGear==1 && t.gearbox.clutchEngagement==0,
-                             "Holding the pedal keeps first gear disconnected");
-        }
-        require(t.fuel<initial && t.speed>1 && t.rpm>400 && t.rpm<3400 && t.bulbs[0].light>.5f,
-                "The installed V8 must start from its battery, burn fuel and drive the loaded wheels");
-        const auto elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-started);
-        std::cout<<"T4: "<<t.time<<" simulated seconds in "<<elapsed.count()<<" s (physics only), "
-                 <<t.speed<<" m/s, "<<t.rpm<<" rpm\n";
-        require(t.engine->getCoolantState()->radiatorAirSpeed_m_s>4.f,"Fan and road motion should cool the radiator");
-        const auto bare=t.drive.reflected(t.axles);
-        require(t.engine->isClutchEngaged() && std::abs(t.engine->getDriveshaft()->getMomentOfInertia_kgm2()-bare)<.001f
-                && !t.engine->getDriveshaft()->getPropeller() && t.exhaust>0 && t.oil>0,
-                "The road transmission must reflect running gear, not test propeller inertia");
-        Car::Controls brake;
-        brake.brake=1;
-        brake.clutch=true;
-        for(int i=0;i<100;++i) t.advance(.02f,brake,pavement);
-        require(std::abs(t.speed)<.25f,"Drum brakes should stop the truck");
-        auto bog=[](float,float){return Car::Ground{0,1,false};};
-        for(int i=0;i<65;++i) t.advance(.02f,brake,bog);
-        const auto& tire=t.axles[0].wheels[0].tire;
-        require(tire.sink>.06f && tire.mudDepth_m>0 && t.drive.reflected(t.axles)>bare &&
-                t.body.z<-.04f,"Soft soil must deform, stick, increase inertia and lower the body");
-        Tire casing;
-        casing.support(.46f,0);
-        float area=casing.area();
-        casing.support(.41f,0);
-        require(casing.area()>area && casing.normal>15000,"Tire footprint should grow under load");
-        t.park();
-        float fuel=t.fuel;
-        t.advance(.05f,{},pavement);
-        require(t.fuel==fuel && !t.driving && t.rpm==0,"Parked trucks should sleep");
-        t.driving=true;
-        t.settle(0);
-        const float initialAngle=t.heading;
-        for(int i=0;i<140;++i) {
-            Car::Controls keys;
-            keys.start=i<55;
-            if(i==60) {keys.shift=-1; keys.range=true; keys.park=true; keys.clutch=true;}
-            if(i>=60) {keys.throttle=.6f; keys.steer=.55f;}
-            t.advance(.02f,keys,[](float x,float y) {
-                return Car::Ground{.06f*std::sin(x*1.6f+y),0,true};
-            });
-        }
-        require(t.speed<-.5f && t.drive.locked && std::abs(std::remainder(t.heading-initialAngle,6.2831853f))>.01f &&
-                std::abs(t.body.roll)<.25f && t.axles[0].wheels[0].steer>t.axles[0].wheels[1].steer,
-                "Low reverse should steer over an uneven road with more lock on the inside wheel");
-        require(!t.water && t.splashes.pending.empty(),"Dry roads need neither a CFD grid nor water spray");
-        float depth=0;
-        auto ford=[&](float,float){return Car::Ground{0,.62f,false,false,depth,true};};
-        workshop::CanalWater ambient({0,0});
-        const Car::WaterEnvironment current{ambient,0,[](float,float){return 1.f;},
-            [&](float,float){return depth;},[](float,float){return Vector2{.3f,-.2f};}};
-        t.advance(.02f,{},ford,{},&current);
-        require(t.water && t.displaced_m3==0,"Approaching a bank should prime the water grid without lift");
-        require(t.water->current().y==-.2f,"A ford must sample the current into the truck's own patch");
-        for(int i=1;i<=35;++i) {
-            depth=.01f*i;
-            t.advance(.02f,{.throttle=.6f},ford);
-        }
-        float wake=0;
-        for(int i=0;i<t.water->side;++i) for(int j=0;j<t.water->side;++j)
-            wake=std::max(wake,std::abs(t.water->disturbanceCell(i,j).height));
-        require(!t.blocked && !t.drowned && t.ignition && t.rpm>400 && t.intakeDepth<0 &&
-                t.displaced_m3>.03f && wake>.0001f && t.speed<-.1f,
-                "Shallow water must admit a running truck and receive tire displacement");
-        for(int k=0;k<4;++k)
-            require(t.contacts[k].waterDepth==depth && t.immersion_m[k]>.05f,
-                    "Each tire should report its own water contact in a ford");
-        require(!t.splashes.pending.empty(),"Treads cutting the ford surface throw water");
-        t.splashes.pending.clear();
-        depth=2.2f;
-        t.advance(.04f,{},ford);
-        require(t.intakeDepth>0 && !t.drowned,"A brief splash should not drown the intake");
-        for(int i=0;i<70;++i) t.advance(.02f,{.start=true},ford);
-        std::cout<<"Flooded truck: "<<t.rpm<<" rpm, displacement "<<t.displaced_m3<<" m3"<<std::endl;
-        require(t.drowned && !t.ignition && !t.engine->isClutchEngaged() && std::abs(t.rpm)<30 &&
-                t.displaced_m3>.8f,"Sustained submersion must arrest the crank and inhibit restart");
-        auto deep=[](float,float){return Car::Ground{-5,.62f,false,false,7.2f,true};};
-        t.splashes.pending.clear();
-        // The cab roof is initially still above the surface. Its plunge
-        // should throw spray; only test for silence once it is underwater.
-        for(int i=0;i<200;++i) t.advance(.02f,{},deep);
-        require(t.intakeDepth>3 && !t.splashes.pending.empty(),"The sinking cab displaces water at the surface");
-        t.splashes.pending.clear();
-        for(int i=0;i<100;++i) t.advance(.02f,{},deep);
-        require(t.splashes.pending.empty(),"Fully submerged truck must not throw airborne spray");
-        require(t.drowned && t.intakeDepth>5 && std::abs(t.body.z+5)<.2f && std::abs(t.body.vz)<.25f &&
-                std::abs(t.body.pitch)<.15f && std::abs(t.body.roll)<.15f,
-                "A flooded truck must sink completely and settle on the submerged bed");
-        t.advance(.02f,{},pavement);
-        require(!t.water && t.drowned,"Leaving water releases the patch before the intake drains");
-        t.park();
-        require(!t.drowned && !t.water && !t.ignition,"Recovery must clear flooding without starting the engine");
         Mud patch;
         Tire rubber;
         rubber.support(.455f,0);
@@ -3435,14 +3816,57 @@ int main(int argc, char** argv) try {
         const auto shaft = std::ranges::find(layout.shafts, ShaftRole::propeller, &ShaftLayout<float>::role);
         require(shaft != layout.shafts.end(), "Missing stock output shaft");
         checkStand(layout, name == "continental-r975-c4");
+        if(name=="v12") {
+            auto view=std::make_unique<EngineScene>();
+            auto sample=state;
+            const auto glowingVertices=[&] {
+                const auto& mesh=view->build(sample);
+                return std::ranges::count_if(mesh,[](const auto& vertex) {
+                    const auto& m=vertex.material;
+                    return std::abs(m.x-.90f)<1e-5f && std::abs(m.y-.46f)<1e-5f &&
+                           std::abs(m.z-.06f)<1e-5f && std::abs(m.w-.80f)<1e-5f;
+                });
+            };
+            const auto cold=glowingVertices();
+            for(auto& pipe:sample.pipeGas) pipe.wallTemperature_K=1100;
+            const auto hot=glowingVertices();
+            require(hot>cold && glowingVertices()==hot,"Cached V12 exhaust retains its hot finish");
+            sample.pipeGas=state.pipeGas;
+            require(glowingVertices()==cold,"Cooling must invalidate the exterior pipe finish");
+        }
         if(name=="v8") {
+            {
+                auto all=std::make_unique<EngineScene>();
+                const auto dir=std::filesystem::path(argv[1]);
+                const auto launch=dir/"canal-launch.xml";
+                all->truck.install(dir/Car::stockDrawing);
+                all->boat.install(launch);
+                const auto site=all->getWorkshopLocationIndex();
+                all->teleportWorkshop(site+1,launch);
+                require(all->truck.roadDrive() && all->boat.predictiveInstalled(),"Predictive workshop transfer");
+                all->teleportWorkshop(site,launch);
+                require(all->boat.predictiveInstalled(),"Predictive launch retained on return");
+                all->build(state);
+                for(const auto model:{garage::Model::seven,garage::Model::balilla,garage::Model::saloon,garage::Model::truck})
+                    require(all->spawnInHangar({model,7,5},dir) && all->truck.roadDrive() &&
+                            all->truck.livery.model==model,"Predictive garage reselection");
+            }
             auto bay=std::make_unique<EngineScene>();
             const auto directory=std::filesystem::path(argv[1]);
             bay->truck.install(directory/Car::stockDrawing);
+            const auto original=bay->truck.roadDrive();
+            require(original,"Live T4 must have a predictive drive");
+            const auto home=bay->getWorkshopLocationIndex();
+            bay->teleportWorkshop(home+1,directory/"canal-launch.xml");
+            require(bay->truck.roadDrive() && bay->truck.roadDrive()!=original,
+                    "A new workshop must honour the session road solver");
+            bay->teleportWorkshop(home,directory/"canal-launch.xml");
+            require(bay->truck.roadDrive()==original,"Returning must preserve the original T4 drive");
             bay->build(state);
             for(const auto model:{garage::Model::seven,garage::Model::balilla,garage::Model::saloon}) {
                 require(bay->spawnInHangar({model,7,5},directory) && bay->vehicleCount()==1 &&
-                        bay->truck.livery.model==model,"Replace an occupied hangar slot in place");
+                        bay->truck.livery.model==model && bay->truck.roadDrive(),
+                        "A passenger car must have a predictive drive");
                 const auto& vertices=bay->build(state);
                 const auto finish=[&](int index) {
                     const auto& c=garage::paints[index];
@@ -3461,7 +3885,8 @@ int main(int argc, char** argv) try {
             require(!bay->spawnInHangar({},directory/"missing") && bay->truck.engine.get()==saved,
                     "A failed install must keep the original vehicle");
             bay->truck.y+=10;
-            require(bay->spawnInHangar({},directory) && bay->vehicleCount()==2 && bay->truck.hasWinch(),
+            require(bay->spawnInHangar({},directory) && bay->vehicleCount()==2 && bay->truck.hasWinch() &&
+                    bay->truck.roadDrive(),
                     "A car outside the bay survives spawning a truck");
             require(bay->spawnInHangar({garage::Model::seven,2,1},directory) && bay->vehicleCount()==2,
                     "Reuse occupied nonzero bay slots too");
@@ -3731,7 +4156,7 @@ int main(int argc, char** argv) try {
                     }
                     require(tiles.size()==34,"All 18 cube faces and 16 truck beams get shadow maps");
                 }
-                const auto circuit=*truck.engine->getElectricalStatus();
+                const auto circuit=truck.engine->circuit().getStatus();
                 float current=0;
                 for(size_t i=0;i<truck.bulbs.size();++i) {
                     const auto& bulb=truck.bulbs[i];
@@ -3841,13 +4266,13 @@ int main(int argc, char** argv) try {
                     scene->build(state);
                 }
                 scene->takeControl(Target::truck);
-                truck.engine->setBatteryCharge(0);
+                truck.engine->circuit().setBatteryCharge(0);
                 Car::Controls cut;
                 cut.stop=true;
                 for(int i=0;i<14;++i) scene->advanceTruck(.02f,cut);
                 scene->build(state);
                 require(truckBeams().empty() && truck.bulbs[0].current_A==0,"No headlights on a depleted battery without generation");
-                truck.engine->setBatteryCharge(initialCharge);
+                truck.engine->circuit().setBatteryCharge(initialCharge);
                 scene->truck.park();
                 truck.driving=true;
                 const auto weather=scene->getWeather();
@@ -4281,7 +4706,8 @@ int main(int argc, char** argv) try {
                     require(port->toggleMooring() && !b.rig.mooring.deployed() && b.rig.anchor.deployed(),
                             "Casting off does not affect the anchor");
                     const auto p=Vector3Add(port->boatPosition(),{11*u,0,4*u});
-                    require(port->spawnBoat(p,0,drawing),"Spawn a second launch over open water");
+                    require(port->spawnBoat(p,0,drawing) && port->boat.predictiveInstalled(),
+                            "Spawn a second predictive launch over open water");
                     port->build(state);
                     require(!port->boat.rig.mooring.deployed(),"An open-water launch has no starter line");
                     const auto& lamps=port->getLighting().vehicles;
@@ -7379,7 +7805,7 @@ int main(int argc, char** argv) try {
                             t.parking=false;
                             t.speed=7;
                             const float spin=t.speed/Tire::loadedRadius_m;
-                            t.engine->getDriveshaft()->setSpeed_rad_s(spin*DriveConnection::differentialRatio);
+                            t.engine->recover(0,spin*DriveConnection::differentialRatio);
                             for(auto& axle:t.axles) for(auto& w:axle.wheels) w.omega=spin;
                             for(int i=0;i<150 && (target-t.x)*std::cos(heading)>0;++i)
                                 yard->advanceTruck(.04f,{});
@@ -7564,6 +7990,32 @@ int main(int argc, char** argv) try {
                 require(scene->terrainRevision()==groundRevision && !scene->terrainIndices().empty(),
                         "Late buildings must not replace native terrain");
                 require(!scene->instances()[EngineScene::grassClose].empty(),"Keep grass when adding buildings");
+                {
+                    // Submit identical decoded geometry, then queue a real
+                    // removal behind it. Only the removal needs an upload.
+                    const Vector3 eye{0,0,base+u};
+                    const auto revision=scene->instanceRevision();
+                    auto duplicate=closeWindow;
+                    duplicate[world::MapTile::slot(closeTile->key)]=std::make_shared<world::MapTile>(*closeTile);
+                    scene->setMapWindow(window,duplicate);
+                    scene->build(state,nullptr,.016f);
+                    const auto waitForHouse=[&](bool expected) {
+                        const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+                        do {
+                            scene->build(state,nullptr,.016f);
+                            scene->selectScenery(eye,{});
+                            if(hasHouse()==expected) return;
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        } while(std::chrono::steady_clock::now()<end);
+                        require(false,"Timed out publishing replacement footprints");
+                    };
+                    scene->setMapWindow(window);
+                    waitForHouse(false);
+                    require(scene->instanceRevision()==revision+1,"Duplicate footprint forced another upload");
+                    scene->setMapWindow(window,closeWindow);
+                    waitForHouse(true);
+                    require(scene->instanceRevision()==revision+2,"Restored footprint was not uploaded once");
+                }
                 const auto fullSize=scene->terrainVertices().size();
                 const auto nativeCount=scene->nativeVertices().size();
                 for(float quality:{.8f,.2f,1.1f,1.f}) {

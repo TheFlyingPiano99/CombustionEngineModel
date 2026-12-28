@@ -10,8 +10,7 @@
 #include <unordered_map>
 
 namespace traffic {
-// Shared by the static obstruction index, spawn checks and the moving
-// neighbour list. Coordinates may be negative in either direction.
+// Sparse grid for road segments, spawn checks and moving neighbours.
 template<class T> struct Grid {
     static int cell(float x) { return int(std::floor(x/24)); }
     static std::uint64_t key(int x,int y) { return std::uint64_t(unsigned(x))<<32 | unsigned(y); }
@@ -176,7 +175,45 @@ struct Roads {
     }
 };
 
-struct Scenery : Grid<Barrier> {};
+// Unlike the open road network, the static obstructions are a bounded
+// snapshot. Replacing thousands of hash nodes and per-cell allocations
+// on each streamed footprint update stalls the presentation thread.
+// Store a flat list and link it backwards so visits retain insertion order.
+struct Scenery {
+    static constexpr float reach=4300.f;
+private:
+    static constexpr auto cell=Grid<Barrier>::cell;
+    std::vector<Barrier> entries;
+    std::vector<unsigned> heads,next;
+    int left{},right{},bottom{},top{};
+    size_t index(int x,int y) const { return size_t(y-bottom)*(right-left+1)+(x-left); }
+public:
+    explicit Scenery(std::vector<Barrier> obstacles) : entries(std::move(obstacles)) {
+        if(entries.empty()) return;
+        left=right=cell(entries.front().x);
+        bottom=top=cell(entries.front().y);
+        for(const auto& b:entries) {
+            const int x=cell(b.x),y=cell(b.y);
+            left=std::min(left,x);
+            right=std::max(right,x);
+            bottom=std::min(bottom,y);
+            top=std::max(top,y);
+        }
+        heads.resize(index(right,top)+1);
+        next.resize(entries.size());
+        for(unsigned k=unsigned(entries.size());k>0;--k) {
+            const auto& b=entries[k-1];
+            next[k-1]=std::exchange(heads[index(cell(b.x),cell(b.y))],k);
+        }
+    }
+    void visit(Vector2 p,float radius,auto visitItem) const {
+        if(heads.empty()) return;
+        const int x0=std::max(left,cell(p.x-radius)),x1=std::min(right,cell(p.x+radius));
+        const int y0=std::max(bottom,cell(p.y-radius)),y1=std::min(top,cell(p.y+radius));
+        for(int y=y0;y<=y1;++y) for(int x=x0;x<=x1;++x)
+            for(unsigned k=heads[index(x,y)];k;k=next[k-1]) visitItem(entries[k-1]);
+    }
+};
 struct Player {
     Barrier box{};
     Vector2 velocity{};

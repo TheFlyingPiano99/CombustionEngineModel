@@ -6,6 +6,7 @@
 #include "mechanics/measured_assembly.hpp"
 #include "engine/combustion_engine.hpp"
 #include "editor/engine_schematic.hpp"
+#include "editor/physical_input.hpp"
 #include "layout/gauge_ranges.hpp"
 
 // A cold-start assembly, not a save of a running solver. All references are
@@ -25,7 +26,9 @@ namespace engine_document {
         };
         struct Cam {
             std::size_t passage;
-            T diameter_m, lift_m, opening_rad, duration_rad, offset_rad, ratio;
+            T diameter_m;
+            std::optional<T> lift_m;
+            T opening_rad, duration_rad, offset_rad, ratio;
         };
         struct Scavenging {
             std::size_t crankcase, transfer;
@@ -76,7 +79,9 @@ namespace engine_document {
         EngineLayout<T> layout;
         std::vector<engine_schematic::CardEdit> drawing;
         std::shared_ptr<const MeasuredAssembly> reference;
+        PhysicalDrawing physical;
 
+        ResolvedDrawing resolve(const engine_editor::Design<T>& dimensions) const;
         CombustionEngine<T> assemble(const engine_editor::Design<T>& dimensions) const;
     };
 

@@ -1,0 +1,757 @@
+--- a/src/engine/shaft_cycle.hpp
++++ b/src/engine/shaft_cycle.hpp
+@@ -362,28 +362,11 @@
+         const double drag = std::copysign(start.bearing+start.rings,omega)+aux;
+         const double acceleration = (start.gasTorque+torque-start.inertiaTorque-drag)/(start.inertia+driveInertia);
+         double predicted = controlled ? omega : omega+dt*acceleration;
+-        // A displacement subtracts two nearly equal chamber volumes.
+-        // Compare kinetic energy with the resolution of p*dV and the
+-        // cumulative work counters. Below that resolution use the torque
+-        // impulse above, retaining its sign and the actual gas trajectory.
+-        const double speed2 = std::max(omega*omega,predicted*predicted);
+-        constexpr double eps = std::numeric_limits<double>::epsilon();
+-        bool tinyMotion = speed2 <= eps;
+-        if (!controlled && !tinyMotion && speed2 < std::sqrt(eps)) {
+-            double scale = std::abs(gas.totals.work_J)+std::abs(gas.totals.ventWork_J);
+-            for (const auto& c : gas.cylinders) {
+-                const auto& cell = gas.network.gas.cell(c.chamber);
+-                scale += (double(cell.gas.pressure)+gas.underside_Pa())*cell.volume;
+-            }
+-            // Near a reversal the energy iteration divides by signed
+-            // travel, which can vanish even when both speeds are nonzero.
+-            // Do not iterate if roundoff alone exceeds its speed tolerance.
+-            const double moment = start.inertia+driveInertia;
+-            const double travel = .5*dt*std::abs(omega+predicted);
+-            tinyMotion = .5*moment*speed2 <= eps*scale ||
+-                         (std::abs(omega)<=2*std::abs(dt*acceleration) &&
+-                          dt*eps*scale >= travel*moment*1e-8);
+-        }
++        // Close to rest, cancellation in pressure work can exceed the
++        // entire kinetic energy. Use the torque impulse only below the
++        // roundoff scale of the rotating group's energy at 1 rad/s.
++        const bool tinyMotion = std::max(omega*omega,predicted*predicted) <=
++                                std::numeric_limits<double>::epsilon();
+         const double angle = gas.angle();
+         const auto before = gas.totals;
+         // A step close to a turning point can cross it in either direction.
+--- a/src/engine/combustion_engine.hpp
++++ b/src/engine/combustion_engine.hpp
+@@ -795,7 +795,7 @@
+     }
+ 
+     void startWorkThread() { startWorkThread(T(getWorkTimeStepLimit_s())); }
+-    void startWorkThread(T maxTimeStep_s, T maxCatchUp_s = T(0.02), bool allowSkip = false) {
++    void startWorkThread(T maxTimeStep_s, T maxCatchUp_s = T(0.02)) {
+         if (!std::isfinite(maxTimeStep_s) || maxTimeStep_s < T(1e-9)
+             || !std::isfinite(maxCatchUp_s) || maxCatchUp_s < maxTimeStep_s) {
+             throw std::invalid_argument("Invalid physical step or work budget");
+@@ -819,8 +819,7 @@
+             control.running = true;
+         }
+         try {
+-            control.thread = std::thread(&CombustionEngine::workThreadLoop, this, timeline.owner(),
+-                                         allowSkip ? clockTime(maxCatchUp_s) : cycle::Time{});
++            control.thread = std::thread(&CombustionEngine::workThreadLoop, this, timeline.owner());
+         } catch (...) {
+             const auto lock = lockState();
+             acquireOwner(cycle::Owner::replay);
+@@ -2041,7 +2040,7 @@
+             });
+     }
+ 
+-    void workThreadLoop(cycle::Lease lease, cycle::Time catchUpLimit) {
++    void workThreadLoop(cycle::Lease lease) {
+         using Clock = std::chrono::steady_clock;
+         const auto origin = Clock::now();
+         const auto tick = timeline.interval();
+@@ -2049,22 +2048,16 @@
+         try {
+             while (!control.stopRequested) {
+                 const auto now = Clock::now();
+-                auto due = std::chrono::duration_cast<cycle::Time>(now-origin)-done;
++                const auto due = std::chrono::duration_cast<cycle::Time>(now-origin)-done;
+                 if (due < tick) {
+                     std::this_thread::sleep_for(std::chrono::microseconds(500));
+                     continue;
+                 }
+-                // Discard only wall-clock demand. The physical timeline and
+-                // timed outputs advance solely by completed integration.
+-                const auto skipped = catchUpLimit.count() && due > catchUpLimit ?
+-                    tick*((due-catchUpLimit)/tick) : cycle::Time{};
+-                due -= skipped;
+                 const auto span = tick*(std::min(due,workBatch)/tick);
+                 {
+                     std::scoped_lock lock(control.stateMutex);
+                     const auto batch = advanceUnlocked(lease,timeline.requested()+span);
+-                    done += batch.elapsed+skipped;
+-                    skippedRealTime_s += std::chrono::duration<double>(skipped).count();
++                    done += batch.elapsed;
+                     standExchange.add(batch);
+                     if (measureWorker) {
+                         const auto busy = Clock::now()-now;
+--- a/src/app/main.cpp
++++ b/src/app/main.cpp
+@@ -367,6 +367,10 @@
+         return std::move(engine);
+     }
+ 
++    void startEngine(Engine& engine) {
++        engine.startWorkThread();
++    }
++
+     /*
+         The test stand's air for an engine: its propeller, its stand, the engineer standing beside it and the
+         engine's own shell and radiators. Couples the engine's propeller to it.
+@@ -538,8 +542,6 @@
+     bool debugFps = false;
+     bool engineBaseline = false;
+     bool checkRoadHost = false;
+-    bool liveEntry = false;
+-    bool checkRecovery = false;
+     bool predictiveRoad = true;
+     bool limitRoadSlope = false;
+     std::filesystem::path avatar;
+@@ -569,14 +571,11 @@
+         } else if (argument == "--check-road-host") {
+             options.checkRoadHost = true;
+         } else if (argument == "--engine-baseline" || argument == "--engine-road-predictive" ||
+-                   argument == "--legacy-road" || argument == "--engine-road-live" ||
+-                   argument == "--engine-road-recover") {
++                   argument == "--legacy-road") {
+             if (roadModeSelected) throw std::invalid_argument("Choose only one road solver or benchmark");
+             roadModeSelected = true;
+             options.engineBaseline = argument != "--legacy-road";
+-            options.checkRecovery = argument == "--engine-road-recover";
+-            options.liveEntry = options.checkRecovery || argument == "--engine-road-live";
+-            options.predictiveRoad = options.liveEntry || argument == "--engine-road-predictive";
++            options.predictiveRoad = argument == "--engine-road-predictive";
+ #endif
+         } else if (argument == "--debug-fps") {
+             options.debugFps = true;
+@@ -718,9 +717,6 @@
+         // it from still air.
+         const auto preferencesPath = executableDirectory / "audio-settings.cfg";
+         const bool baseline = avatarOptions.engineBaseline;
+-        const auto startEngine = [skip=!baseline || avatarOptions.liveEntry](Engine& engine) {
+-            engine.startWorkThread(float(engine.getWorkTimeStepLimit_s()),.020f,skip);
+-        };
+         auto preferences = baseline ? AudioPreferences{} : AudioPreferences::load(preferencesPath);
+         if (baseline) preferences.muted = true; // Exercise the playback queues silently.
+         auto lastPreferences = preferences;
+@@ -762,7 +758,6 @@
+         auto engineView = std::make_unique<VulkanEngineView>(avatarOptions.avatar, avatarOptions.clothSkirt,
+             executableDirectory / "engines" / "canal-launch.xml", baseline, avatarOptions.predictiveRoad);
+         engineView->setRoadSlopeLimit(avatarOptions.limitRoadSlope);
+-        if (avatarOptions.liveEntry) engineView->testLiveTruckEntry(avatarOptions.checkRecovery);
+         engineView->setChartSource([&terrainCache](auto k,auto& out) {
+             try {
+                 if(downloadVectorTile(k,out)) return true;
+@@ -1091,7 +1086,7 @@
+             "road_steps,road_rpm,speed_m_s,driving,airflow_s,traffic,terrain_revision,audio_open,underruns,"
+             "sample_wall_s,audio_rate_Hz,after_stall,road_solver,road_fuel_kg,road_mount_roll_rad,"
+             "road_vertical_Ns,road_roll_Nms,road_output_J,road_cells,road_tick_us,road_max_tick_us,"
+-            "road_scaled_steps,road_scaled_us,road_rest_s,road_policy");
++            "road_scaled_steps,road_scaled_us");
+         while (engineView->isOpen()) {
+ #else
+         while (gui.isOpen()) {
+@@ -1887,7 +1882,7 @@
+                 const auto road = engineView->baselineFrame();
+                 std::printf("baseline,%.6f,%.3f,%.6f,%.6f,%.6f,%.6f,%llu,%.1f,%.6f,%.6f,%.6f,%.6f,"
+                             "%llu,%.1f,%.3f,%d,%.6f,%zu,%llu,%d,%llu,%.6f,%.0f,%d,%s,%.9f,%.9g,%.9g,%.9g,%.9g,%zu,"
+-                            "%llu,%llu,%llu,%llu,%.6f,%s\n",
++                            "%llu,%llu,%llu,%llu\n",
+                     wall,1000*frameTime_s,stand.simulated_s,stand.skipped_s,stand.backlog_s,stand.busy_s,
+                     static_cast<unsigned long long>(stand.steps),engine.getCranckshaftRPM(),
+                     road.roadSim_s,road.roadSkipped_s,road.roadBacklog_s,road.roadBusy_s,
+@@ -1898,14 +1893,13 @@
+                     road.predictive ? "predictive" : "legacy",road.fuel_kg,road.roll_rad,
+                     road.vertical_Ns,road.roll_Nms,road.output_J,road.cells,
+                     static_cast<unsigned long long>(road.tick_us),static_cast<unsigned long long>(road.maxTick_us),
+-                    static_cast<unsigned long long>(road.scaledSteps),static_cast<unsigned long long>(road.scaled_us),
+-                    road.resting_s,avatarOptions.liveEntry ? "live" : "protected");
++                    static_cast<unsigned long long>(road.scaledSteps),static_cast<unsigned long long>(road.scaled_us));
+                 recoveringFromStall=false;
+-                if (!injectedStall && wall>=(avatarOptions.liveEntry ? 3 : 44)) {
++                if (!injectedStall && wall>=44) {
+                     injectedStall=recoveringFromStall=true;
+                     std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                 }
+-                if (wall>=(avatarOptions.liveEntry ? 32 : 48) || failed) break;
++                if (wall>=48 || failed) break;
+             }
+ #else
+             gui.update(data, frameTime_s);
+--- a/src/car/predictive_drive.hpp
++++ b/src/car/predictive_drive.hpp
+@@ -26,7 +26,6 @@
+ public:
+     std::array<float,2> flow{};
+     Exchange total;
+-    Time resting{};
+     double clutchHeat_J{};
+     bool locked{};
+     Time lastTick{};
+@@ -86,27 +85,6 @@
+         const bool pump = fire && shaft.charge().angle()-drawing.crankAngle_rad >= shaft.period_rad();
+         const Input input{{command.crank_Nm.value(),-torque,wind,command.starter.value()},
+                           {command.throttle.value(),1,fire,pump,0,fire},torque-clutch*ratio};
+-        // Sitting in the cab before starting is not a motoring event.
+-        // Only a stationary, unloaded neutral installation can sleep.
+-        // In particular a tow in gear must run from its very first step.
+-        if (interactive && !fire && !input.load.starter && !ratio && !locked &&
+-            !shaft.outputConnected() && !shaft.speed_rad_s() && !shaft.outputSpeed_rad_s() &&
+-            !input.load.drive_Nm && !torque && !clutch) {
+-            const auto dt=std::chrono::duration<double>(duration).count();
+-            shaft.passive(dt);
+-            circuit().setGeneratorField(false);
+-            circuit().step(float(dt),0,false,0);
+-            clock.synchronize(lease,start+duration,clock.interval());
+-            active=input;
+-            ticks.reset();
+-            lastTick={};
+-            flow={};
+-            Exchange result;
+-            result.elapsed=duration;
+-            resting+=duration;
+-            total.add(result);
+-            return result;
+-        }
+         const bool eligible = interactive && !input.load.starter && (!fire || pump) &&
+                               shaft.speed_rad_s() > 0;
+         if (!eligible || active.controls.ignition != fire || active.load.starter != input.load.starter ||
+--- a/src/car/frame_pacing.hpp
++++ b/src/car/frame_pacing.hpp
+@@ -9,25 +9,7 @@
+ struct FramePacing {
+     float average=0, deferred=0;
+     double skipped_s=0;
+-    float liveLimit=.012f;
+ 
+-    // Interactive only. Allow more work when presentation itself is
+-    // slow, but never let a long frame grant unlimited catch-up work.
+-    // Drop excess wall time before the chassis, never an engine substep.
+-    float live(float elapsed) {
+-        if (!(elapsed>0)) return 0;
+-        const float span=std::min(elapsed,liveLimit);
+-        skipped_s+=double(elapsed)-span;
+-        return span;
+-    }
+-    void observe(float span,double busy,float frame) {
+-        if (!(span>0 && busy>0)) return;
+-        const float budget=std::clamp(frame/3,.012f,.040f);
+-        const float target=float(budget*span/busy);
+-        liveLimit=std::clamp(target,.002f,std::min(.065f,1.25f*liveLimit));
+-    }
+-
+-    // Protected diagnostics retain the entire debt, including stalls.
+     float advance(float elapsed) {
+         if(!(elapsed>0)) return 0;
+         const float available=elapsed+deferred;
+--- a/src/render/vulkan_engine_view.cpp
++++ b/src/render/vulkan_engine_view.cpp
+@@ -532,7 +532,7 @@
+     vk::UniquePipeline shadowPipeline, characterShadowPipeline, sceneryShadowPipeline, plantShadowPipeline, trafficShadowPipeline;
+     vk::UniquePipeline canopyShadowPipeline;
+     std::unique_ptr<Swapchain> frame;
+-    EngineScene& scene;
++    EngineScene scene;
+     std::filesystem::path stockLaunch,truckDrawing;
+     bool showroom=false,spawnFailed=false;
+     garage::Livery order{};
+@@ -719,12 +719,13 @@
+ 
+     bool engineBaseline=false;
+     bool scriptedDriving=true;
+-    bool liveEntry=false;
+     double baselineTime=0;
+     std::uint64_t presentedFrames{};
+     bool shifted=false;
+ 
+-    Impl(EngineScene& worldScene, bool baseline) : scene(worldScene), engineBaseline(baseline) {
++    Impl(const std::filesystem::path& avatarPath, std::optional<bool> clothSkirt, bool baseline, bool predictiveRoad)
++        : scene(avatarPath, clothSkirt, predictiveRoad ? Car::Physics::predictiveRoad : Car::Physics::legacy),
++          engineBaseline(baseline) {
+         scene.enableTerrainWorker();
+         bible.fetch=[](const std::string& url,std::string& bytes,std::stop_token stop) {
+             return workshop_radio::downloadLimited(url,bytes,8*1024*1024,stop);
+@@ -1238,22 +1239,11 @@
+ #include "render/winch_hud.inl"
+ 
+     truck_view::FramePacing drivingClock;
+-    float advanceLiveTruck(float seconds,Car::Controls controls) {
+-        // Sleeping used almost no CPU. Re-measure under starter load
+-        // before granting a long first batch at full cranking resolution.
+-        if (controls.start && !scene.truck.ignition && scene.truck.roadDrive())
+-            drivingClock.liveLimit=.002f;
+-        const float span=drivingClock.live(seconds);
+-        const auto start=glfwGetTime();
+-        scene.advanceTruck(span,controls);
+-        drivingClock.observe(span,glfwGetTime()-start,seconds);
+-        return span;
+-    }
+     void driveTruck(GUI& gui,float seconds,bool orbit,bool click,Vector2 mouse) {
+         auto& t=scene.truck;
+         // Physics starts on the first frame of the glide, including the drop.
+         if(cameraMotion.moving()) {
+-            advanceLiveTruck(seconds,{});
++            scene.advanceTruck(drivingClock.advance(seconds),{});
+             return;
+         }
+         const auto& hit=uiInput.pressed;
+@@ -1280,8 +1270,9 @@
+         controls.park=hit[KEY_SPACE]; controls.refuel=hit[KEY_F] && scene.atTruckBay();
+         controls.winch=t.hasWinch() ? winding : 0;
+         if(hit[GLFW_KEY_G]) scene.toggleNearestCrossing();
++        const float step=drivingClock.advance(seconds);
+         const auto start=gui.frameMonitor.debug ? glfwGetTime() : 0.;
+-        const float step=advanceLiveTruck(seconds,controls);
++        scene.advanceTruck(step,controls);
+         updateChase(truckCamera,step,t.speed,orbit);
+         if(gui.frameMonitor.debug) {
+             const double cost=1000*(glfwGetTime()-start);
+@@ -1325,10 +1316,6 @@
+             t.roadDrive() ? "    PREDICTIVE" : t.livery.commercial() ? "    LEGACY" : "");
+         row(line,56,width,14,cream);
+         if(*hint) row(hint,81,width,14,gold);
+-        if (drivingClock.skipped_s>=.01) {
+-            std::snprintf(line,sizeof(line),"SKIPPED %.2f S",drivingClock.skipped_s);
+-            row(line,105,width,13,cream);
+-        }
+         if(scene.atTruckBay()) button(dockButton(),"PARK  [ENTER]",true,17);
+         if(t.hasWinch()) drawWinch(button);
+         constexpr float controls=1010;
+@@ -1444,7 +1431,7 @@
+         uiInput.wheel = 0;
+         uiInput.seconds = seconds;
+         freeVelocity={}; // Also stop predicting on pause, map open and lost focus.
+-        if(!scene.truck.driving) drivingClock={};
++        if(!scene.truck.driving || freeCamera || mainMenu || browsing()) drivingClock={};
+         if(mainMenu || browsing() || freeCamera || !cameraReady) {
+             boatCamera.interruptFollow();
+             truckCamera.interruptFollow();
+@@ -1469,7 +1456,7 @@
+             // controls locally, without sending keys to a desktop window.
+             baselineTime+=seconds;
+             scene.advanceUncontrolled(seconds,nullptr);
+-            if (scriptedDriving && baselineTime>=(liveEntry ? 1 : 20)) {
++            if (scriptedDriving && baselineTime>=20) {
+                 if (!scene.truck.driving) {
+                     if (!scene.truck.engine) throw std::runtime_error("Missing benchmark truck");
+                     scene.takeControl(EngineScene::FlightTarget::truck,0);
+@@ -1479,11 +1466,7 @@
+                 // The predictive preflight may lag far behind wall time.
+                 // Wait for two physical seconds before engaging first.
+                 const auto* drive=scene.truck.roadDrive();
+-                if (liveEntry && (baselineTime<2 || drive->resting<std::chrono::milliseconds(100))) {
+-                    advanceLiveTruck(seconds,{});
+-                    return {};
+-                }
+-                const double elapsed=drive ? std::chrono::duration<double>(drive->total.elapsed-drive->resting).count()
++                const double elapsed=drive ? std::chrono::duration<double>(drive->total.elapsed).count()
+                                            : baselineTime-20;
+                 keys.start=elapsed<(drive ? 1.8 : 2.);
+                 if (!shifted && elapsed>=(drive ? 2. : 3.)) {
+@@ -1493,8 +1476,7 @@
+                 }
+                 keys.throttle=shifted && baselineTime<42 ? .75f : 0;
+                 keys.brake=baselineTime>=42 ? 1.f : 0.f;
+-                if (liveEntry) advanceLiveTruck(seconds,keys);
+-                else scene.advanceTruck(drivingClock.advance(seconds),keys);
++                scene.advanceTruck(drivingClock.advance(seconds),keys);
+             }
+             return {};
+         }
+@@ -1561,12 +1543,7 @@
+         }
+ 
+         workshop_ui::Frame scope(consoleCanvas, uiInput);
+-        if (freeCamera && scene.truck.driving) {
+-            const auto span=drivingClock.live(seconds);
+-            const auto start=glfwGetTime();
+-            scene.advanceUncontrolled(span,&freeEye);
+-            drivingClock.observe(span,glfwGetTime()-start,seconds);
+-        } else scene.advanceUncontrolled(seconds,freeCamera ? &freeEye : nullptr);
++        scene.advanceUncontrolled(seconds,freeCamera ? &freeEye : nullptr);
+         if (gui.placeSearch.active) {
+             EngineControlInput input;
+             chromeCanvas.bounds = {0, 0, chromeWidth, chromeHeight};
+@@ -1628,7 +1605,7 @@
+                     chart.controls(uiInput,p.value_or(Vector2{-1,-1}),delta,chartPosition());
+                 }
+             }
+-            if(scene.truck.driving && !freeCamera) advanceLiveTruck(seconds,{});
++            if(scene.truck.driving && !freeCamera) scene.advanceTruck(seconds,{});
+             if (scene.boat.aboard && !freeCamera) {
+                 scene.advanceLaunch(seconds,{});
+                 scene.fishing.advance(seconds,scene.boat.groundSpeed(),false,false,false);
+@@ -4406,12 +4383,8 @@
+         const float width_rad = bladeSection(state.bladeType, radius).chordFraction * state.propellerChordScale / radius;
+         const auto rotorSize = uint32_t(scene.getRotorVertexCount());
+         const auto solidRotor = camera.resolvesBlade(state.propellerSpeed_rad_s, width_rad) ? rotorSize : 0u;
+-        // In the chase camera draw the workshop machinery once at its
+-        // physical pose. Avoid repeating its exposure passes behind the cab.
+-        const bool chase=scene.truck.driving && !freeCamera;
+-        const auto parts=std::span(scene.getPropellerVertices());
+-        const auto moving = parts.subspan(chase ? parts.size() : solidRotor);
+-        const auto rotorVertices = chase ? 0u : rotorSize - solidRotor;
++        const auto moving = std::span(scene.getPropellerVertices()).subspan(solidRotor);
++        const auto rotorVertices = rotorSize - solidRotor;
+         const auto internalVertices = uint32_t(moving.size()) - rotorVertices;
+         const auto budget = shutter::samples(rotorVertices, internalVertices);
+         const auto partCount = uint32_t(std::max<std::size_t>(scene.getMovingPartCount(), 1));
+@@ -5143,9 +5116,9 @@
+                              std::min(ranges.buildingTransition(),ranges.buildingReach()),
+                              std::min(ranges.buildingReach(),scene.buildingRadiusLimit()/test_stand::unitsPerMeter));
+                 if(frameCosts.drivingFrames)
+-                    std::fprintf(stderr,"[truck] simulation %.2f ms mean, %.2f ms peak, %.2f ms deferred, %.3f s skipped\n",
++                    std::fprintf(stderr,"[truck] simulation %.2f ms mean, %.2f ms peak, %.2f ms deferred\n",
+                         frameCosts.drivingMs/frameCosts.drivingFrames,frameCosts.peakDrivingMs,
+-                        drivingClock.deferred*1000,drivingClock.skipped_s);
++                        drivingClock.deferred*1000);
+                 if(!planetMode && !scene.roadTraffic().empty()) {
+                     uint32_t close=0,road=0,cards=0;
+                     uint64_t triangles=0;
+@@ -5184,9 +5157,7 @@
+ VulkanEngineView::VulkanEngineView(const std::filesystem::path& avatarPath, std::optional<bool> clothSkirt,
+                                    const std::filesystem::path& boatEngine, bool engineBaseline, bool predictiveRoad,
+                                    bool scriptedDriving)
+-    : worldScene(std::make_unique<EngineScene>(avatarPath,clothSkirt,
+-          predictiveRoad ? Car::Physics::predictiveRoad : Car::Physics::legacy)),
+-      impl(std::make_unique<Impl>(*worldScene, engineBaseline)) {
++    : impl(std::make_unique<Impl>(avatarPath, clothSkirt, engineBaseline, predictiveRoad)) {
+     impl->scriptedDriving=scriptedDriving;
+     if (predictiveRoad && (boatEngine.empty() || (engineBaseline && !scriptedDriving)))
+         throw std::invalid_argument("Predictive truck requires a vehicle drawing and a driving host");
+@@ -5216,12 +5187,6 @@
+     }
+ }
+ VulkanEngineView::~VulkanEngineView() = default;
+-void VulkanEngineView::testLiveTruckEntry(bool exerciseRecovery) {
+-    if (!impl->engineBaseline || !impl->scene.truck.roadDrive())
+-        throw std::logic_error("Live entry check requires a hidden predictive T4");
+-    impl->liveEntry=true;
+-    exerciseDeviceLoss=exerciseRecovery;
+-}
+ std::uint64_t VulkanEngineView::presentedFrames() const { return impl->presentedFrames; }
+ VulkanEngineView::BaselineFrame VulkanEngineView::baselineFrame() const {
+     const auto& t=impl->scene.truck;
+@@ -5239,8 +5204,7 @@
+             drive ? std::uint64_t(drive->lastTick.count()/1000) : 0,
+             drive ? std::uint64_t(drive->total.longestTick.count()/1000) : 0,
+             drive ? drive->total.scaledSteps : 0,
+-            drive ? std::uint64_t(drive->total.scaledTime.count()/1000) : 0,
+-            drive ? std::chrono::duration<double>(drive->resting).count() : 0};
++            drive ? std::uint64_t(drive->total.scaledTime.count()/1000) : 0};
+ }
+ void VulkanEngineView::fitBoat(const engine_document::BasicDocument<float>& document) {
+     impl->scene.boat.install(document);
+@@ -5533,62 +5497,7 @@
+ }
+ void VulkanEngineView::draw(const EngineSceneState<float>& state, GUI& gui, const EngineDashboardData& data,
+                             CFD_simulation* airflow) {
+-    try {
+-        // Test the exception boundary without asking the OS to reset a GPU.
+-        if (exerciseDeviceLoss && worldScene->truck.driving && worldScene->truck.rpm>100) {
+-            exerciseDeviceLoss=false;
+-            throw vk::DeviceLostError("Simulated truck entry device loss");
+-        }
+-        impl->draw(state, gui, data, airflow);
+-    } catch (const vk::DeviceLostError&) {
+-        // A lost logical device cannot be used again. Recreate it once
+-        // without repeating a physics step or reinstalling the vehicle.
+-        if (recoveredDevice || !worldScene->truck.driving || (impl->engineBaseline && !impl->liveEntry))
+-            throw;
+-        recoveredDevice=true;
+-        const auto hidden=impl->engineBaseline;
+-        const auto elapsed=impl->baselineTime;
+-        const auto shifted=impl->shifted;
+-        const auto frames=impl->presentedFrames;
+-        const auto clock=impl->drivingClock;
+-        const auto chase=impl->truckCamera;
+-        const auto scenery=impl->scenery;
+-        const auto camera=impl->camera;
+-        const auto launch=impl->stockLaunch, drawing=impl->truckDrawing;
+-        const auto fetch=impl->chart.fetch;
+-        const auto weather=impl->chart.weather.fetch;
+-        const auto power=impl->powerSettings;
+-        const auto radio=impl->radioOn;
+-        const auto tuner=impl->tuner;
+-        const auto overlays=impl->overlaysVisible;
+-        {
+-            // cancelInteraction restores the exit key through the bound input frame.
+-            workshop_ui::Frame scope(impl->consoleCanvas,impl->uiInput);
+-            gui.cancelInteraction();
+-        }
+-        impl.reset();
+-        impl=std::make_unique<Impl>(*worldScene,hidden);
+-        impl->liveEntry=hidden;
+-        impl->baselineTime=elapsed;
+-        impl->shifted=shifted;
+-        impl->presentedFrames=frames;
+-        impl->drivingClock=clock;
+-        impl->truckCamera=chase;
+-        impl->scenery=scenery;
+-        impl->camera=camera;
+-        impl->stockLaunch=launch;
+-        impl->truckDrawing=drawing;
+-        impl->chart.fetch=fetch;
+-        impl->chart.weather.fetch=weather;
+-        impl->powerSettings=power;
+-        impl->radioOn=radio;
+-        impl->tuner=tuner;
+-        impl->overlaysVisible=overlays;
+-        impl->mainMenu=false;
+-        impl->enteredWorkshop=true;
+-        impl->setAnchor(Impl::Anchor::engine);
+-        std::fprintf(stderr,"[T4] Vulkan renderer restored at %.1f rpm\n",worldScene->truck.rpm);
+-    }
++    impl->draw(state, gui, data, airflow);
+ }
+ std::string VulkanEngineView::loadAvatar(const std::filesystem::path& path) {
+     impl->pendingAvatar = path;
+--- a/tests/engine_scene_tests.cpp
++++ b/tests/engine_scene_tests.cpp
+@@ -1151,27 +1151,7 @@
+                     std::abs(block+rotors+out.moment_Nms[0]-torque*dt)<1e-9,
+                     "Gearbox, block and mount must balance the applied shaft impulse");
+         }
+-        if(!fixed) {
+-            Car cab;
+-            cab.install(file,{},Car::Physics::predictiveRoad);
+-            cab.board();
+-            const auto& drive=*cab.roadDrive();
+-            const auto angle=drive.state().charge().angle();
+-            const auto fuel=drive.state().tank_kg();
+-            const Atmosphere air{100.075f,15};
+-            for(int i=0;i<500;++i) cab.advance(.002f,{.lamp=i==0},pavement,air);
+-            require(drive.resting==1s && drive.total.elapsed==1s && !drive.total.steps &&
+-                    drive.state().charge().angle()==angle && drive.state().tank_kg()==fuel &&
+-                    cab.volts>0 && cab.lights && cab.rpm==0,"Entry must retain a stopped crank and powered wiring");
+-            for(int i=0;i<100;++i) cab.advance(.002f,{.start=true},pavement,air);
+-            require(cab.rpm>0 && drive.resting==1s && drive.total.elapsed==1200ms &&
+-                    drive.total.steps==10000 && !cab.engine->getSimulatedTime_s(),
+-                    "Starter must wake the engine on the first input after boarding");
+-            std::cout<<"predictive_entry,"<<cab.rpm<<','<<drive.total.steps<<std::endl;
+-        }
+-        for(int direction:{0,1,-1}) {
+-            const bool tow=direction!=0;
+-            const auto label=!tow ? "drive" : direction>0 ? "tow" : "backward";
++        for(bool tow:{false,true}) {
+             Car t;
+             t.install(file,{},fixed ? Car::Physics::predictiveRoadFixed : Car::Physics::predictiveRoad);
+             t.heading=t.x=0;
+@@ -1183,7 +1163,7 @@
+                 t.gearbox.clutchEngagement=1;
+                 t.parking=false;
+                 t.leave();
+-                t.incoming=Winch::Tow{{},Winch::eyes.front(),{12000.f*direction,0,0}};
++                t.incoming=Winch::Tow{{},Winch::eyes.front(),{12000,0,0}};
+             } else t.board();
+             double peakRoll=0,peakPitch=0,peakForce=0,peakTorque=0;
+             const int count=tow ? 400 : 1500;
+@@ -1210,11 +1190,11 @@
+                     require(t.rpm>500 && t.volts>0 && t.oil>0,"Predictive diesel must start from rest on its battery");
+                 }
+             }
+-            std::cout<<"predictive_road,"<<label<<','<<t.engineSteps<<','<<t.engineBusy_s
++            std::cout<<"predictive_road,"<<(tow?"tow":"drive")<<','<<t.engineSteps<<','<<t.engineBusy_s
+                      <<','<<t.rpm<<','<<t.speed<<','<<t.x<<','<<cold-drive.state().tank_kg()
+                      <<','<<peakRoll<<','<<peakPitch<<','<<peakForce<<','<<peakTorque
+                      <<','<<drive.total.work_J<<','<<drive.locked<<','<<t.exhaust<<std::endl;
+-            std::cout<<"road_ticks,"<<(fixed?"fixed":"interactive")<<','<<label<<','
++            std::cout<<"road_ticks,"<<(fixed?"fixed":"interactive")<<','<<(tow?"tow":"drive")<<','
+                      <<drive.total.longestTick.count()/1000<<','<<drive.total.scaledSteps<<','
+                      <<drive.total.scaledTime.count()/1000<<std::endl;
+             require(t.engine->getSimulatedTime_s()==0 && drive.total.elapsed==count*2ms &&
+@@ -1224,10 +1204,8 @@
+             require(peakRoll>0 && peakPitch<peakRoll && peakForce>0 && peakTorque>0 && std::isfinite(t.body.roll) &&
+                     t.mount.orientation_rad==drive.pose().orientation_rad &&
+                     t.mount.position_m==drive.pose().position_m,"Truck must receive the moving block and loads");
+-            const int sign=tow ? direction : 1;
+-            require(sign*t.x>0 && sign*t.speed>0 && sign*t.rpm>0 &&
+-                    sign*drive.state().outputSpeed_rad_s()>0 && !drive.resting.count(),
+-                    "In a forward gear both shafts must follow the direction of travel");
++            require(t.x>0 && t.speed>0 && t.rpm>0 && drive.state().outputSpeed_rad_s()>0,
++                    "Predictive truck must roll forward in gear");
+             if(tow) {
+                 require(!t.ignition && !t.driving && drive.locked && drive.state().outputConnected() &&
+                         drive.state().tank_kg()==cold && !drive.state().charge().totals.metered_kg &&
+@@ -1602,14 +1580,6 @@
+             sim+=step;
+         }
+         require(std::abs(elapsed-sim)<.00001f,"Pay back a presentation stall without slowing the truck");
+-        truck_view::FramePacing live;
+-        const auto first=live.live(.150f);
+-        live.observe(first,.240,.150f);
+-        const auto next=live.live(.150f);
+-        require(first<=.012f && next<=.002001f && live.deferred==0 &&
+-                std::abs(live.skipped_s+first+next-.300)<1e-7,"Live overload must shed and report wall debt");
+-        live.observe(next,.001,.010f);
+-        require(live.live(.010f)>next && pacing.skipped_s==0,"Only the live clock can skip and recover");
+     }
+     for(auto band:{scene_depth::floating,scene_depth::fixed}) {
+         float previous=0;
+--- a/tests/engine_replay_tests.cpp
++++ b/tests/engine_replay_tests.cpp
+@@ -1305,17 +1305,6 @@
+     if (!(std::abs(base[2]-first) < .0005 && std::abs(base[3]-crossing) < .001 &&
+           std::abs(rpm-p.idle_rpm) < .10*p.idle_rpm && std::abs(model.temperatures().residual_J(model.charge())) < 1e-7))
+         throw std::runtime_error("Cold start changed with host precision");
+-    // At rest tiny pressure changes can reverse the crank within one
+-    // tick. Exercise the full solver independently of neutral sleep.
+-    for (int i=0;i<=50;++i) {
+-        cycle::ShaftCycle<float> cold(host,.025f,0,false);
+-        cold.setAtmosphere({float(101.325-i*.25),15});
+-        for (int step=0;step<100;++step) {
+-            const auto work=cold.advance(dt,{0,1,false,false,0,false});
+-            if (!std::isfinite(cold.speed_rad_s()) || !(std::abs(work.hubResidual())<1e-10))
+-                throw std::runtime_error("Unpowered crank failed near rest under changing pressure");
+-        }
+-    }
+     cycle::ShaftCycle<float> reverse(host,.025f,.005,false);
+     const auto reversal = reverse.advance(dt,{0,0,false,false},{-450});
+     if (!(reverse.speed_rad_s() < 0 && reversal.friction_J > 0 && std::abs(reversal.hubResidual()) < 1e-10))
+--- a/tests/Measure-EngineBaseline.ps1
++++ b/tests/Measure-EngineBaseline.ps1
+@@ -1,16 +1,9 @@
+ <# Summarise the live Vulkan --engine-baseline trace; this is not a qualification run. #>
+-param([Parameter(Mandatory)][string]$Path, [switch]$HistoricalDiscard, [switch]$PredictiveRoad, [switch]$LiveEntry)
++param([Parameter(Mandatory)][string]$Path, [switch]$HistoricalDiscard, [switch]$PredictiveRoad)
+ 
+ $ErrorActionPreference = 'Stop'
+ $frames = @(Get-Content -LiteralPath $Path | Where-Object { $_ -like 'baseline,*' } | ConvertFrom-Csv)
+-$end = if ($LiveEntry) { 32 } else { 48 }
+-if ($frames.Count -lt 3 -or [double]$frames[-1].wall_s -lt $end) { throw 'Incomplete baseline trace' }
+-if ($LiveEntry -and !$PredictiveRoad) { throw 'Entry check requires -PredictiveRoad' }
+-if (!$LiveEntry -and $frames[0].PSObject.Properties['road_policy'] -and
+-    ($frames | Where-Object { $_.road_policy -ne 'protected' -or [double]$_.stand_skip_s -ne 0 -or
+-        [double]$_.road_skip_s -ne 0 -or [double]$_.road_rest_s -ne 0 })) {
+-    throw 'Skipped time or live pacing in a protected trace'
+-}
++if ($frames.Count -lt 3 -or [double]$frames[-1].wall_s -lt 48) { throw 'Incomplete baseline trace' }
+ if ([double]$frames[-1].terrain_revision -le [double]$frames[0].terrain_revision) {
+     throw 'Terrain never advanced'
+ }
+@@ -19,8 +12,6 @@
+     $cells = [int]$frames[0].road_cells
+     $variable = $null -ne $frames[0].PSObject.Properties['road_scaled_us']
+     $previousSteps = $previousScaled = $previousTime = $previousMax = 0L
+-    $priorSkip = $priorRest = $priorWall = $priorClock = $priorStandSkip = 0.
+-    $stall = $false
+     foreach ($row in $frames) {
+         $count = [long]$row.road_steps
+         $scaled = [long]$row.road_scaled_steps
+@@ -36,30 +27,10 @@
+             (($count -eq 0) -ne ([long]$row.road_tick_us -eq 0)))) {
+             throw "Invalid road tick accounting at $($row.wall_s) s"
+         }
+-        $rest = 0.
+-        if ($LiveEntry) {
+-            foreach ($field in 'wall_s','road_rest_s','road_skip_s','road_sim_s','road_backlog_s','stand_skip_s') {
+-                if ([string]::IsNullOrWhiteSpace($row.$field) -or ![double]::IsFinite([double]$row.$field)) {
+-                    throw "Missing or invalid $field"
+-                }
+-            }
+-            $rest = [double]$row.road_rest_s
+-            $skip = [double]$row.road_skip_s
+-            $clock = [double]$row.road_sim_s + [double]$row.road_backlog_s + $skip
+-            $elapsed = [double]$row.wall_s - $priorWall
+-            if ($row.road_policy -ne 'live' -or $skip -lt $priorSkip -or $rest -lt $priorRest -or
+-                $count -lt $previousSteps -or ($priorRest -gt 0 -and $row.driving -ne '1') -or
+-                [double]$row.stand_skip_s -lt $priorStandSkip -or $elapsed -lt 0 -or
+-                ($row.driving -eq '1' -and [Math]::Abs($clock-$priorClock-$elapsed) -gt .00001)) {
+-                throw "Invalid live clock at $($row.wall_s) s"
+-            }
+-            if ($row.after_stall -eq '1' -and $elapsed -ge .15 -and $skip -gt $priorSkip) { $stall=$true }
+-            $priorSkip,$priorRest,$priorClock,$priorWall,$priorStandSkip = $skip,$rest,$clock,[double]$row.wall_s,[double]$row.stand_skip_s
+-        }
+         $previousSteps,$previousScaled,$previousTime,$previousMax = $count,$scaled,$duration,[long]$row.road_max_tick_us
+         if ($row.road_solver -ne 'predictive' -or $cells -le 0 -or [int]$row.road_cells -ne $cells -or
+-            (!$LiveEntry -and [double]$row.road_skip_s -ne 0) -or
+-            [Math]::Abs((($count-$scaled)*20+$duration)*1e-6 + $rest - [double]$row.road_sim_s) -gt .000001) {
++            [double]$row.road_skip_s -ne 0 -or
++            [Math]::Abs((($count-$scaled)*20+$duration)*1e-6 - [double]$row.road_sim_s) -gt .000001) {
+             throw "Unexpected truck solver, mesh or clock at $($row.wall_s) s"
+         }
+         foreach ($field in 'road_fuel_kg','road_mount_roll_rad','road_vertical_Ns','road_roll_Nms','road_output_J') {
+@@ -67,20 +38,6 @@
+                 throw "Missing or invalid $field"
+             }
+         }
+-    }
+-    if ($LiveEntry) {
+-        $peak = ($frames | Measure-Object road_rpm -Maximum).Maximum
+-        if (!$stall -or $priorRest -le 0 -or $peak -lt 500 -or
+-            [double]$frames[-1].road_fuel_kg -ge [double]$frames[0].road_fuel_kg) {
+-            throw 'Live entry did not exercise rest, start and overload'
+-        }
+-        [pscustomobject]@{
+-            Mode='LiveEntry'; Wall_s=$priorWall; RoadSim_s=$frames[-1].road_sim_s; Rest_s=$priorRest
+-            RoadSkipped_s=$priorSkip; StandSkipped_s=$priorStandSkip; PeakRPM=$peak
+-            PeakTraffic=($frames|Measure-Object traffic -Maximum).Maximum
+-            FrameP95_ms=(@($frames.frame_ms | ForEach-Object { [double]$_ } | Sort-Object))[[Math]::Ceiling(.95*$frames.Count)-1]
+-        }
+-        return
+     }
+     if ([double]$frames[-1].road_fuel_kg -ge [double]$frames[0].road_fuel_kg -or
+         !($frames | Where-Object { [double]$_.road_output_J -gt 0 -and [double]$_.speed_m_s -gt 0 -and
+--- a/tests/Test-LiveRoad.ps1
++++ b/tests/Test-LiveRoad.ps1
+@@ -1,5 +1,5 @@
+ # Smoke-test both cold installations in a hidden Vulkan window.
+-param([string]$Build = "$PSScriptRoot/../build/Release", [switch]$World, [switch]$Recovery)
++param([string]$Build = "$PSScriptRoot/../build/Release", [switch]$World)
+ $ErrorActionPreference = 'Stop'
+ $app = Join-Path $Build 'CombustionEngineModel.exe'
+ foreach ($solver in 'predictive','legacy') {
+@@ -13,26 +13,11 @@
+ }
+ & (Join-Path $Build 'engine_scene_tests.exe') "$PSScriptRoot/../engines" --predictive-road | Out-Host
+ if ($LASTEXITCODE -ne 0) { throw 'Driving, towing or recovery failed' }
+-$measure = Join-Path $PSScriptRoot 'Measure-EngineBaseline.ps1'
+-if ($Recovery) {
+-    $path = Join-Path $Build '../truck-recovery.csv'
+-    $log = Join-Path $Build '../truck-recovery.err'
+-    & $app --engine-road-recover > $path 2> $log
+-    if ($LASTEXITCODE -ne 0 -or @(Select-String -Path $log -SimpleMatch '[T4] Vulkan renderer restored').Count -ne 1) {
+-        throw 'Missing renderer recovery during cranking'
+-    }
+-    & $measure -Path $path -PredictiveRoad -LiveEntry | Tee-Object -Variable restored | Out-Host
+-    $restored | Export-Csv (Join-Path $Build '../truck-recovery-summary.csv')
+-}
+ if (!$World) { return }
+-$entry = Join-Path $Build '../truck-entry.csv'
+-& $app --engine-road-live > $entry
+-if ($LASTEXITCODE -ne 0) { throw 'Truck entry failed' }
+-& $measure -Path $entry -PredictiveRoad -LiveEntry | Tee-Object -Variable live | Out-Host
+-$live | Export-Csv (Join-Path $Build '../truck-entry-summary.csv')
+ $path = Join-Path $Build '../live-road.csv'
+ & $app --engine-road-predictive > $path
+ if ($LASTEXITCODE -ne 0) { throw 'Rendered road smoke test failed' }
++$measure = Join-Path $PSScriptRoot 'Measure-EngineBaseline.ps1'
+ & $measure -Path $path -PredictiveRoad
+ # An otherwise valid report must fail if even one frame used the wrong engine.
+ $trace = Get-Content -LiteralPath $path
+--- a/src/render/vulkan_engine_view.hpp
++++ b/src/render/vulkan_engine_view.hpp
+@@ -43,10 +43,8 @@
+         double fuel_kg,roll_rad,vertical_Ns,roll_Nms,output_J;
+         std::size_t cells;
+         std::uint64_t tick_us, maxTick_us, scaledSteps, scaled_us;
+-        double resting_s;
+     };
+     BaselineFrame baselineFrame() const;
+-    void testLiveTruckEntry(bool exerciseRecovery = false);
+     std::uint64_t presentedFrames() const;
+     ~VulkanEngineView();
+     void fitBoat(const engine_document::BasicDocument<float>& document);
+@@ -127,8 +125,5 @@
+ 
+ private:
+     struct Impl;
+-    // Truck, engine and terrain lifetimes are independent of the GPU.
+-    std::unique_ptr<class EngineScene> worldScene;
+     std::unique_ptr<Impl> impl;
+-    bool recoveredDevice=false, exerciseDeviceLoss=false;
+ };

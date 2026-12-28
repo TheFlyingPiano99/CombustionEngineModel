@@ -1065,6 +1065,13 @@ void audioRejectsImagesAcrossSolverRates() {
     governor.update(.016f, 0, .02);
     governor.update(.016f, 0, .03);
     require(governor.update(.016f, 0, .04) == -1, "Do not wait through repeated overruns while priming");
+    AudioRateGovernor live;
+    for (int i=0;i<180;++i)
+        require(live.updateLive(.016f,.9f)==0,"Healthy live reserve must retain the selected rate");
+    require(live.updateLive(.016f,.1f)==0 && live.updateLive(.016f,.1f)==0 &&
+            live.updateLive(.016f,.9f)==0,"Transient queue dip discarded live exhaust history");
+    require(live.updateLive(.016f,.1f)==0 && live.updateLive(.016f,.1f)==0 &&
+            live.updateLive(.016f,.1f)==-1,"Sustained mixer pressure did not lower the live rate");
 }
 
 void audioSynthesisResamplesExhaustPulses() {

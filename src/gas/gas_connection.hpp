@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gas/pipe_component.hpp"
+#include "gas/control_volume_balance.hpp"
 
 template<class T>
 class CombustionEngine;
@@ -65,6 +66,12 @@ public:
     // Return value is mass entering the first component; rate is positive toward the second.
     void setOneWay(bool enabled) { oneWay = enabled; }
     T exchangeGas(T deltaTime) {
+        return exchangeGasAudited(deltaTime, nullptr, nullptr);
+    }
+
+    // Fixed reservoirs are outside the audited domain: pass nullptr for
+    // their side. The legacy 0D model stores no bulk axial momentum.
+    T exchangeGasAudited(T deltaTime, gas_audit::Balance* firstAudit, gas_audit::Balance* secondAudit) {
         if (!std::isfinite(deltaTime) || deltaTime < T(0) || deltaTime > T(10)) {
             throw std::invalid_argument("Invalid gas exchange timestep");
         }
@@ -182,6 +189,21 @@ public:
         const T newFirstPressure = first.getPressure_kPa(firstVolume_m3);
         const T newSecondPressure = second.getPressure_kPa(secondVolume_m3);
         const T exchangedMass = firstIsUpstream ? -transferredMass : transferredMass;
+        if (firstAudit || secondAudit) {
+            const double gas = 1.0 - source.liquidFuelFraction;
+            const double scale = transferredMass / gas;
+            const gas_audit::Inventory flow{transferredMass,
+                scale * (double(source.vaporisedFuelFraction) + source.gasFuelFraction),
+                scale * source.oxygenFraction, scale * source.inertGasFraction,
+                scale * source.exhaustGasFraction, 0, -outgoingEnergy};
+            auto* sender = firstIsUpstream ? firstAudit : secondAudit;
+            auto* receiver = firstIsUpstream ? secondAudit : firstAudit;
+            if (sender) sender->send(flow);
+            if (receiver) {
+                receiver->receive(flow);
+                receiver->receive({.energy_J = work_J});
+            }
+        }
         firstComponent->composition = first;
         secondComponent->composition = second;
         firstComponent->pressure_kPa = newFirstPressure;

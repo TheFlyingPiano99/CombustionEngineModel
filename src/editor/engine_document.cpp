@@ -1,4 +1,5 @@
 #include "editor/engine_document.hpp"
+#include "editor/resolve_physics.inl"
 
 namespace engine_document {
 namespace {
@@ -131,13 +132,193 @@ void MeasuredAssembly::validate() const {
     }
 }
 
+// The same SI dimensions drive the mesh, pipe mass and gas cells. Keep the
+// two sockets fixed. Length edits bow the centreline in its original bend
+// plane, or away from the bank for a straight run.
+template<class T>
+static void placeRunner(PipeRoute<T>& pipe, const ResolvedDrawing& inputs, std::size_t id) {
+    using enum Quantity;
+    const T length = T(inputs.value({ductLength,id}));
+    const T inlet = T(inputs.value({inletArea,id})), outlet = T(inputs.value({outletArea,id}));
+    const auto a = pipe.path_m.front(), b = pipe.path_m.back();
+    const T chord = std::hypot(b[0]-a[0], b[1]-a[1], b[2]-a[2]);
+    const T tolerance = T(16)*std::numeric_limits<T>::epsilon()*length;
+    if (length+tolerance < chord)
+        throw std::invalid_argument(inputName({ductLength,id})+" shorter than port separation");
+    const T oldLength = pipe.length_m();
+    if (std::abs(length-oldLength) > tolerance) {
+        const auto centre = pipe.pointAt_m(oldLength/2);
+        LayoutPoint<T> normal{};
+        for (int j = 0; j < 3; ++j) normal[j] = centre[j]-(a[j]+b[j])/2;
+        if (std::hypot(normal[0],normal[1],normal[2]) < T(1e-6)) {
+            normal = {0, a[2]-b[2], b[1]-a[1]};
+            if (std::hypot(normal[1],normal[2]) < T(1e-6)) normal = {0,0,1};
+        }
+        const T norm = std::hypot(normal[0],normal[1],normal[2]);
+        for (auto& x : normal) x /= norm;
+        constexpr int segments = 32;
+        pipe.path_m.resize(segments+1);
+        pipe.path_m.back() = b;
+        const auto bow = [&](T height) {
+            for (int i = 1; i < segments; ++i) {
+                const T f = T(i)/segments;
+                for (int j = 0; j < 3; ++j)
+                    pipe.path_m[i][j] = std::lerp(a[j],b[j],f) + normal[j]*(4*f*(1-f)*height);
+            }
+        };
+        T lo = 0, hi = length;
+        for (int i = 0; i < std::numeric_limits<T>::digits; ++i) {
+            const T mid = (lo+hi)/2;
+            bow(mid);
+            if (pipe.length_m() < length) lo = mid;
+            else hi = mid;
+        }
+    }
+    pipe.wallThickness_m = T(inputs.value({wallThickness,id}));
+    if (const auto found = inputs.profiles.find(id); found != inputs.profiles.end()) {
+        const auto& profile = found->second;
+        if (std::abs(length-oldLength) <= tolerance) {
+            // End edits must not erase the expansion chamber between them.
+            pipe.diameters_m.front() = T(profile.stations.front().diameter_m);
+            pipe.diameters_m.back() = T(profile.stations.back().diameter_m);
+            return;
+        }
+        // A length edit changed the path. Preserve the new bends and
+        // reinsert each original bore station at its fractional distance.
+        const auto path = pipe;
+        const double total = path.length_m();
+        pipe.path_m.clear();
+        pipe.diameters_m.clear();
+        double station = 0;
+        std::size_t next = 1;
+        for (std::size_t k = 0; k < path.path_m.size(); ++k) {
+            const auto& point = path.path_m[k];
+            if (k) {
+                const auto& prev = path.path_m[k-1];
+                station += std::hypot(point[0]-prev[0],point[1]-prev[1],point[2]-prev[2]);
+            }
+            const double fraction = k+1 == path.path_m.size() ? 1 : station/total;
+            while (next+1 < profile.stations.size() && profile.stations[next].fraction <= fraction) {
+                const auto& s = profile.stations[next++];
+                const auto pos = path.pointAt_m(T(s.fraction*total));
+                if (pos == point || pos == pipe.path_m.back()) continue;
+                pipe.path_m.push_back(pos);
+                pipe.diameters_m.push_back(T(s.diameter_m));
+            }
+            pipe.path_m.push_back(point);
+            pipe.diameters_m.push_back(T(profile.diameter(fraction)));
+        }
+        return;
+    }
+    pipe.diameter_m = std::sqrt(4*inlet/std::numbers::pi_v<T>);
+    pipe.diameters_m.clear();
+    if (inlet == outlet) return;
+    // Sample a linear *area* taper, preserving every bend and both sockets.
+    const auto path = pipe.path_m;
+    pipe.path_m.resize(1);
+    pipe.diameters_m.push_back(pipe.diameter_m);
+    T station = 0;
+    for (std::size_t i = 1; i < path.size(); ++i) {
+        const auto& from = path[i-1];
+        const auto& to = path[i];
+        const T span = std::hypot(to[0]-from[0],to[1]-from[1],to[2]-from[2]);
+        const int steps = std::max(1,int(std::ceil(16*span/length)));
+        for (int k = 1; k <= steps; ++k) {
+            const T f = T(k)/steps;
+            auto& point = pipe.path_m.emplace_back();
+            for (int j = 0; j < 3; ++j) point[j] = std::lerp(from[j],to[j],f);
+            const T section = std::lerp(inlet,outlet,std::min(T(1),(station+span*f)/length));
+            pipe.diameters_m.push_back(std::sqrt(4*section/std::numbers::pi_v<T>));
+        }
+        station += span;
+    }
+}
+
+// Fit the common intake trunks to the capacity left after the runners.
+// Preserve the original axes and relative bores of the unmeasured trunks.
+template<class T>
+static void placeIntake(const BasicDocument<T>& d, EngineLayout<T>& layout, const ResolvedDrawing& inputs) {
+    std::vector<bool> branch(layout.pipes.size());
+    double used = 0;
+    for (const auto& runner : inputs.runners) if (runner.owner == d.intake) {
+        branch[runner.route] = true;
+        used += inputs.value({Quantity::ductVolume,runner.passages.front()});
+    }
+    if (!used || d.volumes.at(d.intake).reservoir) return;
+    const double remaining = d.volumes[d.intake].volume_m3-used;
+    if (!(remaining > 0)) throw std::invalid_argument("Runners exceed shared intake volume");
+    const auto trunk = [&](std::size_t i) {
+        const auto& p = layout.pipes[i];
+        return !branch[i] && p.role == PipeRole::intake && p.pipeId == d.intake;
+    };
+    double modelVolume = 0;
+    for (std::size_t i = 0; i < layout.pipes.size(); ++i) if (trunk(i)) {
+        const auto& p = layout.pipes[i];
+        for (std::size_t k = 1; k < p.path_m.size(); ++k) {
+            const auto& a = p.path_m[k-1];
+            const auto& b = p.path_m[k];
+            const double x = p.diameterAt_m(k-1), y = p.diameterAt_m(k);
+            modelVolume += std::hypot(b[0]-a[0],b[1]-a[1],b[2]-a[2])*std::numbers::pi*(x*x+x*y+y*y)/12;
+        }
+    }
+    if (!(modelVolume > 0)) return; // no separate common trunk in this drawing
+    const T scale = T(std::sqrt(remaining/modelVolume));
+    for (std::size_t i = 0; i < layout.pipes.size(); ++i) if (trunk(i)) {
+        auto& pipe = layout.pipes[i];
+        pipe.diameter_m *= scale;
+        for (auto& diameter : pipe.diameters_m) diameter *= scale;
+    }
+}
+
+template<class T>
+static CycleGeometry<T> compileGeometry(const BasicDocument<T>& d, const EngineLayout<T>& layout,
+                                        const ResolvedDrawing& inputs) {
+    using enum Quantity;
+    const auto get = [&](Quantity q, std::size_t id = 0) { return T(inputs.value({q,id})); };
+    CycleGeometry<T> data;
+    const auto count = layout.cylinders.size();
+    data.volume_m3.resize(count);
+    data.wallArea_m2.resize(count);
+    data.valveArea_m2.resize(d.cams.size());
+    data.ducts.resize(d.passages.size());
+    constexpr T turn = T(2)*std::numbers::pi_v<T>;
+    const T footprint = get(pistonArea), minimum = get(clearanceVolume);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& c = layout.cylinders[i];
+        const auto drop = [&](T angle) {
+            return c.rodLength_m + c.crankRadius_m() - c.pistonPinDistance_m(angle);
+        };
+        data.volume_m3[i].compile(turn, [&](T angle) { return minimum + footprint*drop(angle); });
+        const T faces = get(headArea,c.number) + footprint;
+        data.wallArea_m2[i].compile(turn, [&](T angle) {
+            return faces + std::numbers::pi_v<T>*c.bore_m*(minimum/footprint + drop(angle));
+        });
+    }
+    for (std::size_t i = 0; i < d.cams.size(); ++i) {
+        const auto& v = d.cams[i];
+        const T period = turn/v.ratio;
+        const T diameter = get(valveDiameter,i);
+        const T curtain = std::numbers::pi_v<T>*diameter*get(valveLift,i);
+        const T limit = std::min(get(portArea,i), std::numbers::pi_v<T>*diameter*diameter/4);
+        data.valveArea_m2[i].compile(period, [&](T angle) {
+            T elapsed = std::fmod(angle + v.offset_rad - v.opening_rad, period);
+            if (elapsed < 0) elapsed += period;
+            if (elapsed >= v.duration_rad) return T(0);
+            const T s = std::sin(std::numbers::pi_v<T>*elapsed/v.duration_rad);
+            return std::min(limit, curtain*s*s);
+        });
+    }
+    for (std::size_t i = 0; i < data.ducts.size(); ++i)
+        data.ducts[i] = {get(ductLength,i),get(inletArea,i),get(outletArea,i),get(wallThickness,i),get(roughness,i)};
+    return data;
+}
+
 // Build the solver graph in dependency order. No lookup of a stock engine,
 // factory, layout generator or previously running machine is involved.
 template<class T>
 CombustionEngine<T> BasicDocument<T>::assemble(const engine_editor::Design<T>& dimensions) const {
     validate(*this);
-    require(dimensions.bore_m > 0 && dimensions.stroke_m > 0 && dimensions.rodRatio > .5f
-            && dimensions.compressionRatio > 1 && dimensions.pistonMass_kg > 0, "Invalid cylinder dimensions");
+    const auto resolved = resolve(dimensions);
     CombustionEngine<T> engine(std::size_t(0));
     for (const auto& v : volumes) {
         PipeComponent<T> pipe(v.charge, v.wall_K, v.volume_m3);
@@ -223,8 +404,11 @@ CombustionEngine<T> BasicDocument<T>::assemble(const engine_editor::Design<T>& d
         if (crankcase) fill(*crankcase);
     }
     engine.setCylinderNumbers(numbers);
-    for (const auto& v : cams)
-        engine.addValve(v.passage, v.diameter_m, v.lift_m, v.opening_rad, v.duration_rad, v.offset_rad, v.ratio);
+    for (std::size_t i = 0; i < cams.size(); ++i) {
+        const auto& v = cams[i];
+        engine.addValve(v.passage, T(resolved.value({Quantity::valveDiameter,i})),
+                        T(resolved.value({Quantity::valveLift,i})), v.opening_rad, v.duration_rad, v.offset_rad, v.ratio);
+    }
     const auto wrap = [](T angle, T period) {
         const T phase = std::fmod(angle, period);
         return phase < 0 ? phase + period : phase;
@@ -281,7 +465,14 @@ CombustionEngine<T> BasicDocument<T>::assemble(const engine_editor::Design<T>& d
         // A bore/stroke edit to a saved draft still changes its remaining pistons.
         draft.cylinders = engine.getEngineLayout()->cylinders;
         engine.setLayout(std::move(draft));
-    } else engine.setLayout(layout);
+    } else {
+        auto assembled = layout;
+        for (const auto& runner : resolved.runners)
+            placeRunner(assembled.pipes[runner.route],resolved,runner.passages.front());
+        placeIntake(*this,assembled,resolved);
+        engine.setLayout(std::move(assembled));
+    }
+    if (!layout.incomplete) engine.setCycleGeometry(compileGeometry(*this, *engine.getEngineLayout(), resolved));
     return engine;
 }
 

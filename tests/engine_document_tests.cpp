@@ -479,6 +479,274 @@ void checkHistoricalStart(const std::filesystem::path& path, unsigned count) {
     std::cout << d.name << " unassisted: " << e.getCranckshaftRPM() << " RPM" << std::endl;
 }
 
+void checkRunnerScene(const std::filesystem::path& dir) {
+    using enum Quantity;
+    auto d = load(dir / "v12.xml");
+    const auto resolved = d.resolve(d.design);
+    double runners = 0;
+    std::size_t count = 0, route = 0;
+    for (const auto& r : resolved.runners) if (r.owner == d.intake) {
+        ++count;
+        const auto id = r.passages.front();
+        if (id == 2) route = r.route;
+        runners += resolved.value({ductVolume,id});
+        require(resolved.at({ductLength,id}).input.origin == Origin::estimated, "Unverified dimensions qualified");
+    }
+    require(count == 12 && std::abs(runners-.00295097) < 1e-7 &&
+            std::abs(d.volumes.at(d.intake).volume_m3-runners-.00904903) < 1e-7,
+            "V12 shared intake split changed");
+    const auto original = d.layout.pipes.at(route);
+    d.physical.inputs = {
+        {{ductLength,2},240,"mm",Origin::measured,"test runner"},
+        {{inletArea,2},1000,"mm2",Origin::documented,"test inlet"},
+        {{outletArea,2},800,"mm2",Origin::documented,"test outlet"},
+        {{wallThickness,2},1.5,"mm",Origin::documented,"test wall"}
+    };
+    const auto verify = [&](const Document& doc) {
+        auto engine = doc.assemble(doc.design);
+        const auto state = engine.getEngineSceneState(doc.exhaustPipes,doc.tailpipes,true);
+        const auto& pipe = state.layout->pipes.at(route);
+        const auto geometry = engine.getCycleGeometry();
+        const auto& duct = geometry->ducts.at(2);
+        double intake = 0;
+        for (const auto& p : state.layout->pipes) if (p.pipeId == doc.intake && p.role == PipeRole::intake) {
+            // Integrate the actual piecewise-linear bore at the two ends
+            // and midpoint of every span, including the blower transitions.
+            for (std::size_t k = 1; k < p.path_m.size(); ++k) {
+                const auto& a = p.path_m[k-1];
+                const auto& b = p.path_m[k];
+                const auto areaAt = [&](double f) {
+                    const double diameter = std::lerp(double(p.diameterAt_m(k-1)),double(p.diameterAt_m(k)),f);
+                    return std::numbers::pi*diameter*diameter/4;
+                };
+                const double span = std::hypot(b[0]-a[0],b[1]-a[1],b[2]-a[2]);
+                intake += span*(areaAt(0)+4*areaAt(.5)+areaAt(1))/6;
+            }
+        }
+        require(std::abs(intake-doc.volumes[doc.intake].volume_m3) < 1e-8, "Scene intake volume drift");
+        const auto area = [&](std::size_t i) { return std::numbers::pi*std::pow(pipe.diameterAt_m(i),2)/4; };
+        require(pipe.path_m.front() == original.path_m.front() && pipe.path_m.back() == original.path_m.back() &&
+                std::abs(pipe.length_m()-duct.length_m) < 1e-6 && std::abs(duct.length_m-.24) < 1e-6 &&
+                std::abs(area(0)-duct.inlet_m2) < 1e-9 &&
+                std::abs(area(pipe.path_m.size()-1)-duct.outlet_m2) < 1e-9 &&
+                std::abs(pipe.outerDiameterAt_m(0)-pipe.diameterAt_m(0)-.003) < 1e-7,
+                "Rendering and physical runner disagree");
+    };
+    verify(d);
+    const auto file = std::filesystem::current_path() / "runner-scene-test.xml";
+    save(d,file);
+    verify(load(file));
+    std::filesystem::remove(file);
+    d.physical.inputs.front().value = 1;
+    bool rejected = false;
+    try { d.assemble(d.design); } catch (const std::invalid_argument& e) {
+        rejected = std::string_view(e.what()).contains("port separation");
+    }
+    require(rejected,"Impossible runner silently stretched");
+    auto paired = load(dir / "packard-v1650-7.xml");
+    const auto multi = paired.resolve(paired.design);
+    require(multi.runners.size() == 24 && std::ranges::all_of(multi.runners,
+            [](const auto& r){ return r.passages.size() == 2; }),"Parallel valves duplicated a runner");
+}
+
+void checkInputReview(const std::filesystem::path& dir) {
+    using Panel = engine_editor::Panel;
+    using Action = Panel::PhysicsAction;
+    using enum Quantity;
+    auto d = loadStock(dir, 0);
+    d.cams[0].lift_m.reset();
+    const auto report = d.resolve(d.design);
+    Panel panel(d.design, d.physical);
+    panel.setResolution(report);
+    auto experiment = d.assemble(d.design), control = d.assemble(d.design);
+    require(!panel.physicsAction(Action::page, 1) && !panel.physicsAction(Action::strict, 1),
+            "Review requested a rebuild");
+    const auto review = panel.read(experiment, nullptr);
+    require(std::ranges::any_of(review.rows, [](const auto& row) { return row.label == "EXPLORATORY"; }),
+            "Unqualified design eligible in strict mode");
+    for (auto& engine : {&experiment, &control}) {
+        engine->getCrankshaft()->setSpeed_rad_s(160);
+        for (int step = 0; step < 1000; ++step) engine->evolveState(.00002f);
+    }
+    require(experiment.getCranckshaftRPM() == control.getCranckshaftRPM() &&
+            experiment.getPipeComponentState(d.intake).getPressure_kPa() == control.getPipeComponentState(d.intake).getPressure_kPa(),
+            "Strict review changed physics");
+    for (std::size_t i = 0; i < report.index.at({valveLift,0}); ++i) panel.physicsAction(Action::field, 1);
+    const auto reading = panel.read(experiment, nullptr);
+    require(std::ranges::any_of(reading.rows, [](const auto& row) { return row.value == "valve lift 0"; }),
+            "Valve estimate not identified");
+    require(panel.physicsAction(Action::value, 1), "Estimate not editable");
+    d.physical = panel.getPhysical();
+    const auto changed = d.resolve(d.design);
+    require(changed.value({valveLift,0}) > report.value({valveLift,0}) && !changed.at({valveLift,0}).supported,
+            "Adjustment lost or counted as evidence");
+    auto& evidence = d.physical.inputs.front();
+    evidence.origin = Origin::measured;
+    evidence.source.clear();
+    require(!d.resolve(d.design).at(evidence.id).supported, "Uncited observation accepted");
+    evidence.source = "fixture indicator reading 1";
+    const auto qualified = d.resolve(d.design);
+    for (const auto& f : changed.fields)
+        require(qualified.at(f.input.id).supported == (f.supported || f.input.id == evidence.id),
+                "Evidence changed unrelated findings");
+    require(panel.physicsAction(Action::restore, 1) && panel.getPhysical().inputs.empty(), "Restore failed");
+}
+
+void checkResolution(const std::filesystem::path& dir) {
+    using enum Quantity;
+    auto d = loadStock(dir, 0);
+    auto adjusted = d.design;
+    const auto initial = d.resolve(adjusted);
+    const auto& volume = initial.at({ductVolume,0});
+    require(volume.input.origin == Origin::derived && !volume.supported &&
+            volume.dependencies.front() == InputId{ductLength,0} &&
+            initial.at({ductLength,0}).input.origin == Origin::estimated,
+            "Duct volume lost its indirect estimate");
+    d.physical.inputs = {
+        {{ductLength,1}, 240, "mm", Origin::userDefined, "trial", true},
+        {{roughness,0}, 0, "mm", Origin::measured, "sample A"},
+        {{valveLift,0}, 9, "mm", Origin::documented, "fixture p.3", true}
+    };
+    adjusted.bore_m *= 1.1f;
+    const auto edited = d.resolve(adjusted);
+    require(std::abs(edited.value({displacement})/initial.value({displacement}) - 1.21) < 1e-6 &&
+            edited.value({ductLength,0}) > initial.value({ductLength,0}) &&
+            edited.value({ductLength,1}) == .24 && edited.value({roughness,0}) == 0 &&
+            std::abs(edited.value({valveLift,0}) - .009) < 1e-12, "Dependency or SI conversion error");
+    const auto rejected = [&](const char* reason) {
+        try { d.assemble(adjusted); }
+        catch (const std::invalid_argument& error) {
+            return std::string_view(error.what()).contains(reason);
+        }
+        return false;
+    };
+    adjusted.stroke_m = 0;
+    require(rejected("stroke"), "Explicit zero stroke accepted");
+    adjusted = d.design;
+    d.physical.inputs[0].value = 0;
+    require(rejected("duct length"), "Explicit zero length treated as missing");
+    d.physical.inputs[0].value = 240;
+    d.physical.inputs[0].unit = "kg";
+    require(rejected("unit"), "Wrong unit accepted");
+    d.physical.inputs[0].unit = "mm";
+    d.physical.inputs.push_back({{plugX, d.layout.cylinders.front().number}, 100, "mm", Origin::measured, "test"});
+    require(rejected("Plug"), "Out-of-bore plug accepted");
+    d.physical.inputs.clear();
+    d.cams[0].lift_m.reset();
+    const auto file = std::filesystem::current_path() / "estimated-cam.xml";
+    save(d, file);
+    auto copy = load(file);
+    std::filesystem::remove(file);
+    require(!copy.cams.front().lift_m &&
+            copy.resolve(copy.design).at({valveLift,0}).input.origin == Origin::estimated,
+            "Missing lift was frozen into the XML");
+    copy.assemble(copy.design);
+    d.cams[0].lift_m = 0.f;
+    require(rejected("valve lift"), "Explicit zero lift treated as missing");
+}
+
+void checkGeometry(const Document& d) {
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    auto engine = d.assemble(d.design);
+    const auto built = Clock::now();
+    const auto tables = engine.getCycleGeometry();
+    require(tables && tables->volume_m3.size() == d.layout.cylinders.size()
+            && tables->valveArea_m2.size() == d.cams.size() && tables->ducts.size() == d.passages.size(),
+            "Incomplete geometry tables");
+    const double area = std::numbers::pi * d.design.bore_m * d.design.bore_m / 4;
+    const double swept = area * d.design.stroke_m;
+    const double clearance = swept / (d.design.compressionRatio-1);
+    double volumeError = 0, valveError = 0;
+    constexpr int count = CycleGeometry<float>::samples;
+    for (std::size_t i = 0; i < d.layout.cylinders.size(); ++i) {
+        const auto& c = d.layout.cylinders[i];
+        PipeComponent<double> chamber({}, 300, clearance);
+        Cylinder<double> piston(chamber, d.design.stroke_m, area, clearance);
+        Crankshaft<double> crank(1);
+        CrankshaftConnection<double> rod(piston, crank, c.crankOffset_rad, d.design.rodRatio,
+                                        c.bankAngle_rad, c.axialPosition_m, c.knuckleRadius_m);
+        for (int k = -1; k <= count; ++k) {
+            const float theta = (k+.5f)*2*std::numbers::pi_v<float>/count;
+            crank.setAngle_rad(theta);
+            const double direct = clearance + swept*rod.getNormalizedPistonDrop();
+            volumeError = std::max(volumeError, std::abs(tables->volume_m3[i].at(theta)-direct)/swept);
+            require(tables->wallArea_m2[i].at(theta) > 0, "Invalid wall area");
+        }
+    }
+    for (std::size_t i = 0; i < d.cams.size(); ++i) {
+        const auto& cam = d.cams[i];
+        ValveConnection<double> valve(cam.diameter_m, cam.lift_m.value(), cam.opening_rad,
+                                      cam.duration_rad, cam.offset_rad, cam.ratio);
+        const double throat = std::numbers::pi*cam.diameter_m*cam.diameter_m/4;
+        for (int k = -1; k <= count; ++k) {
+            const float theta = float((k+.5)*valve.getCycleLength_rad()/count);
+            valve.applyCrankshaftAngle_rad(theta);
+            valveError = std::max(valveError, std::abs(tables->valveArea_m2[i].at(theta)-valve.getFlowArea_m2())/throat);
+        }
+    }
+    engine.getCrankshaft()->setSpeed_rad_s(160);
+    const auto stepping = Clock::now();
+    for (int i = 0; i < 2000; ++i) engine.evolveState(.00002f);
+    const auto finished = Clock::now();
+    using Microseconds = std::chrono::duration<double, std::micro>;
+    std::cout << "geometry," << d.name << ',' << volumeError << ',' << valveError << ','
+              << Microseconds(built-start).count() << ',' << Microseconds(finished-stepping).count()/2000 << std::endl;
+    // Error relative to swept volume and throat area. A clipped curtain
+    // has a slope discontinuity, so use a separate area tolerance.
+    require(volumeError < 5e-6 && valveError < .003, "Profile interpolation exceeded budget");
+}
+
+void checkPhysicalDrawings(const std::filesystem::path& dir) {
+    const auto path = std::filesystem::current_path() / "physical-roundtrip.xml";
+    for (std::size_t i = 0; i < stockNames.size(); ++i) {
+        auto d = loadStock(dir, i);
+        if (stockNames[i] == "jacobsen-ge12b") {
+            const auto resolved = d.resolve(d.design);
+            require(resolved.value({Quantity::premixRatio}) == 16 &&
+                    resolved.at({Quantity::premixRatio}).supported &&
+                    !resolved.at({Quantity::oilViscosity40}).supported,
+                    "Premix documentation and estimated lubricant properties confused");
+        } else require(d.physical.inputs.empty(), "Legacy drawing acquired physical observations");
+        save(d, path);
+        const auto legacy = load(path);
+        require(legacy.physical == d.physical && legacy.design == d.design && legacy.name == d.name,
+                "Stock drawing changed on reload");
+        checkGeometry(legacy);
+    }
+
+    auto d = load(dir / "packard-v1650-7.xml");
+    const auto cylinder = d.layout.cylinders.front().number;
+    d.physical.inputs = {
+        {{Quantity::ductLength, 0}, 310, "mm", Origin::measured, "test bench A & B"},
+        {{Quantity::inletArea, 0}, 0.002, "m2", Origin::documented, "fixture p. 1"},
+        {{Quantity::outletArea, 0}, 0.003, "m2", Origin::userDefined, "", true},
+        {{Quantity::valveLift, 0}, 8, "mm", Origin::userDefined, "trial", true},
+        {{Quantity::headArea, cylinder}, .018, "m2", Origin::estimated, "flat head"},
+        {{Quantity::plugX, cylinder, 1}, 0, "m", Origin::measured, "centreline"},
+        {{Quantity::conductivity}, 40, "W/(m K)", Origin::documented, "sample"},
+        {{Quantity::ringWidth}, 1.5, "mm", Origin::estimated, "nominal", true}
+    };
+    save(d, path);
+    require(load(path).physical == d.physical && load<double>(path).physical == d.physical,
+            "Physical dimension, explicit zero or provenance lost");
+    const auto inspected = std::get<MeasuredAssembly>(loadDrawing(path, true));
+    require(inspected.ratedHP == d.reference->ratedHP && inspected.plates.front().pngHex == d.reference->plates.front().pngHex,
+            "Physical inputs affected inspection");
+    save(inspected, path);
+    require(std::holds_alternative<MeasuredAssembly>(loadDrawing(path)), "Reference-only load changed");
+    const auto original = std::filesystem::current_path() / "physical-original-plates.xml";
+    save(*d.reference, original);
+    const auto contents = [](const auto& file) {
+        std::ifstream input(file, std::ios::binary);
+        if (!input) throw std::runtime_error("Missing reference file");
+        return std::string(std::istreambuf_iterator<char>(input), {});
+    };
+    require(contents(original) == contents(path), "Historical assembly changed during physical edit");
+    std::filesystem::remove(original);
+    std::filesystem::remove(path);
+}
+
 void checkMeasuredDrawings(const std::filesystem::path& dir) {
     // Differentiate the linkage independently of the torque/inertia equations.
     for (double angle = 0; angle < 6.28; angle += .17) {
@@ -711,6 +979,11 @@ int main(int argc, char** argv) try {
     checkMasterVolume();
     checkWorkshopSound();
     const std::filesystem::path dir(argv[1]);
+    checkPhysicalDrawings(dir);
+    checkRunnerScene(dir);
+    checkResolution(dir);
+    checkInputReview(dir);
+    if (argc > 2 && std::string_view(argv[2]) == "--physical") return 0;
     checkDiesel(dir);
     checkMeasuredDrawings(dir);
     CFD_simulation flow({.targetCellCount = 1000});

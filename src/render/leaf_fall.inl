@@ -31,8 +31,8 @@ void EngineScene::shed(const Instance& tree,int count,float retained) {
 }
 
 void EngineScene::shakeTree(planar_contact::VegetationImpact hit) {
-    if(!hit.vegetation || hit.vegetation>trees.size() || hit.joules<20) return;
-    const auto& tree=trees[hit.vegetation-1];
+    if(!hit.vegetation || hit.vegetation>trees->size() || hit.joules<20) return;
+    const auto& tree=(*trees)[hit.vegetation-1];
     const auto p=tree.positionAngle,s=tree.sizeTint;
     const auto species=foliage::speciesOf(int(s.w));
     const float height=s.z/unitsPerMeter;

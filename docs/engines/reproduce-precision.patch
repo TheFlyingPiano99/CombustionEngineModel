@@ -1,0 +1,797 @@
+--- a/src/engine/timed_shaft.hpp
++++ b/src/engine/timed_shaft.hpp
+@@ -7,7 +7,7 @@
+ namespace cycle {
+ // A predictive engine and its controls move between hosts together. Times
+ // are absolute simulation times. The owner serializes requests per engine.
+-template<class T = float>
++template<class T>
+ class TimedShaft {
+ public:
+     using Shaft = ShaftCycle<T>;
+@@ -45,37 +45,15 @@
+     Lease owner() const { return timeline.owner(); }
+     Lease handoff(Lease previous, Owner to) {
+         const auto lease = timeline.handoff(previous,to);
+-        selectAverage(lease,false);
++        shaft.selectAverage(false);
+         return lease;
+     }
+-    void trackCycles(bool enabled = true) {
+-        if (!enabled) selectAverage(owner(),false);
+-        shaft.trackCycles(enabled);
+-    }
+-    // Interactive replay is decided on physical ticks, independently of
+-    // when the scheduler, renderer or audio device asks for results.
+-    void adaptive(Lease lease) {
+-        if (lease != owner()) throw std::logic_error("Stale engine owner");
+-        if (automatic) return;
+-        shaft.trackCycles();
+-        shaft.resetHistory();
+-        shaft.multirate(true);
+-        automatic = true;
+-    }
++    void trackCycles(bool enabled = true) { shaft.trackCycles(enabled); }
+     bool selectAverage(Lease lease, bool requested) {
+         if (lease != owner()) throw std::logic_error("Stale engine owner");
+-        if (automatic) {
+-            automatic = false;
+-            shaft.multirate(false);
+-            if (!requested) shaft.resetHistory();
+-        }
+         return shaft.selectAverage(requested);
+     }
+-    Time averaged() const {
+-        return std::chrono::round<Time>(std::chrono::duration<double>(shaft.charge().replaySeconds()));
+-    }
+-    struct Statistics { unsigned entries{}, refreshes{}, rejections{}; };
+-    const Statistics& replayStats() const { return stats; }
++    Time averaged() const { return reducedTime; }
+     T pitchOffset_rad() const { return prop ? prop->getPitchOffset_rad() : T(0); }
+     void submit(Lease lease, Time at, Input input) { timeline.submit(lease,at,input); }
+ 
+@@ -93,7 +71,7 @@
+ 
+     Exchange advanceTo(Lease lease, Time target, double coupledLoad_Nm = 0) {
+         if (lease != owner()) throw std::logic_error("Stale engine owner");
+-        if (coupledLoad_Nm) selectAverage(lease,false);
++        if (coupledLoad_Nm) shaft.selectAverage(false);
+         return timeline.advanceTo(lease,target,
+             [this](const Input& input) {
+                 if (input.air && input.air != active.air) {
+@@ -114,8 +92,7 @@
+                         prop->reconfigure(parameters);
+                     }
+                 }
+-                if (active.controls != input.controls || active.load.airSpeed_m_s != input.load.airSpeed_m_s ||
+-                    active.inflow_m_s != input.inflow_m_s || active.holdSpeed != input.holdSpeed ||
++                if (active.inflow_m_s != input.inflow_m_s || active.holdSpeed != input.holdSpeed ||
+                     active.load.output_Nm != input.load.output_Nm || active.load.drive_Nm != input.load.drive_Nm)
+                     shaft.resetHistory();
+                 active = input;
+@@ -130,22 +107,11 @@
+                     out.propeller_Nms += prop->getTorque_Nm()*dt;
+                     out.thrust_Ns += prop->getThrust_N()*dt;
+                 }
+-                if (automatic) {
+-                    if (shaft.usingAverage() && shaft.charge().angle() >= refreshAngle) {
+-                        shaft.resetHistory();
+-                        ++stats.refreshes;
+-                    }
+-                    if (!shaft.usingAverage() && active.controls.ignition && active.controls.pump &&
+-                        shaft.averageReady() && shaft.selectAverage(true)) {
+-                        // Never let replay become its own training data.
+-                        refreshAngle = shaft.charge().angle()+2*shaft.period_rad();
+-                        ++stats.entries;
+-                    }
+-                }
+                 const bool reduced = shaft.usingAverage();
+                 const auto work = active.holdSpeed ? shaft.hold(dt,active.controls,load)
+                                                    : shaft.advance(dt,active.controls,load);
+-                if (automatic && reduced && !shaft.usingAverage()) ++stats.rejections;
++                if (reduced && shaft.usingAverage())
++                    reducedTime += std::chrono::round<Time>(std::chrono::duration<double>(dt));
+                 if (prop) prop->advance(T(dt));
+                 // The load convention in ShaftCycle is positive resistance.
+                 // Exchange reports signed impulses applied to the engine.
+@@ -169,9 +135,7 @@
+     Shaft shaft;
+     std::optional<Propeller<T>> prop;
+     Timeline<Input> timeline;
+-    bool automatic{};
+-    double refreshAngle{};
+-    Statistics stats{};
++    Time reducedTime{};
+     Input active;
+     std::optional<ExhaustStream> stream;
+     ExhaustPoint previous;
+--- a/src/engine/shaft_cycle.hpp
++++ b/src/engine/shaft_cycle.hpp
+@@ -81,17 +81,13 @@
+         thermal.setAtmosphere(air);
+         resetHistory();
+     }
+-    // History belongs to the assembly. Switching does no mechanical work.
++    // History is local to this assembly and opt-in for interactive
++    // background engines. Switching representation does no mechanical work.
+     void trackCycles(bool enabled = true) {
+         if (!enabled) gas.history.reset();
+         else if (!gas.history && !gas.network.gas.runners().empty()) gas.history.emplace(period_rad());
+     }
+     bool averageReady() const { return gas.history && gas.history->ready(); }
+-    void multirate(bool enabled) {
+-        if (gas.multirate == enabled) return;
+-        gas.multirate = enabled;
+-        for (auto& c : gas.cylinders) c.wall.clearSample();
+-    }
+     void resetHistory() { if (gas.history) gas.history->invalidate(); }
+     bool usingAverage() const { return gas.history && gas.history->usingMean(); }
+     auto lastRejection() const {
+@@ -140,7 +136,6 @@
+         if (!seconds) return;
+         if (gas.history) gas.history->invalidate();
+         flushCooling();
+-        for (auto& c : gas.cylinders) c.wall.clearSample();
+         while (seconds > 0) {
+             const double dt = std::min(seconds,.25);
+             double toMetal = 0;
+--- a/src/engine/phase_history.hpp
++++ b/src/engine/phase_history.hpp
+@@ -57,7 +57,7 @@
+             if (bin == checked) return;
+             checked = bin;
+             const auto& expected = frames[slot(bin)];
+-            const auto charge = net.inventory();
++            const auto charge = gas.inventory();
+             if (!close(charge.mass(),expected.charge.mass(),.02) ||
+                 std::abs(charge.energy_J-expected.charge.energy_J) > 6000*charge.mass()) invalidate(Rejection::inventory);
+             for (std::size_t i = 0; i < cylinders; ++i)
+@@ -68,9 +68,7 @@
+         if (count && bin != latest+1) invalidate();
+         latest = bin;
+         auto& frame = frames[slot(bin)];
+-        // Only gas-network transfers are replayed. Liquid film and
+-        // injection inventory evolve independently on the live engine.
+-        const auto charge = net.inventory();
++        const auto charge = gas.inventory();
+         bool match = count > window && close(speed,frame.speed,.01) &&
+                      close(charge.mass(),frame.charge.mass(),.002) &&
+                      std::abs(charge.energy_J-frame.charge.energy_J) <= 600*charge.mass();
+--- a/src/engine/engine_scheduler.hpp
++++ b/src/engine/engine_scheduler.hpp
+@@ -8,12 +8,12 @@
+ // The owner retains its history with that assembly across host frames.
+ class EngineScheduler {
+ public:
+-    enum class Mode { full, average, passive, adaptive, traffic };
++    enum class Mode { full, average, passive, traffic };
+     struct History {
+         std::optional<Mode> last;
+         Time changed{};
+         // Elapsed worker time per unit of simulation time for this group.
+-        std::array<double,4> rates{};
++        std::array<double,3> rates{};
+         void observe(Mode mode, Time cost, Time interval) {
+             if (mode == Mode::traffic || cost < Time{} || interval <= Time{})
+                 throw std::invalid_argument("Invalid engine cost observation");
+@@ -28,7 +28,6 @@
+         double distance_m{};
+         bool controlled{}, stand{}, coupled{}, traffic{};
+         bool inactive{}, stopped{}, isolated{}, averageReady{};
+-        bool adaptive{};
+         bool required() const { return controlled || stand || coupled; }
+     };
+     struct Plan {
+@@ -57,10 +56,6 @@
+     // separately and mechanically coupled groups always use full steps.
+     template<class T>
+     static Exchange runMotor(TimedShaft<T>& motor, Lease lease, Mode mode, Time target) {
+-        if (mode == Mode::adaptive) {
+-            motor.adaptive(lease);
+-            return motor.advanceTo(lease,target);
+-        }
+         if (mode != Mode::full && mode != Mode::average)
+             throw std::invalid_argument("Expected a running engine");
+         if (!motor.selectAverage(lease,mode == Mode::average) && mode == Mode::average)
+@@ -87,7 +82,7 @@
+                 throw std::invalid_argument("Invalid distance or scheduling history");
+             auto& mode = result.modes[i];
+             if (r.required()) {
+-                mode = r.adaptive && !r.coupled ? Mode::adaptive : Mode::full;
++                mode = Mode::full;
+                 result.order.push_back(i);
+                 reserve(h.rate(mode) ? cost(i,mode) : budget);
+             } else if (r.traffic) {
+--- a/src/engine/fired_cycle.hpp
++++ b/src/engine/fired_cycle.hpp
+@@ -141,7 +141,6 @@
+     }
+     FiredCycle(Drawing&&,T,Initial = Initial::cold,Walls = Walls::conducting) = delete;
+     double angle() const { return phase; }
+-    double replaySeconds() const { return replayed; }
+     T underside_Pa() const {
+         return network.gas.cell(d.scavenging ? d.scavenging->crankcase : d.passages[d.throttle].from).gas.pressure;
+     }
+@@ -205,7 +204,7 @@
+         const auto& ignition = d.ignition;
+         const double advance = ignition.additionalAdvance_rad*std::min(T(1),input.throttle/ignition.fullAdvanceThrottle);
+         phase = schedule.advance(phase,dt,w0,w1,advance,
+-            [&](double time,double a,double b) { step(time,a,b,T((b-a)/time),input); },
++            [&](double time,double a,double b) { step(T(time),a,b,T((b-a)/time),input); },
+             [&](const Event& e,int direction) {
+                 if (direction > 0 && e.kind == Boundary::sparkBegin && input.ignition)
+                     for (auto& c : cylinders) if (c.number == e.component) {
+@@ -224,7 +223,6 @@
+         network = other.network;
+         cylinders = other.cylinders;
+         phase = other.phase;
+-        replayed = other.replayed;
+         tank = other.tank;
+         tankCorrection = other.tankCorrection;
+         bowl = other.bowl;
+@@ -236,8 +234,6 @@
+     EventSchedule schedule;
+     RunnerNetwork<T> network;
+     std::optional<PhaseHistory<T>> history;
+-    double replayed{};
+-    bool multirate{};
+     std::vector<Cylinder> cylinders;
+     std::vector<std::pair<Id,int>> boundaries;
+     std::array<std::vector<Id>,2> outlets;
+@@ -353,8 +349,7 @@
+         };
+         return sample(finish)-sample(start);
+     }
+-    void step(double seconds, double start, double finish, T omega, const Controls& control) {
+-        const T dt = T(seconds);
++    void step(T dt, double start, double finish, T omega, const Controls& control) {
+         auto& gas = network.gas;
+         const T mid = T((start+finish)/2);
+         const T drop = (geometry->volume_m3.front().at(mid)-minimum)/swept;
+@@ -383,7 +378,6 @@
+             if (!d.scavenging) totals.ventWork_J -= double(underside_Pa())*change;
+             const auto open = [&](Id id) { return gas.link(id).area_m2 > 0; };
+             const bool exchanging = std::any_of(c.in.begin(),c.in.end(),open) || std::any_of(c.out.begin(),c.out.end(),open);
+-            if (multirate) c.wall.sample(seconds);
+             const Heat heat = heatTransfer(i,mid,dt,omega,exchanging);
+             if (d.diesel) {
+                 totals.work_J += gas.displace(c.chamber,volume,heat.unburned_J,change);
+@@ -415,10 +409,8 @@
+             totals.wallHeat_J -= double(heat.unburned_J)+double(heat.burned_J);
+             c.peak_Pa = std::max(c.peak_Pa,pressure_Pa(i));
+         }
+-        auto shape = history ? history->at(start,finish,omega) : DuctPhase<T>{};
+-        shape.combineTransfers = multirate;
++        const auto shape = history ? history->at(start,finish,omega) : DuctPhase<T>{};
+         if (!gas.advance(dt,shape)) history->invalidate(PhaseHistory<T>::Rejection::field);
+-        else if (shape) replayed += seconds;
+         for (const auto& [id,sign] : boundaries)
+             totals.boundary.add(gas.link(id).net,T(sign));
+         if (const auto& blower = d.blower) {
+--- a/src/gas/cylinder_wall.hpp
++++ b/src/gas/cylinder_wall.hpp
+@@ -9,10 +9,6 @@
+ class CylinderWall {
+     T initial, capacity, resistance;
+     double stored{};
+-    double sampledEnergy{}, age{};
+-    T feedback{};
+-    unsigned long long refreshes{};
+-    T feedback_K() const { return feedback ? feedback : temperature_K(); }
+ public:
+     struct Contact { T kelvin, coupling; };
+     struct Heat { T unburned_J, burned_J; };
+@@ -33,19 +29,6 @@
+     T capacity_J_K() const { return capacity; }
+     double energy_J() const { return stored; }
+     void deposit(double joules) { stored += joules; }
+-    // Sample only the metal temperature seen by gas. The actual energy
+-    // ledger, instantaneous gas state and surface area stay live.
+-    void sample(double dt) {
+-        if (!feedback || age+dt > .0005 || std::abs(stored-sampledEnergy) >= .02*capacity) {
+-            feedback = temperature_K();
+-            sampledEnergy = stored;
+-            age = 0;
+-            ++refreshes;
+-        }
+-        age += dt;
+-    }
+-    void clearSample() { feedback = 0; }
+-    auto updates() const { return refreshes; }
+ 
+     // Hohenberg, instantaneous volume in m³, absolute pressure in bar,
+     // mean piston speed in m/s. Factor out the common temperature term.
+@@ -60,7 +43,7 @@
+         if (!area || !dt) return {};
+         const T mass = std::accumulate(kg.begin(),kg.end(),T{});
+         const Mixture<T> mix(kg);
+-        const T wall = feedback_K();
++        const T wall = temperature_K();
+         const T cv = std::abs(wall-kelvin) > T(1) ?
+             (mix.u(wall)-mix.u(kelvin))/(wall-kelvin) : mix.cv(kelvin);
+         const T h = coefficient*std::pow(kelvin,T(-.4));
+@@ -71,7 +54,7 @@
+     // Implicit heat exchange at frozen geometry. Both contacts see the
+     // same updated wall temperature, independent of their evaluation order.
+     Heat exchange(Contact a, Contact b = {}) const {
+-        const T wall = feedback_K();
++        const T wall = temperature_K();
+         const T rise = (a.coupling*(a.kelvin-wall)+b.coupling*(b.kelvin-wall))
+                        /(capacity+a.coupling+b.coupling);
+         return {a.coupling*((wall-a.kelvin)+rise), b.coupling*((wall-b.kelvin)+rise)};
+--- a/src/gas/duct.hpp
++++ b/src/gas/duct.hpp
+@@ -62,7 +62,6 @@
+     T fraction{};
+     std::span<const Flow> before, after;
+     double before_rad{}, after_rad{};
+-    bool combineTransfers{};
+     explicit operator bool() const { return !left.empty(); }
+ };
+ 
+@@ -224,25 +223,9 @@
+     // At reduced fidelity the *distribution* comes from a phase average.
+     // Boundary transfers remain live. Fit the shape to the actual charge
+     // after posting those transfers. Commit only a fully admissible field.
+-    bool project(DuctPhase<T> phase, T progress, bool useBatch = true) {
++    bool project(DuctPhase<T> phase, T progress) {
+         if (phase.left.size() < cells.size() || phase.right.size() < cells.size())
+             throw std::invalid_argument("Incomplete duct history");
+-        Batch batch(useBatch);
+-        try {
+-            if (!prepareProjection(phase,progress,batch)) return false;
+-            batch.finish();
+-        } catch (const std::out_of_range&) {
+-            return false;
+-        } catch (const std::invalid_argument&) {
+-            return false;
+-        }
+-        commitProjection();
+-        return true;
+-    }
+-
+-private:
+-    T projectedImpulse{};
+-    bool prepareProjection(DuctPhase<T> phase, T progress, Batch& batch) {
+         const auto live = inventory();
+         Parcel<T> basis;
+         const auto n = cells.size();
+@@ -298,18 +281,21 @@
+             if (!(p.fresh_kg >= 0 && p.fresh_kg <= p.mass()*(1+128*std::numeric_limits<T>::epsilon())))
+                 return false;
+             impulse += p.momentum_Ns-cells[i].parcel.momentum_Ns;
+-            projected[i] = {cells[i].volume,p,cells[i].gas};
+-            batch.add(projected[i]);
+-        }
+-        projectedImpulse = impulse;
+-        return true;
+-    }
+-    void commitProjection() {
++            const auto v = cells[i].volume;
++            try {
++                projected[i] = {v,p,GasState<T>::read(p,v,cells[i].gas.kelvin)};
++            } catch (const std::out_of_range&) {
++                return false;
++            } catch (const std::invalid_argument&) {
++                return false;
++            }
++        }
+         // As with the closed finite-volume step the only external force
+         // on the interior is the pressure reaction of ends and walls.
+-        wallImpulse += projectedImpulse;
++        wallImpulse += impulse;
+         uniform.reset();
+         cells.swap(projected);
++        return true;
+     }
+ 
+ private:
+--- a/src/gas/exchange_network.hpp
++++ b/src/gas/exchange_network.hpp
+@@ -171,13 +171,8 @@
+     enum class Recovery { automatic, scalar };
+     bool advance(T duration, DuctPhase<T> phase = {}, Recovery recovery = Recovery::automatic) {
+         if (!(duration >= 0 && std::isfinite(duration))) throw std::invalid_argument("Invalid interval");
+-        if (phase) {
+-            std::size_t cells = 0;
+-            for (const auto& duct : ducts) cells += duct.size();
+-            if (phase.before.size() != links.size() || phase.after.size() != links.size() ||
+-                phase.left.size() < cells || phase.right.size() < cells)
+-                throw std::invalid_argument("Incomplete gas exchange history");
+-        }
++        if (phase && (phase.before.size() != links.size() || phase.after.size() != links.size()))
++            throw std::invalid_argument("Incomplete gas exchange history");
+         bool accepted = true;
+         // Parallel valves share the physical section of their runner.
+         for (auto& n : nodes) n.openArea = 0;
+@@ -190,7 +185,6 @@
+         for (auto& n : nodes) n.scale = n.openArea > n.section ? n.section/n.openArea : T(1);
+         typename Duct<T>::Batch batch(recovery == Recovery::automatic);
+         T elapsed = 0;
+-        unsigned transfers = 0;
+         while (elapsed < duration) {
+             T dt = duration-elapsed;
+             if (!phase) for (auto& duct : ducts) dt = std::min(dt,duct.prepareStep());
+@@ -295,11 +289,6 @@
+                 if (n.outgoing > 0 && !n.fixed)
+                     dt = std::min(dt,T(.08)*n.state.parcel.mass()/n.outgoing);
+             if (!(elapsed+dt > elapsed)) throw std::runtime_error("Network substep underflow");
+-            // Replay integrates the signed flux over a phase interval. Keep
+-            // each donor-limited transfer live, but fit the interior once
+-            // at its end. Refit early to replenish small end cells.
+-            const bool project = phase && (!phase.combineTransfers || elapsed+dt >= duration || ++transfers >= 4);
+-            if (project) transfers = 0;
+             if (!phase) {
+                 for (const auto& n : nodes) if (n.direction)
+                     ducts[n.duct].setOpenArea(n.direction > 0,n.activeArea);
+@@ -348,21 +337,18 @@
+                 if (n.direction) {
+                     auto& duct = ducts[n.duct];
+                     const Id i = n.direction > 0 ? 0 : duct.size()-1;
+-                    // Projection recovers both end states along with the interior.
+-                    if (project) duct.cells[i].parcel.add(n.net);
+-                    else duct.post(i,n.net,batch);
++                    duct.post(i,n.net,batch);
+                 } else {
+                     n.state.parcel.add(n.net);
+                     batch.add(n.state);
+                 }
+             }
+             batch.finish();
+-            if (project && !projectAll(phase,dt/(duration-elapsed),recovery)) {
++            if (phase) {
+                 auto samples = phase;
+                 for (auto& duct : ducts) {
+-                    if (!duct.project(samples,dt/(duration-elapsed),recovery == Recovery::automatic)) {
++                    if (!duct.project(samples,dt/(duration-elapsed))) {
+                         accepted = false;
+-                        for (auto i : {std::size_t{},duct.size()-1}) duct.set(i,duct.cell(i).parcel);
+                         duct.advance(dt);
+                     }
+                     samples.left = samples.left.subspan(duct.size());
+@@ -379,25 +365,6 @@
+     }
+ 
+ private:
+-    // Let short runners share SIMD lanes. A failed recovery cannot
+-    // commit a partial network. Retry per runner to isolate the failure.
+-    bool projectAll(DuctPhase<T> samples, T progress, Recovery recovery) {
+-        typename Duct<T>::Batch batch(recovery == Recovery::automatic);
+-        try {
+-            for (auto& duct : ducts) {
+-                if (!duct.prepareProjection(samples,progress,batch)) return false;
+-                samples.left = samples.left.subspan(duct.size());
+-                samples.right = samples.right.subspan(duct.size());
+-            }
+-            batch.finish();
+-        } catch (const std::out_of_range&) {
+-            return false;
+-        } catch (const std::invalid_argument&) {
+-            return false;
+-        }
+-        for (auto& duct : ducts) duct.commitProjection();
+-        return true;
+-    }
+     struct Node {
+         typename Duct<T>::Cell state;
+         bool fixed;
+--- a/src/app/main.cpp
++++ b/src/app/main.cpp
+@@ -661,15 +661,10 @@
+ int main(int argc, char** argv) {
+     try {
+ #ifdef ENGINE_VULKAN_VIEW
+-        if (argc == 2 && std::string_view(argv[1]).starts_with("--engine-flight-rig")) {
+-            const auto dir = std::filesystem::absolute(std::filesystem::u8path(argv[0])).parent_path()/"engines";
+-            const std::string_view mode(argv[1]);
+-            if (mode == "--engine-flight-rig") return flight_rig::render(dir);
+-            if (mode == "--engine-flight-rig-cruise") return flight_rig::render(dir,true,true);
+-            if (mode == "--engine-flight-rig-cruise-full") return flight_rig::render<float>(dir,false,true);
+-            if (mode == "--engine-flight-rig-float") return flight_rig::render<float>(dir,false);
+-            if (mode == "--engine-flight-rig-double") return flight_rig::render<double>(dir,false);
+-        }
++        if (argc == 2 && std::string_view(argv[1]) == "--engine-flight-rig")
++            return flight_rig::render(std::filesystem::absolute(std::filesystem::u8path(argv[0])).parent_path()/"engines");
++        if (argc == 2 && std::string_view(argv[1]) == "--engine-flight-rig-float")
++            return flight_rig::render<float>(std::filesystem::absolute(std::filesystem::u8path(argv[0])).parent_path()/"engines");
+         if (argc == 2 && std::string_view(argv[1]) == "--check-world-data") return checkWorldData();
+         if (argc == 2 && std::string_view(argv[1]) == "--check-terrain-cache")
+             return std::async(std::launch::async,checkTerrainCache).get();
+--- a/src/app/flight_rig.hpp
++++ b/src/app/flight_rig.hpp
+@@ -66,8 +66,8 @@
+ 
+ // Pressure and inflow are independent laboratory boundary steps. There
+ // is no aircraft trajectory or assumption of real-time performance.
+-template<class T = float>
+-inline int render(const std::filesystem::path& dir, bool adaptive = true, bool cruise = false) {
++template<class T = double>
++inline int render(const std::filesystem::path& dir) {
+     using Motor = cycle::TimedShaft<T>;
+     const auto d = engine_document::load<T>(dir/"v12.xml");
+     const auto geometry = engine_document::load<float>(dir/"v12.xml");
+@@ -92,20 +92,17 @@
+         m = std::make_unique<Motor>(d,T(.025),180,true,20us,cycle::FiredCycle<T>::Initial::motored,true);
+         m->handoff(m->owner(),cycle::Owner::vehicle);
+         requests[i].controlled = true;
+-        requests[i].adaptive = adaptive;
+     }
+     std::printf("Flight load rig gas precision %zu bits\n",8*sizeof(T));
+-    std::printf("rig,frame,engine,time_ms,altitude_m,pressure_kPa,inflow_m_s,pitch_rad,throttle,ignition,"
+-                "rpm,propeller_Nms,thrust_Ns,absorbed_J,metered_mg,worker_us,protected_deficit_us,presents%s\n",
+-                adaptive ? ",replayed_us,entries,refreshes,rejections,wall_updates_1" : "");
++    std::puts("rig,frame,engine,time_ms,altitude_m,pressure_kPa,inflow_m_s,pitch_rad,throttle,ignition,"
++              "rpm,propeller_Nms,thrust_Ns,absorbed_J,metered_mg,worker_us,protected_deficit_us,presents");
+     const auto first = view.presentedFrames();
+     constexpr auto dt = 2ms;
+-    const int steady = cruise ? 1250 : 12;
+-    const int frames = steady+24;
++    constexpr int frames = 36;
+     for (int n = 0; n < frames; ++n) {
+         if (!view.isOpen()) throw std::runtime_error("Flight load rig closed before completion");
+         const auto at = dt*n;
+-        const int stage = n < steady ? 0 : 1+(n-steady)/12;
++        const int stage = n/12;
+         const float altitude = 1000.f*stage;
+         const auto air = Atmosphere::altitude(altitude);
+         for (std::size_t i = 0; i < motors.size(); ++i) {
+@@ -131,22 +128,16 @@
+             const auto& x = loads[i];
+             const auto& in = inputs[i];
+             const double fuel = (m.state().charge().totals.metered_kg-before[i])*1e6;
+-            if (m.simulated() != at+dt || x.elapsed != dt || x.steps != 100 || (!adaptive && m.averaged() != 0ns) ||
++            if (m.simulated() != at+dt || x.elapsed != dt || x.steps != 100 || m.averaged() != 0ns ||
+                 !std::isfinite(x.work_J+x.propeller_Nms+x.thrust_Ns+fuel) ||
+                 (!in.controls.ignition && fuel != 0))
+                 throw std::runtime_error("Invalid flight load rig interval");
+             std::printf("flight_load_rig,%d,%zu,%d,%.0f,%.6f,%.3f,%.8f,%.3f,%d,%.5f,%.8f,%.8f,%.8f,"
+-                        "%.9f,%.3f,%.3f,%llu",n+1,i+1,(n+1)*2,altitude,air.pressure_kPa,
++                        "%.9f,%.3f,%.3f,%llu\n",n+1,i+1,(n+1)*2,altitude,air.pressure_kPa,
+                         *in.inflow_m_s,m.pitchOffset_rad(),in.controls.throttle,int(in.controls.ignition),
+                         m.state().speed_rad_s()*30/std::numbers::pi,x.propeller_Nms,x.thrust_Ns,x.work_J,
+                         fuel,report.costs[i].count()*.001,report.protectedDeficit.count()*.001,
+                         static_cast<unsigned long long>(view.presentedFrames()-first));
+-            if (adaptive) {
+-                const auto& stats = m.replayStats();
+-                std::printf(",%.3f,%u,%u,%u,%llu",m.averaged().count()*.001,stats.entries,
+-                            stats.refreshes,stats.rejections,m.state().charge().cylinder(0).wall.updates());
+-            }
+-            std::putchar('\n');
+         }
+         std::fflush(stdout);
+     }
+--- a/tests/engine_replay_tests.cpp
++++ b/tests/engine_replay_tests.cpp
+@@ -266,16 +266,6 @@
+     constexpr T eps = std::numeric_limits<T>::epsilon(), surface = T(.03);
+     const auto coefficient = CylinderWall<T>::coefficient(T(.0005),T(1e5),T(3));
+     const CylinderWall<T> liner(300,0,surface,7200,460,45);
+-    auto sampled = liner;
+-    sampled.sample(.00025);
+-    sampled.deposit(.01*sampled.capacity_J_K());
+-    sampled.sample(.00025);
+-    if (sampled.updates() != 1 || sampled.temperature_K() <= 300)
+-        throw std::runtime_error("Wall sampling delayed the energy ledger");
+-    sampled.sample(.00001);
+-    sampled.deposit(-.03*sampled.capacity_J_K());
+-    sampled.sample(.00001);
+-    if (sampled.updates() != 3) throw std::runtime_error("Wall feedback missed age or heat limit");
+     if (!(std::abs(liner.capacity_J_K()-surface*T(.004)*7200*460) < 4*eps*500))
+         throw std::runtime_error("Liner capacity does not follow material or area");
+     const Masses<T> masses{T(.00077),T(.00023)};
+@@ -1727,99 +1717,6 @@
+           reduced.metered_kg > 0 && reduced.output_J > 0 && reduced.heat_J > 0 &&
+           parked.temperatures().journal_K() < 363.15 && !parked.charge().totals.metered_kg))
+         throw std::runtime_error("Scheduled overload lost work, heat or simulation time");
+-}
+-
+-void checkAdaptive(const std::filesystem::path& dir) {
+-    using namespace cycle;
+-    using namespace std::chrono_literals;
+-    using Motor = TimedShaft<>;
+-    using Mode = EngineScheduler::Mode;
+-    const auto d = engine_document::load<float>(dir/"v12.xml");
+-    Motor motor(d,.025f,2000*std::numbers::pi/30,true,20us,FiredCycle<float>::Initial::motored,true);
+-    const auto lease = motor.owner();
+-    const Motor::Input input{{.45f,.85f,true,true},{0,0,20},20.f,true,Atmosphere::altitude(0),0.f};
+-    motor.submit(lease,0ns,input);
+-    auto reference = motor;
+-    EngineScheduler scheduler(50,65,100ms);
+-    std::array<EngineScheduler::Request,2> requests{};
+-    for (auto& r : requests) r.controlled = r.adaptive = true;
+-    requests[1].coupled = true;
+-    const auto plan = scheduler.plan(requests,0ns,2ms,2ms,2);
+-    if (plan.protectedCount != 2 || plan.modes[0] != Mode::adaptive || plan.modes[1] != Mode::full)
+-        throw std::runtime_error("Adaptive scheduling lost protection or coupled integration");
+-
+-    using Clock = std::chrono::steady_clock;
+-    std::array<double,3> ms{};
+-    double adaptiveCost = 0;
+-    std::array<int,3> counts{};
+-    const auto run = [&](Motor& m, Mode mode, Time end) {
+-        const auto before = m.averaged();
+-        const auto start = Clock::now();
+-        const auto x = EngineScheduler::runMotor(m,lease,mode,end);
+-        const double cost = std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+-        if (x.elapsed != 2ms || m.simulated() != end) throw std::runtime_error("Adaptive time gap");
+-        const auto replay = m.averaged()-before;
+-        if (mode == Mode::adaptive) adaptiveCost += cost;
+-        if (replay != 0ns && replay != x.elapsed) return;
+-        const int group = mode == Mode::full ? 0 : replay == 0ns ? 1 : 2;
+-        ms[group] += cost;
+-        ++counts[group];
+-    };
+-    const auto& s = motor.state();
+-    const auto& gas = s.charge();
+-    const auto& ref = reference.state().charge();
+-    double peak = 0, wallPeak = 0;
+-    bool tested = false;
+-    for (int i = 1; i <= 660; ++i) {
+-        const auto now = i*2ms;
+-        run(motor,plan.modes[0],now);
+-        run(reference,Mode::full,now);
+-        for (int j = 0; j < 12; ++j) {
+-            const double error = std::abs(double(gas.pressure_Pa(j))/ref.pressure_Pa(j)-1);
+-            if (!(error < .03)) throw std::runtime_error("Adaptive V12 pressure diverged");
+-            peak = std::max(peak,error);
+-            if (motor.averaged() == 0ns) wallPeak = peak;
+-        }
+-        if (tested || !s.usingAverage()) continue;
+-        tested = true;
+-        for (int change = 0; change < 3; ++change) {
+-            auto disturbed = motor;
+-            auto next = input;
+-            if (change == 0) next.controls = {0,0,false,false};
+-            if (change == 1) next.load.output_Nm = 50;
+-            if (change == 2) next.air = Atmosphere::altitude(1000);
+-            disturbed.submit(lease,now+57us,next);
+-            EngineScheduler::runMotor(disturbed,lease,Mode::adaptive,now+100us);
+-            if (disturbed.averaged()-motor.averaged() != 57us || disturbed.state().averageReady())
+-                throw std::runtime_error("Replay crossed a physical input change");
+-        }
+-        auto strict = motor;
+-        EngineScheduler::runMotor(strict,lease,Mode::full,now+2ms);
+-        if (strict.averaged() != motor.averaged() || strict.state().usingAverage())
+-            throw std::runtime_error("Explicit full mode continued replay");
+-        auto moved = motor;
+-        moved.handoff(lease,Owner::vehicle);
+-        if (moved.state().usingAverage() || moved.state().charge().angle() != gas.angle())
+-            throw std::runtime_error("Invalid adaptive handoff");
+-    }
+-    const auto& stats = motor.replayStats();
+-    const auto updates = gas.cylinder(0).wall.updates();
+-    const double work = gas.totals.indicated_J()/ref.totals.indicated_J()-1;
+-    const double fuel = double(gas.totals.metered_kg)/ref.totals.metered_kg-1;
+-    const double heat = gas.totals.wallHeat_J/ref.totals.wallHeat_J-1;
+-    const auto residual = s.temperatures().residual_J(gas);
+-    if (!(tested && stats.entries >= 2 && stats.refreshes >= 2 && counts[2] > 0 &&
+-          updates >= 2500 && updates < 4000 && wallPeak < .001 && std::abs(residual) < 1e-5 &&
+-          std::abs(work) < .002 && std::abs(fuel) < .002 && std::abs(heat) < .002 &&
+-          gas.totals.sparks == ref.totals.sparks && reference.averaged() == 0ns))
+-        throw std::runtime_error("Adaptive replay, combustion or heat balance failed");
+-    std::cout << "adaptive,replay_us,entries,refreshes,rejections,wall_updates,wall_only_peak_p,peak_p,"
+-                 "work,fuel,heat,thermal_residual_J,strict_ms,learning_ms,replay_ms,adaptive_ms\n"
+-              << "adaptive," << motor.averaged().count()*.001 << ',' << stats.entries << ',' << stats.refreshes
+-              << ',' << stats.rejections << ',' << updates << ',' << wallPeak << ',' << peak << ',' << work
+-              << ',' << fuel << ',' << heat << ',' << residual;
+-    for (int i=0; i<3; ++i) std::cout << ',' << ms[i]/counts[i];
+-    std::cout << ',' << adaptiveCost/counts[0] << std::endl;
+ }
+ 
+ void checkHandoffs(const std::filesystem::path& dir) {
+@@ -2981,10 +2878,6 @@
+         comparison::report(std::cout,argv[1]);
+         return 0;
+     }
+-    if (argc == 3 && std::string_view(argv[2]) == "--adaptive") {
+-        checkAdaptive(argv[1]);
+-        return 0;
+-    }
+     if (argc == 3 && std::string_view(argv[2]) == "--handoff") {
+         checkHandoffs(argv[1]);
+         return 0;
+@@ -3029,7 +2922,6 @@
+     checkPresentation(argv[1]);
+     checkWorkers(argv[1]);
+     checkScheduling(argv[1]);
+-    checkAdaptive(argv[1]);
+     checkHandoffs(argv[1]);
+     checkShaft(argv[1]);
+     checkContactLoss(argv[1]);
+--- a/tests/Measure-FlightRig.ps1
++++ b/tests/Measure-FlightRig.ps1
+@@ -1,16 +1,8 @@
+ <# Check a rendered --engine-flight-rig trace. This is a coupling test. #>
+-param([Parameter(Mandatory)][string]$Path, [string]$Reference, [switch]$Cruise, [string]$FullFloat)
++param([Parameter(Mandatory)][string]$Path, [string]$Reference)
+ $ErrorActionPreference = 'Stop'
+ $rows = @(Get-Content -LiteralPath $Path | Where-Object { $_ -match '^(rig,frame,|flight_load_rig,)' } | ConvertFrom-Csv)
+-$steady = if ($Cruise) { 1250 } else { 12 }
+-$frames = $steady+24
+-if ($rows.Count -ne 4*$frames) { throw "Expected $frames frames of four engines" }
+-if ($FullFloat) {
+-    # Validate the reference independently, including its fuel cutoff and propeller response.
+-    & $PSCommandPath -Path $FullFloat -Cruise:$Cruise | Out-Null
+-    $full = @(Get-Content -LiteralPath $FullFloat | Where-Object { $_ -match '^(rig,frame,|flight_load_rig,)' } | ConvertFrom-Csv)
+-    if ($null -ne $full[0].replayed_us -or $null -eq $rows[0].replayed_us) { throw 'Expected adaptive and full runs' }
+-}
++if ($rows.Count -ne 144) { throw 'Expected 36 frames of four engines' }
+ if ($Reference) {
+     $prior = @(Get-Content -LiteralPath $Reference | Where-Object { $_ -match '^(rig,frame,|flight_load_rig,)' } | ConvertFrom-Csv)
+     if ($prior.Count -ne $rows.Count) { throw 'Incomplete reference rig' }
+@@ -23,8 +15,8 @@
+ }
+ $last = 0
+ $misses = 0
+-for ($n = 0; $n -lt $frames; ++$n) {
+-    $stage = if ($n -lt $steady) { 0 } else { 1+[int][Math]::Floor(($n-$steady)/12) }
++for ($n = 0; $n -lt 36; ++$n) {
++    $stage = [int][Math]::Floor($n/12)
+     $first = $rows[4*$n]
+     if ([string]::IsNullOrWhiteSpace($first.protected_deficit_us) -or
+         ![double]::IsFinite([double]$first.protected_deficit_us) -or [double]$first.protected_deficit_us -lt 0) {
+@@ -36,18 +28,6 @@
+     for ($i = 0; $i -lt 4; ++$i) {
+         $r = $rows[4*$n+$i]
+         $cut = $stage -eq 2 -and $i -eq 1
+-        if ($FullFloat) {
+-            foreach ($field in 'pressure_kPa','inflow_m_s','throttle','pitch_rad') {
+-                if ($r.$field -cne $full[4*$n+$i].$field) { throw "Unmatched input $field" }
+-            }
+-        }
+-        if ($null -ne $r.replayed_us) {
+-            $before = if ($n) { [double]$rows[4*$n+$i-4].replayed_us } else { 0 }
+-            $delta = [double]$r.replayed_us-$before
+-            if ([string]::IsNullOrWhiteSpace($r.replayed_us) -or ![double]::IsFinite($delta) -or
+-                $delta -lt 0 -or $delta -gt 2000.001 -or ($stage -and $delta -ne 0) -or
+-                [int]$r.wall_updates_1 -le 0) { throw "Invalid replay or wall timing at frame $n" }
+-        }
+         if ($r.rig -ne 'flight_load_rig' -or [int]$r.frame -ne $n+1 -or [int]$r.engine -ne $i+1 -or
+             [int]$r.time_ms -ne 2*($n+1) -or [int]$r.altitude_m -ne 1000*$stage -or
+             [int]$r.presents -ne $last -or [int]$r.ignition -ne [int](!$cut) -or
+@@ -64,40 +44,21 @@
+ }
+ foreach ($id in 1..4) {
+     $shaft = @($rows | Where-Object { [int]$_.engine -eq $id })
+-    $tail = $shaft[-12..-1]
++    $tail = $shaft[24..35]
+     if ([double]$tail[-1].pressure_kPa -ge [double]$shaft[0].pressure_kPa -or
+         [double]$tail[-1].inflow_m_s -le [double]$shaft[0].inflow_m_s -or
+         $tail[-1].pitch_rad -eq $shaft[0].pitch_rad -or
+-        [int]$shaft[-25].presents -le 0 -or [int]$shaft[-13].presents -le [int]$shaft[-25].presents -or
+-        [int]$shaft[-1].presents -le [int]$shaft[-13].presents) { throw 'An air or display stage was skipped' }
++        [int]$shaft[11].presents -le 0 -or [int]$shaft[23].presents -le [int]$shaft[11].presents -or
++        [int]$shaft[35].presents -le [int]$shaft[23].presents) { throw 'An air or display stage was skipped' }
+     $result = [ordered]@{ Engine = $id; FramesPresented = $last; Misses = $misses }
+-    if ($FullFloat) {
+-        $baseline = @($full | Where-Object { [int]$_.engine -eq $id })
+-        $peak = 0.0
+-        for ($i = 0; $i -lt $frames; ++$i) {
+-            $peak = [Math]::Max($peak,[Math]::Abs([double]$shaft[$i].rpm-[double]$baseline[$i].rpm))
+-        }
+-        $result.MaxDelta_rpm = $peak
+-        foreach ($name in 'propeller_Nms','thrust_Ns','absorbed_J','metered_mg') {
+-            $actual = ($shaft | Measure-Object -Property $name -Sum).Sum
+-            $expected = ($baseline | Measure-Object -Property $name -Sum).Sum
+-            $result["Delta_${name}_pct"] = 100*($actual-$expected)/[Math]::Abs($expected)
+-        }
+-        if ($Cruise -and [double]$shaft[-1].replayed_us -le 0) { throw "Engine $id never used replay" }
+-    }
+-    if ($null -ne $tail[-1].replayed_us) {
+-        foreach ($name in 'replayed_us','entries','refreshes','rejections','wall_updates_1') {
+-            $result[$name] = $tail[-1].$name
+-        }
+-    }
+     # A zero deficit gives only an upper bound on the elapsed interval.
+-    if ($misses -eq $frames) {
++    if ($misses -eq 36) {
+         $times = @($shaft | ForEach-Object { 2 + [double]$_.protected_deficit_us/1000 } | Sort-Object)
+         $stats = $times | Measure-Object -Average -Minimum -Maximum -Sum
+         $result.GroupMean_ms = $stats.Average
+         $result.GroupMin_ms = $stats.Minimum
+         $result.GroupMax_ms = $stats.Maximum
+-        $result.GroupP95_ms = $times[[Math]::Ceiling(.95*$frames)-1]
++        $result.GroupP95_ms = $times[34]
+         $result.GroupTotal_ms = $stats.Sum
+     }
+     foreach ($name in 'propeller_Nms','thrust_Ns','absorbed_J','metered_mg') {

@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<observations assembly="Jacobsen GE-12-B / PE-214-B">
+  <physical version="1">
+    <inputs>
+      <item>
+        <value value="16" unit="1" origin="documented" source="War Department TM 11-945 (1944), scan p.20, gasoline volume per volume of SAE 10 mineral oil" overrideValue="false">
+          <id quantity="premixRatio" component="0" slot="0"/>
+        </value>
+      </item>
+      <item>
+        <value value="31.71" unit="cSt" origin="estimated" source="Exol Classic Monogrades 10W, proxy for historical SAE 10, see physical-inputs.md" overrideValue="false">
+          <id quantity="oilViscosity40" component="0" slot="0"/>
+        </value>
+      </item>
+      <item>
+        <value value="5.34" unit="cSt" origin="estimated" source="Exol Classic Monogrades 10W, proxy for historical SAE 10, see physical-inputs.md" overrideValue="false">
+          <id quantity="oilViscosity100" component="0" slot="0"/>
+        </value>
+      </item>
+      <item>
+        <value value="881" unit="kg/m3" origin="estimated" source="Exol Classic Monogrades 10W, specific gravity 0.881 at 15.6 C with water approximated as 1000 kg/m3" overrideValue="false">
+          <id quantity="oilDensity" component="0" slot="0"/>
+        </value>
+      </item>
+    </inputs>
+  </physical>
+</observations>

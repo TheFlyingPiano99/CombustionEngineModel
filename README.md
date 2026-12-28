@@ -42,6 +42,14 @@ With `--debug-fps`, the `[traffic]` line reports the resident population, close 
 
 ## Driving the 1937 Danube T4
 
+When driving falls behind, the simulator skips excess wall time and shows the total as **SKIPPED**. The wheels and engine stay synchronized. Pulling an unpowered truck backward in a forward gear can turn the crank backward. See [live driving performance](docs/engines/driving-performance.md) and [frame timing and background audio](docs/engines/driving-continuity.md). The live T4 uses two cells per duct and adaptive steps up to 500 µs. The chase camera skips off-screen workshop effects and panel updates. The workshop view restores them.
+
+If Vulkan loses its device while driving, the simulator rebuilds the renderer in the existing fullscreen window. See [startup tests](docs/engines/gpu-start.md).
+
+Normal launches use predictive physics for all four garage vehicles, the canal launch and all 14 hangar engines, including the stock V12, Allison V-1710 and Packard Merlin. Check the **PREDICTIVE** label on the driving HUD.
+
+The workshop builds the predictive engine from the components and connections in the drawing. You can edit a design, refit the propeller or wire a load into the electrical system. A dismantled engine stays paused. See [component assembly and installation checks](docs/engines/predictive-installations.md) for examples and test coverage.
+
 Each hangar has its own truck parked inside, facing the rear doors. Drive straight down the wide timber ramp to reach the yard, or use the same ramp to drive back in. Click the cab or press **T** at the engine station. When the camera arrives, hold **P** until the engine catches, press **E** for first gear, release the parking brake with **Space**, then apply **W**. The HUD suggests an upshift at 2,600 rpm. Clutch assist starts on. It manages clutch engagement and eases off the throttle during shifts.
 
 In **free camera** (**C**), descend to within 15 m of dry land and face the direction you want to drive. **SPAWN TRUCK** appears next to **WORLD** once the local map has loaded and the truck fits on clear ground with a grade of at most 20%. The new T4 drops from one metre above the ground directly beneath the camera as the view glides into driving mode. Each truck has its own engine and fuel. Click another visible truck to take the wheel; set the parking brake first if you don’t want the previous one to roll. Spawned trucks remain at their map locations for the session, even after visiting a different hangar.
@@ -163,7 +171,9 @@ Download workers decode elevation PNGs and classify ground materials from vector
 
 The 3D terrain streamer keeps decoded elevation, ground maps, building footprints, depth surveys and aerial imagery in a shared RAM cache. Moving the render window does not evict these tiles. Returning to a cached area reuses the data without another download or decode. Full local maps also supply distant building footprints.
 
-The streamer targets an **8 GiB** process working set. It accounts for tile storage and samples process memory to allow for other allocations. This is not a hard limit on the whole application: live tiles are pinned, and meshes and temporary decoder buffers also use memory. Only an incoming tile that needs more room can displace inactive tiles. The farthest patches outside the camera view go first, then the farthest remaining patches, stopping as soon as the new data fits. With `--debug-fps`, the `[terrain]` line reports active and retained MiB, reuses and evictions.
+On 64-bit Windows the simulator enforces a **6 GB** limit on private committed process memory (6,000,000,000 bytes rounded down to whole pages). Startup stops if Windows cannot apply the limit. Run `CombustionEngineModel.exe --check-memory-limit` to check the assignment before opening Vulkan. Dedicated GPU memory and shared mappings are accounted for separately.
+
+The terrain streamer targets 4.8 GB to leave room for meshes, decoding and simulation. It measures private commit on Windows and uses the working set when commit data is unavailable. It normally evicts the farthest inactive tiles outside the view first. At the Windows pressure threshold it releases all inactive tiles and defers growth until headroom returns. Active tiles stay pinned. With `--debug-fps`, the `[terrain]` line reports active and retained MiB, reuses and evictions.
 
 On a RAM miss the separate on-disk terrain cache is **online first**. Each new request tries the live tile service. If the download, catalog lookup or decoding fails, a worker tries the last verified local copy. The simulator keeps that tile visible while retrying the online source at roughly ten-second intervals. The 2D chart and skyline can also reuse the stored vector tiles at matching zooms. The cache cannot supply areas never visited at full detail or data already evicted.
 

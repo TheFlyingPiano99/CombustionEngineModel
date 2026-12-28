@@ -454,7 +454,7 @@ private:
 class TileMemory {
 public:
     using Bytes=std::uint64_t;
-    static constexpr Bytes capacity=8ull*1024*1024*1024;
+    static constexpr Bytes capacity=4'800'000'000ull;
     struct Camera {
         Geodetic eye;
         float east=0,north=0; // horizontal unit look direction, not travel direction
@@ -475,6 +475,18 @@ public:
     }
     struct Stats { Bytes used,parked,reused,evicted; };
     Stats stats() const { const std::scoped_lock lock(mutex); return {used,parked,reused,evicted}; }
+    // Under explicit process pressure release only unpinned data, without
+    // allocating a victim list. Hold off on growth until the next sample.
+    void trimInactive() {
+        const std::scoped_lock lock(mutex);
+        evicted+=inactive.size();
+        inactive.clear();
+        order.clear();
+        stale=true;
+        used-=parked;
+        parked=0;
+        available=used;
+    }
 
 private:
     template<class> friend class TileStream;
@@ -537,6 +549,7 @@ private:
     bool replace(Bytes old,Bytes incoming) {
         const std::scoped_lock lock(mutex);
         if(incoming>limit-(used-parked-old)) return false;
+        if(incoming>old && used-parked+incoming-old>available) return false;
         const auto next=used-old+incoming;
         const auto target=std::max(available,used-parked);
         if(parked && next>target && incoming>old) {

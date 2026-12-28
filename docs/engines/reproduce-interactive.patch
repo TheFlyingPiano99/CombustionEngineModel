@@ -1,0 +1,942 @@
+--- a/src/engine/shaft_cycle.hpp
++++ b/src/engine/shaft_cycle.hpp
+@@ -17,7 +17,6 @@
+ public:
+     struct Load {
+         double drive_Nm{}, output_Nm{}, airSpeed_m_s{};
+-        bool starter{};
+     };
+     struct Work {
+         Services services;
+@@ -113,48 +112,6 @@
+         if (d.oil || thermal.hasPremix()) contacts.setTemperature(T(thermal.journal_K()));
+     }
+     const auto& electrical() const { return services.electrical(); }
+-    auto& vehicleCircuit() { return services.vehicleCircuit(); }
+-    double oilPressure_Pa() const { return contacts.galleryPressure_Pa(std::abs(omega)); }
+-    double tank_kg() const { return gas.tank; }
+-    void fillTank() { gas.tank = d.carburettor.tankCapacity_kg; gas.tankCorrection = 0; }
+-    double crankInertia() const { return inertia()-reflected(); }
+-
+-    // At a chassis boundary the clutch may lock two independently moving
+-    // shafts. Conserve generalized momentum, including piston inertia.
+-    // The gearbox can reverse the output, but neutral is always open.
+-    double setRoadDrive(double gearing, double outputInertia, bool lock) {
+-        if (!(outputInertia > 0 && std::isfinite(outputInertia) && std::isfinite(gearing)) ||
+-            (lock && !gearing) || d.blower)
+-            throw std::invalid_argument("Invalid road transmission");
+-        const double output = outputSpeed_rad_s(), crank = crankInertia();
+-        const bool sync = lock && (!connected || gearing != ratio);
+-        freeSpeed = output;
+-        hubInertia = outputInertia;
+-        connected = lock;
+-        if (gearing) ratio = gearing;
+-        if (!sync) return 0;
+-        const double slip = omega-ratio*output;
+-        const double impulse = slip/(1/crank+ratio*ratio/hubInertia);
+-        omega -= impulse/crank;
+-        return .5*impulse*slip;
+-    }
+-
+-    // Momentum relative to the block, about its mount origin. Piston drop
+-    // is positive toward the crank. Only the rotor's actual polar inertia
+-    // contributes to roll, not the reflected piston or wheel inertia.
+-    EngineBlock<double>::Load roadMomentum() const {
+-        EngineBlock<double>::Load p;
+-        p.torque[0] = d.crankInertia*omega+hubInertia*outputSpeed_rad_s();
+-        for (const auto& c : d.layout.cylinders) {
+-            const auto axis = c.axis();
+-            const double along = -d.design.pistonMass_kg*motion(c,gas.angle()).slope*omega;
+-            p.force[1] += axis[1]*along;
+-            p.force[2] += axis[2]*along;
+-            p.torque[1] -= c.axialPosition_m*axis[2]*along;
+-            p.torque[2] += c.axialPosition_m*axis[1]*along;
+-        }
+-        return p;
+-    }
+     double impellerSpeed_rad_s() const { return rotor; }
+     double speed_rad_s() const { return omega; }
+     double outputSpeed_rad_s() const { return connected ? omega/ratio : freeSpeed; }
+@@ -318,9 +275,7 @@
+             if (locked) gas.impellerSpeed.reset();
+             else gas.impellerSpeed = T(rotor);
+         }
+-        services.step(dt,omega,controls.generator,load.starter);
+-        if (load.starter)
+-            load.drive_Nm += d.starter.value().torque_Nm(T(omega),services.vehicleCircuit().starterSupplyFraction());
++        services.step(dt,omega,controls.generator);
+         const auto start = state();
+         const auto initial = kinetic(start.inertia,omega);
+         const double torque = load.drive_Nm-(connected ? load.output_Nm/ratio : 0);
+@@ -332,17 +287,12 @@
+         const double drag = std::copysign(start.bearing+start.rings,omega)+aux;
+         const double acceleration = (start.gasTorque+torque-start.inertiaTorque-drag)/(start.inertia+driveInertia);
+         double predicted = controlled ? omega : omega+dt*acceleration;
+-        // Close to rest, cancellation in pressure work can exceed the
+-        // entire kinetic energy. Use the torque impulse only below the
+-        // roundoff scale of the rotating group's energy at 1 rad/s.
+-        const bool tinyMotion = std::max(omega*omega,predicted*predicted) <=
+-                                std::numeric_limits<double>::epsilon();
+         const double angle = gas.angle();
+         const auto before = gas.totals;
+         // A step close to a turning point can cross it in either direction.
+         // Re-evaluate only these rare intervals instead of iterating the gas
+         // network at every tick. No trial is counted as another firing.
+-        const bool nearStop = !controlled && !tinyMotion && std::abs(omega) <= 2*std::abs(dt*acceleration);
++        const bool nearStop = !controlled && std::abs(omega) <= 2*std::abs(dt*acceleration);
+         if (gas.history && (sampledControls != controls || sampledAir != load.airSpeed_m_s ||
+                             nearStop || omega <= 0 || predicted <= 0)) {
+             gas.history->invalidate();
+@@ -379,8 +329,8 @@
+             const double change = net-(locked ? blower : 0);
+             const double inertia = this->inertia();
+             const double crankEnergy = .5*start.inertia*omega*omega+net;
+-            double end = predicted;
+-            if (!controlled && !tinyMotion) {
++            double end = omega;
++            if (!controlled) {
+                 const double energy = .5*(start.inertia+driveInertia)*omega*omega+change;
+                 if (nearStop && std::abs(travel) > 1e-14) {
+                     // Discrete work equation divided by crank travel. This
+--- a/src/engine/accessory_drive.hpp
++++ b/src/engine/accessory_drive.hpp
+@@ -28,12 +28,10 @@
+         }
+     }
+     const auto& electrical() const { return circuit; }
+-    auto& vehicleCircuit() { return circuit.value(); }
+-    void step(double dt, double omega, bool field, bool start = false) {
++    void step(double dt, double omega, bool field) {
+         if (!circuit) return;
+         circuit->setGeneratorField(field);
+-        if (start) circuit->setStarterMotor(d.starter.value().stallTorque_Nm,d.starter->noLoadSpeed_rpm);
+-        circuit->step(T(dt),T(omega),start,start ? T(std::max(0.,omega)) : T(0));
++        circuit->step(T(dt),T(omega),false,0);
+         terminalTorque = generatorTorque = 0;
+         const double speed = std::abs(omega);
+         if (!field || speed*d.electrical->generatorDriveRatio <= 1) return;
+--- a/src/car/car.hpp
++++ b/src/car/car.hpp
+@@ -14,7 +14,6 @@
+ #include <memory>
+ #include <span>
+ 
+-namespace cycle { class PredictiveDrive; }
+ class Car {
+ public:
+     using Ground = Mud::Ground;
+@@ -124,9 +123,7 @@
+     std::array<std::size_t,2> outlets{};
+     std::array<std::array<float,3>,2> collectors{};
+     bool nearBay() const { return std::hypot(x-homeX,y-homeY)<9 && std::hypot(speed,sway)<.6f; }
+-    enum class Physics { legacy, predictiveRoad };
+-    void install(const std::filesystem::path& file,garage::Livery finish={},Physics physics=Physics::legacy);
+-    const cycle::PredictiveDrive* roadDrive() const { return predictive.get(); }
++    void install(const std::filesystem::path& file,garage::Livery finish={});
+     void configureChassis(garage::Livery finish);
+     void settle(float height);
+     void translateGround(float dz);
+@@ -142,9 +139,6 @@
+                  const WaterEnvironment* environment=nullptr,std::span<const Barrier> barriers={},
+                  bool fineContact=false,Tow* tow=nullptr);
+ private:
+-    struct DeleteDrive { void operator()(cycle::PredictiveDrive*) const; };
+-    std::unique_ptr<cycle::PredictiveDrive,DeleteDrive> predictive;
+-    void clutchLocked(bool locked);
+     struct WaterLoad {
+         float forward=0,left=0,up=0,roll=0,pitch=0,yaw=0;
+         std::array<float,4> hubLift{},torque{};
+--- a/src/car/car.inl
++++ b/src/car/car.inl
+@@ -1,14 +1,6 @@
+ // The workshop drawing supplies the complete cold engine. Only the test
+ // propeller, vehicle harness and downstream exhaust differ in the truck.
+ #include "editor/engine_document.hpp"
+-#include "car/predictive_drive.hpp"
+-
+-void Car::DeleteDrive::operator()(cycle::PredictiveDrive* drive) const { delete drive; }
+-
+-void Car::clutchLocked(bool locked) {
+-    if(predictive) predictive->locked=locked;
+-    else engine->setClutchEngaged(locked);
+-}
+ 
+ void Car::configureChassis(garage::Livery finish) {
+     livery=finish;
+@@ -46,8 +38,7 @@
+     else body.seat=truck_structure::driverSeat;
+ }
+ 
+-void Car::install(const std::filesystem::path& file,garage::Livery finish,Physics physics) {
+-    predictive.reset();
++void Car::install(const std::filesystem::path& file,garage::Livery finish) {
+     configureChassis(finish);
+     const auto& car=spec();
+     const float base=car.wheelbase;
+@@ -124,8 +115,6 @@
+     battery=engine->getElectricalStatus()->batteryCharge;
+     settle(0);
+     park();
+-    if(physics==Physics::predictiveRoad)
+-        predictive.reset(new cycle::PredictiveDrive(std::move(doc),*engine->getBlockMassProperties()));
+ }
+ 
+ Winch::End Car::anchor(Vec3 point) const {
+@@ -138,8 +127,7 @@
+ 
+ void Car::disconnectWinch() {
+     winch.disconnect();
+-    if(predictive && hasWinch()) predictive->circuit().setAccessoryMotor(winch.device,Winch::armature,0,false);
+-    else if(engine && hasWinch()) engine->setAccessoryMotor(winch.device,Winch::armature,0,false);
++    if(engine && hasWinch()) engine->setAccessoryMotor(winch.device,Winch::armature,0,false);
+ }
+ 
+ void Car::settle(float height) {
+@@ -172,8 +160,7 @@
+     for(const auto& bulb:bulbs) {
+         const bool closed=bulb.kind==Lamp::stop ? brakePedal :
+                           bulb.kind==Lamp::reverse ? gearbox.currentGear<0 : lights;
+-        if(predictive) predictive->circuit().setFilament(bulb.device,bulb.watts,closed);
+-        else engine->setFilament(bulb.device,bulb.watts,closed);
++        engine->setFilament(bulb.device,bulb.watts,closed);
+     }
+ }
+ 
+@@ -215,7 +202,7 @@
+         gearbox.speeds[0]=spec().gears[0];
+         std::copy_n(spec().gears.begin()+1,4,gearbox.speeds.begin()+2);
+     }
+-    clutchLocked(false);
++    engine->setClutchEngaged(false);
+     disconnectWinch();
+     incoming.reset();
+     ignition=lights=false;
+@@ -378,21 +365,18 @@
+         if(k.stop) ignition=false;
+         if(k.park) parking=!parking;
+         if(k.lamp) lights=!lights;
+-        if(k.refuel && nearBay() && !ignition) {
+-            if(predictive) predictive->fillTank();
+-            else e.refuel(e.getFuelTankCapacity_kg()-e.getFuelTank_kg());
+-        }
++        if(k.refuel && nearBay() && !ignition) e.refuel(e.getFuelTankCapacity_kg()-e.getFuelTank_kg());
+         if(k.toggleAssist) clutchAssist=!clutchAssist;
+         const int shiftGear=(clutchAssist || k.clutch) ? k.shift : 0;
+         const int gear=std::clamp(gearbox.currentGear+shiftGear,-1,gearbox.highest);
+         const bool changeRange=hasWinch() && k.range && std::abs(speed)<.5f;
+         const bool changeGear=gear!=gearbox.currentGear && (gear>=0 || speed<.5f) && (gear<=0 || speed>-.5f);
+         if(changeGear || changeRange) {
+-            clutchLocked(false);
++            e.setClutchEngaged(false);
+             gearbox.clutchEngagement=0;
+             if(changeRange) drive.locked=!drive.locked;
+             if(changeGear) gearbox.currentGear=gear;
+-            if(!predictive && gearbox.currentGear) e.setTransmissionGearRatio(gearbox.ratio(drive.locked));
++            if(gearbox.currentGear) e.setTransmissionGearRatio(gearbox.ratio(drive.locked));
+         }
+         braking=k.brake>0 || parking;
+     } else {
+@@ -400,31 +384,21 @@
+         braking=parking;
+         k.brake=parking ? 1.f : 0.f;
+     }
++    CombustionEngine<float>::HostInput ambient;
++    ambient.air=air;
++    e.setBatteryMaster(true);
++    e.setGeneratorField(ignition);
++    e.setElectricLoadSwitch(ElectricDeviceRole::instruments,ignition);
++    e.setElectricLoadSwitch(ElectricDeviceRole::fuelPump,ignition);
++    e.setElectricLoadSwitch(ElectricDeviceRole::primingPump,k.start && ignition);
++    e.setElectricLoadSwitch(ElectricDeviceRole::coolantPump,ignition && coolant>95);
++    e.setFuelPumpEnabled(ignition);
++    switchLamps(driving && k.brake>0);
++    e.setRadiatorOpening(std::clamp((coolant-65)/20,.12f,1.f));
+     // Belt fan and forward motion supply airflow without a propeller.
+-    const float airflow=std::hypot(std::max(0.f,speed),rpm*.0035f);
+-    if(predictive) {
+-        predictive->ambient(air,airflow);
+-        auto& circuit=predictive->circuit();
+-        circuit.setBatteryMaster(true);
+-        circuit.setLoadSwitch(ElectricDeviceRole::instruments,ignition);
+-        circuit.setLoadSwitch(ElectricDeviceRole::primingPump,k.start && ignition);
+-        circuit.setLoadSwitch(ElectricDeviceRole::coolantPump,ignition && coolant>95);
+-    } else {
+-        CombustionEngine<float>::HostInput ambient;
+-        ambient.air=air;
+-        ambient.airSpeed_m_s=airflow;
+-        e.setBatteryMaster(true);
+-        e.setGeneratorField(ignition);
+-        e.setElectricLoadSwitch(ElectricDeviceRole::instruments,ignition);
+-        e.setElectricLoadSwitch(ElectricDeviceRole::fuelPump,ignition);
+-        e.setElectricLoadSwitch(ElectricDeviceRole::primingPump,k.start && ignition);
+-        e.setElectricLoadSwitch(ElectricDeviceRole::coolantPump,ignition && coolant>95);
+-        e.setFuelPumpEnabled(ignition);
+-        e.setRadiatorOpening(std::clamp((coolant-65)/20,.12f,1.f));
+-        e.setHostInput(ambient);
+-    }
+-    switchLamps(driving && k.brake>0);
+-    body.load(predictive ? float(predictive->state().tank_kg()) : e.getFuelTank_kg(),driving,winch.paid);
++    ambient.airSpeed_m_s=std::hypot(std::max(0.f,speed),rpm*.0035f);
++    e.setHostInput(ambient);
++    body.load(e.getFuelTank_kg(),driving,winch.paid);
+     body.weigh(axles,spec().wheelbase);
+     auto frame=prepareContacts(surface,environment);
+     auto& ground=contacts;
+@@ -447,7 +421,7 @@
+             drowned=true;
+             ignition=false;
+             e.setStarterEngaged(false);
+-            clutchLocked(false);
++            e.setClutchEngaged(false);
+             gearbox.clutchEngagement=0;
+             e.setFuelPumpEnabled(false);
+             e.setElectricLoadSwitch(ElectricDeviceRole::fuelPump,false);
+@@ -484,16 +458,11 @@
+                 }
+                 pull=winch.advance(step_s,from,end);
+                 if(!winch.connected()) disconnectWinch();
+-                else if(cmd || winch.direction) {
+-                    if(predictive) predictive->circuit().setAccessoryMotor(winch.device,Winch::armature,winch.backEmf(cmd),cmd!=0);
+-                    else e.setAccessoryMotor(winch.device,Winch::armature,winch.backEmf(cmd),cmd!=0);
+-                }
++                else if(cmd || winch.direction)
++                    e.setAccessoryMotor(winch.device,Winch::armature,winch.backEmf(cmd),cmd!=0);
+             }
+             step(step_s,k,frame,Winch::fairlead,pull.source);
+-            if(winch.connected()) {
+-                const float current=predictive ? predictive->circuit().motorDraw(winch.device) : e.motorDraw(winch.device);
+-                winch.wind(step_s,cmd,cmd ? current : 0);
+-            }
++            if(winch.connected()) winch.wind(step_s,cmd,cmd ? e.motorDraw(winch.device) : 0);
+             if(tow) {
+                 tow->impulse+=pull.other*step_s;
+                 tow->elapsed+=step_s;
+@@ -519,7 +488,7 @@
+         quietSeconds=quiet ? quietSeconds+std::min(dt,.065f) : 0.f;
+         if(quietSeconds>=1) coasting=false;
+     }
+-    const auto status=predictive ? predictive->circuit().getStatus() : *e.getElectricalStatus();
++    const auto status=*e.getElectricalStatus();
+     volts=status.busVoltage_V;
+     battery=status.batteryCharge;
+     amps=status.batteryCurrent_A;
+@@ -528,12 +497,11 @@
+         bulb.current_A=-device.current_A;
+         bulb.light=device.filamentLight;
+     }
+-    fuel=predictive ? float(predictive->state().tank_kg()) : e.getFuelTank_kg();
++    fuel=e.getFuelTank_kg();
+     body.load(fuel,driving,winch.paid);
+     body.weigh(axles,spec().wheelbase);
+-    coolant=(predictive ? float(predictive->state().temperatures().coolant_K()) :
+-                           e.getCoolantState()->temperature_K)-273.15f;
+-    oil=predictive ? float(.001*predictive->state().oilPressure_Pa()) : e.getLubricationState()->oilPressure_kPa;
++    coolant=e.getCoolantState()->temperature_K-273.15f;
++    oil=e.getLubricationState()->oilPressure_kPa;
+ }
+ 
+ void Car::waterForces(float dt,const std::array<Ground,4>& ground,const Surface& surface,
+@@ -721,15 +689,13 @@
+     const float g=9.81f, diff=drive.finalDrive;
+     const float ratio=gearbox.ratio(drive.locked);
+     auto& shaft=*e.getDriveshaft();
+-    const float shaftSpeed=predictive ? float(predictive->state().outputSpeed_rad_s()) : shaft.getSpeed_rad_s();
+-    const float crankSpeed=predictive ? float(predictive->state().speed_rad_s()) : e.getCrankshaft()->getSpeed_rad_s();
+-    const auto locked=[&]{return predictive ? predictive->locked : e.isClutchEngaged();};
+-    const float mismatch=crankSpeed-ratio*shaftSpeed;
++    const float shaftSpeed=shaft.getSpeed_rad_s();
++    const float mismatch=e.getCrankshaft()->getSpeed_rad_s()-ratio*shaftSpeed;
+     // The assisted clutch also lifts the accelerator during shifts. Let
+     // the driver blip the throttle when holding the clutch manually.
+     // Diesel high idle is governed by its injection pump, not the petrol throttle stop.
+     float limitRPM=diesel ? std::numeric_limits<float>::max() : spec().limit;
+-    if(clutchAssist && ratio && !keys.clutch && !parking && !locked()) {
++    if(clutchAssist && ratio && !keys.clutch && !parking && !e.isClutchEngaged()) {
+         const float syncRPM=ratio*shaftSpeed*(60.f/6.2831853f);
+         limitRPM=std::min(limitRPM,std::max(1450.f,syncRPM+400.f));
+     }
+@@ -741,7 +707,7 @@
+     command.starter=keys.start && ignition && rpm<450 && intakeDepth<=0;
+     command.ignition=ignition && rpm<spec().limit+500;
+     const float inertia=drive.reflected(axles);
+-    if(!predictive) shaft.setBareInertia_kgm2(inertia);
++    shaft.setBareInertia_kgm2(inertia);
+     // Dry clutch: limit friction torque until the two sides synchronise.
+     // Once locked, use the simulator's momentum-conserving transmission.
+     const float autoClutch=parking ? 0.f : std::clamp((rpm-480)/460,0.f,1.f);
+@@ -752,19 +718,18 @@
+     const bool antiStall=clutchAssist && ignition;
+     const float target=ratio && !keys.clutch && !drowned ? (antiStall ? autoClutch : 1.f) : 0.f;
+     engagement+=std::clamp(target-engagement,-dt*12,dt*2);
+-    if(locked() && ((antiStall && rpm<520) || target==0)) clutchLocked(false);
++    if(e.isClutchEngaged() && ((antiStall && rpm<520) || target==0)) e.setClutchEngaged(false);
+     // Two friction faces, 5 kN clamp force, 0.11 m mean radius, mu=0.36.
+     const float capacity=engagement*spec().clutch;
+-    const float crankInertia=predictive ? float(predictive->state().crankInertia()) :
+-                                         e.getCrankshaft()->getEffectiveMomentOfInertia_kgm2();
++    const float crankInertia=e.getCrankshaft()->getEffectiveMomentOfInertia_kgm2();
+     // Lock when friction can actually close the gap in one timestep.
+     // A fixed shaft-speed tolerance leaves a loaded clutch slipping.
+     const float syncTorque=mismatch/(dt*(1/crankInertia+ratio*ratio/inertia));
+-    if(!locked() && target>0 && engagement>.9f && std::abs(syncTorque)<=capacity)
+-        clutchLocked(true);
+-    const float clutch=locked()?0:std::clamp(syncTorque,-capacity,capacity);
++    if(!e.isClutchEngaged() && target>0 && engagement>.9f && std::abs(syncTorque)<=capacity)
++        e.setClutchEngaged(true);
++    const float clutch=e.isClutchEngaged()?0:std::clamp(syncTorque,-capacity,capacity);
+     // Ingested water arrests the crank, not the wheels of a coasting truck.
+-    const float lock=drowned ? std::clamp(crankSpeed*crankInertia/dt,-550.f,550.f) : 0;
++    const float lock=drowned ? std::clamp(e.getCrankshaft()->getSpeed_rad_s()*crankInertia/dt,-550.f,550.f) : 0;
+     command.crank_Nm=-clutch-lock;
+ 
+     auto& steering=axles[0].steeringAngle_rad;
+@@ -854,7 +819,7 @@
+         const auto f=incoming->worldForce;
+         apply(pose*incoming->eye-cg,{c*f.x+s*f.y,c*f.y-s*f.x,f.z});
+     }
+-    if(!predictive && !driving && !ratio && !ignition && !lights && rpm<1 && !winch.connected() &&
++    if(!driving && !ratio && !ignition && !lights && rpm<1 && !winch.connected() &&
+        std::ranges::none_of(bulbs,[](const auto& b){return b.light>.001f;})) {
+         // Only neutral can bypass the cold engine's compression and friction.
+         e.setHostInput(command);
+@@ -864,14 +829,13 @@
+         using Clock=std::chrono::steady_clock;
+         const auto start=measureEngine ? Clock::now() : Clock::time_point{};
+         const auto duration=std::chrono::round<cycle::Time>(std::chrono::duration<float>(dt));
+-        const auto reaction=predictive ? predictive->advance(duration,command,ratio,inertia,clutch) :
+-                                         e.advanceVehicle(duration,command);
++        const auto reaction=e.advanceVehicle(duration,command);
+         if(measureEngine) {
+             engineBusy_s+=std::chrono::duration<double>(Clock::now()-start).count();
+             engineSteps+=reaction.steps;
+         }
+-        rpm=predictive ? float(predictive->state().speed_rad_s()*30/std::numbers::pi) : e.getCranckshaftRPM();
+-        mount=predictive ? predictive->pose() : *e.getEngineBlockPose();
++        rpm=e.getCranckshaftRPM();
++        mount=*e.getEngineBlockPose();
+         const auto mean=[dt](const auto& impulse) {
+             return Vec3{float(impulse[0]/dt),float(impulse[1]/dt),float(impulse[2]/dt)};
+         };
+@@ -881,14 +845,13 @@
+         pitch-=twist.y;
+         turn+=twist.z;
+         for(size_t i=0;i<outlets.size();++i) {
+-            const float flow=predictive ? predictive->flow[i] : e.getPipeConnectionFlowRate(outlets[i]);
++            const float flow=e.getPipeConnectionFlowRate(outlets[i]);
+             tailpipeFlow[i]+=dt*12*(std::max(0.f,flow)-tailpipeFlow[i]);
+         }
+         exhaust=tailpipeFlow[0]+tailpipeFlow[1];
+     }
+     // The transfer case fixes the mean speed. Open differentials allow
+     // opposite deviations on each axle, not a second copy of shaft inertia.
+-    const float outputSpeed=predictive ? float(predictive->state().outputSpeed_rad_s()) : shaft.getSpeed_rad_s();
+     for(int a=0;a<2;++a) {
+         auto& pair=axles[a].wheels;
+         float delta=.5f*(pair[0].omega-pair[1].omega);
+@@ -900,7 +863,7 @@
+                 w.omega+=dt*reaction[i]/w.inertia();
+                 const float stop=.5f*brake*diff*dt/w.inertia();
+                 w.omega-=std::clamp(w.omega,-stop,stop);
+-            } else w.omega=outputSpeed/diff+(i?-delta:delta);
++            } else w.omega=shaft.getSpeed_rad_s()/diff+(i?-delta:delta);
+             w.spin=std::remainder(w.spin+w.omega*dt,6.2831853f);
+         }
+     }
+--- a/tests/engine_scene_tests.cpp
++++ b/tests/engine_scene_tests.cpp
+@@ -1,5 +1,4 @@
+ #include "editor/engine_document.hpp"
+-#include "car/predictive_drive.hpp"
+ #include "audio/tire_sound.hpp"
+ #include <raylib.h>
+ #include "car/frame_pacing.hpp"
+@@ -1126,85 +1125,6 @@
+                 "Shock overload parts the line once and opens the motor circuit");
+     }
+ 
+-    void checkPredictiveTruck(const std::filesystem::path& file) {
+-        using namespace std::chrono_literals;
+-        const auto pavement=[](float,float){return Car::Ground{0,0,true};};
+-        {
+-            // A single step from rest makes the block velocity observable
+-            // directly from the implicit position update. Account for the
+-            // complete output inertia once, in its own angular coordinates.
+-            auto doc=engine_document::load<float>(file);
+-            const auto mass=*doc.assemble(doc.design).getBlockMassProperties();
+-            const double polar=doc.crankInertia, inertia=5., ratio=3., torque=240.;
+-            cycle::PredictiveDrive test(std::move(doc),mass);
+-            test.locked=true;
+-            CombustionEngine<float>::HostInput input;
+-            input.throttle=0.f;
+-            input.ignition=input.starter=false;
+-            input.crank_Nm=0.f;
+-            input.shaft_Nm=float(torque);
+-            const auto out=test.advance(20us,input,ratio,inertia,0);
+-            const double dt=20e-6;
+-            const double block=mass.momentOfInertia_kgm2[0]*test.pose().orientation_rad[0]/dt;
+-            const double rotors=polar*test.state().speed_rad_s()+inertia*test.state().outputSpeed_rad_s();
+-            require(out.steps==1 && out.moment_Nms[0]>0 &&
+-                    std::abs(block+rotors+out.moment_Nms[0]-torque*dt)<1e-9,
+-                    "Gearbox, block and mount must balance the applied shaft impulse");
+-        }
+-        for(bool tow:{false,true}) {
+-            Car t;
+-            t.install(file,{},Car::Physics::predictiveRoad);
+-            t.heading=t.x=0;
+-            t.measureEngine=true;
+-            const auto& drive=*t.roadDrive();
+-            const auto cold=drive.state().tank_kg();
+-            if(tow) {
+-                t.gearbox.currentGear=3;
+-                t.gearbox.clutchEngagement=1;
+-                t.parking=false;
+-                t.leave();
+-                t.incoming=Winch::Tow{{},Winch::eyes.front(),{12000,0,0}};
+-            } else t.board();
+-            double peakRoll=0,peakPitch=0,peakForce=0,peakTorque=0;
+-            const int count=tow ? 400 : 1500;
+-            for(int i=0;i<count;++i) {
+-                const auto before=drive.total;
+-                Car::Controls keys;
+-                keys.start=i<900;
+-                keys.park=i==1000;
+-                keys.shift=keys.park ? 1 : 0;
+-                keys.throttle=i>=1000 ? .75f : 0.f;
+-                t.advance(.002f,keys,pavement);
+-                peakRoll=std::max(peakRoll,std::abs(double(t.mount.orientation_rad[0])));
+-                peakPitch=std::max(peakPitch,std::abs(double(t.mount.orientation_rad[1])));
+-                peakForce=std::max(peakForce,std::abs(drive.total.force_Ns[2]-before.force_Ns[2])/.002);
+-                peakTorque=std::max(peakTorque,std::abs(drive.total.moment_Nms[0]-before.moment_Nms[0])/.002);
+-                if(i==999 && !tow) {
+-                    std::cout<<"predictive_idle,"<<t.rpm<<','<<t.volts<<','<<t.amps<<','<<t.oil<<std::endl;
+-                    require(t.rpm>500 && t.volts>0 && t.oil>0,"Predictive diesel must start from rest on its battery");
+-                }
+-            }
+-            std::cout<<"predictive_road,"<<(tow?"tow":"drive")<<','<<t.engineSteps<<','<<t.engineBusy_s
+-                     <<','<<t.rpm<<','<<t.speed<<','<<t.x<<','<<cold-drive.state().tank_kg()
+-                     <<','<<peakRoll<<','<<peakPitch<<','<<peakForce<<','<<peakTorque
+-                     <<','<<drive.total.work_J<<','<<drive.locked<<','<<t.exhaust<<std::endl;
+-            require(t.engine->getSimulatedTime_s()==0 && t.engineSteps==count*100 &&
+-                    drive.total.elapsed==count*2ms && drive.total.steps==t.engineSteps,
+-                    "Only the predictive engine must advance, with 100 ticks per chassis step");
+-            require(peakRoll>0 && peakPitch<peakRoll && peakForce>0 && peakTorque>0 && std::isfinite(t.body.roll) &&
+-                    t.mount.orientation_rad==drive.pose().orientation_rad &&
+-                    t.mount.position_m==drive.pose().position_m,"Truck must receive the moving block and loads");
+-            require(t.x>0 && t.speed>0 && t.rpm>0 && drive.state().outputSpeed_rad_s()>0,
+-                    "Predictive truck must roll forward in gear");
+-            if(tow) {
+-                require(!t.ignition && !t.driving && drive.locked && drive.state().outputConnected() &&
+-                        drive.state().tank_kg()==cold && !drive.state().charge().totals.metered_kg &&
+-                        drive.total.work_J<0,"Towed truck must absorb wheel work in gear without fuel");
+-            } else require(drive.state().tank_kg()<cold && t.exhaust>0 && t.rpm>500,
+-                           "Powered truck must draw fuel and discharge through the installed exhaust");
+-        }
+-    }
+-
+     void checkTruckPush(const std::filesystem::path& file) {
+         const auto dry=[](float,float){return Car::Ground{0,0,true};};
+         const auto push=[&](int gear,bool brake) {
+@@ -1485,10 +1405,6 @@
+ }
+ 
+ int main(int argc, char** argv) try {
+-    if(argc==3 && std::string_view(argv[2])=="--predictive-road") {
+-        checkPredictiveTruck(std::filesystem::path(argv[1])/Car::stockDrawing);
+-        return 0;
+-    }
+     checkTireSounds(std::filesystem::path(argv[1]).parent_path()/"assets"/"ambience"/"tires");
+     checkCurrents();
+     checkTraffic();
+@@ -2947,7 +2863,6 @@
+     checkVehicleMass();
+     checkWinch(std::filesystem::path(argv[1])/"danube-t4.xml");
+     checkTruckPush(std::filesystem::path(argv[1])/Car::stockDrawing);
+-    checkPredictiveTruck(std::filesystem::path(argv[1])/Car::stockDrawing);
+     checkTruckBank(std::filesystem::path(argv[1])/Car::stockDrawing);
+     checkTruckBalance(std::filesystem::path(argv[1])/"danube-t4.xml");
+     {
+diff --git a/src/car/predictive_drive.hpp b/src/car/predictive_drive.hpp
+deleted file mode 100644
+--- a/src/car/predictive_drive.hpp
++++ /dev/null
+@@ -1,104 +0,0 @@
+-#pragma once
+-#include "engine/engine_timeline.hpp"
+-#include "engine/shaft_cycle.hpp"
+-
+-namespace cycle {
+-// Cold road installation. The chassis owns the tyres and gearing decisions.
+-// One fixed-grid engine owns the crank, reflected wheel speed and electrics.
+-class PredictiveDrive {
+-    using Shaft = ShaftCycle<float>;
+-    struct Input {
+-        Shaft::Load load;
+-        FiredCycle<float>::Controls controls;
+-        double roadTorque;
+-    };
+-    engine_document::Document drawing;
+-    Shaft shaft;
+-    EngineBlock<double> block;
+-    Timeline<Input> clock;
+-    Lease lease;
+-    std::optional<Atmosphere> air;
+-    double wind{};
+-    Input active{};
+-    EngineBlock<double>::Load previous{};
+-public:
+-    std::array<float,2> flow{};
+-    Exchange total;
+-    double clutchHeat_J{};
+-    bool locked{};
+-    explicit PredictiveDrive(engine_document::Document doc, const MassProperties<float>& mass)
+-        : drawing(std::move(doc)), shaft(drawing,.025f,0,false),
+-          block({mass.mass_kg,{mass.momentOfInertia_kgm2[0],mass.momentOfInertia_kgm2[1],
+-                              mass.momentOfInertia_kgm2[2]},
+-                 drawing.block.mountFrequency_Hz,drawing.block.mountDampingRatio}),
+-          lease(clock.handoff(clock.owner(),Owner::vehicle)) {
+-        if (!drawing.diesel || drawing.blower || !drawing.starter || drawing.inertiaStarter)
+-            throw std::invalid_argument("Road test requires a direct-start naturally aspirated diesel");
+-        circuit().setGroundPower(false);
+-    }
+-    PredictiveDrive(const PredictiveDrive&) = delete; // Shaft retains drawing references.
+-    const Shaft& state() const { return shaft; }
+-    ElectricalSystem<float>& circuit() { return shaft.vehicleCircuit(); }
+-    void fillTank() { shaft.fillTank(); }
+-    void ambient(Atmosphere value, float speed) {
+-        if (air != value) shaft.setAtmosphere(value);
+-        air = value;
+-        wind = speed;
+-    }
+-    EngineBlockPose<float> pose() const {
+-        const auto p = block.getPose();
+-        EngineBlockPose<float> result{};
+-        for (int i=0; i<3; ++i) {
+-            result.position_m[i] = float(p.position_m[i]);
+-            result.orientation_rad[i] = float(p.orientation_rad[i]);
+-        }
+-        return result;
+-    }
+-    Exchange advance(Time duration, const CombustionEngine<float>::HostInput& command,
+-                     double ratio, double inertia, double clutch) {
+-        if (duration <= Time{} || duration % clock.interval() != Time{})
+-            throw std::invalid_argument("Road interval must cover whole engine ticks");
+-        const auto start = clock.simulated();
+-        const auto before = shaft.charge().exhaust().discharged_kg;
+-        const bool fire = command.ignition.value();
+-        const double torque = command.shaft_Nm.value();
+-        // Internal clutch torques appear on both shafts. Only the external
+-        // road/brake torque enters the total angular momentum balance.
+-        // Cold road test procedure. With the battery supplying the starter,
+-        // motor one complete four-stroke cycle with the stop lever pulled.
+-        // Release it by crank position, independently of wall time.
+-        const bool pump = fire && shaft.charge().angle()-drawing.crankAngle_rad >= shaft.period_rad();
+-        const Input input{{command.crank_Nm.value(),-torque,wind,command.starter.value()},
+-                          {command.throttle.value(),1,fire,pump,0,fire},torque-clutch*ratio};
+-        clock.submit(lease,start,input);
+-        const auto result = clock.advanceTo(lease,start+duration,[&](Input in) {
+-            active = in;
+-            clutchHeat_J += shaft.setRoadDrive(ratio,inertia,locked);
+-        },[&](double dt, Exchange& out) {
+-            const auto work = shaft.advance(dt,active.controls,active.load);
+-            const auto current = shaft.roadMomentum();
+-            EngineBlock<double>::Load load;
+-            for (int i=0; i<3; ++i) {
+-                load.force[i] = (previous.force[i]-current.force[i])/dt;
+-                load.torque[i] = (previous.torque[i]-current.torque[i])/dt;
+-            }
+-            previous = current;
+-            load.torque[0] += active.roadTorque;
+-            block.updateConfiguration(dt,load);
+-            const auto reaction = block.mountReaction();
+-            for (int i=0; i<3; ++i) {
+-                out.force_Ns[i] += dt*reaction.force[i];
+-                out.moment_Nms[i] += dt*reaction.torque[i];
+-            }
+-            out.crank_Nms += dt*active.load.drive_Nm;
+-            out.shaft_Nms -= dt*active.load.output_Nm;
+-            out.work_J += work.output_J;
+-        });
+-        total.add(result);
+-        const auto after = shaft.charge().exhaust().discharged_kg;
+-        for (int i=0; i<2; ++i)
+-            flow[i] = float((after[i]-before[i])/std::chrono::duration<double>(duration).count());
+-        return result;
+-    }
+-};
+-}
+--- a/src/gas/duct.hpp
++++ b/src/gas/duct.hpp
+@@ -17,17 +17,6 @@
+     T fresh_kg{}; // passive tracer, already included in species masses
+ 
+     T mass() const { return std::accumulate(kg.begin(),kg.end(),T{}); }
+-    // Transport advances the passive tracer and the individual species
+-    // independently. In an all-fresh cell their float sums can drift
+-    // apart over many small transfers. Correct only positive roundoff
+-    // within the existing inventory tolerance after a complete update.
+-    void finishTransport() {
+-        if constexpr (std::is_same_v<T,float>) {
+-            const T total = mass();
+-            if (fresh_kg > total && fresh_kg <= total*(1+128*std::numeric_limits<T>::epsilon()))
+-                fresh_kg = total;
+-        }
+-    }
+     void add(const Parcel& other, T scale = 1) {
+         for (unsigned i = 0; i < speciesCount; ++i) kg[i] += scale*other.kg[i];
+         momentum_Ns += scale*other.momentum_Ns;
+@@ -247,7 +236,6 @@
+         auto& cell = cells[i];
+         auto next = cell.parcel;
+         next.add(delta);
+-        next.finishTransport();
+         if (uniform) {
+             set(i,next); // Recheck the composition before sharing coefficients.
+         } else {
+@@ -476,7 +464,6 @@
+             auto& c = cells[i];
+             for (unsigned j = 0; j < speciesCount; ++j) c.parcel.kg[j] += change.mass*fractions[j];
+             c.parcel.fresh_kg += change.mass*freshFraction;
+-            c.parcel.finishTransport();
+             c.parcel.momentum_Ns += change.momentum;
+             c.parcel.energy_J += change.energy;
+             c.gas = GasState<T>::read(c.parcel,c.volume,c.gas.kelvin,*uniform);
+@@ -529,7 +516,6 @@
+             auto& c = cells[i];
+             c.parcel.add(flux[i]);
+             c.parcel.add(flux[i+1],-1);
+-            c.parcel.finishTransport();
+             const T impulse = c.gas.pressure*dt*(area[i+1]-area[i]);
+             c.parcel.momentum_Ns += impulse;
+             wallImpulse += impulse;
+--- a/src/gas/exchange_network.hpp
++++ b/src/gas/exchange_network.hpp
+@@ -370,7 +370,6 @@
+                     else duct.post(i,n.net,batch);
+                 } else {
+                     n.state.parcel.add(n.net);
+-                    n.state.parcel.finishTransport();
+                     batch.add(n.state);
+                 }
+             }
+--- a/src/app/main.cpp
++++ b/src/app/main.cpp
+@@ -540,7 +540,6 @@
+ struct AvatarOptions {
+     bool debugFps = false;
+     bool engineBaseline = false;
+-    bool predictiveRoad = false;
+     bool limitRoadSlope = false;
+     std::filesystem::path avatar;
+     std::optional<bool> clothSkirt;
+@@ -565,9 +564,8 @@
+                 std::fprintf(stderr, "\n");
+             }
+ #ifdef ENGINE_VULKAN_VIEW
+-        } else if (argument == "--engine-baseline" || argument == "--engine-road-predictive") {
++        } else if (argument == "--engine-baseline") {
+             options.engineBaseline = true;
+-            options.predictiveRoad = argument == "--engine-road-predictive";
+ #endif
+         } else if (argument == "--debug-fps") {
+             options.debugFps = true;
+@@ -728,7 +726,7 @@
+         // terrain streams, before draining the shared disk cache.
+         world::TerrainCache terrainCache;
+         auto engineView = std::make_unique<VulkanEngineView>(avatarOptions.avatar, avatarOptions.clothSkirt,
+-            executableDirectory / "engines" / "canal-launch.xml", baseline, avatarOptions.predictiveRoad);
++            executableDirectory / "engines" / "canal-launch.xml", baseline);
+         engineView->setRoadSlopeLimit(avatarOptions.limitRoadSlope);
+         engineView->setChartSource([&terrainCache](auto k,auto& out) {
+             try {
+@@ -1056,8 +1054,7 @@
+         if (baseline) std::puts("baseline,wall_s,frame_ms,stand_sim_s,stand_skip_s,stand_backlog_s,"
+             "stand_busy_s,stand_steps,stand_rpm,road_sim_s,road_skip_s,road_backlog_s,road_busy_s,"
+             "road_steps,road_rpm,speed_m_s,driving,airflow_s,traffic,terrain_revision,audio_open,underruns,"
+-            "sample_wall_s,audio_rate_Hz,after_stall,road_solver,road_fuel_kg,road_mount_roll_rad,"
+-            "road_vertical_Ns,road_roll_Nms,road_output_J,road_cells");
++            "sample_wall_s,audio_rate_Hz,after_stall");
+         while (engineView->isOpen()) {
+ #else
+         while (gui.isOpen()) {
+@@ -1852,16 +1849,14 @@
+                     std::chrono::steady_clock::now()-baselineStart).count();
+                 const auto road = engineView->baselineFrame();
+                 std::printf("baseline,%.6f,%.3f,%.6f,%.6f,%.6f,%.6f,%llu,%.1f,%.6f,%.6f,%.6f,%.6f,"
+-                            "%llu,%.1f,%.3f,%d,%.6f,%zu,%llu,%d,%llu,%.6f,%.0f,%d,%s,%.9f,%.9g,%.9g,%.9g,%.9g,%zu\n",
++                            "%llu,%.1f,%.3f,%d,%.6f,%zu,%llu,%d,%llu,%.6f,%.0f,%d\n",
+                     wall,1000*frameTime_s,stand.simulated_s,stand.skipped_s,stand.backlog_s,stand.busy_s,
+                     static_cast<unsigned long long>(stand.steps),engine.getCranckshaftRPM(),
+                     road.roadSim_s,road.roadSkipped_s,road.roadBacklog_s,road.roadBusy_s,
+                     static_cast<unsigned long long>(road.roadSteps),road.roadRPM,road.speed,int(road.driving),
+                     airflow->getSimulatedTime_s(),road.traffic,static_cast<unsigned long long>(road.terrainRevision),
+                     int(audio.isPlaybackAvailable()),static_cast<unsigned long long>(AudioOutput::underruns()),
+-                    sampleWall,1./samplePeriod_s,int(recoveringFromStall),
+-                    road.predictive ? "predictive" : "legacy",road.fuel_kg,road.roll_rad,
+-                    road.vertical_Ns,road.roll_Nms,road.output_J,road.cells);
++                    sampleWall,1./samplePeriod_s,int(recoveringFromStall));
+                 recoveringFromStall=false;
+                 if (!injectedStall && wall>=44) {
+                     injectedStall=recoveringFromStall=true;
+--- a/src/render/vulkan_engine_view.cpp
++++ b/src/render/vulkan_engine_view.cpp
+@@ -2,7 +2,6 @@
+ #include <raylib.h>  // ahead of raymath, for its image decoders
+ #include "render/vulkan_engine_view.hpp"
+ #include "render/engine_scene.hpp"
+-#include "car/predictive_drive.hpp"
+ #include "render/forward_plus.hpp"
+ #include "render/sun_shadows.hpp"
+ #include "render/scene_depth.hpp"
+@@ -1459,18 +1458,13 @@
+                     scene.truck.measureEngine=true;
+                 }
+                 Car::Controls keys;
+-                // The predictive preflight may lag far behind wall time.
+-                // Wait for two physical seconds before engaging first.
+-                const auto* drive=scene.truck.roadDrive();
+-                const double elapsed=drive ? std::chrono::duration<double>(drive->total.elapsed).count()
+-                                           : baselineTime-20;
+-                keys.start=elapsed<(drive ? 1.8 : 2.);
+-                if (!shifted && elapsed>=(drive ? 2. : 3.)) {
++                keys.start=baselineTime<22;
++                if (!shifted && baselineTime>=23) {
+                     keys.shift=1;
+                     keys.park=scene.truck.parking;
+                     shifted=true;
+                 }
+-                keys.throttle=shifted && baselineTime<42 ? .75f : 0;
++                keys.throttle=baselineTime>=23 && baselineTime<42 ? .75f : 0;
+                 keys.brake=baselineTime>=42 ? 1.f : 0.f;
+                 scene.advanceTruck(drivingClock.advance(seconds),keys);
+             }
+@@ -5151,10 +5145,8 @@
+ };
+ 
+ VulkanEngineView::VulkanEngineView(const std::filesystem::path& avatarPath, std::optional<bool> clothSkirt,
+-                                   const std::filesystem::path& boatEngine, bool engineBaseline, bool predictiveRoad)
++                                   const std::filesystem::path& boatEngine, bool engineBaseline)
+     : impl(std::make_unique<Impl>(avatarPath, clothSkirt, engineBaseline)) {
+-    if (predictiveRoad && (!engineBaseline || boatEngine.empty()))
+-        throw std::invalid_argument("Predictive truck requires the road benchmark");
+     if (engineBaseline) {
+         impl->mainMenu=false;
+         impl->enteredWorkshop=true;
+@@ -5168,30 +5160,20 @@
+         catch (const std::exception& e) { std::cerr << "Boat unavailable: " << e.what() << '\n'; }
+         try {
+             const auto drawing=boatEngine.parent_path()/Car::stockDrawing;
+-            impl->scene.truck.install(drawing,{},predictiveRoad ? Car::Physics::predictiveRoad : Car::Physics::legacy);
++            impl->scene.truck.install(drawing);
+             impl->truckDrawing=drawing;
+         }
+-        catch (const std::exception& e) {
+-            if (predictiveRoad) throw;
+-            std::cerr << "Truck unavailable: " << e.what() << '\n';
+-        }
++        catch (const std::exception& e) { std::cerr << "Truck unavailable: " << e.what() << '\n'; }
+     }
+ }
+ VulkanEngineView::~VulkanEngineView() = default;
+ std::uint64_t VulkanEngineView::presentedFrames() const { return impl->presentedFrames; }
+ VulkanEngineView::BaselineFrame VulkanEngineView::baselineFrame() const {
+     const auto& t=impl->scene.truck;
+-    const auto* drive=t.roadDrive();
+-    if (drive && t.engine->getSimulatedTime_s()!=0) throw std::logic_error("Two truck engines advanced");
+-    const double seconds=drive ? std::chrono::duration<double>(drive->total.elapsed).count() :
+-                                 (t.engine ? t.engine->getSimulatedTime_s() : 0);
+-    return {seconds, t.engineBusy_s,
++    return {t.engine ? t.engine->getSimulatedTime_s() : 0, t.engineBusy_s,
+             impl->drivingClock.skipped_s, impl->drivingClock.deferred+t.pendingStepTime_s(),
+             t.engineSteps, impl->scene.terrainRevision(), impl->scene.roadTraffic().size(),
+-            t.rpm,t.speed,t.driving,drive!=nullptr,drive ? drive->state().tank_kg() : t.fuel,
+-            t.mount.orientation_rad[0],drive ? drive->total.force_Ns[2] : 0,
+-            drive ? drive->total.moment_Nms[0] : 0,drive ? drive->total.work_J : 0,
+-            drive ? drive->state().ductCells() : 0};
++            t.rpm,t.speed,t.driving};
+ }
+ void VulkanEngineView::fitBoat(const engine_document::BasicDocument<float>& document) {
+     impl->scene.boat.install(document);
+--- a/src/render/vulkan_engine_view.hpp
++++ b/src/render/vulkan_engine_view.hpp
+@@ -31,17 +31,13 @@
+     // The engineer is the VRM avatar at avatarPath (the bundled one when empty); see EngineScene. Dropping a
+     // .vrm file onto the window swaps her for that avatar.
+     explicit VulkanEngineView(const std::filesystem::path& avatarPath = {}, std::optional<bool> clothSkirt = {},
+-                              const std::filesystem::path& boatEngine = {}, bool engineBaseline = false,
+-                              bool predictiveRoad = false);
++                              const std::filesystem::path& boatEngine = {}, bool engineBaseline = false);
+     struct BaselineFrame {
+         double roadSim_s, roadBusy_s, roadSkipped_s, roadBacklog_s;
+         std::uint64_t roadSteps, terrainRevision;
+         std::size_t traffic;
+         float roadRPM, speed;
+         bool driving;
+-        bool predictive;
+-        double fuel_kg,roll_rad,vertical_Ns,roll_Nms,output_J;
+-        std::size_t cells;
+     };
+     BaselineFrame baselineFrame() const;
+     std::uint64_t presentedFrames() const;
+--- a/tests/Measure-EngineBaseline.ps1
++++ b/tests/Measure-EngineBaseline.ps1
+@@ -1,34 +1,11 @@
+ <# Summarise the live Vulkan --engine-baseline trace; this is not a qualification run. #>
+-param([Parameter(Mandatory)][string]$Path, [switch]$HistoricalDiscard, [switch]$PredictiveRoad)
++param([Parameter(Mandatory)][string]$Path, [switch]$HistoricalDiscard)
+ 
+ $ErrorActionPreference = 'Stop'
+ $frames = @(Get-Content -LiteralPath $Path | Where-Object { $_ -like 'baseline,*' } | ConvertFrom-Csv)
+ if ($frames.Count -lt 3 -or [double]$frames[-1].wall_s -lt 48) { throw 'Incomplete baseline trace' }
+ if ([double]$frames[-1].terrain_revision -le [double]$frames[0].terrain_revision) {
+     throw 'Terrain never advanced'
+-}
+-if ($PredictiveRoad) {
+-    if ($HistoricalDiscard) { throw 'Predictive road tests require the current clock' }
+-    $cells = [int]$frames[0].road_cells
+-    foreach ($row in $frames) {
+-        if ($row.road_solver -ne 'predictive' -or $cells -le 0 -or [int]$row.road_cells -ne $cells -or
+-            [double]$row.road_skip_s -ne 0 -or
+-            [Math]::Abs([long]$row.road_steps * .00002 - [double]$row.road_sim_s) -gt .000001) {
+-            throw "Unexpected truck solver, mesh or clock at $($row.wall_s) s"
+-        }
+-        foreach ($field in 'road_fuel_kg','road_mount_roll_rad','road_vertical_Ns','road_roll_Nms','road_output_J') {
+-            if ([string]::IsNullOrWhiteSpace($row.$field) -or ![double]::IsFinite([double]$row.$field)) {
+-                throw "Missing or invalid $field"
+-            }
+-        }
+-    }
+-    if ([double]$frames[-1].road_fuel_kg -ge [double]$frames[0].road_fuel_kg -or
+-        !($frames | Where-Object { [double]$_.road_output_J -gt 0 -and [double]$_.speed_m_s -gt 0 -and
+-            [double]$_.road_mount_roll_rad -ne 0 -and [double]$_.road_roll_Nms -ne 0 })) {
+-        throw 'Missing predictive fuel use, shaft work or mount reaction'
+-    }
+-} elseif ($frames[0].road_solver -eq 'predictive') {
+-    throw 'Use -PredictiveRoad to check a predictive truck trace'
+ }
+ 
+ # The 150 ms sleep happens after the first frame starting at or after 44 s.
+@@ -71,7 +48,7 @@
+         ($rows.driving -contains '0' -or !($rows | Where-Object { [double]$_.speed_m_s -gt 0 })))) {
+         throw "Inactive workload in $Engine window"
+     }
+-    $result = [ordered]@{
++    [pscustomobject]@{
+         Window = $Engine
+         Frames = $ms.Count
+         Wall_s = [double]$last.wall_s - [double]$first.wall_s
+@@ -90,15 +67,6 @@
+         StallAdvanced_ms = $advanced
+         StallBacklogChange_ms = $deferred
+     }
+-    if ($PredictiveRoad) {
+-        $result.Solver = if ($Engine -eq 'road') { 'predictive' } else { 'legacy' }
+-        $result.RoadCells = $cells
+-        $result.RoadFuelUsed_kg = [double]$first.road_fuel_kg - [double]$last.road_fuel_kg
+-        $result.RoadOutput_J = [double]$last.road_output_J - [double]$first.road_output_J
+-        $result.RoadVertical_Ns = [double]$last.road_vertical_Ns - [double]$first.road_vertical_Ns
+-        $result.RoadRoll_Nms = [double]$last.road_roll_Nms - [double]$first.road_roll_Nms
+-    }
+-    [pscustomobject]$result
+ }
+ 
+ Measure-EngineWindow stand 8 19

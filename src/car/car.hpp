@@ -14,6 +14,9 @@
 #include <memory>
 #include <span>
 
+namespace cycle { class PredictiveDrive; }
+namespace engine_document { template<class T> struct BasicDocument; }
+namespace vehicle_audio { class Feed; }
 class Car {
 public:
     using Ground = Mud::Ground;
@@ -112,14 +115,24 @@ public:
     std::array<Bulb,8> bulbs=stockLamps;
     float time=0,exhaust=0;
     std::array<float,2> tailpipeFlow{}; // smoothed outward kg/s, per bank
+    std::shared_ptr<vehicle_audio::Feed> audioFeed;
     bool diesel=false;
     bool driving=false,ignition=false,parking=true,lights=false,braking=false,blocked=false;
     EngineBlockPose<float> mount{};
-    std::unique_ptr<CombustionEngine<float>> engine;
-    std::array<std::size_t,2> outlets{};
+    struct DeleteDrive { void operator()(cycle::PredictiveDrive*) const; };
+    std::unique_ptr<cycle::PredictiveDrive,DeleteDrive> engine;
+    std::shared_ptr<const EngineLayout<float>> motorLayout;
+    bool measureEngine=false;
+    double engineBusy_s=0;
+    std::uint64_t engineSteps=0;
+    float pendingStepTime_s() const { return remainder; }
     std::array<std::array<float,3>,2> collectors{};
     bool nearBay() const { return std::hypot(x-homeX,y-homeY)<9 && std::hypot(speed,sway)<.6f; }
-    void install(const std::filesystem::path& file,garage::Livery finish={});
+    enum class Timing { interactive, fixed };
+    void install(const std::filesystem::path& file,garage::Livery finish={},Timing timing=Timing::interactive);
+    void install(engine_document::BasicDocument<float> drawing,garage::Livery finish={},Timing timing=Timing::interactive);
+    const cycle::PredictiveDrive* roadDrive() const { return engine.get(); }
+    void prioritizeDriving();
     void configureChassis(garage::Livery finish);
     void settle(float height);
     void translateGround(float dz);
@@ -135,6 +148,7 @@ public:
                  const WaterEnvironment* environment=nullptr,std::span<const Barrier> barriers={},
                  bool fineContact=false,Tow* tow=nullptr);
 private:
+    void clutchLocked(bool locked);
     struct WaterLoad {
         float forward=0,left=0,up=0,roll=0,pitch=0,yaw=0;
         std::array<float,4> hubLift{},torque{};

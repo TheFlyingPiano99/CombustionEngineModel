@@ -1,0 +1,235 @@
+--- a/src/engine/timed_shaft.hpp
++++ b/src/engine/timed_shaft.hpp
+@@ -44,23 +44,21 @@
+     Time interval() const { return timeline.interval(); }
+     Lease owner() const { return timeline.owner(); }
+     // Optional interactive policy. The host supplies measured cost for
+-    // the previous interval and the first coarser spacing. Later levels
+-    // remove one cell per runner, independently stopping at two.
+-    void meshBudget(Lease lease, T firstSpacing, Time elapsed, Time budget, Time interval) {
++    // the previous interval and a tested upper bound on cell spacing.
++    void meshBudget(Lease lease, T coarseSpacing, Time elapsed, Time budget, Time interval) {
+         if (lease != owner()) throw std::logic_error("Stale engine owner");
+         if (!automatic || simulated() != requested()) throw std::logic_error("Expected completed adaptive interval");
+-        if (!(firstSpacing > originalSpacing && std::isfinite(firstSpacing)) ||
+-            (meshLevel && firstSpacing != meshSpacing) ||
++        if (!(coarseSpacing > originalSpacing && std::isfinite(coarseSpacing)) ||
+             elapsed < Time{} || budget <= Time{} || interval <= Time{})
+             throw std::invalid_argument("Invalid mesh budget");
+-        meshSpacing = firstSpacing;
+-        const bool demand = elapsed > budget && active.controls.pump && active.controls.ignition &&
+-                            shaft.speed_rad_s() > 0 && shaft.ductCells() > shaft.minimumDuctCells();
+-        const bool spare = meshLevel && elapsed < budget*4/5;
+-        // A direction change starts a fresh dwell window.
+-        if (demand) sustained = std::max(Time{},sustained)+interval;
+-        else if (spare) sustained = std::min(Time{},sustained)-interval;
+-        else sustained = {};
++        const bool demand = !coarse && elapsed > budget && active.controls.pump &&
++                            active.controls.ignition && shaft.speed_rad_s() > 0;
++        const bool spare = coarse && elapsed < budget*4/5;
++        sustained = demand || spare ? sustained+interval : Time{};
++        if (sustained >= std::chrono::milliseconds(60)) {
++            if (spare) restoreMesh();
++            else pendingSpacing = coarseSpacing;
++        }
+     }
+     Lease handoff(Lease previous, Owner to) {
+         const auto lease = timeline.handoff(previous,to);
+@@ -155,9 +153,11 @@
+                 if (automatic) {
+                     // Same-time control events run first and cancel a
+                     // pending reduction before any gas field is touched.
+-                    constexpr auto dwell = std::chrono::milliseconds(60);
+-                    if (sustained >= dwell) setMeshLevel(meshLevel+1);
+-                    else if (sustained <= -dwell) setMeshLevel(meshLevel-1);
++                    if (pendingSpacing) {
++                        coarse = shaft.remesh(pendingSpacing);
++                        pendingSpacing = 0;
++                        sustained = {};
++                    }
+                     if (shaft.usingAverage() && shaft.charge().angle() >= refreshAngle) {
+                         shaft.resetHistory();
+                         ++stats.refreshes;
+@@ -176,7 +176,7 @@
+                     ++stats.rejections;
+                     restoreMesh();
+                 }
+-                if (meshLevel && shaft.speed_rad_s() <= 0) restoreMesh();
++                if (coarse && shaft.speed_rad_s() <= 0) restoreMesh();
+                 if (prop) prop->advance(T(dt));
+                 // The load convention in ShaftCycle is positive resistance.
+                 // Exchange reports signed impulses applied to the engine.
+@@ -200,16 +200,15 @@
+     Shaft shaft;
+     std::optional<Propeller<T>> prop;
+     Timeline<Input> timeline;
+-    T originalSpacing, meshSpacing{};
++    T originalSpacing, pendingSpacing{};
+     Time sustained{};
+-    std::size_t meshLevel{};
+-    void setMeshLevel(std::size_t level) {
+-        if (level) shaft.remesh(meshSpacing,level-1);
+-        else if (meshLevel) shaft.remesh(originalSpacing);
+-        meshLevel = level;
++    bool coarse{};
++    void restoreMesh() {
++        if (coarse) shaft.remesh(originalSpacing);
++        pendingSpacing = 0;
++        coarse = false;
+         sustained = {};
+     }
+-    void restoreMesh() { setMeshLevel(0); }
+     bool automatic{};
+     double refreshAngle{};
+     Statistics stats{};
+--- a/src/engine/shaft_cycle.hpp
++++ b/src/engine/shaft_cycle.hpp
+@@ -88,9 +88,8 @@
+     }
+     bool averageReady() const { return gas.history && gas.history->ready(); }
+     std::size_t ductCells() const { return gas.network.gas.cellCount(); }
+-    std::size_t minimumDuctCells() const { return 2*gas.network.gas.runners().size(); }
+-    bool remesh(T spacing, std::size_t reduction = 0) {
+-        if (!gas.network.gas.remesh(spacing,reduction)) return false;
++    bool remesh(T spacing) {
++        if (!gas.network.gas.remesh(spacing)) return false;
+         // A history frame is indexed by the old cells. Invalidation
+         // alone keeps those buffers and would corrupt a later refinement.
+         if (gas.history) gas.history.emplace(period_rad());
+--- a/src/gas/exchange_network.hpp
++++ b/src/gas/exchange_network.hpp
+@@ -156,11 +156,10 @@
+         for (const auto& duct : ducts) sum += duct.size();
+         return sum;
+     }
+-    bool remesh(T spacing, std::size_t reduction = 0) {
++    bool remesh(T spacing) {
+         std::vector<std::pair<Id,Duct<T>>> changes;
+         for (Id i=0; i<ducts.size(); ++i) {
+-            const auto initial = ducts[i].countFor(spacing);
+-            const auto count = initial-std::min(reduction,initial-2);
++            const auto count = ducts[i].countFor(spacing);
+             if (count != ducts[i].size()) changes.emplace_back(i,ducts[i].resized(count));
+         }
+         if (changes.empty()) return false;
+--- a/tests/engine_replay_tests.cpp
++++ b/tests/engine_replay_tests.cpp
+@@ -494,7 +494,7 @@
+         if (spacing <= T(1)/38 && !(time <= .02 && pressure <= .10))
+             throw std::runtime_error("Budget mesh missed reflected pulse limits");
+     };
+-    for (int density : {40,38,31,30,20,2}) {
++    for (int density : {40,38,31,30,20}) {
+         sweep(1./density);
+         sweep(1.f/density);
+     }
+@@ -540,7 +540,7 @@
+     tube.advance(T(1e-6));
+     const auto before = tube.inventory();
+     const auto impulse = tube.wallImpulse_Ns();
+-    for (auto count : {6u,7u,4u,2u,13u,7u}) {
++    for (auto count : {6u,7u,4u,13u,7u}) {
+         tube = tube.resized(count);
+         const auto after = tube.inventory();
+         const auto close = [](T a,T b) { return std::abs(a-b) <= 64*std::numeric_limits<T>::epsilon()*std::abs(a); };
+@@ -1842,7 +1842,7 @@
+         run(reference,Mode::full,now);
+         for (int j = 0; j < 12; ++j) {
+             const double error = std::abs(double(gas.pressure_Pa(j))/ref.pressure_Pa(j)-1);
+-            if (!std::isfinite(error)) throw std::runtime_error("Nonfinite V12 pressure difference");
++            if (!(error < .03)) throw std::runtime_error("Adaptive V12 pressure diverged");
+             peak = std::max(peak,error);
+             if (motor.averaged() == 0ns) wallPeak = peak;
+         }
+@@ -1860,31 +1860,23 @@
+                 disturbed.state().ductCells() != 180)
+                 throw std::runtime_error("Replay crossed a physical input change");
+         }
+-        // Force overload and recovery independently of machine speed.
++        // Force sustained overload, even on a fast test machine. A
++        // single miss must not discard a valid phase history.
+         auto budgeted = motor;
+-        constexpr std::array<std::size_t,8> levels{180,168,144,120,96,72,60,48};
+-        const auto dwell = [&](Time cost,std::size_t expected) {
+-            const auto prior = budgeted.state().ductCells();
+-            for (int n=1; n<=30; ++n) {
+-                budgeted.meshBudget(lease,1.f/38,cost,2ms,2ms);
+-                budgeted.advanceTo(lease,budgeted.simulated()+2ms);
+-                if (budgeted.state().ductCells() != (n==30 ? expected : prior))
+-                    throw std::runtime_error("Incorrect mesh level or dwell");
+-            }
+-            if (prior != expected && budgeted.state().averageReady())
+-                throw std::runtime_error("Mesh change kept incompatible replay samples");
+-        };
+-        for (auto cells : levels) if (cells < budgeted.state().ductCells()) dwell(3ms,cells);
+-        dwell(3ms,48);
+-        if (budgeted.state().ductCells() != budgeted.state().minimumDuctCells())
+-            throw std::runtime_error("Ducts did not reach two cells each");
+-        auto cutoff = budgeted;
+-        auto cut = input;
+-        cut.controls = {0,0,false,false};
+-        cutoff.submit(lease,cutoff.simulated()+57us,cut);
+-        cutoff.advanceTo(lease,cutoff.simulated()+100us);
+-        if (cutoff.state().ductCells() != 180) throw std::runtime_error("Cutoff left coarse ducts");
+-        for (std::size_t j=levels.size()-1; j>0; --j) dwell(1ms,levels[j-1]);
++        const auto startCells = s.ductCells();
++        for (int n=0; n<30; ++n) {
++            budgeted.meshBudget(lease,1.f/38,3ms,2ms,2ms);
++            if (budgeted.state().ductCells() != startCells) throw std::runtime_error("Early mesh change");
++            budgeted.advanceTo(lease,budgeted.simulated()+2ms);
++        }
++        if (budgeted.state().ductCells() != 168 || (startCells == 180 && budgeted.state().averageReady()))
++            throw std::runtime_error("Budget change kept incompatible replay samples");
++        for (int n=0; n<30; ++n) {
++            budgeted.advanceTo(lease,budgeted.simulated()+2ms);
++            budgeted.meshBudget(lease,1.f/38,1ms,2ms,2ms);
++        }
++        if (budgeted.state().ductCells() != 180 || budgeted.state().averageReady())
++            throw std::runtime_error("Spare budget failed to restore the full mesh");
+         auto strict = motor;
+         EngineScheduler::runMotor(strict,lease,Mode::full,now+2ms);
+         if (strict.averaged() != motor.averaged() || strict.state().usingAverage() || strict.state().ductCells()!=180)
+@@ -1902,18 +1894,12 @@
+     const double heat = gas.totals.wallHeat_J/ref.totals.wallHeat_J-1;
+     const auto residual = s.temperatures().residual_J(gas);
+     if (!(tested && stats.entries >= 2 && stats.refreshes >= 2 && counts[2] > 0 &&
+-          updates >= 2500 && updates < 4000 && std::abs(residual) < 1e-5 && std::isfinite(work+fuel+heat) &&
++          updates >= 2500 && updates < 4000 && (mesh || wallPeak < .001) && std::abs(residual) < 1e-5 &&
++          std::abs(work) < .002 && std::abs(fuel) < .002 && std::abs(heat) < .002 &&
+           gas.totals.sparks == ref.totals.sparks && reference.averaged() == 0ns))
+         throw std::runtime_error("Adaptive replay, combustion or heat balance failed");
+-    const bool withinLimits = peak < .03 && std::abs(work) < .002 && std::abs(fuel) < .002 && std::abs(heat) < .002;
+-    if (mesh) {
+-        // The interactive budget experiment can run below qualified
+-        // resolution. Keep reporting deviations against the same limits.
+-        std::cout << "budget_mesh,initial_cells,minimum_cells,final_cells,within_v12_limits\nbudget_mesh,180,"
+-                  << minimumCells << ',' << s.ductCells() << ',' << withinLimits << '\n';
+-    } else if (!withinLimits || wallPeak >= .001) {
+-        throw std::runtime_error("Adaptive V12 accuracy outside limits");
+-    }
++    if (mesh) std::cout << "budget_mesh,initial_cells,minimum_cells,final_cells\nbudget_mesh,180,"
++                        << minimumCells << ',' << s.ductCells() << '\n';
+     std::cout << "adaptive,replay_us,entries,refreshes,rejections,wall_updates,pre_replay_peak_p,peak_p,"
+                  "work,fuel,heat,thermal_residual_J,strict_ms,learning_ms,replay_ms,adaptive_ms\n"
+               << "adaptive," << motor.averaged().count()*.001 << ',' << stats.entries << ',' << stats.refreshes
+--- a/tests/Measure-FlightRig.ps1
++++ b/tests/Measure-FlightRig.ps1
+@@ -36,7 +36,7 @@
+     for ($i = 0; $i -lt 4; ++$i) {
+         $r = $rows[4*$n+$i]
+         $cut = $stage -eq 2 -and $i -eq 1
+-        if ($null -ne $r.duct_cells -and ([int]$r.duct_cells -notin 48,60,72,96,120,144,168,180 -or
++        if ($null -ne $r.duct_cells -and ([int]$r.duct_cells -notin 168,180 -or
+             (($n -lt 30 -or $stage -gt 0) -and [int]$r.duct_cells -ne 180))) {
+             throw "Unexpected duct resolution on engine $($r.engine) at frame $n"
+         }
+@@ -77,8 +77,7 @@
+     $result = [ordered]@{ Engine = $id; FramesPresented = $last; Misses = $misses }
+     if ($null -ne $tail[-1].duct_cells) {
+         $result.MinimumCells = ($shaft | Measure-Object -Property duct_cells -Minimum).Minimum
+-        $result.CoarseFrames = @($shaft | Where-Object { [int]$_.duct_cells -lt 180 }).Count
+-        $result.MinimumMeshFrames = @($shaft | Where-Object duct_cells -eq 48).Count
++        $result.CoarseFrames = @($shaft | Where-Object duct_cells -eq 168).Count
+     }
+     if ($FullFloat) {
+         $baseline = @($full | Where-Object { [int]$_.engine -eq $id })

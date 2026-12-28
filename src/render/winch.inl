@@ -47,7 +47,7 @@ std::vector<EngineScene::WinchTarget> EngineScene::winchTargets() const {
     for(const auto& patch:treePatches) {
         const float reach=patch.radius+(Winch::limit+2)*u;
         if(std::hypot(patch.center.x-u*from.x,patch.center.y-u*from.y)>reach) continue;
-        for(const auto& tree:std::span(trees).subspan(patch.first,patch.count)) {
+        for(const auto& tree:std::span(*trees).subspan(patch.first,patch.count)) {
             const auto p=tree.positionAngle,s=tree.sizeTint;
             if(foliage::shrub(foliage::speciesOf(int(s.w)))) continue;
             add({Winch::Kind::tree,0,{p.x/u,p.y/u,p.z/u+std::min(.91f,.22f*s.z/u)}});

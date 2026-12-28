@@ -65,29 +65,33 @@ void EngineScene::buildTrafficRoads(const roads::Mesh<EngineSceneVertex>& networ
     trafficRoads=std::move(map);
 }
 
+std::shared_ptr<const traffic::Scenery> EngineScene::buildTrafficScenery(std::span<const Instance> forest) const {
+    constexpr float u=unitsPerMeter;
+    std::vector<traffic::Barrier> nearby;
+    nearby.reserve(std::min<size_t>(houses.size()+towers.size()+forest.size(),131072));
+    // Keep the roadside clearances independent of visual tree LOD.
+    const auto obstacles=[&](const auto& items,bool trunks) {
+        for(const auto& item:items) {
+            const auto p=item.positionAngle,s=item.sizeTint;
+            if(std::abs(p.x-observer.x)>traffic::Scenery::reach*u ||
+               std::abs(p.y-observer.y)>traffic::Scenery::reach*u) continue;
+            const float x=p.x/u,y=p.y/u;
+            const float radius=std::clamp(.07f*s.x/u,.08f,1.3f);
+            nearby.push_back({x,y,(p.z+.5f*s.z)/u,std::cos(p.w),std::sin(p.w),
+                trunks ? radius : s.x/u,trunks ? radius : s.y/u,.5f*s.z/u,0});
+        }
+    };
+    obstacles(houses,false);
+    obstacles(towers,false);
+    obstacles(forest,true);
+    return std::make_shared<traffic::Scenery>(std::move(nearby));
+}
+
 void EngineScene::updateRoadTraffic(float seconds) {
     constexpr float u=unitsPerMeter;
     if(!(seconds>0)) return;
     if(terrainLod!=0) trafficRoads.reset();
-    if(trafficRoads && !trafficScenery) {
-        auto scenery=std::make_shared<traffic::Scenery>();
-        // Keep the roadside clearances independent of visual tree LOD.
-        const auto obstacles=[&](const auto& items,bool trunks) {
-            for(const auto& item:items) {
-                const auto p=item.positionAngle,s=item.sizeTint;
-                if(std::abs(p.x-observer.x)>4300*u ||
-                   std::abs(p.y-observer.y)>4300*u) continue;
-                const float x=p.x/u,y=p.y/u;
-                const float radius=std::clamp(.07f*s.x/u,.08f,1.3f);
-                scenery->put({x,y},{x,y,(p.z+.5f*s.z)/u,std::cos(p.w),std::sin(p.w),
-                    trunks ? radius : s.x/u,trunks ? radius : s.y/u,.5f*s.z/u,0});
-            }
-        };
-        obstacles(houses,false);
-        obstacles(towers,false);
-        obstacles(trees,true);
-        trafficScenery=std::move(scenery);
-    }
+    if(trafficRoads && !trafficScenery) trafficScenery=buildTrafficScenery(*trees);
     if(!trafficRoads && !trafficWorker) return;
     traffic::Input input;
     input.roads=trafficRoads;

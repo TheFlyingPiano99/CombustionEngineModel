@@ -123,6 +123,9 @@ struct PipeRoute {
     bool exterior = false;               // part of the engine's outside (drawn with the shell)
     bool outlet = false;                 // its last point is open to the air (exhaust stubs and tailpipes)
     std::array<OilCasePort, 2> oilCasePorts{}; // which case socket each end lands on, if it touches the case
+    T wallThickness_m{}; // assembled gas runner only, bore stays the flow diameter
+
+    T outerDiameterAt_m(std::size_t point) const { return diameterAt_m(point) + 2*wallThickness_m; }
 
     T diameterAt_m(std::size_t point) const {
         return point < diameters_m.size() ? diameters_m[point] : diameter_m;

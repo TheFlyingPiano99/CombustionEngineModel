@@ -34,7 +34,7 @@ template<class Predicate> void waitFor(Predicate ready) {
 }
 
 void residencyBudget() {
-    static_assert(TileMemory::capacity==8ull*1024*1024*1024);
+    static_assert(TileMemory::capacity==4'800'000'000ull);
     auto memory=std::make_shared<TileMemory>(40);
     const TileKey eye{15,32765,16384},front{15,7,16384},back{15,32760,16384},
                   nearby{15,32763,16384},incoming{15,32764,16384},next{15,32766,16384};
@@ -105,6 +105,9 @@ void admissionPressure() {
         require(replaced.used==27 && !replaced.parked && replaced.evicted==2 && stream.get(a),
                 "Evict only enough whole tiles to admit a larger payload under process memory pressure");
         stream.retarget({a});
+        memory->trimInactive();
+        require(memory->stats().used==10 && !memory->stats().parked && stream.get(a),
+                "Emergency trim leaves active tiles pinned");
     }
     require(!memory->stats().used && !memory->stats().parked,"Stream teardown releases active and parked charges");
 }

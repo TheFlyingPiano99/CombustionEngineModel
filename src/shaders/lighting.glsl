@@ -504,38 +504,37 @@ vec3 clusteredLight(vec3 p,vec3 n,bool shadowed,bool vehiclesOnly) {
     if(grid.w==0u) return vec3(0.);
     float depth=dot(p-lighting.lightEye.xyz,lighting.lightForward.xyz);
     if(depth>lighting.fleet.z) return vec3(0.);
-    uvec2 tile=uvec2(gl_FragCoord.xy/lighting.lightEye.w);
+    uvec2 tile=min(uvec2(gl_FragCoord.xy/lighting.lightEye.w),grid.xy-1u);
     uint z=lightSlice(depth);
     vec3 sum=vec3(0.);
-    for(uint block=0u;block<grid.z;++block) {
+    // Walk only the populated part of the last block. Use a uniform loop
+    // bound across fragments, including helper invocations at triangle edges.
+    for(uint first=0u;first<grid.w;first+=32u) {
+        uint block=first/1024u;
+        uint word=(first/32u)%32u;
         uint xBase=maskOffset(tile.x,block);
         uint yBase=maskOffset(grid.x+tile.y,block);
         uint zBase=maskOffset(grid.x+grid.y+z,block);
-        // Skip empty 32-light chunks before touching any source records.
-        uint words=masks[xBase]&masks[yBase]&masks[zBase];
-        while(words!=0u) {
-            uint word=uint(findLSB(words));
-            words&=words-1u;
-            uint at=word+1u;
-            uint bits=masks[xBase+at]&masks[yBase+at]&masks[zBase+at];
-            while(bits!=0u) {
-                uint i=block*1024u+word*32u+uint(findLSB(bits));
-                bits&=bits-1u;
-                uint id=sources[i].source;
-                if(id==0xffffffffu) {
-                    if(!vehiclesOnly) sum+=workshopLight(p,n,shadowed);
-                } else if(id==0xfffffffeu) {
-                    if(vehiclesOnly) continue;
-                    vec4 s=sources[i].sphere;
-                    vec3 v=s.xyz-p;
-                    float d=length(v),r=5.*d/s.w;
-                    float facing=max(0.,dot(n,v)/max(d,1e-4));
-                    sum+=sources[i].color*toonStep(facing/(1.+2.*r*r));
-                } else {
-                    int rig=int(id>>3u);
-                    if(rigs[rig].lantern!=0) sum+=lanternLight(rig,p,n);
-                    else sum+=spotLight(rig,int(id&7u),p,n);
-                }
+        uint at=word+1u;
+        uint bits=masks[xBase+at]&masks[yBase+at]&masks[zBase+at];
+        if(bits==0u) continue;
+        for(uint i=first;i<min(first+32u,grid.w);++i) {
+            if((bits&(1u<<(i-first)))==0u) continue;
+            uint id=sources[i].source;
+            if(id==0xffffffffu) {
+                if(!vehiclesOnly) sum+=workshopLight(p,n,shadowed);
+            } else if(id==0xfffffffeu) {
+                if(vehiclesOnly) continue;
+                vec4 s=sources[i].sphere;
+                vec3 v=s.xyz-p;
+                float d=length(v),r=5.*d/s.w;
+                float facing=max(0.,dot(n,v)/max(d,1e-4));
+                sum+=sources[i].color*toonStep(facing/(1.+2.*r*r));
+            } else {
+                int rig=int(id>>3u);
+                if(rig>=int(lighting.fleet.w)) continue;
+                if(rigs[rig].lantern!=0) sum+=lanternLight(rig,p,n);
+                else sum+=spotLight(rig,int(id&7u),p,n);
             }
         }
     }

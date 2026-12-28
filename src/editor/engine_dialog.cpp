@@ -13,6 +13,16 @@
 #endif
 
 namespace engine_document {
+bool retrySimulation(const char* message) {
+#ifdef _WIN32
+    return MessageBoxA(GetActiveWindow(),message,"Combustion Engine Model",
+                       MB_RETRYCANCEL | MB_ICONERROR)==IDRETRY;
+#else
+    return pfd::message("Combustion Engine Model",message,pfd::choice::retry_cancel,
+                        pfd::icon::error).result()==pfd::button::retry;
+#endif
+}
+
 std::optional<std::filesystem::path> chooseFile(bool save) {
 #ifdef _WIN32
     // Run on the window thread so the picker belongs to the fullscreen

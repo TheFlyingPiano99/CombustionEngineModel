@@ -302,7 +302,7 @@ void EngineScene::buildTruck(Mesh& mesh,const Car& t,Mesh& panes,bool portrait) 
     // Keep the installed drawing's cylinder arrangement and collector routes
     // even in the simplified under-bonnet mesh.
     if(t.engine) {
-        const auto layout=t.engine->getEngineLayout();
+        const auto layout=t.motorLayout;
         const auto point=[&](const LayoutPoint<float>& p){return motor({p[0],p[1],p[2]});};
         box(mesh,motor({}),{t.hasWinch() ? .36f : .18f,.118f,.11f},casting);
         for(const auto& c:layout->cylinders) {
@@ -314,7 +314,8 @@ void EngineScene::buildTruck(Mesh& mesh,const Car& t,Mesh& panes,bool portrait) 
         for(const auto& route:layout->pipes) {
             if(!isGasPipe(route.role) && route.role!=PipeRole::fuelSupply) continue;
             for(size_t j=1;j<route.path_m.size();++j)
-                bar(point(route.path_m[j-1]),point(route.path_m[j]),.5f*route.diameter_m,steel);
+                bar(point(route.path_m[j-1]),point(route.path_m[j]),
+                    .25f*(route.outerDiameterAt_m(j-1)+route.outerDiameterAt_m(j)),steel);
         }
     }
     for(int i=0;i<2;++i) {

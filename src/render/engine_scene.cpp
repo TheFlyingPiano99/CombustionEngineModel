@@ -600,7 +600,7 @@ namespace {
             const auto point = at(route.path_m[i]);
             if (points.empty() || Vector3DistanceSqr(points.back(), point) > 1e-10f) {
                 points.push_back(point);
-                radii.push_back(0.5f * route.diameterAt_m(i) * unitsPerMeter);
+                radii.push_back(0.5f * route.outerDiameterAt_m(i) * unitsPerMeter);
             }
         }
         if (points.size() < 2) {
@@ -2214,7 +2214,26 @@ namespace {
 }
 
 const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<float>& state,
-                                                       CFD_simulation* airflow,float frameSeconds) {
+                                                       CFD_simulation* airflow,float frameSeconds,bool drivingView,
+                                                       BuildTimes* times) {
+    using Clock=std::chrono::steady_clock;
+    auto last=times ? Clock::now() : Clock::time_point{};
+    const auto mark=[&](double BuildTimes::*field) {
+        if(!times) return;
+        const auto now=Clock::now();
+        times->*field=std::chrono::duration<double,std::milli>(now-last).count();
+        last=now;
+    };
+    if(times) *times={};
+    // In the chase camera, keep the building but avoid simulating and
+    // tessellating the stand's visual effects behind the driver.
+    const bool road=drivingView && truck.driving && !flightObserver && !planetOverview;
+    const auto outsideView=[&](Vector3 center,float radius_m) {
+        const auto delta=Vector3Subtract(center,observer);
+        return Vector3DotProduct(delta,trafficForward) <
+            trafficConeCos*Vector3Length(delta)-radius_m*unitsPerMeter;
+    };
+    const bool background=road && outsideView({},4.f);
     const float propellerDiameter_m = state.propellerDiameter_m > 0 ? state.propellerDiameter_m : 2.1f;
     if (!sampled || state.time_s < previous.time_s || !engineer
         || propellerDiameter_m != engineerPropellerDiameter_m || state.model != engineerModel) {
@@ -2239,6 +2258,9 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         seatedPipes.clear();
         if (state.layout) seatedPipes=state.layout->pipes;
         pipe_mesh::seatAll(seatedPipes,fuelRoutes,state);
+        shellMesh.clear();
+        outerPipes.clear();
+        outerWallTemperatures.clear();
         spray.clear();
         sprayDebt = {};
         liquidDashDistance_m.clear();
@@ -2322,16 +2344,18 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         syncedObstacleVersion = obstacleVersion;
     }
     if (sampled && state.time_s > previous.time_s) {
-        if (engineerEnabled) {
+        if (engineerEnabled && !background) {
             advanceAirflow(float(state.time_s - previous.time_s), airflow);
         } else if (airflow) {
             airflow->setBodyForces({});
             hallAir->setBodyForces({});
         }
-        advanceDust(float(state.time_s - previous.time_s), airflow);
-        advanceSmoke(float(state.time_s - previous.time_s), state, airflow);
-        if (flowDt > 0) advanceSpray(float(flowDt), state, airflow);
-        advanceHangar(float(state.time_s - previous.time_s), state, airflow);
+        if (!background) {
+            advanceDust(float(state.time_s - previous.time_s), airflow);
+            advanceSmoke(float(state.time_s - previous.time_s), state, airflow);
+            if (flowDt > 0) advanceSpray(float(flowDt), state, airflow);
+            advanceHangar(float(state.time_s - previous.time_s), state, airflow);
+        }
     }
     if (!sampled || state.time_s < previous.time_s || previous.model != state.model) {
         plumes = {};
@@ -2364,7 +2388,8 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
             own.smoke += response * (bank.smoke - own.smoke);
             own.flame += response * (flame - own.flame);
         }
-        advanceExhaust(float(dt), state, airflow);
+        if(!background) advanceExhaust(float(dt), state, airflow);
+        else exhaustLines.clear();
     }
     // The boat is advanced by the boat-control loop, which has its own clock
     // and may be running while the workshop state is paused.
@@ -2398,6 +2423,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     for(auto& cloud:waterSpray) cloud.advance(frameSeconds);
     if (planetOverview) {
         buildPlanetGlobe();
+        mark(&BuildTimes::terrain);
         shadowCasterStart = 0;
         propellerVertexStart = 0;
         hubVertexCount = 0;
@@ -2425,7 +2451,19 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     detailedWorkshop=detailed;
     // Keep the hangar silhouette and picking, but don't tessellate the
     // machinery, cables, cloth and particles inside it from across town.
-    workshopInterior=detailed && workshopDistance<Lighting::workshopShadow_m;
+    workshopInterior=!background && detailed && workshopDistance<Lighting::workshopShadow_m;
+    // The animation and cable solvers have already published their final
+    // pose for this frame. Build their independent buffers while preparing
+    // the stand and vehicles. Join both before exposing the new frame.
+    std::future<void> skin,services;
+    if(workshopInterior) {
+        if(engineerEnabled && rig)
+            skin=std::async(std::launch::async,[this] { buildCharacter(); });
+        services=std::async(std::launch::async,[this,&state] {
+            hangarServices.clear();
+            buildHangar(hangarServices,state);
+        });
+    }
     if(capturedLaunch!=boat.layout) {
         capturedLaunch=boat.layout;
         captures[boatCard-hangarCard].reset();
@@ -2433,10 +2471,13 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     }
     // Resolve the berth on the published shoreline before sampling the
     // launch's visibility, current, local depth or wake for this frame.
+    mark(&BuildTimes::setup);
     buildTerrain(frameSeconds);
+    mark(&BuildTimes::terrain);
     updateSlipway(state);
     advanceCrossings(frameSeconds);
     updateRoadTraffic(frameSeconds);
+    mark(&BuildTimes::roads);
     prepareHangarLaunch();
     const bool renderBoat=!launches[activeLaunch].waitingForBerth && boatInMeshRange(observer);
     if(renderBoat!=detailedBoat) selectedTerrain=~std::uint64_t{};
@@ -2452,6 +2493,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         translucentEngine.clear();
         xrayGlassMesh.clear();
     }
+    mark(&BuildTimes::machinery);
     // Keep waves, precipitation and live weather on real time. Scrubbing
     // the sky must not step the boat simulation by several hours.
     std::optional<workshop::Breeze> measured;
@@ -2467,18 +2509,29 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         if(d.meters>0) boat.water.setDepth(d.meters);
     }
     boatStart = vertices.size();
-    buildLaunches(vertices);
+    // Only cull a solitary docked launch. Moving boats, tow lines and
+    // the dock still participate in the world independently of the view.
+    if(!road || launches.size()!=1 || !boat.layout || boat.aboard || boat.adrift || boat.tow ||
+       boat.rig.winch.connected() || !outsideView(boatPosition(),12.f))
+        buildLaunches(vertices);
     boatEnd = vertices.size();
     buildMoorings(vertices);
+    mark(&BuildTimes::boats);
     buildTrucks(vertices);
+    mark(&BuildTimes::trucks);
     buildTraffic();
+    mark(&BuildTimes::traffic);
     const bool renderTruck=detailedTruck;
     hangarStart=vertices.size();
-    if (workshopInterior) buildHangar(vertices, state);
-    else if(detailedWorkshop) {
+    if(detailedWorkshop) {
         vertices.insert(vertices.end(),hangarStatic.begin(),hangarStatic.end());
         wallPlateMesh(vertices,plates);
+        if(services.valid()) {
+            services.get();
+            vertices.insert(vertices.end(),hangarServices.begin(),hangarServices.end());
+        }
     }
+    mark(&BuildTimes::hangar);
     propellerVertexStart = vertices.size();
     if (workshopInterior) getMovingPartTransforms(state, partTransforms);
     for (auto vertex : propellerVertices) {
@@ -2496,7 +2549,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         if (clothSkirt) {
             buildSkirt();
         }
-        buildCharacter();
+        skin.get();
     } else {
         buildEngineer();
     }
@@ -2525,7 +2578,9 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     sortedGlassStart = vertices.size();
     vertices.insert(vertices.end(),truckGlass.begin(),truckGlass.end());
     vertices.insert(vertices.end(), xrayGlassMesh.begin(), xrayGlassMesh.end());
+    mark(&BuildTimes::effects);
     updateLighting(state);
+    mark(&BuildTimes::lighting);
     return vertices;
 }
 
@@ -3226,7 +3281,9 @@ void EngineScene::submitTerrain(float elapsed,TerrainJob job) try {
     }
     b.terrainMeshDirty=true;
     terrainMeshDirty=buildingsDirty=false;
-    terrainWork=std::async(std::launch::async,[&b,elapsed] {
+    std::shared_ptr<const std::vector<Instance>> forest;
+    if(job==TerrainJob::buildings && trafficRoads) forest=trees;
+    terrainWork=std::async(std::launch::async,[&b,elapsed,forest=std::move(forest)] {
         if(b.terrainJob==TerrainJob::bridges) {
             for(auto& batch:b.bridges) batch.clear();
             b.buildBridges();
@@ -3236,6 +3293,8 @@ void EngineScene::submitTerrain(float elapsed,TerrainJob job) try {
             b.houses.clear();
             b.towers.clear();
             b.buildMapObjects(true);
+            if(!b.terrainCancel.stop_requested())
+                b.trafficScenery=forest ? b.buildTrafficScenery(*forest) : nullptr;
             return;
         }
         b.terrainMesh.clear();
@@ -3243,6 +3302,7 @@ void EngineScene::submitTerrain(float elapsed,TerrainJob job) try {
         b.waterSurface.advance(elapsed);
         b.buildTerrain(elapsed);
         if(b.terrainCancel.stop_requested()) return;
+        if(b.trafficRoads) b.trafficScenery=b.buildTrafficScenery(*b.trees);
         if(b.terrainLod==0 && b.lastRanges.trees_m>0 && !b.terrainMesh.empty()) {
             b.selectGrass({b.gridCenter.x,b.gridCenter.y,0},{},true);
             // Copy the multi-megabyte snapshot off the presentation thread.
@@ -3261,6 +3321,37 @@ void EngineScene::terrainJobFailed(const char* reason) {
     terrainElapsed=0;
     terrainMeshDirty=true;
     terrainRetry=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+}
+
+// A skyline delivery can change a distant neighbourhood without changing
+// the cached view. Compare generated data,
+// since neighbouring tiles can also affect the design of existing houses.
+void EngineScene::invalidateChangedBuildings(const EngineScene& next) {
+    if(selectedTerrain!=terrainGeneration) return;
+    const auto invalidate=[&](const BuildingPatch& patch) {
+        if(buildingPatchVisible(patch)) selectedTerrain=~std::uint64_t{};
+    };
+    const auto same=[](const auto& a,size_t i,const auto& b,size_t j,size_t n) {
+        return !n || std::memcmp(a.data()+i,b.data()+j,n*sizeof(Instance))==0;
+    };
+    // Both patch lists follow the same fixed skyline slot order. Check
+    // both sides on replacement, including an old patch leaving the view.
+    auto old=buildingPatches.begin();
+    for(const auto& p:next.buildingPatches) {
+        if(selectedTerrain!=terrainGeneration) return;
+        const auto slot=world::skylineSlot(p.key);
+        while(old!=buildingPatches.end() && world::skylineSlot(old->key)<slot)
+            invalidate(*old++);
+        if(old!=buildingPatches.end() && old->key==p.key) {
+            const auto& prior=*old++;
+            if(prior.houseCount==p.houseCount && prior.towerCount==p.towerCount &&
+               same(houses,prior.firstHouse,next.houses,p.firstHouse,p.houseCount) &&
+               same(towers,prior.firstTower,next.towers,p.firstTower,p.towerCount)) continue;
+            invalidate(prior);
+        }
+        invalidate(p);
+    }
+    while(old!=buildingPatches.end()) invalidate(*old++);
 }
 
 void EngineScene::publishTerrain() {
@@ -3282,13 +3373,14 @@ void EngineScene::publishTerrain() {
         b.flightShift=flightShift=FlightShift::none;
     }
     barrierCenter.reset();
-    selectedTerrain=~std::uint64_t{};
+    if(b.terrainJob==TerrainJob::buildings) invalidateChangedBuildings(b);
+    else selectedTerrain=~std::uint64_t{};
     if(b.terrainJob==TerrainJob::bridges) {
+        trafficScenery.reset();
         std::swap(bridges,b.bridges);
         std::swap(tracks,b.tracks);
         std::swap(streets,b.streets);
         trafficRoads=std::move(b.trafficRoads);
-        trafficScenery.reset();
         if(!streets.lines.empty() || !b.streets.lines.empty()) {
             gradeRoads();
             gradeRailways();
@@ -3304,7 +3396,7 @@ void EngineScene::publishTerrain() {
     std::swap(houses,b.houses);
     std::swap(towers,b.towers);
     std::swap(buildingPatches,b.buildingPatches);
-    trafficScenery.reset();
+    trafficScenery.swap(b.trafficScenery);
     generatedBuildings_m=b.generatedBuildings_m;
     if(b.terrainJob==TerrainJob::buildings) return;
     blendElapsed=0;
@@ -3469,8 +3561,8 @@ void EngineScene::buildTerrain(float frameSeconds) {
                         const float reach=innerCells*terrainSpacing+patch.radius;
                         if(std::abs(patch.center.x-gridCenter.x)>reach ||
                            std::abs(patch.center.y-gridCenter.y)>reach) continue;
-                        lift(std::span(trees).subspan(patch.first,patch.count));
-                        patch.updateBounds(trees);
+                        lift(std::span(*trees).subspan(patch.first,patch.count));
+                        patch.updateBounds(*trees);
                     }
                 }
                 // Only re-grade bridges when the changing relief reaches
@@ -3499,7 +3591,7 @@ void EngineScene::buildTerrain(float frameSeconds) {
     terrainFullRevision=++terrainGeneration;
     meshOrigin=terrainCenter;
     nativeTerrain.reset();
-    trees.clear();
+    trees->clear();
     treePatches.clear();
     buildingPatches.clear();
     houses.clear();
@@ -3991,7 +4083,11 @@ void EngineScene::buildMapObjects(bool buildingsOnly) {
                 if (p.x>(hall.aft_m-margin)*unitsPerMeter && p.x<(hall.fore_m+margin)*unitsPerMeter &&
                     std::abs(p.y)<(hall.halfWidth_m+margin)*unitsPerMeter) return;
             }
-            p.z=groundHeight(p,nullptr);
+            // A building stands on the rendered triangles. The smoother
+            // wheel surface varies with camera distance, changing otherwise
+            // identical footprints every time a skyline tile arrives.
+            const auto bed=house && nativeTerrain ? nativeTerrain->surface(p.x,p.y) : std::nullopt;
+            p.z=bed ? *bed : groundHeight(p,nullptr);
             // Choose from the measured target, not a transient height
             // while a late DEM is easing into the wheel-contact mesh.
             const float z=terrainSpline.sample((p.x-gridCenter.x)/terrainSpacing,
@@ -4037,7 +4133,7 @@ void EngineScene::buildMapObjects(bool buildingsOnly) {
                 // Integer atlas index and fractional tint share the old
                 // variation float, including on the distant card fast path.
                 const float identity=float(asset)+.05f+.9f*float((seed>>8)%101)/100;
-                trees.push_back({{p.x,p.y,p.z,float(seed%360)*DEG2RAD},
+                trees->push_back({{p.x,p.y,p.z,float(seed%360)*DEG2RAD},
                                  {h*form.width,h*form.width,h,identity}});
             }
         };
@@ -4062,7 +4158,7 @@ void EngineScene::buildMapObjects(bool buildingsOnly) {
             const auto mid=Vector3Lerp(Vector3Lerp(nw,ne,u),Vector3Lerp(sw,se,u),v);
             const float reach=(treeRadius+.75f*parentWidth*patch/side)*unitsPerMeter;
             if(Vector2DistanceSqr(center,{mid.x,mid.y})>reach*reach) continue;
-            const auto first=trees.size();
+            const auto first=trees->size();
             for (int y=by;y<by+patch;y+=2) for (int x=bx;x<bx+patch;x+=2) {
                 const auto bits=world::mixBits(seed+y*side+x);
                 const int px=x+int(bits&1), py=y+int((bits>>1)&1);
@@ -4084,9 +4180,9 @@ void EngineScene::buildMapObjects(bool buildingsOnly) {
                 if(bank<0 && (cover==world::MapTile::trees || Mud::gravelFraction(bank)<.5f))
                     place(tx/side,ty/side,nullptr,bits,foliage::ramp(-30,-11,bank));
             }
-            if (trees.size()==first) continue;
-            treePatches.push_back({first,trees.size()-first,{},0});
-            treePatches.back().updateBounds(trees);
+            if (trees->size()==first) continue;
+            treePatches.push_back({first,trees->size()-first,{},0});
+            treePatches.back().updateBounds(*trees);
         }
     }
 }
@@ -4121,6 +4217,22 @@ bool EngineScene::crownInView(const Instance& tree) const {
     return true;
 }
 
+bool EngineScene::buildingPatchVisible(const BuildingPatch& patch) const {
+    const float distance=Vector3Distance(lastEye,patch.center);
+    if(distance>std::min(buildingRadiusLimit(),lastRanges.buildingReach()*unitsPerMeter)+patch.radius)
+        return false;
+    const auto& outer=sun_shadow::levels.back();
+    const float margin=50*unitsPerMeter;
+    const float nearby=std::max(lastRanges.treeTransition()*unitsPerMeter,
+        std::hypot(outer.radius+margin,outer.halfDepth()+margin));
+    if(distance<=nearby+patch.radius) return true;
+    const float guard=patch.radius+3*unitsPerMeter+.06f*distance;
+    const auto p=patch.center;
+    for(const auto& plane:grassPlanes)
+        if(plane.x*p.x+plane.y*p.y+plane.z*p.z+plane.w < -guard) return false;
+    return true;
+}
+
 void EngineScene::selectScenery(Vector3 eye,view_settings::Scenery ranges,const Matrix* viewProjection) {
     // Detached flight may have prepared contacts at the spawn preview.
     // Don't alternate that cache with a suspended driver every frame.
@@ -4131,7 +4243,7 @@ void EngineScene::selectScenery(Vector3 eye,view_settings::Scenery ranges,const 
        !terrainGrid.empty() && terrainLod<2) {
         generatedTrees_m=ranges.trees_m;
         generatedBuildings_m=ranges.buildings_m;
-        trees.clear();
+        trees->clear();
         treePatches.clear();
         houses.clear();
         towers.clear();
@@ -4274,15 +4386,13 @@ void EngineScene::selectScenery(Vector3 eye,view_settings::Scenery ranges,const 
         const int slot=world::skylineSlot(patch.key);
         auto& arrival=arrivals[slot];
         if(arrival.key!=patch.key) arrival={patch.key,now};
-        const float distance=Vector3Distance(eye,patch.center);
-        if(distance>buildingRange+patch.radius ||
-           (viewProjection && distance>nearby+patch.radius && outside(patch.center,patch.radius,distance))) continue;
+        if(!buildingPatchVisible(patch)) continue;
         const int fade=viewProjection && now-arrival.time<std::chrono::milliseconds(650) ? slot+1 : 0;
         select(std::span(houses).subspan(patch.firstHouse,patch.houseCount),detailedHouse,houseCard,fade);
         select(std::span(towers).subspan(patch.firstTower,patch.towerCount),detailedTower,towerCard,fade);
     }
     // Keep potential casters in a prefix of the one instanced card draw.
-    const std::span<const Instance> forest(trees);
+    const std::span<const Instance> forest(*trees);
     for(const auto& patch:treePatches) if(patch.selection==TreeSelection::nearby)
         select(forest.subspan(patch.first,patch.count),solidTree,treeCard);
     auto& cards=batches[treeCard];
@@ -4642,7 +4752,7 @@ void EngineScene::getMovingPartTransforms(const EngineSceneState<float>& state, 
 void EngineScene::buildMesh(const EngineSceneState<float>& state, std::vector<EngineSceneVertex>& mesh,
                             std::vector<EngineSceneVertex>& translucent, std::vector<EngineSceneVertex>& glass,
                             std::vector<EngineSceneVertex>& moving,
-                            std::vector<MovingPart>& parts) const {
+                            std::vector<MovingPart>& parts) {
     const auto stand = test_stand::layout(state.model);
     const float time = float(std::fmod(state.time_s, 1000.0));
     const bool inside = xray;
@@ -4650,12 +4760,30 @@ void EngineScene::buildMesh(const EngineSceneState<float>& state, std::vector<En
     const auto outlets = exhaustOutlets(state);
     const std::size_t interiorStart = mesh.size();
     if (state.layout && !inside) {
-        shellParts(mesh, *state.layout);
+        if(shellMesh.empty()) shellParts(shellMesh,*state.layout);
+        mesh.insert(mesh.end(),shellMesh.begin(),shellMesh.end());
     }
     translucent.clear();
     glass.clear();
     if (state.pullStroke && (!inside || groups[Group::drive])) recoilStarter(mesh,*state.pullStroke);
-    exteriorParts(mesh, glass, state, outlets, groups, inside, seatedPipes);
+    if(inside) {
+        exteriorParts(mesh,glass,state,outlets,groups,true,seatedPipes);
+    } else {
+        // The layout determines the pipe routes. Only wall heat can
+        // change their exterior finish between builds of that layout.
+        bool rebuild=outerPipes.empty() || outerWallTemperatures.size()!=state.pipeGas.size();
+        outerWallTemperatures.resize(state.pipeGas.size());
+        for(std::size_t i=0;i<state.pipeGas.size();++i) {
+            const auto temp=state.pipeGas[i].wallTemperature_K;
+            rebuild |= outerWallTemperatures[i]!=temp;
+            outerWallTemperatures[i]=temp;
+        }
+        if(rebuild) {
+            outerPipes.clear();
+            exteriorParts(outerPipes,glass,state,outlets,groups,false,seatedPipes);
+        }
+        mesh.insert(mesh.end(),outerPipes.begin(),outerPipes.end());
+    }
     serviceParts(mesh, glass, state, liquidDashDistance_m, radiatorDashDistance_m, chargeTravel_m, inside, groups, seatedPipes);
     governorParts(mesh, state, governorDash_m, inside, groups);
     if (groups[Group::fuel] && fuelRoutes && state.fuelSupply) {
@@ -5381,7 +5509,7 @@ void EngineScene::refreshBarriers(Vector2 center,bool launch,bool spawning) {
                 species==foliage::baobab?.21f:species==foliage::coastRedwood?.10f:.07f),.07f,1.4f) : 0;
             barriers.push_back({p.x/u,p.y/u,(p.z+.5f*(s.z-depth))/u,std::cos(p.w),std::sin(p.w),
                                 trunk ? radius : s.x/u,trunk ? radius : s.y/u,.5f*(s.z+depth)/u,0,
-                                trunk ? unsigned(&item-trees.data())+1u : 0u});
+                                trunk ? unsigned(&item-trees->data())+1u : 0u});
         }
     };
     for(const auto& patch:buildingPatches) if(near(patch.center,patch.radius)) {
@@ -5389,7 +5517,7 @@ void EngineScene::refreshBarriers(Vector2 center,bool launch,bool spawning) {
         solids(std::span(towers).subspan(patch.firstTower,patch.towerCount));
     }
     for(const auto& patch:treePatches) if(near(patch.center,patch.radius))
-        solids(std::span(trees).subspan(patch.first,patch.count),true);
+        solids(std::span(*trees).subspan(patch.first,patch.count),true);
     staticBarrierCount=barriers.size();
     truckBarriers(center,launch || spawning);
 }
@@ -6324,7 +6452,8 @@ void EngineScene::teleportWorkshop(std::size_t index, const std::filesystem::pat
         if (!next) {
             auto fresh = std::make_unique<Berth>();
             if (!stockLaunch.empty()) fresh->launch.install(stockLaunch);
-            if (truck.engine && !stockLaunch.empty()) fresh->truck.install(stockLaunch.parent_path()/Car::stockDrawing);
+            if (truck.engine && !stockLaunch.empty())
+                fresh->truck.install(stockLaunch.parent_path()/Car::stockDrawing);
             next = std::move(fresh);
         }
         std::swap(boat,next->launch);
@@ -6442,7 +6571,7 @@ void EngineScene::resetTerrainFrame() {
     arrivals={};
     houses.clear();
     towers.clear();
-    trees.clear();
+    trees=std::make_shared<std::vector<Instance>>();
     treePatches.clear();
     for(auto& batch:bridges) batch.clear();
     rampPaint={};
@@ -7329,8 +7458,6 @@ void EngineScene::Lighting::addVehicle(VehicleLights rig) {
 #include "render/boat_lines.inl"
 
 void EngineScene::buildHangar(std::vector<EngineSceneVertex>& mesh, const EngineSceneState<float>& state) const {
-    mesh.insert(mesh.end(), hangarStatic.begin(), hangarStatic.end());
-    wallPlateMesh(mesh, plates);
     const auto [rotation, offset] = blockPose(state);
     const Vector3 engineUp = Vector3Transform({0, 0, 1}, rotation);
     if (!xray || xrayGroups[Group::electrics]) {

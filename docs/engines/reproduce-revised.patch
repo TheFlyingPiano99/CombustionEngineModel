@@ -1,0 +1,256 @@
+--- a/src/gas/duct.hpp
++++ b/src/gas/duct.hpp
+@@ -30,27 +30,19 @@
+ struct GasState {
+     T density, speed, pressure, kelvin, sound, gamma;
+     static GasState read(const Parcel<T>& parcel, T volume, T guess = T(300)) {
+-        const T m = parcel.mass();
+-        if (!(m > 0 && std::isfinite(m))) throw std::invalid_argument("Invalid gas inventory");
+-        const T speed = parcel.momentum_Ns/m;
+-        const auto state = Mixture<T>::recover(parcel.kg,parcel.energy_J/m-T(.5)*speed*speed,guess);
+-        return fromThermal(m,volume,speed,state);
++        return read(parcel,volume,guess,Mixture<T>(parcel.kg));
+     }
+     static GasState read(const Parcel<T>& parcel, T volume, T guess, const Mixture<T>& mix) {
+         const T m = parcel.mass(), speed = parcel.momentum_Ns/m;
+         if (!(m > 0 && std::isfinite(m))) throw std::invalid_argument("Invalid gas inventory");
+         const T temperature = mix.temperature(parcel.energy_J/m-T(.5)*speed*speed,guess);
+-        return fromThermal(m,volume,speed,{temperature,mix.cp(temperature),mix.R()});
+-    }
+-    T signal() const { return std::abs(speed)+sound; }
+-private:
+-    static GasState fromThermal(T m,T volume,T speed,typename Mixture<T>::ThermalState state) {
+-        const auto [temperature,cp,r] = state;
+-        const T gamma = cp/(cp-r);
+-        const T rt = r*temperature;
++        const T cp = mix.cp(temperature);
++        const T gamma = cp/(cp-mix.R());
++        const T rt = mix.R()*temperature;
+         if (!(rt > 0 && volume > 0)) throw std::invalid_argument("Gas volume needs a gas phase");
+         return {m/volume,speed,m/volume*rt,temperature,std::sqrt(gamma*rt),gamma};
+     }
++    T signal() const { return std::abs(speed)+sound; }
+ };
+ 
+ // Two neighboring crank samples, in the same order as the network cells.
+@@ -149,14 +141,6 @@
+         return std::abs(actual-expected) <= 8*std::numeric_limits<T>::epsilon()*expected;
+     }
+     struct Limits { T dt, wave; bool smooth; };
+-    template<class> friend class ExchangeNetwork;
+-    // Only the open section changes between the network CFL scan and fluxes.
+-    Limits prepared{};
+-    T prepareStep() { prepared = limits(); return prepared.dt; }
+-    void advancePrepared(T dt) {
+-        if (prepared.smooth) acousticStep(dt,prepared.wave);
+-        else step(dt);
+-    }
+     Limits limits() const {
+         T signal = 0, speed = 0;
+         T low = cells.front().gas.pressure, high = low;
+@@ -386,21 +370,17 @@
+         if (ends == Ends::periodic) {
+             flux.front() = flux.back() = face(cells.back(),cells.front(),area.front()*dt);
+         } else {
+-            // A mirrored pair cancels every flux except axial momentum.
+-            // Evaluate just that component of face(), in the same order.
+-            const auto boundary = [dt](const Cell& c,T area,T open,T sign) {
+-                const T pressure = c.gas.pressure*area*dt;
+-                if (open == 1) return pressure;
+-                const T speed = sign*c.gas.speed, wave = c.gas.signal();
+-                const T viscosity = std::min(wave,std::max(std::abs(speed),wave*T(.4))
+-                    + T(4)*std::abs(speed+speed));
+-                const T scale = T(.5)*(area*dt);
+-                const T advected = scale*(speed+viscosity)/c.volume*(sign*c.parcel.momentum_Ns);
+-                return std::lerp(advected+advected+scale*(2*c.gas.pressure),pressure,open);
++            auto ghost = [](Cell c) {
++                c.parcel.momentum_Ns *= -1;
++                c.gas.speed *= -1;
++                return c;
+             };
+-            flux.front() = flux.back() = {};
+-            flux.front().momentum_Ns = boundary(cells.front(),area.front(),open[0],-1);
+-            flux.back().momentum_Ns = boundary(cells.back(),area.back(),open[1],1);
++            flux.front() = face(ghost(cells.front()),cells.front(),area.front()*dt);
++            flux.back() = face(cells.back(),ghost(cells.back()),area.back()*dt);
++            flux.front().momentum_Ns = std::lerp(flux.front().momentum_Ns,
++                cells.front().gas.pressure*area.front()*dt,open[0]);
++            flux.back().momentum_Ns = std::lerp(flux.back().momentum_Ns,
++                cells.back().gas.pressure*area.back()*dt,open[1]);
+             wallImpulse += flux.front().momentum_Ns - flux.back().momentum_Ns;
+         }
+         for (std::size_t i = 0; i < cells.size(); ++i) {
+--- a/src/gas/exchange_network.hpp
++++ b/src/gas/exchange_network.hpp
+@@ -185,7 +185,7 @@
+         T elapsed = 0;
+         while (elapsed < duration) {
+             T dt = duration-elapsed;
+-            if (!phase) for (auto& duct : ducts) dt = std::min(dt,duct.prepareStep());
++            if (!phase) for (const auto& duct : ducts) dt = std::min(dt,duct.stableStep());
+             for (auto& n : nodes) { n.outgoing = n.activeArea = 0; n.net = {}; n.receivedFlux = false; }
+             for (auto& link : links) {
+                 link.last = {};
+@@ -245,8 +245,7 @@
+                 const T factor = donor.direction*up.speed < 0 ?
+                     1+(g-1)*up.speed*up.speed/(2*up.sound*up.sound) : T(1);
+                 const T p0 = reverse ? right : left;
+-                const T rho0 = up.density*(reverse ? T(1) : compression)*
+-                    (factor == 1 ? T(1) : std::pow(factor,T(1)/(g-1)));
++                const T rho0 = up.density*(reverse ? T(1) : compression)*std::pow(factor,T(1)/(g-1));
+                 const T critical = std::pow(2/(g+1),g/(g-1));
+                 const T ratio = std::max(critical,down/p0);
+                 const bool supersonic = donor.direction*up.speed <= -up.sound;
+@@ -290,7 +289,7 @@
+             if (!phase) {
+                 for (const auto& n : nodes) if (n.direction)
+                     ducts[n.duct].setOpenArea(n.direction > 0,n.activeArea);
+-                for (auto& duct : ducts) duct.advancePrepared(dt);
++                for (auto& duct : ducts) duct.advance(dt);
+             }
+             // The interior wave may supply or remove pressure head during
+             // this same interval. Include it before limiting the nozzle.
+--- a/src/gas/mixture_properties.hpp
++++ b/src/gas/mixture_properties.hpp
+@@ -4,7 +4,6 @@
+ #include <cmath>
+ #include <limits>
+ #include <stdexcept>
+-#include <type_traits>
+ 
+ namespace cycle {
+ enum Species : unsigned { nitrogen, oxygen, carbonDioxide, steam, isoOctane, heptane,
+@@ -18,7 +17,6 @@
+ struct SpeciesData {
+     double kg_kmol;
+     Coefficients low, high;
+-    double R = 8314.462618/kg_kmol;
+ };
+ inline constexpr SpeciesData species[] = {
+     {28.0134, {3.53100528,-1.23660987e-4,-5.02999437e-7,2.43530612e-9,-1.40881235e-12},
+@@ -50,9 +48,6 @@
+     static T integral(const Polynomial& c, T t) {
+         return t*(c[0]+t*(c[1]/2+t*(c[2]/3+t*(c[3]/4+t*c[4]/5))));
+     }
+-    static T heatCapacity(const Polynomial& c,T t) {
+-        return c[0]+t*(c[1]+t*(c[2]+t*(c[3]+t*c[4])));
+-    }
+     // NIST Shomate fits below the NASA7 interval, dry N2/O2 only.
+     // Use differences from 200 K so h and entropy retain their references.
+     enum class Property { cp, enthalpy, entropy };
+@@ -78,47 +73,37 @@
+ public:
+     static constexpr T minimum = T(200), maximum = T(6000);
+     T lowerLimit() const { return dryAir ? T(100) : minimum; }
+-private:
+-    template<bool lowOnly>
+-    explicit Mixture(const Masses<T>& mass, std::bool_constant<lowOnly>) {
++    explicit Mixture(const Masses<T>& mass) {
+         T sum{};
+         for (auto m : mass) {
+             if (!(m >= 0)) throw std::invalid_argument("Invalid species mass");
+             sum += m;
+         }
+         if (!(sum > 0 && std::isfinite(sum))) throw std::invalid_argument("No finite mixture mass");
+-        if constexpr (!lowOnly) {
+-            dryAir = std::all_of(mass.begin()+carbonDioxide,mass.end(),[](T m) { return m == 0; });
+-            if (dryAir) dryOxygenFraction = mass[oxygen]/sum;
+-        }
++        dryAir = std::all_of(mass.begin()+carbonDioxide,mass.end(),[](T m) { return m == 0; });
++        if (dryAir) dryOxygenFraction = mass[oxygen]/sum;
+         for (unsigned i = 0; i < liquidIsoOctane; ++i) {
+-            if (mass[i] == 0) continue;
+             const auto& data = detail::species[i];
+-            const T weight = mass[i]/sum*T(data.R);
++            const T weight = mass[i]/sum*T(8314.462618/data.kg_kmol);
+             gasConstant += weight;
+             for (unsigned j = 0; j < low.size(); ++j) {
+                 low[j] += weight*T(data.low[j]);
+-                if constexpr (!lowOnly) high[j] += weight*T(data.high[j]);
++                high[j] += weight*T(data.high[j]);
+             }
+         }
+-        const T liquid = mass[liquidIsoOctane]*2120 + mass[liquidHeptane]*2240;
+-        const T liquidCp = liquid == 0 ? T(0) : liquid/sum;
++        const T liquidCp = (mass[liquidIsoOctane]*2120 + mass[liquidHeptane]*2240)/sum;
+         low[0] += liquidCp;
+-        const T vapor = mass[isoOctane]*307000 + mass[heptane]*365000;
+-        const T vaporization = vapor == 0 ? T(0) : vapor/sum;
++        high[0] += liquidCp;
++        const T vaporization = (mass[isoOctane]*307000 + mass[heptane]*365000)/sum;
+         h0 = vaporization - integral(low, reference);
+-        if constexpr (!lowOnly) {
+-            high[0] += liquidCp;
+-            hSwitch = h0 + integral(low, split) - integral(high, split);
+-        }
++        hSwitch = h0 + integral(low, split) - integral(high, split);
+     }
+-public:
+-    explicit Mixture(const Masses<T>& mass) : Mixture(mass,std::false_type{}) {}
+     T R() const { return gasConstant; } // J/(kg K)
+     T cp(T t) const {
+         check(t);
+         if (t < minimum) return cold<Property::cp>(t);
+-        return heatCapacity(t < split ? low : high,t);
++        const auto& c = t < split ? low : high;
++        return c[0]+t*(c[1]+t*(c[2]+t*(c[3]+t*c[4])));
+     }
+     T cv(T t) const { return cp(t)-R(); }
+     T h(T t) const {
+@@ -147,32 +132,6 @@
+         if (a >= split) return part(high,a,b);
+         return part(low,a,split) + part(high,split,b);
+     }
+-    struct ThermalState { T kelvin, cp, gasConstant; };
+-    // Transport usually leaves a cell in the same polynomial interval.
+-    // Try the same Newton steps without building the unused hot branch.
+-    // Restart the fully bracketed solve on any excursion or near a bound.
+-    static ThermalState recover(const Masses<T>& mass, T energy, T guess) {
+-        if (guess > minimum && guess < split) {
+-            const Mixture mix(mass,std::true_type{});
+-            T t = guess, lo = minimum, hi = split;
+-            for (int i = 0; i < 6; ++i) {
+-                const T residual = mix.h0+integral(mix.low,t)-mix.R()*t-energy;
+-                const T cp = heatCapacity(mix.low,t);
+-                const T delta = residual/(cp-mix.R());
+-                if (std::abs(delta) <= T(8)*std::numeric_limits<T>::epsilon()*t) {
+-                    if (t > minimum+1 && t < split-1) return {t,cp,mix.R()};
+-                    break;
+-                }
+-                if (residual < 0) lo = t;
+-                else hi = t;
+-                t -= delta;
+-                if (!(t > lo && t < hi)) break;
+-            }
+-        }
+-        const Mixture mix(mass);
+-        const T t = mix.temperature(energy,guess);
+-        return {t,mix.cp(t),mix.R()};
+-    }
+     T temperature(T energy_J_kg, T guess = reference) const {
+         T lo = minimum, hi = maximum;
+         if (dryAir && energy_J_kg < u(minimum)) lo = lowerLimit();
+--- a/tests/engine_replay_tests.cpp
++++ b/tests/engine_replay_tests.cpp
+@@ -48,21 +48,9 @@
+         for (int k = (i == nitrogen || i == oxygen ? 100 : 200); k <= 6000; ++k) {
+             const T t = T(k);
+             const T recovered = mix.temperature(mix.u(t), T(4000));
+-            const T guess = k % 2 ? T(300) : T(950);
+-            const auto state = Mixture<T>::recover(masses,mix.u(t),guess);
+-            if (state.kelvin != mix.temperature(mix.u(t),guess) ||
+-                state.cp != mix.cp(state.kelvin) || state.gasConstant != mix.R())
+-                throw std::runtime_error("Transport state differs from bracketed inversion");
+             if (!(mix.cv(t) > 0 && std::abs(recovered-t) <= 32*std::numeric_limits<T>::epsilon()*t))
+                 throw std::runtime_error("Mixture property inversion failed for species " +
+                                          std::to_string(i) + " at " + std::to_string(k) + " K");
+-        }
+-        for (const T outside : {std::nextafter(mix.u(mix.lowerLimit()),-std::numeric_limits<T>::infinity()),
+-                                std::nextafter(mix.u(mix.maximum),std::numeric_limits<T>::infinity())}) {
+-            try {
+-                Mixture<T>::recover(masses,outside,T(300));
+-                throw std::runtime_error("Transport accepted energy outside the mixture range");
+-            } catch (const std::out_of_range&) {}
+         }
+     }
+     // Independent midpoint quadrature of the NIST heat capacities over

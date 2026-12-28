@@ -1,6 +1,7 @@
 #include "workshop/fishing_boat.hpp"
 #include "workshop/fishing_game.hpp"
 #include "editor/engine_document.hpp"
+#include "audio/vehicle_exhaust.hpp"
 #include <iostream>
 #include <map>
 
@@ -302,6 +303,40 @@ int main(int argc,char** argv) try {
     testWater();
     Boat b;
     auto d=engine_document::load<float>(argv[1]);
+    {
+        Boat launch;
+        launch.install(d);
+        require(launch.predictiveInstalled(),"Predictive launch installation");
+        launch.board();
+        const auto initialMass=launch.hull.mass;
+        for(int i=0;i<350;++i)
+            launch.advance(.02f,{.trim=i>=100?1.f:0.f,.pull=i==0});
+        std::cout<<"Predictive wet idle "<<launch.rpm<<" RPM, "<<launch.load.thrust<<" N"<<std::endl;
+        require(launch.rpm>500 && launch.load.wet>0 && launch.load.thrust>0 && launch.hull.mass<initialMass,
+                "Predictive launch must sustain wet idle after a cold pull");
+        std::vector<float> samples;
+        unsigned lost=0;
+        require(launch.audioFeed && launch.audioFeed->read(samples,2400,true,lost)==2400 &&
+                std::ranges::any_of(samples,[](float x){return std::isfinite(x) && std::abs(x)>1e-7f;}),
+                "Predictive launch must publish measured exhaust");
+        const float idle=launch.rpm;
+        const auto feed=launch.audioFeed;
+        auto draft=d;
+        draft.layout.incomplete=true;
+        bool rejected=false;
+        try { launch.install(draft); }
+        catch(const std::invalid_argument&) { rejected=true; }
+        require(rejected && launch.predictiveInstalled() && launch.rpm==idle &&
+                launch.ignition && launch.audioFeed==feed,
+                "A dismantled refit must leave the running launch and exhaust stream intact");
+        for(int i=0;i<80;++i) launch.advance(.02f,{.throttle=1.f});
+        require(launch.rpm>idle && launch.load.thrust>20,"Predictive launch must respond to throttle");
+        for(int i=0;i<100;++i) launch.advance(.02f,{.kill=true});
+        require(!launch.ignition && !launch.audioFeed && std::abs(launch.rpm)<idle,
+                "Predictive launch must coast down with ignition cut");
+        launch.install(d);
+        require(launch.predictiveInstalled() && launch.rpm==0,"Cold launch refit");
+    }
     testGrounding(d);
     testLaunchContacts(d);
     testSpray(d);
@@ -483,7 +518,7 @@ int main(int argc,char** argv) try {
         heavy.design.pistonMass_kg+=.5f;
         Boat refit;
         refit.install(heavy);
-        require(std::abs(refit.hull.mass-empty.mass-.5f*b.layout->cylinders.size())<.002f &&
+        require(refit.predictiveInstalled() && std::abs(refit.hull.mass-empty.mass-.5f*b.layout->cylinders.size())<.002f &&
                 refit.hull.cg.x<empty.cg.x && refit.hull.pitchInertia>empty.pitchInertia,
                 "A heavier stern motor must affect the launch at spawn, before any water steps");
         refit.install(d);
@@ -551,6 +586,12 @@ int main(int argc,char** argv) try {
     require(idle.throttle==0 && idle.load.wet==1 && idle.rpm>500 && idle.load.thrust>0 &&
             idle.load.thrust<22 && idle.groundSpeed()<.45f,"Idle must keep firing without strong thrust");
     require(idle.hull.mass<fullMass,"Fuel consumed by the marine engine must leave the boat's mass budget");
+    std::vector<float> exhaust;
+    unsigned lost=0;
+    require(idle.audioFeed && std::abs(idle.audioFeed->cycleRevolutions-1)<.001 &&
+            idle.audioFeed->read(exhaust,2400,true,lost)==2400 &&
+            std::ranges::any_of(exhaust,[](float x){return std::isfinite(x) && std::abs(x)>1e-7f;}),
+            "The launch must publish measured two-stroke exhaust flow");
     require(minRoll<0 && maxRollAtIdle>0 && maxRollAtIdle-minRoll<.2f &&
             idle.water.time>14,"Elastic engine twist and live CFD must take over after boarding");
     idle.leave();

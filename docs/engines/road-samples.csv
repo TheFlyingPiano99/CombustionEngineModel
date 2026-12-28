@@ -1,0 +1,7 @@
+"File","Cells","Ticks","BaseTicks","Peak_us","AllAtPeak","Busy_s"
+"rt-driving.csv","24","38532","0","500","True","8.868847"
+"rt-repeat.csv","24","39060","0","500","True","8.579042"
+"cont-live.csv","24","39192","0","500","True","8.472682"
+"cont-repeat.csv","24","38888","0","500","True","7.763743000000001"
+"cont-final.csv","24","39996","0","500","True","7.423468"
+"ground-before.csv","24","39224","0","500","True","8.005537"

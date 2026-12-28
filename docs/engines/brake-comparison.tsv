@@ -1,0 +1,12 @@
+model	drawing	unverified_inputs	quantity	unit	location	condition	window	prediction	ref_unit	ref_location	ref_condition	ref_window	reference	uncertainty	limit	signed_error	error_percent	use	status	source
+predictive	om352.xml	146	torque	N m	crank brake	full rack 1600 rpm	cycles 6-10	325.7507126	N m	crank brake	full rack 1600 rpm	unknown	363	NA	NA	-37.24928743	-10.26151169	calibration	calibration only	docs/engines/om352.md | Unimog 435 ratings
+predictive	om352.xml	146	power	kW	crank brake	full rack 1600 rpm	cycles 6-10	54.58005576	kW	crank brake	full rack 1600 rpm	unknown	NA	NA	NA	NA	NA	calibration	missing reference	unavailable
+predictive	om352.xml	146	fuel	kg/h	injection	full rack 1600 rpm	cycles 6-10	14.31229174	kg/h	injection	full rack 1600 rpm	unknown	NA	NA	NA	NA	NA	calibration	missing reference	unavailable
+predictive	om352.xml	146	absolute peak pressure	kPa	cylinder 1	full rack 1600 rpm	cycles 6-10	7883.085825	kPa	cylinder 1	full rack 1600 rpm	unknown	NA	NA	NA	NA	NA	calibration	missing reference	unavailable
+predictive	om352.xml	146	heat rate	kW	gas to liners	full rack 1600 rpm	cycles 6-10	33.01163105	kW	gas to liners	full rack 1600 rpm	unknown	NA	NA	NA	NA	NA	calibration	missing reference	unavailable
+predictive	om352.xml	146	torque	N m	crank brake	full rack 2800 rpm	cycles 6-10	157.9176382	N m	crank brake	full rack 2800 rpm	unknown	NA	NA	NA	NA	NA	calibration	missing reference	unavailable
+predictive	om352.xml	146	power	kW	crank brake	full rack 2800 rpm	cycles 6-10	46.30386994	kW	crank brake	full rack 2800 rpm	unknown	96	NA	NA	-49.69613006	-51.76680215	calibration	calibration only	docs/engines/om352.md | Unimog 435 ratings
+predictive	om352.xml	146	fuel	kg/h	injection	full rack 2800 rpm	cycles 6-10	21.48013445	kg/h	injection	full rack 2800 rpm	unknown	NA	NA	NA	NA	NA	calibration	missing reference	unavailable
+predictive	om352.xml	146	absolute peak pressure	kPa	cylinder 1	full rack 2800 rpm	cycles 6-10	5245.724541	kPa	cylinder 1	full rack 2800 rpm	unknown	NA	NA	NA	NA	NA	calibration	missing reference	unavailable
+predictive	om352.xml	146	heat rate	kW	gas to liners	full rack 2800 rpm	cycles 6-10	41.10523163	kW	gas to liners	full rack 2800 rpm	unknown	NA	NA	NA	NA	NA	calibration	missing reference	unavailable
+legacy stand record	packard-v1650-7.xml	560	power	kW	propeller	3000.5 rpm low gear	13-16 s after engagement	1121	kW	crank brake	3000 rpm sea level takeoff	unknown	1111	NA	NA	NA	NA	calibration	location mismatch	docs/engines/packard-v1650-7.md | USAAF figure 28
