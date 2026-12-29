@@ -7,7 +7,8 @@ the local cache or a working terrain connection. Allow 48 seconds after the
 first frame. The default uses a hidden Vulkan window. Keep the application
 focused during a visible run. Logs go to hangar-exit.csv and hangar-exit.err
 in the parent of the executable directory. Use -FullDetail to keep the
-configured scenery ranges at 100 percent throughout the route.
+configured scenery ranges at 100 percent throughout the route. The flight
+starts at local noon on 20 March 2026.
 .EXAMPLE
 ./tests/Test-HangarExit.ps1 -Visible
 .EXAMPLE

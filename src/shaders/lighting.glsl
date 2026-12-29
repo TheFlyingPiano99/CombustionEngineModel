@@ -26,7 +26,6 @@ layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
     vec2 pixelSize;         // inverse colour viewport extent
     float unit;
     int workshop;
-#ifndef FORWARD_CULL
     mat4 lampViewProjection;
     vec4 lampPosition;      // w: range
     vec4 lampColor;         // w: a shadow map texel
@@ -64,7 +63,6 @@ layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
     uvec4 tileMask;         // resident z11 and z13 slots
     CloudField globalClouds,regionalClouds;
     vec4 roadPatch;         // published LOD0 road mesh centre and slant radius
-#endif
 } lighting;
 
 #ifndef FORWARD_CULL
@@ -222,6 +220,8 @@ float shadowBox(vec2 pixel, float depth) {
                +textureLod(lampShadow,vec3((pixel+vec2( .5, .5))*t,depth),0.));
 }
 
+#endif // !FORWARD_CULL
+
 const float earth=6371.; // km
 const vec2 heights=vec2(8.,1.2);
 const vec3 molecules=vec3(.0058,.0135,.0331);
@@ -307,12 +307,47 @@ vec2 cloudPath(int layer,vec3 origin,vec3 ray,float limit,bool shade,float glow)
     return vec2(exp(-optical),sunlit);
 }
 
-float cloudTransmission(vec3 p) {
+float traceCloudTransmission(vec3 p) {
     if (all(lessThanEqual(lighting.clouds.xyz,vec3(0)))) return 1.;
     float clear=1.;
     for(int layer=0;layer<3 && clear>.005;layer++)
         clear*=cloudPath(layer,p/lighting.skyColor.w,lighting.source.xyz,36000.,false,0.).x;
     return clear;
+}
+
+// Incoming light rays below the cloud base share a path along the
+// direction of the light. Store the transmission on a world-fixed grid
+// at z=0. Only its origin moves, in whole cells, as the camera travels.
+const uint cloudSide=128u;
+const float cloudSpacing=8.;
+uint cloudOffset() {
+    return maskOffset(lighting.lightGrid.x+lighting.lightGrid.y+uint(lighting.lightForward.w),0u);
+}
+vec2 cloudFootprint(vec3 p) {
+    return (p.xy-p.z*lighting.source.xy/lighting.source.z)/(lighting.unit*cloudSpacing);
+}
+vec2 cloudCorner() {
+    return floor(cloudFootprint(lighting.lightEye.xyz))-vec2(cloudSide/2u);
+}
+#ifndef FORWARD_CULL
+float cloudTransmission(vec3 p) {
+    if(all(lessThanEqual(lighting.clouds.xyz,vec3(0)))) return 1.;
+    // At low solar angles, inside a cloud, and on distant terrain,
+    // retain per-fragment ray integration. Blend across the border.
+    if(lighting.source.z<=.12 || lighting.lightGrid.z==0u) return traceCloudTransmission(p);
+    vec2 cell=cloudFootprint(p)-cloudCorner();
+    vec2 margin=min(cell,vec2(cloudSide-1u)-cell);
+    float weight=smoothstep(0.,6.,min(margin.x,margin.y)) *
+        (1.-smoothstep(80.,160.,abs(p.z/lighting.unit))) * smoothstep(.12,.18,lighting.source.z);
+    if(weight<=0.) return traceCloudTransmission(p);
+    uvec2 lo=min(uvec2(floor(cell)),uvec2(cloudSide-2u));
+    uint i=cloudOffset()+lo.y*cloudSide+lo.x;
+    vec2 f=fract(cell);
+    float a=mix(uintBitsToFloat(masks[i]),uintBitsToFloat(masks[i+1u]),f.x);
+    float b=mix(uintBitsToFloat(masks[i+cloudSide]),uintBitsToFloat(masks[i+cloudSide+1u]),f.x);
+    float cached=mix(a,b,f.y);
+    if(weight>=1.) return cached;
+    return mix(traceCloudTransmission(p),cached,weight);
 }
 
 float sampleSun(int level,vec3 p,vec3 n,float softness) {

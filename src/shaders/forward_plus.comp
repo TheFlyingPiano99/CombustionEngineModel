@@ -12,6 +12,15 @@ shared uint occupied;
 
 void main() {
     uint slab=gl_WorkGroupID.x,block=gl_WorkGroupID.y,lane=gl_LocalInvocationID.x;
+    uint slabs=lighting.lightGrid.x+lighting.lightGrid.y+uint(lighting.lightForward.w);
+    if(slab>=slabs) {
+        if(block==0u) {
+            uint i=(slab-slabs)*32u+lane;
+            vec2 pos=cloudCorner()+vec2(i%cloudSide,i/cloudSide);
+            masks[cloudOffset()+i]=floatBitsToUint(traceCloudTransmission(vec3(pos*cloudSpacing*lighting.unit,0.)));
+        }
+        return;
+    }
     if(lane==0u) occupied=0u;
     barrier();
     uvec4 grid=lighting.lightGrid;

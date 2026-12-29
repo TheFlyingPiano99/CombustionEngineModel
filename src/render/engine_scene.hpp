@@ -500,10 +500,20 @@ public:
     struct BuildTimes {
         double setup{},terrain{},roads{},machinery{},boats{},trucks{},traffic{},hangar{},effects{},lighting{};
     };
+    // Vulkan retains the building and indexes the stand plume. Snapshot
+    // callers still receive a triangle list. Views expire at the next build.
+    struct WorkshopDraw {
+        std::span<const EngineSceneVertex> building;
+        std::uint64_t revision{};
+        std::size_t buildingFirst{};
+        std::span<const std::uint32_t> exhaustIndices;
+        std::size_t exhaustFirst{}, exhaustCount{};
+    };
     const std::vector<EngineSceneVertex>& build(const EngineSceneState<float>& state,
                                                 CFD_simulation* airflow = nullptr,
                                                 float frameSeconds = -1, // negative: immediate snapshot
-                                                bool drivingView = false, BuildTimes* times = nullptr);
+                                                bool drivingView = false, BuildTimes* times = nullptr,
+                                                WorkshopDraw* workshopDraw = nullptr);
     std::size_t getMeshVertexCount() const { return meshVertexCount; }
     std::size_t getDustVertexStart() const { return dustVertexStart; }
     std::size_t getPropellerVertexStart() const { return propellerVertexStart; }
@@ -810,7 +820,9 @@ private:
         std::array<float, 3> jet_m_s{};   // an exhaust outlet's gas leaving it, slowed by the air it mixes into
         float radius_m = 0;               // an exhaust outlet's bore
     };
-    void buildExhaust(std::span<const SmokeLine> lines, Matrix rotation=MatrixIdentity(), Vector3 origin={});
+    void buildExhaust(std::vector<EngineSceneVertex>& mesh,std::span<const SmokeLine> lines,
+                      Matrix rotation=MatrixIdentity(), Vector3 origin={},
+                      std::vector<std::uint32_t>* indices=nullptr) const;
     static constexpr float smokeLife_s = 3;          // in still air
     static constexpr float smokeFastFade_m_s = 6;    // at this air speed, smoke fades twice as fast
     static float smokeFadeRate(float speed_m_s) { return 1 + std::max(speed_m_s, 0.0f) / smokeFastFade_m_s; }
@@ -833,7 +845,8 @@ private:
     float engineerPropellerDiameter_m = 0;
     std::vector<EngineSceneVertex> vertices;
     // Local geometry, before applying this frame's elastic block motion.
-    std::vector<EngineSceneVertex> shellMesh,outerPipes,hangarServices;
+    std::vector<EngineSceneVertex> shellMesh,outerPipes,hangarServices,standExhaust;
+    std::vector<std::uint32_t> standIndices;
     std::vector<float> outerWallTemperatures;
     std::vector<EngineSceneVertex> propellerVertices;   // every moving part at rest, the propeller first
     std::vector<MovingPart> movingParts;
@@ -955,6 +968,7 @@ private:
     std::unique_ptr<CFD_simulation> hallAir;
     std::uint64_t hallAirFollows = 0;    // the instance of the stand's airflow whose propeller loads drive it
     std::vector<EngineSceneVertex> hangarStatic;
+    std::uint64_t hangarRevision = 0;
     Lighting lighting;
     std::size_t shadowCasterStart = 0;
     world::PlanetWorld planetWorld;

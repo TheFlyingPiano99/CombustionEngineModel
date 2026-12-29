@@ -373,7 +373,13 @@ struct VulkanEngineView::Impl {
     vk::UniqueSemaphore acquired;
     vk::UniqueFence finished;
     vk::UniqueDeviceMemory vertexMemory;
+    vk::UniqueDeviceMemory hallMemory;
+    vk::UniqueBuffer hallBuffer;
+    std::uint64_t hallRevision{};
+    vk::DeviceSize hallCapacity{};
     vk::UniqueBuffer vertexBuffer;
+    std::byte* vertexMapped=nullptr;
+    vk::DeviceSize vertexBegin=0,vertexEnd=0;
     vk::UniqueDeviceMemory terrainMemory;
     vk::UniqueBuffer terrainBuffer;
     vk::UniqueDeviceMemory modelMemory, modelIndexMemory, instanceMemory;
@@ -445,17 +451,20 @@ struct VulkanEngineView::Impl {
             if(!bits) {tickMs=-1;return;}
             tickMs=info.limits.timestampPeriod*1e-6;
             tickMask=~uint64_t{}>>(64-bits);
-            gpuTiming=device->createQueryPoolUnique({{},vk::QueryType::eTimestamp,7});
+            gpuTiming=device->createQueryPoolUnique({{},vk::QueryType::eTimestamp,10});
         }
         if(!timingPending) return;
         timingPending=false;
-        std::array<uint64_t,7> t{};
-        if(device->getQueryPoolResults(*gpuTiming,0,7,sizeof(t),t.data(),sizeof(t[0]),
+        std::array<uint64_t,10> t{};
+        if(device->getQueryPoolResults(*gpuTiming,0,uint32_t(t.size()),sizeof(t),t.data(),sizeof(t[0]),
                                        vk::QueryResultFlagBits::e64)!=vk::Result::eSuccess) return;
         if(engineBaseline) std::fprintf(stderr,"[gpu-ms] %llu %.4f %.4f %.4f %.4f %.4f %.4f\n",
             static_cast<unsigned long long>(presentedFrames),((t[1]-t[0])&tickMask)*tickMs,
             ((t[2]-t[1])&tickMask)*tickMs,((t[3]-t[2])&tickMask)*tickMs,
             ((t[4]-t[3])&tickMask)*tickMs,((t[5]-t[4])&tickMask)*tickMs,((t[6]-t[5])&tickMask)*tickMs);
+        if(engineBaseline) std::fprintf(stderr,"[exposure-ms] %llu %.4f %.4f %.4f %.4f\n",
+            static_cast<unsigned long long>(presentedFrames),((t[7]-t[5])&tickMask)*tickMs,
+            ((t[8]-t[7])&tickMask)*tickMs,((t[9]-t[8])&tickMask)*tickMs,((t[6]-t[9])&tickMask)*tickMs);
         for(size_t i=0;i<frameCosts.gpuMs.size();++i) frameCosts.gpuMs[i]+=((t[i+1]-t[i])&tickMask)*tickMs;
         ++frameCosts.samples;
     }
@@ -816,6 +825,8 @@ struct VulkanEngineView::Impl {
     bool engineBaseline=false;
     bool scriptedDriving=true;
     bool testHangarExit=false;
+    bool compareViews=false;
+    bool cyclePanels=false;
     bool fixedHangarDetail=false;
     bool liveEntry=false;
     double baselineTime=0;
@@ -1059,6 +1070,7 @@ struct VulkanEngineView::Impl {
         if(plantBake.valid()) plantBake.wait();
         if (device) {
             vkDeviceWaitIdle(*device);
+            if(vertexMapped) device->unmapMemory(*vertexMemory);
             if(plantMapped) device->unmapMemory(*plantStagingMemory);
         }
     }
@@ -1670,6 +1682,20 @@ struct VulkanEngineView::Impl {
             // Same world, chassis and engine paths as manual driving. Script
             // controls locally, without sending keys to a desktop window.
             baselineTime+=seconds;
+            if(cyclePanels && baselineTime<22) {
+                setAnchor(baselineTime<3 ? Anchor::engine : baselineTime<8 ? Anchor::console :
+                          baselineTime<13 ? Anchor::desk : baselineTime<18 ? Anchor::radio : Anchor::engine);
+            }
+            if(compareViews && baselineTime>=22) {
+                constexpr float u=test_stand::unitsPerMeter;
+                freeCamera=true;
+                freeEye=Vector3Scale({-203.48f,-13.88f,0},u);
+                freeEye.z=scene.terrainHeightAt(freeEye)+2.5f*u;
+                freeVelocity={};
+                freeForward=Vector3Normalize({1,.06f,-.12f});
+                scene.advanceUncontrolled(seconds,&freeEye);
+                return {};
+            }
             if(testHangarExit) {
                 // Sweep both doors twice, including a look back through the
                 // building. The scripted drive normally stops inside the bay.
@@ -1685,7 +1711,7 @@ struct VulkanEngineView::Impl {
                 return {};
             }
             scene.advanceUncontrolled(seconds,nullptr);
-            if (scriptedDriving && baselineTime>=(liveEntry ? 1 : 20)) {
+            if (scriptedDriving && !compareViews && baselineTime>=(liveEntry ? 1 : 20)) {
                 if (!scene.truck.driving) {
                     if (!scene.truck.engine) throw std::runtime_error("Missing benchmark truck");
                     if(liveEntry) {
@@ -2393,30 +2419,55 @@ struct VulkanEngineView::Impl {
             assemblyDesk->draw(chromeCanvas,chromeWidth,chromeHeight,plateAspect,plateReady);
             return;
         }
+        drawChrome(data,gui);
+    }
+
+    // Only the three physical instrument surfaces are pure CPU canvas
+    // work. Texture uploads and inventory resources stay behind the fence.
+    struct PanelState {
+        double due{};
+        bool selected{}, distant{}, dirty=true;
+        std::size_t first{}, count{};
+        unsigned refreshes{};
+    };
+    std::array<PanelState,3> panels{};
+    std::size_t panelBytes{},panelCopied{};
+    void buildPanels(const EngineDashboardData& data,GUI& gui) {
+        if(assemblyDesk) return;
         const auto active = freeCamera || browsing() ? std::nullopt : station();
         if (!scene.workshopDetailed() || (scene.truck.driving && !freeCamera && (!engineBaseline || liveEntry))) {
             consoleCanvas.vertices.clear();
             deskCanvas.vertices.clear();
             radioCanvas.vertices.clear();
         } else if (!mainMenu) {
-            consoleCanvas.start(workshop_ui::width, workshop_ui::height);
-            deskCanvas.start(workshop_ui::width, workshop_ui::height);
-            radioCanvas.start(workshop_ui::width, workshop_ui::height);
-            {
-                workshop_ui::Frame scope(radioCanvas, uiInput);
-                drawRadio();
+            const double now=glfwGetTime();
+            const bool distant=Vector3Length(rayEye)>EngineScene::Lighting::workshopShadow_m*test_stand::unitsPerMeter;
+            const std::array canvases{&consoleCanvas,&deskCanvas,&radioCanvas};
+            unsigned refreshed=0;
+            for(std::size_t i=0;i<panels.size();++i) {
+                auto& panel=panels[i];
+                auto& canvas=*canvases[i];
+                const bool selected=active==i;
+                // Clear focus on the very first passive frame, and repaint on approach.
+                if(!selected && !panel.selected && !canvas.vertices.empty() &&
+                   (distant || !panel.distant) && now<panel.due) continue;
+                panel.selected=selected;
+                panel.distant=distant;
+                panel.due=now+(distant ? .5 : i==0 ? .125 : .25);
+                panel.dirty=true;
+                ++panel.refreshes;
+                refreshed|=1u<<i;
+                canvas.start(workshop_ui::width, workshop_ui::height);
+                workshop_ui::Input passive;
+                workshop_ui::Frame scope(canvas,selected ? uiInput : passive);
+                if(i==2) drawRadio();
+                else gui.draw(data,i==1,selected);
             }
-            // The console and drafting desk are physical surfaces, not screen overlays.
-            workshop_ui::Input passive;
-            {
-                workshop_ui::Frame scope(consoleCanvas, active == 0 ? uiInput : passive);
-                gui.draw(data, false, active == 0);
-            }
-            {
-                workshop_ui::Frame scope(deskCanvas, active == 1 ? uiInput : passive);
-                gui.draw(data, true, active == 1);
-            }
+            if(cyclePanels && baselineTime<22)
+                std::fprintf(stderr,"[panel-cycle] %zu %u\n",active.value_or(3),refreshed);
         }
+    }
+    void drawChrome(const EngineDashboardData& data,GUI& gui) {
         chromeCanvas.start(chromeWidth, chromeHeight);
         workshop_ui::Frame scope(chromeCanvas, uiInput);
         using namespace workshop_ui;
@@ -2840,10 +2891,15 @@ struct VulkanEngineView::Impl {
             return;
         }
         device->waitIdle();
+        if(vertexMapped) device->unmapMemory(*vertexMemory);
+        vertexMapped=nullptr;
+        vertexBegin=vertexEnd=0;
         vertexBuffer.reset();
         vertexMemory.reset();
         vertexCapacity = std::max(bytes + bytes / 2, vk::DeviceSize(400'000 * sizeof(EngineSceneVertex)));
-        std::tie(vertexBuffer, vertexMemory) = hostBuffer(vertexCapacity, vk::BufferUsageFlagBits::eVertexBuffer,nullptr,true);
+        std::tie(vertexBuffer, vertexMemory) = hostBuffer(vertexCapacity,
+            vk::BufferUsageFlagBits::eVertexBuffer|vk::BufferUsageFlagBits::eIndexBuffer,nullptr,true);
+        vertexMapped=static_cast<std::byte*>(device->mapMemory(*vertexMemory,0,vertexCapacity));
     }
 
     void createBlurLayout() {
@@ -3285,11 +3341,15 @@ struct VulkanEngineView::Impl {
         device->unmapMemory(*dst.memory);
     }
 
-    void cullLights(const forward_plus::Grid& grid) {
+    static constexpr uint32_t cloudSamples=128*128; // lighting.glsl cloudSide
+    void cullLights(const LightingUniform& light) {
+        const auto& grid=light.clusters.grid;
         if(!grid.blocks) return;
         command->bindPipeline(vk::PipelineBindPoint::eCompute,*lightCullPipeline);
         command->bindDescriptorSets(vk::PipelineBindPoint::eCompute,*pipelineLayout,0,lightingSet,{});
-        command->dispatch(grid.slabs(),grid.blocks,1);
+        const auto c=light.clouds;
+        const bool shadows=light.source.z>.12f && (c.x>0 || c.y>0 || c.z>0);
+        command->dispatch(grid.slabs()+(shadows ? cloudSamples/32 : 0),grid.blocks,1);
         const vk::MemoryBarrier ready(vk::AccessFlagBits::eShaderWrite,vk::AccessFlagBits::eShaderRead);
         command->pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
                                  vk::PipelineStageFlagBits::eFragmentShader,{},ready,{},{});
@@ -3379,7 +3439,7 @@ struct VulkanEngineView::Impl {
                     {1.f/width,1.f/height},test_stand::unitsPerMeter,int32_t(scene.workshopVisible())};
         lightBuffer(vehicleBuffer,7,vehicleUniforms.size()*sizeof(VehicleUniform),vehicleUniforms.data());
         lightBuffer(lightSources,9,localLights.size()*sizeof(forward_plus::Light),localLights.data());
-        lightBuffer(lightMasks,10,u.clusters.grid.bytes());
+        lightBuffer(lightMasks,10,u.clusters.grid.bytes()+cloudSamples*sizeof(uint32_t));
         const auto& source = light.lightDirection;
         if(planetMode) {
             // The globe camera rotates in Earth-fixed axes, while its
@@ -3913,15 +3973,35 @@ struct VulkanEngineView::Impl {
             uiBuffer = std::move(buffer);
             uiMemory = std::move(memory);
             uiCapacity = bytes * 2;
+            for(auto& panel:panels) panel.dirty=true;
         }
         auto* destination = static_cast<workshop_ui::Vertex*>(device->mapMemory(*uiMemory, 0, bytes));
+        std::size_t first=0,index=0;
         for (const auto* vertices : {&consoleCanvas.vertices, &deskCanvas.vertices, &radioCanvas.vertices,
                                      &chromeCanvas.vertices, &printCanvas.vertices, &paperVertices}) {
-            if (vertices->empty()) continue;
-            std::memcpy(destination, vertices->data(), vertices->size() * sizeof(*destination));
-            destination += vertices->size();
+            const auto size=vertices->size()*sizeof(*destination);
+            bool copy=true;
+            if(index<panels.size()) {
+                auto& panel=panels[index];
+                // A changing earlier canvas may move even a retained panel.
+                copy=panel.dirty || panel.first!=first || panel.count!=vertices->size();
+                panel.first=first;
+                panel.count=vertices->size();
+                panel.dirty=false;
+                panelBytes+=size;
+                if(copy) panelCopied+=size;
+            }
+            if(size && copy) std::memcpy(destination+first,vertices->data(),size);
+            first+=vertices->size();
+            ++index;
         }
         device->unmapMemory(*uiMemory);
+        if(compareViews && presentedFrames%120==119) {
+            std::fprintf(stderr,"[panel-refresh] %u %u %u %zu %zu\n",panels[0].refreshes,panels[1].refreshes,
+                         panels[2].refreshes,panelCopied,panelBytes);
+            for(auto& panel:panels) panel.refreshes=0;
+            panelCopied=panelBytes=0;
+        }
     }
 
     inventory::Pose heldCompass() const {
@@ -4656,8 +4736,9 @@ struct VulkanEngineView::Impl {
                              1.f/std::hypot(1.f,diagonal));
         const auto positioned=timing ? glfwGetTime() : 0.;
         EngineScene::BuildTimes stages;
+        EngineScene::WorkshopDraw workshopDraw;
         const auto& vertices = scene.build(state, airflow,uiInput.seconds,
-            (!engineBaseline || liveEntry) && !freeCamera && !cameraMotion.moving(),timing ? &stages : nullptr);
+            (!engineBaseline || liveEntry) && !freeCamera && !cameraMotion.moving(),timing ? &stages : nullptr,&workshopDraw);
         const auto built=timing ? glfwGetTime() : 0.;
         const auto propellerStart = uint32_t(scene.getPropellerVertexStart());
         const auto meshCount = uint32_t(scene.getMeshVertexCount());
@@ -4769,12 +4850,31 @@ struct VulkanEngineView::Impl {
         previousState = state;
         havePreviousState = true;
         // Selection only writes CPU batches. Overlap it with the previous
-        // submission, keeping all mapped buffer writes behind the fence.
+        // submission, keeping writes to in-use ranges behind the fence.
         Matrix viewProjection;
         auto camera = cameraPush(viewProjection);
         const auto selectStart=timing ? glfwGetTime() : 0.;
         if(!planetMode) scene.selectScenery(rayEye,ranges,&viewProjection);
+        const auto streamStart=timing ? glfwGetTime() : 0.;
+        buildPanels(data,gui);
+        constexpr auto stride=sizeof(EngineSceneVertex);
+        static_assert(stride%sizeof(uint32_t)==0);
+        const auto indexStart=(vertices.size()+moving.size())*stride;
+        const auto indices=workshopDraw.exhaustIndices;
+        const auto bytes=indexStart+indices.size_bytes();
+        const auto sortedStart=uint32_t(scene.getSortedGlassStart());
+        // One graphics submission in flight. If the unused part of the
+        // coherent buffer fits the next frame, fill it while the GPU reads
+        // the other range. Large frames reuse the full allocation after
+        // the fence. No extra VRAM or second frame of input latency.
+        const vk::DeviceSize spare=bytes<=vertexBegin ? 0 : vertexEnd;
+        const bool early=bytes && bytes<=vertexCapacity-spare;
+        const vk::DeviceSize vertexOffset=early ? spare : 0;
+        if(early && sortedStart)
+            std::memcpy(vertexMapped+vertexOffset,vertices.data(),sortedStart*stride);
         const auto waitStart=timing ? glfwGetTime() : 0.;
+        if(compareViews && timing)
+            std::fprintf(stderr,"[stream-ms] %.4f %zu %d\n",1000*(waitStart-streamStart),bytes,int(early));
         // Keep processing close and focus events even when the previous
         // frame stalls. Never reset a pending fence or reuse its buffers.
         const auto waiting=[&] {
@@ -4828,7 +4928,7 @@ struct VulkanEngineView::Impl {
             uploadLeaves(data.paused ? 0.f : uiInput.seconds,{east,north});
         }
         const auto selected=timing ? glfwGetTime() : 0.;
-        const auto sceneryTime=(waitStart-selectStart)+(selected-selectionStart);
+        const auto sceneryTime=(streamStart-selectStart)+(selected-selectionStart);
         if(timing) {
             frameCosts.sceneMs+=1000*(built-start);
             frameCosts.waitMs+=1000*(waited-waitStart);
@@ -4874,10 +4974,23 @@ struct VulkanEngineView::Impl {
             gui.drawFrameStats();
         }
         uploadUi();
+        // The previous submission has retired. Footings and layout changes
+        // can invalidate the building even if its vertex count stays constant.
+        const auto hallCount=uint32_t(workshopDraw.building.size());
+        if(hallCount && (!hallBuffer || hallRevision!=workshopDraw.revision)) {
+            const auto size=hallCount*stride;
+            if(size>hallCapacity) {
+                std::tie(hallBuffer,hallMemory)=hostBuffer(size,vk::BufferUsageFlagBits::eVertexBuffer,nullptr,true);
+                hallCapacity=size;
+            }
+            std::memcpy(device->mapMemory(*hallMemory,0,size),workshopDraw.building.data(),size);
+            device->unmapMemory(*hallMemory);
+            hallRevision=workshopDraw.revision;
+            if(compareViews) std::fprintf(stderr,"[hall-upload] %zu\n",size);
+        }
         glassDrawOrder.clear();
         // Non-overlapping water cells need no per-frame triangle sort.
         // They are behind the workshop's transparent cutaway.
-        const auto sortedStart=uint32_t(scene.getSortedGlassStart());
         if (sortedStart < total) {
             const auto& vp = camera.viewProjection.v;
             const Vector3 forward{vp[3], vp[7], vp[11]};  // clip-space w is camera depth
@@ -4888,7 +5001,6 @@ struct VulkanEngineView::Impl {
             }
             std::ranges::sort(glassDrawOrder, std::ranges::greater{});
         }
-        constexpr auto stride = sizeof(EngineSceneVertex);
         // The previous frame fence has signalled. Reuse the terrain buffer
         // across frames instead of copying it through the moving scene mesh.
         const auto& terrain = scene.terrainVertices();
@@ -4992,20 +5104,19 @@ struct VulkanEngineView::Impl {
             device->unmapMemory(*terrainMemory);
             uploadedTerrain = scene.terrainRevision();
         }
-        const auto bytes = (vertices.size() + moving.size()) * stride;
         // Away from the dock in clear weather only the cached terrain may
         // remain. Vulkan does not permit a zero-length memory mapping.
         if (bytes) {
             ensureVertexCapacity(bytes);
-            auto* vertexData = static_cast<std::byte*>(device->mapMemory(*vertexMemory, 0, bytes));
-            if (sortedStart) std::memcpy(vertexData, vertices.data(), sortedStart * stride);
+            auto* vertexData=vertexMapped+vertexOffset;
+            if (!early && sortedStart) std::memcpy(vertexData, vertices.data(), sortedStart * stride);
             auto* glassData = vertexData + sortedStart * stride;
             for (const auto& entry : glassDrawOrder) {
                 std::memcpy(glassData, vertices.data() + entry.second, 3 * stride);
                 glassData += 3 * stride;
             }
             if (!moving.empty()) std::memcpy(vertexData + vertices.size() * stride, moving.data(), moving.size() * stride);
-            device->unmapMemory(*vertexMemory);
+            if (!indices.empty()) std::memcpy(vertexData+indexStart,indices.data(),indices.size_bytes());
         }
         if (blurring) {
             const auto momentBytes = moments.size() * sizeof(PropellerMoment);
@@ -5052,11 +5163,14 @@ struct VulkanEngineView::Impl {
                 command->writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,*gpuTiming,slot);
         };
         if(timing && gpuTiming) {
-            command->resetQueryPool(*gpuTiming,0,7);
+            command->resetQueryPool(*gpuTiming,0,10);
             timestamp(0);
         }
         if(markPass) markPass(*command,&passNames[14]);
-        cullLights(lighting.clusters.grid);
+        cullLights(lighting);
+        if(compareViews && presentedFrames%120==0)
+            std::fprintf(stderr,"[view-light] up=%.3f layers=%.3f,%.3f,%.3f rotor=%u quality=%.2f\n",
+                lighting.source.z,lighting.clouds.x,lighting.clouds.y,lighting.clouds.z,samples.rotor,ranges.quality);
         timestamp(1);
         const auto canvasProjection=[](float w,float h) {
             return Matrix{2/w,0,0,-1, 0,-2/h,0,1, 0,0,0,0, 0,0,0,1};
@@ -5084,7 +5198,7 @@ struct VulkanEngineView::Impl {
             command->bindPipeline(vk::PipelineBindPoint::eGraphics,*shadowPipeline);
             command->setViewport(0,vk::Viewport{x,y,side,side,0,1});
             command->setScissor(0,vk::Rect2D{{int32_t(x),int32_t(y)},{uint32_t(side),uint32_t(side)}});
-            command->bindVertexBuffers(0,*vertexBuffer,vk::DeviceSize(0));
+            command->bindVertexBuffers(0,*vertexBuffer,vertexOffset);
             command->pushConstants(*pipelineLayout,cameraStages,0,sizeof(view),&view);
         };
         const auto shadowCharacter=[&](const CameraPush& view) {
@@ -5098,10 +5212,23 @@ struct VulkanEngineView::Impl {
                 command->drawIndexed(primitive.indexCount, 1, primitive.firstIndex, 0, 0);
             }
         };
+        // Preserve the original ordering in the color and shadow passes.
+        // All other ranges (vehicles, glass, exposure) are purely dynamic.
+        const auto drawWithHall=[&](uint32_t first,uint32_t end) {
+            if(hallCount) {
+                const auto splitAt=uint32_t(workshopDraw.buildingFirst);
+                if(splitAt>first) command->draw(splitAt-first,1,first,0);
+                command->bindVertexBuffers(0,*hallBuffer,vk::DeviceSize(0));
+                command->draw(hallCount,1,0,0);
+                command->bindVertexBuffers(0,*vertexBuffer,vertexOffset);
+                first=splitAt;
+            }
+            if(end>first) command->draw(end-first,1,first,0);
+        };
         if(lights.lampShadow>0) {
             shadowView(0,0,shadowMapSize,lampCamera);
             const auto casterStart = uint32_t(std::min<std::size_t>(scene.getShadowCasterStart(), meshCount));
-            command->draw(dustStart - casterStart, 1, casterStart, 0);
+            drawWithHall(casterStart,dustStart);
             shadowCharacter(lampCamera);
         }
         const auto drawGround=[&](uint32_t first,uint32_t count,bool surface=false,bool nearField=false) {
@@ -5167,7 +5294,7 @@ struct VulkanEngineView::Impl {
                 if(engine && scene.boatCasterStart()) command->draw(uint32_t(scene.boatCasterStart()),1,0,0);
                 const auto begin=uint32_t(scene.vehicleCasterEnd());
                 const auto stop=engine ? dustStart : propellerStart;
-                if(stop>begin) command->draw(stop-begin,1,begin,0);
+                drawWithHall(begin,stop);
             }
             shadowGround(p.y,beam.reach);
             drawScenery(&beamInstances);
@@ -5195,8 +5322,8 @@ struct VulkanEngineView::Impl {
             scene.vehicleCasters(casts,drawVehicles);
             const auto hallCenter=Vector3Lerp(lights.hallMin,lights.hallMax,.5f);
             const float hallRadius=Vector3Distance(lights.hallMax,hallCenter)+(hangar::Hall::slipRun_m+2)*unit; // slipway
-            if(propellerStart>hallStart && casts(hallCenter,hallRadius))
-                command->draw(propellerStart-hallStart,1,hallStart,0);
+            if((hallCount || propellerStart>hallStart) && casts(hallCenter,hallRadius))
+                drawWithHall(hallStart,propellerStart);
             // Only the finest tile needs individual engine and rotor parts.
             const bool detailed=i==0 && scene.workshopDetailed() && casts({},12*unit);
             if(detailed && boatStart) command->draw(boatStart,1,0,0);
@@ -5245,14 +5372,14 @@ struct VulkanEngineView::Impl {
         const auto drawWorld=[&](bool far) {
             command->bindPipeline(vk::PipelineBindPoint::eGraphics,*frame->pipeline);
             command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics,*pipelineLayout,0,lightingSet,{});
-            command->bindVertexBuffers(0,*vertexBuffer,vk::DeviceSize(0));
+            command->bindVertexBuffers(0,*vertexBuffer,vertexOffset);
             setRange(*pipelineLayout,far,!planetMode);
             if(far && scene.workshopDetailed() && Vector3Length(rayEye)+60*test_stand::unitsPerMeter<split) {
                 // A distant workshop shell can straddle the depth split.
                 const auto first=uint32_t(scene.boatCasterStart());
                 const auto end=std::max(scene.vehicleCasterStart(),scene.vehicleCasterEnd());
                 command->draw(uint32_t(end)-first,1,first,0);
-            } else if(!planetMode) command->draw(blurring ? propellerStart+solidRotor : meshCount,1,0,0);
+            } else if(!planetMode) drawWithHall(0,blurring ? propellerStart+solidRotor : meshCount);
             if(dustStart>meshCount) command->draw(dustStart-meshCount,1,meshCount,0);
             if(!far && markPass) markPass(*command,&passNames[7]);
             if(!planetMode && !terrain.empty()) {
@@ -5288,7 +5415,7 @@ struct VulkanEngineView::Impl {
                                       transparentClear}, vk::SubpassContents::eInline);
             const std::array glassSets{lightingSet, blurSet};
             command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *glassPipelineLayout, 0, glassSets, {});
-            command->bindVertexBuffers(0, *vertexBuffer, vk::DeviceSize(0));
+            command->bindVertexBuffers(0, *vertexBuffer, vertexOffset);
             command->bindPipeline(vk::PipelineBindPoint::eGraphics, *frame->glassPipeline);
             if(!planetMode) {
                 setRange(*glassPipelineLayout,true);
@@ -5351,7 +5478,7 @@ struct VulkanEngineView::Impl {
                                      halfWidth, blur.jitter, blur.seed, parts, blur.hasGlass};
             const std::array shotSets{propellerSet, lightingSet};
             command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *propellerPipelineLayout, 0, shotSets, {});
-            command->bindVertexBuffers(0, *vertexBuffer, vk::DeviceSize(0));
+            command->bindVertexBuffers(0, *vertexBuffer, vertexOffset);
             command->pushConstants(*propellerPipelineLayout, shotStages, 0, sizeof(shot), &shot);
             const vk::ClearAttachment depthClear(vk::ImageAspectFlagBits::eDepth, 0, vk::ClearDepthStencilValue(0, 0));
             const vk::ClearRect everywhere({{0, 0}, frame->extent}, 0, 1);
@@ -5369,10 +5496,17 @@ struct VulkanEngineView::Impl {
             }
             command->endRenderPass();
         };
+        const auto exposureStamp=[&](uint32_t slot) {
+            if(timing && gpuTiming)
+                command->writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,*gpuTiming,slot);
+        };
+        exposureStamp(7);
         drawExposure(*frame->internalFramebuffer, samples.internals, total + rotorVertices, internalVertices,
                      0, partCount, blur.internalHalfWidth);
+        exposureStamp(8);
         drawExposure(*frame->propellerFramebuffer, samples.rotor, total, rotorVertices,
                      samples.internals * partCount, 1, blur.halfWidth);
+        exposureStamp(9);
         // Resolve static and moving coverage together; the environmental effects retain their translucent pass.
         command->beginRenderPass({*frame->presentRenderPass, *frame->framebuffers[index], {{0, 0}, frame->extent}},
                                  vk::SubpassContents::eInline);
@@ -5385,7 +5519,7 @@ struct VulkanEngineView::Impl {
         const bool maskHub = blurring && !solidRotor;
         if (maskHub || glassStart > dustStart) {
             command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipelineLayout, 0, lightingSet, {});
-            command->bindVertexBuffers(0, *vertexBuffer, vk::DeviceSize(0));
+            command->bindVertexBuffers(0, *vertexBuffer, vertexOffset);
             setRange(*pipelineLayout,false);
             // The posed hub is a depth mask only. The blades remain transparent
             // to smoke at speed; a resolved rotor already wrote opaque depth.
@@ -5396,12 +5530,23 @@ struct VulkanEngineView::Impl {
         }
         if (glassStart > dustStart) {
             command->bindPipeline(vk::PipelineBindPoint::eGraphics, *frame->presentDustPipeline);
+            const auto drawParticles=[&] {
+                uint32_t first=dustStart;
+                if(!indices.empty()) {
+                    const auto plume=uint32_t(workshopDraw.exhaustFirst);
+                    if(plume>first) command->draw(plume-first,1,first,0);
+                    command->bindIndexBuffer(*vertexBuffer,vertexOffset+indexStart,vk::IndexType::eUint32);
+                    command->drawIndexed(uint32_t(indices.size()),1,0,int32_t(plume),0);
+                    first=plume+uint32_t(workshopDraw.exhaustCount);
+                }
+                if(glassStart>first) command->draw(glassStart-first,1,first,0);
+            };
             if(!planetMode) {
                 setRange(*pipelineLayout,true);
-                command->draw(glassStart-dustStart,1,dustStart,0);
+                drawParticles();
                 setRange(*pipelineLayout,false);
             }
-            command->draw(glassStart - dustStart, 1, dustStart, 0);
+            drawParticles();
         }
         const auto chromeTransform=canvasProjection(chromeWidth,chromeHeight);
         auto chromePipeline = *frame->chromePipeline;
@@ -5444,6 +5589,8 @@ struct VulkanEngineView::Impl {
         double submitted=0;
         try {
             queue.submit(submit, *finished);
+            vertexBegin=vertexOffset;
+            vertexEnd=vertexOffset+bytes;
             if(timing) submitted=glfwGetTime();
             presentation=queue.presentKHR(&present);
         } catch(...) { gpuFailure=std::current_exception(); }
@@ -5545,9 +5692,22 @@ VulkanEngineView::VulkanEngineView(const std::filesystem::path& avatarPath, std:
       impl(std::make_unique<Impl>(*display,*worldScene, engineBaseline)) {
     impl->scriptedDriving=scriptedDriving;
     if (engineBaseline) {
+        if(const auto* comparison=std::getenv("ENGINE_TEST_WORKSHOP_COMPARE")) {
+            impl->compareViews=true;
+            impl->cyclePanels=std::string_view(comparison)=="panels";
+            impl->fixedHangarDetail=true;
+        }
         if(const auto* flight=std::getenv("ENGINE_TEST_HANGAR_EXIT")) {
             impl->testHangarExit=true;
             impl->fixedHangarDetail=std::string_view(flight)=="full";
+        }
+        // Start visual comparisons at the same local noon, even on night runs.
+        // Advance normally afterwards so time-dependent scenery still runs.
+        if (visibleBenchmark || impl->testHangarExit) {
+            impl->scene.setLocalTime(world::LocalDateTime{std::chrono::year{2026}/3/20,12*60});
+            const auto time=impl->scene.localTime();
+            std::fprintf(stderr,"[test-clock] 2026-03-20 local_minute=%d offset_s=%d\n",
+                         time.minuteOfDay,time.offsetSeconds);
         }
         impl->mainMenu=false;
         impl->enteredWorkshop=true;

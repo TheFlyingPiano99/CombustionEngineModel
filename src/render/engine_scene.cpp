@@ -2215,7 +2215,8 @@ namespace {
 
 const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<float>& state,
                                                        CFD_simulation* airflow,float frameSeconds,bool drivingView,
-                                                       BuildTimes* times) {
+                                                       BuildTimes* times, WorkshopDraw* workshopDraw) {
+    if(workshopDraw) *workshopDraw={};
     using Clock=std::chrono::steady_clock;
     auto last=times ? Clock::now() : Clock::time_point{};
     const auto mark=[&](double BuildTimes::*field) {
@@ -2225,6 +2226,8 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         last=now;
     };
     if(times) *times={};
+    const auto sample=[&] { return times ? Clock::now() : Clock::time_point{}; };
+    const auto began=last;
     // In the chase camera, keep the building but avoid simulating and
     // tessellating the stand's visual effects behind the driver.
     const bool road=drivingView && truck.driving && !flightObserver && !planetOverview;
@@ -2233,7 +2236,11 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         return Vector3DotProduct(delta,trafficForward) <
             trafficConeCos*Vector3Length(delta)-radius_m*unitsPerMeter;
     };
-    const bool background=road && outsideView({},4.f);
+    // Outside the existing interior range no cloth, cables or stand
+    // particles will be drawn. Keep the engine and weather clocks live.
+    const float workshopDistance=Vector3Length(observer)/unitsPerMeter;
+    const bool background=(road && outsideView({},4.f)) ||
+        (frameSeconds>=0 && workshopDistance>=Lighting::workshopShadow_m);
     const float propellerDiameter_m = state.propellerDiameter_m > 0 ? state.propellerDiameter_m : 2.1f;
     if (!sampled || state.time_s < previous.time_s || !engineer
         || propellerDiameter_m != engineerPropellerDiameter_m || state.model != engineerModel) {
@@ -2343,6 +2350,9 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         syncedAirflow = airflow->getInstanceId();
         syncedObstacleVersion = obstacleVersion;
     }
+    const auto airflowStart=sample();
+    auto clothEnd=airflowStart;
+    std::future<void> cablesJob;
     if (sampled && state.time_s > previous.time_s) {
         if (engineerEnabled && !background) {
             advanceAirflow(float(state.time_s - previous.time_s), airflow);
@@ -2350,13 +2360,22 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
             airflow->setBodyForces({});
             hallAir->setBodyForces({});
         }
+        clothEnd=sample();
         if (!background) {
             advanceDust(float(state.time_s - previous.time_s), airflow);
             advanceSmoke(float(state.time_s - previous.time_s), state, airflow);
             if (flowDt > 0) advanceSpray(float(flowDt), state, airflow);
-            advanceHangar(float(state.time_s - previous.time_s), state, airflow);
+            // The rope and plate solver writes only workshop hardware.
+            // The plume integration below only needs engine and air data.
+            const float dt=float(state.time_s - previous.time_s);
+            if(airflow && frameSeconds>=0 && !exhaustLines.empty())
+                cablesJob=std::async(std::launch::async,[this,&state,dt,airflow] {
+                    advanceHangar(dt,state,airflow);
+                });
+            else advanceHangar(dt,state,airflow);
         }
     }
+    const auto cablesEnd=sample();
     if (!sampled || state.time_s < previous.time_s || previous.model != state.model) {
         plumes = {};
         outletPlumes.clear();
@@ -2400,6 +2419,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         advanceBoatExhaust(std::min(boat.time - boatExhaustTime, 0.1f));
         boatExhaustTime = boat.time;
     }
+    if(cablesJob.valid()) cablesJob.get();
     sampled = true;
     previous = state;
     vertices.clear();
@@ -2445,7 +2465,6 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     const bool visible = !sailingFrame && inRange({});
     if (renderWorkshop!=visible) terrainMeshDirty=true;
     renderWorkshop=visible;
-    const float workshopDistance=Vector3Length(observer)/unitsPerMeter;
     const bool detailed=visible && workshopDistance<objectRanges.buildingTransition();
     if (detailed!=detailedWorkshop) selectedTerrain=~std::uint64_t{};
     detailedWorkshop=detailed;
@@ -2462,6 +2481,13 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         services=std::async(std::launch::async,[this,&state] {
             hangarServices.clear();
             buildHangar(hangarServices,state);
+            // Both the rake and the exhaust use the same ring topology.
+            // Build a single indexed stream in their original blend order.
+            standExhaust.clear();
+            standIndices.clear();
+            buildSmoke();
+            if(!xray || xrayGroups[Group::gas])
+                buildExhaust(standExhaust,exhaustLines,MatrixIdentity(),{},&standIndices);
         });
     }
     if(capturedLaunch!=boat.layout) {
@@ -2472,6 +2498,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     // Resolve the berth on the published shoreline before sampling the
     // launch's visibility, current, local depth or wake for this frame.
     mark(&BuildTimes::setup);
+    const auto setupEnd=last;
     buildTerrain(frameSeconds);
     mark(&BuildTimes::terrain);
     updateSlipway(state);
@@ -2482,11 +2509,14 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     const bool renderBoat=!launches[activeLaunch].waitingForBerth && boatInMeshRange(observer);
     if(renderBoat!=detailedBoat) selectedTerrain=~std::uint64_t{};
     detailedBoat=renderBoat;
+    auto lampEnd=sample(),rotorEnd=lampEnd;
     if (workshopInterior) {
         // The lamp first: it casts no shadow of its own light.
         buildLamp(vertices, state);
+        lampEnd=sample();
         shadowCasterStart = vertices.size();
         hubVertexCount = buildPropeller(state, propellerVertices);
+        rotorEnd=sample();
         buildMesh(state, vertices, translucentEngine, xrayGlassMesh, propellerVertices, movingParts);
     } else {
         shadowCasterStart=hubVertexCount=0;
@@ -2494,6 +2524,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         xrayGlassMesh.clear();
     }
     mark(&BuildTimes::machinery);
+    const auto meshEnd=last;
     // Keep waves, precipitation and live weather on real time. Scrubbing
     // the sky must not step the boat simulation by several hours.
     std::optional<workshop::Breeze> measured;
@@ -2524,7 +2555,12 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     const bool renderTruck=detailedTruck;
     hangarStart=vertices.size();
     if(detailedWorkshop) {
-        vertices.insert(vertices.end(),hangarStatic.begin(),hangarStatic.end());
+        if(workshopDraw) {
+            workshopDraw->building=hangarStatic;
+            workshopDraw->revision=hangarRevision;
+            workshopDraw->buildingFirst=hangarStart;
+        }
+        else vertices.insert(vertices.end(),hangarStatic.begin(),hangarStatic.end());
         wallPlateMesh(vertices,plates);
         if(services.valid()) {
             services.get();
@@ -2532,6 +2568,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         }
     }
     mark(&BuildTimes::hangar);
+    const auto effectsStart=last;
     propellerVertexStart = vertices.size();
     if (workshopInterior) getMovingPartTransforms(state, partTransforms);
     for (auto vertex : propellerVertices) {
@@ -2543,6 +2580,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         vertices.push_back(vertex);
     }
     meshVertexCount = vertices.size();
+    const auto posed=sample();
     if (!workshopInterior || !engineerEnabled) {
         characterVertices.clear();
     } else if (rig) {
@@ -2554,17 +2592,25 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
         buildEngineer();
     }
     dustVertexStart = vertices.size();
+    const auto skinnedAt=sample();
     vertices.insert(vertices.end(), translucentEngine.begin(), translucentEngine.end());
     if (workshopInterior) {
         buildSpray();
         buildDust(state);
-        buildSmoke();
-        if (!xray || xrayGroups[Group::gas]) buildExhaust(exhaustLines);
+        if(workshopDraw) {
+            workshopDraw->exhaustIndices=standIndices;
+            workshopDraw->exhaustFirst=vertices.size();
+            workshopDraw->exhaustCount=standExhaust.size();
+            vertices.insert(vertices.end(),standExhaust.begin(),standExhaust.end());
+        } else {
+            // Mesh snapshots retain their public triangle-list layout.
+            for(auto index:standIndices) vertices.push_back(standExhaust[index]);
+        }
     }
     if (renderBoat && (!xray || xrayGroups[Group::gas]))
-        buildExhaust(boatExhaustLines,boat.rotation(),boatPosition());
+        buildExhaust(vertices,boatExhaustLines,boat.rotation(),boatPosition());
     if (!renderTruck || (truck.rpm==0 && truck.exhaust==0)) truckExhaustLines={};
-    else if (renderTruck && (!xray || xrayGroups[Group::gas])) buildExhaust(truckExhaustLines);
+    else if (renderTruck && (!xray || xrayGroups[Group::gas])) buildExhaust(vertices,truckExhaustLines);
     buildWeatherEffects();
     buildSplashes();
     glassVertexStart = vertices.size();
@@ -2579,6 +2625,13 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     vertices.insert(vertices.end(),truckGlass.begin(),truckGlass.end());
     vertices.insert(vertices.end(), xrayGlassMesh.begin(), xrayGlassMesh.end());
     mark(&BuildTimes::effects);
+    if(times && frameSeconds>=0 && std::getenv("ENGINE_TEST_WORKSHOP_COMPARE")) {
+        auto ms=[](auto end,auto start) {return std::chrono::duration<double,std::milli>(end-start).count();};
+        std::fprintf(stderr,"[workshop-ms] %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %zu %zu %zu %zu\n",
+            ms(airflowStart,began),ms(clothEnd,airflowStart),ms(cablesEnd,clothEnd),ms(setupEnd,cablesEnd),
+            ms(rotorEnd,lampEnd),ms(meshEnd,rotorEnd),ms(posed,effectsStart),ms(skinnedAt,posed),ms(last,skinnedAt),
+            boatStart,propellerVertexStart-hangarStart,meshVertexCount-propellerVertexStart,vertices.size()-dustVertexStart);
+    }
     updateLighting(state);
     mark(&BuildTimes::lighting);
     return vertices;
@@ -2824,7 +2877,7 @@ namespace {
         }
     };
 
-    void smokeTube(Mesh& mesh, const std::vector<SmokeNode>& nodes) {
+    void smokeTube(Mesh& mesh, const std::vector<SmokeNode>& nodes, std::vector<std::uint32_t>* indices=nullptr) {
         if (nodes.size() < 2) {
             return;
         }
@@ -2890,6 +2943,18 @@ namespace {
                 normal[k] = Vector3Add(Vector3Scale(radial, std::cos(angle)), Vector3Scale(tangent, std::sin(angle)));
                 ring[k] = Vector3Add(nodes[i].position, Vector3Scale(normal[k], radius));
             }
+            if(indices) {
+                // Retain the seam vertex and the original winding and blend
+                // order. Never link the first ring across a break in a plume.
+                const auto base=std::uint32_t(mesh.size());
+                for(int k=0;k<=sides;++k) mesh.push_back({ring[k],normal[k],material});
+                if(i>0) for(int k=0;k<sides;++k) {
+                    const auto b=base+k, a=b-(sides+1);
+                    indices->insert(indices->end(),{a,a+1,b+1,a,b+1,b});
+                }
+                previousDirection=direction;
+                continue;
+            }
             if (i > 0) {
                 const auto& ma = previousMaterial;
                 const auto& mb = material;
@@ -2909,7 +2974,8 @@ namespace {
         }
     }
 
-    void rakeSmokeTube(Mesh& mesh, const std::vector<SmokeNode>& run, float spacing, std::vector<SmokeNode>& samples) {
+    void rakeSmokeTube(Mesh& mesh, std::vector<std::uint32_t>& indices, const std::vector<SmokeNode>& run,
+                       float spacing, std::vector<SmokeNode>& samples) {
         if (run.size() < 2) {
             return;
         }
@@ -2921,11 +2987,11 @@ namespace {
             }
             samples.push_back(run[i]);
         }
-        smokeTube(mesh, samples);
+        smokeTube(mesh, samples,&indices);
     }
 
     void exhaustSmokeTube(Mesh& mesh, const std::vector<SmokeNode>& run, bool atNozzle, float spacing,
-                          std::vector<SmokeNode>& samples) {
+                          std::vector<SmokeNode>& samples,std::vector<std::uint32_t>* indices) {
         if (run.size() < 2) {
             return;
         }
@@ -2979,7 +3045,7 @@ namespace {
             }
             distance += span;
         }
-        smokeTube(mesh, samples);
+        smokeTube(mesh, samples,indices);
     }
 
     constexpr float smokeNozzleLength_m = 0.06f;
@@ -5279,7 +5345,7 @@ void EngineScene::buildSmoke() {
             const float gap = std::hypot(puff.position_m[0] - from[0], puff.position_m[1] - from[1],
                                          puff.position_m[2] - from[2]);
             if (!joined || gap >= breakLength) {
-                rakeSmokeTube(vertices, run, spacing, samples);
+                rakeSmokeTube(standExhaust, standIndices, run, spacing, samples);
                 run.clear();
             } else if (gap < minStep && !run.empty()) {
                 joined = puff.joinedToOlder;
@@ -5294,7 +5360,7 @@ void EngineScene::buildSmoke() {
             from = puff.position_m;
             joined = puff.joinedToOlder;
         }
-        rakeSmokeTube(vertices, run, spacing, samples);
+        rakeSmokeTube(standExhaust, standIndices, run, spacing, samples);
     }
 }
 
@@ -5955,7 +6021,8 @@ void EngineScene::advanceBoatExhaust(float dt) {
 
 // Each outlet's streakline as a smooth grey tube from the rim, swelling fast as the gas mixes into the air and
 // paling and fading as it thins.
-void EngineScene::buildExhaust(std::span<const SmokeLine> lines, Matrix rotation, Vector3 origin) {
+void EngineScene::buildExhaust(std::vector<EngineSceneVertex>& mesh,std::span<const SmokeLine> lines,
+                               Matrix rotation, Vector3 origin,std::vector<std::uint32_t>* indices) const {
     const float spacing = smokeCell_m * unitsPerMeter;
     const float breakLength = 24 * smokeCell_m;
     const auto world = [&](const std::array<float, 3>& p) {
@@ -5984,7 +6051,7 @@ void EngineScene::buildExhaust(std::span<const SmokeLine> lines, Matrix rotation
             const float gap = std::hypot(puff.position_m[0] - from[0], puff.position_m[1] - from[1],
                                          puff.position_m[2] - from[2]);
             if (!joined || gap >= breakLength) {
-                exhaustSmokeTube(vertices, run, atNozzle, spacing, samples);
+                exhaustSmokeTube(mesh, run, atNozzle, spacing, samples,indices);
                 run.clear();
                 atNozzle = false;
             }
@@ -5992,7 +6059,7 @@ void EngineScene::buildExhaust(std::span<const SmokeLine> lines, Matrix rotation
             from = puff.position_m;
             joined = puff.joinedToOlder;
         }
-        exhaustSmokeTube(vertices, run, atNozzle, spacing, samples);
+        exhaustSmokeTube(mesh, run, atNozzle, spacing, samples,indices);
     }
 }
 
@@ -7305,6 +7372,7 @@ void EngineScene::rebuildHangarMesh(const EngineSceneState<float>& state) {
     wallPlateMesh(hangarStatic,plates);
     capture(hangarCard,hangarStatic);
     hangarStatic.resize(size);
+    ++hangarRevision;
 }
 
 void EngineScene::resetCables(const EngineSceneState<float>& state, float propellerDiameter_m) {
@@ -7383,8 +7451,13 @@ void EngineScene::advanceHangar(float dt, const EngineSceneState<float>& state, 
         wind = [&sampler](hangar::Vec3 p) { return sampler.velocity(p); };
     }
     lamp.step(dt, wind, density);
-    const auto ground = [model = state.model, diameter = hangarDiameter_m](float x, float y) {
-        return hangar::groundHeight_m(model, diameter, x, y);
+    // The rope constraint loop visits every node 24 times per substep.
+    // The deck and floor stay fixed throughout all of those visits.
+    const auto stand=test_stand::layout(state.model);
+    const float deck=test_stand::deckHeight_m(state.model,hangarDiameter_m);
+    const auto ground = [&](float x, float y) {
+        return x>=stand.deckX_m[0] && x<=stand.deckX_m[1] && std::abs(y)<=stand.deckHalfWidth_m
+            ? deck : hall.floor_m;
     };
     for (auto& cable : cables) {
         cable.rope.step(dt, cableEngineEnd(state, cable.anchor_m), cable.far_m, ground, wind, density);

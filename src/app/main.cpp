@@ -1152,6 +1152,10 @@ int main(int argc, char** argv) {
         const bool hangarTest = baseline && std::getenv("ENGINE_TEST_HANGAR_EXIT") != nullptr;
         cycle::ScenePlayback<float> scenePlayback;
         bool injectedStall = false, recoveringFromStall = false;
+        const bool compareViews=baseline && std::getenv("ENGINE_TEST_WORKSHOP_COMPARE");
+        const bool aggregateOnly=compareViews && !avatarOptions.debugFps;
+        struct Window { double seconds=0; unsigned frames=0; };
+        std::array<Window,2> windows{};
         if (baseline) std::puts("baseline,wall_s,frame_ms,stand_sim_s,stand_skip_s,stand_backlog_s,"
             "stand_busy_s,stand_steps,stand_rpm,road_sim_s,road_skip_s,road_backlog_s,road_busy_s,"
             "road_steps,road_rpm,speed_m_s,driving,airflow_s,traffic,terrain_revision,audio_open,underruns,"
@@ -1971,7 +1975,24 @@ int main(int argc, char** argv) {
                     previousFrame=baselineStart=std::chrono::steady_clock::now();
                     continue;
                 }
-                std::printf("baseline,%.6f,%.3f,%.6f,%.6f,%.6f,%.6f,%llu,%.1f,%.6f,%.6f,%.6f,%.6f,"
+                if(compareViews) {
+                    for(unsigned i=0;i<2;++i) {
+                        const double begin=i ? 28. : 4.;
+                        if(wall>=begin && wall<begin+15.) {
+                            windows[i].seconds+=frameTime_s;
+                            ++windows[i].frames;
+                        }
+                    }
+                    if(wall>=44) {
+                        for(unsigned i=0;i<2;++i) {
+                            const auto& w=windows[i];
+                            std::fprintf(stderr,"[comparison] %s frames=%u seconds=%.4f fps=%.3f\n",
+                                i ? "outside" : "workshop",w.frames,w.seconds,w.seconds>0 ? w.frames/w.seconds : 0.);
+                        }
+                        break;
+                    }
+                }
+                if(!aggregateOnly) std::printf("baseline,%.6f,%.3f,%.6f,%.6f,%.6f,%.6f,%llu,%.1f,%.6f,%.6f,%.6f,%.6f,"
                             "%llu,%.1f,%.3f,%d,%.6f,%zu,%llu,%d,%llu,%.6f,%.0f,%d,%s,%.9f,%.9g,%.9g,%.9g,%.9g,%zu,"
                             "%llu,%llu,%llu,%llu,%.6f,%.6f,%s,%s,%.6f\n",
                     wall,1000*frameTime_s,stand.simulated_s,stand.skipped_s,stand.backlog_s,stand.busy_s,
