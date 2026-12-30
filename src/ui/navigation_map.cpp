@@ -1,3 +1,4 @@
+#include "common/paths.hpp"
 #include "ui/navigation_map.hpp"
 #include "ui/typeface.hpp"
 #include "ui/place_search.hpp"
@@ -23,7 +24,7 @@ Color blend(Color a,Color b,float t) {
 using workshop_ui::Typeface;
 struct Fonts {
     static std::vector<unsigned char> load(){
-        std::ifstream in(MAP_DATA_DIR "/NotoSans-SemiBold.ttf",std::ios::binary);
+        std::ifstream in(engine_paths::resources() / "assets/map/NotoSans-SemiBold.ttf",std::ios::binary);
         return {std::istreambuf_iterator<char>(in),{}};
     }
     std::vector<unsigned char> file=load();
@@ -42,7 +43,7 @@ struct Region {
     Feature label;
 };
 std::vector<Region> loadRegions() {
-    std::ifstream input(MAP_DATA_DIR "/regions.txt");
+    std::ifstream input(engine_paths::resources() / "assets/map/regions.txt");
     std::vector<Region> result;
     world::Geodetic location;
     std::string name;

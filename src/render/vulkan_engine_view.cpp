@@ -1,3 +1,4 @@
+#include "common/paths.hpp"
 #include "car/frame_pacing.hpp"
 #include "car/presentation_worker.hpp"
 #include "common/frame_monitor.hpp"
@@ -55,6 +56,9 @@
 namespace {
     struct GlfwSession {
         GlfwSession() {
+#ifdef __APPLE__
+            glfwInitVulkanLoader(vkGetInstanceProcAddr);
+#endif
             if (!glfwInit()) throw std::runtime_error("Could not initialize GLFW");
         }
         ~GlfwSession() { glfwTerminate(); }
@@ -71,16 +75,16 @@ namespace {
     }
 
     std::vector<uint32_t> readShader(const char* name) {
-        const std::string path = std::string(ENGINE_SHADER_DIR) + "/" + name;
+        const auto path = engine_paths::resources() / "shaders" / name;
         std::ifstream input(path, std::ios::binary | std::ios::ate);
         const std::streamoff size = input.tellg();
         if (size <= 0 || size % sizeof(uint32_t) != 0) {
-            throw std::runtime_error("Invalid Vulkan shader: " + path);
+            throw std::runtime_error("Invalid Vulkan shader: " + path.string());
         }
         std::vector<uint32_t> words(static_cast<std::size_t>(size) / sizeof(uint32_t));
         input.seekg(0);
         if (!input.read(reinterpret_cast<char*>(words.data()), size)) {
-            throw std::runtime_error("Could not read Vulkan shader: " + path);
+            throw std::runtime_error("Could not read Vulkan shader: " + path.string());
         }
         return words;
     }
@@ -299,7 +303,7 @@ struct VulkanEngineView::Impl {
         } catch(const std::exception& e) {
             std::fprintf(stderr,"[sky] Download failed, using packaged catalogue: %s\n",e.what());
         }
-        const auto catalog=world::stars::load(data,std::filesystem::path(ENGINE_SHADER_DIR)/"yale-v50.tsv",
+        const auto catalog=world::stars::load(data,(engine_paths::resources() / "assets/sky")/"yale-v50.tsv",
                                               std::chrono::system_clock::now());
         std::fprintf(stderr,"[sky] %zu catalogue stars, %zu online bytes\n",catalog.size(),data.size());
         return world::stars::Panorama(catalog);
@@ -918,16 +922,32 @@ struct VulkanEngineView::Impl {
         const bool diagnosticSupport=supports(instanceExtensions,props2);
         if(diagnosticSupport && !std::ranges::any_of(requested,[&](const char* n){return !std::strcmp(n,props2);}))
             requested.push_back(props2);
-        instance = vk::createInstanceUnique(vk::InstanceCreateInfo({}, &app, 0, nullptr,
+        vk::InstanceCreateFlags flags{};
+        if (supports(instanceExtensions, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)) {
+            requested.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+            flags |= vk::InstanceCreateFlagBits::eEnumeratePortabilityKHR;
+        }
+        instance = vk::createInstanceUnique(vk::InstanceCreateInfo(flags, &app, 0, nullptr,
                                             uint32_t(requested.size()), requested.data()));
         VkSurfaceKHR rawSurface{};
         check(vk::Result(glfwCreateWindowSurface(*instance, window.get(), nullptr, &rawSurface)), "Create Vulkan surface");
         surface = vk::UniqueSurfaceKHR(rawSurface, {*instance});
         // The first present-capable device on hybrid laptops is often
         // the display controller rather than the discrete renderer.
-        for (const auto candidate : instance->enumeratePhysicalDevices()) {
+        auto devices = instance->enumeratePhysicalDevices();
+        std::stable_sort(devices.begin(), devices.end(), [](auto a, auto b) {
+            const auto rank = [](auto device) {
+                switch (device.getProperties().deviceType) {
+                    case vk::PhysicalDeviceType::eDiscreteGpu: return 0;
+                    case vk::PhysicalDeviceType::eIntegratedGpu: return 1;
+                    case vk::PhysicalDeviceType::eCpu: return 3;
+                    default: return 2;
+                }
+            };
+            return rank(a) < rank(b);
+        });
+        for (const auto candidate : devices) {
             const auto info=candidate.getProperties();
-            if(info.deviceType!=vk::PhysicalDeviceType::eDiscreteGpu) continue;
             if(failed && (info.vendorID!=failed->vendorID || info.deviceID!=failed->deviceID ||
                           std::strcmp(info.deviceName,failed->deviceName))) continue;
             const auto extensions = candidate.enumerateDeviceExtensionProperties();
@@ -936,6 +956,8 @@ struct VulkanEngineView::Impl {
                 })) {
                 continue;
             }
+            if (candidate.getSurfaceFormatsKHR(*surface).empty() ||
+                candidate.getSurfacePresentModesKHR(*surface).empty()) continue;
             const auto families = candidate.getQueueFamilyProperties();
             for (uint32_t i = 0; i < families.size(); ++i) {
                 constexpr auto required=vk::QueueFlagBits::eGraphics | vk::QueueFlagBits::eCompute;
@@ -949,13 +971,15 @@ struct VulkanEngineView::Impl {
             if(adapter) break;
         }
         if (!adapter) {
-            throw std::runtime_error("No suitable dedicated Vulkan GPU for graphics, compute and presentation");
+            throw std::runtime_error("No Vulkan adapter with graphics, compute, presentation and swapchain support. Check the driver or use the OpenGL dashboard package.");
         }
         const float priority = 1;
         const vk::DeviceQueueCreateInfo queueInfo({}, queueFamily, 1, &priority);
         std::vector<const char*> deviceExtensions{VK_KHR_SWAPCHAIN_EXTENSION_NAME};
         const auto diagnostic=VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME;
         const auto extensionsAvailable=adapter.enumerateDeviceExtensionProperties();
+        if (supports(extensionsAvailable,"VK_KHR_portability_subset"))
+            deviceExtensions.push_back("VK_KHR_portability_subset");
         const bool checkpoints=diagnosticSupport && supports(extensionsAvailable,diagnostic);
         if(checkpoints) deviceExtensions.push_back(diagnostic);
         if(diagnosticSupport && supports(extensionsAvailable,VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) {
@@ -3141,8 +3165,10 @@ struct VulkanEngineView::Impl {
             vk::BufferUsageFlagBits::eIndexBuffer,geometry.indices.data(),true);
 
         const auto loadSky=[&](const char* name) {
-            const auto path=std::filesystem::path(ENGINE_SHADER_DIR)/name;
-            auto image=LoadImage(path.string().c_str());
+            const auto path=(engine_paths::resources() / "assets/sky")/name;
+            std::ifstream input(path, std::ios::binary);
+            const std::vector<unsigned char> bytes(std::istreambuf_iterator<char>{input}, {});
+            auto image=LoadImageFromMemory(".jpg",bytes.data(),int(bytes.size()));
             if (!image.data) throw std::runtime_error("Cannot load sky texture: "+path.string());
             ImageFormat(&image,PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
             auto texture=uploadTexture(image.width,image.height,image.data);

@@ -14,6 +14,10 @@
 #include <vector>
 #include <raylib.h>
 #include <raymath.h>
+#ifdef ENGINE_CHECK_OPENGL
+#define GLFW_INCLUDE_NONE
+#include <GLFW/glfw3.h>
+#endif
 #ifdef ENGINE_VULKAN_VIEW
 #include "ui/workshop_ui_bindings.hpp"
 #endif
@@ -792,6 +796,25 @@ GUI::GUI(int width, int height, const char* title) {
     if (windowOpen) {
         throw std::logic_error("Only one GUI window can be open at a time");
     }
+#ifdef ENGINE_CHECK_OPENGL
+    // raylib 5.5 enters rlgl even when GLFW initialization failed. Probe
+    // the same context first so an unsupported driver gives a useful error.
+    if (!glfwInit()) throw std::runtime_error("Cannot connect to the display. Start the dashboard in a graphical session.");
+    glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+#ifdef __APPLE__
+    glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
+#endif
+    auto* probe = glfwCreateWindow(16, 16, title, nullptr, nullptr);
+    if (!probe) {
+        glfwTerminate();
+        throw std::runtime_error("The dashboard requires an OpenGL 3.3 core graphics driver.");
+    }
+    glfwDestroyWindow(probe);
+    glfwDefaultWindowHints();
+#endif
     SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT | FLAG_VSYNC_HINT);
     SetTraceLogLevel(LOG_WARNING);
     InitWindow(width, height, title);

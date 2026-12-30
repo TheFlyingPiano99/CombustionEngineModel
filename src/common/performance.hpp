@@ -102,7 +102,8 @@ namespace performance {
                 auto dest = folder / (base + ".dyno");
                 for (int i = 1; std::filesystem::exists(dest); ++i)
                     dest = folder / (base + "_" + std::to_string(i) + ".dyno");
-                const auto temp = dest.string() + ".part";
+                auto temp = dest;
+                temp += ".part";
                 std::ofstream out;
                 out.exceptions(std::ios::failbit | std::ios::badbit);
                 out.open(temp, std::ios::noreplace);

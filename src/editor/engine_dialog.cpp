@@ -1,3 +1,4 @@
+#include "common/paths.hpp"
 #include "editor/engine_dialog.hpp"
 #include <algorithm>
 #include <array>
@@ -24,6 +25,8 @@ bool retrySimulation(const char* message) {
 }
 
 std::optional<std::filesystem::path> chooseFile(bool save) {
+    const auto directory = engine_paths::data() / "saves";
+    std::filesystem::create_directories(directory);
 #ifdef _WIN32
     // Run on the window thread so the picker belongs to the fullscreen
     // workshop. Let Windows append .xml *before* checking for overwrite.
@@ -34,6 +37,7 @@ std::optional<std::filesystem::path> chooseFile(bool save) {
     dialog.hwndOwner = GetActiveWindow();
     dialog.lpstrTitle = save ? L"Save engine configuration" : L"Load engine configuration";
     dialog.lpstrFilter = L"Engine configuration (*.xml)\0*.xml\0";
+    dialog.lpstrInitialDir = directory.c_str();
     dialog.lpstrFile = path.data();
     dialog.nMaxFile = DWORD(path.size());
     dialog.lpstrDefExt = L"xml";
@@ -45,13 +49,13 @@ std::optional<std::filesystem::path> chooseFile(bool save) {
 #else
     const std::vector<std::string> filter{"Engine configuration", "*.xml"};
     if (save) {
-        const auto chosen = pfd::save_file("Save engine configuration", "engine.xml", filter).result();
+        const auto chosen = pfd::save_file("Save engine configuration", (directory / "engine.xml").string(), filter).result();
         if (chosen.empty()) return {};
         auto path = std::filesystem::u8path(chosen);
         if (!path.has_extension()) path += ".xml";
         return path;
     }
-    const auto chosen = pfd::open_file("Load engine configuration", "", filter).result();
+    const auto chosen = pfd::open_file("Load engine configuration", directory.string(), filter).result();
     if (chosen.empty()) return {};
     return std::filesystem::u8path(chosen.front());
 #endif

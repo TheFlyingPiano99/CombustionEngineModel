@@ -1,3 +1,4 @@
+#include "common/paths.hpp"
 #include "ui/bible.hpp"
 #include "ui/place_search.hpp"
 #include "ui/typeface.hpp"
@@ -16,16 +17,7 @@ constexpr Color paper{249,239,213,255},ink{42,30,27,255},rubric{143,50,33,255},g
 constexpr size_t maxBytes=8*1024*1024;
 
 fs::path userDirectory() {
-#ifdef _WIN32
-    if(const auto* local=_wgetenv(L"LOCALAPPDATA");local && *local)
-        return fs::path(local)/"CombustionEngineModel"/"Bible";
-#else
-    if(const auto* data=std::getenv("XDG_DATA_HOME");data && *data)
-        return fs::path(data)/"CombustionEngineModel"/"Bible";
-    if(const auto* home=std::getenv("HOME");home && *home)
-        return fs::path(home)/".local/share/CombustionEngineModel/Bible";
-#endif
-    return {};
+    return engine_paths::data() / "Bible";
 }
 
 std::string readFile(const fs::path& path) {
@@ -88,7 +80,7 @@ int positive(std::string_view field) {
 }
 
 std::vector<unsigned char> fontFile() {
-    std::ifstream file(MAP_DATA_DIR "/CrimsonText-Regular.ttf",std::ios::binary);
+    std::ifstream file(engine_paths::resources() / "assets/book/CrimsonText-Regular.ttf",std::ios::binary);
     return {std::istreambuf_iterator<char>(file),{}};
 }
 

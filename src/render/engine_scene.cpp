@@ -1,3 +1,4 @@
+#include "common/paths.hpp"
 #include "electrical/workshop_power.hpp"
 #include "render/engine_scene.hpp"
 #include "car/traffic.hpp"
@@ -6142,15 +6143,8 @@ namespace {
     }
 }
 
-namespace {
-#ifdef ENGINE_CHARACTER_MODEL
-    const std::filesystem::path bundledAvatar{ENGINE_CHARACTER_MODEL};
-#else
-    const std::filesystem::path bundledAvatar;
-#endif
-}
-
 EngineScene::EngineScene(const std::filesystem::path& avatarPath, std::optional<bool> clothSkirt) {
+    const auto bundledAvatar = engine_paths::resources() / "assets/engineer_girl.vrm";
     const std::filesystem::path path = avatarPath.empty() ? bundledAvatar : avatarPath;
     if (path.empty()) {
         return;

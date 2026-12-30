@@ -1,3 +1,4 @@
+#include "common/paths.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -9,6 +10,7 @@
 #include <format>
 #include <limits>
 #include <fstream>
+#include <iostream>
 #include <memory>
 #include <numbers>
 #include <optional>
@@ -646,14 +648,8 @@ std::string displayName(const std::string& title, const std::filesystem::path& f
     return "AVATAR";
 }
 
-/*
-    The avatars the A key cycles through: every .vrm in the "avatars" folder next to the executable (created on
-    the first run so it is easy to find) and in the working directory's "avatars" folder, then the bundled sample,
-    the extra avatars the build downloaded and the one given on the command line. Rescanned on every swap, so
-    models dropped into the folder appear without a restart.
-*/
-std::vector<std::filesystem::path> findAvatars(const std::filesystem::path& executableDirectory,
-                                               const std::filesystem::path& commandLineAvatar) {
+// Rescan user avatars on each swap, followed by the bundled samples.
+std::vector<std::filesystem::path> findAvatars(const std::filesystem::path& commandLineAvatar) {
     std::vector<std::filesystem::path> avatars;
     const auto add = [&](const std::filesystem::path& path) {
         std::error_code error;
@@ -679,15 +675,9 @@ std::vector<std::filesystem::path> findAvatars(const std::filesystem::path& exec
         std::ranges::sort(found);
         std::ranges::for_each(found, add);
     };
-    scan(executableDirectory / "avatars");
-    scan(std::filesystem::current_path() / "avatars");
-#ifdef ENGINE_CHARACTER_MODEL
-    add(std::filesystem::u8path(ENGINE_CHARACTER_MODEL));
-#endif
-#ifdef ENGINE_AVATAR_DIR
-    // The extra avatars the build downloaded.
-    scan(std::filesystem::u8path(ENGINE_AVATAR_DIR));
-#endif
+    scan(engine_paths::data() / "avatars");
+    add(engine_paths::resources() / "assets/engineer_girl.vrm");
+    scan(engine_paths::resources() / "assets/avatars");
     add(commandLineAvatar);
     return avatars;
 }
@@ -709,7 +699,7 @@ int main(int argc, char** argv) {
 #endif
 #ifdef ENGINE_VULKAN_VIEW
         if (argc == 2 && std::string_view(argv[1]).starts_with("--engine-flight-rig")) {
-            const auto dir = std::filesystem::absolute(std::filesystem::u8path(argv[0])).parent_path()/"engines";
+            const auto dir = engine_paths::resources() / "engines";
             const std::string_view mode(argv[1]);
             if (mode == "--engine-flight-rig-single" || mode == "--engine-flight-rig-single-long")
                 return flight_rig::single(dir,mode.ends_with("-long"),decodeLocalMap);
@@ -726,15 +716,24 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--check-terrain-cache")
             return std::async(std::launch::async,checkTerrainCache).get();
 #endif
-        [[maybe_unused]] const auto avatarOptions = parseAvatarOptions(argc, argv);
         std::error_code pathError;
-        const auto executableDirectory =
-            std::filesystem::absolute(std::filesystem::u8path(argv[0]), pathError).parent_path();
+        const auto& resources = engine_paths::resources();
+        const auto userData = engine_paths::data();
+        const auto config = engine_paths::config();
+        if (argc == 2 && std::string_view(argv[1]) == "--check-install") {
+            engine_paths::checkResources();
+            std::cout << "resources=" << resources << "\ndata=" << userData << "\nconfig=" << config
+                      << "\ncache=" << engine_paths::cache() << '\n';
+            for (std::size_t i = 0; i < engine_document::stockNames.size(); ++i)
+                engine_document::loadStock(resources / "engines", i);
+            return 0;
+        }
+        [[maybe_unused]] const auto avatarOptions = parseAvatarOptions(argc, argv);
 #ifdef ENGINE_VULKAN_VIEW
         if (avatarOptions.checkRoadHost) {
             // Exercise the same cold installation in a hidden window, before starting any world streams.
             VulkanEngineView view(avatarOptions.avatar, avatarOptions.clothSkirt,
-                executableDirectory / "engines" / "canal-launch.xml", true);
+                resources / "engines" / "canal-launch.xml", true);
             const auto truck = view.baselineFrame();
             if (!truck.predictive || truck.roadSim_s != 0 ||
                 !(truck.fuel_kg > 0) || !truck.cells)
@@ -742,7 +741,7 @@ int main(int argc, char** argv) {
             std::printf("road_host,predictive,%zu,%.6f\n",
                         truck.cells,truck.roadSim_s);
             for(std::size_t i=0;i<engine_document::stockNames.size();++i) {
-                const auto drawing=engine_document::loadStock(executableDirectory/"engines",i);
+                const auto drawing=engine_document::loadStock(resources/"engines",i);
                 engine_editor::Panel panel(drawing.design,drawing.physical);
                 auto stand=createEngine(drawing,panel,1./48000);
                 std::printf("stand_host,%s,%s,%zu\n",engine_document::stockNames[i].data(),
@@ -751,13 +750,16 @@ int main(int argc, char** argv) {
             return 0;
         }
 #endif
-        std::filesystem::create_directories(executableDirectory / "avatars", pathError);
+        std::filesystem::create_directories(config, pathError);
+#ifdef ENGINE_VULKAN_VIEW
+        std::filesystem::create_directories(userData / "avatars", pathError);
+#endif
         const auto stockEngine = [&](std::size_t index) {
-            return engine_document::loadStock(executableDirectory / "engines", index);
+            return engine_document::loadStock(resources / "engines", index);
         };
         // The airflow runs on its own thread, following the engine's simulated time; a reset engine restarts
         // it from still air.
-        const auto preferencesPath = executableDirectory / "audio-settings.cfg";
+        const auto preferencesPath = config / "audio-settings.cfg";
         const bool baseline = avatarOptions.engineBaseline;
         auto preferences = baseline ? AudioPreferences{} : AudioPreferences::load(preferencesPath);
         if (baseline) {
@@ -800,7 +802,7 @@ int main(int argc, char** argv) {
         auto& failed = active.failed;
         engine = createEngine(profile, editor, samplePeriod_s,nullptr,baseline);
         auto airflow = createAirflow(profile, engine);
-        performance::Archive profiles(executableDirectory / "profiles");
+        performance::Archive profiles(userData / "profiles");
         engine.setAtmosphere(air);
         airflow->setAtmosphere(air);
         GUI gui;
@@ -812,12 +814,12 @@ int main(int argc, char** argv) {
         audio.setPropwashSoundEnabled(preferences.propwash);
         std::string status = audio.isPlaybackAvailable() ? "" : "No audio output device available, running silently";
 #ifdef ENGINE_VULKAN_VIEW
-        workshop_radio::Player radio(executableDirectory / "music");
+        workshop_radio::Player radio(userData / "music");
         // Chart and current workers belong to the view. Join them and the
         // terrain streams, before draining the shared disk cache.
         world::TerrainCache terrainCache;
         auto engineView = std::make_unique<VulkanEngineView>(avatarOptions.avatar, avatarOptions.clothSkirt,
-            executableDirectory / "engines" / "canal-launch.xml", baseline,
+            resources / "engines" / "canal-launch.xml", baseline,
             !avatarOptions.standOnly,avatarOptions.visibleBenchmark);
         engineView->setRoadSlopeLimit(avatarOptions.limitRoadSlope);
         if (avatarOptions.liveEntry) engineView->testLiveTruckEntry(avatarOptions.checkRecovery);
@@ -1052,7 +1054,7 @@ int main(int argc, char** argv) {
         engineView->restoreReceiver(preferences.powered,workshopPower,preferences.tuning);
         std::array<std::unique_ptr<workshops::Stand>,world::workshopLocations.size()> parked;
         const auto radioPath = [&](std::size_t site) {
-            return executableDirectory / ("radio-" + std::string(world::workshopLocation(site).id) + ".cfg");
+            return config / ("radio-" + std::string(world::workshopLocation(site).id) + ".cfg");
         };
         const auto saveAudio = [&] {
             if (baseline) return true;
@@ -1087,12 +1089,8 @@ int main(int argc, char** argv) {
         std::filesystem::path currentAvatar;
         {
             std::error_code error;
-#ifdef ENGINE_CHARACTER_MODEL
-            const std::filesystem::path startAvatar =
-                avatarOptions.avatar.empty() ? std::filesystem::u8path(ENGINE_CHARACTER_MODEL) : avatarOptions.avatar;
-#else
-            const std::filesystem::path startAvatar = avatarOptions.avatar;
-#endif
+            const auto startAvatar = avatarOptions.avatar.empty()
+                ? resources / "assets/engineer_girl.vrm" : avatarOptions.avatar;
             if (!startAvatar.empty()) {
                 currentAvatar = std::filesystem::weakly_canonical(startAvatar, error);
             }
@@ -1605,9 +1603,9 @@ int main(int argc, char** argv) {
                 engineView->restoreSelection(editor.relocate(*engine.getEngineLayout()));
             }
             if (input.avatarChange != 0) {
-                const auto avatars = findAvatars(executableDirectory, avatarOptions.avatar);
+                const auto avatars = findAvatars(avatarOptions.avatar);
                 if (avatars.empty()) {
-                    status = "No .vrm avatars found - put some into " + (executableDirectory / "avatars").string();
+                    status = "No .vrm avatars found - put some into " + (userData / "avatars").string();
                 } else {
                     // The one after (or before) the current avatar, wrapping round
                     const auto current = std::ranges::find(avatars, currentAvatar);

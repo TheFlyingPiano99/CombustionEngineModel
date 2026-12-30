@@ -1,0 +1,5 @@
+# Copy non-system runtime libraries and rewrite their install names before signing.
+include(BundleUtilities)
+set(bundle "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/CombustionEngineModel.app")
+fixup_bundle("${bundle}" "" "@molten_dir@")
+execute_process(COMMAND codesign --force --deep --sign - "${bundle}" COMMAND_ERROR_IS_FATAL ANY)

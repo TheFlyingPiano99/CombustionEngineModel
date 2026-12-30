@@ -3,6 +3,7 @@
 #include "world/water_flow.hpp"
 #include "world/weather_service.hpp"
 #include <atomic>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 
@@ -441,6 +442,21 @@ int main() try {
     recovery();
     weatherRecovery();
     flowRecovery();
+
+    Temporary temp;
+    const auto custom = temp.root / "custom cache";
+#ifdef _WIN32
+    require(_wputenv_s(L"ENGINE_CACHE_DIR", custom.c_str()) == 0, "set cache override");
+#else
+    require(setenv("ENGINE_CACHE_DIR", custom.c_str(), 1) == 0, "set cache override");
+#endif
+    require(TerrainCache::directory() == custom, "use exact cache override");
+    {
+        TerrainCache cache;
+        require(cache.enqueue(a, data), "cache write with override");
+    }
+    require(fs::is_regular_file(custom / "terrain-v1.sqlite"), "write under cache override");
+    require(TerrainCache{}.read(keys[0]) == *data[0], "reopen custom cache");
     return 0;
 } catch(const std::exception& e) {
     std::cerr<<e.what()<<'\n';

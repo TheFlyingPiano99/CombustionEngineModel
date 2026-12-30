@@ -1,3 +1,4 @@
+#include "common/paths.hpp"
 #include "audio/workshop_radio.hpp"
 #include "audio/dialogue_voice.hpp"
 #include "audio/radio_stream.hpp"
@@ -127,7 +128,7 @@ namespace workshop_radio {
             std::size_t cursor = 0;
             bool wasOn = false, playing = false, wasLive = false, wasFM = false;
             auto lastState = RadioStream::State::off;
-            const auto ambient = directory.parent_path() / "ambience";
+            const auto ambient = engine_paths::resources() / "assets/ambience";
             Ambience harbor(ambient / "harbor.mp3", .058f), shop(ambient / "metalshop.mp3", .032f);
             static_assert(Receiver::sampleRate==tire_audio::sampleRate);
             tire_audio::Mixer tires(ambient / "tires",decode);

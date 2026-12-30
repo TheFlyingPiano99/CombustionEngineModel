@@ -1,0 +1,111 @@
+name: Release packages
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Numeric release version (major.minor.patch)
+        required: true
+        default: '0.1.0'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        edition: [workshop, dashboard]
+        host:
+          - { name: debian13, runner: ubuntu-24.04, image: 'debian:13' }
+          - { name: ubuntu24, runner: ubuntu-24.04, image: 'ubuntu:24.04' }
+          - { name: fedora43, runner: ubuntu-24.04, image: 'fedora:43' }
+          - { name: windows, runner: windows-2022 }
+          - { name: macos, runner: macos-15 }
+    runs-on: ${{ matrix.host.runner }}
+    container: ${{ matrix.host.image }}
+    env:
+      VERSION: ${{ inputs.version }}
+      WORKSHOP: ${{ matrix.edition == 'workshop' && 'ON' || 'OFF' }}
+    steps:
+      - name: Debian and Ubuntu dependencies
+        if: startsWith(matrix.host.name, 'debian') || startsWith(matrix.host.name, 'ubuntu')
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates file git cmake ninja-build g++ dpkg-dev libasound2-dev libx11-dev \
+            libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libgl1-mesa-dev \
+            libvulkan-dev glslc libcurl4-openssl-dev libsqlite3-dev
+      - name: Fedora dependencies
+        if: startsWith(matrix.host.name, 'fedora')
+        run: |
+          dnf install -y file git cmake ninja-build gcc-c++ rpm-build alsa-lib-devel libX11-devel \
+            libXrandr-devel libXinerama-devel libXcursor-devel libXi-devel mesa-libGL-devel \
+            vulkan-loader-devel glslc libcurl-devel sqlite-devel
+      - uses: actions/checkout@v4
+      - name: Windows dependencies
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install nsis -y --no-progress
+          if ($env:WORKSHOP -eq 'ON') {
+            $sdk = Join-Path $env:RUNNER_TEMP VulkanSDK
+            $installer = Join-Path $env:RUNNER_TEMP vulkan.exe
+            Invoke-WebRequest https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe -OutFile $installer
+            if ((Get-AuthenticodeSignature $installer).Status -ne 'Valid') { throw 'Invalid Vulkan SDK signature' }
+            $p = Start-Process $installer -Wait -PassThru -ArgumentList "--root `"$sdk`" --accept-licenses --default-answer --confirm-command install"
+            if ($p.ExitCode) { throw 'Vulkan SDK installation failed' }
+            "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
+          }
+      - name: macOS dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew install gcc@15 ninja
+          echo "CXX=$(brew --prefix gcc@15)/bin/g++-15" >> "$GITHUB_ENV"
+          if [ "$WORKSHOP" = ON ]; then
+            brew install vulkan-headers vulkan-loader molten-vk shaderc
+            echo "CMAKE_PREFIX_PATH=$(brew --prefix):$(brew --prefix molten-vk)" >> "$GITHUB_ENV"
+          fi
+      - name: Configure
+        shell: bash
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          args=(-G Ninja)
+          if [ "$RUNNER_OS" = Windows ]; then args=(-G "Visual Studio 17 2022" -A x64); fi
+          cmake -S . -B build "${args[@]}" -DCMAKE_BUILD_TYPE=Release -DENGINE_VERSION="$VERSION" \
+            -DENGINE_VULKAN_VIEW="$WORKSHOP" -DENGINE_AVX="$WORKSHOP" -DENGINE_BUNDLED_RAYLIB=ON
+      - name: Build, test the installation and package
+        shell: bash
+        run: |
+          cmake --build build --config Release --target CombustionEngineModel --parallel 2
+          ctest --test-dir build -C Release -R "^release_install$" --no-tests=error --output-on-failure
+          cd build
+          cpack -C Release
+      - name: Verify native outputs
+        shell: bash
+        env:
+          HOST: ${{ matrix.host.name }}
+        run: |
+          cd build/packages
+          case "$HOST" in
+            windows) formats=(zip exe) ;;
+            macos) formats=(zip dmg pkg) ;;
+            fedora*) formats=(tar.gz rpm) ;;
+            *) formats=(tar.gz deb) ;;
+          esac
+          for format in "${formats[@]}"; do
+            test -s *."$format"
+            test -s *."$format".sha256
+          done
+          if [ "$RUNNER_OS" = Linux ]; then
+            sha256sum -c *.sha256
+            mkdir -p ../extracted
+            tar -xzf *.tar.gz -C ../extracted --strip-components=1
+            ../extracted/bin/CombustionEngineModel --check-install
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.host.name }}-${{ matrix.edition }}
+          path: build/packages/*.*
+          if-no-files-found: error
+          compression-level: 0

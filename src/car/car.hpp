@@ -107,10 +107,10 @@ public:
         float current_A=0, light=0;
     };
     static constexpr std::array<Bulb,8> stockLamps{{
-        {Lamp::head,42,{2.406f,.797f,1.20f}}, {Lamp::head,42,{2.406f,-.797f,1.20f}},
-        {Lamp::tail,5,{-3.17f,.99f,.956f}}, {Lamp::tail,5,{-3.17f,-.99f,.956f}},
-        {Lamp::stop,18,{-3.17f,.847f,.956f}}, {Lamp::stop,18,{-3.17f,-.847f,.956f}},
-        {Lamp::reverse,21,{-3.17f,.704f,.956f}}, {Lamp::reverse,21,{-3.17f,-.704f,.956f}}
+        {Lamp::head,42,{2.406f,.797f,1.20f},0,0,0}, {Lamp::head,42,{2.406f,-.797f,1.20f},0,0,0},
+        {Lamp::tail,5,{-3.17f,.99f,.956f},0,0,0}, {Lamp::tail,5,{-3.17f,-.99f,.956f},0,0,0},
+        {Lamp::stop,18,{-3.17f,.847f,.956f},0,0,0}, {Lamp::stop,18,{-3.17f,-.847f,.956f},0,0,0},
+        {Lamp::reverse,21,{-3.17f,.704f,.956f},0,0,0}, {Lamp::reverse,21,{-3.17f,-.704f,.956f},0,0,0}
     }};
     std::array<Bulb,8> bulbs=stockLamps;
     float time=0,exhaust=0;

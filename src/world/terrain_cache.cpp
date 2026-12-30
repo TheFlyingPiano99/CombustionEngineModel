@@ -1,3 +1,4 @@
+#include "common/paths.hpp"
 #include "world/terrain_cache.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -378,16 +379,7 @@ struct TerrainCache::Worker {
 };
 
 fs::path TerrainCache::directory() {
-#ifdef _WIN32
-    if(const auto* local=_wgetenv(L"LOCALAPPDATA"); local && *local)
-        return fs::path(local)/"CombustionEngineModel"/"Cache";
-#else
-    if(const auto* cache=std::getenv("XDG_CACHE_HOME"); cache && *cache)
-        return fs::path(cache)/"CombustionEngineModel";
-    if(const auto* home=std::getenv("HOME"); home && *home)
-        return fs::path(home)/".cache"/"CombustionEngineModel";
-#endif
-    return {};
+    return engine_paths::cache();
 }
 
 TerrainCache::TerrainCache(fs::path root,std::uint64_t limit) {
