@@ -39,7 +39,7 @@ jobs:
       - name: Fedora dependencies
         if: startsWith(matrix.host.name, 'fedora')
         run: |
-          dnf install -y file git cmake ninja-build gcc-c++ rpm-build alsa-lib-devel libX11-devel \
+          dnf install -y file git cmake ninja-build gcc-c++ libatomic rpm-build alsa-lib-devel libX11-devel \
             libXrandr-devel libXinerama-devel libXcursor-devel libXi-devel mesa-libGL-devel \
             vulkan-loader-devel glslc libcurl-devel sqlite-devel
       - uses: actions/checkout@v4

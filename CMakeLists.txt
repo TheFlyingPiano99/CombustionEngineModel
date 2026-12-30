@@ -155,6 +155,15 @@ endif()
 add_library(engine_xml STATIC "${pugixml_SOURCE_DIR}/src/pugixml.cpp")
 target_include_directories(engine_xml PUBLIC "${pugixml_SOURCE_DIR}/src")
 target_link_libraries(engine_document PRIVATE engine_xml engine_paths)
+# libstdc++ selects the oneTBB backend for std::execution::par when
+# <tbb/tbb.h> is visible. The simulator and tests instantiate CFD in headers.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_path(ENGINE_TBB_INCLUDE_DIR NAMES tbb/tbb.h)
+    if(ENGINE_TBB_INCLUDE_DIR)
+        find_library(ENGINE_TBB_LIBRARY NAMES tbb REQUIRED)
+        target_link_libraries(engine_document PUBLIC "${ENGINE_TBB_LIBRARY}")
+    endif()
+endif()
 # Keep AVX instructions out of startup, CPU detection and the scalar solver.
 if(ENGINE_AVX AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$" AND
    (MSVC OR CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang") AND NOT CMAKE_OSX_ARCHITECTURES AND

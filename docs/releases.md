@@ -12,8 +12,10 @@ Use a fresh build directory per platform, architecture and edition. Use CMake 3.
 | --- | --- | --- |
 | Windows x64 | Visual Studio 2022 Desktop development with C++, recent Windows SDK, LunarG Vulkan SDK, NSIS on PATH or in Program Files | ZIP and NSIS setup EXE |
 | Debian / Ubuntu | GCC 13+, X11, OpenGL, ALSA, Vulkan, glslc, curl and SQLite development packages, dpkg-dev | tar.gz and DEB |
-| Fedora | Same libraries, GCC and rpm-build | tar.gz and RPM |
+| Fedora | Same libraries, GCC, libatomic and rpm-build | tar.gz and RPM |
 | macOS | Xcode command line tools, Homebrew GCC 15, vulkan-headers, vulkan-loader, molten-vk and shaderc | ZIP containing the app, drag-to-Applications DMG and productbuild PKG |
+
+On Linux, libstdc++ automatically selects oneTBB for parallel algorithms when its headers are visible. In that case the matching development library must be installed. Steam Runtime 4 provides both the build and runtime dependencies.
 
 Use the host's compiler defaults for the target architecture. Avoid `-march=native`, global AVX flags and build-host-specific optimizations. On macOS set `export CXX="$(brew --prefix gcc@15)/bin/g++-15"` before configuring. Compile natively on each Mac architecture with matching Homebrew libraries. On Windows add `-G "Visual Studio 17 2022" -A x64` to the configure command.
 
