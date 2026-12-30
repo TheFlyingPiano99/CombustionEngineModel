@@ -605,12 +605,15 @@ namespace character {
             model.authors += (model.authors.empty() ? "" : ", ") + author.get<std::string>();
         }
         model.licence = meta.value("licenseUrl", "");
-        for (const auto& [name, bone] : vrm.value("humanoid", Json::object()).value("humanBones", Json::object()).items()) {
+        // items() borrows the JSON object. Keep it alive for the entire loop.
+        const auto bones = vrm.value("humanoid", Json::object()).value("humanBones", Json::object());
+        for (const auto& [name, bone] : bones.items()) {
             model.humanBones[name] = bone.at("node").get<int>();
         }
         const auto& expressions = vrm.value("expressions", Json::object());
         for (const char* group : {"preset", "custom"}) {
-            for (const auto& [name, expression] : expressions.value(group, Json::object()).items()) {
+            const auto entries = expressions.value(group, Json::object());
+            for (const auto& [name, expression] : entries.items()) {
                 Expression result;
                 for (const auto& bind : expression.value("morphTargetBinds", Json::array())) {
                     const auto& node = nodes.at(bind.at("node").get<int>());
