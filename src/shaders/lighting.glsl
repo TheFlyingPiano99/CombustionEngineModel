@@ -52,7 +52,7 @@ layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
     vec4 clouds;            // xyz: layer coverage, w: low cloud base in metres
     vec4 wind;              // xy: cloud displacement in local metres, zw: plant bake sin/cos elevation
     vec4 immersion;         // local water plane: height m, depth m (zero in air), dz/dx, dz/dy
-    vec4 plants[68];        // two elevation bands: 32 species, meadow and forest floor
+    vec4 plants[100];       // two elevation bands of 34 entries, then 32 bark albedos
     vec4 impacts[4];        // root XY, impulse XY
     vec4 impactAge;
     vec4 ranges;            // xy: detail fade, z: split metres, w: split depth

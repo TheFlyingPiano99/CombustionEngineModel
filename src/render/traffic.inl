@@ -152,34 +152,11 @@ const EngineScene::TrafficModels& EngineScene::trafficCarModels() {
             jig->configureChassis({c.model,c.body,c.wings});
             auto& out=result[i];
             out.bulbs=jig->bulbs;
-            if(light) {
-                Passenger road(c,true);
-                out.body=std::move(road.body);
-                out.panes=std::move(road.panes);
-            } else {
-                const auto& coach=Passenger::stock(c.model);
-                out.body=coach.body;
-                out.panes=coach.panes;
-            }
-            Passenger::paint(out.body,0,*jig);
-            Passenger::controls(out.body,*jig,light);
-            for(float x:{-.5f*c.wheelbase,.5f*c.wheelbase})
-                tube(out.body,{x,-.5f*c.track,jig->rideRadius()},{x,.5f*c.track,jig->rideRadius()},
-                     .035f,.035f,Coachwork::iron,false,6);
-            for(const auto& bulb:jig->bulbs) {
-                const bool head=bulb.kind==Car::Lamp::head;
-                const float sign=head ? 1.f : -1.f,r=head ? .099f : .036f;
-                const auto at=[&](float d) {return Vector3{bulb.lens[0]-sign*d,bulb.lens[1],bulb.lens[2]};};
-                const int n=light ? 8 : 18;
-                tube(out.body,at(head ? .16f : .07f),at(.026f),.44f*r,r,Coachwork::iron,true,n);
-                tube(out.body,at(.026f),at(.012f),r,r,Passenger::nickel,true,n);
-                const auto rgb=lensTint(bulb.kind);
-                // The traffic vertex pass supplies the live emissive values.
-                const float mask=head ? -30.f : bulb.kind==Car::Lamp::tail ? -31.f :
-                                 bulb.kind==Car::Lamp::stop ? -32.f : -33.f;
-                tube(out.body,at(.012f),at(0),.88f*r,.88f*r,{rgb.x,rgb.y,rgb.z,mask},true,n);
-            }
-            Passenger::wheel(out.wheel,*jig,jig->axles[0].wheels[0],1,{.056f,.053f,.049f,0},light);
+            const auto& model=fbx::asset(vehicle_parts::names[size_t(c.model)]);
+            const std::string prefix=light ? "Road" : "Traffic";
+            out.body=model.require(prefix+"Body");
+            out.panes=model.require(prefix+"Glass");
+            out.wheel=model.require(prefix+"Wheel");
             for(auto* mesh:{&out.body,&out.wheel,&out.panes})
                 for(auto& v:*mesh) v.position=Vector3Scale(v.position,unitsPerMeter);
         }

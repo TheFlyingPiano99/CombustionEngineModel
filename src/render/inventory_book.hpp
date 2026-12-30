@@ -14,7 +14,7 @@ struct BookMesh {
     Pose pose{};
 
     static Color uv(float x,float y) {
-        const auto tx=uint16_t(x*65535+.5f),ty=uint16_t(y*65535+.5f);
+        const auto tx=uint16_t(std::clamp(x,0.f,1.f)*65535+.5f),ty=uint16_t(std::clamp(y,0.f,1.f)*65535+.5f);
         return {uint8_t(tx>>8),uint8_t(tx),uint8_t(ty>>8),uint8_t(ty)};
     }
 
@@ -22,7 +22,7 @@ struct BookMesh {
         const auto& book=reader.book;
         const float open=book.opening();
         const float angle=PI*(1-open),c=std::cos(angle),s=std::sin(angle);
-        constexpr float width=Book::width,half=Book::height*.5f;
+        constexpr float width=Book::width;
         const auto hinge=[&](Vector3 p) {
             return Vector3{p.x*c+p.z*s,p.y,-p.x*s+p.z*c};
         };
@@ -31,71 +31,29 @@ struct BookMesh {
         pose=ring.present(Item::bible,w,h,lift,{{w*.5f,h*.5f},reader.scale(w,h)});
         model=MatrixMultiply(model,MatrixRotateXYZ({std::lerp(-.21f,-.32f*(1-open),lift),
                                                     .31f*(1-lift),.10f*(1-lift)}));
-        const auto quad=[&](Vector3 a,Vector3 b,Vector3 d,Vector3 e,Color ca,Color cb,Color cd,Color ce) {
-            out.insert(out.end(),{{a,ca},{b,cb},{d,cd},{a,ca},{d,cd},{e,ce}});
-        };
-        const auto face=[&](Vector3 a,Vector3 b,Vector3 d,Vector3 e,Color color) {
-            quad(a,b,d,e,color,color,color,color);
-        };
+        static const auto& asset=fbx::asset("book");
         first=uint32_t(out.size());
-        constexpr Color hide{30,30,36,9},rim{48,44,44,12},stock{232,208,161,0},line{189,149,95,0};
-        constexpr float board=width+.005f,tall=half+.005f,base=-.030f,back=-.035f;
-        for(int side:{-1,1}) {
-            const auto p=[&](float x,float y,float z) {
-                return side==1 ? Vector3{x,y,z} : hinge({-x,y,z});
-            };
-            // Leather boards, sewn spine and the exposed fore-edges of the text block.
-            for(float z:{base,back})
-                face(p(0,tall,z),p(board,tall,z),p(board,-tall,z),p(0,-tall,z),hide);
-            for(float x:{0.f,board})
-                face(p(x,tall,base),p(x,tall,back),p(x,-tall,back),p(x,-tall,base),rim);
-            for(float sign:{-1.f,1.f}) {
-                const float y=sign*tall;
-                face(p(0,y,base),p(board,y,base),p(board,y,back),p(0,y,back),rim);
-                for(int i=0;i<Book::cols;++i) {
-                    const auto a=Book::surface(float(i)/Book::cols,0),b=Book::surface(float(i+1)/Book::cols,0);
-                    face(p(a.x,sign*half,base),p(b.x,sign*half,base),
-                         p(b.x,sign*half,b.z),p(a.x,sign*half,a.z),stock);
-                }
-            }
-            const float edge=Book::surface(1,0).z;
-            for(int i=0;i<24;++i) {
-                const float a=std::lerp(base,edge,i/24.f),b=std::lerp(base,edge,(i+1)/24.f);
-                face(p(width,half,a),p(width,-half,a),p(width,-half,b),p(width,half,b),i%4 ? stock : line);
-            }
-            if(side<0) face(p(0,tall,0),p(0,-tall,0),p(0,-tall,back),p(0,tall,back),hide);
-        }
-        // A ribbon emerges below the binding, behind the printed pages.
-        face({.012f,-half+.002f,-.012f},{.025f,-half+.002f,-.012f},
-             {.030f,-half-.014f,-.012f},{.017f,-half-.019f,-.012f},{140,28,34,0});
-
+        for(const auto& v:asset.require("FrontBoard")) out.push_back({hinge(v.position),paintBytes(v.material)});
+        for(auto tag:{"BackBoard","Ribbon"})
+            for(const auto& v:asset.require(tag)) out.push_back({v.position,paintBytes(v.material)});
         cover=uint32_t(out.size());
-        const auto front=[&](float x,float y){return hinge({-x,y,back-.0001f});};
-        quad(front(0,tall),front(board,tall),front(board,-tall),front(0,-tall),
-             uv(0,0),uv(1,0),uv(1,1),uv(0,1));
-
+        for(const auto& v:asset.require("Cover"))
+            out.push_back({hinge(v.position),uv(v.material.x,v.material.y)});
         pages=uint32_t(out.size());
         for(int side:{-1,1}) {
             // Expose the destination underneath the lifting leaf, while
             // leaving the opposite page in place until the back lands.
             const int row=book.turning() ? int((book.next>book.spread)==(side>0)) : reader.restingRow();
-            const auto p=[&](float u,float v) {
-                auto q=Book::surface(u,v);
-                if(side>0) return q;
-                q.x=-q.x;
-                return hinge(q);
-            };
-            for(int i=0;i<Book::cols;++i) {
-                const float a=float(i)/Book::cols,b=float(i+1)/Book::cols;
-                const float x=.5f+.5f*side*a,y=.5f+.5f*side*b,v=row*.5f;
-                quad(p(a,0),p(b,0),p(b,1),p(a,1),uv(x,v),uv(y,v),uv(y,v+.5f),uv(x,v+.5f));
-            }
+            for(const auto& v:asset.require(side<0 ? "LeftPage" : "RightPage"))
+                out.push_back({side<0 ? hinge(v.position) : v.position,uv(v.material.x,v.material.y+row*.5f)});
         }
         leaf=uint32_t(out.size());
-        if(book.turning()) for(int y=0;y<Book::rows;++y) for(int x=0;x<Book::cols;++x) {
-            const auto tex=[](int i,int j){return uv(float(i)/Book::cols,float(j)/Book::rows);};
-            quad(book.point(x,y),book.point(x+1,y),book.point(x+1,y+1),book.point(x,y+1),
-                 tex(x,y),tex(x+1,y),tex(x+1,y+1),tex(x,y+1));
+        if(book.turning()) for(const auto& v:asset.require("Leaf")) {
+            if(v.part>Book::index(Book::cols,Book::rows)) throw std::runtime_error("book.fbx: invalid Leaf binding");
+            const int x=v.part%(Book::cols+1),y=v.part/(Book::cols+1);
+            const auto rest=Book::surface(float(x)/Book::cols,float(y)/Book::rows);
+            const auto point=Vector3Add(book.point(x,y),Vector3Subtract(v.position,rest));
+            out.push_back({point,uv(v.material.x,v.material.y)});
         }
         end=uint32_t(out.size());
     }
