@@ -1,0 +1,23 @@
+#design {
+    position: absolute; left: 848px; top: 122px; width: 408px; height: 640px;
+    background-color: #313a3c; text-align: center; font-size: 12px; color: #bcbfb4;
+}
+.title { font-size: 20px; line-height: 54px; color: #eee5c9; }
+.step { position: relative; height: 66px; }
+.reading { font-size: 18px; line-height: 38px; color: #eee5c9; }
+[action] { position: absolute; font-size: 12px; line-height: 32px; }
+.less, .more { width: 44px; top: 18px; font-size: 18px; }
+.less { left: 24px; }
+.more { right: 24px; }
+#apply, #cancel { top: 519px; width: 170px; line-height: 38px; }
+#apply { right: 24px; }
+#cancel { left: 24px; }
+#shaft { position: absolute; top: 574px; width: 100%; }
+#shaft-prev, #shaft-next { top: 589px; }
+#mount { top: 462px; left: 47px; width: 312px; }
+#fixed { position: absolute; top: 468px; width: 100%; }
+#size { top: 122px; left: 572px; width: 254px; }
+#material-prev, #material-next { top: 696px; width: 40px; font-size: 18px; }
+#material-prev { left: 605px; }
+#material-next { left: 787px; }
+#elevation { left: 65px; top: 153px; width: 526px; height: 526px; color: #eff8fe; font-size: 18px; }

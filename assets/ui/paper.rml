@@ -1,0 +1,14 @@
+<rml>
+<head>
+    <link type="text/rcss" href="workshop.rcss"/>
+    <link type="text/rcss" href="desk.rcss"/>
+</head>
+<body>
+<instrument id="paper"/>
+<instrument id="grid"><div id="spacing"/></instrument>
+<instrument id="frame"/>
+<instrument id="systems-sheet" class="sheet" label="DRAWING 01 / POWERPLANT &amp; SYSTEMS"/>
+<instrument id="propeller-sheet" class="sheet" label="DRAWING 02 / PROPELLER"/>
+<instrument id="office" label="DESIGN OFFICE"/>
+</body>
+</rml>

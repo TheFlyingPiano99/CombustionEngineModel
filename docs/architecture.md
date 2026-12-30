@@ -313,6 +313,10 @@ classDiagram
         class EngineerAnimator
     }
     VulkanEngineView *-- Canvas
+    VulkanEngineView *-- Chrome
+    Chrome *-- Document
+    GUI *-- Document
+    Document ..> Canvas
     VulkanEngineView *-- EngineScene
     Frame --> Canvas
     VulkanEngineView ..> GUI : routes input
@@ -334,6 +338,6 @@ classDiagram
     EngineScene *-- EngineerAnimator
 ```
 
-The [Vulkan view](../src/render/vulkan_engine_view.cpp) maps input to the active station. The [GUI](../src/ui/gui.cpp) draws into workshop canvases. The [editor panel](../src/editor/engine_editor_panel.hpp) and [schematic](../src/editor/engine_schematic.hpp) use the same part identities as the 3D picker.
+The [Vulkan view](../src/render/vulkan_engine_view.cpp) maps input to the active station. The [GUI](../src/ui/gui.cpp) and workshop menus bind simulation state to [RmlUi documents](ui.md). The renderer submits their geometry to the same canvas as the instrument drawings. The [editor panel](../src/editor/engine_editor_panel.hpp) and [schematic](../src/editor/engine_schematic.hpp) use the same part identities as the 3D picker.
 
 The [stand solver](../src/airflow/CFD_simulation.hpp) and the [scene's hall solver](../src/render/engine_scene.cpp) share propeller loads but produce separate fields. The [air sampler](../src/workshop/hangar.hpp) blends their velocities near the open faces. Collision checks use the local solid mask, not a blend. Only actual emitted puffs advance in time. Hermite spline points exist only in the rendered mesh.

@@ -1,0 +1,19 @@
+<rml>
+<head><link type="text/rcss" href="workshop.rcss"/></head>
+<body>
+<div id="panel" action="capture">
+    <div id="title" action="drag"><div id="heading"/><div id="close" action="close">X</div></div>
+    <div id="row-list"/>
+</div>
+<div class="hidden">
+    <div id="row-prototype" class="row">
+        <div field="label" class="label"/>
+        <div field="control" class="control" action="change">
+            <div field="slot" class="track"><div field="fill" class="fill"><div class="knob"/></div></div>
+            <div class="previous">&lt;</div><div class="next">&gt;</div>
+            <div field="value" class="value"/>
+        </div>
+    </div>
+</div>
+</body>
+</rml>

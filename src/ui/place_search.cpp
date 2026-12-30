@@ -2,15 +2,12 @@
 #include "ui/workshop_ui.hpp"
 #include <nlohmann/json.hpp>
 #include <chrono>
+#include <algorithm>
 #include <cstdio>
 #include <sstream>
 
 namespace navigation {
 namespace {
-Rectangle row(Rectangle panel, int index) {
-    return {panel.x+12, panel.y+83+46.f*index, panel.width-24, 43};
-}
-
 std::string encode(const std::string& query) {
     constexpr char digits[] = "0123456789ABCDEF";
     std::string url;
@@ -73,12 +70,25 @@ PlaceSearch::Response PlaceSearch::lookup(std::string query, const Fetch& fetch)
     return reply;
 }
 
-std::optional<Place> PlaceSearch::controls(Rectangle panel) {
+void PlaceSearch::layout(Vector2 origin) {
+    using namespace workshop_ui;
+    if (!view) {
+        view = std::make_unique<ui::Document>("search.rml");
+        view->update(screenWidth(), screenHeight(), mousePosition());
+    }
+    const auto box = view->box("search");
+    view->move("search", {std::clamp(origin.x, 0.f, std::max(0.f, screenWidth()-box.width)),
+                          std::clamp(origin.y, 0.f, std::max(0.f, screenHeight()-box.height))});
+    view->repeat("place", result.places.size());
+    view->update(screenWidth(), screenHeight(), mousePosition());
+}
+
+std::optional<Place> PlaceSearch::controls(Vector2 origin) {
     using namespace workshop_ui;
     const bool click = buttonPressed(MOUSE_BUTTON_LEFT);
-    const auto mouse = mousePosition();
-    if (keyPressed(KEY_ESCAPE) || (click && (!CheckCollisionPointRec(mouse,panel) ||
-        (mouse.y < panel.y+30 && mouse.x > panel.x+panel.width-40)))) {
+    layout(origin);
+    const auto action = view->action();
+    if (keyPressed(KEY_ESCAPE) || (click && (action.empty() || action == "dismiss"))) {
         active = false;
         return {};
     }
@@ -136,7 +146,7 @@ std::optional<Place> PlaceSearch::controls(Rectangle panel) {
     if (keyPressed(KEY_DOWN)) selected = (selected+1)%count;
     if (keyPressed(KEY_UP)) selected = (selected+count-1)%count;
     for (int i=0;i<count;++i) {
-        if (!CheckCollisionPointRec(mouse,row(panel,i))) continue;
+        if (action != "place"+std::to_string(i)) continue;
         cursor(MOUSE_CURSOR_POINTING_HAND);
         if (click) return choose(i);
     }
@@ -144,38 +154,34 @@ std::optional<Place> PlaceSearch::controls(Rectangle panel) {
     return {};
 }
 
-void PlaceSearch::draw(Rectangle panel) const {
+void PlaceSearch::draw(Vector2 origin) {
     using namespace workshop_ui;
     constexpr Color ivory{247,240,217,255}, gold{255,192,109,255}, muted{173,193,192,255};
-    rectangle(panel,{24,34,37,255});
-    border(panel,2,gold);
-    const float x=panel.x+15,y=panel.y;
-    text("WORLD / FLY TO",{x,y+11},14,gold);
-    text("X",{panel.x+panel.width-25,y+10},15,ivory);
-    Rectangle field{x-3,y+34,panel.width-24,34};
-    rectangle(field,{11,17,19,255});
-    border(field,1,muted);
-    placeText(query.empty() ? "Place or latitude, longitude" : query+"|",
-              {x+4,y+41,field.width-14,21},query.empty() ? muted : ivory,true);
+    layout(origin);
+    view->show("status", result.places.empty());
     if (result.places.empty()) {
         const char* status = result.failed ? "OFFLINE / ENTER TO RETRY" :
             query.empty() ? "TYPE A CITY, STREET OR LANDMARK" :
             query==result.query ? "NO MATCH / TRY ANOTHER SPELLING" :
             pending.valid() ? "SEARCHING..." : "ENTER TO SEARCH";
-        text(status,{x,y+97},13,muted);
+        view->text("status", status);
     }
-    int index=0;
-    for (const auto& place : result.places) {
-        const auto r=row(panel,index);
-        const bool current = selected==index++;
-        rectangle(r,current ? Color{56,76,80,255} : Color{35,47,51,255});
-        if (CheckCollisionPointRec(mousePosition(),r)) border(r,1,ivory);
-        placeText(place.name,{x+4,r.y+1,r.width-12,20},current ? gold : ivory);
-        placeText(place.region,{x+4,r.y+21,r.width-133,20},muted);
+    for (size_t i = 0; i < result.places.size(); ++i) {
+        const auto& location = result.places[i].location;
         char coords[64];
-        std::snprintf(coords,sizeof(coords),"%.4f, %.4f",place.location.latitude_deg,place.location.longitude_deg);
-        text(coords,{r.x+r.width-123,r.y+27},10,muted);
+        std::snprintf(coords, sizeof(coords), "%.4f, %.4f", location.latitude_deg, location.longitude_deg);
+        view->text("coordinates"+std::to_string(i), coords);
+        view->style("place"+std::to_string(i), "selected", int(i) == selected);
     }
-    text("UP/DOWN  SELECT    ENTER  FLY    ESC  BACK",{x,y+339},11,ivory);
+    view->update(screenWidth(), screenHeight(), mousePosition());
+    view->render();
+    // International names use the map's Unicode typeface in document-defined slots.
+    placeText(query.empty() ? "Place or latitude, longitude" : query+"|",
+              view->box("input"), query.empty() ? muted : ivory, true);
+    for (size_t i = 0; i < result.places.size(); ++i) {
+        const auto& place = result.places[i];
+        placeText(place.name, view->box("name"+std::to_string(i)), int(i) == selected ? gold : ivory);
+        placeText(place.region, view->box("region"+std::to_string(i)), muted);
+    }
 }
 }

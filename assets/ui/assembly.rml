@@ -1,0 +1,27 @@
+<rml>
+<head>
+    <link type="text/rcss" href="workshop.rcss"/>
+    <link type="text/rcss" href="assembly.rcss"/>
+</head>
+<body>
+<div id="plate"/>
+<div id="top">
+    <div id="mode" action="mode">Geometry</div><div id="back" action="back">Back</div>
+</div>
+<div id="drawing">
+    <div id="prev" action="prev">Prev</div><div id="next" action="next">Next</div>
+    <div id="xray" action="xray">X-ray</div><div id="rotate" action="rotate">Rotate</div><div id="fit" action="fit">Fit</div>
+</div>
+<div id="tabs">
+    <div id="cycle" action="cycle">Cycle</div><div id="drives" action="drives">Drives</div>
+    <div id="limits" action="limits">Limits</div><div id="parts" action="parts">Parts</div>
+</div>
+<div id="pages">
+    <div id="up" action="up">Up</div><div id="down" action="down">Down</div>
+</div>
+<div id="bench">
+    <div id="slower" action="slower">RPM -</div><div id="faster" action="faster">RPM +</div>
+    <div id="motor" action="motor">Motor</div><div id="reverse" action="reverse">-1 deg</div><div id="advance" action="advance">+1 deg</div>
+</div>
+</body>
+</rml>

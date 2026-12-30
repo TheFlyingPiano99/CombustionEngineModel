@@ -1,0 +1,32 @@
+body { font-size: 14px; color: #fff0c9; }
+#telemetry, #winch, #deck, #dock, #instructions { position: absolute; }
+#telemetry { top: 20px; left: 24px; line-height: 23px; padding: 2px 8px; background-color: #09101399; }
+#speed { font-size: 17px; line-height: 29px; }
+#speed, #warning, #notice, #shortcuts, #fish-title, .selected { color: #ffbd4c; }
+.danger { color: #ff6c4c; }
+[action] { background-color: #091013aa; text-align: center; font-size: 15px; }
+[action]:hover { background-color: #594733; color: #ffde76; }
+#dock { height: 52px; right: 14px; top: 25px; width: 232px; line-height: 52px; font-size: 17px; }
+#winch { top: 118px; left: 18px; width: 600px; line-height: 39px; }
+#line { height: 39px; width: 138px; }
+#haul, #payout, #hint { position: absolute; top: 0px; left: 147px; width: 116px; }
+#payout { left: 272px; }
+#hint { width: 450px; }
+#load { margin-left: 12px; line-height: 32px; }
+#deck { top: 190px; left: 18px; }
+#deck-controls, .rope { display: flex; }
+#deck-controls [action] { height: 38px; line-height: 38px; margin-right: 6px; }
+#moor { width: 138px; }
+#anchor { width: 177px; }
+#lamp { width: 153px; }
+.rope { line-height: 34px; margin-top: 1px; }
+.rope.hidden { display: none; }
+.rope [action] { width: 145px; margin-right: 4px; font-size: 14px; }
+.disabled [action] { color: #b9b9ad; }
+.length { padding-left: 12px; width: 170px; }
+.state { padding-left: 8px; }
+#notice { margin: 8px 12px; }
+#instructions { bottom: 24px; left: 24px; padding: 4px 8px; line-height: 25px; background-color: #09101399; }
+#instructions.boat { left: 0px; width: 100%; text-align: center; padding: 6px 0px; font-size: 15px; }
+#instructions.testing { bottom: 132px; }
+#fishing { font-size: 18px; line-height: 32px; margin-bottom: 16px; }

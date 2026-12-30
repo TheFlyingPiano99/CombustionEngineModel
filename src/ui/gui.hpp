@@ -1,5 +1,7 @@
 #pragma once
 #include <array>
+#include <memory>
+namespace ui { class Document; struct Instrument; }
 #include "common/performance.hpp"
 #include "common/frame_monitor.hpp"
 #include "audio/radio_stations.hpp"
@@ -360,6 +362,7 @@ private:
     enum class Dialog { camera, smoke, avatar, obstacle, audio, atmosphere, editor, world };
     static constexpr std::size_t dialogCount = 8;
     struct DialogState {
+        std::shared_ptr<ui::Document> view;
         bool open = false;
         bool placed = false;
         float x = 0, y = 0;
@@ -368,6 +371,8 @@ private:
     // Handles the mouse over the open dialogs; true when they took it, so the panel underneath ignores it.
     bool readDialogInput(EngineControlInput& input, bool desk, bool workshop = false);
     void drawDialogs(const EngineDashboardData& data, bool desk, bool workshop = false);
+    std::shared_ptr<ui::Document> consoleView, dashboardView, electricView;
+    ui::Document& consoleMenu();
     void drawConsolePage(const EngineDashboardData& data);
     void drawProfiles(const EngineDashboardData& data);
     enum class ConsolePage { instruments, electric, plots, profiles };
@@ -377,11 +382,14 @@ private:
     int slice = 0;
     const performance::Archive* shownProfiles = nullptr;
     ConsolePage consolePage = ConsolePage::instruments;
-    std::size_t breakerFirstRow = 0;
+    float breakerScroll = 0;
     bool dialogAvailable(std::size_t dialog) const;
     void setEditorOpen(bool open);
     void drawPlots(float x, float y, float width, float height, const EngineDashboardData& data) const;
-    void drawSchematic(const EngineDashboardData& data, float top);
+    std::shared_ptr<ui::Document> paperView, deskView, propellerView;
+    ui::Document& deskMenu();
+    ui::Document& propellerMenu();
+    void drawSchematic(const EngineDashboardData& data, const ui::Instrument& face);
     void readSchematicInput(EngineControlInput& input);
 
     SchematicEdit& schematicEditFor(const engine_schematic::Node& component);
@@ -392,7 +400,7 @@ private:
     std::optional<std::size_t> lastCardClick;
     std::chrono::steady_clock::time_point lastClickTime;
     std::optional<PropellerParameters<float>> shownPropeller, propellerDraft;
-    void drawPropellerPage() const;
+    void drawPropellerPage(const ui::Instrument& face);
     void readPropellerPage(EngineControlInput& input);
     std::string schematicNameDraft;
     std::optional<engine_editor::Tool> schematicTool;
@@ -404,7 +412,7 @@ private:
     engine_schematic::Placement schematicPlacement;
     std::vector<double> schematicPhase;
     double schematicTime = 0;
-    float schematicTop = 0, schematicScrollX = 0, schematicScrollY = 0;
+    float schematicScrollX = 0, schematicScrollY = 0;
     int schematicWidth = 0;
     view_settings::XRayGroups schematicGroups;
     std::optional<engine_editor::PartRef> schematicShownSelection;

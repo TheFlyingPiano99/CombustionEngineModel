@@ -1,0 +1,30 @@
+body { font-size: 10px; }
+[action] {
+    background-color: #c59c61; border: 1px #866537;
+    color: #141412; text-align: center; line-height: 22px; width: 68px;
+}
+[action]:hover { background-color: #ebc88e; }
+[action].selected, #back { color: #ffcd73; background-color: #222421; }
+#pages { position: absolute; top: 52px; left: 32px; display: flex; }
+#standalone { display: flex; }
+#standalone.hidden { display: none; }
+#pages [action] { margin-right: 6px; }
+#standalone .unavailable { visibility: hidden; }
+#run, #cancel, #older { margin-left: 14px; }
+#run, #cancel { width: 124px; }
+#profiles { width: 108px; }
+#older, #newer { width: 84px; }
+#archive [action] { position: absolute; top: 94px; line-height: 25px; }
+#archive #delete { top: 52px; right: 34px; width: 98px; }
+#axis { left: 40px; width: 180px; }
+#previous { right: 50%; margin-right: 203px; width: 34px; }
+#next { left: 50%; margin-left: 203px; width: 34px; }
+#modal { position: absolute; width: 100%; height: 100%; background-color: #00000088; }
+#confirm {
+    position: absolute; top: 50%; left: 50%; margin: -70px 0px 0px -285px;
+    width: 570px; height: 140px; background-color: #313a3c;
+    font-size: 16px; text-align: center; line-height: 76px;
+}
+#confirm [action] { position: absolute; top: 82px; width: 130px; line-height: 30px; font-size: 12px; }
+#keep { right: 50%; margin-right: 16px; }
+#remove { left: 50%; margin-left: 16px; }

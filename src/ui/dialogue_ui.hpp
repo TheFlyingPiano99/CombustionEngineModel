@@ -1,16 +1,12 @@
 #pragma once
 #include "ui/workshop_ui.hpp"
+#include "ui/rml_document.hpp"
 #include "workshop/dialogue.hpp"
 #include <cmath>
 #include <string>
 
 namespace dialogue_ui {
     using namespace workshop_ui;
-
-    inline Rectangle panel(float width, float height) {
-        return {std::round((width - 864) / 2), height - 157, 864, 130};
-    }
-    inline Rectangle skip(Rectangle box) { return {box.x + box.width - 96, box.y + 84, 78, 32}; }
 
     // A little enamel portrait of the workshop mechanic. Expression and mouth
     // are drawn from the same clock as the letters, even when the engine is paused.
@@ -80,28 +76,22 @@ namespace dialogue_ui {
         }
     }
 
-    inline void draw(const workshop::Dialogue& message, Rectangle box, Vector2 mouse, bool twinTails) {
-        const float x = box.x, y = box.y;
-        const Color cream{255, 244, 211, 255}, gold{247, 197, 117, 255}, ink{25, 45, 50, 255};
-        rounded({x+3,y+6,box.width,box.height}, .18f, 8, {12, 21, 28, 155});
-        rounded(box, .18f, 8, gold);
-        rounded({x+2,y+2,860,126}, .16f, 8, {21, 44, 54, 247});
-        line({x+140,y+103},{x+744,y+103},1,{100, 133, 129, 255});
-        rounded({x+128,y-14,168,34}, .25f, 6, ink);
-        rounded({x+130,y-12,164,30}, .22f, 6, {172, 66, 54, 255});
-        text("ENGINEER", {x+163,y-6}, 20, cream);
-        portrait({x+65,y+57}, message, twinTails);
-        const auto shown = message.shown();
-        text(std::string(shown.first).c_str(), {x+141,y+33}, 22, cream);
-        text(std::string(shown.second).c_str(), {x+141,y+65}, 22, cream);
-        const auto button = skip(box);
-        const bool hover = CheckCollisionPointRec(mouse, button);
-        rounded(button, .26f, 5, hover ? cream : gold);
-        text(message.complete() ? "CLOSE" : "SKIP", {button.x+(message.complete()?12:18),button.y+7}, 18, ink);
-        text(message.complete() ? "ENTER / CLOSE" : "ENTER / REVEAL", {x+141,y+110}, 13, gold);
-        if (message.complete()) {
-            const float base = y + 109 + 2 * std::sin(message.elapsed() * 5);
-            triangle({x+727,base},{x+741,base},{x+734,base+7},gold);
+    class Panel {
+        ui::Document view{"dialogue.rml"};
+    public:
+        std::string action(float width, float height, Vector2 mouse) {
+            view.update(width, height, mouse);
+            return view.action();
         }
-    }
+        void draw(const workshop::Dialogue& message, float width, float height, Vector2 mouse, bool twinTails) {
+            const auto shown = message.shown();
+            view.text("first", std::string(shown.first));
+            view.text("second", std::string(shown.second));
+            view.style("message", "complete", message.complete());
+            view.update(width, height, mouse);
+            view.render();
+            const auto slot = view.box("portrait");
+            portrait({slot.x, slot.y}, message, twinTails);
+        }
+    };
 }

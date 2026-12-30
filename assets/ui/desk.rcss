@@ -1,0 +1,17 @@
+#group-list, #tools { display: flex; margin: 0px 14px; }
+#group-list { margin-top: 100px; }
+#tools { margin-top: 6px; }
+#tools [action], #group-list [action] { flex: 1; margin-right: 5px; line-height: 20px; }
+#tools .small { flex: 0.42; }
+#graph { position: absolute; top: 173px; left: 14px; right: 14px; bottom: 14px; }
+
+/* The sheet stays behind the header and the active drawing. */
+#paper, #grid { width: 100%; height: 100%; }
+#paper { color: #183e6c; }
+#grid, #frame, .sheet, #office { color: #eff8fe; }
+#spacing { width: 24px; }
+#frame { left: 8px; top: 8px; right: 8px; bottom: 8px; }
+.sheet { right: 20px; bottom: 11px; height: 14px; width: 0px; text-align: right; font-size: 14px; }
+#office { left: 50%; top: 47%; width: 0px; font-size: 44px; text-align: center; }
+#instructions { left: 4px; top: -17px; color: #9e967a; font-size: 10px; }
+#schematic { width: 100%; height: 100%; }

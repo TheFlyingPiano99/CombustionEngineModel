@@ -1,0 +1,38 @@
+<rml>
+<head>
+    <link type="text/rcss" href="workshop.rcss"/>
+    <link type="text/rcss" href="vehicle.rcss"/>
+</head>
+<body>
+<div id="telemetry"><div id="speed"/><div id="engine"/><div id="warning"/><div id="delay"/></div>
+<div id="dock" action="dock"/>
+<div id="winch">
+    <div id="line" action="line"/>
+    <div id="haul" action="haul">REEL IN [I]</div>
+    <div id="payout" action="payout">PAY OUT [O]</div>
+    <div id="hint"/><div id="load"/>
+</div>
+<div id="deck">
+    <div id="deck-controls">
+        <div id="moor" action="moor"/><div id="anchor" action="anchor"/><div id="lamp" action="lamp"/>
+    </div>
+    <div id="mooring" class="rope">
+        <div id="moor-length" class="length"/>
+        <div id="moor-in" action="moor-in">HOLD [1] HAUL IN</div>
+        <div id="moor-out" action="moor-out">HOLD [2] LET OUT</div>
+        <div id="moor-state" class="state"/>
+    </div>
+    <div id="anchoring" class="rope">
+        <div id="anchor-length" class="length"/>
+        <div id="anchor-in" action="anchor-in">HOLD [3] HAUL IN</div>
+        <div id="anchor-out" action="anchor-out">HOLD [4] LET OUT</div>
+        <div id="anchor-state" class="state"/>
+    </div>
+    <div id="notice"/>
+</div>
+<div id="instructions">
+    <div id="fishing"><div id="fish-title"/><div id="fish-detail"/></div>
+    <div id="keys"/><div id="shortcuts"/>
+</div>
+</body>
+</rml>

@@ -7,6 +7,10 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # Audio playback backend for engine_audio_synthesis.hpp: WinMM on Windows, ALSA on Linux, silent otherwise.
 add_library(engine_audio STATIC src/audio/engine_audio_output.cpp)
 target_include_directories(engine_audio PUBLIC src)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # The audio synthesis headers exchange multi-word operating points atomically.
+    target_link_libraries(engine_audio PUBLIC atomic)
+endif()
 if(WIN32)
     target_link_libraries(engine_audio PRIVATE winmm)
 elseif(UNIX AND NOT APPLE)
@@ -33,9 +37,22 @@ if(NOT raylib_FOUND)
     FetchContent_MakeAvailable(raylib)
     target_compile_definitions(raylib PRIVATE SUPPORT_FILEFORMAT_JPG=1)
 endif()
-add_library(engine_gui STATIC src/ui/gui.cpp src/common/frame_monitor.cpp)
+# Both UI targets use the workshop stencil font and untextured triangles.
+include(FetchContent)
+function(engine_rmlui)
+    set(BUILD_SHARED_LIBS OFF)
+    set(RMLUI_FONT_ENGINE "none" CACHE STRING "Use the workshop font interface")
+    FetchContent_Declare(rmlui
+        URL https://codeload.github.com/mikke89/RmlUi/tar.gz/refs/tags/6.1
+        URL_HASH SHA256=b6088bf31858d31bfe657caecf49fd12d5a34f9a37fa1c3061757410c4eb0089
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+    FetchContent_MakeAvailable(rmlui)
+endfunction()
+engine_rmlui()
+add_library(engine_gui STATIC src/ui/rml_document.cpp src/ui/gui.cpp src/common/frame_monitor.cpp)
 target_include_directories(engine_gui PUBLIC src)
-target_link_libraries(engine_gui PRIVATE raylib)
+target_link_libraries(engine_gui PRIVATE raylib RmlUi::Core)
+target_compile_definitions(engine_gui PRIVATE ENGINE_UI_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets/ui")
 
 # The engineer on the test stand: a VRM 1.0 anime character (pixiv's VRM1_Constraint_Twist_Sample, VRM Public
 # License 1.0, redistribution and modification allowed) downloaded at configure time, with her skeleton, spring
@@ -137,7 +154,13 @@ add_custom_target(engine_drawings
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${engine_drawings}
             "$<TARGET_FILE_DIR:CombustionEngineModel>/engines"
     SOURCES ${engine_drawings} VERBATIM)
-add_dependencies(CombustionEngineModel engine_drawings)
+file(GLOB engine_ui_files CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/ui/*.rml"
+                                         "${CMAKE_CURRENT_SOURCE_DIR}/assets/ui/*.rcss")
+add_custom_target(engine_ui_assets
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:CombustionEngineModel>/ui"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${engine_ui_files} "$<TARGET_FILE_DIR:CombustionEngineModel>/ui"
+    SOURCES ${engine_ui_files} VERBATIM)
+add_dependencies(CombustionEngineModel engine_drawings engine_ui_assets)
 target_include_directories(CombustionEngineModel PRIVATE src)
 target_link_libraries(CombustionEngineModel PRIVATE engine_audio engine_gui)
 
@@ -195,7 +218,7 @@ if(ENGINE_VULKAN_VIEW)
     target_link_libraries(engine_scene PUBLIC engine_character raylib engine_document PRIVATE nlohmann_json::nlohmann_json)
     target_compile_definitions(engine_scene PRIVATE ENGINE_CHARACTER_MODEL="${ENGINE_CHARACTER_MODEL}")
     target_sources(CombustionEngineModel PRIVATE src/render/vulkan_engine_view.cpp src/audio/workshop_radio.cpp)
-    target_sources(engine_gui PRIVATE src/ui/workshop_ui.cpp)
+    target_sources(engine_gui PRIVATE src/ui/workshop_ui.cpp src/ui/radio.cpp)
     target_compile_definitions(engine_gui PUBLIC ENGINE_VULKAN_VIEW)
     target_link_libraries(CombustionEngineModel PRIVATE Vulkan::Vulkan glfw engine_scene)
     target_compile_definitions(CombustionEngineModel PRIVATE ENGINE_VULKAN_VIEW
@@ -269,6 +292,9 @@ if(BUILD_TESTING)
         target_link_libraries(workshop_ui_tests PRIVATE engine_gui raylib)
         target_compile_definitions(workshop_ui_tests PRIVATE ENGINE_SKY_DIR="${engine_shader_dir}")
         add_test(NAME workshop_ui COMMAND workshop_ui_tests)
+        add_executable(rml_ui_tests tests/rml_ui_tests.cpp)
+        target_link_libraries(rml_ui_tests PRIVATE engine_gui raylib)
+        add_test(NAME rml_ui COMMAND rml_ui_tests)
         add_executable(bible_tests tests/bible_tests.cpp)
         target_link_libraries(bible_tests PRIVATE engine_gui raylib)
         add_test(NAME bible COMMAND bible_tests)

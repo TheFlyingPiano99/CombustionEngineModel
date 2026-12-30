@@ -1,0 +1,39 @@
+<rml>
+<head>
+    <link type="text/rcss" href="workshop.rcss"/>
+    <link type="text/rcss" href="console.rcss"/>
+</head>
+<body>
+<div id="pages">
+    <div id="standalone">
+        <div id="camera" action="camera">CAMERA</div>
+        <div id="smoke" action="smoke">SMOKE</div>
+        <div id="avatar" action="avatar">AVATAR</div>
+        <div id="obstacle" action="obstacle">OBSTACLE</div>
+        <div id="audio" action="audio">AUDIO</div>
+        <div id="air" action="air">AIR</div>
+    </div>
+    <div id="electric" action="electric">ELECTRIC</div>
+    <div id="plots" action="plots">PLOTS</div>
+    <div id="back" action="back">RETURN</div>
+    <div id="run" action="run">RUN PROFILE</div>
+    <div id="cancel" action="cancel">CANCEL</div>
+    <div id="profiles" action="profiles">PROFILES</div>
+    <div id="older" action="older">&lt; OLDER</div>
+    <div id="newer" action="newer">NEWER &gt;</div>
+</div>
+<div id="archive">
+    <div id="delete" action="delete">DELETE</div>
+    <div id="axis" action="axis"><span id="pressure">X: PRESSURE (KPA)</span><span id="throttle">X: THROTTLE (%)</span></div>
+    <div id="previous" action="previous">&lt;</div>
+    <div id="next" action="next">&gt;</div>
+</div>
+<div id="modal">
+    <div id="confirm">
+        Do you really want to delete performance profile?
+        <div id="keep" action="keep">CANCEL</div>
+        <div id="remove" action="remove">YES, DELETE</div>
+    </div>
+</div>
+</body>
+</rml>

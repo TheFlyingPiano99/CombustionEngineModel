@@ -1,0 +1,24 @@
+#titleboard { margin-top: 70px; text-align: center; font-size: 29px; }
+#titleboard div { font-size: 15px; color: #bcbfb4; margin-top: 8px; }
+#meter { position: absolute; right: 81px; top: 23px; width: 90px; height: 90px; }
+#board { position: absolute; top: 150px; bottom: 144px; left: 32px; right: 32px; }
+#board.full { bottom: 0px; }
+#circuit-list { display: flex; flex-wrap: wrap; align-content: flex-start; position: absolute; width: 100%; top: 0px; bottom: 30px; overflow: hidden; }
+.cell { width: 33.33%; height: 76px; }
+.tile {
+    position: relative; margin-right: 12px; height: 64px; background-color: #1c2325;
+    border: 1px #866537; font-size: 12px; line-height: 32px; text-align: center;
+    white-space: nowrap; overflow: hidden;
+}
+.reading { color: #ffcd73; font-size: 14px; }
+.dim .reading { color: #a4acac; }
+.enabled { border-color: #ffcd73; background-color: #3e4a43; }
+.toggle:hover, #lamp:hover, .lower:hover, .raise:hover { background-color: #755e40; }
+#scroll { position: absolute; bottom: 10px; width: 100%; text-align: center; font-size: 12px; }
+#supply { position: absolute; left: 32px; right: 32px; bottom: 0px; height: 136px; display: flex; }
+#supply.hidden { display: none; }
+#supply .tile { flex: 1; height: 70px; }
+.lower, .raise { position: absolute; width: 34px; top: 30px; background-color: #485554; font-size: 18px; }
+.lower { left: 8px; }
+.raise { right: 8px; }
+#summary { position: absolute; width: 100%; bottom: 32px; font-size: 14px; text-align: center; }

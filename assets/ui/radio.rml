@@ -1,0 +1,29 @@
+<rml>
+<head>
+    <link type="text/rcss" href="workshop.rcss"/>
+    <link type="text/rcss" href="radio.rcss"/>
+</head>
+<body>
+<instrument id="cabinet"/>
+<instrument id="trim"/>
+<instrument id="speaker"/>
+<instrument id="grille"/>
+<instrument id="dial">
+    <instrument id="scale"/>
+</instrument>
+<div id="power" class="grab" action="power"><instrument kind="knob" id="power-knob"/></div>
+<div id="tuning" class="grab" action="tuning"><instrument kind="knob" id="tuning-knob"/></div>
+<instrument kind="caption" id="power-label"/>
+<instrument kind="caption" id="tuning-label" label="TUNING"/>
+<div id="volume" class="grab" action="volume"><instrument kind="knob" id="volume-knob"/></div>
+<instrument kind="caption" id="volume-label" label="VOLUME"/>
+<instrument id="band" action="band">
+    <instrument id="selector"/>
+    <instrument kind="caption" id="am" label="AM"/>
+    <instrument kind="caption" id="fm" label="FM"/>
+</instrument>
+<instrument kind="caption" id="frequency"/>
+<instrument kind="caption" id="message"/>
+<instrument id="lamp"/>
+</body>
+</rml>
