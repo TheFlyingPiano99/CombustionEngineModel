@@ -1927,7 +1927,68 @@ static void checkRoadTransmission(const std::filesystem::path& directory) {
     }
 }
 
+#include "world_travel.hpp"
+
 int main(int argc, char** argv) try {
+    checkWorldTravel();
+    {
+        auto travel=std::make_unique<EngineScene>();
+        const auto home=travel->getGlobalLocation();
+        const auto epoch=travel->deliveryGeneration();
+        const auto key=world::tileFor(home,15);
+        travel->setTerrainTile({key,2,{550,550,550,550}});
+        for(auto site:{world::Geodetic{-home.latitude_deg,home.longitude_deg-180},
+                       world::workshopLocation(6).coordinate,home}) {
+            site.height_m=600;
+            auto p=travel->flightPosition(site);
+            travel->setObserver(p,true);
+            require(world::bearingTo(travel->locationAt(travel->observerPosition()),site).distance_m<1 &&
+                    std::abs(p.z/u+travel->terrainDatum_m()-600)<.01 &&
+                    travel->deliveryGeneration()==epoch && travel->terrainCalibrated(),
+                    "A long flight step preserves geographic data and height through rebasing");
+        }
+        require(!travel->remoteFlight(),"Return to the workshop frame");
+        require(travel->terrainTileCount()==1,"A camera rebase leaves geographic tiles available");
+        const auto singapore=world::workshopLocation(6).coordinate;
+        const auto simulate=[&](world::travel::Pose from,world::Geodetic to,bool delayed) {
+            world::travel::Journey trip{world::travel::Flight(from,to,550),{}};
+            double peak=from.eye.height_m;
+            Vector3 eye{};
+            while(!trip.arrived()) {
+                const double dt=1./60;
+                trip.advance(dt,true);
+                if(!delayed || trip.elapsed>trip.flight.duration-.05) trip.refine(550,dt);
+                const auto pose=trip.pose();
+                peak=std::max(peak,pose.eye.height_m);
+                eye=travel->flightPosition(pose.eye);
+                travel->setObserver(eye,true);
+                require(world::bearingTo(travel->locationAt(travel->observerPosition()),pose.eye).distance_m<1,
+                        "The projected ground track follows the geodesic across frame changes");
+            }
+            if(delayed) trip.refine(550,1);
+            const auto pose=trip.pose();
+            require(std::abs(pose.eye.height_m-600)<1 &&
+                    world::bearingTo(travel->locationAt(eye),to).distance_m<1,"Flight endpoint at 50 m");
+            std::cout<<"World travel "<<trip.flight.route.distance()<<" m in "<<trip.elapsed
+                     <<" s, peak "<<peak<<" m, clearance "<<pose.eye.height_m-550<<" m\n";
+            return pose;
+        };
+        const world::travel::Pose start{{home.latitude_deg,home.longitude_deg,600},0,0};
+        simulate(start,{47.44,19.05},false);
+        const auto arrival=simulate(start,singapore,false);
+        simulate(arrival,home,true);
+        simulate(world::travel::globePose(0,-160,80),home,false);
+        require(!travel->remoteFlight(),"End the return flight at home");
+        const auto original=travel->getWorkshopLocationIndex();
+        bool rejected=false;
+        try { travel->teleportWorkshop(1,"nonexistent-flight-test-launch.xml"); }
+        catch(const std::exception&) { rejected=true; }
+        require(rejected && travel->getWorkshopLocationIndex()==original &&
+                travel->deliveryGeneration()==epoch,"Failed preparation preserves the active workshop");
+        travel->setFlightOrigin(home);
+        require(travel->deliveryGeneration()!=epoch,"A destructive origin change invalidates deliveries");
+    }
+    if(argc==3 && std::string_view(argv[2])=="--world-travel") return 0;
     if(argc==3 && std::string_view(argv[2])=="--transmission") {
         checkRoadTransmission(argv[1]);
         return 0;

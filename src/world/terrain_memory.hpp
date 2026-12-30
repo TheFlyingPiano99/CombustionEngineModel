@@ -53,17 +53,40 @@ inline void includeFine(std::vector<TileKey>& keys,const ElevationStream& stream
         }
 }
 
+struct Destination {
+    std::vector<TileKey> heights,ground;
+    explicit Destination(std::optional<Geodetic> site) {
+        if(!site) return;
+        const auto keys=TerrainCache::keys(tileFor(*site,TerrainCache::zoom));
+        heights={keys[0],keys[1]};
+        ground={keys[1],keys[2]};
+    }
+    std::optional<float> elevation(Geodetic site,const ElevationStream& stream) const {
+        for(auto key:heights) {
+            const auto tile=stream.get(key);
+            if(!tile || !tile->decoded) continue;
+            const auto uv=tileUv(key,site);
+            const float h=tile->decoded->sample(uv[0],uv[1]);
+            if(usableElevation(h)) return h;
+        }
+        return {};
+    }
+};
+
 // The skyline and ground atlases address the same vector tiles. Borrow
 // full maps for distant footprints, and keep the skyline child in place
 // while its local roads/cover are loading. Never copy or thin footprints.
 inline std::vector<TileKey> handoff(GroundStream& maps,TileStream<MapData>& outlines,
                                     const std::vector<TileKey>& local,const std::vector<TileKey>& distant,
-                                    SkylineWindow& skyline) {
-    maps.retarget(local,distant);
+                                    SkylineWindow& skyline,const std::vector<TileKey>& preload={}) {
+    maps.retarget(local,distant,preload);
     skyline.fill({});
     constexpr int parent=StreamPolicy{}.localZoom-2;
     maps.forCached([&](TileKey key,const auto& tile) {
-        if(key.zoom>=parent) footprintSlot(skyline,key)=tile.decoded;
+        if(key.zoom<parent) return;
+        if(std::ranges::find(preload,key)!=preload.end() &&
+           std::ranges::find(local,key)==local.end() && std::ranges::find(distant,key)==distant.end()) return;
+        footprintSlot(skyline,key)=tile.decoded;
     });
     std::vector<TileKey> missing;
     for(auto key:distant) {

@@ -898,6 +898,8 @@ int main(int argc, char** argv) {
         world::Geodetic lastPoll{};
         double lastHeight=0;
         bool wasSpace=false,wasFast=false;
+        std::uint64_t preloadId=0;
+        world::residency::Destination preload(std::nullopt);
         // Stream the actual waterfront during the main menu as well as play.
         const auto streamTerrain = [&] {
             const auto view=engineView->streamingView();
@@ -906,7 +908,11 @@ int main(int argc, char** argv) {
             const double terrainDistance_m=view.distance_m;
             const bool space=view.space;
             const bool fast=!space && ahead && tilePlanner.fastFlight(eye,view.speed_m_s,wasFast);
-            const bool modeChanged=space!=wasSpace || fast!=wasFast || !planned;
+            const bool modeChanged=space!=wasSpace || fast!=wasFast || !planned || preloadId!=view.travelId;
+            if(preloadId!=view.travelId) {
+                preloadId=view.travelId;
+                preload=world::residency::Destination(view.destination);
+            }
             const auto frameTime=std::chrono::steady_clock::now();
             // Fast flight, teleports and returns from orbit bypass batching.
             if(frameTime<nextPoll && !modeChanged &&
@@ -955,7 +961,7 @@ int main(int argc, char** argv) {
                 tilePlanner.streamTiles(eye,std::min(localRadius,terrainDistance_m),ahead);
             const float range=view.buildingRange_m;
             const bool roofs=range>0 && !space;
-            const bool replan=modeChanged || visibleTerrain!=previousVisibleTerrain;
+            const bool replan=modeChanged || visibleTerrain!=previousVisibleTerrain || (retry && view.destination);
             const auto transit=fast && replan ? tilePlanner.transitTiles(eye,*ahead) : world::TileStreamPlanner::Transit{};
             if(replan) {
                 planned=true;
@@ -978,7 +984,7 @@ int main(int argc, char** argv) {
                     const auto it=std::find(priority.begin()+2,priority.end(),broad);
                     if(it!=priority.end()) std::rotate(priority.begin()+2,it,it+1);
                 }
-                elevationTiles.retarget(priority);
+                elevationTiles.retarget(priority,{},preload.heights);
             }
             const bool mapChanged=replan || range!=plannedRange || roofs!=plannedRoofs;
             if (mapChanged) {
@@ -995,7 +1001,7 @@ int main(int argc, char** argv) {
                 depths.retarget(depthKeys);
                 for(auto& d:depthWindow)
                     if(d && std::ranges::find(depthKeys,d->key)==depthKeys.end()) d.reset();
-                skylineKeys=world::residency::handoff(maps,outlines,mapKeys,plan.skyline,skyline);
+                skylineKeys=world::residency::handoff(maps,outlines,mapKeys,plan.skyline,skyline,preload.ground);
                 nextOutlines={};
                 const auto local=[&](auto key){return std::ranges::find(mapKeys,key)!=mapKeys.end();};
                 for(auto* window:{&mapWindow,&buildingWindow,&horizonWindow})
@@ -1033,6 +1039,10 @@ int main(int argc, char** argv) {
             engineView->setMapWindow(mapWindow,buildingWindow,horizonWindow,skyline);
             // Only transfer immutable handles here, including during play.
             const bool menu = engineView->inMainMenu();
+            if(view.destination) {
+                if(auto height=preload.elevation(*view.destination,elevationTiles))
+                    engineView->destinationElevation(*height);
+            }
             auto readyElevations=elevationTiles.collect(elevationKeys);
             for(auto& [key,data]:readyElevations)
                 engineView->setElevationTile(std::move(data.decoded));
@@ -1175,10 +1185,8 @@ int main(int argc, char** argv) {
 #ifdef ENGINE_VULKAN_VIEW
             const double frameSimulation_s = engine.getSimulatedTime_s();
             const bool wasInMenu = engineView->inMainMenu();
-            // Only a jump during input invalidates deliveries. A floating
-            // origin change during rendering keeps the geographic window.
-            const auto priorOrigin = engineView->terrainOrigin();
-            const bool wasRemote = engineView->remoteFlight();
+            const auto deliveries=engineView->deliveryGeneration();
+            const bool wasGuided=engineView->guidedFlight();
             auto input = engineView->readControls(gui, engine.getMagnetoCount(),
                                                   engine.getCoolantState().has_value(), frameTime_s);
             if (!engineView->isOpen()) break;
@@ -1200,16 +1208,27 @@ int main(int argc, char** argv) {
 #ifdef ENGINE_VULKAN_VIEW
             if (input.planetViewToggle) engineView->togglePlanetOverview();
             if (input.useRealTime || input.localTime) engineView->setLocalTime(input.localTime);
-            if (input.returnToWorkshop) engineView->teleportWorkshop(engineView->workshopLocationIndex());
+            const auto current=engineView->workshopLocationIndex();
+            if(wasGuided && !engineView->guidedFlight()) destination.clear();
+            std::optional<std::size_t> arrived;
             if (input.flyTo) {
                 engineView->flyTo(input.flyTo->location);
                 destination = input.flyTo->name;
-            }
-            if (input.workshopLocationChange) try {
-                const auto count = engineView->workshopLocationCount();
-                const auto current = std::ptrdiff_t(engineView->workshopLocationIndex());
-                const auto next = std::size_t((current + input.workshopLocationChange + std::ptrdiff_t(count)) %
-                                              std::ptrdiff_t(count));
+            } else if(input.workshopLocationChange || input.returnToWorkshop) {
+                const auto index=world::workshopDestination(current,input.workshopLocationChange);
+                if(index==current && !engineView->planetOverview() && !engineView->standInBackground())
+                    engineView->teleportWorkshop(current);
+                else {
+                    const auto& site=world::workshopLocation(index);
+                    engineView->flyTo(site.coordinate,index);
+                    destination=site.name;
+                }
+            } else arrived=engineView->advanceFlight(frameTime_s);
+            // Only a presented arrival may transfer the stand, even if a menu
+            // selection was replaced or cancelled during the approach.
+            if(arrived && *arrived==current) engineView->teleportWorkshop(current);
+            else if(arrived) try {
+                const auto next=*arrived;
                 // Validate the new stand before leaving the old one.
                 auto& arrival = parked[next];
                 if (!arrival) {
@@ -1260,14 +1279,13 @@ int main(int argc, char** argv) {
                 data.manifoldPressure_kPa=data.exhaustTemperature_K=std::numeric_limits<float>::quiet_NaN();
                 status=engineView->workshopLocationName()+" / "+profile.name;
             } catch (const std::exception& error) {
-                input.workshopLocationChange=0;
+                destination.clear();
                 status=std::string("Workshop transfer failed: ")+error.what();
+                engineView->showTravelError(status);
             }
-            const auto origin = engineView->terrainOrigin();
-            if (!engineView->remoteFlight()) destination.clear();
-            if (input.workshopLocationChange || input.returnToWorkshop || input.flyTo ||
-                wasRemote != engineView->remoteFlight() ||
-                (wasRemote && (priorOrigin.latitude_deg!=origin.latitude_deg || priorOrigin.longitude_deg!=origin.longitude_deg))) {
+            if (!engineView->remoteFlight() && !engineView->guidedFlight()) destination.clear();
+            // A guided flight can rebase during input without discarding any geographic data.
+            if (deliveries!=engineView->deliveryGeneration()) {
                 weather.setLocation(engineView->terrainCenter());
                 engineView->setWeather({});
                 elevationTiles.resetDelivery();

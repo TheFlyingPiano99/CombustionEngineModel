@@ -94,6 +94,12 @@ namespace {
         require(click(965,190+28*13).workshopLocationChange==-1,"Previous works on its right half too");
         gui.toggleWorkshopMenu(GUI::WorkshopMenu::world);
         require(click(820,190+28*14).workshopLocationChange==1,"Next works on its left half too");
+        gui.toggleWorkshopMenu(GUI::WorkshopMenu::world);
+        require(click(870,218).showWorkshops && click(801,190+28*2).returnToWorkshop,
+                "Selecting the current hangar requests a return");
+        const auto last=world::workshopLocations.size()-1;
+        require(world::workshopDestination(0,-1)==last && world::workshopDestination(last,1)==0 &&
+                world::workshopDestination(2,-2)==0,"Resolve named hangars and wrap in both directions");
     }
 
     void worldTimeControls() {

@@ -112,6 +112,73 @@ void admissionPressure() {
     require(!memory->stats().used && !memory->stats().parked,"Stream teardown releases active and parked charges");
 }
 
+void destinationPreload() {
+    const auto site=tileCenter(c);
+    const residency::Destination target(site);
+    require(target.heights.size()==2 && target.ground.size()==2 && target.heights.front()==c,
+            "Bounded destination set");
+    std::vector<TileKey> order;
+    auto memory=std::make_shared<TileMemory>();
+    ElevationStream heights([&](TileKey key,auto& out) {
+        order.push_back(key);
+        const float h=key.zoom==15 ? 325 : 300;
+        out.decoded=std::make_shared<TerrainTile>(TerrainTile{key,2,{h,h,h,h}});
+        return true;
+    },1,1);
+    heights.useMemory(memory,residency::cost);
+    require(!target.elevation(site,heights),"Missing DEM has no estimate");
+    const auto parent=target.heights.back();
+    heights.retarget({a,b,parent},{},{parent});
+    waitFor([&]{return heights.size()==3;});
+    require(target.elevation(site,heights)==300 && order==std::vector{a,b,parent},
+            "Visible centre first, shared parent only once");
+    heights.retarget({a,b},{},target.heights);
+    waitFor([&]{return heights.size()==4;});
+    require(target.elevation(site,heights)==325 && heights.collect({a,b}).size()==2 &&
+            !heights.get(c,true),"Detail available without publishing remote terrain");
+    heights.retarget({},{},target.heights);
+    require(heights.size()==2 && heights.deliveredCount()==0,"Keep destination in space mode");
+    heights.retarget({c,parent});
+    require(heights.collect({c,parent}).size()==2,"Promote without refetching");
+    heights.retarget({a,b},{},target.heights);
+    heights.retarget({c,parent});
+    require(heights.collect({c,parent}).size()==2 && order.size()==4,
+            "Returning from preload-only re-delivers a retired slot");
+
+    GroundStream maps([](TileKey key,auto& out) {
+        auto tile=std::make_shared<MapTile>();
+        tile->key=key;
+        out.decoded=tile;
+        return true;
+    },4,1);
+    TileStream<MapData> outlines([](TileKey,MapData&){return false;},1,1);
+    auto window=std::make_unique<SkylineWindow>();
+    const TileKey shared{13,parent.x+32,parent.y};
+    maps.retarget({shared},{},target.ground);
+    waitFor([&]{return maps.size()==3;});
+    residency::handoff(maps,outlines,{}, {shared},*window,target.ground);
+    const auto& slot=footprintSlot(*window,parent);
+    require(slot && slot->key==shared,"A remote map cannot overwrite a visible skyline slot");
+
+    std::atomic<int> starts=0;
+    std::atomic<bool> retired=false;
+    TileStreamService late([&](TileKey key,std::string& value,std::stop_token stop) {
+        if(key==a && ++starts==1) {
+            for(int i=0;i<1000 && !stop.stop_requested();++i) std::this_thread::sleep_for(1ms);
+            retired=true;
+            value="stale";
+        } else value="new";
+        return true;
+    },4,2);
+    late.retarget({},{},{a});
+    waitFor([&]{return starts==1;});
+    late.retarget({b},{},{a});
+    late.retarget({},{},{b});
+    late.retarget({},{},{a});
+    waitFor([&]{return retired && late.get(a).has_value();});
+    require(starts==2 && late.get(a)=="new","Only the current visit owns a delayed completion");
+}
+
 void revisit() {
     auto pool=std::make_shared<TileMemory>();
     std::atomic<int> fetched=0;
@@ -433,6 +500,7 @@ void recovery() {
 int main() try {
     residencyBudget();
     admissionPressure();
+    destinationPreload();
     revisit();
     completion();
     lakeRecovery();

@@ -84,7 +84,8 @@ public:
     struct StreamingView {
         world::Geodetic center;
         world::TileMemory::Camera camera;
-        std::optional<world::Geodetic> ahead;
+        std::optional<world::Geodetic> ahead,destination;
+        std::uint64_t travelId=0;
         float speed_m_s, buildingRange_m;
         double distance_m, aerialAltitude_m;
         bool space;
@@ -100,8 +101,13 @@ public:
     void setRoadSlopeLimit(bool enabled);
     world::Geodetic terrainCenter() const;
     world::Geodetic terrainOrigin() const;
+    std::uint64_t deliveryGeneration() const;
     bool remoteFlight() const;
-    void flyTo(world::Geodetic location);
+    void flyTo(world::Geodetic location,std::optional<std::size_t> hangar={});
+    std::optional<std::size_t> advanceFlight(double seconds);
+    bool guidedFlight() const;
+    void showTravelError(std::string message);
+    void destinationElevation(double metres);
     bool terrainCalibrated() const;
     void setPlanetOverview(bool enabled);
     void togglePlanetOverview();

@@ -6510,8 +6510,6 @@ float EngineScene::interpolatedHeight(float x,float y) const {
 }
 
 void EngineScene::teleportWorkshop(std::size_t index, const std::filesystem::path& stockLaunch) {
-    if(truck.driving || boat.aboard) takeControl(FlightTarget::hangar);
-    if(activeTruck) switchTruck(0);
     index %= berths.size();
     const auto current = getWorkshopLocationIndex();
     if (index != current) {
@@ -6523,6 +6521,12 @@ void EngineScene::teleportWorkshop(std::size_t index, const std::filesystem::pat
                 fresh->truck.install(stockLaunch.parent_path()/Car::stockDrawing);
             next = std::move(fresh);
         }
+    }
+    // A bad destination drawing must leave the current vehicle and stand intact.
+    if(truck.driving || boat.aboard) takeControl(FlightTarget::hangar);
+    if(activeTruck) switchTruck(0);
+    if(index!=current) {
+        auto& next=berths[index];
         std::swap(boat,next->launch);
         std::swap(truck,next->truck);
         std::swap(launches,next->launches);
@@ -6562,6 +6566,26 @@ void EngineScene::setGlobalLocation(world::Geodetic location) {
     if (!location.valid()) throw std::invalid_argument("Invalid workshop location");
     planetWorld.setLocation(location);
     setFlightOrigin(std::nullopt);
+}
+
+Vector3 EngineScene::flightPosition(world::Geodetic eye) {
+    // At cruise a single frame can cross several tangent planes. Reproject
+    // directly from the geographic route, including the antipode's up offset.
+    constexpr float u=unitsPerMeter;
+    const float z=(eye.height_m-terrainDatum_m())*u;
+    eye.height_m=0;
+    const auto distance=[&](const world::LocalFrame& frame) {
+        const auto p=frame.toLocal(eye);
+        return std::hypot(p.east_m,p.north_m,p.up_m);
+    };
+    const auto& home=sailingFrame ? *sailingFrame : planetWorld.localFrame();
+    const float radius=std::max(cameraRadius(),std::min(buildingRadiusLimit(),objectRanges.buildingBudget()*u))/u;
+    if(flightFrame && distance(home)<radius)
+        changeFlightFrame(std::nullopt);
+    else if(distance(terrainFrame())>(flightFrame ? 12000.f : radius+2000.f))
+        changeFlightFrame(world::LocalFrame(eye));
+    const auto p=terrainFrame().toLocal(eye);
+    return {p.east_m*u,p.north_m*u,z};
 }
 
 void EngineScene::setObserver(Vector3 position,bool freeFlight) {
@@ -6661,6 +6685,7 @@ void EngineScene::resetTerrainFrame() {
 }
 
 void EngineScene::setFlightOrigin(std::optional<world::Geodetic> origin) {
+    ++deliveryEpoch;
     rememberTruckSite();
     flightShift=FlightShift::none;
     if (origin) flightFrame.emplace(*origin);

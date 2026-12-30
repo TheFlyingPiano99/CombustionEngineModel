@@ -110,6 +110,8 @@ public:
     const world::Geodetic& getGlobalLocation() const { return planetWorld.location(); }
     // A search flight borrows the renderer, not the workshop or its boat.
     void setFlightOrigin(std::optional<world::Geodetic> origin);
+    Vector3 flightPosition(world::Geodetic eye);
+    std::uint64_t deliveryGeneration() const { return deliveryEpoch; }
     bool remoteFlight() const { return flightFrame.has_value(); }
     const world::LocalFrame& terrainFrame() const {
         if(flightFrame) return *flightFrame;
@@ -212,6 +214,10 @@ public:
     // Inside the grid, gaps use parent data or interpolated neighbours.
     // Outside the grid (or without any samples) use the local shore base.
     float terrainHeightAt(Vector3 localPosition) const;
+    bool coversFlightTarget(Vector3 p,float up_m) const {
+        return !terrainGrid.empty() && std::abs(up_m)<100 &&
+            std::hypot(p.x-gridCenter.x,p.y-gridCenter.y)<std::min(cameraRadius(),1000.f*test_stand::unitsPerMeter);
+    }
     float waterDepthAt(Vector3 p) const; // metres; zero on land
     float cameraFloor(Vector3 p,float dryClearance_m) const;
     // Surface elevation (m), depth (m, zero when dry), east/north grade.
@@ -657,6 +663,7 @@ private:
     void submitTerrain(float elapsed,TerrainJob job);
     void publishTerrain();
     void resetTerrainFrame();
+    std::uint64_t deliveryEpoch=0;
     enum class FlightShift { none, away, home };
     FlightShift flightShift=FlightShift::none;
     void changeFlightFrame(std::optional<world::LocalFrame> next);

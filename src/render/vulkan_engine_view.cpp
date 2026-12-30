@@ -25,6 +25,7 @@
 #include "audio/workshop_radio.hpp"
 #include "audio/radio_http.hpp"
 #include "world/star_catalog.hpp"
+#include "world/world_travel.hpp"
 #include "world/terrain_cache.hpp"
 #include "ui/workshop_ui.hpp"
 #include "ui/navigation_map.hpp"
@@ -702,12 +703,35 @@ struct VulkanEngineView::Impl {
         bool remote;
     };
     std::optional<FlightPose> orbitReturn;
+    std::optional<world::travel::Journey> journey;
+    std::optional<double> destinationHeight;
+    std::uint64_t travelId=0;
+    bool enteringHangar=false;
+    std::string travelError;
+    double travelErrorUntil=0;
+
+    void cancelFlight() {
+        enteringHangar=false;
+        journey.reset();
+        destinationHeight.reset();
+        flightResidual=freeVelocity={};
+    }
     Vector3 flightResidual{};
     Vector3 freeEye{0, -8.0f * test_stand::unitsPerMeter, 3.0f * test_stand::unitsPerMeter};
     Vector3 freeVelocity{}; // metres/s, only while actively flying
     Vector3 freeForward{1, 0, 0};
     float freeYaw = 0;
     float freePitch = 0;
+    world::travel::Pose flightStart() const {
+        if(planetMode) return world::travel::globePose(rayEye.x,rayEye.y,rayEye.z);
+        const auto eye=freeCamera ? freeEye : rayEye;
+        const auto forward=freeCamera ? freeForward : rayForward;
+        const auto site=scene.locationAt(eye);
+        const auto yaw=world::travel::localYaw(std::atan2(forward.y,forward.x),scene.terrainFrame().origin(),site);
+        return world::travel::localPose(site,eye.z/test_stand::unitsPerMeter,
+            scene.terrainDatum_m(),yaw,
+            std::atan2(forward.z,std::hypot(forward.x,forward.y)));
+    }
     workshop::FlightSpeed freeSpeed;
     float flightSpeed() const {
         const auto& key=uiInput.keys;
@@ -1122,6 +1146,7 @@ struct VulkanEngineView::Impl {
 
     void setPlanetMode(bool enabled) {
         if (planetMode == enabled) return;
+        cancelFlight();
         if (enabled && freeCamera) {
             scene.returnFromFlight();
             freeCamera = false;
@@ -1138,6 +1163,7 @@ struct VulkanEngineView::Impl {
     }
 
     void toggleFreeCamera() {
+        cancelFlight();
         orbitReturn.reset();
         flightResidual={};
         chromeCapture=panelCapture=dragging=clickCandidate=false;
@@ -1354,6 +1380,7 @@ struct VulkanEngineView::Impl {
     }
 
     void glideToSelection(GUI& gui,float distance) {
+        cancelFlight();
         if(scene.truck.driving) {
             truckCamera.resetOrbit();
             drivingClock={};
@@ -2076,6 +2103,12 @@ struct VulkanEngineView::Impl {
                     applyCursor();
                     return {};
                 }
+                const auto& key=uiInput.keys;
+                const bool looking=rightHeld && !uiInput.clicked[GLFW_MOUSE_BUTTON_RIGHT] &&
+                    (lastWindowMouse.x!=windowMouse.x || lastWindowMouse.y!=windowMouse.y);
+                if(journey && (looking || key[KEY_W] || key[KEY_S] || key[KEY_A] || key[KEY_D] ||
+                               key[KEY_E] || key[KEY_Q] || uiInput.pressed[GLFW_KEY_O]))
+                    cancelFlight();
                 if(uiInput.pressed[GLFW_KEY_O]) {
                     if(orbitReturn) {
                         // The shortcut stores local coordinates, which may
@@ -2108,7 +2141,6 @@ struct VulkanEngineView::Impl {
                                std::cos(freePitch) * std::sin(freeYaw), std::sin(freePitch)};
                 const Vector3 worldUp{0, 0, 1};
                 const Vector3 right = Vector3Normalize(Vector3CrossProduct(freeForward, worldUp));
-                const auto& key = uiInput.keys;
                 Vector3 move = Vector3Add(Vector3Scale(freeForward, float(key[KEY_W] - key[KEY_S])),
                                           Vector3Scale(right, float(key[KEY_D] - key[KEY_A])));
                 move.z += float(key[KEY_E] - key[KEY_Q]);
@@ -4963,6 +4995,25 @@ struct VulkanEngineView::Impl {
             }
         }
         createUi(data, gui);
+        if(enteringHangar && !cameraMotion.moving()) enteringHangar=false;
+        if(!mainMenu && !scene.remoteFlight() && !scene.offshoreFrame() &&
+           (enteringHangar || (journey && !journey->presented))) {
+            // Briefly mask an opaque surface crossing along the flight path.
+            const auto eye=Vector3Scale(rayEye,1.f/test_stand::unitsPerMeter);
+            const float edge=std::max({hall.aft_m-eye.x,eye.x-hall.fore_m,
+                                       std::abs(eye.y)-hall.halfWidth_m,
+                                       eye.z-hall.floor_m-hall.roofHeight_m(eye.y)});
+            if(std::abs(edge)<1.5f) {
+                workshop_ui::Frame scope(chromeCanvas,uiInput);
+                const auto alpha=uint8_t(255*world::travel::ease(1-std::abs(edge)/1.5));
+                workshop_ui::rectangle({0,0,chromeWidth,chromeHeight},{15,21,24,alpha});
+            }
+        }
+        if(!mainMenu && glfwGetTime()<travelErrorUntil) {
+            workshop_ui::Frame scope(chromeCanvas,uiInput);
+            workshop_ui::rectangle({18,70,chromeWidth-36,36},{29,36,38,235});
+            workshop_ui::text(travelError.c_str(),{30,79},16,copper);
+        }
         if(inspect && compass.isRaised() && !browsing() && overlaysVisible) {
             workshop_ui::Frame scope(chromeCanvas,uiInput);
             const float x=chromeWidth*.5f-54;
@@ -5611,6 +5662,7 @@ struct VulkanEngineView::Impl {
         if(gpuFailure) std::rethrow_exception(gpuFailure);
         if (presentation == vk::Result::eSuccess || presentation == vk::Result::eSuboptimalKHR) {
             ++presentedFrames;
+            if(journey && !mainMenu) journey->onPresent();
             if(presentedFrames%60==1) {
                 sampleDeviceMemory();
                 if(timing && readMemory) std::fprintf(stderr,"[gpu-memory] local %llu peak %llu budget %llu bytes\n",
@@ -5929,41 +5981,106 @@ void VulkanEngineView::setRadioReception(float supply, std::string message, bool
     impl->radioMessage = std::move(message);
 }
 world::Geodetic VulkanEngineView::terrainOrigin() const { return impl->scene.terrainFrame().origin(); }
+std::uint64_t VulkanEngineView::deliveryGeneration() const { return impl->scene.deliveryGeneration(); }
 bool VulkanEngineView::remoteFlight() const { return impl->scene.remoteFlight(); }
-void VulkanEngineView::flyTo(world::Geodetic location) {
-    if (!location.valid()) return;
-    impl->orbitReturn.reset();
-    impl->flightResidual=impl->freeVelocity={};
-    if (!impl->freeCamera) impl->toggleFreeCamera();
-    if(remoteFlight()) impl->scene.setFlightOrigin(std::nullopt);
-    const auto local=impl->scene.terrainFrame().toLocal(location);
+void VulkanEngineView::flyTo(world::Geodetic location,std::optional<std::size_t> hangar) {
+    if(!location.valid()) return;
+    auto& v=*impl;
+    const auto start=v.flightStart();
     constexpr float u=test_stand::unitsPerMeter;
-    // Keep the workshop coordinate frame while its billboard can be in
-    // range, including later increases to the adaptive draw distance.
-    const double localRange=std::max(world::StreamPolicy{}.localRadius_m,
-        double(std::min(impl->scenery.buildingBudget(),impl->scene.buildingRadiusLimit()/u)));
-    if (std::hypot(local.east_m,local.north_m,local.up_m)<localRange) {
-        impl->freeEye = {local.east_m*u,local.north_m*u,120*u};
-    } else {
-        impl->scene.setFlightOrigin(location);
-        impl->freeEye = {0,0,120*u};
-    }
-    impl->freeYaw = 1.57079633f;
-    impl->freePitch = -.8f;
-    impl->freeForward = {0,std::cos(impl->freePitch),std::sin(impl->freePitch)};
-    impl->dragging = impl->clickCandidate = false;
-    impl->floorDrag.reset();
-    impl->cameraReady = true;
-    impl->dialogue.dismiss();
+    const double ground=v.planetMode ? 0 :
+        v.scene.terrainHeightAt(v.freeCamera ? v.freeEye : v.rayEye)/u+v.scene.terrainDatum_m();
+    if(!v.freeCamera) v.toggleFreeCamera();
+    v.cancelFlight();
+    v.orbitReturn.reset();
+    v.dragging=v.clickCandidate=false;
+    v.floorDrag.reset();
+    v.dialogue.dismiss();
+    v.cameraReady=true;
+    ++v.travelId;
+    v.travelErrorUntil=0;
+    v.journey.emplace(world::travel::Flight(start,location,ground),hangar);
+    v.journey->ground=ground;
+    advanceFlight(0);
 }
+
+bool VulkanEngineView::guidedFlight() const {
+    return impl->journey && !impl->journey->presented;
+}
+
+void VulkanEngineView::destinationElevation(double metres) {
+    if(impl->journey && std::isfinite(metres)) impl->destinationHeight=metres;
+}
+
+std::optional<std::size_t> VulkanEngineView::advanceFlight(double seconds) {
+    auto& v=*impl;
+    if(!v.journey || v.mainMenu || !glfwGetWindowAttrib(v.window.get(),GLFW_FOCUSED)) return {};
+    auto& trip=*v.journey;
+    if(auto index=trip.takeArrival()) {
+        v.cancelFlight();
+        return index;
+    }
+    trip.advance(seconds,true);
+    const auto& route=trip.flight.route;
+    constexpr float u=test_stand::unitsPerMeter;
+    auto sample=trip.pose();
+    v.freeEye=v.scene.flightPosition(sample.eye);
+    const auto& frame=v.scene.terrainFrame();
+    const auto target=frame.toLocal(route.destination);
+    const Vector3 landing{target.east_m*u,target.north_m*u,0};
+    const double datum=v.scene.terrainDatum_m();
+    // Only consult the local surface once the mesh covers the destination.
+    const bool resolved=v.scene.coversFlightTarget(landing,target.up_m);
+    if(resolved)
+        trip.refine(v.scene.terrainHeightAt(landing)/u+datum,seconds);
+    else if(v.destinationHeight)
+        trip.refine(*v.destinationHeight,seconds);
+    else if(route.distance()>1000)
+        trip.refine(datum,seconds);
+    sample=trip.pose();
+    v.freeEye.z=(sample.eye.height_m-datum)*u;
+    if(trip.elapsed>trip.flight.turn) {
+        // A temporary flat surface can be higher than the prefetched DEM.
+        // Leave room for the outdoor view even if the mesh misses the flight.
+        const double approach=world::travel::ease(1-(trip.flight.duration-trip.elapsed));
+        const float margin=resolved ? 1.f : float(std::lerp(1.,world::travel::clearance_m,approach));
+        v.freeEye.z=std::max(v.freeEye.z,v.scene.terrainHeightAt(v.freeEye)+margin*u);
+    }
+    v.freeEye.z=std::max(v.freeEye.z,v.scene.cameraFloor(v.freeEye,1));
+    v.freeYaw=float(world::travel::localYaw(sample.yaw,sample.eye,frame.origin()));
+    v.freePitch=float(sample.pitch);
+    const float east=std::cos(v.freeYaw),north=std::sin(v.freeYaw);
+    v.freeForward={east*std::cos(v.freePitch),north*std::cos(v.freePitch),std::sin(v.freePitch)};
+    v.freeVelocity={east*float(sample.speed_m_s),north*float(sample.speed_m_s),0};
+    return {};
+}
+
+void VulkanEngineView::showTravelError(std::string message) {
+    impl->travelError=std::move(message);
+    impl->travelErrorUntil=glfwGetTime()+6;
+}
+
 void VulkanEngineView::teleportWorkshop(std::size_t index) {
+    const bool glide=impl->freeCamera;
+    constexpr float u=test_stand::unitsPerMeter;
+    const auto eye=impl->freeEye;
+    const float clearance=eye.z-impl->scene.terrainHeightAt(eye);
     impl->scene.teleportWorkshop(index,impl->stockLaunch);
+    impl->cancelFlight();
     impl->freeCamera = impl->planetMode = false;
     impl->updateTitle();
     impl->anchor = Impl::Anchor::engine;
     impl->azimuth = -1.22f;
     impl->elevation = .55f;
     impl->cameraMotion = {};
+    if(glide) {
+        // The new stand is at the horizontal origin. Preserve arrival clearance
+        // across the change of vertical datum and seed the listener as well.
+        const Vector3 start{0,0,impl->scene.terrainHeightAt({})+clearance};
+        impl->cameraMotion.advance({start,Vector3Add(start,Vector3Scale(impl->freeForward,10*u))},0);
+        impl->cameraMotion.redirect(1.6f);
+        impl->enteringHangar=true;
+    }
     impl->cameraUp = {0,0,1};
     impl->cameraReady = impl->havePreviousState = false;
     impl->panelCapture = impl->dragging = impl->clickCandidate = false;
@@ -6006,6 +6123,10 @@ world::Geodetic VulkanEngineView::terrainCenter() const {
 VulkanEngineView::StreamingView VulkanEngineView::streamingView() const {
     StreamingView result{};
     result.center=terrainCenter();
+    if(guidedFlight()) {
+        result.destination=impl->journey->flight.route.destination;
+        result.travelId=impl->travelId;
+    }
     result.buildingRange_m=impl->scenery.buildingBudget();
     result.camera.eye=result.center;
     if(impl->planetMode) {
