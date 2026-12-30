@@ -17,6 +17,8 @@ On x86-64 the workshop checks CPU and OS AVX support before entering accelerated
 
 ## Install and start
 
+**Steam.** Install and launch from the Steam Library. Steam manages updates and file verification. Keep your GPU driver current. On Linux use the native Steam Linux Runtime 4 launch with X11 or XWayland and a working XDG desktop portal for XML dialogs. To move the cache on Linux, put `ENGINE_CACHE_DIR="/absolute/path/to/cache" %command%` in Steam launch options. Back up your local files yourself. This build does not enable Steam Cloud.
+
 **Windows 10 or 11 x64.** Update the graphics driver from the GPU vendor. It supplies the Vulkan runtime for the workshop. Run the NSIS installer and use the Start menu shortcut, or extract the entire ZIP and run `bin\CombustionEngineModel.exe`. The MSVC build includes its redistributable runtime. Use Installed apps to uninstall the installer version.
 
 **Debian 13 and Ubuntu 24.04.** Choose the build for your distribution. From the download directory run `sudo apt install ./FILE.deb`. Install `zenity` or `kdialog` for the XML file chooser. Launch `CombustionEngineModel` from a graphical session. Remove with `sudo apt remove combustionenginemodel`.

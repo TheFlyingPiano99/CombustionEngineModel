@@ -2,6 +2,8 @@
 
 Run **Release packages** in GitHub Actions with a numeric version such as `0.1.0`. It builds the workshop and a scalar OpenGL dashboard on Windows x64, macOS Apple Silicon, Debian 13, Ubuntu 24.04 and Fedora 43. The jobs upload their packages and SHA-256 files as workflow artifacts. They do not publish a release or sign it with a publisher certificate.
 
+For [Steam publication](steam.md), use the separate `steam-*` artifacts from the same workflow. These contain loose runtime files and offline SteamPipe tools. Steam handles installation and updates.
+
 ## Native builds
 
 Use a fresh build directory per platform, architecture and edition. Use CMake 3.28 or newer for packaging, a C++23 toolchain with `std::format`, `std::jthread` and `std::ios::noreplace`, and GitHub access for the pinned dependencies. Use current graphics drivers for interactive testing. The [workflow](../.github/workflows/packages.yml) gives the build package names for each runner.

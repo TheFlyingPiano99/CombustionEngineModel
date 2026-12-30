@@ -17,7 +17,7 @@ if(raylib_SOURCE_DIR)
     engine_license(raylib "${raylib_SOURCE_DIR}/LICENSE")
     engine_license(glfw "${raylib_SOURCE_DIR}/src/external/glfw/LICENSE.md")
 endif()
-if(NOT WIN32)
+if(NOT WIN32 AND NOT ENGINE_STEAM_LINUX)
     engine_license(portable-file-dialogs "${pfd_SOURCE_DIR}/COPYING")
 endif()
 if(ENGINE_VULKAN_VIEW)
@@ -108,3 +108,19 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 set(CPACK_PACKAGE_FILE_NAME "${app}-${PROJECT_VERSION}-${edition}-${platform}-${arch}")
 include(CPack)
+
+# Steam installs loose files directly. The archive is just transport for the
+# content, its inventory and the offline SteamPipe script generator.
+find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND AND (WIN32 OR APPLE OR ENGINE_STEAM_LINUX))
+    if(APPLE)
+        set(steam_os macos)
+    else()
+        string(TOLOWER "${CMAKE_SYSTEM_NAME}" steam_os)
+    endif()
+    add_custom_target(steam_depot
+        COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tools/steam/stage.py"
+            "${CMAKE_COMMAND}" "$<CONFIG>" "${steam_os}" "${PROJECT_VERSION}" "${edition}" "${arch}"
+        DEPENDS CombustionEngineModel
+        WORKING_DIRECTORY "${PROJECT_BINARY_DIR}" VERBATIM)
+endif()

@@ -109,3 +109,65 @@ jobs:
           path: build/packages/*.*
           if-no-files-found: error
           compression-level: 0
+      - name: Stage native Steam depot
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          cmake --build build --config Release --target steam_depot
+          ctest --test-dir build -C Release -R "^steam_scripts$" --no-tests=error --output-on-failure
+      - uses: actions/upload-artifact@v4
+        if: runner.os != 'Linux'
+        with:
+          name: steam-${{ matrix.host.name }}-${{ matrix.edition }}
+          path: build/steam/*.tar.gz*
+          if-no-files-found: error
+          compression-level: 0
+
+  steam-linux:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        edition: [workshop, dashboard]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and verify with Steam Runtime 4
+        env:
+          VERSION: ${{ inputs.version }}
+        run: tools/steam/linux.sh "$VERSION" "${{ matrix.edition }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: steam-linux-${{ matrix.edition }}
+          path: build/steam-linux-${{ matrix.edition }}/steam/*.tar.gz*
+          if-no-files-found: error
+          compression-level: 0
+
+  steam-combined:
+    needs: [package, steam-linux]
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        edition: [workshop, dashboard]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: steam-*-${{ matrix.edition }}
+          merge-multiple: true
+      - name: Verify and assemble one SteamPipe kit
+        env:
+          VERSION: ${{ inputs.version }}
+          EDITION: ${{ matrix.edition }}
+        run: |
+          sha256sum -c *.sha256
+          for archive in *.tar.gz; do tar -xzf "$archive"; done
+          kit="CombustionEngineModel-$VERSION-$EDITION-SteamPipe"
+          for os in windows linux macos; do test -d "$kit/content/$os"; done
+          python3 "$kit/steampipe.py"
+          tar -czf "$kit.tar.gz" "$kit"
+          sha256sum "$kit.tar.gz" > "$kit.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: steam-combined-${{ matrix.edition }}
+          path: '*-SteamPipe.tar.gz*'
+          if-no-files-found: error
+          compression-level: 0
