@@ -266,6 +266,11 @@ if(BUILD_TESTING)
     if(TARGET steam_depot)
         add_test(NAME steam_scripts COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/steampipe_tests.py")
     endif()
+    add_executable(release_data_tests tests/release_data_tests.cpp)
+    target_link_libraries(release_data_tests PRIVATE engine_document engine_paths engine_audio)
+    add_test(NAME release_upgrade COMMAND "${CMAKE_COMMAND}" "-Dconfig=$<CONFIG>"
+        "-Dprogram=${bin}/$<TARGET_FILE_NAME:CombustionEngineModel>" "-Ddata=${engine_install_data}"
+        "-Dhelper=$<TARGET_FILE:release_data_tests>" -P "${PROJECT_SOURCE_DIR}/tests/upgrade.cmake")
     add_test(NAME release_install COMMAND "${CMAKE_COMMAND}" "-Dconfig=$<CONFIG>"
         "-Dprogram=${bin}/$<TARGET_FILE_NAME:CombustionEngineModel>" "-Ddata=${engine_install_data}"
         "-Dworkshop=${ENGINE_VULKAN_VIEW}" -P "${PROJECT_SOURCE_DIR}/tests/install.cmake")

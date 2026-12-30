@@ -6,7 +6,7 @@
 - [x] 1.2 Include the FBX catalogue and ufbx notice in the workshop. Compare all 75 shipped meshes against the source, run `fbx_models` and verify that the dashboard omits workshop assets.
 - [x] 1.3 Add `--check-install` and verify that a missing drawing or corrupt installed hangar fails with the affected path.
 - [x] 1.4 Separate user data, settings and cache paths. Check the reported paths with an isolated home and a custom `ENGINE_CACHE_DIR`.
-- [ ] 1.5 Save a drawing and profile, change a setting, upgrade the installation and confirm that all three survive after clearing the disposable cache.
+- [x] 1.5 Save a drawing and profile, change a setting, upgrade the installation and confirm that all three survive after clearing the disposable cache.
 
 ## 2. Native packages and compatibility
 

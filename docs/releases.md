@@ -19,8 +19,8 @@ Use the host's compiler defaults for the target architecture. Avoid `-march=nati
 
 ```sh
 cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DENGINE_VERSION=0.1.0 -DENGINE_BUNDLED_RAYLIB=ON
-cmake --build build/release --config Release --target CombustionEngineModel --parallel 2
-ctest --test-dir build/release -C Release -R "^release_install$" --no-tests=error --output-on-failure
+cmake --build build/release --config Release --target CombustionEngineModel release_data_tests --parallel 2
+ctest --test-dir build/release -C Release -R "^(release_install|release_upgrade)$" --no-tests=error --output-on-failure
 cpack --config build/release/CPackConfig.cmake -C Release
 ```
 
@@ -36,4 +36,32 @@ Only the CMake `Runtime` component ships. Inspect a staging tree with `cmake --i
 - The workshop packages the [tagged FBX catalogue](fbx-models.md) under `assets/models/`, including nested vegetation variants, and the ufbx license. Keep authoring files and personal content elsewhere. The [resource rules](../cmake/Resources.cmake) list allowed formats and license names. The dashboard omits the catalogue and reader. The optional exporter and test fixtures stay out of both packages.
 - Run `--check-install` to decode the installed FBX files and avatars. For the stock binding checks, build the `fbx_model_tests` target and run `ctest --test-dir build/release -C Release -R "^fbx_models$" --output-on-failure`. Set `ENGINE_MODEL_DIR` to the installed model directory to test a specific package.
 - The installation test relocates the staged tree, uses an unrelated working directory and isolated user paths, checks the manifest and parses the stock engines. It also checks that a missing drawing fails. Run the broader test suite after building all targets.
+- The upgrade test saves an edited V8, a dynamometer profile and a changed volume setting in temporary user directories. It replaces the installation, deletes the disposable cache and reopens those files with the application's readers. Run it against a previous unpacked release with the command below. Supply its installation root containing `bin` and `share` or the macOS app bundle's parent directory.
 - Before distribution, verify the checksums, test install and uninstall in a clean user account, open the UI on the intended GPU, save and reload an XML drawing, and confirm the cache override and settings survive an update. Check licenses for any added content. Use appropriate signing and notarization for public distribution. A package smoke test does not qualify simulator performance.
+
+## Testing an upgrade
+
+Run from the configured build directory after building the application and `release_data_tests`. This example uses a single-configuration Linux build.
+
+```sh
+cd build/release
+cmake -Dconfig=Release -Dprogram=bin/CombustionEngineModel \
+  -Ddata=share/CombustionEngineModel -Dhelper="$PWD/release_data_tests" \
+  -Dprevious=/path/to/unpacked-release -P ../../tests/upgrade.cmake
+```
+
+The test uses the current serializers to create the player files from the earlier stock drawing. For older file formats, also test files saved by that earlier version.
+
+## Verifying installer artifacts
+
+The workflow's `verify-installers` job uses fresh runners and disposable containers. It downloads the packaged artifacts, checks their SHA-256 files and launches the installed application with `--check-install`. Windows checks the ZIP, NSIS installation and removal. Apple Silicon checks code signatures and launches the ZIP, mounted DMG and installed PKG copies. Linux resolves dependencies with the target package manager, checks shared libraries and verifies removal of the executable and resources.
+
+To reproduce the Debian check, place just the DEBs and matching checksum files in `dist/` under the repository root and run
+
+```sh
+docker run --rm --mount "type=bind,src=$PWD/dist,dst=/packages,readonly" \
+  --mount "type=bind,src=$PWD/tests/linux_install.sh,dst=/verify.sh,readonly" \
+  debian:13 bash -ec 'bash /verify.sh /packages/*.deb'
+```
+
+Use `ubuntu:24.04` for Ubuntu packages. For Fedora use `fedora:43` and `*.rpm`. These checks exercise startup and asset loading. Verify graphics and interactive dialogs separately on target hardware.

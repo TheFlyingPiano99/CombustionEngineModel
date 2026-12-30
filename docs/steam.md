@@ -51,8 +51,8 @@ This pipeline implements SteamPipe distribution only. It adds no DRM, achievemen
 Use Python 3.9+ at CMake configure time and the prerequisites in `docs/releases.md`. Build from a clean checkout. For Windows and macOS, configure the native Release build with `-DENGINE_BUNDLED_RAYLIB=ON`, then run
 
 ```sh
-cmake --build build/release --config Release --target steam_depot --parallel 2
-ctest --test-dir build/release -C Release -R '^(steam_scripts|release_install)$' --output-on-failure
+cmake --build build/release --config Release --target steam_depot release_data_tests --parallel 2
+ctest --test-dir build/release -C Release -R '^(steam_scripts|release_install|release_upgrade)$' --output-on-failure
 ```
 
 The target installs only the Runtime component in a temporary directory, runs `--check-install` and writes the kit under `build/release/steam/`. On an x86-64 Linux host with Docker, Bash, curl, tar, sha256sum and Python 3, run `tools/steam/linux.sh 0.1.0 workshop` or replace `workshop` with `dashboard`. This downloads checksum-pinned Valve SDK and Platform images, builds with `-DENGINE_STEAM_LINUX=ON` and tests the extracted depot read-only without network access. Outputs go under `build/steam-linux-<edition>/steam/`. The SDK build needs network access to fetch source dependencies.

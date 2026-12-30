@@ -77,10 +77,10 @@ jobs:
       - name: Build, test the installation and package
         shell: bash
         run: |
-          targets=(CombustionEngineModel)
+          targets=(CombustionEngineModel release_data_tests)
           if [ "$WORKSHOP" = ON ]; then targets+=(fbx_model_tests); fi
           cmake --build build --config Release --target "${targets[@]}" --parallel 2
-          ctest --test-dir build -C Release -R "^(release_install|fbx_models)$" --no-tests=error --output-on-failure
+          ctest --test-dir build -C Release -R "^(release_install|release_upgrade|fbx_models)$" --no-tests=error --output-on-failure
           cd build
           cpack -C Release
       - name: Verify native outputs
@@ -124,6 +124,40 @@ jobs:
           path: build/steam/*.tar.gz*
           if-no-files-found: error
           compression-level: 0
+
+  verify-installers:
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        edition: [workshop, dashboard]
+        host:
+          - { name: debian13, runner: ubuntu-24.04, image: 'debian:13', format: deb }
+          - { name: ubuntu24, runner: ubuntu-24.04, image: 'ubuntu:24.04', format: deb }
+          - { name: fedora43, runner: ubuntu-24.04, image: 'fedora:43', format: rpm }
+          - { name: windows, runner: windows-2022 }
+          - { name: macos, runner: macos-15 }
+    runs-on: ${{ matrix.host.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.host.name }}-${{ matrix.edition }}
+          path: packages
+      - name: Install, launch and remove the native package in a clean container
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm --mount "type=bind,src=$PWD/packages,dst=/packages,readonly" \
+            --mount "type=bind,src=$PWD/tests/linux_install.sh,dst=/verify.sh,readonly" \
+            "${{ matrix.host.image }}" bash -ec 'bash /verify.sh /packages/*.${{ matrix.host.format }}'
+      - name: Check ZIP and NSIS install and uninstall
+        if: runner.os == 'Windows'
+        working-directory: packages
+        run: ../tests/windows_install.ps1
+      - name: Check ZIP, DMG and PKG installations
+        if: runner.os == 'macOS'
+        working-directory: packages
+        run: ../tests/macos_install.sh
 
   steam-linux:
     runs-on: ubuntu-24.04
