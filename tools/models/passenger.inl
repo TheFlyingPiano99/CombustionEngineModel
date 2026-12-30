@@ -209,7 +209,7 @@ struct Passenger : Coachwork {
         }
     }
 
-    static void controls(Mesh& m,const Car& t,bool light=false) {
+    static void controls(Mesh& m,const Car& t,bool light=false,Parts* rig=nullptr) {
         const auto& c=t.spec();
         const bool seven=c.model==garage::Model::seven,spider=c.model==garage::Model::balilla;
         const float dash=spider ? .145f : seven ? .36f : .49f,belt=spider ? .83f : seven ? 1.f : .97f;
@@ -228,9 +228,11 @@ struct Passenger : Coachwork {
         }
         tube(m,{dash,y,.57f},hub,.022f,.018f,iron,true,10);
         for(int i=0;i<32;++i) tube(m,rim(tau*i/32),rim(tau*(i+1)/32),.013f,.013f,oak,false,7);
-        for(int i=0;i<3;++i) tube(m,hub,rim(tau*i/3+13*t.axles[0].steeringAngle_rad),.014f,.007f,nickel,true,7);
+        if(!rig)
+            for(int i=0;i<3;++i) tube(m,hub,rim(tau*i/3+13*t.axles[0].steeringAngle_rad),.014f,.007f,nickel,true,7);
         sphere(m,hub,.035f,seam,12,6);
         if(t.driving || !t.engine) {
+            const auto first=m.size();
             // Seated driver in a wool motoring coat, goggles and peaked cap.
             // The unpowered traffic drawing also supplies the distant portrait.
             constexpr Vector4 coat{.14f,.155f,.13f,0},skin{.64f,.39f,.245f,0},cap{.23f,.16f,.108f,0};
@@ -250,6 +252,10 @@ struct Passenger : Coachwork {
                      .035f,.032f,iron,true,10);
                 tube(m,{x,y+s*.075f,.66f},{x+.253f,y+s*.085f,.64f},.075f,.063f,coat,true,9);
             }
+            if(rig) {
+                (*rig)["Driver"].assign(m.begin()+first,m.end());
+                m.resize(first);
+            }
         }
         for(int j=0;j<4;++j) {
             const float a=dash-.081f,b=(j-1.5f)*.136f,z=belt-.089f,r=j==1 ? .058f : .043f;
@@ -259,10 +265,18 @@ struct Passenger : Coachwork {
                 const float f=k*.55f;
                 box(m,{a-.004f,b+.74f*r*std::sin(f),z+.74f*r*std::cos(f)},{.002f,.002f,.004f},seam,MatrixRotateX(-f));
             }
+            if(rig) continue;
             const float fraction=j==0 ? t.volts/8 : j==1 ? t.speed*.036f : j==2 ? t.rpm/5000 :
                                  t.fuel/std::max(.01f,t.body.tankCapacity_kg);
             const float f=4.4f*(std::clamp(fraction,0.f,1.f)-.5f);
             tube(m,{a-.006f,b,z},{a-.006f,b+.72f*r*std::sin(f),z+.72f*r*std::cos(f)},.003f,.001f,seam,true,5);
+        }
+        if(rig) {
+            tube((*rig)["Spoke"],{},{0,0,1},.014f,.007f,nickel,true,7);
+            tube((*rig)["GearLever"],{},{0,0,1},.012f,.008f,nickel,true,7);
+            sphere((*rig)["GearKnob"],{},.028f,seam,10,6);
+            tube((*rig)["Needle"],{},{0,0,1},.003f,.001f,seam,true,5);
+            return;
         }
         const int gear=t.gearbox.currentGear;
         const Vector3 knob{.034f+(gear==0 ? 0.f : gear%2 ? .06f : -.06f),gear<=0 ? 0.f : gear>2 ? -.04f : .04f,.73f};
@@ -270,7 +284,7 @@ struct Passenger : Coachwork {
         sphere(m,knob,.028f,seam,10,6);
     }
 
-    static void wheel(Mesh& m,const Car& t,const Wheel& w,float side,Vector4 tread,bool light=false) {
+    static void wheel(Mesh& m,const Car& t,const Wheel& w,float side,Vector4 tread,bool light=false,Parts* rig=nullptr) {
         const float r=w.tire.outer,b=.5f*w.tire.width,lip=r-.86f*w.tire.width;
         const auto finish=enamel(t.livery.wings,-.48f);
         const auto at=[&](float a,float radius,float y) {
@@ -302,22 +316,46 @@ struct Passenger : Coachwork {
                 tube(m,at(a,lip,s*b*.68f),at(c,lip,s*b*.68f),.009f,.009f,nickel,false,6);
             }
         }
-        for(size_t i=start;i<m.size();++i) m[i].position.z=std::max(-w.tire.radius(),m[i].position.z);
+        for(size_t i=start;i<m.size();++i) {
+            if(rig) m[i].part=contact|spin;
+            else m[i].position.z=std::max(-w.tire.radius(),m[i].position.z);
+        }
         tube(m,{0,-.55f*b,0},{0,.55f*b,0},lip,lip,iron,true,28);
-        if(t.livery.model==garage::Model::saloon) {
-            tube(m,{0,0,0},{0,side*b*.88f,0},lip,lip*.875f,finish,true,28);
+        // The circular hub, cap and trim retain their original fixed
+        // tessellation. Only the vents, spokes, studs and tread spin.
+        const bool saloon=t.livery.model==garage::Model::saloon;
+        if(saloon) tube(m,{0,0,0},{0,side*b*.88f,0},lip,lip*.875f,finish,true,28);
+        // A wheel fitting follows the spinning attachment points. Its
+        // cross-section is oriented in the hub frame by the original solver.
+        const auto link=[&](Vector3 from,Vector3 to,float r0,float r1,Vector4 paint,int sides) {
+            if(!rig) return tube(m,from,to,r0,r1,paint,true,sides);
+            auto& shape=(*rig)["RimLink"];
+            if(shape.empty()) tube(shape,{},{0,0,1},r0,r1,paint,true,sides);
+            auto& pins=(*rig)[side>0 ? "RimPinsLeft" : "RimPinsRight"];
+            tri(pins,from,to,Vector3Add(from,{0,0,.002f}),paint);
+        };
+        if(saloon) {
             for(int j=0;j<10;++j) {
                 const auto p=at(w.spin+tau*j/10,.74f*lip,side*b*.89f);
-                tube(m,p,Vector3Add(p,{0,side*.003f,0}),.019f,.019f,rubber,true,8);
+                link(p,Vector3Add(p,{0,side*.003f,0}),.019f,.019f,rubber,8);
             }
         } else for(int j=0;j<28;++j) {
             const float a=w.spin+tau*j/28;
-            tube(m,at(a,.044f,side*b*1.08f),at(a+(j%2 ? .38f : -.38f),lip,side*b*.66f),
-                 .004f,.003f,nickel,true,5);
+            link(at(a,.044f,side*b*1.08f),at(a+(j%2 ? .38f : -.38f),lip,side*b*.66f),
+                 .004f,.003f,nickel,5);
         }
         tube(m,{0,0,0},{0,side*(b+.011f),0},.081f,.064f,finish,true,16);
         tube(m,{0,side*b,0},{0,side*(b+.021f),0},.046f,.041f,nickel,true,16);
-        for(int k=0;k<5;++k) sphere(m,at(w.spin+tau*k/5,.054f,side*(b+.012f)),.007f,nickel,6,4);
+        for(int k=0;k<5;++k) {
+            const auto p=at(w.spin+tau*k/5,.054f,side*(b+.012f));
+            if(!rig) sphere(m,p,.007f,nickel,6,4);
+            else {
+                auto& stud=(*rig)["Stud"];
+                if(stud.empty()) sphere(stud,{},.007f,nickel,6,4);
+                auto& pins=(*rig)[side>0 ? "StudPinsLeft" : "StudPinsRight"];
+                tri(pins,p,Vector3Add(p,{.002f,0,0}),Vector3Add(p,{0,0,.002f}),nickel);
+            }
+        }
     }
 };
 }

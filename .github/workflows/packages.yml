@@ -77,8 +77,10 @@ jobs:
       - name: Build, test the installation and package
         shell: bash
         run: |
-          cmake --build build --config Release --target CombustionEngineModel --parallel 2
-          ctest --test-dir build -C Release -R "^release_install$" --no-tests=error --output-on-failure
+          targets=(CombustionEngineModel)
+          if [ "$WORKSHOP" = ON ]; then targets+=(fbx_model_tests); fi
+          cmake --build build --config Release --target "${targets[@]}" --parallel 2
+          ctest --test-dir build -C Release -R "^(release_install|fbx_models)$" --no-tests=error --output-on-failure
           cd build
           cpack -C Release
       - name: Verify native outputs

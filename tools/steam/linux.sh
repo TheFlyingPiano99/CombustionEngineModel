@@ -31,8 +31,10 @@ docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
         cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release -DENGINE_VERSION="$VERSION" \
             -DENGINE_VULKAN_VIEW="$WORKSHOP" -DENGINE_AVX="$WORKSHOP" \
             -DENGINE_STEAM_LINUX=ON -DENGINE_BUNDLED_RAYLIB=ON
-        cmake --build "$BUILD" --target steam_depot --parallel 2
-        ctest --test-dir "$BUILD" -R "^(release_install|steam_scripts)$" --no-tests=error --output-on-failure
+        targets=(steam_depot)
+        if [ "$WORKSHOP" = ON ]; then targets+=(fbx_model_tests); fi
+        cmake --build "$BUILD" --target "${targets[@]}" --parallel 2
+        ctest --test-dir "$BUILD" -R "^(release_install|steam_scripts|fbx_models)$" --no-tests=error --output-on-failure
     '
 
 import_runtime Platform 804c5ad95b0f4da35d6a7b6f316d727c270dc994f07032af6aff0ee3a778bda9

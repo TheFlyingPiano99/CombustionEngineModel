@@ -792,18 +792,6 @@ float canopyVisibility(int asset,vec3 point,vec2 extent,float yaw,float lod) {
     return 1.-blocker*smoothstep(bias,3.*bias,gap);
 }
 
-// Linear albedos in foliage::Species order. Both live wood and its
-// orthographic captures modulate this palette with the same bark tiles.
-const vec3 barkColor[32]=vec3[](
-    vec3(.217,.128,.077),vec3(.69,.64,.53),  vec3(.235,.161,.112),vec3(.17,.098,.064),  // oak to spruce
-    vec3(.218,.168,.132),vec3(.227,.112,.063),vec3(.27,.118,.059),vec3(.29,.145,.087),
-    vec3(.167,.112,.08), vec3(.289,.137,.076),vec3(.252,.205,.135),vec3(.37,.242,.127), // cypress to palm
-    vec3(.329,.355,.125),vec3(.174,.092,.047),vec3(.295,.223,.171),vec3(.25,.234,.148),
-    vec3(.304,.268,.227),vec3(.194,.135,.087),vec3(.365,.175,.087),vec3(.338,.14,.08), // beech to dawn redwood
-    vec3(.308,.096,.047),vec3(.524,.427,.309),vec3(.173,.109,.081),vec3(.281,.178,.1),
-    vec3(.31,.18,.079),  vec3(.185,.126,.093),vec3(.284,.184,.117),vec3(.211,.125,.082), // date palm to hawthorn
-    vec3(.183,.082,.043),vec3(.308,.154,.082),vec3(.214,.112,.066),vec3(.269,.192,.11));
-
 vec3 barkSurface(int species,vec3 chart,inout vec3 n) {
     // Differentiate the unwrapped chart, never fract(uv). The 8px
     // periodic apron remains at least half a texel through mip four.
@@ -811,7 +799,7 @@ vec3 barkSurface(int species,vec3 chart,inout vec3 n) {
     vec3 px=dFdx(worldPosition),py=dFdy(worldPosition);
     float footprint=112.*max(length(dx),length(dy));
     float strength=chart.z*(1.-smoothstep(10.,24.,footprint));
-    vec3 base=barkColor[species];
+    vec3 base=lighting.plants[68+species].rgb;
     if(strength<=.001) return base;
     float lod=clamp(log2(max(footprint,1.)),0.,4.);
     vec2 uv=(8.+112.*fract(chart.xy))/128.;
@@ -900,7 +888,7 @@ vec4 shadePlant(bool tree,vec3 eye) {
         // R and G carry the coverage-weighted pigments of the leaf and
         // bark respectively. Preserve exposed bark when winter reveals
         // branches that were occluded in the full summer projection.
-        vec3 wood=barkColor[species];
+        vec3 wood=lighting.plants[68+species].rgb;
         float leaf=smoothstep(0.,.42,mat.r);
         n=normalize(n+vec3(0,0,.38*keep*leaf));
         vec3 summer=1.5*(foliage.rgb*mat.r+wood*mat.g);

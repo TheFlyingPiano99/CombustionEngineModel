@@ -15,12 +15,14 @@ foreach(file installation.md engines/inputs/jacobsen-ge12b.xml engines/v12.xml)
     endif()
 endforeach()
 if(workshop)
-    foreach(file assets/sky/yale-v50.tsv assets/ambience/tires/dirt.wav shaders/forward_plus.comp.spv)
+    foreach(file assets/sky/yale-v50.tsv assets/ambience/tires/dirt.wav shaders/forward_plus.comp.spv
+                 assets/models/hangar.fbx assets/models/truck.fbx assets/models/launch.fbx
+                 assets/models/plants/palette.fbx licenses/ufbx.txt)
         if(NOT EXISTS "${resources}/${file}")
             message(FATAL_ERROR "Missing workshop resource ${file}")
         endif()
     endforeach()
-elseif(EXISTS "${resources}/assets" OR EXISTS "${resources}/shaders")
+elseif(EXISTS "${resources}/assets" OR EXISTS "${resources}/shaders" OR EXISTS "${resources}/licenses/ufbx.txt")
     message(FATAL_ERROR "Dashboard includes workshop resources")
 endif()
 file(GLOB_RECURSE files RELATIVE "${stage}" "${stage}/*")
@@ -41,6 +43,18 @@ execute_process(COMMAND "${app}" --check-install WORKING_DIRECTORY "${root}/work
 if(NOT report MATCHES "cache=.*custom cache" OR NOT report MATCHES "data=.*user" OR
    NOT report MATCHES "config=.*user" OR NOT report MATCHES "resources=.*moved application")
     message(FATAL_ERROR "Incorrect installed paths: ${report}")
+endif()
+if(workshop)
+    # A nonempty but unreadable mesh must fail even when the build tree is intact.
+    set(mesh "${resources}/assets/models/hangar.fbx")
+    file(RENAME "${mesh}" "${root}/original.fbx")
+    file(WRITE "${mesh}" "invalid FBX")
+    execute_process(COMMAND "${app}" --check-install WORKING_DIRECTORY "${root}/working"
+        ERROR_VARIABLE error RESULT_VARIABLE result)
+    if(result EQUAL 0 OR NOT error MATCHES "hangar[.]fbx")
+        message(FATAL_ERROR "Invalid installed model went undetected: ${error}")
+    endif()
+    file(RENAME "${root}/original.fbx" "${mesh}")
 endif()
 file(RENAME "${resources}/engines/v12.xml" "${root}/missing.xml")
 execute_process(COMMAND "${app}" --check-install WORKING_DIRECTORY "${root}/working"

@@ -45,6 +45,8 @@ Configuration contains `audio-settings.cfg` and `radio-*.cfg`. Data contains `pr
 
 To move the workshop cache, set **ENGINE_CACHE_DIR** to the absolute directory itself before launching. The app creates it as needed. For example, in PowerShell run `$env:ENGINE_CACHE_DIR = 'D:\Simulator cache'` then start the executable in that shell. On Linux or macOS run `export ENGINE_CACHE_DIR="$HOME/Simulator cache"` then start the executable in that terminal. Use a dedicated writable directory. Changing the setting leaves the old files in place. Close the app before deleting the cache. It includes `terrain-v1.sqlite`, weather snapshots and diagnostics such as `last-error.txt`.
 
+The workshop includes its FBX models. To test compatible edits, copy the complete `assets/models` directory from the resource root to a writable location, set `ENGINE_MODEL_DIR` to that copy and restart. Leave the packaged files intact so updates and Steam verification preserve your edits.
+
 Run the executable with `--check-install` to verify the resource files, load all stock engines and print the active directories without opening a window. On macOS use `/Applications/CombustionEngineModel.app/Contents/MacOS/CombustionEngineModel --check-install`. Use `--debug-fps` during gameplay to inspect the selected adapter and frame times.
 
 ## Workshop credits

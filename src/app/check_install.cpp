@@ -2,6 +2,7 @@
 #include <stdexcept>
 #ifdef ENGINE_VULKAN_VIEW
 #include "character/character_model.hpp"
+#include "render/fbx_model.hpp"
 #endif
 
 void engine_paths::checkResources() {
@@ -13,6 +14,7 @@ void engine_paths::checkResources() {
         if (!std::filesystem::is_regular_file(file) || !std::filesystem::file_size(file))
             throw std::runtime_error(std::string("Missing or empty resource: ") + name);
 #ifdef ENGINE_VULKAN_VIEW
+        if (file.extension() == ".fbx") fbx::load(file);
         if (file.extension() == ".vrm") {
             const auto model = character::Model::load(file);
             if (model.vertices.empty() || model.bone("hips") < 0)

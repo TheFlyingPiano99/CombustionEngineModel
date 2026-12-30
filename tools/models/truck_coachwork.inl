@@ -242,7 +242,8 @@ struct Coachwork {
         }
     }
 
-    static void controls(Mesh& mesh,const Car& t) {
+    static void controls(Parts& parts) {
+        auto& mesh=parts["Instruments"];
         const Vector3 hub{.425f,.431f,1.661f};
         const Vector3 axis=Vector3Normalize({-.35f,0,.401f});
         const Vector3 up{axis.z,0,-axis.x};
@@ -252,25 +253,11 @@ struct Coachwork {
         };
         for(int j=0;j<32;++j)
             tube(mesh,rim(j*tau/32),rim((j+1)*tau/32),.017f,.017f,oak,false,8);
-        for(int j=0;j<3;++j)
-            tube(mesh,hub,rim(j*tau/3+16*t.axles[0].steeringAngle_rad),.014f,.009f,steel,true,8);
         tube(mesh,hub,Vector3Add(hub,Vector3Scale(axis,.038f)),.054f,.045f,brass,true,14);
-        const int gear=t.gearbox.currentGear;
-        // Five lateral gates: R | 1/2 | 3/4 | 5/6 | 7. Neutral centres the stick.
-        const int gate=gear<0 ? 2 : gear==0 ? 0 : 1-(gear-1)/2;
-        const Vector3 knob{.418f+(gear==0 ? 0.f : gear%2 ? .071f : -.071f),
-                           .06f*gate,1.442f};
-        tube(mesh,{.46f,0,1.018f},knob,.017f,.012f,steel,true,8);
-        sphere(mesh,knob,.041f,black,10,6);
-        const auto needle=[&](float y,float radius,float fraction) {
-            const float a=4.42f*(std::clamp(fraction,0.f,1.f)-.5f);
-            tube(mesh,{.666f,y,1.511f},{.666f,y-radius*std::sin(a),1.511f+radius*std::cos(a)},
-                 .005f,.002f,{.64f,.075f,.036f,0},true,5);
-        };
-        needle(.474f,.066f,std::hypot(t.speed,t.sway)*3.6f/100);
-        needle(.25f,.066f,t.rpm/4000);
-        needle(.052f,.037f,t.fuel/std::max(.001f,t.body.tankCapacity_kg));
-        needle(-.073f,.037f,t.volts/16);
+        tube(parts["Spoke"],{},{0,0,1},.014f,.009f,steel,true,8);
+        tube(parts["GearLever"],{},{0,0,1},.017f,.012f,steel,true,8);
+        sphere(parts["GearKnob"],{},.041f,black,10,6);
+        tube(parts["Needle"],{},{0,0,1},.005f,.002f,{.64f,.075f,.036f,0},true,5);
     }
 };
 }

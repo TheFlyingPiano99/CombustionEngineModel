@@ -715,6 +715,10 @@ CMake uses [src/](src/) as the include root. Include project headers by subsyste
 | [character](src/character/) | Engineer, VRM loading, rig animation and cloth |
 | [tests](tests/) | Simulation, sound, airflow and workshop UI regressions |
 
+## Editing workshop models
+
+The workshop loads tagged FBX meshes from [assets/models](assets/models). See [Editing simulator models](docs/fbx-models.md) for Blender settings, live simulation bindings, file replacement and the optional stock exporter. CMake fetches a pinned ufbx reader for Vulkan builds.
+
 ## Build and test
 
 Use a C++23 compiler and CMake 3.20 or newer. The 3D view requires the Vulkan SDK (`glslc`) and a Vulkan driver with a queue that supports graphics, compute and presentation. CMake uses installed raylib 5.5 or downloads it. It also fetches pinned versions of pugixml, Boost.PFR and magic_enum. Windows uses native file dialogs; Steam Linux builds use SDL3 and the desktop portal. Other builds use portable-file-dialogs. On standalone Linux, install Zenity or KDialog for the file picker. Use the [release packaging instructions](docs/releases.md) to move the program with its resources. If that raylib package does not provide GLFW, install a GLFW 3.3+ CMake package. On Linux, raylib needs the X11 and OpenGL development packages; install ALSA development headers for audio. The workshop build fetches a pinned dr_mp3 decoder. Windows uses WinHTTP for live radio and the Windows SDK's WinSQLite3 for terrain caching. Other platforms require libcurl and SQLite3 development headers.
