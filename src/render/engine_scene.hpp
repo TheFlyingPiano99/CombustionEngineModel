@@ -4,6 +4,7 @@
 #include <bit>
 #include <chrono>
 #include <filesystem>
+#include <functional>
 #include <future>
 #include <memory>
 #include <optional>
@@ -96,8 +97,26 @@ struct CharacterVertex {
     float u, v;
 };
 
+namespace route_inspection {
+struct Snapshot;
+struct Worker;
+struct Statistics {
+    std::uint64_t submitted=0,completed=0,cancelled=0,reused=0,curveHits=0,curveBuilds=0,sourceHits=0;
+    std::uint64_t evictions=0,groundHits=0;
+    std::size_t cacheBytes=0,activeBytes=0;
+    bool pending=false;
+};
+}
 class EngineScene {
 public:
+    void inspectRoutes(bool enabled);
+    // Streaming prepares the same immutable result independently of F8.
+    // Admission runs on the placement thread, before accessing terrain.
+    void enableRouteStreaming(std::function<void(std::stop_token)> admission={});
+    void setRouteCacheBudget(std::size_t bytes);
+    std::shared_ptr<const route_inspection::Snapshot> routeCandidate() const;
+    const route_inspection::Snapshot* routeSnapshot() const;
+    route_inspection::Statistics routeStatistics() const;
     workshop::FishingBoat boat;
     Car truck;
     workshop::FishingGame fishing;
@@ -185,11 +204,13 @@ public:
             terrainMeshDirty=true;
         }
         if(buildingWindow!=detail) {
+            ++routeInputRevision;
             if(!terrainBack) invalidateGrass(buildingWindow,detail,true);
             buildingWindow=detail;
             buildingsDirty=true;
         }
         if (sourceMaps != maps) {
+            ++routeInputRevision;
             if(!terrainBack) invalidateGrass(sourceMaps,maps,false);
             stage(sourceMaps,mapWindow,maps);
             invalidateBed();
@@ -222,7 +243,7 @@ public:
     double weatherSeconds() const { return world::weatherUnixNow(); }
     world::Geodetic locationAt(Vector3 position) const;
     bool terrainCalibrated() const { return terrainReferenceSet; }
-    const auto& terrainVertices() const { return terrainMesh; }
+    const auto& terrainVertices() const { return std::as_const(*terrainStorage); }
     bool hasWaterLayer() const {
         const auto loaded=[](const auto& m){return bool(m);};
         return waterSurface.active() || std::ranges::any_of(mapWindow,loaded) || std::ranges::any_of(horizonWindow,loaded);
@@ -654,6 +675,10 @@ private:
     struct TerrainOnly {};
     explicit EngineScene(TerrainOnly);
     enum class TerrainJob { full, buildings, bridges };
+    bool inspectNetwork=false;
+    std::uint64_t routeInputRevision=0;
+    std::shared_ptr<route_inspection::Worker> routeWorker;
+    void updateRoutes();
     void submitTerrain(float elapsed,TerrainJob job);
     void publishTerrain();
     void resetTerrainFrame();
@@ -1110,7 +1135,12 @@ private:
     TerrainJob terrainJob=TerrainJob::full;
     bool buildingsDirty=false;
     std::unordered_map<world::TileKey, world::ElevationData, world::TileKeyHash> terrainTiles;
-    std::vector<EngineSceneVertex> terrainMesh;
+    using TerrainVertices=std::vector<EngineSceneVertex>;
+    std::shared_ptr<TerrainVertices> terrainStorage=std::make_shared<TerrainVertices>();
+    void clearTerrainStorage() {
+        if(terrainStorage.use_count()==1) terrainStorage->clear();
+        else terrainStorage=std::make_shared<TerrainVertices>();
+    }
     // The native mesh and its contact surface travel together between the
     // worker and renderer, including on footprint-only jobs.
     struct NativeTerrain;

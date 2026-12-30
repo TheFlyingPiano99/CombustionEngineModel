@@ -103,7 +103,7 @@ void EngineScene::buildNativeTerrain(float radius) {
     const int north=(terrainCenter->y&~(wrap-1))-wrap;
     const int mid=terrainCells/2;
     const auto base=[&](int i,int j){return uint32_t(6*(j*terrainCells+i));};
-    const auto uv=[&](int x,int y){return terrainMesh[base(mid+x,mid+y)].material;};
+    const auto uv=[&](int x,int y){return terrainVertices()[base(mid+x,mid+y)].material;};
     // Include the protected core on both sides of the terrain snap cell.
     const auto bounds=[&](float offset) {
         constexpr float guard=(terrain::Lod::core_m+.5f*terrain::Spline::snap_m)*unitsPerMeter;
@@ -168,7 +168,7 @@ void EngineScene::buildNativeTerrain(float radius) {
                     if(gx<=mid-innerCells+1 || gx>=mid+innerCells-1 ||
                        gy<=mid-innerCells+1 || gy>=mid+innerCells-1) return;
                     const float u=((x+.5f)/n-wrap)*.25f,v=((y+.5f)/n-wrap)*.25f;
-                    const auto* cell=&terrainMesh[base(int(gx),int(gy))];
+                    const auto* cell=&terrainVertices()[base(int(gx),int(gy))];
                     // The corners of the rectangular stitch lie in the
                     // blended LOD. Retain the normal mesh height there.
                     const float dx=p.x-observer.x,dy=p.y-observer.y;
@@ -286,7 +286,7 @@ void EngineScene::buildNativeTerrain(float radius) {
     }
     auto& indices=patch->indices;
     indices.reserve(6*(size_t(w)*h+terrainCells*terrainCells));
-    const auto fine=[&](int i,int j){return uint32_t(terrainMesh.size()+j*w+i);};
+    const auto fine=[&](int i,int j){return uint32_t(terrainVertices().size()+j*w+i);};
     const auto tri=[&](uint32_t a,uint32_t b,uint32_t c){indices.insert(indices.end(),{a,b,c});};
     patch->cellFloor.assign(terrainCells*terrainCells,std::numeric_limits<float>::infinity());
     const auto record=[&](Vector3 lo,Vector3 hi) {
@@ -301,7 +301,7 @@ void EngineScene::buildNativeTerrain(float radius) {
     const auto stitch=[&](uint32_t a,uint32_t b,uint32_t c) {
         tri(a,b,c);
         const auto point=[&](uint32_t k) {
-            return k<terrainMesh.size() ? terrainMesh[k].position : vertices[k-terrainMesh.size()].position;
+            return k<terrainVertices().size() ? terrainVertices()[k].position : vertices[k-terrainVertices().size()].position;
         };
         const auto p=point(a),q=point(b),r=point(c);
         record(Vector3Min(Vector3Min(p,q),r),Vector3Max(Vector3Max(p,q),r));

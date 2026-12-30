@@ -6,6 +6,7 @@
 #include <raylib.h>  // ahead of raymath, for its image decoders
 #include "render/vulkan_engine_view.hpp"
 #include "render/engine_scene.hpp"
+#include "render/route_capture.hpp"
 #include "car/predictive_drive.hpp"
 #include "render/forward_plus.hpp"
 #include "render/sun_shadows.hpp"
@@ -773,6 +774,16 @@ struct VulkanEngineView::Impl {
     float radioSupply = 0;
     std::string radioMessage;
     bool mainMenu = true, enteredWorkshop = false, overlaysVisible = true, chromeCapture = false;
+    route_inspection::View routeView=route_inspection::View::normal;
+    void cycleRoutes() {
+        routeView=route_inspection::next(routeView);
+        scene.inspectRoutes(routeView!=route_inspection::View::normal);
+    }
+    bool showingRoutes() const {
+        if(planetMode || mainMenu || routeView==route_inspection::View::normal) return false;
+        const auto* data=scene.routeSnapshot();
+        return data && data->available(routeView);
+    }
     std::size_t preloadLoaded = 0, preloadTotal = 0;
     navigation::Map chart;
     navigation::CloudForecast globalForecast,regionalForecast;
@@ -826,6 +837,10 @@ struct VulkanEngineView::Impl {
     bool scriptedDriving=true;
     bool testHangarExit=false;
     bool compareViews=false;
+    bool testRoutes=false;
+    int testRouteStep=0;
+    double testRouteStart=0;
+    int reportedRoute=-1;
     bool cyclePanels=false;
     bool fixedHangarDetail=false;
     bool liveEntry=false;
@@ -852,7 +867,13 @@ struct VulkanEngineView::Impl {
         glfwWindowHint(GLFW_GREEN_BITS, mode->greenBits);
         glfwWindowHint(GLFW_BLUE_BITS, mode->blueBits);
         glfwWindowHint(GLFW_REFRESH_RATE, mode->refreshRate);
-        if (host.hidden) glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+        if (host.hidden) {
+            glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+            // A decorated window can lose part of its client area to
+            // the Windows title bar. Keep the requested framebuffer
+            // extent and the benchmark's display checks intact.
+            glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
+        }
         if(!window) {
             host.monitor=host.hidden ? nullptr : monitor;
             host.width=mode->width;
@@ -1686,6 +1707,28 @@ struct VulkanEngineView::Impl {
                 setAnchor(baselineTime<3 ? Anchor::engine : baselineTime<8 ? Anchor::console :
                           baselineTime<13 ? Anchor::desk : baselineTime<18 ? Anchor::radio : Anchor::engine);
             }
+            if(testRoutes) {
+                constexpr float u=test_stand::unitsPerMeter;
+                freeCamera=true;
+                // Allow the initial streamed terrain and diagnostic capture
+                // to settle before cycling the remaining cached stages.
+                if(!testRouteStart && (showingRoutes() || baselineTime>=29)) testRouteStart=baselineTime;
+                const double elapsed=testRouteStart ? baselineTime-testRouteStart : 0.;
+                const int step=baselineTime<4 ? 0 : std::min(5,1+int(elapsed/3.));
+                while(testRouteStep<step) {
+                    cycleRoutes();
+                    ++testRouteStep;
+                }
+                // Hold identical overhead poses through each switch. Fly
+                // across the same strip during the last part of each view.
+                const float t=step==0 || step==5 ? 0.f : std::clamp(float(elapsed-3*(step-1)-1.5)/1.5f,0.f,1.f);
+                freeEye=Vector3Scale({-203.48f+12*std::sin(t*2*PI),-13.88f,0},u);
+                freeEye.z=scene.terrainHeightAt(freeEye)+110.f*u;
+                freeVelocity={};
+                freeForward=Vector3Normalize({.08f,0,-1});
+                scene.advanceUncontrolled(seconds,&freeEye);
+                return {};
+            }
             if(compareViews && baselineTime>=22) {
                 constexpr float u=test_stand::unitsPerMeter;
                 freeCamera=true;
@@ -1830,6 +1873,9 @@ struct VulkanEngineView::Impl {
             dragging=clickCandidate=false;
             applyCursor();
             return {};
+        }
+        if(uiInput.pressed[GLFW_KEY_F8] && !planetMode && !browsing()) {
+            cycleRoutes();
         }
         const bool tab=uiInput.pressed[KEY_TAB];
         const bool wasBrowsing=browsing();
@@ -3502,6 +3548,7 @@ struct VulkanEngineView::Impl {
         u.terrainRange = {scene.terrainRadius()/world::StreamPolicy::fadeScale,scene.terrainRadius(),
                           scene.localSnowLine_m(),0};
         u.roadPatch=scene.roadMesh().patch;
+        if(showingRoutes()) u.roadPatch.w=-1.f;
         // The frame fence has signalled. Update only the 256 KiB local
         // contact field, not the terrain mesh or streamed map tiles.
         const auto& truck=scene.truck;
@@ -4393,6 +4440,7 @@ struct VulkanEngineView::Impl {
             if(excluded>count || (casters && (*casters)[i]>count))
                 throw std::runtime_error("Invalid scenery draw range for model "+std::to_string(i));
             auto visible=casters ? (*casters)[i] : count-excluded;
+            if(i>=EngineScene::bridgeDeck && i<=EngineScene::signCard && showingRoutes()) visible=0;
             auto first=instance+skip;
             if(!casters && i>=EngineScene::solidTree && i<EngineScene::treeCard) {
                 const auto& batch=crowns[i-EngineScene::solidTree];
@@ -4963,6 +5011,35 @@ struct VulkanEngineView::Impl {
             }
         }
         createUi(data, gui);
+        const auto beforeInspection=chromeCanvas.vertices.size();
+        if(routeView!=route_inspection::View::normal && !planetMode && !mainMenu) {
+            workshop_ui::Frame scope(chromeCanvas,uiInput);
+            auto vector=[](Vector3 v){return world::routes::Vec{v.x,v.y,v.z};};
+            const route_inspection::Camera pose{vector(rayEye)*(1./test_stand::unitsPerMeter),
+                vector(rayRight),vector(rayUp),vector(rayForward),
+                chromeHeight*.5/std::tan(halfFov),chromeWidth,chromeHeight};
+            route_inspection::display(routeView,scene.routeSnapshot(),pose);
+        }
+        if(testRoutes) {
+            const auto* snapshot=scene.routeSnapshot();
+            const int state=10*testRouteStep+(showingRoutes()?2:snapshot?1:0);
+            if(state!=reportedRoute) {
+                reportedRoute=state;
+                std::fprintf(stderr,"[inspection] step=%d mode=%d revision=%llu vertices=%zu state=%s\n",
+                    testRouteStep,int(routeView),static_cast<unsigned long long>(scene.terrainRevision()),
+                    chromeCanvas.vertices.size()-beforeInspection,showingRoutes()?"ready":
+                    snapshot?snapshot->reason.c_str():routeView==route_inspection::View::normal?"off":"pending");
+                const auto stats=scene.routeStatistics();
+                std::fprintf(stderr,"[placement] submitted=%llu completed=%llu cancelled=%llu reused=%llu "
+                    "ground_hits=%llu source_hits=%llu curve_hits=%llu curve_builds=%llu "
+                    "evictions=%llu retained_bytes=%zu active_bytes=%zu\n",
+                    static_cast<unsigned long long>(stats.submitted),static_cast<unsigned long long>(stats.completed),
+                    static_cast<unsigned long long>(stats.cancelled),static_cast<unsigned long long>(stats.reused),
+                    static_cast<unsigned long long>(stats.groundHits),static_cast<unsigned long long>(stats.sourceHits),
+                    static_cast<unsigned long long>(stats.curveHits),static_cast<unsigned long long>(stats.curveBuilds),
+                    static_cast<unsigned long long>(stats.evictions),stats.cacheBytes,stats.activeBytes);
+            }
+        }
         if(inspect && compass.isRaised() && !browsing() && overlaysVisible) {
             workshop_ui::Frame scope(chromeCanvas,uiInput);
             const float x=chromeWidth*.5f-54;
@@ -5237,7 +5314,7 @@ struct VulkanEngineView::Impl {
             // Strict depth compares keep the first fragment on a tie.
             // Give the thin road priority even on fixed-point depth buffers,
             // without projecting a second water instance onto it.
-            if(!roads.indices.empty()) {
+            if(!roads.indices.empty() && !showingRoutes()) {
                 command->bindVertexBuffers(0,*terrainBuffer,roadOffset);
                 command->bindIndexBuffer(*terrainBuffer,roadIndexOffset,vk::IndexType::eUint32);
                 command->drawIndexed(uint32_t(roads.indices.size()),1,0,0,0);
@@ -5695,6 +5772,10 @@ VulkanEngineView::VulkanEngineView(const std::filesystem::path& avatarPath, std:
         if(const auto* comparison=std::getenv("ENGINE_TEST_WORKSHOP_COMPARE")) {
             impl->compareViews=true;
             impl->cyclePanels=std::string_view(comparison)=="panels";
+            impl->testRoutes=std::string_view(comparison)=="routes";
+            // Exercise normal streaming before F8 opens. Both consumers
+            // must reuse the same result throughout the comparison.
+            if(impl->testRoutes) worldScene->enableRouteStreaming();
             impl->fixedHangarDetail=true;
         }
         if(const auto* flight=std::getenv("ENGINE_TEST_HANGAR_EXIT")) {
@@ -5703,7 +5784,7 @@ VulkanEngineView::VulkanEngineView(const std::filesystem::path& avatarPath, std:
         }
         // Start visual comparisons at the same local noon, even on night runs.
         // Advance normally afterwards so time-dependent scenery still runs.
-        if (visibleBenchmark || impl->testHangarExit) {
+        if (visibleBenchmark || impl->testHangarExit || impl->testRoutes) {
             impl->scene.setLocalTime(world::LocalDateTime{std::chrono::year{2026}/3/20,12*60});
             const auto time=impl->scene.localTime();
             std::fprintf(stderr,"[test-clock] 2026-03-20 local_minute=%d offset_s=%d\n",

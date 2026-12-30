@@ -51,9 +51,10 @@ namespace {
         return downloadLimited(url,body,2*1024*1024);
     }
 
-    bool downloadVectorTile(world::TileKey key,std::string& body,std::stop_token token={}) {
+    bool downloadVectorTile(world::TileKey key,std::string& body,std::stop_token token={},
+                            world::routes::Limits* limits=nullptr) {
         // Resolve the current snapshot from TileJSON, never a hard-coded release.
-        static const std::string prefix = [] {
+        static const auto provider = [] {
             // C++ retries a failed local-static initializer on the next
             // call, serializing every map worker behind it. During an
             // outage, share the failure too, so disk restores can proceed.
@@ -70,13 +71,15 @@ namespace {
             if (end == json.npos || end-start > 120 ||
                 json.find_first_not_of("0123456789_pt/", start+root.size()) != end)
                 throw std::runtime_error("Unknown map catalog");
-            return json.substr(start, end-start);
+            return std::pair{json.substr(start,end-start),world::routes::networkLimits(json)};
         }();
-        return downloadLimited(std::format("{}{}/{}/{}.pbf",prefix,key.zoom,key.x,key.y),body,world::maxVectorBytes,token)
+        if(limits) *limits=provider.second.value_or(world::routes::Limits{});
+        return downloadLimited(std::format("{}{}/{}/{}.pbf",provider.first,key.zoom,key.x,key.y),body,world::maxVectorBytes,token)
                && !token.stop_requested();
     }
 
-    bool decodeLocalMap(world::TileKey key,const std::string& body,world::MapData& out,bool online) {
+    bool decodeMapPayload(world::TileKey key,const std::string& body,world::MapData& out,bool online,
+                          world::TileBytes source,world::routes::Limits limits) {
         if(body.empty() || body.size()>world::maxVectorBytes) return false;
         if(key.zoom==world::StreamPolicy{}.localZoom-4) {
             out=world::decodeHorizon(key,body);
@@ -95,8 +98,12 @@ namespace {
             }();
             catalog=&runways;
         }
-        out = world::decodeMap(key,body,detail,catalog);
+        out = world::decodeMap(key,body,detail,catalog,false,std::move(source),limits);
         return bool(out);
+    }
+
+    bool decodeLocalMap(world::TileKey key,const std::string& body,world::MapData& out,bool online) {
+        return decodeMapPayload(key,body,out,online,std::make_shared<const std::string>(body),{});
     }
 
     bool downloadMap(world::TileKey key,world::MapData& out) {
@@ -123,13 +130,16 @@ namespace {
     bool loadGround(world::TileKey key,world::SourcedTile<world::MapData>& out,
                     world::TerrainCache* fallback=nullptr,std::stop_token token={}) {
         const bool local=key.zoom==world::TerrainCache::zoom-2 || key.zoom==world::TerrainCache::zoom-1;
+        world::routes::Limits limits;
         std::string bytes;
         if(fallback) {
             if(!local) return false;
             bytes=fallback->read(key);
-        } else if(!downloadVectorTile(key,bytes,token)) return false;
-        if(!decodeLocalMap(key,bytes,out.decoded,!fallback)) return false;
-        if(local && !fallback) out.online=std::make_shared<const std::string>(std::move(bytes));
+        } else if(!downloadVectorTile(key,bytes,token,&limits)) return false;
+        if(!local) return decodeMapPayload(key,bytes,out.decoded,!fallback,{},limits);
+        auto source=std::make_shared<const std::string>(std::move(bytes));
+        if(!decodeMapPayload(key,*source,out.decoded,!fallback,source,limits)) return false;
+        if(!fallback) out.online=std::move(source);
         return true;
     }
 
@@ -888,6 +898,9 @@ int main(int argc, char** argv) {
         std::vector<world::TileKey> depthKeys;
         world::DepthWindow depthWindow{};
         std::vector<world::TileKey> mapKeys;
+        std::vector<world::TileKey> routeKeys;
+        world::routes::Limits routeLimits;
+        bool routeLimitsChanged=false;
         world::MapWindow mapWindow{};
         world::MapWindow buildingWindow{};
         world::HorizonWindow horizonWindow{};
@@ -980,11 +993,34 @@ int main(int argc, char** argv) {
                 }
                 elevationTiles.retarget(priority);
             }
-            const bool mapChanged=replan || range!=plannedRange || roofs!=plannedRoofs;
+            auto readyElevations=elevationTiles.collect(elevationKeys);
+            for(auto& [key,data]:readyElevations)
+                engineView->setElevationTile(std::move(data.decoded));
+            bool routesChanged=false;
+            if(replan || routeLimitsChanged || !readyElevations.empty()) {
+                routeLimitsChanged=false;
+                std::vector<world::routes::Area> areas;
+                for(auto key:visibleTerrain) if(key.zoom==world::routes::elevationZoom) {
+                    if(auto terrain=elevationTiles.get(key,true))
+                        areas.push_back({key,terrain->decoded});
+                }
+                auto next=world::routes::requests(areas,routeLimits);
+                routesChanged=next!=routeKeys;
+                routeKeys=std::move(next);
+            }
+            const bool mapChanged=replan || routesChanged || range!=plannedRange || roofs!=plannedRoofs;
             if (mapChanged) {
                 plannedRange=range;
                 plannedRoofs=roofs;
                 auto plan=world::planMaps(visibleTerrain,eye,ahead,range,roofs);
+                // Building/airport consumers can request shared PBFs independently.
+                // Only add route demand after delivery of its fine elevation.
+                for(auto key:routeKeys) {
+                    if(key.zoom!=world::routes::generalZoom+1 ||
+                       std::ranges::find(plan.local,key)!=plan.local.end()) continue;
+                    plan.local.push_back(key);
+                    std::erase(plan.skyline,key);
+                }
                 mapKeys=std::move(plan.local);
                 if(fast) world::residency::prioritize(mapKeys,transit.ground);
                 depthKeys.clear();
@@ -1013,6 +1049,11 @@ int main(int argc, char** argv) {
             auto readyMaps=maps.collect(mapKeys);
             for (auto& [key,loaded] : readyMaps) {
                 auto& tile=loaded.decoded;
+                if(loaded.online && tile && (routeLimits.road!=tile->routeLimits.road ||
+                                            routeLimits.rail!=tile->routeLimits.rail)) {
+                    routeLimits=tile->routeLimits;
+                    routeLimitsChanged=true;
+                }
                 if(key.zoom==tilePlanner.settings().localZoom-4) {
                     horizonWindow[world::horizonSlot(key)]=std::move(tile);
                     continue;
@@ -1033,9 +1074,6 @@ int main(int argc, char** argv) {
             engineView->setMapWindow(mapWindow,buildingWindow,horizonWindow,skyline);
             // Only transfer immutable handles here, including during play.
             const bool menu = engineView->inMainMenu();
-            auto readyElevations=elevationTiles.collect(elevationKeys);
-            for(auto& [key,data]:readyElevations)
-                engineView->setElevationTile(std::move(data.decoded));
             // A stationary, complete window needs no per-frame cache work.
             // The one-second retry covers motion within the same tile plan
             // and submissions deferred by a saturated disk queue.
@@ -1153,6 +1191,7 @@ int main(int argc, char** argv) {
         cycle::ScenePlayback<float> scenePlayback;
         bool injectedStall = false, recoveringFromStall = false;
         const bool compareViews=baseline && std::getenv("ENGINE_TEST_WORKSHOP_COMPARE");
+        const bool inspectRoutes=compareViews && std::string_view(std::getenv("ENGINE_TEST_WORKSHOP_COMPARE"))=="routes";
         const bool aggregateOnly=compareViews && !avatarOptions.debugFps;
         struct Window { double seconds=0; unsigned frames=0; };
         std::array<Window,2> windows{};
@@ -1968,10 +2007,10 @@ int main(int argc, char** argv) {
                 const double sampleWall = std::chrono::duration<double>(
                     std::chrono::steady_clock::now()-baselineStart).count();
                 const auto road = engineView->baselineFrame();
-                if((avatarOptions.checkRecovery || hangarTest) &&
+                if((avatarOptions.checkRecovery || hangarTest || inspectRoutes) &&
                    !road.driving && engineView->presentedFrames()==1) {
                     // Run the full scripted route even when the first draw compiles shaders.
-                    std::fprintf(stderr,"[%s] first frame %.3f s\n",hangarTest?"exit":"recovery",sampleWall);
+                    std::fprintf(stderr,"[%s] first frame %.3f s\n",hangarTest?"exit":inspectRoutes?"routes":"recovery",sampleWall);
                     previousFrame=baselineStart=std::chrono::steady_clock::now();
                     continue;
                 }

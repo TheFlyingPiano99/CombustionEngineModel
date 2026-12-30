@@ -26,7 +26,19 @@ try {
         else { [Environment]::SetEnvironmentVariable($key,$saved[$key]) }
     }
 }
+$peakCommit=0L
+$peakResident=0L
+while (!$run.WaitForExit(250)) {
+    $run.Refresh()
+    try {
+        $peakCommit=[Math]::Max($peakCommit,$run.PeakPagedMemorySize64)
+        $peakResident=[Math]::Max($peakResident,$run.PeakWorkingSet64)
+    } catch [System.InvalidOperationException] {
+        if (!$run.HasExited) {throw}
+    }
+}
 $run.WaitForExit()
+Write-Output "Process peak paged bytes $peakCommit, peak working set bytes $peakResident"
 if ($run.ExitCode -ne 0) {throw "Exit $($run.ExitCode), see $base.err"}
 $log=Get-Content "$base.err"
 foreach($pattern in 'fullscreen=1 visible=1','local_minute=720','muted=0','^\[comparison\] workshop frames=[1-9]','^\[comparison\] outside frames=[1-9]') {

@@ -243,6 +243,7 @@ vec3 transportation(uint start, vec2 p, vec2 rise, float equator, vec3 base, flo
         uint s=start+atlas.cells[start+(range>>8)+j];
         uint flags=atlas.cells[s+2];
         if(flags==32768u || (flags&3072u&(replaced<<7u))!=0u) continue;
+        if(lighting.roadPatch.w<0. && (flags&3072u)==0u) continue;
         vec2 a=endpoint(atlas.cells[s]), d=endpoint(atlas.cells[s+1])-a;
         float t=clamp(dot(p-a,d)/max(dot(d,d),.0001),0.,1.);
         float dist=length(p-a-t*d)*scale;

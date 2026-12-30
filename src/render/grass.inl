@@ -3,7 +3,7 @@
 // 24-bit integers fit exactly in the existing pair of instance floats.
 void EngineScene::selectGrass(Vector3 eye,const std::array<Vector4,4>& planes,bool warm) {
     using Tile=world::MapTile;
-    if(terrainMesh.empty() || !meshOrigin || meshOrigin->zoom!=world::StreamPolicy{}.localZoom || planetOverview ||
+    if(terrainVertices().empty() || !meshOrigin || meshOrigin->zoom!=world::StreamPolicy{}.localZoom || planetOverview ||
        std::ranges::none_of(mapWindow,[](const auto& t){return bool(t);})) return;
     constexpr float u=unitsPerMeter;
     constexpr int wrap=world::StreamPolicy::horizonSpan*16-1;
@@ -56,7 +56,7 @@ void EngineScene::selectGrass(Vector3 eye,const std::array<Vector4,4>& planes,bo
     };
     // Sample the rendered triangles, not a second approximation to the DEM.
     const auto sample=[&](float x,float y) {
-        const auto* v=&terrainMesh[6*(int(y)*terrainCells+int(x))];
+        const auto* v=&terrainVertices()[6*(int(y)*terrainCells+int(x))];
         const float fx=x-int(x),fy=y-int(y);
         const auto point=[&](int i){return Vector3{v[i].material.x,v[i].material.y,v[i].position.z};};
         auto result=Vector3Add(Vector3Scale(point(0),1-std::max(fx,fy)),

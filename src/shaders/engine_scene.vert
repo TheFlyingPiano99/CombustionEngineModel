@@ -29,6 +29,10 @@ void main() {
     if(water) p.z=constrained ? material.z : position.z;
     else p.z-=bedDrop;
     vec3 local=camera.eye.w<=0. ? p-camera.eye.xyz : p;
+    // Curve pavement stores the low coordinate parts in the unused
+    // marking channels. Add them in camera space, as in route_draw.hpp.
+    bool routeSurface=part==0xffffffffu && material.w==-3.625;
+    if(routeSurface) local+=material.xyz;
     vec4 clip = camera.viewProjection * vec4(local, 1.0);
     // Reversed Z: separate nearly coincident fragments by a few floating
     // point depth codes, NOT a world-space height offset. Leave shadow
@@ -42,7 +46,7 @@ void main() {
     worldPosition = camera.eye.w==0. ? local : p;
     // The projected layer needs bank clearance, not a terrain normal.
     worldNormal = water ? vec3(float(part&1u),p.z-position.z,constrained ? 1. : 0.) : normal;
-    surfaceColor = material;
+    surfaceColor = routeSurface ? vec4(0.,0.,0.,material.w) : material;
     if(terrain) surfaceColor.z=(constrained ? material.z-position.z : 0.)+bedDrop;
     buildingID = 0u;
     buildingSlot = water ? -2 : -1;

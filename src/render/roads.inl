@@ -8,7 +8,7 @@ void EngineScene::gradeRoads() {
         const auto native=nativeVertices();
         const auto point=[&](size_t k) {
             const auto i=indices.empty() ? k : indices[k];
-            const auto& v=i<terrainMesh.size() ? terrainMesh[i] : native[i-terrainMesh.size()];
+            const auto& v=i<terrainVertices().size() ? terrainVertices()[i] : native[i-terrainVertices().size()];
             return Vector3{v.position.x,v.position.y,v.solidHeight()};
         };
         // Walk only the resident fine rows. On native terrain use the
