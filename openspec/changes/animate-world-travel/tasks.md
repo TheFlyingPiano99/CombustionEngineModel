@@ -24,7 +24,7 @@
 
 - [x] 4.1 Route confirmed searches and workshop controls to a single travel request. Extend `workshop_ui_tests` and control tests for keyboard and mouse selection, invalid input, cancelled search, named hangars, wraparound and the current hangar.
 - [x] 4.2 Replace immediate transfer in `main.cpp` with one completion after the 50 m view is presented. Test zero swaps for a place, cancellation, replacement or failed setup, and exactly one swap for a completed transfer even after repeated polls.
-- [ ] 4.3 Preserve the existing stand and berth lifecycle and seed the interior camera and listener from the arrival pose. Verify a round trip restores engine, vehicle, radio and drawing state, and visually check roof crossings and the interior glide.
+- [x] 4.3 Preserve the existing stand and berth lifecycle and seed the interior camera and listener from the arrival pose. Verify a round trip restores engine, vehicle, radio and drawing state, and visually check roof crossings and the interior glide.
 - [x] 4.4 Update the README's World controls and fast travel description. Check it against both menu paths, including timing, manual interruption, 50 m arrival and the subsequent hangar entry.
 
 ## 5. End-to-end verification
@@ -47,4 +47,19 @@ The following results use simulated time at 60 Hz with a 550 m surface. Peak hei
 
 A separate headless check ran the application controls and transfer loop with synthetic frame presentation. It confirmed pause and resume, manual takeover, orbit, camera exit, selection and cancellation without a delayed transfer. Both hangar approaches reached 50 m in that run. The original engine, receiver tuning and edited drawing returned on the second transfer. The scene tests also verified vehicle restoration. Cache tests covered reuse without refetching, eviction under pressure and stale responses.
 
-Tasks 4.3 and 5.2 still need a playback check on a machine with a supported Vulkan GPU and audio output. Software rendering timed out before the first frame. The headless check omitted the rendered terrain mesh and cannot establish visual clearance, frame rate or audio continuity. The intervals spanning workshop setup after arrival were 4.57 s outbound and 5.73 s on return in that check. Check for a visible pause before the interior glide on target hardware.
+### Workshop entry and real-time checks
+
+A CPU rasterization of the V8 workshop mesh using the flight and camera motion code showed the 1.6 s glide from 50 m to the engine. At 60 Hz the roof fade covered frames 68–72, with full coverage at frame 70. Departure through the open end remained visible. The UI tests now distinguish the openings from the gables, walls and roof. The CPU check used flat shading and omitted Vulkan post-processing.
+
+Initial headless setup intervals of 4.57 s outbound and 5.73 s on return included stand construction and waiting for the old airflow solver. The application now prepares a single destination in the background and retires the detached solver separately. The active engine and vehicle change only after a presented arrival. The revised application built, and the focused travel, UI and cache tests passed.
+
+A second application run used wall-clock time, synthetic presentation, a 12 ms minimum loop delay and a simulated audio output queue. It withheld destination elevation estimates until the last 0.3 s of each approach. The committed trip sequence restored the engine, receiver and edited drawing. Both preparations were ready at handoff. The intervals from consuming arrival to updating the listener were 0.753 s outbound (including 0.687 s for the first berth) and 0.026 s on return. Cancelling a third hangar trip after 11 s left the home stand active for the remaining 5 s of observation. The shared cache reported 103 reuses and zero evictions.
+
+| Phase | Flight time | Median loop interval | 95th percentile |
+| --- | ---: | ---: | ---: |
+| Budapest to Singapore | 14.93 s | 37.3 ms | 182.7 ms |
+| Nearby search | 5.25 s | 18.5 ms | 113.4 ms |
+| Globe to Budapest | 14.60 s | 18.1 ms | 68.2 ms |
+| Cancelled approach | 11 s before takeover | 33.3 ms | 101.0 ms |
+
+Task 5.2 remains open. This run omitted the terrain mesh. Endpoint heights above its temporary flat surface were 50.00, 70.66 and 146.67 m respectively. The latter two used late geographic elevation estimates and require a check against rendered terrain. The simulated 24 kHz and 48 kHz queues had maximum gaps of 122 ms and 567 ms. Verify clearance, frame pacing, workshop entry and audible continuity on a supported Vulkan GPU with audio output. The software Vulkan renderer failed to present its first frame within 480 s.

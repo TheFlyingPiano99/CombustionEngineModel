@@ -5000,12 +5000,10 @@ struct VulkanEngineView::Impl {
            (enteringHangar || (journey && !journey->presented))) {
             // Briefly mask an opaque surface crossing along the flight path.
             const auto eye=Vector3Scale(rayEye,1.f/test_stand::unitsPerMeter);
-            const float edge=std::max({hall.aft_m-eye.x,eye.x-hall.fore_m,
-                                       std::abs(eye.y)-hall.halfWidth_m,
-                                       eye.z-hall.floor_m-hall.roofHeight_m(eye.y)});
-            if(std::abs(edge)<1.5f) {
+            const float distance=workshop::hangarSurfaceDistance(hall,eye);
+            if(distance<1.5f) {
                 workshop_ui::Frame scope(chromeCanvas,uiInput);
-                const auto alpha=uint8_t(255*world::travel::ease(1-std::abs(edge)/1.5));
+                const auto alpha=uint8_t(255*world::travel::ease(1-distance/1.5));
                 workshop_ui::rectangle({0,0,chromeWidth,chromeHeight},{15,21,24,alpha});
             }
         }

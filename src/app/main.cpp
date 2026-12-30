@@ -43,6 +43,7 @@
 #include "world/terrain_memory.hpp"
 #include "world/weather_service.hpp"
 #include <future>
+#include <thread>
 
 namespace {
     using workshop_radio::downloadLimited;
@@ -379,13 +380,17 @@ namespace {
 
     /*
         The test stand's air for an engine: its propeller, its stand, the engineer standing beside it and the
-        engine's own shell and radiators. Couples the engine's propeller to it.
+        engine's own shell and radiators. A parked stand can prepare this before coupling its propeller.
     */
-    std::unique_ptr<CFD_simulation> createAirflow(const EngineProfile& profile, Engine& engine) {
-        auto airflow = std::make_unique<CFD_simulation>(test_stand::airflowSettings(
+    std::unique_ptr<CFD_simulation> buildAirflow(const EngineProfile& profile, const Engine& engine) {
+        return std::make_unique<CFD_simulation>(test_stand::airflowSettings(
             profile.model, profile.propeller.diameter_m,
             test_stand::makeEngineer(profile.model, profile.propeller.diameter_m), *engine.getEngineLayout(), {},
             profile.propeller.spinner, profile.hubX_m, profile.propeller.hubGeometry()));
+    }
+
+    std::unique_ptr<CFD_simulation> createAirflow(const EngineProfile& profile, Engine& engine) {
+        auto airflow=buildAirflow(profile,engine);
         engine.setPropellerAirflowCoupling(airflow->getCoupling());
         return airflow;
     }
@@ -1064,6 +1069,35 @@ int main(int argc, char** argv) {
         const auto radioPath = [&](std::size_t site) {
             return executableDirectory / ("radio-" + std::string(world::workshopLocation(site).id) + ".cfg");
         };
+        // A cancelled or superseded flight must never start a worker on a
+        // parked engine or change the departure stand. Only read parked state
+        // here. All swaps and coupling changes stay on the application thread.
+        struct PreparedStand {
+            std::unique_ptr<workshops::Stand> fresh;
+            std::unique_ptr<CFD_simulation> flow;
+        };
+        const auto prepareStand=[&](std::size_t next,double period) {
+            PreparedStand result;
+            const auto* stand=parked[next].get();
+            if(!stand) {
+                const auto id=workshops::defaultEngine(avatarOptions.engine,next);
+                auto receiver=workshops::Radio::preset(next);
+                if(std::filesystem::exists(radioPath(next)))
+                    receiver=workshops::Radio::from(AudioPreferences::load(radioPath(next)));
+                auto& fresh=result.fresh;
+                fresh=std::make_unique<workshops::Stand>(id,stockEngine(id),receiver);
+                fresh->engine=createEngine(fresh->profile,fresh->editor,period);
+                fresh->paused=fresh->engine.getEngineLayout()->incomplete;
+                stand=fresh.get();
+            }
+            result.flow=buildAirflow(stand->profile,stand->engine);
+            result.flow->setAtmosphere(stand->air);
+            return result;
+        };
+        std::optional<std::size_t> requestedStand;
+        std::size_t preparing=0;
+        std::future<PreparedStand> preparation;
+        std::jthread retiringAirflow;
         const auto saveAudio = [&] {
             if (baseline) return true;
             const auto site = engineView->workshopLocationIndex();
@@ -1212,6 +1246,7 @@ int main(int argc, char** argv) {
             if(wasGuided && !engineView->guidedFlight()) destination.clear();
             std::optional<std::size_t> arrived;
             if (input.flyTo) {
+                requestedStand.reset();
                 engineView->flyTo(input.flyTo->location);
                 destination = input.flyTo->name;
             } else if(input.workshopLocationChange || input.returnToWorkshop) {
@@ -1220,29 +1255,37 @@ int main(int argc, char** argv) {
                     engineView->teleportWorkshop(current);
                 else {
                     const auto& site=world::workshopLocation(index);
+                    if(index!=current) requestedStand=index;
+                    else requestedStand.reset();
                     engineView->flyTo(site.coordinate,index);
                     destination=site.name;
                 }
             } else arrived=engineView->advanceFlight(frameTime_s);
+            // Keep at most one preparation in flight. Discard stale work only
+            // when ready, since destroying a running async future would block input.
+            if(!engineView->guidedFlight() && !arrived) requestedStand.reset();
+            if(preparation.valid() && requestedStand!=preparing && arrived!=preparing &&
+               preparation.wait_for(std::chrono::seconds(0))==std::future_status::ready)
+                preparation={};
+            if(requestedStand && !arrived && !preparation.valid()) {
+                preparing=*requestedStand;
+                try {
+                    preparation=std::async(std::launch::async,prepareStand,preparing,samplePeriod_s);
+                } catch(const std::system_error&) {
+                    requestedStand.reset(); // Fall back to preparing at arrival.
+                }
+            }
             // Only a presented arrival may transfer the stand, even if a menu
             // selection was replaced or cancelled during the approach.
             if(arrived && *arrived==current) engineView->teleportWorkshop(current);
             else if(arrived) try {
                 const auto next=*arrived;
                 // Validate the new stand before leaving the old one.
-                auto& arrival = parked[next];
-                if (!arrival) {
-                    const auto id = workshops::defaultEngine(avatarOptions.engine,next);
-                    auto receiver = workshops::Radio::preset(next);
-                    if (std::filesystem::exists(radioPath(next)))
-                        receiver = workshops::Radio::from(AudioPreferences::load(radioPath(next)));
-                    auto fresh = std::make_unique<workshops::Stand>(id,stockEngine(id),receiver);
-                    fresh->engine = createEngine(fresh->profile,fresh->editor,samplePeriod_s);
-                    fresh->paused = fresh->engine.getEngineLayout()->incomplete;
-                    arrival = std::move(fresh);
-                }
-                auto nextAirflow = createAirflow(arrival->profile,arrival->engine);
-                nextAirflow->setAtmosphere(arrival->air);
+                auto ready=preparation.valid() && preparing==next ?
+                    preparation.get() : prepareStand(next,samplePeriod_s);
+                auto& arrival=parked[next];
+                if(ready.fresh) arrival=std::move(ready.fresh);
+                auto nextAirflow=std::move(ready.flow);
                 startExhaustRecording(arrival->engine,arrival->profile,samplePeriod_s);
                 active.drawing = gui.drawing();
                 active.radio = workshops::Radio::from(preferences);
@@ -1251,11 +1294,18 @@ int main(int argc, char** argv) {
                 // Never move an engine while a worker can still read it.
                 audio.stop();
                 if (!stopEngine(engine).empty()) failed=true;
-                airflow->stop();
                 engine.setPropellerAirflowCoupling(nullptr);
+                // The solver owns its remaining step and its detached coupling.
+                // Let it finish without holding up the listener or camera.
+                try {
+                    retiringAirflow=std::jthread([old=std::move(airflow)] { old->stop(); });
+                } catch(const std::system_error&) {
+                    // The captured solver's destructor joins it on launch failure.
+                }
                 std::swap(active,*arrival);
                 parked[current]=std::move(arrival);
                 airflow=std::move(nextAirflow);
+                engine.setPropellerAirflowCoupling(airflow->getCoupling());
                 active.radio.apply(preferences);
                 radioOn=preferences.powered;
                 engineView->restoreReceiver(radioOn,workshopPower,preferences.tuning);
