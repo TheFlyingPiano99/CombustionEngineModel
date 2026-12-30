@@ -6,7 +6,8 @@
 #include <raylib.h>  // ahead of raymath, for its image decoders
 #include "render/vulkan_engine_view.hpp"
 #include "render/engine_scene.hpp"
-#include "render/route_capture.hpp"
+#include "render/route_upload.hpp"
+#include "render/route_controls.hpp"
 #include "car/predictive_drive.hpp"
 #include "render/forward_plus.hpp"
 #include "render/sun_shadows.hpp"
@@ -383,6 +384,17 @@ struct VulkanEngineView::Impl {
     vk::DeviceSize vertexBegin=0,vertexEnd=0;
     vk::UniqueDeviceMemory terrainMemory;
     vk::UniqueBuffer terrainBuffer;
+    struct RouteBuffer {
+        route_draw::Upload upload;
+        vk::UniqueDeviceMemory memory;
+        vk::UniqueBuffer buffer;
+        void clear() {
+            buffer.reset();
+            memory.reset();
+            upload={};
+        }
+    };
+    RouteBuffer liveRoutes,pendingRoutes;
     vk::UniqueDeviceMemory modelMemory, modelIndexMemory, instanceMemory;
     vk::UniqueBuffer modelBuffer, modelIndexBuffer, instanceBuffer;
     vk::DeviceSize instanceCapacity=0;
@@ -775,7 +787,9 @@ struct VulkanEngineView::Impl {
     std::string radioMessage;
     bool mainMenu = true, enteredWorkshop = false, overlaysVisible = true, chromeCapture = false;
     route_inspection::View routeView=route_inspection::View::normal;
+    route_inspection::PlacementPanel placementPanel;
     void cycleRoutes() {
+        placementPanel.cancel();
         routeView=route_inspection::next(routeView);
         scene.inspectRoutes(routeView!=route_inspection::View::normal);
     }
@@ -1868,6 +1882,13 @@ struct VulkanEngineView::Impl {
             applyCursor();
             return input;
         }
+        if(routeView!=route_inspection::View::normal && !planetMode && !browsing() &&
+           !uiInput.pressed[GLFW_KEY_F8] && placementPanel.input(scene,uiInput,mouse)) {
+            chromeCapture=true;
+            dragging=clickCandidate=false;
+            applyCursor();
+            return {};
+        }
         if((showroom || !uiInput.escapeReserved) && garageInput(mouse,leftClick)) {
             chromeCapture=true;
             dragging=clickCandidate=false;
@@ -2868,6 +2889,45 @@ struct VulkanEngineView::Impl {
         return {std::move(buffer), std::move(memory)};
     }
 
+    // Called after the previous submission retires. Only a complete
+    // upload accepted by this frame's scene build can replace live data.
+    void updateRouteBuffers() {
+        const auto* active=scene.publishedRoutes();
+        if(active!=liveRoutes.upload.source.get()) {
+            if(active) {
+                if(pendingRoutes.upload.ready().get()!=active)
+                    throw std::logic_error("Route buffer does not match the scene");
+                std::swap(liveRoutes,pendingRoutes);
+                pendingRoutes.clear();
+            } else liveRoutes.clear();
+            std::fprintf(stderr,"[route-publication] frame %llu bytes %zu faces %zu\n",
+                static_cast<unsigned long long>(presentedFrames),active?liveRoutes.upload.size():0,
+                active?active->drawing.indices.size()/3:0);
+        }
+        const auto candidate=scene.routeCandidate();
+        if(pendingRoutes.upload.source!=candidate) pendingRoutes.clear();
+        if(!candidate || !candidate->product || candidate.get()==active || pendingRoutes.upload.ready()) return;
+        auto& upload=pendingRoutes.upload;
+        if(!pendingRoutes.buffer) {
+            upload={candidate};
+            sampleDeviceMemory();
+            if(localBudget && upload.size()>localBudget-std::min(localUsed,localBudget)) return;
+            const auto usage=vk::BufferUsageFlagBits::eVertexBuffer | vk::BufferUsageFlagBits::eIndexBuffer;
+            try {
+                std::tie(pendingRoutes.buffer,pendingRoutes.memory)=hostBuffer(upload.size(),usage,nullptr,true);
+            } catch(const vk::OutOfDeviceMemoryError&) {
+                return;
+            } catch(const vk::OutOfHostMemoryError&) {
+                return;
+            }
+        }
+        constexpr size_t perFrame=2u*1024*1024;
+        const auto bytes=std::min(perFrame,upload.size()-upload.written);
+        auto* dst=static_cast<std::byte*>(device->mapMemory(*pendingRoutes.memory,upload.written,bytes));
+        upload.advance({dst,bytes});
+        device->unmapMemory(*pendingRoutes.memory);
+    }
+
     // An sRGB texture with its mip chain blitted on the GPU when the format allows it.
     GpuTexture uploadTexture(uint32_t width, uint32_t height, const void* rgba) const {
         constexpr auto format = vk::Format::eR8G8B8A8Srgb;
@@ -3547,8 +3607,8 @@ struct VulkanEngineView::Impl {
         u.flight={float(aerialOffset/4),float(roofOffset/4),altitude,std::clamp((altitude-55000)/20000,0.f,1.f)};
         u.terrainRange = {scene.terrainRadius()/world::StreamPolicy::fadeScale,scene.terrainRadius(),
                           scene.localSnowLine_m(),0};
-        u.roadPatch=scene.roadMesh().patch;
-        if(showingRoutes()) u.roadPatch.w=-1.f;
+        u.roadPatch=testRoutes ? Vector4{} : scene.roadMesh().patch;
+        if(!testRoutes && showingRoutes()) u.roadPatch.w=-1.f;
         // The frame fence has signalled. Update only the 256 KiB local
         // contact field, not the terrain mesh or streamed map tiles.
         const auto& truck=scene.truck;
@@ -4440,7 +4500,7 @@ struct VulkanEngineView::Impl {
             if(excluded>count || (casters && (*casters)[i]>count))
                 throw std::runtime_error("Invalid scenery draw range for model "+std::to_string(i));
             auto visible=casters ? (*casters)[i] : count-excluded;
-            if(i>=EngineScene::bridgeDeck && i<=EngineScene::signCard && showingRoutes()) visible=0;
+            if(i>=EngineScene::bridgeDeck && i<=EngineScene::signCard && (testRoutes || showingRoutes())) visible=0;
             auto first=instance+skip;
             if(!casters && i>=EngineScene::solidTree && i<EngineScene::treeCard) {
                 const auto& batch=crowns[i-EngineScene::solidTree];
@@ -4785,6 +4845,7 @@ struct VulkanEngineView::Impl {
         const auto positioned=timing ? glfwGetTime() : 0.;
         EngineScene::BuildTimes stages;
         EngineScene::WorkshopDraw workshopDraw;
+        if(testRoutes) scene.stageRouteUpload(pendingRoutes.upload.ready());
         const auto& vertices = scene.build(state, airflow,uiInput.seconds,
             (!engineBaseline || liveEntry) && !freeCamera && !cameraMotion.moving(),timing ? &stages : nullptr,&workshopDraw);
         const auto built=timing ? glfwGetTime() : 0.;
@@ -4935,6 +4996,7 @@ struct VulkanEngineView::Impl {
             fence=device->waitForFences(*finished,VK_TRUE,gpuWaitSliceNs);
         }
         check(fence,"Wait for Vulkan render");
+        if(testRoutes) updateRouteBuffers();
         const auto waited=timing ? glfwGetTime() : 0.;
         if(timing) readTimings();
         const auto acquireStart=timing ? glfwGetTime() : 0.;
@@ -5019,6 +5081,7 @@ struct VulkanEngineView::Impl {
                 vector(rayRight),vector(rayUp),vector(rayForward),
                 chromeHeight*.5/std::tan(halfFov),chromeWidth,chromeHeight};
             route_inspection::display(routeView,scene.routeSnapshot(),pose);
+            placementPanel.draw(scene);
         }
         if(testRoutes) {
             const auto* snapshot=scene.routeSnapshot();
@@ -5111,19 +5174,26 @@ struct VulkanEngineView::Impl {
                 // apply cuts from a pending worker's previous tile version.
                 const auto& old=uploadedPaint[i];
                 const auto& patch=paint[i];
-                if(!changed) {
-                    if(old && old->source==maps[i]) old->restore(words);
-                    if(patch && patch->source==maps[i]) patch->apply(words);
+                // Keep the published transport records through a same-key
+                // refresh. Offsets in the coverage mask belong to that exact
+                // tile version. Ground colour may already use newer data.
+                auto transport=[&](const auto& mask,const auto& tile) {
+                    return testRoutes && mask && tile && mask->source->key==tile->key ? mask->source : tile;
+                };
+                const auto source=transport(patch,maps[i]);
+                if(!changed && transport(old,uploadedMaps[i])==source) {
+                    if(old && old->source==source) old->restore(words);
+                    if(patch && patch->source==source) patch->apply(words);
                     continue;
                 }
                 if (maps[i] && !maps[i]->surface.empty()) std::memcpy(slot,maps[i]->surface.data(),coverBytes);
                 else if (maps[i]) std::transform(maps[i]->cover.begin(),maps[i]->cover.end(),slot,
                     [](unsigned char c){ return c==world::MapTile::water ? 255 : int(c); });
                 else std::memset(slot,0,coverBytes);
-                if (maps[i] && !maps[i]->transport.empty()) {
-                    const auto& routes=maps[i]->transport;
+                if (source && !source->transport.empty()) {
+                    const auto& routes=source->transport;
                     std::memcpy(slot+coverBytes,routes.data(),routes.size()*sizeof(std::uint32_t));
-                    if(patch && patch->source==maps[i]) patch->apply(words);
+                    if(patch && patch->source==source) patch->apply(words);
                 } else {
                     // Clearing the bin table makes all previous segment data unreachable.
                     std::memset(slot+coverBytes,0,world::mvt::Routes::header*sizeof(std::uint32_t));
@@ -5154,7 +5224,8 @@ struct VulkanEngineView::Impl {
         const auto native=scene.nativeVertices();
         const auto terrainIndices=scene.terrainIndices();
         const vk::DeviceSize terrainIndexOffset=(terrain.size()+native.size())*stride;
-        const auto& roads=scene.roadMesh();
+        static const roads::Mesh<EngineSceneVertex> noStreets;
+        const auto& roads=testRoutes ? noStreets : scene.roadMesh();
         const auto roadOffset=terrainIndexOffset+terrainIndices.size_bytes();
         const auto roadIndexOffset=roadOffset+roads.vertices.size()*stride;
         if (!planetMode && !terrain.empty() && uploadedTerrain != scene.terrainRevision()) {
@@ -5314,7 +5385,15 @@ struct VulkanEngineView::Impl {
             // Strict depth compares keep the first fragment on a tie.
             // Give the thin road priority even on fixed-point depth buffers,
             // without projecting a second water instance onto it.
-            if(!roads.indices.empty() && !showingRoutes()) {
+            if(liveRoutes.buffer && !showingRoutes()) {
+                const auto& upload=liveRoutes.upload;
+                const auto& draw=upload.source->drawing;
+                command->bindVertexBuffers(0,*liveRoutes.buffer,vk::DeviceSize(0));
+                command->bindIndexBuffer(*liveRoutes.buffer,upload.indexOffset(),vk::IndexType::eUint32);
+                command->drawIndexed(uint32_t(draw.indices.size()),1,0,0,0);
+                if(!upload.source->details.empty())
+                    command->draw(uint32_t(upload.source->details.size()),1,uint32_t(draw.vertices.size()),0);
+            } else if(!roads.indices.empty() && !showingRoutes()) {
                 command->bindVertexBuffers(0,*terrainBuffer,roadOffset);
                 command->bindIndexBuffer(*terrainBuffer,roadIndexOffset,vk::IndexType::eUint32);
                 command->drawIndexed(uint32_t(roads.indices.size()),1,0,0,0);

@@ -82,10 +82,29 @@ std::optional<Curve> fit(const Way& way,const LocalFrame& frame,const Ground& gr
 }
 
 std::optional<Curve> fit(const Attributes& src,std::span<const XY> points,const Ground& ground,Settings cfg) {
+    const double limit=cfg.profile(src).bank;
+    if(!(limit>=0)) return {};
+    auto trace=traceCurve(src,points,ground,cfg);
+    if(!trace) return {};
+    return limitBank(*trace,limit);
+}
+
+Curve limitBank(const Curve& trace,double maxSlope) {
+    Curve result=trace;
+    result.bankLimit=maxSlope;
+    Vec prior{0,0,1};
+    for(auto& station:result.stations) {
+        station.up=banked(station.tangent,station.up,prior,maxSlope);
+        prior=station.up;
+    }
+    return result;
+}
+
+std::optional<Curve> traceCurve(const Attributes& src,std::span<const XY> points,const Ground& ground,Settings cfg) {
     const auto profile=cfg.profile(src);
     if(points.size()<2 || !(cfg.maxSpacing>0 && cfg.departure>0 && cfg.chordError>0 &&
-                           profile.width>0 && profile.bank>=0)) return {};
-    Curve curve{src,{},points.size()>2 && points.front()==points.back(),profile.bank};
+                           profile.width>0)) return {};
+    Curve curve{src,{},points.size()>2 && points.front()==points.back(),std::numeric_limits<double>::infinity()};
     std::vector<Vec> directions,normal;
     const size_t last=points.size()-1;
     for(size_t i=0;i<=last;++i) {
@@ -207,10 +226,18 @@ bool lift(Curve& curve,const Ground& ground,std::vector<Penetration>& record,dou
     if(!(reach>0) || curve.stations.size()<2) return false;
     if(counts) ++counts->clearancePasses;
     auto check=inspect(curve,ground);
+    auto lifted=smoothLift(curve,ground,check,reach);
     record=std::move(check.clips);
-    if(!check.covered) return false;
-    if(record.empty()) return true;
+    if(!lifted) return false;
+    curve=std::move(*lifted);
+    return true;
+}
 
+std::optional<Curve> smoothLift(const Curve& curve,const Ground& ground,const Clearance& measurement,double reach) {
+    if(!measurement.covered || !(reach>0) || curve.stations.size()<2) return {};
+    const auto& record=measurement.clips;
+    if(record.empty()) return curve;
+    Clearance check;
     const double total=curve.length();
     auto clips=record;
     if(curve.closed) {
@@ -252,7 +279,7 @@ bool lift(Curve& curve,const Ground& ground,std::vector<Penetration>& record,dou
     // when the other already clears it. Neither exceeds the local peak.
     if(stations.size()!=curve.stations.size()) {
         check=inspect(candidate,ground);
-        if(!check.covered) return false;
+        if(!check.covered) return {};
     }
     const auto& limits=stations.size()==curve.stations.size()?record:check.clips;
     for(const auto& hit:limits) {
@@ -266,8 +293,7 @@ bool lift(Curve& curve,const Ground& ground,std::vector<Penetration>& record,dou
     if(curve.closed) rise.front()=rise.back()=std::max(rise.front(),rise.back());
     raiseStations(candidate,rise);
     const auto verified=inspect(candidate,ground);
-    if(!verified.covered || !verified.clips.empty()) return false;
-    curve=std::move(candidate);
-    return true;
+    if(!verified.covered || !verified.clips.empty()) return {};
+    return candidate;
 }
 }

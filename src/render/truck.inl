@@ -61,20 +61,24 @@ Car::Ground EngineScene::truckSurface(float x,float y,float chassisZ) const {
     float crossSlope=0;
     const float h=groundHeight(pos,&crossSlope)/unitsPerMeter;
     const float rain=groundRain.film;
+    if(presentingRoutes) {
+        if(auto height=tyreHeight(x,y,chassisZ))
+            return {.height=*height,.saturation=rain,.paved=true};
+    }
     // The renderer shows the upper envelope of terrain and overlapping
     // panels. Follow that same envelope through bends and buried toes.
     // Only reject an overhead deck, not one a falling truck can land on.
-    const auto street=streets.contact({x,y},unitsPerMeter);
+    const auto street=presentingRoutes ? std::nullopt : streets.contact({x,y},unitsPerMeter);
     float support=street ? std::max(solidHeightAt(pos)/unitsPerMeter,street->height) : h;
     bool onDeck=false;
-    for(const auto& deck:truckDecks) {
+    if(!presentingRoutes) for(const auto& deck:truckDecks) {
         const auto top=deck.height({x,y});
         if(top && *top<=chassisZ+1.2f && *top>=support) {
             support=*top;
             onDeck=true;
         }
     }
-    const float railTop=tracks.support({x,y},support,chassisZ+1.2f,Tire::outerRadius_m);
+    const float railTop=presentingRoutes ? support : tracks.support({x,y},support,chassisZ+1.2f,Tire::outerRadius_m);
     if(onDeck || railTop>support) return {.height=railTop,.saturation=rain,.paved=true,
                                          .finish=railTop>support ? Ground::rail : Ground::standard};
     auto geo=locationAt(pos);
@@ -95,7 +99,7 @@ Car::Ground EngineScene::truckSurface(float x,float y,float chassisZ) const {
             }
         }
         const auto patch=streets.patch;
-        const bool meshRoads=patch.w>0 && Vector3DistanceSqr({pos.x,pos.y,h*unitsPerMeter},
+        const bool meshRoads=!presentingRoutes && patch.w>0 && Vector3DistanceSqr({pos.x,pos.y,h*unitsPerMeter},
             {patch.x,patch.y,patch.z})<patch.w*patch.w;
         return routeAt(*tile,p,0,&onRoute,crossSlope,meshRoads);
     };

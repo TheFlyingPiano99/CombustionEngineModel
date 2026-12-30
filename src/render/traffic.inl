@@ -91,10 +91,11 @@ void EngineScene::updateRoadTraffic(float seconds) {
     constexpr float u=unitsPerMeter;
     if(!(seconds>0)) return;
     if(terrainLod!=0) trafficRoads.reset();
-    if(trafficRoads && !trafficScenery) trafficScenery=buildTrafficScenery(*trees);
-    if(!trafficRoads && !trafficWorker) return;
+    const auto& roads=trafficNetwork();
+    if(roads && !trafficScenery) trafficScenery=buildTrafficScenery(*trees);
+    if(!roads && !trafficWorker) return;
     traffic::Input input;
-    input.roads=trafficRoads;
+    input.roads=roads;
     input.scenery=trafficScenery;
     input.eye=Vector3Scale(observer,1/u);
     input.seconds=seconds;
@@ -135,7 +136,10 @@ void EngineScene::updateRoadTraffic(float seconds) {
         // for the presentation boundary and seat both LODs on the deck.
         const auto position=meters(car.p.x,car.p.y,car.z);
         car.card=Vector3Distance(observer,position)>=objectRanges.trafficTransition()*u;
-        if(auto hit=streets.contact(car.p,u)) car.z=hit->height;
+        if(presentingRoutes) {
+            if(auto z=routeHeight(car.p,car.z+1.2f,car.z)) car.z=*z;
+            else if(car.displaced) car.z=groundHeight(position,nullptr)/u;
+        } else if(auto hit=streets.contact(car.p,u)) car.z=hit->height;
         else if(car.displaced) car.z=groundHeight(position,nullptr)/u;
     }
 }

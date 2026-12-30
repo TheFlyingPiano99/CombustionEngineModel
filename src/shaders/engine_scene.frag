@@ -188,6 +188,21 @@ vec3 airfield(uint s,uint flags,float x,float y,float len,float w,float aa,float
 
 float soilMoisture(vec2 p,float rain,out float pond,out float grain);
 
+// A partial cut stores the dash phase and layer with the interval list
+// at the end of this transport slot. Resolve them for seam queries too.
+bool paintedAt(uint start,float t,inout uint flags) {
+    if((flags&32768u)==0u) return true;
+    if(flags==32768u) return false;
+    uint at=start+196608u-(flags>>16);
+    uint header=atlas.cells[at];
+    for(uint k=1u;k<=(header&65535u);++k) {
+        vec2 bounds=unpackUnorm2x16(atlas.cells[at-k]);
+        if(t>=bounds.x && t<=bounds.y) return false;
+    }
+    flags=(flags&32767u)|(header&0xffff0000u);
+    return true;
+}
+
 // On an unbuffered seam the two ways need not share an atlas slot.
 // Only rail fragments within a road half-width of an edge need this
 // lookup. Sample the neighbouring boundary bin, not its infinite lines.
@@ -200,10 +215,11 @@ float seamPanel(vec2 p,ivec2 stepTile,vec2 track,uint layer,float scale) {
     for(uint j=0u;j<(range&255u);++j) {
         uint s=start+atlas.cells[start+(range>>8)+j];
         uint flags=atlas.cells[s+2u];
-        if((flags&(3840u|32768u))!=0u || (flags>>28)!=layer) continue;
+        if((flags&3840u)!=0u || flags==32768u) continue;
         vec2 a=endpoint(atlas.cells[s]),d=endpoint(atlas.cells[s+1u])-a;
         if(abs(track.x*d.y-track.y*d.x)<1e-6) continue;
         float t=clamp(dot(local-a,d)/max(dot(d,d),.0001),0.,1.);
+        if(!paintedAt(start,t,flags) || (flags>>28)!=layer) continue;
         edge=min(edge,length(local-a-t*d)*scale-.5*float(flags&255u));
     }
     return edge;
@@ -265,19 +281,7 @@ vec3 transportation(uint start, vec2 p, vec2 rise, float equator, vec3 base, flo
                        max(-y,y-length(d))*scale);
         }
         if (margin>.95) continue;
-        // RoadPaint moves the dash phase into the slot tail for partial
-        // ramp cuts. Suppress only this segment, not a road underpassing it.
-        if((flags&32768u)!=0u) {
-            uint at=start+196608u-(flags>>16);
-            uint header=atlas.cells[at];
-            bool hidden=false;
-            for(uint k=1u;k<=(header&65535u);++k) {
-                vec2 bounds=unpackUnorm2x16(atlas.cells[at-k]);
-                if(t>=bounds.x && t<=bounds.y) { hidden=true; break; }
-            }
-            if(hidden) continue;
-            flags=(flags&32767u)|(header&0xffff0000u);
-        }
+        if(!paintedAt(start,t,flags)) continue;
         // The pavement or the track can span several short map segments.
         // Only one of the two needs to contain the centreline intersection.
         if((flags&3840u)==0u && margin<crossingEdge) {
@@ -1300,7 +1304,9 @@ void main() {
     vec2 rain=lighting.wetness.xy*(1.-shelter(worldPosition));
     vec2 response=vec2(0.);
     if(scenePass==0u && paint.a< -3.60 && paint.a> -3.90) {
-        if(distance(worldPosition,lighting.roadPatch.xyz)>=lighting.roadPatch.w) discard;
+        // Only legacy patches have a distance cutoff. A published curve
+        // window already ends at its exact coverage boundary.
+        if(lighting.roadPatch.w>0. && distance(worldPosition,lighting.roadPatch.xyz)>=lighting.roadPatch.w) discard;
         // Signed lateral metres, arc length and half width are interpolated
         // on the sweep, so dashes turn with it rather than with the map.
         bool paved=paint.a> -3.69;

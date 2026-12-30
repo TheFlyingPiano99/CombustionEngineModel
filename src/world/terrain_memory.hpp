@@ -27,7 +27,7 @@ inline Bytes cost(const MapData& tile) {
     const auto& m=*tile;
     Bytes bytes=record+sizeof(m)+source(m.routeBytes)+storage(m.cover)+storage(m.surface)+storage(m.ocean)+storage(m.flowing)
         +storage(m.reaches)+storage(m.waterRows)+storage(m.buildings)+storage(m.transport)
-        +storage(m.routeLayers)+storage(m.roadRules)+storage(m.airports)+storage(m.crossings)
+        +storage(m.strokeSources)+storage(m.routeLayers)+storage(m.roadRules)+storage(m.airports)+storage(m.crossings)
         +storage(m.places)+storage(m.signs)+storage(m.roadJunctions)+storage(m.levelCrossings);
     for(const auto& a:m.airports) bytes+=a.name.capacity()+a.icao.capacity()+a.iata.capacity()+3;
     for(const auto& p:m.places) bytes+=p.name.capacity()+1;

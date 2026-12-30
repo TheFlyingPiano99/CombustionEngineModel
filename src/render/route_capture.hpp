@@ -6,6 +6,7 @@
 namespace route_draw {struct Product;}
 namespace route_inspection {
 struct Snapshot {
+    Parameters parameters;
     Sweep tested{};
     std::vector<Group> groups;
     std::vector<Mode> modes;
@@ -13,6 +14,8 @@ struct Snapshot {
     Lines sharp,rounded;
     route_draw::Drawing<EngineSceneVertex> drawing;
     std::shared_ptr<const route_draw::Product> product;
+    bool emptyWindow=false;
+    std::vector<EngineSceneVertex> details;
     std::string productFailure;
     std::string reason;
     bool available(View view) const {

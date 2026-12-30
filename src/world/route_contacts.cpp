@@ -104,15 +104,12 @@ bool forwardBend(std::span<const Section> sections,const Contact& hit,bool close
 }
 }
 
-Sweep detect(std::span<const Curve> curves,double halfHeight) {
-    Sweep result{halfHeight,{},{}};
-    if(!(halfHeight>0 && std::isfinite(halfHeight))) return result;
-    using Bin=std::pair<int,int>;
-    std::map<Bin,std::vector<size_t>> bins;
-    const auto bin=[](double value){return int(std::floor(value/12));};
+std::vector<Section> extrude(std::span<const Curve> curves,double halfHeight) {
+    std::vector<Section> sections;
+    if(!(halfHeight>0 && std::isfinite(halfHeight))) return {};
     for(size_t k=0;k<curves.size();++k) {
         const auto& c=curves[k];
-        const size_t first=result.sections.size();
+        const size_t first=sections.size();
         // Choose the sweep spacing once from the source frames. Always
         // retain the original ends, including very short contact strips.
         constexpr double maxTurn=.1;
@@ -127,29 +124,47 @@ Sweep detect(std::span<const Curve> curves,double halfHeight) {
             auto from=a;
             for(int j=1;j<=count;++j) {
                 const auto to=j==count?b:c.at(std::lerp(a.distance,b.distance,double(j)/count));
-                result.sections.push_back(section(k,result.sections.size()-first,from,to,halfHeight));
+                sections.push_back(section(k,sections.size()-first,from,to,halfHeight));
                 from=to;
             }
         }
-        const auto end=result.sections.size();
+    }
+    return sections;
+}
+
+std::vector<Contact> intersections(std::span<const Curve> curves,std::span<const Section> sections) {
+    std::vector<Contact> result;
+    using Bin=std::pair<int,int>;
+    std::map<Bin,std::vector<size_t>> bins;
+    const auto bin=[](double value){return int(std::floor(value/12));};
+    for(size_t first=0,end=0;first<sections.size();first=end) {
+        const auto k=sections[first].curve;
+        const auto& c=curves[k];
+        while(end<sections.size() && sections[end].curve==k) ++end;
         for(size_t j=first;j<end;++j) {
-            const auto& b=result.sections[j];
+            const auto& b=sections[j];
             const int x0=bin(b.low.x),y0=bin(b.low.y);
             for(int y=y0;y<=bin(b.high.y);++y) for(int x=x0;x<=bin(b.high.x);++x) {
                 auto& cell=bins[{x,y}];
                 for(size_t i:cell) {
-                    const auto& a=result.sections[i];
+                    const auto& a=sections[i];
                     if(a.curve==k && (i+1==j || (c.closed && i==first && j+1==end))) continue;
                     if(x!=std::max(x0,bin(a.low.x)) || y!=std::max(y0,bin(a.low.y))) continue;
                     if(!contact(a,b)) continue;
                     const auto [s,t]=closest(a,b);
-                    auto& hit=result.hits.emplace_back(i,j,curves[a.curve].at(s),c.at(t));
-                    hit.fold=a.curve==k && forwardBend(result.sections,hit,c.closed);
+                    auto& hit=result.emplace_back(i,j,curves[a.curve].at(s),c.at(t));
+                    hit.fold=a.curve==k && forwardBend(sections,hit,c.closed);
                 }
                 cell.push_back(j);
             }
         }
     }
+    return result;
+}
+
+Sweep detect(std::span<const Curve> curves,double halfHeight) {
+    Sweep result{halfHeight,extrude(curves,halfHeight),{}};
+    result.hits=intersections(curves,result.sections);
     return result;
 }
 
@@ -238,9 +253,6 @@ struct Tie {
     Station frame;
     size_t parent;
 };
-struct Target { double s; Vec normal; double offset; size_t component; bool locked; };
-
-using Run=std::pair<double,double>;
 struct LiftNode {
     size_t component=SIZE_MAX;
     bool locked=false;
@@ -325,8 +337,7 @@ bool applyTargets(Curve& curve,std::vector<Target>& targets,double reach,const s
 }
 }
 
-static bool fitPlanes(std::span<Curve> curves,std::span<const Group> groups,double reach,const Ground* ground) {
-    if(!(reach>0)) return false;
+std::optional<JunctionFrames> junctionFrames(std::span<const Curve> curves,std::span<const Group> groups) {
     std::vector<Tie> ties;
     std::vector<std::vector<Run>> runs(curves.size());
     std::map<std::pair<size_t,long long>,size_t> indices;
@@ -366,28 +377,41 @@ static bool fitPlanes(std::span<Curve> curves,std::span<const Group> groups,doub
     }
     std::map<size_t,std::vector<size_t>> components;
     for(size_t i=0;i<ties.size();++i) components[root(i)].push_back(i);
-    std::vector<std::vector<Target>> constraints(curves.size());
+    JunctionFrames result{{},std::move(runs)};
     for(auto& [key,items]:components) {
         const auto rail=[&](size_t i){return curves[ties[i].route].source.mode==Mode::rail;};
         const bool priority=std::ranges::any_of(items,rail);
         Vec sum{};
         for(auto i:items) if(!priority || rail(i)) sum=sum+ties[i].frame.up;
         const auto n=unit(sum);
-        if(n.z<1e-5) return false;
-        double offset=-std::numeric_limits<double>::infinity();
-        for(auto i:items) if(!priority || rail(i))
-            offset=std::max(offset,dot(n,ties[i].frame.position));
+        if(n.z<1e-5) return {};
         const auto railCount=std::ranges::count_if(items,rail);
         for(auto i:items) {
-            if(rail(i) && railCount==1) continue;
             const auto& t=ties[i];
-            constraints[t.route].push_back({t.distance,n,offset,key,priority});
+            result.frames.push_back({t.route,key,t.distance,t.frame.position,n,priority,rail(i),rail(i) && railCount==1});
         }
     }
+    return result;
+}
+
+Targets junctionHeights(const JunctionFrames& junction) {
+    std::vector<double> offsets(junction.frames.size(),-std::numeric_limits<double>::infinity());
+    for(const auto& t:junction.frames) if(!t.priority || t.rail)
+        offsets[t.component]=std::max(offsets[t.component],dot(t.normal,t.position));
+    Targets targets(junction.runs.size());
+    for(const auto& t:junction.frames) if(!t.fixed)
+        targets[t.route].push_back({t.distance,t.normal,offsets[t.component],t.component,t.priority});
+    return targets;
+}
+
+static bool fitPlanes(std::span<Curve> curves,const JunctionFrames& junction,Targets constraints,
+                      double reach,const Ground* ground) {
+    if(!(reach>0)) return false;
+    const auto& runs=junction.runs;
     // Record the actual fitted knot for each shared plane. Its distance
     // can differ from the source station once a grade has changed.
     std::vector<std::vector<LiftNode>> nodes(curves.size());
-    std::vector<double> common(ties.size());
+    std::vector<double> common(junction.frames.size());
     const auto spread=[&](const Curve& curve,size_t k,double rise,auto apply) {
         const auto& stations=curve.stations;
         const double s=stations[k].distance;
@@ -459,7 +483,8 @@ static bool fitPlanes(std::span<Curve> curves,std::span<const Group> groups,doub
 }
 
 bool reconcile(std::span<Curve> curves,std::span<const Group> groups,double reach) {
-    return fitPlanes(curves,groups,reach,nullptr);
+    auto frames=junctionFrames(curves,groups);
+    return frames && fitPlanes(curves,*frames,junctionHeights(*frames),reach,nullptr);
 }
 
 std::vector<Turnout> fitTurnouts(std::span<Curve> curves,const Sweep& tested,std::span<const Group> groups,
@@ -635,33 +660,71 @@ std::vector<Group> fittedGroups(const Sweep& tested,std::span<const Group> origi
 }
 
 Resolution resolve(std::span<const Curve> input,const Ground& ground,double halfHeight,double reach,StageCounts* counts) {
-    Resolution out;
-    for(const auto& c:input) {
+    return transitions(prepareContacts(input,ground,halfHeight),ground,reach,counts);
+}
+
+ContactPlan prepareContacts(std::span<const Curve> input,const Ground& ground,double halfHeight,
+                            const ContactPlan* prior,Stage first) {
+    ContactPlan out;
+    if(!prior || prior->failure || prior->tested.halfHeight!=halfHeight) first=Stage::extrusion;
+    if(first==Stage::extrusion) for(const auto& c:input) {
         if(c.stations.size()<2) {
             out.failure=Failure{c.source.id,{},"empty alignment"};
             return out;
         }
         if(auto error=validate(c,ground)) {out.failure=error; return out;}
     }
-    if(!(reach>0 && halfHeight>0 && std::isfinite(reach) && std::isfinite(halfHeight))) {
+    if(!(halfHeight>0 && std::isfinite(halfHeight))) {
         out.failure=Failure{{},{},"invalid transition length or collision height"};
         return out;
     }
-    out.tested=detect(input,halfHeight);
-    const auto original=group(out.tested);
-    std::vector<Curve> candidate(input.begin(),input.end());
-    auto turnouts=fitTurnouts(candidate,out.tested,original,reach);
-    // A branch refit may change distances. Never use an old distance
-    // against a modified curve. Retain the original sweep for inspection.
-    Sweep refit;
-    std::vector<Group> changed;
-    if(!turnouts.empty()) {
-        refit=detect(candidate,halfHeight);
-        changed=fittedGroups(out.tested,original,refit);
+    out.tested.halfHeight=halfHeight;
+    out.tested.sections=first>Stage::extrusion ? prior->tested.sections : extrude(input,halfHeight);
+    out.tested.hits=first>Stage::hits ? prior->tested.hits : intersections(input,out.tested.sections);
+    out.original=first>Stage::groups ? prior->original : group(out.tested);
+    if(first>Stage::turnouts) {
+        out.branches=prior->branches;
+        out.turnouts=prior->turnouts;
+        out.branchTest=prior->branchTest;
+        out.refitted=prior->refitted;
+    } else {
+        out.branches.assign(input.begin(),input.end());
+        out.turnouts=fitTurnouts(out.branches,out.tested,out.original);
+        // Distances on a fitted branch belong to its own sweep.
+        if(!out.turnouts.empty()) {
+            out.branchTest=detect(out.branches,halfHeight);
+            out.refitted=fittedGroups(out.tested,out.original,out.branchTest);
+        }
     }
-    const auto& constraints=turnouts.empty() ? original : changed;
+    if(first>Stage::frames) out.frames=prior->frames;
+    else {
+        const auto& groups=out.turnouts.empty()?out.original:out.refitted;
+        auto frames=junctionFrames(out.branches,groups);
+        if(!frames) {
+            out.failure=Failure{input.front().source.id,input.front().stations.front().position,"singular approach plane"};
+            return out;
+        }
+        out.frames=std::move(*frames);
+    }
+    out.heights=junctionHeights(out.frames);
+    return out;
+}
+
+Resolution transitions(const ContactPlan& plan,const Ground& ground,double reach,StageCounts* counts) {
+    Resolution out;
+    out.tested=plan.tested;
+    if(plan.failure) {out.failure=plan.failure;return out;}
+    if(!(reach>0 && std::isfinite(reach))) {
+        out.failure=Failure{{},{},"invalid transition length or collision height"};
+        return out;
+    }
+    const double halfHeight=plan.tested.halfHeight;
+    const auto& original=plan.original;
+    const auto& input=plan.branches;
+    auto candidate=input;
+    auto turnouts=plan.turnouts;
     if(counts) ++counts->contactFits;
-    if(!fitPlanes(candidate,constraints,reach,&ground)) {
+    if(!fitPlanes(candidate,plan.frames,plan.heights,reach,&ground)) {
         const auto& hit=out.tested.hits.front();
         out.failure=Failure{input[out.tested.sections[hit.a].curve].source.id,hit.onA.position,
                             "singular approach plane"};

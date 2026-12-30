@@ -47,7 +47,7 @@ These are simulation settings in `world::routes::Settings`. Bank is measured in 
 
 The polygon adapter uses a one-micrometre grid in local coordinates. The sharp union retains holes. A corner has a target radius of 2.5 m. The rounded outline replaces the samples between tangencies with a rational quadratic arc. The arc follows the available lengths of both approaches and shrinks near openings, cuts and neighbouring corners. On a right angle, a full 2.5 m fillet starts and ends 2.5 m from the corner. The display and boundary interpolation use the resolved edge planes and a smooth 5 m radial falloff. Each local traversal contributes once. Approach cuts and rail constraints are fixed. The [Clipper2 notes](../../third_party/clipper2/README.md) describe the offline dependency and input limits.
 
-Set `ENGINE_ROUTE_CORNER_RADIUS_M` before starting the interactive preview to override `Refinement::cornerRadius` in metres. The range is 0 through 20, with 0 disabling rounding. Invalid values use the default. The height interpolation neighbourhood limits the maximum tangent distance to 10 m at default settings. For example, to inspect a 4 m radius in PowerShell, run
+Set `ENGINE_ROUTE_CORNER_RADIUS_M` before starting the interactive preview to override `Refinement::cornerRadius` in metres. The range is 0 through 20, with 0 disabling rounding. Invalid values use the default. The tangent distance is limited to 10 m independently of boundary blending. For example, to inspect a 4 m radius in PowerShell, run
 
 ```powershell
 $env:ENGINE_ROUTE_CORNER_RADIUS_M='4'
@@ -82,6 +82,41 @@ The [placement and crossing drawings](../../docs/world_generation/curve-placemen
 | Normal | Finished graphics return. Camera movement, tyre support and routing continue throughout the cycle. |
 
 During play or free flight, press F8 once per row. While the placement worker prepares a matching capture, the label reads **Pending** and the ordinary scene remains visible. **Unavailable** indicates that the selected stage could not be produced. A failed surface can still have a valid volume capture.
+
+### Editing placement at a fixed camera
+
+The **Placement** panel appears on the left in each F8 view. Click its heading to collapse it. Click **−** or **+** for one step. Click a value to replace it, then press **Enter** to apply or **Esc** to cancel. A rejected entry leaves the current request intact. The step numbers refer to the [placement algorithm](../../docs/world_generation/road_placement_algorithm.md).
+
+**Requested** shows the session settings. **Shown** follows the geometry on screen, including while a worker, upload or wheel contact delays a replacement. **Deferred** indicates resource pressure or a wheel contact that would change level. Leaving and reopening inspection keeps the settings. Session edits do not change the startup environment.
+
+| Step | Control and default | First operation to repeat |
+| --- | --- | --- |
+| 5 | Road bank 9.8%, railway bank 10% | Limit frames for the edited mode |
+| 7 | Lift 5 m each way | Smooth the measured penetrations |
+| 8 | Short approach 32 m, long approach 125 m, road and rail slope 12% each | Fit applicable bridge profiles |
+| 9 | Total collider height 2 m (up to 1000 m) | Extrude 1 m along each direction of the local up-vector at the default |
+| 14 | Transition 5 m each way | Fit the intersection constraints |
+| 16 | Corner radius 2.5 m | Grow the sharp union. Zero disables growth and 20 m is the upper limit |
+| 17 | Boundary blend 5 m | Assign elevations to the final loops |
+
+For a repeatable comparison, start at a junction in **Rounded outlines**. Set the corner radius to zero and wait for **Shown** to catch up. Compare against **Sharp outlines**, then increase the radius again. **Tested volumes** should stay fixed. A total height edit should change the tested rectangles while keeping the centrelines in place.
+
+### Replaying placement stages in code
+
+The worker in `src/render/route_capture.cpp` uses these same operations for F8 and the streaming replay. Inputs and outputs use local metres. The worker keeps completed results through const handles. Functions taking mutable scratch geometry operate on private copies.
+
+| Steps | Entry points | Result for the next operation |
+| --- | --- | --- |
+| 1–3 | `TriangleView`, `Ground::add`, `collect` | Indexed terrain, source ways, water and coverage |
+| 4–7 | `traceCurve`, `limitBank`, `inspect`, `smoothLift` | Pre-limit stations, banked ribbon, measured witnesses, verified cleared curve |
+| 8 | `spans`, `plan`, `elevate`, `Window::runs` | Evidence, deck constraints, complete profiles, then local cuts |
+| 9–11 | `extrude`, `intersections`, `group` | Ordered sections, hits indexed into those sections, groups indexed into the hits |
+| 12–14 | `fitTurnouts`, `junctionFrames`, `junctionHeights`, `transitions`, `graph` | Branch fits, common directions, height constraints, resolved events, directed links |
+| 15–16a | `outlines`, `growCorners`, `mergeGrowth` | Sharp sheets, additions per sheet, final loops and contributors |
+| 17–17a | `heights`, `anchors`, `refine`, `membrane`, `clearTerrain` | Boundary elevations and pins, constrained mesh, solved and checked faces |
+| 18 | `trackDetails`, `markings`, `structures`, `railings` | Track, paint, foundations, bridge members and eligible guards |
+
+Use `EngineScene::routeStatistics().stages` to compare builds, hits and result revisions by `Stage`. `invalidateRouteStage` changes the calculation version without changing the displayed control values. The offline tests replay growth from a saved sharp union and compare incremental edits with cold builds.
 
 ### Background placement checks
 
@@ -136,7 +171,28 @@ On 30 December 2026 all 33 initial replays and 12 additional outer positions com
 
 The longest synthetic bridge has both ends outside the local window. The worker indexes the existing terrain triangles along the full alignment, resolves the approach heights and only then extracts the local stations. The test compares wheel support at the same point before and after the camera moves. Another test evicts the fine elevation during a pending network update and reloads it at the same camera pose.
 
-The CPU handoff test supplies simulated upload completions. It checks a stale completion, a missing upload, an invalid result, a moving truck and a compatible handoff after the truck leaves. A separate paint test uses overlapping roads on two levels and a railway, checks partial coverage and forces the transport slot to fill. The visible renderer still requires the live upload and driving checks in OpenSpec.
+### Frame publication
+
+The isolated `ENGINE_TEST_WORKSHOP_COMPARE=routes` replay uploads up to 2 MiB per frame. The worker packs markings, track details and structures separately from the contact triangles. The renderer submits the completed buffer identity before the next scene build. After terrain updates, the scene validates the candidate and compares all four wheel contacts before changing the traffic input, support, F8 snapshot and paint coverage. The renderer switches buffers after the previous submission retires. Normal driving stays on the existing renderer until the release checks and cutover.
+
+The Release `route_ground` test splits the upload inside the first vertex, just before the indices and inside the final index. It compares all bytes to the worker result. A truck with the stock engine starts at 6 m/s on the lower crossing. For ten 1/60 s physics steps the test offers an incompatible bridge, checks forward movement and vertical speed, and compares each tyre height to the original packed triangles. Once clear, it checks the new graph, paint, support above and below the bridge and withdrawal on elevation eviction. This test uses host memory for the upload. The paint test separately covers overlapping roads on two levels, a railway, partial coverage and a full transport slot.
+
+### Paint coverage checks
+
+The offline slot test decodes two coincident primary roads with IDs 71 and 72. ID 71 spans two segments. Applying its coverage must leave ID 72 unchanged, and restoring the slot must reproduce the original transport words. Tiles without source IDs still use the geometric match by mode, level, direction and position.
+
+A separate Linux llvmpipe check ran the terrain shader's `transportation` function in a compute harness. It sampled a partial road, its uncovered continuation, a railway and a bridge over a second road at pixel footprints of 0.1, 0.5 and 2 metres. All three runs gave the same results.
+
+| Change to the transport slot | Ground paint still visible at the four sample locations |
+| --- | --- |
+| Initial | All four |
+| Publish the first road section | Continuation, railway, stacked roads |
+| Publish the railway | Continuation, stacked roads |
+| Publish the bridge | Continuation, lower road |
+| Publish the lower road | Continuation |
+| Evict all coverage | All four |
+
+The compute check isolates the terrain paint pass. A separate hidden test executable allowed software Vulkan on Linux for a synthetic crossing with a flat DEM. The 640 × 360 replay timed out before the first frame. At 320 × 180 the first frame took 290.939 s and the worker reported a 3,204-vertex mesh. The 330 s timeout expired before the renderer logged publication. Consecutive daylight frames from the scene renderer during upload and eviction remain required for task 8.3.
 
 ### Hidden Vulkan inspection
 
@@ -154,10 +210,11 @@ The banked crossing in `route_ground` uses a 4% transverse grade and a road cros
 
 `BridgeSettings` uses metres for distances and rise per horizontal metre for `maxApproachSlope`. A span shorter than 40 m horizontally uses a short arch with 1 m minimum underside clearance, a 0.8 m crown and at least 32 m for each approach where space permits. Longer spans use 10 m clearance, a minimum 125 m approach and a level centre. Both allow 0.75 m of structure below the wearing surface. A depression at least 6 m below both shoulders with horizontal width at most 80 m qualifies for a level valley bridge. Overlapping mapped, positive-layer, wet and valley intervals retain all their reasons and receive a single profile.
 
-The F8 generator reads these optional positive settings at capture time. Set them in the shell that starts the simulator.
+The placement worker reads these optional settings once at initialization. Set them in the shell that starts the simulator.
 
 | Environment variable | Default | Meaning |
 | --- | ---: | --- |
+| `ENGINE_ROUTE_CORNER_RADIUS_M` | 2.5 | Fillet radius in metres from 0 to 20 |
 | `ENGINE_ROUTE_BRIDGE_MAX_SLOPE_PERCENT` | 12 | Maximum approach slope in percent for both modes |
 | `ENGINE_ROUTE_BRIDGE_APPROACH_M` | 125 | Minimum horizontal run on each side of a long span |
 | `ENGINE_ROUTE_SHORT_BRIDGE_APPROACH_M` | 32 | Minimum horizontal run on each side of a short span |

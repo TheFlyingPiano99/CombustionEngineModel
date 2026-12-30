@@ -8,6 +8,7 @@ struct BridgeSettings {
     double approach=125,shortApproach=32; // minimum horizontal runs in metres
     double valleyDepth=6,valleyWidth=80;
     double maxApproachSlope=.12; // peak absolute rise / horizontal run
+    std::optional<double> railApproachSlope; // inherits maxApproachSlope when unset
 };
 enum Evidence : unsigned { tagged=1,ordered=2,wet=4,valley=8 };
 struct Span {

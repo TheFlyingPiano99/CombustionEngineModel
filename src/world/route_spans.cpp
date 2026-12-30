@@ -141,8 +141,9 @@ double foot(const Curve& c,double s,int direction,double height,double minimum,d
 }
 void sizeApproaches(Deck& d,const Curve& c,const BridgeSettings& cfg) {
     const double minimum=d.span.arched ? cfg.shortApproach : cfg.approach;
-    d.start=foot(c,d.span.from,-1,d.height,minimum,cfg.maxApproachSlope);
-    d.end=foot(c,d.span.to,1,d.height,minimum,cfg.maxApproachSlope);
+    const double slope=c.source.mode==Mode::rail ? cfg.railApproachSlope.value_or(cfg.maxApproachSlope) : cfg.maxApproachSlope;
+    d.start=foot(c,d.span.from,-1,d.height,minimum,slope);
+    d.end=foot(c,d.span.to,1,d.height,minimum,slope);
 }
 }
 

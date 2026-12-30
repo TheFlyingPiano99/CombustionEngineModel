@@ -37,6 +37,7 @@
 #include "render/water_surface.hpp"
 #include "world/planet_world.hpp"
 #include "world/map_tile.hpp"
+#include "world/route_parameters.hpp"
 #include "world/aerial.hpp"
 #include "world/level_crossing.hpp"
 #include "world/bathymetry.hpp"
@@ -101,20 +102,29 @@ namespace route_inspection {
 struct Snapshot;
 struct Worker;
 struct Statistics {
+    world::routes::StageRecords stages{};
     std::uint64_t submitted=0,completed=0,cancelled=0,reused=0,curveHits=0,curveBuilds=0,sourceHits=0;
     std::uint64_t evictions=0,groundHits=0;
     std::size_t cacheBytes=0,activeBytes=0;
-    bool pending=false;
+    bool pending=false,deferred=false;
 };
 }
 class EngineScene {
 public:
     void inspectRoutes(bool enabled);
+    world::routes::Parameters routeParameters() const;
+    void invalidateRouteStage(world::routes::Stage);
+    bool setRouteParameters(const world::routes::Parameters&);
     // Streaming prepares the same immutable result independently of F8.
     // Admission runs on the placement thread, before accessing terrain.
     void enableRouteStreaming(std::function<void(std::stop_token)> admission={});
     void setRouteCacheBudget(std::size_t bytes);
     std::shared_ptr<const route_inspection::Snapshot> routeCandidate() const;
+    // A renderer opts into the replacement by supplying the last fully
+    // uploaded buffer before build(). An empty handle means still pending.
+    void stageRouteUpload(std::shared_ptr<const route_inspection::Snapshot> uploaded);
+    const route_inspection::Snapshot* publishedRoutes() const;
+    const std::shared_ptr<const traffic::Roads>& trafficNetwork() const;
     const route_inspection::Snapshot* routeSnapshot() const;
     route_inspection::Statistics routeStatistics() const;
     workshop::FishingBoat boat;
@@ -219,7 +229,7 @@ public:
     }
     const auto& getMapWindow() const { return mapWindow; }
     const auto& getHorizonWindow() const { return horizonWindow; }
-    const auto& roadPaint() const { return rampPaint; }
+    const bridge_layout::RoadPaintWindow& roadPaint() const;
     using BuildingFades=std::array<float,std::tuple_size_v<world::SkylineWindow>>;
     BuildingFades buildingFades() const;
     void setTerrainTile(world::TerrainTile tile);
@@ -678,7 +688,12 @@ private:
     bool inspectNetwork=false;
     std::uint64_t routeInputRevision=0;
     std::shared_ptr<route_inspection::Worker> routeWorker;
+    bool presentingRoutes=false;
     void updateRoutes();
+    void presentRoutes();
+    void clearPublishedRoutes();
+    std::optional<float> routeHeight(Vector2 position,float ceiling,std::optional<float> previous) const;
+    std::optional<float> tyreHeight(float x,float y,float chassisZ) const;
     void submitTerrain(float elapsed,TerrainJob job);
     void publishTerrain();
     void resetTerrainFrame();

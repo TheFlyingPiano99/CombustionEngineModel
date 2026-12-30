@@ -62,7 +62,12 @@ The system SHALL determine the minimum vertical correction for each terrain pene
 ### Requirement: Elevate spans before intersection detection
 The system SHALL elevate identified overpasses, mapped bridges, routes wholly or partially over water and crossings of pronounced terrain dips before looking for contacts. It SHALL distinguish bridge spans and ramps from ground sections and keep continuous height and tangent at every transition.
 
-Road and rail bridges SHALL have configurable minimum approach lengths for short and long spans and a configurable maximum slope (peak absolute rise per horizontal metre).
+The system SHALL provide separate minimum horizontal approach runs for short and long spans and independent peak slope limits for road and rail approaches, measured as absolute rise per horizontal metre.
+
+#### Scenario: Tune one mode’s bridge approach
+- **WHEN** the player changes the railway approach slope in F8
+- **THEN** the railway profile uses the new limit and the road limit stays unchanged
+- **AND** ordinary grades and independent road spans retain their previous results
 
 #### Scenario: Reduce the maximum approach slope
 - **WHEN** a lower slope setting requires more run and the connected approach has sufficient length

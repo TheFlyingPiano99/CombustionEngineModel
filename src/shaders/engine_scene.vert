@@ -40,6 +40,8 @@ void main() {
     // Pavement also wins over the gravel bevel at shared lips.
     if(camera.eye.w==0. && material.w<=-3.625 && material.w>=-3.875)
         clip.z+=max(clip.z,clip.w/65536.)*(material.w==-3.875 ? 1.e-6 : 2.e-6);
+    bool marking=material.w==-3.5625;
+    if(camera.eye.w==0. && marking) clip.z+=max(clip.z,clip.w/65536.)*4.e-6;
     gl_Position = vec4(clip.x, -clip.y, clip.z, clip.w);
     // Interpolate small offsets while travelling. Adjacent ground pixels
     // can be much closer together than the ULP of the absolute position.
@@ -47,6 +49,7 @@ void main() {
     // The projected layer needs bank clearance, not a terrain normal.
     worldNormal = water ? vec3(float(part&1u),p.z-position.z,constrained ? 1. : 0.) : normal;
     surfaceColor = routeSurface ? vec4(0.,0.,0.,material.w) : material;
+    if(marking) surfaceColor.w=0.;
     if(terrain) surfaceColor.z=(constrained ? material.z-position.z : 0.)+bedDrop;
     buildingID = 0u;
     buildingSlot = water ? -2 : -1;

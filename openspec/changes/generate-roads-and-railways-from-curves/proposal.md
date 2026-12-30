@@ -13,6 +13,8 @@ Independent road, rail and bridge meshes can disagree at the very places wheels 
 - **No rejection rules at any generation stage.** Record every physical intersection of the extruded rectangles. Their height is the only allowance for elevation differences. Preserve curves, short shared intervals and contacts through fitting, both outline unions, height assignment, triangulation and publication. Resolve numerical discrepancies and missing edge references locally without losing geometry or changing connectivity.
 - Resolve height and orientation along the curves first. Union connected footprints by level. Round by configurable outward growth across outline samples, then perform a second Boolean union within each existing connection. This can close an internal gap but must never connect previously unconnected segments. Carry the continuous surface through ramps and bridge decks.
 - Use one forward pass per stage and balanced triangulation. Avoid iterative refinement and repeated height relaxation. Only corner growth may use a few predetermined steps. Keep the sharp and final merged boundaries available for comparison.
+- Separate each placement step in code. Give each step a stable, independently testable result that later steps can read without modifying it. When a calculation or parameter changes, rerun that step and only the work that depends on it.
+- Expose the placement algorithm’s configurable parameters in F8. Let the player tune them in place and see the updated geometry from the same camera, with clear feedback while work is pending.
 - Run all production and inspection placement calculations on background workers. Reuse compatible inputs, intermediate calculations and completed geometry across requests. Keep rendering and simulation responsive during generation, cache misses and eviction.
 - Place lane markings, rails, sleepers, supports and safety railings on the resolved geometry. Use the same result for vehicle contact and derive the routing graph from the same connections.
 - Paint roads and railways as 2D ground textures only where their corresponding 3D geometry is unavailable. Switch each section from paint to geometry in the same frame, independently for roads and railways, at every display LOD.
@@ -25,7 +27,7 @@ Independent road, rail and bridge meshes can disagree at the very places wheels 
 - `transport-curves` covers source geometry, terrain clearance, bank limits and continuous bridge profiles.
 - `route-intersections` covers three-dimensional contact, inspection of the tested volumes and hits, shared approaches, rail priority, turnouts and routing connectivity.
 - `road-and-rail-surfaces` covers planar outlines, surface elevation, physical detail, wheel support and inspection of both outline stages and the triangulated fill.
-- `route-streaming` covers local generation, consistent publication and transitions between map textures and geometry.
+- `route-streaming` covers stage contracts, selective recalculation, live F8 controls, local generation, consistent publication and transitions between map textures and geometry.
 
 ### Modified Capabilities
 

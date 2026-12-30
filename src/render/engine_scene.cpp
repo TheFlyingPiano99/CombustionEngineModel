@@ -2501,6 +2501,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     const auto setupEnd=last;
     buildTerrain(frameSeconds);
     if(routeWorker || inspectNetwork) updateRoutes();
+    if(presentingRoutes) presentRoutes();
     mark(&BuildTimes::terrain);
     updateSlipway(state);
     advanceCrossings(frameSeconds);
@@ -6632,6 +6633,7 @@ void EngineScene::resetTerrainFrame() {
     // A job expressed in the previous tangent frame must never be shown.
     if(terrainWork.valid()) terrainStop.request_stop();
     ++terrainEpoch;
+    if(presentingRoutes) clearPublishedRoutes();
     impulses={};
     litter.clear();
     meshOrigin.reset();

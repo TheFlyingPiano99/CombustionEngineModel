@@ -32,6 +32,15 @@ public:
         return Result::installed;
     }
 
+    // A completed empty window needs no GPU upload. Keep the old
+    // window while any wheel still uses its surface.
+    void withdraw(std::span<const Probe> wheels) {
+        if(!active) return;
+        for(const auto& probe:wheels)
+            if(active->drawing.contact(probe.position,probe.wheel)) return;
+        active.reset();
+    }
+
     static std::array<Probe,4> probes(const Car& truck) {
         std::array<Probe,4> out;
         for(int a=0;a<2;++a) for(int w=0;w<2;++w) {

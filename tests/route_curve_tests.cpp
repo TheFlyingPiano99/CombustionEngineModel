@@ -63,7 +63,15 @@ void banks() {
     for(auto mode:{Mode::road,Mode::rail}) {
         Attributes source{};
         source.mode=mode;
+        const auto trace=traceCurve(source,uphill,slope,settings).value();
+        const auto raw=trace.stations.front().up;
+        const auto level=limitBank(trace,0);
         auto c=fit(source,uphill,slope,settings);
+        const auto measured=inspect(*c,slope);
+        const auto count=measured.clips.size();
+        require(smoothLift(*c,slope,measured,3) && smoothLift(*c,slope,measured,8) &&
+                count && measured.clips.size()==count && length(raw-trace.stations.front().up)==0 &&
+                length(raw-level.stations.front().up)>.01,"trace or measurement changed during refit");
         const auto profile=settings.profile(source);
         require(c.has_value(),"missing climbing alignment");
         for(const auto& s:c->stations) {
@@ -199,7 +207,8 @@ void approachGrades() {
         double previous=0;
         for(double limit:{.12,.06}) {
             BridgeSettings cfg;
-            cfg.maxApproachSlope=limit;
+            cfg.maxApproachSlope=mode==Mode::road?limit:.2;
+            cfg.railApproachSlope=mode==Mode::rail?limit:.2;
             std::array pair{plan(curve,intervals,cfg)};
             require(elevate(pair,flat,cfg),"adjustable bridge");
             const auto& d=pair[0].decks.front();
@@ -469,6 +478,12 @@ void turnouts() {
         branch.source.mode=track.source.mode=Mode::rail;
         std::array set{branch,track};
         const auto tested=detect(set);
+        auto lifted=set;
+        for(auto& c:lifted) for(auto& station:c.stations) station.position.z=1;
+        const auto plan=prepareContacts(lifted,plane(),1);
+        require(!plan.failure && plan.turnouts.size()==1 && !plan.refitted.empty() &&
+                plan.refitted.front().closest<plan.branchTest.hits.size() &&
+                plan.original.front().closest<plan.tested.hits.size(),"turnout lost hit references");
         const auto joins=fitTurnouts(set,tested,group(tested));
         require(joins.size()==1 && joins.front().atStart==start && joins.front().through==1,"missing turnout");
         const auto& p=start ? set[0].stations.front() : set[0].stations.back();
@@ -493,7 +508,12 @@ void revalidation() {
     rail.source.mode=Mode::rail;
     for(auto& p:rail.stations) p.up=unit({-.09,0,1});
     const auto flat=plane();
-    auto valid=resolve(std::array{road,rail},flat);
+    const auto plan=prepareContacts(std::array{road,rail},flat,1);
+    auto valid=transitions(plan,flat,5);
+    const auto longer=transitions(plan,flat,8);
+    require(!longer.failure && !plan.tested.hits.empty() &&
+            longer.tested.hits.size()==plan.tested.hits.size() &&
+            close(plan.branches.front().at(20).position.z,.2),"transition edited stored contact inputs");
     require(!valid.failure && valid.contacts.size()==1 && valid.curves.size()==2 &&
             !valid.tested.hits.empty() && !valid.resolved.hits.empty(),"valid crossing refused");
     const auto& original=valid.tested.hits[valid.tested.hits.size()/2];

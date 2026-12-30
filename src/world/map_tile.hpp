@@ -156,6 +156,15 @@ struct MapTile {
     // partial-segment cuts at bridge approaches (not part of map data).
     static constexpr int rampWords = 1024;
     std::vector<std::uint32_t> transport;
+    // Transport segments from one MVT path occupy a contiguous range.
+    // Keep a single source reference per path outside the GPU slot.
+    struct StrokeSource { unsigned first,end; std::uint64_t id; };
+    std::vector<StrokeSource> strokeSources;
+    std::optional<std::uint64_t> strokeSource(unsigned offset) const {
+        auto it=std::ranges::upper_bound(strokeSources,offset,{},&StrokeSource::end);
+        if(it==strokeSources.end() || offset<it->first) return {};
+        return it->id;
+    }
     // Bits 16..27 hold the 12 m dash phase. The remaining nibble
     // identifies the layer even across tile seams (8 denotes overflow).
     std::unordered_map<unsigned,int> routeLayers;
@@ -1317,8 +1326,12 @@ inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,Groun
         if (transport) {
             auto flow=feature.flow;
             flow.motorway=kind=="motorway"; // trunks have the same mesh width, not the same rules
-            for (const auto& path:paths)
+            for (const auto& path:paths) {
+                const unsigned first=Routes::header+unsigned(routes.segments.size());
                 routes.add(tile,path,width,rail,bridge,budget,0,{.unpaved=!rail && dirt},feature.routeLayer,flow);
+                const unsigned end=Routes::header+unsigned(routes.segments.size());
+                if(feature.sourceId && first!=end) tile.strokeSources.push_back({first,end,*feature.sourceId});
+            }
         } else if (name=="building") {
             auto use=feature.use;
             if(use==MapTile::BuildingUse::unknown) use=buildingUse(subclass);

@@ -44,7 +44,8 @@ public:
 
     // x,y identify the centre in whole knots. Carry overlapping knots,
     // including their clocks, through window shifts and unrelated arrivals.
-    template<class Height,class Pinned=decltype([](int,int){return false;})>
+    struct Unpinned { constexpr bool operator()(int,int) const {return false;} };
+    template<class Height,class Pinned=Unpinned>
     void retarget(int x,int y,Height height,bool realtime,int radius=half,Pinned pinned={}) {
         const int width=2*radius+1,oldWidth=2*extent+1;
         std::vector<Knot> next(width*width);

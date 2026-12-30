@@ -1,5 +1,6 @@
 #pragma once
 #include "world/route_curve.hpp"
+#include "world/route_parameters.hpp"
 
 namespace world::routes {
 struct Section {
@@ -18,6 +19,9 @@ struct Sweep {
     std::vector<Section> sections;
     std::vector<Contact> hits;
 };
+// Sections are in traversal order. Hits index exactly that section array.
+std::vector<Section> extrude(std::span<const Curve>,double halfHeight);
+std::vector<Contact> intersections(std::span<const Curve>,std::span<const Section>);
 Sweep detect(std::span<const Curve> curves,double halfHeight=1);
 struct Group {
     size_t a,b,closest; // curve pair and nearest original hit
@@ -41,5 +45,34 @@ struct Resolution {
     std::vector<Turnout> turnouts;
     std::optional<Failure> failure;
 };
+struct FrameConstraint {
+    size_t route,component;
+    double distance;
+    Vec position,normal;
+    bool priority,rail,fixed;
+};
+using Run=std::pair<double,double>;
+struct JunctionFrames {
+    std::vector<FrameConstraint> frames;
+    std::vector<std::vector<Run>> runs;
+};
+struct Target { double s; Vec normal; double offset; size_t component; bool locked; };
+using Targets=std::vector<std::vector<Target>>;
+std::optional<JunctionFrames> junctionFrames(std::span<const Curve>,std::span<const Group>);
+Targets junctionHeights(const JunctionFrames&);
+// The through-track and approach constraints are fixed before blending.
+// Original groups always refer to tested, even after branch refitting.
+struct ContactPlan {
+    Sweep tested{},branchTest{};
+    std::vector<Group> original,refitted; // index tested and branchTest respectively
+    std::vector<Curve> branches;
+    std::vector<Turnout> turnouts;
+    JunctionFrames frames;
+    Targets heights;
+    std::optional<Failure> failure;
+};
+ContactPlan prepareContacts(std::span<const Curve>,const Ground&,double halfHeight,
+                            const ContactPlan* prior=nullptr,Stage first=Stage::extrusion);
+Resolution transitions(const ContactPlan&,const Ground&,double reach,StageCounts* counts=nullptr);
 Resolution resolve(std::span<const Curve>,const Ground&,double halfHeight=1,double reach=5,StageCounts* counts=nullptr);
 }

@@ -99,7 +99,12 @@ void returns() {
         auto corners=outlines(cross).value();
         const auto original=corners[0].sharp.loops;
         for(double radius:{0.,2.5,4.}) {
+            const auto saved=corners;
+            const auto growth=growCorners(saved,radius).value();
+            const auto replay=mergeGrowth(saved,cross,growth);
             check(roundCorners(corners,cross,radius),"sampled T rounding");
+            check(saved[0].sharp.loops==original && replay[0].rounded.loops==corners[0].rounded.loops,
+                  "corner replay changed the sharp input or merged result");
             auto& shape=corners[0].rounded.loops;
             check(corners[0].sharp.loops==original && combine(original,Op::subtract,shape).value().empty(),
                   "sampled T corner lost pavement");

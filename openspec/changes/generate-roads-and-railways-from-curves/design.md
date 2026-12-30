@@ -21,6 +21,42 @@ The restored renderer builds bridge panels in `bridges.inl`, cuts road ways arou
 
 ## Decisions
 
+### Placement stages and their outputs
+
+Use the stage names below to disambiguate repeated step numbers in the [placement algorithm](../../../docs/world_generation/road_placement_algorithm.md). Give each operation a named function or module with typed read-only inputs, its own parameters and an independently testable result. The worker schedules these operations. It never embeds a second implementation for F8. A stage may use private mutable scratch space. Once complete, its result belongs to that input revision and remains immutable. Share unchanged storage across results.
+
+| Step | Operation | Result available to later steps |
+| --- | --- | --- |
+| 1–2 | Read the terrain system’s published mesh | Ground triangles, normals, coverage and elevation revision |
+| 3 | Decode eligible vectors and water | Ordered ways with source IDs, attributes and coverage, plus water boundaries |
+| 4 | Fit centreline and sample ground | Stations, tangents and original perpendicular frames before bank limits |
+| 5 | Limit cross-slope | Banked frames and full-width ribbons by mode |
+| 6 | Measure clipping | Penetration intervals, witnesses and minimum vertical lifts |
+| 7 | Apply and ease lifts | Cleared curves with updated frames |
+| 8 | Identify spans, then fit their profiles | Span evidence and common deck constraints, then elevated curves with approach and structural roles |
+| 9 | Extrude rectangles | Exact oriented sections to test |
+| 10 | Detect intersections | Original hit records with both stations and closest points |
+| 11 | Group hits | Shared intervals, isolated contacts and local folds referencing those records |
+| 12 | Resolve normals | Shared plane directions and fixed rail frames |
+| 13 | Reconcile elevations | Height and grade constraints on each traversal |
+| 14, railway points | Resolve turnouts | Through-track references and branch endpoint and tangent constraints |
+| 14, transitions | Fit approaches | Resolved curves, frames and events with original contact identities |
+| 14, traffic | Build directed connectivity | Permitted links, curve references and lengths |
+| 15 | Union eligible footprints | Sharp loops, holes, levels and contributors |
+| 16 | Grow corners | Outward additions relative to the sharp loops |
+| 16a | Merge growth by existing connection and level | Final planar loops, holes and contributors |
+| 17, heights | Assign boundary elevations | Contours with elevations and fixed constraints |
+| 17a | Triangulate, solve and check clearance | Constrained topology, then solved vertices, normals and verified faces |
+| 18, details | Fit markings and track | Decals, rail heads, web and sleeper geometry |
+| 17, supports | Construct foundations and bridge members | Exposed sides, girders and piers |
+| 18, railings | Apply clearance and opening rules | Guard runs on eligible exposed edges |
+
+Keep the outputs of the constraint steps distinct even when one direct solve applies them together. A later correction produces a new result and leaves its inputs intact. Original detections, the sharp union and the final planar loops remain valid after fitting, growth and height assignment respectively. Validate the guarantees of each step at its boundary. Checks preserve the no-rejection and single-pass rules.
+
+Use a dependency graph per local area. Key each result by the revisions of the inputs it actually reads, its effective parameters and its calculation version. Include relevant neighbouring spans and junctions. Keep request order separate from those keys. A new request number alone invalidates no calculation. Retain the active area's intermediate results while tuning within the existing memory budget. Defer work under pressure and report it in F8.
+
+Resume at the first changed operation on each affected branch. For example, a lift distance edit reuses clipping measurements. A corner edit consumes the retained sharp union. Traffic branches from resolved curves and events, so the traffic graph survives any outline-only change. Build drawing and wheel support from the same solved faces. Reuse unchanged coverage and graph references when assembling the next complete publication. Record per-stage build and reuse counts and result identities so tests can prove which work ran.
+
 ### 1. Start with existing terrain geometry and source vectors
 
 Use the terrain stream’s actual loaded high-detail elevation coverage as the prerequisite for requesting and using the highest network LOD. Check each local area, including border regions, against the terrain tiles available to that scene revision. A planned tile, a camera distance threshold or a filled-in coarse terrain mesh cannot establish readiness. Match geographic coverage and the terrain system’s fine-detail classification because elevation and vector providers can use different numeric zoom scales.
@@ -117,6 +153,14 @@ Use F8 during play or free camera to cycle through Normal → Tested volumes →
 The outlines are planar at capture time. Give both views the same display-only elevation reference per local level, sampled from the resolved ribbons, so a bridge and its underpass stay distinguishable. Preserve the exact plan coordinates. Show both closest positions for a contact when distinct, linking the pair visually. Draw markers only from confirmed hits. Never derive them from projected outlines, joined graph nodes or the final mesh.
 
 Keep immutable diagnostic data for the inspected area keyed to the published source revision. Capture the original tested sections before any in-place edits. If a capture was not retained, request it on the worker from matching inputs and report pending or unavailable data until it matches. Switching views must never change solver settings or feed display geometry back into physics. Reuse the published fill buffers where possible and bound extra memory and uploads. Retire debug-only storage after use and skip diagnostic draws in normal play.
+
+### 8. Tune placement in F8
+
+Provide an in-program parameter panel in all four inspection views. Group controls by the owning operation in the [route streaming specification](specs/route-streaming/spec.md). Use one typed settings snapshot for both inspection and normal generation. Initialize the panel from the effective settings, including any startup overrides. Convert percentages to absolute rise/run and total collider height to half-height once at the input boundary. Give terrain lift, intersection transitions, corner growth and boundary blending separate fields even when their defaults coincide. In particular, split the shared `reach` passed through `buildPrepared` and remove its implicit coupling to corner growth.
+
+Send each valid edit to the background worker and coalesce rapid edits. Show the requested values separately from the values behind the visible geometry until publication. Keep the camera and selected view fixed during refresh. If the selected stage is unaffected, retain its geometry and identify the affected view to inspect. Switching views or leaving and reopening F8 preserves the current session’s settings and never triggers a settings change on its own.
+
+Keep the last compatible publication during generation, upload or a deferred wheel handoff. Only a complete result for the latest inputs and settings can become current. Update the displayed parameter values, diagnostic geometry and normal scene consumers together. A late completion may not revert the controls or the scene.
 
 ## Risks / Trade-offs
 

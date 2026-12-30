@@ -8,8 +8,10 @@
 #include "render/route_draw.hpp"
 #include "render/route_details.hpp"
 #include "render/route_capture.hpp"
+#include "render/route_controls.hpp"
 #include "render/route_product.hpp"
 #include "render/route_publication.hpp"
+#include "render/route_upload.hpp"
 #include "route_fixture.hpp"
 #include <chrono>
 #include <new>
@@ -528,11 +530,68 @@ void paintCoverage() {
     auto both=cuts.finish(maps,&complete)[slot];
     if(!complete || !both || both->flags.size()!=2 || both->flags.back().first!=Routes::header+8 ||
        bridge->flags.size()!=1) throw std::runtime_error("rail arrival mutated old coverage");
+    // Two different, coincident ways on the same level. Exercise the
+    // real decoder and slot edits, including restoration after eviction.
+    const auto parallel=route_fixture::layer(71,"primary",{{1840,2048},{2048,2048},{2256,2048}})+
+                        route_fixture::layer(72,"primary",{{1840,2048},{2256,2048}});
+    world::MapWindow overlap{};
+    const auto adjacent=world::decodeMap(key,parallel);
+    if(!adjacent || adjacent->strokeSource(Routes::header)!=71 ||
+       adjacent->strokeSource(Routes::header+3)!=71 || adjacent->strokeSource(Routes::header+6)!=72 ||
+       adjacent->strokeSource(Routes::header+9)) throw std::runtime_error("stroke identity lost at decode");
+    overlap[slot]=adjacent;
+    RampCuts independent;
+    independent.add(overlap,centre,{10,0},false,0,71);
+    auto patch=independent.finish(overlap,&complete)[slot];
+    if(!complete || !patch || patch->flags.size()!=2) throw std::runtime_error("wrong source coverage");
+    auto words=std::make_unique<std::array<unsigned,RoadPaint::capacity>>();
+    std::ranges::copy(adjacent->transport,words->begin());
+    patch->apply(*words);
+    if(!((*words)[Routes::header+2]&RoadPaint::clipped) ||
+       !((*words)[Routes::header+5]&RoadPaint::clipped) ||
+       (*words)[Routes::header+8]!=adjacent->transport[Routes::header+8])
+        throw std::runtime_error("unrelated road paint suppressed");
+    patch->restore(*words);
+    if(!std::ranges::equal(adjacent->transport,std::span(*words).first(adjacent->transport.size())))
+        throw std::runtime_error("road paint did not return after eviction");
     tile->transport.resize(RoadPaint::capacity);
     if(cuts.finish(maps,&complete)[slot] || complete)
         throw std::runtime_error("partial coverage published when paint slot was full");
 }
+void placementDefaults() {
+    constexpr std::array names{"ENGINE_ROUTE_CORNER_RADIUS_M","ENGINE_ROUTE_SHORT_BRIDGE_APPROACH_M",
+                               "ENGINE_ROUTE_BRIDGE_APPROACH_M","ENGINE_ROUTE_BRIDGE_MAX_SLOPE_PERCENT"};
+    constexpr std::array values{"3.5","28","103","9"};
+    const auto set=[](const char* name,const char* value) {
+#ifdef _WIN32
+        _putenv_s(name,value?value:"");
+#else
+        if(value) setenv(name,value,1);
+        else unsetenv(name);
+#endif
+    };
+    std::array<std::optional<std::string>,names.size()> saved;
+    for(size_t i=0;i<names.size();++i) {
+        if(auto v=std::getenv(names[i])) saved[i]=v;
+        set(names[i],nullptr);
+    }
+    const Parameters defaults{9.8,10,5,32,125,12,12,2,5,2.5,5};
+    auto session=std::make_unique<EngineScene>();
+    if(session->routeParameters()!=defaults) throw std::runtime_error("incorrect placement defaults");
+    for(size_t i=0;i<names.size();++i) set(names[i],values[i]);
+    session->setRouteCacheBudget(0);
+    for(size_t i=0;i<names.size();++i) set(names[i],saved[i]?saved[i]->c_str():nullptr);
+    session->inspectRoutes(true);
+    if(session->routeParameters()!=Parameters{9.8,10,5,28,103,9,9,2,5,3.5,5})
+        throw std::runtime_error("startup overrides lost");
+    for(const auto& control:controls) {
+        auto wrong=defaults;
+        wrong.*control.field=std::numeric_limits<double>::infinity();
+        if(session->setRouteParameters(wrong)) throw std::runtime_error("infinite setting accepted");
+    }
+}
 void liveInspection() {
+    placementDefaults();
     paintCoverage();
     using namespace route_inspection;
     using namespace std::chrono_literals;
@@ -574,7 +633,7 @@ void liveInspection() {
     if(!data->reason.empty()) throw std::runtime_error("inspection failed "+data->reason);
     if(data->groups.empty() || data->modes.size()!=2) throw std::runtime_error("missing crossing");
     if(!data->product || data->product->traffic->lanes.empty() || data->product->track.parts.empty() ||
-       data->product->connections.edges.empty() || data->product->markings.empty() ||
+       data->product->connections->edges.empty() || data->product->markings.empty() ||
        !data->drawing.contact({0,0},{1,{}})) throw std::runtime_error("missing district product "+data->productFailure);
     workshop_ui::Canvas canvas;
     workshop_ui::Input input;
@@ -617,11 +676,11 @@ void liveInspection() {
     };
     const auto awaitResult=[&] {
         const auto limit=std::chrono::steady_clock::now()+8s;
-        while(!scene->routeSnapshot() && std::chrono::steady_clock::now()<limit) {
+        while(!scene->routeCandidate() && std::chrono::steady_clock::now()<limit) {
             scene->build({});
             std::this_thread::sleep_for(2ms);
         }
-        auto* current=scene->routeSnapshot();
+        auto current=scene->routeCandidate();
         if(!current || !current->reason.empty()) throw std::runtime_error("route worker refresh failed");
         return scene->routeStatistics();
     };
@@ -636,6 +695,7 @@ void liveInspection() {
        stats.curveHits!=2 || stats.curveBuilds!=2)
         throw std::runtime_error("worker discarded unchanged network or curves");
     // Change only one source way. The railway remains reusable.
+    const auto profiles=stats.stages[index(Stage::profile)];
     auto changed=std::make_shared<const std::string>(
         route_fixture::layer(21,"primary",{{3000,1025},{3144,1025}})+
         route_fixture::layer(22,"rail",{{3072,970},{3072,1078}}));
@@ -643,6 +703,9 @@ void liveInspection() {
     scene->setMapWindow({},detail);
     if(scene->routeSnapshot()) throw std::runtime_error("stale vector snapshot");
     stats=awaitResult();
+    if(stats.stages[index(Stage::profile)].hits!=profiles.hits+1 ||
+       stats.stages[index(Stage::profile)].builds!=profiles.builds+1)
+        throw std::runtime_error("independent rail profile rebuilt after road edit");
     if(stats.curveHits!=3 || stats.curveBuilds!=3) throw std::runtime_error("changed way invalidated unrelated rail");
     // Supersede a job between submission and the next foreground poll,
     // even if the worker has already finished computing the old window.
@@ -652,25 +715,134 @@ void liveInspection() {
     stats=awaitResult();
     if(stats.cancelled!=1 || stats.completed!=4 || stats.submitted!=5)
         throw std::runtime_error("stale route job published or duplicate request scheduled");
-    const auto setRadius=[](const char* value) {
-#ifdef _WIN32
-        _putenv_s("ENGINE_ROUTE_CORNER_RADIUS_M",value);
-#else
-        if(*value) setenv("ENGINE_ROUTE_CORNER_RADIUS_M",value,1);
-        else unsetenv("ENGINE_ROUTE_CORNER_RADIUS_M");
-#endif
+    // Exercise the real F8 panel and worker without moving the observer.
+    PlacementPanel panel;
+    auto press=[&](size_t row,float x) {
+        workshop_ui::Input click;
+        click.clicked[0]=true;
+        if(!panel.input(*scene,click,{panel.left+x,panel.first+row*panel.row+5}))
+            throw std::runtime_error("unhandled placement control");
     };
-    const auto* original=std::getenv("ENGINE_ROUTE_CORNER_RADIUS_M");
-    const std::string saved=original?original:"";
-    scene->inspectRoutes(false);
-    setRadius(std::atof(saved.c_str())==4.5?"3":"4.5");
-    scene->inspectRoutes(true);
-    setRadius(saved.c_str());
-    if(scene->routeSnapshot()) throw std::runtime_error("settings change kept stale result");
-    const auto changedSettings=awaitResult();
-    if(changedSettings.sourceHits!=stats.sourceHits+1 || changedSettings.curveHits!=stats.curveHits+2 ||
-       changedSettings.curveBuilds!=stats.curveBuilds)
-        throw std::runtime_error("outline settings invalidated upstream work");
+    auto type=[&](std::string value) {
+        workshop_ui::Input edit;
+        edit.characters.assign(value.begin(),value.end());
+        edit.pressed[KEY_ENTER]=true;
+        panel.input(*scene,edit,{});
+    };
+    const auto initial=scene->routeParameters();
+    for(const char* invalid:{"","nan","-1","1e999","21","3x","3.","0000000000004"}) {
+        press(9,220);
+        type(invalid);
+        if(!panel.invalid || scene->routeParameters()!=initial) throw std::runtime_error("invalid radius accepted");
+    }
+    press(9,220);
+    type(PlacementPanel::number(initial.corner));
+    scene->build({});
+    if(scene->routeStatistics().submitted!=stats.submitted) throw std::runtime_error("unchanged value ran worker");
+    auto sameLines=[](const Lines& a,const Lines& b) {
+        return std::ranges::equal(a,b,[](const Stroke& x,const Stroke& y) {
+            return x.hole==y.hole && length(x.a-y.a)==0 && length(x.b-y.b)==0;
+        });
+    };
+    auto compareClean=[&](const std::shared_ptr<const Snapshot>& edited) {
+        scene->setRouteCacheBudget(0);
+        scene->inspectRoutes(false);
+        scene->setRouteCacheBudget(32u*1024*1024);
+        scene->inspectRoutes(true);
+        awaitResult();
+        const auto clean=scene->routeCandidate();
+        const auto sameVertices=[](const auto& a,const auto& b) {
+            return std::ranges::equal(std::as_bytes(std::span(a)),std::as_bytes(std::span(b)));
+        };
+        if(!clean || !clean->product || clean->parameters!=edited->parameters ||
+           clean->tested.hits.size()!=edited->tested.hits.size() ||
+           clean->tested.sections.size()!=edited->tested.sections.size() ||
+           !sameLines(clean->sharp,edited->sharp) || !sameLines(clean->rounded,edited->rounded) ||
+           clean->drawing.indices!=edited->drawing.indices ||
+           !sameVertices(clean->drawing.vertices,edited->drawing.vertices) ||
+           !sameVertices(clean->details,edited->details))
+            throw std::runtime_error("incremental geometry differs from clean build");
+    };
+    constexpr Stage firstStage[]{Stage::bank,Stage::bank,Stage::lift,Stage::profile,Stage::profile,
+        Stage::profile,Stage::profile,Stage::extrusion,Stage::transition,Stage::growth,Stage::boundary};
+    for(size_t i:{9,10,8,7,2,0,1,3,4,5,6,11}) {
+        const auto prior=scene->routeCandidate();
+        const auto before=scene->routeStatistics();
+        auto expected=prior->parameters;
+        const bool version=i==controls.size();
+        if(version) scene->invalidateRouteStage(Stage::boundary);
+        else {
+            expected.*controls[i].field+=controls[i].step;
+            if(i==9) {
+                press(i,220);
+                type(PlacementPanel::number(expected.corner));
+            } else press(i,300);
+        }
+        if(scene->routeCandidate() || scene->routeSnapshot()!=prior.get() || scene->routeParameters()!=expected)
+            throw std::runtime_error("requested and visible values mixed for step "+std::to_string(i));
+        const auto after=awaitResult();
+        auto edited=scene->routeCandidate();
+        if(!edited->product || edited->parameters!=expected) throw std::runtime_error("wrong settings published");
+        const auto start=version?Stage::boundary:firstStage[i];
+        for(unsigned j=0;j<index(start);++j) {
+            const auto& a=before.stages[j];
+            const auto& b=after.stages[j];
+            if(a.builds!=b.builds || a.identity!=b.identity || b.hits<=a.hits)
+                throw std::runtime_error("upstream rebuild at "+std::to_string(j)+" for control "+std::to_string(i));
+        }
+        if(start!=Stage::profile && after.stages[index(start)].builds==before.stages[index(start)].builds)
+            throw std::runtime_error("unchanged dependent stage");
+        if(start==Stage::bank && after.stages[index(start)].builds!=before.stages[index(start)].builds+1)
+            throw std::runtime_error("bank limit changed both modes");
+        if(start>=Stage::growth && (edited->product->traffic!=prior->product->traffic ||
+           edited->product->connections!=prior->product->connections || !sameLines(edited->sharp,prior->sharp)))
+            throw std::runtime_error("outline edit replaced routing or sharp union");
+        if(start==Stage::boundary && !sameLines(edited->rounded,prior->rounded))
+            throw std::runtime_error("boundary height edit changed final union");
+        if(start==Stage::extrusion && edited->tested.halfHeight!=expected.height/2)
+            throw std::runtime_error("total collider height used as half height");
+        for(auto mode:{View::volumes,View::sharp,View::rounded,View::fill}) {
+            canvas.start(1280,800);
+            display(mode,edited.get(),camera);
+            const auto size=canvas.vertices.size();
+            panel.draw(*scene);
+            if(!size || canvas.vertices.size()<=size) throw std::runtime_error("F8 panel or geometry missing");
+        }
+        compareClean(edited);
+    }
+    for(auto stage:{Stage::hits,Stage::groups,Stage::turnouts,Stage::frames,Stage::elevations,
+                    Stage::routing,Stage::merge,Stage::mesh,Stage::solve,Stage::details}) {
+        const auto before=scene->routeStatistics();
+        scene->invalidateRouteStage(stage);
+        const auto after=awaitResult();
+        for(unsigned j=0;j<index(Stage::count);++j) {
+            const bool affected=stage==Stage::routing ? j==index(stage) :
+                j>=index(stage) && !(j==index(Stage::routing) && stage>Stage::transition);
+            if((after.stages[j].builds>before.stages[j].builds)!=affected)
+                throw std::runtime_error("unexpected dependency for calculation "+std::to_string(index(stage))+
+                                         " at "+std::to_string(j));
+        }
+    }
+    // Supersede an edit, even if the previous job finished between frames.
+    const auto priorEdit=scene->routeCandidate();
+    const auto cancelled=scene->routeStatistics().cancelled;
+    press(9,300);
+    scene->build({});
+    press(9,300);
+    scene->build({});
+    if(scene->routeSnapshot()!=priorEdit.get()) throw std::runtime_error("stale edit visible");
+    stats=awaitResult();
+    if(stats.cancelled!=cancelled+1 || scene->routeCandidate()->parameters.corner!=priorEdit->parameters.corner+1)
+        throw std::runtime_error("rapid tuning published a stale value");
+    scene->setRouteCacheBudget(0);
+    const auto heldGeometry=scene->routeCandidate();
+    press(9,190);
+    scene->build({});
+    if(!scene->routeStatistics().deferred || scene->routeSnapshot()!=heldGeometry.get())
+        throw std::runtime_error("memory deferral lost the last revision");
+    scene->setRouteCacheBudget(32u*1024*1024);
+    scene->setRouteParameters(initial);
+    awaitResult();
     scene->setRouteCacheBudget(0);
     if(!scene->routeSnapshot() || scene->routeStatistics().cacheBytes)
         throw std::runtime_error("budget failed to preserve live geometry while clearing cache");
@@ -714,6 +886,90 @@ void liveInspection() {
        scene->routeStatistics().completed!=held.completed+1)
         throw std::runtime_error("streaming depended on debug view");
     scene->inspectRoutes(true);
+    // Exercise the same sliced copy, scene build and traffic inputs as
+    // the Vulkan replay. Split inside vertices and the final index.
+    auto upload=[&](const route_draw::Upload::Revision& candidate) {
+        route_draw::Upload transfer{candidate};
+        std::vector<std::byte> bytes(transfer.size());
+        const auto* active=scene->publishedRoutes();
+        for(size_t end:{size_t(37),transfer.indexOffset()-1,transfer.size()-1,transfer.size()}) {
+            transfer.advance(std::span(bytes).subspan(transfer.written,end-transfer.written));
+            if(end==transfer.size()) break;
+            scene->stageRouteUpload(transfer.ready());
+            scene->build({});
+            if(transfer.ready() || scene->publishedRoutes()!=active)
+                throw std::runtime_error("partial route buffer visible");
+        }
+        auto matches=[&](const auto& items,size_t offset) {
+            auto source=std::as_bytes(std::span(items));
+            return std::ranges::equal(source,std::span(bytes).subspan(offset,source.size()));
+        };
+        if(!transfer.ready() || candidate->details.empty() ||
+           !matches(candidate->drawing.vertices,0) ||
+           !matches(candidate->details,candidate->drawing.vertices.size()*sizeof(EngineSceneVertex)) ||
+           !matches(candidate->drawing.indices,transfer.indexOffset()))
+            throw std::runtime_error("route buffer differs from wheel or detail data");
+        return transfer.ready();
+    };
+    unsigned frameCheck=0;
+    auto checkFrame=[&](const auto& expected) {
+        ++frameCheck;
+        if(scene->publishedRoutes()!=expected.get() || scene->routeSnapshot()!=expected.get() ||
+           scene->trafficNetwork()!=expected->product->traffic ||
+           &scene->roadPaint()!=&expected->product->coverage)
+            throw std::runtime_error("scene mixed route revisions at check "+std::to_string(frameCheck));
+    };
+    scene->stageRouteUpload(upload(ready));
+    scene->build({});
+    checkFrame(ready);
+    // A settings edit supersedes an already uploaded revision. The
+    // displayed settings follow the installed buffer even after F8 closes.
+    press(9,300);
+    awaitResult();
+    const auto staleUpload=upload(scene->routeCandidate());
+    press(9,300);
+    scene->stageRouteUpload(staleUpload);
+    scene->build({});
+    checkFrame(ready);
+    awaitResult();
+    const auto latest=scene->routeCandidate();
+    scene->stageRouteUpload(staleUpload);
+    scene->build({});
+    checkFrame(ready);
+    const auto uploadedEdit=upload(latest);
+    // Find a real discrepancy between the two solved surfaces and place
+    // a wheel on it. Installation must wait until the truck moves clear.
+    auto& parked=scene->truck;
+    parked.body.z=1;
+    const auto probe=route_draw::Publication::probes(parked).front();
+    bool occupied=false;
+    for(int y=-100;y<=100 && !occupied;++y) for(int x=-100;x<=100;++x) {
+        const XY q{x*.1,y*.1};
+        const auto a=ready->drawing.contact(q,probe.wheel);
+        const auto b=latest->drawing.contact(q,probe.wheel);
+        if(bool(a)==bool(b) && (!a || float(a->height)==float(b->height))) continue;
+        parked.x+=float(q.x-probe.position.x);
+        parked.y+=float(q.y-probe.position.y);
+        occupied=true;
+        break;
+    }
+    if(!occupied) throw std::runtime_error("corner edit did not change junction geometry");
+    scene->stageRouteUpload(uploadedEdit);
+    scene->build({});
+    if(!scene->routeStatistics().deferred) throw std::runtime_error("occupied edit was not deferred");
+    checkFrame(ready);
+    parked.x=parked.y=50;
+    scene->stageRouteUpload(uploadedEdit);
+    scene->build({});
+    checkFrame(latest);
+    scene->inspectRoutes(false);
+    scene->build({});
+    if(scene->routeSnapshot() || scene->publishedRoutes()!=latest.get() ||
+       scene->routeParameters()!=latest->parameters || scene->trafficNetwork()!=latest->product->traffic)
+        throw std::runtime_error("F8 exit discarded the accepted settings");
+    scene->inspectRoutes(true);
+    ready=latest;
+    checkFrame(ready);
     // Both bridge ends lie more than 400 m outside the view. Moving the
     // worker window must preserve height and support on the shared deck.
     auto span=std::make_shared<const std::string>(
@@ -726,6 +982,46 @@ void liveInspection() {
     if(!first || !deck->product || deck->modes.size()!=1 ||
        deck->tested.sections.size()>240 || deck->product->structures.skin.empty())
         throw std::runtime_error("unbounded or missing bridge");
+    scene->stageRouteUpload(ready);
+    scene->build({});
+    checkFrame(ready);
+    auto uploadedDeck=upload(deck);
+    auto& truck=scene->truck;
+    truck.install(std::filesystem::path(__FILE__).parent_path().parent_path()/"engines"/Car::stockDrawing,
+                  {},Car::Timing::fixed);
+    truck.x=4;
+    truck.heading=truck.y=0;
+    truck.settle(scene->truckSurface(truck.x,truck.y).height);
+    truck.board();
+    truck.parking=false;
+    truck.speed=6;
+    const auto surface=[&](float x,float y){return scene->truckSurface(x,y);};
+    for(int tick=0;tick<10;++tick) {
+        scene->stageRouteUpload(uploadedDeck);
+        scene->build({},nullptr,1.f/60);
+        checkFrame(ready);
+        const auto start=truck.x;
+        truck.advance(1.f/60,{},surface);
+        if(!(truck.x>start) || std::abs(truck.body.vz)>.5f)
+            throw std::runtime_error("truck stalled or received a vertical impulse during upload");
+        for(auto probe:route_draw::Publication::probes(truck)) {
+            auto before=ready->drawing.contact(probe.position,probe.wheel);
+            auto actual=scene->truckSurface(float(probe.position.x),float(probe.position.y));
+            if(!before || !actual.paved || actual.height!=float(before->height))
+                throw std::runtime_error("moving tyre lost its published level");
+        }
+    }
+    truck.parkInPlace();
+    scene->truck.y=50;
+    scene->stageRouteUpload(uploadedDeck);
+    scene->build({});
+    checkFrame(deck);
+    scene->truck.body.z=float(first->height)+1;
+    if(scene->truckSurface(20,0).height!=float(first->height))
+        throw std::runtime_error("uploaded bridge missing from driving surface");
+    scene->truck.body.z=1;
+    if(scene->truckSurface(20,0).height>=float(first->height))
+        throw std::runtime_error("truck below bridge jumped onto overhead deck");
     move(45);
     awaitResult();
     const auto second=scene->routeCandidate()->drawing.contact({20,0},{500,{}});
@@ -746,6 +1042,9 @@ void liveInspection() {
         std::this_thread::sleep_for(2ms);
     }
     const auto cold=scene->routeCandidate();
+    if(scene->publishedRoutes() || scene->trafficNetwork() ||
+       std::ranges::any_of(scene->roadPaint(),[](auto& patch){return bool(patch);}))
+        throw std::runtime_error("empty route window retained a partial publication");
     if(!cold || cold->product || cold->reason!="NO LOCAL ROUTES" ||
        scene->routeStatistics().cancelled<=before.cancelled)
         throw std::runtime_error("late network survived fine terrain eviction");

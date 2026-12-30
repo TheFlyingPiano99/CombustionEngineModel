@@ -273,8 +273,8 @@ std::optional<std::vector<Sheet>> outlines(const Sweep& sweep) {
     }
     return result;
 }
-bool roundCorners(std::span<Sheet> sheets,const Sweep& sweep,double radius,double maxReach) {
-    if(!(radius>=0 && radius<=20 && maxReach>0 && maxReach<=200)) return false;
+std::optional<Growth> growCorners(std::span<const Sheet> sheets,double radius,double maxReach) {
+    if(!(radius>=0 && radius<=20 && maxReach>0 && maxReach<=200)) return {};
     const double reach=std::min(maxReach,4*radius);
     struct Segment { XY a,b; bool join; const Sheet* owner; };
     std::vector<Segment> lines;
@@ -294,9 +294,11 @@ bool roundCorners(std::span<Sheet> sheets,const Sweep& sweep,double radius,doubl
             }
         }
     }
-    auto roundSheet=[&](size_t i,double bias,Shape& blocked) {
-        auto& sheet=sheets[i];
-        Shape patches;
+    Growth growth{radius,reach,{}};
+    for(size_t i=0;i<sheets.size();++i) {
+        const auto& sheet=sheets[i];
+        auto& patches=growth.patches.emplace_back();
+        if(!radius) continue;
         for(auto [first,n]:ranges[i]) for(size_t j=0;j<n;++j) {
             const auto& in=lines[first+(j+n-1)%n];
             const auto& out=lines[first+j];
@@ -372,7 +374,8 @@ bool roundCorners(std::span<Sheet> sheets,const Sweep& sweep,double radius,doubl
                 }
                 return points;
             };
-            Ring add=chain(back);
+            CornerPatch patch{p,r,chain(back)};
+            auto& add=patch.ring;
             // Rational quadratic. On straight arms this is a circle. On
             // curved arms sample by arc length to match the local tangents.
             const int count=std::clamp(int(std::ceil(std::sqrt(r/.015))),6,40);
@@ -386,9 +389,7 @@ bool roundCorners(std::span<Sheet> sheets,const Sweep& sweep,double radius,doubl
                     const auto& side=lines[last->id];
                     const double d=dist(side.a,side.b);
                     if(side.a.x!=side.b.x && side.a.y!=side.b.y) {
-                        const double pad=std::min(bias*grid,.01*r)/d;
-                        q.x+=(side.b.y-side.a.y)*pad;
-                        q.y-=(side.b.x-side.a.x)*pad;
+                        patch.ends[k==0?0:1]={add.size(),{(side.b.y-side.a.y)/d,(side.a.x-side.b.x)/d}};
                     }
                 }
                 add.push_back(q);
@@ -396,14 +397,17 @@ bool roundCorners(std::span<Sheet> sheets,const Sweep& sweep,double radius,doubl
             auto tail=chain(front);
             add.insert(add.end(),tail.rbegin(),tail.rend());
             add.push_back(p);
-            // If grid rounding cut into the original footprint, keep
-            // just that corner sharp on the next bounded rounding pass.
-            if(std::ranges::any_of(blocked,[&](const Ring& ring) {
-                return std::ranges::any_of(ring,[&](XY q){return dist(p,q)<=r+grid;});
-            })) continue;
-            if(area(add)<0) std::ranges::reverse(add);
-            patches.push_back(std::move(add));
+            patches.push_back(std::move(patch));
         }
+    }
+    return growth;
+}
+
+std::vector<Sheet> mergeGrowth(std::span<const Sheet> sharpSheets,const Sweep& sweep,const Growth& growth) {
+    std::vector<Sheet> sheets(sharpSheets.begin(),sharpSheets.end());
+    const auto radius=growth.radius,reach=growth.reach;
+    auto merge=[&](size_t i,const Shape& patches,Shape& blocked) {
+        auto& sheet=sheets[i];
         if(!radius) {sheet.rounded=sheet.sharp; return true;}
         const auto& sharp=sheet.sharp.loops;
         auto components=[](const Shape& shape) {
@@ -453,9 +457,32 @@ bool roundCorners(std::span<Sheet> sheets,const Sweep& sweep,double radius,doubl
         // Retain the original boundary at any conflicted corners while
         // increasing the outward grid bias at the other tangencies.
         Shape blocked;
-        if(!roundSheet(i,4,blocked) && !roundSheet(i,16,blocked) && !roundSheet(i,64,blocked))
-            sheets[i].rounded=sheets[i].sharp;
+        sheets[i].rounded=sheets[i].sharp;
+        for(double bias:{4.,16.,64.}) {
+            Shape patches;
+            for(const auto& patch:growth.patches.at(i)) {
+                if(std::ranges::any_of(blocked,[&](const Ring& ring) {
+                    return std::ranges::any_of(ring,[&](XY q){return dist(patch.corner,q)<=patch.reach+grid;});
+                })) continue;
+                auto& add=patches.emplace_back(patch.ring);
+                for(const auto& end:patch.ends) {
+                    const double pad=std::min(bias*grid,.01*patch.reach);
+                    add[end.point].x+=end.outward.x*pad;
+                    add[end.point].y+=end.outward.y*pad;
+                }
+                if(area(add)<0) std::ranges::reverse(add);
+            }
+            if(merge(i,patches,blocked)) break;
+        }
     }
+    return sheets;
+}
+
+bool roundCorners(std::span<Sheet> sheets,const Sweep& sweep,double radius,double maxReach) {
+    auto growth=growCorners(sheets,radius,maxReach);
+    if(!growth) return false;
+    auto merged=mergeGrowth(sheets,sweep,*growth);
+    for(size_t i=0;i<sheets.size();++i) sheets[i].rounded=std::move(merged[i].rounded);
     return true;
 }
 namespace {

@@ -32,6 +32,21 @@ struct Sheet {
 Outline trace(Shape loops,const Sheet&,const Sweep&,double reach);
 std::optional<std::vector<Sheet>> outlines(const Sweep&);
 constexpr double defaultCornerRadius=2.5;
+// Outward additions per original sheet. The two tangencies carry their
+// outward unit directions for bounded grid rounding at merge time.
+struct CornerPatch {
+    XY corner;
+    double reach;
+    Ring ring;
+    struct Tangency {size_t point;XY outward;};
+    std::array<Tangency,2> ends{};
+};
+struct Growth {
+    double radius,reach;
+    std::vector<std::vector<CornerPatch>> patches;
+};
+std::optional<Growth> growCorners(std::span<const Sheet>,double radius=defaultCornerRadius,double maxReach=10);
+std::vector<Sheet> mergeGrowth(std::span<const Sheet>,const Sweep&,const Growth&);
 bool roundCorners(std::span<Sheet>,const Sweep&,double radius=defaultCornerRadius,double maxReach=10);
 using Contours=std::vector<std::vector<Vec>>;
 // Evaluate points on this sheet only. The optional mode lookup gives

@@ -71,7 +71,22 @@ The Release `route_ground` test holds the placement thread while eight scene and
 
 The Release placement suite covers reversed tile arrival, mixed elevation readiness, duplicate source margins and shared edge samples. The scene test moves a local window over a long tagged bridge, compares deck support in the overlap, then evicts and reloads fine elevation during a pending network update without moving the observer. Both workshop replays and seven offline camera locations also produced complete CPU results. See `tests/road_placement/README.md`.
 
-- [ ] 8.2 Publish drawing, support, routing and texture coverage together. Defer a replacement under a moving truck and verify no lost contact, wrong-level selection or route discontinuity.
+- [x] 8.2 Publish drawing, support, routing and texture coverage together. Defer a replacement under a moving truck and verify no lost contact, wrong-level selection or route discontinuity.
+
+### Stage boundaries and live F8 tuning
+
+- [x] 8.2a Map each named placement operation in the design to a callable code boundary. Declare typed inputs, local parameters, results and guarantees. Test that a downstream operation can run from a saved input without mutating it or invoking earlier operations.
+- [x] 8.2b Separate curve tracing, bank limits, clipping measurements, lift smoothing and span profiles. Preserve the measured penetrations when the lift distance changes. Test independent road and railway bank and bridge slope limits.
+- [x] 8.2c Separate extrusion, detection, grouping, frame and height constraints, turnouts, transition fitting and routing. Verify that transition edits preserve the original volumes and hits and that collider height edits reuse the elevated curves.
+- [x] 8.2d Separate sharp union, growth, second union, boundary heights, triangulation, solve and detail generation. Split shared smoothing settings and prove that later operations leave earlier contours and routing intact.
+- [x] 8.2e Cache immutable stage results by actual inputs, calculation version and local settings. Instrument builds, reuse and result identities. Compare each single-parameter edit and a changed stage implementation with a clean build. Assert zero upstream and unrelated rebuilds, including unchanged values and independent areas.
+- [x] 8.2f Add the parameter panel from the route-streaming specification to all four F8 views. Verify units, defaults, startup overrides, validation and independent editing of each applicable control without restarting or moving the camera.
+- [x] 8.2g Connect live edits to worker scheduling and publication. Test rapid changes, late completions, memory deferral and occupied wheels. Compare the four views at a fixed camera, verify the displayed settings match the visible revision and confirm normal play retains the accepted result.
+
+The offline `route_ground` fixture exercises all eleven controls through the same panel and worker as F8. At a fixed camera it compares incremental outlines, fill and detail buffers against cold builds, checks stage counters and tests a new boundary calculation revision. It exercises late upload completion and moves a wheel off a changed corner before accepting the new revision. These checks cover CPU publication and the four inspection views. Normal driving still uses the existing renderer until the release checks below.
+
+### Renderer integration and qualification
+
 - [ ] 8.3 Use 2D ground paint only for route sections without published 3D geometry. Test separate road and rail arrivals, partial coverage, a bridge above another route and LOD changes. Inspect the terrain paint pass and consecutive daylight frames during upload and eviction. Verify no paint beneath its matching mesh, no missing sections and no suppression of unrelated routes.
 - [ ] 8.4 Account for temporary solve memory and pending uploads against the existing process and device budgets. Force each limit independently and verify safe deferral with working controls and no partial publication.
 - [ ] 8.5 Verify that diagnostic capture follows the published revision during streaming. Force a late result and memory pressure, check pending and unavailable indications, then disable inspection and confirm debug-only buffers retire and debug draws cease.

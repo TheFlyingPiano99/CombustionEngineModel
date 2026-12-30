@@ -36,6 +36,9 @@ struct Curve {
     Station at(double distance) const;
 };
 
+// Trace preserves the sampled perpendicular frame before cross-slope limits.
+std::optional<Curve> traceCurve(const Attributes&,std::span<const XY>,const Ground&,Settings settings={});
+Curve limitBank(const Curve& trace,double maxSlope);
 XY localPoint(XY mercator,const LocalFrame& frame);
 std::optional<Curve> fit(const Attributes&,std::span<const XY> metres,const Ground&,Settings settings={});
 std::optional<Curve> fit(const Way&,const LocalFrame&,const Ground&,Settings settings={});
@@ -53,5 +56,8 @@ struct Clearance {
 Clearance inspect(const Curve&,const Ground&);
 // Rotate about the original lateral so both tested edge footprints stay fixed.
 void raiseStations(Curve&,std::span<const double> rise,std::span<const unsigned char> fixedFrames={});
+// Apply an existing measurement. Only new footprint knots and final
+// clearance need verification. The measured curve and witnesses survive.
+std::optional<Curve> smoothLift(const Curve&,const Ground&,const Clearance&,double reach=5);
 bool lift(Curve&,const Ground&,std::vector<Penetration>&,double reach=5,StageCounts* counts=nullptr);
 }

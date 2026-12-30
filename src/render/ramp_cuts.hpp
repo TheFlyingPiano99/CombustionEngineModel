@@ -14,7 +14,7 @@ class RampCuts {
     std::array<Cuts,std::tuple_size_v<world::MapWindow>> cuts;
 
     void cover(const Tile& tile,Vector2 mid,Vector2 half,float scale,bool rail,
-               std::optional<int> layer) {
+               std::optional<int> layer,std::optional<std::uint64_t> source) {
         const auto& data=tile.transport;
         const auto bin=[](float v){return std::clamp(int(v*Tile::bins/Tile::side),0,Tile::bins-1);};
         const auto range=data[bin(mid.y)*Tile::bins+bin(mid.x)];
@@ -24,6 +24,12 @@ class RampCuts {
             // Match paint on the source level only. This lookup runs
             // after collision detection and never changes the contacts.
             if(layer && tile.routeLayer(k)!=*layer) continue;
+            // Coincident ways can share mode, layer and direction. Their
+            // paint still has independent lifetimes.
+            if(source) {
+                auto id=tile.strokeSource(k);
+                if(id && id!=source) continue;
+            }
             const auto a=Routes::unpack(data[k]),b=Routes::unpack(data[k+1]);
             const Vector2 line{b.x-a.x,b.y-a.y},q{mid.x-a.x,mid.y-a.y};
             const float length=Vector2Length(line);
@@ -44,7 +50,7 @@ class RampCuts {
 
 public:
     void add(const world::MapWindow& maps,const world::Geodetic& centre,Vector2 half,bool rail,
-             std::optional<int> layer={}) {
+             std::optional<int> layer={},std::optional<std::uint64_t> source={}) {
         const auto key=world::tileFor(centre,world::StreamPolicy{}.localZoom-2);
         const auto uv=world::tileUv(key,centre);
         const auto& map=maps[Tile::slot(key)];
@@ -60,7 +66,7 @@ public:
                 const world::TileKey k{key.zoom,(key.x+x+n)%n,key.y+y};
                 const auto& tile=maps[Tile::slot(k)];
                 if(tile && tile->key==k && !tile->transport.empty())
-                    cover(*tile,{mid.x-x*Tile::side,mid.y-y*Tile::side},offset,scale,rail,layer);
+                    cover(*tile,{mid.x-x*Tile::side,mid.y-y*Tile::side},offset,scale,rail,layer,source);
             }
     }
 

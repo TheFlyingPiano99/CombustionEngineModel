@@ -916,49 +916,191 @@ Surface build(std::span<const Curve> input,const Ground& terrain,Refinement cfg,
 
 Surface buildPrepared(std::span<const Curve> curves,const Ground& terrain,Refinement cfg,double reach,
                       std::stop_token cancel) {
+    Parameters p;
+    p.transition=p.boundary=reach;
+    p.corner=cfg.cornerRadius;
+    SurfaceStages stages;
+    Versions versions{};
+    StageRecords records{};
+    return buildStages(std::make_shared<const Alignments>(curves.begin(),curves.end()),terrain,cfg,p,
+                       {},stages,{versions,versions,records},cancel);
+}
+
+Surface buildStages(std::shared_ptr<const Alignments> elevated,const Ground& terrain,Refinement cfg,
+                    const Parameters& p,const SurfaceStages& old,SurfaceStages& next,
+                    const StageChanges& changes,std::stop_token cancel) {
     Surface out;
+    const auto& curves=*elevated;
     if(curves.empty() || cancel.stop_requested()) return out;
+    next.parameters=p;
+    next.elevated=elevated;
     auto fail=[&](size_t route,Vec p,std::string reason) {
         out.network.failure=Failure{curves[route].source.id,p,std::move(reason)};
         out.meshes.clear();
         return std::move(out);
     };
-    out.network=resolve(curves,terrain,1,reach,&out.stages);
+    const auto& prior=old.parameters;
+    Stage first=Stage::extrusion;
+    if(old.elevated==elevated && old.contacts && !old.contacts->failure && prior.height==p.height) {
+        while(first!=Stage::transition && !changes.changed(first,first))
+            first=Stage(index(first)+1);
+    }
+    for(unsigned i=index(Stage::extrusion);i<index(Stage::transition);++i)
+        changes.record(Stage(i),i<index(first));
+    if(first==Stage::transition) next.contacts=old.contacts;
+    else next.contacts=std::make_shared<const ContactPlan>(
+        prepareContacts(curves,terrain,p.height*.5,old.contacts.get(),first));
+    if(cancel.stop_requested()) return {};
+    if(next.contacts==old.contacts && prior.transition==p.transition &&
+       !changes.changed(Stage::transition,Stage::transition)) next.resolved=old.resolved;
+    changes.record(Stage::transition,bool(next.resolved));
+    if(!next.resolved)
+        next.resolved=std::make_shared<const Resolution>(transitions(*next.contacts,terrain,p.transition,&out.stages));
+    out.network=*next.resolved;
     if(cancel.stop_requested()) return {};
     if(out.network.failure) return out;
-    auto& sweep=out.network.resolved;
-    ++out.stages.outlineBuilds;
-    auto charts=outlines(sweep);
+    const auto& sweep=out.network.resolved;
+    if(next.resolved==old.resolved && !changes.changed(Stage::sharp,Stage::sharp)) next.sharp=old.sharp;
+    changes.record(Stage::sharp,bool(next.sharp));
+    if(!next.sharp) {
+        ++out.stages.outlineBuilds;
+        auto charts=outlines(sweep);
+        if(!charts) return fail(0,curves[0].stations.front().position,"invalid planar outline");
+        next.sharp=std::make_shared<const Sheets>(std::move(*charts));
+    }
     if(cancel.stop_requested()) return {};
-    if(!charts) return fail(0,curves[0].stations.front().position,"invalid planar outline");
-    if(!roundCorners(*charts,sweep,cfg.cornerRadius,2*reach))
-        return fail(0,curves[0].stations.front().position,"invalid rounded outline");
-    out.sheets=std::move(*charts);
-    std::vector<Mode> modes;
-    for(const auto& c:curves) modes.push_back(c.source.mode);
-    std::optional<Sweep> bed;
-    if(std::ranges::find(modes,Mode::rail)!=modes.end()) bed=formation(out.network,reach);
-    const Sweep& support=bed?*bed:sweep;
-    for(auto& sheet:out.sheets) {
+    if(next.sharp==old.sharp && prior.corner==p.corner && !changes.changed(Stage::growth,Stage::growth))
+        next.growth=old.growth;
+    changes.record(Stage::growth,bool(next.growth));
+    if(!next.growth) {
+        auto growth=growCorners(*next.sharp,p.corner);
+        if(!growth) return fail(0,curves[0].stations.front().position,"invalid rounded outline");
+        next.growth=std::make_shared<const Growth>(std::move(*growth));
+    }
+    if(next.growth==old.growth && !changes.changed(Stage::merge,Stage::merge)) next.rounded=old.rounded;
+    changes.record(Stage::merge,bool(next.rounded));
+    if(!next.rounded) next.rounded=std::make_shared<const Sheets>(mergeGrowth(*next.sharp,sweep,*next.growth));
+    out.sheets=*next.rounded;
+    if(next.rounded==old.rounded && prior.boundary==p.boundary &&
+       !changes.changed(Stage::boundary,Stage::boundary)) next.boundaries=old.boundaries;
+    changes.record(Stage::boundary,bool(next.boundaries));
+    if(!next.boundaries) {
+        std::vector<Mode> modes;
+        for(const auto& c:curves) modes.push_back(c.source.mode);
+        std::optional<Sweep> bed;
+        if(std::ranges::find(modes,Mode::rail)!=modes.end()) bed=formation(out.network,5);
+        const Sweep& support=bed?*bed:sweep;
+        Boundaries boundaries;
+        for(const auto& sheet:out.sheets) {
+            if(cancel.stop_requested()) return {};
+            const auto& start=sweep.sections[sheet.sections.front()];
+            auto boundary=heights(sheet,support,sheet.rounded.loops,modes,p.boundary);
+            if(!boundary) return fail(start.curve,start.first.position,"unassigned boundary height");
+            if(clearOutline(*boundary,terrain,p.boundary)) ++out.stages.boundaryCorrections;
+            boundaries.push_back({std::move(*boundary),anchors(sheet,support,modes)});
+        }
+        next.boundaries=std::make_shared<const Boundaries>(std::move(boundaries));
+    }
+    next.maxEdge=cfg.maxEdge;
+    if(next.boundaries==old.boundaries && cfg.maxEdge==old.maxEdge &&
+       !changes.changed(Stage::mesh,Stage::mesh)) next.topology=old.topology;
+    changes.record(Stage::mesh,bool(next.topology));
+    if(!next.topology) {
+        Meshes meshes;
+        for(const auto& boundary:*next.boundaries) {
+            if(cancel.stop_requested()) return {};
+            const auto& start=sweep.sections[out.sheets[meshes.size()].sections.front()];
+            ++out.stages.triangulations;
+            auto mesh=refine(boundary.elevations,boundary.pins,cfg,&terrain);
+            if(!mesh) return fail(start.curve,start.first.position,"incompatible surface constraints");
+            meshes.push_back(std::move(*mesh));
+        }
+        next.topology=std::make_shared<const Meshes>(std::move(meshes));
+    }
+    if(next.topology==old.topology && !changes.changed(Stage::solve,Stage::solve)) next.solved=old.solved;
+    changes.record(Stage::solve,bool(next.solved));
+    if(next.solved) {
+        out.meshes=*next.solved;
+        return out;
+    }
+    out.meshes=*next.topology;
+    for(size_t i=0;i<out.meshes.size();++i) {
         if(cancel.stop_requested()) return {};
-        const auto& first=sweep.sections[sheet.sections.front()];
-        auto boundary=heights(sheet,support,sheet.rounded.loops,modes,reach);
-        if(!boundary) return fail(first.curve,first.first.position,"unassigned boundary height");
-        if(clearOutline(*boundary,terrain,reach)) ++out.stages.boundaryCorrections;
-        auto pins=anchors(sheet,support,modes);
-        ++out.stages.triangulations;
-        auto mesh=refine(*boundary,pins,cfg,&terrain);
-        if(cancel.stop_requested()) return {};
-        if(!mesh) return fail(first.curve,first.first.position,"incompatible surface constraints");
-        auto check=clearTerrain(*mesh,terrain);
+        const auto& start=sweep.sections[out.sheets[i].sections.front()];
+        auto check=clearTerrain(out.meshes[i],terrain);
         if(check.status!=Status::clear) {
             const char* why=check.status==Status::missingGround?"incomplete ground coverage":
                 check.status==Status::boundary?"boundary terrain conflict":
                 check.status==Status::conflict?"fixed height intersects ground":"surface solve failed";
-            return fail(first.curve,check.point,why);
+            return fail(start.curve,check.point,why);
         }
-        out.meshes.push_back(std::move(*mesh));
     }
+    next.solved=std::make_shared<const Meshes>(out.meshes);
     return out;
+}
+
+size_t SurfaceStages::retainedBytes() const {
+    size_t n=sizeof(*this);
+    auto add=[&](const auto& v){n+=v.capacity()*sizeof(*v.data());};
+    auto nested=[&](const auto& rows){add(rows);for(const auto& row:rows) add(row);};
+    auto paths=[&](const auto& ways) {
+        add(ways);
+        for(const auto& way:ways) {
+            add(way.stations);
+            const auto& a=way.source;
+            n+=a.kind.capacity()+a.subclass.capacity()+a.surface.capacity()+a.access.capacity()+a.service.capacity();
+        }
+    };
+    auto sweep=[&](const Sweep& s){add(s.sections);add(s.hits);};
+    auto groups=[&](const auto& list){add(list);for(const auto& g:list) add(g.hits);};
+    if(elevated) paths(*elevated);
+    if(contacts) {
+        n+=sizeof(*contacts);
+        paths(contacts->branches);
+        sweep(contacts->tested);
+        sweep(contacts->branchTest);
+        groups(contacts->original);
+        groups(contacts->refitted);
+        add(contacts->turnouts);
+        add(contacts->frames.frames);
+        nested(contacts->frames.runs);
+        nested(contacts->heights);
+    }
+    if(resolved) {
+        n+=sizeof(*resolved);
+        paths(resolved->curves);
+        sweep(resolved->tested);
+        sweep(resolved->resolved);
+        groups(resolved->contacts);
+        add(resolved->turnouts);
+    }
+    if(boundaries) {
+        add(*boundaries);
+        for(const auto& b:*boundaries) {nested(b.elevations);add(b.pins);}
+    }
+    for(const auto& meshes:{topology,solved}) if(meshes) {
+        add(*meshes);
+        for(const auto& m:*meshes) {
+            add(m.vertices);add(m.faces);add(m.fixed);add(m.boundary);add(m.normals);
+        }
+    }
+    if(growth) {
+        n+=sizeof(*growth);
+        nested(growth->patches);
+        for(const auto& row:growth->patches) for(const auto& patch:row) add(patch.ring);
+    }
+    for(const auto& sheets:{sharp,rounded}) if(sheets) {
+        add(*sheets);
+        for(const auto& sheet:*sheets) {
+            add(sheet.sections);
+            add(sheet.joins);
+            for(const auto* contour:{&sheet.sharp,&sheet.rounded}) {
+                nested(contour->loops);
+                nested(contour->edges);
+                for(const auto& ring:contour->edges) for(const auto& edge:ring) add(edge.sections);
+            }
+        }
+    }
+    return n;
 }
 }
