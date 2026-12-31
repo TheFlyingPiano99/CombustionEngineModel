@@ -1,6 +1,5 @@
 #pragma once
-#include <raylib.h>
-#include <raymath.h>
+#include "ui/primitives.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>

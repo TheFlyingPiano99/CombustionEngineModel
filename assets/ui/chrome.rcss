@@ -1,0 +1,60 @@
+#menu { width: 100%; height: 100%; text-align: center; background-color: #152326f6; }
+#frame { position: absolute; top: 21px; bottom: 21px; left: 21px; right: 21px; border: 1px #bc9765; }
+#masthead { position: absolute; top: 17%; width: 100%; font-size: 44px; line-height: 48px; }
+.emblem { position: relative; margin: 0px auto 16px auto; width: 32px; height: 32px; border: 2px #ceaa75; border-radius: 18px; }
+.crossbar { position: absolute; left: -16px; top: 15px; width: 64px; height: 2px; background-color: #ceaa75; }
+.hub { position: absolute; left: 12px; top: 12px; width: 8px; height: 8px; border-radius: 4px; background-color: #fff3cc; }
+#subtitle { margin: 20px auto; width: 540px; border-top: 1px #bc9765; font-size: 17px; color: #bcbfb4; }
+#choices { position: absolute; top: 54%; width: 100%; }
+#choices .key { width: 276px; line-height: 44px; margin: 0px auto 14px auto; font-size: 18px; }
+#choices #exit { line-height: 38px; font-size: 16px; }
+#loading { margin-top: 26px; font-size: 14px; color: #bcbfb4; }
+#rail { width: 220px; height: 3px; margin: 9px auto; background-color: #556264; }
+#progress { height: 100%; background-color: #d3ac75; }
+#footer { position: absolute; bottom: 44px; width: 100%; color: #bcbfb4; font-size: 13px; line-height: 26px; }
+.resume, .paused .initial { display: none; }
+.paused .resume { display: block; }
+
+.key { text-align: center; background-color: #303d40; border: 1px #949b91; line-height: 32px; }
+.key.selected { color: #ffe1a4; background-color: #485554; border-color: #d4ac71; }
+.key:hover { background-color: #756047; border-color: #ebc78e; }
+.key.disabled { color: #858a84; background-color: #202729; border-color: #454b49; }
+#left, #right, #history { position: absolute; top: 18px; display: flex; }
+#left { left: 18px; }
+#right, #history { right: 18px; }
+#history { top: 60px; }
+#stations, #settings { display: flex; }
+#tools .key { padding: 0px 10px; margin-left: 6px; white-space: nowrap; }
+#testing { color: #e6bf87; line-height: 34px; margin-left: 8px; }
+#incomplete { position: absolute; left: 18px; top: 60px; background-color: #202729; color: #e6bf87; padding: 8px; font-size: 14px; }
+#bay { position: absolute; right: 20px; bottom: 58px; }
+#left.hidden, #history.hidden, #settings.hidden, #stations.hidden { display: none; }
+
+#shade { background-color: #080e127d; }
+#garage {
+    position: absolute; left: 50%; top: 50%; margin: -222px 0px 0px -260px;
+    background-color: #1e282c; border: 2px #bc9765; width: 476px; height: 400px; padding: 20px;
+}
+.bay-title { font-size: 23px; margin-bottom: 10px; }
+.model { position: relative; text-align: left; padding-left: 10px; margin-bottom: 6px; line-height: 34px; }
+.description { position: absolute; left: 218px; font-size: 12px; color: #bcbfb4; }
+#model-list { margin-bottom: 20px; }
+.palette { position: relative; height: 50px; font-size: 13px; color: #e6bf87; }
+.paints { display: flex; position: absolute; top: 0px; right: 0px; }
+.paint { width: 32px; height: 28px; border: 3px #0d1619; margin-left: 8px; }
+.paint:hover { border-color: #eee5c9; }
+.paint.selected { border-color: #d4ac71; }
+#note, #failure { text-align: center; font-size: 14px; line-height: 30px; }
+#failure { color: #ffc97a; }
+#cancel, #order { position: absolute; bottom: 18px; line-height: 40px; }
+#cancel { left: 20px; width: 178px; }
+#order { right: 20px; width: 280px; }
+#capture {
+    position: absolute; left: 50%; margin-left: -316px; bottom: 22px;
+    background-color: #1d2426eb; border: 2px #bc9765; width: 600px; padding: 10px 14px;
+}
+#phase { font-size: 18px; line-height: 25px; }
+#setting { font-size: 14px; color: #bcbfb4; line-height: 25px; }
+#meter { width: 470px; height: 10px; background-color: #0c1010; }
+#completed { height: 100%; background-color: #bc9765; }
+#stop { position: absolute; right: 18px; top: 24px; width: 98px; }

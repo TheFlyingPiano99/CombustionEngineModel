@@ -1,7 +1,7 @@
 #pragma once
 #include <bit>
 #include <cstdint>
-#include <raymath.h>
+#include "common/geometry.hpp"
 
 struct EngineSceneVertex {
     Vector3 position;

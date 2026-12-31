@@ -1,0 +1,15 @@
+<rml>
+<head>
+    <link type="text/rcss" href="workshop.rcss"/>
+    <link type="text/rcss" href="dialogue.rcss"/>
+</head>
+<body>
+<div id="message" action="finish">
+    <div id="portrait"/>
+    <div id="speaker">ENGINEER</div>
+    <div id="speech"><div id="first"/><div id="second"/></div>
+    <div id="hint"><span class="typing">ENTER / REVEAL</span><span class="done">ENTER / CLOSE</span></div>
+    <div id="skip" action="skip"><span class="typing">SKIP</span><span class="done">CLOSE</span></div>
+</div>
+</body>
+</rml>

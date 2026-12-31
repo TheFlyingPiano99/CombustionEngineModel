@@ -1,0 +1,66 @@
+.plate { background-color: #505657; border-radius: 5px; }
+#header, #footer, #column, #gauges, #drive { position: absolute; left: 12px; right: 12px; }
+#header { top: 12px; height: 72px; }
+#nameplate {
+    position: absolute; left: 20px; top: 6px; width: 340px; line-height: 28px;
+    background-color: #cbab72; text-align: center; color: #141412; font-size: 20px;
+}
+#engine { height: 28px; overflow: hidden; white-space: nowrap; }
+#engine.long { font-size: 10px; }
+#previous, #next { position: absolute; top: 6px; width: 18px; line-height: 16px; font-size: 12px; background-color: #e7c78c; }
+#previous { left: 16px; }
+#next { right: 16px; }
+#previous:hover, #next:hover { background-color: #ffdd92; }
+#column { top: 96px; bottom: 64px; width: 380px; display: flex; flex-direction: column; }
+#column .plate { position: relative; }
+#tach { height: 42%; max-height: 300px; }
+#quadrant { flex: 1; margin: 12px 0px; }
+#switches { height: 116px; }
+#tach div, #drive div, #switches #starter, #switches #pause { position: absolute; }
+#gear { right: 16px; bottom: 14px; width: 76px; height: 20px; }
+#fuel { left: 14px; bottom: 14px; width: 78px; height: 20px; }
+#low { left: 22px; top: 22px; }
+#overspeed { left: 22px; top: 46px; }
+#lever-list, #magneto-list { position: absolute; display: flex; }
+#lever-list { top: 58px; bottom: 105px; left: 0px; right: 0px; min-height: 20px; }
+#magneto-list { top: 22px; height: 44px; left: 50px; right: 14px; }
+.cell { flex: 1; }
+.slot { position: relative; width: 12px; height: 100%; margin: auto; }
+#pitch { position: absolute; bottom: 8px; left: 10px; width: 360px; height: 44px; }
+#pitch div { position: absolute; top: 7px; width: 30px; height: 30px; }
+#pitch #governor { left: 8px; top: 6px; width: 70px; height: 32px; }
+#rpmDown { left: 84px; }
+#rpmUp { left: 183px; }
+#pitchDown { left: 225px; }
+#pitchUp { left: 324px; }
+#starter { left: 52px; bottom: 24px; }
+#pause { left: 300px; bottom: 24px; }
+#gauges { left: 404px; top: 96px; bottom: 120px; }
+#drive { left: 404px; bottom: 64px; height: 44px; }
+#drive > div { top: 50%; }
+#slow { left: 24px; }
+#blower { left: 170px; }
+#gearLamp { left: 316px; }
+#slip { left: 462px; }
+#footer {
+    bottom: 12px; height: 30px; padding: 5px 14px; background-color: #151714;
+    font-size: 9px; line-height: 15px; overflow: hidden;
+}
+
+/* Painted faces sit above the plates and pass input through to the controls. */
+instrument { pointer-events: none; }
+.face, #pages { left: 0px; top: 0px; width: 100%; height: 100%; }
+#pages { z-index: 1; }
+#counter { right: 20px; top: 20px; width: 0px; z-index: 2; }
+#levers { z-index: 3; }
+#tachometer { z-index: 4; }
+#ignition { z-index: 5; }
+#gauges { display: flex; flex-wrap: wrap; }
+[kind=gauge] { position: relative; width: 25%; height: 50%; z-index: 6; }
+#gauges.boosted [kind=gauge] { width: 20%; }
+#transmission { z-index: 7; }
+
+.slot .target { position: absolute; top: -14px; left: -30px; right: -30px; bottom: -14px; }
+#starter .target { position: absolute; left: -14px; top: -22px; width: 28px; height: 44px; }
+#drive .target { left: -11px; top: -11px; width: 128px; height: 22px; }
+#gauges.adaptive [kind=gauge] { height: auto; }

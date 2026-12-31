@@ -3,7 +3,7 @@
 #include "audio/dialogue_voice.hpp"
 #include "audio/radio_stream.hpp"
 
-#include <raylib.h>
+#include "audio/audio_file.hpp"
 #include <chrono>
 #include <fstream>
 #include <limits>
@@ -34,27 +34,6 @@ namespace workshop_radio {
             }
             std::ranges::sort(tracks);
             return tracks;
-        }
-
-        std::vector<std::int16_t> decode(const std::filesystem::path& path) {
-            std::ifstream input(path, std::ios::binary | std::ios::ate);
-            const auto size = static_cast<std::streamoff>(input.tellg());
-            if (size <= 0 || size > std::numeric_limits<int>::max()) return {};
-            std::vector<unsigned char> file(static_cast<std::size_t>(size));
-            input.seekg(0);
-            if (!input.read(reinterpret_cast<char*>(file.data()), size)) return {};
-            const auto ext = extensionOf(path);
-            struct TrackWave {
-                Wave wave;
-                ~TrackWave() { if (wave.data) UnloadWave(wave); }
-            } track{LoadWaveFromMemory(ext.c_str(), file.data(), static_cast<int>(file.size()))};
-            auto& wave = track.wave;
-            if (!wave.data || !wave.frameCount) return {};
-            WaveFormat(&wave, Receiver::sampleRate, 16, 1);
-            if (!wave.data || !wave.frameCount || wave.sampleRate != Receiver::sampleRate ||
-                wave.sampleSize != 16 || wave.channels != 1) return {};
-            const auto* pcm = static_cast<const std::int16_t*>(wave.data);
-            return {pcm, pcm + wave.frameCount};
         }
 
         // Overlap the last second with the first. Different loop lengths keep

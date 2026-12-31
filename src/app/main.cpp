@@ -33,7 +33,6 @@
 #include "app/workshop_session.hpp"
 #include "audio/master_volume.hpp"
 #include "workshop/test_stand.hpp"
-#ifdef ENGINE_VULKAN_VIEW
 #include "render/vulkan_engine_view.hpp"
 #include "app/flight_rig.hpp"
 #include "app/single_flight_rig.hpp"
@@ -41,10 +40,12 @@
 #include "audio/workshop_radio.hpp"
 #include "audio/radio_http.hpp"
 #include "world/planet_world.hpp"
+#include "world/route_tile_curve.hpp"
 #include "world/terrain_cache.hpp"
 #include "world/terrain_memory.hpp"
 #include "world/weather_service.hpp"
 #include <future>
+#include <thread>
 
 namespace {
     using workshop_radio::downloadLimited;
@@ -53,9 +54,10 @@ namespace {
         return downloadLimited(url,body,2*1024*1024);
     }
 
-    bool downloadVectorTile(world::TileKey key,std::string& body,std::stop_token token={}) {
+    bool downloadVectorTile(world::TileKey key,std::string& body,std::stop_token token={},
+                            world::routes::Limits* limits=nullptr) {
         // Resolve the current snapshot from TileJSON, never a hard-coded release.
-        static const std::string prefix = [] {
+        static const auto provider = [] {
             // C++ retries a failed local-static initializer on the next
             // call, serializing every map worker behind it. During an
             // outage, share the failure too, so disk restores can proceed.
@@ -72,13 +74,15 @@ namespace {
             if (end == json.npos || end-start > 120 ||
                 json.find_first_not_of("0123456789_pt/", start+root.size()) != end)
                 throw std::runtime_error("Unknown map catalog");
-            return json.substr(start, end-start);
+            return std::pair{json.substr(start,end-start),world::routes::networkLimits(json)};
         }();
-        return downloadLimited(std::format("{}{}/{}/{}.pbf",prefix,key.zoom,key.x,key.y),body,world::maxVectorBytes,token)
+        if(limits) *limits=provider.second.value_or(world::routes::Limits{});
+        return downloadLimited(std::format("{}{}/{}/{}.pbf",provider.first,key.zoom,key.x,key.y),body,world::maxVectorBytes,token)
                && !token.stop_requested();
     }
 
-    bool decodeLocalMap(world::TileKey key,const std::string& body,world::MapData& out,bool online) {
+    bool decodeMapPayload(world::TileKey key,const std::string& body,world::MapData& out,bool online,
+                          world::TileBytes source,world::routes::Limits limits) {
         if(body.empty() || body.size()>world::maxVectorBytes) return false;
         if(key.zoom==world::StreamPolicy{}.localZoom-4) {
             out=world::decodeHorizon(key,body);
@@ -97,8 +101,12 @@ namespace {
             }();
             catalog=&runways;
         }
-        out = world::decodeMap(key,body,detail,catalog);
+        out = world::decodeMap(key,body,detail,catalog,false,std::move(source),limits,world::routes::projectTileCurve);
         return bool(out);
+    }
+
+    bool decodeLocalMap(world::TileKey key,const std::string& body,world::MapData& out,bool online) {
+        return decodeMapPayload(key,body,out,online,std::make_shared<const std::string>(body),{});
     }
 
     bool downloadMap(world::TileKey key,world::MapData& out) {
@@ -125,13 +133,16 @@ namespace {
     bool loadGround(world::TileKey key,world::SourcedTile<world::MapData>& out,
                     world::TerrainCache* fallback=nullptr,std::stop_token token={}) {
         const bool local=key.zoom==world::TerrainCache::zoom-2 || key.zoom==world::TerrainCache::zoom-1;
+        world::routes::Limits limits;
         std::string bytes;
         if(fallback) {
             if(!local) return false;
             bytes=fallback->read(key);
-        } else if(!downloadVectorTile(key,bytes,token)) return false;
-        if(!decodeLocalMap(key,bytes,out.decoded,!fallback)) return false;
-        if(local && !fallback) out.online=std::make_shared<const std::string>(std::move(bytes));
+        } else if(!downloadVectorTile(key,bytes,token,&limits)) return false;
+        if(!local) return decodeMapPayload(key,bytes,out.decoded,!fallback,{},limits);
+        auto source=std::make_shared<const std::string>(std::move(bytes));
+        if(!decodeMapPayload(key,*source,out.decoded,!fallback,source,limits)) return false;
+        if(!fallback) out.online=std::move(source);
         return true;
     }
 
@@ -330,7 +341,6 @@ namespace {
         return terrain.get() && airports.get() && depths.get() && skyline.get() && validWeather ? 0 : 1;
     }
 }
-#endif
 
 
 namespace {
@@ -381,13 +391,17 @@ namespace {
 
     /*
         The test stand's air for an engine: its propeller, its stand, the engineer standing beside it and the
-        engine's own shell and radiators. Couples the engine's propeller to it.
+        engine's own shell and radiators. A parked stand can prepare this before coupling its propeller.
     */
-    std::unique_ptr<CFD_simulation> createAirflow(const EngineProfile& profile, Engine& engine) {
-        auto airflow = std::make_unique<CFD_simulation>(test_stand::airflowSettings(
+    std::unique_ptr<CFD_simulation> buildAirflow(const EngineProfile& profile, const Engine& engine) {
+        return std::make_unique<CFD_simulation>(test_stand::airflowSettings(
             profile.model, profile.propeller.diameter_m,
             test_stand::makeEngineer(profile.model, profile.propeller.diameter_m), *engine.getEngineLayout(), {},
             profile.propeller.spinner, profile.hubX_m, profile.propeller.hubGeometry()));
+    }
+
+    std::unique_ptr<CFD_simulation> createAirflow(const EngineProfile& profile, Engine& engine) {
+        auto airflow=buildAirflow(profile,engine);
         engine.setPropellerAirflowCoupling(airflow->getCoupling());
         return airflow;
     }
@@ -555,7 +569,6 @@ struct AvatarOptions {
     bool liveEntry = false;
     bool checkRecovery = false;
     bool measureLive = false,standOnly = false;
-    bool limitRoadSlope = false;
     std::filesystem::path avatar;
     std::optional<bool> clothSkirt;
     std::size_t engine = 0;   // index into engine_document::stockNames
@@ -579,7 +592,6 @@ AvatarOptions parseAvatarOptions(int argc, char** argv) {
                 for (auto name : names) std::fprintf(stderr, " %s", name.data());
                 std::fprintf(stderr, "\n");
             }
-#ifdef ENGINE_VULKAN_VIEW
         } else if (argument == "--check-road-host") {
             options.checkRoadHost = true;
         } else if (argument == "--visible-benchmark") {
@@ -597,13 +609,8 @@ AvatarOptions parseAvatarOptions(int argc, char** argv) {
             options.standOnly = argument == "--measure-live-stand";
             options.measureLive = options.standOnly || argument == "--measure-live-road";
             options.liveEntry = options.checkRecovery || argument == "--engine-road-live" || argument == "--measure-live-road";
-#endif
         } else if (argument == "--debug-fps") {
             options.debugFps = true;
-        } else if (argument == "--limit-road-slope") {
-            options.limitRoadSlope = true;
-        } else if (argument == "--no-limit-road-slope") {
-            options.limitRoadSlope = false;
         } else if (argument == "--cloth-skirt") {
             options.clothSkirt = true;
         } else if (argument == "--no-cloth-skirt") {
@@ -613,7 +620,7 @@ AvatarOptions parseAvatarOptions(int argc, char** argv) {
         } else {
             std::fprintf(stderr,
                          "Unknown option %s (use --avatar <file.vrm>, --engine <stock XML stem>, --cloth-skirt, "
-                         "--no-cloth-skirt, --limit-road-slope, --no-limit-road-slope, --debug-fps)\n",
+                         "--no-cloth-skirt, --debug-fps)\n",
                          argument.c_str());
         }
     }
@@ -628,7 +635,7 @@ AvatarOptions parseAvatarOptions(int argc, char** argv) {
 }  // namespace
 
 namespace {
-// Raylib's dashboard font only has ASCII glyphs: a title in another script falls back to the file name.
+// The console stencil font only has ASCII glyphs, so a title in another script falls back to the file name.
 std::string displayName(const std::string& title, const std::filesystem::path& file) {
     const auto ascii = [](const std::string& text) {
         std::string result;
@@ -697,7 +704,6 @@ int main(int argc, char** argv) {
             return 0;
         }
 #endif
-#ifdef ENGINE_VULKAN_VIEW
         if (argc == 2 && std::string_view(argv[1]).starts_with("--engine-flight-rig")) {
             const auto dir = engine_paths::resources() / "engines";
             const std::string_view mode(argv[1]);
@@ -715,7 +721,6 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--check-world-data") return checkWorldData();
         if (argc == 2 && std::string_view(argv[1]) == "--check-terrain-cache")
             return std::async(std::launch::async,checkTerrainCache).get();
-#endif
         std::error_code pathError;
         const auto& resources = engine_paths::resources();
         const auto userData = engine_paths::data();
@@ -729,7 +734,6 @@ int main(int argc, char** argv) {
             return 0;
         }
         [[maybe_unused]] const auto avatarOptions = parseAvatarOptions(argc, argv);
-#ifdef ENGINE_VULKAN_VIEW
         if (avatarOptions.checkRoadHost) {
             // Exercise the same cold installation in a hidden window, before starting any world streams.
             VulkanEngineView view(avatarOptions.avatar, avatarOptions.clothSkirt,
@@ -749,11 +753,8 @@ int main(int argc, char** argv) {
             }
             return 0;
         }
-#endif
         std::filesystem::create_directories(config, pathError);
-#ifdef ENGINE_VULKAN_VIEW
         std::filesystem::create_directories(userData / "avatars", pathError);
-#endif
         const auto stockEngine = [&](std::size_t index) {
             return engine_document::loadStock(resources / "engines", index);
         };
@@ -780,11 +781,9 @@ int main(int argc, char** argv) {
             if(!engine.predictiveInstalled()) throw std::logic_error("Cannot run an unassembled engine");
             const bool mountedV12=active.profile.layout.cylinders.size()==12;
             void (*prepare)()=nullptr;
-#ifdef ENGINE_VULKAN_VIEW
             if(mountedV12) prepare=[] {
                 std::fprintf(stderr,"[stand] above_normal=%d\n",int(performance::prioritizeWorker()));
             };
-#endif
             // The measured V12 must carry all real-time demand. The live
             // driving host still bounds catch-up when the stand is in the background.
             engine.startWorkThread(float(engine.getWorkTimeStepLimit_s()),.020f,
@@ -813,7 +812,6 @@ int main(int argc, char** argv) {
         audio.setTipVortexSoundEnabled(preferences.tipVortex);
         audio.setPropwashSoundEnabled(preferences.propwash);
         std::string status = audio.isPlaybackAvailable() ? "" : "No audio output device available, running silently";
-#ifdef ENGINE_VULKAN_VIEW
         workshop_radio::Player radio(userData / "music");
         // Chart and current workers belong to the view. Join them and the
         // terrain streams, before draining the shared disk cache.
@@ -821,7 +819,6 @@ int main(int argc, char** argv) {
         auto engineView = std::make_unique<VulkanEngineView>(avatarOptions.avatar, avatarOptions.clothSkirt,
             resources / "engines" / "canal-launch.xml", baseline,
             !avatarOptions.standOnly,avatarOptions.visibleBenchmark);
-        engineView->setRoadSlopeLimit(avatarOptions.limitRoadSlope);
         if (avatarOptions.liveEntry) engineView->testLiveTruckEntry(avatarOptions.checkRecovery);
         engineView->setChartSource([&terrainCache](auto k,auto& out) {
             try {
@@ -890,6 +887,9 @@ int main(int argc, char** argv) {
         std::vector<world::TileKey> depthKeys;
         world::DepthWindow depthWindow{};
         std::vector<world::TileKey> mapKeys;
+        std::vector<world::TileKey> routeKeys;
+        world::routes::Limits routeLimits;
+        bool routeLimitsChanged=false;
         world::MapWindow mapWindow{};
         world::MapWindow buildingWindow{};
         world::HorizonWindow horizonWindow{};
@@ -900,15 +900,28 @@ int main(int argc, char** argv) {
         world::Geodetic lastPoll{};
         double lastHeight=0;
         bool wasSpace=false,wasFast=false;
+        std::uint64_t preloadId=0;
+        world::residency::Destination preload(std::nullopt);
+        std::unique_ptr<world::residency::ArrivalWindow> arrivalWindow;
         // Stream the actual waterfront during the main menu as well as play.
         const auto streamTerrain = [&] {
             const auto view=engineView->streamingView();
-            const auto eye=view.center;
+            const auto eye=view.separateArrival ? view.center : view.preloadCamera.eye;
             const auto ahead=view.ahead;
             const double terrainDistance_m=view.distance_m;
             const bool space=view.space;
             const bool fast=!space && ahead && tilePlanner.fastFlight(eye,view.speed_m_s,wasFast);
-            const bool modeChanged=space!=wasSpace || fast!=wasFast || !planned;
+            const bool retarget=preloadId!=view.travelId || bool(arrivalWindow)!=view.separateArrival;
+            const bool modeChanged=space!=wasSpace || fast!=wasFast || retarget || !planned;
+            if(retarget) {
+                preloadId=view.travelId;
+                preload=world::residency::Destination(view.destination);
+                arrivalWindow.reset();
+                if(view.separateArrival) {
+                    preload.planArrival(tilePlanner,view.preloadCamera.eye,view.buildingRange_m);
+                    arrivalWindow=std::make_unique<world::residency::ArrivalWindow>();
+                }
+            }
             const auto frameTime=std::chrono::steady_clock::now();
             // Fast flight, teleports and returns from orbit bypass batching.
             if(frameTime<nextPoll && !modeChanged &&
@@ -931,7 +944,7 @@ int main(int argc, char** argv) {
                 } else if(const auto mib=gui.frameMonitor.stats().residentMiB)
                     footprint=world::TileMemory::Bytes(*mib*1024*1024);
             }
-            tileMemory->observe(view.camera,footprint);
+            tileMemory->observe(view.preloadCamera,footprint);
             if(retry && gui.frameMonitor.debug) {
                 const auto stats=tileMemory->stats();
                 constexpr double mib=1024.*1024.;
@@ -941,7 +954,7 @@ int main(int argc, char** argv) {
             }
             if((jump || modeChanged || frameTime>=nextAerial) && (view.aerialAltitude_m>0 || !aerialKeys.empty())) {
                 nextAerial=frameTime+std::chrono::milliseconds(200);
-                auto keys=world::aerialPlan(eye,view.aerialAltitude_m);
+                auto keys=world::aerialPlan(view.center,view.aerialAltitude_m);
                 if(keys!=aerialKeys) {
                     globe.retarget(keys);
                     for(auto& tile:aerial)
@@ -957,7 +970,7 @@ int main(int argc, char** argv) {
                 tilePlanner.streamTiles(eye,std::min(localRadius,terrainDistance_m),ahead);
             const float range=view.buildingRange_m;
             const bool roofs=range>0 && !space;
-            const bool replan=modeChanged || visibleTerrain!=previousVisibleTerrain;
+            const bool replan=modeChanged || visibleTerrain!=previousVisibleTerrain || (retry && view.destination);
             const auto transit=fast && replan ? tilePlanner.transitTiles(eye,*ahead) : world::TileStreamPlanner::Transit{};
             if(replan) {
                 planned=true;
@@ -980,13 +993,36 @@ int main(int argc, char** argv) {
                     const auto it=std::find(priority.begin()+2,priority.end(),broad);
                     if(it!=priority.end()) std::rotate(priority.begin()+2,it,it+1);
                 }
-                elevationTiles.retarget(priority);
+                elevationTiles.retarget(priority,{},preload.heights);
             }
-            const bool mapChanged=replan || range!=plannedRange || roofs!=plannedRoofs;
+            auto readyElevations=elevationTiles.collect(elevationKeys);
+            for(auto& [key,data]:readyElevations)
+                engineView->setElevationTile(std::move(data.decoded));
+            bool routesChanged=false;
+            if(replan || routeLimitsChanged || !readyElevations.empty()) {
+                routeLimitsChanged=false;
+                std::vector<world::routes::Area> areas;
+                for(auto key:visibleTerrain) if(key.zoom==world::routes::elevationZoom) {
+                    if(auto terrain=elevationTiles.get(key,true))
+                        areas.push_back({key,terrain->decoded});
+                }
+                auto next=world::routes::requests(areas,routeLimits);
+                routesChanged=next!=routeKeys;
+                routeKeys=std::move(next);
+            }
+            const bool mapChanged=replan || routesChanged || range!=plannedRange || roofs!=plannedRoofs;
             if (mapChanged) {
                 plannedRange=range;
                 plannedRoofs=roofs;
                 auto plan=world::planMaps(visibleTerrain,eye,ahead,range,roofs);
+                // Building/airport consumers can request shared PBFs independently.
+                // Only add route demand after delivery of its fine elevation.
+                for(auto key:routeKeys) {
+                    if(key.zoom!=world::routes::generalZoom+1 ||
+                       std::ranges::find(plan.local,key)!=plan.local.end()) continue;
+                    plan.local.push_back(key);
+                    std::erase(plan.skyline,key);
+                }
                 mapKeys=std::move(plan.local);
                 if(fast) world::residency::prioritize(mapKeys,transit.ground);
                 depthKeys.clear();
@@ -994,10 +1030,10 @@ int main(int argc, char** argv) {
                     const auto parent=world::DepthTile::parent(key);
                     if(std::ranges::find(depthKeys,parent)==depthKeys.end()) depthKeys.push_back(parent);
                 }
-                depths.retarget(depthKeys);
+                depths.retarget(depthKeys,{},preload.depths);
                 for(auto& d:depthWindow)
                     if(d && std::ranges::find(depthKeys,d->key)==depthKeys.end()) d.reset();
-                skylineKeys=world::residency::handoff(maps,outlines,mapKeys,plan.skyline,skyline);
+                skylineKeys=world::residency::handoff(maps,outlines,mapKeys,plan.skyline,skyline,preload.ground,preload.skyline);
                 nextOutlines={};
                 const auto local=[&](auto key){return std::ranges::find(mapKeys,key)!=mapKeys.end();};
                 for(auto* window:{&mapWindow,&buildingWindow,&horizonWindow})
@@ -1015,6 +1051,11 @@ int main(int argc, char** argv) {
             auto readyMaps=maps.collect(mapKeys);
             for (auto& [key,loaded] : readyMaps) {
                 auto& tile=loaded.decoded;
+                if(loaded.online && tile && (routeLimits.road!=tile->routeLimits.road ||
+                                            routeLimits.rail!=tile->routeLimits.rail)) {
+                    routeLimits=tile->routeLimits;
+                    routeLimitsChanged=true;
+                }
                 if(key.zoom==tilePlanner.settings().localZoom-4) {
                     horizonWindow[world::horizonSlot(key)]=std::move(tile);
                     continue;
@@ -1033,11 +1074,16 @@ int main(int argc, char** argv) {
                     world::footprintSlot(skyline,key)=std::move(tile);
             }
             engineView->setMapWindow(mapWindow,buildingWindow,horizonWindow,skyline);
+            if(arrivalWindow) {
+                preload.collect(*arrivalWindow,elevationTiles,maps,depths,outlines);
+                engineView->setArrivalWindow(preloadId,preload.heights,*arrivalWindow);
+            }
             // Only transfer immutable handles here, including during play.
             const bool menu = engineView->inMainMenu();
-            auto readyElevations=elevationTiles.collect(elevationKeys);
-            for(auto& [key,data]:readyElevations)
-                engineView->setElevationTile(std::move(data.decoded));
+            if(view.destination) {
+                if(auto height=preload.elevation(*view.destination,elevationTiles))
+                    engineView->destinationElevation(*height);
+            }
             // A stationary, complete window needs no per-frame cache work.
             // The one-second retry covers motion within the same tile plan
             // and submissions deferred by a saturated disk queue.
@@ -1056,6 +1102,35 @@ int main(int argc, char** argv) {
         const auto radioPath = [&](std::size_t site) {
             return config / ("radio-" + std::string(world::workshopLocation(site).id) + ".cfg");
         };
+        // A cancelled or superseded flight must never start a worker on a
+        // parked engine or change the departure stand. Only read parked state
+        // here. All swaps and coupling changes stay on the application thread.
+        struct PreparedStand {
+            std::unique_ptr<workshops::Stand> fresh;
+            std::unique_ptr<CFD_simulation> flow;
+        };
+        const auto prepareStand=[&](std::size_t next,double period) {
+            PreparedStand result;
+            const auto* stand=parked[next].get();
+            if(!stand) {
+                const auto id=workshops::defaultEngine(avatarOptions.engine,next);
+                auto receiver=workshops::Radio::preset(next);
+                if(std::filesystem::exists(radioPath(next)))
+                    receiver=workshops::Radio::from(AudioPreferences::load(radioPath(next)));
+                auto& fresh=result.fresh;
+                fresh=std::make_unique<workshops::Stand>(id,stockEngine(id),receiver);
+                fresh->engine=createEngine(fresh->profile,fresh->editor,period);
+                fresh->paused=fresh->engine.getEngineLayout()->incomplete;
+                stand=fresh.get();
+            }
+            result.flow=buildAirflow(stand->profile,stand->engine);
+            result.flow->setAtmosphere(stand->air);
+            return result;
+        };
+        std::optional<std::size_t> requestedStand;
+        std::size_t preparing=0;
+        std::future<PreparedStand> preparation;
+        std::jthread retiringAirflow;
         const auto saveAudio = [&] {
             if (baseline) return true;
             const auto site = engineView->workshopLocationIndex();
@@ -1095,9 +1170,6 @@ int main(int argc, char** argv) {
                 currentAvatar = std::filesystem::weakly_canonical(startAvatar, error);
             }
         }
-#else
-        const auto saveAudio = [&] { return preferences.save(preferencesPath); };
-#endif
 
         // The engine is fully assembled: from here on it runs in real time on its own work thread.
         if (baseline) {
@@ -1117,9 +1189,7 @@ int main(int argc, char** argv) {
         const bool interactiveAudio=!baseline || avatarOptions.liveEntry || avatarOptions.measureLive;
         audio.setLiveContinuity(interactiveAudio && !paused);
         audio.start(engine, samplePeriod_s, profile.exhaustPipes, profile.hubX_m);
-#ifdef ENGINE_VULKAN_VIEW
         bool resumeAfterMenu = false;
-#endif
         int starterSwitch = 0;
         bool overspeed = false;
         float overspeedRPM = 0;                       // crank speed averaged over the firing pulses
@@ -1129,12 +1199,10 @@ int main(int argc, char** argv) {
         auto& liveRadio = preferences.live;
         auto& radioLocation = preferences.location;
         auto& muted = preferences.muted;
-#ifdef ENGINE_VULKAN_VIEW
         {
             const auto location = engineView->workshopLocation();
             radioLocation = {location.latitude_deg, location.longitude_deg};
         }
-#endif
         double flowStartTime_s = 0;
         double flowStartMass_kg = 0;
         double flowStartFuel_kg = 0;
@@ -1145,13 +1213,16 @@ int main(int argc, char** argv) {
         data.manifoldPressure_kPa = data.exhaustTemperature_K = std::numeric_limits<float>::quiet_NaN();
         auto previousFrame = std::chrono::steady_clock::now();
 
-#ifdef ENGINE_VULKAN_VIEW
         auto baselineStart = previousFrame;
         const bool hangarTest = baseline && std::getenv("ENGINE_TEST_HANGAR_EXIT") != nullptr;
         cycle::ScenePlayback<float> scenePlayback;
         bool injectedStall = false, recoveringFromStall = false;
         const bool compareViews=baseline && std::getenv("ENGINE_TEST_WORKSHOP_COMPARE");
+        const bool inspectRoutes=compareViews && std::string_view(std::getenv("ENGINE_TEST_WORKSHOP_COMPARE"))=="routes";
         const bool aggregateOnly=compareViews && !avatarOptions.debugFps;
+        const bool waitForTraffic=compareViews && !inspectRoutes &&
+            std::string_view(std::getenv("ENGINE_TEST_WORKSHOP_COMPARE"))=="loaded";
+        std::optional<double> comparisonStart;
         struct Window { double seconds=0; unsigned frames=0; };
         std::array<Window,2> windows{};
         if (baseline) std::puts("baseline,wall_s,frame_ms,stand_sim_s,stand_skip_s,stand_backlog_s,"
@@ -1164,19 +1235,13 @@ int main(int argc, char** argv) {
             std::puts("live,wall_s,frame_id,deadline_miss,queue_ms,min_queue_ms,starvations,input_dispatch_ms,detail,"
                       "stand_tick_us,stand_scaled_steps,stand_changes,vehicle_bridged_samples");
         while (engineView->isOpen()) {
-#else
-        while (gui.isOpen()) {
-#endif
             const auto now = std::chrono::steady_clock::now();
             const float frameTime_s = std::chrono::duration<float>(now - previousFrame).count();
             previousFrame = now;
-#ifdef ENGINE_VULKAN_VIEW
             const double frameSimulation_s = engine.getSimulatedTime_s();
             const bool wasInMenu = engineView->inMainMenu();
-            // Only a jump during input invalidates deliveries. A floating
-            // origin change during rendering keeps the geographic window.
-            const auto priorOrigin = engineView->terrainOrigin();
-            const bool wasRemote = engineView->remoteFlight();
+            const auto deliveries=engineView->deliveryGeneration();
+            const bool wasGuided=engineView->guidedFlight();
             auto input = engineView->readControls(gui, engine.getMagnetoCount(),
                                                   engine.getCoolantState().has_value(), frameTime_s);
             if (!engineView->isOpen()) break;
@@ -1187,41 +1252,57 @@ int main(int argc, char** argv) {
             } else if (wasInMenu && !inMenu) {
                 input.togglePause = std::exchange(resumeAfterMenu, false);
             }
-#else
-            auto input = gui.readInput(engine.getMagnetoCount(), engine.getCoolantState().has_value());
-#endif
 
             // The console and desk are locked during a sweep. Preserve workshop
             // controls (camera, avatar, sound, radio); the test owns its air sample.
             if (capture.active()) input.atmosphere.reset();
             if (input.atmosphere) air = *input.atmosphere;
-#ifdef ENGINE_VULKAN_VIEW
             if (input.planetViewToggle) engineView->togglePlanetOverview();
             if (input.useRealTime || input.localTime) engineView->setLocalTime(input.localTime);
-            if (input.returnToWorkshop) engineView->teleportWorkshop(engineView->workshopLocationIndex());
+            const auto current=engineView->workshopLocationIndex();
+            if(wasGuided && !engineView->guidedFlight()) destination.clear();
+            std::optional<std::size_t> arrived;
             if (input.flyTo) {
+                requestedStand.reset();
                 engineView->flyTo(input.flyTo->location);
                 destination = input.flyTo->name;
-            }
-            if (input.workshopLocationChange) try {
-                const auto count = engineView->workshopLocationCount();
-                const auto current = std::ptrdiff_t(engineView->workshopLocationIndex());
-                const auto next = std::size_t((current + input.workshopLocationChange + std::ptrdiff_t(count)) %
-                                              std::ptrdiff_t(count));
-                // Validate the new stand before leaving the old one.
-                auto& arrival = parked[next];
-                if (!arrival) {
-                    const auto id = workshops::defaultEngine(avatarOptions.engine,next);
-                    auto receiver = workshops::Radio::preset(next);
-                    if (std::filesystem::exists(radioPath(next)))
-                        receiver = workshops::Radio::from(AudioPreferences::load(radioPath(next)));
-                    auto fresh = std::make_unique<workshops::Stand>(id,stockEngine(id),receiver);
-                    fresh->engine = createEngine(fresh->profile,fresh->editor,samplePeriod_s);
-                    fresh->paused = fresh->engine.getEngineLayout()->incomplete;
-                    arrival = std::move(fresh);
+            } else if(input.workshopLocationChange || input.returnToWorkshop) {
+                const auto index=world::workshopDestination(current,input.workshopLocationChange);
+                if(index==current && !engineView->planetOverview() && !engineView->standInBackground())
+                    engineView->teleportWorkshop(current);
+                else {
+                    const auto& site=world::workshopLocation(index);
+                    if(index!=current) requestedStand=index;
+                    else requestedStand.reset();
+                    engineView->flyTo(site.coordinate,index);
+                    destination=site.name;
                 }
-                auto nextAirflow = createAirflow(arrival->profile,arrival->engine);
-                nextAirflow->setAtmosphere(arrival->air);
+            } else arrived=engineView->advanceFlight(frameTime_s);
+            // Keep at most one preparation in flight. Discard stale work only
+            // when ready, since destroying a running async future would block input.
+            if(!engineView->guidedFlight() && !arrived) requestedStand.reset();
+            if(preparation.valid() && requestedStand!=preparing && arrived!=preparing &&
+               preparation.wait_for(std::chrono::seconds(0))==std::future_status::ready)
+                preparation={};
+            if(requestedStand && !arrived && !preparation.valid()) {
+                preparing=*requestedStand;
+                try {
+                    preparation=std::async(std::launch::async,prepareStand,preparing,samplePeriod_s);
+                } catch(const std::system_error&) {
+                    requestedStand.reset(); // Fall back to preparing at arrival.
+                }
+            }
+            // Only a presented arrival may transfer the stand, even if a menu
+            // selection was replaced or cancelled during the approach.
+            if(arrived && *arrived==current) engineView->teleportWorkshop(current);
+            else if(arrived) try {
+                const auto next=*arrived;
+                // Validate the new stand before leaving the old one.
+                auto ready=preparation.valid() && preparing==next ?
+                    preparation.get() : prepareStand(next,samplePeriod_s);
+                auto& arrival=parked[next];
+                if(ready.fresh) arrival=std::move(ready.fresh);
+                auto nextAirflow=std::move(ready.flow);
                 startExhaustRecording(arrival->engine,arrival->profile,samplePeriod_s);
                 active.drawing = gui.drawing();
                 active.radio = workshops::Radio::from(preferences);
@@ -1230,11 +1311,18 @@ int main(int argc, char** argv) {
                 // Never move an engine while a worker can still read it.
                 audio.stop();
                 if (!stopEngine(engine).empty()) failed=true;
-                airflow->stop();
                 engine.setPropellerAirflowCoupling(nullptr);
+                // The solver owns its remaining step and its detached coupling.
+                // Let it finish without holding up the listener or camera.
+                try {
+                    retiringAirflow=std::jthread([old=std::move(airflow)] { old->stop(); });
+                } catch(const std::system_error&) {
+                    // The captured solver's destructor joins it on launch failure.
+                }
                 std::swap(active,*arrival);
                 parked[current]=std::move(arrival);
                 airflow=std::move(nextAirflow);
+                engine.setPropellerAirflowCoupling(airflow->getCoupling());
                 active.radio.apply(preferences);
                 radioOn=preferences.powered;
                 engineView->restoreReceiver(radioOn,workshopPower,preferences.tuning);
@@ -1258,14 +1346,13 @@ int main(int argc, char** argv) {
                 data.manifoldPressure_kPa=data.exhaustTemperature_K=std::numeric_limits<float>::quiet_NaN();
                 status=engineView->workshopLocationName()+" / "+profile.name;
             } catch (const std::exception& error) {
-                input.workshopLocationChange=0;
+                destination.clear();
                 status=std::string("Workshop transfer failed: ")+error.what();
+                engineView->showTravelError(status);
             }
-            const auto origin = engineView->terrainOrigin();
-            if (!engineView->remoteFlight()) destination.clear();
-            if (input.workshopLocationChange || input.returnToWorkshop || input.flyTo ||
-                wasRemote != engineView->remoteFlight() ||
-                (wasRemote && (priorOrigin.latitude_deg!=origin.latitude_deg || priorOrigin.longitude_deg!=origin.longitude_deg))) {
+            if (!engineView->remoteFlight() && !engineView->guidedFlight()) destination.clear();
+            // A guided flight can rebase during input without discarding any geographic data.
+            if (deliveries!=engineView->deliveryGeneration()) {
                 weather.setLocation(engineView->terrainCenter());
                 engineView->setWeather({});
                 elevationTiles.resetDelivery();
@@ -1280,8 +1367,6 @@ int main(int argc, char** argv) {
                 previousVisibleTerrain.clear();
                 planned=false;
             }
-#endif
-#ifdef ENGINE_VULKAN_VIEW
             weather.follow(engineView->terrainCenter());
             const auto workshopListener = engineView->audioListener();
             audio.setListener(workshopListener);
@@ -1303,17 +1388,12 @@ int main(int argc, char** argv) {
             }
             // Exercise the first turn with startup geometry, then repeat with streamed scenery.
             if (!hangarTest || now-baselineStart >= std::chrono::seconds(8)) streamTerrain();
-#endif
             if (input.profileStep) profiles.cycle(input.profileStep);
             if (input.deleteProfile) profiles.eraseSelected();
             if (input.startProfile && paused && !failed) input.togglePause = true;
 
             const auto chooseFile = [&](bool save) {
-#ifdef ENGINE_VULKAN_VIEW
                 return engineView->chooseEngineFile(save);
-#else
-                return engine_document::chooseFile(save);
-#endif
             };
             if (input.saveEngine) {
                 try {
@@ -1442,7 +1522,6 @@ int main(int argc, char** argv) {
                 }
                 changed = true;
                 status = "Propeller configuration applied";
-#ifdef ENGINE_VULKAN_VIEW
                 if (input.fitToBoat) {
                     auto fitted = profile;
                     fitted.design = editor.getDesign();
@@ -1452,7 +1531,6 @@ int main(int argc, char** argv) {
                     engineView->fitBoat(fitted);
                     status = "Fitted to launch: " + fitted.name;
                 }
-#endif
             } catch (const std::exception& error) {
                 status = error.what();
             }
@@ -1463,14 +1541,10 @@ int main(int argc, char** argv) {
                 if (file) {
                     drawing.emplace(engine_document::loadDrawing(*file,input.inspectEngine));
                     if (auto* measured = std::get_if<engine_document::MeasuredAssembly>(&*drawing)) {
-#ifdef ENGINE_VULKAN_VIEW
                         const bool resume = !paused && !failed;
                         engineView->inspect(std::move(*measured), resume);
                         input.togglePause = resume;
                         file.reset();  // Leave the engine, drawing and its undo stack intact.
-#else
-                        throw std::invalid_argument("Measured drawings require the Vulkan drafting desk");
-#endif
                     }
                 }
                 if (!input.loadEngine || file) {
@@ -1509,10 +1583,8 @@ int main(int argc, char** argv) {
                         gui.clearHistory();
                         rebuild = true;
                     }
-#ifdef ENGINE_VULKAN_VIEW
                     engine.setWorkshopRadio(radioOn);
                     engine.setWorkshopPower(workshopPower);
-#endif
                     if (target) gui.restoreDrawing(profile.name, target->drawing);
                     paused = engine.getEngineLayout()->incomplete || (target && target->paused);
                     if (!paused) startEngine(engine);
@@ -1536,14 +1608,12 @@ int main(int argc, char** argv) {
                 status = std::string("Engine not changed: ") + error.what();
             }
             std::optional<engine_editor::DeleteEdit> deletion;
-#ifdef ENGINE_VULKAN_VIEW
             if (input.deleteSelection && !input.schematicSelection && !input.toolboxEdit && !input.editorStep
                     && !input.reset && !input.engineChange) {
                 editor.follow(*engine.getEngineLayout(), engineView->getSelection());
                 deletion = editor.deletion();
                 if (!deletion) status = "Select a component to delete";
             }
-#endif
             if (layoutEdit || input.toolboxEdit || deletion || restoreLayout) {
                 // Apply the new layout to both the engine and the test stand's airflow.
                 audio.stop();
@@ -1598,7 +1668,6 @@ int main(int argc, char** argv) {
             data.canUndo = history.target(-1) != nullptr;
             data.canRedo = history.target(1) != nullptr;
             data.incomplete = engine.getEngineLayout()->incomplete;
-#ifdef ENGINE_VULKAN_VIEW
             if (restoreLayout || layoutEdit || input.toolboxEdit || deletion || rebuild || input.reset || input.engineChange != 0) {
                 engineView->restoreSelection(editor.relocate(*engine.getEngineLayout()));
             }
@@ -1623,7 +1692,6 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-#endif
             if (input.togglePause && !failed && !data.incomplete) {
                 if (paused) {
                     startEngine(engine);
@@ -1730,9 +1798,7 @@ int main(int argc, char** argv) {
             data.hubX_m = profile.hubX_m;
             data.shaftStart_m = propeller_controls::shaftStart(profile);
             data.pullStarter = profile.starter && profile.starter->pullDuration_s > 0;
-#ifdef ENGINE_VULKAN_VIEW
             data.independentIgnition = !profile.electrical && !profile.inertiaStarter;
-#endif
             data.ranges = profile.ranges;
             // Expand only the displayed scale; the design's red arc and warning stay put.
             if (profile.propeller.variablePitch && data.ranges.governorMaximum_rpm > data.ranges.tachometerMaximum_rpm) {
@@ -1814,7 +1880,6 @@ int main(int argc, char** argv) {
             data.audio.buffer_ms = float(audio.getBufferLatency_s() * 1000);
             data.audio.sampleRate_kHz = float(audioSampleRates_Hz[audioRate.getLevel()] / 1000);
             data.audio.sampleRateReduced = audioRate.isReduced();
-#ifdef ENGINE_VULKAN_VIEW
             {
                 const auto location = engineView->terrainCenter();
                 const auto sun = engineView->solarPosition();
@@ -1843,7 +1908,6 @@ int main(int argc, char** argv) {
                 data.world.planetOverview = engineView->planetOverview();
                 data.world.freeCamera = engineView->inFreeCamera();
             }
-#endif
             data.starterSwitch = starterSwitch;
             data.overspeed = overspeed;
             data.slowCrank = engine.isCrankingDriveEngaged();
@@ -1873,7 +1937,6 @@ int main(int argc, char** argv) {
             }
             data.electrics.reset();
             data.instrumentBusPowered = true;
-#ifdef ENGINE_VULKAN_VIEW
             if (radioOn != engineView->isRadioOn() || workshopPower != engineView->workshopPower()) {
                 workshopPower = engineView->workshopPower();
                 if (!muted && radioOn != engineView->isRadioOn()) audio.switchClick(paused || failed);
@@ -1887,12 +1950,9 @@ int main(int argc, char** argv) {
             // Stands without an engine electrical system still have a
             // mains-powered workshop receiver. Modelled buses override it.
             float radioSupply = 1;
-#endif
             if (const auto electrics = engine.getElectricalStatus()) {
                 const auto parameters = engine.getElectricalParameters();
-#ifdef ENGINE_VULKAN_VIEW
                 radioSupply = electrics->radioVoltage_V / parameters.groundPowerVoltage_V;
-#endif
                 ElectricsReading reading{.gridPower_W = electrics->gridPower_W,
                                          .mains_A = electrics->primary_A,
                                          .winding_A = electrics->secondary_A,
@@ -1934,7 +1994,6 @@ int main(int argc, char** argv) {
             }
             data.exhaustPressureWave_kPa = audio.getRecentSamples();
             data.status = status;
-#ifdef ENGINE_VULKAN_VIEW
             engineView->setRadioReception(radioSupply, radio.message(), liveRadio, radio.directory(radioLocation));
             preferences.tuning = engineView->radioTuning();
             radio.update(radioOn, !engineView->inMainMenu(), engineView->getRadioFrequency_kHz(), radioSupply,
@@ -1966,22 +2025,37 @@ int main(int argc, char** argv) {
                 const double sampleWall = std::chrono::duration<double>(
                     std::chrono::steady_clock::now()-baselineStart).count();
                 const auto road = engineView->baselineFrame();
-                if((avatarOptions.checkRecovery || hangarTest) &&
+                if((avatarOptions.checkRecovery || hangarTest || inspectRoutes) &&
                    !road.driving && engineView->presentedFrames()==1) {
                     // Run the full scripted route even when the first draw compiles shaders.
-                    std::fprintf(stderr,"[%s] first frame %.3f s\n",hangarTest?"exit":"recovery",sampleWall);
+                    std::fprintf(stderr,"[%s] first frame %.3f s\n",hangarTest?"exit":inspectRoutes?"routes":"recovery",sampleWall);
                     previousFrame=baselineStart=std::chrono::steady_clock::now();
                     continue;
                 }
                 if(compareViews) {
+                    // Preserve all startup rows and their frame IDs. Only the
+                    // camera script and the two sample windows shift together.
+                    if(waitForTraffic && !comparisonStart) {
+                        engineView->resetComparisonCameraClock();
+                        if(road.traffic>=750) {
+                            comparisonStart=wall;
+                            std::fprintf(stderr,"[comparison-start] %.6f traffic=%zu\n",wall,road.traffic);
+                        } else if(wall>=180) {
+                            throw std::runtime_error("Workshop comparison did not reach 750 traffic residents");
+                        }
+                    }
+                    const double elapsed=wall-comparisonStart.value_or(waitForTraffic?wall:0.);
                     for(unsigned i=0;i<2;++i) {
                         const double begin=i ? 28. : 4.;
-                        if(wall>=begin && wall<begin+15.) {
+                        if(elapsed>=begin && elapsed<begin+15.) {
                             windows[i].seconds+=frameTime_s;
                             ++windows[i].frames;
                         }
                     }
-                    if(wall>=44) {
+                    // A cross-district replay includes the wider mesh and
+                    // its sliced GPU upload before the five camera views.
+                    const bool travel=inspectRoutes && std::getenv("ENGINE_TEST_ROUTE_TRAVEL");
+                    if(elapsed>=(travel?200:44)) {
                         for(unsigned i=0;i<2;++i) {
                             const auto& w=windows[i];
                             std::fprintf(stderr,"[comparison] %s frames=%u seconds=%.4f fps=%.3f\n",
@@ -2020,6 +2094,9 @@ int main(int argc, char** argv) {
                     if(sampleWall>=390 || failed) break;
                     continue;
                 }
+                // The comparison has its own duration above. The smoke
+                // test's artificial stall and 48 s cutoff would interrupt it.
+                if(compareViews && !failed) continue;
                 if (!injectedStall && wall>=(avatarOptions.liveEntry ? 3 : 44)) {
                     injectedStall=recoveringFromStall=true;
                     std::this_thread::sleep_for(std::chrono::milliseconds(150));
@@ -2031,10 +2108,6 @@ int main(int argc, char** argv) {
                     if(road.roadSim_s-road.resting_s>=3.0 || wall>=180 || failed) break;
                 } else if (wall>=(avatarOptions.liveEntry ? 32 : 48) || failed) break;
             }
-#else
-            gui.update(data, frameTime_s);
-            gui.draw(data);
-#endif
             // Save user choices, not the adaptive playback rate or transient stream state.
             preferences.ceiling = audioRate.getCeiling();
             preferences.buffer = audio.getBufferLatency_s();
@@ -2054,14 +2127,12 @@ int main(int argc, char** argv) {
             }
         }
 
-#ifdef ENGINE_VULKAN_VIEW
         if(baseline) {
             const auto stats=radio.exhaustStats();
             std::fprintf(stderr,"[vehicle-audio] 24000 Hz | fresh %llu | bridged %llu | overwritten %llu | unfilled %llu\n",
                 static_cast<unsigned long long>(stats.fresh),static_cast<unsigned long long>(stats.bridged),
                 static_cast<unsigned long long>(stats.dropped),static_cast<unsigned long long>(stats.missing));
         }
-#endif
         if (savePending && !saveAudio())
             std::fprintf(stderr, "Unable to save audio settings\n");
         audio.stop();
@@ -2072,7 +2143,6 @@ int main(int argc, char** argv) {
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "Error: %s\n", error.what());
-#ifdef ENGINE_VULKAN_VIEW
         // Windowed launches may have no console. Keep the last fatal C++
         // exception without making error reporting depend on writable storage.
         try {
@@ -2083,7 +2153,6 @@ int main(int argc, char** argv) {
                     <<" UTC: "<<error.what()<<'\n';
             }
         } catch(...) {}
-#endif
         return 1;
     }
     return 0;

@@ -1,6 +1,6 @@
 #pragma once
 #include "world/planet_world.hpp"
-#include <raymath.h>
+#include "common/geometry.hpp"
 
 namespace foliage {
 // Stable indices for the mesh batches, cutout atlas and shader palettes.

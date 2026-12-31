@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numbers>
-#include <raymath.h>
+#include "common/geometry.hpp"
 #include "world/celestial.hpp"
 
 namespace sky_light {

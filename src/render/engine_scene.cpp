@@ -2245,6 +2245,8 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     mark(&BuildTimes::setup);
     const auto setupEnd=last;
     buildTerrain(frameSeconds);
+    if(routeWorker || inspectNetwork) updateRoutes();
+    if(presentingRoutes) presentRoutes();
     mark(&BuildTimes::terrain);
     updateSlipway(state);
     advanceCrossings(frameSeconds);
@@ -2362,9 +2364,9 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     wakeRect={};
     // The wake texture and wave uniforms must belong to the same body.
     // A docked or unattended launch must not displace a driver's ford.
-    if(renderTruck && truck.driving && truck.water && !terrainMesh.empty())
+    if(renderTruck && truck.driving && truck.water && !terrainVertices().empty())
         buildWake(vertices,*truck.water,0);
-    else if(renderBoat && (boat.aboard || boat.adrift || boat.tow) && !terrainMesh.empty() &&
+    else if(renderBoat && (boat.aboard || boat.adrift || boat.tow) && !terrainVertices().empty() &&
             !boat.onLand && mappedWater(boatDatumX()+boat.x,boat.y).value_or(false)) buildWake(vertices,boat.water,boatDatumX());
     sortedGlassStart = vertices.size();
     vertices.insert(vertices.end(),truckGlass.begin(),truckGlass.end());
@@ -2808,7 +2810,7 @@ namespace {
 #include "render/native_terrain.inl"
 
 std::pair<uint32_t,uint32_t> EngineScene::shadowTerrain(float centerY,float reach) const {
-    if(terrainMesh.empty() || !terrainCells) return {};
+    if(terrainVertices().empty() || !terrainCells) return {};
     if(nativeTerrain) reach+=nativeTerrain->padding*terrainSpacing;
     const float y=centerY-gridCenter.y;
     const int first=std::clamp(int(std::floor(terrainIndex(y-reach))),0,terrainCells);
@@ -2833,7 +2835,7 @@ float EngineScene::terrainIndex(float offset) const {
 }
 
 float EngineScene::foundationDepth(const Instance& building) const {
-    if(terrainMesh.empty()) return 0;
+    if(terrainVertices().empty()) return 0;
     const auto p=building.positionAngle,s=building.sizeTint;
     const float c=std::abs(std::cos(p.w)),sn=std::abs(std::sin(p.w));
     const float rx=c*s.x+sn*s.y,ry=sn*s.x+c*s.y;
@@ -2845,7 +2847,7 @@ float EngineScene::foundationDepth(const Instance& building) const {
     float low=p.z;
     for(int y=bottom;y<=top;++y) for(int x=left;x<=right;++x) {
         const int i=y*terrainCells+x;
-        const auto* v=terrainMesh.data()+6*i;
+        const auto* v=terrainVertices().data()+6*i;
         low=std::min({low,v[0].position.z,v[1].position.z,v[2].position.z,v[5].position.z});
         if(nativeTerrain) low=std::min(low,nativeTerrain->cellFloor[i]);
     }
@@ -2902,7 +2904,7 @@ void fillTerrainGaps(std::vector<float>& grid,int side,float fallback) {
 } // namespace
 
 std::pair<size_t,size_t> EngineScene::terrainUpload(std::uint64_t uploaded) const {
-    if(uploaded<terrainFullRevision || !terrainSpline.active()) return {0,terrainMesh.size()};
+    if(uploaded<terrainFullRevision || !terrainSpline.active()) return {0,terrainVertices().size()};
     const size_t stride=6*terrainCells;
     if(uploaded+1==terrainGeneration && dirtyEndRow>dirtyFirstRow)
         return {stride*dirtyFirstRow,stride*(dirtyEndRow-dirtyFirstRow)};
@@ -2928,7 +2930,7 @@ void EngineScene::refreshLocalSurface() {
         const float shore=roadGrade->sample(mid+x,mid+y,h,[&](float a,float b){return interpolatedHeight(a,b);});
         z[j*n+i]=shore;
         if(!i || !j || i==n-1 || j==n-1 || waterSurface.mouthCut(k)<=0) continue;
-        auto* v=&terrainMesh[6*((mid+y)*terrainCells+mid+x)];
+        auto* v=&(*terrainStorage)[6*((mid+y)*terrainCells+mid+x)];
         if(v->position.z==shore || v->bedOffset()==0) continue;
         // A newly streamed bank can ease into its final grade. Re-evaluate
         // the other endpoint against the leveled channel first, then weld
@@ -2948,7 +2950,7 @@ void EngineScene::refreshLocalSurface() {
         if(incremental && z[k]==surfaceHeights[k] &&
            z[k-1]==surfaceHeights[k-1] && z[k+1]==surfaceHeights[k+1] &&
            z[k-n]==surfaceHeights[k-n] && z[k+n]==surfaceHeights[k+n]) continue;
-        auto* v=&terrainMesh[6*((mid+j-span)*terrainCells+mid+i-span)];
+        auto* v=&(*terrainStorage)[6*((mid+j-span)*terrainCells+mid+i-span)];
         const auto [left,right,down,up]=roadGrade->stencil((mid+j-span)*row+mid+i-span);
         // Use the displaced solid surface on both sides of the shoreline.
         const auto solid=[&](int a,int b) {
@@ -2975,6 +2977,122 @@ EngineScene::EngineScene(TerrainOnly) {}
 
 void EngineScene::enableTerrainWorker() {
     if(!terrainBack) terrainBack.reset(new EngineScene(TerrainOnly{}));
+}
+
+std::unique_ptr<EngineScene> EngineScene::createArrival(world::Geodetic target,
+                                                        std::optional<std::size_t> workshop) const {
+    auto next=std::unique_ptr<EngineScene>(new EngineScene(TerrainOnly{}));
+    next->terrainBase_m=terrainBase_m;
+    next->hall=hall;
+    next->lastRanges=next->objectRanges=objectRanges;
+    next->trafficForward=trafficForward;
+    next->trafficConeCos=trafficConeCos;
+    if(workshop) {
+        next->planetWorld.teleportTo(*workshop);
+    } else {
+        next->planetWorld.setLocation(getGlobalLocation());
+        next->sailingFrame=sailingFrame;
+        // A place search keeps the current sea datum. A workshop transfer
+        // instead calibrates its own dock from the incoming elevation tiles.
+        next->terrainReferenceSet=terrainReferenceSet;
+        next->terrainReference_m=terrainReference_m;
+        next->terrainSourceReference_m=terrainSourceReference_m;
+        next->coarseDockHeight=coarseDockHeight;
+        const auto p=next->terrainFrame().toLocal(target);
+        const float reach=std::max(cameraRadius(),std::min(buildingRadiusLimit(),objectRanges.buildingBudget()*unitsPerMeter));
+        if(std::hypot(p.east_m,p.north_m,p.up_m)*unitsPerMeter>=reach) {
+            target.height_m=0;
+            next->flightFrame.emplace(target);
+        }
+    }
+    target.height_m=0;
+    const auto p=next->terrainFrame().toLocal(target);
+    next->observer=meters(p.east_m,p.north_m,50);
+    next->renderWorkshop=!next->flightFrame && !next->sailingFrame && Vector3Length(next->observer)<=cameraRadius();
+    // Reserve a new revision range so old Vulkan buffers cannot look current
+    // when the destination's terrain and placement revisions move together.
+    next->terrainGeneration=terrainGeneration+(std::uint64_t{1}<<32);
+    next->routeEpoch=routeEpoch+1;
+    next->enableTerrainWorker();
+    next->setRouteParameters(routeParameters());
+    next->enableRouteStreaming({}, {}, true);
+    return next;
+}
+
+void EngineScene::prepareArrival(float seconds) {
+    if(!terrainCenter) return;
+    buildTerrain(seconds);
+    updateRoutes();
+}
+
+void EngineScene::adoptArrival(EngineScene& b) {
+    // Transfer only the destination's CPU state. Vehicles, controls, clocks,
+    // rendering and the listener remain owned by the live scene. The async
+    // terrain task refers to its heap-allocated back buffer, so move both.
+    changeFlightFrame(b.flightFrame);
+    using std::swap;
+    swap(terrainBack,b.terrainBack);
+    swap(terrainWork,b.terrainWork);
+    swap(terrainStop,b.terrainStop);
+    swap(terrainEpoch,b.terrainEpoch);
+    swap(submittedCenter,b.submittedCenter);
+    swap(terrainRetry,b.terrainRetry);
+    swap(terrainElapsed,b.terrainElapsed);
+    swap(blendElapsed,b.blendElapsed);
+    swap(terrainTiles,b.terrainTiles);
+    swap(sourceMaps,b.sourceMaps);
+    swap(sourceHorizon,b.sourceHorizon);
+    swap(mapWindow,b.mapWindow);
+    swap(horizonWindow,b.horizonWindow);
+    swap(buildingWindow,b.buildingWindow);
+    swap(skylineWindow,b.skylineWindow);
+    swap(depthWindow,b.depthWindow);
+    swap(terrainStorage,b.terrainStorage);
+    swap(nativeTerrain,b.nativeTerrain);
+    swap(terrainGrid,b.terrainGrid);
+    swap(surfaceHeights,b.surfaceHeights);
+    swap(terrainSpline,b.terrainSpline);
+    swap(waterSurface,b.waterSurface);
+    swap(roadGrade,b.roadGrade);
+    swap(trafficScenery,b.trafficScenery);
+    swap(trees,b.trees);
+    swap(treePatches,b.treePatches);
+    swap(grassCaches,b.grassCaches);
+    swap(houses,b.houses);
+    swap(towers,b.towers);
+    swap(buildingPatches,b.buildingPatches);
+    swap(roadSigns,b.roadSigns);
+    swap(crossingSites,b.crossingSites);
+    swap(routeWorker,b.routeWorker);
+    routeEpoch=b.routeEpoch;
+    routeInputRevision=b.routeInputRevision;
+    terrainFullRevision=terrainGeneration=b.terrainGeneration;
+    terrainCenter=b.terrainCenter;
+    terrainCells=b.terrainCells;
+    innerCells=b.innerCells;
+    middleCells=b.middleCells;
+    terrainSpacing=b.terrainSpacing;
+    outerSpacing=b.outerSpacing;
+    horizonSpacing=b.horizonSpacing;
+    gridCenter=b.gridCenter;
+    meshOrigin=b.meshOrigin;
+    tileWidth_m=b.tileWidth_m;
+    localRadius=b.localRadius;
+    terrainLod=b.terrainLod;
+    terrainAltitudeBand=b.terrainAltitudeBand;
+    terrainReferenceSet=b.terrainReferenceSet;
+    terrainReference_m=b.terrainReference_m;
+    terrainSourceReference_m=b.terrainSourceReference_m;
+    coarseDockHeight=b.coarseDockHeight;
+    generatedTrees_m=b.generatedTrees_m;
+    generatedBuildings_m=b.generatedBuildings_m;
+    renderWorkshop=b.renderWorkshop;
+    terrainMeshDirty=b.terrainMeshDirty;
+    buildingsDirty=b.buildingsDirty;
+    selectedTerrain=~std::uint64_t{};
+    flightShift=FlightShift::none;
+    preloadTarget.reset();
+    ++deliveryEpoch;
 }
 
 void EngineScene::carryTruck(float before) {
@@ -3018,11 +3136,11 @@ void EngineScene::submitTerrain(float elapsed,TerrainJob job) try {
     b.flightFrame=flightFrame;
     b.sailingFrame=sailingFrame;
     b.observer=observer;
+    b.preloadTarget=preloadTarget;
     b.renderWorkshop=renderWorkshop;
     b.hall=hall;
     b.localRadius=localRadius;
     b.terrainLod=terrainLod;
-    b.limitRoadSlope=limitRoadSlope;
     b.lastRanges=lastRanges;
     b.terrainTiles=terrainTiles;
     b.setMapWindow(sourceMaps,buildingWindow,sourceHorizon,skylineWindow);
@@ -3063,11 +3181,10 @@ void EngineScene::submitTerrain(float elapsed,TerrainJob job) try {
     b.terrainMeshDirty=true;
     terrainMeshDirty=buildingsDirty=false;
     std::shared_ptr<const std::vector<Instance>> forest;
-    if(job==TerrainJob::buildings && trafficRoads) forest=trees;
+    if(job==TerrainJob::buildings && trafficNetwork()) forest=trees;
     terrainWork=std::async(std::launch::async,[&b,elapsed,forest=std::move(forest)] {
-        if(b.terrainJob==TerrainJob::bridges) {
-            for(auto& batch:b.bridges) batch.clear();
-            b.buildBridges();
+        if(b.terrainJob==TerrainJob::furniture) {
+            b.buildRouteFurniture();
             return;
         }
         if(b.terrainJob==TerrainJob::buildings) {
@@ -3078,13 +3195,13 @@ void EngineScene::submitTerrain(float elapsed,TerrainJob job) try {
                 b.trafficScenery=forest ? b.buildTrafficScenery(*forest) : nullptr;
             return;
         }
-        b.terrainMesh.clear();
+        b.clearTerrainStorage();
         b.terrainSpline.advance(elapsed);
         b.waterSurface.advance(elapsed);
         b.buildTerrain(elapsed);
         if(b.terrainCancel.stop_requested()) return;
-        if(b.trafficRoads) b.trafficScenery=b.buildTrafficScenery(*b.trees);
-        if(b.terrainLod==0 && b.lastRanges.trees_m>0 && !b.terrainMesh.empty()) {
+        if(b.terrainLod==0) b.trafficScenery=b.buildTrafficScenery(*b.trees);
+        if(b.terrainLod==0 && b.lastRanges.trees_m>0 && !b.terrainVertices().empty()) {
             b.selectGrass({b.gridCenter.x,b.gridCenter.y,0},{},true);
             // Copy the multi-megabyte snapshot off the presentation thread.
             if(!b.terrainCancel.stop_requested()) b.readyGrass=b.grassCaches;
@@ -3156,21 +3273,10 @@ void EngineScene::publishTerrain() {
     barrierCenter.reset();
     if(b.terrainJob==TerrainJob::buildings) invalidateChangedBuildings(b);
     else selectedTerrain=~std::uint64_t{};
-    if(b.terrainJob==TerrainJob::bridges) {
+    if(b.terrainJob==TerrainJob::furniture) {
         trafficScenery.reset();
-        std::swap(bridges,b.bridges);
-        std::swap(tracks,b.tracks);
-        std::swap(streets,b.streets);
-        trafficRoads=std::move(b.trafficRoads);
-        if(!streets.lines.empty() || !b.streets.lines.empty()) {
-            gradeRoads();
-            gradeRailways();
-            ++terrainGeneration;
-        }
-        rampPaint.swap(b.rampPaint);
         roadSigns.swap(b.roadSigns);
         std::swap(crossingSites,b.crossingSites);
-        truckDecks.clear();
         barriers.clear();
         return;
     }
@@ -3184,7 +3290,7 @@ void EngineScene::publishTerrain() {
     // Install geometry, wheel contact data and supported scenery together.
     // The old vectors go back to the worker for storage reuse.
     const float before=groundHeight(truckPosition(),nullptr);
-    std::swap(terrainMesh,b.terrainMesh);
+    std::swap(terrainStorage,b.terrainStorage);
     nativeTerrain=std::move(b.nativeTerrain);
     std::swap(terrainGrid,b.terrainGrid);
     std::swap(surfaceHeights,b.surfaceHeights);
@@ -3199,11 +3305,6 @@ void EngineScene::publishTerrain() {
     std::swap(roadGrade,b.roadGrade);
     std::swap(trees,b.trees);
     std::swap(treePatches,b.treePatches);
-    std::swap(bridges,b.bridges);
-    std::swap(tracks,b.tracks);
-    std::swap(streets,b.streets);
-    trafficRoads=std::move(b.trafficRoads);
-    rampPaint.swap(b.rampPaint);
     roadSigns.swap(b.roadSigns);
     std::swap(crossingSites,b.crossingSites);
     grassCaches.swap(b.readyGrass);
@@ -3217,7 +3318,6 @@ void EngineScene::publishTerrain() {
     meshOrigin=b.meshOrigin;
     tileWidth_m=b.tileWidth_m;
     generatedTrees_m=b.generatedTrees_m;
-    truckDecks.clear();
     barriers.clear();
     terrainFullRevision=++terrainGeneration;
     carryTruck(before);
@@ -3253,7 +3353,8 @@ void EngineScene::buildTerrain(float frameSeconds) {
     }
     // A vertical ascent may not cross a single map tile. Refresh shoreline
     // cuts through their fade, not the terrain lattice on every camera frame.
-    const float h=std::abs(observer.z)/unitsPerMeter;
+    const auto preload=preloadPosition();
+    const float h=std::abs(preload.z)/unitsPerMeter;
     const float radius=localRadius/unitsPerMeter;
     const float fineRadius=terrainDetail.fine_m();
     const auto regional=terrain::Lod::regional(radius);
@@ -3265,7 +3366,7 @@ void EngineScene::buildTerrain(float frameSeconds) {
         terrainMeshDirty=true;
     }
     constexpr float snap=Patch::snap_m*unitsPerMeter;
-    const Vector2 centre{std::round(observer.x/snap)*snap,std::round(observer.y/snap)*snap};
+    const Vector2 centre{std::round(preload.x/snap)*snap,std::round(preload.y/snap)*snap};
     if(localPatch && (centre.x!=gridCenter.x || centre.y!=gridCenter.y)) terrainMeshDirty=true;
     if(terrainBack && flightShift!=FlightShift::none) terrainMeshDirty=true;
     if(terrainBack && (terrainMeshDirty || buildingsDirty)) {
@@ -3280,7 +3381,10 @@ void EngineScene::buildTerrain(float frameSeconds) {
         selectedTerrain=~std::uint64_t{};
     }
     buildingsDirty=false;
-    if((terrainSpline.moving() || waterSurface.moving()) && !terrainMesh.empty()) {
+    if((terrainSpline.moving() || waterSurface.moving()) && !terrainVertices().empty()) {
+        // A route job reads the published vertex buffer only while
+        // extracting its ground facets. Defer mutation during that lease.
+        if(terrainStorage.use_count()>1) {blendElapsed+=std::max(0.f,frameSeconds);return;}
         // Blend the streamed datum at a fixed budget, not once per present.
         // Keep contact, mesh and supported objects on the same blend tick.
         if(terrainBack && frameSeconds>=0) {
@@ -3309,7 +3413,7 @@ void EngineScene::buildTerrain(float frameSeconds) {
                     const int row=terrainCells+1;
                     for(int y=0;y<terrainCells;++y) for(int x=0;x<terrainCells;++x) {
                         const int i=y*row+x;
-                        auto* v=&terrainMesh[6*(y*terrainCells+x)];
+                        auto* v=&(*terrainStorage)[6*(y*terrainCells+x)];
                         for(int k:{i,i+1,i+row+1,i,i+row+1,i+row}) {
                             if(waterSurface.wet(k)) v->material.z=waterSurface.height(k)*unitsPerMeter;
                             ++v;
@@ -3321,8 +3425,6 @@ void EngineScene::buildTerrain(float frameSeconds) {
                 // retaining offsets for elevated parts without respawning it.
                 if(landMoved) {
                     barrierCenter.reset();
-                    gradeRoads();
-                    gradeRailways();
                     const auto lift=[&](std::span<Instance> items) {
                         for(auto& instance:items) {
                             auto& p=instance.positionAngle;
@@ -3346,24 +3448,14 @@ void EngineScene::buildTerrain(float frameSeconds) {
                         patch.updateBounds(*trees);
                     }
                 }
-                // Only re-grade bridges when the changing relief reaches
-                // a deck or ramp. A distant crossing can have many spans.
-                const bool regrade=landMoved && std::ranges::any_of(bridges[bridgeDeck],[&](const Instance& deck) {
-                    const auto& p=deck.positionAngle;
-                    const float x=(p.x-gridCenter.x)/terrainSpacing,y=(p.y-gridCenter.y)/terrainSpacing;
-                    if(std::max(std::abs(x),std::abs(y))>=innerCells) return false;
-                    return terrainSpline.sample(x,y,0,true)!=0;
-                });
-                if(waterMoved || regrade || (landMoved && !terrainSpline.moving())) {
-                    // Finding ramps and level crossings walks the complete
-                    // transport network. Never run that on a render tick.
+                if(landMoved && !terrainSpline.moving()) {
+                    // Re-seat crossing gates and signs after a terrain blend.
                     if(terrainBack) {
-                        submitTerrain(0,TerrainJob::bridges);
+                        submitTerrain(0,TerrainJob::furniture);
                         return;
                     }
-                    for(auto& batch:bridges) batch.clear();
                     barrierCenter.reset();
-                    buildBridges();
+                    buildRouteFurniture();
                 }
             }
         }
@@ -3377,19 +3469,13 @@ void EngineScene::buildTerrain(float frameSeconds) {
     buildingPatches.clear();
     houses.clear();
     towers.clear();
-    for(auto& batch:bridges) batch.clear();
-    rampPaint={};
     roadSigns.clear();
     crossingSites.clear();
-    tracks={};
-    streets={};
-    trafficRoads.reset();
     trafficScenery.reset();
-    truckDecks.clear();
     barriers.clear();
     barrierCenter.reset();
     terrainMeshDirty = false;
-    terrainMesh.clear();
+    clearTerrainStorage();
     terrainGrid.clear();
     if(!localPatch) {
         terrainSpline.clear();
@@ -3441,7 +3527,7 @@ void EngineScene::buildTerrain(float frameSeconds) {
     const auto previousMaps=mapWindow;
     mapWindow=sourceMaps;
     std::vector<Water::Sample> hydro(levelWater ? row*row : 0);
-    terrainMesh.reserve(6 * terrainCells * terrainCells);
+    (*terrainStorage).reserve(6 * terrainCells * terrainCells);
     // Until the dock detail arrives, use the parent at the same coordinate
     // instead of letting unordered tile arrival move the entire landscape.
     const float datum = terrainDatum_m();
@@ -3533,7 +3619,7 @@ void EngineScene::buildTerrain(float frameSeconds) {
         }
         // The native patch follows the ground footprint. Altitude and FPS
         // must not replace a resident measurement with a parent sample.
-        const float x=(gridCenter.x+dx-observer.x)/unitsPerMeter,y=(gridCenter.y+dy-observer.y)/unitsPerMeter;
+        const float x=(gridCenter.x+dx-preload.x)/unitsPerMeter,y=(gridCenter.y+dy-preload.y)/unitsPerMeter;
         float radial=std::hypot(x,y);
         if(localPatch && radial>fineRadius && std::max(std::abs(dx),std::abs(dy))<=innerSpan)
             radial=std::min(radial,terrain::coreDistance_m(dx/unitsPerMeter,dy/unitsPerMeter,0)
@@ -3723,7 +3809,7 @@ void EngineScene::buildTerrain(float frameSeconds) {
         return renderWorkshop && std::max(std::abs(p.x),std::abs(p.y))<40*unitsPerMeter;
     },{},unitsPerMeter,&terrainFrame(),gridCenter);
     if(terrainCancel.stop_requested()) return;
-    grade->findValleys(terrainGrid,limitRoadSlope);
+    grade->findValleys(terrainGrid,false);
     roadGrade=std::move(grade);
     // The local zoom can still be in transit LOD or viewed from several
     // kilometres up. Coarse triangles carry the map, never a bed cut.
@@ -3753,11 +3839,11 @@ void EngineScene::buildTerrain(float frameSeconds) {
         for (int x = 0; x < terrainCells; ++x) {
             const auto a = point(x,y), b = point(x+1,y), c = point(x+1,y+1), d = point(x,y+1);
             const int i = y*row+x;
-            auto vertex = terrainMesh.size();
-            quad(terrainMesh,a,b,c,d,{0,0,0,-8});
+            auto vertex = (*terrainStorage).size();
+            quad((*terrainStorage),a,b,c,d,{0,0,0,-8});
             for (int j : {i,i+1,i+row+1,i,i+row+1,i+row}) {
-                terrainMesh[vertex].part=parts[j];
-                terrainMesh[vertex++].material = {atlas[j].x,atlas[j].y,
+                (*terrainStorage)[vertex].part=parts[j];
+                (*terrainStorage)[vertex++].material = {atlas[j].x,atlas[j].y,
                     waterSurface.wet(j) ? waterSurface.height(j)*unitsPerMeter : noWaterPlane,
                     -8-std::min(depths[j],100.f)};
             }
@@ -3784,7 +3870,7 @@ void EngineScene::buildTerrain(float frameSeconds) {
         generatedTrees_m=lastRanges.trees_m;
         generatedBuildings_m=lastRanges.buildings_m;
         buildMapObjects();
-        if(!terrainCancel.stop_requested()) buildBridges();
+        if(!terrainCancel.stop_requested()) buildRouteFurniture();
     }
 }
 
@@ -3971,11 +4057,12 @@ void EngineScene::buildMapObjects(bool buildingsOnly) {
 #include "render/trees.inl"
 #include "render/leaf_fall.inl"
 #include "traffic_signs.inl"
-#include "stone_bridge.inl"
-#include "railways.inl"
-#include "bridges.inl"
 #include "level_crossings.inl"
-#include "roads.inl"
+
+void EngineScene::buildRouteFurniture() {
+    buildLevelCrossings();
+    buildSigns();
+}
 
 EngineScene::BuildingFades EngineScene::buildingFades() const {
     BuildingFades fades{};
@@ -4187,31 +4274,6 @@ void EngineScene::selectScenery(Vector3 eye,view_settings::Scenery ranges,const 
     }
     if(ranges.trees_m>0) selectGrass(eye,sides);
     selectCrossings(eye);
-    selectRailways(eye);
-    for(int i=bridgeDeck;i<=roadStripe;++i) {
-        for(const auto& item:bridges[i]) {
-            const auto& p=item.positionAngle;
-            const float distance=Vector3Distance(eye,{p.x,p.y,p.z});
-            if(distance>=localRadius+(bridgeSweep(i) ? 24*unitsPerMeter : item.sizeTint.x)) continue;
-            if(i==bridgeRail && distance<(railway::detail-6)*unitsPerMeter && !tracks.lines.empty()) continue;
-            if(distance<=1000*unitsPerMeter) batches[i].push_back(item);
-            else if(i<stoneArch) {
-                // Collision always uses the original spans. Running rails
-                // and arch detail fall away; retain deck, guards and supports.
-                const auto card=i==bridgeDeck ? deckCard : i==bridgeGuard ? guardCard :
-                                i==stoneGuard ? stoneGuardCard : i==bridgePier ? pierCard : steelCard;
-                batches[card].push_back(item);
-            }
-        }
-    }
-    // Close masonry already includes the pier faces, swept right up
-    // to the springings. Never draw the rectangular proxies over them.
-    for(const auto& item:bridges[pierCard]) {
-        const auto& p=item.positionAngle;
-        const float distance=Vector3Distance(eye,{p.x,p.y,p.z});
-        if(distance>1000*unitsPerMeter && distance<localRadius+item.sizeTint.x)
-            batches[pierCard].push_back(item);
-    }
     selectSigns(eye,ranges);
     selectObjects();
 }
@@ -4353,45 +4415,6 @@ std::array<std::vector<EngineSceneVertex>,EngineScene::lodCount> EngineScene::sc
     tube(crown,{0,0,0},{0,0,.52f},.074f,.04f,endWood,false,4);
     tube(crown,{0,0,.57f},{0,0,.32f},.85f,0.f,endWood,false,6);
     tube(crown,{0,0,.57f},{0,0,1},.85f,0.f,endWood,false,6);
-    // Same linear albedos as transportation() in engine_scene.frag.
-    // Impostors below inherit the deck material without a tint.
-    // Open-ended sweeps: every station shares the very same top and
-    // side vertices with its neighbour. Distant decks keep just the top.
-    constexpr Vector4 asphalt{.24f,.25f,.26f,-27};
-    const auto band=[&](SceneryLod kind,float l,float bottom,float r,float top,Vector4 paint) {
-        quad(models[kind],{0,l,bottom},{1,l,bottom},{1,r,top},{0,r,top},paint);
-    };
-    for(auto kind:{bridgeDeck,deckCard}) band(kind,-1,0,1,0,asphalt);
-    constexpr Vector4 fascia{.24f,.25f,.26f,-28};
-    band(bridgeSlab,1,0,1,-.46f,fascia);
-    band(bridgeSlab,1,-.46f,-1,-.46f,fascia);
-    band(bridgeSlab,-1,-.46f,-1,0,fascia);
-    box(models[bridgePier],{},{1,1,1},{.56f,.52f,.45f,-9});
-    box(models[bridgeSteel],{},{1,1,1},{.42f,.17f,.095f,-9});
-    constexpr Vector4 iron{.42f,.17f,.095f,-28};
-    band(bridgeGuard,-1,0,-1,.56f,iron);
-    band(bridgeGuard,-1,.56f,-.7f,.62f,iron);
-    band(bridgeGuard,-.7f,.62f,.7f,.62f,iron);
-    band(bridgeGuard,.7f,.62f,1,.56f,iron);
-    band(bridgeGuard,1,.56f,1,0,iron);
-    bridge_layout::stoneModels(models[stoneArch],models[stoneWall],models[stoneGuard]);
-    // Crossed ribbons preserve the curved silhouette without repeating
-    // individual courses or coping stones at large distances.
-    for(auto kind:{guardCard,stoneGuardCard}) {
-        const float h=kind==guardCard ? .62f : .80f;
-        const auto paint=kind==guardCard ? iron : Vector4{.56f,.52f,.45f,-28};
-        band(kind,0,0,0,h,paint);
-        band(kind,-1,h,1,h,paint);
-    }
-    band(bridgeRail,-1,0,1,0,{.53f,.57f,.59f,-28});
-    railway::models(models[trackBed],models[trackCrossing]);
-    band(roadStripe,-1,0,1,0,{.94f,.83f,.56f,-27});
-    for(auto [card,mesh]:{std::pair{pierCard,bridgePier},
-                          std::pair{steelCard,bridgeSteel}}) {
-        auto paint=models[mesh].front().material;
-        paint.w=-21;
-        quad(models[card],{-1,0,-1},{1,0,-1},{1,0,1},{-1,0,1},paint);
-    }
     crossingModels(models[crossingGate],models[crossingCard]);
     for(int i=hangarCard;i<=saloonCard;++i)
         quad(models[i],{-1,0,-1},{1,0,-1},{1,0,1},{-1,0,1},{float(i-hangarCard),0,0,-22});
@@ -5221,7 +5244,6 @@ void EngineScene::refreshBarriers(Vector2 center,bool launch,bool spawning) {
     }
     barrierCenter=center;
     launchBarriers=launch;
-    truckDecks.clear();
     barriers.clear();
     constexpr float u=unitsPerMeter;
     const auto near=[&](auto p,float radius) {
@@ -5268,18 +5290,7 @@ void EngineScene::refreshBarriers(Vector2 center,bool launch,bool spawning) {
         }
     }
     if(!launch) crossingBarriers(center);
-    if(!launch) for(const auto& deck:bridges[bridgeDeck])
-        if(near(deck.positionAngle,24*u)) truckDecks.emplace_back(bridge_layout::Strip::unpack(deck,u));
-    for(auto kind:{bridgeDeck,bridgeGuard,stoneGuard,bridgePier,pierCard}) for(const auto& member:bridges[kind]) {
-        if(kind==bridgeDeck && !launch) continue; // trucks use the driving surface above
-        const bool pier=kind==bridgePier || kind==pierCard;
-        if(!pier && !near(member.positionAngle,24*u)) continue;
-        const auto box=pier ? member : bridge_layout::Strip::unpack(member,u)
-                                                    .bounds<Instance>(u,kind==bridgeDeck ? -.23f : kind==stoneGuard ? .40f : .31f);
-        const auto p=box.positionAngle,size=box.sizeTint;
-        if(near(p,size.x+size.y))
-            barriers.push_back({p.x/u,p.y/u,p.z/u,std::cos(p.w),std::sin(p.w),size.x/u,size.y/u,size.z/u,size.w});
-    }
+    appendRouteBarriers(center,launch);
     const auto solids=[&](std::span<const Instance> items,bool trunk=false) {
         for(const auto& item:items) {
             const auto p=item.positionAngle,s=item.sizeTint;
@@ -5883,6 +5894,7 @@ void EngineScene::setElevationData(world::ElevationData data) {
     if(!data) return;
     const auto& tile=*data;
     if (!tile.valid()) return;
+    if(auto it=terrainTiles.find(tile.key);it!=terrainTiles.end() && it->second==data) return;
     if (!terrainCenter) terrainCenter = tile.key;
     const auto& origin = terrainFrame().origin();
     // A broad DEM often wins the race after a long flight. It can
@@ -5905,6 +5917,7 @@ void EngineScene::setElevationData(world::ElevationData data) {
         }
     }
     terrainTiles[tile.key] = std::move(data);
+    ++routeInputRevision;
     terrainMeshDirty = true;
 }
 
@@ -5912,12 +5925,13 @@ void EngineScene::evictTerrainTiles(const std::vector<world::TileKey>& visible) 
     // The dock datum is a scalar, not a dependency on a resident tile.
     const auto center = visible.empty() ? std::optional<world::TileKey>{} : std::optional{visible.front()};
     if (terrainCenter != center) {
+        ++routeInputRevision;
         if(terrainWork.valid() && !coversObserver(submittedCenter,center,terrainLod))
             terrainStop.request_stop();
         // Keep overlapping ground while the next grid builds. Beyond
         // the horizon, retire projected geometry and masks immediately.
         if(meshOrigin && (!center || world::tileSteps(*meshOrigin,*center)>world::StreamPolicy::horizonOuter))
-            resetTerrainFrame();
+            resetTerrainFrame(false);
         terrainMeshDirty = true;
         localRadius = float(world::StreamPolicy{}.localRadius_m)*world::StreamPolicy::fadeScale*unitsPerMeter;
         if (center && center->zoom==world::StreamPolicy{}.localZoom) {
@@ -5932,23 +5946,17 @@ void EngineScene::evictTerrainTiles(const std::vector<world::TileKey>& visible) 
     const auto removed = std::erase_if(terrainTiles, [&visible](const auto& entry) {
         return std::ranges::find(visible, entry.first) == visible.end();
     });
-    if (removed) terrainMeshDirty = true;
+    if (removed) {++routeInputRevision; terrainMeshDirty = true;}
 }
 
 void EngineScene::setTerrainLod(int lod) {
     const int next = std::clamp(lod, 0, 4);
     if (next != terrainLod) {
+        ++routeInputRevision;
         if(terrainWork.valid()) terrainStop.request_stop();
         terrainLod = next;
         terrainMeshDirty = true;
     }
-}
-
-void EngineScene::setRoadSlopeLimit(bool enabled) {
-    if(limitRoadSlope==enabled) return;
-    if(terrainWork.valid()) terrainStop.request_stop();
-    limitRoadSlope=enabled;
-    terrainMeshDirty=true;
 }
 
 void EngineScene::setTerrainBase(float base_m) {
@@ -6062,12 +6070,12 @@ std::optional<float> EngineScene::bedDrop(Vector3 p,Vector2 uv,world::BedCache& 
 }
 
 float EngineScene::shoreWeight(Vector3 p) const {
-    if(terrainMesh.empty() || terrainMeshDirty) return 0;
+    if(terrainVertices().empty() || terrainMeshDirty) return 0;
     if(nativeTerrain)
         if(auto w=nativeTerrain->surface(p.x,p.y,{},nullptr,NativeTerrain::Field::shore)) return *w;
     const float x=terrainIndex(p.x-gridCenter.x),y=terrainIndex(p.y-gridCenter.y);
     if(x<0 || y<0 || x>=terrainCells || y>=terrainCells) return 0;
-    const auto* v=&terrainMesh[6*(int(y)*terrainCells+int(x))];
+    const auto* v=&terrainVertices()[6*(int(y)*terrainCells+int(x))];
     const float a=x-int(x),b=y-int(y);
     return (1-std::max(a,b))*v[0].shoreCorner()+std::min(a,b)*v[2].shoreCorner()+
            std::abs(a-b)*v[a>b ? 1 : 5].shoreCorner();
@@ -6077,8 +6085,8 @@ float EngineScene::solidHeightAt(Vector3 p) const {
     if(nativeTerrain)
         if(auto h=nativeTerrain->surface(p.x,p.y,{},nullptr,NativeTerrain::Field::solid)) return *h;
     const float x=terrainIndex(p.x-gridCenter.x),y=terrainIndex(p.y-gridCenter.y);
-    if(terrainMesh.empty() || x<0 || y<0 || x>=terrainCells || y>=terrainCells) return groundHeight(p,nullptr);
-    const auto* v=&terrainMesh[6*(int(y)*terrainCells+int(x))];
+    if(terrainVertices().empty() || x<0 || y<0 || x>=terrainCells || y>=terrainCells) return groundHeight(p,nullptr);
+    const auto* v=&terrainVertices()[6*(int(y)*terrainCells+int(x))];
     const float a=x-int(x),b=y-int(y);
     return (1-std::max(a,b))*v[0].solidHeight()+std::min(a,b)*v[2].solidHeight()+
            std::abs(a-b)*v[a>b ? 1 : 5].solidHeight();
@@ -6091,7 +6099,7 @@ float EngineScene::cameraFloor(Vector3 p,float dryClearance_m) const {
     const float limit=z+unitsPerMeter*(std::min(.35f,.4f*depth)-depth);
     // A replacement chart is usable before its mesh has been published.
     // The old triangles may describe unrelated land in another map window.
-    if(p.z>=z || terrainMeshDirty || terrainMesh.empty()) return limit;
+    if(p.z>=z || terrainMeshDirty || terrainVertices().empty()) return limit;
     // Never let the eye clip a facet between soundings.
     return std::max(limit,solidHeightAt(p)+.1f*unitsPerMeter);
 }
@@ -6218,8 +6226,6 @@ float EngineScene::interpolatedHeight(float x,float y) const {
 }
 
 void EngineScene::teleportWorkshop(std::size_t index, const std::filesystem::path& stockLaunch) {
-    if(truck.driving || boat.aboard) takeControl(FlightTarget::hangar);
-    if(activeTruck) switchTruck(0);
     index %= berths.size();
     const auto current = getWorkshopLocationIndex();
     if (index != current) {
@@ -6231,6 +6237,12 @@ void EngineScene::teleportWorkshop(std::size_t index, const std::filesystem::pat
                 fresh->truck.install(stockLaunch.parent_path()/Car::stockDrawing);
             next = std::move(fresh);
         }
+    }
+    // A bad destination drawing must leave the current vehicle and stand intact.
+    if(truck.driving || boat.aboard) takeControl(FlightTarget::hangar);
+    if(activeTruck) switchTruck(0);
+    if(index!=current) {
+        auto& next=berths[index];
         std::swap(boat,next->launch);
         std::swap(truck,next->truck);
         std::swap(launches,next->launches);
@@ -6255,7 +6267,6 @@ void EngineScene::teleportWorkshop(std::size_t index, const std::filesystem::pat
     }
     boatExhaustTime = boat.time;
     truckExhaustLines={};
-    truckDecks.clear();
     barriers.clear();
     barrierCenter.reset();
     sampled = hangarReady = false;
@@ -6272,8 +6283,41 @@ void EngineScene::setGlobalLocation(world::Geodetic location) {
     setFlightOrigin(std::nullopt);
 }
 
-void EngineScene::setObserver(Vector3 position,bool freeFlight) {
+Vector3 EngineScene::flightPosition(world::Geodetic eye) {
+    // At cruise a single frame can cross several tangent planes. Reproject
+    // directly from the geographic route, including the antipode's up offset.
+    constexpr float u=unitsPerMeter;
+    const float z=(eye.height_m-terrainDatum_m())*u;
+    eye.height_m=0;
+    const auto distance=[&](const world::LocalFrame& frame) {
+        const auto p=frame.toLocal(eye);
+        return std::hypot(p.east_m,p.north_m,p.up_m);
+    };
+    const auto& home=sailingFrame ? *sailingFrame : planetWorld.localFrame();
+    const float radius=std::max(cameraRadius(),std::min(buildingRadiusLimit(),objectRanges.buildingBudget()*u))/u;
+    if(flightFrame && distance(home)<radius)
+        changeFlightFrame(std::nullopt);
+    else if(distance(terrainFrame())>(flightFrame ? 12000.f : radius+2000.f))
+        changeFlightFrame(world::LocalFrame(eye));
+    const auto p=terrainFrame().toLocal(eye);
+    return {p.east_m*u,p.north_m*u,z};
+}
+
+std::optional<Vector3> EngineScene::projectPreload(Vector3 eye,world::Geodetic target) const {
+    if(!target.valid()) return {};
+    const float z=float(target.height_m-terrainDatum_m())*unitsPerMeter;
+    target.height_m=0;
+    const auto p=terrainFrame().toLocal(target);
+    const Vector3 local{p.east_m*unitsPerMeter,p.north_m*unitsPerMeter,z};
+    // Leave half the detail window around the moving view. Include the
+    // vertical chord so the antipode cannot masquerade as a nearby point.
+    if(std::hypot(local.x-eye.x,local.y-eye.y,p.up_m*unitsPerMeter)>loadRadius()*.5f) return {};
+    return local;
+}
+
+void EngineScene::setObserver(Vector3 position,bool freeFlight,std::optional<world::Geodetic> preload) {
     observer=position;
+    preloadTarget=preload;
     flightObserver=freeFlight;
     flightShift=FlightShift::none;
     if(!freeFlight) return;
@@ -6306,7 +6350,7 @@ void EngineScene::setObserver(Vector3 position,bool freeFlight) {
 
     // At orbital/cruise speeds a job may never finish in the same tile.
     // Don't wait for it when the old mesh is already out of range.
-    if(!terrainBack || terrainMesh.empty() || distance>2*terrainRadius()) {
+    if(!terrainBack || terrainVertices().empty() || distance>2*terrainRadius()) {
         changeFlightFrame(flightShift==FlightShift::home ? std::nullopt :
                           std::optional{world::LocalFrame(locationAt(position))});
         flightShift=FlightShift::none;
@@ -6326,17 +6370,22 @@ void EngineScene::changeFlightFrame(std::optional<world::LocalFrame> next) {
     resetTerrainFrame();
 }
 
-void EngineScene::resetTerrainFrame() {
+void EngineScene::resetTerrainFrame(bool projectionChanged) {
     invalidateBed();
     waterSpray={};
     // A job expressed in the previous tangent frame must never be shown.
     if(terrainWork.valid()) terrainStop.request_stop();
     ++terrainEpoch;
+    // Dropping DEM tiles or switching zoom leaves route coordinates valid.
+    if(projectionChanged) {
+        ++routeEpoch;
+        if(presentingRoutes) clearPublishedRoutes();
+    }
     impulses={};
     litter.clear();
     meshOrigin.reset();
     nativeTerrain.reset();
-    terrainMesh.clear();
+    clearTerrainStorage();
     terrainGrid.clear();
     terrainSpline.clear();
     waterSurface.clear();
@@ -6348,18 +6397,12 @@ void EngineScene::resetTerrainFrame() {
     towers.clear();
     trees=std::make_shared<std::vector<Instance>>();
     treePatches.clear();
-    for(auto& batch:bridges) batch.clear();
-    rampPaint={};
     roadSigns.clear();
     crossingSites.clear();
-    tracks={};
-    streets={};
     gateStates.clear();
-    trafficRoads.reset();
     trafficScenery.reset();
     trafficPoses.clear();
     trafficWorker.reset();
-    truckDecks.clear();
     barriers.clear();
     posts.clear();
     postCentre.reset();
@@ -6369,6 +6412,7 @@ void EngineScene::resetTerrainFrame() {
 }
 
 void EngineScene::setFlightOrigin(std::optional<world::Geodetic> origin) {
+    ++deliveryEpoch;
     rememberTruckSite();
     flightShift=FlightShift::none;
     if (origin) flightFrame.emplace(*origin);

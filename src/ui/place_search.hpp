@@ -5,7 +5,7 @@
 #include <optional>
 #include <string>
 #include <vector>
-#include <raylib.h>
+#include "ui/rml_document.hpp"
 
 namespace navigation {
 struct Place {
@@ -18,9 +18,11 @@ public:
     using Fetch = std::function<bool(const std::string&, std::string&)>;
     Fetch fetch;
     bool active = false;
-    std::optional<Place> controls(Rectangle panel);
-    void draw(Rectangle panel) const;
+    std::optional<Place> controls(Vector2 origin);
+    void draw(Vector2 origin);
 private:
+    std::unique_ptr<ui::Document> view;
+    void layout(Vector2 origin);
     struct Response {
         std::string query;
         std::vector<Place> places;

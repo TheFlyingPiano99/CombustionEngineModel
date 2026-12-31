@@ -1,0 +1,59 @@
+<rml>
+<head>
+    <link type="text/rcss" href="workshop.rcss"/>
+    <link type="text/rcss" href="dashboard.rcss"/>
+</head>
+<body>
+<div id="header" class="plate">
+    <div id="nameplate">
+        <div id="previous" action="previous">&lt;</div><div id="engine"/><div id="next" action="next">&gt;</div>
+    </div>
+    <instrument id="pages"/>
+    <instrument id="counter"/>
+</div>
+<div id="instruments">
+    <div id="column">
+        <div id="tach" class="plate">
+            <instrument id="tachometer" class="face"/>
+            <div id="gear"/><div id="fuel"/><div id="low"/><div id="overspeed"/>
+        </div>
+        <div id="quadrant" class="plate">
+            <instrument id="levers" class="face"/>
+            <div id="lever-list"/>
+            <div id="pitch">
+                <div id="governor"/><div id="rpmDown"/><div id="rpmUp"/><div id="pitchDown"/><div id="pitchUp"/>
+            </div>
+        </div>
+        <div id="switches" class="plate">
+            <instrument id="ignition" class="face"/>
+            <div id="magneto-list"/>
+            <div id="starter"><div class="target" action="starter"/></div><div id="pause"/>
+        </div>
+    </div>
+    <div id="gauges" class="plate">
+        <instrument kind="gauge" id="manifold" label="MANIFOLD"/>
+        <instrument kind="gauge" id="power" label="POWER"/>
+        <instrument kind="gauge" id="flow" label="FUEL FLOW"/>
+        <instrument kind="gauge" id="ratio" label="AIR/FUEL"/>
+        <instrument kind="gauge" id="exhaust" label="EXH. GAS"/>
+        <instrument kind="gauge" id="cylinder" label="CYL. HEAD"/>
+        <instrument kind="gauge" id="oil" label="OIL"/>
+        <instrument kind="gauge" id="coolant" label="COOLANT"/>
+        <instrument kind="gauge" id="interstage" label="INTERSTAGE"/>
+        <instrument kind="gauge" id="impeller" label="BLOWER"/>
+    </div>
+    <div id="drive" class="plate">
+        <instrument id="transmission" class="face"/>
+        <div id="slow"><div class="target" action="slow"/></div><div id="blower"><div class="target" action="blower"/></div><div id="gearLamp"><div class="target" action="gearLamp"/></div><div id="slip"/>
+    </div>
+    <div id="footer">
+        [UP/DOWN] THROTTLE   [PGUP/PGDN] FULL/IDLE   [LEFT/RIGHT] MIXTURE   [SHIFT] FINE/DOWN   [+/-] VOLUME   [V] MUTE   [T/W] TIP VORTEX/PROPWASH SOUND   [B] AUDIO BUFFER<br/>
+        [K] AUDIO RATE   [ [ / ] ] MANUAL PITCH   [S/D] STARTER WIND/ENG   [M] ALL MAGNETOS   [1-9] ONE MAGNETO   [U/H] BLOWER/GEAR   [N] SLOW CRANK   [P/SPACE] PAUSE   [R] RESET   [A] AVATAR   [ESC] QUIT   MOUSE: DRAG LEVERS, CLICK SWITCHES
+    </div>
+</div>
+<div class="hidden">
+    <div id="magneto-prototype" class="cell" action="magneto"/>
+    <div id="lever-prototype" class="cell"><div class="slot" field="slot"><div class="target" action="lever"/></div></div>
+</div>
+</body>
+</rml>

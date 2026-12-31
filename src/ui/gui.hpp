@@ -1,5 +1,7 @@
 #pragma once
 #include <array>
+#include <memory>
+namespace ui { class Document; struct Instrument; }
 #include "common/performance.hpp"
 #include "common/frame_monitor.hpp"
 #include "audio/radio_stations.hpp"
@@ -18,9 +20,7 @@
 #include "electrical/workshop_power.hpp"
 #include "editor/engine_schematic.hpp"
 #include "editor/engine_toolbox.hpp"
-#ifdef ENGINE_VULKAN_VIEW
 #include "ui/place_search.hpp"
-#endif
 
 // Blade angles at 0.75 radius of a variable-pitch propeller, in degrees.
 struct PropellerPitchReading {
@@ -228,9 +228,7 @@ struct EngineControlInput {
     bool openPlaceSearch = false;
     std::optional<world::LocalDateTime> localTime;
     bool useRealTime = false;
-#ifdef ENGINE_VULKAN_VIEW
     std::optional<navigation::Place> flyTo;
-#endif
     bool planetViewToggle = false;
     bool toggleMute = false;
     bool toggleTipVortexSound = false;
@@ -264,8 +262,7 @@ struct EngineControlInput {
 };
 
 /*
-    Instrument console and engine blueprint for the fullscreen Vulkan workshop, or a standalone raylib
-    dashboard in a non-Vulkan build. Call every method from the UI thread.
+    Instrument console and engine blueprint for the fullscreen Vulkan workshop. Call every method from the UI thread.
 
     Keyboard bindings:
         Up / Down          throttle open / close (hold; Shift for fine steps), PageUp / PageDown full / idle
@@ -290,7 +287,7 @@ struct EngineControlInput {
         R                  reset the engine
         E / Shift+E        next / previous engine type
         A / Shift+A        next / previous engineer avatar
-        Esc                open the pause menu in the workshop; quit the standalone dashboard
+        Esc                open the pause menu in the workshop
     Mouse: drag the levers, click the magneto switches, hold the starter
     switch up or down (or the electric starter button), click the arrows on the engine name plate, the AUDIO menu buffer and sample rate controls (or turn
     the mouse wheel over them), toggle the governor and hold the active pair of push buttons.
@@ -303,13 +300,7 @@ struct EngineControlInput {
 */
 class GUI {
 public:
-#ifdef ENGINE_VULKAN_VIEW
     GUI() = default;
-#else
-    explicit GUI(int width = 1280, int height = 800, const char* title = "Combustion Engine Model");
-    ~GUI();
-    bool isOpen() const;
-#endif
     GUI(const GUI&) = delete;
     GUI& operator=(const GUI&) = delete;
 
@@ -324,14 +315,12 @@ public:
     void draw(const EngineDashboardData& data, bool desk = true, bool active = true);
     void cancelInteraction();
     void showProfiles() { consolePage = ConsolePage::profiles; pressureAxis = false; slice = 0; confirmDeletion = false; }
-#ifdef ENGINE_VULKAN_VIEW
     enum class WorkshopMenu { camera, smoke, avatar, obstacle, audio, atmosphere, world };
     void toggleWorkshopMenu(WorkshopMenu menu);
     bool workshopMenuOpen(WorkshopMenu menu) const;
     bool readWorkshopMenus(EngineControlInput& input);
     navigation::PlaceSearch placeSearch;
     void drawWorkshopMenus(const EngineDashboardData& data);
-#endif
 
     void clearHistory() { history.clear(); }
     using SchematicEdit = engine_schematic::CardEdit;
@@ -360,6 +349,7 @@ private:
     enum class Dialog { camera, smoke, avatar, obstacle, audio, atmosphere, editor, world };
     static constexpr std::size_t dialogCount = 8;
     struct DialogState {
+        std::shared_ptr<ui::Document> view;
         bool open = false;
         bool placed = false;
         float x = 0, y = 0;
@@ -368,6 +358,8 @@ private:
     // Handles the mouse over the open dialogs; true when they took it, so the panel underneath ignores it.
     bool readDialogInput(EngineControlInput& input, bool desk, bool workshop = false);
     void drawDialogs(const EngineDashboardData& data, bool desk, bool workshop = false);
+    std::shared_ptr<ui::Document> consoleView, dashboardView, electricView;
+    ui::Document& consoleMenu();
     void drawConsolePage(const EngineDashboardData& data);
     void drawProfiles(const EngineDashboardData& data);
     enum class ConsolePage { instruments, electric, plots, profiles };
@@ -377,11 +369,14 @@ private:
     int slice = 0;
     const performance::Archive* shownProfiles = nullptr;
     ConsolePage consolePage = ConsolePage::instruments;
-    std::size_t breakerFirstRow = 0;
+    float breakerScroll = 0;
     bool dialogAvailable(std::size_t dialog) const;
     void setEditorOpen(bool open);
     void drawPlots(float x, float y, float width, float height, const EngineDashboardData& data) const;
-    void drawSchematic(const EngineDashboardData& data, float top);
+    std::shared_ptr<ui::Document> paperView, deskView, propellerView;
+    ui::Document& deskMenu();
+    ui::Document& propellerMenu();
+    void drawSchematic(const EngineDashboardData& data, const ui::Instrument& face);
     void readSchematicInput(EngineControlInput& input);
 
     SchematicEdit& schematicEditFor(const engine_schematic::Node& component);
@@ -392,7 +387,7 @@ private:
     std::optional<std::size_t> lastCardClick;
     std::chrono::steady_clock::time_point lastClickTime;
     std::optional<PropellerParameters<float>> shownPropeller, propellerDraft;
-    void drawPropellerPage() const;
+    void drawPropellerPage(const ui::Instrument& face);
     void readPropellerPage(EngineControlInput& input);
     std::string schematicNameDraft;
     std::optional<engine_editor::Tool> schematicTool;
@@ -404,7 +399,7 @@ private:
     engine_schematic::Placement schematicPlacement;
     std::vector<double> schematicPhase;
     double schematicTime = 0;
-    float schematicTop = 0, schematicScrollX = 0, schematicScrollY = 0;
+    float schematicScrollX = 0, schematicScrollY = 0;
     int schematicWidth = 0;
     view_settings::XRayGroups schematicGroups;
     std::optional<engine_editor::PartRef> schematicShownSelection;

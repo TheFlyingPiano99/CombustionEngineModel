@@ -1,0 +1,27 @@
+<rml>
+<head>
+    <link type="text/rcss" href="workshop.rcss"/>
+    <link type="text/rcss" href="console.rcss"/>
+    <link type="text/rcss" href="desk.rcss"/>
+</head>
+<body>
+<div id="group-list"/>
+<div class="hidden"><div id="group-prototype" action="group"><span field="caption"/></div></div>
+<div id="tools">
+    <div id="load" action="load">ADD 60 W LOAD</div>
+    <div id="wire" action="wire">CONNECT WIRE</div>
+    <div id="cooler" action="cooler">ADD OIL COOLER</div>
+    <div id="radiator" action="radiator">ADD RADIATOR</div>
+    <div id="propeller" action="propeller">PROPELLER</div>
+    <div id="save" action="save">SAVE ENGINE</div>
+    <div id="open" action="open">LOAD ENGINE</div>
+    <div id="delete" class="small" action="delete">DELETE</div>
+    <div id="undo" class="small" action="undo">UNDO</div>
+    <div id="redo" class="small" action="redo">REDO</div>
+</div>
+<div id="graph">
+    <instrument id="instructions"/>
+    <instrument id="schematic"/>
+</div>
+</body>
+</rml>

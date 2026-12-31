@@ -1,0 +1,18 @@
+#search {
+    position: absolute; width: 306px; height: 366px; padding: 0px 15px;
+    background-color: #182225; border: 2px #ffc06d; color: #ffc06d;
+    font-size: 14px; line-height: 32px;
+}
+#dismiss { position: absolute; top: 0px; right: 0px; width: 40px; text-align: center; }
+#dismiss:hover { color: #fff4d3; }
+#query { background-color: #0b1113; border: 1px #adc1c0; padding: 6px; }
+#input { height: 20px; }
+#status { position: absolute; top: 85px; font-size: 13px; color: #adc1c0; }
+#place-list { position: absolute; top: 81px; left: 10px; right: 10px; }
+.place { position: relative; height: 41px; margin-bottom: 3px; border: 1px #232f33; background-color: #232f33; }
+.place.selected { background-color: #384c50; }
+.place:hover { border-color: #f7f0d9; }
+.name, .region { margin-left: 6px; height: 20px; margin-right: 6px; }
+.region { margin-right: 128px; }
+.coordinates { position: absolute; right: 6px; bottom: 4px; font-size: 10px; line-height: 14px; color: #adc1c0; }
+#help { position: absolute; bottom: 8px; font-size: 11px; color: #f7f0d9; }

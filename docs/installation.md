@@ -1,19 +1,19 @@
 # Installing Combustion Engine Model
 
-Choose a package matching your operating system, CPU architecture and graphics support. Use one edition at a time. Both install the same application and share user files. Check the adjacent SHA-256 file before installing. On Linux run `sha256sum -c FILE.sha256`, on macOS run `shasum -a 256 -c FILE.sha256`, or compare `Get-FileHash FILE` with the checksum in Windows PowerShell.
+Choose a package matching your operating system, CPU architecture and graphics support. Check the adjacent SHA-256 file before installing. On Linux run `sha256sum -c FILE.sha256`, on macOS run `shasum -a 256 -c FILE.sha256`, or compare `Get-FileHash FILE` with the checksum in Windows PowerShell.
 
 ## Hardware and drivers
 
-| | Workshop | Dashboard |
-| --- | --- | --- |
-| Display | Fullscreen at the primary display's native resolution | Standalone instrument panel, without the 3D world |
-| Graphics | Vulkan 1.0 or later, a swapchain, and one queue supporting graphics, compute and presentation. macOS uses Metal through MoltenVK. | OpenGL 3.3 core or later. No Vulkan loader needed. |
-| CPU | 64-bit x86-64 or ARM64, matching the package. AVX is optional. | Same architectures. The automated build uses the scalar solver. |
-| Memory planning | Start with 16 GB system RAM and a modern multicore CPU. Prefer a discrete GPU for high resolutions. | Start with 8 GB system RAM. |
+| Requirement | Workshop |
+| --- | --- |
+| Display | Fullscreen at the primary display's native resolution |
+| Graphics | Vulkan 1.0 or later, a swapchain, and one queue supporting graphics, compute and presentation. macOS uses Metal through MoltenVK. |
+| CPU | 64-bit x86-64 or ARM64, matching the package. AVX is optional. |
+| Memory planning | Start with 16 GB system RAM and a modern multicore CPU. Prefer a discrete GPU for high resolutions. |
 
-These memory figures are recommendations. Actual usage depends on scene complexity, display resolution and shared GPU memory. The terrain streamer targets 4.8 GB of process memory. Windows enforces a 6 GB private commit limit at startup. No specific frame rate or minimum VRAM has been qualified. Leave room for the unpacked program, user files and up to 2 GB of terrain and water cache plus weather snapshots and logs.
+The memory figure is a recommendation. Actual usage depends on scene complexity, display resolution and shared GPU memory. The terrain streamer targets 4.8 GB of process memory. Windows enforces a 6 GB private commit limit at startup. No specific frame rate or minimum VRAM has been qualified. Leave room for the unpacked program, user files and up to 2 GB of terrain and water cache plus weather snapshots and logs.
 
-On x86-64 the workshop checks CPU and OS AVX support before entering accelerated code. Other CPUs use scalar code. The renderer prefers a suitable discrete GPU, then integrated and other adapters, with software Vulkan last. Software rendering can be very slow. Use the dashboard if your graphics driver lacks Vulkan or the workshop is too demanding. A missing Vulkan loader can prevent the workshop executable from starting at all.
+On x86-64 the workshop checks CPU and OS AVX support before entering accelerated code. Other CPUs use scalar code. The renderer prefers a suitable discrete GPU, then integrated and other adapters, with software Vulkan last. Software rendering can be very slow. A missing Vulkan loader can prevent the workshop executable from starting at all.
 
 ## Install and start
 
@@ -25,7 +25,7 @@ On x86-64 the workshop checks CPU and OS AVX support before entering accelerated
 
 **Fedora.** Use the RPM built on your Fedora release. Run `sudo dnf install ./FILE.rpm` and install `zenity` or `kdialog` for XML open and save. Start `CombustionEngineModel`. Remove with `sudo dnf remove combustionenginemodel`.
 
-**Other Linux systems.** Extract a compatible `.tar.gz` with `tar -xzf FILE.tar.gz` and run `./bin/CombustionEngineModel` inside the extracted folder. Keep `bin` and `share` together. These builds need glibc and libstdc++ compatible with the build distribution, X11 or XWayland, Xrandr, Xcursor, Xinerama, Xi, OpenGL and ALSA. The workshop also needs libcurl, SQLite 3, a Vulkan loader and a graphics driver. Use `ldd bin/CombustionEngineModel` to check for missing libraries. Build on the target distribution if its runtime is older. Delete the extracted folder to uninstall.
+**Other Linux systems.** Extract a compatible `.tar.gz` with `tar -xzf FILE.tar.gz` and run `./bin/CombustionEngineModel` inside the extracted folder. Keep `bin` and `share` together. These builds need glibc and libstdc++ compatible with the build distribution, X11 or XWayland, Xrandr, Xcursor, Xinerama, Xi, ALSA, libcurl, SQLite 3, a Vulkan loader and a graphics driver. Use `ldd bin/CombustionEngineModel` to check for missing libraries. Build on the target distribution if its runtime is older. Delete the extracted folder to uninstall.
 
 **macOS.** Use a build matching your Mac's architecture and OS version. Run the PKG installer, drag the app from the DMG into Applications, or extract the ZIP and move the whole app to Applications. Open Combustion Engine Model from Finder. These developer builds lack Developer ID signing and notarization. Gatekeeper may block them. Use a trusted build or compile locally. Remove the app from Applications to uninstall. The current native engine audio backend is silent on macOS.
 
@@ -47,7 +47,9 @@ To move the workshop cache, set **ENGINE_CACHE_DIR** to the absolute directory i
 
 The workshop includes its FBX models. To test compatible edits, copy the complete `assets/models` directory from the resource root to a writable location, set `ENGINE_MODEL_DIR` to that copy and restart. Leave the packaged files intact so updates and Steam verification preserve your edits.
 
-Run the executable with `--check-install` to verify the resource files, load all stock engines and print the active directories without opening a window. On macOS use `/Applications/CombustionEngineModel.app/Contents/MacOS/CombustionEngineModel --check-install`. Use `--debug-fps` during gameplay to inspect the selected adapter and frame times.
+The workshop loads its interface from the `ui` folder under the resource root. Set `ENGINE_UI_DIR` to an absolute path to try a separate copy of the interface. Clear the variable to restore the packaged version.
+
+Run the executable with `--check-install` to verify the installed resources, load the packaged interface and stock engines, and print the active directories without opening a window. On macOS use `/Applications/CombustionEngineModel.app/Contents/MacOS/CombustionEngineModel --check-install`. Use `--debug-fps` during gameplay to inspect the selected adapter and frame times.
 
 ## Workshop credits
 

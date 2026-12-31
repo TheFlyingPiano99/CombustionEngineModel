@@ -1,0 +1,52 @@
+div { display: block; }
+body {
+    width: 100%; height: 100%;
+    font-family: stencil; font-size: 15px;
+    color: #eee5c9;
+}
+.hidden { display: none; }
+#panel {
+    position: absolute; width: 340px; padding-bottom: 10px;
+    background-color: #313a3c; font-size: 10px;
+}
+#title {
+    height: 24px; line-height: 24px; padding-left: 18px; margin-bottom: 6px;
+    background-color: #171f21; color: #e6bf87;
+}
+#close {
+    position: absolute; right: 16px; top: 4px; width: 18px;
+    line-height: 16px; text-align: center; background-color: #795941;
+}
+.row { position: relative; height: 28px; line-height: 28px; white-space: nowrap; }
+.label { margin-left: 16px; width: 100px; overflow: hidden; }
+.control {
+    position: absolute; top: 4px; left: 116px; right: 16px; height: 20px;
+    line-height: 20px; text-align: center; background-color: #495658;
+}
+.wide .control { left: 16px; }
+.value { overflow: hidden; }
+.previous, .next, .track { display: none; }
+.cycle .previous, .cycle .next { display: block; position: absolute; width: 18px; color: #e6bf87; }
+.next { right: 0px; }
+.cycle .value { margin: 0px 20px; }
+.readout .control { background-color: transparent; text-align: right; }
+.wide.readout .control { text-align: center; }
+.lit .value { color: #ffcd73; }
+.dim .value { color: #a4acac; }
+.slider .control { left: 114px; width: 134px; background-color: transparent; }
+.slider .track { display: block; position: absolute; top: 8px; left: 8px; right: 8px; height: 4px; background-color: #14191a; }
+.fill { position: relative; height: 100%; background-color: #b38759; }
+.knob { position: absolute; right: -5px; top: -7px; width: 10px; height: 18px; background-color: #e7bc82; }
+.slider .value { position: absolute; left: 126px; width: 84px; text-align: right; }
+.button .control:hover, .toggle .control:hover, .cycle .control:hover, #close:hover { background-color: #896643; }
+.slider .control:hover .knob { background-color: #fff3cc; }
+
+/* Initial positions. A dragged panel keeps its new position. */
+#panel { right: 30px; top: 116px; }
+#panel.smoke { right: 60px; top: 146px; }
+#panel.avatar { right: 90px; top: 176px; }
+#panel.obstacle { right: 120px; top: 206px; }
+#panel.audio { right: 150px; top: 236px; }
+#panel.air { right: 180px; top: 266px; }
+#panel.world { right: 240px; top: 146px; }
+instrument { display: block; position: absolute; }

@@ -1,0 +1,65 @@
+<rml>
+<head>
+    <link type="text/rcss" href="workshop.rcss"/>
+    <link type="text/rcss" href="routes.rcss"/>
+</head>
+<body>
+<div id="placement" action="capture">
+    <div id="heading" action="collapse">
+        <div id="sign">-</div>PLACEMENT
+        <div id="status"/>
+    </div>
+    <div id="editor">
+        <div id="columns">
+            STEP / PARAMETER
+            <div class="requested">REQUESTED</div>
+            <div class="shown">SHOWN</div>
+        </div>
+        <div id="parameter-list"/>
+        <div id="tip"/>
+    </div>
+</div>
+<div class="hidden">
+    <div id="parameter-prototype" class="parameter" action="edit">
+        <div field="name" class="name"/>
+        <div field="minus" class="step minus" action="minus">-</div>
+        <div field="requested" class="requested"/>
+        <div field="plus" class="step plus" action="plus">+</div>
+        <div field="shown" class="shown"/>
+    </div>
+</div>
+<div id="legend">
+    <div id="stage"/>
+    <div id="failure">
+        <div id="availability"/>
+        <div id="reason"/>
+    </div>
+    <div id="modes">
+        <div class="road">ROAD</div>
+        <div class="rail">RAILWAY</div>
+    </div>
+    <div id="contacts">
+        DIAMOND / CONTACT<br/>CENTRE DOT / SELF CROSSING<br/>LINE / SHARED INTERVAL<br/>HOLLOW / LOCAL FOLD
+    </div>
+    <div id="edges">
+        <div class="outer">OUTER EDGE</div>
+        <div class="inner">HOLE</div>
+    </div>
+    <div id="faces">
+        <div class="face">FACE</div>
+        <div class="wire">SOLVED EDGE</div>
+    </div>
+</div>
+<div id="tiles">
+    <div id="tile-title"/>
+    <instrument id="tile-map"/>
+    <div id="counts">
+        <div id="finished"/>
+        <div id="waiting"/>
+        <div id="processing"/>
+        <div id="upstream"/>
+    </div>
+    <div id="north">NORTH UP</div>
+</div>
+</body>
+</rml>

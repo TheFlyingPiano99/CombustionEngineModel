@@ -13,7 +13,10 @@ foreach($kind in 'scene','vulkan','gpu','exposure') {
 }
 $uploads=@($log -match '^\[stream-ms\] ')
 $panels=@($log -match '^\[panel-refresh\] ')
-foreach($start in 4,28) {
+$offset=0.
+foreach($line in ($log -match '^\[comparison-start\] ')) { $offset=[double]$line.Split(' ')[1] }
+foreach($begin in 4,28) {
+    $start=$offset+$begin
     $totals=[ordered]@{
         Frame=0.;Build=0.;Setup=0.;Roads=0.;Machinery=0.;Effects=0.;PanelsAndCopy=0.
         RecordAndUpload=0.;GPU=0.;Rotor=0.;VertexMB=0.
@@ -66,6 +69,6 @@ foreach($start in 4,28) {
         $totals.PanelUploadMB=[Math]::Round($copied/$panelFrames/1e6,3)
         $totals.PanelTotalMB=[Math]::Round($available/$panelFrames/1e6,3)
     }
-    $totals.View=if ($start -eq 4) {'workshop'} else {'outside'}
+    $totals.View=if ($begin -eq 4) {'workshop'} else {'outside'}
     [pscustomobject]$totals
 }

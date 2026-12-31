@@ -58,7 +58,7 @@ def verify(root):
         if directory.is_symlink() or manifest["platform"] != platform:
             raise ValueError(f"Invalid content directory for {platform}")
         version, edition = manifest["version"], manifest["edition"]
-        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) or edition not in ("dashboard", "workshop"):
+        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) or edition != "workshop":
             raise ValueError("Invalid version or edition")
         if release and release != (version, edition):
             raise ValueError("Do not mix versions or editions in one Steam build")

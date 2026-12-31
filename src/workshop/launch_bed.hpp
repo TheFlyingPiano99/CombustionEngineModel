@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <raymath.h>
+#include "common/geometry.hpp"
 
 namespace workshop {
 // A metre lattice in the same XY frame as CanalWater. Never query the chart

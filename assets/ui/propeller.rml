@@ -1,0 +1,31 @@
+<rml>
+<head>
+    <link type="text/rcss" href="workshop.rcss"/>
+    <link type="text/rcss" href="console.rcss"/>
+    <link type="text/rcss" href="propeller.rcss"/>
+</head>
+<body>
+<instrument id="elevation" label="PROPELLER  /  FRONT ELEVATION"/>
+<div id="size" action="size"/>
+<div id="material-prev" action="material-prev">&lt;</div>
+<div id="material-next" action="material-next">&gt;</div>
+<div id="design">
+    <div class="title">PROPELLER DESIGN</div>
+    <div id="step-list"/>
+    <div id="mount" action="mount"/>
+    <div id="fixed">FIXED HUB / NO GOVERNOR</div>
+    <div id="cancel" action="cancel">CANCEL / BACK</div>
+    <div id="apply" class="selected" action="apply">APPLY &amp; RETURN</div>
+    <div id="shaft">DRIVESHAFT   /   SHIFT: 5 MM<div id="length" class="reading"/></div>
+    <div id="shaft-prev" class="less" action="shaft-prev">&lt;</div>
+    <div id="shaft-next" class="more" action="shaft-next">&gt;</div>
+</div>
+<div class="hidden">
+    <div id="step-prototype" class="step">
+        <div field="label"/><div field="reading" class="reading"/>
+        <div class="less" field="less" action="less">&lt;</div>
+        <div class="more" field="more" action="more">&gt;</div>
+    </div>
+</div>
+</body>
+</rml>

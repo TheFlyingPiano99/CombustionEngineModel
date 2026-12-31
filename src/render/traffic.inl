@@ -1,70 +1,3 @@
-// Bake an immutable, connected district on the terrain worker. Rendering
-// resamples the final road deck as the local elevation mesh blends in.
-void EngineScene::buildTrafficRoads(const roads::Mesh<EngineSceneVertex>& network) {
-    constexpr float u=unitsPerMeter;
-    auto map=std::make_shared<traffic::Roads>();
-    map->exits.resize(network.joints.size());
-    const float side=traffic::rules(terrainFrame().origin()).left ? 1.f : -1.f;
-    // Share deck end nodes by position AND elevation. An underpass
-    // at the same XY never acquires an exit onto the upper span.
-    std::map<std::tuple<int,int,int>,int> ports;
-    const auto port=[&](Vector2 p,float z) {
-        const auto key=std::tuple{int(std::round(p.x*10)),int(std::round(p.y*10)),int(std::round(z*10))};
-        const auto [it,inserted]=ports.emplace(key,int(map->exits.size()));
-        if(inserted) map->exits.emplace_back();
-        return it->second;
-    };
-    for(const auto& deck:network.roadDecks) {
-        const int a=port(deck.a.p,deck.a.z),b=port(deck.b.p,deck.b.z);
-        for(int sign:{1,-1}) {
-            const auto lane=[&](const bridge_layout::Ring& r) {
-                const float offset=sign*side*std::min(.46f*r.half,2.1f);
-                return traffic::Sample{r.offset(offset),r.z+offset*r.bank,sign*r.bank,8.f};
-            };
-            if(sign>0) map->add({a,b,{lane(deck.a),lane(deck.b)}});
-            else map->add({b,a,{lane(deck.b),lane(deck.a)}});
-        }
-    }
-    for(const auto& road:network.lines) {
-        if(terrainCancel.stop_requested()) return;
-        if(road.rings.size()<2 || road.rings.front().half<2.35f) continue;
-        int first=road.start,last=road.end;
-        const auto& a=road.rings.front();
-        const auto& b=road.rings.back();
-        if(a.deck!=railway::noDeck) first=port(a.p,a.deck);
-        if(b.deck!=railway::noDeck) last=port(b.p,b.deck);
-        if(first<0 && last<0 && Vector2DistanceSqr(road.rings.front().p,road.rings.back().p)<.01f) {
-            first=last=int(map->exits.size());
-            map->exits.emplace_back();
-        }
-        // Separate turnaround nodes at each two-way cul-de-sac.
-        if(!road.flow) {
-            if(first<0) { first=int(map->exits.size()); map->exits.emplace_back(); }
-            if(last<0) { last=int(map->exits.size()); map->exits.emplace_back(); }
-        }
-        for(int sign:{1,-1}) {
-            if(road.flow && road.flow!=sign) continue;
-            traffic::Roads::Lane lane{sign>0 ? first : last,sign>0 ? last : first,{}};
-            lane.samples.reserve(road.rings.size());
-            const float speed=std::min(road.soft ? 7.f : 22.f,road.speed>0 ? road.speed : 13.89f);
-            for(size_t k=0;k<road.rings.size();++k) {
-                const auto& r=road.rings[sign>0 ? k : road.rings.size()-1-k];
-                const float offset=sign*side*std::min(.46f*r.half,2.1f);
-                const auto point=meters(r.p.x,r.p.y,0);
-                float bank=0;
-                const float surface=groundHeight(point,&bank)/u;
-                const float z=r.deck==railway::noDeck ? surface : r.deck;
-                if(r.deck!=railway::noDeck) bank=r.deckBank;
-                const auto p=Vector2Add(r.p,Vector2Scale(roads::left(r.forward),offset));
-                lane.samples.push_back({p,z+offset*bank,sign*bank,speed});
-            }
-            map->add(std::move(lane));
-        }
-    }
-    map->connect();
-    trafficRoads=std::move(map);
-}
-
 std::shared_ptr<const traffic::Scenery> EngineScene::buildTrafficScenery(std::span<const Instance> forest) const {
     constexpr float u=unitsPerMeter;
     std::vector<traffic::Barrier> nearby;
@@ -90,11 +23,11 @@ std::shared_ptr<const traffic::Scenery> EngineScene::buildTrafficScenery(std::sp
 void EngineScene::updateRoadTraffic(float seconds) {
     constexpr float u=unitsPerMeter;
     if(!(seconds>0)) return;
-    if(terrainLod!=0) trafficRoads.reset();
-    if(trafficRoads && !trafficScenery) trafficScenery=buildTrafficScenery(*trees);
-    if(!trafficRoads && !trafficWorker) return;
+    const auto& roads=trafficNetwork();
+    if(roads && !trafficScenery) trafficScenery=buildTrafficScenery(*trees);
+    if(!roads && !trafficWorker) return;
     traffic::Input input;
-    input.roads=trafficRoads;
+    input.roads=roads;
     input.scenery=trafficScenery;
     input.eye=Vector3Scale(observer,1/u);
     input.seconds=seconds;
@@ -135,7 +68,7 @@ void EngineScene::updateRoadTraffic(float seconds) {
         // for the presentation boundary and seat both LODs on the deck.
         const auto position=meters(car.p.x,car.p.y,car.z);
         car.card=Vector3Distance(observer,position)>=objectRanges.trafficTransition()*u;
-        if(auto hit=streets.contact(car.p,u)) car.z=hit->height;
+        if(auto z=routeHeight(car.p,car.z+1.2f,car.z)) car.z=*z;
         else if(car.displaced) car.z=groundHeight(position,nullptr)/u;
     }
 }
@@ -241,8 +174,8 @@ void EngineScene::buildTraffic() {
         if(d2<trafficClose_m*trafficClose_m*u*u) for(int i=0;i<4;++i) {
             const float x=(i<2 ? .5f : -.5f)*c.wheelbase,y=(i%2 ? -.5f : .5f)*c.track;
             const auto p=Vector2Add(car.p,{x*car.forward.x-y*car.forward.y,x*car.forward.y+y*car.forward.x});
-            if(const auto ground=streets.contact(p,u))
-                stroke[i]=std::clamp(ground->height-car.z-x*car.pitch-y*car.roll,-.09f,.09f);
+            if(const auto ground=routeHeight(p,car.z+1.2f,car.z))
+                stroke[i]=std::clamp(*ground-car.z-x*car.pitch-y*car.roll,-.09f,.09f);
         }
         const auto& draw=trafficDraws.emplace_back(trafficDraw(car,observer,trafficForward,trafficConeCos,stroke));
         if(draw.visible) {

@@ -1,6 +1,6 @@
 #pragma once
 #include "mechanics/vehicle_mass.hpp"
-#include <raymath.h>
+#include "common/geometry.hpp"
 #include <vector>
 
 namespace workshop {

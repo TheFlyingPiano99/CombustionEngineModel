@@ -1,7 +1,7 @@
 #pragma once
 #include "world/map_tile.hpp"
 #include "render/bridge_surface.hpp"
-#include <raymath.h>
+#include "common/geometry.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>

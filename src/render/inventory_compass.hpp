@@ -2,7 +2,7 @@
 
 #include "render/inventory_paint.hpp"
 #include "workshop/pocket_compass.hpp"
-#include <raymath.h>
+#include "common/geometry.hpp"
 #include <array>
 #include <cstdint>
 #include <vector>

@@ -1,0 +1,18 @@
+#plate { position: absolute; left: 22px; top: 105px; right: 533px; bottom: 92px; }
+#top, #drawing, #tabs, #pages, #bench { position: absolute; display: flex; }
+#top { top: 24px; right: 18px; }
+#drawing { bottom: 29px; left: 22px; }
+#tabs, #pages, #bench { left: 100%; margin-left: -512px; }
+#tabs { top: 105px; }
+#pages { bottom: 91px; }
+#bench { bottom: 29px; }
+[action] {
+    background-color: #efe8d0; color: #1e2f33; text-align: center;
+    font-size: 16px; line-height: 40px; width: 90px; margin-right: 6px;
+}
+#back { width: 116px; }
+#mode { width: 135px; }
+#tabs div { width: 117px; }
+#pages div { width: 98px; line-height: 36px; }
+#bench div { width: 92px; }
+[action]:hover, .selected { color: #efe8d0; background-color: #ad4d2b; }

@@ -3,11 +3,7 @@
 #include <chrono>
 #include <cstring>
 
-// Use the frame API privately: raylib also links its own copy of dr_mp3.
-#define DRMP3_API static
-#define DRMP3_PRIVATE static
 #define DR_MP3_NO_STDIO
-#define DR_MP3_IMPLEMENTATION
 #include <dr_mp3.h>
 
 namespace workshop_radio {

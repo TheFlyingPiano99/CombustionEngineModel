@@ -1,6 +1,7 @@
 #pragma once
 #include "mechanics/measured_assembly.hpp"
 #include "ui/workshop_ui.hpp"
+#include "ui/rml_document.hpp"
 #include <algorithm>
 #include <format>
 #include <utility>
@@ -18,7 +19,9 @@ class AssemblyDesk {
     float yaw = .62f, tilt = .32f;
     std::size_t selected = 0;
     static constexpr int rows = 12;
-    static Rectangle plateBox(float w, float h) { return {22,105,w-555,h-197}; }
+    ui::Document menu{"assembly.rml"};
+    static constexpr std::array actions{"back", "prev", "next", "xray", "rotate", "fit", "cycle", "drives",
+        "limits", "parts", "up", "down", "slower", "faster", "motor", "reverse", "advance", "mode"};
     int rowCount() const {
         return int(tab == 0 ? model.cylinders.size() : tab == 1 ? model.drives.size() :
                    tab == 2 ? model.limits.size() : model.details.size());
@@ -31,14 +34,6 @@ class AssemblyDesk {
         pan = {};
         rotation = model.plates[index].quarterTurns;
     }
-    static Rectangle control(int i, float w, float h) {
-        if (i == 17) return {w-286,24,135,40};
-        if (i == 0) return {w-140,24,116,40};
-        if (i < 6) return {22 + 96.f*(i-1),h-69,90,40};
-        if (i < 10) return {w-512 + 123.f*(i-6),105,117,40};
-        if (i < 12) return {w-512 + 104.f*(i-10),h-127,98,36};
-        return {w-512 + 98.f*(i-12),h-69,92,40};
-    }
 public:
     Assembly model;
     int index = 0;
@@ -48,16 +43,18 @@ public:
 
     bool input(workshop_ui::Input& in, Vector2 mouse, Vector2 delta, float w, float h) {
         int action = -1;
-        for (int i = 0; i < 18; ++i) if (CheckCollisionPointRec(mouse,control(i,w,h))) {
+        menu.update(w, h, mouse);
+        const auto target = menu.action();
+        for (int i = 0; i < int(actions.size()); ++i) if (target == actions[i]) {
             in.cursor = MOUSE_CURSOR_POINTING_HAND;
-            if (in.clicked[MOUSE_BUTTON_LEFT]) action = i;
+            if (in.clicked[GLFW_MOUSE_BUTTON_LEFT]) action = i;
         }
-        if (action == 0 || in.pressed[KEY_ESCAPE]) return false;
+        if (action == 0 || in.pressed[GLFW_KEY_ESCAPE]) return false;
         if (action == 17) dimensions = !dimensions;
-        const int offset = int(action == 2 || in.pressed[KEY_RIGHT])-int(action == 1 || in.pressed[KEY_LEFT]);
+        const int offset = int(action == 2 || in.pressed[GLFW_KEY_RIGHT])-int(action == 1 || in.pressed[GLFW_KEY_LEFT]);
         if (offset && dimensions) selected = (selected + model.cylinders.size()+offset) % model.cylinders.size();
         else if (offset) select(index+offset);
-        if (action == 3 || in.pressed[KEY_X]) select(index == 1 ? 0 : 1);
+        if (action == 3 || in.pressed[GLFW_KEY_X]) select(index == 1 ? 0 : 1);
         if (action == 4 && dimensions) yaw += std::numbers::pi_v<float>/2;
         else if (action == 4) { rotation = (rotation+1)%4; pan = {}; }
         if (action == 5 && dimensions) { yaw = .62f; tilt = .32f; }
@@ -67,14 +64,14 @@ public:
         if (action == 11) scroll += rows;
         if (action == 12) rpm = std::max(0.,rpm-model.ratedRPM/10);
         if (action == 13) rpm = std::min(model.ratedRPM,rpm+model.ratedRPM/10);
-        if (action == 14 || in.pressed[KEY_SPACE]) running = !running;
+        if (action == 14 || in.pressed[GLFW_KEY_SPACE]) running = !running;
         if (action == 15 || action == 16) {
             running = false;
             angle = model.wrap(angle + (action == 15 ? -1 : 1));
         }
-        const auto box = plateBox(w,h);
+        const auto box = menu.box("plate");
         if (dimensions && CheckCollisionPointRec(mouse,box)) {
-            if (in.buttons[MOUSE_BUTTON_RIGHT]) {
+            if (in.buttons[GLFW_MOUSE_BUTTON_RIGHT]) {
                 yaw += delta.x*.01f;
                 tilt = std::clamp(tilt+delta.y*.01f,-1.56f,1.56f);
             }
@@ -82,7 +79,7 @@ public:
             const float scale = std::clamp(zoom*std::pow(1.2f,in.wheel),1.f,8.f);
             const auto update = [&](float& pos, float pointer, float step, float span) {
                 pos = pointer + (pos-pointer)*scale/zoom;
-                if (in.buttons[MOUSE_BUTTON_RIGHT]) pos += step;
+                if (in.buttons[GLFW_MOUSE_BUTTON_RIGHT]) pos += step;
                 pos = std::clamp(pos,-span*(scale-1)/2,span*(scale-1)/2);
             };
             update(pan.x,mouse.x-box.x-box.width/2,delta.x,box.width);
@@ -147,7 +144,12 @@ public:
         note(box.height-29,"Prev / Next: cylinder     Right drag: orbit");
     }
 
-    void draw(workshop_ui::Canvas& canvas,float w,float h,float aspect, bool validPlate) const {
+    void draw(workshop_ui::Canvas& canvas,float w,float h,float aspect, bool validPlate) {
+        menu.text("mode", dimensions ? "Plates" : "Geometry");
+        menu.text("motor", running ? "Stop" : "Motor");
+        menu.style("motor", "selected", running);
+        for (int i = 0; i < 4; ++i) menu.style(actions[i+6], "selected", i == tab);
+        menu.update(w, h, workshop_ui::mousePosition());
         using namespace workshop_ui;
         const auto label = [](float x,float y,float size,const std::string& value,Color color,float width) {
             text(value.c_str(),{x,y},std::min(size,size*width/std::max(1.f,textWidth(value.c_str(),size))),color);
@@ -156,7 +158,7 @@ public:
         label(22,18,27,model.name,paper,w-325);
         label(22,58,16,model.source+"   /   MEASURED DRAWING   /   NO COMBUSTION MODEL",paper,w-325);
         const auto& sheet = model.plates[index];
-        const auto box = plateBox(w,h);
+        const auto box = menu.box("plate");
         rectangle(box,paper);
         if (dimensions) drawDimensions(box);
         else if (validPlate) {
@@ -230,12 +232,6 @@ public:
             }
         }
         label(left+218,h-116,15,std::format("{}-{} of {} / 1:100 time",std::min(rowCount(),scroll+1),std::min(rowCount(),scroll+rows),rowCount()),paper,265);
-        const char* labels[]{"Back","Prev","Next","X-ray","Rotate","Fit","Cycle","Drives","Limits","Parts","Up","Down","RPM -","RPM +",running?"Stop":"Motor","-1 deg","+1 deg",dimensions?"Plates":"Geometry"};
-        for (int i=0;i<18;++i) {
-            const auto r = control(i,w,h);
-            const bool on = i == tab+6 || (i==14 && running);
-            rectangle(r,on?accent:paper);
-            label(r.x+9,r.y+12,16,labels[i],on?paper:ink,r.width-15);
-        }
+        menu.render();
     }
 };

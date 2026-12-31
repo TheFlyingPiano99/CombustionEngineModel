@@ -1,3 +1,5 @@
+#include "common/image.hpp"
+#include <fstream>
 #include "ui/workshop_ui.hpp"
 #include "ui/navigation_map.hpp"
 #include "ui/dialogue_ui.hpp"
@@ -94,6 +96,12 @@ namespace {
         require(click(965,190+28*13).workshopLocationChange==-1,"Previous works on its right half too");
         gui.toggleWorkshopMenu(GUI::WorkshopMenu::world);
         require(click(820,190+28*14).workshopLocationChange==1,"Next works on its left half too");
+        gui.toggleWorkshopMenu(GUI::WorkshopMenu::world);
+        require(click(870,218).showWorkshops && click(801,190+28*2).returnToWorkshop,
+                "Selecting the current hangar requests a return");
+        const auto last=world::workshopLocations.size()-1;
+        require(world::workshopDestination(0,-1)==last && world::workshopDestination(last,1)==0 &&
+                world::workshopDestination(2,-2)==0,"Resolve named hangars and wrap in both directions");
     }
 
     void worldTimeControls() {
@@ -173,7 +181,7 @@ namespace {
         input.clicked[0]=input.buttons[0]=true;
         require(step().openPlaceSearch && gui.placeSearch.active,"World menu opens the search field");
         input.characters={'B','u','d','a','p','s','e','t',' ','&',' ',0xe9};
-        input.pressed[KEY_ENTER]=true;
+        input.pressed[GLFW_KEY_ENTER]=true;
         require(!step().flyTo,"Submitting a query must not automatically teleport");
         std::optional<navigation::Place> selected;
         for (int i=0;i<200 && !selected;++i) {
@@ -187,7 +195,7 @@ namespace {
                 !gui.workshopMenuOpen(GUI::WorkshopMenu::world),"Choose the second valid geocoder result");
         gui.toggleWorkshopMenu(GUI::WorkshopMenu::world);
         gui.placeSearch.active=true;
-        input.pressed[KEY_ESCAPE]=true;
+        input.pressed[GLFW_KEY_ESCAPE]=true;
         require(!step().flyTo && !gui.placeSearch.active,"Escape cancels search");
         gui.placeSearch.fetch={};
         gui.placeSearch.active=true;
@@ -198,7 +206,7 @@ namespace {
         for (int i=0;i<200 && !selected;++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
             gui.drawWorkshopMenus({});
-            input.pressed[KEY_ENTER]=true;
+            input.pressed[GLFW_KEY_ENTER]=true;
             selected=step().flyTo;
         }
         require(selected && selected->location.latitude_deg==-33.8 && selected->location.longitude_deg==151.2,
@@ -338,17 +346,17 @@ namespace {
         };
         require(ring.nearest()==Item::compass && ring.pose(Item::compass,1280,800).depth>
                 ring.pose(Item::map,1280,800).depth,"The nearest item starts selected");
-        turn(KEY_D);
+        turn(GLFW_KEY_D);
         const float side=ring.pose(Item::map,1280,800).center.x;
         require(side>640,"Scroll should move the map along the ring");
-        turn(KEY_A);
+        turn(GLFW_KEY_A);
         for(int i=0;i<30;++i) ring.controls(keys);
-        turn(KEY_LEFT);
+        turn(GLFW_KEY_LEFT);
         require(ring.pose(Item::bible,1280,800).center.x<640,"Left brings the Bible forward from the other side");
-        turn(KEY_RIGHT);
+        turn(GLFW_KEY_RIGHT);
         for(int i=0;i<30;++i) ring.controls(keys);
-        turn(KEY_D);
-        turn(KEY_ENTER);
+        turn(GLFW_KEY_D);
+        turn(GLFW_KEY_ENTER);
         std::optional<Item> used;
         for(int i=0;i<45 && !used;++i) used=ring.controls(keys);
         require(!ring.open && used==Item::map && ring.nearest()==Item::map,
@@ -359,9 +367,9 @@ namespace {
                 "Opening the map starts at the selected thumbnail");
         ring.open=true;
         const auto offCentre=ring.pose(Item::compass,1280,800);
-        keys.pressed[KEY_N]=true;
+        keys.pressed[GLFW_KEY_N]=true;
         require(ring.controls(keys,true)==Item::compass,"Select the off-centre compass");
-        keys.pressed[KEY_N]=false;
+        keys.pressed[GLFW_KEY_N]=false;
         const Pose held{{640,590},116};
         const auto first=ring.present(Item::compass,1280,800,0,held);
         const auto middle=ring.present(Item::compass,1280,800,.5f,held);
@@ -369,13 +377,13 @@ namespace {
                 Vector2Distance(middle.center,Vector2Lerp(first.center,held.center,.5f))<.001f &&
                 middle.scale>first.scale && middle.scale<held.scale,"Shortcut expands from its current slot");
         ring.open=true;
-        turn(KEY_TAB);
+        turn(GLFW_KEY_TAB);
         require(!ring.open,"Tab dismisses the ring without using anything");
         ring.open=true;
         const auto click=[&](std::optional<Item> hovered) {
-            keys.clicked[MOUSE_BUTTON_LEFT]=true;
+            keys.clicked[GLFW_MOUSE_BUTTON_LEFT]=true;
             const auto used=ring.controls(keys,false,hovered);
-            keys.clicked[MOUSE_BUTTON_LEFT]=false;
+            keys.clicked[GLFW_MOUSE_BUTTON_LEFT]=false;
             return used;
         };
         require(!click({}) && ring.open,"A click off the items leaves the inventory open");
@@ -410,33 +418,33 @@ namespace {
             input.pressed[key]=false;
             return used;
         };
-        require(!press(KEY_M,false) && !press(KEY_N,false),"Workshop engine keys are not navigation shortcuts");
+        require(!press(GLFW_KEY_M,false) && !press(GLFW_KEY_N,false),"Workshop engine keys are not navigation shortcuts");
         input.escapeReserved=true;
-        require(!press(KEY_M) && !press(KEY_N),"Text entry must not activate tools");
+        require(!press(GLFW_KEY_M) && !press(GLFW_KEY_N),"Text entry must not activate tools");
         input.escapeReserved=false;
-        require(press(KEY_M)==Item::map && !ring.open && ring.nearest()==Item::map &&
-                press(KEY_N)==Item::compass,"Direct keys select the carried tools without opening the ring");
+        require(press(GLFW_KEY_M)==Item::map && !ring.open && ring.nearest()==Item::map &&
+                press(GLFW_KEY_N)==Item::compass,"Direct keys select the carried tools without opening the ring");
         ring.open=true;
-        press(KEY_RIGHT);
-        press(KEY_ENTER);
+        press(GLFW_KEY_RIGHT);
+        press(GLFW_KEY_ENTER);
         ring.setAvailable(Item::map,false);
         for(int i=0;i<30;++i)
             require(!ring.controls(input),"Removing a pending selection must cancel it, not use a different tool");
-        require(!press(KEY_M) && ring.open && !std::string_view(ring.navigationHint()).contains("M MAP"),
+        require(!press(GLFW_KEY_M) && ring.open && !std::string_view(ring.navigationHint()).contains("M MAP"),
                 "Missing map has no shortcut or hint");
         ring.setAvailable(Item::bible,false);
-        press(KEY_LEFT);
-        require(ring.nearest()==Item::compass && press(KEY_ENTER)==Item::compass && !ring.open,
+        press(GLFW_KEY_LEFT);
+        require(ring.nearest()==Item::compass && press(GLFW_KEY_ENTER)==Item::compass && !ring.open,
                 "One carried item is always at the front");
         ring.setAvailable(Item::compass,false);
-        require(!press(KEY_M) && !press(KEY_N) && !ring.nearest(),"An empty inventory has no shortcuts");
+        require(!press(GLFW_KEY_M) && !press(GLFW_KEY_N) && !ring.nearest(),"An empty inventory has no shortcuts");
         ring.open=true;
-        require(!press(KEY_D) && !press(KEY_ENTER) && ring.open,"An empty ring cannot use an item");
+        require(!press(GLFW_KEY_D) && !press(GLFW_KEY_ENTER) && ring.open,"An empty ring cannot use an item");
         ring.setAvailable(Item::map,true);
-        require(!press(KEY_N) && ring.nearest()==Item::map && ring.pose(Item::map,1280,800).depth>0 &&
-                press(KEY_M)==Item::map && !ring.open,"The map alone works on the ring and by shortcut");
+        require(!press(GLFW_KEY_N) && ring.nearest()==Item::map && ring.pose(Item::map,1280,800).depth>0 &&
+                press(GLFW_KEY_M)==Item::map && !ring.open,"The map alone works on the ring and by shortcut");
         ring.setAvailable(Item::compass,true);
-        require(press(KEY_N)==Item::compass,"Returning the compass restores its binding");
+        require(press(GLFW_KEY_N)==Item::compass,"Returning the compass restores its binding");
     }
 
     void foldingMap() {
@@ -521,7 +529,7 @@ namespace {
         require(map.open && !map.following && std::abs(map.view.screen(project(site)).x-700)<.001,
                 "Drag pans the chart without changing the observer");
         input={};
-        input.pressed[KEY_HOME]=true;
+        input.pressed[GLFW_KEY_HOME]=true;
         map.controls(input,{},{},site);
         require(map.following && map.view.center.x==project(site).x,"Home resumes tracking");
         input={};
@@ -641,7 +649,7 @@ namespace {
         map.controls(input,{1190,22},{},site);
         input.clicked[0]=false;
         require(!map.weather.enabled,"No weather button remains on the paper");
-        press(KEY_W);
+        press(GLFW_KEY_W);
         require(map.weather.enabled && map.following && map.weather.layer==MapWeather::Layer::clouds,
                 "The weather toggle opens clouds without starting a drag");
         Canvas canvas;
@@ -668,11 +676,11 @@ namespace {
             return static_cast<unsigned char>(0);
         };
         const auto cloudRed=tint();
-        press(KEY_TWO);
+        press(GLFW_KEY_2);
         const auto wind=draw();
         require(map.weather.layer==MapWeather::Layer::wind && wind && wind->north==7 &&
                 canvas.vertices.size()>cloudCount,"Wind mode must add arrow geometry");
-        press(KEY_THREE);
+        press(GLFW_KEY_3);
         const auto temp=draw();
         require(map.weather.layer==MapWeather::Layer::temperature && temp && temp->temperature==26 &&
                 tint()!=cloudRed,"Temperature uses its own heatmap");
@@ -688,14 +696,14 @@ namespace {
         require(regional && regional->temperature<=20 && requests==beforeMap+1,
                 "Regional readings must arrive off-thread without extending the local sample");
         require(draw()->temperature==26,"Loaded grid must still match simulation at the player");
-        press(KEY_FOUR);
+        press(GLFW_KEY_4);
         const auto precip=draw();
         require(map.weather.layer==MapWeather::Layer::precipitation && precip &&
                 precip->precipitation==4 && tint()!=cloudRed && requests==beforeMap+1,
                 "Precipitation uses the live rate and the shared weather batch");
-        press(KEY_ONE);
+        press(GLFW_KEY_1);
         require(map.weather.layer==MapWeather::Layer::clouds,"1 returns to the cloud layer");
-        press(KEY_W);
+        press(GLFW_KEY_W);
         require(!map.weather.enabled && !draw() && canvas.vertices.empty(),"Disabled overlay emits no field");
     }
 
@@ -954,7 +962,7 @@ namespace {
         Canvas canvas;
         canvas.start(width, height);
         Input pointer;
-        pointer.buttons[MOUSE_BUTTON_LEFT] = pointer.clicked[MOUSE_BUTTON_LEFT] = true;
+        pointer.buttons[GLFW_MOUSE_BUTTON_LEFT] = pointer.clicked[GLFW_MOUSE_BUTTON_LEFT] = true;
         Frame frame(canvas, pointer);
         GUI gui;
         EngineDashboardData data;
@@ -982,7 +990,7 @@ namespace {
         Canvas canvas;
         canvas.start(width, height);
         Input pointer;
-        pointer.buttons[MOUSE_BUTTON_LEFT] = pointer.clicked[MOUSE_BUTTON_LEFT] = true;
+        pointer.buttons[GLFW_MOUSE_BUTTON_LEFT] = pointer.clicked[GLFW_MOUSE_BUTTON_LEFT] = true;
         Frame frame(canvas, pointer);
         GUI gui;
         EngineDashboardData data;
@@ -1058,7 +1066,7 @@ namespace {
         data.exhaustPressureWave_kPa[321] = 120.f;
         gui.update(data, 0);
         input.mouse = {143, 64};
-        input.clicked[MOUSE_BUTTON_LEFT] = input.buttons[MOUSE_BUTTON_LEFT] = true;
+        input.clicked[GLFW_MOUSE_BUTTON_LEFT] = input.buttons[GLFW_MOUSE_BUTTON_LEFT] = true;
         gui.readInput(0, false, false, false, true);
         const auto record = [&] {
             canvas.start(width, height);
@@ -1252,10 +1260,10 @@ namespace {
         gui.toggleWorkshopMenu(GUI::WorkshopMenu::audio);
         const auto click = [&](int row, float x) {
             pointer.mouse = {x, 280.f + 28 * row};
-            pointer.buttons[MOUSE_BUTTON_LEFT] = pointer.clicked[MOUSE_BUTTON_LEFT] = true;
+            pointer.buttons[GLFW_MOUSE_BUTTON_LEFT] = pointer.clicked[GLFW_MOUSE_BUTTON_LEFT] = true;
             EngineControlInput input;
             require(gui.readWorkshopMenus(input), "Audio controls must capture the pointer above the stations");
-            pointer.buttons[MOUSE_BUTTON_LEFT] = pointer.clicked[MOUSE_BUTTON_LEFT] = false;
+            pointer.buttons[GLFW_MOUSE_BUTTON_LEFT] = pointer.clicked[GLFW_MOUSE_BUTTON_LEFT] = false;
             EngineControlInput released;
             gui.readWorkshopMenus(released);
             return input;
@@ -1279,25 +1287,25 @@ namespace {
         gui.drawWorkshopMenus(data);
         gui.toggleWorkshopMenu(GUI::WorkshopMenu::world);
         pointer.mouse={881,190+28*15};
-        pointer.buttons[MOUSE_BUTTON_LEFT]=pointer.clicked[MOUSE_BUTTON_LEFT]=true;
+        pointer.buttons[GLFW_MOUSE_BUTTON_LEFT]=pointer.clicked[GLFW_MOUSE_BUTTON_LEFT]=true;
         EngineControlInput fps,release;
         require(gui.readWorkshopMenus(fps) && fps.viewSettings &&
                 std::abs(fps.viewSettings->scenery.minimumFps-37)<2,
                 "World keeps only the FPS slider after the workshop controls");
-        pointer.buttons[MOUSE_BUTTON_LEFT]=pointer.clicked[MOUSE_BUTTON_LEFT]=false;
+        pointer.buttons[GLFW_MOUSE_BUTTON_LEFT]=pointer.clicked[GLFW_MOUSE_BUTTON_LEFT]=false;
         gui.readWorkshopMenus(release);
         data.world.freeCamera=true;
         gui.update(data,0);
         for (int row : {1,13,14,0}) {
             pointer.mouse={881.f,190.f+28*row};
-            pointer.buttons[MOUSE_BUTTON_LEFT]=pointer.clicked[MOUSE_BUTTON_LEFT]=true;
+            pointer.buttons[GLFW_MOUSE_BUTTON_LEFT]=pointer.clicked[GLFW_MOUSE_BUTTON_LEFT]=true;
             EngineControlInput action;
             gui.readWorkshopMenus(action);
             require(!action.showWorkshops && !action.workshopLocationChange && !action.planetViewToggle &&
                     (!action.viewSettings || action.viewSettings->scenery==data.viewSettings->scenery) &&
                     action.openPlaceSearch==(row==0),
                     "Free flight keeps place search but hides workshop destinations and their hit targets");
-            pointer.buttons[MOUSE_BUTTON_LEFT]=pointer.clicked[MOUSE_BUTTON_LEFT]=false;
+            pointer.buttons[GLFW_MOUSE_BUTTON_LEFT]=pointer.clicked[GLFW_MOUSE_BUTTON_LEFT]=false;
             EngineControlInput release;
             gui.readWorkshopMenus(release);
         }
@@ -1307,7 +1315,7 @@ namespace {
         require(!gui.workshopMenuOpen(GUI::WorkshopMenu::audio), "Another menu must close Audio");
         gui.toggleWorkshopMenu(GUI::WorkshopMenu::atmosphere);
         pointer.mouse = {941,310};
-        pointer.buttons[MOUSE_BUTTON_LEFT] = pointer.clicked[MOUSE_BUTTON_LEFT] = true;
+        pointer.buttons[GLFW_MOUSE_BUTTON_LEFT] = pointer.clicked[GLFW_MOUSE_BUTTON_LEFT] = true;
         EngineControlInput air;
         require(gui.readWorkshopMenus(air) && air.atmosphere && air.atmosphere->pressure_kPa < 70 &&
                 air.atmosphere->temperature_C < 0, "Altitude slider sets both pressure and temperature");
@@ -1329,7 +1337,7 @@ namespace {
         data.schematicScene = &scene;
         gui.update(data, 0);
         gui.draw(data, true);
-        pointer.buttons[MOUSE_BUTTON_LEFT] = pointer.clicked[MOUSE_BUTTON_LEFT] = true;
+        pointer.buttons[GLFW_MOUSE_BUTTON_LEFT] = pointer.clicked[GLFW_MOUSE_BUTTON_LEFT] = true;
         pointer.mouse = {1140, 720};
         require(gui.readInput(0, false, true, true).schematicSelection.has_value(),
                 "The exposed right side must accept drawing clicks");
@@ -1400,6 +1408,22 @@ namespace {
                 "Chase camera must face ahead from behind without resetting zoom");
         chase.advance(.016f,0,false,{},-40);
         require(chase.zoom==40,"Extended chase zoom limit");
+        const auto hall=hangar::hall(EngineSceneModel::v8,2.1f);
+        const auto distance=[&](float x,float y,float height) {
+            return workshop::hangarSurfaceDistance(hall,{x,y,hall.floor_m+height});
+        };
+        for(float end:{hall.aft_m,hall.fore_m}) {
+            for(float offset:{-1.f,0.f,1.f})
+                require(distance(end+offset,0,2)>1.5f,"Leave the open doorway visible during fly-through");
+            require(distance(end,0,hall.eaves_m+1)<.01f,"Mask the gable above an open doorway");
+        }
+        for(float side:{-1.f,1.f}) {
+            const float y=side*hall.halfWidth_m*.5f;
+            require(distance(0,side*hall.halfWidth_m,2)<.01f &&
+                    distance(0,y,hall.roofHeight_m(y))<.01f,"Mask side wall and curved roof crossings");
+            require(std::abs(distance(0,y,hall.roofHeight_m(y)+side)-1)<.01f,
+                    "Fade on both sides of the roof");
+        }
         workshop::CameraMotion motion;
         const workshop::CameraPose a{{5,0,1},{0,0,1}}, b{{-5,0,1},{0,0,1}};
         motion.advance(a, 0);
@@ -1446,7 +1470,7 @@ namespace {
         Canvas canvas;
         canvas.start(width, height);
         Input pointer;
-        pointer.buttons[MOUSE_BUTTON_LEFT] = pointer.clicked[MOUSE_BUTTON_LEFT] = true;
+        pointer.buttons[GLFW_MOUSE_BUTTON_LEFT] = pointer.clicked[GLFW_MOUSE_BUTTON_LEFT] = true;
         Frame frame(canvas, pointer);
         GUI gui;
         EngineDashboardData data;
@@ -1491,7 +1515,7 @@ namespace {
         gui.update(data, 0);
         gui.draw(data, true);
         const auto read = [&] { return gui.readInput(0, false, true, true, false); };
-        const auto click = [&](float x, float y, int button = MOUSE_BUTTON_LEFT) {
+        const auto click = [&](float x, float y, int button = GLFW_MOUSE_BUTTON_LEFT) {
             pointer.mouse = {x, y};
             pointer.buttons[button] = pointer.clicked[button] = true;
             const auto action = read();
@@ -1502,14 +1526,14 @@ namespace {
         require(click(57, 32).engineChange == -1 && click(347, 32).engineChange == 1,
                 "The desk must offer both engine selector arrows");
         pointer.mouse = {347, 32};
-        pointer.clicked[MOUSE_BUTTON_LEFT] = pointer.buttons[MOUSE_BUTTON_LEFT] = true;
+        pointer.clicked[GLFW_MOUSE_BUTTON_LEFT] = pointer.buttons[GLFW_MOUSE_BUTTON_LEFT] = true;
         require(gui.readInput(0, false, false, false, true).engineChange == 0,
                 "The console nameplate must not switch engines");
-        pointer.clicked[MOUSE_BUTTON_LEFT] = pointer.buttons[MOUSE_BUTTON_LEFT] = false;
-        pointer.pressed[KEY_E] = true;
+        pointer.clicked[GLFW_MOUSE_BUTTON_LEFT] = pointer.buttons[GLFW_MOUSE_BUTTON_LEFT] = false;
+        pointer.pressed[GLFW_KEY_E] = true;
         require(gui.readInput(0, false, false, false, true).engineChange == 0 && read().engineChange == 1,
                 "Only the desk may cycle engines with E");
-        pointer.keys[KEY_LEFT_SHIFT] = true;
+        pointer.keys[GLFW_KEY_LEFT_SHIFT] = true;
         require(read().engineChange == -1, "Shift+E must select the previous design on the desk");
         pointer = {};
         require(!click(1160, 138).historyStep && !click(1230, 138).historyStep, "No history on a fresh desk");
@@ -1517,9 +1541,9 @@ namespace {
         gui.update(data, 0);
         require(click(1100, 138).deleteSelection && click(1160, 138).historyStep == -1 &&
                 click(1230, 138).historyStep == 1, "Desk delete, undo and redo must be reachable");
-        pointer.keys[KEY_LEFT_CONTROL] = pointer.pressed[KEY_Z] = true;
+        pointer.keys[GLFW_KEY_LEFT_CONTROL] = pointer.pressed[GLFW_KEY_Z] = true;
         require(read().historyStep == -1, "Ctrl+Z undoes an edit");
-        pointer.keys[KEY_LEFT_SHIFT] = true;
+        pointer.keys[GLFW_KEY_LEFT_SHIFT] = true;
         require(read().historyStep == 1, "Ctrl+Shift+Z redoes an edit");
         pointer = {};
         require(click(805, 138).saveEngine && click(966, 138).loadEngine, "Desk file buttons");
@@ -1530,9 +1554,9 @@ namespace {
         click(669, 138);
         gui.draw(data, true);
         click(1200, 607);
-        pointer.keys[KEY_LEFT_SHIFT] = true;
+        pointer.keys[GLFW_KEY_LEFT_SHIFT] = true;
         click(890, 607);
-        pointer.keys[KEY_LEFT_SHIFT] = false;
+        pointer.keys[GLFW_KEY_LEFT_SHIFT] = false;
         const auto limit = click(1120, 650);
         require(limit.applyPropeller && limit.appliedGovernorMaximum_rpm == 5090,
                 "Desk must apply coarse and fine governor changes, excluding cancelled edits");
@@ -1595,17 +1619,17 @@ namespace {
         click(80, 236);
         require(pointer.escapeReserved, "Double click must begin editing");
         pointer.characters = {'F', 'A', 'N'};
-        pointer.pressed[KEY_ENTER] = true;
+        pointer.pressed[GLFW_KEY_ENTER] = true;
         const auto renamed = read();
         require(renamed.drawingBefore && renamed.drawingBefore->front().label.empty(), "Remember the old label");
-        pointer.pressed[KEY_ENTER] = false;
+        pointer.pressed[GLFW_KEY_ENTER] = false;
         require(gui.drawing().front().label == "FAN" && !pointer.escapeReserved, "Rename should persist");
-        pointer.buttons[MOUSE_BUTTON_RIGHT] = pointer.clicked[MOUSE_BUTTON_RIGHT] = true;
+        pointer.buttons[GLFW_MOUSE_BUTTON_RIGHT] = pointer.clicked[GLFW_MOUSE_BUTTON_RIGHT] = true;
         require(!read().schematicSelection && !pointer.escapeReserved, "Right press must not select or rename");
-        pointer.clicked[MOUSE_BUTTON_RIGHT] = false;
+        pointer.clicked[GLFW_MOUSE_BUTTON_RIGHT] = false;
         pointer.delta = {-150, 0};
         read();
-        pointer.buttons[MOUSE_BUTTON_RIGHT] = false;
+        pointer.buttons[GLFW_MOUSE_BUTTON_RIGHT] = false;
         pointer.delta = {};
         read();
         require(click(80, 236).schematicSelection == engine_editor::PartRef{}, "Right drag must pan the drawing");
@@ -1663,10 +1687,11 @@ int main() {
     try {
         catalogSky();
         {
-            Image image=LoadImage(ENGINE_SKY_DIR "/lroc_color_2k.jpg");
-            require(image.data && image.width==image.height*2 && image.width>=2048,
+            std::ifstream input(ENGINE_SKY_DIR "/lroc_color_2k.jpg", std::ios::binary);
+            const std::vector<unsigned char> bytes(std::istreambuf_iterator<char>{input}, {});
+            auto image = media::decodeImage(bytes);
+            require(image.pixels && image.width==image.height*2 && image.width>=2048,
                     "Sky maps must decode as equirectangular textures");
-            UnloadImage(image);
         }
         pocketCompass();
         rotatingInventory();

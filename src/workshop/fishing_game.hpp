@@ -1,6 +1,6 @@
 #pragma once
 #include <algorithm>
-#include <raymath.h>
+#include "common/geometry.hpp"
 #include <cmath>
 #include <random>
 

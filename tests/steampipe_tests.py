@@ -81,9 +81,9 @@ class SteamScripts(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "case collision"):
                 steampipe.inventory(folder, "linux")
 
-    def test_mixed_editions(self):
-        file = self.root / "manifests/windows.json"
-        file.write_text(file.read_text().replace("workshop", "dashboard"))
+    def test_deprecated_dashboard(self):
+        for file in (self.root / "manifests").glob("*.json"):
+            file.write_text(file.read_text().replace("workshop", "dashboard"))
         with self.assertRaises(ValueError):
             steampipe.verify(self.root)
 

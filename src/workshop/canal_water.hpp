@@ -3,7 +3,7 @@
 #include <cmath>
 #include <optional>
 #include <vector>
-#include <raymath.h>
+#include "common/geometry.hpp"
 #include "workshop/canal_waves.hpp"
 
 namespace workshop {

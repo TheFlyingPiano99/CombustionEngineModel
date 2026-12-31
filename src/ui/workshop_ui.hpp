@@ -3,7 +3,11 @@
 #include <array>
 #include <cstddef>
 #include <vector>
-#include <raylib.h>
+#include "ui/primitives.hpp"
+#define GLFW_INCLUDE_NONE
+#include <GLFW/glfw3.h>
+
+enum { MOUSE_CURSOR_DEFAULT, MOUSE_CURSOR_POINTING_HAND, MOUSE_CURSOR_RESIZE_ALL };
 
 namespace workshop_ui {
     constexpr int width = 1280;

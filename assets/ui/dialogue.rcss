@@ -1,0 +1,23 @@
+#message {
+    position: absolute; left: 50%; margin-left: -432px; bottom: 27px;
+    width: 860px; height: 126px; background-color: #152c36f7;
+    border: 2px #f7c575; border-radius: 12px; color: #fff4d3;
+}
+#portrait { position: absolute; left: 63px; top: 55px; }
+#speaker {
+    position: absolute; top: -14px; left: 128px; width: 164px;
+    line-height: 30px; background-color: #ac4236; text-align: center; font-size: 20px;
+}
+#speech { position: absolute; top: 26px; left: 139px; font-size: 22px; white-space: pre; }
+#speech div { line-height: 32px; height: 32px; }
+#hint {
+    position: absolute; bottom: 3px; left: 139px; width: 604px; padding-top: 5px;
+    border-top: 1px #648581; font-size: 13px; color: #f7c575;
+}
+#skip {
+    position: absolute; right: 16px; bottom: 12px; width: 78px; line-height: 32px;
+    background-color: #f7c575; color: #192d32; text-align: center; font-size: 18px;
+}
+#skip:hover { background-color: #fff4d3; }
+.done, .complete .typing { display: none; }
+.complete .done { display: inline; }

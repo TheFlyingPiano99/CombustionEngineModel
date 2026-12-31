@@ -1,6 +1,6 @@
 #pragma once
 #include "world/map_tile.hpp"
-#include <raymath.h>
+#include "common/geometry.hpp"
 #include <limits>
 #include <optional>
 #include <span>

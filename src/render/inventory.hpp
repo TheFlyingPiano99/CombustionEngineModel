@@ -114,7 +114,7 @@ public:
 
     std::optional<Item> controls(const workshop_ui::Input& input,bool shortcuts=false,
                                  std::optional<Item> hovered={}) {
-        if(input.pressed[KEY_ESCAPE] || input.pressed[KEY_TAB]) {
+        if(input.pressed[GLFW_KEY_ESCAPE] || input.pressed[GLFW_KEY_TAB]) {
             if(const auto front=nearest()) settle(slot(*front));
             open=false;
             return {};
@@ -123,8 +123,8 @@ public:
         // tool. Keep the same front item on the next visit to the ring.
         if(shortcuts && !input.escapeReserved) {
             for(const auto item:items) {
-                if(!((item==Item::map && input.pressed[KEY_M]) ||
-                     (item==Item::compass && input.pressed[KEY_N]))) continue;
+                if(!((item==Item::map && input.pressed[GLFW_KEY_M]) ||
+                     (item==Item::compass && input.pressed[GLFW_KEY_N]))) continue;
                 if(open) departure=angleOf(slot(item));
                 else departure.reset();
                 settle(slot(item));
@@ -134,7 +134,7 @@ public:
         }
         const int count=int(items.size());
         if(!open || !count) return {};
-        if(input.clicked[MOUSE_BUTTON_LEFT] && hovered && contains(*hovered)) {
+        if(input.clicked[GLFW_MOUSE_BUTTON_LEFT] && hovered && contains(*hovered)) {
             // Retarget from the displayed angle, even mid-turn. A second
             // click can redirect the pending selection without snapping.
             const int index=slot(*hovered);
@@ -142,13 +142,13 @@ public:
             target=index;
             use=true;
         } else if(!use) {
-            const int direction=int(input.pressed[KEY_D] || input.pressed[KEY_RIGHT])
-                               -int(input.pressed[KEY_A] || input.pressed[KEY_LEFT]);
+            const int direction=int(input.pressed[GLFW_KEY_D] || input.pressed[GLFW_KEY_RIGHT])
+                               -int(input.pressed[GLFW_KEY_A] || input.pressed[GLFW_KEY_LEFT]);
             if(direction && count>1) {
                 target=(target+direction+count)%count;
                 remaining+=direction;
             }
-            use=input.pressed[KEY_ENTER] || input.pressed[KEY_KP_ENTER];
+            use=input.pressed[GLFW_KEY_ENTER] || input.pressed[GLFW_KEY_KP_ENTER];
         }
         // Ease into each detent, preserving the direction even with two
         // items. A quick turn + Enter uses the item once it arrives in front.

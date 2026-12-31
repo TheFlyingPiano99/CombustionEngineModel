@@ -37,12 +37,12 @@ void binding() {
     ring.open=true;
     workshop_ui::Input keys;
     keys.seconds=.05f;
-    keys.pressed[KEY_LEFT]=true;
+    keys.pressed[GLFW_KEY_LEFT]=true;
     ring.controls(keys);
-    keys.pressed[KEY_LEFT]=false;
+    keys.pressed[GLFW_KEY_LEFT]=false;
     for(int i=0;i<20;++i) ring.controls(keys);
     const auto selected=ring.pose(inventory::Item::bible,1280,800);
-    keys.pressed[KEY_ENTER]=true;
+    keys.pressed[GLFW_KEY_ENTER]=true;
     check(ring.controls(keys)==inventory::Item::bible && !ring.open,"Bible not usable from inventory");
     Bible bible;
     auto& b=bible.book;
@@ -142,7 +142,7 @@ void reading(const fs::path& dir) {
     click(443,31);
     workshop_ui::Input search;
     for(char c:std::string("Genesis 1:3")) search.characters.push_back(c);
-    search.pressed[KEY_ENTER]=true;
+    search.pressed[GLFW_KEY_ENTER]=true;
     reader.controls(search,{},1280,800);
     advance();
     check(reader.book.spread==0,"Search field did not navigate");
@@ -161,7 +161,7 @@ void reading(const fs::path& dir) {
     click(1100,770);
     advance();
     workshop_ui::Input extend;
-    extend.keys[KEY_LEFT_SHIFT]=extend.clicked[0]=true;
+    extend.keys[GLFW_KEY_LEFT_SHIFT]=extend.clicked[0]=true;
     reader.controls(extend,{x,y},1280,800);
     click(1020,28);
     const auto saved=Library::read(dir);

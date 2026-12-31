@@ -1,6 +1,6 @@
 #pragma once
 
-#include <raymath.h>
+#include "common/geometry.hpp"
 #include <limits>
 #include <optional>
 #include "workshop/test_stand.hpp"

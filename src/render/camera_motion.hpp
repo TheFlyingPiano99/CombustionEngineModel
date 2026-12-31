@@ -2,9 +2,21 @@
 #include <algorithm>
 #include <cmath>
 #include <numbers>
-#include <raymath.h>
+#include "common/geometry.hpp"
+#include "workshop/hangar.hpp"
 
 namespace workshop {
+    // Measure proximity to the opaque parts of the hangar in local metres.
+    // The sliding doors are open. Only the gables above the eaves span the ends.
+    inline float hangarSurfaceDistance(const hangar::Hall& hall,Vector3 eye) {
+        const float height=eye.z-hall.floor_m;
+        const float end=std::max(hall.aft_m-eye.x,eye.x-hall.fore_m);
+        const float shell=std::max(std::abs(eye.y)-hall.halfWidth_m,height-hall.roofHeight_m(eye.y));
+        const float wallsAndRoof=std::max(std::abs(shell),end);
+        const float gable=std::max({std::abs(end),shell,hall.eaves_m-height});
+        return std::min(wallsAndRoof,gable);
+    }
+
     struct FlightSpeed {
         static constexpr float limit_m_s=100'000.f;
         float setting_m_s=35.f;

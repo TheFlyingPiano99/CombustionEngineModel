@@ -13,6 +13,16 @@ function(engine_resource base relative)
     set(engine_files ${engine_files} "${relative}" PARENT_SCOPE)
 endfunction()
 
+# Load RmlUi documents relative to the runtime resource root.
+set(interface_files workshop.rcss dialog.rml dashboard.rml dashboard.rcss console.rml console.rcss
+    electric.rml electric.rcss desk.rml desk.rcss propeller.rml propeller.rcss
+    assembly.rml assembly.rcss bay.rml chrome.rml chrome.rcss
+    dialogue.rml dialogue.rcss paper.rml radio.rml radio.rcss routes.rml routes.rcss
+    search.rml search.rcss vehicle.rml vehicle.rcss)
+foreach(file IN LISTS interface_files)
+    engine_resource("${PROJECT_SOURCE_DIR}/assets" "ui/${file}")
+endforeach()
+
 # Only ship stock designs. --check-install also loads every name in stockNames.
 set(stock 170v allison-v1710-f3r balilla canal-launch continental-r975-c4 danube-t4
     ford-gaa jacobsen-ge12b om352 packard-v1650-7 seven two-stroke v12 v8)
@@ -24,38 +34,36 @@ foreach(name IN LISTS stock)
     endif()
 endforeach()
 
-if(ENGINE_VULKAN_VIEW)
-    set(assets assets/map/NotoSans-SemiBold.ttf assets/map/regions.txt assets/map/OFL.txt
-        assets/book/CrimsonText-Regular.ttf assets/book/OFL.txt assets/sky/lroc_color_2k.jpg
-        assets/sky/yale-v50.tsv assets/ambience/README.md assets/ambience/harbor.mp3
-        assets/ambience/metalshop.mp3 assets/ambience/winch-motor.wav assets/ambience/winch-snap.wav)
-    foreach(sound asphalt concrete dirt grass gravel mud rail skid slide water wet)
-        list(APPEND assets "assets/ambience/tires/${sound}.wav")
-    endforeach()
-    file(GLOB_RECURSE models CONFIGURE_DEPENDS RELATIVE "${PROJECT_SOURCE_DIR}" assets/models/*)
-    foreach(model IN LISTS models)
-        if(IS_SYMLINK "${PROJECT_SOURCE_DIR}/${model}" OR model MATCHES "/[.]")
-            continue()
-        endif()
-        string(TOLOWER "${model}" lower)
-        if(lower MATCHES "[.](fbx|glb|gltf|bin|obj|mtl|png|jpe?g|tga|dds|ktx2|webp)$" OR
-           lower MATCHES "/(license|credits|copying)([.](md|txt))?$")
-            list(APPEND assets "${model}")
-        endif()
-    endforeach()
-    foreach(asset IN LISTS assets)
-        engine_resource("${PROJECT_SOURCE_DIR}" "${asset}")
-    endforeach()
-    foreach(model IN LISTS engine_models)
-        file(RELATIVE_PATH relative "${PROJECT_BINARY_DIR}" "${model}")
-        engine_resource("${PROJECT_BINARY_DIR}" "${relative}")
-    endforeach()
-    install(FILES ${engine_shaders} DESTINATION "${engine_install_data}/shaders" COMPONENT Runtime)
-    foreach(shader IN LISTS engine_shaders)
-        file(RELATIVE_PATH relative "${engine_data}" "${shader}")
-        list(APPEND engine_files "${relative}")
-    endforeach()
-endif()
+set(assets assets/map/NotoSans-SemiBold.ttf assets/map/regions.txt assets/map/OFL.txt
+    assets/book/CrimsonText-Regular.ttf assets/book/OFL.txt assets/sky/lroc_color_2k.jpg
+    assets/sky/yale-v50.tsv assets/ambience/README.md assets/ambience/harbor.mp3
+    assets/ambience/metalshop.mp3 assets/ambience/winch-motor.wav assets/ambience/winch-snap.wav)
+foreach(sound asphalt concrete dirt grass gravel mud rail skid slide water wet)
+    list(APPEND assets "assets/ambience/tires/${sound}.wav")
+endforeach()
+file(GLOB_RECURSE models CONFIGURE_DEPENDS RELATIVE "${PROJECT_SOURCE_DIR}" assets/models/*)
+foreach(model IN LISTS models)
+    if(IS_SYMLINK "${PROJECT_SOURCE_DIR}/${model}" OR model MATCHES "/[.]")
+        continue()
+    endif()
+    string(TOLOWER "${model}" lower)
+    if(lower MATCHES "[.](fbx|glb|gltf|bin|obj|mtl|png|jpe?g|tga|dds|ktx2|webp)$" OR
+       lower MATCHES "/(license|credits|copying)([.](md|txt))?$")
+        list(APPEND assets "${model}")
+    endif()
+endforeach()
+foreach(asset IN LISTS assets)
+    engine_resource("${PROJECT_SOURCE_DIR}" "${asset}")
+endforeach()
+foreach(model IN LISTS engine_models)
+    file(RELATIVE_PATH relative "${PROJECT_BINARY_DIR}" "${model}")
+    engine_resource("${PROJECT_BINARY_DIR}" "${relative}")
+endforeach()
+install(FILES ${engine_shaders} DESTINATION "${engine_install_data}/shaders" COMPONENT Runtime)
+foreach(shader IN LISTS engine_shaders)
+    file(RELATIVE_PATH relative "${engine_data}" "${shader}")
+    list(APPEND engine_files "${relative}")
+endforeach()
 
 # Compile the expected paths into --check-install, independent of the installed tree.
 list(SORT engine_files)

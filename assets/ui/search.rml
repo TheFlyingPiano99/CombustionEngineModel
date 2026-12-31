@@ -1,0 +1,22 @@
+<rml>
+<head>
+    <link type="text/rcss" href="workshop.rcss"/>
+    <link type="text/rcss" href="search.rcss"/>
+</head>
+<body>
+<div id="search" action="capture">
+    WORLD / FLY TO
+    <div id="dismiss" action="dismiss">X</div>
+    <div id="query"><div id="input"/></div>
+    <div id="status"/>
+    <div id="place-list"/>
+    <div id="help">UP/DOWN  SELECT    ENTER  FLY    ESC  BACK</div>
+</div>
+<div class="hidden">
+    <div id="place-prototype" class="place" action="place">
+        <div class="name" field="name"/><div class="region" field="region"/>
+        <div class="coordinates" field="coordinates"/>
+    </div>
+</div>
+</body>
+</rml>

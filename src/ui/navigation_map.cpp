@@ -201,7 +201,7 @@ struct Painter {
         for (auto [f,x,y,angle]:labels) {
             const auto& font=sheet.view.zoom<3 ? fonts.small :
                 f->minZoom<=6 ? fonts.large : f->minZoom<=11 ? fonts.medium : fonts.small;
-            int width=font.layout(f->name,[](int,int,const Image&){});
+            int width=font.layout(f->name,[](int,int,const workshop_ui::Glyph&){});
             if (!width) continue;
             const float c=std::cos(angle),s=std::sin(angle);
             int dx=int(std::abs(c)*width*.5+std::abs(s)*10)+4;
@@ -217,8 +217,8 @@ struct Painter {
             const Color tint=f->admin ? Color{130,65,101,255} : f->waterLabel
                  ? Color{19,92,139,255} : f->ink==Ink::park ? Color{24,96,55,255} : ink;
             // Sample back into each glyph so rotated street names don't have holes.
-            for (int pass=0;pass<2;++pass) font.layout(f->name,[&](int left,int top,const Image& g) {
-                const auto mask=static_cast<const unsigned char*>(g.data);
+            for (int pass=0;pass<2;++pass) font.layout(f->name,[&](int left,int top,const workshop_ui::Glyph& g) {
+                const auto mask=g.mask.data();
                 const int l=left-width/2,t=top-(&font==&fonts.large ? 13:10);
                 const int cx=x+int(c*(l+g.width*.5)-s*(t+g.height*.5));
                 const int cy=y+int(s*(l+g.width*.5)+c*(t+g.height*.5));
@@ -309,9 +309,9 @@ void drawHangars(const View& view,Vector2 player,Vector2 mouse) {
 void placeText(const std::string& value, Rectangle area, Color color, bool alignEnd) {
     static const Typeface font(Fonts::load(),18);
     int start = int(area.x);
-    if (alignEnd) start -= std::max(0,font.layout(value,[](int,int,const Image&){})-int(area.width));
-    font.layout(value,[&](int left,int top,const Image& glyph) {
-        const auto mask=static_cast<const unsigned char*>(glyph.data);
+    if (alignEnd) start -= std::max(0,font.layout(value,[](int,int,const workshop_ui::Glyph&){})-int(area.width));
+    font.layout(value,[&](int left,int top,const workshop_ui::Glyph& glyph) {
+        const auto mask=glyph.mask.data();
         const int x=start+left;
         if (x<area.x || x+glyph.width>area.x+area.width) return;
         for (int j=0;j<glyph.height;++j) {
@@ -428,20 +428,20 @@ void Map::toggle(world::Geodetic position) {
 
 void Map::controls(const workshop_ui::Input& input,Vector2 mouse,Vector2 delta,world::Geodetic position) {
     pointer=mouse;
-    if(input.pressed[KEY_W]) weather.enabled=!weather.enabled;
-    for(int i=0;i<4;++i) if(input.pressed[KEY_ONE+i]) {
+    if(input.pressed[GLFW_KEY_W]) weather.enabled=!weather.enabled;
+    for(int i=0;i<4;++i) if(input.pressed[GLFW_KEY_1+i]) {
         weather.enabled=true;
         weather.layer=MapWeather::Layer(i);
     }
-    if (input.pressed[KEY_HOME]) {
+    if (input.pressed[GLFW_KEY_HOME]) {
         following=true;
         view.center=project(position);
     }
     const bool inside=mouse.x>=0 && mouse.y>=0 && mouse.x<view.width && mouse.y<view.height;
     dragging=inside && input.buttons[0] && (dragging || input.clicked[0]);
     const double speed=std::min(input.seconds,.1f)*560;
-    const double dx=speed*(input.keys[KEY_LEFT]-input.keys[KEY_RIGHT]);
-    const double dy=speed*(input.keys[KEY_UP]-input.keys[KEY_DOWN]);
+    const double dx=speed*(input.keys[GLFW_KEY_LEFT]-input.keys[GLFW_KEY_RIGHT]);
+    const double dy=speed*(input.keys[GLFW_KEY_UP]-input.keys[GLFW_KEY_DOWN]);
     if (dx || dy || (dragging && !input.clicked[0] && (delta.x || delta.y))) {
         view.move(dx+(dragging?delta.x:0),dy+(dragging?delta.y:0));
         following=false;
@@ -450,7 +450,7 @@ void Map::controls(const workshop_ui::Input& input,Vector2 mouse,Vector2 delta,w
         view.zoomAt(.5*input.wheel,mouse.x,mouse.y);
         following=false;
     }
-    const int step=input.pressed[KEY_EQUAL]+input.pressed[KEY_KP_ADD]-input.pressed[KEY_MINUS]-input.pressed[KEY_KP_SUBTRACT];
+    const int step=input.pressed[GLFW_KEY_EQUAL]+input.pressed[GLFW_KEY_KP_ADD]-input.pressed[GLFW_KEY_MINUS]-input.pressed[GLFW_KEY_KP_SUBTRACT];
     if (step) view.zoomAt(step,view.width*.5,view.height*.5);
 }
 

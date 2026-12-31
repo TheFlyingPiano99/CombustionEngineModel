@@ -1,0 +1,34 @@
+<rml>
+<head>
+    <link type="text/rcss" href="workshop.rcss"/>
+    <link type="text/rcss" href="electric.rcss"/>
+</head>
+<body>
+<div id="titleboard">ELECTRICAL SWITCHBOARD<div>CIRCUIT BREAKERS / LOADS AND SUPPLY</div></div>
+<div id="meter"/>
+<div id="board">
+    <div id="circuit-list"/>
+    <div id="scroll">SCROLL FOR MORE CIRCUITS</div>
+</div>
+<div id="supply">
+    <div id="lamp" class="tile" action="lamp">CEILING LAMP<div id="lamp-value" class="reading"/></div>
+    <div class="tile">TRANSFORMER TAP<div class="reading" id="tap"/>
+        <div class="lower" id="tap-down" action="tap-down">&lt;</div><div class="raise" id="tap-up" action="tap-up">&gt;</div>
+    </div>
+    <div class="tile">DIODE DROP<div class="reading" id="diode"/>
+        <div class="lower" id="diode-down" action="diode-down">&lt;</div><div class="raise" id="diode-up" action="diode-up">&gt;</div>
+    </div>
+    <div class="tile">REGULATOR<div class="reading" id="trim"/>
+        <div class="lower" id="trim-down" action="trim-down">&lt;</div><div class="raise" id="trim-up" action="trim-up">&gt;</div>
+    </div>
+    <div id="summary"/>
+</div>
+<div class="hidden">
+    <div class="cell" id="circuit-prototype">
+        <div class="tile" field="breaker" action="breaker">
+            <div field="label"/><div field="reading" class="reading"/>
+        </div>
+    </div>
+</div>
+</body>
+</rml>

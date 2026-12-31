@@ -1,0 +1,62 @@
+<rml>
+<head>
+    <link type="text/rcss" href="workshop.rcss"/>
+    <link type="text/rcss" href="chrome.rcss"/>
+</head>
+<body>
+<div id="menu">
+    <div id="frame"/>
+    <div id="masthead">
+        <div class="emblem"><div class="crossbar"/><div class="hub"/></div>
+        COMBUSTION ENGINE<br/>MODEL
+        <div id="subtitle">AVIATION WORKSHOP / ENGINE TEST STAND</div>
+    </div>
+    <div id="choices">
+        <div id="start" class="key selected" action="start">
+            <div class="initial">ENTER WORKSHOP</div><div class="resume">RESUME</div>
+        </div>
+        <div id="exit" class="key" action="exit">EXIT</div>
+        <div id="loading">WORLD TILES <span id="tiles"/><div id="rail"><div id="progress"/></div></div>
+    </div>
+    <div id="footer">
+        <div class="initial">ENTER TO START</div>
+        <div class="resume">PAUSED  /  ENTER TO RESUME<br/>OpenFreeMap / (c) OpenMapTiles / Data (c) OpenStreetMap contributors / Photon</div>
+    </div>
+</div>
+<div id="tools">
+    <div id="left">
+        <div id="settings">
+            <div class="key" id="camera" action="camera">CAMERA</div>
+            <div class="key" id="smoke" action="smoke">SMOKE</div>
+            <div class="key" id="avatar" action="avatar">AVATAR</div>
+            <div class="key" id="obstacle" action="obstacle">OBSTACLE</div>
+            <div class="key" id="audio" action="audio">AUDIO</div>
+            <div class="key" id="atmosphere" action="atmosphere">ATMOSPHERE</div>
+        </div>
+        <div class="key" id="world" action="world">WORLD</div>
+        <div class="key selected" id="spawn" action="spawn">SPAWN <span id="vehicle"/></div>
+    </div>
+    <div id="right">
+        <div id="stations">
+            <div class="key" id="engine" action="engine">ENGINE</div>
+            <div class="key" id="console" action="console">CONSOLE</div>
+            <div class="key" id="desk" action="desk">DESK</div>
+            <div id="testing">TEST IN PROGRESS</div>
+            <div class="key" id="radio" action="radio">RADIO</div>
+        </div>
+        <div class="key" id="visibility" action="visibility"><span id="hide">HIDE</span><span id="show">SHOW</span> GUI</div>
+    </div>
+    <div id="history">
+        <div class="key" id="undo" action="undo">UNDO</div>
+        <div class="key" id="redo" action="redo">REDO</div>
+    </div>
+    <div id="incomplete">INCOMPLETE DESIGN / SIMULATION PAUSED</div>
+    <div id="bay" class="key" action="bay">VEHICLE BAY  [B]</div>
+</div>
+<div id="capture">
+    <div id="phase"/><div id="setting"/>
+    <div id="meter"><div id="completed"/></div>
+    <div class="key" id="stop" action="stop">CANCEL</div>
+</div>
+</body>
+</rml>

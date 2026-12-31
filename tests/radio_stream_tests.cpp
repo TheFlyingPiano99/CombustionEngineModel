@@ -1,4 +1,5 @@
 #include "audio/radio_stream.hpp"
+#include "audio/audio_file.hpp"
 #include "app/audio_preferences.hpp"
 #include "audio/workshop_radio.hpp"
 #include <atomic>
@@ -118,6 +119,10 @@ namespace {
         std::ifstream input(path, std::ios::binary);
         std::vector<unsigned char> mp3(std::istreambuf_iterator<char>(input), {});
         require(mp3.size() > 32768, "missing MP3 test data");
+        const auto local = decode(path);
+        require(local.size() > Receiver::sampleRate &&
+                std::ranges::any_of(local, [](auto s) { return s != 0; }),
+                "Local MP3 should decode into non-silent mono receiver samples");
         std::atomic<int> requests = 0;
         RadioStream stream([&](const std::string& url, const Download& sink) {
             ++requests;

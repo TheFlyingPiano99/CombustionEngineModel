@@ -54,9 +54,8 @@ int editionIndex(std::string_view code) {
 std::string fold(const std::string& s) {
     std::string out;
     out.reserve(s.size());
-    for(const char* p=s.c_str();*p;) {
-        int n=0,c=GetCodepointNext(p,&n);
-        p+=std::max(n,1);
+    for (Rml::StringIteratorU8 it(s); it; ++it) {
+        int c = int(*it);
         if(c>='A' && c<='Z') c+='a'-'A';
         if(c>=0xc0 && c<=0xde) c+=32;
         switch(c) {
@@ -85,7 +84,7 @@ std::vector<unsigned char> fontFile() {
 }
 
 int widthOf(const workshop_ui::Typeface& face,std::string_view s) {
-    return face.layout(s,[](int,int,const Image&){});
+    return face.layout(s,[](int,int,const workshop_ui::Glyph&){});
 }
 
 void fill(Print& image,int x,int y,int w,int h,Color c) {
@@ -98,8 +97,8 @@ void fill(Print& image,int x,int y,int w,int h,Color c) {
 void lettering(Print& image,const workshop_ui::Typeface& face,std::string_view s,
                int x,int y,Color color,bool center=false) {
     if(center) x-=widthOf(face,s)/2;
-    face.layout(s,[&](int left,int top,const Image& glyph) {
-        const auto* mask=static_cast<const unsigned char*>(glyph.data);
+    face.layout(s,[&](int left,int top,const workshop_ui::Glyph& glyph) {
+        const auto* mask=glyph.mask.data();
         for(int j=0;j<glyph.height;++j) for(int i=0;i<glyph.width;++i) {
             const int px=x+left+i,py=y+top+j;
             if(px<0 || px>=image.width || py<0 || py>=image.height) continue;
@@ -247,9 +246,8 @@ void Volume::paginate(std::stop_token stop) {
             if(end==start) {
                 // Very long compounds must not cross the column rule.
                 while(end<text.size()) {
-                    int n=0;
-                    GetCodepointNext(text.data()+end,&n);
-                    const auto next=std::min(text.size(),end+std::max(1,n));
+                    const auto next = std::size_t(Rml::StringUtilities::SeekForwardUTF8(
+                        text.data()+end+1, text.data()+text.size()) - text.data());
                     if(end>start && widthOf(face,text.substr(start,next-start))>available) break;
                     end=next;
                 }
@@ -544,19 +542,19 @@ void Bible::find() {
 void Bible::controls(workshop_ui::Input& in,Vector2 mouse,float w,float h) {
     if(!book.raised) return;
     const auto& key=in.pressed;
-    const bool click=in.clicked[MOUSE_BUTTON_LEFT];
+    const bool click=in.clicked[GLFW_MOUSE_BUTTON_LEFT];
     const Layout ui(w,h,panel==Panel::bookmarks);
     const auto at=[&](Rectangle r){return CheckCollisionPointRec(mouse,r);};
-    if(key[KEY_ESCAPE] && (typing || panel!=Panel::none)) {
+    if(key[GLFW_KEY_ESCAPE] && (typing || panel!=Panel::none)) {
         typing=false;
         panel=Panel::none;
         return;
     }
-    if(key[KEY_TAB] || key[KEY_ESCAPE] || (click && at(ui.close))) {
+    if(key[GLFW_KEY_TAB] || key[GLFW_KEY_ESCAPE] || (click && at(ui.close))) {
         book.raised=false;
         return;
     }
-    if(!in.buttons[MOUSE_BUTTON_LEFT]) drag=false;
+    if(!in.buttons[GLFW_MOUSE_BUTTON_LEFT]) drag=false;
     if(click) {
         typing=at(ui.search);
         if(at(ui.edition) || at(ui.marks)) {
@@ -580,7 +578,7 @@ void Bible::controls(workshop_ui::Input& in,Vector2 mouse,float w,float h) {
         }
     }
     if(panel!=Panel::none) {
-        scroll=std::clamp(scroll-int(in.wheel)*3+int(key[KEY_DOWN])-int(key[KEY_UP]),
+        scroll=std::clamp(scroll-int(in.wheel)*3+int(key[GLFW_KEY_DOWN])-int(key[GLFW_KEY_UP]),
                           0,std::max(0,entries()-Layout::page));
         if(click) {
             if(!at(ui.list)) panel=Panel::none;
@@ -591,31 +589,29 @@ void Bible::controls(workshop_ui::Input& in,Vector2 mouse,float w,float h) {
         }
         return;
     }
-    if(key[KEY_F] && (in.keys[KEY_LEFT_CONTROL] || in.keys[KEY_RIGHT_CONTROL])) typing=true;
+    if(key[GLFW_KEY_F] && (in.keys[GLFW_KEY_LEFT_CONTROL] || in.keys[GLFW_KEY_RIGHT_CONTROL])) typing=true;
     if(typing) {
         for(const int c:in.characters) if(c>=32 && query.size()<96) {
-            int length=0;
-            const auto* bytes=CodepointToUTF8(c,&length);
-            query.append(bytes,length);
+            query += Rml::StringUtilities::ToUTF8(Rml::Character(c));
         }
-        if(key[KEY_A] && (in.keys[KEY_LEFT_CONTROL] || in.keys[KEY_RIGHT_CONTROL])) query.clear();
-        if((key[KEY_BACKSPACE] || in.repeated[KEY_BACKSPACE]) && !query.empty()) {
+        if(key[GLFW_KEY_A] && (in.keys[GLFW_KEY_LEFT_CONTROL] || in.keys[GLFW_KEY_RIGHT_CONTROL])) query.clear();
+        if((key[GLFW_KEY_BACKSPACE] || in.repeated[GLFW_KEY_BACKSPACE]) && !query.empty()) {
             auto pos=query.size()-1;
             while(pos && (static_cast<unsigned char>(query[pos])&192)==128) --pos;
             query.resize(pos);
         }
-        if(key[KEY_ENTER] || key[KEY_KP_ENTER]) find();
+        if(key[GLFW_KEY_ENTER] || key[GLFW_KEY_KP_ENTER]) find();
         return;
     }
     if(!volume) {
         if(!loading && click && at(ui.retry)) load(library.edition);
         return;
     }
-    const int direction=int(key[KEY_RIGHT] || key[KEY_PAGE_DOWN] || in.wheel<0 || (click && at(ui.forward)))-
-                        int(key[KEY_LEFT] || key[KEY_PAGE_UP] || in.wheel>0 || (click && at(ui.back)));
-    if(direction || key[KEY_HOME] || key[KEY_END]) {
+    const int direction=int(key[GLFW_KEY_RIGHT] || key[GLFW_KEY_PAGE_DOWN] || in.wheel<0 || (click && at(ui.forward)))-
+                        int(key[GLFW_KEY_LEFT] || key[GLFW_KEY_PAGE_UP] || in.wheel>0 || (click && at(ui.back)));
+    if(direction || key[GLFW_KEY_HOME] || key[GLFW_KEY_END]) {
         const int last=volume->spreads()-1;
-        book.go(key[KEY_HOME] ? 0 : key[KEY_END] ? last : std::clamp(book.destination+direction,0,last));
+        book.go(key[GLFW_KEY_HOME] ? 0 : key[GLFW_KEY_END] ? last : std::clamp(book.destination+direction,0,last));
         return;
     }
     if(book.opening()<1 || book.turning()) return;
@@ -625,7 +621,7 @@ void Bible::controls(workshop_ui::Input& in,Vector2 mouse,float w,float h) {
     if(verse) {
         in.cursor=MOUSE_CURSOR_POINTING_HAND;
         if(click) {
-            if(anchor<0 || !(in.keys[KEY_LEFT_SHIFT] || in.keys[KEY_RIGHT_SHIFT])) anchor=*verse;
+            if(anchor<0 || !(in.keys[GLFW_KEY_LEFT_SHIFT] || in.keys[GLFW_KEY_RIGHT_SHIFT])) anchor=*verse;
             drag=true;
         }
         if(drag && anchor>=0) {

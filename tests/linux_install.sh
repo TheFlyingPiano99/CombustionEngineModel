@@ -31,14 +31,9 @@ for package in "$@"; do
     libraries=$(ldd "$app")
     echo "$libraries"
     if grep -Fq 'not found' <<< "$libraries"; then exit 1; fi
-    case "$package" in
-        *-workshop-*) test -s "$resources/assets/models/hangar.fbx" ;;
-        *-dashboard-*)
-            test ! -e "$resources/assets"
-            if grep -q libvulkan <<< "$libraries"; then exit 1; fi
-            ;;
-        *) exit 2 ;;
-    esac
+    test -s "$resources/assets/models/hangar.fbx"
+    test -s "$resources/ui/routes.rml"
+    test -s "$resources/shaders/route_prism.vert.spv"
     (cd /tmp && "$app" --check-install)
     "${remove[@]}"
     test ! -e "$app"

@@ -2,7 +2,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <raymath.h>
+#include "common/geometry.hpp"
 #include "workshop/test_stand.hpp"
 
 namespace sun_shadow {
