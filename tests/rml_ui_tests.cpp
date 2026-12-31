@@ -5,6 +5,7 @@
 #include "ui/panel_views.hpp"
 #include "ui/vehicle_bay.hpp"
 #include "ui/workshop_ui.hpp"
+#include "world/route_parameters.hpp"
 #include <stdexcept>
 
 namespace {
@@ -42,6 +43,32 @@ int main() {
     require(chrome.action().empty(), "Hidden menus cannot consume clicks");
     chrome.update(state, 1280, 800, {1220,30});
     require(chrome.action() == "visibility", "Restore controls");
+
+    ui::Document routes("routes.rml");
+    routes.repeat("parameter", world::routes::controls.size());
+    routes.update(1280, 800, {24,75});
+    require(routes.action() == "collapse", "F8 heading toggles the placement editor");
+    routes.update(1280, 800, {204,140});
+    require(routes.action() == "minus0", "F8 decrement");
+    routes.update(1280, 800, {240,400});
+    require(routes.action() == "edit9", "F8 requested corner radius");
+    routes.update(1280, 800, {314,488});
+    require(routes.action() == "plus12", "F8 last bridge control");
+    const auto tile = routes.box("tile-map");
+    routes.move("placement", {90,100});
+    routes.update(1600, 800, {314,488});
+    require(routes.action() != "plus12", "Moving the F8 panel releases the old target");
+    routes.update(1600, 800, {390,524});
+    require(routes.action() == "plus12", "F8 step buttons follow the stylesheet layout");
+    bool painted = false;
+    routes.render([&](const ui::Instrument& face) {
+        painted = face.id == "tile-map" && face.box.x == tile.x + 320 && face.box.height == tile.height;
+    });
+    require(painted, "F8 tile instrument stays on the right after resize");
+    routes.show("placement", false);
+    routes.update(1600, 800, {390,524});
+    require(routes.action().empty(), "F8 status views release the placement controls");
+
     ui::VehicleBay bay;
     bay.update({}, false, 1280, 800, {460,250});
     require(bay.action() == "model0", "Catalogue entries dispatch by model");

@@ -1809,11 +1809,11 @@ void displayPreloads(const Inspection& frame,View view,const Camera& camera) {
             if(length(a-b)>1e-6) camera.diamond(b,m.self,m.fold);
         }
     }
-    if(frame.outlines) drawOutline(*frame.outlines,view,camera);
-    else if(!frame.data) {
-        if(view==View::volumes) testedVolumes(Sweep{wide.key.options.height*.5},{},{},camera);
-        else if(view==View::sharp || view==View::rounded) drawOutline({},view,camera);
-    }
+    if(frame.outlines) drawOutline(*frame.outlines,camera);
+}
+double Inspection::volumeHeight() const {
+    if(data) return 2*data->tested.halfHeight;
+    return wide?wide->key.options.height:0;
 }
 struct Worker {
     std::shared_ptr<world::routes::RouteFocus> focus=std::make_shared<world::routes::RouteFocus>();
@@ -2164,11 +2164,11 @@ route_inspection::Inspection EngineScene::routeInspection(route_inspection::View
     return inspect({candidate?candidate.get():active});
 }
 
-void EngineScene::drawRouteTiles(route_inspection::View mode,const route_inspection::Camera& camera,
-                                 const route_inspection::Inspection* frame) const {
+route_inspection::TileMap EngineScene::routeTiles(route_inspection::View mode,
+                                                 const route_inspection::Inspection& frame) const {
     namespace ri=route_inspection;
     using world::routes::TileState;
-    if(!routeWorker || mode==ri::View::normal || !ri::enabled(mode)) return;
+    if(!routeWorker || mode==ri::View::normal || !ri::enabled(mode)) return {};
     const auto& w=*routeWorker;
     const bool uploads=mode==ri::View::uploads;
     const bool curves=mode==ri::View::curves,geometry=mode==ri::View::fill || ri::statusOnly(mode);
@@ -2191,7 +2191,7 @@ void EngineScene::drawRouteTiles(route_inspection::View mode,const route_inspect
     const auto inRange=[&](Point p){
         return world::routes::Window{p,(geometry?ri::geometrySide:ri::cellSide)/2}.intersectsDisk(w.view.eye,radius);
     };
-    if(uploads) {if(frame) tiles=frame->uploads;}
+    if(uploads) tiles=frame.uploads;
     else if(!curves && !geometry) tiles=w.wide.preview(w.view);
     else {
         for(auto [point,state]:w.focus->preview(curves)) {
@@ -2267,8 +2267,7 @@ void EngineScene::drawRouteTiles(route_inspection::View mode,const route_inspect
             if(w.wide.key.frame==routeEpoch) for(const auto& [cell,area]:w.wide.ready)
                 for(const auto& child:area.tiles) finished(child.mesh);
         } else if(geometry) {
-            const auto fallback=frame?ri::Inspection{}:routeInspection(mode);
-            for(const auto& [p,tile]:(frame?*frame:fallback).fill) if(inRange(p)) cached(p);
+            for(const auto& [p,tile]:frame.fill) if(inRange(p)) cached(p);
         } else {
             const auto showMesh=[&](const auto& snapshot){
                 if(snapshot) for(const auto& [p,indices]:snapshot->geometryTiles) {
@@ -2281,50 +2280,26 @@ void EngineScene::drawRouteTiles(route_inspection::View mode,const route_inspect
         }
     }
     // A north-up overview keeps off-screen and distant tile states visible.
-    constexpr Color colours[]={{85,222,151,255},{175,190,210,255},{255,175,54,255},{187,131,255,255}};
-    constexpr const char* names[]={"FINISHED","WAITING","PROCESSING","UPSTREAM"};
-    const float x=std::max(8.f,float(camera.width)-310),y=210;
-    constexpr float side=146;
-    workshop_ui::rectangle({x,y,298,186},{10,19,30,228});
-    constexpr const char* gpuNames[]={"UPLOADED","AVAILABLE","UPLOADING"};
-    workshop_ui::text(uploads?"GPU UPLOAD TILES":curves?"CURVE TILES":geometry?"GEOMETRY TILES":"OUTLINE TILES",
-                      {x+10,y+9},15,{237,246,255,255});
-    const Vector2 centre{x+10+side/2,y+31+side/2};
-    workshop_ui::rectangle({x+10,y+31,side,side},{4,11,19,255});
     double extent=radius+(geometry?ri::geometrySide:ri::cellSide);
     if(curves) for(auto p:grid)
         extent=std::max({extent,1.12*std::abs(p.x-w.view.eye.x),1.12*std::abs(p.y-w.view.eye.y)});
     if(curves) for(auto [p,state]:tiles)
         extent=std::max({extent,1.12*std::abs(p.x-w.view.eye.x),1.12*std::abs(p.y-w.view.eye.y)});
-    const double scale=side/(2*extent);
-    const float size=geometry?5.f:7.f;
+    ri::TileMap map;
+    map.pointSize=geometry?5.f:7.f;
+    const auto offset=[&](Point p) {
+        return Vector2{float((p.x-w.view.eye.x)/(2*extent)),float((w.view.eye.y-p.y)/(2*extent))};
+    };
     // Hollow footprints have no known route job yet. They must never
     // inflate the waiting/blocked counters during a catalogue handoff.
-    for(auto p:grid) if(!tiles.contains(p)) {
-        const float left=centre.x+float((p.x-w.view.eye.x)*scale)-size/2;
-        const float top=centre.y-float((p.y-w.view.eye.y)*scale)-size/2;
-        workshop_ui::rectangle({left,top,size,size},{61,84,108,255});
-        workshop_ui::rectangle({left+1,top+1,size-2,size-2},{4,11,19,255});
-    }
-    int counts[4]{};
-    for(int k=0;k<(uploads?3:4);++k) {
-        for(auto [p,state]:tiles) if(int(state)==k) {
-            ++counts[k];
-            const float dx=float((p.x-w.view.eye.x)*scale),dy=float((p.y-w.view.eye.y)*scale);
-            if(std::max(std::abs(dx),std::abs(dy))>side/2) continue;
-            workshop_ui::rectangle({centre.x+dx-size/2,centre.y-dy-size/2,size,size},colours[k]);
-            if(refresh.contains(p)) workshop_ui::rectangle({centre.x+dx-1.5f,centre.y-dy-1.5f,3,3},colours[2]);
-        }
-        char label[40];
-        std::snprintf(label,sizeof(label),"%s  %d",uploads?gpuNames[k]:names[k],counts[k]);
-        workshop_ui::text(label,{x+166,y+39+26.f*k},13,colours[k]);
-    }
-    workshop_ui::text("NORTH UP",{x+166,y+151},12,{168,185,203,255});
-    workshop_ui::polygon(centre,4,3,0,{255,255,255,255});
+    for(auto p:grid) if(!tiles.contains(p)) map.hollow.push_back(offset(p));
+    for(auto [p,state]:tiles) if(int(state)<(uploads?3:4))
+        map.states[int(state)].push_back(offset(p));
+    for(auto p:refresh) map.refresh.push_back(offset(p));
     const auto forward=w.view.forward;
     const double length=std::hypot(forward.x,forward.y);
-    if(length>.001) workshop_ui::line(centre,{centre.x+float(10*forward.x/length),
-        centre.y-float(10*forward.y/length)},1.5f,{255,255,255,255});
+    if(length>.001) map.heading={float(forward.x/length),float(-forward.y/length)};
+    return map;
 }
 
 void EngineScene::stageRouteUpload(std::shared_ptr<const route_inspection::Snapshot> uploaded,bool menu) {

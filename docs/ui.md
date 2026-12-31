@@ -13,6 +13,7 @@ Edit [assets/ui](../assets/ui) and restart the simulator. No C++ rebuild is need
 | Workshop settings and properties | `dialog.rml` | `dialogControls` provides values, ranges and callbacks. The document defines each row. |
 | Drafting and assembly | `paper.rml`, `desk.rml`, `propeller.rml`, `assembly.rml` | The editors own selection, drawing operations, model changes and undo. |
 | World search and dialogue | `search.rml`, `dialogue.rml` | Search handles input and geocoding. Dialogue owns timing and speech. |
+| F8 road and rail inspection | [routes.rml](../assets/ui/routes.rml) | `PlacementPanel` validates edits and binds the requested and displayed values. The scene supplies tile states and projects the route geometry. |
 
 ## Moving a control
 
@@ -23,6 +24,8 @@ Use `Document::text` for a leaf's plain text, `show` for visibility, `style` for
 ## Repeating controls
 
 A collection named `model` uses a container with id `model-list` and a hidden template with id `model-prototype`. Calling `repeat("model", count)` creates indexed rows such as `model0`. Descendants with `field="name"` become `name0`, and `action="model"` becomes `model0`. Rows are reused when the list shrinks and grows. Keep the template outside the list and give each field a unique name within the document.
+
+The F8 menu repeats `parameter-prototype` for the controls in [route_parameters.hpp](../src/world/route_parameters.hpp). Edit [routes.rcss](../assets/ui/routes.rcss) to move the rows, the inspection legend or the tile map. Each row handles `edit` and its step buttons handle `minus` and `plus`. The two status views show only the tile panel. The `tile-map` instrument places the live grid and camera marker inside its computed bounds.
 
 ## Editing the in-game stations
 
@@ -43,6 +46,6 @@ The adapter supports solid colors, borders, clipping and the workshop stencil fo
 Build with testing and the Vulkan workshop enabled. The tests exercise document layout and actions without opening a window.
 
 ```sh
-cmake --build build --target rml_ui_tests workshop_ui_tests
-ctest --test-dir build -R '^(rml_ui|workshop_ui)$' --output-on-failure
+cmake --build build --target rml_ui_tests workshop_ui_tests route_ground_tests
+ctest --test-dir build -R '^(rml_ui|workshop_ui|route_ground)$' --output-on-failure
 ```

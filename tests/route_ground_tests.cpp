@@ -506,7 +506,7 @@ void inspection() {
         auto lines=capture(sheets,sweep,view).value();
         sizes[sharp]=lines.size();
         canvas.start(1280,800);
-        drawOutline(lines,view,overhead);
+        drawOutline(lines,overhead);
         size_t count=0;
         bool hole=false,upper=false;
         for(auto& sheet:sheets) {
@@ -1231,7 +1231,7 @@ void liveInspection() {
         const auto finished=arrival->routeCandidate();
         const auto vertices=arrival->terrainVertices().data();
         if(!finished || !finished->product || finished->drawing.indices.empty() ||
-           finished->rounded.empty() || !finished->curves || arrival->publishedRoutes() ||
+           finished->rounded.empty() || !finished->available(View::curves) || arrival->publishedRoutes() ||
            live->routeCandidate() || !live->terrainVertices().empty() ||
            world::bearingTo(live->locationAt({}),home).distance_m>1 ||
            world::bearingTo(arrival->locationAt({}),target).distance_m>1)
@@ -1284,6 +1284,7 @@ void liveInspection() {
         if constexpr(leanCache) return std::array{View::curves,View::rounded};
         else return std::array{View::curves,View::volumes,View::sharp,View::rounded,View::fill};
     }();
+    PlacementPanel panel;
     auto view=View::normal;
     for(auto expected:{View::curves,View::volumes,View::sharp,View::rounded,View::fill,View::geometry,View::uploads,View::normal}) {
         if(leanCache && (expected==View::volumes || expected==View::sharp || expected==View::fill)) continue;
@@ -1293,11 +1294,13 @@ void liveInspection() {
         canvas.start(1280,800);
         display(view,scene->routeSnapshot(),camera);
         if(view==View::normal) {
+            panel.draw(*scene,{},view,{});
             if(scene->routeSnapshot() || !canvas.vertices.empty()) throw std::runtime_error("inspection retained");
         } else if(statusOnly(view)) {
             if(!canvas.vertices.empty() || !data->available(view)) throw std::runtime_error("geometry view overdraw");
-            scene->drawRouteTiles(view,camera);
-            if(canvas.vertices.empty()) throw std::runtime_error("missing geometry tile status");
+            panel.draw(*scene,scene->routeInspection(view),view,{25,75});
+            if(canvas.vertices.empty() || !panel.document.action().empty() || panel.document.box("tile-map").width<=0)
+                throw std::runtime_error("missing tile status or active editor on status view");
         } else {
             if(!data->available(view) || canvas.vertices.empty()) throw std::runtime_error("empty inspection");
             auto shifted=camera;
@@ -1382,32 +1385,49 @@ void liveInspection() {
     if(stats.cancelled!=1 || stats.completed!=4 || stats.submitted!=5)
         throw std::runtime_error("stale route job published or duplicate request scheduled");
     // Exercise the real F8 panel and worker without moving the observer.
-    PlacementPanel panel;
     for(const auto& control:controls) {
         if(!panel.laterView(control,View::curves,true) ||
            bool(panel.laterView(control,View::rounded,false))!=(control.field==&Parameters::boundary) ||
            panel.laterView(control,View::fill,false))
             throw std::runtime_error("wrong F8 view for "+std::string(control.label));
     }
-    auto press=[&](size_t row,float x) {
+    panel.draw(*scene,scene->routeInspection(View::rounded),View::rounded,{});
+    const auto centre=[&](const std::string& id) {
+        const auto box=panel.document.box(id);
+        if(box.width<=0 || box.height<=0) throw std::runtime_error("empty placement target "+id);
+        return Vector2{box.x+box.width/2,box.y+box.height/2};
+    };
+    auto clickAt=[&](Vector2 point) {
         workshop_ui::Input click;
         click.clicked[0]=true;
-        if(!panel.input(*scene,click,{panel.left+x,panel.first+row*panel.row+5}))
-            throw std::runtime_error("unhandled placement control");
+        return panel.input(*scene,click,point,1280,800);
+    };
+    auto press=[&](size_t row,const std::string& field) {
+        const auto id=field+std::to_string(row);
+        if(!clickAt(centre(id))) throw std::runtime_error("unhandled placement control "+id);
     };
     auto type=[&](std::string value) {
         workshop_ui::Input edit;
         edit.characters.assign(value.begin(),value.end());
         edit.pressed[KEY_ENTER]=true;
-        panel.input(*scene,edit,{});
+        panel.input(*scene,edit,{},1280,800);
     };
     const auto initial=scene->routeParameters();
+    const auto heading=centre("heading"),plus=centre("plus9");
+    if(!clickAt(heading) || !panel.collapsed || clickAt(plus) || !clickAt(heading) || panel.collapsed)
+        throw std::runtime_error("collapsed placement controls captured input");
+    panel.layout(true,1280,800,{});
+    press(9,"requested");
+    workshop_ui::Input escape;
+    escape.pressed[KEY_ESCAPE]=true;
+    if(panel.editing!=9 || !panel.input(*scene,escape,{},1280,800) || panel.editing!=-1 ||
+       scene->routeParameters()!=initial) throw std::runtime_error("failed to cancel placement edit");
     for(const char* invalid:{"","nan","-1","1e999","21","3x","3.","0000000000004"}) {
-        press(9,220);
+        press(9,"requested");
         type(invalid);
         if(!panel.invalid || scene->routeParameters()!=initial) throw std::runtime_error("invalid radius accepted");
     }
-    press(9,220);
+    press(9,"requested");
     type(PlacementPanel::number(initial.corner));
     scene->build({});
     if(scene->routeStatistics().submitted!=stats.submitted) throw std::runtime_error("unchanged value ran worker");
@@ -1447,9 +1467,9 @@ void liveInspection() {
         else {
             expected.*controls[i].field+=controls[i].step;
             if(i==9) {
-                press(i,220);
+                press(i,"requested");
                 type(PlacementPanel::number(expected.corner));
-            } else press(i,300);
+            } else press(i,"plus");
         }
         if(scene->routeCandidate() || scene->routeSnapshot()!=prior.get() || scene->routeParameters()!=expected)
             throw std::runtime_error("requested and visible values mixed for step "+std::to_string(i));
@@ -1480,7 +1500,7 @@ void liveInspection() {
             canvas.start(1280,800);
             display(mode,edited.get(),camera);
             const auto size=canvas.vertices.size();
-            panel.draw(*scene,Inspection{edited.get()},mode);
+            panel.draw(*scene,Inspection{edited.get()},mode,{});
             if(!size || canvas.vertices.size()<=size) throw std::runtime_error("F8 panel or geometry missing");
         }
         compareClean(edited);
@@ -1507,9 +1527,9 @@ void liveInspection() {
     // Supersede an edit, even if the previous job finished between frames.
     const auto priorEdit=scene->routeCandidate();
     const auto cancelled=scene->routeStatistics().cancelled;
-    press(9,300);
+    press(9,"plus");
     scene->build({});
-    press(9,300);
+    press(9,"plus");
     scene->build({});
     if(scene->routeSnapshot()!=priorEdit.get()) throw std::runtime_error("stale edit visible");
     stats=awaitResult();
@@ -1517,7 +1537,7 @@ void liveInspection() {
         throw std::runtime_error("rapid tuning published a stale value");
     scene->setRouteCacheBudget(0);
     const auto heldGeometry=scene->routeCandidate();
-    press(9,190);
+    press(9,"minus");
     scene->build({});
     if(!scene->routeStatistics().deferred || scene->routeSnapshot()!=heldGeometry.get())
         throw std::runtime_error("memory deferral lost the last revision");
@@ -1638,7 +1658,7 @@ void liveInspection() {
     if(!scene->routeStatistics().deferred || scene->routeCandidate())
         throw std::runtime_error("process pressure published a partial solve");
     const auto accepted=scene->routeParameters();
-    press(9,300);
+    press(9,"plus");
     if(scene->routeParameters()==accepted) throw std::runtime_error("process pressure blocked input");
     scene->setRouteParameters(accepted);
     scene->enableRouteStreaming();
@@ -1660,11 +1680,11 @@ void liveInspection() {
     checkFrame(ready);
     // A settings edit supersedes an already uploaded revision. The
     // displayed settings follow the installed buffer even after F8 closes.
-    press(9,300);
+    press(9,"plus");
     if(scene->routeParameters()==accepted) throw std::runtime_error("device pressure blocked input");
     awaitResult();
     const auto staleUpload=upload(scene->routeCandidate());
-    press(9,300);
+    press(9,"plus");
     scene->stageRouteUpload(staleUpload);
     scene->build({});
     checkFrame(ready);
@@ -1992,7 +2012,7 @@ void liveInspection() {
         const auto settings=scene->routeParameters();
         if(!shown.outlines || !shown.shownParameters() || *shown.shownParameters()!=settings)
             throw std::runtime_error("streamed outline lost its placement settings");
-        press(9,300);
+        press(9,"plus");
         const auto pending=scene->routeInspection(View::rounded);
         if(scene->routeParameters()==settings || pending.outlines!=shown.outlines ||
            !pending.shownParameters() || *pending.shownParameters()!=settings)
@@ -2029,13 +2049,13 @@ void liveInspection() {
         canvas.start(1280,800);
         display(view,prepared,camera);
         const auto beforeTiles=canvas.vertices.size();
-        scene->drawRouteTiles(view,camera);
+        panel.draw(*scene,prepared,view,{});
         if(canvas.vertices.size()<=beforeTiles) throw std::runtime_error("missing F8 layer status");
         if(canvas.vertices.empty()) throw std::runtime_error("no preload display");
     }
     const auto checkResidentTiles=[&] {
         canvas.start(1280,800);
-        scene->drawRouteTiles(View::geometry,camera);
+        panel.draw(*scene,scene->routeInspection(View::geometry),View::geometry,{});
         size_t green=0,hollow=0;
         for(const auto& vertex:canvas.vertices) {
             const auto c=vertex.color;

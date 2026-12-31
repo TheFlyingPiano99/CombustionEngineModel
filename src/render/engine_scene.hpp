@@ -78,7 +78,7 @@ struct CharacterVertex {
 };
 
 namespace route_inspection {
-struct Camera;
+struct TileMap;
 enum class View;
 struct Inspection;
 struct Snapshot;
@@ -124,8 +124,7 @@ public:
     const route_inspection::Snapshot* publishedRoutes() const;
     const std::shared_ptr<const traffic::Roads>& trafficNetwork() const;
     const route_inspection::Snapshot* routeSnapshot() const;
-    void drawRouteTiles(route_inspection::View,const route_inspection::Camera&,
-                        const route_inspection::Inspection* frame=nullptr) const;
+    route_inspection::TileMap routeTiles(route_inspection::View,const route_inspection::Inspection&) const;
     route_inspection::Inspection routeInspection(route_inspection::View view) const;
     route_inspection::Statistics routeStatistics() const;
     workshop::FishingBoat boat;

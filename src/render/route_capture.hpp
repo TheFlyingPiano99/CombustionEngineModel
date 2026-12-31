@@ -63,6 +63,13 @@ struct Snapshot {
 // Frame-local. The worker seals fields in view order. Only read the
 // requested view and parameters until the full snapshot is published.
 struct Preloads;
+// North-up positions relative to the centre, in fractions of the map width.
+struct TileMap {
+    std::array<std::vector<Vector2>,4> states;
+    std::vector<Vector2> hollow,refresh;
+    Vector2 heading{};
+    float pointSize=0;
+};
 // Each cell has one owner for this frame. Packed snapshots keep their
 // original indices, including for independently published worker cells.
 struct FillTile {
@@ -88,6 +95,7 @@ struct Inspection {
     std::vector<std::shared_ptr<const Snapshot>> pins;
     // Streamed outlines own their lines separately from the mesh snapshot.
     std::optional<Parameters> outlineParameters;
+    double volumeHeight() const;
     const Parameters* shownParameters() const {
         if(outlineParameters) return &*outlineParameters;
         return data ? &data->parameters : nullptr;
@@ -121,27 +129,16 @@ inline CaptureState captureState(View view,const Snapshot* data) {
 }
 inline void display(View view,const Snapshot* data,const Camera& camera) {
     if(!enabled(view) || statusOnly(view)) return;
-    const auto state=captureState(view,data);
-    if(state==CaptureState::off) return;
-    if(state!=CaptureState::ready) {
-        const float x=std::max(8.f,float(camera.width)-390);
-        const char* labels[]{"","CURVES BEFORE CONTACTS","TESTED VOLUMES","SHARP OUTLINES","ROUNDED OUTLINES","TRIANGULATED FILL"};
-        workshop_ui::rectangle({x,58,378,84},{10,19,30,215});
-        workshop_ui::text(labels[int(view)],{x+12,67},16,{243,248,255,255});
-        workshop_ui::text(state==CaptureState::pending?"F8  PENDING":"F8  UNAVAILABLE",{x+12,92},14,hit);
-        if(data) workshop_ui::text((data->reason.empty()?data->productFailure:data->reason).c_str(),{x+12,115},12,road);
-        return;
-    }
+    if(captureState(view,data)!=CaptureState::ready) return;
     if(view==View::curves && data->curves) {
         for(const auto& curve:*data->curves)
             for(size_t i=1;i<curve.stations.size();++i)
                 camera.edge(curve.stations[i-1].position,curve.stations[i].position,
                             curve.source.mode==Mode::road?road:rail,2.f);
-        curveLegend(camera);
     } else if(view==View::curves) drawCurves(data->tested,data->modes,camera);
     else if(view==View::volumes) testedVolumes(data->tested,data->groups,data->modes,camera,data->buried);
     else if(view==View::fill) drawFill(data->drawing,camera);
-    else drawOutline(view==View::sharp?data->sharp:data->rounded,view,camera);
+    else drawOutline(view==View::sharp?data->sharp:data->rounded,camera);
 }
 inline void display(View view,const Inspection& frame,const Camera& camera) {
     if(!enabled(view) || statusOnly(view)) return;
@@ -153,7 +150,6 @@ inline void display(View view,const Inspection& frame,const Camera& camera) {
     }
     if(view==View::curves && frame.curvePaint) {
         // The terrain shader draws both modes from the uncut curve atlas.
-        curveLegend(camera);
         return;
     }
     if(frame.wide) {
@@ -165,7 +161,6 @@ inline void display(View view,const Inspection& frame,const Camera& camera) {
             for(size_t i=1;i<curve.stations.size();++i)
                 camera.edge(curve.stations[i-1].position,curve.stations[i].position,
                             curve.source.mode==Mode::road?road:rail,2.f);
-        curveLegend(camera,!frame.data);
     } else display(view,frame.data,camera);
 }
 }

@@ -1,0 +1,47 @@
+body { color: #eef4f9; white-space: nowrap; }
+#placement, #legend, #tiles { position: absolute; background-color: #0a131eeb; }
+#placement { left: 14px; top: 64px; width: 417px; }
+#heading { position: relative; height: 30px; line-height: 30px; padding-left: 34px; }
+#sign { position: absolute; left: 10px; top: 0px; }
+#status { position: absolute; left: 314px; top: 0px; font-size: 13px; color: #2fe0f2; }
+#columns, #tip { font-size: 12px; color: #a9c0d1; line-height: 32px; padding-left: 10px; }
+#columns { position: relative; height: 32px; }
+#tip { height: 33px; }
+.parameter { position: relative; height: 29px; line-height: 29px; font-size: 14px; }
+.parameter:nth-child(odd) { background-color: #162433; }
+.parameter:hover, #heading:hover { background-color: #1c3446; }
+.parameter.editing { background-color: #264559; }
+.name { margin-left: 10px; width: 172px; font-size: 12px; }
+.name.long { font-size: 11px; }
+.requested, .shown, .step { position: absolute; top: 0px; }
+.requested { left: 213px; width: 78px; }
+.shown { left: 334px; width: 83px; color: #a9c0d1; }
+.step { height: 29px; width: 27px; color: #2fe0f2; font-size: 18px; text-align: center; }
+.minus { left: 182px; }
+.plus { left: 291px; }
+.step:hover { color: #ffffff; background-color: #36647b; }
+.compact { font-size: 9px; }
+#status.pending, #tip.invalid, .requested.invalid, .shown.pending, #availability, #contacts { color: #ff8e24; }
+
+#legend, #tiles { right: 12px; width: 274px; padding: 8px 12px; font-size: 16px; }
+#legend { top: 58px; line-height: 23px; }
+#legend.unavailable { width: 354px; }
+#modes, #edges, #faces { position: relative; }
+.rail, .inner, .wire { position: absolute; top: 0px; left: 114px; }
+.road, #reason { color: #2fe0f2; }
+.rail { color: #be91ff; }
+.outer { color: #3ceaf8; }
+.inner { color: #ffc941; left: 163px; }
+.face { color: #239cbf; }
+.wire { color: #aaf6ff; }
+#availability, #contacts { font-size: 14px; line-height: 21px; }
+#reason { font-size: 12px; white-space: normal; }
+#tiles { top: 210px; height: 170px; font-size: 15px; }
+#tile-map { left: 10px; top: 31px; width: 146px; height: 146px; background-color: #040b13; }
+#counts, #north { position: absolute; left: 166px; }
+#counts { top: 33px; line-height: 26px; font-size: 13px; }
+#finished { color: #55de97; }
+#waiting { color: #afbed2; }
+#processing { color: #ffaf36; }
+#upstream { color: #bb83ff; }
+#north { top: 151px; font-size: 12px; color: #a8b9cb; }

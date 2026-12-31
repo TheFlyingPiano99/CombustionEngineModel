@@ -1947,7 +1947,7 @@ struct VulkanEngineView::Impl {
         }
         if(routeView!=route_inspection::View::normal && !route_inspection::statusOnly(routeView) &&
            !planetMode && !browsing() &&
-           !uiInput.pressed[GLFW_KEY_F8] && placementPanel.input(scene,uiInput,mouse)) {
+           !uiInput.pressed[GLFW_KEY_F8] && placementPanel.input(scene,uiInput,mouse,chromeWidth,chromeHeight)) {
             chromeCapture=true;
             dragging=clickCandidate=false;
             applyCursor();
@@ -5264,11 +5264,8 @@ struct VulkanEngineView::Impl {
             const route_inspection::Camera pose{vector(rayEye)*(1./test_stand::unitsPerMeter),
                 vector(rayRight),vector(rayUp),vector(rayForward),
                 chromeHeight*.5/std::tan(halfFov),chromeWidth,chromeHeight};
-            if(!route_inspection::statusOnly(routeView)) {
-                route_inspection::display(routeView,inspection,pose);
-                placementPanel.draw(scene,inspection,routeView);
-            }
-            scene.drawRouteTiles(routeView,pose,&inspection);
+            route_inspection::display(routeView,inspection,pose);
+            placementPanel.draw(scene,inspection,routeView,chromeMouse());
         }
         if(testRoutes) {
             const auto* snapshot=scene.routeSnapshot();
