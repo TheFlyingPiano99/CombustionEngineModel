@@ -1,6 +1,7 @@
 #pragma once
 #include "world/planet_world.hpp"
 #include "world/airport.hpp"
+#include "world/route_sources.hpp"
 #include <algorithm>
 #include <bit>
 #include <charconv>
@@ -35,6 +36,10 @@ struct MapTile {
     static constexpr int side = 512;
     enum Cover : unsigned char { land, grass, trees, water };
     TileKey key;
+    // Opaque until the terrain worker selects an eligible route footprint.
+    // Share the online cache payload. Offline restores retain the same bytes.
+    std::shared_ptr<const std::string> routeBytes;
+    routes::Limits routeLimits;
     std::vector<unsigned char> cover = std::vector<unsigned char>(side*side);
     // GPU byte: the upper six bits are signed shore distance biased by
     // 31.5, so bit 7 already identifies water. On DRY pixels the spare
@@ -151,6 +156,15 @@ struct MapTile {
     // partial-segment cuts at bridge approaches (not part of map data).
     static constexpr int rampWords = 1024;
     std::vector<std::uint32_t> transport;
+    // Transport segments from one MVT path occupy a contiguous range.
+    // Keep a single source reference per path outside the GPU slot.
+    struct StrokeSource { unsigned first,end; std::uint64_t id; };
+    std::vector<StrokeSource> strokeSources;
+    std::optional<std::uint64_t> strokeSource(unsigned offset) const {
+        auto it=std::ranges::upper_bound(strokeSources,offset,{},&StrokeSource::end);
+        if(it==strokeSources.end() || offset<it->first) return {};
+        return it->id;
+    }
     // Bits 16..27 hold the 12 m dash phase. The remaining nibble
     // identifies the layer even across tile seams (8 denotes overflow).
     std::unordered_map<unsigned,int> routeLayers;
@@ -577,7 +591,8 @@ struct Routes {
     }
 
     void add(MapTile& tile, const Path& path, int width, bool rail, bool bridge, int& budget,
-             unsigned air=0,aviation::Paint paint={},int layer=0,RoadRule flow={}) {
+             unsigned air=0,aviation::Paint paint={},int layer=0,RoadRule flow={},
+             std::span<unsigned> offsets={}) {
         wayStarts.push_back(unsigned(segments.size()));
         float along=0;
         const float reach=(width*.5f+1.f)/metersPerPixel;
@@ -597,7 +612,11 @@ struct Routes {
             // Reserve room for an optional two-bit apron/taxi/runway mask.
             constexpr int limit=MapTile::slotWords-MapTile::coverWords-side*side/16-MapTile::rampWords;
             const unsigned words=air ? 7 : 3;
-            if (offset+words+entries>=limit) return;
+            if (offset+words+entries>=limit) {
+                if(!offsets.empty()) throw std::length_error("Route paint segment capacity");
+                return;
+            }
+            if(!offsets.empty()) offsets[i-1]=offset;
             const unsigned tag=layer>=-7 && layer<=7 ? unsigned(layer)&15 : 8;
             if(tag==8) tile.routeLayers.emplace(offset,layer);
             if(flow.direction || flow.limit || flow.circle || flow.motorway || flow.ramp) traffic.emplace(offset,flow);
@@ -616,8 +635,11 @@ struct Routes {
                 const float cross=((x+.5f)*binSize-a.x)*dy-((y+.5f)*binSize-a.y)*dx;
                 if (std::abs(cross)>len*(reach+.708f*binSize)) continue;
                 auto& cell=index[y*bins+x];
-                if (cell.size()>=255) continue; // full count byte; dense yards can exceed 48 ways
-                if (offset+words+entries>=limit) return;
+                if (cell.size()>=255 || offset+words+entries>=limit) {
+                    if(!offsets.empty()) throw std::length_error("Route paint bin capacity");
+                    if(cell.size()>=255) continue;
+                    return;
+                }
                 cell.push_back(offset);
                 ++entries;
             }
@@ -961,6 +983,9 @@ inline std::vector<Path> readPaths(Reader geometry,int extent,int& budget) {
 // Both the 3D terrain and the navigation chart consume the same protobuf
 // dictionaries. Only walk geometry for features selected by the caller.
 struct Feature {
+    std::optional<std::uint64_t> sourceId;
+    std::string_view access,service;
+    double widthMetres=0;
     std::string_view layer,kind,subclass,local,latin,english,ref,icao,iata,surface;
     Reader geometry{};
     int type=0, extent=0, rank=0, admin=0, width=0, routeLayer=0;
@@ -999,6 +1024,7 @@ inline void visitLayer(Reader input,auto accept,auto visit) {
         f.layer=name;
         f.extent=extent;
         Reader{feature}.fields([&](int id,std::string_view data,std::uint64_t n) {
+            if (id==1) f.sourceId=n;
             if (id==3) f.type=int(n);
             if (id==4) f.geometry.bytes=data;
             if (id!=2) return;
@@ -1007,6 +1033,8 @@ inline void visitLayer(Reader input,auto accept,auto visit) {
                 auto k=keys.at(tags.number());
                 auto v=values.at(tags.number());
                 if (k=="class") f.kind=v.text;
+                else if (k=="access") f.access=v.text;
+                else if (k=="service") f.service=v.text;
                 else if (k=="subclass") f.subclass=v.text;
                 else if(name=="building" && (k=="building:use" || k=="building" || k=="use")) {
                     const auto use=buildingUse(v.text);
@@ -1031,13 +1059,13 @@ inline void visitLayer(Reader input,auto accept,auto visit) {
                     } else if(v.number>0 && v.number<=160) speed=int(v.number);
                     if(speed>=-100 && speed<=160) f.flow.limit=speed;
                 }
-                else if (k=="layer" && name=="transportation") {
+                else if (k=="layer" && (name=="transportation" || name=="road" || name=="railway")) {
                     if(!v.text.empty()) std::from_chars(v.text.data(),v.text.data()+v.text.size(),f.routeLayer);
                     else if(v.number>=-100 && v.number<=100) f.routeLayer=int(v.number);
                 }
                 else if (k=="brunnel") { f.bridge=v.text=="bridge"; f.tunnel=v.text=="tunnel"; }
                 else if (k=="hide_3d") f.hidden=v.number!=0;
-                else if (k=="width" && name=="aeroway") {
+                else if (k=="width" && (name=="aeroway" || name=="transportation" || name=="road" || name=="railway")) {
                     double width=v.number;
                     if(!v.text.empty()) {
                         const auto end=v.text.data()+v.text.size();
@@ -1047,6 +1075,7 @@ inline void visitLayer(Reader input,auto accept,auto visit) {
                         if(unit==" ft" || unit=="ft") width*=.3048;
                         else if(!unit.empty() && unit!="m" && unit!=" m") continue;
                     }
+                    if(width>0 && width<=120) f.widthMetres=width;
                     if(width>=2 && width<=120) f.width=int(std::round(width));
                 }
                 else if (k=="render_min_height" && v.number>0 && v.number<1000) f.bottom=float(v.number);
@@ -1223,8 +1252,9 @@ inline void paintLand(MapTile& tile,Ground& ground,const Feature& feature,int& b
     fill(tile.cover,readPaths(feature.geometry,feature.extent,budget),cover,budget);
 }
 
+using ProjectPath=void(*)(TileKey,Path&);
 inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,Ground& ground,bool detailOnly,
-                  bool footprintsOnly=false) {
+                  bool footprintsOnly=false,ProjectPath project=nullptr) {
     visitLayer(input,[&](auto name) {
         if(footprintsOnly) return name=="building";
         if(detailOnly) return name=="building" || name=="aeroway";
@@ -1301,12 +1331,17 @@ inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,Groun
             paintLand(tile,ground,feature,budget);
             return;
         }
-        const auto paths=readPaths(feature.geometry,feature.extent,budget);
+        auto paths=readPaths(feature.geometry,feature.extent,budget);
         if (transport) {
             auto flow=feature.flow;
             flow.motorway=kind=="motorway"; // trunks have the same mesh width, not the same rules
-            for (const auto& path:paths)
+            for (auto& path:paths) {
+                if(project) project(tile.key,path);
+                const unsigned first=Routes::header+unsigned(routes.segments.size());
                 routes.add(tile,path,width,rail,bridge,budget,0,{.unpaved=!rail && dirt},feature.routeLayer,flow);
+                const unsigned end=Routes::header+unsigned(routes.segments.size());
+                if(feature.sourceId && first!=end) tile.strokeSources.push_back({first,end,*feature.sourceId});
+            }
         } else if (name=="building") {
             auto use=feature.use;
             if(use==MapTile::BuildingUse::unknown) use=buildingUse(subclass);
@@ -1370,18 +1405,22 @@ inline MapData decodeHorizon(TileKey key,std::string_view bytes) {
 
 inline constexpr std::size_t maxVectorBytes=8*1024*1024;
 inline MapData decodeMap(TileKey key, std::string_view bytes,bool detailOnly=false,
-                         const aviation::Catalog* catalog=nullptr,bool footprintsOnly=false) {
+                         const aviation::Catalog* catalog=nullptr,bool footprintsOnly=false,
+                         std::shared_ptr<const std::string> source={},routes::Limits limits={},
+                         mvt::ProjectPath project=nullptr) {
     if (bytes.empty() || bytes.size()>maxVectorBytes) return {};
     try {
         auto tile=std::make_shared<MapTile>();
         tile->key=key;
+        tile->routeBytes=std::move(source);
+        tile->routeLimits=limits;
         mvt::Routes routes(key,catalog);
         mvt::Ground ground;
         int budget=8'000'000;
         bool valid=false;
         mvt::Reader{bytes}.fields([&](int id,std::string_view data,std::uint64_t) {
             if (id==3) {
-                mvt::layer(*tile,{data},budget,routes,ground,detailOnly,footprintsOnly);
+                mvt::layer(*tile,{data},budget,routes,ground,detailOnly,footprintsOnly,project);
                 valid=true;
             }
         });

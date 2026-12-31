@@ -52,16 +52,23 @@ inline void checkWorldTravel() {
             globe.pitch < -1.57,"Globe camera preserves direction and angular size");
 
     Journey travel{orbit,2};
+    require(travel.preloadTarget() && travel.preloadTarget()->longitude_deg==50,
+            "Destination scheduling starts before the first turn");
     travel.advance(3,false);
     require(!travel.elapsed && !travel.takeArrival(),"Paused time cannot complete a transfer");
     travel.advance(30,true);
+    require(travel.preloadTarget() && travel.preloadTarget()->longitude_deg==50,
+            "Keep the landing target through the final approach");
     require(!travel.takeArrival(),"Wait for the outdoor frame to present");
     travel.onPresent();
+    require(!travel.preloadTarget(),"Resume camera scheduling on presentation");
     require(travel.takeArrival()==2 && !travel.takeArrival(),"Deliver the workshop once");
     Journey replacement{orbit,3};
     replacement.advance(5,true);
     const auto interrupted=replacement.pose();
     replacement={Flight(interrupted,{40,30},0),{}};
+    require(replacement.preloadTarget() && replacement.preloadTarget()->longitude_deg==30,
+            "Replacement immediately redirects preload");
     require(replacement.pose().eye.height_m==interrupted.eye.height_m &&
             !replacement.pose().speed_m_s,"Retarget from the current pose without inertia");
     replacement.advance(30,true);

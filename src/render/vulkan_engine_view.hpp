@@ -20,6 +20,7 @@
 
 namespace engine_document { struct MeasuredAssembly; template<class T> struct BasicDocument; }
 namespace world { class TerrainCache; }
+namespace world::residency { struct ArrivalWindow; }
 class CFD_simulation;
 class GUI;
 struct EngineControlInput;
@@ -49,6 +50,7 @@ public:
         float presentationCredit_s;
     };
     BaselineFrame baselineFrame() const;
+    void resetComparisonCameraClock();
     void testLiveTruckEntry(bool exerciseRecovery = false);
     std::uint64_t presentedFrames() const;
     ~VulkanEngineView();
@@ -83,7 +85,8 @@ public:
                        const world::HorizonWindow& horizon,const world::SkylineWindow& skyline);
     struct StreamingView {
         world::Geodetic center;
-        world::TileMemory::Camera camera;
+        world::TileMemory::Camera preloadCamera;
+        bool separateArrival=false;
         std::optional<world::Geodetic> ahead,destination;
         std::uint64_t travelId=0;
         float speed_m_s, buildingRange_m;
@@ -91,6 +94,8 @@ public:
         bool space;
     };
     StreamingView streamingView() const;
+    void setArrivalWindow(std::uint64_t id,const std::vector<world::TileKey>& keys,
+                          const world::residency::ArrivalWindow& tiles);
     void setChartSource(world::TileStreamService::Fetcher fetch,world::WeatherService::Fetcher weather,
                         world::TerrainCache& cache);
     static world::TerrainTile decodeElevationTile(world::TileKey tile, const std::string& png);
@@ -98,7 +103,6 @@ public:
     void setAerialWindow(const world::AerialWindow& tiles);
     void evictTerrainTiles(const std::vector<world::TileKey>& visible);
     void setTerrainLod(int lod);
-    void setRoadSlopeLimit(bool enabled);
     world::Geodetic terrainCenter() const;
     world::Geodetic terrainOrigin() const;
     std::uint64_t deliveryGeneration() const;

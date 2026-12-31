@@ -117,6 +117,17 @@ void destinationPreload() {
     const residency::Destination target(site);
     require(target.heights.size()==2 && target.ground.size()==2 && target.heights.front()==c,
             "Bounded destination set");
+    auto area=target;
+    const TileStreamPlanner planner;
+    area.planArrival(planner,site,5000);
+    require(area.heights==planner.streamTiles(site,0) && !area.depths.empty() &&
+            area.heights[0]==c && area.heights[1]==target.heights[1],
+            "The complete on-ground destination plan starts at departure");
+    for(auto dem:planner.visibleTiles(site,0)) {
+        const auto keys=TerrainCache::keys(dem);
+        require(std::ranges::count(area.heights,dem)==1 && std::ranges::count(area.ground,keys[1])==1 &&
+                std::ranges::count(area.ground,keys[2])==1,"Shared landing tiles requested once");
+    }
     std::vector<TileKey> order;
     auto memory=std::make_shared<TileMemory>();
     ElevationStream heights([&](TileKey key,auto& out) {

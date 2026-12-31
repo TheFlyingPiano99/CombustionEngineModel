@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="740" viewBox="0 0 1160 740" role="img" aria-labelledby="title caption">
+<title id="title">Curve placement and flush rail crossings</title>
+<desc id="caption">Four stages of a road and railway junction above a dimensioned railway cross section. The rail-head plane is 210 mm above the bed, flush with the road.</desc>
+<defs>
+ <style>
+ text{font:16px 'Segoe UI',sans-serif;fill:#dce7ed}
+ .label{font-weight:bold;font-size:19px;fill:white}
+ .small{fill:#b4c9d6;font-size:15px}
+ .title{font-weight:bold;font-size:26px;fill:white}
+ .line{fill:none;stroke:#42dfed;stroke-width:2;stroke-linejoin:round}
+ .measure{fill:none;stroke:#ffb573;stroke-width:1.6}
+ .key{fill:#ffb573}
+ </style>
+ <path id="sharp" d="M0 50 H88 V0 H142 V50 H230 V108 H142 V158 H88 V108 H0Z"/>
+ <path id="round" d="M0 50 H68 Q88 50 88 30 V0 H142 V30 Q142 50 162 50 H230 V108 H162 Q142 108 142 128 V158 H88 V128 Q88 108 68 108 H0Z"/>
+ <clipPath id="mask"><use href="#round"/></clipPath>
+ <pattern id="grid" width="30" height="26" patternUnits="userSpaceOnUse"><path d="M0 0 H30 V26 H0 Z M0 26 L30 0" fill="#195065" stroke="#adf3ff" stroke-width="1"/></pattern>
+ <g id="rail"><path d="M-23 0 V-5 L-4 -9 V-38 L-14 -42 V-54 H14 V-42 L4 -38 V-9 L23 -5 V0Z" fill="#9eaac4" stroke="#c7d4ee"/><path d="M-14 -54H14" stroke="#fff" stroke-width="3"/></g>
+</defs>
+<rect width="1160" height="740" fill="#112334"/>
+<text x="38" y="46" class="title">From tested ribbons to a single wearing surface</text>
+<text x="38" y="74" class="small">Plan views of an at-grade crossing · schematic</text>
+<g transform="translate(40 104)">
+ <path class="line" d="M0 50H230V108H0Z M25 50v58 M50 50v58 M75 50v58 M100 50v58 M125 50v58 M150 50v58 M175 50v58 M200 50v58"/>
+ <path fill="none" stroke="#c798ff" stroke-width="2" d="M88 0H142V158H88Z M88 17h54 M88 42h54 M88 67h54 M88 92h54 M88 117h54 M88 142h54"/>
+ <path d="M115 69l10 10 -10 10 -10 -10z" fill="#ff973e" stroke="#112334" stroke-width="3"/>
+ <text y="190" class="label">1   Tested volumes</text><text y="215" class="small">Orange marks a 3D contact</text>
+</g>
+<g transform="translate(322 104)">
+ <use href="#sharp" class="line"/><text y="190" class="label">2   Sharp outline</text><text y="215" class="small">Eligible footprints merged</text>
+</g>
+<g transform="translate(604 104)">
+ <use href="#sharp" fill="none" stroke="#90a5b3" stroke-dasharray="4 4"/>
+ <use href="#round" class="line"/><text y="190" class="label">3   Rounded outline</text><text y="215" class="small">Corners grow outwards</text>
+</g>
+<g transform="translate(886 104)">
+ <rect width="230" height="158" fill="url(#grid)" clip-path="url(#mask)"/>
+ <use href="#round" class="line"/><text y="190" class="label">4   Triangulated fill</text><text y="215" class="small">Drawing and tyre contact</text>
+</g>
+<path d="M38 352H1122" stroke="#385063"/>
+<text x="38" y="397" class="title">Railway cross-section</text>
+<text x="38" y="426" class="small">Local track frame · dimensions in millimetres · bank removed for clarity</text>
+<path class="measure" d="M253 533V459 M827 533V459 M253 470H827 M265 465l-12 5 12 5 M815 465l12 5 -12 5"/>
+<rect x="406" y="451" width="268" height="35" fill="#112334"/>
+<text x="540" y="475" text-anchor="middle" class="key">1,435 between running faces</text>
+<path d="M59 540H958V624H59Z" fill="#284459"/>
+<path d="M59 624H958V648H59Z" fill="#627789"/>
+<path d="M70 594H1010V624H70Z" fill="#ab7455"/>
+<path d="M59 540H225 M253 540H827 M855 540H958" stroke="#42dfed" stroke-width="3"/>
+<use href="#rail" transform="translate(239 594)"/><use href="#rail" transform="translate(841 594)"/>
+<text x="540" y="525" text-anchor="middle">Road and rail tops share one plane</text>
+<text x="540" y="575" text-anchor="middle">Crossing infill</text>
+<text x="540" y="616" text-anchor="middle" font-weight="bold">Sleeper · 75</text>
+<path class="measure" d="M971 540H1040 M1020 624H1040 M1030 540V624 M1025 550l5 -10 5 10 M1025 614l5 10 5 -10"/>
+<text x="1045" y="587" class="key">210</text>
+<path class="measure" d="M225 534V504 M253 534V504 M225 510H253 M225 510H188"/>
+<text x="179" y="515" class="key" text-anchor="end">70 head</text>
+<text x="59" y="679">Track bed</text>
+<text x="59" y="712" class="small">Open track keeps the same rail height. The bed stays 210 mm below the running plane. At a crossing the infill rises around the rails.</text>
+</svg>

@@ -19,6 +19,8 @@
 - [x] 3.2 Separate delivery from download demand in `TileStream` and `residency::handoff`. Extend `terrain_cache_tests` with colliding atlas slots, a visible tile becoming preload-only and promotion back to visible without a second fetch.
 - [x] 3.3 Feed cached destination elevation into the approach. Test coarse, missing and late data, including completion on schedule and smooth correction when the rendered surface becomes authoritative.
 - [x] 3.4 Withdraw superseded hints on arrival, interruption and replacement. Test delayed A–B–A responses, reuse of departure tiles with ample memory and ordinary eviction under a small shared budget. Document these cache semantics in the README's Streaming world section.
+- [x] 3.5 Separate the CPU preload camera from the rendered eye. Schedule the destination terrain, scenery and all three route layers at selection in the correct arrival frame. Keep Vulkan scheduling tied to the real camera.
+- [x] 3.6 Test remote CPU geometry completion with a stationary observer, no GPU publication, and reuse of the terrain buffer and route result at handoff. Verify that preparation leaves the active workshop unchanged.
 
 ## 4. Menu routing and workshop arrival
 

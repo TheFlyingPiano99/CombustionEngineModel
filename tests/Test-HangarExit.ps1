@@ -14,7 +14,8 @@ starts at local noon on 20 March 2026.
 .EXAMPLE
 ./tests/Test-HangarExit.ps1 -Build ./build/stable/Release -Validate -FullDetail
 #>
-param([string]$Build = "$PSScriptRoot/../build/Release", [switch]$Visible, [switch]$Validate, [switch]$FullDetail)
+param([string]$Build = "$PSScriptRoot/../build/Release", [switch]$Visible, [switch]$Validate, [switch]$FullDetail,
+      [switch]$RequireTraffic)
 $ErrorActionPreference = 'Stop'
 $app = Join-Path $Build 'CombustionEngineModel.exe'
 $frames = Join-Path $Build '../hangar-exit.csv'
@@ -59,6 +60,9 @@ if (!($turns | Where-Object { $_.Time -le 6 -and $_.Terrain -eq 1 -and $_.Traffi
 }
 if (!($turns | Where-Object { $_.Time -ge 27.4 -and $_.Terrain -gt 1 })) {
     throw 'Missed the second turn with streamed terrain. Check the local terrain cache.'
+}
+if ($RequireTraffic -and !($turns | Where-Object { $_.Time -ge 27.4 -and $_.Terrain -gt 1 -and $_.Traffic -gt 0 })) {
+    throw 'The second turn had no traffic on streamed terrain.'
 }
 $crossings = @(Select-String -Path $log -Pattern '^\[exit\] frame (\d+) time ([\d.]+) x ([-\d.]+)' |
     ForEach-Object {

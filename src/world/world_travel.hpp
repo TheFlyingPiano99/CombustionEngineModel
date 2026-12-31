@@ -115,6 +115,13 @@ struct Journey {
     bool presented=false;
 
     bool arrived() const { return elapsed>=flight.duration; }
+    // The destination owns a separate terrain frame from the first turn.
+    std::optional<Geodetic> preloadTarget() const {
+        if(presented) return {};
+        auto site=flight.route.destination;
+        site.height_m=ground+clearance_m;
+        return site;
+    }
     void advance(double dt,bool active) {
         if(active) elapsed=std::min(flight.duration,elapsed+std::max(0.,dt));
     }

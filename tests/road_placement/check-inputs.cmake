@@ -1,0 +1,13 @@
+function(check_fixture name expected)
+    file(SHA256 "${CMAKE_CURRENT_LIST_DIR}/${name}.route" actual)
+    string(TOUPPER "${actual}" actual)
+    if(NOT actual STREQUAL expected)
+        message(FATAL_ERROR "${name} input changed, got ${actual}")
+    endif()
+    message(STATUS "${name} ${actual}")
+endfunction()
+
+check_fixture(dense-junction 62BF31AE6573174AC8852DF049CC805C7E4253FA8DECAB0F566AE3368EF7736A)
+check_fixture(grade-separated-loop 161C938E801C9D1748A860C3835BBE590F8B60001F7630178D773AF44C16719D)
+check_fixture(parallel-rail-bridges 348BE969F302F2FC17C6E611CE329D69434EFC5B3D61E3E3472A58926311BD81)
+check_fixture(riverside-fork EB1C0AFA8C697C9B901CF5D3CA85A4D107398B0767FF61CE9E9BFBFA62DCB90C)

@@ -66,14 +66,16 @@ Project each geographic sample into the current tangent frame and subtract its c
 
 Replace travel-input and origin-difference guesses in the application reset block with an explicit signal for a destructive scene reset. Ordinary flight rebases must not clear delivery flags, reset weather or empty map windows. Preserve genuine resets for workshop changes, explicit returns and other paths that actually discard scene data. On workshop commit, redeliver cached tiles into the new local frame without flushing the streams.
 
-### 5. Request the destination without drawing it early
+### 5. Prepare the destination during the initial turn
 
-Expose the optional destination and request ID on `StreamingView`. In `streamTerrain`, treat changes to this hint as a reason to bypass poll throttling and replan even if the eye is stationary. Keep the current view's elevation, map, skyline, depth and aerial plans authoritative for rendering. Preserve normal high-speed lookahead.
+The preload camera follows the real camera by default. From the first guided-flight request, `StreamingView` carries a separate geographic preload position and trip ID. Changes bypass poll throttling even when the displayed eye is stationary. Preserve the moving view, aerial imagery, listener and normal high-speed lookahead.
 
-- Start with a bounded destination set of the centre zoom-15 elevation tile, its zoom-13 parent, and centre zoom-13 and zoom-14 ground maps. Derive levels from the existing policy. Reuse the normal disk lookup, workers, retries and shared `TileMemory`.
+- Use the full on-ground elevation, ground map, building, skyline and depth plans at the destination even during orbital flight. Reuse the normal disk lookup, retries and shared `TileMemory`. Each CPU stage starts as soon as its own inputs are available. The destination uses the ordinary terrain worker and nearest-eligible curve, rounded outline (1,000 m) and geometry (750 m) workers.
+- A nearby place can reuse the current terrain frame. For a distant place use a terrain-only scene with the appropriate arrival tangent plane and the existing sea datum. A hangar prepares its own workshop frame and dock calibration. Recentring the moving camera cannot reset this CPU work.
 - Merge unique keys into **download** priorities on every retarget and retry, including during space mode. Schedule essential visible centre and fallback first, then destination work before the long peripheral queue. Retain in-flight ownership across replans. The `warm` argument only retains handles and a one-off request would be cancelled on the next retarget.
-- Keep **delivery** limited to current-view keys. Filter `residency::handoff`'s cached-map iteration to the local and skyline plans to prevent distant keys aliasing atlas slots. If a delivered key becomes preload-only, clear its delivery marker when its visible slot retires so it can be delivered again. Keep eviction, collection, disk publication and progress counters tied to actual view keys.
-- Remove only the obsolete demand on cancellation or replacement. On arrival, promote shared keys directly into the visible set before withdrawing the hint. Let ordinary stream retirement park decoded tiles or evict them under pressure. No departure pin, purge, separate cache or extra worker pool is needed.
+- Read immutable destination inputs into independent windows without marking them delivered to the visible atlas. Filter preload-only keys from the visible skyline. Preserve the usual cache pressure rules after cancellation or replacement. Retire superseded workers outside the rendering loop.
+- Transfer the terrain buffers, running jobs, revisions and route caches to the active scene on approach. For place searches the handoff starts within twice the GPU upload radius. A hangar waits for a successful workshop switch before taking ownership. These are publication conditions only. No distance or flight phase delays CPU preparation.
+- The Vulkan scheduler always uses the real camera for eligibility, nearest-first priority, the 750 m upload disk, far-plane clipping and retirement. A separate arrival scene never submits uploads or installs physics contacts in the live scene.
 
 ## Risks / Trade-offs
 

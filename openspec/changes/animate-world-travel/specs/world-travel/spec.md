@@ -93,7 +93,23 @@ Manual movement, manual look or a camera mode change SHALL cancel guided travel.
 - **THEN** the camera turns from its current view toward the new location and only the new arrival takes effect
 
 ### Requirement: Preload terrain under existing cache rules
-Travel SHALL request a bounded set of destination elevation and ground cover tiles asynchronously starting during the turn. It SHALL continue streaming the moving view, respect existing memory and eviction policies, and release destination demand on cancellation, replacement or arrival.
+The CPU preload camera SHALL normally follow the real camera. Selecting a flight SHALL immediately target all CPU preload stages at the destination, including during the turn. Travel SHALL continue streaming the moving view, respect existing memory and eviction policies, and release obsolete demand on cancellation, replacement or arrival.
+
+#### Scenario: Prepare a distant landing during the turn
+- **WHEN** a player selects a destination outside the current terrain frame
+- **THEN** the destination SHALL use its arrival coordinate system and on-ground detail plan from the first request
+- **AND** terrain, depth, scenery, curve generation, rounded outlines and final road and railway geometry SHALL proceed as their inputs become available regardless of camera distance, altitude or speed
+- **AND** a moving-camera rebase SHALL preserve destination work
+
+#### Scenario: Separate CPU and Vulkan scheduling
+- **WHEN** the CPU preload camera and rendered camera differ
+- **THEN** Vulkan eligibility, priority, upload range and retirement SHALL follow the real camera
+- **AND** completing destination CPU work alone SHALL NOT make it visible, alter local contacts or authorize a GPU transfer
+
+#### Scenario: Reuse prepared geometry
+- **WHEN** the camera approaches a place or a workshop transfer succeeds
+- **THEN** the active scene SHALL take ownership of compatible prepared terrain, route caches and continuing work
+- **AND** arriving SHALL NOT force the same geometry to be rebuilt
 
 #### Scenario: Fly toward an uncached area
 - **WHEN** a distant destination is selected with workers available
