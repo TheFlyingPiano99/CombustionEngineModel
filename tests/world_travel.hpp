@@ -27,6 +27,10 @@ inline void checkWorldTravel() {
                 std::abs(halfTurn.yaw-begin.yaw-.05)<1e-8,"Shortest turn before movement");
         require(f.sample(f.turn,0).speed_m_s==0 && f.sample(f.duration,0).speed_m_s==0 &&
                 f.sample(f.duration+1,0).eye.height_m==50,"Rest at both endpoints");
+        const auto landing=f.sample(f.duration,0);
+        require(std::abs(landing.pitch+10*radians)<1e-10 && landing.pitch>-.325 &&
+                std::abs(f.sample(f.duration-.01,0).pitch-landing.pitch)<1e-5,
+                "Ease to a horizon-visible landing without a final pitch jump");
         for(int hz:{30,60,144}) {
             double elapsed=0;
             for(int i=0;i<hz*3;++i) elapsed+=1./hz;
@@ -40,6 +44,10 @@ inline void checkWorldTravel() {
             orbit.sample(orbit.duration/2,0).eye.height_m<18000000,"Descend directly from orbit");
     const Flight here(begin,{0,0},0);
     require(here.duration==0 && here.sample(0,0).yaw==begin.yaw,"No turn at current point");
+    const Flight vertical({{0,0,500},.2,-1.5},{0,0},0);
+    require(vertical.sample(vertical.duration,0).pitch==arrivalPitch &&
+            orbit.sample(orbit.duration,0).pitch==arrivalPitch &&
+            vertical.sample(0,0).pitch==-1.5,"Vertical and orbital arrivals finish looking ahead");
 
     for(auto at:{world::Geodetic{47,19},world::Geodetic{-25,179}}) {
         const auto start=localPose(at,80,1500,.4,-.1);

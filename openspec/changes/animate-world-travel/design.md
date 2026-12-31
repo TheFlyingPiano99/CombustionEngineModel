@@ -36,7 +36,7 @@ Use the standalone GeographicLib C geodesic routines, pinned by release and chec
 
 Capture the displayed eye, forward and up before changing mode. In local views use `locationAt` for the ground point and local Z in metres plus the datum for altitude. The overview globe has a radius of 50 scene units. Map the eye direction to geographic coordinates and scale its radial distance by Earth's radius, preserving apparent size and orientation at the transition. Never treat overview coordinates as workshop metres.
 
-Turn in place toward the initial tangent, easing the shortest wrapped yaw and pitch. Convert clockwise-from-north azimuth to the view's east-based yaw. Follow the forward tangent in the local basis, keeping a stable up vector and easing the gaze downward for arrival. Carry orientation in Earth-centred coordinates through pole crossings to avoid a spurious half-turn. Use the line's final tangent at the endpoint. For coincident points retain heading and ease just the height over a short local transition, or complete immediately if already there.
+Turn in place toward the initial tangent, easing the shortest wrapped yaw and pitch. Convert clockwise-from-north azimuth to the view's east-based yaw. Follow the forward tangent in the local basis with a stable up vector. During descent, ease toward 10 degrees below horizontal so both the landscape and horizon fit in the view. Carry orientation in Earth-centred coordinates through pole crossings to avoid a spurious half-turn. Use the line's final tangent at the endpoint. A vertical descent keeps its heading while easing height and pitch. Complete immediately if already at the requested position and height.
 
 ### 3. Tune time and height independently
 

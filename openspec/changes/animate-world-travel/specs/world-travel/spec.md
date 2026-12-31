@@ -55,6 +55,11 @@ For ordinary low-altitude departures the camera SHALL climb to a distance-depend
 - **THEN** the camera stops within 1 m horizontally of the target and within 1 m of 50 m above the rendered ground or waterline
 - **AND** the water depth does not affect that clearance
 
+#### Scenario: Look ahead on arrival
+- **WHEN** a guided flight descends to a place or a workshop
+- **THEN** the view SHALL ease to 10 degrees below horizontal with the horizon inside the vertical field of view
+- **AND** the camera SHALL retain the final travel heading through the outdoor arrival without a last-frame pitch jump
+
 #### Scenario: Depart above the planned peak
 - **WHEN** travel begins from orbit or above the ordinary peak for the route
 - **THEN** the flight descends from the actual starting altitude without snapping to a lower starting point or adding an unnecessary climb

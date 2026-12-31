@@ -12,6 +12,7 @@
 - [x] 2.2 Drive `EngineScene` from geographic samples with safe rebasing. Distinguish frame changes from destructive resets in `main.cpp`. Test a single step spanning several frames of reference, a return near home and a switch back to manual control without losing geographic tiles or orientation.
 - [x] 2.3 Integrate travel time, tangent orientation, velocity, listener and observer updates. Test pause and resume, manual movement, look, camera exit, orbit, vehicle selection and replacement with no stale velocity or pending arrival.
 - [x] 2.4 Resolve the vertical path against the local land or water surface. Test high ground, deep water, delayed refinement and player takeover, checking the 1 m position and clearance tolerances with resolved terrain.
+- [x] 2.5 Ease the outdoor arrival view to 10 degrees below horizontal. Cover short, long, orbital and vertical approaches and check for a pitch jump on the last frame.
 
 ## 3. Destination terrain
 

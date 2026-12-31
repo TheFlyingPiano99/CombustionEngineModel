@@ -8,6 +8,7 @@ namespace world::travel {
 inline constexpr double pi=std::numbers::pi;
 inline constexpr double radians=pi/180.;
 inline constexpr double clearance_m=50;
+inline constexpr double arrivalPitch=-10*radians;
 
 struct Pose {
     Geodetic eye; // Ground coordinates and height above the scene's sea datum.
@@ -62,7 +63,9 @@ public:
         const double end=arrivalGround+clearance_m;
         if(!turn) {
             auto pose=start;
-            pose.eye.height_m=std::lerp(start.eye.height_m,end,duration ? ease(elapsed/duration) : 1.);
+            const double w=duration ? ease(elapsed/duration) : 1.;
+            pose.eye.height_m=std::lerp(start.eye.height_m,end,w);
+            if(duration) pose.pitch=std::lerp(start.pitch,arrivalPitch,w);
             return pose;
         }
         // Keep the globe in view even when starting above the atmosphere.
@@ -82,7 +85,7 @@ public:
         const double peak=std::max(begin,end)+std::max(0.,lift-excess);
         pose.eye.height_m=peak<=begin ? std::lerp(begin,end,ease(t)) :
             t<.5 ? std::lerp(begin,peak,ease(2*t)) : std::lerp(peak,end,ease(2*t-1));
-        pose.pitch=std::lerp(horizon(pose.eye.height_m),-1.3,ease(2*t-1));
+        pose.pitch=std::lerp(horizon(pose.eye.height_m),arrivalPitch,ease(2*t-1));
         return pose;
     }
     Pose start;
