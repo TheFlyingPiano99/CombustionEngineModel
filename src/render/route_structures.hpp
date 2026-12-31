@@ -1,6 +1,7 @@
 #pragma once
 #include "render/route_details.hpp"
 #include "world/route_spans.hpp"
+#include <map>
 #include <set>
 
 namespace route_draw {
@@ -164,12 +165,15 @@ inline std::optional<Structures> structures(const pavement::Surface& surface,con
     return out;
 }
 inline void railings(Structures& body,std::span<const Curve> curves) {
-    std::set<std::tuple<long long,long long,long long>> posts;
-    auto post=[&](size_t route,Vec p) {
-        if(!posts.emplace(std::llround(p.x*10000),std::llround(p.y*10000),
-                          std::llround(p.z*10000)).second) return;
-        auto top=p+Vec{0,0,1.05};
-        body.members.beam(Kind::guard,route,top-Vec{.04,0,0},top+Vec{.04,0,0},.08,1.05);
+    // Mesh edges arrive in arbitrary order and terrain cuts can create
+    // many tiny pieces. Join their ends in 3D, even across way boundaries.
+    struct Node { Vec point; std::vector<size_t> links; };
+    struct Link { Node *a,*b; size_t route; double length; bool used=false; };
+    std::map<std::array<long long,3>,Node> nodes;
+    std::vector<Link> links;
+    const auto node=[&](Vec p) {
+        const std::array key{std::llround(p.x*1e6),std::llround(p.y*1e6),std::llround(p.z*1e6)};
+        return &nodes.try_emplace(key,Node{p,{}}).first->second;
     };
     for(auto& rim:body.perimeter) {
         if(!rim.road) continue;
@@ -194,8 +198,59 @@ inline void railings(Structures& body,std::span<const Curve> curves) {
             Vec lift{0,0,h};
             body.members.beam(Kind::guard,rim.route,a+lift,b+lift,.11,.08);
         }
-        post(rim.route,a);
-        post(rim.route,b);
+        auto first=node(a),last=node(b);
+        if(first==last) continue;
+        first->links.push_back(links.size());
+        last->links.push_back(links.size());
+        links.push_back({first,last,rim.route,length(b-a)});
+    }
+
+    const auto post=[&](size_t route,Vec p) {
+        const auto top=p+Vec{0,0,1.05};
+        body.members.beam(Kind::guard,route,top-Vec{.04,0,0},top+Vec{.04,0,0},.08,1.05);
+    };
+    // Measure a whole run before placing interior posts. Distribute the
+    // remainder across all bays, including the closing bay of a loop.
+    constexpr double targetPitch=2.;
+    std::vector<size_t> run;
+    const auto follow=[&](Node* start,size_t id) {
+        if(links[id].used) return;
+        run.clear();
+        double total=0;
+        auto at=start;
+        while(!links[id].used) {
+            auto& link=links[id];
+            link.used=true;
+            if(link.b==at) std::swap(link.a,link.b);
+            run.push_back(id);
+            total+=link.length;
+            at=link.b;
+            if(at->links.size()!=2) break;
+            id=at->links[0]==id?at->links[1]:at->links[0];
+        }
+        const auto bays=std::max(at==start?3LL:1LL,std::llround(total/targetPitch));
+        double end=0;
+        long long i=1;
+        for(auto index:run) {
+            const auto& link=links[index];
+            const double begin=end;
+            end+=link.length;
+            while(i<bays && total*i/bays<=end) {
+                const double t=(total*i/bays-begin)/link.length;
+                post(link.route,link.a->point+(link.b->point-link.a->point)*t);
+                ++i;
+            }
+        }
+    };
+    // Anchor each open end or branch once. The remaining components
+    // are closed loops, anchored at their lowest ordered vertex.
+    for(auto& [key,v]:nodes) if(!v.links.empty() && v.links.size()!=2) {
+        post(links[v.links.front()].route,v.point);
+        for(auto id:v.links) follow(&v,id);
+    }
+    for(auto& [key,v]:nodes) if(v.links.size()==2 && !links[v.links.front()].used) {
+        post(links[v.links.front()].route,v.point);
+        follow(&v,v.links.front());
     }
 }
 }

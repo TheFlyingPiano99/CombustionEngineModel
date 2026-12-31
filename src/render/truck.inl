@@ -57,30 +57,16 @@ Car::Ground EngineScene::truckSurface(float x,float y,float chassisZ) const {
     using Ground=Car::Ground;
     const bool local=hangarReady && !remoteFlight() && !sailingFrame;
     if(local && hall.inside(x,y)) return {.height=hall.floor_m,.paved=true};
-    const auto pos=meters(x,y,0);
-    float crossSlope=0;
-    const float h=groundHeight(pos,&crossSlope)/unitsPerMeter;
     const float rain=groundRain.film;
     if(presentingRoutes) {
         if(auto height=tyreHeight(x,y,chassisZ))
             return {.height=*height,.saturation=rain,.paved=true};
     }
-    // The renderer shows the upper envelope of terrain and overlapping
-    // panels. Follow that same envelope through bends and buried toes.
-    // Only reject an overhead deck, not one a falling truck can land on.
-    const auto street=presentingRoutes ? std::nullopt : streets.contact({x,y},unitsPerMeter);
-    float support=street ? std::max(solidHeightAt(pos)/unitsPerMeter,street->height) : h;
-    bool onDeck=false;
-    if(!presentingRoutes) for(const auto& deck:truckDecks) {
-        const auto top=deck.height({x,y});
-        if(top && *top<=chassisZ+1.2f && *top>=support) {
-            support=*top;
-            onDeck=true;
-        }
-    }
-    const float railTop=presentingRoutes ? support : tracks.support({x,y},support,chassisZ+1.2f,Tire::outerRadius_m);
-    if(onDeck || railTop>support) return {.height=railTop,.saturation=rain,.paved=true,
-                                         .finish=railTop>support ? Ground::rail : Ground::standard};
+    // The full suspension stencil can stay on the published pavement.
+    // Only sample the fallback terrain when the tyre leaves that surface.
+    const auto pos=meters(x,y,0);
+    float crossSlope=0;
+    const float h=groundHeight(pos,&crossSlope)/unitsPerMeter;
     auto geo=locationAt(pos);
     bool mapped=false,onRoute=false,vegetated=false;
     const auto pavement=[&](const world::MapWindow& maps,int zoom) {
@@ -98,10 +84,7 @@ Car::Ground EngineScene::truckSurface(float x,float y,float chassisZ) const {
                 vegetated=cover==Tile::grass || cover==Tile::trees;
             }
         }
-        const auto patch=streets.patch;
-        const bool meshRoads=!presentingRoutes && patch.w>0 && Vector3DistanceSqr({pos.x,pos.y,h*unitsPerMeter},
-            {patch.x,patch.y,patch.z})<patch.w*patch.w;
-        return routeAt(*tile,p,0,&onRoute,crossSlope,meshRoads);
+        return routeAt(*tile,p,0,&onRoute,crossSlope,false);
     };
     float bank;
     const float reference=bottomDepth(geo,bank);
@@ -115,14 +98,6 @@ Car::Ground EngineScene::truckSurface(float x,float y,float chassisZ) const {
     if(reference>0 || water.depth>0)
         return {water.floor(),1,false,false,water.depth,water.depth>0,1};
     const bool near=bank>=-20;
-    if(street && street->material==roads::asphalt)
-        return {.height=support,.saturation=rain,.paved=true,.nearWater=near};
-    if(street && street->material==roads::shoulder)
-        return {.height=support,.saturation=rain,.nearWater=near,.gravel=1};
-    if(street) {
-        const auto wet=Mud::moisture(x,y,groundRain.soil);
-        return {support,wet.saturation,false,false,0,near,0,wet.puddleDepth};
-    }
     const bool paved=pavement(mapWindow,13) || pavement(buildingWindow,14);
     const float gravel=onRoute ? 0.f : Mud::gravelFraction(bank);
     const float damp=gravel>0 ? std::max(rain,std::clamp((bank+8.f)/8.f,0.f,1.f)) : rain;
@@ -182,7 +157,7 @@ void EngineScene::stepTruck(size_t id,float seconds,Car::Controls keys) {
     Car::Tow tow;
     const bool paired=Winch::vehicle(target.kind);
     if(paired) tow.end=winchEndpoint(target);
-    t.advance(seconds,keys,surface,air,&water,barriers,tracks.nearby({t.x,t.y}),paired ? &tow : nullptr);
+    t.advance(seconds,keys,surface,air,&water,barriers,nearRouteRail({t.x,t.y}),paired ? &tow : nullptr);
     waterSpray[1].collect(t.splashes);
     if(paired && tow.elapsed>0 && inbound(target)) inbound(target)->worldForce=tow.impulse*(1/tow.elapsed);
     if(target.kind!=Kind::none) finishLine(t.winch,target);

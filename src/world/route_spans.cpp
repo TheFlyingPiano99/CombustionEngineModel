@@ -269,7 +269,7 @@ bool raise(Crossing& crossing,const Ground& ground,BridgeSettings cfg) {
         const auto i=it-c.stations.begin();
         return std::lerp(axis[i-1],axis[i],(s-it[-1].distance)/(it->distance-it[-1].distance));
     };
-    Curve solved{c.source,{},c.closed,c.bankLimit};
+    Curve solved{c.source,{},c.closed,c.bankLimit,c.sourceOffset};
     for(double s:knots) {
         if(!solved.stations.empty() && s-solved.stations.back().distance<1e-8) continue;
         auto station=c.at(s);
@@ -304,6 +304,11 @@ bool raise(Crossing& crossing,const Ground& ground,BridgeSettings cfg) {
         }
         solved.stations.push_back(station);
     }
+    // Rotating the bank and inserting ramp knots can expose new ground
+    // along the edges. Include it before recording final arc lengths.
+    const auto clearance=inspect(solved,ground);
+    if(!clearance.covered) return false;
+    if(!clearance.clips.empty()) clearRibbon(solved,clearance.clips);
     double distance=0;
     auto& intervals=crossing.intervals;
     intervals.clear();
@@ -330,8 +335,6 @@ bool raise(Crossing& crossing,const Ground& ground,BridgeSettings cfg) {
         }
         p.distance=distance;
     }
-    const auto clearance=inspect(solved,ground);
-    if(!clearance.covered || !clearance.clips.empty()) return false;
     for(const auto& d:crossing.decks) if(std::isfinite(d.span.obstacle)) {
         const double underside=d.height-bedDepth(c.source.mode)-cfg.girder;
         if(underside<d.span.obstacle+(d.span.arched ? cfg.shortClearance : cfg.clearance)-1e-7) return false;

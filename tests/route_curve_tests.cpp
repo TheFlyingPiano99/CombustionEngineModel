@@ -3,6 +3,7 @@
 #include "world/route_contacts.hpp"
 #include "world/route_graph.hpp"
 #include <iostream>
+#include <tuple>
 
 namespace {
 using namespace world::routes;
@@ -220,6 +221,13 @@ void approachGrades() {
                     "bridge approach run");
             previous=run;
             require(close(rise,(d.span.arched?cfg.shortClearance:cfg.clearance)+cfg.girder),"deck clearance changed");
+            auto taller=cfg;
+            (d.span.arched?taller.shortClearance:taller.clearance)+=1.5;
+            auto other=cfg;
+            (d.span.arched?other.clearance:other.shortClearance)+=1.5;
+            require(close(plan(curve,intervals,taller).decks.front().height,d.height+1.5) &&
+                    close(plan(curve,intervals,other).decks.front().height,d.height),
+                    "bridge height controls must affect only the selected span class");
             double uphill=0,downhill=0;
             for(double s=0;s<c.length();s+=.1) {
                 const auto p=c.at(s);
@@ -308,10 +316,50 @@ Curve straight(XY a,XY b,double z=0,double spacing=1,double width=4) {
     return c;
 }
 void contacts() {
+    // Axis-aligned boxes have a simple exhaustive reference. These cross
+    // several signed cell boundaries, including exact face contacts.
+    auto wide=straight({-36,-12},{36,-12},0,2,28);
+    auto rail=straight({-12,-36},{-12,36},3,2,28);
+    rail.source.mode=Mode::rail;
+    const auto crossing=detect(std::array{wide,rail});
+    std::vector<std::pair<size_t,size_t>> expected,actual;
+    for(size_t i=0;i<crossing.sections.size();++i) for(size_t j=i+1;j<crossing.sections.size();++j) {
+        const auto& a=crossing.sections[i];
+        const auto& b=crossing.sections[j];
+        if(a.curve!=b.curve && a.low.x<=b.high.x && b.low.x<=a.high.x &&
+           a.low.y<=b.high.y && b.low.y<=a.high.y) expected.emplace_back(i,j);
+    }
+    for(const auto& hit:crossing.hits) actual.emplace_back(hit.a,hit.b);
+    // Reference order is the incoming section, first shared row and
+    // column, then the earlier section's insertion order within that cell.
+    std::ranges::sort(expected,{},[&](const auto& pair) {
+        const auto [i,j]=pair;
+        const auto& a=crossing.sections[i].low;
+        const auto& b=crossing.sections[j].low;
+        return std::tuple{j,std::floor(std::max(a.y,b.y)/12),std::floor(std::max(a.x,b.x)/12),i};
+    });
+    require(!expected.empty() && actual==expected,"spatial hash changed boundary contacts or their order");
     const auto main=straight({-20,0},{20,0});
-    require(detect(std::array{main}).hits.empty(),"normal continuation counted as contact");
-    auto over=straight({0,-20},{0,20},2.01);
-    for(double height:{.125,1.,2.}) {
+    const auto compact=detect(std::array{main});
+    require(compact.hits.empty(),"normal continuation counted as contact");
+    require(compact.sections.size()==10 && main.stations.size()==41 &&
+            compact.sections.front().first.distance==0 &&
+            compact.sections.back().last.distance==main.length(),"straight sweep density or extent");
+    // A single change in ribbon role, width or bank must survive even
+    // when the centreline itself is perfectly straight.
+    auto marked=main;
+    marked.stations[5].role=Role::deck;
+    marked.stations[13].halfWidth+=.05;
+    marked.stations[22].up=unit({0,.04,1});
+    auto sampled=extrude(std::array{marked},1.5);
+    for(size_t station:{5,13,22}) require(std::ranges::any_of(sampled,[&](const Section& s){
+        return s.first.distance==marked.stations[station].distance;
+    }),"sweep skipped a change of role, width or bank");
+    for(size_t i=1;i<sampled.size();++i)
+        require(sampled[i-1].last.distance==sampled[i].first.distance &&
+                sampled[i].index==i,"gap in compact sweep");
+    auto over=straight({0,-20},{0,20},3.01);
+    for(double height:{.125,1.,1.5,2.}) {
         auto touching=straight({0,-20},{0,20},2*height);
         require(!detect(std::array{main,touching},height).hits.empty(),"rectangle face contact discarded");
         for(auto& p:touching.stations) p.position.z+=.000001;
@@ -320,12 +368,12 @@ void contacts() {
     over.source.bridge=true;
     over.source.mode=Mode::rail;
     require(detect(std::array{main,over}).hits.empty(),"overpass joined");
-    require(!detect(std::array{main,over},1.01).hits.empty(),"height setting ignored");
-    for(auto& s:over.stations) s.position.z=1.99;
+    require(!detect(std::array{main,over},1.51).hits.empty(),"height setting ignored");
+    for(auto& s:over.stations) s.position.z=2.99;
     auto tested=detect(std::array{main,over});
     require(!tested.hits.empty(),"bridge tag excluded");
     for(const auto& part:tested.sections) {
-        require(close(length(part.corners[0]-part.corners[2]),2) &&
+        require(close(length(part.corners[0]-part.corners[2]),3) &&
                 close(length(part.corners[0]-part.corners[1]),4),"wrong rectangle");
         require(length((part.corners[0]+part.corners[3])*.5-part.first.position)<1e-8,"off-centre extrusion");
     }
@@ -333,13 +381,13 @@ void contacts() {
         return length(hit.onA.position-hit.onB.position);
     });
     require(close(closest.onA.distance,20) && close(closest.onB.distance,20) &&
-        close(closest.onB.position.z,1.99),"closest positions incorrect");
+        close(closest.onB.position.z,2.99),"closest positions incorrect");
     auto bank=main;
     bank.bankLimit=.5;
     const Vec up=unit({0,-.4,1});
     for(auto& s:bank.stations) s.up=up;
     auto offset=bank;
-    for(auto& s:offset.stations) s.position=s.position+up*2.01;
+    for(auto& s:offset.stations) s.position=s.position+up*3.01;
     require(detect(std::array{bank,offset}).hits.empty(),"tilted pass joined by bounding box");
     for(auto& s:offset.stations) s.position=s.position-up*.02;
     require(!detect(std::array{bank,offset}).hits.empty(),"missed banked overlap");
@@ -367,10 +415,9 @@ void contacts() {
         };
         corner(-1,0); corner(0,0); corner(gap,.04); corner(1,.04);
         const auto fitted=resolve(std::array{bend},plane());
-        require(!fitted.failure && fitted.contacts.empty() && !fitted.tested.hits.empty() &&
-                std::ranges::all_of(fitted.tested.hits,[](const auto& h){return h.fold;}) &&
-                !group(fitted.tested,true).empty() && fitted.curves.front().stations.size()==4,
-                "local fold lost the diagnostic or introduced a junction");
+        require(!fitted.failure && fitted.contacts.empty() && fitted.tested.hits.empty() &&
+                fitted.tested.sections.size()<3 && fitted.curves.front().stations.size()==4,
+                "short forward turn folded or changed the source traversal");
     }
     for(size_t i=2;i<4;++i) loop.stations[i].position.z=8;
     updateFrames(loop,std::vector<Vec>(4,{0,0,1}));
@@ -421,7 +468,7 @@ void grouping() {
 }
 namespace {
 void approaches() {
-    auto a=straight({-20,0},{20,0});
+    auto a=straight({-23,0},{23,0});
     auto b=straight({15,3},{-15,3},.65);
     for(auto& p:a.stations) p.up=unit({0,-.06,1});
     for(auto& p:b.stations) p.up=unit({0,-.02,1});
@@ -452,7 +499,8 @@ void approaches() {
     };
     require(close(atX(0).position.z,.4) && close(dot(atX(0).up,track.at(0).up),1) &&
             close(atX(0).tangent.z/atX(0).tangent.x,.05),"road did not match track");
-    for(double x:{-5.,5.}) require(close(atX(x).position.z,0) && close(atX(x).tangent.z,0),"transition cutoff");
+    require(atX(5).position.z>0,"transition still ends at 5 m");
+    for(double x:{-8.,8.}) require(close(atX(x).position.z,0) && close(atX(x).tangent.z,0),"transition cutoff");
     std::vector<Curve> junctions{road};
     for(int i=-1;i<=1;++i) junctions.push_back(straight({3.*i,-8},{3.*i,8},.4+.12*i,.75,1.5));
     auto reverse=junctions;
@@ -500,6 +548,63 @@ void turnouts() {
 }
 }
 namespace {
+void frameRepairs() {
+    const auto flat=plane();
+    auto road=straight({-10,0},{10,0},1);
+    // A ground triangle edge passes just beside a fixed running plane.
+    // The free end cannot clear the road margin at the pin by itself.
+    for(double edge:{-1e-8,1e-8}) {
+        Ground terrain;
+        for(auto [lo,hi]:{std::pair{-12.,edge},std::pair{edge,12.}}) {
+            const auto sample=[&](double x,double y) {
+                return Sample{{x,y,x==edge?.002:-.1},{0,0,1}};
+            };
+            auto a=sample(lo,-5),b=sample(hi,-5),c=sample(hi,5),d=sample(lo,5);
+            terrain.add({a,b,c});
+            terrain.add({a,c,d});
+        }
+        auto guide=straight({-10,0},{10,0});
+        auto pinned=prepareContacts(std::array{guide},terrain,1.5);
+        pinned.frames.frames.resize(1);
+        pinned.heights[0]={{10,{0,0,1},0,0,true}};
+        const auto raised=transitions(pinned,terrain,8);
+        require(!raised.failure && raised.curves.size()==1,"rail pin rejected approach");
+        double highest=0;
+        for(const auto& p:raised.curves.front().stations) {
+            highest=std::max(highest,p.position.z);
+            if(std::abs(p.position.x)<1e-12) require(p.position.z==0,"running plane moved");
+        }
+        require(highest>0 && highest<=.002001,"near-pin deficit amplified into a height spike");
+    }
+    // Opposite ends of a very short transition can impose a steep
+    // derivative at the middle station. Projecting the tilted normal
+    // onto that tangent used to turn the up vector downwards.
+    auto plan=prepareContacts(std::array{road},flat,1.5);
+    const auto n=unit({.09,0,1});
+    plan.frames.frames.resize(2);
+    plan.heights[0]={{9.98,n,.5,0,false},{10.02,n,1.5,1,false}};
+    const auto fitted=transitions(plan,flat,8);
+    require(!fitted.failure && fitted.curves.size()==1,"short transition rejected the area");
+    for(const auto& p:fitted.curves[0].stations)
+        require(p.up.z>0 && std::abs(dot(p.tangent,p.up))<1e-8,"inverted transition frame");
+    auto rail=straight({0,-10},{0,10},1,1,2);
+    rail.source.mode=Mode::rail;
+    road.stations[3].distance=road.stations[2].distance;
+    road.stations[4].up={0,0,-1};
+    road.stations[5].tangent={0,0,1};
+    road.stations[6].up=road.stations[6].tangent;
+    rail.stations[7].halfWidth=0;
+    rail.stations[8].up={};
+    const auto repaired=resolve(std::array{road,rail},flat);
+    require(!repaired.failure && repaired.curves.size()==2 && repaired.contacts.size()==1 &&
+            !repaired.tested.hits.empty() && !repaired.resolved.hits.empty(),"frame repair lost crossing");
+    for(const auto& section:repaired.tested.sections) {
+        require(section.last.distance>section.first.distance,"stalled station distance");
+        for(const auto& p:{section.first,section.last})
+            require(p.up.z>0 && close(length(p.tangent),1) && close(length(p.up),1) &&
+                    close(dot(p.tangent,p.up),0) && p.halfWidth>0,"invalid tested frame");
+    }
+}
 void revalidation() {
     auto road=straight({-20,0},{20,0},.2);
     auto rail=straight({0,-20},{0,20},.4,1,2);
@@ -540,14 +645,30 @@ void revalidation() {
     const auto onRail=clear.curves[1].at(crossing.fromB);
     require(close(onRail.position.z,.301) && close(onRoad.position.z,.301) &&
             close(dot(onRoad.up,onRail.up),1),"road repair moved fixed crossing");
-    // A wide road running along the same banked track cannot lift its
-    // buried outer edge without moving the fixed rail plane.
+    // At a shared rail plane the outer road margin is a pavement
+    // constraint. The rectangular guide must not veto the whole site.
     auto wide=straight({0,-15},{0,15},.05,1,10);
     wide.source.id=101;
-    const auto invalid=resolve(std::array{wide,rail},flat,1,12);
-    require(invalid.failure && invalid.failure->source==101 && invalid.failure->position.x<0 &&
-            !invalid.failure->reason.empty() && invalid.curves.empty() && invalid.contacts.empty() &&
-            close(wide.at(15).position.z,.05),"infeasible approach published or unlocated");
+    const auto shared=resolve(std::array{wide,rail},flat,1,12);
+    require(!shared.failure && shared.curves.size()==2 && shared.contacts.size()==1 &&
+            shared.contacts.front().shared && !shared.tested.hits.empty() &&
+            close(shared.curves[1].at(20).position.z,.301) && close(wide.at(15).position.z,.05),
+            "rail-priority constraint discarded the road or moved the track");
+    // A residual on an approach without any junction targets also needs
+    // a local correction, including when it rounds to 0.000000 m in F8.
+    for(double depth:{.0000004,.00005,.12}) {
+        auto low=straight({-10,0},{10,0});
+        low.stations[10].position.z=-depth;
+        std::array approaches{world::routes::plan(low,{})};
+        require(elevate(approaches,flat) && inspect(approaches.front().curve,flat).clips.empty() &&
+                !approaches.front().intervals.empty(),"profile dropped an approach with a residual");
+        const auto fixed=resolve(std::array{low},flat);
+        require(!fixed.failure && fixed.curves.size()==1 && !fixed.tested.sections.empty() &&
+                inspect(fixed.curves.front(),flat).clips.empty() &&
+                fixed.curves.front().stations.front().position.z==0 &&
+                fixed.curves.front().stations.back().position.z==0,
+                "isolated approach was rejected, left buried or raised outside the correction");
+    }
     // At a road-only crossing the entire common plane may rise. The
     // narrow banked way clears the flat ground before reconciliation.
     auto narrow=rail;
@@ -601,6 +722,7 @@ void networkTests() {
 }
 }
 void routeCurveTests() {
+    frameRepairs();
     alignments(); banks(); clearance(); spanTests(); profiles(); contacts(); grouping(); approaches(); turnouts();
     revalidation();
     networkTests();

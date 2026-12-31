@@ -2,7 +2,7 @@
 #include "car/route_traffic.hpp"
 #include "car/traffic_rules.hpp"
 #include "render/route_structures.hpp"
-#include "render/ramp_cuts.hpp"
+#include "render/road_paint.hpp"
 #include <stop_token>
 
 namespace route_draw {
@@ -14,7 +14,7 @@ struct Product {
     Structures structures;
     Details track;
     std::vector<Paint> markings;
-    bridge_layout::RoadPaintWindow coverage;
+    bridge_layout::RoadPaintWindow coverage,fallback;
 };
 
 inline void buildRouting(Product& product,const Resolution& network,const world::LocalFrame& frame) {
@@ -24,10 +24,10 @@ inline void buildRouting(Product& product,const Resolution& network,const world:
 }
 
 template<class Vertex>
-std::shared_ptr<const Product> prepare(const Drawing<Vertex>& drawing,const pavement::Surface& surface,
+std::shared_ptr<Product> prepare(const Drawing<Vertex>& drawing,const pavement::Surface& surface,
                                      const Ground& terrain,std::span<const WaterBody> water,
                                      const BridgeSettings& bridges,const world::LocalFrame& frame,
-                                     const world::MapWindow& maps,std::stop_token cancel,std::string& reason,
+                                     const bridge_layout::RoadPaintWindow& coverage,std::stop_token cancel,std::string& reason,
                                      const Product* unchangedNetwork=nullptr) {
     auto product=std::make_shared<Product>();
     const auto& network=surface.network;
@@ -35,7 +35,6 @@ std::shared_ptr<const Product> prepare(const Drawing<Vertex>& drawing,const pave
     if(unchangedNetwork) {
         product->connections=unchangedNetwork->connections;
         product->traffic=unchangedNetwork->traffic;
-        product->coverage=unchangedNetwork->coverage;
     } else {
         buildRouting(*product,network,frame);
     }
@@ -51,18 +50,12 @@ std::shared_ptr<const Product> prepare(const Drawing<Vertex>& drawing,const pave
     if(cancel.stop_requested()) return {};
     product->markings=markings(drawing,network.resolved,surface.sheets,network.curves);
     if(cancel.stop_requested()) return {};
-    if(unchangedNetwork) return product;
-    bridge_layout::RampCuts cuts;
-    for(const auto& s:network.resolved.sections) {
-        const auto half=(s.last.position-s.first.position)*.5;
-        const auto p=s.first.position+half;
-        const auto geo=world::FloatingOrigin::fromEcef(frame.toEcef(world::LocalPosition{float(p.x),float(p.y),float(p.z)}));
-        const auto& way=network.curves[s.curve].source;
-        cuts.add(maps,geo,{float(half.x),float(half.y)},way.mode==Mode::rail,way.layer,way.id);
+    product->coverage=coverage;
+    for(size_t i=0;i<coverage.size();++i) if(coverage[i]) {
+        auto uncut=std::make_shared<bridge_layout::RoadPaint>();
+        uncut->source=coverage[i]->source;
+        product->fallback[i]=std::move(uncut);
     }
-    bool complete=false;
-    product->coverage=cuts.finish(maps,&complete);
-    if(!complete) {reason="PAINT CAPACITY";return {};}
     return product;
 }
 }

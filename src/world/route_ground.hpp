@@ -5,6 +5,7 @@
 
 namespace world::routes {
 struct Vec {
+    bool operator==(const Vec&) const = default;
     double x=0,y=0,z=0;
     Vec operator+(Vec p) const { return {x+p.x,y+p.y,z+p.z}; }
     Vec operator-(Vec p) const { return {x-p.x,y-p.y,z-p.z}; }
@@ -74,25 +75,35 @@ public:
     // attains its maximum at one of these vertices, even inside a strip.
     struct Overlap { Vec point; double deficit; };
     struct Cut {
-        std::array<Overlap,6> vertices;
+        // A convex intersection has at most six distinct sites. Nearly
+        // collinear cuts can alternate sides after rounding, retaining
+        // additional coincident sites. Each pass emits at most floor(3n/2)
+        // points (inside vertices plus two per outside run): 3 -> 4 -> 6 -> 9.
+        static constexpr size_t capacity=9;
+        std::array<Overlap,capacity> vertices;
         int count=0;
     };
     static Cut intersect(const Facet& ribbon,const Face& ground);
     template<class Visitor>
     void overlaps(const Facet& ribbon,Visitor visit) const {
-        auto [x0,y0]=bin(ribbon[0].xy());
-        int x1=x0,y1=y0;
-        for(auto p:ribbon) {
-            auto [x,y]=bin(p.xy());
-            x0=std::min(x,x0); y0=std::min(y,y0);
-            x1=std::max(x,x1); y1=std::max(y,y1);
-        }
+        const auto& [a,b,c]=ribbon;
+        const double left=std::min({a.x,b.x,c.x}),right=std::max({a.x,b.x,c.x});
+        const double bottom=std::min({a.y,b.y,c.y}),top=std::max({a.y,b.y,c.y});
+        const auto [x0,y0]=bin({left,bottom});
+        const auto [x1,y1]=bin({right,top});
         for(int y=y0;y<=y1;++y) for(int x=x0;x<=x1;++x) {
             const auto it=index.find({x,y});
             if(it==index.end()) continue;
             for(auto id:it->second) {
                 const auto& entry=triangles[id];
                 if(x!=std::max(x0,entry.first.first) || y!=std::max(y0,entry.first.second)) continue;
+                // Dense terrain bins hold many disjoint faces. Avoid
+                // polygon clipping unless the closed XY bounds overlap.
+                const auto& [u,v,w]=entry.face;
+                if((u.point.x<left && v.point.x<left && w.point.x<left) ||
+                   (u.point.x>right && v.point.x>right && w.point.x>right) ||
+                   (u.point.y<bottom && v.point.y<bottom && w.point.y<bottom) ||
+                   (u.point.y>top && v.point.y>top && w.point.y>top)) continue;
                 auto cut=intersect(ribbon,entry.face);
                 if(cut.count) visit(cut);
             }

@@ -56,7 +56,7 @@ std::optional<Details> trackDetails(const Drawing<Vertex>& drawing,const Resolut
     // tolerance on the sleeper end would reject valid sloping ballast
     // and could still select a different deck.
     const auto& sections=network.resolved.sections;
-    std::vector<size_t> owner(sections.size());
+    std::vector<size_t> owner(sections.size(),sheets.size());
     for(size_t i=0;i<sheets.size();++i)
         for(auto id:sheets[i].sections) owner[id]=i;
     for(size_t id=0;id<network.curves.size();++id) {
@@ -82,7 +82,11 @@ std::optional<Details> trackDetails(const Drawing<Vertex>& drawing,const Resolut
         // Split the timber across its width to seat it on the actual
         // banked mesh at both rail seats and at the ends. Embedded bays
         // hide the sleeper and web below the common wearing surface.
-        for(double s=.5*pitch;s+.12<curve.length();s+=pitch) {
+        // Keep the 65 cm grid anchored to the source when a window moves.
+        const auto firstTie=std::ceil((curve.sourceOffset+.12)/pitch-.5);
+        for(double tie=firstTie;;++tie) {
+            const double s=(tie+.5)*pitch-curve.sourceOffset;
+            if(s+.12>=curve.length()) break;
             auto at=curve.at(s);
             bool common=false;
             for(auto& t:network.turnouts) if(t.branch==id) {
@@ -112,6 +116,9 @@ std::optional<Details> trackDetails(const Drawing<Vertex>& drawing,const Resolut
                         });
                     if(it==sections.end() || it->curve!=id) return {};
                     sheet=owner[size_t(it-sections.begin())];
+                    // An independent geometry tile can omit whole sheets
+                    // belonging to neighbouring track.
+                    if(*sheet==sheets.size()) {embedded=true;break;}
                 }
                 for(int k=0;k<5;++k) {
                     auto p=station.edge(offsets[k]/station.halfWidth);
@@ -122,7 +129,9 @@ std::optional<Details> trackDetails(const Drawing<Vertex>& drawing,const Resolut
                             id,s,offsets[k],p.x,p.y,p.z);
                         return {};
                     }
-                    embedded|=contact->height>p.z-headAboveBed+.00001;
+                    // Small ballast variations are normal on a bank. Omit
+                    // only bays where the timber would intersect the rail head.
+                    embedded|=contact->height+sleeperHeight>p.z-.034;
                     seats[r][k]={p.x,p.y,contact->height+sleeperHeight};
                 }
             }

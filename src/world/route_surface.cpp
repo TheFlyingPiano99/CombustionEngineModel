@@ -1,7 +1,11 @@
 #include "world/route_surface.hpp"
+#include "world/route_spatial.hpp"
+#include "world/route_timing.hpp"
+#include "world/route_parallel.hpp"
 #include <map>
 #include <numeric>
 #include <set>
+#include <unordered_map>
 
 namespace world::routes::pavement {
 namespace {
@@ -17,12 +21,65 @@ struct Incident { Id a=none,b=none; };
 // Fixed edges carry their heights through every subsequent split.
 struct Builder {
     Mesh m;
-    std::map<Edge,Incident> adjacent;
+    struct EdgeHash {
+        size_t operator()(Edge e) const {return size_t(e.first)*2654435761u+e.second;}
+    };
+    std::unordered_map<Edge,Incident,EdgeHash> adjacent;
     std::map<XY,Id> ids;
     std::set<Edge> locked;
     std::set<Edge> guides;
     Refinement cfg;
     XY xy(Id i) const {return m.vertices[i].xy();}
+    // Only perimeter edges can snap a pin. During chord recovery any
+    // edge can cross the chord. Rebuild the index between these phases
+    // and discard it before filling the interior.
+    using Cell=std::pair<int,int>;
+    std::map<Cell,std::vector<Edge>> bins;
+    // Used only while inserting the interior lattice. Face IDs survive
+    // splits and flips. Index their new bounds and recheck live vertices
+    // at lookup so old entries can only add harmless candidates.
+    using FaceBins=std::unordered_map<std::uint64_t,std::vector<Id>>;
+    std::optional<FaceBins> faceBins;
+    bool recovering=false;
+    static int bin(double x) {return int(std::floor(x/4));}
+    template<class Visit>
+    static void cells(XY a,XY b,Visit visit) {
+        for(int y=bin(std::min(a.y,b.y)-grid);y<=bin(std::max(a.y,b.y)+grid);++y)
+            for(int x=bin(std::min(a.x,b.x)-grid);x<=bin(std::max(a.x,b.x)+grid);++x)
+                visit(Cell{x,y});
+    }
+    void indexEdge(Edge e) {
+        cells(xy(e.first),xy(e.second),[&](Cell cell){bins[cell].push_back(e);});
+    }
+    void indexFace(Id i) {
+        const auto [a,b,c]=m.faces[i];
+        const XY low{std::min({xy(a).x,xy(b).x,xy(c).x}),std::min({xy(a).y,xy(b).y,xy(c).y})};
+        const XY high{std::max({xy(a).x,xy(b).x,xy(c).x}),std::max({xy(a).y,xy(b).y,xy(c).y})};
+        cells(low,high,[&](Cell cell){(*faceBins)[routeCellKey(cell.first,cell.second)].push_back(i);});
+    }
+    std::span<const Id> localFaces(XY p) {
+        if(!faceBins) return {};
+        auto it=faceBins->find(routeCellKey(bin(p.x),bin(p.y)));
+        if(it==faceBins->end()) return {};
+        // A point on a shared edge must see the same first face as
+        // the exhaustive scan, irrespective of hash or insertion order.
+        auto& ids=it->second;
+        std::ranges::sort(ids);
+        ids.erase(std::unique(ids.begin(),ids.end()),ids.end());
+        return ids;
+    }
+    std::vector<Edge> candidates(XY a,XY b) const {
+        std::vector<Edge> result;
+        cells(a,b,[&](Cell cell) {
+            auto it=bins.find(cell);
+            if(it!=bins.end()) result.insert(result.end(),it->second.begin(),it->second.end());
+        });
+        // Preserve the original ordered traversal, including ties. Edges
+        // removed by splits and flips are filtered against live topology.
+        std::ranges::sort(result);
+        result.erase(std::unique(result.begin(),result.end()),result.end());
+        return result;
+    }
     Id vertex(Vec p,bool fixed,bool boundary=false) {
         if(!std::isfinite(p.z)) return none;
         Id id=Id(m.vertices.size());
@@ -56,9 +113,13 @@ struct Builder {
             m.faces.emplace_back();
         }
         m.faces[i]={a,b,c};
+        if(faceBins) indexFace(i);
         for(auto e:{edge(a,b),edge(b,c),edge(c,a)}) {
             auto& inc=adjacent[e];
-            if(inc.a==none) inc.a=i;
+            if(inc.a==none) {
+                inc.a=i;
+                if(recovering) indexEdge(e);
+            }
             else if(inc.b==none) inc.b=i;
             else return false;
         }
@@ -83,7 +144,10 @@ struct Builder {
         if(id==a || id==b) return true;
         if(id==none) return false;
         const auto inc=adjacent.at(e);
-        if(locked.erase(e)) {locked.insert(edge(a,id));locked.insert(edge(id,b));}
+        if(locked.erase(e)) for(auto part:{edge(a,id),edge(id,b)}) {
+            locked.insert(part);
+            if(!recovering && !bins.empty()) indexEdge(part);
+        }
         if(guides.erase(e)) {guides.insert(edge(a,id));guides.insert(edge(id,b));}
         for(auto i:{inc.a,inc.b}) if(i!=none) {
             auto c=opposite(e,i);
@@ -96,8 +160,52 @@ struct Builder {
         }
         return true;
     }
-    // Visit only the triangles whose circumcircles contain this new site.
-    // Locked edges bound the cavity. No global edge-flipping passes.
+    bool replaceDiagonal(Id pivot,Id other,Edge e) const {
+        const auto [a,b]=e;
+        const auto from=xy(pivot),to=xy(other);
+        const double da=orient(from,to,xy(a)),db=orient(from,to,xy(b));
+        if((da<0)==(db<0) || std::min(std::abs(da),std::abs(db))<=onEdge*distance(from,to)) return false;
+        auto cot=[&](Id k) {
+            const auto u=xy(a),v=xy(b),p=xy(k);
+            return ((u.x-p.x)*(v.x-p.x)+(u.y-p.y)*(v.y-p.y))/std::abs(orient(u,v,p));
+        };
+        return cot(pivot)+cot(other)<-1e-8;
+    }
+    // Bowyer-Watson insertion. Find the cavity first, then connect its
+    // rim to the site once. Never construct the intermediate diagonals.
+    std::vector<Id> cavity;
+    std::vector<Edge> rim;
+    bool fan(Id start,Id site) {
+        cavity.assign(1,start);
+        rim.clear();
+        for(size_t n=0;n<cavity.size();++n) {
+            const Id i=cavity[n];
+            const auto [a,b,c]=m.faces[i];
+            for(auto e:{edge(a,b),edge(b,c),edge(c,a)}) {
+                const auto inc=adjacent.at(e);
+                const Id j=inc.a==i?inc.b:inc.a;
+                if(j!=none && std::ranges::find(cavity,j)!=cavity.end()) continue;
+                if(j!=none && !locked.contains(e) && replaceDiagonal(site,opposite(e,j),e)) {
+                    cavity.push_back(j);
+                } else rim.push_back(e);
+            }
+        }
+        // A constrained pocket can wrap around a pin. In that case
+        // keep the pin and split only the containing triangle first.
+        if(rim.size()!=cavity.size()+2) {
+            auto [a,b,c]=m.faces[start];
+            detach(start);
+            return face(a,b,site,start) && face(b,c,site) && face(c,a,site) &&
+                legalize(site,{edge(a,b),edge(b,c),edge(c,a)});
+        }
+        for(auto i:cavity) detach(i);
+        for(size_t n=0;n<rim.size();++n) {
+            auto [a,b]=rim[n];
+            if(!face(a,b,site,n<cavity.size()?cavity[n]:none)) return false;
+        }
+        return true;
+    }
+    // Local repairs after splitting an existing edge or crossing.
     bool legalize(Id site,std::vector<Edge> pending) {
         while(!pending.empty()) {
             auto e=pending.back();
@@ -114,14 +222,7 @@ struct Builder {
             // A rounded projection of a rim pin can be a few ulps off
             // the line. Never replace two good faces with a diagonal
             // that runs through an existing pin. Both pins stay in place.
-            const auto from=xy(pivot),to=xy(other);
-            const double da=orient(from,to,xy(a)),db=orient(from,to,xy(b));
-            if((da<0)==(db<0) || std::min(std::abs(da),std::abs(db))<=onEdge*distance(from,to)) continue;
-            auto cot=[&](Id k) {
-                const auto u=xy(a),v=xy(b),p=xy(k);
-                return ((u.x-p.x)*(v.x-p.x)+(u.y-p.y)*(v.y-p.y))/std::abs(orient(u,v,p));
-            };
-            if(cot(pivot)+cot(other)>=-1e-8 || adjacent.contains(edge(pivot,other))) continue;
+            if(!replaceDiagonal(pivot,other,e) || adjacent.contains(edge(pivot,other))) continue;
             detach(i); detach(j);
             if(!face(pivot,other,a,i) || !face(pivot,other,b,j)) return false;
             pending.push_back(edge(a,other));
@@ -150,8 +251,8 @@ struct Builder {
         // Contour vertices use the integer grid. Evaluate a constraint
         // ending on that same cross-section on the quantized edge, too.
         // Keep the source alignment and its end stations untouched.
-        if(fixed && !boundary) for(auto e:locked) {
-            if(adjacent.at(e).b!=none) continue;
+        if(fixed && !boundary) for(auto e:candidates(p.xy(),p.xy())) {
+            if(!locked.contains(e)) continue;
             Vec a=m.vertices[e.first],b=m.vertices[e.second];
             if(p.x<std::min(a.x,b.x)-grid || p.x>std::max(a.x,b.x)+grid ||
                p.y<std::min(a.y,b.y)-grid || p.y>std::max(a.y,b.y)+grid) continue;
@@ -165,17 +266,30 @@ struct Builder {
             break;
         }
         // Consecutive sites in a scanline usually share a face. A walk
-        // may meet a hole, so allow a full lookup across disconnected runs.
+        // may meet a hole. Try local faces before the exhaustive fallback.
         Id i=hint;
-        for(size_t attempt=0;attempt<m.faces.size()+32;++attempt) {
-            if(attempt>=32) i=Id(attempt-32);
+        std::span<const Id> nearby;
+        for(size_t attempt=0;attempt<32+nearby.size()+m.faces.size();++attempt) {
+            if(attempt>=32) {
+                if(attempt==32) nearby=localFaces(p.xy());
+                const auto n=attempt-32;
+                i=n<nearby.size()?nearby[n]:Id(n-nearby.size());
+                const auto [a,b,c]=m.faces[i];
+                if((xy(a).x<p.x-grid && xy(b).x<p.x-grid && xy(c).x<p.x-grid) ||
+                   (xy(a).x>p.x+grid && xy(b).x>p.x+grid && xy(c).x>p.x+grid) ||
+                   (xy(a).y<p.y-grid && xy(b).y<p.y-grid && xy(c).y<p.y-grid) ||
+                   (xy(a).y>p.y+grid && xy(b).y>p.y+grid && xy(c).y>p.y+grid)) continue;
+            }
             auto f=m.faces[i];
             std::optional<Edge> side;
             bool outside=false;
             for(int j=0;j<3;++j) {
                 Id a=f[j],b=f[(j+1)%3];
                 double d=orient(xy(a),xy(b),p.xy());
-                double eps=distance(xy(a),xy(b))*onEdge;
+                // A conservative bound avoids a hypot for points far
+                // from the edge. Keep the exact predicate near the line.
+                double bound=(std::abs(xy(a).x-xy(b).x)+std::abs(xy(a).y-xy(b).y))*onEdge*2;
+                double eps=std::abs(d)>bound?0:distance(xy(a),xy(b))*onEdge;
                 if(d < -eps) {
                     if(attempt<32) {
                         auto inc=adjacent.at(edge(a,b));
@@ -208,9 +322,7 @@ struct Builder {
             }
             if(boundary) return none;
             Id id=vertex(p,fixed);
-            detach(i);
-            return face(f[0],f[1],id,i) && face(f[1],f[2],id) && face(f[2],f[0],id) &&
-                legalize(id,{edge(f[0],f[1]),edge(f[1],f[2]),edge(f[2],f[0])})?id:none;
+            return fan(i,id)?id:none;
         }
         if(std::getenv("ENGINE_TEST_ROUTE_TRACE")) std::fprintf(stderr,"Outside %.13f %.13f\n",p.x,p.y);
         return none;
@@ -265,7 +377,21 @@ struct Builder {
         if(guide) guides.insert(edge(first,last));
         return true;
     }
-    bool constrain(Id first,Id last,bool guide) {
+    // Test a gap between consecutive boundary crossings. The line can
+    // leave a concave sheet and enter it again, including across a hole.
+    bool outsideSheet(Id first,Id last) const {
+        if(!m.boundary[first] || !m.boundary[last]) return false;
+        const auto p=(m.vertices[first]+m.vertices[last])*.5;
+        bool inside=false;
+        for(const auto& [e,inc]:adjacent) {
+            if(inc.b!=none) continue;
+            const auto u=xy(e.first),v=xy(e.second);
+            if((u.y>p.y)==(v.y>p.y)) continue;
+            if(std::lerp(u.x,v.x,(p.y-u.y)/(v.y-u.y))>p.x) inside=!inside;
+        }
+        return !inside;
+    }
+    bool constrain(Id first,Id last,bool guide,bool piece=false) {
         // A collapsed control is already represented by its single pin.
         if(first==last) return true;
         const Vec a=m.vertices[first],b=m.vertices[last];
@@ -284,12 +410,23 @@ struct Builder {
         // Splitting the crossed sides of a triangle in sequence creates
         // the required edge inside it, even at existing constraints.
         std::vector<std::pair<Edge,double>> cuts;
-        for(auto& [e,inc]:adjacent) {
+        if(!recovering) {
+            for(auto& [e,inc]:adjacent) indexEdge(e);
+            recovering=true;
+        }
+        // A missing subsegment already has snapped endpoints. Resolve
+        // its true crossings instead of snapping to a nearby parallel pin.
+        const double tolerance=piece?onEdge:grid;
+        for(auto e:candidates(a.xy(),b.xy())) {
+            if(!adjacent.contains(e)) continue;
             auto [i,j]=e;
             double u=orient(a.xy(),b.xy(),xy(i)),v=orient(a.xy(),b.xy(),xy(j));
-            if(std::abs(u)<=onEdge*len || std::abs(v)<=onEdge*len) {
+            // The contour and guide endpoints share the micrometre grid.
+            // Reuse a knot at that precision on every incident edge to
+            // avoid splitting the same crossing twice a few nm apart.
+            if(std::abs(u)<=tolerance*len || std::abs(v)<=tolerance*len) {
                 for(auto k:{i,j}) {
-                    if(std::abs(orient(a.xy(),b.xy(),xy(k)))>onEdge*len) continue;
+                    if(std::abs(orient(a.xy(),b.xy(),xy(k)))>tolerance*len) continue;
                     double t=((xy(k).x-a.x)*(b.x-a.x)+(xy(k).y-a.y)*(b.y-a.y))/(len*len);
                     if(t<=0 || t>=1 || k==first || k==last) continue;
                     // This chord passes through an existing control
@@ -350,7 +487,27 @@ struct Builder {
         Id prev=first;
         for(auto [t,i]:path) if(i!=prev) {
             auto e=edge(prev,i);
-            if(!adjacent.contains(e)) return failed("chain");
+            if(!adjacent.contains(e)) {
+                if(outsideSheet(prev,i)) {
+                    // The cut sites on both rims stay pinned. There is
+                    // no triangle between them to carry a constraint.
+                    if(std::getenv("ENGINE_TEST_ROUTE_TRACE"))
+                        std::fprintf(stderr,"Constraint gap outside sheet %.9g m\n",distance(xy(prev),xy(i)));
+                    prev=i;
+                    continue;
+                }
+                // A knot within tolerance of a long chord can change the
+                // actual edge walk. Recover only the missing subsegment.
+                if(!piece && path.size()>2 && constrain(prev,i,guide,true)) {
+                    prev=i;
+                    continue;
+                }
+                if(std::getenv("ENGINE_TEST_ROUTE_TRACE"))
+                    std::fprintf(stderr,"Missing chain %u %u rims %d %d cuts %zu path %zu guide %d %.14f %.14f to %.14f %.14f\n",
+                        prev,i,int(m.boundary[prev]),int(m.boundary[i]),cuts.size(),path.size(),int(guide),
+                        xy(prev).x,xy(prev).y,xy(i).x,xy(i).y);
+                return failed("chain");
+            }
             if(guide && !locked.contains(e)) guides.insert(e);
             locked.insert(e);
             prev=i;
@@ -377,6 +534,11 @@ struct Builder {
                 if(id==prev || id==b || id==none || !bisect(e,id)) return false;
                 prev=id;
             }
+        }
+        // A short scan is cheaper than building an index on small sheets.
+        if(m.faces.size()>4096) {
+            faceBins.emplace();
+            for(Id i=0;i<m.faces.size();++i) indexFace(i);
         }
         // Scan only occupied rows. Crossing pairs handle islands and
         // separate components. Reserve space around the fixed samples.
@@ -411,6 +573,7 @@ struct Builder {
                 }
             }
         }
+        faceBins.reset();
         // A clipped row or narrow channel can leave an overlong diagonal.
         // Cut these exceptions once without propagating midpoint chains.
         std::vector<std::pair<double,Edge>> gaps;
@@ -444,6 +607,7 @@ struct Builder {
             // A peak may be wholly inside a triangle with three pins.
             // Plan the interior site on the original triangulation too.
             // A face receiving an edge site already has a free vertex.
+            std::ranges::sort(sites,{},&std::pair<Edge,Vec>::first);
             const auto planned=[&](Edge e) {
                 return std::ranges::binary_search(sites,e,{},&std::pair<Edge,Vec>::first);
             };
@@ -511,7 +675,10 @@ std::optional<Mesh> refine(const Contours& loops,std::span<const Constraint> lin
     // A triangulator may elide collinear boundary samples with distinct
     // heights. Recover every one before pinning the perimeter.
     for(auto& [p,v]:prescribed) if(!b.ids.contains(p) && b.insert(v,true)==none) return {};
-    for(auto& [e,inc]:b.adjacent) if(inc.b==none) b.locked.insert(e);
+    for(auto& [e,inc]:b.adjacent) if(inc.b==none) {
+        b.locked.insert(e);
+        b.indexEdge(e);
+    }
     // Recover the Delaunay neighbourhood around the control points first.
     // Otherwise intersecting the long diagonals of the initial contour
     // creates dense chains of nearly coincident cuts along each rail.
@@ -534,8 +701,27 @@ std::optional<Mesh> refine(const Contours& loops,std::span<const Constraint> lin
         control.sum+=z;
         ++control.count;
     };
+    // A rail pin or approach guide may overhang the rounded rim at a tight
+    // bend. Terminate it at the first rim crossing from its inside end.
+    auto clipGuide=[&](Vec from,Vec to) {
+        double nearest=2;
+        Vec cut{};
+        for(auto [i,j]:b.locked) {
+            const auto a=b.m.vertices[i],c=b.m.vertices[j];
+            const double u=orient(from.xy(),to.xy(),a.xy()),v=orient(from.xy(),to.xy(),c.xy());
+            const double x=orient(a.xy(),c.xy(),from.xy()),y=orient(a.xy(),c.xy(),to.xy());
+            if(u==v || x==y || u*v>0 || x*y>0) continue;
+            const double t=x/(x-y);
+            if(t<=1e-10 || t>=nearest) continue;
+            nearest=t;
+            cut=a+(c-a)*(u/(u-v));
+        }
+        return nearest<=1?b.insert(cut):none;
+    };
     for(auto line:lines) {
         auto first=b.insert(line.a),last=b.insert(line.b);
+        if(first!=none && last==none) last=clipGuide(line.a,line.b);
+        if(first==none && last!=none) first=clipGuide(line.b,line.a);
         if(first!=none && last!=none) {
             contribute(first,line.a.z,line.guide);
             contribute(last,line.b.z,line.guide);
@@ -547,6 +733,7 @@ std::optional<Mesh> refine(const Contours& loops,std::span<const Constraint> lin
             line.a.x,line.a.y,line.a.z,line.b.x,line.b.y,line.b.z);
         return reject("anchor");
     }
+    b.bins.clear();
     for(auto& [id,c]:controls) b.m.vertices[id].z=c.sum/double(c.count);
     for(size_t i=0;i<endpoints.size();++i) {
         const auto [first,last]=endpoints[i];
@@ -557,6 +744,8 @@ std::optional<Mesh> refine(const Contours& loops,std::span<const Constraint> lin
             line.a.x,line.a.y,line.a.z,line.b.x,line.b.y,line.b.z);
         return reject("constraint");
     }
+    b.recovering=false;
+    b.bins.clear();
     if(!b.fill(terrain)) return reject("fill");
     double sum=0;
     for(auto& f:b.m.faces) sum+=.5*orient(b.xy(f[0]),b.xy(f[1]),b.xy(f[2]));
@@ -625,17 +814,17 @@ void normals(Mesh& m) {
     for(auto& n:m.normals) n=unit(n);
 }
 }
-Solve membrane(Mesh& m,double tolerance) {
+Solve membrane(Mesh& m,double tolerance,std::pmr::memory_resource* scratch) {
     // Direct sparse LDL^T. Eliminate free vertices in minimum-degree order
     // and store one row per pivot for back substitution. The weights and
     // residual are those of the original piecewise-linear membrane.
     const size_t n=m.vertices.size();
     if(!n || m.fixed.size()!=n || !(tolerance>0)) return {};
     struct Term { Id a,b; double weight; };
-    std::vector<Term> terms;
+    std::pmr::vector<Term> terms(scratch);
     terms.reserve(3*m.faces.size());
-    std::vector<double> diag(n),rhs(n),x(n);
-    std::vector<std::map<Id,double>> rows(n);
+    std::pmr::vector<double> diag(n,scratch),rhs(n,scratch),x(n,scratch);
+    std::pmr::vector<std::pmr::map<Id,double>> rows(n,scratch);
     const double origin=m.vertices.front().z;
     for(Id i=0;i<n;++i) {
         if(!std::isfinite(m.vertices[i].z)) return {};
@@ -657,12 +846,12 @@ Solve membrane(Mesh& m,double tolerance) {
             else {rows[i][j]+=w; rows[j][i]+=w;}
         }
     }
-    std::set<std::pair<size_t,Id>> active;
+    std::pmr::set<std::pair<size_t,Id>> active(scratch);
     for(Id i=0;i<n;++i) if(!m.fixed[i]) active.emplace(rows[i].size(),i);
-    std::vector<Id> order;
+    std::pmr::vector<Id> order(scratch);
     // Eliminated rows are read once in reverse. Store only their packed
     // coefficients and release the map nodes as the factor is built.
-    std::vector<std::vector<std::pair<Id,double>>> factor;
+    std::pmr::vector<std::pmr::vector<std::pair<Id,double>>> factor(scratch);
     factor.reserve(active.size());
     while(!active.empty()) {
         auto i=active.begin()->second;
@@ -694,15 +883,21 @@ Solve membrane(Mesh& m,double tolerance) {
         x[i]=value/diag[i];
         if(!std::isfinite(x[i])) return {};
     }
+    // Scale each equation by its own coefficient norm. Very thin
+    // triangles near rail pins can have cotangents above 1e14, where
+    // the unscaled force residual exceeds tolerance even at one ulp.
     std::ranges::fill(rhs,0.);
+    std::ranges::fill(diag,0.);
     for(auto [i,j,w]:terms) {
+        diag[i]+=std::abs(w);
+        diag[j]+=std::abs(w);
         const double d=w*(x[i]-x[j]);
         rhs[i]+=d; rhs[j]-=d;
     }
     Solve result{1,0,false};
     for(auto i:order) {
         if(!std::isfinite(rhs[i])) return {};
-        result.residual=std::max(result.residual,std::abs(rhs[i]));
+        result.residual=std::max(result.residual,std::abs(rhs[i])/std::max(1.,diag[i]));
     }
     if(result.residual>tolerance) return result;
     for(auto i:order) m.vertices[i].z=x[i]+origin;
@@ -717,65 +912,44 @@ struct Limit {
     Vec point;
     double deficit;
 };
-Check obstacles(const Mesh& mesh,const Ground& terrain,std::vector<Limit>& limits) {
+Check obstacles(const Mesh& mesh,const Ground& terrain,std::pmr::vector<Limit>& limits) {
     Check result{Status::clear};
+    bool hasGround=false;
     for(auto f:mesh.faces) {
         const auto triangle=mesh.facet(f);
         const auto [a,b,c]=triangle;
         const double det=orient(a.xy(),b.xy(),c.xy());
-        double covered=0;
         terrain.overlaps(triangle,[&](const Ground::Cut& cut) {
-            for(int j=2;j<cut.count;++j) covered+=std::abs(orient(cut.vertices[0].point.xy(),
-                cut.vertices[j-1].point.xy(),cut.vertices[j].point.xy()));
+            hasGround|=cut.count>=3;
             for(int i=0;i<cut.count;++i) {
                 auto [p,d]=cut.vertices[i];
                 if(d<=1e-6 || result.status==Status::failed) continue;
                 double u=orient(b.xy(),c.xy(),p.xy())/det,v=orient(c.xy(),a.xy(),p.xy())/det;
                 std::array<double,3> w{u,v,1-u-v};
-                double free=0,rim=0;
-                for(int k=0;k<3;++k) {
-                    if(!mesh.fixed[f[k]]) free+=std::max(0.,w[k]);
-                    if(mesh.boundary[f[k]]) rim+=w[k];
-                }
-                if(rim>1-1e-7) {
-                    if(result.status!=Status::boundary || d>result.depth) result={Status::boundary,p,d};
-                } else if(free<1e-7) {
-                    if(result.status==Status::clear) {
-                        if(std::getenv("ENGINE_TEST_ROUTE_TRACE")) for(int j=0;j<3;++j) {
-                            const auto& v=triangle[j];
-                            std::fprintf(stderr,"Locked %.7f %.7f %.8f weight %.7g boundary %d\n",
-                                v.x,v.y,v.z,w[j],int(mesh.boundary[f[j]]));
-                        }
-                        result={Status::conflict,p,d};
-                    }
-                } else limits.push_back({f,w,p,d});
+                limits.push_back({f,w,p,d});
             }
         });
-        // A clipped vertex is rounded in local world coordinates. For
-        // narrow faces the area error scales with the edge length times
-        // that coordinate error, even when the true area tends to zero.
-        if(std::abs(covered-det)>1e-8*det) {
-            const double scale=std::max({1.,std::abs(a.x),std::abs(a.y),std::abs(b.x),std::abs(b.y),
-                                         std::abs(c.x),std::abs(c.y)});
-            const double perimeter=distance(a.xy(),b.xy())+distance(b.xy(),c.xy())+distance(c.xy(),a.xy());
-            const double bound=8*std::numeric_limits<double>::epsilon()*scale*perimeter;
-            if(!(covered>0) || std::abs(covered-det)>std::min(bound,.001*det))
-                return {Status::missingGround,a};
-        }
-        if(result.status==Status::failed) return result;
     }
+    // A connected sheet can bridge gaps in the native terrain mesh.
+    // Keep its solved elevation there and enforce every actual overlap.
+    // With no underlying faces at all, wait for the ground data.
+    if(!hasGround) return {Status::missingGround,mesh.vertices.front()};
     return result;
 }
 }
-
-Check clearTerrain(Mesh& mesh,const Ground& terrain) {
+Check clearTerrain(Mesh& mesh,const Ground& terrain,SolveMemory* budget) {
     if(mesh.faces.empty()) return {Status::failed};
+    SolveMemory local;
+    auto& pool=budget?*budget:local;
+    pool.beginSheet();
+    const SolveMemory::Reservation copy(pool,mesh.vertices.size()*sizeof(Vec)*2+
+        mesh.faces.size()*sizeof(FaceIds)+mesh.fixed.size()+mesh.boundary.size());
     Mesh candidate=mesh;
-    const auto solve=membrane(candidate);
+    const auto solve=membrane(candidate,1e-8,&pool);
     if(std::getenv("ENGINE_TEST_ROUTE_TRACE")) std::fprintf(stderr,"Mesh %zu vertices direct residual %.9g converged %d\n",
         candidate.vertices.size(),solve.residual,int(solve.converged));
     if(!solve.converged) return {Status::failed,candidate.vertices.front()};
-    std::vector<Limit> limits;
+    std::pmr::vector<Limit> limits(&pool);
     auto check=obstacles(candidate,terrain,limits);
     if(std::getenv("ENGINE_TEST_ROUTE_TRACE")) std::fprintf(stderr,"Check %d limits %zu at %.4f %.4f deficit %.9g\n",int(check.status),limits.size(),check.point.x,check.point.y,check.depth);
     if(check.status!=Status::clear) return check;
@@ -786,15 +960,22 @@ Check clearTerrain(Mesh& mesh,const Ground& terrain) {
     // Each witness imposes sum(w_i * dz_i) >= deficit. Project onto
     // the free vertices with minimum squared displacement, then take
     // the maximum requested lift at each vertex across all witnesses.
-    std::vector<double> dz(candidate.vertices.size());
+    std::pmr::vector<double> dz(candidate.vertices.size(),&pool);
     for(auto& limit:limits) {
         double norm=0;
         for(int k=0;k<3;++k) if(!candidate.fixed[limit.ids[k]])
             norm+=std::pow(std::max(0.,limit.weights[k]),2);
-        if(norm<1e-14) return {Status::conflict,limit.point,limit.deficit};
+        // A pin fixes the membrane solve. A witness on a pinned edge
+        // has no useful free weight, so correct the shared edge directly.
+        // Preserve the topology and apply each vertex's maximum only once.
+        const bool pinned=norm<1e-14;
+        if(pinned) {
+            norm=0;
+            for(double weight:limit.weights) norm+=std::pow(std::max(0.,weight),2);
+        }
         for(int k=0;k<3;++k) {
             auto i=limit.ids[k];
-            if(!candidate.fixed[i])
+            if(pinned || !candidate.fixed[i])
                 dz[i]=std::max(dz[i],limit.weights[k]*(limit.deficit+1e-6)/norm);
         }
     }
@@ -802,7 +983,19 @@ Check clearTerrain(Mesh& mesh,const Ground& terrain) {
     limits.clear();
     check=obstacles(candidate,terrain,limits);
     if(check.status!=Status::clear) return check;
-    if(!limits.empty()) return {Status::failed,limits.front().point};
+    if(!limits.empty()) {
+        // On very thin faces XY roundoff can distort barycentric weights.
+        // A uniform lift of the three sites covers any remaining witness
+        // independently of those weights. Shared sites only move upwards.
+        std::ranges::fill(dz,0.);
+        for(const auto& limit:limits) for(auto i:limit.ids)
+            dz[i]=std::max(dz[i],limit.deficit+1e-6);
+        for(size_t i=0;i<dz.size();++i) candidate.vertices[i].z+=dz[i];
+        limits.clear();
+        check=obstacles(candidate,terrain,limits);
+        if(check.status!=Status::clear) return check;
+        if(!limits.empty()) return {Status::failed,limits.front().point};
+    }
     normals(candidate);
     mesh=std::move(candidate);
     return check;
@@ -876,7 +1069,9 @@ bool clearOutline(Contours& loops,const Ground& terrain,double reach) {
         terrain.overlaps({a,b,a},[&](const Ground::Cut& cut) {
             for(int k=0;k<cut.count;++k) dz=std::max(dz,cut.vertices[k].deficit);
         });
-        if(dz<=1e-6) continue;
+        // Include sub-micrometre deficits from a rail-priority
+        // approach before the road rim becomes a fixed constraint.
+        if(dz<=0) continue;
         for(auto p:{a,b}) {
             auto& lift=lifts[p.xy()];
             lift=std::max(lift,dz);
@@ -901,7 +1096,7 @@ Surface build(std::span<const Curve> input,const Ground& terrain,Refinement cfg,
     StageCounts stages;
     for(auto& c:curves) {
         std::vector<Penetration> record;
-        if(!lift(c,terrain,record,reach,&stages)) {
+        if(!lift(c,terrain,record,Parameters{}.lift,&stages)) {
             Surface out;
             out.stages=stages;
             out.network.failure=Failure{c.source.id,c.stations.empty()?Vec{}:c.stations.front().position,
@@ -917,7 +1112,7 @@ Surface build(std::span<const Curve> input,const Ground& terrain,Refinement cfg,
 Surface buildPrepared(std::span<const Curve> curves,const Ground& terrain,Refinement cfg,double reach,
                       std::stop_token cancel) {
     Parameters p;
-    p.transition=p.boundary=reach;
+    p.transition=reach;
     p.corner=cfg.cornerRadius;
     SurfaceStages stages;
     Versions versions{};
@@ -926,13 +1121,30 @@ Surface buildPrepared(std::span<const Curve> curves,const Ground& terrain,Refine
                        {},stages,{versions,versions,records},cancel);
 }
 
+// Compare the exact input to detect(). This also validates every contact
+// and section of the resulting sweep without retaining its work buffers.
+static bool sameOutlineInputs(const Alignments& a,const Alignments& b) {
+    const auto same=[](Vec p,Vec q){return p.x==q.x && p.y==q.y && p.z==q.z;};
+    const auto station=[&](const Station& p,const Station& q) {
+        return p.distance==q.distance && p.halfWidth==q.halfWidth && same(p.position,q.position) &&
+               same(p.tangent,q.tangent) && same(p.up,q.up) &&
+               p.sourceParameter==q.sourceParameter && p.role==q.role;
+    };
+    return std::ranges::equal(a,b,[&](const Curve& p,const Curve& q) {
+        return p.closed==q.closed && p.bankLimit==q.bankLimit && p.source==q.source &&
+               std::ranges::equal(p.stations,q.stations,station);
+    });
+}
+
 Surface buildStages(std::shared_ptr<const Alignments> elevated,const Ground& terrain,Refinement cfg,
                     const Parameters& p,const SurfaceStages& old,SurfaceStages& next,
-                    const StageChanges& changes,std::stop_token cancel) {
+                    const StageChanges& changes,std::stop_token cancel,SolveMemory* budget,
+                    const std::function<void(Stage)>& publish,bool outlinesOnly) {
     Surface out;
     const auto& curves=*elevated;
     if(curves.empty() || cancel.stop_requested()) return out;
     next.parameters=p;
+    RouteTimer timer;
     next.elevated=elevated;
     auto fail=[&](size_t route,Vec p,std::string reason) {
         out.network.failure=Failure{curves[route].source.id,p,std::move(reason)};
@@ -950,17 +1162,39 @@ Surface buildStages(std::shared_ptr<const Alignments> elevated,const Ground& ter
     if(first==Stage::transition) next.contacts=old.contacts;
     else next.contacts=std::make_shared<const ContactPlan>(
         prepareContacts(curves,terrain,p.height*.5,old.contacts.get(),first));
+    timer.lap("contacts");
     if(cancel.stop_requested()) return {};
+    if(publish) publish(Stage::groups);
     if(next.contacts==old.contacts && prior.transition==p.transition &&
        !changes.changed(Stage::transition,Stage::transition)) next.resolved=old.resolved;
     changes.record(Stage::transition,bool(next.resolved));
     if(!next.resolved)
         next.resolved=std::make_shared<const Resolution>(transitions(*next.contacts,terrain,p.transition,&out.stages));
     out.network=*next.resolved;
+    timer.lap("transitions");
     if(cancel.stop_requested()) return {};
     if(out.network.failure) return out;
     const auto& sweep=out.network.resolved;
-    if(next.resolved==old.resolved && !changes.changed(Stage::sharp,Stage::sharp)) next.sharp=old.sharp;
+    // A lean preload carries only the merged contours. Reuse those
+    // directly when the resolved frames and rounding inputs still match.
+    if(old.rounded && !old.sharp && !old.rounded->empty() && old.rounded->front().sharp.loops.empty() &&
+       old.sharpCurves && prior.height==p.height && prior.corner==p.corner &&
+       !changes.changed(Stage::sharp,Stage::merge) && sameOutlineInputs(out.network.curves,*old.sharpCurves)) {
+        next.rounded=old.rounded;
+        changes.record(Stage::sharp,Stage::merge,true);
+        if(publish) publish(Stage::merge);
+        if(outlinesOnly) return out;
+        return finishStages(std::move(out),terrain,cfg,old,next,changes,cancel,budget);
+    }
+    // Diagnostic preloads may carry the original sharp contour.
+    const auto& priorSharp=old.sharp?old.sharp:old.rounded;
+    if(priorSharp && !priorSharp->empty() && !priorSharp->front().sharp.loops.empty() &&
+       !changes.changed(Stage::sharp,Stage::sharp)) {
+        const auto* prepared=old.sharpCurves?old.sharpCurves.get():
+                             old.resolved && !old.growth?&old.resolved->curves:nullptr;
+        if(next.resolved==old.resolved || (prepared && prior.height==p.height &&
+           sameOutlineInputs(out.network.curves,*prepared))) next.sharp=priorSharp;
+    }
     changes.record(Stage::sharp,bool(next.sharp));
     if(!next.sharp) {
         ++out.stages.outlineBuilds;
@@ -969,17 +1203,71 @@ Surface buildStages(std::shared_ptr<const Alignments> elevated,const Ground& ter
         next.sharp=std::make_shared<const Sheets>(std::move(*charts));
     }
     if(cancel.stop_requested()) return {};
-    if(next.sharp==old.sharp && prior.corner==p.corner && !changes.changed(Stage::growth,Stage::growth))
+    timer.lap("outlines");
+    if(publish) publish(Stage::sharp);
+    if(cancel.stop_requested()) return {};
+    const bool sameGrowth=next.sharp==priorSharp && prior.corner==p.corner &&
+                          !changes.changed(Stage::growth,Stage::growth);
+    if(sameGrowth) {
         next.growth=old.growth;
-    changes.record(Stage::growth,bool(next.growth));
-    if(!next.growth) {
-        auto growth=growCorners(*next.sharp,p.corner);
-        if(!growth) return fail(0,curves[0].stations.front().position,"invalid rounded outline");
-        next.growth=std::make_shared<const Growth>(std::move(*growth));
+        if(!changes.changed(Stage::merge,Stage::merge)) next.rounded=old.rounded;
     }
-    if(next.growth==old.growth && !changes.changed(Stage::merge,Stage::merge)) next.rounded=old.rounded;
+    changes.record(Stage::growth,bool(next.growth || next.rounded));
     changes.record(Stage::merge,bool(next.rounded));
-    if(!next.rounded) next.rounded=std::make_shared<const Sheets>(mergeGrowth(*next.sharp,sweep,*next.growth));
+    if(!next.rounded) {
+        if(!next.growth) {
+            auto growth=growCorners(*next.sharp,p.corner);
+            if(!growth) return fail(0,curves[0].stations.front().position,"invalid rounded outline");
+            next.growth=std::make_shared<const Growth>(std::move(*growth));
+        }
+        next.rounded=std::make_shared<const Sheets>(mergeGrowth(*next.sharp,sweep,*next.growth));
+    }
+    if(cancel.stop_requested()) return {};
+    if(publish) publish(Stage::merge);
+    timer.lap("rounding");
+    if(outlinesOnly) return out;
+    return finishStages(std::move(out),terrain,cfg,old,next,changes,cancel,budget);
+}
+
+bool SheetCache::read(const BoundaryData& input,Mesh& topology,Mesh& solved) {
+    std::unique_lock lock(mutex);
+    for(const auto& item:entries) if(item->input==input) {
+        auto hit=item;
+        lock.unlock();
+        topology=hit->topology;
+        solved=hit->solved;
+        return true;
+    }
+    return false;
+}
+
+void SheetCache::publish(const BoundaryData& input,const Mesh& topology,const Mesh& solved) {
+    auto item=std::make_shared<Entry>(Entry{input,topology,solved});
+    size_t n=sizeof(Entry)+input.pins.size()*sizeof(Constraint)+input.elevations.size()*sizeof(Ring);
+    for(const auto& ring:input.elevations) n+=ring.size()*sizeof(Vec);
+    for(const auto* mesh:{&topology,&solved})
+        n+=mesh->vertices.size()*(sizeof(Vec)*2+2)+mesh->faces.size()*sizeof(FaceIds);
+    std::lock_guard lock(mutex);
+    if(bytes+n>64u*1024*1024) return;
+    for(const auto& prior:entries) if(prior->input==input) return;
+    entries.push_back(std::move(item));
+    bytes+=n;
+}
+
+Surface finishStages(Surface out,const Ground& terrain,Refinement cfg,const SurfaceStages& old,
+                     SurfaceStages& next,const StageChanges& changes,std::stop_token cancel,
+                     SolveMemory* budget,RouteFocus* focus,SheetCache* sheets,bool cell) {
+    if(cancel.stop_requested() || out.network.failure || !next.rounded) return out;
+    const auto& curves=*next.elevated;
+    const auto& sweep=out.network.resolved;
+    const auto& prior=old.parameters;
+    const auto& p=next.parameters;
+    RouteTimer timer;
+    auto fail=[&](size_t route,Vec point,std::string reason) {
+        out.network.failure=Failure{curves[route].source.id,point,std::move(reason)};
+        out.meshes.clear();
+        return std::move(out);
+    };
     out.sheets=*next.rounded;
     if(next.rounded==old.rounded && prior.boundary==p.boundary &&
        !changes.changed(Stage::boundary,Stage::boundary)) next.boundaries=old.boundaries;
@@ -1002,21 +1290,51 @@ Surface buildStages(std::shared_ptr<const Alignments> elevated,const Ground& ter
         next.boundaries=std::make_shared<const Boundaries>(std::move(boundaries));
     }
     next.maxEdge=cfg.maxEdge;
+    timer.lap("boundaries");
     if(next.boundaries==old.boundaries && cfg.maxEdge==old.maxEdge &&
        !changes.changed(Stage::mesh,Stage::mesh)) next.topology=old.topology;
     changes.record(Stage::mesh,bool(next.topology));
+    Meshes reused(sheets?next.boundaries->size():0);
     if(!next.topology) {
-        Meshes meshes;
-        for(const auto& boundary:*next.boundaries) {
-            if(cancel.stop_requested()) return {};
-            const auto& start=sweep.sections[out.sheets[meshes.size()].sections.front()];
-            ++out.stages.triangulations;
-            auto mesh=refine(boundary.elevations,boundary.pins,cfg,&terrain);
-            if(!mesh) return fail(start.curve,start.first.position,"incompatible surface constraints");
-            meshes.push_back(std::move(*mesh));
+        auto topology=std::make_shared<Meshes>(next.boundaries->size());
+        auto& meshes=*topology;
+        std::vector<unsigned char> complete(meshes.size());
+        auto distance=[&](size_t i,XY eye) {
+            double best=std::numeric_limits<double>::max();
+            for(const auto& ring:(*next.boundaries)[i].elevations) for(auto p:ring) {
+                const double x=p.x-eye.x,y=p.y-eye.y;
+                best=std::min(best,x*x+y*y);
+            }
+            return best;
+        };
+        auto process=[&](size_t i) {
+            if(cancel.stop_requested()) return;
+            const auto& boundary=(*next.boundaries)[i];
+            if(sheets && sheets->read(boundary,meshes[i],reused[i])) {
+                complete[i]=2;
+                return;
+            }
+            if(auto mesh=refine(boundary.elevations,boundary.pins,cfg,&terrain)) {
+                meshes[i]=std::move(*mesh);
+                complete[i]=1;
+            }
+        };
+        if(cell) for(size_t i=0;i<meshes.size();++i) process(i);
+        else parallelRoutes(meshes.size(),distance,process,{cfg.eye,focus,cancel,{}, {},[&](size_t i) {
+            std::set<XY> cells;
+            for(const auto& ring:(*next.boundaries)[i].elevations) for(auto p:ring)
+                cells.insert(geometryTileCentre(p.xy()));
+            return std::vector<XY>(cells.begin(),cells.end());
+        }});
+        if(cancel.stop_requested()) return {};
+        out.stages.triangulations+=std::count(complete.begin(),complete.end(),1);
+        for(size_t i=0;i<meshes.size();++i) if(!complete[i]) {
+            const auto& start=sweep.sections[out.sheets[i].sections.front()];
+            return fail(start.curve,start.first.position,"incompatible surface constraints");
         }
-        next.topology=std::make_shared<const Meshes>(std::move(meshes));
+        next.topology=std::move(topology);
     }
+    timer.lap("triangulation");
     if(next.topology==old.topology && !changes.changed(Stage::solve,Stage::solve)) next.solved=old.solved;
     changes.record(Stage::solve,bool(next.solved));
     if(next.solved) {
@@ -1027,15 +1345,19 @@ Surface buildStages(std::shared_ptr<const Alignments> elevated,const Ground& ter
     for(size_t i=0;i<out.meshes.size();++i) {
         if(cancel.stop_requested()) return {};
         const auto& start=sweep.sections[out.sheets[i].sections.front()];
-        auto check=clearTerrain(out.meshes[i],terrain);
+        if(sheets && !reused[i].vertices.empty()) {
+            out.meshes[i]=std::move(reused[i]);
+            continue;
+        }
+        auto check=clearTerrain(out.meshes[i],terrain,budget);
         if(check.status!=Status::clear) {
-            const char* why=check.status==Status::missingGround?"incomplete ground coverage":
-                check.status==Status::boundary?"boundary terrain conflict":
-                check.status==Status::conflict?"fixed height intersects ground":"surface solve failed";
+            const char* why=check.status==Status::missingGround?"incomplete ground coverage":"surface solve failed";
             return fail(start.curve,check.point,why);
         }
+        if(sheets) sheets->publish((*next.boundaries)[i],(*next.topology)[i],out.meshes[i]);
     }
     next.solved=std::make_shared<const Meshes>(out.meshes);
+    timer.lap("solve-clearance");
     return out;
 }
 
@@ -1054,6 +1376,7 @@ size_t SurfaceStages::retainedBytes() const {
     auto sweep=[&](const Sweep& s){add(s.sections);add(s.hits);};
     auto groups=[&](const auto& list){add(list);for(const auto& g:list) add(g.hits);};
     if(elevated) paths(*elevated);
+    if(sharpCurves) paths(*sharpCurves);
     if(contacts) {
         n+=sizeof(*contacts);
         paths(contacts->branches);
@@ -1089,7 +1412,7 @@ size_t SurfaceStages::retainedBytes() const {
         nested(growth->patches);
         for(const auto& row:growth->patches) for(const auto& patch:row) add(patch.ring);
     }
-    for(const auto& sheets:{sharp,rounded}) if(sheets) {
+    for(const auto& sheets:{sharp==rounded?nullptr:sharp,rounded}) if(sheets) {
         add(*sheets);
         for(const auto& sheet:*sheets) {
             add(sheet.sections);

@@ -63,6 +63,7 @@ layout(std140, set = LIGHTING_SET, binding = 0) uniform Lighting {
     uvec4 tileMask;         // resident z11 and z13 slots
     CloudField globalClouds,regionalClouds;
     vec4 roadPatch;         // published LOD0 road mesh centre and slant radius
+    vec4 routeCoverage[256]; // newest first, xy centre, radius, disk flag
 } lighting;
 
 #ifndef FORWARD_CULL

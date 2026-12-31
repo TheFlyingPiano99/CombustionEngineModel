@@ -52,9 +52,12 @@ $run.WaitForExit()
 $log=Get-Content "$base.err"
 $log -match '^\[inspection\]' | Select-Object -Last 16
 if ($run.ExitCode -ne 0 -or $log -match 'ErrorDeviceLost|VUID-|Validation Error') {throw "Graphics failure, see $base.err"}
-foreach ($pattern in 'fullscreen=1 visible=1','local_minute=720','muted=0','step=5 mode=0 .*vertices=0 state=off') {
+$modes=if($log -match '^\[route-cache\] lean=1'){1,4,6,7}else{1,2,3,4,5,6,7}
+$endStep=$modes.Count+1
+foreach ($pattern in 'fullscreen=1 visible=1','local_minute=720','muted=0',"step=$endStep mode=0 .*vertices=0 state=off") {
     if (!($log -match $pattern)) {throw "Missing $pattern in $base.err"}
 }
-foreach ($step in 1..4) {
-    if (!($log -match "step=$step mode=$step .*vertices=[1-9]\d* state=ready")) {throw "Missing mode $step in $base.err"}
+foreach ($step in 1..$modes.Count) {
+    $mode=$modes[$step-1]
+    if (!($log -match "step=$step mode=$mode .*vertices=[1-9]\d* state=ready")) {throw "Missing mode $mode in $base.err"}
 }

@@ -4,7 +4,7 @@
 namespace world::routes {
 struct BridgeSettings {
     double shortSpan=40;
-    double shortClearance=1,clearance=10,girder=.75,crown=.8;
+    double shortClearance=1,clearance=5,girder=.75,crown=.8;
     double approach=125,shortApproach=32; // minimum horizontal runs in metres
     double valleyDepth=6,valleyWidth=80;
     double maxApproachSlope=.12; // peak absolute rise / horizontal run

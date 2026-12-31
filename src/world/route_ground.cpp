@@ -44,7 +44,7 @@ std::optional<Sample> Ground::sample(XY p) const {
 Ground::Cut Ground::intersect(const Facet& ribbon,const Face& ground) {
     // Clip only the query triangle. Interpolate its height along clipped
     // edges, then compare both planes at identical XY coordinates.
-    std::array<Vec,6> a{},b{};
+    std::array<Vec,Cut::capacity> a{},b{};
     std::copy(ribbon.begin(),ribbon.end(),a.begin());
     int count=3;
     for(int i=0;i<3 && count;++i) {

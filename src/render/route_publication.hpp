@@ -8,25 +8,30 @@ namespace route_draw {
 class Publication {
 public:
     using Revision=std::shared_ptr<const route_inspection::Snapshot>;
-    enum class Result { pending, stale, unavailable, occupied, unchanged, installed };
+    enum class Result { pending, stale, unavailable, unchanged, installed };
     struct Probe { XY position; Wheel wheel; };
 
     const Revision& current() const {return active;}
-    Result present(const Revision& candidate,const Revision& uploaded,std::span<const Probe> wheels) {
+    Result present(const Revision& candidate,const Revision& uploaded,Car* truck) {
         if(!candidate || !uploaded) return Result::pending;
         if(candidate!=uploaded) return Result::stale;
         if(active==candidate) return Result::unchanged;
         if(!candidate->product || !candidate->product->traffic || candidate->drawing.indices.empty() ||
            !candidate->reason.empty() || !candidate->productFailure.empty()) return Result::unavailable;
-        if(active) for(const auto& probe:wheels) {
-            const auto prior=active->drawing.contact(probe.position,probe.wheel);
-            auto next=probe.wheel;
-            if(prior) next.previousHeight=prior->height;
-            const auto after=candidate->drawing.contact(probe.position,next);
-            // Compare the actual tyre input at its current position. A
-            // sheet number need not survive a neighbouring tile change.
-            if(bool(prior)!=bool(after) || (prior && float(prior->height)!=float(after->height)))
-                return Result::occupied;
+        // Resolve all four hubs against the same incoming mesh before
+        // translating once. A lower road never pulls the truck down.
+        if(truck) {
+            float rise=0;
+            const auto wheels=probes(*truck);
+            for(int i=0;i<4;++i) {
+                const auto& probe=wheels[i];
+                if(candidate->cell && world::routes::geometryTileCentre(probe.position)!=candidate->centre) continue;
+                const auto hit=candidate->drawing.contact(probe.position,probe.wheel);
+                if(!hit) continue;
+                const auto hub=truck->hubPosition(i/2,i%2);
+                rise=std::max(rise,float(hit->height)+truck->rideRadius()-hub.z);
+            }
+            if(rise>0 && std::isfinite(rise)) truck->translateGround(rise);
         }
         active=candidate;
         return Result::installed;

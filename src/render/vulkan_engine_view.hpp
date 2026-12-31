@@ -49,6 +49,7 @@ public:
         float presentationCredit_s;
     };
     BaselineFrame baselineFrame() const;
+    void resetComparisonCameraClock();
     void testLiveTruckEntry(bool exerciseRecovery = false);
     std::uint64_t presentedFrames() const;
     ~VulkanEngineView();
@@ -97,7 +98,6 @@ public:
     void setAerialWindow(const world::AerialWindow& tiles);
     void evictTerrainTiles(const std::vector<world::TileKey>& visible);
     void setTerrainLod(int lod);
-    void setRoadSlopeLimit(bool enabled);
     world::Geodetic terrainCenter() const;
     world::Geodetic terrainOrigin() const;
     bool remoteFlight() const;

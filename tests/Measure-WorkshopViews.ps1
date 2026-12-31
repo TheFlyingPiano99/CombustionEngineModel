@@ -1,13 +1,15 @@
 # Hold the camera, traffic budget and scenery ranges constant across builds.
 # Keep frame logging off unless detailed timing is requested.
 param([string]$Build="$PSScriptRoot/../build/stable/Release",
-      [switch]$Trace,[switch]$CyclePanels,[string]$Name='view-cost')
+      [switch]$Trace,[switch]$CyclePanels,[switch]$WaitForTraffic,[string]$Name='view-cost')
 $ErrorActionPreference='Stop'
 if ($Name -notmatch '^[a-zA-Z0-9_-]+$') { throw 'Invalid measurement name' }
+if ($WaitForTraffic -and $CyclePanels) {throw 'Use a separate run for panel handoffs'}
 if (Get-Process CombustionEngineModel,LogonUI -ErrorAction SilentlyContinue) {throw 'Simulator or desktop busy'}
 $app=(Resolve-Path "$Build/CombustionEngineModel.exe").Path
 $base=Join-Path (Split-Path $app -Parent | Split-Path -Parent) "$Name"
 if ($CyclePanels) { $base+='-cycle' }
+if ($WaitForTraffic) { $base+='-loaded' }
 if ($Trace) { $base+='-trace' }
 $options=@('--engine-baseline','--benchmark-audio','--visible-benchmark')
 if ($Trace) { $options+='--debug-fps' }
@@ -18,7 +20,7 @@ try {
         $saved[$key]=[Environment]::GetEnvironmentVariable($key)
         Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue
     }
-    $env:ENGINE_TEST_WORKSHOP_COMPARE=if($CyclePanels){'panels'}else{'1'}
+    $env:ENGINE_TEST_WORKSHOP_COMPARE=if($CyclePanels){'panels'}elseif($WaitForTraffic){'loaded'}else{'1'}
     $run=Start-Process -FilePath $app -ArgumentList $options -WindowStyle Normal -PassThru -RedirectStandardOutput "$base.csv" -RedirectStandardError "$base.err"
 } finally {
     foreach($key in $saved.Keys) {
@@ -41,6 +43,9 @@ $run.WaitForExit()
 Write-Output "Process peak paged bytes $peakCommit, peak working set bytes $peakResident"
 if ($run.ExitCode -ne 0) {throw "Exit $($run.ExitCode), see $base.err"}
 $log=Get-Content "$base.err"
+if ($WaitForTraffic -and !($log -match '^\[comparison-start\] [\d.]+ traffic=750$')) {
+    throw 'Missing loaded comparison start'
+}
 foreach($pattern in 'fullscreen=1 visible=1','local_minute=720','muted=0','^\[comparison\] workshop frames=[1-9]','^\[comparison\] outside frames=[1-9]') {
     if (!($log -match $pattern)) {throw "Missing $pattern in $base.err"}
 }

@@ -9,7 +9,8 @@ namespace world::routes {
 struct Parameters {
     double roadBank=9.8,railBank=10,lift=5;
     double shortRun=32,longRun=125,roadSlope=12,railSlope=12;
-    double height=2,transition=5,corner=2.5,boundary=5;
+    double height=3,transition=8,corner=2.5,boundary=5;
+    double shortClearance=1,clearance=5;
     bool operator==(const Parameters&) const = default;
 };
 struct Control {
@@ -27,7 +28,7 @@ struct Control {
         return value>0;
     }
 };
-inline constexpr std::array<Control,11> controls{{
+inline constexpr std::array<Control,13> controls{{
     {"5  Road bank","%",&Parameters::roadBank,.1},
     {"5  Rail bank","%",&Parameters::railBank,.1},
     {"7  Lift each way","m",&Parameters::lift,.5},
@@ -38,7 +39,9 @@ inline constexpr std::array<Control,11> controls{{
     {"9  Total collider height","m",&Parameters::height,.1},
     {"14 Transition each way","m",&Parameters::transition,.5},
     {"16 Corner radius","m",&Parameters::corner,.5},
-    {"17 Boundary blend","m",&Parameters::boundary,.5}
+    {"17 Boundary blend","m",&Parameters::boundary,.5},
+    {"8  Short bridge height","m",&Parameters::shortClearance,.25},
+    {"8  Long bridge height","m",&Parameters::clearance,.5}
 }};
 enum class Stage { source,terrain,trace,bank,measure,lift,evidence,profile,extrusion,hits,groups,
                    turnouts,frames,elevations,transition,routing,sharp,growth,merge,boundary,mesh,solve,details,count };

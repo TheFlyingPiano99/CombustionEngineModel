@@ -1,6 +1,9 @@
 #pragma once
 #include "world/route_surface.hpp"
-#include <map>
+#include "world/route_spatial.hpp"
+#include "world/route_parallel.hpp"
+#include <unordered_map>
+#include <mutex>
 
 namespace route_draw {
 using namespace world::routes;
@@ -17,10 +20,16 @@ template<class Vertex> struct Drawing {
     std::vector<std::uint32_t> indices;
     std::vector<size_t> first;
     double units=1;
-    using Bin=std::pair<int,int>;
-    std::map<Bin,std::vector<std::uint32_t>> cells;
+    // Each bucket holds offsets in draw order. A contact query only
+    // needs the bucket under the wheel, even at a seam or overpass.
+    std::unordered_map<std::uint64_t,std::vector<std::uint32_t>> cells;
 
-    static int bin(double x) {return int(std::floor(x/8));}
+    static constexpr int tileBins=geometryTileMetres/collisionBucketMetres;
+    static_assert(tileBins==4 && tileBins*collisionBucketMetres==geometryTileMetres);
+    static int bin(double x) {return int(std::floor(x/collisionBucketMetres));}
+    static int collisionTile(int bucket) {
+        return bucket/tileBins-int(bucket%tileBins<0);
+    }
     Vec point(size_t index) const {
         const auto& v=vertices[indices[index]];
         const auto p=v.position;
@@ -35,7 +44,7 @@ template<class Vertex> struct Drawing {
     // remains meaningful across revisions with different sheet IDs.
     std::optional<Support> contact(XY p,Wheel wheel,std::optional<size_t> sheet={}) const {
         if(!std::isfinite(p.x) || !std::isfinite(p.y)) return {};
-        auto it=cells.find({bin(p.x),bin(p.y)});
+        auto it=cells.find(routeCellKey(bin(p.x),bin(p.y)));
         if(it==cells.end()) return {};
         std::optional<Support> best;
         auto score=[&](double z){return wheel.previousHeight?std::abs(z-*wheel.previousHeight):-z;};
@@ -55,10 +64,23 @@ template<class Vertex> struct Drawing {
         }
         return best;
     }
-    static std::optional<Drawing> pack(std::span<const pavement::Mesh> meshes,double scale) {
+    static std::optional<Drawing> pack(std::span<const pavement::Mesh> meshes,double scale,XY initial={},RouteFocus* focus=nullptr,std::stop_token cancel={}) {
         if(!(scale>0 && std::isfinite(scale))) return {};
         Drawing out;
         out.units=scale;
+        size_t faces=0;
+        for(const auto& mesh:meshes) faces+=mesh.faces.size();
+        out.cells.reserve(faces/32+1);
+        // Keep one owner per 100 m geometry tile. A face crossing a tile
+        // boundary contributes to both tiles in original draw order.
+        struct Tile {
+            int left,bottom;
+            std::vector<std::uint32_t> offsets;
+            decltype(out.cells) cells;
+        };
+        std::unordered_map<std::uint64_t,size_t> owners;
+        std::vector<Tile> tiles;
+        const auto tile=collisionTile;
         for(auto& mesh:meshes) {
             out.first.push_back(out.indices.size());
             if(mesh.normals.size()!=mesh.vertices.size() ||
@@ -76,19 +98,72 @@ template<class Vertex> struct Drawing {
                     {float(p.x-x),float(p.y-y),float(p.z-z),-3.625f},UINT32_MAX});
             }
             for(auto f:mesh.faces) {
-                const auto offset=std::uint32_t(out.indices.size());
                 for(auto i:f) {
                     if(i>=mesh.vertices.size()) return {};
                     out.indices.push_back(base+i);
                 }
+            }
+            // A sub-picometre rounding error can invert an almost collinear
+            // face. Adjust the low part at the shared site opposite its
+            // longest edge, then recheck the whole sheet before indexing.
+            const auto start=out.first.back();
+            for(unsigned pass=0;;++pass) {
+                bool repaired=false;
+                for(size_t offset=start;offset<out.indices.size();offset+=3) {
+                    const auto face=out.triangle(offset);
+                    const auto area=orient(face[0].xy(),face[1].xy(),face[2].xy());
+                    if(area>0) continue;
+                    const auto [a,b,c]=mesh.facet(mesh.faces[(offset-start)/3]);
+                    if(pass>=4 || !(orient(a.xy(),b.xy(),c.xy())>0)) return {};
+                    size_t k=0;
+                    double longest=0;
+                    for(size_t i=0;i<3;++i) {
+                        auto d=face[(i+2)%3]-face[(i+1)%3];
+                        if(double l=std::hypot(d.x,d.y);l>longest) {k=i;longest=l;}
+                    }
+                    if(!(longest>0)) return {};
+                    const auto d=face[(k+2)%3]-face[(k+1)%3];
+                    const double lift=(1e-11-area/longest)*scale/longest;
+                    auto& low=out.vertices[out.indices[offset+k]].material;
+                    low.x=float(low.x-lift*d.y);
+                    low.y=float(low.y+lift*d.x);
+                    repaired=true;
+                }
+                if(!repaired) break;
+            }
+            for(auto offset=std::uint32_t(start);offset<out.indices.size();offset+=3) {
                 auto [a,b,c]=out.triangle(offset);
-                if(!(orient(a.xy(),b.xy(),c.xy())>0)) return {};
                 const int x0=bin(std::min({a.x,b.x,c.x})),x1=bin(std::max({a.x,b.x,c.x}));
                 const int y0=bin(std::min({a.y,b.y,c.y})),y1=bin(std::max({a.y,b.y,c.y}));
-                for(int y=y0;y<=y1;++y) for(int x=x0;x<=x1;++x)
-                    out.cells[{x,y}].push_back(offset);
+                for(int y=tile(y0);y<=tile(y1);++y) for(int x=tile(x0);x<=tile(x1);++x) {
+                    auto [it,added]=owners.try_emplace(routeCellKey(x,y),tiles.size());
+                    if(added) tiles.push_back({x*tileBins,y*tileBins});
+                    tiles[it->second].offsets.push_back(offset);
+                }
             }
         }
+        std::mutex publish;
+        auto distance=[&](size_t i,XY eye) {
+            return tileDistance(eye.x,eye.y,collisionBucketMetres*tiles[i].left,collisionBucketMetres*tiles[i].bottom,geometryTileMetres);
+        };
+        auto indexTile=[&](size_t i) {
+            auto& target=tiles[i];
+            for(auto offset:target.offsets) {
+                const auto [a,b,c]=out.triangle(offset);
+                const int x0=bin(std::min({a.x,b.x,c.x})),x1=bin(std::max({a.x,b.x,c.x}));
+                const int y0=bin(std::min({a.y,b.y,c.y})),y1=bin(std::max({a.y,b.y,c.y}));
+                for(int y=std::max(y0,target.bottom);y<=std::min(y1,target.bottom+tileBins-1);++y)
+                    for(int x=std::max(x0,target.left);x<=std::min(x1,target.left+tileBins-1);++x)
+                        target.cells[routeCellKey(x,y)].push_back(offset);
+            }
+            std::lock_guard lock(publish);
+            out.cells.merge(target.cells);
+        };
+        if(!focus) for(size_t i=0;i<tiles.size() && !cancel.stop_requested();++i) indexTile(i);
+        else parallelRoutes(tiles.size(),distance,indexTile,{initial,focus,cancel,false,[&](size_t i) {
+            return XY{collisionBucketMetres*tiles[i].left+geometryTileMetres*.5,collisionBucketMetres*tiles[i].bottom+geometryTileMetres*.5};
+        }});
+        if(cancel.stop_requested()) return {};
         return out;
     }
 };
@@ -116,15 +191,18 @@ std::vector<Paint> markings(const Drawing<Vertex>& draw,const Sweep& sweep,
             world::routes::Face mask{};
             for(int i=0;i<3;++i) mask[i]={strip[i],{0,0,1}};
             const auto [a,b,c]=strip;
+            const auto xx=std::minmax({a.x,b.x,c.x}),yy=std::minmax({a.y,b.y,c.y});
             auto bin=Drawing<Vertex>::bin;
             int x0=bin(std::min({a.x,b.x,c.x})),x1=bin(std::max({a.x,b.x,c.x}));
             int y0=bin(std::min({a.y,b.y,c.y})),y1=bin(std::max({a.y,b.y,c.y}));
             for(int y=y0;y<=y1;++y) for(int x=x0;x<=x1;++x) {
-                auto it=draw.cells.find({x,y});
+                auto it=draw.cells.find(routeCellKey(x,y));
                 if(it==draw.cells.end()) continue;
                 for(auto offset:it->second) {
                     if(draw.sheetAt(offset)!=layer) continue;
                     auto f=draw.triangle(offset);
+                    if(std::max({f[0].x,f[1].x,f[2].x})<xx.first || std::min({f[0].x,f[1].x,f[2].x})>xx.second ||
+                       std::max({f[0].y,f[1].y,f[2].y})<yy.first || std::min({f[0].y,f[1].y,f[2].y})>yy.second) continue;
                     if(x!=std::max(x0,bin(std::min({f[0].x,f[1].x,f[2].x}))) ||
                        y!=std::max(y0,bin(std::min({f[0].y,f[1].y,f[2].y})))) continue;
                     auto cut=Ground::intersect(f,mask);

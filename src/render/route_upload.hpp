@@ -1,21 +1,118 @@
 #pragma once
 #include "render/route_capture.hpp"
+#include "world/route_window.hpp"
 
 namespace route_draw {
+// Measure to the closest point of the footprint, including tiles which
+// straddle the radial boundary or the camera's far clipping plane.
+inline bool inRenderRange(const route_inspection::Snapshot& source,Vector3 eye,Vector3 forward,
+                          float farPlane,float units) {
+    const double x=source.centre.x*units-eye.x,y=source.centre.y*units-eye.y;
+    const double r=source.radius*units,reach=world::routes::uploadRadius*units;
+    const bool disk=!source.cell && source.radius>=world::routes::geometryRadius;
+    if(disk ? std::hypot(x,y)>reach+r :
+        std::hypot(std::max(0.,std::abs(x)-r),std::max(0.,std::abs(y)-r))>reach) return false;
+    if(source.top<source.bottom) return true;
+    const double extent=r*(disk?std::hypot(forward.x,forward.y):std::abs(forward.x)+std::abs(forward.y));
+    const double z=forward.z>=0?source.bottom:source.top;
+    return x*forward.x+y*forward.y+(z-eye.z)*forward.z-extent<=farPlane;
+}
+
+// Both samples include the live allocation. Test the driver's padded
+// allocation size once, before allocating any part of the replacement.
+inline bool canUpload(std::uint64_t allocation,std::uint64_t processFree,
+                      std::uint64_t deviceUsed,std::uint64_t deviceLimit) {
+    return allocation<=processFree && deviceUsed<=deviceLimit && allocation<=deviceLimit-deviceUsed;
+}
+
 // One allocation contains the indexed wearing surface, non-contact
 // triangles and the exact index stream addressed by Drawing::contact.
 struct Upload {
     using Revision=std::shared_ptr<const route_inspection::Snapshot>;
     Revision source;
     size_t written=0;
+    static constexpr float radius=world::routes::uploadRadius;
+    struct Slice {
+        Vector2 centre;
+        size_t vertexCount=0,detailCount=0,indexCount=0,prismCount=0;
+        std::set<world::routes::XY> tiles;
+        std::vector<route_inspection::Prism> prisms;
+        std::vector<EngineSceneVertex> vertices,details;
+        std::vector<uint32_t> indices;
+    };
+    std::shared_ptr<Slice> slice;
+    size_t vertexCount() const {return slice?slice->vertexCount:source->drawing.vertices.size();}
+    size_t detailCount() const {return slice?slice->detailCount:source->details.size();}
+    size_t prismCount() const {return slice?slice->prismCount:source->prisms.size();}
+    size_t indexCount() const {return slice?slice->indexCount:source->drawing.indices.size();}
+    // Keep triangles crossing the disk edge and compact their referenced
+    // vertices. Neither the collision drawing nor the F8 snapshot is edited.
+    void select(Vector2 eye,float units) {
+        slice=std::make_shared<Slice>();
+        slice->centre=eye;
+        written=0;
+        const float reach=radius*units;
+        auto touches=[&](Vector3 a,Vector3 b,Vector3 c){
+            const auto x=std::minmax({a.x,b.x,c.x}),y=std::minmax({a.y,b.y,c.y});
+            const float dx=std::clamp(eye.x,x.first,x.second)-eye.x;
+            const float dy=std::clamp(eye.y,y.first,y.second)-eye.y;
+            if(source->cell) {
+                const double r=source->radius*units;
+                if(x.second<source->centre.x*units-r || x.first>source->centre.x*units+r ||
+                   y.second<source->centre.y*units-r || y.first>source->centre.y*units+r) return false;
+            }
+            return dx*dx+dy*dy<=reach*reach;
+        };
+        const auto& mesh=source->drawing;
+        std::vector<uint32_t> remap(mesh.vertices.size(),UINT32_MAX);
+        for(size_t i=0;i+2<mesh.indices.size();i+=3) {
+            auto point=[&](size_t k){return mesh.vertices[mesh.indices[i+k]].position;};
+            if(!touches(point(0),point(1),point(2))) continue;
+            // Count actual selected faces, including those from a combined
+            // district. A partially intersecting disk may select no faces.
+            if(source->cell) slice->tiles.insert(source->centre);
+            else {
+                const auto a=point(0),b=point(1),c=point(2);
+                slice->tiles.insert(world::routes::geometryTileCentre({
+                    (double(a.x)+b.x+c.x)/(3.*units),(double(a.y)+b.y+c.y)/(3.*units)}));
+            }
+            for(size_t k=0;k<3;++k) {
+                auto id=mesh.indices[i+k];
+                if(remap[id]==UINT32_MAX) {
+                    remap[id]=uint32_t(slice->vertices.size());
+                    slice->vertices.push_back(mesh.vertices[id]);
+                }
+                slice->indices.push_back(remap[id]);
+            }
+        }
+        if(source->compactDetails)
+            route_inspection::selectDetails(*source,slice->details,eye,reach);
+        const auto& d=source->details;
+        for(size_t i=0;i+2<d.size();i+=3)
+            if(touches(d[i].position,d[i+1].position,d[i+2].position))
+                slice->details.insert(slice->details.end(),d.begin()+i,d.begin()+i+3);
+        for(const auto& part:source->prisms) {
+            const auto& corners=part.corners;
+            const auto x=std::ranges::minmax(corners,{},&Vector3::x);
+            const auto y=std::ranges::minmax(corners,{},&Vector3::y);
+            const float dx=std::clamp(eye.x,x.min.x,x.max.x)-eye.x;
+            const float dy=std::clamp(eye.y,y.min.y,y.max.y)-eye.y;
+            if(dx*dx+dy*dy<=reach*reach) slice->prisms.push_back(part);
+        }
+        slice->prismCount=slice->prisms.size();
+        slice->vertexCount=slice->vertices.size();
+        slice->detailCount=slice->details.size();
+        slice->indexCount=slice->indices.size();
+    }
 
     size_t indexOffset() const {
-        return (source->drawing.vertices.size()+source->details.size())*sizeof(EngineSceneVertex);
+        return (vertexCount()+detailCount())*sizeof(EngineSceneVertex);
     }
-    size_t size() const {return indexOffset()+source->drawing.indices.size()*sizeof(uint32_t);}
+    size_t prismOffset() const {return indexOffset()+indexCount()*sizeof(uint32_t);}
+    size_t size() const {return prismOffset()+prismCount()*sizeof(route_inspection::Prism);}
     Revision ready() const {return source && written==size() ? source : nullptr;}
 
-    // Map the destination once per frame. The final slice can straddle
+    // Map the destination once per transfer. The final slice can straddle
     // either boundary. No concatenated CPU staging copy is required.
     void advance(std::span<std::byte> destination) {
         size_t skip=written;
@@ -29,9 +126,31 @@ struct Upload {
             destination=destination.subspan(count);
             written+=count;
         };
-        append(source->drawing.vertices);
-        append(source->details);
-        append(source->drawing.indices);
+        append(slice?slice->vertices:source->drawing.vertices);
+        append(slice?slice->details:source->details);
+        append(slice?slice->indices:source->drawing.indices);
+        append(slice?slice->prisms:source->prisms);
+        // Keep only counts, selection centre and occupied tile coordinates.
+        if(slice && written==size() && slice.use_count()==1) {
+            decltype(slice->vertices){}.swap(slice->vertices);
+            decltype(slice->details){}.swap(slice->details);
+            decltype(slice->indices){}.swap(slice->indices);
+            decltype(slice->prisms){}.swap(slice->prisms);
+        }
     }
 };
+
+// Merge overlapping sources by tile. Show work on a replacement ahead
+// of the older buffer that remains drawable during the handoff.
+inline void markTransfer(route_inspection::Inspection& frame,const route_inspection::Snapshot& source,
+                         bool claimed) {
+    using world::routes::TileState;
+    const auto state=claimed?TileState::processing:TileState::waiting;
+    for(const auto& [p,indices]:source.geometryTiles)
+        frame.uploads[p]=std::max(frame.uploads[p],state);
+}
+inline void markUploaded(route_inspection::Inspection& frame,const Upload& upload) {
+    if(upload.slice && upload.ready()) for(auto p:upload.slice->tiles)
+        frame.uploads.try_emplace(p,world::routes::TileState::finished);
+}
 }

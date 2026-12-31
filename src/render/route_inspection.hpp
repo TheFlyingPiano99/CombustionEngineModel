@@ -22,7 +22,10 @@ struct Camera {
         if(p.z<nearPlane && q.z<nearPlane) return;
         if(p.z<nearPlane) p=p+(q-p)*((nearPlane-p.z)/(q.z-p.z));
         if(q.z<nearPlane) q=q+(p-q)*((nearPlane-q.z)/(p.z-q.z));
-        workshop_ui::line(screen(p),screen(q),stroke,colour);
+        const auto first=screen(p),last=screen(q);
+        if(std::max(first.x,last.x)<-stroke || std::min(first.x,last.x)>width+stroke ||
+           std::max(first.y,last.y)<-stroke || std::min(first.y,last.y)>height+stroke) return;
+        workshop_ui::line(first,last,stroke,colour);
     }
     void diamond(Vec at,bool self,bool fold=false) const {
         const auto p=view(at);
@@ -96,7 +99,31 @@ inline void testedVolumes(const Sweep& sweep,std::span<const Group> groups,std::
     text("LINE   SHARED INTERVAL",{x+12,156},14,hit);
     text("HOLLOW   LOCAL FOLD",{x+12,177},14,hit);
 }
-enum class View { normal, volumes, sharp, rounded, fill };
+enum class View { normal, curves, volumes, sharp, rounded, fill, geometry, uploads };
+constexpr bool statusOnly(View view) {return view==View::geometry || view==View::uploads;}
+#if ENGINE_ROUTE_LEAN_CACHE
+inline constexpr bool leanCache=true;
+#else
+inline constexpr bool leanCache=false;
+#endif
+constexpr bool enabled(View view) {
+    return !leanCache || (view!=View::volumes && view!=View::sharp && view!=View::fill);
+}
+inline void curveLegend(const Camera& camera,bool terrainOnly=false) {
+    const float x=std::max(8.f,float(camera.width)-310);
+    workshop_ui::rectangle({x,58,298,60},{10,19,30,215});
+    workshop_ui::text(terrainOnly?"F8  TERRAIN CURVES":"F8  CURVES BEFORE CONTACTS",{x+12,67},16,{243,248,255,255});
+    workshop_ui::text("ROAD",{x+12,91},16,road);
+    workshop_ui::text("RAILWAY",{x+126,91},16,rail);
+}
+inline void drawCurves(const Sweep& input,std::span<const Mode> modes,const Camera& camera) {
+    // The tested sweep retains the original elevated station pairs.
+    // Do not consult hit records or the post-intersection alignments.
+    for(const auto& section:input.sections) if(section.curve<modes.size())
+        camera.edge(section.first.position,section.last.position,
+                    modes[section.curve]==Mode::road?road:rail,2.f);
+    curveLegend(camera);
+}
 struct Stroke { Vec a,b; bool hole; };
 using Lines=std::vector<Stroke>;
 // Capture once per revision. Both stages use the same display-only
@@ -128,11 +155,10 @@ inline void drawOutline(std::span<const Stroke> lines,View view,const Camera& ca
     text("HOLE",{x+175,99},16,inside);
 }
 inline constexpr Color fillTint{35,156,191,110},wireTint{170,246,255,225};
-inline void drawFill(const auto& drawing,const Camera& camera) {
+inline void drawFaces(const auto& visit,const Camera& camera) {
     using namespace workshop_ui;
     constexpr double nearPlane=.1;
-    for(size_t offset=0;offset<drawing.indices.size();offset+=3) {
-        const auto face=drawing.triangle(offset);
+    visit([&](const Facet& face){
         std::array<Vec,4> visible;
         int n=0;
         for(int i=0;i<3;++i) {
@@ -143,15 +169,19 @@ inline void drawFill(const auto& drawing,const Camera& camera) {
         }
         for(int i=2;i<n;++i)
             triangle(camera.screen(visible[0]),camera.screen(visible[i-1]),camera.screen(visible[i]),fillTint);
-    }
-    for(size_t offset=0;offset<drawing.indices.size();offset+=3) {
-        const auto face=drawing.triangle(offset);
+    });
+    visit([&](const Facet& face){
         for(int j=0;j<3;++j) camera.edge(face[j],face[(j+1)%3],wireTint);
-    }
+    });
     const float x=std::max(8.f,float(camera.width)-310);
     rectangle({x,58,298,78},{10,19,30,215});
     text("F8  TRIANGULATED FILL",{x+12,67},16,{243,248,255,255});
     text("FACE",{x+12,99},16,{35,156,191,255});
     text("SOLVED EDGE",{x+110,99},16,wireTint);
+}
+inline void drawFill(const auto& drawing,const Camera& camera) {
+    drawFaces([&](auto emit){
+        for(size_t offset=0;offset<drawing.indices.size();offset+=3) emit(drawing.triangle(offset));
+    },camera);
 }
 }

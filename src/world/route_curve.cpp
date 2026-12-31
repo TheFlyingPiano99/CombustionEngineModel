@@ -20,7 +20,7 @@ Vec banked(Vec tangent,Vec normal,Vec prior,double limit) {
 
 Profile Settings::profile(const Attributes& source) const {
     Profile p=source.mode==Mode::rail ? rail : road;
-    if(source.width>0) p.width=source.width;
+    if(source.width>0 && std::isfinite(source.width)) p.width=source.width;
     else if(source.mode==Mode::road) {
         const auto& k=source.kind;
         const auto& s=source.surface;
@@ -100,24 +100,66 @@ Curve limitBank(const Curve& trace,double maxSlope) {
     return result;
 }
 
-std::optional<Curve> traceCurve(const Attributes& src,std::span<const XY> points,const Ground& ground,Settings cfg) {
-    const auto profile=cfg.profile(src);
-    if(points.size()<2 || !(cfg.maxSpacing>0 && cfg.departure>0 && cfg.chordError>0 &&
-                           profile.width>0)) return {};
-    Curve curve{src,{},points.size()>2 && points.front()==points.back(),std::numeric_limits<double>::infinity()};
-    std::vector<Vec> directions,normal;
+static std::vector<Vec> handles(std::span<const XY> points,bool closed,double departure) {
+    std::vector<Vec> directions;
+    directions.reserve(points.size());
     const size_t last=points.size()-1;
     for(size_t i=0;i<=last;++i) {
         const auto p=flat(points[i]);
-        const Vec a=p-flat(points[i ? i-1 : curve.closed ? last-1 : 0]);
-        const Vec b=flat(points[i<last ? i+1 : curve.closed ? 1 : last])-p;
+        const Vec a=p-flat(points[i ? i-1 : closed ? last-1 : 0]);
+        const Vec b=flat(points[i<last ? i+1 : closed ? 1 : last])-p;
         if(i && length(a)<1e-9) return {};
         const Vec d=unit(unit(a,{})+unit(b,{}),unit(b,unit(a)));
         // A cubic lies inside the hull of its control points. Limit each
         // control handle to the allowed lateral departure and local chord.
-        const double shortest=(!i || i==last) && !curve.closed ? length(a+b) : std::min(length(a),length(b));
-        directions.push_back(d*std::min(shortest,3*cfg.departure));
+        const double shortest=(!i || i==last) && !closed ? length(a+b) : std::min(length(a),length(b));
+        directions.push_back(d*std::min(shortest,3*departure));
     }
+    return directions;
+}
+
+HorizontalPlan horizontalPlan(const Way& way,const LocalFrame& frame) {
+    HorizontalPlan plan;
+    auto& [points,directions,samples]=plan;
+    points.reserve(way.points.size());
+    for(auto p:way.points) points.push_back(localPoint(p,frame));
+    if(points.size()<2) return {};
+    directions=handles(points,points.front()==points.back(),Settings{}.departure);
+    for(size_t i=0;i<points.size();++i) {
+        samples.push_back({points[i],way.points[i],double(i)});
+        if(i+1==points.size() || directions.empty()) continue;
+        const Vec a=flat(points[i]),b=flat(points[i+1]),d=b-a;
+        const auto u=directions[i],v=directions[i+1];
+        // Bound lateral error by the two Bezier handles. Use a single
+        // segment below texture precision. Preserve knots for junctions.
+        const double bend=std::max(length(cross(d,u)),length(cross(d,v)))/(3*length(d));
+        if(bend<.04) continue;
+        const auto p=way.points[i],q=way.points[i+1];
+        for(double t:{.25,.5,.75}) {
+            const auto offset=hermite(a,b,u,v,t)-a;
+            const double along=dot(offset,d)/dot(d,d),left=cross(d,offset).z/dot(d,d);
+            // Mercator Y increases southwards. Project in the source
+            // chord's frame so both endpoints remain exact at tile seams.
+            samples.push_back({(a+offset).xy(),{p.x+along*(q.x-p.x)+left*(q.y-p.y),
+                p.y+along*(q.y-p.y)-left*(q.x-p.x)},i+t});
+        }
+    }
+    return plan;
+}
+
+std::vector<PlanSample> planCurve(const Way& way,const LocalFrame& frame) {
+    return horizontalPlan(way,frame).samples;
+}
+
+static std::optional<Curve> samplePlan(const Attributes& src,std::span<const XY> points,
+                                       std::span<const Vec> directions,const Ground& ground,Settings cfg) {
+    const auto profile=cfg.profile(src);
+    if(points.size()<2 || !(cfg.maxSpacing>0 && cfg.departure>0 && cfg.chordError>0 &&
+                           profile.width>0)) return {};
+    Curve curve{src,{},points.size()>2 && points.front()==points.back(),std::numeric_limits<double>::infinity()};
+    if(directions.size()!=points.size()) return {};
+    std::vector<Vec> normal;
+    const size_t last=points.size()-1;
     const auto first=ground.sample(points.front());
     if(!first) return {};
     auto emit=[&](Sample sample,double parameter) {
@@ -157,6 +199,15 @@ std::optional<Curve> traceCurve(const Attributes& src,std::span<const XY> points
     updateFrames(curve,normal);
     for(auto& p:curve.stations) p.position.z+=bedDepth(src.mode);
     return curve;
+}
+
+std::optional<Curve> tracePlan(const Attributes& src,const HorizontalPlan& plan,const Ground& ground) {
+    return samplePlan(src,plan.points,plan.directions,ground,{});
+}
+
+std::optional<Curve> traceCurve(const Attributes& src,std::span<const XY> points,const Ground& ground,Settings cfg) {
+    if(points.size()<2) return {};
+    return samplePlan(src,points,handles(points,points.front()==points.back(),cfg.departure),ground,cfg);
 }
 
 double Penetration::liftAt(double distance,double reach) const {
@@ -281,7 +332,13 @@ std::optional<Curve> smoothLift(const Curve& curve,const Ground& ground,const Cl
         check=inspect(candidate,ground);
         if(!check.covered) return {};
     }
-    const auto& limits=stations.size()==curve.stations.size()?record:check.clips;
+    clearRibbon(candidate,stations.size()==curve.stations.size()?record:check.clips,std::move(rise));
+    return candidate;
+}
+
+void clearRibbon(Curve& curve,std::span<const Penetration> limits,std::vector<double> rise) {
+    const auto& stations=curve.stations;
+    if(rise.empty()) rise.resize(stations.size());
     for(const auto& hit:limits) {
         auto p=std::ranges::lower_bound(stations,hit.station,{},&Station::distance);
         const size_t b=std::clamp<size_t>(p-stations.begin(),1,stations.size()-1),a=b-1;
@@ -291,9 +348,6 @@ std::optional<Curve> smoothLift(const Curve& curve,const Ground& ground,const Cl
         if(t>0) rise[b]=std::max(rise[b],hit.depth);
     }
     if(curve.closed) rise.front()=rise.back()=std::max(rise.front(),rise.back());
-    raiseStations(candidate,rise);
-    const auto verified=inspect(candidate,ground);
-    if(!verified.covered || !verified.clips.empty()) return {};
-    return candidate;
+    raiseStations(curve,rise);
 }
 }

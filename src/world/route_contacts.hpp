@@ -22,7 +22,7 @@ struct Sweep {
 // Sections are in traversal order. Hits index exactly that section array.
 std::vector<Section> extrude(std::span<const Curve>,double halfHeight);
 std::vector<Contact> intersections(std::span<const Curve>,std::span<const Section>);
-Sweep detect(std::span<const Curve> curves,double halfHeight=1);
+Sweep detect(std::span<const Curve> curves,double halfHeight=Parameters{}.height*.5);
 struct Group {
     size_t a,b,closest; // curve pair and nearest original hit
     std::vector<size_t> hits;
@@ -30,9 +30,9 @@ struct Group {
     double fromA,toA,fromB,toB; // B decreases for counter-running lanes
 };
 std::vector<Group> group(const Sweep&,bool includeFolds=false);
-bool reconcile(std::span<Curve>,std::span<const Group>,double reach=5);
+bool reconcile(std::span<Curve>,std::span<const Group>,double reach=Parameters{}.transition);
 struct Turnout { size_t branch,through; bool atStart; double throughDistance; };
-std::vector<Turnout> fitTurnouts(std::span<Curve>,const Sweep&,std::span<const Group>,double reach=5);
+std::vector<Turnout> fitTurnouts(std::span<Curve>,const Sweep&,std::span<const Group>,double reach=Parameters{}.transition);
 struct Failure {
     std::optional<std::uint64_t> source;
     Vec position;
@@ -58,7 +58,7 @@ struct JunctionFrames {
 };
 struct Target { double s; Vec normal; double offset; size_t component; bool locked; };
 using Targets=std::vector<std::vector<Target>>;
-std::optional<JunctionFrames> junctionFrames(std::span<const Curve>,std::span<const Group>);
+JunctionFrames junctionFrames(std::span<const Curve>,std::span<const Group>);
 Targets junctionHeights(const JunctionFrames&);
 // The through-track and approach constraints are fixed before blending.
 // Original groups always refer to tested, even after branch refitting.
@@ -74,5 +74,5 @@ struct ContactPlan {
 ContactPlan prepareContacts(std::span<const Curve>,const Ground&,double halfHeight,
                             const ContactPlan* prior=nullptr,Stage first=Stage::extrusion);
 Resolution transitions(const ContactPlan&,const Ground&,double reach,StageCounts* counts=nullptr);
-Resolution resolve(std::span<const Curve>,const Ground&,double halfHeight=1,double reach=5,StageCounts* counts=nullptr);
+Resolution resolve(std::span<const Curve>,const Ground&,double halfHeight=Parameters{}.height*.5,double reach=Parameters{}.transition,StageCounts* counts=nullptr);
 }

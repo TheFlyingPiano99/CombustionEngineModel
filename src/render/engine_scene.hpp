@@ -45,7 +45,6 @@
 #include "world/weather_service.hpp"
 #include "world/celestial.hpp"
 
-namespace bridge_layout { struct Panel; }
 namespace traffic { struct Roads; struct Scenery; class Worker; }
 
 struct EngineSceneVertex {
@@ -99,13 +98,18 @@ struct CharacterVertex {
 };
 
 namespace route_inspection {
+struct Camera;
+enum class View;
+struct Inspection;
 struct Snapshot;
 struct Worker;
 struct Statistics {
     world::routes::StageRecords stages{};
     std::uint64_t submitted=0,completed=0,cancelled=0,reused=0,curveHits=0,curveBuilds=0,sourceHits=0;
     std::uint64_t evictions=0,groundHits=0;
-    std::size_t cacheBytes=0,activeBytes=0;
+    std::uint64_t districtBuilds=0,districtHits=0,windowHits=0;
+    std::size_t cacheBytes=0,activeBytes=0,peakSolveBytes=0,pendingUploadBytes=0;
+    std::size_t sharpAreas=0,sharpTotal=0,sharpBytes=0,sharpPromotions=0;
     bool pending=false,deferred=false;
 };
 }
@@ -117,15 +121,32 @@ public:
     bool setRouteParameters(const world::routes::Parameters&);
     // Streaming prepares the same immutable result independently of F8.
     // Admission runs on the placement thread, before accessing terrain.
-    void enableRouteStreaming(std::function<void(std::stop_token)> admission={});
+    void enableRouteStreaming(std::function<void(std::stop_token)> admission={},
+                              std::function<std::size_t()> processAvailable={},bool fullWindow=false);
+    void routeUploadStatus(std::size_t allocated,bool deferred);
     void setRouteCacheBudget(std::size_t bytes);
     std::shared_ptr<const route_inspection::Snapshot> routeCandidate() const;
+#ifdef ENGINE_ROUTE_PREVIEW
+    void previewRouteCase(std::shared_ptr<const route_inspection::Snapshot> fixture);
+#endif
     // A renderer opts into the replacement by supplying the last fully
     // uploaded buffer before build(). An empty handle means still pending.
-    void stageRouteUpload(std::shared_ptr<const route_inspection::Snapshot> uploaded);
+    void stageRouteUpload(std::shared_ptr<const route_inspection::Snapshot> uploaded,bool menu=false);
+    // Published GPU windows, newest first. Only request reclamation when
+    // a specific new allocation cannot be admitted.
+    using RouteRevision=std::shared_ptr<const route_inspection::Snapshot>;
+    const std::vector<RouteRevision>& residentRoutes() const;
+    std::vector<RouteRevision> eligibleRouteCells(float radius) const;
+    RouteRevision nextRouteCell(float radius) const;
+    void installRouteCell(const RouteRevision& uploaded);
+    bool reclaimRouteGeometry();
+    const bridge_layout::RoadPaintWindow& residentRoutePaint() const;
     const route_inspection::Snapshot* publishedRoutes() const;
     const std::shared_ptr<const traffic::Roads>& trafficNetwork() const;
     const route_inspection::Snapshot* routeSnapshot() const;
+    void drawRouteTiles(route_inspection::View,const route_inspection::Camera&,
+                        const route_inspection::Inspection* frame=nullptr) const;
+    route_inspection::Inspection routeInspection(route_inspection::View view) const;
     route_inspection::Statistics routeStatistics() const;
     workshop::FishingBoat boat;
     Car truck;
@@ -237,7 +258,6 @@ public:
     void enableTerrainWorker();
     void evictTerrainTiles(const std::vector<world::TileKey>& visible);
     void setTerrainLod(int lod);
-    void setRoadSlopeLimit(bool enabled);
     void setTerrainBase(float base_m);
     // Returns the best currently streamed ground height in local scene units.
     // Inside the grid, gaps use parent data or interpolated neighbours.
@@ -260,7 +280,6 @@ public:
     }
     std::span<const EngineSceneVertex> nativeVertices() const;
     std::span<const uint32_t> terrainIndices() const;
-    const auto& roadMesh() const { return streets; }
     enum SceneryLod { detailedHouse, detailedTower=detailedHouse+architecture::roofCount,
                       houseCard, towerCard, buildingBase, solidTree, treeCard=solidTree+foliage::assets, shadowTree, leafQuad,
                       bridgeDeck, bridgePier, bridgeSteel, bridgeGuard, stoneGuard, stoneArch, stoneWall, bridgeSlab, bridgeRail, roadStripe,
@@ -684,7 +703,7 @@ private:
     void buildNativeTerrain(float radius);
     struct TerrainOnly {};
     explicit EngineScene(TerrainOnly);
-    enum class TerrainJob { full, buildings, bridges };
+    enum class TerrainJob { full, buildings, furniture };
     bool inspectNetwork=false;
     std::uint64_t routeInputRevision=0;
     std::shared_ptr<route_inspection::Worker> routeWorker;
@@ -696,7 +715,7 @@ private:
     std::optional<float> tyreHeight(float x,float y,float chassisZ) const;
     void submitTerrain(float elapsed,TerrainJob job);
     void publishTerrain();
-    void resetTerrainFrame();
+    void resetTerrainFrame(bool projectionChanged=true);
     enum class FlightShift { none, away, home };
     FlightShift flightShift=FlightShift::none;
     void changeFlightFrame(std::optional<world::LocalFrame> next);
@@ -713,13 +732,10 @@ private:
     static void grassModels(std::array<std::vector<EngineSceneVertex>,lodCount>& models);
     float terrainIndex(float offset) const;
     float foundationDepth(const Instance& building) const;
-    void buildBridges();
-    void buildLevelCrossings(std::span<const bridge_layout::Panel> panels);
-    void buildRailways(std::span<const bridge_layout::Panel> panels);
-    void buildRoads(std::span<const bridge_layout::Strip> decks,std::span<const bridge_layout::Ring> landings);
-    void gradeRoads();
-    void gradeRailways();
-    void selectRailways(Vector3 eye);
+    void buildRouteFurniture();
+    void appendRouteBarriers(Vector2 center,bool launch);
+    bool nearRouteRail(Vector2 position) const;
+    void buildLevelCrossings();
     void advanceCrossings(float dt);
     void selectCrossings(Vector3 eye);
     void crossingBarriers(Vector2 centre);
@@ -745,12 +761,10 @@ private:
     bool truckInMeshRange(Vector3 eye,Vector3 position) const;
     void buildTrucks(std::vector<EngineSceneVertex>& mesh);
     void updateRoadTraffic(float seconds);
-    void buildTrafficRoads(const roads::Mesh<EngineSceneVertex>& network);
     void buildTraffic();
     void selectTrafficCards(Vector3 eye,float reach);
     std::vector<TrafficDraw> trafficDraws;
     std::unique_ptr<traffic::Worker> trafficWorker;
-    std::shared_ptr<const traffic::Roads> trafficRoads;
     std::shared_ptr<const traffic::Scenery> trafficScenery;
     std::shared_ptr<const traffic::Scenery> buildTrafficScenery(std::span<const Instance> forest) const;
     std::vector<traffic::Pose> trafficPoses;
@@ -1109,16 +1123,11 @@ private:
     }
     std::array<Vector4,4> grassPlanes{};
     std::size_t shadowCards=0;
-    std::vector<bridge_layout::ContactDeck> truckDecks;
     std::vector<planar_contact::Barrier> barriers;
     std::optional<Vector2> barrierCenter;
     size_t staticBarrierCount=0;
     bool launchBarriers=false;
     Batches batches;
-    Batches bridges;
-    railway::Network tracks;
-    roads::Mesh<EngineSceneVertex> streets;
-    bridge_layout::RoadPaintWindow rampPaint{};
     std::vector<CrossingSite> crossingSites;
     std::unordered_map<CrossingId,world::CrossingGate> gateStates;
     bool gatesChanged=false;
@@ -1180,7 +1189,6 @@ private:
     float terrainBase_m = 0;
     bool terrainReferenceSet = false;
     bool terrainMeshDirty = true;
-    bool limitRoadSlope = false;
     int terrainLod = 0;
     static constexpr terrain::Lod terrainDetail{};
     int terrainAltitudeBand = 0;
@@ -1188,7 +1196,8 @@ private:
     // One reusable back buffer. Only the worker touches it between launch
     // and future completion. The future must be destroyed before the buffer.
     std::optional<world::TileKey> meshOrigin;
-    std::uint64_t terrainEpoch=0;
+    std::uint64_t terrainEpoch=0,routeEpoch=0;
+    bool hasRouteTerrain() const;
     float terrainElapsed=0;
     float blendElapsed=0;
     std::optional<world::TileKey> submittedCenter;

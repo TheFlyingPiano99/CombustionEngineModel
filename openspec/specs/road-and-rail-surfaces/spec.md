@@ -1,10 +1,10 @@
-# Spec Delta
+# road-and-rail-surfaces Specification
 
 ## Purpose
 
 Give vehicles and scenery one continuous surface through ordinary roads, complex junctions, railways and bridges.
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: Preserve geometry without rejection rules at every stage
 The system SHALL carry every road, railway and physical contact through curve fitting, intersection handling, both Boolean unions, height assignment, triangulation, rendering, vehicle support and routing. No stage SHALL introduce rejection rules. The system SHALL resolve numerical discrepancies, ambiguous attribution and missing edge references locally without discarding geometry, cancelling a region or changing connectivity. Diagnostics SHALL NOT determine acceptance.
@@ -74,8 +74,30 @@ Each generation stage SHALL use a single forward pass without iterative geometri
 - **WHEN** the finished perimeter is triangulated and the heights are assigned
 - **THEN** boundary density does not produce clusters of small triangles in open pavement and the surface is constructed without repeated subdivision or iterative height updates
 
+The rounded perimeter SHALL use fewer samples on corner arcs while preserving tangencies. Road approach guides crossing the rim SHALL terminate on it. The interactive starter and expanded mesh SHALL use the same 5 m edge target, preserving all required constraints and checking the finished surface against the original terrain. Ground clipping MAY skip a candidate if the two closed horizontal bounds are disjoint.
+
+#### Scenario: Two guides meet at contour precision
+- **WHEN** a guide crosses within one contour grid unit of an existing knot
+- **THEN** recovery reuses the knot and preserves the incident constraints without a second near-coincident cut
+
+On large sheets the geometry worker SHALL use a spatial index to locate interior samples when the adjacent triangle walk fails. It SHALL preserve the result of an exhaustive search, including ties on shared edges.
+
+#### Scenario: The next sample lies across a hole or on a separate island
+- **WHEN** a walk cannot reach the sample and previous insertions have changed nearby triangles
+- **THEN** the worker checks the current faces in stable order and falls back to the full search if necessary
+- **AND** all islands, fixed edges and holes retain their coverage
+
+#### Scenario: An interior sample spans several existing triangles
+- **WHEN** a regularly spaced interior site is inserted
+- **THEN** the system SHALL identify its local cavity and join the site directly to its rim in a single fill
+- **AND** keep holes, seams, rail pins and approach constraints intact, using local splits for points on edges and pockets around existing pins
+
 ### Requirement: Span each outline with a smooth triangulated surface
 The surface SHALL interpolate the prescribed boundary heights through the interior like a stretched membrane. It SHALL preserve the resolved approaches, terrain clearance, bank and railway constraints. Adjacent triangles SHALL share continuous edges and smoothly varying orientation.
+
+#### Scenario: A terrain witness lies on a pinned edge
+- **WHEN** a clearance deficit remains on an edge with no effective free vertex after the membrane solve
+- **THEN** the clearance pass SHALL raise the shared vertices locally while retaining every incident face, including for a deficit of only a few micrometres
 
 #### Scenario: A sloping junction has coplanar boundary data
 - **WHEN** the boundary, approaches and any internal constraints lie on one plane above terrain
@@ -86,8 +108,15 @@ The surface SHALL interpolate the prescribed boundary heights through the interi
 - **THEN** the interior blends their heights without independent overlapping strips, artificial ridges or gaps
 - **AND** the surface matches every boundary loop and stays above the ground even inside triangles
 
+### Requirement: Index the published surface for truck collisions
+The geometry worker SHALL index submitted pavement triangles in a spatial hash. Truck wheel queries SHALL test only local candidates while preserving exact face, normal, reachable level and previous contact selection. A pavement hit SHALL avoid an additional terrain query.
+
+#### Scenario: A tyre crosses a cell seam under a bridge
+- **WHEN** a truck follows a lower road across a signed grid boundary beneath a deck
+- **THEN** the hash includes all touching faces and the tyre retains the lower surface without a gap or switch to the deck
+
 ### Requirement: Place road and rail details on the solved surface
-Road markings SHALL follow their respective lanes. Railway sleepers and rails SHALL sit on the solved formation at the specified gauge. Running rails SHALL join through turnouts and remain embedded at road crossings with railway height and orientation taking priority.
+Road markings SHALL follow their respective lanes. Sleepers SHALL follow a 0.65 m grid measured along the source alignment, independent of clipping and tessellation. Shared turnout bays and embedded crossings SHALL preserve the grid phase on exit. Railway sleepers and rails SHALL sit on the solved formation at the specified gauge. Running rails SHALL join through turnouts and remain embedded at road crossings with railway height and orientation taking priority.
 
 #### Scenario: A turnout leads into a level crossing
 - **WHEN** two rail pairs converge onto the through track and cross the road
@@ -102,8 +131,17 @@ Exposed sections SHALL receive a continuous foundation or supporting pillars app
 - **THEN** the railing starts at the threshold and follows only the outer boundary, with no barrier across the opening
 - **AND** the edge has foundation or bridge support through the transition without obstructing the passage beneath
 
+### Requirement: Space posts evenly along road railings
+Railing posts SHALL be equally spaced by distance along each uninterrupted three-dimensional railing run. Changes in mesh density, terrain triangles or the source way SHALL NOT introduce extra posts. Use a nominal spacing of 2 m and distribute the remaining length evenly.
+
+#### Scenario: Unevenly sampled road edge
+- **WHEN** a sloping railing follows a bend made of unequal pieces
+- **THEN** it SHALL have a post at both open ends with equal distances measured along the railing between posts
+- **AND** splitting or reversing pieces SHALL keep the same post positions
+- **AND** a closed loop SHALL include the closing interval in the spacing and place one post at the seam
+
 ### Requirement: Compare the unified outlines before and after rounding
-The player SHALL be able to select separate sharp and rounded outline views for road bodies and railway formations. Each view SHALL show the continuous boundary loops of its own stage, including holes and separate levels, without obscuring them with finished surfaces or internal seams between merged ribbons.
+In full diagnostics the player SHALL be able to select separate sharp and rounded outline views for road bodies and railway formations. Each view SHALL show the continuous boundary loops of its own stage, including holes and separate levels, without obscuring them with finished surfaces or internal seams between merged ribbons.
 
 #### Scenario: A fork surrounds a traffic island
 - **WHEN** the player switches from sharp to rounded outlines at the same camera pose
@@ -111,7 +149,7 @@ The player SHALL be able to select separate sharp and rounded outline views for 
 - **AND** the player can compare corner growth, the open island and the uninterrupted outer perimeter without changing the generated road
 
 ### Requirement: Inspect the triangulated fill
-The player SHALL be able to select a fill view showing the actual surface triangles at their solved heights with visible edges and a distinguishable face interior. It SHALL preserve holes, shared boundaries and separate levels without decorative geometry hiding the triangulation.
+In full diagnostics the player SHALL be able to select a fill view showing the actual surface triangles at their solved heights with visible edges and a distinguishable face interior. It SHALL preserve holes, shared boundaries and separate levels without decorative geometry hiding the triangulation.
 
 #### Scenario: Inspect a sloping junction from above and beside it
 - **WHEN** the player selects the fill view and moves the camera
@@ -119,6 +157,6 @@ The player SHALL be able to select a fill view showing the actual surface triang
 - **AND** the view reveals internal diagonals, changes in elevation and the absence of faces across holes
 
 #### Scenario: Return to ordinary rendering
-- **WHEN** the player cycles through the four inspection modes and exits inspection
+- **WHEN** the player cycles through the enabled inspection modes and exits inspection
 - **THEN** the active stage is identified during inspection and ordinary rendering resumes without debug geometry
 - **AND** changing modes preserves the camera pose, simulation, contact data and routing for the same scene revision

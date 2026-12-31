@@ -54,7 +54,7 @@ void layers() {
     // extrusion apart while both touch the middle one. The two real
     // contacts must survive, without inventing a third direct contact.
     const auto joined=detect(std::array{line({0,0,0},{1,0,0}),
-        line({0,0,1.5},{1,0,1.5}),line({0,0,3},{1,0,3})});
+        line({0,0,2},{1,0,2}),line({0,0,4},{1,0,4})});
     const auto connected=outlines(joined);
     check(joined.hits.size()==2 && connected && connected->size()==1 &&
           connected->front().sections.size()==3,"transitive ribbon contacts split a junction");
@@ -286,6 +286,23 @@ void audit(const Mesh& mesh,const Shape& shape,double limit) {
           std::abs(area(combine(footprint,Op::subtract,shape).value()))<1e-5,"coverage or duplicate fill");
 }
 void meshing() {
+    // Each scanline jumps between disconnected faces. Enough fixed sites
+    // force the large-sheet lookup while insertions keep changing faces.
+    Contours islands;
+    std::vector<Constraint> pins;
+    for(double x:{-64.,4.}) {
+        islands.push_back({{x,-20,0},{x+52,-20,0},{x+52,20,0},{x,20,0}});
+        for(int y=-19;y<=19;++y) for(int i=1;i<=49;i+=2)
+            pins.push_back({{x+i,double(y),0},{x+i+1,double(y),0}});
+    }
+    auto dense=refine(islands,pins,{1}).value();
+    double covered=0;
+    for(const auto& face:dense.faces) {
+        const auto [a,b,c]=dense.facet(face);
+        check((a.x<0)==(b.x<0) && (b.x<0)==(c.x<0),"spatial lookup crossed an open gap");
+        covered+=.5*orient(a.xy(),b.xy(),c.xy());
+    }
+    check(std::abs(covered-4160)<1e-6 && dense.faces.size()>4096,"large disconnected fill lost area");
     // Sampled edges must not send dense fans into an open pavement.
     Contours slab(1);
     for(int i=0;i<200;++i) slab[0].push_back({i*.1,0,0});
@@ -325,6 +342,21 @@ void meshing() {
     };
     check(seam(left).size()==9 && seam(left)==seam(right),"inconsistent shared edge");
     const Contours square{{{0,0,0},{8,0,0},{8,8,0},{0,8,0}}};
+    const Contours notch{{{0,0,0},{8,0,0},{8,8,0},{5,8,0},{5,3,0},{3,3,0},{3,8,0},{0,8,0}}};
+    for(bool guide:{false,true}) {
+        std::array chord{Constraint{{1,5,0},{7,5,0},guide}};
+        auto clipped=refine(notch,chord);
+        check(clipped && membrane(*clipped).converged,"crossing a concave edge lost the mesh");
+        double area=0;
+        for(auto f:clipped->faces) {
+            const auto [a,b,c]=clipped->facet(f);
+            area+=.5*orient(a.xy(),b.xy(),c.xy());
+        }
+        check(std::abs(area-54)<1e-7,"constraint filled the concave gap");
+        for(double x:{1.,3.,5.,7.})
+            check(std::ranges::any_of(clipped->vertices,[&](Vec p){return length(p-Vec{x,5,0})<1e-8;}),
+                  "lost a clipped constraint endpoint");
+    }
     // Two control endpoints project onto the same quantized rim pin.
     // The following short guide still needs both of its distinct ends.
     std::array endPins{Constraint{{4,0,.03},{4,.0000002,.04},true},
@@ -334,6 +366,15 @@ void meshing() {
           std::ranges::count_if(shortGuide->vertices,[](Vec p){return p.x==4 && p.y==0 && p.z==0;})==1 &&
           std::ranges::any_of(shortGuide->vertices,[](Vec p){return length(p-Vec{4,.0000204,.03})<1e-10;}),
           "rim pin lost a short guide or changed the outline height");
+    // A guide crossing within the contour's quantization error of a
+    // control must share its knot instead of creating a sliver.
+    std::array closeCuts{Constraint{{1,4,0},{7,4,0},true},
+                         Constraint{{4,1,0},{4,7,0},true},
+                         Constraint{{4,4+1e-8,0},{5,5,0},true}};
+    auto knot=refine(square,closeCuts);
+    check(knot && std::ranges::count_if(knot->vertices,[](Vec p) {
+        return std::hypot(p.x-4,p.y-4)<=grid;
+    })==1,"guide produced duplicate sub-grid crossings");
     for(bool reverse:{false,true}) {
         std::array shared{Constraint{{4,4,.02},{1,4,0},true},
                           Constraint{{4,4,.08},{4,7,0},true},
@@ -463,9 +504,9 @@ void fittedContacts() {
           apart.sheets.size()==2 && apart.meshes.size()==2,"lost contact created a phantom connection");
 
     // Lifting the approach to a real at-grade crossing can put its test
-    // volume within 2 m of an unrelated upper road. Put that road first
+    // volume within 3 m of an unrelated upper road. Put that road first
     // so the retained crossing's hit indices also have to be remapped.
-    auto upper=line({3,-9,3.2},{3,9,3.2},.8,18);
+    auto upper=line({3,-9,4.2},{3,9,4.2},.8,18);
     auto main=line({-10,0,1},{10,0,1},1,20);
     auto arm=line({0,-9,2.2},{0,9,2.2},.8,18);
     auto stacked=build(std::array{upper,main,arm},terrain);
@@ -503,7 +544,12 @@ void clearance() {
     check(lifted && std::abs(ground.sample({.23,.41})->point.z-.13)<1e-8,"terrain changed");
     mesh=refine(loop).value();
     std::ranges::fill(mesh.fixed,1);
-    check(clearTerrain(mesh,ground).status==Status::conflict,"infeasible constraints published");
+    const auto faces=mesh.faces;
+    check(clearTerrain(mesh,ground).status==Status::clear && mesh.faces==faces,"pinned sheet rejected");
+    for(auto f:mesh.faces) ground.overlaps(mesh.facet(f),[&](const Ground::Cut& cut) {
+        for(int i=0;i<cut.count;++i)
+            check(cut.vertices[i].deficit<1.01e-6,"terrain penetrates pinned sheet");
+    });
     check(clearTerrain(mesh,Ground{}).status==Status::missingGround,"missing terrain accepted");
     auto cross=std::array{line({-12,0,0},{12,0,0},1,24),line({0,-12,0},{0,12,0},1,24)};
     auto sweep=detect(cross);
@@ -532,20 +578,57 @@ void clearance() {
 }
 void runningPlane() {
     auto ground=peak(20,20,.1);
+    // The railway clears the ground, but extending its bank to the
+    // outside of a wider road puts that edge below the terrain.
+    for(double depth:{.0000004,.00005,.14}) {
+        const auto up=unit({-.09,0,1});
+        const double z=-5*up.x-depth;
+        auto road=line({0,-15,.05},{0,15,.05},5,30);
+        auto rail=line({0,-20,z},{0,20,z},1,40);
+        rail.source.mode=Mode::rail;
+        for(auto& p:rail.stations) p.up=up;
+        check(inspect(rail,ground).clips.empty(),"shared track bed must start clear");
+        auto result=buildPrepared(std::array{road,rail},ground,{},12);
+        if(result.network.failure) throw std::runtime_error("shared approach: "+result.network.failure->reason);
+        check(result.network.curves.size()==2 && result.network.contacts.size()==1 &&
+              !result.network.tested.hits.empty() && result.network.contacts.front().shared &&
+              result.stages.contactFits==1 && !result.sheets.empty() && !result.meshes.empty(),
+              "shared approach lost the contact or its surface");
+        for(const auto& p:result.network.curves[1].stations)
+            check(std::abs(p.position.z-z)<1e-10 && dot(p.up,up)>1-1e-10,"road moved fixed track");
+        for(const auto& mesh:result.meshes) {
+            check(!mesh.faces.empty(),"missing filled approach");
+            for(auto f:mesh.faces) ground.overlaps(mesh.facet(f),[](const Ground::Cut& cut) {
+                for(int i=0;i<cut.count;++i)
+                    check(cut.vertices[i].deficit<=1e-7,"shared outer margin still buried");
+            });
+        }
+    }
     Attributes track{};
     track.mode=Mode::rail;
     auto c=fit(track,std::array{XY{0,-12},XY{0,12}},ground).value();
     check(std::abs(c.at(5).position.z-.21)<1e-10,"running plane offset");
     // Contact classification switches on opposite sides of the head
     // and bed. The tested sweep must use only the former.
-    for(double z:{2.1,2.25}) {
+    for(double z:{3.1,3.25}) {
         auto road=line({-10,0,z},{10,0,z});
         auto sweep=detect(std::array{road,c});
-        check(sweep.hits.empty()==(z>2.21),"tested bed instead of rail head");
+        check(sweep.hits.empty()==(z>3.21),"tested bed instead of rail head");
     }
     auto road=line({-12,-6,0},{12,6,0},2,32);
     auto surface=build(std::array{road,c},ground);
     if(surface.network.failure) throw std::runtime_error("railway build "+surface.network.failure->reason);
+    auto malformed=road;
+    malformed.stations[5].distance=malformed.stations[4].distance;
+    malformed.stations[7].up=malformed.stations[7].tangent;
+    malformed.stations[16].up={0,0,-1};
+    const auto restored=buildPrepared(std::array{malformed,c},ground);
+    check(!restored.network.failure && restored.network.curves.size()==2 &&
+          restored.network.contacts.size()==surface.network.contacts.size() &&
+          !restored.network.tested.hits.empty() && restored.sheets.size()==1 &&
+          !restored.sheets.front().sharp.loops.empty() && !restored.sheets.front().rounded.loops.empty() &&
+          restored.meshes.size()==1 && !restored.meshes.front().faces.empty(),
+          "frame repair lost a route, contact, outline or filled crossing");
     check(surface.meshes.size()==1,"railway crossing split");
     for(auto& s:surface.network.tested.sections) if(s.curve==1)
         check(std::abs(s.first.position.z-.21)<1e-8,"tested head moved");
@@ -594,6 +677,31 @@ void structuralChecks() {
         underside-=.5*det;
     }
     check(std::abs(underside-area(surface.sheets[0].rounded.loops))<1e-5,"soffit coverage");
+}
+void guardSpacing() {
+    using namespace route_draw;
+    const auto posts=[](std::vector<Rim> edges,std::span<const Vec> expected) {
+        Structures body;
+        body.perimeter=std::move(edges);
+        railings(body,std::array{line({-20,0,1},{20,0,1}),line({-20,2,1},{20,2,1})});
+        std::vector<Vec> actual;
+        for(const auto& part:body.members.parts) if(length(part.top[0]-part.bottom[0])>1)
+            actual.push_back((part.bottom[0]+part.bottom[2])*.5);
+        check(actual.size()==expected.size(),"railing posts followed mesh subdivisions");
+        for(auto p:expected) check(std::ranges::any_of(actual,[&](Vec q){return length(p-q)<1e-8;}),
+                                   "uneven railing spacing");
+    };
+    // Two ways meet on a sloped bend. The 10.6 m run needs five
+    // equal bays even with reversed, unordered terrain subdivisions.
+    const Vec a{0,0,1},b{3,0,5},c{3,5.6,5},cut{.3,0,1.4};
+    const std::array expected{a,Vec{1.272,0,2.696},Vec{2.544,0,4.392},
+                              Vec{3,1.36,5},Vec{3,3.48,5},c};
+    posts({{a,b,0,0,0,false,true},{b,c,0,0,1,false,true}},expected);
+    posts({{c,b,0,0,1,false,true},{a,cut,0,0,0,false,true},{b,cut,0,0,0,false,true}},expected);
+    const Vec d{3,0,1},e{3,2,1},f{0,2,1};
+    posts({{d,a,0,0,0,false,true},{a,f,0,0,0,false,true},
+           {e,f,0,0,0,false,true},{d,e,0,0,0,false,true}},
+          std::array{a,Vec{2,0,1},Vec{3,1,1},Vec{2,2,1},f});
 }
 void guardChecks() {
     using namespace route_draw;
@@ -645,4 +753,5 @@ void routePlanTests() {
     runningPlane();
     structuralChecks();
     guardChecks();
+    guardSpacing();
 }

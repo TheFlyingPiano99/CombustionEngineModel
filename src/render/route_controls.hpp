@@ -57,7 +57,7 @@ struct PlacementPanel {
         if(!invalid && (in.pressed[KEY_ENTER] || in.pressed[KEY_KP_ENTER])) commit(scene,editing,value);
         return true;
     }
-    void draw(const EngineScene& scene) const {
+    void draw(const EngineScene& scene,const Snapshot* shown,bool terrainOnly=false) const {
         using workshop_ui::rectangle;
         using workshop_ui::text;
         constexpr Color white{238,244,249,255},muted{169,192,209,255},bg{10,19,30,235};
@@ -65,11 +65,10 @@ struct PlacementPanel {
         text(collapsed?"+  PLACEMENT":"-  PLACEMENT",{left+10,top+8},15,white);
         if(collapsed) return;
         const auto requested=scene.routeParameters();
-        const auto* shown=scene.routeSnapshot();
         const auto stats=scene.routeStatistics();
         const bool pending=!shown || requested!=shown->parameters;
-        const char* status=stats.deferred?"DEFERRED":stats.pending?"BUILDING":pending?"WAITING":"CURRENT";
-        text(status,{left+314,top+8},13,pending?hit:road);
+        const char* status=terrainOnly?"TERRAIN":!pending?"CURRENT":stats.deferred?"DEFERRED":stats.pending?"BUILDING":"WAITING";
+        text(status,{left+314,top+8},13,pending && !terrainOnly?hit:road);
         text("STEP / PARAMETER",{left+10,top+39},12,muted);
         text("REQUESTED",{left+212,top+39},12,muted);
         text("SHOWN",{left+334,top+39},12,muted);

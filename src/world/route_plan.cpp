@@ -378,9 +378,12 @@ std::optional<Growth> growCorners(std::span<const Sheet> sheets,double radius,do
             auto& add=patch.ring;
             // Rational quadratic. On straight arms this is a circle. On
             // curved arms sample by arc length to match the local tangents.
-            const int count=std::clamp(int(std::ceil(std::sqrt(r/.015))),6,40);
+            const int count=std::clamp(int(std::ceil(std::sqrt(r/.03))),4,30);
+            // Retain the short first and last chords at the tangencies.
+            const double step=1./std::clamp(int(std::ceil(std::sqrt(r/.015))),6,40);
             for(int k=0;k<=count;++k) {
-                const double t=double(k)/count,s=1-t,w=s*s+2*s*t*weight+t*t;
+                const double t=k==0?0.:k==count?1.:std::lerp(step,1-step,double(k-1)/(count-2));
+                const double s=1-t,w=s*s+2*s*t*weight+t*t;
                 XY x=sample(back,r*s*s/w),y=sample(front,r*t*t/w);
                 XY q{x.x+y.x-p.x,x.y+y.y-p.y};
                 if(k==0 || k==count) {

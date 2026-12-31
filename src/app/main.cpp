@@ -39,6 +39,7 @@
 #include "audio/workshop_radio.hpp"
 #include "audio/radio_http.hpp"
 #include "world/planet_world.hpp"
+#include "world/route_tile_curve.hpp"
 #include "world/terrain_cache.hpp"
 #include "world/terrain_memory.hpp"
 #include "world/weather_service.hpp"
@@ -98,7 +99,7 @@ namespace {
             }();
             catalog=&runways;
         }
-        out = world::decodeMap(key,body,detail,catalog,false,std::move(source),limits);
+        out = world::decodeMap(key,body,detail,catalog,false,std::move(source),limits,world::routes::projectTileCurve);
         return bool(out);
     }
 
@@ -563,7 +564,6 @@ struct AvatarOptions {
     bool liveEntry = false;
     bool checkRecovery = false;
     bool measureLive = false,standOnly = false;
-    bool limitRoadSlope = false;
     std::filesystem::path avatar;
     std::optional<bool> clothSkirt;
     std::size_t engine = 0;   // index into engine_document::stockNames
@@ -608,10 +608,6 @@ AvatarOptions parseAvatarOptions(int argc, char** argv) {
 #endif
         } else if (argument == "--debug-fps") {
             options.debugFps = true;
-        } else if (argument == "--limit-road-slope") {
-            options.limitRoadSlope = true;
-        } else if (argument == "--no-limit-road-slope") {
-            options.limitRoadSlope = false;
         } else if (argument == "--cloth-skirt") {
             options.clothSkirt = true;
         } else if (argument == "--no-cloth-skirt") {
@@ -621,7 +617,7 @@ AvatarOptions parseAvatarOptions(int argc, char** argv) {
         } else {
             std::fprintf(stderr,
                          "Unknown option %s (use --avatar <file.vrm>, --engine <stock XML stem>, --cloth-skirt, "
-                         "--no-cloth-skirt, --limit-road-slope, --no-limit-road-slope, --debug-fps)\n",
+                         "--no-cloth-skirt, --debug-fps)\n",
                          argument.c_str());
         }
     }
@@ -829,7 +825,6 @@ int main(int argc, char** argv) {
         auto engineView = std::make_unique<VulkanEngineView>(avatarOptions.avatar, avatarOptions.clothSkirt,
             executableDirectory / "engines" / "canal-launch.xml", baseline,
             !avatarOptions.standOnly,avatarOptions.visibleBenchmark);
-        engineView->setRoadSlopeLimit(avatarOptions.limitRoadSlope);
         if (avatarOptions.liveEntry) engineView->testLiveTruckEntry(avatarOptions.checkRecovery);
         engineView->setChartSource([&terrainCache](auto k,auto& out) {
             try {
@@ -1193,6 +1188,9 @@ int main(int argc, char** argv) {
         const bool compareViews=baseline && std::getenv("ENGINE_TEST_WORKSHOP_COMPARE");
         const bool inspectRoutes=compareViews && std::string_view(std::getenv("ENGINE_TEST_WORKSHOP_COMPARE"))=="routes";
         const bool aggregateOnly=compareViews && !avatarOptions.debugFps;
+        const bool waitForTraffic=compareViews && !inspectRoutes &&
+            std::string_view(std::getenv("ENGINE_TEST_WORKSHOP_COMPARE"))=="loaded";
+        std::optional<double> comparisonStart;
         struct Window { double seconds=0; unsigned frames=0; };
         std::array<Window,2> windows{};
         if (baseline) std::puts("baseline,wall_s,frame_ms,stand_sim_s,stand_skip_s,stand_backlog_s,"
@@ -2015,14 +2013,29 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 if(compareViews) {
+                    // Preserve all startup rows and their frame IDs. Only the
+                    // camera script and the two sample windows shift together.
+                    if(waitForTraffic && !comparisonStart) {
+                        engineView->resetComparisonCameraClock();
+                        if(road.traffic>=750) {
+                            comparisonStart=wall;
+                            std::fprintf(stderr,"[comparison-start] %.6f traffic=%zu\n",wall,road.traffic);
+                        } else if(wall>=180) {
+                            throw std::runtime_error("Workshop comparison did not reach 750 traffic residents");
+                        }
+                    }
+                    const double elapsed=wall-comparisonStart.value_or(waitForTraffic?wall:0.);
                     for(unsigned i=0;i<2;++i) {
                         const double begin=i ? 28. : 4.;
-                        if(wall>=begin && wall<begin+15.) {
+                        if(elapsed>=begin && elapsed<begin+15.) {
                             windows[i].seconds+=frameTime_s;
                             ++windows[i].frames;
                         }
                     }
-                    if(wall>=44) {
+                    // A cross-district replay includes the wider mesh and
+                    // its sliced GPU upload before the five camera views.
+                    const bool travel=inspectRoutes && std::getenv("ENGINE_TEST_ROUTE_TRAVEL");
+                    if(elapsed>=(travel?200:44)) {
                         for(unsigned i=0;i<2;++i) {
                             const auto& w=windows[i];
                             std::fprintf(stderr,"[comparison] %s frames=%u seconds=%.4f fps=%.3f\n",
@@ -2061,6 +2074,9 @@ int main(int argc, char** argv) {
                     if(sampleWall>=390 || failed) break;
                     continue;
                 }
+                // The comparison has its own duration above. The smoke
+                // test's artificial stall and 48 s cutoff would interrupt it.
+                if(compareViews && !failed) continue;
                 if (!injectedStall && wall>=(avatarOptions.liveEntry ? 3 : 44)) {
                     injectedStall=recoveringFromStall=true;
                     std::this_thread::sleep_for(std::chrono::milliseconds(150));

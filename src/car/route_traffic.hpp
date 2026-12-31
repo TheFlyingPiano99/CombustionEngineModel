@@ -6,7 +6,7 @@ namespace traffic {
 // Adapt a resolved district to the existing driver. The routing graph
 // alone supplies legal transitions. Geometry is sampled only for driving.
 inline Roads fromCurves(const world::routes::Graph& graph,std::span<const world::routes::Curve> curves,
-                        bool driveLeft) {
+                        bool driveLeft,bool useKnots=false) {
     using namespace world::routes;
     Roads roads;
     std::vector<int> laneIds(graph.edges.size(),-1);
@@ -27,14 +27,31 @@ inline Roads fromCurves(const world::routes::Graph& graph,std::span<const world:
         if(src.mode!=Mode::road) continue;
         Roads::Lane lane{root(2*i),root(2*i+1),{}};
         const auto speed=src.speed<0 ? -src.speed*.44704f : src.speed>0 ? src.speed/3.6f : 13.89f;
-        const int steps=std::max(1,int(std::ceil(edge.length())));
-        for(int j=0;j<=steps;++j) {
-            const auto frame=pose(edge,curves,edge.length()*j/steps);
+        const auto emit=[&](Station frame) {
             const auto left=cross(frame.up,frame.tangent);
             const double offset=src.direction || src.roundabout ? 0 :
                 (driveLeft?1:-1)*std::min(.46*frame.halfWidth,2.1);
             const auto p=frame.position+left*offset;
             lane.samples.push_back({{float(p.x),float(p.y)},float(p.z),float(left.z),speed});
+        };
+        if(useKnots) {
+            // District centre lines already retain every bend and every
+            // fitted local station. Avoid a metre grid on distant straights.
+            const auto& s=curves[edge.route].stations;
+            emit(pose(edge,curves,0));
+            const auto begin=std::ranges::upper_bound(s,std::min(edge.from,edge.to),{},&Station::distance);
+            const auto end=std::ranges::lower_bound(s,std::max(edge.from,edge.to),{},&Station::distance);
+            if(edge.from<edge.to) {
+                for(auto it=begin;it<end;++it) emit(*it);
+            } else for(auto it=end;it>begin;) {
+                auto point=*--it;
+                point.tangent=point.tangent*(-1);
+                emit(point);
+            }
+            emit(pose(edge,curves,edge.length()));
+        } else {
+            const int steps=std::max(1,int(std::ceil(edge.length())));
+            for(int j=0;j<=steps;++j) emit(pose(edge,curves,edge.length()*j/steps));
         }
         const auto size=roads.lanes.size();
         roads.add(std::move(lane));

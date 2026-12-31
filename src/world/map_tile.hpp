@@ -591,7 +591,8 @@ struct Routes {
     }
 
     void add(MapTile& tile, const Path& path, int width, bool rail, bool bridge, int& budget,
-             unsigned air=0,aviation::Paint paint={},int layer=0,RoadRule flow={}) {
+             unsigned air=0,aviation::Paint paint={},int layer=0,RoadRule flow={},
+             std::span<unsigned> offsets={}) {
         wayStarts.push_back(unsigned(segments.size()));
         float along=0;
         const float reach=(width*.5f+1.f)/metersPerPixel;
@@ -611,7 +612,11 @@ struct Routes {
             // Reserve room for an optional two-bit apron/taxi/runway mask.
             constexpr int limit=MapTile::slotWords-MapTile::coverWords-side*side/16-MapTile::rampWords;
             const unsigned words=air ? 7 : 3;
-            if (offset+words+entries>=limit) return;
+            if (offset+words+entries>=limit) {
+                if(!offsets.empty()) throw std::length_error("Route paint segment capacity");
+                return;
+            }
+            if(!offsets.empty()) offsets[i-1]=offset;
             const unsigned tag=layer>=-7 && layer<=7 ? unsigned(layer)&15 : 8;
             if(tag==8) tile.routeLayers.emplace(offset,layer);
             if(flow.direction || flow.limit || flow.circle || flow.motorway || flow.ramp) traffic.emplace(offset,flow);
@@ -630,8 +635,11 @@ struct Routes {
                 const float cross=((x+.5f)*binSize-a.x)*dy-((y+.5f)*binSize-a.y)*dx;
                 if (std::abs(cross)>len*(reach+.708f*binSize)) continue;
                 auto& cell=index[y*bins+x];
-                if (cell.size()>=255) continue; // full count byte; dense yards can exceed 48 ways
-                if (offset+words+entries>=limit) return;
+                if (cell.size()>=255 || offset+words+entries>=limit) {
+                    if(!offsets.empty()) throw std::length_error("Route paint bin capacity");
+                    if(cell.size()>=255) continue;
+                    return;
+                }
                 cell.push_back(offset);
                 ++entries;
             }
@@ -1244,8 +1252,9 @@ inline void paintLand(MapTile& tile,Ground& ground,const Feature& feature,int& b
     fill(tile.cover,readPaths(feature.geometry,feature.extent,budget),cover,budget);
 }
 
+using ProjectPath=void(*)(TileKey,Path&);
 inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,Ground& ground,bool detailOnly,
-                  bool footprintsOnly=false) {
+                  bool footprintsOnly=false,ProjectPath project=nullptr) {
     visitLayer(input,[&](auto name) {
         if(footprintsOnly) return name=="building";
         if(detailOnly) return name=="building" || name=="aeroway";
@@ -1322,11 +1331,12 @@ inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,Groun
             paintLand(tile,ground,feature,budget);
             return;
         }
-        const auto paths=readPaths(feature.geometry,feature.extent,budget);
+        auto paths=readPaths(feature.geometry,feature.extent,budget);
         if (transport) {
             auto flow=feature.flow;
             flow.motorway=kind=="motorway"; // trunks have the same mesh width, not the same rules
-            for (const auto& path:paths) {
+            for (auto& path:paths) {
+                if(project) project(tile.key,path);
                 const unsigned first=Routes::header+unsigned(routes.segments.size());
                 routes.add(tile,path,width,rail,bridge,budget,0,{.unpaved=!rail && dirt},feature.routeLayer,flow);
                 const unsigned end=Routes::header+unsigned(routes.segments.size());
@@ -1396,7 +1406,8 @@ inline MapData decodeHorizon(TileKey key,std::string_view bytes) {
 inline constexpr std::size_t maxVectorBytes=8*1024*1024;
 inline MapData decodeMap(TileKey key, std::string_view bytes,bool detailOnly=false,
                          const aviation::Catalog* catalog=nullptr,bool footprintsOnly=false,
-                         std::shared_ptr<const std::string> source={},routes::Limits limits={}) {
+                         std::shared_ptr<const std::string> source={},routes::Limits limits={},
+                         mvt::ProjectPath project=nullptr) {
     if (bytes.empty() || bytes.size()>maxVectorBytes) return {};
     try {
         auto tile=std::make_shared<MapTile>();
@@ -1409,7 +1420,7 @@ inline MapData decodeMap(TileKey key, std::string_view bytes,bool detailOnly=fal
         bool valid=false;
         mvt::Reader{bytes}.fields([&](int id,std::string_view data,std::uint64_t) {
             if (id==3) {
-                mvt::layer(*tile,{data},budget,routes,ground,detailOnly,footprintsOnly);
+                mvt::layer(*tile,{data},budget,routes,ground,detailOnly,footprintsOnly,project);
                 valid=true;
             }
         });

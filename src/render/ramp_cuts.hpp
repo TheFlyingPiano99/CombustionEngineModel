@@ -49,6 +49,12 @@ class RampCuts {
     }
 
 public:
+    // The curve worker knows the original segment and its exact station
+    // interval. No spatial search or padding applies to these cuts.
+    void interval(size_t slot,unsigned segment,float lo,float hi) {
+        if(lo<hi) cuts[slot][segment+2].emplace_back(lo,hi);
+    }
+
     void add(const world::MapWindow& maps,const world::Geodetic& centre,Vector2 half,bool rail,
              std::optional<int> layer={},std::optional<std::uint64_t> source={}) {
         const auto key=world::tileFor(centre,world::StreamPolicy{}.localZoom-2);

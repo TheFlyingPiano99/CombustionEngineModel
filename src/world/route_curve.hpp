@@ -32,10 +32,26 @@ struct Curve {
     std::vector<Station> stations;
     bool closed=false;
     double bankLimit=0;
+    double sourceOffset=0; // metres preceding this window on the original alignment
     double length() const { return stations.back().distance; }
     Station at(double distance) const;
 };
 
+struct PlanSample {
+    XY metres,mercator;
+    double parameter;
+};
+// Original knots and derivatives define the horizontal cubic. All
+// terrain sampling and painting can use the same immutable fit.
+struct HorizontalPlan {
+    std::vector<XY> points;
+    std::vector<Vec> directions;
+    std::vector<PlanSample> samples;
+};
+HorizontalPlan horizontalPlan(const Way&,const LocalFrame&);
+std::optional<Curve> tracePlan(const Attributes&,const HorizontalPlan&,const Ground&);
+// A sparse rendering of the same horizontal cubic used by traceCurve.
+std::vector<PlanSample> planCurve(const Way&,const LocalFrame&);
 // Trace preserves the sampled perpendicular frame before cross-slope limits.
 std::optional<Curve> traceCurve(const Attributes&,std::span<const XY>,const Ground&,Settings settings={});
 Curve limitBank(const Curve& trace,double maxSlope);
@@ -56,6 +72,9 @@ struct Clearance {
 Clearance inspect(const Curve&,const Ground&);
 // Rotate about the original lateral so both tested edge footprints stay fixed.
 void raiseStations(Curve&,std::span<const double> rise,std::span<const unsigned char> fixedFrames={});
+// Finish a lift on the measured footprint, including any newly fitted
+// bridge knots. Each affected station takes a single maximum.
+void clearRibbon(Curve&,std::span<const Penetration>,std::vector<double> rise={});
 // Apply an existing measurement. Only new footprint knots and final
 // clearance need verification. The measured curve and witnesses survive.
 std::optional<Curve> smoothLift(const Curve&,const Ground&,const Clearance&,double reach=5);
