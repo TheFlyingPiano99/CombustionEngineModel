@@ -106,7 +106,7 @@ git -c core.autocrlf=false apply --no-index --ignore-space-change docs/engines/r
 git -c core.autocrlf=false apply --no-index --ignore-space-change docs/engines/reproduce-gpu.patch
 git -c core.autocrlf=false apply --no-index --ignore-space-change docs/engines/reproduce-pacing.patch
 tests/Test-EngineCandidate.ps1 -Pacing
-cmake --build build --config Release --target CombustionEngineModel engine_scene_tests engine_replay_tests --parallel 3
+cmake --build build --config Release --target PassingThrough engine_scene_tests engine_replay_tests --parallel 3
 ctest --test-dir build -C Release -R '^engine_(scene|replay)$' --output-on-failure
 tests/Test-LiveRoad.ps1 -World -Recovery
 ```

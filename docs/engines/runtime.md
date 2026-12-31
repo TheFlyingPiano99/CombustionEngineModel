@@ -316,7 +316,7 @@ the geometry. Crank and propeller angles, blade pitch, piston position,
 valve lift and cylinder readings follow the first predictive shaft.
 
 ```powershell
-build/Release/CombustionEngineModel.exe --engine-flight-rig-double > build/flight-rig.csv
+& "build/Release/Passing Through.exe" --engine-flight-rig-double > build/flight-rig.csv
 ./tests/Measure-FlightRig.ps1 -Path build/flight-rig.csv
 ```
 
@@ -445,12 +445,12 @@ git -c core.autocrlf=false apply --no-index --ignore-space-change docs/engines/r
 git -c core.autocrlf=false apply --no-index --ignore-space-change docs/engines/reproduce-performance.patch
 tests/Test-EngineCandidate.ps1 -Performance
 cmake -S . -B build
-cmake --build build --config Release --target engine_replay_tests CombustionEngineModel
+cmake --build build --config Release --target engine_replay_tests PassingThrough
 ctest --test-dir build -C Release -R '^engine_replay$' --output-on-failure
 tests/Measure-EngineCost.ps1
 tests/Measure-EngineCost.ps1 -Instrument
 Get-FileHash build/engine-cost*-trace.csv
-build/Release/CombustionEngineModel.exe --engine-flight-rig > build/rig-check.csv
+& "build/Release/Passing Through.exe" --engine-flight-rig > build/rig-check.csv
 tests/Measure-FlightRig.ps1 -Path build/rig-check.csv -Reference docs/engines/flight-rig-revised.csv
 ```
 
@@ -553,13 +553,13 @@ git -c core.autocrlf=false apply --no-index --ignore-space-change docs/engines/r
 git -c core.autocrlf=false apply --no-index --ignore-space-change docs/engines/reproduce-batch.patch
 tests/Test-EngineCandidate.ps1 -Batch
 cmake -S . -B build
-cmake --build build --config Release --target engine_replay_tests CombustionEngineModel
+cmake --build build --config Release --target engine_replay_tests PassingThrough
 ctest --test-dir build -C Release -R '^engine_replay$' --output-on-failure
 tests/Measure-EngineCost.ps1 -Scalar
 tests/Measure-EngineCost.ps1
 tests/Measure-EngineCost.ps1 -Instrument
 Get-FileHash build/engine-scalar-trace.csv,build/engine-batch-trace.csv,build/engine-batch-phases-trace.csv
-build/Release/CombustionEngineModel.exe --engine-flight-rig > build/rig-batch.csv
+& "build/Release/Passing Through.exe" --engine-flight-rig > build/rig-batch.csv
 tests/Measure-FlightRig.ps1 -Path build/rig-batch.csv -Reference docs/engines/flight-rig-faster.csv
 ```
 

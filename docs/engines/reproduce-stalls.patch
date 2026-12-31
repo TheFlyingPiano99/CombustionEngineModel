@@ -304,7 +304,7 @@ deleted file mode 100644
 -# Smoke-test both cold installations in a hidden Vulkan window.
 -param([string]$Build = "$PSScriptRoot/../build/Release", [switch]$World)
 -$ErrorActionPreference = 'Stop'
--$app = Join-Path $Build 'CombustionEngineModel.exe'
+-$app = Join-Path $Build 'Passing Through.exe'
 -foreach ($solver in 'predictive','legacy') {
 -    $options = @('--check-road-host')
 -    if ($solver -eq 'legacy') { $options += '--legacy-road' }

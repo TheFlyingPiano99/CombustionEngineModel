@@ -3,7 +3,7 @@
 On 29 December 2026 the existing pavement renderer at `f867504a6c311591a6ababc466807e3ca0483494` ran in the stable Release build. Executable SHA-256 was `14BB3A8AB40BC22AC7689FE221E60951B1979F5A8D399D61615C2DAA9944EF84`. This includes the workshop rendering optimisations.
 
 ```powershell
-cmake --build build/stable --config Release --target CombustionEngineModel --parallel 3
+cmake --build build/stable --config Release --target PassingThrough --parallel 3
 ./tests/Measure-WorkshopViews.ps1 -Trace -Name curve-baseline | Tee-Object -FilePath build/stable/curve-baseline-report.txt
 ```
 

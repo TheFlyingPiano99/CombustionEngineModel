@@ -1,4 +1,5 @@
 #include "world/terrain_cache.hpp"
+#include "common/game_identity.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -380,12 +381,12 @@ struct TerrainCache::Worker {
 fs::path TerrainCache::directory() {
 #ifdef _WIN32
     if(const auto* local=_wgetenv(L"LOCALAPPDATA"); local && *local)
-        return fs::path(local)/"CombustionEngineModel"/"Cache";
+        return fs::path(local)/game::title/"Cache";
 #else
     if(const auto* cache=std::getenv("XDG_CACHE_HOME"); cache && *cache)
-        return fs::path(cache)/"CombustionEngineModel";
+        return fs::path(cache)/game::title;
     if(const auto* home=std::getenv("HOME"); home && *home)
-        return fs::path(home)/".cache"/"CombustionEngineModel";
+        return fs::path(home)/".cache"/game::title;
 #endif
     return {};
 }

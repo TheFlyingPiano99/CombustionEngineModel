@@ -64,10 +64,10 @@ simulator session. Use a fresh trace name for each live repeat.
 
 ```powershell
 tests/Test-EngineCandidate.ps1
-cmake --build build --config Release --target CombustionEngineModel engine_scene_tests fuel_composition_tests --parallel 3
+cmake --build build --config Release --target PassingThrough engine_scene_tests fuel_composition_tests --parallel 3
 ctest --test-dir build -C Release -j 2 -R '^(engine_scene|fuel_composition)$' --output-on-failure
-build/Release/CombustionEngineModel.exe --debug-fps --engine-road-live >build/cont-live.csv 2>build/cont-live.err
+& "build/Release/Passing Through.exe" --debug-fps --engine-road-live >build/cont-live.csv 2>build/cont-live.err
 tests/Measure-EngineBaseline.ps1 -Path build/cont-live.csv -PredictiveRoad -LiveEntry
-build/Release/CombustionEngineModel.exe --debug-fps --engine-road-predictive >build/cont-protected.csv 2>build/cont-protected.err
+& "build/Release/Passing Through.exe" --debug-fps --engine-road-predictive >build/cont-protected.csv 2>build/cont-protected.err
 tests/Measure-EngineBaseline.ps1 -Path build/cont-protected.csv -PredictiveRoad
 ```

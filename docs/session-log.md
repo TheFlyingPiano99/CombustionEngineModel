@@ -1,4 +1,4 @@
-# CombustionEngineModel — session transcript
+# Passing Through — session transcript
 
 UTC: 2026-12-22T10:54:07.591Z through 2026-12-27T10:04:25.829Z (the latest extension request, inclusive)
 
@@ -117,7 +117,7 @@ The boat plume now has its own lifecycle and rendering pass: outlet density come
 ## 005 · Assistant · response · 2026-12-22T10:59:37.002Z
 
 ```text
-Implemented boat exhaust smoke in [engine_scene.cpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/render/engine_scene.cpp) and [engine_scene.hpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/render/engine_scene.hpp).
+Implemented boat exhaust smoke in [engine_scene.cpp](../src/render/engine_scene.cpp) and [engine_scene.hpp](../src/render/engine_scene.hpp).
 
 - Reuses the workshop’s smoke-tube rendering style.
 - Uses canal wind and boat forward/lateral velocity for advection.
@@ -165,9 +165,9 @@ The problem was that boat smoke was tied to the workshop simulation clock, while
 
 Updated:
 
-- [engine_scene.cpp:2336](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/render/engine_scene.cpp:2336)
-- [engine_scene.cpp:3477](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/render/engine_scene.cpp:3477)
-- [engine_scene.cpp:3594](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/render/engine_scene.cpp:3594)
+- [engine_scene.cpp:2336](../src/render/engine_scene.cpp:2336)
+- [engine_scene.cpp:3477](../src/render/engine_scene.cpp:3477)
+- [engine_scene.cpp:3594](../src/render/engine_scene.cpp:3594)
 
 Build and both `boat` and `engine_scene` tests pass. Restart the application to load the rebuilt scene code.
 ```
@@ -207,7 +207,7 @@ This is a substantial world-scale expansion. I’ll first map the existing scene
 ## 013 · Assistant · progress · 2026-12-22T11:22:32.077Z
 
 ```text
-The existing app is built around a local hangar coordinate frame and a simulated engine clock—see [engine_scene.cpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/render/engine_scene.cpp) and the existing Budapest radio default in [radio_stations.hpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/audio/radio_stations.hpp). A whole-planet implementation requires a staged renderer/data architecture, especially for external map/DEM licensing, tile caching, and runtime network behavior.
+The existing app is built around a local hangar coordinate frame and a simulated engine clock—see [engine_scene.cpp](../src/render/engine_scene.cpp) and the existing Budapest radio default in [radio_stations.hpp](../src/audio/radio_stations.hpp). A whole-planet implementation requires a staged renderer/data architecture, especially for external map/DEM licensing, tile caching, and runtime network behavior.
 
 Before I start changing the project, I need two decisions that materially affect the design.
 ```
@@ -340,9 +340,9 @@ Implemented and verified:
 - Tile LOD/streaming planner and procedural land/vegetation seed framework.
 - Boat smoke remains aft-directed and advected using wind minus boat velocity.
 
-Relevant files: [planet_world.hpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/world/planet_world.hpp), [global_coordinates.hpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/world/global_coordinates.hpp), [world_clock.hpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/world/world_clock.hpp), [engine_scene.cpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/render/engine_scene.cpp), and [gui.cpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/ui/gui.cpp).
+Relevant files: [planet_world.hpp](../src/world/planet_world.hpp), [global_coordinates.hpp](../src/world/global_coordinates.hpp), [world_clock.hpp](../src/world/world_clock.hpp), [engine_scene.cpp](../src/render/engine_scene.cpp), and [gui.cpp](../src/ui/gui.cpp).
 
-Build and all six CTest suites pass. Restart [CombustionEngineModel.exe](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/build/Release/CombustionEngineModel.exe) to see the WORLD menu.
+Build and all six CTest suites pass. Restart [Passing Through.exe](../build/Release/Passing%20Through.exe) to see the WORLD menu.
 
 The actual remote terrain/map downloader, terrain decoding, whole-planet renderer, and streamed coastline/elevation meshes are not yet implemented; the current changes provide their coordinate, LOD, and streaming foundation.
 ```
@@ -431,13 +431,13 @@ All six CTest tests now pass, and the Problems panel reports no diagnostics in t
 ```text
 Implemented:
 
-- Background weather worker using real-time Open-Meteo data with 10-minute refresh and 60-second interpolation: [weather_service.hpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/world/weather_service.hpp)
+- Background weather worker using real-time Open-Meteo data with 10-minute refresh and 60-second interpolation: [weather_service.hpp](../src/world/weather_service.hpp)
 - Temperature, humidity, pressure, wind, cloud cover, precipitation, and snowfall integration.
-- Wind-driven rain/snow particles and GPU-rasterized voxel cloud volume: [engine_scene.cpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/render/engine_scene.cpp)
-- Separate ground and hangar-roof rain audio layers: [engine_audio_synthesis.hpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/audio/engine_audio_synthesis.hpp)
-- Weather display in the Planet/Workshop menu: [gui.cpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/ui/gui.cpp)
-- Background, bounded OpenStreetMap tile streaming: [planet_world.hpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/world/planet_world.hpp)
-- Weather updates on workshop teleport: [main.cpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/app/main.cpp)
+- Wind-driven rain/snow particles and GPU-rasterized voxel cloud volume: [engine_scene.cpp](../src/render/engine_scene.cpp)
+- Separate ground and hangar-roof rain audio layers: [engine_audio_synthesis.hpp](../src/audio/engine_audio_synthesis.hpp)
+- Weather display in the Planet/Workshop menu: [gui.cpp](../src/ui/gui.cpp)
+- Background, bounded OpenStreetMap tile streaming: [planet_world.hpp](../src/world/planet_world.hpp)
+- Weather updates on workshop teleport: [main.cpp](../src/app/main.cpp)
 
 The endpoint fields follow the official [Open-Meteo Weather API documentation](https://open-meteo.com/en/docs).
 
@@ -446,7 +446,7 @@ Validation completed:
 - Application build passed.
 - All 6 CTest tests passed.
 - No Problems-panel diagnostics.
-- Weather parsing and meteorological wind-direction conversion are covered by [engine_scene_tests.cpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/tests/engine_scene_tests.cpp).
+- Weather parsing and meteorological wind-direction conversion are covered by [engine_scene_tests.cpp](../tests/engine_scene_tests.cpp).
 
 The tile system now fetches asynchronously and bounds its cache; terrain/elevation decoding into rendered planet geometry remains a separate next step.
 ```
@@ -512,14 +512,14 @@ Implemented global terrain streaming and planet-scale LOD.
 
 ### Added
 
-- AWS Terrarium elevation tile streaming with RGB-to-metre decoding: [planet_world.hpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/world/planet_world.hpp)
+- AWS Terrarium elevation tile streaming with RGB-to-metre decoding: [planet_world.hpp](../src/world/planet_world.hpp)
 - Background bounded tile cache with loading, unloading, and delivery reset.
-- Local terrain mesh generation in the WGS-84 tangent frame with adaptive LOD: [engine_scene.cpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/render/engine_scene.cpp)
+- Local terrain mesh generation in the WGS-84 tangent frame with adaptive LOD: [engine_scene.cpp](../src/render/engine_scene.cpp)
 - Whole-planet globe mode using streamed zoom-3 elevation coverage.
 - `G` hotkey and Planet/Workshop menu toggle for planet view.
-- Camera zoom transitions between workshop, regional terrain, and globe scale: [vulkan_engine_view.cpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/render/vulkan_engine_view.cpp)
-- At most two decoded terrain tiles processed per frame to avoid render stalls: [main.cpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/app/main.cpp)
-- Tests for Terrarium decoding and complete 64-tile global coverage: [engine_scene_tests.cpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/tests/engine_scene_tests.cpp)
+- Camera zoom transitions between workshop, regional terrain, and globe scale: [vulkan_engine_view.cpp](../src/render/vulkan_engine_view.cpp)
+- At most two decoded terrain tiles processed per frame to avoid render stalls: [main.cpp](../src/app/main.cpp)
+- Tests for Terrarium decoding and complete 64-tile global coverage: [engine_scene_tests.cpp](../tests/engine_scene_tests.cpp)
 
 Terrarium tiles use the documented RGB elevation encoding from [AWS Terrain Tiles](https://builder.aws.com/content/3KXNRgty67OBCbbPgNp0q9bdo8I/3d-terrain-mapping-and-multi-hazard-simulation-using-aws-terrain-tiles). Standard OSM raster tiles are not bulk-prefetched because of the [OSM tile usage policy](https://operations.osmfoundation.org/policies/tiles/).
 
@@ -573,9 +573,9 @@ The focused scene test passes, and VS Code reports no diagnostics in either modi
 ```text
 Implemented the atmosphere and day/night sky rendering.
 
-- Added per-pixel procedural Rayleigh and Mie scattering, twilight glow, sun halo, and nighttime stars in [motion_blur.frag](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/shaders/motion_blur.frag:103).
-- Connected the fullscreen sky pass to the live solar lighting data in [vulkan_engine_view.cpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/render/vulkan_engine_view.cpp:1548).
-- Reduced nighttime ambient/scattering illumination in [engine_scene.cpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/render/engine_scene.cpp:4749).
+- Added per-pixel procedural Rayleigh and Mie scattering, twilight glow, sun halo, and nighttime stars in [motion_blur.frag](../src/shaders/motion_blur.frag:103).
+- Connected the fullscreen sky pass to the live solar lighting data in [vulkan_engine_view.cpp](../src/render/vulkan_engine_view.cpp:1548).
+- Reduced nighttime ambient/scattering illumination in [engine_scene.cpp](../src/render/engine_scene.cpp:4749).
 
 Validation:
 - Vulkan shader and executable build succeeded.
@@ -627,18 +627,18 @@ I found and fixed one stale-reference edge case in the LOD transition: when the 
 ## 066 · Assistant · response · 2026-12-22T14:14:46.238Z
 
 ```text
-Yes—world loading was previously single-threaded. It now uses a 4-worker tile pool in [planet_world.hpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/world/planet_world.hpp:219).
+Yes—world loading was previously single-threaded. It now uses a 4-worker tile pool in [planet_world.hpp](../src/world/planet_world.hpp:219).
 
 Implemented:
 
 - Only a 3×3 terrain bubble around the current hangar is loaded, center tile first.
-- Initial Budapest terrain preloads before entering the workshop in [main.cpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/app/main.cpp:414).
+- Initial Budapest terrain preloads before entering the workshop in [main.cpp](../src/app/main.cpp:414).
 - Other workshop locations load only after teleport selection.
 - Old tile payloads, queued requests, and stale in-flight results are discarded.
 - Distant areas downgrade to a single coarse LOD tile.
 - Terrain meshes are cached instead of rebuilt every frame.
-- Terrain is aligned to the hangar yard and flattened/blended around the apron so the building is not underground in [engine_scene.cpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/render/engine_scene.cpp:2829).
-- Budapest location moved to Csepel Freeport on the Danube in [planet_world.hpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/world/planet_world.hpp:37).
+- Terrain is aligned to the hangar yard and flattened/blended around the apron so the building is not underground in [engine_scene.cpp](../src/render/engine_scene.cpp:2829).
+- Budapest location moved to Csepel Freeport on the Danube in [planet_world.hpp](../src/world/planet_world.hpp:37).
 
 Validation:
 - Build succeeded.
@@ -722,17 +722,17 @@ The affected tests pass and the editor reports no diagnostics. I’m making one 
 ```text
 Implemented and verified:
 
-- Boat clicking now boards correctly; streamed terrain no longer blocks boat selection in [fishing_boat.inl](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/render/fishing_boat.inl:31).
-- Added toggleable free camera in [vulkan_engine_view.cpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/render/vulkan_engine_view.cpp:526):
+- Boat clicking now boards correctly; streamed terrain no longer blocks boat selection in [fishing_boat.inl](../src/render/fishing_boat.inl:31).
+- Added toggleable free camera in [vulkan_engine_view.cpp](../src/render/vulkan_engine_view.cpp:526):
   - `C` toggle
   - `WASD` movement
   - `Q/E` vertical movement
   - Right mouse drag to look
   - `Shift` boost, `Ctrl` slow
   - Mouse wheel adjusts speed
-  - Prevented from going underground using streamed terrain height in [engine_scene.cpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/render/engine_scene.cpp:3993)
-- Weather now displays fetching/offline/retrying status and retries failed requests every 30 seconds in [weather_service.hpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/world/weather_service.hpp:147).
-- Hardened HTTPS fetching with proxy fallback/direct TLS retry in [radio_http.cpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/audio/radio_http.cpp:48).
+  - Prevented from going underground using streamed terrain height in [engine_scene.cpp](../src/render/engine_scene.cpp:3993)
+- Weather now displays fetching/offline/retrying status and retries failed requests every 30 seconds in [weather_service.hpp](../src/world/weather_service.hpp:147).
+- Hardened HTTPS fetching with proxy fallback/direct TLS retry in [radio_http.cpp](../src/audio/radio_http.cpp:48).
 - Verified Open-Meteo responds with HTTP 200.
 - Build succeeds; boat, scene, and radio tests pass. All six tests passed during validation.
 ```
@@ -802,7 +802,7 @@ The release build is still running. Once it finishes, I’ll rerun the scene, bo
 ## 089 · Assistant · response · 2026-12-22T21:51:50.382Z
 
 ```text
-Fixed both issues in the [updated executable](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/build/Release/CombustionEngineModel.exe).
+Fixed both issues in the [updated executable](../build/Release/Passing%20Through.exe).
 
 **Weather**
 - Fixed Windows HTTP decompression and weather JSON parsing.
@@ -970,7 +970,7 @@ Launch with `--debug-fps` to log:
 - Average and worst frame times
 - Current and peak sampled RAM usage
 
-The reusable [frame monitor](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/common/frame_monitor.cpp) uses real elapsed time, independently of simulation speed.
+The reusable [frame monitor](../src/common/frame_monitor.cpp) uses real elapsed time, independently of simulation speed.
 
 **Build and UI tests passed.**
 ```
@@ -1715,7 +1715,7 @@ Implement a Mat3 and Vec3 structure too.
 The following browser pages are currently shared with you and can be interacted with using the browser tools:
 - [46701c8c-20a0-4a8d-aab3-81bbff52a904] about:blank (about:blank) (not visible)
 
-@c:\Users\zolta\OneDrive\coding\CombustionEngineModel\src\character\character_math.hpp (line 109)
+@..\src\character\character_math.hpp (line 109)
 ```
 
 ## 188 · Assistant · progress · 2026-12-23T06:16:07.836Z
@@ -1739,12 +1739,12 @@ The Release build succeeded. The tests are running now, including checks that th
 ## 191 · Assistant · response · 2026-12-23T06:22:03.216Z
 
 ```text
-Moved the math definitions into [linearalgebra.hpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/common/linearalgebra.hpp), under the [common::linearalgebra](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/common/linearalgebra.hpp:8) namespace.
+Moved the math definitions into [linearalgebra.hpp](../src/common/linearalgebra.hpp), under the [common::linearalgebra](../src/common/linearalgebra.hpp:8) namespace.
 
-- [Vec3](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/common/linearalgebra.hpp:9) — existing vector operations.
-- [Quat](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/common/linearalgebra.hpp:31) — quaternion operations.
-- [Mat3](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/common/linearalgebra.hpp:122) — new 3×3 matrix with multiplication, transpose and quaternion conversion.
-- [Mat4](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/common/linearalgebra.hpp:144) — existing 4×4 matrix operations.
+- [Vec3](../src/common/linearalgebra.hpp:9) — existing vector operations.
+- [Quat](../src/common/linearalgebra.hpp:31) — quaternion operations.
+- [Mat3](../src/common/linearalgebra.hpp:122) — new 3×3 matrix with multiplication, transpose and quaternion conversion.
+- [Mat4](../src/common/linearalgebra.hpp:144) — existing 4×4 matrix operations.
 
 Updated the tire and wheel inertia tensors to use the new matrix type. Existing character code remains compatible.
 
@@ -1791,7 +1791,7 @@ There should be a system where the wheels can sink in deep mud, or puddles.
 The following browser pages are currently shared with you and can be interacted with using the browser tools:
 - [46701c8c-20a0-4a8d-aab3-81bbff52a904] about:blank (about:blank) (not visible)
 
-@c:\Users\zolta\OneDrive\coding\CombustionEngineModel\src\offroad\mud.hpp
+@..\src\offroad\mud.hpp
 ```
 
 ## 193 · Assistant · progress · 2026-12-23T06:55:46.200Z
@@ -2635,7 +2635,7 @@ Build succeeded, and both targeted test suites passed.
 The cross slope of the paved roads and railroads should be limited to max 10 %.
  Introduce this limitation and make sure that the terrain around the roads and railways connects smoothly to the sides of the roads.
 
-@c:\Users\zolta\OneDrive\coding\CombustionEngineModel\src\suspension\tire.hpp
+@..\src\suspension\tire.hpp
 ```
 
 ## 288 · Assistant · progress · 2026-12-23T17:31:58.075Z
@@ -2682,7 +2682,7 @@ Restart the simulator to load the updated executable.
 ```text
 Implement gras rendering. There should be a dense grass covering green areas. The grass leafs should bend away when the car traverses, and should also be blown by wind. The grass leafs should have variaton in color and size. Use instanced rendering. Grass should only be rendered in a 0.25 km radius of the camera. Beyond that, use a more efficient 2D bilboard standin, that has multiple grass leafs in one, and with that cover a 1 km area around the camera.
 
-@c:\Users\zolta\OneDrive\coding\CombustionEngineModel\src\suspension\tire.hpp
+@..\src\suspension\tire.hpp
 ```
 
 ## 294 · Assistant · progress · 2026-12-23T18:14:20.758Z
@@ -3566,7 +3566,7 @@ Yes. **Building billboards already use Vulkan instanced rendering.** I verified 
 - Each instance selects its appropriate atlas views based on building design, orientation and camera position.
 - Building dimensions, colours, windows and nighttime illumination remain instance-specific.
 
-The implementation is in [vulkan_engine_view.cpp](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/render/vulkan_engine_view.cpp:3076), [plant_atlas.inl](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/render/plant_atlas.inl:206) and [engine_scene.frag](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/shaders/engine_scene.frag:436).
+The implementation is in [vulkan_engine_view.cpp](../src/render/vulkan_engine_view.cpp:3076), [plant_atlas.inl](../src/render/plant_atlas.inl:206) and [engine_scene.frag](../src/shaders/engine_scene.frag:436).
 
 There is no individual draw call or separate texture allocation per building. The requested optimization is already in place.
 ```
@@ -3930,9 +3930,9 @@ Completed the **10-page scientific article with 56 cited references**, including
 
 ### Deliverables
 
-- **[Scientific article — PDF](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/docs/paper/paper.pdf)**
-- [Complete LaTeX source package](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/docs/paper-source.zip) — figures, bibliography, experimental data and reproducibility scripts.
-- [Complete chat transcript](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/docs/session-log.md) — 442 chronological entries through your request.
+- **[Scientific article — PDF](../docs/paper/paper.pdf)**
+- [Complete LaTeX source package](../docs/paper-source.zip) — figures, bibliography, experimental data and reproducibility scripts.
+- [Complete chat transcript](../docs/session-log.md) — 442 chronological entries through your request.
 
 ### Article title
 
@@ -4034,7 +4034,7 @@ Yes. The controller already increases LOD distances in proportion to how far the
 ## 457 · Assistant · response · 2026-12-24T09:16:26.352Z
 
 ```text
-Yes, the [adaptive LOD controller](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/common/frame_monitor.hpp:13) already scales adjustments proportionally in both directions.
+Yes, the [adaptive LOD controller](../src/common/frame_monitor.hpp:13) already scales adjustments proportionally in both directions.
 
 | Average FPS | LOD scale change per second |
 |---:|---:|
@@ -4798,9 +4798,9 @@ The article now compiles to 20 pages with 18 figures, 6 tables and 63 cited refe
 ```text
 Extended the conversation log and doubled the scientific article from **10 to 20 pages**, with 18 figures, 6 tables and 63 cited references.
 
-- [Scientific article — PDF](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/docs/paper/paper.pdf)
-- [LaTeX source, experiments and datasets](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/docs/paper-source.zip)
-- [Extended conversation log — 539 entries](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/docs/session-log.md)
+- [Scientific article — PDF](../docs/paper/paper.pdf)
+- [LaTeX source, experiments and datasets](../docs/paper-source.zip)
+- [Extended conversation log — 539 entries](../docs/session-log.md)
 
 The new sections cover terrain grading, procedural bridges, railway geometry, wet materials, underwater refraction, seasonal vegetation, vehicle dynamics and frame pacing.
 
@@ -4936,7 +4936,7 @@ Implemented species-specific bark for all 32 tree and shrub species.
 - Distant billboards include the bark patterns.
 - Existing texture atlas space is reused, without additional GPU texture memory or draw calls.
 
-[Offscreen rendering preview](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/build/foliage/figures/bark0.png)
+[Offscreen rendering preview](../build/foliage/figures/bark0.png)
 
 **Validation:** Release build succeeded, all seven tests passed, and Vulkan rendering was visually verified.
 ```
@@ -5293,7 +5293,7 @@ The following browser pages are currently shared with you and can be interacted 
 ## 609 · Assistant · progress · 2026-12-24T20:18:59.946Z
 
 ```text
-I’ll add a reference under [docs/](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/docs) covering all 32 tree and shrub types. I’ll distinguish the botanical examples from the simulator’s placement rules, especially for broad categories like “palm” and “thorn.”
+I’ll add a reference under [docs/](../docs) covering all 32 tree and shrub types. I’ll distinguish the botanical examples from the simulator’s placement rules, especially for broad categories like “palm” and “thorn.”
 ```
 
 ## 610 · Assistant · progress · 2026-12-24T20:35:20.610Z
@@ -5305,7 +5305,7 @@ The size checks now cover all 32 plant types. They caught two issues: some blade
 ## 611 · Assistant · response · 2026-12-24T20:37:24.669Z
 
 ```text
-Created [vegetation.md](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/docs/vegetation.md), covering all **32 tree and shrub types**, including:
+Created [vegetation.md](../docs/vegetation.md), covering all **32 tree and shrub types**, including:
 
 - Leaf dimensions, shapes and seasonal colours.
 - Trunk geometry, bark patterns and colours.
@@ -5361,7 +5361,7 @@ Controlled tests at 60 km/h on dry, level pavement:
 
 ### Physics improvements
 
-- Implemented a [shared vehicle mass calculation](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/mechanics/vehicle_mass.hpp) for trucks, boats and future vehicles.
+- Implemented a [shared vehicle mass calculation](../src/mechanics/vehicle_mass.hpp) for trucks, boats and future vehicles.
 - Calculate mass, three-dimensional center of mass and rotational inertia from structural geometry, material densities and component weights.
 - Account for fuel consumption, driver weight, suspension movement and adhering mud.
 - Corrected axle-to-chassis force transfer and introduced load-dependent tire grip.
@@ -5471,7 +5471,7 @@ Controlled tests at 60 km/h showed:
 
 ### Procedural centre of mass
 
-The [shared vehicle mass system](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/mechanics/vehicle_mass.hpp) now calculates mass, centre of mass and rotational inertia at spawn from:
+The [shared vehicle mass system](../src/mechanics/vehicle_mass.hpp) now calculates mass, centre of mass and rotational inertia at spawn from:
 
 - Structural geometry and material densities
 - Engine components and drivetrain
@@ -6258,7 +6258,7 @@ Four translations are available from [Scrollmapper’s Bible database](https://g
 | Save Bookmark | Save highlighted passage |
 | Esc | Stow |
 
-**Page previews:** [English](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/build/book-proof.png) · [Hungarian](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/build/book-hu-proof.png)
+**Page previews:** [English](../build/book-proof.png) · [Hungarian](../build/book-hu-proof.png)
 
 The Release build succeeded, and all four relevant test suites passed. I verified pagination against all four complete translations and inspected the generated page textures. The full in-game animation still needs visual verification.
 ```
@@ -6364,7 +6364,7 @@ I found the previous cutoff at entry 539 and matched it to the original session 
 ## 719 · Assistant · response · 2026-12-25T12:22:05.106Z
 
 ```text
-Extended [session-log.md](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/docs/session-log.md) with **177 missing entries**, bringing the total to 716.
+Extended [session-log.md](../docs/session-log.md) with **177 missing entries**, bringing the total to 716.
 
 The transcript now includes everything through your latest request, with original timestamps, messages, responses and an updated work index.
 
@@ -6799,7 +6799,7 @@ The test now shows dark space between lights, and nearby windows and daylight co
 ## 782 · Assistant · response · 2026-12-25T20:44:50.209Z
 
 ```text
-Fixed the nighttime building lighting in [engine_scene.frag](C:/Users/zolta/OneDrive/coding/CombustionEngineModel/src/shaders/engine_scene.frag:471).
+Fixed the nighttime building lighting in [engine_scene.frag](../src/shaders/engine_scene.frag:471).
 
 The distance-based shader was spreading window illumination across entire walls, especially on glass-fronted buildings.
 
@@ -7001,7 +7001,7 @@ The cache tests passed, including revisiting a tile without downloading it again
 ```text
 Add the not yet included work into the log file
 
-@c:\Users\zolta\OneDrive\coding\CombustionEngineModel\docs\world_generation\procedural_road_and_railway_placement_specification.md
+@..\docs\world_generation\procedural_road_and_railway_placement_specification.md
 ```
 
 ## 806 · Assistant · progress · 2026-12-27T10:01:30.543Z

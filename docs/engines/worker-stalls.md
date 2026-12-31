@@ -104,7 +104,7 @@ tests/Test-FlightStalls.ps1
 $trials='normal-1','protected-1','protected-2','normal-2'
 foreach ($trial in $trials) {
     $mode=if ($trial.StartsWith('normal')) { '--engine-flight-rig-single-long-normal' } else { '--engine-flight-rig-single-long' }
-    build/Release/CombustionEngineModel.exe $mode > "build/stalls-$trial.csv"
+    & "build/Release/Passing Through.exe" $mode > "build/stalls-$trial.csv"
     if ($LASTEXITCODE) { throw "Run $trial failed" }
 }
 $paths=foreach ($trial in $trials) { "build/stalls-$trial.csv" }

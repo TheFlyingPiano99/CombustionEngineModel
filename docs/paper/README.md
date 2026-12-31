@@ -2,7 +2,7 @@
 
 **Surface identity, depth and coverage in a planet-scale vehicle simulator** · 24 December 2026
 
-Graphics systems study of CombustionEngineModel. 20 A4 pages, 18 figures, 6 tables and 63 cited references. Not a claim of peer review or priority.
+Graphics systems study of Passing Through. 20 A4 pages, 18 figures, 6 tables and 63 cited references. Not a claim of peer review or priority.
 
 ## Rebuild and reanalyze
 

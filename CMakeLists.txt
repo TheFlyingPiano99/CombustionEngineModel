@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(CombustionEngineModel LANGUAGES C CXX)
+project(PassingThrough LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -153,27 +153,28 @@ if(WIN32)
     target_link_libraries(engine_document PRIVATE comdlg32 ole32 shell32)
 endif()
 
-add_executable(CombustionEngineModel src/app/main.cpp)
+add_executable(PassingThrough src/app/main.cpp)
+set_target_properties(PassingThrough PROPERTIES OUTPUT_NAME "Passing Through")
 if(MSVC)
-    target_compile_options(CombustionEngineModel PRIVATE /bigobj)
+    target_compile_options(PassingThrough PRIVATE /bigobj)
 endif()
-target_link_libraries(CombustionEngineModel PRIVATE engine_document)
+target_link_libraries(PassingThrough PRIVATE engine_document)
 # XML-only changes must reach the workshop even when no executable is relinked.
 file(GLOB engine_drawings CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/engines/*.xml")
 add_custom_target(engine_drawings
-    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:CombustionEngineModel>/engines"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:PassingThrough>/engines"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${engine_drawings}
-            "$<TARGET_FILE_DIR:CombustionEngineModel>/engines"
+            "$<TARGET_FILE_DIR:PassingThrough>/engines"
     SOURCES ${engine_drawings} VERBATIM)
 file(GLOB engine_ui_files CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/ui/*.rml"
                                          "${CMAKE_CURRENT_SOURCE_DIR}/assets/ui/*.rcss")
 add_custom_target(engine_ui_assets
-    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:CombustionEngineModel>/ui"
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${engine_ui_files} "$<TARGET_FILE_DIR:CombustionEngineModel>/ui"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:PassingThrough>/ui"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${engine_ui_files} "$<TARGET_FILE_DIR:PassingThrough>/ui"
     SOURCES ${engine_ui_files} VERBATIM)
-add_dependencies(CombustionEngineModel engine_drawings engine_ui_assets)
-target_include_directories(CombustionEngineModel PRIVATE src)
-target_link_libraries(CombustionEngineModel PRIVATE engine_audio engine_gui)
+add_dependencies(PassingThrough engine_drawings engine_ui_assets)
+target_include_directories(PassingThrough PRIVATE src)
+target_link_libraries(PassingThrough PRIVATE engine_audio engine_gui)
 
 option(ENGINE_ROUTE_LEAN_CACHE "Cache only route layer outputs and omit intermediate F8 views" ON)
 option(ENGINE_VULKAN_VIEW "Build the fullscreen Vulkan workshop" ON)
@@ -211,7 +212,7 @@ if(ENGINE_VULKAN_VIEW)
         COMMAND "${ENGINE_GLSLC}" -DROUTE_PRISM=1 "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/engine_scene.vert" -o "${route_prism_shader}"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/engine_scene.vert" VERBATIM)
     add_custom_target(engine_view_shaders DEPENDS ${engine_shaders} "${route_prism_shader}")
-    add_dependencies(CombustionEngineModel engine_view_shaders)
+    add_dependencies(PassingThrough engine_view_shaders)
     engine_dependency(dr_libs mackron/dr_libs mp3-0.7.4 6AC1DFCE1FEFD67EAC604B685D2A3AB70D807A0B686A4B450284464F1DDBA8FE)
     add_library(radio_stream STATIC src/audio/radio_http.cpp src/audio/radio_stations.cpp src/audio/radio_stream.cpp)
     target_include_directories(radio_stream PUBLIC src PRIVATE "${dr_libs_SOURCE_DIR}")
@@ -222,7 +223,7 @@ if(ENGINE_VULKAN_VIEW)
         find_package(CURL REQUIRED)
         target_link_libraries(radio_stream PRIVATE CURL::libcurl)
     endif()
-    target_link_libraries(CombustionEngineModel PRIVATE radio_stream)
+    target_link_libraries(PassingThrough PRIVATE radio_stream)
     engine_dependency(ufbx ufbx/ufbx v0.20.0 108FDE070DC7C1471AD5A08890804CF92C84DE7415CBB12D21F4CEAAA13A14CC)
     add_library(engine_fbx STATIC src/render/fbx_model.cpp "${ufbx_SOURCE_DIR}/ufbx.c")
     target_include_directories(engine_fbx PUBLIC src PRIVATE "${ufbx_SOURCE_DIR}")
@@ -259,31 +260,31 @@ if(ENGINE_VULKAN_VIEW)
         add_executable(export_models tools/models/export_models.cpp tools/models/fbx_writer.cpp tools/models/inventory.cpp)
         target_link_libraries(export_models PRIVATE engine_scene ZLIB::ZLIB)
     endif()
-    target_sources(CombustionEngineModel PRIVATE src/render/vulkan_engine_view.cpp src/audio/workshop_radio.cpp)
+    target_sources(PassingThrough PRIVATE src/render/vulkan_engine_view.cpp src/audio/workshop_radio.cpp)
     target_sources(engine_gui PRIVATE src/ui/workshop_ui.cpp src/ui/radio.cpp)
     target_compile_definitions(engine_gui PUBLIC ENGINE_VULKAN_VIEW)
-    target_link_libraries(CombustionEngineModel PRIVATE Vulkan::Vulkan glfw engine_scene)
-    target_compile_definitions(CombustionEngineModel PRIVATE ENGINE_VULKAN_VIEW
+    target_link_libraries(PassingThrough PRIVATE Vulkan::Vulkan glfw engine_scene)
+    target_compile_definitions(PassingThrough PRIVATE ENGINE_VULKAN_VIEW
         ENGINE_CHARACTER_MODEL="${ENGINE_CHARACTER_MODEL}" ENGINE_AVATAR_DIR="${ENGINE_AVATAR_DIR}"
         ENGINE_SHADER_DIR="${engine_shader_dir}")
-    add_custom_command(TARGET CombustionEngineModel POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:CombustionEngineModel>/ambience"
+    add_custom_command(TARGET PassingThrough POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:PassingThrough>/ambience"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "${CMAKE_CURRENT_SOURCE_DIR}/assets/ambience/harbor.mp3"
             "${CMAKE_CURRENT_SOURCE_DIR}/assets/ambience/metalshop.mp3"
             "${CMAKE_CURRENT_SOURCE_DIR}/assets/ambience/winch-motor.wav"
             "${CMAKE_CURRENT_SOURCE_DIR}/assets/ambience/winch-snap.wav"
-            "$<TARGET_FILE_DIR:CombustionEngineModel>/ambience"
+            "$<TARGET_FILE_DIR:PassingThrough>/ambience"
         COMMAND "${CMAKE_COMMAND}" -E copy_directory
             "${CMAKE_CURRENT_SOURCE_DIR}/assets/ambience/tires"
-            "$<TARGET_FILE_DIR:CombustionEngineModel>/ambience/tires"
+            "$<TARGET_FILE_DIR:PassingThrough>/ambience/tires"
         COMMAND "${CMAKE_COMMAND}" -E make_directory
-            "$<TARGET_FILE_DIR:CombustionEngineModel>/music/650"
-            "$<TARGET_FILE_DIR:CombustionEngineModel>/music/950"
-            "$<TARGET_FILE_DIR:CombustionEngineModel>/music/1250"
-            "$<TARGET_FILE_DIR:CombustionEngineModel>/music/88100"
-            "$<TARGET_FILE_DIR:CombustionEngineModel>/music/97500"
-            "$<TARGET_FILE_DIR:CombustionEngineModel>/music/104300"
+            "$<TARGET_FILE_DIR:PassingThrough>/music/650"
+            "$<TARGET_FILE_DIR:PassingThrough>/music/950"
+            "$<TARGET_FILE_DIR:PassingThrough>/music/1250"
+            "$<TARGET_FILE_DIR:PassingThrough>/music/88100"
+            "$<TARGET_FILE_DIR:PassingThrough>/music/97500"
+            "$<TARGET_FILE_DIR:PassingThrough>/music/104300"
         VERBATIM)
 endif()
 
@@ -291,7 +292,7 @@ include(CTest)
 if(BUILD_TESTING AND ENGINE_VULKAN_VIEW AND ENGINE_ROUTE_PREVIEW)
     # Interactive diagnostics and deterministic daylight fixtures.
     target_compile_definitions(engine_scene PUBLIC ENGINE_ROUTE_PREVIEW)
-    target_sources(CombustionEngineModel PRIVATE tests/road_placement/daylight.cpp)
+    target_sources(PassingThrough PRIVATE tests/road_placement/daylight.cpp)
 endif()
 if(BUILD_TESTING)
     add_executable(road_placement_tests tests/road_placement_tests.cpp tests/route_source_tests.cpp

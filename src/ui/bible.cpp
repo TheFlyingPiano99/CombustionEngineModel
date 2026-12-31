@@ -1,4 +1,5 @@
 #include "ui/bible.hpp"
+#include "common/game_identity.hpp"
 #include "ui/place_search.hpp"
 #include "ui/typeface.hpp"
 #include <nlohmann/json.hpp>
@@ -18,12 +19,12 @@ constexpr size_t maxBytes=8*1024*1024;
 fs::path userDirectory() {
 #ifdef _WIN32
     if(const auto* local=_wgetenv(L"LOCALAPPDATA");local && *local)
-        return fs::path(local)/"CombustionEngineModel"/"Bible";
+        return fs::path(local)/game::title/"Bible";
 #else
     if(const auto* data=std::getenv("XDG_DATA_HOME");data && *data)
-        return fs::path(data)/"CombustionEngineModel"/"Bible";
+        return fs::path(data)/game::title/"Bible";
     if(const auto* home=std::getenv("HOME");home && *home)
-        return fs::path(home)/".local/share/CombustionEngineModel/Bible";
+        return fs::path(home)/".local/share"/game::title/"Bible";
 #endif
     return {};
 }

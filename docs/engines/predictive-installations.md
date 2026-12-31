@@ -66,7 +66,7 @@ ctest --test-dir build/stable -C Release --output-on-failure --parallel 3
 ./build/stable/Release/engine_scene_tests.exe engines --predictive-road-fixed
 ./build/stable/Release/engine_scene_tests.exe engines --transmission
 ./build/stable/Release/boat_tests.exe engines/canal-launch.xml
-./build/stable/Release/CombustionEngineModel.exe --engine-road-live --visible-benchmark --benchmark-audio --debug-fps > build/stable/installations.csv 2> build/stable/installations.err
+& "./build/stable/Release/Passing Through.exe" --engine-road-live --visible-benchmark --benchmark-audio --debug-fps > build/stable/installations.csv 2> build/stable/installations.err
 ./tests/Measure-EngineBaseline.ps1 build/stable/installations.csv -LiveEntry -PredictiveRoad -PredictiveStand
 ```
 
@@ -76,7 +76,7 @@ Run the visible check on its own. It exercises a running V12 on the stand while 
 
 The Release candidate has SHA-256 `EA90CD5F1960AAA0FA2601DED075051019943F289CDB15D686E931A584CBCBA6`. The targeted checks used the same build and the stock engine directory.
 
-The regular executable in `build/Release` matches the tested Build Tools binary in `build/stable/Release` and uses shaders and avatar assets from `build/stable`. The previous executable is backed up as `build/Release/CombustionEngineModel-before-predictive-only-B77307D8.exe`. The installed hidden Vulkan check reported a cold predictive T4 with 72 cells and 14 predictive stand drawings.
+The regular executable in `build/Release` matches the tested Build Tools binary in `build/stable/Release` and uses shaders and avatar assets from `build/stable`. The previous executable is backed up as `build/Release/Passing Through-before-predictive-only-B77307D8.exe`. The installed hidden Vulkan check reported a cold predictive T4 with 72 cells and 14 predictive stand drawings.
 
 All 11 Release CTest cases passed in three groups. The nine core cases were `fuel_composition`, `engine_document`, `workshop_ui`, `forward_plus`, `radio_stream`, `terrain_cache`, `bible`, `live_continuity` and `engine_replay`. The two remaining cases, `boat` and `engine_scene`, passed separately. The scene test includes the second boat spawn, workshop transfers and garage reselection. It previously stopped on garage placement and later on a coasting shaft. The final run restored placement on the bay floor and used the same low-speed integration rule before and after the driver boards.
 
@@ -124,7 +124,7 @@ The cold installation check opens the same Vulkan host as the application and bu
 The predictive V12 still uses 400 µs physics steps. The mounted worker can process up to five of those steps when catching up before releasing the state lock. On Windows only the predictive V12 worker requests above-normal priority. The stand measurement retains all time demand and reports the resulting lag. Normal driving still bounds background catch-up.
 
 ```powershell
-./build/stable/Release/CombustionEngineModel.exe --measure-live-stand --visible-benchmark --benchmark-audio --debug-fps > build/stable/v12-live.csv 2> build/stable/v12-live.err
+& "./build/stable/Release/Passing Through.exe" --measure-live-stand --visible-benchmark --benchmark-audio --debug-fps > build/stable/v12-live.csv 2> build/stable/v12-live.err
 ./tests/Measure-LiveContinuity.ps1 -Path build/stable/v12-live.csv -DisplayLog build/stable/v12-live.err -Workload stand
 ```
 
@@ -134,7 +134,7 @@ The first attempt on build `303AE10D` stopped after 149.113 s when the window lo
 
 ## Earlier staged Release build
 
-The stable and ordinary Release executables both have SHA-256 `B77307D8224E7A45C99B3A952D730D49DE23842A5363089C117BF4903A0BDCD7`. The usual CMake cache still references a removed Visual Studio Community installation. The tested Build Tools binary was installed in `build/Release` after verifying matching drawings. It uses shaders and avatar assets from `build/stable`. The prior executable is preserved as `build/Release/CombustionEngineModel-before-staged-rollout-70DF9B9B.exe`. The installed executable passed the ordinary cold selection check. The scene suite passed again after the rendering changes, including cooling and reheating the exterior exhaust.
+The stable and ordinary Release executables both have SHA-256 `B77307D8224E7A45C99B3A952D730D49DE23842A5363089C117BF4903A0BDCD7`. The usual CMake cache still references a removed Visual Studio Community installation. The tested Build Tools binary was installed in `build/Release` after verifying matching drawings. It uses shaders and avatar assets from `build/stable`. The prior executable is preserved as `build/Release/Passing Through-before-staged-rollout-70DF9B9B.exe`. The installed executable passed the ordinary cold selection check. The scene suite passed again after the rendering changes, including cooling and reheating the exterior exhaust.
 
 Two visible, sound-on runs used this binary. The listener heard heavy stutter in the protected comparison starting in the hangar, and reported smooth playback on the interactive route.
 

@@ -1,4 +1,5 @@
 #pragma once
+#include "common/game_identity.hpp"
 #include <array>
 #include <memory>
 namespace ui { class Document; struct Instrument; }
@@ -308,7 +309,7 @@ public:
 #ifdef ENGINE_VULKAN_VIEW
     GUI() = default;
 #else
-    explicit GUI(int width = 1280, int height = 800, const char* title = "Combustion Engine Model");
+    explicit GUI(int width = 1280, int height = 800, const char* title = game::title);
     ~GUI();
     bool isOpen() const;
 #endif

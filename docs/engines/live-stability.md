@@ -31,7 +31,7 @@ The follow-up Release benchmark `4DF7A37C42F74F3BA59281D427F1405ABABFE4E1E0E7A02
 
 If a controlled truck step throws, the renderer waits for the vehicle worker and offers **Retry** or **Cancel**. Retry installs the same drawing and solver cold at the spawn point. It releases tow connections and resets vehicle state. Cancel exits. The failed interval is never retried on a partially advanced engine. A cold restart discards the failed state. This does not provide transactional rollback for a coupled fleet.
 
-On graphics device loss the renderer keeps the GLFW window, monitor and scene. It reconstructs GPU resources on the selected adapter and restores the chase view. A third loss within 30 seconds or an unsuccessful automatic rebuild prompts for retry or exit. A hidden benchmark fails instead of opening a dialog. Check `%LOCALAPPDATA%\CombustionEngineModel\Cache\truck-render.log` for the session, frame, simulation time, engine speed and available GPU checkpoints. Hidden tests write to standard error. The last completed GPU checkpoint cannot identify the cause of a device loss by itself.
+On graphics device loss the renderer keeps the GLFW window, monitor and scene. It reconstructs GPU resources on the selected adapter and restores the chase view. A third loss within 30 seconds or an unsuccessful automatic rebuild prompts for retry or exit. A hidden benchmark fails instead of opening a dialog. Check `%LOCALAPPDATA%\Passing Through\Cache\truck-render.log` for the session, frame, simulation time, engine speed and available GPU checkpoints. Hidden tests write to standard error. The last completed GPU checkpoint cannot identify the cause of a device loss by itself.
 
 ## Timing and sound
 
@@ -57,8 +57,8 @@ Use the Release targets from the same build directory. The short regression comm
 ctest --test-dir build/stable -C Release -R '^live_continuity$' --output-on-failure
 ./tests/Test-LiveContinuity.ps1 -Build build/stable/Release
 ./tests/Test-LiveContinuity.ps1 -Build build/stable/Release -Visible
-./build/stable/Release/CombustionEngineModel.exe --measure-live-road --visible-benchmark --benchmark-audio > build/road.csv 2> build/road.err
-./build/stable/Release/CombustionEngineModel.exe --measure-live-stand --visible-benchmark --benchmark-audio > build/stand.csv 2> build/stand.err
+& "./build/stable/Release/Passing Through.exe" --measure-live-road --visible-benchmark --benchmark-audio > build/road.csv 2> build/road.err
+& "./build/stable/Release/Passing Through.exe" --measure-live-stand --visible-benchmark --benchmark-audio > build/stand.csv 2> build/stand.err
 ./tests/Measure-LiveContinuity.ps1 -Path build/road.csv -Workload road -DisplayLog build/road.err
 ./tests/Measure-LiveContinuity.ps1 -Path build/stand.csv -Workload stand -DisplayLog build/stand.err
 ```

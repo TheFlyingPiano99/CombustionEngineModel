@@ -1,4 +1,4 @@
-# Combustion Engine Model
+# Passing Through
 
 An interactive engine test stand with a vintage instrument panel, a Vulkan cutaway, and a simulated propeller slipstream. The same running engine drives the gauges, exhaust sound, moving parts, and flow visualizations. These are exploratory simulation models, not validated replicas or predictions of real aircraft performance.
 
@@ -161,7 +161,7 @@ In the workshop, truck, boat or free camera, press **Tab** to open the inventory
 
 - Turn pages with **Left/Right**, the wheel or **Prev/Next**. **Home/End** go to the first/last spread.
 - Click the search field or press **Ctrl+F**, enter a word, phrase or reference such as **John 3:16**, then press **Enter**. Choose a match when more than one is found. **Esc** dismisses a list or text entry before stowing the book.
-- Click a verse, drag over a range, or **Shift-click** its other endpoint after turning pages. **Save Bookmark** stores the highlight. Open **Marks** to flip to a saved passage in its original edition; **X** on a row deletes that mark. Bookmarks use verse references, not page numbers. They live alongside the cached editions in `%LOCALAPPDATA%/CombustionEngineModel/Bible` on Windows or `$XDG_DATA_HOME/CombustionEngineModel/Bible` (default `~/.local/share/CombustionEngineModel/Bible`) on Linux.
+- Click a verse, drag over a range, or **Shift-click** its other endpoint after turning pages. **Save Bookmark** stores the highlight. Open **Marks** to flip to a saved passage in its original edition; **X** on a row deletes that mark. Bookmarks use verse references, not page numbers. They live alongside the cached editions in `%LOCALAPPDATA%/Passing Through/Bible` on Windows or `$XDG_DATA_HOME/Passing Through/Bible` (default `~/.local/share/Passing Through/Bible`) on Linux.
 
 While driving, sailing or flying, **M** toggles the map and **N** toggles the compass without opening the ring. Each shortcut works only if you carry that item. In the workshop, use **Tab** instead: **M** and **N** control the magnetos and slow crank.
 
@@ -175,7 +175,7 @@ Download workers decode elevation PNGs and classify ground materials from vector
 
 The 3D terrain streamer keeps decoded elevation, ground maps, building footprints, depth surveys and aerial imagery in a shared RAM cache. Moving the render window does not evict these tiles. Returning to a cached area reuses the data without another download or decode. Full local maps also supply distant building footprints.
 
-On 64-bit Windows the simulator enforces a **6 GB** limit on private committed process memory (6,000,000,000 bytes rounded down to whole pages). Startup stops if Windows cannot apply the limit. Run `CombustionEngineModel.exe --check-memory-limit` to check the assignment before opening Vulkan. Dedicated GPU memory and shared mappings are accounted for separately.
+On 64-bit Windows the simulator enforces a **6 GB** limit on private committed process memory (6,000,000,000 bytes rounded down to whole pages). Startup stops if Windows cannot apply the limit. In PowerShell, run `& ".\Passing Through.exe" --check-memory-limit` to check the assignment before opening Vulkan. Dedicated GPU memory and shared mappings are accounted for separately.
 
 The terrain streamer targets 4.8 GB to leave room for meshes, decoding and simulation. It measures private commit on Windows and uses the working set when commit data is unavailable. It normally evicts the farthest inactive tiles outside the view first. At the Windows pressure threshold it releases all inactive tiles and defers growth until headroom returns. Active tiles stay pinned. With `--debug-fps`, the `[terrain]` line reports active and retained MiB, reuses and evictions.
 
@@ -187,7 +187,7 @@ For terrain, the unit of storage is one full-resolution area: a zoom-15 elevatio
 
 Weather uses its own small store in the same directory (128 slots, up to 64 KiB of response data each). On failure, the worker keeps the last local reading or checks a matching saved snapshot within 5 km. With no usable observation the simulator starts with dry weather, 15 °C, 50% humidity, 101.325 kPa, a 2 m/s westerly breeze and 20% cloud. The World menu distinguishes live, cached, last and default readings. Offline readings are not current forecasts. The service retries every 30 s. Without shoreline data the boat holds position rather than sailing through unknown land. On known dry ground the hull rests on its colliders and can be towed, but the oars and propeller cannot generate water thrust.
 
-The database is `terrain-v1.sqlite` under `%LOCALAPPDATA%\CombustionEngineModel\Cache` on Windows, or `$XDG_CACHE_HOME/CombustionEngineModel` (default `~/.cache/CombustionEngineModel`) elsewhere. It is safe to remove the cache with the simulator closed. Run `--check-terrain-cache` to compare five Budapest areas online and after reopening a temporary cache. This diagnostic times serial retrieval and decoding, not frame rate or parallel preload time.
+The database is `terrain-v1.sqlite` under `%LOCALAPPDATA%\Passing Through\Cache` on Windows, or `$XDG_CACHE_HOME/Passing Through` (default `~/.cache/Passing Through`) elsewhere. It is safe to remove the cache with the simulator closed. Run `--check-terrain-cache` to compare five Budapest areas online and after reopening a temporary cache. This diagnostic times serial retrieval and decoding, not frame rate or parallel preload time.
 
 If the Vulkan application exits through its top-level C++ exception handler, it tries to save the time and message in `last-error.txt` in that directory. This is not a native crash dump.
 
@@ -723,6 +723,20 @@ Edit the [RML documents and RCSS styles](assets/ui/) and restart the simulator t
 
 The workshop loads tagged FBX meshes from [assets/models](assets/models). See [Editing simulator models](docs/fbx-models.md) for Blender settings, live simulation bindings, file replacement and the optional stock exporter. CMake fetches a pinned ufbx reader for Vulkan builds.
 
+## Upgrade an existing installation
+
+Before the first launch of **Passing Through**, close the previous game and run the Python 3 importer from the project root. Supply the old folder containing `bookmarks.json` or downloaded edition CSVs and the folder containing `terrain-v1.sqlite`. Replace the example paths below with those folders. Omit either option if you only have one type of data.
+
+```powershell
+py -3 tools/import_player_data.py --bible "D:\Backup\Bible" --terrain "D:\Backup\Cache"
+```
+
+```sh
+python3 tools/import_player_data.py --bible "$HOME/backup/Bible" --terrain "$HOME/backup/Cache"
+```
+
+On Windows, look under the previous game's folder in `%LOCALAPPDATA%`. On Linux, look under `$XDG_DATA_HOME` and `$XDG_CACHE_HOME` (defaults `~/.local/share` and `~/.cache`). The importer verifies each copy and keeps the originals for rollback. It skips existing destination folders to protect newer data. If a folder is skipped, back it up and move it aside before retrying.
+
 ## Build and test
 
 Use a C++23 compiler and CMake 3.20 or newer. The 3D view requires the Vulkan SDK (`glslc`) and a Vulkan driver with a queue that supports graphics, compute and presentation. CMake uses installed raylib 5.5 or downloads it. It also fetches pinned versions of RmlUi 6.1, pugixml, Boost.PFR and magic_enum. Windows uses native file dialogs; other platforms use portable-file-dialogs. On Linux, install Zenity or KDialog for the file picker. Keep the copied `engines` and `ui` directories beside the executable when moving the build. If that raylib package does not provide GLFW, install a GLFW 3.3+ CMake package. On Linux, raylib needs the X11 and OpenGL development packages; install ALSA development headers for audio. The workshop build fetches a pinned dr_mp3 decoder. Windows uses WinHTTP for live radio and the Windows SDK's WinSQLite3 for terrain caching. Other platforms require libcurl and SQLite3 development headers.
@@ -732,6 +746,8 @@ cmake -S . -B build
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
+
+The game target is `PassingThrough`. On Windows, run `Start-Predictive.cmd` or point your shortcut to `"build\Release\Passing Through.exe"`. The launcher prefers the stable build in `build\stable\Release`. The separate `Start-Route-Preview.cmd` expects `build\route-verify\Release\Passing Through-8.7.3.exe`. On Linux with a single-configuration build, run `"./build/Passing Through"`.
 
 Set `-DENGINE_VULKAN_VIEW=OFF` to build the standalone raylib dashboard instead of the fullscreen workshop. Tests cover thermodynamics, gas exchange, engine dynamics, circuit behavior, and scene data.
 

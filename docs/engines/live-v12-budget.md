@@ -82,5 +82,5 @@ ctest --test-dir build/stable -C Release --output-on-failure
 ./tests/Measure-EngineCost.ps1 -Interactive -CompareFull -FixedLive -Build build/stable
 ./tests/Measure-EngineCost.ps1 -Interactive -CompareFull -FixedLive -FixedTickUs 250 -Build build/stable
 ./tests/Measure-EngineCost.ps1 -Interactive -CompareFull -FixedLive -FixedTickUs 400 -Build build/stable
-./build/stable/Release/CombustionEngineModel.exe --engine-road-live --visible-benchmark --debug-fps
+& "./build/stable/Release/Passing Through.exe" --engine-road-live --visible-benchmark --debug-fps
 ```

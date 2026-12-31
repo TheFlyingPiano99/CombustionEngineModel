@@ -122,11 +122,11 @@ verify with `tests/Test-EngineCandidate.ps1 -Scaling` and use
 
 ```powershell
 tests/Test-EngineCandidate.ps1
-cmake --build build --config Release --target engine_replay_tests CombustionEngineModel
+cmake --build build --config Release --target engine_replay_tests PassingThrough
 ctest --test-dir build -C Release -R '^engine_replay$' --output-on-failure
 build/Release/engine_replay_tests.exe engines --mesh-waves
 build/Release/engine_replay_tests.exe engines --mesh-budget
-$app = 'build/Release/CombustionEngineModel.exe'
+$app = 'build/Release/Passing Through.exe'
 & $app --engine-flight-rig-cruise-full > build/full.csv
 & $app --engine-flight-rig-cruise > build/scaling.csv
 tests/Measure-FlightRig.ps1 -Cruise -Path build/scaling.csv -FullFloat build/full.csv

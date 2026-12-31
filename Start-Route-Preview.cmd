@@ -1,6 +1,6 @@
 @echo off
 setlocal
-set "simulator=%~dp0build\route-verify\Release\CombustionEngineModel-8.7.3.exe"
+set "simulator=%~dp0build\route-verify\Release\Passing Through-8.7.3.exe"
 if not exist "%simulator%" (
     echo Route preview missing at "%simulator%".
     pause

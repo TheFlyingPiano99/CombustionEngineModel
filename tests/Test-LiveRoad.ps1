@@ -1,7 +1,7 @@
 # Check all cold installations in a hidden Vulkan window.
 param([string]$Build = "$PSScriptRoot/../build/Release", [switch]$World, [switch]$Recovery)
 $ErrorActionPreference = 'Stop'
-$app = Join-Path $Build 'CombustionEngineModel.exe'
+$app = Join-Path $Build 'Passing Through.exe'
 if ($env:OS -eq 'Windows_NT') {
     $memory = @(& $app --check-memory-limit)
     if ($LASTEXITCODE -ne 0 -or !($memory -match '^process_limit_bytes,6000000000,committed_bytes,\d+$')) {

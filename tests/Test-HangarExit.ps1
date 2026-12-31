@@ -17,7 +17,7 @@ starts at local noon on 20 March 2026.
 param([string]$Build = "$PSScriptRoot/../build/Release", [switch]$Visible, [switch]$Validate, [switch]$FullDetail,
       [switch]$RequireTraffic)
 $ErrorActionPreference = 'Stop'
-$app = Join-Path $Build 'CombustionEngineModel.exe'
+$app = Join-Path $Build 'Passing Through.exe'
 $frames = Join-Path $Build '../hangar-exit.csv'
 $log = Join-Path $Build '../hangar-exit.err'
 $options = @('--engine-baseline', '--benchmark-audio', '--debug-fps')

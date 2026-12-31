@@ -1,4 +1,5 @@
 #include "car/frame_pacing.hpp"
+#include "common/game_identity.hpp"
 #include "car/presentation_worker.hpp"
 #include "common/frame_monitor.hpp"
 #include <cstdlib>
@@ -943,7 +944,7 @@ struct VulkanEngineView::Impl {
             host.width=mode->width;
             host.height=mode->height;
             window.reset(glfwCreateWindow(host.width,host.height,
-                                      "Combustion Engine Model",host.monitor,nullptr));
+                                      game::title,host.monitor,nullptr));
         }
         if (!window) {
             throw std::runtime_error("Could not open the Vulkan engine window");
@@ -988,7 +989,7 @@ struct VulkanEngineView::Impl {
                 }
             }
         });
-        const vk::ApplicationInfo app("Combustion Engine Model", 1, "Engine View", 1, VK_API_VERSION_1_0);
+        const vk::ApplicationInfo app(game::title, 1, "Engine View", 1, VK_API_VERSION_1_0);
         uint32_t extensionCount = 0;
         const auto extensions = glfwGetRequiredInstanceExtensions(&extensionCount);
         if (!extensions || extensionCount == 0) {
@@ -2672,20 +2673,24 @@ struct VulkanEngineView::Impl {
     }
 
     void updateTitle() {
+        const auto setTitle = [&](const std::string& details) {
+            const auto caption = std::string(game::title) + " - " + details;
+            glfwSetWindowTitle(window.get(), caption.c_str());
+        };
         if (freeCamera) {
-            glfwSetWindowTitle(window.get(), "Free camera: Click truck, boat or hangar to switch, WASD/QE move, Shift boost, RMB look, Tab inventory, O orbit, C return");
+            setTitle("Free camera: Click truck, boat or hangar to switch, WASD/QE move, Shift boost, RMB look, Tab inventory, O orbit, C return");
             return;
         }
         if(scene.truck.driving) {
             const auto title=std::string(scene.truck.spec().name)+" - P start, Q/E shift, Space parking brake, WASD drive, Tab inventory, C free camera";
-            glfwSetWindowTitle(window.get(),title.c_str());
+            setTitle(title);
             return;
         }
         if(scene.boat.aboard) {
-            glfwSetWindowTitle(window.get(),"Fishing boat - WASD throttle and steer, Tab inventory, C free camera");
+            setTitle("Fishing boat - WASD throttle and steer, Tab inventory, C free camera");
             return;
         }
-        std::string title = "Combustion Engine Model - F: camera stations, O: flow obstacle "
+        std::string title = "F: camera stations, O: flow obstacle "
                             + std::string(scene.getWing() ? "off" : "on") + ", L: smoke lines "
                             + std::string(scene.getSmokeLines() ? "off" : "on") + ", X: X-ray "
                             + std::string(scene.getXRay() ? "off" : "on") + ", C: free camera (WASD/QE, Shift, RMB)"
@@ -2697,7 +2702,7 @@ struct VulkanEngineView::Impl {
         if (!avatarError.empty()) {
             title += " - " + avatarError;
         }
-        glfwSetWindowTitle(window.get(), title.c_str());
+        setTitle(title);
     }
 
     void loadPendingAvatar() {

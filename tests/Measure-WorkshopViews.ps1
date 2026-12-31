@@ -5,8 +5,8 @@ param([string]$Build="$PSScriptRoot/../build/stable/Release",
 $ErrorActionPreference='Stop'
 if ($Name -notmatch '^[a-zA-Z0-9_-]+$') { throw 'Invalid measurement name' }
 if ($WaitForTraffic -and $CyclePanels) {throw 'Use a separate run for panel handoffs'}
-if (Get-Process CombustionEngineModel,LogonUI -ErrorAction SilentlyContinue) {throw 'Simulator or desktop busy'}
-$app=(Resolve-Path "$Build/CombustionEngineModel.exe").Path
+if (Get-Process 'Passing Through','Passing Through-*',LogonUI -ErrorAction SilentlyContinue) {throw 'Simulator or desktop busy'}
+$app=(Resolve-Path "$Build/Passing Through.exe").Path
 $base=Join-Path (Split-Path $app -Parent | Split-Path -Parent) "$Name"
 if ($CyclePanels) { $base+='-cycle' }
 if ($WaitForTraffic) { $base+='-loaded' }

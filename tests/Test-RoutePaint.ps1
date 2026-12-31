@@ -3,7 +3,7 @@ param(
     [switch]$Cases
 )
 $ErrorActionPreference='Stop'
-$app=(Resolve-Path "$Build/CombustionEngineModel.exe").Path
+$app=(Resolve-Path "$Build/Passing Through.exe").Path
 $output=Join-Path (Split-Path (Split-Path $app -Parent) -Parent) ("route-paint-"+[guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $output | Out-Null
 $compare=$env:ENGINE_TEST_WORKSHOP_COMPARE

@@ -1,4 +1,5 @@
 #include "fbx_writer.hpp"
+#include "common/game_identity.hpp"
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
@@ -110,7 +111,7 @@ void write(const std::filesystem::path& path,const Parts& parts,double metresPer
     const auto header=w.begin("FBXHeaderExtension");
     w.field("FBXHeaderVersion",1003);
     w.field("FBXVersion",7400);
-    w.field("Creator","CombustionEngineModel");
+    w.field("Creator",game::title);
     w.end(header);
     const auto settings=w.begin("GlobalSettings");
     w.field("Version",1000);

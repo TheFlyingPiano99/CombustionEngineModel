@@ -109,6 +109,6 @@ Push-Location (New-Item -ItemType Directory -Path ("build/cold-" + [guid]::NewGu
 try {
     & "$root/build/Release/engine_document_tests.exe" "$root/engines" --cold-starts
 } finally { Pop-Location }
-build/Release/CombustionEngineModel.exe --engine-baseline > build/compat-world.csv
+& "build/Release/Passing Through.exe" --engine-baseline > build/compat-world.csv
 tests/Measure-EngineBaseline.ps1 -Path build/compat-world.csv
 ```

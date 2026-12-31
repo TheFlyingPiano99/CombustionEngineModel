@@ -5,7 +5,7 @@ The scripted road route now accepts `--benchmark-audio`. It starts the applicati
 Run from the repository root in PowerShell. This opens a fullscreen window and plays the simulator through the default output device.
 
 ```powershell
-./build/stable/Release/CombustionEngineModel.exe --engine-road-live --visible-benchmark --debug-fps --benchmark-audio > build/stable/audible.csv 2> build/stable/audible.err
+& "./build/stable/Release/Passing Through.exe" --engine-road-live --visible-benchmark --debug-fps --benchmark-audio > build/stable/audible.csv 2> build/stable/audible.err
 ./tests/Measure-SceneStages.ps1 -Path build/stable/audible.csv -DisplayLog build/stable/audible.err -Vulkan
 ```
 
