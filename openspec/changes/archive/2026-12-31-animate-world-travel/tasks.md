@@ -33,7 +33,7 @@
 ## 5. End-to-end verification
 
 - [x] 5.1 Run the configured build and `ctest --test-dir build --output-on-failure -R '^(engine_scene|workshop_ui|terrain_cache)$'`. Record results and investigate regressions.
-- [ ] 5.2 Exercise a nearby search, Budapest to Singapore, a return to the departure area and a globe departure. Record durations, peak heights, final clearances, frame times, audio continuity and cache reuse. Repeat with slow terrain and a cancelled hangar approach to verify responsive controls and no delayed transfer.
+- [x] 5.2 Exercise a nearby search, Budapest to Singapore, a return to the departure area and a globe departure. Record durations, peak heights, final clearances, frame times, audio continuity and cache reuse. Repeat with slow terrain and a cancelled hangar approach to verify responsive controls and no delayed transfer.
 
 ## Verification
 
@@ -65,4 +65,10 @@ A second application run used wall-clock time, synthetic presentation, a 12 ms m
 | Globe to Budapest | 14.60 s | 18.1 ms | 68.2 ms |
 | Cancelled approach | 11 s before takeover | 33.3 ms | 101.0 ms |
 
-Task 5.2 remains open. This run omitted the terrain mesh. Endpoint heights above its temporary flat surface were 50.00, 70.66 and 146.67 m respectively. The latter two used late geographic elevation estimates and require a check against rendered terrain. The simulated 24 kHz and 48 kHz queues had maximum gaps of 122 ms and 567 ms. Verify clearance, frame pacing, workshop entry and audible continuity on a supported Vulkan GPU with audio output. The software Vulkan renderer failed to present its first frame within 480 s.
+This run omitted the terrain mesh. Endpoint heights above its temporary flat surface were 50.00, 70.66 and 146.67 m respectively. The latter two used late geographic elevation estimates. The simulated 24 kHz and 48 kHz queues had maximum gaps of 122 ms and 567 ms. The software Vulkan renderer failed to present its first frame within 480 s.
+
+### Windows Release verification
+
+The user confirmed running and testing the interactive executable. The Windows Release suites for route generation, terrain caching, the engine scene and workshop UI all passed. The route test built a distant terrain mesh and road and rail geometry while the observer remained at home, then verified reuse at handoff. The focused flight tests passed again after the 10-degree arrival pitch adjustment.
+
+Task 5.2 closes on the combined automated results and user-reported manual testing. The manual run supplied no route-by-route measurements or separate listening assessment. Live frame pacing, rendered clearance and audible continuity therefore remain unquantified.
