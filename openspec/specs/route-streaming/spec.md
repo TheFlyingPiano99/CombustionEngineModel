@@ -503,10 +503,10 @@ The player SHALL be able to edit placement parameters from every F8 inspection v
 | Short arched bridge height (clearance) | m | 1 | 8, short bridge profile |
 | Long bridge height (clearance) | m | 5 | 8, long bridge profile |
 | Minimum long bridge approach run | m | 125 | 8, long bridge profile |
-| Maximum road bridge approach slope | % | 12 | 8, road approach profile |
+| Maximum road bridge approach slope | % | 12 | 8, road approach profile. Also sizes connecting roads at step 14 |
 | Maximum railway bridge approach slope | % | 12 | 8, railway approach profile |
 | Total rectangle height centred on the ribbon | m | 3 | 9, extrusion |
-| Intersection transition distance each way | m | 8 | 14, transition fitting |
+| Intersection transition distance each way | m | 8 | 14, transition fitting. Minimum for roads rising to bridge level |
 | Corner smoothing extent | m | 2.5 for the current fillet radius | 16, growth |
 | Boundary height blending distance | m | 5 | 17, boundary elevations |
 

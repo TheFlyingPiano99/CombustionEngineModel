@@ -50,13 +50,14 @@ struct FrameConstraint {
     double distance;
     Vec position,normal;
     bool priority,rail,fixed;
+    bool shared=false,runEnd=false,bridgeApproach=false;
 };
 using Run=std::pair<double,double>;
 struct JunctionFrames {
     std::vector<FrameConstraint> frames;
     std::vector<std::vector<Run>> runs;
 };
-struct Target { double s; Vec normal; double offset; size_t component; bool locked; };
+struct Target { double s; Vec normal; double offset; size_t component; bool locked,bridgeApproach=false; };
 using Targets=std::vector<std::vector<Target>>;
 JunctionFrames junctionFrames(std::span<const Curve>,std::span<const Group>);
 Targets junctionHeights(const JunctionFrames&);
@@ -73,6 +74,7 @@ struct ContactPlan {
 };
 ContactPlan prepareContacts(std::span<const Curve>,const Ground&,double halfHeight,
                             const ContactPlan* prior=nullptr,Stage first=Stage::extrusion);
-Resolution transitions(const ContactPlan&,const Ground&,double reach,StageCounts* counts=nullptr);
+Resolution transitions(const ContactPlan&,const Ground&,double reach,StageCounts* counts=nullptr,
+                       double roadGrade=Parameters{}.roadSlope/100);
 Resolution resolve(std::span<const Curve>,const Ground&,double halfHeight=Parameters{}.height*.5,double reach=Parameters{}.transition,StageCounts* counts=nullptr);
 }

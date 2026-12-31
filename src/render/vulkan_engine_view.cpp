@@ -5500,7 +5500,7 @@ struct VulkanEngineView::Impl {
                 chromeHeight*.5/std::tan(halfFov),chromeWidth,chromeHeight};
             if(!route_inspection::statusOnly(routeView)) {
                 route_inspection::display(routeView,inspection,pose);
-                placementPanel.draw(scene,inspection.data,inspection.ready && !inspection.data);
+                placementPanel.draw(scene,inspection,routeView);
             }
             scene.drawRouteTiles(routeView,pose,&inspection);
         }

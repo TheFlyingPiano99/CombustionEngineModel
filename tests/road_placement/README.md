@@ -131,7 +131,7 @@ The **Placement** panel appears on the left in each diagnostic view except the t
 | 8 | Short bridge height 1 m and long bridge height 5 m | Refit the affected bridge profiles |
 | 8 | Short approach 32 m, long approach 125 m, road and rail slope 12% each | Fit applicable bridge profiles |
 | 9 | Total collider height 3 m (up to 1000 m) | Extrude 1.5 m along each direction of the local up-vector at the default |
-| 14 | Transition 8 m each way | Fit the intersection constraints |
+| 14 | Transition 8 m each way | Fit the intersection constraints. For ground roads rising to bridge level, extend this minimum as needed for the road approach slope. |
 | 16 | Corner radius 2.5 m | Grow the sharp union. Zero disables growth and 20 m is the upper limit |
 | 17 | Boundary blend 5 m | Assign elevations to the final loops |
 

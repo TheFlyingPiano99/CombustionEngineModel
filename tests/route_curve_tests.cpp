@@ -467,6 +467,70 @@ void grouping() {
 }
 }
 namespace {
+void staggeredLanes() {
+    // One lane crests between two level samples, opposite a flat lane.
+    std::array pair{straight({0,0},{1,0},1),straight({1,3},{0,3},1)};
+    for(auto& p:pair[0].stations) {
+        p.tangent=unit({1,0,p.distance==0?.1:-.1});
+        p.up={-p.tangent.z,0,p.tangent.x};
+    }
+    const auto crest=pair[0].at(.5).position.z;
+    const auto overlap=group(detect(pair));
+    require(overlap.size()==1 && overlap.front().shared && reconcile(pair,overlap),"parallel grades");
+    for(const auto& lane:pair)
+        require(close(lane.at(lane.length()/2).position.z,crest),"missed intermediate lane height");
+
+    // The outer lanes never touch. The centre lane overlaps both but
+    // receives samples at different stations from each pair.
+    for(int rails:{0,1,2}) for(bool reverse:{false,true}) for(double reach:{4.,8.}) {
+        auto road=straight({-22,0},{22,0},1,.71);
+        auto middle=straight({-22,3},{22,3},1.2,.93);
+        auto upper=straight({9,6},{-9,6},1.7,.57);
+        if(rails>0) upper.source.mode=Mode::rail;
+        if(rails>1) middle.source.mode=Mode::rail;
+        auto over=straight({-22,3},{22,3},9);
+        std::array lanes{road,middle,upper,over};
+        if(reverse) std::ranges::reverse(lanes);
+        const auto groups=group(detect(lanes));
+        require(groups.size()==2 && groups[0].shared && groups[1].shared &&
+                reconcile(lanes,groups,reach),"staggered shared runs");
+        if(reverse) std::ranges::reverse(lanes);
+        for(size_t i=0;i<lanes.size();++i) for(const auto& p:lanes[i].stations) {
+            const double u=std::clamp((std::abs(p.position.x)-9)/reach,0.,1.);
+            const double expected=1.2+.5*(1-u)*(1-u)*(1+2*u);
+            require(close(p.position.z,i==3?9.:expected),
+                    "parallel samples switched elevation or lost the end transition");
+        }
+    }
+}
+void bridgeJunctions() {
+    const auto flat=plane();
+    const auto check=[&](Role role,double rise,double reach,double grade,double run,bool through) {
+        auto deck=straight({-20,0},{20,0},rise);
+        for(auto& p:deck.stations) p.role=role;
+        const auto road=straight({0,-40},{0,through?40.:0.});
+        const auto plan=prepareContacts(std::array{deck,road},flat,1.5);
+        const auto net=transitions(plan,flat,reach,nullptr,grade);
+        require(!net.failure && net.contacts.size()==1,"bridge junction disconnected");
+        const auto& stations=net.curves[1].stations;
+        double peak=0;
+        for(const auto& p:stations) {
+            const double u=std::min(1.,std::abs(p.position.y)/run);
+            require(close(p.position.z,rise*(1-u)*(1-u)*(1+2*u)),"junction ramp length");
+            peak=std::max(peak,std::abs(p.tangent.z/p.tangent.y));
+        }
+        require(close(peak,1.5*rise/run),"junction ramp peak grade");
+        for(const auto& p:net.curves[0].stations)
+            require(close(p.position.z,rise),"junction displaced the upper road");
+    };
+    check(Role::deck,2,8,.12,25,false);
+    check(Role::deck,2,8,.06,40,false); // 50 m needed, only 40 m available
+    check(Role::deck,2,40,.12,40,true);
+    check(Role::deck,.32,8,.12,8,false);
+    check(Role::approach,.32,4,.06,8,true);
+    check(Role::arch,.04,.25,.12,.5,false);
+    check(Role::ground,2,8,.12,8,false);
+}
 void approaches() {
     auto a=straight({-23,0},{23,0});
     auto b=straight({15,3},{-15,3},.65);
@@ -723,7 +787,7 @@ void networkTests() {
 }
 void routeCurveTests() {
     frameRepairs();
-    alignments(); banks(); clearance(); spanTests(); profiles(); contacts(); grouping(); approaches(); turnouts();
+    alignments(); banks(); clearance(); spanTests(); profiles(); contacts(); grouping(); staggeredLanes(); bridgeJunctions(); approaches(); turnouts();
     revalidation();
     networkTests();
 }

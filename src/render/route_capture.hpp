@@ -86,6 +86,12 @@ struct Inspection {
     std::map<XY,FillTile> fill;
     std::map<XY,TileState> uploads;
     std::vector<std::shared_ptr<const Snapshot>> pins;
+    // Streamed outlines own their lines separately from the mesh snapshot.
+    std::optional<Parameters> outlineParameters;
+    const Parameters* shownParameters() const {
+        if(outlineParameters) return &*outlineParameters;
+        return data ? &data->parameters : nullptr;
+    }
     void include(const std::shared_ptr<const Snapshot>& source) {
         if(source) {
             pins.push_back(source);

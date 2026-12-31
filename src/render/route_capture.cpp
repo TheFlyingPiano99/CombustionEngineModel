@@ -997,7 +997,7 @@ void generate(Request& request,const Cache& previous,Completed& out,SolveMemory&
     cache.snapshot=result;
     // A profile setting may have no consumers here (e.g. no bridges).
     const bool routingChanged=changes.changed(Stage::routing,Stage::routing);
-    if(reuseCuts && visible && visible->product && (!routingChanged || previous.surface.resolved) && p.height==prior.height && p.transition==prior.transition &&
+    if(reuseCuts && visible && visible->product && (!routingChanged || previous.surface.resolved) && p.height==prior.height && p.sameTransitions(prior) &&
        p.corner==prior.corner && p.boundary==prior.boundary &&
        !changes.changed(Stage::extrusion,Stage::transition) && !changes.changed(Stage::sharp,Stage::details)) {
         changes.record(Stage::extrusion,Stage::transition,true);
@@ -1119,7 +1119,7 @@ void generate(Request& request,const Cache& previous,Completed& out,SolveMemory&
     RouteTimer timer;
     if(terrainCancel.stop_requested()) return;
     const bool sameNetwork=(cache.surface.resolved && cache.surface.resolved==previous.surface.resolved) ||
-        (leanCache && reuseCuts && prior.height==p.height && prior.transition==p.transition &&
+        (leanCache && reuseCuts && prior.height==p.height && p.sameTransitions(prior) &&
          !changes.changed(Stage::extrusion,Stage::transition));
     const auto* routing=sameNetwork && visible && !routingChanged
         ? visible->product.get():nullptr;
@@ -2126,6 +2126,7 @@ route_inspection::Inspection EngineScene::routeInspection(route_inspection::View
     }
     const auto* wide=(view==ri::View::volumes || view==ri::View::sharp || view==ri::View::rounded) &&
         w.wide.key.frame==key.frame && !w.wide.ready.empty()?&w.wide:nullptr;
+    ri::Inspection fallback;
     if((view==ri::View::sharp || view==ri::View::rounded) && w.streaming) {
         // A sealed local union and the surrounding clipped cells are
         // owned by the sharp worker cache, independently of mesh upload.
@@ -2137,7 +2138,11 @@ route_inspection::Inspection EngineScene::routeInspection(route_inspection::View
             ri::Inspection frame{nullptr,nullptr,{},true,&w.wide,item->key.eye};
             frame.outlines={item,&lines};
             frame.outlineRadius=item->key.radius;
-            return frame;
+            frame.outlineParameters=item->key.options;
+            if(ri::Preloads::compatible(item->key,key)) return frame;
+            // Keep the last outline during a rebuild, but let a matching
+            // worker stage or restored snapshot supersede stale settings.
+            if(!fallback.outlines) fallback=std::move(frame);
         }
     }
     if(w.job.valid() && !w.stop.stop_requested() && w.pending.covers(key) && w.pendingStages) {
@@ -2152,6 +2157,7 @@ route_inspection::Inspection EngineScene::routeInspection(route_inspection::View
     const auto candidate=routeCandidate();
     if(candidate && candidate->available(view))
         return inspect({candidate.get(),candidate->product?&candidate->product->coverage:nullptr,{},true,wide,w.published.eye});
+    if(fallback.outlines) return fallback;
     const auto* active=routeSnapshot();
     if(active && active->available(view)) return inspect({active,nullptr,{},true,wide,w.displayCentre});
     if(wide) return {nullptr,nullptr,{},true,wide};

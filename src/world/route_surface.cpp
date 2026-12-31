@@ -1165,11 +1165,11 @@ Surface buildStages(std::shared_ptr<const Alignments> elevated,const Ground& ter
     timer.lap("contacts");
     if(cancel.stop_requested()) return {};
     if(publish) publish(Stage::groups);
-    if(next.contacts==old.contacts && prior.transition==p.transition &&
+    if(next.contacts==old.contacts && p.sameTransitions(prior) &&
        !changes.changed(Stage::transition,Stage::transition)) next.resolved=old.resolved;
     changes.record(Stage::transition,bool(next.resolved));
     if(!next.resolved)
-        next.resolved=std::make_shared<const Resolution>(transitions(*next.contacts,terrain,p.transition,&out.stages));
+        next.resolved=std::make_shared<const Resolution>(transitions(*next.contacts,terrain,p.transition,&out.stages,p.roadSlope/100));
     out.network=*next.resolved;
     timer.lap("transitions");
     if(cancel.stop_requested()) return {};

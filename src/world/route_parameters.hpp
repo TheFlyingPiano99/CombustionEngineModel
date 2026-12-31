@@ -11,6 +11,9 @@ struct Parameters {
     double shortRun=32,longRun=125,roadSlope=12,railSlope=12;
     double height=3,transition=8,corner=2.5,boundary=5;
     double shortClearance=1,clearance=5;
+    bool sameTransitions(const Parameters& other) const {
+        return transition==other.transition && roadSlope==other.roadSlope;
+    }
     bool operator==(const Parameters&) const = default;
 };
 struct Control {
@@ -34,7 +37,7 @@ inline constexpr std::array<Control,13> controls{{
     {"7  Lift each way","m",&Parameters::lift,.5},
     {"8  Short approach","m",&Parameters::shortRun,1},
     {"8  Long approach","m",&Parameters::longRun,5},
-    {"8  Road approach slope","%",&Parameters::roadSlope,.5},
+    {"8/14 Road approach slope","%",&Parameters::roadSlope,.5},
     {"8  Rail approach slope","%",&Parameters::railSlope,.5},
     {"9  Total collider height","m",&Parameters::height,.1},
     {"14 Transition each way","m",&Parameters::transition,.5},

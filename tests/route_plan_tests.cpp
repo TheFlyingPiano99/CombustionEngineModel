@@ -466,6 +466,30 @@ Ground peak(double x,double y,double z) {
     }
     return ground;
 }
+void bridgeJunctionCache() {
+    const auto flat=peak(0,0,0);
+    auto deck=line({-10,0,.8},{10,0,.8},1,20);
+    for(auto& p:deck.stations) p.role=Role::deck;
+    auto curves=std::make_shared<const Alignments>(Alignments{deck,line({0,-22,0},{0,0,0},1,22)});
+    Versions versions{};
+    StageRecords records{};
+    const StageChanges changes{versions,versions,records};
+    Parameters settings;
+    SurfaceStages first,edited;
+    buildStages(curves,flat,{},settings,{},first,changes,{},nullptr,{},true);
+    settings.roadSlope=6;
+    buildStages(curves,flat,{},settings,first,edited,changes,{},nullptr,{},true);
+    check(first.contacts==edited.contacts && first.resolved && edited.resolved &&
+          !first.resolved->failure && !edited.resolved->failure,"bridge junction cache reuse");
+    const auto height=[](const SurfaceStages& stages) {
+        const auto& road=stages.resolved->curves.at(1);
+        return std::ranges::min_element(road.stations,{},[](const auto& p){
+            return std::abs(p.position.y+10);
+        })->position.z;
+    };
+    check(std::abs(height(first))<1e-7 && std::abs(height(edited)-.4)<1e-7,
+          "cached junction ignored road slope change");
+}
 void fittedContacts() {
     const auto terrain=peak(21,21,.1);
     // The same shared interval must survive levelling two opposite grades,
@@ -748,6 +772,7 @@ void routePlanTests() {
     boundaryValues();
     meshing();
     solve();
+    bridgeJunctionCache();
     fittedContacts();
     clearance();
     runningPlane();

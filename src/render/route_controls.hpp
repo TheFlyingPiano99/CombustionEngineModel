@@ -57,7 +57,18 @@ struct PlacementPanel {
         if(!invalid && (in.pressed[KEY_ENTER] || in.pressed[KEY_KP_ENTER])) commit(scene,editing,value);
         return true;
     }
-    void draw(const EngineScene& scene,const Snapshot* shown,bool terrainOnly=false) const {
+    // The streamed terrain atlas precedes all placement controls. In the
+    // diagnostic views, name the later output that can reflect each edit.
+    static const char* laterView(const Control& control,View view,bool atlas) {
+        const auto field=control.field;
+        if(field==&Parameters::boundary && view<View::fill) return leanCache?"3D":"Fill";
+        if(field==&Parameters::corner && view<View::rounded) return "Rounded";
+        if(field==&Parameters::transition && view<View::sharp) return leanCache?"Rounded":"Sharp";
+        if(field==&Parameters::height && view<View::volumes) return leanCache?"Rounded":"Volumes";
+        if(atlas) return leanCache?"Rounded":"Volumes";
+        return nullptr;
+    }
+    void draw(const EngineScene& scene,const Inspection& frame,View view) const {
         using workshop_ui::rectangle;
         using workshop_ui::text;
         constexpr Color white{238,244,249,255},muted{169,192,209,255},bg{10,19,30,235};
@@ -66,9 +77,13 @@ struct PlacementPanel {
         if(collapsed) return;
         const auto requested=scene.routeParameters();
         const auto stats=scene.routeStatistics();
-        const bool pending=!shown || requested!=shown->parameters;
-        const char* status=terrainOnly?"TERRAIN":!pending?"CURRENT":stats.deferred?"DEFERRED":stats.pending?"BUILDING":"WAITING";
-        text(status,{left+314,top+8},13,pending && !terrainOnly?hit:road);
+        const auto* shown=frame.shownParameters();
+        const bool atlas=bool(frame.curvePaint);
+        const bool pending=!shown || std::ranges::any_of(controls,[&](const Control& c){
+            return !laterView(c,view,atlas) && shown->*c.field!=requested.*c.field;
+        });
+        const char* status=atlas?"TERRAIN":!pending?"CURRENT":stats.deferred?"DEFERRED":stats.pending?"BUILDING":"WAITING";
+        text(status,{left+314,top+8},13,pending && !atlas?hit:road);
         text("STEP / PARAMETER",{left+10,top+39},12,muted);
         text("REQUESTED",{left+212,top+39},12,muted);
         text("SHOWN",{left+334,top+39},12,muted);
@@ -76,7 +91,8 @@ struct PlacementPanel {
             const auto& c=controls[i];
             const float y=first+row*i;
             const bool focus=int(i)==editing;
-            const bool changed=!shown || shown->parameters.*c.field!=requested.*c.field;
+            const auto* later=laterView(c,view,atlas);
+            const bool changed=!later && (!shown || shown->*c.field!=requested.*c.field);
             const auto value=focus?draft+"_":number(requested.*c.field);
             const auto label=std::string(c.label)+" "+c.unit;
             if(focus || i%2==0) rectangle({left+4,y,width-8,row-1},focus?Color{38,69,89,255}:Color{22,36,51,255});
@@ -84,10 +100,11 @@ struct PlacementPanel {
             text("-",{left+190,y+5},18,road);
             text(value.c_str(),{left+213,y+7},value.size()>8?10:14,int(i)==invalidRow?hit:white);
             text("+",{left+298,y+5},18,road);
-            const auto active=shown?number(shown->parameters.*c.field):"--";
+            const auto active=later?std::string(later):shown?number(shown->*c.field):"--";
             text(active.c_str(),{left+334,y+7},active.size()>8?10:14,changed?hit:muted);
         }
         const char* tip=editing>=0?"Enter applies the value. Esc cancels.":
+            view<View::fill?"View names show where to check each change.":
             "Click a value to type, or use - and + to adjust.";
         if(invalid) {
             const auto field=controls[invalidRow].field;

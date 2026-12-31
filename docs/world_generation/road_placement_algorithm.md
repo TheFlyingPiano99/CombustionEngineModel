@@ -171,14 +171,24 @@ This raising should also be done when the curve is not crossing the body of wate
 This is necessary, because later this hanging section might be connected up to another bridge making bridged cross-roads above the water.
 The ramping section leading up to an elevated road or railway section should smoothly join with the continuation of the curve on the ground level and should not go under ground.
 
-Make the minimum horizontal length of the sloped approaches configurable for short and long bridges. Also make the maximum longitudinal slope of bridge approaches configurable for roads and railways. Measure the absolute rise per horizontal distance along the curve. A 12% setting means a maximum of 0.12 m of rise per horizontal metre at the steepest point.
+**Bridge approaches.** Set the common deck height first. Size the two approaches independently along the original curve. “Short approach” and “Long approach” set minimum horizontal runs of 32 m and 125 m respectively by default. These apply to the bridge’s own profile. A separate ground road that joins the raised bridge gets its ramp in step 14.
 
-Size each side independently after establishing the common deck height. Lengthen the approach along the original curve to respect the peak slope through the smooth transition. For example, on flat ground the cubic S-curve needs at least 1.5 times the height difference divided by the maximum slope. Preserve clearance, the continuous join at each end and existing connections. A short available approach must never be a reason to discard a curve or a contact. This setting applies only to bridge approaches.
+“Road approach slope” and “Rail approach slope” both default to 12%. Measure the steepest part of the S-curve in metres of rise per horizontal metre. Allow for the original ground slope when sizing each side. Preserve clearance, smooth joins and existing connections even where there is too little space to meet the target slope.
 
+**Checking placement in F8.** The first view shows uncut centrelines before intersection fitting, with roads in cyan and railways in violet. In streamed terrain mode these lines come from the terrain paint, which precedes all placement controls. Keep them visible when the local mesh arrives. The default F8 cycle continues through rounded outlines, geometry status and GPU upload status, then returns to normal rendering at the same camera pose.
 
-Before step 9, the first F8 view shows only centrelines, with cyan roads and violet railways. Show the uncut paths from the curve worker cache on terrain. Keep them unchanged when local geometry arrives. Use the positions before intersection detection or junction adjustments. The default cycle continues with rounded outlines, geometry status and normal rendering at the same camera pose.
+Read **REQUESTED** as the current edit and **SHOWN** as the value used to build the visible result. While a replacement is pending, keep the previous outline with its own settings. Prefer a completed result that matches the current settings, including when an edit is undone. If a control affects a later stage, **SHOWN** names the view where the change can first be checked.
 
-Make each view available as its own calculation finishes. Keep the earlier results accessible while the worker computes later steps, including after switching away and back. The fill is inspectable before decorative details or GPU upload finish. Keep full placement local to the camera. Inspection alone never changes wheel support, traffic or normal mesh coverage.
+| Control | Default build | Full diagnostics |
+| --- | --- | --- |
+| Bank, terrain lift, bridge heights and approaches, total collider height | Rounded | Volumes |
+| Transition each way | Rounded | Sharp |
+| Corner radius | Rounded | Rounded |
+| Boundary blend | 3D | Fill |
+
+A parameter can change without visibly moving the outline. For example, a slope limit that already allows the minimum run leaves that run unchanged. “Road approach slope” affects both the bridge profile in step 8 and the connecting road in step 14. When only the latter changes, inspect the fitted outline or 3D road. Reuse unchanged contact detections, but recalculate transitions when either the road slope or the transition distance changes.
+
+Make each view available as its own calculation finishes. Keep the earlier results accessible while the worker computes later steps, including after switching away and back. In full diagnostics, the fill is inspectable before decorative details or GPU upload finish. Keep full placement local to the camera. Inspection alone never changes wheel support, traffic or normal mesh coverage.
 
 9. Extrude the curve into a 3D collider with rectangular circumsection.
 Centre the railway rectangle on the rail-head plane. Apply the 210 mm allowance before searching for intersections and only once.
@@ -201,39 +211,53 @@ Use a spatial hash for every intersection sweep. Project the full bounds of each
 Keep the original intersection records available for the tested-volume view. Grouping and fitting may change how a contact is represented. A change in the measured extent, number of section pairs or classification must never erase the original detection, discard either curve or cancel pavement generation. Do not use a later overlap caused by fitting or rounding to create a connection that was absent at the intersection step.
 
 
-11. Identify intersecting sections
-When there are multiple subsequent intersecting sections along two geometries, this should be treated as the geometries are actually lanes of the same wide pathway.
-Keep the full shared interval however short it is. Changing the elevation or bank must not turn a shared interval into a point just because its measured length changed.
-Nevertheless the road paintings should stay on bot lanes as if the roads where only single lane.
+11. Identify shared intervals between lanes.
 
+Where consecutive sections of two ribbons intersect, keep the entire shared interval on both curves, however short. Preserve each lane’s markings. Changes in elevation or bank during fitting must never collapse a shared interval into a single point.
 
-12. Twisting the intersecting parts to enforce smoothness
-For each intersection, the up-vector of the two participating points should be the same. This shared vector value should be obtained as normalised average between the two original up-vectors. At road-railway intersections the railway-curve's up-vector should remain unchanged and the road-curve's up-vector should get the railway's up-vector as it railway smoothness has a bigger priority.
+**Sample both lanes.** A station is a sample at a distance along a curve. Include both ends of the overlap and every original station inside it from either lane. Map each sample to the same fraction of the other lane’s overlap, reversing the correspondence for lanes that run in opposite directions.
 
+A crest or dip can lie between two stations of equal height. For each original curve segment, estimate the vertical departure of its cubic midpoint from the straight grade as `abs(tangentZ₁ − tangentZ₂) × segmentLength / 8`. At 1 mm or more, also sample the midpoint of the part inside the overlap and its counterpart on the other lane. Make this decision once from the original geometry. The threshold controls extra sampling only. It never filters a contact.
 
-13. The elevation of the intersecting segments (the multi-lane case) should be brought to the same level, so there is no jump between them.
-This should be achieved by resizing the lower-positioned curve so that it is in the same virtual 2D surface with the other curve where we assume that in distances comparable to the distance between the two curves the 2D surface can be aproximated to have 0 curvature. We say that the normal vector of this 2D surface is the same as the (now unified) up-vector of the two curves.
+12. Determine a shared up-vector at each contact.
 
+A jagged bridge edge can arise when neighbouring lanes have different sample spacing. For example, A overlaps B and B overlaps C. If alternating samples on B use only A or only C, the fitted height can jump between two planes. At each sample, follow all confirmed overlaps that contain that station. Evaluate each participating lane once, even when the overlaps form a cycle. These extra evaluations contribute to the plane without adding duplicate stations or creating a direct A–C traffic connection. A separate deck passing overhead stays independent.
 
-14. Railway points
-For intersections between curves associated with railways, the end of the curve (which is near it's end and not being continued in both directions), should get the same tangent direction at it's ending as the other curve's tangent at the point of intersection. And it's ending should snap to the intersection point along the continuous curve.
+Normalise the sum of the participating up-vectors. Where railways are present, use only their up-vectors and preserve a lone through track’s orientation and height. If the resulting plane has no usable vertical component in its normal, keep the contact and use a level plane.
 
+13. Level the intersecting lanes on the shared plane.
 
-14. Smooth out the transition to the modified up-vectors along the curves
-Spreading from the points participating in intersections with the now modified up-vector, make a smooth interpolation along the curves.
-Set “Transition each way” to 8 metres by default, measured along the curve in each direction. Terrain lift and boundary blending retain their independent 5 metre defaults.
-For the segment-intersections only in on the two sides of the segment and not inside the segment.
-This smoothing should make the up-vector change smoothly even when this requires the altering of positions along the curve.
+For the shared unit normal `n`, choose the largest value of `dot(n, position)` among the participating roads, or among the railways alone where they have priority. Move each adjustable centreline vertically onto that plane. This preserves the cross-slope, so two lanes can meet smoothly at their edges even when their centreline heights differ.
+
+**Staggered ends.** If C ends while A and B continue together, an immediate switch to the A–B plane can leave a step across both lanes. Carry the ending plane into the continuing samples and ease its influence to zero over “Transition each way” using the cubic blend in step 14. Shift the continuing plane as a unit. Give railways priority and, for roads alone, carry over only an upward correction from the wider overlap. The result should be independent of lane order and sampling direction.
+
+14. Fit junctions and smooth the approaches.
+
+**Railway points.** Where a branch ends at a through track, snap its end to the intersection and align its tangent with the through track.
+
+**Ordinary junctions.** Where both roads follow the ground, blend the height and up-vector corrections over “Transition each way”, measured along each road in both directions. The default is 8 m. Keep every contact exact where several transitions overlap. For a shared interval, blend back to the original curve outside its ends. Terrain lift and boundary blending have separate 5 m defaults.
+
+**Ground road joining a raised bridge.** Once step 10 has established a contact, check whether a ground road must rise to meet a deck, arch or bridge approach. Measure the rise from the original road to the final shared plane at the junction. Use “Transition each way” as the **minimum** run on the connecting road. Extend it where needed for “Road approach slope”. Leave the bridge’s own approach lengths under step 8.
+
+For an isolated junction on level ground with enough room, the cubic blend `3t² − 2t³` has its steepest point halfway along the ramp. Here `t` runs from 0 at the foot to 1 at the junction. The peak derivative is 1.5, so the required horizontal run on each side is `max(transition distance, 1.5 × rise / grade)`. Express the grade as a fraction, for example 0.12 for 12%.
+
+| Rise | Transition each way | Road approach slope | Run per side |
+| ---: | ---: | ---: | ---: |
+| 0.32 m | 8 m | 12% | 8 m |
+| 2 m | 8 m | 12% | 25 m |
+| 2 m | 40 m | 12% | 40 m |
+
+On an open road, walk outwards separately in each available direction, allowing for the original ground profile as in step 8. If the ground road ends at the junction, only its approaching side needs a ramp. If the road is too short, keep the connection even if the resulting grade exceeds the target. On a closed road, wrap across the seam and limit the adaptive extension to half a lap. Include quarter points along the ramp so even a short transition is sampled between widely spaced stations.
 
 Check the full width again wherever a bridge profile, turnout or approach has changed the ribbon. Collect the required lifts at the affected cross-sections and apply their maximum once. A road-only junction can rise together. An isolated approach can rise even if it has no intersection to fit.
 
 At a banked railway the road can extend well beyond the rails. Extending the rail plane all the way to the road edge can put that edge below the ground. Keep the railway height and bank, then lift the exposed road boundary in step 17 and the free pavement between the boundary and the rails in step 17a. Check the finished triangles against the original terrain. Keep the original tested rectangles visible in F8 and continue through both outlines and the triangulated fill.
 
+**Checks in F8.** On Petőfi Bridge in Budapest and on Quaibrücke in Zürich, follow the outer edge through changes in lane count. Look for alternating heights between samples and abrupt steps where a lane ends. Compare the rounded outline with the finished 3D surface to distinguish a lane levelling problem from a spike introduced during triangulation.
 
-14. Build simplified trafic network from the curves and intersections.
-Based on the curves and their intersections a simplified representation should be built, which only stores connections between two intersections and path-segment lengths.
-It doens't care about the shape of the curves nor the up-vectors associated with it.
-This simplified version could be used by the trafic system for route planning.
+For a junction like the one near the Budaörs hangar, follow the side road from ground level to the raised crossing. Check that the road stays connected when the slope limit is reduced. Where there is room and the slope limit controls the run, the ramp should begin farther from the junction.
+
+**Traffic network.** Build the simplified routing graph from the confirmed intersections and the lengths of the connecting path segments. Keep the extra samples used for lane levelling and ramp fitting out of the junction list.
 
 15. Create the topdown merged 2D outlines
 For the railway embankment and the roadbodies a continuous 2D outlined should be formed. This should only connect previously intersecting ribbons.

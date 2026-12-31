@@ -60,10 +60,16 @@ The configured rectangle height SHALL be the only allowance for elevation differ
 ### Requirement: Reconcile intersecting approaches
 At a contact the participating curves SHALL share the normalized average of their original up-vectors. The railway frame and elevation SHALL take priority at a road and rail crossing. Transitions SHALL be continuous along the curves, with configurable reach initially 8 m in both directions.
 
+#### Scenario: A ground road rises to meet a bridge
+- **WHEN** a ground road must rise to meet a bridge deck, arch or approach
+- **THEN** each side of the connecting road uses the configured transition distance as a minimum and extends as needed for the road approach slope where space permits
+- **AND** a 2 m rise on level ground with 12% road approach slope and 8 m transition uses a 25 m cubic ramp
+- **AND** a short approach retains its connection even when the target slope cannot be met
+
 #### Scenario: Several streets meet within the transition distance
 - **WHEN** three or more approaches have overlapping correction ranges
 - **THEN** all participating constraints contribute and reversing input order preserves the resolved approaches
-- **AND** up-vectors remain perpendicular to the resolved tangents and each isolated correction reaches zero at its configured distance
+- **AND** up-vectors remain perpendicular to the resolved tangents and each isolated correction reaches zero at the end of its transition
 
 #### Scenario: A banked track crosses a road
 - **WHEN** a road meets the track at grade

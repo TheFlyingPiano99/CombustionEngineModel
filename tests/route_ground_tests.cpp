@@ -1383,6 +1383,12 @@ void liveInspection() {
         throw std::runtime_error("stale route job published or duplicate request scheduled");
     // Exercise the real F8 panel and worker without moving the observer.
     PlacementPanel panel;
+    for(const auto& control:controls) {
+        if(!panel.laterView(control,View::curves,true) ||
+           bool(panel.laterView(control,View::rounded,false))!=(control.field==&Parameters::boundary) ||
+           panel.laterView(control,View::fill,false))
+            throw std::runtime_error("wrong F8 view for "+std::string(control.label));
+    }
     auto press=[&](size_t row,float x) {
         workshop_ui::Input click;
         click.clicked[0]=true;
@@ -1474,7 +1480,7 @@ void liveInspection() {
             canvas.start(1280,800);
             display(mode,edited.get(),camera);
             const auto size=canvas.vertices.size();
-            panel.draw(*scene,edited.get());
+            panel.draw(*scene,Inspection{edited.get()},mode);
             if(!size || canvas.vertices.size()<=size) throw std::runtime_error("F8 panel or geometry missing");
         }
         compareClean(edited);
@@ -1981,6 +1987,18 @@ void liveInspection() {
         throw std::runtime_error("750 m normal publication or wheel support failed");
     scene->inspectRoutes(true);
     checkFrame(wide);
+    {
+        const auto shown=scene->routeInspection(View::rounded);
+        const auto settings=scene->routeParameters();
+        if(!shown.outlines || !shown.shownParameters() || *shown.shownParameters()!=settings)
+            throw std::runtime_error("streamed outline lost its placement settings");
+        press(9,300);
+        const auto pending=scene->routeInspection(View::rounded);
+        if(scene->routeParameters()==settings || pending.outlines!=shown.outlines ||
+           !pending.shownParameters() || *pending.shownParameters()!=settings)
+            throw std::runtime_error("pending corner edit relabelled the cached outline");
+        scene->setRouteParameters(settings);
+    }
 #ifdef ENGINE_ROUTE_PREVIEW
     // Both remote cells must reach sharp while the camera remains still
     // and inspection is disabled. Neither may publish a mesh or traffic.

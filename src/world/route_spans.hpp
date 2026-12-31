@@ -40,6 +40,8 @@ struct Crossing {
     std::vector<Deck> decks;
     std::vector<Interval> intervals;
 };
+// Return a station on the original curve. Minimum run is horizontal, slope is rise/run.
+double approachFoot(const Curve&,double station,int direction,double height,double minimum,double slope);
 Crossing plan(Curve curve,std::span<const Span> intervals,BridgeSettings settings={});
 bool elevate(std::span<Crossing> crossings,const Ground& ground,BridgeSettings settings={});
 }

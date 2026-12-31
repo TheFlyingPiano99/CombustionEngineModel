@@ -109,10 +109,9 @@ std::vector<Span> spans(const Curve& c,std::span<const WaterBody> water,std::spa
     return result;
 }
 
-namespace {
 // The curve is parameterised by 3D distance. Size ramps in horizontal
-// metres, walking outwards once from each end of the final deck.
-double foot(const Curve& c,double s,int direction,double height,double minimum,double limit) {
+// metres, walking outwards once from the elevated contact.
+double approachFoot(const Curve& c,double s,int direction,double height,double minimum,double limit) {
     auto a=c.at(s);
     auto it=std::ranges::lower_bound(c.stations,s,{},&Station::distance);
     if(direction>0 && it!=c.stations.end() && it->distance==s) ++it;
@@ -139,11 +138,13 @@ double foot(const Curve& c,double s,int direction,double height,double minimum,d
     }
     return direction>0 ? c.length() : 0.;
 }
+
+namespace {
 void sizeApproaches(Deck& d,const Curve& c,const BridgeSettings& cfg) {
     const double minimum=d.span.arched ? cfg.shortApproach : cfg.approach;
     const double slope=c.source.mode==Mode::rail ? cfg.railApproachSlope.value_or(cfg.maxApproachSlope) : cfg.maxApproachSlope;
-    d.start=foot(c,d.span.from,-1,d.height,minimum,slope);
-    d.end=foot(c,d.span.to,1,d.height,minimum,slope);
+    d.start=approachFoot(c,d.span.from,-1,d.height,minimum,slope);
+    d.end=approachFoot(c,d.span.to,1,d.height,minimum,slope);
 }
 }
 

@@ -1,5 +1,6 @@
 #include "world/route_contacts.hpp"
 #include "world/route_spatial.hpp"
+#include "world/route_spans.hpp"
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
@@ -395,34 +396,62 @@ struct Tie {
     double distance;
     Station frame;
     size_t parent;
+    bool shared=false,runEnd=false;
 };
 struct LiftNode {
     size_t component=SIZE_MAX;
     bool locked=false;
     double lift=0;
 };
-void applyTargets(Curve& curve,std::vector<Target>& targets,double reach,const std::vector<Run>& runs,
-                  std::vector<LiftNode>& nodes) {
-    if(targets.empty()) return;
+void applyTargets(Curve& curve,std::span<const Target> constraints,double reach,double roadGrade,
+                  const std::vector<Run>& runs,std::vector<LiftNode>& nodes) {
+    if(constraints.empty()) return;
     const auto total=curve.length();
-    if(curve.closed) {
-        const auto count=targets.size();
-        for(size_t i=0;i<count;++i) {
-            auto t=targets[i];
-            if(t.s<=reach) {auto copy=t; copy.s+=total; targets.push_back(copy);}
-            if(t.s>=total-reach) {auto copy=t; copy.s-=total; targets.push_back(copy);}
-        }
-    }
-    std::ranges::sort(targets,{},&Target::s);
-    std::vector<double> knots;
-    for(const auto& p:curve.stations) knots.push_back(p.distance);
     auto interior=[&](double s) {
         return std::ranges::any_of(runs,[&](auto r){return s>r.first+1e-8 && s<r.second-1e-8;});
     };
+    struct Blend : Target { double before,after; };
+    std::vector<Blend> targets;
+    targets.reserve(constraints.size());
+    std::vector<double> knots;
+    for(const auto& p:curve.stations) knots.push_back(p.distance);
+    double search=reach;
+    for(const auto& t:constraints) {
+        Blend blend{t,reach,reach};
+        // Only the ground road needs a new ramp. Size each side from
+        // the final shared plane, keeping the configured reach as a minimum.
+        if(t.bridgeApproach && !interior(t.s)) {
+            const auto pos=curve.at(t.s).position;
+            const double rise=(t.offset-dot(t.normal,pos))/t.normal.z;
+            if(rise>1e-8) {
+                if(curve.closed) {
+                    // Limit extra reach to half a lap across the seam.
+                    blend.before=blend.after=std::max(reach,std::min(total*.5,1.5*rise/roadGrade));
+                } else {
+                    blend.before=std::max(reach,t.s-approachFoot(curve,t.s,-1,pos.z+rise,reach,roadGrade));
+                    blend.after=std::max(reach,approachFoot(curve,t.s,1,pos.z+rise,reach,roadGrade)-t.s);
+                }
+                search=std::max({search,blend.before,blend.after});
+            }
+        }
+        targets.push_back(blend);
+        if(curve.closed) {
+            if(t.s<=blend.before) {auto copy=blend; copy.s+=total; targets.push_back(copy);}
+            if(t.s>=total-blend.after) {auto copy=blend; copy.s-=total; targets.push_back(copy);}
+        }
+    }
+    std::ranges::sort(targets,{},&Target::s);
     for(const auto& t:targets) {
         if(t.s>=0 && t.s<=total) knots.push_back(t.s);
         if(interior(t.s)) continue;
-        for(double s:{t.s-reach,t.s+reach}) if(s>=0 && s<=total && !interior(s)) knots.push_back(s);
+        for(double run:{-t.before,t.after}) {
+            // Keep short ramps visible even between existing stations.
+            const int steps=t.bridgeApproach ? 4 : 1;
+            for(int i=1;i<=steps;++i) {
+                const double s=t.s+run*i/steps;
+                if(s>=0 && s<=total && !interior(s)) knots.push_back(s);
+            }
+        }
     }
     std::ranges::sort(knots);
     std::vector<Station> fitted;
@@ -433,14 +462,15 @@ void applyTargets(Curve& curve,std::vector<Target>& targets,double reach,const s
         auto p=curve.at(s);
         auto& node=nodes.emplace_back();
         const auto source=p;
-        const auto first=std::ranges::lower_bound(targets,s-reach,{},&Target::s);
+        const auto first=std::ranges::lower_bound(targets,s-search,{},&Target::s);
         // An inverse-square partition with a compact cubic kernel keeps
         // all neighbouring constraints while interpolating each exactly.
         double weights=1,z=source.position.z,dz=source.tangent.z,dWeight=0;
         bool fixed=false;
         Vec n=source.up;
-        for(auto hit=first;hit!=targets.end() && hit->s<=s+reach;++hit) {
-            const double t=std::abs(hit->s-s)/reach;
+        for(auto hit=first;hit!=targets.end() && hit->s<=s+search;++hit) {
+            const double radius=s<hit->s ? hit->before : hit->after;
+            const double t=std::abs(hit->s-s)/radius;
             if(t>=1) continue;
             if(t>=1e-9 && interior(hit->s)) continue;
             const auto up=hit->normal;
@@ -456,7 +486,7 @@ void applyTargets(Curve& curve,std::vector<Target>& targets,double reach,const s
             }
             const double alpha=(1-t)*(1-t)*(1+2*t);
             const double weight=alpha/(t*t*(3-2*t));
-            const double derivative=(s<hit->s ? 1 : -1)*6*t*(1-t)*(1+weight)*(1+weight)/reach;
+            const double derivative=(s<hit->s ? 1 : -1)*6*t*(1-t)*(1+weight)*(1+weight)/radius;
             const double grade=-(up.x*source.tangent.x+up.y*source.tangent.y)/up.z;
             dz+=weight*grade+derivative*planeZ;
             dWeight+=derivative;
@@ -481,6 +511,8 @@ void applyTargets(Curve& curve,std::vector<Target>& targets,double reach,const s
 }
 
 JunctionFrames junctionFrames(std::span<const Curve> curves,std::span<const Group> groups) {
+    struct Link {size_t other; double from,to,start,end;};
+    std::vector<std::vector<Link>> links(curves.size());
     std::vector<Tie> ties;
     std::vector<std::vector<Run>> runs(curves.size());
     std::map<std::pair<size_t,long long>,size_t> indices;
@@ -501,19 +533,39 @@ JunctionFrames junctionFrames(std::span<const Curve> curves,std::span<const Grou
             const auto i=knot(g.a,std::lerp(g.fromA,g.toA,t));
             const auto j=knot(g.b,std::lerp(g.fromB,g.toB,t));
             ties[root(i)].parent=root(j);
+            if(g.shared) {
+                ties[i].shared=ties[j].shared=true;
+                if(t==0 || t==1) ties[i].runEnd=ties[j].runEnd=true;
+            }
         };
         add(0);
         if(!g.shared) continue;
-        runs[g.a].push_back(std::minmax(g.fromA,g.toA));
-        runs[g.b].push_back(std::minmax(g.fromB,g.toB));
+        links[g.a].push_back({g.b,g.fromA,g.toA,g.fromB,g.toB});
+        links[g.b].push_back({g.a,g.fromB,g.toB,g.fromA,g.toA});
+        // Only a second rail can constrain a rail. A road continuing
+        // alongside it must not suppress the rail's transition at the end.
+        const bool railA=curves[g.a].source.mode==Mode::rail;
+        const bool railB=curves[g.b].source.mode==Mode::rail;
+        if(!railA || railB) runs[g.a].push_back(std::minmax(g.fromA,g.toA));
+        if(!railB || railA) runs[g.b].push_back(std::minmax(g.fromB,g.toB));
         add(1);
         // Bind every original station on either traversal to the other.
-        // Falloff belongs only to the exterior of this interval.
+        // A Hermite crest can sit between two equal-height stations.
+        // Sample it on both lanes when the midpoint departs from the
+        // linear grade by at least 1 mm. Straight grades need no new knots.
         const auto sample=[&](size_t curve,double from,double to) {
             const auto& list=curves[curve].stations;
-            auto i=std::ranges::upper_bound(list,std::min(from,to),{},&Station::distance);
-            for(;i!=list.end() && i->distance<std::max(from,to);++i)
-                add((i->distance-from)/(to-from));
+            const auto [lo,hi]=std::minmax(from,to);
+            auto i=std::ranges::upper_bound(list,lo,{},&Station::distance);
+            for(;i!=list.end() && i[-1].distance<hi;++i) {
+                const auto& prev=i[-1];
+                const double ds=i->distance-prev.distance;
+                if(std::abs(prev.tangent.z-i->tangent.z)*ds/8>=.001) {
+                    const double mid=.5*(std::max(lo,prev.distance)+std::min(hi,i->distance));
+                    add((mid-from)/(to-from));
+                }
+                if(i->distance<hi) add((i->distance-from)/(to-from));
+            }
         };
         sample(g.a,g.fromA,g.toA);
         sample(g.b,g.fromB,g.toB);
@@ -521,20 +573,49 @@ JunctionFrames junctionFrames(std::span<const Curve> curves,std::span<const Grou
     std::map<size_t,std::vector<size_t>> components;
     for(size_t i=0;i<ties.size();++i) components[root(i)].push_back(i);
     JunctionFrames result{{},std::move(runs)};
+    std::vector<size_t> seen(curves.size(),SIZE_MAX);
+    const auto original=ties.size();
     for(auto& [key,items]:components) {
+        // A station introduced by one pair may lie between the other
+        // pair's samples. Follow confirmed overlaps at this station,
+        // visiting each lane once even if the overlap graph has cycles.
         const auto rail=[&](size_t i){return curves[ties[i].route].source.mode==Mode::rail;};
+        // A sample reached through a road cannot move a through rail.
+        const auto railCount=std::ranges::count_if(items,rail);
+        for(auto id:items) seen[ties[id].route]=key;
+        for(size_t j=0;j<items.size();++j) {
+            const auto id=items[j];
+            if(!ties[id].shared) continue;
+            const double s=ties[id].distance;
+            for(const auto& link:links[ties[id].route]) {
+                if(seen[link.other]==key || s<std::min(link.from,link.to) ||
+                   s>std::max(link.from,link.to) || link.to==link.from) continue;
+                const double t=(s-link.from)/(link.to-link.from);
+                const double d=std::lerp(link.start,link.end,t);
+                seen[link.other]=key;
+                items.push_back(ties.size());
+                ties.push_back({link.other,d,curves[link.other].at(d),key,true});
+            }
+        }
         const bool priority=std::ranges::any_of(items,rail);
+        const bool elevated=std::ranges::any_of(items,[&](size_t i){
+            return ties[i].frame.role!=Role::ground;
+        });
         Vec sum{};
         for(auto i:items) if(!priority || rail(i)) sum=sum+ties[i].frame.up;
         // Interpolated contact stations can land on a vertical tangent.
         // Keep the tie and use a level plane when its slope is undefined.
         const auto averaged=unit(sum);
         const auto n=averaged.z>1e-5?averaged:Vec{0,0,1};
-        const auto railCount=std::ranges::count_if(items,rail);
         for(auto i:items) {
             const auto& t=ties[i];
-            result.frames.push_back({t.route,key,t.distance,t.frame.position,n,priority,rail(i),rail(i) && railCount==1});
+            // Extra samples vote on the plane without inserting a
+            // duplicate knot or authorizing another route connection.
+            const bool fixed=i>=original || (rail(i) && railCount==1);
+            result.frames.push_back({t.route,key,t.distance,t.frame.position,n,priority,rail(i),fixed,
+                                     t.shared,t.runEnd,elevated && !rail(i) && t.frame.role==Role::ground});
         }
+        ties.resize(original);
     }
     return result;
 }
@@ -545,13 +626,59 @@ Targets junctionHeights(const JunctionFrames& junction) {
         offsets[t.component]=std::max(offsets[t.component],dot(t.normal,t.position));
     Targets targets(junction.runs.size());
     for(const auto& t:junction.frames) if(!t.fixed)
-        targets[t.route].push_back({t.distance,t.normal,offsets[t.component],t.component,t.priority});
+        targets[t.route].push_back({t.distance,t.normal,offsets[t.component],t.component,t.priority,t.bridgeApproach});
     return targets;
 }
 
+// A continuing pair still has exact constraints just beyond the end of
+// a third lane. Carry the ending plane into those samples over the same
+// cubic transition as an isolated approach. Shift each plane as a unit.
+static void easeSharedEnds(const JunctionFrames& junction,Targets& targets,double reach) {
+    struct Plane {
+        const Target* target=nullptr;
+        unsigned rails=0,roads=0;
+        double distance=std::numeric_limits<double>::infinity(),shift=0;
+    };
+    std::vector<Plane> planes(junction.frames.size());
+    for(const auto& row:targets) for(const auto& t:row) planes[t.component].target=&t;
+    std::vector<std::vector<const FrameConstraint*>> ends(targets.size());
+    for(const auto& f:junction.frames) {
+        auto& p=planes[f.component];
+        if(f.rail) ++p.rails;
+        else ++p.roads;
+        if(f.runEnd && !f.fixed) ends[f.route].push_back(&f);
+    }
+    for(const auto& f:junction.frames) {
+        if(!f.shared) continue;
+        auto& p=planes[f.component];
+        if(!p.target) continue;
+        for(const auto* end:ends[f.route]) {
+            const auto& q=planes[end->component];
+            // A rail plane takes priority. Among road-only samples,
+            // ease back from the wider overlap without lowering a lane.
+            const bool moreRoads=!p.rails && !q.rails && q.roads>p.roads;
+            if(!q.target || (q.rails<=p.rails && !moreRoads)) continue;
+            const double d=std::abs(f.distance-end->distance);
+            if(d>=reach || d>p.distance) continue;
+            const auto lift=[&](const Target& t){
+                return (t.offset-dot(t.normal,f.position))/t.normal.z;
+            };
+            const double delta=lift(*q.target)-lift(*p.target);
+            if(!q.rails && delta<=0) continue;
+            const double u=d/reach;
+            const double shift=delta*f.normal.z*(1-u)*(1-u)*(1+2*u);
+            if(d==p.distance && shift<p.shift) continue;
+            p.shift=shift;
+            p.distance=d;
+        }
+    }
+    for(auto& row:targets) for(auto& t:row) t.offset+=planes[t.component].shift;
+}
+
 static void fitPlanes(std::span<Curve> curves,const JunctionFrames& junction,Targets constraints,
-                      double reach,const Ground* ground) {
+                      double reach,const Ground* ground,double roadGrade) {
     const auto& runs=junction.runs;
+    easeSharedEnds(junction,constraints,reach);
     // Record the actual fitted knot for each shared plane. Its distance
     // can differ from the source station once a grade has changed.
     std::vector<std::vector<LiftNode>> nodes(curves.size());
@@ -574,7 +701,7 @@ static void fitPlanes(std::span<Curve> curves,const JunctionFrames& junction,Tar
     for(size_t i=0;i<curves.size();++i) {
         auto& curve=curves[i];
         auto& row=nodes[i];
-        applyTargets(curve,constraints[i],reach,runs[i],row);
+        applyTargets(curve,constraints[i],reach,roadGrade,runs[i],row);
         if(!ground) continue;
         const auto check=inspect(curve,*ground);
         if(check.clips.empty()) continue;
@@ -640,7 +767,7 @@ static void fitPlanes(std::span<Curve> curves,const JunctionFrames& junction,Tar
 bool reconcile(std::span<Curve> curves,std::span<const Group> groups,double reach) {
     if(!(reach>0 && std::isfinite(reach))) return false;
     auto frames=junctionFrames(curves,groups);
-    fitPlanes(curves,frames,junctionHeights(frames),reach,nullptr);
+    fitPlanes(curves,frames,junctionHeights(frames),reach,nullptr,Parameters{}.roadSlope/100);
     return true;
 }
 
@@ -834,7 +961,7 @@ ContactPlan prepareContacts(std::span<const Curve> input,const Ground& ground,do
         if(auto error=checkGround(c,ground)) {out.failure=error; return out;}
     }
     if(!(halfHeight>0 && std::isfinite(halfHeight))) {
-        out.failure=Failure{{},{},"invalid transition length or collision height"};
+        out.failure=Failure{{},{},"invalid collision height"};
         return out;
     }
     out.tested.halfHeight=halfHeight;
@@ -863,12 +990,12 @@ ContactPlan prepareContacts(std::span<const Curve> input,const Ground& ground,do
     return out;
 }
 
-Resolution transitions(const ContactPlan& plan,const Ground& ground,double reach,StageCounts* counts) {
+Resolution transitions(const ContactPlan& plan,const Ground& ground,double reach,StageCounts* counts,double roadGrade) {
     Resolution out;
     out.tested=plan.tested;
     if(plan.failure) {out.failure=plan.failure;return out;}
-    if(!(reach>0 && std::isfinite(reach))) {
-        out.failure=Failure{{},{},"invalid transition length or collision height"};
+    if(!(reach>0 && std::isfinite(reach) && roadGrade>0 && std::isfinite(roadGrade))) {
+        out.failure=Failure{{},{},"invalid transition length or road grade"};
         return out;
     }
     const double halfHeight=plan.tested.halfHeight;
@@ -877,7 +1004,7 @@ Resolution transitions(const ContactPlan& plan,const Ground& ground,double reach
     auto candidate=input;
     auto turnouts=plan.turnouts;
     if(counts) ++counts->contactFits;
-    fitPlanes(candidate,plan.frames,plan.heights,reach,&ground);
+    fitPlanes(candidate,plan.frames,plan.heights,reach,&ground,roadGrade);
     for(const auto& c:candidate) if(auto error=checkGround(c,ground)) {
         out.failure=error;
         return out;
