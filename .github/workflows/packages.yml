@@ -6,12 +6,22 @@ on:
         description: Numeric release version (major.minor.patch)
         required: true
         default: '0.1.0'
+      sign_windows:
+        description: Request SignPath Foundation signatures for the Windows app and installer
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   package:
+    permissions:
+      contents: read
+      actions: read
+    environment:
+      name: ${{ matrix.host.name == 'windows' && inputs.sign_windows && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && 'windows-signing' || 'packaging' }}
+      deployment: false
     strategy:
       fail-fast: false
       matrix:
@@ -26,6 +36,12 @@ jobs:
     env:
       VERSION: ${{ inputs.version }}
     steps:
+      - name: Require the default branch for signing
+        if: inputs.sign_windows && github.ref != format('refs/heads/{0}', github.event.repository.default_branch)
+        shell: bash
+        run: |
+          echo "::error::Signed Windows builds must run on the default branch."
+          exit 1
       - name: Debian and Ubuntu dependencies
         if: startsWith(matrix.host.name, 'debian') || startsWith(matrix.host.name, 'ubuntu')
         run: |
@@ -40,7 +56,9 @@ jobs:
           dnf install -y file git cmake ninja-build gcc-c++ libatomic rpm-build alsa-lib-devel libX11-devel \
             libXrandr-devel libXinerama-devel libXcursor-devel libXi-devel \
             vulkan-loader-devel glslc libcurl-devel sqlite-devel
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: Windows dependencies
         if: runner.os == 'Windows'
         shell: pwsh
@@ -67,14 +85,37 @@ jobs:
           args=(-G Ninja)
           if [ "$RUNNER_OS" = Windows ]; then args=(-G "Visual Studio 17 2022" -A x64); fi
           cmake -S . -B build "${args[@]}" -DCMAKE_BUILD_TYPE=Release -DENGINE_VERSION="$VERSION"
-      - name: Build, test the installation and package
+      - name: Build and test the installation
         shell: bash
         run: |
           targets=(CombustionEngineModel release_data_tests fbx_model_tests rml_ui_tests)
           cmake --build build --config Release --target "${targets[@]}" --parallel 2
           ctest --test-dir build -C Release -R "^(release_install|release_upgrade|fbx_models|rml_ui)$" --no-tests=error --output-on-failure
-          cd build
+      - name: Sign the Windows application before packaging
+        if: runner.os == 'Windows' && inputs.sign_windows
+        uses: ./.github/actions/sign-windows
+        with:
+          kind: application
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          publisher: ${{ vars.SIGNPATH_PUBLISHER }}
+      - name: Package native release
+        working-directory: build
+        shell: bash
+        run: |
           cpack -C Release
+      - name: Sign the Windows installer and refresh its checksum
+        if: runner.os == 'Windows' && inputs.sign_windows
+        uses: ./.github/actions/sign-windows
+        with:
+          kind: installer
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          publisher: ${{ vars.SIGNPATH_PUBLISHER }}
       - name: Verify native outputs
         shell: bash
         env:
@@ -97,7 +138,7 @@ jobs:
             tar -xzf *.tar.gz -C ../extracted --strip-components=1
             ../extracted/bin/CombustionEngineModel --check-install
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.host.name }}-workshop
           path: build/packages/*.*
@@ -109,7 +150,7 @@ jobs:
         run: |
           cmake --build build --config Release --target steam_depot
           ctest --test-dir build -C Release -R "^steam_scripts$" --no-tests=error --output-on-failure
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: runner.os != 'Linux'
         with:
           name: steam-${{ matrix.host.name }}-workshop
@@ -130,8 +171,8 @@ jobs:
           - { name: macos, runner: macos-15 }
     runs-on: ${{ matrix.host.runner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: ${{ matrix.host.name }}-workshop
           path: packages
@@ -144,6 +185,9 @@ jobs:
       - name: Check ZIP and NSIS install and uninstall
         if: runner.os == 'Windows'
         working-directory: packages
+        env:
+          VERIFY_SIGNING: ${{ inputs.sign_windows }}
+          VERSION: ${{ inputs.version }}
         run: ../tests/windows_install.ps1
       - name: Check ZIP, DMG and PKG installations
         if: runner.os == 'macOS'
@@ -153,12 +197,12 @@ jobs:
   steam-linux:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Build and verify with Steam Runtime 4
         env:
           VERSION: ${{ inputs.version }}
         run: tools/steam/linux.sh "$VERSION"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: steam-linux-workshop
           path: build/steam-linux-workshop/steam/*.tar.gz*
@@ -169,7 +213,7 @@ jobs:
     needs: [package, steam-linux]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: steam-*-workshop
           merge-multiple: true
@@ -184,7 +228,7 @@ jobs:
           python3 "$kit/steampipe.py"
           tar -czf "$kit.tar.gz" "$kit"
           sha256sum "$kit.tar.gz" > "$kit.tar.gz.sha256"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: steam-combined-workshop
           path: '*-SteamPipe.tar.gz*'

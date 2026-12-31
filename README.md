@@ -1,5 +1,7 @@
 # Combustion Engine Model
 
+[Code signing policy](docs/code-signing.md)
+
 An interactive engine test stand with a vintage instrument panel, a Vulkan cutaway, and a simulated propeller slipstream. The same running engine drives the gauges, exhaust sound, moving parts, and flow visualizations. These are exploratory simulation models, not validated replicas or predictions of real aircraft performance.
 
 [Installation and hardware](docs/installation.md) · [Building release packages](docs/releases.md) · [Steam publication](docs/steam.md) · [Running the stand](#running-the-stand) · [Screenshots](#screenshots) · [System overview](#system-overview) · [UML diagrams](docs/architecture.md) · [Build and test](#build-and-test)

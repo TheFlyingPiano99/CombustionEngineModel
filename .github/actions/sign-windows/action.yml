@@ -1,0 +1,69 @@
+name: Sign Windows release file
+description: Submit one first-party executable and verify the returned Authenticode signature
+inputs:
+  kind:
+    description: application or installer
+    required: true
+  api-token:
+    description: SignPath submitter token
+    required: true
+  organization-id:
+    description: SignPath organization ID
+    required: true
+  project-slug:
+    description: Approved SignPath project slug
+    required: true
+  signing-policy-slug:
+    description: Release policy with mandatory approval
+    required: true
+  publisher:
+    description: Expected signing certificate common name
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Check signing inputs and stage a single executable
+      shell: pwsh
+      id: prepare
+      env:
+        KIND: ${{ inputs.kind }}
+        HAS_TOKEN: ${{ inputs.api-token != '' }}
+        ORGANIZATION: ${{ inputs.organization-id }}
+        PROJECT: ${{ inputs.project-slug }}
+        POLICY: ${{ inputs.signing-policy-slug }}
+        PUBLISHER: ${{ inputs.publisher }}
+      run: |
+        if ($env:HAS_TOKEN -ne 'true' -or !$env:ORGANIZATION -or !$env:PROJECT -or !$env:POLICY -or !$env:PUBLISHER) {
+            throw 'Missing SignPath credentials or settings. See docs/code-signing.md.'
+        }
+        & "$env:GITHUB_ACTION_PATH/prepare.ps1" -Kind $env:KIND -Build build -Version $env:VERSION
+    - name: Upload signing input
+      id: unsigned
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        name: unsigned-${{ inputs.kind }}-${{ github.run_attempt }}
+        path: build/signpath/unsigned/${{ inputs.kind }}.exe
+        if-no-files-found: error
+        retention-days: 1
+        compression-level: 0
+    - name: Submit for manual approval
+      uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
+      with:
+        api-token: ${{ inputs.api-token }}
+        organization-id: ${{ inputs.organization-id }}
+        project-slug: ${{ inputs.project-slug }}
+        signing-policy-slug: ${{ inputs.signing-policy-slug }}
+        artifact-configuration-slug: windows-${{ inputs.kind }}
+        github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+        parameters: |
+          version: ${{ toJSON(steps.prepare.outputs.version) }}
+        wait-for-completion: true
+        wait-for-completion-timeout-in-seconds: 7200
+        output-artifact-directory: ${{ github.workspace }}/build/signpath/signed-${{ inputs.kind }}
+    - name: Verify the timestamp and publisher before replacing the build output
+      shell: pwsh
+      env:
+        KIND: ${{ inputs.kind }}
+        PUBLISHER: ${{ inputs.publisher }}
+      run: |
+        & "$env:GITHUB_ACTION_PATH/accept.ps1" -Kind $env:KIND -Build build -Publisher $env:PUBLISHER

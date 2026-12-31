@@ -1,6 +1,8 @@
 # Building release packages
 
-Run **Release packages** in GitHub Actions with a numeric version such as `0.1.0`. It builds the Vulkan workshop on Windows x64, macOS Apple Silicon, Debian 13, Ubuntu 24.04 and Fedora 43. The jobs upload their packages and SHA-256 files as workflow artifacts. They do not publish a release or sign it with a publisher certificate.
+Run **Release packages** in GitHub Actions with a numeric version such as `0.1.0`. It builds the Vulkan workshop on Windows x64, macOS Apple Silicon, Debian 13, Ubuntu 24.04 and Fedora 43. The jobs upload their packages and SHA-256 files as workflow artifacts. Publishing a release is a separate step.
+
+Windows packages are unsigned by default. After enrollment, select **Request SignPath Foundation signatures** on the default branch and approve both requests. See the [Code signing policy](code-signing.md) for setup, renaming and verification. Only distribute the final `windows-workshop` files after the installer tests pass. The `unsigned-*` artifacts are temporary signing inputs.
 
 For [Steam publication](steam.md), use the separate `steam-*` artifacts from the same workflow. These contain loose runtime files and offline SteamPipe tools. Steam handles installation and updates.
 
