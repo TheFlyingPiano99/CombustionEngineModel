@@ -91,6 +91,7 @@ int main(int argc,char** argv) try {
             car.require(tag);
     }
 
+    for(auto tag:{"Slats","Frame","Iron","Eyes"}) fbx::asset("delivery-crate").require(tag);
     const auto& winch=fbx::asset("winch");
     const auto& drum=winch.require("Drum");
     moved.clear();

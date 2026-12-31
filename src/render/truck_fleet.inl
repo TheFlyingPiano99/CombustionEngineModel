@@ -158,6 +158,7 @@ void EngineScene::advanceUncontrolled(float seconds,Vector3* freeEye) {
         const bool drive=truck.driving && truckInFrame() && vehicleGroundReady(activeTruck) &&
                          pairAwake({Kind::truck,activeTruck},eye);
         advanceTraffic(seconds,eye,drive);
+        if(!boat.aboard) stepCargo(seconds);
     }
 }
 

@@ -1,4 +1,7 @@
 #pragma once
+#include "delivery/store.hpp"
+#include "delivery/physics.hpp"
+#include "delivery/routes.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -95,6 +98,31 @@ struct Statistics {
 }
 class EngineScene {
 public:
+    std::shared_ptr<delivery::Store> deliveries;
+    std::shared_ptr<const delivery::Catalogue> catalogue;
+    std::future<delivery::Planning> planning;
+    std::vector<world::Geodetic> directions;
+    delivery::Id ledgerVersion=0,routeJob=0,routePhase=0;
+    std::weak_ptr<const traffic::Roads> routeRoads;
+    float planDue=0;
+    delivery::Id carrierId(bool launch,size_t id) const {
+        return ((delivery::Id(getWorkshopLocationIndex())+1)<<48) | (delivery::Id(launch)<<47) | id;
+    }
+    delivery::Id occupiedCarrier() const {
+        return truck.driving ? carrierId(false,activeTruck) : boat.aboard ? carrierId(true,activeLaunch) : 0;
+    }
+    delivery::District deliveryDistrict() const;
+    void updateDeliveries(float seconds,Vector3 position);
+    std::map<delivery::Id,delivery::Body> crates;
+    std::map<delivery::Id,delivery::Motion> previousDecks;
+    std::map<delivery::Id,float> stationary;
+    float checkpoint=0;
+    bool bedFull=false;
+    void handovers(float seconds,const delivery::District&);
+    std::vector<delivery::Deck> cargoDecks() const;
+    void stepCargo(float dt);
+    void releaseCrate(delivery::Id id);
+    void drawCargo(std::vector<EngineSceneVertex>& mesh);
     void inspectRoutes(bool enabled);
     world::routes::Parameters routeParameters() const;
     void invalidateRouteStage(world::routes::Stage);

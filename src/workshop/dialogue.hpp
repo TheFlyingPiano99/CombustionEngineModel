@@ -16,7 +16,7 @@ namespace workshop {
 
     class Dialogue {
     public:
-        enum class Event { welcome, gust, gale, sustained, easing, thinAir, freezing, heat, inspection };
+        enum class Event { welcome, gust, gale, sustained, easing, thinAir, freezing, heat, delivery, inspection };
         // Own the words: a custom layout can be edited or replaced while a line is playing.
         struct Line { std::string first, second; };
         struct VisibleLine { std::string_view first, second; };
@@ -32,6 +32,7 @@ namespace workshop {
                 {"My goggles are trying to take off!", "Can you ease her back a notch?"}
             }};
             switch (event) {
+            case Event::delivery:
             case Event::inspection: line = std::move(comment); break;
             case Event::thinAir: line = {"I'm getting light-headed!", "Could we bring the pressure back up?"}; break;
             case Event::freezing: line = {"My fingers are freezing!", "I can barely hold this wrench."}; break;

@@ -43,6 +43,7 @@
             <div class="key" id="desk" action="desk">DESK</div>
             <div id="testing">TEST IN PROGRESS</div>
             <div class="key" id="radio" action="radio">RADIO</div>
+            <div class="key" id="board" action="board">JOBS</div>
         </div>
         <div class="key" id="visibility" action="visibility"><span id="hide">HIDE</span><span id="show">SHOW</span> GUI</div>
     </div>

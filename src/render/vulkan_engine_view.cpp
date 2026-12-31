@@ -23,6 +23,8 @@
 #include "render/camera_motion.hpp"
 #include "render/inventory_compass.hpp"
 #include "render/inventory.hpp"
+#include "render/contracts.hpp"
+#include "render/delivery_map.hpp"
 #include "render/inventory_book.hpp"
 #include "render/shutter_sampling.hpp"
 #include "layout/propeller_geometry.hpp"
@@ -769,15 +771,26 @@ struct VulkanEngineView::Impl {
     }
     EngineSceneModel viewModel = EngineSceneModel::v8;
     // What the camera orbits; F steps to the next one that is in the scene.
-    enum class Anchor { engine, engineer, obstacle, console, desk, radio };
+    enum class Anchor { engine, engineer, obstacle, console, desk, radio, board };
     Anchor anchor = Anchor::engine;
     Vector3 target{0.3f, 0, -1.2f};
     std::filesystem::path pendingAvatar;  // dropped onto the window, loaded before the next frame
     std::string avatarError;
     workshop_ui::Input uiInput;
     workshop::Dialogue dialogue;
+    inventory::ClientVisit clientVisit;
+    void visitClients(float seconds) {
+        if(!scene.deliveries || freeCamera) return;
+        if(!scene.truck.driving && !scene.boat.aboard) {
+            clientVisit.leave(dialogue);
+            return;
+        }
+        auto p=Vector3Scale(vehiclePosition(),1.f/test_stand::unitsPerMeter);
+        clientVisit.advance(scene.deliveries->state,scene.deliveryDistrict(),{p.x,p.y,p.z},
+                            dialogue,seconds,browsing());
+    }
     dialogue_ui::Panel dialoguePanel;
-    workshop_ui::Canvas consoleCanvas, deskCanvas, radioCanvas, chromeCanvas, printCanvas;
+    workshop_ui::Canvas consoleCanvas, deskCanvas, radioCanvas, boardCanvas, chromeCanvas, printCanvas;
     std::vector<workshop_ui::Vertex> paperVertices;
     uint32_t printFirst=0, paperFirst=0, inventoryBackdrop=0;
     std::optional<AssemblyDesk> assemblyDesk;
@@ -804,6 +817,7 @@ struct VulkanEngineView::Impl {
     static_assert(sizeof(ItemPush)<=128);
     Vector4 itemLight{};
     inventory::Carousel carousel;
+    inventory::Contracts contracts;
     scripture::Bible bible;
     inventory::BookMesh bookMesh;
     workshop::PaperChart paperChart;
@@ -813,7 +827,7 @@ struct VulkanEngineView::Impl {
     vk::UniqueShaderModule inventoryVertexShader, inventoryFragmentShader;
     vk::UniqueDeviceMemory compassMemory;
     vk::UniqueBuffer compassBuffer;
-    std::array<workshop::Surface, 3> surfaces{};
+    std::array<workshop::Surface, 4> surfaces{};
     enum class FloorObject { engineer, obstacle, rake };
     struct FloorDrag {
         FloorObject object;
@@ -850,7 +864,7 @@ struct VulkanEngineView::Impl {
     std::size_t preloadLoaded = 0, preloadTotal = 0;
     navigation::Map chart;
     navigation::CloudForecast globalForecast,regionalForecast;
-    bool browsing() const { return carousel.open || chart.open || bible.book.visible(); }
+    bool browsing() const { return contracts.open || carousel.open || chart.open || bible.book.visible(); }
     Vector3 vehiclePosition() const {
         if(scene.truck.driving) return scene.truckPosition();
         if(scene.boat.aboard) return scene.boatPosition();
@@ -1197,7 +1211,7 @@ struct VulkanEngineView::Impl {
 
     // The anchor after from in the cycle that is in the scene; the engine always is.
     Anchor nextAnchor(Anchor from) const {
-        constexpr std::array cycle{Anchor::engine, Anchor::console, Anchor::desk, Anchor::radio, Anchor::engineer,
+        constexpr std::array cycle{Anchor::engine, Anchor::console, Anchor::desk, Anchor::radio, Anchor::board, Anchor::engineer,
                                    Anchor::obstacle};
         const auto at = std::size_t(std::find(cycle.begin(), cycle.end(), from) - cycle.begin());
         for (std::size_t step = 1; step <= cycle.size(); ++step) {
@@ -1289,6 +1303,7 @@ struct VulkanEngineView::Impl {
         if (anchor == Anchor::console) return 0;
         if (anchor == Anchor::desk) return 1;
         if (anchor == Anchor::radio) return 2;
+        if (anchor == Anchor::board) return 3;
         return std::nullopt;
     }
 
@@ -1302,7 +1317,7 @@ struct VulkanEngineView::Impl {
     static constexpr std::array workshopMenus{GUI::WorkshopMenu::camera, GUI::WorkshopMenu::smoke,
                                               GUI::WorkshopMenu::avatar, GUI::WorkshopMenu::obstacle, GUI::WorkshopMenu::audio,
                                               GUI::WorkshopMenu::atmosphere, GUI::WorkshopMenu::world};
-    static constexpr std::array stations{Anchor::engine, Anchor::console, Anchor::desk, Anchor::radio};
+    static constexpr std::array stations{Anchor::engine, Anchor::console, Anchor::desk, Anchor::radio, Anchor::board};
 
     void updateChrome(const GUI& gui, bool incomplete = false) {
         ui::ChromeState state{mainMenu, enteredWorkshop, !freeCamera && !scene.boat.aboard && !scene.truck.driving,
@@ -1655,7 +1670,7 @@ struct VulkanEngineView::Impl {
         Anchor stationAnchor = Anchor::engine;
         float stationDistance = std::numeric_limits<float>::infinity();
         if (!station()) {
-            constexpr std::array anchors{Anchor::console, Anchor::desk, Anchor::radio};
+            constexpr std::array anchors{Anchor::console, Anchor::desk, Anchor::radio, Anchor::board};
             for (std::size_t i = 0; i < surfaces.size(); ++i) {
                 if (const auto hit = workshop::stationHit(surfaces[i], ray.position, ray.direction);
                     hit && *hit < stationDistance) {
@@ -1677,7 +1692,7 @@ struct VulkanEngineView::Impl {
         }
         const auto part = scene.getXRay() || stationAnchor != Anchor::engine
             ? scene.pick(previousState, ray.position, ray.direction) : std::nullopt;
-        if (stationAnchor != Anchor::engine && (anchor == Anchor::engine || stationAnchor == Anchor::radio) &&
+        if (stationAnchor != Anchor::engine && (anchor == Anchor::engine || stationAnchor == Anchor::radio || stationAnchor == Anchor::board) &&
             (!part || stationDistance < part->distance_m * test_stand::unitsPerMeter)) {
             setAnchor(stationAnchor);
             gui.cancelInteraction();
@@ -1723,6 +1738,14 @@ struct VulkanEngineView::Impl {
                 const auto range=compassModel.parts[part];
                 pick.test(Item::compass,pose(Item::compass),transforms[part],
                           std::span(compassModel.vertices).subspan(range.first,range.size));
+            }
+        }
+        if(scene.deliveries) for(auto id:scene.deliveries->state.papers()) {
+            Item entry{Item::contract,id};
+            auto p=pose(entry);
+            if(p.depth>pick.depth && CheckCollisionPointRec(mouse,Contracts::thumbnail(p))) {
+                pick.hit=entry;
+                pick.depth=p.depth;
             }
         }
         return pick.hit;
@@ -1987,16 +2010,23 @@ struct VulkanEngineView::Impl {
             cycleRoutes();
         }
         const bool tab=uiInput.pressed[GLFW_KEY_TAB];
+        scene.updateDeliveries(seconds,freeCamera ? freeEye : vehiclePosition());
+        if(scene.deliveries) contracts.sync(scene.deliveries->state,carousel,seconds);
+        visitClients(seconds);
         const bool wasBrowsing=browsing();
+        const bool reading=contracts.open!=0;
+        if(reading) contracts.input(*scene.deliveries,uiInput,mouse,chromeWidth,chromeHeight);
         // M/N belong to the engine in the workshop. The ring and map
         // already own keyboard input, even when opened at the workbench.
         const bool navigationKeys=freeCamera || scene.truck.driving || scene.boat.aboard;
         // The reader owns all typing, including M and N in search terms.
         const auto hovered=inventoryHover(mouse);
         if(hovered) uiInput.cursor=MOUSE_CURSOR_POINTING_HAND;
-        const auto selected=bible.book.visible() ? std::nullopt :
+        const auto selected=reading || bible.book.visible() ? std::nullopt :
             carousel.controls(uiInput,navigationKeys || wasBrowsing,hovered);
-        if(selected==inventory::Item::bible) {
+        if(selected && selected->kind==inventory::Item::contract && scene.deliveries) {
+            contracts.inspect(scene.deliveries->state.jobs.at(selected->id),carousel.pose(*selected,chromeWidth,chromeHeight).center);
+        } else if(selected==inventory::Item::bible) {
             bible.open();
         } else if(selected==inventory::Item::map) {
             if(compass.isRaised()) compass.toggle();
@@ -2057,6 +2087,17 @@ struct VulkanEngineView::Impl {
             toggleFreeCamera();
             applyCursor();
             return {};
+        }
+        if(clientVisit.speaker && dialogue.active() && !freeCamera && overlaysVisible) {
+            auto a=dialoguePanel.action(chromeWidth,chromeHeight,mouse);
+            if((leftClick && !a.empty()) || uiInput.pressed[GLFW_KEY_ENTER]) {
+                if(leftClick && a=="skip") dialogue.dismiss();
+                else dialogue.finish();
+                if(scene.truck.driving) advanceLiveTruck(seconds,{});
+                if(scene.boat.aboard) scene.advanceLaunch(seconds,{});
+                applyCursor();
+                return {};
+            }
         }
         const bool dockVisible=(scene.truck.driving && scene.atTruckBay()) ||
                                (scene.boat.aboard && !scene.offshoreFrame() && scene.boat.nearDock());
@@ -2327,6 +2368,19 @@ struct VulkanEngineView::Impl {
                 if (leftClick || uiInput.clicked[GLFW_MOUSE_BUTTON_RIGHT]) panelCapture = true;
             }
         }
+        if(anchor==Anchor::board && scene.deliveries) {
+            auto& ledger=scene.deliveries->state;
+            if(auto id=inventory::Contracts::hit(ledger,scene.getWorkshopLocationIndex(),uiInput.mouse)) {
+                uiInput.cursor=MOUSE_CURSOR_POINTING_HAND;
+                if(leftClick) {
+                    contracts.inspect(ledger.jobs.at(id),chromeMouse());
+                    panelCapture=false;
+                    applyCursor();
+                    return {};
+                }
+            }
+            uiInput.mouse=outsidePanel;
+        }
         bool bandClick = false;
         if (anchor == Anchor::radio) {
             const auto target = receiver.action(uiInput.mouse);
@@ -2479,9 +2533,15 @@ struct VulkanEngineView::Impl {
             return;
         }
         drawChrome(data,gui);
+        if(scene.deliveries && !mainMenu) {
+            workshop_ui::Frame scope(chromeCanvas,uiInput);
+            contracts.wallet(*scene.deliveries,carousel.open,chromeWidth,chromeHeight);
+            if(scene.bedFull && !browsing()) inventory::Contracts::label("Truck bed full. Clear a space for the crate.",
+                30,chromeHeight*.3f,21,chromeWidth-60,WHITE);
+        }
     }
 
-    // Only the three physical instrument surfaces are pure CPU canvas
+    // Only the physical station surfaces are pure CPU canvas
     // work. Texture uploads and inventory resources stay behind the fence.
     struct PanelState {
         double due{};
@@ -2489,7 +2549,7 @@ struct VulkanEngineView::Impl {
         std::size_t first{}, count{};
         unsigned refreshes{};
     };
-    std::array<PanelState,3> panels{};
+    std::array<PanelState,4> panels{};
     std::size_t panelBytes{},panelCopied{};
     void buildPanels(const EngineDashboardData& data,GUI& gui) {
         if(assemblyDesk) return;
@@ -2498,10 +2558,11 @@ struct VulkanEngineView::Impl {
             consoleCanvas.vertices.clear();
             deskCanvas.vertices.clear();
             radioCanvas.vertices.clear();
+            boardCanvas.vertices.clear();
         } else if (!mainMenu) {
             const double now=glfwGetTime();
             const bool distant=Vector3Length(rayEye)>EngineScene::Lighting::workshopShadow_m*test_stand::unitsPerMeter;
-            const std::array canvases{&consoleCanvas,&deskCanvas,&radioCanvas};
+            const std::array canvases{&consoleCanvas,&deskCanvas,&radioCanvas,&boardCanvas};
             unsigned refreshed=0;
             for(std::size_t i=0;i<panels.size();++i) {
                 auto& panel=panels[i];
@@ -2519,7 +2580,8 @@ struct VulkanEngineView::Impl {
                 canvas.start(workshop_ui::width, workshop_ui::height);
                 workshop_ui::Input passive;
                 workshop_ui::Frame scope(canvas,selected ? uiInput : passive);
-                if (i == 2) receiver.draw(tuner, radioOn, radioSupply, powerSettings.volume, radioMessage);
+                if(i==3) contracts.board(canvas,scene.deliveries.get(),scene.getWorkshopLocationIndex());
+                else if (i == 2) receiver.draw(tuner, radioOn, radioSupply, powerSettings.volume, radioMessage);
                 else gui.draw(data,i==1,selected);
             }
             if(cyclePanels && baselineTime<22)
@@ -2532,6 +2594,19 @@ struct VulkanEngineView::Impl {
         using namespace workshop_ui;
         if (browsing()) {
             using View=inventory::ChartView;
+            if(contracts.open && scene.deliveries) {
+                contracts.sheet.advance(uiInput.seconds,{1.5f,.4f,1});
+                printCanvas.start(View::width,View::height);
+                {
+                    workshop_ui::Frame printFrame(printCanvas,uiInput);
+                    contracts.print(scene.deliveries->state);
+                }
+                View::mesh(contracts.sheet,paperVertices);
+                inventory::drawBackdrop(true,chromeWidth,chromeHeight);
+                inventoryBackdrop=uint32_t(chromeCanvas.vertices.size());
+                text("TAB / ESC   CLOSE",{30,chromeHeight-42},19,ivory);
+                return;
+            }
             if(chart.open) {
                 printCanvas.start(View::width,View::height);
                 workshop_ui::Frame printFrame(printCanvas,uiInput);
@@ -2539,6 +2614,8 @@ struct VulkanEngineView::Impl {
                     loadedPlate=-1;
                     setPlate(sheet.view.width,sheet.view.height,sheet.pixels.data());
                 },scene.getWeather());
+                if(scene.deliveries) inventory::deliveryMap(chart.view,scene.deliveries->state,scene.directions,
+                    scene.occupiedCarrier());
             }
             if(!bible.book.visible() && carousel.contains(inventory::Item::map))
                 View::mesh(paperChart,paperVertices);
@@ -2552,6 +2629,8 @@ struct VulkanEngineView::Impl {
             }
             inventory::drawBackdrop(chart.open || bible.book.visible(),chromeWidth,chromeHeight);
             inventoryBackdrop=uint32_t(chromeCanvas.vertices.size());
+            if(carousel.open && scene.deliveries)
+                inventory::Contracts::cards(scene.deliveries->state,carousel,chromeWidth,chromeHeight);
             if(bible.book.visible()) bible.draw(chromeWidth,chromeHeight,chromeMouse());
             else inventory::drawInventoryHints(carousel,chart.open,chromeWidth,chromeHeight);
             return;
@@ -2570,13 +2649,16 @@ struct VulkanEngineView::Impl {
                 }
                 updateVehicleHud(scene.truck.driving ? scene.atTruckBay() : !scene.offshoreFrame() && scene.boat.nearDock());
                 hud.render();
+                if(clientVisit.speaker && dialogue.active() && overlaysVisible)
+                    dialoguePanel.draw(dialogue,chromeWidth,chromeHeight,chromeMouse(),false,clientVisit.speaker->face,clientVisit.speaker->woman);
             }
         } else {
             if (overlaysVisible) {
                 const auto previousMouse = std::exchange(uiInput.mouse, chromeMouse());
                 gui.drawWorkshopMenus(data);
                 uiInput.mouse = previousMouse;
-                const char* tip = anchor == Anchor::desk ? "DESK / ENGINE SYSTEMS DRAWING"
+                const char* tip = anchor == Anchor::board ? "DELIVERY BOARD / SELECT A NOTICE"
+                                : anchor == Anchor::desk ? "DESK / ENGINE SYSTEMS DRAWING"
                                 : anchor == Anchor::console ? "CONSOLE / LIVE ENGINE INSTRUMENTS"
                                 : anchor == Anchor::engine && scene.getXRay()
                                     ? "ENGINE / CLICK A PART TO INSPECT IT AT THE DESK"
@@ -4224,7 +4306,7 @@ struct VulkanEngineView::Impl {
             inspectionAllocation=false;
             if(testRoutes) std::fprintf(stderr,"[inspection-buffer] retired\n");
         }
-        printFirst=uint32_t(consoleCanvas.vertices.size()+deskCanvas.vertices.size()+radioCanvas.vertices.size()
+        printFirst=uint32_t(consoleCanvas.vertices.size()+deskCanvas.vertices.size()+radioCanvas.vertices.size()+boardCanvas.vertices.size()
                             +chromeCanvas.vertices.size());
         paperFirst=printFirst+uint32_t(printCanvas.vertices.size());
         const auto bytes=(paperFirst+paperVertices.size())*sizeof(workshop_ui::Vertex);
@@ -4239,7 +4321,7 @@ struct VulkanEngineView::Impl {
         }
         auto* destination = static_cast<workshop_ui::Vertex*>(device->mapMemory(*uiMemory, 0, bytes));
         std::size_t first=0,index=0;
-        for (const auto* vertices : {&consoleCanvas.vertices, &deskCanvas.vertices, &radioCanvas.vertices,
+        for (const auto* vertices : {&consoleCanvas.vertices, &deskCanvas.vertices, &radioCanvas.vertices, &boardCanvas.vertices,
                                      &chromeCanvas.vertices, &printCanvas.vertices, &paperVertices}) {
             const auto size=vertices->size()*sizeof(*destination);
             bool copy=true;
@@ -4297,7 +4379,14 @@ struct VulkanEngineView::Impl {
         using namespace inventory;
         command->bindPipeline(vk::PipelineBindPoint::eGraphics,*frame->inventoryPipeline);
         command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics,*inventoryLayout,0,
-                                    chart.open ? printSet : plateSet,{});
+                                    chart.open || contracts.open ? printSet : plateSet,{});
+        if(contracts.open) {
+            const auto v=contracts.view(chromeWidth,chromeHeight);
+            itemTransform(MatrixRotateZ(v.angle),v.pose,-1);
+            command->bindVertexBuffers(0,*uiBuffer,vk::DeviceSize(0));
+            command->draw(uint32_t(paperVertices.size()),1,paperFirst,0);
+            return;
+        }
         const auto mapCount=bookMesh.end ? bookMesh.first : uint32_t(paperVertices.size());
         if(mapCount) {
             static_assert(sizeof(workshop_ui::Vertex)==sizeof(Vertex) &&
@@ -4999,7 +5088,8 @@ struct VulkanEngineView::Impl {
         const auto stand = test_stand::layout(state.model);
         surfaces = {workshop::surface(workshop::Station::console, stand, floor),
                     workshop::surface(workshop::Station::desk, stand, floor),
-                    workshop::surface(workshop::Station::radio, stand, floor)};
+                    workshop::surface(workshop::Station::radio, stand, floor),
+                    workshop::surface(workshop::Station::deliveries, stand, floor)};
         positionCamera(state,hall);
         auto ranges=scenery;
         ranges.quality=adaptiveRange.quality();
@@ -5791,7 +5881,7 @@ struct VulkanEngineView::Impl {
             drawCharacterPasses(*model, camera);
         }
         std::size_t uiFirst = 0;
-        const std::array canvasCounts{consoleCanvas.vertices.size(), deskCanvas.vertices.size(), radioCanvas.vertices.size()};
+        const std::array canvasCounts{consoleCanvas.vertices.size(), deskCanvas.vertices.size(), radioCanvas.vertices.size(), boardCanvas.vertices.size()};
         for (std::size_t i = 0; i < surfaces.size(); ++i) {
             const auto local = surfaces[i].canvasToWorld(workshop_ui::width, workshop_ui::height);
             if (scene.workshopDetailed())
@@ -6175,6 +6265,16 @@ VulkanEngineView::BaselineFrame VulkanEngineView::baselineFrame() const {
             drive ? std::chrono::duration<double>(drive->resting).count() : 0,
             impl->inputAge_ms,impl->adaptiveRange.quality(),impl->advancedDuringPresent};
 }
+void VulkanEngineView::openDeliveries(const std::filesystem::path& path) {
+    worldScene->deliveries=std::make_shared<delivery::Store>(path);
+    try {
+        worldScene->catalogue=std::make_shared<delivery::Catalogue>(engine_paths::resources()/"assets/delivery/catalogue.xml");
+    } catch(const std::exception& e) {
+        worldScene->deliveries->error=e.what();
+        std::fprintf(stderr,"Delivery catalogue: %s\n",e.what());
+    }
+}
+
 void VulkanEngineView::fitBoat(const engine_document::BasicDocument<float>& document) {
     impl->scene.boat.install(document);
 }

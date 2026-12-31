@@ -126,7 +126,15 @@ Car::WaterEnvironment EngineScene::truckWater() {
 
 void EngineScene::advanceTruck(float seconds,Car::Controls keys) {
     if(!truck.driving || !truckInFrame() || !vehicleGroundReady(activeTruck)) return;
-    advanceTraffic(seconds,observer,true,keys);
+    if(crates.empty()) return advanceTraffic(seconds,observer,true,keys);
+    for(float left=std::min(seconds,.065f);left>0;) {
+        const float h=std::min(left,.008f);
+        advanceTraffic(h,observer,true,keys);
+        stepCargo(h);
+        keys.shift=0;
+        keys.stop=keys.toggleAssist=keys.park=keys.lamp=keys.range=keys.refuel=false;
+        left-=h;
+    }
 }
 
 void EngineScene::stepTruck(size_t id,float seconds,Car::Controls keys) {
@@ -152,8 +160,13 @@ void EngineScene::stepTruck(size_t id,float seconds,Car::Controls keys) {
     const auto target=t.winch.target;
     Car::Tow tow;
     const bool paired=Winch::vehicle(target.kind);
-    if(paired) tow.end=winchEndpoint(target);
-    t.advance(seconds,keys,surface,air,&water,barriers,nearRouteRail({t.x,t.y}),paired ? &tow : nullptr);
+    const bool moving=paired || target.kind==Kind::crate;
+    if(moving) tow.end=winchEndpoint(target);
+    t.advance(seconds,keys,surface,air,&water,barriers,nearRouteRail({t.x,t.y}),moving ? &tow : nullptr);
+    if(target.kind==Kind::crate && crates.contains(target.id)) {
+        auto& body=crates.at(target.id);
+        body.push(body.motion.q*target.point,tow.impulse);
+    }
     waterSpray[1].collect(t.splashes);
     if(paired && tow.elapsed>0 && inbound(target)) inbound(target)->worldForce=tow.impulse*(1/tow.elapsed);
     if(target.kind!=Kind::none) finishLine(t.winch,target);

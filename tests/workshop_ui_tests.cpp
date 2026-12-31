@@ -6,6 +6,7 @@
 #include "render/camera_motion.hpp"
 #include "render/inventory_compass.hpp"
 #include "render/inventory.hpp"
+#include "render/contracts.hpp"
 #include "render/sky_lighting.hpp"
 #include "world/star_catalog.hpp"
 #include "world/celestial.hpp"
@@ -331,6 +332,34 @@ namespace {
         compass.toggle();
         advance(50,north);
         require(!compass.visible() && compass.lift()==0 && compass.lid()==0,"Closing stows the entire item");
+    }
+
+    void noticeBoard() {
+        using namespace inventory;
+        auto surface=workshop::surface(workshop::Station::deliveries,{},0);
+        auto eye=Vector3Add(surface.center,Vector3Scale(surface.normal(),2*workshop::unit));
+        require(workshop::stationHit(surface,eye,{0,1,0}).has_value() &&
+                !workshop::stationHit(surface,Vector3Add(eye,{surface.width,0,0}),{0,1,0}),"Wall panel picking");
+        delivery::State s;
+        for(unsigned i=0;i<12;++i) {
+            auto& job=s.jobs[i+1]; job.id=i+1;job.slot=i;
+            require(Contracts::hit(s,0,Contracts::center(i))==i+1,"Accessible notice");
+        }
+        Carousel ring;
+        s.next=15;
+        s.accept(4);s.accept(6);
+        ring.papers(s.papers());
+        ring.open=true;
+        workshop_ui::Input input;
+        input.seconds=.1f;
+        input.clicked[0]=true;
+        Item card{Item::contract,6};
+        auto used=ring.controls(input,false,card);
+        input.clicked[0]=false;
+        for(int i=0;i<50 && !used;++i) used=ring.controls(input);
+        require(used==card && ring.contains({Item::contract,4}),"Select individual contracts");
+        ring.papers({4});
+        require(!ring.contains(card) && ring.contains(Item::map),"Remove just the selected paper");
     }
 
     void rotatingInventory() {
@@ -1694,6 +1723,7 @@ int main() {
                     "Sky maps must decode as equirectangular textures");
         }
         pocketCompass();
+        noticeBoard();
         rotatingInventory();
         inventoryShortcuts();
         foldingMap();

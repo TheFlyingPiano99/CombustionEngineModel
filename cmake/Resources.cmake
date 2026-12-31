@@ -34,7 +34,7 @@ foreach(name IN LISTS stock)
     endif()
 endforeach()
 
-set(assets assets/map/NotoSans-SemiBold.ttf assets/map/regions.txt assets/map/OFL.txt
+set(assets assets/delivery/catalogue.xml assets/map/NotoSans-SemiBold.ttf assets/map/regions.txt assets/map/OFL.txt
     assets/book/CrimsonText-Regular.ttf assets/book/OFL.txt assets/sky/lroc_color_2k.jpg
     assets/sky/yale-v50.tsv assets/ambience/README.md assets/ambience/harbor.mp3
     assets/ambience/metalshop.mp3 assets/ambience/winch-motor.wav assets/ambience/winch-snap.wav)

@@ -321,6 +321,10 @@ void EngineScene::stepRig(Launch& b,float dt,const Launch::Controls& controls) {
         }
         b.lines[0]={Rig::roller,impulse.source*(1/dt)};
         if(Winch::vehicle(target.kind) && inbound(target)) inbound(target)->worldForce=impulse.other*(1/dt);
+        if(target.kind==Kind::crate && crates.contains(target.id)) {
+            auto& body=crates.at(target.id);
+            body.push(body.motion.q*target.point,impulse.other);
+        }
         finishLine(w,target);
     }
     const auto flow=b.water.current();

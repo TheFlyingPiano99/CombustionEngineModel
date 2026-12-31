@@ -1,4 +1,5 @@
 #include "common/paths.hpp"
+#include "delivery/publication.hpp"
 #include "electrical/workshop_power.hpp"
 #include "render/engine_scene.hpp"
 #include "car/traffic.hpp"
@@ -2296,6 +2297,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     buildMoorings(vertices);
     mark(&BuildTimes::boats);
     buildTrucks(vertices);
+    if(deliveries && !deliveries->disabled) drawCargo(vertices);
     mark(&BuildTimes::trucks);
     buildTraffic();
     mark(&BuildTimes::traffic);
@@ -5318,7 +5320,14 @@ void EngineScene::advanceLaunch(float seconds,Launch::Controls controls) {
     if(!boat.aboard && !boat.tow && !boat.adrift) return;
     if(boat.aboard && !boat.tow && !boat.rig.winch.connected() &&
        !boat.rig.anchor.deployed() && !boat.rig.mooring.deployed()) recenterLaunch();
-    advancePair({Kind::boat,activeLaunch},seconds,{},controls);
+    if(crates.empty()) return advancePair({Kind::boat,activeLaunch},seconds,{},controls);
+    for(float left=std::min(seconds,.065f);left>0;) {
+        const float h=std::min(left,.008f);
+        advancePair({Kind::boat,activeLaunch},h,{},controls);
+        stepCargo(h);
+        controls.pull=controls.lamp=false;
+        left-=h;
+    }
 }
 
 const workshop::LaunchBed* EngineScene::launchBed(size_t id) {
@@ -6239,6 +6248,15 @@ void EngineScene::teleportWorkshop(std::size_t index, const std::filesystem::pat
         }
     }
     // A bad destination drawing must leave the current vehicle and stand intact.
+    if(deliveries && current!=index) {
+        for(auto& [id,body]:crates) releaseCrate(id);
+        crates.clear();
+        previousDecks.clear();
+        stationary.clear();
+        directions.clear();
+        planDue=0;
+        ++ledgerVersion;
+    }
     if(truck.driving || boat.aboard) takeControl(FlightTarget::hangar);
     if(activeTruck) switchTruck(0);
     if(index!=current) {
@@ -6380,6 +6398,17 @@ void EngineScene::resetTerrainFrame(bool projectionChanged) {
     if(projectionChanged) {
         ++routeEpoch;
         if(presentingRoutes) clearPublishedRoutes();
+        if(deliveries) {
+            // A camera or launch rebase changes the terrain origin before
+            // the next physics interval. Never integrate in the old frame.
+            auto d=deliveryDistrict();
+            for(auto& [id,o]:deliveries->state.jobs) if(o.crate && crates.contains(o.crate))
+                crates.at(o.crate).motion.p=d.local(o.cargo.site);
+            previousDecks.clear();
+            directions.clear();
+            ++ledgerVersion;
+            planDue=0;
+        }
     }
     impulses={};
     litter.clear();
@@ -7202,6 +7231,7 @@ void EngineScene::Lighting::addVehicle(VehicleLights rig) {
 #include "render/fishing_boat.inl"
 #include "render/truck_fleet.inl"
 #include "render/traffic.inl"
+#include "render/delivery.inl"
 #include "render/winch.inl"
 #include "render/boat_lines.inl"
 
@@ -7341,6 +7371,9 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
     static const auto& model=fbx::asset("hangar");
     const auto floor=meters(0,0,F);
     model.append(mesh,"Floor",floor);
+    const auto notice=workshop::surface(workshop::Station::deliveries,stand,F);
+    box(mesh,notice.boardCenter(),{notice.width/2+workshop::boardSide,notice.boardHalfDepth,
+        notice.height/2+workshop::boardEnd},{.29f,.126f,.045f,.12f});
 
     for(auto v:model.require("Foundation")) {
         v.position.z+=floor.z;

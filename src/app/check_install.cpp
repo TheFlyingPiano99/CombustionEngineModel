@@ -1,4 +1,5 @@
 #include "common/paths.hpp"
+#include "delivery/catalogue.hpp"
 #include "ui/rml_document.hpp"
 #include <stdexcept>
 #include "character/character_model.hpp"
@@ -17,6 +18,7 @@ void engine_paths::checkResources() {
             document.update(1280, 800, {});
         }
         if (file.extension() == ".fbx") fbx::load(file);
+        if (file.filename()=="catalogue.xml") (void)delivery::Catalogue(file);
         if (file.extension() == ".vrm") {
             const auto model = character::Model::load(file);
             if (model.vertices.empty() || model.bone("hips") < 0)

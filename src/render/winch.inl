@@ -11,6 +11,13 @@ Winch::End EngineScene::boatEye(const Launch& b,Winch::Vec3 point) const {
 }
 
 Winch::End EngineScene::winchEndpoint(Hook a) const {
+    if(a.kind==Kind::crate) {
+        auto it=crates.find(a.id);
+        if(it==crates.end()) return {};
+        auto& m=it->second.motion;
+        auto arm=m.q*a.point;
+        return {m.p+arm,m.velocity(arm)};
+    }
     if(a.kind==Kind::truck) return truckAt(a.id).anchor(a.point);
     if(a.kind==Kind::boat) return boatEye(launchAt(a.id),a.point);
     return {a.point,{}};
@@ -53,6 +60,8 @@ std::vector<EngineScene::WinchTarget> EngineScene::winchTargets() const {
             add({Winch::Kind::tree,0,{p.x/u,p.y/u,p.z/u+std::min(.91f,.22f*s.z/u)}});
         }
     }
+    for(const auto& [id,body]:crates)
+        for(float end:{-.32f,.32f}) add({Kind::crate,size_t(id),{end,0,.17f}});
     for(auto p:posts) add({Kind::post,0,p});
     // One two-body tow per hull/chassis. Either end can still have an
     // independent shore line, anchor or mooring. No cyclic tow chains.
@@ -83,6 +92,17 @@ std::vector<EngineScene::WinchTarget> EngineScene::winchTargets() const {
 std::optional<Winch::Anchor> EngineScene::pickWinchAnchor(Vector3 eye,Vector3 direction) const {
     const auto ray=Vector3Normalize(direction);
     const auto hit=pickOtherVehicle(eye,ray);
+    float range=hit?hit->distance:std::numeric_limits<float>::max();
+    std::optional<Hook> choice;
+    for(const auto& marker:winchTargets()) if(marker.anchor.kind==Kind::crate) {
+        auto delta=Vector3Subtract(marker.position,eye);
+        float depth=Vector3DotProduct(delta,ray);
+        if(depth>0 && depth<range && Vector3Length(Vector3CrossProduct(delta,ray))<.39f*unitsPerMeter) {
+            range=depth;
+            choice=marker.anchor;
+        }
+    }
+    if(choice) return choice;
     if(!hit) return {};
     const auto point=Vector3Add(eye,Vector3Scale(ray,hit->distance));
     const auto kind=hit->target==FlightTarget::boat ? Kind::boat : Kind::truck;
@@ -108,7 +128,7 @@ bool EngineScene::connectWinch(Hook a) {
         const auto& b=marker.anchor;
         if(a.kind!=b.kind || a.id!=b.id || length(a.point-b.point)>.01f) continue;
         if(!w.attach(b,winchSource().position,winchEndpoint(b).position)) return false;
-        w.stiffnessLimit=boat.aboard || b.kind==Kind::boat ? 45000.f : 1.6e6f;
+        w.stiffnessLimit=boat.aboard || b.kind==Kind::boat || b.kind==Kind::crate ? 45000.f : 1.6e6f;
         if(Winch::vehicle(b.kind)) inbound(b)=Winch::Tow{owner,b.point};
         if(b.kind==Kind::boat) {
             launchAt(b.id).secured=false;

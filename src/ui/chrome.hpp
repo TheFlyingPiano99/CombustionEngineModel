@@ -8,14 +8,14 @@ struct ChromeState {
     bool spawn, boat, incomplete;
     size_t loaded, total;
     std::array<bool, 7> open;
-    std::array<bool, 4> selected;
+    std::array<bool, 5> selected;
 };
 
 class Chrome {
     Document view{"chrome.rml"};
 public:
     static constexpr std::array settings{"camera", "smoke", "avatar", "obstacle", "audio", "atmosphere", "world"};
-    static constexpr std::array stations{"engine", "console", "desk", "radio"};
+    static constexpr std::array stations{"engine", "console", "desk", "radio", "board"};
 
     void update(const ChromeState& s, float width, float height, Vector2 mouse) {
         view.show("capture", s.profiling && !s.menu && !s.freeCamera);

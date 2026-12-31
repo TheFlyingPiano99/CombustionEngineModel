@@ -758,3 +758,15 @@ The Vulkan workshop includes the RmlUi instrument panel. Tests cover thermodynam
 ## Avatar credits
 
 The default engineer is pixiv's **VRM1_Constraint_Twist_Sample**; **Seed-san** is by VirtualCast, Inc. Both use the [VRM Public License 1.0](https://vrm.dev/licenses/1.0/). **AvatarSample_A** and **AvatarSample_C** are pixiv's VRoid Studio samples, available under [pixiv's sample model conditions](https://vroid.pixiv.help/hc/en-us/articles/4402394424089). You can use **AVATAR** to switch models or drop a `.vrm` file into the 3D window. Check the license before sharing captures with a custom model.
+
+### Delivery contracts
+
+Each hangar board has twelve slots. Both stops are within 3 km by road from the local access point. If coverage is incomplete, slots can remain empty while the road network loads. The quote covers only pickup to destination by the shortest legal road route. The base is 10 Aurelles (Au) per km, adjusted by the sender's constant factor from 0.90 to 1.10. A 2 km trip at 1.05 pays 21.00 Au even if you take a longer route.
+
+Choose **Jobs**, read a notice and accept it. Reopen it with **Tab** to track the shortest road route (red dashes) or resign. The paper map shows **P** at pickup and **D** at the destination. A separate **C** follows a crate off your current vehicle, including on another truck or boat. Pins work without tracking. Gaps in road coverage can temporarily hide the dashes.
+
+Drive the T4 fully into the green pickup box. Stop and press **Space** to set the parking brake. Hold still for half a second and leave room on the bed for a 60 cm wooden crate. The service brake alone won't load it. The paper stays in your inventory until you deliver or resign.
+
+Corner and brake gently. The crate can slide, tip, fall out and float away. To recover it with the T4 or launch, press **B**, select one of its two fittings within 20 m of the rear winch and hold **I** to haul or **O** to pay out. **X** releases the cable. A crate placed on the launch rides loose on its deck. A hook alone doesn't count as carrying it, so follow **C** if you lose sight of it.
+
+Bring the matching crate fully inside the orange destination box. Let it rest for half a second on the vehicle or on the ground. The crate, cable attachment and paper disappear together and your wallet receives the quoted price. The balance slides in briefly and is always visible in item selection. Confirming **Cancel job** removes the load without payment and returns the original notice to its hangar.

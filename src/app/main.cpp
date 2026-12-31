@@ -819,6 +819,7 @@ int main(int argc, char** argv) {
         auto engineView = std::make_unique<VulkanEngineView>(avatarOptions.avatar, avatarOptions.clothSkirt,
             resources / "engines" / "canal-launch.xml", baseline,
             !avatarOptions.standOnly,avatarOptions.visibleBenchmark);
+        if (!baseline && !avatarOptions.liveEntry) engineView->openDeliveries(userData / "deliveries.json");
         if (avatarOptions.liveEntry) engineView->testLiveTruckEntry(avatarOptions.checkRecovery);
         engineView->setChartSource([&terrainCache](auto k,auto& out) {
             try {

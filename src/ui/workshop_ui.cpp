@@ -186,7 +186,28 @@ namespace workshop_ui {
                 p.x -= 6 * dot;
                 continue;
             }
-            const auto g = glyph(*s);
+            char letter=*s;
+            // Keep the five-column stencil and one advance per UTF-8 letter.
+            // A small overline leaves room for accents on printed street names.
+            if(static_cast<unsigned char>(*s)==0xc3 && (s[1]&0xc0)==0x80) {
+                unsigned i=s[1]&63;
+                letter="AAAAAAACEEEEIIIIDNOOOOOxOUUUUYPSaaaaaaaceeeeiiiidnooooo/ouuuuypy"[i];
+                auto mark=[&](int x,int y){rectangle({p.x+x*dot,p.y+y*dot,dot,dot},color);};
+                switch(i%32) {
+                    case 0:case 8:case 12:case 18:case 25: mark(1,-1);mark(2,0);break;
+                    case 1:case 9:case 13:case 19:case 26:case 29: mark(3,-1);mark(2,0);break;
+                    case 2:case 10:case 14:case 20:case 27: mark(2,-1);mark(1,0);mark(3,0);break;
+                    case 4:case 11:case 15:case 22:case 28: mark(1,-1);mark(3,-1);break;
+                    case 7: mark(2,8);mark(1,9);break;
+                }
+            } else if(static_cast<unsigned char>(*s)==0xc5 && (s[1]&0xc0)==0x80) {
+                unsigned i=s[1]&63;
+                if(i==16 || i==17 || i==48 || i==49) {
+                    letter=i<48?(i==16?'O':'o'):(i==48?'U':'u');
+                    for(int x:{1,3}) line({p.x+x*dot,p.y},{p.x+(x+1)*dot,p.y-dot},dot,color);
+                }
+            }
+            const auto g = glyph(letter);
             for (int row = 0; row < 7; ++row) {
                 for (int col = 0; col < 5;) {
                     const int first = col;

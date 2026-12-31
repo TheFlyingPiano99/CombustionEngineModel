@@ -341,3 +341,9 @@ classDiagram
 The [Vulkan view](../src/render/vulkan_engine_view.cpp) maps input to the active station. The [GUI](../src/ui/gui.cpp) and workshop menus bind simulation state to [RmlUi documents](ui.md). The renderer submits their geometry to the same canvas as the instrument drawings. The [editor panel](../src/editor/engine_editor_panel.hpp) and [schematic](../src/editor/engine_schematic.hpp) use the same part identities as the 3D picker.
 
 The [stand solver](../src/airflow/CFD_simulation.hpp) and the [scene's hall solver](../src/render/engine_scene.cpp) share propeller loads but produce separate fields. The [air sampler](../src/workshop/hangar.hpp) blends their velocities near the open faces. Collision checks use the local solid mask, not a blend. Only actual emitted puffs advance in time. Hermite spline points exist only in the rendered mesh.
+
+### Delivery state
+
+The application opens one delivery store on the long-lived world scene. Stand transfers and Vulkan recovery retain this scene. The board and carousel derive their contents from the same state. A serial worker writes an entire transaction to a sibling temporary file and replaces `deliveries.json` in the player data directory. Only a successful write publishes an acceptance, handover or payment. The previous valid snapshot is kept as `deliveries.json.bak`. A newer save version disables writes. Benchmarks and terrain preparation scenes never open the store.
+
+Delivery content lives in `assets/delivery/catalogue.xml`. Add e.g. `<trade name="Stationer">sealing wax|writing paper|envelopes</trade>` inside `catalogue`. Each trade owns its goods directly. Use unique trade names, separate choices with pipes and include both `{name}` and `{goods}` in each description. Rebuild to refresh packaged resources. Issued jobs retain the original printed text.

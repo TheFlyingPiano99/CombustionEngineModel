@@ -54,6 +54,7 @@ public:
     void testLiveTruckEntry(bool exerciseRecovery = false);
     std::uint64_t presentedFrames() const;
     ~VulkanEngineView();
+    void openDeliveries(const std::filesystem::path& path);
     void fitBoat(const engine_document::BasicDocument<float>& document);
     bool isOpen() const;
     bool inMainMenu() const;
