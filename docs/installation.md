@@ -1,4 +1,4 @@
-# Installing Combustion Engine Model
+# Installing Passing Through
 
 Choose a package matching your operating system, CPU architecture and graphics support. Check the adjacent SHA-256 file before installing. On Linux run `sha256sum -c FILE.sha256`, on macOS run `shasum -a 256 -c FILE.sha256`, or compare `Get-FileHash FILE` with the checksum in Windows PowerShell.
 
@@ -19,29 +19,29 @@ On x86-64 the workshop checks CPU and OS AVX support before entering accelerated
 
 **Steam.** Install and launch from the Steam Library. Steam manages updates and file verification. Keep your GPU driver current. On Linux use the native Steam Linux Runtime 4 launch with X11 or XWayland and a working XDG desktop portal for XML dialogs. To move the cache on Linux, put `ENGINE_CACHE_DIR="/absolute/path/to/cache" %command%` in Steam launch options. Back up your local files yourself. This build does not enable Steam Cloud.
 
-**Windows 10 or 11 x64.** Update the graphics driver from the GPU vendor. It supplies the Vulkan runtime for the workshop. Run the NSIS installer and use the Start menu shortcut, or extract the entire ZIP and run `bin\CombustionEngineModel.exe`. The MSVC build includes its redistributable runtime. Use Installed apps to uninstall the installer version.
+**Windows 10 or 11 x64.** Update the graphics driver from the GPU vendor. It supplies the Vulkan runtime for the workshop. Run the NSIS installer and use the Start menu shortcut, or extract the entire ZIP and run `bin\PassingThrough.exe`. The MSVC build includes its redistributable runtime. Use Installed apps to uninstall the installer version.
 
-**Debian 13 and Ubuntu 24.04.** Choose the build for your distribution. From the download directory run `sudo apt install ./FILE.deb`. Install `zenity` or `kdialog` for the XML file chooser. Launch `CombustionEngineModel` from a graphical session. Remove with `sudo apt remove combustionenginemodel`.
+**Debian 13 and Ubuntu 24.04.** Choose the build for your distribution. From the download directory run `sudo apt install ./FILE.deb`. Install `zenity` or `kdialog` for the XML file chooser. Launch `PassingThrough` from a graphical session. Remove with `sudo apt remove passingthrough`.
 
-**Fedora.** Use the RPM built on your Fedora release. Run `sudo dnf install ./FILE.rpm` and install `zenity` or `kdialog` for XML open and save. Start `CombustionEngineModel`. Remove with `sudo dnf remove combustionenginemodel`.
+**Fedora.** Use the RPM built on your Fedora release. Run `sudo dnf install ./FILE.rpm` and install `zenity` or `kdialog` for XML open and save. Start `PassingThrough`. Remove with `sudo dnf remove passingthrough`.
 
-**Other Linux systems.** Extract a compatible `.tar.gz` with `tar -xzf FILE.tar.gz` and run `./bin/CombustionEngineModel` inside the extracted folder. Keep `bin` and `share` together. These builds need glibc and libstdc++ compatible with the build distribution, X11 or XWayland, Xrandr, Xcursor, Xinerama, Xi, ALSA, libcurl, SQLite 3, a Vulkan loader and a graphics driver. Use `ldd bin/CombustionEngineModel` to check for missing libraries. Build on the target distribution if its runtime is older. Delete the extracted folder to uninstall.
+**Other Linux systems.** Extract a compatible `.tar.gz` with `tar -xzf FILE.tar.gz` and run `"./bin/PassingThrough"` inside the extracted folder. Keep `bin` and `share` together. These builds need glibc and libstdc++ compatible with the build distribution, X11 or XWayland, Xrandr, Xcursor, Xinerama, Xi, ALSA, libcurl, SQLite 3, a Vulkan loader and a graphics driver. Use `ldd "bin/PassingThrough"` to check for missing libraries. Build on the target distribution if its runtime is older. Delete the extracted folder to uninstall.
 
-**macOS.** Use a build matching your Mac's architecture and OS version. Run the PKG installer, drag the app from the DMG into Applications, or extract the ZIP and move the whole app to Applications. Open Combustion Engine Model from Finder. These developer builds lack Developer ID signing and notarization. Gatekeeper may block them. Use a trusted build or compile locally. Remove the app from Applications to uninstall. The current native engine audio backend is silent on macOS.
+**macOS.** Use a build matching your Mac's architecture and OS version. Run the PKG installer, drag the app from the DMG into Applications, or extract the ZIP and move the whole app to Applications. Open Passing Through from Finder. These developer builds lack Developer ID signing and notarization. Gatekeeper may block them. Use a trusted build or compile locally. Remove the app from Applications to uninstall. The current native engine audio backend is silent on macOS.
 
 Live world data, downloaded book editions and live radio use the network. The stock engine definitions and workshop artwork ship with the application.
 
 ## User files and upgrades
 
-Append `CombustionEngineModel` to each base location below, except where included explicitly.
+Append `Passing Through` to each base location below, except where included explicitly.
 
 | System | Configuration | Data | Disposable cache |
 | --- | --- | --- | --- |
-| Windows | `%APPDATA%` | `%LOCALAPPDATA%` | `%LOCALAPPDATA%\CombustionEngineModel\Cache` |
+| Windows | `%APPDATA%` | `%LOCALAPPDATA%` | `%LOCALAPPDATA%\Passing Through\Cache` |
 | Linux | `$XDG_CONFIG_HOME` or `~/.config` | `$XDG_DATA_HOME` or `~/.local/share` | `$XDG_CACHE_HOME` or `~/.cache` |
-| macOS | `~/Library/Application Support/CombustionEngineModel/Config` | `~/Library/Application Support` | `~/Library/Caches` |
+| macOS | `~/Library/Application Support/Passing Through/Config` | `~/Library/Application Support` | `~/Library/Caches` |
 
-Configuration contains `audio-settings.cfg` and `radio-*.cfg`. Data contains `profiles/*.dyno`, `Bible` (editions and bookmarks), `music` (your own tracks), `avatars` (your VRM files) and the suggested `saves` directory for XML drawings. The file chooser lets you select another location. Back up these files before upgrading. When upgrading an older build, copy settings and data from beside the old executable to the directories above. No automatic migration or removal of user data is performed.
+Configuration contains `audio-settings.cfg` and `radio-*.cfg`. Data contains `profiles/*.dyno`, `Bible` (editions and bookmarks), `music` (your own tracks), `avatars` (your VRM files) and the suggested `saves` directory for XML drawings. The file chooser lets you select another location. Back up these files before upgrading. Before the first launch after the rename, close the old game. Use `tools/import_player_data.py` from the source checkout for bookmarks, downloaded editions and terrain. Copy any other settings, saves and profiles from the old installation or previous per-user folders to the locations above. The game leaves the old files in place.
 
 To move the workshop cache, set **ENGINE_CACHE_DIR** to the absolute directory itself before launching. The app creates it as needed. For example, in PowerShell run `$env:ENGINE_CACHE_DIR = 'D:\Simulator cache'` then start the executable in that shell. On Linux or macOS run `export ENGINE_CACHE_DIR="$HOME/Simulator cache"` then start the executable in that terminal. Use a dedicated writable directory. Changing the setting leaves the old files in place. Close the app before deleting the cache. It includes `terrain-v1.sqlite`, weather snapshots and diagnostics such as `last-error.txt`.
 
@@ -49,7 +49,7 @@ The workshop includes its FBX models. To test compatible edits, copy the complet
 
 The workshop loads its interface from the `ui` folder under the resource root. Set `ENGINE_UI_DIR` to an absolute path to try a separate copy of the interface. Clear the variable to restore the packaged version.
 
-Run the executable with `--check-install` to verify the installed resources, load the packaged interface and stock engines, and print the active directories without opening a window. On macOS use `/Applications/CombustionEngineModel.app/Contents/MacOS/CombustionEngineModel --check-install`. Use `--debug-fps` during gameplay to inspect the selected adapter and frame times.
+Run the executable with `--check-install` to verify the installed resources, load the packaged interface and stock engines, and print the active directories without opening a window. On macOS use `"/Applications/Passing Through.app/Contents/MacOS/PassingThrough" --check-install`. Use `--debug-fps` during gameplay to inspect the selected adapter and frame times.
 
 ## Workshop credits
 

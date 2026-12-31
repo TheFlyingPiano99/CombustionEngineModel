@@ -90,13 +90,13 @@ capture names. Keep builds and other tests idle during measurement.
 ```powershell
 tests/Test-EngineCandidate.ps1 -Precision
 cmake -S . -B build
-cmake --build build --config Release --target engine_replay_tests CombustionEngineModel
+cmake --build build --config Release --target engine_replay_tests PassingThrough
 ctest --test-dir build -C Release -R '^engine_replay$' --output-on-failure
 tests/Measure-EngineCost.ps1
 tests/Measure-EngineCost.ps1 -Float
 tests/Measure-EngineCost.ps1 -Float -Scalar
-build/Release/CombustionEngineModel.exe --engine-flight-rig > build/double.csv
-build/Release/CombustionEngineModel.exe --engine-flight-rig-float > build/float.csv
+& "build/Release/PassingThrough.exe" --engine-flight-rig > build/double.csv
+& "build/Release/PassingThrough.exe" --engine-flight-rig-float > build/float.csv
 tests/Measure-FlightRig.ps1 -Path build/double.csv
 tests/Measure-FlightRig.ps1 -Path build/float.csv
 tests/Compare-EnginePrecision.ps1 -DoubleRig build/double.csv -FloatRig build/float.csv

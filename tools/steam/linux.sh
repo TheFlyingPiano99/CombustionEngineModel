@@ -28,15 +28,15 @@ docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
             -DENGINE_STEAM_LINUX=ON
         targets=(steam_depot release_data_tests fbx_model_tests rml_ui_tests)
         cmake --build "$BUILD" --target "${targets[@]}" --parallel 2
-        ctest --test-dir "$BUILD" -R "^(release_install|release_upgrade|steam_scripts|fbx_models|rml_ui)$" --no-tests=error --output-on-failure
+        ctest --test-dir "$BUILD" -R "^(release_install|release_upgrade|import_player_data|steam_scripts|fbx_models|rml_ui)$" --no-tests=error --output-on-failure
     '
 
 import_runtime Platform 804c5ad95b0f4da35d6a7b6f316d727c270dc994f07032af6aff0ee3a778bda9
-kit="CombustionEngineModel-$version-workshop-SteamPipe"
+kit="PassingThrough-$version-workshop-SteamPipe"
 archive="$kit-linux-x86_64.tar.gz"
 (cd "$build/steam" && sha256sum -c "$archive.sha256")
 tar -xzf "$build/steam/$archive" -C "$work"
 python3 "$work/$kit/steampipe.py"
 docker run --rm --network none --read-only --user "$(id -u):$(id -g)" -e HOME=/tmp/player \
     --mount "type=bind,src=$PWD/$work/$kit/content/linux,dst=/game,readonly" \
-    "cem-steamrt4-platform:$runtime" /game/bin/CombustionEngineModel --check-install
+    "cem-steamrt4-platform:$runtime" "/game/bin/PassingThrough" --check-install

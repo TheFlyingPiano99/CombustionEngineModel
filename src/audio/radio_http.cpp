@@ -37,7 +37,7 @@ namespace workshop_radio {
         if (parts.dwExtraInfoLength) path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
         bool delivered = false;
         const auto attempt = [&](DWORD accessType) {
-            Handle session{WinHttpOpen(L"CombustionEngineModel/1.0", accessType,
+            Handle session{WinHttpOpen(L"PassingThrough/1.0", accessType,
                                        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)};
             const auto fail = [](const char* stage) {
                 std::fprintf(stderr, "WinHTTP %s error: %lu\n", stage, GetLastError());
@@ -92,7 +92,7 @@ namespace workshop_radio {
         auto* handle = curl_easy_init();
         if (!handle) return false;
         curl_easy_setopt(handle, CURLOPT_URL, url.c_str());
-        curl_easy_setopt(handle, CURLOPT_USERAGENT, "CombustionEngineModel/1.0");
+        curl_easy_setopt(handle, CURLOPT_USERAGENT, "PassingThrough/1.0");
         curl_easy_setopt(handle, CURLOPT_ACCEPT_ENCODING, "");
         curl_easy_setopt(handle, CURLOPT_FAILONERROR, 1L);
         curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1L);

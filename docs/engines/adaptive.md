@@ -149,10 +149,10 @@ git -c core.autocrlf=false apply --no-index --ignore-space-change docs/engines/r
 git -c core.autocrlf=false apply --no-index --ignore-space-change docs/engines/reproduce-mesh.patch
 git -c core.autocrlf=false apply --no-index --ignore-space-change docs/engines/reproduce-adaptive.patch
 tests/Test-EngineCandidate.ps1 -Adaptive
-cmake --build build --config Release --target engine_replay_tests CombustionEngineModel
+cmake --build build --config Release --target engine_replay_tests PassingThrough
 ctest --test-dir build -C Release -R '^engine_replay$' --output-on-failure
 1..3 | ForEach-Object { build/Release/engine_replay_tests.exe engines --adaptive }
-$app = 'build/Release/CombustionEngineModel.exe'
+$app = 'build/Release/PassingThrough.exe'
 & $app --engine-flight-rig > build/short.csv
 & $app --engine-flight-rig-float > build/float.csv
 & $app --engine-flight-rig-double > build/double.csv

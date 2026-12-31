@@ -63,9 +63,9 @@
 -        const bool reduced=failed!=nullptr;
 -        window.reset(glfwCreateWindow(reduced ? std::min(mode->width,1280) : mode->width,
 -                                      reduced ? std::min(mode->height,720) : mode->height,
--                                      "Combustion Engine Model",
+-                                      "Passing Through",
 -                                      engineBaseline || reduced ? nullptr : monitor, nullptr));
-+        window.reset(glfwCreateWindow(mode->width, mode->height, "Combustion Engine Model",
++        window.reset(glfwCreateWindow(mode->width, mode->height, "Passing Through",
 +                                      engineBaseline ? nullptr : monitor, nullptr));
          if (!window) {
              throw std::runtime_error("Could not open the Vulkan engine window");

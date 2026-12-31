@@ -5,8 +5,8 @@ set -euo pipefail
     echo 'Expected a disposable Docker container and one or more DEB or RPM files' >&2
     exit 2
 }
-app=/usr/bin/CombustionEngineModel
-resources=/usr/share/CombustionEngineModel
+app="/usr/bin/PassingThrough"
+resources=/usr/share/PassingThrough
 export DEBIAN_FRONTEND=noninteractive
 if command -v apt-get >/dev/null; then apt-get update; fi
 for package in "$@"; do

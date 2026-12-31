@@ -88,9 +88,9 @@ jobs:
       - name: Build and test the installation
         shell: bash
         run: |
-          targets=(CombustionEngineModel release_data_tests fbx_model_tests rml_ui_tests)
+          targets=(PassingThrough release_data_tests fbx_model_tests rml_ui_tests)
           cmake --build build --config Release --target "${targets[@]}" --parallel 2
-          ctest --test-dir build -C Release -R "^(release_install|release_upgrade|fbx_models|rml_ui)$" --no-tests=error --output-on-failure
+          ctest --test-dir build -C Release -R "^(release_install|release_upgrade|import_player_data|fbx_models|rml_ui)$" --no-tests=error --output-on-failure
       - name: Sign the Windows application before packaging
         if: runner.os == 'Windows' && inputs.sign_windows
         uses: ./.github/actions/sign-windows
@@ -136,7 +136,7 @@ jobs:
             sha256sum -c *.sha256
             mkdir -p ../extracted
             tar -xzf *.tar.gz -C ../extracted --strip-components=1
-            ../extracted/bin/CombustionEngineModel --check-install
+            "../extracted/bin/PassingThrough" --check-install
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -223,7 +223,7 @@ jobs:
         run: |
           sha256sum -c *.sha256
           for archive in *.tar.gz; do tar -xzf "$archive"; done
-          kit="CombustionEngineModel-$VERSION-workshop-SteamPipe"
+          kit="PassingThrough-$VERSION-workshop-SteamPipe"
           for os in windows linux macos; do test -d "$kit/content/$os"; done
           python3 "$kit/steampipe.py"
           tar -czf "$kit.tar.gz" "$kit"

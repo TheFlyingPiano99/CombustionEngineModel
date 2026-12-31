@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tarfile
 
-from steampipe import APP, EXECUTABLES, LAUNCH, app_script, depot_script, digest, inventory
+from steampipe import APP, PACKAGE, EXECUTABLES, LAUNCH, app_script, depot_script, digest, inventory
 
 
 def permissions(member):
@@ -25,7 +25,7 @@ def stage(cmake, config, platform, version, edition, arch):
     build = Path.cwd()
     output = build / "steam"
     output.mkdir(exist_ok=True)
-    kit = f"{APP}-{version}-{edition}-SteamPipe"
+    kit = f"{PACKAGE}-{version}-{edition}-SteamPipe"
     archive = output / f"{kit}-{platform}-{arch}.tar.gz"
     with TemporaryDirectory(dir=output) as temp:
         root = Path(temp) / kit

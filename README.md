@@ -1,4 +1,4 @@
-# Combustion Engine Model
+# Passing Through
 
 [Code signing policy](docs/code-signing.md)
 
@@ -163,7 +163,7 @@ In the workshop, truck, boat or free camera, press **Tab** to open the inventory
 
 - Turn pages with **Left/Right**, the wheel or **Prev/Next**. **Home/End** go to the first/last spread.
 - Click the search field or press **Ctrl+F**, enter a word, phrase or reference such as **John 3:16**, then press **Enter**. Choose a match when more than one is found. **Esc** dismisses a list or text entry before stowing the book.
-- Click a verse, drag over a range, or **Shift-click** its other endpoint after turning pages. **Save Bookmark** stores the highlight. Open **Marks** to flip to a saved passage in its original edition; **X** on a row deletes that mark. Bookmarks use verse references, not page numbers. They live alongside the cached editions in `%LOCALAPPDATA%/CombustionEngineModel/Bible` on Windows or `$XDG_DATA_HOME/CombustionEngineModel/Bible` (default `~/.local/share/CombustionEngineModel/Bible`) on Linux.
+- Click a verse, drag over a range, or **Shift-click** its other endpoint after turning pages. **Save Bookmark** stores the highlight. Open **Marks** to flip to a saved passage in its original edition; **X** on a row deletes that mark. Bookmarks use verse references, not page numbers. They live alongside the cached editions in `%LOCALAPPDATA%/Passing Through/Bible` on Windows or `$XDG_DATA_HOME/Passing Through/Bible` (default `~/.local/share/Passing Through/Bible`) on Linux.
 
 While driving, sailing or flying, **M** toggles the map and **N** toggles the compass without opening the ring. Each shortcut works only if you carry that item. In the workshop, use **Tab** instead: **M** and **N** control the magnetos and slow crank.
 
@@ -177,7 +177,7 @@ Download workers decode elevation PNGs and classify ground materials from vector
 
 The 3D terrain streamer keeps decoded elevation, ground maps, building footprints, depth surveys and aerial imagery in a shared RAM cache. Moving the render window does not evict these tiles. Returning to a cached area reuses the data without another download or decode. Full local maps also supply distant building footprints.
 
-On 64-bit Windows the simulator enforces a **6 GB** limit on private committed process memory (6,000,000,000 bytes rounded down to whole pages). Startup stops if Windows cannot apply the limit. Run `CombustionEngineModel.exe --check-memory-limit` to check the assignment before opening Vulkan. Dedicated GPU memory and shared mappings are accounted for separately.
+On 64-bit Windows the simulator enforces a **6 GB** limit on private committed process memory (6,000,000,000 bytes rounded down to whole pages). Startup stops if Windows cannot apply the limit. In PowerShell, run `& ".\PassingThrough.exe" --check-memory-limit` to check the assignment before opening Vulkan. Dedicated GPU memory and shared mappings are accounted for separately.
 
 The terrain streamer targets 4.8 GB to leave room for meshes, decoding and simulation. It measures private commit on Windows and uses the working set when commit data is unavailable. It normally evicts the farthest inactive tiles outside the view first. At the Windows pressure threshold it releases all inactive tiles and defers growth until headroom returns. Active tiles stay pinned. With `--debug-fps`, the `[terrain]` line reports active and retained MiB, reuses and evictions.
 
@@ -725,6 +725,22 @@ Both editions use RmlUi. To preview changes without rebuilding, set `ENGINE_UI_D
 
 The workshop loads tagged FBX meshes from [assets/models](assets/models). See [Editing simulator models](docs/fbx-models.md) for Blender settings, live simulation bindings, file replacement and the optional stock exporter. CMake fetches a pinned ufbx reader for Vulkan builds.
 
+## Upgrade an existing installation
+
+Before the first launch of **Passing Through**, close the previous game and run the Python 3 importer from the project root. Supply the old folder containing `bookmarks.json` or downloaded edition CSVs and the folder containing `terrain-v1.sqlite`. Replace the example paths below with those folders. Omit either option if you only have one type of data.
+
+```powershell
+py -3 tools/import_player_data.py --bible "D:\Backup\Bible" --terrain "D:\Backup\Cache"
+```
+
+```sh
+python3 tools/import_player_data.py --bible "$HOME/backup/Bible" --terrain "$HOME/backup/Cache"
+```
+
+On Windows, look under the previous game's folder in `%LOCALAPPDATA%`. On Linux, look under `$XDG_DATA_HOME` and `$XDG_CACHE_HOME` (defaults `~/.local/share` and `~/.cache`). On macOS, look under `~/Library/Application Support` and `~/Library/Caches`. The importer verifies each copy and keeps the originals for rollback. It skips existing destination folders to protect newer data. If a folder is skipped, back it up and move it aside before retrying.
+
+See [User files and upgrades](docs/installation.md#user-files-and-upgrades) for transferring other settings, drawings and profiles.
+
 ## Build and test
 
 Use a C++23 compiler and CMake 3.20 or newer. The 3D view requires the Vulkan SDK (`glslc`) and a Vulkan driver with a queue that supports graphics, compute and presentation. CMake fetches pinned versions of GLFW 3.4, stb, RmlUi 6.1, pugixml, Boost.PFR and magic_enum. Windows uses native file dialogs. Steam Linux builds use SDL3 and the desktop portal. Other builds use portable-file-dialogs. On standalone Linux, install Zenity or KDialog for the file picker. Use the [release packaging instructions](docs/releases.md) to move the program with its resources. On Linux, install the X11 and ALSA development headers. The workshop uses dr_libs for WAV and MP3, and stb for Ogg Vorbis, images and font rasterization. Windows uses WinHTTP for live radio and the Windows SDK's WinSQLite3 for terrain caching. Other platforms require libcurl and SQLite3 development headers.
@@ -734,6 +750,8 @@ cmake -S . -B build
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
+
+The game target is `PassingThrough`. On Windows, run `Start-Predictive.cmd` or point your shortcut to `"build\Release\PassingThrough.exe"`. The launcher prefers the stable build in `build\stable\Release`. The separate `Start-Route-Preview.cmd` expects `build\route-verify\Release\PassingThrough-8.7.3.exe`. On Linux with a single-configuration build, run `"./build/PassingThrough"`.
 
 The Vulkan workshop includes the RmlUi instrument panel. Tests cover thermodynamics, gas exchange, engine dynamics, circuit behavior, and scene data.
 

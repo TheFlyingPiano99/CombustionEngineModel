@@ -168,7 +168,7 @@ ctest --test-dir build -C Release --parallel 3 --output-on-failure
 tests/Measure-EngineCost.ps1 -Interactive -Instrument -CompareFull
 tests/Measure-EngineCost.ps1 -Interactive -Alternate -CompareFull
 foreach ($i in 1..3) {
-    build/Release/CombustionEngineModel.exe --engine-flight-rig-single-long > "build/response-final-$i.csv"
+    & "build/Release/PassingThrough.exe" --engine-flight-rig-single-long > "build/response-final-$i.csv"
     if ($LASTEXITCODE) { throw "Run $i failed" }
 }
 tests/Measure-SingleFlight.ps1 -Long -Path build/response-final-1.csv,build/response-final-2.csv,build/response-final-3.csv

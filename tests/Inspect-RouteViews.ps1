@@ -1,7 +1,7 @@
 param([string]$Build="$PSScriptRoot/../build/stable/Release",[switch]$Capture)
 $ErrorActionPreference='Stop'
-if (Get-Process CombustionEngineModel,LogonUI -ErrorAction SilentlyContinue) {throw 'Simulator or desktop busy'}
-$app=(Resolve-Path "$Build/CombustionEngineModel.exe").Path
+if (Get-Process 'PassingThrough','PassingThrough-*',LogonUI -ErrorAction SilentlyContinue) {throw 'Simulator or desktop busy'}
+$app=(Resolve-Path "$Build/PassingThrough.exe").Path
 $base=Join-Path (Split-Path $app -Parent | Split-Path -Parent) 'route-views'
 if ($Capture) {
     Add-Type -AssemblyName System.Drawing

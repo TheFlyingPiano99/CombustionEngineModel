@@ -27,6 +27,9 @@ function Test-Installation([string] $root) {
     $apps = @(Get-ChildItem -LiteralPath (Join-Path $root 'bin') -Filter '*.exe' -File)
     if ($apps.Count -ne 1) { throw "Expected one workshop executable in $root" }
     $binary = $apps[0].FullName
+    if ($apps[0].Name -cne 'PassingThrough.exe' -or $apps[0].VersionInfo.OriginalFilename -cne $apps[0].Name) {
+        throw "Unexpected application filename or version resource on $binary"
+    }
     Test-ReleaseFile $binary
     & $binary --check-install
     if ($LASTEXITCODE -ne 0) { throw "Launch failed for $binary" }

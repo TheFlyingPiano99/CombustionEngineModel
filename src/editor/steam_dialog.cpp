@@ -1,3 +1,4 @@
+#include "common/game_identity.hpp"
 #include "editor/engine_dialog.hpp"
 #include "common/paths.hpp"
 #include <SDL3/SDL.h>
@@ -33,7 +34,7 @@ namespace {
         const SDL_MessageBoxButtonData buttons[] = {
             {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Cancel"}, {0, 1, action}
         };
-        const SDL_MessageBoxData dialog{SDL_MESSAGEBOX_WARNING, nullptr, "Combustion Engine Model",
+        const SDL_MessageBoxData dialog{SDL_MESSAGEBOX_WARNING, nullptr, game::title,
                                         message, 2, buttons, nullptr};
         int choice = 0;
         return SDL_ShowMessageBox(&dialog, &choice) && choice == 1;

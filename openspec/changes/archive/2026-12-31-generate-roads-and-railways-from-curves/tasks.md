@@ -224,7 +224,7 @@ The 8.6o Vulkan travel replay to 47.4692, 19.0769 published the full 250 m windo
 
 ### Interactive preview 8.6m
 
-The preview launcher selects `CombustionEngineModel-8.6m.exe`. The first decoded road and railway strokes matched the district samples in the distant bend fixture. The sliced upload test inspected all five completed stages before normal publication.
+The preview launcher selects `PassingThrough-8.6m.exe`. The first decoded road and railway strokes matched the district samples in the distant bend fixture. The sliced upload test inspected all five completed stages before normal publication.
 
 The hidden Vulkan travel replay loaded 250 m and traffic in the main menu at 17.48 s. The first sampled frame after travel already had terrain curves. Relative to the jump, the first observed local volumes appeared at 13.96 s, sharp outlines at 14.85 s, rounded outlines at 15.46 s and fill at 17.23 s. The first normal 90 m publication appeared at 19.56 s. All five views and normal rendering passed at 250 m with 210,885 triangles. The replay logged two WinHTTP errors (12156) and no Vulkan validation errors.
 

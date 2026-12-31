@@ -15,7 +15,7 @@ BEGIN
         BEGIN
             VALUE "FileDescription", "@ENGINE_WINDOWS_PRODUCT_NAME@\0"
             VALUE "FileVersion", "@windows_version@\0"
-            VALUE "OriginalFilename", "@app@.exe\0"
+            VALUE "OriginalFilename", "@PROJECT_NAME@.exe\0"
             VALUE "ProductName", "@ENGINE_WINDOWS_PRODUCT_NAME@\0"
             VALUE "ProductVersion", "@windows_version@\0"
         END

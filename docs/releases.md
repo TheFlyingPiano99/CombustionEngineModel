@@ -23,7 +23,7 @@ Use the host's compiler defaults for the target architecture. Avoid `-march=nati
 
 ```sh
 cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DENGINE_VERSION=0.1.0
-cmake --build build/release --config Release --target CombustionEngineModel release_data_tests --parallel 2
+cmake --build build/release --config Release --target PassingThrough release_data_tests --parallel 2
 ctest --test-dir build/release -C Release -R "^(release_install|release_upgrade)$" --no-tests=error --output-on-failure
 cpack --config build/release/CPackConfig.cmake -C Release
 ```
@@ -34,7 +34,7 @@ Installer generators are enabled when their tools are detected at configure time
 
 ## Contents and acceptance checks
 
-Only the CMake `Runtime` component ships. Inspect a staging tree with `cmake --install build/release --config Release --component Runtime --prefix build/stage`. The app looks up resources from the physical executable, independent of the working directory. Windows and Linux use `bin` and `share/CombustionEngineModel`. macOS uses the app's `Contents/MacOS` and `Contents/Resources`, with non-system libraries copied into the bundle before ad hoc signing.
+Only the CMake `Runtime` component ships. Inspect a staging tree with `cmake --install build/release --config Release --component Runtime --prefix build/stage`. The app looks up resources from the physical executable, independent of the working directory. Windows and Linux use `bin` and `share/PassingThrough`. macOS uses the app's `Contents/MacOS` and `Contents/Resources`, with non-system libraries copied into the bundle before ad hoc signing.
 
 - The resource root contains stock `engines/*.xml`, their `engines/inputs/*.xml` companions, RmlUi documents and stylesheets under `ui/`, installation instructions and license notices. It also contains station and F8 controls, compiled `shaders/*.spv` including the route prism shader, required fonts, sky data, audio and verified VRMs.
 - The workshop packages the [tagged FBX catalogue](fbx-models.md) under `assets/models/`, including nested vegetation variants, and the ufbx license. Keep authoring files and personal content elsewhere. The [resource rules](../cmake/Resources.cmake) list allowed formats and license names. The optional exporter and test fixtures stay out of release packages.
@@ -49,8 +49,8 @@ Run from the configured build directory after building the application and `rele
 
 ```sh
 cd build/release
-cmake -Dconfig=Release -Dprogram=bin/CombustionEngineModel \
-  -Ddata=share/CombustionEngineModel -Dhelper="$PWD/release_data_tests" \
+cmake -Dconfig=Release "-Dprogram=bin/PassingThrough" \
+  -Ddata=share/PassingThrough -Dhelper="$PWD/release_data_tests" \
   -Dprevious=/path/to/unpacked-release -P ../../tests/upgrade.cmake
 ```
 

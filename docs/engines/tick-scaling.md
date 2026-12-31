@@ -177,14 +177,14 @@ Run each benchmark separately. The rendered commands require Vulkan.
 
 ```powershell
 tests/Test-EngineCandidate.ps1
-cmake --build build --config Release --target engine_scene_tests engine_replay_tests CombustionEngineModel
+cmake --build build --config Release --target engine_scene_tests engine_replay_tests PassingThrough
 build/Release/engine_scene_tests.exe engines --predictive-road-fixed
 build/Release/engine_scene_tests.exe engines --predictive-road
 build/Release/engine_replay_tests.exe engines --mesh-budget
-build/Release/CombustionEngineModel.exe --engine-road-predictive > build/tick-world.csv
+& "build/Release/PassingThrough.exe" --engine-road-predictive > build/tick-world.csv
 tests/Measure-EngineBaseline.ps1 -Path build/tick-world.csv -PredictiveRoad
-build/Release/CombustionEngineModel.exe --engine-flight-rig-cruise-full > build/tick-cruise-full.csv
-build/Release/CombustionEngineModel.exe --engine-flight-rig-cruise > build/tick-cruise.csv
+& "build/Release/PassingThrough.exe" --engine-flight-rig-cruise-full > build/tick-cruise-full.csv
+& "build/Release/PassingThrough.exe" --engine-flight-rig-cruise > build/tick-cruise.csv
 tests/Measure-FlightRig.ps1 -Path build/tick-cruise-full.csv -Cruise
 tests/Measure-FlightRig.ps1 -Path build/tick-cruise.csv -Cruise -FullFloat build/tick-cruise-full.csv
 ```

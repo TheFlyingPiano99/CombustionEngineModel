@@ -1,3 +1,4 @@
+#include "common/game_identity.hpp"
 #include "common/paths.hpp"
 #include <cstdlib>
 #include <stdexcept>
@@ -11,7 +12,7 @@
 namespace engine_paths {
 namespace fs = std::filesystem;
 namespace {
-    constexpr auto app = "CombustionEngineModel";
+    constexpr auto resourceDirectory = "PassingThrough";
 
     fs::path executable() {
 #ifdef _WIN32
@@ -48,7 +49,7 @@ namespace {
 
     fs::path userRoot(const char* key, const char* fallback) {
         const auto root = environment(key);
-        return (root.is_absolute() ? root : home() / fallback) / app;
+        return (root.is_absolute() ? root : home() / fallback) / game::title;
     }
 }
 
@@ -59,9 +60,9 @@ const fs::path& resources() {
         if (dir.filename() == "MacOS") return dir.parent_path() / "Resources";
 #endif
         // Single-config build trees, then multi-config builds and installed bin/.
-        auto local = dir / "share" / app;
+        auto local = dir / "share" / resourceDirectory;
         if (fs::is_directory(local)) return local;
-        return dir.parent_path() / "share" / app;
+        return dir.parent_path() / "share" / resourceDirectory;
     }();
     return root;
 }
@@ -70,7 +71,7 @@ fs::path data() {
 #ifdef _WIN32
     return userRoot("LOCALAPPDATA", "AppData/Local");
 #elif defined(__APPLE__)
-    return home() / "Library/Application Support" / app;
+    return home() / "Library/Application Support" / game::title;
 #else
     return userRoot("XDG_DATA_HOME", ".local/share");
 #endif
@@ -95,7 +96,7 @@ fs::path cache() {
 #ifdef _WIN32
     return data() / "Cache";
 #elif defined(__APPLE__)
-    return home() / "Library/Caches" / app;
+    return home() / "Library/Caches" / game::title;
 #else
     return userRoot("XDG_CACHE_HOME", ".cache");
 #endif

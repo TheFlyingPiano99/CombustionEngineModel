@@ -63,9 +63,9 @@ Both stand attempts started in native visible fullscreen with audio. The rendere
 
 ## Reproduction
 
-The final interactive executable is `build/route-verify/Release/CombustionEngineModel-8.7.3.exe` (SHA-256 `8DAE983B8149C1E4D465C58E964C7428DAA7C24C1E2E280533C586F60828244A`). Use the matching shader build. This revision increases the coverage table to 256 slots, tests each source against the 750 m disk and camera far plane, and removes retired GPU entries while retaining CPU geometry. The final focused checks do not replace the longer qualification runs.
+The final interactive executable is `build/route-verify/Release/PassingThrough-8.7.3.exe` (SHA-256 `8DAE983B8149C1E4D465C58E964C7428DAA7C24C1E2E280533C586F60828244A`). Use the matching shader build. This revision increases the coverage table to 256 slots, tests each source against the 750 m disk and camera far plane, and removes retired GPU entries while retaining CPU geometry. The final focused checks do not replace the longer qualification runs.
 
-The earlier 500 m upload replay used `build/route-verify/Release/CombustionEngineModel-8.7.2.exe` (SHA-256 `2438C75D9A03C33947F668C3C33012CFA77B51CC95DDEFE351E499AB16A22845`). The separate production build was configured from a clean directory with testing off and rebuilt after the radius and F8 updates. Run from the repository root with the desktop free for the visible workloads.
+The earlier 500 m upload replay used `build/route-verify/Release/PassingThrough-8.7.2.exe` (SHA-256 `2438C75D9A03C33947F668C3C33012CFA77B51CC95DDEFE351E499AB16A22845`). The separate production build was configured from a clean directory with testing off and rebuilt after the radius and F8 updates. Run from the repository root with the desktop free for the visible workloads.
 
 ```powershell
 ctest --test-dir build/route-integration -C Release -R '^(road_placement|route_ground|route_release|terrain_cache|forward_plus|engine_scene|workshop_ui)$' --output-on-failure

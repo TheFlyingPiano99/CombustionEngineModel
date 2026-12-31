@@ -1,7 +1,7 @@
 @echo off
 setlocal
-set "simulator=%~dp0build\stable\Release\CombustionEngineModel.exe"
-if not exist "%simulator%" set "simulator=%~dp0build\Release\CombustionEngineModel.exe"
+set "simulator=%~dp0build\stable\Release\PassingThrough.exe"
+if not exist "%simulator%" set "simulator=%~dp0build\Release\PassingThrough.exe"
 if not exist "%simulator%" (
     echo Build the Release application first.
     exit /b 1

@@ -186,10 +186,10 @@ tests/Test-EngineCandidate.ps1 -Worker
 cmake --build build --config Release --parallel 5
 ctest --test-dir build -C Release --output-on-failure
 tests/Measure-EngineCost.ps1 -Interactive -Instrument -CompareFull
-build/Release/CombustionEngineModel.exe --engine-flight-rig-single > build/worker-short.csv
+& "build/Release/PassingThrough.exe" --engine-flight-rig-single > build/worker-short.csv
 tests/Measure-SingleFlight.ps1 -Path build/worker-short.csv
 foreach ($i in 1..3) {
-    build/Release/CombustionEngineModel.exe --engine-flight-rig-single-long > "build/worker-final-$i.csv"
+    & "build/Release/PassingThrough.exe" --engine-flight-rig-single-long > "build/worker-final-$i.csv"
     if ($LASTEXITCODE) { throw "Run $i failed" }
 }
 tests/Measure-SingleFlight.ps1 -Long -Path build/worker-final-1.csv,build/worker-final-2.csv,build/worker-final-3.csv

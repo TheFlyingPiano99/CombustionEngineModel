@@ -3,7 +3,7 @@ param(
     [string]$Destination="47.4678,19.0752"
 )
 $ErrorActionPreference='Stop'
-$app=(Resolve-Path "$Build/CombustionEngineModel.exe").Path
+$app=(Resolve-Path "$Build/PassingThrough.exe").Path
 $output=Split-Path (Split-Path $app -Parent) -Parent
 $log=Join-Path $output 'travel.err'
 $settings=@{

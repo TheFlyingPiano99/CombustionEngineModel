@@ -11,7 +11,7 @@ Keep one runtime layout per platform across delivery channels and make the packa
 ## Decisions
 
 - **One install component.** CPack and Steam staging consume the CMake Runtime component. Copying an entire build directory would include intermediate files and stale assets. The resource rules preserve the nested FBX catalogue, and the compiled inventory lets a moved executable detect missing files without a checkout.
-- **Executable-relative reads and per-user writes.** Launchers can choose different working directories, and an installation can be read-only. Windows and Linux use `bin` and `share/CombustionEngineModel`. macOS uses the app bundle's `Contents/MacOS` and `Contents/Resources`. Resolve configuration, data and cache through the platform paths in [installation.md](../../../docs/installation.md).
+- **Executable-relative reads and per-user writes.** Launchers can choose different working directories, and an installation can be read-only. Windows and Linux use `bin` and `share/PassingThrough`. macOS uses the app bundle's `Contents/MacOS` and `Contents/Resources`. Resolve configuration, data and cache through the platform paths in [installation.md](../../../docs/installation.md).
 - **Separate editions.** A missing Vulkan loader can prevent startup before the application can choose a renderer. Ship a separate OpenGL dashboard and keep the workshop's AVX acceleration behind CPU and OS checks.
 - **Native builds and Steam depots.** Distribution-specific builds limit Linux library mismatches. The Steam Linux job uses Valve's pinned SDK and checks the extracted files in the matching player runtime. Loose per-OS files allow Steam to patch individual assets. Keep inventories and generated scripts outside player content.
 

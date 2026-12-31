@@ -61,7 +61,7 @@ For the [sound-on comparison](live-presentation.md), add `--benchmark-audio` to 
 Run the Release application from the project root. The following diagnostic opens a muted fullscreen window and uses streamed scenery.
 
 ```powershell
-./build/stable/Release/CombustionEngineModel.exe --engine-road-live --visible-benchmark --debug-fps > build/stable/route.csv 2> build/stable/route.err
+& "./build/stable/Release/PassingThrough.exe" --engine-road-live --visible-benchmark --debug-fps > build/stable/route.csv 2> build/stable/route.err
 ./tests/Measure-SceneStages.ps1 -Path build/stable/route.csv -DisplayLog build/stable/route.err
 ctest --test-dir build/stable -C Release --output-on-failure --parallel 3
 ./build/stable/Release/engine_scene_tests.exe engines --predictive-petrol

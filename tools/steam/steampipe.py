@@ -7,11 +7,12 @@ from pathlib import Path
 import re
 import sys
 
-APP = "CombustionEngineModel"
+PACKAGE = "PassingThrough"
+APP = "Passing Through"
 EXECUTABLES = {
-    "windows": f"bin/{APP}.exe",
-    "linux": f"bin/{APP}",
-    "macos": f"{APP}.app/Contents/MacOS/{APP}",
+    "windows": f"bin/{PACKAGE}.exe",
+    "linux": f"bin/{PACKAGE}",
+    "macos": f"{APP}.app/Contents/MacOS/{PACKAGE}",
 }
 LAUNCH = dict(EXECUTABLES, macos=f"{APP}.app")
 EXCLUDE = ("steam_appid.txt", "*.pdb", "*.log", "*.cfg", "*.dyno", "*.sqlite*", ".DS_Store")

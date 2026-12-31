@@ -1,5 +1,5 @@
 # This display name is independent of the repository, target and SignPath project slug.
-set(ENGINE_WINDOWS_PRODUCT_NAME "Combustion Engine Model" CACHE STRING "Windows publisher-approved product name")
+set(ENGINE_WINDOWS_PRODUCT_NAME "${ENGINE_GAME_TITLE}" CACHE STRING "Windows publisher-approved product name")
 if(NOT ENGINE_WINDOWS_PRODUCT_NAME MATCHES "^[A-Za-z0-9][A-Za-z0-9 ._()+-]*$")
     message(FATAL_ERROR "Use a simple Windows product name without RC, NSIS or XML metacharacters")
 endif()

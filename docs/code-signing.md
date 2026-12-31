@@ -19,7 +19,7 @@ Before applying, review the network features and bundled components, publish the
 ## Enroll under the final project name
 
 1. Confirm the project's OSI-approved license and the eligibility of the distribution, including third-party assets and sample avatars. Publish a documented Windows release in the formats to be signed. An unsigned build can be produced with the signing checkbox clear.
-2. Set the approved Windows product name in [WindowsSigning.cmake](../cmake/WindowsSigning.cmake). Use the same name for enrollment. A local configuration can preview it with `"-DENGINE_WINDOWS_PRODUCT_NAME=New Name"`. Use a fresh build directory after changing the default or update the cached value.
+2. Use **Passing Through** for enrollment. [WindowsSigning.cmake](../cmake/WindowsSigning.cmake) uses the game title defined in [CMakeLists.txt](../CMakeLists.txt). A local configuration can preview it with `"-DENGINE_WINDOWS_PRODUCT_NAME=New Name"`. Use a fresh build directory after changing the default or update the cached value.
 3. [Apply to the Foundation](https://signpath.org/apply) with the final repository and release URLs. Connect the approved repository and workflow using the [SignPath GitHub integration](https://docs.signpath.io/trusted-build-systems/github). Restrict the release policy to the reviewed default branch and GitHub-hosted builds, require manual approvals and grant the CI account submitter access only.
 4. Configure CMake on Windows. In SignPath, create two artifact configurations using the generated XML below. Keep the product name fixed in the approved XML. Each request supplies the required four-part version, for example `0.1.0.0` for release `0.1.0`.
 

@@ -77,10 +77,10 @@ For the earlier build see [dedicated GPU trials](gpu-start.md).
 ```powershell
 git -c core.autocrlf=false apply --no-index --ignore-space-change docs/engines/reproduce-driving.patch
 tests/Test-EngineCandidate.ps1 -Driving
-cmake --build build --config Release --target CombustionEngineModel engine_scene_tests --parallel 3
+cmake --build build --config Release --target PassingThrough engine_scene_tests --parallel 3
 ctest --test-dir build -C Release -R '^engine_scene$' --output-on-failure
 build/Release/engine_scene_tests.exe engines --predictive-road
 build/Release/engine_scene_tests.exe engines --predictive-road-fixed
-build/Release/CombustionEngineModel.exe --debug-fps --engine-road-live >build/rt-driving.csv 2>build/rt-driving.err
+& "build/Release/PassingThrough.exe" --debug-fps --engine-road-live >build/rt-driving.csv 2>build/rt-driving.err
 tests/Measure-EngineBaseline.ps1 -Path build/rt-driving.csv -PredictiveRoad -LiveEntry
 ```

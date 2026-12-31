@@ -1,6 +1,6 @@
 # Editing simulator models
 
-The Vulkan workshop loads tagged FBX meshes from `assets/models` under the resource root printed by `--check-install`. Edit the source catalogue in `assets/models` and rebuild to refresh the development copy. Windows and Linux packages use `share/CombustionEngineModel/assets/models` alongside the top-level `bin` directory. macOS uses `CombustionEngineModel.app/Contents/Resources/assets/models`. Keep the installed tree intact. The renderer caches each model for the process lifetime. Restart the program after editing.
+The Vulkan workshop loads tagged FBX meshes from `assets/models` under the resource root printed by `--check-install`. Edit the source catalogue in `assets/models` and rebuild to refresh the development copy. Windows and Linux packages use `share/PassingThrough/assets/models` alongside the top-level `bin` directory. macOS uses `Passing Through.app/Contents/Resources/assets/models`. Keep the installed tree intact. The renderer caches each model for the process lifetime. Restart the program after editing.
 
 To test a change without touching the checkout, copy the complete model directory and set the environment variable `ENGINE_MODEL_DIR` to that copy before launching. The directory must contain the files directly, including the `plants` subdirectory. Steam users on Linux can set `ENGINE_MODEL_DIR="/absolute/path/to/edited-models" %command%` in launch options. The installation check always validates the bundled catalogue.
 

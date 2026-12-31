@@ -1,6 +1,6 @@
 # Copy non-system runtime libraries and rewrite their install names before signing.
 include(BundleUtilities)
-set(bundle "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/CombustionEngineModel.app")
+set(bundle "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/@ENGINE_GAME_TITLE@.app")
 fixup_bundle("${bundle}" "" "@molten_dir@")
 # BundleUtilities can create aliases for versioned libraries. Some SteamPipe
 # build hosts cannot preserve links. Materialize local dylibs before signing.

@@ -1,6 +1,6 @@
 param([string]$Build = "$PSScriptRoot/../build/stable/Release", [switch]$Visible)
 $ErrorActionPreference='Stop'
-$app = Join-Path $Build 'CombustionEngineModel.exe'
+$app = Join-Path $Build 'PassingThrough.exe'
 $priorFault=$env:ENGINE_TEST_STARTUP_FAULT
 $priorRepeat=$env:ENGINE_TEST_REPEAT_LOSS
 try {

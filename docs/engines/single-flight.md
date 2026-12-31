@@ -118,12 +118,12 @@ git -c core.autocrlf=false apply --no-index --ignore-space-change docs/engines/r
 git -c core.autocrlf=false apply --no-index --ignore-space-change docs/engines/reproduce-worker.patch
 git -c core.autocrlf=false apply --no-index --ignore-space-change docs/engines/reproduce-single.patch
 tests/Test-EngineCandidate.ps1 -Single
-cmake --build build --config Release --target CombustionEngineModel engine_replay_tests
+cmake --build build --config Release --target PassingThrough engine_replay_tests
 ctest --test-dir build -C Release -R '^engine_replay$' --output-on-failure
-build/Release/CombustionEngineModel.exe --engine-flight-rig-single > build/single-check.csv
+& "build/Release/PassingThrough.exe" --engine-flight-rig-single > build/single-check.csv
 tests/Measure-SingleFlight.ps1 -Path build/single-check.csv
 foreach ($i in 1..3) {
-    build/Release/CombustionEngineModel.exe --engine-flight-rig-single-long > "build/single-long-$i.csv"
+    & "build/Release/PassingThrough.exe" --engine-flight-rig-single-long > "build/single-long-$i.csv"
     if ($LASTEXITCODE) { throw "Run $i failed" }
 }
 tests/Measure-SingleFlight.ps1 -Long -Path build/single-long-1.csv,build/single-long-2.csv,build/single-long-3.csv

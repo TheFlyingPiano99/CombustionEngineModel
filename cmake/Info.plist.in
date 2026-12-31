@@ -3,8 +3,8 @@
 <plist version="1.0">
 <dict>
   <key>CFBundleExecutable</key><string>@PROJECT_NAME@</string>
-  <key>CFBundleIdentifier</key><string>org.combustionenginemodel.simulator</string>
-  <key>CFBundleName</key><string>Combustion Engine Model</string>
+  <key>CFBundleIdentifier</key><string>org.passingthrough.simulator</string>
+  <key>CFBundleName</key><string>@ENGINE_GAME_TITLE@</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>@PROJECT_VERSION@</string>
   <key>CFBundleShortVersionString</key><string>@PROJECT_VERSION@</string>

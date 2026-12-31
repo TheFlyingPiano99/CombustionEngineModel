@@ -73,7 +73,7 @@ Set `ENGINE_ROUTE_CORNER_RADIUS_M` before starting the interactive preview to ov
 
 ```powershell
 $env:ENGINE_ROUTE_CORNER_RADIUS_M='4'
-./build/curve-preview/Release/CombustionEngineModel.exe
+& "./build/curve-preview/Release/PassingThrough.exe"
 Remove-Item Env:ENGINE_ROUTE_CORNER_RADIUS_M
 ```
 

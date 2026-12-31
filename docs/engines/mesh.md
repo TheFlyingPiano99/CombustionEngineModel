@@ -156,11 +156,11 @@ git -c core.autocrlf=false apply --no-index --ignore-space-change docs/engines/r
 git -c core.autocrlf=false apply --no-index --ignore-space-change docs/engines/reproduce-scaling.patch
 git -c core.autocrlf=false apply --no-index --ignore-space-change docs/engines/reproduce-mesh.patch
 tests/Test-EngineCandidate.ps1 -Mesh
-cmake --build build --config Release --target engine_replay_tests CombustionEngineModel
+cmake --build build --config Release --target engine_replay_tests PassingThrough
 ctest --test-dir build -C Release -R '^engine_replay$' --output-on-failure
 build/Release/engine_replay_tests.exe engines --mesh-waves
 build/Release/engine_replay_tests.exe engines --mesh-budget
-$app = 'build/Release/CombustionEngineModel.exe'
+$app = 'build/Release/PassingThrough.exe'
 & $app --engine-flight-rig-cruise-full > build/full.csv
 & $app --engine-flight-rig-cruise > build/fixed.csv
 & $app --engine-flight-rig-mesh > build/mesh.csv

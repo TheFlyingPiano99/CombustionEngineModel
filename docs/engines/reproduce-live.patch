@@ -703,7 +703,7 @@
 -param([string]$Build = "$PSScriptRoot/../build/Release", [switch]$World, [switch]$Recovery)
 +param([string]$Build = "$PSScriptRoot/../build/Release", [switch]$World)
  $ErrorActionPreference = 'Stop'
- $app = Join-Path $Build 'CombustionEngineModel.exe'
+ $app = Join-Path $Build 'Passing Through.exe'
  foreach ($solver in 'predictive','legacy') {
 @@ -13,26 +13,11 @@
  }

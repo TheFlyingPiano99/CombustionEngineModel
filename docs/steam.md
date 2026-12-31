@@ -1,4 +1,4 @@
-# Publishing Combustion Engine Model on Steam
+# Publishing Passing Through on Steam
 
 Steam installs and patches loose files. Use the **steam-combined-workshop** artifact from the **Release packages** workflow. It contains a three-platform archive and a SHA-256 file. Desktop installers and CPack archives stay separate. No Steam account, AppID, Steamworks library or credentials are needed to build these kits.
 
@@ -24,9 +24,9 @@ Create one depot per OS for the AppID, set its platform filter and grant it to t
 
 | Depot folder | Workflow target | Executable |
 | --- | --- | --- |
-| `content/windows` | Windows x64 | `bin/CombustionEngineModel.exe` |
-| `content/linux` | Linux x86-64 | `bin/CombustionEngineModel` |
-| `content/macos` | macOS Apple Silicon | `CombustionEngineModel.app` |
+| `content/windows` | Windows x64 | `bin/PassingThrough.exe` |
+| `content/linux` | Linux x86-64 | `bin/PassingThrough` |
+| `content/macos` | macOS Apple Silicon | `Passing Through.app` |
 
 After adding the Linux launch, select **Steam Linux Runtime 4** under **Installation → Linux Runtime**. Verify availability for your app before enabling Linux. Use the corresponding SDK if targeting another runtime. The Steam Linux build uses SDL3's file dialog support and needs a desktop portal. The Windows build includes the MSVC runtime. The workshop requires current Vulkan drivers. macOS uses bundled libraries and currently has silent engine audio. Advertise only tested architectures and features. Use the included `installation.md` in the resource directory for hardware and user storage details.
 
