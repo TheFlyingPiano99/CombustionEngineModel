@@ -21,221 +21,20 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include "render/fbx_model.hpp"
+#include "render/vehicle_parts.hpp"
+#include "render/mesh_primitives.inl"
 
 namespace {
-    constexpr float tau = 2 * std::numbers::pi_v<float>;
-    constexpr Vector4 casting{0.16f, 0.18f, 0.155f, -.55f};
-    constexpr Vector4 dark{0.095f, 0.098f, 0.104f, 0};
-    constexpr Vector4 steel{0.43f, 0.42f, 0.385f, -.95f};
-    constexpr Vector4 brass{0.70f, 0.395f, 0.11f, -.75f};
-
-    using Mesh = std::vector<EngineSceneVertex>;
-    void wallPlateMesh(Mesh&,const std::vector<hangar::WallPlate>&);
+    void wallPlateMesh(Mesh&,const std::vector<hangar::WallPlate>&,float);
     using Group = view_settings::XRayGroup;
     using Groups = view_settings::XRayGroups;
-
-    void tri(Mesh& mesh, Vector3 a, Vector3 b, Vector3 c, Vector4 material) {
-        const auto n = Vector3Normalize(Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(c, a)));
-        mesh.insert(mesh.end(), {{a, n, material}, {b, n, material}, {c, n, material}});
-    }
-
-    void quad(Mesh& mesh, Vector3 a, Vector3 b, Vector3 c, Vector3 d, Vector4 material) {
-        tri(mesh, a, b, c, material);
-        tri(mesh, a, c, d, material);
-    }
-
-    void box(Mesh& mesh, Vector3 c, Vector3 half, Vector4 material, Matrix rotation = MatrixIdentity()) {
-        std::array<Vector3, 8> points;
-        for (std::size_t i = 0; i < points.size(); ++i) {
-            const Vector3 p{(i & 1) ? half.x : -half.x, (i & 2) ? half.y : -half.y, (i & 4) ? half.z : -half.z};
-            points[i] = Vector3Add(c, Vector3Transform(p, rotation));
-        }
-        constexpr int faces[][4] = {{0, 4, 6, 2}, {1, 3, 7, 5}, {0, 1, 5, 4},
-                                    {2, 6, 7, 3}, {0, 2, 3, 1}, {4, 5, 7, 6}};
-        for (const auto& face : faces) {
-            quad(mesh, points[face[0]], points[face[1]], points[face[2]], points[face[3]], material);
-        }
-    }
-
-    void smoothQuad(Mesh& mesh, const EngineSceneVertex& a, const EngineSceneVertex& b,
-                    const EngineSceneVertex& c, const EngineSceneVertex& d) {
-        mesh.insert(mesh.end(), {a, b, c, a, c, d});
-    }
-
-    // Six inset flats with narrow, tangent-continuous edge and corner patches.
-    // Project the outer grid onto a sphere swept around the inner box.
-    void castBox(Mesh& mesh, Vector3 centre, Vector3 half, Vector4 paint, Matrix rotation = MatrixIdentity()) {
-        const float radius = std::min({half.x, half.y, half.z}) * .22f;
-        const float r = std::min(radius, .012f * test_stand::unitsPerMeter);
-        if (r <= 0) return;
-        const std::array<float, 3> h{half.x, half.y, half.z};
-        for (int axis = 0; axis < 3; ++axis) {
-            const int u = (axis + 1) % 3, v = (axis + 2) % 3;
-            for (float sign : {-1.f, 1.f}) {
-                EngineSceneVertex grid[4][4];
-                for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) {
-                    std::array<float, 3> q{}, n{};
-                    q[axis] = sign * (h[axis] - r);
-                    q[u] = (i < 2 ? -1 : 1) * (h[u] - r);
-                    q[v] = sign * (j < 2 ? -1 : 1) * (h[v] - r);
-                    n[axis] = sign;
-                    n[u] = i == 0 ? -1.f : i == 3 ? 1.f : 0.f;
-                    n[v] = sign * (j == 0 ? -1.f : j == 3 ? 1.f : 0.f);
-                    const auto normal = Vector3Normalize({n[0], n[1], n[2]});
-                    const auto point = Vector3Add({q[0], q[1], q[2]}, Vector3Scale(normal, r));
-                    grid[i][j] = {Vector3Add(centre, Vector3Transform(point, rotation)),
-                                  Vector3Transform(normal, rotation), paint};
-                }
-                for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j)
-                    smoothQuad(mesh, grid[i][j], grid[i+1][j], grid[i+1][j+1], grid[i][j+1]);
-            }
-        }
-    }
-
-    void tube(Mesh& mesh, Vector3 a, Vector3 b, float r0, float r1, Vector4 material, bool caps = true,
-              int sides = 10, float rimWidth = 0) {
-        const auto delta = Vector3Subtract(b, a);
-        const float length = Vector3Length(delta);
-        if (length < 1e-7f) return;
-        const auto axis = Vector3Scale(delta, 1 / length);
-        const auto radial = Vector3Normalize(Vector3Perpendicular(axis));
-        const auto tangent = Vector3CrossProduct(axis, radial);
-        const auto edge = [&](Vector3 spoke) {
-            const auto n = Vector3Normalize(Vector3Add(Vector3Scale(spoke, length), Vector3Scale(axis, r0 - r1)));
-            return std::array<EngineSceneVertex, 2>{{
-                {Vector3Add(a, Vector3Scale(spoke, r0)), n, material},
-                {Vector3Add(b, Vector3Scale(spoke, r1)), n, material}}};
-        };
-        auto prev = edge(radial);
-        for (int i = 1; i <= sides; ++i) {
-            const float angle = tau * float(i) / sides;
-            const auto next = edge(i == sides ? radial : Vector3Add(Vector3Scale(radial, std::cos(angle)),
-                                                                   Vector3Scale(tangent, std::sin(angle))));
-            if (r1 > 0) smoothQuad(mesh, prev[0], next[0], next[1], prev[1]);
-            else mesh.insert(mesh.end(), {prev[0], next[0], prev[1]});
-            if (rimWidth > 0) {
-                // A retaining lip is an annulus, not a second disc coplanar with the casing.
-                auto inner = [=](Vector3 p, Vector3 center, float radius) {
-                    return Vector3Lerp(p, center, rimWidth / radius);
-                };
-                const auto p = prev[0].position, q = next[0].position;
-                const auto s = prev[1].position, t = next[1].position;
-                quad(mesh, p, inner(p,a,r0), inner(q,a,r0), q, material);
-                quad(mesh, s, t, inner(t,b,r1), inner(s,b,r1), material);
-            } else if (caps) {
-                tri(mesh, a, next[0].position, prev[0].position, material);
-                if (r1 > 0) tri(mesh, b, prev[1].position, next[1].position, material);
-            }
-            prev = next;
-        }
-    }
 
     Vector4 pipeColor(float kelvin) {
         const float warmth = std::clamp((kelvin - 300) / 360, 0.0f, 1.0f);
         const float glow = std::clamp((kelvin - 660) / 420, 0.0f, 1.0f);
         return {0.30f + 0.60f * warmth, 0.265f - 0.125f * warmth + 0.32f * glow,
                 0.235f - 0.175f * warmth, glow > 0 ? 0.8f * glow : -.48f};
-    }
-
-    constexpr float unitsPerMeter = test_stand::unitsPerMeter;
-
-    // Faces of a closed surface wound so their normals point away from an interior point.
-    void outwardQuad(Mesh& mesh, Vector3 a, Vector3 b, Vector3 c, Vector3 d, Vector3 inside, Vector4 material) {
-        const auto n = Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(c, a));
-        if (Vector3DotProduct(n, Vector3Subtract(a, inside)) < 0) {
-            std::swap(b, d);
-        }
-        quad(mesh, a, b, c, d, material);
-    }
-
-    void outwardTri(Mesh& mesh, Vector3 a, Vector3 b, Vector3 c, Vector3 inside, Vector4 material) {
-        const auto n = Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(c, a));
-        if (Vector3LengthSqr(n) < 1e-14f) {
-            return;
-        }
-        if (Vector3DotProduct(n, Vector3Subtract(a, inside)) < 0) {
-            std::swap(b, c);
-        }
-        tri(mesh, a, b, c, material);
-    }
-
-    /*
-        A tractor blade along +Z of the hub frame, turning toward -Y and pulling toward +X.
-        Loft the drawing at its section stations and rotate each section around its pitch datum.
-        Only the root blend depends on the type of fitting.
-    */
-    void blade(Mesh& mesh, Vector3 hub, Matrix spin, float radius, float pitchToDiameter, float pitchOffset_rad,
-               Vector4 paint, Vector4 tipPaint, float chordScale, BladeType type, const PropellerHub& mount) {
-        const auto stations = bladeSpans(type);
-        constexpr int sides = std::size(prop_drawing::foil);
-        const auto section = [&](std::size_t k) {
-            const float span = k == 0 ? mount.rootStation() - (mount.integralWood ? .020f : .004f)
-                             : k == 1 ? std::min(mount.shoulderStation(), stations[2]-.003f) : stations[k];
-            const auto s = bladeSection(type, span);
-            std::array<Vector3, 2 * sides - 2> ring;
-            const float beta = bladeAngle(s, pitchToDiameter) + pitchOffset_rad;
-            const float chord = s.chordFraction * radius * chordScale;
-            const Vector3 alongChord{-std::sin(beta), std::cos(beta), 0}; // leading to trailing edge
-            const Vector3 suction{std::cos(beta), std::sin(beta), 0};     // faces forward
-            for (int i = 0; i < sides; ++i) {
-                const float x = prop_drawing::foil[i].x;
-                const auto [camber, half, shift] = bladeProfile(s, x);
-                const auto at = [&](float normal, float face) {
-                    const auto foil = Vector3Add(Vector3Scale(alongChord, (x + face * shift - s.axis) * chord),
-                                                 Vector3Scale(suction, normal * chord));
-                    // A round tenon can rotate in its bearing at any pitch. Blend into the
-                    // twisted airfoil beyond the cuff instead of running a sharp edge through it.
-                    const float phi = std::acos(1-2*x);
-                    const auto tenon = Vector3Scale(Vector3Add(Vector3Scale(alongChord, -std::cos(phi)),
-                        Vector3Scale(suction, face * std::sin(phi))), mount.rootRadius() * radius);
-                    auto local = Vector3Lerp(tenon, foil, k == 0 ? 0.f : k == 1 ? .64f : 1.f);
-                    local.z = span * radius;
-                    return Vector3Add(hub, Vector3Transform(local, spin));
-                };
-                ring[i] = at(camber + half, 1);
-                if (i > 0 && i < sides - 1) {
-                    ring[2 * sides - 2 - i] = at(camber - half, -1);
-                }
-            }
-            // The swept wooden tip no longer contains the shaft centreline.
-            return std::pair{ring, Vector3Lerp(ring[0], ring[sides-1], .5f)};
-        };
-        // A shared normal across sections and the round leading edge, but
-        // separate one-sided tangents on the two lips of the trailing edge.
-        constexpr int count = 2 * sides - 2;
-        std::array<decltype(section(0)), std::tuple_size_v<decltype(stations.radii)>> storage;
-        std::span rings(storage.data(), stations.size());
-        for (std::size_t k = 0; k < rings.size(); ++k) rings[k] = section(k);
-        const auto vertex = [&](std::size_t k, int i, bool upper, Vector4 color) {
-            const auto& ring = rings[k].first;
-            const auto span = Vector3Subtract(rings[std::min(k+1, rings.size()-1)].first[i],
-                                              rings[k ? k-1 : 0].first[i]);
-            const auto before = ring[i == sides-1 && !upper ? i : (i+count-1)%count];
-            const auto after = ring[i == sides-1 && upper ? i : (i+1)%count];
-            const auto n = Vector3Normalize(Vector3CrossProduct(Vector3Subtract(after, before), span));
-            return EngineSceneVertex{ring[i], n, color};
-        };
-        for (std::size_t k = 1; k < rings.size(); ++k) {
-            const auto color = stations[k] > .93f ? tipPaint : paint;
-            for (int i = 0; i < count; ++i) {
-                const int j = (i+1)%count;
-                const bool upper = i < sides-1;
-                smoothQuad(mesh, vertex(k-1,i,upper,color), vertex(k-1,j,upper,color),
-                           vertex(k,j,upper,color), vertex(k,i,upper,color));
-            }
-        }
-        const auto& [inner, innerCenter] = rings.back();
-        for (std::size_t i = 0; i < inner.size(); ++i) {
-            const std::size_t j = (i + 1) % inner.size();
-            const auto n = Vector3CrossProduct(Vector3Subtract(inner[i], innerCenter),
-                                               Vector3Subtract(inner[j], innerCenter));
-            const auto radial = Vector3Subtract(innerCenter, hub);
-            if (Vector3DotProduct(n, radial) > 0) {
-                tri(mesh, innerCenter, inner[i], inner[j], tipPaint);
-            } else {
-                tri(mesh, innerCenter, inner[j], inner[i], tipPaint);
-            }
-        }
     }
 
     // One sector of a front-fitted spinner. Its inside edge starts on the rear
@@ -404,7 +203,6 @@ namespace {
         float radius;
     };
 
-    Vector3 meters(float x, float y, float z) { return {x * unitsPerMeter, y * unitsPerMeter, z * unitsPerMeter}; }
 
     // Exhaust smoke puffs drifting from the outlet and rising (without an airflow to carry streaklines), and the
     // flame of fuel burning in the pipe.
@@ -583,16 +381,6 @@ namespace {
         return Vector3Lerp(at(a), at(b), t);
     }
 
-    constexpr int pipeSides = 10;
-    struct PipeRing {
-        Vector3 centre;
-        Vector3 tangent;
-        float radius;
-        Vector3 inward{};
-        float innerScale = 1;
-        float station_m = 0;
-    };
-
     std::vector<PipeRing> roundedPipe(const PipeRoute<float>& route) {
         std::vector<Vector3> points;
         std::vector<float> radii;
@@ -661,43 +449,6 @@ namespace {
                          radii.back(), {}, 1,
                          station_m + Vector3Distance(points.back(), points[points.size() - 2]) / unitsPerMeter});
         return rings;
-    }
-
-    using PipeLoop = std::array<Vector3, pipeSides>;
-
-    PipeLoop pipeLoop(const PipeRing& ring, Vector3& radial, float scale) {
-        const auto axis = ring.tangent;
-        radial = Vector3Subtract(radial, Vector3Scale(axis, Vector3DotProduct(axis, radial)));
-        radial = Vector3Normalize(Vector3LengthSqr(radial) > 1e-6f ? radial : Vector3Perpendicular(axis));
-        const auto across = Vector3CrossProduct(axis, radial);
-        PipeLoop loop;
-        for (int i = 0; i < pipeSides; ++i) {
-            const float a = tau * float(i) / pipeSides;
-            const auto spoke = Vector3Add(Vector3Scale(radial, std::cos(a)), Vector3Scale(across, std::sin(a)));
-            const float inside = std::max(0.0f, Vector3DotProduct(spoke, ring.inward));
-            const auto shape = Vector3Add(spoke, Vector3Scale(ring.inward, (ring.innerScale - 1) * inside));
-            loop[i] = Vector3Add(ring.centre, Vector3Scale(shape, ring.radius * scale));
-        }
-        return loop;
-    }
-
-    void pipeSpan(Mesh& mesh, const PipeLoop& a, const PipeLoop& b, Vector4 material, float from = 0, float to = 1) {
-        const auto normal = [&](const PipeLoop& ring, int i) {
-            const auto across = Vector3Subtract(ring[(i+1)%pipeSides], ring[(i+pipeSides-1)%pipeSides]);
-            return Vector3Normalize(Vector3CrossProduct(across, Vector3Subtract(b[i], a[i])));
-        };
-        std::array<Vector3, pipeSides> na, nb;
-        for (int i = 0; i < pipeSides; ++i) {
-            na[i] = normal(a, i);
-            nb[i] = normal(b, i);
-        }
-        const auto vertex = [&](int i, float t) {
-            return EngineSceneVertex{Vector3Lerp(a[i], b[i], t), Vector3Lerp(na[i], nb[i], t), material};
-        };
-        for (int i = 0; i < pipeSides; ++i) {
-            const int next = (i + 1) % pipeSides;
-            smoothQuad(mesh, vertex(i,from), vertex(next,from), vertex(next,to), vertex(i,to));
-        }
     }
 
     void routeTube(Mesh& mesh, const PipeRoute<float>& route, float scale, Vector4 material, bool capped = true) {
@@ -844,7 +595,6 @@ namespace {
         return wall;
     }
 
-    void rod(Mesh&, std::array<float,3>, std::array<float,3>, float, Vector4);
 
     void recoilStarter(Mesh& mesh, float stroke) {
         rod(mesh,{-.065f,0,0},{-.036f,0,0},.058f,dark);
@@ -1847,7 +1597,6 @@ namespace {
         motor and instrument sender where the layout puts them, wired by cables along their routes. Normally the
         cables are black insulation; in X-ray mode all wires share a neutral finish and bands follow signed current.
     */
-    void sphere(Mesh& mesh, Vector3 centre, float radius, Vector4 material, int slices = 18, int stacks = 10);
 
     constexpr float groundCableCrossSection_m2 = 16e-6f;
     constexpr float wireFlowThreshold_A = 0.05f;
@@ -2076,13 +1825,11 @@ namespace {
         }
     }
 
-    constexpr Vector4 standPaint{0.30f, 0.34f, 0.30f, 0};
-
     void standFoot(Mesh& mesh, Vector3 foot, float t) {
-        box(mesh, foot, {0.18f * t, 0.15f * t, 0.025f * t}, dark);
-        for (float dx : {-.12f,.12f}) for (float dy : {-.095f,.095f}) {
-            tube(mesh, Vector3Add(foot,{dx*t,dy*t,.025f*t}), Vector3Add(foot,{dx*t,dy*t,.052f*t}),
-                 .022f*t,.022f*t,steel,true,6);
+        static const auto& rest=fbx::asset("hangar").require("StandFoot");
+        for(auto v:rest) {
+            v.position=Vector3Add(foot,Vector3Scale(v.position,t));
+            mesh.push_back(v);
         }
     }
 
@@ -2092,18 +1839,19 @@ namespace {
         const float shoulder = mount.rearX_m * unitsPerMeter;
         const float ringX = shoulder - .21f*r, radius = 1.19f*r;
         const Vector3 centre{ringX, 0, -drop};
-        // A tubular mounting ring leaves the rear accessory drive open.
-        const auto section = [&](float angle) {
-            Vector3 normal{1, 0, 0};
-            const auto p = Vector3Add(centre, Vector3Scale(radial(angle), radius));
-            return pipeLoop({p, radial(angle + tau/4), .06f*r}, normal, 1);
+        static const auto& model=fbx::asset("hangar");
+        // Mount geometry is in crankcase radii. The service trays follow
+        // the size and position of the installed engine's accessories.
+        const auto place=[&](const char* name,Vector3 position,Matrix pose=MatrixIdentity(),
+                             Vector3 scale=Vector3{1,1,1}) {
+            for(auto v:model.require(name)) {
+                const auto local=Vector3Scale(Vector3Multiply(v.position,scale),r);
+                v.position=Vector3Add(position,Vector3Transform(local,pose));
+                v.normal=Vector3Transform(Vector3Normalize(Vector3Divide(v.normal,scale)),pose);
+                mesh.push_back(v);
+            }
         };
-        auto previous = section(0);
-        for (int i = 1; i <= 40; ++i) {
-            const auto next = section(tau * i / 40);
-            pipeSpan(mesh, previous, next, standPaint);
-            previous = next;
-        }
+        place("MountRing",centre);
         // The crankcase ears shake with the block. The rubber bushes bridge
         // their actual positions to the stationary ring, not to the deck.
         for (int i = 0; i < 8; ++i) {
@@ -2114,10 +1862,10 @@ namespace {
                 return Vector3Add(Vector3Transform(p, rotation), offset);
             };
             const auto anchor = Vector3Add(centre, Vector3Scale(dir, radius));
-            box(mesh, ear(0, 1.07f*r), {.048f*r,.095f*r,.19f*r}, casting, MatrixMultiply(bankTilt(angle), rotation));
-            tube(mesh, anchor, ear(0, radius), .085f*r, .075f*r, dark);
-            tube(mesh, ear(.04f, radius), ear(.085f, radius), .054f*r, .054f*r, steel, true, 6);
-            tube(mesh, Vector3Subtract(anchor, {.09f*r,0,0}), anchor, .052f*r, .052f*r, steel, true, 6);
+            place("CrankcaseEar",ear(0,1.07f*r),MatrixMultiply(bankTilt(angle),rotation));
+            stretch(mesh,model.require("MountBush"),anchor,ear(0,radius),r);
+            stretch(mesh,model.require("EarBolt"),ear(.04f,radius),ear(.085f,radius),r);
+            place("RingBolt",anchor);
         }
 
         // Stay behind the cylinders until below the heads, then splay the
@@ -2125,17 +1873,17 @@ namespace {
         const float beamZ = -drop - std::max(mount.clearance_m * unitsPerMeter, 2.8f*r);
         const float strutY = .90f*r;
         const float topZ = -drop - std::sqrt(radius*radius - strutY*strutY);
-        box(mesh, {ringX,0,beamZ}, {.14f*r,1.17f*r,.15f*r}, standPaint);
+        place("Crossbeam",{ringX,0,beamZ});
         for (float side : {-1.f,1.f}) {
             const Vector3 knee{ringX,side*.96f*r,beamZ};
-            tube(mesh, {ringX,side*strutY,topZ}, knee, .085f*r, .105f*r, standPaint);
+            stretch(mesh,model.require("MountStrut"),{ringX,side*strutY,topZ},knee,r);
             const float footY = side*2.35f*r;
-            box(mesh, {ringX,footY,deckTop+.13f*r}, {2.55f*r,.10f*r,.10f*r}, standPaint);
+            place("MountSkid",{ringX,footY,deckTop+.13f*r});
             const float span = 2.45f*r;
             for (float end : {-1.f,1.f}) {
                 const Vector3 foot{ringX + end*span, footY, deckTop};
                 standFoot(mesh, foot, 2*r);
-                tube(mesh, foot, knee, .155f*r, .125f*r, standPaint);
+                stretch(mesh,model.require("MountLeg"),foot,knee,r);
             }
 
             // Rear-mounted service equipment used to hang from its hoses.
@@ -2147,10 +1895,10 @@ namespace {
                     const Vector3 p{c.x + dx*half.x, c.y, c.z - half.z - .04f*r};
                     return Vector3Add(Vector3Transform(p, rotation), offset);
                 };
-                box(mesh, seat(0), {half.x + .06f*r, half.y + .05f*r, .045f*r}, standPaint, rotation);
+                place("Tray",seat(0),rotation,{half.x/r+.06f,half.y/r+.05f,1});
                 const auto brace = Vector3Lerp(knee, {ringX - span, footY, deckTop}, .31f);
-                tube(mesh, knee, seat(.65f), .062f*r, .06f*r, standPaint);
-                tube(mesh, brace, seat(-.65f), .062f*r, .06f*r, standPaint);
+                stretch(mesh,model.require("TrayBrace"),knee,seat(.65f),r);
+                stretch(mesh,model.require("TrayBrace"),brace,seat(-.65f),r);
             };
             for (const auto& vessel : layout.vessels)
                 if (vessel.role == VesselRole::oilTank || vessel.role == VesselRole::oilCooler) shelf(vessel);
@@ -2161,24 +1909,13 @@ namespace {
 
     // The deck stays fixed. The bearer height follows the installed crank
     // axis, not the propeller axis or the momentary mount displacement.
-    void testStand(Mesh& mesh, const test_stand::Layout& stand, const EngineLayout<float>* layout,
+    void testStand(Mesh& mesh, EngineSceneModel design, const test_stand::Layout& stand, const EngineLayout<float>* layout,
                    float deckTop, float drop, Matrix rotation, Vector3 offset) {
         const float s = stand.size;
         const float t = std::max(s, 0.45f);
         const Vector3 lug = meters(stand.mount_m[0], stand.mount_m[1], stand.mount_m[2]);
-        const float deckX0 = stand.deckX_m[0] * unitsPerMeter, deckX1 = stand.deckX_m[1] * unitsPerMeter;
-        castBox(mesh, {0.5f * (deckX0 + deckX1), 0, deckTop - 0.08f},
-            {0.5f * (deckX1 - deckX0), stand.deckHalfWidth_m * unitsPerMeter, 0.08f}, {0.19f, 0.23f, 0.26f, 0});
-        const float width = stand.deckHalfWidth_m * unitsPerMeter;
-        for (float side : {-1.f,1.f}) {
-            const float edge = side*(width-.10f);
-            box(mesh,{.5f*(deckX0+deckX1),edge,deckTop+.002f},
-                {.5f*(deckX1-deckX0)-.08f,.026f,.003f},{.70f,.45f,.13f,0});
-            for (int i=0; i<=8; ++i) {
-                const float x = std::lerp(deckX0+.15f,deckX1-.15f,i/8.f);
-                tube(mesh,{x,edge,deckTop+.005f},{x,edge,deckTop+.013f},.018f,.018f,dark,true,6);
-            }
-        }
+        static const auto& model=fbx::asset("hangar");
+        model.append(mesh,"StandDeck"+std::to_string(int(design)),{0,0,deckTop});
         if (const auto mount = layout ? test_stand::radialMount(*layout) : std::nullopt) {
             radialStand(mesh, *layout, *mount, deckTop, drop, rotation, offset);
             return;
@@ -2187,15 +1924,19 @@ namespace {
         const float postX = lug.x + 0.17f * s;
         const float footY = lug.y + 0.61f * s;
         for (const float side : {-1.0f, 1.0f}) {
-            box(mesh, {0, lug.y * side, bearerZ}, {lug.x + 0.27f * s, 0.06f * t, 0.06f * t}, standPaint);
+            for(auto v:model.require("Bearer")) {
+                v.position=Vector3Multiply(v.position,{lug.x+.27f*s,t,t});
+                v.position=Vector3Add(v.position,{0,lug.y*side,bearerZ});
+                mesh.push_back(v);
+            }
             for (const float xPost : {-postX, postX}) {
                 const Vector3 top{xPost, lug.y * side, bearerZ - 0.06f * t};
                 const Vector3 foot{xPost * 1.25f, footY * side, deckTop};
-                tube(mesh, foot, top, 0.075f * t, 0.06f * t, standPaint);
+                stretch(mesh,model.require("StandPost"),foot,top,t);
                 standFoot(mesh, foot, t);
             }
-            tube(mesh, {-1.25f * postX, footY * side, deckTop + 0.1f * t}, {postX, lug.y * side, bearerZ - 0.08f * t},
-                 0.035f * t, 0.035f * t, standPaint);
+            stretch(mesh,model.require("StandBrace"),{-1.25f*postX,footY*side,deckTop+.1f*t},
+                    {postX,lug.y*side,bearerZ-.08f*t},t);
         }
         for (const float xMount : {-lug.x, lug.x}) {
             for (const float yMount : {-lug.y, lug.y}) {
@@ -2203,11 +1944,14 @@ namespace {
                     return Vector3Add(Vector3Transform({xMount, y, z}, rotation), offset);
                 };
                 const auto pad = moving(yMount, lug.z);
-                box(mesh, pad, Vector3Scale({.10f,.07f,.05f}, s), dark, rotation);
-                // The bearer spacing can be wider than the installed sump.
-                tube(mesh, moving(.5f*yMount, .5f*lug.z), pad, .08f*s, .05f*s, casting);
-                tube(mesh, {xMount, yMount, bearerZ + .06f*t}, moving(yMount, lug.z - .05f*s),
-                     .06f*t, .05f*t, dark);
+                for(auto v:model.require("MountPad")) {
+                    v.position=Vector3Add(pad,Vector3Transform(Vector3Scale(v.position,s),rotation));
+                    v.normal=Vector3Transform(v.normal,rotation);
+                    mesh.push_back(v);
+                }
+                stretch(mesh,model.require("Lug"),moving(.5f*yMount,.5f*lug.z),pad,s);
+                stretch(mesh,model.require("Isolator"),{xMount,yMount,bearerZ+.06f*t},
+                        moving(yMount,lug.z-.05f*s),t);
             }
         }
     }
@@ -2500,6 +2244,8 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     mark(&BuildTimes::setup);
     const auto setupEnd=last;
     buildTerrain(frameSeconds);
+    if(routeWorker || inspectNetwork) updateRoutes();
+    if(presentingRoutes) presentRoutes();
     mark(&BuildTimes::terrain);
     updateSlipway(state);
     advanceCrossings(frameSeconds);
@@ -2561,7 +2307,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
             workshopDraw->buildingFirst=hangarStart;
         }
         else vertices.insert(vertices.end(),hangarStatic.begin(),hangarStatic.end());
-        wallPlateMesh(vertices,plates);
+        wallPlateMesh(vertices,plates,hall.floor_m);
         if(services.valid()) {
             services.get();
             vertices.insert(vertices.end(),hangarServices.begin(),hangarServices.end());
@@ -2617,9 +2363,9 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     wakeRect={};
     // The wake texture and wave uniforms must belong to the same body.
     // A docked or unattended launch must not displace a driver's ford.
-    if(renderTruck && truck.driving && truck.water && !terrainMesh.empty())
+    if(renderTruck && truck.driving && truck.water && !terrainVertices().empty())
         buildWake(vertices,*truck.water,0);
-    else if(renderBoat && (boat.aboard || boat.adrift || boat.tow) && !terrainMesh.empty() &&
+    else if(renderBoat && (boat.aboard || boat.adrift || boat.tow) && !terrainVertices().empty() &&
             !boat.onLand && mappedWater(boatDatumX()+boat.x,boat.y).value_or(false)) buildWake(vertices,boat.water,boatDatumX());
     sortedGlassStart = vertices.size();
     vertices.insert(vertices.end(),truckGlass.begin(),truckGlass.end());
@@ -2672,35 +2418,6 @@ namespace {
         m.m4 = o.span[0]; m.m5 = o.span[1]; m.m6 = o.span[2];
         m.m8 = o.up[0]; m.m9 = o.up[1]; m.m10 = o.up[2];
         return m;
-    }
-
-    Vector3 toScene(const std::array<float, 3>& world_m) {
-        return {world_m[0] * unitsPerMeter, world_m[1] * unitsPerMeter, world_m[2] * unitsPerMeter};
-    }
-
-    void sphere(Mesh& mesh, Vector3 centre, float radius, Vector4 material, int slices, int stacks) {
-        const auto first = mesh.size();
-        const auto point = [&](int stack, int slice) {
-            const float polar = std::numbers::pi_v<float> * float(stack) / float(stacks);
-            const float azimuth = tau * float(slice) / float(slices);
-            return Vector3Add(centre, Vector3Scale({std::sin(polar) * std::cos(azimuth),
-                                                    std::sin(polar) * std::sin(azimuth), std::cos(polar)}, radius));
-        };
-        for (int stack = 0; stack < stacks; ++stack) {
-            for (int slice = 0; slice < slices; ++slice) {
-                const auto a = point(stack, slice), b = point(stack + 1, slice), c = point(stack + 1, slice + 1),
-                           d = point(stack, slice + 1);
-                if (stack == 0) {
-                    outwardTri(mesh, a, b, c, centre, material);
-                } else if (stack + 1 == stacks) {
-                    outwardTri(mesh, a, b, d, centre, material);
-                } else {
-                    outwardQuad(mesh, a, b, c, d, centre, material);
-                }
-            }
-        }
-        for (auto k = first; k < mesh.size(); ++k)
-            mesh[k].normal = Vector3Normalize(Vector3Subtract(mesh[k].position, centre));
     }
 
     /*
@@ -2792,29 +2509,28 @@ namespace {
     // The smoke rake ahead of the propeller with one nozzle per smoke line pointing aft: an upright pipe, or a
     // level one between two posts.
     void smokeRakeMesh(Mesh& mesh, const test_stand::SmokeRake& rake, float nozzleLength_m, const test_stand::Layout& stand, float deckTop, float floorZ) {
-        constexpr Vector4 pipe{0.55f, 0.57f, 0.58f, 0};
-        const float radius = test_stand::rakeRadius_m * unitsPerMeter;
+        static const auto& model=fbx::asset("hangar");
+        const auto& pipe=model.require("RakePipe");
         const float overhang = test_stand::rakeOverhang_m;
         const auto post = [&](float y_m, float top_m) {
             const float bottom = rake.x_m >= stand.deckX_m[0] && rake.x_m <= stand.deckX_m[1] &&
                                  std::abs(y_m) <= stand.deckHalfWidth_m ? deckTop : floorZ;
             const Vector3 foot = meters(rake.x_m, y_m, 0);
-            tube(mesh, {foot.x, foot.y, bottom}, {foot.x, foot.y, top_m * unitsPerMeter}, radius, radius, pipe);
-            box(mesh, {foot.x, foot.y, bottom + 0.5f * radius}, {4 * radius, 4 * radius, 0.5f * radius}, dark);
+            stretch(mesh,pipe,{foot.x,foot.y,bottom},{foot.x,foot.y,top_m*unitsPerMeter});
+            model.append(mesh,"RakeFoot",{foot.x,foot.y,bottom});
         };
         if (rake.horizontal) {
             const float z = rake.first_m[1];
             const float y0 = rake.first_m[0] - overhang, y1 = rake.last_m[0] + overhang;
             post(y0, z + 0.5f * overhang);
             post(y1, z + 0.5f * overhang);
-            tube(mesh, meters(rake.x_m, y0, z), meters(rake.x_m, y1, z), radius, radius, pipe);
+            stretch(mesh,pipe,meters(rake.x_m,y0,z),meters(rake.x_m,y1,z));
         } else {
             post(rake.first_m[0], rake.last_m[1] + overhang);
         }
         for (int i = 0; i < rake.count; ++i) {
             const auto [y, z] = rake.nozzle(i);
-            tube(mesh, meters(rake.x_m, y, z), meters(rake.x_m - nozzleLength_m, y, z), 0.4f * radius,
-                 0.3f * radius, brass);
+            stretch(mesh,model.require("RakeNozzle"),meters(rake.x_m,y,z),meters(rake.x_m-nozzleLength_m,y,z));
         }
     }
 
@@ -3093,7 +2809,7 @@ namespace {
 #include "render/native_terrain.inl"
 
 std::pair<uint32_t,uint32_t> EngineScene::shadowTerrain(float centerY,float reach) const {
-    if(terrainMesh.empty() || !terrainCells) return {};
+    if(terrainVertices().empty() || !terrainCells) return {};
     if(nativeTerrain) reach+=nativeTerrain->padding*terrainSpacing;
     const float y=centerY-gridCenter.y;
     const int first=std::clamp(int(std::floor(terrainIndex(y-reach))),0,terrainCells);
@@ -3118,7 +2834,7 @@ float EngineScene::terrainIndex(float offset) const {
 }
 
 float EngineScene::foundationDepth(const Instance& building) const {
-    if(terrainMesh.empty()) return 0;
+    if(terrainVertices().empty()) return 0;
     const auto p=building.positionAngle,s=building.sizeTint;
     const float c=std::abs(std::cos(p.w)),sn=std::abs(std::sin(p.w));
     const float rx=c*s.x+sn*s.y,ry=sn*s.x+c*s.y;
@@ -3130,7 +2846,7 @@ float EngineScene::foundationDepth(const Instance& building) const {
     float low=p.z;
     for(int y=bottom;y<=top;++y) for(int x=left;x<=right;++x) {
         const int i=y*terrainCells+x;
-        const auto* v=terrainMesh.data()+6*i;
+        const auto* v=terrainVertices().data()+6*i;
         low=std::min({low,v[0].position.z,v[1].position.z,v[2].position.z,v[5].position.z});
         if(nativeTerrain) low=std::min(low,nativeTerrain->cellFloor[i]);
     }
@@ -3187,7 +2903,7 @@ void fillTerrainGaps(std::vector<float>& grid,int side,float fallback) {
 } // namespace
 
 std::pair<size_t,size_t> EngineScene::terrainUpload(std::uint64_t uploaded) const {
-    if(uploaded<terrainFullRevision || !terrainSpline.active()) return {0,terrainMesh.size()};
+    if(uploaded<terrainFullRevision || !terrainSpline.active()) return {0,terrainVertices().size()};
     const size_t stride=6*terrainCells;
     if(uploaded+1==terrainGeneration && dirtyEndRow>dirtyFirstRow)
         return {stride*dirtyFirstRow,stride*(dirtyEndRow-dirtyFirstRow)};
@@ -3213,7 +2929,7 @@ void EngineScene::refreshLocalSurface() {
         const float shore=roadGrade->sample(mid+x,mid+y,h,[&](float a,float b){return interpolatedHeight(a,b);});
         z[j*n+i]=shore;
         if(!i || !j || i==n-1 || j==n-1 || waterSurface.mouthCut(k)<=0) continue;
-        auto* v=&terrainMesh[6*((mid+y)*terrainCells+mid+x)];
+        auto* v=&(*terrainStorage)[6*((mid+y)*terrainCells+mid+x)];
         if(v->position.z==shore || v->bedOffset()==0) continue;
         // A newly streamed bank can ease into its final grade. Re-evaluate
         // the other endpoint against the leveled channel first, then weld
@@ -3233,7 +2949,7 @@ void EngineScene::refreshLocalSurface() {
         if(incremental && z[k]==surfaceHeights[k] &&
            z[k-1]==surfaceHeights[k-1] && z[k+1]==surfaceHeights[k+1] &&
            z[k-n]==surfaceHeights[k-n] && z[k+n]==surfaceHeights[k+n]) continue;
-        auto* v=&terrainMesh[6*((mid+j-span)*terrainCells+mid+i-span)];
+        auto* v=&(*terrainStorage)[6*((mid+j-span)*terrainCells+mid+i-span)];
         const auto [left,right,down,up]=roadGrade->stencil((mid+j-span)*row+mid+i-span);
         // Use the displaced solid surface on both sides of the shoreline.
         const auto solid=[&](int a,int b) {
@@ -3260,6 +2976,122 @@ EngineScene::EngineScene(TerrainOnly) {}
 
 void EngineScene::enableTerrainWorker() {
     if(!terrainBack) terrainBack.reset(new EngineScene(TerrainOnly{}));
+}
+
+std::unique_ptr<EngineScene> EngineScene::createArrival(world::Geodetic target,
+                                                        std::optional<std::size_t> workshop) const {
+    auto next=std::unique_ptr<EngineScene>(new EngineScene(TerrainOnly{}));
+    next->terrainBase_m=terrainBase_m;
+    next->hall=hall;
+    next->lastRanges=next->objectRanges=objectRanges;
+    next->trafficForward=trafficForward;
+    next->trafficConeCos=trafficConeCos;
+    if(workshop) {
+        next->planetWorld.teleportTo(*workshop);
+    } else {
+        next->planetWorld.setLocation(getGlobalLocation());
+        next->sailingFrame=sailingFrame;
+        // A place search keeps the current sea datum. A workshop transfer
+        // instead calibrates its own dock from the incoming elevation tiles.
+        next->terrainReferenceSet=terrainReferenceSet;
+        next->terrainReference_m=terrainReference_m;
+        next->terrainSourceReference_m=terrainSourceReference_m;
+        next->coarseDockHeight=coarseDockHeight;
+        const auto p=next->terrainFrame().toLocal(target);
+        const float reach=std::max(cameraRadius(),std::min(buildingRadiusLimit(),objectRanges.buildingBudget()*unitsPerMeter));
+        if(std::hypot(p.east_m,p.north_m,p.up_m)*unitsPerMeter>=reach) {
+            target.height_m=0;
+            next->flightFrame.emplace(target);
+        }
+    }
+    target.height_m=0;
+    const auto p=next->terrainFrame().toLocal(target);
+    next->observer=meters(p.east_m,p.north_m,50);
+    next->renderWorkshop=!next->flightFrame && !next->sailingFrame && Vector3Length(next->observer)<=cameraRadius();
+    // Reserve a new revision range so old Vulkan buffers cannot look current
+    // when the destination's terrain and placement revisions move together.
+    next->terrainGeneration=terrainGeneration+(std::uint64_t{1}<<32);
+    next->routeEpoch=routeEpoch+1;
+    next->enableTerrainWorker();
+    next->setRouteParameters(routeParameters());
+    next->enableRouteStreaming({}, {}, true);
+    return next;
+}
+
+void EngineScene::prepareArrival(float seconds) {
+    if(!terrainCenter) return;
+    buildTerrain(seconds);
+    updateRoutes();
+}
+
+void EngineScene::adoptArrival(EngineScene& b) {
+    // Transfer only the destination's CPU state. Vehicles, controls, clocks,
+    // rendering and the listener remain owned by the live scene. The async
+    // terrain task refers to its heap-allocated back buffer, so move both.
+    changeFlightFrame(b.flightFrame);
+    using std::swap;
+    swap(terrainBack,b.terrainBack);
+    swap(terrainWork,b.terrainWork);
+    swap(terrainStop,b.terrainStop);
+    swap(terrainEpoch,b.terrainEpoch);
+    swap(submittedCenter,b.submittedCenter);
+    swap(terrainRetry,b.terrainRetry);
+    swap(terrainElapsed,b.terrainElapsed);
+    swap(blendElapsed,b.blendElapsed);
+    swap(terrainTiles,b.terrainTiles);
+    swap(sourceMaps,b.sourceMaps);
+    swap(sourceHorizon,b.sourceHorizon);
+    swap(mapWindow,b.mapWindow);
+    swap(horizonWindow,b.horizonWindow);
+    swap(buildingWindow,b.buildingWindow);
+    swap(skylineWindow,b.skylineWindow);
+    swap(depthWindow,b.depthWindow);
+    swap(terrainStorage,b.terrainStorage);
+    swap(nativeTerrain,b.nativeTerrain);
+    swap(terrainGrid,b.terrainGrid);
+    swap(surfaceHeights,b.surfaceHeights);
+    swap(terrainSpline,b.terrainSpline);
+    swap(waterSurface,b.waterSurface);
+    swap(roadGrade,b.roadGrade);
+    swap(trafficScenery,b.trafficScenery);
+    swap(trees,b.trees);
+    swap(treePatches,b.treePatches);
+    swap(grassCaches,b.grassCaches);
+    swap(houses,b.houses);
+    swap(towers,b.towers);
+    swap(buildingPatches,b.buildingPatches);
+    swap(roadSigns,b.roadSigns);
+    swap(crossingSites,b.crossingSites);
+    swap(routeWorker,b.routeWorker);
+    routeEpoch=b.routeEpoch;
+    routeInputRevision=b.routeInputRevision;
+    terrainFullRevision=terrainGeneration=b.terrainGeneration;
+    terrainCenter=b.terrainCenter;
+    terrainCells=b.terrainCells;
+    innerCells=b.innerCells;
+    middleCells=b.middleCells;
+    terrainSpacing=b.terrainSpacing;
+    outerSpacing=b.outerSpacing;
+    horizonSpacing=b.horizonSpacing;
+    gridCenter=b.gridCenter;
+    meshOrigin=b.meshOrigin;
+    tileWidth_m=b.tileWidth_m;
+    localRadius=b.localRadius;
+    terrainLod=b.terrainLod;
+    terrainAltitudeBand=b.terrainAltitudeBand;
+    terrainReferenceSet=b.terrainReferenceSet;
+    terrainReference_m=b.terrainReference_m;
+    terrainSourceReference_m=b.terrainSourceReference_m;
+    coarseDockHeight=b.coarseDockHeight;
+    generatedTrees_m=b.generatedTrees_m;
+    generatedBuildings_m=b.generatedBuildings_m;
+    renderWorkshop=b.renderWorkshop;
+    terrainMeshDirty=b.terrainMeshDirty;
+    buildingsDirty=b.buildingsDirty;
+    selectedTerrain=~std::uint64_t{};
+    flightShift=FlightShift::none;
+    preloadTarget.reset();
+    ++deliveryEpoch;
 }
 
 void EngineScene::carryTruck(float before) {
@@ -3303,11 +3135,11 @@ void EngineScene::submitTerrain(float elapsed,TerrainJob job) try {
     b.flightFrame=flightFrame;
     b.sailingFrame=sailingFrame;
     b.observer=observer;
+    b.preloadTarget=preloadTarget;
     b.renderWorkshop=renderWorkshop;
     b.hall=hall;
     b.localRadius=localRadius;
     b.terrainLod=terrainLod;
-    b.limitRoadSlope=limitRoadSlope;
     b.lastRanges=lastRanges;
     b.terrainTiles=terrainTiles;
     b.setMapWindow(sourceMaps,buildingWindow,sourceHorizon,skylineWindow);
@@ -3348,11 +3180,10 @@ void EngineScene::submitTerrain(float elapsed,TerrainJob job) try {
     b.terrainMeshDirty=true;
     terrainMeshDirty=buildingsDirty=false;
     std::shared_ptr<const std::vector<Instance>> forest;
-    if(job==TerrainJob::buildings && trafficRoads) forest=trees;
+    if(job==TerrainJob::buildings && trafficNetwork()) forest=trees;
     terrainWork=std::async(std::launch::async,[&b,elapsed,forest=std::move(forest)] {
-        if(b.terrainJob==TerrainJob::bridges) {
-            for(auto& batch:b.bridges) batch.clear();
-            b.buildBridges();
+        if(b.terrainJob==TerrainJob::furniture) {
+            b.buildRouteFurniture();
             return;
         }
         if(b.terrainJob==TerrainJob::buildings) {
@@ -3363,13 +3194,13 @@ void EngineScene::submitTerrain(float elapsed,TerrainJob job) try {
                 b.trafficScenery=forest ? b.buildTrafficScenery(*forest) : nullptr;
             return;
         }
-        b.terrainMesh.clear();
+        b.clearTerrainStorage();
         b.terrainSpline.advance(elapsed);
         b.waterSurface.advance(elapsed);
         b.buildTerrain(elapsed);
         if(b.terrainCancel.stop_requested()) return;
-        if(b.trafficRoads) b.trafficScenery=b.buildTrafficScenery(*b.trees);
-        if(b.terrainLod==0 && b.lastRanges.trees_m>0 && !b.terrainMesh.empty()) {
+        if(b.terrainLod==0) b.trafficScenery=b.buildTrafficScenery(*b.trees);
+        if(b.terrainLod==0 && b.lastRanges.trees_m>0 && !b.terrainVertices().empty()) {
             b.selectGrass({b.gridCenter.x,b.gridCenter.y,0},{},true);
             // Copy the multi-megabyte snapshot off the presentation thread.
             if(!b.terrainCancel.stop_requested()) b.readyGrass=b.grassCaches;
@@ -3441,21 +3272,10 @@ void EngineScene::publishTerrain() {
     barrierCenter.reset();
     if(b.terrainJob==TerrainJob::buildings) invalidateChangedBuildings(b);
     else selectedTerrain=~std::uint64_t{};
-    if(b.terrainJob==TerrainJob::bridges) {
+    if(b.terrainJob==TerrainJob::furniture) {
         trafficScenery.reset();
-        std::swap(bridges,b.bridges);
-        std::swap(tracks,b.tracks);
-        std::swap(streets,b.streets);
-        trafficRoads=std::move(b.trafficRoads);
-        if(!streets.lines.empty() || !b.streets.lines.empty()) {
-            gradeRoads();
-            gradeRailways();
-            ++terrainGeneration;
-        }
-        rampPaint.swap(b.rampPaint);
         roadSigns.swap(b.roadSigns);
         std::swap(crossingSites,b.crossingSites);
-        truckDecks.clear();
         barriers.clear();
         return;
     }
@@ -3469,7 +3289,7 @@ void EngineScene::publishTerrain() {
     // Install geometry, wheel contact data and supported scenery together.
     // The old vectors go back to the worker for storage reuse.
     const float before=groundHeight(truckPosition(),nullptr);
-    std::swap(terrainMesh,b.terrainMesh);
+    std::swap(terrainStorage,b.terrainStorage);
     nativeTerrain=std::move(b.nativeTerrain);
     std::swap(terrainGrid,b.terrainGrid);
     std::swap(surfaceHeights,b.surfaceHeights);
@@ -3484,11 +3304,6 @@ void EngineScene::publishTerrain() {
     std::swap(roadGrade,b.roadGrade);
     std::swap(trees,b.trees);
     std::swap(treePatches,b.treePatches);
-    std::swap(bridges,b.bridges);
-    std::swap(tracks,b.tracks);
-    std::swap(streets,b.streets);
-    trafficRoads=std::move(b.trafficRoads);
-    rampPaint.swap(b.rampPaint);
     roadSigns.swap(b.roadSigns);
     std::swap(crossingSites,b.crossingSites);
     grassCaches.swap(b.readyGrass);
@@ -3502,7 +3317,6 @@ void EngineScene::publishTerrain() {
     meshOrigin=b.meshOrigin;
     tileWidth_m=b.tileWidth_m;
     generatedTrees_m=b.generatedTrees_m;
-    truckDecks.clear();
     barriers.clear();
     terrainFullRevision=++terrainGeneration;
     carryTruck(before);
@@ -3538,7 +3352,8 @@ void EngineScene::buildTerrain(float frameSeconds) {
     }
     // A vertical ascent may not cross a single map tile. Refresh shoreline
     // cuts through their fade, not the terrain lattice on every camera frame.
-    const float h=std::abs(observer.z)/unitsPerMeter;
+    const auto preload=preloadPosition();
+    const float h=std::abs(preload.z)/unitsPerMeter;
     const float radius=localRadius/unitsPerMeter;
     const float fineRadius=terrainDetail.fine_m();
     const auto regional=terrain::Lod::regional(radius);
@@ -3550,7 +3365,7 @@ void EngineScene::buildTerrain(float frameSeconds) {
         terrainMeshDirty=true;
     }
     constexpr float snap=Patch::snap_m*unitsPerMeter;
-    const Vector2 centre{std::round(observer.x/snap)*snap,std::round(observer.y/snap)*snap};
+    const Vector2 centre{std::round(preload.x/snap)*snap,std::round(preload.y/snap)*snap};
     if(localPatch && (centre.x!=gridCenter.x || centre.y!=gridCenter.y)) terrainMeshDirty=true;
     if(terrainBack && flightShift!=FlightShift::none) terrainMeshDirty=true;
     if(terrainBack && (terrainMeshDirty || buildingsDirty)) {
@@ -3565,7 +3380,10 @@ void EngineScene::buildTerrain(float frameSeconds) {
         selectedTerrain=~std::uint64_t{};
     }
     buildingsDirty=false;
-    if((terrainSpline.moving() || waterSurface.moving()) && !terrainMesh.empty()) {
+    if((terrainSpline.moving() || waterSurface.moving()) && !terrainVertices().empty()) {
+        // A route job reads the published vertex buffer only while
+        // extracting its ground facets. Defer mutation during that lease.
+        if(terrainStorage.use_count()>1) {blendElapsed+=std::max(0.f,frameSeconds);return;}
         // Blend the streamed datum at a fixed budget, not once per present.
         // Keep contact, mesh and supported objects on the same blend tick.
         if(terrainBack && frameSeconds>=0) {
@@ -3594,7 +3412,7 @@ void EngineScene::buildTerrain(float frameSeconds) {
                     const int row=terrainCells+1;
                     for(int y=0;y<terrainCells;++y) for(int x=0;x<terrainCells;++x) {
                         const int i=y*row+x;
-                        auto* v=&terrainMesh[6*(y*terrainCells+x)];
+                        auto* v=&(*terrainStorage)[6*(y*terrainCells+x)];
                         for(int k:{i,i+1,i+row+1,i,i+row+1,i+row}) {
                             if(waterSurface.wet(k)) v->material.z=waterSurface.height(k)*unitsPerMeter;
                             ++v;
@@ -3606,8 +3424,6 @@ void EngineScene::buildTerrain(float frameSeconds) {
                 // retaining offsets for elevated parts without respawning it.
                 if(landMoved) {
                     barrierCenter.reset();
-                    gradeRoads();
-                    gradeRailways();
                     const auto lift=[&](std::span<Instance> items) {
                         for(auto& instance:items) {
                             auto& p=instance.positionAngle;
@@ -3631,24 +3447,14 @@ void EngineScene::buildTerrain(float frameSeconds) {
                         patch.updateBounds(*trees);
                     }
                 }
-                // Only re-grade bridges when the changing relief reaches
-                // a deck or ramp. A distant crossing can have many spans.
-                const bool regrade=landMoved && std::ranges::any_of(bridges[bridgeDeck],[&](const Instance& deck) {
-                    const auto& p=deck.positionAngle;
-                    const float x=(p.x-gridCenter.x)/terrainSpacing,y=(p.y-gridCenter.y)/terrainSpacing;
-                    if(std::max(std::abs(x),std::abs(y))>=innerCells) return false;
-                    return terrainSpline.sample(x,y,0,true)!=0;
-                });
-                if(waterMoved || regrade || (landMoved && !terrainSpline.moving())) {
-                    // Finding ramps and level crossings walks the complete
-                    // transport network. Never run that on a render tick.
+                if(landMoved && !terrainSpline.moving()) {
+                    // Re-seat crossing gates and signs after a terrain blend.
                     if(terrainBack) {
-                        submitTerrain(0,TerrainJob::bridges);
+                        submitTerrain(0,TerrainJob::furniture);
                         return;
                     }
-                    for(auto& batch:bridges) batch.clear();
                     barrierCenter.reset();
-                    buildBridges();
+                    buildRouteFurniture();
                 }
             }
         }
@@ -3662,19 +3468,13 @@ void EngineScene::buildTerrain(float frameSeconds) {
     buildingPatches.clear();
     houses.clear();
     towers.clear();
-    for(auto& batch:bridges) batch.clear();
-    rampPaint={};
     roadSigns.clear();
     crossingSites.clear();
-    tracks={};
-    streets={};
-    trafficRoads.reset();
     trafficScenery.reset();
-    truckDecks.clear();
     barriers.clear();
     barrierCenter.reset();
     terrainMeshDirty = false;
-    terrainMesh.clear();
+    clearTerrainStorage();
     terrainGrid.clear();
     if(!localPatch) {
         terrainSpline.clear();
@@ -3726,7 +3526,7 @@ void EngineScene::buildTerrain(float frameSeconds) {
     const auto previousMaps=mapWindow;
     mapWindow=sourceMaps;
     std::vector<Water::Sample> hydro(levelWater ? row*row : 0);
-    terrainMesh.reserve(6 * terrainCells * terrainCells);
+    (*terrainStorage).reserve(6 * terrainCells * terrainCells);
     // Until the dock detail arrives, use the parent at the same coordinate
     // instead of letting unordered tile arrival move the entire landscape.
     const float datum = terrainDatum_m();
@@ -3818,7 +3618,7 @@ void EngineScene::buildTerrain(float frameSeconds) {
         }
         // The native patch follows the ground footprint. Altitude and FPS
         // must not replace a resident measurement with a parent sample.
-        const float x=(gridCenter.x+dx-observer.x)/unitsPerMeter,y=(gridCenter.y+dy-observer.y)/unitsPerMeter;
+        const float x=(gridCenter.x+dx-preload.x)/unitsPerMeter,y=(gridCenter.y+dy-preload.y)/unitsPerMeter;
         float radial=std::hypot(x,y);
         if(localPatch && radial>fineRadius && std::max(std::abs(dx),std::abs(dy))<=innerSpan)
             radial=std::min(radial,terrain::coreDistance_m(dx/unitsPerMeter,dy/unitsPerMeter,0)
@@ -4008,7 +3808,7 @@ void EngineScene::buildTerrain(float frameSeconds) {
         return renderWorkshop && std::max(std::abs(p.x),std::abs(p.y))<40*unitsPerMeter;
     },{},unitsPerMeter,&terrainFrame(),gridCenter);
     if(terrainCancel.stop_requested()) return;
-    grade->findValleys(terrainGrid,limitRoadSlope);
+    grade->findValleys(terrainGrid,false);
     roadGrade=std::move(grade);
     // The local zoom can still be in transit LOD or viewed from several
     // kilometres up. Coarse triangles carry the map, never a bed cut.
@@ -4038,11 +3838,11 @@ void EngineScene::buildTerrain(float frameSeconds) {
         for (int x = 0; x < terrainCells; ++x) {
             const auto a = point(x,y), b = point(x+1,y), c = point(x+1,y+1), d = point(x,y+1);
             const int i = y*row+x;
-            auto vertex = terrainMesh.size();
-            quad(terrainMesh,a,b,c,d,{0,0,0,-8});
+            auto vertex = (*terrainStorage).size();
+            quad((*terrainStorage),a,b,c,d,{0,0,0,-8});
             for (int j : {i,i+1,i+row+1,i,i+row+1,i+row}) {
-                terrainMesh[vertex].part=parts[j];
-                terrainMesh[vertex++].material = {atlas[j].x,atlas[j].y,
+                (*terrainStorage)[vertex].part=parts[j];
+                (*terrainStorage)[vertex++].material = {atlas[j].x,atlas[j].y,
                     waterSurface.wet(j) ? waterSurface.height(j)*unitsPerMeter : noWaterPlane,
                     -8-std::min(depths[j],100.f)};
             }
@@ -4069,7 +3869,7 @@ void EngineScene::buildTerrain(float frameSeconds) {
         generatedTrees_m=lastRanges.trees_m;
         generatedBuildings_m=lastRanges.buildings_m;
         buildMapObjects();
-        if(!terrainCancel.stop_requested()) buildBridges();
+        if(!terrainCancel.stop_requested()) buildRouteFurniture();
     }
 }
 
@@ -4256,11 +4056,12 @@ void EngineScene::buildMapObjects(bool buildingsOnly) {
 #include "render/trees.inl"
 #include "render/leaf_fall.inl"
 #include "traffic_signs.inl"
-#include "stone_bridge.inl"
-#include "railways.inl"
-#include "bridges.inl"
 #include "level_crossings.inl"
-#include "roads.inl"
+
+void EngineScene::buildRouteFurniture() {
+    buildLevelCrossings();
+    buildSigns();
+}
 
 EngineScene::BuildingFades EngineScene::buildingFades() const {
     BuildingFades fades{};
@@ -4472,31 +4273,6 @@ void EngineScene::selectScenery(Vector3 eye,view_settings::Scenery ranges,const 
     }
     if(ranges.trees_m>0) selectGrass(eye,sides);
     selectCrossings(eye);
-    selectRailways(eye);
-    for(int i=bridgeDeck;i<=roadStripe;++i) {
-        for(const auto& item:bridges[i]) {
-            const auto& p=item.positionAngle;
-            const float distance=Vector3Distance(eye,{p.x,p.y,p.z});
-            if(distance>=localRadius+(bridgeSweep(i) ? 24*unitsPerMeter : item.sizeTint.x)) continue;
-            if(i==bridgeRail && distance<(railway::detail-6)*unitsPerMeter && !tracks.lines.empty()) continue;
-            if(distance<=1000*unitsPerMeter) batches[i].push_back(item);
-            else if(i<stoneArch) {
-                // Collision always uses the original spans. Running rails
-                // and arch detail fall away; retain deck, guards and supports.
-                const auto card=i==bridgeDeck ? deckCard : i==bridgeGuard ? guardCard :
-                                i==stoneGuard ? stoneGuardCard : i==bridgePier ? pierCard : steelCard;
-                batches[card].push_back(item);
-            }
-        }
-    }
-    // Close masonry already includes the pier faces, swept right up
-    // to the springings. Never draw the rectangular proxies over them.
-    for(const auto& item:bridges[pierCard]) {
-        const auto& p=item.positionAngle;
-        const float distance=Vector3Distance(eye,{p.x,p.y,p.z});
-        if(distance>1000*unitsPerMeter && distance<localRadius+item.sizeTint.x)
-            batches[pierCard].push_back(item);
-    }
     selectSigns(eye,ranges);
     selectObjects();
 }
@@ -4638,45 +4414,6 @@ std::array<std::vector<EngineSceneVertex>,EngineScene::lodCount> EngineScene::sc
     tube(crown,{0,0,0},{0,0,.52f},.074f,.04f,endWood,false,4);
     tube(crown,{0,0,.57f},{0,0,.32f},.85f,0.f,endWood,false,6);
     tube(crown,{0,0,.57f},{0,0,1},.85f,0.f,endWood,false,6);
-    // Same linear albedos as transportation() in engine_scene.frag.
-    // Impostors below inherit the deck material without a tint.
-    // Open-ended sweeps: every station shares the very same top and
-    // side vertices with its neighbour. Distant decks keep just the top.
-    constexpr Vector4 asphalt{.24f,.25f,.26f,-27};
-    const auto band=[&](SceneryLod kind,float l,float bottom,float r,float top,Vector4 paint) {
-        quad(models[kind],{0,l,bottom},{1,l,bottom},{1,r,top},{0,r,top},paint);
-    };
-    for(auto kind:{bridgeDeck,deckCard}) band(kind,-1,0,1,0,asphalt);
-    constexpr Vector4 fascia{.24f,.25f,.26f,-28};
-    band(bridgeSlab,1,0,1,-.46f,fascia);
-    band(bridgeSlab,1,-.46f,-1,-.46f,fascia);
-    band(bridgeSlab,-1,-.46f,-1,0,fascia);
-    box(models[bridgePier],{},{1,1,1},{.56f,.52f,.45f,-9});
-    box(models[bridgeSteel],{},{1,1,1},{.42f,.17f,.095f,-9});
-    constexpr Vector4 iron{.42f,.17f,.095f,-28};
-    band(bridgeGuard,-1,0,-1,.56f,iron);
-    band(bridgeGuard,-1,.56f,-.7f,.62f,iron);
-    band(bridgeGuard,-.7f,.62f,.7f,.62f,iron);
-    band(bridgeGuard,.7f,.62f,1,.56f,iron);
-    band(bridgeGuard,1,.56f,1,0,iron);
-    bridge_layout::stoneModels(models[stoneArch],models[stoneWall],models[stoneGuard]);
-    // Crossed ribbons preserve the curved silhouette without repeating
-    // individual courses or coping stones at large distances.
-    for(auto kind:{guardCard,stoneGuardCard}) {
-        const float h=kind==guardCard ? .62f : .80f;
-        const auto paint=kind==guardCard ? iron : Vector4{.56f,.52f,.45f,-28};
-        band(kind,0,0,0,h,paint);
-        band(kind,-1,h,1,h,paint);
-    }
-    band(bridgeRail,-1,0,1,0,{.53f,.57f,.59f,-28});
-    railway::models(models[trackBed],models[trackCrossing]);
-    band(roadStripe,-1,0,1,0,{.94f,.83f,.56f,-27});
-    for(auto [card,mesh]:{std::pair{pierCard,bridgePier},
-                          std::pair{steelCard,bridgeSteel}}) {
-        auto paint=models[mesh].front().material;
-        paint.w=-21;
-        quad(models[card],{-1,0,-1},{1,0,-1},{1,0,1},{-1,0,1},paint);
-    }
     crossingModels(models[crossingGate],models[crossingCard]);
     for(int i=hangarCard;i<=saloonCard;++i)
         quad(models[i],{-1,0,-1},{1,0,-1},{1,0,1},{-1,0,1},{float(i-hangarCard),0,0,-22});
@@ -4926,7 +4663,7 @@ void EngineScene::buildMesh(const EngineSceneState<float>& state, std::vector<En
     // Fixed test stand: its deck sits a quarter metre below the propeller disc, worst-case block offset included.
     const float propellerDiameter_m = state.propellerDiameter_m > 0 ? state.propellerDiameter_m : 2.1f;
     const float deckTop = test_stand::deckHeight_m(state.model, propellerDiameter_m) * unitsPerMeter;
-    testStand(mesh, stand, state.layout.get(), deckTop, outputHeight(state), rotation, offset);
+    testStand(mesh, state.model, stand, state.layout.get(), deckTop, outputHeight(state), rotation, offset);
     // The movable supports sit on the deck or on the surrounding floor.
     if (wing) {
         const auto obstacle = test_stand::flowObstacle(state.model, propellerDiameter_m, flowObstaclePose);
@@ -5506,7 +5243,6 @@ void EngineScene::refreshBarriers(Vector2 center,bool launch,bool spawning) {
     }
     barrierCenter=center;
     launchBarriers=launch;
-    truckDecks.clear();
     barriers.clear();
     constexpr float u=unitsPerMeter;
     const auto near=[&](auto p,float radius) {
@@ -5553,18 +5289,7 @@ void EngineScene::refreshBarriers(Vector2 center,bool launch,bool spawning) {
         }
     }
     if(!launch) crossingBarriers(center);
-    if(!launch) for(const auto& deck:bridges[bridgeDeck])
-        if(near(deck.positionAngle,24*u)) truckDecks.emplace_back(bridge_layout::Strip::unpack(deck,u));
-    for(auto kind:{bridgeDeck,bridgeGuard,stoneGuard,bridgePier,pierCard}) for(const auto& member:bridges[kind]) {
-        if(kind==bridgeDeck && !launch) continue; // trucks use the driving surface above
-        const bool pier=kind==bridgePier || kind==pierCard;
-        if(!pier && !near(member.positionAngle,24*u)) continue;
-        const auto box=pier ? member : bridge_layout::Strip::unpack(member,u)
-                                                    .bounds<Instance>(u,kind==bridgeDeck ? -.23f : kind==stoneGuard ? .40f : .31f);
-        const auto p=box.positionAngle,size=box.sizeTint;
-        if(near(p,size.x+size.y))
-            barriers.push_back({p.x/u,p.y/u,p.z/u,std::cos(p.w),std::sin(p.w),size.x/u,size.y/u,size.z/u,size.w});
-    }
+    appendRouteBarriers(center,launch);
     const auto solids=[&](std::span<const Instance> items,bool trunk=false) {
         for(const auto& item:items) {
             const auto p=item.positionAngle,s=item.sizeTint;
@@ -6175,6 +5900,7 @@ void EngineScene::setElevationData(world::ElevationData data) {
     if(!data) return;
     const auto& tile=*data;
     if (!tile.valid()) return;
+    if(auto it=terrainTiles.find(tile.key);it!=terrainTiles.end() && it->second==data) return;
     if (!terrainCenter) terrainCenter = tile.key;
     const auto& origin = terrainFrame().origin();
     // A broad DEM often wins the race after a long flight. It can
@@ -6197,6 +5923,7 @@ void EngineScene::setElevationData(world::ElevationData data) {
         }
     }
     terrainTiles[tile.key] = std::move(data);
+    ++routeInputRevision;
     terrainMeshDirty = true;
 }
 
@@ -6204,12 +5931,13 @@ void EngineScene::evictTerrainTiles(const std::vector<world::TileKey>& visible) 
     // The dock datum is a scalar, not a dependency on a resident tile.
     const auto center = visible.empty() ? std::optional<world::TileKey>{} : std::optional{visible.front()};
     if (terrainCenter != center) {
+        ++routeInputRevision;
         if(terrainWork.valid() && !coversObserver(submittedCenter,center,terrainLod))
             terrainStop.request_stop();
         // Keep overlapping ground while the next grid builds. Beyond
         // the horizon, retire projected geometry and masks immediately.
         if(meshOrigin && (!center || world::tileSteps(*meshOrigin,*center)>world::StreamPolicy::horizonOuter))
-            resetTerrainFrame();
+            resetTerrainFrame(false);
         terrainMeshDirty = true;
         localRadius = float(world::StreamPolicy{}.localRadius_m)*world::StreamPolicy::fadeScale*unitsPerMeter;
         if (center && center->zoom==world::StreamPolicy{}.localZoom) {
@@ -6224,23 +5952,17 @@ void EngineScene::evictTerrainTiles(const std::vector<world::TileKey>& visible) 
     const auto removed = std::erase_if(terrainTiles, [&visible](const auto& entry) {
         return std::ranges::find(visible, entry.first) == visible.end();
     });
-    if (removed) terrainMeshDirty = true;
+    if (removed) {++routeInputRevision; terrainMeshDirty = true;}
 }
 
 void EngineScene::setTerrainLod(int lod) {
     const int next = std::clamp(lod, 0, 4);
     if (next != terrainLod) {
+        ++routeInputRevision;
         if(terrainWork.valid()) terrainStop.request_stop();
         terrainLod = next;
         terrainMeshDirty = true;
     }
-}
-
-void EngineScene::setRoadSlopeLimit(bool enabled) {
-    if(limitRoadSlope==enabled) return;
-    if(terrainWork.valid()) terrainStop.request_stop();
-    limitRoadSlope=enabled;
-    terrainMeshDirty=true;
 }
 
 void EngineScene::setTerrainBase(float base_m) {
@@ -6354,12 +6076,12 @@ std::optional<float> EngineScene::bedDrop(Vector3 p,Vector2 uv,world::BedCache& 
 }
 
 float EngineScene::shoreWeight(Vector3 p) const {
-    if(terrainMesh.empty() || terrainMeshDirty) return 0;
+    if(terrainVertices().empty() || terrainMeshDirty) return 0;
     if(nativeTerrain)
         if(auto w=nativeTerrain->surface(p.x,p.y,{},nullptr,NativeTerrain::Field::shore)) return *w;
     const float x=terrainIndex(p.x-gridCenter.x),y=terrainIndex(p.y-gridCenter.y);
     if(x<0 || y<0 || x>=terrainCells || y>=terrainCells) return 0;
-    const auto* v=&terrainMesh[6*(int(y)*terrainCells+int(x))];
+    const auto* v=&terrainVertices()[6*(int(y)*terrainCells+int(x))];
     const float a=x-int(x),b=y-int(y);
     return (1-std::max(a,b))*v[0].shoreCorner()+std::min(a,b)*v[2].shoreCorner()+
            std::abs(a-b)*v[a>b ? 1 : 5].shoreCorner();
@@ -6369,8 +6091,8 @@ float EngineScene::solidHeightAt(Vector3 p) const {
     if(nativeTerrain)
         if(auto h=nativeTerrain->surface(p.x,p.y,{},nullptr,NativeTerrain::Field::solid)) return *h;
     const float x=terrainIndex(p.x-gridCenter.x),y=terrainIndex(p.y-gridCenter.y);
-    if(terrainMesh.empty() || x<0 || y<0 || x>=terrainCells || y>=terrainCells) return groundHeight(p,nullptr);
-    const auto* v=&terrainMesh[6*(int(y)*terrainCells+int(x))];
+    if(terrainVertices().empty() || x<0 || y<0 || x>=terrainCells || y>=terrainCells) return groundHeight(p,nullptr);
+    const auto* v=&terrainVertices()[6*(int(y)*terrainCells+int(x))];
     const float a=x-int(x),b=y-int(y);
     return (1-std::max(a,b))*v[0].solidHeight()+std::min(a,b)*v[2].solidHeight()+
            std::abs(a-b)*v[a>b ? 1 : 5].solidHeight();
@@ -6383,7 +6105,7 @@ float EngineScene::cameraFloor(Vector3 p,float dryClearance_m) const {
     const float limit=z+unitsPerMeter*(std::min(.35f,.4f*depth)-depth);
     // A replacement chart is usable before its mesh has been published.
     // The old triangles may describe unrelated land in another map window.
-    if(p.z>=z || terrainMeshDirty || terrainMesh.empty()) return limit;
+    if(p.z>=z || terrainMeshDirty || terrainVertices().empty()) return limit;
     // Never let the eye clip a facet between soundings.
     return std::max(limit,solidHeightAt(p)+.1f*unitsPerMeter);
 }
@@ -6510,8 +6232,6 @@ float EngineScene::interpolatedHeight(float x,float y) const {
 }
 
 void EngineScene::teleportWorkshop(std::size_t index, const std::filesystem::path& stockLaunch) {
-    if(truck.driving || boat.aboard) takeControl(FlightTarget::hangar);
-    if(activeTruck) switchTruck(0);
     index %= berths.size();
     const auto current = getWorkshopLocationIndex();
     if (index != current) {
@@ -6523,6 +6243,12 @@ void EngineScene::teleportWorkshop(std::size_t index, const std::filesystem::pat
                 fresh->truck.install(stockLaunch.parent_path()/Car::stockDrawing);
             next = std::move(fresh);
         }
+    }
+    // A bad destination drawing must leave the current vehicle and stand intact.
+    if(truck.driving || boat.aboard) takeControl(FlightTarget::hangar);
+    if(activeTruck) switchTruck(0);
+    if(index!=current) {
+        auto& next=berths[index];
         std::swap(boat,next->launch);
         std::swap(truck,next->truck);
         std::swap(launches,next->launches);
@@ -6547,7 +6273,6 @@ void EngineScene::teleportWorkshop(std::size_t index, const std::filesystem::pat
     }
     boatExhaustTime = boat.time;
     truckExhaustLines={};
-    truckDecks.clear();
     barriers.clear();
     barrierCenter.reset();
     sampled = hangarReady = false;
@@ -6564,8 +6289,41 @@ void EngineScene::setGlobalLocation(world::Geodetic location) {
     setFlightOrigin(std::nullopt);
 }
 
-void EngineScene::setObserver(Vector3 position,bool freeFlight) {
+Vector3 EngineScene::flightPosition(world::Geodetic eye) {
+    // At cruise a single frame can cross several tangent planes. Reproject
+    // directly from the geographic route, including the antipode's up offset.
+    constexpr float u=unitsPerMeter;
+    const float z=(eye.height_m-terrainDatum_m())*u;
+    eye.height_m=0;
+    const auto distance=[&](const world::LocalFrame& frame) {
+        const auto p=frame.toLocal(eye);
+        return std::hypot(p.east_m,p.north_m,p.up_m);
+    };
+    const auto& home=sailingFrame ? *sailingFrame : planetWorld.localFrame();
+    const float radius=std::max(cameraRadius(),std::min(buildingRadiusLimit(),objectRanges.buildingBudget()*u))/u;
+    if(flightFrame && distance(home)<radius)
+        changeFlightFrame(std::nullopt);
+    else if(distance(terrainFrame())>(flightFrame ? 12000.f : radius+2000.f))
+        changeFlightFrame(world::LocalFrame(eye));
+    const auto p=terrainFrame().toLocal(eye);
+    return {p.east_m*u,p.north_m*u,z};
+}
+
+std::optional<Vector3> EngineScene::projectPreload(Vector3 eye,world::Geodetic target) const {
+    if(!target.valid()) return {};
+    const float z=float(target.height_m-terrainDatum_m())*unitsPerMeter;
+    target.height_m=0;
+    const auto p=terrainFrame().toLocal(target);
+    const Vector3 local{p.east_m*unitsPerMeter,p.north_m*unitsPerMeter,z};
+    // Leave half the detail window around the moving view. Include the
+    // vertical chord so the antipode cannot masquerade as a nearby point.
+    if(std::hypot(local.x-eye.x,local.y-eye.y,p.up_m*unitsPerMeter)>loadRadius()*.5f) return {};
+    return local;
+}
+
+void EngineScene::setObserver(Vector3 position,bool freeFlight,std::optional<world::Geodetic> preload) {
     observer=position;
+    preloadTarget=preload;
     flightObserver=freeFlight;
     flightShift=FlightShift::none;
     if(!freeFlight) return;
@@ -6598,7 +6356,7 @@ void EngineScene::setObserver(Vector3 position,bool freeFlight) {
 
     // At orbital/cruise speeds a job may never finish in the same tile.
     // Don't wait for it when the old mesh is already out of range.
-    if(!terrainBack || terrainMesh.empty() || distance>2*terrainRadius()) {
+    if(!terrainBack || terrainVertices().empty() || distance>2*terrainRadius()) {
         changeFlightFrame(flightShift==FlightShift::home ? std::nullopt :
                           std::optional{world::LocalFrame(locationAt(position))});
         flightShift=FlightShift::none;
@@ -6618,17 +6376,22 @@ void EngineScene::changeFlightFrame(std::optional<world::LocalFrame> next) {
     resetTerrainFrame();
 }
 
-void EngineScene::resetTerrainFrame() {
+void EngineScene::resetTerrainFrame(bool projectionChanged) {
     invalidateBed();
     waterSpray={};
     // A job expressed in the previous tangent frame must never be shown.
     if(terrainWork.valid()) terrainStop.request_stop();
     ++terrainEpoch;
+    // Dropping DEM tiles or switching zoom leaves route coordinates valid.
+    if(projectionChanged) {
+        ++routeEpoch;
+        if(presentingRoutes) clearPublishedRoutes();
+    }
     impulses={};
     litter.clear();
     meshOrigin.reset();
     nativeTerrain.reset();
-    terrainMesh.clear();
+    clearTerrainStorage();
     terrainGrid.clear();
     terrainSpline.clear();
     waterSurface.clear();
@@ -6640,18 +6403,12 @@ void EngineScene::resetTerrainFrame() {
     towers.clear();
     trees=std::make_shared<std::vector<Instance>>();
     treePatches.clear();
-    for(auto& batch:bridges) batch.clear();
-    rampPaint={};
     roadSigns.clear();
     crossingSites.clear();
-    tracks={};
-    streets={};
     gateStates.clear();
-    trafficRoads.reset();
     trafficScenery.reset();
     trafficPoses.clear();
     trafficWorker.reset();
-    truckDecks.clear();
     barriers.clear();
     posts.clear();
     postCentre.reset();
@@ -6661,6 +6418,7 @@ void EngineScene::resetTerrainFrame() {
 }
 
 void EngineScene::setFlightOrigin(std::optional<world::Geodetic> origin) {
+    ++deliveryEpoch;
     rememberTruckSite();
     flightShift=FlightShift::none;
     if (origin) flightFrame.emplace(*origin);
@@ -7048,80 +6806,6 @@ std::optional<engine_editor::Pick> EngineScene::pick(const EngineSceneState<floa
     and the cables are simulated and rebuilt every frame.
 */
 namespace {
-    float hash01(std::uint32_t n) {
-        n = (n ^ 61u) ^ (n >> 16);
-        n *= 9u;
-        n ^= n >> 4;
-        n *= 0x27d4eb2du;
-        n ^= n >> 15;
-        return float(n & 0xFFFFFFu) / float(0x1000000);
-    }
-
-    Vector4 paint(Vector3 c, float emissive = 0) { return {c.x, c.y, c.z, emissive}; }
-
-    // A quad facing towards a direction, whatever its corners' order.
-    void face(Mesh& mesh, Vector3 a, Vector3 b, Vector3 c, Vector3 d, Vector3 towards, Vector4 material) {
-        const Vector3 centre = Vector3Scale(Vector3Add(Vector3Add(a, b), Vector3Add(c, d)), 0.25f);
-        outwardQuad(mesh, a, b, c, d, Vector3Subtract(centre, towards), material);
-    }
-
-    // A level quad facing up, in metres.
-    void ground(Mesh& mesh, float x0, float y0, float x1, float y1, float z, Vector4 material) {
-        face(mesh, meters(x0, y0, z), meters(x1, y0, z), meters(x1, y1, z), meters(x0, y1, z), {0, 0, 1}, material);
-    }
-
-    // A member of rectangular section from a to b (metres), its depth kept upright where it can be.
-    void beam(Mesh& mesh, std::array<float, 3> a_m, std::array<float, 3> b_m, float halfWidth_m, float halfDepth_m,
-              Vector4 material) {
-        const Vector3 a = toScene(a_m), b = toScene(b_m);
-        const Vector3 run = Vector3Subtract(b, a);
-        const float length = Vector3Length(run);
-        if (length < 1e-5f) {
-            return;
-        }
-        const Vector3 x = Vector3Scale(run, 1 / length);
-        Vector3 y = Vector3CrossProduct({0, 0, 1}, x);
-        y = Vector3LengthSqr(y) < 1e-6f ? Vector3{0, 1, 0} : Vector3Normalize(y);
-        const Vector3 z = Vector3CrossProduct(x, y);
-        Matrix m = MatrixIdentity();
-        m.m0 = x.x; m.m1 = x.y; m.m2 = x.z;
-        m.m4 = y.x; m.m5 = y.y; m.m6 = y.z;
-        m.m8 = z.x; m.m9 = z.y; m.m10 = z.z;
-        box(mesh, Vector3Lerp(a, b, 0.5f), {0.5f * length, halfWidth_m * unitsPerMeter, halfDepth_m * unitsPerMeter},
-            material, m);
-    }
-
-    // A box in metres, turned about the vertical.
-    void block(Mesh& mesh, std::array<float, 3> centre_m, std::array<float, 3> half_m, Vector4 material,
-               float yaw = 0) {
-        box(mesh, toScene(centre_m), toScene(half_m), material, MatrixRotateZ(yaw));
-    }
-
-    // A round bar or drum in metres.
-    void rod(Mesh& mesh, std::array<float, 3> a_m, std::array<float, 3> b_m, float radius_m, Vector4 material) {
-        tube(mesh, toScene(a_m), toScene(b_m), radius_m * unitsPerMeter, radius_m * unitsPerMeter, material);
-    }
-
-    // A lamp shade: a cone frustum from a (radius r0) to b (radius r1), enamelled outside and inside.
-    void shade(Mesh& mesh, Vector3 a, Vector3 b, float r0, float r1, Vector4 outside, Vector4 inside) {
-        const auto axis = Vector3Normalize(Vector3Subtract(b, a));
-        const auto radial = Vector3Normalize(Vector3Perpendicular(axis));
-        const auto tangent = Vector3CrossProduct(axis, radial);
-        constexpr int sides = 18;
-        const auto ring = [&](int i, Vector3 c, float r) {
-            const float angle = tau * float(i) / sides;
-            return Vector3Add(c, Vector3Scale(Vector3Add(Vector3Scale(radial, std::cos(angle)),
-                                                        Vector3Scale(tangent, std::sin(angle))), r));
-        };
-        const Vector3 middle = Vector3Lerp(a, b, 0.5f);
-        for (int i = 0; i < sides; ++i) {
-            const auto p = ring(i, a, r0), q = ring(i + 1, a, r0), s = ring(i, b, r1), t = ring(i + 1, b, r1);
-            outwardQuad(mesh, p, q, t, s, middle, outside);
-            const Vector3 centre = Vector3Scale(Vector3Add(Vector3Add(p, q), Vector3Add(s, t)), 0.25f);
-            outwardQuad(mesh, p, s, t, q, Vector3Add(centre, Vector3Subtract(centre, middle)), inside);
-        }
-    }
-
     // A round strand swept through points (scene units), its rings oriented by the given normals.
     void strand(Mesh& mesh, const std::vector<Vector3>& points, const std::vector<Vector3>& normals, float radius,
                 Vector4 material) {
@@ -7226,33 +6910,24 @@ namespace {
     }
 
     // Plates of corrugated iron, hanging from their nailed top edges and swung by the simulation.
-    void wallPlateMesh(Mesh& mesh, const std::vector<hangar::WallPlate>& plates) {
-        const std::array<Vector3, 5> irons{Vector3{0.52f, 0.54f, 0.52f}, Vector3{0.45f, 0.44f, 0.40f},
-                                           Vector3{0.50f, 0.36f, 0.25f}, Vector3{0.40f, 0.42f, 0.40f},
-                                           Vector3{0.33f, 0.42f, 0.35f}};
-        for (std::size_t index = 0; index < plates.size(); ++index) {
-            const auto& p = plates[index];
-            const float c = std::cos(p.angle_rad), s = std::sin(p.angle_rad);
-            const Vector3 along{p.along[0], p.along[1], p.along[2]};
-            const Vector3 inward{p.inward[0], p.inward[1], p.inward[2]};
-            const Vector3 down = Vector3Add(Vector3Scale(inward, s), {0, 0, -c});
-            const Vector3 out = Vector3Add(Vector3Scale(inward, c), {0, 0, s});
-            const Vector3 hinge = toScene(p.hinge_m);
-            const float tone = hash01(std::uint32_t(index) * 7919u + 17u);
-            const Vector3 color = Vector3Scale(irons[std::size_t(hash01(std::uint32_t(index) * 104729u + 3u) * 4.99f)],
-                                               0.85f + 0.3f * tone);
-            const Vector4 material = paint(color);
-            constexpr int strips = 16;
-            const float w = p.width_m * unitsPerMeter, h = p.height_m * unitsPerMeter;
-            const float depth = 0.018f * unitsPerMeter;
-            for (int i = 0; i < strips; ++i) {
-                const float u0 = -0.5f * w + w * float(i) / strips, u1 = -0.5f * w + w * float(i + 1) / strips;
-                const float o0 = (i % 2 ? depth : -depth), o1 = -o0;
-                const Vector3 t0 = Vector3Add(hinge, Vector3Add(Vector3Scale(along, u0), Vector3Scale(out, o0)));
-                const Vector3 t1 = Vector3Add(hinge, Vector3Add(Vector3Scale(along, u1), Vector3Scale(out, o1)));
-                twoSidedQuad(mesh, t0, t1, Vector3Add(t1, Vector3Scale(down, h)), Vector3Add(t0, Vector3Scale(down, h)),
-                             material);
+    void wallPlateMesh(Mesh& mesh, const std::vector<hangar::WallPlate>& plates,float floor) {
+        if(plates.empty()) return;
+        static const auto& rest=fbx::asset("hangar").require("WallPlates");
+        std::vector<Matrix> turns;
+        for(const auto& p:plates) {
+            const Vector3 axis{-p.inward[1],p.inward[0],0};
+            turns.push_back(MatrixRotate(axis,-p.angle_rad));
+        }
+        for(auto v:rest) {
+            const auto& p=plates.at(v.part);
+            const auto hinge=toScene(p.hinge_m);
+            v.position.z+=floor*unitsPerMeter;
+            if(p.angle_rad!=0) {
+                v.position=Vector3Add(hinge,Vector3Transform(Vector3Subtract(v.position,hinge),turns[v.part]));
+                v.normal=Vector3Transform(v.normal,turns[v.part]);
             }
+            v.part=0;
+            mesh.push_back(v);
         }
     }
 }
@@ -7369,7 +7044,7 @@ void EngineScene::updateSlipway(const EngineSceneState<float>& state) {
 void EngineScene::rebuildHangarMesh(const EngineSceneState<float>& state) {
     buildHangarStatic(state);
     const auto size=hangarStatic.size();
-    wallPlateMesh(hangarStatic,plates);
+    wallPlateMesh(hangarStatic,plates,hall.floor_m);
     capture(hangarCard,hangarStatic);
     hangarStatic.resize(size);
     ++hangarRevision;
@@ -7472,9 +7147,6 @@ void EngineScene::buildLamp(std::vector<EngineSceneVertex>& mesh, const EngineSc
     const Vector3 bulb = toScene(lamp.getBulb_m());
     const auto axisArray = lamp.getAxis();
     const Vector3 axis{axisArray[0], axisArray[1], axisArray[2]};
-    const float u = unitsPerMeter;
-    const Vector3 top = Vector3Subtract(bulb, Vector3Scale(axis, 0.13f * u));
-    const Vector3 rim = Vector3Add(bulb, Vector3Scale(axis, 0.05f * u));
     // The flex from its hook on the runway, the shade's crown, the shade and the brass lamp holder.
     if (!xray || xrayGroups[Group::electrics]) {
         // A single continuous pair from the swinging holder through the hook to the cart.
@@ -7482,16 +7154,25 @@ void EngineScene::buildLamp(std::vector<EngineSceneVertex>& mesh, const EngineSc
         route.insert(route.begin(), hangar::sub(lamp.getBulb_m(), hangar::scale(axisArray, 0.13f)));
         workshopCable(mesh, route, 0.009f, xray, state.hangarLampCurrent_A, lampDashDistance_m);
     }
-    tube(mesh, Vector3Subtract(top, Vector3Scale(axis, 0.03f * u)), Vector3Add(top, Vector3Scale(axis, 0.02f * u)),
-         0.022f * u, 0.028f * u, {0.30f, 0.27f, 0.22f, 0});
-    const float lit = 0.45f + 0.55f * std::min(light, 1.0f);
-    shade(mesh, top, rim, 0.03f * u, 0.22f * u, {0.13f, 0.27f, 0.20f, 0},
-          {0.92f * lit, 0.90f * lit, 0.82f * lit, 0.25f + 0.6f * std::min(light, 1.0f)});
-    tube(mesh, Vector3Add(top, Vector3Scale(axis, 0.02f * u)), Vector3Add(top, Vector3Scale(axis, 0.07f * u)),
-         0.018f * u, 0.018f * u, {0.70f, 0.55f, 0.28f, 0});
-    const float glow = std::clamp(0.15f + 0.85f * light, 0.0f, 1.0f);
-    sphere(mesh, Vector3Add(bulb, Vector3Scale(axis, 0.01f * u)), 0.045f * u,
-           {glow, 0.86f * glow + 0.04f, 0.58f * glow + 0.04f, 1}, 12, 8);
+    static const auto& model=fbx::asset("hangar");
+    const auto pose=QuaternionToMatrix(QuaternionFromVector3ToVector3({0,0,-1},axis));
+    model.append(mesh,"Holder",bulb,pose);
+    auto first=mesh.size();
+    model.append(mesh,"Shade",bulb,pose);
+    const float lit=.45f+.55f*std::min(light,1.f);
+    for(size_t i=first;i<mesh.size();++i) {
+        auto& m=mesh[i].material;
+        if(m.w<=0) continue;
+        m.x*=lit; m.y*=lit; m.z*=lit;
+        m.w=.25f+(m.w-.25f)*std::min(light,1.f);
+    }
+    first=mesh.size();
+    model.append(mesh,"Bulb",bulb,pose);
+    const float glow=std::clamp(.15f+.85f*light,0.f,1.f);
+    for(size_t i=first;i<mesh.size();++i) {
+        auto& m=mesh[i].material;
+        m.x*=glow; m.y=.04f+(m.y-.04f)*glow; m.z=.04f+(m.z-.04f)*glow;
+    }
 }
 
 #include "render/fishing_gear.inl"
@@ -7569,35 +7250,42 @@ void EngineScene::buildHangar(std::vector<EngineSceneVertex>& mesh, const Engine
         const auto half = toScene(fuelTankHalf_m);
         const auto centre = toScene(fuelTankCentre_m);
         const bool inside = xray;
-        const Vector4 paint = inside ? fuelGreen : Vector4{0.30f, 0.37f, 0.24f, 0};
-        if (inside) box(mesh, centre, half, paint);
-        else castBox(mesh, centre, half, paint);
-        for (const float side : {-0.65f, 0.65f}) {
-            if (!inside) box(mesh,{centre.x+side*half.x,centre.y,centre.z},
-                             {.038f*half.x,half.y*1.018f,half.z*1.025f},steel);
-            const float floor = hall.floor_m * unitsPerMeter;
-            const float legHeight = 0.05f * unitsPerMeter;
-            box(mesh, {centre.x + side * half.x, centre.y, floor + legHeight},
-                {0.16f * half.x, 0.92f * half.y, legHeight}, fuelHoseRubber);
+        static const auto& model=fbx::asset("hangar");
+        const float size=std::cbrt(state.fuelSupply->tankCapacity_m3);
+        const auto part=[&](const char* name,Vector3 origin,float xy,float z) {
+            for(auto v:model.require(name)) {
+                v.position=Vector3Add(origin,Vector3Multiply(v.position,{xy,xy,z}));
+                mesh.push_back(v);
+            }
+        };
+        if(inside) part("CutawayTank",centre,size,size);
+        else {
+            // Preserve the fixed bevel radius as the tank envelope changes.
+            const float ref=.012f*unitsPerMeter;
+            const float radius=std::min(ref,.22f*half.z);
+            for(auto v:model.require("Tank")) {
+                const auto p=v.position;
+                const Vector3 sign{std::copysign(1.f,p.x),std::copysign(1.f,p.y),std::copysign(1.f,p.z)};
+                const auto inset=Vector3Subtract(sign,v.normal);
+                v.position=Vector3Add(centre,Vector3Add(Vector3Scale(p,size),Vector3Scale(inset,size*ref-radius)));
+                mesh.push_back(v);
+            }
+            part("Straps",centre,size,size);
         }
-        const auto cap = Vector3Add(centre, {-0.55f * half.x, 0, half.z});
-        tube(mesh, cap, Vector3Add(cap, {0, 0, 0.17f * half.z}), 0.24f * half.y, 0.22f * half.y, steel);
-        const auto outlet = toScene(fuelTankOutlet_m);
-        const float radius = fuelHose.getRadius_m() * unitsPerMeter;
-        tube(mesh, Vector3Add(outlet, {0, -radius, 0}), Vector3Add(outlet, {0, radius, 0}),
-             1.6f * radius, 1.4f * radius, steel);
+        part("Feet",{centre.x,centre.y,hall.floor_m*unitsPerMeter},size,1);
+        part("Filler",centre,size,size);
+        const float radius=fuelHose.getRadius_m()*unitsPerMeter;
+        part("Outlet",toScene(fuelTankOutlet_m),radius,radius);
         const auto& nodes = fuelHose.getNodes();
         const PipeRoute<float> hose{PipeRole::fuelSupply, std::nullopt, {nodes.rbegin(), nodes.rend()},
                                     2 * fuelHose.getRadius_m()};
         if (inside) {
             const auto fuel = *state.fuelSupply;
             fuelLine(mesh, hose, fuel.pumpedVolume_m3, 0.16f);
-            const Vector3 gauge{centre.x + 0.62f * half.x, centre.y - 1.02f * half.y, centre.z};
-            box(mesh, gauge, {0.045f * half.x, 0.025f * half.y, 0.81f * half.z}, fuelHoseRubber);
-            const float level = 0.78f * half.z * fuel.tankFill;
-            if (level > 0) {
-                box(mesh, {gauge.x, gauge.y - 0.02f * half.y, gauge.z - 0.78f * half.z + level},
-                    {0.032f * half.x, 0.015f * half.y, level}, {0.52f, 1.0f, 0.38f, 0.5f});
+            part("Gauge",centre,size,size);
+            if(fuel.tankFill>0) {
+                const auto base=Vector3Add(centre,{0,0,.78f*half.z*(fuel.tankFill-1)});
+                part("Level",base,size,size*fuel.tankFill);
             }
         } else {
             routeTube(mesh, hose, 1, fuelHoseRubber);
@@ -7656,189 +7344,66 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
     const float F = h.floor_m;
     const float hw = h.halfWidth_m;
     const auto stand = test_stand::layout(state.model);
-    const Vector4 timber{0.36f, 0.25f, 0.16f, 0};
-    const Vector4 darkTimber{0.26f, 0.18f, 0.12f, 0};
-    const Vector4 ironwork{0.22f, 0.23f, 0.24f, 0};
-    const Vector4 bright{0.60f, 0.63f, 0.66f, 0};
+    static const auto& model=fbx::asset("hangar");
+    const auto floor=meters(0,0,F);
+    model.append(mesh,"Floor",floor);
 
-    // The floor: planks along the hall in three weathered tones, worn darker down the middle.
-    const std::array<Vector3, 3> woods{Vector3{0.50f, 0.38f, 0.26f}, Vector3{0.45f, 0.33f, 0.22f},
-                                       Vector3{0.54f, 0.42f, 0.29f}};
-    const auto boardColor=[&](unsigned seed,float y) {
-        const auto tone=woods[std::size_t(hash01(seed)*2.99f)];
-        return paint(Vector3Scale(tone,1-.18f*std::exp(-y*y/16)));
-    };
-    const int planks = int(2 * hw / 0.3f);
-    for (int i = 0; i < planks; ++i) {
-        const float y0 = -hw + 2 * hw * float(i) / float(planks), y1 = -hw + 2 * hw * float(i + 1) / float(planks);
-        float x = h.aft_m;
-        int run = 0;
-        while (x < h.fore_m - 1e-3f) {
-            const float length = std::min(3.0f + 2.5f * hash01(std::uint32_t(i * 131 + run)), h.fore_m - x);
-            // Encode the cross-board coordinate in the opaque material tag.
-            // Drawing caulking as separate slivers flickers at grazing angles.
-            const auto start = mesh.size();
-            ground(mesh,x,y0,x+length,y1,F,boardColor(i*977+run*13,.5f*(y0+y1)));
-            for (auto k=start; k<mesh.size(); ++k)
-                mesh[k].material.w = mesh[k].position.y < .5f*(y0+y1)*unitsPerMeter ? -2.f : -3.f;
-            x += length;
-            ++run;
-        }
+    for(auto v:model.require("Foundation")) {
+        v.position.z+=floor.z;
+        if(v.part) v.position.z+=(1.34f-footings.foundationDepth)*unitsPerMeter;
+        v.part=0;
+        mesh.push_back(v);
     }
-
-    // A continuous masonry plinth down to the lowest part of the site,
-    // with a dressed cap course and a timber sill below the floorboards.
-    const float middle=.5f*(h.aft_m+h.fore_m),half=.5f*(h.fore_m-h.aft_m);
-    const float depth=footings.foundationDepth;
-    block(mesh,{middle,0,F-.5f*(depth+.34f)},{half,hw,.5f*(depth-.34f)},{.34f,.30f,.26f,0});
-    block(mesh,{middle,0,F-.24f},{half+.045f,hw+.045f,.10f},{.48f,.44f,.385f,0});
-    block(mesh,{middle,0,F-.08f},{half,hw,.06f},darkTimber);
+    model.append(mesh,"Sill",floor);
     using Base=hangar::Footings;
     for(int i=0;i<Base::bays;++i) {
         const float run=Base::run(i),x=h.fore_m+run,top=h.slipHeight_m(run)-Base::capDrop;
-        block(mesh,{x,0,top},{.15f,h.rampHalfWidth_m-.15f,.155f},darkTimber);
+        model.append(mesh,"Cap",meters(x,0,top));
         for(size_t j=0;j<Base::rows.size();++j) {
             const float y=Base::rows[j],length=footings.lengths[i][j];
             if(length<=0) continue;
-            const auto at=[&](float z){return meters(x,y,top-z);};
-            tube(mesh,at(length),at(.12f),Base::radius*unitsPerMeter,.145f*unitsPerMeter,timber,true,12);
-            tube(mesh,at(.32f),at(.25f),.164f*unitsPerMeter,.164f*unitsPerMeter,ironwork,true,12);
-            if(y!=0 && length>1.3f)
-                beam(mesh,{x,y,top-1.08f},{x,.7f*y,top-.10f},.08f,.095f,darkTimber);
+            stretch(mesh,model.require("Pile"),meters(x,y,top-length),meters(x,y,top-.12f));
+            model.append(mesh,"Band",meters(x,y,top));
+            if(y!=0 && length>1.3f) model.append(mesh,y<0 ? "BraceLeft" : "BraceRight",meters(x,0,top));
         }
     }
-    const float width=h.rampHalfWidth_m;
-    for(bool front:{false,true}) {
-        const float begin=front ? h.fore_m : h.aft_m-h.entryRun_m;
-        const float end=front ? h.fore_m+h.slipRun_m : h.aft_m;
-        for(float x=begin;x<end;x+=.5f) {
-            const float a=*h.rampHeight_m(x,0),b=*h.rampHeight_m(x+.5f,0);
-            // The same timber palette, traffic wear and caulk as the floor.
-            // These planks run across the ramp, so the joint coordinate is X.
-            const auto seed=std::uint32_t(2*(x-begin))*977+(front ? 13 : 26);
-            const auto first=mesh.size();
-            for(float y:{-width,0.f})
-                face(mesh,meters(x,y,a),meters(x+.5f,y,b),meters(x+.5f,y+width,b),meters(x,y+width,a),
-                     {0,0,1},boardColor(seed,0));
-            for(auto k=first;k<mesh.size();++k) {
-                auto& v=mesh[k];
-                v.material=boardColor(seed,v.position.y/unitsPerMeter);
-                v.material.w=v.position.x<(x+.25f)*unitsPerMeter ? -2.f : -3.f;
-            }
-            for(float y:{-width,width})
-                face(mesh,meters(x,y,a),meters(x+.5f,y,b),meters(x+.5f,y,b-.18f),meters(x,y,a-.18f),
-                     {0,y,0},darkTimber);
-            face(mesh,meters(x,width,a-.18f),meters(x+.5f,width,b-.18f),
-                 meters(x+.5f,-width,b-.18f),meters(x,-width,a-.18f),{0,0,-1},darkTimber);
+
+    // Only the front ramp changes pitch with the bank. Its rest pose is flat.
+    const auto first=mesh.size();
+    model.append(mesh,"Ramps",floor);
+    for(auto i=first;i<mesh.size();i+=3) {
+        if(mesh[i].position.x<0) continue;
+        for(auto j=i;j<i+3;++j) {
+            auto& p=mesh[j].position;
+            p.z+=(h.slipHeight_m(p.x/unitsPerMeter-h.fore_m)-F)*unitsPerMeter;
         }
+        const auto a=mesh[i].position;
+        const auto normal=Vector3Normalize(Vector3CrossProduct(Vector3Subtract(mesh[i+1].position,a),
+                                                              Vector3Subtract(mesh[i+2].position,a)));
+        for(auto j=i;j<i+3;++j) mesh[j].normal=normal;
     }
     for(float y:{-1.6f,1.6f}) {
-        beam(mesh,{h.fore_m-3,y,F+.05f},{h.fore_m,y,F+.05f},.08f,.05f,ironwork);
-        float start=0;
-        for(float run:{h.slipway.approach_m,h.slipRun_m}) {
-            if(run>start) beam(mesh,{h.fore_m+start,y,h.slipHeight_m(start)+.05f},
-                              {h.fore_m+run,y,h.slipHeight_m(run)+.05f},.08f,.05f,ironwork);
+        float start=-3;
+        for(float run:{0.f,h.slipway.approach_m,h.slipRun_m}) {
+            if(run<=start) continue;
+            const auto point=[&](float x){return meters(h.fore_m+x,y,h.slipHeight_m(std::max(0.f,x))+.05f);};
+            const auto a=point(start),b=point(run);
+            const auto d=Vector3Subtract(b,a);
+            const auto turn=MatrixRotateY(-std::atan2(d.z,d.x));
+            for(auto v:model.require("Rail")) {
+                v.position.x*=Vector3Length(d);
+                v.position=Vector3Add(a,Vector3Transform(v.position,turn));
+                v.normal=Vector3Transform(v.normal,turn);
+                mesh.push_back(v);
+            }
             start=run;
         }
     }
-    // The frame: posts and knee braces along the walls, a bowstring truss on every bay line, purlins between.
-    const int bays = std::max(1, int(std::round((h.fore_m - h.aft_m) / h.bay_m)));
-    constexpr int segments = 16;
-    for (int k = 0; k <= bays; ++k) {
-        const float x = h.aft_m + (h.fore_m - h.aft_m) * float(k) / float(bays);
-        for (const float side : {-1.0f, 1.0f}) {
-            const float y = side * (hw - 0.16f);
-            beam(mesh, {x, y, F}, {x, y, F + h.eaves_m}, 0.14f, 0.14f, timber);
-            beam(mesh, {x, y, F + h.eaves_m - 1.7f}, {x, side * (hw - 1.7f), F + h.eaves_m - 0.12f}, 0.07f, 0.06f,
-                 darkTimber);
-        }
-        beam(mesh, {x, -hw, F + h.eaves_m}, {x, hw, F + h.eaves_m}, 0.11f, 0.14f, timber);
-        std::array<std::array<float, 2>, segments + 1> chord{};
-        for (int j = 0; j <= segments; ++j) {
-            const float y = -hw + 2 * hw * float(j) / segments;
-            chord[std::size_t(j)] = {y, F + h.roofHeight_m(y) - 0.18f};
-        }
-        for (int j = 0; j < segments; ++j) {
-            const auto& c0 = chord[std::size_t(j)];
-            const auto& c1 = chord[std::size_t(j) + 1];
-            beam(mesh, {x, c0[0], c0[1]}, {x, c1[0], c1[1]}, 0.11f, 0.13f, timber);
-            // Verticals at every second joint, diagonals between them sloping down towards the middle.
-            if (j > 0 && j % 2 == 0 && c0[1] - (F + h.eaves_m) > 0.3f) {
-                beam(mesh, {x, c0[0], F + h.eaves_m}, {x, c0[0], c0[1]}, 0.06f, 0.07f, darkTimber);
-            }
-            if (j % 2 == 1) {
-                const auto& low = chord[std::size_t(j < segments / 2 ? j + 1 : j - 1)];
-                if (c0[1] - (F + h.eaves_m) > 0.3f) {
-                    beam(mesh, {x, c0[0], c0[1]}, {x, low[0], F + h.eaves_m}, 0.05f, 0.06f, darkTimber);
-                }
-            }
-        }
-    }
-    for (int j = 1; j < 2 * segments; j += 3) {
-        const float y = -hw + 2 * hw * float(j) / float(2 * segments);
-        const float z = F + h.roofHeight_m(y) - 0.03f;
-        beam(mesh, {h.aft_m - 0.3f, y, z}, {h.fore_m + 0.3f, y, z}, 0.07f, 0.09f, darkTimber);
-    }
-    // Girts along the walls behind each row of plates.
-    for (const float side : {-1.0f, 1.0f}) {
-        for (int row = 1; row <= 3; ++row) {
-            const float z = F + h.eaves_m * float(row) / 3 - 0.1f;
-            beam(mesh, {h.aft_m, side * (hw + 0.1f), z}, {h.fore_m, side * (hw + 0.1f), z}, 0.05f, 0.08f, darkTimber);
-        }
-    }
-    // The roof: sheets of corrugated iron over every bay, with skylights of wired glass in alternate bays.
-    constexpr int sheets = 28;
-    for (int b = 0; b < bays; ++b) {
-        const float x0 = h.aft_m + (h.fore_m - h.aft_m) * float(b) / float(bays) - (b == 0 ? 0.4f : 0.0f);
-        const float x1 = h.aft_m + (h.fore_m - h.aft_m) * float(b + 1) / float(bays) + (b + 1 == bays ? 0.4f : 0.0f);
-        for (int m = 0; m < sheets; ++m) {
-            const float y0 = -hw - 0.3f + (2 * hw + 0.6f) * float(m) / sheets;
-            const float y1 = -hw - 0.3f + (2 * hw + 0.6f) * float(m + 1) / sheets;
-            const float z0 = F + h.roofHeight_m(y0) + 0.09f, z1 = F + h.roofHeight_m(y1) + 0.09f;
-            const bool skylight = b % 2 == 1 && (m == 7 || m == 8 || m == 19 || m == 20);
-            const float tone = hash01(std::uint32_t(b * 97 + m));
-            const Vector4 material = skylight ? Vector4{0.86f, 0.91f, 0.95f, 0.85f}
-                                              : paint(Vector3Lerp({0.36f, 0.35f, 0.33f}, {0.44f, 0.31f, 0.22f}, tone * tone));
-            twoSidedQuad(mesh, meters(x0, y0, z0), meters(x1, y0, z0), meters(x1, y1, z1), meters(x0, y1, z1), material);
-        }
-    }
-    // The gables' boarding above the plates, up under the arch.
-    const int gableColumns = int(std::round(2 * hw / 2.5f));
-    const float gableWidth = 2 * hw / float(gableColumns);
-    for (const float end : {h.aft_m, h.fore_m}) {
-        for (int column = 0; column < gableColumns; ++column) {
-            const float y0 = -hw + float(column) * gableWidth, y1 = y0 + gableWidth;
-            float top = std::min(h.roofHeight_m(y0), h.roofHeight_m(y1));
-            if (top - h.eaves_m < 0.3f) {
-                top = h.eaves_m;
-            }
-            if (h.roofHeight_m(y0) - top > 0.01f || h.roofHeight_m(y1) - top > 0.01f) {
-                twoSidedQuad(mesh, meters(end, y0, F + top - 0.02f), meters(end, y1, F + top - 0.02f),
-                             meters(end, y1, F + h.roofHeight_m(y1) + 0.1f), meters(end, y0, F + h.roofHeight_m(y0) + 0.1f),
-                             darkTimber);
-            }
-        }
-    }
-    // The doors, slid back outside the walls on their overhead tracks.
-    for (const float end : {-1.0f, 1.0f}) {
-        const float x = (end > 0 ? h.fore_m : h.aft_m) + end * 0.5f;
-        beam(mesh, {x, -hw - 8, F + h.eaves_m + 0.25f}, {x, hw + 8, F + h.eaves_m + 0.25f}, 0.08f, 0.1f, ironwork);
-        for (const float side : {-1.0f, 1.0f}) {
-            beam(mesh, {x, side * (hw + 8), F}, {x, side * (hw + 8), F + h.eaves_m + 0.35f}, 0.12f, 0.12f, timber);
-            for (int leaf = 0; leaf < 2; ++leaf) {
-                const auto [p,r]=h.doorLeaf(end,side,leaf);
-                block(mesh, p, r,
-                      leaf ? Vector4{0.40f, 0.42f, 0.40f, 0} : Vector4{0.38f, 0.29f, 0.20f, 0});
-            }
-        }
-    }
-    // The crane runway the lamp hangs from: an I-beam under the tie beams, with a hanger down to the hook.
-    const auto anchor = lamp.getAnchor_m();
-    const float runwayZ = F + h.eaves_m - 0.27f;
-    beam(mesh, {h.aft_m, anchor[1], runwayZ}, {h.fore_m, anchor[1], runwayZ}, 0.012f, 0.13f, ironwork);
-    beam(mesh, {h.aft_m, anchor[1], runwayZ + 0.12f}, {h.fore_m, anchor[1], runwayZ + 0.12f}, 0.09f, 0.012f, ironwork);
-    beam(mesh, {h.aft_m, anchor[1], runwayZ - 0.12f}, {h.fore_m, anchor[1], runwayZ - 0.12f}, 0.09f, 0.012f, ironwork);
-    rod(mesh, {anchor[0], anchor[1], runwayZ - 0.13f}, {anchor[0], anchor[1], anchor[2] + 0.05f}, 0.012f, ironwork);
+    for(auto name:{"Frame","Roof","Doors"}) model.append(mesh,name,floor);
+    const auto anchor=lamp.getAnchor_m();
+    const float runwayZ=F+h.eaves_m-.27f;
+    model.append(mesh,"Runway",meters(0,anchor[1],F));
+    model.append(mesh,"Hook",meters(anchor[0],anchor[1],F));
     // The lamp's feed: along the runway to the nearest truss, across it to the wall, down a post, and over the
     // floor to the ground power cart whose loop it shares.
     const auto cart = workshop::cartSpot(stand);
@@ -7853,46 +7418,15 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
                                                     {cart[0] - 0.6f, cart[1] - 0.2f, F + 0.5f}}};
     lampFeed.assign(feed.begin(), feed.end());
 
-    // The ground power cart: an olive converter cabinet on four wheels, with its tow bar, dial and socket.
-    const Vector4 olive{0.30f, 0.34f, 0.22f, 0};
-    castBox(mesh, meters(cart[0],cart[1],F+.55f), meters(.6f,.35f,.3f), olive);
-    block(mesh, {cart[0],cart[1],F+.26f}, {.61f,.355f,.035f}, ironwork);
-    block(mesh, {cart[0], cart[1], F + 0.87f}, {0.62f, 0.37f, 0.02f}, darkTimber);
-    // Cart-top isolation transformer, four stud diodes and finned regulator.
+    // Equipment follows the stand footprint. The mains socket stays on the wall.
+    const auto reference=test_stand::layout(EngineSceneModel::v8);
+    const auto dx=stand.deckX_m[0]-reference.deckX_m[0];
+    const auto dy=stand.deckHalfWidth_m-reference.deckHalfWidth_m;
+    const auto cartShift=meters(dx,-dy,F);
+    model.append(mesh,"PowerCart",cartShift);
+    model.append(mesh,"Mains",meters(dx,0,F));
+    model.append(mesh,"CartFittings",cartShift);
     const float cx = cart[0], cy = cart[1], deck = F + .89f;
-    const Vector4 steel{.24f,.27f,.29f,0}, copper{.68f,.29f,.08f,0};
-    // Louvered access covers, quarter-turn catches and recessed wheel hubs.
-    for (float side : {-1.f,1.f}) {
-        const float y = cy + side*.356f;
-        block(mesh, {cx-.24f,y,F+.56f}, {.30f,.009f,.216f}, dark);
-        block(mesh, {cx-.24f,y+side*.006f,F+.56f}, {.29f,.009f,.206f}, olive);
-        for (int i = 0; i < 7; ++i) {
-            const float z = F+.42f+i*.045f;
-            block(mesh,{cx-.27f,y+side*.017f,z},{.19f,.005f,.011f},dark);
-            block(mesh,{cx-.27f,y+side*.023f,z+.009f},{.192f,.009f,.006f},ironwork);
-        }
-        for (float z : {.39f,.73f})
-            rod(mesh,{cx+.01f,y,F+z},{cx+.01f,y+side*.023f,F+z},.016f,brass);
-        for (float x : {cx-.42f,cx+.42f}) {
-            rod(mesh,{x,cy+side*.43f,F+.2f},{x,cy+side*.45f,F+.2f},.12f,steel);
-            rod(mesh,{x,cy+side*.45f,F+.2f},{x,cy+side*.465f,F+.2f},.048f,brass);
-        }
-    }
-    block(mesh, {cx-.37f,cy,deck+.16f}, {.18f,.09f,.16f}, steel);
-    for (float x : {cx-.46f,cx-.28f}) {
-        for (int i=0; i<10; ++i) {
-            block(mesh, {x,cy,deck+.062f+i*.022f}, {.078f,.115f,.009f}, copper);
-        }
-    }
-    block(mesh, {cx,cy,deck+.04f}, {.13f,.13f,.04f}, steel);
-    for (float x : {cx-.065f,cx+.065f}) {
-        for (float y : {cy-.065f,cy+.065f})
-            rod(mesh, {x,y,deck+.08f}, {x,y,deck+.15f}, .036f, copper);
-    }
-    block(mesh, {cx+.37f,cy,deck+.09f}, {.16f,.12f,.09f}, olive);
-    for (int i=0; i<10; ++i)
-        block(mesh, {cx+.235f+.03f*i,cy,deck+.21f}, {.007f,.12f,.04f}, steel);
-    block(mesh, {cx,-hw+.06f,F+.95f}, {.12f,.06f,.16f}, steel);
     mainsFeed = {meters(cx,-hw+.12f,F+.95f), meters(cx,-hw+.22f,F+.025f),
                  meters(cx-.69f,cy-.46f,F+.025f), meters(cx-.69f,cy,deck+.13f),
                  meters(cx-.52f,cy,deck+.16f)};
@@ -7902,212 +7436,10 @@ void EngineScene::buildHangarStatic(const EngineSceneState<float>& state) {
                   meters(cx+.29f,cy+.12f,deck+.13f)};
     regulatorFeed = {meters(cx+.44f,cy+.12f,deck+.13f), meters(cx+.44f,cy+.42f,deck+.09f),
                      meters(cx+.44f,cy+.42f,F+.55f), meters(cx,cy+.39f,F+.55f)};
-    for (const float wx : {-0.42f, 0.42f}) {
-        for (const float wy : {-0.4f, 0.4f}) {
-            rod(mesh, {cart[0] + wx, cart[1] + wy - 0.04f, F + 0.2f}, {cart[0] + wx, cart[1] + wy + 0.04f, F + 0.2f},
-                0.2f, {0.08f, 0.08f, 0.08f, 0});
-        }
-    }
-    rod(mesh, {cart[0] - 0.6f, cart[1], F + 0.5f}, {cart[0] - 1.3f, cart[1], F + 0.3f}, 0.02f, ironwork);
-    rod(mesh, {cart[0] + 0.2f, cart[1] + 0.35f, F + 0.65f}, {cart[0] + 0.2f, cart[1] + 0.37f, F + 0.65f}, 0.07f,
-        {0.92f, 0.90f, 0.82f, 0.3f});
-    rod(mesh, {cart[0], cart[1] + 0.34f, F + 0.55f}, {cart[0], cart[1] + 0.39f, F + 0.55f}, 0.035f, {0.1f, 0.1f, 0.1f, 0});
-
-    // The flush panel surface is also the hit plane. Keep all trim outside it.
-    const auto bezel = [&](const workshop::Surface& panel, Vector4 trim) {
-        const auto place = [&](float x,float z,float depth) {
-            return Vector3Add(panel.center,Vector3Transform({x,depth,z},panel.rotation));
-        };
-        const float w = panel.width/2, h = panel.height/2, u = unitsPerMeter;
-        for (float side : {-1.f,1.f}) {
-            box(mesh,place(0,side*(h+.012f*u),0),{w+.022f*u,.005f*u,.009f*u},trim,panel.rotation);
-            box(mesh,place(side*(w+.012f*u),0,0),{.009f*u,.005f*u,h},trim,panel.rotation);
-            for (float z : {-h,h}) {
-                const float x = side*(w+.04f*u);
-                tube(mesh,place(x,z,0),place(x,z,-.006f*u),.010f*u,.008f*u,brass,true,8);
-            }
-        }
-    };
-    // The console and the tilting drawing board carry the Vulkan panel surfaces.
-    for (const auto station : {workshop::Station::console, workshop::Station::desk}) {
-        const auto panel = workshop::surface(station, stand, F);
-        const bool drawing = station == workshop::Station::desk;
-        const float x = panel.center.x / unitsPerMeter, y = panel.center.y / unitsPerMeter;
-        const float halfWidth = panel.width / (2 * unitsPerMeter);
-        bezel(panel, drawing ? darkTimber : brass);
-        castBox(mesh, panel.boardCenter(), {panel.width * 0.5f + workshop::boardSide, panel.boardHalfDepth,
-                                       panel.height * 0.5f + workshop::boardEnd},
-            drawing ? timber : ironwork, panel.rotation);
-        castBox(mesh, panel.tableCenter(), {panel.width * 0.5f + workshop::tableOverhang,
-                                       workshop::tableHalfDepth, workshop::tableHalfThickness},
-            drawing ? timber : ironwork);
-        for (const float lx : {-halfWidth + 0.06f, halfWidth - 0.06f}) {
-            for (const float ly : {-0.2f, 0.48f}) {
-                block(mesh, {x + lx, y + ly, F + 0.36f}, {0.047f, 0.047f, 0.36f}, drawing ? darkTimber : ironwork);
-            }
-            block(mesh, {x + lx, y + 0.37f, F + 0.94f}, {0.055f, 0.08f, 0.2f}, drawing ? darkTimber : ironwork);
-        }
-        block(mesh,{x,y+.47f,F+.20f},{halfWidth-.06f,.024f,.04f},darkTimber);
-        // Splayed legs and stretchers on a round workshop stool.
-        const float seatY = y-.86f;
-        tube(mesh,meters(x,seatY,F+.47f),meters(x,seatY,F+.52f),.2f*unitsPerMeter,.19f*unitsPerMeter,timber,true,24);
-        for (float dx : {-1.f,1.f}) {
-            for (float dy : {-1.f,1.f})
-                rod(mesh,{x+dx*.155f,seatY+dy*.155f,F},{x+dx*.1f,seatY+dy*.1f,F+.47f},.022f,darkTimber);
-            rod(mesh,{x-.135f,seatY+dx*.135f,F+.17f},{x+.135f,seatY+dx*.135f,F+.17f},.012f,ironwork);
-            rod(mesh,{x+dx*.135f,seatY-.135f,F+.16f},{x+dx*.135f,seatY+.135f,F+.16f},.012f,ironwork);
-        }
-    }
-
-    {
-        const auto radio = workshop::surface(workshop::Station::radio, stand, F);
-        const Vector4 cabinet{0.28f, 0.15f, 0.09f, 0};
-        bezel(radio, brass);
-        castBox(mesh, radio.boardCenter(), {radio.width / 2 + workshop::boardSide, radio.boardHalfDepth,
-                                       radio.height / 2 + workshop::boardEnd}, cabinet);
-        castBox(mesh, radio.tableCenter(), {radio.width / 2 + workshop::tableOverhang, workshop::tableHalfDepth,
-                                       workshop::tableHalfThickness}, timber);
-        const float x = radio.tableCenter().x / unitsPerMeter, y = radio.tableCenter().y / unitsPerMeter;
-        for (const float lx : {-0.50f, 0.50f}) {
-            for (const float ly : {-0.34f, 0.34f}) {
-                block(mesh, {x + lx, y + ly, F + 0.35f}, {0.048f, 0.048f, 0.35f}, darkTimber);
-            }
-        }
-        const auto back = radio.boardCenter();
-        for (float side : {-1.f,1.f}) {
-            const float edge = x+side*(radio.width/2+workshop::boardSide)/unitsPerMeter;
-            for (int i=0; i<8; ++i)
-                block(mesh,{edge,back.y/unitsPerMeter,F+.96f+.047f*i},{.003f,.085f,.009f},dark);
-            block(mesh,{x+side*.14f,back.y/unitsPerMeter,F+1.50f},{.018f,.026f,.035f},brass);
-        }
-        rod(mesh,{x-.15f,back.y/unitsPerMeter,F+1.535f},{x+.15f,back.y/unitsPerMeter,F+1.535f},.022f,darkTimber);
-        tube(mesh, Vector3Add(back, {0.40f * unitsPerMeter, 0, radio.height / 2}),
-             Vector3Add(back, {0.55f * unitsPerMeter, 0, radio.height / 2 + 0.52f * unitsPerMeter}),
-             0.008f * unitsPerMeter, 0.004f * unitsPerMeter, bright);
-        const auto route = workshop::radioCableRoute(stand, F);
-        radioFeed.assign(route.begin(), route.end());
-    }
-
-    // Forged jaws and a narrower shank, usable both on the pegboard and on the floor.
-    const auto spanner = [&](Vector3 centre, Vector3 along, Vector3 across, float length) {
-        const auto at = [&](float u, float v) {
-            return Vector3Scale(Vector3Add(centre,Vector3Add(Vector3Scale(along,length*u),
-                                                           Vector3Scale(across,length*v))),unitsPerMeter);
-        };
-        const float r = length*.032f*unitsPerMeter;
-        tube(mesh,at(-.38f,0),at(.38f,0),r,r,bright,true,6);
-        for (float end : {-1.f,1.f}) for (float side : {-1.f,1.f}) {
-            tube(mesh,at(end*.34f,0),at(end*.41f,side*.075f),r*1.35f,r,bright,true,6);
-            tube(mesh,at(end*.41f,side*.075f),at(end*.5f,side*.075f),r,r*.75f,bright,true,6);
-        }
-    };
-    // The workbench against the left wall, its vice, and spanners hung on a board behind it.
-    const float benchX = -8, benchY = -(hw - 0.7f);
-    block(mesh, {benchX, benchY, F + 0.9f}, {1.3f, 0.42f, 0.04f}, timber);
-    block(mesh, {benchX, benchY, F + 0.25f}, {1.2f, 0.38f, 0.02f}, darkTimber);
-    for (const float lx : {-1.2f, 1.2f}) {
-        for (const float ly : {-0.35f, 0.35f}) {
-            block(mesh, {benchX + lx, benchY + ly, F + 0.43f}, {0.05f, 0.05f, 0.43f}, darkTimber);
-        }
-    }
-    castBox(mesh,meters(benchX+.9f,benchY+.25f,F+1.f),meters(.12f,.08f,.07f),{.18f,.255f,.24f,0});
-    for (float dy : {.19f,.32f}) {
-        block(mesh,{benchX+.9f,benchY+dy,F+1.10f},{.09f,.024f,.055f},ironwork);
-        block(mesh,{benchX+.9f,benchY+dy,F+1.16f},{.10f,.027f,.009f},bright);
-    }
-    rod(mesh,{benchX+.9f,benchY+.50f,F+.97f},{benchX+.9f,benchY+.50f,F+1.14f},.009f,bright);
-    rod(mesh, {benchX + 0.9f, benchY + 0.33f, F + 1.05f}, {benchX + 0.9f, benchY + 0.52f, F + 1.05f}, 0.012f, ironwork);
-    block(mesh, {benchX, -(hw - 0.22f), F + 1.55f}, {1.25f, 0.02f, 0.5f}, {0.55f, 0.48f, 0.36f, 0});
-    for (int i = 0; i < 8; ++i) {
-        const float length = 0.16f + 0.035f * float(i);
-        const float x = benchX-1.f+.27f*i;
-        rod(mesh,{x,-hw+.22f,F+1.75f},{x,-hw+.31f,F+1.75f},.008f,ironwork);
-        spanner({x,-hw+.275f,F+1.75f-.44f*length},{0,0,1},{1,0,0},length);
-    }
-    block(mesh, {benchX - 0.5f, benchY - 0.1f, F + 0.97f}, {0.18f, 0.03f, 0.03f}, {0.55f, 0.32f, 0.16f, 0}, 0.4f);
-    block(mesh, {benchX - 0.3f, benchY + 0.05f, F + 0.95f}, {0.12f, 0.015f, 0.008f}, bright, -0.3f);
-
-    // A red toolbox beside the deck, its lid open, and spanners dropped by it.
-    const float boxX = stand.deckX_m[0] + 0.6f, boxY = -(stand.deckHalfWidth_m + 0.55f);
-    const float boxFloor = hangar::groundHeight_m(state.model, hangarDiameter_m, boxX, boxY);
-    const Vector4 red{0.62f, 0.10f, 0.07f, 0};
-    block(mesh,{boxX,boxY,boxFloor+.045f},{.28f,.13f,.045f},red);
-    for (float side : {-1.f,1.f}) {
-        block(mesh,{boxX+side*.27f,boxY,boxFloor+.17f},{.01f,.13f,.09f},red);
-        block(mesh,{boxX,boxY+side*.12f,boxFloor+.17f},{.26f,.01f,.09f},red);
-        block(mesh,{boxX+side*.17f,boxY-.134f,boxFloor+.22f},{.024f,.007f,.033f},brass);
-        block(mesh,{boxX,boxY+side*.045f,boxFloor+.15f},{.255f,.005f,.06f},ironwork);
-        rod(mesh,{boxX-.21f,boxY+side*.075f,boxFloor+.15f},{boxX+.15f,boxY+side*.075f,boxFloor+.15f},.019f,bright);
-        rod(mesh,{boxX+side*.12f,boxY,boxFloor+.09f},{boxX+side*.12f,boxY,boxFloor+.29f},.009f,ironwork);
-    }
-    box(mesh,meters(boxX,boxY+.163f,boxFloor+.374f),meters(.28f,.008f,.12f),red,MatrixRotateX(-.35f));
-    rod(mesh,{boxX-.12f,boxY,boxFloor+.29f},{boxX+.12f,boxY,boxFloor+.29f},.014f,darkTimber);
-    for (int i = 0; i < 3; ++i) {
-        const float a = .7f*i-.5f;
-        spanner({boxX+.5f+.15f*i,boxY-.25f+.1f*i,boxFloor+.014f},
-                {std::cos(a),std::sin(a),0},{-std::sin(a),std::cos(a),0},.22f+.06f*i);
-    }
-    // Oil drums: three standing, one on its side.
-    const std::array<Vector4, 4> drums{Vector4{0.55f, 0.12f, 0.08f, 0}, Vector4{0.18f, 0.30f, 0.20f, 0},
-                                       Vector4{0.25f, 0.33f, 0.48f, 0}, Vector4{0.55f, 0.45f, 0.15f, 0}};
-    const float drumX = -14, drumY = hw - 1.2f;
-    for (int i = 0; i < 3; ++i) {
-        const float x = drumX + 0.62f * float(i), y = drumY + (i == 1 ? -0.45f : 0.0f);
-        tube(mesh,meters(x,y,F),meters(x,y,F+.88f),.29f*unitsPerMeter,.29f*unitsPerMeter,drums[i],true,24);
-        for (float z : {.01f,.86f})
-            rod(mesh,{x,y,F+z},{x,y,F+z+.02f},.295f,ironwork);
-        rod(mesh,{x+.18f,y,F+.88f},{x+.18f,y,F+.91f},.038f,brass);
-        block(mesh,{x,y-.287f,F+.45f},{.085f,.007f,.063f},{.84f,.72f,.48f,0});
-        block(mesh,{x,y-.296f,F+.475f},{.06f,.003f,.009f},red);
-        rod(mesh, {x, y, F + 0.3f}, {x, y, F + 0.33f}, 0.3f, drums[std::size_t(i)]);
-        rod(mesh, {x, y, F + 0.58f}, {x, y, F + 0.61f}, 0.3f, drums[std::size_t(i)]);
-    }
-    rod(mesh, {drumX - 1.5f, drumY - 1.3f, F + 0.29f}, {drumX - 0.62f, drumY - 1.6f, F + 0.29f}, 0.29f, drums[3]);
-    // Crates stacked at the back of the hall.
-    const Vector4 crate{0.55f, 0.43f, 0.28f, 0};
-    const auto packingCase = [&](Vector3 c, Vector3 h, float yaw) {
-        const auto rotation = MatrixRotateZ(yaw);
-        const auto at = [&](float x,float y,float z) {
-            const auto v = Vector3Add(c,Vector3Transform({x,y,z},rotation));
-            return std::array<float,3>{v.x,v.y,v.z};
-        };
-        block(mesh,at(0,0,0),{h.x,h.y,h.z},crate,yaw);
-        for (float side : {-1.f,1.f}) {
-            const float y = side*(h.y+.018f), x = side*(h.x+.018f);
-            for (float z : {h.z-.04f,.04f-h.z}) {
-                block(mesh,at(0,y,z),{h.x,.018f,.04f},darkTimber,yaw);
-                block(mesh,at(x,0,z),{.018f,h.y,.04f},darkTimber,yaw);
-            }
-            beam(mesh,at(-h.x,y,.08f-h.z),at(h.x,y,h.z-.08f),.019f,.04f,timber);
-            beam(mesh,at(x,-h.y,.08f-h.z),at(x,h.y,h.z-.08f),.019f,.04f,timber);
-            for (int j = 1; j < 6; ++j) {
-                block(mesh,at(h.x*(j/3.f-1),side*h.y,0),{.004f,.003f,h.z-.08f},timber,yaw);
-                block(mesh,at(side*h.x,h.y*(j/3.f-1),0),{.003f,.004f,h.z-.08f},timber,yaw);
-            }
-        }
-    };
-    packingCase({-19,-hw+1.4f,F+.5f},{.6f,.6f,.5f},0);
-    packingCase({-17.7f,-hw+1.2f,F+.4f},{.5f,.45f,.4f},.2f);
-    packingCase({-18.9f,-hw+1.4f,F+1.3f},{.45f,.4f,.3f},-.15f);
-    // A ladder leaning on the right wall.
-    for (const float dx : {-0.24f, 0.24f}) {
-        rod(mesh, {4 + dx, hw - 1.5f, F}, {4 + dx, hw - 0.3f, F + 4.6f}, 0.03f, timber);
-    }
-    for (int i = 1; i < 15; ++i) {
-        const float t = float(i) / 15;
-        rod(mesh, {3.76f, hw - 1.5f + 1.2f * t, F + 4.6f * t}, {4.24f, hw - 1.5f + 1.2f * t, F + 4.6f * t}, 0.018f, timber);
-    }
-    // A spare wooden propeller standing against the wall, one blade up.
-    const float propX = -4, propY = hw - 0.35f;
-    const auto hub = meters(propX,propY,F+1.5f);
-    for (float angle : {0.f,tau/2}) {
-        blade(mesh,hub,MatrixMultiply(MatrixRotateX(angle),MatrixRotateZ(tau/4)),1.49f*unitsPerMeter,
-              .72f,0,{.58f,.36f,.17f,0},brass,1.f,BladeType::wooden,propellerHub(2, BladeType::wooden, 1, BladeMaterial::wood, false));
-    }
-    rod(mesh,{propX,propY-.09f,F+1.5f},{propX,propY+.09f,F+1.5f},.17f,darkTimber);
-    rod(mesh,{propX,propY-.10f,F+1.5f},{propX,propY-.09f,F+1.5f},.11f,brass);
-    for (int i=0; i<6; ++i) {
-        const float x = propX+.078f*std::cos(i*tau/6), z = F+1.5f+.078f*std::sin(i*tau/6);
-        rod(mesh,{x,propY-.11f,z},{x,propY-.10f,z},.014f,ironwork);
-    }
+    for(auto name:{"Console","Desk","Radio"}) model.append(mesh,name,meters(dx,dy,F));
+    const auto route=workshop::radioCableRoute(stand,F);
+    radioFeed.assign(route.begin(),route.end());
+    model.append(mesh,"Workbench",floor);
+    model.append(mesh,"Toolbox",cartShift);
+    for(auto name:{"OilDrums","Crates","Ladder","Propeller"}) model.append(mesh,name,floor);
 }

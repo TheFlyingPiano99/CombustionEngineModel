@@ -11,6 +11,14 @@ enum Species { oak,birch,maple,spruce,fir,larch,cedar,juniper,cypress,stonePine,
 constexpr int variants=2,assets=variants*count;
 static_assert(count==32); // also used by the GLSL atlas addressing
 constexpr Species speciesOf(int asset) { return Species(asset%count); }
+inline std::string assetName(int asset) {
+    constexpr const char* names[]={"oak","birch","maple","spruce","fir","larch","cedar","juniper",
+        "cypress","stonePine","olive","palm","banana","acacia","baobab","kapok","beech","willow",
+        "scotsPine","dawnRedwood","coastRedwood","eucalyptus","mangrove","teak","datePalm","alder",
+        "hazel","hawthorn","heather","maquis","thorn","hibiscus"};
+    static_assert(std::size(names)==count);
+    return std::string("plants/")+names[speciesOf(asset)]+(asset<count ? "_a" : "_b");
+}
 constexpr bool shrub(Species s) { return s>=hazel || s==juniper; }
 constexpr bool deciduous(Species s) {
     return s==oak || s==maple || s==birch || s==larch || s==beech || s==willow ||
@@ -154,7 +162,10 @@ inline Species choose(const Climate& c,float elevation,unsigned seed,float bank=
 
 // W stores foliage retention, then the altitude knot and autumn intensity.
 constexpr int meadow=count, woodland=count+1, stride=count+2;
-using Palette=std::array<Vector4,2*stride>;
+struct SpeciesColors { Vector3 summer,autumn,bark; };
+const std::array<SpeciesColors,count>& speciesColors();
+// The final 32 entries supply bark albedos for both geometry and cards.
+using Palette=std::array<Vector4,2*stride+count>;
 inline Palette palette(const Climate& c,double unixSeconds) {
     using namespace std::chrono;
     const auto today=floor<days>(sys_seconds{seconds{static_cast<long long>(std::floor(unixSeconds))}});
@@ -162,17 +173,12 @@ inline Palette palette(const Climate& c,double unixSeconds) {
     const auto begin=sys_days{year/January/1};
     const auto length=(sys_days{(year+years{1})/January/1}-begin).count();
     const float phase=float((unixSeconds-duration<double>(begin.time_since_epoch()).count())/(86400.*length));
-    constexpr std::array<Vector3,count> summer{{
-        {.16f,.39f,.075f},{.31f,.52f,.12f},{.20f,.44f,.083f},{.062f,.233f,.132f},
-        {.08f,.28f,.153f},{.25f,.46f,.11f},{.105f,.30f,.19f},{.17f,.31f,.21f},
-        {.093f,.236f,.11f},{.16f,.34f,.13f},{.32f,.423f,.236f},{.112f,.384f,.136f},
-        {.21f,.54f,.112f},{.32f,.425f,.105f},{.25f,.385f,.097f},{.075f,.328f,.142f},
-        {.145f,.352f,.06f},{.281f,.47f,.17f},{.11f,.30f,.172f},{.185f,.41f,.112f},
-        {.05f,.249f,.135f},{.18f,.36f,.25f},{.088f,.342f,.097f},{.24f,.47f,.088f},
-        {.21f,.405f,.18f},{.14f,.39f,.104f},{.21f,.43f,.079f},{.18f,.38f,.06f},
-        {.27f,.34f,.14f},{.215f,.32f,.108f},{.31f,.39f,.127f},{.13f,.425f,.123f}
-    }};
+    const auto& paint=speciesColors();
     Palette out{};
+    for(int i=0;i<count;++i) {
+        const auto b=paint[i].bark;
+        out[2*stride+i]={b.x,b.y,b.z,0};
+    }
     for(int band=0;band<2;++band) {
         const float alpine=float(band);
         const float seasons=std::clamp(1-.96f*c.tropical-.84f*c.savanna-.49f*c.mediterranean+.42f*alpine,.025f,1.f);
@@ -195,12 +201,11 @@ inline Palette palette(const Climate& c,double unixSeconds) {
         for(int i=0;i<stride;++i) {
             const bool grass=i==meadow;
             const bool sheds=i<count && deciduous(Species(i));
-            Vector3 color=i<count ? summer[i] : grass ? Vector3{.42f,.60f,.23f} : Vector3{.13f,.31f,.115f};
+            Vector3 color=i<count ? paint[i].summer : grass ? Vector3{.42f,.60f,.23f} : Vector3{.13f,.31f,.115f};
             color=Vector3Lerp(color,{.055f,.30f,.117f},.33f*c.tropical);
             color=Vector3Lerp(color,{.15f,.31f,.234f},.33f*cold+.12f*c.boreal);
             color=Vector3Lerp(color,{.42f,.46f,.19f},.25f*c.mediterranean);
-            const auto autumn=i==maple ? Vector3{.77f,.106f,.038f} :
-                              i==oak ? Vector3{.61f,.225f,.042f} : Vector3{.87f,.53f,.075f};
+            const auto autumn=i<count ? paint[i].autumn : Vector3{.87f,.53f,.075f};
             const float response=seasons*(sheds || grass ? 1.f : i==woodland ? .62f : .155f);
             color=Vector3Lerp(color,{.45f,.68f,.12f},s.z*response*.57f);
             color=Vector3Lerp(color,grass ? Vector3{.63f,.504f,.188f} : autumn,s.y*response);

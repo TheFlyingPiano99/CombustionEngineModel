@@ -4,6 +4,7 @@
 #include <bit>
 #include <chrono>
 #include <filesystem>
+#include <functional>
 #include <future>
 #include <memory>
 #include <optional>
@@ -14,7 +15,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-#include <raymath.h>
+#include "render/scene_vertex.hpp"
 #include "character/character_animation.hpp"
 #include "editor/engine_editor.hpp"
 #include "engine/engine_scene_state.hpp"
@@ -36,6 +37,7 @@
 #include "render/water_surface.hpp"
 #include "world/planet_world.hpp"
 #include "world/map_tile.hpp"
+#include "world/route_parameters.hpp"
 #include "world/aerial.hpp"
 #include "world/level_crossing.hpp"
 #include "world/bathymetry.hpp"
@@ -43,28 +45,7 @@
 #include "world/weather_service.hpp"
 #include "world/celestial.hpp"
 
-namespace bridge_layout { struct Panel; }
 namespace traffic { struct Roads; struct Scenery; class Worker; }
-
-struct EngineSceneVertex {
-    Vector3 position;
-    Vector3 normal;
-    Vector4 material;       // w: emissivity or negative gloss (-2 to -3: across plank); opacity (blended)
-    uint32_t part = 0;      // MovingPart on machinery; packed bed offset and spill bit on terrain
-
-    // The undisturbed height also drives road grading and stream levels.
-    // The low byte holds the spill and weld flags and the shore LOD blend.
-    // Retain 15 mantissa bits for the drop (sub-mm resolution at 30 m).
-    // Keep in sync with engine_scene.vert.
-    static uint32_t terrainPart(float drop,bool spill,bool border,float detail) {
-        const auto band=uint32_t(detail*63.f+.5f);
-        return (std::bit_cast<uint32_t>(drop)&~255u)|(band<<2)|uint32_t(spill)|(border ? 2u : 0u);
-    }
-    bool shoreCorner() const { return (part&2u)!=0; }
-    float shoreDetail() const { return float((part>>2)&63u)/63.f; }
-    float bedOffset() const { return std::bit_cast<float>(part&~255u); }
-    float solidHeight() const { return position.z-bedOffset(); }
-};
 
 /*
     A rigid moving part, built once per frame at rest - every angle zero, in the engine block's frame - and moved
@@ -96,8 +77,57 @@ struct CharacterVertex {
     float u, v;
 };
 
+namespace route_inspection {
+struct Camera;
+enum class View;
+struct Inspection;
+struct Snapshot;
+struct Worker;
+struct Statistics {
+    world::routes::StageRecords stages{};
+    std::uint64_t submitted=0,completed=0,cancelled=0,reused=0,curveHits=0,curveBuilds=0,sourceHits=0;
+    std::uint64_t evictions=0,groundHits=0;
+    std::uint64_t districtBuilds=0,districtHits=0,windowHits=0;
+    std::size_t cacheBytes=0,activeBytes=0,peakSolveBytes=0,pendingUploadBytes=0;
+    std::size_t sharpAreas=0,sharpTotal=0,sharpBytes=0,sharpPromotions=0;
+    bool pending=false,deferred=false;
+};
+}
 class EngineScene {
 public:
+    void inspectRoutes(bool enabled);
+    world::routes::Parameters routeParameters() const;
+    void invalidateRouteStage(world::routes::Stage);
+    bool setRouteParameters(const world::routes::Parameters&);
+    // Streaming prepares the same immutable result independently of F8.
+    // Admission runs on the placement thread, before accessing terrain.
+    void enableRouteStreaming(std::function<void(std::stop_token)> admission={},
+                              std::function<std::size_t()> processAvailable={},bool fullWindow=false);
+    void routeUploadStatus(std::size_t allocated,bool deferred);
+    void setRouteCacheBudget(std::size_t bytes);
+    std::shared_ptr<const route_inspection::Snapshot> routeCandidate() const;
+#ifdef ENGINE_ROUTE_PREVIEW
+    void previewRouteCase(std::shared_ptr<const route_inspection::Snapshot> fixture);
+#endif
+    // A renderer opts into the replacement by supplying the last fully
+    // uploaded buffer before build(). An empty handle means still pending.
+    void stageRouteUpload(std::shared_ptr<const route_inspection::Snapshot> uploaded,bool menu=false);
+    // Published GPU windows, newest first. Only request reclamation when
+    // a specific new allocation cannot be admitted.
+    using RouteRevision=std::shared_ptr<const route_inspection::Snapshot>;
+    const std::vector<RouteRevision>& residentRoutes() const;
+    std::vector<RouteRevision> eligibleRouteCells(float radius) const;
+    RouteRevision nextRouteCell(float radius) const;
+    void installRouteCell(const RouteRevision& uploaded);
+    bool reclaimRouteGeometry();
+    const bridge_layout::RoadPaintWindow& residentRoutePaint() const;
+    const route_inspection::Snapshot* publishedRoutes() const;
+    const std::shared_ptr<const traffic::Roads>& trafficNetwork() const;
+    const route_inspection::Snapshot* routeSnapshot() const;
+    void drawRouteTiles(route_inspection::View,const route_inspection::Camera&,
+                        const route_inspection::Inspection* frame=nullptr) const;
+    route_inspection::Inspection routeInspection(route_inspection::View view) const;
+    route_inspection::Statistics routeStatistics() const;
     workshop::FishingBoat boat;
     Car truck;
     workshop::FishingGame fishing;
@@ -110,6 +140,8 @@ public:
     const world::Geodetic& getGlobalLocation() const { return planetWorld.location(); }
     // A search flight borrows the renderer, not the workshop or its boat.
     void setFlightOrigin(std::optional<world::Geodetic> origin);
+    Vector3 flightPosition(world::Geodetic eye);
+    std::uint64_t deliveryGeneration() const { return deliveryEpoch; }
     bool remoteFlight() const { return flightFrame.has_value(); }
     const world::LocalFrame& terrainFrame() const {
         if(flightFrame) return *flightFrame;
@@ -140,7 +172,14 @@ public:
     }
     const Mud::Rain& groundWetness() const { return groundRain; }
     const world::WeatherSample& getWeather() const { return weather; }
-    void setObserver(Vector3 position,bool freeFlight=false);
+    void setObserver(Vector3 position,bool freeFlight=false,
+                     std::optional<world::Geodetic> preload={});
+    // Keep the requested location geographic across changes of tangent frame.
+    // Only the schedulers use this eye. Visibility and physics use observer.
+    std::optional<Vector3> projectPreload(Vector3 eye,world::Geodetic target) const;
+    Vector3 preloadPosition() const {
+        return preloadTarget ? projectPreload(observer,*preloadTarget).value_or(observer) : observer;
+    }
     // A terrain worker can publish a new tangent frame during build().
     Vector3 observerPosition() const { return observer; }
     void setObjectRanges(view_settings::Scenery ranges) { objectRanges=ranges; }
@@ -185,11 +224,13 @@ public:
             terrainMeshDirty=true;
         }
         if(buildingWindow!=detail) {
+            ++routeInputRevision;
             if(!terrainBack) invalidateGrass(buildingWindow,detail,true);
             buildingWindow=detail;
             buildingsDirty=true;
         }
         if (sourceMaps != maps) {
+            ++routeInputRevision;
             if(!terrainBack) invalidateGrass(sourceMaps,maps,false);
             stage(sourceMaps,mapWindow,maps);
             invalidateBed();
@@ -198,20 +239,27 @@ public:
     }
     const auto& getMapWindow() const { return mapWindow; }
     const auto& getHorizonWindow() const { return horizonWindow; }
-    const auto& roadPaint() const { return rampPaint; }
+    const bridge_layout::RoadPaintWindow& roadPaint() const;
     using BuildingFades=std::array<float,std::tuple_size_v<world::SkylineWindow>>;
     BuildingFades buildingFades() const;
     void setTerrainTile(world::TerrainTile tile);
     void setElevationData(world::ElevationData tile);
     void enableTerrainWorker();
+    std::unique_ptr<EngineScene> createArrival(world::Geodetic target,
+                                             std::optional<std::size_t> workshop={}) const;
+    void prepareArrival(float seconds);
+    void adoptArrival(EngineScene& prepared);
     void evictTerrainTiles(const std::vector<world::TileKey>& visible);
     void setTerrainLod(int lod);
-    void setRoadSlopeLimit(bool enabled);
     void setTerrainBase(float base_m);
     // Returns the best currently streamed ground height in local scene units.
     // Inside the grid, gaps use parent data or interpolated neighbours.
     // Outside the grid (or without any samples) use the local shore base.
     float terrainHeightAt(Vector3 localPosition) const;
+    bool coversFlightTarget(Vector3 p,float up_m) const {
+        return !terrainGrid.empty() && std::abs(up_m)<100 &&
+            std::hypot(p.x-gridCenter.x,p.y-gridCenter.y)<std::min(cameraRadius(),1000.f*test_stand::unitsPerMeter);
+    }
     float waterDepthAt(Vector3 p) const; // metres; zero on land
     float cameraFloor(Vector3 p,float dryClearance_m) const;
     // Surface elevation (m), depth (m, zero when dry), east/north grade.
@@ -222,14 +270,13 @@ public:
     double weatherSeconds() const { return world::weatherUnixNow(); }
     world::Geodetic locationAt(Vector3 position) const;
     bool terrainCalibrated() const { return terrainReferenceSet; }
-    const auto& terrainVertices() const { return terrainMesh; }
+    const auto& terrainVertices() const { return std::as_const(*terrainStorage); }
     bool hasWaterLayer() const {
         const auto loaded=[](const auto& m){return bool(m);};
         return waterSurface.active() || std::ranges::any_of(mapWindow,loaded) || std::ranges::any_of(horizonWindow,loaded);
     }
     std::span<const EngineSceneVertex> nativeVertices() const;
     std::span<const uint32_t> terrainIndices() const;
-    const auto& roadMesh() const { return streets; }
     enum SceneryLod { detailedHouse, detailedTower=detailedHouse+architecture::roofCount,
                       houseCard, towerCard, buildingBase, solidTree, treeCard=solidTree+foliage::assets, shadowTree, leafQuad,
                       bridgeDeck, bridgePier, bridgeSteel, bridgeGuard, stoneGuard, stoneArch, stoneWall, bridgeSlab, bridgeRail, roadStripe,
@@ -653,10 +700,20 @@ private:
     void buildNativeTerrain(float radius);
     struct TerrainOnly {};
     explicit EngineScene(TerrainOnly);
-    enum class TerrainJob { full, buildings, bridges };
+    enum class TerrainJob { full, buildings, furniture };
+    bool inspectNetwork=false;
+    std::uint64_t routeInputRevision=0;
+    std::shared_ptr<route_inspection::Worker> routeWorker;
+    bool presentingRoutes=false;
+    void updateRoutes();
+    void presentRoutes();
+    void clearPublishedRoutes();
+    std::optional<float> routeHeight(Vector2 position,float ceiling,std::optional<float> previous) const;
+    std::optional<float> tyreHeight(float x,float y,float chassisZ) const;
     void submitTerrain(float elapsed,TerrainJob job);
     void publishTerrain();
-    void resetTerrainFrame();
+    void resetTerrainFrame(bool projectionChanged=true);
+    std::uint64_t deliveryEpoch=0;
     enum class FlightShift { none, away, home };
     FlightShift flightShift=FlightShift::none;
     void changeFlightFrame(std::optional<world::LocalFrame> next);
@@ -673,13 +730,10 @@ private:
     static void grassModels(std::array<std::vector<EngineSceneVertex>,lodCount>& models);
     float terrainIndex(float offset) const;
     float foundationDepth(const Instance& building) const;
-    void buildBridges();
-    void buildLevelCrossings(std::span<const bridge_layout::Panel> panels);
-    void buildRailways(std::span<const bridge_layout::Panel> panels);
-    void buildRoads(std::span<const bridge_layout::Strip> decks,std::span<const bridge_layout::Ring> landings);
-    void gradeRoads();
-    void gradeRailways();
-    void selectRailways(Vector3 eye);
+    void buildRouteFurniture();
+    void appendRouteBarriers(Vector2 center,bool launch);
+    bool nearRouteRail(Vector2 position) const;
+    void buildLevelCrossings();
     void advanceCrossings(float dt);
     void selectCrossings(Vector3 eye);
     void crossingBarriers(Vector2 centre);
@@ -705,12 +759,10 @@ private:
     bool truckInMeshRange(Vector3 eye,Vector3 position) const;
     void buildTrucks(std::vector<EngineSceneVertex>& mesh);
     void updateRoadTraffic(float seconds);
-    void buildTrafficRoads(const roads::Mesh<EngineSceneVertex>& network);
     void buildTraffic();
     void selectTrafficCards(Vector3 eye,float reach);
     std::vector<TrafficDraw> trafficDraws;
     std::unique_ptr<traffic::Worker> trafficWorker;
-    std::shared_ptr<const traffic::Roads> trafficRoads;
     std::shared_ptr<const traffic::Scenery> trafficScenery;
     std::shared_ptr<const traffic::Scenery> buildTrafficScenery(std::span<const Instance> forest) const;
     std::vector<traffic::Pose> trafficPoses;
@@ -1069,16 +1121,11 @@ private:
     }
     std::array<Vector4,4> grassPlanes{};
     std::size_t shadowCards=0;
-    std::vector<bridge_layout::ContactDeck> truckDecks;
     std::vector<planar_contact::Barrier> barriers;
     std::optional<Vector2> barrierCenter;
     size_t staticBarrierCount=0;
     bool launchBarriers=false;
     Batches batches;
-    Batches bridges;
-    railway::Network tracks;
-    roads::Mesh<EngineSceneVertex> streets;
-    bridge_layout::RoadPaintWindow rampPaint{};
     std::vector<CrossingSite> crossingSites;
     std::unordered_map<CrossingId,world::CrossingGate> gateStates;
     bool gatesChanged=false;
@@ -1086,6 +1133,7 @@ private:
     view_settings::Scenery lastRanges{};
     std::uint64_t instanceGeneration = 0, selectedTerrain = ~std::uint64_t{};
     Vector3 observer{};
+    std::optional<world::Geodetic> preloadTarget;
     bool flightObserver=false;
     float localRadius = float(world::StreamPolicy{}.localRadius_m)*world::StreamPolicy::fadeScale*test_stand::unitsPerMeter;
     bool renderWorkshop = true;
@@ -1110,7 +1158,12 @@ private:
     TerrainJob terrainJob=TerrainJob::full;
     bool buildingsDirty=false;
     std::unordered_map<world::TileKey, world::ElevationData, world::TileKeyHash> terrainTiles;
-    std::vector<EngineSceneVertex> terrainMesh;
+    using TerrainVertices=std::vector<EngineSceneVertex>;
+    std::shared_ptr<TerrainVertices> terrainStorage=std::make_shared<TerrainVertices>();
+    void clearTerrainStorage() {
+        if(terrainStorage.use_count()==1) terrainStorage->clear();
+        else terrainStorage=std::make_shared<TerrainVertices>();
+    }
     // The native mesh and its contact surface travel together between the
     // worker and renderer, including on footprint-only jobs.
     struct NativeTerrain;
@@ -1135,7 +1188,6 @@ private:
     float terrainBase_m = 0;
     bool terrainReferenceSet = false;
     bool terrainMeshDirty = true;
-    bool limitRoadSlope = false;
     int terrainLod = 0;
     static constexpr terrain::Lod terrainDetail{};
     int terrainAltitudeBand = 0;
@@ -1143,7 +1195,8 @@ private:
     // One reusable back buffer. Only the worker touches it between launch
     // and future completion. The future must be destroyed before the buffer.
     std::optional<world::TileKey> meshOrigin;
-    std::uint64_t terrainEpoch=0;
+    std::uint64_t terrainEpoch=0,routeEpoch=0;
+    bool hasRouteTerrain() const;
     float terrainElapsed=0;
     float blendElapsed=0;
     std::optional<world::TileKey> submittedCenter;

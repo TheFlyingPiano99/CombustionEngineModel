@@ -3,7 +3,7 @@
 // 24-bit integers fit exactly in the existing pair of instance floats.
 void EngineScene::selectGrass(Vector3 eye,const std::array<Vector4,4>& planes,bool warm) {
     using Tile=world::MapTile;
-    if(terrainMesh.empty() || !meshOrigin || meshOrigin->zoom!=world::StreamPolicy{}.localZoom || planetOverview ||
+    if(terrainVertices().empty() || !meshOrigin || meshOrigin->zoom!=world::StreamPolicy{}.localZoom || planetOverview ||
        std::ranges::none_of(mapWindow,[](const auto& t){return bool(t);})) return;
     constexpr float u=unitsPerMeter;
     constexpr int wrap=world::StreamPolicy::horizonSpan*16-1;
@@ -46,7 +46,6 @@ void EngineScene::selectGrass(Vector3 eye,const std::array<Vector4,4>& planes,bo
             densityMask*=1-Mud::gravelFraction((world::waterCoverage(mapWindow,*tile,p.x,p.y)-.5f)*63);
         const unsigned density=unsigned(std::clamp((densityMask-.20f)*5.f+.5f,0.f,3.f));
         if(!density || routeAt(*tile,p,.9f)) return 0;
-        if(streets.contact({east,north},u)) return 0;
         const int i=p.x>=n/2,j=p.y>=n/2;
         const world::TileKey child{14,2*key.x+i,2*key.y+j};
         cache.detail[Tile::slot(child)]=true;
@@ -56,7 +55,7 @@ void EngineScene::selectGrass(Vector3 eye,const std::array<Vector4,4>& planes,bo
     };
     // Sample the rendered triangles, not a second approximation to the DEM.
     const auto sample=[&](float x,float y) {
-        const auto* v=&terrainMesh[6*(int(y)*terrainCells+int(x))];
+        const auto* v=&terrainVertices()[6*(int(y)*terrainCells+int(x))];
         const float fx=x-int(x),fy=y-int(y);
         const auto point=[&](int i){return Vector3{v[i].material.x,v[i].material.y,v[i].position.z};};
         auto result=Vector3Add(Vector3Scale(point(0),1-std::max(fx,fy)),

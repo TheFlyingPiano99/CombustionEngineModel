@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ui/workshop_ui.hpp"
+#include "render/inventory_paint.hpp"
 #include "workshop/paper_chart.hpp"
 #include <algorithm>
 #include <cstdint>
@@ -190,15 +191,29 @@ struct ChartView {
                           {{.5f*w,.46f*h},std::min(.92f*w/Paper::width,.81f*h/Paper::height)});
     }
 
+    // Drawing and picking share the same FBX topology and solver attachments.
+    template<class Visit> static void triangles(const Paper& paper,Visit visit) {
+        static const Paper rest;
+        static const auto& sheet=fbx::asset("map").require("Paper");
+        const auto point=[&](const auto& v) {
+            if(v.part>Paper::index(Paper::cols,Paper::rows)) throw std::runtime_error("map.fbx: invalid Paper binding");
+            return Vector3Add(paper.point(v.part),Vector3Subtract(v.position,rest.point(v.part)));
+        };
+        for(size_t i=0;i<sheet.size();i+=3) {
+            const auto& a=sheet[i]; const auto& b=sheet[i+1]; const auto& c=sheet[i+2];
+            visit(point(a),point(b),point(c),Vector2{a.material.x,a.material.y},
+                  Vector2{b.material.x,b.material.y},Vector2{c.material.x,c.material.y});
+        }
+    }
+
     std::optional<Vector2> pick(const Paper& paper,Vector2 mouse) const {
         if(pose.scale<=0) return {};
         const auto p=Vector2Rotate({(mouse.x-pose.center.x)/pose.scale,(pose.center.y-mouse.y)/pose.scale},-angle);
         const auto cross=[](Vector3 a,Vector3 b) { return a.x*b.y-a.y*b.x; };
         float depth=-1;
         std::optional<Vector2> hit;
-        Paper::triangles([&](int a,int b,int c) {
-            const auto o=paper.point(a);
-            const auto u=Vector3Subtract(paper.point(b),o), v=Vector3Subtract(paper.point(c),o);
+        triangles(paper,[&](Vector3 o,Vector3 b,Vector3 c,Vector2 x,Vector2 y,Vector2 f) {
+            const auto u=Vector3Subtract(b,o),v=Vector3Subtract(c,o);
             const Vector3 d{p.x-o.x,p.y-o.y,0};
             const float det=cross(u,v);
             if(std::abs(det)<1e-10f) return;
@@ -207,7 +222,6 @@ struct ChartView {
             const float z=o.z+s*u.z+t*v.z;
             if(z<=depth) return;
             depth=z;
-            const auto x=Paper::uv(a), y=Paper::uv(b), f=Paper::uv(c);
             hit=Vector2{width*((1-s-t)*x.x+s*y.x+t*f.x),height*((1-s-t)*x.y+s*y.y+t*f.y)};
         });
         return hit;
@@ -216,12 +230,13 @@ struct ChartView {
     static void mesh(const Paper& paper,std::vector<workshop_ui::Vertex>& out) {
         out.clear();
         out.reserve(6*Paper::rows*Paper::cols);
-        Paper::triangles([&](int a,int b,int c) {
-            for(int i:{a,b,c}) {
-                const auto p=Paper::uv(i);
-                const unsigned u=unsigned(p.x*65535+.5f),v=unsigned(p.y*65535+.5f);
-                out.push_back({paper.point(i),{uint8_t(u>>8),uint8_t(u),uint8_t(v>>8),uint8_t(v)}});
-            }
+        const auto add=[&](Vector3 point,Vector2 tex) {
+            const unsigned u=unsigned(std::clamp(tex.x,0.f,1.f)*65535+.5f);
+            const unsigned v=unsigned(std::clamp(tex.y,0.f,1.f)*65535+.5f);
+            out.push_back({point,{uint8_t(u>>8),uint8_t(u),uint8_t(v>>8),uint8_t(v)}});
+        };
+        triangles(paper,[&](Vector3 a,Vector3 b,Vector3 c,Vector2 x,Vector2 y,Vector2 z) {
+            add(a,x); add(b,y); add(c,z);
         });
     }
 };

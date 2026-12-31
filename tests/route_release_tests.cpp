@@ -1,0 +1,105 @@
+#include <raylib.h>
+#include "render/engine_scene.hpp"
+#include "render/route_publication.hpp"
+#include "road_placement/release_case.hpp"
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+
+namespace {
+using namespace world::routes;
+using Drawing=route_draw::Drawing<EngineSceneVertex>;
+
+size_t drive(const Drawing& draw,const Graph& graph,std::span<const Curve> curves) {
+    auto truck=std::make_unique<Car>();
+    truck->install(std::filesystem::path(__FILE__).parent_path().parent_path()/"engines"/Car::stockDrawing,
+                   {},Car::Timing::fixed);
+    size_t passes=0;
+    for(const auto& edge:graph.edges) {
+        const auto& c=curves[edge.route];
+        if(c.source.mode!=Mode::road) continue;
+        // Drive through the end of each directed arm. At a dead end
+        // keep the entire wheelbase on the last stretch of pavement.
+        const double sign=edge.to>edge.from?1.:-1.;
+        const double start=std::clamp(edge.to-3*sign,sign>0?4.:10.,c.length()-(sign>0?10.:4.));
+        auto p=c.at(start);
+        const auto dir=p.tangent*sign;
+        const auto id=unsigned(c.source.id.value());
+        truck->x=float(p.position.x);
+        truck->y=float(p.position.y);
+        truck->heading=float(std::atan2(dir.y,dir.x));
+        truck->board();
+        truck->settle(float(draw.contact(p.position.xy(),{p.position.z+1,p.position.z}).value().height));
+        truck->parking=false;
+        truck->speed=6;
+        const auto surface=[&](float x,float y) {
+            const auto hit=draw.contact({x,y},{truck->body.z+1.2,truck->body.z});
+            return Car::Ground{hit?float(hit->height):0.f,0,bool(hit)};
+        };
+        for(int tick=0;tick<60;++tick) {
+            truck->advance(1.f/60,{},surface);
+            for(const auto& wheel:route_draw::Publication::probes(*truck)) {
+                const auto hit=draw.contact(wheel.position,wheel.wheel);
+                route_cases::check(hit && std::abs(hit->height-truck->body.z)<1.2,id,
+                    {wheel.position.x,wheel.position.y},"truck lost pavement support");
+            }
+        }
+        const double travel=(truck->x-p.position.x)*dir.x+(truck->y-p.position.y)*dir.y;
+        route_cases::check(travel>3,id,{truck->x,truck->y},"truck stopped short of junction");
+        truck->parkInPlace();
+        ++passes;
+    }
+    return passes;
+}
+
+void replay(const std::filesystem::path& path,std::ofstream& log) {
+    const auto data=route_replay::load(path);
+    const auto& fixture=data.fixture;
+    const auto& net=data.surface.network;
+    const auto& draw=data.snapshot->drawing;
+    const auto& product=data.snapshot->product;
+
+    // Follow both tyre tracks through every source arm, carrying the
+    // previous level through crossings, including underneath decks.
+    size_t contacts=0;
+    for(size_t i=0;i<net.curves.size();++i) {
+        const auto& curve=net.curves[i];
+        const auto& way=fixture.ways[i];
+        route_cases::check(curve.source.id==way.id,way.id,way.line.front(),"changed source identity");
+        const auto count=size_t(std::ceil(curve.length()/.25));
+        for(double side:{-1.,1.}) {
+            double previous=curve.stations.front().position.z-bedDepth(curve.source.mode);
+            for(size_t k=1;k<count;++k) {
+                auto p=curve.at(curve.length()*k/count);
+                const auto point=p.edge(side*(way.rail?trackGauge/2:.85)/p.halfWidth);
+                const auto hit=draw.contact(point.xy(),{previous+1.2,previous});
+                route_cases::check(hit && std::abs(previous-hit->height)<.5,way.id,
+                                   {point.x,point.y},"lost support or switched levels");
+                previous=hit->height;
+                ++contacts;
+                if(log.is_open()) log<<way.id<<','<<side<<','<<p.distance<<','<<point.x<<','<<point.y<<','
+                           <<hit->height<<','<<hit->sheet<<','<<hit->face<<'\n';
+            }
+        }
+    }
+    const auto passes=drive(draw,*product->connections,net.curves);
+    std::cout<<path.stem().string()<<" ways "<<net.curves.size()<<" contacts "<<net.contacts.size()
+             <<" faces "<<draw.indices.size()/3<<" wheel samples "<<contacts<<" drives "<<passes<<'\n';
+}
+}
+
+int main(int argc,char** argv) {
+    if(argc!=2 && argc!=3) return 2;
+    std::ofstream log;
+    if(argc==3) {
+        log.open(argv[2]);
+        if(!log) return 2;
+        log<<"source,side,distance,x,y,height,sheet,face\n";
+    }
+    int failures=0;
+    for(auto name:{"dense-junction","riverside-fork","parallel-rail-bridges","grade-separated-loop"}) {
+        try {replay(std::filesystem::path(argv[1])/(std::string(name)+".route"),log);}
+        catch(const std::exception& e) {std::cerr<<name<<" "<<e.what()<<'\n';++failures;}
+    }
+    return failures?1:0;
+}
