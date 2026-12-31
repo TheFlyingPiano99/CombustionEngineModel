@@ -49,7 +49,7 @@ void crossingModels(Mesh& gate,Mesh& card) {
 }
 }
 
-void EngineScene::buildLevelCrossings(std::span<const bridge_layout::Panel> panels) {
+void EngineScene::buildLevelCrossings() {
     using Tile=world::MapTile;
     using Routes=world::mvt::Routes;
     crossingSites.clear();
@@ -83,21 +83,7 @@ void EngineScene::buildLevelCrossings(std::span<const bridge_layout::Panel> pane
             auto [it,end]=placed.equal_range(node);
             for(;it!=end;++it)
                 if(std::abs(Vector2DotProduct(it->second,{site.road.x,site.road.y}))>.947f) return;
-            const auto forward=tangent(site.road),rail=tangent(site.rail);
-            // Reject only a generated ramp carrying one of these two ways,
-            // not an unrelated viaduct passing above an at-grade crossing.
-            const float floor=terrainHeightAt(meters(centre.x,centre.y,0))/unitsPerMeter;
-            for(const auto& deck:panels) {
-                if(std::max(deck.za,deck.zb)<=floor+.2f) continue;
-                const auto v=Vector2Subtract(deck.b,deck.a);
-                const auto delta=Vector2Subtract(centre,deck.a);
-                const float length2=Vector2LengthSqr(v);
-                if(std::abs(delta.x)>std::abs(v.x)+1 || std::abs(delta.y)>std::abs(v.y)+1) continue;
-                const float t=std::clamp(Vector2DotProduct(delta,v)/length2,0.f,1.f);
-                if(Vector2DistanceSqr(centre,Vector2Lerp(deck.a,deck.b,t))<1.f &&
-                   std::abs(Vector2DotProduct(v,deck.rail ? rail : forward))>.96f*std::sqrt(length2) &&
-                   std::lerp(deck.za,deck.zb,t)>floor+.2f) return;
-            }
+            const auto forward=tangent(site.road);
             placed.emplace(node,Vector2{site.road.x,site.road.y});
             const unsigned axis=unsigned(std::lround(std::atan2(site.road.y,site.road.x)*16/PI))&15;
             CrossingSite crossing{node|axis,centre,{},forward,site.width,site.approach,site.layer};
@@ -110,8 +96,7 @@ void EngineScene::buildLevelCrossings(std::span<const bridge_layout::Panel> pane
                 const auto tip=Vector2Add(foot,Vector2Scale(arm,reach));
                 const auto support=[&](Vector2 p) {
                     const float ground=terrainHeightAt(meters(p.x,p.y,0))/unitsPerMeter;
-                    const auto mesh=streets.contact(p,unitsPerMeter);
-                    return mesh ? std::max(ground,mesh->height) : ground;
+                    return ground;
                 };
                 const float h=support(foot);
                 const float dh=support(tip)-h;

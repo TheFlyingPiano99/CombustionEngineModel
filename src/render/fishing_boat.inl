@@ -434,7 +434,7 @@ void EngineScene::buildWake(Mesh& mesh,const workshop::CanalWater& patch,float d
                 wakeRect={};
                 return;
             }
-            const auto* cell=&terrainMesh[6*(int(y)*terrainCells+int(x))];
+            const auto* cell=&terrainVertices()[6*(int(y)*terrainCells+int(x))];
             float tx=x-int(x),ty=y-int(y);
             const auto interpolate=[&](float a,float b,float c,float d) {
                 return tx>ty ? a+tx*(b-a)+ty*(c-b) : a+ty*(d-a)+tx*(c-d);

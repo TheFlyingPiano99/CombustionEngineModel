@@ -231,7 +231,7 @@ void EngineScene::advanceTraffic(float seconds,Vector3 eye,bool drive,Car::Contr
 // chassis perimeter and both axle stations must all be on a gentle slope.
 std::optional<float> EngineScene::spawnFloor(Vector3 eye,float heading) {
     constexpr float u=unitsPerMeter,maxHeight=15,maxGrade=.20f;
-    if(planetOverview || terrainGrid.empty() || terrainMesh.empty() || !meshOrigin ||
+    if(planetOverview || terrainGrid.empty() || terrainVertices().empty() || !meshOrigin ||
        !std::isfinite(eye.x) || !std::isfinite(eye.y) || !std::isfinite(eye.z) || !std::isfinite(heading)) return {};
     const float floor=terrainHeightAt(eye)/u,agl=eye.z/u-floor;
     if(!(agl>=0 && agl<=maxHeight)) return {};

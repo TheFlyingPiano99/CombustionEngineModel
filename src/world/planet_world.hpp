@@ -54,6 +54,11 @@ inline constexpr const WorkshopLocation& workshopLocation(std::size_t index) {
     return workshopLocations[index % workshopLocations.size()];
 }
 
+inline std::size_t workshopDestination(std::size_t current,int offset) {
+    constexpr int n=int(workshopLocations.size());
+    return (int(current)+offset%n+n)%n;
+}
+
 struct WorkshopBearing {
     std::size_t index = 0;
     double distance_m = std::numeric_limits<double>::infinity();
@@ -757,8 +762,9 @@ public:
 
     // Change priority and queue newly visible tiles under the same lock.
     // No worker should pick a distant old job in between these operations.
-    void retarget(const std::vector<TileKey>& tiles,const std::vector<TileKey>& warm={}) {
-        setWindow(tiles,warm,true);
+    void retarget(const std::vector<TileKey>& tiles,const std::vector<TileKey>& warm={},
+                  const std::vector<TileKey>& preload={}) {
+        setWindow(tiles,warm,true,preload);
     }
     void retain(const std::vector<TileKey>& tiles,const std::vector<TileKey>& warm={}) {
         setWindow(tiles,warm,false);
@@ -791,8 +797,10 @@ private:
     // again, and the original worker no longer owns that tile.
     // Warm handles are needed by another atlas but do not need downloads.
     // Inactive handles outside both windows move to shared RAM, if enabled.
-    void setWindow(const std::vector<TileKey>& tiles,const std::vector<TileKey>& warm,bool schedule) {
-        const std::unordered_set<TileKey, TileKeyHash> next(tiles.begin(), tiles.end());
+    void setWindow(const std::vector<TileKey>& tiles,const std::vector<TileKey>& warm,bool schedule,
+                   const std::vector<TileKey>& preload={}) {
+        std::unordered_set<TileKey, TileKeyHash> next(tiles.begin(), tiles.end());
+        next.insert(preload.begin(),preload.end());
         const std::unordered_set<TileKey, TileKeyHash> envelope(warm.begin(),warm.end());
         std::vector<std::stop_source> retired;
         {
@@ -817,16 +825,24 @@ private:
                 return !next.contains(entry.first) && !cache.contains(entry.first);
             });
             std::erase_if(delivered, [&next](const TileKey& tile) { return !next.contains(tile); });
+            // The download can remain active after its atlas slot has retired.
+            for(auto key:preload)
+                if(std::ranges::find(tiles,key)==tiles.end()) delivered.erase(key);
             if(memory) for(auto tile:warm) restore(tile);
             const auto now=std::chrono::steady_clock::now();
             requests.clear();
             const auto prior=std::move(queued);
             queued.clear();
-            for(auto tile:tiles) {
+            const auto queue=[&](TileKey tile) {
                 restore(tile);
                 const bool enqueue=schedule ? due(tile,now) : prior.contains(tile);
                 if(enqueue && queued.insert(tile).second) requests.push_back(tile);
-            }
+            };
+            // Centre and fallback stay first even when travelling between continents.
+            const auto split=tiles.begin()+std::min<std::size_t>(2,tiles.size());
+            std::for_each(tiles.begin(),split,queue);
+            std::ranges::for_each(preload,queue);
+            std::for_each(split,tiles.end(),queue);
         }
         for(auto& job:retired) job.request_stop();
         changed.notify_all();

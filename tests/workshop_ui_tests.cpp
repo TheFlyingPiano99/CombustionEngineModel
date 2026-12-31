@@ -94,6 +94,12 @@ namespace {
         require(click(965,190+28*13).workshopLocationChange==-1,"Previous works on its right half too");
         gui.toggleWorkshopMenu(GUI::WorkshopMenu::world);
         require(click(820,190+28*14).workshopLocationChange==1,"Next works on its left half too");
+        gui.toggleWorkshopMenu(GUI::WorkshopMenu::world);
+        require(click(870,218).showWorkshops && click(801,190+28*2).returnToWorkshop,
+                "Selecting the current hangar requests a return");
+        const auto last=world::workshopLocations.size()-1;
+        require(world::workshopDestination(0,-1)==last && world::workshopDestination(last,1)==0 &&
+                world::workshopDestination(2,-2)==0,"Resolve named hangars and wrap in both directions");
     }
 
     void worldTimeControls() {
@@ -1400,6 +1406,22 @@ namespace {
                 "Chase camera must face ahead from behind without resetting zoom");
         chase.advance(.016f,0,false,{},-40);
         require(chase.zoom==40,"Extended chase zoom limit");
+        const auto hall=hangar::hall(EngineSceneModel::v8,2.1f);
+        const auto distance=[&](float x,float y,float height) {
+            return workshop::hangarSurfaceDistance(hall,{x,y,hall.floor_m+height});
+        };
+        for(float end:{hall.aft_m,hall.fore_m}) {
+            for(float offset:{-1.f,0.f,1.f})
+                require(distance(end+offset,0,2)>1.5f,"Leave the open doorway visible during fly-through");
+            require(distance(end,0,hall.eaves_m+1)<.01f,"Mask the gable above an open doorway");
+        }
+        for(float side:{-1.f,1.f}) {
+            const float y=side*hall.halfWidth_m*.5f;
+            require(distance(0,side*hall.halfWidth_m,2)<.01f &&
+                    distance(0,y,hall.roofHeight_m(y))<.01f,"Mask side wall and curved roof crossings");
+            require(std::abs(distance(0,y,hall.roofHeight_m(y)+side)-1)<.01f,
+                    "Fade on both sides of the roof");
+        }
         workshop::CameraMotion motion;
         const workshop::CameraPose a{{5,0,1},{0,0,1}}, b{{-5,0,1},{0,0,1}};
         motion.advance(a, 0);
