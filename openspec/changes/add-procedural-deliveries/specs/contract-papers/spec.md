@@ -7,7 +7,12 @@ Let players browse physical notices in a hangar and keep each accepted contract 
 ## ADDED Requirements
 
 ### Requirement: Inspect a hangar noticeboard
-Each hangar SHALL have a selectable wooden wall board. Selecting it SHALL glide the station camera to scattered, individually clickable notices. Each pinned notice SHALL reveal only delivery distance and promised payment.
+Each hangar SHALL have a selectable wooden wall board with 12 notice slots. Selecting it SHALL glide the station camera to scattered, individually clickable notices. Each pinned notice SHALL reveal only delivery distance and promised payment.
+
+#### Scenario: Fill the board
+- **WHEN** all slots are available and at least 12 eligible jobs exist
+- **THEN** the board shows 12 distinct notices at once
+- **AND** every distance and payment is readable and each paper can be selected individually
 
 #### Scenario: Approach the board
 - **WHEN** the player selects the board like another workshop station

@@ -20,14 +20,14 @@
 - [ ] 3.1 Expose immutable compatible district and resolved road data. Extend route fixtures to check local precedence, stale revisions and continued traffic operation during queries.
 - [ ] 3.2 Implement directed shortest paths returning clipped curve samples and metres. Test partial edges, reverse direction, one-way loops, forbidden turns, rail crossings, overpasses and unreachable roads.
 - [ ] 3.3 Find usable oriented parking sites, resolve full geographic addresses and bind them to residents. Test slopes, overlapping sites, water, obstacles, missing labels and coordinate rebases.
-- [ ] 3.4 Generate local postings asynchronously with configurable range and per-hangar slots. Verify both stops are local, disconnected candidates are excluded and missing data retries without a foreground wait.
+- [ ] 3.4 Generate local postings asynchronously with configurable range and 12 slots per hangar. Verify 12 eligible jobs fill an empty board, both stops are local, disconnected candidates are excluded and missing data retries without a foreground wait.
 - [ ] 3.5 Freeze the pickup-to-recipient price using the sender factor. Verify the river detour and 19/21 Aurelle examples, unchanged terms on reroute, same-job returns and distinct replacements after exhaustion.
 - [ ] 3.6 Document locality, route availability and price calculation in the player guide. Compare an example against a seeded road fixture.
 
 ## 4. Board, paper and wallet presentation
 
 - [ ] 4.1 Add the wooden board model, wall surface, selection anchor and camera target. Extend workshop UI tests for physical hits, misses and smooth transitions from existing stations.
-- [ ] 4.2 Render stable scattered summaries and pick the front visible sheet. Check every slot is clickable, displays only distance and pay, and can be inspected and closed without acceptance.
+- [ ] 4.2 Render stable scattered summaries and pick the front visible sheet. On a full board, check that all 12 notices show only readable distance and pay and that each can be clicked, inspected and closed without acceptance.
 - [ ] 4.3 Give carousel entries and inventory picking stable paper IDs. Extend rotation, hover, Enter, removal, map and compass shortcut tests with several papers present.
 - [ ] 4.4 Add the sheet rest mesh, cloth simulation, print surface and foreground transition. Validate grid bindings and inspect long accented addresses, names, price, notes and description while flexing and resizing.
 - [ ] 4.5 Wire Accept, Track, stop tracking and Cancel with a modal Yes/No prompt. Test both choices, Escape, repeated clicks, action capture and closing a removed paper without selecting its neighbour.

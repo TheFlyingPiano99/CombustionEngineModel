@@ -7,7 +7,7 @@ Passing Through already lets players drive, sail, read a paper map and operate a
 ## What Changes
 
 - Generate local jobs from a varied XML catalogue. Residents keep their names, portraits, addresses, occupations, family ties, romantic relationships and individual pay rates. Quote the shortest legal road distance between stops.
-- Add a selectable wooden noticeboard to every hangar. Inspect a loose paper in the inventory layer, accept it, carry several papers, track a job or confirm resignation. Return cancelled notices and replace completed jobs with fresh ones.
+- Add a selectable wooden noticeboard with room for 12 notices in every hangar. Inspect a loose paper in the inventory layer, accept it, carry several papers, track a job or confirm resignation. Return cancelled notices and replace completed jobs with fresh ones.
 - Mark the current stop on the paper map and on the ground. Show a dashed shortest road route on request and mark separated cargo independently.
 - Have the sender and recipient speak through the engineer's dialogue system with original procedural portraits. Use a Studio Ghibli-inspired hand-painted look for the portraits and editable wooden crate.
 - Load a crate when the truck parks in the pickup box with its parking brake engaged. Simulate loose cargo on moving vehicles, on land and in water, including transfer to a boat, buoyancy and recovery with either winch.
