@@ -27,6 +27,22 @@ For each shaded sample the renderer SHALL consider every admitted light that can
 - **WHEN** a light crosses the near plane, an edge tile, a depth interval or the boundary between the two reversed depth ranges
 - **THEN** no eligible sample loses the light or receives it twice, including after a camera rebase
 
+### Requirement: Keep sources active through billboard transitions
+
+The scene SHALL submit each powered light for the full draw range of its owner. Changing mesh detail or switching to a billboard SHALL preserve local intensity, position, direction and physical reach. Shadow distance SHALL affect only shadowing.
+
+#### Scenario: A distant reflector lights the road
+
+- **WHEN** a lit car changes to a billboard and moves beyond 192 m
+- **THEN** its headlights continue illuminating the road along the vehicle heading and its tail and brake lights follow their current power
+- **AND** turning the camera does not rotate the beams or allocate a traffic shadow map
+
+#### Scenario: Draw distance changes
+
+- **WHEN** a lit truck, launch or workshop switches from mesh to billboard
+- **THEN** each active light continues to contribute once without an independent camera cutoff
+- **AND** removing the owner from draw range or switching the light off removes the source
+
 ### Requirement: Scale sparse lighting work
 
 The renderer SHALL support a reproducible 16,384-source scene at 1920 × 1080 on reference devices with sufficient advertised capacity. It SHALL skip empty groups of candidates and expose submitted, admitted and rejected counts, selection memory and work, and separate culling and shading timings where available.

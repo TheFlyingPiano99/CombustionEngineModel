@@ -184,6 +184,17 @@ static Vector3 lensTint(Car::Lamp kind) {
     return {1,.023f,.009f};
 }
 
+// Keep the lens transform independent of mesh detail and camera-facing
+// billboard rotation. Offset and reach are in the same scene units as center.
+void EngineScene::VehicleLights::addBeam(Matrix attitude,Vector3 offset,Vector3 axis,Vector3 color,
+                                        float reach,float halfAngle,bool headlight) {
+    auto& beam=faces.at(count);
+    beam={Vector3Add(center,Vector3Transform(offset,attitude)),Vector3Transform(axis,attitude),
+          Vector3Transform({0,0,1},attitude),color,reach,halfAngle,headlight,{}};
+    radius=std::max(radius,reach+Vector3Length(offset));
+    ++count;
+}
+
 static EngineScene::VehicleLights carLights(Vector3 center,Matrix attitude,std::span<const Car::Bulb> bulbs,
                                             float shadowStrength) {
     EngineScene::VehicleLights rig{center};
@@ -198,12 +209,9 @@ static EngineScene::VehicleLights carLights(Vector3 center,Matrix attitude,std::
         const auto origin=Vector3Add(lens,Vector3Scale(outward,.025f));
         const float intensity=front?6.f:reverse?2.45f:tail?.38f:1.75f;
         const float reach=(front?48.f:reverse?12.f:tail?4.f:7.f)*unitsPerMeter;
-        rig.radius=std::max(rig.radius,reach+Vector3Length(origin)*unitsPerMeter);
-        rig.faces[rig.count++]={
-            Vector3Add(rig.center,Vector3Scale(Vector3Transform(origin,attitude),unitsPerMeter)),
-            Vector3Transform(axis,attitude),Vector3Transform({0,0,1},attitude),
-            Vector3Scale(lensTint(bulb.kind),intensity*bulb.light),reach,
-            (front?29.f:reverse?50.f:65.f)*DEG2RAD,front,{}};
+        rig.addBeam(attitude,Vector3Scale(origin,unitsPerMeter),axis,
+                    Vector3Scale(lensTint(bulb.kind),intensity*bulb.light),reach,
+                    (front?29.f:reverse?50.f:65.f)*DEG2RAD,front);
     }
     rig.shadowStrength=shadowStrength;
     return rig;

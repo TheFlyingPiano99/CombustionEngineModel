@@ -255,7 +255,7 @@ namespace {
                 "Empty scenes skip the Forward+ pass");
         for(auto car:cars) {
             car.lights=car.braking=true;
-            lighting.addTraffic(car,{});
+            lighting.addTraffic(car);
         }
         forward_plus::collect(sources,lighting,u);
         require(lighting.vehicleLayerCount()==0 && lighting.unshadowed.size()==cars.size() &&
@@ -278,21 +278,40 @@ namespace {
         car.card=car.lights=true;
         car.braking=false;
         car.p={180,0};
-        lighting.addTraffic(car,{});
-        car.p={193,0};
-        lighting.addTraffic(car,{});
-        car.p={0,0};
+        lighting.addTraffic(car);
+        car.p={3200,0};
+        lighting.addTraffic(car);
+        const auto& far=lighting.unshadowed.at(1);
+        require(far.count==4 && far.faces[0].headlight && far.faces[1].headlight &&
+                far.faces[0].reach==48*u && far.faces[0].color.x==lighting.unshadowed[0].faces[0].color.x &&
+                far.shadowStrength==0 && far.faces[0].axis.x>.9f && far.faces[0].position.x>3200*u,
+                "Distant car reflectors keep their direction, output and local reach beyond the former cutoff");
         car.lights=false;
+        lighting.addTraffic(car);
+        require(lighting.unshadowed.size()==2,"An unpowered billboard submits no sources");
+        car.p={0,0};
         car.braking=true;
-        lighting.addTraffic(car,{});
+        lighting.addTraffic(car);
         lighting.addVehicle({{},8*u,true,6});
         lighting.lamp.color={1,1,1};
         lighting.flames.resize(12,{{},{1,1,1},u});
         forward_plus::collect(sources,lighting,u);
-        require(lighting.unshadowed.size()==2 && sources.size()==1+4+2+1+12 &&
-                sources[0].source==0 && sources[1].source==8 && sources[5].source==16 &&
-                sources[7].source==forward_plus::Light::workshop && sources.back().source==forward_plus::Light::flame,
-                "One point per shadow cube, in-range billboards, daytime braking, workshop and all flames");
+        require(lighting.unshadowed.size()==3 && sources.size()==1+4+4+2+1+12 &&
+                sources[0].source==0 && sources[1].source==8 && sources[5].source==16 && sources[9].source==24 &&
+                sources[11].source==forward_plus::Light::workshop && sources.back().source==forward_plus::Light::flame,
+                "One point per shadow cube, both billboards, daytime braking, workshop and all flames");
+
+        // A long vehicle can mount a reflector far ahead of its billboard pivot.
+        EngineScene::VehicleLights rail{{0,4000*u,0}};
+        rail.shadowStrength=0;
+        rail.addBeam(MatrixRotateZ(PI/2),{10*u,0,3*u},{1,0,0},{1,1,1},120*u,15*DEG2RAD,true);
+        EngineScene::Lighting railLights;
+        railLights.addVehicle(rail);
+        forward_plus::collect(sources,railLights,u);
+        require(sources.size()==1 && railLights.vehicleLayerCount()==0 &&
+                rail.faces[0].axis.y>.999f && std::abs(rail.faces[0].position.y-4010*u)<.01f*u &&
+                sources.front().sphere.y>rail.faces[0].position.y,
+                "A rail-sized reflector follows the vehicle heading without a chassis mesh or a shadow layer");
     }
 
     void checkTraffic() {
@@ -4275,7 +4294,7 @@ int main(int argc, char** argv) try {
                     state.hangarLampLight=1;
                     const auto distantLantern=[&] {
                         return std::ranges::any_of(lighting.unshadowed,[](const auto& rig){
-                            return rig.lantern && rig.count==1 && rig.shadowStrength==0 && rig.faces[0].color.x>0;
+                            return rig.lantern && rig.count==1 && rig.shadowStrength==0 && rig.faces[0].color.x==1.7f;
                         });
                     };
                     scene->setObserver({0,0,72*u});
@@ -4293,11 +4312,12 @@ int main(int argc, char** argv) try {
                             "Only the truck still casts shadows; the workshop and launch stay lit");
                     scene->setObserver(Vector3Add(scene->boatPosition(),{0,0,475*u}));
                     scene->build(state);
-                    require(distantLantern() && lighting.lamp.color.x==0,"The boat light outlasts the workshop light");
+                    require(distantLantern() && lighting.lamp.color.x>0 && !lighting.lampShadow,
+                            "The workshop and lantern stay at full power beyond the previous fade distances");
                     scene->setObserver(Vector3Add(scene->boatPosition(),{0,0,490*u}));
                     scene->build(state);
-                    require(!distantLantern() && std::ranges::none_of(lighting.vehicles,[](const auto& rig){return rig.lantern;}),
-                            "Cull launch lanterns beyond 480 m");
+                    require(distantLantern() && std::ranges::none_of(lighting.vehicles,[](const auto& rig){return rig.lantern;}),
+                            "A lit launch keeps its point light beyond 480 m");
                     scene->setObserver(Vector3Add(scene->truckPosition(),{0,0,450*u}));
                     scene->build(state);
                     require(std::ranges::any_of(lighting.vehicles,[](const auto& rig){
@@ -4311,8 +4331,24 @@ int main(int argc, char** argv) try {
                             }),"A truck billboard lights the road without shadow passes");
                     scene->setObserver(Vector3Add(scene->truckPosition(),{0,0,2010*u}));
                     scene->build(state);
-                    require(truckBeams().empty() && lighting.unshadowed.empty(),
-                            "Cull truck beams beyond four times mesh range");
+                    scene->selectScenery(scene->observerPosition(),{});
+                    const auto& cards=scene->instances();
+                    require(cards[EngineScene::truckCard].size()==1 && cards[EngineScene::boatCard].size()==1 &&
+                            cards[EngineScene::hangarCard].size()==1 && lighting.lamp.color.x>0 && !lighting.lampShadow &&
+                            lighting.unshadowed.size()==2 && distantLantern() && lighting.vehicleLayerCount()==0 &&
+                            std::ranges::any_of(lighting.unshadowed,[](const auto& rig){
+                                return !rig.lantern && rig.faces[0].headlight && rig.faces[0].color.x>0;
+                            }),"All three billboards retain powered lights beyond the old truck cutoff");
+                    view_settings::Scenery limited;
+                    limited.buildings_m=1800;
+                    scene->setObjectRanges(limited);
+                    scene->build(state);
+                    scene->selectScenery(scene->observerPosition(),limited);
+                    require(cards[EngineScene::truckCard].empty() && cards[EngineScene::boatCard].empty() &&
+                            cards[EngineScene::hangarCard].empty() && lighting.lamp.color.x==0 && lighting.flames.empty() &&
+                            lighting.unshadowed.empty() && lighting.vehicles.empty(),
+                            "Removing the billboards removes their sources in the same frame");
+                    scene->setObjectRanges({});
                     state.hangarLampLight=savedPower;
                     scene->setObserver(savedEye);
                     scene->build(state);

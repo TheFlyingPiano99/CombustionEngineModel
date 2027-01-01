@@ -610,6 +610,7 @@ public:
         uint32_t count=0;
         std::array<ShadowBeam,8> faces{};
         float shadowStrength=1;
+        void addBeam(Matrix attitude,Vector3 offset,Vector3 axis,Vector3 color,float reach,float halfAngle,bool headlight);
         uint32_t layer() const { return uint32_t(faces.front().shadowTile.w); }
     };
     /*
@@ -618,12 +619,8 @@ public:
         outlets, the individual vehicle lamps and the hall bounds.
     */
     struct Lighting {
-        // Camera cutoffs only; beam lengths and physical falloff stay local.
-        static constexpr float drawScale=4.f;
-        static constexpr float trafficDistance_m=48*drawScale;
+        // Only shadow maps have independent camera cutoffs.
         static constexpr float lanternShadow_m=120,workshopShadow_m=80;
-        static constexpr float lanternDistance_m=lanternShadow_m*drawScale;
-        static constexpr float workshopDistance_m=workshopShadow_m*drawScale;
         static float rangeFade(float distance,float limit) {
             return std::clamp((limit-distance)/(.2f*limit),0.f,1.f);
         }
@@ -638,7 +635,7 @@ public:
         // Only the first group needs atlas space or caster selection.
         std::vector<VehicleLights> vehicles,unshadowed;
         void addVehicle(VehicleLights rig);
-        void addTraffic(const traffic::Pose& car,Vector3 eye);
+        void addTraffic(const traffic::Pose& car);
         uint32_t vehicleLayerCount() const { return vehicles.empty() ? 0u : vehicles.back().layer()+1; }
         Vector3 hallMin{}, hallMax{};
     };
@@ -751,6 +748,16 @@ private:
     const Launch& launchAt(size_t id) const { return id==activeLaunch ? boat : *launches[id].parked; }
     Car& truckAt(size_t id) { return id==activeTruck ? truck : *fleet[id].parked; }
     const Car& truckAt(size_t id) const { return id==activeTruck ? truck : *fleet[id].parked; }
+    float buildingCardRange(const view_settings::Scenery& ranges) const {
+        return std::min(buildingRadiusLimit(),ranges.buildingReach()*test_stand::unitsPerMeter);
+    }
+    float vehicleCardRange(const view_settings::Scenery& ranges) const {
+        return std::min(cameraRadius(),buildingCardRange(ranges));
+    }
+    bool cardInRange(SceneryLod card,Vector3 eye,Vector3 position,float reach) const {
+        return captures[card-hangarCard] && Vector3DistanceSqr(eye,position)<reach*reach;
+    }
+    void collectLantern(const Launch& vessel);
     void collectTruckLights(const Car& t,float shadowStrength);
     void buildTruck(std::vector<EngineSceneVertex>& mesh,const Car& t,std::vector<EngineSceneVertex>& panes,bool portrait=false);
     bool boatInMeshRange(Vector3 eye,const Launch& b) const;

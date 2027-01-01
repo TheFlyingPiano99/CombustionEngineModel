@@ -397,10 +397,6 @@ void EngineScene::buildTrucks(Mesh& mesh) {
         }
         const size_t first=mesh.size(),glassFirst=truckGlass.size();
         const bool drawMesh=truckInMeshRange(observer,pos) || !t.hasWinch() || t.livery.body || t.livery.wings!=1;
-        // A parked truck can still illuminate the road as a billboard.
-        const float shadowRange=objectRanges.vehicleTransition()*u;
-        if(drawMesh || distance<shadowRange*Lighting::drawScale)
-            collectTruckLights(t,Lighting::rangeFade(distance,shadowRange));
         if(drawMesh) {
             if(id==activeTruck) detailedTruck=true;
             if(t.driving || t.coasting || towing) {
@@ -417,6 +413,8 @@ void EngineScene::buildTrucks(Mesh& mesh) {
             buildTruck(snapshot,t,panes,true);
             capture(truckCard,snapshot,pos,t.heading);
         }
+        if(drawMesh || cardInRange(truckCard,observer,pos,vehicleCardRange(objectRanges)))
+            collectTruckLights(t,Lighting::rangeFade(distance,objectRanges.vehicleTransition()*u));
         truckDraws.push_back({id,first,mesh.size(),glassFirst,truckGlass.size(),pos,t.heading,{}});
         if(first<mesh.size() && t.winch.connected()) buildWinch(mesh,t.winch,t.anchor(Winch::fairlead).position);
     }
@@ -434,7 +432,7 @@ bool EngineScene::selectVehicleCards(Vector3 eye,float reach,SceneryLod card) {
             draw.position=truckPosition();
             draw.heading=truck.heading;
         }
-        if(!src || draw.first!=draw.end || Vector3DistanceSqr(eye,draw.position)>=reach*reach) continue;
+        if(draw.first!=draw.end || !cardInRange(card,eye,draw.position,reach)) continue;
         const auto p=Vector3Add(draw.position,Vector3Transform(src->centre,MatrixRotateZ(draw.heading)));
         draw.cardCentre=p;
         if(count==batch.size()) {

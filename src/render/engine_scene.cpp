@@ -4135,7 +4135,7 @@ void EngineScene::selectScenery(Vector3 eye,view_settings::Scenery ranges,const 
         const auto d=Vector4Subtract(sides[i],grassPlanes[i]);
         changed|=d.x*d.x+d.y*d.y+d.z*d.z>.0025f;
     }
-    const float buildingRange=std::min(buildingRadiusLimit(),ranges.buildingReach()*unitsPerMeter);
+    const float buildingRange=buildingCardRange(ranges);
     // A stationary free camera can still see a moving or sinking vehicle.
     // Refresh vehicle and workshop cards inside the scenery reuse guard.
     const auto selectObjects=[&] {
@@ -4143,7 +4143,7 @@ void EngineScene::selectScenery(Vector3 eye,view_settings::Scenery ranges,const 
         const auto object=[&](SceneryLod card,Vector3 pos,float yaw,float reach) {
             const auto& src=captures[card-hangarCard];
             auto& batch=batches[card];
-            if(!src || Vector3DistanceSqr(eye,pos)>=reach*reach) {
+            if(!cardInRange(card,eye,pos,reach)) {
                 moved|=!batch.empty();
                 batch.clear();
                 return;
@@ -4160,7 +4160,7 @@ void EngineScene::selectScenery(Vector3 eye,view_settings::Scenery ranges,const 
         if(!planetOverview && !remoteFlight()) {
             if(!sailingFrame && !detailedWorkshop) object(hangarCard,{},0,buildingRange);
         }
-        const float reach=std::min(cameraRadius(),buildingRange);
+        const float reach=vehicleCardRange(ranges);
         moved|=selectVehicleCards(eye,reach,boatCard);
         moved|=selectVehicleCards(eye,reach,truckCard);
         selectTrafficCards(eye,reach);
@@ -7302,7 +7302,7 @@ void EngineScene::updateLighting(const EngineSceneState<float>& state) {
     // Keep the spotlight and flame lights without rebuilding the interior.
     const float distance=Vector3Length(observer)/unitsPerMeter;
     lighting.lampShadow=workshopInterior && light>0 ? Lighting::rangeFade(distance,Lighting::workshopShadow_m) : 0;
-    if (!renderWorkshop || distance>=Lighting::workshopDistance_m) {
+    if (!renderWorkshop || (!detailedWorkshop && !cardInRange(hangarCard,observer,{},buildingCardRange(objectRanges)))) {
         lighting.lamp.color={};
         return;
     }

@@ -38,7 +38,7 @@ Each driver chooses a reachable destination at least 2 km away in a straight lin
 
 Nearby traffic uses the passenger coachwork with rolling and steering wheels, spring-damped body pitch and roll, headlights and brake lights. A torque and drag model drives the four-speed gearbox and spatial exhaust sound without solving combustion or vehicle wiring. The AI billboard distance starts at 150 m and never falls below it, independently of the 500 m minimum for player vehicles. Each AI billboard uses one of 73 directional views, travelling at cruising speed while still respecting queues, junctions and lower limits.
 
-The traffic worker runs at 30 Hz and the renderer interpolates between poses. Cars share indexed 3D meshes, with one body transform and four wheel transforms per car. Within 24 m they use the detailed coachwork and individual wheel-to-road contacts. Beyond that, lighter 3D meshes retain the driver, glazing, lamps and moving wheels until the billboard transition. All active headlights, tail lamps and brake lights on traffic cars within 192 m illuminate their surroundings, even on billboards. They do not allocate shadow maps.
+The traffic worker runs at 30 Hz and the renderer interpolates between poses. Cars share indexed 3D meshes, with one body transform and four wheel transforms per car. Within 24 m they use the detailed coachwork and individual wheel-to-road contacts. Beyond that, lighter 3D meshes retain the driver, glazing, lamps and moving wheels until the billboard transition. Active headlights, tail lamps and brake lights illuminate the road for the entire draw distance of each traffic car, including its billboard. They do not allocate shadow maps.
 
 With `--debug-fps`, the `[traffic]` line reports the resident population, close and lighter 3D cars submitted for colour rendering, their triangle count, billboards, and the total size of the traffic instance upload including shadows.
 
@@ -86,16 +86,16 @@ Each tire has its own spatial audio source at the tread. Rolling speed and wheel
 
 **L** switches the 42 W headlights and 5 W red tail lamps together. **S** lights the separate 18 W stop lamps even with the headlights off; the parking brake alone does not. Selecting reverse (**Shift+Q** from neutral) lights the white 21 W reversing lamps. Each bulb has its own copper feed and return. Its brightness and projected beam follow the power heating its filament, so cranking can dim the lights. Leaving them on with the engine stopped drains the battery while in drive mode.
 
-Leaving a truck or boat does not switch off its lighting. Local shadows fade out over the last 20% of their range, then the lights continue without shadow passes. The distances below are measured from the camera; they do not change beam length or bulb brightness.
+Leaving a truck or boat keeps its powered lights on. Each source stays active as long as its vehicle or workshop is drawn. Switching to a billboard preserves the visible lamps and the light they cast on nearby surfaces. Camera distance leaves bulb brightness and beam length unchanged.
 
-| Light | Shadow cutoff | Light cutoff |
-| --- | ---: | ---: |
-| Workshop lamp | 80 m | 320 m |
-| Boat lantern | 120 m | 480 m |
-| Stock truck lamps | Mesh distance (normally 500 m) | Four times mesh distance (normally 2 km) |
-| AI car lamps | No shadow passes | 192 m |
+Local shadows fade over the last 20% of their own range. Beyond that point, the lights continue without shadow passes.
 
-Exhaust flames light the workshop up to 320 m from the camera without casting shadows. Distant vehicle billboards still show whether the lights were left on.
+| Light | Shadow cutoff |
+| --- | ---: |
+| Workshop lamp | 80 m |
+| Boat lantern | 120 m |
+| Stock truck lamps | Mesh distance (normally 500 m) |
+| AI car lamps and workshop exhaust flames | No shadow passes |
 
 **Rear winch.** While driving or sailing, press **B** or click **WINCH** to select a target (press **B** again to cancel), turn the camera with the right mouse button and click an empty ring within 20 m of the rear rollers. A truck can tow a boat and a boat can tow a truck. Click a blue ring to choose an exact fitting, or click the hull or chassis to hook the reachable fitting nearest the click. A taut line bends the hooked trunk toward the vehicle. Increasing the pull can shake the crown and shed leaves, just like a vehicle impact. Holding a steady load lets the crown settle. Other trucks have a front and rear tow point, three on each side and three under the frame when tipped over. Boats have bow and stern eyes and two cleats on each side. Both winches can also grab wooden river posts. Each vehicle can be in one vehicle-to-vehicle tow at a time. Hold **I** (reel in) or **O** (pay out), or hold the matching on-screen control; release to hold the line. Press **X** or click the **X** at the attachment or **DETACH** to stow it. Use the parking brake to hold the pulling truck, or release it to recover yourself against a tree. Attaching to another truck releases its parking brake but does not change its gear.
 
