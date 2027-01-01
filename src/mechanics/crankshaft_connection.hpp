@@ -4,6 +4,8 @@
 #include <stdexcept>
 #include "mechanics/engine_block.hpp"
 
+namespace SimulatorSandbox {
+
 template<typename T>
 class Cylinder;
 
@@ -118,6 +120,8 @@ private:
     Cylinder<T>* cylinder;
     Crankshaft<T>* crankshaft;
 };
+
+} // namespace SimulatorSandbox
 
 #include "mechanics/cylinder.hpp"
 #include "mechanics/crankshaft.hpp"

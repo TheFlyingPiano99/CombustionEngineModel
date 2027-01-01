@@ -15,7 +15,7 @@ import_runtime() {
     local url="https://repo.steampowered.com/steamrt4/images/$runtime/com.valvesoftware.SteamRuntime.$component-amd64%2Ci386-steamrt4-sysroot.tar.gz"
     curl --fail --location --retry 3 "$url" --output "$file"
     echo "$sha  $file" | sha256sum -c -
-    docker image import "$file" "cem-steamrt4-${component,,}:$runtime"
+    docker image import "$file" "simulator-sandbox-steamrt4-${component,,}:$runtime"
     unlink "$file"
 }
 
@@ -23,7 +23,7 @@ import_runtime Sdk fe641e0281df1e7187c7b256a367f932fd9f8a2a99ca162211ed0f67dddad
 docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
     --mount "type=bind,src=$PWD,dst=/src" --workdir /src \
     -e VERSION="$version" -e BUILD="$build" \
-    "cem-steamrt4-sdk:$runtime" /bin/bash -ec '
+    "simulator-sandbox-steamrt4-sdk:$runtime" /bin/bash -ec '
         cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release -DENGINE_VERSION="$VERSION" \
             -DENGINE_STEAM_LINUX=ON
         targets=(steam_depot release_data_tests fbx_model_tests rml_ui_tests)
@@ -39,4 +39,4 @@ tar -xzf "$build/steam/$archive" -C "$work"
 python3 "$work/$kit/steampipe.py"
 docker run --rm --network none --read-only --user "$(id -u):$(id -g)" -e HOME=/tmp/player \
     --mount "type=bind,src=$PWD/$work/$kit/content/linux,dst=/game,readonly" \
-    "cem-steamrt4-platform:$runtime" "/game/bin/PassingThrough" --check-install
+    "simulator-sandbox-steamrt4-platform:$runtime" "/game/bin/PassingThrough" --check-install

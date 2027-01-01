@@ -3,6 +3,8 @@
 #include <array>
 #include <cstdint>
 
+namespace SimulatorSandbox {
+
 // Correct only known stream boundaries. Ordinary blocks pass unchanged.
 class PlaybackSeam {
     std::array<int,2> last{}, offset{};
@@ -29,3 +31,5 @@ public:
         last={stereo[2*frames-2],stereo[2*frames-1]};
     }
 };
+
+} // namespace SimulatorSandbox

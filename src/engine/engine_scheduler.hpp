@@ -3,6 +3,8 @@
 #include <cmath>
 #include <tuple>
 
+namespace SimulatorSandbox {
+
 namespace cycle {
 // A request represents one independent engine or one whole coupled group.
 // The owner retains its history with that assembly across host frames.
@@ -195,3 +197,5 @@ private:
     Time hold;
 };
 }
+
+} // namespace SimulatorSandbox

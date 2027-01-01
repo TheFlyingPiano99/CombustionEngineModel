@@ -1,10 +1,13 @@
 #include "common/paths.hpp"
+#include "delivery/catalogue.hpp"
 #include "ui/rml_document.hpp"
 #include <stdexcept>
 #include "character/character_model.hpp"
 #include "render/fbx_model.hpp"
 
-void engine_paths::checkResources() {
+namespace SimulatorSandbox {
+
+void paths::checkResources() {
     static constexpr const char* files[] = {
 #include "runtime_files.inc"
     };
@@ -17,6 +20,7 @@ void engine_paths::checkResources() {
             document.update(1280, 800, {});
         }
         if (file.extension() == ".fbx") fbx::load(file);
+        if (file.filename()=="catalogue.xml") (void)delivery::Catalogue(file);
         if (file.extension() == ".vrm") {
             const auto model = character::Model::load(file);
             if (model.vertices.empty() || model.bone("hips") < 0)
@@ -24,3 +28,5 @@ void engine_paths::checkResources() {
         }
     }
 }
+
+} // namespace SimulatorSandbox

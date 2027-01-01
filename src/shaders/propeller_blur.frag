@@ -52,7 +52,7 @@ void main() {
     if (weight <= 0.0) {
         discard;
     }
-    // The same toon shading as engine_scene.frag.
+    // The same toon shading as scene.frag.
     vec3 n = normalize(worldNormal);
     vec3 color = paintedSurface(worldPosition, n, shot.eye.xyz, surfaceColor, false);
     // Use the nearest visible glass depth for the faint, blended layer. Foreground movers stay untinted.

@@ -8,6 +8,8 @@
 #include <fstream>
 #include <random>
 
+namespace SimulatorSandbox {
+
 namespace scripture {
 namespace {
 namespace fs=std::filesystem;
@@ -17,7 +19,7 @@ constexpr Color paper{249,239,213,255},ink{42,30,27,255},rubric{143,50,33,255},g
 constexpr size_t maxBytes=8*1024*1024;
 
 fs::path userDirectory() {
-    return engine_paths::data() / "Bible";
+    return paths::data() / "Bible";
 }
 
 std::string readFile(const fs::path& path) {
@@ -79,7 +81,7 @@ int positive(std::string_view field) {
 }
 
 std::vector<unsigned char> fontFile() {
-    std::ifstream file(engine_paths::resources() / "assets/book/CrimsonText-Regular.ttf",std::ios::binary);
+    std::ifstream file(paths::resources() / "assets/book/CrimsonText-Regular.ttf",std::ios::binary);
     return {std::istreambuf_iterator<char>(file),{}};
 }
 
@@ -702,3 +704,5 @@ void Bible::draw(float w,float h,Vector2 mouse) const {
     }
 }
 } // namespace scripture
+
+} // namespace SimulatorSandbox

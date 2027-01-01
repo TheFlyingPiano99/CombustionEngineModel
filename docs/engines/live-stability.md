@@ -4,7 +4,7 @@ See the [V12 timing and player engine checks](live-v12-budget.md) for the adapti
 
 ## Hangar exits and truck startup on 2026-12-28
 
-The installed Release executable had SHA-256 `C13DA5580A72D49239FBC6E03F3D0A6FE9FB56597F5ABFF23171A0D02EF4AC11`. It loads shaders separately. The tested `engine_scene.frag.spv` had SHA-256 `66728D1296DD028FE98E54C39C0535974326EF465620622972C812E76268D1CF`. The process reported a 6,000,000,000-byte private memory limit. The installation checks found the predictive T4 and all 14 predictive stand drawings.
+The installed Release executable had SHA-256 `C13DA5580A72D49239FBC6E03F3D0A6FE9FB56597F5ABFF23171A0D02EF4AC11`. It loads shaders separately. The tested `scene.frag.spv` had SHA-256 `66728D1296DD028FE98E54C39C0535974326EF465620622972C812E76268D1CF`. The process reported a 6,000,000,000-byte private memory limit. The installation checks found the predictive T4 and all 14 predictive stand drawings.
 
 The [hangar route](../../tests/Test-HangarExit.ps1) flies through both doors with the truck stopped. It holds the initial terrain through the first turn and repeats the route with streamed terrain. Use `-Visible` for native fullscreen or `-Validate` for Vulkan synchronization validation. The 48-second timer starts after the first frame. The first turn must show terrain revision 1 and zero traffic. Loading the detailed terrain earlier hid the failure in two preliminary runs.
 
@@ -101,7 +101,7 @@ The intermediate Release build `176F9366C9A8DF69A63DA21A270CC9604113ADB868121C2B
 
 All six checks failed. The truck advanced 76.714 s over 390.215 s. The scenery controller reached its lower bound and road steps reached 500 microseconds. Further frame losses remained visible in the skip counters. Competing work and different terrain availability prevent attributing the difference from earlier runs to the code changes alone.
 
-The fixed-grid truck test in `engine_scene_tests.exe engines --predictive-road` completed two vehicle intervals during a 100 ms delay and matched synchronous replay for crank angle, RPM, speed, elapsed steps, fuel and work. Forward driving and both towing directions passed. The separate `live_continuity` test covers a synthetic waveform discontinuity, bank alignment, worker failure propagation and frame controller recovery. `tests/Test-LiveMeasurements.ps1` checks the analyzer with synthetic adaptive, skipped-time, starved, clicking and incomplete traces.
+The fixed-grid truck test in `scene_tests.exe engines --predictive-road` completed two vehicle intervals during a 100 ms delay and matched synchronous replay for crank angle, RPM, speed, elapsed steps, fuel and work. Forward driving and both towing directions passed. The separate `live_continuity` test covers a synthetic waveform discontinuity, bank alignment, worker failure propagation and frame controller recovery. `tests/Test-LiveMeasurements.ps1` checks the analyzer with synthetic adaptive, skipped-time, starved, clicking and incomplete traces.
 
 ## Recovery verification
 

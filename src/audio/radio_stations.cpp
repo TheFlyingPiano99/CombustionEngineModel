@@ -6,7 +6,7 @@
 #include <string_view>
 #include <tuple>
 
-namespace workshop_radio {
+namespace SimulatorSandbox::workshop_radio {
     namespace {
         double distance(Location a, Location b) {
             constexpr double rad = std::numbers::pi / 180;

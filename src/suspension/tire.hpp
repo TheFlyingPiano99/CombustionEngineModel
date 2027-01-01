@@ -2,6 +2,8 @@
 #include "common/linearalgebra.hpp"
 #include "offroad/mud.hpp"
 
+namespace SimulatorSandbox {
+
 // Bias-ply casing. Local Y is the spin axis. The contact patch length
 // grows with flattening, reducing pressure on the soil below the tread.
 struct Tire {
@@ -77,3 +79,5 @@ struct Tire {
         return {f*dv-drag*std::tanh(vx*3),-f*.82f*vy,-f*dv*radius()};
     }
 };
+
+} // namespace SimulatorSandbox

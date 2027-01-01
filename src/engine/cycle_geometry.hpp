@@ -5,6 +5,8 @@
 #include <stdexcept>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 // Immutable cold-build data. The legacy integrator retains its direct geometry
 // during comparison. The predictive path can sample without graph traversal.
 template<class T>
@@ -39,3 +41,5 @@ struct CycleGeometry {
     std::vector<Profile> volume_m3, wallArea_m2, valveArea_m2;
     std::vector<Duct> ducts;
 };
+
+} // namespace SimulatorSandbox

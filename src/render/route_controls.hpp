@@ -4,6 +4,8 @@
 #include <charconv>
 #include <cstdio>
 
+namespace SimulatorSandbox {
+
 namespace route_inspection {
 // One editor for all inspection views. A draft belongs to this panel,
 // never to the worker or the displayed geometry.
@@ -35,14 +37,14 @@ struct PlacementPanel {
         std::snprintf(buf,sizeof buf,"%.7g",v);
         return buf;
     }
-    bool commit(EngineScene& scene,int i,double value) {
+    bool commit(Scene& scene,int i,double value) {
         auto p=scene.routeParameters();
         p.*controls[i].field=value;
         if(!scene.setRouteParameters(p)) {invalid=true;invalidRow=i;return false;}
         cancel();
         return true;
     }
-    bool input(EngineScene& scene,workshop_ui::Input& in,Vector2 mouse,float width,float height) {
+    bool input(Scene& scene,workshop_ui::Input& in,Vector2 mouse,float width,float height) {
         layout(true,width,height,mouse);
         const auto action=document.action();
         if(!action.empty()) in.cursor=MOUSE_CURSOR_POINTING_HAND;
@@ -87,7 +89,7 @@ struct PlacementPanel {
         if(atlas) return leanCache?"Rounded":"Volumes";
         return nullptr;
     }
-    void updateEditor(const EngineScene& scene,const Inspection& frame,View view) {
+    void updateEditor(const Scene& scene,const Inspection& frame,View view) {
         const auto requested=scene.routeParameters();
         const auto stats=scene.routeStatistics();
         const auto* shown=frame.shownParameters();
@@ -183,7 +185,7 @@ struct PlacementPanel {
         if(map.heading.x || map.heading.y)
             workshop_ui::line(centre,{centre.x+10*map.heading.x,centre.y+10*map.heading.y},1.5f,WHITE);
     }
-    void draw(const EngineScene& scene,const Inspection& frame,View view,Vector2 mouse) {
+    void draw(const Scene& scene,const Inspection& frame,View view,Vector2 mouse) {
         if(view==View::normal || !enabled(view)) return;
         const bool showEditor=!statusOnly(view);
         document.show("legend",showEditor);
@@ -201,3 +203,5 @@ struct PlacementPanel {
     }
 };
 }
+
+} // namespace SimulatorSandbox

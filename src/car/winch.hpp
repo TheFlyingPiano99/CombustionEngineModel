@@ -3,6 +3,8 @@
 #include <array>
 #include <cstddef>
 
+namespace SimulatorSandbox {
+
 // All distances in metres, forces in N. The line lives in a frame translated
 // to the fairlead at hookup, so the short links retain millimetre precision.
 struct Winch {
@@ -19,7 +21,7 @@ struct Winch {
         {2.64f,-1.13f,.61f},{0,-1.125f,.68f},{-2.67f,-1.07f,.88f},
         {2.1f,0,.54f},{0,0,.48f},{-2.45f,0,.54f}
     }};
-    enum class Kind { none, tree, truck, boat, post };
+    enum class Kind { none, tree, truck, boat, post, crate };
     static bool vehicle(Kind k) { return k==Kind::boat || k==Kind::truck; }
     float capacity=limit,density=kgPerMeter;
     float stiffnessLimit=1.6e6f; // N/m; softer for fibre lines and deck fittings
@@ -74,7 +76,7 @@ struct Winch {
     void translate(Vec3 delta) {
         if(!connected()) return;
         origin+=delta;
-        if(!vehicle(target.kind)) target.point+=delta;
+        if(!vehicle(target.kind) && target.kind!=Kind::crate) target.point+=delta;
         probeIn=0;
     }
     bool reaches(float d) const { return d>=minimum && d<=capacity; }
@@ -249,3 +251,5 @@ private:
         return {support(first,nodes[1]-start),support(last,nodes[links-1]-end)};
     }
 };
+
+} // namespace SimulatorSandbox

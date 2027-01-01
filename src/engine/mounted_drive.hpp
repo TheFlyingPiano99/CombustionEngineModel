@@ -1,6 +1,8 @@
 #pragma once
 #include "engine/shaft_cycle.hpp"
 
+namespace SimulatorSandbox {
+
 namespace cycle {
 // Common fixed-ratio propeller host for the launch and the workshop.
 // The existing engine owns the switches, starter, block, propeller and
@@ -9,7 +11,7 @@ template<class T>
 class MountedDrive final : public CombustionEngine<T>::Mounted {
     using Host=CombustionEngine<T>;
     using Drawing=engine_document::BasicDocument<T>;
-    using Scene=EngineSceneState<T>;
+    using Scene=SceneState<T>;
     Drawing drawing;
     ShaftCycle<T> shaft;
     EngineBlock<double>::Load previous;
@@ -209,3 +211,5 @@ public:
     }
 };
 }
+
+} // namespace SimulatorSandbox

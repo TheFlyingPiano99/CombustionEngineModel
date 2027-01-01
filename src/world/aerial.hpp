@@ -1,6 +1,8 @@
 #pragma once
 #include "world/map_tile.hpp"
 
+namespace SimulatorSandbox {
+
 namespace world {
 // The shader ray casts in an eye-centred tangent frame. Only the two
 // regional levels move; the base covers every longitude at all times.
@@ -76,3 +78,5 @@ struct RoofTile {
 using RoofData=std::shared_ptr<const RoofTile>;
 using RoofWindow=std::array<RoofData,std::tuple_size_v<SkylineWindow>>;
 }
+
+} // namespace SimulatorSandbox

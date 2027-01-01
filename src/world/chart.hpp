@@ -1,6 +1,8 @@
 #pragma once
 #include "world/map_tile.hpp"
 
+namespace SimulatorSandbox {
+
 namespace world::chart {
 // Mercator coordinates in fractions of a world, never in global float pixels.
 struct Point { double x=0,y=0; };
@@ -50,6 +52,7 @@ struct Feature {
     bool waterLabel=false;
     std::string name;
     std::vector<mvt::Path> paths;
+    bool streetLabel=false;
 };
 struct Tile { std::vector<Feature> features; };
 using Data=std::shared_ptr<const Tile>;
@@ -150,6 +153,7 @@ inline Data decode(std::string_view bytes) {
                 item.ink=ink(f);
                 item.admin=f.admin;
                 item.minZoom=labelZoom(f);
+                item.streetLabel=f.layer=="transportation_name";
                 item.waterLabel=f.layer=="waterway" || f.layer=="water_name";
                 if (item.minZoom<=18) item.name=label(f);
                 if(f.layer=="aerodrome_label" && !f.icao.empty() && f.icao.size()<=6)
@@ -165,3 +169,5 @@ inline Data decode(std::string_view bytes) {
     } catch (const std::exception&) { return {}; }
 }
 } // namespace world::chart
+
+} // namespace SimulatorSandbox

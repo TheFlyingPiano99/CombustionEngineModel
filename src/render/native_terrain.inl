@@ -1,8 +1,8 @@
 // The original mesh still supplies the outer LODs, the map
 // coordinates and a fallback for missing tiles. Indices cut a hole in it:
 // the native samples are appended to the same vertex buffer, not overlaid.
-struct EngineScene::NativeTerrain {
-    std::vector<EngineSceneVertex> vertices;
+struct Scene::NativeTerrain {
+    std::vector<SceneVertex> vertices;
     std::vector<uint32_t> indices,rows;
     // Lowest native or stitch triangle touching each outer mesh cell.
     // Built on the terrain worker, independent of building density.
@@ -83,17 +83,17 @@ struct EngineScene::NativeTerrain {
     }
 };
 
-std::span<const EngineSceneVertex> EngineScene::nativeVertices() const {
+std::span<const SceneVertex> Scene::nativeVertices() const {
     if(!nativeTerrain) return {};
     return nativeTerrain->vertices;
 }
 
-std::span<const uint32_t> EngineScene::terrainIndices() const {
+std::span<const uint32_t> Scene::terrainIndices() const {
     if(!nativeTerrain) return {};
     return nativeTerrain->indices;
 }
 
-void EngineScene::buildNativeTerrain(float radius) {
+void Scene::buildNativeTerrain(float radius) {
     constexpr int zoom=world::StreamPolicy{}.localZoom;
     const int side=world::tileSide(zoom);
     constexpr int wrap=world::StreamPolicy::horizonSpan*16;

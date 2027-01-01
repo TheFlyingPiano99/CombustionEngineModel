@@ -3,6 +3,8 @@
 #include <cmath>
 #include <numbers>
 
+namespace SimulatorSandbox {
+
 namespace cycle {
 // Measured cost is supplied by the host. Dwell is in simulation time.
 // Each level divides a 2 ms coupling window on the 20 us engine grid.
@@ -39,3 +41,5 @@ public:
     }
 };
 }
+
+} // namespace SimulatorSandbox

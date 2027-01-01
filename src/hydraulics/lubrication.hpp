@@ -15,6 +15,8 @@
 #include "mechanics/transmission.hpp"
 #include "gas/valve_connection.hpp"
 
+namespace SimulatorSandbox {
+
 /*
     Engine oil. The viscosity follows the Vogel equation eta = A exp(B / (T - C)) through the two grade points
     (default: SAE 50 aviation oil, 220 cSt at 40 C and 19.5 cSt at 100 C). Above breakdownTemperature the film
@@ -707,3 +709,5 @@ private:
     T meanCoolerHeat_W = T(0);
     T stepSpeed_rad_s = T(0);
 };
+
+} // namespace SimulatorSandbox

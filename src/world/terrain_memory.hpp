@@ -3,6 +3,8 @@
 #include "world/bathymetry.hpp"
 #include "world/terrain_cache.hpp"
 
+namespace SimulatorSandbox {
+
 namespace world::residency {
 using Bytes=TileMemory::Bytes;
 // Charge allocated capacity, not just live elements. Include allowance for
@@ -163,3 +165,5 @@ inline void prioritize(std::vector<TileKey>& plan,const std::vector<TileKey>& co
     }
 }
 } // namespace world::residency
+
+} // namespace SimulatorSandbox

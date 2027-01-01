@@ -2,6 +2,8 @@
 #include "world/route_curve.hpp"
 #include "world/route_parameters.hpp"
 
+namespace SimulatorSandbox {
+
 namespace world::routes {
 struct Section {
     size_t curve,index;
@@ -78,3 +80,5 @@ Resolution transitions(const ContactPlan&,const Ground&,double reach,StageCounts
                        double roadGrade=Parameters{}.roadSlope/100);
 Resolution resolve(std::span<const Curve>,const Ground&,double halfHeight=Parameters{}.height*.5,double reach=Parameters{}.transition,StageCounts* counts=nullptr);
 }
+
+} // namespace SimulatorSandbox

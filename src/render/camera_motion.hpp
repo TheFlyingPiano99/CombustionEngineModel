@@ -5,7 +5,7 @@
 #include "common/geometry.hpp"
 #include "workshop/hangar.hpp"
 
-namespace workshop {
+namespace SimulatorSandbox::workshop {
     // Measure proximity to the opaque parts of the hangar in local metres.
     // The sliding doors are open. Only the gables above the eaves span the ends.
     inline float hangarSurfaceDistance(const hangar::Hall& hall,Vector3 eye) {

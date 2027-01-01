@@ -6,6 +6,10 @@
 
 The folder names describe responsibilities, not separate executables. For example, a piston is in **mechanics** because it changes cylinder volume and applies force. Its gas parcel is in **gas**. The parts' dimensions and placement belong to **layout**, so neither the renderer nor the editor needs its own engine model.
 
+## SimulatorSandbox and Passing Through
+
+Passing Through is the game. Its CMake project and root C++ namespace are both named `SimulatorSandbox`. The global `main` delegates to `SimulatorSandbox::run`. The diagrams omit the common namespace prefix. For example, `Scene` means [SimulatorSandbox::Scene](../src/render/scene.hpp), and the renderer is [SimulatorSandbox::VulkanView](../src/render/vulkan_view.hpp). Subsystem names such as `SimulatorSandbox::world` and `SimulatorSandbox::delivery` follow the same convention.
+
 ## System class diagram
 
 Each box groups types by subsystem. A filled diamond means ownership, a hollow triangle means inheritance, a solid arrow is a reference and a dashed arrow is a dependency. Template parameters, helper types and most fields are omitted. The application entry point is a free function, not a controller class.
@@ -35,10 +39,10 @@ classDiagram
     namespace Engine {
         class CombustionEngine {
             +evolveState()
-            +getEngineSceneState()
+            +getSceneState()
             +startExhaustRecording()
         }
-        class EngineSceneState
+        class SceneState
     }
     namespace Gas {
         class PipeComponent
@@ -75,8 +79,8 @@ classDiagram
         class SmokeRake
     }
     namespace Rendering {
-        class VulkanEngineView
-        class EngineScene
+        class VulkanView
+        class Scene
     }
     namespace Character {
         class EngineerGirl
@@ -84,8 +88,8 @@ classDiagram
     }
     namespace Interface {
         class GUI
-        class EngineDashboardData
-        class EngineControlInput
+        class DashboardData
+        class ControlInput
     }
     Document *-- Design
     Document *-- EngineLayout
@@ -94,8 +98,8 @@ classDiagram
     Panel ..> Design : edits
     Panel ..> CombustionEngine : rebuilds
     CombustionEngine *-- EngineLayout
-    CombustionEngine ..> EngineSceneState : snapshots
-    EngineSceneState --> EngineLayout
+    CombustionEngine ..> SceneState : snapshots
+    SceneState --> EngineLayout
     CombustionEngine *-- PipeComponent
     CombustionEngine *-- GasConnection
     CombustionEngine *-- MechanicalComponent
@@ -114,10 +118,10 @@ classDiagram
     ElectricalSystem ..> CircuitBranch
     ExhaustAudioPump --> CombustionEngine : samples
     ExhaustAudioPump *-- EngineAudioSynthesis
-    VulkanEngineView *-- EngineScene
-    VulkanEngineView ..> GUI
-    VulkanEngineView ..> PartRef : picks
-    AvatarOptions ..> VulkanEngineView : avatar path
+    VulkanView *-- Scene
+    VulkanView ..> GUI
+    VulkanView ..> PartRef : picks
+    AvatarOptions ..> VulkanView : avatar path
     Run ..> CombustionEngine : sweep and integrate
     Run ..> Atmosphere : test pressure
     Run ..> Archive : completed run
@@ -126,14 +130,14 @@ classDiagram
     GUI ..> Archive : paper charts
     CombustionEngine ..> Atmosphere
     CFD_simulation ..> Atmosphere
-    GUI ..> EngineControlInput : returns
-    GUI ..> EngineDashboardData : displays
-    EngineDashboardData --> EngineSceneState : borrows
-    EngineScene ..> EngineSceneState : draws
-    EngineScene ..> AirSampler : advects smoke
-    EngineScene ..> SmokeRake
-    EngineScene *-- EngineerGirl
-    EngineScene *-- EngineerAnimator
+    GUI ..> ControlInput : returns
+    GUI ..> DashboardData : displays
+    DashboardData --> SceneState : borrows
+    Scene ..> SceneState : draws
+    Scene ..> AirSampler : advects smoke
+    Scene ..> SmokeRake
+    Scene *-- EngineerGirl
+    Scene *-- EngineerAnimator
 ```
 
 [The application loop](../src/app/main.cpp) chooses the engine profile and wires the systems together. The V8, V12 and two-stroke are different assemblies of the same [engine class](../src/engine/combustion_engine.hpp). A design change can replace the assembly. The application stops the workers that read it before replacement, restores the selection where possible, and reconnects the new assembly.
@@ -287,8 +291,8 @@ The [pump](../src/audio/exhaust_audio_pump.hpp) reads two synchronized signals. 
 classDiagram
     direction LR
     namespace View {
-        class VulkanEngineView
-        class EngineScene
+        class VulkanView
+        class Scene
         class Canvas
         class Frame
         class GUI
@@ -312,14 +316,14 @@ classDiagram
         class Rig
         class EngineerAnimator
     }
-    VulkanEngineView *-- Canvas
-    VulkanEngineView *-- Chrome
+    VulkanView *-- Canvas
+    VulkanView *-- Chrome
     Chrome *-- Document
     GUI *-- Document
     Document ..> Canvas
-    VulkanEngineView *-- EngineScene
+    VulkanView *-- Scene
     Frame --> Canvas
-    VulkanEngineView ..> GUI : routes input
+    VulkanView ..> GUI : routes input
     GUI ..> Graph
     GUI ..> Placement
     Graph *-- Node
@@ -328,16 +332,22 @@ classDiagram
     GUI ..> EditorReading
     Panel *-- PartKey : survives rebuild
     Panel *-- PartRef : current selection
-    VulkanEngineView ..> PartRef : X-ray selection
-    EngineScene *-- SmokeLine
+    VulkanView ..> PartRef : X-ray selection
+    Scene *-- SmokeLine
     SmokeLine *-- SmokePuff
-    EngineScene ..> SmokeSpan : draws spline
-    EngineScene ..> AirSampler : transports puffs
-    EngineScene *-- Model
-    EngineScene *-- Rig
-    EngineScene *-- EngineerAnimator
+    Scene ..> SmokeSpan : draws spline
+    Scene ..> AirSampler : transports puffs
+    Scene *-- Model
+    Scene *-- Rig
+    Scene *-- EngineerAnimator
 ```
 
-The [Vulkan view](../src/render/vulkan_engine_view.cpp) maps input to the active station. The [GUI](../src/ui/gui.cpp) and workshop menus bind simulation state to [RmlUi documents](ui.md). The renderer submits their geometry to the same canvas as the instrument drawings. The [editor panel](../src/editor/engine_editor_panel.hpp) and [schematic](../src/editor/engine_schematic.hpp) use the same part identities as the 3D picker.
+The [Vulkan view](../src/render/vulkan_view.cpp) maps input to the active station. The [GUI](../src/ui/gui.cpp) and workshop menus bind simulation state to [RmlUi documents](ui.md). The renderer submits their geometry to the same canvas as the instrument drawings. The [editor panel](../src/editor/engine_editor_panel.hpp) and [schematic](../src/editor/engine_schematic.hpp) use the same part identities as the 3D picker.
 
-The [stand solver](../src/airflow/CFD_simulation.hpp) and the [scene's hall solver](../src/render/engine_scene.cpp) share propeller loads but produce separate fields. The [air sampler](../src/workshop/hangar.hpp) blends their velocities near the open faces. Collision checks use the local solid mask, not a blend. Only actual emitted puffs advance in time. Hermite spline points exist only in the rendered mesh.
+The [stand solver](../src/airflow/CFD_simulation.hpp) and the [scene's hall solver](../src/render/scene.cpp) share propeller loads but produce separate fields. The [air sampler](../src/workshop/hangar.hpp) blends their velocities near the open faces. Collision checks use the local solid mask, not a blend. Only actual emitted puffs advance in time. Hermite spline points exist only in the rendered mesh.
+
+### Delivery state
+
+The application opens one delivery store on the long-lived world scene. Stand transfers and Vulkan recovery retain this scene. The board and carousel derive their contents from the same state. A serial worker writes an entire transaction to a sibling temporary file and replaces `deliveries.json` in the player data directory. Only a successful write publishes an acceptance, handover or payment. The previous valid snapshot is kept as `deliveries.json.bak`. A newer save version disables writes. Benchmarks and terrain preparation scenes never open the store.
+
+Delivery content lives in `assets/delivery/catalogue.xml`. Add e.g. `<trade name="Stationer">sealing wax|writing paper|envelopes</trade>` inside `catalogue`. Each trade owns its goods directly. Use unique trade names, separate choices with pipes and include both `{name}` and `{goods}` in each description. Rebuild to refresh packaged resources. Issued jobs retain the original printed text.

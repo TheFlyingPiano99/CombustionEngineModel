@@ -7,6 +7,8 @@
 #include <limits>
 #include <type_traits>
 
+namespace SimulatorSandbox {
+
 namespace engine_document {
 namespace {
     // One visitor for both directions: new component fields cannot silently
@@ -278,3 +280,5 @@ void save(const MeasuredAssembly& document, const std::filesystem::path& path) {
     writeXml(document, "measuredAssembly", path);
 }
 }
+
+} // namespace SimulatorSandbox

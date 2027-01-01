@@ -1,6 +1,6 @@
 // Standalone paper experiment. Link to the project's existing Release scene library.
 // From docs/paper, pass the path to a temporary output file for the raw RGBA8 planes.
-#include "render/engine_scene.hpp"
+#include "render/scene.hpp"
 #include "car/frame_pacing.hpp"
 #include <cstdlib>
 #include <cmath>
@@ -8,14 +8,15 @@
 #include <iostream>
 
 int main(int argc,char** argv) {
+    using namespace SimulatorSandbox;
     if(argc!=2) return 2;
-    using A=EngineScene::PlantAtlas;
+    using A=Scene::PlantAtlas;
     static_assert(A::side==128 && A::views==17 && foliage::assets==64);
-    const auto models=EngineScene::sceneryModels();
-    const auto atlas=EngineScene::foliageAtlas(models,.36f);
+    const auto models=Scene::sceneryModels();
+    const auto atlas=Scene::foliageAtlas(models,.36f);
     std::ofstream out(argv[1],std::ios::binary);
     out.write(reinterpret_cast<const char*>(atlas.pixels.data()),
-              atlas.pixels.size()*sizeof(EngineScene::CardPixel));
+              atlas.pixels.size()*sizeof(Scene::CardPixel));
     std::ofstream file("data/canopy.csv");
     file<<"asset,view,side,alpha,bark,full_fixed,full_adaptive,wood_fixed,wood_adaptive\n";
     for(int id=0;id<foliage::assets;++id) for(int v=0;v<A::views;++v) {

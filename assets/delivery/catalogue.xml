@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<catalogue minRate="900" maxRate="1100" range="3000">
+  <women>Agnes|Marta|Nina|Rosa|Alice|Celia|Dora|Vera|Alma|Evelyn|Frida|Ines|Clara|Lucia|Marie|Greta|Iris|Petra|Ada|Lotte|Anna|Elsie|Flora|Helene|Amina|Mei|Lin|Lila|Etta|Renata|Ida|Sofia|Inez|Anika|Olive|Estelle</women>
+  <men>Anton|Bela|Matteo|Jan|Daniel|Harold|Emile|Arthur|Felix|Niklas|Isaac|Julian|Leo|George|Noah|Louis|Albert|Victor|Erik|Pieter|Oscar|Adrian|Thomas|Alfred|Luca|Otto|Hugo|Frank|Arun|Wei|Jules|Ravi|Simon|Silas|Theo|Martin</men>
+  <families>Fischer|Kovacs|Szabo|Varga|Nagy|Meyer|Smit|Bakker|Visser|Jansen|Rossi|Moretti|Marino|Conti|Legrand|Laurent|Dubois|Porter|Wells|Hayes|Brown|Wood|Miller|Cooper|Bell|Green|Fox|Pearce|Morris|Bauer|Weber|Klein|Novak|Cohen|Hoffmann|Lim|Tan|Patel|Ng|Rao|Wong|Chen|Singh|Costa|West|Beaumont|Lane|Lambert</families>
+  <countries>Hungary|Netherlands|Germany|England|Italy|United States|Singapore</countries>
+  <streets>Mill Lane|Salt Quay|Rose Street|Foundry Row|Dock Road|Basin Walk|Bridge Lane|Linden Way|Harbour Road|Bell Street|Ferry Lane|Willow Quay|Crown Road|Chapel Lane|Spice Market|Station Road|Orchard Lane|Glass Street|Railway Row|Anchor Yard|East Bank|Cooper Lane|Garden Row|Lantern Street</streets>
+  <districts>Old Town|Merchant Quarter|The Docks|West Bank|Canal Quarter|East Market|Ferry Ward|New Town</districts>
+  <hair>57382c|302631|a25433|c39454|775644|95847a|392f28|784638</hair>
+  <family>family photographs|hand-knit socks|grandmother's recipes|a patchwork quilt|a birthday cake|a carved toy boat|preserved pears|a favourite storybook|a family tea set</family>
+  <love>pressed violets|a box of love letters|a silk scarf|red roses|a heart-shaped locket|candied orange peel|a painted music box|a pair of silver rings</love>
+  <workNotes>Please keep the lid dry.|Mind the corners on the way.|Please hand this over in person.|Packed this morning. Handle with care.|The blue ribbon marks the top.</workNotes>
+  <familyNotes>With love from all the family.|A little reminder of home.|For our next family gathering.|A surprise from your favourite relative.</familyNotes>
+  <loveNotes>For my dearest, until we meet again.|All my heart travels with this gift.|Meet me by the river at sunset, my love.|I still remember our first dance.</loveNotes>
+  <descriptions>Take {goods} to {name}.|Please bring {goods} to {name}.|A parcel for {name} containing {goods}.</descriptions>
+  <greetings>Good to see you! I've packed {goods}.|Thank you for coming. Inside you'll find {goods}.|This crate holds {goods}. Have a safe trip!|Just in time! Please take good care of this parcel of {goods}.</greetings>
+  <thanks>Thank you for bringing me {goods}!|What a lovely surprise! I wasn't expecting {goods}.|I've been waiting all morning for {goods}.|You made it! I could really use {goods}.</thanks>
+  <trade name="Baker">rye loaves|poppy seed rolls|butter biscuits|almond buns</trade>
+  <trade name="Bookbinder">leather journals|linen thread|gilt albums|bound atlases</trade>
+  <trade name="Boatwright">brass cleats|oak knees|copper nails|a ship's wheel</trade>
+  <trade name="Florist">dahlias|lilies|orchid bulbs|a bridal bouquet</trade>
+  <trade name="Mechanic">fuel pumps|piston rings|spark plugs|a carburettor</trade>
+  <trade name="Tailor">linen suits|silk lining|mother-of-pearl buttons|wool coats</trade>
+  <trade name="Clockmaker">pendulums|brass gears|a mantel clock|pocket watches</trade>
+  <trade name="Potter">tea bowls|glazed tiles|stoneware jugs|porcelain cups</trade>
+  <trade name="Beekeeper">clover honey|wax candles|honeycomb|hive frames</trade>
+  <trade name="Fisher">smoked herring|salted cod|fishing nets|cork floats</trade>
+  <trade name="Grocer">mandarins|lentils|figs|spice tins</trade>
+  <trade name="Printer">concert posters|lead type|ink tins|railway timetables</trade>
+  <trade name="Painter">pigment jars|linen canvases|a landscape study|brush sets</trade>
+  <trade name="Glassblower">oil lamps|glass beads|soda bottles|coloured panes</trade>
+  <trade name="Dairyman">butter crocks|cream jars|aged cheese</trade>
+  <trade name="Gardener">seed packets|tulip bulbs|terracotta pots</trade>
+  <trade name="Weaver">dyed yarn|cotton cloth|patterned rugs</trade>
+  <trade name="Shoemaker">leather soles|riding boots|wooden lasts</trade>
+  <trade name="Milliner">straw hats|velvet ribbon|felt caps</trade>
+  <trade name="Photographer">glass negatives|portrait prints|camera lenses</trade>
+  <trade name="Tea merchant">jasmine tea|porcelain strainers|black tea</trade>
+  <trade name="Instrument maker">violin bows|maple bridges|tuning pegs</trade>
+  <trade name="Carpenter">oak handles|wooden shutters|carved panels</trade>
+  <trade name="Mapmaker">tidal charts|survey notebooks|brass compasses</trade>
+</catalogue>

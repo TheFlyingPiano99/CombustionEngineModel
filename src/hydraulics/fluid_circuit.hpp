@@ -10,6 +10,8 @@
 #include <vector>
 #include "layout/engine_layout.hpp"
 
+namespace SimulatorSandbox {
+
 /*
     The oil and coolant circuits as plumbing: which pipe is connected to which part. Each end of a circuit pipe
     must land somewhere real - in one of the circuit's vessels (pump, tank, cooler, radiator), on another pipe of
@@ -306,3 +308,5 @@ inline void require(const Report& report) {
 }
 
 }   // namespace fluid_circuit
+
+} // namespace SimulatorSandbox

@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 namespace engine_document {
 // Component IDs are passage and cam indices, or stamped cylinder numbers.
 // Plug slot identifies the magneto circuit. Global dimensions use ID zero.
@@ -70,3 +72,5 @@ struct ResolvedDrawing {
 
 std::string inputName(InputId id);
 }
+
+} // namespace SimulatorSandbox

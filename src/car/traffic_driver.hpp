@@ -5,6 +5,8 @@
 #include <memory>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 // The traffic solver owns no Car, combustion engine, circuit or render data.
 // All distances are metres along the driven lane, all speeds are m/s.
 namespace traffic {
@@ -223,3 +225,5 @@ struct Driver {
     }
 };
 } // namespace traffic
+
+} // namespace SimulatorSandbox

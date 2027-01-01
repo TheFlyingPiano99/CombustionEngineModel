@@ -2,6 +2,8 @@
 #include "car/truck_structure.hpp"
 #include "suspension/axle.hpp"
 
+namespace SimulatorSandbox {
+
 // The pose datum is the wheelbase midpoint. Velocities and external
 // moments refer to the whole vehicle, not just the suspended structure.
 struct CarBody {
@@ -66,3 +68,5 @@ struct CarBody {
         cgRate=momentum*(1/mass_kg);
     }
 };
+
+} // namespace SimulatorSandbox

@@ -1,6 +1,8 @@
 #pragma once
 #include "workshop/launch_hull.hpp"
 
+namespace SimulatorSandbox {
+
 namespace workshop {
 // A matched pair of sculls. All distances are measured from the rowlock,
 // along the loom, in boat metres. The grip and blade are one rigid lever.
@@ -60,3 +62,5 @@ struct Rowing {
     }
 };
 }
+
+} // namespace SimulatorSandbox

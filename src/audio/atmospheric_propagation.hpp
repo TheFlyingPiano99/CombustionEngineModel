@@ -8,6 +8,8 @@
 #include <stdexcept>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 /*
     Outdoor propagation of the engine sound to a listener standing on an airfield.
 
@@ -392,3 +394,5 @@ private:
     double dryGain = 1;
     double wetGain = 0;
 };
+
+} // namespace SimulatorSandbox

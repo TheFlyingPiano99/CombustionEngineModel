@@ -7,6 +7,8 @@
 #include "world/route_parameters.hpp"
 #include "world/route_memory.hpp"
 
+namespace SimulatorSandbox {
+
 namespace world::routes::pavement {
 using Id=std::uint32_t;
 using FaceIds=std::array<Id,3>;
@@ -96,3 +98,5 @@ Surface finishStages(Surface outlines,const Ground&,Refinement,const SurfaceStag
 Surface buildPrepared(std::span<const Curve>,const Ground&,Refinement cfg={},double reach=Parameters{}.transition,
                       std::stop_token cancel={});
 }
+
+} // namespace SimulatorSandbox

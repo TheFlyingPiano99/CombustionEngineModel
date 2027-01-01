@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 
-namespace shutter {
+namespace SimulatorSandbox::shutter {
     constexpr uint32_t maxRotorSamples = 256;
     constexpr uint32_t internalSamples = 12;
 

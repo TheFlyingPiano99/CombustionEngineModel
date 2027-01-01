@@ -8,6 +8,8 @@
 #include <thread>
 #include <unordered_set>
 
+namespace SimulatorSandbox {
+
 namespace cycle {
 // A job is one synchronization group for one host request. Single engines
 // run to the target without waiting for unrelated engines at each gas step.
@@ -120,3 +122,5 @@ private:
     std::vector<std::jthread> workers; // stop and join before releasing the queue
 };
 }
+
+} // namespace SimulatorSandbox

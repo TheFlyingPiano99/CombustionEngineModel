@@ -15,7 +15,7 @@ foreach(file installation.md engines/inputs/jacobsen-ge12b.xml engines/v12.xml
         message(FATAL_ERROR "Missing installed file ${file}")
     endif()
 endforeach()
-foreach(file assets/sky/yale-v50.tsv assets/ambience/tires/dirt.wav shaders/forward_plus.comp.spv
+foreach(file assets/delivery/catalogue.xml assets/models/delivery-crate.fbx assets/sky/yale-v50.tsv assets/ambience/tires/dirt.wav shaders/forward_plus.comp.spv
              shaders/route_prism.vert.spv ui/routes.rml ui/routes.rcss ui/chrome.rml
              licenses/Clipper2.txt licenses/GeographicLib.txt
              assets/models/hangar.fbx assets/models/truck.fbx assets/models/launch.fbx
@@ -54,7 +54,7 @@ if(result EQUAL 0 OR NOT error MATCHES "hangar[.]fbx")
     message(FATAL_ERROR "Invalid installed model went undetected: ${error}")
 endif()
 file(RENAME "${root}/original.fbx" "${mesh}")
-set(required engines/v12.xml ui/dashboard.rml ui/workshop.rcss
+set(required assets/delivery/catalogue.xml assets/models/delivery-crate.fbx engines/v12.xml ui/dashboard.rml ui/workshop.rcss
     ui/routes.rml ui/routes.rcss shaders/route_prism.vert.spv)
 foreach(file IN LISTS required)
     file(RENAME "${resources}/${file}" "${root}/missing")

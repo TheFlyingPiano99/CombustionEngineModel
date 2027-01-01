@@ -81,12 +81,12 @@ The camera window (a 750 m horizontal disk at request time) SHALL define coverag
 
 #### Scenario: A required input becomes available
 - **WHEN** the last required upstream result publishes at a compatible revision
-- **THEN** the job SHALL enter nearest-ready selection without waiting for a render or physics tick
+- **THEN** the job SHALL enter shared distance-band selection without waiting for a render or physics tick
 
 #### Scenario: An unfinished western outline does not block eastern geometry
 - **GIVEN** all rounded outlines needed by an eastern geometry tile are cached and compatible
 - **AND** an unrelated western outline in the same camera window is still processing
-- **WHEN** a geometry worker becomes free and the eastern tile is its nearest ready job
+- **WHEN** a geometry worker becomes free and the eastern tile is its highest-ranked ready job
 - **THEN** it SHALL claim, process and cache the eastern tile even if the western outline remains unfinished
 
 #### Scenario: A distant curve is still being fitted
@@ -97,13 +97,13 @@ The camera window (a 750 m horizontal disk at request time) SHALL define coverag
 #### Scenario: A junction crosses a tile boundary
 - **GIVEN** a nearby geometry tile needs a neighbouring outline to resolve a shared junction
 - **WHEN** that outline is missing or incompatible and another tile is ready
-- **THEN** the worker SHALL leave the dependent tile unclaimed and process the nearest ready tile
+- **THEN** the worker SHALL leave the dependent tile unclaimed and process the highest-ranked ready tile
 - **AND** when the compatible outline arrives the dependent tile SHALL become eligible without waiting for any unrelated tile
 
 ### Requirement: Parallel tile preparation
 Each route stage SHALL support bounded parallel jobs with isolated outputs. Only completed, compatible results SHALL enter its cache. A connected surface SHALL preserve common constraints across tiles. A renderer SHALL never wait for the helpers.
 
-The three workers SHALL share scheduling routines and maintain independent pending jobs, eligibility rules and cancellation state. Each worker SHALL select its nearest ready job without waiting for unrelated work in any layer.
+The three workers SHALL share scheduling routines and maintain independent pending jobs, eligibility rules and cancellation state. Each worker SHALL select its highest-ranked ready job without waiting for unrelated work in any layer.
 
 #### Scenario: A tile leaves the geometry radius but remains eligible upstream
 - **GIVEN** a loaded tile lies entirely beyond 750 m and within 1,000 m of the camera
@@ -130,7 +130,7 @@ The three workers SHALL share scheduling routines and maintain independent pendi
 
 #### Scenario: Three workers compete for the nearest tile
 - **WHEN** a worker in any of the three layers finishes a job
-- **THEN** it SHALL immediately select the nearest eligible pending job from that layer using the latest camera position
+- **THEN** it SHALL immediately select the highest-ranked eligible pending job from that layer using the latest camera position and direction
 - **AND** selection and removal SHALL occur under one lock so no other worker can take the same job
 - **AND** each layer SHALL support three workers drawing from an unordered pool without reserving or preordering future jobs
 - **AND** F8 SHALL observe worker state without changing dispatch
@@ -176,13 +176,13 @@ The three workers SHALL share scheduling routines and maintain independent pendi
 
 #### Scenario: The camera travels while work is pending
 - **WHEN** camera movement changes eligibility or distance before dispatch
-- **THEN** all three workers SHALL use one shared dispatch policy to drop obsolete pending work for its layer and check the latest camera position before every dispatch and choose the nearest eligible job without a timer delay
+- **THEN** all three workers SHALL use one shared dispatch policy to drop obsolete pending work for its layer and check the latest camera position and direction before every dispatch and choose the highest-ranked eligible job without a timer delay
 - **AND** the curve and paint footprint SHALL follow loaded terrain, rounded outlines SHALL follow the 1,000 m disk and final geometry SHALL follow the 750 m disk
 - **AND** obsolete cells SHALL NOT block newly closer work or evict completed cached data
 - **AND** required connected seams and tyre support SHALL remain coherent during replacement
 
 #### Scenario: The closest pending tile is behind the camera
-- **WHEN** a helper becomes available with a nearer pending tile behind the camera and a farther visible tile
+- **WHEN** a helper becomes available with a pending tile less than 100 m away behind the camera and a farther visible tile
 - **THEN** each stage SHALL dispatch the nearer eligible tile first, measuring distance to the tile footprint
 - **AND** completed helpers SHALL publish to their respective generation cache without waiting for earlier jobs to finish
 
@@ -319,7 +319,7 @@ All production and inspection placement calculations SHALL execute on background
 - **AND** neither foreground thread runs the pending computations or waits for their completion
 
 ### Requirement: Upload geometry independently of rendering
-Three dedicated upload lanes SHALL share the geometry workers' nearest-eligible scheduling routine, select geometry and compact detail instances, allocate and populate fresh Vulkan buffers for district publication, individual geometry tiles and camera motion. Rendering and physics SHALL continue without waiting for this work. The uploader SHALL NOT write a live buffer or access the renderer's command pool or queue.
+Three dedicated upload lanes SHALL share the geometry workers' distance-band scheduling routine, select geometry and compact detail instances, allocate and populate fresh Vulkan buffers for district publication, individual geometry tiles and camera motion. Rendering and physics SHALL continue without waiting for this work. The uploader SHALL NOT write a live buffer or access the renderer's command pool or queue.
 
 #### Scenario: Inspect GPU tiles independently of generation
 - **WHEN** GPU upload status is active in either build
@@ -342,7 +342,7 @@ Three dedicated upload lanes SHALL share the geometry workers' nearest-eligible 
 
 #### Scenario: Several cells become available together
 - **WHEN** an upload lane becomes free
-- **THEN** it SHALL atomically claim the closest eligible unclaimed source to the latest camera position and MAY complete out of order
+- **THEN** it SHALL atomically claim the highest-ranked eligible unclaimed source for the latest camera view and MAY complete out of order
 - **AND** a lane SHALL be able to claim another eligible source without waiting for rendering or physics
 
 #### Scenario: Unload a GPU allocation
@@ -383,7 +383,7 @@ The normal renderer SHALL upload the road and railway surface and detail triangl
 
 #### Scenario: A nearby cell finishes before the combined window
 - **WHEN** a third-layer cell has a packed mesh, details and wheel support inside the display disk
-- **THEN** the renderer SHALL offer the nearest uncovered cell for upload without waiting for the combined window
+- **THEN** the renderer SHALL offer the highest-ranked uncovered cell for upload without waiting for the combined window
 - **AND** matching support and texture suppression SHALL take effect only after that upload succeeds
 - **AND** the combined window SHALL take precedence in overlapping areas without duplicating the cell
 
@@ -398,6 +398,12 @@ The normal renderer SHALL upload the road and railway surface and detail triangl
 - **THEN** the renderer SHALL update the near subset from cached geometry and retain triangles crossing the disk edge
 - **AND** terrain beyond that disk SHALL use pre-intersection curve textures for both roads and railways
 - **AND** entering or leaving F8 SHALL NOT evict CPU geometry
+
+#### Scenario: The depth split intersects a loaded route
+- **WHEN** a road or railway within the upload disk extends into the far colour pass
+- **THEN** the far portion uses terrain curve paint even if the corresponding mesh is resident
+- **AND** only the near colour pass submits road, rail, trim and structure geometry
+- **AND** wheel support, uploaded data and diagnostic inspection remain available
 
 ### Requirement: Reuse evaluated route data
 The system SHALL coalesce duplicate work and reuse valid cached inputs, intermediate calculations and finished results. It SHALL revalidate affected dependencies on changes to source, terrain, reference frame, neighbouring coverage or placement settings. A refresh SHALL preserve the previous completed result for each affected area and stage until its replacement is complete in the same coordinate frame. Cache storage SHALL be bounded and included in the memory budgets.
@@ -534,3 +540,30 @@ The player SHALL be able to edit placement parameters from every F8 inspection v
 - **THEN** the panel distinguishes requested and displayed values and indicates pending or deferred work while compatible geometry remains visible
 - **AND** only the latest compatible settings may publish with matching inspection data, drawing, support, routing and texture coverage
 - **AND** camera controls and simulation stay responsive throughout
+
+### Requirement: Bound camera visibility preference by distance
+Preparation and upload SHALL rank eligible work by ascending 100 m bands of distance to the footprint. In the first band the shortest distance SHALL win. In each other band work intersecting the horizontal camera cone SHALL precede off-screen work, with distance deciding within each visibility group. Equal scores SHALL retain existing tie resolution. A turn SHALL update pending priorities without changing ownership or admission.
+
+#### Scenario: An immediate tile is behind the driver
+- **WHEN** a tile at 40 m behind the driver competes with a visible tile at 80 m
+- **THEN** the 40 m tile wins
+
+#### Scenario: Visible work at a similar distance
+- **WHEN** a visible tile at 175 m competes with an off-screen tile at 130 m and a visible tile at 210 m
+- **THEN** the claim order is 175 m, 130 m and 210 m
+
+#### Scenario: Turn without moving
+- **WHEN** the camera turns while two tiles in the same outer band wait
+- **THEN** the next claim uses the new direction and an already claimed tile retains its owner
+
+### Requirement: Halve the road and railway curve tile side
+The curve stage SHALL prepare horizontal alignments and terrain paint on a zoom 14 work grid. Each job spans two by two zoom 15 elevation tiles. Four jobs cover the area formerly assigned to one zoom 13 tile. Source downloads and published atlas pages SHALL retain their existing sizes. Outline and geometry cells SHALL remain 200 m and 100 m respectively.
+
+#### Scenario: Four smaller jobs are ready
+- **WHEN** complete road and rail input is available for a zoom 13 tile
+- **THEN** the four children may be claimed independently and F8 reports their states at their respective centres
+
+#### Scenario: An alignment crosses child boundaries
+- **WHEN** a road or railway crosses a child seam or returns to a previous child
+- **THEN** its curve, marking phase, grade separation, coverage intervals and per-bin source order match the unsplit alignment
+- **AND** cancellation cannot publish a partially assembled atlas page

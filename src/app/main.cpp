@@ -33,7 +33,7 @@
 #include "app/workshop_session.hpp"
 #include "audio/master_volume.hpp"
 #include "workshop/test_stand.hpp"
-#include "render/vulkan_engine_view.hpp"
+#include "render/vulkan_view.hpp"
 #include "app/flight_rig.hpp"
 #include "app/single_flight_rig.hpp"
 #include "workshop/launch_hull.hpp"
@@ -46,6 +46,8 @@
 #include "world/weather_service.hpp"
 #include <future>
 #include <thread>
+
+namespace SimulatorSandbox {
 
 namespace {
     using workshop_radio::downloadLimited;
@@ -123,7 +125,7 @@ namespace {
             bytes=fallback->read(key);
         } else if(!downloadLimited(world::terrariumElevationTileUrl(key),bytes,2*1024*1024,token) ||
                   token.stop_requested()) return false;
-        auto dem=VulkanEngineView::decodeElevationTile(key,bytes);
+        auto dem=VulkanView::decodeElevationTile(key,bytes);
         if(!dem.valid()) return false;
         out.decoded=std::make_shared<const world::TerrainTile>(std::move(dem));
         if(fine && !fallback) out.online=std::make_shared<const std::string>(std::move(bytes));
@@ -159,7 +161,7 @@ namespace {
         }
         body.clear();
         if(downloadLimited(world::terrariumElevationTileUrl(key),body,2*1024*1024,token) && !token.stop_requested())
-            tile->bed=VulkanEngineView::decodeElevationTile(key,body);
+            tile->bed=VulkanView::decodeElevationTile(key,body);
         if(!tile->bed.valid() && !lakes) return false;
         out=std::move(tile);
         return true;
@@ -171,7 +173,7 @@ namespace {
         namespace fs=std::filesystem;
         using Clock=std::chrono::steady_clock;
         const auto temporary=fs::temp_directory_path()/
-            ("cem-terrain-check-"+std::to_string(Clock::now().time_since_epoch().count()));
+            ("simulator-sandbox-terrain-check-"+std::to_string(Clock::now().time_since_epoch().count()));
         if(!fs::create_directory(temporary)) return 1;
         struct Cleanup {
             fs::path dir;
@@ -244,7 +246,7 @@ namespace {
             for (const auto key : {world::tileFor(origin, 15), moved.front(), moved[1]}) {
                 std::string body;
                 if (!downloadWorldData(world::terrariumElevationTileUrl(key), body)) return false;
-                const auto tile = VulkanEngineView::decodeElevationTile(key, body);
+                const auto tile = VulkanView::decodeElevationTile(key, body);
                 if (!tile.valid()) return false;
                 float low=std::numeric_limits<float>::max(),high=std::numeric_limits<float>::lowest();
                 std::size_t valid=0;
@@ -448,7 +450,7 @@ namespace {
     constexpr float slowCrankSpeed_rpm = 10;
     constexpr float slowCrankTorque_Nm = 4000;
 
-    void applyControls(Engine& engine, const EngineControlInput& input, int& starterSwitch, EngineProfile& profile) {
+    void applyControls(Engine& engine, const ControlInput& input, int& starterSwitch, EngineProfile& profile) {
         Engine::HostInput command;
         if (input.throttlePosition) {
             command.throttle = *input.throttlePosition;
@@ -531,7 +533,7 @@ namespace {
 
     // Volume lever, mute switch and the propeller sound switches. The lever is mapped to amplitude squared, which
     // sounds about evenly spaced.
-    void applyVolume(ExhaustAudioPump& audio, const EngineControlInput& input, float& volume, bool& muted) {
+    void applyVolume(ExhaustAudioPump& audio, const ControlInput& input, float& volume, bool& muted) {
         const float previous = volume;
         if (input.volumePosition) {
             volume = *input.volumePosition;
@@ -682,15 +684,15 @@ std::vector<std::filesystem::path> findAvatars(const std::filesystem::path& comm
         std::ranges::sort(found);
         std::ranges::for_each(found, add);
     };
-    scan(engine_paths::data() / "avatars");
-    add(engine_paths::resources() / "assets/engineer_girl.vrm");
-    scan(engine_paths::resources() / "assets/avatars");
+    scan(paths::data() / "avatars");
+    add(paths::resources() / "assets/engineer_girl.vrm");
+    scan(paths::resources() / "assets/avatars");
     add(commandLineAvatar);
     return avatars;
 }
 }  // namespace
 
-int main(int argc, char** argv) {
+int run(int argc, char** argv) {
     try {
 #ifdef _WIN32
         if (!performance::installProcessLimit())
@@ -705,7 +707,7 @@ int main(int argc, char** argv) {
         }
 #endif
         if (argc == 2 && std::string_view(argv[1]).starts_with("--engine-flight-rig")) {
-            const auto dir = engine_paths::resources() / "engines";
+            const auto dir = paths::resources() / "engines";
             const std::string_view mode(argv[1]);
             if (mode == "--engine-flight-rig-single" || mode == "--engine-flight-rig-single-long")
                 return flight_rig::single(dir,mode.ends_with("-long"),decodeLocalMap);
@@ -722,13 +724,13 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--check-terrain-cache")
             return std::async(std::launch::async,checkTerrainCache).get();
         std::error_code pathError;
-        const auto& resources = engine_paths::resources();
-        const auto userData = engine_paths::data();
-        const auto config = engine_paths::config();
+        const auto& resources = paths::resources();
+        const auto userData = paths::data();
+        const auto config = paths::config();
         if (argc == 2 && std::string_view(argv[1]) == "--check-install") {
-            engine_paths::checkResources();
+            paths::checkResources();
             std::cout << "resources=" << resources << "\ndata=" << userData << "\nconfig=" << config
-                      << "\ncache=" << engine_paths::cache() << '\n';
+                      << "\ncache=" << paths::cache() << '\n';
             for (std::size_t i = 0; i < engine_document::stockNames.size(); ++i)
                 engine_document::loadStock(resources / "engines", i);
             return 0;
@@ -736,7 +738,7 @@ int main(int argc, char** argv) {
         [[maybe_unused]] const auto avatarOptions = parseAvatarOptions(argc, argv);
         if (avatarOptions.checkRoadHost) {
             // Exercise the same cold installation in a hidden window, before starting any world streams.
-            VulkanEngineView view(avatarOptions.avatar, avatarOptions.clothSkirt,
+            VulkanView view(avatarOptions.avatar, avatarOptions.clothSkirt,
                 resources / "engines" / "canal-launch.xml", true);
             const auto truck = view.baselineFrame();
             if (!truck.predictive || truck.roadSim_s != 0 ||
@@ -816,11 +818,12 @@ int main(int argc, char** argv) {
         // Chart and current workers belong to the view. Join them and the
         // terrain streams, before draining the shared disk cache.
         world::TerrainCache terrainCache;
-        auto engineView = std::make_unique<VulkanEngineView>(avatarOptions.avatar, avatarOptions.clothSkirt,
+        auto simulatorView = std::make_unique<VulkanView>(avatarOptions.avatar, avatarOptions.clothSkirt,
             resources / "engines" / "canal-launch.xml", baseline,
             !avatarOptions.standOnly,avatarOptions.visibleBenchmark);
-        if (avatarOptions.liveEntry) engineView->testLiveTruckEntry(avatarOptions.checkRecovery);
-        engineView->setChartSource([&terrainCache](auto k,auto& out) {
+        if (!baseline && !avatarOptions.liveEntry) simulatorView->openDeliveries(userData / "deliveries.json");
+        if (avatarOptions.liveEntry) simulatorView->testLiveTruckEntry(avatarOptions.checkRecovery);
+        simulatorView->setChartSource([&terrainCache](auto k,auto& out) {
             try {
                 if(downloadVectorTile(k,out)) return true;
             } catch(const std::exception&) { /* catalog unavailable */ }
@@ -831,7 +834,7 @@ int main(int argc, char** argv) {
         gui.placeSearch.fetch = downloadWorldData;
         std::string destination;
         world::WeatherService weather;
-        weather.start(engineView->workshopLocation(), downloadWorldData, std::chrono::minutes(10),
+        weather.start(simulatorView->workshopLocation(), downloadWorldData, std::chrono::minutes(10),
                       world::TerrainCache::directory());
         world::ElevationStream elevationTiles([](auto k,auto& out,std::stop_token stop){return loadElevation(k,out,nullptr,stop);},
             world::StreamPolicy{}.maxVisibleTiles+1,4,
@@ -843,7 +846,7 @@ int main(int argc, char** argv) {
             std::string bytes;
             if(!downloadLimited(world::terrariumElevationTileUrl(key),bytes,2*1024*1024,stop) ||
                stop.stop_requested()) return false;
-            const auto dem=VulkanEngineView::decodeElevationTile(key,bytes);
+            const auto dem=VulkanView::decodeElevationTile(key,bytes);
             if(!dem.valid()) return false;
             bytes.clear();
             world::MapData map;
@@ -905,7 +908,7 @@ int main(int argc, char** argv) {
         std::unique_ptr<world::residency::ArrivalWindow> arrivalWindow;
         // Stream the actual waterfront during the main menu as well as play.
         const auto streamTerrain = [&] {
-            const auto view=engineView->streamingView();
+            const auto view=simulatorView->streamingView();
             const auto eye=view.separateArrival ? view.center : view.preloadCamera.eye;
             const auto ahead=view.ahead;
             const double terrainDistance_m=view.distance_m;
@@ -963,7 +966,7 @@ int main(int argc, char** argv) {
                 } else globe.request(aerialKeys);
                 for(auto& [key,data]:globe.collect(aerialKeys))
                     aerial[world::AerialTile::slot(key)]=std::move(data);
-                engineView->setAerialWindow(aerial);
+                simulatorView->setAerialWindow(aerial);
             }
             const double localRadius = tilePlanner.settings().localRadius_m;
             auto visibleTerrain = space ? std::vector<world::TileKey>{} :
@@ -977,15 +980,15 @@ int main(int argc, char** argv) {
                 auto active=visibleTerrain;
                 world::residency::includeFine(active,elevationTiles);
                 // Keep the dock datum available even if the player flies away immediately.
-                if(!space && !engineView->terrainCalibrated()) {
-                    const auto dock=world::tileFor(engineView->terrainOrigin(),tilePlanner.settings().localZoom);
+                if(!space && !simulatorView->terrainCalibrated()) {
+                    const auto dock=world::tileFor(simulatorView->terrainOrigin(),tilePlanner.settings().localZoom);
                     if(std::ranges::find(active,dock)==active.end())
                         active.insert(active.begin()+std::min<size_t>(2,active.size()),dock);
                 }
                 elevationKeys=std::move(active);
                 // The observer's z15 key is the renderer's UV origin, not
                 // necessarily the tile most likely to arrive before we pass.
-                engineView->evictTerrainTiles(elevationKeys);
+                simulatorView->evictTerrainTiles(elevationKeys);
                 auto priority=elevationKeys;
                 if(fast) world::residency::prioritize(priority,transit.elevation);
                 else if(priority.size()>2) {
@@ -997,7 +1000,7 @@ int main(int argc, char** argv) {
             }
             auto readyElevations=elevationTiles.collect(elevationKeys);
             for(auto& [key,data]:readyElevations)
-                engineView->setElevationTile(std::move(data.decoded));
+                simulatorView->setElevationTile(std::move(data.decoded));
             bool routesChanged=false;
             if(replan || routeLimitsChanged || !readyElevations.empty()) {
                 routeLimitsChanged=false;
@@ -1047,7 +1050,7 @@ int main(int argc, char** argv) {
             }
             for(auto& [key,tile]:depths.collect(depthKeys))
                 depthWindow[world::DepthTile::slot(key)]=std::move(tile);
-            engineView->setDepthWindow(depthWindow);
+            simulatorView->setDepthWindow(depthWindow);
             auto readyMaps=maps.collect(mapKeys);
             for (auto& [key,loaded] : readyMaps) {
                 auto& tile=loaded.decoded;
@@ -1073,16 +1076,16 @@ int main(int argc, char** argv) {
                 for(auto& [key,tile]:outlines.collect(skylineKeys))
                     world::footprintSlot(skyline,key)=std::move(tile);
             }
-            engineView->setMapWindow(mapWindow,buildingWindow,horizonWindow,skyline);
+            simulatorView->setMapWindow(mapWindow,buildingWindow,horizonWindow,skyline);
             if(arrivalWindow) {
                 preload.collect(*arrivalWindow,elevationTiles,maps,depths,outlines);
-                engineView->setArrivalWindow(preloadId,preload.heights,*arrivalWindow);
+                simulatorView->setArrivalWindow(preloadId,preload.heights,*arrivalWindow);
             }
             // Only transfer immutable handles here, including during play.
-            const bool menu = engineView->inMainMenu();
+            const bool menu = simulatorView->inMainMenu();
             if(view.destination) {
                 if(auto height=preload.elevation(*view.destination,elevationTiles))
-                    engineView->destinationElevation(*height);
+                    simulatorView->destinationElevation(*height);
             }
             // A stationary, complete window needs no per-frame cache work.
             // The one-second retry covers motion within the same tile plan
@@ -1090,14 +1093,14 @@ int main(int argc, char** argv) {
             if(replan || retry || !readyMaps.empty() || !readyElevations.empty())
                 terrainCache.publish(elevationKeys,eye,terrainDistance_m,{},elevationTiles,maps);
             if (menu) {
-                engineView->setMapPreload(elevationTiles.deliveredCount() + maps.deliveredCount() + depths.deliveredCount(),
+                simulatorView->setMapPreload(elevationTiles.deliveredCount() + maps.deliveredCount() + depths.deliveredCount(),
                                          elevationKeys.size() + mapKeys.size() + depthKeys.size());
             }
-            engineView->setTerrainLod(space ? 4 : 0);
+            simulatorView->setTerrainLod(space ? 4 : 0);
         };
         streamTerrain();
         auto& workshopPower = active.power;
-        engineView->restoreReceiver(preferences.powered,workshopPower,preferences.tuning);
+        simulatorView->restoreReceiver(preferences.powered,workshopPower,preferences.tuning);
         std::array<std::unique_ptr<workshops::Stand>,world::workshopLocations.size()> parked;
         const auto radioPath = [&](std::size_t site) {
             return config / ("radio-" + std::string(world::workshopLocation(site).id) + ".cfg");
@@ -1133,7 +1136,7 @@ int main(int argc, char** argv) {
         std::jthread retiringAirflow;
         const auto saveAudio = [&] {
             if (baseline) return true;
-            const auto site = engineView->workshopLocationIndex();
+            const auto site = simulatorView->workshopLocationIndex();
             if (!site) return preferences.save(preferencesPath);
             // The startup file always contains the home receiver, even when
             // quitting abroad. Mixer preferences apply at every workshop.
@@ -1145,21 +1148,21 @@ int main(int argc, char** argv) {
         engine.setWorkshopRadio(radioOn);
         engine.setWorkshopPower(workshopPower);
         {
-            auto preview = engine.getEngineSceneState(profile.exhaustPipes, profile.tailpipes, false);
+            auto preview = engine.getSceneState(profile.exhaustPipes, profile.tailpipes, false);
             preview.model = profile.model;
-            const EngineDashboardData menu;
+            const DashboardData menu;
             auto previousMenuFrame = std::chrono::steady_clock::now();
-            while (engineView->inMainMenu() && engineView->isOpen()) {
+            while (simulatorView->inMainMenu() && simulatorView->isOpen()) {
                 streamTerrain();
                 // Terrain and water blends use frame time even before the
                 // simulation starts, just as they do in the pause menu.
                 const auto now = std::chrono::steady_clock::now();
                 const float elapsed = std::chrono::duration<float>(now - previousMenuFrame).count();
                 previousMenuFrame = now;
-                engineView->readControls(gui, 0, false, elapsed);
-                if (engineView->inMainMenu() && engineView->isOpen()) engineView->draw(preview, gui, menu);
+                simulatorView->readControls(gui, 0, false, elapsed);
+                if (simulatorView->inMainMenu() && simulatorView->isOpen()) simulatorView->draw(preview, gui, menu);
             }
-            if (!engineView->isOpen()) return 0;
+            if (!simulatorView->isOpen()) return 0;
         }
         std::filesystem::path currentAvatar;
         {
@@ -1200,7 +1203,7 @@ int main(int argc, char** argv) {
         auto& radioLocation = preferences.location;
         auto& muted = preferences.muted;
         {
-            const auto location = engineView->workshopLocation();
+            const auto location = simulatorView->workshopLocation();
             radioLocation = {location.latitude_deg, location.longitude_deg};
         }
         double flowStartTime_s = 0;
@@ -1208,7 +1211,7 @@ int main(int argc, char** argv) {
         double flowStartFuel_kg = 0;
         float carburettorFlow_kg_s = 0;
         float fuelFlow_kg_s = 0;
-        EngineDashboardData data;
+        DashboardData data;
         data.exhaustPressureSamplePeriod_s = samplePeriod_s;
         data.manifoldPressure_kPa = data.exhaustTemperature_K = std::numeric_limits<float>::quiet_NaN();
         auto previousFrame = std::chrono::steady_clock::now();
@@ -1234,18 +1237,18 @@ int main(int argc, char** argv) {
         if(avatarOptions.measureLive || avatarOptions.liveEntry)
             std::puts("live,wall_s,frame_id,deadline_miss,queue_ms,min_queue_ms,starvations,input_dispatch_ms,detail,"
                       "stand_tick_us,stand_scaled_steps,stand_changes,vehicle_bridged_samples");
-        while (engineView->isOpen()) {
+        while (simulatorView->isOpen()) {
             const auto now = std::chrono::steady_clock::now();
             const float frameTime_s = std::chrono::duration<float>(now - previousFrame).count();
             previousFrame = now;
             const double frameSimulation_s = engine.getSimulatedTime_s();
-            const bool wasInMenu = engineView->inMainMenu();
-            const auto deliveries=engineView->deliveryGeneration();
-            const bool wasGuided=engineView->guidedFlight();
-            auto input = engineView->readControls(gui, engine.getMagnetoCount(),
+            const bool wasInMenu = simulatorView->inMainMenu();
+            const auto deliveries=simulatorView->deliveryGeneration();
+            const bool wasGuided=simulatorView->guidedFlight();
+            auto input = simulatorView->readControls(gui, engine.getMagnetoCount(),
                                                   engine.getCoolantState().has_value(), frameTime_s);
-            if (!engineView->isOpen()) break;
-            const bool inMenu = engineView->inMainMenu();
+            if (!simulatorView->isOpen()) break;
+            const bool inMenu = simulatorView->inMainMenu();
             if (!wasInMenu && inMenu) {
                 resumeAfterMenu = !paused && !failed;
                 input.togglePause = resumeAfterMenu;
@@ -1257,30 +1260,30 @@ int main(int argc, char** argv) {
             // controls (camera, avatar, sound, radio); the test owns its air sample.
             if (capture.active()) input.atmosphere.reset();
             if (input.atmosphere) air = *input.atmosphere;
-            if (input.planetViewToggle) engineView->togglePlanetOverview();
-            if (input.useRealTime || input.localTime) engineView->setLocalTime(input.localTime);
-            const auto current=engineView->workshopLocationIndex();
-            if(wasGuided && !engineView->guidedFlight()) destination.clear();
+            if (input.planetViewToggle) simulatorView->togglePlanetOverview();
+            if (input.useRealTime || input.localTime) simulatorView->setLocalTime(input.localTime);
+            const auto current=simulatorView->workshopLocationIndex();
+            if(wasGuided && !simulatorView->guidedFlight()) destination.clear();
             std::optional<std::size_t> arrived;
             if (input.flyTo) {
                 requestedStand.reset();
-                engineView->flyTo(input.flyTo->location);
+                simulatorView->flyTo(input.flyTo->location);
                 destination = input.flyTo->name;
             } else if(input.workshopLocationChange || input.returnToWorkshop) {
                 const auto index=world::workshopDestination(current,input.workshopLocationChange);
-                if(index==current && !engineView->planetOverview() && !engineView->standInBackground())
-                    engineView->teleportWorkshop(current);
+                if(index==current && !simulatorView->planetOverview() && !simulatorView->standInBackground())
+                    simulatorView->teleportWorkshop(current);
                 else {
                     const auto& site=world::workshopLocation(index);
                     if(index!=current) requestedStand=index;
                     else requestedStand.reset();
-                    engineView->flyTo(site.coordinate,index);
+                    simulatorView->flyTo(site.coordinate,index);
                     destination=site.name;
                 }
-            } else arrived=engineView->advanceFlight(frameTime_s);
+            } else arrived=simulatorView->advanceFlight(frameTime_s);
             // Keep at most one preparation in flight. Discard stale work only
             // when ready, since destroying a running async future would block input.
-            if(!engineView->guidedFlight() && !arrived) requestedStand.reset();
+            if(!simulatorView->guidedFlight() && !arrived) requestedStand.reset();
             if(preparation.valid() && requestedStand!=preparing && arrived!=preparing &&
                preparation.wait_for(std::chrono::seconds(0))==std::future_status::ready)
                 preparation={};
@@ -1294,7 +1297,7 @@ int main(int argc, char** argv) {
             }
             // Only a presented arrival may transfer the stand, even if a menu
             // selection was replaced or cancelled during the approach.
-            if(arrived && *arrived==current) engineView->teleportWorkshop(current);
+            if(arrived && *arrived==current) simulatorView->teleportWorkshop(current);
             else if(arrived) try {
                 const auto next=*arrived;
                 // Validate the new stand before leaving the old one.
@@ -1307,7 +1310,7 @@ int main(int argc, char** argv) {
                 active.drawing = gui.drawing();
                 active.radio = workshops::Radio::from(preferences);
                 if (savePending) savePending = !saveAudio();
-                engineView->teleportWorkshop(next);
+                simulatorView->teleportWorkshop(next);
                 // Never move an engine while a worker can still read it.
                 audio.stop();
                 if (!stopEngine(engine).empty()) failed=true;
@@ -1325,7 +1328,7 @@ int main(int argc, char** argv) {
                 engine.setPropellerAirflowCoupling(airflow->getCoupling());
                 active.radio.apply(preferences);
                 radioOn=preferences.powered;
-                engineView->restoreReceiver(radioOn,workshopPower,preferences.tuning);
+                simulatorView->restoreReceiver(radioOn,workshopPower,preferences.tuning);
                 engine.setWorkshopRadio(radioOn);
                 engine.setWorkshopPower(workshopPower);
                 engine.setAtmosphere(air);
@@ -1335,7 +1338,7 @@ int main(int argc, char** argv) {
                 audioRate.settle();
                 gui.restoreDrawing(profile.name,active.drawing);
                 gui.clearHistory();
-                engineView->restoreSelection(editor.relocate(*engine.getEngineLayout()));
+                simulatorView->restoreSelection(editor.relocate(*engine.getEngineLayout()));
                 starterSwitch=0;
                 overspeed=false;
                 overspeedRPM=0;
@@ -1344,17 +1347,17 @@ int main(int argc, char** argv) {
                 flowStartFuel_kg=engine.getTotalFuelConsumed_kg();
                 carburettorFlow_kg_s=fuelFlow_kg_s=0;
                 data.manifoldPressure_kPa=data.exhaustTemperature_K=std::numeric_limits<float>::quiet_NaN();
-                status=engineView->workshopLocationName()+" / "+profile.name;
+                status=simulatorView->workshopLocationName()+" / "+profile.name;
             } catch (const std::exception& error) {
                 destination.clear();
                 status=std::string("Workshop transfer failed: ")+error.what();
-                engineView->showTravelError(status);
+                simulatorView->showTravelError(status);
             }
-            if (!engineView->remoteFlight() && !engineView->guidedFlight()) destination.clear();
+            if (!simulatorView->remoteFlight() && !simulatorView->guidedFlight()) destination.clear();
             // A guided flight can rebase during input without discarding any geographic data.
-            if (deliveries!=engineView->deliveryGeneration()) {
-                weather.setLocation(engineView->terrainCenter());
-                engineView->setWeather({});
+            if (deliveries!=simulatorView->deliveryGeneration()) {
+                weather.setLocation(simulatorView->terrainCenter());
+                simulatorView->setWeather({});
                 elevationTiles.resetDelivery();
                 maps.resetDelivery();
                 outlines.resetDelivery();
@@ -1367,15 +1370,15 @@ int main(int argc, char** argv) {
                 previousVisibleTerrain.clear();
                 planned=false;
             }
-            weather.follow(engineView->terrainCenter());
-            const auto workshopListener = engineView->audioListener();
+            weather.follow(simulatorView->terrainCenter());
+            const auto workshopListener = simulatorView->audioListener();
             audio.setListener(workshopListener);
-            const auto listener = engineView->vehicleListener(workshopListener);
+            const auto listener = simulatorView->vehicleListener(workshopListener);
             audio.setLiveContinuity(interactiveAudio && !paused && !failed && !inMenu,
-                                    engineView->standInBackground());
+                                    simulatorView->standInBackground());
             const auto weatherNow = weather.sample();
             if (weatherNow.valid) {
-                engineView->setWeather(weatherNow);
+                simulatorView->setWeather(weatherNow);
                 air = weatherNow.atmosphere();
                 engine.setAtmosphere(air);
                 airflow->setAtmosphere(air);
@@ -1393,7 +1396,7 @@ int main(int argc, char** argv) {
             if (input.startProfile && paused && !failed) input.togglePause = true;
 
             const auto chooseFile = [&](bool save) {
-                return engineView->chooseEngineFile(save);
+                return simulatorView->chooseEngineFile(save);
             };
             if (input.saveEngine) {
                 try {
@@ -1528,7 +1531,7 @@ int main(int argc, char** argv) {
                     fitted.layout = *engine.getEngineLayout();
                     fitted.mixture = engine.getMixture();
                     propeller_controls::capture(engine,fitted);
-                    engineView->fitBoat(fitted);
+                    simulatorView->fitBoat(fitted);
                     status = "Fitted to launch: " + fitted.name;
                 }
             } catch (const std::exception& error) {
@@ -1542,7 +1545,7 @@ int main(int argc, char** argv) {
                     drawing.emplace(engine_document::loadDrawing(*file,input.inspectEngine));
                     if (auto* measured = std::get_if<engine_document::MeasuredAssembly>(&*drawing)) {
                         const bool resume = !paused && !failed;
-                        engineView->inspect(std::move(*measured), resume);
+                        simulatorView->inspect(std::move(*measured), resume);
                         input.togglePause = resume;
                         file.reset();  // Leave the engine, drawing and its undo stack intact.
                     }
@@ -1610,7 +1613,7 @@ int main(int argc, char** argv) {
             std::optional<engine_editor::DeleteEdit> deletion;
             if (input.deleteSelection && !input.schematicSelection && !input.toolboxEdit && !input.editorStep
                     && !input.reset && !input.engineChange) {
-                editor.follow(*engine.getEngineLayout(), engineView->getSelection());
+                editor.follow(*engine.getEngineLayout(), simulatorView->getSelection());
                 deletion = editor.deletion();
                 if (!deletion) status = "Select a component to delete";
             }
@@ -1669,7 +1672,7 @@ int main(int argc, char** argv) {
             data.canRedo = history.target(1) != nullptr;
             data.incomplete = engine.getEngineLayout()->incomplete;
             if (restoreLayout || layoutEdit || input.toolboxEdit || deletion || rebuild || input.reset || input.engineChange != 0) {
-                engineView->restoreSelection(editor.relocate(*engine.getEngineLayout()));
+                simulatorView->restoreSelection(editor.relocate(*engine.getEngineLayout()));
             }
             if (input.avatarChange != 0) {
                 const auto avatars = findAvatars(avatarOptions.avatar);
@@ -1685,8 +1688,8 @@ int main(int argc, char** argv) {
                                                         + count) % count;
                     const auto next = avatars.begin() + index;
                     currentAvatar = *next;   // a model that fails to load is skipped next time
-                    if (const auto error = engineView->loadAvatar(*next); error.empty()) {
-                        status = "Avatar: " + displayName(engineView->getAvatarName(), *next);
+                    if (const auto error = simulatorView->loadAvatar(*next); error.empty()) {
+                        status = "Avatar: " + displayName(simulatorView->getAvatarName(), *next);
                     } else {
                         status = "Avatar " + next->filename().string() + ": " + error;
                     }
@@ -1707,7 +1710,7 @@ int main(int argc, char** argv) {
                 || input.toggleAllMagnetos || input.toggleGovernor || input.toggleSupercharger
                 || input.toggleSuperchargerGear || input.toggleSlowCrank || input.starterSwitch != starterSwitch
                 || input.toggleTipVortexSound || input.togglePropwashSound || input.toggleMute
-                || input.supplyControl == EngineControlInput::SupplyControl::lamp;
+                || input.supplyControl == ControlInput::SupplyControl::lamp;
             try {
                 applyControls(engine, input, starterSwitch, profile);
             } catch (const std::exception& error) {
@@ -1881,16 +1884,16 @@ int main(int argc, char** argv) {
             data.audio.sampleRate_kHz = float(audioSampleRates_Hz[audioRate.getLevel()] / 1000);
             data.audio.sampleRateReduced = audioRate.isReduced();
             {
-                const auto location = engineView->terrainCenter();
-                const auto sun = engineView->solarPosition();
-                data.world.location = engineView->remoteFlight() ? (destination.empty() ? "Free flight" : destination)
-                                                                 : engineView->workshopLocationName();
+                const auto location = simulatorView->terrainCenter();
+                const auto sun = simulatorView->solarPosition();
+                data.world.location = simulatorView->remoteFlight() ? (destination.empty() ? "Free flight" : destination)
+                                                                 : simulatorView->workshopLocationName();
                 data.world.latitude = location.latitude_deg;
                 data.world.longitude = location.longitude_deg;
-                data.world.clock = engineView->localTime();
+                data.world.clock = simulatorView->localTime();
                 data.world.solarElevation_deg = float(sun.elevation_deg);
-                data.world.locationIndex = engineView->workshopLocationIndex();
-                data.world.locationCount = engineView->workshopLocationCount();
+                data.world.locationIndex = simulatorView->workshopLocationIndex();
+                data.world.locationCount = simulatorView->workshopLocationCount();
                 const auto weatherNow = weather.sample();
                 data.world.weatherStatus = weather.status();
                 data.world.weatherValid = weatherNow.valid;
@@ -1905,8 +1908,8 @@ int main(int argc, char** argv) {
                     data.world.snowfall_mm_h = weatherNow.snowfall_mm_h;
                     data.world.weatherValid = true;
                 }
-                data.world.planetOverview = engineView->planetOverview();
-                data.world.freeCamera = engineView->inFreeCamera();
+                data.world.planetOverview = simulatorView->planetOverview();
+                data.world.freeCamera = simulatorView->inFreeCamera();
             }
             data.starterSwitch = starterSwitch;
             data.overspeed = overspeed;
@@ -1937,10 +1940,10 @@ int main(int argc, char** argv) {
             }
             data.electrics.reset();
             data.instrumentBusPowered = true;
-            if (radioOn != engineView->isRadioOn() || workshopPower != engineView->workshopPower()) {
-                workshopPower = engineView->workshopPower();
-                if (!muted && radioOn != engineView->isRadioOn()) audio.switchClick(paused || failed);
-                radioOn = engineView->isRadioOn();
+            if (radioOn != simulatorView->isRadioOn() || workshopPower != simulatorView->workshopPower()) {
+                workshopPower = simulatorView->workshopPower();
+                if (!muted && radioOn != simulatorView->isRadioOn()) audio.switchClick(paused || failed);
+                radioOn = simulatorView->isRadioOn();
                 engine.setWorkshopRadio(radioOn);
                 engine.setWorkshopPower(workshopPower);
             }
@@ -1994,39 +1997,39 @@ int main(int argc, char** argv) {
             }
             data.exhaustPressureWave_kPa = audio.getRecentSamples();
             data.status = status;
-            engineView->setRadioReception(radioSupply, radio.message(), liveRadio, radio.directory(radioLocation));
-            preferences.tuning = engineView->radioTuning();
-            radio.update(radioOn, !engineView->inMainMenu(), engineView->getRadioFrequency_kHz(), radioSupply,
-                         workshopPower.volume*listener.radioReach(), listener, ambience * ambience, engineView->speechCue(),
-                         liveRadio, engineView->isRadioFM(), radioLocation, engineView->launchSound(),
-                         engineView->tireSounds(),engineView->winchSound(listener),engineView->splashSounds(listener),
-                         engineView->trafficSounds(listener));
-            if (input.viewSettings) engineView->setSettings(*input.viewSettings);
-            data.viewSettings = engineView->getSettings();
-            data.viewRanges = engineView->getRanges();
-            auto viewScene = engine.getEngineSceneState(profile.exhaustPipes, profile.tailpipes, true);
+            simulatorView->setRadioReception(radioSupply, radio.message(), liveRadio, radio.directory(radioLocation));
+            preferences.tuning = simulatorView->radioTuning();
+            radio.update(radioOn, !simulatorView->inMainMenu(), simulatorView->getRadioFrequency_kHz(), radioSupply,
+                         workshopPower.volume*listener.radioReach(), listener, ambience * ambience, simulatorView->speechCue(),
+                         liveRadio, simulatorView->isRadioFM(), radioLocation, simulatorView->launchSound(),
+                         simulatorView->tireSounds(),simulatorView->winchSound(listener),simulatorView->splashSounds(listener),
+                         simulatorView->trafficSounds(listener));
+            if (input.viewSettings) simulatorView->setSettings(*input.viewSettings);
+            data.viewSettings = simulatorView->getSettings();
+            data.viewRanges = simulatorView->getRanges();
+            auto viewScene = engine.getSceneState(profile.exhaustPipes, profile.tailpipes, true);
             viewScene.model = profile.model;
             if (input.schematicSelection && !input.engineChange && !input.reset) {
-                engineView->selectPart(*viewScene.layout, *input.schematicSelection);
+                simulatorView->selectPart(*viewScene.layout, *input.schematicSelection);
             }
-            editor.follow(*viewScene.layout, engineView->getSelection());
+            editor.follow(*viewScene.layout, simulatorView->getSelection());
             data.editor = editor.read(engine, &viewScene);
             data.schematicScene = &viewScene;
-            data.editorSelection = engineView->getSelection();
-            data.avatarName = engineView->getAvatarName().empty() ? std::string("PROCEDURAL ENGINEER")
-                              : displayName(engineView->getAvatarName(), currentAvatar);
+            data.editorSelection = simulatorView->getSelection();
+            data.avatarName = simulatorView->getAvatarName().empty() ? std::string("PROCEDURAL ENGINEER")
+                              : displayName(simulatorView->getAvatarName(), currentAvatar);
             gui.update(data, frameTime_s);
             scenePlayback.present(viewScene,frameSimulation_s);
-            engineView->draw(viewScene, gui, data, airflow.get());
+            simulatorView->draw(viewScene, gui, data, airflow.get());
             data.schematicScene = nullptr;
             if (baseline) {
                 const double wall = std::chrono::duration<double>(now-baselineStart).count();
                 const auto stand = engine.workerTiming();
                 const double sampleWall = std::chrono::duration<double>(
                     std::chrono::steady_clock::now()-baselineStart).count();
-                const auto road = engineView->baselineFrame();
+                const auto road = simulatorView->baselineFrame();
                 if((avatarOptions.checkRecovery || hangarTest || inspectRoutes) &&
-                   !road.driving && engineView->presentedFrames()==1) {
+                   !road.driving && simulatorView->presentedFrames()==1) {
                     // Run the full scripted route even when the first draw compiles shaders.
                     std::fprintf(stderr,"[%s] first frame %.3f s\n",hangarTest?"exit":inspectRoutes?"routes":"recovery",sampleWall);
                     previousFrame=baselineStart=std::chrono::steady_clock::now();
@@ -2036,7 +2039,7 @@ int main(int argc, char** argv) {
                     // Preserve all startup rows and their frame IDs. Only the
                     // camera script and the two sample windows shift together.
                     if(waitForTraffic && !comparisonStart) {
-                        engineView->resetComparisonCameraClock();
+                        simulatorView->resetComparisonCameraClock();
                         if(road.traffic>=750) {
                             comparisonStart=wall;
                             std::fprintf(stderr,"[comparison-start] %.6f traffic=%zu\n",wall,road.traffic);
@@ -2083,7 +2086,7 @@ int main(int argc, char** argv) {
                 recoveringFromStall=false;
                 if(avatarOptions.measureLive || avatarOptions.liveEntry) {
                     std::printf("live,%.6f,%llu,%d,%.3f,%.3f,%llu,%.3f,%.3f,%d,%llu,%llu,%llu\n",sampleWall,
-                        static_cast<unsigned long long>(engineView->presentedFrames()),int(frameTime_s>1./60),
+                        static_cast<unsigned long long>(simulatorView->presentedFrames()),int(frameTime_s>1./60),
                         audio.queuedMilliseconds(),audio.takeMinimumQueue(),
                         static_cast<unsigned long long>(audio.starvationEvents()),road.inputAge_ms,road.detail,
                         stand.tick_us,static_cast<unsigned long long>(stand.scaledSteps),
@@ -2156,4 +2159,10 @@ int main(int argc, char** argv) {
         return 1;
     }
     return 0;
+}
+
+} // namespace SimulatorSandbox
+
+int main(int argc, char** argv) {
+    return SimulatorSandbox::run(argc, argv);
 }

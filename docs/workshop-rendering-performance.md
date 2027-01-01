@@ -2,6 +2,96 @@
 
 **Status** Open. The workshop optimisations and their benchmarks survive the rollback of unified pathway generation. Historical measurements below include retired generator modes. The 60 presented FPS requirement remains in force.
 
+## Budapest delivery, 1 January 2027
+
+These are short interactive Release measurements at native 1920 × 1080 fullscreen on the RTX 3050 Ti Laptop GPU. Each run used a copy of the active delivery, the default adaptive range and `--debug-fps`. The test saves ended with the crate at its saved site and no carrier. Performance with a crate on the moving truck remains unverified.
+
+Wait for the district publication before entering the workshop. Leave the engine in its initial X-ray view, cycle four stations with F for the Jobs board, and use T from the engine station for the truck. Allow each camera to settle before timing it. Each stationary sample below covers about 8.6 seconds of complete reporting intervals. Rates use presented frames divided by elapsed time.
+
+| View | Original FPS | After route culling and workshop changes | Original shadow time | New shadow time |
+| --- | ---: | ---: | ---: | ---: |
+| Engine | 23.1 | 63.4 | 28.25 ms | 4.40 ms |
+| Jobs board | 23.4 | 60.7 | 28.22 ms | 4.49 ms |
+| Parked T4 | 43.5 | 82.9 | 10.30 ms | 3.81 ms |
+
+The renderer submitted the whole uploaded road district to both camera depth ranges, the sun cascades and each local shadow face. The nearby launch lantern alone uses six faces. Grouping consecutive triangles and instances on the upload worker allows each view to skip geometry outside its own clip planes. This preserves triangle order and coverage layers and leaves wheel contacts unchanged. With only this change, the scene averaged 47.8 FPS and spent 14.9 ms on CPU scene preparation.
+
+The workshop now prepares the lamp, machinery, hangar services, character and vehicles concurrently. The engine view spent 9.8 ms on CPU scene preparation in the repeat. In `[scene-ms]`, machinery now includes the wait for the lamp and engine and the cost of combining the meshes. Vulkan waits for the character immediately before uploading it. A large opaque vertex copy can overlap other frame preparation. Use total frame time when comparing versions because the worker times overlap.
+
+### Driving and frame time spikes
+
+The first drive after those changes averaged 68.2 FPS over 16.7 seconds up to 28 km/h. A repeat with staging capacity reserved from the previous slice averaged 69.8 FPS. All four half-second intervals below 60 FPS on that repeat included a 49–51 MB road buffer refresh. The worker runs asynchronously, so its elapsed time does not measure a stall on the render thread.
+
+The final drive reused one retired Vulkan buffer for nine of ten large refreshes. The route and speed differed from the earlier drives. Intervals reporting at least 1 km/h averaged 65.0 FPS. Those at 40–49.5 km/h averaged 55.3 FPS, with a worst frame of 170 ms. At the higher speeds the truck simulation often took 6–8 ms per frame and scenery selection and upload took another 1–3 ms. These measurements do not identify the cause of the single longest frame. A sustained 60 FPS floor remains open.
+
+The separate 32-second `--engine-road-live --debug-fps` run went from 74.7 to 80.1 FPS overall, with zero reported audio underruns. This benchmark starts before road publication, runs at lower speeds and skips loading the delivery save.
+
+### Shared scenery scheduler and smaller curve jobs
+
+The following 32-second Release runs used the isolated road profile above, with solver tracing disabled. Each includes startup and the benchmark's deliberate stall. The first 6 seconds are excluded only from the last two columns. CPU scenery time covers selection, uploads and falling leaves. GPU time sums the six logged GPU intervals.
+
+| Run | Overall FPS | 95th percentile frame | Frames over 16.67 ms | Mean GPU | Mean scenery CPU | 99th percentile scenery CPU | FPS from 6–32 s | Mean scenery CPU from 6–32 s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before this change | 80.1 | 22.33 ms | 10.0% | 6.64 ms | 0.425 ms | 9.59 ms | 85.5 | 0.458 ms |
+| Separate workers and incremental updates | 67.1 | 23.49 ms | 20.0% | 9.96 ms | 0.400 ms | 6.01 ms | 70.6 | 0.438 ms |
+| Repeat | 69.8 | 21.29 ms | 16.7% | 9.82 ms | 0.372 ms | 6.10 ms | 73.1 | 0.406 ms |
+
+Heavy scenery updates became cheaper. They also occurred more often. From 6–32 seconds, 111 frames originally spent over 1 ms on scenery, averaging 8.82 ms on those frames. The final runs had 144 and 135 such frames at 5.05 and 5.53 ms respectively.
+
+Overall throughput fell. The far GPU pass increased from 1.54 ms to 3.33–3.34 ms on average, the largest measured GPU change. Those runs used live weather. The cloud test below reproduced a change of this size with the same scheduler. Both final runs reported zero audio underruns. Peak speed was below 15 km/h. These runs do not establish a sustained 60 FPS floor or performance on a fast delivery.
+
+District publication occurred at 30.17 seconds before the change and at 24.94 seconds in the first final run. The repeat had no district publication within 32 seconds. This event includes decoding, fitting, geometry and upload. The timing varies with streamed inputs and does not isolate curve job latency. The split paint test separately verifies the four child jobs and compares every stroke and spatial bin with the unsplit source.
+
+### Distant scenery and cloud cost
+
+The road test used a temporary diagnostic build at 1920 × 1080 on the RTX 3050 Ti Laptop GPU. Each 128-frame cycle requested 32 frames of clear sky, 64 frames at 1% low cloud and 32 more clear frames. Middle and high cover stayed at zero. The test excluded the first 512 frames, incomplete cycles and two frames at either end of each 32-frame block. GPU time sums the six timestamp intervals. The comparison within a run isolates cloud cover better than comparing drives with live weather.
+
+The warmed runs share 13 complete cycles after warm-up, giving 728 samples per condition per build. Small differences between builds can also reflect streamed scenery and how soon a district publishes.
+
+| Renderer | Clear far pass | Far pass at 1% | Clear total GPU | Total GPU at 1% |
+| --- | ---: | ---: | ---: | ---: |
+| Shared scheduler before the far pass change | 1.589 ms | 3.610 ms | 7.652 ms | 10.801 ms |
+| Terrain and billboards in the far pass | 1.514 ms | 3.456 ms | 6.418 ms | 9.379 ms |
+| Distance-based cloud shadow sampling | 1.551 ms | 2.325 ms | 6.726 ms | 8.528 ms |
+
+With no clouds the shader returns immediately. Even 1% cover enables cloud transmission. Outside the 128 × 128 grid with 8 m spacing, distant fragments trace the light path through cloud layers. The original sun cascades already stopped at 600 m. The controlled result explains how GPU cost could rise while CPU scenery updates got cheaper. It cannot establish the exact weather on every earlier frame.
+
+The far colour pass now draws terrain with mapped water and billboard batches. Terrain paint represents roads and rails beyond the split. The near colour pass keeps mesh detail and receiver shadows. Far terrain and cards keep the same cloud transmission but skip sun and local shadow maps and canopy depth taps. The cloud grid, sampling budget and shadow passes are unchanged.
+
+The unmodified Release executable with the new far pass averaged **81.48 FPS** in a separate 32-second warmed road run. Mean GPU time was 6.37 ms, including 1.49 ms for the far pass. The 95th percentile frame took 19.87 ms and 8.9% of frames exceeded 16.67 ms. From 6–32 seconds it averaged 86.29 FPS with a 17.72 ms 95th percentile. The run peaked at 14.6 km/h, logged zero audio underruns and had no district publication. It does not establish a sustained 60 FPS minimum. The initial cold launch spent 47.7 seconds in the first frame and was excluded from the warmed results.
+
+### Cloud shadow sampling by distance
+
+A low cloud layer used to cost up to eight samples per pixel even on distant hills. The shader now merges shadow samples as the receiver recedes. It keeps the original sampling within 625 m and reaches four samples at 1,375 m. For high light angles the second transition ends at 3,250 m with two samples. Shallow angles retain more samples to cover the longer horizontal path. Sky rays, the single grid and the number of GPU passes remain unchanged.
+
+On the same road test the added far-pass time for 1% cover fell from 1.942 to 0.774 ms (60%). Across all six GPU intervals the added cost fell from 2.961 to 1.802 ms (39%). These figures compare cloudy and clear blocks within each run. They exclude cold pipeline compilation.
+
+A temporary Vulkan compute test compared the new ray integration with the original sampling at 16,384 points on a 140 m grid. It tested clear, 1%, 40%, mixed and overcast skies with a 900 m low cloud base and light direction Z values of 0.14, 0.38 and 0.90 on the Radeon 660M and RTX 3050 Ti Laptop GPU. Rays within 625 m matched the reference. Beyond 3,250 m the largest change in mean transmission was 1.31 percentage points. The largest mean absolute difference across individual points was 5.43 percentage points. Distant shadow edges can shift. The moving camera check below covers the final image.
+
+The separate warmed Release drive averaged 76.26 FPS with a 21.78 ms 95th percentile and 12.0% of frames above 16.67 ms. The far pass averaged 1.49 ms. This drive included a district publication at 27.34 s, which the earlier 81.48 FPS drive did not. The different streaming workloads and live weather limit comparisons of overall FPS. The first cold frame took 47.1 seconds.
+
+### Moving camera cloud shadow check
+
+Cloud shadows stayed visible across terrain and districts with building and vegetation billboards on both sides of the 3,200 m depth split. The sampled frames showed no broad flash, repeated flicker across the scene or missing band of shadow. Small local brightness changes remained visible along the riverbank at low sun.
+
+A temporary capture build used the Release shaders on the RTX 3050 Ti Laptop GPU. The free camera moved back from a fixed point beside the Danube in Budapest, from 500 to 3,500 m. Distances refer to the centre target. Objects elsewhere in the frame cross each threshold at different times. Both runs used 37% low cloud at 1,500 m with fixed drift offset and no upper layers. Simulated local times on 21 June were 06:30 and 12:45, with solar elevations of about 14.5° and 66°.
+
+Each run captured 94 final 1920 × 1080 frames including one-metre steps from 2 m before to 2 m after each threshold. The table gives the largest absolute change in mean brightness between adjacent one-metre samples, using encoded luma on a 0–255 scale over rows 216 through 1,007 to exclude the HUD.
+
+| Target distance | Low sun | High sun |
+| --- | ---: | ---: |
+| 625 m | 0.065 | 0.216 |
+| 1,375 m | 0.014 | 0.022 |
+| 1,875 m | 0.131 | 0.016 |
+| 3,200 m | 0.049 | 0.017 |
+| 3,250 m | 0.004 | 0.009 |
+
+Another 81 captures repeated three crossings in both directions. The largest initial change at 626–627 m coincided with the building billboard count rising from 61,271 to 69,005. After warm-up, the change at that step was at most 0.018. At low sun near 1,875 and 3,200 m, some 24 × 24 pixel patches changed by up to 15 levels. The changes varied between passes. These images do not isolate their cause.
+
+At five fixed distances per angle, the low layer was enabled, disabled and restored while overall cloud cover stayed constant. At 3,251 m, 24.6% of the patches at high sun and 42.1% at low sun were more than ten levels darker with the layer present, averaging the two enabled frames. These comparisons show shading across the view but cannot identify each receiver individually.
+
+The local gallery at `build/play-delivery/perf/cloud-traverse/index.html` groups the 188 moving frames and 30 fixed controls. Repeat captures are in `build/play-delivery/perf/cloud-repeat/`. Synchronous readback and PNG writes slowed the capture build. The FPS overlay during capture cannot measure normal gameplay speed, and sampled frames cannot rule out brief flicker between captures.
+
 ## Baseline
 
 On 28 December 2026, `./tests/Test-HangarExit.ps1 -Build ./build/stable/Release -Visible` ran with audio enabled at local noon in native 1920 × 1080 fullscreen on the RTX 3050 Ti Laptop GPU. The test flew through both doors on each of two laps. It used the existing outdoor generator. Release executable SHA-256 was `5E1232E1D4239F682926DEBB552CB1D22FBBCDF9DEA0B8FCF215ADFCACF903AB`.

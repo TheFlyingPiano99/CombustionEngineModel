@@ -6,6 +6,8 @@
 #include <stdexcept>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 namespace cycle {
 enum class Boundary { valveOpen, valveClose, sparkBegin, sparkEnd, injectionBegin, injectionEnd };
 struct Event {
@@ -96,3 +98,5 @@ public:
     }
 };
 }
+
+} // namespace SimulatorSandbox

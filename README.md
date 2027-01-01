@@ -340,7 +340,7 @@ The V8 starts cold, with ignition and electrics off and the throttle slightly op
 
 The dashboard shows crankshaft RPM, manifold pressure, propeller power, fuel flow, air/fuel ratio, temperatures, and fuel reserve. Switching **INSTRUMENTS** off zeroes only the powered gauges; the tachometer and pressure and temperature gauges remain available. The tachometer has one crankshaft needle and a fixed crank-to-propeller ratio inscription. There is no cockpit gear selector or propeller clutch switch.
 
-Use **Engine**, **Console**, **Desk**, and **Radio** to move between camera positions. The engine camera orbits the geometric centre of the fitted block shell, excluding the stand and bolt-on accessories. From the engine view, you can also click the console, drafting bench, or radio in the scene. **F** cycles through camera positions, including the engineer and flow obstacle when present. Drag the engineer, flow obstacle or smoke rake anywhere in the same 16 m by 12 m area, including ahead of the propeller and behind the engine. Their centres can move 8 m fore or aft and 6 m to either side. Beyond the detailed airflow grid, they use the coarser hangar simulation. The rake keeps the same dimensions and position above the floor across engine changes. Drag empty space to orbit, scroll to zoom, and press **X** for a cutaway. **L** toggles smoke lines, **O** toggles the flow obstacle, and **J** toggles the avatar's cloth skirt when available.
+Use **Engine**, **Console**, **Desk**, and **Radio** to move between camera positions. The engine camera orbits the geometric centre of the fitted block shell, excluding the stand and bolt-on accessories. From the scene, you can also click the console, drafting bench, or radio in the scene. **F** cycles through camera positions, including the engineer and flow obstacle when present. Drag the engineer, flow obstacle or smoke rake anywhere in the same 16 m by 12 m area, including ahead of the propeller and behind the engine. Their centres can move 8 m fore or aft and 6 m to either side. Beyond the detailed airflow grid, they use the coarser hangar simulation. The rake keeps the same dimensions and position above the floor across engine changes. Drag empty space to orbit, scroll to zoom, and press **X** for a cutaway. **L** toggles smoke lines, **O** toggles the flow obstacle, and **J** toggles the avatar's cloth skirt when available.
 
 ### Fluid loss and refilling
 
@@ -745,16 +745,44 @@ See [User files and upgrades](docs/installation.md#user-files-and-upgrades) for 
 
 Use a C++23 compiler and CMake 3.20 or newer. The 3D view requires the Vulkan SDK (`glslc`) and a Vulkan driver with a queue that supports graphics, compute and presentation. CMake fetches pinned versions of GLFW 3.4, stb, RmlUi 6.1, pugixml, Boost.PFR and magic_enum. Windows uses native file dialogs. Steam Linux builds use SDL3 and the desktop portal. Other builds use portable-file-dialogs. On standalone Linux, install Zenity or KDialog for the file picker. Use the [release packaging instructions](docs/releases.md) to move the program with its resources. On Linux, install the X11 and ALSA development headers. The workshop uses dr_libs for WAV and MP3, and stb for Ogg Vorbis, images and font rasterization. Windows uses WinHTTP for live radio and the Windows SDK's WinSQLite3 for terrain caching. Other platforms require libcurl and SQLite3 development headers.
 
-```text
-cmake -S . -B build
-cmake --build build --config Release
-ctest --test-dir build -C Release --output-on-failure
+**SimulatorSandbox** is the CMake project and the root namespace for the simulator. The game target is `PassingThrough` and the window title is **Passing Through**. Code that uses the shared scene includes [render/scene.hpp](src/render/scene.hpp) and names `SimulatorSandbox::Scene`. The Vulkan frontend is [SimulatorSandbox::VulkanView](src/render/vulkan_view.hpp). Types such as `SimulatorSandbox::EngineBlock` describe simulated machinery.
+
+On Windows, run these commands from the repository root in PowerShell. Use a fresh build directory when switching between earlier source revisions and the namespaced API.
+
+```powershell
+$buildDir = 'build/stable'
+cmake -S . -B "$buildDir"
+cmake --build "$buildDir" --config Release
+ctest --test-dir "$buildDir" -C Release --output-on-failure
+.\Start-Predictive.cmd
 ```
 
-The game target is `PassingThrough`. On Windows, run `Start-Predictive.cmd` or point your shortcut to `"build\Release\PassingThrough.exe"`. The launcher prefers the stable build in `build\stable\Release`. The separate `Start-Route-Preview.cmd` expects `build\route-verify\Release\PassingThrough-8.7.3.exe`. On Linux with a single-configuration build, run `"./build/PassingThrough"`.
+For a shortcut, use the absolute path to `build\stable\Release\PassingThrough.exe`. The launcher falls back to `build\Release\PassingThrough.exe`. If you choose a different build directory, launch its executable directly. Run `& ".\build\stable\Release\PassingThrough.exe" --check-install` to verify the matching resources under `build\stable\share\PassingThrough`.
+
+For the separate Windows route preview, build with testing enabled. This creates both `PassingThrough.exe` for tests and `PassingThrough-8.7.3.exe` for the preview launcher.
+
+```powershell
+cmake -S . -B build/route-verify -DBUILD_TESTING=ON -DENGINE_ROUTE_PREVIEW=ON
+cmake --build build/route-verify --config Release --target PassingThrough
+.\Start-Route-Preview.cmd
+```
+
+On Linux with a single-configuration generator, use `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release`, `cmake --build build`, `ctest --test-dir build --output-on-failure`, then `./build/PassingThrough`.
 
 The Vulkan workshop includes the RmlUi instrument panel. Tests cover thermodynamics, gas exchange, engine dynamics, circuit behavior, and scene data.
 
 ## Avatar credits
 
 The default engineer is pixiv's **VRM1_Constraint_Twist_Sample**; **Seed-san** is by VirtualCast, Inc. Both use the [VRM Public License 1.0](https://vrm.dev/licenses/1.0/). **AvatarSample_A** and **AvatarSample_C** are pixiv's VRoid Studio samples, available under [pixiv's sample model conditions](https://vroid.pixiv.help/hc/en-us/articles/4402394424089). You can use **AVATAR** to switch models or drop a `.vrm` file into the 3D window. Check the license before sharing captures with a custom model.
+
+### Delivery contracts
+
+Each hangar board has twelve slots. Both stops are within 3 km by road from the local access point. If coverage is incomplete, slots can remain empty while the road network loads. The quote covers only pickup to destination by the shortest legal road route. The base is 10 Aurelles (Au) per km, adjusted by the sender's constant factor from 0.90 to 1.10. A 2 km trip at 1.05 pays 21.00 Au even if you take a longer route.
+
+Choose **Jobs**, read a notice and accept it. Reopen it with **Tab** to track the shortest road route (red dashes) or resign. The paper map shows **P** at pickup and **D** at the destination. A separate **C** follows a crate off your current vehicle, including on another truck or boat. Pins work without tracking. Gaps in road coverage can temporarily hide the dashes.
+
+Drive the T4 fully into the green pickup box. Stop and press **Space** to set the parking brake. Hold still for half a second and leave room on the bed for a 60 cm wooden crate. The service brake alone won't load it. The paper stays in your inventory until you deliver or resign.
+
+Corner and brake gently. The crate can slide, tip, fall out and float away. To recover it with the T4 or launch, press **B**, select one of its two fittings within 20 m of the rear winch and hold **I** to haul or **O** to pay out. **X** releases the cable. A crate placed on the launch rides loose on its deck. A hook alone doesn't count as carrying it, so follow **C** if you lose sight of it.
+
+Bring the matching crate fully inside the orange destination box. Let it rest for half a second on the vehicle or on the ground. The crate, cable attachment and paper disappear together and your wallet receives the quoted price. The balance slides in briefly and is always visible in item selection. Confirming **Cancel job** removes the load without payment and returns the original notice to its hangar.

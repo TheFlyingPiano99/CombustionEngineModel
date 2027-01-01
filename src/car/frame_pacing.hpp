@@ -1,6 +1,8 @@
 #pragma once
 #include <algorithm>
 
+namespace SimulatorSandbox {
+
 namespace truck_view {
 // Feeding a presentation stall directly into the next frame multiplies
 // its engine work (many combustion ticks per 2 ms chassis step). Distribute
@@ -60,3 +62,5 @@ struct FramePacing {
     }
 };
 }
+
+} // namespace SimulatorSandbox

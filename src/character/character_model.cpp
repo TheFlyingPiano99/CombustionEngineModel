@@ -7,7 +7,7 @@
 #include <stdexcept>
 #include <nlohmann/json.hpp>
 
-namespace character {
+namespace SimulatorSandbox::character {
     namespace {
         using Json = nlohmann::json;
 

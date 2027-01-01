@@ -5,8 +5,8 @@
 #include <optional>
 #include "workshop/test_stand.hpp"
 
-namespace workshop {
-    enum class Station { console, desk, radio };
+namespace SimulatorSandbox::workshop {
+    enum class Station { console, desk, radio, deliveries };
 
     inline constexpr float unit = test_stand::unitsPerMeter;
     inline constexpr float boardSide = 0.06f * unit, boardEnd = 0.045f * unit;
@@ -19,6 +19,7 @@ namespace workshop {
         Matrix rotation;
         float width, height;
         float boardHalfDepth, floor;
+        bool wall=false;
 
         Vector3 right() const { return {1, 0, 0}; }
         Vector3 down() const { return Vector3Transform({0, 0, -1}, rotation); }
@@ -59,6 +60,9 @@ namespace workshop {
 
     inline Surface surface(Station station, const test_stand::Layout& stand, float floor_m) {
         const auto [x, y] = consoleSpot(stand);
+        if (station == Station::deliveries)
+            return {{-6.f*unit,14.75f*unit,(floor_m+2.25f)*unit},MatrixIdentity(),
+                    3.2f*unit,2.f*unit,.075f*unit,floor_m*unit,true};
         if (station == Station::radio) {
             return {{(x + 4.75f) * unit, y * unit, (floor_m + 1.13f) * unit},
                     MatrixIdentity(), 0.95f * unit, 0.95f * unit * 5 / 8, 0.13f * unit, floor_m * unit};
@@ -123,6 +127,7 @@ namespace workshop {
         const Vector3 boardHalf{panel.width / 2 + boardSide, panel.boardHalfDepth, panel.height / 2 + boardEnd};
         const auto board = boxHit(Vector3Transform(Vector3Subtract(eye, panel.boardCenter()), toBoard),
                                Vector3Transform(direction, toBoard), boardHalf);
+        if(panel.wall) return board;
         const Vector3 tableHalf{panel.width / 2 + tableOverhang, tableHalfDepth, tableHalfThickness};
         const auto base = boxHit(Vector3Subtract(eye, panel.tableCenter()), direction, tableHalf);
         return board && (!base || *board <= *base) ? board : base;

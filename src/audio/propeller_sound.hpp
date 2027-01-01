@@ -5,6 +5,8 @@
 #include <numbers>
 #include <stdexcept>
 
+namespace SimulatorSandbox {
+
 /*
     Aeroacoustic sound of a propeller, synthesized at the audio output rate from the propeller speed and the shaft
     power it absorbs. Two independent sources can be switched on and off; switching fades them over 50 ms.
@@ -236,3 +238,5 @@ private:
     double gust = 0;
     std::uint64_t noiseState = 0x9E3779B97F4A7C15ULL;
 };
+
+} // namespace SimulatorSandbox

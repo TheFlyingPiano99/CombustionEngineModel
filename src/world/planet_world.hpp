@@ -29,6 +29,8 @@
 #include <utility>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 namespace world {
 
 // WGS-84 stand centres, not city centroids. Surveyed against the OpenFreeMap
@@ -1056,3 +1058,5 @@ private:
 };
 
 } // namespace world
+
+} // namespace SimulatorSandbox

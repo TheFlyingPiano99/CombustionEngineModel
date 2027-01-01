@@ -5,6 +5,8 @@
 #include <sys/resource.h>
 #endif
 
+namespace SimulatorSandbox {
+
 void route_inspection::lowerPreloadPriority() {
 #ifdef _WIN32
     // Keep CPU priority below normal. Background mode also throttles
@@ -15,3 +17,5 @@ void route_inspection::lowerPreloadPriority() {
     setpriority(PRIO_PROCESS,0,10);
 #endif
 }
+
+} // namespace SimulatorSandbox

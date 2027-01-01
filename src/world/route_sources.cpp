@@ -4,6 +4,8 @@
 #include <map>
 #include <set>
 
+namespace SimulatorSandbox {
+
 namespace world::routes {
 std::optional<Limits> networkLimits(std::string_view metadata) {
     using Json=nlohmann::json;
@@ -247,3 +249,5 @@ Network collect(std::span<const Area> areas,Limits limits,std::span<const Input>
     return result;
 }
 }
+
+} // namespace SimulatorSandbox

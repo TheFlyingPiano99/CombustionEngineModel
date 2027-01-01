@@ -7,6 +7,8 @@
 #include <map>
 #include <unordered_map>
 
+namespace SimulatorSandbox {
+
 namespace world::routes {
 namespace {
 Section section(size_t route,size_t index,const Station& first,const Station& last,double height) {
@@ -1028,3 +1030,5 @@ Resolution transitions(const ContactPlan& plan,const Ground& ground,double reach
     return out;
 }
 }
+
+} // namespace SimulatorSandbox

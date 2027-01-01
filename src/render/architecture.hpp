@@ -2,6 +2,8 @@
 #include "render/foliage.hpp"
 #include "world/map_tile.hpp"
 
+namespace SimulatorSandbox {
+
 namespace architecture {
 using Building=world::MapTile::Building;
 using Use=world::MapTile::BuildingUse;
@@ -182,3 +184,5 @@ inline Design design(Region region,const foliage::Climate& climate,float elevati
     return {region,use,roof,height,mountain,coast,tower};
 }
 } // namespace architecture
+
+} // namespace SimulatorSandbox

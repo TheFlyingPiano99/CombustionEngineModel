@@ -4,7 +4,7 @@
 #include "editor/engine_document.hpp"
 #include "ui/gui.hpp"
 
-namespace propeller_controls {
+namespace SimulatorSandbox::propeller_controls {
     using Engine = CombustionEngine<float>;
     using engine_document::Document;
     constexpr float degree = std::numbers::pi_v<float> / 180.f;
@@ -70,7 +70,7 @@ namespace propeller_controls {
         engine.setPropellerGovernorEngineRPM(d.governorRPM);
     }
 
-    inline void apply(Engine& engine, const EngineControlInput& input, Document& d) {
+    inline void apply(Engine& engine, const ControlInput& input, Document& d) {
         if (!input.toggleGovernor && !input.pitchChange_deg && !input.governorRPMChange) return;
         const auto pitch = engine.getPropellerPitchStatus();
         if (!pitch || !pitch->variablePitch) return;

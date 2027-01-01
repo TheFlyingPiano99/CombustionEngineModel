@@ -1,7 +1,6 @@
 // Sign instances reuse the eight-float scenery stream. The low 24 bits
 // of each payload word hold four stencil glyphs. Small positive exponents
 // keep all four floats finite, including for entirely blank labels.
-#include "car/traffic_rules.hpp"
 namespace traffic {
 using Sign=world::MapTile::TrafficSign;
 
@@ -57,7 +56,7 @@ void trafficModels(Mesh& post,Mesh& card) {
 }
 }
 
-void EngineScene::buildSigns() {
+void Scene::buildSigns() {
     using namespace traffic;
     roadSigns.clear();
     struct Place {Vector2 p; std::string_view name; float radius;};
@@ -101,14 +100,17 @@ void EngineScene::buildSigns() {
     const float radius=localRadius/unitsPerMeter+400;
     const Vector2 origin{observer.x/unitsPerMeter,observer.y/unitsPerMeter};
     std::multimap<std::tuple<int,int,int>,Vector2> occupied;
-    for(int pass=0;pass<3;++pass) for(const auto& map:mapWindow) {
-        if(!map || map->signs.empty() || map->transport.empty()) continue;
+    struct Candidate { Instance sign; Vector2 foot; float spacing; int group; };
+    // Preserve pass and source order for duplicate resolution at tile seams.
+    std::vector<std::array<std::vector<Candidate>,3>> candidates(mapWindow.size());
+    scheduleSceneryTiles(mapWindow,[&](size_t index,const world::MapData& map) {
+        if(map->signs.empty() || map->transport.empty()) return;
         const auto policy=rules(world::tileCenter(map->key));
         const auto east=Vector2Normalize(Vector2Subtract(position(map->key,{512,256}),position(map->key,{0,256})));
         const float scale=std::bit_cast<float>(map->transport[world::mvt::Routes::header-2]);
         for(const auto& s:map->signs) {
             const bool speeds=s.kind==Sign::speed;
-            if(pass!=(speeds ? s.boundarySpeed ? 1 : 2 : 0)) continue;
+            const int pass=speeds ? s.boundarySpeed ? 1 : 2 : 0;
             const auto c=s.centre;
             const auto p=position(map->key,c);
             if(Vector2DistanceSqr(p,origin)>radius*radius) continue;
@@ -147,24 +149,29 @@ void EngineScene::buildSigns() {
             const float spacing=speeds ? (s.limit ? 85.f : 240.f) : plaque ? 65.f : 6.f;
             const int direction=int(std::round(yaw*4/PI)+8)&7;
             const int group=direction+8*int(type)+64*s.limit;
+            if(mappedWater(foot.x,foot.y)!=false) continue;
+            const auto base=meters(foot.x,foot.y,0);
+            const float height=terrainHeightAt(base);
+            // Do not put an approach sign in the air or in a ditch.
+            if(std::abs(height-terrainHeightAt(meters(p.x,p.y,0)))>1.6f*unitsPerMeter) continue;
+            candidates[index][pass].push_back({{{base.x,base.y,height,yaw},data},foot,spacing,group});
+        }
+    });
+    for(int pass=0;pass<3;++pass) for(const auto& tile:candidates)
+        for(const auto& [sign,foot,spacing,group]:tile[pass]) {
             const int x=int(std::floor(foot.x/spacing)),y=int(std::floor(foot.y/spacing));
             bool duplicate=false;
             for(int i=x-1;i<=x+1 && !duplicate;++i) for(int j=y-1;j<=y+1;++j) {
                 auto [it,end]=occupied.equal_range({i,j,group});
                 for(;it!=end;++it) if(Vector2DistanceSqr(foot,it->second)<spacing*spacing) duplicate=true;
             }
-            if(duplicate || mappedWater(foot.x,foot.y)!=false) continue;
-            const auto base=meters(foot.x,foot.y,0);
-            const float height=terrainHeightAt(base);
-            // Do not put an approach sign in the air or in a ditch.
-            if(std::abs(height-terrainHeightAt(meters(p.x,p.y,0)))>1.6f*unitsPerMeter) continue;
+            if(duplicate) continue;
             occupied.emplace(std::tuple{x,y,group},foot);
-            roadSigns.push_back({{base.x,base.y,height,yaw},data});
+            roadSigns.push_back(sign);
         }
-    }
 }
 
-void EngineScene::selectSigns(Vector3 eye,const view_settings::Scenery& ranges) {
+void Scene::selectSigns(Vector3 eye,const view_settings::Scenery& ranges) {
     const float detailed=ranges.transition(160)*unitsPerMeter;
     const float reach=std::min(localRadius,std::max(detailed,1800*unitsPerMeter));
     for(const auto& item:roadSigns) {

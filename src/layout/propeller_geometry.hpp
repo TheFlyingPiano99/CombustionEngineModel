@@ -5,6 +5,8 @@
 #include <cmath>
 #include <numbers>
 
+namespace SimulatorSandbox {
+
 // The desk, renderer, blade-element solver and CFD all use these same profiles.
 enum class SpinnerShape { ogive, rounded, tapered, none };
 
@@ -240,3 +242,5 @@ inline float sectionArea(const PropellerBladeStation& s) {
         for (float x : prop_drawing::woodX) strip(x);
     return area;
 }
+
+} // namespace SimulatorSandbox

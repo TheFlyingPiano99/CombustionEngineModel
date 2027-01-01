@@ -2,6 +2,8 @@
 #include "car/catalogue.hpp"
 #include "ui/rml_document.hpp"
 
+namespace SimulatorSandbox {
+
 namespace ui {
 class VehicleBay {
     Document view{"bay.rml"};
@@ -37,3 +39,5 @@ public:
     void render() { view.render(); }
 };
 }
+
+} // namespace SimulatorSandbox

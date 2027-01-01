@@ -4,6 +4,8 @@
 #include "editor/physical_input.hpp"
 #include <optional>
 
+namespace SimulatorSandbox {
+
 namespace cycle {
 // Build from the same cold geometry supplied to the scene. The caller
 // initializes the lumped nodes before subdivision and owns the crank phase.
@@ -81,3 +83,5 @@ struct RunnerNetwork {
     }
 };
 }
+
+} // namespace SimulatorSandbox

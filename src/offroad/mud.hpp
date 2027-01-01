@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 // The material field is continuous in workshop metres. Only contacted
 // quarter-metre cells require state; distant terrain has no simulation cost.
 class Mud {
@@ -206,3 +208,5 @@ private:
     }
     std::vector<Cell> cells;
 };
+
+} // namespace SimulatorSandbox

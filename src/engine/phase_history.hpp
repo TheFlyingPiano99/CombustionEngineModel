@@ -2,6 +2,8 @@
 #include "gas/exchange_network.hpp"
 #include <cstdint>
 
+namespace SimulatorSandbox {
+
 namespace cycle {
 // A rolling two-cycle phase average. Fold by TWO cycles even when one
 // appears sufficient. A missed burn changes the following scavenging
@@ -151,3 +153,5 @@ public:
     }
 };
 }
+
+} // namespace SimulatorSandbox

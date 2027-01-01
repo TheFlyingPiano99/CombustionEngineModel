@@ -10,6 +10,8 @@
 #include "mechanics/propeller.hpp"
 #include "mechanics/transmission.hpp"
 
+namespace SimulatorSandbox {
+
 /*
     Output shaft behind the transmission. While the clutch is engaged it is locked to the crankshaft and
     every torque on it (propeller, bearing friction) is passed through the transmission; otherwise it spins
@@ -158,3 +160,5 @@ private:
     T speed_rad_s = T(0);
     T angle_rad = T(0);
 };
+
+} // namespace SimulatorSandbox

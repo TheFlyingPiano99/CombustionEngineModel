@@ -5,6 +5,8 @@
 #include <stdexcept>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 // Piecewise linear bore diameter along a runner's normalised centreline.
 // Integrate the same conical segments for the drawing and every gas cell.
 struct DuctProfile {
@@ -35,3 +37,5 @@ struct DuctProfile {
         return result*length_m*std::numbers::pi/12;
     }
 };
+
+} // namespace SimulatorSandbox

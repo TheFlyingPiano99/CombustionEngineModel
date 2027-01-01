@@ -10,6 +10,8 @@
 #include <xmmintrin.h>
 #endif
 
+namespace SimulatorSandbox {
+
 namespace cycle {
 // Extensive conserved state, also used for integrated, signed face transfers.
 // Energy includes axial kinetic energy. A stationary wall supplies impulse only.
@@ -560,3 +562,5 @@ private:
     }
 };
 }
+
+} // namespace SimulatorSandbox

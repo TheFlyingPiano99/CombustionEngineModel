@@ -12,6 +12,8 @@
 #include "common/circuit_network.hpp"
 #include "hydraulics/fluid_circuit.hpp"
 
+namespace SimulatorSandbox {
+
 namespace hydraulic_network {
 
 // Secant resistance of a smooth circular pipe at the specified reference flow.
@@ -603,3 +605,5 @@ Solution<T> solve(const Topology<T>& topology, const Parameters<T>& p) {
 }
 
 }  // namespace hydraulic_network
+
+} // namespace SimulatorSandbox

@@ -12,6 +12,8 @@
 #include <map>
 #include <stdexcept>
 
+namespace SimulatorSandbox {
+
 namespace ui {
 namespace {
 using namespace Rml;
@@ -69,7 +71,7 @@ public:
         const auto& mesh = *reinterpret_cast<Rml::Mesh*>(handle);
         auto point = [&](int i) {
             auto p = mesh.vertices[mesh.indices[i]].position + offset;
-            return ::Vector2{p.x, p.y};
+            return ::SimulatorSandbox::Vector2{p.x, p.y};
         };
         for (int i = 0; i + 2 < int(mesh.indices.size()); i += 3) {
             const auto c = mesh.vertices[mesh.indices[i]].colour;
@@ -148,7 +150,7 @@ struct Document::Impl {
     Impl(const char* asset) {
         namespace fs = std::filesystem;
         const auto* overrideDir = std::getenv("ENGINE_UI_DIR");
-        const auto directory = overrideDir && *overrideDir ? fs::path(overrideDir) : engine_paths::resources() / "ui";
+        const auto directory = overrideDir && *overrideDir ? fs::path(overrideDir) : paths::resources() / "ui";
         const auto path = (directory / asset).generic_string();
         static Runtime runtime;
         context = Rml::CreateContext("surface-" + std::to_string(++runtime.serial), {1,1});
@@ -184,7 +186,7 @@ void Document::text(const std::string& id, const std::string& value) {
 void Document::percent(const std::string& id, float fraction) {
     impl->get(id).SetProperty("width", std::to_string(std::clamp(fraction, 0.f, 1.f)*100) + "%");
 }
-void Document::move(const std::string& id, ::Vector2 p) {
+void Document::move(const std::string& id, ::SimulatorSandbox::Vector2 p) {
     auto& e = impl->get(id);
     e.SetProperty("left", std::to_string(p.x)+"px");
     e.SetProperty("top", std::to_string(p.y)+"px");
@@ -212,7 +214,7 @@ void Document::repeat(const std::string& id, size_t count) {
     }
     for (size_t i = 0; i < allocated; ++i) show(id+std::to_string(i), i < count);
 }
-void Document::update(float w, float h, ::Vector2 mouse) {
+void Document::update(float w, float h, ::SimulatorSandbox::Vector2 mouse) {
     impl->context->SetDimensions({int(std::round(w)), int(std::round(h))});
     impl->context->Update();
     impl->context->ProcessMouseMove(int(mouse.x), int(mouse.y), 0);
@@ -223,7 +225,7 @@ std::string Document::action() const {
         if (e->HasAttribute("action")) return e->GetAttribute<Rml::String>("action", "");
     return {};
 }
-::Rectangle Document::box(const std::string& id) const {
+::SimulatorSandbox::Rectangle Document::box(const std::string& id) const {
     auto& e = impl->get(id);
     return {e.GetAbsoluteLeft(), e.GetAbsoluteTop(), e.GetOffsetWidth(), e.GetOffsetHeight()};
 }
@@ -238,3 +240,5 @@ void Document::render(const Painter& paint) {
     impl->context->Render();
 }
 }
+
+} // namespace SimulatorSandbox

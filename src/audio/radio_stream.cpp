@@ -6,7 +6,7 @@
 #define DR_MP3_NO_STDIO
 #include <dr_mp3.h>
 
-namespace workshop_radio {
+namespace SimulatorSandbox::workshop_radio {
     namespace {
         using namespace std::chrono_literals;
         constexpr unsigned rate = Receiver::sampleRate;

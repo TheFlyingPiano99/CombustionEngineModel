@@ -1,11 +1,13 @@
 #include "fbx_writer.hpp"
-#include "render/engine_scene.hpp"
+#include "render/scene.hpp"
 #include "mechanics/propeller.hpp"
 #include "workshop/workshop_layout.hpp"
 #include <iostream>
 #include <numbers>
 
 #include "render/vehicle_parts.hpp"
+
+namespace SimulatorSandbox {
 
 namespace stock {
 using namespace vehicle_parts;
@@ -46,6 +48,31 @@ void generate(const std::filesystem::path& directory) {
         }
         ++files;
     };
+    Parts crate;
+    const Vector4 oak{.54f,.277f,.092f,.06f},sun{.70f,.40f,.156f,.04f},end{.34f,.153f,.051f,.1f};
+    box(crate["Slats"],{},{.268f,.268f,.268f},end);
+    for(float side:{-1.f,1.f}) {
+        for(int i=-2;i<=2;++i) {
+            const auto board=i%2?oak:sun;
+            box(crate["Slats"],{side*.276f,0,.108f*i},{.008f,.27f,.052f},board);
+            box(crate["Slats"],{0,side*.276f,.108f*i},{.27f,.008f,.052f},board);
+            box(crate["Slats"],{.108f*i,0,side*.276f},{.052f,.27f,.008f},board);
+        }
+        for(float edge:{-.27f,.27f}) {
+            box(crate["Frame"],{edge,side*.27f,0},{.03f,.03f,.30f},oak);
+            box(crate["Frame"],{0,side*.27f,edge},{.24f,.03f,.03f},sun);
+            box(crate["Frame"],{side*.27f,0,edge},{.03f,.24f,.03f},sun);
+            for(float z:{-.27f,.27f}) {
+                box(crate["Iron"],{edge,side*.298f,z},{.028f,.004f,.029f},dark);
+                tube(crate["Iron"],{edge,side*.302f,z},{edge,side*.306f,z},.009f,.009f,brass);
+            }
+        }
+        box(crate["Frame"],{0,side*.291f,0},{.313f,.008f,.024f},oak,MatrixRotateY(side*.7854f));
+        for(float h:{-.04f,.04f})
+            tube(crate["Eyes"],{side*.28f,h,.17f},{side*.32f,h,.17f},.009f,.009f,steel);
+        tube(crate["Eyes"],{side*.32f,-.04f,.17f},{side*.32f,.04f,.17f},.009f,.009f,steel);
+    }
+    save("delivery-crate",crate);
     save("compass",compassParts());
     save("map",mapParts());
     save("book",bookParts());
@@ -91,9 +118,11 @@ void generate(const std::filesystem::path& directory) {
 }
 }
 
+} // namespace SimulatorSandbox
+
 int main(int argc,char** argv) try {
     if(argc!=2) throw std::runtime_error("Usage: export_models OUTPUT_DIRECTORY");
-    stock::generate(argv[1]);
+    SimulatorSandbox::stock::generate(argv[1]);
 } catch(const std::exception& e) {
     std::cerr<<e.what()<<'\n';
     return 1;

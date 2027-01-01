@@ -29,7 +29,7 @@
 #include "mechanics/transmission.hpp"
 #include "mechanics/driveshaft.hpp"
 #include "mechanics/engine_block.hpp"
-#include "engine/engine_scene_state.hpp"
+#include "engine/scene_state.hpp"
 #include "engine/engine_timeline.hpp"
 #include "engine/stand_budget.hpp"
 #include "engine/exhaust_stream.hpp"
@@ -45,6 +45,8 @@
 #include "layout/layout_mass.hpp"
 #include "layout/layout_design.hpp"
 #include "common/constants.hpp"
+
+namespace SimulatorSandbox {
 
 /*
     Geared electric starter motor of a DC series/permanent-magnet type: its torque at the crankshaft falls
@@ -89,7 +91,7 @@ class CombustionEngine {
         T tank{},bowl{},consumed{},oilK{},waterK{},oilPa{};
         virtual ~Mounted() = default;
         virtual void step(CombustionEngine&,T)=0;
-        virtual void pose(EngineSceneState<T>&) const=0;
+        virtual void pose(SceneState<T>&) const=0;
         virtual void readPipe(std::size_t,PipeComponent<T>&) const=0;
     };
 
@@ -206,14 +208,14 @@ public:
         return engineBlock ? engineBlock->mountReaction() : typename EngineBlock<T>::Load{};
     }
 
-    EngineSceneState<T> getEngineSceneState(const std::array<std::size_t, 2>& exhaustPipes,
+    SceneState<T> getSceneState(const std::array<std::size_t, 2>& exhaustPipes,
                                            const std::array<std::size_t, 2>& outlets,
                                            bool includeGasLinks = false) const {
         const auto lock = lockState();
         if (!engineBlock || !driveshaft) {
-            throw std::logic_error("Engine view requires a block and output shaft");
+            throw std::logic_error("Scene requires a block and output shaft");
         }
-        EngineSceneState<T> state{};
+        SceneState<T> state{};
         state.time_s = simulatedTime_s;
         if (starter.pullDuration_s>0) state.pullStroke = pullRemaining_s/starter.pullDuration_s;
         state.block = engineBlock->getPose();
@@ -244,7 +246,7 @@ public:
             state.propellerPitchOffset_rad = propeller->getPitchOffset_rad();
             if (propeller->hasVariablePitch()) {
                 const T ratio = transmission ? transmission->getGearRatio() : T(1);
-                state.governor = typename EngineSceneState<T>::Governor{
+                state.governor = typename SceneState<T>::Governor{
                     propeller->getGovernorSpeed_rad_s() * ratio * T(30) / std::numbers::pi_v<T>,
                     propeller->getBladeAngle75_rad(), propeller->getDesignBladeAngle75_rad()
                         + propeller->getCommandedPitchOffset_rad(),
@@ -296,7 +298,7 @@ public:
         state.exhaustPipes = exhaustPipes;
         const auto gasIn = [](const PipeComponent<T>& pipe) {
             const auto& composition = pipe.getComposition();
-            return typename EngineSceneState<T>::Gas{
+            return typename SceneState<T>::Gas{
                 composition.liquidFuelFraction + composition.vaporisedFuelFraction + composition.gasFuelFraction,
                 composition.exhaustGasFraction, pipe.getTemperature_Kelvin(), pipe.getWallTemperature_Kelvin(),
                 composition.flameIgnited};
@@ -309,7 +311,7 @@ public:
         for (const auto& route : state.layout->pipes) {
             state.pipeGas.push_back(route.pipeId && *route.pipeId < pipeComponents.size()
                                         ? gasIn(pipeComponents[*route.pipeId])
-                                        : typename EngineSceneState<T>::Gas{});
+                                        : typename SceneState<T>::Gas{});
         }
         state.liquidSpans.resize(state.layout->pipes.size());
         const auto appendLiquid = [&](const HydraulicLayout& network) {
@@ -367,7 +369,7 @@ public:
         }
         if (electrics) {
             const auto status = electrics->getStatus();
-            typename EngineSceneState<T>::Electrics drawn;
+            typename SceneState<T>::Electrics drawn;
             for (const auto& device : status.devices) {
                 drawn.deviceVoltage_V.push_back(device.voltage_V);
                 drawn.deviceEnergised.push_back(device.energised);
@@ -463,7 +465,7 @@ public:
                 appendContactFitting(*fuel->boost, false, fuel->mechanical, *fittings);
             }
         }
-        auto valves = std::make_shared<std::vector<typename EngineSceneState<T>::RadiatorValve>>();
+        auto valves = std::make_shared<std::vector<typename SceneState<T>::RadiatorValve>>();
         for (const auto& vessel : coolantTopology.vessels) {
             if (vessel.role == VesselRole::radiator) {
                 for (const auto& segment : coolantTopology.segments) {
@@ -2240,7 +2242,7 @@ public:
         bool pumping = false;
     };
 
-    using PipeFitting = typename EngineSceneState<T>::PipeFitting;
+    using PipeFitting = typename SceneState<T>::PipeFitting;
 
     static std::shared_ptr<const std::vector<PipeRoute<T>>> makeOilGallery(
         const EngineLayout<T>& layout, const hydraulic_network::Topology<T>& network) {
@@ -2548,7 +2550,7 @@ public:
         return starter.torque_Nm(crankshaft->getSpeed_rad_s(), supply);
     }
 
-    const std::vector<typename EngineSceneState<T>::GasLink>& gasTopologyUnlocked() const {
+    const std::vector<typename SceneState<T>::GasLink>& gasTopologyUnlocked() const {
         if (layoutParts.incomplete ? gasLinkTopology.empty() : gasLinkTopology.size() != connections.size()) {
             std::unordered_map<const PipeComponent<T>*, std::size_t> pipes;
             pipes.reserve(pipeComponents.size());
@@ -2567,7 +2569,7 @@ public:
                 for (const auto& v : valveConnections)
                     valves.try_emplace(v->getGasConnection(), layoutValveSources.size());
             }
-            std::vector<typename EngineSceneState<T>::GasLink> links;
+            std::vector<typename SceneState<T>::GasLink> links;
             links.reserve(connections.size());
             for (const auto& connection : connections) {
                 const auto valve = valves.find(&connection);
@@ -2839,7 +2841,7 @@ public:
     HydraulicLayout oilNetwork, coolantNetwork;
     std::shared_ptr<const std::vector<PipeFitting>> pipeFittings;
     std::shared_ptr<const std::vector<PipeRoute<T>>> oilGallery;
-    std::shared_ptr<const std::vector<typename EngineSceneState<T>::RadiatorValve>> radiatorValves;
+    std::shared_ptr<const std::vector<typename SceneState<T>::RadiatorValve>> radiatorValves;
 
     T crankshaftExternalTorque_Nm = T(0);
     T driveshaftExternalTorque_Nm = T(0);
@@ -2860,7 +2862,7 @@ public:
     EngineLayout<T> layoutParts;               // without the cylinders, which come from crankshaftConnections
     mutable std::shared_ptr<const EngineLayout<T>> layoutCache;
     mutable std::vector<std::size_t> layoutValveSources;   // per layout valve, its index in valveConnections
-    mutable std::vector<typename EngineSceneState<T>::GasLink> gasLinkTopology;
+    mutable std::vector<typename SceneState<T>::GasLink> gasLinkTopology;
     // Long runs need more resolution than a float simulation time provides.
     std::optional<std::size_t> dynoIntake;
     DynoTotals dyno;
@@ -2877,3 +2879,5 @@ public:
     // Points into connections, whose elements never move.
     std::unique_ptr<InjectionSystem<T>> injectionSystem;
 };
+
+} // namespace SimulatorSandbox

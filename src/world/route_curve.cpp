@@ -1,5 +1,7 @@
 #include "world/route_curve.hpp"
 
+namespace SimulatorSandbox {
+
 namespace world::routes {
 namespace {
 Vec flat(XY p) { return {p.x,p.y,0}; }
@@ -351,3 +353,5 @@ void clearRibbon(Curve& curve,std::span<const Penetration> limits,std::vector<do
     raiseStations(curve,rise);
 }
 }
+
+} // namespace SimulatorSandbox

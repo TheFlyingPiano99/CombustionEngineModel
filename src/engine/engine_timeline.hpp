@@ -7,6 +7,8 @@
 #include <stdexcept>
 #include <utility>
 
+namespace SimulatorSandbox {
+
 namespace cycle {
 enum class Owner { stand, vehicle, replay };
 using Time = std::chrono::nanoseconds;
@@ -134,3 +136,5 @@ public:
     }
 };
 }
+
+} // namespace SimulatorSandbox

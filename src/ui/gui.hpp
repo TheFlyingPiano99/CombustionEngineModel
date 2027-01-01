@@ -1,7 +1,7 @@
 #pragma once
 #include <array>
 #include <memory>
-namespace ui { class Document; struct Instrument; }
+namespace SimulatorSandbox::ui { class Document; struct Instrument; }
 #include "common/performance.hpp"
 #include "common/frame_monitor.hpp"
 #include "audio/radio_stations.hpp"
@@ -21,6 +21,8 @@ namespace ui { class Document; struct Instrument; }
 #include "editor/engine_schematic.hpp"
 #include "editor/engine_toolbox.hpp"
 #include "ui/place_search.hpp"
+
+namespace SimulatorSandbox {
 
 // Blade angles at 0.75 radius of a variable-pitch propeller, in degrees.
 struct PropellerPitchReading {
@@ -115,7 +117,7 @@ struct AudioReading {
 };
 
 // Engine readings shown on the dashboard in one frame.
-struct EngineDashboardData {
+struct DashboardData {
     struct WorldReading {
         std::string location = "Budapest / Danube shipyard";
         double latitude = 47.4979;
@@ -185,7 +187,7 @@ struct EngineDashboardData {
     float hubX_m = 0, shaftStart_m = 0;
     bool independentIgnition = false, pullStarter = false;
     std::optional<EditorReading> editor;          // the editor dialog's rows; empty while the editor is closed
-    const EngineSceneState<float>* schematicScene = nullptr; // borrowed for draw()
+    const SceneState<float>* schematicScene = nullptr; // borrowed for draw()
     std::optional<engine_editor::PartRef> editorSelection;
     bool canUndo = false, canRedo = false, incomplete = false;
     std::optional<SuperchargerReading> supercharger;   // empty without a supercharger: no boost gauges
@@ -198,7 +200,7 @@ struct EngineDashboardData {
 };
 
 // Operator commands read from the keyboard and mouse in one frame.
-struct EngineControlInput {
+struct ControlInput {
     std::optional<Atmosphere> atmosphere;
     bool startProfile = false, cancelProfile = false, deleteProfile = false;
     int profileStep = 0;
@@ -307,20 +309,20 @@ public:
     performance::FrameMonitor frameMonitor;
     void drawFrameStats() const;
 
-    EngineControlInput readInput(std::size_t magnetoCount, bool hasCoolingSystem, bool desk = true,
+    ControlInput readInput(std::size_t magnetoCount, bool hasCoolingSystem, bool desk = true,
                                  bool editing = false, bool console = false);
 
     // Record the readings once, then draw whichever surfaces are visible.
-    void update(const EngineDashboardData& data, float seconds);
-    void draw(const EngineDashboardData& data, bool desk = true, bool active = true);
+    void update(const DashboardData& data, float seconds);
+    void draw(const DashboardData& data, bool desk = true, bool active = true);
     void cancelInteraction();
     void showProfiles() { consolePage = ConsolePage::profiles; pressureAxis = false; slice = 0; confirmDeletion = false; }
     enum class WorkshopMenu { camera, smoke, avatar, obstacle, audio, atmosphere, world };
     void toggleWorkshopMenu(WorkshopMenu menu);
     bool workshopMenuOpen(WorkshopMenu menu) const;
-    bool readWorkshopMenus(EngineControlInput& input);
+    bool readWorkshopMenus(ControlInput& input);
     navigation::PlaceSearch placeSearch;
-    void drawWorkshopMenus(const EngineDashboardData& data);
+    void drawWorkshopMenus(const DashboardData& data);
 
     void clearHistory() { history.clear(); }
     using SchematicEdit = engine_schematic::CardEdit;
@@ -356,12 +358,12 @@ private:
     };
 
     // Handles the mouse over the open dialogs; true when they took it, so the panel underneath ignores it.
-    bool readDialogInput(EngineControlInput& input, bool desk, bool workshop = false);
-    void drawDialogs(const EngineDashboardData& data, bool desk, bool workshop = false);
+    bool readDialogInput(ControlInput& input, bool desk, bool workshop = false);
+    void drawDialogs(const DashboardData& data, bool desk, bool workshop = false);
     std::shared_ptr<ui::Document> consoleView, dashboardView, electricView;
     ui::Document& consoleMenu();
-    void drawConsolePage(const EngineDashboardData& data);
-    void drawProfiles(const EngineDashboardData& data);
+    void drawConsolePage(const DashboardData& data);
+    void drawProfiles(const DashboardData& data);
     enum class ConsolePage { instruments, electric, plots, profiles };
     bool confirmDeletion = false, pressureAxis = false;
     bool capturing = false;
@@ -372,12 +374,12 @@ private:
     float breakerScroll = 0;
     bool dialogAvailable(std::size_t dialog) const;
     void setEditorOpen(bool open);
-    void drawPlots(float x, float y, float width, float height, const EngineDashboardData& data) const;
+    void drawPlots(float x, float y, float width, float height, const DashboardData& data) const;
     std::shared_ptr<ui::Document> paperView, deskView, propellerView;
     ui::Document& deskMenu();
     ui::Document& propellerMenu();
-    void drawSchematic(const EngineDashboardData& data, const ui::Instrument& face);
-    void readSchematicInput(EngineControlInput& input);
+    void drawSchematic(const DashboardData& data, const ui::Instrument& face);
+    void readSchematicInput(ControlInput& input);
 
     SchematicEdit& schematicEditFor(const engine_schematic::Node& component);
     std::map<std::string, std::vector<SchematicEdit>> schematicEdits;
@@ -388,7 +390,7 @@ private:
     std::chrono::steady_clock::time_point lastClickTime;
     std::optional<PropellerParameters<float>> shownPropeller, propellerDraft;
     void drawPropellerPage(const ui::Instrument& face);
-    void readPropellerPage(EngineControlInput& input);
+    void readPropellerPage(ControlInput& input);
     std::string schematicNameDraft;
     std::optional<engine_editor::Tool> schematicTool;
     std::optional<engine_editor::PartKey> toolStart;
@@ -410,7 +412,7 @@ private:
     int draggedLever = -1;
     Atmosphere shownAir;
     AudioReading shownAudio;
-    EngineDashboardData::WorldReading shownWorld;
+    DashboardData::WorldReading shownWorld;
     bool choosingWorkshop = false;
     std::optional<world::LocalDateTime> clockDraft;
     std::array<DialogState, dialogCount> dialogs{};
@@ -435,3 +437,5 @@ private:
     std::array<float, 12> needles{};               // damped instrument needle positions
     bool needlesPrimed = false;
 };
+
+} // namespace SimulatorSandbox

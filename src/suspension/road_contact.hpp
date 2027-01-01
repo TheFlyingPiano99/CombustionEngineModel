@@ -2,6 +2,8 @@
 #include "common/linearalgebra.hpp"
 #include <array>
 
+namespace SimulatorSandbox {
+
 // A road normal in horizontal, heading-aligned axes. Terrain is sampled
 // once per contact frame, while the suspension runs at 500 Hz. Preserve
 // the four individual heights (e.g. a rut) rather than flattening them.
@@ -44,3 +46,5 @@ struct RoadContact {
         normal={c*normal.x+s*normal.y,c*normal.y-s*normal.x,normal.z};
     }
 };
+
+} // namespace SimulatorSandbox

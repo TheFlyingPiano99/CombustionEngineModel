@@ -6,6 +6,8 @@
 #include <stdexcept>
 #include <type_traits>
 
+namespace SimulatorSandbox {
+
 namespace cycle {
 enum Species : unsigned { nitrogen, oxygen, carbonDioxide, steam, isoOctane, heptane,
                           liquidIsoOctane, liquidHeptane, speciesCount };
@@ -204,3 +206,5 @@ public:
     }
 };
 }
+
+} // namespace SimulatorSandbox

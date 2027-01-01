@@ -65,3 +65,7 @@ ctest --test-dir build -C Release -R '^fbx_' --output-on-failure
 With a multi-configuration generator the executable is usually in `build/Release`. The exporter reloads every file and checks the ordered vertex positions, normals, paint, signed shader values and binding indices against the reference builders. This checks exact round trips on the current toolchain. Floating-point trigonometry can differ across platforms. The stock binding test reads the deployed assets. The scene, boat, workshop UI and Bible tests cover simulation and interaction.
 
 The offline builders live in `tools/models`. They are excluded from normal builds. XML-defined engines and propellers, changing cable and hose paths, terrain, water and live UI content continue to use their existing data sources.
+
+### Delivery crate
+
+`delivery-crate.fbx` uses metres with the origin at the centre of a 0.60 m cube. `Slats`, `Frame`, `Iron` and `Eyes` move together. The winch grips the middle of either iron bar at (±0.32, 0, 0.17) m. Preserve those locations and edit the timber colours in Paint. The 35 kg body and collision box are independent of cosmetic edits.

@@ -1,6 +1,8 @@
 #pragma once
 #include "engine/contact_loss.hpp"
 
+namespace SimulatorSandbox {
+
 namespace cycle {
 // Shaft work consumed by the pumps and dynamo. For a closed hydraulic
 // circuit the pressure work returns as heat after the loop restrictions.
@@ -80,3 +82,5 @@ public:
     }
 };
 }
+
+} // namespace SimulatorSandbox

@@ -6,6 +6,8 @@
 #include <format>
 #include <utility>
 
+namespace SimulatorSandbox {
+
 // A measured drawing is not a cold-start engine. The original drawing and
 // the motored timing bench occupy the whole desk; no stock parts are mixed in.
 class AssemblyDesk {
@@ -235,3 +237,5 @@ public:
         menu.render();
     }
 };
+
+} // namespace SimulatorSandbox

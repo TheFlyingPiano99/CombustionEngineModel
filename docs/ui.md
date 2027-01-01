@@ -51,3 +51,7 @@ Build with testing and the Vulkan workshop enabled. The tests exercise document 
 cmake --build build --target rml_ui_tests workshop_ui_tests route_ground_tests
 ctest --test-dir build -R '^(rml_ui|workshop_ui|route_ground)$' --output-on-failure
 ```
+
+### Delivery board
+
+Select **Jobs** or click the wooden wall board. Click a price card to read the full waybill and choose **Accept**. Repeat for another card. Open **Tab**, turn the ring with **A/D**, then press **Enter** or click a paper. **Track** switches the dashed route to that job. **Cancel job** asks for confirmation. **No** keeps everything, **Yes** returns that offer to its hangar. The wallet appears in the selector and slides in briefly when the balance changes.

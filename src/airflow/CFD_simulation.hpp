@@ -15,6 +15,8 @@
 #include <vector>
 #include "mechanics/propeller.hpp"
 
+namespace SimulatorSandbox {
+
 // Snapshot of the computed airflow, sampled by the renderer and the cloth of the engineer girl.
 struct AirflowField {
     using Vec3 = std::array<float, 3>;
@@ -1280,3 +1282,5 @@ private:
     mutable std::mutex bodyMutex;
     std::vector<BodyForce> bodyForces;
 };
+
+} // namespace SimulatorSandbox

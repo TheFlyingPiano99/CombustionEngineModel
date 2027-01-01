@@ -5,6 +5,8 @@
 #include "audio/vehicle_exhaust.hpp"
 #include <numbers>
 
+namespace SimulatorSandbox {
+
 namespace workshop {
 namespace {
 constexpr float pi = std::numbers::pi_v<float>;
@@ -48,7 +50,7 @@ void FishingBoat::install(const engine_document::Document& document) {
     d.carburettor.idleThrottleOpening=std::max(.004f,d.carburettor.idleThrottleOpening);
     auto candidate = std::make_unique<Motor>(d);
     if (!candidate->engine.predictiveInstalled()) throw std::invalid_argument("Incomplete launch assembly");
-    auto scene = candidate->engine.getEngineSceneState(d.exhaustPipes,d.tailpipes);
+    auto scene = candidate->engine.getSceneState(d.exhaustPipes,d.tailpipes);
     if (!scene.layout || !candidate->engine.getDriveshaft()->getPropeller())
         throw std::invalid_argument("Missing output shaft or propeller");
     rotor = std::move(scene);
@@ -781,3 +783,5 @@ void FishingBoat::stepHull(float dt, float paddle,const LaunchBed* bed) {
     speed=forward;
 }
 }
+
+} // namespace SimulatorSandbox

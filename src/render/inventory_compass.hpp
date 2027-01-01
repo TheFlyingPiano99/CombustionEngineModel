@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 namespace inventory {
 
 // Model units are case radii. +Z comes out of the glass towards the
@@ -55,3 +57,5 @@ struct Compass {
     }
 };
 } // namespace inventory
+
+} // namespace SimulatorSandbox

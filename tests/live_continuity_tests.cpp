@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <stdexcept>
 
+using namespace SimulatorSandbox;
+
 namespace {
 void check(bool value,const char* message) {
     if(!value) throw std::runtime_error(message);

@@ -5,6 +5,8 @@
 #include <stdexcept>
 #include <thread>
 
+using namespace SimulatorSandbox;
+
 namespace {
 using namespace scripture;
 namespace fs=std::filesystem;

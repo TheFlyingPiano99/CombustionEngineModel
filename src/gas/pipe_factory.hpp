@@ -2,6 +2,7 @@
 #include "gas/pipe_component.hpp"
 #include "common/constants.hpp"
 
+namespace SimulatorSandbox {
 
 class PipeFactory {
 public:
@@ -85,3 +86,5 @@ public:
     }
 
 };
+
+} // namespace SimulatorSandbox

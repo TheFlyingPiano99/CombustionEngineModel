@@ -5,6 +5,8 @@
 #include <unordered_map>
 #include <mutex>
 
+namespace SimulatorSandbox {
+
 namespace route_draw {
 using namespace world::routes;
 struct Support { double height; Vec normal; size_t sheet,face; };
@@ -226,3 +228,5 @@ std::vector<Paint> markings(const Drawing<Vertex>& draw,const Sweep& sweep,
     return result;
 }
 }
+
+} // namespace SimulatorSandbox

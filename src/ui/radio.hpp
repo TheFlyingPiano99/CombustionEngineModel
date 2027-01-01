@@ -1,6 +1,8 @@
 #pragma once
 #include "ui/rml_document.hpp"
 
+namespace SimulatorSandbox {
+
 namespace workshop_radio { class Tuner; }
 
 namespace ui {
@@ -11,3 +13,5 @@ public:
     void draw(const workshop_radio::Tuner& tuner, bool on, float supply, float volume, const std::string& message);
 };
 }
+
+} // namespace SimulatorSandbox

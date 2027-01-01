@@ -3,6 +3,8 @@
 #include "gas/fuel_composition.hpp"
 #include <numbers>
 
+namespace SimulatorSandbox {
+
 namespace cycle {
 // A nozzle's droplets stay local. The gas network transports vapor and
 // products. Cutoff stops the pump stroke, not the existing spray or flame.
@@ -84,3 +86,5 @@ public:
     }
 };
 }
+
+} // namespace SimulatorSandbox

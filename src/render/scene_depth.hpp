@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace scene_depth {
+namespace SimulatorSandbox::scene_depth {
     // Both frusta share a D32 attachment. Reversed Z keeps fine precision at
     // distance; the far pass uses the small floats below the near pass. On
     // fixed-point devices distribute the codes evenly and split much sooner.

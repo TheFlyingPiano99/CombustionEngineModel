@@ -14,6 +14,8 @@
 #include <memory>
 #include <span>
 
+namespace SimulatorSandbox {
+
 namespace cycle { class PredictiveDrive; }
 namespace engine_document { template<class T> struct BasicDocument; }
 namespace vehicle_audio { class Feed; }
@@ -194,3 +196,5 @@ private:
     void step(float dt,Controls keys,ContactFrame& frame,Vec3 eye,Vec3 pull);
     float remainder=0,quietSeconds=0;
 };
+
+} // namespace SimulatorSandbox

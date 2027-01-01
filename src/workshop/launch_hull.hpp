@@ -3,6 +3,8 @@
 #include "common/geometry.hpp"
 #include <vector>
 
+namespace SimulatorSandbox {
+
 namespace workshop {
 // Shared by the hull loft and the water solver. x is forward, y port,
 // z upward from the design waterline. Widths are half-beams at the rail.
@@ -182,3 +184,5 @@ struct LaunchHull {
     }
 };
 }
+
+} // namespace SimulatorSandbox

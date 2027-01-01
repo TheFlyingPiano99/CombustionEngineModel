@@ -9,9 +9,16 @@
 #include <span>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 namespace inventory {
 
-enum class Item { compass, map, bible };
+struct Item {
+    enum Kind { compass,map,bible,contract } kind;
+    std::uint64_t id;
+    constexpr Item(Kind k,std::uint64_t paper=0):kind(k),id(paper) {}
+    bool operator==(const Item&) const=default;
+};
 
 // The inspection camera looks down -Z. World-space directions follow the
 // final camera basis, including the roll of the launch, not the item pose.
@@ -88,6 +95,13 @@ class Carousel {
 public:
     bool open=false;
 
+    void papers(const std::vector<std::uint64_t>& active) {
+        auto old=nearest();
+        const auto count=items.size();
+        std::erase_if(items,[&](Item i){return i.kind==Item::contract && std::ranges::find(active,i.id)==active.end();});
+        if(items.size()!=count) settle(old && contains(*old)?slot(*old):0);
+        for(auto id:active) setAvailable(Item{Item::contract,id},true);
+    }
     bool contains(Item item) const { return slot(item)<int(items.size()); }
     bool canRotate() const { return items.size()>1; }
 
@@ -268,9 +282,11 @@ inline void drawInventoryHints(const Carousel& ring,bool map,float w,float h) {
     }
     const float x=w*.5f,y=h*.807f;
     triangle({x-8,y},{x,y-9},{x+8,y},gold);
-    label(selected==Item::compass ? "POCKET COMPASS" : selected==Item::map ? "FOLDING MAP" : "BIBLE",h*.837f,26,gold);
+    label(selected==Item::compass ? "POCKET COMPASS" : selected==Item::map ? "FOLDING MAP" : selected->kind==Item::contract ? "DELIVERY CONTRACT" : "BIBLE",h*.837f,26,gold);
     label(ring.canRotate()
           ? "A / LEFT   PREVIOUS       D / RIGHT   NEXT       CLICK / ENTER   USE       TAB / ESC   CLOSE"
           : "CLICK / ENTER   USE       TAB / ESC   CLOSE",h*.914f,17,ivory);
 }
 } // namespace inventory
+
+} // namespace SimulatorSandbox

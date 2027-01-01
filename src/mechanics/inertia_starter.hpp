@@ -4,6 +4,8 @@
 #include <numbers>
 #include <stdexcept>
 
+namespace SimulatorSandbox {
+
 /*
     Inertia starter (Eclipse type) of a large aircraft engine, worked by a spring-loaded three-position
     switch (see InertiaStarterSwitch): held down, a small electric motor winds a light, very fast flywheel
@@ -177,3 +179,5 @@ private:
     T slipSpeed_rad_s = T(0);
     T motorSupply = T(1);
 };
+
+} // namespace SimulatorSandbox

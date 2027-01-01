@@ -12,7 +12,7 @@ LeafSeason seasonAt(const foliage::Palette& palette,foliage::Species species,flo
 
 // The GPU instance keeps the sampled blade's actual length and half
 // width, release height and species + random phase. Drift is CPU-only.
-void EngineScene::shed(const Instance& tree,int count,float retained) {
+void Scene::shed(const Instance& tree,int count,float retained) {
     const auto p=tree.positionAngle,s=tree.sizeTint;
     const int asset=int(s.w);
     const auto layout=leafLayout(asset);
@@ -30,7 +30,7 @@ void EngineScene::shed(const Instance& tree,int count,float retained) {
     }
 }
 
-void EngineScene::shakeTree(planar_contact::VegetationImpact hit) {
+void Scene::shakeTree(planar_contact::VegetationImpact hit) {
     if(!hit.vegetation || hit.vegetation>trees->size() || hit.joules<20) return;
     const auto& tree=(*trees)[hit.vegetation-1];
     const auto p=tree.positionAngle,s=tree.sizeTint;
@@ -57,7 +57,7 @@ void EngineScene::shakeTree(planar_contact::VegetationImpact hit) {
     shed(tree,int(amount*(1+4*season.fall)+leafRandom()),season.density);
 }
 
-void EngineScene::advanceLeaves(float dt,Vector3 eye,Vector2 wind) {
+void Scene::advanceLeaves(float dt,Vector3 eye,Vector2 wind) {
     dt=std::clamp(dt,0.f,.25f);
     if(dt<=0) return;
     for(size_t i=0;i<impulses.size();++i) {

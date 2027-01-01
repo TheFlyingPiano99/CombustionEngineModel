@@ -1,6 +1,8 @@
 #pragma once
 #include <array>
 
+namespace SimulatorSandbox {
+
 namespace workshop_ui {
 // Five columns by seven rows of workshop stencil lettering.
 using Glyph = std::array<unsigned char, 7>;
@@ -72,3 +74,5 @@ constexpr Glyph glyph(char c) {
     }
 }
 }
+
+} // namespace SimulatorSandbox

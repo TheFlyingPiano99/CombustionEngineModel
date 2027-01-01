@@ -3,6 +3,8 @@
 #include <cstdio>
 #include <cstdlib>
 
+namespace SimulatorSandbox {
+
 namespace world::routes {
 // Optional worker timings. Each lap measures only the preceding stage.
 struct RouteTimer {
@@ -22,3 +24,5 @@ struct RouteTimer {
     }
 };
 }
+
+} // namespace SimulatorSandbox

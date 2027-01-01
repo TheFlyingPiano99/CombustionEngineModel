@@ -1,6 +1,8 @@
 #pragma once
 #include "world/route_curve.hpp"
 
+namespace SimulatorSandbox {
+
 namespace world::routes {
 struct BridgeSettings {
     double shortSpan=40;
@@ -45,3 +47,5 @@ double approachFoot(const Curve&,double station,int direction,double height,doub
 Crossing plan(Curve curve,std::span<const Span> intervals,BridgeSettings settings={});
 bool elevate(std::span<Crossing> crossings,const Ground& ground,BridgeSettings settings={});
 }
+
+} // namespace SimulatorSandbox

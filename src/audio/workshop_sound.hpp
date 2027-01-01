@@ -6,6 +6,8 @@
 #include <cstdint>
 #include "hydraulics/fluid_loss.hpp"
 
+namespace SimulatorSandbox {
+
 // Output-rate voices, independent of the gas solver's adaptive sample clock.
 // Slots: electric boost, primer, auxiliary water, then their shaft-driven counterparts.
 class WorkshopSound {
@@ -87,3 +89,5 @@ private:
     std::array<double, 6> speed{}, phase{};
     double age = 1;
 };
+
+} // namespace SimulatorSandbox

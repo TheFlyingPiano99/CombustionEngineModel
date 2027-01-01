@@ -1,6 +1,8 @@
 #pragma once
 #include "render/route_draw.hpp"
 
+namespace SimulatorSandbox {
+
 namespace route_draw {
 constexpr double gauge=trackGauge,headWidth=railHeadWidth,pitch=.65,sleeperHeight=.075;
 enum class Kind { timber,web,steel,foundation,girder,pier,guard };
@@ -143,3 +145,5 @@ std::optional<Details> trackDetails(const Drawing<Vertex>& drawing,const Resolut
     return out;
 }
 }
+
+} // namespace SimulatorSandbox

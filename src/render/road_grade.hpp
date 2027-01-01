@@ -5,6 +5,8 @@
 #include <optional>
 #include <span>
 
+namespace SimulatorSandbox {
+
 namespace terrain {
 // The valley detector sees both road and rail routes. Only a railway
 // formation may change the DEM. Roads solve grade on the separate sweep.
@@ -327,3 +329,5 @@ public:
 
 };
 }
+
+} // namespace SimulatorSandbox

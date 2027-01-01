@@ -213,7 +213,8 @@
         } else if(selectingLine || breakNotice>0) {
             char hint[64];
             if(selectingLine) {
-                const char* target=hover && hover->anchor.kind==Winch::Kind::boat ? "BOAT CLEAT" :
+                const char* target=hover && hover->anchor.kind==Winch::Kind::crate ? "CRATE EYE" :
+                                   hover && hover->anchor.kind==Winch::Kind::boat ? "BOAT CLEAT" :
                                    hover && hover->anchor.kind==Winch::Kind::truck ? "TRUCK TOW POINT" :
                                    "RING OR VEHICLE";
                 std::snprintf(hint,sizeof(hint),"CLICK %s  /  %.0f M  -  RMB LOOK",target,Winch::limit);

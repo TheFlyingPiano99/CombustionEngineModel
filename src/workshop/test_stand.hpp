@@ -5,8 +5,10 @@
 #include "airflow/CFD_simulation.hpp"
 #include "workshop/breeze.hpp"
 #include "workshop/scene_units.hpp"
-#include "engine/engine_scene_state.hpp"
+#include "engine/scene_state.hpp"
 #include "character/engineer_girl.hpp"
+
+namespace SimulatorSandbox {
 
 /*
     Geometry of the test stand shared by the CFD, the engineer and the 3D view, in the engine block frame
@@ -29,25 +31,25 @@ namespace test_stand {
         float cameraDistance_m;
     };
 
-    inline Layout layout(EngineSceneModel model) {
+    inline Layout layout(SceneModel model) {
         constexpr float u = unitsPerMeter;
         switch (model) {
-        case EngineSceneModel::inlineFour:
+        case SceneModel::inlineFour:
             return {.4f, .72f, {.16f, .085f, -.06f}, {-.88f,-.35f}, -.52f, -2.6f,
                     {-1.35f,.7f},1.2f,3.2f};
-        case EngineSceneModel::inlineSix:
+        case SceneModel::inlineSix:
             return {.62f, 1.f, {.28f, .11f, -.085f}, {-1.1f, -.36f}, -.52f, -2.9f,
                     {-1.55f, .8f}, 1.3f, 4.f};
-        case EngineSceneModel::v12:
+        case SceneModel::v12:
             // A Merlin-sized V12 with its reduction gear nose; she stands behind it in the big slipstream, a little
             // off the crankshaft axis.
             return {0.85f, 1.6f, {0.40f, 0.24f, -0.20f}, {-2.0f, -0.6f}, -0.52f, -3.4f, {-2.7f, 1.5f}, 2.5f,
                     6.6f};
-        case EngineSceneModel::singleTwoStroke:
+        case SceneModel::singleTwoStroke:
             // A 50 cc single on a small bench stand; she stands behind it, off to the side of the camera's view.
             return {0.12f, 0.27f, {0.03f, 0.05f, -0.055f}, {-0.9f, -0.7f}, -0.52f, -1.6f, {-1.3f, 0.45f}, 1.0f,
                     2.6f};
-        case EngineSceneModel::v8:
+        case SceneModel::v8:
         default:
             return {propellerHubX_m, 1.0f, {0.68f / u, 0.44f / u, -0.30f / u}, {-1.05f, -0.28f}, -0.52f, -2.9f,
                     {-5.4f / u, 2.6f / u}, 1.3f, 13.0f / u};
@@ -124,7 +126,7 @@ namespace test_stand {
         return -(0.5f * propellerDiameter_m + 0.40f * size / unitsPerMeter + 0.25f);
     }
 
-    inline float deckHeight_m(EngineSceneModel model, float propellerDiameter_m) {
+    inline float deckHeight_m(SceneModel model, float propellerDiameter_m) {
         return deckHeight_m(propellerDiameter_m, layout(model).size);
     }
 
@@ -141,7 +143,7 @@ namespace test_stand {
         std::array<float, 3> min_m, max_m;
     };
 
-    inline Domain airflowDomain(EngineSceneModel model, float propellerDiameter_m) {
+    inline Domain airflowDomain(SceneModel model, float propellerDiameter_m) {
         const auto stand = layout(model);
         const float radius = 0.5f * propellerDiameter_m;
         const float deck = deckHeight_m(model, propellerDiameter_m);
@@ -162,11 +164,11 @@ namespace test_stand {
                 std::clamp(point[1], movementArea.y_m[0], movementArea.y_m[1])};
     }
 
-    inline float floorHeight_m(EngineSceneModel model, float diameter) {
+    inline float floorHeight_m(SceneModel model, float diameter) {
         return deckHeight_m(model, diameter) - 0.16f / unitsPerMeter;
     }
 
-    inline float groundHeight_m(EngineSceneModel model, float diameter, float x, float y) {
+    inline float groundHeight_m(SceneModel model, float diameter, float x, float y) {
         const auto stand = layout(model);
         return x >= stand.deckX_m[0] && x <= stand.deckX_m[1] && std::abs(y) <= stand.deckHalfWidth_m
             ? deckHeight_m(model, diameter) : floorHeight_m(model, diameter);
@@ -174,7 +176,7 @@ namespace test_stand {
 
     // The engineer stands behind the engine in (or beside) its slipstream, turned toward the default camera;
     // feet_m and heading_rad place her elsewhere on the deck.
-    inline EngineerGirl makeEngineer(EngineSceneModel model, float propellerDiameter_m,
+    inline EngineerGirl makeEngineer(SceneModel model, float propellerDiameter_m,
                                      std::optional<std::array<float, 2>> feet_m = {},
                                      std::optional<float> heading_rad = {}) {
         const auto stand = layout(model);
@@ -184,7 +186,7 @@ namespace test_stand {
     }
 
     inline EngineerGirl makeEngineer(float propellerDiameter_m) {
-        return makeEngineer(EngineSceneModel::v8, propellerDiameter_m);
+        return makeEngineer(SceneModel::v8, propellerDiameter_m);
     }
 
     /*
@@ -290,18 +292,18 @@ namespace test_stand {
             float leadingEdgeX_m, z_m, root_m, span_m, chord_m;
         };
 
-        inline DefaultObstacle defaultObstacle(EngineSceneModel model, float propellerDiameter_m) {
+        inline DefaultObstacle defaultObstacle(SceneModel model, float propellerDiameter_m) {
             const float radius = 0.5f * propellerDiameter_m;
             // Behind the aft end of the engine's airflow obstacles, well clear of its wake, so the smoke lines
             // settle before they reach it; a chord of at least seven CFD cells. It may reach past the engineer since
             // it spans the other side of the slipstream, and its post stays on the deck.
             float engineAftX_m, gap_m, chord_m;
             switch (model) {
-            case EngineSceneModel::v12: engineAftX_m = -0.87f; gap_m = 1.0f; chord_m = 1.0f; break;
-            case EngineSceneModel::singleTwoStroke: engineAftX_m = -0.30f; gap_m = 0.25f; chord_m = 0.32f; break;
-            case EngineSceneModel::inlineFour: engineAftX_m = -.28f; gap_m = .65f; chord_m = .54f; break;
-            case EngineSceneModel::inlineSix: engineAftX_m = -.47f; gap_m = .75f; chord_m = .65f; break;
-            case EngineSceneModel::v8:
+            case SceneModel::v12: engineAftX_m = -0.87f; gap_m = 1.0f; chord_m = 1.0f; break;
+            case SceneModel::singleTwoStroke: engineAftX_m = -0.30f; gap_m = 0.25f; chord_m = 0.32f; break;
+            case SceneModel::inlineFour: engineAftX_m = -.28f; gap_m = .65f; chord_m = .54f; break;
+            case SceneModel::inlineSix: engineAftX_m = -.47f; gap_m = .75f; chord_m = .65f; break;
+            case SceneModel::v8:
             default: engineAftX_m = -0.29f; gap_m = 0.75f; chord_m = 0.65f; break;
             }
             return {engineAftX_m - gap_m, 0.04f * chord_m, 0.1f * radius, std::max(0.9f * radius, 2 * chord_m), chord_m};
@@ -333,13 +335,13 @@ namespace test_stand {
     }
 
     // The centre of the default wing's chord line at mid-span: every obstacle's default centre.
-    inline std::array<float, 3> defaultObstacleCentre(EngineSceneModel model, float propellerDiameter_m) {
+    inline std::array<float, 3> defaultObstacleCentre(SceneModel model, float propellerDiameter_m) {
         const auto d = detail::defaultObstacle(model, propellerDiameter_m);
         return {d.leadingEdgeX_m - 0.5f * d.chord_m * std::cos(defaultIncidence_rad), d.root_m + 0.5f * d.span_m,
                 d.z_m - 0.5f * d.chord_m * std::sin(defaultIncidence_rad)};
     }
 
-    inline FlowObstacle flowObstacle(EngineSceneModel model, float propellerDiameter_m,
+    inline FlowObstacle flowObstacle(SceneModel model, float propellerDiameter_m,
                                      const FlowObstaclePose& pose = {}) {
         const auto d = detail::defaultObstacle(model, propellerDiameter_m);
         const auto centre = defaultObstacleCentre(model, propellerDiameter_m);
@@ -367,7 +369,7 @@ namespace test_stand {
 
     // Convert shared floor coordinates to offsets from this stand's default obstacle.
     // Vertical travel still respects the local airflow domain.
-    inline std::array<std::array<float, 2>, 3> flowObstacleOffsetRange(EngineSceneModel model,
+    inline std::array<std::array<float, 2>, 3> flowObstacleOffsetRange(SceneModel model,
                                                                        float propellerDiameter_m) {
         const auto domain = airflowDomain(model, propellerDiameter_m);
         const auto centre = defaultObstacleCentre(model, propellerDiameter_m);
@@ -408,7 +410,7 @@ namespace test_stand {
         return .12f + (horizontal ? 0.f : rakeHalfSpan_m(spacing));
     }
 
-    inline SmokeRake smokeRake(EngineSceneModel model, float diameter, float height_m = 1.35f,
+    inline SmokeRake smokeRake(SceneModel model, float diameter, float height_m = 1.35f,
                                bool horizontal = false, float spacing = 1, std::array<float, 2> offset_m = {0, .52f}) {
         const auto [x, y] = clampToWorkshop({rakeHomeX_m + offset_m[0], offset_m[1]});
         const float half = rakeHalfSpan_m(spacing);
@@ -461,7 +463,7 @@ namespace test_stand {
         with the propeller but blocks the air like a part of the block.
     */
     template <class T>
-    CFD_simulation::Settings airflowSettings(EngineSceneModel model, float propellerDiameter_m,
+    CFD_simulation::Settings airflowSettings(SceneModel model, float propellerDiameter_m,
                                              const EngineerGirl& engineer, const EngineLayout<T>& engine,
                                              const FlowObstaclePose& obstaclePose = {},
                                              SpinnerShape shape = SpinnerShape::ogive,
@@ -547,3 +549,5 @@ namespace test_stand {
     }
 
 }
+
+} // namespace SimulatorSandbox

@@ -15,6 +15,8 @@
 #include "editor/physical_input.hpp"
 #include "ui/gui.hpp"
 
+namespace SimulatorSandbox {
+
 /*
     The engine editor dialog's model: which part is selected (kept by its PartKey so it is found again after the
     layout is rebuilt), the engine's design and the layout changes made to it, the rows the dialog shows and what
@@ -188,7 +190,7 @@ namespace engine_editor {
         // The dialog's rows for the selected part, or for the whole block with nothing selected. The state gives
         // live readings and may be empty.
         template<class Engine>
-        EditorReading read(const Engine& engine, const EngineSceneState<float>* state) {
+        EditorReading read(const Engine& engine, const SceneState<float>* state) {
             rows.clear();
             actions.clear();
             const auto layoutPointer = engine.getEngineLayout();
@@ -298,7 +300,7 @@ namespace engine_editor {
         static std::string millimetres(const LayoutPoint<float>& p) {
             return std::format("{:+.0f} {:+.0f} {:+.0f} MM", p[0] * 1000, p[1] * 1000, p[2] * 1000);
         }
-        static std::string contents(const EngineSceneState<float>::Gas& gas) {
+        static std::string contents(const SceneState<float>::Gas& gas) {
             const char* what = gas.burning                ? "BURNING"
                                : gas.fuelFraction > 0.02f  ? "FUEL CHARGE"
                                : gas.exhaustFraction > 0.3f ? "EXHAUST"
@@ -322,7 +324,7 @@ namespace engine_editor {
 
         template<class Engine>
         void partRows(const Engine& engine, const EngineLayout<float>& layout, PartRef part,
-                      const EngineSceneState<float>* state) {
+                      const SceneState<float>* state) {
             switch (part.kind) {
             case PartKind::cylinder: {
                 const auto& c = layout.cylinders[part.index];
@@ -372,7 +374,7 @@ namespace engine_editor {
                     const auto& spans = state->liquidSpans[part.index];
                     readout("ENDS", std::format("{:+.1f} / {:+.1f} KPA",
                         spans.front().fromPressure_Pa * 0.001f, spans.back().toPressure_Pa * 0.001f));
-                    const auto [low, high] = std::ranges::minmax_element(spans, {}, &EngineSceneState<float>::LiquidSpan::flow_m3_s);
+                    const auto [low, high] = std::ranges::minmax_element(spans, {}, &SceneState<float>::LiquidSpan::flow_m3_s);
                     readout("FLOW", low == high ? std::format("{:+.2f} L/MIN", low->flow_m3_s * 60000)
                         : std::format("{:+.2f} TO {:+.2f} L/MIN", low->flow_m3_s * 60000, high->flow_m3_s * 60000));
                 }
@@ -564,3 +566,5 @@ namespace engine_editor {
         }
     };
 }
+
+} // namespace SimulatorSandbox

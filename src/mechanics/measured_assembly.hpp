@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 namespace engine_document {
 // Partially dimensioned assemblies can be motored through a cycle without
 // inventing mass, rod lengths, gas paths, or a load for the combustion solver.
@@ -87,3 +89,5 @@ struct MeasuredAssembly {
     }
 };
 }
+
+} // namespace SimulatorSandbox

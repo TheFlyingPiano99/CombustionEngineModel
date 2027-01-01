@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 namespace forward_plus {
 // A cluster's light set is the intersection of its column, row and
 // depth-slice masks. This avoids allocating a dense 3D grid or imposing a
@@ -75,3 +77,5 @@ void collect(std::vector<Light>& out,const Lighting& lights,float unit) {
         out.push_back({{f.position.x,f.position.y,f.position.z,5*f.range},f.color,Light::flame});
 }
 } // namespace forward_plus
+
+} // namespace SimulatorSandbox

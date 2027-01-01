@@ -4,6 +4,8 @@
 #include <string>
 #include <utility>
 
+namespace SimulatorSandbox {
+
 namespace route_fixture {
 // Tiny uncompressed MVTs, including tile-buffer coordinates outside the extent.
 inline std::string varint(std::uint64_t v) {
@@ -13,7 +15,8 @@ inline std::string varint(std::uint64_t v) {
 }
 inline std::string number(int field,int value) { return varint(field*8)+varint(value); }
 inline std::string blob(int field,std::string s) { return varint(field*8+2)+varint(s.size())+s; }
-inline std::string layer(int id,std::string kind,std::initializer_list<std::pair<int,int>> points) {
+inline std::string layer(int id,std::string kind,std::initializer_list<std::pair<int,int>> points,
+                         std::string streetName={}) {
     const bool wet=kind=="water";
     std::string geom;
     const auto delta=[](int x){return varint(x<0 ? -2*x-1 : 2*x);};
@@ -33,6 +36,7 @@ inline std::string layer(int id,std::string kind,std::initializer_list<std::pair
         ++index;
     };
     tag("class",kind);
+    if(!streetName.empty()) tag("name",streetName);
     if(id==10) {
         tag("brunnel","bridge");
         tag("width","6.25 m");
@@ -43,6 +47,8 @@ inline std::string layer(int id,std::string kind,std::initializer_list<std::pair
         tag("surface","concrete");
     }
     const auto feature=number(1,id)+blob(2,tags)+number(3,wet?3:2)+blob(4,geom);
-    return blob(3,blob(1,wet?"water":"transportation")+blob(2,feature)+table+number(5,4096)+number(15,2));
+    return blob(3,blob(1,wet?"water":streetName.empty()?"transportation":"transportation_name")+blob(2,feature)+table+number(5,4096)+number(15,2));
 }
 }
+
+} // namespace SimulatorSandbox

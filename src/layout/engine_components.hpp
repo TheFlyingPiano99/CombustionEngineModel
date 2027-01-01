@@ -2,6 +2,8 @@
 #include <cmath>
 #include <variant>
 
+namespace SimulatorSandbox {
+
 // Hardware descriptions shared by the engine layouts and both views. Operating state and equations
 // remain in the gas, hydraulic and electrical solvers.
 namespace engine_components {
@@ -66,3 +68,5 @@ namespace engine_components {
         }, hardware);
     }
 }
+
+} // namespace SimulatorSandbox

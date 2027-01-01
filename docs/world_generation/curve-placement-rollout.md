@@ -4,9 +4,19 @@ The 31 December 2026 Windows Release (8.7.3) puts ordinary driving, the menu, fr
 
 The final radii are 1,000 m for rounded outlines, 750 m for geometry and 750 m for GPU selection. The short and long bridge height defaults are 1 m and 5 m respectively. Curves and district routing still cover the loaded terrain. The default F8 cycle ends with separate geometry and GPU status views. Grey GPU tiles are available, orange tiles are uploading and green tiles have a completed upload. Changing the short or long bridge height refits affected profiles. New settings can supersede an old mesh without camera motion.
 
+## Shared scheduling and curve tiles
+
+The scheduler checks the latest camera position and direction before it assigns waiting jobs. It groups eligible work by distance to the nearest edge in 100 m bands. Below 100 m, the nearest job wins even behind the driver. In each subsequent band, work intersecting the horizontal camera cone goes first, then distance decides. Turning reprioritizes pending work. Existing claims retain their owners.
+
+Road and rail curves and paint now use zoom 14 work tiles. Each covers two by two zoom 15 elevation tiles. F8 shows four child centres per zoom 13 source tile. A way crossing a child boundary keeps one shared horizontal fit. Each stroke belongs to the child containing its midpoint and keeps its original marking phase. The final child merges the page in source order before testing level crossings. Downloads and published textures retain their original sizes.
+
+Building and vegetation workers use the same dispatch rules. Grass preparation, signs and crossing furniture each keep a separate pending set. The scenery workers also prepare disjoint instance batches for the next draw. A model can grow within its reserved slice without relocating other models. A CPU mirror identifies unchanged blocks of 128 instances.
+
 ## GPU residency and transfer
 
-Three Vulkan upload lanes claim work from the same nearest-eligible scheduler as geometry generation. A lane owns one district, tile or refresh at a time. The scheduler replaces unclaimed jobs when the eye or eligible geometry changes. Each lane selects a 750 m slice, builds its compact vertex, index and instance data, then writes a new host-visible coherent Vulkan allocation. Memory admission and allocation are serialized. The lanes do not submit commands to the graphics queue.
+Three Vulkan upload lanes claim work from the same camera-aware scheduler as geometry generation. A lane owns one district, tile or refresh at a time. The scheduler replaces unclaimed jobs when the camera turns, moves or the eligible geometry changes. Each lane selects a 750 m slice, builds its compact vertex, index and instance data, then writes a private host-visible coherent Vulkan allocation. Memory admission and allocation are serialized. The lanes do not submit commands to the graphics queue.
+
+The upload worker bounds groups of 256 triangles or 128 prism instances. Each colour or shadow pass tests those bounds in its own clip space and draws consecutive visible groups together. Refreshes can reuse one retired buffer from the same active district after its frame fence signals. The renderer releases the spare when the district leaves the view or changes, or when device memory runs low. Set `ENGINE_TEST_ROUTE_REFRESH=1` to log large refresh times and buffer reuse without tracing the geometry solver.
 
 After the previous frame fence, the render thread consumes completed transfers, rechecks their sources and updates the draw list and coverage together. Obsolete allocations are released by a retirement worker. The 750 m disk, the camera far clipping plane, superseded revisions, full coverage by a newer district and the 256 GPU coverage slots govern GPU residency. CPU cache pressure is separate. A missing GPU slice does not qualify as an uploaded district. The shader restores terrain paint where the current frame has no uploaded owner.
 
@@ -16,7 +26,7 @@ The earlier matched single-lane comparison had 83,340 destination pavement faces
 
 The final 8.7.3 focused checks passed for road placement, route ground and Vulkan forward lighting. The route ground test includes tangent and excluded footprints, horizontal and vertical far planes, upload status transitions and bridge defaults. The river fork now checks the joined elevation against configured clearance plus girder depth.
 
-The following earlier tests used a 500 m GPU radius and a 10 m long bridge default. The 8.7.1 Release passed all seven CTest targets in 212.90 s with two test slots. These were `road_placement`, `route_ground`, `route_release`, `engine_scene`, `terrain_cache`, `forward_plus` and `workshop_ui`. The lane regression filled three workers, changed eligibility while they were occupied and released one. The new closest job completed before older work, with no stale or duplicate claims.
+The following earlier tests used a 500 m GPU radius and a 10 m long bridge default. The 8.7.1 Release passed all seven CTest targets in 212.90 s with two test slots. These were `road_placement`, `route_ground`, `route_release`, `scene`, `terrain_cache`, `forward_plus` and `workshop_ui`. The lane regression filled three workers, changed eligibility while they were occupied and released one. The new closest job completed before older work, with no stale or duplicate claims.
 
 The hidden daylight replay produced all 12 fixture images. Across five low views, none of 4,800 sampled pixels showed ground through the pavement. The full-detail hangar flight crossed both exits on each of two laps and used streamed terrain on the second turn. Vulkan synchronization validation reported no errors. Sampled local GPU use peaked at 1,120,006,144 bytes. The flight did not require traffic. These runs overlapped compilation and do not establish frame rates.
 
@@ -68,7 +78,7 @@ The final interactive executable is `build/route-verify/Release/PassingThrough-8
 The earlier 500 m upload replay used `build/route-verify/Release/PassingThrough-8.7.2.exe` (SHA-256 `2438C75D9A03C33947F668C3C33012CFA77B51CC95DDEFE351E499AB16A22845`). The separate production build was configured from a clean directory with testing off and rebuilt after the radius and F8 updates. Run from the repository root with the desktop free for the visible workloads.
 
 ```powershell
-ctest --test-dir build/route-integration -C Release -R '^(road_placement|route_ground|route_release|terrain_cache|forward_plus|engine_scene|workshop_ui)$' --output-on-failure
+ctest --test-dir build/route-integration -C Release -R '^(road_placement|route_ground|route_release|terrain_cache|forward_plus|scene|workshop_ui)$' --output-on-failure
 ./tests/Test-RouteTravel.ps1 -Build build/route-review/Release
 ./tests/Test-RoutePaint.ps1 -Build build/route-review/Release
 ./tests/Test-RoutePaint.ps1 -Build build/route-review/Release -Cases
