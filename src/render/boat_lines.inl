@@ -359,7 +359,7 @@ void EngineScene::buildLaunches(Mesh& mesh) {
             buildFishingBoat(snapshot,b);
         }
         if(first!=mesh.size() || cardInRange(boatCard,observer,pos,vehicleCardRange(objectRanges)))
-            collectLantern(b);
+            collectLantern(b,id);
         boatDraws.push_back({id,first,mesh.size(),0,0,pos,b.heading,{}});
         if(first==mesh.size()) continue;
         const auto& rig=b.rig;

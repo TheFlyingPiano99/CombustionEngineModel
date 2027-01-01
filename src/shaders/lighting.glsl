@@ -76,12 +76,11 @@ vec4 vegetation(int species,float z) {
 #endif
 #ifndef PLANT_UNIFORMS_ONLY
 
-struct LocalLight {
-    vec4 sphere;
-    vec3 color;
-    uint source;
-};
-layout(std430,set=LIGHTING_SET,binding=9) readonly buffer LocalLights { LocalLight sources[]; };
+// Two streams at binding 9. Bounds are contiguous for compute. Color and
+// source address are only fetched by surviving fragment candidates.
+layout(std430,set=LIGHTING_SET,binding=9) readonly buffer LocalLights { uvec4 lightData[]; };
+vec4 lightBounds(uint i) { return uintBitsToFloat(lightData[i]); }
+uvec4 lightProfile(uint i) { return lightData[lighting.lightGrid.w+i]; }
 // Logarithmic view-space depth, independent of the two reversed-Z
 // projections. Both transparent surfaces and the water resolve use this.
 uint lightSlice(float z) {
@@ -571,16 +570,17 @@ vec3 clusteredLight(vec3 p,vec3 n,bool shadowed,bool vehiclesOnly) {
         if(bits==0u) continue;
         for(uint i=first;i<min(first+32u,grid.w);++i) {
             if((bits&(1u<<(i-first)))==0u) continue;
-            uint id=sources[i].source;
+            uvec4 profile=lightProfile(i);
+            uint id=profile.w;
             if(id==0xffffffffu) {
                 if(!vehiclesOnly) sum+=workshopLight(p,n,shadowed);
             } else if(id==0xfffffffeu) {
                 if(vehiclesOnly) continue;
-                vec4 s=sources[i].sphere;
+                vec4 s=lightBounds(i);
                 vec3 v=s.xyz-p;
                 float d=length(v),r=5.*d/s.w;
                 float facing=max(0.,dot(n,v)/max(d,1e-4));
-                sum+=sources[i].color*toonStep(facing/(1.+2.*r*r));
+                sum+=uintBitsToFloat(profile.xyz)*toonStep(facing/(1.+2.*r*r));
             } else {
                 int rig=int(id>>3u);
                 if(rig>=int(lighting.fleet.w)) continue;

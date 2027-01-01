@@ -258,7 +258,7 @@ namespace {
             lighting.addTraffic(car);
         }
         forward_plus::collect(sources,lighting,u);
-        require(lighting.vehicleLayerCount()==0 && lighting.unshadowed.size()==cars.size() &&
+        require(lighting.vehicles.empty() && lighting.unshadowed.size()==cars.size() &&
                 sources.size()==6*cars.size() && sources.back().source==8*(cars.size()-1)+5,
                 "Every head, tail and brake lamp reaches Forward+ without allocating traffic shadow maps");
         for(const auto& source:sources) {
@@ -308,7 +308,7 @@ namespace {
         EngineScene::Lighting railLights;
         railLights.addVehicle(rail);
         forward_plus::collect(sources,railLights,u);
-        require(sources.size()==1 && railLights.vehicleLayerCount()==0 &&
+        require(sources.size()==1 && railLights.vehicles.empty() &&
                 rail.faces[0].axis.y>.999f && std::abs(rail.faces[0].position.y-4010*u)<.01f*u &&
                 sources.front().sphere.y>rail.faces[0].position.y,
                 "A rail-sized reflector follows the vehicle heading without a chassis mesh or a shadow layer");
@@ -1946,6 +1946,14 @@ static void checkRoadTransmission(const std::filesystem::path& directory) {
 
 #include "world_travel.hpp"
 
+constexpr render::ShadowBudget referenceBudget{1024,8192,1ull<<32,1ull<<34};
+static auto placed(std::vector<render::Rig> rigs) {
+    std::vector<render::Rig> direct;
+    render::schedule(rigs,direct,referenceBudget);
+    require(direct.empty(),"Fully funded shadow allocation");
+    return rigs;
+}
+
 int main(int argc, char** argv) try {
     checkWorldTravel();
     {
@@ -2339,7 +2347,7 @@ int main(int argc, char** argv) try {
         uint32_t right=0, previousSide=atlasWidth;
         float previousRadius=0;
         const Vector3 eye{1480*u,-590*u,4*u};
-        for(const auto& level:levels) {
+        for(const auto& level:levels(u)) {
             require(level.x>=right && level.x+level.side<=atlasWidth && atlasWidth+level.side<=atlasHeight,
                     "Sun shadow tiles must not overlap each other or the lamp atlas");
             require(level.radius>previousRadius && level.side<previousSide,
@@ -4162,11 +4170,14 @@ int main(int argc, char** argv) try {
                 backing.shift=0;
                 for(int i=0;i<10;++i) scene->advanceTruck(.02f,backing);
                 scene->build(state);
-                const auto beams=truckBeams();
+                const auto truckRigs=placed(scene->getLighting().vehicles);
+                require(!truckRigs.empty() && !truckRigs.back().lantern,"Missing powered truck rig");
+                const auto& truckRig=truckRigs.back();
+                const std::span beams(truckRig.faces.data(),truckRig.count);
                 require(beams.size()==8 && truck.amps>runningAmps+5 && truck.bulbs[0].light<runningLight,
                         "Stop and reverse pairs should load the bus and dim the other lamps");
                 const auto checkLantern=[&] {
-                    const auto& rigs=scene->getLighting().vehicles;
+                    const auto rigs=placed(scene->getLighting().vehicles);
                     const auto lantern=std::ranges::find(rigs,true,&EngineScene::VehicleLights::lantern);
                     require(lantern!=rigs.end() && lantern->count==6 && scene->boatCasterStart()<scene->vehicleCasterStart(),
                             "A nearby launch needs shadow casters and an independent lantern");
@@ -4186,7 +4197,7 @@ int main(int argc, char** argv) try {
                                 "All lantern faces must share one warm source and separate atlas tiles");
                         auto project=[&](Vector3 offset) {
                             auto p=Vector3Add(centre,Vector3Scale(offset,u));
-                            return QuaternionTransform({p.x,p.y,p.z,1},face.shadowMatrix());
+                            return QuaternionTransform({p.x,p.y,p.z,1},face.projection(u));
                         };
                         const auto glass=project(Vector3Scale(direction,.10f));
                         const auto blocker=project(Vector3Scale(direction,.35f));
@@ -4210,10 +4221,10 @@ int main(int argc, char** argv) try {
                             "The nearby launch and truck both cast shadows");
                     EngineScene::Lighting mixed;
                     mixed.addVehicle({});
-                    require(mixed.vehicleLayerCount()==0,"No shadow layers for unpowered vehicles");
+                    require(mixed.vehicles.empty(),"No shadow layers for unpowered vehicles");
                     for(int i=0;i<3;++i) mixed.addVehicle(source[0]);
                     for(int i=0;i<2;++i) mixed.addVehicle(source[1]);
-                    require(mixed.vehicleLayerCount()==4 && mixed.vehicles.size()==5,
+                    require(render::schedule(mixed.vehicles,mixed.unshadowed,referenceBudget).layers==4 && mixed.vehicles.size()==5,
                             "Three lanterns and two trucks use four independent shadow layers");
                     std::vector<Vector4> tiles;
                     for(const auto& rig:mixed.vehicles) for(unsigned j=0;j<rig.count;++j) {
@@ -4240,11 +4251,11 @@ int main(int argc, char** argv) try {
                             "Each lit lens needs loaded copper, an individual filament and outward beam");
                     const auto& beam=beams[i];
                     const auto tile=beam.shadowTile;
-                    const auto matrix=beam.shadowMatrix();
+                    const auto matrix=beam.projection(u);
                     auto remote=beam;
                     remote.position={16000*u,-14000*u,500*u};
-                    const auto relative=MatrixToFloatV(beam.shadowMatrix(true));
-                    const auto distant=MatrixToFloatV(remote.shadowMatrix(true));
+                    const auto relative=MatrixToFloatV(beam.projection(u,true));
+                    const auto distant=MatrixToFloatV(remote.projection(u,true));
                     for(int j=0;j<16;++j)
                         require(relative.v[j]==distant.v[j],"Local shadow projection must not depend on map origin");
                     auto depth=[&](float fraction) {
@@ -4308,7 +4319,7 @@ int main(int argc, char** argv) try {
                     scene->setObserver({0,0,315*u});
                     scene->build(state);
                     require(lighting.lamp.color.x>0 && !lighting.lampShadow && scene->getPropellerVertices().empty() &&
-                            distantLantern() && lighting.vehicleLayerCount()==1 && !truckBeams().empty(),
+                            distantLantern() && lighting.vehicles.size()==1 && !truckBeams().empty(),
                             "Only the truck still casts shadows; the workshop and launch stay lit");
                     scene->setObserver(Vector3Add(scene->boatPosition(),{0,0,475*u}));
                     scene->build(state);
@@ -4325,7 +4336,7 @@ int main(int argc, char** argv) try {
                             }),"Truck shadows fade before the billboard transition");
                     scene->setObserver(Vector3Add(scene->truckPosition(),{0,0,1990*u}));
                     scene->build(state);
-                    require(!lighting.vehicleLayerCount() && !scene->activeTruckVisible() &&
+                    require(lighting.vehicles.empty() && !scene->activeTruckVisible() &&
                             std::ranges::any_of(lighting.unshadowed,[](const auto& rig){
                                 return !rig.lantern && rig.faces[0].headlight && rig.faces[0].color.x>0;
                             }),"A truck billboard lights the road without shadow passes");
@@ -4335,7 +4346,7 @@ int main(int argc, char** argv) try {
                     const auto& cards=scene->instances();
                     require(cards[EngineScene::truckCard].size()==1 && cards[EngineScene::boatCard].size()==1 &&
                             cards[EngineScene::hangarCard].size()==1 && lighting.lamp.color.x>0 && !lighting.lampShadow &&
-                            lighting.unshadowed.size()==2 && distantLantern() && lighting.vehicleLayerCount()==0 &&
+                            lighting.unshadowed.size()==2 && distantLantern() && lighting.vehicles.empty() &&
                             std::ranges::any_of(lighting.unshadowed,[](const auto& rig){
                                 return !rig.lantern && rig.faces[0].headlight && rig.faces[0].color.x>0;
                             }),"All three billboards retain powered lights beyond the old truck cutoff");
@@ -4798,7 +4809,7 @@ int main(int argc, char** argv) try {
                             "Spawn a second predictive launch over open water");
                     port->build(state);
                     require(!port->boat.rig.mooring.deployed(),"An open-water launch has no starter line");
-                    const auto& lamps=port->getLighting().vehicles;
+                    const auto lamps=placed(port->getLighting().vehicles);
                     require(lamps.size()==2 && lamps[0].lantern && lamps[1].lantern &&
                             lamps[0].count==6 && lamps[1].count==6 &&
                             Vector3Distance(lamps[0].center,lamps[1].center)>9*u &&
@@ -4820,7 +4831,9 @@ int main(int argc, char** argv) try {
                     port->takeControl(Target::boat,0);
                     require(b.tow && b.rig.anchor.deployed() && b.lantern,"Winch and anchor survive a launch swap");
                     port->build(state);
-                    require(lamps.size()==1 && lamps.front().lantern && lamps.front().count==6,
+                    const auto remaining=placed(port->getLighting().vehicles);
+                    require(remaining.size()==1 && remaining.front().lantern && remaining.front().count==6 &&
+                            remaining.front().id==lamps.front().id && lamps[0].id!=lamps[1].id,
                             "Switching one lantern off removes only its shadow faces");
                     port->advanceLaunch(.016f,{});
                     port->setObserver({0,0,900*u});
@@ -5514,7 +5527,7 @@ int main(int argc, char** argv) try {
                     for(int i=EngineScene::grassClose;i<=EngineScene::grassFar;++i)
                         require(grass[i].empty(),"Do not retain grass from evicted tiles");
                 }
-                const auto [firstShadow,countShadow]=scene->shadowTerrain(flight.y,sun_shadow::levels.front().radius);
+                const auto [firstShadow,countShadow]=scene->shadowTerrain(flight.y,sun_shadow::levels(test_stand::unitsPerMeter).front().radius);
                 require(countShadow>0 && countShadow<grid && firstShadow+countShadow<=grid &&
                         scene->terrainVertices()[firstShadow].position.y<=flight.y &&
                         scene->terrainVertices()[firstShadow+countShadow-1].position.y>=flight.y,
@@ -7096,7 +7109,7 @@ int main(int argc, char** argv) try {
                     for(int i=0;i<70;++i) yard->advanceTruck(.02f,{.lamp=i==0});
                     yard->build(state);
                     const auto checkTruckLights=[&] {
-                        const auto& rigs=yard->getLighting().vehicles;
+                        const auto rigs=placed(yard->getLighting().vehicles);
                         require(rigs.size()==2 && rigs[0].count==4 && rigs[1].count==4 &&
                                 !rigs[0].lantern && !rigs[1].lantern && rigs[0].layer()!=rigs[1].layer() &&
                                 Vector3Distance(rigs[0].center,rigs[1].center)>5*u,

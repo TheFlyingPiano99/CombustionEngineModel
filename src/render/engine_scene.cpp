@@ -4089,7 +4089,7 @@ bool EngineScene::buildingPatchVisible(const BuildingPatch& patch) const {
     const float distance=Vector3Distance(lastEye,patch.center);
     if(distance>std::min(buildingRadiusLimit(),lastRanges.buildingReach()*unitsPerMeter)+patch.radius)
         return false;
-    const auto& outer=sun_shadow::levels.back();
+    constexpr auto outer=sun_shadow::levels(unitsPerMeter).back();
     const float margin=50*unitsPerMeter;
     const float nearby=std::max(lastRanges.treeTransition()*unitsPerMeter,
         std::hypot(outer.radius+margin,outer.halfDepth()+margin));
@@ -4181,7 +4181,7 @@ void EngineScene::selectScenery(Vector3 eye,view_settings::Scenery ranges,const 
     const float treeRange=std::min(localRadius,ranges.treeReach()*unitsPerMeter);
     // Keep off-screen casters for the entire cascaded shadow volume,
     // including the largest crown, culling margin and camera motion.
-    const auto& outer=sun_shadow::levels.back();
+    constexpr auto outer=sun_shadow::levels(unitsPerMeter).back();
     const float margin=50*unitsPerMeter;
     const float nearby=std::max(ranges.treeTransition()*unitsPerMeter,
         std::hypot(outer.radius+margin,outer.halfDepth()+margin));
@@ -7171,30 +7171,8 @@ void EngineScene::buildLamp(std::vector<EngineSceneVertex>& mesh, const EngineSc
 
 #include "render/fishing_gear.inl"
 #include "car/car.inl"
-// Each truck fits two 512 px headlights above six 256 px rear emitters.
-// Each launch needs only half a layer: six 256 px cube faces in two rows.
-// All positions are in layer-local pixels; lights never share a depth tile.
 void EngineScene::Lighting::addVehicle(VehicleLights rig) {
-    if(!rig.count) return;
-    if(rig.shadowStrength<=0) {
-        unshadowed.push_back(rig);
-        return;
-    }
-    const bool paired=rig.lantern && !vehicles.empty() && vehicles.back().lantern &&
-                      vehicles.back().faces.front().shadowTile.y==0;
-    const float layer=float(paired ? vehicles.back().layer() : vehicleLayerCount());
-    constexpr float large=VehicleLights::side/2,small=large/2;
-    const float row=rig.lantern && !paired ? 0.f : large;
-    unsigned head=0,other=0;
-    for(unsigned i=0;i<rig.count;++i) {
-        auto& beam=rig.faces[i];
-        if(beam.headlight) beam.shadowTile={large*head++,0,large,layer};
-        else {
-            beam.shadowTile={small*(other%4),row+small*(other/4),small,layer};
-            ++other;
-        }
-    }
-    vehicles.push_back(rig);
+    if(rig.count) (rig.shadowStrength>0 ? vehicles : unshadowed).push_back(rig);
 }
 
 #include "render/truck.inl"

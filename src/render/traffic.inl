@@ -139,7 +139,10 @@ void EngineScene::Lighting::addTraffic(const traffic::Pose& car) {
         bulb.light=bulb.kind==Car::Lamp::stop ? float(car.braking) : float(car.lights && bulb.kind!=Car::Lamp::reverse);
     const auto tilt=MatrixMultiply(MatrixRotateX(car.roll),MatrixRotateY(-car.pitch));
     const auto attitude=MatrixMultiply(tilt,MatrixRotateZ(std::atan2(car.forward.y,car.forward.x)));
-    addVehicle(carLights(pos,attitude,bulbs,0.f));
+    auto rig=carLights(pos,attitude,bulbs,0.f);
+    rig.id=car.id;
+    rig.priority=0;
+    addVehicle(rig);
 }
 
 void EngineScene::buildTraffic() {

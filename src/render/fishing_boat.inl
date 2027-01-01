@@ -231,13 +231,14 @@ static std::optional<float> pickSurface(Vector3 eye,Vector3 direction,std::span<
 
 // Keep the source on the rocking launch across both hull representations.
 // Only a nearby lantern needs the six world-aligned shadow cameras.
-void EngineScene::collectLantern(const Launch& vessel) {
+void EngineScene::collectLantern(const Launch& vessel,size_t id) {
     if(!vessel.lantern) return;
     const auto centre=Vector3Add(boatPosition(vessel),Vector3Transform(meters(.12f,0,1.525f),vessel.rotation()));
     const float distance=Vector3Distance(observer,centre)/unitsPerMeter;
     const auto color=Vector3Scale({1.f,.55f,.19f},1.7f);
     constexpr Vector3 axes[]={{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
     VehicleLights rig{centre,8*unitsPerMeter,true,6};
+    rig.id=uint64_t(id)*2+1;
     rig.shadowStrength=Lighting::rangeFade(distance,Lighting::lanternShadow_m);
     if(!rig.shadowStrength) rig.count=1;
     for(size_t i=0;i<rig.count;++i) {

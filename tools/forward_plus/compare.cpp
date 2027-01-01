@@ -1,5 +1,7 @@
-// Standalone Vulkan comparison. Run from the directory containing the four SPIR-V files.
-#include "render/forward_plus.hpp"
+// Standalone Vulkan comparison. Run from the directory containing the SPIR-V files.
+#include "packing.hpp"
+#include "passes.hpp"
+#include "vulkan.hpp"
 #include <vulkan/vulkan.hpp>
 #include <algorithm>
 #include <array>
@@ -10,6 +12,7 @@
 #include <iomanip>
 #include <iostream>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 
@@ -94,9 +97,19 @@ void reportWork(const Scene& scene,const Grid& g,const uint32_t* masks) {
             auto intersection=[&](uint32_t w) {return base(x)[w]&base(g.columns+y)[w]&base(z)[w];};
             auto words=intersection(0);
             fine+=weight*std::popcount(words);
+            // Compare exact candidate sets word by word, including tail bits.
             for(unsigned w=1;w<Grid::words;++w) {
                 auto bits=intersection(w);
-                if(bits && !(words&(1u<<(w-1)))) throw std::runtime_error("Missing summary bit");
+                const auto first=b*1024+(w-1)*32;
+                const auto count=std::min(32u,g.count-std::min(first,g.count));
+                const auto valid=count==32 ? ~0u : (1u<<count)-1;
+                const auto selected=words&(1u<<(w-1)) ? bits&valid : 0u;
+                if(selected!=bits) throw std::runtime_error("Candidate ID mismatch");
+                if(scene.count==1025) {
+                    const uint32_t expected=first==32 ? 0x80000001u : first==992 ? 0x80000000u :
+                                            first==1024 ? 1u : 0u;
+                    if(bits!=expected) throw std::runtime_error("Unexpected analytical candidate ID");
+                }
                 hits+=weight*std::popcount(bits);
             }
         }
@@ -106,7 +119,7 @@ void reportWork(const Scene& scene,const Grid& g,const uint32_t* masks) {
              <<" summary="<<g.blocks<<" fine="<<fine/n<<" candidates="<<hits/n<<"\n";
 }
 
-void benchmark(vk::PhysicalDevice adapter,uint32_t family,uint32_t ticks,int warmup,int pairs) {
+void benchmark(vk::PhysicalDevice adapter,uint32_t family,uint32_t ticks,int warmup,int pairs,bool verify) {
     const float priority=1;
     vk::DeviceQueueCreateInfo queueInfo({},family,1,&priority);
     auto device=adapter.createDeviceUnique(vk::DeviceCreateInfo({},1,&queueInfo));
@@ -154,7 +167,7 @@ void benchmark(vk::PhysicalDevice adapter,uint32_t family,uint32_t ticks,int war
     auto uniform=buffer(16384,vk::BufferUsageFlagBits::eUniformBuffer);
     auto lights=buffer(maximum*sizeof(Light),vk::BufferUsageFlagBits::eStorageBuffer);
     auto masks=buffer(maskBytes,vk::BufferUsageFlagBits::eStorageBuffer|vk::BufferUsageFlagBits::eTransferSrc,true);
-    auto rigs=buffer(1024,vk::BufferUsageFlagBits::eStorageBuffer);
+    auto rigs=buffer(2*sizeof(VehicleUniform),vk::BufferUsageFlagBits::eStorageBuffer);
     constexpr auto storage=vk::DescriptorType::eStorageBuffer,ubo=vk::DescriptorType::eUniformBuffer,
                    sampled=vk::DescriptorType::eCombinedImageSampler;
     constexpr auto compute=vk::ShaderStageFlagBits::eCompute,frag=vk::ShaderStageFlagBits::eFragment;
@@ -182,9 +195,12 @@ void benchmark(vk::PhysicalDevice adapter,uint32_t family,uint32_t ticks,int war
         vk::AttachmentStoreOp::eDontCare,vk::ImageLayout::eUndefined,transfer);
     const vk::AttachmentReference ref(0,vk::ImageLayout::eColorAttachmentOptimal);
     const vk::SubpassDescription subpass({},graphics,0,nullptr,1,&ref);
-    auto pass=device->createRenderPassUnique({{},1,&attachment,1,&subpass});
+    // Synchronize the implicit final layout transition as well as color writes.
+    const vk::SubpassDependency readback(0,VK_SUBPASS_EXTERNAL,vk::PipelineStageFlagBits::eColorAttachmentOutput,
+        vk::PipelineStageFlagBits::eTransfer,vk::AccessFlagBits::eColorAttachmentWrite,vk::AccessFlagBits::eTransferRead);
+    auto pass=device->createRenderPassUnique({{},1,&attachment,1,&subpass,1,&readback});
     auto framebuffer=device->createFramebufferUnique({{},*pass,1,&*target.view,width,height,1});
-    auto cull=shader(*device,"cull"),vertex=shader(*device,"fullscreen");
+    auto cull=shader(*device,"cull"),vertex=shader(*device,verify ? "seam" : "fullscreen");
     auto computePipe=device->createComputePipelineUnique({},
         vk::ComputePipelineCreateInfo({},{{},compute,*cull,"main"},*pipelineLayout)).value;
     const auto pipeline=[&](const char* name) {
@@ -208,7 +224,8 @@ void benchmark(vk::PhysicalDevice adapter,uint32_t family,uint32_t ticks,int war
         return device->createGraphicsPipelineUnique({},vk::GraphicsPipelineCreateInfo({},stages,
             &inputs,&assembly,nullptr,&view,&raster,&samples,nullptr,&blend,&dynamic,*pipelineLayout,*pass)).value;
     };
-    const std::array pipes{pipeline("current"),pipeline("summary")};
+    std::array pipes{pipeline("current"),pipeline("summary"),vk::UniquePipeline{}};
+    if(verify) pipes[2]=pipeline("brute");
     auto queries=device->createQueryPoolUnique({{},vk::QueryType::eTimestamp,3});
     auto commands=device->createCommandPoolUnique({vk::CommandPoolCreateFlagBits::eResetCommandBuffer,family});
     auto cmd=device->allocateCommandBuffers({*commands,vk::CommandBufferLevel::ePrimary,1}).front();
@@ -226,49 +243,73 @@ void benchmark(vk::PhysicalDevice adapter,uint32_t family,uint32_t ticks,int war
     submit();
 
     std::cout<<"scene,lights,pixels,pair,mode,cull_ms,shade_ms,total_ms\n"<<std::fixed<<std::setprecision(6);
-    for(const Scene& scene:scenes) {
+    constexpr Scene samples[]={{"profiles",1025,false,true}};
+    for(const Scene& scene:verify ? std::span<const Scene>(samples) : std::span<const Scene>(scenes)) {
         const float tangent=std::tan(PI/6);
         View view{Grid(width,height,scene.count),{0,0,0,Grid::tile},{1,0,0,tangent*width/height},
                   {0,1,0,tangent},{0,0,1,Grid::slices},{1.f/width,1.f/height},1,0};
+        // Validate dependencies before any submission for this fixture.
+        render::receiverPlan({extent.width,extent.height},{width,height},view.grid.bytes(),true);
         auto data=sources(scene,view);
         auto* u=static_cast<char*>(device->mapMemory(*uniform.memory,0,uniform.info.range));
         std::memset(u,0,uniform.info.range);
         std::memcpy(u,&view,sizeof(view));
         // std140 offset of Lighting.fleet in lighting.glsl. z bounds the light depth.
-        const Vector4 bounds{0,0,101.025f,0};
+        if(verify) {
+            // Centre the four profiles on the exact ray of pixel (960,540).
+            const float x=100*view.right.w/width,y=100*view.down.w/height;
+            // Each of the first words has overlapping summaries but disjoint
+            // X and Y bits for the centre tile. None may produce a hit.
+            for(uint32_t i=0;i<scene.count;++i)
+                data[i]={{i%2 ? 80.f : 0.f,i%2 ? 0.f : 80.f,99,5},{1,1,1},Light::flame};
+            std::array<VehicleUniform,2> records{};
+            records[0].lantern=1;
+            for(int j=0;j<6;++j) {
+                records[0].faces[j].position={x,y,99,4};
+                records[0].faces[j].color={1,0,0,0};
+            }
+            auto& cone=records[1].faces[0];
+            cone.position={x,y,99,4};
+            cone.color={0,1,0,1};
+            cone.viewProjection=MatrixToFloatV(MatrixIdentity());
+            cone.tile.z=512;
+            std::memcpy(device->mapMemory(*rigs.memory,0,sizeof(records)),records.data(),sizeof(records));
+            device->unmapMemory(*rigs.memory);
+            const Vector4 lamp[]={{x,y,99,1},{0,0,.5f,0},{0,0,1,0}};
+            std::memcpy(u+160,lamp,sizeof(lamp));
+            data[32]={{x,y,99,4},{},0};
+            data[63]={{x,y,99,4},{},8};
+            data[1023]={{x,y,99,7},{},Light::workshop};
+            data[1024]={{x,y,99,5},{0,0,1},Light::flame};
+        }
+        const Vector4 bounds{0,0,106.025f,verify ? 2.f : 0.f};
         std::memcpy(u+560,&bounds,sizeof(bounds));
         device->unmapMemory(*uniform.memory);
         if(scene.count) {
-            std::memcpy(device->mapMemory(*lights.memory,0,lights.info.range),data.data(),scene.count*sizeof(Light));
+            std::vector<Word4> packed;
+            pack(packed,data);
+            std::memcpy(device->mapMemory(*lights.memory,0,lights.info.range),packed.data(),packed.size()*sizeof(Word4));
             device->unmapMemory(*lights.memory);
         }
         const auto area=scene.area();
         const auto pixels=area.extent.width*area.extent.height;
         std::vector<Vector4> reference(pixels);
-        for(int pair=-warmup;pair<pairs;++pair) for(int step=0;step<2;++step) {
-            const int mode=step^((pair+warmup)%2);
+        for(int pair=-warmup;pair<pairs;++pair) for(int step=0;step<(verify ? 3 : 2);++step) {
+            const int mode=verify ? step : step^((pair+warmup)%2);
             cmd.begin(vk::CommandBufferBeginInfo{});
             cmd.resetQueryPool(*queries,0,3);
             cmd.writeTimestamp(Stage::eTopOfPipe,*queries,0);
-            if(scene.count) {
-                cmd.bindPipeline(vk::PipelineBindPoint::eCompute,*computePipe);
-                cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute,*pipelineLayout,0,set,{});
-                cmd.dispatch(view.grid.slabs(),view.grid.blocks,1);
-                const vk::MemoryBarrier ready(Access::eShaderWrite,Access::eShaderRead);
-                cmd.pipelineBarrier(Stage::eComputeShader,Stage::eFragmentShader,{},ready,{},{});
-            }
+            recordCull(cmd,*computePipe,*pipelineLayout,set,view.grid,false);
             cmd.writeTimestamp(Stage::eBottomOfPipe,*queries,1);
             cmd.beginRenderPass({*pass,*framebuffer,area},vk::SubpassContents::eInline);
             cmd.bindPipeline(graphics,*pipes[mode]);
             cmd.bindDescriptorSets(graphics,*pipelineLayout,0,set,{});
             cmd.setScissor(0,area);
-            cmd.draw(3,1,0,0);
+            cmd.draw(verify ? 6 : 3,1,0,0);
             cmd.endRenderPass();
             cmd.writeTimestamp(Stage::eBottomOfPipe,*queries,2);
             bool check=pair==-warmup;
             if(check) {
-                const vk::MemoryBarrier ready(Access::eColorAttachmentWrite,Access::eTransferRead);
-                cmd.pipelineBarrier(Stage::eColorAttachmentOutput,Stage::eTransfer,{},ready,{},{});
                 vk::BufferImageCopy copy(0,0,0,{color,0,0,1},{area.offset.x,area.offset.y,0},
                                          {area.extent.width,area.extent.height,1});
                 cmd.copyImageToBuffer(*target.handle,transfer,*output.handle,copy);
@@ -289,7 +330,19 @@ void benchmark(vk::PhysicalDevice adapter,uint32_t family,uint32_t ticks,int war
                     const auto p=result[i];
                     if(!std::isfinite(p.x+p.y+p.z) || p.w!=1) throw std::runtime_error("Invalid output");
                     peak=std::max(peak,p.x);
+                    if(verify && i==16*32+16) {
+                        // One lantern at d/reach=1/4, one axial cone and
+                        // two .62 toon bands with gains .5 and 1.
+                        if(std::abs(p.x-1.f/3)>.0001f || std::abs(p.y-8.f/13)>.0001f ||
+                           std::abs(p.z-.93f)>.0001f) throw std::runtime_error("Analytic profile mismatch");
+                    }
                     if(!mode) reference[i]=p;
+                    else if(mode==2) {
+                        auto close=[](float a,float b){return std::abs(a-b)<=.0001f+.001f*std::abs(b);};
+                        auto a=reference[i];
+                        if(!close(a.x,p.x) || !close(a.y,p.y) || !close(a.z,p.z))
+                            throw std::runtime_error("Brute-force reference mismatch");
+                    }
                     else if(std::memcmp(&reference[i],&p,sizeof(p)))
                         throw std::runtime_error("Output mismatch in "+std::string(scene.name)+" at "+std::to_string(i));
                 }
@@ -314,7 +367,8 @@ void benchmark(vk::PhysicalDevice adapter,uint32_t family,uint32_t ticks,int war
 } // namespace
 
 int main(int argc,char** argv) try {
-    int warmup=argc>1 ? std::stoi(argv[1]) : 2;
+    const bool verify=argc==2 && std::string(argv[1])=="--verify";
+    int warmup=argc>1 && !verify ? std::stoi(argv[1]) : 2;
     int pairs=argc>2 ? std::stoi(argv[2]) : 12;
     size_t index=argc>3 ? std::stoul(argv[3]) : 0;
     if(warmup<1 || pairs<1) throw std::runtime_error("Specify positive warm-up and measured pair counts");
@@ -323,7 +377,7 @@ int main(int argc,char** argv) try {
     const auto families=adapter.getQueueFamilyProperties();
     constexpr auto flags=vk::QueueFlagBits::eCompute|vk::QueueFlagBits::eGraphics;
     for(uint32_t i=0;i<families.size();++i) if((families[i].queueFlags&flags)==flags && families[i].timestampValidBits) {
-        benchmark(adapter,i,families[i].timestampValidBits,warmup,pairs);
+        benchmark(adapter,i,families[i].timestampValidBits,verify ? 1 : warmup,verify ? 0 : pairs,verify);
         return 0;
     }
     throw std::runtime_error("Need a graphics and compute queue with timestamps");

@@ -169,30 +169,12 @@ void EngineScene::rememberParkedTruck(size_t id) {
     fleet[id].mesh.clear();
 }
 
-Matrix EngineScene::ShadowBeam::shadowMatrix(bool relative) const {
-    const Vector3 origin=relative ? Vector3{} : position;
-    const auto view=MatrixLookAt(origin,Vector3Add(origin,axis),up);
-    const auto projection=MatrixPerspective(2*halfAngle,1.,near_m*unitsPerMeter,reach);
-    return MatrixMultiply(view,projection);
-}
-
 #include "render/winch_drum.inl"
 
 static Vector3 lensTint(Car::Lamp kind) {
     if(kind==Car::Lamp::head) return {1,.81f,.49f};
     if(kind==Car::Lamp::reverse) return {1,.90f,.71f};
     return {1,.023f,.009f};
-}
-
-// Keep the lens transform independent of mesh detail and camera-facing
-// billboard rotation. Offset and reach are in the same scene units as center.
-void EngineScene::VehicleLights::addBeam(Matrix attitude,Vector3 offset,Vector3 axis,Vector3 color,
-                                        float reach,float halfAngle,bool headlight) {
-    auto& beam=faces.at(count);
-    beam={Vector3Add(center,Vector3Transform(offset,attitude)),Vector3Transform(axis,attitude),
-          Vector3Transform({0,0,1},attitude),color,reach,halfAngle,headlight,{}};
-    radius=std::max(radius,reach+Vector3Length(offset));
-    ++count;
 }
 
 static EngineScene::VehicleLights carLights(Vector3 center,Matrix attitude,std::span<const Car::Bulb> bulbs,
@@ -217,8 +199,10 @@ static EngineScene::VehicleLights carLights(Vector3 center,Matrix attitude,std::
     return rig;
 }
 
-void EngineScene::collectTruckLights(const Car& t,float shadowStrength) {
-    lighting.addVehicle(carLights(meters(t.x,t.y,t.body.z),truckAttitude(t),t.bulbs,shadowStrength));
+void EngineScene::collectTruckLights(const Car& t,float shadowStrength,size_t id) {
+    auto rig=carLights(meters(t.x,t.y,t.body.z),truckAttitude(t),t.bulbs,shadowStrength);
+    rig.id=uint64_t(id)*2+2;
+    lighting.addVehicle(rig);
 }
 
 

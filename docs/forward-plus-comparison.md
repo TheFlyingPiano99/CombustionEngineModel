@@ -6,6 +6,8 @@ The existing renderer already uses clustered Forward+. On software Vulkan, using
 
 ## Measured times
 
+These measurements used the original interleaved source buffer at commit `c9693f5`. The current branch separates hot bounds and shading records and fixes synchronization for untimed readback. The figures below describe the earlier layout. Repeat the paired run before using them to choose a default for the new layout.
+
 Times are milliseconds for one mask build and one offscreen lighting draw on a CPU Vulkan implementation. Lower is better. Change compares the two medians.
 
 | Light layout | Current median | Summary median | Change | Current p95 | Summary p95 | Pairs faster with summaries |

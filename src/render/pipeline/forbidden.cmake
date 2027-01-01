@@ -1,0 +1,6 @@
+include("${CMAKE_CURRENT_LIST_DIR}/boundary.cmake")
+set(dir "${CMAKE_CURRENT_BINARY_DIR}/negative/render/pipeline")
+file(MAKE_DIRECTORY "${dir}" "${dir}/../../common")
+file(WRITE "${dir}/../../common/geometry.hpp" "#include \"world/loader.hpp\"\n")
+file(WRITE "${dir}/bad.cpp" "#include \"../../common/geometry.hpp\"\n")
+check_renderer_headers("${dir}")

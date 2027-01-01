@@ -414,7 +414,7 @@ void EngineScene::buildTrucks(Mesh& mesh) {
             capture(truckCard,snapshot,pos,t.heading);
         }
         if(drawMesh || cardInRange(truckCard,observer,pos,vehicleCardRange(objectRanges)))
-            collectTruckLights(t,Lighting::rangeFade(distance,objectRanges.vehicleTransition()*u));
+            collectTruckLights(t,Lighting::rangeFade(distance,objectRanges.vehicleTransition()*u),id);
         truckDraws.push_back({id,first,mesh.size(),glassFirst,truckGlass.size(),pos,t.heading,{}});
         if(first<mesh.size() && t.winch.connected()) buildWinch(mesh,t.winch,t.anchor(Winch::fairlead).position);
     }

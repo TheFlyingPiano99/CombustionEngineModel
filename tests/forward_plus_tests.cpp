@@ -1,4 +1,5 @@
 // Run the actual Forward+ culler without creating a window or a swapchain.
+#include "render/pipeline/packing.hpp"
 #include "render/forward_plus.hpp"
 #include <vulkan/vulkan.hpp>
 #include <array>
@@ -93,8 +94,10 @@ void run(vk::PhysicalDevice adapter,uint32_t family,const char* path,uint32_t co
     const auto uniform=makeBuffer(sizeof(view),vk::BufferUsageFlagBits::eUniformBuffer,&view);
     // Keep descriptors valid even when no work is submitted. The sentinel
     // must survive the empty frame and match the last partial block's end.
+    std::vector<Word4> packed;
+    pack(packed,lights);
     const auto sources=makeBuffer(std::max<size_t>(1,lights.size())*sizeof(Light),
-                                  vk::BufferUsageFlagBits::eStorageBuffer,count ? lights.data() : nullptr);
+                                  vk::BufferUsageFlagBits::eStorageBuffer,count ? packed.data() : nullptr);
     const auto masks=makeBuffer(view.grid.bytes()+4,vk::BufferUsageFlagBits::eStorageBuffer);
     constexpr auto storage=vk::DescriptorType::eStorageBuffer,ubo=vk::DescriptorType::eUniformBuffer;
     constexpr auto compute=vk::ShaderStageFlagBits::eCompute;
