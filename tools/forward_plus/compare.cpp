@@ -1,5 +1,6 @@
 // Standalone Vulkan comparison. Run from the directory containing the SPIR-V files.
 #include "packing.hpp"
+#include "probe.hpp"
 #include "passes.hpp"
 #include "vulkan.hpp"
 #include <vulkan/vulkan.hpp>
@@ -92,11 +93,14 @@ void reportWork(const Scene& scene,const Grid& g,const uint32_t* masks) {
     for(uint32_t y=0;y<g.rows;++y) for(uint32_t x=0;x<g.columns;++x) {
         auto weight=covered(x,rect.offset.x,rect.extent.width)*covered(y,rect.offset.y,rect.extent.height);
         if(!weight) continue;
+        auto slabData=[&](uint32_t slab){return masks+slab*g.blocks*Grid::words;};
+        auto work=probe(g,slabData(x),slabData(g.columns+y),slabData(z));
+        uint32_t expectedHits=0,expectedFine=0;
         for(uint32_t b=0;b<g.blocks;++b) {
             auto base=[&](uint32_t slab) {return masks+(slab*g.blocks+b)*Grid::words;};
             auto intersection=[&](uint32_t w) {return base(x)[w]&base(g.columns+y)[w]&base(z)[w];};
             auto words=intersection(0);
-            fine+=weight*std::popcount(words);
+            expectedFine+=std::popcount(words);
             // Compare exact candidate sets word by word, including tail bits.
             for(unsigned w=1;w<Grid::words;++w) {
                 auto bits=intersection(w);
@@ -110,9 +114,13 @@ void reportWork(const Scene& scene,const Grid& g,const uint32_t* masks) {
                                             first==1024 ? 1u : 0u;
                     if(bits!=expected) throw std::runtime_error("Unexpected analytical candidate ID");
                 }
-                hits+=weight*std::popcount(bits);
+                expectedHits+=std::popcount(bits);
             }
         }
+        if(work.fine!=expectedFine || work.candidates!=expectedHits)
+            throw std::runtime_error("Debug probe disagrees with linear traversal");
+        fine+=weight*work.fine;
+        hits+=weight*work.candidates;
     }
     const double n=rect.extent.width*rect.extent.height;
     std::cerr<<scene.name<<" intersections/pixel: current="<<(scene.count+31)/32

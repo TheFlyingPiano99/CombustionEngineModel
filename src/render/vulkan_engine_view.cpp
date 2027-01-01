@@ -1,4 +1,5 @@
 #include "render/pipeline/packing.hpp"
+#include "render/pipeline/probe.hpp"
 #include "common/paths.hpp"
 #include "car/frame_pacing.hpp"
 #include "common/game_identity.hpp"
@@ -355,7 +356,7 @@ struct VulkanEngineView::Impl {
             const auto gpu=adapter.getProperties();
             out<<std::chrono::system_clock::now()<<" UTC session "<<display.session
                <<" tick "<<scene.truck.engineSteps<<" sim "<<scene.truck.time<<" "<<gpu.deviceName.data()<<" driver "<<gpu.driverVersion
-               <<" frame "<<presentedFrames<<" rpm "<<scene.truck.rpm<<" "<<operation
+               <<" frame "<<presentedFrames<<" rpm "<<scene.truck.rpm<<" "<<(engineBaseline ? "device lost" : operation)
                <<" camera "<<(freeCamera ? "free" : scene.truck.driving ? "driving" : "workshop")
                <<" terrain "<<uploadedTerrain<<" instances "<<uploadedInstances
                <<" eye "<<rayEye.x<<' '<<rayEye.y<<' '<<rayEye.z
@@ -3606,7 +3607,7 @@ struct VulkanEngineView::Impl {
             next.capacity=std::min<size_t>(limit,std::max<size_t>(16384,bytes>limit/2 ? limit : 2*bytes));
             constexpr auto usage=vk::BufferUsageFlagBits::eStorageBuffer;
             if(binding==10) {
-                next.buffer=device->createBufferUnique({{},next.capacity,usage});
+                next.buffer=device->createBufferUnique({{},next.capacity,usage|vk::BufferUsageFlagBits::eTransferSrc});
                 next.memory=allocate(device->getBufferMemoryRequirements(*next.buffer),vk::MemoryPropertyFlagBits::eDeviceLocal);
                 device->bindBufferMemory(*next.buffer,*next.memory,0);
             } else std::tie(next.buffer,next.memory)=hostBuffer(next.capacity,usage);
@@ -3618,6 +3619,50 @@ struct VulkanEngineView::Impl {
         if(!bytes || !data) return;
         std::memcpy(device->mapMemory(*dst.memory,0,bytes),data,bytes);
         device->unmapMemory(*dst.memory);
+    }
+
+    // Diagnostic only. Sample three complete slabs at screen centre and
+    // 100 metres, after the final timestamp. No extra queue or fence wait.
+    LightBuffer probeBuffer;
+    forward_plus::Grid pendingProbe{};
+    std::optional<forward_plus::Probe> lastProbe;
+
+    void readProbe() {
+        const auto grid=std::exchange(pendingProbe,forward_plus::Grid{});
+        lastProbe.reset();
+        if(!grid.blocks) return;
+        const auto words=size_t(grid.blocks)*forward_plus::Grid::words;
+        const auto* x=static_cast<const uint32_t*>(
+            device->mapMemory(*probeBuffer.memory,0,3*words*sizeof(uint32_t)));
+        lastProbe=forward_plus::probe(grid,x,x+words,x+2*words);
+        device->unmapMemory(*probeBuffer.memory);
+    }
+
+    void recordProbe(const forward_plus::Grid& grid) {
+        if(!grid.blocks) return;
+        const auto stride=size_t(grid.blocks)*forward_plus::Grid::words*sizeof(uint32_t);
+        if(probeBuffer.capacity<3*stride) {
+            LightBuffer next;
+            next.capacity=3*stride;
+            try {
+                std::tie(next.buffer,next.memory)=hostBuffer(next.capacity,vk::BufferUsageFlagBits::eTransferDst);
+            } catch(const vk::OutOfDeviceMemoryError&) {return;}
+              catch(const vk::OutOfHostMemoryError&) {return;}
+            std::swap(probeBuffer,next);
+        }
+        using Stage=vk::PipelineStageFlagBits;
+        using Access=vk::AccessFlagBits;
+        const vk::MemoryBarrier ready(Access::eShaderWrite,Access::eTransferRead);
+        command->pipelineBarrier(Stage::eComputeShader,Stage::eTransfer,{},ready,{},{});
+        const auto z=grid.columns+grid.rows+uint32_t(10*std::log2(101.));
+        const auto x=(frame->extent.width/2)/forward_plus::Grid::tile;
+        const auto y=grid.columns+(frame->extent.height/2)/forward_plus::Grid::tile;
+        const std::array copies{vk::BufferCopy(x*stride,0,stride),vk::BufferCopy(y*stride,stride,stride),
+                                vk::BufferCopy(z*stride,2*stride,stride)};
+        command->copyBuffer(*lightMasks.buffer,*probeBuffer.buffer,copies);
+        const vk::MemoryBarrier host(Access::eTransferWrite,Access::eHostRead);
+        command->pipelineBarrier(Stage::eTransfer,Stage::eHost,{},host,{},{});
+        pendingProbe=grid;
     }
 
     void cullLights(const LightingUniform& light) {
@@ -5222,7 +5267,8 @@ struct VulkanEngineView::Impl {
         routeFrames.save(*device);
         updateRouteBuffers();
         const auto waited=timing ? glfwGetTime() : 0.;
-        if(timing) readTimings();
+        if(timing) {readTimings();readProbe();}
+        else pendingProbe={};
         const auto acquireStart=timing ? glfwGetTime() : 0.;
         uint32_t index = 0;
         auto acquisition=device->acquireNextImageKHR(*frame->swapchain,gpuWaitSliceNs,*acquired,{},&index);
@@ -6014,6 +6060,7 @@ struct VulkanEngineView::Impl {
             }
         }
         timestamp(6);
+        if(timing) recordProbe(lighting.clusters.grid);
         timingPending=timing && bool(gpuTiming);
         command->end();
         device->resetFences(*finished);
@@ -6120,6 +6167,8 @@ struct VulkanEngineView::Impl {
                     static_cast<unsigned long long>(admission.invalid),static_cast<unsigned long long>(admission.capacity),
                     lighting.clusters.grid.bytes(),shadowStats.faces,static_cast<unsigned long long>(shadowStats.texels),
                     shadowStats.denied,shadowStats.missed);
+                if(lastProbe) std::fprintf(stderr,"[lights] previous centre at 100 m | linear %u words | summary %u coarse %u fine | %u candidates\n",
+                    lastProbe->linear,lastProbe->coarse,lastProbe->fine,lastProbe->candidates);
                 if(!frameCosts.samples) std::fprintf(stderr,"[gpu] timestamps unavailable\n");
                 if(frameCosts.samples) {
                     auto ms=frameCosts.gpuMs;
@@ -6685,8 +6734,12 @@ void VulkanEngineView::draw(const EngineSceneState<float>& state, GUI& gui, cons
         impl.reset();
         while(!impl) {
             try {
+                if(benchmark && live && std::getenv("ENGINE_TEST_REBUILD_FAILURE")!=nullptr)
+                    throw std::runtime_error("Injected device reconstruction failure");
                 impl=std::make_unique<Impl>(*display,*worldScene,benchmark,&failed);
             } catch(const std::exception& e) {
+                std::fprintf(stderr,"[graphics] rebuild failed device=%s driver=%u frame=%llu operation=create-renderer error=%s\n",
+                    failed.deviceName.data(),failed.driverVersion,static_cast<unsigned long long>(frames),e.what());
                 display->detach();
                 if(benchmark) throw;
                 const std::string message=std::string("Fullscreen recovery failed. Retry or cancel to exit.\n")+e.what();

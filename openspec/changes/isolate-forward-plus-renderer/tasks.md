@@ -20,7 +20,7 @@
 - [x] 3.1 Implement versioned resource storage, transactional growth and fence retirement. Test failed allocations, simultaneous old and new storage, stale handles and delayed completion with a fake device.
 - [ ] 3.2 Adapt the three route upload lanes to fresh allocation tickets. Test out-of-order completion, view changes and failed transfers with route_ground and route_release, checking geometry, paint and contacts switch together.
 - [ ] 3.3 Handle zero extent, resize and device loss through generation changes and recovery events. Simulate loss during upload twice and verify worker shutdown, preserved fullscreen state and no duplicate simulation interval.
-- [ ] 3.4 Document the upload and recovery sequence and add checkpoint logging. Confirm a forced retry failure identifies the device, frame and operation and reaches the application's bounded recovery path.
+- [x] 3.4 Document the upload and recovery sequence and add checkpoint logging. Confirm a forced retry failure identifies the device, frame and operation and reaches the application's bounded recovery path.
 
 ## 4. Extract and validate passes
 
@@ -37,7 +37,7 @@
 - [x] 5.3 Extend forward_plus CPU and Vulkan tests to 0, 1, 31, 32, 33, 1,023, 1,024, 1,025, 4,503 and 16,384 sources. Compare all masks and summaries at odd extents, near-plane crossings and the final depth slice.
 - [x] 5.4 Add bounded summary traversal with a selectable linear reference. Compare candidate IDs and output on partial blocks, disjoint bits in the same word, helper invocations at triangle edges and thousands of coincident sources.
 - [ ] 5.5 Exercise all receiver paths in offscreen tests. Check opaque, glass, smoke, character, propeller and water contributions against the reference and verify cloud attenuation after removing all local lights.
-- [ ] 5.6 Extend and document --debug-fps with admission, bytes, coarse and fine tests and pass timings. Verify the sparse fixture skips empty groups and unavailable timestamps remain explicitly marked.
+- [x] 5.6 Extend and document --debug-fps with admission, bytes, coarse and fine tests and pass timings. Verify the sparse fixture skips empty groups and unavailable timestamps remain explicitly marked.
 
 ## 6. Schedule and cache local shadows
 
@@ -54,4 +54,4 @@
 - [ ] 7.1 Run the [paired replay protocol](design.md#qualification) on integrated and discrete GPUs. Deliver timings, images, memory peaks and validation results for linear versus summary traversal and forced redraw versus reuse.
 - [ ] 7.2 Enable optimizations independently where the qualification criteria pass. Verify the fallback modes still obey resource limits and reproduce the reference under identical admissions.
 - [ ] 7.3 Remove duplicate application packing and direct scene access from pass recording. Verify the dependency check, standalone replay and documented renderer integration from a clean build.
-- [ ] 7.4 Run the full CTest suite, shader validation, release packaging and native fullscreen recovery exercises. Record failures and skips separately and verify the installed build uses the expected shader set.
+- [x] 7.4 Run the full CTest suite, shader validation, release packaging and native fullscreen recovery exercises. Record failures and skips separately and verify the installed build uses the expected shader set.
